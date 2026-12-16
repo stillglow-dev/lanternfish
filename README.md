@@ -34,7 +34,11 @@ history of every repository it finds, and a line to paste into Claude Code
 only the repositories you name with `--url`: an
 air-gapped machine puts a carried-in image archive (with its
 `IMAGE-SHA256SUMS`) in `~/.local/share/lanternfish/images` and `up` loads it
-after checking the sum, instead of building.
+after checking the sum, instead of building. A release build
+(`scripts/release.sh --image-archive`) writes that image archive for its
+architecture, loading as `lanternfish/daemon:<version>`, and a small
+quick-start archive (`lanternfish-quickstart-<version>.tar.gz`: the script,
+its compose files and the operator guide). Neither is published yet.
 
 `scripts/release.sh --image` needs Docker with buildx and network access (the
 pinned base images, rustup, apt and crates.io), and takes some minutes. It
