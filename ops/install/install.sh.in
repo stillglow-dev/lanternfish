@@ -24,8 +24,11 @@
 #      the compose plugin,
 #      that the engine answers and is Docker Desktop or Engine 28.0 or
 #      later, its architecture (amd64 or arm64: the image follows the
-#      engine, not this shell), bash, DIR, free disk and the port. It then
-#      says, before downloading anything, that it will load a Docker image;
+#      engine, not this shell), its own builder (buildx with the docker
+#      driver of the current context, or the classic builder without
+#      buildx), bash, DIR, free disk and the port. It then says, before
+#      downloading anything, what it will build, from what, and which hosts
+#      the engine will contact for it;
 #   4. downloads the release MANIFEST and its signature over HTTPS only,
 #      verifies the signature with the release keys embedded below
 #      (ssh-keygen -Y verify, namespace lanternfish-release), and that the
@@ -34,14 +37,20 @@
 #      signed manifest; lists each tar archive and refuses absolute paths,
 #      "..", links, devices and anything outside its one top directory;
 #      extracts it into a temporary directory and checks the result;
-#   6. installs: one rename into ~/.local/share/lanternfish/client/<version>
+#   6. with --try, unless an image of that name is already in the engine:
+#      builds lanternfish/daemon:<version> on the Docker engine from the
+#      Linux server archive of the engine's architecture: its Dockerfile
+#      (stamped and signed with it) and its binaries, licences and
+#      gitconfig, copied into a small build context; the engine pulls the
+#      Debian base image by digest from Docker Hub and installs git,
+#      ca-certificates and tini from Debian. Nothing is compiled. The image
+#      is checked (platform, user, version, commit) and only then named;
+#      a failed build installs nothing and starts nothing;
+#   7. installs: one rename into ~/.local/share/lanternfish/client/<version>
 #      and links in ~/.local/bin; with --try also
-#      ~/.local/share/lanternfish/quickstart/<version>, the image archive in
-#      ~/.local/share/lanternfish/images with its IMAGE-SHA256SUMS line, and
-#      the command ~/.local/bin/lanternfish-quickstart;
-#   7. with --try, runs `lanternfish-quickstart up --repos DIR`: the quick
-#      start's own loader checks the archive against IMAGE-SHA256SUMS and
-#      runs docker load. Nothing is pulled from a registry.
+#      ~/.local/share/lanternfish/quickstart/<version> and the command
+#      ~/.local/bin/lanternfish-quickstart;
+#   8. with --try, runs `lanternfish-quickstart up --repos DIR`.
 #
 # Every flag is listed by --help. None skips a check. It uses no sudo,
 # edits no shell start-up file, and never checks for updates or reports
@@ -79,9 +88,13 @@ lf_install_main() {
   LF_MANIFEST_MAX=65536
   LF_ARCHIVE_MAX=268435456
   LF_MIN_ENGINE=28
+  # The Debian base of the image, by digest (an index for linux/amd64 and
+  # linux/arm64): ops/release/runtime.digest. The server archive's
+  # Dockerfile must name exactly this one.
+  LF_BASE_IMAGE='debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0'
   # Free space wanted before a --try download: here (the archives, and the
-  # quick start's own copy of the image archive while it loads it), and in
-  # a local Docker engine's data directory (the image, and the 5 GB the
+  # server archive extracted for the build), and in a local Docker
+  # engine's data directory (the image and its build, and the 5 GB the
   # index keeps free by default, plus 2 GB).
   LF_LOCAL_FREE_KB=1048576
   LF_ENGINE_FREE_KB=8388608
@@ -167,8 +180,6 @@ lf_install_main() {
   lf_share=$HOME/.local/share/lanternfish
   lf_root=$lf_share/client
   lf_qroot=$lf_share/quickstart
-  lf_images=$lf_share/images
-  lf_record=$lf_images/.lanternfish-install-SHA256SUMS
   lf_state_note=$lf_qroot/.state-dirs
   lf_wrapper=$lf_bin_dir/lanternfish-quickstart
   lf_image_name=lanternfish/daemon:$LF_VERSION
@@ -290,22 +301,25 @@ lf_install_main() {
       lf_check_listing "$lf_tmp/$lf_qarchive" "$lf_qtop"
       lf_extract "$lf_tmp/$lf_qarchive" "$lf_qtop" "$lf_tmp" quickstart
     fi
-    lf_lookup "$lf_iarchive"
-    lf_iwant=$lf_want
-    lf_need_image=1
-    if [ -e "$lf_images/$lf_iarchive" ] || [ -L "$lf_images/$lf_iarchive" ]; then
-      [ -f "$lf_images/$lf_iarchive" ] && [ ! -L "$lf_images/$lf_iarchive" ] ||
-        lf_die "$lf_images/$lf_iarchive exists and is not a plain file; move it away first"
-      lf_sha256 "$lf_images/$lf_iarchive"
-      [ "$lf_hash" = "$lf_iwant" ] ||
-        lf_die "$lf_images/$lf_iarchive exists and is not this release's image archive (its SHA-256 is $lf_hash, the signed manifest says $lf_iwant); move it away first"
-      lf_need_image=0
-      lf_say "ok: $lf_iarchive is already in place and matches the signed manifest"
-    else
-      lf_get "$lf_iarchive"
+    if [ "$lf_need_build" = 1 ]; then
+      lf_get "$lf_sarchive"
+      lf_check_listing "$lf_tmp/$lf_sarchive" "$lf_stop"
+      lf_extract "$lf_tmp/$lf_sarchive" "$lf_stop" "$lf_tmp" server
+      lf_sdir=$lf_stage/$lf_stop
     fi
   fi
   lf_say "every download is verified"
+
+  # ---- with --try, the image: built before anything is installed --------
+  if [ "$lf_try" = 1 ]; then
+    # docker for the build and the quick start: through a private link,
+    # ahead of the system directories, with its own directory last (Docker
+    # Desktop's credential helpers are installed beside it).
+    mkdir "$lf_tmp/docker-bin" && ln -s "$lf_docker" "$lf_tmp/docker-bin/docker" ||
+      lf_die "could not link docker for the build and the quick start"
+    lf_up_path=$lf_tmp/docker-bin:/usr/bin:/bin:/usr/sbin:/sbin:$lf_ddir
+    [ "$lf_need_build" = 0 ] || lf_build_image
+  fi
 
   # ---- install --------------------------------------------------------------
   if [ "$lf_need_client" = 1 ]; then
@@ -336,7 +350,6 @@ lf_install_main() {
       lf_say "the quick start $LF_VERSION is already installed in $lf_qdest"
     fi
     lf_put_current "$lf_qroot"
-    lf_place_image
     lf_write_wrapper
   fi
 
@@ -381,11 +394,14 @@ lanternfish installer, version $LF_VERSION
                 [--allow-root] [--try DIR [--port N]] [--uninstall]
 
   (none)             install the client ($LF_BINARIES) for this user
-  --try DIR          also try the server: load its Docker image (signed
-                     and checked like everything else) and start the quick
-                     start, which indexes the git repositories in DIR and
-                     listens on 127.0.0.1. Needs Docker Desktop, or Docker
-                     Engine $LF_MIN_ENGINE or later with the compose plugin, and bash
+  --try DIR          also try the server: build its Docker image on your
+                     Docker engine from the signed server archive (the
+                     engine pulls a Debian base image from Docker Hub and
+                     installs git from Debian; nothing is compiled) and
+                     start the quick start, which indexes the git
+                     repositories in DIR and listens on 127.0.0.1. Needs
+                     Docker Desktop, or Docker Engine $LF_MIN_ENGINE or later
+                     with the compose plugin, and bash
   --port N           with --try: the port (default 8765)
   --dry-run          print what would be downloaded and written; touch nothing
   --bin-dir DIR      where the links go (default \$HOME/.local/bin)
@@ -393,9 +409,9 @@ lanternfish installer, version $LF_VERSION
   --allow-root       run as root (not recommended; nothing here needs it)
   --uninstall        remove what this installer put in place: the links,
                      \$HOME/.local/share/lanternfish/client and quickstart,
-                     lanternfish-quickstart and the image archives it placed.
-                     A quick start that is still set up is never removed
-                     here: lanternfish-quickstart destroy --yes does that
+                     and lanternfish-quickstart. A quick start that is still
+                     set up is never removed here: lanternfish-quickstart
+                     destroy --yes does that. The Docker image stays
 
 Every download is checked against a signed manifest before anything is
 written outside a temporary directory. No flag skips that.
@@ -545,6 +561,7 @@ lf_try_preflight() {
 
   lf_find_docker
   lf_check_docker
+  lf_find_builder
   if [ -x /bin/bash ]; then
     lf_bash=/bin/bash
   elif [ -x /usr/bin/bash ]; then
@@ -552,11 +569,16 @@ lf_try_preflight() {
   else
     lf_die "the quick start needs bash, which is not installed here (Alpine: apk add bash). Install it, then run this again; nothing was downloaded"
   fi
-  lf_iarchive=lanternfish-daemon-$LF_VERSION-$lf_engine_arch.tar.gz
+  case "$lf_engine_arch" in
+    amd64) lf_starget=x86_64-unknown-linux-gnu ;;
+    arm64) lf_starget=aarch64-unknown-linux-gnu ;;
+  esac
+  lf_sarchive=lanternfish-$LF_VERSION-$lf_starget.tar.gz
+  lf_stop=lanternfish-$LF_VERSION-$lf_starget
   lf_say "bash:         $lf_bash"
   lf_say "trial of:     $lf_repos"
   lf_say "quick start:  $LF_BASE_URL/$lf_qarchive -> $lf_qdest"
-  lf_say "image:        $LF_BASE_URL/$lf_iarchive -> $lf_images"
+  lf_say "image:        $lf_image_name, built from $LF_BASE_URL/$lf_sarchive"
   lf_say "command:      $lf_wrapper"
   lf_check_downgrade "$lf_qroot" "quick start"
   lf_check_wrapper_slot
@@ -605,10 +627,48 @@ lf_try_preflight() {
     fi
   fi
 
-  if "$lf_docker" image inspect "$lf_image_name" >/dev/null 2>&1 </dev/null; then
-    lf_say "note: an image named $lf_image_name is already loaded in this Docker engine; the quick start uses that image, not the archive this installer verifies. To use the verified one: docker image rm $lf_image_name, then lanternfish-quickstart up --repos DIR"
+  lf_need_build=1
+  if lf_image_facts "$lf_image_name"; then
+    lf_need_build=0
+    lf_say "note: an image named $lf_image_name is already in this Docker engine ($lf_facts: platform, user, version and commit, by its labels); the quick start uses it as it is, and it is not built again. To build it from this release instead: docker image rm $lf_image_name, then run this again"
+    lf_say "--try uses the image $lf_image_name already in the Docker engine above, and starts the quick start: it indexes $lf_repos (read-only) and listens on 127.0.0.1:$lf_try_port."
+  else
+    lf_say "--try builds a Docker image, $lf_image_name for linux/$lf_engine_arch, on the Docker engine above: from $lf_sarchive (signed and checked like the rest; its binaries are copied in, nothing is compiled), on the Debian base image $LF_BASE_IMAGE, with git, ca-certificates and tini from Debian (Debian's current versions, which can differ between machines and from the release's own image). For that the engine contacts Docker Hub (registry-1.docker.io, auth.docker.io and Docker Hub's download servers) and Debian (deb.debian.org), or the registry mirror and proxy it is set up with. Then it starts the quick start: it indexes $lf_repos (read-only) and listens on 127.0.0.1:$lf_try_port."
   fi
-  lf_say "--try loads a Docker image: $lf_image_name, from $lf_iarchive (signed and checked like the rest), into the Docker engine above, and starts the quick start: it indexes $lf_repos (read-only) and listens on 127.0.0.1:$lf_try_port. Nothing is pulled from a registry."
+}
+
+# Sets lf_facts to "<platform> <user> <version> <commit>" of the image $1
+# (a name or an id) in the engine, by its labels, and lf_fid to its id;
+# false when there is no such image.
+lf_image_facts() {
+  lf_facts=$("$lf_docker" image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}} {{.Config.User}} {{index .Config.Labels "org.opencontainers.image.version"}} {{index .Config.Labels "org.opencontainers.image.revision"}}' "$1" 2>/dev/null </dev/null) || return 1
+  lf_facts=$(printf '%s' "$lf_facts" | tr -c 'A-Za-z0-9 ._:()+/-' '?' | cut -c1-240)
+  [ -n "$lf_facts" ] || return 1
+  lf_fid=${lf_facts%% *}
+  lf_facts=${lf_facts#* }
+}
+
+# The builder: with buildx, the docker-driver builder of the current
+# context (the engine's own: the image is built and stored by the engine
+# the quick start uses, whatever builder BUILDX_BUILDER or docker buildx
+# use selected); without buildx, the classic builder.
+lf_find_builder() {
+  if "$lf_docker" buildx version >/dev/null 2>&1 </dev/null; then
+    lf_ctxname=$("$lf_docker" context show 2>/dev/null </dev/null) || lf_ctxname=''
+    case "$lf_ctxname" in
+      '' | [!A-Za-z0-9]* | *[!A-Za-z0-9._+-]*)
+        lf_die "cannot tell the current Docker context (docker context show gave '$(lf_clean "$lf_ctxname")'); nothing was downloaded"
+        ;;
+    esac
+    lf_bdriver=$("$lf_docker" buildx inspect "$lf_ctxname" 2>/dev/null </dev/null | awk '$1 == "Driver:" { print $2; exit }') || lf_bdriver=''
+    [ "$lf_bdriver" = docker ] ||
+      lf_die "the Docker engine's own builder (buildx builder $lf_ctxname, driver docker) was not found: docker buildx inspect $lf_ctxname gave driver '$(lf_clean "$lf_bdriver")'. The image is built by the engine that runs it, with no other builder. Nothing was downloaded"
+    lf_builder=buildx
+    lf_say "builder:      buildx, the engine's own builder ($lf_ctxname, driver docker); no other builder is used"
+  else
+    lf_builder=classic
+    lf_say "builder:      the classic builder (docker build): buildx is not installed"
+  fi
 }
 
 # docker: the first `docker` in an absolute directory of the caller's
@@ -843,7 +903,8 @@ lf_check_listing() {
 }
 
 # Extract archive $1 (top directory $2) into a new staging directory in
-# $3, check the tree (kind $4: client or quickstart) and set the modes.
+# $3, check the tree (kind $4: client, quickstart or server) and set the
+# modes (the server archive's are set in the build context instead).
 # Sets lf_stage.
 lf_extract() {
   lf_stage=$(mktemp -d "$3/.staging.XXXXXXXX") || lf_die "could not make a staging directory in $3"
@@ -853,7 +914,25 @@ $lf_stage"
   [ -d "$lf_stage/$2" ] && [ ! -L "$lf_stage/$2" ] || lf_die "$(basename "$1") has no $2 directory"
   lf_odd=$(find "$lf_stage" ! -type f ! -type d -print | sed -n '1p')
   [ -z "$lf_odd" ] || lf_die "$(basename "$1") holds a link or special file: $lf_odd"
-  if [ "$4" = client ]; then
+  if [ "$4" = server ]; then
+    # Only what the image build needs is checked and used: the Dockerfile
+    # (stamped with this version, its commit and the pinned base) and the
+    # files it copies.
+    for lf_f in Dockerfile lanternfish-daemon lanternfish gitconfig LICENSE NOTICE THIRD-PARTY-LICENSES.md THIRD-PARTY-LICENSE-TEXTS.txt; do
+      [ -f "$lf_stage/$2/$lf_f" ] || lf_die "the server archive has no $lf_f; nothing installed"
+    done
+    lf_df=$lf_stage/$2/Dockerfile
+    [ "$(grep -cxF "ARG LF_VERSION=$LF_VERSION" "$lf_df")" = 1 ] && [ "$(grep -c '^ARG LF_VERSION=' "$lf_df")" = 1 ] ||
+      lf_die "the server archive's Dockerfile is not stamped with version $LF_VERSION; nothing installed"
+    [ "$(grep -cxF "ARG RUNTIME=$LF_BASE_IMAGE" "$lf_df")" = 1 ] && [ "$(grep -c '^ARG RUNTIME=' "$lf_df")" = 1 ] &&
+      [ "$(grep -c '^FROM' "$lf_df")" = 1 ] && [ "$(grep -cxF 'FROM ${RUNTIME}' "$lf_df")" = 1 ] ||
+      lf_die "the server archive's Dockerfile does not build on $LF_BASE_IMAGE alone, the base this script names; nothing installed"
+    lf_commit=$(sed -n 's/^ARG LANTERNFISH_GIT_COMMIT=\([0-9a-f]*\)$/\1/p' "$lf_df")
+    case "$lf_commit" in
+      '' | *[!0-9a-f]*) lf_die "the server archive's Dockerfile names no commit; nothing installed" ;;
+    esac
+    [ "${#lf_commit}" -eq 40 ] || lf_die "the server archive's Dockerfile names no commit; nothing installed"
+  elif [ "$4" = client ]; then
     for lf_b in $lf_bins; do
       [ -f "$lf_stage/$2/bin/$lf_b" ] || lf_die "the client archive has no bin/$lf_b"
     done
@@ -883,7 +962,13 @@ lf_remove_stale() {
 }
 
 lf_cleanup() {
-  [ -z "${lf_inew:-}" ] || rm -f "$lf_inew"
+  # An image this run built and has not named (a failed check, an
+  # interruption): removed, if it is still untagged.
+  if [ -n "${lf_built_id:-}" ]; then
+    [ "$("$lf_docker" image inspect --format '{{len .RepoTags}}' "$lf_built_id" 2>/dev/null </dev/null)" != 0 ] ||
+      "$lf_docker" image rm "$lf_built_id" >/dev/null 2>&1 </dev/null || true
+    lf_built_id=''
+  fi
   rm -rf "$lf_tmp"
   for lf_s in $lf_stages; do
     rm -rf "$lf_s"
@@ -942,7 +1027,6 @@ lf_write_wrapper() {
     printf '#!/bin/sh\n'
     printf '%s\n' "$LF_WRAPPER_MARK"
     printf '# The quick start of lanternfish %s. The installer'"'"'s --uninstall removes this file.\n' "$LF_VERSION"
-    printf "if [ -z \"\${LF_IMAGE_DIR:-}\" ]; then LF_IMAGE_DIR='%s'; export LF_IMAGE_DIR; fi\n" "$(lf_squote "$lf_images")"
     printf "lf_note='%s'\n" "$(lf_squote "$lf_state_note")"
     cat <<'LF_EOF'
 # Note where quickstart.sh keeps its state (worked out as it does), so
@@ -971,61 +1055,103 @@ LF_EOF
   lf_say "wrote         $lf_wrapper (runs $lf_qdest/quickstart.sh)"
 }
 
-# The image archive and its IMAGE-SHA256SUMS line, from the signed
-# manifest. The copy is checked again before one rename puts it in place.
-lf_place_image() {
-  mkdir -p "$lf_images" || lf_die "could not create $lf_images"
-  lf_sweep_images
-  # The record first: a run stopped after the rename below has still
-  # recorded the archive it placed, so --uninstall removes it.
-  lf_put_sum "$lf_record"
-  if [ "$lf_need_image" = 1 ]; then
-    lf_new=$lf_images/.$lf_iarchive.lanternfish-new
-    lf_inew=$lf_new
-    rm -f "$lf_new"
-    cp "$lf_tmp/$lf_iarchive" "$lf_new" || lf_die "could not copy the image archive into $lf_images"
-    lf_sha256 "$lf_new"
-    [ "$lf_hash" = "$lf_iwant" ] || lf_die "the copy of $lf_iarchive in $lf_images does not match; nothing loaded"
-    mv -f "$lf_new" "$lf_images/$lf_iarchive" || lf_die "could not place $lf_images/$lf_iarchive"
-    lf_inew=''
-    lf_say "placed        $lf_images/$lf_iarchive"
-  fi
-  lf_put_sum "$lf_images/IMAGE-SHA256SUMS"
-}
-
-# Copies a killed run left in the images directory (ours by name).
-lf_sweep_images() {
-  for lf_s in "$lf_images"/.lanternfish-daemon-*.tar.gz.lanternfish-new \
-    "$lf_images/IMAGE-SHA256SUMS.lanternfish-new" "$lf_record.lanternfish-new"; do
-    [ -f "$lf_s" ] || [ -L "$lf_s" ] || continue
-    [ ! -d "$lf_s" ] || continue
-    lf_rm "$lf_s"
+# Build the image on the engine from the verified server archive: a
+# context of the files its Dockerfile copies, with the release image's
+# modes; the engine's own builder, the engine's platform, nothing taken
+# from DOCKER_DEFAULT_PLATFORM, BUILDX_BUILDER or DOCKER_BUILDKIT. The
+# image is built unnamed, checked, and only then named, and only if the
+# name is still free: an image the installer did not make is never
+# replaced or renamed.
+lf_build_image() {
+  lf_ctx=$lf_tmp/context
+  mkdir "$lf_ctx" || lf_die "could not make the build context"
+  for lf_f in Dockerfile lanternfish-daemon lanternfish gitconfig LICENSE NOTICE THIRD-PARTY-LICENSES.md THIRD-PARTY-LICENSE-TEXTS.txt; do
+    cp "$lf_sdir/$lf_f" "$lf_ctx/$lf_f" || lf_die "could not copy $lf_f into the build context"
   done
+  chmod 0755 "$lf_ctx" || lf_die "chmod failed"
+  chmod 0755 "$lf_ctx/lanternfish-daemon" "$lf_ctx/lanternfish" || lf_die "chmod failed"
+  chmod 0644 "$lf_ctx/Dockerfile" "$lf_ctx/gitconfig" "$lf_ctx/LICENSE" "$lf_ctx/NOTICE" "$lf_ctx/THIRD-PARTY-LICENSES.md" "$lf_ctx/THIRD-PARTY-LICENSE-TEXTS.txt" || lf_die "chmod failed"
+  lf_say "building      $lf_image_name for linux/$lf_engine_arch (the build's output follows)"
+  # The output, made printable, is shown and kept to name a failure.
+  (
+    unset DOCKER_DEFAULT_PLATFORM BUILDX_BUILDER DOCKER_BUILDKIT BUILDKIT_PROGRESS
+    PATH=$lf_up_path
+    export PATH
+    if [ "$lf_builder" = buildx ]; then
+      "$lf_docker" buildx build --builder "$lf_ctxname" --platform "linux/$lf_engine_arch" --load \
+        --provenance=false --sbom=false --progress=plain --iidfile "$lf_tmp/iid" \
+        --file "$lf_ctx/Dockerfile" "$lf_ctx" </dev/null 2>&1
+    else
+      DOCKER_BUILDKIT=0
+      export DOCKER_BUILDKIT
+      "$lf_docker" build --force-rm --platform "linux/$lf_engine_arch" --iidfile "$lf_tmp/iid" \
+        --file "$lf_ctx/Dockerfile" "$lf_ctx" </dev/null 2>&1
+    fi
+    echo "$?" >"$lf_tmp/build.rc"
+  ) | tr -c '\n -~' '?' | cut -c1-300 | tee "$lf_tmp/build.log" | sed 's/^/  | /'
+  lf_brc=$(cat "$lf_tmp/build.rc" 2>/dev/null) || lf_brc=''
+  [ "$lf_brc" = 0 ] || lf_build_failed
+  lf_iid=$(sed -n '1p' "$lf_tmp/iid" 2>/dev/null) || lf_iid=''
+  case "$lf_iid" in
+    sha256:*) ;;
+    *) lf_die "the image build gave no image id; nothing was installed and nothing was started" ;;
+  esac
+  case "${lf_iid#sha256:}" in
+    '' | *[!0-9a-f]*) lf_die "the image build gave no image id; nothing was installed and nothing was started" ;;
+  esac
+  [ "${#lf_iid}" -eq 71 ] || lf_die "the image build gave no image id; nothing was installed and nothing was started"
+  lf_built_id=$lf_iid
+  lf_image_facts "$lf_iid" ||
+    lf_die "the build finished, but its image ($lf_iid) is not in this Docker engine (it was not loaded); nothing was installed and nothing was started"
+  lf_bid=$lf_fid
+  lf_want_facts="linux/$lf_engine_arch 10001:10001 $LF_VERSION $lf_commit"
+  [ "$lf_facts" = "$lf_want_facts" ] ||
+    lf_die "the image built is '$lf_facts', not '$lf_want_facts' (platform, user, version, commit); it is removed. Nothing was installed and nothing was started"
+  if lf_image_facts "$lf_image_name"; then
+    if [ "$lf_fid" != "$lf_bid" ]; then
+      "$lf_docker" image rm "$lf_iid" >/dev/null 2>&1 </dev/null || true
+    fi
+    lf_built_id=''
+    lf_say "note: an image named $lf_image_name appeared in this Docker engine during the build ($lf_facts); it is left as it is, and the quick start uses it. The image built here is removed"
+    return 0
+  fi
+  "$lf_docker" tag "$lf_iid" "$lf_image_name" </dev/null ||
+    lf_die "could not name the image built $lf_image_name (docker tag failed); it is removed. Nothing was installed and nothing was started"
+  lf_built_id=''
+  lf_say "built         $lf_image_name ($lf_iid)"
 }
 
-# Replace the image archive's line in the sums file $1.
-lf_put_sum() {
-  if [ -e "$1" ] || [ -L "$1" ]; then
-    [ -f "$1" ] && [ ! -L "$1" ] || lf_die "$1 is not a plain file; move it away first"
+# The first match of the extended regular expression $1 in the build's
+# output, if any.
+lf_build_match() { grep -oE "$1" "$lf_tmp/build.log" 2>/dev/null | sed -n '1p'; }
+
+# A failed build: say why, as far as its output tells, and stop. Nothing
+# is installed yet and nothing was started.
+lf_build_failed() {
+  if grep -qi 'no space left on device' "$lf_tmp/build.log"; then
+    lf_why="the Docker engine ran out of disk space (no space left on device). Free space in Docker (docker system df shows what uses it)"
+  elif grep -qi 'toomanyrequests' "$lf_tmp/build.log"; then
+    lf_why="Docker Hub's pull rate limit was reached (registry-1.docker.io answered toomanyrequests) for the base image. Wait, or sign in to Docker Hub with docker login"
+  elif lf_l=$(lf_build_match 'lanternfish: git is missing or older than [0-9.]*'); [ -n "$lf_l" ]; then
+    lf_why="Debian's ${lf_l#lanternfish: }, the daemon's minimum, so the image would not work"
+  elif lf_h=$(lf_build_match '([a-z0-9-]+\.)*debian\.org'); [ -n "$lf_h" ] &&
+    grep -qiE 'Failed to fetch|Temporary failure resolving|Could not resolve|Unable to connect|Could not connect|Connection (timed out|refused|failed)|Err:[0-9]' "$lf_tmp/build.log"; then
+    lf_why="could not reach $lf_h (Debian's package servers) for git, ca-certificates and tini. Check that the Docker engine can reach it (its network, proxy and firewall)"
+  elif lf_h=$(lf_build_match '(registry-1|auth|index|production\.cloudflare)\.docker\.(io|com)'); [ -n "$lf_h" ]; then
+    lf_why="could not reach $lf_h (Docker Hub) for the base image $LF_BASE_IMAGE. Check that the Docker engine can reach it (its network, proxy, firewall and registry mirror)"
+  else
+    lf_why="docker exited ${lf_brc:-without a status}; its output is above"
   fi
-  rm -f "$1.lanternfish-new"
-  {
-    [ ! -f "$1" ] || awk -v n="$lf_iarchive" '$2 != n && $2 != "*" n' "$1"
-    printf '%s  %s\n' "$lf_iwant" "$lf_iarchive"
-  } >"$1.lanternfish-new" && mv -f "$1.lanternfish-new" "$1" || lf_die "could not write $1"
+  lf_die "the image build failed: $lf_why. Nothing was installed and nothing was started; run this again once that is fixed"
 }
 
 lf_run_up() {
-  mkdir "$lf_tmp/docker-bin" && ln -s "$lf_docker" "$lf_tmp/docker-bin/docker" ||
-    lf_die "could not link docker for the quick start"
-  lf_up_path=$lf_tmp/docker-bin:/usr/bin:/bin:/usr/sbin:/sbin:$lf_ddir
   lf_up_args="up --repos $lf_repos${lf_port:+ --port $lf_port}"
   lf_say "running       lanternfish-quickstart $lf_up_args"
   (
-    unset LF_IMAGE LF_PROJECT LF_STATE_DIR
-    LF_IMAGE_DIR=$lf_images
+    unset LF_IMAGE LF_IMAGE_DIR LF_PROJECT LF_STATE_DIR
     PATH=$lf_up_path
-    export LF_IMAGE_DIR PATH
+    export PATH
     set -- up --repos "$lf_repos"
     [ -z "$lf_port" ] || set -- "$@" --port "$lf_port"
     exec "$lf_wrapper" "$@"
@@ -1067,8 +1193,7 @@ lf_rm() {
 }
 
 lf_do_uninstall() {
-  lf_find_sha
-  lf_say "uninstall: links in $lf_bin_dir that point into $lf_root, $lf_root, and what --try put in place"
+  lf_say "uninstall: links in $lf_bin_dir that point into $lf_root, $lf_root, and what --try put in place in your home directory"
   # A quick start that is set up keeps its index and token in Docker, and
   # lanternfish-quickstart is what removes them: never take that away
   # while one is set up.
@@ -1107,10 +1232,6 @@ LF_EOF
   elif [ -e "$lf_wrapper" ] || [ -L "$lf_wrapper" ]; then
     lf_say "left $lf_wrapper: this installer did not write it"
   fi
-  if [ -d "$lf_images" ] && [ ! -L "$lf_images" ]; then
-    lf_sweep_images
-    [ "$lf_dry_run" = 1 ] || rmdir "$lf_images" 2>/dev/null || true
-  fi
   lf_versions=''
   if [ -d "$lf_qroot" ] && [ ! -L "$lf_qroot" ]; then
     for lf_v in "$lf_qroot"/*; do
@@ -1121,36 +1242,6 @@ ${lf_v##*/}" ;;
       esac
     done
   fi
-  # The image archives this installer placed, and only those: its own
-  # record names them with their hashes.
-  if [ -f "$lf_record" ] && [ ! -L "$lf_record" ]; then
-    while IFS=' ' read -r lf_h lf_n; do
-      case "$lf_n" in
-        lanternfish-daemon-*.tar.gz) ;;
-        *) continue ;;
-      esac
-      case "$lf_n" in
-        */* | *[!A-Za-z0-9._-]*) continue ;;
-      esac
-      if [ -f "$lf_images/$lf_n" ] && [ ! -L "$lf_images/$lf_n" ]; then
-        lf_sha256 "$lf_images/$lf_n"
-        if [ "$lf_hash" = "$lf_h" ]; then
-          lf_rm "$lf_images/$lf_n"
-        else
-          lf_say "left $lf_images/$lf_n: it is not the file this installer placed"
-        fi
-      fi
-      if [ -f "$lf_images/IMAGE-SHA256SUMS" ] && [ "$lf_dry_run" != 1 ]; then
-        awk -v n="$lf_n" -v h="$lf_h" '!(($2 == n || $2 == "*" n) && $1 == h)' "$lf_images/IMAGE-SHA256SUMS" >"$lf_images/IMAGE-SHA256SUMS.lanternfish-new" &&
-          mv -f "$lf_images/IMAGE-SHA256SUMS.lanternfish-new" "$lf_images/IMAGE-SHA256SUMS"
-      fi
-    done <"$lf_record"
-    lf_rm "$lf_record"
-    if [ "$lf_dry_run" != 1 ]; then
-      [ -s "$lf_images/IMAGE-SHA256SUMS" ] || rm -f "$lf_images/IMAGE-SHA256SUMS"
-      rmdir "$lf_images" 2>/dev/null || true
-    fi
-  fi
   if [ -d "$lf_qroot" ] && [ ! -L "$lf_qroot" ]; then
     lf_rm "$lf_qroot"
   fi
@@ -1158,9 +1249,12 @@ ${lf_v##*/}" ;;
     lf_rm "$lf_root"
   fi
   [ "$lf_dry_run" = 1 ] || rmdir "$lf_share" 2>/dev/null || true
+  # This script runs no docker command to uninstall: say what stays.
   for lf_v in $lf_versions; do
-    lf_say "note: the Docker image lanternfish/daemon:$lf_v may still be loaded (this script runs no docker command to uninstall); remove it with: docker image rm lanternfish/daemon:$lf_v"
+    lf_say "note: the Docker image lanternfish/daemon:$lf_v stays in Docker (this script runs no docker command to uninstall); remove it with: docker image rm lanternfish/daemon:$lf_v"
   done
+  [ -z "$lf_versions" ] ||
+    lf_say "note: Docker may also keep the Debian base image the build pulled ($LF_BASE_IMAGE) and the build cache; docker image ls and docker builder du show them, docker builder prune removes the cache"
   lf_say "uninstall done (no shell start-up file was ever edited)"
 }
 

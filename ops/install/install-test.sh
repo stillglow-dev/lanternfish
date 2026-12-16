@@ -686,7 +686,7 @@ suite() {
   truth "[$SH] --try: the engine was asked its version, compose, architecture and builder" \
     "$(grep -q '^version --format' "$TMP/docker.log" && grep -q '^compose version' "$TMP/docker.log" && grep -q '^info --format {{.Architecture}}' "$TMP/docker.log" && grep -qx 'buildx inspect default' "$TMP/docker.log"; echo $?)"
   truth "[$SH] --try: docker only builds, inspects and tags: it never loads, pulls, runs or removes" \
-    "$(! grep -vE '^(version|info|context (inspect|show)|compose version|image inspect|buildx (version|inspect|build)|tag) ' "$TMP/docker.log" | grep -q .; echo $?)"
+    "$(! grep -vE '^(version|info|context (inspect|show)|compose version|image inspect|buildx (version|inspect|build)|tag)( |$)' "$TMP/docker.log" | grep -q .; echo $?)"
   g="$(gets good)"; : >"$TMP/docker.log"
   inst good --try "$REPOS"
   check "[$SH] --try re-run: safe" 0 "$rc" "$out" "already installed"
@@ -784,7 +784,7 @@ suite() {
     XENV=("$@"); newhome; : >"$TMP/docker.log"
     inst good --try "$REPOS"
     check "[$SH] build fails ($name): the cause is named" 1 "$rc" "$out" "$p"
-    check "[$SH] build fails ($name): says nothing was installed or started" 1 "$rc" "$out" "nothing was installed and nothing was started"
+    check "[$SH] build fails ($name): says nothing was installed or started" 1 "$rc" "$out" "[Nn]othing was installed and nothing was started"
     truth "[$SH] build fails ($name): nothing written, no up, no image named, no image left, no temporary directory" \
       "$(nothing && ! named && [ -z "$(ls -A "$(E)/ids" 2>/dev/null)" ] && ! grep -q '^compose up' "$TMP/docker.log" && [ -z "$(ls -A "$TMP/t")" ]; echo $?)"
     XENV=()
