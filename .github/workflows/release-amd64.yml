@@ -38,6 +38,28 @@
 #             and in Debian and Ubuntu containers; macOS: the client only
 #             (no Docker on the macOS runners).
 #
+#   homebrew-test  the Homebrew formula, installed with a real Homebrew
+#             (ops/release/homebrew-test.sh local): the formula is made
+#             from this run's MANIFEST by the tap's generator
+#             (scripts/gen-lfrg-formula.py of stillglow-dev/homebrew-tap,
+#             pinned by commit in TAP_COMMIT below, the way the release
+#             maintainer's local step pins it), pointing at this run's
+#             client archives served over HTTPS on 127.0.0.1, put into a
+#             tap of its own and installed from there; then `lfrg
+#             --version`, `brew test`, uninstall, untap, and a check that
+#             nothing of ours is left. On ubuntu-24.04 (x86-64),
+#             ubuntu-24.04-arm and macos-15. GitHub's images have
+#             Homebrew, but not on PATH on the Linux ones (runner-images
+#             Ubuntu2404-Readme.md, 2026-12), so the script runs the brew
+#             it finds at the known places and never one from PATH.
+#   homebrew-published  the input published_formula (off by default)
+#             instead of everything above: no build, no assemble; only
+#             this job runs, `brew install stillglow-dev/tap/lfrg` from
+#             the live tap on the same three runners, `lfrg --version`
+#             equal to the version `brew info` reports, `brew test`,
+#             uninstall, untap, nothing left. It reads the public tap and
+#             changes nothing there.
+#
 # A release carries no Docker image and no Debian package: install.sh
 # --try builds the image on the user's own engine from the server archive
 # (R169), so neither an image archive nor the sources of the image's GPL
@@ -69,9 +91,20 @@ on:
         description: Run the clean-machine install tests on the result
         type: boolean
         default: true
+      published_formula:
+        description: Only check the published Homebrew formula (brew install stillglow-dev/tap/lfrg) on Linux x86-64, Linux arm64 and macOS; build nothing
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+
+env:
+  # The tap commit whose scripts/gen-lfrg-formula.py the homebrew-test job
+  # runs. The generator is another repository's code: it is pinned here by
+  # hand, after reading it, like release-finish.sh's --tap-commit. (Read
+  # the tap's diff before naming a newer commit.)
+  TAP_COMMIT: 7982b50c26f4f3f2cbe8db0f2a291025adc69ad3
 
 concurrency:
   group: release-${{ github.ref }}
@@ -84,6 +117,7 @@ defaults:
 
 jobs:
   linux:
+    if: ${{ !inputs.published_formula }}
     strategy:
       fail-fast: false
       matrix:
@@ -184,6 +218,7 @@ jobs:
           path: ${{ runner.temp }}/artifact/
 
   macos:
+    if: ${{ !inputs.published_formula }}
     runs-on: macos-15
     timeout-minutes: 60
     env:
@@ -238,6 +273,7 @@ jobs:
 
   assemble:
     needs: [linux, macos]
+    if: ${{ !inputs.published_formula }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     outputs:
@@ -330,3 +366,65 @@ jobs:
           # MODE is one of the fixed matrix values above, split on purpose.
           # shellcheck disable=SC2086
           ops/install/clean-machine.sh --release "$RUNNER_TEMP/rel/release" --throwaway-key $MODE
+
+  homebrew-test:
+    needs: assemble
+    if: ${{ !inputs.published_formula }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+          - runner: ubuntu-24.04-arm
+          - runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: the tap, at the pinned commit (its generator makes the formula)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: stillglow-dev/homebrew-tap
+          ref: ${{ env.TAP_COMMIT }}
+          path: tap
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.assemble.outputs.artifact }}
+          path: ${{ runner.temp }}/rel
+      - name: runner facts
+        run: |
+          set -x
+          uname -m; df -h /
+          echo "VERSION=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)" >> "$GITHUB_ENV"
+          git -C tap rev-parse HEAD
+      - name: install the formula made from this release, test, uninstall
+        run: |
+          mkdir -p "$RUNNER_TEMP/logs"
+          ops/release/homebrew-test.sh local --release "$RUNNER_TEMP/rel/release" --tap "$GITHUB_WORKSPACE/tap" --tap-commit "$TAP_COMMIT" --version "$VERSION" 2>&1 | tee "$RUNNER_TEMP/logs/homebrew-test.log"
+
+  homebrew-published:
+    if: ${{ inputs.published_formula }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+          - runner: ubuntu-24.04-arm
+          - runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: runner facts
+        run: |
+          set -x
+          uname -m; df -h /
+      - name: install the published formula, test, uninstall
+        run: |
+          mkdir -p "$RUNNER_TEMP/logs"
+          ops/release/homebrew-test.sh published 2>&1 | tee "$RUNNER_TEMP/logs/homebrew-published.log"
