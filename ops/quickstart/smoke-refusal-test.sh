@@ -56,11 +56,15 @@ chmod +x "$T/pybin/python3"
 # A git that fails: the smoke's first step after it starts containers
 # (the fixtures) stops there.
 mkdir -p "$T/gitfail" && printf '#!/bin/sh\nexit 1\n' >"$T/gitfail/git" && chmod +x "$T/gitfail/git"
-# A call that removes, stops, builds, pulls, names, loads, connects or
-# records anything (everything but a listing or a check).
-CHANGING='(^| )(rm|rmi|down|destroy|stop|restart|prune|kill|events|build|buildx|run|up|start|create|pull|push|tag|load|import|commit|connect|disconnect)( |$)'
+# A call that removes, stops, pauses, builds, pulls, names, loads,
+# connects, runs or copies anything in a container, or records anything
+# (everything but a listing or a check).
+CHANGING='(^| )(rm|rmi|down|destroy|stop|restart|prune|kill|events|build|buildx|run|exec|cp|rename|update|pause|unpause|up|start|create|pull|push|tag|load|import|commit|connect|disconnect)( |$)'
 for c in 'rm -f x' 'rmi x' 'image rm x' 'pull debian' 'tag a b' 'restart c' 'load -i f' 'network disconnect n c' \
   'network connect n c' 'compose -p p down' 'events --since 1' 'buildx build .'; do
+  if grep -qE "$CHANGING" <<<"$c"; then ok "a changing call is flagged: $c"; else bad "a changing call is not flagged: $c"; fi
+done
+for c in 'exec c sh' 'cp f c:/f' 'container cp f c:/f' 'rename a b' 'update --memory 1g c' 'pause c' 'unpause c'; do
   if grep -qE "$CHANGING" <<<"$c"; then ok "a changing call is flagged: $c"; else bad "a changing call is not flagged: $c"; fi
 done
 for c in 'ps -a --no-trunc --format {{.ID}}' 'images --no-trunc --format {{.ID}}\t{{.Repository}}:{{.Tag}}' \
@@ -139,8 +143,23 @@ if grep -qE "$CHANGING" "$T/snap-pre/calls"; then bad "snap-pre: a changing call
 new snap-before; echo 2 >"$T/snap-before/ps-fail-from"
 run_case snap-before lf-install
 expect_stopped snap-before "GUARD: could not list the Docker objects"
-if grep -q '^compose ' "$T/snap-before/calls" | grep -v 'compose version'; then :; fi
-if grep -E "$CHANGING" "$T/snap-before/calls" | grep -qvE '^(events |compose -p lf-install |ps -aq |volume ls -q |network ls -q )'; then
+# The changing calls of CALLS beyond the event stream the guard reads and
+# the cleanup's own compose down (quickstart.sh destroy).
+beyond_cleanup() {
+  grep -E "$CHANGING" "$1" | grep -vE '^events --since [0-9]+ --format [^;&|]*$' |
+    grep -vxF "compose -p lf-install --profile tools -f $HERE/compose.yaml down --volumes --remove-orphans"
+}
+for c in 'compose -p lf-install up -d' 'compose -p lf-install run --rm git' 'compose -p lf-install --profile tools -f /elsewhere/compose.yaml down --volumes --remove-orphans' \
+  "compose -p lf-install --profile tools -f $HERE/compose.yaml down --volumes --remove-orphans --rmi all" 'events x; rm -f c' 'volume rm v'; do
+  printf '%s\n' "$c" >"$T/sample"
+  if beyond_cleanup "$T/sample" >/dev/null; then ok "beyond the cleanup: $c"; else bad "taken for the cleanup: $c"; fi
+done
+for c in "compose -p lf-install --profile tools -f $HERE/compose.yaml down --volumes --remove-orphans" \
+  'events --since 1797438714 --format {{json .}} --filter type=container'; do
+  printf '%s\n' "$c" >"$T/sample"
+  if beyond_cleanup "$T/sample" >/dev/null; then bad "the cleanup taken for more: $c"; else ok "the cleanup: $c"; fi
+done
+if beyond_cleanup "$T/snap-before/calls" >/dev/null; then
   bad "snap-before: a changing call beyond the event stream and the cleanup"; sed 's/^/     | /' "$T/snap-before/calls"
 else ok "snap-before: nothing changed beyond the event stream and the cleanup"; fi
 
