@@ -15,10 +15,22 @@ The code is Apache-2.0.
 
 ## Quick start
 
-To try lanternfish on your own code, on one machine with Docker (Docker
-Desktop, or Docker Engine 28.0 or later on Linux) and the image loaded.
-Use a `git clone` of this repository (a zip download does not work: the
-build reads the commit from git):
+The `lfrg` client on macOS or Linux, from the Homebrew tap:
+
+```bash
+brew install stillglow-dev/tap/lfrg
+```
+
+From the next release on, the site's install script installs the client
+and, with `--try DIR`, the quick start as well: it downloads the signed
+release, builds the server's Docker image on your own engine from the
+signed server archive, and starts it on the git repositories in `DIR`
+(operator guide §1.1). Nothing is published at that address yet.
+
+Until then, to try lanternfish on your own code, on one machine with
+Docker (Docker Desktop, or Docker Engine 28.0 or later on Linux) and the
+image loaded, use a `git clone` of this repository (a zip download does
+not work: the build reads the commit from git):
 
 ```bash
 scripts/release.sh --image                        # from a clone: build the image
@@ -38,8 +50,9 @@ carried-in image archive (with its `IMAGE-SHA256SUMS`) in
 `~/.local/share/lanternfish/images` and `up` loads it after checking the sum,
 instead of building. `scripts/release.sh --image-archive` writes such an
 archive for an offline hand-over, loading as `lanternfish/daemon:<version>`.
-A release build also writes a small quick-start archive (`lanternfish-quickstart-<version>.tar.gz`: the script,
-its compose files and the operator guide). Neither is published yet.
+A release also carries a small quick-start archive (`lanternfish-quickstart-<version>.tar.gz`: the script,
+its compose files and the operator guide), which the install script uses;
+no release carries an image archive.
 
 `scripts/release.sh --image` needs Docker with buildx and network access (the
 pinned base images, rustup, apt and crates.io), and takes some minutes. It

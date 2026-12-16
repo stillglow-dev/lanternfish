@@ -52,7 +52,12 @@ umask 077
 export LC_ALL=C
 
 HERE="$(cd "$(dirname "$0")" && pwd -P)"
+# The name the commands it prints use: its own path, or, run through the
+# installer's wrapper (which sets LF_QUICKSTART_CMD to exactly this), the
+# wrapper's name. Any other value is ignored.
 ME="$0"
+[[ "${LF_QUICKSTART_CMD:-}" != lanternfish-quickstart ]] || ME=lanternfish-quickstart
+unset LF_QUICKSTART_CMD
 # Stamped with the release version when the release tarball is built
 # (ops/release/build-inner.sh); from a checkout, read from Cargo.toml.
 LF_VERSION_DEFAULT="@LF_VERSION@"

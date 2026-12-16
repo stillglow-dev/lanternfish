@@ -567,6 +567,35 @@ fn help_exits_zero_on_stdout_and_a_bad_command_does_not() {
     assert_eq!(qs(&["bogus"]).status.code(), Some(1));
 }
 
+// ------------------------------------------- 7. the name it tells you to run
+
+fn qs_as(args: &[&str], cmd: Option<&str>) -> String {
+    let mut c = Command::new("/bin/bash");
+    c.arg(root().join("ops/quickstart/quickstart.sh"))
+        .args(args)
+        .env("HOME", "/nonexistent")
+        .env_remove("LF_QUICKSTART_CMD");
+    if let Some(v) = cmd {
+        c.env("LF_QUICKSTART_CMD", v);
+    }
+    String::from_utf8_lossy(&c.output().unwrap().stderr).into_owned()
+}
+
+#[test]
+fn through_the_installed_wrapper_it_names_the_wrapper() {
+    // The installer's wrapper sets LF_QUICKSTART_CMD=lanternfish-quickstart:
+    // the commands it prints are then the ones the installer names.
+    let err = qs_as(&["up", "--bogus"], Some("lanternfish-quickstart"));
+    assert!(err.contains("(see lanternfish-quickstart --help)"), "{err}");
+    // Run directly, it names its own path.
+    let err = qs_as(&["up", "--bogus"], None);
+    assert!(err.contains("quickstart.sh --help)"), "{err}");
+    // Any other value is ignored, not printed.
+    let err = qs_as(&["up", "--bogus"], Some("rm -rf ~; lanternfish-quickstart"));
+    assert!(err.contains("quickstart.sh --help)"), "{err}");
+    assert!(!err.contains("rm -rf"), "{err}");
+}
+
 // ------------------------------------------------- 8. GitHub SSH clone
 
 #[test]
