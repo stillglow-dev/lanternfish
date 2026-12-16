@@ -17,9 +17,13 @@
 # the fixture repository holds (exit 0, its line), a search for a symbol
 # nobody holds (exit 1: complete, no match), --try again and the search
 # again, `lanternfish-quickstart destroy --yes`; then --uninstall. At the
-# end HOME must hold exactly what it held at the start (the test's own
-# repository removed first); empty standard directories (.local, .local/bin,
-# .local/share, .local/state, .config, .cache) are listed but allowed. With
+# end HOME must hold exactly what it held at the start, names and the
+# content of every file (the test's own repository removed first); empty
+# standard directories (.local, .local/bin, .local/share, .local/state,
+# .config, .cache) are listed but allowed. Shell start-up files (.profile,
+# .bashrc, .zshrc) are made first when HOME has none, so an edit of one
+# shows. TMPDIR (or /tmp) must hold at the end what it held at the start
+# (the installer stages its downloads there). With
 # TRY, the Docker engine must also hold what it held at the start once the
 # image lanternfish/daemon:VERSION, which uninstall leaves by design, is
 # removed (the caller checked it was not loaded before).
@@ -27,7 +31,9 @@ set -u
 [ "$#" = 3 ] || { echo "usage: clean-machine-steps.sh BASE VERSION TRY" >&2; exit 2; }
 base=$1 v=$2 try=$3
 [ "$(id -u)" != 0 ] || { echo "clean-machine-steps.sh: run as a user other than root" >&2; exit 2; }
-L=$(mktemp -d "${TMPDIR:-/tmp}/lfcm-steps.XXXXXX") || exit 2
+tmpd=${TMPDIR:-/tmp}
+tmpd=${tmpd%/}
+L=$(mktemp -d "$tmpd/lfcm-steps.XXXXXX") || exit 2
 checks=0 fails=0
 ok() { checks=$((checks + 1)); echo "ok   $1"; }
 bad() { # name [log]
@@ -43,7 +49,18 @@ install_run() { # log, then installer arguments
   curl -fsSL "$base/install.sh" -o "$L/install.sh" >"$l" 2>&1 || return 90
   cat "$L/install.sh" | sh -s -- "$@" >>"$l" 2>&1
 }
-snap_home() { (cd "$HOME" && find . -mindepth 1 -print | LC_ALL=C sort); }
+# Every entry under HOME, one per line; a regular file with its cksum, so
+# a changed file shows as one line gone and one new.
+snap_home() {
+  (cd "$HOME" && find . -mindepth 1 -print | LC_ALL=C sort | while IFS= read -r p; do
+    if [ -f "$p" ] && [ ! -L "$p" ]; then
+      printf '%s  cksum %s\n' "$p" "$(cksum <"$p" | awk '{ print $1 "-" $2 }')"
+    else
+      printf '%s\n' "$p"
+    fi
+  done)
+}
+snap_tmp() { find "$tmpd" -mindepth 1 -maxdepth 1 ! -path "$L" -print 2>/dev/null | LC_ALL=C sort; }
 snap_docker() {
   echo "containers"; docker ps -aq --no-trunc | LC_ALL=C sort
   echo "volumes"; docker volume ls -q | LC_ALL=C sort
@@ -57,7 +74,12 @@ if [ "$try" = 1 ]; then
     { bad "docker and its compose plugin answer" "$L/docker.txt"; exit 1; }
   snap_docker >"$L/docker.before"
 fi
+for f in .profile .bashrc .zshrc; do
+  [ -e "$HOME/$f" ] || [ -L "$HOME/$f" ] ||
+    printf '# clean-machine test: this file must stay as it is\n' >"$HOME/$f"
+done
 snap_home >"$L/home.before"
+snap_tmp >"$L/tmp.before"
 
 # --- the client ----------------------------------------------------------------
 install_run "$L/1.log"; rc=$?
@@ -114,7 +136,8 @@ snap_home >"$L/home.after"
 # The standard directories an installer may create and leave, when they
 # hold nothing but each other (empty).
 xdg() { case "$1" in ./.local | ./.local/bin | ./.local/share | ./.local/state | ./.config | ./.cache) return 0 ;; esac; return 1; }
-for p in $(LC_ALL=C comm -13 "$L/home.before" "$L/home.after"); do
+LC_ALL=C comm -13 "$L/home.before" "$L/home.after" >"$L/new"
+while IFS= read -r p; do
   if xdg "$p" && [ -d "$HOME/$p" ] && [ ! -L "$HOME/$p" ]; then
     inner_ok=1
     for q in $(cd "$HOME" && find "$p" -mindepth 1 -print); do
@@ -123,12 +146,19 @@ for p in $(LC_ALL=C comm -13 "$L/home.before" "$L/home.after"); do
     if [ "$inner_ok" = 1 ]; then echo "note: empty directory left: ~/${p#./}"; continue; fi
   fi
   echo "$p" >>"$L/left"
-done
+done <"$L/new"
 LC_ALL=C comm -23 "$L/home.before" "$L/home.after" | sed 's/^/removed: /' >>"$L/left"
 if [ -s "$L/left" ]; then
   bad "nothing left in HOME" "$L/left"
 else
   ok "nothing left in HOME"
+fi
+snap_tmp >"$L/tmp.after"
+LC_ALL=C comm -13 "$L/tmp.before" "$L/tmp.after" >"$L/tmp.left"
+if [ -s "$L/tmp.left" ]; then
+  bad "nothing left in TMPDIR ($tmpd)" "$L/tmp.left"
+else
+  ok "nothing left in TMPDIR ($tmpd)"
 fi
 if [ "$try" = 1 ]; then
   if docker image inspect "lanternfish/daemon:$v" >/dev/null 2>&1; then

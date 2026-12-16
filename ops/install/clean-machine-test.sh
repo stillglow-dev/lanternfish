@@ -2,7 +2,9 @@
 # Tests of ops/install/clean-machine.sh itself, in its host mode without
 # --try (no Docker): on fixture releases whose client is a small shell
 # script, it must pass a good release and fail one whose lfrg reports
-# another version, or leaves a file in HOME that uninstall does not remove.
+# another version, leaves a file in HOME that uninstall does not remove,
+# edits an existing shell start-up file, leaves a directory in TMPDIR, or
+# leaves an empty ~/.config/lanternfish (the quick start's own directory).
 # A release with no MANIFEST.sig is refused unless --throwaway-key is
 # given. Everything is local: throwaway keys and certificate, a server on
 # 127.0.0.1, a temporary HOME.
@@ -85,7 +87,21 @@ echo "lfrg 9.9.9"'
 LITTER='#!/bin/sh
 mkdir -p "$HOME/.cache/lfrg-litter" && echo x >"$HOME/.cache/lfrg-litter/x"
 echo "lfrg %V%"'
+# Leftovers the check must see: an edit of an existing shell start-up
+# file, a directory left in TMPDIR, an empty ~/.config/lanternfish.
+EDITRC='#!/bin/sh
+echo "export PATH=\$HOME/.local/bin:\$PATH" >>"$HOME/.profile"
+echo "lfrg %V%"'
+TMPLITTER='#!/bin/sh
+mkdir -p "${TMPDIR:-/tmp}/lanternfish-install.left"
+echo "lfrg %V%"'
+EMPTYCFG='#!/bin/sh
+mkdir -p "$HOME/.config/lanternfish"
+echo "lfrg %V%"'
 python3 -I "$TMP/mkrel.py" "$TMP/good" 0.4.0 "$GOOD"
+python3 -I "$TMP/mkrel.py" "$TMP/editrc" 0.4.0 "$EDITRC"
+python3 -I "$TMP/mkrel.py" "$TMP/tmplitter" 0.4.0 "$TMPLITTER"
+python3 -I "$TMP/mkrel.py" "$TMP/emptycfg" 0.4.0 "$EMPTYCFG"
 python3 -I "$TMP/mkrel.py" "$TMP/other" 0.4.0 "$OTHER"
 python3 -I "$TMP/mkrel.py" "$TMP/litter" 0.4.0 "$LITTER"
 run() { out="$(bash "$CM" "$@" 2>&1 </dev/null)"; rc=$?; }
@@ -97,12 +113,22 @@ check "host, client only: lfrg --version is checked" 0 "$rc" "$out" "ok   lfrg -
 check "host, client only: the re-run is checked" 0 "$rc" "$out" "ok   client install again"
 check "host, client only: uninstall is checked" 0 "$rc" "$out" "ok   uninstall"
 check "host, client only: HOME is checked for leftovers" 0 "$rc" "$out" "ok   nothing left in HOME"
+check "host, client only: TMPDIR is checked for leftovers" 0 "$rc" "$out" "ok   nothing left in TMPDIR"
 check "host, client only: --try is said to be skipped" 0 "$rc" "$out" "not tested: --try"
 run --release "$TMP/other" --throwaway-key host
 check "host: an lfrg of another version fails" 1 "$rc" "$out" "FAIL lfrg --version is 0.4.0"
 run --release "$TMP/litter" --throwaway-key host
 check "host: a file left in HOME fails" 1 "$rc" "$out" "FAIL nothing left in HOME"
 check "host: the leftover is named" 1 "$rc" "$out" "lfrg-litter"
+run --release "$TMP/editrc" --throwaway-key host
+check "host: an edit of ~/.profile fails" 1 "$rc" "$out" "FAIL nothing left in HOME"
+check "host: the edited file is named" 1 "$rc" "$out" "^    \./\.profile  cksum"
+run --release "$TMP/tmplitter" --throwaway-key host
+check "host: a directory left in TMPDIR fails" 1 "$rc" "$out" "FAIL nothing left in TMPDIR"
+check "host: the TMPDIR leftover is named" 1 "$rc" "$out" "lanternfish-install.left"
+run --release "$TMP/emptycfg" --throwaway-key host
+check "host: an empty ~/.config/lanternfish left fails" 1 "$rc" "$out" "FAIL nothing left in HOME"
+check "host: the empty directory is named" 1 "$rc" "$out" "^    \./\.config/lanternfish\$"
 run --release "$TMP/good" host
 check "host: an unsigned release without --throwaway-key is refused" 2 "$rc" "$out" "MANIFEST.sig"
 run --release "$TMP/good" --throwaway-key
