@@ -72,6 +72,19 @@ install -m 0644 docs/reference-config.md "$STAGE/reference-config.md"
 install -m 0644 docs/operator-guide.md "$STAGE/operator-guide.md"
 install -m 0644 ops/release/lanternfish.service "$STAGE/lanternfish.service"
 install -m 0644 ops/release/gitconfig "$STAGE/gitconfig"
+# The Dockerfile install.sh --try builds the image with, on the user's
+# engine, from this archive's files: the release image's runtime stage
+# (ops/release/runtime.Dockerfile), stamped with this build's version,
+# commit and source date, so it needs no --build-arg.
+sed -e "s/^ARG LF_VERSION=@LF_VERSION@$/ARG LF_VERSION=${LF_VERSION}/" \
+  -e "s/^ARG LANTERNFISH_GIT_COMMIT=@LANTERNFISH_GIT_COMMIT@$/ARG LANTERNFISH_GIT_COMMIT=${LANTERNFISH_GIT_COMMIT}/" \
+  -e "s/^ARG SOURCE_DATE_EPOCH=@SOURCE_DATE_EPOCH@$/ARG SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}/" \
+  ops/release/runtime.Dockerfile >"$STAGE/Dockerfile"
+for a in "LF_VERSION=${LF_VERSION}" "LANTERNFISH_GIT_COMMIT=${LANTERNFISH_GIT_COMMIT}" "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}"; do
+  [[ "$(grep -cx "ARG $a" "$STAGE/Dockerfile")" == 1 ]] || { echo "build-inner.sh: the Dockerfile is not stamped with $a" >&2; exit 1; }
+done
+! grep -q '@[A-Z_]*@' "$STAGE/Dockerfile" || { echo "build-inner.sh: a placeholder is left in the Dockerfile" >&2; exit 1; }
+chmod 0644 "$STAGE/Dockerfile"
 # The quick start (design notes, not published): the script, with the
 # image tag it defaults to stamped in, and its compose files. The smoke
 # (ops/quickstart/smoke.sh) needs a checkout and is not shipped.

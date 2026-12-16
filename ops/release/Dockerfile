@@ -72,11 +72,15 @@ ARG SOURCE_DATE_EPOCH
 ARG LANTERNFISH_GIT_COMMIT
 ARG LF_VERSION
 # git (>= 2.46, MIN_GIT: reftable, refs migrate; trixie ships 2.47), CA roots for https
-# hosts, tini to reap git grandchildren. No shell tools are added. The
+# hosts, tini to reap git grandchildren. No shell tools are added. A git
+# below MIN_GIT fails the build. The
 # Debian packages' copyright files stay in /usr/share/doc (the image
 # redistributes git, tini and the base system); the rest of the docs go.
+# This stage and ops/release/runtime.Dockerfile (the image install.sh
+# --try builds from the server archive) are held equal by a test.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends git ca-certificates tini \
+ && git --version | awk '{ split($3, v, "."); ok = (v[1] + 0 > 2 || (v[1] + 0 == 2 && v[2] + 0 >= 46)) } END { if (!ok) { print "lanternfish: git is missing or older than 2.46, the minimum of lanternfish-daemon (MIN_GIT)" > "/dev/stderr"; exit 1 } }' \
  && rm -rf /var/lib/apt/lists/* /usr/share/man /var/cache/apt/* /var/log/apt /var/log/dpkg.log \
  && find /usr/share/doc -mindepth 1 ! -type d ! -name copyright -delete \
  && groupadd --system --gid 10001 lanternfish \
