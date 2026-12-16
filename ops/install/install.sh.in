@@ -966,6 +966,15 @@ lf_remove_stale() {
 }
 
 lf_cleanup() {
+  # A build still running (this script was stopped alone, not with its
+  # process group): stop it, so it loads nothing.
+  if [ -n "${lf_tmp:-}" ] && [ -s "$lf_tmp/build.pid" ] && [ ! -e "$lf_tmp/build.rc" ]; then
+    lf_p=$(sed -n '1p' "$lf_tmp/build.pid")
+    case "$lf_p" in
+      '' | *[!0-9]*) ;;
+      *) kill -TERM "$lf_p" 2>/dev/null || true ;;
+    esac
+  fi
   # An image this run built and has not named (a failed check, an
   # interruption): removed, if it is still untagged.
   if [ -n "${lf_built_id:-}" ]; then
@@ -1080,22 +1089,28 @@ lf_build_image() {
   chmod 0644 "$lf_ctx/Dockerfile" "$lf_ctx/gitconfig" "$lf_ctx/LICENSE" "$lf_ctx/NOTICE" "$lf_ctx/THIRD-PARTY-LICENSES.md" "$lf_ctx/THIRD-PARTY-LICENSE-TEXTS.txt" || lf_die "chmod failed"
   lf_say "building      $lf_image_name for linux/$lf_engine_arch (the build's output follows)"
   # The output, made printable, is shown and kept to name a failure.
+  # docker notes its process id first (build.pid), so that a stop of this
+  # script alone also stops the build (lf_cleanup). The pipeline runs in
+  # the background and is waited for: a trap waits for a foreground
+  # command to end, but interrupts wait.
   (
     unset DOCKER_DEFAULT_PLATFORM BUILDX_BUILDER DOCKER_BUILDKIT BUILDKIT_PROGRESS
     PATH=$lf_up_path
     export PATH
     if [ "$lf_builder" = buildx ]; then
-      "$lf_docker" buildx build --builder "$lf_ctxname" --platform "linux/$lf_engine_arch" --load \
+      set -- buildx build --builder "$lf_ctxname" --platform "linux/$lf_engine_arch" --load \
         --provenance=false --sbom=false --progress=plain --iidfile "$lf_tmp/iid" \
-        --file "$lf_ctx/Dockerfile" "$lf_ctx" </dev/null 2>&1
+        --file "$lf_ctx/Dockerfile" "$lf_ctx"
     else
       DOCKER_BUILDKIT=0
       export DOCKER_BUILDKIT
-      "$lf_docker" build --force-rm --platform "linux/$lf_engine_arch" --iidfile "$lf_tmp/iid" \
-        --file "$lf_ctx/Dockerfile" "$lf_ctx" </dev/null 2>&1
+      set -- build --force-rm --platform "linux/$lf_engine_arch" --iidfile "$lf_tmp/iid" \
+        --file "$lf_ctx/Dockerfile" "$lf_ctx"
     fi
+    /bin/sh -c 'echo "$$" >"$1" && shift && exec "$@"' lf-build "$lf_tmp/build.pid" "$lf_docker" "$@" </dev/null 2>&1
     echo "$?" >"$lf_tmp/build.rc"
-  ) | tr -c '\n -~' '?' | cut -c1-300 | tee "$lf_tmp/build.log" | sed 's/^/  | /'
+  ) | tr -c '\n -~' '?' | cut -c1-300 | tee "$lf_tmp/build.log" | sed 's/^/  | /' &
+  wait "$!"
   lf_brc=$(cat "$lf_tmp/build.rc" 2>/dev/null) || lf_brc=''
   [ "$lf_brc" = 0 ] || lf_build_failed
   lf_iid=$(sed -n '1p' "$lf_tmp/iid" 2>/dev/null) || lf_iid=''

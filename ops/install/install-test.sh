@@ -1054,6 +1054,19 @@ b"
   truth "[$SH] interrupted during the image build: it stopped (exit $rc)" "$([ "$rc" != 0 ] && [ -s "$(E)/build" ]; echo $?)"
   truth "[$SH] interrupted during the build: nothing installed, no image, no temporary directory left" \
     "$(nothing && ! named && [ -z "$(ls -A "$(E)/ids")" ] && [ -z "$(ls -A "$TMP/t")" ]; echo $?)"
+  # the installer's shell alone stopped (not its process group): it stops the build
+  newhome; : >"$TMP/docker.log"
+  (cd "$TMP/cwd" && exec env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
+    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" FD_BUILD_SLEEP=3 $SH "$TMP/s/good.sh" --try "$REPOS" \
+    >"$TMP/int.out" 2>&1 </dev/null) &
+  n=$!
+  for _ in $(seq 1 150); do [ -s "$(E)/build" ] && break; sleep 0.1; done
+  sleep 0.3
+  kill -TERM "$n" 2>/dev/null || true
+  wait "$n" && rc=0 || rc=$?
+  sleep 4
+  truth "[$SH] the installer alone stopped during the build: the build stopped too, no image left" \
+    "$([ "$rc" != 0 ] && [ -s "$(E)/build" ] && [ -z "$(ls -A "$(E)/ids")" ] && ! named && nothing && [ -z "$(ls -A "$TMP/t")" ]; echo $?)"
   # the quick start fails to start: files stay, the message says how to go on
   newhome; XENV=(FQ_UP_RC=3)
   inst good --try "$REPOS"
