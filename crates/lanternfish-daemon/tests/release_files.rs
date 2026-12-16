@@ -473,6 +473,21 @@ static_tokens = "{tokens}"
     assert!(!down.status.success(), "{down:?}");
 }
 
+/// The runtime stage's instructions name the quick start only in the one
+/// label that says which `quickstart init` form the image has, once.
+fn runtime_quickstart_violations(runtime: &str) -> Vec<String> {
+    let ins = runtime_instructions(runtime).join("\n");
+    let mut bad = Vec::new();
+    let n = ins.matches(QUICKSTART_TLS_LABEL).count();
+    if n != 1 {
+        bad.push(format!("the label {QUICKSTART_TLS_LABEL} {n} times"));
+    }
+    if ins.replace(QUICKSTART_TLS_LABEL, "").contains("quickstart") {
+        bad.push("the runtime stage names the quick start beyond its label".to_string());
+    }
+    bad
+}
+
 /// The quick start ships in the release tarball and the build context; the
 /// runtime stage does not change (design `install.md` §11); the image
 /// archive recipe writes its own checksum file (§5).
@@ -492,12 +507,52 @@ fn quickstart_files_in_the_release() {
     // Its instructions name the quick start only in the one label that
     // says which `quickstart init` form the image has.
     let runtime = &df[df.rfind("FROM ${RUNTIME}").expect("runtime stage")..];
-    let ins = runtime_instructions(runtime).join("\n");
-    assert_eq!(ins.matches(QUICKSTART_TLS_LABEL).count(), 1);
-    assert!(
-        !ins.replace(QUICKSTART_TLS_LABEL, "").contains("quickstart"),
-        "the runtime stage must stay unchanged"
-    );
+    let bad = runtime_quickstart_violations(runtime);
+    assert!(bad.is_empty(), "{bad:?}");
+    // Any other instruction that names the quick start still fails.
+    let label = format!("{QUICKSTART_TLS_LABEL}\n");
+    assert!(runtime.contains(&label), "the label ends its line");
+    for (what, mutated) in [
+        (
+            "a second quick start label",
+            runtime.replacen(
+                &label,
+                &format!(
+                    "{QUICKSTART_TLS_LABEL} \\\n      dev.lanternfish.quickstart-team=\"1\"\n"
+                ),
+                1,
+            ),
+        ),
+        (
+            "the label twice",
+            runtime.replacen(
+                &label,
+                &format!("{QUICKSTART_TLS_LABEL} \\\n      {QUICKSTART_TLS_LABEL}\n"),
+                1,
+            ),
+        ),
+        (
+            "the label with another value",
+            runtime.replacen(
+                QUICKSTART_TLS_LABEL,
+                "dev.lanternfish.quickstart-tls=\"0\"",
+                1,
+            ),
+        ),
+        (
+            "a copied quick start file",
+            format!("{runtime}COPY ops/quickstart/quickstart.sh /usr/local/bin/\n"),
+        ),
+        (
+            "a quick start command",
+            format!("{runtime}RUN /usr/local/bin/quickstart.sh --help\n"),
+        ),
+    ] {
+        assert!(
+            !runtime_quickstart_violations(&mutated).is_empty(),
+            "{what} was not caught"
+        );
+    }
     let ignore = read("ops/release/Dockerfile.dockerignore");
     assert!(ignore.lines().any(|l| l == "!ops/quickstart/"));
 
