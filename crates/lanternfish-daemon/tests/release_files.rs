@@ -362,6 +362,9 @@ fn scripts_parse() {
             "scripts/release-sign.sh",
             "scripts/release-image-sources.sh",
             "scripts/release-image-sources-test.sh",
+            "scripts/release-installer.sh",
+            "ops/install/install.sh.in",
+            "ops/install/install-test.sh",
         ] {
             let out = Command::new(sh)
                 .arg("-n")
