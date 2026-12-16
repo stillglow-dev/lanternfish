@@ -42,17 +42,18 @@ GitHub dispatches a workflow only when a file of that name is on the default bra
 
 | Job | Runner | What |
 |---|---|---|
-| `linux` (amd64) | `ubuntu-24.04` | `scripts/release.sh --platform linux/amd64 --image-archive`: server and static client tarballs, the image archive, the quick-start archive; the offline container smoke, the unit check, `lfrg --version`; the MANIFEST fragment |
+| `linux` (amd64) | `ubuntu-24.04` | `scripts/release.sh --platform linux/amd64 --image`: server and static client tarballs, the quick-start archive; the image loaded on the runner only, for the offline container smoke and the unit check; `lfrg --version`; the MANIFEST fragment |
 | `linux` (arm64) | `ubuntu-24.04-arm` | the same, natively on arm64 |
 | `macos` | `macos-15` (Apple silicon) | `scripts/release.sh --platform darwin/arm64`: the macOS client |
-| `assemble` | `ubuntu-24.04` | `scripts/release-manifest.sh assemble --complete` and `verify --complete` over the three fragments; `scripts/release-image-sources.sh collect`: the source of every Debian package in both images, from snapshot.debian.org |
+| `assemble` | `ubuntu-24.04` | `scripts/release-manifest.sh assemble --complete` and `verify --complete` over the three fragments |
 | `install-test` | all three | `ops/install/clean-machine.sh` on the result (below), with a throwaway key made in the job |
 
 The result is one artifact, `lanternfish-<version>-unsigned-<commit>`, kept 7 days:
 
 - `release/`: `MANIFEST` and every file it lists (no signature);
-- `image-sources/lanternfish-image-sources-<version>.tar`: the image's Debian sources. It is not listed in the `MANIFEST`, so it is not covered by the signature; its sha256 is in `logs/summary.txt` and in step 4's output;
 - `logs/`.
+
+A release carries no Docker image and no Debian package. `install.sh --try` builds `lanternfish/daemon:<version>` on the user's own Docker engine from the signed server archive (the Debian base pinned by digest, git, ca-certificates and tini from Debian, the release's binaries copied in), so neither an image archive nor the sources of the image's packages is built, kept or published; `verify --complete` refuses a release that lists an image archive. `scripts/release.sh --image-archive` and `scripts/release-image-sources.sh` stay for an offline hand-over only (a site without access to Debian's mirrors, given an image archive and its sources directly; `LF_IMAGE_DIR` in the installer), never for a public release.
 
 Inputs: `reproducible` (build each Linux target twice and require identical `SHA256SUMS`; off by default) and `install_tests` (on by default).
 
@@ -73,15 +74,15 @@ scripts/release-finish.sh --version <version> --key <path to the release key> \
 
 The generator is another repository's code and runs on the machine that holds the release key, so it is pinned by hand: the tap checkout must be at `--tap-commit` and hold no changed or untracked file. When the tap has moved on, read the generator's diff before naming the new commit.
 
-It refuses, and writes nothing, unless: this checkout's workspace version is `<version>`, its `HEAD` is the commit every `BUILDINFO` names, and it has no changed or untracked file; `release/` verifies as the complete release of `<version>` (every asset of the install contract, each sha256, each `BUILDINFO`, the image and quick-start archives read); the image-sources tar is `<version>`'s; the tap checkout is clean and at `--tap-commit`. Then, on a copy: it signs the `MANIFEST` (`scripts/release-sign.sh`) and checks the signature against `allowed_signers`; fills `install.sh` (`scripts/release-installer.sh`) and signs it (`release-sign.sh --installer`); runs the tap's `scripts/gen-lfrg-formula.py` on the signed `MANIFEST`. A `release/` that already holds a `MANIFEST.sig` (signed elsewhere) is checked, not signed again.
+It refuses, and writes nothing, unless: this checkout's workspace version is `<version>`, its `HEAD` is the commit every `BUILDINFO` names, and it has no changed or untracked file; `release/` verifies as the complete release of `<version>` (every asset of the install contract, each sha256, each `BUILDINFO`, the quick-start archive read, and no image archive listed); the tap checkout is clean and at `--tap-commit`. Then, on a copy: it signs the `MANIFEST` (`scripts/release-sign.sh`) and checks the signature against `allowed_signers`; fills `install.sh` (`scripts/release-installer.sh`) and signs it (`release-sign.sh --installer`); runs the tap's `scripts/gen-lfrg-formula.py` on the signed `MANIFEST`. A `release/` that already holds a `MANIFEST.sig` (signed elsewhere) is checked, not signed again.
 
-The output directory holds `release/` (the GitHub release's files, `MANIFEST.sig` included), `image-sources/`, `installer/install.sh` and `install.sh.sig`, `tap/Formula/lfrg.rb`, and `PUBLISH.txt`: the publish commands, also printed. Nothing is run: no tag, no upload, no push.
+The output directory holds `release/` (the GitHub release's files, `MANIFEST.sig` included), `installer/install.sh` and `install.sh.sig`, `tap/Formula/lfrg.rb`, and `PUBLISH.txt`: the publish commands, also printed. Nothing is run: no tag, no upload, no push.
 
 ### 5. Clean-machine tests
 
 The workflow's `install-test` jobs run these on the unsigned artifact, with a throwaway key. Run them again here on the signed result, before publishing: it is the first run with the real signature and the real `allowed_signers`.
 
-`ops/install/clean-machine.sh` serves a release over HTTPS on 127.0.0.1 with a throwaway certificate, fills `install.sh` for that address (the published one differs only in the URL), and runs, as the user under test: the installer piped to `sh`, `lfrg --version`, a re-run, `--try` on a fresh git repository with a search for a symbol only it holds (exit 0, its line) and one nobody holds (exit 1), `--try` again, `lanternfish-quickstart destroy --yes`, `--uninstall`, then checks that nothing is left in `HOME`, in `TMPDIR` (where the installer stages its downloads) or in Docker (the image `lanternfish/daemon:<version>`, which uninstall leaves by design, is removed first). `HOME` is compared by name and by the content of every file; `.profile`, `.bashrc` and `.zshrc` are made first when it has none, so an edit of a shell start-up file shows. Empty `.local`, `.local/bin`, `.local/share`, `.local/state`, `.config` and `.cache` directories are allowed; nothing else, empty or not.
+`ops/install/clean-machine.sh` serves a release over HTTPS on 127.0.0.1 with a throwaway certificate, fills `install.sh` for that address (the published one differs only in the URL), and runs, as the user under test: the installer piped to `sh`, `lfrg --version`, a re-run, `--try` on a fresh git repository with a search for a symbol only it holds (exit 0, its line) and one nobody holds (exit 1), `--try` again, `lanternfish-quickstart destroy --yes`, `--uninstall`, then checks that nothing is left in `HOME`, in `TMPDIR` (where the installer stages its downloads) or in Docker (the image `lanternfish/daemon:<version>`, which uninstall leaves by design, is removed first). `--try` builds that image on the engine under test, so two things stay by design and are named in the output rather than ignored: the Debian base image the installer pins (`LF_BASE_IMAGE` in the `install.sh` served), when the build pulled it, and the build cache, with its size from `docker builder du`. Any other image, container, volume or network that differs fails, and so does a docker listing that does not answer. `HOME` is compared by name and by the content of every file; `.profile`, `.bashrc` and `.zshrc` are made first when it has none, so an edit of a shell start-up file shows. Empty `.local`, `.local/bin`, `.local/share`, `.local/state`, `.config` and `.cache` directories are allowed; nothing else, empty or not.
 
 ```bash
 ops/install/clean-machine.sh --release <out>/release host            # this machine, a temporary HOME, the client only
@@ -90,17 +91,17 @@ ops/install/clean-machine.sh --release <out>/release container ubuntu  # Ubuntu 
 ops/install/clean-machine.sh --release <out>/release container debian --platform linux/amd64  # the other architecture's client, emulated
 ```
 
-`host --try` uses the machine's own Docker engine and refuses one that already holds `lanternfish/daemon:<version>` or a quick start: it is meant for CI runners. `container` makes its own privileged `docker:dind` engine and removes it, its containers and its volumes at the end; the images it pulls (pinned by digest in the script) stay. With an unsigned artifact, `--throwaway-key` signs a copy of the `MANIFEST` with a key made for the run. The script's own checks run without Docker in `ops/install/clean-machine-test.sh` (part of the gate); the script itself is not part of the gate.
+`host --try` uses the machine's own Docker engine and refuses one that already holds `lanternfish/daemon:<version>` or a quick start, or that cannot say whether it does: it is meant for CI runners. `container` makes its own privileged `docker:dind` engine and removes it, its containers and its volumes at the end; the images it pulls (pinned by digest in the script) stay. With an unsigned artifact, `--throwaway-key` signs a copy of the `MANIFEST` with a key made for the run. The script's own checks run without Docker in `ops/install/clean-machine-test.sh` (part of the gate); the script itself is not part of the gate.
 
 ### 6. Publish
 
 Run `PUBLISH.txt` by hand, in its order, stopping at the first failure:
 
-1. **Assets**: the tag `v<version>` on the release commit, pushed; a draft GitHub release from that tag; the files of `release/` uploaded, except the image archives (below); `install.sh` and `install.sh.sig` attached to the draft too (with immutable releases on, a published release's files are fixed, so everything goes on before it is made public); the release made public; `MANIFEST` and `MANIFEST.sig` downloaded back and compared.
+1. **Assets**: the tag `v<version>` on the release commit, pushed; a draft GitHub release from that tag; the files of `release/` uploaded; `install.sh` and `install.sh.sig` attached to the draft too (with immutable releases on, a published release's files are fixed, so everything goes on before it is made public); the release made public; `MANIFEST` and `MANIFEST.sig` downloaded back and compared.
 2. **The installer on the site**, only once the assets are public (it downloads them): `install.sh` and `install.sh.sig` copied to the site at `/install/v<version>/` (immutable: never replaced); `/install.sh` pointed at it with a short-cache redirect; the site deployed; the served bytes compared.
 3. **The formula**, only once the assets are public (Homebrew downloads them): `Formula/lfrg.rb` copied into the tap, committed and pushed.
 
-The image archives contain GPL-licensed Debian packages. How their sources are offered is not decided yet. Until it is, `PUBLISH.txt` prints the upload of the image archives and of the image-sources tar as held (commented out), and they are not published anywhere; the client and the formula do not need them, but `--try` does not work from such a release. With immutable releases on, they cannot be added after the release is made public.
+Nothing else is published: no image archive, no registry image, no source archive (the release carries no Debian package; `--try` builds the image on the user's engine).
 
 ## What is manual
 
@@ -114,15 +115,15 @@ The image archives contain GPL-licensed Debian packages. How their sources are o
 
 ## What has been run, and what has not
 
-Run locally, on an arm64 Mac, from a throwaway checkout whose `allowed_signers` listed a throwaway key: `scripts/release.sh` for linux/arm64 and linux/amd64 (with image archives) and darwin/arm64; the workflow's assemble steps (`assemble --complete`, `verify --complete`, `release-image-sources.sh collect`); `release-finish.sh` with that key and the tap's real generator; `clean-machine.sh` on the result: Debian and Ubuntu containers with `--try` (arm64, in a nested engine), the same with the amd64 client under emulation (the engine and so the image stayed arm64), and the macOS client in a temporary HOME. Every container run then failed one check, "nothing left in HOME": `lanternfish-quickstart destroy` left two empty directories of its own, `~/.config/lanternfish` and `~/.local/state/lanternfish-quickstart`. `destroy` now removes them when nothing else is in them. After that change, from a linux/arm64 and darwin/arm64 build of this change (a throwaway key for the signature): the Debian and Ubuntu arm64 containers with `--try` passed every check, including nothing left in `HOME`, `TMPDIR` and Docker, and so did the macOS client in a temporary HOME. The amd64 client under emulation was not run again after the change.
+Run locally before R169, when a release still carried image archives (`--try` then loaded them), on an arm64 Mac, from a throwaway checkout whose `allowed_signers` listed a throwaway key: `scripts/release.sh` for linux/arm64 and linux/amd64 (with image archives) and darwin/arm64; the workflow's assemble steps (`assemble --complete`, `verify --complete`, `release-image-sources.sh collect`); `release-finish.sh` with that key and the tap's real generator; `clean-machine.sh` on the result: Debian and Ubuntu containers with `--try` (arm64, in a nested engine), the same with the amd64 client under emulation (the engine and so the image stayed arm64), and the macOS client in a temporary HOME. Every container run then failed one check, "nothing left in HOME": `lanternfish-quickstart destroy` left two empty directories of its own, `~/.config/lanternfish` and `~/.local/state/lanternfish-quickstart`. `destroy` now removes them when nothing else is in them. After that change, from a linux/arm64 and darwin/arm64 build of this change (a throwaway key for the signature): the Debian and Ubuntu arm64 containers with `--try` passed every check, including nothing left in `HOME`, `TMPDIR` and Docker, and so did the macOS client in a temporary HOME. The amd64 client under emulation was not run again after the change.
 
 Not tested:
 
 - **The workflow has never run on GitHub.** It cannot run before it is pushed. It was checked with actionlint (with shellcheck) and the repository's static checks (`scripts/test_release_workflow.py`): actions pinned by commit, read-only permissions, no secrets, manual dispatch only, time limits, the runner labels.
-- On GitHub's runners: every job, including the native amd64 and arm64 builds, the `macos-15` build, the image-sources collection there, and every `install-test` job.
+- On GitHub's runners: every job, including the native amd64 and arm64 builds, the `macos-15` build, and every `install-test` job.
 - `clean-machine.sh host --try` (meant for runners; it refuses a machine that holds a quick start), `--try` with an amd64 engine and image, and `--try` on macOS (Docker Desktop).
 - The publish commands in `PUBLISH.txt`: none has been run.
 - A real release key, including a hardware (`sk-ssh-ed25519`) key: only throwaway Ed25519 keys.
 - `brew install` of a formula written by `release-finish.sh` (the tap's generator has its own tests).
 - The clean-machine tests with `XDG_CONFIG_HOME`, `XDG_STATE_HOME` or `XDG_DATA_HOME` set: every run used the default paths.
-- The Docker before-and-after comparison of `clean-machine-steps.sh` has no Docker-free test; it is exercised only by real `--try` runs.
+- The clean-machine `--try` legs with the local build (`install.sh --try` building the image from the server archive) on a full release: the installer's build was run for real in a nested engine, the clean-machine script on it was not. The Docker before-and-after comparison has a Docker-free test of its own (`clean-machine-test.sh`, a fake docker).
