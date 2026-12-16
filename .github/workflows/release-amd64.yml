@@ -1,41 +1,70 @@
-# R84 / R127: build the amd64 release natively on a GitHub x86_64 runner
-# (the server tarball, the client tarball with lfrg, the image archive, all
-# from the pinned builder with the dist profile), smoke-test the image
-# offline, run lfrg on the runner, assemble the unsigned MANIFEST fragment
-# for x86_64-unknown-linux-gnu (scripts/release-manifest.sh), and keep the
-# fragment as a workflow artifact for 3 days. Manual only:
+# The release build: every asset of the install contract, built on native
+# runners, assembled into one complete, UNSIGNED release directory and kept
+# as a workflow artifact. Manual only:
 #   gh workflow run release-amd64.yml --ref <branch>
-# (the file keeps the name main registered, so a lane branch can dispatch
-# its own copy before it lands)
-# Nothing is published or signed: no release, no registry push, no
-# secrets, no key (signing is separate: scripts/release-sign.sh). The
-# smoke uses static test tokens it makes itself and a private git daemon;
-# no code host is called.
+# The file keeps the name main registered when it built only the amd64
+# fragment: GitHub dispatches a workflow only when a file of that name is
+# on the default branch, and then runs the copy on the branch given, so a
+# branch can run this copy before it lands. (Rename it once main has it.)
 #
-# One job, no matrix, a time cap, Linux only. --check-reproducible doubles
-# the build; it is an input, off by default.
+# Jobs:
+#   linux     x86_64 on ubuntu-24.04 and aarch64 on ubuntu-24.04-arm, each
+#             natively (scripts/release.sh, the pinned builder, the dist
+#             profile): the server tarball, the static client tarball, the
+#             image archive and the quick-start archive; the offline
+#             container smoke, the unit check, lfrg on the runner; its
+#             MANIFEST fragment (scripts/release-manifest.sh).
+#   macos     the arm64 macOS client on macos-15 (Apple silicon), natively
+#             (ops/release/build-darwin.sh through release.sh).
+#   assemble  the three fragments into release/: assemble --complete, then
+#             verify --complete (every asset, each sha256, each BUILDINFO,
+#             one commit, the image archives and the quick-start archive
+#             read); then the source of every Debian package in both
+#             images, from snapshot.debian.org, into image-sources/
+#             (scripts/release-image-sources.sh collect). One artifact,
+#             lanternfish-<version>-unsigned-<sha>, kept 7 days: release/,
+#             image-sources/, logs/.
+#   install-test  the clean-machine install tests on that artifact
+#             (ops/install/clean-machine.sh): the installer piped from a
+#             local HTTPS server, the client, --try with a real repository
+#             and a search, a re-run, uninstall with nothing left. The
+#             MANIFEST is signed for the test only, with a throwaway key
+#             made in the job and never kept. Linux: on the runner itself
+#             (--try in its Docker) and in Debian and Ubuntu containers;
+#             macOS: the client only (no Docker on the macOS runners).
 #
-# The image is loaded as lanternfish/daemon:<version>-amd64 (--tag), never
-# as lanternfish/daemon:<version>, the name a quick start runs; the archive
-# it writes is renamed in the file and loads on a site as
-# lanternfish/daemon:<version> (ops/release/image-name.py).
+# Nothing is published or signed with the release key: no release, no tag,
+# no registry push, no secrets, no key. Signing, the filled installer and
+# the Homebrew formula are made by hand from the artifact
+# (scripts/release-finish.sh; docs/releasing.md). The smoke uses static
+# test tokens it makes itself and a private git daemon; no code host is
+# called.
+#
+# Each build loads its image as lanternfish/daemon:<version>-<arch>
+# (--tag), never as lanternfish/daemon:<version>, the name a quick start
+# runs; the archive it writes is renamed in the file and loads on a site
+# as lanternfish/daemon:<version> (ops/release/image-name.py).
 #
 # Actions are pinned by commit SHA; the version is in the comment.
-name: amd64 release (R84)
+name: release (every target, unsigned)
 
 on:
   workflow_dispatch:
     inputs:
       reproducible:
-        description: Build twice and require identical SHA256SUMS
+        description: Build each Linux target twice and require identical SHA256SUMS
         type: boolean
         default: false
+      install_tests:
+        description: Run the clean-machine install tests on the result
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: amd64-release-${{ github.ref }}
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 defaults:
@@ -44,12 +73,24 @@ defaults:
     shell: bash
 
 jobs:
-  amd64:
-    runs-on: ubuntu-latest
-    timeout-minutes: 75
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+            musl: x86_64-unknown-linux-musl
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            musl: aarch64-unknown-linux-musl
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_TERM_COLOR: never
+      ARCH: ${{ matrix.arch }}
+      MUSL: ${{ matrix.musl }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -62,37 +103,37 @@ jobs:
           docker buildx version
           git rev-parse HEAD
           echo "VERSION=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)" >> "$GITHUB_ENV"
-      - name: release build (pinned builder, linux/amd64, image archive)
+      - name: release build (pinned builder, native, image archive)
         env:
           REPRO: ${{ inputs.reproducible }}
         run: |
           mkdir -p "$RUNNER_TEMP/logs"
-          args=(--platform linux/amd64 --image-archive --tag "lanternfish/daemon:${VERSION}-amd64")
+          args=(--platform "linux/${ARCH}" --image-archive --tag "lanternfish/daemon:${VERSION}-${ARCH}")
           if [ "$REPRO" = true ]; then args+=(--check-reproducible); fi
           start=$(date +%s)
           scripts/release.sh "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/logs/release.log"
           echo "release.sh took $(( $(date +%s) - start )) s" | tee -a "$RUNNER_TEMP/logs/release.log"
       - name: image facts
         run: |
-          D="dist/${VERSION}/linux-amd64"
-          { echo "image id: $(docker image inspect -f '{{.Id}}' "lanternfish/daemon:${VERSION}-amd64")"
-            echo "image arch: $(docker image inspect -f '{{.Os}}/{{.Architecture}}' "lanternfish/daemon:${VERSION}-amd64")"
+          D="dist/${VERSION}/linux-${ARCH}"
+          { echo "image id: $(docker image inspect -f '{{.Id}}' "lanternfish/daemon:${VERSION}-${ARCH}")"
+            echo "image arch: $(docker image inspect -f '{{.Os}}/{{.Architecture}}' "lanternfish/daemon:${VERSION}-${ARCH}")"
             echo "daemon ELF: $(bash ops/release/elf-arch.sh "$D/lanternfish-daemon")"
             echo "--- SHA256SUMS"; cat "$D/SHA256SUMS"
             echo "--- IMAGE-SHA256SUMS"; cat "$D/IMAGE-SHA256SUMS"
             echo "--- BUILDINFO.json"; cat "$D/BUILDINFO.json"
             echo "--- files"; ls -l "$D"
           } | tee "$RUNNER_TEMP/logs/image-facts.txt"
-      - name: container smoke (offline, --expect-arch amd64)
+      - name: container smoke (offline)
         run: |
           start=$(date +%s)
-          ops/release/smoke.sh --image "lanternfish/daemon:${VERSION}-amd64" --expect-arch amd64 2>&1 | tee "$RUNNER_TEMP/logs/smoke.log"
+          ops/release/smoke.sh --image "lanternfish/daemon:${VERSION}-${ARCH}" --expect-arch "$ARCH" 2>&1 | tee "$RUNNER_TEMP/logs/smoke.log"
           echo "smoke.sh took $(( $(date +%s) - start )) s" | tee -a "$RUNNER_TEMP/logs/smoke.log"
       - name: unit check (systemd-analyze)
-        run: ops/release/check-unit.sh --image "lanternfish/daemon:${VERSION}-amd64" 2>&1 | tee "$RUNNER_TEMP/logs/check-unit.log"
+        run: ops/release/check-unit.sh --image "lanternfish/daemon:${VERSION}-${ARCH}" 2>&1 | tee "$RUNNER_TEMP/logs/check-unit.log"
       - name: lfrg facts (from the pinned builder, dist profile)
         run: |
-          D="dist/${VERSION}/linux-amd64"
+          D="dist/${VERSION}/linux-${ARCH}"
           { echo "lfrg ELF: $(bash ops/release/elf-arch.sh "$D/lfrg")"
             "$D/lfrg" --version
             echo "--- file (lfrg: static musl, no glibc floor)"; file "$D/lfrg" "$D/lanternfish-daemon" "$D/lanternfish"
@@ -101,11 +142,11 @@ jobs:
             for b in lanternfish-daemon lanternfish; do
               echo "$b $(objdump -T "$D/$b" | grep -o 'GLIBC_[0-9][0-9.]*' | sort -t. -k2,2n -k3,3n -u | tail -1)"
             done
-            echo "--- client archive"; tar -tzvf "$D/lanternfish-client-${VERSION}-x86_64-unknown-linux-musl.tar.gz"
+            echo "--- client archive"; tar -tzvf "$D/lanternfish-client-${VERSION}-${MUSL}.tar.gz"
           } 2>&1 | tee "$RUNNER_TEMP/logs/lfrg.txt"
       - name: manifest fragment (unsigned)
         run: |
-          scripts/release-manifest.sh assemble --out "$RUNNER_TEMP/artifact/fragment" "dist/${VERSION}/linux-amd64" 2>&1 | tee "$RUNNER_TEMP/logs/manifest.txt"
+          scripts/release-manifest.sh assemble --out "$RUNNER_TEMP/artifact/fragment" "dist/${VERSION}/linux-${ARCH}" 2>&1 | tee "$RUNNER_TEMP/logs/manifest.txt"
           scripts/release-manifest.sh verify "$RUNNER_TEMP/artifact/fragment" 2>&1 | tee -a "$RUNNER_TEMP/logs/manifest.txt"
       - name: collect
         if: always()
@@ -116,18 +157,167 @@ jobs:
           A="$RUNNER_TEMP/artifact"
           mkdir -p "$A"
           cp -r "$RUNNER_TEMP/logs" "$A/" 2>/dev/null || true
-          D="dist/${VERSION}/linux-amd64"
+          D="dist/${VERSION}/linux-${ARCH}"
           if [ ! -f "$A/fragment/MANIFEST" ]; then
             mkdir -p "$A/release"
             for f in "$D"/*.tar.gz "$D/SHA256SUMS" "$D/IMAGE-SHA256SUMS" "$D/BUILDINFO.json"; do
-              [ -f "$f" ] && cp "$f" "$A/release/"
+              if [ -f "$f" ]; then cp "$f" "$A/release/"; fi
             done
           fi
           ls -lR "$A"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: amd64-release-${{ github.sha }}
+          name: fragment-linux-${{ matrix.arch }}
           retention-days: 3
-          if-no-files-found: warn
+          if-no-files-found: error
           path: ${{ runner.temp }}/artifact/
+
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: runner facts and toolchain (rust-toolchain.toml)
+        run: |
+          set -x
+          uname -m; sw_vers; df -h /
+          git rev-parse HEAD
+          rustup show active-toolchain || rustup toolchain install
+          rustc -V
+          echo "VERSION=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)" >> "$GITHUB_ENV"
+      - name: release build (native arm64 client)
+        run: |
+          mkdir -p "$RUNNER_TEMP/logs"
+          start=$(date +%s)
+          scripts/release.sh --platform darwin/arm64 2>&1 | tee "$RUNNER_TEMP/logs/release.log"
+          echo "release.sh took $(( $(date +%s) - start )) s" | tee -a "$RUNNER_TEMP/logs/release.log"
+      - name: lfrg facts
+        run: |
+          D="dist/${VERSION}/darwin-arm64"
+          { "$D/lfrg" --version
+            file "$D/lfrg"
+            codesign -dv "$D/lfrg" 2>&1
+            otool -l "$D/lfrg" | grep -A4 LC_BUILD_VERSION
+            echo "--- BUILDINFO.json"; cat "$D/BUILDINFO.json"
+            echo "--- client archive"; tar -tzvf "$D/lanternfish-client-${VERSION}-aarch64-apple-darwin.tar.gz"
+          } 2>&1 | tee "$RUNNER_TEMP/logs/lfrg.txt"
+      - name: manifest fragment (unsigned)
+        run: |
+          scripts/release-manifest.sh assemble --out "$RUNNER_TEMP/artifact/fragment" "dist/${VERSION}/darwin-arm64" 2>&1 | tee "$RUNNER_TEMP/logs/manifest.txt"
+          scripts/release-manifest.sh verify "$RUNNER_TEMP/artifact/fragment" 2>&1 | tee -a "$RUNNER_TEMP/logs/manifest.txt"
+      - name: collect
+        if: always()
+        run: |
+          A="$RUNNER_TEMP/artifact"
+          mkdir -p "$A"
+          cp -r "$RUNNER_TEMP/logs" "$A/" 2>/dev/null || true
+          ls -lR "$A"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: fragment-macos
+          retention-days: 3
+          if-no-files-found: error
+          path: ${{ runner.temp }}/artifact/
+
+  assemble:
+    needs: [linux, macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    outputs:
+      artifact: ${{ steps.name.outputs.artifact }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: version and artifact name
+        id: name
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          VERSION="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "artifact=lanternfish-${VERSION}-unsigned-${SHA}" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: fragment-*
+          path: ${{ runner.temp }}/in
+      - name: assemble and verify the complete release
+        run: |
+          IN="$RUNNER_TEMP/in" A="$RUNNER_TEMP/artifact"
+          mkdir -p "$A/logs"
+          for f in linux-amd64 linux-arm64 macos; do
+            [ -f "$IN/fragment-$f/fragment/MANIFEST" ] || { echo "no fragment from $f" >&2; exit 1; }
+          done
+          scripts/release-manifest.sh assemble --complete --out "$A/release" \
+            "$IN/fragment-linux-amd64/fragment" "$IN/fragment-linux-arm64/fragment" "$IN/fragment-macos/fragment" \
+            2>&1 | tee "$A/logs/assemble.txt"
+          scripts/release-manifest.sh verify --complete "$A/release" 2>&1 | tee -a "$A/logs/assemble.txt"
+          cat "$A/release/MANIFEST"
+      - name: image sources (snapshot.debian.org)
+        run: |
+          A="$RUNNER_TEMP/artifact"
+          EPOCH="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["source_date_epoch"])' "$A/release/BUILDINFO-x86_64-unknown-linux-gnu.json")"
+          scripts/release-image-sources.sh collect --version "$VERSION" --epoch "$EPOCH" --out "$A/image-sources" \
+            "$A/release/lanternfish-daemon-${VERSION}-amd64.tar.gz" "$A/release/lanternfish-daemon-${VERSION}-arm64.tar.gz" \
+            2>&1 | tee "$A/logs/image-sources.txt"
+      - name: summary
+        if: always()
+        run: |
+          A="$RUNNER_TEMP/artifact"
+          { echo "unsigned release ${VERSION} at ${GITHUB_SHA}"
+            ls -l "$A/release" "$A/image-sources" 2>&1
+            (cd "$A" && find release image-sources -type f -exec sha256sum {} + 2>/dev/null | sort -k2)
+          } | tee "$A/logs/summary.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: ${{ steps.name.outputs.artifact }}
+          retention-days: 7
+          if-no-files-found: error
+          path: ${{ runner.temp }}/artifact/
+
+  install-test:
+    needs: assemble
+    if: ${{ inputs.install_tests }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            mode: host --try
+          - runner: ubuntu-24.04
+            mode: container debian
+          - runner: ubuntu-24.04
+            mode: container ubuntu
+          - runner: ubuntu-24.04-arm
+            mode: host --try
+          - runner: ubuntu-24.04-arm
+            mode: container debian
+          - runner: ubuntu-24.04-arm
+            mode: container ubuntu
+          - runner: macos-15
+            mode: host
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.assemble.outputs.artifact }}
+          path: ${{ runner.temp }}/rel
+      - name: clean-machine install test
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          # MODE is one of the fixed matrix values above, split on purpose.
+          # shellcheck disable=SC2086
+          ops/install/clean-machine.sh --release "$RUNNER_TEMP/rel/release" --throwaway-key $MODE
