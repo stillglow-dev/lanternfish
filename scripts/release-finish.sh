@@ -7,8 +7,10 @@
 #
 # ARTIFACT  the workflow's artifact, unpacked: ARTIFACT/release (the
 #           assembled release: MANIFEST and every asset it lists, unsigned,
-#           or already signed elsewhere with MANIFEST.sig beside it) and
-#           ARTIFACT/image-sources/lanternfish-image-sources-X.Y.Z.tar.
+#           or already signed elsewhere with MANIFEST.sig beside it). The
+#           release carries no Docker image and no image sources (R169:
+#           install.sh --try builds the image on the user's own engine from
+#           the server archive); anything else in ARTIFACT is ignored.
 # --key     the release key: an OpenSSH private key file (or an
 #           ed25519-sk handle) listed in ops/release/allowed_signers for
 #           both namespaces, lanternfish-release and lanternfish-installer.
@@ -30,8 +32,9 @@
 #      tap checkout is clean and at --tap-commit;
 #   2. ARTIFACT/release verifies as the complete release of X.Y.Z
 #      (scripts/release-manifest.sh verify --complete: every asset of the
-#      install contract, each sha256, each BUILDINFO, each image and the
-#      quick-start archive read); the image-sources tar is X.Y.Z's;
+#      install contract, each sha256, each BUILDINFO, the quick-start
+#      archive read, and no image archive: an offline hand-over with
+#      images is refused);
 #   3. a copy of the release is signed (scripts/release-sign.sh) unless it
 #      holds MANIFEST.sig already; either way the signature is checked
 #      against ops/release/allowed_signers (principal
@@ -46,13 +49,11 @@
 #      (assets, then the installer, then the formula). The installer files
 #      are attached to the draft release with the assets, before it is made
 #      public (with immutable releases a published release's files are
-#      fixed); the site publishes the installer in step 2. The image
-#      archives' upload is printed as held (commented out): how the
-#      sources of their GPL-licensed packages are offered is not decided.
+#      fixed); the site publishes the installer in step 2.
 #
 # OUT holds release/ (the files of the GitHub release, MANIFEST.sig
-# included), image-sources/, installer/install.sh and install.sh.sig,
-# tap/Formula/lfrg.rb and PUBLISH.txt. Nothing is published, pushed,
+# included), installer/install.sh and install.sh.sig, tap/Formula/lfrg.rb
+# and PUBLISH.txt. Nothing is published, pushed,
 # tagged or uploaded: this script runs no gh, no git command that writes,
 # no curl. The input ARTIFACT is never changed.
 #
@@ -102,9 +103,8 @@ die() { echo "release-finish.sh: $*; nothing written" >&2; exit 1; }
 OUT_PARENT="$(cd "$(dirname "$OUT")" 2>/dev/null && pwd -P)" || die "the parent of $OUT does not exist"
 OUT="$OUT_PARENT/$(basename "$OUT")"
 REL="$ART/release"
-SRCS="$ART/image-sources/lanternfish-image-sources-$VERSION.tar"
 
-# --- 1. the version, then this checkout ---------------------------------------
+# --- 1, 2. the version, this checkout, the release ---------------------------------------
 [[ -d "$REL" && ! -L "$REL" ]] || die "no release directory $REL (the workflow artifact's release/)"
 [[ -f "$REL/MANIFEST" && ! -L "$REL/MANIFEST" ]] || die "no MANIFEST in $REL"
 head="$(head -1 "$REL/MANIFEST")"
@@ -139,35 +139,13 @@ TAP_COMMIT="$(git -C "$TAP_ABS" rev-parse HEAD 2>/dev/null)" || die "--tap $TAP 
 tdirty="$(git -C "$TAP_ABS" status --porcelain --untracked-files=normal 2>/dev/null)" || die "git status failed in $TAP_ABS"
 [[ -z "$tdirty" ]] || { printf '%s\n' "$tdirty" >&2; die "the tap checkout is not clean (above): the generator run must be the one at --tap-commit"; }
 
-# --- 2. the image sources --------------------------------------------------------
-[[ -f "$SRCS" && ! -L "$SRCS" ]] || die "no $SRCS (the workflow artifact's image-sources/)"
-python3 -I - "$SRCS" "lanternfish-image-sources-$VERSION" <<'PY' || die "$SRCS is not the image sources of $VERSION"
-import sys, tarfile
-path, top = sys.argv[1], sys.argv[2]
-need = {top + "/" + n for n in ("README", "PACKAGES.tsv", "SOURCES.tsv")}
-try:
-    with tarfile.open(path, "r:") as t:
-        names = set()
-        for m in t:
-            n = m.name.rstrip("/")
-            if n != top and not n.startswith(top + "/"):
-                sys.exit("image-sources: %r is outside %s/" % (n[:80], top))
-            if not (m.isfile() or m.isdir()):
-                sys.exit("image-sources: %r is not a file or directory" % n[:80])
-            names.add(n)
-except (tarfile.TarError, OSError) as e:
-    sys.exit("image-sources: not a readable tar: %s" % e)
-if need - names:
-    sys.exit("image-sources: no %s" % ", ".join(sorted(need - names)))
-PY
-
 # --- 3. a signed copy of the release ---------------------------------------------
 P="$OUT.partial"
 done_ok=0
 cleanup() { local rc=$?; [[ "$done_ok" == 1 ]] || rm -rf "$P"; exit "$rc"; }
 trap cleanup EXIT
 mkdir "$P"
-mkdir -p "$P/release" "$P/image-sources" "$P/installer" "$P/tap/Formula"
+mkdir -p "$P/release" "$P/installer" "$P/tap/Formula"
 names="$(sed 1d "$REL/MANIFEST" | awk '{ print $2 }')"
 for n in MANIFEST $names; do cp -p "$REL/$n" "$P/release/$n"; done
 SIGNED_BEFORE=0
@@ -207,14 +185,10 @@ python3 -I "$TAP_ABS/scripts/gen-lfrg-formula.py" --manifest "$P/release/MANIFES
   die "the tap's gen-lfrg-formula.py refused"
 [[ -s "$P/tap/Formula/lfrg.rb" ]] || die "gen-lfrg-formula.py wrote no formula"
 
-cp -p "$SRCS" "$P/image-sources/"
-
 # --- 6. the publish commands -----------------------------------------------------------
 q() { printf '%q' "$1"; }
-files="" images=""
-for n in $names; do
-  case "$n" in lanternfish-daemon-*.tar.gz) images="$images $n" ;; *) files="$files $n" ;; esac
-done
+files=""
+for n in $names; do files="$files $n"; done
 sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
 V="$VERSION" T="v$VERSION"
 {
@@ -225,12 +199,8 @@ V="$VERSION" T="v$VERSION"
   echo "Before step 1"
   echo "  - Run the clean-machine install tests on this directory (docs/releasing.md):"
   echo "      $(q "$ROOT/ops/install/clean-machine.sh") --release $(q "$OUT/release") host"
-  echo "  - The image archives in release/ carry GPL-licensed Debian packages. How their"
-  echo "    sources are offered is not decided yet; until it is, the image archives and"
-  echo "    image-sources/lanternfish-image-sources-$V.tar are not uploaded anywhere (their"
-  echo "    lines below are held, commented out), and --try does not work from this release."
-  echo "    If the repository has immutable releases on, a published release takes no new"
-  echo "    files: decide before step 1, or this release stays without images."
+  echo "  - The release carries no Docker image: install.sh --try builds it on the user's own"
+  echo "    Docker engine from the server archive, so nothing else is uploaded."
   echo
   echo "1. Assets: the tag and the GitHub release"
   echo "  cd $(q "$ROOT")"
@@ -240,10 +210,6 @@ V="$VERSION" T="v$VERSION"
   echo "  cd $(q "$OUT/release")"
   # shellcheck disable=SC2086  # one name per word, checked by verify
   echo "  gh release upload $T --repo $REPO MANIFEST MANIFEST.sig $(echo $files)"
-  echo "  # held until the way the image's GPL sources are offered is decided (see above):"
-  # shellcheck disable=SC2086
-  echo "  #   gh release upload $T --repo $REPO $(echo $images)"
-  echo "  #   gh release upload $T --repo $REPO $(q "$OUT/image-sources/lanternfish-image-sources-$V.tar")"
   echo "  # the installer, attached to the draft (a published release's files may be fixed):"
   echo "  gh release upload $T --repo $REPO $(q "$OUT/installer/install.sh") $(q "$OUT/installer/install.sh.sig")"
   echo "  gh release edit $T --repo $REPO --draft=false"
@@ -268,7 +234,7 @@ V="$VERSION" T="v$VERSION"
   echo
   echo "Files written (sha256)"
   for f in release/MANIFEST release/MANIFEST.sig installer/install.sh installer/install.sh.sig \
-    tap/Formula/lfrg.rb "image-sources/lanternfish-image-sources-$V.tar"; do
+    tap/Formula/lfrg.rb; do
     echo "  $(sha "$P/$f")  $f"
   done
   if [[ "$SIGNED_BEFORE" == 1 ]]; then

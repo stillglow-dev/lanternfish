@@ -8,8 +8,10 @@ persisted credentials, every job with a time limit.
 The release workflow (release-amd64.yml, the name main registered, so a
 branch can dispatch its own copy): manual dispatch only; builds both Linux
 targets on native runners and the macOS client; assembles and verifies the
-complete release (release-manifest.sh --complete); collects the image
-sources; runs the clean-machine install tests; publishes nothing.
+complete release (release-manifest.sh --complete); makes no image archive
+and collects no image sources (a release carries no Docker image: install.sh
+--try builds it from the server archive, R169); runs the clean-machine
+install tests; publishes nothing.
 """
 
 import re
@@ -99,7 +101,8 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertRegex(self.t, r"runner: ubuntu-24\.04\n\s+arch: amd64")
         self.assertRegex(self.t, r"runner: ubuntu-24\.04-arm\n\s+arch: arm64")
         self.assertIn("--platform \"linux/${ARCH}\"", self.t)
-        self.assertIn("--image-archive", self.t)
+        self.assertNotIn("--image-archive", self.code())
+        self.assertIn("--image --tag", self.t)
         self.assertIn("--platform darwin/arm64", self.t)
         self.assertRegex(self.jobs.get("macos", ""), r"runs-on: macos-15")
 
@@ -108,7 +111,17 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("release-manifest.sh assemble --complete", a)
         self.assertIn("release-manifest.sh verify --complete", a)
         self.assertRegex(a, r"needs: \[linux, macos\]")
-        self.assertIn("release-image-sources.sh collect", a)
+
+    def code(self):
+        return "\n".join(l for l in self.t.splitlines() if not l.lstrip().startswith("#"))
+
+    def test_no_image_archive_and_no_image_sources(self):
+        # R169: no Debian or git binary is distributed, so no image archive
+        # is built, kept or verified, and no GPL source archive is made.
+        code = self.code()
+        for bad in ("--image-archive", "IMAGE-SHA256SUMS", "release-image-sources.sh", "image-sources",
+                    "lanternfish-daemon-${VERSION}"):
+            self.assertNotIn(bad, code, bad)
 
     def test_runs_the_clean_machine_tests(self):
         c = self.jobs.get("install-test", "")

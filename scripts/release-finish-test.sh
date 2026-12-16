@@ -4,8 +4,10 @@
 # --installer mode. No docker, no cargo, no network, no real key.
 #
 # The release is a fixture: fake archives with the names and BUILDINFO
-# records a real build writes, fake image archives that archive-facts.py
-# reads, a real quick-start archive (quickstart-archive.sh --stage). The
+# records a real build writes, a real quick-start archive
+# (quickstart-archive.sh --stage), and no image archive: a release carries
+# none (R169). Fake image archives that archive-facts.py reads make an
+# offline hand-over, which release-finish.sh refuses. The
 # scripts run from a copy of the repository in a temporary git repository
 # whose allowed_signers lists a throwaway Ed25519 key (made here, removed
 # with the directory), so the commit and version checks have a checkout to
@@ -165,7 +167,7 @@ with gzip.GzipFile(out, "wb", mtime=0) as gz, tarfile.open(fileobj=gz, mode="w",
 EOF
 rm -rf "$d"
 
-linux() { # OUT TARGET ARCH: one Linux build's output, with its image archive
+linux() { # OUT TARGET ARCH [image]: one Linux build's output (with an image archive: an offline hand-over)
   local d="$1" t="$2" a="$3" m="${2%-gnu}-musl" q="lanternfish-quickstart-$V.tar.gz"
   mkdir -p "$d"
   echo "server $t" >"$d/lanternfish-$V-$t.tar.gz"
@@ -193,8 +195,10 @@ linux() { # OUT TARGET ARCH: one Linux build's output, with its image archive
   "quickstart": {"name": "$q", "size": $(size "$d/$q"), "sha256": "$(sha "$d/$q")"}
 }
 JSON
-  python3 -I "$TMP/mkimg.py" "$d/lanternfish-daemon-$V-$a.tar.gz" "lanternfish/daemon:$V" "$a" "$a"
-  (cd "$d" && shasum -a 256 "lanternfish-daemon-$V-$a.tar.gz" >IMAGE-SHA256SUMS)
+  if [ "${4:-}" = image ]; then
+    python3 -I "$TMP/mkimg.py" "$d/lanternfish-daemon-$V-$a.tar.gz" "lanternfish/daemon:$V" "$a" "$a"
+    (cd "$d" && shasum -a 256 "lanternfish-daemon-$V-$a.tar.gz" >IMAGE-SHA256SUMS)
+  fi
 }
 darwin() { # OUT: the darwin-arm64 client build's output
   local d="$1" t=aarch64-apple-darwin
@@ -221,8 +225,11 @@ JSON
 }
 linux "$TMP/in/amd" x86_64-unknown-linux-gnu amd64
 linux "$TMP/in/arm" aarch64-unknown-linux-gnu arm64
+linux "$TMP/in/amdi" x86_64-unknown-linux-gnu amd64 image
+linux "$TMP/in/armi" aarch64-unknown-linux-gnu arm64 image
 darwin "$TMP/in/mac"
-# srcs OUT-DIR VERSION [TOP]: an image-sources tar as release-image-sources.sh lays it out
+# srcs OUT-DIR VERSION [TOP]: an image-sources tar as release-image-sources.sh
+# lays it out (an earlier artifact's; release-finish.sh ignores it)
 srcs() {
   local d="$1" v="$2" top="${3:-lanternfish-image-sources-$2}"
   mkdir -p "$d"
@@ -236,14 +243,12 @@ with tarfile.open(out, "w", format=tarfile.GNU_FORMAT) as t:
         i = tarfile.TarInfo(top + "/" + n); i.size = len(d); i.mode = 0o644; t.addfile(i, io.BytesIO(d))
 EOF
 }
-# art DIR [assemble options]: an unsigned workflow artifact: DIR/release
-# (the assembled release) and DIR/image-sources
+# art DIR: an unsigned workflow artifact: DIR/release (the assembled release)
 art() {
   local d="$1"; shift
   rm -rf "$d"; mkdir -p "$d"
   bash "$RMAN" assemble --complete --out "$d/release" "$TMP/in/amd" "$TMP/in/arm" "$TMP/in/mac" >/dev/null 2>&1 ||
     { echo "release-finish-test.sh: ABORT: assemble failed"; exit 2; }
-  srcs "$d/image-sources" "$V"
 }
 art "$TMP/art"
 cp -R "$TMP/art" "$TMP/art.orig"
@@ -288,8 +293,8 @@ truth "finish: the generator got the version" "$(grep -qx "# version $V" "$F"; e
 truth "finish: the generator got the release URL (tag v$V)" \
   "$(grep -qx "# base https://github.com/stillglow-dev/lanternfish/releases/download/v$V" "$F"; echo $?)"
 truth "finish: the generator read the signed MANIFEST" "$(grep -qx "# manifest lanternfish-release $V" "$F"; echo $?)"
-truth "finish: the image sources are copied" \
-  "$(cmp -s "$OUT/image-sources/lanternfish-image-sources-$V.tar" "$TMP/art/image-sources/lanternfish-image-sources-$V.tar"; echo $?)"
+truth "finish: OUT holds release/, installer/, tap/ and PUBLISH.txt only (no image sources)" \
+  "$([ "$(ls "$OUT" | tr '\n' ' ')" = "PUBLISH.txt installer release tap " ]; echo $?)"
 P="$OUT/PUBLISH.txt"
 truth "finish: PUBLISH.txt is written and printed" "$([ -f "$P" ] && grep -qF "$(sed -n 3p "$P")" <<<"$out"; echo $?)"
 ln_of() { grep -n -- "$1" "$P" | head -1 | cut -d: -f1; }
@@ -299,12 +304,10 @@ truth "finish: publish order is assets, then installer, then formula" \
 truth "finish: the tag is v$V on the release commit" "$(grep -q "git tag -a v$V $C" "$P"; echo $?)"
 truth "finish: the release is created from the existing tag only" "$(grep -q "gh release create v$V .*--verify-tag" "$P"; echo $?)"
 truth "finish: the commands say they were not run" "$(grep -qi 'not been run\|nothing below has been run' "$P"; echo $?)"
-truth "finish: the image hold is stated" "$(grep -qi 'GPL' "$P"; echo $?)"
-truth "finish: no image archive or image source is uploaded (their lines are held)" \
-  "$(! grep -E '^ *gh release upload' "$P" | grep -q 'lanternfish-daemon-\|image-sources'; echo $?)"
-truth "finish: the held image upload names both archives, commented out" \
-  "$(grep -q "^  #   gh release upload v$V .*lanternfish-daemon-$V-amd64.tar.gz lanternfish-daemon-$V-arm64.tar.gz" "$P"; echo $?)"
-truth "finish: the GPL sources are not said to be published" "$(! grep -qi 'published with' "$P"; echo $?)"
+truth "finish: PUBLISH.txt names no image archive, image sources or GPL source offer, held or not" \
+  "$(! grep -qi 'lanternfish-daemon-\|image-sources\|IMAGE-SHA256SUMS\|GPL' "$P"; echo $?)"
+truth "finish: PUBLISH.txt says the release carries no Docker image and --try builds it" \
+  "$(grep -q 'no Docker image' "$P" && grep -q 'install.sh --try builds' "$P"; echo $?)"
 i="$(ln_of 'gh release upload.*install.sh.sig')"; d="$(ln_of 'draft=false')"
 truth "finish: the installer is attached to the draft, before it is made public" \
   "$([ -n "$i" ] && [ -n "$d" ] && [ "$i" -lt "$d" ]; echo $?)"
@@ -377,7 +380,6 @@ G checkout -q -- ops/install/install.sh.in
 # --- the release directory ----------------------------------------------------
 rm -rf "$TMP/inc"; mkdir -p "$TMP/inc"
 bash "$RMAN" assemble --out "$TMP/inc/release" "$TMP/in/amd" "$TMP/in/arm" >/dev/null 2>&1
-srcs "$TMP/inc/image-sources" "$V"
 std "$TMP/inc"
 check "finish refuses: an incomplete release (no macOS client)" 1 "$rc" "$out" "complete"
 nothing "incomplete"
@@ -397,19 +399,23 @@ std "$TMP/t1"
 check "finish refuses: no MANIFEST" 1 "$rc" "$out" "MANIFEST"
 nothing "no MANIFEST"
 
-# --- image sources ------------------------------------------------------------
-rm -rf "$TMP/t1"; cp -R "$TMP/art" "$TMP/t1"; rm -rf "$TMP/t1/image-sources"
+# --- no image archive, no image sources (R169) ------------------------------------
+# An offline hand-over (image archives listed, assembled without --complete)
+# is not a release: refused, nothing written.
+rm -rf "$TMP/t1"; mkdir -p "$TMP/t1"
+bash "$RMAN" assemble --out "$TMP/t1/release" "$TMP/in/amdi" "$TMP/in/armi" "$TMP/in/mac" >/dev/null 2>&1 ||
+  { echo "release-finish-test.sh: ABORT: hand-over assemble failed"; exit 2; }
 std "$TMP/t1"
-check "finish refuses: no image sources" 1 "$rc" "$out" "image-sources"
-nothing "no sources"
-rm -rf "$TMP/t1"; cp -R "$TMP/art" "$TMP/t1"; rm -rf "$TMP/t1/image-sources"; srcs "$TMP/t1/image-sources" 0.2.0
+check "finish refuses: a release that lists image archives" 1 "$rc" "$out" "carries no image archive"
+nothing "image archives"
+# An artifact that still holds image-sources/ (an earlier workflow's): the
+# release is finished, and the sources are neither copied nor named.
+rm -rf "$TMP/t1"; cp -R "$TMP/art" "$TMP/t1"; srcs "$TMP/t1/image-sources" "$V"
 std "$TMP/t1"
-check "finish refuses: image sources of another version" 1 "$rc" "$out" "image-sources"
-nothing "sources version"
-rm -rf "$TMP/t1"; cp -R "$TMP/art" "$TMP/t1"; rm -rf "$TMP/t1/image-sources"; srcs "$TMP/t1/image-sources" "$V" "lanternfish-image-sources-0.2.0"
-std "$TMP/t1"
-check "finish refuses: image sources whose top directory is another version's" 1 "$rc" "$out" "lanternfish-image-sources-$V/"
-nothing "sources top"
+check "finish: an artifact with an image-sources directory" 0 "$rc" "$out" "PUBLISH"
+truth "finish: those sources are not copied, and PUBLISH.txt does not name them" \
+  "$([ ! -e "$OUT/image-sources" ] && ! grep -qi 'image-sources' "$OUT/PUBLISH.txt"; echo $?)"
+rm -rf "$OUT"; : >"$CALLS"
 
 # --- signatures -----------------------------------------------------------------
 fin --version "$V" --key "$K/k2" --tap "$TAP" --tap-commit "$TAPC" --out "$OUT" "$TMP/art"

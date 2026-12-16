@@ -10,28 +10,35 @@
 # Jobs:
 #   linux     x86_64 on ubuntu-24.04 and aarch64 on ubuntu-24.04-arm, each
 #             natively (scripts/release.sh, the pinned builder, the dist
-#             profile): the server tarball, the static client tarball, the
-#             image archive and the quick-start archive; the offline
-#             container smoke, the unit check, lfrg on the runner; its
-#             MANIFEST fragment (scripts/release-manifest.sh).
+#             profile): the server tarball, the static client tarball and
+#             the quick-start archive; the release image, loaded on the
+#             runner only (--image), for the offline container smoke and
+#             the unit check; lfrg on the runner; its MANIFEST fragment
+#             (scripts/release-manifest.sh).
 #   macos     the arm64 macOS client on macos-15 (Apple silicon), natively
 #             (ops/release/build-darwin.sh through release.sh).
 #   assemble  the three fragments into release/: assemble --complete, then
 #             verify --complete (every asset, each sha256, each BUILDINFO,
-#             one commit, the image archives and the quick-start archive
-#             read); then the source of every Debian package in both
-#             images, from snapshot.debian.org, into image-sources/
-#             (scripts/release-image-sources.sh collect). One artifact,
+#             one commit, the quick-start archive read; no image archive:
+#             --complete refuses one). One artifact,
 #             lanternfish-<version>-unsigned-<sha>, kept 7 days: release/,
-#             image-sources/, logs/.
+#             logs/.
 #   install-test  the clean-machine install tests on that artifact
 #             (ops/install/clean-machine.sh): the installer piped from a
 #             local HTTPS server, the client, --try with a real repository
 #             and a search, a re-run, uninstall with nothing left. The
 #             MANIFEST is signed for the test only, with a throwaway key
-#             made in the job and never kept. Linux: on the runner itself
-#             (--try in its Docker) and in Debian and Ubuntu containers;
-#             macOS: the client only (no Docker on the macOS runners).
+#             made in the job and never kept. --try builds the image from
+#             the server archive on the engine it runs on, as on a user's
+#             machine. Linux: on the runner itself (--try in its Docker)
+#             and in Debian and Ubuntu containers; macOS: the client only
+#             (no Docker on the macOS runners).
+#
+# A release carries no Docker image and no Debian package: install.sh
+# --try builds the image on the user's own engine from the server archive
+# (R169), so neither an image archive nor the sources of the image's GPL
+# packages is made here. (scripts/release.sh --image-archive and
+# scripts/release-image-sources.sh stay, for an offline hand-over.)
 #
 # Nothing is published or signed with the release key: no release, no tag,
 # no registry push, no secrets, no key. Signing, the filled installer and
@@ -42,8 +49,7 @@
 #
 # Each build loads its image as lanternfish/daemon:<version>-<arch>
 # (--tag), never as lanternfish/daemon:<version>, the name a quick start
-# runs; the archive it writes is renamed in the file and loads on a site
-# as lanternfish/daemon:<version> (ops/release/image-name.py).
+# runs (and the name --try builds in the install-test job).
 #
 # Actions are pinned by commit SHA; the version is in the comment.
 name: release (every target, unsigned)
@@ -103,12 +109,12 @@ jobs:
           docker buildx version
           git rev-parse HEAD
           echo "VERSION=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)" >> "$GITHUB_ENV"
-      - name: release build (pinned builder, native, image archive)
+      - name: release build (pinned builder, native; the image loaded, not saved)
         env:
           REPRO: ${{ inputs.reproducible }}
         run: |
           mkdir -p "$RUNNER_TEMP/logs"
-          args=(--platform "linux/${ARCH}" --image-archive --tag "lanternfish/daemon:${VERSION}-${ARCH}")
+          args=(--platform "linux/${ARCH}" --image --tag "lanternfish/daemon:${VERSION}-${ARCH}")
           if [ "$REPRO" = true ]; then args+=(--check-reproducible); fi
           start=$(date +%s)
           scripts/release.sh "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/logs/release.log"
@@ -120,7 +126,6 @@ jobs:
             echo "image arch: $(docker image inspect -f '{{.Os}}/{{.Architecture}}' "lanternfish/daemon:${VERSION}-${ARCH}")"
             echo "daemon ELF: $(bash ops/release/elf-arch.sh "$D/lanternfish-daemon")"
             echo "--- SHA256SUMS"; cat "$D/SHA256SUMS"
-            echo "--- IMAGE-SHA256SUMS"; cat "$D/IMAGE-SHA256SUMS"
             echo "--- BUILDINFO.json"; cat "$D/BUILDINFO.json"
             echo "--- files"; ls -l "$D"
           } | tee "$RUNNER_TEMP/logs/image-facts.txt"
@@ -153,14 +158,15 @@ jobs:
         run: |
           # The fragment holds the archives, BUILDINFO-<target>.json and
           # the MANIFEST; when it was not made, the release files and sums
-          # are kept instead, for the failure's reading.
+          # are kept instead, for the failure's reading. No image archive
+          # is made (--image loads the image on the runner only).
           A="$RUNNER_TEMP/artifact"
           mkdir -p "$A"
           cp -r "$RUNNER_TEMP/logs" "$A/" 2>/dev/null || true
           D="dist/${VERSION}/linux-${ARCH}"
           if [ ! -f "$A/fragment/MANIFEST" ]; then
             mkdir -p "$A/release"
-            for f in "$D"/*.tar.gz "$D/SHA256SUMS" "$D/IMAGE-SHA256SUMS" "$D/BUILDINFO.json"; do
+            for f in "$D"/*.tar.gz "$D/SHA256SUMS" "$D/BUILDINFO.json"; do
               if [ -f "$f" ]; then cp "$f" "$A/release/"; fi
             done
           fi
@@ -260,21 +266,13 @@ jobs:
             2>&1 | tee "$A/logs/assemble.txt"
           scripts/release-manifest.sh verify --complete "$A/release" 2>&1 | tee -a "$A/logs/assemble.txt"
           cat "$A/release/MANIFEST"
-      - name: image sources (snapshot.debian.org)
-        run: |
-          A="$RUNNER_TEMP/artifact"
-          EPOCH="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["source_date_epoch"])' "$A/release/BUILDINFO-x86_64-unknown-linux-gnu.json")"
-          mkdir -p "$A/image-sources"
-          scripts/release-image-sources.sh collect --version "$VERSION" --epoch "$EPOCH" --out "$A/image-sources" \
-            "$A/release/lanternfish-daemon-${VERSION}-amd64.tar.gz" "$A/release/lanternfish-daemon-${VERSION}-arm64.tar.gz" \
-            2>&1 | tee "$A/logs/image-sources.txt"
       - name: summary
         if: always()
         run: |
           A="$RUNNER_TEMP/artifact"
           { echo "unsigned release ${VERSION} at ${GITHUB_SHA}"
-            ls -l "$A/release" "$A/image-sources" 2>&1
-            (cd "$A" && find release image-sources -type f -exec sha256sum {} + 2>/dev/null | sort -k2)
+            ls -l "$A/release" 2>&1
+            (cd "$A" && find release -type f -exec sha256sum {} + 2>/dev/null | sort -k2)
           } | tee "$A/logs/summary.txt"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()

@@ -18,6 +18,11 @@
 #           Any source that cannot be found or checked stops it, and no
 #           file is written. Network: snapshot.debian.org only.
 #
+# For an offline hand-over only (an image archive given to a site
+# directly, with the sources of its packages). A public release carries no
+# image archive and no image sources: install.sh --try builds the image on
+# the user's engine from the server archive (docs/releasing.md).
+#
 # Logic and details: ops/release/image-sources.py.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
