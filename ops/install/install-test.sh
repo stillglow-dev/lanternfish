@@ -48,7 +48,7 @@ if [ "$(id -u)" = 0 ]; then
   exit 1
 fi
 
-TMP="$(mktemp -d)"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/install-test.XXXXXXXX")"
 [ -d "$TMP" ] || exit 1
 TMP="$(cd "$TMP" && pwd -P)"
 SRV_PID="" PORT_PID=""
@@ -739,11 +739,11 @@ suite() {
   rm -rf "$TMP/cwd/rel-state-$HN"
   # a state directory that cannot be read is not taken for an empty one
   newhome; XENV=("XDG_STATE_HOME=$TMP/xs/$HN"); inst good --try "$REPOS"; XENV=()
-  chmod 000 "$TMP/xs/$HN/lanternfish-quickstart"
+  chmod 000 "$TMP/xs/$HN/lanternfish-quickstart" || true
   inst good --uninstall
   check "[$SH] uninstall with an unreadable state directory: refused" 1 "$rc" "$out" "cannot check"
   truth "[$SH] that refused uninstall removed nothing (unreadable)" "$(kept; echo $?)"
-  chmod 700 "$TMP/xs/$HN/lanternfish-quickstart"
+  chmod 700 "$TMP/xs/$HN/lanternfish-quickstart" || true
 
   # --- the image build: the engine's own builder, whatever the caller set ------
   XENV=(DOCKER_DEFAULT_PLATFORM=linux/amd64 BUILDX_BUILDER=elsewhere DOCKER_BUILDKIT=0 BUILDKIT_PROGRESS=tty)
