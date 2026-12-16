@@ -32,11 +32,10 @@
 #             PARTIAL release (release-manifest.sh assemble --partial), in
 #             an artifact named lanternfish-<version>-PARTIAL-linux-only-
 #             <sha> holding release-partial/. Never a release: see the job.
-#   install-test  the Linux clean-machine install tests on that PARTIAL
-#             artifact (install-test-macos runs the macOS one on the
-#             complete release, below). The clean-machine install tests on
-#             the artifact
-#             (ops/install/clean-machine.sh): the installer piped from a
+#   install-test  the Linux clean-machine install tests, on that PARTIAL
+#             artifact; install-test-macos runs the macOS one on the
+#             complete release. Both use ops/install/clean-machine.sh: the
+#             installer piped from a
 #             local HTTPS server, the client, --try with a real repository
 #             and a search, a re-run, uninstall with nothing left. The
 #             MANIFEST is signed for the test only, with a throwaway key
