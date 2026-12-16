@@ -368,6 +368,8 @@ gets() { grep -c "^GET /$1/" "$SRVLOG" || true; }
 # FD_INSPECT_FAIL makes image inspect fail with another error: all, facts
 # (only the facts template), name-after-build (a name, once a build ran),
 # base (the Debian base image's reference, never an id);
+# FD_INSPECT_ODD=base has image inspect of that reference succeed and
+# print nothing;
 # FD_LS_FAIL=1 makes image ls fail. A build records its environment, PATH
 # and context (modes and names) in FD_STATE/build, and FD_BUILD_FAIL makes
 # it fail as a real one does (ratelimit, hub, debian, disk, git, other,
@@ -452,6 +454,7 @@ case "$*" in
     [ "${FD_INSPECT_FAIL:-}" != all ] || denied
     case "$last" in sha256:*) ;; *) [ "${FD_INSPECT_FAIL:-}" != name-after-build ] || [ ! -e "$S/built" ] || denied ;; esac
     case "$last" in debian:*@sha256:*) [ "${FD_INSPECT_FAIL:-}" != base ] || denied ;; esac
+    case "$last" in debian:*@sha256:*) [ "${FD_INSPECT_ODD:-}" != base ] || exit 0 ;; esac
     i=$(idof "$last") || nosuch "$last"
     case "$fmt" in
       '{{.Id}}') echo "sha256:$i" ;;
@@ -947,6 +950,29 @@ suite() {
   printf '%s\n' "$TMP/xs/$HN/broken" >>"$H/$SHARE/quickstart/.state-dirs"
   inst good --uninstall
   check "[$SH] uninstall with noted paths that are a file and a broken link: done" 0 "$rc" "$out" "uninstall done"
+  # a noted path that cannot be examined is not taken for one that is gone:
+  # a link into a directory that cannot be searched, and a directory under one
+  newhome; inst good --try "$REPOS"; qsrun destroy --yes; L="$TMP/xs/$HN"
+  mkdir -p "$L/locked/real"; ln -s "$L/locked/real" "$L/viadlink"; chmod 000 "$L/locked"
+  printf '%s\n' "$L/viadlink" >>"$H/$SHARE/quickstart/.state-dirs"
+  inst good --uninstall; chmod 700 "$L/locked"
+  check "[$SH] uninstall with a noted link into a directory that cannot be searched: refused, naming the link and the note" 1 "$rc" "$out" \
+    "cannot check $L/viadlink .*noted it in $H/$SHARE/quickstart/.state-dirs"
+  truth "[$SH] that refused uninstall removed nothing (noted link, unsearchable)" "$(kept; echo $?)"
+  newhome; inst good --try "$REPOS"; qsrun destroy --yes; L="$TMP/xs/$HN"
+  mkdir -p "$L/locked/real"; chmod 000 "$L/locked"
+  printf '%s\n' "$L/locked/real" >>"$H/$SHARE/quickstart/.state-dirs"
+  inst good --uninstall; chmod 700 "$L/locked"
+  check "[$SH] uninstall with a noted directory under one that cannot be searched: refused, naming it and the note" 1 "$rc" "$out" \
+    "cannot check $L/locked/real .*noted it in $H/$SHARE/quickstart/.state-dirs"
+  truth "[$SH] that refused uninstall removed nothing (noted, unsearchable parent)" "$(kept; echo $?)"
+  # a noted path that is gone, under a directory that can be searched, is
+  # passed over, directly or through a link
+  newhome; inst good --try "$REPOS"; qsrun destroy --yes; L="$TMP/xs/$HN"
+  mkdir -p "$L"; ln -s "$L/real" "$L/viadlink"
+  printf '%s\n%s\n' "$L/real" "$L/viadlink" >>"$H/$SHARE/quickstart/.state-dirs"
+  inst good --uninstall
+  check "[$SH] uninstall with noted paths that are gone under a searchable directory (one through a link): done" 0 "$rc" "$out" "uninstall done"
   # LF_STATE_DIR of the uninstall's own run, absolute, not in the note (the
   # installed quickstart.sh run directly): refused
   newhome; inst good --try "$REPOS"; qsrun destroy --yes
@@ -1136,6 +1162,11 @@ suite() {
     "$(base_kept && [ -f "$(E)/ids/$(hx "step1 $V")" ] && [ -f "$(E)/ids/$s2" ] && ! grep -q '^image rm' "$TMP/docker.log"; echo $?)"
   check "[$SH] ... and, the base's state before the build unknown, it says the base stays if the build pulled it" 1 "$rc" "$out" \
     "If the build pulled the Debian base image $BASEREF, it stays in Docker (docker image ls shows it; to remove it: docker image rm $BASEREF)"
+  XENV=(FD_NOBUILDX=1 FD_BUILD_FAIL=debian FD_BASE_DIGEST=1 FD_INSPECT_ODD=base); newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+  check "[$SH] classic build, docker's inspect of the base succeeds but gives no id: the step images are left, and said" 1 "$rc" "$out" \
+    "The classic builder's step images are left: docker could not say which image is the Debian base image $BASEREF"
+  truth "[$SH] ... nothing is removed: the base and both steps stay (no id)" \
+    "$(base_kept && [ -f "$(E)/ids/$(hx "step1 $V")" ] && [ -f "$(E)/ids/$s2" ] && ! grep -q '^image rm' "$TMP/docker.log"; echo $?)"
   XENV=(FD_NOBUILDX=1 FD_BUILD_FAIL=debian FD_NAME_STEP=1); newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
   check "[$SH] classic build, something names a step image meanwhile: only the other step is removed, and counted" 1 "$rc" "$out" "step images (1) are removed"
   truth "[$SH] ... the named step keeps its image and its name" \

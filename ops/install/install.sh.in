@@ -1028,16 +1028,41 @@ lf_check_docker() {
   esac
 }
 
+# lf_unknown PATH (absolute, not a directory as test -d sees it): true
+# when whether it is one cannot be told. The deepest part of PATH that is
+# there (or is a link) is found; a link there that leads nowhere is
+# followed (8 links at most, a loop is unknown); a directory there that
+# cannot be searched hides what is below it. Otherwise PATH is gone, or
+# lies under something that is not a directory: false.
+lf_unknown() {
+  lf_u=$1 lf_hops=0
+  while :; do
+    while [ -n "$lf_u" ] && [ ! -e "$lf_u" ] && [ ! -L "$lf_u" ]; do lf_u=${lf_u%/*}; done
+    [ -n "$lf_u" ] || return 1
+    if [ -L "$lf_u" ] && [ ! -e "$lf_u" ]; then
+      lf_hops=$((lf_hops + 1))
+      [ "$lf_hops" -le 8 ] || return 0
+      lf_t=$(readlink "$lf_u") || return 0
+      case "$lf_t" in /*) lf_u=$lf_t ;; *) lf_u=${lf_u%/*}/$lf_t ;; esac
+      continue
+    fi
+    [ -d "$lf_u" ] && [ ! -x "$lf_u" ]
+    return
+  done
+}
+
 # Where the quick start may keep its arguments (<dir>/<project>/args), one
 # per line: ~/.local/state/lanternfish-quickstart, this run's
 # XDG_STATE_HOME and LF_STATE_DIR when absolute, and every directory the
 # installed lanternfish-quickstart noted when it ran (it notes the one
 # quickstart.sh will use, whatever XDG_STATE_HOME or LF_STATE_DIR it was
-# given). A note that cannot be read, or a directory that exists but cannot
-# be listed, stops the run: a quick start there would go unseen (for a
-# noted one, the message names the note, whose line can be removed). A
-# path that is not a directory (a file, a broken link) holds no quick
-# start, and is passed over.
+# given). A note that cannot be read, a directory that exists but cannot
+# be listed, or a path that cannot be examined (a directory on its way, or
+# on the way of a link it is, cannot be searched) stops the run: a quick
+# start there would go unseen (for a noted one, the message names the
+# note, whose line can be removed). A path that is not a directory and can
+# be examined (a file; a path, or a link's target, that is gone) holds no
+# quick start, and is passed over.
 lf_state_dirs() {
   lf_sd=$HOME/.local/state/lanternfish-quickstart
   case "${XDG_STATE_HOME:-}" in
@@ -1060,12 +1085,17 @@ $lf_l" ;;
     done <"$lf_state_note"
   fi
   while IFS= read -r lf_d; do
-    [ -d "$lf_d" ] || continue
-    [ ! -r "$lf_d" ] || [ ! -x "$lf_d" ] || continue
-    if [ -f "$lf_state_note" ] && grep -qxF -e "$lf_d" "$lf_state_note"; then
-      lf_die "cannot check $lf_d for a quick start that is set up: it is a directory you cannot read. lanternfish-quickstart noted it in $lf_state_note: make it readable, or, if no quick start keeps its state there, remove that line from the note. Nothing was changed"
+    if [ -d "$lf_d" ]; then
+      [ ! -r "$lf_d" ] || [ ! -x "$lf_d" ] || continue
+      lf_why='it is a directory you cannot read'
+    else
+      lf_unknown "$lf_d" || continue
+      lf_why='a directory on its way, or on the way of a link it is, cannot be searched'
     fi
-    lf_die "cannot check $lf_d for a quick start that is set up: it is a directory you cannot read. Nothing was changed"
+    if [ -f "$lf_state_note" ] && grep -qxF -e "$lf_d" "$lf_state_note"; then
+      lf_die "cannot check $lf_d for a quick start that is set up: $lf_why. lanternfish-quickstart noted it in $lf_state_note: make it readable, or, if no quick start keeps its state there, remove that line from the note. Nothing was changed"
+    fi
+    lf_die "cannot check $lf_d for a quick start that is set up: $lf_why. Nothing was changed"
   done <<LF_EOF
 $lf_sd
 LF_EOF
