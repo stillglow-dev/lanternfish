@@ -755,7 +755,7 @@ lf_stays() {
     *) lf_stays="If the build pulled the Debian base image $LF_BASE_IMAGE, it stays in Docker (docker image ls shows it; to remove it: docker image rm $LF_BASE_IMAGE)." ;;
   esac
   [ "$lf_builder" != buildx ] ||
-    lf_stays="${lf_stays:+$lf_stays }Docker's build cache keeps what the build fetched and the steps it finished, for a re-run (docker builder du shows it; to remove it: docker builder prune)."
+    lf_stays="${lf_stays:+$lf_stays }Docker's build cache keeps what the build fetched and the steps it finished, for a re-run (docker builder du shows it; to remove it: docker builder prune, which empties the build cache of every project on this Docker engine, not only lanternfish's)."
 }
 
 # The UTC time of the Unix time $1, as YYYY-MM-DDTHH:MM:SS.
@@ -1645,7 +1645,7 @@ ${lf_v##*/}" ;;
     lf_say "note: the Docker image lanternfish/daemon:$lf_v stays in Docker (this script runs no docker command to uninstall); remove it with: docker image rm lanternfish/daemon:$lf_v"
   done
   [ -z "$lf_versions" ] ||
-    lf_say "note: Docker may also keep the Debian base image the build pulled ($LF_BASE_IMAGE) and the build cache; docker image ls and docker builder du show them; docker image rm $LF_BASE_IMAGE removes the base image, docker builder prune the build cache"
+    lf_say "note: Docker may also keep the Debian base image the build pulled ($LF_BASE_IMAGE) and the build cache; docker image ls and docker builder du show them; docker image rm $LF_BASE_IMAGE removes the base image; to remove the build cache: docker builder prune, which empties the build cache of every project on this Docker engine, not only lanternfish's"
   lf_say "uninstall done (no shell start-up file was ever edited)"
 }
 

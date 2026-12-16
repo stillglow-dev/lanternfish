@@ -869,7 +869,7 @@ suite() {
   : >"$TMP/docker.log"
   inst good --uninstall
   check "[$SH] uninstall after destroy: the image stays, and how to remove it" 0 "$rc" "$out" "lanternfish/daemon:$V stays in Docker.*docker image rm lanternfish/daemon:$V"
-  check "[$SH] uninstall: says the base image and the build cache may stay too, and how to remove each" 0 "$rc" "$out" "Debian base image.*build cache.*docker image rm $BASEREF.*docker builder prune"
+  check "[$SH] uninstall: says the base image and the build cache may stay too, and how to remove each" 0 "$rc" "$out" "Debian base image.*build cache.*docker image rm $BASEREF.*docker builder prune, which empties the build cache of every project on this Docker engine, not only lanternfish's"
   truth "[$SH] uninstall: client, quick start and wrapper are gone, and nothing of the installer's is left" \
     "$([ ! -e "$H/.local/bin/lfrg" ] && [ ! -e "$H/.local/bin/lanternfish-quickstart" ] && [ ! -e "$H/$SHARE" ]; echo $?)"
   truth "[$SH] uninstall runs no docker command; the image is still there" "$([ ! -s "$TMP/docker.log" ] && named; echo $?)"
@@ -1054,7 +1054,7 @@ suite() {
   truth "[$SH] ... no pull is claimed, nothing is left" "$(! grep -q 'pulled' <<<"$out" && [ -z "$(ls -A "$(E)/ids")" ]; echo $?)"
   XENV=(FD_BUILD_FAIL=debian); newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
   check "[$SH] buildx, Debian unreachable: it says the build cache stays, and how to remove it" 1 "$rc" "$out" \
-    "Docker's build cache keeps what the build fetched and the steps it finished, for a re-run (docker builder du shows it; to remove it: docker builder prune)"
+    "Docker's build cache keeps what the build fetched and the steps it finished, for a re-run (docker builder du shows it; to remove it: docker builder prune, which empties the build cache of every project on this Docker engine, not only lanternfish's)"
   truth "[$SH] ... no pull is claimed (buildx keeps the base in its cache, not as an image), nothing left" \
     "$(! grep -q 'pulled' <<<"$out" && [ -z "$(ls -A "$(E)/ids")" ] && nothing; echo $?)"
   XENV=(FD_NOBUILDX=1 FD_BAD_FACTS=arch); newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
@@ -1446,7 +1446,7 @@ b"
   newhome; XENV=(FQ_UP_RC=3)
   inst good --try "$REPOS"
   check "[$SH] up fails: the files stay and the message says how to resume" 3 "$rc" "$out" "lanternfish-quickstart up --repos $REPOS"
-  check "[$SH] ... and says the build cache stays" 3 "$rc" "$(grep 'did not start' <<<"$out")" "Docker's build cache keeps what the build fetched.*docker builder prune"
+  check "[$SH] ... and says the build cache stays" 3 "$rc" "$(grep 'did not start' <<<"$out")" "Docker's build cache keeps what the build fetched.*docker builder prune, which empties the build cache of every project on this Docker engine, not only lanternfish's"
   XENV=()
   g="$(gets good)"
   inst good --try "$REPOS"
