@@ -1144,20 +1144,23 @@ lf_build_image() {
 }
 
 # The first match of the extended regular expression $1 in the build's
-# output, if any.
-lf_build_match() { grep -oE "$1" "$lf_tmp/build.log" 2>/dev/null | sed -n '1p'; }
+# own output, if any.
+lf_build_match() { grep -oE "$1" "$lf_tmp/build.why" 2>/dev/null | sed -n '1p'; }
 
 # A failed build: say why, as far as its output tells, and stop. Nothing
-# is installed yet and nothing was started.
+# is installed yet and nothing was started. The builders echo the RUN
+# step (as it runs, in their error and in an excerpt of the Dockerfile),
+# and its text holds the git refusal: those lines are left out.
 lf_build_failed() {
-  if grep -qi 'no space left on device' "$lf_tmp/build.log"; then
+  grep -v -e 'apt-get' -e 'git --version' "$lf_tmp/build.log" >"$lf_tmp/build.why" 2>/dev/null || :
+  if grep -qi 'no space left on device' "$lf_tmp/build.why"; then
     lf_why="the Docker engine ran out of disk space (no space left on device). Free space in Docker (docker system df shows what uses it)"
-  elif grep -qi 'toomanyrequests' "$lf_tmp/build.log"; then
+  elif grep -qi 'toomanyrequests' "$lf_tmp/build.why"; then
     lf_why="Docker Hub's pull rate limit was reached (registry-1.docker.io answered toomanyrequests) for the base image. Wait, or sign in to Docker Hub with docker login"
   elif lf_l=$(lf_build_match 'lanternfish: git is missing or older than [0-9.]*'); [ -n "$lf_l" ]; then
     lf_why="Debian's ${lf_l#lanternfish: }, the daemon's minimum, so the image would not work"
   elif lf_h=$(lf_build_match '([a-z0-9-]+\.)*debian\.org'); [ -n "$lf_h" ] &&
-    grep -qiE 'Failed to fetch|Temporary failure resolving|Could not resolve|Unable to connect|Could not connect|Connection (timed out|refused|failed)|Err:[0-9]' "$lf_tmp/build.log"; then
+    grep -qiE 'Failed to fetch|Temporary failure resolving|Could not resolve|Unable to connect|Could not connect|Connection (timed out|refused|failed)|Err:[0-9]' "$lf_tmp/build.why"; then
     lf_why="could not reach $lf_h (Debian's package servers) for git, ca-certificates and tini. Check that the Docker engine can reach it (its network, proxy and firewall)"
   elif lf_h=$(lf_build_match '(registry-1|auth|index|production\.cloudflare)\.docker\.(io|com)'); [ -n "$lf_h" ]; then
     lf_why="could not reach $lf_h (Docker Hub) for the base image $LF_BASE_IMAGE. Check that the Docker engine can reach it (its network, proxy, firewall and registry mirror)"

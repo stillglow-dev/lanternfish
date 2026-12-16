@@ -393,6 +393,8 @@ case "$*" in
       ls -ln "$ctx" | awk 'NR > 1 { print "ctx " substr($1, 1, 10) " " $NF }' | sort
     } >"$S/build"
     echo "#1 [internal] load build definition from Dockerfile"
+    # as BuildKit does: the step echoed, with the refusal text in it
+    echo "#6 [2/5] RUN apt-get update  && apt-get install -y git ca-certificates tini  && git --version | awk '{ print \"lanternfish: git is missing or older than 2.46, the minimum of lanternfish-daemon (MIN_GIT)\" }'"
     [ -z "${FD_BUILD_SLEEP:-}" ] || sleep "$FD_BUILD_SLEEP"
     if [ "${FD_TAG_DURING_BUILD:-0}" = 1 ]; then
       o=$(hexof other); echo "linux/arm64 10001:10001 0.2.0 other" >"$S/ids/$o"
@@ -405,7 +407,10 @@ case "$*" in
       debian) echo "#5 0.4 Err:1 http://deb.debian.org/debian trixie InRelease"
         echo "#5 0.4   Temporary failure resolving 'deb.debian.org'"
         echo "#5 0.5 W: Failed to fetch http://deb.debian.org/debian/dists/trixie/InRelease  Temporary failure resolving 'deb.debian.org'"
-        echo "#5 0.6 E: Unable to locate package git"; exit 1 ;;
+        echo "#5 0.6 E: Unable to locate package git"
+        echo "Dockerfile:39"
+        echo " 40 | >>>  && git --version | awk '{ print \"lanternfish: git is missing or older than 2.46, the minimum of lanternfish-daemon (MIN_GIT)\" }'"
+        echo "ERROR: failed to solve: process \"/bin/sh -c apt-get update  && apt-get install -y git && git --version | awk 'lanternfish: git is missing or older than 2.46'\" did not complete successfully: exit code: 100"; exit 1 ;;
       disk) echo "ERROR: failed to solve: write /var/lib/docker/buildkit/x: no space left on device"; exit 1 ;;
       git) echo "#5 9.1 lanternfish: git is missing or older than 2.46, the minimum of lanternfish-daemon (MIN_GIT)"; exit 1 ;;
       other) echo "ERROR: something else"; exit 1 ;;
