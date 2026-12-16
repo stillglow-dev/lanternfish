@@ -59,10 +59,12 @@ services:
     depends_on:
       net:
         condition: service_started
-    # It answers on the shared loopback (a TCP connect; nothing is fetched).
-    # Probed every second until the first pass, then every 30 s.
+    # It listens on the shared loopback: 127.0.0.1:9418 (0100007F:24CA) in
+    # LISTEN state (0A) in /proc/net/tcp. Read from the socket table, not by
+    # connecting: a connect makes git daemon log a "hung up" line every
+    # probe. Probed every second until the first pass, then every 30 s.
     healthcheck:
-      test: ["CMD", "/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9418"]
+      test: ["CMD", "/bin/bash", "-c", "while read -r _ a _ s _; do [[ $$a == 0100007F:24CA && $$s == 0A ]] && exit 0; done </proc/net/tcp; exit 1"]
       interval: 30s
       timeout: 5s
       retries: 3

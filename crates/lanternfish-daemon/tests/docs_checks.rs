@@ -788,7 +788,7 @@ fn quickstart_compose_rules() {
         ("the bind's read_only", "        read_only: true\n", ""),
         (
             "the sidecar's health check",
-            "test: [\"CMD\", \"/bin/bash\", \"-c\", \"exec 3<>/dev/tcp/127.0.0.1/9418\"]",
+            "test: [\"CMD\", \"/bin/bash\", \"-c\", \"while read -r _ a _ s _; do [[ $$a == 0100007F:24CA && $$s == 0A ]] && exit 0; done </proc/net/tcp; exit 1\"]",
             "disable: true",
         ),
         (
