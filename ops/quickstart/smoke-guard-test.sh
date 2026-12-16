@@ -204,15 +204,46 @@ sed "s|^sha256:$(hex 9)|sha256:$(hex 6)|" "$d/after/images" >"$d/x" && mv "$d/x"
 guard "$d"; expect_fail moved-tag "$d" "tag public.ecr.aws/supabase/postgres:17.12.0.002.*moved"
 
 # A project object left over from an earlier run is not "removed" when the smoke clears it.
+# Anything of the project's already there before the run fails: the cleanup
+# would remove it, and it may be someone's real data (smoke.sh refuses to
+# start in that case; this is the guard's own check).
 d="$(new_case earlier-leftover)"
 printf '%s_conf\tcom.docker.compose.project=%s\n' "$P" "$P" >>"$d/before/volumes"
-guard "$d"; expect_pass earlier-leftover "$d"
+guard "$d"; expect_fail earlier-leftover "$d" "before the run.*volume ${P}_conf"
+d="$(new_case earlier-container)"
+printf '%s\t%s-net-1\tlanternfish/daemon:0.1.0\texited\tcom.docker.compose.project=%s\n' "$(hex 9)" "$P" "$P" >>"$d/before/containers"
+guard "$d"; expect_fail earlier-container "$d" "before the run.*container $P-net-1"
+
+# Each way of telling the smoke's own objects apart, on its own.
+# A volume and a network matched only by the project label (not named for it).
+d="$(new_case label-only-volume)"
+printf 'custom-vol\tcom.docker.compose.project=%s\n' "$P" >>"$d/after/volumes"
+guard "$d"; expect_fail label-only-volume "$d" "volume custom-vol"
+d="$(new_case label-only-network)"
+printf '%s\tcustom-net\tcom.docker.compose.project=%s\n' "$(hex 9)" "$P" >>"$d/after/networks"
+guard "$d"; expect_fail label-only-network "$d" "network custom-net"
+# A container known to be ours only from its create event (its listed labels lost).
+d="$(new_case event-only-container)"
+printf '%s\tbrave_turing\talpine:3\texited\t\n' "$C_RUN" >>"$d/after/containers"
+guard "$d"; expect_fail event-only-container "$d" "container brave_turing"
+# A container of the built image, with no label, no project name and no event.
+d="$(new_case built-image-container)"
+printf '%s\tquirky_hopper\t%s\texited\t\n' "$(hex 9)" "$IMAGE" >>"$d/after/containers"
+guard "$d"; expect_fail built-image-container "$d" "container quirky_hopper"
+# An untagged image that was there before, gone.
+d="$(new_case image-id-gone)"
+printf 'sha256:%s\t<none>:<none>\n' "$(hex 7)" >>"$d/before/images"
+guard "$d"; expect_fail image-id-gone "$d" "image sha256:7777.*gone"
 
 # Fail closed: no event stream, an event stream that recorded nothing, a missing snapshot.
 d="$(new_case no-events)"; rm "$d/events"; guard "$d"; expect_fail no-events "$d" "event"
 d="$(new_case empty-events)"; : >"$d/events"
 rc=0; python3 -I "$GUARD" check --dir "$d" --project "$P" --image "$IMAGE" --built 1 --run "$RUN" --min-ours 1 >"$d/out" 2>&1 || rc=$?; echo "$rc" >"$d/rc"
 expect_fail empty-events "$d" "recorded 0 containers"
+# A failed run that started containers passes --min-ours 1 too.
+d="$(new_case empty-events-failed-run)"; : >"$d/events"
+rc=0; python3 -I "$GUARD" check --dir "$d" --project "$P" --image "$IMAGE" --built 1 --run "$RUN" --min-ours 1 >"$d/out" 2>&1 || rc=$?; echo "$rc" >"$d/rc"
+expect_fail empty-events-failed-run "$d" "recorded 0 containers"
 d="$(new_case min-ours-met)"
 rc=0; python3 -I "$GUARD" check --dir "$d" --project "$P" --image "$IMAGE" --built 1 --run "$RUN" --min-ours 1 >"$d/out" 2>&1 || rc=$?; echo "$rc" >"$d/rc"
 expect_pass min-ours-met "$d"

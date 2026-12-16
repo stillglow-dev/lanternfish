@@ -11,6 +11,8 @@ so it cannot ask "did anything change?". It asks two narrower questions:
    and any volume that one of our containers mounted (the Docker event
    stream names the container of every mount: that is how an anonymous
    volume, which has no label and a random name, is tied to the smoke).
+   Anything of ours already in the before snapshot is also a failure: the
+   cleanup removes it, and it may be someone's real data.
 2. Is anything that was there before gone, or a tag that was there before
    moved to another image? The smoke could do either (a removal, a pull).
    One exception, since other projects' CI comes and goes on a shared
@@ -39,6 +41,9 @@ action to after the last). A missing file fails: no guard is a failure.
       [--min-ours N]: FAIL and NOTE lines; exit 1 on any FAIL, else 0.
       --min-ours: a run that started containers passes 1, so an event
       stream that records nothing fails rather than ties nothing.
+  smoke_guard.py ours --snap S --dir D --project P --image I --built 0|1 --run R
+      the smoke's own objects in snapshot S, one per line; exit 1 if any
+      (smoke.sh refuses to start then), 2 if S is incomplete.
   smoke_guard.py our-volumes --dir D --project P --image I --built 0|1 --run R
       the volumes our containers mounted, other than project-named ones
       (for the mid-run "no anonymous volume left" checks); needs only events.
@@ -183,6 +188,22 @@ class Guard:
             return None
         return o
 
+    def ours_in(self, snap):
+        """Descriptions of the smoke's own objects in one snapshot."""
+        out = []
+        for cid, c in sorted(snap["containers"].items()):
+            if self.container_ours(c["name"], c["image"], c["labels"]):
+                out.append("container %s (%s, %s)" % (c["name"], cid[:12], c["state"]))
+        for v, lab in sorted(snap["volumes"].items()):
+            if lab.get(PROJECT_LABEL) == self.p or self.named_ours(v):
+                out.append("volume %s" % v)
+        for nid, n in sorted(snap["networks"].items()):
+            if n["labels"].get(PROJECT_LABEL) == self.p or self.named_ours(n["name"]):
+                out.append("network %s" % n["name"])
+        if self.built and self.image in snap["images"]:
+            out.append("image %s" % self.image)
+        return out
+
     def our_volumes(self, d):
         _, _, vols = self.ours_from_events(read_events(d))
         return sorted(v for v in vols if not self.named_ours(v))
@@ -199,6 +220,8 @@ class Guard:
         except Missing:
             return ["no Docker event stream: the guard cannot tie volumes or pulls to the smoke"], []
         cids, cimages, mounted = self.ours_from_events(events)
+        for what in self.ours_in(before):
+            fails.append("before the run: %s of the smoke's was already here; the cleanup would remove it" % what)
         destroyed = {(e["type"], e["id"]) for e in events if e["action"] == "destroy"}
 
         def gone(kind, key, what, labels):
@@ -289,7 +312,8 @@ class Guard:
 
 def main(argv):
     ap = argparse.ArgumentParser(prog="smoke_guard.py")
-    ap.add_argument("command", choices=("check", "our-volumes"))
+    ap.add_argument("command", choices=("check", "our-volumes", "ours"))
+    ap.add_argument("--snap", help="ours: the snapshot directory to look in")
     ap.add_argument("--dir", required=True)
     ap.add_argument("--project", required=True)
     ap.add_argument("--image", required=True)
@@ -299,6 +323,15 @@ def main(argv):
                     help="fail unless the events show this many containers of the smoke's")
     a = ap.parse_args(argv)
     g = Guard(a)
+    if a.command == "ours":
+        try:
+            found = g.ours_in(read_snapshot(a.snap or ""))
+        except Missing as m:
+            print("smoke_guard.py: no Docker snapshot %s" % m, file=sys.stderr)
+            return 2
+        for what in found:
+            print(what)
+        return 1 if found else 0
     if a.command == "our-volumes":
         try:
             for v in g.our_volumes(a.dir):
