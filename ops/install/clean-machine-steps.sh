@@ -29,7 +29,8 @@
 # removed (the caller checked it was not loaded before), with two named
 # exceptions --try's local build leaves by design: the Debian base image
 # the installer pins (LF_BASE_IMAGE in the install.sh served), when the
-# build pulled it, and the build cache (its size from docker builder du).
+# build pulled it, and BuildKit's build cache (its size from docker builder
+# du; with no buildx the classic builder keeps none apart from images).
 # Anything else fails, and so does a docker command that does not answer.
 set -u
 [ "$#" = 3 ] || { echo "usage: clean-machine-steps.sh BASE VERSION TRY" >&2; exit 2; }
@@ -90,8 +91,14 @@ docker_left() {
     dl_keep="> $dl_bid"
     echo "note: the Debian base image the build pulled stays: $3 ($dl_bid)"
   fi
-  dl_du=$(docker builder du 2>&1) || { echo "could not read the build cache (docker builder du): $dl_du"; return 1; }
-  echo "note: the build cache stays: $(printf '%s\n' "$dl_du" | awk '$1 == "Total:" { print $2 }') in all (docker builder du)"
+  if docker buildx version >/dev/null 2>&1; then
+    dl_du=$(docker builder du 2>&1) || { echo "could not read the build cache (docker builder du): $dl_du"; return 1; }
+    echo "note: the build cache stays: $(printf '%s\n' "$dl_du" | awk '$1 == "Total:" { print $2 }') in all (docker builder du)"
+  else
+    # The installer built with the classic builder, whose only cache is
+    # images: those are compared below like any other.
+    echo "note: no buildx: the classic builder built the image; it keeps no build cache apart from images (compared)"
+  fi
   diff "$1" "$2" | grep '^[<>] ' | grep -vxF "${dl_keep:-x}" >"$1.left" || :
   [ ! -s "$1.left" ] || { cat "$1.left"; return 1; }
 }

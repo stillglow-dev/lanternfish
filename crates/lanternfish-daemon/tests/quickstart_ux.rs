@@ -501,7 +501,11 @@ fn no_such_image_loads_the_archive() {
     );
     assert!(r.ok, "{} {}", r.out, r.err);
     assert!(loaded, "docker load was not run: {}", r.out);
-    assert!(r.out.contains("image lanternfish/daemon:0.1.0"), "{}", r.out);
+    assert!(
+        r.out.contains("image lanternfish/daemon:0.1.0"),
+        "{}",
+        r.out
+    );
 }
 
 // ------------------------------------------------- 5b. the image commit

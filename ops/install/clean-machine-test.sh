@@ -163,7 +163,8 @@ cat >"$TMP/fakebin/docker" <<'EOF'
 case "$1 $2" in
   "image inspect") eval "ref=\${$#}"; [ -n "${FAKE_BASE_ID:-}" ] || { echo "Error response from daemon: No such image: $ref" >&2; exit 1; }
     case "$FAKE_BASE_ID" in sha256:*) echo "$FAKE_BASE_ID" ;; *) echo "$FAKE_BASE_ID" >&2; exit 1 ;; esac ;;
-  "builder du") printf 'ID  RECLAIMABLE  SIZE  LAST ACCESSED
+  "buildx version") [ -z "${FAKE_NO_BUILDX:-}" ] || { echo "docker: unknown command: docker buildx" >&2; exit 1; }; echo "github.com/docker/buildx v0.30.1" ;;
+  "builder du") [ -z "${FAKE_NO_BUILDX:-}" ] || { echo "docker: unknown command: docker builder du" >&2; exit 1; }; printf 'ID  RECLAIMABLE  SIZE  LAST ACCESSED
 x   true         42MB  now
 Shared:  0B
 Private: 42MB
@@ -189,7 +190,7 @@ dleft() { # FAKE_BASE_ID, then the images before and after (space separated)
   snap $b >"$TMP/d.before"
   # shellcheck disable=SC2086
   snap $a >"$TMP/d.after"
-  out="$(FAKE_BASE_ID="$bid" PATH="$TMP/fakebin:/usr/bin:/bin" sh -c '
+  out="$(FAKE_NO_BUILDX="${NOBX:-}" FAKE_BASE_ID="$bid" PATH="$TMP/fakebin:/usr/bin:/bin" sh -c '
     eval "$(awk '"'"'/^docker_left\(\) \{$/ { p = 1 } p { print } p && /^}$/ { exit }'"'"' "$1")"
     command -v docker_left >/dev/null 2>&1 || { echo "no docker_left in clean-machine-steps.sh"; exit 9; }
     docker_left "$2" "$3" "$4"' dleft "$STEPS" "$TMP/d.before" "$TMP/d.after" "$BASE" 2>&1)"; rc=$?
@@ -206,6 +207,10 @@ dleft "" "sha256:aaaa" "sha256:aaaa sha256:dddd"
 check "steps, Docker: an image left that is not the base fails" 1 "$rc" "$out" "^> sha256:dddd"
 dleft "$BID" "sha256:aaaa $BID" "sha256:aaaa"
 check "steps, Docker: an image removed fails too" 1 "$rc" "$out" "^< $BID"
+NOBX=1 dleft "$BID" "sha256:aaaa" "sha256:aaaa $BID"
+check "steps, Docker: no buildx (the classic builder): no build cache to name, said so" 0 "$rc" "$out" "no buildx: the classic builder"
+NOBX=1 dleft "$BID" "sha256:aaaa" "sha256:aaaa $BID sha256:eeee"
+check "steps, Docker: no buildx: an intermediate image left still fails" 1 "$rc" "$out" "^> sha256:eeee"
 dleft "permission denied" "sha256:aaaa" "sha256:aaaa"
 check "steps, Docker: a base-image check that fails other than with No such image fails" 1 "$rc" "$out" "could not tell whether the base image"
 
