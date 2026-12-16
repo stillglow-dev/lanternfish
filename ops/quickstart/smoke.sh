@@ -188,12 +188,16 @@ else
   record "compose run --pull: not offered; quickstart.sh relies on pull_policy: never"
 fi
 
+# The build's version: the workspace's, marked -dirty (not a release); the
+# archive step in the build refuses anything but x.y.z[-dirty]. The tag
+# stays this smoke's own.
+LF_VERSION="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)-dirty"
 if [[ $BUILT == 1 ]]; then
   step "build $IMAGE"
   docker buildx build -f ops/release/Dockerfile \
     --build-arg "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" \
     --build-arg "LANTERNFISH_GIT_COMMIT=$(git rev-parse HEAD)" \
-    --build-arg "LF_VERSION=install-smoke" \
+    --build-arg "LF_VERSION=$LF_VERSION" \
     --load -t "$IMAGE" . >"$WORK/build.log" 2>&1 || { tail -40 "$WORK/build.log" >&2; fail "image build failed"; }
 fi
 docker image inspect "$IMAGE" >/dev/null 2>&1 || fail "$IMAGE is not present"

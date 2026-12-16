@@ -587,6 +587,36 @@ fi
 check "build-inner.sh writes the quick-start archive into SHA256SUMS and BUILDINFO" 0 0 \
   "$(grep -c 'quickstart-archive.sh /src /out\|"${QNAME}" lanternfish-daemon\|"quickstart": $(filejson "${QNAME}")' "$ROOT/ops/release/build-inner.sh")" "^3\$"
 
+# Every script that builds ops/release/Dockerfile passes one LF_VERSION
+# that quickstart-archive.sh takes: the build runs it after the whole
+# compile, so a refused version (the smokes' "smoke", R171) fails late.
+# A literal is staged as it is; a $LF_VERSION or $VERSION is evaluated
+# from its script's one unindented `LF_VERSION=` or `VERSION=` line, run in the
+# checkout. release.sh may add -dirty, so that form is staged too. An
+# image built without the argument stops at build-inner.sh's first line.
+found=""
+while IFS= read -r f; do
+  rel="${f#"$ROOT"/}" found="$found $rel"
+  vals="$(sed -n 's/.*--build-arg "\{0,1\}LF_VERSION=\([^" ]*\).*/\1/p' "$f")"
+  check "$rel: one LF_VERSION build argument" 0 0 "$(grep -c . <<<"$vals")" "^1\$"
+  case "$vals" in
+    '$LF_VERSION'|'${LF_VERSION}'|'$VERSION'|'${VERSION}')
+      var="${vals//[\$\{\}]/}"
+      line="$(grep -E "^$var=" "$f")"
+      check "$rel: one $var= line" 0 0 "$(grep -c . <<<"$line")" "^1\$"
+      vals="$(cd "$ROOT" && bash -c "set -eu; $line; printf '%s\n' \"\$$var\"" 2>&1)" ;;
+  esac
+  for v in $(printf '%s\n' "$vals" "${vals%-dirty}-dirty" | sort -u); do
+    rm -rf "$TMP/lfv"; mkdir -p "$TMP/lfv"
+    out="$(bash "$ROOT/ops/release/quickstart-archive.sh" --stage "$ROOT" "$TMP/lfv" "$v" 2>&1)"
+    check "$rel: LF_VERSION $v is one the archive step takes" 0 $? "$out" ""
+  done
+done < <(grep -rlI --exclude=release-test.sh -e '-f ops/release/Dockerfile' "$ROOT/ops" "$ROOT/scripts" "$ROOT/docs" "$ROOT/.github" | sort)
+check "the Dockerfile's builders were found (release.sh, both smokes, the documented build)" 0 0 "$found " \
+  " ops/quickstart/smoke.sh ops/release/Dockerfile ops/release/smoke.sh .*scripts/release.sh "
+check "build-inner.sh refuses an empty LF_VERSION before the compile" 0 0 \
+  "$(sed -n '1,/^cargo /p' "$ROOT/ops/release/build-inner.sh" | grep -c '"${LF_VERSION:?}"')" "^1\$"
+
 # --- archive-facts.py on crafted archives (S-M1, L-a) -------------------------
 # mkarch.py OUT SPEC: SPEC is JSON {"images": [{"tags", "arch", "layers":
 # [[[name, kind, arg], ...], ...]}], "gzip_layers", "bad_config"}; kind is
