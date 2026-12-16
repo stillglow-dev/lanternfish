@@ -696,7 +696,9 @@ generate() {
   fi
   local rotate=("$@") urlargs=() u
   for u in ${URLS[@]+"${URLS[@]}"}; do urlargs+=(--url "$u"); done
-  local init=(quickstart init --conf /var/lib/lanternfish --port "$PORT" --disk-floor-gb "$FLOOR")
+  # --tls-clients: this script writes lfrg's pinned files for the TLS form
+  # init generates (an image's solo init refuses without it).
+  local init=(quickstart init --conf /var/lib/lanternfish --port "$PORT" --disk-floor-gb "$FLOOR" --tls-clients)
   if [[ -n "$REPOS" ]]; then
     say "== scanning $REPOS (committed history only: uncommitted changes and untracked files are not indexed)"
     local name

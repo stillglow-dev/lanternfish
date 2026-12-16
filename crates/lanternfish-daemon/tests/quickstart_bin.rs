@@ -128,6 +128,7 @@ fn stand_with(extra: impl FnOnce(&Path)) -> Stand {
             &s(&conf),
             "--data-dir",
             &s(&dir.path().join("data")),
+            "--tls-clients",
         ],
         scan.as_bytes(),
     );
@@ -376,6 +377,91 @@ fn sigterm(d: &mut Daemon) {
         d.child.try_wait().unwrap()
     });
     assert!(st.success(), "daemon exit after SIGTERM: {st}");
+}
+
+/// Every file under `dir` with its bytes and mode (directories too).
+fn tree_of(dir: &Path) -> Vec<(PathBuf, u32, Vec<u8>)> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut out = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            let m = std::fs::symlink_metadata(&p).unwrap();
+            let rel = p.strip_prefix(dir).unwrap().to_path_buf();
+            if m.is_dir() {
+                todo.push(p.clone());
+                out.push((rel, m.permissions().mode(), Vec::new()));
+            } else {
+                out.push((rel, m.permissions().mode(), std::fs::read(&p).unwrap()));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// A solo `init` runs only for a quick start script of the image's own
+/// version, which passes `--tls-clients`. The calls of a script without it
+/// (these argument lists, with and without a scan report and
+/// `--rotate-token`) are refused, on an empty conf and on a kept one,
+/// with nothing written; with the flag, the same calls work. Team init
+/// takes no such flag (`tests/team.rs`).
+#[test]
+fn solo_init_needs_the_quick_start_script_of_its_version() {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let tree = dir.path().join("tree");
+    lanternfish_core::fixtures::build(&tree).unwrap();
+    let s = |p: &Path| p.to_str().unwrap().to_string();
+    let (ok, scan, err) = qs(&["scan", "--root", &s(&tree)], b"");
+    assert!(ok, "{err}");
+    let want = "this image's quickstart init needs the quick start script (quickstart.sh) \
+                of the same version as the image: use that script; nothing was written";
+    let calls: [(&[&str], &[u8]); 3] = [
+        (&["--repos-from", "-"], scan.as_bytes()),
+        (&["--url", "https://example.com/a/b.git"], b""),
+        (
+            &["--url", "https://example.com/a/b.git", "--rotate-token"],
+            b"",
+        ),
+    ];
+    for (i, (extra, stdin)) in calls.iter().enumerate() {
+        let conf = dir.path().join(format!("conf{i}"));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&conf)
+            .unwrap();
+        let mut args = vec![
+            "init",
+            "--conf",
+            conf.to_str().unwrap(),
+            "--port",
+            "8765",
+            "--disk-floor-gb",
+            "5",
+        ];
+        args.extend_from_slice(extra);
+        // An empty conf: refused, nothing written.
+        let (ok, out, err) = qs(&args, stdin);
+        assert!(!ok, "call {i} {args:?} was accepted: {out}");
+        assert!(err.contains(want), "call {i}: {err}");
+        assert!(out.is_empty(), "call {i}: {out}");
+        assert_eq!(tree_of(&conf), Vec::new(), "call {i} wrote into the conf");
+        // With the flag the same call works.
+        let mut with = args.clone();
+        with.push("--tls-clients");
+        let (ok, out, err) = qs(&with, stdin);
+        assert!(ok, "call {i} with --tls-clients: {err}");
+        assert!(out.contains("certificate: new sha256/"), "call {i}: {out}");
+        // A kept conf: refused, every file as it was.
+        let before = tree_of(&conf);
+        assert!(!before.is_empty());
+        let (ok, out, err) = qs(&args, stdin);
+        assert!(!ok, "call {i} {args:?} on a kept conf was accepted: {out}");
+        assert!(err.contains(want), "call {i}: {err}");
+        assert_eq!(tree_of(&conf), before, "call {i} changed the kept conf");
+    }
 }
 
 /// R125: a volume with less free space than `disk_floor_gb` is refused by

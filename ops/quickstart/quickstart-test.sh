@@ -61,6 +61,11 @@ if [[ "${1:-}" == compose ]]; then
             echo "configured: team evaluation; hosts: gitlab; trial ends 2027-01-01; certificate: new $(cat "$FAKE/pin")"
             exit 0
           fi
+          # A solo init refuses without --tls-clients, as the image does.
+          if [[ " $* " != *" --tls-clients "* ]]; then
+            echo "this image's quickstart init needs the quick start script (quickstart.sh) of the same version as the image: use that script; nothing was written" >&2
+            exit 1
+          fi
           # --rotate-token: the next token, when the case set one.
           if [[ " $* " == *" --rotate-token "* && -e "$FAKE/token2" ]]; then mv -f "$FAKE/token2" "$FAKE/token"; fi
           if [[ -e "$FAKE/old-init" ]]; then
@@ -427,6 +432,7 @@ ctoken() { head -1 "$1/home/.config/lanternfish/quickstart-${PROJ:-qs-test}.toke
 d="$(new up-rotates)"
 run "$d" up --url "$URL" --port 47765
 calls_has "$d" ' init quickstart init .* --rotate-token'; check "rotate: up passes --rotate-token to init" $?
+calls_has "$d" ' init quickstart init .* --tls-clients( |$)'; check "tls-clients: up passes --tls-clients to init" $?
 ! grep -q 'the certificate was renewed\|now serves https' "$d/out"; check "rotate: a first up prints no renewal or move text" $?
 
 # start of a stopped solo quick start: image label, init with a new token,
@@ -438,6 +444,7 @@ printf 'kept' >"$d/fake/cert"
 run "$d" start
 [[ "$(cat "$d/rc")" == 0 ]]; check "start: a stopped quick start starts" $? "$(tail -3 "$d/out")"
 calls_has "$d" ' init quickstart init .* --rotate-token'; check "start: init runs with --rotate-token" $?
+calls_has "$d" ' init quickstart init .* --tls-clients( |$)'; check "tls-clients: start passes --tls-clients to init" $?
 calls_has "$d" ' check$| run --rm --no-deps -T .*check'; check "start: check-config runs" $?
 [[ "$(head -1 "$d/fake/token-at-up" 2>/dev/null)" == "$TOKEN2" ]]; check "start: lfrg's token file holds the new token before the containers start" $?
 [[ "$(ctoken "$d")" == "$TOKEN2" ]]; check "start: the token file holds the new token" $?
@@ -448,6 +455,18 @@ u="$(grep -nE ' up -d ' "$d/fake/calls" | head -1 | cut -d: -f1)"
 has "$d/out" "open https://127.0.0.1:47765/ (certificate $PIN1)"; check "start: says the https address and the pin" $? "$(tail -3 "$d/out")"
 has "$d/out" "the sign-in token is new at every start"; check "start: says the token is new at every start" $?
 ! has "$d/out" "the certificate was renewed"; check "start: a kept certificate prints no renewal line" $?
+
+# rotate-token: init with a new token and --tls-clients.
+d="$(new rotate-token)"
+solo_state "$d"
+: >"$d/fake/running"
+printf '%s\n' "$TOKEN2" >"$d/fake/token2"
+printf 'kept' >"$d/fake/cert"
+run "$d" rotate-token
+[[ "$(cat "$d/rc")" == 0 ]]; check "rotate-token: a running solo quick start gets a new token" $? "$(tail -3 "$d/out")"
+calls_has "$d" ' init quickstart init .* --rotate-token'; check "rotate-token: init runs with --rotate-token" $?
+calls_has "$d" ' init quickstart init .* --tls-clients( |$)'; check "tls-clients: rotate-token passes --tls-clients to init" $?
+[[ "$(ctoken "$d")" == "$TOKEN2" ]]; check "rotate-token: the token file holds the new token" $?
 
 # start on a running solo quick start does nothing.
 d="$(new start-running)"
@@ -516,6 +535,7 @@ d="$(new "before up")"
 before_tls "$d"
 run "$d" up --url "$URL" --port 47765
 calls_has "$d" ' init quickstart init .* --rotate-token'; check "before TLS: up runs init with --rotate-token" $?
+calls_has "$d" ' init quickstart init .* --tls-clients( |$)'; check "tls-clients: up over a quick start from before TLS passes --tls-clients" $?
 has "$d/out" "This quick start now serves https with its own certificate, and the sign-in"; check "before TLS: up prints the move text" $? "$(tail -3 "$d/out")"
 
 # ---------------------------------------------------------------- [::1] and a held port
