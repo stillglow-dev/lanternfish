@@ -19,7 +19,9 @@
 #      x86_64-unknown-linux-musl, aarch64-unknown-linux-musl: the Linux
 #      client is static) and refuses anything else;
 #   3. with --try: finds docker (the first one in an absolute directory of
-#      your PATH, not writable by others), and checks the compose plugin,
+#      your PATH; neither it nor that directory writable by others, or by a
+#      group other than root's, your own or, on macOS, admin), and checks
+#      the compose plugin,
 #      that the engine answers and is Docker Desktop or Engine 28.0 or
 #      later, its architecture (amd64 or arm64: the image follows the
 #      engine, not this shell), bash, DIR, free disk and the port. It then
@@ -167,6 +169,7 @@ lf_install_main() {
   lf_qroot=$lf_share/quickstart
   lf_images=$lf_share/images
   lf_record=$lf_images/.lanternfish-install-SHA256SUMS
+  lf_state_note=$lf_qroot/.state-dirs
   lf_wrapper=$lf_bin_dir/lanternfish-quickstart
   lf_image_name=lanternfish/daemon:$LF_VERSION
 
@@ -248,6 +251,16 @@ lf_install_main() {
   lf_stages=''
   trap 'lf_cleanup' EXIT
   trap 'lf_cleanup; exit 130' INT TERM HUP
+  # Absolute (a relative TMPDIR would put a relative entry on the quick
+  # start's PATH), and with --try free of ':', which would split it.
+  lf_abs=$(cd -P "$lf_tmp" 2>/dev/null && pwd -P) || lf_die "cannot enter the temporary directory $lf_tmp"
+  case "$lf_abs" in
+    /*) lf_tmp=$lf_abs ;;
+    *) lf_die "the temporary directory is not an absolute path: $lf_abs" ;;
+  esac
+  case "$lf_try:$lf_tmp" in
+    1:*:*) lf_die "the temporary directory ($lf_tmp) has a ':' in its path, which cannot go on the quick start's PATH. Set TMPDIR to another directory, then run this again; nothing was downloaded" ;;
+  esac
   lf_say "working in    $lf_tmp (removed on exit)"
   lf_check_keys
 
@@ -601,9 +614,14 @@ lf_try_preflight() {
 # docker: the first `docker` in an absolute directory of the caller's
 # PATH (empty and relative entries, which mean the current directory, are
 # skipped), the one the caller runs when they type docker; refused when
-# it or its directory is writable by others. It is the only program this
-# script takes from outside the system directories, and the quick start
-# gets it through a link of its own, ahead of the system directories.
+# it or its directory is writable by others, or by a group other than
+# root's (gid 0), the caller's own private group, or, on macOS, admin
+# (gid 80, as Homebrew's bin is). It
+# is the only program this script runs from outside the system
+# directories. The quick start gets it through a link of its own, ahead
+# of the system directories, and gets that directory last on its PATH,
+# for the programs docker itself runs (Docker Desktop's credential
+# helpers are installed beside it).
 lf_find_docker() {
   lf_docker=''
   lf_old_ifs=$IFS
@@ -626,10 +644,27 @@ lf_find_docker() {
   case "$lf_docker" in
     *[[:cntrl:]]*) lf_die "the path of docker holds a control character" ;;
   esac
-  for lf_p in "$lf_docker" "${lf_docker%/*}"; do
-    lf_m=$(ls -lLd "$lf_p" 2>/dev/null | cut -c9)
-    [ "$lf_m" != w ] ||
-      lf_die "$lf_p is writable by others: anyone on this machine could replace the docker this would run. Fix its permissions (chmod o-w), then run this again; nothing was downloaded"
+  lf_ddir=${lf_docker%/*}
+  [ -n "$lf_ddir" ] || lf_ddir=/
+  # Your own private group (named after you, your primary group, as
+  # Debian and Ubuntu make one per user) may write, too.
+  lf_upg=''
+  [ "$(id -gn 2>/dev/null)" != "$(id -un 2>/dev/null)" ] || lf_upg=$(id -g 2>/dev/null) || lf_upg=''
+  for lf_p in "$lf_docker" "$lf_ddir"; do
+    # the group-write and other-write flags, and the numeric group
+    lf_m=$(ls -lLdn "$lf_p" 2>/dev/null | awk 'NR == 1 { print substr($1, 6, 1) substr($1, 9, 1) " " $4 }')
+    lf_g=${lf_m#* }
+    case "$lf_m" in
+      ?w\ *)
+        lf_die "$lf_p is writable by others: anyone on this machine could replace the docker this would run. Fix its permissions (chmod o-w), then run this again; nothing was downloaded"
+        ;;
+      --\ [0-9]*) ;;
+      w-\ [0-9]*)
+        [ "$lf_g" = 0 ] || { [ "$lf_g" = 80 ] && [ "$lf_os" = Darwin ]; } || { [ -n "$lf_upg" ] && [ "$lf_g" = "$lf_upg" ]; } ||
+          lf_die "$lf_p is writable by its group (gid $lf_g), which is not root's, nor your own: anyone in that group could replace the docker this would run. Fix its permissions (chmod g-w), then run this again; nothing was downloaded"
+        ;;
+      *) lf_die "cannot read the permissions of $lf_p; nothing was downloaded" ;;
+    esac
   done
   lf_say "docker:       $lf_docker (the first docker on your PATH)"
 }
@@ -667,25 +702,53 @@ lf_check_docker() {
   esac
 }
 
-# Where the quick start keeps its arguments, one per line:
-# ~/.local/state/lanternfish-quickstart, and XDG_STATE_HOME's when set.
+# Where the quick start may keep its arguments (<dir>/<project>/args), one
+# per line: ~/.local/state/lanternfish-quickstart, this run's
+# XDG_STATE_HOME and LF_STATE_DIR when absolute, and every directory the
+# installed lanternfish-quickstart noted when it ran (it notes the one
+# quickstart.sh will use, whatever XDG_STATE_HOME or LF_STATE_DIR it was
+# given). A note that cannot be read, or a directory that exists but cannot
+# be listed, stops the run: a quick start there would go unseen.
 lf_state_dirs() {
   lf_sd=$HOME/.local/state/lanternfish-quickstart
   case "${XDG_STATE_HOME:-}" in
-    /*)
-      [ "$XDG_STATE_HOME/lanternfish-quickstart" = "$lf_sd" ] || lf_sd="$lf_sd
-$XDG_STATE_HOME/lanternfish-quickstart"
-      ;;
+    /*) lf_sd="$lf_sd
+$XDG_STATE_HOME/lanternfish-quickstart" ;;
   esac
+  case "${LF_STATE_DIR:-}" in
+    /*) lf_sd="$lf_sd
+$LF_STATE_DIR" ;;
+  esac
+  if [ -e "$lf_state_note" ] || [ -L "$lf_state_note" ]; then
+    [ -f "$lf_state_note" ] && [ ! -L "$lf_state_note" ] && [ -r "$lf_state_note" ] ||
+      lf_die "cannot check $lf_state_note (the quick start's state directories): it is not a readable file. Nothing was changed"
+    while IFS= read -r lf_l; do
+      case "$lf_l" in
+        /*) lf_sd="$lf_sd
+$lf_l" ;;
+        *) lf_die "cannot check $lf_state_note: it holds a line that is not an absolute path. Nothing was changed" ;;
+      esac
+    done <"$lf_state_note"
+  fi
+  while IFS= read -r lf_d; do
+    if [ -e "$lf_d" ] || [ -L "$lf_d" ]; then
+      [ -d "$lf_d" ] && [ -r "$lf_d" ] && [ -x "$lf_d" ] ||
+        lf_die "cannot check $lf_d for a quick start that is set up: it is not a directory you can read. Nothing was changed"
+    fi
+  done <<LF_EOF
+$lf_sd
+LF_EOF
 }
 
 # Is port $1 the one the default quick start keeps?
 lf_own_port() {
   lf_state_dirs
-  for lf_d in $lf_sd; do
+  while IFS= read -r lf_d; do
     [ -f "$lf_d/lanternfish-quickstart/args" ] || continue
     grep -qx "port=$1" "$lf_d/lanternfish-quickstart/args" && return 0
-  done
+  done <<LF_EOF
+$lf_sd
+LF_EOF
   return 1
 }
 
@@ -820,6 +883,7 @@ lf_remove_stale() {
 }
 
 lf_cleanup() {
+  [ -z "${lf_inew:-}" ] || rm -f "$lf_inew"
   rm -rf "$lf_tmp"
   for lf_s in $lf_stages; do
     rm -rf "$lf_s"
@@ -879,6 +943,27 @@ lf_write_wrapper() {
     printf '%s\n' "$LF_WRAPPER_MARK"
     printf '# The quick start of lanternfish %s. The installer'"'"'s --uninstall removes this file.\n' "$LF_VERSION"
     printf "if [ -z \"\${LF_IMAGE_DIR:-}\" ]; then LF_IMAGE_DIR='%s'; export LF_IMAGE_DIR; fi\n" "$(lf_squote "$lf_images")"
+    printf "lf_note='%s'\n" "$(lf_squote "$lf_state_note")"
+    cat <<'LF_EOF'
+# Note where quickstart.sh keeps its state (worked out as it does), so
+# that the installer's --uninstall finds a quick start that is set up.
+lf_s=${LF_STATE_DIR:-${XDG_STATE_HOME:-${HOME:-}/.local/state}/lanternfish-quickstart}
+case $lf_s in
+  /*) ;;
+  *) lf_s=$(pwd -P)/$lf_s || exit 1 ;;
+esac
+case $lf_s in
+  *'
+'*) echo "lanternfish-quickstart: the state directory's path holds a newline; refused" >&2; exit 1 ;;
+esac
+lf_seen=0
+if [ -f "$lf_note" ]; then
+  while IFS= read -r lf_l; do [ "$lf_l" != "$lf_s" ] || lf_seen=1; done <"$lf_note"
+fi
+if [ "$lf_seen" = 0 ]; then
+  printf '%s\n' "$lf_s" >>"$lf_note" || { echo "lanternfish-quickstart: could not note the state directory in $lf_note; nothing done" >&2; exit 1; }
+fi
+LF_EOF
     printf "exec '%s' \"\$@\"\n" "$(lf_squote "$lf_qdest/quickstart.sh")"
   } >"$lf_new" || lf_die "could not write $lf_new"
   chmod 755 "$lf_new" || lf_die "chmod $lf_new failed"
@@ -890,17 +975,32 @@ lf_write_wrapper() {
 # manifest. The copy is checked again before one rename puts it in place.
 lf_place_image() {
   mkdir -p "$lf_images" || lf_die "could not create $lf_images"
+  lf_sweep_images
+  # The record first: a run stopped after the rename below has still
+  # recorded the archive it placed, so --uninstall removes it.
+  lf_put_sum "$lf_record"
   if [ "$lf_need_image" = 1 ]; then
     lf_new=$lf_images/.$lf_iarchive.lanternfish-new
+    lf_inew=$lf_new
     rm -f "$lf_new"
     cp "$lf_tmp/$lf_iarchive" "$lf_new" || lf_die "could not copy the image archive into $lf_images"
     lf_sha256 "$lf_new"
     [ "$lf_hash" = "$lf_iwant" ] || lf_die "the copy of $lf_iarchive in $lf_images does not match; nothing loaded"
     mv -f "$lf_new" "$lf_images/$lf_iarchive" || lf_die "could not place $lf_images/$lf_iarchive"
+    lf_inew=''
     lf_say "placed        $lf_images/$lf_iarchive"
   fi
   lf_put_sum "$lf_images/IMAGE-SHA256SUMS"
-  lf_put_sum "$lf_record"
+}
+
+# Copies a killed run left in the images directory (ours by name).
+lf_sweep_images() {
+  for lf_s in "$lf_images"/.lanternfish-daemon-*.tar.gz.lanternfish-new \
+    "$lf_images/IMAGE-SHA256SUMS.lanternfish-new" "$lf_record.lanternfish-new"; do
+    [ -f "$lf_s" ] || [ -L "$lf_s" ] || continue
+    [ ! -d "$lf_s" ] || continue
+    lf_rm "$lf_s"
+  done
 }
 
 # Replace the image archive's line in the sums file $1.
@@ -918,7 +1018,7 @@ lf_put_sum() {
 lf_run_up() {
   mkdir "$lf_tmp/docker-bin" && ln -s "$lf_docker" "$lf_tmp/docker-bin/docker" ||
     lf_die "could not link docker for the quick start"
-  lf_up_path=$lf_tmp/docker-bin:/usr/bin:/bin:/usr/sbin:/sbin:${lf_docker%/*}
+  lf_up_path=$lf_tmp/docker-bin:/usr/bin:/bin:/usr/sbin:/sbin:$lf_ddir
   lf_up_args="up --repos $lf_repos${lf_port:+ --port $lf_port}"
   lf_say "running       lanternfish-quickstart $lf_up_args"
   (
@@ -975,14 +1075,16 @@ lf_do_uninstall() {
   if [ -e "$lf_qroot" ] || lf_is_our_wrapper "$lf_wrapper"; then
     lf_state_dirs
     lf_left=''
-    for lf_d in $lf_sd; do
+    while IFS= read -r lf_d; do
       for lf_a in "$lf_d"/*/args; do
         [ -f "$lf_a" ] || continue
         lf_p=${lf_a%/args}
         lf_left="$lf_left
 ${lf_p##*/}"
       done
-    done
+    done <<LF_EOF
+$lf_sd
+LF_EOF
     if [ -n "$lf_left" ]; then
       for lf_p in $(printf '%s\n' "$lf_left" | sort -u); do
         if [ "$lf_p" = lanternfish-quickstart ]; then
@@ -1004,6 +1106,10 @@ ${lf_p##*/}"
     lf_rm "$lf_wrapper"
   elif [ -e "$lf_wrapper" ] || [ -L "$lf_wrapper" ]; then
     lf_say "left $lf_wrapper: this installer did not write it"
+  fi
+  if [ -d "$lf_images" ] && [ ! -L "$lf_images" ]; then
+    lf_sweep_images
+    [ "$lf_dry_run" = 1 ] || rmdir "$lf_images" 2>/dev/null || true
   fi
   lf_versions=''
   if [ -d "$lf_qroot" ] && [ ! -L "$lf_qroot" ]; then

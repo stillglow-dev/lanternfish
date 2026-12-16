@@ -132,7 +132,9 @@ def targz(path, top, files, hostile=None):
             add("other-top")
             add("other-top/x", b"x\n")
         elif hostile == "hardlink":
-            add(top + "/bin/hl", kind=tarfile.LNKTYPE, link="../../outside")
+            # a hard link to a file of the archive itself: it extracts as a
+            # plain file, so only the listing check can refuse it
+            add(top + "/bin/hl", kind=tarfile.LNKTYPE, link=top + "/LICENSE")
         elif hostile == "device":
             add(top + "/bin/dev", kind=tarfile.CHRTYPE)
     with open(path, "wb") as f:
@@ -163,7 +165,7 @@ stdin="$(cat)"
   printf 'docker %%s\n' "$(command -v docker)"
 } >>"$log"
 docker version --format '{{.Server.Version}}' >/dev/null || { echo "fake quickstart: no docker" >&2; exit 4; }
-st="$HOME/.local/state/lanternfish-quickstart/lanternfish-quickstart"
+st="${LF_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/lanternfish-quickstart}/${LF_PROJECT:-lanternfish-quickstart}"
 case "${1:-}" in
   up)
     shift; port=8765
@@ -336,6 +338,24 @@ pinst() { # the same, piped as from curl: cat script | sh -s -- ARGS
     CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" ${XENV[@]+"${XENV[@]}"} \
     $SH -s -- "$@" 2>&1)" && rc=0 || rc=$?
 }
+qsrun() { # ARGS...: run the installed lanternfish-quickstart in $H, from $TMP/cwd
+  out="$(cd "$TMP/cwd" && env -i HOME="$H" PATH="$TPATH" FD_LOG="$TMP/docker.log" ${XENV[@]+"${XENV[@]}"} \
+    "$H/.local/bin/lanternfish-quickstart" "$@" 2>&1 </dev/null)" && rc=0 || rc=$?
+}
+# layer FUNCTION ARCHIVE TOP: one of the installer's own archive checks
+# (lf_check_listing, lf_extract), read out of the filled script and run
+# alone under $SH, so each layer is tested without the other.
+layer() {
+  local d="$TMP/layer/$HN"
+  rm -rf "$d"; mkdir -p "$d"
+  out="$(cd "$TMP/cwd" && env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C $SH -c '
+    . "$1" || exit 9
+    IFS="
+"
+    LF_VERSION=$2 lf_bins=lfrg lf_stages="" lf_tmp=$3
+    "$4" "$5" "$6" "$3" client
+    echo "layer passed"' lf-layer "$TMP/s/lib.sh" "$V" "$d" "$1" "$2" "$3" 2>&1 </dev/null)" && rc=0 || rc=$?
+}
 nothing() { # nothing under $H but what the test put there
   [ ! -e "$H/.local" ] && [ ! -e "$H/qs.log" ]
 }
@@ -415,6 +435,7 @@ truth "fill: only the five value lines differ from the template" \
 fprs="$(for k in primary backup; do /usr/bin/ssh-keygen -l -E sha256 -f "$K/$k.pub" | awk '{print $2}'; done | paste -sd' ' -)"
 truth "fill: the fingerprints are ssh-keygen's, in order ($fprs)" \
   "$(grep -qx "  LF_PUBKEY_FPRS='$fprs'" "$TMP/s/good.sh"; echo $?)"
+sed '$d' "$TMP/s/good.sh" >"$TMP/s/lib.sh"
 for s in /bin/sh /bin/dash /usr/bin/dash "/bin/bash --posix"; do
   [ -x "${s%% *}" ] || continue
   truth "the filled script parses under $s -n" "$($s -n "$TMP/s/good.sh" >/dev/null 2>&1; echo $?)"
@@ -517,6 +538,8 @@ suite() {
     "$(grep -qx "lf_image unset" "$H/qs.log" && grep -qx "lf_image_dir $H/$SHARE/images" "$H/qs.log"; echo $?)"
   truth "[$SH] --try: quickstart.sh's docker is the caller's (through a private link)" \
     "$(grep -q "^docker /.*/docker\$" "$H/qs.log" && ! grep -q "^path .*$TMP/fakebin.*:/usr/bin" "$H/qs.log"; echo $?)"
+  truth "[$SH] --try: quickstart.sh's PATH is the private link, the system directories, then docker's own directory" \
+    "$(grep -qx "path /.*/docker-bin:/usr/bin:/bin:/usr/sbin:/sbin:$TMP/fakebin" "$H/qs.log"; echo $?)"
   truth "[$SH] --try: the temporary directory is gone" "$([ -z "$(ls -A "$TMP/t")" ]; echo $?)"
   truth "[$SH] --try: the engine was asked its version, compose and architecture" \
     "$(grep -q '^version --format' "$TMP/docker.log" && grep -q '^compose version' "$TMP/docker.log" && grep -q '^info --format {{.Architecture}}' "$TMP/docker.log"; echo $?)"
@@ -546,6 +569,66 @@ suite() {
     "$([ ! -e "$H/.local/bin/lfrg" ] && [ ! -e "$H/.local/bin/lanternfish-quickstart" ] && [ ! -e "$H/$SHARE/quickstart" ] && [ ! -e "$H/$SHARE/client" ] && [ ! -e "$H/$SHARE/images/$IMG_ARM" ]; echo $?)"
   truth "[$SH] uninstall: a carried-in archive and its line stay" \
     "$([ -f "$H/$SHARE/images/lanternfish-daemon-0.0.1-arm64.tar.gz" ] && grep -q '  lanternfish-daemon-0.0.1-arm64.tar.gz$' "$H/$SHARE/images/IMAGE-SHA256SUMS" && ! grep -q "  $IMG_ARM\$" "$H/$SHARE/images/IMAGE-SHA256SUMS"; echo $?)"
+  # an archive changed since the install (not the recorded hash) stays
+  newhome; inst good --try "$REPOS"; qsrun destroy --yes
+  printf 'changed\n' >"$H/$SHARE/images/$IMG_ARM"
+  inst good --uninstall
+  check "[$SH] uninstall: an image archive whose hash is not the recorded one is left" 0 "$rc" "$out" "left $H/$SHARE/images/$IMG_ARM: it is not the file"
+  truth "[$SH] uninstall: that archive is kept" "$(grep -qx changed "$H/$SHARE/images/$IMG_ARM"; echo $?)"
+
+  # --- uninstall finds a quick start wherever its state is ---------------------
+  set_up() { [ -f "$1/lanternfish-quickstart/args" ]; }
+  kept() { [ -f "$H/.local/bin/lanternfish-quickstart" ] && [ -d "$H/$SHARE/quickstart/$V" ] && [ -f "$H/$SHARE/images/$IMG_ARM" ]; }
+  # XDG_STATE_HOME at install time, not at uninstall time
+  newhome; XENV=("XDG_STATE_HOME=$TMP/xs/$HN")
+  inst good --try "$REPOS"
+  check "[$SH] --try with XDG_STATE_HOME set" 0 "$rc" "$out" "up --repos"
+  truth "[$SH] its state is under that XDG_STATE_HOME" "$(set_up "$TMP/xs/$HN/lanternfish-quickstart"; echo $?)"
+  XENV=(); inst good --uninstall
+  check "[$SH] uninstall without that XDG_STATE_HOME: refused, the quick start is set up" 1 "$rc" "$out" "still set up"
+  truth "[$SH] that refused uninstall removed nothing" "$(kept; echo $?)"
+  XENV=("XDG_STATE_HOME=$TMP/xs/$HN"); qsrun destroy --yes; XENV=()
+  inst good --uninstall
+  check "[$SH] destroyed (with its XDG_STATE_HOME): uninstall" 0 "$rc" "$out" "uninstall done"
+  # LF_STATE_DIR given to the command later, relative to the working directory
+  newhome; inst good --try "$REPOS"; qsrun destroy --yes
+  XENV=("LF_STATE_DIR=rel-state-$HN"); qsrun up --repos "$REPOS"; XENV=()
+  truth "[$SH] lanternfish-quickstart up with a relative LF_STATE_DIR" "$([ "$rc" = 0 ] && set_up "$TMP/cwd/rel-state-$HN"; echo $?)"
+  inst good --uninstall
+  check "[$SH] uninstall without that LF_STATE_DIR: refused" 1 "$rc" "$out" "still set up"
+  truth "[$SH] that refused uninstall removed nothing (LF_STATE_DIR)" "$(kept; echo $?)"
+  XENV=("LF_STATE_DIR=rel-state-$HN"); qsrun destroy --yes; XENV=()
+  inst good --uninstall
+  check "[$SH] destroyed (with its LF_STATE_DIR): uninstall" 0 "$rc" "$out" "uninstall done"
+  rm -rf "$TMP/cwd/rel-state-$HN"
+  # a state directory that cannot be read is not taken for an empty one
+  newhome; XENV=("XDG_STATE_HOME=$TMP/xs/$HN"); inst good --try "$REPOS"; XENV=()
+  chmod 000 "$TMP/xs/$HN/lanternfish-quickstart"
+  inst good --uninstall
+  check "[$SH] uninstall with an unreadable state directory: refused" 1 "$rc" "$out" "cannot check"
+  truth "[$SH] that refused uninstall removed nothing (unreadable)" "$(kept; echo $?)"
+  chmod 700 "$TMP/xs/$HN/lanternfish-quickstart"
+
+  # --- an image archive placed by a run that stopped part way ------------------------
+  newhome; mkdir -p "$H/$SHARE/images/IMAGE-SHA256SUMS"
+  inst good --try "$REPOS"
+  check "[$SH] IMAGE-SHA256SUMS is a directory: the run stops" 1 "$rc" "$out" "not a plain file"
+  rmdir "$H/$SHARE/images/IMAGE-SHA256SUMS"
+  inst good --uninstall
+  check "[$SH] uninstall after a run that stopped after placing the image archive" 0 "$rc" "$out" "uninstall done"
+  truth "[$SH] that image archive is removed too" "$([ ! -e "$H/$SHARE/images/$IMG_ARM" ]; echo $?)"
+  # copies cut short (a killed run) are removed by the next run and by --uninstall
+  newhome; inst good --try "$REPOS"; qsrun destroy --yes
+  printf 'part' >"$H/$SHARE/images/.$IMG_AMD.lanternfish-new"
+  inst good --try "$REPOS"
+  check "[$SH] a re-run with a cut-short copy left in images" 0 "$rc" "$out" "up --repos"
+  truth "[$SH] the re-run removed the cut-short copy" "$([ ! -e "$H/$SHARE/images/.$IMG_AMD.lanternfish-new" ]; echo $?)"
+  qsrun destroy --yes
+  printf 'part' >"$H/$SHARE/images/.$IMG_ARM.lanternfish-new"
+  printf 'part' >"$H/$SHARE/images/IMAGE-SHA256SUMS.lanternfish-new"
+  inst good --uninstall
+  check "[$SH] uninstall with cut-short copies left in images" 0 "$rc" "$out" "uninstall done"
+  truth "[$SH] uninstall removed them: nothing of the installer's is left" "$([ ! -e "$H/$SHARE" ]; echo $?)"
 
   # piped, as from curl
   newhome; pinst good --try "$REPOS"
@@ -553,6 +636,18 @@ suite() {
   truth "[$SH] piped: quickstart.sh read nothing from stdin" "$(grep -qx "stdin 0" "$H/qs.log"; echo $?)"
   newhome; pinst good
   check "[$SH] piped: client only" 0 "$rc" "$out" "linked"
+  # a relative TMPDIR: the quick start's PATH still holds only absolute entries
+  mkdir -p "$TMP/cwd/t-rel"; XENV=(TMPDIR=t-rel)
+  newhome; inst good --try "$REPOS"
+  check "[$SH] --try with a relative TMPDIR" 0 "$rc" "$out" "up --repos"
+  truth "[$SH] relative TMPDIR: every entry of quickstart.sh's PATH is absolute" \
+    "$(sed -n 's/^path //p' "$H/qs.log" | awk -F: 'NF == 0 { exit 1 } { for (i = 1; i <= NF; i++) if (substr($i, 1, 1) != "/") exit 1 }'; echo $?)"
+  truth "[$SH] relative TMPDIR: the temporary directory is gone" "$([ -z "$(ls -A "$TMP/cwd/t-rel")" ]; echo $?)"
+  mkdir -p "$TMP/t:c"; XENV=("TMPDIR=$TMP/t:c")
+  newhome; inst good --try "$REPOS"
+  check "[$SH] --try with a ':' in TMPDIR: refused" 1 "$rc" "$out" "':'"
+  truth "[$SH] ':' in TMPDIR: nothing written" "$(nothing && [ -z "$(ls -A "$TMP/t:c")" ]; echo $?)"
+  XENV=()
   newhome; inst good --try "$REPOS" --port 9123
   check "[$SH] --try --port" 0 "$rc" "$out" "up --repos $REPOS --port 9123"
   truth "[$SH] --try --port: passed to up" "$(grep -qx "run up --repos $REPOS --port 9123" "$H/qs.log"; echo $?)"
@@ -585,9 +680,26 @@ suite() {
   refuse unstamped "stamped" --try "$REPOS"
   refuse noimage "no single entry for $IMG_ARM" --try "$REPOS"
   for k in $HOSTILE; do
-    refuse "hc-$k" "unsafe\|outside\|other than files\|link"
-    refuse "hq-$k" "unsafe\|outside\|other than files\|link" --try "$REPOS"
+    case "$k" in
+      symlink | hardlink | device) p="other than files and directories" ;;
+      *) p="unsafe\|outside" ;;
+    esac
+    refuse "hc-$k" "$p"
+    refuse "hq-$k" "$p" --try "$REPOS"
   done
+  # each archive layer alone: the listing check before extraction ...
+  CA="lanternfish-client-$V-$TGT.tar.gz" CT="lanternfish-client-$V-$TGT"
+  layer lf_check_listing "$TMP/www/good/$CA" "$CT"
+  check "[$SH] listing check alone: a good archive passes" 0 "$rc" "$out" "layer passed"
+  for k in symlink hardlink device; do
+    layer lf_check_listing "$TMP/www/hc-$k/$CA" "$CT"
+    check "[$SH] listing check alone refuses: $k" 1 "$rc" "$out" "other than files and directories"
+  done
+  # ... and the check of the extracted tree, on an archive the listing check would refuse
+  layer lf_extract "$TMP/www/good/$CA" "$CT"
+  check "[$SH] extracted-tree check alone: a good archive passes" 0 "$rc" "$out" "layer passed"
+  layer lf_extract "$TMP/www/hc-symlink/$CA" "$CT"
+  check "[$SH] extracted-tree check alone refuses: symlink" 1 "$rc" "$out" "holds a link or special file"
   truth "[$SH] no hostile entry escaped" "$([ ! -e "$TMP/h/evil-dotdot" ] && [ ! -e "$TMP/evil-dotdot" ] && ! ls /tmp/evil-abs-* >/dev/null 2>&1; echo $?)"
   for a in --insecure --no-verify --skip-signature --allow-unsigned -k; do
     newhome; inst good "$a"
@@ -659,6 +771,35 @@ suite() {
   mkdir -p "$TMP/wwbin"; cp "$TMP/fakebin/docker" "$TMP/wwbin/docker"; chmod 0777 "$TMP/wwbin/docker"
   IPATH="$TMP/wwbin:/usr/bin:/bin:/usr/sbin:/sbin"
   pre "a docker writable by others" "writable by others" -- --try "$REPOS"
+  mkdir -p "$TMP/wgbin"; cp "$TMP/fakebin/docker" "$TMP/wgbin/docker"
+  # a group of this user's that is neither root's, admin, nor the user's own private group
+  upg=""; [ "$(id -gn)" != "$(id -un)" ] || upg="$(id -g)"
+  g="$(for x in $(id -G); do [ "$x" = 0 ] || [ "$x" = 80 ] || [ "$x" = "$upg" ] || { echo "$x"; break; }; done)"
+  if [ -n "$g" ] && chgrp "$g" "$TMP/wgbin" "$TMP/wgbin/docker"; then
+    chmod 0755 "$TMP/wgbin/docker"; chmod 0775 "$TMP/wgbin"
+    IPATH="$TMP/wgbin:/usr/bin:/bin:/usr/sbin:/sbin"
+    pre "a docker in a directory writable by its group" "writable by its group" -- --try "$REPOS"
+    chmod 0755 "$TMP/wgbin"; chmod 0775 "$TMP/wgbin/docker"
+    pre "a docker writable by its group" "writable by its group" -- --try "$REPOS"
+  else
+    echo "skip [$SH] a group-writable docker: this user has no group but root's, admin or its own"
+  fi
+  if [ -n "$upg" ] && chgrp "$upg" "$TMP/wgbin" "$TMP/wgbin/docker"; then
+    chmod 0775 "$TMP/wgbin" "$TMP/wgbin/docker"
+    IPATH="$TMP/wgbin:/usr/bin:/bin:/usr/sbin:/sbin"
+    newhome; inst good --try "$REPOS"
+    check "[$SH] a docker writable by the user's own private group (umask 002) is taken" 0 "$rc" "$out" "up --repos"
+  else
+    echo "skip [$SH] the user's own private group: this user's primary group is not named after it"
+  fi
+  if [ "$(uname -s)" = Darwin ] && id -G | tr ' ' '\n' | grep -qx 80 && chgrp 80 "$TMP/wgbin" "$TMP/wgbin/docker"; then
+    chmod 0775 "$TMP/wgbin" "$TMP/wgbin/docker"
+    IPATH="$TMP/wgbin:/usr/bin:/bin:/usr/sbin:/sbin"
+    newhome; inst good --try "$REPOS"
+    check "[$SH] macOS: a docker writable by group admin (as Homebrew's bin is) is taken" 0 "$rc" "$out" "up --repos"
+  else
+    echo "skip [$SH] group admin: not macOS, or not a member of admin"
+  fi
   IPATH="$TPATH"
   pre "engine unreachable" "not reachable" FD_UNREACHABLE=1 -- --try "$REPOS"
   pre "no compose plugin" "compose plugin" FD_NOCOMPOSE=1 -- --try "$REPOS"

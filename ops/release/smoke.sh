@@ -175,12 +175,16 @@ trap cleanup EXIT
 fail() { echo "smoke.sh: $*" >&2; exit 1; }
 step() { alive || fail "$GONE"; echo "== $*"; }
 
+# The build's version: the workspace's, marked -dirty (not a release); the
+# archive step in the build refuses anything but x.y.z[-dirty]. The tag
+# stays this smoke's own.
+LF_VERSION="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)-dirty"
 if [[ $BUILT == 1 ]]; then
   step "build $IMAGE"
   docker buildx build -f ops/release/Dockerfile \
     --build-arg "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" \
     --build-arg "LANTERNFISH_GIT_COMMIT=$(git rev-parse HEAD)" \
-    --build-arg "LF_VERSION=smoke" \
+    --build-arg "LF_VERSION=$LF_VERSION" \
     --load -t "$IMAGE" . >"$SNAP/build.log" 2>&1 || { tail -40 "$SNAP/build.log" >&2; fail "image build failed"; }
 fi
 

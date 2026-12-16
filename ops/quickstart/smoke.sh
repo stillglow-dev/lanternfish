@@ -14,8 +14,9 @@
 #  1. snapshot every Docker object that is not ours (the guard); build
 #     lanternfish/daemon:install-smoke unless --image names one
 #     (LF_SMOKE_PROJECT=name changes the project and the built tag);
-#  2. fixtures in a 0700 temp dir (make_fixtures.sh, a working copy, a
-#     repository with no commits, a symlink, a .git file);
+#  2. fixtures in a 0700 temp dir (make_fixtures.sh, a working copy whose
+#     own config hides a branch and HEAD from fetches, a repository with no
+#     commits, a symlink, a .git file);
 #     `docker compose config -q` on the three compose files;
 #  3. quickstart.sh up --repos; the skipped list names the symlink and the
 #     .git file; `--help` exits 0; the banner's `claude mcp add` and curl
@@ -26,7 +27,8 @@
 #     the client.toml and 0600 token file `up` wrote, and `lfrg login`
 #     says static tokens; the whole journey is under 15 minutes;
 #  4. sign in, search (polled until every repository with commits answers),
-#     open a file; a wrong token is 401. Tokens reach curl on stdin only;
+#     the hidden branch's marker is found, open a file; a wrong token is
+#     401. Tokens reach curl on stdin only;
 #  5. exposure: only 127.0.0.1 is published; from another container on the
 #     project network the git sidecar, the ops listener and 9418 do not
 #     answer; secrets: conf modes, no token in docker inspect or the logs;
@@ -186,12 +188,16 @@ else
   record "compose run --pull: not offered; quickstart.sh relies on pull_policy: never"
 fi
 
+# The build's version: the workspace's, marked -dirty (not a release); the
+# archive step in the build refuses anything but x.y.z[-dirty]. The tag
+# stays this smoke's own.
+LF_VERSION="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)-dirty"
 if [[ $BUILT == 1 ]]; then
   step "build $IMAGE"
   docker buildx build -f ops/release/Dockerfile \
     --build-arg "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" \
     --build-arg "LANTERNFISH_GIT_COMMIT=$(git rev-parse HEAD)" \
-    --build-arg "LF_VERSION=install-smoke" \
+    --build-arg "LF_VERSION=$LF_VERSION" \
     --load -t "$IMAGE" . >"$WORK/build.log" 2>&1 || { tail -40 "$WORK/build.log" >&2; fail "image build failed"; }
 fi
 docker image inspect "$IMAGE" >/dev/null 2>&1 || fail "$IMAGE is not present"
@@ -339,6 +345,15 @@ bash fixtures/make_fixtures.sh "$REPOS" >/dev/null
 git clone -q "$REPOS/alpha.git" "$REPOS/wc"
 git -C "$REPOS/wc" config user.email smoke@example.test
 git -C "$REPOS/wc" config user.name smoke
+# The working copy hides a branch and HEAD from fetches in its own config;
+# the sidecar must serve them anyway (a hidden ref would never be indexed).
+git -C "$REPOS/wc" checkout -q -b hidden
+printf 'package wc\n\nfunc HiddenRefSmokeMarker() {}\n' >"$REPOS/wc/hidden_marker.go"
+git -C "$REPOS/wc" add hidden_marker.go
+git -C "$REPOS/wc" commit -qm "smoke: a commit on a branch the repository hides"
+git -C "$REPOS/wc" checkout -q -
+git -C "$REPOS/wc" config uploadpack.hideRefs refs/heads/hidden
+git -C "$REPOS/wc" config --add transfer.hideRefs HEAD
 git init -q "$REPOS/empty"
 ln -s alpha.git "$REPOS/link"
 mkdir "$REPOS/gitfile" && printf 'gitdir: /elsewhere\n' >"$REPOS/gitfile/.git"
@@ -479,6 +494,9 @@ sign_in() { # TOKEN JAR -> 0 when signed in
 step "sign in, search, open a file"
 every_repo_answers "$TOKEN"
 echo "ok  every repository with commits answers; nothing else is returned"
+GOT="$(search "$TOKEN" HiddenRefSmokeMarker 2>/dev/null || true)"
+[[ "$GOT" == "local/wc" ]] || fail "a branch the repository hides from fetches was not indexed: '$GOT'"
+echo "ok  a branch and HEAD the repository hides are served and indexed"
 sign_in "$TOKEN" "$WORK/jar" || fail "sign-in with the printed token"
 PAGE="$(curl -s -b "$WORK/jar" "$URL/search?q=HttpClient&refs=refs%2F**")"
 grep -q 'local/alpha' <<<"$PAGE" && grep -q 'http_client.go' <<<"$PAGE" || fail "search page has no results"
