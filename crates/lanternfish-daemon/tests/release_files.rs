@@ -207,7 +207,9 @@ fn runtime_instructions(stage: &str) -> Vec<String> {
 fn local_image_dockerfile_equals_the_release_runtime_stage() {
     let df = read("ops/release/Dockerfile");
     let local = read("ops/release/runtime.Dockerfile");
-    let rel_stage = &df[df.rfind("FROM ${RUNTIME}\n").expect("release runtime stage")..];
+    let rel_stage = &df[df
+        .rfind("FROM ${RUNTIME}\n")
+        .expect("release runtime stage")..];
     let at = local
         .find("FROM ${RUNTIME}\n")
         .expect("runtime.Dockerfile has FROM ${RUNTIME}");
@@ -217,8 +219,20 @@ fn local_image_dockerfile_equals_the_release_runtime_stage() {
     assert_eq!(rel, loc, "the runtime stages drifted apart");
     // Before FROM: only the pinned base.
     let head: Vec<String> = runtime_instructions(head);
-    assert_eq!(head, vec!["ARG RUNTIME".to_string()], "before FROM: {head:?}");
-    for bad in ["# syntax", "#syntax", "--chmod", "--mount", "--from", "<<", "--network"] {
+    assert_eq!(
+        head,
+        vec!["ARG RUNTIME".to_string()],
+        "before FROM: {head:?}"
+    );
+    for bad in [
+        "# syntax",
+        "#syntax",
+        "--chmod",
+        "--mount",
+        "--from",
+        "<<",
+        "--network",
+    ] {
         assert!(!local.contains(bad), "runtime.Dockerfile holds {bad:?}");
     }
     // The values the archive's copy is stamped with, each exactly once;
