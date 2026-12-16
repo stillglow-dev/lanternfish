@@ -1219,6 +1219,7 @@ LF_EOF
   } >"$lf_new" || lf_die "could not write $lf_new"
   chmod 755 "$lf_new" || lf_die "chmod $lf_new failed"
   mv -f "$lf_new" "$lf_wrapper" || lf_die "could not place $lf_wrapper"
+  lf_placed_add "$lf_wrapper"
   lf_say "wrote         $lf_wrapper (runs $lf_qdest/quickstart.sh)"
 }
 
