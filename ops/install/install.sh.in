@@ -44,7 +44,8 @@
 #      gitconfig, copied into a small build context; the engine pulls the
 #      Debian base image by digest from Docker Hub and installs git,
 #      ca-certificates and tini from Debian. Nothing is compiled. The image
-#      is checked (platform, user, version, commit) and only then named;
+#      is checked (platform, user, version, commit, created label and date,
+#      labels) and only then named, if the name is still free;
 #      a failed build installs nothing and starts nothing;
 #   7. installs: one rename into ~/.local/share/lanternfish/client/<version>
 #      and links in ~/.local/bin; with --try also
@@ -58,7 +59,9 @@
 # the environment: only HOME and TMPDIR (and the proxy and CA variables
 # curl itself honours; the integrity of every file rests on the signature,
 # not on TLS). Docker's own variables (DOCKER_HOST, DOCKER_CONTEXT, ...)
-# choose the engine, as they do for docker itself.
+# choose the engine, as they do for docker itself; docker runs with those,
+# HOME, the proxy variables and TMPDIR only (lf_dk), so nothing else in
+# the environment (SOURCE_DATE_EPOCH, BUILDX_*, ...) changes the image.
 #
 # The whole script is one function, called on the last line with an end
 # marker: a download cut short runs nothing.
@@ -318,6 +321,7 @@ lf_install_main() {
     mkdir "$lf_tmp/docker-bin" && ln -s "$lf_docker" "$lf_tmp/docker-bin/docker" ||
       lf_die "could not link docker for the build and the quick start"
     lf_up_path=$lf_tmp/docker-bin:/usr/bin:/bin:/usr/sbin:/sbin:$lf_ddir
+    lf_dk_path=$lf_up_path
     [ "$lf_need_build" = 0 ] || lf_build_image
   fi
 
@@ -542,11 +546,111 @@ lf_detect_target() {
 # Text from docker shown in a message: printable ASCII, at most 80 bytes.
 lf_clean() { printf '%s' "$1" | tr -c 'A-Za-z0-9 ._:()+/-' '?' | cut -c1-80; }
 
+# docker, run with a cleared environment that keeps only what chooses and
+# reaches the engine: HOME and DOCKER_CONFIG (docker's configuration: the
+# current context, credential helpers, CLI plugins such as buildx),
+# DOCKER_HOST, DOCKER_CONTEXT, DOCKER_CERT_PATH, DOCKER_TLS,
+# DOCKER_TLS_VERIFY and DOCKER_API_VERSION (which engine, and how to talk
+# to it), SSH_AUTH_SOCK (an ssh:// engine), XDG_RUNTIME_DIR (a rootless
+# engine's socket), the proxy variables in both cases (an engine reached
+# through a proxy), and TMPDIR (docker's own temporary files). PATH is the
+# system directories and docker's own directory (lf_dk_path, once set,
+# adds the private link of docker ahead). Nothing else reaches docker or
+# the build: no SOURCE_DATE_EPOCH, BUILDX_*, BUILDKIT_*, DOCKER_BUILDKIT,
+# DOCKER_DEFAULT_PLATFORM or COMPOSE_*, which would change the image or
+# where it is built. lf_dk_set adds one NAME=VALUE (the classic builder's
+# DOCKER_BUILDKIT=0); lf_dk_pid names a file that gets docker's process id.
+lf_dk() (
+  set -- /bin/sh -c 'if [ -n "$1" ]; then echo "$$" >"$1" || exit 1; fi; shift; exec "$@"' lf-docker "${lf_dk_pid:-}" "$lf_docker" "$@"
+  [ -z "${lf_dk_set:-}" ] || set -- "$lf_dk_set" "$@"
+  for lf_n in HOME DOCKER_CONFIG DOCKER_HOST DOCKER_CONTEXT DOCKER_CERT_PATH DOCKER_TLS DOCKER_TLS_VERIFY DOCKER_API_VERSION \
+    SSH_AUTH_SOCK XDG_RUNTIME_DIR TMPDIR http_proxy https_proxy no_proxy all_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY; do
+    eval "[ -z \"\${$lf_n+x}\" ] || set -- \"$lf_n=\${$lf_n}\" \"\$@\""
+  done
+  exec env -i "PATH=${lf_dk_path:-/usr/bin:/bin:/usr/sbin:/sbin:$lf_ddir}" "$@"
+)
+
+# Whether the engine holds an image named $1 (a name or an id): true, with
+# lf_fid its id, or false when docker answers "No such image" for it. Any
+# other answer (no engine, no permission, an odd id) stops the run, with
+# $2 saying what was done so far: it is never taken for "no such image",
+# which would build or name over an image that is there.
+lf_image_id() {
+  if lf_fid=$(lf_dk image inspect --format '{{.Id}}' "$1" 2>/dev/null </dev/null); then
+    case "$lf_fid" in
+      sha256:*) ;;
+      *) lf_fid='' ;;
+    esac
+    case "${lf_fid#sha256:}" in
+      '' | *[!0-9a-f]*) lf_fid='' ;;
+    esac
+    [ "${#lf_fid}" -ne 71 ] || return 0
+    lf_die "could not tell whether this Docker engine holds $1: docker image inspect gave no image id. $2"
+  fi
+  if lf_io=$(lf_dk image inspect --format '{{.Id}}' "$1" 2>&1 >/dev/null </dev/null); then
+    lf_die "could not tell whether this Docker engine holds $1: docker image inspect failed, then did not. $2"
+  fi
+  if printf '%s\n' "$lf_io" | grep -qxF -e "Error response from daemon: No such image: $1" -e "Error: No such image: $1"; then
+    return 1
+  fi
+  lf_die "could not tell whether this Docker engine holds $1: docker image inspect gave '$(printf '%s' "$lf_io" | tr '\n' ' ' | lf_clean_lines)'. $2"
+}
+
+# What the engine says of the image $1 (an id), each value quoted as Go's
+# %q does, empty when the image has none: lf_f_os, lf_f_arch, lf_f_user,
+# lf_f_ver, lf_f_rev (its version and revision labels), lf_f_clabel (its
+# created label), lf_f_created (its created date) and lf_f_keys (its label
+# names, sorted). False when docker cannot say. The template reads every
+# field through index and with, so an image without a user or labels
+# (whose inspect output has no such keys) reads as empty, not as an error.
+lf_image_facts() {
+  lf_fl=$(lf_dk image inspect --format "$lf_ffmt" "$1" 2>/dev/null </dev/null) || return 1
+  case "$lf_fl" in
+    *"$lf_nl"*) return 1 ;;
+  esac
+  lf_f_os=$(lf_fld 1) && lf_f_arch=$(lf_fld 2) && lf_f_user=$(lf_fld 3) && lf_f_ver=$(lf_fld 4) &&
+    lf_f_rev=$(lf_fld 5) && lf_f_clabel=$(lf_fld 6) && lf_f_created=$(lf_fld 7) && lf_f_keys=$(lf_fld 8)
+}
+lf_fld() { printf '%s\n' "$lf_fl" | cut -f"$1"; }
+# A value of lf_image_facts, for a message: unquoted, cleaned, "(none)"
+# when empty.
+lf_show() {
+  lf_v=$(printf '%s' "$1" | sed 's/^"\(.*\)"$/\1/')
+  if [ -n "$lf_v" ]; then lf_clean "$lf_v"; else printf '(none)'; fi
+}
+lf_show_facts() {
+  printf 'platform %s/%s, user %s, version %s, commit %s' "$(lf_show "$lf_f_os")" "$(lf_show "$lf_f_arch")" \
+    "$(lf_show "$lf_f_user")" "$(lf_show "$lf_f_ver")" "$(lf_show "$lf_f_rev")"
+}
+
+# Removes the image $1 if this run built it (lf_built_id: an id the engine
+# did not hold before the build) and nothing names it.
+lf_rm_ours() {
+  [ -n "${lf_built_id:-}" ] && [ "$1" = "$lf_built_id" ] || return 0
+  [ "$(lf_dk image inspect --format '{{len .RepoTags}}' "$1" 2>/dev/null </dev/null)" = 0 ] || return 0
+  lf_dk image rm "$1" >/dev/null 2>&1 </dev/null || true
+}
+
+# The UTC time of the Unix time $1, as YYYY-MM-DDTHH:MM:SS.
+lf_utc() {
+  awk -v t="$1" 'BEGIN {
+    d = int(t / 86400); s = t - d * 86400; z = d + 719468; era = int(z / 146097); doe = z - era * 146097
+    yoe = int((doe - int(doe / 1460) + int(doe / 36524) - int(doe / 146096)) / 365); y = yoe + era * 400
+    doy = doe - (365 * yoe + int(yoe / 4) - int(yoe / 100)); mp = int((5 * doy + 2) / 153)
+    dd = doy - int((153 * mp + 2) / 5) + 1; m = mp < 10 ? mp + 3 : mp - 9; if (m <= 2) y++
+    printf "%04d-%02d-%02dT%02d:%02d:%02d\n", y, m, dd, int(s / 3600), int((s % 3600) / 60), s % 60
+  }'
+}
+
 # Free kilobytes in the file system holding $1 (empty if unknown).
 lf_free_kb() { df -Pk "$1" 2>/dev/null | awk 'NR == 2 { print $4 }'; }
 
 # ---- --try: everything is checked before any download ------------------
 lf_try_preflight() {
+  lf_nl='
+'
+  # lf_image_facts' template: eight fields, tab separated (see there).
+  lf_ffmt=$(printf '%s' '{{with index . "Os"}}{{printf "%q" .}}{{end}}@{{with index . "Architecture"}}{{printf "%q" .}}{{end}}@{{with index . "Config"}}{{with index . "User"}}{{printf "%q" .}}{{end}}{{end}}@{{with index . "Config"}}{{with index . "Labels"}}{{with index . "org.opencontainers.image.version"}}{{printf "%q" .}}{{end}}{{end}}{{end}}@{{with index . "Config"}}{{with index . "Labels"}}{{with index . "org.opencontainers.image.revision"}}{{printf "%q" .}}{{end}}{{end}}{{end}}@{{with index . "Config"}}{{with index . "Labels"}}{{with index . "org.opencontainers.image.created"}}{{printf "%q" .}}{{end}}{{end}}{{end}}@{{with index . "Created"}}{{printf "%q" .}}{{end}}@{{with index . "Config"}}{{with index . "Labels"}}{{range $k, $v := .}}{{printf "%q" $k}}{{end}}{{end}}{{end}}' | tr '@' '\t')
   case "$lf_try_dir" in
     *[[:cntrl:]]*) lf_die "--try DIR: the path holds a control character (newline, tab, escape); rename the directory. Nothing was downloaded" ;;
   esac
@@ -563,7 +667,11 @@ lf_try_preflight() {
   lf_check_docker
   lf_find_builder
   lf_need_build=1
-  ! lf_image_facts "$lf_image_name" || lf_need_build=0
+  if lf_image_id "$lf_image_name" "Nothing was downloaded"; then
+    lf_need_build=0
+    lf_have_facts=0
+    ! lf_image_facts "$lf_fid" || lf_have_facts=1
+  fi
   if [ -x /bin/bash ]; then
     lf_bash=/bin/bash
   elif [ -x /usr/bin/bash ]; then
@@ -600,8 +708,8 @@ lf_try_preflight() {
         ;;
     esac
   done
-  lf_engine_root=$("$lf_docker" info --format '{{.DockerRootDir}}' 2>/dev/null </dev/null) || lf_engine_root=''
-  lf_engine_host=$("$lf_docker" context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null </dev/null) || lf_engine_host=''
+  lf_engine_root=$(lf_dk info --format '{{.DockerRootDir}}' 2>/dev/null </dev/null) || lf_engine_root=''
+  lf_engine_host=$(lf_dk context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null </dev/null) || lf_engine_host=''
   lf_kb=''
   case "$lf_engine_os" in
     *"Docker Desktop"*) ;;
@@ -634,22 +742,25 @@ lf_try_preflight() {
   fi
 
   if [ "$lf_need_build" = 0 ]; then
-    lf_say "note: an image named $lf_image_name is already in this Docker engine ($lf_facts: platform, user, version and commit, by its labels); the quick start uses it as it is, and it is not built again. To build it from this release instead: docker image rm $lf_image_name, then run this again"
+    if [ "$lf_have_facts" = 0 ]; then
+      lf_known="its platform, user, version and commit could not be read (docker image inspect failed)"
+    else
+      lf_diff=''
+      [ "$lf_f_ver" = "\"$LF_VERSION\"" ] || lf_diff="$lf_diff; version $(lf_show "$lf_f_ver") (this release's is $LF_VERSION)"
+      [ "$lf_f_os/$lf_f_arch" = "\"linux\"/\"$lf_engine_arch\"" ] ||
+        lf_diff="$lf_diff; platform $(lf_show "$lf_f_os")/$(lf_show "$lf_f_arch") (this release's is linux/$lf_engine_arch)"
+      [ "$lf_f_user" = '"10001:10001"' ] || lf_diff="$lf_diff; user $(lf_show "$lf_f_user") (this release's is 10001:10001)"
+      if [ -n "$lf_diff" ]; then
+        lf_known="$(lf_show_facts), by its labels. It differs from what this release builds: ${lf_diff#; }"
+      else
+        lf_known="$(lf_show_facts), by its labels: its platform, user and version are this release's (its commit is not compared: that needs the server archive, which is not downloaded)"
+      fi
+    fi
+    lf_say "note: an image named $lf_image_name is already in this Docker engine ($lf_fid); the quick start uses it as it is, and it is not built again. $lf_known. To build it from this release instead: docker image rm $lf_image_name, then run this again"
     lf_say "--try uses the image $lf_image_name already in the Docker engine above, and starts the quick start: it indexes $lf_repos (read-only) and listens on 127.0.0.1:$lf_try_port."
   else
     lf_say "--try builds a Docker image, $lf_image_name for linux/$lf_engine_arch, on the Docker engine above: from $lf_sarchive (signed and checked like the rest; its binaries are copied in, nothing is compiled), on the Debian base image $LF_BASE_IMAGE, with git, ca-certificates and tini from Debian (Debian's current versions, which can differ between machines and from the release's own image). For that the engine contacts Docker Hub (registry-1.docker.io, auth.docker.io and Docker Hub's download servers) and Debian (deb.debian.org), or the registry mirror and proxy it is set up with. Then it starts the quick start: it indexes $lf_repos (read-only) and listens on 127.0.0.1:$lf_try_port."
   fi
-}
-
-# Sets lf_facts to "<platform> <user> <version> <commit>" of the image $1
-# (a name or an id) in the engine, by its labels, and lf_fid to its id;
-# false when there is no such image.
-lf_image_facts() {
-  lf_facts=$("$lf_docker" image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}} {{.Config.User}} {{index .Config.Labels "org.opencontainers.image.version"}} {{index .Config.Labels "org.opencontainers.image.revision"}}' "$1" 2>/dev/null </dev/null) || return 1
-  lf_facts=$(printf '%s' "$lf_facts" | tr -c 'A-Za-z0-9 ._:()+/-' '?' | cut -c1-240)
-  [ -n "$lf_facts" ] || return 1
-  lf_fid=${lf_facts%% *}
-  lf_facts=${lf_facts#* }
 }
 
 # The builder: with buildx, the docker-driver builder of the current
@@ -657,14 +768,14 @@ lf_image_facts() {
 # the quick start uses, whatever builder BUILDX_BUILDER or docker buildx
 # use selected); without buildx, the classic builder.
 lf_find_builder() {
-  if "$lf_docker" buildx version >/dev/null 2>&1 </dev/null; then
-    lf_ctxname=$("$lf_docker" context show 2>/dev/null </dev/null) || lf_ctxname=''
+  if lf_dk buildx version >/dev/null 2>&1 </dev/null; then
+    lf_ctxname=$(lf_dk context show 2>/dev/null </dev/null) || lf_ctxname=''
     case "$lf_ctxname" in
       '' | [!A-Za-z0-9]* | *[!A-Za-z0-9._+-]*)
         lf_die "cannot tell the current Docker context (docker context show gave '$(lf_clean "$lf_ctxname")'); nothing was downloaded"
         ;;
     esac
-    lf_bdriver=$("$lf_docker" buildx inspect "$lf_ctxname" 2>/dev/null </dev/null | awk '$1 == "Driver:" { print $2; exit }') || lf_bdriver=''
+    lf_bdriver=$(lf_dk buildx inspect "$lf_ctxname" 2>/dev/null </dev/null | awk '$1 == "Driver:" { print $2; exit }') || lf_bdriver=''
     [ "$lf_bdriver" = docker ] ||
       lf_die "the Docker engine's own builder (buildx builder $lf_ctxname, driver docker) was not found: docker buildx inspect $lf_ctxname gave driver '$(lf_clean "$lf_bdriver")'. The image is built by the engine that runs it, with no other builder. Nothing was downloaded"
     lf_builder=buildx
@@ -734,11 +845,11 @@ lf_find_docker() {
 }
 
 lf_check_docker() {
-  "$lf_docker" compose version >/dev/null 2>&1 </dev/null ||
+  lf_dk compose version >/dev/null 2>&1 </dev/null ||
     lf_die "the docker compose plugin is not installed (docker compose version failed). Docker Desktop has it; on Linux install the docker-compose-plugin package. Then run this again; nothing was downloaded"
-  lf_engine_ver=$("$lf_docker" version --format '{{.Server.Version}}' 2>/dev/null </dev/null) && [ -n "$lf_engine_ver" ] ||
+  lf_engine_ver=$(lf_dk version --format '{{.Server.Version}}' 2>/dev/null </dev/null) && [ -n "$lf_engine_ver" ] ||
     lf_die "the Docker engine is not reachable (docker version failed). Start Docker Desktop or the docker service, and check that you may use it (docker info). Then run this again; nothing was downloaded"
-  lf_engine_os=$("$lf_docker" info --format '{{.OperatingSystem}}' 2>/dev/null </dev/null) || lf_engine_os=''
+  lf_engine_os=$(lf_dk info --format '{{.OperatingSystem}}' 2>/dev/null </dev/null) || lf_engine_os=''
   case "$lf_engine_os" in
     *"Docker Desktop"*) ;;
     *)
@@ -752,7 +863,7 @@ lf_check_docker() {
         lf_die "Docker Engine $(lf_clean "$lf_engine_ver") is older than $LF_MIN_ENGINE.0: before $LF_MIN_ENGINE.0, other hosts on the local network can reach ports published on 127.0.0.1. Upgrade Docker, then run this again; nothing was downloaded"
       ;;
   esac
-  lf_engine_arch_raw=$("$lf_docker" info --format '{{.Architecture}}' 2>/dev/null </dev/null) || lf_engine_arch_raw=''
+  lf_engine_arch_raw=$(lf_dk info --format '{{.Architecture}}' 2>/dev/null </dev/null) || lf_engine_arch_raw=''
   case "$lf_engine_arch_raw" in
     x86_64 | amd64) lf_engine_arch=amd64 ;;
     aarch64 | arm64) lf_engine_arch=arm64 ;;
@@ -936,6 +1047,11 @@ $lf_stage"
       '' | *[!0-9a-f]*) lf_die "the server archive's Dockerfile names no commit; nothing installed" ;;
     esac
     [ "${#lf_commit}" -eq 40 ] || lf_die "the server archive's Dockerfile names no commit; nothing installed"
+    lf_epoch=$(sed -n 's/^ARG SOURCE_DATE_EPOCH=\([0-9]*\)$/\1/p' "$lf_df")
+    case "$lf_epoch" in
+      '' | *[!0-9]*) lf_die "the server archive's Dockerfile names no source date; nothing installed" ;;
+    esac
+    [ "$(grep -c '^ARG SOURCE_DATE_EPOCH=' "$lf_df")" = 1 ] || lf_die "the server archive's Dockerfile names no source date; nothing installed"
   elif [ "$4" = client ]; then
     for lf_b in $lf_bins; do
       [ -f "$lf_stage/$2/bin/$lf_b" ] || lf_die "the client archive has no bin/$lf_b"
@@ -978,8 +1094,7 @@ lf_cleanup() {
   # An image this run built and has not named (a failed check, an
   # interruption): removed, if it is still untagged.
   if [ -n "${lf_built_id:-}" ]; then
-    [ "$("$lf_docker" image inspect --format '{{len .RepoTags}}' "$lf_built_id" 2>/dev/null </dev/null)" != 0 ] ||
-      "$lf_docker" image rm "$lf_built_id" >/dev/null 2>&1 </dev/null || true
+    lf_rm_ours "$lf_built_id"
     lf_built_id=''
   fi
   rm -rf "$lf_tmp"
@@ -1073,11 +1188,13 @@ LF_EOF
 
 # Build the image on the engine from the verified server archive: a
 # context of the files its Dockerfile copies, with the release image's
-# modes; the engine's own builder, the engine's platform, nothing taken
-# from DOCKER_DEFAULT_PLATFORM, BUILDX_BUILDER or DOCKER_BUILDKIT. The
-# image is built unnamed, checked, and only then named, and only if the
-# name is still free: an image the installer did not make is never
-# replaced or renamed.
+# modes; the engine's own builder, the engine's platform, and docker run
+# with only what chooses and reaches the engine (lf_dk). The image is
+# built unnamed, checked, and only then named, and only if the name is
+# still free: an image the installer did not make is never replaced,
+# renamed or removed. The engine's image ids are listed before the build:
+# an id it held already (the build gave back an image you have under
+# another name) is never removed, whatever happens next.
 lf_build_image() {
   lf_ctx=$lf_tmp/context
   mkdir "$lf_ctx" || lf_die "could not make the build context"
@@ -1087,6 +1204,8 @@ lf_build_image() {
   chmod 0755 "$lf_ctx" || lf_die "chmod failed"
   chmod 0755 "$lf_ctx/lanternfish-daemon" "$lf_ctx/lanternfish" || lf_die "chmod failed"
   chmod 0644 "$lf_ctx/Dockerfile" "$lf_ctx/gitconfig" "$lf_ctx/LICENSE" "$lf_ctx/NOTICE" "$lf_ctx/THIRD-PARTY-LICENSES.md" "$lf_ctx/THIRD-PARTY-LICENSE-TEXTS.txt" || lf_die "chmod failed"
+  lf_dk image ls --all --quiet --no-trunc >"$lf_tmp/ids-before" 2>"$lf_tmp/ls.err" </dev/null ||
+    lf_die "could not list the images in this Docker engine (docker image ls failed: $(lf_clean_lines <"$lf_tmp/ls.err")); the installer needs the list to tell the image it builds from the ones you have. Nothing was installed and nothing was started"
   lf_say "building      $lf_image_name for linux/$lf_engine_arch (the build's output follows)"
   # The output, made printable, is shown and kept to name a failure.
   # docker notes its process id first (build.pid), so that a stop of this
@@ -1094,20 +1213,17 @@ lf_build_image() {
   # the background and is waited for: a trap waits for a foreground
   # command to end, but interrupts wait.
   (
-    unset DOCKER_DEFAULT_PLATFORM BUILDX_BUILDER DOCKER_BUILDKIT BUILDKIT_PROGRESS
-    PATH=$lf_up_path
-    export PATH
+    lf_dk_pid=$lf_tmp/build.pid
     if [ "$lf_builder" = buildx ]; then
       set -- buildx build --builder "$lf_ctxname" --platform "linux/$lf_engine_arch" --load \
         --provenance=false --sbom=false --progress=plain --iidfile "$lf_tmp/iid" \
         --file "$lf_ctx/Dockerfile" "$lf_ctx"
     else
-      DOCKER_BUILDKIT=0
-      export DOCKER_BUILDKIT
+      lf_dk_set=DOCKER_BUILDKIT=0
       set -- build --force-rm --platform "linux/$lf_engine_arch" --iidfile "$lf_tmp/iid" \
         --file "$lf_ctx/Dockerfile" "$lf_ctx"
     fi
-    /bin/sh -c 'echo "$$" >"$1" && shift && exec "$@"' lf-build "$lf_tmp/build.pid" "$lf_docker" "$@" </dev/null 2>&1
+    lf_dk "$@" </dev/null 2>&1
     echo "$?" >"$lf_tmp/build.rc"
   ) | tr -c '\n -~' '?' | cut -c1-300 | tee "$lf_tmp/build.log" | sed 's/^/  | /' &
   wait "$!"
@@ -1122,23 +1238,59 @@ lf_build_image() {
     '' | *[!0-9a-f]*) lf_die "the image build gave no image id; nothing was installed and nothing was started" ;;
   esac
   [ "${#lf_iid}" -eq 71 ] || lf_die "the image build gave no image id; nothing was installed and nothing was started"
-  lf_built_id=$lf_iid
-  lf_image_facts "$lf_iid" ||
-    lf_die "the build finished, but its image ($lf_iid) is not in this Docker engine (it was not loaded); nothing was installed and nothing was started"
-  lf_bid=$lf_fid
-  lf_want_facts="linux/$lf_engine_arch 10001:10001 $LF_VERSION $lf_commit"
-  [ "$lf_facts" = "$lf_want_facts" ] ||
-    lf_die "the image built is '$lf_facts', not '$lf_want_facts' (platform, user, version, commit); it is removed. Nothing was installed and nothing was started"
-  if lf_image_facts "$lf_image_name"; then
-    if [ "$lf_fid" != "$lf_bid" ]; then
-      "$lf_docker" image rm "$lf_iid" >/dev/null 2>&1 </dev/null || true
-    fi
+  if grep -qxF "$lf_iid" "$lf_tmp/ids-before"; then
     lf_built_id=''
-    lf_say "note: an image named $lf_image_name appeared in this Docker engine during the build ($lf_facts); it is left as it is, and the quick start uses it. The image built here is removed"
+    lf_gone="the image is left as it is (this Docker engine held it before the build)"
+  else
+    lf_built_id=$lf_iid
+    lf_gone="the image built is removed"
+  fi
+  lf_image_id "$lf_iid" "Nothing was installed and nothing was started" ||
+    lf_die "the build finished, but its image ($lf_iid) is not in this Docker engine (it was not loaded); nothing was installed and nothing was started"
+  lf_image_facts "$lf_iid" ||
+    lf_die "could not read the image built ($lf_iid): docker image inspect failed; $lf_gone. Nothing was installed and nothing was started"
+  # The release image's facts: platform, user, the version and commit
+  # labels, the created label (the Dockerfile's source date), the label
+  # names, and a created date no earlier than the source date.
+  lf_bad=''
+  [ "$lf_f_os/$lf_f_arch" = "\"linux\"/\"$lf_engine_arch\"" ] ||
+    lf_bad="$lf_bad; its platform is $(lf_show "$lf_f_os")/$(lf_show "$lf_f_arch"), not linux/$lf_engine_arch"
+  [ "$lf_f_user" = '"10001:10001"' ] || lf_bad="$lf_bad; its user is $(lf_show "$lf_f_user"), not 10001:10001"
+  [ "$lf_f_ver" = "\"$LF_VERSION\"" ] || lf_bad="$lf_bad; its version label is $(lf_show "$lf_f_ver"), not $LF_VERSION"
+  [ "$lf_f_rev" = "\"$lf_commit\"" ] || lf_bad="$lf_bad; its commit label is $(lf_show "$lf_f_rev"), not $lf_commit"
+  [ "$lf_f_clabel" = "\"$lf_epoch\"" ] || lf_bad="$lf_bad; its created label is $(lf_show "$lf_f_clabel"), not $lf_epoch"
+  lf_want_keys='"org.opencontainers.image.created""org.opencontainers.image.description""org.opencontainers.image.licenses""org.opencontainers.image.revision""org.opencontainers.image.title""org.opencontainers.image.version"'
+  [ "$lf_f_keys" = "$lf_want_keys" ] ||
+    lf_bad="$lf_bad; its labels are $(printf '%s' "$lf_f_keys" | sed 's/""/ /g; s/"//g' | lf_clean_lines), not the release's six (org.opencontainers.image. created, description, licenses, revision, title and version)"
+  lf_created=$(printf '%s' "$lf_f_created" | sed -n 's/^"\([0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]\)\(\.[0-9]*\)\{0,1\}Z"$/\1/p')
+  lf_since=$(lf_utc "$lf_epoch")
+  if [ -z "$lf_created" ]; then
+    lf_bad="$lf_bad; its created date ($(lf_show "$lf_f_created")) is not a UTC time"
+  elif ! awk -v a="$lf_created" -v b="$lf_since" 'BEGIN { exit !(a "" >= b "") }'; then
+    lf_bad="$lf_bad; it was created $lf_created, before this release's source date ($lf_since)"
+  fi
+  [ -z "$lf_bad" ] ||
+    lf_die "the image built ($lf_iid) is not this release's image: ${lf_bad#; }. $lf_gone; nothing was installed and nothing was started"
+  # The name, checked again just before it is given: docker tag would move
+  # it off an image that took it meanwhile.
+  if lf_image_id "$lf_image_name" "$lf_gone; nothing was installed and nothing was started"; then
+    if [ "$lf_fid" = "$lf_iid" ]; then
+      lf_built_id=''
+      lf_say "note: $lf_image_name already names the image built ($lf_iid)"
+      return 0
+    fi
+    lf_rm_ours "$lf_iid"
+    lf_built_id=''
+    lf_image_facts "$lf_fid" && lf_known=$(lf_show_facts) || lf_known="its facts could not be read"
+    lf_say "note: an image named $lf_image_name appeared in this Docker engine during the build ($lf_fid: $lf_known); it is left as it is, and the quick start uses it. $lf_gone"
     return 0
   fi
-  "$lf_docker" tag "$lf_iid" "$lf_image_name" </dev/null ||
-    lf_die "could not name the image built $lf_image_name (docker tag failed); it is removed. Nothing was installed and nothing was started"
+  lf_dk tag "$lf_iid" "$lf_image_name" </dev/null ||
+    lf_die "could not name the image built $lf_image_name (docker tag failed); $lf_gone. Nothing was installed and nothing was started"
+  # docker has no "tag unless taken": the window between the check above
+  # and the tag is as short as two docker calls. Read the name back.
+  lf_image_id "$lf_image_name" "Nothing was installed and nothing was started" && [ "$lf_fid" = "$lf_iid" ] ||
+    lf_die "after docker tag, $lf_image_name does not name the image built (another image took the name at the same moment); that image is left as it is. Nothing was installed and nothing was started"
   lf_built_id=''
   lf_say "built         $lf_image_name ($lf_iid)"
 }

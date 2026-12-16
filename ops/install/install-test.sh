@@ -108,6 +108,10 @@ aline primary >"$K/primary_only"
 #   no-dockerfile 1   server archives without their Dockerfile
 #   df-version VER    the version their Dockerfile is stamped with
 #   df-base REF       the base their Dockerfile names
+#   df-from LINE      their FROM line (default FROM ${RUNTIME})
+#   df-extra LINES    lines added at their end ("|" between lines)
+#   df-commit C       the commit their Dockerfile names
+#   df-epoch E        its source date (none: no such line)
 #   with-image 1      also list image archives (an offline hand-over)
 #   big-server 1      2 MiB of padding in the server archives (the slow scenario)
 cat >"$TMP/mkrel.py" <<'EOF'
@@ -201,9 +205,13 @@ for tg, arch in (("x86_64-unknown-linux-gnu", "amd64"), ("aarch64-unknown-linux-
     if opt.get("no-server") == arch:
         continue
     top = "lanternfish-%s-%s" % (ver, tg)
-    df = ("# the runtime Dockerfile, stamped\nARG RUNTIME=%s\nFROM ${RUNTIME}\n"
-          "ARG SOURCE_DATE_EPOCH=1765000000\nARG LANTERNFISH_GIT_COMMIT=%s\nARG LF_VERSION=%s\n"
-          "RUN true\n" % (opt.get("df-base", opt["base"]), COMMIT, opt.get("df-version", ver))).encode()
+    epoch = opt.get("df-epoch", "1765000000")
+    df = ("# the runtime Dockerfile, stamped\nARG RUNTIME=%s\n%s\n%s"
+          "ARG LANTERNFISH_GIT_COMMIT=%s\nARG LF_VERSION=%s\n"
+          "RUN true\n%s" % (opt.get("df-base", opt["base"]), opt.get("df-from", "FROM ${RUNTIME}"),
+                            "" if epoch == "none" else "ARG SOURCE_DATE_EPOCH=%s\n" % epoch,
+                            opt.get("df-commit", COMMIT), opt.get("df-version", ver),
+                            opt.get("df-extra", "").replace("|", "\n"))).encode()
     files = {"lanternfish-daemon": (("#!/bin/sh\necho daemon %s\n" % arch).encode(), 0o755),
              "lanternfish": (("#!/bin/sh\necho cli %s\n" % arch).encode(), 0o755),
              "LICENSE": (b"license\n", 0o644), "NOTICE": (b"notice\n", 0o644),
@@ -269,6 +277,14 @@ mkrel noserver "$V" primary no-server arm64
 mkrel nodockerfile "$V" primary no-dockerfile 1
 mkrel dfversion "$V" primary df-version 0.1.9
 mkrel dfbase "$V" primary df-base "debian:trixie-slim@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+mkrel dffrom2 "$V" primary df-extra 'FROM ${RUNTIME}|RUN true'
+mkrel dffromother "$V" primary df-from 'FROM debian:trixie-slim'
+mkrel dffromstage "$V" primary df-from 'FROM ${RUNTIME} AS base'
+mkrel dfcommit39 "$V" primary df-commit 0123456789abcdef0123456789abcdef0123456
+mkrel dfcommit41 "$V" primary df-commit 0123456789abcdef0123456789abcdef012345678
+mkrel dfcommitupper "$V" primary df-commit 0123456789ABCDEF0123456789abcdef01234567
+mkrel dfnoepoch "$V" primary df-epoch none
+mkrel dfepochbad "$V" primary df-epoch 17650000x0
 mkrel withimage "$V" primary with-image 1
 mkrel slow "$V" primary big-server 1
 touch "$TMP/www/slow/lanternfish-$V-aarch64-unknown-linux-gnu.tar.gz.slow"
@@ -313,38 +329,67 @@ BASE="https://127.0.0.1:$PORT"
 gets() { grep -c "^GET /$1/" "$SRVLOG" || true; }
 
 # --- the fake docker ----------------------------------------------------------
-# FD_VERSION (engine version), FD_OS (OperatingSystem), FD_ARCH
+# The FD_* settings come from the environment or, when the installer runs
+# docker with a cleared one, from $HOME/.fd-env (written by newhome and
+# inst). FD_VERSION (engine version), FD_OS (OperatingSystem), FD_ARCH
 # (Architecture), FD_UNREACHABLE=1, FD_NOCOMPOSE=1, FD_ROOT (DockerRootDir),
 # FD_NOBUILDX=1 (no buildx plugin), FD_CONTEXT (docker context show),
 # FD_NOBUILDER=1 (buildx inspect fails), FD_DRIVER (its driver), FD_LOADED
-# (image names already in the engine, space separated, with the facts
-# FD_LOADED_FACTS). The engine's images are files under FD_STATE: ids/<hex>
-# holds an image's facts, tags/<name> its id. A build records its
-# environment, PATH and context (modes and names) in FD_STATE/build, and
-# FD_BUILD_FAIL makes it fail as a real one does (ratelimit, hub, debian,
-# disk, git, other, escape) or succeed without loading the image (noload);
-# FD_BAD_FACTS=arch gives the image another platform; FD_BUILD_SLEEP waits
-# first; FD_TAG_DURING_BUILD=1 has another image take the name meanwhile.
-# Every call is logged to FD_LOG.
+# (image names already in the engine, space separated, made on the first
+# call, with the facts FD_LOADED_FACTS). The engine's images are files
+# under FD_STATE: ids/<hex> holds an image's facts
+# (os|arch|user|version|revision|created label|created|label keys), and
+# tags/<name> its id. As the real engine does:
+#   - image inspect answers "No such image: <name>" for a name or id it
+#     does not hold, and fails the installer's earlier template
+#     ({{.Config.User}} beside index .Config.Labels) on an image with no
+#     User;
+#   - image rm of an id with one tag removes the tag and the image, and
+#     refuses an id with more than one;
+#   - buildx build takes SOURCE_DATE_EPOCH from the environment as the
+#     created label and date, and BUILDX_GIT_LABELS=full labels the image
+#     with a git revision and source.
+# FD_INSPECT_FAIL makes image inspect fail with another error: all, facts
+# (only the facts template), name-after-build (a name, once a build ran);
+# FD_LS_FAIL=1 makes image ls fail. A build records its environment, PATH
+# and context (modes and names) in FD_STATE/build, and FD_BUILD_FAIL makes
+# it fail as a real one does (ratelimit, hub, debian, disk, git, other,
+# escape) or succeed without loading the image (noload); FD_BAD_FACTS
+# gives the image another platform (arch), created label (created),
+# created date (date), an extra label (labels) or no user (user);
+# FD_BUILD_SLEEP waits first; FD_TAG_DURING_BUILD=1 has another image take
+# the name meanwhile. Every call is logged to FD_LOG.
 cat >"$TMP/fakebin/docker" <<'EOF'
 #!/bin/sh
+if [ -z "${FD_STATE:-}" ] && [ -f "${HOME:-/nonexistent}/.fd-env" ]; then . "$HOME/.fd-env"; fi
 printf '%s\n' "$*" >>"${FD_LOG:-/dev/null}"
 S=${FD_STATE:-/nonexistent-fd-state}
+mkdir -p "$S/ids" "$S/tags" 2>/dev/null || true
+LABELS=org.opencontainers.image.created,org.opencontainers.image.description,org.opencontainers.image.licenses,org.opencontainers.image.revision,org.opencontainers.image.title,org.opencontainers.image.version
 tagf() { printf '%s/tags/%s' "$S" "$(printf '%s' "$1" | tr '/:' '__')"; }
 hexof() { printf '%s' "$1" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64; }
-# facts NAME-OR-ID: "<id> <platform> <user> <version> <commit>"
-facts() {
-  for n in ${FD_LOADED:-}; do
-    [ "$n" = "$1" ] && { echo "sha256:$(hexof "$n") ${FD_LOADED_FACTS:-linux/arm64 10001:10001 0.2.0 feedfacefeedfacefeedfacefeedfacefeedface}"; return 0; }
+if [ -n "${FD_LOADED:-}" ] && [ ! -e "$S/loaded" ]; then
+  : >"$S/loaded"
+  for n in $FD_LOADED; do
+    i=$(hexof "$n")
+    echo "${FD_LOADED_FACTS:-linux|arm64|10001:10001|0.2.0|feedfacefeedfacefeedfacefeedfacefeedface|1765000000|2025-12-06T05:46:40.123456789Z|$LABELS}" >"$S/ids/$i"
+    echo "sha256:$i" >"$(tagf "$n")"
   done
+fi
+# idof NAME-OR-ID: the image's hex id, or false
+idof() {
   case "$1" in
     sha256:*) i=${1#sha256:} ;;
     *) [ -f "$(tagf "$1")" ] || return 1; i=$(cat "$(tagf "$1")"); i=${i#sha256:} ;;
   esac
   [ -f "$S/ids/$i" ] || return 1
-  echo "sha256:$i $(cat "$S/ids/$i")"
+  echo "$i"
 }
+fld() { cut -d'|' -f"$2" "$S/ids/$1"; }
+q() { [ -z "$1" ] || printf '"%s"' "$1"; }
 ntags() { n=0; for t in "$S"/tags/*; do [ -f "$t" ] && [ "$(cat "$t")" = "$1" ] && n=$((n + 1)); done; echo "$n"; }
+nosuch() { echo "Error response from daemon: No such image: $1" >&2; exit 1; }
+denied() { echo "permission denied while trying to connect to the docker API at unix:///var/run/docker.sock" >&2; exit 1; }
 case "$*" in
   "version --format {{.Server.Version}}")
     [ "${FD_UNREACHABLE:-0}" = 1 ] && { echo "Cannot connect to the Docker daemon" >&2; exit 1; }
@@ -361,21 +406,40 @@ case "$*" in
   "buildx inspect "*)
     [ "${FD_NOBUILDER:-0}" = 1 ] && { echo "ERROR: no builder \"$3\" found" >&2; exit 1; }
     printf 'Name:          %s\nDriver:        %s\n\nNodes:\nName:      %s\n' "$3" "${FD_DRIVER:-docker}" "$3" ;;
-  "image inspect --format {{len .RepoTags}} "*)
-    f=$(facts "$5") || exit 1
-    ntags "${f%% *}" ;;
+  "image ls --all --quiet --no-trunc")
+    [ "${FD_LS_FAIL:-0}" = 1 ] && denied
+    for f in "$S"/ids/*; do [ -f "$f" ] && echo "sha256:${f##*/}"; done; : ;;
   "image inspect "*)
     eval "last=\${$#}"
-    f=$(facts "$last") || { echo "Error: No such image: $last" >&2; exit 1; }
-    case "$*" in *--format*) echo "$f" ;; *) echo "[{}]" ;; esac ;;
+    fmt=''; [ "$3" != --format ] || fmt=$4
+    [ "${FD_INSPECT_FAIL:-}" != all ] || denied
+    case "$last" in sha256:*) ;; *) [ "${FD_INSPECT_FAIL:-}" != name-after-build ] || [ ! -e "$S/built" ] || denied ;; esac
+    i=$(idof "$last") || nosuch "$last"
+    case "$fmt" in
+      '{{.Id}}') echo "sha256:$i" ;;
+      '{{len .RepoTags}}') ntags "sha256:$i" ;;
+      *'{{.Config.User}}'*)
+        [ "${FD_INSPECT_FAIL:-}" != facts ] || denied
+        [ -n "$(fld "$i" 3)" ] || { echo "template parsing error: template: :1:43: executing \"\" at <.Config.User>: map has no entry for key \"User\"" >&2; exit 1; }
+        echo "sha256:$i $(fld "$i" 1)/$(fld "$i" 2) $(fld "$i" 3) $(fld "$i" 4) $(fld "$i" 5)" ;;
+      *'index . "Config"'*)
+        [ "${FD_INSPECT_FAIL:-}" != facts ] || denied
+        k=''; for x in $(fld "$i" 8 | tr ',' ' '); do k="$k\"$x\""; done
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(q "$(fld "$i" 1)")" "$(q "$(fld "$i" 2)")" "$(q "$(fld "$i" 3)")" \
+          "$(q "$(fld "$i" 4)")" "$(q "$(fld "$i" 5)")" "$(q "$(fld "$i" 6)")" "$(q "$(fld "$i" 7)")" "$k" ;;
+      '') echo "[{}]" ;;
+      *) echo "fake docker: a template it does not know: $fmt" >&2; exit 3 ;;
+    esac ;;
   "tag "*)
-    facts "$2" >/dev/null || { echo "Error: No such image: $2" >&2; exit 1; }
-    mkdir -p "$S/tags"; printf '%s\n' "$2" >"$(tagf "$3")" ;;
+    i=$(idof "$2") || nosuch "$2"
+    printf 'sha256:%s\n' "$i" >"$(tagf "$3")" ;;
   "image rm "*)
-    [ "$(ntags "$3")" = 0 ] || { echo "Error: image is referenced" >&2; exit 1; }
-    rm -f "$S/ids/${3#sha256:}" ;;
+    i=$(idof "$3") || nosuch "$3"
+    [ "$(ntags "sha256:$i")" -le 1 ] || { echo "Error response from daemon: conflict: unable to delete $i (must be forced) - image is referenced in multiple repositories" >&2; exit 1; }
+    for t in "$S"/tags/*; do [ -f "$t" ] && [ "$(cat "$t")" = "sha256:$i" ] && { echo "Untagged: ${t##*/}"; rm -f "$t"; }; done
+    rm -f "$S/ids/$i"; echo "Deleted: sha256:$i" ;;
   "buildx build "* | "build "*)
-    mkdir -p "$S/ids" "$S/tags"
+    bx=0; [ "$1" != buildx ] || bx=1
     iid='' plat='' ctx=''
     while [ "$#" -gt 0 ]; do
       case "$1" in
@@ -390,6 +454,7 @@ case "$*" in
     {
       echo "env DOCKER_DEFAULT_PLATFORM=${DOCKER_DEFAULT_PLATFORM-unset} BUILDX_BUILDER=${BUILDX_BUILDER-unset} DOCKER_BUILDKIT=${DOCKER_BUILDKIT-unset}"
       echo "path $PATH"
+      echo "envnames $(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | grep -vxE 'PWD|OLDPWD|SHLVL|_' | sort | tr '\n' ' ')"
       ls -ln "$ctx" | awk 'NR > 1 { print "ctx " substr($1, 1, 10) " " $NF }' | sort
     } >"$S/build"
     echo "#1 [internal] load build definition from Dockerfile"
@@ -397,7 +462,7 @@ case "$*" in
     echo "#6 [2/5] RUN apt-get update  && apt-get install -y git ca-certificates tini  && git --version | awk '{ print \"lanternfish: git is missing or older than 2.46, the minimum of lanternfish-daemon (MIN_GIT)\" }'"
     [ -z "${FD_BUILD_SLEEP:-}" ] || sleep "$FD_BUILD_SLEEP"
     if [ "${FD_TAG_DURING_BUILD:-0}" = 1 ]; then
-      o=$(hexof other); echo "linux/arm64 10001:10001 0.2.0 other" >"$S/ids/$o"
+      o=$(hexof other); echo "linux|arm64|10001:10001|0.2.0|other|1765000000|2025-12-06T05:46:40Z|$LABELS" >"$S/ids/$o"
       echo "sha256:$o" >"$(tagf "lanternfish/daemon:$(sed -n 's/^ARG LF_VERSION=//p' "$ctx/Dockerfile")")"
     fi
     case "${FD_BUILD_FAIL:-}" in
@@ -418,9 +483,24 @@ case "$*" in
     esac
     ver=$(sed -n 's/^ARG LF_VERSION=//p' "$ctx/Dockerfile")
     com=$(sed -n 's/^ARG LANTERNFISH_GIT_COMMIT=//p' "$ctx/Dockerfile")
+    clabel=$(sed -n 's/^ARG SOURCE_DATE_EPOCH=//p' "$ctx/Dockerfile")
     p=$plat; [ "${FD_BAD_FACTS:-}" != arch ] || p=linux/s390x
+    user=10001:10001; [ "${FD_BAD_FACTS:-}" != user ] || user=''
+    rev=$com keys=$LABELS created="$(date -u +%Y-%m-%dT%H:%M:%S).123456789Z"
+    if [ "$bx" = 1 ] && [ -n "${SOURCE_DATE_EPOCH:-}" ]; then
+      clabel=$SOURCE_DATE_EPOCH
+      created=$(date -u -d "@$SOURCE_DATE_EPOCH" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -r "$SOURCE_DATE_EPOCH" +%Y-%m-%dT%H:%M:%SZ)
+    fi
+    if [ "$bx" = 1 ] && [ "${BUILDX_GIT_LABELS:-}" = full ]; then
+      rev=deadbeefdeadbeefdeadbeefdeadbeefdeadbeef
+      keys=$(printf '%s\n' "$LABELS" com.docker.image.source.entrypoint org.opencontainers.image.source | tr ',' '\n' | sort | tr '\n' ',' | sed 's/,$//')
+    fi
+    [ "${FD_BAD_FACTS:-}" != created ] || clabel=1
+    [ "${FD_BAD_FACTS:-}" != date ] || created=2001-01-01T00:00:00Z
+    [ "${FD_BAD_FACTS:-}" != labels ] || keys="com.example.extra,$LABELS"
     i=$(hexof "$ver $com $p")
-    [ "${FD_BUILD_FAIL:-}" = noload ] || echo "$p 10001:10001 $ver $com" >"$S/ids/$i"
+    [ "${FD_BUILD_FAIL:-}" = noload ] || echo "${p%%/*}|${p#*/}|$user|$ver|$rev|$clabel|$created|$keys" >"$S/ids/$i"
+    : >"$S/built"
     printf 'sha256:%s' "$i" >"$iid"
     echo "#9 DONE 0.1s" ;;
   *) exit 0 ;;
@@ -447,11 +527,23 @@ mkdir -p "$REPOS/demo/.git"
 
 out="" rc=0 H=""
 HN=0
-newhome() { HN=$((HN + 1)); H="$TMP/h/$HN"; mkdir -p "$H"; }
 XENV=()
+# $H/.fd-env: the fake docker's settings, for a docker run with a cleared
+# environment: FD_LOG, FD_STATE and the FD_* entries of XENV, plus "$@".
+fdenv() {
+  local kv
+  {
+    printf "FD_LOG='%s'\nFD_STATE='%s'\n" "$TMP/docker.log" "$TMP/engine/$HN"
+    for kv in ${XENV[@]+"${XENV[@]}"} "$@"; do
+      case "$kv" in FD_*=*) printf "%s='%s'\n" "${kv%%=*}" "${kv#*=}" ;; esac
+    done
+  } >"$H/.fd-env"
+}
+newhome() { HN=$((HN + 1)); H="$TMP/h/$HN"; mkdir -p "$H"; fdenv; }
 inst() { # SCENARIO ARGS...: run the filled script of SCENARIO, as $SH, in $H
   local s="$1"
   shift
+  fdenv
   out="$(cd "$TMP/cwd" && env -i HOME="$H" PATH="$IPATH" TMPDIR="$TMP/t" LC_ALL=C \
     CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" ${XENV[@]+"${XENV[@]}"} \
     $SH "$TMP/s/$s.sh" "$@" 2>&1 </dev/null)" && rc=0 || rc=$?
@@ -459,6 +551,7 @@ inst() { # SCENARIO ARGS...: run the filled script of SCENARIO, as $SH, in $H
 pinst() { # the same, piped as from curl: cat script | sh -s -- ARGS
   local s="$1"
   shift
+  fdenv
   out="$(cd "$TMP/cwd" && cat "$TMP/s/$s.sh" | env -i HOME="$H" PATH="$IPATH" TMPDIR="$TMP/t" LC_ALL=C \
     CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" ${XENV[@]+"${XENV[@]}"} \
     $SH -s -- "$@" 2>&1)" && rc=0 || rc=$?
@@ -491,6 +584,8 @@ getf() { grep -c "^GET /$1/$2\$" "$SRVLOG" || true; } # SCENARIO FILE: how often
 E() { printf '%s' "$TMP/engine/$HN"; }                # the fake engine of the current home
 named() { [ -f "$(E)/tags/lanternfish_daemon_$V" ]; }  # lanternfish/daemon:$V is in it
 builds() { grep -cE '^(buildx )?build ' "$TMP/docker.log" || true; }
+hx() { printf '%s' "$1" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64; } # the fake's ids
+LABELS=org.opencontainers.image.created,org.opencontainers.image.description,org.opencontainers.image.licenses,org.opencontainers.image.revision,org.opencontainers.image.title,org.opencontainers.image.version
 CTX_WANT="ctx -rw-r--r-- Dockerfile
 ctx -rw-r--r-- LICENSE
 ctx -rw-r--r-- NOTICE
@@ -599,7 +694,7 @@ hand "one fingerprint for two keys" "s|^  LF_PUBKEY_FPRS='\([^ ]*\) .*'|  LF_PUB
 hand "a bad version" "s|^  LF_VERSION='.*'|  LF_VERSION='0.2.0-x'|" "version"
 hand "a placeholder put back" "s|^  LF_BINARIES='.*'|  LF_BINARIES='@@CLIENT_BINARIES@@'|" "placeholder"
 
-for s in v3 backup wrongkey nosig emptysig badmanifest badclient badqs badserver unstamped noserver nodockerfile dfversion dfbase withimage slow; do
+for s in v3 backup wrongkey nosig emptysig badmanifest badclient badqs badserver unstamped noserver nodockerfile dfversion dfbase dffrom2 dffromother dffromstage dfcommit39 dfcommit41 dfcommitupper dfnoepoch dfepochbad withimage slow; do
   fill "$s" "$V"
 done
 rm -f "$TMP/s/v3.sh"; fill v3 "$V3"
@@ -692,12 +787,13 @@ suite() {
   truth "[$SH] --try: the engine was asked its version, compose, architecture and builder" \
     "$(grep -q '^version --format' "$TMP/docker.log" && grep -q '^compose version' "$TMP/docker.log" && grep -q '^info --format {{.Architecture}}' "$TMP/docker.log" && grep -qx 'buildx inspect default' "$TMP/docker.log"; echo $?)"
   truth "[$SH] --try: docker only builds, inspects and tags: it never loads, pulls, runs or removes" \
-    "$(! grep -vE '^(version|info|context (inspect|show)|compose version|image inspect|buildx (version|inspect|build)|tag)( |$)' "$TMP/docker.log" | grep -q .; echo $?)"
+    "$(! grep -vE '^(version|info|context (inspect|show)|compose version|image (inspect|ls)|buildx (version|inspect|build)|tag)( |$)' "$TMP/docker.log" | grep -q .; echo $?)"
   g="$(gets good)"; : >"$TMP/docker.log"
   inst good --try "$REPOS"
   check "[$SH] --try re-run: safe" 0 "$rc" "$out" "already installed"
   check "[$SH] --try re-run: the image is there, used, not built again" 0 "$rc" "$out" "already in this Docker engine.*not built again"
-  check "[$SH] --try re-run: and its facts are shown" 0 "$rc" "$out" "linux/arm64 10001:10001 $V $C"
+  check "[$SH] --try re-run: and its facts are shown" 0 "$rc" "$out" "platform linux/arm64, user 10001:10001, version $V, commit $C"
+  check "[$SH] --try re-run: and compared with this release's" 0 "$rc" "$out" "platform, user and version are this release's"
   check "[$SH] --try re-run: the plan does not say it builds" 0 "$rc" "$out" "image:  *lanternfish/daemon:$V, already in this Docker engine"
   truth "[$SH] --try re-run: only MANIFEST and MANIFEST.sig fetched again" "$([ "$(gets good)" = $((g + 2)) ]; echo $?)"
   truth "[$SH] --try re-run: no build, no tag" "$([ "$(builds)" = 0 ] && ! grep -q '^tag ' "$TMP/docker.log"; echo $?)"
@@ -786,6 +882,62 @@ suite() {
   check "[$SH] an image takes the name during the build: left as it is" 0 "$rc" "$out" "appeared.*left as it is"
   truth "[$SH] ... it is not retagged, and the image built here is removed" \
     "$([ "$(cat "$(E)/tags/lanternfish_daemon_$V")" = "sha256:$(printf other | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64)" ] && ! grep -q '^tag ' "$TMP/docker.log" && grep -q '^image rm sha256:' "$TMP/docker.log" && [ "$(ls "$(E)/ids" | wc -l | tr -d ' ')" = 1 ]; echo $?)"
+
+  # --- an image of that name: kept, whatever docker can read of it ---------------
+  XENV=(FD_LOADED="lanternfish/daemon:$V" "FD_LOADED_FACTS=linux|arm64||||||")
+  newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+  check "[$SH] an image of that name with no User field and no labels: used as it is" 0 "$rc" "$out" "already in this Docker engine.*not built again"
+  check "[$SH] ... and the note names how it differs from this release" 0 "$rc" "$out" "differs from what this release builds: version (none) (this release's is $V); user (none) (this release's is 10001:10001)"
+  truth "[$SH] ... it keeps its name and id: no build, no tag, nothing removed" \
+    "$([ "$(cat "$(E)/tags/lanternfish_daemon_$V")" = "sha256:$(hx "lanternfish/daemon:$V")" ] && [ -f "$(E)/ids/$(hx "lanternfish/daemon:$V")" ] && [ "$(builds)" = 0 ] && ! grep -qE '^(tag|image rm) ' "$TMP/docker.log"; echo $?)"
+  XENV=(FD_LOADED="lanternfish/daemon:$V" "FD_LOADED_FACTS=linux|amd64|root|0.1.9|feedfacefeedfacefeedfacefeedfacefeedface|1|2025-01-01T00:00:00Z|")
+  newhome; inst good --try "$REPOS"
+  check "[$SH] another version, platform and user under that name: used, each difference named" 0 "$rc" "$out" \
+    "differs from what this release builds: version 0.1.9 (this release's is $V); platform linux/amd64 (this release's is linux/arm64); user root (this release's is 10001:10001)"
+  XENV=(FD_LOADED="lanternfish/daemon:$V" FD_INSPECT_FAIL=facts)
+  newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+  check "[$SH] an image of that name whose facts cannot be read: used, not built over" 0 "$rc" "$out" "already in this Docker engine.*could not be read"
+  truth "[$SH] ... no build, no tag" "$([ "$(builds)" = 0 ] && ! grep -qE '^(tag|image rm) ' "$TMP/docker.log"; echo $?)"
+  XENV=(FD_INSPECT_FAIL=all)
+  newhome; : >"$TMP/docker.log"; g="$(gets good)"; inst good --try "$REPOS"
+  check "[$SH] image inspect fails other than with No such image: refused" 1 "$rc" "$out" "could not tell whether this Docker engine holds lanternfish/daemon:$V.*permission denied"
+  truth "[$SH] ... before any download: nothing fetched, built or written" "$([ "$(gets good)" = "$g" ] && [ "$(builds)" = 0 ] && nothing; echo $?)"
+  XENV=(FD_INSPECT_FAIL=name-after-build)
+  newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+  check "[$SH] the name cannot be checked right before it is given: refused" 1 "$rc" "$out" "could not tell whether this Docker engine holds lanternfish/daemon:$V"
+  truth "[$SH] ... no tag, the image built is removed, nothing installed" \
+    "$(! grep -q '^tag ' "$TMP/docker.log" && ! named && [ -z "$(ls -A "$(E)/ids")" ] && nothing; echo $?)"
+  XENV=(FD_LS_FAIL=1)
+  newhome; inst good --try "$REPOS"
+  check "[$SH] the engine's images cannot be listed before the build: refused" 1 "$rc" "$out" "could not list the images"
+  truth "[$SH] ... nothing built, nothing installed" "$([ ! -e "$(E)/build" ] && nothing; echo $?)"
+  # the build gives back an image the engine held already (under another
+  # name): it is never removed, whatever happens next
+  bi="$(hx "$V $C linux/arm64")"
+  XENV=(FD_TAG_DURING_BUILD=1)
+  newhome; : >"$TMP/docker.log"; mkdir -p "$(E)/ids" "$(E)/tags"
+  echo "linux|arm64|10001:10001|$V|$C|1765000000|2025-12-06T05:46:40Z|$LABELS" >"$(E)/ids/$bi"; echo "sha256:$bi" >"$(E)/tags/backup_1"
+  inst good --try "$REPOS"
+  check "[$SH] the image built was already there as backup:1, and the name is taken meanwhile" 0 "$rc" "$out" "appeared.*left as it is"
+  truth "[$SH] ... backup:1 keeps its name and its image" \
+    "$([ -f "$(E)/ids/$bi" ] && [ "$(cat "$(E)/tags/backup_1")" = "sha256:$bi" ] && ! grep -q '^image rm' "$TMP/docker.log"; echo $?)"
+  bi="$(hx "$V $C linux/s390x")"
+  XENV=(FD_BAD_FACTS=arch)
+  newhome; : >"$TMP/docker.log"; mkdir -p "$(E)/ids" "$(E)/tags"
+  echo "linux|s390x|10001:10001|$V|$C|1765000000|2025-12-06T05:46:40Z|$LABELS" >"$(E)/ids/$bi"; echo "sha256:$bi" >"$(E)/tags/backup_2"
+  inst good --try "$REPOS"
+  check "[$SH] a wrong image the engine held already (backup:2): refused" 1 "$rc" "$out" "platform is linux/s390x"
+  truth "[$SH] ... backup:2 keeps its name and its image" \
+    "$([ -f "$(E)/ids/$bi" ] && [ "$(cat "$(E)/tags/backup_2")" = "sha256:$bi" ] && ! named && nothing; echo $?)"
+
+  # --- docker runs with only what chooses and reaches the engine -------------------
+  XENV=(SOURCE_DATE_EPOCH=1 BUILDX_GIT_LABELS=full BUILDX_CONFIG=/nonexistent FOO_SECRET=x DOCKER_CONTEXT=default "http_proxy=http://127.0.0.1:9" NO_PROXY=localhost)
+  newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+  check "[$SH] SOURCE_DATE_EPOCH, BUILDX_GIT_LABELS and more in the caller's environment: built as usual" 0 "$rc" "$out" "built  *lanternfish/daemon:$V"
+  truth "[$SH] ... docker got only the engine's and the proxies' variables, HOME, TMPDIR and its PATH" \
+    "$(grep -qx 'envnames DOCKER_CONTEXT HOME NO_PROXY PATH TMPDIR http_proxy ' "$(E)/build"; echo $?)"
+  truth "[$SH] ... the image has the Dockerfile's created label and commit, a created date of today, and no git labels" \
+    "$([[ "$(cat "$(E)/ids/$(cut -c8- "$(E)/tags/lanternfish_daemon_$V")")" == "linux|arm64|10001:10001|$V|$C|1765000000|$(date -u +%Y-%m-%d)T"*"|$LABELS" ]]; echo $?)"
   XENV=()
 
   # --- the build fails: the cause named, nothing installed, nothing started -----
@@ -807,9 +959,13 @@ suite() {
   bfail "git below the daemon's minimum" "git is missing or older than 2.46" FD_BUILD_FAIL=git
   bfail "another failure" "the image build failed" FD_BUILD_FAIL=other
   bfail "built but not loaded" "not in this Docker engine" FD_BUILD_FAIL=noload
-  bfail "an image of another platform" "not 'linux/arm64 10001:10001 $V $C'" FD_BAD_FACTS=arch
+  bfail "an image of another platform" "platform is linux/s390x, not linux/arm64" FD_BAD_FACTS=arch
   truth "[$SH] build of another platform: that image was removed (docker image rm of its id)" \
     "$(grep -q '^image rm sha256:' "$TMP/docker.log"; echo $?)"
+  bfail "an image with another created label" "created label is 1, not 1765000000" FD_BAD_FACTS=created
+  bfail "an image dated before the release's source date" "created 2001-01-01T00:00:00, before" FD_BAD_FACTS=date
+  bfail "an image with a label more" "labels are .*com.example.extra" FD_BAD_FACTS=labels
+  bfail "an image with no user" "user is (none), not 10001:10001" FD_BAD_FACTS=user
   bfail "output with escape sequences" "the image build failed" FD_BUILD_FAIL=escape
   truth "[$SH] the build's output reaches the terminal without escape sequences" \
     "$(! printf '%s' "$out" | LC_ALL=C grep -q "$(printf '\033')"; echo $?)"
@@ -866,6 +1022,14 @@ suite() {
   refuse nodockerfile "the server archive has no Dockerfile" --try "$REPOS"
   refuse dfversion "Dockerfile .*not stamped with version $V" --try "$REPOS"
   refuse dfbase "Dockerfile .*does not build on $BASEREF" --try "$REPOS"
+  refuse dffrom2 "Dockerfile .*does not build on $BASEREF alone" --try "$REPOS"
+  refuse dffromother "Dockerfile .*does not build on $BASEREF alone" --try "$REPOS"
+  refuse dffromstage "Dockerfile .*does not build on $BASEREF alone" --try "$REPOS"
+  refuse dfcommit39 "Dockerfile names no commit" --try "$REPOS"
+  refuse dfcommit41 "Dockerfile names no commit" --try "$REPOS"
+  refuse dfcommitupper "Dockerfile names no commit" --try "$REPOS"
+  refuse dfnoepoch "Dockerfile names no source date" --try "$REPOS"
+  refuse dfepochbad "Dockerfile names no source date" --try "$REPOS"
   for k in $HOSTILE; do
     case "$k" in
       symlink | hardlink | device) p="other than files and directories" ;;
@@ -1045,7 +1209,7 @@ b"
   truth "[$SH] ... and the padding is not in the build's context" "$([ "$(grep '^ctx ' "$(E)/build")" = "$CTX_WANT" ]; echo $?)"
   touch "$TMP/www/slow/$SRV_ARM.slow"
   # interrupted during the image build
-  newhome; : >"$TMP/docker.log"
+  newhome; fdenv FD_BUILD_SLEEP=30; : >"$TMP/docker.log"
   set -m
   (cd "$TMP/cwd" && exec env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
     CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" FD_BUILD_SLEEP=30 $SH "$TMP/s/good.sh" --try "$REPOS" \
@@ -1060,7 +1224,7 @@ b"
   truth "[$SH] interrupted during the build: nothing installed, no image, no temporary directory left" \
     "$(nothing && ! named && [ -z "$(ls -A "$(E)/ids")" ] && [ -z "$(ls -A "$TMP/t")" ]; echo $?)"
   # the installer's shell alone stopped (not its process group): it stops the build
-  newhome; : >"$TMP/docker.log"
+  newhome; fdenv FD_BUILD_SLEEP=3; : >"$TMP/docker.log"
   (cd "$TMP/cwd" && exec env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
     CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" FD_BUILD_SLEEP=3 $SH "$TMP/s/good.sh" --try "$REPOS" \
     >"$TMP/int.out" 2>&1 </dev/null) &
