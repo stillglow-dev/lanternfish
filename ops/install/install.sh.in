@@ -328,6 +328,7 @@ lf_install_main() {
     lf_dk_path=$lf_up_path
     # buildx's state for the build: in the temporary directory, not ~/.docker.
     lf_dk_bxcfg=$lf_tmp/buildx
+    lf_check_shared
     [ "$lf_need_build" = 0 ] || lf_build_image
   fi
 
@@ -840,17 +841,13 @@ lf_after_build() {
 }
 
 # What a build of this run leaves in Docker for a re-run (lf_stays), each
-# with the command that removes it: the Debian base image, when the build
+# with the command that removes it: the Debian base image, when this run
 # pulled it (it is there now and was not before), and buildx's build
 # cache. Said in every failure message once a build has started, also
 # after it succeeded (lf_built).
 lf_stays() {
-  lf_stays=''
-  case "${lf_base_before:-unknown}:$(lf_base_state)" in
-    absent:there) lf_stays="The build pulled the Debian base image $LF_BASE_IMAGE; it stays in Docker, for a re-run (to remove it: docker image rm $LF_BASE_IMAGE)." ;;
-    there:* | *:absent) ;;
-    *) lf_stays="If the build pulled the Debian base image $LF_BASE_IMAGE, it stays in Docker (docker image ls shows it; to remove it: docker image rm $LF_BASE_IMAGE)." ;;
-  esac
+  lf_base_stays
+  lf_stays=$lf_bstays
   [ "$lf_builder" != buildx ] ||
     lf_stays="${lf_stays:+$lf_stays }Docker's build cache keeps what the build fetched and the steps it finished, for a re-run (docker builder du shows it; to remove it: docker builder prune, which empties the build cache of every project on this Docker engine, not only lanternfish's)."
 }
@@ -1438,6 +1435,9 @@ lf_stop_build() {
 
 lf_cleanup() {
   lf_stop_build
+  # The check of the folder (lf_check_shared), stopped by a signal: its
+  # container, by its random name, if docker still has it.
+  [ -z "${lf_probe:-}" ] || lf_dk rm -f "$lf_probe" >/dev/null 2>&1 </dev/null || :
   # An image this run built and has not named, on any other way out:
   # removed, if it is still untagged.
   lf_rm_built
@@ -1543,6 +1543,92 @@ LF_EOF
   lf_say "wrote         $lf_wrapper (runs $lf_qdest/quickstart.sh)"
 }
 
+# The Debian base image, when this run pulled it: what stays in Docker
+# (lf_bstays), with the command that removes it. Empty when the engine
+# held it before this run.
+lf_base_stays() {
+  lf_bstays=''
+  case "${lf_base_before:-unknown}:$(lf_base_state)" in
+    absent:there) lf_bstays="This run pulled the Debian base image $LF_BASE_IMAGE; it stays in Docker, for a re-run (to remove it: docker image rm $LF_BASE_IMAGE)." ;;
+    there:* | *:absent) ;;
+    *) lf_bstays="If this run pulled the Debian base image $LF_BASE_IMAGE, it stays in Docker (docker image ls shows it; to remove it: docker image rm $LF_BASE_IMAGE)." ;;
+  esac
+}
+
+# Why docker failed to get something from a registry or to build, as far
+# as its output ($1) tells (lf_why). The builders echo the RUN step (as it
+# runs, in their error and in an excerpt of the Dockerfile), and its text
+# holds the git refusal: those lines are left out.
+lf_why_failed() {
+  grep -v -e 'apt-get' -e 'git --version' "$1" >"$lf_tmp/build.why" 2>/dev/null || :
+  if grep -qi 'no space left on device' "$lf_tmp/build.why"; then
+    lf_why="the Docker engine ran out of disk space (no space left on device). Free space in Docker (docker system df shows what uses it)"
+  elif grep -qi 'toomanyrequests' "$lf_tmp/build.why"; then
+    lf_why="Docker Hub's pull rate limit was reached (registry-1.docker.io answered toomanyrequests) for the base image. Wait, or sign in to Docker Hub with docker login"
+  elif lf_l=$(lf_build_match 'lanternfish: git is missing or older than [0-9.]*'); [ -n "$lf_l" ]; then
+    lf_why="Debian's ${lf_l#lanternfish: }, the daemon's minimum, so the image would not work"
+  elif lf_h=$(lf_build_match '([a-z0-9-]+\.)*debian\.org'); [ -n "$lf_h" ] &&
+    grep -qiE 'Failed to fetch|Temporary failure resolving|Could not resolve|Unable to connect|Could not connect|Connection (timed out|refused|failed)|Err:[0-9]' "$lf_tmp/build.why"; then
+    lf_why="could not reach $lf_h (Debian's package servers) for git, ca-certificates and tini. Check that the Docker engine can reach it (its network, proxy and firewall)"
+  elif lf_h=$(lf_build_match '(registry-1|auth|index|production\.cloudflare)\.docker\.(io|com)'); [ -n "$lf_h" ]; then
+    lf_why="could not reach $lf_h (Docker Hub) for the base image $LF_BASE_IMAGE. Check that the Docker engine can reach it (its network, proxy, firewall and registry mirror)"
+  else
+    lf_why=''
+  fi
+}
+
+# Whether the Docker engine sees DIR as this machine does, checked before
+# anything is built or installed. An engine in a virtual machine (Docker
+# Desktop, Colima, others) sees only the folders shared with it: Docker
+# Desktop refuses a bind mount of any other ("mounts denied"); Colima
+# starts it without an error, from the virtual machine's own disk, empty
+# or another folder. So a one-shot container of the Debian base image
+# (pulled first when the engine does not hold it; the build needs it
+# anyway), with no network, as you, lists DIR read-only, and the list must
+# be the one this machine gives. Its name is random (lf_probe), and the
+# cleanup removes it by that name should a signal stop the run first.
+lf_check_shared() {
+  lf_base_before=$(lf_base_state)
+  if [ "$lf_base_before" != there ]; then
+    lf_say "pulling       the Debian base image $LF_BASE_IMAGE for linux/$lf_engine_arch (the build starts from it), to check that the Docker engine sees $lf_repos"
+    if ! lf_dk pull --platform "linux/$lf_engine_arch" "$LF_BASE_IMAGE" </dev/null >"$lf_tmp/pull.log" 2>&1; then
+      tr '\r' '\n' <"$lf_tmp/pull.log" | tr -c '\n -~' '?' | sed '/^$/d' | cut -c1-300 >"$lf_tmp/pull.out"
+      lf_why_failed "$lf_tmp/pull.out"
+      lf_base_stays
+      lf_die "could not pull the Debian base image $LF_BASE_IMAGE: ${lf_why:-docker pull said: $(tail -3 "$lf_tmp/pull.out" | lf_clean_lines)}. Nothing was installed and nothing was started; run this again once that is fixed${lf_bstays:+. $lf_bstays}"
+    fi
+  fi
+  lf_r=$(od -An -tx1 -N8 /dev/urandom 2>/dev/null | tr -d ' \n')
+  printf '%s\n' "$lf_r" | grep -qx '[0-9a-f]\{16\}' || lf_die "could not read 8 random bytes from /dev/urandom. Nothing was installed and nothing was started"
+  # --mount takes comma-separated fields; a field in double quotes may
+  # hold commas, and a double quote is doubled.
+  lf_src=$(printf '%s' "$lf_repos" | sed 's/"/""/g')
+  lf_probe=lf-try-check-$lf_r
+  lf_dk run --rm --pull never --network none --platform "linux/$lf_engine_arch" --name "$lf_probe" \
+    --user "$(id -u):$(id -g)" --read-only --entrypoint /bin/ls \
+    --mount "type=bind,\"src=$lf_src\",dst=/lf-repos,readonly" "$LF_BASE_IMAGE" -A1 /lf-repos \
+    </dev/null >"$lf_tmp/seen.engine" 2>"$lf_tmp/seen.err"
+  lf_src=$?
+  lf_probe=''
+  lf_base_stays
+  lf_share="The Docker engine runs in a virtual machine, which sees only the folders shared with it: with Docker Desktop, add $lf_repos (or a folder above it) in Settings > Resources > File sharing; with Colima, only your home folder is shared unless you mount more (colima start --mount, or mounts in its colima.yaml); or put your repositories under a folder that is shared. Nothing was installed and nothing was started${lf_bstays:+. $lf_bstays}"
+  if [ "$lf_src" != 0 ]; then
+    lf_e=$(tr '\n' ' ' <"$lf_tmp/seen.err" | lf_clean_lines)
+    if grep -qiE 'mounts denied|not shared from the host|is not known to Docker|bind source path does not exist' "$lf_tmp/seen.err"; then
+      lf_die "the Docker engine cannot see $lf_repos (docker run said: $lf_e). $lf_share"
+    fi
+    lf_die "could not check that the Docker engine sees $lf_repos: a container that lists it failed (docker run said: $lf_e). Nothing was installed and nothing was started${lf_bstays:+. $lf_bstays}"
+  fi
+  ls -A1 "$lf_repos" >"$lf_tmp/seen.here" 2>/dev/null </dev/null ||
+    lf_die "--try $lf_repos: cannot list the directory. Nothing was installed and nothing was started${lf_bstays:+. $lf_bstays}"
+  if ! cmp -s "$lf_tmp/seen.here" "$lf_tmp/seen.engine"; then
+    lf_n_here=$(wc -l <"$lf_tmp/seen.here" | tr -d ' ')
+    lf_n_eng=$(wc -l <"$lf_tmp/seen.engine" | tr -d ' ')
+    lf_die "the Docker engine does not see $lf_repos as this machine does: it lists $lf_n_eng entries there, this machine $lf_n_here. $lf_share"
+  fi
+  lf_say "ok: the Docker engine sees $lf_repos as this machine does"
+}
+
 # Build the image on the engine from the verified server archive: a
 # context of the files its Dockerfile copies, with the release image's
 # modes; the engine's own builder, the engine's platform, and docker run
@@ -1567,7 +1653,6 @@ lf_build_image() {
   # what stays (lf_after_build): whether the base is here before the build
   # tells whether the build pulled it.
   lf_gone='' lf_iid='' lf_btag=''
-  lf_base_before=$(lf_base_state)
   # The build's temporary name: random, and checked free (see lf_rm_built).
   lf_r=$(od -An -tx1 -N8 /dev/urandom 2>/dev/null | tr -d ' \n')
   printf '%s\n' "$lf_r" | grep -qx '[0-9a-f]\{16\}' || lf_die "could not read 8 random bytes from /dev/urandom. Nothing was installed and nothing was started"
@@ -1679,26 +1764,11 @@ lf_build_image() {
 # own output, if any.
 lf_build_match() { grep -oE "$1" "$lf_tmp/build.why" 2>/dev/null | sed -n '1p'; }
 
-# A failed build: say why, as far as its output tells, and stop. Nothing
-# is installed yet and nothing was started. The builders echo the RUN
-# step (as it runs, in their error and in an excerpt of the Dockerfile),
-# and its text holds the git refusal: those lines are left out.
+# A failed build: say why, as far as its output tells (lf_why_failed),
+# and stop. Nothing is installed yet and nothing was started.
 lf_build_failed() {
-  grep -v -e 'apt-get' -e 'git --version' "$lf_tmp/build.log" >"$lf_tmp/build.why" 2>/dev/null || :
-  if grep -qi 'no space left on device' "$lf_tmp/build.why"; then
-    lf_why="the Docker engine ran out of disk space (no space left on device). Free space in Docker (docker system df shows what uses it)"
-  elif grep -qi 'toomanyrequests' "$lf_tmp/build.why"; then
-    lf_why="Docker Hub's pull rate limit was reached (registry-1.docker.io answered toomanyrequests) for the base image. Wait, or sign in to Docker Hub with docker login"
-  elif lf_l=$(lf_build_match 'lanternfish: git is missing or older than [0-9.]*'); [ -n "$lf_l" ]; then
-    lf_why="Debian's ${lf_l#lanternfish: }, the daemon's minimum, so the image would not work"
-  elif lf_h=$(lf_build_match '([a-z0-9-]+\.)*debian\.org'); [ -n "$lf_h" ] &&
-    grep -qiE 'Failed to fetch|Temporary failure resolving|Could not resolve|Unable to connect|Could not connect|Connection (timed out|refused|failed)|Err:[0-9]' "$lf_tmp/build.why"; then
-    lf_why="could not reach $lf_h (Debian's package servers) for git, ca-certificates and tini. Check that the Docker engine can reach it (its network, proxy and firewall)"
-  elif lf_h=$(lf_build_match '(registry-1|auth|index|production\.cloudflare)\.docker\.(io|com)'); [ -n "$lf_h" ]; then
-    lf_why="could not reach $lf_h (Docker Hub) for the base image $LF_BASE_IMAGE. Check that the Docker engine can reach it (its network, proxy, firewall and registry mirror)"
-  else
-    lf_why="docker exited ${lf_brc:-without a status}; its output is above"
-  fi
+  lf_why_failed "$lf_tmp/build.log"
+  [ -n "$lf_why" ] || lf_why="docker exited ${lf_brc:-without a status}; its output is above"
   lf_die "the image build failed: $lf_why. Nothing was installed and nothing was started; run this again once that is fixed"
 }
 
