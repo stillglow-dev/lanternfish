@@ -1127,19 +1127,11 @@ fn operator_guide_quick_start_config_is_the_generated_one() {
 #[test]
 fn quickstart_script_rules() {
     let s = read("ops/quickstart/quickstart.sh");
-    // The one place `curl` is named is the line `up` prints for the user to
-    // paste (`agent_lines`, R125): a printf of text, never run by the script.
-    // Pinned exactly (the format string, then its continuation line), so
-    // nothing can be appended to either and escape the scan below.
-    const PRINTED: [&str; 2] = [
-        r#"  printf '  curl -s %s/mcp -H "Authorization: Bearer %s" -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" -d %s\n' \"#,
-        r#"    "$url" "$token" "'{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}'""#,
-    ];
-    let printed = |l: &str| PRINTED.contains(&l);
-    assert_eq!(s.lines().filter(|l| printed(l)).count(), 2);
+    // No line of code names curl: the lines `up` prints for the user to
+    // paste go through lfrg.
     let code: String = s
         .lines()
-        .filter(|l| !l.trim_start().starts_with('#') && !printed(l))
+        .filter(|l| !l.trim_start().starts_with('#'))
         .map(|l| format!("{l}\n"))
         .collect();
     for banned in [

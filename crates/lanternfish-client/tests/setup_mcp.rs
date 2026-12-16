@@ -1879,3 +1879,131 @@ fn mcp_bridge_follows_a_rotated_token_when_pinned() {
     );
     assert_no_token(&r, &[TOK, TOK2]);
 }
+
+// ------------------------------------------------- the quick start's files
+
+/// One shell function of `ops/quickstart/quickstart.sh`, from `name() {`
+/// to its lone `}`.
+fn qs_func(name: &str) -> String {
+    let s = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ops/quickstart/quickstart.sh"),
+    )
+    .unwrap();
+    let start = s
+        .find(&format!("\n{name}() {{"))
+        .unwrap_or_else(|| panic!("quickstart.sh defines {name}"))
+        + 1;
+    let len = s[start..].find("\n}\n").unwrap() + 3;
+    s[start..start + len].to_string()
+}
+
+/// The real `lfrg` with only `HOME` (and `XDG_CONFIG_HOME` when given).
+fn real_lfrg(home: &Path, xdg: Option<&Path>, args: &[&str]) -> std::process::Output {
+    let mut c = std::process::Command::new(env!("CARGO_BIN_EXE_lfrg"));
+    c.env_clear()
+        .env("HOME", home)
+        .env("PATH", "/usr/bin:/bin")
+        .args(args);
+    if let Some(x) = xdg {
+        c.env("XDG_CONFIG_HOME", x);
+    }
+    c.output().unwrap()
+}
+
+/// The quick start's `write_client_config` (run by bash in a throwaway
+/// HOME) gives lfrg files it accepts: the https server, the pin and a
+/// token file bound to both, in private directories. The real `lfrg`
+/// sends the token to a TLS server with that certificate, through lfrg's
+/// own client.toml and through the project's own config home, and nothing
+/// to a server with another certificate on the same port.
+#[test]
+fn quickstart_client_files_pin_the_certificate() {
+    let c1 = self_signed(&["127.0.0.1", "localhost"], false);
+    let c2 = self_signed(&["127.0.0.1", "localhost"], false);
+    let srv = tls_server(
+        server_config(vec![c1.der.clone()], c1.key.clone_key()),
+        stub(200),
+    );
+    let dir = tmp();
+    let home = dir.path().join("home");
+    let state = dir.path().join("state").join("lf-files");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(state.join("args"), "team=0\n").unwrap();
+    let funcs: String = [
+        "cfg_dir",
+        "project_cfg_home",
+        "client_mark",
+        "private_dir",
+        "write_private",
+        "client_toml",
+        "projects",
+        "write_client_config",
+    ]
+    .iter()
+    .map(|f| qs_func(f))
+    .collect::<Vec<_>>()
+    .join("\n");
+    let script = format!(
+        "set -euo pipefail\numask 077\n\
+         die() {{ printf 'quickstart.sh: %s\\n' \"$*\" >&2; exit 1; }}\n\
+         export HOME='{h}'; unset XDG_CONFIG_HOME\n\
+         PROJECT=lf-files PORT={port} STATE='{st}'\n{funcs}\n\
+         write_client_config '{TOK}' '{pin}'\n",
+        h = home.display(),
+        port = srv.port,
+        st = state.display(),
+        pin = pin_of(&c1),
+    );
+    let out = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(script)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cfg = home.join(".config/lanternfish");
+    assert_eq!(mode(&cfg.join("client.toml")), 0o600);
+    assert_eq!(mode(&cfg.join("quickstart-lf-files.token")), 0o600);
+    let own = cfg.join("quickstart-lf-files");
+    for (what, xdg) in [
+        ("lfrg's client.toml", None),
+        ("the project's own", Some(own.as_path())),
+    ] {
+        srv.seen.lock().unwrap().clear();
+        let r = real_lfrg(&home, xdg, &["whoami"]);
+        assert!(
+            r.status.success(),
+            "{what}: {}{}",
+            String::from_utf8_lossy(&r.stdout),
+            String::from_utf8_lossy(&r.stderr)
+        );
+        let seen = srv.seen.lock().unwrap().clone();
+        assert!(
+            seen.iter().any(|q| q.line.starts_with("GET /v1/whoami ")
+                && q.header("authorization") == Some(&format!("Bearer {TOK}"))),
+            "{what}: {seen:?}"
+        );
+    }
+    // Another certificate on the port: nothing is sent.
+    *srv.config.lock().unwrap() = server_config(vec![c2.der.clone()], c2.key.clone_key());
+    srv.seen.lock().unwrap().clear();
+    for xdg in [None, Some(own.as_path())] {
+        let r = real_lfrg(&home, xdg, &["whoami"]);
+        assert!(!r.status.success());
+        let all = format!(
+            "{}{}",
+            String::from_utf8_lossy(&r.stdout),
+            String::from_utf8_lossy(&r.stderr)
+        );
+        assert!(all.contains("is not the one lfrg was set up for"), "{all}");
+        assert!(!all.contains(TOK), "{all}");
+    }
+    assert!(
+        srv.seen.lock().unwrap().is_empty(),
+        "the server with the other certificate read a request"
+    );
+}

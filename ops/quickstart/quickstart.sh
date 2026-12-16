@@ -19,7 +19,7 @@
 #       (default 30 days, at most 90)  [--rotate-cert] (a new certificate:
 #       members re-pin)  [--port N] (default 8443)
 #   quickstart.sh principal add|lookup|list|rotate|extend|revoke ...   (team) members
-#   quickstart.sh fingerprint    (team) the certificate's sha256 pin
+#   quickstart.sh fingerprint    the certificate's sha256 pin
 #   quickstart.sh token          print the sign-in token again
 #   quickstart.sh rotate-token   new sign-in token; restarts the daemon
 #   quickstart.sh status         containers, URL, what was configured and skipped
@@ -28,13 +28,16 @@
 #   quickstart.sh down           remove the containers, keep the data and the token
 #   quickstart.sh destroy [--yes]  remove the containers, the data and the token
 #
-# Without --team it listens on 127.0.0.1 only, uses one generated token
-# without TLS, and grants every configured repository to that one token.
-# Neither mode is a deployment: see the operator guide §1.5.
+# Without --team it listens on 127.0.0.1 only, serves TLS with its own
+# certificate, uses one generated sign-in token, a new one at every start,
+# and grants every configured repository to that one token. Neither mode
+# is a deployment: see the operator guide §1.5.
 #
-# `up` also writes lfrg's client.toml and a 0600 token file under
-# ~/.config/lanternfish (never over a client.toml it did not write), so
-# `lfrg hello` works at once, and prints a `claude mcp add` line to paste.
+# `up` also writes lfrg's files under ~/.config/lanternfish: a
+# client.toml that pins the certificate (never over a client.toml it did
+# not write) and a 0600 token file, so `lfrg whoami` works at once; `up`
+# prints a `claude mcp add ... lfrg mcp` line to paste (LF_LFRG names the
+# lfrg to use, else the first on PATH, else ~/.local/bin/lfrg).
 #
 # Needs Docker (Engine 28.0 or later on Linux, or Docker Desktop) with the
 # compose plugin, and the image already loaded: it never pulls, builds or
@@ -1060,51 +1063,108 @@ cfg_dir() {
   if [[ -n "${XDG_CONFIG_HOME:-}" ]]; then printf '%s/lanternfish' "$XDG_CONFIG_HOME"; else printf '%s/.config/lanternfish' "$HOME"; fi
 }
 
+# This project's own lfrg config home: lfrg run with XDG_CONFIG_HOME set
+# to it reads <it>/lanternfish/client.toml, which names this quick start
+# only. Used when lfrg's own client.toml is the user's, or when several
+# quick starts share this machine.
+project_cfg_home() { printf '%s/quickstart-%s' "$(cfg_dir)" "$PROJECT"; }
+
 # First words of the client.toml this script writes: how it knows it is its own.
 client_mark() { printf '%s' "# written by lanternfish quickstart.sh"; }
-CLIENT_NOTE=""
+CLIENT_NOTE="" CLIENT_XDG=""
 
-# Make `lfrg` work at once (R125): a 0600 token file for this project and,
-# unless the user already has a client.toml of their own, a client.toml
-# pointing at it. The token never goes in client.toml. A client.toml this
-# script did not write is never touched: the note says what to set.
+# The pin of the quick start's certificate, from init's last `configured:`
+# line (never from the network), or empty.
+solo_pin() {
+  grep '^configured: ' "$STATE/init.out" 2>/dev/null | tail -1 |
+    sed -n 's/.*; certificate: [a-z]* \(sha256\/[0-9a-f]\{64\}\)$/\1/p' || true
+}
+
+# Make $1 a directory that only this user can use: made if missing (0700),
+# never through a link, owned by the user, mode 0700 after chmod.
+# Otherwise refuse: lfrg's token file goes in it.
+private_dir() {
+  local d="$1" m
+  [[ -L "$d" ]] && die "$d is not a private directory of yours (it is a link); fix its owner and mode, then run again"
+  mkdir -p "$d" 2>/dev/null || die "cannot make $d; fix its owner and mode, then run again"
+  chmod 0700 "$d" 2>/dev/null || die "$d is not a private directory of yours (chmod 0700 failed); fix its owner and mode, then run again"
+  m="$(ls -ldn "$d" 2>/dev/null | awk 'NR == 1 { print substr($1, 1, 10) " " $3 }')"
+  [[ "$m" == "drwx------ $(id -u)" ]] ||
+    die "$d is not a private directory of yours (${m:-unreadable}); fix its owner and mode, then run again"
+}
+
+# Write $1 (content on stdin) as a 0600 file, through a temporary file in
+# the same directory.
+write_private() {
+  local f="$1" tmp="$1.tmp"
+  rm -f "$tmp"
+  cat >"$tmp" && chmod 0600 "$tmp" && mv -f "$tmp" "$f" || { rm -f "$tmp"; die "could not write $f"; }
+}
+
+# lfrg's files for this quick start, written before the daemon (re)starts
+# so a running `lfrg mcp` finds the new token at its first 401: the token
+# file (the token, then the line that binds it to this server and its
+# certificate: a pinned config refuses an unbound one) and a client.toml
+# that pins the certificate. client.toml holds only server, token_file and
+# pin (lfrg refuses keys it does not know). The token never goes in
+# client.toml. lfrg's own client.toml is written only when it is absent or
+# this script's; this project's own config home (project_cfg_home) always.
+# $1 token, $2 pin. Sets CLIENT_NOTE and, when the per-project form is the
+# one to use, CLIENT_XDG.
 write_client_config() {
-  local token="$1" dir tf toml tmp
+  local token="$1" pin="$2" dir tf toml own server="https://127.0.0.1:$PORT"
+  [[ "$pin" =~ ^sha256/[0-9a-f]{64}$ ]] || die "init did not name the certificate's pin; see $STATE/init.out"
   dir="$(cfg_dir)"
   tf="$dir/quickstart-$PROJECT.token"
   toml="$dir/client.toml"
-  CLIENT_NOTE=""
+  own="$(project_cfg_home)/lanternfish"
+  CLIENT_NOTE="" CLIENT_XDG=""
   if [[ "$dir" == *[\"\\[:cntrl:]]* ]]; then
-    CLIENT_NOTE="lfrg: not configured (the config path holds a quote, backslash or control character); set LANTERNFISH_SERVER=http://127.0.0.1:$PORT and LANTERNFISH_TOKEN_FILE to a file holding the token"
-    return 0
+    die "lfrg's config directory ($dir) holds a quote, backslash or control character, so its client.toml cannot name the token file; set XDG_CONFIG_HOME to a plain path"
   fi
-  mkdir -p "$dir" && chmod 0700 "$dir" 2>/dev/null || true
-  tmp="$tf.tmp"
-  printf '%s\n' "$token" >"$tmp" && chmod 0600 "$tmp" && mv -f "$tmp" "$tf" ||
-    { rm -f "$tmp"; CLIENT_NOTE="lfrg: not configured (could not write $tf)"; return 0; }
-  if [[ ! -e "$toml" && ! -L "$toml" ]] || [[ -f "$toml" && "$(head -1 "$toml" 2>/dev/null)" == "$(client_mark)"* ]]; then
-    tmp="$toml.tmp"
-    {
-      printf '%s (project %s); `quickstart.sh destroy` removes it\n' "$(client_mark)" "$PROJECT"
-      printf 'server = "http://127.0.0.1:%s"\n' "$PORT"
-      printf 'token_file = "%s"\n' "$tf"
-    } >"$tmp" && chmod 0600 "$tmp" && mv -f "$tmp" "$toml" ||
-      { rm -f "$tmp"; CLIENT_NOTE="lfrg: not configured (could not write $toml)"; return 0; }
-    CLIENT_NOTE="lfrg:     configured ($toml; the token is in $tf): try  lfrg hello"
+  private_dir "$dir"
+  private_dir "$(project_cfg_home)"
+  private_dir "$own"
+  printf '%s\n# lfrg setup: server=%s pin=%s\n' "$token" "$server" "$pin" | write_private "$tf"
+  client_toml "$server" "$tf" "$pin" | write_private "$own/client.toml"
+  if [[ ! -e "$toml" && ! -L "$toml" ]] || [[ -f "$toml" && ! -L "$toml" && "$(head -1 "$toml" 2>/dev/null)" == "$(client_mark)"* ]]; then
+    client_toml "$server" "$tf" "$pin" | write_private "$toml"
+    CLIENT_NOTE="lfrg:     configured ($toml, pinned)"
+    [[ "$(projects)" -le 1 ]] || CLIENT_XDG="$(project_cfg_home)"
   else
-    CLIENT_NOTE="lfrg:     $toml is yours and was left alone; to use this quick start:
-            LANTERNFISH_SERVER=http://127.0.0.1:$PORT LANTERNFISH_TOKEN_FILE=$tf lfrg hello"
+    CLIENT_NOTE="lfrg:     $toml is yours and was left alone; this quick start's own
+            lfrg config is $own/client.toml (the lines above use it)"
+    CLIENT_XDG="$(project_cfg_home)"
   fi
 }
 
-# `destroy`: remove this project's token file and, if this script wrote it,
-# client.toml, then lfrg's config directory if that leaves it empty.
-# Another client.toml is never touched.
+# client.toml for this quick start: $1 server, $2 token file, $3 pin.
+client_toml() {
+  printf '%s (project %s); `quickstart.sh destroy` removes it\n' "$(client_mark)" "$PROJECT"
+  printf 'server = "%s"\n' "$1"
+  printf 'token_file = "%s"\n' "$2"
+  printf 'pin = "%s"\n' "$3"
+}
+
+# How many quick starts this state directory holds (directories with kept
+# arguments).
+projects() {
+  local n=0 a
+  for a in "${STATE%/*}"/*/args; do [[ -f "$a" ]] && n=$((n + 1)); done
+  printf '%s' "$n"
+}
+
+# `destroy`: remove this project's token file and own config home and, if
+# this script wrote it for this project, client.toml, then lfrg's config
+# directory if that leaves it empty. Another client.toml is never touched.
 remove_client_config() {
-  local dir toml
+  local dir toml own
   dir="$(cfg_dir)"
   toml="$dir/client.toml"
-  rm -f "$dir/quickstart-$PROJECT.token" "$dir/quickstart-$PROJECT.token.tmp"
+  own="$(project_cfg_home)"
+  rm -f "$dir/quickstart-$PROJECT.token" "$dir/quickstart-$PROJECT.token.tmp" \
+    "$own/lanternfish/client.toml" "$own/lanternfish/client.toml.tmp"
+  rmdir "$own/lanternfish" "$own" 2>/dev/null || true
   if [[ -f "$toml" && "$(head -1 "$toml" 2>/dev/null)" == "$(client_mark) (project $PROJECT);"* ]]; then
     rm -f "$toml"
   fi
@@ -1112,20 +1172,81 @@ remove_client_config() {
   rmdir "$dir" 2>/dev/null || true
 }
 
-# The lines a user pastes (R125): one `claude mcp add` and one curl that
-# lists the tools. $1 is the base URL, $2 the token (printed already by the
-# banner). Each is a single line at two spaces so one paste runs it.
+# Whether $1 (a file or a directory) may be trusted to hold the lfrg this
+# names: by its mode bits, not writable by others, nor by a group other
+# than root's, the user's own private group or, on macOS, admin (the
+# installer's rule for docker).
+not_writable_by_others() {
+  local m g upg=""
+  [[ "$(id -gn 2>/dev/null)" != "$(id -un 2>/dev/null)" ]] || upg="$(id -g 2>/dev/null || true)"
+  m="$(ls -lLdn "$1" 2>/dev/null | awk 'NR == 1 { print substr($1, 6, 1) substr($1, 9, 1) " " $4 }')"
+  g="${m#* }"
+  case "$m" in
+    "-- "[0-9]*) return 0 ;;
+    "w- "[0-9]*) [[ "$g" == 0 || ( "$g" == 80 && "$(uname -s)" == Darwin ) || ( -n "$upg" && "$g" == "$upg" ) ]] ;;
+    *) return 1 ;;
+  esac
+}
+
+# $1 as lfrg: an absolute path to an executable file, it and its
+# directory not writable by others.
+lfrg_ok() {
+  [[ "$1" == /* && "$1" != *[[:cntrl:]]* && -f "$1" && -x "$1" ]] || return 1
+  local d="${1%/*}"
+  not_writable_by_others "$1" && not_writable_by_others "${d:-/}"
+}
+
+# The lfrg the banner names (M2): LF_LFRG if set, else the first lfrg in an
+# absolute directory of PATH, else ~/.local/bin/lfrg; each only if
+# lfrg_ok. A relative PATH entry (./lfrg) is skipped. The path is shown as
+# found, not resolved: Claude Code's PATH may lack its directory. Empty if
+# none.
+find_lfrg() {
+  local p d old_ifs="$IFS"
+  if [[ -n "${LF_LFRG:-}" ]] && lfrg_ok "$LF_LFRG"; then printf '%s' "$LF_LFRG"; return 0; fi
+  IFS=:
+  set -f
+  for d in $PATH; do
+    [[ "$d" == /* ]] || continue
+    p="${d%/}/lfrg"
+    if lfrg_ok "$p"; then IFS="$old_ifs"; set +f; printf '%s' "$p"; return 0; fi
+  done
+  set +f
+  IFS="$old_ifs"
+  p="$HOME/.local/bin/lfrg"
+  if lfrg_ok "$p"; then printf '%s' "$p"; fi
+  return 0
+}
+
+# A word for a line the user pastes: as is when it is plain, else quoted.
+shq() {
+  if [[ "$1" =~ ^[A-Za-z0-9_./:=@%+,-]+$ ]]; then printf '%s' "$1"; else printf '%q' "$1"; fi
+}
+
+# The lines a user pastes: the `claude mcp add` line, through lfrg (which
+# pins the certificate before it sends the token), and the check. $1 the
+# lfrg path (empty: not found), $2 the project's own config home when the
+# per-project form is needed (empty: the plain form). Each paste line is a
+# single line at two spaces.
 agent_lines() {
-  local url="$1" token="$2"
-  printf '  claude mcp add --transport http lanternfish %s/mcp --header "Authorization: Bearer %s"\n' "$url" "$token"
-  printf '  curl -s %s/mcp -H "Authorization: Bearer %s" -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" -d %s\n' \
-    "$url" "$token" "'{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}'"
+  local lfrg env="" name=lanternfish
+  lfrg="$(shq "${1:-lfrg}")"
+  if [[ -n "$2" ]]; then
+    env="XDG_CONFIG_HOME=$(shq "$2")"
+    name="lanternfish-$PROJECT"
+    printf '  claude mcp add --env %s --transport stdio %s -- %s mcp\n' "$env" "$name" "$lfrg"
+    printf '            check:  %s %s whoami\n' "$env" "$lfrg"
+  else
+    printf '  claude mcp add %s -- %s mcp\n' "$name" "$lfrg"
+    printf '            check:  %s whoami\n' "$lfrg"
+  fi
+  [[ -n "$1" ]] || printf '            lfrg is not installed: the site installer puts it in ~/.local/bin;\n            then use its absolute path in the line above\n'
+  return 0
 }
 
 banner() {
-  local token="$1" last s url="http://127.0.0.1:$PORT" where="" skipnote="" missing="" agentl agent_add agent_check
-  agentl="$(agent_lines "$url" "$token")"
-  agent_add="${agentl%%$'\n'*}" agent_check="${agentl##*$'\n'}"
+  local token="$1" pin="$2" last s url="https://127.0.0.1:$PORT" where="" skipnote="" missing="" agents
+  agents="$(agent_lines "$(find_lfrg)" "$CLIENT_XDG")"
   last="$(tail -1 "$STATE/init.out" 2>/dev/null || true)"
   s="$(printf '%s\n' "$last" | sed -n 's/.*; skipped: \([0-9]*\);.*/\1/p')"
   [[ -z "$REPOS" ]] || where=" from $REPOS"
@@ -1140,14 +1261,15 @@ banner() {
 lanternfish quick start (single-user evaluation mode)
 
   open:     $url/
-  sign in:  paste this token into the sign-in form:
+  certificate: $pin
+            Your browser warns about this quick start's own certificate:
+            compare this fingerprint on the warning page. lfrg pins it.
+  sign in:  paste this token into the sign-in form (a new one at every start):
             $token
             (print it again: $ME token)
-  agents:   paste this to add lanternfish to Claude Code (Claude Code keeps
-            the token in its own user config):
-$agent_add
-            then check the server answers (it lists the tools):
-$agent_check
+  agents:   add lanternfish to Claude Code through lfrg, which checks the
+            certificate before it sends the token:
+$agents
   ${CLIENT_NOTE:-lfrg:     not configured}
 
   indexed:  ${INDEXED:-?} of ${CONFIGURED:-?} configured repositories$where; committed history only
@@ -1157,10 +1279,11 @@ $agent_check
   whose fetch fails only if it was indexed before.
 
 This is a single-user evaluation mode. It listens on this machine's
-127.0.0.1 only, uses one static token without TLS, and grants every
-configured repository to that one token. Do not publish the port to a
-network. For a team: sign-in through your identity provider (OIDC),
-permissions synced from your code host, TLS, and your own config. See
+127.0.0.1 only, uses one static token over TLS with its own certificate,
+a new one at every start, and grants every configured repository to that
+one token. Do not publish the port to a network. For a team: sign-in
+through your identity provider (OIDC), permissions synced from your code
+host, and your own config. See
 $(guide) §1.5 "From the quick start to a deployment".
 EOF
 }
@@ -1234,13 +1357,16 @@ cmd_principal() {
   dc exec -T lanternfish lanternfish-daemon principal "$sub" --config /etc/lanternfish/lanternfish.toml "$@"
 }
 
-# `fingerprint` (team): the certificate's pin, for `lfrg setup --repin`.
+# `fingerprint`: the certificate's pin (team: for `lfrg setup --repin`).
 cmd_fingerprint() {
   load_state
   preflight_docker
   setup_compose
-  [[ $TEAM == 1 ]] || die "fingerprint: this quick start was not made with up --team"
-  volume_exists conf || die "no certificate yet: run $ME up --team first"
+  if [[ $TEAM == 1 ]]; then
+    volume_exists conf || die "no certificate yet: run $ME up --team first"
+  else
+    volume_exists conf || die "no certificate yet: run $ME up first"
+  fi
   dcrun token quickstart fingerprint --conf /etc/lanternfish </dev/null
 }
 
@@ -1267,22 +1393,28 @@ cmd_up() {
   setup_compose
   preflight_port
   preflight_disk
-  generate
-  check_config
-  trap - EXIT
-  rm -f "$STATE/args.prev"
-  bring_up
   if [[ $TEAM == 1 ]]; then
+    generate
+    check_config
+    trap - EXIT
+    rm -f "$STATE/args.prev"
+    bring_up
     team_read_summary
     wait_hosts
     team_banner
     hosts_status
     return 0
   fi
-  local tok
+  generate
+  check_config
+  trap - EXIT
+  rm -f "$STATE/args.prev"
+  local tok pin
   tok="$(read_token)"
-  write_client_config "$tok"
-  banner "$tok"
+  pin="$(solo_pin)"
+  write_client_config "$tok" "$pin"
+  bring_up
+  banner "$tok" "$pin"
 }
 
 cmd_rotate_token() {
@@ -1293,13 +1425,13 @@ cmd_rotate_token() {
   setup_compose
   generate --rotate-token
   check_config
-  bring_up
-  local tok
+  local tok pin
   tok="$(read_token)"
+  pin="$(solo_pin)"
+  write_client_config "$tok" "$pin"
+  bring_up
   say "The old token no longer works; UI sessions opened with it were signed out."
-  write_client_config "$tok"
-  banner "$tok"
-  say "Claude Code keeps the old token: remove it and paste the new line above ('claude mcp remove lanternfish' first)."
+  banner "$tok" "$pin"
 }
 
 cmd_token() {

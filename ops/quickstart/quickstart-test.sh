@@ -61,7 +61,8 @@ if [[ "${1:-}" == compose ]]; then
             echo "configured: team evaluation; hosts: gitlab; trial ends 2027-01-01; certificate: new $(cat "$FAKE/pin")"
             exit 0
           fi
-          [[ " $* " != *" --rotate-token "* && ! -e "$FAKE/newtoken" ]] || { cat "$FAKE/token2" >"$FAKE/token" 2>/dev/null || true; }
+          # --rotate-token: the next token, when the case set one.
+          if [[ " $* " == *" --rotate-token "* && -e "$FAKE/token2" ]]; then mv -f "$FAKE/token2" "$FAKE/token"; fi
           if [[ -e "$FAKE/old-init" ]]; then
             echo "configured: 1 repositories (0 local, 1 by URL); skipped: 0; sign-in token: kept"
           else
@@ -79,6 +80,8 @@ if [[ "${1:-}" == compose ]]; then
         echo "Error response from daemon: failed to set up container networking: driver failed programming external connectivity: Error starting userland proxy: listen tcp6 [::1]:8765: socket: address family not supported by protocol" >&2
         exit 1
       fi
+      # What lfrg's token file held when the containers were started.
+      cat "$HOME/.config/lanternfish/quickstart-$LF_PROJECT.token" >"$FAKE/token-at-up" 2>/dev/null || true
       : >"$FAKE/container"; : >"$FAKE/running"; exit 0 ;;
     ps) [[ -e "$FAKE/container" ]] && echo c0ffee; exit 0 ;;
     stop) rm -f "$FAKE/running"; exit 0 ;;
@@ -141,6 +144,17 @@ run() {
     LF_STATE_DIR="$d/state" LF_WAIT_S=5 LF_PROJECT="${PROJ:-qs-test}" \
     ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"} \
     "$RUNBASH" "$QS" "$@" >"$d/out" 2>&1 </dev/null
+  echo $? >"$d/rc"
+}
+
+# run_in DIR CWD PATH-PREFIX ARGS...: run, from CWD, with PATH-PREFIX first on PATH.
+run_in() {
+  local d="$1" cwd="$2" pre="$3"
+  shift 3
+  (cd "$cwd" && env -i PATH="$pre:$T/bin:/usr/bin:/bin" HOME="$d/home" FAKE="$d/fake" TMPDIR="$T" \
+    LF_STATE_DIR="$d/state" LF_WAIT_S=5 LF_PROJECT="${PROJ:-qs-test}" \
+    ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"} \
+    "$RUNBASH" "$QS" "$@" >"$d/out" 2>&1 </dev/null)
   echo $? >"$d/rc"
 }
 
@@ -287,6 +301,109 @@ run "$d" start
 [[ "$(cat "$d/rc")" == 1 ]] && has "$d/out" "the image lanternfish/daemon:9.9.9"; check "gate: start refuses an image without the TLS form" $? "$(tail -3 "$d/out")"
 ! calls_has "$d" ' up -d '; check "gate: start starts nothing" $?
 ! calls_has "$d" ' init quickstart init'; check "gate: start runs no init" $?
+
+# ---------------------------------------------------------------- lfrg's files and the banner
+
+# A stub lfrg in its own directory: $1 the directory, made 0755.
+stub_lfrg() { mkdir -p "$1"; chmod 0755 "$1"; printf '#!/bin/sh\nexit 0\n' >"$1/lfrg"; chmod 0755 "$1/lfrg"; }
+URL=https://example.invalid/r.git
+
+d="$(new files)"
+run "$d" up --url "$URL" --port 47765
+[[ "$(cat "$d/rc")" == 0 ]]; check "files: up runs" $? "$(tail -3 "$d/out")"
+cfg="$d/home/.config/lanternfish"
+printf '%s\n# lfrg setup: server=https://127.0.0.1:47765 pin=%s\n' "$TOKEN" "$PIN1" >"$T/tok.want"
+cmp -s "$T/tok.want" "$cfg/quickstart-qs-test.token"; check "files: the token file holds the token and its binding to the server and pin" $?
+cmp -s "$T/tok.want" "$d/fake/token-at-up"; check "files: the token file is written before the containers start" $?
+cat >"$T/toml.want" <<EOT
+# written by lanternfish quickstart.sh (project qs-test); \`quickstart.sh destroy\` removes it
+server = "https://127.0.0.1:47765"
+token_file = "$cfg/quickstart-qs-test.token"
+pin = "$PIN1"
+EOT
+cmp -s "$T/toml.want" "$cfg/client.toml"; check "files: client.toml names https, the token file and the pin, nothing else" $? "$(cat "$cfg/client.toml" 2>/dev/null)"
+cmp -s "$T/toml.want" "$cfg/quickstart-qs-test/lanternfish/client.toml"; check "files: the project's own config home has the same client.toml" $?
+modes="$(for f in "$cfg" "$cfg/quickstart-qs-test" "$cfg/quickstart-qs-test/lanternfish" "$cfg/client.toml" "$cfg/quickstart-qs-test.token" "$cfg/quickstart-qs-test/lanternfish/client.toml"; do
+  ls -ldn "$f" 2>&1 | awk '{ printf "%s ", substr($1, 1, 10) }'; done)"
+[[ "$modes" == "drwx------ drwx------ drwx------ -rw------- -rw------- -rw------- " ]]; check "files: directories 0700, files 0600" $? "$modes"
+! grep -qE -- '--transport http|Bearer|curl ' "$d/out"; check "banner: no http transport line, no Bearer, no curl" $?
+has "$d/out" "  open:     https://127.0.0.1:47765/"; check "banner: the https address" $?
+has "$d/out" "  certificate: $PIN1"; check "banner: the certificate's pin" $?
+has "$d/out" "  claude mcp add lanternfish -- lfrg mcp"; check "banner: with no lfrg found, still the lfrg mcp line" $? "$(grep 'mcp add' "$d/out")"
+has "$d/out" "lfrg is not installed"; check "banner: with no lfrg found, how to install it" $?
+[[ "$(grep -cxF "            $TOKEN" "$d/out")" == 1 ]]; check "banner: the token alone on its line, once" $?
+has "$d/out" "lfrg:     configured ($cfg/client.toml, pinned)"; check "banner: lfrg is configured and pinned" $?
+
+# fingerprint works for a solo quick start.
+run "$d" fingerprint
+[[ "$(cat "$d/rc")" == 0 && "$(cat "$d/out")" == "$PIN1" ]]; check "fingerprint: a solo quick start's pin" $? "$(tail -3 "$d/out")"
+
+# LF_LFRG names lfrg; the banner prints the path as given.
+d="$(new lfrg-env)"
+stub_lfrg "$T/lfrg-env-bin"
+EXTRA_ENV=(LF_LFRG="$T/lfrg-env-bin/lfrg")
+run "$d" up --url "$URL" --port 47765
+EXTRA_ENV=()
+has "$d/out" "  claude mcp add lanternfish -- $T/lfrg-env-bin/lfrg mcp"; check "lfrg: LF_LFRG is the one named" $? "$(grep 'mcp add' "$d/out")"
+has "$d/out" "check:  $T/lfrg-env-bin/lfrg whoami"; check "lfrg: and in the check line" $?
+
+# A relative LF_LFRG and a relative PATH entry are skipped; ~/.local/bin/lfrg is next.
+d="$(new lfrg-rel)"
+stub_lfrg "$d/rel/bin"
+stub_lfrg "$d/home/.local/bin"
+EXTRA_ENV=(LF_LFRG=./bin/lfrg)
+run_in "$d" "$d/rel" bin up --url "$URL" --port 47765
+EXTRA_ENV=()
+has "$d/out" "  claude mcp add lanternfish -- $d/home/.local/bin/lfrg mcp"; check "lfrg: a relative LF_LFRG and PATH entry are skipped" $? "$(grep 'mcp add' "$d/out")"
+
+# The first absolute PATH entry holding lfrg wins over ~/.local/bin.
+d="$(new lfrg-path)"
+stub_lfrg "$T/lfrg-path-bin"
+stub_lfrg "$d/home/.local/bin"
+run_in "$d" "$d" "$T/lfrg-path-bin" up --url "$URL" --port 47765
+has "$d/out" "  claude mcp add lanternfish -- $T/lfrg-path-bin/lfrg mcp"; check "lfrg: found on PATH" $? "$(grep 'mcp add' "$d/out")"
+
+# An lfrg in a directory others can write is skipped.
+d="$(new lfrg-ow)"
+stub_lfrg "$T/lfrg-ow-bin"
+chmod 0757 "$T/lfrg-ow-bin"
+EXTRA_ENV=(LF_LFRG="$T/lfrg-ow-bin/lfrg")
+run_in "$d" "$d" "$T/lfrg-ow-bin" up --url "$URL" --port 47765
+EXTRA_ENV=()
+has "$d/out" "  claude mcp add lanternfish -- lfrg mcp"; check "lfrg: one in a directory others can write is skipped" $? "$(grep 'mcp add' "$d/out")"
+
+# A client.toml of the user's own stays byte-identical; the per-project form is printed.
+d="$(new mine)"
+mkdir -p "$d/home/.config/lanternfish"
+printf 'server = "https://real.example"\n' >"$d/home/.config/lanternfish/client.toml"
+cp "$d/home/.config/lanternfish/client.toml" "$T/mine.toml"
+run "$d" up --url "$URL" --port 47765
+cmp -s "$T/mine.toml" "$d/home/.config/lanternfish/client.toml"; check "mine: the user's client.toml is left byte-identical" $?
+has "$d/out" "  claude mcp add --env XDG_CONFIG_HOME=$d/home/.config/lanternfish/quickstart-qs-test --transport stdio lanternfish-qs-test -- lfrg mcp"
+check "mine: the per-project agent line" $? "$(grep 'mcp add' "$d/out")"
+has "$d/out" "check:  XDG_CONFIG_HOME=$d/home/.config/lanternfish/quickstart-qs-test lfrg whoami"; check "mine: the per-project check line" $?
+! grep -q LANTERNFISH_SERVER "$d/out"; check "mine: no LANTERNFISH_SERVER advice (it cannot pin)" $?
+
+# Two quick starts in the state directory: the per-project form; client.toml is still written.
+d="$(new two)"
+mkdir -p "$d/state/other"; printf 'team=0\n' >"$d/state/other/args"
+run "$d" up --url "$URL" --port 47765
+has "$d/out" "  claude mcp add --env XDG_CONFIG_HOME=$d/home/.config/lanternfish/quickstart-qs-test --transport stdio lanternfish-qs-test -- lfrg mcp"
+check "two: the per-project agent line" $? "$(grep 'mcp add' "$d/out")"
+sed "s#$T/files/#$d/#" "$T/toml.want" | cmp -s - "$d/home/.config/lanternfish/client.toml"
+check "two: the marked client.toml is written for the last up" $?
+
+# lfrg's config directory must be private: a link is refused, a group-writable one made 0700.
+d="$(new cfglink)"
+mkdir -p "$d/home/.config" "$T/cfglink-target"
+ln -s "$T/cfglink-target" "$d/home/.config/lanternfish"
+run "$d" up --url "$URL" --port 47765
+[[ "$(cat "$d/rc")" == 1 ]] && has "$d/out" "is not a private directory of yours"; check "cfg: a linked config directory is refused" $? "$(tail -3 "$d/out")"
+! calls_has "$d" ' up -d '; check "cfg: and nothing is started" $?
+d="$(new cfggw)"
+mkdir -p "$d/home/.config/lanternfish"; chmod 0775 "$d/home/.config/lanternfish"
+run "$d" up --url "$URL" --port 47765
+[[ "$(ls -ldn "$d/home/.config/lanternfish" | cut -c1-10)" == drwx------ ]]; check "cfg: a group-writable config directory is made 0700" $?
 
 echo "$CHECKS checks, $FAILED failed"
 [[ $FAILED == 0 ]]

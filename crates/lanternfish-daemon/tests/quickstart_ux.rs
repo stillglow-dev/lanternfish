@@ -54,77 +54,92 @@ const TOKEN: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ_-01234";
 
 // ------------------------------------------------------ 1. agent lines
 
+const PIN: &str = "sha256/00000000000000000000000000000000000000000000000000000000000000aa";
+
+/// `claude mcp add` goes through lfrg, which pins the certificate before
+/// it sends the token: the plain form, the per-project form (with the
+/// project's own config home) and, with no lfrg found, the bare name and
+/// how to install it. No token, no http transport, no curl.
 #[test]
-fn up_prints_a_pasteable_mcp_line_and_a_curl_check() {
-    let r = bash(
-        &["agent_lines"],
-        "",
-        &format!("agent_lines http://127.0.0.1:8765 {TOKEN}"),
-    );
-    assert!(r.ok, "{}", r.err);
-    let lines: Vec<&str> = r.out.lines().collect();
-    let add = lines
-        .iter()
-        .find(|l| l.starts_with("  claude mcp add "))
-        .unwrap_or_else(|| panic!("no claude mcp add line in {:?}", r.out));
+fn up_prints_the_lfrg_mcp_line() {
+    let run = |args: &str| {
+        let r = bash(
+            &["shq", "agent_lines"],
+            "PROJECT=qs-p\n",
+            &format!("agent_lines {args}"),
+        );
+        assert!(r.ok, "{}", r.err);
+        assert!(!r.out.contains("Bearer"), "{}", r.out);
+        assert!(!r.out.contains("--transport http"), "{}", r.out);
+        r.out
+    };
     assert_eq!(
-        *add,
-        format!(
-            "  claude mcp add --transport http lanternfish http://127.0.0.1:8765/mcp --header \"Authorization: Bearer {TOKEN}\""
-        )
+        run("/home/u/.local/bin/lfrg ''"),
+        "  claude mcp add lanternfish -- /home/u/.local/bin/lfrg mcp\n            check:  /home/u/.local/bin/lfrg whoami\n"
     );
-    let curl = lines
-        .iter()
-        .find(|l| l.starts_with("  curl "))
-        .unwrap_or_else(|| panic!("no curl line in {:?}", r.out));
-    assert!(curl.contains("http://127.0.0.1:8765/mcp"));
-    assert!(curl.contains(&format!("Authorization: Bearer {TOKEN}")));
-    assert!(curl.contains("tools/list"));
-    assert!(curl.contains("Accept: application/json, text/event-stream"));
-    // Each is one line, so one paste runs it.
-    assert_eq!(lines.iter().filter(|l| l.contains("curl ")).count(), 1);
+    assert_eq!(
+        run("/home/u/.local/bin/lfrg /home/u/.config/lanternfish/quickstart-qs-p"),
+        "  claude mcp add --env XDG_CONFIG_HOME=/home/u/.config/lanternfish/quickstart-qs-p --transport stdio lanternfish-qs-p -- /home/u/.local/bin/lfrg mcp\n            check:  XDG_CONFIG_HOME=/home/u/.config/lanternfish/quickstart-qs-p /home/u/.local/bin/lfrg whoami\n"
+    );
+    let none = run("'' ''");
+    assert!(
+        none.starts_with("  claude mcp add lanternfish -- lfrg mcp\n"),
+        "{none}"
+    );
+    assert!(none.contains("lfrg is not installed"), "{none}");
+    // A path with a space is quoted so one paste runs it.
+    let spaced = run("'/home/a b/lfrg' ''");
+    assert!(
+        spaced.starts_with("  claude mcp add lanternfish -- /home/a\\ b/lfrg mcp\n"),
+        "{spaced}"
+    );
 }
 
-/// The banner shows each pasteable line once, in order, each alone on its
-/// line (a first version printed both twice: `$'\n'` is not expanded inside
-/// an unquoted heredoc).
+/// The banner shows the agent line once, the https address and the pin,
+/// and the token alone on its line (a first version printed lines twice:
+/// `$'\n'` is not expanded inside an unquoted heredoc).
 #[test]
 fn the_banner_shows_each_agent_line_once() {
     let state = tempfile::tempdir().unwrap();
     std::fs::write(
         state.path().join("init.out"),
-        "configured: 1 repositories (1 local, 0 by URL); skipped: 0; sign-in token: new\n",
+        format!("configured: 1 repositories (1 local, 0 by URL); skipped: 0; sign-in token: new; certificate: new {PIN}\n"),
     )
     .unwrap();
     let prelude = format!(
-        "ME=quickstart.sh PORT=8765 REPOS=/r URLS=() STATE='{}' MISSING=0 STALE=0 INDEXED=1 CONFIGURED=1\n\
-         CLIENT_NOTE='lfrg:     configured (x): try  lfrg hello'\n\
-         guide() {{ printf 'docs/operator-guide.md'; }}\n",
+        "ME=quickstart.sh PORT=8765 PROJECT=qs-p REPOS=/r URLS=() STATE='{}' MISSING=0 STALE=0 INDEXED=1 CONFIGURED=1\n\
+         CLIENT_NOTE='lfrg:     configured (x, pinned)' CLIENT_XDG=\n\
+         guide() {{ printf 'docs/operator-guide.md'; }}\n\
+         find_lfrg() {{ printf '/opt/x/lfrg'; }}\n",
         state.path().display()
     );
     let r = bash(
-        &["agent_lines", "banner"],
+        &["shq", "agent_lines", "banner"],
         &prelude,
-        &format!("banner {TOKEN}"),
+        &format!("banner {TOKEN} {PIN}"),
     );
     assert!(r.ok, "{}", r.err);
     let count = |p: &str| r.out.lines().filter(|l| l.starts_with(p)).count();
     assert_eq!(
-        count("  claude mcp add --transport http lanternfish "),
+        count("  claude mcp add lanternfish -- /opt/x/lfrg mcp"),
         1,
         "{}",
         r.out
     );
     assert_eq!(
-        count("  curl -s http://127.0.0.1:8765/mcp "),
+        count("            check:  /opt/x/lfrg whoami"),
         1,
         "{}",
         r.out
     );
+    assert_eq!(count("  open:     https://127.0.0.1:8765/"), 1, "{}", r.out);
+    assert_eq!(count(&format!("  certificate: {PIN}")), 1, "{}", r.out);
+    for gone in ["Bearer", "curl ", "--transport http", "http://"] {
+        assert!(!r.out.contains(gone), "{gone}: {}", r.out);
+    }
     assert!(!r.out.contains("$'"), "{}", r.out);
     assert!(
-        r.out
-            .contains("  lfrg:     configured (x): try  lfrg hello"),
+        r.out.contains("  lfrg:     configured (x, pinned)"),
         "{}",
         r.out
     );
@@ -138,11 +153,22 @@ fn the_banner_shows_each_agent_line_once() {
     );
 }
 
-// ------------------------------------------------ 2. client.toml + token
+/// The functions `write_client_config` needs.
+const CLIENT_FUNCS: [&str; 8] = [
+    "cfg_dir",
+    "project_cfg_home",
+    "client_mark",
+    "private_dir",
+    "write_private",
+    "client_toml",
+    "projects",
+    "write_client_config",
+];
 
 fn cfg_prelude(home: &Path) -> String {
     format!(
-        "export HOME='{h}'; unset XDG_CONFIG_HOME; PROJECT=lfr125-t PORT=8765 CLIENT_NOTE=\n",
+        "export HOME='{h}'; unset XDG_CONFIG_HOME; PROJECT=lfr125-t PORT=8765 CLIENT_NOTE=\n\
+         STATE=\"${{STATE:-$HOME/.local/state/lanternfish-quickstart/lfr125-t}}\"\n",
         h = home.display()
     )
 }
@@ -152,40 +178,63 @@ fn up_writes_client_toml_and_a_0600_token_file() {
     use std::os::unix::fs::PermissionsExt;
     let home = tempfile::tempdir().unwrap();
     let r = bash(
-        &["cfg_dir", "client_mark", "write_client_config"],
+        &CLIENT_FUNCS,
         &cfg_prelude(home.path()),
-        &format!("write_client_config {TOKEN}"),
+        &format!("write_client_config {TOKEN} {PIN}"),
     );
     assert!(r.ok, "{}", r.err);
     let dir = home.path().join(".config/lanternfish");
     let tf = dir.join("quickstart-lfr125-t.token");
-    assert_eq!(std::fs::read_to_string(&tf).unwrap().trim(), TOKEN);
+    // The token, then the line that binds it to this server and pin.
+    assert_eq!(
+        std::fs::read_to_string(&tf).unwrap(),
+        format!("{TOKEN}\n# lfrg setup: server=https://127.0.0.1:8765 pin={PIN}\n")
+    );
+    let want = format!(
+        "# written by lanternfish quickstart.sh (project lfr125-t); `quickstart.sh destroy` removes it\n\
+         server = \"https://127.0.0.1:8765\"\n\
+         token_file = \"{}\"\n\
+         pin = \"{PIN}\"\n",
+        tf.display()
+    );
+    let own = dir.join("quickstart-lfr125-t/lanternfish/client.toml");
+    for f in [dir.join("client.toml"), own] {
+        assert_eq!(
+            std::fs::read_to_string(&f).unwrap(),
+            want,
+            "{}",
+            f.display()
+        );
+        assert_eq!(
+            std::fs::metadata(&f).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
     assert_eq!(
         std::fs::metadata(&tf).unwrap().permissions().mode() & 0o777,
         0o600
     );
-    let toml = std::fs::read_to_string(dir.join("client.toml")).unwrap();
-    assert!(
-        toml.starts_with("# written by lanternfish quickstart.sh"),
-        "{toml}"
+    for d in [
+        dir.clone(),
+        dir.join("quickstart-lfr125-t"),
+        dir.join("quickstart-lfr125-t/lanternfish"),
+    ] {
+        assert_eq!(
+            std::fs::metadata(&d).unwrap().permissions().mode() & 0o777,
+            0o700,
+            "{}",
+            d.display()
+        );
+    }
+    // A pin that is not one is refused before anything is written.
+    let other = tempfile::tempdir().unwrap();
+    let r = bash(
+        &CLIENT_FUNCS,
+        &cfg_prelude(other.path()),
+        &format!("write_client_config {TOKEN} ''"),
     );
-    assert!(
-        toml.contains("server = \"http://127.0.0.1:8765\""),
-        "{toml}"
-    );
-    assert!(
-        toml.contains(&format!("token_file = \"{}\"", tf.display())),
-        "{toml}"
-    );
-    assert!(!toml.contains(TOKEN), "the token is not in client.toml");
-    assert_eq!(
-        std::fs::metadata(dir.join("client.toml"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
+    assert!(!r.ok);
+    assert!(!other.path().join(".config").exists());
 }
 
 #[test]
@@ -199,23 +248,34 @@ fn a_client_toml_that_is_not_ours_is_never_overwritten() {
     )
     .unwrap();
     let r = bash(
-        &["cfg_dir", "client_mark", "write_client_config"],
+        &CLIENT_FUNCS,
         &cfg_prelude(home.path()),
-        &format!("write_client_config {TOKEN}\nprintf 'NOTE=%s\\n' \"$CLIENT_NOTE\""),
+        &format!(
+            "write_client_config {TOKEN} {PIN}\nprintf 'NOTE=%s\\nXDG=%s\\n' \"$CLIENT_NOTE\" \"$CLIENT_XDG\""
+        ),
     );
     assert!(r.ok, "{}", r.err);
     assert_eq!(
         std::fs::read_to_string(dir.join("client.toml")).unwrap(),
         "server = \"https://real.example\"\n"
     );
-    // The token file is still written, and the note says what to set.
+    // The token file and the project's own config home are written; the
+    // agent line uses that config home (environment variables cannot
+    // carry a pin).
     assert!(dir.join("quickstart-lfr125-t.token").exists());
-    assert!(r.out.contains("LANTERNFISH_TOKEN_FILE="), "{}", r.out);
     assert!(
-        r.out.contains("LANTERNFISH_SERVER=http://127.0.0.1:8765"),
+        dir.join("quickstart-lfr125-t/lanternfish/client.toml")
+            .exists()
+    );
+    assert!(
+        r.out.contains(&format!(
+            "XDG={}\n",
+            dir.join("quickstart-lfr125-t").display()
+        )),
         "{}",
         r.out
     );
+    assert!(!r.out.contains("LANTERNFISH_SERVER"), "{}", r.out);
 }
 
 #[test]
@@ -224,30 +284,32 @@ fn rotate_updates_the_token_file_and_destroy_removes_ours_only() {
     let dir = home.path().join(".config/lanternfish");
     let two = "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ";
     let r = bash(
-        &[
-            "cfg_dir",
-            "client_mark",
-            "write_client_config",
-            "remove_client_config",
-        ],
+        &CLIENT_FUNCS,
         &cfg_prelude(home.path()),
-        &format!("write_client_config {TOKEN}\nwrite_client_config {two}"),
+        &format!("write_client_config {TOKEN} {PIN}\nwrite_client_config {two} {PIN}"),
     );
     assert!(r.ok, "{}", r.err);
     assert_eq!(
         std::fs::read_to_string(dir.join("quickstart-lfr125-t.token"))
             .unwrap()
-            .trim(),
-        two
+            .lines()
+            .next(),
+        Some(two)
     );
     let r = bash(
-        &["cfg_dir", "client_mark", "remove_client_config"],
+        &[
+            "cfg_dir",
+            "project_cfg_home",
+            "client_mark",
+            "remove_client_config",
+        ],
         &cfg_prelude(home.path()),
         "remove_client_config",
     );
     assert!(r.ok, "{}", r.err);
     assert!(!dir.join("client.toml").exists());
     assert!(!dir.join("quickstart-lfr125-t.token").exists());
+    assert!(!dir.join("quickstart-lfr125-t").exists());
     // Nothing else was in it: the directory went too.
     assert!(!dir.exists());
     // Not ours: left alone.
@@ -259,7 +321,12 @@ fn rotate_updates_the_token_file_and_destroy_removes_ours_only() {
     .unwrap();
     std::fs::write(dir.join("quickstart-lfr125-t.token"), "x\n").unwrap();
     let r = bash(
-        &["cfg_dir", "client_mark", "remove_client_config"],
+        &[
+            "cfg_dir",
+            "project_cfg_home",
+            "client_mark",
+            "remove_client_config",
+        ],
         &cfg_prelude(home.path()),
         "remove_client_config",
     );
@@ -277,13 +344,8 @@ fn rotate_updates_the_token_file_and_destroy_removes_ours_only() {
 /// LF_STATE_DIR, stay.
 #[test]
 fn destroy_leaves_no_empty_directory_of_its_own() {
-    let funcs = [
-        "cfg_dir",
-        "client_mark",
-        "write_client_config",
-        "remove_client_config",
-        "cmd_destroy",
-    ];
+    let mut funcs = CLIENT_FUNCS.to_vec();
+    funcs.extend(["remove_client_config", "cmd_destroy"]);
     // other: a second project's state; mine: the user's client.toml; named:
     // LF_STATE_DIR set by the user.
     for case in ["alone", "other", "mine", "named"] {
@@ -321,7 +383,7 @@ fn destroy_leaves_no_empty_directory_of_its_own() {
                 cfg_prelude(h),
                 state.display()
             ),
-            &format!("write_client_config {TOKEN}\ncmd_destroy --yes"),
+            &format!("write_client_config {TOKEN} {PIN}\ncmd_destroy --yes"),
         );
         assert!(r.ok, "{case}: {}", r.err);
         assert!(!state.exists(), "{case}: the project's state is left");
