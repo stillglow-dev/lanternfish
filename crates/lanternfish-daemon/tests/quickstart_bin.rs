@@ -79,6 +79,11 @@ fn free_port() -> u16 {
 }
 
 fn stand() -> Stand {
+    stand_with(|_| {})
+}
+
+/// The stand, with `extra` run on the repository tree before the scan.
+fn stand_with(extra: impl FnOnce(&Path)) -> Stand {
     use std::os::unix::fs::DirBuilderExt;
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let tree = dir.path().join("tree");
@@ -91,6 +96,7 @@ fn stand() -> Stand {
         &s(&tree.join("wc")),
     ]);
     git(&["init", "-q", &s(&tree.join("empty"))]);
+    extra(&tree);
     let g = GitDaemon::start(&tree);
 
     let (ok, scan, err) = qs(&["scan", "--root", &s(&tree)], b"");
@@ -517,6 +523,48 @@ fn a_repository_with_no_commits_is_disclosed() {
         "local/empty is silently absent: search skipped = {}, list_refs = {st} {refs}",
         v["skipped"]
     );
+    sigterm(&mut d);
+}
+
+/// A repository whose `HEAD` names a branch it does not have, its other
+/// branches served, is not silently absent: a search names it in
+/// `skipped`, held for having no default branch (R168).
+#[test]
+fn a_head_naming_a_missing_branch_is_reported() {
+    let _serial = common::serial();
+    let s = stand_with(|tree| {
+        let (from, to) = (tree.join("alpha.git"), tree.join("headless"));
+        git(&["clone", "-q", from.to_str().unwrap(), to.to_str().unwrap()]);
+        git(&[
+            "-C",
+            to.to_str().unwrap(),
+            "symbolic-ref",
+            "HEAD",
+            "refs/heads/no-such-branch",
+        ]);
+    });
+    let token = s.token();
+    let mut d = spawn(&s.config, &[]);
+    let q = d.wait_query(Duration::from_secs(180));
+    let mut last = Value::Null;
+    let held = eventually(Duration::from_secs(120), "local/headless is named", || {
+        let (_, v) = repos_hit(&q, &token, "HttpClient");
+        let e = v["skipped"]
+            .as_array()?
+            .iter()
+            .find(|k| k["scope"]["repo"] == "local/headless")
+            .cloned();
+        last = v;
+        e
+    });
+    assert_eq!(held["reason"], "repo_held", "{held} in {last}");
+    assert!(
+        held["suggested"]["hint"]
+            .as_str()
+            .is_some_and(|t| t.contains("reports no default branch")),
+        "{held}"
+    );
+    assert_eq!(last["complete"], false, "{last}");
     sigterm(&mut d);
 }
 
