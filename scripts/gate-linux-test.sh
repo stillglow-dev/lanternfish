@@ -6,6 +6,16 @@
 # run of 2026-12-07 on d704cae48, verbatim), and whole runs against a
 # stand-in docker that writes sample outputs. It runs in a throwaway
 # repository and gate directory.
+# Started with TERM ignored (in the background of a shell that ignores
+# it, under nohup, by a CI runner), this test and every gate it starts
+# would inherit the ignore, which a shell cannot undo, and the TERM the
+# test sends (and the gate's own, to a command past its limit) would do
+# nothing: the test runs again with TERM at its default.
+if [ -z "${LF_TEST_TERM_DFL:-}" ]; then
+  LF_TEST_TERM_DFL=1 exec python3 -I -c 'import os, signal, sys
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
+os.execvp(sys.argv[1], sys.argv[1:])' bash "$0" "$@"
+fi
 set -uo pipefail
 
 # Under a git hook GIT_DIR is set, and this test would make its commits in
