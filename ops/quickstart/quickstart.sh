@@ -1013,6 +1013,8 @@ nothing_served() {
     END { print f + 0, q + 0, z + 0, p + 0 }')"
   if ((f + q + z + p == 0)) && [[ -n "$2" ]]; then f=1; fi
   local kept="The containers were stopped; the data and the token are kept"
+  # Solo: the sign-in token is new at every start.
+  [[ "${TEAM:-0}" == 1 ]] || kept="The containers were stopped; the data is kept"
   if ((q == 0 && z == 0 && p == 0)); then
     die "no configured repository could be fetched (above), so nothing is searchable. $kept. Check the --url or --repos values and that the repositories are reachable, then run up again"
   elif ((f == 0 && z == 0 && p == 0)); then

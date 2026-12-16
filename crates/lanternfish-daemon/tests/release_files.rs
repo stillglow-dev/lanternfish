@@ -1344,6 +1344,43 @@ fn quickstart_wait_names_repositories_served_only_from_the_previous_index() {
     assert!(w.stdout.contains("STALE=2"), "{}", w.stdout);
 }
 
+/// The refusal of an `up` that serves nothing says what is kept: in solo
+/// mode the data only (the sign-in token is new at every start); in team
+/// mode, as before, the data and the token.
+#[test]
+fn quickstart_refusal_says_what_is_kept() {
+    let script = read("ops/quickstart/quickstart.sh");
+    let f = script_function(&script, "nothing_served");
+    for (team, want, not) in [
+        (
+            "0",
+            "The containers were stopped; the data is kept.",
+            "token are kept",
+        ),
+        (
+            "1",
+            "The containers were stopped; the data and the token are kept.",
+            "the data is kept",
+        ),
+    ] {
+        let out = Command::new("bash")
+            .arg("-c")
+            .arg(format!(
+                "set -euo pipefail\ndie() {{ printf '%s\\n' \"$*\" >&2; exit 1; }}\nTEAM={team}\n{f}\nnothing_served '' 'local/typo'"
+            ))
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "TEAM={team}: {err}");
+        assert!(
+            err.contains("no configured repository could be fetched"),
+            "TEAM={team}: {err}"
+        );
+        assert!(err.contains(want), "TEAM={team}: {err}");
+        assert!(!err.contains(not), "TEAM={team}: {err}");
+    }
+}
+
 /// Install review (MEDIUM, round 3): a repository inside its backoff is
 /// not retried at a start (beyond `STARTUP_RETRY_CAP`), so this start has
 /// no `reconcile_failed` for it. `up` gives the stored failure, says it is
