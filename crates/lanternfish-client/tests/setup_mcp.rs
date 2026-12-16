@@ -858,7 +858,14 @@ fn pinned_transport_accepts_only_the_pinned_cert() {
     )
     .unwrap_err()
     .to_string();
-    assert!(e.contains("not the one pinned"), "{e}");
+    assert!(
+        e.contains(&format!(
+            "its certificate {} is not the pinned {}",
+            pin_of(&b),
+            pin_of(&a)
+        )),
+        "{e}"
+    );
     assert!(sb.seen.lock().unwrap().is_empty());
 }
 
@@ -1653,4 +1660,222 @@ fn repin_refuses_an_unbound_token_file() {
     assert!(r.err().contains("lfrg setup did not write"), "{}", r.err());
     assert_eq!(std::fs::read_to_string(&tok).unwrap(), own, "not rewritten");
     assert_no_token(&r, &[TOK]);
+}
+
+// ------------------------------------------------ quick start on loopback
+
+/// The sentence every pinned refusal of a token source ends with.
+const QS_FILES: &str =
+    "(for a lanternfish quick start: `lanternfish-quickstart start` rewrites lfrg's files)";
+
+/// `lfrg setup` against a fresh TLS server with `c`: the server, the home.
+fn set_up(c: &Cert, handler: Arc<Handler>) -> (TlsServer, tempfile::TempDir, Mem) {
+    let srv = tls_server(
+        server_config(vec![c.der.clone()], c.key.clone_key()),
+        handler,
+    );
+    let (dir, mut sys) = home();
+    let r = lfrg_with(&mut sys, &["setup", &bundle(srv.port, &pin_of(c), TOK)]);
+    assert_eq!(r.code, 0, "{}", r.err());
+    (srv, dir, sys)
+}
+
+#[test]
+fn pinned_loopback_names_the_quickstart() {
+    let c1 = self_signed(&["127.0.0.1", "localhost"], false);
+    let c2 = self_signed(&["127.0.0.1", "localhost"], false);
+    let (srv, _dir, mut sys) = set_up(&c1, stub(200));
+    // Another server with another certificate now answers on the port.
+    *srv.config.lock().unwrap() = server_config(vec![c2.der.clone()], c2.key.clone_key());
+    srv.seen.lock().unwrap().clear();
+    let want = format!(
+        "https://127.0.0.1:{}: the server there is not the one lfrg was set up for (its \
+         certificate {} is not the pinned {}); nothing was sent. If this is a lanternfish quick \
+         start: start it (lanternfish-quickstart start); if it is running, another program holds \
+         this port. If the server's certificate was renewed: run `lfrg setup --repin <new pin>`, \
+         or, for a quick start, `lanternfish-quickstart start` rewrites lfrg's files; then \
+         restart your agent, which keeps the certificate it started with.",
+        srv.port,
+        pin_of(&c2),
+        pin_of(&c1)
+    );
+    for args in [&["whoami"][..], &["hello"][..]] {
+        let r = lfrg_with(&mut sys, args);
+        assert_ne!(r.code, 0, "{args:?}");
+        assert!(r.err().contains(&want), "{args:?}: {}", r.err());
+        assert_no_token(&r, &[TOK]);
+    }
+    let r = mcp(
+        &mut sys,
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\"}\n",
+    );
+    let l = lines(&r);
+    assert_eq!(l[0]["id"], 7);
+    assert_eq!(l[0]["error"]["code"], code::UNREACHABLE);
+    let m = l[0]["error"]["message"].as_str().unwrap();
+    assert!(m.contains(&want), "{m}");
+    assert_no_token(&r, &[TOK]);
+    assert!(
+        srv.seen.lock().unwrap().is_empty(),
+        "the server with the other certificate read a request"
+    );
+}
+
+#[test]
+fn pinned_refusals_name_the_quickstart_case() {
+    let c = self_signed(&["127.0.0.1", "localhost"], false);
+    let (srv, dir, mut sys) = set_up(&c, stub(200));
+    srv.seen.lock().unwrap().clear();
+    let refused = |sys: &mut Mem, what: &str| {
+        let r = lfrg_with(sys, &["whoami"]);
+        assert_ne!(r.code, 0, "{what}");
+        assert!(r.err().contains(QS_FILES), "{what}: {}", r.err());
+        assert_no_token(&r, &[TOK, TOK2]);
+    };
+
+    // LANTERNFISH_TOKEN with a pinned config.
+    sys.env.insert("LANTERNFISH_TOKEN".into(), TOK2.into());
+    refused(&mut sys, "LANTERNFISH_TOKEN");
+    sys.env.remove("LANTERNFISH_TOKEN");
+
+    // LANTERNFISH_TOKEN_FILE naming a file lfrg setup did not write.
+    let f = dir.path().join("own.token");
+    std::fs::write(&f, format!("{TOK2}\n")).unwrap();
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+    sys.env
+        .insert("LANTERNFISH_TOKEN_FILE".into(), f.display().to_string());
+    refused(&mut sys, "LANTERNFISH_TOKEN_FILE, unbound");
+
+    // A bound file set up for another server.
+    std::fs::write(
+        &f,
+        format!(
+            "{TOK2}\n# lfrg setup: server=https://127.0.0.1:1 pin={}\n",
+            pin_of(&c)
+        ),
+    )
+    .unwrap();
+    let r = lfrg_with(&mut sys, &["whoami"]);
+    assert_ne!(r.code, 0);
+    assert!(
+        r.err().contains(&format!(
+            "run `lfrg setup` again with the line for this server {QS_FILES}"
+        )),
+        "{}",
+        r.err()
+    );
+    assert_no_token(&r, &[TOK, TOK2]);
+    assert!(
+        srv.seen.lock().unwrap().is_empty(),
+        "a refused token source sent a request"
+    );
+}
+
+/// Guard: a pinned config never speaks plaintext to its origin, so a plain
+/// TCP listener there gets a TLS ClientHello and no header at all.
+#[test]
+fn pinned_config_sends_no_header_to_plaintext() {
+    let c = self_signed(&["127.0.0.1", "localhost"], false);
+    let (srv, dir, mut sys) = set_up(&c, stub(200));
+    let plain = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = plain.local_addr().unwrap().port();
+    // The same files, for the plain listener's port.
+    let d = cfg_dir(dir.path());
+    for f in ["client.toml", "token"] {
+        let p = d.join(f);
+        let t = std::fs::read_to_string(&p).unwrap();
+        let from = format!("127.0.0.1:{}", srv.port);
+        assert!(t.contains(&from), "{f}: {t}");
+        std::fs::write(&p, t.replace(&from, &format!("127.0.0.1:{port}"))).unwrap();
+    }
+    let got = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let got2 = got.clone();
+    std::thread::spawn(move || {
+        for tcp in plain.incoming() {
+            let Ok(mut tcp) = tcp else { continue };
+            tcp.set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            let mut buf = vec![0u8; 16384];
+            let n = tcp.read(&mut buf).unwrap_or(0);
+            buf.truncate(n);
+            got2.lock().unwrap().push(buf);
+            // Dropped: the client's handshake fails.
+        }
+    });
+    let r = lfrg_with(&mut sys, &["whoami"]);
+    assert_ne!(r.code, 0);
+    let r2 = mcp(
+        &mut sys,
+        "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/list\"}\n",
+    );
+    assert_eq!(lines(&r2)[0]["id"], 8);
+    let got = got.lock().unwrap().clone();
+    assert!(!got.is_empty(), "lfrg did not connect");
+    for b in &got {
+        assert_eq!(b.first(), Some(&0x16), "not a TLS handshake: {b:02x?}");
+        let lower = String::from_utf8_lossy(b).to_ascii_lowercase();
+        assert!(!lower.contains("authorization") && !lower.contains("bearer"));
+        assert!(!String::from_utf8_lossy(b).contains(TOK));
+    }
+}
+
+/// Guard: with a pinned config, the bridge picks up a token file that was
+/// replaced (bound to the same server and pin) while it ran, at its first
+/// 401, and retries once.
+#[test]
+fn mcp_bridge_follows_a_rotated_token_when_pinned() {
+    let c = self_signed(&["127.0.0.1", "localhost"], false);
+    let rotate: Arc<Mutex<Option<(std::path::PathBuf, String)>>> = Arc::new(Mutex::new(None));
+    let rot = rotate.clone();
+    let handler: Arc<Handler> = Arc::new(move |r: &Req| {
+        if r.line.starts_with("GET /v1/whoami ") {
+            return (
+                200,
+                json!({"principal": "evaluator", "kind": "config", "expires_at": null}).to_string(),
+            );
+        }
+        if r.header("authorization") != Some(&format!("Bearer {TOK2}")) {
+            if let Some((p, t)) = rot.lock().unwrap().take() {
+                std::fs::write(p, t).unwrap();
+            }
+            return (401, r#"{"error":{"code":"unauthorized"}}"#.into());
+        }
+        let v: Value = serde_json::from_slice(&r.body).unwrap_or(Value::Null);
+        (
+            200,
+            json!({"jsonrpc": "2.0", "id": v["id"], "result": {"tools": []}}).to_string(),
+        )
+    });
+    let (srv, dir, mut sys) = set_up(&c, handler);
+    srv.seen.lock().unwrap().clear();
+    // The quick start restarts with a new token and rewrites the file
+    // between the bridge's start and its first call.
+    let tf = cfg_dir(dir.path()).join("token");
+    *rotate.lock().unwrap() = Some((
+        tf.clone(),
+        format!(
+            "{TOK2}\n# lfrg setup: server=https://127.0.0.1:{} pin={}\n",
+            srv.port,
+            pin_of(&c)
+        ),
+    ));
+    let r = mcp(
+        &mut sys,
+        "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/list\"}\n",
+    );
+    let l = lines(&r);
+    assert_eq!(l.len(), 1);
+    assert_eq!(l[0]["id"], 9);
+    assert!(l[0].get("result").is_some(), "{}", r.out());
+    let seen = srv.seen.lock().unwrap().clone();
+    let auth: Vec<_> = seen
+        .iter()
+        .map(|q| q.header("authorization").unwrap_or("").to_string())
+        .collect();
+    assert_eq!(
+        auth,
+        [format!("Bearer {TOK}"), format!("Bearer {TOK2}")],
+        "one retry with the new token"
+    );
+    assert_no_token(&r, &[TOK, TOK2]);
 }

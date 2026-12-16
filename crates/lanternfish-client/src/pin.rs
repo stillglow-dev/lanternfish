@@ -98,6 +98,12 @@ pub fn sha256(der: &[u8]) -> [u8; 32] {
     Sha256::digest(der).into()
 }
 
+/// `localhost` or a loopback address (`127.0.0.0/8`, `::1`), unbracketed.
+fn is_loopback_host(bare_host: &str) -> bool {
+    bare_host.eq_ignore_ascii_case("localhost")
+        || bare_host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 fn bare(host: &str) -> &str {
     host.strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
@@ -324,6 +330,17 @@ impl ServerCertVerifier for PinVerifier {
         }
         let got = sha256(end_entity.as_ref());
         if !ct_eq(&got, &self.pin.sha256) {
+            if is_loopback_host(self.pin.bare_host()) {
+                // A loopback origin is most often a lanternfish quick start
+                // (or a member's SSH tunnel): name its cases too.
+                return self.refuse(format!(
+                    "https://{}:{}: the server there is not the one lfrg was set up for (its certificate {} is not the pinned {}); nothing was sent. If this is a lanternfish quick start: start it (lanternfish-quickstart start); if it is running, another program holds this port. If the server's certificate was renewed: run `lfrg setup --repin <new pin>`, or, for a quick start, `lanternfish-quickstart start` rewrites lfrg's files; then restart your agent, which keeps the certificate it started with.",
+                    self.pin.host,
+                    self.pin.port,
+                    fingerprint(&got),
+                    self.pin.fingerprint()
+                ));
+            }
             return self.refuse(format!(
                 "the server's certificate ({}) is not the one pinned by lfrg setup ({}); if your operator renewed it, run `lfrg setup --repin <new pin>`, then restart your agent (a running lfrg mcp keeps the pin it started with)",
                 fingerprint(&got),
@@ -644,5 +661,56 @@ mod tests {
             None
         );
         assert_eq!(colon_hex(&[0xab, 0x01]), "AB:01");
+    }
+
+    /// The refusal of another certificate at a pinned origin: on a loopback
+    /// origin it names the quick start's cases; elsewhere it is unchanged.
+    #[test]
+    fn a_pinned_loopback_origin_names_the_quickstart() {
+        let refusal = |server: &str| -> String {
+            let pin = Pin::for_server(server, &fingerprint(&[0xab; 32]), false).unwrap();
+            let v = PinVerifier {
+                chain: None,
+                provider: provider(),
+                why: Arc::new(Mutex::new(None)),
+                pin: pin.clone(),
+            };
+            let name = server_name(pin.bare_host()).unwrap();
+            let leaf = CertificateDer::from(vec![1u8, 2, 3]);
+            assert!(
+                v.verify_server_cert(&leaf, &[], &name, &[], UnixTime::now())
+                    .is_err()
+            );
+            v.why.lock().unwrap().clone().unwrap()
+        };
+        let got = fingerprint(&sha256(&[1, 2, 3]));
+        let pinned = fingerprint(&[0xab; 32]);
+        assert_eq!(
+            refusal("https://search.example.test:8443"),
+            format!(
+                "the server's certificate ({got}) is not the one pinned by lfrg setup ({pinned}); if \
+                 your operator renewed it, run `lfrg setup --repin <new pin>`, then restart your \
+                 agent (a running lfrg mcp keeps the pin it started with)"
+            )
+        );
+        for (server, origin) in [
+            ("https://127.0.0.1:8765", "https://127.0.0.1:8765"),
+            ("https://localhost:9", "https://localhost:9"),
+            ("https://[::1]:8765", "https://[::1]:8765"),
+        ] {
+            assert_eq!(
+                refusal(server),
+                format!(
+                    "{origin}: the server there is not the one lfrg was set up for (its \
+                     certificate {got} is not the pinned {pinned}); nothing was sent. If this is \
+                     a lanternfish quick start: start it (lanternfish-quickstart start); if it is \
+                     running, another program holds this port. If the server's certificate was \
+                     renewed: run `lfrg setup --repin <new pin>`, or, for a quick start, \
+                     `lanternfish-quickstart start` rewrites lfrg's files; then restart your \
+                     agent, which keeps the certificate it started with."
+                ),
+                "{server}"
+            );
+        }
     }
 }

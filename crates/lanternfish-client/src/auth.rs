@@ -232,7 +232,7 @@ fn check_binding(p: &Path, b: Option<Binding>, server: &str, cfg: &Config) -> Re
     let want_pin = cfg.pin.as_deref().map(str::to_ascii_lowercase);
     if b.server.trim_end_matches('/') != server.trim_end_matches('/') || b.pin != want_pin {
         return Err(format!(
-            "{}: this token was set up for {} (with its own certificate pin), not for {server} as client.toml names it; run `lfrg setup` again with the line for this server",
+            "{}: this token was set up for {} (with its own certificate pin), not for {server} as client.toml names it; run `lfrg setup` again with the line for this server {QUICKSTART_FILES}",
             p.display(),
             b.server
         ));
@@ -244,9 +244,13 @@ fn check_binding(p: &Path, b: Option<Binding>, server: &str, cfg: &Config) -> Re
 /// design decision: fail closed).
 fn pinned_refusal(what: &str) -> String {
     format!(
-        "client.toml pins this server's certificate (lfrg setup), so lfrg sends it only the token lfrg setup saved for it; {what}: unset it, or run `lfrg setup` again with your operator's line"
+        "client.toml pins this server's certificate (lfrg setup), so lfrg sends it only the token lfrg setup saved for it; {what}: unset it, or run `lfrg setup` again with your operator's line {QUICKSTART_FILES}"
     )
 }
+
+/// How a lanternfish quick start's user gets lfrg's files back.
+const QUICKSTART_FILES: &str =
+    "(for a lanternfish quick start: `lanternfish-quickstart start` rewrites lfrg's files)";
 
 /// The token in file `p` (named by `source`). A bound file must be bound
 /// to `server` and the config's pin; with a pinned config an unbound file
