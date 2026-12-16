@@ -748,7 +748,7 @@ nobuilt() {
 TRYTAG='lanternfish/daemon:[0-9.]*-try\.[0-9a-f]\{16\}' # the build's temporary name
 # no image rm but of the build's temporary name alone (without --no-prune:
 # docker then removes only the name, the image having another)
-rm_only_tmp() { ! grep '^image rm' "$TMP/docker.log" | grep -vqx "image rm $TRYTAG"; }
+rm_only_tmp() { ! grep "^image rm" "$TMP/docker.log" | grep -vqx "image rm --no-prune $TRYTAG"; }
 hx() { printf '%s' "$1" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64; } # the fake's ids
 LABELS=org.opencontainers.image.created,org.opencontainers.image.description,org.opencontainers.image.licenses,org.opencontainers.image.revision,org.opencontainers.image.title,org.opencontainers.image.version
 CTX_WANT="ctx -rw-r--r-- Dockerfile
@@ -952,7 +952,7 @@ suite() {
   truth "[$SH] --try: the engine was asked its version, compose, architecture and builder" \
     "$(grep -q '^version --format' "$TMP/docker.log" && grep -q '^compose version' "$TMP/docker.log" && grep -q '^info --format {{.Architecture}}' "$TMP/docker.log" && grep -qx 'buildx inspect default' "$TMP/docker.log"; echo $?)"
   truth "[$SH] --try: docker builds, inspects and tags; besides, it only pulls the base, runs the one check of DIR, and removes the build's temporary name" \
-    "$(! grep -vE '^(version|info|context (inspect|show)|compose version|image (inspect|ls)|buildx (version|inspect|build)|tag)( |$)' "$TMP/docker.log" | grep -vx "image rm $TRYTAG" | grep -vx "pull --platform linux/arm64 $BASEREF" | grep -v '^run --rm --pull never --network none --platform linux/arm64 --name lf-try-check-' | grep -q . && grep -qx "image rm $TRYTAG" "$TMP/docker.log" && [ "$(grep -c '^run ' "$TMP/docker.log")" = 1 ] && ! grep -q '^load' "$TMP/docker.log"; echo $?)"
+    "$(! grep -vE '^(version|info|context (inspect|show)|compose version|image (inspect|ls)|buildx (version|inspect|build)|tag)( |$)' "$TMP/docker.log" | grep -vx "image rm --no-prune $TRYTAG" | grep -vx "pull --platform linux/arm64 $BASEREF" | grep -v '^run --rm --pull never --network none --platform linux/arm64 --name lf-try-check-' | grep -q . && grep -qx "image rm --no-prune $TRYTAG" "$TMP/docker.log" && [ "$(grep -c '^run ' "$TMP/docker.log")" = 1 ] && ! grep -q '^load' "$TMP/docker.log"; echo $?)"
   g="$(gets good)"; : >"$TMP/docker.log"
   inst good --try "$REPOS"
   check "[$SH] --try re-run: safe" 0 "$rc" "$out" "already installed"
@@ -1134,6 +1134,20 @@ suite() {
   XENV=(FD_LOADED="$BASEREF")
   newhome; : >"$TMP/docker.log"; inst good --try "$TMP/a,b \"c\""
   check "[$SH] a DIR with a comma and a double quote is mounted as it is" 0 "$rc" "$out" "ok: the Docker engine sees $TMP/a,b \"c\" as this machine does"
+  XENV=(FD_LOADED="lanternfish/daemon:$V" FD_BUILD_FAIL=hub)
+  newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+  check "[$SH] the image already there, Docker Hub out of reach: the folder checked with that image, the trial runs" 0 "$rc" "$out" "ok: the Docker engine sees $REPOS as this machine does"
+  truth "[$SH] ... nothing pulled, the check runs the image by its id, no base image named" \
+    "$(! grep -q '^pull ' "$TMP/docker.log" && grep -q "^run --rm --pull never --network none .* --entrypoint /bin/ls --mount type=bind,\"src=$REPOS\",dst=/lf-repos,readonly sha256:$(hx "lanternfish/daemon:$V") -A1 /lf-repos\$" "$TMP/docker.log" && ! grep -q 'Debian base image' <<<"$out"; echo $?)"
+  XENV=(FD_LOADED="lanternfish/daemon:$V" FD_SHARE=denied)
+  newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+  check "[$SH] the image already there, DIR not shared: refused, no base image named" 1 "$rc" "$out" \
+    "the Docker engine cannot see $REPOS.*File sharing.*Nothing was installed and nothing was started\$"
+  truth "[$SH] ... nothing pulled, nothing installed" "$(! grep -q '^pull ' "$TMP/docker.log" && nothing; echo $?)"
+  XENV=(FD_LOADED="lanternfish/daemon:$V" FD_SHARE=fail)
+  newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+  check "[$SH] the image already there cannot list DIR: refused, docker's answer named" 1 "$rc" "$out" \
+    "could not check that the Docker engine sees $REPOS: a container that lists it failed (docker run said: .*something else *). Nothing was installed and nothing was started\$"
   XENV=(FD_BUILD_FAIL=ratelimit)
   newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
   check "[$SH] the pull of the base hits Docker Hub's rate limit: said, nothing built" 1 "$rc" "$out" "could not pull the Debian base image $BASEREF: Docker Hub's pull rate limit"

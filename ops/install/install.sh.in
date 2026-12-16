@@ -699,7 +699,7 @@ lf_drop_btag() {
     :
   elif [ "$lf_bt_n" -lt 2 ]; then
     lf_gone="${lf_gone:-} The build's temporary name $lf_bt is left on the image $lf_bt_id, its only name now; docker image rm $lf_bt removes the name and the image."
-  elif ! lf_re=$(lf_dk image rm "$lf_bt" 2>&1 >/dev/null </dev/null); then
+  elif ! lf_re=$(lf_dk image rm --no-prune "$lf_bt" 2>&1 >/dev/null </dev/null); then
     lf_gone="${lf_gone:-} The build's temporary name $lf_bt could not be removed (docker image rm said: $(printf '%s' "$lf_re" | tr '\n' ' ' | lf_clean_lines)); docker image rm $lf_bt removes the name."
   fi
 }
@@ -894,6 +894,7 @@ lf_try_preflight() {
   lf_need_build=1
   if lf_image_id "$lf_image_name" "Nothing was downloaded"; then
     lf_need_build=0
+    lf_have_id=$lf_fid
     lf_have_facts=0
     ! lf_image_facts "$lf_fid" || lf_have_facts=1
   fi
@@ -1552,6 +1553,7 @@ LF_EOF
 # held it before this run.
 lf_base_stays() {
   lf_bstays=''
+  [ "$lf_need_build" = 1 ] || return 0
   case "${lf_base_before:-unknown}:$(lf_base_state)" in
     absent:there) lf_bstays="This run pulled the Debian base image $LF_BASE_IMAGE; it stays in Docker, for a re-run (to remove it: docker image rm $LF_BASE_IMAGE)." ;;
     there:* | *:absent) ;;
@@ -1586,14 +1588,21 @@ lf_why_failed() {
 # Desktop, Colima, others) sees only the folders shared with it: Docker
 # Desktop refuses a bind mount of any other ("mounts denied"); Colima
 # starts it without an error, from the virtual machine's own disk, empty
-# or another folder. So a one-shot container of the Debian base image
-# (pulled first when the engine does not hold it; the build needs it
-# anyway), with no network, as you, lists DIR read-only, and the list must
-# be the one this machine gives. Its name is random (lf_probe), and the
+# or another folder. So a one-shot container, with no network, as you,
+# lists DIR read-only, and the list must be the one this machine gives. Its
+# image: with a build, the Debian base image (pulled first when the engine
+# does not hold it; the build needs it anyway); with no build, the image
+# already named lanternfish/daemon:<version>, by its id (the one the quick
+# start runs), and nothing is pulled. Its name is random (lf_probe), and the
 # cleanup removes it by that name should a signal stop the run first.
 lf_check_shared() {
-  lf_base_before=$(lf_base_state)
-  if [ "$lf_base_before" != there ]; then
+  lf_ck_img=$LF_BASE_IMAGE
+  if [ "$lf_need_build" = 0 ]; then
+    lf_ck_img=$lf_have_id
+  else
+    lf_base_before=$(lf_base_state)
+  fi
+  if [ "$lf_need_build" = 1 ] && [ "$lf_base_before" != there ]; then
     lf_say "pulling       the Debian base image $LF_BASE_IMAGE for linux/$lf_engine_arch (the build starts from it), to check that the Docker engine sees $lf_repos"
     if ! lf_dk pull --platform "linux/$lf_engine_arch" "$LF_BASE_IMAGE" </dev/null >"$lf_tmp/pull.log" 2>&1; then
       tr '\r' '\n' <"$lf_tmp/pull.log" | tr -c '\n -~' '?' | sed '/^$/d' | cut -c1-300 >"$lf_tmp/pull.out"
@@ -1610,16 +1619,16 @@ lf_check_shared() {
   lf_probe=lf-try-check-$lf_r
   lf_dk run --rm --pull never --network none --platform "linux/$lf_engine_arch" --name "$lf_probe" \
     --user "$(id -u):$(id -g)" --read-only --entrypoint /bin/ls \
-    --mount "type=bind,\"src=$lf_src\",dst=/lf-repos,readonly" "$LF_BASE_IMAGE" -A1 /lf-repos \
+    --mount "type=bind,\"src=$lf_src\",dst=/lf-repos,readonly" "$lf_ck_img" -A1 /lf-repos \
     </dev/null >"$lf_tmp/seen.engine" 2>"$lf_tmp/seen.err"
   lf_src=$?
   lf_probe=''
   lf_base_stays
-  lf_share="The Docker engine runs in a virtual machine, which sees only the folders shared with it: with Docker Desktop, add $lf_repos (or a folder above it) in Settings > Resources > File sharing; with Colima, only your home folder is shared unless you mount more (colima start --mount, or mounts in its colima.yaml); or put your repositories under a folder that is shared. Nothing was installed and nothing was started${lf_bstays:+. $lf_bstays}"
+  lf_shtext="The Docker engine runs in a virtual machine, which sees only the folders shared with it: with Docker Desktop, add $lf_repos (or a folder above it) in Settings > Resources > File sharing; with Colima, only your home folder is shared unless you mount more (colima start --mount, or mounts in its colima.yaml); or put your repositories under a folder that is shared. Nothing was installed and nothing was started${lf_bstays:+. $lf_bstays}"
   if [ "$lf_src" != 0 ]; then
     lf_e=$(tr '\n' ' ' <"$lf_tmp/seen.err" | lf_clean_lines)
     if grep -qiE 'mounts denied|not shared from the host|is not known to Docker|bind source path does not exist' "$lf_tmp/seen.err"; then
-      lf_die "the Docker engine cannot see $lf_repos (docker run said: $lf_e). $lf_share"
+      lf_die "the Docker engine cannot see $lf_repos (docker run said: $lf_e). $lf_shtext"
     fi
     lf_die "could not check that the Docker engine sees $lf_repos: a container that lists it failed (docker run said: $lf_e). Nothing was installed and nothing was started${lf_bstays:+. $lf_bstays}"
   fi
@@ -1628,7 +1637,7 @@ lf_check_shared() {
   if ! cmp -s "$lf_tmp/seen.here" "$lf_tmp/seen.engine"; then
     lf_n_here=$(wc -l <"$lf_tmp/seen.here" | tr -d ' ')
     lf_n_eng=$(wc -l <"$lf_tmp/seen.engine" | tr -d ' ')
-    lf_die "the Docker engine does not see $lf_repos as this machine does: it lists $lf_n_eng entries there, this machine $lf_n_here. $lf_share"
+    lf_die "the Docker engine does not see $lf_repos as this machine does: it lists $lf_n_eng entries there, this machine $lf_n_here. $lf_shtext"
   fi
   lf_say "ok: the Docker engine sees $lf_repos as this machine does"
 }
@@ -1888,7 +1897,7 @@ ${lf_v##*/}" ;;
     lf_say "note: the Docker image lanternfish/daemon:$lf_v stays in Docker (this script runs no docker command to uninstall); remove it with: docker image rm lanternfish/daemon:$lf_v"
   done
   [ -z "$lf_versions" ] ||
-    lf_say "note: Docker may also keep the Debian base image the build pulled ($LF_BASE_IMAGE) and the build cache; docker image ls and docker builder du show them; docker image rm $LF_BASE_IMAGE removes the base image; to remove the build cache: docker builder prune, which empties the build cache of every project on this Docker engine, not only lanternfish's"
+    lf_say "note: Docker may also keep the Debian base image the trial pulled ($LF_BASE_IMAGE) and the build cache; docker image ls and docker builder du show them; docker image rm $LF_BASE_IMAGE removes the base image; to remove the build cache: docker builder prune, which empties the build cache of every project on this Docker engine, not only lanternfish's"
   [ -z "$lf_versions" ] ||
     lf_say "note: a buildx build that pulled may also have made BuildKit's registry token seed, .token_seed and .token_seed.lock in docker's configuration directory ($(printf '%s' "${DOCKER_CONFIG:-$HOME/.docker}" | tr -d '[:cntrl:]')); they are docker's own, other builds use them too, and they stay (docker makes them again if they are removed)"
   lf_say "uninstall done (no shell start-up file was ever edited)"
