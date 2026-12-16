@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # The release MANIFEST (design notes, not published), R127:
 #
-#   scripts/release-manifest.sh assemble [--complete] --out DIR SRC...
-#   scripts/release-manifest.sh verify [--complete] DIR
+#   scripts/release-manifest.sh assemble [--complete|--partial] --out DIR SRC...
+#   scripts/release-manifest.sh verify [--complete|--partial] DIR
 #
 # assemble  copies the archives of each SRC (a scripts/release.sh output,
 #           or an assembled directory such as the amd64 workflow's
@@ -32,25 +32,37 @@
 #           Without it a one-build fragment, or an offline hand-over
 #           with its image archives, verifies.
 #
+# --partial  the Linux builds without the macOS client (both Linux targets'
+#           server and client archives and the quick-start archive, no
+#           macOS file, no image archive): for the Linux install tests when
+#           the macOS build is not there. It prints `PARTIAL: no macOS
+#           client, not a release`; --complete and release-finish.sh refuse
+#           it, and it is kept in a directory named release-partial, never
+#           release/. Its MANIFEST lists PARTIAL-NOT-A-RELEASE.txt, so the
+#           signed bytes themselves say so: plain verify, verify
+#           --complete, release-sign.sh, release-finish.sh and another
+#           assemble refuse a directory that lists it, whatever it is
+#           called. Exclusive with --complete.
+#
 # Signing is scripts/release-sign.sh, with the release maintainer's key. Logic:
 # ops/release/manifest.py.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 M="$ROOT/ops/release/manifest.py"
-usage() { sed -n '2,36p' "$0" >&2; exit 2; }
+usage() { sed -n '2,48p' "$0" >&2; exit 2; }
 [[ $# -ge 1 ]] || usage
 case "$1" in
   verify)
     shift
-    c=(); [[ "${1:-}" != --complete ]] || { c=(--complete); shift; }
+    c=(); while [[ "${1:-}" == --complete || "${1:-}" == --partial ]]; do c+=("$1"); shift; done
     [[ $# -eq 1 ]] || usage
     exec python3 -I "$M" verify ${c[@]+"${c[@]}"} "$1" ;;
   assemble)
     shift
-    c=(); [[ "${1:-}" != --complete ]] || { c=(--complete); shift; }
+    c=(); while [[ "${1:-}" == --complete || "${1:-}" == --partial ]]; do c+=("$1"); shift; done
     [[ "${1:-}" == --out && $# -ge 3 ]] || { echo "release-manifest.sh: assemble needs --out DIR and at least one SRC" >&2; exit 2; }
     out="$2"; shift 2
     exec python3 -I "$M" assemble ${c[@]+"${c[@]}"} "$out" "$@" ;;
-  -h|--help) sed -n '2,36p' "$0"; exit 0 ;;
+  -h|--help) sed -n '2,48p' "$0"; exit 0 ;;
   *) usage ;;
 esac
