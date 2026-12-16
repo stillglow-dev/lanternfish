@@ -100,6 +100,10 @@ fn pins_agree() {
         df.contains(&format!("ARG RUNTIME={runtime}\n")),
         "Dockerfile RUNTIME"
     );
+    assert!(
+        read("ops/release/runtime.Dockerfile").contains(&format!("ARG RUNTIME={runtime}\n")),
+        "runtime.Dockerfile RUNTIME"
+    );
     assert!(df.contains(&format!("ENV RUSTUP_TOOLCHAIN={ch}\n")));
     assert!(
         df.contains(&format!("rustup target add --toolchain {ch} ")),
@@ -150,6 +154,163 @@ fn image_hardening_lines() {
         ignore.lines().any(|l| l == "*"),
         "the context is an allowlist"
     );
+}
+
+/// The runtime stage as a list of instructions, for comparison: comments
+/// and blank lines dropped, continuation lines joined, an ARG's value
+/// dropped, and a COPY's `--from`/`--chmod` flags dropped and its sources
+/// reduced to their file names. Everything else must match exactly.
+fn runtime_instructions(stage: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for line in stage.lines() {
+        let t = line.trim_end();
+        if cur.is_empty() && (t.is_empty() || t.starts_with('#')) {
+            continue;
+        }
+        if let Some(head) = t.strip_suffix('\\') {
+            cur.push_str(head);
+            cur.push('\n');
+            continue;
+        }
+        cur.push_str(t);
+        let ins = std::mem::take(&mut cur);
+        let norm = if let Some(arg) = ins.strip_prefix("ARG ") {
+            format!("ARG {}", arg.split('=').next().unwrap())
+        } else if let Some(copy) = ins.strip_prefix("COPY ") {
+            let words: Vec<&str> = copy
+                .split_whitespace()
+                .filter(|w| !w.starts_with("--from=") && !w.starts_with("--chmod="))
+                .collect();
+            let (dest, srcs) = words.split_last().unwrap();
+            let srcs: Vec<&str> = srcs.iter().map(|s| s.rsplit('/').next().unwrap()).collect();
+            format!("COPY {} {dest}", srcs.join(" "))
+        } else {
+            ins
+        };
+        out.push(norm);
+    }
+    assert!(cur.is_empty(), "a continued line at the end");
+    out
+}
+
+/// `install.sh --try` builds the image on the user's engine from the
+/// signed Linux server archive, with `ops/release/runtime.Dockerfile`
+/// (stamped into that archive as `Dockerfile`). It must give the release
+/// image's runtime stage: the same base, steps, user, paths, environment,
+/// entrypoint and labels. Only how the files get in differs (the archive's
+/// files, with their modes set by the installer, against the build
+/// stage's `--chmod` copies). It must also build on the classic builder
+/// and on BuildKit without a frontend image from Docker Hub: no `# syntax`
+/// line, no `--chmod`, no `--mount`, no heredoc.
+#[test]
+fn local_image_dockerfile_equals_the_release_runtime_stage() {
+    let df = read("ops/release/Dockerfile");
+    let local = read("ops/release/runtime.Dockerfile");
+    let rel_stage = &df[df.rfind("FROM ${RUNTIME}\n").expect("release runtime stage")..];
+    let at = local
+        .find("FROM ${RUNTIME}\n")
+        .expect("runtime.Dockerfile has FROM ${RUNTIME}");
+    let (head, loc_stage) = local.split_at(at);
+    let rel = runtime_instructions(rel_stage);
+    let loc = runtime_instructions(loc_stage);
+    assert_eq!(rel, loc, "the runtime stages drifted apart");
+    // Before FROM: only the pinned base.
+    let head: Vec<String> = runtime_instructions(head);
+    assert_eq!(head, vec!["ARG RUNTIME".to_string()], "before FROM: {head:?}");
+    for bad in ["# syntax", "#syntax", "--chmod", "--mount", "--from", "<<", "--network"] {
+        assert!(!local.contains(bad), "runtime.Dockerfile holds {bad:?}");
+    }
+    // The values the archive's copy is stamped with, each exactly once;
+    // the installer builds with no --build-arg.
+    for (arg, ph) in [
+        ("SOURCE_DATE_EPOCH", "@SOURCE_DATE_EPOCH@"),
+        ("LANTERNFISH_GIT_COMMIT", "@LANTERNFISH_GIT_COMMIT@"),
+        ("LF_VERSION", "@LF_VERSION@"),
+    ] {
+        let line = format!("ARG {arg}={ph}");
+        assert_eq!(local.lines().filter(|l| *l == line).count(), 1, "{line}");
+        assert_eq!(local.matches(ph).count(), 1, "{ph} elsewhere");
+    }
+    // The release copies the binaries 0755 and the rest 0644; the
+    // installer sets exactly those modes in its build context.
+    for want in [
+        "COPY --from=build --chmod=0755 /out/lanternfish-daemon /out/lanternfish /usr/local/bin/\n",
+        "COPY --chmod=0644 ops/release/gitconfig /etc/gitconfig\n",
+        "COPY --chmod=0644 LICENSE NOTICE THIRD-PARTY-LICENSES.md THIRD-PARTY-LICENSE-TEXTS.txt /usr/share/licenses/lanternfish/\n",
+    ] {
+        assert!(df.contains(want), "Dockerfile lacks {want:?}");
+    }
+    let inst = read("ops/install/install.sh.in");
+    for want in [
+        "chmod 0755 \"$lf_ctx/lanternfish-daemon\" \"$lf_ctx/lanternfish\"",
+        "chmod 0644 \"$lf_ctx/Dockerfile\" \"$lf_ctx/gitconfig\" \"$lf_ctx/LICENSE\" \"$lf_ctx/NOTICE\" \"$lf_ctx/THIRD-PARTY-LICENSES.md\" \"$lf_ctx/THIRD-PARTY-LICENSE-TEXTS.txt\"",
+    ] {
+        assert!(inst.contains(want), "install.sh.in lacks {want:?}");
+    }
+    // build-inner.sh stamps it into the server archive, and the build
+    // context carries it.
+    let inner = read("ops/release/build-inner.sh");
+    for want in [
+        "ops/release/runtime.Dockerfile >\"$STAGE/Dockerfile\"",
+        "s/^ARG LF_VERSION=@LF_VERSION@$/ARG LF_VERSION=${LF_VERSION}/",
+        "s/^ARG LANTERNFISH_GIT_COMMIT=@LANTERNFISH_GIT_COMMIT@$/ARG LANTERNFISH_GIT_COMMIT=${LANTERNFISH_GIT_COMMIT}/",
+        "s/^ARG SOURCE_DATE_EPOCH=@SOURCE_DATE_EPOCH@$/ARG SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}/",
+    ] {
+        assert!(inner.contains(want), "build-inner.sh lacks {want:?}");
+    }
+    let ignore = read("ops/release/Dockerfile.dockerignore");
+    assert!(ignore.lines().any(|l| l == "!ops/release/"));
+}
+
+/// Both images refuse, at build time, a Debian git below the daemon's
+/// `MIN_GIT`: the shared RUN step runs this awk check on `git --version`.
+#[test]
+fn image_build_refuses_a_git_below_min_git() {
+    let (a, b) = lanternfish_daemon::preflight::MIN_GIT;
+    for f in ["ops/release/Dockerfile", "ops/release/runtime.Dockerfile"] {
+        let df = read(f);
+        let at = df
+            .find(" && git --version | awk '")
+            .unwrap_or_else(|| panic!("{f}: no git version check"));
+        let prog = &df[at + " && git --version | awk '".len()..];
+        let prog = &prog[..prog.find('\'').unwrap()];
+        assert!(
+            prog.contains(&format!("{a}.{b}")),
+            "{f}: the check does not name {a}.{b}"
+        );
+        for (input, ok) in [
+            (format!("git version {a}.{b}.0\n"), true),
+            (format!("git version {a}.{}.3\n", b + 1), true),
+            (format!("git version {}.0.0\n", a + 1), true),
+            (format!("git version {a}.{}.9\n", b - 1), false),
+            (format!("git version {}.99.0\n", a - 1), false),
+            (String::new(), false),
+            ("git: not found\n".to_string(), false),
+        ] {
+            let mut child = Command::new("awk")
+                .arg(prog)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+            let o = child.wait_with_output().unwrap();
+            assert_eq!(o.status.success(), ok, "{f}: {input:?}: {o:?}");
+            if !ok {
+                assert!(
+                    String::from_utf8_lossy(&o.stderr).contains(&format!("{a}.{b}")),
+                    "{f}: {input:?}: the refusal names the minimum"
+                );
+            }
+        }
+    }
 }
 
 /// `lanternfish.service`: the sandbox lines `deploy.md` §4.4 requires, and

@@ -180,6 +180,7 @@ fresh() { # the three standard inputs under $TMP/in, each Linux one with its ima
   image "$TMP/in/arm" arm64
   darwin "$TMP/in/mac"
 }
+noimg() { rm -f "$TMP/in/amd/lanternfish-daemon-$V-amd64.tar.gz" "$TMP/in/amd/IMAGE-SHA256SUMS" "$TMP/in/arm/lanternfish-daemon-$V-arm64.tar.gz" "$TMP/in/arm/IMAGE-SHA256SUMS"; }
 asm() { out="$(bash "$RM" assemble --out "$TMP/m" "$@" 2>&1)"; rc=$?; }
 ver() { out="$(bash "$RM" verify "$TMP/m" 2>&1)"; rc=$?; }
 
@@ -283,24 +284,40 @@ truth "MANIFEST lists the quick-start archive once" "$([ "$(grep -c "  $QN\$" "$
 for a in amd64 arm64; do
   truth "MANIFEST lists the $a image archive" "$(grep -qE "^[0-9a-f]{64}  lanternfish-daemon-$V-$a\.tar\.gz\$" "$TMP/m/MANIFEST"; echo $?)"
 done
+# A public release (--complete) carries no image archive (R169: --try
+# builds the image on the user's engine); an offline hand-over may.
 out="$(bash "$RM" verify --complete "$TMP/m" 2>&1)"; rc=$?
-check "verify --complete: every asset of the contract is there" 0 "$rc" "$out" "complete"
-fresh; asm "$TMP/in/amd" "$TMP/in/mac"
+check "verify --complete refuses a release with image archives" 1 "$rc" "$out" "lanternfish-daemon-$V-amd64.tar.gz: a public release carries no image archive"
+ver
+check "... while verify takes it (an offline hand-over)" 0 "$rc" "$out" "ok"
+fresh; noimg; asm "$TMP/in/amd" "$TMP/in/arm" "$TMP/in/mac"
 out="$(bash "$RM" verify --complete "$TMP/m" 2>&1)"; rc=$?
-check "verify --complete refuses a release without the arm64 build" 1 "$rc" "$out" "not complete: no BUILDINFO-aarch64-unknown-linux-gnu.json, .*lanternfish-daemon-$V-arm64.tar.gz"
+check "verify --complete: every asset of the contract is there, no image" 0 "$rc" "$out" "complete"
+fresh; noimg; asm "$TMP/in/amd" "$TMP/in/mac"
+out="$(bash "$RM" verify --complete "$TMP/m" 2>&1)"; rc=$?
+check "verify --complete refuses a release without the arm64 build" 1 "$rc" "$out" "not complete: no BUILDINFO-aarch64-unknown-linux-gnu.json, lanternfish-$V-aarch64-unknown-linux-gnu.tar.gz, lanternfish-client-$V-aarch64-unknown-linux-musl.tar.gz\$"
 ver
 check "... while verify takes it as a fragment" 0 "$rc" "$out" "ok"
-fresh; out="$(bash "$RM" assemble --complete --out "$TMP/m" "$TMP/in/amd" "$TMP/in/arm" 2>&1)"; rc=$?
+fresh; noimg; out="$(bash "$RM" assemble --complete --out "$TMP/m" "$TMP/in/amd" "$TMP/in/arm" 2>&1)"; rc=$?
 check "assemble --complete refuses a release without the macOS client" 1 "$rc" "$out" "not complete: no BUILDINFO-aarch64-apple-darwin.json"
 truth "assemble --complete refused: no MANIFEST left" "$([ ! -e "$TMP/m/MANIFEST" ]; echo $?)"
-fresh; out="$(bash "$RM" assemble --complete --out "$TMP/m" "$TMP/in/amd" "$TMP/in/arm" "$TMP/in/mac" 2>&1)"; rc=$?
+fresh; noimg; out="$(bash "$RM" assemble --complete --out "$TMP/m" "$TMP/in/amd" "$TMP/in/arm" "$TMP/in/mac" 2>&1)"; rc=$?
 check "assemble --complete: the whole release" 0 "$rc" "$out" "ok, complete"
-# A fragment with its image and quick-start archive, then the rest.
-fresh; rm -rf "$TMP/frag"; mkdir -p "$TMP/frag"; asm "$TMP/in/amd"; mv "$TMP/m" "$TMP/frag/amd"
+fresh; out="$(bash "$RM" assemble --complete --out "$TMP/m" "$TMP/in/amd" "$TMP/in/arm" "$TMP/in/mac" 2>&1)"; rc=$?
+check "assemble --complete refuses inputs with image archives" 1 "$rc" "$out" "a public release carries no image archive"
+truth "assemble --complete with images refused: no MANIFEST left" "$([ ! -e "$TMP/m/MANIFEST" ]; echo $?)"
+# A fragment with its quick-start archive, then the rest.
+fresh; noimg; rm -rf "$TMP/frag"; mkdir -p "$TMP/frag"; asm "$TMP/in/amd"; mv "$TMP/m" "$TMP/frag/amd"
 asm "$TMP/frag/amd" "$TMP/in/arm" "$TMP/in/mac"
-check "assemble: the amd64 fragment (image, quick start) plus the other builds" 0 "$rc" "$out" "  $QN\$"
+check "assemble: the amd64 fragment (quick start) plus the other builds" 0 "$rc" "$out" "  $QN\$"
 out="$(bash "$RM" verify --complete "$TMP/m" 2>&1)"; rc=$?
 check "... verify --complete passes" 0 "$rc" "$out" "complete"
+# A fragment with its image (a hand-over), then the rest: verifies, not --complete.
+fresh; rm -rf "$TMP/frag"; mkdir -p "$TMP/frag"; asm "$TMP/in/amd"; mv "$TMP/m" "$TMP/frag/amd"
+asm "$TMP/frag/amd" "$TMP/in/arm" "$TMP/in/mac"
+check "assemble: the amd64 fragment with its image, plus the other builds (a hand-over)" 0 "$rc" "$out" "lanternfish-daemon-$V-amd64.tar.gz\$"
+out="$(bash "$RM" verify --complete "$TMP/m" 2>&1)"; rc=$?
+check "... verify --complete refuses it" 1 "$rc" "$out" "a public release carries no image archive"
 
 # The image archives are read.
 img_case() { # NAME PATTERN image-args...: the amd64 image replaced, assembled

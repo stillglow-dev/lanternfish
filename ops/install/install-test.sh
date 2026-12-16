@@ -3,15 +3,17 @@
 # step, scripts/release-installer.sh.
 #
 # Everything is local. Releases are fixtures made here: fake client,
-# quick-start and image archives, a MANIFEST signed with throwaway keys
+# quick-start and server archives, a MANIFEST signed with throwaway keys
 # made in a temporary directory (ssh-keygen -Y). They are served over
 # HTTPS from 127.0.0.1 by a small Python server, with a throwaway
 # certificate that curl trusts through CURL_CA_BUNDLE. Each scenario is
 # its own base URL, written into its own filled script by the fill step:
 # the filled script has no test switch of any kind. Docker is a fake
-# `docker` on the caller's PATH, and the fake quick-start script records
-# how it was run. Nothing runs against a real Docker engine, the real
-# HOME or the network.
+# `docker` on the caller's PATH, with a fake engine (its images and tags
+# are files under $TMP/engine/<home>): it records every call, each image
+# build's context, environment and PATH, and can fail a build the ways a
+# real one fails. The fake quick-start script records how it was run.
+# Nothing runs against a real Docker engine, the real HOME or the network.
 #
 # The installer runs under every POSIX shell found here: /bin/sh, dash
 # and bash --posix, both as `sh install.sh ...` and piped
@@ -76,6 +78,8 @@ truth() { # name, condition result (0 = ok)
 sha() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
 
 V=0.2.0 V3=0.3.0
+C=0123456789abcdef0123456789abcdef01234567
+BASEREF="$(cat "$ROOT/ops/release/runtime.digest")"
 mkdir -p "$TMP/keys" "$TMP/www" "$TMP/s" "$TMP/h" "$TMP/t" "$TMP/cwd" "$TMP/fakebin" "$TMP/ca"
 
 # --- keys: primary and backup are listed; wrong is not ---------------------
@@ -97,8 +101,15 @@ aline primary >"$K/primary_only"
 #   client-hostile KIND, qs-hostile KIND   symlink dotdot abs second hardlink device
 #   qs-stamp VER      the version quickstart.sh is stamped with
 #   manifest-version VER   line 1 of the MANIFEST
-#   no-image ARCH     leave that image archive out of the release
-#   big-image 1       2 MiB image archives (the slow scenario)
+#   base REF          the Debian base the server archives' Dockerfile names
+#                     (the test passes ops/release/runtime.digest)
+#   server-hostile KIND   as client-hostile, for the server archives
+#   no-server ARCH    leave that server archive out of the release
+#   no-dockerfile 1   server archives without their Dockerfile
+#   df-version VER    the version their Dockerfile is stamped with
+#   df-base REF       the base their Dockerfile names
+#   with-image 1      also list image archives (an offline hand-over)
+#   big-server 1      2 MiB of padding in the server archives (the slow scenario)
 cat >"$TMP/mkrel.py" <<'EOF'
 import gzip, hashlib, io, os, sys, tarfile
 out, ver = sys.argv[1], sys.argv[2]
@@ -184,16 +195,33 @@ targz(os.path.join(out, qtop + ".tar.gz"), qtop,
        "NOTICE": (b"notice\n", 0o644)}, opt.get("qs-hostile"))
 names.append(qtop + ".tar.gz")
 
-for arch in ("amd64", "arm64"):
-    if opt.get("no-image") == arch:
+COMMIT = "0123456789abcdef0123456789abcdef01234567"
+for tg, arch in (("x86_64-unknown-linux-gnu", "amd64"), ("aarch64-unknown-linux-gnu", "arm64")):
+    if opt.get("no-server") == arch:
         continue
-    n = "lanternfish-daemon-%s-%s.tar.gz" % (ver, arch)
-    body = ("image %s %s\n" % (ver, arch)).encode()
-    if opt.get("big-image"):
-        body = body + os.urandom(2 << 20)
-    with open(os.path.join(out, n), "wb") as f:
-        f.write(body)
-    names.append(n)
+    top = "lanternfish-%s-%s" % (ver, tg)
+    df = ("# the runtime Dockerfile, stamped\nARG RUNTIME=%s\nFROM ${RUNTIME}\n"
+          "ARG SOURCE_DATE_EPOCH=1765000000\nARG LANTERNFISH_GIT_COMMIT=%s\nARG LF_VERSION=%s\n"
+          "RUN true\n" % (opt.get("df-base", opt["base"]), COMMIT, opt.get("df-version", ver))).encode()
+    files = {"lanternfish-daemon": (("#!/bin/sh\necho daemon %s\n" % arch).encode(), 0o755),
+             "lanternfish": (("#!/bin/sh\necho cli %s\n" % arch).encode(), 0o755),
+             "LICENSE": (b"license\n", 0o644), "NOTICE": (b"notice\n", 0o644),
+             "THIRD-PARTY-LICENSES.md": (b"third\n", 0o644), "THIRD-PARTY-LICENSE-TEXTS.txt": (b"texts\n", 0o644),
+             "gitconfig": (b"[core]\n", 0o644), "reference-config.md": (b"ref\n", 0o644),
+             "operator-guide.md": (b"guide\n", 0o644), "lanternfish.service": (b"[Unit]\n", 0o644),
+             "ops/quickstart/quickstart.sh": (b"#!/usr/bin/env bash\n", 0o755)}
+    if not opt.get("no-dockerfile"):
+        files["Dockerfile"] = (df, 0o644)
+    if opt.get("big-server"):
+        files["pad"] = (os.urandom(2 << 20), 0o644)
+    targz(os.path.join(out, top + ".tar.gz"), top, files, opt.get("server-hostile"))
+    names.append(top + ".tar.gz")
+if opt.get("with-image"):
+    for arch in ("amd64", "arm64"):
+        n = "lanternfish-daemon-%s-%s.tar.gz" % (ver, arch)
+        with open(os.path.join(out, n), "wb") as f:
+            f.write(("image %s %s\n" % (ver, arch)).encode())
+        names.append(n)
 
 with open(os.path.join(out, "MANIFEST"), "w") as m:
     m.write("lanternfish-release %s\n" % opt.get("manifest-version", ver))
@@ -208,7 +236,7 @@ sign() { # DIR KEY
 mkrel() { # SCENARIO VERSION KEY [OPTION VALUE]...
   local s="$1" ver="$2" key="$3"
   shift 3
-  python3 -I "$TMP/mkrel.py" "$TMP/www/$s" "$ver" "$@"
+  python3 -I "$TMP/mkrel.py" "$TMP/www/$s" "$ver" base "$BASEREF" "$@"
   sign "$TMP/www/$s" "$key"
 }
 mkrel good "$V" primary
@@ -221,23 +249,28 @@ mkrel badmanifest "$V" primary; printf 'lanternfish-release %s\n' "$V" >>"$TMP/w
 mkrel wrongver "$V" primary manifest-version 0.1.9
 mkrel badclient "$V" primary
 mkrel badqs "$V" primary
-mkrel badimage "$V" primary
-for s in badclient badqs badimage; do
+mkrel badserver "$V" primary
+for s in badclient badqs badserver; do
   case "$s" in
     badclient) for f in "$TMP/www/$s"/lanternfish-client-*; do printf 'x' >>"$f"; done ;;
     badqs) printf 'x' >>"$TMP/www/$s/lanternfish-quickstart-$V.tar.gz" ;;
-    badimage) for f in "$TMP/www/$s"/lanternfish-daemon-*; do printf 'x' >>"$f"; done ;;
+    badserver) for f in "$TMP/www/$s"/lanternfish-"$V"-*-linux-gnu.tar.gz; do printf 'x' >>"$f"; done ;;
   esac
 done
 HOSTILE="symlink dotdot abs second hardlink device"
 for k in $HOSTILE; do
   mkrel "hc-$k" "$V" primary client-hostile "$k"
   mkrel "hq-$k" "$V" primary qs-hostile "$k"
+  mkrel "hs-$k" "$V" primary server-hostile "$k"
 done
 mkrel unstamped "$V" primary qs-stamp 0.1.9
-mkrel noimage "$V" primary no-image arm64
-mkrel slow "$V" primary big-image 1
-touch "$TMP/www/slow/lanternfish-daemon-$V-arm64.tar.gz.slow"
+mkrel noserver "$V" primary no-server arm64
+mkrel nodockerfile "$V" primary no-dockerfile 1
+mkrel dfversion "$V" primary df-version 0.1.9
+mkrel dfbase "$V" primary df-base "debian:trixie-slim@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+mkrel withimage "$V" primary with-image 1
+mkrel slow "$V" primary big-server 1
+touch "$TMP/www/slow/lanternfish-$V-aarch64-unknown-linux-gnu.tar.gz.slow"
 
 # --- the HTTPS server ----------------------------------------------------------
 cat >"$TMP/srv.py" <<'EOF'
@@ -280,12 +313,37 @@ gets() { grep -c "^GET /$1/" "$SRVLOG" || true; }
 
 # --- the fake docker ----------------------------------------------------------
 # FD_VERSION (engine version), FD_OS (OperatingSystem), FD_ARCH
-# (Architecture), FD_UNREACHABLE=1, FD_NOCOMPOSE=1, FD_LOADED (image names
-# already loaded, space separated), FD_ROOT (DockerRootDir). Every call is
-# logged to FD_LOG.
+# (Architecture), FD_UNREACHABLE=1, FD_NOCOMPOSE=1, FD_ROOT (DockerRootDir),
+# FD_NOBUILDX=1 (no buildx plugin), FD_CONTEXT (docker context show),
+# FD_NOBUILDER=1 (buildx inspect fails), FD_DRIVER (its driver), FD_LOADED
+# (image names already in the engine, space separated, with the facts
+# FD_LOADED_FACTS). The engine's images are files under FD_STATE: ids/<hex>
+# holds an image's facts, tags/<name> its id. A build records its
+# environment, PATH and context (modes and names) in FD_STATE/build, and
+# FD_BUILD_FAIL makes it fail as a real one does (ratelimit, hub, debian,
+# disk, git, other, escape) or succeed without loading the image (noload);
+# FD_BAD_FACTS=arch gives the image another platform; FD_BUILD_SLEEP waits
+# first; FD_TAG_DURING_BUILD=1 has another image take the name meanwhile.
+# Every call is logged to FD_LOG.
 cat >"$TMP/fakebin/docker" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >>"${FD_LOG:-/dev/null}"
+S=${FD_STATE:-/nonexistent-fd-state}
+tagf() { printf '%s/tags/%s' "$S" "$(printf '%s' "$1" | tr '/:' '__')"; }
+hexof() { printf '%s' "$1" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64; }
+# facts NAME-OR-ID: "<id> <platform> <user> <version> <commit>"
+facts() {
+  for n in ${FD_LOADED:-}; do
+    [ "$n" = "$1" ] && { echo "sha256:$(hexof "$n") ${FD_LOADED_FACTS:-linux/arm64 10001:10001 0.2.0 feedfacefeedfacefeedfacefeedfacefeedface}"; return 0; }
+  done
+  case "$1" in
+    sha256:*) i=${1#sha256:} ;;
+    *) [ -f "$(tagf "$1")" ] || return 1; i=$(cat "$(tagf "$1")"); i=${i#sha256:} ;;
+  esac
+  [ -f "$S/ids/$i" ] || return 1
+  echo "sha256:$i $(cat "$S/ids/$i")"
+}
+ntags() { n=0; for t in "$S"/tags/*; do [ -f "$t" ] && [ "$(cat "$t")" = "$1" ] && n=$((n + 1)); done; echo "$n"; }
 case "$*" in
   "version --format {{.Server.Version}}")
     [ "${FD_UNREACHABLE:-0}" = 1 ] && { echo "Cannot connect to the Docker daemon" >&2; exit 1; }
@@ -294,10 +352,71 @@ case "$*" in
   "info --format {{.Architecture}}") echo "${FD_ARCH:-aarch64}" ;;
   "info --format {{.DockerRootDir}}") echo "${FD_ROOT:-/nonexistent-docker-root}" ;;
   "context inspect --format {{.Endpoints.docker.Host}}") echo "unix:///var/run/docker.sock" ;;
+  "context show") echo "${FD_CONTEXT:-default}" ;;
   "compose version"*) [ "${FD_NOCOMPOSE:-0}" = 1 ] && { echo "docker: 'compose' is not a docker command." >&2; exit 1; }; echo "Docker Compose version v2.40.3" ;;
+  "buildx version")
+    [ "${FD_NOBUILDX:-0}" = 1 ] && { echo "docker: 'buildx' is not a docker command." >&2; exit 1; }
+    echo "github.com/docker/buildx v0.31.1 0000000" ;;
+  "buildx inspect "*)
+    [ "${FD_NOBUILDER:-0}" = 1 ] && { echo "ERROR: no builder \"$3\" found" >&2; exit 1; }
+    printf 'Name:          %s\nDriver:        %s\n\nNodes:\nName:      %s\n' "$3" "${FD_DRIVER:-docker}" "$3" ;;
+  "image inspect --format {{len .RepoTags}} "*)
+    f=$(facts "$5") || exit 1
+    ntags "${f%% *}" ;;
   "image inspect "*)
-    for n in ${FD_LOADED:-}; do [ "image inspect $n" = "$*" ] && exit 0; done
-    exit 1 ;;
+    eval "last=\${$#}"
+    f=$(facts "$last") || { echo "Error: No such image: $last" >&2; exit 1; }
+    case "$*" in *--format*) echo "$f" ;; *) echo "[{}]" ;; esac ;;
+  "tag "*)
+    facts "$2" >/dev/null || { echo "Error: No such image: $2" >&2; exit 1; }
+    mkdir -p "$S/tags"; printf '%s\n' "$2" >"$(tagf "$3")" ;;
+  "image rm "*)
+    [ "$(ntags "$3")" = 0 ] || { echo "Error: image is referenced" >&2; exit 1; }
+    rm -f "$S/ids/${3#sha256:}" ;;
+  "buildx build "* | "build "*)
+    mkdir -p "$S/ids" "$S/tags"
+    iid='' plat='' ctx=''
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --iidfile) iid=$2; shift ;;
+        --platform) plat=$2; shift ;;
+        --builder | --file) shift ;;
+        --*) ;;
+        *) ctx=$1 ;;
+      esac
+      shift
+    done
+    {
+      echo "env DOCKER_DEFAULT_PLATFORM=${DOCKER_DEFAULT_PLATFORM-unset} BUILDX_BUILDER=${BUILDX_BUILDER-unset} DOCKER_BUILDKIT=${DOCKER_BUILDKIT-unset}"
+      echo "path $PATH"
+      ls -ln "$ctx" | awk 'NR > 1 { print "ctx " substr($1, 1, 10) " " $NF }' | sort
+    } >"$S/build"
+    echo "#1 [internal] load build definition from Dockerfile"
+    [ -z "${FD_BUILD_SLEEP:-}" ] || sleep "$FD_BUILD_SLEEP"
+    if [ "${FD_TAG_DURING_BUILD:-0}" = 1 ]; then
+      o=$(hexof other); echo "linux/arm64 10001:10001 0.2.0 other" >"$S/ids/$o"
+      echo "sha256:$o" >"$(tagf "lanternfish/daemon:$(sed -n 's/^ARG LF_VERSION=//p' "$ctx/Dockerfile")")"
+    fi
+    case "${FD_BUILD_FAIL:-}" in
+      ratelimit) echo "#2 ERROR: failed to resolve source metadata for docker.io/library/debian@sha256:x: unexpected status from GET request to https://registry-1.docker.io/v2/library/debian/manifests/sha256:x: 429 Too Many Requests"
+        echo "toomanyrequests: You have reached your unauthenticated pull rate limit."; exit 1 ;;
+      hub) echo "ERROR: failed to solve: debian@sha256:x: failed to do request: Head \"https://registry-1.docker.io/v2/library/debian/manifests/sha256:x\": dial tcp: lookup registry-1.docker.io on 192.0.2.1:53: no such host"; exit 1 ;;
+      debian) echo "#5 0.4 Err:1 http://deb.debian.org/debian trixie InRelease"
+        echo "#5 0.4   Temporary failure resolving 'deb.debian.org'"
+        echo "#5 0.5 W: Failed to fetch http://deb.debian.org/debian/dists/trixie/InRelease  Temporary failure resolving 'deb.debian.org'"
+        echo "#5 0.6 E: Unable to locate package git"; exit 1 ;;
+      disk) echo "ERROR: failed to solve: write /var/lib/docker/buildkit/x: no space left on device"; exit 1 ;;
+      git) echo "#5 9.1 lanternfish: git is missing or older than 2.46, the minimum of lanternfish-daemon (MIN_GIT)"; exit 1 ;;
+      other) echo "ERROR: something else"; exit 1 ;;
+      escape) printf 'ERROR: \033]0;owned\007 \033[2J odd\n'; exit 1 ;;
+    esac
+    ver=$(sed -n 's/^ARG LF_VERSION=//p' "$ctx/Dockerfile")
+    com=$(sed -n 's/^ARG LANTERNFISH_GIT_COMMIT=//p' "$ctx/Dockerfile")
+    p=$plat; [ "${FD_BAD_FACTS:-}" != arch ] || p=linux/s390x
+    i=$(hexof "$ver $com $p")
+    [ "${FD_BUILD_FAIL:-}" = noload ] || echo "$p 10001:10001 $ver $com" >"$S/ids/$i"
+    printf 'sha256:%s' "$i" >"$iid"
+    echo "#9 DONE 0.1s" ;;
   *) exit 0 ;;
 esac
 EOF
@@ -328,18 +447,18 @@ inst() { # SCENARIO ARGS...: run the filled script of SCENARIO, as $SH, in $H
   local s="$1"
   shift
   out="$(cd "$TMP/cwd" && env -i HOME="$H" PATH="$IPATH" TMPDIR="$TMP/t" LC_ALL=C \
-    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" ${XENV[@]+"${XENV[@]}"} \
+    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" ${XENV[@]+"${XENV[@]}"} \
     $SH "$TMP/s/$s.sh" "$@" 2>&1 </dev/null)" && rc=0 || rc=$?
 }
 pinst() { # the same, piped as from curl: cat script | sh -s -- ARGS
   local s="$1"
   shift
   out="$(cd "$TMP/cwd" && cat "$TMP/s/$s.sh" | env -i HOME="$H" PATH="$IPATH" TMPDIR="$TMP/t" LC_ALL=C \
-    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" ${XENV[@]+"${XENV[@]}"} \
+    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" ${XENV[@]+"${XENV[@]}"} \
     $SH -s -- "$@" 2>&1)" && rc=0 || rc=$?
 }
 qsrun() { # ARGS...: run the installed lanternfish-quickstart in $H, from $TMP/cwd
-  out="$(cd "$TMP/cwd" && env -i HOME="$H" PATH="$TPATH" FD_LOG="$TMP/docker.log" ${XENV[@]+"${XENV[@]}"} \
+  out="$(cd "$TMP/cwd" && env -i HOME="$H" PATH="$TPATH" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" ${XENV[@]+"${XENV[@]}"} \
     "$H/.local/bin/lanternfish-quickstart" "$@" 2>&1 </dev/null)" && rc=0 || rc=$?
 }
 # layer FUNCTION ARCHIVE TOP: one of the installer's own archive checks
@@ -360,8 +479,20 @@ nothing() { # nothing under $H but what the test put there
   [ ! -e "$H/.local" ] && [ ! -e "$H/qs.log" ]
 }
 SHARE=.local/share/lanternfish
-IMG_ARM="lanternfish-daemon-$V-arm64.tar.gz"
-IMG_AMD="lanternfish-daemon-$V-amd64.tar.gz"
+SRV_ARM="lanternfish-$V-aarch64-unknown-linux-gnu.tar.gz"
+SRV_AMD="lanternfish-$V-x86_64-unknown-linux-gnu.tar.gz"
+getf() { grep -c "^GET /$1/$2\$" "$SRVLOG" || true; } # SCENARIO FILE: how often it was fetched
+E() { printf '%s' "$TMP/engine/$HN"; }                # the fake engine of the current home
+named() { [ -f "$(E)/tags/lanternfish_daemon_$V" ]; }  # lanternfish/daemon:$V is in it
+builds() { grep -cE '^(buildx )?build ' "$TMP/docker.log" || true; }
+CTX_WANT="ctx -rw-r--r-- Dockerfile
+ctx -rw-r--r-- LICENSE
+ctx -rw-r--r-- NOTICE
+ctx -rw-r--r-- THIRD-PARTY-LICENSE-TEXTS.txt
+ctx -rw-r--r-- THIRD-PARTY-LICENSES.md
+ctx -rw-r--r-- gitconfig
+ctx -rwxr-xr-x lanternfish
+ctx -rwxr-xr-x lanternfish-daemon"
 case "$(uname -s) $(uname -m)" in
   "Darwin arm64" | "Darwin x86_64") TGT=aarch64-apple-darwin ;;
   "Linux x86_64" | "Linux amd64") TGT=x86_64-unknown-linux-musl ;;
@@ -462,12 +593,12 @@ hand "one fingerprint for two keys" "s|^  LF_PUBKEY_FPRS='\([^ ]*\) .*'|  LF_PUB
 hand "a bad version" "s|^  LF_VERSION='.*'|  LF_VERSION='0.2.0-x'|" "version"
 hand "a placeholder put back" "s|^  LF_BINARIES='.*'|  LF_BINARIES='@@CLIENT_BINARIES@@'|" "placeholder"
 
-for s in v3 backup wrongkey nosig emptysig badmanifest badclient badqs badimage unstamped noimage slow; do
+for s in v3 backup wrongkey nosig emptysig badmanifest badclient badqs badserver unstamped noserver nodockerfile dfversion dfbase withimage slow; do
   fill "$s" "$V"
 done
 rm -f "$TMP/s/v3.sh"; fill v3 "$V3"
 fill wrongver "$V"
-for k in $HOSTILE; do fill "hc-$k" "$V"; fill "hq-$k" "$V"; done
+for k in $HOSTILE; do fill "hc-$k" "$V"; fill "hq-$k" "$V"; fill "hs-$k" "$V"; done
 # a script that lists only the primary key
 fill primaryonly "$V" --allowed-signers "$K/primary_only"
 rm -rf "$TMP/www/primaryonly"; cp -R "$TMP/www/backup" "$TMP/www/primaryonly"
@@ -517,68 +648,73 @@ suite() {
   truth "[$SH] leftovers: the old staging directory is removed" "$([ ! -e "$H/$SHARE/client/.staging.old1" ]; echo $?)"
 
   # --- --try ----------------------------------------------------------------
-  newhome; : >"$TMP/docker.log"; g="$(gets good)"
+  newhome; : >"$TMP/docker.log"; g="$(getf good "$SRV_ARM")"
   inst good --try "$REPOS"
-  check "[$SH] --try: installs and starts the quick start" 0 "$rc" "$out" "lanternfish-quickstart up --repos $REPOS"
-  check "[$SH] --try: says it loads a Docker image" 0 "$rc" "$out" "loads a Docker image"
-  l="$(printf '%s\n' "$out" | grep -n 'loads a Docker image' | head -1 | cut -d: -f1 || true)"
-  f="$(printf '%s\n' "$out" | grep -n "download .*$IMG_ARM" | head -1 | cut -d: -f1 || true)"
-  truth "[$SH] --try: says so before the image download (lines $l < $f)" "$([ -n "$l" ] && [ -n "$f" ] && [ "$l" -lt "$f" ]; echo $?)"
+  check "[$SH] --try: builds the image, installs and starts the quick start" 0 "$rc" "$out" "lanternfish-quickstart up --repos $REPOS"
+  check "[$SH] --try: says it builds a Docker image" 0 "$rc" "$out" "builds a Docker image"
+  check "[$SH] --try: names the base image by its digest" 0 "$rc" "$out" "builds a Docker image.*$BASEREF"
+  check "[$SH] --try: names the hosts the engine contacts" 0 "$rc" "$out" "registry-1.docker.io.*deb.debian.org"
+  check "[$SH] --try: says Debian's package versions can differ" 0 "$rc" "$out" "can differ"
+  l="$(printf '%s\n' "$out" | grep -n 'builds a Docker image' | head -1 | cut -d: -f1 || true)"
+  f="$(printf '%s\n' "$out" | grep -n "download .*MANIFEST" | head -1 | cut -d: -f1 || true)"
+  truth "[$SH] --try: says so before any download (lines $l < $f)" "$([ -n "$l" ] && [ -n "$f" ] && [ "$l" -lt "$f" ]; echo $?)"
+  truth "[$SH] --try: the server archive of the engine's arch (arm64) is fetched once, not amd64's" \
+    "$([ "$(getf good "$SRV_ARM")" = $((g + 1)) ] && [ "$(getf good "$SRV_AMD")" = 0 ]; echo $?)"
+  truth "[$SH] --try: one build, by the engine's own builder, for linux/arm64, loaded" \
+    "$([ "$(builds)" = 1 ] && grep -qx "buildx build --builder default --platform linux/arm64 --load --provenance=false --sbom=false --progress=plain --iidfile /.*/iid --file /.*/context/Dockerfile /.*/context" "$TMP/docker.log"; echo $?)"
+  truth "[$SH] --try: the build's context is exactly the eight verified files, 0755 and 0644" \
+    "$([ "$(grep '^ctx ' "$(E)/build")" = "$CTX_WANT" ]; echo $?)"
+  truth "[$SH] --try: the image built was named lanternfish/daemon:$V (docker tag of its id)" \
+    "$(named && grep -qx "tag sha256:[0-9a-f]\{64\} lanternfish/daemon:$V" "$TMP/docker.log"; echo $?)"
   truth "[$SH] --try: client installed" "$([ -L "$H/.local/bin/lfrg" ]; echo $?)"
   truth "[$SH] --try: quick start in $SHARE/quickstart/$V" "$([ -x "$H/$SHARE/quickstart/$V/quickstart.sh" ] && [ -f "$H/$SHARE/quickstart/$V/compose.yaml" ]; echo $?)"
-  truth "[$SH] --try: the engine's arch (arm64) image archive is placed" \
-    "$([ -f "$H/$SHARE/images/$IMG_ARM" ] && [ "$(sha "$H/$SHARE/images/$IMG_ARM")" = "$(sha "$TMP/www/good/$IMG_ARM")" ] && [ ! -e "$H/$SHARE/images/$IMG_AMD" ]; echo $?)"
-  truth "[$SH] --try: IMAGE-SHA256SUMS holds the signed manifest's line" \
-    "$(grep -qx "$(grep "  $IMG_ARM\$" "$TMP/www/good/MANIFEST")" "$H/$SHARE/images/IMAGE-SHA256SUMS"; echo $?)"
+  truth "[$SH] --try: no image archive and no images directory" "$([ ! -e "$H/$SHARE/images" ]; echo $?)"
   truth "[$SH] --try: the wrapper is a script, not a link, and execs the installed quickstart.sh" \
     "$([ -f "$H/.local/bin/lanternfish-quickstart" ] && [ ! -L "$H/.local/bin/lanternfish-quickstart" ] && [ -x "$H/.local/bin/lanternfish-quickstart" ] && grep -q "exec '$H/$SHARE/quickstart/$V/quickstart.sh' \"\$@\"" "$H/.local/bin/lanternfish-quickstart"; echo $?)"
+  truth "[$SH] --try: the wrapper sets no LF_IMAGE_DIR" "$(! grep -q LF_IMAGE_DIR "$H/.local/bin/lanternfish-quickstart"; echo $?)"
   truth "[$SH] --try: quickstart.sh ran up --repos DIR" "$(grep -qx "run up --repos $REPOS" "$H/qs.log"; echo $?)"
   truth "[$SH] --try: quickstart.sh read nothing from stdin" "$(grep -qx "stdin 0" "$H/qs.log"; echo $?)"
-  truth "[$SH] --try: quickstart.sh got LF_IMAGE unset and LF_IMAGE_DIR the images directory" \
-    "$(grep -qx "lf_image unset" "$H/qs.log" && grep -qx "lf_image_dir $H/$SHARE/images" "$H/qs.log"; echo $?)"
+  truth "[$SH] --try: quickstart.sh got LF_IMAGE and LF_IMAGE_DIR unset" \
+    "$(grep -qx "lf_image unset" "$H/qs.log" && grep -qx "lf_image_dir unset" "$H/qs.log"; echo $?)"
   truth "[$SH] --try: quickstart.sh's docker is the caller's (through a private link)" \
     "$(grep -q "^docker /.*/docker\$" "$H/qs.log" && ! grep -q "^path .*$TMP/fakebin.*:/usr/bin" "$H/qs.log"; echo $?)"
   truth "[$SH] --try: quickstart.sh's PATH is the private link, the system directories, then docker's own directory" \
     "$(grep -qx "path /.*/docker-bin:/usr/bin:/bin:/usr/sbin:/sbin:$TMP/fakebin" "$H/qs.log"; echo $?)"
+  truth "[$SH] --try: the build's PATH is the same (docker's credential helpers beside it)" \
+    "$(grep -qx "path /.*/docker-bin:/usr/bin:/bin:/usr/sbin:/sbin:$TMP/fakebin" "$(E)/build"; echo $?)"
   truth "[$SH] --try: the temporary directory is gone" "$([ -z "$(ls -A "$TMP/t")" ]; echo $?)"
-  truth "[$SH] --try: the engine was asked its version, compose and architecture" \
-    "$(grep -q '^version --format' "$TMP/docker.log" && grep -q '^compose version' "$TMP/docker.log" && grep -q '^info --format {{.Architecture}}' "$TMP/docker.log"; echo $?)"
-  truth "[$SH] --try: docker never loads, pulls or runs anything itself" \
-    "$(! grep -qE '^(load|pull|run|image rm|rmi|tag|compose up)' "$TMP/docker.log"; echo $?)"
-  g="$(gets good)"
+  truth "[$SH] --try: the engine was asked its version, compose, architecture and builder" \
+    "$(grep -q '^version --format' "$TMP/docker.log" && grep -q '^compose version' "$TMP/docker.log" && grep -q '^info --format {{.Architecture}}' "$TMP/docker.log" && grep -qx 'buildx inspect default' "$TMP/docker.log"; echo $?)"
+  truth "[$SH] --try: docker only builds, inspects and tags: it never loads, pulls, runs or removes" \
+    "$(! grep -vE '^(version|info|context (inspect|show)|compose version|image inspect|buildx (version|inspect|build)|tag) ' "$TMP/docker.log" | grep -q .; echo $?)"
+  g="$(gets good)"; : >"$TMP/docker.log"
   inst good --try "$REPOS"
   check "[$SH] --try re-run: safe" 0 "$rc" "$out" "already installed"
-  check "[$SH] --try re-run: the image already in place is re-checked, not fetched" 0 "$rc" "$out" "$IMG_ARM is already in place"
+  check "[$SH] --try re-run: the image is there, used, not built again" 0 "$rc" "$out" "already in this Docker engine.*not built again"
+  check "[$SH] --try re-run: and its facts are shown" 0 "$rc" "$out" "linux/arm64 10001:10001 $V $C"
   truth "[$SH] --try re-run: only MANIFEST and MANIFEST.sig fetched again" "$([ "$(gets good)" = $((g + 2)) ]; echo $?)"
+  truth "[$SH] --try re-run: no build, no tag" "$([ "$(builds)" = 0 ] && ! grep -q '^tag ' "$TMP/docker.log"; echo $?)"
   truth "[$SH] --try re-run: up again" "$([ "$(grep -c '^run up' "$H/qs.log")" = 2 ]; echo $?)"
   inst good --uninstall
   check "[$SH] uninstall refuses while a quick start is set up" 1 "$rc" "$out" "lanternfish-quickstart destroy"
   truth "[$SH] refused uninstall removed nothing" \
-    "$([ -L "$H/.local/bin/lfrg" ] && [ -f "$H/.local/bin/lanternfish-quickstart" ] && [ -d "$H/$SHARE/quickstart/$V" ] && [ -f "$H/$SHARE/images/$IMG_ARM" ]; echo $?)"
-  # a carried-in archive of another version stays, with its line
-  { mkdir -p "$H/$SHARE/images" && printf 'carried\n' >"$H/$SHARE/images/lanternfish-daemon-0.0.1-arm64.tar.gz" &&
-    printf '%s  %s\n' "$(sha "$H/$SHARE/images/lanternfish-daemon-0.0.1-arm64.tar.gz")" lanternfish-daemon-0.0.1-arm64.tar.gz >>"$H/$SHARE/images/IMAGE-SHA256SUMS"; } || true
-  out="$(env -i HOME="$H" PATH="$TPATH" FD_LOG="$TMP/docker.log" "$H/.local/bin/lanternfish-quickstart" destroy --yes 2>&1 </dev/null)" && rc=0 || rc=$?
+    "$([ -L "$H/.local/bin/lfrg" ] && [ -f "$H/.local/bin/lanternfish-quickstart" ] && [ -d "$H/$SHARE/quickstart/$V" ]; echo $?)"
+  qsrun destroy --yes
   check "[$SH] the wrapper runs the installed quick start (destroy)" 0 "$rc" "$out" "fake quickstart: destroyed"
   inst good --uninstall --dry-run
   check "[$SH] uninstall dry run covers the trial files" 0 "$rc" "$out" "would remove $H/.local/bin/lanternfish-quickstart"
-  truth "[$SH] uninstall dry run removed nothing (trial)" "$([ -f "$H/.local/bin/lanternfish-quickstart" ] && [ -f "$H/$SHARE/images/$IMG_ARM" ]; echo $?)"
+  truth "[$SH] uninstall dry run removed nothing (trial)" "$([ -f "$H/.local/bin/lanternfish-quickstart" ]; echo $?)"
+  : >"$TMP/docker.log"
   inst good --uninstall
-  check "[$SH] uninstall after destroy" 0 "$rc" "$out" "docker image rm lanternfish/daemon:$V"
-  truth "[$SH] uninstall: client, quick start, wrapper and the installer's image archive are gone" \
-    "$([ ! -e "$H/.local/bin/lfrg" ] && [ ! -e "$H/.local/bin/lanternfish-quickstart" ] && [ ! -e "$H/$SHARE/quickstart" ] && [ ! -e "$H/$SHARE/client" ] && [ ! -e "$H/$SHARE/images/$IMG_ARM" ]; echo $?)"
-  truth "[$SH] uninstall: a carried-in archive and its line stay" \
-    "$([ -f "$H/$SHARE/images/lanternfish-daemon-0.0.1-arm64.tar.gz" ] && grep -q '  lanternfish-daemon-0.0.1-arm64.tar.gz$' "$H/$SHARE/images/IMAGE-SHA256SUMS" && ! grep -q "  $IMG_ARM\$" "$H/$SHARE/images/IMAGE-SHA256SUMS"; echo $?)"
-  # an archive changed since the install (not the recorded hash) stays
-  newhome; inst good --try "$REPOS"; qsrun destroy --yes
-  printf 'changed\n' >"$H/$SHARE/images/$IMG_ARM"
-  inst good --uninstall
-  check "[$SH] uninstall: an image archive whose hash is not the recorded one is left" 0 "$rc" "$out" "left $H/$SHARE/images/$IMG_ARM: it is not the file"
-  truth "[$SH] uninstall: that archive is kept" "$(grep -qx changed "$H/$SHARE/images/$IMG_ARM"; echo $?)"
+  check "[$SH] uninstall after destroy: the image stays, and how to remove it" 0 "$rc" "$out" "lanternfish/daemon:$V stays in Docker.*docker image rm lanternfish/daemon:$V"
+  check "[$SH] uninstall: says the base image and the build cache may stay too" 0 "$rc" "$out" "Debian base image.*build cache"
+  truth "[$SH] uninstall: client, quick start and wrapper are gone, and nothing of the installer's is left" \
+    "$([ ! -e "$H/.local/bin/lfrg" ] && [ ! -e "$H/.local/bin/lanternfish-quickstart" ] && [ ! -e "$H/$SHARE" ]; echo $?)"
+  truth "[$SH] uninstall runs no docker command; the image is still there" "$([ ! -s "$TMP/docker.log" ] && named; echo $?)"
 
   # --- uninstall finds a quick start wherever its state is ---------------------
   set_up() { [ -f "$1/lanternfish-quickstart/args" ]; }
-  kept() { [ -f "$H/.local/bin/lanternfish-quickstart" ] && [ -d "$H/$SHARE/quickstart/$V" ] && [ -f "$H/$SHARE/images/$IMG_ARM" ]; }
+  kept() { [ -f "$H/.local/bin/lanternfish-quickstart" ] && [ -d "$H/$SHARE/quickstart/$V" ]; }
   # XDG_STATE_HOME at install time, not at uninstall time
   newhome; XENV=("XDG_STATE_HOME=$TMP/xs/$HN")
   inst good --try "$REPOS"
@@ -609,26 +745,63 @@ suite() {
   truth "[$SH] that refused uninstall removed nothing (unreadable)" "$(kept; echo $?)"
   chmod 700 "$TMP/xs/$HN/lanternfish-quickstart"
 
-  # --- an image archive placed by a run that stopped part way ------------------------
-  newhome; mkdir -p "$H/$SHARE/images/IMAGE-SHA256SUMS"
-  inst good --try "$REPOS"
-  check "[$SH] IMAGE-SHA256SUMS is a directory: the run stops" 1 "$rc" "$out" "not a plain file"
-  rmdir "$H/$SHARE/images/IMAGE-SHA256SUMS"
-  inst good --uninstall
-  check "[$SH] uninstall after a run that stopped after placing the image archive" 0 "$rc" "$out" "uninstall done"
-  truth "[$SH] that image archive is removed too" "$([ ! -e "$H/$SHARE/images/$IMG_ARM" ]; echo $?)"
-  # copies cut short (a killed run) are removed by the next run and by --uninstall
-  newhome; inst good --try "$REPOS"; qsrun destroy --yes
-  printf 'part' >"$H/$SHARE/images/.$IMG_AMD.lanternfish-new"
-  inst good --try "$REPOS"
-  check "[$SH] a re-run with a cut-short copy left in images" 0 "$rc" "$out" "up --repos"
-  truth "[$SH] the re-run removed the cut-short copy" "$([ ! -e "$H/$SHARE/images/.$IMG_AMD.lanternfish-new" ]; echo $?)"
-  qsrun destroy --yes
-  printf 'part' >"$H/$SHARE/images/.$IMG_ARM.lanternfish-new"
-  printf 'part' >"$H/$SHARE/images/IMAGE-SHA256SUMS.lanternfish-new"
-  inst good --uninstall
-  check "[$SH] uninstall with cut-short copies left in images" 0 "$rc" "$out" "uninstall done"
-  truth "[$SH] uninstall removed them: nothing of the installer's is left" "$([ ! -e "$H/$SHARE" ]; echo $?)"
+  # --- the image build: the engine's own builder, whatever the caller set ------
+  XENV=(DOCKER_DEFAULT_PLATFORM=linux/amd64 BUILDX_BUILDER=elsewhere DOCKER_BUILDKIT=0 BUILDKIT_PROGRESS=tty)
+  newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+  check "[$SH] build with DOCKER_DEFAULT_PLATFORM, BUILDX_BUILDER and DOCKER_BUILDKIT inherited" 0 "$rc" "$out" "up --repos"
+  truth "[$SH] those variables are unset for the build, and the platform and builder are named" \
+    "$(grep -qx 'env DOCKER_DEFAULT_PLATFORM=unset BUILDX_BUILDER=unset DOCKER_BUILDKIT=unset' "$(E)/build" && grep -q '^buildx build --builder default --platform linux/arm64 ' "$TMP/docker.log"; echo $?)"
+  XENV=(FD_CONTEXT=desktop-linux)
+  newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+  check "[$SH] the builder is the current context's (desktop-linux)" 0 "$rc" "$out" "up --repos"
+  truth "[$SH] built with --builder desktop-linux" "$(grep -q '^buildx build --builder desktop-linux ' "$TMP/docker.log"; echo $?)"
+  XENV=(FD_NOBUILDX=1)
+  newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+  check "[$SH] no buildx: the classic builder, said so" 0 "$rc" "$out" "classic builder"
+  truth "[$SH] classic: docker build --force-rm for linux/arm64, with DOCKER_BUILDKIT=0" \
+    "$(grep -qx "build --force-rm --platform linux/arm64 --iidfile /.*/iid --file /.*/context/Dockerfile /.*/context" "$TMP/docker.log" && grep -qx 'env DOCKER_DEFAULT_PLATFORM=unset BUILDX_BUILDER=unset DOCKER_BUILDKIT=0' "$(E)/build" && named; echo $?)"
+  XENV=(FD_ARCH=x86_64)
+  newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+  check "[$SH] an x86_64 engine gets the amd64 server archive, whatever the shell's machine" 0 "$rc" "$out" "$SRV_AMD"
+  truth "[$SH] amd64 engine: built for linux/amd64" "$(grep -q '^buildx build --builder default --platform linux/amd64 ' "$TMP/docker.log" && named; echo $?)"
+  XENV=(FD_LOADED="lanternfish/daemon:$V")
+  newhome; : >"$TMP/docker.log"; g="$(getf good "$SRV_ARM")"; inst good --try "$REPOS"
+  check "[$SH] an image of the same name already there: used as it is, said plainly" 0 "$rc" "$out" "already in this Docker engine.*not built again"
+  check "[$SH] ... with its facts (commit feedface...)" 0 "$rc" "$out" "feedfacefeedface"
+  truth "[$SH] ... no server archive fetched, no build, no tag" \
+    "$([ "$(getf good "$SRV_ARM")" = "$g" ] && [ "$(builds)" = 0 ] && ! grep -q '^tag ' "$TMP/docker.log"; echo $?)"
+  XENV=(FD_TAG_DURING_BUILD=1)
+  newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+  check "[$SH] an image takes the name during the build: left as it is" 0 "$rc" "$out" "appeared.*left as it is"
+  truth "[$SH] ... it is not retagged, and the image built here is removed" \
+    "$([ "$(cat "$(E)/tags/lanternfish_daemon_$V")" = "sha256:$(printf other | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64)" ] && ! grep -q '^tag ' "$TMP/docker.log" && grep -q '^image rm sha256:' "$TMP/docker.log" && [ "$(ls "$(E)/ids" | wc -l | tr -d ' ')" = 1 ]; echo $?)"
+  XENV=()
+
+  # --- the build fails: the cause named, nothing installed, nothing started -----
+  bfail() { # name, pattern, env...
+    local name="$1" p="$2"
+    shift 2
+    XENV=("$@"); newhome; : >"$TMP/docker.log"
+    inst good --try "$REPOS"
+    check "[$SH] build fails ($name): the cause is named" 1 "$rc" "$out" "$p"
+    check "[$SH] build fails ($name): says nothing was installed or started" 1 "$rc" "$out" "nothing was installed and nothing was started"
+    truth "[$SH] build fails ($name): nothing written, no up, no image named, no image left, no temporary directory" \
+      "$(nothing && ! named && [ -z "$(ls -A "$(E)/ids" 2>/dev/null)" ] && ! grep -q '^compose up' "$TMP/docker.log" && [ -z "$(ls -A "$TMP/t")" ]; echo $?)"
+    XENV=()
+  }
+  bfail "Docker Hub rate limit" "rate limit.*registry-1.docker.io" FD_BUILD_FAIL=ratelimit
+  bfail "Docker Hub unreachable" "could not reach registry-1.docker.io (Docker Hub)" FD_BUILD_FAIL=hub
+  bfail "Debian unreachable" "could not reach deb.debian.org (Debian" FD_BUILD_FAIL=debian
+  bfail "disk full" "no space left on device" FD_BUILD_FAIL=disk
+  bfail "git below the daemon's minimum" "git is missing or older than 2.46" FD_BUILD_FAIL=git
+  bfail "another failure" "the image build failed" FD_BUILD_FAIL=other
+  bfail "built but not loaded" "not in this Docker engine" FD_BUILD_FAIL=noload
+  bfail "an image of another platform" "not 'linux/arm64 10001:10001 $V $C'" FD_BAD_FACTS=arch
+  truth "[$SH] build of another platform: that image was removed (docker image rm of its id)" \
+    "$(grep -q '^image rm sha256:' "$TMP/docker.log"; echo $?)"
+  bfail "output with escape sequences" "the image build failed" FD_BUILD_FAIL=escape
+  truth "[$SH] the build's output reaches the terminal without escape sequences" \
+    "$(! printf '%s' "$out" | LC_ALL=C grep -q "$(printf '\033')"; echo $?)"
 
   # piped, as from curl
   newhome; pinst good --try "$REPOS"
@@ -652,9 +825,9 @@ suite() {
   check "[$SH] --try --port" 0 "$rc" "$out" "up --repos $REPOS --port 9123"
   truth "[$SH] --try --port: passed to up" "$(grep -qx "run up --repos $REPOS --port 9123" "$H/qs.log"; echo $?)"
   newhome; inst good --try "$REPOS" --dry-run
-  check "[$SH] --try --dry-run: the plan names the image" 0 "$rc" "$out" "loads a Docker image"
-  check "[$SH] --try --dry-run: and the archive" 0 "$rc" "$out" "$IMG_ARM"
-  truth "[$SH] --try --dry-run wrote nothing" "$(nothing; echo $?)"
+  check "[$SH] --try --dry-run: the plan names the image build" 0 "$rc" "$out" "builds a Docker image"
+  check "[$SH] --try --dry-run: and the server archive" 0 "$rc" "$out" "$SRV_ARM"
+  truth "[$SH] --try --dry-run wrote nothing, built nothing" "$(nothing && [ ! -e "$(E)/build" ]; echo $?)"
   newhome; inst backup
   check "[$SH] a manifest signed with the backup key" 0 "$rc" "$out" "linked"
   newhome; inst primaryonly
@@ -666,7 +839,7 @@ suite() {
     shift 2
     newhome; inst "$s" "$@"
     check "[$SH] refused: $s $*" 1 "$rc" "$out" "$p"
-    truth "[$SH] refused, nothing installed: $s $*" "$(nothing; echo $?)"
+    truth "[$SH] refused, nothing installed, nothing built: $s $*" "$(nothing && [ ! -e "$(E)/build" ]; echo $?)"
   }
   refuse wrongkey "SIGNATURE CHECK FAILED"
   refuse wrongkey "SIGNATURE CHECK FAILED" --try "$REPOS"
@@ -676,9 +849,12 @@ suite() {
   refuse wrongver "a rollback or a mix-up"
   refuse badclient "SHA-256 of lanternfish-client"
   refuse badqs "SHA-256 of lanternfish-quickstart" --try "$REPOS"
-  refuse badimage "SHA-256 of lanternfish-daemon" --try "$REPOS"
+  refuse badserver "SHA-256 of $SRV_ARM" --try "$REPOS"
   refuse unstamped "stamped" --try "$REPOS"
-  refuse noimage "no single entry for $IMG_ARM" --try "$REPOS"
+  refuse noserver "no single entry for $SRV_ARM" --try "$REPOS"
+  refuse nodockerfile "the server archive has no Dockerfile" --try "$REPOS"
+  refuse dfversion "Dockerfile .*not stamped with version $V" --try "$REPOS"
+  refuse dfbase "Dockerfile .*does not build on $BASEREF" --try "$REPOS"
   for k in $HOSTILE; do
     case "$k" in
       symlink | hardlink | device) p="other than files and directories" ;;
@@ -686,7 +862,12 @@ suite() {
     esac
     refuse "hc-$k" "$p"
     refuse "hq-$k" "$p" --try "$REPOS"
+    refuse "hs-$k" "$p" --try "$REPOS"
   done
+  # a release that also lists image archives (an offline hand-over): never fetched
+  newhome; inst withimage --try "$REPOS"
+  check "[$SH] a manifest that also lists image archives: built as ever" 0 "$rc" "$out" "up --repos"
+  truth "[$SH] ... no image archive fetched" "$(! grep -q '^GET /withimage/lanternfish-daemon-' "$SRVLOG"; echo $?)"
   # each archive layer alone: the listing check before extraction ...
   CA="lanternfish-client-$V-$TGT.tar.gz" CT="lanternfish-client-$V-$TGT"
   layer lf_check_listing "$TMP/www/good/$CA" "$CT"
@@ -738,10 +919,6 @@ suite() {
   inst good --try "$REPOS"
   check "[$SH] a foreign lanternfish-quickstart: refused" 1 "$rc" "$out" "did not make"
   truth "[$SH] foreign wrapper kept, nothing installed" "$(grep -q mine "$H/.local/bin/lanternfish-quickstart" && [ ! -e "$H/$SHARE" ]; echo $?)"
-  newhome; mkdir -p "$H/$SHARE/images"; printf 'other bytes\n' >"$H/$SHARE/images/$IMG_ARM"
-  inst good --try "$REPOS"
-  check "[$SH] a different file where the image archive goes: refused" 1 "$rc" "$out" "move it away"
-  truth "[$SH] that file is kept" "$(grep -q 'other bytes' "$H/$SHARE/images/$IMG_ARM"; echo $?)"
 
   # --- Docker and the machine, checked before any download -----------------------------
   pre() { # name, pattern, env..., --, args
@@ -805,6 +982,9 @@ suite() {
   pre "no compose plugin" "compose plugin" FD_NOCOMPOSE=1 -- --try "$REPOS"
   pre "Docker Engine 27 on Linux" "older than 28" FD_VERSION=27.5.1 -- --try "$REPOS"
   pre "an engine on s390x" "s390x" FD_ARCH=s390x -- --try "$REPOS"
+  pre "no builder of the engine's own (buildx inspect fails)" "own builder" FD_NOBUILDER=1 -- --try "$REPOS"
+  pre "the context's builder is not the docker driver" "own builder.*docker-container" FD_DRIVER=docker-container -- --try "$REPOS"
+  pre "a context name docker should not give" "Docker context" "FD_CONTEXT=a b" -- --try "$REPOS"
   pre "DIR missing" "not a directory" -- --try "$TMP/no-such-dir"
   pre "DIR is a file" "not a directory" -- --try "$TMP/srv.py"
   pre "DIR with a newline" "control character" -- --try "$TMP/a
@@ -814,13 +994,6 @@ b"
   XENV=(FD_VERSION=27.5.1 "FD_OS=Docker Desktop")
   newhome; inst good --try "$REPOS"
   check "[$SH] Docker Desktop 27 is taken (the 28.0 rule is for Linux engines)" 0 "$rc" "$out" "up --repos"
-  XENV=(FD_ARCH=x86_64)
-  newhome; inst good --try "$REPOS"
-  check "[$SH] an x86_64 engine gets the amd64 image, whatever the shell's machine" 0 "$rc" "$out" "$IMG_AMD"
-  truth "[$SH] amd64 engine: the amd64 archive is placed" "$([ -f "$H/$SHARE/images/$IMG_AMD" ] && [ ! -e "$H/$SHARE/images/$IMG_ARM" ]; echo $?)"
-  XENV=(FD_LOADED="lanternfish/daemon:$V")
-  newhome; inst good --try "$REPOS"
-  check "[$SH] an image of the same name already loaded: said plainly" 0 "$rc" "$out" "already loaded.*not the archive"
   XENV=()
   # the port is the quick start's own: up decides
   newhome; mkdir -p "$H/.local/state/lanternfish-quickstart/lanternfish-quickstart"
@@ -832,8 +1005,8 @@ b"
   XENV=(LF_IMAGE=evil/image:1 LF_IMAGE_DIR=/nonexistent "XDG_DATA_HOME=$TMP/xdg" LANTERNFISH_BASE_URL=https://example.invalid LF_BASE_URL=https://example.invalid)
   newhome; inst good --try "$REPOS"
   check "[$SH] environment: LF_*, LANTERNFISH_* and XDG_DATA_HOME change nothing" 0 "$rc" "$out" "up --repos"
-  truth "[$SH] environment: the image went to the contract path, quickstart.sh saw LF_IMAGE unset" \
-    "$([ -f "$H/$SHARE/images/$IMG_ARM" ] && [ ! -e "$TMP/xdg" ] && grep -qx 'lf_image unset' "$H/qs.log" && grep -qx "lf_image_dir $H/$SHARE/images" "$H/qs.log"; echo $?)"
+  truth "[$SH] environment: lanternfish/daemon:$V built and named, quickstart.sh saw LF_IMAGE and LF_IMAGE_DIR unset" \
+    "$(named && [ ! -e "$TMP/xdg" ] && grep -qx 'lf_image unset' "$H/qs.log" && grep -qx "lf_image_dir unset" "$H/qs.log"; echo $?)"
   XENV=()
   newhome; printf 'insecure\n' >"$H/.curlrc"
   out="$(cd "$TMP/cwd" && env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" $SH "$TMP/s/good.sh" 2>&1 </dev/null)" && rc=0 || rc=$?
@@ -844,21 +1017,37 @@ b"
   newhome
   set -m
   (cd "$TMP/cwd" && exec env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
-    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" $SH "$TMP/s/slow.sh" --try "$REPOS" \
+    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/slow.sh" --try "$REPOS" \
     >"$TMP/int.out" 2>&1 </dev/null) &
   n=$!
   set +m
-  for _ in $(seq 1 150); do grep -q "^GET /slow/$IMG_ARM" "$SRVLOG" && break; sleep 0.1; done
+  for _ in $(seq 1 150); do grep -q "^GET /slow/$SRV_ARM" "$SRVLOG" && break; sleep 0.1; done
   sleep 0.3
   kill -TERM -- "-$n" 2>/dev/null || kill -TERM "$n" 2>/dev/null || true
   wait "$n" && rc=0 || rc=$?
   : >"$SRVLOG.tmp"; grep -v "^GET /slow/" "$SRVLOG" >"$SRVLOG.tmp" || true; mv -f "$SRVLOG.tmp" "$SRVLOG"
-  truth "[$SH] interrupted during the image download: it stopped (exit $rc)" "$([ "$rc" != 0 ]; echo $?)"
-  truth "[$SH] interrupted: nothing installed, no temporary directory left" "$(nothing && [ -z "$(ls -A "$TMP/t")" ]; echo $?)"
-  rm -f "$TMP/www/slow/$IMG_ARM.slow"
+  truth "[$SH] interrupted during the server archive download: it stopped (exit $rc)" "$([ "$rc" != 0 ]; echo $?)"
+  truth "[$SH] interrupted: nothing installed, nothing built, no temporary directory left" "$(nothing && [ ! -e "$(E)/build" ] && [ -z "$(ls -A "$TMP/t")" ]; echo $?)"
+  rm -f "$TMP/www/slow/$SRV_ARM.slow"
   inst slow --try "$REPOS"
   check "[$SH] after the interruption, a re-run completes" 0 "$rc" "$out" "up --repos"
-  touch "$TMP/www/slow/$IMG_ARM.slow"
+  truth "[$SH] ... and the padding is not in the build's context" "$([ "$(grep '^ctx ' "$(E)/build")" = "$CTX_WANT" ]; echo $?)"
+  touch "$TMP/www/slow/$SRV_ARM.slow"
+  # interrupted during the image build
+  newhome; : >"$TMP/docker.log"
+  set -m
+  (cd "$TMP/cwd" && exec env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
+    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" FD_BUILD_SLEEP=30 $SH "$TMP/s/good.sh" --try "$REPOS" \
+    >"$TMP/int.out" 2>&1 </dev/null) &
+  n=$!
+  set +m
+  for _ in $(seq 1 150); do [ -s "$(E)/build" ] && break; sleep 0.1; done
+  sleep 0.3
+  kill -TERM -- "-$n" 2>/dev/null || kill -TERM "$n" 2>/dev/null || true
+  wait "$n" && rc=0 || rc=$?
+  truth "[$SH] interrupted during the image build: it stopped (exit $rc)" "$([ "$rc" != 0 ] && [ -s "$(E)/build" ]; echo $?)"
+  truth "[$SH] interrupted during the build: nothing installed, no image, no temporary directory left" \
+    "$(nothing && ! named && [ -z "$(ls -A "$(E)/ids")" ] && [ -z "$(ls -A "$TMP/t")" ]; echo $?)"
   # the quick start fails to start: files stay, the message says how to go on
   newhome; XENV=(FQ_UP_RC=3)
   inst good --try "$REPOS"
