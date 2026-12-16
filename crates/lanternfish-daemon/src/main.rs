@@ -399,14 +399,14 @@ fn main() -> anyhow::Result<()> {
     }
     match Cli::parse().cmd {
         Cmd::Run { config } => {
-            let c = Config::load(&config)?;
+            let c = Config::load_to_serve(&config)?;
             // The same check as `check-config`, before anything starts
             // (R46).
             c.check_startup_files()?;
             run::run(c)
         }
         Cmd::CheckConfig { config } => {
-            let c = Config::load(&config)?;
+            let c = Config::load_to_serve(&config)?;
             c.check_startup_files()?;
             let (d, git) = lanternfish_daemon::preflight::check_environment(&c)?;
             // R160: which git, from where (`run` logs the same line).
