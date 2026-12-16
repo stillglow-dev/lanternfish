@@ -264,6 +264,7 @@ jobs:
         run: |
           A="$RUNNER_TEMP/artifact"
           EPOCH="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["source_date_epoch"])' "$A/release/BUILDINFO-x86_64-unknown-linux-gnu.json")"
+          mkdir -p "$A/image-sources"
           scripts/release-image-sources.sh collect --version "$VERSION" --epoch "$EPOCH" --out "$A/image-sources" \
             "$A/release/lanternfish-daemon-${VERSION}-amd64.tar.gz" "$A/release/lanternfish-daemon-${VERSION}-arm64.tar.gz" \
             2>&1 | tee "$A/logs/image-sources.txt"
