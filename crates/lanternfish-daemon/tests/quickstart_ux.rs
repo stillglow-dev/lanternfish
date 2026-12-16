@@ -248,7 +248,10 @@ fn rotate_updates_the_token_file_and_destroy_removes_ours_only() {
     assert!(r.ok, "{}", r.err);
     assert!(!dir.join("client.toml").exists());
     assert!(!dir.join("quickstart-lfr125-t.token").exists());
+    // Nothing else was in it: the directory went too.
+    assert!(!dir.exists());
     // Not ours: left alone.
+    std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("client.toml"),
         "server = \"https://real.example\"\n",
@@ -263,6 +266,89 @@ fn rotate_updates_the_token_file_and_destroy_removes_ours_only() {
     assert!(r.ok, "{}", r.err);
     assert!(dir.join("client.toml").exists());
     assert!(!dir.join("quickstart-lfr125-t.token").exists());
+}
+
+/// `destroy` after `up` leaves nothing in HOME: the token file, our
+/// client.toml and the project's state go, and so do the two directories
+/// the quick start made for them (`~/.config/lanternfish`,
+/// `~/.local/state/lanternfish-quickstart`) once they are empty. A
+/// directory that still holds something (another project's state, the
+/// user's own client.toml), and a state directory the user named with
+/// LF_STATE_DIR, stay.
+#[test]
+fn destroy_leaves_no_empty_directory_of_its_own() {
+    let funcs = [
+        "cfg_dir",
+        "client_mark",
+        "write_client_config",
+        "remove_client_config",
+        "cmd_destroy",
+    ];
+    // other: a second project's state; mine: the user's client.toml; named:
+    // LF_STATE_DIR set by the user.
+    for case in ["alone", "other", "mine", "named"] {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        let root = if case == "named" {
+            h.join("my-state/lanternfish-quickstart")
+        } else {
+            h.join(".local/state/lanternfish-quickstart")
+        };
+        let state = root.join("lfr125-t");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("args"), "x\n").unwrap();
+        if case == "other" {
+            std::fs::create_dir_all(root.join("another")).unwrap();
+        }
+        let cfg = h.join(".config/lanternfish");
+        if case == "mine" {
+            std::fs::create_dir_all(&cfg).unwrap();
+            std::fs::write(
+                cfg.join("client.toml"),
+                "server = \"https://real.example\"\n",
+            )
+            .unwrap();
+        }
+        let named = if case == "named" {
+            format!("export LF_STATE_DIR='{}'\n", root.display())
+        } else {
+            "unset LF_STATE_DIR\n".to_string()
+        };
+        let r = bash(
+            &funcs,
+            &format!(
+                "{}{named}STATE='{}'\nload_state() {{ TEAM=0; }}\nsetup_compose() {{ :; }}\ndc() {{ :; }}\n",
+                cfg_prelude(h),
+                state.display()
+            ),
+            &format!("write_client_config {TOKEN}\ncmd_destroy --yes"),
+        );
+        assert!(r.ok, "{case}: {}", r.err);
+        assert!(!state.exists(), "{case}: the project's state is left");
+        match case {
+            "alone" => {
+                assert!(!root.exists(), "{case}: {} is left", root.display());
+                assert!(!cfg.exists(), "{case}: {} is left", cfg.display());
+                assert!(
+                    h.join(".local/state").is_dir(),
+                    "{case}: ~/.local/state was removed"
+                );
+                assert!(h.join(".config").is_dir(), "{case}: ~/.config was removed");
+            }
+            "other" => assert!(
+                root.join("another").is_dir(),
+                "{case}: another project's state went"
+            ),
+            "mine" => assert!(
+                cfg.join("client.toml").is_file(),
+                "{case}: the user's client.toml went"
+            ),
+            _ => assert!(
+                root.is_dir(),
+                "{case}: the directory named by LF_STATE_DIR went"
+            ),
+        }
+    }
 }
 
 // ------------------------------------------------------- 5. the archive
