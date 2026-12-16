@@ -598,6 +598,70 @@ fn quick_start_end_to_end() {
     let _ = &s.dir;
 }
 
+/// A quick start set up before its solo mode served TLS keeps its index:
+/// the same `data_dir`, indexed under the plaintext `published_loopback`
+/// config, is served as is once the config is the TLS one `init` writes
+/// (the first answer comes from the stored generation; nothing is built
+/// before `listening`).
+#[test]
+fn a_plaintext_quick_start_keeps_its_index_under_tls() {
+    let _serial = common::serial();
+    let s = stand();
+    let tls_text = std::fs::read_to_string(&s.config).unwrap();
+    let token = s.token();
+    // The same config in the plaintext form an older init wrote.
+    let (a, b) = (
+        tls_text.find("[serve]\n").unwrap(),
+        tls_text.find("[serve.ui]\n").unwrap(),
+    );
+    let plain = format!(
+        "{}[serve]\nlisten = \"127.0.0.1:{port}\"\ntransport = \"published_loopback\"\n\
+         published_loopback_note = \"lanternfish quick start: compose publishes 127.0.0.1:{port} \
+         only\"\nallow_dev_tokens_on_network = true\n\n{}",
+        &tls_text[..a],
+        &tls_text[b..],
+        port = s.port
+    )
+    .replace(
+        &format!("public_url = \"https://127.0.0.1:{}\"", s.port),
+        &format!("public_url = \"http://127.0.0.1:{}\"", s.port),
+    );
+    std::fs::write(&s.config, &plain).unwrap();
+    let mut d = spawn(&s.config, &[]);
+    let q = d.wait_query(Duration::from_secs(180));
+    eventually(Duration::from_secs(120), "indexed over plaintext", || {
+        let (st, v) = common::tool(
+            &q,
+            &token,
+            "search_code",
+            json!({"query": "HttpClient", "mode": "files", "refs": ["refs/**"], "k": null}),
+        );
+        (st == 200 && v["results"].as_array().is_some_and(|r| !r.is_empty())).then_some(())
+    });
+    let (_, gen1) = listening_generation(&d);
+    sigterm(&mut d);
+    drop(d);
+
+    // The TLS config, the same data_dir.
+    std::fs::write(&s.config, &tls_text).unwrap();
+    let mut d = spawn(&s.config, &[]);
+    let q2 = d.wait_query(Duration::from_secs(120));
+    let (i, gen2) = listening_generation(&d);
+    assert!(gen2 >= gen1, "{gen2} < {gen1}");
+    {
+        let ev = d.events.lock().unwrap();
+        assert!(
+            !ev[..i].iter().any(|v| v["event"] == "generation_published"
+                || (v["event"] == "tick" && v["changes"].as_u64() != Some(0))),
+            "{:?}",
+            &ev[..i]
+        );
+    }
+    let (hit, _) = repos_hit(&q2, &token, "HttpClient");
+    assert!(hit.contains("local/alpha"), "{hit:?}");
+    sigterm(&mut d);
+}
+
 /// The repository with no commits must be disclosed, not silently absent
 /// (design §3.7 item 4, review amendment A13): a search's envelope names
 /// it, or `list_refs` answers for it. Today the daemon does neither (an
