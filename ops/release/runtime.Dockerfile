@@ -58,9 +58,13 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
   CMD ["/usr/local/bin/lanternfish-daemon", "healthcheck", "--config", "/etc/lanternfish/lanternfish.toml"]
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/lanternfish-daemon"]
 CMD ["run", "--config", "/etc/lanternfish/lanternfish.toml"]
+# dev.lanternfish.quickstart-tls: quickstart.sh reads it (docker image
+# inspect) to know that this image's `quickstart init` serves TLS with
+# its own certificate.
 LABEL org.opencontainers.image.title="lanternfish" \
       org.opencontainers.image.description="lanternfish code search daemon" \
       org.opencontainers.image.licenses="Apache-2.0" \
       org.opencontainers.image.version="${LF_VERSION}" \
       org.opencontainers.image.revision="${LANTERNFISH_GIT_COMMIT}" \
-      org.opencontainers.image.created="${SOURCE_DATE_EPOCH}"
+      org.opencontainers.image.created="${SOURCE_DATE_EPOCH}" \
+      dev.lanternfish.quickstart-tls="1"

@@ -277,6 +277,34 @@ fn local_image_dockerfile_equals_the_release_runtime_stage() {
     assert!(ignore.lines().any(|l| l == "!ops/release/"));
 }
 
+/// The label the solo quick start reads (with `docker image inspect`,
+/// starting nothing) to learn that the image's `quickstart init` serves
+/// TLS with its own certificate. It sits in the runtime stage's one
+/// `LABEL` instruction of both images: the release image and the one
+/// `install.sh --try` builds from the server archive.
+const QUICKSTART_TLS_LABEL: &str = "dev.lanternfish.quickstart-tls=\"1\"";
+
+#[test]
+fn release_images_label_the_quick_start_tls_form() {
+    for f in ["ops/release/Dockerfile", "ops/release/runtime.Dockerfile"] {
+        let df = read(f);
+        let stage = &df[df.rfind("FROM ${RUNTIME}\n").expect("runtime stage")..];
+        let labels: Vec<String> = runtime_instructions(stage)
+            .into_iter()
+            .filter(|i| i.starts_with("LABEL "))
+            .collect();
+        assert_eq!(labels.len(), 1, "{f}: one LABEL instruction: {labels:?}");
+        let keys: Vec<&str> = labels[0]["LABEL ".len()..].split_whitespace().collect();
+        assert_eq!(
+            keys.iter().filter(|k| **k == QUICKSTART_TLS_LABEL).count(),
+            1,
+            "{f}: the label {QUICKSTART_TLS_LABEL} in {keys:?}"
+        );
+        let all = runtime_instructions(&df).join("\n");
+        assert_eq!(all.matches("dev.lanternfish.").count(), 1, "{f}");
+    }
+}
+
 /// Both images refuse, at build time, a Debian git below the daemon's
 /// `MIN_GIT`: the shared RUN step runs this awk check on `git --version`.
 #[test]
@@ -461,9 +489,13 @@ fn quickstart_files_in_the_release() {
         fetch < at && at < compile,
         "after the dependency fetch layer, before the compile"
     );
+    // Its instructions name the quick start only in the one label that
+    // says which `quickstart init` form the image has.
     let runtime = &df[df.rfind("FROM ${RUNTIME}").expect("runtime stage")..];
+    let ins = runtime_instructions(runtime).join("\n");
+    assert_eq!(ins.matches(QUICKSTART_TLS_LABEL).count(), 1);
     assert!(
-        !runtime.contains("quickstart"),
+        !ins.replace(QUICKSTART_TLS_LABEL, "").contains("quickstart"),
         "the runtime stage must stay unchanged"
     );
     let ignore = read("ops/release/Dockerfile.dockerignore");
