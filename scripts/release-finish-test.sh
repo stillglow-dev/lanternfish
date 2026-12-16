@@ -383,6 +383,17 @@ bash "$RMAN" assemble --out "$TMP/inc/release" "$TMP/in/amd" "$TMP/in/arm" >/dev
 std "$TMP/inc"
 check "finish refuses: an incomplete release (no macOS client)" 1 "$rc" "$out" "complete"
 nothing "incomplete"
+# A partial assembly (the workflow's release-partial/) is not a release.
+rm -rf "$TMP/incp"; mkdir -p "$TMP/incp"
+bash "$RMAN" assemble --partial --out "$TMP/incp/release-partial" "$TMP/in/amd" "$TMP/in/arm" >/dev/null 2>&1
+std "$TMP/incp"
+check "finish refuses: the partial assembly's directory (no release/)" 1 "$rc" "$out" "no release directory"
+nothing "partial directory"
+rm -rf "$TMP/incp2"; mkdir -p "$TMP/incp2"
+bash "$RMAN" assemble --partial --out "$TMP/incp2/release" "$TMP/in/amd" "$TMP/in/arm" >/dev/null 2>&1
+std "$TMP/incp2"
+check "finish refuses: a partial assembly renamed release/" 1 "$rc" "$out" "complete"
+nothing "partial renamed"
 std "$TMP/no-such-artifact"
 check "finish refuses: no artifact directory" 1 "$rc" "$out" "release"
 nothing "no artifact"

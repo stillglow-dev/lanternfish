@@ -306,6 +306,29 @@ check "assemble --complete: the whole release" 0 "$rc" "$out" "ok, complete"
 fresh; out="$(bash "$RM" assemble --complete --out "$TMP/m" "$TMP/in/amd" "$TMP/in/arm" "$TMP/in/mac" 2>&1)"; rc=$?
 check "assemble --complete refuses inputs with image archives" 1 "$rc" "$out" "a public release carries no image archive"
 truth "assemble --complete with images refused: no MANIFEST left" "$([ ! -e "$TMP/m/MANIFEST" ]; echo $?)"
+# A partial release (--partial): the Linux builds only, for the Linux install
+# tests while the macOS build is not there. It is never a release.
+fresh; noimg; out="$(bash "$RM" assemble --partial --out "$TMP/m" "$TMP/in/amd" "$TMP/in/arm" 2>&1)"; rc=$?
+check "assemble --partial: the two Linux builds say they are partial" 0 "$rc" "$out" "PARTIAL: no macOS client, not a release"
+out="$(bash "$RM" verify --partial "$TMP/m" 2>&1)"; rc=$?
+check "verify --partial: says partial" 0 "$rc" "$out" "PARTIAL: no macOS client, not a release"
+out="$(bash "$RM" verify --complete "$TMP/m" 2>&1)"; rc=$?
+check "verify --complete refuses the partial release" 1 "$rc" "$out" "not complete: no BUILDINFO-aarch64-apple-darwin.json"
+out="$(bash "$RM" verify "$TMP/m" 2>&1)"; rc=$?
+check "... plain verify takes it (it is a fragment) and does not say complete" 0 "$rc" "$out" "ok"
+truth "... without the word complete" "$(! grep -q 'complete' <<<"$out"; echo $?)"
+fresh; noimg; out="$(bash "$RM" assemble --partial --out "$TMP/m" "$TMP/in/amd" "$TMP/in/arm" "$TMP/in/mac" 2>&1)"; rc=$?
+check "assemble --partial refuses a macOS client: with it the release is complete" 1 "$rc" "$out" "a partial release has no macOS client"
+truth "assemble --partial refused: no MANIFEST left" "$([ ! -e "$TMP/m/MANIFEST" ]; echo $?)"
+fresh; noimg; out="$(bash "$RM" assemble --partial --out "$TMP/m" "$TMP/in/amd" 2>&1)"; rc=$?
+check "assemble --partial refuses one Linux build only" 1 "$rc" "$out" "not whole: no BUILDINFO-aarch64-unknown-linux-gnu.json"
+fresh; out="$(bash "$RM" assemble --partial --out "$TMP/m" "$TMP/in/amd" "$TMP/in/arm" 2>&1)"; rc=$?
+check "assemble --partial refuses image archives" 1 "$rc" "$out" "carries no image archive"
+fresh; noimg; asm "$TMP/in/amd" "$TMP/in/arm" "$TMP/in/mac"
+out="$(bash "$RM" verify --partial "$TMP/m" 2>&1)"; rc=$?
+check "verify --partial refuses the complete release" 1 "$rc" "$out" "a partial release has no macOS client"
+out="$(bash "$RM" verify --partial --complete "$TMP/m" 2>&1)"; rc=$?
+check "--partial and --complete together are a usage error" 2 "$rc" "$out" "usage"
 # A fragment with its quick-start archive, then the rest.
 fresh; noimg; rm -rf "$TMP/frag"; mkdir -p "$TMP/frag"; asm "$TMP/in/amd"; mv "$TMP/m" "$TMP/frag/amd"
 asm "$TMP/frag/amd" "$TMP/in/arm" "$TMP/in/mac"
