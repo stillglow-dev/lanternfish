@@ -172,6 +172,7 @@ stdin="$(cat)"
   printf 'path %%s\n' "$PATH"
   printf 'lf_image %%s\n' "${LF_IMAGE-unset}"
   printf 'lf_image_dir %%s\n' "${LF_IMAGE_DIR-unset}"
+  printf 'ddp %%s\n' "${DOCKER_DEFAULT_PLATFORM-unset}"
   printf 'stdin %%s\n' "${#stdin}"
   printf 'docker %%s\n' "$(command -v docker)"
 } >>"$log"
@@ -692,6 +693,7 @@ suite() {
   check "[$SH] --try re-run: safe" 0 "$rc" "$out" "already installed"
   check "[$SH] --try re-run: the image is there, used, not built again" 0 "$rc" "$out" "already in this Docker engine.*not built again"
   check "[$SH] --try re-run: and its facts are shown" 0 "$rc" "$out" "linux/arm64 10001:10001 $V $C"
+  check "[$SH] --try re-run: the plan does not say it builds" 0 "$rc" "$out" "image:  *lanternfish/daemon:$V, already in this Docker engine"
   truth "[$SH] --try re-run: only MANIFEST and MANIFEST.sig fetched again" "$([ "$(gets good)" = $((g + 2)) ]; echo $?)"
   truth "[$SH] --try re-run: no build, no tag" "$([ "$(builds)" = 0 ] && ! grep -q '^tag ' "$TMP/docker.log"; echo $?)"
   truth "[$SH] --try re-run: up again" "$([ "$(grep -c '^run up' "$H/qs.log")" = 2 ]; echo $?)"
@@ -751,6 +753,10 @@ suite() {
   check "[$SH] build with DOCKER_DEFAULT_PLATFORM, BUILDX_BUILDER and DOCKER_BUILDKIT inherited" 0 "$rc" "$out" "up --repos"
   truth "[$SH] those variables are unset for the build, and the platform and builder are named" \
     "$(grep -qx 'env DOCKER_DEFAULT_PLATFORM=unset BUILDX_BUILDER=unset DOCKER_BUILDKIT=unset' "$(E)/build" && grep -q '^buildx build --builder default --platform linux/arm64 ' "$TMP/docker.log"; echo $?)"
+  truth "[$SH] DOCKER_DEFAULT_PLATFORM is unset for the quick start too (the image is the engine's platform)" \
+    "$(grep -qx 'ddp unset' "$H/qs.log" && ! grep -q '^ddp linux' "$H/qs.log"; echo $?)"
+  qsrun up --repos "$REPOS"
+  truth "[$SH] ... and when lanternfish-quickstart runs later with it set" "$([ "$rc" = 0 ] && ! grep -q '^ddp linux' "$H/qs.log"; echo $?)"
   XENV=(FD_CONTEXT=desktop-linux)
   newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
   check "[$SH] the builder is the current context's (desktop-linux)" 0 "$rc" "$out" "up --repos"

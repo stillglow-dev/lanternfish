@@ -562,6 +562,8 @@ lf_try_preflight() {
   lf_find_docker
   lf_check_docker
   lf_find_builder
+  lf_need_build=1
+  ! lf_image_facts "$lf_image_name" || lf_need_build=0
   if [ -x /bin/bash ]; then
     lf_bash=/bin/bash
   elif [ -x /usr/bin/bash ]; then
@@ -578,7 +580,11 @@ lf_try_preflight() {
   lf_say "bash:         $lf_bash"
   lf_say "trial of:     $lf_repos"
   lf_say "quick start:  $LF_BASE_URL/$lf_qarchive -> $lf_qdest"
-  lf_say "image:        $lf_image_name, built from $LF_BASE_URL/$lf_sarchive"
+  if [ "$lf_need_build" = 1 ]; then
+    lf_say "image:        $lf_image_name, built from $LF_BASE_URL/$lf_sarchive"
+  else
+    lf_say "image:        $lf_image_name, already in this Docker engine"
+  fi
   lf_say "command:      $lf_wrapper"
   lf_check_downgrade "$lf_qroot" "quick start"
   lf_check_wrapper_slot
@@ -627,9 +633,7 @@ lf_try_preflight() {
     fi
   fi
 
-  lf_need_build=1
-  if lf_image_facts "$lf_image_name"; then
-    lf_need_build=0
+  if [ "$lf_need_build" = 0 ]; then
     lf_say "note: an image named $lf_image_name is already in this Docker engine ($lf_facts: platform, user, version and commit, by its labels); the quick start uses it as it is, and it is not built again. To build it from this release instead: docker image rm $lf_image_name, then run this again"
     lf_say "--try uses the image $lf_image_name already in the Docker engine above, and starts the quick start: it indexes $lf_repos (read-only) and listens on 127.0.0.1:$lf_try_port."
   else
@@ -1029,6 +1033,9 @@ lf_write_wrapper() {
     printf '# The quick start of lanternfish %s. The installer'"'"'s --uninstall removes this file.\n' "$LF_VERSION"
     printf "lf_note='%s'\n" "$(lf_squote "$lf_state_note")"
     cat <<'LF_EOF'
+# The image was built for the engine's own platform: another default
+# platform would make docker refuse it.
+unset DOCKER_DEFAULT_PLATFORM
 # Note where quickstart.sh keeps its state (worked out as it does), so
 # that the installer's --uninstall finds a quick start that is set up.
 lf_s=${LF_STATE_DIR:-${XDG_STATE_HOME:-${HOME:-}/.local/state}/lanternfish-quickstart}
@@ -1149,7 +1156,7 @@ lf_run_up() {
   lf_up_args="up --repos $lf_repos${lf_port:+ --port $lf_port}"
   lf_say "running       lanternfish-quickstart $lf_up_args"
   (
-    unset LF_IMAGE LF_IMAGE_DIR LF_PROJECT LF_STATE_DIR
+    unset LF_IMAGE LF_IMAGE_DIR LF_PROJECT LF_STATE_DIR DOCKER_DEFAULT_PLATFORM
     PATH=$lf_up_path
     export PATH
     set -- up --repos "$lf_repos"
