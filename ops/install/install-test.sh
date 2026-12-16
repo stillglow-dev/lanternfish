@@ -43,6 +43,15 @@ done
 for t in /usr/bin/curl /usr/bin/ssh-keygen; do
   [ -x "$t" ] || { echo "install-test.sh: needs $t" >&2; exit 1; }
 done
+# DFL CMD...: CMD with INT, TERM, HUP and QUIT (and SIGPIPE, SIGXFSZ, which
+# python ignores) at their defaults. A shell started with a signal ignored
+# (a suite run in the background, under nohup, by a CI runner) cannot trap
+# it, and passes the ignore on: the interrupt tests start the installer
+# through this, so they send what a terminal would.
+DFL=(python3 -I -c 'import os, signal, sys
+for s in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT", "SIGPIPE", "SIGXFSZ"):
+    signal.signal(getattr(signal, s), signal.SIG_DFL)
+os.execvp(sys.argv[1], sys.argv[1:])')
 if [ "$(id -u)" = 0 ]; then
   echo "install-test.sh: run as a user other than root (the installer refuses root)" >&2
   exit 1
@@ -1320,7 +1329,7 @@ b"
   # --- interrupted, then resumed ----------------------------------------------------------
   newhome
   set -m
-  (cd "$TMP/cwd" && exec env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
+  (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
     CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/slow.sh" --try "$REPOS" \
     >"$TMP/int.out" 2>&1 </dev/null) &
   n=$!
@@ -1341,14 +1350,15 @@ b"
   # interrupted during the image build
   newhome; fdenv FD_BUILD_SLEEP=30; : >"$TMP/docker.log"
   set -m
-  (cd "$TMP/cwd" && exec env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
+  (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
     CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" FD_BUILD_SLEEP=30 $SH "$TMP/s/good.sh" --try "$REPOS" \
     >"$TMP/int.out" 2>&1 </dev/null) &
   n=$!
   set +m
   for _ in $(seq 1 150); do [ -s "$(E)/build" ] && break; sleep 0.1; done
   sleep 0.3
-  # (set -m: the job is its own process group, with SIGINT at its default)
+  # (set -m: the job is its own process group; DFL: SIGINT at its default
+  # even when this suite was started with it ignored)
   kill -INT -- "-$n" 2>/dev/null || kill -INT "$n" 2>/dev/null || true
   wait "$n" && rc=0 || rc=$?
   truth "[$SH] interrupted during the image build: it stopped (exit $rc)" "$([ "$rc" != 0 ] && [ -s "$(E)/build" ]; echo $?)"
@@ -1357,7 +1367,7 @@ b"
     "$(nothing && ! named && [ -z "$(ls -A "$(E)/ids")" ] && [ -z "$(ls -A "$TMP/t")" ]; echo $?)"
   # the installer's shell alone stopped (not its process group): it stops the build
   newhome; fdenv FD_BUILD_SLEEP=3; : >"$TMP/docker.log"
-  (cd "$TMP/cwd" && exec env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
+  (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
     CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" FD_BUILD_SLEEP=3 $SH "$TMP/s/good.sh" --try "$REPOS" \
     >"$TMP/int.out" 2>&1 </dev/null) &
   n=$!
@@ -1375,7 +1385,7 @@ b"
     local sg="$1"
     shift
     set -m
-    (cd "$TMP/cwd" && exec env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
+    (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
       CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/good.sh" --try "$REPOS" \
       >"$TMP/int.out" 2>&1 </dev/null) &
     n=$!
@@ -1411,7 +1421,7 @@ b"
   # interrupted while the quick start starts: the files are in place, and it says so
   newhome; fdenv; : >"$TMP/docker.log"
   set -m
-  (cd "$TMP/cwd" && exec env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
+  (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
     CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" FQ_UP_SLEEP=30 $SH "$TMP/s/good.sh" --try "$REPOS" \
     >"$TMP/int.out" 2>&1 </dev/null) &
   n=$!
