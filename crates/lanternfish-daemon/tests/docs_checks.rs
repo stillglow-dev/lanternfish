@@ -701,7 +701,9 @@ fn quickstart_rule_violations(base: &str, repos: &str) -> Vec<String> {
         if name == "git" {
             for want in [
                 "entrypoint: [\"/usr/bin/tini\", \"--\", \"/usr/bin/git\"]",
-                "command: [\"daemon\", \"--export-all\", \"--base-path=/repos\", \"--listen=127.0.0.1\", \"--port=9418\", \"--reuseaddr\", \"/repos\"]",
+                // A repository's own hideRefs must not hide refs from the
+                // index (`quickstart_sidecar.rs` runs this command).
+                "command: [\"-c\", \"uploadpack.hideRefs=!refs/\", \"-c\", \"transfer.hideRefs=!refs/\", \"-c\", \"uploadpack.hideRefs=!HEAD\", \"daemon\", \"--export-all\", \"--base-path=/repos\", \"--listen=127.0.0.1\", \"--port=9418\", \"--reuseaddr\", \"/repos\"]",
             ] {
                 if !has(b, want) {
                     bad.push(format!("git: lacks `{want}`"));
@@ -781,6 +783,11 @@ fn quickstart_compose_rules() {
             "a root sidecar",
             "user: \"${LF_UID",
             "user: \"0:0\" #${LF_UID",
+        ),
+        (
+            "the sidecar honouring a repository's hidden HEAD",
+            "\"-c\", \"uploadpack.hideRefs=!HEAD\", ",
+            "",
         ),
     ] {
         assert!(repos.contains(from), "{what}: pattern gone");
