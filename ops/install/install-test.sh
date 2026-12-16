@@ -411,7 +411,7 @@ check "fill: primary and backup keys" 0 0 "$fill_out" "SHA256:"
 truth "fill: no @@ left in the filled script" "$(! grep -q '@@' "$TMP/s/good.sh"; echo $?)"
 truth "fill: the template holds placeholders" "$(grep -q '@@VERSION@@' "$TPL"; echo $?)"
 truth "fill: only the five value lines differ from the template" \
-  "$([ "$(diff "$TPL" "$TMP/s/good.sh" | grep -c '^>')" = 5 ]; echo $?)"
+  "$([ "$(awk 'NR == FNR { a[FNR] = $0; n = FNR; next } a[FNR] != $0 { c++ } END { print c + (n != FNR) }' "$TPL" "$TMP/s/good.sh")" = 5 ]; echo $?)"
 fprs="$(for k in primary backup; do /usr/bin/ssh-keygen -l -E sha256 -f "$K/$k.pub" | awk '{print $2}'; done | paste -sd' ' -)"
 truth "fill: the fingerprints are ssh-keygen's, in order ($fprs)" \
   "$(grep -qx "  LF_PUBKEY_FPRS='$fprs'" "$TMP/s/good.sh"; echo $?)"
