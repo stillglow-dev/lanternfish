@@ -89,7 +89,8 @@ if [ "$try" = 1 ]; then
   search() { # n: the probe is found, the absent symbol is not
     "$lfrg" "$probe" >"$L/s$1.txt" 2>&1; rc=$?
     is "search $1: the probe is found (exit 0)" "$L/s$1.txt" [ "$rc" = 0 ]
-    is "search $1: its line, repository and path" "$L/s$1.txt" grep -q "/probe.rs:1:fn $probe() -> u32 {" "$L/s$1.txt"
+    is "search $1: its line, repository and path" "$L/s$1.txt" grep -q "/demo/probe.rs:fn $probe() -> u32 {" "$L/s$1.txt"
+    is "search $1: the answer says it is complete" "$L/s$1.txt" grep -q '^lfrg: complete' "$L/s$1.txt"
     "$lfrg" "$absent" >"$L/a$1.txt" 2>&1; rc=$?
     is "search $1: a symbol no repository holds: complete, no match (exit 1)" "$L/a$1.txt" [ "$rc" = 1 ]
   }
