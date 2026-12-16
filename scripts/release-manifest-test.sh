@@ -8,7 +8,7 @@
 # The MANIFEST format: line 1
 # `lanternfish-release <version>`, then `<sha256>  <name>` lines only. The
 # test also runs the draft installer's own parse (ops/install/
-# install.sh.draft, its awk line) and the operator's `shasum -c` line on
+# install.sh.in, its awk line) and the operator's `shasum -c` line on
 # the result.
 set -uo pipefail
 for v in $(compgen -e); do
@@ -198,12 +198,12 @@ for n in "lanternfish-client-$V-aarch64-apple-darwin.tar.gz" "lanternfish-client
   truth "MANIFEST lists $n" "$(grep -qE "^[0-9a-f]{64}  ${n//./\\.}\$" "$TMP/m/MANIFEST" 2>/dev/null; echo $?)"
 done
 truth "MANIFEST lists no loose binary" "$(! grep -qE '  (lfrg|lanternfish|lanternfish-daemon|SHA256SUMS|BUILDINFO\.json)$' "$TMP/m/MANIFEST" 2>/dev/null; echo $?)"
-# The draft installer (install.sh.draft) end to end over the assembled
+# The installer template (install.sh.in) end to end over the assembled
 # MANIFEST: its own lf_detect_target (uname stubbed), its own archive name
 # line and its own awk line, read out of the draft, not copied here. The
 # fixture names follow build-inner.sh's (checked below), so the name the
 # installer asks for is the name the build writes.
-INST="$ROOT/ops/install/install.sh.draft"
+INST="$ROOT/ops/install/install.sh.in"
 inst_lookup() { # uname -s, uname -m: prints "<archive> <hash>" as the installer takes them
   local os="$1" arch="$2"
   (

@@ -500,8 +500,8 @@ suite() {
   inst good --try "$REPOS"
   check "[$SH] --try: installs and starts the quick start" 0 "$rc" "$out" "lanternfish-quickstart up --repos $REPOS"
   check "[$SH] --try: says it loads a Docker image" 0 "$rc" "$out" "loads a Docker image"
-  l="$(printf '%s\n' "$out" | grep -n 'loads a Docker image' | head -1 | cut -d: -f1)"
-  f="$(printf '%s\n' "$out" | grep -n "download .*$IMG_ARM" | head -1 | cut -d: -f1)"
+  l="$(printf '%s\n' "$out" | grep -n 'loads a Docker image' | head -1 | cut -d: -f1 || true)"
+  f="$(printf '%s\n' "$out" | grep -n "download .*$IMG_ARM" | head -1 | cut -d: -f1 || true)"
   truth "[$SH] --try: says so before the image download (lines $l < $f)" "$([ -n "$l" ] && [ -n "$f" ] && [ "$l" -lt "$f" ]; echo $?)"
   truth "[$SH] --try: client installed" "$([ -L "$H/.local/bin/lfrg" ]; echo $?)"
   truth "[$SH] --try: quick start in $SHARE/quickstart/$V" "$([ -x "$H/$SHARE/quickstart/$V/quickstart.sh" ] && [ -f "$H/$SHARE/quickstart/$V/compose.yaml" ]; echo $?)"
@@ -533,8 +533,8 @@ suite() {
   truth "[$SH] refused uninstall removed nothing" \
     "$([ -L "$H/.local/bin/lfrg" ] && [ -f "$H/.local/bin/lanternfish-quickstart" ] && [ -d "$H/$SHARE/quickstart/$V" ] && [ -f "$H/$SHARE/images/$IMG_ARM" ]; echo $?)"
   # a carried-in archive of another version stays, with its line
-  printf 'carried\n' >"$H/$SHARE/images/lanternfish-daemon-0.0.1-arm64.tar.gz"
-  printf '%s  %s\n' "$(sha "$H/$SHARE/images/lanternfish-daemon-0.0.1-arm64.tar.gz")" lanternfish-daemon-0.0.1-arm64.tar.gz >>"$H/$SHARE/images/IMAGE-SHA256SUMS"
+  { mkdir -p "$H/$SHARE/images" && printf 'carried\n' >"$H/$SHARE/images/lanternfish-daemon-0.0.1-arm64.tar.gz" &&
+    printf '%s  %s\n' "$(sha "$H/$SHARE/images/lanternfish-daemon-0.0.1-arm64.tar.gz")" lanternfish-daemon-0.0.1-arm64.tar.gz >>"$H/$SHARE/images/IMAGE-SHA256SUMS"; } || true
   out="$(env -i HOME="$H" PATH="$TPATH" FD_LOG="$TMP/docker.log" "$H/.local/bin/lanternfish-quickstart" destroy --yes 2>&1 </dev/null)" && rc=0 || rc=$?
   check "[$SH] the wrapper runs the installed quick start (destroy)" 0 "$rc" "$out" "fake quickstart: destroyed"
   inst good --uninstall --dry-run

@@ -1,7 +1,7 @@
 #!/bin/sh
 # lanternfish client installer: DRAFT (design notes, not published).
 #
-# Not released. Every value marked @@...@@ below is a placeholder, and the
+# Not released. Every release value below is a placeholder, and the
 # script refuses to run, even with --dry-run, while any remains. Filling
 # them is a release step, done per version; the published copy lives at an
 # immutable URL such as https://lanternfish.io/install/v<version>/install.sh.
@@ -44,12 +44,13 @@ lf_install_main() {
   # Where the signed manifest and the archives live. Must be https://.
   # Not the website's own host (design notes, not published).
   LF_BASE_URL='@@ARTIFACT_BASE_URL@@'
-  # The release public key, one line: "ssh-ed25519 AAAA..." (or
-  # "sk-ssh-ed25519@openssh.com AAAA..." for a hardware key). Also
-  # published out of band; see §3.4.
-  LF_PUBKEY='@@RELEASE_PUBLIC_KEY@@'
-  # Its fingerprint as ssh-keygen -l -E sha256 prints it ("SHA256:...").
-  LF_PUBKEY_FPR='@@RELEASE_KEY_FINGERPRINT@@'
+  # The release public keys: one or two (a primary and a backup), each
+  # "ssh-ed25519 AAAA..." (or "sk-ssh-ed25519@openssh.com AAAA..." for a
+  # hardware key), separated by commas. Also published out of band.
+  LF_PUBKEYS='@@RELEASE_PUBLIC_KEYS@@'
+  # Their fingerprints, in the same order, as ssh-keygen -l -E sha256
+  # prints them ("SHA256:..."), separated by spaces.
+  LF_PUBKEY_FPRS='@@RELEASE_KEY_FINGERPRINTS@@'
   # The client binaries in the archive's bin/, space separated. The
   # rg-compatible client's name is not fixed yet.
   LF_BINARIES='@@CLIENT_BINARIES@@'
@@ -118,7 +119,7 @@ lf_install_main() {
   lf_say "target:       $lf_target"
   lf_say "manifest:     $LF_BASE_URL/MANIFEST (+ MANIFEST.sig)"
   lf_say "archive:      $LF_BASE_URL/$lf_archive"
-  lf_say "signing key:  $LF_PUBKEY_FPR ($LF_SIGNER, namespace $LF_NAMESPACE)"
+  lf_say "signing keys: $LF_PUBKEY_FPRS ($LF_SIGNER, namespace $LF_NAMESPACE)"
   lf_say "install to:   $lf_dest"
   for lf_b in $LF_BINARIES; do
     lf_say "link:         $lf_bin_dir/$lf_b -> $lf_dest/bin/$lf_b"
@@ -256,9 +257,10 @@ EOF
 
 # Placeholders: check the values themselves, before anything else.
 lf_refuse_placeholders() {
-  for lf_v in "$LF_VERSION" "$LF_BASE_URL" "$LF_PUBKEY" "$LF_PUBKEY_FPR" "$LF_BINARIES"; do
+  lf_at=@
+  for lf_v in "$LF_VERSION" "$LF_BASE_URL" "$LF_PUBKEYS" "$LF_PUBKEY_FPRS" "$LF_BINARIES"; do
     case "$lf_v" in
-      *@@*) lf_die "this is an unreleased draft: placeholder values remain (@@...@@); nothing done" ;;
+      *"$lf_at$lf_at"*) lf_die "this is an unreleased draft: placeholder values remain; nothing done" ;;
     esac
   done
 }
@@ -358,16 +360,30 @@ lf_fetch() {
 }
 
 lf_verify_signature() {
-  printf '%s namespaces="%s" %s\n' "$LF_SIGNER" "$LF_NAMESPACE" "$LF_PUBKEY" >"$lf_tmp/allowed_signers"
-  printf '%s\n' "$LF_PUBKEY" >"$lf_tmp/release.pub"
-  lf_fpr=$("$lf_sshkg" -l -E sha256 -f "$lf_tmp/release.pub" | awk '{ print $2 }') ||
-    lf_die "could not read the embedded public key"
-  [ "$lf_fpr" = "$LF_PUBKEY_FPR" ] ||
-    lf_die "embedded key fingerprint $lf_fpr does not match the one this script states ($LF_PUBKEY_FPR)"
+  : >"$lf_tmp/allowed_signers"
+  lf_n=0
+  lf_old_ifs=$IFS
+  IFS=,
+  for lf_k in $LF_PUBKEYS; do
+    lf_n=$((lf_n + 1))
+    printf '%s namespaces="%s" %s\n' "$LF_SIGNER" "$LF_NAMESPACE" "$lf_k" >>"$lf_tmp/allowed_signers"
+    printf '%s\n' "$lf_k" >"$lf_tmp/release-$lf_n.pub"
+  done
+  IFS=$lf_old_ifs
+  lf_fprs=''
+  lf_i=0
+  while [ "$lf_i" -lt "$lf_n" ]; do
+    lf_i=$((lf_i + 1))
+    lf_f=$("$lf_sshkg" -l -E sha256 -f "$lf_tmp/release-$lf_i.pub" | awk '{ print $2 }') ||
+      lf_die "could not read an embedded public key"
+    lf_fprs=${lf_fprs:+$lf_fprs }$lf_f
+  done
+  [ "$lf_fprs" = "$LF_PUBKEY_FPRS" ] ||
+    lf_die "embedded key fingerprints ($lf_fprs) do not match the ones this script states ($LF_PUBKEY_FPRS)"
   "$lf_sshkg" -Y verify -f "$lf_tmp/allowed_signers" -I "$LF_SIGNER" -n "$LF_NAMESPACE" \
-    -s "$2" <"$1" >/dev/null 2>"$lf_tmp/verify.err" ||
+    -s "$2" <"$1" >"$lf_tmp/verify.out" 2>"$lf_tmp/verify.err" ||
     lf_die "SIGNATURE CHECK FAILED for $(basename "$1"): $(cat "$lf_tmp/verify.err"); nothing installed"
-  lf_say "ok: signature on $(basename "$1") by $LF_SIGNER, key $lf_fpr"
+  lf_say "ok: signature on $(basename "$1") by $LF_SIGNER"
 }
 
 # Before extracting: one top directory, no absolute path, no "..", no
