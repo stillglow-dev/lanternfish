@@ -13,7 +13,7 @@ What a release holds, and how users check it, is in the operator guide (§1.1, "
 | 2 | Run the release workflow on that commit | GitHub Actions | started by hand, then automatic |
 | 3 | Download its artifact | your machine | yes |
 | 4 | `scripts/release-finish.sh`: verify, sign, fill and sign the installer, write the formula | your machine, with the key | yes (the key never leaves your machine) |
-| 5 | Optional: the clean-machine tests on the signed result | your machine | yes |
+| 5 | The clean-machine tests on the signed result | your machine | yes |
 | 6 | Publish, with the commands step 4 printed: assets, then the installer, then the formula | GitHub, the site, the tap | yes |
 
 ### 0. The release key
@@ -64,20 +64,24 @@ gh run download <run id> -n lanternfish-<version>-unsigned-<commit> -D ~/release
 
 ### 4. Finish: sign, installer, formula
 
-From a clean checkout of the release commit, with a checkout of the Homebrew tap (`stillglow-dev/homebrew-tap`):
+From a clean checkout of the release commit, with a checkout of the Homebrew tap (`stillglow-dev/homebrew-tap`) at a commit whose `scripts/gen-lfrg-formula.py` you have read:
 
 ```bash
 scripts/release-finish.sh --version <version> --key <path to the release key> \
-  --tap <tap checkout> --out <new directory> ~/release-<version>
+  --tap <tap checkout> --tap-commit <full commit id of the tap> --out <new directory> ~/release-<version>
 ```
 
-It refuses, and writes nothing, unless: this checkout's workspace version is `<version>`, its `HEAD` is the commit every `BUILDINFO` names, and it has no changed or untracked file; `release/` verifies as the complete release of `<version>` (every asset of the install contract, each sha256, each `BUILDINFO`, the image and quick-start archives read); the image-sources tar is `<version>`'s. Then, on a copy: it signs the `MANIFEST` (`scripts/release-sign.sh`) and checks the signature against `allowed_signers`; fills `install.sh` (`scripts/release-installer.sh`) and signs it (`release-sign.sh --installer`); runs the tap's `scripts/gen-lfrg-formula.py` on the signed `MANIFEST`. A `release/` that already holds a `MANIFEST.sig` (signed elsewhere) is checked, not signed again.
+The generator is another repository's code and runs on the machine that holds the release key, so it is pinned by hand: the tap checkout must be at `--tap-commit` and hold no changed or untracked file. When the tap has moved on, read the generator's diff before naming the new commit.
+
+It refuses, and writes nothing, unless: this checkout's workspace version is `<version>`, its `HEAD` is the commit every `BUILDINFO` names, and it has no changed or untracked file; `release/` verifies as the complete release of `<version>` (every asset of the install contract, each sha256, each `BUILDINFO`, the image and quick-start archives read); the image-sources tar is `<version>`'s; the tap checkout is clean and at `--tap-commit`. Then, on a copy: it signs the `MANIFEST` (`scripts/release-sign.sh`) and checks the signature against `allowed_signers`; fills `install.sh` (`scripts/release-installer.sh`) and signs it (`release-sign.sh --installer`); runs the tap's `scripts/gen-lfrg-formula.py` on the signed `MANIFEST`. A `release/` that already holds a `MANIFEST.sig` (signed elsewhere) is checked, not signed again.
 
 The output directory holds `release/` (the GitHub release's files, `MANIFEST.sig` included), `image-sources/`, `installer/install.sh` and `install.sh.sig`, `tap/Formula/lfrg.rb`, and `PUBLISH.txt`: the publish commands, also printed. Nothing is run: no tag, no upload, no push.
 
-### 5. Clean-machine tests (optional here; the workflow ran them)
+### 5. Clean-machine tests
 
-`ops/install/clean-machine.sh` serves a release over HTTPS on 127.0.0.1 with a throwaway certificate, fills `install.sh` for that address (the published one differs only in the URL), and runs, as the user under test: the installer piped to `sh`, `lfrg --version`, a re-run, `--try` on a fresh git repository with a search for a symbol only it holds (exit 0, its line) and one nobody holds (exit 1), `--try` again, `lanternfish-quickstart destroy --yes`, `--uninstall`, then checks that nothing is left in `HOME` (empty `.local`, `.config`, `.cache` directories are allowed) or in Docker (the image `lanternfish/daemon:<version>`, which uninstall leaves by design, is removed first).
+The workflow's `install-test` jobs run these on the unsigned artifact, with a throwaway key. Run them again here on the signed result, before publishing: it is the first run with the real signature and the real `allowed_signers`.
+
+`ops/install/clean-machine.sh` serves a release over HTTPS on 127.0.0.1 with a throwaway certificate, fills `install.sh` for that address (the published one differs only in the URL), and runs, as the user under test: the installer piped to `sh`, `lfrg --version`, a re-run, `--try` on a fresh git repository with a search for a symbol only it holds (exit 0, its line) and one nobody holds (exit 1), `--try` again, `lanternfish-quickstart destroy --yes`, `--uninstall`, then checks that nothing is left in `HOME`, in `TMPDIR` (where the installer stages its downloads) or in Docker (the image `lanternfish/daemon:<version>`, which uninstall leaves by design, is removed first). `HOME` is compared by name and by the content of every file; `.profile`, `.bashrc` and `.zshrc` are made first when it has none, so an edit of a shell start-up file shows. Empty `.local`, `.local/bin`, `.local/share`, `.local/state`, `.config` and `.cache` directories are allowed; nothing else, empty or not.
 
 ```bash
 ops/install/clean-machine.sh --release <out>/release host            # this machine, a temporary HOME, the client only
@@ -92,11 +96,11 @@ ops/install/clean-machine.sh --release <out>/release container debian --platform
 
 Run `PUBLISH.txt` by hand, in its order, stopping at the first failure:
 
-1. **Assets**: the tag `v<version>` on the release commit, pushed; a draft GitHub release from that tag; every file of `release/` and the image-sources tar uploaded; the release made public; `MANIFEST` and `MANIFEST.sig` downloaded back and compared.
-2. **The installer**, only once the assets are public (it downloads them): `install.sh` and `install.sh.sig` added to the GitHub release; copied to the site at `/install/v<version>/` (immutable: never replaced); `/install.sh` pointed at it with a short-cache redirect; the site deployed; the served bytes compared.
+1. **Assets**: the tag `v<version>` on the release commit, pushed; a draft GitHub release from that tag; the files of `release/` uploaded, except the image archives (below); `install.sh` and `install.sh.sig` attached to the draft too (with immutable releases on, a published release's files are fixed, so everything goes on before it is made public); the release made public; `MANIFEST` and `MANIFEST.sig` downloaded back and compared.
+2. **The installer on the site**, only once the assets are public (it downloads them): `install.sh` and `install.sh.sig` copied to the site at `/install/v<version>/` (immutable: never replaced); `/install.sh` pointed at it with a short-cache redirect; the site deployed; the served bytes compared.
 3. **The formula**, only once the assets are public (Homebrew downloads them): `Formula/lfrg.rb` copied into the tap, committed and pushed.
 
-The image archives contain GPL-licensed Debian packages; their sources are published with them, in step 1. Do not publish the images in any other way.
+The image archives contain GPL-licensed Debian packages. How their sources are offered is not decided yet. Until it is, `PUBLISH.txt` prints the upload of the image archives and of the image-sources tar as held (commented out), and they are not published anywhere; the client and the formula do not need them, but `--try` does not work from such a release. With immutable releases on, they cannot be added after the release is made public.
 
 ## What is manual
 
@@ -106,6 +110,7 @@ The image archives contain GPL-licensed Debian packages; their sources are publi
 - Signing: `release-finish.sh` runs on the maintainer's machine with the key; the workflow never sees it.
 - Every publish command: the tag, the GitHub release and its uploads, the site copy, redirect and deploy, the tap commit and push.
 - Comparing the published bytes with the local ones (the commands are printed).
+- Reading the tap's generator and naming its commit (`--tap-commit`).
 
 ## What has been run, and what has not
 
@@ -119,3 +124,5 @@ Not tested:
 - The publish commands in `PUBLISH.txt`: none has been run.
 - A real release key, including a hardware (`sk-ssh-ed25519`) key: only throwaway Ed25519 keys.
 - `brew install` of a formula written by `release-finish.sh` (the tap's generator has its own tests).
+- The clean-machine tests with `XDG_CONFIG_HOME`, `XDG_STATE_HOME` or `XDG_DATA_HOME` set: every run used the default paths.
+- The Docker before-and-after comparison of `clean-machine-steps.sh` has no Docker-free test; it is exercised only by real `--try` runs.
