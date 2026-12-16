@@ -372,7 +372,10 @@ gets() { grep -c "^GET /$1/" "$SRVLOG" || true; }
 # BUILDX_CONFIG, or ~/.docker/buildx without it. FD_TAG_STEAL=1 has another
 # image take the name as docker tag runs; FD_TAG_SLEEP=before:N or after:N
 # has docker tag wait before or after it names the image; FD_RM_FAIL=1
-# makes image rm fail. Every call is logged to FD_LOG.
+# makes image rm fail. As the engine does, each classic step image has the
+# step before as its parent (the classic build's image has the last step),
+# and image rm also removes the untagged parents that no other image
+# builds on, unless --no-prune. Every call is logged to FD_LOG.
 cat >"$TMP/fakebin/docker" <<'EOF'
 #!/bin/sh
 if [ -z "${FD_STATE:-}" ] && [ -f "${HOME:-/nonexistent}/.fd-env" ]; then . "$HOME/.fd-env"; fi
@@ -455,11 +458,20 @@ case "$*" in
     fi
     case "${FD_TAG_SLEEP:-}" in after:*) sleep "${FD_TAG_SLEEP#*:}" ;; esac ;;
   "image rm "*)
-    i=$(idof "$3") || nosuch "$3"
+    eval "last=\${$#}"
+    i=$(idof "$last") || nosuch "$last"
     [ "${FD_RM_FAIL:-0}" != 1 ] || { echo "Error response from daemon: conflict: unable to delete $i (cannot be forced) - image is being used by running container 0123abcd" >&2; exit 1; }
     [ "$(ntags "sha256:$i")" -le 1 ] || { echo "Error response from daemon: conflict: unable to delete $i (must be forced) - image is referenced in multiple repositories" >&2; exit 1; }
     for t in "$S"/tags/*; do [ -f "$t" ] && [ "$(cat "$t")" = "sha256:$i" ] && { echo "Untagged: ${t##*/}"; rm -f "$t"; }; done
-    rm -f "$S/ids/$i"; echo "Deleted: sha256:$i" ;;
+    rm -f "$S/ids/$i"; echo "Deleted: sha256:$i"
+    if [ "$3" != --no-prune ]; then
+      while [ -f "$S/parent/$i" ]; do
+        pp=$(cat "$S/parent/$i"); rm -f "$S/parent/$i"
+        [ -f "$S/ids/$pp" ] && [ "$(ntags "sha256:$pp")" = 0 ] || break
+        for c in "$S"/parent/*; do [ -f "$c" ] && [ "$(cat "$c")" = "$pp" ] && break 2; done
+        rm -f "$S/ids/$pp"; echo "Deleted: sha256:$pp"; i=$pp
+      done
+    fi ;;
   "buildx build "* | "build "*)
     bx=0; [ "$1" != buildx ] || bx=1
     iid='' plat='' ctx=''
@@ -500,10 +512,11 @@ case "$*" in
             echo "linux|arm64||||||" >"$S/ids/$(hexof "$b")"; echo "sha256:$(hexof "$b")" >"$(tagf "$b")"
           fi
           echo " ---> $(hexof "$b" | cut -c1-12)"
+          mkdir -p "$S/parent"; pa=$(hexof "$b")
           for st in 1 2; do
             si=$(hexof "step$st $(sed -n 's/^ARG LF_VERSION=//p' "$ctx/Dockerfile")")
             [ ! -f "$S/ids/$si" ] || echo " ---> Using cache"
-            echo "linux|arm64||||||" >"$S/ids/$si"
+            echo "linux|arm64||||||" >"$S/ids/$si"; echo "$pa" >"$S/parent/$si"; pa=$si
             echo " ---> $(printf '%s' "$si" | cut -c1-12)"
           done ;;
       esac
@@ -544,6 +557,7 @@ case "$*" in
     [ "${FD_BAD_FACTS:-}" != rev ] || rev=fedcbafedcbafedcbafedcbafedcbafedcbafedc
     i=$(hexof "$ver $com $p")
     [ "${FD_BUILD_FAIL:-}" = noload ] || echo "${p%%/*}|${p#*/}|$user|$ver|$rev|$clabel|$created|$keys" >"$S/ids/$i"
+    [ "$bx" = 1 ] || [ -z "${pa:-}" ] || echo "$pa" >"$S/parent/$i"
     [ "${FD_NAME_BUILT:-0}" != 1 ] || echo "sha256:$i" >"$(tagf someone/else:1)"
     : >"$S/built"
     printf 'sha256:%s' "$i" >"$iid"
@@ -855,7 +869,7 @@ suite() {
   : >"$TMP/docker.log"
   inst good --uninstall
   check "[$SH] uninstall after destroy: the image stays, and how to remove it" 0 "$rc" "$out" "lanternfish/daemon:$V stays in Docker.*docker image rm lanternfish/daemon:$V"
-  check "[$SH] uninstall: says the base image and the build cache may stay too" 0 "$rc" "$out" "Debian base image.*build cache"
+  check "[$SH] uninstall: says the base image and the build cache may stay too, and how to remove each" 0 "$rc" "$out" "Debian base image.*build cache.*docker image rm $BASEREF.*docker builder prune"
   truth "[$SH] uninstall: client, quick start and wrapper are gone, and nothing of the installer's is left" \
     "$([ ! -e "$H/.local/bin/lfrg" ] && [ ! -e "$H/.local/bin/lanternfish-quickstart" ] && [ ! -e "$H/$SHARE" ]; echo $?)"
   truth "[$SH] uninstall runs no docker command; the image is still there" "$([ ! -s "$TMP/docker.log" ] && named; echo $?)"
@@ -926,7 +940,7 @@ suite() {
   newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
   check "[$SH] an image takes the name during the build: left as it is" 0 "$rc" "$out" "appeared.*left as it is"
   truth "[$SH] ... it is not retagged, and the image built here is removed" \
-    "$([ "$(cat "$(E)/tags/lanternfish_daemon_$V")" = "sha256:$(printf other | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64)" ] && ! grep -q '^tag ' "$TMP/docker.log" && grep -q '^image rm sha256:' "$TMP/docker.log" && [ "$(ls "$(E)/ids" | wc -l | tr -d ' ')" = 1 ]; echo $?)"
+    "$([ "$(cat "$(E)/tags/lanternfish_daemon_$V")" = "sha256:$(printf other | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64)" ] && ! grep -q '^tag ' "$TMP/docker.log" && grep -q '^image rm --no-prune sha256:' "$TMP/docker.log" && [ "$(ls "$(E)/ids" | wc -l | tr -d ' ')" = 1 ]; echo $?)"
 
   # --- an image of that name: kept, whatever docker can read of it ---------------
   XENV=(FD_LOADED="lanternfish/daemon:$V" "FD_LOADED_FACTS=linux|arm64||||||")
@@ -1005,8 +1019,8 @@ suite() {
   bfail "another failure" "the image build failed" FD_BUILD_FAIL=other
   bfail "built but not loaded" "not in this Docker engine" FD_BUILD_FAIL=noload
   bfail "an image of another platform" "platform is linux/s390x, not linux/arm64" FD_BAD_FACTS=arch
-  truth "[$SH] build of another platform: that image was removed (docker image rm of its id)" \
-    "$(grep -q '^image rm sha256:' "$TMP/docker.log"; echo $?)"
+  truth "[$SH] build of another platform: that image was removed (docker image rm --no-prune of its id)" \
+    "$(grep -q '^image rm --no-prune sha256:' "$TMP/docker.log"; echo $?)"
   bfail "an image with another created label" "created label is 1, not 1765000000" FD_BAD_FACTS=created
   bfail "an image dated before the release's source date" "created 2001-01-01T00:00:00, before" FD_BAD_FACTS=date
   bfail "an image with a label more" "labels are .*com.example.extra" FD_BAD_FACTS=labels
@@ -1026,6 +1040,12 @@ suite() {
   truth "[$SH] ... the step images are gone: the base is all that is left, nothing written, no temporary directory" \
     "$(only_base && nothing && [ -z "$(ls -A "$TMP/t")" ]; echo $?)"
   truth "[$SH] ... no build cache is claimed (the classic builder keeps its steps as images)" "$(! grep -q 'builder prune' <<<"$out"; echo $?)"
+  XENV=(FD_NOBUILDX=1 FD_BUILD_FAIL=debian); newhome; : >"$TMP/docker.log"
+  s1="$(hx "step1 $V")"; mkdir -p "$(E)/ids" "$(E)/tags" "$(E)/parent"; echo "linux|arm64||||||" >"$(E)/ids/$s1"; echo "$bid" >"$(E)/parent/$s1"
+  inst good --try "$REPOS"
+  check "[$SH] classic build, its first step cached from before: only this build's step image is removed, and counted" 1 "$rc" "$out" "step images (1) are removed"
+  truth "[$SH] ... the step image the engine held before stays (docker image rm --no-prune)" \
+    "$([ -f "$(E)/ids/$s1" ] && [ ! -f "$(E)/ids/$(hx "step2 $V")" ] && grep -q '^image rm --no-prune ' "$TMP/docker.log" && ! grep -qE '^image rm sha256' "$TMP/docker.log"; echo $?)"
   XENV=(FD_NOBUILDX=1 FD_BUILD_FAIL=debian FD_LOADED="$BASEREF"); newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
   check "[$SH] classic build, Debian unreachable, the base there before: the cause named" 1 "$rc" "$out" "could not reach deb.debian.org"
   truth "[$SH] ... no pull is claimed, the base is kept, the steps removed" "$(! grep -q 'pulled' <<<"$out" && only_base; echo $?)"
@@ -1045,6 +1065,13 @@ suite() {
   check "[$SH] the image built cannot be removed: said, with docker's answer and the command" 1 "$rc" "$out" \
     "The image built (sha256:[0-9a-f]*) could not be removed (docker image rm said: Error response from daemon: conflict.*); remove it with: docker image rm sha256:"
   truth "[$SH] ... and it is not said to be removed" "$(! grep -qi 'image built.* is removed' <<<"$out"; echo $?)"
+
+  # a failure once the image is built and named: what the build left is still said
+  newhome; : >"$TMP/docker.log"; : >"$H/afile"
+  XENV=(FD_NOBUILDX=1); inst good --try "$REPOS" --bin-dir "$H/afile/bin"; XENV=()
+  check "[$SH] the build succeeded, then the install fails: it says the base it pulled stays" 1 "$rc" "$(grep 'error:' <<<"$out")" \
+    "could not create $H/afile/bin.*pulled the Debian base image $BASEREF; it stays in Docker, for a re-run (to remove it: docker image rm $BASEREF)"
+  truth "[$SH] ... and it removes nothing: the image is named, its steps stay" "$(named && ! grep -q '^image rm' "$TMP/docker.log"; echo $?)"
 
   # --- the read-back after docker tag; each guard of what is removed, alone --------
   XENV=(FD_TAG_STEAL=1); newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
@@ -1419,6 +1446,7 @@ b"
   newhome; XENV=(FQ_UP_RC=3)
   inst good --try "$REPOS"
   check "[$SH] up fails: the files stay and the message says how to resume" 3 "$rc" "$out" "lanternfish-quickstart up --repos $REPOS"
+  check "[$SH] ... and says the build cache stays" 3 "$rc" "$(grep 'did not start' <<<"$out")" "Docker's build cache keeps what the build fetched.*docker builder prune"
   XENV=()
   g="$(gets good)"
   inst good --try "$REPOS"

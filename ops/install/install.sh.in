@@ -402,6 +402,11 @@ lf_die() {
   if [ "${lf_in_build:-0}" = 1 ]; then
     lf_after_build
     [ -z "$lf_after" ] || lf_m="${lf_m%.}. $lf_after"
+  elif [ "${lf_built:-0}" = 1 ]; then
+    # The build succeeded, later a step failed: what the build left stays.
+    lf_built=0
+    lf_stays
+    [ -z "$lf_stays" ] || lf_m="${lf_m%.}. $lf_stays"
   fi
   printf 'lanternfish-install: error: %s\n' "$lf_m" >&2
   exit 1
@@ -648,7 +653,9 @@ lf_show_facts() {
 
 # Removes the image this run built (lf_built_id: an id the engine did not
 # hold before the build) if nothing names it, once (lf_built_id is
-# cleared), and says in lf_gone what happened to it.
+# cleared), and says in lf_gone what happened to it. --no-prune: docker
+# would also remove the untagged parents (the classic builder's steps),
+# among them steps the engine held before the build.
 lf_rm_built() {
   lf_rb=${lf_built_id:-}
   lf_built_id=''
@@ -656,7 +663,7 @@ lf_rm_built() {
   if lf_rt=$(lf_dk image inspect --format '{{len .RepoTags}}' "$lf_rb" 2>&1 </dev/null); then
     if [ "$lf_rt" != 0 ]; then
       lf_gone="The image built ($lf_rb) is left as it is: something names it now."
-    elif lf_re=$(lf_dk image rm "$lf_rb" 2>&1 >/dev/null </dev/null); then
+    elif lf_re=$(lf_dk image rm --no-prune "$lf_rb" 2>&1 >/dev/null </dev/null); then
       lf_gone="The image built ($lf_rb) is removed."
     else
       lf_gone="The image built ($lf_rb) could not be removed (docker image rm said: $(printf '%s' "$lf_re" | tr '\n' ' ' | lf_clean_lines)); remove it with: docker image rm $lf_rb."
@@ -671,7 +678,8 @@ lf_rm_built() {
 # After a failure those are removed: the ones of this build's output that
 # the engine did not hold before the build and that nothing names, the
 # last step first (docker refuses to remove an image another one builds
-# on). Adds to lf_gone what happened.
+# on), each alone (--no-prune: never a parent with it). Adds to lf_gone
+# what happened.
 lf_rm_steps() {
   [ "$lf_builder" = classic ] && [ -f "$lf_tmp/build.log" ] || return 0
   if ! lf_dk image ls --all --quiet --no-trunc >"$lf_tmp/ids-after" 2>/dev/null </dev/null; then
@@ -691,7 +699,7 @@ lf_rm_steps() {
   lf_n=0 lf_kept=''
   for lf_s in $lf_steps; do
     [ "$(lf_dk image inspect --format '{{len .RepoTags}}' "$lf_s" 2>/dev/null </dev/null)" = 0 ] || continue
-    if lf_dk image rm "$lf_s" >/dev/null 2>&1 </dev/null; then
+    if lf_dk image rm --no-prune "$lf_s" >/dev/null 2>&1 </dev/null; then
       lf_n=$((lf_n + 1))
     else
       lf_kept="$lf_kept $lf_s"
@@ -728,15 +736,26 @@ lf_after_build() {
     lf_rm_built
     lf_rm_steps
   fi
-  lf_after=${lf_gone# }
+  lf_stays
+  lf_after="${lf_gone# } $lf_stays"
+  lf_after=${lf_after# }
+  lf_after=${lf_after% }
+}
+
+# What a build of this run leaves in Docker for a re-run (lf_stays), each
+# with the command that removes it: the Debian base image, when the build
+# pulled it (it is there now and was not before), and buildx's build
+# cache. Said in every failure message once a build has started, also
+# after it succeeded (lf_built).
+lf_stays() {
+  lf_stays=''
   case "${lf_base_before:-unknown}:$(lf_base_state)" in
-    absent:there) lf_after="$lf_after The build pulled the Debian base image $LF_BASE_IMAGE; it stays in Docker, for a re-run (to remove it: docker image rm $LF_BASE_IMAGE)." ;;
+    absent:there) lf_stays="The build pulled the Debian base image $LF_BASE_IMAGE; it stays in Docker, for a re-run (to remove it: docker image rm $LF_BASE_IMAGE)." ;;
     there:* | *:absent) ;;
-    *) lf_after="$lf_after If the build pulled the Debian base image $LF_BASE_IMAGE, it stays in Docker (docker image ls shows it; to remove it: docker image rm $LF_BASE_IMAGE)." ;;
+    *) lf_stays="If the build pulled the Debian base image $LF_BASE_IMAGE, it stays in Docker (docker image ls shows it; to remove it: docker image rm $LF_BASE_IMAGE)." ;;
   esac
   [ "$lf_builder" != buildx ] ||
-    lf_after="$lf_after Docker's build cache keeps what the build fetched and the steps it finished, for a re-run (docker builder du shows it; to remove it: docker builder prune)."
-  lf_after=${lf_after# }
+    lf_stays="${lf_stays:+$lf_stays }Docker's build cache keeps what the build fetched and the steps it finished, for a re-run (docker builder du shows it; to remove it: docker builder prune)."
 }
 
 # The UTC time of the Unix time $1, as YYYY-MM-DDTHH:MM:SS.
@@ -1236,6 +1255,10 @@ lf_interrupted() {
     else
       lf_after_build
     fi
+  elif [ "${lf_built:-0}" = 1 ]; then
+    lf_built=0
+    lf_stays
+    lf_after=$lf_stays
   fi
   lf_now=$(lf_in_place)
   lf_cleanup
@@ -1250,7 +1273,7 @@ lf_interrupted() {
     install:*)
       printf 'lanternfish-install: interrupted (%s) while installing; in place: %s. Nothing was started. Run this installer again to continue%s\n' "$1" "$lf_now" "$lf_aft" >&2 ;;
     up:*)
-      printf 'lanternfish-install: interrupted (%s) while the quick start was starting; installed: %s. The quick start may be partly started (lanternfish-quickstart status shows it): run this installer again to continue\n' "$1" "${lf_now:-what an earlier run put in place}" >&2 ;;
+      printf 'lanternfish-install: interrupted (%s) while the quick start was starting; installed: %s. The quick start may be partly started (lanternfish-quickstart status shows it): run this installer again to continue%s\n' "$1" "${lf_now:-what an earlier run put in place}" "$lf_aft" >&2 ;;
     *)
       printf 'lanternfish-install: interrupted (%s)\n' "$1" >&2 ;;
   esac
@@ -1462,12 +1485,13 @@ lf_build_image() {
   # it off an image that took it meanwhile.
   if lf_image_id "$lf_image_name" "Nothing was installed and nothing was started"; then
     if [ "$lf_fid" = "$lf_iid" ]; then
-      lf_in_build=0 lf_built_id=''
+      lf_in_build=0 lf_built_id='' lf_built=1
       lf_say "note: $lf_image_name already names the image built ($lf_iid)"
       return 0
     fi
     lf_image_facts "$lf_fid" && lf_known=$(lf_show_facts) || lf_known="its facts could not be read"
     lf_after_build
+    lf_built=1
     lf_say "note: an image named $lf_image_name appeared in this Docker engine during the build ($lf_fid: $lf_known); it is left as it is, and the quick start uses it. $lf_after"
     return 0
   fi
@@ -1479,7 +1503,7 @@ lf_build_image() {
   # and the tag is as short as two docker calls. Read the name back.
   lf_image_id "$lf_image_name" "Nothing was installed and nothing was started" && [ "$lf_fid" = "$lf_iid" ] ||
     lf_die "after docker tag, $lf_image_name does not name the image built (another image took the name at the same moment); that image is left as it is. Nothing was installed and nothing was started"
-  lf_in_build=0 lf_built_id=''
+  lf_in_build=0 lf_built_id='' lf_built=1
   lf_say "built         $lf_image_name ($lf_iid)"
 }
 
@@ -1523,7 +1547,9 @@ lf_run_up() {
   ) </dev/null
   lf_rc=$?
   if [ "$lf_rc" != 0 ]; then
-    printf 'lanternfish-install: error: the quick start did not start (exit %s; its message is above). Everything is installed: fix what it says, then run: lanternfish-quickstart %s (or this installer again)\n' "$lf_rc" "$lf_up_args" >&2
+    lf_stays=''
+    [ "${lf_built:-0}" != 1 ] || lf_stays
+    printf 'lanternfish-install: error: the quick start did not start (exit %s; its message is above). Everything is installed: fix what it says, then run: lanternfish-quickstart %s (or this installer again)%s\n' "$lf_rc" "$lf_up_args" "${lf_stays:+. $lf_stays}" >&2
     exit "$lf_rc"
   fi
 }
@@ -1619,7 +1645,7 @@ ${lf_v##*/}" ;;
     lf_say "note: the Docker image lanternfish/daemon:$lf_v stays in Docker (this script runs no docker command to uninstall); remove it with: docker image rm lanternfish/daemon:$lf_v"
   done
   [ -z "$lf_versions" ] ||
-    lf_say "note: Docker may also keep the Debian base image the build pulled ($LF_BASE_IMAGE) and the build cache; docker image ls and docker builder du show them, docker builder prune removes the cache"
+    lf_say "note: Docker may also keep the Debian base image the build pulled ($LF_BASE_IMAGE) and the build cache; docker image ls and docker builder du show them; docker image rm $LF_BASE_IMAGE removes the base image, docker builder prune the build cache"
   lf_say "uninstall done (no shell start-up file was ever edited)"
 }
 
