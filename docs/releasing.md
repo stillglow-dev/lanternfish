@@ -45,15 +45,19 @@ GitHub dispatches a workflow only when a file of that name is on the default bra
 | `linux` (amd64) | `ubuntu-24.04` | `scripts/release.sh --platform linux/amd64 --image`: server and static client tarballs, the quick-start archive; the image loaded on the runner only, for the offline container smoke and the unit check; `lfrg --version`; the MANIFEST fragment |
 | `linux` (arm64) | `ubuntu-24.04-arm` | the same, natively on arm64 |
 | `macos` | `macos-15` (Apple silicon) | `scripts/release.sh --platform darwin/arm64`: the macOS client |
+| `assemble-linux` | `ubuntu-24.04` | as soon as both Linux builds are done, without the macOS build: the base-index check, then `release-manifest.sh assemble --partial` and `verify --partial` over the two Linux fragments, into a **PARTIAL** release (below) |
 | `assemble` | `ubuntu-24.04` | first `ops/release/check-base-index.py` on the raw bytes of `docker buildx imagetools inspect --raw` of the pinned base (`ops/release/runtime.digest`): they must hash to the pinned digest and be an index with linux/amd64 and linux/arm64 images, the two platforms `install.sh --try` builds for; then `scripts/release-manifest.sh assemble --complete` and `verify --complete` over the three fragments |
-| `install-test` | all three | `ops/install/clean-machine.sh` on the result (below), with a throwaway key made in the job |
+| `install-test` | `ubuntu-24.04`, `ubuntu-24.04-arm` | `ops/install/clean-machine.sh` on the PARTIAL release (Linux: the runner's Docker and Debian and Ubuntu containers), with a throwaway key made in the job. It does not wait for the macOS build |
+| `install-test-macos` | `macos-15` | the same, the client only, on the complete release |
 | `homebrew-test` | `ubuntu-24.04` (x86-64), `ubuntu-24.04-arm`, `macos-15` | `ops/release/homebrew-test.sh local`: the formula made from this run's `MANIFEST` by the tap's generator, installed with the runner's Homebrew, tested, uninstalled (below) |
 | `homebrew-published` | the same three | only with the input `published_formula`: the live tap's formula, installed, tested, uninstalled (below) |
 
-The result is one artifact, `lanternfish-<version>-unsigned-<commit>`, kept 7 days:
+The complete release is one artifact, `lanternfish-<version>-unsigned-<commit>`, kept 7 days:
 
 - `release/`: `MANIFEST` and every file it lists (no signature);
 - `logs/`.
+
+**A partial release is never a release.** GitHub can have no macOS runner for hours, and the Linux install tests need only the Linux builds, so `assemble-linux` assembles those alone, in a second artifact, `lanternfish-<version>-PARTIAL-linux-only-<commit>`: `release-partial/` (never `release/`), `PARTIAL.txt` and `logs/`. Everything says so: the artifact's name, the directory's name, `release-manifest.sh verify --partial` printing `PARTIAL: no macOS client, not a release`, and the job's summary. `--partial` takes exactly the two Linux builds and the quick-start archive and refuses a macOS file or an image archive; `assemble --complete` and `verify --complete` refuse it (no macOS client), and so does `release-finish.sh` (it needs `release/` of a complete release). The Homebrew jobs wait for the complete release instead: the tap's generator needs the macOS client's line in the `MANIFEST`.
 
 A release carries no Docker image and no Debian package. `install.sh --try` builds `lanternfish/daemon:<version>` on the user's own Docker engine from the signed server archive (the Debian base pinned by digest, git, ca-certificates and tini from Debian, the release's binaries copied in), so neither an image archive nor the sources of the image's packages is built, kept or published; `verify --complete` refuses a release that lists an image archive. `scripts/release.sh --image-archive` and `scripts/release-image-sources.sh` stay for an offline hand-over only (a site without access to Debian's mirrors, given an image archive and its sources directly; `LF_IMAGE_DIR` in the installer), never for a public release.
 
@@ -64,13 +68,31 @@ Inputs: `reproducible` (build each Linux target twice and require identical `SHA
 `homebrew-test` (after `assemble`, beside `install-test`) and `homebrew-published` run `ops/release/homebrew-test.sh` on a real Homebrew on x86-64 Linux, arm64 Linux and Apple silicon macOS. GitHub's runner images have Homebrew (7.0.x in December 2026): on the Linux images at `/home/linuxbrew/.linuxbrew`, not on `PATH` (the runner-images readme says so and gives the `shellenv` line); on macOS at `/opt/homebrew`. The script runs the `brew` at those known places, checks that it reports the prefix it was found under, and never runs a `brew` from `PATH`. Every `brew` command runs with a `HOME`, a cache and a config directory made for the run and removed at the end.
 
 - `local` (the default; job `homebrew-test`): the tap's generator, `scripts/gen-lfrg-formula.py` of `stillglow-dev/homebrew-tap`, is checked out at the commit named by `TAP_COMMIT` at the top of the workflow (a full commit id; it is another repository's code, so it is pinned by hand like `--tap-commit` of `release-finish.sh`, and the script refuses a tap checkout at another commit or with changes). It makes the formula from this run's `MANIFEST` with the base URL `https://127.0.0.1:<port>/v<version>`, where the script serves the release's files over HTTPS with a throwaway certificate that only this `brew` trusts (`HOMEBREW_CURLRC`). The formula goes into a tap of its own, `lf-ci/local`, and is installed by its full name. Then: `lfrg --version` prints `lfrg <version>`, `brew test`, the licence files are in the keg, `brew uninstall`, `brew untap`, and nothing named `lfrg` or `lanternfish` is left under the Homebrew prefix (Homebrew's own lock file for the formula excepted), in the tap directory, in `brew list` or in the trust file. The machine must start without that tap or formula.
-- `published` (job `homebrew-published`, input `published_formula`): `brew install stillglow-dev/tap/lfrg` from the live tap, `lfrg --version` equal to the version `brew info` reports for the formula, `brew test`, uninstall, untap, nothing left. No `build`, `assemble` or `install-test` job runs then (they skip), so the live tap can be checked at any time, on x86-64 Linux as well:
+- `published` (job `homebrew-published`, input `published_formula`): `brew install stillglow-dev/tap/lfrg` from the live tap, `lfrg --version` equal to the version `brew info` reports for the formula, `brew test`, uninstall, untap, nothing left. No build, assemble or install-test job runs then (they skip), so the live tap can be checked at any time, on x86-64 Linux as well:
 
   ```bash
   gh workflow run release-amd64.yml --ref main -f published_formula=true
   ```
 
 Both only read: the published mode reads the public tap, and nothing is pushed or signed. A failing command stops the step (the workflow's shell is `bash -eo pipefail`, so the `| tee` keeps the script's status), and `scripts/test_release_workflow.py` checks that nothing in these jobs can hide a failure and runs the script against a fake `brew` that fails, leaves files behind or reports another prefix.
+
+#### When no macOS runner comes
+
+If the `macos` job is still waiting for a runner, the Linux jobs and the Linux install tests run anyway. To finish without it, build the macOS client by hand on an Apple silicon Mac and assemble the complete release yourself from the workflow's Linux fragments (kept 3 days) plus that one. What the tools already enforce: `release.sh` refuses a dirty tree (`--allow-dirty` marks the version `-dirty`), and `release-manifest.sh assemble` refuses inputs that name two commits or two versions, a `-dirty` version, a target given twice and a quick-start archive that differs; `--complete` then refuses a release that lacks any asset. From a clean checkout of the same commit the workflow ran on (`git status` empty):
+
+```bash
+git switch --detach <commit the workflow ran on>
+scripts/release.sh --platform darwin/arm64            # writes dist/<version>/darwin-arm64
+gh run download <run id> -n fragment-linux-amd64 -D ~/frag/linux-amd64
+gh run download <run id> -n fragment-linux-arm64 -D ~/frag/linux-arm64
+scripts/release-manifest.sh assemble --complete --out ~/release-<version>/release \
+  ~/frag/linux-amd64/fragment ~/frag/linux-arm64/fragment dist/<version>/darwin-arm64
+scripts/release-manifest.sh verify --complete ~/release-<version>/release
+```
+
+Then continue at step 4 with `~/release-<version>` as the artifact directory. `release-finish.sh` checks again that this checkout is the commit every `BUILDINFO` names.
+
+Say plainly what this is: **that macOS client was built on the maintainer's own machine, not on a clean hosted runner.** Its toolchain, SDK and environment are whatever that Mac has, nobody else can reproduce its environment, and it was not run through `install-test-macos` or the Homebrew jobs. Run the macOS clean-machine test (step 5) on it before publishing, and note in the release notes that the macOS client was built locally.
 
 ### 3. Download
 
@@ -95,7 +117,7 @@ The output directory holds `release/` (the GitHub release's files, `MANIFEST.sig
 
 ### 5. Clean-machine tests
 
-The workflow's `install-test` jobs run these on the unsigned artifact, with a throwaway key. Run them again here on the signed result, before publishing: it is the first run with the real signature and the real `allowed_signers`.
+The workflow's `install-test` jobs (Linux, on the partial release) and `install-test-macos` run these on the unsigned artifacts, with a throwaway key. Run them again here on the signed result, before publishing: it is the first run with the real signature and the real `allowed_signers`.
 
 `ops/install/clean-machine.sh` serves a release over HTTPS on 127.0.0.1 with a throwaway certificate, fills `install.sh` for that address (the published one differs only in the URL), and runs, as the user under test: the installer piped to `sh`, `lfrg --version`, a re-run, `--try` on a fresh git repository with a search for a symbol only it holds (exit 0, its line) and one nobody holds (exit 1), `--try` again, `lanternfish-quickstart destroy --yes`, `--uninstall`, then checks that nothing is left in `HOME`, in `TMPDIR` (where the installer stages its downloads) or in Docker (the image `lanternfish/daemon:<version>`, which uninstall leaves by design, is removed first). `--try` builds that image on the engine under test, so two things stay by design and are named in the output rather than ignored: the Debian base image the installer pins (`LF_BASE_IMAGE` in the `install.sh` served), when the build pulled it, and BuildKit's build cache, with its size from `docker builder du` (without buildx the installer builds with the classic builder, which keeps no cache apart from images, and those are compared). Any other image, container, volume or network that differs fails, and so does a docker listing that does not answer. `HOME` is compared by name and by the content of every file; `.profile`, `.bashrc` and `.zshrc` are made first when it has none, so an edit of a shell start-up file shows. Empty `.local`, `.local/bin`, `.local/share`, `.local/state`, `.config` and `.cache` directories are allowed; nothing else, empty or not.
 

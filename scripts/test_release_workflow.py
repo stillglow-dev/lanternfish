@@ -157,7 +157,63 @@ class ReleaseWorkflow(unittest.TestCase):
     def test_runs_the_clean_machine_tests(self):
         c = self.jobs.get("install-test", "")
         self.assertIn("ops/install/clean-machine.sh", c)
-        self.assertRegex(c, r"needs: assemble")
+        self.assertRegex(c, r"(?m)^    needs: assemble-linux$")
+        m = self.jobs.get("install-test-macos", "")
+        self.assertIn("ops/install/clean-machine.sh", m)
+        self.assertRegex(m, r"(?m)^    needs: assemble$")
+
+    def needs(self, job, seen=None):
+        """Every job a job waits for, directly or not."""
+        seen = set() if seen is None else seen
+        m = re.search(r"(?m)^    needs: (.+)$", self.jobs[job])
+        if m:
+            for n in re.findall(r"[a-z][a-z0-9-]*", m.group(1)):
+                if n not in seen:
+                    seen.add(n)
+                    self.needs(n, seen)
+        return seen
+
+    def test_the_linux_install_tests_do_not_wait_for_macos(self):
+        # GitHub can have no macOS runner for hours: what needs only Linux
+        # must not wait for the macOS build.
+        self.assertEqual(self.needs("install-test"), {"assemble-linux", "linux"})
+        self.assertEqual(self.needs("assemble-linux"), {"linux"})
+        c = self.jobs["install-test"]
+        self.assertNotIn("macos", c)
+        self.assertEqual(sorted(set(re.findall(r"(?m)^\s+- runner: (\S+)$", c))), ["ubuntu-24.04", "ubuntu-24.04-arm"])
+        m = self.jobs["install-test-macos"]
+        self.assertRegex(m, r"(?m)^    runs-on: macos-15$")
+        self.assertIn("needs.assemble.outputs.artifact", m)
+        self.assertEqual(self.needs("install-test-macos"), {"assemble", "linux", "macos"})
+
+    def test_the_partial_assembly_is_marked_partial_everywhere(self):
+        a = self.jobs.get("assemble-linux", "")
+        self.assertRegex(a, r"(?m)^    needs: linux$")
+        self.assertIn("release-manifest.sh assemble --partial --out \"$A/release-partial\"", a)
+        self.assertIn("release-manifest.sh verify --partial \"$A/release-partial\"", a)
+        # never complete, and never in a directory called release
+        code = "\n".join(l for l in a.splitlines() if not l.lstrip().startswith("#"))
+        self.assertNotIn("--complete", code)
+        self.assertNotRegex(code, r"\$A/release[\"/ ]")
+        self.assertRegex(a, r"artifact=lanternfish-\$\{VERSION\}-PARTIAL-linux-only-\$\{SHA\}")
+        self.assertIn("PARTIAL", a.split("- name: summary")[1])
+        self.assertIn("not a release", a)
+        # the Linux install tests use that artifact and that directory
+        c = self.jobs["install-test"]
+        self.assertIn("needs.assemble-linux.outputs.artifact", c)
+        self.assertIn("rel/release-partial", c)
+        self.assertNotIn("needs.assemble.outputs", c)
+
+    def test_the_complete_assembly_stays_complete_and_unmarked(self):
+        a = self.jobs["assemble"]
+        self.assertNotIn("PARTIAL", a)
+        self.assertNotIn("--partial", a)
+        self.assertRegex(a, r"artifact=lanternfish-\$\{VERSION\}-unsigned-\$\{SHA\}")
+        self.assertRegex(a, r"(?m)^    needs: \[linux, macos\]$")
+
+    def test_the_homebrew_jobs_need_the_complete_release(self):
+        # The tap's generator refuses a MANIFEST without the macOS client.
+        self.assertRegex(self.jobs["homebrew-test"], r"(?m)^    needs: assemble$")
 
 
 HB_SCRIPT = ROOT / "ops" / "release" / "homebrew-test.sh"

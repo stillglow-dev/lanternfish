@@ -27,7 +27,15 @@
 #             --complete refuses one). One artifact,
 #             lanternfish-<version>-unsigned-<sha>, kept 7 days: release/,
 #             logs/.
-#   install-test  the clean-machine install tests on that artifact
+#   assemble-linux  as soon as both Linux builds are done, without waiting
+#             for the macOS build: the two Linux fragments assembled as a
+#             PARTIAL release (release-manifest.sh assemble --partial), in
+#             an artifact named lanternfish-<version>-PARTIAL-linux-only-
+#             <sha> holding release-partial/. Never a release: see the job.
+#   install-test  the Linux clean-machine install tests on that PARTIAL
+#             artifact (install-test-macos runs the macOS one on the
+#             complete release, below). The clean-machine install tests on
+#             the artifact
 #             (ops/install/clean-machine.sh): the installer piped from a
 #             local HTTPS server, the client, --try with a real repository
 #             and a search, a re-run, uninstall with nothing left. The
@@ -328,8 +336,72 @@ jobs:
           if-no-files-found: error
           path: ${{ runner.temp }}/artifact/
 
+  assemble-linux:
+    # The Linux builds alone, assembled as a PARTIAL release (no macOS
+    # client) so the Linux install tests need not wait for the macOS
+    # build: GitHub can have no macOS runner for hours. It is never a
+    # release: its artifact is named PARTIAL, its directory is
+    # release-partial (not release), its manifest check prints
+    # `PARTIAL: no macOS client, not a release`, and `assemble --complete`
+    # and release-finish.sh both refuse it.
+    needs: linux
+    if: ${{ !inputs.published_formula }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      artifact: ${{ steps.name.outputs.artifact }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: version and artifact name (PARTIAL)
+        id: name
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          VERSION="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "artifact=lanternfish-${VERSION}-PARTIAL-linux-only-${SHA}" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: fragment-linux-*
+          path: ${{ runner.temp }}/in
+      - name: base image index (ops/release/runtime.digest covers linux/amd64 and linux/arm64)
+        run: |
+          mkdir -p "$RUNNER_TEMP/artifact/logs"
+          REF="$(cat ops/release/runtime.digest)"
+          docker buildx imagetools inspect --raw "$REF" >"$RUNNER_TEMP/base-index.json"
+          python3 -I ops/release/check-base-index.py "$REF" "$RUNNER_TEMP/base-index.json" 2>&1 | tee "$RUNNER_TEMP/artifact/logs/base-index.txt"
+      - name: assemble and verify the PARTIAL release (Linux only)
+        run: |
+          IN="$RUNNER_TEMP/in" A="$RUNNER_TEMP/artifact"
+          mkdir -p "$A/logs"
+          for f in linux-amd64 linux-arm64; do
+            [ -f "$IN/fragment-$f/fragment/MANIFEST" ] || { echo "no fragment from $f" >&2; exit 1; }
+          done
+          echo "PARTIAL: Linux builds only, no macOS client: not a release. The release finish step refuses it; the complete release is the artifact named -unsigned-." >"$A/PARTIAL.txt"
+          scripts/release-manifest.sh assemble --partial --out "$A/release-partial" \
+            "$IN/fragment-linux-amd64/fragment" "$IN/fragment-linux-arm64/fragment" \
+            2>&1 | tee "$A/logs/assemble-partial.txt"
+          scripts/release-manifest.sh verify --partial "$A/release-partial" 2>&1 | tee -a "$A/logs/assemble-partial.txt"
+      - name: summary
+        if: always()
+        run: |
+          A="$RUNNER_TEMP/artifact"
+          { echo "PARTIAL release ${VERSION} at ${GITHUB_SHA}: Linux builds only, no macOS client, not a release"
+            ls -l "$A/release-partial" 2>&1
+          } | tee "$A/logs/summary.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: ${{ steps.name.outputs.artifact }}
+          retention-days: 7
+          if-no-files-found: error
+          path: ${{ runner.temp }}/artifact/
+
   install-test:
-    needs: assemble
+    # Linux: on the PARTIAL assembly (needs only the Linux builds).
+    needs: assemble-linux
     if: ${{ inputs.install_tests }}
     strategy:
       fail-fast: false
@@ -347,9 +419,29 @@ jobs:
             mode: container debian
           - runner: ubuntu-24.04-arm
             mode: container ubuntu
-          - runner: macos-15
-            mode: host
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.assemble-linux.outputs.artifact }}
+          path: ${{ runner.temp }}/rel
+      - name: clean-machine install test
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          # MODE is one of the fixed matrix values above, split on purpose.
+          # shellcheck disable=SC2086
+          ops/install/clean-machine.sh --release "$RUNNER_TEMP/rel/release-partial" --throwaway-key $MODE
+
+  install-test-macos:
+    # macOS: the client only, on the complete release.
+    needs: assemble
+    if: ${{ inputs.install_tests }}
+    runs-on: macos-15
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -360,12 +452,7 @@ jobs:
           name: ${{ needs.assemble.outputs.artifact }}
           path: ${{ runner.temp }}/rel
       - name: clean-machine install test
-        env:
-          MODE: ${{ matrix.mode }}
-        run: |
-          # MODE is one of the fixed matrix values above, split on purpose.
-          # shellcheck disable=SC2086
-          ops/install/clean-machine.sh --release "$RUNNER_TEMP/rel/release" --throwaway-key $MODE
+        run: ops/install/clean-machine.sh --release "$RUNNER_TEMP/rel/release" --throwaway-key host
 
   homebrew-test:
     needs: assemble
