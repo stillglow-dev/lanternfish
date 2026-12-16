@@ -726,7 +726,7 @@ listen = "127.0.0.1:18765"
 
 [auth]
 mode = "static"
-static_tokens = "/etc/lanternfish/secrets/tokens.json"
+static_tokens = "/run/credentials/lanternfish.service/tokens.json"
 
 [[host]]
 id = "github"

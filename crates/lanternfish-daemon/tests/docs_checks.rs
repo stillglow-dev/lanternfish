@@ -859,6 +859,47 @@ fn quickstart_team_overlay_rules() {
     assert!(base.contains("- \"127.0.0.1:${LF_PORT:?LF_PORT is not set}:18765\""));
 }
 
+/// §1.2 (systemd): the service user cannot enter the root-only secrets
+/// directory, so the static token file is named by its credential path, and
+/// the install steps do not check the config as root: the credential exists
+/// only while the service runs, and root's pass says nothing about what the
+/// service user can read. The unit's `ExecStartPre` is the check.
+#[test]
+fn operator_guide_systemd_secrets_are_credentials() {
+    let md = guide();
+    let start = md.find("\n### 1.2 ").expect("guide §1.2");
+    let len = md[start + 1..].find("\n### ").expect("guide §1.3");
+    let section = &md[start..start + 1 + len];
+    let steps = fenced(section, "bash").concat();
+    assert!(steps.contains("systemctl enable --now lanternfish"));
+    assert!(
+        !steps.contains("check-config"),
+        "§1.2 tells the operator to run check-config by hand, as root"
+    );
+    assert!(
+        section.contains("static_tokens = \"/run/credentials/lanternfish.service/tokens.json\""),
+        "§1.2 does not name the token file's credential path"
+    );
+    assert!(
+        section.contains("change every one of them (the token file, `ops.token`,"),
+        "§1.2 does not say that every /etc secret path of §2 changes"
+    );
+    // One config, one way to reach its secrets: an example that names a
+    // credential path names no path the service user cannot read.
+    for doc in ["docs/operator-guide.md", "docs/reference-config.md"] {
+        for block in fenced(&read(doc), "toml") {
+            assert!(
+                !(block.contains("/run/credentials/")
+                    && block.contains("/etc/lanternfish/secrets/")),
+                "{doc}: an example mixes credential and /etc secret paths:\n{block}"
+            );
+        }
+    }
+    let unit = read("ops/release/lanternfish.service");
+    assert!(unit.contains("ExecStartPre=/usr/local/bin/lanternfish-daemon check-config "));
+    assert!(unit.contains("LoadCredential=tokens.json:/etc/lanternfish/secrets/tokens.json"));
+}
+
 /// `compose.deploy.yaml`: check-config gates the start, `/backup` is
 /// writable, and the hardening of §1.3 is kept.
 #[test]
