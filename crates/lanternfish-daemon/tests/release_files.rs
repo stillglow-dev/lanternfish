@@ -507,6 +507,7 @@ fn quickstart_files_in_the_release() {
         "compose.repos.yaml",
         "compose.team.yaml",
         "compose.deploy.yaml",
+        "compose.v6.yaml",
     ] {
         assert!(
             inner.contains(&format!("ops/quickstart/{f}")),

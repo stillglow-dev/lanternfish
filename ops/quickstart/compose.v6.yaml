@@ -1,0 +1,10 @@
+# lanternfish quick start, solo (`quickstart.sh up` without --team): the
+# daemon's port on the host's IPv6 loopback, [::1], beside compose.yaml's
+# 127.0.0.1. quickstart.sh adds this file when the host has ::1 (and the
+# engine can publish there). ::1 is loopback: the set of programs that can
+# reach the port does not grow. Never used with compose.team.yaml.
+
+services:
+  net:
+    ports:
+      - "[::1]:${LF_PORT:?LF_PORT is not set}:18765"

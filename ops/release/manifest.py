@@ -90,6 +90,7 @@ QUICKSTART_FILES = {
     "compose.repos.yaml": 0o644,
     "compose.team.yaml": 0o644,
     "compose.deploy.yaml": 0o644,
+    "compose.v6.yaml": 0o644,
     "operator-guide.md": 0o644,
     "LICENSE": 0o644,
     "NOTICE": 0o644,

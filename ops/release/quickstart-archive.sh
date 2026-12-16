@@ -8,7 +8,8 @@
 # lanternfish-quickstart-<VERSION>/ holding:
 #   quickstart.sh        0755, LF_VERSION_DEFAULT stamped with VERSION
 #   compose.yaml, compose.repos.yaml, compose.team.yaml,
-#   compose.deploy.yaml  0644, the files quickstart.sh runs beside it
+#   compose.deploy.yaml, compose.v6.yaml  0644, the files quickstart.sh
+#   runs beside it
 #   operator-guide.md, LICENSE, NOTICE   0644
 # from the checkout at ROOT. Nothing else: no binary, no image.
 #
@@ -39,7 +40,7 @@ fi
 [[ -d "$OUT" ]] || die "$OUT is not a directory"
 
 Q="lanternfish-quickstart-$V"
-FILES=(compose.yaml compose.repos.yaml compose.team.yaml compose.deploy.yaml)
+FILES=(compose.yaml compose.repos.yaml compose.team.yaml compose.deploy.yaml compose.v6.yaml)
 
 stage() { # DIR: write DIR/$Q
   local d="$1/$Q" f

@@ -518,5 +518,75 @@ run "$d" up --url "$URL" --port 47765
 calls_has "$d" ' init quickstart init .* --rotate-token'; check "before TLS: up runs init with --rotate-token" $?
 has "$d/out" "This quick start now serves https with its own certificate, and the sign-in"; check "before TLS: up prints the move text" $? "$(tail -3 "$d/out")"
 
+# ---------------------------------------------------------------- [::1] and a held port
+
+v6_in_up() { grep -E ' up -d ' "$1/fake/calls" | sed -n "${2:-1}p" | grep -q 'compose\.v6\.yaml'; }
+
+d="$(new v6-yes)"
+: >"$d/fake/v6"
+run "$d" up --url "$URL" --port 47765
+v6_in_up "$d"; check "v6: with ::1 on the host, compose.v6.yaml is in the compose files" $?
+d="$(new v6-no)"
+run "$d" up --url "$URL" --port 47765
+! v6_in_up "$d"; check "v6: without ::1, it is not" $?
+
+# The engine refuses the [::1] publish: started on 127.0.0.1 alone, said once, kept.
+d="$(new v6-refused)"
+solo_state "$d"
+: >"$d/fake/v6"; : >"$d/fake/v6refuse"
+run "$d" start
+[[ "$(cat "$d/rc")" == 0 ]]; check "v6: a refused [::1] publish still starts" $? "$(tail -3 "$d/out")"
+v6_in_up "$d" 1 && ! v6_in_up "$d" 2; check "v6: tried with [::1], then on 127.0.0.1 alone" $?
+has "$d/out" "this Docker engine cannot publish on [::1]; the quick start listens on 127.0.0.1 only (use https://127.0.0.1:47765/, not localhost)"
+check "v6: the note" $?
+[[ "$(cat "$d/state/qs-test/v6" 2>/dev/null)" == off ]]; check "v6: off is kept" $?
+rm -f "$d/fake/running" "$d/fake/calls"
+run "$d" start
+! v6_in_up "$d" && ! has "$d/out" "cannot publish on [::1]"; check "v6: the next start leaves it off and says nothing" $?
+
+# A port held by another program, as the engine reports it: named, no fallback.
+for a in '[::1]' 127.0.0.1; do
+  d="$(new "held $a")"
+  solo_state "$d"
+  : >"$d/fake/v6"; printf '%s:47765' "$a" >"$d/fake/held"
+  run "$d" start
+  [[ "$(cat "$d/rc")" == 1 ]] && has "$d/out" "port 47765 on $a is held by another program, so the quick start cannot start."
+  check "held: compose's refusal on $a is named" $? "$(tail -3 "$d/out")"
+  has "$d/out" "lfrg, and agents set up through lfrg, send nothing to it."; check "held: lfrg sends nothing ($a)" $?
+  [[ "$(grep -cE ' up -d ' "$d/fake/calls")" == 1 ]]; check "held: no second try on 127.0.0.1 alone ($a)" $?
+done
+
+# A listener of another program on the port, seen before anything runs.
+free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
+hold() { # hold FAMILY ADDR PORT: a listener until the test kills it; prints its pid
+  python3 -c '
+import socket, sys, time
+s = socket.socket(socket.AF_INET6 if sys.argv[1] == "6" else socket.AF_INET)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind((sys.argv[2], int(sys.argv[3]))); s.listen(8)
+print("ready", flush=True); time.sleep(60)' "$@" >"$T/hold.out" 2>&1 &
+  local pid=$! i=0
+  while ! grep -q ready "$T/hold.out" 2>/dev/null && ((i < 50)); do sleep 0.1; i=$((i + 1)); done
+  printf '%s' "$pid"
+}
+for fam in 4 6; do
+  if [[ $fam == 6 ]]; then a='[::1]' ad=::1; else a=127.0.0.1 ad=127.0.0.1; fi
+  p="$(free_port)"
+  d="$(new "listener $fam")"
+  PORTV=$p solo_state "$d"
+  : >"$d/fake/v6"
+  pid="$(hold "$fam" "$ad" "$p")"
+  if grep -q ready "$T/hold.out"; then
+    run "$d" start
+    [[ "$(cat "$d/rc")" == 1 ]] && has "$d/out" "port $p on $a is held by another program"; check "held: a listener on $a is named before anything runs" $? "$(tail -3 "$d/out")"
+    ! calls_has "$d" ' init quickstart init| up -d '; check "held: no init and no start ($a)" $?
+  elif [[ $fam == 6 ]] && grep -qiE 'not available|not supported' "$T/hold.out"; then
+    echo "skip held: this host has no ::1 to listen on"
+  else
+    bad "held: could not listen on $a:$p for the test: $(cat "$T/hold.out")"
+  fi
+  kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+done
+
 echo "$CHECKS checks, $FAILED failed"
 [[ $FAILED == 0 ]]

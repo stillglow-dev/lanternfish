@@ -569,7 +569,7 @@ rm -rf "$TMP/qsx"; mkdir -p "$TMP/qsx"
 bash "$ROOT/ops/release/quickstart-archive.sh" --stage "$ROOT" "$TMP/qsx" "$VER"
 QD="$TMP/qsx/lanternfish-quickstart-$VER"
 check "staged quick start: the files of the archive, with their modes" 0 0 "$(python3 -I -c 'import os, sys; d = sys.argv[1]; print(" ".join("%s:%o" % (f, os.stat(os.path.join(d, f)).st_mode & 0o7777) for f in sorted(os.listdir(d))))' "$QD")" \
-  "^LICENSE:644 NOTICE:644 compose.deploy.yaml:644 compose.repos.yaml:644 compose.team.yaml:644 compose.yaml:644 operator-guide.md:644 quickstart.sh:755\$"
+  "^LICENSE:644 NOTICE:644 compose.deploy.yaml:644 compose.repos.yaml:644 compose.team.yaml:644 compose.v6.yaml:644 compose.yaml:644 operator-guide.md:644 quickstart.sh:755\$"
 out="$(cd "$TMP" && HOME="$TMP/qshome" bash "$QD/quickstart.sh" --help 2>&1)"
 check "staged quick start: --help" 0 $? "$out" "quickstart.sh up --repos DIR"
 out="$(cd "$TMP" && HOME="$TMP/qshome" bash "$QD/quickstart.sh" up --url https://u:p@example.test/r.git 2>&1)"

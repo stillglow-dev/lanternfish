@@ -417,12 +417,23 @@ team_input() {
 FILES=()
 RUNPULL=()
 
+# Solo, on a host with an IPv6 loopback: compose.v6.yaml publishes the
+# port on [::1] too, unless this engine could not (V6=off is kept in the
+# state directory, see bring_up). Team: never (compose.team.yaml replaces
+# the published port).
+V6=0
 setup_compose() {
   FILES=(-f "$HERE/compose.yaml")
   [[ -z "$REPOS" ]] || FILES+=(-f "$HERE/compose.repos.yaml")
   if [[ $TEAM == 1 ]]; then
     FILES+=(-f "$HERE/compose.team.yaml")
     export LF_PUBLISH="$PUBLISH"
+  else
+    V6=0
+    if [[ "$(cat "$STATE/v6" 2>/dev/null || true)" != off ]] && has_v6_loopback; then
+      V6=1
+      FILES+=(-f "$HERE/compose.v6.yaml")
+    fi
   fi
   export LF_IMAGE="$IMAGE" LF_PORT="$PORT" LF_MEMORY="$MEMORY"
   export LF_INDEX_MEMORY_MB="${LF_INDEX_MEMORY_MB:-1024}"
@@ -432,6 +443,16 @@ setup_compose() {
 }
 
 dc() { docker compose -p "$PROJECT" --profile tools "${FILES[@]}" "$@"; }
+
+# Whether this host has the IPv6 loopback address ::1 (Linux: on lo;
+# macOS: on lo0).
+has_v6_loopback() {
+  if command -v ip >/dev/null 2>&1; then
+    ip -6 addr show dev lo 2>/dev/null | grep -q 'inet6 ::1/128'
+  else
+    ifconfig lo0 2>/dev/null | grep -q 'inet6 ::1 '
+  fi
+}
 
 # `compose run`: never the daemon or the sidecar as a side effect, never a
 # pull, no TTY (clean bytes through pipes).
@@ -607,9 +628,9 @@ note_image() {
 # The host address the port is published on: 127.0.0.1, or --publish.
 bind_addr() { if [[ $TEAM == 1 ]]; then printf '%s' "$PUBLISH"; else printf '127.0.0.1'; fi; }
 
+# $1 the port; $2 the address (default: the one the port is published on).
 port_open() {
-  local a
-  a="$(bind_addr)"
+  local a="${2:-$(bind_addr)}"
   [[ "$a" != 0.0.0.0 ]] || a=127.0.0.1
   (exec 3<>"/dev/tcp/$a/$1") 2>/dev/null
 }
@@ -617,13 +638,30 @@ port_open() {
 ours_on_port() {
   local p
   p="$(dc port net 18765 2>/dev/null || true)"
-  [[ "$p" == "$(bind_addr):$PORT" ]]
+  if [[ $TEAM == 1 ]]; then
+    [[ "$p" == "$(bind_addr):$PORT" ]]
+  else
+    printf '%s\n' "$p" | grep -qxE "(127\.0\.0\.1|\[::1\]|::1):$PORT"
+  fi
+}
+
+# Solo: the port is held by another program on $1 (127.0.0.1 or [::1]).
+port_held() {
+  die "port $PORT on $1 is held by another program, so the quick start cannot start.
+lfrg, and agents set up through lfrg, send nothing to it. Stop that program, or choose
+another port with up --port N (then restart your Claude Code sessions)."
 }
 
 preflight_port() {
-  if port_open "$PORT" && ! ours_on_port; then
-    die "port $PORT on $(bind_addr) is in use; choose another with --port"
+  if [[ $TEAM == 1 ]]; then
+    if port_open "$PORT" && ! ours_on_port; then
+      die "port $PORT on $(bind_addr) is in use; choose another with --port"
+    fi
+    return 0
   fi
+  if port_open "$PORT" 127.0.0.1 && ! ours_on_port; then port_held 127.0.0.1; fi
+  if [[ $V6 == 1 ]] && port_open "$PORT" ::1 && ! ours_on_port; then port_held '[::1]'; fi
+  return 0
 }
 
 preflight_disk() {
@@ -711,13 +749,48 @@ bring_up() {
   local was=0
   running && was=1
   say "== starting"
-  # shellcheck disable=SC2046
-  dc up -d --no-build --pull never --remove-orphans --wait --wait-timeout 300 $(services) ||
-    die "the containers did not start (above); see: $ME logs"
+  if [[ $TEAM == 1 ]]; then
+    # shellcheck disable=SC2046
+    dc up -d --no-build --pull never --remove-orphans --wait --wait-timeout 300 $(services) ||
+      die "the containers did not start (above); see: $ME logs"
+  else
+    solo_compose_up
+  fi
   if [[ $was == 1 ]]; then
     dc restart lanternfish || die "restarting the daemon failed; see: $ME logs"
   fi
   if [[ $TEAM == 1 ]]; then wait_team; else wait_listening; fi
+}
+
+# Solo `compose up`. A port held by another program is named (the address
+# from the engine's message). When the [::1] publish was asked for and the
+# engine refused the start for any other reason, try once more on
+# 127.0.0.1 alone: if that works, this engine cannot publish on [::1], and
+# that is kept (V6=off) and said once.
+solo_compose_up() {
+  local err="$STATE/up.err" rc=0
+  # shellcheck disable=SC2046
+  dc up -d --no-build --pull never --remove-orphans --wait --wait-timeout 300 $(services) 2>"$err" || rc=$?
+  cat "$err" >&2
+  if ((rc != 0)) && grep -qiE 'ports are not available|address already in use' "$err"; then
+    if grep -qE '\[::1\]|tcp6|::1:' "$err"; then port_held '[::1]'; else port_held 127.0.0.1; fi
+  fi
+  if ((rc != 0 && V6 == 1)); then
+    FILES=("${FILES[@]:0:${#FILES[@]}-2}")
+    V6=0
+    rc=0
+    # shellcheck disable=SC2046
+    dc up -d --no-build --pull never --remove-orphans --wait --wait-timeout 300 $(services) 2>"$err" || rc=$?
+    cat "$err" >&2
+    if ((rc == 0)); then
+      printf 'off\n' >"$STATE/v6"
+      say "this Docker engine cannot publish on [::1]; the quick start listens on 127.0.0.1 only (use https://127.0.0.1:$PORT/, not localhost)"
+    elif grep -qiE 'ports are not available|address already in use' "$err"; then
+      port_held 127.0.0.1
+    fi
+  fi
+  rm -f "$err"
+  ((rc == 0)) || die "the containers did not start (above); see: $ME logs"
 }
 
 # --team: wait for the query listener only. Hosts sync in the background
