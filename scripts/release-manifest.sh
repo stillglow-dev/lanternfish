@@ -25,16 +25,19 @@
 #           mtimes and version stamp). It does not check MANIFEST.sig (that is
 #           `ssh-keygen -Y verify`, design notes, not published).
 # --complete  the release as published: also requires every asset of the
-#           install contract (both Linux targets' server, client and
-#           image archives, the arm64 macOS client, the quick-start
-#           archive). Without it a one-build fragment verifies.
+#           install contract (both Linux targets' server and client
+#           archives, the arm64 macOS client, the quick-start archive),
+#           and refuses an image archive: a public release carries none
+#           (install.sh --try builds the image from the server archive).
+#           Without it a one-build fragment, or an offline hand-over
+#           with its image archives, verifies.
 #
 # Signing is scripts/release-sign.sh, with the release maintainer's key. Logic:
 # ops/release/manifest.py.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 M="$ROOT/ops/release/manifest.py"
-usage() { sed -n '2,33p' "$0" >&2; exit 2; }
+usage() { sed -n '2,36p' "$0" >&2; exit 2; }
 [[ $# -ge 1 ]] || usage
 case "$1" in
   verify)
@@ -48,6 +51,6 @@ case "$1" in
     [[ "${1:-}" == --out && $# -ge 3 ]] || { echo "release-manifest.sh: assemble needs --out DIR and at least one SRC" >&2; exit 2; }
     out="$2"; shift 2
     exec python3 -I "$M" assemble ${c[@]+"${c[@]}"} "$out" "$@" ;;
-  -h|--help) sed -n '2,33p' "$0"; exit 0 ;;
+  -h|--help) sed -n '2,36p' "$0"; exit 0 ;;
   *) usage ;;
 esac

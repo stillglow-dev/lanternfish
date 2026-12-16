@@ -52,9 +52,13 @@ copies differ (the archive is not the same from every build).
 
 --complete (the release as published) also requires every asset of the
 install contract: for x86_64- and aarch64-unknown-linux-gnu, the server
-archive, the static musl client and the image (amd64, arm64); the
-aarch64-apple-darwin client; the quick-start archive; their BUILDINFOs.
-A fragment (one build's assembled directory) is verified without it.
+archive and the static musl client; the aarch64-apple-darwin client; the
+quick-start archive; their BUILDINFOs. It refuses any image archive: a
+public release carries none (`install.sh --try` builds the image on the
+user's own engine from the server archive, R169), so no Debian or git
+binary is distributed with it. Image archives are for offline
+hand-overs, verified without --complete. A fragment (one build's
+assembled directory) is verified without it.
 
 The MANIFEST and the files are untrusted input here: names are matched
 against fixed patterns before any path is built from them.
@@ -92,7 +96,7 @@ QUICKSTART_FILES = {
 }
 MAX_QS = 16 << 20
 # --complete: the release as published (design notes, not published).
-COMPLETE_LINUX = {"x86_64-unknown-linux-gnu": "amd64", "aarch64-unknown-linux-gnu": "arm64"}
+COMPLETE_LINUX = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
 COMPLETE_CLIENT_ONLY = ("aarch64-apple-darwin",)
 AF = os.path.join(os.path.dirname(os.path.abspath(__file__)), "archive-facts.py")
 ELF_MACHINE = {0x3E: "amd64", 0xB7: "arm64"}
@@ -364,11 +368,14 @@ def verify(d, complete=False):
             if "linux" in target and a not in images:
                 raise Refused(f"no image archive for {a} (lanternfish-daemon-{version}-{a}.tar.gz), which {infos[target]} builds")
     if complete:
+        for fn, (k, _) in sorted(kinds.items()):
+            if k == "image":
+                raise Refused(f"{fn}: a public release carries no image archive (install.sh --try builds the "
+                              "image from the server archive); an offline hand-over is verified without --complete")
         need = {f"lanternfish-quickstart-{version}.tar.gz"}
-        for target, a in COMPLETE_LINUX.items():
+        for target in COMPLETE_LINUX:
             need |= {f"BUILDINFO-{target}.json", f"lanternfish-{version}-{target}.tar.gz",
-                     f"lanternfish-client-{version}-{target[: -len('-gnu')]}-musl.tar.gz",
-                     f"lanternfish-daemon-{version}-{a}.tar.gz"}
+                     f"lanternfish-client-{version}-{target[: -len('-gnu')]}-musl.tar.gz"}
         for target in COMPLETE_CLIENT_ONLY:
             need |= {f"BUILDINFO-{target}.json", f"lanternfish-client-{version}-{target}.tar.gz"}
         missing = sorted(need - set(listed))
