@@ -91,8 +91,13 @@
 # container here starts); base images the build pulls are not checked (the
 # build may use the network); events in the last second before the stream
 # stops can be missed (none matter: mounts and pulls come before the
-# removals). An unlabelled object that its owner removes during the run
-# fails the guard: rerun.
+# removals); a mount event the engine drops, or a stream that records
+# nothing in a run that failed before any container started (none started,
+# so none leaked), leaves an anonymous volume untied: a NOTE. An unlabelled
+# object that its owner removes during the run fails the guard: rerun.
+# It refuses to start (exit 2, before any change) for a project named
+# lanternfish-quickstart*, or one that already has a container, volume or
+# network labelled or named for it: its cleanup would remove them.
 #
 # It prints RECORD lines for the status doc: time to the first `listening`,
 # what the sidecar sees as owner of the mounted files, the compose version,
@@ -129,6 +134,11 @@ FREE_GB=$((FREE_KB / 1024 / 1024))
 
 if [[ $TEAM_SMOKE == 1 ]]; then P="${LF_SMOKE_PROJECT:-lf-team}"; else P="${LF_SMOKE_PROJECT:-lf-install}"; fi
 [[ "$P" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || { echo "smoke.sh: LF_SMOKE_PROJECT must be lowercase letters, digits, '-' and '_'" >&2; exit 2; }
+# The cleanup destroys the project: never the quick start's own.
+case "$P" in lanternfish-quickstart*)
+  echo "smoke.sh: refusing project $P: lanternfish-quickstart* is the quick start's own project, which the smoke's cleanup would destroy" >&2
+  exit 2 ;;
+esac
 T_JOURNEY=$SECONDS
 if [[ -z "$IMAGE" ]]; then
   # The built tag is named for the project when LF_SMOKE_PROJECT changes it, so
@@ -173,12 +183,25 @@ anon_left() {
     if docker volume inspect "$v" >/dev/null 2>&1; then echo "$v"; fi
   done
 }
+# Refuse, before anything changes and before the cleanup trap exists, when
+# the project already has objects: the cleanup would remove them, and they
+# may be a real quick start and its data.
+snapshot "$WORK/pre" || { rm -rf "$WORK"; echo "smoke.sh: could not list the Docker objects" >&2; exit 1; }
+rc=0
+FOUND="$("${GUARD[@]}" ours --snap "$WORK/pre" "${GARGS[@]}")" || rc=$?
+if [[ $rc != 0 ]]; then
+  rm -rf "$WORK"
+  echo "smoke.sh: refusing to start: compose project $P already has Docker objects, which the smoke's cleanup would remove:" >&2
+  sed 's/^/  /' <<<"$FOUND" >&2
+  echo "smoke.sh: if an earlier smoke left them, remove them yourself; otherwise set LF_SMOKE_PROJECT to a project that has none." >&2
+  exit 2
+fi
 RECORDS=()
 record() { RECORDS+=("$*"); echo "RECORD: $*"; }
 
 # bash 3.2 (macOS /bin/bash) enters an EXIT trap with $?=0 after a set -u abort and exits 0;
 # `finished` is set as the last line of the normal path so the trap can tell.
-finished=0
+finished=0 STARTED=0
 cleanup() {
   local rc=$?
   set +e
@@ -191,7 +214,7 @@ cleanup() {
   docker ps -aq --filter "label=com.docker.compose.project=$P" | xargs docker rm -f -v >/dev/null 2>&1
   docker ps -aq --filter "label=lanternfish.smoke.run=$RUN_ID" | xargs docker rm -f -v >/dev/null 2>&1
   docker volume ls -q --filter "label=com.docker.compose.project=$P" | xargs docker volume rm >/dev/null 2>&1
-  docker network rm "${P}_default" >/dev/null 2>&1
+  docker network ls -q --filter "label=com.docker.compose.project=$P" | xargs docker network rm >/dev/null 2>&1
   if [[ $BUILT == 1 ]]; then docker image rm "$IMAGE" >/dev/null 2>&1; fi
   local changed=0
   if [[ -n "${EV_PID:-}" ]]; then
@@ -203,8 +226,8 @@ cleanup() {
     fi
     kill "$EV_PID" 2>/dev/null
     wait "$EV_PID" 2>/dev/null
-    # A finished run started containers: its stream must show them.
-    "${GUARD[@]}" check "${GARGS[@]}" --min-ours "$([[ $finished == 1 ]] && echo 1 || echo 0)" >"$G/out" 2>&1 || changed=1
+    # A run that got as far as starting containers: its stream must show them.
+    "${GUARD[@]}" check "${GARGS[@]}" --min-ours "$([[ $finished == 1 || $STARTED == 1 ]] && echo 1 || echo 0)" >"$G/out" 2>&1 || changed=1
     grep '^NOTE' "$G/out"
     grep -v '^NOTE' "$G/out" >&2
   else
@@ -266,6 +289,8 @@ if [[ $BUILT == 1 ]]; then
     --load -t "$IMAGE" . >"$WORK/build.log" 2>&1 || { tail -40 "$WORK/build.log" >&2; fail "image build failed"; }
 fi
 docker image inspect "$IMAGE" >/dev/null 2>&1 || fail "$IMAGE is not present"
+# From here on containers start (the guard then needs to see them in its stream).
+STARTED=1
 
 # ---------------------------------------------------------------- --team
 team_smoke() {
