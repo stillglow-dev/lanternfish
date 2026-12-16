@@ -19,8 +19,9 @@
 #      x86_64-unknown-linux-musl, aarch64-unknown-linux-musl: the Linux
 #      client is static) and refuses anything else;
 #   3. with --try: finds docker (the first one in an absolute directory of
-#      your PATH; neither it nor that directory writable by others, or by a
-#      group other than root's, your own or, on macOS, admin), and checks
+#      your PATH; by their mode bits, neither it nor that directory
+#      writable by others, or by a group other than root's, your own or,
+#      on macOS, admin), and checks
 #      the compose plugin,
 #      that the engine answers and is Docker Desktop or Engine 28.0 or
 #      later, its architecture (amd64 or arm64: the image follows the
@@ -686,7 +687,19 @@ lf_rm_steps() {
     lf_gone="$lf_gone The classic builder's step images could not be listed (docker image ls failed); docker image ls --all shows them."
     return 0
   fi
-  lf_bid=$(lf_dk image inspect --format '{{.Id}}' "$LF_BASE_IMAGE" 2>/dev/null </dev/null) || lf_bid=''
+  # The base is never removed, even when nothing names it (pulled by
+  # digest, a graphdriver engine keeps it untagged) and it was not there
+  # before: when docker cannot say which image it is (an error other
+  # than "No such image"), no step image is removed.
+  if lf_bid=$(lf_dk image inspect --format '{{.Id}}' "$LF_BASE_IMAGE" 2>"$lf_tmp/base.err" </dev/null) &&
+    printf '%s\n' "$lf_bid" | grep -qx 'sha256:[0-9a-f]\{64\}'; then
+    :
+  elif grep -qxF -e "Error response from daemon: No such image: $LF_BASE_IMAGE" -e "Error: No such image: $LF_BASE_IMAGE" "$lf_tmp/base.err"; then
+    lf_bid=''
+  else
+    lf_gone="$lf_gone The classic builder's step images are left: docker could not say which image is the Debian base image $LF_BASE_IMAGE (docker image inspect said: $(tr '\n' ' ' <"$lf_tmp/base.err" | lf_clean_lines)), and that one is never removed; docker image ls --all shows them."
+    return 0
+  fi
   lf_steps=''
   for lf_s in $(sed -n 's/^ ---> \([0-9a-f]\{12\}\)$/\1/p' "$lf_tmp/build.log"); do
     lf_full=$(grep "^sha256:$lf_s" "$lf_tmp/ids-after" | sed -n '1p')
@@ -926,9 +939,10 @@ lf_find_builder() {
 # docker: the first `docker` in an absolute directory of the caller's
 # PATH (empty and relative entries, which mean the current directory, are
 # skipped), the one the caller runs when they type docker; refused when
-# it or its directory is writable by others, or by a group other than
-# root's (gid 0), the caller's own private group, or, on macOS, admin
-# (gid 80, as Homebrew's bin is). It
+# the mode bits of it or its directory let others write it, or a group
+# other than root's (gid 0), the caller's own private group, or, on
+# macOS, admin (gid 80, as Homebrew's bin is). Only the mode bits: the
+# owner and access control lists are not read (the guide says so). It
 # is the only program this script runs from outside the system
 # directories. The quick start gets it through a link of its own, ahead
 # of the system directories, and gets that directory last on its PATH,
@@ -1014,13 +1028,41 @@ lf_check_docker() {
   esac
 }
 
+# lf_unknown PATH (absolute, not a directory as test -d sees it): true
+# when whether it is one cannot be told. The deepest part of PATH that is
+# there (or is a link) is found; a link there that leads nowhere is
+# followed (8 links at most, a loop is unknown); a directory there that
+# cannot be searched hides what is below it. Otherwise PATH is gone, or
+# lies under something that is not a directory: false.
+lf_unknown() {
+  lf_u=$1 lf_hops=0
+  while :; do
+    while [ -n "$lf_u" ] && [ ! -e "$lf_u" ] && [ ! -L "$lf_u" ]; do lf_u=${lf_u%/*}; done
+    [ -n "$lf_u" ] || return 1
+    if [ -L "$lf_u" ] && [ ! -e "$lf_u" ]; then
+      lf_hops=$((lf_hops + 1))
+      [ "$lf_hops" -le 8 ] || return 0
+      lf_t=$(readlink "$lf_u") || return 0
+      case "$lf_t" in /*) lf_u=$lf_t ;; *) lf_u=${lf_u%/*}/$lf_t ;; esac
+      continue
+    fi
+    [ -d "$lf_u" ] && [ ! -x "$lf_u" ]
+    return
+  done
+}
+
 # Where the quick start may keep its arguments (<dir>/<project>/args), one
 # per line: ~/.local/state/lanternfish-quickstart, this run's
 # XDG_STATE_HOME and LF_STATE_DIR when absolute, and every directory the
 # installed lanternfish-quickstart noted when it ran (it notes the one
 # quickstart.sh will use, whatever XDG_STATE_HOME or LF_STATE_DIR it was
-# given). A note that cannot be read, or a directory that exists but cannot
-# be listed, stops the run: a quick start there would go unseen.
+# given). A note that cannot be read, a directory that exists but cannot
+# be listed, or a path that cannot be examined (a directory on its way, or
+# on the way of a link it is, cannot be searched) stops the run: a quick
+# start there would go unseen (for a noted one, the message names the
+# note, whose line can be removed). A path that is not a directory and can
+# be examined (a file; a path, or a link's target, that is gone) holds no
+# quick start, and is passed over.
 lf_state_dirs() {
   lf_sd=$HOME/.local/state/lanternfish-quickstart
   case "${XDG_STATE_HOME:-}" in
@@ -1043,10 +1085,17 @@ $lf_l" ;;
     done <"$lf_state_note"
   fi
   while IFS= read -r lf_d; do
-    if [ -e "$lf_d" ] || [ -L "$lf_d" ]; then
-      [ -d "$lf_d" ] && [ -r "$lf_d" ] && [ -x "$lf_d" ] ||
-        lf_die "cannot check $lf_d for a quick start that is set up: it is not a directory you can read. Nothing was changed"
+    if [ -d "$lf_d" ]; then
+      [ ! -r "$lf_d" ] || [ ! -x "$lf_d" ] || continue
+      lf_why='it is a directory you cannot read'
+    else
+      lf_unknown "$lf_d" || continue
+      lf_why='a directory on its way, or on the way of a link it is, cannot be searched'
     fi
+    if [ -f "$lf_state_note" ] && grep -qxF -e "$lf_d" "$lf_state_note"; then
+      lf_die "cannot check $lf_d for a quick start that is set up: $lf_why. lanternfish-quickstart noted it in $lf_state_note: make it readable, or, if no quick start keeps its state there, remove that line from the note. Nothing was changed"
+    fi
+    lf_die "cannot check $lf_d for a quick start that is set up: $lf_why. Nothing was changed"
   done <<LF_EOF
 $lf_sd
 LF_EOF
@@ -1646,6 +1695,8 @@ ${lf_v##*/}" ;;
   done
   [ -z "$lf_versions" ] ||
     lf_say "note: Docker may also keep the Debian base image the build pulled ($LF_BASE_IMAGE) and the build cache; docker image ls and docker builder du show them; docker image rm $LF_BASE_IMAGE removes the base image; to remove the build cache: docker builder prune, which empties the build cache of every project on this Docker engine, not only lanternfish's"
+  [ -z "$lf_versions" ] ||
+    lf_say "note: a buildx build that pulled may also have made BuildKit's registry token seed, .token_seed and .token_seed.lock in docker's configuration directory ($(printf '%s' "${DOCKER_CONFIG:-$HOME/.docker}" | tr -d '[:cntrl:]')); they are docker's own, other builds use them too, and they stay (docker makes them again if they are removed)"
   lf_say "uninstall done (no shell start-up file was ever edited)"
 }
 

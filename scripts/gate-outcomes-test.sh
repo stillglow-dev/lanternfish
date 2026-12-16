@@ -1,6 +1,23 @@
 #!/usr/bin/env bash
 # Run the public gate with recorded runner output and a bounded fake
 # listing. Only cargo metadata reads the toy crate. No Rust build runs.
+# Started with TERM ignored (in the background of a shell that ignores
+# it, under nohup, by a CI runner), this test and every gate it starts
+# would inherit the ignore, which a shell cannot undo, and the TERM the
+# test sends (and the gate's own, to a command past its limit) would do
+# nothing: the test runs again with INT, TERM, HUP and QUIT at their
+# defaults, and SIGPIPE and SIGXFSZ, which python ignores (the list of
+# DFL in ops/install/install-test.sh).
+if [ -z "${LF_TEST_TERM_DFL:-}" ]; then
+  LF_TEST_TERM_DFL=1 exec python3 -I -c 'import os, signal, sys
+for s in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT", "SIGPIPE", "SIGXFSZ"):
+    signal.signal(getattr(signal, s), signal.SIG_DFL)
+os.execvp(sys.argv[1], sys.argv[1:])' bash "$0" "$@"
+fi
+# What a gate it starts sees of SIGPIPE is what a real gate sees: a writer
+# to a closed pipe dies of it (141).
+bash -c 'yes | head -n 1 >/dev/null; [ "${PIPESTATUS[0]}" = 141 ]' 2>/dev/null ||
+  { echo "${0##*/}: SIGPIPE is ignored, so would be every gate this test starts" >&2; exit 1; }
 set -eu
 GATE="$(cd "$(dirname "$0")" && pwd)/gate.sh"
 # shellcheck disable=SC2046

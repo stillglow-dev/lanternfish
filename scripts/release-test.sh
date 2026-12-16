@@ -594,6 +594,16 @@ check "build-inner.sh writes the quick-start archive into SHA256SUMS and BUILDIN
 # from its script's one unindented `LF_VERSION=` or `VERSION=` line, run in the
 # checkout. release.sh may add -dirty, so that form is staged too. An
 # image built without the argument stops at build-inner.sh's first line.
+# A builder names the Dockerfile with -f or --file (a space or =), plain,
+# from ./ or under a variable ($ROOT/...).
+BUILDS_DF='(-f|--file)(=|[[:space:]]+)["'"'"']?(\./|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?/)?ops/release/Dockerfile'
+for l in 'docker build -f ops/release/Dockerfile .' 'docker build --file ops/release/Dockerfile .' \
+  'docker build -f ./ops/release/Dockerfile .' 'docker build --file=ops/release/Dockerfile .' \
+  'docker build -f "$ROOT/ops/release/Dockerfile" .'; do
+  check "the builder finder sees: $l" 0 0 "$(grep -cE -e "$BUILDS_DF" <<<"$l" || true)" "^1\$"
+done
+check "the builder finder passes over another Dockerfile" 0 0 \
+  "$(grep -cE -e "$BUILDS_DF" <<<'docker build -f ops/release/runtime.Dockerfile .' || true)" "^0\$"
 found=""
 while IFS= read -r f; do
   rel="${f#"$ROOT"/}" found="$found $rel"
@@ -611,7 +621,7 @@ while IFS= read -r f; do
     out="$(bash "$ROOT/ops/release/quickstart-archive.sh" --stage "$ROOT" "$TMP/lfv" "$v" 2>&1)"
     check "$rel: LF_VERSION $v is one the archive step takes" 0 $? "$out" ""
   done
-done < <(grep -rlI --exclude=release-test.sh -e '-f ops/release/Dockerfile' "$ROOT/ops" "$ROOT/scripts" "$ROOT/docs" "$ROOT/.github" | sort)
+done < <(grep -rlIE --exclude=release-test.sh -e "$BUILDS_DF" "$ROOT/ops" "$ROOT/scripts" "$ROOT/docs" "$ROOT/.github" | sort)
 check "the Dockerfile's builders were found (release.sh, both smokes, the documented build)" 0 0 "$found " \
   " ops/quickstart/smoke.sh ops/release/Dockerfile ops/release/smoke.sh .*scripts/release.sh "
 check "build-inner.sh refuses an empty LF_VERSION before the compile" 0 0 \

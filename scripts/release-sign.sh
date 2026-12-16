@@ -161,8 +161,10 @@ fi
 [[ ! -e "$SRC.sig" && ! -L "$SRC.sig" ]] ||
   { echo "release-sign.sh: $SRC.sig is already there; nothing signed" >&2; exit 1; }
 if [[ -z "$INSTALLER" ]]; then
-  python3 -I "$ROOT/ops/release/manifest.py" verify "$DIR" ||
-    { echo "release-sign.sh: $DIR does not verify; nothing signed" >&2; exit 1; }
+  # Only a complete release is signed (a fragment, a partial release or an
+  # offline hand-over with image archives is not).
+  python3 -I "$ROOT/ops/release/manifest.py" verify --complete "$DIR" ||
+    { echo "release-sign.sh: $DIR is not a complete, verified release; nothing signed" >&2; exit 1; }
 fi
 
 # Sign a copy, check the signature against allowed_signers, and only then

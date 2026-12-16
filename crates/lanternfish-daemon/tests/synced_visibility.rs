@@ -3,6 +3,8 @@
 //! covers (E3 binding, E4 fail closed, E5 own-state disclosures, E6
 //! request-time freshness).
 
+mod log_sink;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -236,6 +238,7 @@ fn hint(v: &VisibleView) -> String {
 /// invisible again when unsynced, suspended or gone.
 #[test]
 fn pending_and_unsynced_repos_are_invisible() {
+    let _log = log_sink::shared();
     let w = World::new();
     let k = key("ga", "r");
     w.mem.repo(&k, RepoVis::Private);
@@ -279,6 +282,7 @@ fn pending_and_unsynced_repos_are_invisible() {
 /// Rule 4: a suspension removes exactly the suspended grant path.
 #[test]
 fn suspension_is_per_subject() {
+    let _log = log_sink::shared();
     let w = World::new();
     let k = key("ga", "r");
     w.mem.repo(&k, RepoVis::Private);
@@ -327,6 +331,7 @@ fn suspension_is_per_subject() {
 /// high-water mark does not revive an expired explicit grant.
 #[test]
 fn a_stepped_back_clock_does_not_revive_an_expired_explicit_grant() {
+    let _log = log_sink::shared();
     let w = World::new();
     let k = key("pg", "file:///srv/a.git");
     w.mem.repo(&k, RepoVis::Private);
@@ -347,6 +352,7 @@ fn a_stepped_back_clock_does_not_revive_an_expired_explicit_grant() {
 /// to the very next request despite the view cache (epoch key).
 #[test]
 fn explicit_grants_expire_and_revoke_at_once() {
+    let _log = log_sink::shared();
     let w = World::new();
     let k = key("pg", "file:///srv/a.git");
     w.mem.repo(&k, RepoVis::Private);
@@ -379,6 +385,7 @@ fn explicit_grants_expire_and_revoke_at_once() {
 /// closed.
 #[test]
 fn pseudo_subjects() {
+    let _log = log_sink::shared();
     let w = World::new();
     let (pubr, all, lim) = (key("ga", "pub"), key("ga", "all"), key("ga", "lim"));
     for (k, vis) in [
@@ -423,6 +430,7 @@ fn pseudo_subjects() {
 /// per request (a tip move does not bump the epoch).
 #[test]
 fn gerrit_classes_and_the_tag_tip_check() {
+    let _log = log_sink::shared();
     let w = World::new();
     let k = key("ge", "mono");
     w.mem.repo(&k, RepoVis::Private);
@@ -484,6 +492,7 @@ fn gerrit_classes_and_the_tag_tip_check() {
 /// probed sees nothing there and is told so.
 #[test]
 fn unprobed_gerrit_principal_is_disclosed() {
+    let _log = log_sink::shared();
     let w = World::new();
     w.mem.link("frank", &hid("ge"), "1001");
     let s = snap(1, &[]);
@@ -498,6 +507,7 @@ fn unprobed_gerrit_principal_is_disclosed() {
 /// derived from that key, confirmed by the mirror's marker.
 #[test]
 fn binding_by_mirror_path_and_marker() {
+    let _log = log_sink::shared();
     let w = World::new();
     let (a, b) = (key("ga", "a"), key("ga", "b"));
     for k in [&a, &b] {
@@ -544,6 +554,7 @@ fn binding_by_mirror_path_and_marker() {
 /// with no store change, even on a cache hit.
 #[test]
 fn d4_freshness_at_request_time() {
+    let _log = log_sink::shared();
     let w = World::new();
     let (prv, pubr) = (key("ga", "prv"), key("ga", "pub"));
     w.mem.repo(&prv, RepoVis::Private);
@@ -609,6 +620,7 @@ fn d4_freshness_at_request_time() {
 /// stale, disclosed the same way, until the clock passes it.
 #[test]
 fn public_units_age_out_and_future_evidence_is_stale() {
+    let _log = log_sink::shared();
     let w = World::new();
     let pubr = key("ga", "pub");
     w.mem.repo(&pubr, RepoVis::Public);
@@ -672,6 +684,7 @@ fn public_units_age_out_and_future_evidence_is_stale() {
 /// never succeeded is disclosed, never answered as complete.
 #[test]
 fn unprobed_gitea_principal_is_disclosed() {
+    let _log = log_sink::shared();
     let w = World::new();
     let k = key("ga", "r");
     w.mem.repo(&k, RepoVis::Private);
@@ -701,6 +714,7 @@ fn unprobed_gitea_principal_is_disclosed() {
 /// principals with the same own state get identical views.
 #[test]
 fn disclosures_are_own_state_only() {
+    let _log = log_sink::shared();
     let w = World::new();
     let k = key("ga", "secret");
     w.mem.repo(&k, RepoVis::Private);
@@ -732,6 +746,7 @@ fn disclosures_are_own_state_only() {
 /// over both), including a revocation through the operator-link reconcile.
 #[test]
 fn sqlite_source_agrees_and_revokes() {
+    let _log = log_sink::shared();
     use lanternfish_scm::caps::HostCaps;
     use lanternfish_scm::guard::{GuardConfig, GuardMode, SweepObservation, assess};
     use lanternfish_scm::model::{
@@ -990,6 +1005,7 @@ fn sqlite_source_agrees_and_revokes() {
 /// (the test can see a grant).
 #[test]
 fn a_host_cannot_grant_another_hosts_repo() {
+    let _log = log_sink::shared();
     use lanternfish_scm::caps::HostCaps;
     use lanternfish_scm::guard::{GuardConfig, GuardMode, SweepObservation, assess};
     use lanternfish_scm::model::{
@@ -1261,6 +1277,7 @@ mod idp {
     /// clears it: a remap or a removal then re-add is never permanent.
     #[test]
     fn a_disagreeing_tie_clears_at_the_next_token() {
+        let _log = log_sink::shared();
         let w = World::new();
         let (_k, s) = setup(&w);
         let a = asserted();
@@ -1298,6 +1315,7 @@ mod idp {
     /// clock (as `claims::check` judged it).
     #[test]
     fn a_mark_a_few_seconds_ahead_does_not_mask_a_valid_link() {
+        let _log = log_sink::shared();
         let w = World::new();
         let (_k, s) = setup(&w);
         let a = asserted();
@@ -1323,6 +1341,7 @@ mod idp {
 
     #[test]
     fn idp_link_counts_only_while_the_newest_token_asserts_it() {
+        let _log = log_sink::shared();
         let w = World::new();
         let (_k, s) = setup(&w);
         let a = asserted();
@@ -1370,6 +1389,7 @@ mod idp {
     /// the link must drop the group too.
     #[test]
     fn group_paths_of_a_masked_idp_link_are_dropped() {
+        let _log = log_sink::shared();
         let w = World::new();
         let k = key("ga", "g");
         w.mem.repo(&k, RepoVis::Private);
@@ -1398,6 +1418,7 @@ mod idp {
     /// Expiry is enforced at request time, before any sweep deletes it.
     #[test]
     fn expired_idp_links_do_not_count() {
+        let _log = log_sink::shared();
         let w = World::new();
         let (_k, s) = setup(&w);
         let a = asserted();
@@ -1426,6 +1447,7 @@ mod idp {
     /// Operator links are not subject to assertions.
     #[test]
     fn operator_links_are_unaffected() {
+        let _log = log_sink::shared();
         let w = World::new();
         let (_k, s) = setup(&w);
         let a = asserted();
@@ -1439,6 +1461,7 @@ mod idp {
     /// conflict rules, and the served view follows.
     #[test]
     fn sqlite_writer_conflicts_and_revocation() {
+        let _log = log_sink::shared();
         use lanternfish_scm::caps::HostCaps;
         use lanternfish_scm::guard::{GuardConfig, GuardMode, SweepObservation, assess};
         use lanternfish_scm::model::{
@@ -1649,6 +1672,7 @@ mod idp {
 /// made unavailable, an unbound repo, and a tag held back.
 #[test]
 fn full_view_is_true_only_for_every_live_ref_without_shortfall() {
+    let _log = log_sink::shared();
     // A fresh `SyncedVisibility` per call: no view cache in between.
     let full = |w: &World, s: &Snap, who: &str| {
         let v = w.vis();
@@ -1808,6 +1832,7 @@ fn full_view_is_true_only_for_every_live_ref_without_shortfall() {
 /// that newer time.
 #[test]
 fn d80_a_repo_never_reports_a_newer_time_than_its_hosts_last_sweep() {
+    let _log = log_sink::shared();
     let w = World::with_hosts(&[("ga", HostKind::Gitea)]);
     let k = key("ga", "r");
     w.mem.repo(&k, RepoVis::Private);
@@ -1830,6 +1855,7 @@ fn d80_a_repo_never_reports_a_newer_time_than_its_hosts_last_sweep() {
 /// with a host-level disclosure though the host sweep itself is fresh.
 #[test]
 fn d80_a_failed_repos_own_older_time_shows_through() {
+    let _log = log_sink::shared();
     let w = World::with_hosts(&[("ga", HostKind::Gitea)]);
     let (bad, good) = (key("ga", "bad"), key("ga", "good"));
     w.mem.repo(&bad, RepoVis::Private);
@@ -1872,6 +1898,7 @@ fn d80_a_failed_repos_own_older_time_shows_through() {
 /// repo-level state (L4) and must not move the reader's report.
 #[test]
 fn d80_classes_readers_keep_the_host_level_report() {
+    let _log = log_sink::shared();
     let w = World::with_hosts(&[("ge", HostKind::Gerrit)]);
     let k = key("ge", "mono");
     w.mem.repo(&k, RepoVis::Private);
@@ -1906,6 +1933,7 @@ fn d80_classes_readers_keep_the_host_level_report() {
 /// triggers the line.
 #[test]
 fn an_unreadable_store_row_logs_one_bounded_cause_and_answers_internal() {
+    let _log = log_sink::alone();
     use std::sync::Mutex;
 
     use lanternfish_daemon::visibility::store_failure_cause;
@@ -2078,6 +2106,7 @@ fn an_unreadable_store_row_logs_one_bounded_cause_and_answers_internal() {
 /// `reconcile_operator_links_with`, the SQLite store, `StorePermSource`.
 #[test]
 fn new_link_is_disclosed_pending_until_snapshot() {
+    let _log = log_sink::shared();
     use lanternfish_scm::caps::HostCaps;
     use lanternfish_scm::guard::{GuardConfig, GuardMode, SweepObservation, assess};
     use lanternfish_scm::model::{
@@ -2244,6 +2273,7 @@ fn new_link_is_disclosed_pending_until_snapshot() {
 /// another host (never synced, not linked), `wait_only` is false.
 #[test]
 fn not_yet_probed_mixed_with_another_condition_is_not_wait_only() {
+    let _log = log_sink::shared();
     use lanternfish_scm::caps::HostCaps;
     use lanternfish_scm::guard::GuardMode;
     use lanternfish_scm::store::{EnrollAdd, EnrollKey, EnrolledDesire, HostRecord, Store};
@@ -2349,6 +2379,7 @@ fn not_yet_probed_mixed_with_another_condition_is_not_wait_only() {
 ///   told, with or without a surviving grant.
 #[test]
 fn the_host_figure_is_the_evidence_floor_during_a_pass() {
+    let _log = log_sink::shared();
     // Pass k started at t0 and finished.
     let w = World::with_hosts(&[("bc", HostKind::Bbc)]);
     let bc = hid("bc");
@@ -2424,6 +2455,7 @@ fn the_host_figure_is_the_evidence_floor_during_a_pass() {
 /// trigger.
 #[test]
 fn a_pass_opened_after_an_outage_keeps_the_host_hint() {
+    let _log = log_sink::shared();
     let w = World::with_hosts(&[("bc", HostKind::Bbc)]);
     let bc = hid("bc");
     let a = key("bc", "a");
@@ -2446,6 +2478,7 @@ fn a_pass_opened_after_an_outage_keeps_the_host_hint() {
 /// Bob is still told. Red when an opened pass row refreshes the trigger.
 #[test]
 fn a_pass_reopened_in_a_crash_loop_keeps_the_host_hint() {
+    let _log = log_sink::shared();
     let w = World::with_hosts(&[("bc", HostKind::Bbc)]);
     let bc = hid("bc");
     let a = key("bc", "a");
@@ -2472,6 +2505,7 @@ fn a_pass_reopened_in_a_crash_loop_keeps_the_host_hint() {
 /// Red when the trigger is `pass_finished` alone.
 #[test]
 fn a_pass_longer_than_the_bound_keeps_the_host_hint() {
+    let _log = log_sink::shared();
     let w = World::with_hosts(&[("bc", HostKind::Bbc)]);
     let bc = hid("bc");
     let a = key("bc", "a");
@@ -2509,6 +2543,7 @@ fn a_pass_longer_than_the_bound_keeps_the_host_hint() {
 /// older than hers, aged out, or the only fresh evidence on the host.
 #[test]
 fn the_evidence_floor_is_the_same_whether_a_hidden_repo_exists_or_not() {
+    let _log = log_sink::shared();
     /// `(names, perm_as_of, staleness, hint)` of alice's view at 86 500 s.
     fn alice(hidden: Option<UnixMillis>, own: bool) -> (Vec<String>, SystemTime, u64, String) {
         let w = World::with_hosts(&[("bc", HostKind::Bbc)]);

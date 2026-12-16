@@ -40,12 +40,14 @@ services:
   # The -c settings come after every repository's own config, and git lets
   # the last matching hideRefs entry win: refs a repository hides from
   # fetches (uploadpack.hideRefs, transfer.hideRefs, HEAD included) are
-  # served anyway, so none is silently left out of the index.
+  # served anyway, so none is silently left out of the index. And
+  # --forbid-override=upload-pack: a repository's daemon.uploadpack=false
+  # cannot switch its fetches off.
   git:
     image: ${LF_IMAGE:?LF_IMAGE is not set}
     pull_policy: never
     entrypoint: ["/usr/bin/tini", "--", "/usr/bin/git"]
-    command: ["-c", "uploadpack.hideRefs=!refs/", "-c", "transfer.hideRefs=!refs/", "-c", "uploadpack.hideRefs=!HEAD", "daemon", "--export-all", "--base-path=/repos", "--listen=127.0.0.1", "--port=9418", "--reuseaddr", "/repos"]
+    command: ["-c", "uploadpack.hideRefs=!refs/", "-c", "transfer.hideRefs=!refs/", "-c", "uploadpack.hideRefs=!HEAD", "daemon", "--export-all", "--forbid-override=upload-pack", "--base-path=/repos", "--listen=127.0.0.1", "--port=9418", "--reuseaddr", "/repos"]
     user: "${LF_UID:?LF_UID is not set}:${LF_GID:?LF_GID is not set}"
     read_only: true
     cap_drop: [ALL]

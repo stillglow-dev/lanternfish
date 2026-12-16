@@ -366,7 +366,10 @@ gets() { grep -c "^GET /$1/" "$SRVLOG" || true; }
 #     created label and date, and BUILDX_GIT_LABELS=full labels the image
 #     with a git revision and source.
 # FD_INSPECT_FAIL makes image inspect fail with another error: all, facts
-# (only the facts template), name-after-build (a name, once a build ran);
+# (only the facts template), name-after-build (a name, once a build ran),
+# base (the Debian base image's reference, never an id);
+# FD_INSPECT_ODD=base has image inspect of that reference succeed and
+# print nothing;
 # FD_LS_FAIL=1 makes image ls fail. A build records its environment, PATH
 # and context (modes and names) in FD_STATE/build, and FD_BUILD_FAIL makes
 # it fail as a real one does (ratelimit, hub, debian, disk, git, other,
@@ -378,7 +381,11 @@ gets() { grep -c "^GET /$1/" "$SRVLOG" || true; }
 # (someone/else:1). As the classic builder does, docker build (not buildx)
 # keeps the base it pulled (tagged with its reference) and an untagged
 # image per step it finished, each shown as " ---> <short id>", for every
-# failure but hub and ratelimit; buildx keeps neither as an image. As
+# failure but hub and ratelimit; buildx keeps neither as an image.
+# FD_BASE_DIGEST=1 has the classic build pull the base by its digest
+# without a tag, as a graphdriver engine does: its reference finds it, and
+# nothing names it ({{len .RepoTags}} is 0). FD_NAME_STEP=1 has something
+# name the classic build's second step image (someone/step:1). As
 # buildx does, buildx inspect and build write their state under
 # BUILDX_CONFIG, or ~/.docker/buildx without it. FD_TAG_STEAL=1 has another
 # image take the name as docker tag runs; FD_TAG_SLEEP=before:N or after:N
@@ -395,6 +402,7 @@ S=${FD_STATE:-/nonexistent-fd-state}
 mkdir -p "$S/ids" "$S/tags" 2>/dev/null || true
 LABELS=org.opencontainers.image.created,org.opencontainers.image.description,org.opencontainers.image.licenses,org.opencontainers.image.revision,org.opencontainers.image.title,org.opencontainers.image.version
 tagf() { printf '%s/tags/%s' "$S" "$(printf '%s' "$1" | tr '/:' '__')"; }
+digf() { printf '%s/digests/%s' "$S" "$(printf '%s' "$1" | tr '/:@' '___')"; }
 hexof() { printf '%s' "$1" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64; }
 if [ -n "${FD_LOADED:-}" ] && [ ! -e "$S/loaded" ]; then
   : >"$S/loaded"
@@ -408,7 +416,9 @@ fi
 idof() {
   case "$1" in
     sha256:*) i=${1#sha256:} ;;
-    *) [ -f "$(tagf "$1")" ] || return 1; i=$(cat "$(tagf "$1")"); i=${i#sha256:} ;;
+    *)
+      if [ -f "$(tagf "$1")" ]; then i=$(cat "$(tagf "$1")"); elif [ -f "$(digf "$1")" ]; then i=$(cat "$(digf "$1")"); else return 1; fi
+      i=${i#sha256:} ;;
   esac
   [ -f "$S/ids/$i" ] || return 1
   echo "$i"
@@ -443,6 +453,8 @@ case "$*" in
     fmt=''; [ "$3" != --format ] || fmt=$4
     [ "${FD_INSPECT_FAIL:-}" != all ] || denied
     case "$last" in sha256:*) ;; *) [ "${FD_INSPECT_FAIL:-}" != name-after-build ] || [ ! -e "$S/built" ] || denied ;; esac
+    case "$last" in debian:*@sha256:*) [ "${FD_INSPECT_FAIL:-}" != base ] || denied ;; esac
+    case "$last" in debian:*@sha256:*) [ "${FD_INSPECT_ODD:-}" != base ] || exit 0 ;; esac
     i=$(idof "$last") || nosuch "$last"
     case "$fmt" in
       '{{.Id}}') echo "sha256:$i" ;;
@@ -520,7 +532,12 @@ case "$*" in
         *)
           b=$(sed -n 's/^ARG RUNTIME=//p' "$ctx/Dockerfile")
           if ! idof "$b" >/dev/null; then
-            echo "linux|arm64||||||" >"$S/ids/$(hexof "$b")"; echo "sha256:$(hexof "$b")" >"$(tagf "$b")"
+            echo "linux|arm64||||||" >"$S/ids/$(hexof "$b")"
+            if [ "${FD_BASE_DIGEST:-0}" = 1 ]; then
+              mkdir -p "$S/digests"; echo "sha256:$(hexof "$b")" >"$(digf "$b")"
+            else
+              echo "sha256:$(hexof "$b")" >"$(tagf "$b")"
+            fi
           fi
           echo " ---> $(hexof "$b" | cut -c1-12)"
           mkdir -p "$S/parent"; pa=$(hexof "$b")
@@ -528,6 +545,7 @@ case "$*" in
             si=$(hexof "step$st $(sed -n 's/^ARG LF_VERSION=//p' "$ctx/Dockerfile")")
             [ ! -f "$S/ids/$si" ] || echo " ---> Using cache"
             echo "linux|arm64||||||" >"$S/ids/$si"; echo "$pa" >"$S/parent/$si"; pa=$si
+            [ "$st:${FD_NAME_STEP:-0}" != 2:1 ] || echo "sha256:$si" >"$(tagf someone/step:1)"
             echo " ---> $(printf '%s' "$si" | cut -c1-12)"
           done ;;
       esac
@@ -881,6 +899,8 @@ suite() {
   inst good --uninstall
   check "[$SH] uninstall after destroy: the image stays, and how to remove it" 0 "$rc" "$out" "lanternfish/daemon:$V stays in Docker.*docker image rm lanternfish/daemon:$V"
   check "[$SH] uninstall: says the base image and the build cache may stay too, and how to remove each" 0 "$rc" "$out" "Debian base image.*build cache.*docker image rm $BASEREF.*docker builder prune, which empties the build cache of every project on this Docker engine, not only lanternfish's"
+  check "[$SH] uninstall: says BuildKit's token seed in ~/.docker stays" 0 "$rc" "$out" \
+    "BuildKit's registry token seed, .token_seed and .token_seed.lock in docker's configuration directory ($H/.docker); they are docker's own"
   truth "[$SH] uninstall: client, quick start and wrapper are gone, and nothing of the installer's is left" \
     "$([ ! -e "$H/.local/bin/lfrg" ] && [ ! -e "$H/.local/bin/lanternfish-quickstart" ] && [ ! -e "$H/$SHARE" ]; echo $?)"
   truth "[$SH] uninstall runs no docker command; the image is still there" "$([ ! -s "$TMP/docker.log" ] && named; echo $?)"
@@ -917,6 +937,55 @@ suite() {
   check "[$SH] uninstall with an unreadable state directory: refused" 1 "$rc" "$out" "cannot check"
   truth "[$SH] that refused uninstall removed nothing (unreadable)" "$(kept; echo $?)"
   chmod 700 "$TMP/xs/$HN/lanternfish-quickstart" || true
+  # the note names an unreadable directory: the refusal names the note to edit
+  newhome; inst good --try "$REPOS"; qsrun destroy --yes
+  mkdir -p "$TMP/xs/$HN/noted"; printf '%s\n' "$TMP/xs/$HN/noted" >>"$H/$SHARE/quickstart/.state-dirs"; chmod 000 "$TMP/xs/$HN/noted"
+  inst good --uninstall
+  check "[$SH] uninstall with an unreadable noted state directory: refused, naming the note and its line" 1 "$rc" "$out" \
+    "cannot check $TMP/xs/$HN/noted .*noted it in $H/$SHARE/quickstart/.state-dirs: make it readable, or, if no quick start keeps its state there, remove that line from the note"
+  truth "[$SH] that refused uninstall removed nothing (noted, unreadable)" "$(kept; echo $?)"
+  chmod 700 "$TMP/xs/$HN/noted"
+  # a noted path that is not a directory (a file, a broken link) holds no quick start
+  rmdir "$TMP/xs/$HN/noted"; : >"$TMP/xs/$HN/noted"; ln -s "$TMP/xs/$HN/gone" "$TMP/xs/$HN/broken"
+  printf '%s\n' "$TMP/xs/$HN/broken" >>"$H/$SHARE/quickstart/.state-dirs"
+  inst good --uninstall
+  check "[$SH] uninstall with noted paths that are a file and a broken link: done" 0 "$rc" "$out" "uninstall done"
+  # a noted path that cannot be examined is not taken for one that is gone:
+  # a link into a directory that cannot be searched, and a directory under one
+  newhome; inst good --try "$REPOS"; qsrun destroy --yes; L="$TMP/xs/$HN"
+  mkdir -p "$L/locked/real"; ln -s "$L/locked/real" "$L/viadlink"; chmod 000 "$L/locked"
+  printf '%s\n' "$L/viadlink" >>"$H/$SHARE/quickstart/.state-dirs"
+  inst good --uninstall; chmod 700 "$L/locked"
+  check "[$SH] uninstall with a noted link into a directory that cannot be searched: refused, naming the link and the note" 1 "$rc" "$out" \
+    "cannot check $L/viadlink .*noted it in $H/$SHARE/quickstart/.state-dirs"
+  truth "[$SH] that refused uninstall removed nothing (noted link, unsearchable)" "$(kept; echo $?)"
+  newhome; inst good --try "$REPOS"; qsrun destroy --yes; L="$TMP/xs/$HN"
+  mkdir -p "$L/locked/real"; chmod 000 "$L/locked"
+  printf '%s\n' "$L/locked/real" >>"$H/$SHARE/quickstart/.state-dirs"
+  inst good --uninstall; chmod 700 "$L/locked"
+  check "[$SH] uninstall with a noted directory under one that cannot be searched: refused, naming it and the note" 1 "$rc" "$out" \
+    "cannot check $L/locked/real .*noted it in $H/$SHARE/quickstart/.state-dirs"
+  truth "[$SH] that refused uninstall removed nothing (noted, unsearchable parent)" "$(kept; echo $?)"
+  # a noted path that is gone, under a directory that can be searched, is
+  # passed over, directly or through a link
+  newhome; inst good --try "$REPOS"; qsrun destroy --yes; L="$TMP/xs/$HN"
+  mkdir -p "$L"; ln -s "$L/real" "$L/viadlink"
+  printf '%s\n%s\n' "$L/real" "$L/viadlink" >>"$H/$SHARE/quickstart/.state-dirs"
+  inst good --uninstall
+  check "[$SH] uninstall with noted paths that are gone under a searchable directory (one through a link): done" 0 "$rc" "$out" "uninstall done"
+  # LF_STATE_DIR of the uninstall's own run, absolute, not in the note (the
+  # installed quickstart.sh run directly): refused
+  newhome; inst good --try "$REPOS"; qsrun destroy --yes
+  XENV=("LF_STATE_DIR=$TMP/xs/$HN/abs"); qsrun up --repos "$REPOS"; XENV=()
+  : >"$H/$SHARE/quickstart/.state-dirs"
+  inst good --uninstall
+  check "[$SH] a quick start under an absolute LF_STATE_DIR the note lacks, uninstall without it: done (not seen)" 0 "$rc" "$out" "uninstall done"
+  newhome; inst good --try "$REPOS"; qsrun destroy --yes
+  XENV=("LF_STATE_DIR=$TMP/xs/$HN/abs"); qsrun up --repos "$REPOS"
+  : >"$H/$SHARE/quickstart/.state-dirs"
+  inst good --uninstall; XENV=()
+  check "[$SH] ... uninstall with that LF_STATE_DIR: refused, the quick start is set up" 1 "$rc" "$out" "still set up"
+  truth "[$SH] that refused uninstall removed nothing (absolute LF_STATE_DIR)" "$(kept; echo $?)"
 
   # --- the image build: the engine's own builder, whatever the caller set ------
   XENV=(DOCKER_DEFAULT_PLATFORM=linux/amd64 BUILDX_BUILDER=elsewhere DOCKER_BUILDKIT=0 BUILDKIT_PROGRESS=tty)
@@ -1076,6 +1145,33 @@ suite() {
   check "[$SH] the image built cannot be removed: said, with docker's answer and the command" 1 "$rc" "$out" \
     "The image built (sha256:[0-9a-f]*) could not be removed (docker image rm said: Error response from daemon: conflict.*); remove it with: docker image rm sha256:"
   truth "[$SH] ... and it is not said to be removed" "$(! grep -qi 'image built.* is removed' <<<"$out"; echo $?)"
+
+  # --- each guard of what a failed classic build removes, alone -------------------
+  # A base pulled by digest on a graphdriver engine has no tag: only the base
+  # exclusion keeps it (it was not there before, and nothing names it).
+  s2="$(hx "step2 $V")"
+  base_kept() { [ -f "$(E)/ids/$bid" ] && [ -f "$(E)/digests/$(printf '%s' "$BASEREF" | tr '/:@' '___')" ]; }
+  XENV=(FD_NOBUILDX=1 FD_BUILD_FAIL=debian FD_BASE_DIGEST=1); newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+  check "[$SH] classic build, the base pulled by digest with no tag: the steps are removed" 1 "$rc" "$out" "step images (2) are removed"
+  truth "[$SH] ... the base stays (it is the base, though nothing names it and it was not there before)" \
+    "$(base_kept && [ "$(ls "$(E)/ids" | tr '\n' ' ')" = "$bid " ] && ! grep -q "^image rm .*sha256:$bid" "$TMP/docker.log"; echo $?)"
+  XENV=(FD_NOBUILDX=1 FD_BUILD_FAIL=debian FD_BASE_DIGEST=1 FD_INSPECT_FAIL=base); newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+  check "[$SH] classic build, docker cannot say which image is the base: the step images are left, and said" 1 "$rc" "$out" \
+    "The classic builder's step images are left: docker could not say which image is the Debian base image $BASEREF (docker image inspect said: permission denied[^)]*), and that one is never removed; docker image ls --all shows them"
+  truth "[$SH] ... nothing is removed: the base and both steps stay" \
+    "$(base_kept && [ -f "$(E)/ids/$(hx "step1 $V")" ] && [ -f "$(E)/ids/$s2" ] && ! grep -q '^image rm' "$TMP/docker.log"; echo $?)"
+  check "[$SH] ... and, the base's state before the build unknown, it says the base stays if the build pulled it" 1 "$rc" "$out" \
+    "If the build pulled the Debian base image $BASEREF, it stays in Docker (docker image ls shows it; to remove it: docker image rm $BASEREF)"
+  XENV=(FD_NOBUILDX=1 FD_BUILD_FAIL=debian FD_BASE_DIGEST=1 FD_INSPECT_ODD=base); newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+  check "[$SH] classic build, docker's inspect of the base succeeds but gives no id: the step images are left, and said" 1 "$rc" "$out" \
+    "The classic builder's step images are left: docker could not say which image is the Debian base image $BASEREF"
+  truth "[$SH] ... nothing is removed: the base and both steps stay (no id)" \
+    "$(base_kept && [ -f "$(E)/ids/$(hx "step1 $V")" ] && [ -f "$(E)/ids/$s2" ] && ! grep -q '^image rm' "$TMP/docker.log"; echo $?)"
+  XENV=(FD_NOBUILDX=1 FD_BUILD_FAIL=debian FD_NAME_STEP=1); newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+  check "[$SH] classic build, something names a step image meanwhile: only the other step is removed, and counted" 1 "$rc" "$out" "step images (1) are removed"
+  truth "[$SH] ... the named step keeps its image and its name" \
+    "$([ -f "$(E)/ids/$s2" ] && [ "$(cat "$(E)/tags/someone_step_1")" = "sha256:$s2" ] && [ ! -f "$(E)/ids/$(hx "step1 $V")" ]; echo $?)"
+  XENV=()
 
   # a failure once the image is built and named: what the build left is still said
   newhome; : >"$TMP/docker.log"; : >"$H/afile"
@@ -1403,6 +1499,15 @@ b"
   check "[$SH] TERM just after docker tag named the image: exit 143, the image is named as in place" 143 "$rc" "$o" \
     "interrupted (TERM) before the files were installed; in place: the image lanternfish/daemon:$V (sha256:[0-9a-f]*), which a re-run uses. Nothing was started"
   truth "[$SH] ... it does not claim nothing was installed, and the image keeps its name" "$(! grep -q 'nothing was installed' <<<"$o" && named; echo $?)"
+  # the same with the classic builder: the image is named, so its step images
+  # (its parents) stay, and nothing is said removed
+  newhome; fdenv FD_NOBUILDX=1 FD_TAG_SLEEP=after:30; : >"$TMP/docker.log"
+  sig_when TERM named
+  o="$(cat "$TMP/int.out")"
+  check "[$SH] classic build, TERM just after docker tag named the image: exit 143, the image in place" 143 "$rc" "$o" \
+    "interrupted (TERM) before the files were installed; in place: the image lanternfish/daemon:$V (sha256:[0-9a-f]*)"
+  truth "[$SH] ... its step images stay, nothing is removed or said removed" \
+    "$(named && [ -f "$(E)/ids/$(hx "step1 $V")" ] && [ -f "$(E)/ids/$(hx "step2 $V")" ] && ! grep -q '^image rm' "$TMP/docker.log" && ! grep -qiE 'step images|names it now|image built' <<<"$o"; echo $?)"
   # interrupted while docker tag runs, before it named the image: nothing is in place
   newhome; fdenv FD_TAG_SLEEP=before:30; : >"$TMP/docker.log"
   sig_when TERM grep -q '^tag ' "$TMP/docker.log"

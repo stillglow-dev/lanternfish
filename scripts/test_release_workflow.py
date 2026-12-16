@@ -157,7 +157,603 @@ class ReleaseWorkflow(unittest.TestCase):
     def test_runs_the_clean_machine_tests(self):
         c = self.jobs.get("install-test", "")
         self.assertIn("ops/install/clean-machine.sh", c)
-        self.assertRegex(c, r"needs: assemble")
+        self.assertRegex(c, r"(?m)^    needs: assemble-linux$")
+        m = self.jobs.get("install-test-macos", "")
+        self.assertIn("ops/install/clean-machine.sh", m)
+        self.assertRegex(m, r"(?m)^    needs: assemble$")
+
+    def needs(self, job, seen=None):
+        """Every job a job waits for, directly or not."""
+        seen = set() if seen is None else seen
+        m = re.search(r"(?m)^    needs: (.+)$", self.jobs[job])
+        if m:
+            for n in re.findall(r"[a-z][a-z0-9-]*", m.group(1)):
+                if n not in seen:
+                    seen.add(n)
+                    self.needs(n, seen)
+        return seen
+
+    def test_the_linux_install_tests_do_not_wait_for_macos(self):
+        # GitHub can have no macOS runner for hours: what needs only Linux
+        # must not wait for the macOS build.
+        self.assertEqual(self.needs("install-test"), {"assemble-linux", "linux"})
+        self.assertEqual(self.needs("assemble-linux"), {"linux"})
+        c = self.jobs["install-test"]
+        self.assertNotIn("macos", c)
+        self.assertEqual(sorted(set(re.findall(r"(?m)^\s+- runner: (\S+)$", c))), ["ubuntu-24.04", "ubuntu-24.04-arm"])
+        m = self.jobs["install-test-macos"]
+        self.assertRegex(m, r"(?m)^    runs-on: macos-15$")
+        self.assertIn("needs.assemble.outputs.artifact", m)
+        self.assertEqual(self.needs("install-test-macos"), {"assemble", "linux", "macos"})
+
+    def test_the_partial_assembly_is_marked_partial_everywhere(self):
+        a = self.jobs.get("assemble-linux", "")
+        self.assertRegex(a, r"(?m)^    needs: linux$")
+        self.assertIn("release-manifest.sh assemble --partial --out \"$A/release-partial\"", a)
+        self.assertIn("release-manifest.sh verify --partial \"$A/release-partial\"", a)
+        # never complete, and never in a directory called release
+        code = "\n".join(l for l in a.splitlines() if not l.lstrip().startswith("#"))
+        self.assertNotIn("--complete", code)
+        self.assertNotRegex(code, r"\$A/release[\"/ ]")
+        self.assertRegex(a, r"artifact=lanternfish-\$\{VERSION\}-PARTIAL-linux-only-\$\{SHA\}")
+        self.assertIn("PARTIAL", a.split("- name: summary")[1])
+        self.assertIn("not a release", a)
+        # the Linux install tests use that artifact and that directory
+        c = self.jobs["install-test"]
+        self.assertIn("needs.assemble-linux.outputs.artifact", c)
+        self.assertIn("rel/release-partial", c)
+        self.assertNotIn("needs.assemble.outputs", c)
+
+    def test_the_complete_assembly_stays_complete_and_unmarked(self):
+        a = self.jobs["assemble"]
+        self.assertNotIn("PARTIAL", a)
+        self.assertNotIn("--partial", a)
+        self.assertRegex(a, r"artifact=lanternfish-\$\{VERSION\}-unsigned-\$\{SHA\}")
+        self.assertRegex(a, r"(?m)^    needs: \[linux, macos\]$")
+
+    def test_the_homebrew_jobs_need_the_complete_release(self):
+        # The tap's generator refuses a MANIFEST without the macOS client.
+        self.assertRegex(self.jobs["homebrew-test"], r"(?m)^    needs: assemble$")
+
+
+HB_SCRIPT = ROOT / "ops" / "release" / "homebrew-check.sh"
+HB_RUNNERS = ("ubuntu-24.04", "ubuntu-24.04-arm", "macos-15")
+
+
+def step_texts(job):
+    """Each step of a job's text, from its `- ` line to the next."""
+    return re.split(r"(?m)^(?=      - )", job)[1:]
+
+
+class HomebrewJobs(unittest.TestCase):
+    """R161: the Homebrew formula is installed from this run's artifact on
+    x86-64 and arm64 Linux and on Apple silicon macOS (job homebrew-test),
+    or the published formula is (job homebrew-published, input
+    published_formula): both through ops/release/homebrew-check.sh."""
+
+    def setUp(self):
+        self.t = RELEASE.read_text()
+        self.jobs = jobs(self.t)
+        self.local = self.jobs.get("homebrew-test", "")
+        self.pub = self.jobs.get("homebrew-published", "")
+
+    def test_the_input_is_optional_and_off(self):
+        self.assertRegex(self.t, r"(?m)^      published_formula:\n(        .*\n)*?        type: boolean\n        default: false\n")
+
+    def test_the_jobs_run_on_the_three_runners(self):
+        for name, job in (("homebrew-test", self.local), ("homebrew-published", self.pub)):
+            self.assertTrue(job, name)
+            self.assertIn("runs-on: ${{ matrix.runner }}", job, name)
+            self.assertEqual(sorted(re.findall(r"(?m)^\s+- runner: (\S+)$", job)), sorted(HB_RUNNERS), name)
+
+    def test_the_local_job_follows_assemble_and_the_published_one_stands_alone(self):
+        self.assertRegex(self.local, r"(?m)^    needs: assemble$")
+        self.assertRegex(self.local, r"(?m)^    if: \$\{\{ !inputs\.published_formula \}\}$")
+        self.assertNotRegex(self.pub, r"(?m)^    needs:")
+        self.assertRegex(self.pub, r"(?m)^    if: \$\{\{ inputs\.published_formula \}\}$")
+        # A check of the live tap builds nothing.
+        for j in ("linux", "macos", "assemble"):
+            self.assertRegex(self.jobs[j], r"(?m)^    if: \$\{\{ !inputs\.published_formula \}\}$", j)
+
+    def test_the_generator_is_pinned_by_commit(self):
+        m = re.search(r"(?m)^  TAP_COMMIT: ([0-9a-f]{40})$", self.t)
+        self.assertTrue(m, "no top-level env TAP_COMMIT of 40 hex")
+        steps = [s for s in step_texts(self.local)
+                 if "uses: actions/checkout@" in s and re.search(r"(?m)^\s+repository: stillglow-dev/homebrew-tap$", s)]
+        self.assertEqual(len(steps), 1)
+        self.assertRegex(steps[0], r"(?m)^\s+ref: \$\{\{ env\.TAP_COMMIT \}\}$")
+        self.assertRegex(steps[0], r"(?m)^\s+persist-credentials: false$")
+        self.assertIn("--tap-commit", self.local)
+        self.assertNotIn("homebrew-tap", self.pub.replace("stillglow-dev/tap/lfrg", ""))
+
+    def test_the_local_job_uses_this_runs_artifact(self):
+        self.assertRegex(self.local, r"name: \$\{\{ needs\.assemble\.outputs\.artifact \}\}")
+        self.assertIn("homebrew-check.sh local", self.local)
+        self.assertIn("homebrew-check.sh published", self.pub)
+
+    def test_nothing_in_the_jobs_can_hide_a_failure(self):
+        # The default shell is bash -eo pipefail, so `| tee` keeps the
+        # script's status; nothing here swallows it before or after.
+        self.assertRegex(self.t, r"(?m)^defaults:\n  run:\n(    #.*\n)*    shell: bash\n")
+        for name, job in (("homebrew-test", self.local), ("homebrew-published", self.pub)):
+            self.assertNotIn("continue-on-error", job, name)
+            self.assertNotIn("shell:", job, name)
+            for bad in ("set +e", "set +o pipefail", "|| true", "|| :", "; true", "&& true"):
+                self.assertNotIn(bad, job, f"{name}: {bad}")
+            runs = [l for l in job.splitlines() if "homebrew-check.sh" in l]
+            self.assertTrue(runs, name)
+            for l in runs:
+                self.assertRegex(l.strip(), r"^ops/release/homebrew-check\.sh (local|published) .*2>&1 \| tee \"\$RUNNER_TEMP/[a-z./-]+\"$", l)
+
+    def test_nothing_is_published_and_nothing_is_signed(self):
+        for job in (self.local, self.pub):
+            for bad in ("gh ", "git push", "docker", "brew tap-new", "release-sign", "secrets"):
+                self.assertNotIn(bad, job, bad)
+
+
+class HomebrewScript(unittest.TestCase):
+    """ops/release/homebrew-check.sh against a fake brew (LF_BREW) that
+    keeps its prefix in a temporary directory and can fail or leave things
+    behind on request. It never calls a `brew` found on PATH."""
+
+    V = "0.0.0"
+    TARGETS = ("aarch64-apple-darwin", "aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl")
+
+    FAKE_BREW = r"""#!/bin/bash
+set -u
+P="$FAKE/prefix"; V="$FAKE_V"
+echo "brew $* (HOME=$HOME)" >> "$FAKE/calls"
+fail() { [[ "${FAKE_FAIL:-}" == "$1" ]] && { echo "fake brew: $1 fails" >&2; exit 1; }; return 0; }
+hang() { # STAGE: stop here (the sub-command named STAGE) until killed
+  [[ "${FAKE_HANG:-}" == "$1" ]] || return 0
+  if [[ "${FAKE_STUBBORN:-}" == 1 ]]; then
+    ( trap '' TERM; sleep 300 ) & echo $! >> "$FAKE/hung"   # holds stdout, ignores TERM
+    if [[ "${FAKE_LEADER_DIES:-}" == 1 ]]; then trap 'exit 0' TERM; echo started > "$FAKE/hanging"; wait; exit 0; fi
+  else
+    sleep 300 & echo $! >> "$FAKE/hung"
+  fi
+  echo $$ >> "$FAKE/hung"; echo started > "$FAKE/hanging"; wait
+}
+case "$1" in
+  --version) echo "Homebrew fake" ;;
+  --prefix) if [[ $# -gt 1 ]]; then echo "$P/Cellar/lfrg/$V"; else echo "${FAKE_PREFIX:-$P}"; fi ;;
+  --repository) echo "$P/Homebrew" ;;
+  install)
+    fail install
+    hang install
+    name="${@: -1}"; f="$P/Homebrew/Library/Taps/${name%/*/*}/homebrew-${name#*/}"; f="${f%/lfrg}"
+    mkdir -p "$f/Formula"; touch "$f/Formula/lfrg.rb"
+    for url in $(grep -o 'https://[^"]*' "$f/Formula/lfrg.rb"); do
+      curl --config "$HOMEBREW_CURLRC" -fsS -o /dev/null "$url" || { echo "fake brew: cannot fetch $url" >&2; exit 1; }
+    done
+    mkdir -p "$P/Cellar/lfrg/$V/bin" "$P/bin" "$P/opt"
+    for f in LICENSE NOTICE THIRD-PARTY-LICENSES.md THIRD-PARTY-LICENSE-TEXTS.txt; do : > "$P/Cellar/lfrg/$V/$f"; done
+    printf '#!/bin/sh
+echo "lfrg %s"
+' "${FAKE_BINVERSION:-$V}" > "$P/Cellar/lfrg/$V/bin/lfrg"
+    chmod +x "$P/Cellar/lfrg/$V/bin/lfrg"
+    ln -sf "$P/Cellar/lfrg/$V/bin/lfrg" "$P/bin/lfrg"; ln -sfn "$P/Cellar/lfrg/$V" "$P/opt/lfrg" ;;
+  test) hang test; fail test ;;
+  list) if [[ "${2:-}" == --formula ]]; then
+          hang list; fail list
+          if [[ "${FAKE_RACE:-}" == 1 ]]; then mkdir -p "$P/Homebrew/Library/Taps/lf-ci/homebrew-local/Formula"; echo theirs > "$P/Homebrew/Library/Taps/lf-ci/homebrew-local/Formula/lfrg.rb"; fi
+          n=$(( $(cat "$FAKE/listn" 2>/dev/null || echo 0) + 1 )); echo $n > "$FAKE/listn"
+          [[ "${FAKE_FAIL:-}" == list2 && $n == 2 ]] && { echo "fake brew: second list fails" >&2; exit 1; }
+        fi
+        if [[ "$2" == --versions ]]; then echo "lfrg $V"; elif [[ -d "$P/Cellar/lfrg" ]]; then echo lfrg; fi ;;
+  info) printf '{"formulae":[{"name":"lfrg","versions":{"stable":"%s"}}]}
+' "${FAKE_STABLE:-$V}" ;;
+  uninstall) hang uninstall; fail uninstall
+    rm -f "$P/bin/lfrg" "$P/opt/lfrg"
+    [[ "${FAKE_LEAK:-}" == cellar ]] || rm -rf "$P/Cellar/lfrg" ;;
+  untap) hang untap; fail untap
+    [[ "${FAKE_LEAK:-}" == tap ]] || rm -rf "$P/Homebrew/Library/Taps/$(dirname "$2")/homebrew-$(basename "$2")" ;;
+  untrust) ;;
+  *) echo "fake brew: unexpected $*" >&2; exit 64 ;;
+esac
+"""
+
+    STUB_GEN = r"""#!/usr/bin/env python3
+import sys
+a = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+if "GENFAIL" in open(a["--manifest"]).read():
+    sys.exit("stub generator refuses")
+base, v = a["--base-url"], a["--version"]
+if "GENEXTERNAL" in open(a["--manifest"]).read():
+    base = "https://example.invalid/v" + v
+open(a["--out"], "w").write("".join(
+    '  url "%s/lanternfish-client-%s-%s.tar.gz"\n' % (base, v, t)
+    for t in ("aarch64-apple-darwin", "aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl")))
+"""
+
+    def setUp(self):
+        import subprocess, tempfile
+        self.td = tempfile.TemporaryDirectory()
+        self.addCleanup(self.td.cleanup)
+        d = pathlib.Path(self.td.name)
+        self.d = d
+        self.fake = d / "fake"
+        (self.fake / "prefix").mkdir(parents=True)
+        (self.fake / "calls").write_text("")
+        brew = d / "fakebrew"
+        brew.write_text(self.FAKE_BREW)
+        brew.chmod(0o755)
+        self.brew = brew
+        self.rel = d / "release"
+        self.rel.mkdir()
+        (self.rel / "MANIFEST").write_text(f"lanternfish-release {self.V}\n")
+        for t in self.TARGETS:
+            (self.rel / f"lanternfish-client-{self.V}-{t}.tar.gz").write_bytes(b"archive " + t.encode())
+        self.tap = d / "tap"
+        (self.tap / "scripts").mkdir(parents=True)
+        (self.tap / "scripts" / "gen-lfrg-formula.py").write_text(self.STUB_GEN)
+        g = lambda *a: subprocess.run(["git", "-C", str(self.tap), "-c", "user.name=t", "-c", "user.email=t@t", *a],
+                                      check=True, capture_output=True, text=True)
+        g("init", "-q")
+        g("add", ".")
+        g("commit", "-q", "-m", "stub")
+        self.commit = g("rev-parse", "HEAD").stdout.strip()
+        self.tmp = d / "tmp"
+        self.tmp.mkdir()
+        self.trap = d / "pathbrew"
+        self.trap.mkdir()
+        (self.trap / "brew").write_text(f"#!/bin/sh\necho bare brew called >> {d}/BARE\nexit 0\n")
+        (self.trap / "brew").chmod(0o755)
+
+    def run_script(self, *args, env=None, pipe=False):
+        import os, subprocess
+        e = {"PATH": f"{self.trap}:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin", "HOME": str(self.d / "realhome"),
+             "TMPDIR": str(self.tmp), "LF_BREW": str(self.brew), "LF_BREW_PREFIX": str(self.fake / "prefix"), "FAKE": str(self.fake), "FAKE_V": self.V,
+             "LANG": "C", "LF_BREW_THROWAWAY": "1"}
+        e.update(env or {})
+        e = {k: v for k, v in e.items() if v is not None}
+        cmd = ["bash", str(HB_SCRIPT), *args]
+        if pipe:  # the workflow's shape: bash -eo pipefail, then | tee
+            cmd = ["bash", "-eo", "pipefail", "-c", 'bash "$0" "$@" 2>&1 | tee "$LOG"', str(HB_SCRIPT), *args]
+            e["LOG"] = str(self.d / "log")
+        return subprocess.run(cmd, capture_output=True, text=True, env=e, timeout=120)
+
+    def local(self, **kw):
+        return self.run_script("local", "--release", str(self.rel), "--tap", str(self.tap),
+                               "--tap-commit", self.commit, "--version", self.V, **kw)
+
+    def published(self, **kw):
+        return self.run_script("published", **kw)
+
+    def out(self, r):
+        return f"rc={r.returncode}\n{r.stdout}\n{r.stderr}"
+
+    def test_the_script_is_there_and_strict(self):
+        s = HB_SCRIPT.read_text()
+        self.assertTrue(s.startswith("#!/usr/bin/env bash\n"))
+        self.assertRegex(s, r"(?m)^set -euo pipefail$")
+        m = re.search(r"(?ms)^cleanup\(\) \{.*?^\}\n", s)
+        self.assertTrue(m, "no cleanup function")
+        rest = s.replace(m.group(0), "")
+        for l in rest.splitlines():
+            if not l.lstrip().startswith("#"):
+                self.assertNotRegex(l, r"\|\| *(true|:)\b", l)
+        self.assertNotIn("set +e", s)
+        code = "\n".join(l for l in s.splitlines() if not l.lstrip().startswith("#"))
+        # always through the resolved path
+        self.assertIsNone(re.search(r"(?m)(^|[;&|(]|\$\()\s*brew\s", code), "a bare brew")
+
+    def test_local_install_passes_end_to_end(self):
+        r = self.local()
+        self.assertEqual(r.returncode, 0, self.out(r))
+        self.assertIn(f"lfrg {self.V}", r.stdout)
+        self.assertFalse((self.d / "BARE").exists(), "called a brew from PATH")
+        calls = (self.fake / "calls").read_text()
+        for sub in ("install ", "test ", "uninstall ", "untap "):
+            self.assertIn(f"brew {sub}", calls)
+        # every brew ran with a HOME of its own, and all of it is gone
+        homes = set(re.findall(r"\(HOME=(.*)\)", calls))
+        self.assertEqual(len(homes), 1)
+        self.assertNotIn(str(self.d / "realhome"), homes)
+        self.assertEqual(list(self.tmp.iterdir()), [], "left files in TMPDIR")
+        self.assertEqual(list((self.fake / "prefix" / "Cellar").glob("lfrg*")), [])
+
+    def test_the_formula_points_at_the_local_server_only(self):
+        r = self.local()
+        self.assertEqual(r.returncode, 0, self.out(r))
+        urls = re.findall(r"https://\S+/lanternfish-client-\S+", r.stdout)
+        self.assertTrue(urls, r.stdout)
+        for u in urls:
+            self.assertRegex(u, r"^https://127\.0\.0\.1:[0-9]+/v0\.0\.0/")
+
+    def test_failures_fail_the_script_and_the_pipe(self):
+        cases = [
+            ({"FAKE_FAIL": "install"}, "install"),
+            ({"FAKE_FAIL": "test"}, "test"),
+            ({"FAKE_FAIL": "uninstall"}, "uninstall"),
+            ({"FAKE_FAIL": "untap"}, "untap"),
+            ({"FAKE_BINVERSION": "9.9.9"}, "version"),
+            ({"FAKE_LEAK": "cellar"}, "left"),
+            ({"FAKE_LEAK": "tap"}, "left"),
+            ({"FAKE_PREFIX": "/nonexistent-elsewhere"}, "prefix"),
+        ]
+        for env, what in cases:
+            for pipe in (False, True):
+                with self.subTest(env=env, pipe=pipe):
+                    r = self.local(env=env, pipe=pipe)
+                    self.assertNotEqual(r.returncode, 0, self.out(r))
+                    self.assertEqual(list(self.tmp.iterdir()), [], "left files in TMPDIR")
+
+    def test_a_hanging_brew_is_killed_and_fails(self):
+        import time
+        t0 = time.time()
+        r = self.local(env={"FAKE_HANG": "install", "LF_BREW_TIMEOUT": "3"})
+        self.assertNotEqual(r.returncode, 0, self.out(r))
+        self.assertLess(time.time() - t0, 60)
+        self.assertIn("TIMEOUT", r.stderr)
+        # brew's child (the sleep) is killed with it
+        pids = (self.fake / "hung").read_text().split()
+        import os
+        for pid in pids:
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int(pid), 0)
+        self.assertEqual(list(self.tmp.iterdir()), [])
+
+    def test_every_brew_call_has_a_time_limit(self):
+        code = "\n".join(l for l in HB_SCRIPT.read_text().splitlines() if not l.lstrip().startswith("#"))
+        self.assertIsNone(re.search(r'"\$BREW" +[a-z-]', code), "a brew call without hb SECONDS")
+        self.assertIsNone(re.search(r'\bhb +(?![0-9])', code.replace("hb() {", "")), "hb without seconds")
+
+    # --- R161 review round: never touch what this run did not make -----------------
+    def tap_dir(self, name):
+        owner, repo = name.split("/")
+        return self.fake / "prefix" / "Homebrew" / "Library" / "Taps" / owner / f"homebrew-{repo}"
+
+    def made_calls(self):
+        return [l.split(" (HOME")[0] for l in (self.fake / "calls").read_text().splitlines()]
+
+    def test_no_opt_in_refuses_before_any_call_or_write(self):
+        for env in ({"LF_BREW_THROWAWAY": None},
+                    {"LF_BREW_THROWAWAY": None, "GITHUB_ACTIONS": "true"},
+                    {"LF_BREW_THROWAWAY": None, "GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "self-hosted"},
+                    {"LF_BREW_THROWAWAY": "yes"}):
+            for mode in ("local", "published"):
+                with self.subTest(env=env, mode=mode):
+                    r = self.local(env=env) if mode == "local" else self.published(env=env)
+                    self.assertEqual(r.returncode, 2, self.out(r))
+                    self.assertEqual((self.fake / "calls").read_text(), "")
+                    self.assertEqual(list(self.tmp.iterdir()), [])
+        r = self.local(env={"LF_BREW_THROWAWAY": None, "GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted"})
+        self.assertEqual(r.returncode, 0, self.out(r))
+
+    def test_an_existing_tap_is_refused_and_left_alone(self):
+        for name, run in (("lf-ci/local", self.local), ("stillglow-dev/tap", self.published)):
+            for env in ({}, {"FAKE_FAIL": "untap"}):
+                with self.subTest(tap=name, env=env):
+                    d = self.tap_dir(name)
+                    (d / "Formula").mkdir(parents=True, exist_ok=True)
+                    (d / "Formula" / "lfrg.rb").write_text("mine")
+                    (self.fake / "calls").write_text("")
+                    r = run(env=env)
+                    self.assertNotEqual(r.returncode, 0, self.out(r))
+                    self.assertEqual((d / "Formula" / "lfrg.rb").read_text(), "mine")
+                    for c in self.made_calls():
+                        self.assertNotRegex(c, r"^brew (untap|uninstall|install|test)", c)
+                    import shutil
+                    shutil.rmtree(d)
+
+    def test_an_installed_lfrg_is_refused_and_not_uninstalled(self):
+        (self.fake / "prefix" / "Cellar" / "lfrg").mkdir(parents=True)
+        r = self.local()
+        self.assertNotEqual(r.returncode, 0, self.out(r))
+        self.assertTrue((self.fake / "prefix" / "Cellar" / "lfrg").is_dir())
+        for c in self.made_calls():
+            self.assertNotRegex(c, r"^brew (untap|uninstall|install)", c)
+
+    def test_a_tap_that_will_not_untap_is_reported_and_never_removed_by_hand(self):
+        r = self.local(env={"FAKE_FAIL": "untap"})
+        self.assertNotEqual(r.returncode, 0, self.out(r))
+        self.assertTrue(self.tap_dir("lf-ci/local").is_dir(), "the script removed a tap directory itself")
+        self.assertIn("would not untap", r.stderr)
+
+    def test_an_interrupt_at_each_stage_undoes_only_what_this_run_made(self):
+        import os, signal, subprocess, time
+        for stage, made_tap, installed in (("list", False, False), ("install", True, True), ("test", True, True)):
+            with self.subTest(stage=stage):
+                for f in ("calls", "hanging", "hung", "listn"):
+                    (self.fake / f).unlink(missing_ok=True)
+                (self.fake / "calls").write_text("")
+                e = {"PATH": f"{self.trap}:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin", "HOME": str(self.d / "realhome"),
+                     "TMPDIR": str(self.tmp), "LF_BREW": str(self.brew), "LF_BREW_PREFIX": str(self.fake / "prefix"),
+                     "FAKE": str(self.fake), "FAKE_V": self.V, "LANG": "C", "LF_BREW_THROWAWAY": "1", "FAKE_HANG": stage}
+                p = subprocess.Popen(["bash", str(HB_SCRIPT), "local", "--release", str(self.rel), "--tap", str(self.tap),
+                                      "--tap-commit", self.commit, "--version", self.V], env=e, start_new_session=True,
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                for _ in range(300):
+                    if (self.fake / "hanging").exists():
+                        break
+                    time.sleep(0.1)
+                self.assertTrue((self.fake / "hanging").exists(), "never reached the stage")
+                os.killpg(p.pid, signal.SIGTERM)
+                try:
+                    out, err = p.communicate(timeout=60)
+                except subprocess.TimeoutExpired:
+                    os.killpg(p.pid, signal.SIGKILL)
+                    self.fail("did not stop on SIGTERM")
+                self.assertNotEqual(p.returncode, 0)
+                # stop the hung fake brew's leftovers for the next stage
+                for pid in (self.fake / "hung").read_text().split() if (self.fake / "hung").exists() else []:
+                    try:
+                        os.kill(int(pid), signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                calls = self.made_calls()
+                targets = [c for c in calls if re.match(r"^brew (untap|uninstall)", c)]
+                for c in targets:
+                    self.assertRegex(c, r"^brew (untap lf-ci/local|uninstall --force lfrg)$", c)
+                self.assertEqual(any("untap" in c for c in targets), made_tap, calls)
+                self.assertEqual(any("uninstall" in c for c in targets), installed, calls)
+                if not made_tap:
+                    self.assertEqual(targets, [])
+                self.assertEqual(list(self.tmp.iterdir()), [], "left files in TMPDIR")
+                import shutil
+                shutil.rmtree(self.fake / "prefix", ignore_errors=True)
+                (self.fake / "prefix").mkdir()
+
+    def test_a_child_that_ignores_term_is_killed_and_the_call_returns(self):
+        import os, time
+        for leader_dies in ("0", "1"):
+            with self.subTest(leader_dies=leader_dies):
+                (self.fake / "hung").unlink(missing_ok=True)
+                t0 = time.time()
+                r = self.local(env={"FAKE_HANG": "install", "FAKE_STUBBORN": "1", "FAKE_LEADER_DIES": leader_dies,
+                                    "LF_BREW_TIMEOUT": "2"}, pipe=True)
+                self.assertLess(time.time() - t0, 30, "the pipe stayed open")
+                self.assertNotEqual(r.returncode, 0)
+                for pid in (self.fake / "hung").read_text().split():
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(int(pid), 0)
+
+    def test_a_tap_that_appears_meanwhile_is_not_shared(self):
+        # A second run (or anyone) makes the tap after the check: the tap
+        # folder is made with a plain mkdir, which refuses, and the other
+        # run's tap is not untapped, removed or written to.
+        r = self.local(env={"FAKE_RACE": "1"})
+        self.assertNotEqual(r.returncode, 0, self.out(r))
+        d = self.tap_dir("lf-ci/local")
+        self.assertEqual((d / "Formula" / "lfrg.rb").read_text(), "theirs\n")
+        for c in self.made_calls():
+            self.assertNotRegex(c, r"^brew (untap|uninstall|install)", c)
+
+    def test_a_failing_brew_list_is_an_error_not_absence(self):
+        r = self.local(env={"FAKE_FAIL": "list"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("brew list failed", r.stderr)
+        self.assertNotIn("brew install", (self.fake / "calls").read_text())
+        r = self.local(env={"FAKE_FAIL": "list2"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("brew list failed", r.stderr)
+
+    def test_a_leftover_is_named(self):
+        r = self.local(env={"FAKE_LEAK": "cellar"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("Cellar/lfrg", r.stderr)
+
+    def test_the_generator_refusing_stops_before_any_install(self):
+        (self.rel / "MANIFEST").write_text(f"lanternfish-release {self.V}\nGENFAIL\n")
+        r = self.local()
+        self.assertNotEqual(r.returncode, 0, self.out(r))
+        self.assertNotIn("brew install", (self.fake / "calls").read_text())
+
+    def test_a_formula_that_points_elsewhere_is_refused_before_any_install(self):
+        (self.rel / "MANIFEST").write_text(f"lanternfish-release {self.V}\nGENEXTERNAL\n")
+        r = self.local()
+        self.assertNotEqual(r.returncode, 0, self.out(r))
+        self.assertNotIn("brew install", (self.fake / "calls").read_text())
+
+    def test_a_brew_of_another_prefix_is_refused_before_any_install(self):
+        r = self.local(env={"FAKE_PREFIX": "/somewhere/else"})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("not the Homebrew this script was told to use", r.stderr)
+        self.assertNotIn("brew install", (self.fake / "calls").read_text())
+
+    def test_a_tap_at_another_commit_or_dirty_is_refused(self):
+        r = self.run_script("local", "--release", str(self.rel), "--tap", str(self.tap),
+                            "--tap-commit", "0" * 40, "--version", self.V)
+        self.assertNotEqual(r.returncode, 0)
+        (self.tap / "scripts" / "extra").write_text("x")
+        r = self.local()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("brew install", (self.fake / "calls").read_text())
+
+    def test_a_manifest_of_another_version_is_refused(self):
+        (self.rel / "MANIFEST").write_text("lanternfish-release 1.2.3\n")
+        self.assertNotEqual(self.local().returncode, 0)
+
+    def test_a_missing_brew_is_refused_and_a_path_brew_is_not_used(self):
+        r = self.local(env={"LF_BREW": str(self.d / "nope")})
+        self.assertNotEqual(r.returncode, 0)
+        self.assertFalse((self.d / "BARE").exists())
+
+    def test_bad_arguments_exit_2(self):
+        for args in ([], ["nonsense"], ["local"], ["published", "--version", "x"], ["local", "--release", "/nonexistent"]):
+            with self.subTest(args=args):
+                self.assertEqual(self.run_script(*args).returncode, 2)
+
+    def test_published_passes_and_checks_the_version(self):
+        r = self.published()
+        self.assertEqual(r.returncode, 0, self.out(r))
+        self.assertIn(f"lfrg {self.V}", r.stdout)
+        calls = (self.fake / "calls").read_text()
+        self.assertIn("brew install stillglow-dev/tap/lfrg", calls)
+        self.assertIn("brew untap stillglow-dev/tap", calls)
+
+    def test_published_failures(self):
+        for env in ({"FAKE_BINVERSION": "9.9.9"}, {"FAKE_STABLE": "9.9.9"}, {"FAKE_FAIL": "install"},
+                    {"FAKE_FAIL": "test"}, {"FAKE_LEAK": "tap"}, {"FAKE_LEAK": "cellar"}):
+            for pipe in (False, True):
+                with self.subTest(env=env, pipe=pipe):
+                    self.assertNotEqual(self.published(env=env, pipe=pipe).returncode, 0)
+
+class GateDiscovery(unittest.TestCase):
+    """scripts/gate.sh runs every file its script-test patterns match
+    (test_*.py, test-*.sh, *-test.sh). A script that installs into a
+    Homebrew prefix and refuses to run without LF_BREW_THROWAWAY or a hosted
+    runner must not be named like one."""
+
+    def patterns(self):
+        m = re.search(r"for p in ((?:'[^']+' ?)+); do", (ROOT / "scripts" / "gate.sh").read_text())
+        self.assertTrue(m, "gate.sh: no script-test patterns found")
+        pats = re.findall(r"'([^']+)'", m.group(1))
+        self.assertIn("*-test.sh", pats)
+        return pats
+
+    def test_scripts_that_need_the_opt_in_are_not_discovered_as_tests(self):
+        import fnmatch
+        pats = self.patterns()
+        needing = []
+        for d in ("eval", "ops", "scripts"):
+            for p in (ROOT / d).rglob("*"):
+                if p.is_file() and p.suffix in (".sh", ".py") and p.name != "test_release_workflow.py":
+                    try:
+                        if "LF_BREW_THROWAWAY" in p.read_text():
+                            needing.append(p)
+                    except UnicodeDecodeError:
+                        pass
+        self.assertTrue(needing, "no script needs the opt-in?")
+        for p in needing:
+            for pat in pats:
+                self.assertFalse(fnmatch.fnmatch(p.name, pat), f"{p} matches the gate's pattern {pat}")
+
+
+class MacosBuiltBy(unittest.TestCase):
+    """build-darwin.sh records in BUILDINFO whether a hosted runner or a
+    maintainer's own machine built the macOS client (the Linux builds are
+    pinned-builder builds and say so already). BUILDINFO is not part of the
+    repeatable-build comparison (that compares SHA256SUMS)."""
+
+    SCRIPT = ROOT / "ops" / "release" / "build-darwin.sh"
+
+    def built_by(self, env):
+        import subprocess
+        s = self.SCRIPT.read_text()
+        m = re.search(r"(?s)# built_by: begin\n(.*?)# built_by: end\n", s)
+        self.assertTrue(m, "no built_by block")
+        r = subprocess.run(["bash", "-c", m.group(1) + '\nprintf %s "$BUILT_BY"'], capture_output=True, text=True,
+                           env={"PATH": "/usr/bin:/bin", **env})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_hosted_runner_self_hosted_and_local(self):
+        hosted = self.built_by({"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted",
+                                "ImageOS": "macos15", "ImageVersion": "20261207.0585.1"})
+        self.assertEqual(hosted, "GitHub-hosted runner (macos15, image 20261207.0585.1)")
+        self.assertEqual(self.built_by({"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "self-hosted"}),
+                         "GitHub Actions on a self-hosted runner, not a hosted one")
+        self.assertEqual(self.built_by({}), "a local machine, not a hosted runner")
+
+    def test_nothing_from_the_environment_breaks_the_json(self):
+        v = self.built_by({"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted",
+                           "ImageOS": 'x"\\y', "ImageVersion": "1\n2"})
+        self.assertRegex(v, r"^[A-Za-z0-9 .,()_-]+$")
+
+    def test_it_is_in_the_buildinfo(self):
+        self.assertIn('"built_by": "${BUILT_BY}"', self.SCRIPT.read_text())
 
 
 class BaseIndexCheck(unittest.TestCase):
