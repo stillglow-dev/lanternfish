@@ -123,6 +123,16 @@ esac
 exit 0
 EOF
 chmod 0755 "$T/bin/docker"
+# Fake ip: the host has ::1 on lo when $FAKE/v6 exists. Logged like docker.
+cat >"$T/bin/ip" <<'EOF'
+#!/bin/bash
+printf 'ip %s\n' "$*" >>"$FAKE/calls"
+if [[ "$*" == "-6 addr show dev lo" && -e "$FAKE/v6" ]]; then
+  printf '1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 state UNKNOWN qlen 1000\n    inet6 ::1/128 scope host noprefixroute\n'
+fi
+exit 0
+EOF
+chmod 0755 "$T/bin/ip"
 
 # new NAME: a fresh case directory with its own HOME, state and fake.
 new() {
@@ -140,8 +150,10 @@ new() {
 run() {
   local d="$1"
   shift
+  local sd=(LF_STATE_DIR="$d/state")
+  [[ "${SD:-1}" == 1 ]] || sd=()
   env -i PATH="$T/bin:/usr/bin:/bin" HOME="$d/home" FAKE="$d/fake" TMPDIR="$T" \
-    LF_STATE_DIR="$d/state" LF_WAIT_S=5 LF_PROJECT="${PROJ:-qs-test}" \
+    ${sd[@]+"${sd[@]}"} LF_WAIT_S=5 LF_PROJECT="${PROJ:-qs-test}" \
     ${EXTRA_ENV[@]+"${EXTRA_ENV[@]}"} \
     "$RUNBASH" "$QS" "$@" >"$d/out" 2>&1 </dev/null
   echo $? >"$d/rc"
@@ -168,11 +180,11 @@ calls_has() { grep -qE -- "$2" "$1/fake/calls"; }
 
 # A kept solo state made by this script's up (a certificate in init.out).
 solo_state() {
-  local d="$1"
-  mkdir -p "$d/state/${PROJ:-qs-test}"
-  cat >"$d/state/${PROJ:-qs-test}/args" <<EOT
+  local d="$1" st="${SDIR:-$1/state}/${PROJ:-qs-test}"
+  mkdir -p "$st"
+  cat >"$st/args" <<EOT
 image=lanternfish/daemon:9.9.9
-port=47765
+port=${PORTV:-47765}
 repos=
 uid=
 gid=
@@ -186,7 +198,7 @@ gitlab=
 bbc_workspace=
 EOT
   printf 'configured: 1 repositories (0 local, 1 by URL); skipped: 0; sign-in token: new; certificate: new %s\n' "$PIN1" \
-    >"$d/state/${PROJ:-qs-test}/init.out"
+    >"$st/init.out"
   : >"$d/fake/conf"; : >"$d/fake/container"
 }
 
@@ -216,7 +228,7 @@ gitlab=https://gitlab.example
 bbc_workspace=
 EOT
 printf 'configured: team evaluation; hosts: gitlab; trial ends 2027-01-01; certificate: kept %s\n' "$PIN1" >"$d/state/qs-test/init.out"
-: >"$d/fake/conf"; : >"$d/fake/container"
+: >"$d/fake/conf"; : >"$d/fake/container"; : >"$d/fake/v6"
 rm -f "$d/fake/label"
 run "$d" start; norm "$d/out" >"$T/team.out"; echo "rc $(cat "$d/rc")" >>"$T/team.out"
 run "$d" stop; norm "$d/out" >>"$T/team.out"; echo "rc $(cat "$d/rc")" >>"$T/team.out"
@@ -404,6 +416,107 @@ d="$(new cfggw)"
 mkdir -p "$d/home/.config/lanternfish"; chmod 0775 "$d/home/.config/lanternfish"
 run "$d" up --url "$URL" --port 47765
 [[ "$(ls -ldn "$d/home/.config/lanternfish" | cut -c1-10)" == drwx------ ]]; check "cfg: a group-writable config directory is made 0700" $?
+
+# ---------------------------------------------------------------- a new token at every start
+
+TOKEN2=ZYXWVUTSRQPONMLKJIHGFEDCBAzyxwvutsrqponmlkj
+PIN2="sha256/$(printf '%064d' 2)"
+ctoken() { head -1 "$1/home/.config/lanternfish/quickstart-${PROJ:-qs-test}.token" 2>/dev/null; }
+
+# up passes --rotate-token to init.
+d="$(new up-rotates)"
+run "$d" up --url "$URL" --port 47765
+calls_has "$d" ' init quickstart init .* --rotate-token'; check "rotate: up passes --rotate-token to init" $?
+! grep -q 'the certificate was renewed\|now serves https' "$d/out"; check "rotate: a first up prints no renewal or move text" $?
+
+# start of a stopped solo quick start: image label, init with a new token,
+# check-config, lfrg's files with that token, then the containers.
+d="$(new start-stopped)"
+solo_state "$d"
+printf '%s\n' "$TOKEN2" >"$d/fake/token2"
+printf 'kept' >"$d/fake/cert"
+run "$d" start
+[[ "$(cat "$d/rc")" == 0 ]]; check "start: a stopped quick start starts" $? "$(tail -3 "$d/out")"
+calls_has "$d" ' init quickstart init .* --rotate-token'; check "start: init runs with --rotate-token" $?
+calls_has "$d" ' check$| run --rm --no-deps -T .*check'; check "start: check-config runs" $?
+[[ "$(head -1 "$d/fake/token-at-up" 2>/dev/null)" == "$TOKEN2" ]]; check "start: lfrg's token file holds the new token before the containers start" $?
+[[ "$(ctoken "$d")" == "$TOKEN2" ]]; check "start: the token file holds the new token" $?
+l="$(grep -nE 'dev\.lanternfish\.quickstart-tls' "$d/fake/calls" | head -1 | cut -d: -f1)"
+i="$(grep -nE ' init quickstart init' "$d/fake/calls" | head -1 | cut -d: -f1)"
+u="$(grep -nE ' up -d ' "$d/fake/calls" | head -1 | cut -d: -f1)"
+[[ -n "$l" && -n "$i" && -n "$u" && "$l" -lt "$i" && "$i" -lt "$u" ]]; check "start: label, then init, then compose up" $? "label $l init $i up $u"
+has "$d/out" "open https://127.0.0.1:47765/ (certificate $PIN1)"; check "start: says the https address and the pin" $? "$(tail -3 "$d/out")"
+has "$d/out" "the sign-in token is new at every start"; check "start: says the token is new at every start" $?
+! has "$d/out" "the certificate was renewed"; check "start: a kept certificate prints no renewal line" $?
+
+# start on a running solo quick start does nothing.
+d="$(new start-running)"
+solo_state "$d"
+: >"$d/fake/running"
+run "$d" start
+[[ "$(cat "$d/rc")" == 0 ]] && has "$d/out" "the quick start is running (https://127.0.0.1:47765/); nothing changed"
+check "start: a running quick start is left as it is" $? "$(tail -3 "$d/out")"
+! calls_has "$d" ' init quickstart init| up -d | restart '; check "start: no init, no compose up, no restart when running" $?
+
+# A renewed certificate: the restart line.
+d="$(new renew)"
+solo_state "$d"
+printf 'new' >"$d/fake/cert"; printf '%s\n' "$PIN2" >"$d/fake/pin"
+run "$d" start
+has "$d/out" "the certificate was renewed (new fingerprint $PIN2): restart your Claude Code"; check "renew: start prints the restart line" $? "$(tail -3 "$d/out")"
+grep -q "pin = \"$PIN2\"" "$d/home/.config/lanternfish/client.toml"; check "renew: client.toml pins the new certificate" $?
+
+# down no longer says the token is kept (team: unchanged, above).
+d="$(new down)"
+solo_state "$d"
+run "$d" down
+has "$d/out" "the data is kept" && ! has "$d/out" "token are kept"; check "down: the data is kept, the token is new at every start" $? "$(cat "$d/out")"
+
+# ---------------------------------------------------------------- set up before TLS
+
+# A kept state whose init output names no certificate. LF_PROJECT and
+# LF_STATE_DIR are not the defaults, and the paths hold a space and a
+# quote: the printed command, run through the shell, gives these words.
+before_tls() {
+  local d="$1" st="${SDIR:-$1/state}/${PROJ:-qs-test}"
+  solo_state "$d"
+  printf 'configured: 1 repositories (1 local, 1 by URL); skipped: 0; sign-in token: kept\n' >"$st/init.out"
+  sed -i.bak -e "s#^repos=.*#repos=$REPOS_Q#" -e 's/^uid=.*/uid=501/' -e 's/^gid=.*/gid=20/' -e 's/^memory=.*/memory=6g/' "$st/args"
+  rm -f "$st/args.bak"
+}
+REPOS_Q="/src/my repos/it's"
+for c in start rotate-token; do
+  d="$(new "before $c")"
+  before_tls "$d"
+  run "$d" "$c"
+  [[ "$(cat "$d/rc")" == 1 ]]; check "before TLS: $c exits 1" $? "$(tail -3 "$d/out")"
+  has "$d/out" "This quick start was set up by an older quickstart.sh: it must be set up"; check "before TLS: $c says it must be set up again" $?
+  ! calls_has "$d" ' up -d | init quickstart init| restart '; check "before TLS: $c starts nothing and runs no init" $?
+  line="$(sed -n 's/^  \(LF_PROJECT=.*\)$/\1/p' "$d/out")"
+  words="$(eval "set -- $line"; printf '%s|' "$@")"
+  want="LF_PROJECT=qs-test|LF_STATE_DIR=$d/state|$QS|up|--repos|$REPOS_Q|--url-file|$d/state/qs-test/urls|--port|47765|--memory|6g|--disk-floor-gb|5|"
+  [[ "$words" == "$want" ]]; check "before TLS: $c prints the up command, quoted" $? "$words"
+  [[ "$(cat "$d/state/qs-test/urls" 2>/dev/null)" == "$URL" ]]; check "before TLS: the kept URLs are in the file it names" $?
+done
+d="$(new "before status")"
+before_tls "$d"
+run "$d" status
+[[ "$(cat "$d/rc")" == 0 ]] && has "$d/out" "url:      http://127.0.0.1:47765/" && has "$d/out" "must be set up"
+check "before TLS: status names the http address and the command" $? "$(head -5 "$d/out")"
+# The default project and state directory: no LF_PROJECT or LF_STATE_DIR.
+d="$(new "before default")"
+PROJ=lanternfish-quickstart SDIR="$d/home/.local/state/lanternfish-quickstart" before_tls "$d"
+PROJ=lanternfish-quickstart SD=0 run "$d" start
+line="$(grep -A1 '^image, if you run from a checkout' "$d/out" | tail -1 | sed 's/^  //')"
+words="$(eval "set -- $line"; printf '%s|' "$@")"
+[[ "$words" == "$QS|up|--repos|$REPOS_Q|--url-file|$d/home/.local/state/lanternfish-quickstart/lanternfish-quickstart/urls|--port|47765|--memory|6g|--disk-floor-gb|5|" ]]
+check "before TLS: with the defaults, no LF_PROJECT or LF_STATE_DIR" $? "$words"
+# up moves it over: a new token, TLS, and the move text.
+d="$(new "before up")"
+before_tls "$d"
+run "$d" up --url "$URL" --port 47765
+calls_has "$d" ' init quickstart init .* --rotate-token'; check "before TLS: up runs init with --rotate-token" $?
+has "$d/out" "This quick start now serves https with its own certificate, and the sign-in"; check "before TLS: up prints the move text" $? "$(tail -3 "$d/out")"
 
 echo "$CHECKS checks, $FAILED failed"
 [[ $FAILED == 0 ]]

@@ -33,7 +33,7 @@
 # and grants every configured repository to that one token. Neither mode
 # is a deployment: see the operator guide §1.5.
 #
-# `up` also writes lfrg's files under ~/.config/lanternfish: a
+# `up` and `start` also write lfrg's files under ~/.config/lanternfish: a
 # client.toml that pins the certificate (never over a client.toml it did
 # not write) and a 0600 token file, so `lfrg whoami` works at once; `up`
 # prints a `claude mcp add ... lfrg mcp` line to paste (LF_LFRG names the
@@ -1288,6 +1288,96 @@ $(guide) §1.5 "From the quick start to a deployment".
 EOF
 }
 
+# Whether this solo quick start was set up by an earlier version of this
+# script, before it served TLS: its kept init output names no certificate.
+from_before_tls() {
+  [[ -f "$STATE/init.out" ]] || return 1
+  ! grep '^configured: ' "$STATE/init.out" | tail -1 | grep -q '; certificate: '
+}
+
+# The `up` command that sets this quick start up again, from the kept
+# arguments, every word shell-quoted: LF_PROJECT and LF_STATE_DIR when they
+# are not the defaults, and the kept URLs in a file in the state directory.
+rebuilt_up() {
+  local w=() u
+  [[ "$PROJECT" == lanternfish-quickstart ]] || w+=("LF_PROJECT=$(shq "$PROJECT")")
+  [[ -z "${LF_STATE_DIR:-}" ]] || w+=("LF_STATE_DIR=$(shq "$LF_STATE_DIR")")
+  w+=("$(shq "$ME")" up)
+  [[ -z "$REPOS" ]] || w+=(--repos "$(shq "$REPOS")")
+  if [[ ${#URLS[@]} -gt 0 ]]; then
+    for u in "${URLS[@]}"; do printf '%s\n' "$u"; done | write_private "$STATE/urls"
+    w+=(--url-file "$(shq "$STATE/urls")")
+  fi
+  w+=(--port "$PORT" --memory "$(shq "$MEMORY")" --disk-floor-gb "$FLOOR")
+  printf '%s' "${w[*]}"
+}
+
+# The text for a quick start set up before TLS (start, rotate-token,
+# status).
+before_tls_text() {
+  local cmd
+  cmd="$(rebuilt_up)"
+  cat <<EOF
+This quick start was set up by an older quickstart.sh: it must be set up
+again once; its data is kept. Run (after building or loading this version's
+image, if you run from a checkout):
+  $cmd
+EOF
+}
+
+# `start` and `rotate-token` on a quick start set up before TLS: refuse,
+# start nothing, print the command that sets it up again.
+refuse_before_tls() {
+  from_before_tls || return 0
+  before_tls_text >&2
+  exit 1
+}
+
+# Whether init's last run made a new certificate: new, kept or empty.
+cert_word() {
+  grep '^configured: ' "$STATE/init.out" 2>/dev/null | tail -1 |
+    sed -n 's/.*; certificate: \([a-z]*\) sha256\/[0-9a-f]\{64\}$/\1/p' || true
+}
+
+# After init: say so when this up moved a quick start set up before TLS
+# over to it ($2 = 1), or when init renewed the certificate of a quick
+# start that had one ($1, the pin before).
+after_init_notes() {
+  local before="$1" moved="$2"
+  if [[ "$moved" == 1 ]]; then
+    cat <<EOF
+
+This quick start now serves https with its own certificate, and the sign-in
+token has changed (it changes at every start from now on). Claude Code still
+holds the old token, which no longer works: in each project where you added
+lanternfish ('claude mcp list' there shows it), run 'claude mcp remove
+lanternfish', then add it once with the 'claude mcp add' line above.
+Browsers: open https://127.0.0.1:$PORT/ and sign in with the token above.
+If you exported LANTERNFISH_TOKEN or LANTERNFISH_TOKEN_FILE for this quick
+start, unset them: lfrg reads its own files.
+EOF
+  elif [[ -n "$before" && "$(cert_word)" == new ]]; then
+    say "the certificate was renewed (new fingerprint $(solo_pin)): restart your Claude Code"
+    say "sessions and any other agent that uses lfrg; browsers warn again."
+  fi
+  return 0
+}
+
+# A solo start of the daemon after the checks: init with a new sign-in
+# token (and a certificate renewed near its end), check-config, lfrg's
+# files, then the containers. Sets TOK, PIN and PIN_BEFORE (the pin init
+# had named before).
+TOK="" PIN_BEFORE=""
+solo_start() {
+  PIN_BEFORE="$(solo_pin)"
+  generate --rotate-token
+  check_config
+  TOK="$(read_token)"
+  PIN="$(solo_pin)"
+  write_client_config "$TOK" "$PIN"
+  bring_up
+}
+
 # --team: what init printed (its last `configured:` line).
 team_read_summary() {
   local last
@@ -1405,33 +1495,32 @@ cmd_up() {
     hosts_status
     return 0
   fi
-  generate
+  local before moved=0
+  before="$(solo_pin)"
+  ! from_before_tls || moved=1
+  generate --rotate-token
   check_config
   trap - EXIT
   rm -f "$STATE/args.prev"
-  local tok pin
-  tok="$(read_token)"
-  pin="$(solo_pin)"
-  write_client_config "$tok" "$pin"
+  TOK="$(read_token)"
+  PIN="$(solo_pin)"
+  write_client_config "$TOK" "$PIN"
   bring_up
-  banner "$tok" "$pin"
+  banner "$TOK" "$PIN"
+  after_init_notes "$before" "$moved"
 }
 
 cmd_rotate_token() {
   load_state
   [[ $TEAM == 0 ]] || die "rotate-token: a team quick start has no shared token; each member has their own (a lost or leaked one: $ME principal rotate NAME)"
+  refuse_before_tls
   preflight_docker
   image_gate "Set it up again with this version's image: $ME up with the same arguments; nothing was changed"
   setup_compose
-  generate --rotate-token
-  check_config
-  local tok pin
-  tok="$(read_token)"
-  pin="$(solo_pin)"
-  write_client_config "$tok" "$pin"
-  bring_up
+  solo_start
   say "The old token no longer works; UI sessions opened with it were signed out."
-  banner "$tok" "$pin"
+  banner "$TOK" "$PIN"
+  after_init_notes "$PIN_BEFORE" 0
 }
 
 cmd_token() {
@@ -1450,8 +1539,11 @@ cmd_status() {
   say "project:  $PROJECT ($(guide) §1.0)"
   if [[ $TEAM == 1 ]]; then
     say "url:      https://$NAME:$PORT/ (published on $PUBLISH:$PORT)"
-  else
+  elif from_before_tls; then
     say "url:      http://127.0.0.1:$PORT/"
+    before_tls_text
+  else
+    say "url:      https://127.0.0.1:$PORT/ (certificate $(solo_pin))"
   fi
   say "image:    $IMAGE"
   [[ -z "$REPOS" ]] || say "repos:    $REPOS"
@@ -1481,27 +1573,43 @@ cmd_stop() {
   dc stop
 }
 
+# Team: start the containers as they are. Solo: a running quick start is
+# left as it is; a stopped one gets a new sign-in token (init), lfrg's
+# files, then its containers.
 cmd_start() {
   load_state
+  [[ $TEAM == 1 ]] || refuse_before_tls
   preflight_docker
   setup_compose
   volume_exists conf || die "nothing to start: run $ME up first"
-  [[ $TEAM == 1 ]] || image_gate "Set it up again with this version's image: $ME up with the same arguments; nothing was started"
-  [[ $TEAM == 0 ]] || compose_override_ok
-  running || preflight_port
-  bring_up
   if [[ $TEAM == 1 ]]; then
+    compose_override_ok
+    running || preflight_port
+    bring_up
     say "open https://$NAME:$PORT/ (members: $ME principal list)"
-  else
-    say "open http://127.0.0.1:$PORT/ (token: $ME token)"
+    return 0
   fi
+  if running; then
+    say "the quick start is running (https://127.0.0.1:$PORT/); nothing changed"
+    return 0
+  fi
+  image_gate "Set it up again with this version's image: $ME up with the same arguments; nothing was started"
+  preflight_port
+  solo_start
+  say "open https://127.0.0.1:$PORT/ (certificate $PIN)"
+  say "the sign-in token is new at every start: $ME token prints it"
+  after_init_notes "$PIN_BEFORE" 0
 }
 
 cmd_down() {
   load_state
   setup_compose
   dc down --remove-orphans
-  say "containers removed; the data and the token are kept (start again: $ME up with the same arguments)"
+  if [[ $TEAM == 1 ]]; then
+    say "containers removed; the data and the token are kept (start again: $ME up with the same arguments)"
+  else
+    say "containers removed; the data is kept (start again: $ME up with the same arguments; the sign-in token is new at every start)"
+  fi
 }
 
 cmd_destroy() {
