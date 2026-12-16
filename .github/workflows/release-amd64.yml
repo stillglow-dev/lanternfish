@@ -16,7 +16,9 @@
 # the build; it is an input, off by default.
 #
 # The image is loaded as lanternfish/daemon:<version>-amd64 (--tag), never
-# as lanternfish/daemon:<version>, the name a quick start runs.
+# as lanternfish/daemon:<version>, the name a quick start runs; the archive
+# it writes is renamed in the file and loads on a site as
+# lanternfish/daemon:<version> (ops/release/image-name.py).
 #
 # Actions are pinned by commit SHA; the version is in the comment.
 name: amd64 release (R84)

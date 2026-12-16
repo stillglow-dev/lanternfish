@@ -325,7 +325,12 @@ fn quickstart_files_in_the_release() {
     let rel = read("scripts/release.sh");
     for want in [
         "--image-archive) IMAGE=1; ARCHIVE=1 ;;",
-        "docker save \"lanternfish/daemon:${VERSION}\" | gzip -n -9",
+        // The archive is saved from the local tag and renamed in the file
+        // to the published name (never by `docker tag`), then gzipped.
+        "SAVED=\"lanternfish/daemon:${VERSION}\"",
+        "docker save \"$LOCAL\" |",
+        "image-name.py\" \"$LOCAL\" \"$SAVED\" |",
+        "gzip -n -9 >\"$PART/$NAME.tmp\"",
         ">IMAGE-SHA256SUMS",
     ] {
         assert!(rel.contains(want), "release.sh lacks {want:?}");

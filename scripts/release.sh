@@ -30,7 +30,11 @@
 #                                           size and sha256 (files)
 #   (with --image-archive)
 #   lanternfish-daemon-<version>-<arch>.tar.gz  `docker save` of the image,
-#                                           gzip; for air-gapped sites
+#                                           gzip, holding it as exactly
+#                                           lanternfish/daemon:<version>
+#                                           whatever its local tag; the
+#                                           asset a site (or the quick
+#                                           start's loader) loads
 #   IMAGE-SHA256SUMS                        its sha256 (the archive is not
 #                                           claimed reproducible)
 #
@@ -49,9 +53,14 @@
 # (lanternfish/daemon:<version>-amd64): a foreign image never takes a name
 # the native release or the quick start uses (<version>, <version>-dirty,
 # <version>-<commit12>), so no local tag of the engine's own image moves.
-# Its archive therefore loads on the site under that -<arch> name: the
-# site runs the quick start with LF_IMAGE=<that name>, or tags it once
-# (docker tag lanternfish/daemon:<version>-amd64 lanternfish/daemon:<version>).
+# Its archive still loads on the site as lanternfish/daemon:<version>:
+# the saved file is renamed, never the local image
+# (ops/release/image-name.py rewrites the names in manifest.json,
+# index.json and repositories and copies every blob unchanged). The same
+# holds for a native build with --tag. The image builds carry no
+# provenance or SBOM attestation (--provenance=false --sbom=false): a
+# containerd store would save it in the archive, naming the local tag
+# and the build's times; BUILDINFO.json is the build's record.
 # --check-reproducible  build twice with --no-cache and require identical
 #                       SHA256SUMS
 # --platform darwin/arm64  the client only (lfrg), built natively on an
@@ -88,7 +97,8 @@
 # checked by its metadata (os/architecture); an archive is checked inside:
 # exactly one image, under the saved name; that image's platform and the
 # ELF machine of its daemon binary as its layers leave it, whiteouts
-# applied (ops/release/archive-facts.py). ops/release/smoke.sh reads
+# applied (ops/release/archive-facts.py), on the final file, after the
+# rename. ops/release/smoke.sh reads
 # a loaded image's binary.
 #
 # Needs Docker with buildx. The only network use is pulling the
@@ -376,9 +386,9 @@ if [[ "$REPRO" == 1 ]]; then
 fi
 
 if [[ "$IMAGE" == 1 && -n "$TAG" ]]; then
-  dock "the image build" docker buildx build "${args[@]}" --load -t "$TAG" .
+  dock "the image build" docker buildx build "${args[@]}" --provenance=false --sbom=false --load -t "$TAG" .
 elif [[ "$IMAGE" == 1 ]]; then
-  dock "the image build" docker buildx build "${args[@]}" --load \
+  dock "the image build" docker buildx build "${args[@]}" --provenance=false --sbom=false --load \
     -t "lanternfish/daemon:${VERSION}" -t "lanternfish/daemon:${VERSION}-${COMMIT:0:12}" .
 fi
 if [[ "$IMAGE" == 1 ]]; then
@@ -391,17 +401,19 @@ fi
 if [[ "$ARCHIVE" == 1 ]]; then
   # The image was loaded for one platform (--platform), and docker save
   # writes what the local store holds; the archive's name says which.
+  # The local image ($LOCAL) is saved and renamed in the file to the
+  # published name ($SAVED); the local store is not touched.
   NAME="lanternfish-daemon-${VERSION}-${ARCH}.tar.gz"
-  if [[ -n "$TAG" ]]; then
-    dock "the image save" docker save "$TAG" | gzip -n -9 >"$PART/$NAME.tmp"
-  else
-    dock "the image save" docker save "lanternfish/daemon:${VERSION}" | gzip -n -9 >"$PART/$NAME.tmp"
-  fi
+  LOCAL="${TAG:-lanternfish/daemon:${VERSION}}"
+  SAVED="lanternfish/daemon:${VERSION}"
+  { dock "the image save" docker save "$LOCAL" |
+      python3 -I "$ROOT/ops/release/image-name.py" "$LOCAL" "$SAVED" |
+      gzip -n -9 >"$PART/$NAME.tmp"; } ||
+    { echo "release.sh: the archive $NAME was not written (above)" >&2; exit 1; }
   mv -f "$PART/$NAME.tmp" "$PART/$NAME"
-  # The archive itself: exactly one image, loading as $SAVED; that
-  # image's platform, and the ELF machine of its daemon binary as its
-  # layers leave it (whiteouts applied).
-  SAVED="${TAG:-lanternfish/daemon:${VERSION}}"
+  # The archive itself: exactly one image, loading as $SAVED and nothing
+  # else; that image's platform, and the ELF machine of its daemon binary
+  # as its layers leave it (whiteouts applied).
   FACTS="$(python3 -I "$ROOT/ops/release/archive-facts.py" "$PART/$NAME" "$SAVED" "$PART/.archive-daemon")" ||
     { echo "release.sh: the archive $NAME could not be read (above)" >&2; exit 1; }
   grep -qxF "name $SAVED" <<<"$FACTS" ||
@@ -426,8 +438,6 @@ DONE=1
 echo "release.sh: $SHOWN"
 cat "$OUT/SHA256SUMS"
 if [[ "$ARCHIVE" == 1 ]]; then
-  echo "release.sh: image archive $SHOWN/$NAME (it loads as $SAVED)"
+  echo "release.sh: image archive $SHOWN/$NAME (it loads as $SAVED; the local image keeps its tag $LOCAL)"
   cat "$OUT/IMAGE-SHA256SUMS"
-  [[ "$PLATFORM" == "$NATIVE" ]] ||
-    echo "release.sh: on the $PLATFORM site: docker load -i $NAME, then the quick start with LF_IMAGE=$SAVED"
 fi

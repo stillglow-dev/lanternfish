@@ -51,6 +51,11 @@ lacks() { # name, text, pattern it must not hold
   fi
 }
 
+truth() { # name, condition result (0 = ok)
+  CHECKS=$((CHECKS + 1))
+  if [ "$2" = 0 ]; then echo "ok   $1"; else echo "FAIL $1"; FAILS=$((FAILS + 1)); fi
+}
+
 # elf FILE amd64|arm64|i386|be|riscv|text|short: a 20-byte header.
 elf() {
   case "$2" in
@@ -233,6 +238,7 @@ EOF
 chmod +x "$TMP/bin/docker"
 { echo 'f="$1"; k="$2"'; declare -f elf; echo 'elf "$f" "$k"'; } >"$TMP/elf.sh"
 export PATH="$TMP/bin:$PATH" FAKE_LOG="$TMP/log" FAKESAVE="$TMP/fakesave.py" LC_ALL=C
+AF0="$ROOT/ops/release/archive-facts.py"
 [ "$(command -v docker)" = "$TMP/bin/docker" ] || { echo "release-test.sh: ABORT: docker is not the stand-in; nothing run"; exit 2; }
 
 VER="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml")"
@@ -392,9 +398,9 @@ for t in "$VER" "$VER-dirty" "$DV-$COMMIT12" "$VER-$COMMIT12" "mine" "$VER-arm64
   lacks "foreign --tag lanternfish/daemon:$t: nothing built" "$(cat "$FAKE_LOG")" "buildx"
 done
 amd; rel --platform linux/amd64 --image-archive --tag "lanternfish/daemon:$DV-amd64"
-check "foreign archive: built under the -amd64 tag" 0 "$(cat "$TMP/rc")" "$(cat "$TMP/o")" "loads as lanternfish/daemon:$DV-amd64"
+check "foreign archive: built under the -amd64 tag, published as the version" 0 "$(cat "$TMP/rc")" "$(cat "$TMP/o")" "loads as lanternfish/daemon:$DV; the local image keeps its tag lanternfish/daemon:$DV-amd64"
 check "foreign archive: no local tag but its own" 0 0 "$(grep -o -- ' -t [^ ]*' "$FAKE_LOG" | sort -u)" "^ -t lanternfish/daemon:$DV-amd64\$"
-check "foreign archive: the site is told LF_IMAGE" 0 0 "$(cat "$TMP/o")" "LF_IMAGE=lanternfish/daemon:$DV-amd64"
+lacks "foreign archive: the site needs no LF_IMAGE" "$(cat "$TMP/o")" "LF_IMAGE="
 arm; rel --platform linux/arm64/v8
 check "--platform linux/arm64/v8 is taken as linux/arm64" 0 "$(cat "$TMP/rc")" "$(cat "$FAKE_LOG")" "--platform linux/arm64 "
 
@@ -404,9 +410,9 @@ check "archive whose config says arm64: refused" 1 "$(cat "$TMP/rc")" "$(cat "$T
 amd; export FAKE_SAVE_ELF=arm64; rel --platform linux/amd64 --image-archive --tag "lanternfish/daemon:$DV-amd64"
 check "archive whose daemon binary is arm64: refused" 1 "$(cat "$TMP/rc")" "$(cat "$TMP/o")" "ARCH MISMATCH: the archive's lanternfish-daemon is arm64"
 arm; export FAKE_SAVE_NAME=lanternfish/daemon:other; rel --image-archive
-check "archive under another name: refused" 1 "$(cat "$TMP/rc")" "$(cat "$TMP/o")" "does not load as lanternfish/daemon:$DV"
+check "archive under another name: refused" 1 "$(cat "$TMP/rc")" "$(cat "$TMP/o")" "image-name: index.json names 'docker.io/lanternfish/daemon:other', not"
 amd; export FAKE_SAVE_TWO=1; rel --platform linux/amd64 --image-archive --tag "lanternfish/daemon:$DV-amd64"
-check "archive with a second image: refused" 1 "$(cat "$TMP/rc")" "$(cat "$TMP/o")" "holds 2 images (lanternfish/daemon:$DV-amd64, other/x:y), not one"
+check "archive with a second image: refused" 1 "$(cat "$TMP/rc")" "$(cat "$TMP/o")" "image-name: index.json does not hold exactly one image"
 
 # --- release.sh: the published archive loads as lanternfish/daemon:<version> --
 # Whichever local tag the build took (a foreign or CI build's -<arch>, a
@@ -457,6 +463,59 @@ arm; rel --image-archive --tag lanternfish/daemon:mine-arm64
 out="$(python3 -I "$ROOT/ops/release/archive-facts.py" "$TMP/out/lanternfish-daemon-$DV-arm64.tar.gz" "lanternfish/daemon:$DV" "$TMP/head" 2>&1; echo "exit $?")"
 check "native archive with --tag: it loads as lanternfish/daemon:$DV too" 0 0 "$(echo $out)" "exit 0\$"
 lacks "native archive with --tag: lanternfish/daemon:$DV is not tagged locally" "$(cat "$FAKE_LOG")" "-t lanternfish/daemon:$DV"
+
+# --- image-name.py: the rename in the file ----------------------------------
+IN="$ROOT/ops/release/image-name.py"
+elf "$TMP/d64" amd64
+for st in containerd classic; do
+  python3 -I "$FAKESAVE" lanternfish/daemon:v-amd64 amd64 "$TMP/d64" "" "$st" >"$TMP/in.tar"
+  python3 -I "$IN" lanternfish/daemon:v-amd64 lanternfish/daemon:v <"$TMP/in.tar" >"$TMP/n1.tar"; rc=$?
+  python3 -I "$IN" lanternfish/daemon:v-amd64 lanternfish/daemon:v <"$TMP/in.tar" >"$TMP/n2.tar"
+  check "image-name ($st): renamed" 0 "$rc" "$(python3 -I "$AF0" "$TMP/n1.tar" lanternfish/daemon:v "$TMP/head" 2>&1)" "^name lanternfish/daemon:v\$"
+  truth "image-name ($st): the same input gives the same bytes" "$(cmp -s "$TMP/n1.tar" "$TMP/n2.tar"; echo $?)"
+  out="$(python3 -I - "$TMP/in.tar" "$TMP/n1.tar" <<'EOF'
+import sys, tarfile
+a, b = tarfile.open(sys.argv[1]), tarfile.open(sys.argv[2])
+names = [m.name for m in a.getmembers()]
+print("order", names == [m.name for m in b.getmembers()])
+print("changed", " ".join(m.name for m in a.getmembers() if m.isfile() and a.extractfile(m).read() != b.extractfile(m.name).read()))
+EOF
+)"
+  want="index.json manifest.json"; [ "$st" = classic ] && want="index.json manifest.json repositories"
+  check "image-name ($st): the members in order, only the name files changed" 0 0 "$(echo $out)" "^order True changed $want\$"
+done
+python3 -I "$FAKESAVE" lanternfish/daemon:v-amd64 amd64 "$TMP/d64" "" classic >"$TMP/in.tar"
+tweak() { # PYTHON-EXPR over the member list m (name, data): in.tar -> tw.tar
+  python3 -I - "$TMP/in.tar" "$TMP/tw.tar" "$1" <<'EOF'
+import io, sys, tarfile
+a = tarfile.open(sys.argv[1])
+m = [(x.name, a.extractfile(x).read() if x.isfile() else None) for x in a.getmembers()]
+exec(sys.argv[3])
+with tarfile.open(sys.argv[2], "w") as o:
+    for n, d in m:
+        i = tarfile.TarInfo(n)
+        if d is None:
+            i.type = tarfile.DIRTYPE; o.addfile(i)
+        else:
+            i.size = len(d); o.addfile(i, io.BytesIO(d))
+EOF
+}
+nm() { # NAME EXPR PATTERN: image-name refuses the tweaked archive
+  tweak "$2"
+  out="$(python3 -I "$IN" lanternfish/daemon:v-amd64 lanternfish/daemon:v <"$TMP/tw.tar" 2>&1 >/dev/null; echo "exit $?")"
+  check "image-name refuses: $1" 0 0 "$(echo $out)" "^image-name: $3.* exit 1\$"
+}
+nm "an unknown top-level file" 'm.append(("notes.txt", b"lanternfish/daemon:v-amd64"))' "the archive holds 'notes.txt' at its top"
+nm "manifest.json twice" 'm.append([x for x in m if x[0] == "manifest.json"][0])' "manifest.json appears twice"
+nm "no manifest.json" 'm[:] = [x for x in m if x[0] != "manifest.json"]' "the archive has no manifest.json"
+nm "a path with .." 'm.append(("blobs/../x", b""))' "member 'blobs/../x' has a '..'"
+nm "manifest.json with a second tag" 'import json; m[:] = [(n, json.dumps([dict(json.loads(d)[0], RepoTags=["lanternfish/daemon:v-amd64", "x/y:z"])]).encode() if n == "manifest.json" else d) for n, d in m]' "manifest.json names"
+nm "repositories with a second tag" 'import json; m[:] = [(n, json.dumps({"lanternfish/daemon": {"v-amd64": "1", "w": "1"}}).encode() if n == "repositories" else d) for n, d in m]' "repositories does not map exactly"
+nm "index.json naming another image" 'm[:] = [(n, d.replace(b"daemon:v-amd64", b"daemon:other") if n == "index.json" else d) for n, d in m]' "index.json names 'docker.io/lanternfish/daemon:other'"
+out="$(python3 -I "$IN" lanternfish/daemon:v-amd64 'lanternfish/daemon:v;rm' <"$TMP/in.tar" 2>&1 >/dev/null; echo "exit $?")"
+check "image-name refuses: a target that is not a name" 0 0 "$(echo $out)" "is not a repository:tag name.* exit 1\$"
+out="$(printf 'not a tar' | python3 -I "$IN" a/b:c a/b:d 2>&1 >/dev/null; echo "exit $?")"
+check "image-name refuses: not an archive, in one line" 0 0 "$(echo $out)" "^image-name: unreadable archive: .* exit 1\$"
 
 # --- archive-facts.py on crafted archives (S-M1, L-a) -------------------------
 # mkarch.py OUT SPEC: SPEC is JSON {"images": [{"tags", "arch", "layers":

@@ -4,9 +4,17 @@ name, read without loading it (scripts/release.sh, R63):
     python3 -I ops/release/archive-facts.py ARCHIVE NAME OUT
 
 The archive must hold exactly one image (one manifest.json entry), and
-that image must carry NAME among its RepoTags: a second image, even one
-of another name, is refused, so the platform and the binary read below
-are NAME's and no other's. Prints "name NAME" and "platform <os>/<arch>"
+that image must carry exactly NAME as its RepoTags: a second image, even
+one of another name, or a second tag is refused, so the platform and the
+binary read below are NAME's and no other's. Every other place a loader
+reads a name must say NAME too: index.json (Docker 25+; the containerd
+store names the image from its annotations) holds exactly one entry,
+whose io.containerd.image.name is NAME (docker.io/ prefixed) and whose
+org.opencontainers.image.ref.name, when given, is NAME or its tag; that
+entry leads (through an image index, skipping attestations) to exactly
+one image manifest whose config and layers are manifest.json's, each
+JSON blob on the way checked against its digest; `repositories` (a
+classic store's save) maps exactly NAME. Prints "name NAME" and "platform <os>/<arch>"
 (from that image's config), and writes the first 64 bytes of
 usr/local/bin/lanternfish-daemon to OUT (for ops/release/elf-arch.sh), as
 the image's filesystem has it: the layers are applied in order, and a
@@ -21,6 +29,7 @@ unreadable archive, blob or JSON (never a traceback). Layers may be
 plain or gzip tar (docker save writes plain). Nothing is extracted to
 disk; manifest and config blobs over 16 MiB are refused.
 """
+import hashlib
 import json
 import posixpath
 import sys
@@ -46,6 +55,24 @@ def clean(name):
         die("member %r has a '..' in its path: cannot tell where it lands" % name)
     n = posixpath.normpath("/" + name).lstrip("/")
     return n
+
+
+def blob_path(digest, what):
+    """blobs/sha256/<hex> for a "sha256:<hex>" digest, else refused."""
+    if not isinstance(digest, str) or not digest.startswith("sha256:"):
+        die("%s has no sha256 digest" % what)
+    hx = digest[len("sha256:"):]
+    if len(hx) != 64 or any(c not in "0123456789abcdef" for c in hx):
+        die("%s has a malformed digest" % what)
+    return "blobs/sha256/" + hx
+
+
+def full_name(name):
+    """The containerd form of a Docker Hub name: docker.io/<repo>:<tag>."""
+    first = name.split("/", 1)[0]
+    if "/" in name and ("." in first or ":" in first or first == "localhost"):
+        return name
+    return "docker.io/" + (name if "/" in name else "library/" + name)
 
 
 def layer_effect(lt):
@@ -92,6 +119,53 @@ def layer_effect(lt):
     return removes, head
 
 
+def oci_check(json_blob, entry, want):
+    """index.json names exactly WANT and leads to manifest.json's image."""
+    idx = json_blob("index.json", "index")
+    ms = idx.get("manifests") if isinstance(idx, dict) else None
+    if not isinstance(ms, list) or not ms:
+        die("index.json lists no image")
+    if len(ms) != 1:
+        die("index.json lists %d images, not one: which is %s cannot be trusted" % (len(ms), want))
+    top = ms[0]
+    if not isinstance(top, dict):
+        die("index.json's entry is not an object")
+    ann = top.get("annotations") or {}
+    if not isinstance(ann, dict):
+        die("index.json's annotations are not an object")
+    name = ann.get("io.containerd.image.name")
+    if name != full_name(want):
+        die("index.json names %s, not %s" % (name if isinstance(name, str) else "no image", full_name(want)))
+    ref = ann.get("org.opencontainers.image.ref.name")
+    if ref is not None and ref not in (want, full_name(want), want.rpartition(":")[2]):
+        die("index.json's ref.name is %r, not %s" % (ref, want))
+    desc, seen = top, 0
+    while True:
+        seen += 1
+        if seen > 4:
+            die("index.json nests image indexes too deeply")
+        path = blob_path(desc.get("digest"), "an index.json descriptor")
+        doc, raw = json_blob(path, "OCI blob", raw=True)
+        if hashlib.sha256(raw).hexdigest() != path.rsplit("/", 1)[1]:
+            die("OCI blob %s does not match its digest" % path)
+        if not isinstance(doc, dict):
+            die("OCI blob %s is not an object" % path)
+        if isinstance(doc.get("manifests"), list):
+            imgs = [m for m in doc["manifests"] if isinstance(m, dict)
+                    and "vnd.docker.reference.type" not in (m.get("annotations") or {})]
+            if len(imgs) != 1:
+                die("the image index %s holds %d images, not one" % (path, len(imgs)))
+            desc = imgs[0]
+            continue
+        cfg = doc.get("config")
+        if not isinstance(cfg, dict) or blob_path(cfg.get("digest"), "the OCI manifest's config") != clean(entry.get("Config") or ""):
+            die("index.json leads to a config that is not manifest.json's")
+        layers = doc.get("layers")
+        if not isinstance(layers, list) or [blob_path(l.get("digest") if isinstance(l, dict) else None, "an OCI layer") for l in layers] != [clean(l) for l in (entry.get("Layers") or [])]:
+            die("index.json leads to layers that are not manifest.json's")
+        return
+
+
 def main():
     if len(sys.argv) != 4:
         print("usage: archive-facts.py ARCHIVE NAME OUT", file=sys.stderr)
@@ -120,14 +194,16 @@ def main():
                 die("%s %r is not a regular file" % (what, name))
             return m
 
-        def json_blob(name, what):
+        def json_blob(name, what, raw=False):
             m = blob(name, what)
             if m.size > MAX_JSON:
                 die("%s %r is %d bytes, over %d" % (what, name, m.size, MAX_JSON))
+            data = outer.extractfile(m).read()
             try:
-                return json.loads(outer.extractfile(m).read())
+                doc = json.loads(data)
             except ValueError as e:
                 die("%s %r is not JSON: %s" % (what, name, e))
+            return (doc, data) if raw else doc
 
         manifest = json_blob("manifest.json", "manifest")
         if not isinstance(manifest, list) or not manifest:
@@ -141,6 +217,16 @@ def main():
         if len(named) != 1:
             die("the archive's image does not load as %s (it is %s)" % (want, ", ".join(manifest[0].get("RepoTags") or ["untagged"])))
         entry = named[0]
+        if entry.get("RepoTags") != [want]:
+            die("the archive's image is tagged %s, not exactly %s" % (", ".join(map(str, entry.get("RepoTags"))), want))
+        if "repositories" in index:
+            repos = json_blob("repositories", "repositories file")
+            repo, _, tag = want.rpartition(":")
+            if not isinstance(repos, dict) or list(repos) != [repo] or not isinstance(repos[repo], dict) or list(repos[repo]) != [tag]:
+                got = ["%s:%s" % (r, t) for r, ts in (repos.items() if isinstance(repos, dict) else []) for t in (ts if isinstance(ts, dict) else ["?"])]
+                die("repositories names %s, not exactly %s" % (", ".join(got) or "nothing", want))
+        if "index.json" in index:
+            oci_check(json_blob, entry, want)
         cfg = json_blob(entry.get("Config") or "", "config blob")
         if not isinstance(cfg, dict):
             die("the config blob is not an object")
