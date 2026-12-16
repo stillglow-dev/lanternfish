@@ -107,11 +107,15 @@ The image archives contain GPL-licensed Debian packages; their sources are publi
 - Every publish command: the tag, the GitHub release and its uploads, the site copy, redirect and deploy, the tap commit and push.
 - Comparing the published bytes with the local ones (the commands are printed).
 
-## What has not been tested
+## What has been run, and what has not
+
+Run locally, on an arm64 Mac, from a throwaway checkout whose `allowed_signers` listed a throwaway key: `scripts/release.sh` for linux/arm64 and linux/amd64 (with image archives) and darwin/arm64; the workflow's assemble steps (`assemble --complete`, `verify --complete`, `release-image-sources.sh collect`); `release-finish.sh` with that key and the tap's real generator; `clean-machine.sh` on the result: Debian and Ubuntu containers with `--try` (arm64, in a nested engine), the same with the amd64 client under emulation (the engine and so the image stayed arm64), and the macOS client in a temporary HOME.
+
+Not tested:
 
 - **The workflow has never run on GitHub.** It cannot run before it is pushed. It was checked with actionlint (with shellcheck) and the repository's static checks (`scripts/test_release_workflow.py`): actions pinned by commit, read-only permissions, no secrets, manual dispatch only, time limits, the runner labels.
-- On GitHub's runners: the `ubuntu-24.04-arm` build, the `macos-15` build, the image-sources collection, and every `install-test` job (`host --try` on a runner's Docker; Debian and Ubuntu containers on amd64 and arm64; the macOS client).
+- On GitHub's runners: every job, including the native amd64 and arm64 builds, the `macos-15` build, the image-sources collection there, and every `install-test` job.
+- `clean-machine.sh host --try` (meant for runners; it refuses a machine that holds a quick start), `--try` with an amd64 engine and image, and `--try` on macOS (Docker Desktop).
 - The publish commands in `PUBLISH.txt`: none has been run.
 - A real release key, including a hardware (`sk-ssh-ed25519`) key: only throwaway Ed25519 keys.
 - `brew install` of a formula written by `release-finish.sh` (the tap's generator has its own tests).
-- `--try` with an amd64 engine outside GitHub's runners; `--try` on macOS (Docker Desktop) by these tests.
