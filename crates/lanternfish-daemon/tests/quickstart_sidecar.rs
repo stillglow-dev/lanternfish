@@ -224,6 +224,9 @@ fn the_sidecar_serves_refs_a_repository_hides() {
                 ("uploadpack.hideRefs", "HEAD"),
             ],
         ),
+        // Fetches switched off in the repository's own config (git
+        // daemon's per-repository override, which the sidecar forbids).
+        ("no-upload-pack", &[("daemon.uploadpack", "false")]),
         // Through an included file, relative to the repository's config.
         ("include", &[("include.path", "../../include.cfg")]),
     ];
