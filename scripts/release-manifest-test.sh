@@ -8,7 +8,7 @@
 # The MANIFEST format: line 1
 # `lanternfish-release <version>`, then `<sha256>  <name>` lines only. The
 # test also runs the draft installer's own parse (ops/install/
-# install.sh.in, its awk line) and the operator's `shasum -c` line on
+# install.sh.in, its lf_lookup) and the operator's `shasum -c` line on
 # the result.
 set -uo pipefail
 for v in $(compgen -e); do
@@ -200,7 +200,7 @@ done
 truth "MANIFEST lists no loose binary" "$(! grep -qE '  (lfrg|lanternfish|lanternfish-daemon|SHA256SUMS|BUILDINFO\.json)$' "$TMP/m/MANIFEST" 2>/dev/null; echo $?)"
 # The installer template (install.sh.in) end to end over the assembled
 # MANIFEST: its own lf_detect_target (uname stubbed), its own archive name
-# line and its own awk line, read out of the draft, not copied here. The
+# line and its own lf_lookup, read out of the template, not copied here. The
 # fixture names follow build-inner.sh's (checked below), so the name the
 # installer asks for is the name the build writes.
 INST="$ROOT/ops/install/install.sh.in"
@@ -214,7 +214,7 @@ inst_lookup() { # uname -s, uname -m: prints "<archive> <hash>" as the installer
     LF_VERSION=$V lf_tmp="$TMP/m"
     lf_detect_target
     eval "$(grep -E '^  lf_archive=' "$INST")"
-    eval "$(grep -E '^  lf_want=\$\(awk ' "$INST" | sed 's/ ||$//')" || { echo "no single entry for $lf_archive"; exit 7; }
+    lf_lookup "$lf_archive"
     echo "$lf_archive $lf_want"
   ) 2>&1
 }
@@ -222,10 +222,10 @@ for h in "Linux x86_64 amd" "Linux amd64 amd" "Linux aarch64 arm" "Darwin arm64 
   set -- $h
   got="$(inst_lookup "$1" "$2")"
   a="${got%% *}"
-  truth "the draft installer on $1 $2 finds its archive's hash in the MANIFEST ($got)" \
+  truth "the installer on $1 $2 finds its archive's hash in the MANIFEST ($got)" \
     "$([ -n "$a" ] && [ -f "$TMP/in/$3/$a" ] && [ "$got" = "$a $(sha "$TMP/in/$3/$a")" ]; echo $?)"
 done
-truth "the draft installer reaches every client archive the MANIFEST lists" \
+truth "the installer reaches every client archive the MANIFEST lists" \
   "$([ "$(grep -c '  lanternfish-client-' "$TMP/m/MANIFEST")" = 3 ]; echo $?)"
 truth "build-inner.sh names the Linux client archive as the fixtures do" \
   "$(grep -qF 'CTARGET="${TARGET%-gnu}-musl"' "$ROOT/ops/release/build-inner.sh" &&

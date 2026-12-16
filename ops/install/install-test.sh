@@ -51,8 +51,8 @@ TMP="$(mktemp -d)"
 TMP="$(cd "$TMP" && pwd -P)"
 SRV_PID="" PORT_PID=""
 cleanup() {
-  [ -z "$SRV_PID" ] || kill "$SRV_PID" 2>/dev/null || true
-  [ -z "$PORT_PID" ] || kill "$PORT_PID" 2>/dev/null || true
+  [ -z "$SRV_PID" ] || { kill "$SRV_PID" 2>/dev/null; wait "$SRV_PID" 2>/dev/null; } || true
+  [ -z "$PORT_PID" ] || { kill "$PORT_PID" 2>/dev/null; wait "$PORT_PID" 2>/dev/null; } || true
   chmod -R u+rwX "$TMP" 2>/dev/null || true
   rm -rf "$TMP"
 }
@@ -732,7 +732,8 @@ b"
   local size cut cuts
   size="$(wc -c <"$TMP/s/good.sh" | tr -d ' ')"
   last="$(tail -1 "$TMP/s/good.sh" | wc -c | tr -d ' ')"
-  cuts="1 100 1000 3000 6000 9000 12000 15000 20000 25000 $((size / 2)) $((size - last - 1)) $((size - last)) $((size - last + 12)) $((size - last + 16)) $((size - last + 21)) $((size - 3)) $((size - 1))"
+  cuts="1 100 1000 3000 6000 9000 12000 15000 20000 25000 $((size / 2)) $((size - last - 1)) $((size - last)) $((size - last + 12)) $((size - last + 16)) $((size - last + 21)) $((size - 3)) $((size - 2))"
+  # (size - 1 is the whole script but its final newline: it runs, as it should)
   n=0
   for cut in $cuts; do
     [ "$cut" -gt 0 ] && [ "$cut" -lt "$size" ] || continue

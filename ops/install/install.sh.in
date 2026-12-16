@@ -1,39 +1,56 @@
 #!/bin/sh
-# lanternfish client installer: DRAFT (design notes, not published).
+# lanternfish installer: the template.
 #
-# Not released. Every release value below is a placeholder, and the
-# script refuses to run, even with --dry-run, while any remains. Filling
-# them is a release step, done per version; the published copy lives at an
-# immutable URL such as https://lanternfish.io/install/v<version>/install.sh.
+# The release values below are placeholders, and the script refuses to
+# run, even with --dry-run or --help, while any remains.
+# scripts/release-installer.sh fills them for one release (version,
+# artifact URL, release keys, client binaries). The filled copy is served
+# at an immutable, versioned URL.
+#
+#   sh install.sh                  the client (lfrg), for this user
+#   sh install.sh --try DIR        the client, then a trial server in Docker
+#                                  that indexes the git repositories in DIR
+#   curl -fsSL <url> | sh -s -- --try DIR    the same, piped
 #
 # What it does, in order (nothing is installed until every check passes):
-#   1. checks it is not root, resets PATH, IFS and umask, finds curl,
-#      ssh-keygen and a SHA-256 tool by absolute system path;
-#   2. works out the target (aarch64-apple-darwin, x86_64-unknown-linux-musl,
-#      aarch64-unknown-linux-musl: the Linux client is static, so glibc and
-#      musl hosts alike) and refuses anything else;
-#   3. downloads the release manifest and its signature over HTTPS only;
-#   4. verifies the signature with the public key embedded below
+#   1. refuses root; resets PATH, IFS and umask; finds curl, ssh-keygen and
+#      a SHA-256 tool in the system directories;
+#   2. works out the client target (aarch64-apple-darwin,
+#      x86_64-unknown-linux-musl, aarch64-unknown-linux-musl: the Linux
+#      client is static) and refuses anything else;
+#   3. with --try: finds docker (the first one in an absolute directory of
+#      your PATH, not writable by others), and checks the compose plugin,
+#      that the engine answers and is Docker Desktop or Engine 28.0 or
+#      later, its architecture (amd64 or arm64: the image follows the
+#      engine, not this shell), bash, DIR, free disk and the port. It then
+#      says, before downloading anything, that it will load a Docker image;
+#   4. downloads the release MANIFEST and its signature over HTTPS only,
+#      verifies the signature with the release keys embedded below
 #      (ssh-keygen -Y verify, namespace lanternfish-release), and that the
 #      manifest names exactly the version this script pins;
-#   5. downloads the client archive and compares its SHA-256 with the
-#      signed manifest;
-#   6. lists the archive and refuses absolute paths, "..", links and
-#      anything outside its one top directory; extracts it into a staging
-#      directory beside the final one; checks the result again;
-#   7. renames the staging directory to
-#      ~/.local/share/lanternfish/client/<version>/ and points a link in
-#      ~/.local/bin at each binary. It edits no shell start-up file and
-#      never uses sudo.
+#   5. downloads each archive it needs and compares its SHA-256 with the
+#      signed manifest; lists each tar archive and refuses absolute paths,
+#      "..", links, devices and anything outside its one top directory;
+#      extracts it into a temporary directory and checks the result;
+#   6. installs: one rename into ~/.local/share/lanternfish/client/<version>
+#      and links in ~/.local/bin; with --try also
+#      ~/.local/share/lanternfish/quickstart/<version>, the image archive in
+#      ~/.local/share/lanternfish/images with its IMAGE-SHA256SUMS line, and
+#      the command ~/.local/bin/lanternfish-quickstart;
+#   7. with --try, runs `lanternfish-quickstart up --repos DIR`: the quick
+#      start's own loader checks the archive against IMAGE-SHA256SUMS and
+#      runs docker load. Nothing is pulled from a registry.
 #
-# Usage: sh install.sh [--dry-run] [--bin-dir DIR] [--allow-downgrade]
-#                      [--allow-root] [--uninstall] [--help]
+# Every flag is listed by --help. None skips a check. It uses no sudo,
+# edits no shell start-up file, and never checks for updates or reports
+# anything anywhere. It reads no LANTERNFISH_* or other configuration from
+# the environment: only HOME and TMPDIR (and the proxy and CA variables
+# curl itself honours; the integrity of every file rests on the signature,
+# not on TLS). Docker's own variables (DOCKER_HOST, DOCKER_CONTEXT, ...)
+# choose the engine, as they do for docker itself.
 #
-# It reads no LANTERNFISH_* or other configuration from the environment;
-# only HOME (and the proxy variables curl itself honours).
-#
-# The whole script is one function, called on the last line: a download
-# cut short runs nothing.
+# The whole script is one function, called on the last line with an end
+# marker: a download cut short runs nothing.
 
 lf_install_main() {
   lf_path_before=${PATH:-}
@@ -41,8 +58,8 @@ lf_install_main() {
   # ---- release values: filled per version, at release time -----------
   # The version this script installs. One script, one version.
   LF_VERSION='@@VERSION@@'
-  # Where the signed manifest and the archives live. Must be https://.
-  # Not the website's own host (design notes, not published).
+  # Where the signed manifest and the archives live (the release's
+  # download URL on the code host). Must be https://.
   LF_BASE_URL='@@ARTIFACT_BASE_URL@@'
   # The release public keys: one or two (a primary and a backup), each
   # "ssh-ed25519 AAAA..." (or "sk-ssh-ed25519@openssh.com AAAA..." for a
@@ -51,8 +68,7 @@ lf_install_main() {
   # Their fingerprints, in the same order, as ssh-keygen -l -E sha256
   # prints them ("SHA256:..."), separated by spaces.
   LF_PUBKEY_FPRS='@@RELEASE_KEY_FINGERPRINTS@@'
-  # The client binaries in the archive's bin/, space separated. The
-  # rg-compatible client's name is not fixed yet.
+  # The client binaries in the client archive's bin/, space separated.
   LF_BINARIES='@@CLIENT_BINARIES@@'
 
   # ---- fixed values ----------------------------------------------------
@@ -60,8 +76,22 @@ lf_install_main() {
   LF_NAMESPACE='lanternfish-release'
   LF_MANIFEST_MAX=65536
   LF_ARCHIVE_MAX=268435456
+  LF_MIN_ENGINE=28
+  # Free space wanted before a --try download: here (the archives, and the
+  # quick start's own copy of the image archive while it loads it), and in
+  # a local Docker engine's data directory (the image, and the 5 GB the
+  # index keeps free by default, plus 2 GB).
+  LF_LOCAL_FREE_KB=1048576
+  LF_ENGINE_FREE_KB=8388608
+  LF_WRAPPER_MARK='# lanternfish-quickstart: written by the lanternfish installer'
+  LF_END='--lf-end-of-script'
 
   lf_refuse_placeholders
+
+  # The binary names one per line (IFS is a newline below).
+  set -f
+  lf_bins=$(for lf_b in $LF_BINARIES; do printf '%s\n' "$lf_b"; done)
+  set +f
 
   # ---- a known environment --------------------------------------------
   PATH=/usr/bin:/bin:/usr/sbin:/sbin
@@ -78,22 +108,49 @@ lf_install_main() {
   lf_allow_downgrade=0
   lf_allow_root=0
   lf_uninstall=0
+  lf_try=0
+  lf_try_dir=''
+  lf_port=''
+  lf_help=0
+  lf_complete=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --dry-run) lf_dry_run=1 ;;
       --bin-dir)
-        [ "$#" -ge 2 ] || lf_die "--bin-dir needs a directory"
+        [ "$#" -ge 2 ] && [ "$2" != "$LF_END" ] || lf_die "--bin-dir needs a directory"
         lf_bin_dir=$2
         shift
         ;;
       --allow-downgrade) lf_allow_downgrade=1 ;;
       --allow-root) lf_allow_root=1 ;;
       --uninstall) lf_uninstall=1 ;;
-      -h | --help) lf_usage; return 0 ;;
+      --try)
+        [ "$#" -ge 2 ] && [ "$2" != "$LF_END" ] || lf_die "--try needs a directory: --try DIR (the directory that holds your git repositories)"
+        lf_try=1
+        lf_try_dir=$2
+        shift
+        ;;
+      --port)
+        [ "$#" -ge 2 ] && [ "$2" != "$LF_END" ] || lf_die "--port needs a number"
+        lf_port=$2
+        shift
+        ;;
+      -h | --help) lf_help=1 ;;
+      "$LF_END")
+        [ "$#" -eq 1 ] || lf_die "unexpected arguments after the end of the script"
+        lf_complete=1
+        ;;
       *) lf_die "unknown argument: $1 (try --help)" ;;
     esac
     shift
   done
+  # The last line of the script passes the end marker last: without it,
+  # the script was cut short (or its arguments were), so do nothing.
+  [ "$lf_complete" = 1 ] || lf_die "this script was cut short (its last line is missing); nothing done. Download it again"
+  if [ "$lf_help" = 1 ]; then
+    lf_usage
+    return 0
+  fi
 
   lf_check_user
   lf_check_values
@@ -102,11 +159,30 @@ lf_install_main() {
     /*) ;;
     *) lf_die "--bin-dir must be an absolute path: $lf_bin_dir" ;;
   esac
-  lf_root=$HOME/.local/share/lanternfish/client
+  case "$lf_bin_dir" in
+    *[[:cntrl:]]*) lf_die "--bin-dir holds a control character" ;;
+  esac
+  lf_share=$HOME/.local/share/lanternfish
+  lf_root=$lf_share/client
+  lf_qroot=$lf_share/quickstart
+  lf_images=$lf_share/images
+  lf_record=$lf_images/.lanternfish-install-SHA256SUMS
+  lf_wrapper=$lf_bin_dir/lanternfish-quickstart
+  lf_image_name=lanternfish/daemon:$LF_VERSION
 
   if [ "$lf_uninstall" = 1 ]; then
+    [ "$lf_try" = 0 ] || lf_die "--try and --uninstall do not go together"
+    [ -z "$lf_port" ] || lf_die "--port is an option of --try"
     lf_do_uninstall
     return 0
+  fi
+  if [ -n "$lf_port" ]; then
+    [ "$lf_try" = 1 ] || lf_die "--port is an option of --try"
+    case "$lf_port" in
+      '' | *[!0-9]* | 0*) lf_die "--port must be a number from 1024 to 65535" ;;
+    esac
+    [ "${#lf_port}" -le 5 ] && [ "$lf_port" -ge 1024 ] && [ "$lf_port" -le 65535 ] ||
+      lf_die "--port must be a number from 1024 to 65535"
   fi
 
   lf_find_tools
@@ -114,109 +190,151 @@ lf_install_main() {
   lf_archive=lanternfish-client-$LF_VERSION-$lf_target.tar.gz
   lf_top=lanternfish-client-$LF_VERSION-$lf_target
   lf_dest=$lf_root/$LF_VERSION
+  lf_qarchive=lanternfish-quickstart-$LF_VERSION.tar.gz
+  lf_qtop=lanternfish-quickstart-$LF_VERSION
+  lf_qdest=$lf_qroot/$LF_VERSION
 
   lf_say "version:      $LF_VERSION"
   lf_say "target:       $lf_target"
   lf_say "manifest:     $LF_BASE_URL/MANIFEST (+ MANIFEST.sig)"
-  lf_say "archive:      $LF_BASE_URL/$lf_archive"
+  lf_say "client:       $LF_BASE_URL/$lf_archive"
   lf_say "signing keys: $LF_PUBKEY_FPRS ($LF_SIGNER, namespace $LF_NAMESPACE)"
   lf_say "install to:   $lf_dest"
-  for lf_b in $LF_BINARIES; do
+  for lf_b in $lf_bins; do
     lf_say "link:         $lf_bin_dir/$lf_b -> $lf_dest/bin/$lf_b"
   done
-  lf_check_downgrade
+  lf_check_downgrade "$lf_root" client
+
+  # What the client needs: nothing, its links again, or everything. A
+  # version directory is only ever made by one rename, so one that exists
+  # is complete.
+  lf_need_client=1
+  if [ -d "$lf_dest" ] && [ ! -L "$lf_dest" ]; then
+    lf_need_client=0
+    for lf_b in $lf_bins; do
+      [ -f "$lf_dest/bin/$lf_b" ] ||
+        lf_die "$lf_dest exists but has no bin/$lf_b; run with --uninstall first, or remove it yourself"
+    done
+  elif [ -e "$lf_dest" ] || [ -L "$lf_dest" ]; then
+    lf_die "$lf_dest exists and is not a directory this installer made; remove it yourself"
+  fi
+  lf_need_links=0
+  for lf_b in $lf_bins; do
+    [ "$(readlink "$lf_bin_dir/$lf_b" 2>/dev/null)" = "$lf_dest/bin/$lf_b" ] || lf_need_links=1
+  done
+  if [ "$lf_need_links" = 1 ]; then
+    for lf_b in $lf_bins; do
+      lf_check_link_slot "$lf_bin_dir/$lf_b"
+    done
+  fi
+
+  if [ "$lf_try" = 1 ]; then
+    lf_try_preflight
+  fi
 
   if [ "$lf_dry_run" = 1 ]; then
     lf_say "dry run: nothing downloaded, nothing written"
     return 0
   fi
-
-  if [ -d "$lf_dest" ] && [ ! -L "$lf_dest" ]; then
-    lf_same=1
-    for lf_b in $LF_BINARIES; do
-      [ "$(readlink "$lf_bin_dir/$lf_b" 2>/dev/null)" = "$lf_dest/bin/$lf_b" ] || lf_same=0
-    done
-    if [ "$lf_same" = 1 ]; then
-      lf_say "$LF_VERSION is already installed and linked; nothing to do"
-      return 0
-    fi
+  if [ "$lf_try" = 0 ] && [ "$lf_need_client" = 0 ] && [ "$lf_need_links" = 0 ]; then
+    lf_say "$LF_VERSION is already installed and linked; nothing to do"
+    return 0
   fi
-  if [ -e "$lf_dest" ] || [ -L "$lf_dest" ]; then
-    lf_die "$lf_dest already exists; run with --uninstall first, or remove it yourself"
-  fi
-  for lf_b in $LF_BINARIES; do
-    lf_check_link_slot "$lf_bin_dir/$lf_b"
-  done
 
   lf_tmp=$(mktemp -d "${TMPDIR:-/tmp}/lanternfish-install.XXXXXXXX") ||
     lf_die "could not make a temporary directory"
   [ -d "$lf_tmp" ] && [ ! -L "$lf_tmp" ] || lf_die "temporary directory is not a directory: $lf_tmp"
   chmod 700 "$lf_tmp" || lf_die "chmod 700 $lf_tmp failed"
-  trap 'rm -rf "$lf_tmp"' EXIT
-  trap 'rm -rf "$lf_tmp"; exit 130' INT TERM HUP
+  lf_stages=''
+  trap 'lf_cleanup' EXIT
+  trap 'lf_cleanup; exit 130' INT TERM HUP
   lf_say "working in    $lf_tmp (removed on exit)"
+  lf_check_keys
 
-  # 3. manifest and signature
+  # ---- download and verify everything first -----------------------------
   lf_fetch "$LF_BASE_URL/MANIFEST" "$lf_tmp/MANIFEST" "$LF_MANIFEST_MAX"
   lf_fetch "$LF_BASE_URL/MANIFEST.sig" "$lf_tmp/MANIFEST.sig" "$LF_MANIFEST_MAX"
-
-  # 4. signature, then the version it names
   lf_verify_signature "$lf_tmp/MANIFEST" "$lf_tmp/MANIFEST.sig"
   lf_first=$(sed -n '1p' "$lf_tmp/MANIFEST")
   [ "$lf_first" = "lanternfish-release $LF_VERSION" ] ||
     lf_die "signed manifest is for '$lf_first', this script installs 'lanternfish-release $LF_VERSION' (a rollback or a mix-up); nothing installed"
   lf_say "ok: manifest names version $LF_VERSION"
-  lf_want=$(awk -v n="$lf_archive" 'NR > 1 && NF == 2 && $2 == n { print $1; c++ } END { if (c != 1) exit 1 }' "$lf_tmp/MANIFEST") ||
-    lf_die "signed manifest has no single entry for $lf_archive"
-  case "$lf_want" in
-    *[!0-9a-f]*) lf_die "manifest hash for $lf_archive is not lowercase hex" ;;
-  esac
-  [ "${#lf_want}" -eq 64 ] || lf_die "manifest hash for $lf_archive is not 64 characters"
 
-  # 5. archive and its hash
-  lf_fetch "$LF_BASE_URL/$lf_archive" "$lf_tmp/$lf_archive" "$LF_ARCHIVE_MAX"
-  lf_got=$(lf_sha256 "$lf_tmp/$lf_archive") || lf_die "could not hash $lf_archive"
-  [ "$lf_got" = "$lf_want" ] ||
-    lf_die "SHA-256 of $lf_archive is $lf_got, the signed manifest says $lf_want; nothing installed"
-  lf_say "ok: $lf_archive SHA-256 $lf_got matches the signed manifest"
+  if [ "$lf_need_client" = 1 ]; then
+    lf_get "$lf_archive"
+    lf_check_listing "$lf_tmp/$lf_archive" "$lf_top"
+    lf_extract "$lf_tmp/$lf_archive" "$lf_top" "$lf_tmp" client
+  fi
+  if [ "$lf_try" = 1 ]; then
+    lf_need_qs=1
+    if [ -d "$lf_qdest" ] && [ ! -L "$lf_qdest" ] && [ -f "$lf_qdest/quickstart.sh" ]; then
+      lf_need_qs=0
+    elif [ -e "$lf_qdest" ] || [ -L "$lf_qdest" ]; then
+      lf_die "$lf_qdest exists but is not a complete quick start; remove it yourself"
+    fi
+    if [ "$lf_need_qs" = 1 ]; then
+      lf_get "$lf_qarchive"
+      lf_check_listing "$lf_tmp/$lf_qarchive" "$lf_qtop"
+      lf_extract "$lf_tmp/$lf_qarchive" "$lf_qtop" "$lf_tmp" quickstart
+    fi
+    lf_lookup "$lf_iarchive"
+    lf_iwant=$lf_want
+    lf_need_image=1
+    if [ -e "$lf_images/$lf_iarchive" ] || [ -L "$lf_images/$lf_iarchive" ]; then
+      [ -f "$lf_images/$lf_iarchive" ] && [ ! -L "$lf_images/$lf_iarchive" ] ||
+        lf_die "$lf_images/$lf_iarchive exists and is not a plain file; move it away first"
+      lf_sha256 "$lf_images/$lf_iarchive"
+      [ "$lf_hash" = "$lf_iwant" ] ||
+        lf_die "$lf_images/$lf_iarchive exists and is not this release's image archive (its SHA-256 is $lf_hash, the signed manifest says $lf_iwant); move it away first"
+      lf_need_image=0
+      lf_say "ok: $lf_iarchive is already in place and matches the signed manifest"
+    else
+      lf_get "$lf_iarchive"
+    fi
+  fi
+  lf_say "every download is verified"
 
-  # 6. list, extract into staging beside the destination, check again
-  lf_check_listing "$lf_tmp/$lf_archive"
-  mkdir -p "$lf_root" || lf_die "could not create $lf_root"
-  lf_stage=$(mktemp -d "$lf_root/.staging.XXXXXXXX") || lf_die "could not make a staging directory in $lf_root"
-  trap 'rm -rf "$lf_tmp" "$lf_stage"' EXIT
-  trap 'rm -rf "$lf_tmp" "$lf_stage"; exit 130' INT TERM HUP
-  lf_say "extracting into $lf_stage"
-  tar -xzf "$lf_tmp/$lf_archive" -C "$lf_stage" || lf_die "extraction failed"
-  lf_check_tree "$lf_stage/$lf_top"
+  # ---- install --------------------------------------------------------------
+  if [ "$lf_need_client" = 1 ]; then
+    mkdir -p "$lf_root" || lf_die "could not create $lf_root"
+    lf_remove_stale "$lf_root"
+    lf_extract "$lf_tmp/$lf_archive" "$lf_top" "$lf_root" client
+    mv "$lf_stage/$lf_top" "$lf_dest" || lf_die "could not move the release into $lf_dest"
+    lf_say "installed     $lf_dest"
+  else
+    lf_say "the client $LF_VERSION is already installed in $lf_dest"
+  fi
+  if [ "$lf_need_links" = 1 ]; then
+    mkdir -p "$lf_bin_dir" || lf_die "could not create $lf_bin_dir"
+    for lf_b in $lf_bins; do
+      lf_place_link "$lf_dest/bin/$lf_b" "$lf_bin_dir/$lf_b"
+    done
+  fi
+  lf_put_current "$lf_root"
 
-  # 7. install: one rename, then the links
-  chmod 755 "$lf_stage/$lf_top" "$lf_stage/$lf_top/bin" || lf_die "chmod failed"
-  for lf_b in $LF_BINARIES; do
-    chmod 755 "$lf_stage/$lf_top/bin/$lf_b" || lf_die "chmod $lf_b failed"
-  done
-  mv "$lf_stage/$lf_top" "$lf_dest" || lf_die "could not move the release into $lf_dest"
-  lf_say "installed     $lf_dest"
-  mkdir -p "$lf_bin_dir" || lf_die "could not create $lf_bin_dir"
-  for lf_b in $LF_BINARIES; do
-    rm -f "$lf_bin_dir/.$lf_b.lanternfish-new"
-    ln -s "$lf_dest/bin/$lf_b" "$lf_bin_dir/.$lf_b.lanternfish-new" ||
-      lf_die "could not create a link in $lf_bin_dir"
-    mv -f "$lf_bin_dir/.$lf_b.lanternfish-new" "$lf_bin_dir/$lf_b" ||
-      lf_die "could not place the link $lf_bin_dir/$lf_b"
-    lf_say "linked        $lf_bin_dir/$lf_b -> $lf_dest/bin/$lf_b"
-  done
-  # A plain file, not a link: mv onto a link to a directory would move
-  # into that directory instead of replacing the link.
-  rm -f "$lf_root/.current.new"
-  printf '%s\n' "$LF_VERSION" >"$lf_root/.current.new" && mv -f "$lf_root/.current.new" "$lf_root/current" ||
-    lf_die "could not record the current version"
+  if [ "$lf_try" = 1 ]; then
+    if [ "$lf_need_qs" = 1 ]; then
+      mkdir -p "$lf_qroot" || lf_die "could not create $lf_qroot"
+      lf_remove_stale "$lf_qroot"
+      lf_extract "$lf_tmp/$lf_qarchive" "$lf_qtop" "$lf_qroot" quickstart
+      mv "$lf_stage/$lf_qtop" "$lf_qdest" || lf_die "could not move the quick start into $lf_qdest"
+      lf_say "installed     $lf_qdest"
+    else
+      lf_say "the quick start $LF_VERSION is already installed in $lf_qdest"
+    fi
+    lf_put_current "$lf_qroot"
+    lf_place_image
+    lf_write_wrapper
+  fi
 
   case ":$lf_path_before:" in
     *":$lf_bin_dir:"*)
       # Another program of the same name earlier on the caller's PATH
       # would run instead: say so.
-      for lf_b in $LF_BINARIES; do
+      lf_names=$lf_bins
+      [ "$lf_try" = 0 ] || lf_names="$lf_names
+lanternfish-quickstart"
+      for lf_b in $lf_names; do
         lf_seen=$(PATH=$lf_path_before command -v "$lf_b" 2>/dev/null || true)
         [ "$lf_seen" = "$lf_bin_dir/$lf_b" ] ||
           lf_say "warning: '$lf_b' on your PATH is $lf_seen, not $lf_bin_dir/$lf_b"
@@ -227,7 +345,13 @@ lf_install_main() {
       lf_say "        export PATH=\"$lf_bin_dir:\$PATH\""
       ;;
   esac
-  lf_say "done. To remove: sh install.sh --uninstall (or delete $lf_root and the links listed above)"
+  if [ "$lf_try" = 1 ]; then
+    lf_run_up
+    lf_say "the trial: lanternfish-quickstart status | logs | stop | start | down | destroy --yes"
+    lf_say "done. To remove everything: lanternfish-quickstart destroy --yes (its index and token), then sh install.sh --uninstall"
+  else
+    lf_say "done. To remove: sh install.sh --uninstall (or delete $lf_root and the links listed above)"
+  fi
 }
 
 lf_say() { printf 'lanternfish-install: %s\n' "$*"; }
@@ -238,20 +362,30 @@ lf_die() {
 
 lf_usage() {
   cat <<EOF
-lanternfish client installer, version $LF_VERSION
+lanternfish installer, version $LF_VERSION
 
   sh install.sh [--dry-run] [--bin-dir DIR] [--allow-downgrade]
-                [--allow-root] [--uninstall]
+                [--allow-root] [--try DIR [--port N]] [--uninstall]
 
+  (none)             install the client ($LF_BINARIES) for this user
+  --try DIR          also try the server: load its Docker image (signed
+                     and checked like everything else) and start the quick
+                     start, which indexes the git repositories in DIR and
+                     listens on 127.0.0.1. Needs Docker Desktop, or Docker
+                     Engine $LF_MIN_ENGINE or later with the compose plugin, and bash
+  --port N           with --try: the port (default 8765)
   --dry-run          print what would be downloaded and written; touch nothing
   --bin-dir DIR      where the links go (default \$HOME/.local/bin)
   --allow-downgrade  install even if a newer version is the current one
   --allow-root       run as root (not recommended; nothing here needs it)
-  --uninstall        remove the links this installer made and
-                     \$HOME/.local/share/lanternfish/client
+  --uninstall        remove what this installer put in place: the links,
+                     \$HOME/.local/share/lanternfish/client and quickstart,
+                     lanternfish-quickstart and the image archives it placed.
+                     A quick start that is still set up is never removed
+                     here: lanternfish-quickstart destroy --yes does that
 
 Every download is checked against a signed manifest before anything is
-written outside a temporary directory.
+written outside a temporary directory. No flag skips that.
 EOF
 }
 
@@ -260,7 +394,7 @@ lf_refuse_placeholders() {
   lf_at=@
   for lf_v in "$LF_VERSION" "$LF_BASE_URL" "$LF_PUBKEYS" "$LF_PUBKEY_FPRS" "$LF_BINARIES"; do
     case "$lf_v" in
-      *"$lf_at$lf_at"*) lf_die "this is an unreleased draft: placeholder values remain; nothing done" ;;
+      *"$lf_at$lf_at"*) lf_die "this is the unfilled template: placeholder values remain; nothing done" ;;
     esac
   done
 }
@@ -274,11 +408,28 @@ lf_check_values() {
     *) lf_die "artifact URL is not https: $LF_BASE_URL" ;;
   esac
   case "$LF_BASE_URL" in
-    *[!A-Za-z0-9._~:/-]*) lf_die "artifact URL has unexpected characters: $LF_BASE_URL" ;;
+    *[!A-Za-z0-9._~:/-]* | */) lf_die "artifact URL has unexpected characters: $LF_BASE_URL" ;;
   esac
-  for lf_b in $LF_BINARIES; do
+  lf_old_ifs=$IFS
+  IFS=,
+  for lf_k in $LF_PUBKEYS; do
+    case "$lf_k" in
+      "ssh-ed25519 "* | "sk-ssh-ed25519@openssh.com "*) ;;
+      *) lf_die "bad embedded release key: $lf_k" ;;
+    esac
+    case "${lf_k#* }" in
+      '' | *[!A-Za-z0-9+/=]*) lf_die "bad embedded release key: $lf_k" ;;
+    esac
+  done
+  IFS=$lf_old_ifs
+  case "$LF_PUBKEY_FPRS" in
+    SHA256:*) ;;
+    *) lf_die "bad embedded key fingerprints: $LF_PUBKEY_FPRS" ;;
+  esac
+  [ -n "$lf_bins" ] || lf_die "no client binary named"
+  for lf_b in $lf_bins; do
     case "$lf_b" in
-      '' | .* | *[!A-Za-z0-9._-]*) lf_die "bad binary name: $lf_b" ;;
+      '' | .* | *[!A-Za-z0-9._-]* | lanternfish-quickstart) lf_die "bad binary name: $lf_b" ;;
     esac
   done
 }
@@ -292,6 +443,9 @@ lf_check_user() {
     /*) ;;
     *) lf_die "HOME is not set to an absolute path" ;;
   esac
+  case "$HOME" in
+    *[[:cntrl:]]*) lf_die "HOME holds a control character" ;;
+  esac
   [ -d "$HOME" ] || lf_die "HOME is not a directory: $HOME"
   lf_home_uid=$(ls -ldn "$HOME" | awk '{ print $3 }')
   [ "$lf_home_uid" = "$lf_uid" ] || lf_die "HOME ($HOME) is not owned by you"
@@ -301,7 +455,12 @@ lf_find_tools() {
   lf_curl=/usr/bin/curl
   [ -x "$lf_curl" ] || lf_die "needs $lf_curl (no other download tool is used)"
   lf_sshkg=/usr/bin/ssh-keygen
-  [ -x "$lf_sshkg" ] || lf_die "needs $lf_sshkg (OpenSSH 8.1 or newer) to check the release signature; see the manual path in the install guide"
+  [ -x "$lf_sshkg" ] || lf_die "needs $lf_sshkg (OpenSSH 8.1 or newer) to check the release signature; see the manual path in the operator guide"
+  lf_find_sha
+  lf_say "tools:        $lf_curl, $lf_sshkg, /usr/bin/$lf_shatool"
+}
+
+lf_find_sha() {
   if [ -x /usr/bin/sha256sum ]; then
     lf_shatool=sha256sum
   elif [ -x /usr/bin/shasum ]; then
@@ -309,15 +468,19 @@ lf_find_tools() {
   else
     lf_die "needs sha256sum or shasum in /usr/bin"
   fi
-  lf_say "tools:        $lf_curl, $lf_sshkg, /usr/bin/$lf_shatool"
 }
 
+# Sets lf_hash to the SHA-256 of $1. (Never called in a command
+# substitution: lf_die must end the script, not a subshell.)
 lf_sha256() {
   if [ "$lf_shatool" = sha256sum ]; then
-    /usr/bin/sha256sum "$1" | awk '{ print $1 }'
+    lf_hash=$(/usr/bin/sha256sum <"$1" | awk '{ print $1 }') || lf_die "could not hash $1"
   else
-    /usr/bin/shasum -a 256 "$1" | awk '{ print $1 }'
+    lf_hash=$(/usr/bin/shasum -a 256 <"$1" | awk '{ print $1 }') || lf_die "could not hash $1"
   fi
+  case "$lf_hash" in
+    *[!0-9a-f]* | '') lf_die "could not hash $1" ;;
+  esac
 }
 
 lf_detect_target() {
@@ -335,8 +498,8 @@ lf_detect_target() {
       esac
       ;;
     Linux)
-      # The Linux client is a static musl binary (R127): it needs no
-      # system libc, so glibc and musl hosts take the same archive.
+      # The Linux client is a static musl binary: it needs no system libc,
+      # so glibc and musl hosts take the same archive.
       case "$lf_arch" in
         x86_64 | amd64) lf_target=x86_64-unknown-linux-musl ;;
         aarch64 | arm64) lf_target=aarch64-unknown-linux-musl ;;
@@ -347,19 +510,222 @@ lf_detect_target() {
   esac
 }
 
+# Text from docker shown in a message: printable ASCII, at most 80 bytes.
+lf_clean() { printf '%s' "$1" | tr -c 'A-Za-z0-9 ._:()+/-' '?' | cut -c1-80; }
+
+# Free kilobytes in the file system holding $1 (empty if unknown).
+lf_free_kb() { df -Pk "$1" 2>/dev/null | awk 'NR == 2 { print $4 }'; }
+
+# ---- --try: everything is checked before any download ------------------
+lf_try_preflight() {
+  case "$lf_try_dir" in
+    *[[:cntrl:]]*) lf_die "--try DIR: the path holds a control character (newline, tab, escape); rename the directory. Nothing was downloaded" ;;
+  esac
+  [ -d "$lf_try_dir" ] ||
+    lf_die "--try $lf_try_dir is not a directory: give the directory that holds your git repositories. Nothing was downloaded"
+  case "$lf_try_dir" in
+    -*) lf_try_dir=./$lf_try_dir ;;
+  esac
+  lf_repos=$(cd -P "$lf_try_dir" 2>/dev/null && pwd -P) && [ -n "$lf_repos" ] ||
+    lf_die "--try $lf_try_dir: cannot enter the directory. Nothing was downloaded"
+  [ -r "$lf_repos" ] || lf_die "--try $lf_repos: cannot read the directory. Nothing was downloaded"
+
+  lf_find_docker
+  lf_check_docker
+  if [ -x /bin/bash ]; then
+    lf_bash=/bin/bash
+  elif [ -x /usr/bin/bash ]; then
+    lf_bash=/usr/bin/bash
+  else
+    lf_die "the quick start needs bash, which is not installed here (Alpine: apk add bash). Install it, then run this again; nothing was downloaded"
+  fi
+  lf_iarchive=lanternfish-daemon-$LF_VERSION-$lf_engine_arch.tar.gz
+  lf_say "bash:         $lf_bash"
+  lf_say "trial of:     $lf_repos"
+  lf_say "quick start:  $LF_BASE_URL/$lf_qarchive -> $lf_qdest"
+  lf_say "image:        $LF_BASE_URL/$lf_iarchive -> $lf_images"
+  lf_say "command:      $lf_wrapper"
+  lf_check_downgrade "$lf_qroot" "quick start"
+  lf_check_wrapper_slot
+
+  # Free disk: here, then the engine's data directory when it is local.
+  for lf_d in "$HOME" "${TMPDIR:-/tmp}"; do
+    lf_kb=$(lf_free_kb "$lf_d")
+    case "$lf_kb" in
+      '' | *[!0-9]*) lf_say "note: could not measure the free space at $lf_d" ;;
+      *)
+        [ "$lf_kb" -ge "$LF_LOCAL_FREE_KB" ] ||
+          lf_die "only $((lf_kb / 1024)) MB free at $lf_d; the trial needs about $((LF_LOCAL_FREE_KB / 1024)) MB there for its downloads. Free some space, then run this again; nothing was downloaded"
+        ;;
+    esac
+  done
+  lf_engine_root=$("$lf_docker" info --format '{{.DockerRootDir}}' 2>/dev/null </dev/null) || lf_engine_root=''
+  lf_engine_host=$("$lf_docker" context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null </dev/null) || lf_engine_host=''
+  lf_kb=''
+  case "$lf_engine_os" in
+    *"Docker Desktop"*) ;;
+    *)
+      case "$lf_engine_host:$lf_engine_root" in
+        unix://*:/*) [ ! -d "$lf_engine_root" ] || lf_kb=$(lf_free_kb "$lf_engine_root") ;;
+      esac
+      ;;
+  esac
+  case "$lf_kb" in
+    '' | *[!0-9]*)
+      lf_say "note: Docker's own free space is checked by the quick start once the image is loaded (it needs about $((LF_ENGINE_FREE_KB / 1048576)) GB)"
+      ;;
+    *)
+      [ "$lf_kb" -ge "$LF_ENGINE_FREE_KB" ] ||
+        lf_die "the Docker engine's data directory ($(lf_clean "$lf_engine_root")) has $((lf_kb / 1024)) MB free; the quick start needs about $((LF_ENGINE_FREE_KB / 1048576)) GB there (the image, and the 5 GB its index keeps free). Free space in Docker, then run this again; nothing was downloaded"
+      ;;
+  esac
+
+  # The port, on 127.0.0.1 (the quick start publishes nowhere else).
+  lf_try_port=${lf_port:-8765}
+  if "$lf_bash" -c 'exec 3<>"/dev/tcp/127.0.0.1/$1"' lf-port "$lf_try_port" </dev/null >/dev/null 2>&1; then
+    if lf_own_port "$lf_try_port"; then
+      lf_say "note: port $lf_try_port is in use, it seems by the quick start already set up; its up command checks"
+    else
+      lf_alt=$((lf_try_port + 1))
+      [ "$lf_alt" -le 65535 ] || lf_alt=8766
+      lf_die "port $lf_try_port on 127.0.0.1 is in use. Stop what uses it, or choose another port with --port N (for example --port $lf_alt); nothing was downloaded"
+    fi
+  fi
+
+  if "$lf_docker" image inspect "$lf_image_name" >/dev/null 2>&1 </dev/null; then
+    lf_say "note: an image named $lf_image_name is already loaded in this Docker engine; the quick start uses that image, not the archive this installer verifies. To use the verified one: docker image rm $lf_image_name, then lanternfish-quickstart up --repos DIR"
+  fi
+  lf_say "--try loads a Docker image: $lf_image_name, from $lf_iarchive (signed and checked like the rest), into the Docker engine above, and starts the quick start: it indexes $lf_repos (read-only) and listens on 127.0.0.1:$lf_try_port. Nothing is pulled from a registry."
+}
+
+# docker: the first `docker` in an absolute directory of the caller's
+# PATH (empty and relative entries, which mean the current directory, are
+# skipped), the one the caller runs when they type docker; refused when
+# it or its directory is writable by others. It is the only program this
+# script takes from outside the system directories, and the quick start
+# gets it through a link of its own, ahead of the system directories.
+lf_find_docker() {
+  lf_docker=''
+  lf_old_ifs=$IFS
+  IFS=:
+  set -f
+  for lf_d in $lf_path_before; do
+    case "$lf_d" in
+      /*) ;;
+      *) continue ;;
+    esac
+    if [ -f "$lf_d/docker" ] && [ -x "$lf_d/docker" ]; then
+      lf_docker=$lf_d/docker
+      break
+    fi
+  done
+  set +f
+  IFS=$lf_old_ifs
+  [ -n "$lf_docker" ] ||
+    lf_die "Docker is not installed or not on your PATH. The trial needs Docker Desktop, or Docker Engine $LF_MIN_ENGINE or later with the compose plugin (Linux), with docker on your PATH. Install it, then run this again; nothing was downloaded"
+  case "$lf_docker" in
+    *[[:cntrl:]]*) lf_die "the path of docker holds a control character" ;;
+  esac
+  for lf_p in "$lf_docker" "${lf_docker%/*}"; do
+    lf_m=$(ls -lLd "$lf_p" 2>/dev/null | cut -c9)
+    [ "$lf_m" != w ] ||
+      lf_die "$lf_p is writable by others: anyone on this machine could replace the docker this would run. Fix its permissions (chmod o-w), then run this again; nothing was downloaded"
+  done
+  lf_say "docker:       $lf_docker (the first docker on your PATH)"
+}
+
+lf_check_docker() {
+  "$lf_docker" compose version >/dev/null 2>&1 </dev/null ||
+    lf_die "the docker compose plugin is not installed (docker compose version failed). Docker Desktop has it; on Linux install the docker-compose-plugin package. Then run this again; nothing was downloaded"
+  lf_engine_ver=$("$lf_docker" version --format '{{.Server.Version}}' 2>/dev/null </dev/null) && [ -n "$lf_engine_ver" ] ||
+    lf_die "the Docker engine is not reachable (docker version failed). Start Docker Desktop or the docker service, and check that you may use it (docker info). Then run this again; nothing was downloaded"
+  lf_engine_os=$("$lf_docker" info --format '{{.OperatingSystem}}' 2>/dev/null </dev/null) || lf_engine_os=''
+  case "$lf_engine_os" in
+    *"Docker Desktop"*) ;;
+    *)
+      # Before 28.0, hosts on the same network segment could reach ports
+      # published on 127.0.0.1 (the quick start's own rule).
+      lf_major=${lf_engine_ver%%.*}
+      case "$lf_major" in
+        '' | *[!0-9]*) lf_die "cannot read the Docker engine version ($(lf_clean "$lf_engine_ver")); nothing was downloaded" ;;
+      esac
+      [ "$lf_major" -ge "$LF_MIN_ENGINE" ] ||
+        lf_die "Docker Engine $(lf_clean "$lf_engine_ver") is older than $LF_MIN_ENGINE.0: before $LF_MIN_ENGINE.0, other hosts on the local network can reach ports published on 127.0.0.1. Upgrade Docker, then run this again; nothing was downloaded"
+      ;;
+  esac
+  lf_engine_arch_raw=$("$lf_docker" info --format '{{.Architecture}}' 2>/dev/null </dev/null) || lf_engine_arch_raw=''
+  case "$lf_engine_arch_raw" in
+    x86_64 | amd64) lf_engine_arch=amd64 ;;
+    aarch64 | arm64) lf_engine_arch=arm64 ;;
+    *) lf_die "the Docker engine runs on '$(lf_clean "$lf_engine_arch_raw")'; the quick-start image exists for amd64 and arm64 only. Nothing was downloaded" ;;
+  esac
+  lf_say "engine:       $(lf_clean "$lf_engine_os"), $(lf_clean "$lf_engine_ver"), $lf_engine_arch"
+  case "$lf_target:$lf_engine_arch" in
+    x86_64-*:arm64 | aarch64-*:amd64)
+      lf_say "note: the engine's architecture ($lf_engine_arch) is not this shell's; the image follows the engine"
+      ;;
+  esac
+}
+
+# Where the quick start keeps its arguments, one per line:
+# ~/.local/state/lanternfish-quickstart, and XDG_STATE_HOME's when set.
+lf_state_dirs() {
+  lf_sd=$HOME/.local/state/lanternfish-quickstart
+  case "${XDG_STATE_HOME:-}" in
+    /*)
+      [ "$XDG_STATE_HOME/lanternfish-quickstart" = "$lf_sd" ] || lf_sd="$lf_sd
+$XDG_STATE_HOME/lanternfish-quickstart"
+      ;;
+  esac
+}
+
+# Is port $1 the one the default quick start keeps?
+lf_own_port() {
+  lf_state_dirs
+  for lf_d in $lf_sd; do
+    [ -f "$lf_d/lanternfish-quickstart/args" ] || continue
+    grep -qx "port=$1" "$lf_d/lanternfish-quickstart/args" && return 0
+  done
+  return 1
+}
+
 # HTTPS only, TLS 1.2 or newer, no ~/.curlrc (-q must come first), no
 # protocol change on redirect, a size cap, written to a file (never piped).
 lf_fetch() {
   lf_say "download      $1"
   "$lf_curl" -q --proto '=https' --proto-redir '=https' --tlsv1.2 \
     --fail --silent --show-error --location --max-redirs 5 \
-    --connect-timeout 20 --max-time 900 --retry 2 \
-    --max-filesize "$3" --output "$2" -- "$1" ||
+    --connect-timeout 20 --max-time 1800 --retry 2 \
+    --max-filesize "$3" --output "$2" -- "$1" </dev/null ||
     lf_die "download failed: $1"
   [ -f "$2" ] && [ ! -L "$2" ] || lf_die "download did not produce a file: $2"
 }
 
-lf_verify_signature() {
+# Sets lf_want to the signed manifest's hash for $1.
+lf_lookup() {
+  lf_want=$(awk -v n="$1" 'NR > 1 && NF == 2 && $2 == n { print $1; c++ } END { if (c != 1) exit 1 }' "$lf_tmp/MANIFEST") ||
+    lf_die "signed manifest has no single entry for $1"
+  case "$lf_want" in
+    *[!0-9a-f]* | '') lf_die "manifest hash for $1 is not lowercase hex" ;;
+  esac
+  [ "${#lf_want}" -eq 64 ] || lf_die "manifest hash for $1 is not 64 characters"
+}
+
+# Download $1 into the temporary directory and check it against the
+# signed manifest.
+lf_get() {
+  lf_lookup "$1"
+  lf_fetch "$LF_BASE_URL/$1" "$lf_tmp/$1" "$LF_ARCHIVE_MAX"
+  lf_sha256 "$lf_tmp/$1"
+  [ "$lf_hash" = "$lf_want" ] ||
+    lf_die "SHA-256 of $1 is $lf_hash, the signed manifest says $lf_want; nothing installed"
+  lf_say "ok: $1 SHA-256 $lf_hash matches the signed manifest"
+}
+
+# The embedded keys, and that their fingerprints are the stated ones
+# (a check against a mistake at release time: whoever can edit one can
+# edit both).
+lf_check_keys() {
   : >"$lf_tmp/allowed_signers"
   lf_n=0
   lf_old_ifs=$IFS
@@ -374,44 +740,106 @@ lf_verify_signature() {
   lf_i=0
   while [ "$lf_i" -lt "$lf_n" ]; do
     lf_i=$((lf_i + 1))
-    lf_f=$("$lf_sshkg" -l -E sha256 -f "$lf_tmp/release-$lf_i.pub" | awk '{ print $2 }') ||
+    lf_f=$("$lf_sshkg" -l -E sha256 -f "$lf_tmp/release-$lf_i.pub" </dev/null | awk '{ print $2 }') ||
       lf_die "could not read an embedded public key"
     lf_fprs=${lf_fprs:+$lf_fprs }$lf_f
   done
   [ "$lf_fprs" = "$LF_PUBKEY_FPRS" ] ||
     lf_die "embedded key fingerprints ($lf_fprs) do not match the ones this script states ($LF_PUBKEY_FPRS)"
-  "$lf_sshkg" -Y verify -f "$lf_tmp/allowed_signers" -I "$LF_SIGNER" -n "$LF_NAMESPACE" \
-    -s "$2" <"$1" >"$lf_tmp/verify.out" 2>"$lf_tmp/verify.err" ||
-    lf_die "SIGNATURE CHECK FAILED for $(basename "$1"): $(cat "$lf_tmp/verify.err"); nothing installed"
-  lf_say "ok: signature on $(basename "$1") by $LF_SIGNER"
 }
 
-# Before extracting: one top directory, no absolute path, no "..", no
-# link or device entries.
+lf_verify_signature() {
+  [ -s "$2" ] || lf_die "SIGNATURE CHECK FAILED for $(basename "$1"): the signature is empty; nothing installed"
+  "$lf_sshkg" -Y verify -f "$lf_tmp/allowed_signers" -I "$LF_SIGNER" -n "$LF_NAMESPACE" \
+    -s "$2" <"$1" >"$lf_tmp/verify.out" 2>"$lf_tmp/verify.err" ||
+    lf_die "SIGNATURE CHECK FAILED for $(basename "$1"): $(cat "$lf_tmp/verify.err" "$lf_tmp/verify.out" | lf_clean_lines); nothing installed"
+  lf_say "ok: signature on $(basename "$1") by $LF_SIGNER, key $(sed -n 's|.* key \(SHA256:[A-Za-z0-9+/]*\).*|\1|p' "$lf_tmp/verify.out" "$lf_tmp/verify.err" | sed -n '1p')"
+}
+lf_clean_lines() { tr -c 'A-Za-z0-9 ._:"()+/-' ' ' | cut -c1-300; }
+
+# Before extracting: one top directory $2, no absolute path, no "..", and
+# nothing but plain files and directories (no symbolic or hard link, no
+# device): the type column must be - or d, and no line may show a link
+# target (" -> " or " link to "; busybox lists a hard link as a plain
+# file with an arrow).
 lf_check_listing() {
-  tar -tzf "$1" >"$lf_tmp/listing" || lf_die "could not list $1"
+  tar -tzf "$1" >"$lf_tmp/listing" </dev/null || lf_die "could not list $1"
   [ -s "$lf_tmp/listing" ] || lf_die "archive is empty"
   while IFS= read -r lf_e; do
     case "$lf_e" in
       /* | ../* | */../* | *.. | '') lf_die "archive entry is unsafe: $lf_e" ;;
-      "$lf_top" | "$lf_top/" | "$lf_top"/*) ;;
-      *) lf_die "archive entry is outside $lf_top/: $lf_e" ;;
+      "$2" | "$2/" | "$2"/*) ;;
+      *) lf_die "archive entry is outside $2/: $lf_e" ;;
     esac
   done <"$lf_tmp/listing"
-  tar -tvzf "$1" >"$lf_tmp/listing-v" || lf_die "could not list $1"
-  if awk '{ c = substr($1, 1, 1); if (c != "-" && c != "d") bad = 1 } END { exit (bad ? 0 : 1) }' "$lf_tmp/listing-v"; then
+  tar -tvzf "$1" >"$lf_tmp/listing-v" </dev/null || lf_die "could not list $1"
+  if awk '{ c = substr($1, 1, 1); if (c != "-" && c != "d") bad = 1 } / -> | link to / { bad = 1 } END { exit (bad ? 0 : 1) }' "$lf_tmp/listing-v"; then
     lf_die "archive holds something other than files and directories (a link or device)"
   fi
-  lf_say "ok: archive listing ($(wc -l <"$lf_tmp/listing" | tr -d ' ') entries) is plain files under $lf_top/"
+  lf_say "ok: archive listing ($(wc -l <"$lf_tmp/listing" | tr -d ' ') entries) is plain files under $2/"
 }
 
-lf_check_tree() {
-  [ -d "$1" ] && [ ! -L "$1" ] || lf_die "extracted release has no $lf_top directory"
+# Extract archive $1 (top directory $2) into a new staging directory in
+# $3, check the tree (kind $4: client or quickstart) and set the modes.
+# Sets lf_stage.
+lf_extract() {
+  lf_stage=$(mktemp -d "$3/.staging.XXXXXXXX") || lf_die "could not make a staging directory in $3"
+  lf_stages="$lf_stages
+$lf_stage"
+  tar -xzf "$1" -C "$lf_stage" </dev/null || lf_die "extraction of $(basename "$1") failed"
+  [ -d "$lf_stage/$2" ] && [ ! -L "$lf_stage/$2" ] || lf_die "$(basename "$1") has no $2 directory"
   lf_odd=$(find "$lf_stage" ! -type f ! -type d -print | sed -n '1p')
-  [ -z "$lf_odd" ] || lf_die "extracted release holds a link or special file: $lf_odd"
-  for lf_b in $LF_BINARIES; do
-    [ -f "$1/bin/$lf_b" ] || lf_die "release has no bin/$lf_b"
+  [ -z "$lf_odd" ] || lf_die "$(basename "$1") holds a link or special file: $lf_odd"
+  if [ "$4" = client ]; then
+    for lf_b in $lf_bins; do
+      [ -f "$lf_stage/$2/bin/$lf_b" ] || lf_die "the client archive has no bin/$lf_b"
+    done
+    chmod 755 "$lf_stage/$2" "$lf_stage/$2/bin" || lf_die "chmod failed"
+    for lf_b in $lf_bins; do
+      chmod 755 "$lf_stage/$2/bin/$lf_b" || lf_die "chmod $lf_b failed"
+    done
+  else
+    for lf_f in quickstart.sh compose.yaml; do
+      [ -f "$lf_stage/$2/$lf_f" ] || lf_die "the quick-start archive has no $lf_f"
+    done
+    [ "$(grep -c "^LF_VERSION_DEFAULT=\"$LF_VERSION\"\$" "$lf_stage/$2/quickstart.sh")" = 1 ] ||
+      lf_die "quickstart.sh in the quick-start archive is not stamped with version $LF_VERSION; nothing installed"
+    chmod 755 "$lf_stage/$2" "$lf_stage/$2/quickstart.sh" || lf_die "chmod failed"
+  fi
+}
+
+# Staging directories an interrupted run left behind (ours by name).
+lf_remove_stale() {
+  for lf_s in "$1"/.staging.*; do
+    [ -d "$lf_s" ] && [ ! -L "$lf_s" ] || continue
+    case "$lf_stages" in
+      *"$lf_s"*) continue ;;
+    esac
+    rm -rf "$lf_s" && lf_say "removed $lf_s (left by an interrupted run)"
   done
+}
+
+lf_cleanup() {
+  rm -rf "$lf_tmp"
+  for lf_s in $lf_stages; do
+    rm -rf "$lf_s"
+  done
+}
+
+# A link $2 -> $1, placed by one rename.
+lf_place_link() {
+  rm -f "${2%/*}/.${2##*/}.lanternfish-new"
+  ln -s "$1" "${2%/*}/.${2##*/}.lanternfish-new" || lf_die "could not create a link in ${2%/*}"
+  mv -f "${2%/*}/.${2##*/}.lanternfish-new" "$2" || lf_die "could not place the link $2"
+  lf_say "linked        $2 -> $1"
+}
+
+# A plain file, not a link: mv onto a link to a directory would move
+# into that directory instead of replacing the link.
+lf_put_current() {
+  rm -f "$1/.current.new"
+  printf '%s\n' "$LF_VERSION" >"$1/.current.new" && mv -f "$1/.current.new" "$1/current" ||
+    lf_die "could not record the current version in $1"
 }
 
 # An existing entry where a link will go must be our own link, or absent.
@@ -422,7 +850,90 @@ lf_check_link_slot() {
       *) lf_die "$1 is a link this installer did not make; move it away first" ;;
     esac
   elif [ -e "$1" ]; then
-    lf_die "$1 exists and is not a link this installer made; move it away first"
+    lf_die "$1 exists, and this installer did not make it; move it away first"
+  fi
+}
+
+# lanternfish-quickstart is a small script, not a link (a link would
+# break the quick start's lookup of its compose files). Ours carries the
+# marker line.
+lf_is_our_wrapper() {
+  [ -f "$1" ] && [ ! -L "$1" ] && [ "$(sed -n '2p' "$1")" = "$LF_WRAPPER_MARK" ]
+}
+lf_check_wrapper_slot() {
+  if [ -e "$lf_wrapper" ] || [ -L "$lf_wrapper" ]; then
+    lf_is_our_wrapper "$lf_wrapper" ||
+      lf_die "$lf_wrapper exists, and this installer did not make it; move it away first. Nothing was downloaded"
+  fi
+}
+
+# $1 with every ' made safe inside single quotes.
+lf_squote() { printf '%s' "$1" | sed "s/'/'\\\\''/g"; }
+
+lf_write_wrapper() {
+  lf_new=$lf_bin_dir/.lanternfish-quickstart.lanternfish-new
+  mkdir -p "$lf_bin_dir" || lf_die "could not create $lf_bin_dir"
+  rm -f "$lf_new"
+  {
+    printf '#!/bin/sh\n'
+    printf '%s\n' "$LF_WRAPPER_MARK"
+    printf '# The quick start of lanternfish %s. The installer'"'"'s --uninstall removes this file.\n' "$LF_VERSION"
+    printf "if [ -z \"\${LF_IMAGE_DIR:-}\" ]; then LF_IMAGE_DIR='%s'; export LF_IMAGE_DIR; fi\n" "$(lf_squote "$lf_images")"
+    printf "exec '%s' \"\$@\"\n" "$(lf_squote "$lf_qdest/quickstart.sh")"
+  } >"$lf_new" || lf_die "could not write $lf_new"
+  chmod 755 "$lf_new" || lf_die "chmod $lf_new failed"
+  mv -f "$lf_new" "$lf_wrapper" || lf_die "could not place $lf_wrapper"
+  lf_say "wrote         $lf_wrapper (runs $lf_qdest/quickstart.sh)"
+}
+
+# The image archive and its IMAGE-SHA256SUMS line, from the signed
+# manifest. The copy is checked again before one rename puts it in place.
+lf_place_image() {
+  mkdir -p "$lf_images" || lf_die "could not create $lf_images"
+  if [ "$lf_need_image" = 1 ]; then
+    lf_new=$lf_images/.$lf_iarchive.lanternfish-new
+    rm -f "$lf_new"
+    cp "$lf_tmp/$lf_iarchive" "$lf_new" || lf_die "could not copy the image archive into $lf_images"
+    lf_sha256 "$lf_new"
+    [ "$lf_hash" = "$lf_iwant" ] || lf_die "the copy of $lf_iarchive in $lf_images does not match; nothing loaded"
+    mv -f "$lf_new" "$lf_images/$lf_iarchive" || lf_die "could not place $lf_images/$lf_iarchive"
+    lf_say "placed        $lf_images/$lf_iarchive"
+  fi
+  lf_put_sum "$lf_images/IMAGE-SHA256SUMS"
+  lf_put_sum "$lf_record"
+}
+
+# Replace the image archive's line in the sums file $1.
+lf_put_sum() {
+  if [ -e "$1" ] || [ -L "$1" ]; then
+    [ -f "$1" ] && [ ! -L "$1" ] || lf_die "$1 is not a plain file; move it away first"
+  fi
+  rm -f "$1.lanternfish-new"
+  {
+    [ ! -f "$1" ] || awk -v n="$lf_iarchive" '$2 != n && $2 != "*" n' "$1"
+    printf '%s  %s\n' "$lf_iwant" "$lf_iarchive"
+  } >"$1.lanternfish-new" && mv -f "$1.lanternfish-new" "$1" || lf_die "could not write $1"
+}
+
+lf_run_up() {
+  mkdir "$lf_tmp/docker-bin" && ln -s "$lf_docker" "$lf_tmp/docker-bin/docker" ||
+    lf_die "could not link docker for the quick start"
+  lf_up_path=$lf_tmp/docker-bin:/usr/bin:/bin:/usr/sbin:/sbin:${lf_docker%/*}
+  lf_up_args="up --repos $lf_repos${lf_port:+ --port $lf_port}"
+  lf_say "running       lanternfish-quickstart $lf_up_args"
+  (
+    unset LF_IMAGE LF_PROJECT LF_STATE_DIR
+    LF_IMAGE_DIR=$lf_images
+    PATH=$lf_up_path
+    export LF_IMAGE_DIR PATH
+    set -- up --repos "$lf_repos"
+    [ -z "$lf_port" ] || set -- "$@" --port "$lf_port"
+    exec "$lf_wrapper" "$@"
+  ) </dev/null
+  lf_rc=$?
+  if [ "$lf_rc" != 0 ]; then
+    printf 'lanternfish-install: error: the quick start did not start (exit %s; its message is above). Everything is installed: fix what it says, then run: lanternfish-quickstart %s (or this installer again)\n' "$lf_rc" "$lf_up_args" >&2
+    exit "$lf_rc"
   fi
 }
 
@@ -434,40 +945,117 @@ lf_newer() {
   }'
 }
 
+# $1: a directory with a `current` file; $2: what it holds.
 lf_check_downgrade() {
-  [ -f "$lf_root/current" ] && [ ! -L "$lf_root/current" ] || return 0
-  lf_cur=$(sed -n '1p' "$lf_root/current")
+  [ -f "$1/current" ] && [ ! -L "$1/current" ] || return 0
+  lf_cur=$(sed -n '1p' "$1/current")
   case "$lf_cur" in
     '' | *[!0-9.]*) return 0 ;;
   esac
-  lf_say "installed:    $lf_cur"
+  lf_say "installed:    $2 $lf_cur"
   if [ "$(lf_newer "$lf_cur" "$LF_VERSION")" = 1 ] && [ "$lf_allow_downgrade" != 1 ]; then
-    lf_die "$lf_cur is newer than $LF_VERSION; refusing a downgrade (--allow-downgrade to override)"
+    lf_die "$2 $lf_cur is newer than $LF_VERSION; refusing a downgrade (--allow-downgrade to override)"
+  fi
+}
+
+lf_rm() {
+  if [ "$lf_dry_run" = 1 ]; then
+    lf_say "would remove $1"
+  else
+    rm -rf "$1" && lf_say "removed $1"
   fi
 }
 
 lf_do_uninstall() {
-  lf_say "uninstall: links in $lf_bin_dir that point into $lf_root, then $lf_root"
+  lf_find_sha
+  lf_say "uninstall: links in $lf_bin_dir that point into $lf_root, $lf_root, and what --try put in place"
+  # A quick start that is set up keeps its index and token in Docker, and
+  # lanternfish-quickstart is what removes them: never take that away
+  # while one is set up.
+  if [ -e "$lf_qroot" ] || lf_is_our_wrapper "$lf_wrapper"; then
+    lf_state_dirs
+    lf_left=''
+    for lf_d in $lf_sd; do
+      for lf_a in "$lf_d"/*/args; do
+        [ -f "$lf_a" ] || continue
+        lf_p=${lf_a%/args}
+        lf_left="$lf_left
+${lf_p##*/}"
+      done
+    done
+    if [ -n "$lf_left" ]; then
+      for lf_p in $(printf '%s\n' "$lf_left" | sort -u); do
+        if [ "$lf_p" = lanternfish-quickstart ]; then
+          printf 'lanternfish-install: the quick start is still set up: its containers, index and sign-in token are in Docker. Remove it first: lanternfish-quickstart destroy --yes\n' >&2
+        else
+          printf 'lanternfish-install: the quick start %s is still set up. Remove it first: LF_PROJECT=%s lanternfish-quickstart destroy --yes\n' "$(lf_clean "$lf_p")" "$(lf_clean "$lf_p")" >&2
+        fi
+      done
+      lf_die "a quick start is still set up, so nothing was removed. Destroy it as said above (that deletes its index), then run --uninstall again"
+    fi
+  fi
   for lf_l in "$lf_bin_dir"/*; do
     [ -L "$lf_l" ] || continue
     case "$(readlink "$lf_l")" in
-      "$lf_root"/*)
-        if [ "$lf_dry_run" = 1 ]; then
-          lf_say "would remove $lf_l"
-        else
-          rm -f "$lf_l" && lf_say "removed $lf_l"
-        fi
-        ;;
+      "$lf_root"/*) lf_rm "$lf_l" ;;
     esac
   done
-  if [ -d "$lf_root" ] && [ ! -L "$lf_root" ]; then
-    if [ "$lf_dry_run" = 1 ]; then
-      lf_say "would remove $lf_root"
-    else
-      rm -rf "$lf_root" && lf_say "removed $lf_root"
+  if lf_is_our_wrapper "$lf_wrapper"; then
+    lf_rm "$lf_wrapper"
+  elif [ -e "$lf_wrapper" ] || [ -L "$lf_wrapper" ]; then
+    lf_say "left $lf_wrapper: this installer did not write it"
+  fi
+  lf_versions=''
+  if [ -d "$lf_qroot" ] && [ ! -L "$lf_qroot" ]; then
+    for lf_v in "$lf_qroot"/*; do
+      case "${lf_v##*/}" in
+        *[!0-9.]* | '') ;;
+        *) [ ! -d "$lf_v" ] || lf_versions="$lf_versions
+${lf_v##*/}" ;;
+      esac
+    done
+  fi
+  # The image archives this installer placed, and only those: its own
+  # record names them with their hashes.
+  if [ -f "$lf_record" ] && [ ! -L "$lf_record" ]; then
+    while IFS=' ' read -r lf_h lf_n; do
+      case "$lf_n" in
+        lanternfish-daemon-*.tar.gz) ;;
+        *) continue ;;
+      esac
+      case "$lf_n" in
+        */* | *[!A-Za-z0-9._-]*) continue ;;
+      esac
+      if [ -f "$lf_images/$lf_n" ] && [ ! -L "$lf_images/$lf_n" ]; then
+        lf_sha256 "$lf_images/$lf_n"
+        if [ "$lf_hash" = "$lf_h" ]; then
+          lf_rm "$lf_images/$lf_n"
+        else
+          lf_say "left $lf_images/$lf_n: it is not the file this installer placed"
+        fi
+      fi
+      if [ -f "$lf_images/IMAGE-SHA256SUMS" ] && [ "$lf_dry_run" != 1 ]; then
+        awk -v n="$lf_n" -v h="$lf_h" '!(($2 == n || $2 == "*" n) && $1 == h)' "$lf_images/IMAGE-SHA256SUMS" >"$lf_images/IMAGE-SHA256SUMS.lanternfish-new" &&
+          mv -f "$lf_images/IMAGE-SHA256SUMS.lanternfish-new" "$lf_images/IMAGE-SHA256SUMS"
+      fi
+    done <"$lf_record"
+    lf_rm "$lf_record"
+    if [ "$lf_dry_run" != 1 ]; then
+      [ -s "$lf_images/IMAGE-SHA256SUMS" ] || rm -f "$lf_images/IMAGE-SHA256SUMS"
+      rmdir "$lf_images" 2>/dev/null || true
     fi
   fi
+  if [ -d "$lf_qroot" ] && [ ! -L "$lf_qroot" ]; then
+    lf_rm "$lf_qroot"
+  fi
+  if [ -d "$lf_root" ] && [ ! -L "$lf_root" ]; then
+    lf_rm "$lf_root"
+  fi
+  [ "$lf_dry_run" = 1 ] || rmdir "$lf_share" 2>/dev/null || true
+  for lf_v in $lf_versions; do
+    lf_say "note: the Docker image lanternfish/daemon:$lf_v may still be loaded (this script runs no docker command to uninstall); remove it with: docker image rm lanternfish/daemon:$lf_v"
+  done
   lf_say "uninstall done (no shell start-up file was ever edited)"
 }
 
-lf_install_main "$@"
+lf_install_main "$@" --lf-end-of-script
