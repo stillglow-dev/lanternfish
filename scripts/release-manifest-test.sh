@@ -7,7 +7,7 @@
 #
 # The MANIFEST format: line 1
 # `lanternfish-release <version>`, then `<sha256>  <name>` lines only. The
-# test also runs the draft installer's own parse (ops/install/
+# test also runs the installer's own parse (ops/install/
 # install.sh.in, its lf_lookup) and the operator's `shasum -c` line on
 # the result.
 set -uo pipefail

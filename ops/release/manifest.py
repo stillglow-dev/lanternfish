@@ -8,7 +8,7 @@ Run through scripts/release-manifest.sh.
 
 MANIFEST is line 1 `lanternfish-release <version>`, then one
 `<sha256>  <name>` line per file, sorted by name, and nothing else: the
-draft installer parses it with `NF == 2` and an operator checks it with
+installer (ops/install/install.sh.in) parses it with `NF == 2` and an operator checks it with
 `sed 1d MANIFEST | shasum -a 256 -c`. What the format has no room for
 (each archive's size, its target, the glibc floor of each dynamically
 linked Linux binary, lfrg's static musl target, the commit) is in BUILDINFO-<target>.json, which the MANIFEST lists and
