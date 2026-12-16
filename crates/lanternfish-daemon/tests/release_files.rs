@@ -355,6 +355,7 @@ fn scripts_parse() {
             "ops/release/smoke.sh",
             "ops/release/elf-arch.sh",
             "ops/release/check-static.sh",
+            "ops/release/quickstart-archive.sh",
             "ops/release/build-darwin.sh",
             "scripts/release-manifest.sh",
             "scripts/release-manifest-test.sh",

@@ -47,18 +47,86 @@ C=0123456789abcdef0123456789abcdef01234567
 sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
 size() { wc -c <"$1" | tr -d ' '; }
 
+# mkimg.py OUT NAME ARCH ELF: an image archive as release.sh writes it
+# (docker save of one image, renamed, gzip): manifest.json, index.json
+# and blobs named by digest; its config says linux/ARCH and its layer
+# holds a daemon binary whose ELF machine is ELF.
+cat >"$TMP/mkimg.py" <<'EOF'
+import gzip, hashlib, io, json, sys, tarfile
+out, name, arch, elf = sys.argv[1:5]
+ELF = {"amd64": b"\x7fELF\x02\x01\x01" + b"\0" * 9 + b"\x02\x00\x3e\x00" + b"\0" * 44,
+       "arm64": b"\x7fELF\x02\x01\x01" + b"\0" * 9 + b"\x02\x00\xb7\x00" + b"\0" * 44}
+blobs = {}
+def blob(d):
+    h = hashlib.sha256(d).hexdigest(); blobs[h] = d; return h
+lb = io.BytesIO()
+with tarfile.open(fileobj=lb, mode="w") as lt:
+    i = tarfile.TarInfo("usr/local/bin/lanternfish-daemon"); i.size = len(ELF[elf]); i.mode = 0o755
+    lt.addfile(i, io.BytesIO(ELF[elf]))
+layer = blob(lb.getvalue())
+cfg = blob(json.dumps({"architecture": arch, "os": "linux"}).encode())
+man = blob(json.dumps({"schemaVersion": 2, "config": {"digest": "sha256:" + cfg}, "layers": [{"digest": "sha256:" + layer}]}).encode())
+index = {"schemaVersion": 2, "manifests": [{"digest": "sha256:" + man, "annotations": {
+    "io.containerd.image.name": "docker.io/" + name, "org.opencontainers.image.ref.name": name.rsplit(":", 1)[1]}}]}
+with gzip.GzipFile(out, "wb", mtime=0) as gz, tarfile.open(fileobj=gz, mode="w") as t:
+    def add(n, d):
+        i = tarfile.TarInfo(n); i.size = len(d); t.addfile(i, io.BytesIO(d))
+    for h in sorted(blobs):
+        add("blobs/sha256/" + h, blobs[h])
+    add("index.json", json.dumps(index).encode())
+    add("manifest.json", json.dumps([{"Config": "blobs/sha256/" + cfg, "RepoTags": [name], "Layers": ["blobs/sha256/" + layer]}]).encode())
+EOF
+# mkqs VERSION OUT [EPOCH] [variant]: a quick-start archive as
+# quickstart-archive.sh lays it out (staged by it; tarred here, since the
+# release's GNU tar may be absent). variant: unstamped, extra, mode.
+mkqs() {
+  local v="$1" out="$2" e="${3:-1765000000}" var="${4:-}" d
+  d="$(mktemp -d "$TMP/qs.XXXXXX")"
+  bash "$ROOT/ops/release/quickstart-archive.sh" --stage "$ROOT" "$d" "$v" || return 1
+  case "$var" in
+    unstamped) sed -i.b 's/^LF_VERSION_DEFAULT=.*/LF_VERSION_DEFAULT="@LF_VERSION@"/' "$d/lanternfish-quickstart-$v/quickstart.sh"; rm -f "$d/lanternfish-quickstart-$v/quickstart.sh.b" ;;
+    extra) echo x >"$d/lanternfish-quickstart-$v/smoke.sh"; chmod 0644 "$d/lanternfish-quickstart-$v/smoke.sh" ;;
+    mode) chmod 0644 "$d/lanternfish-quickstart-$v/quickstart.sh" ;;
+  esac
+  python3 -I - "$d" "lanternfish-quickstart-$v" "$e" "$out" <<'EOF'
+import gzip, os, sys, tarfile
+parent, name, epoch, out = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+with gzip.GzipFile(out, "wb", mtime=0) as gz, tarfile.open(fileobj=gz, mode="w", format=tarfile.GNU_FORMAT) as t:
+    for p in [name] + sorted(os.path.join(name, f) for f in os.listdir(os.path.join(parent, name))):
+        i = t.gettarinfo(os.path.join(parent, p), p)
+        i.mtime, i.uid, i.gid, i.uname, i.gname = epoch, 0, 0, "", ""
+        if i.isdir():
+            t.addfile(i)
+        else:
+            with open(os.path.join(parent, p), "rb") as f:
+                t.addfile(i, f)
+EOF
+  rm -rf "$d"
+}
+QS_GOOD="$TMP/qs-good.tar.gz"
+mkqs "$V" "$QS_GOOD" || { echo "release-manifest-test.sh: ABORT: no quick-start fixture"; exit 2; }
+# image OUT-DIR ARCH [NAME] [CONFIG-ARCH] [ELF]: an image archive and its IMAGE-SHA256SUMS
+image() {
+  local d="$1" a="$2" f="$1/lanternfish-daemon-$V-$2.tar.gz"
+  python3 -I "$TMP/mkimg.py" "$f" "${3:-lanternfish/daemon:$V}" "${4:-$a}" "${5:-$a}"
+  (cd "$d" && shasum -a 256 "lanternfish-daemon-$V-$a.tar.gz" >IMAGE-SHA256SUMS)
+}
+
 # linux OUT TARGET ARCH [VERSION] [COMMIT]: a release.sh output for one
 # Linux target, with the server tarball, the client tarball (static musl,
-# its own triple), the loose binaries, SHA256SUMS and BUILDINFO.json
-# (files, the server binaries' glibc floors, lfrg's static target).
+# its own triple), the quick-start archive (the same bytes from every
+# Linux build: QS_GOOD), the loose binaries, SHA256SUMS and BUILDINFO.json
+# (files, the server binaries' glibc floors, lfrg's static target, the
+# quick-start archive's record).
 linux() {
   local d="$1" t="$2" a="$3" v="${4:-$V}" c="${5:-$C}"
-  local m="${2%-gnu}-musl"
+  local m="${2%-gnu}-musl" q="lanternfish-quickstart-${4:-$V}.tar.gz"
   mkdir -p "$d"
   echo "server $t $v" >"$d/lanternfish-$v-$t.tar.gz"
   echo "client $m $v" >"$d/lanternfish-client-$v-$m.tar.gz"
+  if [ "$v" = "$V" ]; then cp "$QS_GOOD" "$d/$q"; else mkqs "$v" "$d/$q"; fi
   echo "daemon $a" >"$d/lanternfish-daemon"; echo "cli $a" >"$d/lanternfish"; echo "lfrg $a" >"$d/lfrg"
-  (cd "$d" && shasum -a 256 "lanternfish-$v-$t.tar.gz" "lanternfish-client-$v-$m.tar.gz" \
+  (cd "$d" && shasum -a 256 "lanternfish-$v-$t.tar.gz" "lanternfish-client-$v-$m.tar.gz" "$q" \
     lanternfish-daemon lanternfish lfrg >SHA256SUMS)
   cat >"$d/BUILDINFO.json" <<JSON
 {
@@ -75,7 +143,8 @@ linux() {
   "files": [
     {"name": "lanternfish-$v-$t.tar.gz", "size": $(size "$d/lanternfish-$v-$t.tar.gz"), "sha256": "$(sha "$d/lanternfish-$v-$t.tar.gz")"},
     {"name": "lanternfish-client-$v-$m.tar.gz", "size": $(size "$d/lanternfish-client-$v-$m.tar.gz"), "sha256": "$(sha "$d/lanternfish-client-$v-$m.tar.gz")"}
-  ]
+  ],
+  "quickstart": {"name": "$q", "size": $(size "$d/$q"), "sha256": "$(sha "$d/$q")"}
 }
 JSON
 }
@@ -103,12 +172,12 @@ darwin() {
 }
 JSON
 }
-fresh() { # the three standard inputs under $TMP/in
+fresh() { # the three standard inputs under $TMP/in, each Linux one with its image
   rm -rf "$TMP/in" "$TMP/m"
   linux "$TMP/in/amd" x86_64-unknown-linux-gnu amd64
-  echo "image amd64" >"$TMP/in/amd/lanternfish-daemon-$V-amd64.tar.gz"
-  (cd "$TMP/in/amd" && shasum -a 256 "lanternfish-daemon-$V-amd64.tar.gz" >IMAGE-SHA256SUMS)
+  image "$TMP/in/amd" amd64
   linux "$TMP/in/arm" aarch64-unknown-linux-gnu arm64
+  image "$TMP/in/arm" arm64
   darwin "$TMP/in/mac"
 }
 asm() { out="$(bash "$RM" assemble --out "$TMP/m" "$@" 2>&1)"; rc=$?; }
@@ -195,6 +264,9 @@ mutate "a missing glibc floor" "python3 -I -c 'import json,sys; p=sys.argv[1]; d
 rebi() { # python edit of BUILDINFO $1, then its MANIFEST line rewritten
   echo "python3 -I -c '$2' BUILDINFO-$1.json && sed -i.b '/BUILDINFO-$1/d' MANIFEST && rm MANIFEST.b && printf '%s  %s\\n' \$(shasum -a 256 BUILDINFO-$1.json) >>MANIFEST"
 }
+rebi_late() { # both Linux BUILDINFOs lose their quickstart record
+  echo "$(rebi x86_64-unknown-linux-gnu 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); del d["quickstart"]; json.dump(d,open(p,"w"))') && $(rebi aarch64-unknown-linux-gnu 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); del d["quickstart"]; json.dump(d,open(p,"w"))')"
+}
 mutate "a musl client not recorded static" "$(rebi x86_64-unknown-linux-gnu 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); del d["static"]; json.dump(d,open(p,"w"))')" "static"
 mutate "a static target that is not the archive's" "$(rebi x86_64-unknown-linux-gnu 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d["static"]["lfrg"]="x86_64-unknown-linux-gnu"; json.dump(d,open(p,"w"))')" "static"
 mutate "a client archive no BUILDINFO lists" "$(rebi aarch64-unknown-linux-gnu 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d["files"]=d["files"][:1]; json.dump(d,open(p,"w"))')" "BUILDINFO"
@@ -202,6 +274,88 @@ mutate "a BUILDINFO size that disagrees" "python3 -I -c 'import json,sys; p=sys.
 mutate "an archive with no BUILDINFO" "rm BUILDINFO-aarch64-apple-darwin.json && sed -i.b '/BUILDINFO-aarch64-apple-darwin/d' MANIFEST && rm MANIFEST.b" "BUILDINFO"
 fresh; asm "$TMP/in/amd" "$TMP/in/mac"; rm -f "$TMP/m/MANIFEST"; ver
 check "verify refuses: no MANIFEST" 1 "$rc" "$out" "MANIFEST"
+
+# --- the image archives and the quick-start archive ---------------------------
+QN="lanternfish-quickstart-$V.tar.gz"
+fresh; asm "$TMP/in/amd" "$TMP/in/arm" "$TMP/in/mac"
+check "assemble: both Linux builds' quick-start archives, the same bytes: taken once" 0 "$rc" "$out" "  $QN\$"
+truth "MANIFEST lists the quick-start archive once" "$([ "$(grep -c "  $QN\$" "$TMP/m/MANIFEST")" = 1 ]; echo $?)"
+for a in amd64 arm64; do
+  truth "MANIFEST lists the $a image archive" "$(grep -qE "^[0-9a-f]{64}  lanternfish-daemon-$V-$a\.tar\.gz\$" "$TMP/m/MANIFEST"; echo $?)"
+done
+out="$(bash "$RM" verify --complete "$TMP/m" 2>&1)"; rc=$?
+check "verify --complete: every asset of the contract is there" 0 "$rc" "$out" "complete"
+fresh; asm "$TMP/in/amd" "$TMP/in/mac"
+out="$(bash "$RM" verify --complete "$TMP/m" 2>&1)"; rc=$?
+check "verify --complete refuses a release without the arm64 build" 1 "$rc" "$out" "not complete: no BUILDINFO-aarch64-unknown-linux-gnu.json, .*lanternfish-daemon-$V-arm64.tar.gz"
+ver
+check "... while verify takes it as a fragment" 0 "$rc" "$out" "ok"
+fresh; out="$(bash "$RM" assemble --complete --out "$TMP/m" "$TMP/in/amd" "$TMP/in/arm" 2>&1)"; rc=$?
+check "assemble --complete refuses a release without the macOS client" 1 "$rc" "$out" "not complete: no BUILDINFO-aarch64-apple-darwin.json"
+truth "assemble --complete refused: no MANIFEST left" "$([ ! -e "$TMP/m/MANIFEST" ]; echo $?)"
+fresh; out="$(bash "$RM" assemble --complete --out "$TMP/m" "$TMP/in/amd" "$TMP/in/arm" "$TMP/in/mac" 2>&1)"; rc=$?
+check "assemble --complete: the whole release" 0 "$rc" "$out" "ok, complete"
+# A fragment with its image and quick-start archive, then the rest.
+fresh; rm -rf "$TMP/frag"; mkdir -p "$TMP/frag"; asm "$TMP/in/amd"; mv "$TMP/m" "$TMP/frag/amd"
+asm "$TMP/frag/amd" "$TMP/in/arm" "$TMP/in/mac"
+check "assemble: the amd64 fragment (image, quick start) plus the other builds" 0 "$rc" "$out" "  $QN\$"
+out="$(bash "$RM" verify --complete "$TMP/m" 2>&1)"; rc=$?
+check "... verify --complete passes" 0 "$rc" "$out" "complete"
+
+# The image archives are read.
+img_case() { # NAME PATTERN image-args...: the amd64 image replaced, assembled
+  local n="$1" pat="$2"; shift 2
+  fresh; image "$TMP/in/amd" amd64 "$@"
+  asm "$TMP/in/amd" "$TMP/in/arm" "$TMP/in/mac"
+  check "assemble refuses: an image archive $n" 1 "$rc" "$out" "$pat"
+}
+img_case "that loads as the -amd64 tag" "does not load as lanternfish/daemon:$V\|not exactly lanternfish/daemon:$V" "lanternfish/daemon:$V-amd64"
+img_case "whose image is arm64" "the image is linux/arm64, not linux/amd64" "lanternfish/daemon:$V" arm64 arm64
+img_case "whose daemon binary is arm64" "its lanternfish-daemon is arm64, not amd64" "lanternfish/daemon:$V" amd64 arm64
+fresh; printf 'not an image' >"$TMP/in/amd/lanternfish-daemon-$V-amd64.tar.gz"; (cd "$TMP/in/amd" && shasum -a 256 "lanternfish-daemon-$V-amd64.tar.gz" >IMAGE-SHA256SUMS)
+asm "$TMP/in/amd" "$TMP/in/arm" "$TMP/in/mac"
+check "assemble refuses: an image archive that is not an archive" 1 "$rc" "$out" "lanternfish-daemon-$V-amd64.tar.gz: archive-facts:"
+fresh; rm -f "$TMP/in/arm/lanternfish-daemon-$V-arm64.tar.gz" "$TMP/in/arm/IMAGE-SHA256SUMS"
+asm "$TMP/in/amd" "$TMP/in/arm" "$TMP/in/mac"
+check "assemble refuses: an image for amd64 but not for arm64, which is built" 1 "$rc" "$out" "no image archive for arm64"
+fresh; rm -f "$TMP/in/arm/lanternfish-daemon-$V-arm64.tar.gz" "$TMP/in/arm/IMAGE-SHA256SUMS" "$TMP/in/amd/lanternfish-daemon-$V-amd64.tar.gz" "$TMP/in/amd/IMAGE-SHA256SUMS"
+asm "$TMP/in/amd" "$TMP/in/arm" "$TMP/in/mac"
+check "assemble: no image at all is a release without images (not --complete)" 0 "$rc" "$out" "ok"
+fresh; mkdir -p "$TMP/in/dup"; image "$TMP/in/dup" amd64
+cp "$TMP/in/amd/BUILDINFO.json" "$TMP/in/dup/"; sed -i.b 's/x86_64-unknown-linux-gnu/x86_64-unknown-linux-gnux/' "$TMP/in/dup/BUILDINFO.json"; rm -f "$TMP/in/dup/BUILDINFO.json.b"
+asm "$TMP/in/amd" "$TMP/in/arm" "$TMP/in/dup"
+check "assemble refuses: two amd64 image archives" 1 "$rc" "$out" "lanternfish-daemon-$V-amd64.tar.gz is given twice"
+
+# The quick-start archive is read, and agrees across builds.
+fresh; mkqs "$V" "$TMP/in/arm/$QN" 1765000001
+(cd "$TMP/in/arm" && sed -i.b "/$QN/d" SHA256SUMS && rm SHA256SUMS.b && shasum -a 256 "$QN" >>SHA256SUMS)
+asm "$TMP/in/amd" "$TMP/in/arm" "$TMP/in/mac"
+check "assemble refuses: quick-start archives that differ between builds" 1 "$rc" "$out" "$QN differs between the inputs"
+qs_case() { # NAME VARIANT PATTERN [EPOCH]: both Linux builds carry that archive
+  fresh
+  mkqs "$V" "$TMP/bad.tar.gz" "${4:-1765000000}" "$2"
+  for b in amd arm; do
+    cp "$TMP/bad.tar.gz" "$TMP/in/$b/$QN"
+    python3 -I - "$TMP/in/$b" "$QN" <<'EOF'
+import hashlib, json, os, sys
+d, q = sys.argv[1], sys.argv[2]
+data = open(os.path.join(d, q), "rb").read()
+b = json.load(open(os.path.join(d, "BUILDINFO.json")))
+b["quickstart"] = {"name": q, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+json.dump(b, open(os.path.join(d, "BUILDINFO.json"), "w"))
+lines = [l for l in open(os.path.join(d, "SHA256SUMS")).read().splitlines() if not l.endswith("  " + q)]
+open(os.path.join(d, "SHA256SUMS"), "w").write("\n".join(lines + [hashlib.sha256(data).hexdigest() + "  " + q]) + "\n")
+EOF
+  done
+  asm "$TMP/in/amd" "$TMP/in/arm" "$TMP/in/mac"
+  check "assemble refuses: a quick-start archive $1" 1 "$rc" "$out" "$3"
+}
+qs_case "whose quickstart.sh is not stamped" unstamped "quickstart.sh is not stamped with $V"
+qs_case "with a file the contract does not name" extra "holds 'lanternfish-quickstart-$V/smoke.sh'"
+qs_case "whose quickstart.sh is not 0755" mode "quickstart.sh has mode 0o644, not 0o755"
+qs_case "whose mtimes are not the build's" "" "has mtime 1, not the build's 1765000000" 1
+mutate "a quick-start archive no BUILDINFO records" "$(rebi_late x86_64-unknown-linux-gnu)" "recorded by no linux BUILDINFO"
+mutate "a quick-start record that disagrees with the MANIFEST" "$(rebi aarch64-unknown-linux-gnu 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); d["quickstart"]["sha256"]="0"*64; json.dump(d,open(p,"w"))')" "the sha256 of $QN disagrees"
 
 # --- assemble refuses -------------------------------------------------------
 fresh; linux "$TMP/in/odd" aarch64-unknown-linux-gnu arm64 "$V" fedcba9876543210fedcba9876543210fedcba98
@@ -242,7 +396,7 @@ cp "$K/k1.pub" "$K/k1pub-no-ext"
 cp "$K/k1" "$K/k1b"; cp "$K/k2.pub" "$K/k1b.pub"
 T1="$(cut -d' ' -f1,2 "$K/k1.pub")"
 mkdir -p "$TMP/tree/scripts" "$TMP/tree/ops/release"
-cp "$RS" "$TMP/tree/scripts/"; cp "$ROOT/ops/release/manifest.py" "$TMP/tree/ops/release/"
+cp "$RS" "$TMP/tree/scripts/"; cp "$ROOT/ops/release/manifest.py" "$ROOT/ops/release/archive-facts.py" "$TMP/tree/ops/release/"
 TAS="$TMP/tree/ops/release/allowed_signers"
 listed() { printf '# throwaway\n%s\n' "$1" >"$TAS"; }
 listed "release@lanternfish.io namespaces=\"lanternfish-release,lanternfish-installer\" $T1 throwaway"

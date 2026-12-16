@@ -103,7 +103,25 @@ check "elf-arch: a missing file is refused" 1 $? "x$out" "^x\$"
 #                  second image (other/x:y) in the same archive;
 #                  FAKE_SAVE_STORE=classic the classic store's layout
 #                  (default: containerd's, as Docker Desktop saves)
+# FAKE_QS          the quick-start archive the build writes: good (default),
+#                  none, or stale (quickstart.sh not stamped)
 # FAKE_RUNNING     a container name `docker inspect` reports as running
+# mkqs.py PARENT NAME EPOCH OUT: the quick-start archive of a staged
+# directory, laid out as quickstart-archive.sh lays it out (the stand-in
+# build cannot run GNU tar; the bytes are not the release's).
+cat >"$TMP/mkqs.py" <<'PYEOF'
+import gzip, os, sys, tarfile
+parent, name, epoch, out = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+with gzip.GzipFile(out, "wb", mtime=0) as gz, tarfile.open(fileobj=gz, mode="w", format=tarfile.GNU_FORMAT) as t:
+    for p in [name] + sorted(os.path.join(name, f) for f in os.listdir(os.path.join(parent, name))):
+        i = t.gettarinfo(os.path.join(parent, p), p)
+        i.mtime, i.uid, i.gid, i.uname, i.gname = epoch, 0, 0, "", ""
+        if i.isdir():
+            t.addfile(i)
+        else:
+            with open(os.path.join(parent, p), "rb") as f:
+                t.addfile(i, f)
+PYEOF
 # fakesave.py NAME ARCH DAEMON TWO STORE: a `docker save` archive on stdout,
 # laid out as Docker 25+ writes it: blobs/sha256/<digest> (config, one
 # layer holding DAEMON as usr/local/bin/lanternfish-daemon, the OCI
@@ -186,23 +204,33 @@ if [ -n "${FAKE_HANG:-}" ] && [ "$1" = version ]; then exec sleep 30; fi
 case "$1" in
   version) echo "${FAKE_ENGINE}"; exit 0 ;;
   buildx)
-    dest="" ver=""
+    dest="" ver="" sde=""
     for a in "$@"; do
       case "$a" in
         type=local,dest=*) dest="${a#type=local,dest=}" ;;
         LF_VERSION=*) ver="${a#LF_VERSION=}" ;;
+        SOURCE_DATE_EPOCH=*) sde="${a#SOURCE_DATE_EPOCH=}" ;;
       esac
     done
     if [ -n "$dest" ]; then
       t="${FAKE_TARGET}" tt="${FAKE_TAR_TARGET:-$FAKE_TARGET}"
-      printf '{\n  "version": "%s",\n  "target": "%s",\n  "profile": "dist"\n}\n' "$ver" "$t" >"$dest/BUILDINFO.json"
+      printf '{\n  "version": "%s",\n  "target": "%s",\n  "source_date_epoch": %s,\n  "profile": "dist"\n}\n' "$ver" "$t" "$sde" >"$dest/BUILDINFO.json"
       echo tar >"$dest/lanternfish-$ver-$tt.tar.gz"
       ct="${tt%-gnu}-musl"
       echo tar >"$dest/lanternfish-client-$ver-$ct.tar.gz"
       ELF_OF "$dest/lanternfish-daemon" "$FAKE_ELF"
       ELF_OF "$dest/lanternfish" "$FAKE_ELF"
       ELF_OF "$dest/lfrg" "${FAKE_LFRG_ELF:-$FAKE_ELF}"
-      (cd "$dest" && shasum -a 256 "lanternfish-$ver-$tt.tar.gz" "lanternfish-client-$ver-$ct.tar.gz" lanternfish-daemon lanternfish lfrg >SHA256SUMS)
+      q="lanternfish-quickstart-$ver.tar.gz" qs=""
+      if [ "${FAKE_QS:-good}" != none ]; then
+        qd="$(mktemp -d)"
+        bash "$QSA" --stage "$QSROOT" "$qd" "$ver"
+        [ "${FAKE_QS:-good}" != stale ] || sed -i.b 's/^LF_VERSION_DEFAULT=.*/LF_VERSION_DEFAULT="@LF_VERSION@"/' "$qd/lanternfish-quickstart-$ver/quickstart.sh"
+        rm -f "$qd/lanternfish-quickstart-$ver/quickstart.sh.b"
+        python3 -I "$MKQS" "$qd" "lanternfish-quickstart-$ver" "$sde" "$dest/$q"
+        rm -rf "$qd"; qs="$q"
+      fi
+      (cd "$dest" && shasum -a 256 "lanternfish-$ver-$tt.tar.gz" "lanternfish-client-$ver-$ct.tar.gz" $qs lanternfish-daemon lanternfish lfrg >SHA256SUMS)
     fi
     exit 0 ;;
   image)
@@ -237,7 +265,8 @@ esac
 EOF
 chmod +x "$TMP/bin/docker"
 { echo 'f="$1"; k="$2"'; declare -f elf; echo 'elf "$f" "$k"'; } >"$TMP/elf.sh"
-export PATH="$TMP/bin:$PATH" FAKE_LOG="$TMP/log" FAKESAVE="$TMP/fakesave.py" LC_ALL=C
+export PATH="$TMP/bin:$PATH" FAKE_LOG="$TMP/log" FAKESAVE="$TMP/fakesave.py" MKQS="$TMP/mkqs.py" LC_ALL=C
+export QSA="$ROOT/ops/release/quickstart-archive.sh" QSROOT="$ROOT"
 AF0="$ROOT/ops/release/archive-facts.py"
 [ "$(command -v docker)" = "$TMP/bin/docker" ] || { echo "release-test.sh: ABORT: docker is not the stand-in; nothing run"; exit 2; }
 
@@ -253,8 +282,8 @@ rel() { # env assignments are the caller's; args to release.sh
   bash "$ROOT/scripts/release.sh" --allow-dirty --out "$TMP/out" "$@" >"$TMP/o" 2>&1
   echo $? >"$TMP/rc"
 }
-arm() { unset FAKE_LFRG_ELF FAKE_DEAD_AFTER FAKE_HANG FAKE_MAPS FAKE_SAVE_NAME FAKE_SAVE_ARCH FAKE_SAVE_ELF FAKE_SAVE_TWO FAKE_SAVE_STORE FAKE_RUNNING; export FAKE_ENGINE=arm64 FAKE_TARGET=aarch64-unknown-linux-gnu FAKE_ELF=arm64 FAKE_IMAGE_ARCH=arm64; unset FAKE_TAR_TARGET; }
-amd() { unset FAKE_LFRG_ELF FAKE_DEAD_AFTER FAKE_HANG FAKE_MAPS FAKE_SAVE_NAME FAKE_SAVE_ARCH FAKE_SAVE_ELF FAKE_SAVE_TWO FAKE_SAVE_STORE FAKE_RUNNING; export FAKE_ENGINE=arm64 FAKE_TARGET=x86_64-unknown-linux-gnu FAKE_ELF=amd64 FAKE_IMAGE_ARCH=amd64; unset FAKE_TAR_TARGET; }
+arm() { unset FAKE_LFRG_ELF FAKE_DEAD_AFTER FAKE_HANG FAKE_MAPS FAKE_SAVE_NAME FAKE_SAVE_ARCH FAKE_SAVE_ELF FAKE_SAVE_TWO FAKE_SAVE_STORE FAKE_QS FAKE_RUNNING; export FAKE_ENGINE=arm64 FAKE_TARGET=aarch64-unknown-linux-gnu FAKE_ELF=arm64 FAKE_IMAGE_ARCH=arm64; unset FAKE_TAR_TARGET; }
+amd() { unset FAKE_LFRG_ELF FAKE_DEAD_AFTER FAKE_HANG FAKE_MAPS FAKE_SAVE_NAME FAKE_SAVE_ARCH FAKE_SAVE_ELF FAKE_SAVE_TWO FAKE_SAVE_STORE FAKE_QS FAKE_RUNNING; export FAKE_ENGINE=arm64 FAKE_TARGET=x86_64-unknown-linux-gnu FAKE_ELF=amd64 FAKE_IMAGE_ARCH=amd64; unset FAKE_TAR_TARGET; }
 
 # --- release.sh -------------------------------------------------------------
 arm; rel
@@ -517,6 +546,43 @@ check "image-name refuses: a target that is not a name" 0 0 "$(echo $out)" "is n
 out="$(printf 'not a tar' | python3 -I "$IN" a/b:c a/b:d 2>&1 >/dev/null; echo "exit $?")"
 check "image-name refuses: not an archive, in one line" 0 0 "$(echo $out)" "^image-name: unreadable archive: .* exit 1\$"
 
+# --- the quick-start archive -------------------------------------------------
+# Every Linux build writes lanternfish-quickstart-<version>.tar.gz
+# (quickstart-archive.sh, in the pinned builder); release.sh checks it
+# like the other files, and refuses one whose quickstart.sh is not stamped.
+arm; rel
+check "Linux build: the quick-start archive is in the output, checked" 0 "$(cat "$TMP/rc")" "$(cat "$TMP/o"; ls "$TMP/out")" "lanternfish-quickstart-$DV.tar.gz"
+check "Linux build: ... and in SHA256SUMS" 0 0 "$(cat "$TMP/out/SHA256SUMS")" "  lanternfish-quickstart-$DV.tar.gz\$"
+arm; rel; rel
+check "Linux build: a previous output with the quick-start archive is replaced" 0 "$(cat "$TMP/rc")" "$(cat "$TMP/o")" "linux/arm64 checked"
+arm; export FAKE_QS=none; rel
+check "Linux build without the quick-start archive: refused" 1 "$(cat "$TMP/rc")" "$(cat "$TMP/o")" "no lanternfish-quickstart-$DV.tar.gz"
+arm; export FAKE_QS=stale; rel
+check "Linux build whose quickstart.sh is not stamped: refused" 1 "$(cat "$TMP/rc")" "$(cat "$TMP/o")" "quickstart.sh is not stamped"
+# quickstart.sh runs from the archive's layout: help, the image it loads,
+# and the operator guide beside it.
+rm -rf "$TMP/qsx"; mkdir -p "$TMP/qsx"
+bash "$ROOT/ops/release/quickstart-archive.sh" --stage "$ROOT" "$TMP/qsx" "$VER"
+QD="$TMP/qsx/lanternfish-quickstart-$VER"
+check "staged quick start: the files of the archive, with their modes" 0 0 "$(python3 -I -c 'import os, sys; d = sys.argv[1]; print(" ".join("%s:%o" % (f, os.stat(os.path.join(d, f)).st_mode & 0o7777) for f in sorted(os.listdir(d))))' "$QD")" \
+  "^LICENSE:644 NOTICE:644 compose.deploy.yaml:644 compose.repos.yaml:644 compose.team.yaml:644 compose.yaml:644 operator-guide.md:644 quickstart.sh:755\$"
+out="$(cd "$TMP" && HOME="$TMP/qshome" bash "$QD/quickstart.sh" --help 2>&1)"
+check "staged quick start: --help" 0 $? "$out" "quickstart.sh up --repos DIR"
+out="$(cd "$TMP" && HOME="$TMP/qshome" bash "$QD/quickstart.sh" up --url https://u:p@example.test/r.git 2>&1)"
+check "staged quick start: a refusal names the guide beside the script" 1 $? "$out" "($QD/operator-guide.md §1.5)"
+out="$(HERE="$QD"; die() { echo "die: $*"; }; eval "$(grep '^LF_VERSION_DEFAULT=' "$QD/quickstart.sh")"; eval "$(sed -n '/^default_image() {$/,/^}$/p' "$QD/quickstart.sh")"; default_image 2>&1)"
+check "staged quick start: the image it loads is lanternfish/daemon:$VER" 0 0 "$out" "^lanternfish/daemon:$VER\$"
+out="$(bash "$ROOT/ops/release/quickstart-archive.sh" --stage "$ROOT" "$TMP/qsx" "1.2" 2>&1)"
+check "quickstart-archive.sh: a malformed version is refused" 1 $? "$out" "VERSION must be"
+out="$(bash "$ROOT/ops/release/quickstart-archive.sh" "$ROOT" "$TMP/qsx" "$VER" 1700000000 2>&1)"
+rc=$?; if tar --version 2>/dev/null | head -1 | grep -q '^tar (GNU tar) '; then
+  check "quickstart-archive.sh: written with GNU tar" 0 "$rc" "$(ls "$TMP/qsx")" "lanternfish-quickstart-$VER.tar.gz"
+else
+  check "quickstart-archive.sh: another tar is refused, not used" 1 "$rc" "$out" "needs GNU tar"
+fi
+check "build-inner.sh writes the quick-start archive into SHA256SUMS and BUILDINFO" 0 0 \
+  "$(grep -c 'quickstart-archive.sh /src /out\|"${QNAME}" lanternfish-daemon\|"quickstart": $(filejson "${QNAME}")' "$ROOT/ops/release/build-inner.sh")" "^3\$"
+
 # --- archive-facts.py on crafted archives (S-M1, L-a) -------------------------
 # mkarch.py OUT SPEC: SPEC is JSON {"images": [{"tags", "arch", "layers":
 # [[[name, kind, arg], ...], ...]}], "gzip_layers", "bad_config"}; kind is
@@ -656,9 +722,9 @@ lacks "archive-facts: ... never a traceback" "$out" "Traceback"
 
 # --- release.sh: DIR.partial (M2) -------------------------------------------
 arm; rel
-check "a passing build: DIR in place, no DIR.partial" 0 "$(cat "$TMP/rc")" "$(ls -A "$TMP/out" | tr '\n' ' '; ls -d "$TMP/out.partial" 2>&1)" "^BUILDINFO.json SHA256SUMS lanternfish lanternfish-$DV-aarch64-unknown-linux-gnu.tar.gz lanternfish-client-$DV-aarch64-unknown-linux-musl.tar.gz lanternfish-daemon lfrg .*No such file"
+check "a passing build: DIR in place, no DIR.partial" 0 "$(cat "$TMP/rc")" "$(ls -A "$TMP/out" | tr '\n' ' '; ls -d "$TMP/out.partial" 2>&1)" "^BUILDINFO.json SHA256SUMS lanternfish lanternfish-$DV-aarch64-unknown-linux-gnu.tar.gz lanternfish-client-$DV-aarch64-unknown-linux-musl.tar.gz lanternfish-daemon lanternfish-quickstart-$DV.tar.gz lfrg .*No such file"
 arm; rel --image-archive
-check "native archive: the files as before, and the client (R127)" 0 "$(cat "$TMP/rc")" "$(ls -A "$TMP/out" | tr '\n' ' ')" "^BUILDINFO.json IMAGE-SHA256SUMS SHA256SUMS lanternfish lanternfish-$DV-aarch64-unknown-linux-gnu.tar.gz lanternfish-client-$DV-aarch64-unknown-linux-musl.tar.gz lanternfish-daemon lanternfish-daemon-$DV-arm64.tar.gz lfrg \$"
+check "native archive: the files as before, and the client (R127)" 0 "$(cat "$TMP/rc")" "$(ls -A "$TMP/out" | tr '\n' ' ')" "^BUILDINFO.json IMAGE-SHA256SUMS SHA256SUMS lanternfish lanternfish-$DV-aarch64-unknown-linux-gnu.tar.gz lanternfish-client-$DV-aarch64-unknown-linux-musl.tar.gz lanternfish-daemon lanternfish-daemon-$DV-arm64.tar.gz lanternfish-quickstart-$DV.tar.gz lfrg \$"
 amd; export FAKE_ELF=arm64; rel --platform linux/amd64
 check "ARCH MISMATCH leaves no DIR" 1 "$(cat "$TMP/rc")" "$(ls -d "$TMP/out" 2>&1)" "No such file"
 check "ARCH MISMATCH leaves DIR.partial, said so" 1 "$(cat "$TMP/rc")" "$(cat "$TMP/o"; ls -d "$TMP/out.partial")" "no release: what this run made is in .*out.partial"
@@ -672,7 +738,7 @@ check "a rerun replaces DIR and removes the old DIR.partial" 0 $? "$(ls -A "$TMP
 S="$TMP/scratch/repo"
 mkdir -p "$S/scripts" "$S/ops/release"
 cp "$ROOT/scripts/release.sh" "$S/scripts/"
-cp "$ROOT/ops/release/elf-arch.sh" "$ROOT/ops/release/archive-facts.py" "$ROOT/ops/release/builder.digest" "$ROOT/ops/release/runtime.digest" "$S/ops/release/"
+cp "$ROOT/ops/release/elf-arch.sh" "$ROOT/ops/release/archive-facts.py" "$ROOT/ops/release/image-name.py" "$ROOT/ops/release/manifest.py" "$ROOT/ops/release/builder.digest" "$ROOT/ops/release/runtime.digest" "$S/ops/release/"
 cp "$ROOT/Cargo.toml" "$S/"
 # Its git runs no hook, signs nothing and reads none of the caller's
 # configuration (L-6): its own HOME and XDG_CONFIG_HOME, no system file.

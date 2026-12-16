@@ -1,7 +1,8 @@
 """The release MANIFEST (design notes, not published), R127.
 
-    python3 -I ops/release/manifest.py assemble OUT SRC...
-    python3 -I ops/release/manifest.py verify DIR
+    python3 -I ops/release/manifest.py assemble [--complete] OUT SRC...
+    python3 -I ops/release/manifest.py verify [--complete] DIR
+    python3 -I ops/release/manifest.py check-quickstart FILE VERSION EPOCH
 
 Run through scripts/release-manifest.sh.
 
@@ -31,6 +32,30 @@ client (lanternfish-client-<v>-<arch>-unknown-linux-musl) by the same
 arch's linux-gnu build, which records static.lfrg as that target; any
 other client by its target's (a linux-gnu client with a glibc floor).
 
+An image archive (lanternfish-daemon-<v>-<arch>.tar.gz, one per arch by
+its name) needs a linux BUILDINFO of its arch and is read
+(ops/release/archive-facts.py): one image, named exactly
+lanternfish/daemon:<v> wherever a loader reads a name, whose platform
+and daemon binary are linux/<arch>. When any image is listed, every
+linux BUILDINFO's arch has its image: a release that ships images ships
+them for every Linux architecture it builds.
+
+The quick-start archive (lanternfish-quickstart-<v>.tar.gz) is
+platform-neutral: every linux build records it (BUILDINFO "quickstart":
+name, size, sha256) and every record must agree with the MANIFEST; it is
+read (check-quickstart): one top directory lanternfish-quickstart-<v>/,
+exactly quickstart.sh (0755, stamped once with <v>), the four compose
+files, operator-guide.md, LICENSE and NOTICE (0644), regular files, owner
+and group 0, every mtime the build's source_date_epoch. assemble takes
+it once when several inputs hold the same bytes, and refuses inputs whose
+copies differ (the archive is not the same from every build).
+
+--complete (the release as published) also requires every asset of the
+install contract: for x86_64- and aarch64-unknown-linux-gnu, the server
+archive, the static musl client and the image (amd64, arm64); the
+aarch64-apple-darwin client; the quick-start archive; their BUILDINFOs.
+A fragment (one build's assembled directory) is verified without it.
+
 The MANIFEST and the files are untrusted input here: names are matched
 against fixed patterns before any path is built from them.
 """
@@ -41,7 +66,11 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import sys
+import tarfile
+import tempfile
+import zlib
 
 HEADER = re.compile(r"^lanternfish-release ([0-9]+\.[0-9]+\.[0-9]+)$")
 LINE = re.compile(r"^([0-9a-f]{64})  ([A-Za-z0-9][A-Za-z0-9._+-]*)$")
@@ -50,6 +79,23 @@ TARGET = r"[a-z0-9_]+-[a-z0-9_]+-[a-z0-9_]+(?:-[a-z0-9_]+)?"
 SERVER_BINS = ("lanternfish-daemon", "lanternfish")
 CLIENT_BINS = ("lfrg",)
 GLIBC = re.compile(r"^2\.[0-9]{1,3}(\.[0-9]{1,3})?$")
+# The quick-start archive's files and their modes.
+QUICKSTART_FILES = {
+    "quickstart.sh": 0o755,
+    "compose.yaml": 0o644,
+    "compose.repos.yaml": 0o644,
+    "compose.team.yaml": 0o644,
+    "compose.deploy.yaml": 0o644,
+    "operator-guide.md": 0o644,
+    "LICENSE": 0o644,
+    "NOTICE": 0o644,
+}
+MAX_QS = 16 << 20
+# --complete: the release as published (design notes, not published).
+COMPLETE_LINUX = {"x86_64-unknown-linux-gnu": "amd64", "aarch64-unknown-linux-gnu": "arm64"}
+COMPLETE_CLIENT_ONLY = ("aarch64-apple-darwin",)
+AF = os.path.join(os.path.dirname(os.path.abspath(__file__)), "archive-facts.py")
+ELF_MACHINE = {0x3E: "amd64", 0xB7: "arm64"}
 
 
 class Refused(Exception):
@@ -70,13 +116,86 @@ def kind(name, version):
     for k, pat in (
         ("client", rf"^lanternfish-client-{v}-({TARGET})\.tar\.gz$"),
         ("image", rf"^lanternfish-daemon-{v}-(amd64|arm64)\.tar\.gz$"),
+        ("quickstart", rf"^lanternfish-quickstart-{v}\.tar\.gz$"),
         ("server", rf"^lanternfish-{v}-({TARGET})\.tar\.gz$"),
         ("buildinfo", rf"^BUILDINFO-({TARGET})\.json$"),
     ):
         m = re.match(pat, name)
         if m:
-            return k, m.group(1)
+            return k, (m.group(1) if m.groups() else None)
     return None
+
+
+def check_quickstart(path, version, epoch):
+    """The quick-start archive's layout, modes, owners, mtimes and stamp."""
+    name = os.path.basename(path)
+    top = f"lanternfish-quickstart-{version}"
+    want = {top} | {f"{top}/{f}" for f in QUICKSTART_FILES}
+    if not os.path.lexists(path) or not regular(path):
+        raise Refused(f"{name} is missing or not a regular file")
+    if os.lstat(path).st_size > MAX_QS:
+        raise Refused(f"{name} is over {MAX_QS} bytes")
+    seen = set()
+    try:
+        with tarfile.open(path, "r:gz") as t:
+            for m in t:
+                n = m.name
+                if len(seen) >= len(want) or n not in want:
+                    raise Refused(f"{name} holds {n!r}, which the quick-start archive does not")
+                if n in seen:
+                    raise Refused(f"{name} holds {n} twice")
+                seen.add(n)
+                if n == top:
+                    if not m.isdir() or m.mode != 0o755:
+                        raise Refused(f"{name}: {n}/ is not a 0755 directory")
+                else:
+                    mode = QUICKSTART_FILES[n[len(top) + 1:]]
+                    if not m.isfile():
+                        raise Refused(f"{name}: {n} is not a regular file")
+                    if m.mode != mode:
+                        raise Refused(f"{name}: {n} has mode {oct(m.mode)}, not {oct(mode)}")
+                    if m.size > MAX_QS:
+                        raise Refused(f"{name}: {n} is over {MAX_QS} bytes")
+                if m.uid != 0 or m.gid != 0:
+                    raise Refused(f"{name}: {n} is not owned by 0:0")
+                if epoch is not None and m.mtime != epoch:
+                    raise Refused(f"{name}: {n} has mtime {m.mtime}, not the build's {epoch}")
+                if n == f"{top}/quickstart.sh":
+                    text = t.extractfile(m).read()
+                    stamp = f'LF_VERSION_DEFAULT="{version}"'.encode()
+                    if text.split(b"\n").count(stamp) != 1 or b"@LF_VERSION@" in text:
+                        raise Refused(f"{name}: quickstart.sh is not stamped with {version}")
+    except (OSError, tarfile.TarError, EOFError, zlib.error) as e:
+        raise Refused(f"{name} is not a readable .tar.gz: {e}")
+    if seen != want:
+        raise Refused(f"{name} lacks {', '.join(sorted(want - seen))}")
+
+
+def check_image(path, version, arch):
+    """archive-facts.py on an image archive: lanternfish/daemon:VERSION,
+    linux/ARCH, a daemon binary for ARCH."""
+    name = os.path.basename(path)
+    want = f"lanternfish/daemon:{version}"
+    with tempfile.TemporaryDirectory() as td:
+        head = os.path.join(td, "head")
+        r = subprocess.run([sys.executable, "-I", AF, path, want, head],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        if r.returncode != 0:
+            why = " ".join(r.stderr.split())[:400] or "archive-facts failed"
+            raise Refused(f"{name}: {why}")
+        facts = r.stdout.splitlines()
+        if f"name {want}" not in facts:
+            raise Refused(f"{name} does not load as {want}")
+        if f"platform linux/{arch}" not in facts:
+            got = [f[9:] for f in facts if f.startswith("platform ")]
+            raise Refused(f"{name}: the image is {', '.join(got) or 'of no platform'}, not linux/{arch}")
+        with open(head, "rb") as f:
+            h = f.read(20)
+    machine = None
+    if len(h) == 20 and h[:4] == b"\x7fELF" and h[4] == 2 and h[5] == 1:
+        machine = ELF_MACHINE.get(h[18] | h[19] << 8)
+    if machine != arch:
+        raise Refused(f"{name}: its lanternfish-daemon is {machine or 'not a 64-bit amd64 or arm64 ELF'}, not {arch}")
 
 
 ARCH_OF = {"x86_64": "amd64", "aarch64": "arm64"}
@@ -130,7 +249,7 @@ def read_manifest(d):
     return version, entries
 
 
-def verify(d):
+def verify(d, complete=False):
     version, entries = read_manifest(d)
     listed = {n: s for s, n in entries}
     # Exactly the listed files, plus MANIFEST and an optional MANIFEST.sig.
@@ -156,7 +275,7 @@ def verify(d):
         if got != s:
             raise Refused(f"{n}: sha256 {got} is not the MANIFEST's {s}")
     infos = {t: n for n, (k, t) in kinds.items() if k == "buildinfo"}
-    commits, owner = set(), {}
+    commits, owner, qs_records = set(), {}, []
     for target, n in sorted(infos.items()):
         b = load_json(os.path.join(d, n))
         if b.get("version") != version:
@@ -186,6 +305,22 @@ def verify(d):
             if e.get("size") != size:
                 raise Refused(f"{n}: the size of {fn} is {e.get('size')!r}, the file {size}")
             owner[fn] = (n, target, b)
+        q = b.get("quickstart")
+        if q is not None:
+            if "linux" not in target:
+                raise Refused(f"{n}: a {target} build records a quick-start archive")
+            if not isinstance(q, dict) or not isinstance(q.get("name"), str):
+                raise Refused(f"{n}: its quickstart record has no name")
+            if q["name"] not in listed:
+                raise Refused(f"{n} records {q['name']}, which the MANIFEST does not list")
+            if kinds[q["name"]][0] != "quickstart":
+                raise Refused(f"{n}: its quickstart record names {q['name']}, not a quick-start archive")
+            if q.get("sha256") != listed[q["name"]]:
+                raise Refused(f"{n}: the sha256 of {q['name']} disagrees with the MANIFEST")
+            size = os.lstat(os.path.join(d, q["name"])).st_size
+            if q.get("size") != size:
+                raise Refused(f"{n}: the size of {q['name']} is {q.get('size')!r}, the file {size}")
+            qs_records.append((n, b.get("source_date_epoch")))
     if len(commits) > 1:
         raise Refused(f"the BUILDINFO files name {len(commits)} commits: {sorted(commits)}")
     for fn, (k, t) in sorted(kinds.items()):
@@ -210,8 +345,35 @@ def verify(d):
                 for bn in SERVER_BINS if k == "server" else CLIENT_BINS:
                     if not isinstance(floors, dict) or not GLIBC.match(str(floors.get(bn, ""))):
                         raise Refused(f"{n}: no glibc floor for {bn} (glibc_floor.{bn})")
-        if k == "image" and not any(ARCH_OF.get(x.split("-")[0]) == t and "linux" in x for x in infos):
-            raise Refused(f"{fn} has no BUILDINFO for a linux {t} target")
+        if k == "image":
+            if not any(ARCH_OF.get(x.split("-")[0]) == t and "linux" in x for x in infos):
+                raise Refused(f"{fn} has no BUILDINFO for a linux {t} target")
+            check_image(os.path.join(d, fn), version, t)
+        if k == "quickstart":
+            if not qs_records:
+                raise Refused(f"{fn} is recorded by no linux BUILDINFO (its size and sha256)")
+            epochs = {e for _, e in qs_records}
+            if len(epochs) != 1 or not isinstance(next(iter(epochs)), int):
+                raise Refused(f"the BUILDINFO files recording {fn} name {len(epochs)} source_date_epoch values")
+            check_quickstart(os.path.join(d, fn), version, next(iter(epochs)))
+    # Images for every Linux architecture built, or none.
+    images = {t for k, t in kinds.values() if k == "image"}
+    if images:
+        for target in sorted(infos):
+            a = ARCH_OF.get(target.split("-")[0])
+            if "linux" in target and a not in images:
+                raise Refused(f"no image archive for {a} (lanternfish-daemon-{version}-{a}.tar.gz), which {infos[target]} builds")
+    if complete:
+        need = {f"lanternfish-quickstart-{version}.tar.gz"}
+        for target, a in COMPLETE_LINUX.items():
+            need |= {f"BUILDINFO-{target}.json", f"lanternfish-{version}-{target}.tar.gz",
+                     f"lanternfish-client-{version}-{target[: -len('-gnu')]}-musl.tar.gz",
+                     f"lanternfish-daemon-{version}-{a}.tar.gz"}
+        for target in COMPLETE_CLIENT_ONLY:
+            need |= {f"BUILDINFO-{target}.json", f"lanternfish-client-{version}-{target}.tar.gz"}
+        missing = sorted(need - set(listed))
+        if missing:
+            raise Refused(f"the release is not complete: no {', '.join(missing)}")
     return version, entries
 
 
@@ -268,7 +430,7 @@ def gather(src):
     return files, version, commit, [target]
 
 
-def assemble(out, srcs):
+def assemble(out, srcs, complete=False):
     if os.path.lexists(out):
         if os.path.islink(out) or not os.path.isdir(out) or os.listdir(out):
             raise Refused(f"--out {out} must be absent or an empty directory")
@@ -283,6 +445,12 @@ def assemble(out, srcs):
             targets.append(t)
         for n, p in f:
             if n in files:
+                # The quick-start archive is platform-neutral: every Linux
+                # build writes it, and they must agree byte for byte.
+                if (kind(n, v) or ("",))[0] == "quickstart":
+                    if sha256(files[n]) == sha256(p):
+                        continue
+                    raise Refused(f"{n} differs between the inputs: the quick-start archive is not the same from every build")
                 raise Refused(f"{n} is given twice")
             files[n] = p
     if len(versions) != 1:
@@ -306,7 +474,7 @@ def assemble(out, srcs):
             f.write("\n".join(lines) + "\n")
         written.append("MANIFEST")
         os.rename(os.path.join(out, ".MANIFEST.tmp"), os.path.join(out, "MANIFEST"))
-        verify(out)
+        verify(out, complete)
     except BaseException:
         # Only what this run wrote goes; OUT was absent or empty.
         for n in written:
@@ -322,18 +490,26 @@ def assemble(out, srcs):
 
 def main(argv):
     try:
-        if len(argv) >= 3 and argv[1] == "verify" and len(argv) == 3:
-            version, entries = verify(argv[2])
-            print(f"manifest: ok: {argv[2]}/MANIFEST, lanternfish-release {version}, {len(entries)} files")
+        cmd, args = (argv[1] if len(argv) > 1 else ""), argv[2:]
+        complete = bool(args) and args[0] == "--complete"
+        if complete:
+            args = args[1:]
+        if cmd == "verify" and len(args) == 1:
+            version, entries = verify(args[0], complete)
+            print(f"manifest: ok: {args[0]}/MANIFEST, lanternfish-release {version}, {len(entries)} files{', complete' if complete else ''}")
             return 0
-        if len(argv) >= 4 and argv[1] == "assemble":
-            version, targets = assemble(argv[2], argv[3:])
-            print(f"manifest: wrote {argv[2]}/MANIFEST (unsigned): lanternfish-release {version}, targets {', '.join(sorted(targets))}")
-            with open(os.path.join(argv[2], "MANIFEST")) as f:
+        if cmd == "assemble" and len(args) >= 2:
+            version, targets = assemble(args[0], args[1:], complete)
+            print(f"manifest: wrote {args[0]}/MANIFEST (unsigned): lanternfish-release {version}, targets {', '.join(sorted(targets))}")
+            with open(os.path.join(args[0], "MANIFEST")) as f:
                 sys.stdout.write(f.read())
-            print("manifest: ok")
+            print(f"manifest: ok{', complete' if complete else ''}")
             return 0
-        print("usage: manifest.py assemble OUT SRC... | verify DIR", file=sys.stderr)
+        if cmd == "check-quickstart" and len(argv) == 5 and re.match(r"^[0-9]{1,12}$", argv[4]):
+            check_quickstart(argv[2], argv[3], int(argv[4]))
+            print(f"manifest: ok: {os.path.basename(argv[2])}")
+            return 0
+        print("usage: manifest.py assemble [--complete] OUT SRC... | verify [--complete] DIR | check-quickstart FILE VERSION EPOCH", file=sys.stderr)
         return 2
     except Refused as e:
         print(f"manifest: REFUSED: {e}", file=sys.stderr)

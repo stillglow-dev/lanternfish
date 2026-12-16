@@ -4,7 +4,8 @@
 # /build, /usr/local/cargo), so the host's checkout path never reaches the
 # binaries. Inputs: SOURCE_DATE_EPOCH, LANTERNFISH_GIT_COMMIT, LF_VERSION
 # (e.g. 0.1.0 or 0.1.0-dirty). Output: /out/ (binaries, the server
-# tarball, the client tarball (R127: lfrg), SHA256SUMS, BUILDINFO.json with
+# tarball, the client tarball (R127: lfrg), the quick-start archive
+# (platform-neutral; BUILDINFO.json's "quickstart"), SHA256SUMS, BUILDINFO.json with
 # each file's size and sha256 and each binary's glibc floor). No network: cargo runs --offline after the
 # Dockerfile's separate fetch step.
 set -euo pipefail
@@ -119,7 +120,14 @@ find "$CSTAGE" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
 tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
   --format=gnu -C /build/stage-client -cf - "$CNAME" | gzip -n -9 >"/out/${CNAME}.tar.gz"
 cp "$CSTAGE/bin/lfrg" /out/
-(cd /out && sha256sum "${NAME}.tar.gz" "${CNAME}.tar.gz" lanternfish-daemon lanternfish lfrg >SHA256SUMS)
+
+# The quick-start archive (design notes, not published): quickstart.sh
+# stamped with the version, its compose files, the operator guide, LICENSE
+# and NOTICE. Platform-neutral: this builder's GNU tar and gzip are the
+# same on both architectures, so either Linux build writes the same bytes.
+bash ops/release/quickstart-archive.sh /src /out "$LF_VERSION" "$SOURCE_DATE_EPOCH"
+QNAME="lanternfish-quickstart-${LF_VERSION}.tar.gz"
+(cd /out && sha256sum "${NAME}.tar.gz" "${CNAME}.tar.gz" "${QNAME}" lanternfish-daemon lanternfish lfrg >SHA256SUMS)
 
 # glibc floor: the highest GLIBC_ symbol version a binary needs (objdump
 # -T, binutils, in the builder with gcc). Fail closed: no objdump, or no
@@ -173,7 +181,8 @@ cat >/out/BUILDINFO.json <<JSON
   "files": [
     $(filejson "${NAME}.tar.gz"),
     $(filejson "${CNAME}.tar.gz")
-  ]
+  ],
+  "quickstart": $(filejson "${QNAME}")
 }
 JSON
 cat /out/SHA256SUMS

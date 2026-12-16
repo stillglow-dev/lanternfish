@@ -20,14 +20,23 @@
 #                                           LICENSE, NOTICE and the third-
 #                                           party licences (R127;
 #                                           design notes, not published)
+#   lanternfish-quickstart-<version>.tar.gz quickstart.sh (stamped with the
+#                                           version), its compose files,
+#                                           operator-guide.md, LICENSE,
+#                                           NOTICE: platform-neutral, the
+#                                           same bytes from either Linux
+#                                           build (ops/release/
+#                                           quickstart-archive.sh)
 #   lanternfish-daemon, lanternfish, lfrg   the same binaries, loose
-#   SHA256SUMS                              sha256 of the five files above
+#   SHA256SUMS                              sha256 of the six files above
 #   BUILDINFO.json                          commit, SOURCE_DATE_EPOCH,
 #                                           toolchain, builder, Cargo.lock
 #                                           sha, the daemon's and CLI's glibc
 #                                           floor (glibc_floor), lfrg's static
 #                                           target (static), each tarball's
-#                                           size and sha256 (files)
+#                                           size and sha256 (files; the
+#                                           quick-start archive's:
+#                                           quickstart)
 #   (with --image-archive)
 #   lanternfish-daemon-<version>-<arch>.tar.gz  `docker save` of the image,
 #                                           gzip, holding it as exactly
@@ -258,6 +267,7 @@ release_name() {
   for v in "${VERSION%-dirty}" "${VERSION%-dirty}-dirty"; do
     case "$1" in
       "lanternfish-$v-$TRIPLE.tar.gz"|"lanternfish-client-$v-$CTRIPLE.tar.gz"|"lanternfish-daemon-$v-$ARCH.tar.gz"|"lanternfish-daemon-$v-$ARCH.tar.gz.tmp") return 0 ;;
+      "lanternfish-quickstart-$v.tar.gz") [[ "$DARWIN" == 0 ]] && return 0 ;;
     esac
   done
   return 1
@@ -356,6 +366,11 @@ check_arch() {
     { echo "release.sh: ARCH MISMATCH: no lanternfish-${VERSION}-${TRIPLE}.tar.gz in $dir" >&2; return 1; }
   [[ -f "$dir/lanternfish-client-${VERSION}-${CTRIPLE}.tar.gz" ]] ||
     { echo "release.sh: ARCH MISMATCH: no lanternfish-client-${VERSION}-${CTRIPLE}.tar.gz in $dir" >&2; return 1; }
+  # The quick-start archive: its layout, modes, mtimes and stamp.
+  [[ -f "$dir/lanternfish-quickstart-${VERSION}.tar.gz" ]] ||
+    { echo "release.sh: no lanternfish-quickstart-${VERSION}.tar.gz in $dir" >&2; return 1; }
+  python3 -I "$ROOT/ops/release/manifest.py" check-quickstart "$dir/lanternfish-quickstart-${VERSION}.tar.gz" "$VERSION" "$SOURCE_DATE_EPOCH" ||
+    { echo "release.sh: the quick-start archive in $dir was refused (above)" >&2; return 1; }
   for f in lanternfish-daemon lanternfish lfrg; do
     got="$(bash "$ROOT/ops/release/elf-arch.sh" "$dir/$f" || true)"
     [[ "$got" == "${PLATFORM#linux/}" ]] ||

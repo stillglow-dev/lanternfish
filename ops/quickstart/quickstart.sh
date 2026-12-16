@@ -73,9 +73,15 @@ say() { printf '%s\n' "$*"; }
 [[ "$PROJECT" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "LF_PROJECT must be lowercase letters, digits, '-' and '_'"
 [[ "$WAIT_S" =~ ^[0-9]+$ ]] || die "LF_WAIT_S must be a number of seconds"
 
+# Where the operator guide is: in a checkout, beside the script (the
+# quick-start archive), or two levels up (the release tarball).
 guide() {
   if [[ -f "$HERE/../../docs/operator-guide.md" ]]; then
     printf '%s' "docs/operator-guide.md"
+  elif [[ -f "$HERE/operator-guide.md" ]]; then
+    printf '%s' "$HERE/operator-guide.md"
+  elif [[ -f "$HERE/../../operator-guide.md" ]]; then
+    printf '%s' "$(cd "$HERE/../.." && pwd -P)/operator-guide.md"
   else
     printf '%s' "operator-guide.md (in the release tarball)"
   fi
@@ -536,8 +542,11 @@ image_commit() {
     tr -d '\r' | grep -E '^[0-9a-f]{40}$' || true
 }
 
-# HEAD of the checkout this script runs from, when it is one.
+# HEAD of the checkout this script runs from, when it is one. A stamped
+# script (from a release archive) is not in a checkout of lanternfish, even
+# when it was unpacked inside some other git repository.
 checkout_commit() {
+  case "$LF_VERSION_DEFAULT" in @*@) ;; *) return 0 ;; esac
   git -C "$HERE" rev-parse HEAD 2>/dev/null | grep -E '^[0-9a-f]{40}$' || true
 }
 
