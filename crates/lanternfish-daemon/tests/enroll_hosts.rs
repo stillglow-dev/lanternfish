@@ -5,6 +5,8 @@
 //! scm crate's per-host fixture shapes (no network: an unexpected request
 //! is answered 599 and recorded).
 
+mod log_sink;
+
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -279,6 +281,7 @@ fn refused(r: &Run, needle: &str) {
 
 #[test]
 fn login_resolution_confirms_and_stores_id_only() {
+    let _log = log_sink::shared();
     for (name, a) in [
         (
             "jane",
@@ -331,6 +334,7 @@ fn login_resolution_confirms_and_stores_id_only() {
 
 #[test]
 fn declined_or_failed_check_writes_nothing() {
+    let _log = log_sink::shared();
     let w = world();
     let hosts = Hosts::new().with("gitlab", gitlab_jdoe());
     let r = add(
@@ -378,6 +382,7 @@ fn declined_or_failed_check_writes_nothing() {
 
 #[test]
 fn login_with_yes_requires_expect_id() {
+    let _log = log_sink::shared();
     let w = world();
     let hosts = Hosts::new().with("gitlab", gitlab_jdoe());
     let jdoe = |yes: bool, expect: Option<&str>| AddArgs {
@@ -436,6 +441,7 @@ fn login_with_yes_requires_expect_id() {
 
 #[test]
 fn no_host_check_is_loud() {
+    let _log = log_sink::shared();
     let w = world();
     let hosts = Hosts::new();
     // A login always asks the host: never with --no-host-check.
@@ -480,6 +486,7 @@ fn no_host_check_is_loud() {
 
 #[test]
 fn kinds_without_a_check_refuse_and_name_the_flag() {
+    let _log = log_sink::shared();
     let w = world();
     let hosts = Hosts::new();
     // Gerrit: no host check in this build. Refused before any transport.
@@ -526,6 +533,7 @@ fn kinds_without_a_check_refuse_and_name_the_flag() {
 
 #[test]
 fn lookup_refuses_mismatched_login_and_noncanonical_id() {
+    let _log = log_sink::shared();
     let w = world();
     // A login answered as another login (a hostile or confused host).
     let mut t = ReplayTransport::new(GL);
@@ -619,6 +627,7 @@ fn lookup_refuses_mismatched_login_and_noncanonical_id() {
 
 #[test]
 fn lookup_output_is_escaped_and_bounded() {
+    let _log = log_sink::shared();
     let w = world();
     let hostile = format!("\u{1b}[31mJane\nDoe\u{202e}{}", "x".repeat(200));
     let mut t = ReplayTransport::new(GL);
@@ -771,6 +780,7 @@ fn bbc_members(n: usize, jane_at: usize) -> ReplayTransport {
 
 #[test]
 fn bbc_member_lookup_filters_caps_and_discloses() {
+    let _log = log_sink::shared();
     let w = world();
     // Seven members: whole; the filter is a case-insensitive substring.
     let hosts = Hosts::new().with("bbc", bbc_members(7, 3));
@@ -875,6 +885,7 @@ fn bbc_member_lookup_filters_caps_and_discloses() {
 
 #[test]
 fn bbc_add_confirms_by_uuid() {
+    let _log = log_sink::shared();
     let w = world();
     let jane = uuid_n(3);
     let mut t = bbc_base();
@@ -908,6 +919,7 @@ fn bbc_add_confirms_by_uuid() {
 
 #[test]
 fn gitea_add_by_login_confirms_through_search() {
+    let _log = log_sink::shared();
     let w = world();
     let mut t = ReplayTransport::new(GT);
     t.add(
@@ -951,6 +963,7 @@ fn gitea_add_by_login_confirms_through_search() {
 /// principal"), not a "link pending" text no answer carries.
 #[test]
 fn add_note_names_what_members_see_until_the_first_user_round() {
+    let _log = log_sink::shared();
     let w = world();
     let hosts = Hosts::new().with("gitlab", gitlab_jdoe());
     let r = add(
@@ -978,6 +991,7 @@ fn add_note_names_what_members_see_until_the_first_user_round() {
 /// bad or reused name, a key id that differs from the store's.
 #[test]
 fn local_checks_run_before_the_host_is_asked() {
+    let _log = log_sink::shared();
     let login = |name: &str| AddArgs {
         gitlab_login: Some("jdoe".into()),
         ..args(name)
@@ -1082,6 +1096,7 @@ fn local_checks_run_before_the_host_is_asked() {
 /// P5: an unknown host names the hosts the config has.
 #[test]
 fn unknown_host_names_the_configured_hosts() {
+    let _log = log_sink::shared();
     let w = world();
     let hosts = Hosts::new();
     let mut out = Vec::new();
@@ -1138,6 +1153,7 @@ impl Transport for Failing {
 /// timeout, a 5xx, a refused identity), never the host's body text.
 #[test]
 fn host_check_failure_names_the_cause_class() {
+    let _log = log_sink::shared();
     let w = world();
     for (detail, want) in [
         ("host not found", "DNS"),
@@ -1196,6 +1212,7 @@ fn quote_like(c: char) -> bool {
 /// escaped. Letters outside ASCII stay readable.
 #[test]
 fn unicode_quotes_in_a_display_name_cannot_forge_a_login() {
+    let _log = log_sink::shared();
     let w = world();
     for forged in [
         "x) account 17 is \u{201c}jdoe\u{201d} (Jane",
@@ -1270,6 +1287,7 @@ fn unicode_quotes_in_a_display_name_cannot_forge_a_login() {
 /// not that there is no such account.
 #[test]
 fn gitea_403_on_a_login_lookup_reads_as_refused() {
+    let _log = log_sink::shared();
     let w = world();
     let mut t = ReplayTransport::new(GT);
     t.add(
@@ -1302,6 +1320,7 @@ fn gitea_403_on_a_login_lookup_reads_as_refused() {
 /// count, and nothing else: no login, id or name.
 #[test]
 fn host_lookup_event_carries_the_host_only() {
+    let _log = log_sink::alone();
     let w = world();
     let hosts = Hosts::new()
         .with("gitlab", gitlab_jdoe())
@@ -1347,6 +1366,7 @@ fn host_lookup_event_carries_the_host_only() {
 /// their errors, the log or the store, on success or failure.
 #[test]
 fn no_sync_token_in_output_errors_log_or_store() {
+    let _log = log_sink::alone();
     let w = world();
     let secrets = ["glpat-fixture-token-value", "perms-token", "gitea-token"];
     let mut seen = String::new();
@@ -1445,6 +1465,7 @@ fn no_sync_token_in_output_errors_log_or_store() {
 /// nothing is asked or written.
 #[test]
 fn confirmation_fetch_rechecks_the_login() {
+    let _log = log_sink::shared();
     let w = world();
     let mut t = ReplayTransport::new(GL);
     t.add(
@@ -1475,6 +1496,7 @@ fn confirmation_fetch_rechecks_the_login() {
 /// organisation, a team or a bot account is refused.
 #[test]
 fn account_type_is_shown_and_organisations_and_bots_are_refused() {
+    let _log = log_sink::shared();
     let w = world();
     let hosts = Hosts::new().with("gitlab", gitlab_jdoe());
     let r = add(
@@ -1523,6 +1545,7 @@ fn account_type_is_shown_and_organisations_and_bots_are_refused() {
 /// were read, stderr says so.
 #[test]
 fn bbc_listing_notes_when_size_exceeds_rows_read() {
+    let _log = log_sink::shared();
     let w = world();
     let mut t = bbc_base();
     t.add(
@@ -1547,6 +1570,7 @@ fn bbc_listing_notes_when_size_exceeds_rows_read() {
 /// P4: `lookup` prints a header over its rows, and says how to link.
 #[test]
 fn lookup_prints_a_header_and_the_next_step() {
+    let _log = log_sink::shared();
     let w = world();
     let hosts = Hosts::new()
         .with("gitlab", gitlab_jdoe())
@@ -1580,6 +1604,7 @@ fn lookup_prints_a_header_and_the_next_step() {
 /// that follows starts on a new one.
 #[test]
 fn an_unanswered_question_ends_its_line() {
+    let _log = log_sink::shared();
     let q = "Link eval:jane to it? [y/N] ";
     for (input, answer, err_want) in [
         ("", false, format!("{q}\n")),
@@ -1598,6 +1623,7 @@ fn an_unanswered_question_ends_its_line() {
 /// without `--shorten`, which then shortens (a past date ends the access).
 #[test]
 fn extend_shortens_only_when_asked() {
+    let _log = log_sink::shared();
     let w = world();
     let quiet = Hosts::new().with("gitlab", ReplayTransport::new(GL));
     add(
@@ -1637,6 +1663,7 @@ fn extend_shortens_only_when_asked() {
 /// names the date typed.
 #[test]
 fn extend_refusal_names_the_cap_that_shortens() {
+    let _log = log_sink::shared();
     let w = world();
     let quiet = Hosts::new().with("gitlab", ReplayTransport::new(GL));
     add(
@@ -1685,6 +1712,7 @@ fn extend_refusal_names_the_cap_that_shortens() {
 /// logged once a day from then.
 #[test]
 fn expiry_warnings_and_trial_ending_follow_the_clock() {
+    let _log = log_sink::shared();
     let w = world();
     let quiet = Hosts::new().with("gitlab", ReplayTransport::new(GL));
     add(
@@ -1735,6 +1763,7 @@ fn expiry_warnings_and_trial_ending_follow_the_clock() {
 /// account's access is the repo sweep's).
 #[test]
 fn add_note_quotes_the_shared_hint_and_the_repo_interval_on_ado() {
+    let _log = log_sink::shared();
     let w = world_with(|t| {
         // Reuse the Gitea token file as the ADO sync secret.
         let tok = t

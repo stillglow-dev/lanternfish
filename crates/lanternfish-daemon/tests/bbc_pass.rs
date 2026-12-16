@@ -8,6 +8,8 @@
 //! sync bucket of `k` calls (`tight`), which is what refills between two
 //! rounds; `round_wait_max = 0` stops a round at once when it is spent.
 
+mod log_sink;
+
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -686,6 +688,7 @@ fn names(v: &[&str]) -> Vec<String> {
 /// round and never finishes, so `last_repo_sweep` never moves.
 #[test]
 fn a_sweep_larger_than_a_round_completes_over_several_rounds() {
+    let _log = log_sink::shared();
     let mut f = Fx::new(Stand::new(10, 1));
     f.setup();
     let first = f.last_sweep().unwrap();
@@ -747,6 +750,7 @@ fn a_sweep_larger_than_a_round_completes_over_several_rounds() {
 /// Mutations: "start every round at workspace 0"; "break ties by index".
 #[test]
 fn every_workspace_advances_in_a_pass() {
+    let _log = log_sink::shared();
     let mut f = Fx::new(Stand::new(10, 3));
     f.setup();
     let beta: Vec<Repo> = f.stand.ws[1].clone();
@@ -773,6 +777,7 @@ fn every_workspace_advances_in_a_pass() {
 /// read acme6..acme9 again, still the oldest).
 #[test]
 fn mode_r_goes_oldest_first_and_resumes_after_a_restart() {
+    let _log = log_sink::shared();
     let mut f = Fx::new(Stand::new(10, 0));
     f.setup();
     let first = f.last_sweep().unwrap();
@@ -832,6 +837,7 @@ fn mode_r_goes_oldest_first_and_resumes_after_a_restart() {
 /// sweep".
 #[test]
 fn a_restart_with_nothing_to_resume_finishes_nothing() {
+    let _log = log_sink::shared();
     let short = "max_staleness_s = 1";
     let mut f = Fx::with(Stand::new(10, 0), short);
     f.setup();
@@ -877,6 +883,7 @@ fn a_restart_with_nothing_to_resume_finishes_nothing() {
 /// dated, until pass k+1 reaches that repo, and gone once it does.
 #[test]
 fn a_revocation_is_served_until_the_next_pass_reaches_the_repository() {
+    let _log = log_sink::shared();
     let mut f = Fx::new(Stand::new(10, 0));
     f.setup();
     f.round(Some(4.0)); // bulk stopped: acme is read in mode R from now
@@ -906,6 +913,7 @@ fn a_revocation_is_served_until_the_next_pass_reaches_the_repository() {
 /// Mutation: "every repository must commit".
 #[test]
 fn a_repository_whose_read_fails_does_not_block_the_pass() {
+    let _log = log_sink::shared();
     let mut f = Fx::new(Stand::new(6, 1));
     f.setup();
     let first = f.last_sweep().unwrap();
@@ -948,6 +956,7 @@ fn a_repository_whose_read_fails_does_not_block_the_pass() {
 /// fail-closed, incomplete `empty_effective` snapshot (no grant).
 #[test]
 fn a_moved_repository_read_through_its_old_workspace_commits_nothing_but_empty_effective() {
+    let _log = log_sink::shared();
     let mut f = Fx::new(Stand::new(4, 0));
     f.setup();
     let moved = f.repo(0, 1);
@@ -987,6 +996,7 @@ fn a_moved_repository_read_through_its_old_workspace_commits_nothing_but_empty_e
 /// by).
 #[test]
 fn mode_r_skips_repositories_without_visibility() {
+    let _log = log_sink::shared();
     let mut f = Fx::new(Stand::new(5, 1));
     f.setup();
     let first = f.last_sweep().unwrap();
@@ -1074,6 +1084,7 @@ fn a_host_fault_holds_the_pass_open(code: u16, fault_rounds: usize) {
 /// R115 (b) settled as per-repo failures).
 #[test]
 fn a_5xx_outage_does_not_finish_the_pass() {
+    let _log = log_sink::shared();
     a_host_fault_holds_the_pass_open(503, 2);
 }
 
@@ -1082,6 +1093,7 @@ fn a_5xx_outage_does_not_finish_the_pass() {
 /// finished in the second one, so a red run with one fault round passed.
 #[test]
 fn a_410_window_does_not_finish_the_pass() {
+    let _log = log_sink::shared();
     a_host_fault_holds_the_pass_open(410, 2);
 }
 
@@ -1089,6 +1101,7 @@ fn a_410_window_does_not_finish_the_pass() {
 /// without a retirement flag: `ResourceGone`, not `PlatformRetired`).
 #[test]
 fn a_mass_404_does_not_finish_the_pass() {
+    let _log = log_sink::shared();
     a_host_fault_holds_the_pass_open(404, 2);
 }
 
@@ -1096,12 +1109,14 @@ fn a_mass_404_does_not_finish_the_pass() {
 /// error, as is a status `classify` does not name).
 #[test]
 fn a_mass_non_json_answer_does_not_finish_the_pass() {
+    let _log = log_sink::shared();
     a_host_fault_holds_the_pass_open(200, 2);
 }
 
 /// M1': an unexpected status (400) on every read, also `Protocol`.
 #[test]
 fn a_mass_400_does_not_finish_the_pass() {
+    let _log = log_sink::shared();
     a_host_fault_holds_the_pass_open(400, 2);
 }
 
@@ -1110,6 +1125,7 @@ fn a_mass_400_does_not_finish_the_pass() {
 /// open, as the bulk path's does.
 #[test]
 fn a_whole_workspace_403_does_not_finish_the_pass() {
+    let _log = log_sink::shared();
     a_host_fault_holds_the_pass_open(403, 2);
 }
 
@@ -1123,6 +1139,7 @@ fn a_whole_workspace_403_does_not_finish_the_pass() {
 /// finishes over a mostly failing workspace.
 #[test]
 fn a_mostly_failing_workspace_round_settles_nothing() {
+    let _log = log_sink::shared();
     let mut f = Fx::new(Stand::new(6, 0));
     f.setup();
     let first = f.last_sweep().unwrap();
@@ -1254,6 +1271,7 @@ fn sweep_rows(f: &Fx) -> Vec<(bool, bool)> {
 /// pending keys in memory".
 #[test]
 fn a_genuine_mass_revocation_is_confirmed_by_two_agreeing_rereads() {
+    let _log = log_sink::shared();
     let mut f = Fx::new(wide_stand(4));
     f.setup();
     let first = f.last_sweep().unwrap();
@@ -1313,6 +1331,7 @@ fn a_genuine_mass_revocation_is_confirmed_by_two_agreeing_rereads() {
 /// lifts; nothing is destroyed.
 #[test]
 fn a_regrant_before_confirmation_drops_the_key_and_lifts_the_suspension() {
+    let _log = log_sink::shared();
     let mut f = Fx::new(wide_stand(4));
     f.setup();
     revoke(&mut f, 3);
@@ -1334,6 +1353,7 @@ fn a_regrant_before_confirmation_drops_the_key_and_lifts_the_suspension() {
 /// pass" (round 3 would read acme3 first).
 #[test]
 fn a_suspect_batch_keeps_the_pass_open_until_resolved() {
+    let _log = log_sink::shared();
     let mut f = Fx::new(wide_stand(6));
     f.setup();
     let first = f.last_sweep().unwrap();
@@ -1367,6 +1387,7 @@ fn a_suspect_batch_keeps_the_pass_open_until_resolved() {
 /// item 22's test.
 #[test]
 fn the_mass_deny_guard_sees_each_round_s_batch() {
+    let _log = log_sink::shared();
     let mut st = Stand::new(21, 0);
     let mut big = vec![alice()];
     big.extend(others(29));
@@ -1398,6 +1419,7 @@ fn the_mass_deny_guard_sees_each_round_s_batch() {
 /// fresh. Mutation: "keep the keys at age-out" (red: the keys stay).
 #[test]
 fn a_suspect_repository_ages_out_at_max_staleness_from_joining() {
+    let _log = log_sink::shared();
     let mut f = Fx::new(wide_stand(4));
     f.setup();
     let first = f.last_sweep().unwrap();
@@ -1434,6 +1456,7 @@ fn a_suspect_repository_ages_out_at_max_staleness_from_joining() {
 /// snapshot's `as_of`" (red: the keys are dropped at once).
 #[test]
 fn a_suspect_repository_does_not_age_from_its_snapshot() {
+    let _log = log_sink::shared();
     let mut f = Fx::new(wide_stand(4));
     f.setup();
     let a0 = f.repo(0, 0);
@@ -1492,6 +1515,7 @@ fn mode_r(f: &mut Fx) {
 /// and stops every round).
 #[test]
 fn an_oversized_repository_never_stalls_the_host() {
+    let _log = log_sink::alone();
     let mut s = Stand::new(201, 0);
     s.ws[0][0].readers = readers(97);
     let mut f = Fx::new(s);
@@ -1525,6 +1549,7 @@ fn an_oversized_repository_never_stalls_the_host() {
 /// Mutation: "no line" (it is reserved instead, and the pass waits).
 #[test]
 fn a_repository_above_the_line_is_never_attempted() {
+    let _log = log_sink::alone();
     let mut s = Stand::new(4, 0);
     s.ws[0][0].readers = readers(601); // 302 pages: 603 calls
     let mut f = Fx::new(s);
@@ -1550,6 +1575,7 @@ fn a_repository_above_the_line_is_never_attempted() {
 /// Mutation: "raise cᵢ by one".
 #[test]
 fn a_stopped_read_at_least_doubles_its_cost() {
+    let _log = log_sink::alone();
     let mut s = Stand::new(4, 0);
     s.ws[0][0].readers = vec![alice()];
     let mut f = Fx::new(s);
@@ -1615,6 +1641,7 @@ fn a_stopped_read_at_least_doubles_its_cost() {
 /// finishes. Mutation: "a refused re-read is not an attempt".
 #[test]
 fn a_repository_whose_reread_always_fails_ends_its_turn() {
+    let _log = log_sink::alone();
     let mut s = Stand::new(4, 0);
     s.ws[0][0].readers = readers(2); // 2 pages
     let mut f = Fx::new(s);
@@ -1649,6 +1676,7 @@ fn a_repository_whose_reread_always_fails_ends_its_turn() {
 /// yields to the other tiers' shares" (red on the code as built).
 #[test]
 fn a_reservation_binds_every_spender_and_fires() {
+    let _log = log_sink::shared();
     let mut s = Stand::new(141, 0);
     s.ws[0][0].readers = readers(97); // 99 calls
     let mut f = Fx::new(s);
@@ -1691,6 +1719,7 @@ fn a_reservation_binds_every_spender_and_fires() {
 /// finishes over it. Mutation: "no deadline".
 #[test]
 fn a_reservation_past_its_deadline_is_a_failed_attempt() {
+    let _log = log_sink::alone();
     let mut s = Stand::new(4, 0);
     s.ws[0][0].readers = readers(97);
     let mut f = Fx::new(s);
@@ -1735,6 +1764,7 @@ fn a_reservation_past_its_deadline_is_a_failed_attempt() {
 /// finishes).
 #[test]
 fn a_repository_that_faults_alone_ends_its_turn() {
+    let _log = log_sink::alone();
     let mut f = Fx::new(Stand::new(4, 0));
     f.setup();
     let first = f.last_sweep().unwrap();
@@ -1767,6 +1797,7 @@ fn a_repository_that_faults_alone_ends_its_turn() {
 /// pass never finishes).
 #[test]
 fn held_repositories_settle_when_the_probe_answers() {
+    let _log = log_sink::shared();
     let mut f = Fx::new(Stand::new(4, 0));
     f.setup();
     let first = f.last_sweep().unwrap();
@@ -1799,6 +1830,7 @@ fn held_repositories_settle_when_the_probe_answers() {
 /// nothing, and the pass never finishes).
 #[test]
 fn the_probe_is_the_cheapest_committed_repository_that_fits() {
+    let _log = log_sink::shared();
     let mut s = Stand::new(3, 0);
     s.ws[0][0].readers = readers(97); // 99 calls
     let mut f = Fx::new(s);
@@ -1834,6 +1866,7 @@ fn the_probe_is_the_cheapest_committed_repository_that_fits() {
 /// round, and the pass never finishes).
 #[test]
 fn a_stopped_probe_learns_its_cost() {
+    let _log = log_sink::alone();
     let mut s = Stand::new(3, 0);
     s.ws[0][1].readers = readers(1); // 2 calls: priced above acme0
     let mut f = Fx::new(s);
@@ -1878,6 +1911,7 @@ fn a_stopped_probe_learns_its_cost() {
 /// read is passed over again).
 #[test]
 fn the_reserved_read_goes_first_in_its_round() {
+    let _log = log_sink::alone();
     let mut s = Stand::new(150, 30);
     s.ws[1][0].readers = readers(97); // 99 calls
     let mut f = Fx::new(s);
@@ -1914,6 +1948,7 @@ fn the_reserved_read_goes_first_in_its_round() {
 /// suspect re-read stops the round and the big read gets 0 calls).
 #[test]
 fn the_reserved_read_goes_ahead_of_suspect_rereads() {
+    let _log = log_sink::alone();
     let mut s = Stand::new(0, 16);
     s.ws[1][0].readers = readers(97); // 99 calls
     let mut f = Fx::new(s);
@@ -1978,6 +2013,7 @@ fn agreements(f: &Fx, r: &Repo) -> Vec<i64> {
 /// second agreement and alice's grant is destroyed in one round).
 #[test]
 fn a_round_adds_one_agreement_even_with_a_targeted_sync() {
+    let _log = log_sink::shared();
     let mut f = Fx::new(wide_stand(4));
     f.setup();
     let a0 = f.repo(0, 0);
@@ -2006,6 +2042,7 @@ fn a_round_adds_one_agreement_even_with_a_targeted_sync() {
 /// from joining only" (the repo stays suspect and its keys pending).
 #[test]
 fn a_late_suspect_repository_is_released_by_the_pass_bound() {
+    let _log = log_sink::shared();
     let mut f = Fx::new(wide_stand(4));
     f.setup();
     let a0 = f.repo(0, 0);
@@ -2047,6 +2084,7 @@ fn deferred_events() -> Vec<(String, String, String)> {
 /// "always warn".
 #[test]
 fn a_budget_stop_that_advanced_the_pass_is_info() {
+    let _log = log_sink::alone();
     let mut f = Fx::new(Stand::new(6, 0));
     f.setup();
     mode_r(&mut f);
@@ -2066,6 +2104,7 @@ fn a_budget_stop_that_advanced_the_pass_is_info() {
 /// and a room of two stops its read part-way. Mutation: "always info".
 #[test]
 fn a_budget_stop_that_committed_nothing_is_a_warning() {
+    let _log = log_sink::alone();
     let mut s = Stand::new(1, 0);
     s.ws[0][0].readers = vec![alice()];
     let mut f = Fx::new(s);
@@ -2103,6 +2142,7 @@ fn events(name: &str) -> Vec<Value> {
 /// `running` line. Mutations: "warn every round"; "clear the gauge".
 #[test]
 fn a_running_pass_over_the_bound_warns_once() {
+    let _log = log_sink::alone();
     // "all within" leaves an hour of margin (re-read NIT-B): the running
     // bound counts wall time, so a slow machine must not trip it.
     for (case, below, over) in [
@@ -2157,6 +2197,7 @@ fn a_running_pass_over_the_bound_warns_once() {
 /// warns. Mutation: "warn from D + I + W".
 #[test]
 fn a_pass_over_the_bound_refuses_the_oldest_and_warns() {
+    let _log = log_sink::alone();
     for (case, below, over) in [("+ L beyond", 1_499, true), ("all within", 1_560, false)] {
         let mut f = Fx::new(Stand::new(3, 1));
         f.setup();
@@ -2208,6 +2249,7 @@ fn a_pass_over_the_bound_refuses_the_oldest_and_warns() {
 /// which pointed a 3-repo stand at the supported scope.
 #[test]
 fn a_staleness_below_the_bound_floor_is_named_as_such() {
+    let _log = log_sink::alone();
     let mut f = Fx::new(Stand::new(3, 1));
     f.setup();
     let max = f.bbc().max_staleness;
@@ -2247,6 +2289,7 @@ fn a_staleness_below_the_bound_floor_is_named_as_such() {
 /// every round and no pass begins.
 #[test]
 fn a_store_fault_at_the_start_check_does_not_block_the_pass() {
+    let _log = log_sink::alone();
     let mut f = Fx::new(Stand::new(3, 1));
     f.setup();
     let max = f.bbc().max_staleness;
@@ -2363,6 +2406,7 @@ fn sweep_hint_events() -> Vec<Value> {
 /// listing" (no hint at the finish).
 #[test]
 fn discovery_hints_only_from_a_finished_pass() {
+    let _log = log_sink::alone();
     let mut f = Fx::new(Stand::new(1, 6));
     f.setup();
     f.bbc().sweep_per_repo(0);
@@ -2610,11 +2654,13 @@ fn a_mode_r_listing_that_fails(code: u16) {
 
 #[test]
 fn r154_a_mode_r_listing_that_answers_404_makes_answers_incomplete() {
+    let _log = log_sink::shared();
     a_mode_r_listing_that_fails(404);
 }
 
 #[test]
 fn r154_a_mode_r_listing_that_answers_500_makes_answers_incomplete() {
+    let _log = log_sink::shared();
     a_mode_r_listing_that_fails(500);
 }
 
@@ -2625,6 +2671,7 @@ fn r154_a_mode_r_listing_that_answers_500_makes_answers_incomplete() {
 /// listing is found on a twin stand; two such passes set the flag.
 #[test]
 fn r154_a_mode_r_listing_the_budget_refuses_makes_answers_incomplete() {
+    let _log = log_sink::shared();
     let all_r = || {
         let mut f = hidden_mode_r(&[alice()]);
         f.bbc().sweep_per_repo(1);
@@ -2652,6 +2699,7 @@ fn r154_a_mode_r_listing_the_budget_refuses_makes_answers_incomplete() {
 /// pass alone does not set the flag, so only the memory can.
 #[test]
 fn r154_a_hint_seen_across_an_unanswered_pass_persists() {
+    let _log = log_sink::shared();
     let mut f = hidden_mode_r(&[alice()]);
     assert!(f.pass(None));
     assert!(!f.undiscovered(), "first sight");
@@ -2671,6 +2719,7 @@ fn r154_a_hint_seen_across_an_unanswered_pass_persists() {
 /// so a restart between the two passes does not reset it.
 #[test]
 fn r154_a_restart_keeps_the_two_pass_window() {
+    let _log = log_sink::shared();
     // (a) the hint, seen before and after a restart.
     let mut f = hidden_mode_r(&[alice()]);
     assert!(f.pass(None));
@@ -2715,6 +2764,7 @@ fn stored_memo(f: &Fx) -> (Vec<String>, std::collections::BTreeMap<String, u32>)
 /// count can.
 #[test]
 fn r142a_a_gone_seed_after_a_restart_keeps_the_stored_window() {
+    let _log = log_sink::shared();
     let mut f = hidden_mode_r(&[alice()]);
     f.stand.listing_status.insert(0, 404);
     assert!(!f.pass(None), "the listing did not answer");
@@ -2757,6 +2807,7 @@ fn r142a_a_gone_seed_after_a_restart_keeps_the_stored_window() {
 /// repository is hers and one where there is none.
 #[test]
 fn r154_an_unanswered_listing_discloses_the_same_whatever_is_hidden() {
+    let _log = log_sink::shared();
     let world = |hidden: bool| {
         let mut f = Fx::new(Stand::new(3, 0));
         f.setup();
