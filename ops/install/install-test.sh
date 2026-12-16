@@ -103,7 +103,7 @@ aline() { printf 'release@lanternfish.io namespaces="lanternfish-release,lantern
 aline primary >"$K/primary_only"
 
 # --- TLS: a throwaway certificate for 127.0.0.1 ----------------------------
-(cd "$TMP/ca" && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+(cd "$TMP/ca" && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -pkeyopt ec_param_enc:named_curve -nodes \
   -keyout key.pem -out cert.pem -days 2 -subj /CN=127.0.0.1 \
   -addext "subjectAltName=IP:127.0.0.1" >/dev/null 2>&1) || { echo "install-test.sh: openssl could not make a certificate" >&2; exit 1; }
 
@@ -996,6 +996,15 @@ suite() {
   check "[$SH] uninstall with a noted directory under one that cannot be searched: refused, naming it and the note" 1 "$rc" "$out" \
     "cannot check $L/locked/real .*noted it in $H/$SHARE/quickstart/.state-dirs"
   truth "[$SH] that refused uninstall removed nothing (noted, unsearchable parent)" "$(kept; echo $?)"
+  # a noted link loop: refused, for what it is (not a directory that cannot be searched)
+  newhome; inst good --try "$REPOS"; qsrun destroy --yes; L="$TMP/xs/$HN"
+  mkdir -p "$L"; ln -s "$L/loopb" "$L/loopa"; ln -s "$L/loopa" "$L/loopb"
+  printf '%s\n' "$L/loopa" >>"$H/$SHARE/quickstart/.state-dirs"
+  inst good --uninstall
+  check "[$SH] uninstall with a noted link loop: refused, saying it is a loop of links" 1 "$rc" "$out" \
+    "cannot check $L/loopa .*links that lead to each other.*remove that line from the note"
+  truth "[$SH] ... and not that something cannot be searched or made readable" "$(! grep -q 'cannot be searched\|make it readable' <<<"$out"; echo $?)"
+  truth "[$SH] that refused uninstall removed nothing (noted link loop)" "$(kept; echo $?)"
   # a noted path that is gone, under a directory that can be searched, is
   # passed over, directly or through a link
   newhome; inst good --try "$REPOS"; qsrun destroy --yes; L="$TMP/xs/$HN"
@@ -1425,7 +1434,7 @@ suite() {
   }
   IPATH="$TMP/nodocker:/usr/bin:/bin:/usr/sbin:/sbin"
   if [ ! -e /usr/bin/docker ] && [ ! -e /bin/docker ] && [ ! -e /usr/sbin/docker ] && [ ! -e /sbin/docker ]; then
-    pre "no docker on PATH" "Docker is not installed or not on your PATH" -- --try "$REPOS"
+    pre "no docker on PATH" "Docker is not installed or not on your PATH.*Colima" -- --try "$REPOS"
   else
     echo "skip [$SH] no docker on PATH: this machine has docker in a system directory"
   fi
@@ -1468,8 +1477,8 @@ suite() {
     echo "skip [$SH] group admin: not macOS, or not a member of admin"
   fi
   IPATH="$TPATH"
-  pre "engine unreachable" "not reachable" FD_UNREACHABLE=1 -- --try "$REPOS"
-  pre "no compose plugin" "compose plugin" FD_NOCOMPOSE=1 -- --try "$REPOS"
+  pre "engine unreachable (names Desktop, Colima and the service)" "not reachable.*Docker Desktop, colima start, or the docker service" FD_UNREACHABLE=1 -- --try "$REPOS"
+  pre "no compose plugin (says where, for Colima too)" "compose plugin.*Colima.*cli-plugins" FD_NOCOMPOSE=1 -- --try "$REPOS"
   pre "Docker Engine 27 on Linux" "older than 28" FD_VERSION=27.5.1 -- --try "$REPOS"
   pre "an engine on s390x" "s390x" FD_ARCH=s390x -- --try "$REPOS"
   pre "no builder of the engine's own (buildx inspect fails)" "own builder" FD_NOBUILDER=1 -- --try "$REPOS"
@@ -1643,6 +1652,14 @@ b"
   inst good --try "$REPOS"
   check "[$SH] up fails: the files stay and the message says how to resume" 3 "$rc" "$out" "lanternfish-quickstart up --repos $REPOS"
   check "[$SH] ... and says the build cache stays" 3 "$rc" "$(grep 'did not start' <<<"$out")" "Docker's build cache keeps what the build fetched.*docker builder prune, which empties the build cache of every project on this Docker engine, not only lanternfish's"
+  # ... in a directory whose name needs quoting: the command printed pastes as it is
+  newhome; mkdir -p "$TMP/my repos's/a/.git"; XENV=(FQ_UP_RC=3)
+  inst good --try "$TMP/my repos's"
+  check "[$SH] up fails, DIR with a space and a quote: the re-run command is quoted for the shell" 3 "$rc" "$(grep 'did not start' <<<"$out")" \
+    "then run: lanternfish-quickstart up --repos '$TMP/my repos'\\\\''s' (or"
+  l="$(grep 'did not start' <<<"$out" | sed -n "s/.*then run: lanternfish-quickstart \(.*\) (or this installer again).*/\1/p")"
+  truth "[$SH] ... and a shell reads it back as the same arguments" "$([ "$(eval "printf '%s|' $l")" = "up|--repos|$TMP/my repos's|" ]; echo $?)"
+  check "[$SH] ... the running line quotes it too" 3 "$rc" "$out" "running  *lanternfish-quickstart up --repos '$TMP/my repos'"
   XENV=()
   g="$(gets good)"
   inst good --try "$REPOS"
