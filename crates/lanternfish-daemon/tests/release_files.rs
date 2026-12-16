@@ -1138,7 +1138,8 @@ fn quickstart_kept_credential_is_refused_and_destroy_removes_it() {
 
 /// A `docker` stub for `up` up to the image check: Docker Desktop 29.2,
 /// the compose plugin, and `image inspect` answering for the tags in
-/// `loaded`, and "No such image" for any other, as docker does (`image
+/// `loaded` (each with the quick start's TLS label, as this version's
+/// image has), and "No such image" for any other, as docker does (`image
 /// ls` lists them). Everything after (compose runs)
 /// fails, so `up` stops at the disk preflight, after the arguments are
 /// kept.
@@ -1162,7 +1163,7 @@ fn docker_with_images(loaded: &[&str]) -> String {
   image)
     case "$2" in
       inspect)
-        case "${{@: -1}}" in {tags}) echo sha256:0123; exit 0 ;; esac
+        case "${{@: -1}}" in {tags}) case "$*" in *quickstart-tls*) echo '"1"' ;; *) echo sha256:0123 ;; esac; exit 0 ;; esac
         echo "Error response from daemon: No such image: ${{@: -1}}" >&2; exit 1 ;;
       ls) printf '{list}lanternfish/daemon:<none>\n'; exit 0 ;;
     esac ;;

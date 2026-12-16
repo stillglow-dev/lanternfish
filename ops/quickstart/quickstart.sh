@@ -558,6 +558,20 @@ load_archive() {
   docker image inspect "$IMAGE" >/dev/null 2>&1 || die "$f loaded, but not as $IMAGE; set LF_IMAGE to the tag it holds"
 }
 
+# The solo quick start needs an image whose `quickstart init` serves TLS
+# with its own certificate: the release image says so with this label,
+# read with docker image inspect (nothing is started). Checked before
+# anything is kept or generated. $1: what the refusal adds (what to do and
+# what was left).
+TLS_LABEL=dev.lanternfish.quickstart-tls
+image_gate() {
+  local v
+  v="$(docker image inspect --format '{{with index . "Config"}}{{with index . "Labels"}}{{with index . "'"$TLS_LABEL"'"}}{{printf "%q" .}}{{end}}{{end}}{{end}}' "$IMAGE" 2>/dev/null)" ||
+    die "could not read the labels of the image $IMAGE (docker image inspect failed); $1"
+  [[ "$(printf '%s' "$v" | tr -d '\r\n')" == '"1"' ]] ||
+    die "the image $IMAGE is from an earlier lanternfish: its quick start does not serve TLS with its own certificate, which this version of the quick start sets up. $1"
+}
+
 # The commit the image was built from (its OCI revision label), or empty.
 image_commit() {
   docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE" 2>/dev/null |
@@ -1236,6 +1250,7 @@ cmd_up() {
   parse_up "$@"
   preflight_docker
   note_image
+  [[ $TEAM == 1 ]] || image_gate "Use this version's image: build it from a checkout (scripts/release.sh --image) or with the site installer's --try, or unset LF_IMAGE to use its default; nothing was written"
   if [[ $TEAM == 1 ]]; then
     compose_override_ok
     team_publish
@@ -1274,6 +1289,7 @@ cmd_rotate_token() {
   load_state
   [[ $TEAM == 0 ]] || die "rotate-token: a team quick start has no shared token; each member has their own (a lost or leaked one: $ME principal rotate NAME)"
   preflight_docker
+  image_gate "Set it up again with this version's image: $ME up with the same arguments; nothing was changed"
   setup_compose
   generate --rotate-token
   check_config
@@ -1338,6 +1354,7 @@ cmd_start() {
   preflight_docker
   setup_compose
   volume_exists conf || die "nothing to start: run $ME up first"
+  [[ $TEAM == 1 ]] || image_gate "Set it up again with this version's image: $ME up with the same arguments; nothing was started"
   [[ $TEAM == 0 ]] || compose_override_ok
   running || preflight_port
   bring_up
