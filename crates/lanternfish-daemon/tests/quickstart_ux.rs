@@ -357,6 +357,67 @@ fn no_archive_is_not_an_error_here() {
     assert_eq!(r.out.trim(), "none");
 }
 
+/// `resolve_image` with a verified archive at hand and `docker image
+/// inspect` answering `inspect_err` (on stderr, exit 1): whether
+/// `docker load` ran.
+fn resolve_run(dir: &Path, inspect_err: &str) -> (Run, bool) {
+    let images = dir.join("images");
+    std::fs::create_dir_all(&images).unwrap();
+    let name = "lanternfish-daemon-0.1.0-arm64.tar.gz";
+    std::fs::write(images.join(name), b"image bytes").unwrap();
+    let h = sha256_hex(&images.join(name));
+    std::fs::write(images.join("IMAGE-SHA256SUMS"), format!("{h}  {name}\n")).unwrap();
+    let loaded = dir.join("loaded");
+    let prelude = format!(
+        "IMAGE=lanternfish/daemon:0.1.0 IMAGE_DEFAULT=1 LF_IMAGE_DIR='{d}' ME=lanternfish-quickstart\n\
+         docker() {{\n  case \"$1\" in\n\
+           info) printf 'aarch64\\n' ;;\n\
+           load) printf '%s\\n' \"$3\" >'{l}' ;;\n\
+           image) [[ $2 == inspect ]] || return 1; [[ ! -f '{l}' ]] || return 0; printf '%s\\n' '{e}' >&2; return 1 ;;\n\
+         esac\n}}\n",
+        d = images.display(),
+        l = loaded.display(),
+        e = inspect_err
+    );
+    let mut funcs = vec!["host_arch", "load_archive", "resolve_image"];
+    if script().contains("\nimage_present() {") {
+        funcs.push("image_present");
+    }
+    let r = bash(&funcs, &prelude, "resolve_image && echo \"image $IMAGE\"");
+    (r, loaded.exists())
+}
+
+#[test]
+fn an_engine_that_cannot_answer_is_not_taken_for_a_missing_image() {
+    // A failed inspect that is not "No such image" (no permission, no
+    // engine, a template error) must not lead to a docker load, which
+    // would move the name off an image that is there.
+    let d = tempfile::tempdir().unwrap();
+    let (r, loaded) = resolve_run(
+        d.path(),
+        "permission denied while trying to connect to the docker API at unix:///var/run/docker.sock",
+    );
+    assert!(!loaded, "docker load ran: {} {}", r.out, r.err);
+    assert!(!r.ok, "{}", r.out);
+    assert!(
+        r.err.contains("could not tell whether") && r.err.contains("permission denied"),
+        "{}",
+        r.err
+    );
+}
+
+#[test]
+fn no_such_image_loads_the_archive() {
+    let d = tempfile::tempdir().unwrap();
+    let (r, loaded) = resolve_run(
+        d.path(),
+        "Error response from daemon: No such image: lanternfish/daemon:0.1.0",
+    );
+    assert!(r.ok, "{} {}", r.out, r.err);
+    assert!(loaded, "docker load was not run: {}", r.out);
+    assert!(r.out.contains("image lanternfish/daemon:0.1.0"), "{}", r.out);
+}
+
 // ------------------------------------------------- 5b. the image commit
 
 #[test]

@@ -473,12 +473,28 @@ preflight_docker() {
 # it <version>-dirty: with the default image missing, that tag is used,
 # with a note. Otherwise the refusal lists the lanternfish images that are
 # loaded and names LF_IMAGE.
+# Whether the engine holds the image $1: true, or false when docker answers
+# "No such image" for it. Any other answer (no engine, no permission)
+# stops: it is never taken for "not loaded", which would load an archive
+# over the name of an image that is there.
+image_present() {
+  local err
+  docker image inspect --format '{{.Id}}' "$1" >/dev/null 2>&1 && return 0
+  if err="$(docker image inspect --format '{{.Id}}' "$1" 2>&1 >/dev/null)"; then
+    die "could not tell whether the image $1 is loaded: docker image inspect failed, then did not"
+  fi
+  if printf '%s\n' "$err" | grep -qxF -e "Error response from daemon: No such image: $1" -e "Error: No such image: $1"; then
+    return 1
+  fi
+  die "could not tell whether the image $1 is loaded: docker image inspect gave: $(printf '%s' "$err" | tr -c '[:alnum:] ._:()/-' ' ' | cut -c1-200)"
+}
+
 resolve_image() {
-  docker image inspect "$IMAGE" >/dev/null 2>&1 && return 0
+  image_present "$IMAGE" && return 0
   if [[ $IMAGE_DEFAULT == 1 ]]; then
     load_archive && return 0
   fi
-  if [[ $IMAGE_DEFAULT == 1 ]] && docker image inspect "$IMAGE-dirty" >/dev/null 2>&1; then
+  if [[ $IMAGE_DEFAULT == 1 ]] && image_present "$IMAGE-dirty"; then
     say "note: $IMAGE is not loaded; using $IMAGE-dirty, built from a checkout with uncommitted or untracked files (scripts/release.sh --allow-dirty). Set LF_IMAGE to use another image." >&2
     IMAGE="$IMAGE-dirty"
     return 0
@@ -487,7 +503,7 @@ resolve_image() {
   have="$(docker image ls --format '{{.Repository}}:{{.Tag}}' lanternfish/daemon 2>/dev/null | grep -E '^[A-Za-z0-9._/-]+:[A-Za-z0-9._-]+$' | head -10 | sed 's/^/  /' || true)"
   [[ -z "$have" ]] || die "the image $IMAGE is not loaded. These lanternfish images are; to use one, set LF_IMAGE (LF_IMAGE=<image> $ME up ...):
 $have"
-  die "the image $IMAGE is not loaded. This script never pulls or builds. Either build it from a checkout (scripts/release.sh --image) or load a carried-in archive (docker load -i lanternfish-daemon-<version>-<arch>.tar.gz), or set LF_IMAGE to the tag you have"
+  die "the image $IMAGE is not loaded. This script never pulls or builds. Either run the site installer with --try (install.sh --try DIR builds it from the signed release), build it from a checkout (scripts/release.sh --image), or load a carried-in archive (docker load -i lanternfish-daemon-<version>-<arch>.tar.gz), or set LF_IMAGE to the tag you have"
 }
 
 # The Docker engine's architecture as the image archives name it.
