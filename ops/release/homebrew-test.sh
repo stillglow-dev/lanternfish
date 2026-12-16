@@ -32,6 +32,13 @@
 # is for this script's own tests. Every brew command runs with a HOME, a
 # cache and a config directory made for the run and removed at the end.
 #
+# It installs into the Homebrew prefix itself, so it refuses (exit 2, before
+# any brew call or write) unless this is a GitHub-hosted runner or
+# LF_BREW_THROWAWAY=1 says the Homebrew is disposable (a container). It
+# refuses a machine that already has the tap or lfrg and touches nothing of
+# those; on failure or interrupt it undoes only what this run made, through
+# brew, and never removes a tap directory by hand.
+#
 # Exit 0 passed, 1 a check failed, 2 wrong usage.
 set -euo pipefail
 export LC_ALL=C
@@ -68,6 +75,15 @@ if [[ "$MODE" == local ]]; then
   [[ "$V" =~ ^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})$ ]] || die2 "--version needs X.Y.Z"
 fi
 
+# --- only where a Homebrew is thrown away ---------------------------------------------------
+# The install goes into the Homebrew prefix itself (its taps, its Cellar), so
+# this runs only on a GitHub-hosted runner, or where the caller says the
+# Homebrew is disposable (a container): LF_BREW_THROWAWAY=1. Nothing has been
+# run or written before this point.
+if [[ ! ( "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted ) && "${LF_BREW_THROWAWAY:-}" != 1 ]]; then
+  die2 "refusing to run: this is not a GitHub-hosted runner (GITHUB_ACTIONS=true, RUNNER_ENVIRONMENT=github-hosted) and LF_BREW_THROWAWAY=1 is not set; the install goes into the Homebrew prefix itself"
+fi
+
 # --- which brew ------------------------------------------------------------------------
 BREW="" EXPECT_PREFIX=""
 if [[ -n "${LF_BREW:-}" ]]; then
@@ -83,20 +99,28 @@ fi
 # --- the run's own HOME, cache and config; the env cleared of HOMEBREW_* ---------------------
 while read -r v; do unset "$v"; done < <(compgen -e | awk '/^HOMEBREW_|^XDG_/')
 W="$(mktemp -d "${TMPDIR:-/tmp}/lf-brew.XXXXXX")" || die2 "cannot make a temporary directory"
-SRV_PID="" TAPDIR="" INSTALLED=0 TAPNAME=""
+SRV_PID="" TAPDIR="" INSTALLED=0 TAP_MADE=0 TAPNAME=""
+# INSTALLED and TAP_MADE are set only after this run has made the thing (a
+# tap or a keg that was there before is refused, never touched), and cleared
+# when it has been removed. Cleanup undoes only those, through brew; a tap
+# directory is never removed by hand.
 cleanup() {
   local rc=$?
-  trap - EXIT
-  if [[ "$rc" != 0 ]]; then
-    # Best effort, for the next run on a machine that is not thrown away.
-    if [[ "$INSTALLED" == 1 ]]; then hb 120 uninstall --force lfrg >/dev/null 2>&1 || true; fi
-    if [[ -n "$TAPDIR" && -d "$TAPDIR" ]]; then hb 120 untap "$TAPNAME" >/dev/null 2>&1 || rm -rf "$TAPDIR" || true; fi
+  trap - EXIT INT TERM HUP
+  if [[ "$INSTALLED" == 1 ]]; then hb 120 uninstall --force lfrg >/dev/null 2>&1 || :; fi
+  if [[ "$TAP_MADE" == 1 && -d "$TAPDIR" ]]; then
+    if ! hb 120 untap "$TAPNAME" >/dev/null 2>&1; then
+      echo "homebrew-test.sh: the tap $TAPNAME is still at $TAPDIR: brew would not untap it, and it is not removed by hand; remove it with brew" >&2
+      [[ "$rc" != 0 ]] || rc=1
+    fi
   fi
-  if [[ -n "$SRV_PID" ]]; then kill -9 "$SRV_PID" 2>/dev/null || true; wait "$SRV_PID" 2>/dev/null || true; fi
-  rm -rf "$W"
+  if [[ -n "$SRV_PID" ]]; then kill -9 "$SRV_PID" 2>/dev/null || :; wait "$SRV_PID" 2>/dev/null || :; fi
+  rm -rf "$W" || :
   exit "$rc"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
 mkdir -p "$W/home" "$W/cache"
 # hb SECONDS ARGS...: the brew, with a time limit (LF_BREW_TIMEOUT replaces
 # every limit, for the tests). A hang kills brew and its children (their
@@ -106,20 +130,37 @@ cat >"$W/tlimit.py" <<'PY'
 import os, signal, subprocess, sys
 secs = float(sys.argv[1])
 p = subprocess.Popen(sys.argv[2:], start_new_session=True)
-try:
-    sys.exit(p.wait(timeout=secs))
-except subprocess.TimeoutExpired:
-    sys.stderr.write("homebrew-test.sh: TIMEOUT: %s ran over %s s; killed\n" % (" ".join(sys.argv[3:4] or ["brew"]), sys.argv[1]))
-    for sig in (signal.SIGTERM, signal.SIGKILL):
+
+def kill_group(grace):
+    # TERM, a short grace for the leader, then KILL to the whole group
+    # whether or not the leader is still there: a child that ignores TERM
+    # or outlives its parent holds the pipe open.
+    for sig in (signal.SIGTERM,):
         try:
             os.killpg(p.pid, sig)
         except ProcessLookupError:
             pass
-        try:
-            p.wait(timeout=5)
-            break
-        except subprocess.TimeoutExpired:
-            pass
+    try:
+        p.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    p.wait()
+
+def on_signal(num, frame):
+    kill_group(5)
+    sys.exit(128 + num)
+
+for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    signal.signal(s, on_signal)
+try:
+    sys.exit(p.wait(timeout=secs))
+except subprocess.TimeoutExpired:
+    sys.stderr.write("homebrew-test.sh: TIMEOUT: %s ran over %s s; killed\n" % (" ".join(sys.argv[3:4] or ["brew"]), sys.argv[1]))
+    kill_group(5)
     sys.exit(124)
 PY
 hb() { local s="${LF_BREW_TIMEOUT:-$1}"; shift; python3 -I "$W/tlimit.py" "$s" "$BREW" "$@"; }
@@ -142,7 +183,8 @@ fi
 
 # --- a machine that holds none of ours -------------------------------------------------------
 [[ ! -e "$TAPDIR" ]] || die "the tap $TAPNAME is already on this machine ($TAPDIR): not a clean runner"
-if hb 300 list --formula | grep -qx lfrg; then die "lfrg is already installed: not a clean runner"; fi
+listing="$(hb 300 list --formula)" || die "brew list failed (or timed out): cannot tell whether lfrg is installed"
+if grep -qx lfrg <<<"$listing"; then die "lfrg is already installed: not a clean runner"; fi
 [[ ! -e "$PREFIX/bin/lfrg" && ! -L "$PREFIX/bin/lfrg" ]] || die "$PREFIX/bin/lfrg exists: not a clean runner"
 
 # --- local: the formula from this release's MANIFEST -----------------------------------------
@@ -193,6 +235,7 @@ PY
   other="$(grep -E '^[[:space:]]*url "' "$W/lfrg.rb" | grep -vcF "url \"$BASE/")" || other=0
   [[ "$n" -ge 3 && "$other" == 0 ]] || die "the formula's url lines do not all point at $BASE/ ($n lines, $other elsewhere)"
   mkdir -p "$TAPDIR/Formula"
+  TAP_MADE=1
   cp "$W/lfrg.rb" "$TAPDIR/Formula/lfrg.rb"
   git -C "$TAPDIR" init -q
   git -C "$TAPDIR" add Formula/lfrg.rb
@@ -202,6 +245,7 @@ fi
 
 # --- install, run, test ------------------------------------------------------------------------
 INSTALLED=1
+if [[ "$MODE" == published ]]; then TAP_MADE=1; fi  # brew install taps it (it was absent: checked above)
 hb 900 install "$FULL"
 [[ "$(hb 300 list --versions lfrg)" == lfrg\ * ]] || die "brew does not list lfrg after the install"
 if [[ "$MODE" == published ]]; then
@@ -224,6 +268,7 @@ say "installed and tested"
 hb 300 uninstall lfrg
 INSTALLED=0
 hb 300 untap "$TAPNAME"
+TAP_MADE=0
 trust=""
 for f in "$HOME/.homebrew/trust.json" "$XDG_CONFIG_HOME/homebrew/trust.json"; do
   if [[ -f "$f" ]] && grep -q 'lfrg\|lf-ci' "$f"; then trust="$f"; fi
@@ -233,7 +278,8 @@ if [[ -n "$trust" ]]; then
   if grep -q 'lfrg\|lf-ci' "$trust"; then die "the trust file $trust still names lfrg after brew untrust"; fi
 fi
 left=""
-if hb 300 list --formula | grep -qx lfrg; then left="$left
+listing="$(hb 300 list --formula)" || die "brew list failed (or timed out): cannot tell whether lfrg is gone"
+if grep -qx lfrg <<<"$listing"; then left="$left
 the installed list still names lfrg"; fi
 [[ ! -e "$TAPDIR" ]] || left="$left
 $TAPDIR"
