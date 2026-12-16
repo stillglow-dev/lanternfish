@@ -216,7 +216,7 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertRegex(self.jobs["homebrew-test"], r"(?m)^    needs: assemble$")
 
 
-HB_SCRIPT = ROOT / "ops" / "release" / "homebrew-test.sh"
+HB_SCRIPT = ROOT / "ops" / "release" / "homebrew-check.sh"
 HB_RUNNERS = ("ubuntu-24.04", "ubuntu-24.04-arm", "macos-15")
 
 
@@ -229,7 +229,7 @@ class HomebrewJobs(unittest.TestCase):
     """R161: the Homebrew formula is installed from this run's artifact on
     x86-64 and arm64 Linux and on Apple silicon macOS (job homebrew-test),
     or the published formula is (job homebrew-published, input
-    published_formula): both through ops/release/homebrew-test.sh."""
+    published_formula): both through ops/release/homebrew-check.sh."""
 
     def setUp(self):
         self.t = RELEASE.read_text()
@@ -268,8 +268,8 @@ class HomebrewJobs(unittest.TestCase):
 
     def test_the_local_job_uses_this_runs_artifact(self):
         self.assertRegex(self.local, r"name: \$\{\{ needs\.assemble\.outputs\.artifact \}\}")
-        self.assertIn("homebrew-test.sh local", self.local)
-        self.assertIn("homebrew-test.sh published", self.pub)
+        self.assertIn("homebrew-check.sh local", self.local)
+        self.assertIn("homebrew-check.sh published", self.pub)
 
     def test_nothing_in_the_jobs_can_hide_a_failure(self):
         # The default shell is bash -eo pipefail, so `| tee` keeps the
@@ -280,10 +280,10 @@ class HomebrewJobs(unittest.TestCase):
             self.assertNotIn("shell:", job, name)
             for bad in ("set +e", "set +o pipefail", "|| true", "|| :", "; true", "&& true"):
                 self.assertNotIn(bad, job, f"{name}: {bad}")
-            runs = [l for l in job.splitlines() if "homebrew-test.sh" in l]
+            runs = [l for l in job.splitlines() if "homebrew-check.sh" in l]
             self.assertTrue(runs, name)
             for l in runs:
-                self.assertRegex(l.strip(), r"^ops/release/homebrew-test\.sh (local|published) .*2>&1 \| tee \"\$RUNNER_TEMP/[a-z./-]+\"$", l)
+                self.assertRegex(l.strip(), r"^ops/release/homebrew-check\.sh (local|published) .*2>&1 \| tee \"\$RUNNER_TEMP/[a-z./-]+\"$", l)
 
     def test_nothing_is_published_and_nothing_is_signed(self):
         for job in (self.local, self.pub):
@@ -292,7 +292,7 @@ class HomebrewJobs(unittest.TestCase):
 
 
 class HomebrewScript(unittest.TestCase):
-    """ops/release/homebrew-test.sh against a fake brew (LF_BREW) that
+    """ops/release/homebrew-check.sh against a fake brew (LF_BREW) that
     keeps its prefix in a temporary directory and can fail or leave things
     behind on request. It never calls a `brew` found on PATH."""
 
@@ -336,6 +336,7 @@ echo "lfrg %s"
   test) hang test; fail test ;;
   list) if [[ "${2:-}" == --formula ]]; then
           hang list; fail list
+          if [[ "${FAKE_RACE:-}" == 1 ]]; then mkdir -p "$P/Homebrew/Library/Taps/lf-ci/homebrew-local/Formula"; echo theirs > "$P/Homebrew/Library/Taps/lf-ci/homebrew-local/Formula/lfrg.rb"; fi
           n=$(( $(cat "$FAKE/listn" 2>/dev/null || echo 0) + 1 )); echo $n > "$FAKE/listn"
           [[ "${FAKE_FAIL:-}" == list2 && $n == 2 ]] && { echo "fake brew: second list fails" >&2; exit 1; }
         fi
@@ -608,6 +609,17 @@ open(a["--out"], "w").write("".join(
                     with self.assertRaises(ProcessLookupError):
                         os.kill(int(pid), 0)
 
+    def test_a_tap_that_appears_meanwhile_is_not_shared(self):
+        # A second run (or anyone) makes the tap after the check: the tap
+        # folder is made with a plain mkdir, which refuses, and the other
+        # run's tap is not untapped, removed or written to.
+        r = self.local(env={"FAKE_RACE": "1"})
+        self.assertNotEqual(r.returncode, 0, self.out(r))
+        d = self.tap_dir("lf-ci/local")
+        self.assertEqual((d / "Formula" / "lfrg.rb").read_text(), "theirs\n")
+        for c in self.made_calls():
+            self.assertNotRegex(c, r"^brew (untap|uninstall|install)", c)
+
     def test_a_failing_brew_list_is_an_error_not_absence(self):
         r = self.local(env={"FAKE_FAIL": "list"})
         self.assertNotEqual(r.returncode, 0)
@@ -677,6 +689,36 @@ open(a["--out"], "w").write("".join(
             for pipe in (False, True):
                 with self.subTest(env=env, pipe=pipe):
                     self.assertNotEqual(self.published(env=env, pipe=pipe).returncode, 0)
+
+class GateDiscovery(unittest.TestCase):
+    """scripts/gate.sh runs every file its script-test patterns match
+    (test_*.py, test-*.sh, *-test.sh). A script that installs into a
+    Homebrew prefix and refuses to run without LF_BREW_THROWAWAY or a hosted
+    runner must not be named like one."""
+
+    def patterns(self):
+        m = re.search(r"for p in ((?:'[^']+' ?)+); do", (ROOT / "scripts" / "gate.sh").read_text())
+        self.assertTrue(m, "gate.sh: no script-test patterns found")
+        pats = re.findall(r"'([^']+)'", m.group(1))
+        self.assertIn("*-test.sh", pats)
+        return pats
+
+    def test_scripts_that_need_the_opt_in_are_not_discovered_as_tests(self):
+        import fnmatch
+        pats = self.patterns()
+        needing = []
+        for d in ("eval", "ops", "scripts"):
+            for p in (ROOT / d).rglob("*"):
+                if p.is_file() and p.suffix in (".sh", ".py") and p.name != "test_release_workflow.py":
+                    try:
+                        if "LF_BREW_THROWAWAY" in p.read_text():
+                            needing.append(p)
+                    except UnicodeDecodeError:
+                        pass
+        self.assertTrue(needing, "no script needs the opt-in?")
+        for p in needing:
+            for pat in pats:
+                self.assertFalse(fnmatch.fnmatch(p.name, pat), f"{p} matches the gate's pattern {pat}")
 
 
 class MacosBuiltBy(unittest.TestCase):

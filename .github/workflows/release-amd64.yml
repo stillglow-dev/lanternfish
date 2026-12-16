@@ -46,7 +46,7 @@
 #             (no Docker on the macOS runners).
 #
 #   homebrew-test  the Homebrew formula, installed with a real Homebrew
-#             (ops/release/homebrew-test.sh local): the formula is made
+#             (ops/release/homebrew-check.sh local): the formula is made
 #             from this run's MANIFEST by the tap's generator
 #             (scripts/gen-lfrg-formula.py of stillglow-dev/homebrew-tap,
 #             pinned by commit in TAP_COMMIT below, the way the release
@@ -489,7 +489,7 @@ jobs:
       - name: install the formula made from this release, test, uninstall
         run: |
           mkdir -p "$RUNNER_TEMP/logs"
-          ops/release/homebrew-test.sh local --release "$RUNNER_TEMP/rel/release" --tap "$GITHUB_WORKSPACE/tap" --tap-commit "$TAP_COMMIT" --version "$VERSION" 2>&1 | tee "$RUNNER_TEMP/logs/homebrew-test.log"
+          ops/release/homebrew-check.sh local --release "$RUNNER_TEMP/rel/release" --tap "$GITHUB_WORKSPACE/tap" --tap-commit "$TAP_COMMIT" --version "$VERSION" 2>&1 | tee "$RUNNER_TEMP/logs/homebrew-test.log"
 
   homebrew-published:
     if: ${{ inputs.published_formula }}
@@ -513,4 +513,4 @@ jobs:
       - name: install the published formula, test, uninstall
         run: |
           mkdir -p "$RUNNER_TEMP/logs"
-          ops/release/homebrew-test.sh published 2>&1 | tee "$RUNNER_TEMP/logs/homebrew-published.log"
+          ops/release/homebrew-check.sh published 2>&1 | tee "$RUNNER_TEMP/logs/homebrew-published.log"

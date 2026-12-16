@@ -450,7 +450,7 @@ sign() { out="$(bash "$RS" "$@" 2>&1 </dev/null)"; rc=$?; }
 tsign() { out="$(bash "$TMP/tree/scripts/release-sign.sh" "$@" 2>&1 </dev/null)"; rc=$?; }
 nosig() { truth "sign refused ($1): no MANIFEST.sig" "$([ ! -e "$TMP/m/MANIFEST.sig" ] && [ ! -L "$TMP/m/MANIFEST.sig" ]; echo $?)"; }
 
-fresh; asm "$TMP/in/amd" "$TMP/in/mac"
+fresh; noimg; asm "$TMP/in/amd" "$TMP/in/arm" "$TMP/in/mac"
 sign "$TMP/m"
 check "sign refuses: no --key" 2 "$rc" "$out" "key"
 nosig "no --key"
@@ -501,6 +501,14 @@ fresh; noimg; bash "$RM" assemble --partial --out "$TMP/m" "$TMP/in/amd" "$TMP/i
 tsign --key "$K/k1" "$TMP/m"
 check "sign refuses: a partial release (the MANIFEST says so)" 1 "$rc" "$out" "PARTIAL release (no macOS client), not a release"
 nosig "partial"
+fresh; noimg; asm "$TMP/in/amd" "$TMP/in/arm"
+tsign --key "$K/k1" "$TMP/m"
+check "sign refuses: a Linux-only MANIFEST without a marker (not complete)" 1 "$rc" "$out" "not complete: no BUILDINFO-aarch64-apple-darwin.json"
+nosig "linux-only"
+fresh; asm "$TMP/in/amd" "$TMP/in/arm" "$TMP/in/mac"
+tsign --key "$K/k1" "$TMP/m"
+check "sign refuses: a complete release with image archives" 1 "$rc" "$out" "carries no image archive"
+nosig "images"
 # The signature is verified against allowed_signers after signing: a
 # stand-in ssh-keygen that signs with the unlisted key is caught, and no
 # MANIFEST.sig is left.
@@ -518,7 +526,7 @@ exec "$real" "$@"
 WRAP
 } >"$TMP/wrap/ssh-keygen"
 chmod +x "$TMP/wrap/ssh-keygen"
-fresh; asm "$TMP/in/amd" "$TMP/in/mac"
+fresh; noimg; asm "$TMP/in/amd" "$TMP/in/arm" "$TMP/in/mac"
 out="$(PATH="$TMP/wrap:$PATH" bash "$TMP/tree/scripts/release-sign.sh" --key "$K/k1" "$TMP/m" 2>&1 </dev/null)"; rc=$?
 check "sign refuses: a signature that does not verify against allowed_signers" 1 "$rc" "$out" "verify"
 nosig "post-sign verify"

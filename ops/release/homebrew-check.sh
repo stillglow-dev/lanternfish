@@ -4,8 +4,8 @@
 # release workflow's homebrew jobs (.github/workflows/release-amd64.yml)
 # on GitHub's runners; nothing is published.
 #
-#   homebrew-test.sh local --release DIR --tap DIR --tap-commit SHA --version X.Y.Z
-#   homebrew-test.sh published
+#   homebrew-check.sh local --release DIR --tap DIR --tap-commit SHA --version X.Y.Z
+#   homebrew-check.sh published
 #
 # local      DIR is a release (MANIFEST and the client archives, signed or
 #            not); TAP is a checkout of the Homebrew tap's repository at
@@ -44,12 +44,12 @@ set -euo pipefail
 export LC_ALL=C
 umask 077
 
-die2() { echo "homebrew-test.sh: $*" >&2; exit 2; }
-die() { echo "homebrew-test.sh: FAIL: $*" >&2; exit 1; }
-say() { echo "homebrew-test.sh: $*"; }
+die2() { echo "homebrew-check.sh: $*" >&2; exit 2; }
+die() { echo "homebrew-check.sh: FAIL: $*" >&2; exit 1; }
+say() { echo "homebrew-check.sh: $*"; }
 
 MODE="${1:-}"
-[[ "$MODE" == local || "$MODE" == published ]] || die2 "usage: homebrew-test.sh local --release DIR --tap DIR --tap-commit SHA --version X.Y.Z | published"
+[[ "$MODE" == local || "$MODE" == published ]] || die2 "usage: homebrew-check.sh local --release DIR --tap DIR --tap-commit SHA --version X.Y.Z | published"
 shift
 REL="" TAP="" TAPC="" V=""
 while [[ $# -gt 0 ]]; do
@@ -110,7 +110,7 @@ cleanup() {
   if [[ "$INSTALLED" == 1 ]]; then hb 120 uninstall --force lfrg >/dev/null 2>&1 || :; fi
   if [[ "$TAP_MADE" == 1 && -d "$TAPDIR" ]]; then
     if ! hb 120 untap "$TAPNAME" >/dev/null 2>&1; then
-      echo "homebrew-test.sh: the tap $TAPNAME is still at $TAPDIR: brew would not untap it, and it is not removed by hand; remove it with brew" >&2
+      echo "homebrew-check.sh: the tap $TAPNAME is still at $TAPDIR: brew would not untap it, and it is not removed by hand; remove it with brew" >&2
       [[ "$rc" != 0 ]] || rc=1
     fi
   fi
@@ -159,7 +159,7 @@ for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
 try:
     sys.exit(p.wait(timeout=secs))
 except subprocess.TimeoutExpired:
-    sys.stderr.write("homebrew-test.sh: TIMEOUT: %s ran over %s s; killed\n" % (" ".join(sys.argv[3:4] or ["brew"]), sys.argv[1]))
+    sys.stderr.write("homebrew-check.sh: TIMEOUT: %s ran over %s s; killed\n" % (" ".join(sys.argv[3:4] or ["brew"]), sys.argv[1]))
     kill_group(5)
     sys.exit(124)
 PY
@@ -234,8 +234,12 @@ PY
   n="$(grep -cE '^[[:space:]]*url "' "$W/lfrg.rb")" || die "the formula has no url line"
   other="$(grep -E '^[[:space:]]*url "' "$W/lfrg.rb" | grep -vcF "url \"$BASE/")" || other=0
   [[ "$n" -ge 3 && "$other" == 0 ]] || die "the formula's url lines do not all point at $BASE/ ($n lines, $other elsewhere)"
-  mkdir -p "$TAPDIR/Formula"
+  # Plain mkdir: it refuses when the folder is there, so a second run at the
+  # same time (or anyone's tap) is never shared, written to or untapped.
+  mkdir -p "$(dirname "$TAPDIR")"
+  mkdir "$TAPDIR" || die "cannot make the tap folder $TAPDIR (made meanwhile by someone else?): left alone"
   TAP_MADE=1
+  mkdir "$TAPDIR/Formula"
   cp "$W/lfrg.rb" "$TAPDIR/Formula/lfrg.rb"
   git -C "$TAPDIR" init -q
   git -C "$TAPDIR" add Formula/lfrg.rb
@@ -289,7 +293,7 @@ found="$(find "$PREFIX" -xdev -not -path '*/var/homebrew/locks/*' \( -iname '*lf
 [[ -z "$found" ]] || left="$left
 $found"
 if [[ -n "$left" ]]; then
-  echo "homebrew-test.sh: FAIL: left behind after uninstall and untap:$left" >&2
+  echo "homebrew-check.sh: FAIL: left behind after uninstall and untap:$left" >&2
   exit 1
 fi
 say "PASS ($MODE, lfrg $V): installed, run, tested, uninstalled, untapped; nothing of ours is left under $PREFIX"
