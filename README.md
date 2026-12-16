@@ -38,11 +38,16 @@ ops/quickstart/quickstart.sh up --repos ~/code    # a directory of git repositor
 ```
 
 or, for public repositories, `ops/quickstart/quickstart.sh up --url
-https://github.com/org/repo.git`. It prints the address to open
-(`http://127.0.0.1:8765/`) and a sign-in token, and indexes the committed
-history of every repository it finds, and a line to paste into Claude Code
-(`claude mcp add …`) with a curl check. It also writes `lfrg`'s config, so
-`lfrg hello` works at once. `quickstart.sh up` itself never pulls or builds an image, and downloads
+https://github.com/org/repo.git`. It indexes the committed history of every
+repository it finds and prints the address to open
+(`https://127.0.0.1:8765/`, served with the quick start's own self-signed
+certificate, whose fingerprint it prints for the browser's warning page), a
+sign-in token (a new one at every start), and a line to paste into Claude
+Code (`claude mcp add lanternfish -- <path>/lfrg mcp`): agents connect
+through `lfrg`, so install it first (above). It also writes `lfrg`'s config,
+pinned to that certificate, so `lfrg whoami` and `lfrg hello` work at once.
+Use the quick start script of the same version as the image.
+`quickstart.sh up` itself never pulls or builds an image, and downloads
 only the repositories you name with `--url`. The installer's `--try` builds
 the image on your own Docker engine from the signed server archive (a release
 publishes no image; operator guide §1.1). An air-gapped machine puts a
@@ -62,11 +67,13 @@ refuses a tree with uncommitted changes unless you pass `--allow-dirty`.
 The `lfrg` client and server tarballs are on the project's Releases page
 (https://github.com/stillglow-dev/lanternfish/releases).
 
-This is a single-user evaluation mode. It listens on 127.0.0.1 only, uses
-one generated token without TLS, and lets that token read every repository
-it was given. Other commands: `token`, `rotate-token`, `status`, `logs`,
-`stop`, `start`, `down` and `destroy`. For a team (OIDC sign-in,
-permissions synced from your code host, TLS), see the operator guide:
+This is a single-user evaluation mode. It listens on 127.0.0.1 only (and on
+[::1] where the machine and its Docker engine allow it), serves TLS with its own
+certificate, uses one generated token, new at every start, and lets that
+token read every repository it was given. Other commands: `token`,
+`rotate-token`, `status`, `logs`, `stop`, `start`, `down` and `destroy`.
+For a team (OIDC sign-in, permissions synced from your code host), see the
+operator guide:
 [§1.0 Quick start](docs/operator-guide.md#10-quick-start-evaluation) and
 [§1.5 From the quick start to a deployment](docs/operator-guide.md#15-from-the-quick-start-to-a-deployment).
 

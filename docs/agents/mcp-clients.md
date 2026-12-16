@@ -34,6 +34,19 @@ To share the server entry with a team through a committed `.mcp.json`, reference
 }
 ```
 
+## The quick start
+
+The quick start (operator guide §1.0) serves TLS with its own self-signed certificate and makes a new sign-in token at every start. Agents connect to it through `lfrg mcp`, a stdio MCP server: `quickstart.sh` writes `lfrg`'s config with the certificate's pin and a token file bound to that server, and prints the line to add it:
+
+```bash
+claude mcp add lanternfish -- /absolute/path/to/lfrg mcp
+claude mcp list
+```
+
+`lfrg` connects only when the server's certificate is the pinned one, and sends nothing otherwise. After a new token, `lfrg mcp` reads the token file again at the first `401`; after a renewed certificate, restart the agent, which keeps the pin it started with. A client that starts stdio servers from a configuration file takes the same command: `{"command": "/absolute/path/to/lfrg", "args": ["mcp"]}`.
+
+Never set `NODE_TLS_REJECT_UNAUTHORIZED=0`, and never point `NODE_EXTRA_CA_CERTS` or `SSL_CERT_FILE` at the quick start's certificate: that would trust it for every connection the agent makes. `lfrg mcp` holds the pin for this server only.
+
 ## Other clients
 
 Any client that supports Streamable HTTP servers with custom headers can connect: give it the `/mcp` URL and the bearer header. Configuration file names and keys differ between clients and change over time, so take them from your client's documentation. Then confirm that the client lists the tools (`search_code`, `glob`, `list_tree`, `read_file`, `list_refs`, `list_repos`, `compare_revisions`, `where_else`, `explain_query`).
