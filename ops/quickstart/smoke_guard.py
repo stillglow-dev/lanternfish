@@ -12,8 +12,15 @@ so it cannot ask "did anything change?". It asks two narrower questions:
    stream names the container of every mount: that is how an anonymous
    volume, which has no label and a random name, is tied to the smoke).
 2. Is anything that was there before gone, or a tag that was there before
-   moved to another image? The smoke could do either (a removal, a pull),
-   and the owner of the object is not known, so this fails whoever did it.
+   moved to another image? The smoke could do either (a removal, a pull).
+   One exception, since other projects' CI comes and goes on a shared
+   engine: a container, volume or network that carried another project's
+   owner label (com.docker.compose.project or any *.project label, whose
+   value is neither the smoke's project nor lanternfish*), and whose
+   destroy event is in the stream, is a NOTE. The smoke removes only by its
+   own project, run label, network name and built tag, so it cannot remove
+   those. Unlabelled objects, anonymous volumes, anything of a lanternfish
+   project and every image tag or id stay failures.
 
 Besides those, a pull is a failure when it is of a lanternfish/* image or
 of an image a container of ours ran, and a container of ours that ran an
@@ -114,6 +121,16 @@ def read_events(d):
     return events
 
 
+def owner_of(labels):
+    """The project an object's labels say owns it, or None."""
+    if labels.get(PROJECT_LABEL):
+        return labels[PROJECT_LABEL]
+    for k in sorted(labels):
+        if k.endswith(".project") and labels[k]:
+            return labels[k]
+    return None
+
+
 def norm_ref(ref):
     """docker.io/library/alpine -> alpine:latest; a digest or id unchanged."""
     if ref.startswith("sha256:"):
@@ -160,6 +177,12 @@ class Guard:
                 vols.add(e["id"])
         return cids, images, vols
 
+    def foreign_owner(self, labels):
+        o = owner_of(labels)
+        if o is None or o == self.p or o.startswith("lanternfish"):
+            return None
+        return o
+
     def our_volumes(self, d):
         _, _, vols = self.ours_from_events(read_events(d))
         return sorted(v for v in vols if not self.named_ours(v))
@@ -176,6 +199,14 @@ class Guard:
         except Missing:
             return ["no Docker event stream: the guard cannot tie volumes or pulls to the smoke"], []
         cids, cimages, mounted = self.ours_from_events(events)
+        destroyed = {(e["type"], e["id"]) for e in events if e["action"] == "destroy"}
+
+        def gone(kind, key, what, labels):
+            o = self.foreign_owner(labels)
+            if o is not None and (kind, key) in destroyed:
+                notes.append("%s (project %s, not ours) that was here before was removed" % (what, o))
+            else:
+                fails.append("%s that was here before is gone" % what)
         notes.append("%d events; %d containers of the smoke's; %d volumes they mounted"
                      % (len(events), len(cids), len(mounted)))
         if len(cids) < self.min_ours:
@@ -200,19 +231,19 @@ class Guard:
             if self.container_ours(c["name"], c["image"], c["labels"]):
                 continue
             if cid not in after["containers"]:
-                fails.append("container %s (%s) that was here before is gone" % (c["name"], cid[:12]))
+                gone("container", cid, "container %s (%s)" % (c["name"], cid[:12]), c["labels"])
             elif after["containers"][cid]["state"] != c["state"]:
                 notes.append("container %s (not ours) %s -> %s" % (c["name"], c["state"], after["containers"][cid]["state"]))
         for v, lab in sorted(before["volumes"].items()):
             if lab.get(PROJECT_LABEL) == self.p or self.named_ours(v):
                 continue
             if v not in after["volumes"]:
-                fails.append("volume %s that was here before is gone" % v)
+                gone("volume", v, "volume %s" % v, lab)
         for nid, n in sorted(before["networks"].items()):
             if n["labels"].get(PROJECT_LABEL) == self.p or self.named_ours(n["name"]):
                 continue
             if nid not in after["networks"]:
-                fails.append("network %s that was here before is gone" % n["name"])
+                gone("network", nid, "network %s" % n["name"], n["labels"])
         for tag, iid in sorted(before["images"].items()):
             if self.built and tag == self.image:
                 continue

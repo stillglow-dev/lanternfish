@@ -80,14 +80,19 @@
 # container of ours ran an image not present before, and when the event
 # stream is missing, stopped, or (in a run that finished) shows no
 # container of the smoke's. Other differences are NOTE lines.
-# Blind spots: a pull of an image that no container of ours runs is only a
-# NOTE; the anonymous volume of a container of ours that was created but
-# never started has no mount event, so it is not tied to the smoke (every
+# Blind spots: a container, volume or network labelled as another
+# project's (com.docker.compose.project or a *.project label, not
+# lanternfish*) that is removed with a destroy event is only a NOTE, since
+# other projects' CI comes and goes on the same engine and the smoke
+# removes only by its own project, run label, network name and built tag;
+# a pull of an image that no container of ours runs is only a NOTE; the
+# anonymous volume of a container of ours that was created but never
+# started has no mount event, so it is not tied to the smoke (every
 # container here starts); base images the build pulls are not checked (the
 # build may use the network); events in the last second before the stream
 # stops can be missed (none matter: mounts and pulls come before the
-# removals). A foreign object that its owner removes during the run fails
-# the guard: rerun.
+# removals). An unlabelled object that its owner removes during the run
+# fails the guard: rerun.
 #
 # It prints RECORD lines for the status doc: time to the first `listening`,
 # what the sidecar sees as owner of the mounted files, the compose version,

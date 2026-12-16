@@ -8,7 +8,8 @@
 # and passes. Each other case changes one thing and must fail: a container,
 # an anonymous volume, a network or the built image of the smoke's left
 # behind; an image pulled for the smoke; an object that was there before
-# removed or a tag that was there before moved; no event stream.
+# removed (unless another project's, with its destroy event) or a tag that
+# was there before moved; no event stream.
 set -euo pipefail
 export LC_ALL=C
 HERE="$(cd "$(dirname "$0")" && pwd -P)"
@@ -25,7 +26,7 @@ bad() { CHECKS=$((CHECKS + 1)); FAILED=$((FAILED + 1)); echo "FAIL $*"; }
 hex() { printf '%064d' 0 | tr 0 "$1"; }
 C_DB="$(hex a)" C_QS="$(hex b)" C_CI="$(hex c)" C_OURS="$(hex d)" C_RUN="$(hex e)" C_FOREIGN_RUN="$(hex f)"
 ANON_OLD="$(hex 1)" ANON_OURS="$(hex 2)" ANON_FOREIGN="$(hex 3)"
-N_BRIDGE="$(hex 4)" N_COMPASS="$(hex 5)" N_CI="$(hex 6)" N_OURS="$(hex 7)"
+N_BRIDGE="$(hex 4)" N_COMPASS="$(hex 5)" N_CI="$(hex 6)" N_OURS="$(hex 7)" N_DEV="$(hex 8)"
 
 # A fresh case directory holding the clean run; the case then edits it.
 clean_case() { # DIR
@@ -47,6 +48,7 @@ EOF
   cat >"$d/before/networks" <<EOF
 $N_BRIDGE${TAB}bridge${TAB}
 $N_COMPASS${TAB}supabase_network_compass${TAB}com.supabase.cli.project=compass
+$N_DEV${TAB}devnet${TAB}
 EOF
   # After: the same, the foreign database restarted, and another project's
   # CI came up (smoke3's signupday_ci), with an anonymous volume of its own.
@@ -154,16 +156,46 @@ d="$(new_case pulled-lanternfish)"
 printf '{"Type":"image","Action":"pull","Actor":{"ID":"lanternfish/daemon:0.1.0","Attributes":{"name":"lanternfish/daemon"}}}\n' >>"$d/events"
 guard "$d"; expect_fail pulled-lanternfish "$d" "pull.*lanternfish/daemon:0.1.0"
 
-# Objects that were there before, removed or changed.
+# Objects that were there before, removed (with the destroy event a real
+# removal records) or changed. Each fails on its own merits: a lanternfish
+# project's container, an anonymous volume, an unlabelled network.
+destroyed() { printf '{"Type":"%s","Action":"destroy","Actor":{"ID":"%s","Attributes":{}}}\n' "$2" "$3" >>"$1/events"; }
 d="$(new_case removed-container)"
 grep -v lanternfish-quickstart-git-1 "$d/after/containers" >"$d/x" && mv "$d/x" "$d/after/containers"
+destroyed "$d" container "$C_QS"
 guard "$d"; expect_fail removed-container "$d" "container.*lanternfish-quickstart-git-1.*gone"
 d="$(new_case removed-volume)"
 grep -v "^$ANON_OLD" "$d/after/volumes" >"$d/x" && mv "$d/x" "$d/after/volumes"
+destroyed "$d" volume "$ANON_OLD"
 guard "$d"; expect_fail removed-volume "$d" "volume.*$ANON_OLD.*gone"
 d="$(new_case removed-network)"
+grep -v devnet "$d/after/networks" >"$d/x" && mv "$d/x" "$d/after/networks"
+destroyed "$d" network "$N_DEV"
+guard "$d"; expect_fail removed-network "$d" "network devnet.*gone"
+# Another project's labelled network gone with no destroy event: not known to be its owner's doing.
+d="$(new_case removed-foreign-no-event)"
 grep -v supabase_network_compass "$d/after/networks" >"$d/x" && mv "$d/x" "$d/after/networks"
-guard "$d"; expect_fail removed-network "$d" "network.*supabase_network_compass.*gone"
+guard "$d"; expect_fail removed-foreign-no-event "$d" "network supabase_network_compass.*gone"
+# Another project's CI tearing its stack down during the run (as in a real
+# run: containers with a compose label, volumes and a network with only the
+# supabase label, each with its destroy event): NOTE, not a failure.
+d="$(new_case foreign-teardown)"
+for n in auth db; do
+  id="$(hex "$([[ $n == db ]] && echo 9 || echo 8)")"
+  printf '%s\tsupabase_%s_signupday_ci\tpublic.ecr.aws/supabase/x:1\trunning\tcom.docker.compose.project=signupday_ci,com.supabase.cli.project=signupday_ci\n' "$id" "$n" >>"$d/before/containers"
+  destroyed "$d" container "$id"
+done
+for v in supabase_db_signupday_ci supabase_storage_signupday_ci; do
+  printf '%s\tcom.supabase.cli.project=signupday_ci\n' "$v" >>"$d/before/volumes"
+  grep -v "^$v" "$d/after/volumes" >"$d/x" && mv "$d/x" "$d/after/volumes"
+  destroyed "$d" volume "$v"
+done
+grep -v supabase_network_signupday_ci "$d/after/networks" >"$d/x" && mv "$d/x" "$d/after/networks"
+printf '%s\tsupabase_network_signupday_ci\tcom.supabase.cli.project=signupday_ci\n' "$N_CI" >>"$d/before/networks"
+destroyed "$d" network "$N_CI"
+grep -v supabase_db_signupday_ci "$d/after/containers" >"$d/x" && mv "$d/x" "$d/after/containers"
+guard "$d"; expect_pass foreign-teardown "$d"
+if [[ "$(grep -c '^NOTE.*project signupday_ci, not ours.*removed' "$d/out")" == 5 ]]; then ok "foreign-teardown: 5 removals noted"; else bad "foreign-teardown: removals not noted"; sed 's/^/     | /' "$d/out"; fi
 d="$(new_case untagged-image)"
 grep -v '0.1.0-amd64' "$d/after/images" >"$d/x" && mv "$d/x" "$d/after/images"
 guard "$d"; expect_fail untagged-image "$d" "tag lanternfish/daemon:0.1.0-amd64.*gone"
