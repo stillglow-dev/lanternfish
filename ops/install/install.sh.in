@@ -325,6 +325,8 @@ lf_install_main() {
       lf_die "could not link docker for the build and the quick start"
     lf_up_path=$lf_tmp/docker-bin:/usr/bin:/bin:/usr/sbin:/sbin:$lf_ddir
     lf_dk_path=$lf_up_path
+    # buildx's state for the build: in the temporary directory, not ~/.docker.
+    lf_dk_bxcfg=$lf_tmp/buildx
     [ "$lf_need_build" = 0 ] || lf_build_image
   fi
 
@@ -334,8 +336,8 @@ lf_install_main() {
     mkdir -p "$lf_root" || lf_die "could not create $lf_root"
     lf_remove_stale "$lf_root"
     lf_extract "$lf_tmp/$lf_archive" "$lf_top" "$lf_root" client
+    lf_intend client "$lf_dest"
     mv "$lf_stage/$lf_top" "$lf_dest" || lf_die "could not move the release into $lf_dest"
-    lf_placed_add "the client in $lf_dest"
     lf_say "installed     $lf_dest"
   else
     lf_say "the client $LF_VERSION is already installed in $lf_dest"
@@ -353,8 +355,8 @@ lf_install_main() {
       mkdir -p "$lf_qroot" || lf_die "could not create $lf_qroot"
       lf_remove_stale "$lf_qroot"
       lf_extract "$lf_tmp/$lf_qarchive" "$lf_qtop" "$lf_qroot" quickstart
+      lf_intend quickstart "$lf_qdest"
       mv "$lf_stage/$lf_qtop" "$lf_qdest" || lf_die "could not move the quick start into $lf_qdest"
-      lf_placed_add "the quick start in $lf_qdest"
       lf_say "installed     $lf_qdest"
     else
       lf_say "the quick start $LF_VERSION is already installed in $lf_qdest"
@@ -394,7 +396,14 @@ lanternfish-quickstart"
 
 lf_say() { printf 'lanternfish-install: %s\n' "$*"; }
 lf_die() {
-  printf 'lanternfish-install: error: %s\n' "$*" >&2
+  lf_m="$*"
+  # A failure once the image build has started: what it built is removed
+  # first, then the message says what happened to it and what stays.
+  if [ "${lf_in_build:-0}" = 1 ]; then
+    lf_after_build
+    [ -z "$lf_after" ] || lf_m="${lf_m%.}. $lf_after"
+  fi
+  printf 'lanternfish-install: error: %s\n' "$lf_m" >&2
   exit 1
 }
 
@@ -568,9 +577,15 @@ lf_clean() { printf '%s' "$1" | tr -c 'A-Za-z0-9 ._:()+/-' '?' | cut -c1-80; }
 # DOCKER_DEFAULT_PLATFORM or COMPOSE_*, which would change the image or
 # where it is built. lf_dk_set adds one NAME=VALUE (the classic builder's
 # DOCKER_BUILDKIT=0); lf_dk_pid names a file that gets docker's process id.
+# BUILDX_CONFIG is the installer's own temporary directory (lf_dk_bxcfg):
+# buildx keeps its state there (builder instances, activity, build
+# records), not in your ~/.docker. (BuildKit's registry token seed,
+# ~/.docker/.token_seed, made when a build first pulls, stays where docker
+# puts it: in docker's configuration directory, which is not replaced.)
 lf_dk() (
   set -- /bin/sh -c 'if [ -n "$1" ]; then echo "$$" >"$1" || exit 1; fi; shift; exec "$@"' lf-docker "${lf_dk_pid:-}" "$lf_docker" "$@"
   [ -z "${lf_dk_set:-}" ] || set -- "$lf_dk_set" "$@"
+  [ -z "${lf_dk_bxcfg:-}" ] || set -- "BUILDX_CONFIG=$lf_dk_bxcfg" "$@"
   for lf_n in HOME DOCKER_CONFIG DOCKER_HOST DOCKER_CONTEXT DOCKER_CERT_PATH DOCKER_TLS DOCKER_TLS_VERIFY DOCKER_API_VERSION \
     SSH_AUTH_SOCK XDG_RUNTIME_DIR TMPDIR http_proxy https_proxy no_proxy all_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY; do
     eval "[ -z \"\${$lf_n+x}\" ] || set -- \"$lf_n=\${$lf_n}\" \"\$@\""
@@ -631,12 +646,97 @@ lf_show_facts() {
     "$(lf_show "$lf_f_user")" "$(lf_show "$lf_f_ver")" "$(lf_show "$lf_f_rev")"
 }
 
-# Removes the image $1 if this run built it (lf_built_id: an id the engine
-# did not hold before the build) and nothing names it.
-lf_rm_ours() {
-  [ -n "${lf_built_id:-}" ] && [ "$1" = "$lf_built_id" ] || return 0
-  [ "$(lf_dk image inspect --format '{{len .RepoTags}}' "$1" 2>/dev/null </dev/null)" = 0 ] || return 0
-  lf_dk image rm "$1" >/dev/null 2>&1 </dev/null || true
+# Removes the image this run built (lf_built_id: an id the engine did not
+# hold before the build) if nothing names it, once (lf_built_id is
+# cleared), and says in lf_gone what happened to it.
+lf_rm_built() {
+  lf_rb=${lf_built_id:-}
+  lf_built_id=''
+  [ -n "$lf_rb" ] || return 0
+  if lf_rt=$(lf_dk image inspect --format '{{len .RepoTags}}' "$lf_rb" 2>&1 </dev/null); then
+    if [ "$lf_rt" != 0 ]; then
+      lf_gone="The image built ($lf_rb) is left as it is: something names it now."
+    elif lf_re=$(lf_dk image rm "$lf_rb" 2>&1 >/dev/null </dev/null); then
+      lf_gone="The image built ($lf_rb) is removed."
+    else
+      lf_gone="The image built ($lf_rb) could not be removed (docker image rm said: $(printf '%s' "$lf_re" | tr '\n' ' ' | lf_clean_lines)); remove it with: docker image rm $lf_rb."
+    fi
+  else
+    lf_gone="The image built ($lf_rb) may be left: docker could not say whether something names it ($(printf '%s' "$lf_rt" | tr '\n' ' ' | lf_clean_lines)); docker image ls shows it, docker image rm $lf_rb removes it."
+  fi
+}
+
+# The classic builder keeps each step it finished as an untagged image,
+# the next step's parent, and names it in its output (" ---> <short id>").
+# After a failure those are removed: the ones of this build's output that
+# the engine did not hold before the build and that nothing names, the
+# last step first (docker refuses to remove an image another one builds
+# on). Adds to lf_gone what happened.
+lf_rm_steps() {
+  [ "$lf_builder" = classic ] && [ -f "$lf_tmp/build.log" ] || return 0
+  if ! lf_dk image ls --all --quiet --no-trunc >"$lf_tmp/ids-after" 2>/dev/null </dev/null; then
+    lf_gone="$lf_gone The classic builder's step images could not be listed (docker image ls failed); docker image ls --all shows them."
+    return 0
+  fi
+  lf_bid=$(lf_dk image inspect --format '{{.Id}}' "$LF_BASE_IMAGE" 2>/dev/null </dev/null) || lf_bid=''
+  lf_steps=''
+  for lf_s in $(sed -n 's/^ ---> \([0-9a-f]\{12\}\)$/\1/p' "$lf_tmp/build.log"); do
+    lf_full=$(grep "^sha256:$lf_s" "$lf_tmp/ids-after" | sed -n '1p')
+    [ -n "$lf_full" ] && [ "$lf_full" != "$lf_bid" ] && ! grep -qxF "$lf_full" "$lf_tmp/ids-before" || continue
+    case "$lf_nl$lf_steps" in
+      *"$lf_nl$lf_full$lf_nl"*) continue ;;
+    esac
+    lf_steps="$lf_full$lf_nl$lf_steps"
+  done
+  lf_n=0 lf_kept=''
+  for lf_s in $lf_steps; do
+    [ "$(lf_dk image inspect --format '{{len .RepoTags}}' "$lf_s" 2>/dev/null </dev/null)" = 0 ] || continue
+    if lf_dk image rm "$lf_s" >/dev/null 2>&1 </dev/null; then
+      lf_n=$((lf_n + 1))
+    else
+      lf_kept="$lf_kept $lf_s"
+    fi
+  done
+  [ "$lf_n" = 0 ] || lf_gone="$lf_gone The classic builder's unnamed step images ($lf_n) are removed."
+  [ -z "$lf_kept" ] || lf_gone="$lf_gone The classic builder's step images$lf_kept could not be removed; docker image rm$lf_kept removes them."
+}
+
+# Whether the engine holds the Debian base image: there, absent (docker's
+# "No such image") or unknown. Never stops the run.
+lf_base_state() {
+  if lf_bo=$(lf_dk image inspect --format '{{.Id}}' "$LF_BASE_IMAGE" 2>&1 </dev/null); then
+    echo there
+  elif printf '%s\n' "$lf_bo" | grep -qxF -e "Error response from daemon: No such image: $LF_BASE_IMAGE" -e "Error: No such image: $LF_BASE_IMAGE"; then
+    echo absent
+  else
+    echo unknown
+  fi
+}
+
+# Once a build has started and its image is not named (a failure, a
+# signal, a name taken meanwhile): removes what this run built (the
+# image, and the classic builder's step images), unless $1 is "kept" (the
+# image is named: the steps are its parents), and sets lf_after to what
+# happened to them and to what stays in Docker for a re-run, each with
+# the command that removes it: the Debian base image, when the build
+# pulled it (it is there now and was not before), and buildx's build cache.
+lf_after_build() {
+  lf_in_build=0
+  if [ "${1:-}" = kept ]; then
+    lf_built_id='' lf_gone=''
+  else
+    lf_rm_built
+    lf_rm_steps
+  fi
+  lf_after=${lf_gone# }
+  case "${lf_base_before:-unknown}:$(lf_base_state)" in
+    absent:there) lf_after="$lf_after The build pulled the Debian base image $LF_BASE_IMAGE; it stays in Docker, for a re-run (to remove it: docker image rm $LF_BASE_IMAGE)." ;;
+    there:* | *:absent) ;;
+    *) lf_after="$lf_after If the build pulled the Debian base image $LF_BASE_IMAGE, it stays in Docker (docker image ls shows it; to remove it: docker image rm $LF_BASE_IMAGE)." ;;
+  esac
+  [ "$lf_builder" != buildx ] ||
+    lf_after="$lf_after Docker's build cache keeps what the build fetched and the steps it finished, for a re-run (docker builder du shows it; to remove it: docker builder prune)."
+  lf_after=${lf_after# }
 }
 
 # The UTC time of the Unix time $1, as YYYY-MM-DDTHH:MM:SS.
@@ -783,7 +883,17 @@ lf_find_builder() {
         lf_die "cannot tell the current Docker context (docker context show gave '$(lf_clean "$lf_ctxname")'); nothing was downloaded"
         ;;
     esac
+    # buildx inspect writes buildx's state: into a temporary directory,
+    # removed at once (also when a signal stops the script here).
+    lf_dk_bxcfg=$(mktemp -d "${TMPDIR:-/tmp}/lanternfish-buildx.XXXXXXXX") ||
+      lf_die "could not make a temporary directory; nothing was downloaded"
+    trap 'rm -rf "$lf_dk_bxcfg"; exit 130' INT
+    trap 'rm -rf "$lf_dk_bxcfg"; exit 143' TERM
+    trap 'rm -rf "$lf_dk_bxcfg"; exit 129' HUP
     lf_bdriver=$(lf_dk buildx inspect "$lf_ctxname" 2>/dev/null </dev/null | awk '$1 == "Driver:" { print $2; exit }') || lf_bdriver=''
+    rm -rf "$lf_dk_bxcfg"
+    lf_dk_bxcfg=''
+    trap - INT TERM HUP
     [ "$lf_bdriver" = docker ] ||
       lf_die "the Docker engine's own builder (buildx builder $lf_ctxname, driver docker) was not found: docker buildx inspect $lf_ctxname gave driver '$(lf_clean "$lf_bdriver")'. The image is built by the engine that runs it, with no other builder. Nothing was downloaded"
     lf_builder=buildx
@@ -1047,8 +1157,10 @@ $lf_stage"
     lf_df=$lf_stage/$2/Dockerfile
     [ "$(grep -cxF "ARG LF_VERSION=$LF_VERSION" "$lf_df")" = 1 ] && [ "$(grep -c '^ARG LF_VERSION=' "$lf_df")" = 1 ] ||
       lf_die "the server archive's Dockerfile is not stamped with version $LF_VERSION; nothing installed"
-    [ "$(grep -cxF "ARG RUNTIME=$LF_BASE_IMAGE" "$lf_df")" = 1 ] && [ "$(grep -c '^ARG RUNTIME=' "$lf_df")" = 1 ] &&
-      [ "$(grep -c '^FROM' "$lf_df")" = 1 ] && [ "$(grep -cxF 'FROM ${RUNTIME}' "$lf_df")" = 1 ] ||
+    # Instructions are case-insensitive and may be indented: every FROM and
+    # every ARG RUNTIME is counted so.
+    [ "$(grep -cxF "ARG RUNTIME=$LF_BASE_IMAGE" "$lf_df")" = 1 ] && [ "$(grep -ciE '^[[:space:]]*arg[[:space:]]+runtime([[:space:]=]|$)' "$lf_df")" = 1 ] &&
+      [ "$(grep -ciE '^[[:space:]]*from([[:space:]]|$)' "$lf_df")" = 1 ] && [ "$(grep -cxF 'FROM ${RUNTIME}' "$lf_df")" = 1 ] ||
       lf_die "the server archive's Dockerfile does not build on $LF_BASE_IMAGE alone, the base this script names; nothing installed"
     lf_commit=$(sed -n 's/^ARG LANTERNFISH_GIT_COMMIT=\([0-9a-f]*\)$/\1/p' "$lf_df")
     case "$lf_commit" in
@@ -1089,33 +1201,65 @@ lf_remove_stale() {
   done
 }
 
-lf_placed_add() { lf_placed="$lf_placed${lf_placed:+; }$*"; }
+# What this run is about to put in place, noted just before each act (a
+# kind and a path, or the image's id, one per line). A signal names only
+# those that are really there (lf_in_place).
+lf_intend() {
+  lf_placed="$lf_placed$1 $2
+"
+}
+lf_named_as() { [ "$(lf_dk image inspect --format '{{.Id}}' "$lf_image_name" 2>/dev/null </dev/null)" = "$1" ]; }
+lf_in_place() {
+  printf '%s' "$lf_placed" | while IFS= read -r lf_e; do
+    lf_p=${lf_e#* }
+    case "$lf_e" in
+      image\ *) lf_named_as "$lf_p" && printf 'the image %s (%s), which a re-run uses\n' "$lf_image_name" "$lf_p" ;;
+      client\ *) [ -d "$lf_p" ] && [ ! -L "$lf_p" ] && printf 'the client in %s\n' "$lf_p" ;;
+      link\ *) [ -L "$lf_p" ] && [ "$(readlink "$lf_p")" = "$lf_dest/bin/${lf_p##*/}" ] && printf 'the link %s\n' "$lf_p" ;;
+      quickstart\ *) [ -d "$lf_p" ] && [ ! -L "$lf_p" ] && printf 'the quick start in %s\n' "$lf_p" ;;
+      wrapper\ *) lf_is_our_wrapper "$lf_p" && printf '%s\n' "$lf_p" ;;
+    esac
+  done | awk 'NR > 1 { printf "; " } { printf "%s", $0 }'
+}
 
 # A signal (name, exit status: 130 INT, 143 TERM, 129 HUP): clean up,
 # then say what is in place at this point, and only that.
 lf_interrupted() {
   trap '' INT TERM HUP
+  lf_stop_build
+  # During the build: what it made is removed (unless the name took, see
+  # lf_in_place), and the message says what stays.
+  lf_after=''
+  if [ "${lf_in_build:-0}" = 1 ]; then
+    if [ -n "${lf_iid:-}" ] && lf_named_as "$lf_iid"; then
+      lf_after_build kept
+    else
+      lf_after_build
+    fi
+  fi
+  lf_now=$(lf_in_place)
   lf_cleanup
-  case "${lf_phase:-prepare}:$lf_placed" in
+  lf_aft=${lf_after:+. $lf_after}
+  case "${lf_phase:-prepare}:$lf_now" in
     prepare:)
-      printf 'lanternfish-install: interrupted (%s): nothing was installed and nothing was started\n' "$1" >&2 ;;
+      printf 'lanternfish-install: interrupted (%s): nothing was installed and nothing was started%s\n' "$1" "$lf_aft" >&2 ;;
     prepare:*)
-      printf 'lanternfish-install: interrupted (%s): nothing was installed and nothing was started; in place already: %s. Run this installer again to continue\n' "$1" "$lf_placed" >&2 ;;
+      printf 'lanternfish-install: interrupted (%s) before the files were installed; in place: %s. Nothing was started. Run this installer again to continue%s\n' "$1" "$lf_now" "$lf_aft" >&2 ;;
     install:)
-      printf 'lanternfish-install: interrupted (%s) while installing, before anything was in place; nothing was started. Run this installer again to continue\n' "$1" >&2 ;;
+      printf 'lanternfish-install: interrupted (%s) while installing, before anything was in place; nothing was started. Run this installer again to continue%s\n' "$1" "$lf_aft" >&2 ;;
     install:*)
-      printf 'lanternfish-install: interrupted (%s) while installing; in place: %s. Nothing was started. Run this installer again to continue\n' "$1" "$lf_placed" >&2 ;;
+      printf 'lanternfish-install: interrupted (%s) while installing; in place: %s. Nothing was started. Run this installer again to continue%s\n' "$1" "$lf_now" "$lf_aft" >&2 ;;
     up:*)
-      printf 'lanternfish-install: interrupted (%s) while the quick start was starting; installed: %s. The quick start may be partly started (lanternfish-quickstart status shows it): run this installer again to continue\n' "$1" "${lf_placed:-what an earlier run put in place}" >&2 ;;
+      printf 'lanternfish-install: interrupted (%s) while the quick start was starting; installed: %s. The quick start may be partly started (lanternfish-quickstart status shows it): run this installer again to continue\n' "$1" "${lf_now:-what an earlier run put in place}" >&2 ;;
     *)
       printf 'lanternfish-install: interrupted (%s)\n' "$1" >&2 ;;
   esac
   exit "$2"
 }
 
-lf_cleanup() {
-  # A build still running (this script was stopped alone, not with its
-  # process group): stop it, so it loads nothing.
+# A build still running (this script was stopped alone, not with its
+# process group): stop it, so it loads nothing.
+lf_stop_build() {
   if [ -n "${lf_tmp:-}" ] && [ -s "$lf_tmp/build.pid" ] && [ ! -e "$lf_tmp/build.rc" ]; then
     lf_p=$(sed -n '1p' "$lf_tmp/build.pid")
     case "$lf_p" in
@@ -1123,12 +1267,13 @@ lf_cleanup() {
       *) kill -TERM "$lf_p" 2>/dev/null || true ;;
     esac
   fi
-  # An image this run built and has not named (a failed check, an
-  # interruption): removed, if it is still untagged.
-  if [ -n "${lf_built_id:-}" ]; then
-    lf_rm_ours "$lf_built_id"
-    lf_built_id=''
-  fi
+}
+
+lf_cleanup() {
+  lf_stop_build
+  # An image this run built and has not named, on any other way out:
+  # removed, if it is still untagged.
+  lf_rm_built
   rm -rf "$lf_tmp"
   for lf_s in $lf_stages; do
     rm -rf "$lf_s"
@@ -1139,8 +1284,8 @@ lf_cleanup() {
 lf_place_link() {
   rm -f "${2%/*}/.${2##*/}.lanternfish-new"
   ln -s "$1" "${2%/*}/.${2##*/}.lanternfish-new" || lf_die "could not create a link in ${2%/*}"
+  lf_intend link "$2"
   mv -f "${2%/*}/.${2##*/}.lanternfish-new" "$2" || lf_die "could not place the link $2"
-  lf_placed_add "the link $2"
   lf_say "linked        $2 -> $1"
 }
 
@@ -1218,8 +1363,8 @@ LF_EOF
     printf "exec '%s' \"\$@\"\n" "$(lf_squote "$lf_qdest/quickstart.sh")"
   } >"$lf_new" || lf_die "could not write $lf_new"
   chmod 755 "$lf_new" || lf_die "chmod $lf_new failed"
+  lf_intend wrapper "$lf_wrapper"
   mv -f "$lf_new" "$lf_wrapper" || lf_die "could not place $lf_wrapper"
-  lf_placed_add "$lf_wrapper"
   lf_say "wrote         $lf_wrapper (runs $lf_qdest/quickstart.sh)"
 }
 
@@ -1243,6 +1388,12 @@ lf_build_image() {
   chmod 0644 "$lf_ctx/Dockerfile" "$lf_ctx/gitconfig" "$lf_ctx/LICENSE" "$lf_ctx/NOTICE" "$lf_ctx/THIRD-PARTY-LICENSES.md" "$lf_ctx/THIRD-PARTY-LICENSE-TEXTS.txt" || lf_die "chmod failed"
   lf_dk image ls --all --quiet --no-trunc >"$lf_tmp/ids-before" 2>"$lf_tmp/ls.err" </dev/null ||
     lf_die "could not list the images in this Docker engine (docker image ls failed: $(lf_clean_lines <"$lf_tmp/ls.err")); the installer needs the list to tell the image it builds from the ones you have. Nothing was installed and nothing was started"
+  # From here a failure or a signal removes what the build made and says
+  # what stays (lf_after_build): whether the base is here before the build
+  # tells whether the build pulled it.
+  lf_gone='' lf_iid='' lf_built_id=''
+  lf_base_before=$(lf_base_state)
+  lf_in_build=1
   lf_say "building      $lf_image_name for linux/$lf_engine_arch (the build's output follows)"
   # The output, made printable, is shown and kept to name a failure.
   # docker notes its process id first (build.pid), so that a stop of this
@@ -1277,15 +1428,14 @@ lf_build_image() {
   [ "${#lf_iid}" -eq 71 ] || lf_die "the image build gave no image id; nothing was installed and nothing was started"
   if grep -qxF "$lf_iid" "$lf_tmp/ids-before"; then
     lf_built_id=''
-    lf_gone="the image is left as it is (this Docker engine held it before the build)"
+    lf_gone="The image the build gave back ($lf_iid) was in this Docker engine before the build; it is left as it is."
   else
     lf_built_id=$lf_iid
-    lf_gone="the image built is removed"
   fi
   lf_image_id "$lf_iid" "Nothing was installed and nothing was started" ||
     lf_die "the build finished, but its image ($lf_iid) is not in this Docker engine (it was not loaded); nothing was installed and nothing was started"
   lf_image_facts "$lf_iid" ||
-    lf_die "could not read the image built ($lf_iid): docker image inspect failed; $lf_gone. Nothing was installed and nothing was started"
+    lf_die "could not read the image built ($lf_iid): docker image inspect failed. Nothing was installed and nothing was started"
   # The release image's facts: platform, user, the version and commit
   # labels, the created label (the Dockerfile's source date), the label
   # names, and a created date no earlier than the source date.
@@ -1307,29 +1457,29 @@ lf_build_image() {
     lf_bad="$lf_bad; it was created $lf_created, before this release's source date ($lf_since)"
   fi
   [ -z "$lf_bad" ] ||
-    lf_die "the image built ($lf_iid) is not this release's image: ${lf_bad#; }. $lf_gone; nothing was installed and nothing was started"
+    lf_die "the image built ($lf_iid) is not this release's image: ${lf_bad#; }. Nothing was installed and nothing was started"
   # The name, checked again just before it is given: docker tag would move
   # it off an image that took it meanwhile.
-  if lf_image_id "$lf_image_name" "$lf_gone; nothing was installed and nothing was started"; then
+  if lf_image_id "$lf_image_name" "Nothing was installed and nothing was started"; then
     if [ "$lf_fid" = "$lf_iid" ]; then
-      lf_built_id=''
+      lf_in_build=0 lf_built_id=''
       lf_say "note: $lf_image_name already names the image built ($lf_iid)"
       return 0
     fi
-    lf_rm_ours "$lf_iid"
-    lf_built_id=''
     lf_image_facts "$lf_fid" && lf_known=$(lf_show_facts) || lf_known="its facts could not be read"
-    lf_say "note: an image named $lf_image_name appeared in this Docker engine during the build ($lf_fid: $lf_known); it is left as it is, and the quick start uses it. $lf_gone"
+    lf_after_build
+    lf_say "note: an image named $lf_image_name appeared in this Docker engine during the build ($lf_fid: $lf_known); it is left as it is, and the quick start uses it. $lf_after"
     return 0
   fi
+  # Noted before the act: a signal from here checks whether the name took.
+  lf_intend image "$lf_iid"
   lf_dk tag "$lf_iid" "$lf_image_name" </dev/null ||
-    lf_die "could not name the image built $lf_image_name (docker tag failed); $lf_gone. Nothing was installed and nothing was started"
+    lf_die "could not name the image built $lf_image_name (docker tag failed). Nothing was installed and nothing was started"
   # docker has no "tag unless taken": the window between the check above
   # and the tag is as short as two docker calls. Read the name back.
   lf_image_id "$lf_image_name" "Nothing was installed and nothing was started" && [ "$lf_fid" = "$lf_iid" ] ||
     lf_die "after docker tag, $lf_image_name does not name the image built (another image took the name at the same moment); that image is left as it is. Nothing was installed and nothing was started"
-  lf_built_id=''
-  lf_placed_add "the image $lf_image_name ($lf_iid), which a re-run uses"
+  lf_in_build=0 lf_built_id=''
   lf_say "built         $lf_image_name ($lf_iid)"
 }
 
