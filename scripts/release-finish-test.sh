@@ -65,7 +65,8 @@ done
 cp "$ROOT/ops/release/manifest.py" "$ROOT/ops/release/archive-facts.py" "$TREE/ops/release/"
 cp "$ROOT/ops/install/install.sh.in" "$TREE/ops/install/"
 printf '[workspace]\nmembers = []\n\n[workspace.package]\nversion = "%s"\nedition = "2024"\n' "$V" >"$TREE/Cargo.toml"
-{ cat "$ROOT/ops/release/allowed_signers"; echo "$BOTH"; } >"$TREE/ops/release/allowed_signers"
+# k1: both namespaces (the release key); k3: lanternfish-release only.
+{ cat "$ROOT/ops/release/allowed_signers"; echo "$BOTH"; echo "$ONLY_RELEASE"; } >"$TREE/ops/release/allowed_signers"
 G() { "$REAL_GIT" -C "$TREE" -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false "$@"; }
 G init -q
 G add -A
@@ -389,11 +390,9 @@ nothing "public key"
 truth "finish refused: the input still has no MANIFEST.sig" "$([ ! -e "$TMP/art/release/MANIFEST.sig" ]; echo $?)"
 # A key listed for the manifest namespace only: the manifest would sign, the
 # installer may not; nothing is left.
-{ cat "$ROOT/ops/release/allowed_signers"; echo "$ONLY_RELEASE"; } >"$TREE/ops/release/allowed_signers"
-G commit -q -am "k3 for lanternfish-release only"
 fin --version "$V" --key "$K/k3" --tap "$TAP" --out "$OUT" "$TMP/art"
 check "finish refuses: a key not listed for lanternfish-installer" 1 "$rc" "$out" "lanternfish-installer"
-G reset -q --hard "$C"
+nothing "key for lanternfish-release only"
 # Already signed: the signature is checked and kept, not made again.
 rm -rf "$TMP/s1"; cp -R "$TMP/art" "$TMP/s1"
 bash "$RSIGN" --key "$K/k1" "$TMP/s1/release" >/dev/null 2>&1
@@ -438,11 +437,9 @@ out="$(bash "$RSIGN" --key "$K/k1" --installer "$TMP/i/link.sh" 2>&1 </dev/null)
 check "sign --installer refuses: a link" 2 "$rc" "$out" "regular file"
 out="$(bash "$RSIGN" --key "$K/k1" --installer "$TMP/i/install.sh" "$TMP/art/release" 2>&1 </dev/null)"; rc=$?
 check "sign --installer refuses: a DIR as well" 2 "$rc" "$out" "not both"
-{ cat "$ROOT/ops/release/allowed_signers"; echo "$ONLY_RELEASE"; } >"$TREE/ops/release/allowed_signers"
 out="$(bash "$RSIGN" --key "$K/k3" --installer "$TMP/i/install.sh" 2>&1 </dev/null)"; rc=$?
 check "sign --installer refuses: a key listed for lanternfish-release only" 1 "$rc" "$out" "not listed"
 truth "sign --installer refused: no install.sh.sig" "$([ ! -e "$TMP/i/install.sh.sig" ]; echo $?)"
-G checkout -q -- ops/release/allowed_signers
 
 echo "release-finish-test.sh: $CHECKS checks, $FAILS failed"
 [ "$FAILS" = 0 ]
