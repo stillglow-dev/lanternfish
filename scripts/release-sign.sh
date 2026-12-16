@@ -4,6 +4,13 @@
 # namespace lanternfish-release):
 #
 #   scripts/release-sign.sh --key PATH DIR
+#   scripts/release-sign.sh --key PATH --installer FILE
+#
+# The first form signs DIR/MANIFEST in the namespace lanternfish-release
+# and writes DIR/MANIFEST.sig. The second signs a filled installer
+# (scripts/release-installer.sh) in the namespace lanternfish-installer
+# and writes FILE.sig: a script signature can never pass as a manifest
+# signature, or the reverse. scripts/release-finish.sh runs both.
 #
 # It signs only with a key the repository names. It refuses, and signs
 # nothing, unless:
@@ -14,10 +21,11 @@
 #     no agent is ever asked;
 #   - the key's public half (read from the file, with no passphrase) is
 #     listed in ops/release/allowed_signers for release@lanternfish.io and
-#     the lanternfish-release namespace. That file is committed with no key
-#     until the release maintainer adds theirs, so until then this always refuses;
+#     the namespace signed in. That file is committed with no key until
+#     the release maintainer adds theirs, so until then this always refuses;
 #   - DIR is an assembled release directory (scripts/release-manifest.sh)
-#     that verifies, with no MANIFEST.sig yet.
+#     that verifies, with no MANIFEST.sig yet; or FILE is a regular file
+#     (not a link) with no FILE.sig yet.
 # The signature is made on a copy in a temporary directory and checked
 # with ssh-keygen -Y verify against ops/release/allowed_signers; only a
 # signature that verifies is written to DIR/MANIFEST.sig. Nothing here
@@ -26,16 +34,18 @@
 #
 #   ssh-keygen -Y verify -f allowed_signers -I release@lanternfish.io \
 #     -n lanternfish-release -s MANIFEST.sig < MANIFEST
+#   (and -n lanternfish-installer -s install.sh.sig < install.sh)
 set -euo pipefail
 unset SSH_AUTH_SOCK SSH_AGENT_PID
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 AS="$ROOT/ops/release/allowed_signers"
 PRINCIPAL=release@lanternfish.io NS=lanternfish-release
-KEY="" DIR=""
+KEY="" DIR="" INSTALLER=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --key) [[ $# -ge 2 ]] || { echo "release-sign.sh: --key needs a path" >&2; exit 2; }; KEY="$2"; shift ;;
-    -h|--help) sed -n '2,27p' "$0"; exit 0 ;;
+    --installer) [[ $# -ge 2 ]] || { echo "release-sign.sh: --installer needs a file" >&2; exit 2; }; INSTALLER="$2"; shift ;;
+    -h|--help) awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; exit 0 ;;
     -*) echo "release-sign.sh: unknown argument $1" >&2; exit 2 ;;
     *) [[ -z "$DIR" ]] || { echo "release-sign.sh: one DIR only" >&2; exit 2; }; DIR="$1" ;;
   esac
@@ -43,7 +53,13 @@ while [[ $# -gt 0 ]]; do
 done
 [[ -n "$KEY" ]] || { echo "release-sign.sh: no --key: signing needs the release key's path; nothing signed" >&2; exit 2; }
 [[ -f "$KEY" && -r "$KEY" ]] || { echo "release-sign.sh: --key $KEY is not a readable file; nothing signed" >&2; exit 2; }
-[[ -n "$DIR" ]] || { echo "release-sign.sh: no DIR; nothing signed" >&2; exit 2; }
+[[ -z "$DIR" || -z "$INSTALLER" ]] || { echo "release-sign.sh: a DIR or --installer FILE, not both; nothing signed" >&2; exit 2; }
+[[ -n "$DIR" || -n "$INSTALLER" ]] || { echo "release-sign.sh: no DIR; nothing signed" >&2; exit 2; }
+if [[ -n "$INSTALLER" ]]; then
+  NS=lanternfish-installer
+  [[ -f "$INSTALLER" && ! -L "$INSTALLER" ]] ||
+    { echo "release-sign.sh: --installer $INSTALLER is not a regular file; nothing signed" >&2; exit 2; }
+fi
 
 # The key: an OpenSSH private key file (exit 2 if not), and its public
 # half listed for the principal and namespace (exit 1 if not).
@@ -137,22 +153,29 @@ if not found:
 print(f"release-sign.sh: key {fpr} is listed for {principal}")
 PY
 
-[[ ! -e "$DIR/MANIFEST.sig" && ! -L "$DIR/MANIFEST.sig" ]] ||
-  { echo "release-sign.sh: $DIR/MANIFEST.sig is already there; nothing signed" >&2; exit 1; }
-python3 -I "$ROOT/ops/release/manifest.py" verify "$DIR" ||
-  { echo "release-sign.sh: $DIR does not verify; nothing signed" >&2; exit 1; }
+if [[ -n "$INSTALLER" ]]; then
+  SRC="$INSTALLER"
+else
+  SRC="$DIR/MANIFEST"
+fi
+[[ ! -e "$SRC.sig" && ! -L "$SRC.sig" ]] ||
+  { echo "release-sign.sh: $SRC.sig is already there; nothing signed" >&2; exit 1; }
+if [[ -z "$INSTALLER" ]]; then
+  python3 -I "$ROOT/ops/release/manifest.py" verify "$DIR" ||
+    { echo "release-sign.sh: $DIR does not verify; nothing signed" >&2; exit 1; }
+fi
 
 # Sign a copy, check the signature against allowed_signers, and only then
-# write DIR/MANIFEST.sig (never over an existing one).
+# write SRC.sig (never over an existing one).
 T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
-cp "$DIR/MANIFEST" "$T/MANIFEST"
-ssh-keygen -Y sign -f "$KEY" -n "$NS" "$T/MANIFEST" ||
+cp "$SRC" "$T/signed"
+ssh-keygen -Y sign -f "$KEY" -n "$NS" "$T/signed" ||
   { echo "release-sign.sh: ssh-keygen -Y sign failed; nothing signed" >&2; exit 1; }
-cmp -s "$T/MANIFEST" "$DIR/MANIFEST" ||
-  { echo "release-sign.sh: $DIR/MANIFEST changed while signing; nothing signed" >&2; exit 1; }
-ssh-keygen -Y verify -f "$AS" -I "$PRINCIPAL" -n "$NS" -s "$T/MANIFEST.sig" <"$DIR/MANIFEST" ||
+cmp -s "$T/signed" "$SRC" ||
+  { echo "release-sign.sh: $SRC changed while signing; nothing signed" >&2; exit 1; }
+ssh-keygen -Y verify -f "$AS" -I "$PRINCIPAL" -n "$NS" -s "$T/signed.sig" <"$SRC" ||
   { echo "release-sign.sh: the new signature does not verify against $AS; nothing signed" >&2; exit 1; }
-(set -C; cat "$T/MANIFEST.sig" >"$DIR/MANIFEST.sig") ||
-  { echo "release-sign.sh: could not write $DIR/MANIFEST.sig" >&2; exit 1; }
-echo "release-sign.sh: wrote $DIR/MANIFEST.sig (principal $PRINCIPAL, namespace $NS; verified)"
+(set -C; cat "$T/signed.sig" >"$SRC.sig") ||
+  { echo "release-sign.sh: could not write $SRC.sig" >&2; exit 1; }
+echo "release-sign.sh: wrote $SRC.sig (principal $PRINCIPAL, namespace $NS; verified)"

@@ -26,6 +26,7 @@ use lanternfish_scm::model::{AclUnit, HostId, HostRepoId, PrincipalId, RepoKey, 
 use lanternfish_scm::store::{PermState, RepoState, Store};
 
 mod enrolled_link;
+mod log_sink;
 mod rename_stand;
 
 /// One permission round with a fresh budget (no throttle carried over).
@@ -199,6 +200,7 @@ fn refused(text: &str, needle: &str) {
 
 #[test]
 fn bbc_config_is_validated() {
+    let _log = log_sink::shared();
     let dir = tempfile::tempdir().unwrap();
     let good = config_text(dir.path());
     let c = check(&good).unwrap();
@@ -361,6 +363,7 @@ fn json(code: u16, v: serde_json::Value) -> Response {
 
 #[test]
 fn bbc_round_pending_granted_suspended_narrowed() {
+    let _log = log_sink::shared();
     let mut f = fx();
     // The loop runs as the inventory identity; the budget is the
     // adapter's own buckets.
@@ -554,6 +557,7 @@ impl Fx {
 /// (R78). A revoked enrolled link (`owner`) is not probed.
 #[test]
 fn r124_enrolled_links_get_user_rounds() {
+    let _log = log_sink::shared();
     let mut f = fx();
     let cfg = check(&config_text(f._dir.path())).unwrap();
     f.setup();
@@ -615,6 +619,7 @@ fn acme_perm_sweep_page1() -> String {
 /// sweep that answers must not count as complete.
 #[test]
 fn bbc_restart_without_a_listing_fails_closed() {
+    let _log = log_sink::shared();
     let mut f = fx();
     f.setup();
     assert_eq!(f.readable("alice"), ["app", "lib", "site"]);
@@ -713,6 +718,7 @@ fn site_moved_to_acme(v: &mut serde_json::Value) {
 /// the repo's permissions are pending before anything is fetched.
 #[test]
 fn bbc_workspace_move_during_downtime_resets_permissions() {
+    let _log = log_sink::shared();
     let mut f = fx();
     f.setup();
     assert!(f.readable("alice").contains(&"site".to_string()));
@@ -734,6 +740,7 @@ fn bbc_workspace_move_during_downtime_resets_permissions() {
 /// pending, so the old workspace's grants never serve it.
 #[test]
 fn bbc_workspace_move_reset_survives_a_lost_move_queue() {
+    let _log = log_sink::shared();
     let mut f = fx();
     f.setup();
     assert!(f.readable("alice").contains(&"site".to_string()));
@@ -796,6 +803,7 @@ fn app_perm_rows_page1() -> String {
 /// do, rather than keep serving the old project's grants.
 #[test]
 fn bbc_project_moved_repo_with_unreadable_perms_is_unsynced() {
+    let _log = log_sink::shared();
     let mut f = fx();
     f.setup();
     assert!(f.readable("alice").contains(&"app".to_string()));
@@ -826,6 +834,7 @@ fn bbc_project_moved_repo_with_unreadable_perms_is_unsynced() {
 /// resync until the next bulk sweep.
 #[test]
 fn bbc_project_moved_repo_whose_sync_fails_is_asked_again() {
+    let _log = log_sink::shared();
     let mut f = fx();
     f.setup();
     *f.swap.0.lock().unwrap() = Arc::new(replay_with(app_moved_project));
@@ -855,6 +864,7 @@ fn bbc_project_moved_repo_whose_sync_fails_is_asked_again() {
 /// a 403 does; the other workspace is untouched.
 #[test]
 fn bbc_sweep_404_fails_the_workspace_closed() {
+    let _log = log_sink::shared();
     let mut f = fx();
     f.setup();
     let mut t = replay();
@@ -873,6 +883,7 @@ fn bbc_sweep_404_fails_the_workspace_closed() {
 /// `site` is still discovered (pending, nobody reads it yet).
 #[test]
 fn bbc_one_failing_workspace_does_not_stop_discovery_in_the_others() {
+    let _log = log_sink::shared();
     let mut f = fx();
     let mut t = replay();
     add(&mut t, "inv", acme_listing_page1(), 500);
@@ -891,6 +902,7 @@ fn bbc_one_failing_workspace_does_not_stop_discovery_in_the_others() {
 /// and beta's `site` is.
 #[test]
 fn bbc_a_workspace_failing_on_page_two_upserts_none_of_its_rows() {
+    let _log = log_sink::shared();
     let mut f = fx();
     let mut t = replay();
     add(
@@ -916,6 +928,7 @@ fn bbc_a_workspace_failing_on_page_two_upserts_none_of_its_rows() {
 /// nothing stored becomes `gone`.
 #[test]
 fn bbc_the_last_workspace_failing_leaves_a_partial_listing() {
+    let _log = log_sink::shared();
     let mut f = fx();
     f.setup();
     let mut t = replay();
@@ -935,6 +948,7 @@ fn bbc_the_last_workspace_failing_leaves_a_partial_listing() {
 /// (its slug is not pinned yet) skips that workspace only.
 #[test]
 fn bbc_a_transient_uuid_lookup_failure_skips_that_workspace_only() {
+    let _log = log_sink::shared();
     let mut f = fx();
     let mut t = replay();
     add(&mut t, "inv", "/2.0/workspaces/acme".into(), 500);
@@ -952,6 +966,7 @@ fn bbc_a_transient_uuid_lookup_failure_skips_that_workspace_only() {
 /// is skipped, not host-wide.
 #[test]
 fn bbc_a_malformed_page_skips_its_workspace_only() {
+    let _log = log_sink::shared();
     let mut f = fx();
     let acme_p1 = acme_listing_page1();
     *f.swap.0.lock().unwrap() = Arc::new(replay_with(|v| {
@@ -976,6 +991,7 @@ fn bbc_a_malformed_page_skips_its_workspace_only() {
 /// only narrow: no reader gains a repo, and the stored row is untouched.
 #[test]
 fn bbc_a_page_two_failure_after_a_page_one_move_stores_nothing_new() {
+    let _log = log_sink::shared();
     let mut f = fx();
     f.setup();
     let before = format!("{:?}", f.store.repo(&key("app")).unwrap().unwrap());
@@ -1010,6 +1026,7 @@ fn bbc_a_page_two_failure_after_a_page_one_move_stores_nothing_new() {
 /// other workspace's repos stay as listed.
 #[test]
 fn bbc_a_failing_workspace_keeps_its_stored_repos() {
+    let _log = log_sink::shared();
     let mut f = fx();
     f.setup();
     let mut t = replay();
@@ -1029,6 +1046,7 @@ fn bbc_a_failing_workspace_keeps_its_stored_repos() {
 /// user's earlier suspension.
 #[test]
 fn bbc_incomplete_user_listing_keeps_suspensions() {
+    let _log = log_sink::shared();
     let mut f = fx();
     f.setup();
     let app = AclUnit::Repo { repo: key("app") };
@@ -1062,6 +1080,7 @@ fn bbc_incomplete_user_listing_keeps_suspensions() {
 /// refused (403/404) or the token is removed; aged (D4) on a 401.
 #[test]
 fn bbc_user_scope_grants_are_retracted_or_age() {
+    let _log = log_sink::shared();
     let beta = enc(&uuid_of("workspaces", "beta"));
     // The beta sweep grants nobody on `site`: alice reads it only through
     // her own listing.
@@ -1189,6 +1208,7 @@ fn rename_app(v: &mut serde_json::Value) {
 /// stores `app`'s new slug, and `app` fetches its own new commit there.
 #[test]
 fn bbc_renamed_repo_never_fetches_the_repo_now_at_its_old_slug() {
+    let _log = log_sink::shared();
     let root = tempfile::tempdir().unwrap();
     let r = root.path();
     let git_base = "https://bbc.example.test";
@@ -1297,6 +1317,7 @@ fn slug_taken(v: &mut serde_json::Value) {
 /// stored, and acme is listed by the uuid it had.
 #[test]
 fn bbc_restart_never_lists_a_workspace_that_now_holds_the_slug() {
+    let _log = log_sink::shared();
     let mut f = fx();
     f.setup();
     assert_eq!(f.readable("alice"), ["app", "lib", "site"]);
@@ -1325,6 +1346,7 @@ fn bbc_restart_never_lists_a_workspace_that_now_holds_the_slug() {
 /// (their own keys keep their own records).
 #[test]
 fn bbc_config_pin_confirms_a_changed_workspace() {
+    let _log = log_sink::shared();
     let mut f = fx();
     f.setup();
     let host = HostId::new("bbc").unwrap();
@@ -1378,6 +1400,7 @@ fn bbc_config_pin_confirms_a_changed_workspace() {
 /// hook) may ever ask `GET /2.0/workspaces/acme`.
 #[test]
 fn bbc_a_refused_pin_never_resolves_its_slug() {
+    let _log = log_sink::shared();
     use lanternfish_scm::host::{Identity, ReceiverTarget, SubScope};
     use lanternfish_scm::model::IdentityId;
     use lanternfish_scm::reconcile::GitLocation;
@@ -1473,6 +1496,7 @@ fn bbc_a_refused_pin_never_resolves_its_slug() {
 /// stored repositories, the first use is pinned as before.
 #[test]
 fn bbc_first_use_refuses_a_slug_whose_stored_repos_are_gone() {
+    let _log = log_sink::shared();
     let mut f = fx();
     f.setup();
     let host = HostId::new("bbc").unwrap();
@@ -1534,6 +1558,7 @@ fn bbc_first_use_refuses_a_slug_whose_stored_repos_are_gone() {
 /// was taken over: `app` in beta's listing must not vouch for acme.
 #[test]
 fn bbc_first_use_is_not_vouched_for_by_another_workspace() {
+    let _log = log_sink::shared();
     let mut f = fx();
     f.setup();
     let host = HostId::new("bbc").unwrap();
@@ -1586,6 +1611,7 @@ fn bbc_first_use_is_not_vouched_for_by_another_workspace() {
 /// records that the operator confirmed it (`source` becomes `config`).
 #[test]
 fn bbc_config_pin_equal_to_first_use_becomes_config() {
+    let _log = log_sink::shared();
     let mut f = fx();
     f.setup();
     let host = HostId::new("bbc").unwrap();
@@ -1790,6 +1816,7 @@ fn tools_row(v: &mut serde_json::Value) {
 /// `max_staleness`.
 #[test]
 fn bbc_tokenless_principal_is_answered_complete_after_a_sweep() {
+    let _log = log_sink::shared();
     let mut f = fx();
     *f.swap.0.lock().unwrap() = Arc::new(replay_with(tools_row));
     // Nothing swept yet: disclosed.
@@ -1826,6 +1853,7 @@ fn bbc_tokenless_principal_is_answered_complete_after_a_sweep() {
 /// keeps the disclosure instead.
 #[test]
 fn bbc_removed_token_keeps_its_deny_evidence() {
+    let _log = log_sink::shared();
     let mut f = fx();
     *f.swap.0.lock().unwrap() = Arc::new(replay_with(tools_row));
     f.setup();
@@ -1870,6 +1898,7 @@ fn bbc_removed_token_keeps_its_deny_evidence() {
 /// complete on the sweep's grants until max_staleness.
 #[test]
 fn bbc_gained_token_whose_first_listing_fails_is_disclosed() {
+    let _log = log_sink::shared();
     let mut f = fx();
     *f.swap.0.lock().unwrap() = Arc::new(replay_with(tools_row));
     f.setup();
@@ -1907,6 +1936,7 @@ fn bbc_gained_token_whose_first_listing_fails_is_disclosed() {
 /// are not "not yet probed" for good.
 #[test]
 fn bbc_idp_linked_tokenless_account_gets_a_complete_user_snapshot() {
+    let _log = log_sink::shared();
     let mut f = fx();
     *f.swap.0.lock().unwrap() = Arc::new(replay_with(tools_row));
     let p = PrincipalId("oidc:erin".into());
@@ -1960,6 +1990,7 @@ fn user_scope(acct: &str) -> lanternfish_scm::model::SnapshotScope {
 /// answers are not "not yet probed" until `user_sync_interval_s` passes.
 #[test]
 fn r145_claim_linked_tokenless_account_is_probed_before_the_next_user_round() {
+    let _log = log_sink::shared();
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Instant;
     let f = fx();
@@ -2053,6 +2084,7 @@ fn claim(store: &mut Store, principal: &str, acct: &str) {
 /// nothing, so repeated sign-ins cost nothing.
 #[test]
 fn r145_top_up_is_only_where_the_user_round_would_write() {
+    let _log = log_sink::shared();
     use lanternfish_daemon::engine::bbc_tokenless_top_up;
     let mut f = fx();
     *f.swap.0.lock().unwrap() = Arc::new(replay_with(tools_row));
@@ -2136,6 +2168,7 @@ fn r145_top_up_is_only_where_the_user_round_would_write() {
 /// gets no token-less snapshot from the top-up either.
 #[test]
 fn r150_top_up_needs_a_perms_identity() {
+    let _log = log_sink::shared();
     use lanternfish_daemon::engine::bbc_tokenless_top_up;
     use lanternfish_scm::cred::SecretRef;
     use lanternfish_scm::hosts::bbcloud::{BbcConfig, BbcCred, BbcHost, BbcIdentity, BbcRole};
@@ -2191,6 +2224,7 @@ fn r150_top_up_needs_a_perms_identity() {
 /// suspension are left to the user round.
 #[test]
 fn r150_relinked_tokenless_account_is_re_dated_not_left_aged() {
+    let _log = log_sink::shared();
     use lanternfish_daemon::engine::bbc_tokenless_top_up;
     use lanternfish_scm::guard::{GuardConfig, SweepObservation, assess};
     use lanternfish_scm::model::{Granularity, IdentityId, LossReason, PermSnapshot};
@@ -2333,6 +2367,7 @@ fn perm_calls(t: &ReplayTransport) -> Vec<String> {
 /// so past max_staleness access closes and the answer says so.
 #[test]
 fn bbc_throttled_sweep_is_deferred_not_looped() {
+    let _log = log_sink::shared();
     let mut f = fx();
     *f.swap.0.lock().unwrap() = Arc::new(replay_with(tools_row));
     f.setup();
@@ -2389,6 +2424,7 @@ fn bbc_throttled_sweep_is_deferred_not_looped() {
 /// hint, counted for the operator (gauge) once every workspace answered.
 #[test]
 fn bbc_discovery_hints_are_counted() {
+    let _log = log_sink::shared();
     let beta = enc(&uuid_of("workspaces", "beta"));
     let unknown = |v: &mut serde_json::Value| {
         for e in v["exchanges"].as_array_mut().unwrap() {
@@ -2470,6 +2506,7 @@ const UNDISCOVERED: &str = "repositories the permission account lists are not in
 /// hints clears it. The hint never grants.
 #[test]
 fn r154_undiscovered_repos_make_answers_incomplete() {
+    let _log = log_sink::shared();
     let mut f = fx();
     *f.swap.0.lock().unwrap() = Arc::new(replay_with(undiscovered_row("alice")));
     f.setup();
@@ -2530,6 +2567,7 @@ fn r154_undiscovered_repos_make_answers_incomplete() {
 /// token-less non-reader (dave) alike.
 #[test]
 fn r154_an_undiscovered_repo_alone_makes_answers_incomplete() {
+    let _log = log_sink::shared();
     let mut f = fx();
     let row = undiscovered_row("alice");
     let tools = uuid_of("repos", "tools");
@@ -2560,6 +2598,7 @@ fn r154_an_undiscovered_repo_alone_makes_answers_incomplete() {
 /// where it is someone else's.
 #[test]
 fn r154_undiscovered_clause_is_the_same_for_readers_and_non_readers() {
+    let _log = log_sink::shared();
     let world = |who: &'static str| {
         let mut f = fx();
         *f.swap.0.lock().unwrap() = Arc::new(replay_with(undiscovered_row(who)));
@@ -2757,6 +2796,7 @@ fn gen_world(step: &GenStep) -> ReplayTransport {
 ///   dave (readers of none) get the same clause.
 #[test]
 fn r142a_generative_listing_states_never_hide_a_named_repo() {
+    let _log = log_sink::shared();
     use rand::{Rng, SeedableRng};
     let seeds: u64 = std::env::var("R142A_SEEDS")
         .ok()
@@ -2907,6 +2947,7 @@ fn gen_state(f: &Fx, slug: &str) -> Option<RepoState> {
 /// adapter for good (mutant m4: forgetting only at the `Gone` write).
 #[test]
 fn r142a_a_gone_repo_read_again_by_a_failed_listing_is_still_disclosed() {
+    let _log = log_sink::shared();
     let mut f = fx();
     let mut unlisted = Default::default();
     let mut step_with = |f: &mut Fx, listed: [bool; 3], listing: GenListing| {
@@ -2973,6 +3014,7 @@ fn r142a_a_gone_repo_read_again_by_a_failed_listing_is_still_disclosed() {
 /// principal (dave).
 #[test]
 fn r142a_a_repo_the_inventory_loses_is_disclosed() {
+    let _log = log_sink::shared();
     let mut f = fx();
     *f.swap.0.lock().unwrap() = Arc::new(replay_with(pub_tools));
     f.setup();
@@ -3026,6 +3068,7 @@ fn r142a_a_repo_the_inventory_loses_is_disclosed() {
 /// answer is complete again (no stuck clause).
 #[test]
 fn r142a_a_repo_just_gone_is_disclosed_at_the_first_pass_naming_it() {
+    let _log = log_sink::shared();
     let mut f = fx();
     *f.swap.0.lock().unwrap() = Arc::new(replay_with(pub_tools));
     f.setup();
@@ -3176,6 +3219,7 @@ fn r132_list(f: &mut Fx) -> Option<Vec<RepoKey>> {
 /// everyone. An attempt that lists every workspace clears it.
 #[test]
 fn r132_a_blocked_workspace_inventory_makes_answers_incomplete() {
+    let _log = log_sink::shared();
     let mut f = fx();
     *f.swap.0.lock().unwrap() = Arc::new(r132_world(true, true));
     r132_round(&mut f, true);
@@ -3216,6 +3260,7 @@ fn r132_a_blocked_workspace_inventory_makes_answers_incomplete() {
 /// stays while they fail.
 #[test]
 fn r132_a_whole_listing_failure_after_a_complete_one_discloses_at_once() {
+    let _log = log_sink::shared();
     let mut f = fx();
     *f.swap.0.lock().unwrap() = Arc::new(r132_world(true, false));
     r132_round(&mut f, true);
@@ -3240,6 +3285,7 @@ fn r132_a_whole_listing_failure_after_a_complete_one_discloses_at_once() {
 /// the attempt sets the flag; the next complete one clears it.
 #[test]
 fn r132_a_deferred_listing_discloses_until_one_lists_every_workspace() {
+    let _log = log_sink::shared();
     let mut f = fx();
     *f.swap.0.lock().unwrap() = Arc::new(r132_world(true, false));
     r132_round(&mut f, true);
@@ -3266,6 +3312,7 @@ fn r132_a_deferred_listing_discloses_until_one_lists_every_workspace() {
 /// process's start.
 #[test]
 fn r132_a_refused_listing_discloses() {
+    let _log = log_sink::shared();
     let mut f = fx();
     f.setup();
     let host = HostId::new("bbc").unwrap();
@@ -3293,6 +3340,7 @@ fn r132_a_refused_listing_discloses() {
 /// permission pass.
 #[test]
 fn r132_clearing_needs_every_workspace_listed() {
+    let _log = log_sink::shared();
     let mut f = fx();
     *f.swap.0.lock().unwrap() = Arc::new(r132_world(true, true));
     r132_list(&mut f).expect("acme was listed");
@@ -3334,6 +3382,7 @@ impl Transport for FlagProbe {
 /// listing every workspace.
 #[test]
 fn r132_startup_counts_as_unlisted_until_the_first_listing() {
+    let _log = log_sink::shared();
     let mut f = fx();
     *f.swap.0.lock().unwrap() = Arc::new(r132_world(true, false));
     r132_round(&mut f, true);
@@ -3380,6 +3429,7 @@ fn r132_startup_counts_as_unlisted_until_the_first_listing() {
 /// repo's reader in the second) equals alice's.
 #[test]
 fn r132_blocked_inventory_discloses_the_same_whatever_is_hidden() {
+    let _log = log_sink::shared();
     let world = |site_public: bool| {
         let mut f = fx();
         let mut t = r132_world(site_public, true);
@@ -3450,6 +3500,7 @@ fn r132_blocked_inventory_discloses_the_same_whatever_is_hidden() {
 /// the next finished pass (fail closed), and a clean pass clears it.
 #[test]
 fn r132_an_unreadable_memo_sets_the_flag() {
+    let _log = log_sink::shared();
     let mut f = fx();
     *f.swap.0.lock().unwrap() = Arc::new(r132_world(true, false));
     f.store
@@ -3470,6 +3521,7 @@ fn r132_an_unreadable_memo_sets_the_flag() {
 /// not overwritten, so counts kept from before a restart are not wiped.
 #[test]
 fn r132_a_memo_read_fault_keeps_the_pass_evidence() {
+    let _log = log_sink::shared();
     let mut f = fx();
     *f.swap.0.lock().unwrap() = Arc::new(replay_with(undiscovered_row("alice")));
     {
@@ -3572,11 +3624,13 @@ fn gone_seed_over_an_unreadable_memo(fault: bool) {
 
 #[test]
 fn r142a_a_gone_seed_never_writes_over_an_unparseable_memo() {
+    let _log = log_sink::shared();
     gone_seed_over_an_unreadable_memo(false);
 }
 
 #[test]
 fn r142a_a_gone_seed_never_writes_over_an_unreadable_memo() {
+    let _log = log_sink::shared();
     gone_seed_over_an_unreadable_memo(true);
 }
 
@@ -3587,6 +3641,7 @@ fn r142a_a_gone_seed_never_writes_over_an_unreadable_memo() {
 /// last complete sweep's count (none yet).
 #[test]
 fn bbc_partial_sweep_hints_are_not_carried_over() {
+    let _log = log_sink::shared();
     let acme = enc(&uuid_of("workspaces", "acme"));
     let beta = enc(&uuid_of("workspaces", "beta"));
     let unknown = |v: &mut serde_json::Value| {
@@ -3642,6 +3697,7 @@ fn bbc_partial_sweep_hints_are_not_carried_over() {
 /// and must charge the perms bucket for both pages it sends.
 #[test]
 fn bbc_per_repo_sync_charges_every_page() {
+    let _log = log_sink::shared();
     let mut f = fx();
     *f.swap.0.lock().unwrap() = Arc::new(replay_with(tools_row));
     f.setup();
@@ -3707,6 +3763,7 @@ fn charged(budget: &mut lanternfish_scm::cost::Budget, bucket: &str) -> f64 {
 /// hooks-management bucket.
 #[test]
 fn bbc_credential_checks_charge_what_they_send() {
+    let _log = log_sink::shared();
     let mut f = fx();
     let hooks = secret(f._dir.path(), "hooks", "hooks-token\n");
     let (_s, hs) = restart(&f, replay_with(tools_row), |s| {
@@ -3742,6 +3799,7 @@ fn bbc_credential_checks_charge_what_they_send() {
 /// never see the check.
 #[test]
 fn bbc_credential_check_lines_keep_the_sync_role() {
+    let _log = log_sink::alone();
     let mut f = fx();
     let hooks = secret(f._dir.path(), "hooks", "hooks-token\n");
     let (_s, hs) = restart(&f, replay_with(tools_row), |s| {
@@ -3784,6 +3842,7 @@ fn bbc_credential_check_lines_keep_the_sync_role() {
 /// workspace. A guard, passing before R87 too.)
 #[test]
 fn bbc_one_token_credential_check_charges_what_it_sends() {
+    let _log = log_sink::shared();
     let mut f = fx();
     let stop = std::sync::atomic::AtomicBool::new(false);
     let (_s, hs) = restart(&f, replay(), |s| {
@@ -3842,6 +3901,7 @@ fn tokens(hs: &HostSync) -> std::collections::BTreeMap<String, (Option<bool>, Op
 
 #[test]
 fn bbc_expires_at_is_validated() {
+    let _log = log_sink::shared();
     let dir = tempfile::tempdir().unwrap();
     let text = config_text(dir.path());
     assert!(text.contains("[host.sync_identity]\ncred_kind = \"api_token\"\n"));
@@ -3882,6 +3942,7 @@ fn bbc_expires_at_is_validated() {
 /// how the stand watches evidence age out.
 #[test]
 fn bbc_staleness_below_the_bound_floor_warns() {
+    let _log = log_sink::alone();
     let dir = tempfile::tempdir().unwrap();
     let text = config_text(dir.path());
     let floor_warnings = |t: &str| -> Vec<String> {
@@ -3955,6 +4016,7 @@ fn bbc_staleness_below_the_bound_floor_warns() {
 /// the declared expiry as days left; not again within the day.
 #[test]
 fn bbc_credentials_are_checked_with_declared_expiry() {
+    let _log = log_sink::shared();
     let mut f = fx();
     let at = std::time::SystemTime::now() + Duration::from_secs(40 * 86_400 + 3_600);
     let (swap, hs) = restart(&f, replay(), |s| {
@@ -3983,6 +4045,7 @@ fn bbc_credentials_are_checked_with_declared_expiry() {
 /// carries the role, and the gauge says not ok until a check passes.
 #[test]
 fn bbc_dead_perms_token_is_named() {
+    let _log = log_sink::shared();
     let mut f = fx();
     f.setup();
     assert_eq!(tokens(&f.hs)["perms"].0, Some(true));
@@ -4078,6 +4141,7 @@ fn dead_inventory_token(f: &mut Fx) {
 /// not after the 600 s retry interval (as the perms token after a sweep).
 #[test]
 fn bbc_inventory_token_recovers_within_a_round() {
+    let _log = log_sink::shared();
     let mut f = fx();
     dead_inventory_token(&mut f);
     let t = Arc::new(replay());
@@ -4102,6 +4166,7 @@ fn bbc_inventory_token_recovers_within_a_round() {
 /// a check passes: the listing alone does not turn it back to 1.
 #[test]
 fn bbc_inventory_gauge_stays_0_until_a_check_passes() {
+    let _log = log_sink::shared();
     let mut f = fx();
     f.setup();
     assert_eq!(tokens(&f.hs)["inventory"].0, Some(true));
@@ -4147,6 +4212,7 @@ fn bbc_inventory_gauge_stays_0_until_a_check_passes() {
 /// refusal after a good listing, until a sweep clears it.
 #[test]
 fn bbc_one_token_listing_does_not_clear_the_perms_refusal() {
+    let _log = log_sink::shared();
     let mut f = fx();
     let (swap, hs) = restart(&f, replay_with(one_token), one_token_config);
     let mut unlisted = Default::default();
@@ -4181,6 +4247,7 @@ fn bbc_one_token_listing_does_not_clear_the_perms_refusal() {
 /// forward.
 #[test]
 fn bbc_inventory_partial_listing_keeps_the_refusal() {
+    let _log = log_sink::shared();
     let mut f = fx();
     dead_inventory_token(&mut f);
     let mut t = replay();
@@ -4226,6 +4293,7 @@ fn repo_reads(t: &ReplayTransport) -> std::collections::BTreeMap<String, u32> {
 /// the estimate silently drifting.
 #[test]
 fn bbc_reconcile_rest_costs_match_the_estimator() {
+    let _log = log_sink::shared();
     use lanternfish_daemon::estimate::BBC_POLL_COST;
     let root = tempfile::tempdir().unwrap();
     let r = root.path();
@@ -4315,6 +4383,7 @@ fn bbc_reconcile_rest_costs_match_the_estimator() {
 /// only while it is: a perms bucket with no room sends no sweep call.
 #[test]
 fn bbc_sweep_metering_matches_the_estimator() {
+    let _log = log_sink::shared();
     let mut f = fx();
     f.setup();
     let t = Arc::new(replay());
@@ -4356,6 +4425,7 @@ fn bbc_sweep_metering_matches_the_estimator() {
 /// perms token is reported refused.
 #[test]
 fn bbc_refused_workspace_lookup_stops_the_round() {
+    let _log = log_sink::shared();
     let mut f = fx();
     let mut t = replay_with(tools_row);
     // Both tokens are refused the lookup. The workspace uuids are cached per
@@ -4430,6 +4500,7 @@ fn now_s() -> f64 {
 /// every page, so metered use equals what Bitbucket counts.
 #[test]
 fn bbc_inventory_meters_every_call_it_sends() {
+    let _log = log_sink::shared();
     let mut f = fx();
     let mut budget = f.hs.budget().unwrap();
     let t = Arc::new(replay());
@@ -4452,6 +4523,7 @@ fn bbc_inventory_meters_every_call_it_sends() {
 /// still metered.
 #[test]
 fn bbc_a_listing_larger_than_the_limit_meters_every_call() {
+    let _log = log_sink::shared();
     let mut f = fx();
     let mut budget = f.hs.budget().unwrap();
     let mut unlisted = Default::default();
@@ -4480,6 +4552,7 @@ fn bbc_a_listing_larger_than_the_limit_meters_every_call() {
 /// calls, the second page and its re-read went out on room never charged.
 #[test]
 fn bbc_a_listing_never_sends_past_the_limit() {
+    let _log = log_sink::shared();
     let mut f = fx();
     let mut budget = f.hs.budget().unwrap();
     let mut unlisted = Default::default();
@@ -4511,6 +4584,7 @@ fn bbc_a_listing_never_sends_past_the_limit() {
 /// no state moves.
 #[test]
 fn bbc_a_throttled_bucket_lists_nothing() {
+    let _log = log_sink::shared();
     let mut f = fx();
     let mut unlisted = Default::default();
     inventory(&mut f.store, &f.hs, UnixMillis::now(), &mut unlisted)
@@ -4541,6 +4615,7 @@ fn bbc_a_throttled_bucket_lists_nothing() {
 /// once and sends nothing, instead of spending pages it throws away.
 #[test]
 fn bbc_a_listing_without_room_for_the_last_one_sends_nothing() {
+    let _log = log_sink::shared();
     use lanternfish_scm::cost::{Cost, Tier};
     let mut f = fx();
     let mut budget = f.hs.budget().unwrap();
@@ -4612,6 +4687,7 @@ impl Transport for Probe {
 /// the round leaves every call sent in it.
 #[test]
 fn bbc_the_loop_saves_what_it_sends() {
+    let _log = log_sink::shared();
     // Write the spent figures at every save point, so a missing one shows.
     let (log, seen, _) = probed_round(0.0);
     assert!(log.len() > 5, "a whole round: {}", log.len());
@@ -4679,6 +4755,7 @@ fn probed_round(spent_save_calls: f64) -> (Vec<Request>, Vec<(u64, f64)>, f64) {
 /// permission round and the inventory listing (each bucket its own step).
 #[test]
 fn bbc_headerless_429s_back_off_through_the_round_and_the_listing() {
+    let _log = log_sink::shared();
     let mut f = fx();
     let mut unlisted = Default::default();
     inventory(&mut f.store, &f.hs, UnixMillis::now(), &mut unlisted)
@@ -4794,6 +4871,7 @@ fn get_repo_calls(t: &ReplayTransport) -> usize {
 /// the repos page 1 showed.
 #[test]
 fn a_listing_that_fails_on_page_two_confirms_nothing() {
+    let _log = log_sink::shared();
     let mut f = fx();
     f.setup();
     let polled = UnixMillis(UnixMillis::now().0 - 60_000);
@@ -4838,6 +4916,7 @@ fn a_listing_that_fails_on_page_two_confirms_nothing() {
 /// location check leaves the repo unconfirmed.
 #[test]
 fn a_passing_check_does_not_refresh_the_confirmation() {
+    let _log = log_sink::shared();
     let mut f = fx();
     f.setup();
     let clock = ConfirmFake::new();
@@ -4868,6 +4947,7 @@ fn a_passing_check_does_not_refresh_the_confirmation() {
 /// answer, for every path that asks it.
 #[test]
 fn location_evicts_on_any_non_ok_check() {
+    let _log = log_sink::shared();
     let mut f = fx();
     f.setup();
     let polled = UnixMillis(UnixMillis::now().0 - 60_000);
@@ -4898,6 +4978,7 @@ fn location_evicts_on_any_non_ok_check() {
 /// accepted up to their ceilings (3,600 s and 14,400 s) and refused above.
 #[test]
 fn location_max_age_above_the_ceiling_is_refused() {
+    let _log = log_sink::shared();
     let dir = tempfile::tempdir().unwrap();
     let base = config_text(dir.path());
     let with = |extra: &str| format!("{base}\n[sync]\n{extra}\n");
@@ -4913,6 +4994,7 @@ fn location_max_age_above_the_ceiling_is_refused() {
 /// Bitbucket Cloud. The default arm (here plain git) never does.
 #[test]
 fn only_listed_adapters_confirm_by_listing() {
+    let _log = log_sink::shared();
     let f = fx();
     assert!(lanternfish_daemon::sync::confirms_by_listing(&f.hs.adapter));
     let plain = lanternfish_daemon::sync::Adapter::Plain(
@@ -4930,6 +5012,7 @@ fn only_listed_adapters_confirm_by_listing() {
 /// Cloud makes no `GetRepo` call for the repos it polls.
 #[test]
 fn bbc_a_quiet_round_after_a_listing_reads_no_repo() {
+    let _log = log_sink::shared();
     let root = tempfile::tempdir().unwrap();
     let r = root.path();
     let git_base = "https://bbc.example.test";
@@ -4961,6 +5044,7 @@ fn bbc_a_quiet_round_after_a_listing_reads_no_repo() {
 /// The perms bucket here holds two calls; acme's sweep needs more.
 #[test]
 fn bbc_sweep_stopped_by_the_budget_is_disclosed() {
+    let _log = log_sink::alone();
     use lanternfish_daemon::sync::Adapter;
     use lanternfish_scm::cost::{BucketKind, Budget, TierShares};
     let mut f = fx();
@@ -5100,6 +5184,7 @@ fn round_with_app_retargeted(t: ReplayTransport) -> (Vec<String>, bool, bool) {
 /// once the token works again. The user round still runs.
 #[test]
 fn bbc_every_workspace_refused_skips_per_repo_syncs() {
+    let _log = log_sink::shared();
     let mut t = replay_with(tools_row);
     for ws in ["acme", "beta"] {
         add(&mut t, "perms", sweep_page1(ws), 403);
@@ -5116,6 +5201,7 @@ fn bbc_every_workspace_refused_skips_per_repo_syncs() {
 /// does not count as refused, so the per-repo syncs still run.
 #[test]
 fn bbc_one_workspace_failing_otherwise_keeps_per_repo_syncs() {
+    let _log = log_sink::shared();
     let mut t = replay_with(tools_row);
     add(&mut t, "perms", sweep_page1("acme"), 403);
     add(&mut t, "perms", sweep_page1("beta"), 500);
@@ -5146,6 +5232,7 @@ fn with_dave_token(f: &Fx) -> (Arc<Swap>, HostSync) {
 /// the token's first listing to fail.
 #[test]
 fn bbc_token_less_snapshot_is_retracted_when_a_token_is_configured() {
+    let _log = log_sink::shared();
     let mut f = fx();
     *f.swap.0.lock().unwrap() = Arc::new(replay_with(tools_row));
     f.setup();
@@ -5168,6 +5255,7 @@ fn bbc_token_less_snapshot_is_retracted_when_a_token_is_configured() {
 /// the start-up path runs: dave's token-less snapshot is already retracted.
 #[test]
 fn bbc_token_less_snapshot_is_retracted_at_sync_role_start() {
+    let _log = log_sink::shared();
     let mut f = fx();
     *f.swap.0.lock().unwrap() = Arc::new(replay_with(tools_row));
     f.setup();
@@ -5211,6 +5299,7 @@ fn size_calls(t: &ReplayTransport) -> usize {
 /// `bbc_sweep_size_from_a_stopped_sweeps_first_page`.)
 #[test]
 fn bbc_sweep_size_is_read_once_at_start() {
+    let _log = log_sink::shared();
     use lanternfish_daemon::estimate::SweepBand;
     use lanternfish_daemon::sync::Adapter;
     let mut f = fx();
@@ -5275,6 +5364,7 @@ fn bbc_sweep_size_is_read_once_at_start() {
 /// so a long-running daemon's verdict does not go stale.
 #[test]
 fn bbc_sweep_size_falls_back_to_the_counted_calls() {
+    let _log = log_sink::shared();
     use lanternfish_daemon::estimate::SweepBand;
     use lanternfish_daemon::sync::Adapter;
     let mut f = fx();
@@ -5302,6 +5392,7 @@ fn bbc_sweep_size_falls_back_to_the_counted_calls() {
 /// round stops after one call.
 #[test]
 fn bbc_sweep_size_from_a_stopped_sweeps_first_page() {
+    let _log = log_sink::shared();
     use lanternfish_daemon::estimate::SweepBand;
     use lanternfish_daemon::sync::Adapter;
     use lanternfish_scm::cost::{BucketKind, Budget, TierShares};
@@ -5410,6 +5501,7 @@ fn listing_calls(t: &ReplayTransport) -> usize {
 /// is not measured: unknown.
 #[test]
 fn bbc_sweep_size_on_a_shared_bucket_counts_the_inventory_demand() {
+    let _log = log_sink::shared();
     use lanternfish_daemon::estimate::SweepBand;
     use lanternfish_daemon::sync::Adapter;
     use lanternfish_scm::cost::{BucketKind, Budget, Cost, Tier, TierShares};
@@ -5508,6 +5600,7 @@ fn bbc_sweep_size_on_a_shared_bucket_counts_the_inventory_demand() {
 /// band it leaves is never fine, even when its sizes would be.
 #[test]
 fn bbc_sweep_stopped_by_the_budget_is_never_fine() {
+    let _log = log_sink::shared();
     use lanternfish_daemon::estimate::SweepBand;
     use lanternfish_daemon::sync::Adapter;
     use lanternfish_scm::cost::{BucketId, Budget, Cost, Tier, TierShares};
@@ -5562,6 +5655,7 @@ fn bbc_sweep_stopped_by_the_budget_is_never_fine() {
 /// sizing call, so acme is asked and beta's charge is refused.
 #[test]
 fn bbc_sweep_sizing_holds_on_the_budget_and_halts_on_a_429() {
+    let _log = log_sink::shared();
     use lanternfish_daemon::estimate::SweepBand;
     use lanternfish_daemon::sync::Adapter;
     use lanternfish_scm::cost::{BucketKind, Budget, TierShares};
@@ -5649,6 +5743,7 @@ fn bbc_sweep_sizing_holds_on_the_budget_and_halts_on_a_429() {
 /// (`bbc_sweep_sizing_holds_on_the_budget_and_halts_on_a_429`).
 #[test]
 fn bbc_a_bucket_below_one_call_reads_never() {
+    let _log = log_sink::shared();
     use lanternfish_daemon::estimate::SweepBand;
     use lanternfish_daemon::sync::Adapter;
     use lanternfish_scm::cost::{BucketKind, Budget, TierShares};
@@ -5710,6 +5805,7 @@ fn size_path_of(ws: &str) -> String {
 /// Here beta's listing fails, so the listing never completes.
 #[test]
 fn bbc_sweep_size_on_a_shared_bucket_without_a_listing_is_unknown() {
+    let _log = log_sink::shared();
     use lanternfish_daemon::estimate::SweepBand;
     use lanternfish_daemon::sync::Adapter;
     let f = fx();
@@ -5756,16 +5852,37 @@ fn bbc_sweep_size_on_a_shared_bucket_without_a_listing_is_unknown() {
 /// R119 (review L3, round 2 L2): a workspace whose pin was refused is not
 /// sized: it is unknown, and no `bbc_sweep_sizing` or
 /// `bbc_sweep_sizing_failed` line names it (asking it would fail with an
-/// error that carries its slug). The log is this process's stderr
-/// (nextest runs each test in its own process), moved to a file.
+/// error that carries its slug). The log is this process's stderr, moved
+/// to a file while the test has the log alone (`log_sink`: under
+/// `cargo test` the binary's other tests are threads of this process).
 #[test]
 fn bbc_sweep_sizing_skips_a_refused_pin() {
+    let _log = log_sink::alone();
     use lanternfish_daemon::estimate::SweepBand;
     use lanternfish_daemon::sync::Adapter;
     use std::os::fd::AsRawFd;
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("stderr.log");
     let file = std::fs::File::create(&log).unwrap();
+    // The process's stderr is put back when the test ends, pass or fail
+    // (before the log lock is released), so that later tests' lines are
+    // not written into a removed file.
+    struct Restore(libc::c_int);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: puts back the descriptor saved below, then closes it.
+            #[allow(unsafe_code)]
+            unsafe {
+                libc::dup2(self.0, 2);
+                libc::close(self.0);
+            }
+        }
+    }
+    // SAFETY: dup of 2, kept by the guard.
+    #[allow(unsafe_code)]
+    let saved = unsafe { libc::dup(2) };
+    assert!(saved >= 0);
+    let _restore = Restore(saved);
     // SAFETY: dup2 of a descriptor this test owns onto 2.
     #[allow(unsafe_code)]
     let r = unsafe { libc::dup2(file.as_raw_fd(), 2) };
@@ -5828,6 +5945,7 @@ fn bbc_sweep_sizing_skips_a_refused_pin() {
 /// line says why. No round runs, so no host call is made.
 #[test]
 fn r151_an_unreadable_freshness_at_start_ends_the_sync_role() {
+    let _log = log_sink::shared();
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let f = fx();
     let c = rusqlite::Connection::open(&f.store_path).unwrap();
@@ -5866,6 +5984,7 @@ fn r151_an_unreadable_freshness_at_start_ends_the_sync_role() {
 /// origin, is refused too. Two hosts on different workspaces are fine.
 #[test]
 fn r154_two_bbc_hosts_on_one_workspace_are_refused() {
+    let _log = log_sink::shared();
     let dir = tempfile::tempdir().unwrap();
     let good = config_text(dir.path());
     let start = good.find("[[host]]").unwrap();

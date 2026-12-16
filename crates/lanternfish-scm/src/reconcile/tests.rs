@@ -11,7 +11,7 @@ use crate::hosts::plain_git::{PlainGitHost, PlainGitRepo, sync_inventory};
 use crate::model::{HostId, RepoEvent, Visibility};
 use crate::sink::testing::Recorder;
 use crate::store::OutboxEvent;
-use crate::testgit::{Remote, connected, opts};
+use crate::testgit::{Remote, connected, ident, opts};
 use crate::testkit;
 
 // ---- pure diff --------------------------------------------------------------
@@ -2404,7 +2404,8 @@ fn big_commit(r: &Remote, bytes: usize, seed: u64) -> String {
     rand_chacha::ChaCha8Rng::seed_from_u64(seed).fill_bytes(&mut data);
     let git = |args: &[&str], stdin: Option<&[u8]>| -> String {
         let mut c = lanternfish_core::git::git_cmd(&r.dir);
-        c.args(args)
+        ident(&mut c)
+            .args(args)
             .stdin(if stdin.is_some() {
                 Stdio::piped()
             } else {

@@ -1,0 +1,128 @@
+# Releasing lanternfish
+
+For maintainers. A release is built by a GitHub Actions workflow, signed by hand with the release key on the maintainer's own machine, and published by hand. No step publishes anything by itself: the workflow has no secrets and no write permission, and the local step only writes files and prints the commands to run.
+
+What a release holds, and how users check it, is in the operator guide (§1.1, "The signed MANIFEST" and "The installer").
+
+## The steps
+
+| # | Step | Where | Manual? |
+|---|---|---|---|
+| 0 | The release key is in `ops/release/allowed_signers` (once, and when it changes) | a commit | yes |
+| 1 | Set the version in `Cargo.toml` (`[workspace.package]`), commit, land on `main` | a commit | yes |
+| 2 | Run the release workflow on that commit | GitHub Actions | started by hand, then automatic |
+| 3 | Download its artifact | your machine | yes |
+| 4 | `scripts/release-finish.sh`: verify, sign, fill and sign the installer, write the formula | your machine, with the key | yes (the key never leaves your machine) |
+| 5 | The clean-machine tests on the signed result | your machine | yes |
+| 6 | Publish, with the commands step 4 printed: assets, then the installer, then the formula | GitHub, the site, the tap | yes |
+
+### 0. The release key
+
+`ops/release/allowed_signers` lists the release keys, one or two (a primary and a backup), each as
+
+```
+release@lanternfish.io namespaces="lanternfish-release,lanternfish-installer" ssh-ed25519 AAAA...
+```
+
+(or `sk-ssh-ed25519@openssh.com` for a hardware key). The key signs two things, each in its own namespace: the `MANIFEST` (`lanternfish-release`) and `install.sh` (`lanternfish-installer`), so one signature can never pass as the other. A key listed for `lanternfish-release` only cannot sign the installer, and `release-finish.sh` refuses it. Until a key is listed, `scripts/release-sign.sh` refuses every key and no release can be signed. Publish the key line out of band as well (release notes, the site), so a user can compare it in two places.
+
+### 1. The version
+
+The tag is `v<version>`; the installer and the formula download from `https://github.com/stillglow-dev/lanternfish/releases/download/v<version>/`. The release commit must hold the key of step 0: `install.sh` embeds the keys of the release commit's `allowed_signers`.
+
+### 2. The workflow
+
+`.github/workflows/release-amd64.yml` (its file name is the one `main` already registered; it builds every target now). Manual only:
+
+```bash
+gh workflow run release-amd64.yml --ref main
+```
+
+GitHub dispatches a workflow only when a file of that name is on the default branch, and then runs the copy on the branch given.
+
+| Job | Runner | What |
+|---|---|---|
+| `linux` (amd64) | `ubuntu-24.04` | `scripts/release.sh --platform linux/amd64 --image-archive`: server and static client tarballs, the image archive, the quick-start archive; the offline container smoke, the unit check, `lfrg --version`; the MANIFEST fragment |
+| `linux` (arm64) | `ubuntu-24.04-arm` | the same, natively on arm64 |
+| `macos` | `macos-15` (Apple silicon) | `scripts/release.sh --platform darwin/arm64`: the macOS client |
+| `assemble` | `ubuntu-24.04` | `scripts/release-manifest.sh assemble --complete` and `verify --complete` over the three fragments; `scripts/release-image-sources.sh collect`: the source of every Debian package in both images, from snapshot.debian.org |
+| `install-test` | all three | `ops/install/clean-machine.sh` on the result (below), with a throwaway key made in the job |
+
+The result is one artifact, `lanternfish-<version>-unsigned-<commit>`, kept 7 days:
+
+- `release/`: `MANIFEST` and every file it lists (no signature);
+- `image-sources/lanternfish-image-sources-<version>.tar`: the image's Debian sources. It is not listed in the `MANIFEST`, so it is not covered by the signature; its sha256 is in `logs/summary.txt` and in step 4's output;
+- `logs/`.
+
+Inputs: `reproducible` (build each Linux target twice and require identical `SHA256SUMS`; off by default) and `install_tests` (on by default).
+
+### 3. Download
+
+```bash
+gh run download <run id> -n lanternfish-<version>-unsigned-<commit> -D ~/release-<version>
+```
+
+### 4. Finish: sign, installer, formula
+
+From a clean checkout of the release commit, with a checkout of the Homebrew tap (`stillglow-dev/homebrew-tap`) at a commit whose `scripts/gen-lfrg-formula.py` you have read:
+
+```bash
+scripts/release-finish.sh --version <version> --key <path to the release key> \
+  --tap <tap checkout> --tap-commit <full commit id of the tap> --out <new directory> ~/release-<version>
+```
+
+The generator is another repository's code and runs on the machine that holds the release key, so it is pinned by hand: the tap checkout must be at `--tap-commit` and hold no changed or untracked file. When the tap has moved on, read the generator's diff before naming the new commit.
+
+It refuses, and writes nothing, unless: this checkout's workspace version is `<version>`, its `HEAD` is the commit every `BUILDINFO` names, and it has no changed or untracked file; `release/` verifies as the complete release of `<version>` (every asset of the install contract, each sha256, each `BUILDINFO`, the image and quick-start archives read); the image-sources tar is `<version>`'s; the tap checkout is clean and at `--tap-commit`. Then, on a copy: it signs the `MANIFEST` (`scripts/release-sign.sh`) and checks the signature against `allowed_signers`; fills `install.sh` (`scripts/release-installer.sh`) and signs it (`release-sign.sh --installer`); runs the tap's `scripts/gen-lfrg-formula.py` on the signed `MANIFEST`. A `release/` that already holds a `MANIFEST.sig` (signed elsewhere) is checked, not signed again.
+
+The output directory holds `release/` (the GitHub release's files, `MANIFEST.sig` included), `image-sources/`, `installer/install.sh` and `install.sh.sig`, `tap/Formula/lfrg.rb`, and `PUBLISH.txt`: the publish commands, also printed. Nothing is run: no tag, no upload, no push.
+
+### 5. Clean-machine tests
+
+The workflow's `install-test` jobs run these on the unsigned artifact, with a throwaway key. Run them again here on the signed result, before publishing: it is the first run with the real signature and the real `allowed_signers`.
+
+`ops/install/clean-machine.sh` serves a release over HTTPS on 127.0.0.1 with a throwaway certificate, fills `install.sh` for that address (the published one differs only in the URL), and runs, as the user under test: the installer piped to `sh`, `lfrg --version`, a re-run, `--try` on a fresh git repository with a search for a symbol only it holds (exit 0, its line) and one nobody holds (exit 1), `--try` again, `lanternfish-quickstart destroy --yes`, `--uninstall`, then checks that nothing is left in `HOME`, in `TMPDIR` (where the installer stages its downloads) or in Docker (the image `lanternfish/daemon:<version>`, which uninstall leaves by design, is removed first). `HOME` is compared by name and by the content of every file; `.profile`, `.bashrc` and `.zshrc` are made first when it has none, so an edit of a shell start-up file shows. Empty `.local`, `.local/bin`, `.local/share`, `.local/state`, `.config` and `.cache` directories are allowed; nothing else, empty or not.
+
+```bash
+ops/install/clean-machine.sh --release <out>/release host            # this machine, a temporary HOME, the client only
+ops/install/clean-machine.sh --release <out>/release container debian  # Debian trixie, its own Docker engine, --try
+ops/install/clean-machine.sh --release <out>/release container ubuntu  # Ubuntu 24.04
+ops/install/clean-machine.sh --release <out>/release container debian --platform linux/amd64  # the other architecture's client, emulated
+```
+
+`host --try` uses the machine's own Docker engine and refuses one that already holds `lanternfish/daemon:<version>` or a quick start: it is meant for CI runners. `container` makes its own privileged `docker:dind` engine and removes it, its containers and its volumes at the end; the images it pulls (pinned by digest in the script) stay. With an unsigned artifact, `--throwaway-key` signs a copy of the `MANIFEST` with a key made for the run. The script's own checks run without Docker in `ops/install/clean-machine-test.sh` (part of the gate); the script itself is not part of the gate.
+
+### 6. Publish
+
+Run `PUBLISH.txt` by hand, in its order, stopping at the first failure:
+
+1. **Assets**: the tag `v<version>` on the release commit, pushed; a draft GitHub release from that tag; the files of `release/` uploaded, except the image archives (below); `install.sh` and `install.sh.sig` attached to the draft too (with immutable releases on, a published release's files are fixed, so everything goes on before it is made public); the release made public; `MANIFEST` and `MANIFEST.sig` downloaded back and compared.
+2. **The installer on the site**, only once the assets are public (it downloads them): `install.sh` and `install.sh.sig` copied to the site at `/install/v<version>/` (immutable: never replaced); `/install.sh` pointed at it with a short-cache redirect; the site deployed; the served bytes compared.
+3. **The formula**, only once the assets are public (Homebrew downloads them): `Formula/lfrg.rb` copied into the tap, committed and pushed.
+
+The image archives contain GPL-licensed Debian packages. How their sources are offered is not decided yet. Until it is, `PUBLISH.txt` prints the upload of the image archives and of the image-sources tar as held (commented out), and they are not published anywhere; the client and the formula do not need them, but `--try` does not work from such a release. With immutable releases on, they cannot be added after the release is made public.
+
+## What is manual
+
+- Listing the release key (step 0) and keeping the private key (or hardware key) offline.
+- Setting the version and landing the release commit.
+- Starting the workflow, and downloading its artifact.
+- Signing: `release-finish.sh` runs on the maintainer's machine with the key; the workflow never sees it.
+- Every publish command: the tag, the GitHub release and its uploads, the site copy, redirect and deploy, the tap commit and push.
+- Comparing the published bytes with the local ones (the commands are printed).
+- Reading the tap's generator and naming its commit (`--tap-commit`).
+
+## What has been run, and what has not
+
+Run locally, on an arm64 Mac, from a throwaway checkout whose `allowed_signers` listed a throwaway key: `scripts/release.sh` for linux/arm64 and linux/amd64 (with image archives) and darwin/arm64; the workflow's assemble steps (`assemble --complete`, `verify --complete`, `release-image-sources.sh collect`); `release-finish.sh` with that key and the tap's real generator; `clean-machine.sh` on the result: Debian and Ubuntu containers with `--try` (arm64, in a nested engine), the same with the amd64 client under emulation (the engine and so the image stayed arm64), and the macOS client in a temporary HOME. Every container run then failed one check, "nothing left in HOME": `lanternfish-quickstart destroy` left two empty directories of its own, `~/.config/lanternfish` and `~/.local/state/lanternfish-quickstart`. `destroy` now removes them when nothing else is in them. After that change, from a linux/arm64 and darwin/arm64 build of this change (a throwaway key for the signature): the Debian and Ubuntu arm64 containers with `--try` passed every check, including nothing left in `HOME`, `TMPDIR` and Docker, and so did the macOS client in a temporary HOME. The amd64 client under emulation was not run again after the change.
+
+Not tested:
+
+- **The workflow has never run on GitHub.** It cannot run before it is pushed. It was checked with actionlint (with shellcheck) and the repository's static checks (`scripts/test_release_workflow.py`): actions pinned by commit, read-only permissions, no secrets, manual dispatch only, time limits, the runner labels.
+- On GitHub's runners: every job, including the native amd64 and arm64 builds, the `macos-15` build, the image-sources collection there, and every `install-test` job.
+- `clean-machine.sh host --try` (meant for runners; it refuses a machine that holds a quick start), `--try` with an amd64 engine and image, and `--try` on macOS (Docker Desktop).
+- The publish commands in `PUBLISH.txt`: none has been run.
+- A real release key, including a hardware (`sk-ssh-ed25519`) key: only throwaway Ed25519 keys.
+- `brew install` of a formula written by `release-finish.sh` (the tap's generator has its own tests).
+- The clean-machine tests with `XDG_CONFIG_HOME`, `XDG_STATE_HOME` or `XDG_DATA_HOME` set: every run used the default paths.
+- The Docker before-and-after comparison of `clean-machine-steps.sh` has no Docker-free test; it is exercised only by real `--try` runs.

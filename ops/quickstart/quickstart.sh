@@ -1079,7 +1079,8 @@ write_client_config() {
 }
 
 # `destroy`: remove this project's token file and, if this script wrote it,
-# client.toml. Another client.toml is never touched.
+# client.toml, then lfrg's config directory if that leaves it empty.
+# Another client.toml is never touched.
 remove_client_config() {
   local dir toml
   dir="$(cfg_dir)"
@@ -1088,6 +1089,8 @@ remove_client_config() {
   if [[ -f "$toml" && "$(head -1 "$toml" 2>/dev/null)" == "$(client_mark) (project $PROJECT);"* ]]; then
     rm -f "$toml"
   fi
+  # The directory goes too when nothing is left in it (never recursive).
+  rmdir "$dir" 2>/dev/null || true
 }
 
 # The lines a user pastes (R125): one `claude mcp add` and one curl that
@@ -1369,6 +1372,11 @@ cmd_destroy() {
   setup_compose
   dc down --volumes --remove-orphans
   rm -rf "$STATE"
+  # The quick start's own state directory goes too once no project is left
+  # in it (never recursive); one the user named with LF_STATE_DIR stays.
+  if [[ -z "${LF_STATE_DIR:-}" && "${STATE%/*}" == */lanternfish-quickstart ]]; then
+    rmdir "${STATE%/*}" 2>/dev/null || true
+  fi
   if [[ $TEAM == 1 ]]; then
     # A team quick start writes no lfrg config here (P7); members' own lfrg
     # setups stay theirs, and their tokens no longer work.
