@@ -419,6 +419,10 @@ arm; export FAKE_RUNNING=lf-smoke-git; smoke --image lanternfish/daemon:t
 check "smoke: refuses while another smoke runs" 2 "$(cat "$TMP/rc")" "$(cat "$TMP/o")" "another smoke is running (lf-smoke-git is up)"
 lacks "smoke: refusing removes nothing" "$(cat "$FAKE_LOG")" "docker rm\|docker volume rm\|docker network rm"
 
+out="$(bash "$ROOT/scripts/release.sh" --help 2>&1)"
+check "release.sh --help prints its whole header" 0 $? "$out" "which marks the version .-dirty.\.\$"
+lacks "release.sh --help prints no code" "$out" "^set -euo"
+
 # --- release.sh: foreign tags (H1) ------------------------------------------
 COMMIT12="$(git -C "$ROOT" rev-parse HEAD | cut -c1-12)"
 for t in "$VER" "$VER-dirty" "$DV-$COMMIT12" "$VER-$COMMIT12" "mine" "$VER-arm64"; do

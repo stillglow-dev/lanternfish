@@ -23,6 +23,6 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 case "${1:-}" in
   list|collect) exec python3 -I "$ROOT/ops/release/image-sources.py" "$@" ;;
-  -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
-  *) sed -n '2,20p' "$0" >&2; exit 2 ;;
+  -h|--help) sed -n '2,/^[^#]/{/^#/p;}' "$0"; exit 0 ;;
+  *) sed -n '2,/^[^#]/{/^#/p;}' "$0" >&2; exit 2 ;;
 esac

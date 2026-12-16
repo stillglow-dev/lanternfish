@@ -96,8 +96,9 @@
 # repository or an ancestor of it, or a link; a non-empty DIR must be a
 # previous output (it holds BUILDINFO.json) and hold nothing but the files
 # a release makes (BUILDINFO.json, SHA256SUMS, IMAGE-SHA256SUMS, the two
-# binaries, the tarball and the image archive): only those names are ever
-# removed, and anything else in it is refused, untouched.
+# binaries, the tarballs, and the image and quick-start archives): only
+# those names are ever removed, and anything else in it is refused,
+# untouched.
 #
 # Every build is checked against --platform: BUILDINFO.json's target, the
 # tarball's triple and the ELF machine of both binaries must all name the
@@ -107,8 +108,7 @@
 # exactly one image, under the saved name; that image's platform and the
 # ELF machine of its daemon binary as its layers leave it, whiteouts
 # applied (ops/release/archive-facts.py), on the final file, after the
-# rename. ops/release/smoke.sh reads
-# a loaded image's binary.
+# rename. ops/release/smoke.sh reads a loaded image's binary.
 #
 # Needs Docker with buildx. The only network use is pulling the
 # digest-pinned base images and `cargo fetch --locked`; the compile step
@@ -129,7 +129,7 @@ while [[ $# -gt 0 ]]; do
     --platform) PLATFORM="$2"; shift ;;
     --out) OUT="$2"; shift ;;
     --tag) [[ $# -ge 2 ]] || { echo "release.sh: --tag needs a name" >&2; exit 2; }; TAG="$2"; shift ;;
-    -h|--help) sed -n '2,95p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,/^[^#]/{/^#/p;}' "$0"; exit 0 ;;
     *) echo "release.sh: unknown argument $1" >&2; exit 2 ;;
   esac
   shift
