@@ -654,7 +654,7 @@ suite() {
   truth "[$SH] leftovers: the old staging directory is removed" "$([ ! -e "$H/$SHARE/client/.staging.old1" ]; echo $?)"
 
   # --- --try ----------------------------------------------------------------
-  newhome; : >"$TMP/docker.log"; g="$(getf good "$SRV_ARM")"
+  newhome; : >"$TMP/docker.log"; g="$(getf good "$SRV_ARM")"; ga="$(getf good "$SRV_AMD")"
   inst good --try "$REPOS"
   check "[$SH] --try: builds the image, installs and starts the quick start" 0 "$rc" "$out" "lanternfish-quickstart up --repos $REPOS"
   check "[$SH] --try: says it builds a Docker image" 0 "$rc" "$out" "builds a Docker image"
@@ -665,7 +665,7 @@ suite() {
   f="$(printf '%s\n' "$out" | grep -n "download .*MANIFEST" | head -1 | cut -d: -f1 || true)"
   truth "[$SH] --try: says so before any download (lines $l < $f)" "$([ -n "$l" ] && [ -n "$f" ] && [ "$l" -lt "$f" ]; echo $?)"
   truth "[$SH] --try: the server archive of the engine's arch (arm64) is fetched once, not amd64's" \
-    "$([ "$(getf good "$SRV_ARM")" = $((g + 1)) ] && [ "$(getf good "$SRV_AMD")" = 0 ]; echo $?)"
+    "$([ "$(getf good "$SRV_ARM")" = $((g + 1)) ] && [ "$(getf good "$SRV_AMD")" = "$ga" ]; echo $?)"
   truth "[$SH] --try: one build, by the engine's own builder, for linux/arm64, loaded" \
     "$([ "$(builds)" = 1 ] && grep -qx "buildx build --builder default --platform linux/arm64 --load --provenance=false --sbom=false --progress=plain --iidfile /.*/iid --file /.*/context/Dockerfile /.*/context" "$TMP/docker.log"; echo $?)"
   truth "[$SH] --try: the build's context is exactly the eight verified files, 0755 and 0644" \
