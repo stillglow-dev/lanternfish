@@ -41,7 +41,8 @@
 # downloads anything. A missing default image is loaded from an archive
 # in LF_IMAGE_DIR whose checksum matches (default ~/.local/share/lanternfish/images:
 # lanternfish-daemon-<version>-<arch>.tar.gz with IMAGE-SHA256SUMS) when
-# one is there. Environment: LF_IMAGE (default
+# one is there (an offline hand-over: a public release publishes no image,
+# and install.sh --try builds it before running this). Environment: LF_IMAGE (default
 # lanternfish/daemon:<version>, or <version>-dirty if only that is loaded), LF_PROJECT (compose project, default
 # lanternfish-quickstart), LF_STATE_DIR (where the arguments of `up` are
 # kept, default ~/.local/state/lanternfish-quickstart), LF_WAIT_S (seconds

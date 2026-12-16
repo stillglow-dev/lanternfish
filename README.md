@@ -31,13 +31,14 @@ https://github.com/org/repo.git`. It prints the address to open
 history of every repository it finds, and a line to paste into Claude Code
 (`claude mcp add …`) with a curl check. It also writes `lfrg`'s config, so
 `lfrg hello` works at once. `quickstart.sh up` itself never pulls or builds an image, and downloads
-only the repositories you name with `--url`: an
-air-gapped machine puts a carried-in image archive (with its
-`IMAGE-SHA256SUMS`) in `~/.local/share/lanternfish/images` and `up` loads it
-after checking the sum, instead of building. A release build
-(`scripts/release.sh --image-archive`) writes that image archive for its
-architecture, loading as `lanternfish/daemon:<version>`, and a small
-quick-start archive (`lanternfish-quickstart-<version>.tar.gz`: the script,
+only the repositories you name with `--url`. The installer's `--try` builds
+the image on your own Docker engine from the signed server archive (a release
+publishes no image; operator guide §1.1). An air-gapped machine puts a
+carried-in image archive (with its `IMAGE-SHA256SUMS`) in
+`~/.local/share/lanternfish/images` and `up` loads it after checking the sum,
+instead of building. `scripts/release.sh --image-archive` writes such an
+archive for an offline hand-over, loading as `lanternfish/daemon:<version>`.
+A release build also writes a small quick-start archive (`lanternfish-quickstart-<version>.tar.gz`: the script,
 its compose files and the operator guide). Neither is published yet.
 
 `scripts/release.sh --image` needs Docker with buildx and network access (the

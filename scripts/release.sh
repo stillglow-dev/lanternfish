@@ -13,7 +13,11 @@
 #                                           THIRD-PARTY-LICENSE-TEXTS.txt,
 #                                           reference-config.md,
 #                                           operator-guide.md, the unit,
-#                                           the baked gitconfig
+#                                           the baked gitconfig, and
+#                                           Dockerfile (ops/release/
+#                                           runtime.Dockerfile, stamped:
+#                                           install.sh --try builds the
+#                                           image from this directory)
 #   lanternfish-client-<version>-<arch>-unknown-linux-musl.tar.gz
 #                                           lanternfish-client-.../bin/lfrg
 #                                           (static musl: no glibc floor),
@@ -43,7 +47,9 @@
 #                                           lanternfish/daemon:<version>
 #                                           whatever its local tag; the
 #                                           asset a site (or the quick
-#                                           start's loader) loads
+#                                           start's loader) loads; for an
+#                                           offline hand-over only, a
+#                                           public release has none
 #   IMAGE-SHA256SUMS                        its sha256 (the archive is not
 #                                           claimed reproducible)
 #
@@ -56,6 +62,7 @@
 # --tag NAME            load the image as NAME only (lanternfish/<name>:<tag>)
 # --image-archive       --image, then save the image into DIR (above); an
 #                       air-gapped site loads it with `docker load -i`
+#                       (an offline hand-over: manifest --complete refuses it)
 #
 # A platform that is not the Docker engine's own ("foreign") needs --tag
 # with --image or --image-archive, and the tag must end in -<arch>
