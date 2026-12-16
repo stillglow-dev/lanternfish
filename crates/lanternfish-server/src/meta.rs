@@ -1,0 +1,672 @@
+//! Response metadata (design §7.1): `skipped[]` entries, truncation reasons
+//! and the envelope every tool response carries.
+//!
+//! Everything here is built **after ACL**: a [`Skipped`] entry names only
+//! objects in the principal's view or strings the caller supplied, and the
+//! envelope's `generation` is the view generation (§7.2), never the
+//! internal one.
+
+pub use lanternfish_core::time::rfc3339;
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+
+use crate::visibility::PermSource;
+
+/// Most `skipped[]` entries in one response; the rest are summarized in one
+/// final `overflow` entry (design §7.1).
+pub const MAX_SKIPPED: usize = 50;
+
+/// What a `skipped[]` entry is about. Names only visible objects or the
+/// caller's own strings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct SkipScope {
+    /// A visible repo id, or the caller's repo argument.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// A visible full ref name, or the caller's ref argument or pattern.
+    #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
+    pub ref_name: Option<String>,
+}
+
+/// The concrete next call a `skipped[]` entry suggests.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct Suggested {
+    /// The parameter to change (`scope`, `refs`, `k`, `query`, ...).
+    pub param: &'static str,
+    /// What to do with it.
+    pub hint: String,
+}
+
+/// One `skipped[]` entry (design §7.1).
+///
+/// Reasons used so far: `unknown_ref` (also an unknown repo, with no ref),
+/// `budget`, and the proposed additive `no_visible_default` (§3.3) and
+/// `overflow` (the summary entry past [`MAX_SKIPPED`]). Synced views add
+/// `perm_stale`, `sync_error` (TM-G8), `ref_not_indexed` (TM-G10: a
+/// visible ref or repo that is synced but not served, with a `ref` scope
+/// or a repo-only one) and `index_stale` (index-lag port A3: a visible
+/// repo whose host check is overdue or that is quarantined); each makes
+/// the result incomplete.
+///
+/// Alt backends only (`--backend zoekt`, design `alt-backends.md` §4.4):
+/// `not_indexed` (searchable files the backend did not index) and
+/// `backend_error` (the backend reported an error for the ref); both make
+/// the result incomplete with `truncation_reason: budget`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Skipped {
+    /// Stable reason code.
+    pub reason: &'static str,
+    /// What was skipped. Empty for scope-less entries.
+    #[serde(skip_serializing_if = "SkipScope::is_empty")]
+    pub scope: SkipScope,
+    /// How many files (for `budget`) or entries (for `overflow`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub count: Option<u64>,
+    /// Committer time of the last fully walked commit in an unfinished history run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub walked_until: Option<i64>,
+    /// The next call to make.
+    pub suggested: Suggested,
+}
+
+impl SkipScope {
+    fn is_empty(&self) -> bool {
+        self.repo.is_none() && self.ref_name.is_none()
+    }
+}
+
+impl Skipped {
+    /// An entry without a count.
+    pub fn new(reason: &'static str, scope: SkipScope, param: &'static str, hint: String) -> Self {
+        Skipped {
+            walked_until: None,
+            reason,
+            scope,
+            count: None,
+            suggested: Suggested { param, hint },
+        }
+    }
+}
+
+/// Reasons of path-only entries: files whose content is never searched
+/// (D2, D16, D42). They do not make a result incomplete.
+pub const PATH_ONLY_REASONS: [&str; 8] = [
+    "file_too_large",
+    "excluded_by_config",
+    "binary",
+    "lfs_pointer",
+    "symlink",
+    "submodule",
+    "unsupported_mode",
+    "unclassified",
+];
+
+/// Is `reason` a path-only reason?
+pub fn is_path_only(reason: &str) -> bool {
+    PATH_ONLY_REASONS.contains(&reason)
+}
+
+pub(crate) fn behind_hint(day: Option<std::time::SystemTime>) -> String {
+    let mut hint = "this repository is behind its code host".to_string();
+    if let Some(time) = day {
+        let formatted = rfc3339(time);
+        if let Some((date, _)) = formatted.split_once('T') {
+            hint.push_str(&format!(" (last confirmed on {date} UTC)"));
+        }
+    }
+    hint
+}
+
+/// The one `perm_stale` entry of a view (design `e2e.md` §4.4): an empty
+/// scope, the host count and the hint, `param: "scope"` (`suggested`
+/// always names a real parameter). When only time clears it (the
+/// principal's permissions are not yet probed, R124 operator UX P12) the
+/// hint ends with "retry later", as `index_stale` and the repo-level
+/// `ref_not_indexed` say it (review round 1 L1); `wait_only` itself is
+/// never serialized.
+pub fn perm_stale_entry(d: &crate::visibility::PermStale) -> Skipped {
+    Skipped {
+        walked_until: None,
+        reason: "perm_stale",
+        scope: SkipScope::default(),
+        count: Some(d.hosts),
+        suggested: Suggested {
+            param: "scope",
+            hint: if d.wait_only {
+                format!("{}; retry later", d.hint)
+            } else {
+                d.hint.clone()
+            },
+        },
+    }
+}
+
+/// `entries` plus the view's disclosures that bear on this request (D37:
+/// scoped to the query).
+///
+/// - The host-level `perm_stale` (design `e2e.md` §4.4): one entry with
+///   an empty scope covering every host, so the aggregation below can
+///   never merge two hosts' hints into one. It stays view-wide: it is a
+///   fact of a host, the server does not know which host a repo is on,
+///   and a repo that resolves can still miss a `Classes` unit D4 dropped.
+/// - Repo-level entries (`sync_error`, `index_stale`, `repo_held`) only
+///   for repos within the request's scope ([`crate::core::Ctx::in_scope`]):
+///   a shortfall outside the query's scope cannot affect it. The scope
+///   holds only repos this principal can read, so whether a hidden repo
+///   would fall in it never matters.
+pub fn with_view_disclosures(mut entries: Vec<Skipped>, ctx: &crate::core::Ctx) -> Vec<Skipped> {
+    let view = ctx.view();
+    if let Some(d) = view.perm_stale() {
+        entries.push(perm_stale_entry(d));
+    }
+    // TM-G8: a visible repo whose latest fetch failed the object checks
+    // serves older content (security-gaps §3.4). Names the repo only.
+    for e in view.sync_errors().iter().filter(|e| ctx.in_scope(&e.repo)) {
+        entries.push(Skipped {
+            walked_until: None,
+            reason: "sync_error",
+            scope: SkipScope {
+                repo: Some(e.repo.clone()),
+                ref_name: None,
+            },
+            count: None,
+            suggested: Suggested {
+                param: "scope",
+                hint: format!(
+                    "the host's latest objects failed integrity checks; serving content synced \
+                     before {}",
+                    rfc3339(e.since)
+                ),
+            },
+        });
+    }
+    // Index-lag port A3: a visible repo whose last check of the host is
+    // overdue, or that is quarantined, may trail the host by an unknown
+    // amount. Names the repo only; never the cause text.
+    for e in view.stale_repos().iter().filter(|e| ctx.in_scope(&e.repo)) {
+        let hint = match e.why {
+            crate::visibility::StaleWhy::NeverChecked => {
+                "lanternfish has not checked this repository on its code host since its store \
+                 was created; serving an older index; retry later"
+                    .to_string()
+            }
+            crate::visibility::StaleWhy::Overdue => behind_hint(e.checked_at),
+        };
+        entries.push(Skipped {
+            walked_until: None,
+            reason: "index_stale",
+            scope: SkipScope {
+                repo: Some(e.repo.clone()),
+                ref_name: None,
+            },
+            count: None,
+            suggested: Suggested {
+                param: "scope",
+                hint,
+            },
+        });
+    }
+    // D37: repos lanternfish holds, served or not, in this scope.
+    if let Some(p) = view.pending() {
+        for (repo, day) in p.behind_repos.iter().filter(|(r, _)| ctx.in_scope(r)) {
+            entries.push(Skipped::new(
+                "index_stale",
+                SkipScope {
+                    repo: Some(repo.clone()),
+                    ref_name: None,
+                },
+                "scope",
+                behind_hint(*day),
+            ));
+        }
+        for (repo, h) in p.held_repos.iter().filter(|(r, _)| ctx.in_scope(r)) {
+            entries.push(crate::core::held_skip(repo, h));
+        }
+        for (repo, w) in p.unavailable_repos.iter().filter(|(r, _)| ctx.in_scope(r)) {
+            entries.push(crate::core::unavailable_skip(repo, *w));
+        }
+        // D37: refs of this answer served past the bound behind the store.
+        for (repo, refs) in &p.ref_stale {
+            for (name, age) in refs.iter().filter(|(n, _)| ctx.ref_in_scope(repo, n)) {
+                entries.push(Skipped::new(
+                    "ref_stale",
+                    SkipScope {
+                        repo: Some(repo.clone()),
+                        ref_name: Some(name.clone()),
+                    },
+                    "refs",
+                    if *age == u64::MAX {
+                        format!(
+                            "served behind what lanternfish fetched (a newer commit, or the ref's \
+                             deletion): when that was fetched is not known (not recorded, or stamped \
+                             ahead of this server's clock), so it counts as past the {} s bound; \
+                             retry later",
+                            p.lag_bound_s
+                        )
+                    } else {
+                        format!(
+                            "served behind what lanternfish fetched (a newer commit, or the ref's \
+                             deletion): that was fetched {age} s ago, past the {} s bound; retry later",
+                            p.lag_bound_s
+                        )
+                    },
+                ));
+            }
+        }
+    }
+    entries
+}
+
+/// Reasons that name a state without making the answer short (D37): the
+/// code host itself serves nothing of the repo either (`repo_unavailable`),
+/// or names refs in a form no git client can use either
+/// (`refs_unnameable`, R117: a standing state of the code host).
+pub fn is_informational(reason: &str) -> bool {
+    matches!(reason, "repo_unavailable" | "refs_unnameable")
+}
+
+/// Informational reasons that are a shortfall of an absence answer (R121,
+/// design decision on R117 review M1): refs in scope that were never
+/// searched, so "nothing found" under a ref glob is not definite. Only
+/// [`Ctx::scope_where`](crate::core::Ctx::scope_where) under a glob (and
+/// `list_refs`) adds one, for a visible repo only.
+pub const ABSENCE_SHORTFALL_REASONS: [&str; 1] = ["refs_unnameable"];
+
+/// Does `entries` make an answer that found nothing short (R121)? An
+/// answer that found something keeps those entries informational.
+pub fn absence_shortfall(entries: &[Skipped], absent: bool) -> bool {
+    absent
+        && entries
+            .iter()
+            .any(|e| ABSENCE_SHORTFALL_REASONS.contains(&e.reason))
+}
+
+/// The reasons [`finish_skipped`] keeps last when it cuts the list: the
+/// path-only and informational ones, except those that can make an
+/// absence answer short ([`ABSENCE_SHORTFALL_REASONS`]), which are kept
+/// with the shortfalls so an overflow never hides the reason.
+pub fn is_kept_last(reason: &str) -> bool {
+    is_path_only(reason)
+        || (is_informational(reason) && !ABSENCE_SHORTFALL_REASONS.contains(&reason))
+}
+
+/// Reasons that are a shortfall of what the principal can see: any one of
+/// them makes a response `complete: false` (`perm_stale`, `sync_error`,
+/// `ref_not_indexed`, `index_stale`; security-gaps §5.1, index-lag port
+/// A3). `unknown_ref` too (R122, absence audit A3): a repo or ref the
+/// caller named that no visible repo has, hidden or absent alike, so the
+/// answer is not "searched everything, found nothing" (as `/api/search`'s
+/// 422). Checked before [`finish_skipped`] caps the list, so an overflow
+/// cannot hide one.
+pub fn has_view_shortfall(entries: &[Skipped]) -> bool {
+    entries.iter().any(|e| {
+        matches!(
+            e.reason,
+            "perm_stale"
+                | "sync_error"
+                | "ref_not_indexed"
+                | "index_stale"
+                | "repo_held"
+                | "ref_stale"
+                | "unknown_ref"
+        )
+    })
+}
+
+/// Aggregate entries per `(reason, repo, ref)` (summing counts; the first
+/// suggestion wins), sort canonically by `(repo, ref, reason)`, and cap the
+/// list at [`MAX_SKIPPED`] with one final `overflow` entry carrying the
+/// number of entries left out.
+pub fn finish_skipped(entries: Vec<Skipped>) -> Vec<Skipped> {
+    let mut agg: BTreeMap<(SkipScope, &'static str), Skipped> = BTreeMap::new();
+    for e in entries {
+        match agg.get_mut(&(e.scope.clone(), e.reason)) {
+            Some(have) => {
+                have.walked_until = have.walked_until.or(e.walked_until);
+                have.count = match (have.count, e.count) {
+                    (None, None) => None,
+                    (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
+                };
+            }
+            None => {
+                agg.insert((e.scope.clone(), e.reason), e);
+            }
+        }
+    }
+    let mut v: Vec<Skipped> = agg.into_values().collect();
+    if v.len() > MAX_SKIPPED {
+        let rest = (v.len() - (MAX_SKIPPED - 1)) as u64;
+        // Three classes, kept in this order: shortfalls (budget,
+        // unknown_ref, `refs_unnameable`, which can make an absence answer
+        // short, R121, …), then the caller's own `repo_cap` bound, then the
+        // kept-last ones ([`is_kept_last`]: path-only entries, which only
+        // describe files that were never searchable, and informational
+        // ones, D37). The overflow must
+        // never hide what was not searched: it hides a shortfall only
+        // behind 49 others (R92 review HIGH 1, where `repo_cap` entries
+        // could push a shortfall out).
+        let class = |e: &Skipped| {
+            if e.reason == "repo_cap" {
+                1
+            } else if is_kept_last(e.reason) {
+                2
+            } else {
+                0
+            }
+        };
+        // Stable: canonical order within a class.
+        v.sort_by_key(class);
+        v.truncate(MAX_SKIPPED - 1);
+        v.sort_by(|a, b| (&a.scope, a.reason).cmp(&(&b.scope, b.reason)));
+        v.push(Skipped {
+            walked_until: None,
+            reason: "overflow",
+            scope: SkipScope::default(),
+            count: Some(rest),
+            suggested: Suggested {
+                param: "scope",
+                hint: format!("{rest} more skipped entries; narrow the scope to see them"),
+            },
+        });
+    }
+    v
+}
+
+/// Why a result is incomplete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Truncation {
+    /// More than k groups matched; the first k in canonical order are
+    /// returned.
+    KLimit,
+    /// A byte budget or the deadline stopped verification; `skipped[]` has
+    /// one `budget` entry per `(repo, ref)` with unverified files.
+    Budget,
+    /// The response-size cap dropped trailing results.
+    Cap,
+    /// `per_repo_limit` dropped groups of some repos; `skipped[]` has a
+    /// `repo_cap` entry per such repo. Reported only when nothing else
+    /// applies (`k_limit`, `budget` and `cap` take precedence; the
+    /// `repo_cap` entries stay).
+    RepoCap,
+}
+
+/// `truncation_reason`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TruncationReason {
+    /// The reason.
+    pub kind: Truncation,
+    /// A concrete next step.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    /// Further cuts that also applied, after `kind` (additive, `search_code`
+    /// on the default arm's agent transports only, P5§23.7): a `budget`
+    /// answer whose rows the response caps then cut carries `["cap"]`.
+    /// Empty and absent everywhere else, so every other answer is
+    /// byte-identical.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<Truncation>,
+}
+
+/// Result order (design §5.3): `(repo, ref, path)` byte order.
+pub const ORDER_CANONICAL: &str = "canonical";
+
+/// Ranked result order (ranking design §4.6); the envelope then carries
+/// `rank`.
+pub const ORDER_RANK: &str = "rank";
+
+/// The navigation tools' order: results grouped by role (`nav.rs`).
+pub const ORDER_NAV_ROLE: &str = "nav_role";
+
+/// The history tools' order (design history §3.1): committer time
+/// descending, then commit id.
+pub const ORDER_HISTORY: &str = "history";
+
+/// Every `order` an answer can carry. The OpenAPI `ToolAnswer` schema's
+/// enum is this list, and every emitter uses one of these constants
+/// (pinned by `openapi::tests::the_order_enum_is_every_order_the_server_emits`).
+pub const ORDERS: [&str; 4] = [ORDER_CANONICAL, ORDER_RANK, ORDER_NAV_ROLE, ORDER_HISTORY];
+
+/// The envelope every tool response carries (design §7.1).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Envelope<T: Serialize> {
+    /// No shortfall of any kind.
+    pub complete: bool,
+    /// Why not complete (`null` when complete).
+    pub truncation_reason: Option<TruncationReason>,
+    /// The results are exactly the first k groups in `order`.
+    pub exact_topk: bool,
+    /// `canonical` or `rank`.
+    pub order: &'static str,
+    /// The profile and weight version of a ranked answer (ranking design
+    /// §4.6). Present only when `order` is `rank`, so every canonical
+    /// answer is byte-identical to one from before ranking existed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rank: Option<crate::rank::RankInfo>,
+    /// The server's `--budget-profile` when it is not the default (`eval`
+    /// or `parity`; D81), so an evaluation pool can tell which budgets
+    /// answered. Absent under the default, so every default answer is
+    /// byte-identical to one from before profiles were named.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget_profile: Option<&'static str>,
+    /// The view generation (§7.2).
+    pub generation: String,
+    /// The snapshot lease token (§7.3).
+    pub snapshot: String,
+    /// Seconds the served generation trails the latest synced ref state of
+    /// the repos in scope (TM-G10; measured from when the sync role
+    /// observed the change); `0` = caught up, `null` = not tracked
+    /// (static permissions).
+    pub index_lag_s: Option<u64>,
+    /// When permissions were last known good (RFC 3339, UTC).
+    pub perm_as_of: String,
+    /// Seconds since `perm_as_of` that matter (0 for static permissions).
+    pub perm_staleness_s: u64,
+    /// Where permissions came from.
+    pub perm_source: PermSource,
+    /// What was not searched, and why.
+    pub skipped: Vec<Skipped>,
+    /// A note on what `skipped[]` does not list (`search_code` without a
+    /// path predicate: path-only files are not enumerated). A rule on the
+    /// request, never on what exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped_hint: Option<String>,
+    /// `search_code` only (its `results` is an array): rows of the same
+    /// answer on the earlier pages, present on a page reached with a
+    /// cursor. Absent everywhere else, so every other answer is
+    /// byte-identical.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before: Option<u64>,
+    /// `search_code` only: pass as `cursor` for the next page; absent on
+    /// the last page and where cursors are not offered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    /// The tool's results.
+    pub results: T,
+}
+
+impl<T: Serialize> Envelope<T> {
+    /// R121: an answer that found nothing (`absent`: no rows, on no page
+    /// so far, or an absence verdict) under a ref glob whose scope holds
+    /// refs that cannot be named is not complete; the `refs_unnameable`
+    /// entry, with its count, is the reason. One that found something
+    /// keeps the entry informational (R117). The entry is only ever of a
+    /// visible repo, so this tells nothing of a hidden one.
+    pub fn absence(&mut self, absent: bool) {
+        if absence_shortfall(&self.skipped, absent) {
+            self.complete = false;
+        }
+    }
+
+    /// The envelope of a request's `ctx` (generation, token, permissions),
+    /// with `skipped` aggregated by [`finish_skipped`]. `exact_topk` is
+    /// true iff there is no truncation other than `k_limit`.
+    pub fn of(
+        ctx: &crate::core::Ctx,
+        complete: bool,
+        truncation_reason: Option<TruncationReason>,
+        skipped: Vec<Skipped>,
+        results: T,
+    ) -> Self {
+        Self::of_uncapped(ctx, complete, truncation_reason, skipped, results).0
+    }
+
+    /// [`Self::of`], and the exact list [`finish_skipped`] capped into
+    /// `skipped` (the entries plus the view's disclosures): what an
+    /// `overflow` entry hides is that list minus what is shown (R130
+    /// review HIGH 1).
+    pub fn of_uncapped(
+        ctx: &crate::core::Ctx,
+        complete: bool,
+        truncation_reason: Option<TruncationReason>,
+        skipped: Vec<Skipped>,
+        results: T,
+    ) -> (Self, Vec<Skipped>) {
+        if let Ok(v) = serde_json::to_value(&results) {
+            ctx.widen_scope_to_answer(&v);
+        }
+        let skipped = with_view_disclosures(skipped, ctx);
+        let uncapped = skipped.clone();
+        let env = Envelope {
+            // A host-level under-grant (`perm_stale`) is a shortfall: the
+            // response may hold less than the principal is entitled to. So
+            // is an in-scope repo's `sync_error` (TM-G8), `index_stale` or
+            // `repo_held`, and an in-scope ref that is not indexed yet
+            // (TM-G10) or stale past the bound (D37).
+            complete: complete && !has_view_shortfall(&skipped),
+            exact_topk: truncation_reason
+                .as_ref()
+                .is_none_or(|t| t.kind == Truncation::KLimit),
+            truncation_reason,
+            order: ORDER_CANONICAL,
+            rank: None,
+            budget_profile: ctx.budget_profile(),
+            generation: ctx.generation().to_string(),
+            snapshot: ctx.snapshot_token().to_string(),
+            index_lag_s: ctx.index_lag_s(),
+            perm_as_of: rfc3339(ctx.perm_as_of()),
+            perm_staleness_s: ctx.view().perm_staleness_s(),
+            perm_source: ctx.view().perm_source(),
+            skipped: finish_skipped(skipped),
+            skipped_hint: None,
+            before: None,
+            cursor: None,
+            results,
+        };
+        (env, uncapped)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    /// R124 operator UX P12: a principal whose permissions are not yet
+    /// probed (just enrolled) is told to retry later, in the hint. Any
+    /// other `perm_stale` keeps its hint.
+    #[test]
+    fn perm_stale_not_yet_probed_says_retry_later_in_the_hint() {
+        // Review round 1 L1: `suggested.param` always names a real
+        // parameter (`e2e.md` §7.1); only time clears "not yet probed", so
+        // the hint says to retry later, as `index_stale` and the
+        // repo-level `ref_not_indexed` do.
+        let hint = "host gl: permissions not yet probed for this principal".to_string();
+        let e = perm_stale_entry(&crate::visibility::PermStale {
+            hosts: 1,
+            hint: hint.clone(),
+            wait_only: true,
+        });
+        assert_eq!(e.reason, "perm_stale");
+        assert_eq!(e.suggested.param, "scope");
+        assert_eq!(e.suggested.hint, format!("{hint}; retry later"));
+        assert_eq!(e.count, Some(1));
+        let e = perm_stale_entry(&crate::visibility::PermStale {
+            hosts: 1,
+            hint: "host gl: never synced".into(),
+            wait_only: false,
+        });
+        assert_eq!(e.suggested.param, "scope");
+        assert_eq!(e.suggested.hint, "host gl: never synced");
+    }
+
+    /// R121: an overflow cut never drops `refs_unnameable` (it can be the
+    /// reason an absence answer is not complete): it is kept with the
+    /// shortfalls, before path-only entries.
+    #[test]
+    fn overflow_keeps_refs_unnameable() {
+        let mut v: Vec<Skipped> = (0..MAX_SKIPPED + 5)
+            .map(|i| {
+                Skipped::new(
+                    "binary",
+                    SkipScope {
+                        repo: Some("h/a".into()),
+                        ref_name: Some(format!("refs/heads/b{i:03}")),
+                    },
+                    "path",
+                    "h".into(),
+                )
+            })
+            .collect();
+        v.push(crate::core::unnameable_skip("h/z", 4));
+        let out = finish_skipped(v);
+        assert_eq!(out.len(), MAX_SKIPPED);
+        assert!(
+            out.iter()
+                .any(|s| s.reason == "refs_unnameable" && s.count == Some(4)),
+            "{out:?}"
+        );
+        assert_eq!(out.last().map(|s| s.reason), Some("overflow"));
+        assert!(!is_kept_last("refs_unnameable"));
+        assert!(is_kept_last("binary") && is_kept_last("repo_unavailable"));
+    }
+
+    #[test]
+    fn rfc3339_known_dates() {
+        assert_eq!(rfc3339(UNIX_EPOCH), "1970-01-01T00:00:00Z");
+        let t = UNIX_EPOCH + Duration::from_secs(951_782_400); // 2000-02-29
+        assert_eq!(rfc3339(t), "2000-02-29T00:00:00Z");
+        let t = UNIX_EPOCH + Duration::from_secs(1_795_948_245);
+        assert_eq!(rfc3339(t), "2026-11-29T10:30:45Z");
+        let t = UNIX_EPOCH + Duration::from_secs(4_107_542_399); // 2100-02-28 23:59:59
+        assert_eq!(rfc3339(t), "2100-02-28T23:59:59Z");
+    }
+
+    fn sk(reason: &'static str, repo: &str, rf: Option<&str>, n: Option<u64>) -> Skipped {
+        Skipped {
+            walked_until: None,
+            reason,
+            scope: SkipScope {
+                repo: Some(repo.into()),
+                ref_name: rf.map(Into::into),
+            },
+            count: n,
+            suggested: Suggested {
+                param: "scope",
+                hint: "h".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn skipped_aggregates_sorts_and_caps() {
+        let v = finish_skipped(vec![
+            sk("budget", "b", Some("refs/heads/main"), Some(2)),
+            sk("unknown_ref", "a", None, None),
+            sk("budget", "b", Some("refs/heads/main"), Some(3)),
+        ]);
+        assert_eq!(
+            serde_json::to_string(&v).unwrap(),
+            r#"[{"reason":"unknown_ref","scope":{"repo":"a"},"suggested":{"param":"scope","hint":"h"}},{"reason":"budget","scope":{"repo":"b","ref":"refs/heads/main"},"count":5,"suggested":{"param":"scope","hint":"h"}}]"#
+        );
+        let many: Vec<Skipped> = (0..60)
+            .map(|i| sk("budget", &format!("r{i:02}"), None, Some(1)))
+            .collect();
+        let v = finish_skipped(many);
+        assert_eq!(v.len(), MAX_SKIPPED);
+        assert_eq!(v[48].scope.repo.as_deref(), Some("r48"));
+        assert_eq!(v[49].reason, "overflow");
+        assert_eq!(v[49].count, Some(11));
+    }
+}

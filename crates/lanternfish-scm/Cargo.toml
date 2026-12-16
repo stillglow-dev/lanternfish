@@ -1,0 +1,34 @@
+[package]
+name = "lanternfish-scm"
+description = "P7 sync layer: code-host trait, permission sync, reconciler, poll scheduler, branch policy and the SCM state store."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+lanternfish-core = { workspace = true }
+lanternfish-corpus = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+serde = { workspace = true }
+blake3 = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+rusqlite = { workspace = true }
+hmac = { workspace = true }
+sha2 = { workspace = true }
+ureq = { workspace = true }
+ring = { workspace = true }
+libc = { workspace = true }
+
+[dev-dependencies]
+rand = { workspace = true }
+rand_chacha = { workspace = true }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

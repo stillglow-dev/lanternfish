@@ -1,0 +1,457 @@
+#!/bin/sh
+# lanternfish client installer: DRAFT (design notes, not published).
+#
+# Not released. Every value marked @@...@@ below is a placeholder, and the
+# script refuses to run, even with --dry-run, while any remains. Filling
+# them is a release step, done per version; the published copy lives at an
+# immutable URL such as https://lanternfish.io/install/v<version>/install.sh.
+#
+# What it does, in order (nothing is installed until every check passes):
+#   1. checks it is not root, resets PATH, IFS and umask, finds curl,
+#      ssh-keygen and a SHA-256 tool by absolute system path;
+#   2. works out the target (aarch64-apple-darwin, x86_64-unknown-linux-musl,
+#      aarch64-unknown-linux-musl: the Linux client is static, so glibc and
+#      musl hosts alike) and refuses anything else;
+#   3. downloads the release manifest and its signature over HTTPS only;
+#   4. verifies the signature with the public key embedded below
+#      (ssh-keygen -Y verify, namespace lanternfish-release), and that the
+#      manifest names exactly the version this script pins;
+#   5. downloads the client archive and compares its SHA-256 with the
+#      signed manifest;
+#   6. lists the archive and refuses absolute paths, "..", links and
+#      anything outside its one top directory; extracts it into a staging
+#      directory beside the final one; checks the result again;
+#   7. renames the staging directory to
+#      ~/.local/share/lanternfish/client/<version>/ and points a link in
+#      ~/.local/bin at each binary. It edits no shell start-up file and
+#      never uses sudo.
+#
+# Usage: sh install.sh [--dry-run] [--bin-dir DIR] [--allow-downgrade]
+#                      [--allow-root] [--uninstall] [--help]
+#
+# It reads no LANTERNFISH_* or other configuration from the environment;
+# only HOME (and the proxy variables curl itself honours).
+#
+# The whole script is one function, called on the last line: a download
+# cut short runs nothing.
+
+lf_install_main() {
+  lf_path_before=${PATH:-}
+
+  # ---- release values: filled per version, at release time -----------
+  # The version this script installs. One script, one version.
+  LF_VERSION='@@VERSION@@'
+  # Where the signed manifest and the archives live. Must be https://.
+  # Not the website's own host (design notes, not published).
+  LF_BASE_URL='@@ARTIFACT_BASE_URL@@'
+  # The release public key, one line: "ssh-ed25519 AAAA..." (or
+  # "sk-ssh-ed25519@openssh.com AAAA..." for a hardware key). Also
+  # published out of band; see §3.4.
+  LF_PUBKEY='@@RELEASE_PUBLIC_KEY@@'
+  # Its fingerprint as ssh-keygen -l -E sha256 prints it ("SHA256:...").
+  LF_PUBKEY_FPR='@@RELEASE_KEY_FINGERPRINT@@'
+  # The client binaries in the archive's bin/, space separated. The
+  # rg-compatible client's name is not fixed yet.
+  LF_BINARIES='@@CLIENT_BINARIES@@'
+
+  # ---- fixed values ----------------------------------------------------
+  LF_SIGNER='release@lanternfish.io'
+  LF_NAMESPACE='lanternfish-release'
+  LF_MANIFEST_MAX=65536
+  LF_ARCHIVE_MAX=268435456
+
+  lf_refuse_placeholders
+
+  # ---- a known environment --------------------------------------------
+  PATH=/usr/bin:/bin:/usr/sbin:/sbin
+  export PATH
+  IFS='
+'
+  unset CDPATH
+  umask 077
+  LC_ALL=C
+  export LC_ALL
+
+  lf_dry_run=0
+  lf_bin_dir=''
+  lf_allow_downgrade=0
+  lf_allow_root=0
+  lf_uninstall=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --dry-run) lf_dry_run=1 ;;
+      --bin-dir)
+        [ "$#" -ge 2 ] || lf_die "--bin-dir needs a directory"
+        lf_bin_dir=$2
+        shift
+        ;;
+      --allow-downgrade) lf_allow_downgrade=1 ;;
+      --allow-root) lf_allow_root=1 ;;
+      --uninstall) lf_uninstall=1 ;;
+      -h | --help) lf_usage; return 0 ;;
+      *) lf_die "unknown argument: $1 (try --help)" ;;
+    esac
+    shift
+  done
+
+  lf_check_user
+  lf_check_values
+  [ -n "$lf_bin_dir" ] || lf_bin_dir=$HOME/.local/bin
+  case "$lf_bin_dir" in
+    /*) ;;
+    *) lf_die "--bin-dir must be an absolute path: $lf_bin_dir" ;;
+  esac
+  lf_root=$HOME/.local/share/lanternfish/client
+
+  if [ "$lf_uninstall" = 1 ]; then
+    lf_do_uninstall
+    return 0
+  fi
+
+  lf_find_tools
+  lf_detect_target
+  lf_archive=lanternfish-client-$LF_VERSION-$lf_target.tar.gz
+  lf_top=lanternfish-client-$LF_VERSION-$lf_target
+  lf_dest=$lf_root/$LF_VERSION
+
+  lf_say "version:      $LF_VERSION"
+  lf_say "target:       $lf_target"
+  lf_say "manifest:     $LF_BASE_URL/MANIFEST (+ MANIFEST.sig)"
+  lf_say "archive:      $LF_BASE_URL/$lf_archive"
+  lf_say "signing key:  $LF_PUBKEY_FPR ($LF_SIGNER, namespace $LF_NAMESPACE)"
+  lf_say "install to:   $lf_dest"
+  for lf_b in $LF_BINARIES; do
+    lf_say "link:         $lf_bin_dir/$lf_b -> $lf_dest/bin/$lf_b"
+  done
+  lf_check_downgrade
+
+  if [ "$lf_dry_run" = 1 ]; then
+    lf_say "dry run: nothing downloaded, nothing written"
+    return 0
+  fi
+
+  if [ -d "$lf_dest" ] && [ ! -L "$lf_dest" ]; then
+    lf_same=1
+    for lf_b in $LF_BINARIES; do
+      [ "$(readlink "$lf_bin_dir/$lf_b" 2>/dev/null)" = "$lf_dest/bin/$lf_b" ] || lf_same=0
+    done
+    if [ "$lf_same" = 1 ]; then
+      lf_say "$LF_VERSION is already installed and linked; nothing to do"
+      return 0
+    fi
+  fi
+  if [ -e "$lf_dest" ] || [ -L "$lf_dest" ]; then
+    lf_die "$lf_dest already exists; run with --uninstall first, or remove it yourself"
+  fi
+  for lf_b in $LF_BINARIES; do
+    lf_check_link_slot "$lf_bin_dir/$lf_b"
+  done
+
+  lf_tmp=$(mktemp -d "${TMPDIR:-/tmp}/lanternfish-install.XXXXXXXX") ||
+    lf_die "could not make a temporary directory"
+  [ -d "$lf_tmp" ] && [ ! -L "$lf_tmp" ] || lf_die "temporary directory is not a directory: $lf_tmp"
+  chmod 700 "$lf_tmp" || lf_die "chmod 700 $lf_tmp failed"
+  trap 'rm -rf "$lf_tmp"' EXIT
+  trap 'rm -rf "$lf_tmp"; exit 130' INT TERM HUP
+  lf_say "working in    $lf_tmp (removed on exit)"
+
+  # 3. manifest and signature
+  lf_fetch "$LF_BASE_URL/MANIFEST" "$lf_tmp/MANIFEST" "$LF_MANIFEST_MAX"
+  lf_fetch "$LF_BASE_URL/MANIFEST.sig" "$lf_tmp/MANIFEST.sig" "$LF_MANIFEST_MAX"
+
+  # 4. signature, then the version it names
+  lf_verify_signature "$lf_tmp/MANIFEST" "$lf_tmp/MANIFEST.sig"
+  lf_first=$(sed -n '1p' "$lf_tmp/MANIFEST")
+  [ "$lf_first" = "lanternfish-release $LF_VERSION" ] ||
+    lf_die "signed manifest is for '$lf_first', this script installs 'lanternfish-release $LF_VERSION' (a rollback or a mix-up); nothing installed"
+  lf_say "ok: manifest names version $LF_VERSION"
+  lf_want=$(awk -v n="$lf_archive" 'NR > 1 && NF == 2 && $2 == n { print $1; c++ } END { if (c != 1) exit 1 }' "$lf_tmp/MANIFEST") ||
+    lf_die "signed manifest has no single entry for $lf_archive"
+  case "$lf_want" in
+    *[!0-9a-f]*) lf_die "manifest hash for $lf_archive is not lowercase hex" ;;
+  esac
+  [ "${#lf_want}" -eq 64 ] || lf_die "manifest hash for $lf_archive is not 64 characters"
+
+  # 5. archive and its hash
+  lf_fetch "$LF_BASE_URL/$lf_archive" "$lf_tmp/$lf_archive" "$LF_ARCHIVE_MAX"
+  lf_got=$(lf_sha256 "$lf_tmp/$lf_archive") || lf_die "could not hash $lf_archive"
+  [ "$lf_got" = "$lf_want" ] ||
+    lf_die "SHA-256 of $lf_archive is $lf_got, the signed manifest says $lf_want; nothing installed"
+  lf_say "ok: $lf_archive SHA-256 $lf_got matches the signed manifest"
+
+  # 6. list, extract into staging beside the destination, check again
+  lf_check_listing "$lf_tmp/$lf_archive"
+  mkdir -p "$lf_root" || lf_die "could not create $lf_root"
+  lf_stage=$(mktemp -d "$lf_root/.staging.XXXXXXXX") || lf_die "could not make a staging directory in $lf_root"
+  trap 'rm -rf "$lf_tmp" "$lf_stage"' EXIT
+  trap 'rm -rf "$lf_tmp" "$lf_stage"; exit 130' INT TERM HUP
+  lf_say "extracting into $lf_stage"
+  tar -xzf "$lf_tmp/$lf_archive" -C "$lf_stage" || lf_die "extraction failed"
+  lf_check_tree "$lf_stage/$lf_top"
+
+  # 7. install: one rename, then the links
+  chmod 755 "$lf_stage/$lf_top" "$lf_stage/$lf_top/bin" || lf_die "chmod failed"
+  for lf_b in $LF_BINARIES; do
+    chmod 755 "$lf_stage/$lf_top/bin/$lf_b" || lf_die "chmod $lf_b failed"
+  done
+  mv "$lf_stage/$lf_top" "$lf_dest" || lf_die "could not move the release into $lf_dest"
+  lf_say "installed     $lf_dest"
+  mkdir -p "$lf_bin_dir" || lf_die "could not create $lf_bin_dir"
+  for lf_b in $LF_BINARIES; do
+    rm -f "$lf_bin_dir/.$lf_b.lanternfish-new"
+    ln -s "$lf_dest/bin/$lf_b" "$lf_bin_dir/.$lf_b.lanternfish-new" ||
+      lf_die "could not create a link in $lf_bin_dir"
+    mv -f "$lf_bin_dir/.$lf_b.lanternfish-new" "$lf_bin_dir/$lf_b" ||
+      lf_die "could not place the link $lf_bin_dir/$lf_b"
+    lf_say "linked        $lf_bin_dir/$lf_b -> $lf_dest/bin/$lf_b"
+  done
+  # A plain file, not a link: mv onto a link to a directory would move
+  # into that directory instead of replacing the link.
+  rm -f "$lf_root/.current.new"
+  printf '%s\n' "$LF_VERSION" >"$lf_root/.current.new" && mv -f "$lf_root/.current.new" "$lf_root/current" ||
+    lf_die "could not record the current version"
+
+  case ":$lf_path_before:" in
+    *":$lf_bin_dir:"*)
+      # Another program of the same name earlier on the caller's PATH
+      # would run instead: say so.
+      for lf_b in $LF_BINARIES; do
+        lf_seen=$(PATH=$lf_path_before command -v "$lf_b" 2>/dev/null || true)
+        [ "$lf_seen" = "$lf_bin_dir/$lf_b" ] ||
+          lf_say "warning: '$lf_b' on your PATH is $lf_seen, not $lf_bin_dir/$lf_b"
+      done
+      ;;
+    *)
+      lf_say "note: $lf_bin_dir is not on your PATH. Add it yourself, for example:"
+      lf_say "        export PATH=\"$lf_bin_dir:\$PATH\""
+      ;;
+  esac
+  lf_say "done. To remove: sh install.sh --uninstall (or delete $lf_root and the links listed above)"
+}
+
+lf_say() { printf 'lanternfish-install: %s\n' "$*"; }
+lf_die() {
+  printf 'lanternfish-install: error: %s\n' "$*" >&2
+  exit 1
+}
+
+lf_usage() {
+  cat <<EOF
+lanternfish client installer, version $LF_VERSION
+
+  sh install.sh [--dry-run] [--bin-dir DIR] [--allow-downgrade]
+                [--allow-root] [--uninstall]
+
+  --dry-run          print what would be downloaded and written; touch nothing
+  --bin-dir DIR      where the links go (default \$HOME/.local/bin)
+  --allow-downgrade  install even if a newer version is the current one
+  --allow-root       run as root (not recommended; nothing here needs it)
+  --uninstall        remove the links this installer made and
+                     \$HOME/.local/share/lanternfish/client
+
+Every download is checked against a signed manifest before anything is
+written outside a temporary directory.
+EOF
+}
+
+# Placeholders: check the values themselves, before anything else.
+lf_refuse_placeholders() {
+  for lf_v in "$LF_VERSION" "$LF_BASE_URL" "$LF_PUBKEY" "$LF_PUBKEY_FPR" "$LF_BINARIES"; do
+    case "$lf_v" in
+      *@@*) lf_die "this is an unreleased draft: placeholder values remain (@@...@@); nothing done" ;;
+    esac
+  done
+}
+
+lf_check_values() {
+  case "$LF_VERSION" in
+    '' | *[!0-9.]* | .* | *. | *..*) lf_die "bad pinned version: $LF_VERSION" ;;
+  esac
+  case "$LF_BASE_URL" in
+    https://*) ;;
+    *) lf_die "artifact URL is not https: $LF_BASE_URL" ;;
+  esac
+  case "$LF_BASE_URL" in
+    *[!A-Za-z0-9._~:/-]*) lf_die "artifact URL has unexpected characters: $LF_BASE_URL" ;;
+  esac
+  for lf_b in $LF_BINARIES; do
+    case "$lf_b" in
+      '' | .* | *[!A-Za-z0-9._-]*) lf_die "bad binary name: $lf_b" ;;
+    esac
+  done
+}
+
+lf_check_user() {
+  lf_uid=$(id -u) || lf_die "id -u failed"
+  if [ "$lf_uid" = 0 ] && [ "$lf_allow_root" != 1 ]; then
+    lf_die "refusing to run as root: this installs into your home directory and needs no privilege (--allow-root to override)"
+  fi
+  case "${HOME:-}" in
+    /*) ;;
+    *) lf_die "HOME is not set to an absolute path" ;;
+  esac
+  [ -d "$HOME" ] || lf_die "HOME is not a directory: $HOME"
+  lf_home_uid=$(ls -ldn "$HOME" | awk '{ print $3 }')
+  [ "$lf_home_uid" = "$lf_uid" ] || lf_die "HOME ($HOME) is not owned by you"
+}
+
+lf_find_tools() {
+  lf_curl=/usr/bin/curl
+  [ -x "$lf_curl" ] || lf_die "needs $lf_curl (no other download tool is used)"
+  lf_sshkg=/usr/bin/ssh-keygen
+  [ -x "$lf_sshkg" ] || lf_die "needs $lf_sshkg (OpenSSH 8.1 or newer) to check the release signature; see the manual path in the install guide"
+  if [ -x /usr/bin/sha256sum ]; then
+    lf_shatool=sha256sum
+  elif [ -x /usr/bin/shasum ]; then
+    lf_shatool=shasum
+  else
+    lf_die "needs sha256sum or shasum in /usr/bin"
+  fi
+  lf_say "tools:        $lf_curl, $lf_sshkg, /usr/bin/$lf_shatool"
+}
+
+lf_sha256() {
+  if [ "$lf_shatool" = sha256sum ]; then
+    /usr/bin/sha256sum "$1" | awk '{ print $1 }'
+  else
+    /usr/bin/shasum -a 256 "$1" | awk '{ print $1 }'
+  fi
+}
+
+lf_detect_target() {
+  lf_os=$(uname -s) || lf_die "uname failed"
+  lf_arch=$(uname -m) || lf_die "uname failed"
+  case "$lf_os" in
+    Darwin)
+      # A shell under Rosetta reports x86_64 on Apple silicon.
+      if [ "$lf_arch" = x86_64 ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null)" = 1 ]; then
+        lf_arch=arm64
+      fi
+      case "$lf_arch" in
+        arm64) lf_target=aarch64-apple-darwin ;;
+        *) lf_die "macOS on $lf_arch is not supported (Apple silicon only)" ;;
+      esac
+      ;;
+    Linux)
+      # The Linux client is a static musl binary (R127): it needs no
+      # system libc, so glibc and musl hosts take the same archive.
+      case "$lf_arch" in
+        x86_64 | amd64) lf_target=x86_64-unknown-linux-musl ;;
+        aarch64 | arm64) lf_target=aarch64-unknown-linux-musl ;;
+        *) lf_die "Linux on $lf_arch is not supported (x86_64 and aarch64 only)" ;;
+      esac
+      ;;
+    *) lf_die "$lf_os is not supported (macOS on Apple silicon, Linux x86_64 and aarch64)" ;;
+  esac
+}
+
+# HTTPS only, TLS 1.2 or newer, no ~/.curlrc (-q must come first), no
+# protocol change on redirect, a size cap, written to a file (never piped).
+lf_fetch() {
+  lf_say "download      $1"
+  "$lf_curl" -q --proto '=https' --proto-redir '=https' --tlsv1.2 \
+    --fail --silent --show-error --location --max-redirs 5 \
+    --connect-timeout 20 --max-time 900 --retry 2 \
+    --max-filesize "$3" --output "$2" -- "$1" ||
+    lf_die "download failed: $1"
+  [ -f "$2" ] && [ ! -L "$2" ] || lf_die "download did not produce a file: $2"
+}
+
+lf_verify_signature() {
+  printf '%s namespaces="%s" %s\n' "$LF_SIGNER" "$LF_NAMESPACE" "$LF_PUBKEY" >"$lf_tmp/allowed_signers"
+  printf '%s\n' "$LF_PUBKEY" >"$lf_tmp/release.pub"
+  lf_fpr=$("$lf_sshkg" -l -E sha256 -f "$lf_tmp/release.pub" | awk '{ print $2 }') ||
+    lf_die "could not read the embedded public key"
+  [ "$lf_fpr" = "$LF_PUBKEY_FPR" ] ||
+    lf_die "embedded key fingerprint $lf_fpr does not match the one this script states ($LF_PUBKEY_FPR)"
+  "$lf_sshkg" -Y verify -f "$lf_tmp/allowed_signers" -I "$LF_SIGNER" -n "$LF_NAMESPACE" \
+    -s "$2" <"$1" >/dev/null 2>"$lf_tmp/verify.err" ||
+    lf_die "SIGNATURE CHECK FAILED for $(basename "$1"): $(cat "$lf_tmp/verify.err"); nothing installed"
+  lf_say "ok: signature on $(basename "$1") by $LF_SIGNER, key $lf_fpr"
+}
+
+# Before extracting: one top directory, no absolute path, no "..", no
+# link or device entries.
+lf_check_listing() {
+  tar -tzf "$1" >"$lf_tmp/listing" || lf_die "could not list $1"
+  [ -s "$lf_tmp/listing" ] || lf_die "archive is empty"
+  while IFS= read -r lf_e; do
+    case "$lf_e" in
+      /* | ../* | */../* | *.. | '') lf_die "archive entry is unsafe: $lf_e" ;;
+      "$lf_top" | "$lf_top/" | "$lf_top"/*) ;;
+      *) lf_die "archive entry is outside $lf_top/: $lf_e" ;;
+    esac
+  done <"$lf_tmp/listing"
+  tar -tvzf "$1" >"$lf_tmp/listing-v" || lf_die "could not list $1"
+  if awk '{ c = substr($1, 1, 1); if (c != "-" && c != "d") bad = 1 } END { exit (bad ? 0 : 1) }' "$lf_tmp/listing-v"; then
+    lf_die "archive holds something other than files and directories (a link or device)"
+  fi
+  lf_say "ok: archive listing ($(wc -l <"$lf_tmp/listing" | tr -d ' ') entries) is plain files under $lf_top/"
+}
+
+lf_check_tree() {
+  [ -d "$1" ] && [ ! -L "$1" ] || lf_die "extracted release has no $lf_top directory"
+  lf_odd=$(find "$lf_stage" ! -type f ! -type d -print | sed -n '1p')
+  [ -z "$lf_odd" ] || lf_die "extracted release holds a link or special file: $lf_odd"
+  for lf_b in $LF_BINARIES; do
+    [ -f "$1/bin/$lf_b" ] || lf_die "release has no bin/$lf_b"
+  done
+}
+
+# An existing entry where a link will go must be our own link, or absent.
+lf_check_link_slot() {
+  if [ -L "$1" ]; then
+    case "$(readlink "$1")" in
+      "$lf_root"/*) return 0 ;;
+      *) lf_die "$1 is a link this installer did not make; move it away first" ;;
+    esac
+  elif [ -e "$1" ]; then
+    lf_die "$1 exists and is not a link this installer made; move it away first"
+  fi
+}
+
+# Numeric dotted compare: prints 1 if $1 > $2.
+lf_newer() {
+  awk -v a="$1" -v b="$2" 'BEGIN {
+    n = split(a, x, "."); m = split(b, y, "."); k = n > m ? n : m
+    for (i = 1; i <= k; i++) { if (x[i] + 0 > y[i] + 0) { print 1; exit } if (x[i] + 0 < y[i] + 0) exit }
+  }'
+}
+
+lf_check_downgrade() {
+  [ -f "$lf_root/current" ] && [ ! -L "$lf_root/current" ] || return 0
+  lf_cur=$(sed -n '1p' "$lf_root/current")
+  case "$lf_cur" in
+    '' | *[!0-9.]*) return 0 ;;
+  esac
+  lf_say "installed:    $lf_cur"
+  if [ "$(lf_newer "$lf_cur" "$LF_VERSION")" = 1 ] && [ "$lf_allow_downgrade" != 1 ]; then
+    lf_die "$lf_cur is newer than $LF_VERSION; refusing a downgrade (--allow-downgrade to override)"
+  fi
+}
+
+lf_do_uninstall() {
+  lf_say "uninstall: links in $lf_bin_dir that point into $lf_root, then $lf_root"
+  for lf_l in "$lf_bin_dir"/*; do
+    [ -L "$lf_l" ] || continue
+    case "$(readlink "$lf_l")" in
+      "$lf_root"/*)
+        if [ "$lf_dry_run" = 1 ]; then
+          lf_say "would remove $lf_l"
+        else
+          rm -f "$lf_l" && lf_say "removed $lf_l"
+        fi
+        ;;
+    esac
+  done
+  if [ -d "$lf_root" ] && [ ! -L "$lf_root" ]; then
+    if [ "$lf_dry_run" = 1 ]; then
+      lf_say "would remove $lf_root"
+    else
+      rm -rf "$lf_root" && lf_say "removed $lf_root"
+    fi
+  fi
+  lf_say "uninstall done (no shell start-up file was ever edited)"
+}
+
+lf_install_main "$@"

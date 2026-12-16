@@ -1,0 +1,89 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  lanternfish as a LaunchDaemon on macOS (design notes, not published).
+  Install as /Library/LaunchDaemons/dev.lanternfish.daemon.plist, owned by
+  root:wheel, mode 0644. Run check-config first; then
+    sudo launchctl bootstrap system /Library/LaunchDaemons/dev.lanternfish.daemon.plist
+  Stop: sudo launchctl bootout system/dev.lanternfish.daemon
+  The paths are the design's layout under /opt/lanternfish; the service
+  user _lanternfish and the root-owned git (Git 2.46 or newer, option 2 of
+  §4, here /opt/lanternfish/git/bin/git) are created by the installer,
+  which checks that the whole git prefix (the directories above the
+  binary and the exec-path, and the libraries) is root-owned and not
+  group- or other-writable. The daemon refuses git below 2.46 and checks
+  the binary, its exec-path, and git and git-remote-https in it (R88).
+  Not loaded by any script in this repository (it needs sudo); check it with
+  `plutil -lint`.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>dev.lanternfish.daemon</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/lanternfish/current/bin/lanternfish-daemon</string>
+		<string>run</string>
+		<string>--config</string>
+		<string>/opt/lanternfish/etc/lanternfish.toml</string>
+	</array>
+	<key>UserName</key>
+	<string>_lanternfish</string>
+	<key>GroupName</key>
+	<string>_lanternfish</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>LANTERNFISH_GIT</key>
+		<string>/opt/lanternfish/git/bin/git</string>
+		<key>TMPDIR</key>
+		<string>/opt/lanternfish/var/tmp</string>
+		<key>PATH</key>
+		<string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+	<key>WorkingDirectory</key>
+	<string>/opt/lanternfish/var</string>
+	<!-- 0077 (decimal 63), as the systemd unit's UMask=0077. -->
+	<key>Umask</key>
+	<integer>63</integer>
+	<key>RunAtLoad</key>
+	<true/>
+	<!-- Restart=on-failure: restart unless it exited cleanly. -->
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ThrottleInterval</key>
+	<integer>5</integer>
+	<!-- TimeoutStopSec=45: SIGTERM, then SIGKILL after 45 s. -->
+	<key>ExitTimeOut</key>
+	<integer>45</integer>
+	<key>SoftResourceLimits</key>
+	<dict>
+		<key>NumberOfFiles</key>
+		<integer>65536</integer>
+	</dict>
+	<key>HardResourceLimits</key>
+	<dict>
+		<key>NumberOfFiles</key>
+		<integer>65536</integer>
+	</dict>
+	<key>ProcessType</key>
+	<string>Standard</string>
+	<!-- The daemon writes its own log, /opt/lanternfish/var/log/lanternfish.log,
+	     and its pid file ([log] file and pid_file in the config), and
+	     reopens the log on SIGHUP; the rotator LaunchDaemon
+	     (dev.lanternfish.newsyslog.plist) rotates it as _lanternfish
+	     (design notes, not published). launchd's capture is a different file in
+	     /opt/lanternfish/log (root:wheel 0755; the file pre-created as
+	     _lanternfish 0600): config errors, before the daemon opens its
+	     log, and a failed reopen (log_reopen_failed); later startup errors
+	     are in lanternfish.log. Never point it at lanternfish.log (a
+	     rotation would take those lines with it) or into var/ (the
+	     service user's tree). -->
+	<key>StandardOutPath</key>
+	<string>/opt/lanternfish/log/launchd-stderr.log</string>
+	<key>StandardErrorPath</key>
+	<string>/opt/lanternfish/log/launchd-stderr.log</string>
+</dict>
+</plist>

@@ -1,0 +1,54 @@
+[package]
+name = "lanternfish-nav"
+description = "Lane nav: syntactic code navigation (tree-sitter extraction in a worker process, limits, the nav record codec)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version = "1.90"
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+# Test helper only (docs/design/nav.md §5): the supervisor's tests spawn it
+# through CARGO_BIN_EXE_lanternfish-nav-worker. The shipped binaries run the
+# same `worker::main` under their own hidden `__nav-worker` subcommand.
+[[bin]]
+name = "lanternfish-nav-worker"
+path = "src/bin/lanternfish-nav-worker.rs"
+test = false
+
+[dependencies]
+anyhow = { workspace = true }
+blake3 = { workspace = true }
+libc = { workspace = true }
+tree-sitter = { workspace = true }
+tree-sitter-rust = { workspace = true }
+tree-sitter-go = { workspace = true }
+tree-sitter-java = { workspace = true }
+tree-sitter-javascript = { workspace = true }
+tree-sitter-typescript = { workspace = true }
+tree-sitter-python = { workspace = true }
+tree-sitter-c = { workspace = true }
+tree-sitter-cpp = { workspace = true }
+
+[features]
+# Test-only worker hooks (LANTERNFISH_TEST_NAV_WORKER, the worker's
+# --test-hook): crash, abort, hang, allocate, garbage or a false crash
+# record on a marker, a broken handshake, an environment dump. Off by
+# default: compiled out of any build without test targets. Enabled through
+# the dev-dependencies below (this crate's, and lanternfish-index's, whose
+# tests run `lanternfish __nav-worker` with hooks). A build with test
+# targets unifies it into its binaries: ops/release/check-no-seams.sh
+# refuses those.
+test-seams = []
+
+[dev-dependencies]
+# Itself, with the hooks (builds with test targets only).
+lanternfish-nav = { path = ".", features = ["test-seams"] }
+lanternfish-core = { workspace = true }
+rand = { workspace = true }
+rand_chacha = { workspace = true }
+
+[lints]
+workspace = true

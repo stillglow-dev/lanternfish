@@ -1,0 +1,30 @@
+status ok has_errors false
+def macro MAX 3:9
+def module ns 5:11
+def variable counter 6:5
+def class Widget 8:7
+def field size 10:9
+def function draw 11:10
+def type Name 14:7
+def method draw 16:14
+def class point 19:8
+def field x 20:9
+def type Mode 23:12
+def constant Fast 23:19
+def constant Slow 23:25
+def function parse_config 25:5
+def class Box 30:29
+def module outer 32:11
+def module inner 32:18
+def class Deep 33:7
+def method Deep 35:6
+def method deep 39:20
+def method reset 41:26
+def method put 43:33
+def method Deep 45:22
+def method Widget 47:10
+def method name 49:25
+comment 1:1-1:38 "// Golden: every C++ definition form."
+string 2:10-2:18 "<string>"
+string 26:16-26:31 "R\"(raw string)\""
+string 49:47-49:50 "\"w\""

@@ -1,0 +1,21 @@
+status ok has_errors false
+def variable Global 5:5
+def variable a 8:2
+def variable b 8:5
+def constant Max 11:7
+def constant X 14:2
+def constant Y 15:2
+def type Config 18:6
+def field Name 19:2
+def field port 20:2
+def type Store 23:6
+def method Get 24:2
+def type Alias 27:6
+def function ParseConfig 29:6
+def method Method 37:18
+comment 1:1-1:45 "// Package golden: every Go definition f…"
+comment 4:1-4:20 "/* block comment */"
+string 19:14-19:27 "`json:\"name\"`"
+string 30:7-30:27 "\"interpreted string\""
+string 31:7-31:19 "`raw string`"
+string 32:7-32:10 "'x'"

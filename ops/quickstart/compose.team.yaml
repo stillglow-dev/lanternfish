@@ -1,0 +1,15 @@
+# lanternfish quick start, team evaluation (`quickstart.sh up --team`;
+# operator guide §4.1.1). Used on top of
+# compose.yaml: it only replaces `net`'s one published port, so the
+# daemon's TLS listener is reachable on LF_PUBLISH, an address of this
+# machine quickstart.sh checked (or 0.0.0.0 when the operator asked for
+# it). TLS is always on in this mode, and every member has their own
+# token. `!override` replaces compose.yaml's 127.0.0.1 entry instead of
+# adding to it (Docker Compose 2.24.4 or later).
+#
+# Docker-published ports bypass host firewalls such as ufw (guide §1.0).
+
+services:
+  net:
+    ports: !override
+      - "${LF_PUBLISH:?LF_PUBLISH is not set}:${LF_PORT:?LF_PORT is not set}:18765"

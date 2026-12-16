@@ -1,0 +1,446 @@
+//! R125, the quick start's tripping points, for the parts that live in
+//! `ops/quickstart/quickstart.sh`: the shell functions are cut out of the
+//! script and run under bash with `docker` stubbed, as `release_files.rs`
+//! does for `wait_listening`. No Docker, no network.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn root() -> PathBuf {
+    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+}
+
+fn script() -> String {
+    std::fs::read_to_string(root().join("ops/quickstart/quickstart.sh")).unwrap()
+}
+
+/// One shell function of `quickstart.sh`, from `name() {` to its lone `}`.
+fn func(name: &str) -> String {
+    let s = script();
+    let start = s
+        .find(&format!("\n{name}() {{"))
+        .unwrap_or_else(|| panic!("quickstart.sh defines {name}"))
+        + 1;
+    let len = s[start..]
+        .find("\n}\n")
+        .unwrap_or_else(|| panic!("{name} ends with a lone }}"))
+        + 3;
+    s[start..start + len].to_string()
+}
+
+struct Run {
+    ok: bool,
+    out: String,
+    err: String,
+}
+
+/// Runs `body` under bash after the named functions and a prelude.
+fn bash(funcs: &[&str], prelude: &str, body: &str) -> Run {
+    let defs: String = funcs.iter().map(|f| func(f)).collect::<Vec<_>>().join("\n");
+    let text = format!(
+        "set -euo pipefail\numask 077\nexport LC_ALL=C\n\
+         die() {{ printf 'quickstart.sh: %s\\n' \"$*\" >&2; exit 1; }}\n\
+         say() {{ printf '%s\\n' \"$*\"; }}\n{prelude}\n{defs}\n{body}\n"
+    );
+    let out = Command::new("bash").arg("-c").arg(text).output().unwrap();
+    Run {
+        ok: out.status.success(),
+        out: String::from_utf8_lossy(&out.stdout).into_owned(),
+        err: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+const TOKEN: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ_-01234";
+
+// ------------------------------------------------------ 1. agent lines
+
+#[test]
+fn up_prints_a_pasteable_mcp_line_and_a_curl_check() {
+    let r = bash(
+        &["agent_lines"],
+        "",
+        &format!("agent_lines http://127.0.0.1:8765 {TOKEN}"),
+    );
+    assert!(r.ok, "{}", r.err);
+    let lines: Vec<&str> = r.out.lines().collect();
+    let add = lines
+        .iter()
+        .find(|l| l.starts_with("  claude mcp add "))
+        .unwrap_or_else(|| panic!("no claude mcp add line in {:?}", r.out));
+    assert_eq!(
+        *add,
+        format!(
+            "  claude mcp add --transport http lanternfish http://127.0.0.1:8765/mcp --header \"Authorization: Bearer {TOKEN}\""
+        )
+    );
+    let curl = lines
+        .iter()
+        .find(|l| l.starts_with("  curl "))
+        .unwrap_or_else(|| panic!("no curl line in {:?}", r.out));
+    assert!(curl.contains("http://127.0.0.1:8765/mcp"));
+    assert!(curl.contains(&format!("Authorization: Bearer {TOKEN}")));
+    assert!(curl.contains("tools/list"));
+    assert!(curl.contains("Accept: application/json, text/event-stream"));
+    // Each is one line, so one paste runs it.
+    assert_eq!(lines.iter().filter(|l| l.contains("curl ")).count(), 1);
+}
+
+/// The banner shows each pasteable line once, in order, each alone on its
+/// line (a first version printed both twice: `$'\n'` is not expanded inside
+/// an unquoted heredoc).
+#[test]
+fn the_banner_shows_each_agent_line_once() {
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(
+        state.path().join("init.out"),
+        "configured: 1 repositories (1 local, 0 by URL); skipped: 0; sign-in token: new\n",
+    )
+    .unwrap();
+    let prelude = format!(
+        "ME=quickstart.sh PORT=8765 REPOS=/r URLS=() STATE='{}' MISSING=0 STALE=0 INDEXED=1 CONFIGURED=1\n\
+         CLIENT_NOTE='lfrg:     configured (x): try  lfrg hello'\n\
+         guide() {{ printf 'docs/operator-guide.md'; }}\n",
+        state.path().display()
+    );
+    let r = bash(
+        &["agent_lines", "banner"],
+        &prelude,
+        &format!("banner {TOKEN}"),
+    );
+    assert!(r.ok, "{}", r.err);
+    let count = |p: &str| r.out.lines().filter(|l| l.starts_with(p)).count();
+    assert_eq!(
+        count("  claude mcp add --transport http lanternfish "),
+        1,
+        "{}",
+        r.out
+    );
+    assert_eq!(
+        count("  curl -s http://127.0.0.1:8765/mcp "),
+        1,
+        "{}",
+        r.out
+    );
+    assert!(!r.out.contains("$'"), "{}", r.out);
+    assert!(
+        r.out
+            .contains("  lfrg:     configured (x): try  lfrg hello"),
+        "{}",
+        r.out
+    );
+    // The token still stands alone on its own line for the smoke test.
+    assert_eq!(
+        r.out
+            .lines()
+            .filter(|l| *l == format!("            {TOKEN}"))
+            .count(),
+        1
+    );
+}
+
+// ------------------------------------------------ 2. client.toml + token
+
+fn cfg_prelude(home: &Path) -> String {
+    format!(
+        "export HOME='{h}'; unset XDG_CONFIG_HOME; PROJECT=lfr125-t PORT=8765 CLIENT_NOTE=\n",
+        h = home.display()
+    )
+}
+
+#[test]
+fn up_writes_client_toml_and_a_0600_token_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let r = bash(
+        &["cfg_dir", "client_mark", "write_client_config"],
+        &cfg_prelude(home.path()),
+        &format!("write_client_config {TOKEN}"),
+    );
+    assert!(r.ok, "{}", r.err);
+    let dir = home.path().join(".config/lanternfish");
+    let tf = dir.join("quickstart-lfr125-t.token");
+    assert_eq!(std::fs::read_to_string(&tf).unwrap().trim(), TOKEN);
+    assert_eq!(
+        std::fs::metadata(&tf).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let toml = std::fs::read_to_string(dir.join("client.toml")).unwrap();
+    assert!(
+        toml.starts_with("# written by lanternfish quickstart.sh"),
+        "{toml}"
+    );
+    assert!(
+        toml.contains("server = \"http://127.0.0.1:8765\""),
+        "{toml}"
+    );
+    assert!(
+        toml.contains(&format!("token_file = \"{}\"", tf.display())),
+        "{toml}"
+    );
+    assert!(!toml.contains(TOKEN), "the token is not in client.toml");
+    assert_eq!(
+        std::fs::metadata(dir.join("client.toml"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+}
+
+#[test]
+fn a_client_toml_that_is_not_ours_is_never_overwritten() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".config/lanternfish");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("client.toml"),
+        "server = \"https://real.example\"\n",
+    )
+    .unwrap();
+    let r = bash(
+        &["cfg_dir", "client_mark", "write_client_config"],
+        &cfg_prelude(home.path()),
+        &format!("write_client_config {TOKEN}\nprintf 'NOTE=%s\\n' \"$CLIENT_NOTE\""),
+    );
+    assert!(r.ok, "{}", r.err);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("client.toml")).unwrap(),
+        "server = \"https://real.example\"\n"
+    );
+    // The token file is still written, and the note says what to set.
+    assert!(dir.join("quickstart-lfr125-t.token").exists());
+    assert!(r.out.contains("LANTERNFISH_TOKEN_FILE="), "{}", r.out);
+    assert!(
+        r.out.contains("LANTERNFISH_SERVER=http://127.0.0.1:8765"),
+        "{}",
+        r.out
+    );
+}
+
+#[test]
+fn rotate_updates_the_token_file_and_destroy_removes_ours_only() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".config/lanternfish");
+    let two = "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ";
+    let r = bash(
+        &[
+            "cfg_dir",
+            "client_mark",
+            "write_client_config",
+            "remove_client_config",
+        ],
+        &cfg_prelude(home.path()),
+        &format!("write_client_config {TOKEN}\nwrite_client_config {two}"),
+    );
+    assert!(r.ok, "{}", r.err);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("quickstart-lfr125-t.token"))
+            .unwrap()
+            .trim(),
+        two
+    );
+    let r = bash(
+        &["cfg_dir", "client_mark", "remove_client_config"],
+        &cfg_prelude(home.path()),
+        "remove_client_config",
+    );
+    assert!(r.ok, "{}", r.err);
+    assert!(!dir.join("client.toml").exists());
+    assert!(!dir.join("quickstart-lfr125-t.token").exists());
+    // Not ours: left alone.
+    std::fs::write(
+        dir.join("client.toml"),
+        "server = \"https://real.example\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("quickstart-lfr125-t.token"), "x\n").unwrap();
+    let r = bash(
+        &["cfg_dir", "client_mark", "remove_client_config"],
+        &cfg_prelude(home.path()),
+        "remove_client_config",
+    );
+    assert!(r.ok, "{}", r.err);
+    assert!(dir.join("client.toml").exists());
+    assert!(!dir.join("quickstart-lfr125-t.token").exists());
+}
+
+// ------------------------------------------------------- 5. the archive
+
+fn sha256_hex(path: &Path) -> String {
+    let out = Command::new("shasum")
+        .args(["-a", "256"])
+        .arg(path)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+/// `load_archive` with `docker` stubbed: `load -i F` records F and makes
+/// `image inspect` succeed afterwards.
+fn archive_run(images: &Path, sums: Option<&str>, tamper: bool) -> (Run, bool) {
+    let name = "lanternfish-daemon-0.1.0-arm64.tar.gz";
+    std::fs::create_dir_all(images).unwrap();
+    let arch = images.join(name);
+    std::fs::write(&arch, b"image bytes").unwrap();
+    let h = sha256_hex(&arch);
+    if let Some(mode) = sums {
+        let line = match mode {
+            "good" => format!("{h}  {name}\n"),
+            "other" => format!("{h}  other.tar.gz\n"),
+            _ => String::new(),
+        };
+        std::fs::write(images.join("IMAGE-SHA256SUMS"), line).unwrap();
+    }
+    if tamper {
+        std::fs::write(&arch, b"tampered").unwrap();
+    }
+    let loaded = images.join("loaded");
+    let prelude = format!(
+        "IMAGE=lanternfish/daemon:0.1.0 IMAGE_DEFAULT=1 LF_IMAGE_DIR='{d}'\n\
+         docker() {{\n  case \"$1\" in\n\
+           info) printf 'aarch64\\n' ;;\n\
+           load) printf '%s\\n' \"$3\" >'{l}' ;;\n\
+           image) [[ -f '{l}' ]] ;;\n  esac\n}}\n",
+        d = images.display(),
+        l = loaded.display()
+    );
+    let r = bash(&["host_arch", "load_archive"], &prelude, "load_archive");
+    (r, loaded.exists())
+}
+
+#[test]
+fn a_verified_archive_is_loaded() {
+    let d = tempfile::tempdir().unwrap();
+    let (r, loaded) = archive_run(&d.path().join("images"), Some("good"), false);
+    assert!(r.ok, "{}", r.err);
+    assert!(loaded, "docker load was not run");
+    assert!(r.out.contains("loading"), "{}", r.out);
+}
+
+#[test]
+fn an_archive_that_does_not_match_its_sum_is_not_loaded() {
+    let d = tempfile::tempdir().unwrap();
+    let (r, loaded) = archive_run(&d.path().join("images"), Some("good"), true);
+    assert!(!r.ok && !loaded, "{} {}", r.out, r.err);
+    assert!(r.err.contains("does not match"), "{}", r.err);
+}
+
+#[test]
+fn an_archive_without_a_sum_line_is_not_loaded() {
+    for mode in [None, Some("other"), Some("empty")] {
+        let d = tempfile::tempdir().unwrap();
+        let (r, loaded) = archive_run(&d.path().join("images"), mode, false);
+        assert!(!r.ok && !loaded, "{mode:?}: {} {}", r.out, r.err);
+        assert!(r.err.contains("IMAGE-SHA256SUMS"), "{mode:?}: {}", r.err);
+    }
+}
+
+#[test]
+fn no_archive_is_not_an_error_here() {
+    let d = tempfile::tempdir().unwrap();
+    let prelude = format!(
+        "IMAGE=lanternfish/daemon:0.1.0 IMAGE_DEFAULT=1 LF_IMAGE_DIR='{}'\n\
+         docker() {{ case \"$1\" in info) printf 'aarch64\\n' ;; *) return 1 ;; esac; }}\n",
+        d.path().join("none").display()
+    );
+    let r = bash(
+        &["host_arch", "load_archive"],
+        &prelude,
+        "load_archive || echo none",
+    );
+    assert!(r.ok, "{}", r.err);
+    assert_eq!(r.out.trim(), "none");
+}
+
+// ------------------------------------------------- 5b. the image commit
+
+#[test]
+fn the_image_commit_is_named_and_a_different_checkout_is_warned_about() {
+    let prelude = "IMAGE=lanternfish/daemon:0.1.0 HERE=/nonexistent\n\
+        docker() { printf '134bf69399e377eaf58865b1da9459664d42fde0\\n'; }\n\
+        checkout_commit() { printf 'ec4cff491354aaaaaaaaaaaaaaaaaaaaaaaaaaaa\\n'; }\n";
+    let r = bash(&["image_commit", "note_image"], prelude, "note_image");
+    assert!(r.ok, "{}", r.err);
+    assert!(
+        r.out
+            .contains("image: lanternfish/daemon:0.1.0 (commit 134bf69399e3)"),
+        "{}",
+        r.out
+    );
+    assert!(
+        r.out.contains("differs from this checkout (ec4cff491354)"),
+        "{}",
+        r.out
+    );
+    let prelude = prelude.replace(
+        "ec4cff491354aaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "134bf69399e377eaf58865b1da9459664d42fde0",
+    );
+    let r = bash(&["image_commit", "note_image"], &prelude, "note_image");
+    assert!(
+        r.out.contains("(commit 134bf69399e3)") && !r.out.contains("differs"),
+        "{}",
+        r.out
+    );
+}
+
+// ------------------------------------------------------------ 6. --help
+
+fn qs(args: &[&str]) -> std::process::Output {
+    Command::new("/bin/bash")
+        .arg(root().join("ops/quickstart/quickstart.sh"))
+        .args(args)
+        .env("HOME", "/nonexistent")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn help_exits_zero_on_stdout_and_a_bad_command_does_not() {
+    for args in [&["--help"][..], &["-h"], &["help"], &["up", "--help"]] {
+        let o = qs(args);
+        assert_eq!(o.status.code(), Some(0), "{args:?}");
+        let out = String::from_utf8_lossy(&o.stdout);
+        assert!(
+            out.contains("quickstart.sh up --repos DIR"),
+            "{args:?}: {out}"
+        );
+        assert!(o.stderr.is_empty(), "{args:?}");
+    }
+    assert_eq!(qs(&[]).status.code(), Some(2));
+    assert_eq!(qs(&["bogus"]).status.code(), Some(1));
+}
+
+// ------------------------------------------------- 8. GitHub SSH clone
+
+#[test]
+fn a_github_ssh_url_names_the_https_form() {
+    for (u, want) in [
+        (
+            "git@github.com:acme/widgets.git",
+            "https://github.com/acme/widgets.git",
+        ),
+        (
+            "ssh://git@github.com/acme/widgets.git",
+            "https://github.com/acme/widgets.git",
+        ),
+        (
+            "git@github.com:acme/widgets",
+            "https://github.com/acme/widgets",
+        ),
+    ] {
+        let o = qs(&["up", "--url", u]);
+        assert_eq!(o.status.code(), Some(1), "{u}");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(err.contains(want), "{u}: {err}");
+        assert!(!err.contains("only https:// URLs"), "{u}: {err}");
+    }
+    // The generic refusal is unchanged for another scheme.
+    let o = qs(&["up", "--url", "git://example.test/r.git"]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("only https:// URLs"));
+}

@@ -1,0 +1,48 @@
+[package]
+name = "lanternfish-client"
+description = "lfrg: an rg-compatible command-line client for a lanternfish server's search_code tool (docs/design/rg-client.md)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "lfrg"
+path = "src/main.rs"
+
+# Only crates already in Cargo.lock (design §2): no server, index or nav
+# crate is linked into the binary. `lanternfish-core` brings the one path
+# glob matcher the server's `scope.path` uses (§4.1a).
+[dependencies]
+lanternfish-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+clap = { workspace = true }
+regex = { workspace = true }
+regex-syntax = { workspace = true }
+ureq = { workspace = true }
+toml = { workspace = true }
+sha2 = { workspace = true }
+rand = { workspace = true }
+libc = { workspace = true }
+# The certificate pin (docs/design/lfrg-mcp.md §3): already linked
+# through ureq; direct edges only (design decision, 2026-12-11).
+rustls = { workspace = true }
+webpki = { workspace = true }
+webpki-roots = { workspace = true }
+
+[dev-dependencies]
+anyhow = { workspace = true }
+lanternfish-server = { workspace = true }
+lanternfish-index = { workspace = true }
+tokio = { workspace = true }
+axum = { workspace = true }
+tempfile = { workspace = true }
+rcgen = { workspace = true }
+
+[lints]
+workspace = true

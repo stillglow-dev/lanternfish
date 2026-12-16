@@ -1,0 +1,12 @@
+{
+  "connections": {
+    "tfs-old": {
+      "type": "azuredevops",
+      "deploymentType": "server",
+      "url": "https://tfs.example.test",
+      "useTfsPath": true,
+      "token": { "env": "TFS_PAT" },
+      "repos": ["DefaultCollection/Platform/api"]
+    }
+  }
+}

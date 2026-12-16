@@ -1,0 +1,685 @@
+#!/usr/bin/env bash
+# Quick-start end-to-end smoke (design notes, not published), for a
+# developer box with Docker (Docker Desktop or Linux):
+#
+#   ops/quickstart/smoke.sh [--image lanternfish/daemon:TAG] [--team]
+#
+# --team runs the team evaluation smoke instead (design notes, not published;
+# slice 3; listed after the solo steps below).
+#
+# Skips (exit 0, one line `SKIP: <reason>`) when docker or the compose
+# plugin is missing, the engine is unreachable, or free space under $HOME
+# is under LF_SMOKE_MIN_FREE_GB (default 30, the floor for an image build).
+# Otherwise, as compose project lf-install (or $LF_SMOKE_PROJECT):
+#  1. snapshot every Docker object that is not ours (the guard); build
+#     lanternfish/daemon:install-smoke unless --image names one
+#     (LF_SMOKE_PROJECT=name changes the project and the built tag);
+#  2. fixtures in a 0700 temp dir (make_fixtures.sh, a working copy, a
+#     repository with no commits, a symlink, a .git file);
+#     `docker compose config -q` on the three compose files;
+#  3. quickstart.sh up --repos; the skipped list names the symlink and the
+#     .git file; `--help` exits 0; the banner's `claude mcp add` and curl
+#     lines are there and the curl line answers (it lists search_code);
+#     MCP initialize, tools/list and tools/call as an agent does them
+#     (R125, the "first 15 minutes" of the evaluator review); with lfrg on
+#     PATH or LF_SMOKE_LFRG, `lfrg` with no environment variables works from
+#     the client.toml and 0600 token file `up` wrote, and `lfrg login`
+#     says static tokens; the whole journey is under 15 minutes;
+#  4. sign in, search (polled until every repository with commits answers),
+#     open a file; a wrong token is 401. Tokens reach curl on stdin only;
+#  5. exposure: only 127.0.0.1 is published; from another container on the
+#     project network the git sidecar, the ops listener and 9418 do not
+#     answer; secrets: conf modes, no token in docker inspect or the logs;
+#  6. stop and start: same token, search answers, generation not lower;
+#  7. rotate-token: old token 401, new one works, and a new commit is
+#     fetched through the sidecar after the daemon's restart;
+#  8. down and up: token kept, data kept;
+#  9. fetch failures: --repos, then only an unreachable https:// URL
+#     without a destroy (refused: nothing served for this configuration),
+#     the same again at once (retried, refused with the fetch error), then
+#     --repos, then --repos plus that URL (goes on, names it NOT INDEXED,
+#     the others answer), stop and start (the same, with the fetch error);
+#     then that URL alone on a first start (refused). A refusal stops the
+#     containers and prints no token;
+# 10. no pull (the guard); destroy: no volume left (named or anonymous),
+#     the token file and client.toml gone, guard clean, the built tag
+#     removed.
+# --team (R124 slice 3), as compose project lf-team (or $LF_SMOKE_PROJECT),
+# with no code host reachable (--gitlab https://gitlab.invalid: .invalid
+# never resolves, so no host is ever called):
+#  T1. up --team --name 127.0.0.1: the SAN, public_url and allowed_hosts
+#      agree; --publish defaulted to 127.0.0.1; `ports: !override` left one
+#      published port; the sync token reached init through `run -T` stdin
+#      and is in the conf volume, not in the config;
+#  T2. principal add prints exactly one `lfrg setup '…'` line whose pin is
+#      the served certificate's (`fingerprint`);
+#  T3. lfrg setup - in a clean HOME refuses a wrong pin (nothing written)
+#      and accepts the whole printed line (review M-1); lfrg then answers;
+#  T4. `lfrg hello` shows only the member's repositories: needs a host
+#      fixture (LF_SMOKE_TEAM_GITLAB, not built yet): SKIP, recorded;
+#  T5. a UI session signed in with the member's token is dropped by
+#      revoke, and the next lfrg call exits 2;
+#  T6. the member token is in no `docker compose logs`, docker inspect,
+#      state directory or config file except lfrg's 0600 token file;
+#  T7. up --team without --name, and with --repos, is refused.
+# Needs lfrg on PATH or LF_SMOKE_LFRG for T3-T5.
+#
+# It prints RECORD lines for the status doc: time to the first `listening`,
+# what the sidecar sees as owner of the mounted files, the compose version,
+# whether `compose run --pull` is accepted, and the network's gateway mode.
+#
+# Network: localhost and the project's Docker network only, apart from the
+# image build itself (base image pull, cargo fetch, apt-get).
+set -euo pipefail
+export LC_ALL=C
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
+cd "$ROOT"
+
+IMAGE="" BUILT=0 TEAM_SMOKE=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --image) [[ $# -ge 2 ]] || { echo "smoke.sh: --image needs a tag" >&2; exit 2; }; IMAGE="$2"; shift ;;
+    --team) TEAM_SMOKE=1 ;;
+    -h|--help) awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; exit 0 ;;
+    *) echo "smoke.sh: unknown argument $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+skip() { echo "SKIP: $*"; finished=1; exit 0; }
+command -v docker >/dev/null 2>&1 || skip "docker is not installed"
+docker compose version >/dev/null 2>&1 || skip "the docker compose plugin is not installed"
+docker version --format '{{.Server.Version}}' >/dev/null 2>&1 || skip "the Docker engine is not reachable"
+MIN_GB="${LF_SMOKE_MIN_FREE_GB:-30}"
+[[ "$MIN_GB" =~ ^[0-9]+$ ]] || { echo "smoke.sh: LF_SMOKE_MIN_FREE_GB must be a number" >&2; exit 2; }
+FREE_KB="$(df -Pk "$HOME" | awk 'NR == 2 {print $4}')"
+FREE_GB=$((FREE_KB / 1024 / 1024))
+((FREE_GB >= MIN_GB)) || skip "free space under \$HOME is ${FREE_GB} GB, under the ${MIN_GB} GB floor (df -Pk $HOME)"
+
+if [[ $TEAM_SMOKE == 1 ]]; then P="${LF_SMOKE_PROJECT:-lf-team}"; else P="${LF_SMOKE_PROJECT:-lf-install}"; fi
+[[ "$P" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || { echo "smoke.sh: LF_SMOKE_PROJECT must be lowercase letters, digits, '-' and '_'" >&2; exit 2; }
+T_JOURNEY=$SECONDS
+if [[ -z "$IMAGE" ]]; then
+  # The built tag is named for the project when LF_SMOKE_PROJECT changes it, so
+  # two smoke runs never share (and one never removes) the other's image.
+  if [[ "$P" == lf-install ]]; then IMAGE="lanternfish/daemon:install-smoke"; else IMAGE="lanternfish/daemon:$P"; fi
+  BUILT=1
+fi
+case "$IMAGE" in lanternfish/*) ;; *) echo "smoke.sh: only lanternfish/* images" >&2; exit 2 ;; esac
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/lf-install-smoke.XXXXXX")"
+chmod 0700 "$WORK"
+QS=(/bin/bash "$ROOT/ops/quickstart/quickstart.sh")
+# `up` writes lfrg's client.toml and token file: into the work dir, never the
+# user's own ~/.config.
+export LF_PROJECT="$P" LF_STATE_DIR="$WORK/state" LF_IMAGE="$IMAGE" LF_WAIT_S=600 XDG_CONFIG_HOME="$WORK/cfg"
+
+snapshot() { # DIR: every Docker object that is not ours
+  docker ps -a --format '{{.ID}} {{.Names}} {{.Image}} {{.State}}' | grep -v " $P-" | sort >"$1/ps" || true
+  docker images --format '{{.Repository}}:{{.Tag}} {{.ID}}' | grep -v '^lanternfish/' | sort >"$1/images" || true
+  docker volume ls -q | grep -v "^${P}_" | sort >"$1/volumes" || true
+  docker network ls --format '{{.Name}}' | grep -v "^${P}_" | sort >"$1/networks" || true
+}
+mkdir -p "$WORK/before" "$WORK/after"
+snapshot "$WORK/before"
+RECORDS=()
+record() { RECORDS+=("$*"); echo "RECORD: $*"; }
+
+# bash 3.2 (macOS /bin/bash) enters an EXIT trap with $?=0 after a set -u abort and exits 0;
+# `finished` is set as the last line of the normal path so the trap can tell.
+finished=0
+cleanup() {
+  local rc=$?
+  set +e
+  if [[ $rc -ne 0 ]]; then
+    echo "--- daemon log (last 40 lines) ---" >&2
+    dcp logs --no-log-prefix --tail 40 lanternfish >&2 2>/dev/null
+  fi
+  "${QS[@]}" destroy --yes >/dev/null 2>&1
+  # Belt and braces: anything still labelled with our project.
+  docker ps -aq --filter "label=com.docker.compose.project=$P" | xargs docker rm -f -v >/dev/null 2>&1
+  docker volume ls -q --filter "label=com.docker.compose.project=$P" | xargs docker volume rm >/dev/null 2>&1
+  docker network rm "${P}_default" >/dev/null 2>&1
+  if [[ $BUILT == 1 ]]; then docker image rm "$IMAGE" >/dev/null 2>&1; fi
+  snapshot "$WORK/after"
+  local changed=0 f
+  for f in ps images volumes networks; do
+    if ! diff -u "$WORK/before/$f" "$WORK/after/$f" >&2; then
+      echo "smoke.sh: GUARD: non-lanternfish Docker $f changed" >&2
+      changed=1
+    fi
+  done
+  if [[ $BUILT == 1 ]] && docker image inspect "$IMAGE" >/dev/null 2>&1; then
+    echo "smoke.sh: the built tag $IMAGE is still present" >&2
+    changed=1
+  fi
+  rm -rf "$WORK"
+  if [[ $rc -eq 0 && $changed -ne 0 ]]; then rc=1; fi
+  if [[ $rc -eq 0 && $finished != 1 ]]; then rc=2; fi
+  local r
+  for r in ${RECORDS[@]+"${RECORDS[@]}"}; do echo "RECORD: $r"; done
+  if [[ $rc -eq 0 ]]; then echo "smoke.sh: PASS"; else echo "smoke.sh: FAIL" >&2; fi
+  exit $rc
+}
+trap cleanup EXIT
+
+fail() { echo "smoke.sh: $*" >&2; exit 1; }
+step() { echo "== $*"; }
+dc() { docker compose -p "$P" "$@"; }
+# The running project, with the same files and variables quickstart.sh uses.
+dcp() {
+  if [[ $TEAM_SMOKE == 1 ]]; then
+    LF_PORT="$PORT" LF_PUBLISH=127.0.0.1 \
+      docker compose -p "$P" -f "$ROOT/ops/quickstart/compose.yaml" -f "$ROOT/ops/quickstart/compose.team.yaml" "$@"
+    return
+  fi
+  LF_PORT="$PORT" LF_REPOS="$REPOS" LF_UID="$(id -u)" LF_GID="$(id -g)" \
+    docker compose -p "$P" -f "$ROOT/ops/quickstart/compose.yaml" -f "$ROOT/ops/quickstart/compose.repos.yaml" "$@"
+}
+PORT=8765 REPOS="$WORK"
+
+record "compose: $(docker compose version --short 2>/dev/null)"
+if docker compose run --help 2>/dev/null | grep -q -- '--pull'; then
+  record "compose run --pull: accepted (in run --help)"
+else
+  record "compose run --pull: not offered; quickstart.sh relies on pull_policy: never"
+fi
+
+if [[ $BUILT == 1 ]]; then
+  step "build $IMAGE"
+  docker buildx build -f ops/release/Dockerfile \
+    --build-arg "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" \
+    --build-arg "LANTERNFISH_GIT_COMMIT=$(git rev-parse HEAD)" \
+    --build-arg "LF_VERSION=install-smoke" \
+    --load -t "$IMAGE" . >"$WORK/build.log" 2>&1 || { tail -40 "$WORK/build.log" >&2; fail "image build failed"; }
+fi
+docker image inspect "$IMAGE" >/dev/null 2>&1 || fail "$IMAGE is not present"
+DANGLING_BEFORE="$(docker volume ls -q --filter dangling=true | grep -v "^${P}_" | sort || true)"
+
+# ---------------------------------------------------------------- --team
+team_smoke() {
+  local p
+  port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+  PORT=""
+  for p in $(seq 18900 18999); do
+    if ! port_open "$p"; then PORT="$p"; break; fi
+  done
+  [[ -n "$PORT" ]] || fail "no free port in 18900-18999"
+  local URL="https://127.0.0.1:$PORT"
+  local LFRG="${LF_SMOKE_LFRG:-$(command -v lfrg || true)}"
+  [[ -n "$LFRG" && -x "$LFRG" ]] || fail "--team needs lfrg (on PATH or LF_SMOKE_LFRG)"
+  printf 'glpat-smoke-sync-token-0123456789\n' >"$WORK/gl.token"
+
+  step "T7: --team without --name, and with --repos, is refused"
+  if "${QS[@]}" up --team --gitlab https://gitlab.invalid --sync-token-file "$WORK/gl.token" >"$WORK/t7.out" 2>&1; then fail "up --team without --name went on"; fi
+  grep -q -- '--name' "$WORK/t7.out" || fail "up --team without --name: no reason"
+  mkdir -p "$WORK/repos"
+  if "${QS[@]}" up --team --name 127.0.0.1 --repos "$WORK/repos" --gitlab https://gitlab.invalid --sync-token-file "$WORK/gl.token" >"$WORK/t7b.out" 2>&1; then fail "up --team --repos went on"; fi
+  grep -q -- '--repos' "$WORK/t7b.out" || fail "up --team --repos: no reason"
+  ! grep -q 'glpat-' "$WORK/t7.out" "$WORK/t7b.out" || fail "a refusal printed the sync token"
+  echo "ok  refused"
+
+  step "T1: up --team --name 127.0.0.1 (port $PORT)"
+  "${QS[@]}" up --team --name 127.0.0.1 --port "$PORT" \
+    --gitlab https://gitlab.invalid --sync-token-file "$WORK/gl.token" | tee "$WORK/up.out"
+  grep -q "^  open:     $URL/  (published on 127.0.0.1:$PORT;" "$WORK/up.out" || fail "the banner does not name $URL/ published on 127.0.0.1"
+  grep -q 'warning:.*loopback' "$WORK/up.out" || fail "no loopback warning for --name 127.0.0.1"
+  local PIN
+  PIN="$(sed -n 's/^  certificate: \(sha256\/[0-9a-f]\{64\}\)$/\1/p' "$WORK/up.out")"
+  [[ -n "$PIN" ]] || fail "no pin in the banner"
+  [[ "$("${QS[@]}" fingerprint)" == "$PIN" ]] || fail "fingerprint does not print the banner's pin"
+  ! grep -q 'glpat-' "$WORK/up.out" || fail "up printed the sync token"
+  local CONF
+  CONF="$(docker run --rm --network none --user 10001:10001 --read-only --tmpfs /var/lib/lanternfish \
+    -v "${P}_conf:/c:ro" --entrypoint /bin/cat "$IMAGE" /c/lanternfish.toml)"
+  grep -qF "public_url = \"$URL\"" <<<"$CONF" || fail "public_url is not $URL"
+  grep -qF 'allowed_hosts = ["127.0.0.1"]' <<<"$CONF" || fail "allowed_hosts is not [127.0.0.1]"
+  grep -qF 'transport = "tls"' <<<"$CONF" || fail "transport is not tls"
+  grep -qF 'base_url = "https://gitlab.invalid"' <<<"$CONF" || fail "no --gitlab host in the config"
+  ! grep -q 'glpat-' <<<"$CONF" || fail "the sync token is in the config"
+  local GLT
+  GLT="$(docker run --rm --network none --user 10001:10001 --read-only --tmpfs /var/lib/lanternfish \
+    -v "${P}_conf:/c:ro" --entrypoint /bin/cat "$IMAGE" /c/secrets/gitlab.token)"
+  [[ "$GLT" == glpat-smoke-sync-token-0123456789 ]] || fail "the sync token did not reach init through run -T stdin"
+  record "team: --sync-token-file reached quickstart init through 'compose run -T' stdin (in the conf volume, 0600)"
+  local NETC BINDS
+  NETC="$(dcp ps -q net)"
+  BINDS="$(docker inspect -f '{{json .NetworkSettings.Ports}}' "$NETC")"
+  python3 -I -c '
+import json, sys
+ports = json.loads(sys.argv[1])
+b = [x for v in ports.values() if v for x in v]
+assert [(x["HostIp"], x["HostPort"]) for x in b] == [("127.0.0.1", sys.argv[2])], ports
+' "$BINDS" "$PORT" || fail "ports: !override did not leave exactly 127.0.0.1:$PORT: $BINDS"
+  record "team: compose $(docker compose version --short) honoured ports: !override (one binding, 127.0.0.1:$PORT)"
+  echo "ok  SAN/public_url/allowed_hosts agree; one published port; token through stdin"
+
+  step "T2: principal add prints one lfrg setup line"
+  "${QS[@]}" principal add jane --link gitlab=42 --no-host-check >"$WORK/add.out" 2>"$WORK/add.err" ||
+    { cat "$WORK/add.err"; fail "principal add jane"; }
+  [[ "$(wc -l <"$WORK/add.out" | tr -d ' ')" == 1 ]] || fail "principal add printed more than one stdout line"
+  local LINE TOKEN
+  LINE="$(cat "$WORK/add.out")"
+  [[ "$LINE" =~ ^lfrg\ setup\ \'lfe1:127\.0\.0\.1:$PORT:sha256/[0-9a-f]{64}:lfe_[A-Za-z0-9_-]{43}\'$ ]] || fail "principal add: not one lfrg setup line"
+  [[ "$LINE" == *":$PIN:"* ]] || fail "the bundle's pin is not the served certificate's"
+  TOKEN="${LINE##*:}" TOKEN="${TOKEN%\'}"
+  ! grep -qF "$TOKEN" "$WORK/add.err" || fail "the token is on stderr"
+  grep -q 'whole line' "$WORK/add.err" || fail "the note does not say to paste the whole line"
+  "${QS[@]}" principal add me --link gitlab=17 --no-host-check >"$WORK/add-me.out" 2>/dev/null || fail "principal add me"
+  echo "ok  one line; the served pin"
+
+  step "T3: lfrg setup - in a clean HOME"
+  local JH="$WORK/jane"
+  mkdir -m 0700 "$JH"
+  member() { env -i PATH="$PATH" HOME="$JH" LC_ALL=C "$LFRG" "$@"; }
+  local WRONG="${PIN:0:7}$( [[ "${PIN:7:1}" == 0 ]] && echo 1 || echo 0 )${PIN:8}"
+  if sed "s|$PIN|$WRONG|" "$WORK/add.out" | member setup - >"$WORK/s1.out" 2>&1; then fail "lfrg setup accepted a wrong pin"; fi
+  [[ ! -e "$JH/.config/lanternfish/client.toml" ]] || fail "a refused setup wrote client.toml"
+  ! grep -qF "$TOKEN" "$WORK/s1.out" || fail "the refusal printed the token"
+  member setup - <"$WORK/add.out" >"$WORK/s2.out" 2>&1 || { cat "$WORK/s2.out"; fail "lfrg setup - refused the whole printed line"; }
+  grep -q 'claude mcp add lanternfish -- lfrg mcp' "$WORK/s2.out" || fail "setup did not print the agent line"
+  ! grep -qF "$TOKEN" "$WORK/s2.out" || fail "setup printed the token"
+  local rc=0
+  member hello >"$WORK/hello.out" 2>&1 || rc=$?
+  [[ $rc != 2 ]] || { cat "$WORK/hello.out"; fail "lfrg hello after setup exits 2"; }
+  record "team: lfrg setup - accepted the whole printed line in a clean HOME; a wrong pin was refused; lfrg hello exit $rc"
+  echo "ok  wrong pin refused; the printed line accepted"
+
+  step "T4: lfrg hello shows only the member's repositories"
+  record "team T4: SKIP (needs a host fixture with the member's account; .invalid host here)"
+
+  step "T5: revoke drops a live UI session and lfrg"
+  local csrf st
+  csrf="$(curl -sk -c "$WORK/jar" "$URL/login" | sed -n 's/.*name="csrf" value="\([^"]*\)".*/\1/p' | head -n 1)"
+  [[ -n "$csrf" ]] || fail "no CSRF field on /login"
+  st="$(printf '%s' "$TOKEN" | curl -sk -o /dev/null -w '%{http_code}' -b "$WORK/jar" -c "$WORK/jar" \
+    -H "Origin: $URL" -H 'Sec-Fetch-Site: same-origin' \
+    --data-urlencode "csrf=$csrf" --data-urlencode "token@-" "$URL/login")"
+  [[ "$st" == 303 ]] || fail "sign-in with the member token: $st"
+  [[ "$(curl -sk -o /dev/null -w '%{http_code}' -b "$WORK/jar" "$URL/search?q=hello")" == 200 ]] || fail "the signed-in session does not answer"
+  "${QS[@]}" principal revoke jane >/dev/null 2>"$WORK/revoke.err" || { cat "$WORK/revoke.err"; fail "principal revoke jane"; }
+  st="$(curl -sk -o /dev/null -w '%{http_code}' -b "$WORK/jar" "$URL/search?q=hello")"
+  [[ "$st" != 200 ]] || fail "the UI session still answers after revoke"
+  record "team: after revoke the live UI session's next request is $st"
+  rc=0
+  member hello >"$WORK/hello2.out" 2>&1 || rc=$?
+  [[ $rc == 2 ]] || { cat "$WORK/hello2.out"; fail "lfrg after revoke exits $rc, not 2"; }
+  echo "ok  UI session dropped ($st); lfrg exits 2"
+
+  step "T6: the member token is nowhere else"
+  local where
+  dcp logs --no-color >"$WORK/logs.txt" 2>&1
+  "${QS[@]}" logs >>"$WORK/logs.txt" 2>&1 || true
+  for c in $(dcp ps -aq); do docker inspect "$c"; done >"$WORK/inspect.json"
+  for where in "$WORK/logs.txt" "$WORK/inspect.json"; do
+    ! grep -qF "$TOKEN" "$where" || fail "the member token is in $(basename "$where")"
+  done
+  ! grep -rqF "$TOKEN" "$LF_STATE_DIR" || fail "the member token is in the quick start's state directory"
+  ! grep -rqF "$TOKEN" "$XDG_CONFIG_HOME" 2>/dev/null || fail "the member token is in the operator's config directory"
+  # The member's side: only lfrg's 0600 token file holds it (an agent
+  # registered with `claude mcp add lanternfish -- lfrg mcp` keeps no token).
+  local hits
+  hits="$(grep -rlF "$TOKEN" "$JH" || true)"
+  [[ "$(printf '%s\n' "$hits" | grep -c .)" == 1 ]] || fail "the member token is in more than one file under the member's HOME: $hits"
+  [[ "$(stat -c '%a' "$hits" 2>/dev/null || stat -f '%Lp' "$hits")" == 600 ]] || fail "lfrg's token file is not 0600"
+  ! grep -qF "$TOKEN" "$JH/.config/lanternfish/client.toml" || fail "the token is in client.toml"
+  echo "ok  not in the logs, docker inspect, the state directory or client.toml"
+}
+
+if [[ $TEAM_SMOKE == 1 ]]; then
+  team_smoke
+  finished=1
+  exit 0
+fi
+
+step "fixtures"
+REPOS="$WORK/repos"
+bash fixtures/make_fixtures.sh "$REPOS" >/dev/null
+git clone -q "$REPOS/alpha.git" "$REPOS/wc"
+git -C "$REPOS/wc" config user.email smoke@example.test
+git -C "$REPOS/wc" config user.name smoke
+git init -q "$REPOS/empty"
+ln -s alpha.git "$REPOS/link"
+mkdir "$REPOS/gitfile" && printf 'gitdir: /elsewhere\n' >"$REPOS/gitfile/.git"
+ls "$REPOS"
+
+step "docker compose config -q (all three files)"
+Q="$ROOT/ops/quickstart"
+LF_PORT=8765 LF_REPOS="$REPOS" LF_UID="$(id -u)" LF_GID="$(id -g)" \
+  dc -f "$Q/compose.yaml" -f "$Q/compose.repos.yaml" config -q
+LF_PORT=8765 dc -f "$Q/compose.yaml" config -q
+LF_ETC="$WORK" LF_SECRETS="$WORK" LF_BACKUP="$WORK" LF_LISTEN=127.0.0.1 \
+  dc -f "$Q/compose.deploy.yaml" config -q
+echo "ok  three files parse"
+
+port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
+PORT=""
+for p in $(seq 18800 18899); do
+  if ! port_open "$p"; then PORT="$p"; break; fi
+done
+[[ -n "$PORT" ]] || fail "no free port in 18800-18899"
+URL="http://127.0.0.1:$PORT"
+
+step "quickstart.sh up --repos (port $PORT)"
+T0=$SECONDS
+"${QS[@]}" up --repos "$REPOS" --port "$PORT" | tee "$WORK/up.out"
+record "time from up to the first listening on the fixtures: $((SECONDS - T0)) s (includes scan, init, check-config)"
+token_of() { sed -n 's/^            \([A-Za-z0-9_-]\{43\}\)$/\1/p' "$1" | head -1; }
+TOKEN="$(token_of "$WORK/up.out")"
+[[ -n "$TOKEN" ]] || fail "no token in up's output (attached stdout with log driver none: F18)"
+record "token printed through run --rm with logging driver none: yes (F18)"
+grep -q "^  open:     $URL/\$" "$WORK/up.out" || fail "up did not print $URL/"
+grep -q '^skipped: link (symlink)$' "$WORK/up.out" || fail "the symlink is not named as skipped"
+grep -q '^skipped: gitfile (git_file)$' "$WORK/up.out" || fail "the .git file is not named as skipped"
+grep -q 'configured: 6 repositories' "$WORK/up.out" || fail "configured count"
+grep -q 'indexed: 5 of 6 configured repositories' "$WORK/up.out" || fail "up did not say 5 of 6 are indexed"
+grep -q 'NOT INDEXED: 1 of 6' "$WORK/up.out" && grep -q 'local/empty  git://127.0.0.1:9418/empty/.git' "$WORK/up.out" ||
+  fail "up did not name the repository with no commits as not indexed"
+GEN1="$(sed -n 's/^ready: "generation":\([0-9]*\);.*/\1/p' "$WORK/up.out")"
+[[ -n "$GEN1" ]] || fail "no generation in up's output"
+
+step "the first 15 minutes: pasteable lines, MCP as an agent, lfrg with no environment"
+# --help exits 0 with the usage on stdout.
+"${QS[@]}" --help >"$WORK/help.out" 2>"$WORK/help.err" || fail "quickstart.sh --help did not exit 0"
+grep -q 'quickstart.sh up --repos DIR' "$WORK/help.out" && [[ ! -s "$WORK/help.err" ]] || fail "--help: usage not on stdout"
+# The banner's agent line and curl check are pasteable as printed.
+ADD="$(grep '^  claude mcp add ' "$WORK/up.out" || true)"
+[[ "$ADD" == "  claude mcp add --transport http lanternfish $URL/mcp --header \"Authorization: Bearer $TOKEN\"" ]] ||
+  fail "up did not print the claude mcp add line for $URL/mcp"
+CURL="$(grep '^  curl ' "$WORK/up.out" || true)"
+[[ -n "$CURL" && "$(grep -c '^  curl ' "$WORK/up.out")" == 1 ]] || fail "up did not print one curl check line"
+CHECK="$(bash -c "${CURL#  }")" || fail "the printed curl check failed"
+grep -q 'search_code' <<<"$CHECK" || fail "the printed curl check did not list search_code: ${CHECK:0:200}"
+# MCP exactly as an agent does it: initialize, tools/list, tools/call.
+mcp() { # TOKEN JSON -> the response body
+  printf 'header = "Authorization: Bearer %s"\n' "$1" |
+    curl -sS --config - --max-time 30 -X POST "$URL/mcp" -H 'Content-Type: application/json' \
+      -H 'Accept: application/json, text/event-stream' -d "$2"
+}
+mcp "$TOKEN" '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}' |
+  grep -q '"serverInfo"' || fail "MCP initialize"
+CALL="$(mcp "$TOKEN" '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_code","arguments":{"query":"HttpClient","k":50}}}')"
+python3 -I -c '
+import json, sys
+t = sys.stdin.read()
+v = json.loads(t[t.index("{"):])
+c = v["result"]["structuredContent"]
+assert c.get("complete") is True, c.get("complete")
+' <<<"$CALL" || fail "MCP tools/call search_code: ${CALL:0:300}"
+# A wrong token is 401 and a foreign Host is 403 on /mcp.
+[[ "$(printf 'header = "Authorization: Bearer not-a-token-0123456789"\n' | curl -s --config - -o /dev/null -w '%{http_code}' -X POST "$URL/mcp" -H 'Content-Type: application/json' -d '{}')" == 401 ]] ||
+  fail "/mcp: a wrong token is not 401"
+[[ "$(printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | curl -s --config - -o /dev/null -w '%{http_code}' -X POST "$URL/mcp" -H 'Host: evil.test' -H 'Content-Type: application/json' -d '{}')" == 403 ]] ||
+  fail "/mcp: Host evil.test is not 403"
+# The files `up` wrote: a 0600 token file and a client.toml that names it.
+CFG="$XDG_CONFIG_HOME/lanternfish"
+[[ "$(cat "$CFG/quickstart-$P.token")" == "$TOKEN" ]] || fail "the token file does not hold the sign-in token"
+[[ "$(stat -c '%a' "$CFG/quickstart-$P.token" 2>/dev/null || stat -f '%Lp' "$CFG/quickstart-$P.token")" == 600 ]] || fail "the token file is not 0600"
+grep -qF "server = \"$URL\"" "$CFG/client.toml" && grep -qF "token_file = \"$CFG/quickstart-$P.token\"" "$CFG/client.toml" || fail "client.toml"
+! grep -qF "$TOKEN" "$CFG/client.toml" || fail "the token is in client.toml"
+LFRG="${LF_SMOKE_LFRG:-$(command -v lfrg || true)}"
+if [[ -n "$LFRG" && -x "$LFRG" ]]; then
+  # No LANTERNFISH_* variable, no flag: the config `up` wrote is all there is.
+  OUT="$(env -u LANTERNFISH_TOKEN -u LANTERNFISH_TOKEN_FILE -u LANTERNFISH_SERVER "$LFRG" HttpClient)" || fail "lfrg with no environment failed"
+  grep -q '^local/alpha' <<<"$OUT" || fail "lfrg with no environment found nothing: ${OUT:0:200}"
+  LOGIN="$(env -u LANTERNFISH_TOKEN -u LANTERNFISH_TOKEN_FILE -u LANTERNFISH_SERVER "$LFRG" login 2>&1 || true)"
+  grep -q 'static tokens' <<<"$LOGIN" || fail "lfrg login does not say static tokens: ${LOGIN:0:200}"
+  ! grep -q 'pass --issuer' <<<"$LOGIN" || fail "lfrg login still says pass --issuer"
+  record "lfrg: worked with no environment variables; login named static tokens"
+else
+  record "lfrg: not run (no lfrg on PATH; set LF_SMOKE_LFRG)"
+fi
+echo "ok  agent lines, MCP as an agent, config files, lfrg"
+# The evaluator's whole journey, from the start of this run (an image build
+# included when the smoke built it) to a working agent and lfrg.
+((SECONDS - T_JOURNEY < 900)) || fail "the journey to a working agent took $((SECONDS - T_JOURNEY)) s, over the 15 minute bar"
+record "journey to a working agent and lfrg: $((SECONDS - T_JOURNEY)) s (bar: 900 s)"
+
+# ---- HTTP helpers: a token reaches curl on stdin, never in argv.
+search() { # TOKEN QUERY -> sorted distinct repos, or ERROR <json>
+  printf 'header = "Authorization: Bearer %s"\n' "$1" |
+    curl -sS --config - --max-time 30 -X POST "$URL/v1/tools/search_code" \
+      -H 'Content-Type: application/json' \
+      -d "{\"query\": \"$2\", \"k\": null, \"mode\": \"files\", \"refs\": [\"refs/**\"]}" |
+    python3 -I -c '
+import json, sys
+v = json.load(sys.stdin)
+if "results" not in v:
+    print("ERROR " + json.dumps(v)[:300]); sys.exit(0)
+print(" ".join(sorted({r["repo"] for r in v["results"] if isinstance(r.get("repo"), str)})))'
+}
+code() { # TOKEN -> HTTP status of a search
+  printf 'header = "Authorization: Bearer %s"\n' "$1" |
+    curl -s --config - -o /dev/null -w '%{http_code}' --max-time 30 -X POST "$URL/v1/tools/search_code" \
+      -H 'Content-Type: application/json' -d '{"query": "HttpClient"}'
+}
+WANT_HTTP="local/alpha local/alpha-fork local/vendorer local/wc"
+every_repo_answers() { # TOKEN
+  local a="" e="" i
+  for i in $(seq 1 90); do
+    a="$(search "$1" HttpClient 2>/dev/null || true)"
+    e="$(search "$1" CRLF_MARKER 2>/dev/null || true)"
+    [[ "$a" == "$WANT_HTTP" && "$e" == "local/edge" ]] && return 0
+    sleep 2
+  done
+  fail "search: HttpClient -> '$a', CRLF_MARKER -> '$e'"
+}
+csrf_of() { sed -n 's/.*name="csrf" value="\([^"]*\)".*/\1/p' | head -n 1; }
+sign_in() { # TOKEN JAR -> 0 when signed in
+  local csrf st
+  csrf="$(curl -s -c "$2" "$URL/login" | csrf_of)"
+  [[ -n "$csrf" ]] || fail "no CSRF field on /login"
+  st="$(printf '%s' "$1" | curl -s -o /dev/null -w '%{http_code}' -b "$2" -c "$2" \
+    -H "Origin: $URL" -H 'Sec-Fetch-Site: same-origin' \
+    --data-urlencode "csrf=$csrf" --data-urlencode "token@-" "$URL/login")"
+  [[ "$st" == 303 ]]
+}
+
+step "sign in, search, open a file"
+every_repo_answers "$TOKEN"
+echo "ok  every repository with commits answers; nothing else is returned"
+sign_in "$TOKEN" "$WORK/jar" || fail "sign-in with the printed token"
+PAGE="$(curl -s -b "$WORK/jar" "$URL/search?q=HttpClient&refs=refs%2F**")"
+grep -q 'local/alpha' <<<"$PAGE" && grep -q 'http_client.go' <<<"$PAGE" || fail "search page has no results"
+grep -q 'Complete' <<<"$PAGE" || fail "no honesty panel"
+PAGE="$(curl -s -b "$WORK/jar" "$URL/file?repo=local%2Fwc&path=src%2Fhttp_client.go")"
+grep -q '<tr id="L1">' <<<"$PAGE" || fail "the file view has no lines"
+[[ "$(code not-a-token-0123456789)" == 401 ]] || fail "a wrong token is not 401"
+REDIRECT="$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' -H "Host: localhost:$PORT" "$URL/login?x=1")"
+[[ "$REDIRECT" == "302 $URL/login?x=1" ]] ||
+  fail "a page GET on localhost is not redirected to $URL/login?x=1: $REDIRECT"
+[[ "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Host: localhost:$PORT" "$URL/login")" == 400 ]] ||
+  fail "a POST with a Host other than public_url's is not 400"
+LOCALHOST="$(curl -s -X POST -H "Host: localhost:$PORT" "$URL/login")"
+grep -qF "$URL/" <<<"$LOCALHOST" || fail "the 400 for localhost does not name $URL/: ${LOCALHOST:0:200}"
+echo "ok  sign-in, search page, file view; wrong token 401; Host localhost: GET 302 to $URL/, POST 400 naming it"
+EMPTY="$(search "$TOKEN" HttpClient)"
+[[ " $EMPTY " != *" local/empty "* ]] || fail "unexpected: the empty repository answers"
+record "repository with no commits: not in results; up names it NOT INDEXED (from the daemon's startup_unserved log line); the search page does not (B1)"
+
+step "exposure"
+NETC="$(dcp ps -q net)"
+BINDS="$(docker inspect -f '{{json .NetworkSettings.Ports}}' "$NETC")"
+python3 -I -c '
+import json, sys
+ports = json.loads(sys.argv[1])
+hosts = {b["HostIp"] for v in ports.values() if v for b in v}
+assert hosts == {"127.0.0.1"}, ports
+' "$BINDS" || fail "a port is published beyond 127.0.0.1: $BINDS"
+for c in $(dcp ps -q); do
+  [[ "$c" == "$NETC" ]] && continue
+  case "$(docker inspect -f '{{json .HostConfig.PortBindings}}' "$c")" in
+    '{}'|null) ;;
+    *) fail "a container other than net publishes a port" ;;
+  esac
+done
+[[ "$(dcp port net 18765)" == "127.0.0.1:$PORT" ]] || fail "compose port: $(dcp port net 18765)"
+# No anonymous volume (design notes, not published): every volume mounted into a
+# project container is conf or data; the VOLUME path is otherwise a tmpfs.
+for c in $(dcp ps -aq); do
+  for v in $(docker inspect -f '{{range .Mounts}}{{if eq .Type "volume"}}{{.Name}} {{end}}{{end}}' "$c"); do
+    [[ "$v" == "${P}_conf" || "$v" == "${P}_data" ]] || fail "container $c mounts volume $v (anonymous?)"
+  done
+done
+echo "ok  only 127.0.0.1 published, only by net; no volume but conf and data mounted"
+PROBE="$(docker run --rm --network "${P}_default" --tmpfs /var/lib/lanternfish --tmpfs /tmp --read-only \
+  --cap-drop ALL --security-opt no-new-privileges --entrypoint /bin/bash "$IMAGE" -c '
+  for p in 9418 18766 18765; do
+    if (exec 3<>/dev/tcp/net/$p) 2>/dev/null; then echo "open $p"; else echo "closed $p"; fi
+  done
+  if git ls-remote git://net:9418/alpha.git >/dev/null 2>&1; then echo "git open"; else echo "git closed"; fi')"
+echo "$PROBE"
+[[ "$PROBE" == "closed 9418
+closed 18766
+open 18765
+git closed" ]] || fail "from another container on the project network: $PROBE"
+record "gateway mode: $(docker network inspect -f '{{index .Options "com.docker.network.bridge.gateway_mode_ipv4"}}' "${P}_default")"
+OWN="$(dcp exec -T git stat -c '%u:%g %a' /repos /repos/alpha.git/HEAD | tr '\n' ' ')"
+record "git sidecar (uid $(id -u):$(id -g) on the host) sees /repos and alpha.git/HEAD as: $OWN"
+
+step "secrets"
+MODES="$(docker run --rm --network none --user 10001:10001 --read-only --tmpfs /var/lib/lanternfish \
+  -v "${P}_conf:/c:ro" -v "${P}_data:/d:ro" --entrypoint /bin/bash "$IMAGE" -c \
+  'stat -c "%n %u %a" /c /c/secrets /c/lanternfish.toml /c/secrets/* /d')"
+echo "$MODES"
+WANT_MODES="/c 10001 700
+/c/secrets 10001 700
+/c/lanternfish.toml 10001 600
+/c/secrets/ops.token 10001 600
+/c/secrets/signin.token 10001 600
+/c/secrets/tokens.json 10001 600
+/d 10001 700"
+[[ "$MODES" == "$WANT_MODES" ]] || fail "conf or data owner/mode"
+OPS="$(docker run --rm --network none --user 10001:10001 --read-only --tmpfs /var/lib/lanternfish \
+  -v "${P}_conf:/c:ro" --entrypoint /bin/cat "$IMAGE" /c/secrets/ops.token)"
+[[ ${#OPS} -eq 43 ]] || fail "ops token shape"
+no_tokens() { # WHAT FILE
+  ! grep -qF -e "$TOKEN" -e "$OPS" "$2" || fail "$1 contains a token"
+}
+for c in $(dcp ps -aq); do docker inspect "$c"; done >"$WORK/inspect.json"
+no_tokens "docker inspect" "$WORK/inspect.json"
+dcp logs --no-color >"$WORK/logs.txt" 2>&1
+"${QS[@]}" logs >>"$WORK/logs.txt" 2>&1
+no_tokens "the compose logs" "$WORK/logs.txt"
+echo "ok  conf 10001/0700, files 0600; no token in docker inspect or the logs"
+
+step "stop and start"
+"${QS[@]}" stop
+"${QS[@]}" start | tee "$WORK/start.out"
+GEN2="$(sed -n 's/^ready: "generation":\([0-9]*\);.*/\1/p' "$WORK/start.out")"
+[[ -n "$GEN2" && "$GEN2" -ge "$GEN1" ]] || fail "generation after start: '$GEN2' < $GEN1"
+[[ "$("${QS[@]}" token)" == "$TOKEN" ]] || fail "the token changed across stop and start"
+sign_in "$TOKEN" "$WORK/jar2" || fail "sign-in after start"
+every_repo_answers "$TOKEN"
+echo "ok  same token, generation $GEN2 >= $GEN1"
+
+step "rotate-token"
+GITC="$(dcp ps -q git)"
+GIT_STARTED="$(docker inspect -f '{{.State.StartedAt}}' "$GITC")"
+"${QS[@]}" rotate-token | tee "$WORK/rotate.out"
+NEW="$(token_of "$WORK/rotate.out")"
+[[ -n "$NEW" && "$NEW" != "$TOKEN" ]] || fail "rotate-token printed no new token"
+[[ "$(code "$TOKEN")" == 401 ]] || fail "the old token still works"
+[[ "$(cat "$XDG_CONFIG_HOME/lanternfish/quickstart-$P.token")" == "$NEW" ]] || fail "rotate-token did not update the token file"
+sign_in "$NEW" "$WORK/jar3" || fail "sign-in with the new token"
+[[ "$(docker inspect -f '{{.State.StartedAt}}' "$GITC")" == "$GIT_STARTED" ]] || fail "the git sidecar was restarted"
+printf 'package wc\n\nfunc RotateSmokeMarker() {}\n' >"$REPOS/wc/rotate_marker.go"
+git -C "$REPOS/wc" add rotate_marker.go
+git -C "$REPOS/wc" commit -qm "smoke: a commit after the daemon's restart"
+GOT="" T1=$SECONDS
+# A quiet repository is polled at most every [sync] max_interval_s (300 s
+# in the quick start, +10% jitter), then indexed: wait past that ceiling.
+while ((SECONDS - T1 < 420)); do
+  GOT="$(search "$NEW" RotateSmokeMarker 2>/dev/null || true)"
+  [[ "$GOT" == "local/wc" ]] && break
+  sleep 3
+done
+[[ "$GOT" == "local/wc" ]] || fail "a commit made after rotate-token was not fetched in 420 s: '$GOT'"
+record "a new commit in a quiet repository became searchable after $((SECONDS - T1)) s (poll ceiling 300 s)"
+echo "ok  old token 401; new token signs in; the sidecar (not restarted) serves a new commit to the restarted daemon"
+TOKEN="$NEW"
+
+step "down and up"
+"${QS[@]}" down
+# `down` keeps named volumes, and would keep anonymous ones (A2): none.
+LEFT="$(docker volume ls -q --filter dangling=true | grep -v "^${P}_" | sort || true)"
+[[ "$LEFT" == "$DANGLING_BEFORE" ]] || fail "down left an anonymous volume: $(comm -13 <(echo "$DANGLING_BEFORE") <(echo "$LEFT") | tr '\n' ' ')"
+"${QS[@]}" up --repos "$REPOS" --port "$PORT" | tee "$WORK/up2.out"
+[[ "$(token_of "$WORK/up2.out")" == "$TOKEN" ]] || fail "the token changed across down and up"
+grep -q 'sign-in token: kept' "$WORK/up2.out" || fail "init did not keep the token"
+GEN3="$(sed -n 's/^ready: "generation":\([0-9]*\);.*/\1/p' "$WORK/up2.out")"
+[[ -n "$GEN3" && "$GEN3" -ge "$GEN2" ]] || fail "generation after down/up: '$GEN3' < $GEN2 (data lost?)"
+[[ "$(search "$TOKEN" RotateSmokeMarker)" == "local/wc" ]] || fail "data did not survive down and up"
+echo "ok  token kept; generation $GEN3; data kept"
+
+step "fetch failures, first start and restarts"
+# 127.0.0.1:9 inside the daemon's network namespace: refused at once, and
+# nothing leaves the machine.
+BAD="https://127.0.0.1:9/none.git"
+ok_up() { # OUT ARGS...: up must exit 0
+  local out="$1"; shift
+  "${QS[@]}" up "$@" --port "$PORT" >"$out" 2>&1 || { cat "$out"; fail "up $* did not go on"; }
+  cat "$out"
+}
+refused_up() { # OUT ARGS...: up must refuse an index that serves nothing
+  local out="$1"; shift
+  if "${QS[@]}" up "$@" --port "$PORT" >"$out" 2>&1; then cat "$out"; fail "up $* exited 0 over nothing served"; fi
+  cat "$out"
+  grep -q 'no configured repository could be fetched' "$out" || fail "up $*: the cause is not printed"
+  grep -qF "$BAD" "$out" || fail "up $*: the failed URL is not named"
+  grep -A1 -F "$BAD" "$out" | grep -q 'fetch failed:' || fail "up $*: the reason is not the failed fetch"
+  ! grep -q 'LF_WAIT_S' "$out" || fail "up $*: the size of the repositories was blamed"
+  ! grep -q '^ready: ' "$out" || fail "up $*: said ready"
+  [[ -z "$(token_of "$out")" ]] || fail "up $*: a token was printed over nothing served"
+  [[ -z "$(docker ps -q --filter "label=com.docker.compose.project=$P" --filter status=running)" ]] ||
+    fail "up $*: containers still running"
+}
+# GOOD, then TYPO without a destroy: the old index answers at once; up must
+# wait for this start's own answer and refuse.
+"${QS[@]}" destroy --yes >/dev/null
+ok_up "$WORK/fa1.out" --repos "$REPOS"
+T2=$SECONDS
+refused_up "$WORK/fa2.out" --url "$BAD"
+record "restart over an index with only an unreachable URL: up refused after $((SECONDS - T2)) s, containers stopped"
+# Again at once, inside the failed fetch's backoff: the start retries it,
+# and the reason is the failed fetch, never "nothing to index".
+refused_up "$WORK/fa2b.out" --url "$BAD"
+# GOOD again, then GOOD plus TYPO without a destroy: goes on, names both
+# missing repositories, and the good ones answer.
+ok_up "$WORK/fa3.out" --repos "$REPOS"
+grep -q 'indexed: 5 of 6' "$WORK/fa3.out" || fail "GOOD after TYPO: not 5 of 6"
+ok_up "$WORK/fa4.out" --repos "$REPOS" --url "$BAD"
+grep -q 'indexed: 5 of 7 configured repositories' "$WORK/fa4.out" || fail "GOOD plus TYPO: not 5 of 7"
+grep -q 'NOT INDEXED: 2 of 7' "$WORK/fa4.out" || fail "GOOD plus TYPO: the missing ones are not counted"
+grep -qF "urls/127.0.0.1:9/none  $BAD" "$WORK/fa4.out" || fail "GOOD plus TYPO: the unreachable URL is not named"
+grep -q '^  NOT INDEXED: 2 (listed above)' "$WORK/fa4.out" || fail "GOOD plus TYPO: the banner does not repeat it"
+T4="$(token_of "$WORK/fa4.out")"
+[[ -n "$T4" ]] || fail "no token after a partial failure"
+every_repo_answers "$T4"
+# stop and start after the partial up: the unreachable URL is retried and
+# named NOT INDEXED with its fetch error.
+"${QS[@]}" stop >/dev/null
+"${QS[@]}" start >"$WORK/fa4b.out" 2>&1 || { cat "$WORK/fa4b.out"; fail "start after a partial up did not go on"; }
+cat "$WORK/fa4b.out"
+grep -q 'NOT INDEXED: 2 of 7' "$WORK/fa4b.out" || fail "start: the missing ones are not counted"
+grep -A1 -F "$BAD" "$WORK/fa4b.out" | grep -q 'fetch failed:' || fail "start: the reason for the unreachable URL is not its fetch error"
+# A first start with only the unreachable URL.
+"${QS[@]}" destroy --yes >/dev/null
+T2=$SECONDS
+refused_up "$WORK/fa5.out" --url "$BAD"
+record "first start with only an unreachable URL: up refused after $((SECONDS - T2)) s, containers stopped"
+echo "ok  first start and restarts: nothing served is refused; partial names what is missing"
+
+step "destroy"
+"${QS[@]}" destroy --yes
+[[ -z "$(docker volume ls -q --filter "label=com.docker.compose.project=$P")" ]] || fail "a project volume is left"
+DANGLING_AFTER="$(docker volume ls -q --filter dangling=true | grep -v "^${P}_" | sort || true)"
+[[ "$DANGLING_AFTER" == "$DANGLING_BEFORE" ]] || fail "an anonymous volume was left: $(comm -13 <(echo "$DANGLING_BEFORE") <(echo "$DANGLING_AFTER") | tr '\n' ' ')"
+[[ -z "$(docker ps -aq --filter "label=com.docker.compose.project=$P")" ]] || fail "a container is left"
+[[ ! -e "$XDG_CONFIG_HOME/lanternfish/quickstart-$P.token" && ! -e "$XDG_CONFIG_HOME/lanternfish/client.toml" ]] ||
+  fail "destroy left the token file or client.toml"
+echo "ok  no container, no named or anonymous volume left; token file and client.toml removed"
+
+# The guard (no pull, nothing else touched) runs in cleanup.
+finished=1

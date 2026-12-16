@@ -1,0 +1,66 @@
+# GitLab CE behind a Caddy TLS front for the GitLab adapter's live run.
+# Always run through lib.sh `dc`
+# (project $LF_E2E_GITLAB_PROJECT). No container_name. Every port binds to
+# 127.0.0.1. The daemon reaches GitLab only through https://127.0.0.1:18945;
+# the plain-http port 18929 is for seeding and the contract test.
+# First run 2026-12-04 (CE 19.6.2).
+
+x-common: &common
+  restart: "no"
+  logging:
+    driver: local
+    options: { max-size: "10m", max-file: "2" }
+
+services:
+  gitlab:
+    <<: *common
+    image: gitlab/gitlab-ce:19.6.2-ce.0
+    hostname: localhost
+    shm_size: 256m
+    environment:
+      GITLAB_ROOT_PASSWORD: ${GITLAB_ROOT_PASSWORD:?run ops/e2e-gitlab/up.sh}
+      # Memory-constrained profile (F29, U): Puma single mode, low Sidekiq
+      # concurrency, monitoring and optional services off.
+      GITLAB_OMNIBUS_CONFIG: |
+        external_url 'http://127.0.0.1:18929'
+        nginx['listen_port'] = 8929
+        gitlab_rails['initial_root_password'] = ENV['GITLAB_ROOT_PASSWORD']
+        gitlab_rails['usage_ping_enabled'] = false
+        # up.sh polls /-/readiness from the dev machine; Docker Desktop's port
+        # forward arrives from the compose bridge gateway (seen: 172.22.0.1),
+        # which the default loopback-only allowlist answers with 404. The
+        # published port binds to 127.0.0.1, so only the dev machine reaches it.
+        gitlab_rails['monitoring_whitelist'] = ['127.0.0.0/8', '::1/128', '172.16.0.0/12']
+        gitlab_rails['gitlab_shell_ssh_port'] = 0
+        puma['worker_processes'] = 0
+        sidekiq['concurrency'] = 5
+        prometheus_monitoring['enable'] = false
+        gitlab_kas['enable'] = false
+        registry['enable'] = false
+        gitlab_pages['enable'] = false
+        mattermost['enable'] = false
+    ports:
+      - "127.0.0.1:18929:8929"
+    volumes:
+      - gitlab-config:/etc/gitlab
+      - gitlab-logs:/var/log/gitlab
+      - gitlab-data:/var/opt/gitlab
+    cpus: 2.0
+    mem_limit: 4g
+
+  tls:
+    <<: *common
+    image: caddy:2.10.2-alpine
+    depends_on: [gitlab]
+    ports:
+      - "127.0.0.1:18945:18945"
+    volumes:
+      - ./tls/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${LF_E2E_GITLAB_RUN:?run ops/e2e-gitlab/up.sh}/tls:/tls:ro
+    cpus: 0.5
+    mem_limit: 128m
+
+volumes:
+  gitlab-config:
+  gitlab-logs:
+  gitlab-data:

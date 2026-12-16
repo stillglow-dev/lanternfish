@@ -1,0 +1,32 @@
+# cargo-nextest configuration, used by scripts/gate.sh (D65).
+#
+# nextest runs every test in a process of its own, many at a time. A lock
+# inside one test program (tests/common/mod.rs, `serial()`) therefore no
+# longer keeps its tests apart, and the tests that need to run alone are
+# named here instead.
+
+[profile.default]
+fail-fast = false
+# A test that hangs is stopped and reported, not waited on for ever.
+slow-timeout = { period = "120s", terminate-after = 15 }
+
+[test-groups]
+# One at a time, and with nothing else running: tests that start the daemon
+# binary or a whole stand, and took the in-process lock under cargo test.
+# They wait on the daemon with deadlines that hold on a quiet machine. Run
+# beside eleven other tests, pipeline_bin's
+# kill_9_anywhere_serves_old_or_new failed once in two full runs (its
+# outbox had not drained), so the group takes every test thread.
+serial = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = '''
+package(=lanternfish-daemon) & (
+    binary(=pipeline_bin) | binary(=quickstart_bin) | binary(=daemon_bin)
+  | binary(=e2e_stand) | binary(=e2e_gitlab) | binary(=quickstart)
+  | binary(=restore_daemon) | binary(=ui_login) | binary(=tls_daemon)
+  | binary(=serve_rank_in_flight)
+)
+'''
+test-group = 'serial'
+threads-required = 'num-test-threads'

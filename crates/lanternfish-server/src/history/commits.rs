@@ -1,0 +1,859 @@
+//! `list_commits` and `read_commit` (design `history.md` §7.3, slice S4),
+//! served with the other history tools on the default arm when history is
+//! on.
+//!
+//! - **`list_commits`** walks one start (a visible ref's pinned tip, or a
+//!   commit id proved usable, H1/H3) in §3.1's order (committer time
+//!   descending, then id), merges included; with `path`, the non-merge
+//!   commits whose diff against their parent changes it (a merge has no
+//!   diff, LD-H3, so it never matches a path). `author`, `before` and
+//!   `after` filter; `message` needs content search, which is off (S5), and
+//!   is refused with one fixed text. Pages share one ordered run and are
+//!   bound to the repo's visible tip set (H8), as S2's are.
+//! - **`read_commit`** proves the commit usable (the same check as a
+//!   commit id in `ref`), reads its metadata from the raw object (the
+//!   canonical text form, H5 applied), then pages `compare_revisions`'
+//!   rows against its first parent, or against the empty tree for a root
+//!   (`CompareArgs::base_empty_tree`). A merge's diff is labelled "first
+//!   parent" (I-M6). Every patch side is under the content rules (H4,
+//!   `compare::fill_patch`).
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::*;
+use crate::admission::CancelToken;
+use crate::compare::{self, COMPARE_DEFAULT_K, CompareArgs};
+
+/// `list_commits`.
+pub const LIST_COMMITS: &str = "list_commits";
+/// `read_commit`.
+pub const READ_COMMIT: &str = "read_commit";
+
+/// Most commits one `list_commits` call walks [T] (design history §3.3:
+/// 200,000, interactive; S5 measures and resizes).
+pub const LIST_WALK_COMMITS: usize = 200_000;
+/// Most bytes of one message `read_commit` serves [T] (P21: 64 KiB
+/// rendered, the rest cut with a marker, `message_cut`).
+pub const MESSAGE_MAX_BYTES: usize = 64 << 10;
+
+/// The hint of a `read_commit` answer whose message was cut (P21).
+pub const MESSAGE_CUT_HINT: &str =
+    "the commit message is longer than 64 KiB: message_cut marks it, and the rest is not served";
+/// Commits whose metadata is read per `cat-file --batch` while filtering.
+const META_BATCH: usize = 512;
+/// Most bytes of an `author` pattern.
+const AUTHOR_MAX_BYTES: usize = 1024;
+
+/// The one refusal of `message` (design history §3.3: content search over
+/// history is off; S5 builds it).
+pub const CONTENT_SEARCH_OFF: &str = "content search over history is off on this server";
+
+// ------------------------------------------------------------------ args
+
+/// `list_commits` arguments.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListCommitsArgs {
+    /// Repo id.
+    pub repo: String,
+    /// A ref of repo, or a usable commit id (absent: its default branch).
+    #[serde(default, rename = "ref")]
+    pub ref_name: Option<String>,
+    /// Regex over `name <email>` (names only with `show_emails = false`),
+    /// case-insensitive.
+    #[serde(default)]
+    pub author: Option<String>,
+    /// Committer time at or before this ISO 8601 date.
+    #[serde(default)]
+    pub before: Option<String>,
+    /// Committer time at or after this ISO 8601 date.
+    #[serde(default)]
+    pub after: Option<String>,
+    /// Only commits that changed this path (non-merges).
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Rows per page.
+    #[serde(default, deserialize_with = "k_not_null")]
+    pub k: Option<u64>,
+    /// `results.cursor` of the previous page.
+    #[serde(default)]
+    pub cursor: Option<String>,
+    /// Snapshot token.
+    #[serde(default)]
+    pub snapshot: Option<String>,
+    /// `concise` or `detailed`.
+    #[serde(default)]
+    pub response_format: Option<Format>,
+}
+
+/// `read_commit` arguments.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadCommitArgs {
+    /// Repo id.
+    pub repo: String,
+    /// A full commit id, usable under p5-server §4.3(b).
+    pub commit: String,
+    /// Add a unified diff per text file.
+    #[serde(default)]
+    pub patch: bool,
+    /// Changed paths per page.
+    #[serde(default, deserialize_with = "k_not_null")]
+    pub k: Option<u64>,
+    /// `results.cursor` of the previous page.
+    #[serde(default)]
+    pub cursor: Option<String>,
+    /// Snapshot token.
+    #[serde(default)]
+    pub snapshot: Option<String>,
+    /// `concise` or `detailed`.
+    #[serde(default)]
+    pub response_format: Option<Format>,
+}
+
+// --------------------------------------------------------------- results
+
+/// One `list_commits` row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ListRow {
+    /// The commit and its metadata.
+    #[serde(flatten)]
+    pub commit: CommitRow,
+    /// Parent ids, in order.
+    pub parents: Vec<String>,
+}
+
+/// A `list_commits` page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ListCommitsResults {
+    /// Repo id.
+    pub repo: String,
+    /// Full ref name, or the commit id the walk started at.
+    #[serde(rename = "ref")]
+    pub ref_name: String,
+    /// The path filter, when given.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// The walk's first commit.
+    pub indexed_commit: String,
+    /// Always `"no diff"` (I-M6): merges are listed, but have no diff, so
+    /// never match `path`.
+    pub merges: &'static str,
+    /// The commits, newest first.
+    pub commits: Vec<ListRow>,
+    /// Rows served by earlier pages of this chain.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub before: Option<u64>,
+    /// Pass as `cursor` for the next page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+/// A `list_commits` page's resume record (server-side, in the lease).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ListResume {
+    /// Digest of the repo's visible tip set when the chain began (H8).
+    tips: String,
+    /// Commits of the walk consumed so far.
+    n: u64,
+    /// The last consumed commit, absent before the walk begins.
+    last: Option<String>,
+    /// Rows served so far.
+    rows: u64,
+}
+
+/// A `read_commit` page's resume record: the tip set (H8) and the
+/// compare page's own record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ReadResume {
+    tips: String,
+    page: String,
+}
+
+// ------------------------------------------------------------- dates
+
+/// Days from 1970-01-01 to `y-m-d` (proleptic Gregorian).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        2 if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// An ISO 8601 date (LD-H6: absolute only), as seconds since the epoch:
+/// `YYYY-MM-DD` (midnight UTC), or `YYYY-MM-DDTHH:MM[:SS]` followed by
+/// `Z` or a `±HH:MM` / `±HHMM` offset. Anything else, relative dates
+/// included, is `None`.
+pub fn parse_date(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    let num = |r: std::ops::Range<usize>| -> Option<i64> {
+        let t = b.get(r)?;
+        if t.is_empty() || !t.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(t).ok()?.parse().ok()
+    };
+    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    if !(1..=12).contains(&m) || d < 1 || d > days_in_month(y, m) {
+        return None;
+    }
+    let day = days_from_civil(y, m, d) * 86_400;
+    if b.len() == 10 {
+        return Some(day);
+    }
+    if b[10] != b'T' || b.len() < 16 || b[13] != b':' {
+        return None;
+    }
+    let (hh, mi) = (num(11..13)?, num(14..16)?);
+    let mut i = 16;
+    let mut ss = 0;
+    if b.get(i) == Some(&b':') {
+        ss = num(17..19)?;
+        i = 19;
+    }
+    if hh > 23 || mi > 59 || ss > 59 {
+        return None;
+    }
+    let off = match &b[i..] {
+        [b'Z'] => 0,
+        [sign @ (b'+' | b'-'), rest @ ..] => {
+            let (oh, om) = match rest {
+                [a, b2, b':', c, d2] | [a, b2, c, d2] => (num_of(&[*a, *b2])?, num_of(&[*c, *d2])?),
+                _ => return None,
+            };
+            if oh > 23 || om > 59 {
+                return None;
+            }
+            let o = oh * 3600 + om * 60;
+            if *sign == b'+' { o } else { -o }
+        }
+        _ => return None,
+    };
+    Some(day + hh * 3600 + mi * 60 + ss - off)
+}
+
+fn num_of(t: &[u8]) -> Option<i64> {
+    if !t.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    std::str::from_utf8(t).ok()?.parse().ok()
+}
+
+fn date_arg(name: &str, v: Option<&str>) -> Result<Option<i64>, ToolError> {
+    v.map(|s| {
+        parse_date(s).ok_or_else(|| {
+            invalid(format!(
+                "{name} takes an ISO 8601 date (YYYY-MM-DD, or YYYY-MM-DDTHH:MM:SS with Z or an offset)"
+            ))
+            .hint("relative dates are not accepted: they would change meaning between pages")
+        })
+    })
+    .transpose()
+}
+
+/// The text `author` matches (H5, R-3): `name <email>` as served, or the
+/// served (redacted) name alone when emails are not shown, so a pattern
+/// can never probe for an address.
+fn author_text(m: &CommitMeta, show_emails: bool) -> String {
+    if show_emails {
+        format!("{} <{}>", m.author.name, m.author.email)
+    } else {
+        redact_ident(&m.author).name
+    }
+}
+
+/// Metadata filters shared by commit listing and commit search. Filtering on
+/// the displayed identity keeps email visibility consistent between the two.
+pub(super) struct CommitFilter {
+    before: Option<i64>,
+    after: Option<i64>,
+    author: Option<regex::Regex>,
+}
+
+impl CommitFilter {
+    pub(super) fn new(
+        before: Option<&str>,
+        after: Option<&str>,
+        author: Option<&str>,
+        case_sensitive: bool,
+    ) -> Result<Self, ToolError> {
+        let before = date_arg("before", before)?;
+        let after = date_arg("after", after)?;
+        let author = author
+            .map(|pattern| {
+                if pattern.len() > AUTHOR_MAX_BYTES {
+                    return Err(invalid(format!(
+                        "author is at most {AUTHOR_MAX_BYTES} bytes"
+                    )));
+                }
+                regex::RegexBuilder::new(pattern)
+                    .case_insensitive(!case_sensitive)
+                    .size_limit(1 << 20)
+                    .build()
+                    .map_err(|_| invalid("author is not a valid regular expression"))
+            })
+            .transpose()?;
+        Ok(Self {
+            before,
+            after,
+            author,
+        })
+    }
+
+    pub(super) fn matches_date(&self, t: i64) -> bool {
+        self.before.is_none_or(|v| t <= v) && self.after.is_none_or(|v| t >= v)
+    }
+
+    pub(super) fn matches_author(&self, meta: &CommitMeta, show_emails: bool) -> bool {
+        self.author
+            .as_ref()
+            .is_none_or(|pattern| pattern.is_match(&author_text(meta, show_emails)))
+    }
+}
+
+// --------------------------------------------------------- list_commits
+
+fn list_digest(a: &ListCommitsArgs, show_emails: bool) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key("lanternfish-list-commits-cursor-v1");
+    field(&mut h, a.repo.as_bytes());
+    opt_field(&mut h, a.ref_name.as_deref());
+    opt_field(&mut h, a.author.as_deref());
+    opt_field(&mut h, a.before.as_deref());
+    opt_field(&mut h, a.after.as_deref());
+    opt_field(&mut h, a.path.as_deref());
+    field(&mut h, &[u8::from(show_emails)]);
+    *h.finalize().as_bytes()
+}
+
+/// `list_commits`: the commits on one start's ancestry, newest first by
+/// committer time (§3.1), filtered by `author`, `before`, `after` and
+/// `path`.
+pub fn list_commits(
+    core: &Core,
+    p: &Principal,
+    args: &Value,
+) -> Result<Envelope<ListCommitsResults>, ToolError> {
+    list_commits_with_cancel(core, p, args, &CancelToken::new())
+}
+
+pub(crate) fn list_commits_with_cancel(
+    core: &Core,
+    p: &Principal,
+    args: &Value,
+    cancel: &CancelToken,
+) -> Result<Envelope<ListCommitsResults>, ToolError> {
+    // `message` needs content search (S5): one fixed refusal, before
+    // anything else is read (null included: the key is the request).
+    if args.get("message").is_some() {
+        return Err(ToolError::new(ErrorCode::UnsupportedQuery)
+            .detail("message is not available here")
+            .hint(CONTENT_SEARCH_OFF));
+    }
+    let a: ListCommitsArgs = parse(args)?;
+    let path = a.path.as_deref().map(canon::path).transpose()?;
+    let k = check_k(a.k)?;
+    let filter = CommitFilter::new(
+        a.before.as_deref(),
+        a.after.as_deref(),
+        a.author.as_deref(),
+        false,
+    )?;
+    let cfg = core.history_config();
+    let digest = list_digest(&a, cfg.show_emails);
+    let (ctx, resume) = match a.cursor.as_deref() {
+        Some(c) => {
+            let (ctx, r) = core.begin_cursor(p, c, LIST_COMMITS, &digest, a.snapshot.as_deref())?;
+            let r: ListResume = serde_json::from_str(&r).map_err(|_| ToolError::internal())?;
+            (ctx, Some(r))
+        }
+        None => (core.begin_history(p, a.snapshot.as_deref())?, None),
+    };
+    let chain = ctx.history_chain.as_ref().ok_or_else(ToolError::internal)?;
+    let request = ListPage {
+        args: &a,
+        path,
+        k,
+        filter,
+        digest,
+        cancel,
+    };
+    serve_list_page(core, p, &ctx, &request, resume.as_ref()).inspect_err(|e| {
+        // A cancelled page, and a page refused because another page of the
+        // same chain holds it, leave the chain to the page that holds it.
+        if e.code != ErrorCode::Cancelled && e.code != ErrorCode::Overloaded {
+            chain
+                .search
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+        }
+    })
+}
+
+struct ListPage<'a> {
+    args: &'a ListCommitsArgs,
+    path: Option<&'a str>,
+    k: u64,
+    filter: CommitFilter,
+    digest: [u8; 32],
+    cancel: &'a CancelToken,
+}
+
+/// The refusal of a page whose chain another page is still walking.
+const CHAIN_BUSY: &str = "another page of this history chain is still running";
+
+/// The chain's one archive slot, waited for without ignoring the call's own
+/// cancel token or deadline (review C-L6): another page of the same chain
+/// can hold it across a whole enumeration.
+fn lock_chain_slot<'a>(
+    chain: &'a crate::lease::HistoryChain,
+    cancel: &CancelToken,
+) -> Result<std::sync::MutexGuard<'a, Option<Arc<super::spill::SearchSpill>>>, ToolError> {
+    loop {
+        match chain.search.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if deadline_passed(cancel)? {
+                    return Err(ToolError::new(ErrorCode::Overloaded)
+                        .detail(CHAIN_BUSY)
+                        .hint("retry with the same cursor"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+}
+
+fn deadline_passed(cancel: &CancelToken) -> Result<bool, ToolError> {
+    match cancel.check() {
+        Some(crate::admission::Stop::Cancelled) => Err(ToolError::new(ErrorCode::Cancelled)),
+        Some(crate::admission::Stop::Deadline) => Ok(true),
+        None => Ok(false),
+    }
+}
+
+fn serve_list_page(
+    core: &Core,
+    p: &Principal,
+    ctx: &Ctx,
+    page: &ListPage<'_>,
+    resume: Option<&ListResume>,
+) -> Result<Envelope<ListCommitsResults>, ToolError> {
+    use super::spill::PageRun;
+    use std::time::Instant;
+    let chain = ctx.history_chain.as_ref().ok_or_else(ToolError::internal)?;
+    let cfg = core.history_config();
+    let a = page.args;
+    let path = page.path;
+    let filter = &page.filter;
+    if let Some(r) = resume {
+        let h = ctx
+            .resolve_repo(&a.repo)
+            .map_err(|_| expired(CHAIN_ENDED))?;
+        if r.tips != tips_digest(ctx, &h) {
+            return Err(expired(CHAIN_ENDED));
+        }
+    }
+    let st = resolve(
+        core,
+        ctx,
+        &a.repo,
+        a.ref_name.as_deref(),
+        false,
+        resume.is_some(),
+    )?;
+    let mut out = ListCommitsResults {
+        repo: st.repo_name.clone(),
+        ref_name: st.ref_out.clone(),
+        path: path.map(str::to_owned),
+        indexed_commit: st.tip.as_str().to_owned(),
+        merges: "no diff",
+        commits: Vec::new(),
+        before: None,
+        cursor: None,
+    };
+    let scope = (out.repo.clone(), out.ref_name.clone());
+    let w = &st.walker;
+    let _clock = crate::admission::ClockRun::start(
+        page.cancel,
+        Some(
+            w.limits()
+                .deadline
+                .saturating_duration_since(Instant::now()),
+        ),
+    );
+    // One archive per paging chain. Its first run appears atomically when
+    // enumeration finishes. A page whose deadline passed before its walk
+    // began can hold an empty archive; a walk killed at its wall cannot.
+    let mut slot = lock_chain_slot(chain, page.cancel)?;
+    let stored = if resume.is_some() {
+        PageRun::stored(slot.as_ref().ok_or_else(|| expired(CHAIN_ENDED))?)?
+    } else {
+        None
+    };
+    let run = if let Some(stored) = stored {
+        stored
+    } else if deadline_passed(page.cancel)? {
+        PageRun::Pending
+    } else {
+        let walked = match path {
+            Some(path) => w.file_history(&st.tip, path.as_bytes()),
+            None => w.enumerate(std::slice::from_ref(&st.tip)),
+        };
+        match walked {
+            Ok(e) => PageRun::Fresh(e),
+            // A walk killed at its wall is terminal (review C1): the next
+            // page would run the same walk under the same wall and loop,
+            // holding chain slots, until the chain's absolute age. So it is
+            // a budget skip with no cursor, and the slot is released.
+            Err(e) => {
+                slot.take();
+                out.before = resume.map(|r| r.rows);
+                return match stop_of(e) {
+                    Stop::Error(e) => Err(e),
+                    Stop::Skip(r, h) => Ok(empty_answer(ctx, (&scope.0, &scope.1), r, h, out)),
+                };
+            }
+        }
+    };
+    let mut start = 0;
+    let mut last = None;
+    let mut rows_before = 0;
+    if let Some(r) = resume {
+        start = usize::try_from(r.n).map_err(|_| expired(CHAIN_ENDED))?;
+        // A token at position zero remains valid after another call on the
+        // same chain has sealed the run. No earlier row exists to validate.
+        if start > 0 {
+            if start >= run.len() {
+                return Err(expired(CHAIN_ENDED));
+            }
+            last = run.batch(w, start - 1..start)?.keys.pop();
+        }
+        if last.as_ref().map(|key| key.id.as_str()) != r.last.as_deref() {
+            return Err(expired(CHAIN_ENDED));
+        }
+        rows_before = r.rows;
+        out.before = Some(rows_before);
+    }
+    let b = ctx.budgets();
+    let mut used = 0usize;
+    let mut consumed = start;
+    let mut deadline = matches!(run, PageRun::Pending);
+    let mut unparsed = 0u64;
+    let mut capped = false;
+    let total = run.len();
+    let bound = start.saturating_add(LIST_WALK_COMMITS).min(total);
+    'walk: while consumed < bound {
+        if deadline_passed(page.cancel)? {
+            deadline = true;
+            break;
+        }
+        let end = consumed.saturating_add(META_BATCH).min(bound);
+        let batch = run.batch(w, consumed..end)?;
+        let ids: Vec<_> = batch
+            .keys
+            .iter()
+            .take_while(|key| filter.after.is_none_or(|t| key.time >= t))
+            .filter(|key| filter.before.is_none_or(|t| key.time <= t))
+            .map(|key| key.id.clone())
+            .collect();
+        let mut metadata = match w.commits(&ids, &batch.reach) {
+            Ok(m) => m.into_iter(),
+            Err(HistoryError::Deadline) => {
+                deadline = true;
+                break;
+            }
+            Err(HistoryError::OutputCap) => {
+                slot.take();
+                out.commits.clear();
+                return Ok(empty_answer(
+                    ctx,
+                    (&scope.0, &scope.1),
+                    "budget",
+                    BUDGET_HINT,
+                    out,
+                ));
+            }
+            Err(_) if resume.is_some() => return Err(expired(CHAIN_ENDED)),
+            Err(e) => {
+                return match stop_of(e) {
+                    Stop::Error(e) => Err(e),
+                    Stop::Skip(r, h) => {
+                        out.commits.clear();
+                        Ok(empty_answer(ctx, (&scope.0, &scope.1), r, h, out))
+                    }
+                };
+            }
+        };
+        for key in batch.keys {
+            if deadline_passed(page.cancel)? {
+                deadline = true;
+                break 'walk;
+            }
+            if filter.after.is_some_and(|t| key.time < t) {
+                consumed = total;
+                break 'walk;
+            }
+            if filter.before.is_none_or(|t| key.time <= t) {
+                let (_, meta) = metadata.next().ok_or_else(ToolError::internal)?;
+                match meta {
+                    None => unparsed += 1,
+                    Some(m) if filter.matches_author(&m, cfg.show_emails) => {
+                        if out.commits.len() as u64 >= page.k {
+                            break 'walk;
+                        }
+                        let row = ListRow {
+                            commit: commit_row(&key.id, &m, cfg.show_emails, b.line_bytes),
+                            parents: m.parents.iter().map(|p| p.as_str().to_owned()).collect(),
+                        };
+                        used += serde_json::to_vec(&row).map_or(usize::MAX / 2, |v| v.len()) + 1;
+                        if used + CURSOR_RESERVE > b.response_bytes && !out.commits.is_empty() {
+                            capped = true;
+                            break 'walk;
+                        }
+                        out.commits.push(row);
+                    }
+                    Some(_) => {}
+                }
+            }
+            consumed += 1;
+            last = Some(key);
+        }
+    }
+    let mut budget = consumed == bound && consumed < total;
+    if budget
+        && let Some(after) = filter.after
+        && run.batch(w, consumed..consumed + 1)?.keys[0].time < after
+    {
+        consumed = total;
+        budget = false;
+    }
+    budget |= deadline;
+    let more = deadline || consumed < total;
+    if more {
+        if let Err(reason) = run.retain(&mut slot, &core.history_spills, &p.id, cfg) {
+            slot.take();
+            out.commits.clear();
+            return Ok(spill_refusal(ctx, reason, out));
+        }
+        let r = ListResume {
+            tips: tips_digest(ctx, &st.repo),
+            n: consumed as u64,
+            last: last.as_ref().map(|key| key.id.as_str().to_owned()),
+            rows: rows_before + out.commits.len() as u64,
+        };
+        let r = serde_json::to_string(&r).map_err(|_| ToolError::internal())?;
+        out.cursor = Some(core.put_cursor(p, ctx, LIST_COMMITS, page.digest, r)?);
+    } else {
+        slot.take();
+    }
+    let cut = budget.then(|| {
+        let mut entry = Skipped::new(
+            "budget",
+            SkipScope { repo: Some(scope.0.clone()), ref_name: Some(scope.1.clone()) },
+            "",
+            "pass results.cursor as cursor to continue the history walk, or narrow with before/after".to_owned(),
+        );
+        entry.walked_until = last.as_ref().map(|key| key.time);
+        entry
+    });
+    Ok(finish(
+        ctx,
+        scope,
+        more,
+        capped,
+        unparsed,
+        cut,
+        Vec::new(),
+        out,
+    ))
+}
+
+// ---------------------------------------------------------- read_commit
+
+fn read_digest(a: &ReadCommitArgs, show_emails: bool) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key("lanternfish-read-commit-cursor-v1");
+    field(&mut h, a.repo.as_bytes());
+    field(&mut h, a.commit.to_ascii_lowercase().as_bytes());
+    field(&mut h, &[u8::from(a.patch)]);
+    field(&mut h, &[u8::from(show_emails)]);
+    *h.finalize().as_bytes()
+}
+
+/// `read_commit`: the commit's metadata (H5 applied), then its changes
+/// against its first parent (a root against the empty tree), paged as
+/// `compare_revisions` pages them, with patches under the content rules
+/// when `patch` is set.
+pub fn read_commit(
+    core: &Core,
+    p: &Principal,
+    args: &Value,
+    cancel: &CancelToken,
+) -> Result<Envelope<Value>, ToolError> {
+    let a: ReadCommitArgs = parse(args)?;
+    let k = a.k.unwrap_or(COMPARE_DEFAULT_K as u64);
+    if k == 0 || k > crate::search_code::MAX_K as u64 {
+        return Err(invalid(format!(
+            "k must be in 1..={}",
+            crate::search_code::MAX_K
+        )));
+    }
+    let cfg = core.history_config();
+    let digest = read_digest(&a, cfg.show_emails);
+    let (ctx, resume) = match a.cursor.as_deref() {
+        Some(c) => {
+            let (ctx, r) = core.begin_cursor(p, c, READ_COMMIT, &digest, a.snapshot.as_deref())?;
+            let r: ReadResume = serde_json::from_str(&r).map_err(|_| ToolError::internal())?;
+            (ctx, Some(r))
+        }
+        None => (core.begin_history(p, a.snapshot.as_deref())?, None),
+    };
+    let repo = ctx.resolve_repo(&a.repo)?;
+    // H8 before any spawn.
+    if let Some(r) = &resume
+        && r.tips != tips_digest(&ctx, &repo)
+    {
+        return Err(expired(CHAIN_ENDED));
+    }
+    let repo_name = ctx.repo_name(&repo).to_owned();
+    let w = walker_at(core, &ctx, ctx.history_repo_mirror(&repo)?, a.patch)?;
+    let u =
+        prove(&ctx, &repo, &w, &a.commit).map_err(|e| chain_end_on_resume(e, resume.is_some()))?;
+    let id = u.id().as_str().to_owned();
+    let skip = |reason: &'static str, hint: &'static str| {
+        let results = json!({"repo": repo_name, "commit": id});
+        Ok(empty_answer(&ctx, (&repo_name, &id), reason, hint, results))
+    };
+    let (meta, parents) = match w.commit_meta(&u) {
+        Ok(Some(m)) => m,
+        Ok(None) => return skip("history_unavailable", UNAVAILABLE_HINT),
+        Err(e) => {
+            return match stop_of(e) {
+                Stop::Error(e) => Err(e),
+                Stop::Skip(..) if resume.is_some() => Err(expired(CHAIN_ENDED)),
+                Stop::Skip(r, h) => skip(r, h),
+            };
+        }
+    };
+    let head = ctx.history_revision(&repo, &w, &u)?;
+    let (base, against) = match parents.first() {
+        Some(p0) => (
+            ctx.history_revision(&repo, &w, p0)?,
+            if parents.len() > 1 {
+                "first parent"
+            } else {
+                "parent"
+            },
+        ),
+        None => (ctx.empty_tree_revision(&repo), "empty tree"),
+    };
+    let ca = CompareArgs {
+        repo: repo_name.clone(),
+        base: if parents.is_empty() {
+            String::new()
+        } else {
+            base.commit().to_owned()
+        },
+        head: id.clone(),
+        path_glob: None,
+        literal_path: None,
+        patch: a.patch,
+        k: Some(k as usize),
+        cursor: None,
+        snapshot: None,
+        response_format: None,
+        base_empty_tree: parents.is_empty(),
+    };
+    let tips = tips_digest(&ctx, &repo);
+    let wrap = |page: String| {
+        serde_json::to_string(&ReadResume {
+            tips: tips.clone(),
+            page,
+        })
+        .unwrap_or_default()
+    };
+    let env = compare::page(
+        core,
+        p,
+        &ctx,
+        (READ_COMMIT, digest),
+        resume.as_ref().map(|r| r.page.as_str()),
+        &ca,
+        repo_name.clone(),
+        (&base, &head),
+        cancel,
+        &wrap,
+    )?;
+    let b = ctx.budgets();
+    let message = if cfg.show_emails {
+        meta.message.clone()
+    } else {
+        redact_message(&meta.message)
+    };
+    let (message, message_cut) = cut(&message, MESSAGE_MAX_BYTES);
+    let c = env.results;
+    let mut results = json!({
+        "repo": c.repo,
+        "commit": id,
+        "parents": parents.iter().map(|p| p.id().as_str()).collect::<Vec<_>>(),
+        "author": person(&meta.author, cfg.show_emails, b.line_bytes),
+        "committer": person(&meta.committer, cfg.show_emails, b.line_bytes),
+        "message": message,
+        "diff_against": against,
+        "base": c.base.commit,
+        "change_count": c.change_count,
+        "changes": c.changes,
+    });
+    // A cut message makes the answer partial (never silently): complete is
+    // false, and when nothing else cut the page the reason is the cap.
+    let mut truncation_reason = env.truncation_reason;
+    if message_cut {
+        results["message_cut"] = json!(true);
+        if truncation_reason.is_none() {
+            truncation_reason = Some(TruncationReason {
+                kind: Truncation::Cap,
+                hint: Some(MESSAGE_CUT_HINT.to_owned()),
+                also: Vec::new(),
+            });
+        }
+    }
+    if let Some(cur) = c.cursor {
+        results["cursor"] = json!(cur);
+    }
+    Ok(Envelope {
+        complete: env.complete && !message_cut,
+        truncation_reason,
+        exact_topk: env.exact_topk,
+        order: env.order,
+        rank: env.rank,
+        budget_profile: env.budget_profile,
+        generation: env.generation,
+        snapshot: env.snapshot,
+        index_lag_s: env.index_lag_s,
+        perm_as_of: env.perm_as_of,
+        perm_staleness_s: env.perm_staleness_s,
+        perm_source: env.perm_source,
+        skipped: env.skipped,
+        skipped_hint: env.skipped_hint,
+        before: env.before,
+        cursor: env.cursor,
+        results,
+    })
+}

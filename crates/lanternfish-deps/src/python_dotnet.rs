@@ -1,0 +1,6740 @@
+//! Python (`pyproject.toml`, `setup.cfg`, literal tokens of `setup.py`,
+//! `requirements*.txt`, `poetry.lock`, `uv.lock`) and NuGet (`*.csproj`,
+//! `*.fsproj`, `*.vbproj`, `Directory.Packages.props`,
+//! `Directory.Build.props`, other imported `.props`/`.targets`,
+//! `packages.config`, `packages.lock.json`).
+//!
+//! Everything is static. `setup.py` is never executed: only a literal
+//! `name=` and a literal `install_requires=[...]` list inside the `setup(...)`
+//! call are tokenized. MSBuild files are read as XML; properties are
+//! substituted (`$(Name)`), a few pure path property functions are
+//! evaluated, and a reference whose item or `ItemGroup` condition is
+//! definitely false with the project's final properties is dropped
+//! (`msbuild_cond`); other functions, undecided conditions and targets are
+//! never evaluated.
+//!
+//! The TOML and XML readers below are small, bounded subsets written for
+//! these manifests. They never
+//! panic, cap nesting at [`Limits::max_nesting`] and report what they cannot
+//! read as diagnostics.
+//!
+//! ## Python modules
+//!
+//! One module per directory: `pyproject.toml`, `setup.cfg`, `setup.py`,
+//! lockfiles and requirements files in the same directory merge into it
+//! (files in a `requirements/` directory belong to its parent). Name
+//! precedence is `[project]`, `[tool.poetry]`, `setup.cfg [metadata]`, then a
+//! literal `setup.py name=` (inferred). A module without a name never
+//! publishes.
+//!
+//! A requirements file's scope comes from its path (test, dev/docs/lint/CI,
+//! else compile). A compile-scoped file that installs its own packaged
+//! module (`-e .`) is a development environment and is read as `dev`.
+//!
+//! ## Lockfile scopes
+//!
+//! A locked package takes the scope of the module's matching declared
+//! dependency. A transitive-only package takes the best scope that reaches it
+//! from the declared roots (or, in `uv.lock`, from the project's own entry),
+//! with `compile` downgraded to `runtime`; anything unreachable is `dev`.
+//!
+//! ## NuGet modules
+//!
+//! One module per project file. Each project is evaluated as MSBuild would
+//! import its files: the nearest `Directory.Build.props`, the nearest
+//! `Directory.Packages.props`, the project itself, then the nearest
+//! `Directory.Build.targets`, each following its own `<Import>`s to files of
+//! the snapshot (bounded by [`Limits::max_indirection`], cycle-safe). The
+//! SDK's `_DirectoryBuildPropsFile` / `_DirectoryBuildTargetsFile` names are
+//! set, so a nested `Directory.Build.*` can chain to its parent, and
+//! `ImportDirectoryPackagesProps` / `ImportDirectoryBuildTargets` = `false`
+//! are honoured. Only pure path property functions (`Path.Combine`, and
+//! `GetFullPath` / `NormalizeDirectory` of a path rooted at a file's own
+//! directory) are evaluated; anything else stays raw and unresolved. A
+//! `ProjectReference` that reaches the project it names is skipped. The
+//! package id is `PackageId` (exact), else `AssemblyName` or the file stem
+//! (inferred). In a repo where some project writes a literal `PackageId`
+//! and package metadata (`Authors`, `PackageLicense*`, ...) in its own file,
+//! a project with no `PackageId`, no package metadata and no packing opt-in
+//! does not publish. A versionless `PackageReference` takes its version from the
+//! central `PackageVersion` (`source = central-package`).
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+use crate::model::{
+    BuildSystem, Confidence, Constraint, Coordinate, DepSource, Dependency, DiagCode, Diagnostic,
+    Ecosystem, Module, ModuleIdx, ModuleRole, Provenance, Publication, Resolution, Scope, Severity,
+};
+use crate::parser::{
+    EcosystemParser, FileKind, FileRequest, Limits, ParseInput, ParseOutput, ParserGroup,
+    SourceFile, basename, classify_role, dirname,
+};
+
+/// Python + NuGet extractor.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PythonDotnetParser;
+
+/// `requirements*.txt` at any level, or any `.txt`/`.in` inside a
+/// `requirements/` directory.
+fn is_requirements(path: &str) -> bool {
+    let b = basename(path);
+    (b.starts_with("requirements") && b.ends_with(".txt"))
+        || (path.contains("requirements/") && (b.ends_with(".txt") || b.ends_with(".in")))
+}
+
+/// `*.csproj`, `*.fsproj`, `*.vbproj`.
+fn is_msbuild_project(path: &str) -> bool {
+    let b = basename(path);
+    b.ends_with(".csproj") || b.ends_with(".fsproj") || b.ends_with(".vbproj")
+}
+
+/// Every file the NuGet half reads.
+fn is_dotnet_file(path: &str) -> bool {
+    let b = basename(path);
+    is_msbuild_project(path)
+        || b.ends_with(".props")
+        || b.ends_with(".targets")
+        || b == "packages.config"
+        || b == "packages.lock.json"
+}
+
+impl EcosystemParser for PythonDotnetParser {
+    fn group(&self) -> ParserGroup {
+        ParserGroup::PythonDotnet
+    }
+
+    fn ecosystems(&self) -> &'static [Ecosystem] {
+        &[Ecosystem::Pypi, Ecosystem::Nuget]
+    }
+
+    fn detect(&self, paths: &[&str]) -> Vec<FileRequest> {
+        paths
+            .iter()
+            .filter_map(|p| {
+                let b = basename(p);
+                let kind = match b {
+                    "pyproject.toml" | "setup.cfg" | "setup.py" | "packages.config" => {
+                        FileKind::Manifest
+                    }
+                    "poetry.lock" | "uv.lock" | "packages.lock.json" => FileKind::Lockfile,
+                    // Directory.Build.props, Directory.Packages.props,
+                    // Directory.Build.targets and anything they import.
+                    b if b.ends_with(".props") || b.ends_with(".targets") => FileKind::Manifest,
+                    _ if is_msbuild_project(p) => FileKind::Manifest,
+                    _ if is_requirements(p) => FileKind::Manifest,
+                    _ => return None,
+                };
+                Some(FileRequest {
+                    path: (*p).to_string(),
+                    kind,
+                })
+            })
+            .collect()
+    }
+
+    fn parse(&self, input: &ParseInput<'_>) -> ParseOutput {
+        let mut out = Out::new(input.limits);
+        let mut py = Vec::new();
+        let mut net = Vec::new();
+        for f in input.files {
+            let cap = input.limits.cap(f.kind);
+            if f.bytes.len() as u64 > cap {
+                out.diag(
+                    f.at(None),
+                    Severity::Warn,
+                    DiagCode::SizeCap,
+                    format!(
+                        "{} bytes exceeds the {:?} cap of {cap}",
+                        f.bytes.len(),
+                        f.kind
+                    ),
+                );
+                continue;
+            }
+            if is_dotnet_file(&f.path) {
+                net.push(f);
+            } else {
+                py.push(f);
+            }
+        }
+        run_python(&py, &mut out);
+        run_dotnet(&net, &mut out);
+        let mut o = out.o;
+        crate::published::annotate(input, &mut o);
+        o
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Output builder: fact caps, one row per (module, coordinate, source), and
+// de-duplicated diagnostics.
+// ---------------------------------------------------------------------------
+
+type DepKey = (ModuleIdx, Coordinate, DepSource, String, Option<u32>);
+type DiagKey = (String, Option<u32>, DiagCode, String);
+
+#[derive(Debug)]
+struct Out<'l> {
+    limits: &'l Limits,
+    o: ParseOutput,
+    facts: HashMap<String, usize>,
+    deps: HashMap<DepKey, usize>,
+    diags: HashSet<DiagKey>,
+}
+
+impl<'l> Out<'l> {
+    fn new(limits: &'l Limits) -> Self {
+        Out {
+            limits,
+            o: ParseOutput::default(),
+            facts: HashMap::new(),
+            deps: HashMap::new(),
+            diags: HashSet::new(),
+        }
+    }
+
+    /// Count one fact against its file; false once the file is over the cap.
+    fn charge(&mut self, prov: &Provenance) -> bool {
+        let n = {
+            let n = self.facts.entry(prov.path.clone()).or_insert(0);
+            *n += 1;
+            *n
+        };
+        let max = self.limits.max_facts_per_file;
+        if n > max {
+            if n == max + 1 {
+                self.diag(
+                    Provenance {
+                        line: None,
+                        ..prov.clone()
+                    },
+                    Severity::Warn,
+                    DiagCode::CountCap,
+                    format!("more than {max} facts in this file; the rest were dropped"),
+                );
+            }
+            return false;
+        }
+        true
+    }
+
+    fn module(&mut self, m: Module) -> ModuleIdx {
+        // Modules are never dropped (facts hang off them); they still count.
+        let _ = self.charge(&m.provenance);
+        let idx = ModuleIdx(u32::try_from(self.o.modules.len()).unwrap_or(u32::MAX));
+        self.o.modules.push(m);
+        idx
+    }
+
+    /// Record a NuGet project's own `DevelopmentDependency` (§5.2).
+    fn dev_dependency(&mut self, m: ModuleIdx, v: Option<bool>) {
+        self.o.dev_dependency.push((m, v));
+    }
+
+    fn publish(&mut self, p: Publication) {
+        if self.charge(&p.provenance) {
+            self.o.publications.push(p);
+        }
+    }
+
+    /// Add a dependency. One row per fact: only re-emissions of the same
+    /// statement (module, coordinate, source and citation; e.g. a `-r`
+    /// file included twice) fold, and the strongest scope wins. Rows from
+    /// different lines or files never merge, so each keeps its own
+    /// constraint and citation.
+    fn dep(&mut self, d: Dependency) {
+        let key = (
+            d.module,
+            d.coordinate.clone(),
+            d.source,
+            d.provenance.path.clone(),
+            d.provenance.line,
+        );
+        if let Some(&i) = self.deps.get(&key) {
+            if let Some(cur) = self.o.dependencies.get_mut(i) {
+                if d.scope < cur.scope {
+                    *cur = d;
+                }
+            }
+            return;
+        }
+        if !self.charge(&d.provenance) {
+            return;
+        }
+        self.deps.insert(key, self.o.dependencies.len());
+        self.o.dependencies.push(d);
+    }
+
+    fn diag(
+        &mut self,
+        prov: Provenance,
+        severity: Severity,
+        code: DiagCode,
+        msg: impl Into<String>,
+    ) {
+        let message = msg.into();
+        let key = (prov.path.clone(), prov.line, code, message.clone());
+        if self.diags.insert(key) {
+            self.o.diagnostics.push(Diagnostic {
+                provenance: prov,
+                severity,
+                code,
+                message,
+            });
+        }
+    }
+
+    fn info(&mut self, prov: Provenance, code: DiagCode, msg: impl Into<String>) {
+        self.diag(prov, Severity::Info, code, msg);
+    }
+
+    fn warn(&mut self, prov: Provenance, code: DiagCode, msg: impl Into<String>) {
+        self.diag(prov, Severity::Warn, code, msg);
+    }
+}
+
+/// The file as UTF-8 text (BOM stripped), or a `NotUtf8` diagnostic.
+fn text_of<'f>(f: &'f SourceFile, out: &mut Out<'_>) -> Option<&'f str> {
+    let b = f.bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&f.bytes);
+    match std::str::from_utf8(b) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            out.warn(
+                f.at(None),
+                DiagCode::NotUtf8,
+                format!("not UTF-8 (first bad byte at offset {})", e.valid_up_to()),
+            );
+            None
+        }
+    }
+}
+
+/// Join `rel` onto the repo-relative directory `base` and normalize `.`,
+/// `..` and `\`. A leading `/` means "from the repo root". `None` when the
+/// path climbs above the root or is absolute on the host (`C:\`, `~`).
+fn join_norm(base: &str, rel: &str) -> Option<String> {
+    let rel = rel.trim().replace('\\', "/");
+    if rel.starts_with('~') || rel.get(1..2) == Some(":") {
+        return None;
+    }
+    let mut segs: Vec<&str> = Vec::new();
+    let (start, rel) = match rel.strip_prefix('/') {
+        Some(r) => ("", r.to_string()),
+        None => (base, rel),
+    };
+    for s in start.split('/').chain(rel.split('/')) {
+        match s {
+            "" | "." => {}
+            ".." => {
+                segs.pop()?;
+            }
+            s => segs.push(s),
+        }
+    }
+    Some(segs.join("/"))
+}
+
+fn constraint(raw: &str, parsed: bool) -> Constraint {
+    Constraint {
+        raw: raw.to_string(),
+        parsed,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Version-constraint grammars (loose acceptance checks; the raw text is
+// always kept).
+// ---------------------------------------------------------------------------
+
+fn version_chars_ok(v: &str) -> bool {
+    !v.is_empty()
+        && v.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'*' | b'+' | b'!' | b'-' | b'_')
+        })
+}
+
+/// PEP 440 specifier set (`>=1.0,<2`, `~=0.10.0`, `==2.*`), or with
+/// `poetry`, Poetry's `^1.2`, `~1.2`, `*`, bare versions and `||`.
+fn pep440_ok(spec: &str, poetry: bool) -> bool {
+    let mut s = spec.trim();
+    if let Some(inner) = s.strip_prefix('(').and_then(|x| x.strip_suffix(')')) {
+        s = inner.trim();
+    }
+    if s.is_empty() {
+        return false;
+    }
+    let alternatives: Vec<&str> = if poetry {
+        s.split("||").collect()
+    } else {
+        vec![s]
+    };
+    alternatives.into_iter().all(|alt| {
+        alt.split(',').all(|clause| {
+            let c = clause.trim();
+            if poetry && c == "*" {
+                return true;
+            }
+            const OPS: [&str; 8] = ["===", "~=", "==", "!=", "<=", ">=", "<", ">"];
+            const POETRY_OPS: [&str; 3] = ["^", "~", "="];
+            let op = OPS
+                .iter()
+                .chain(if poetry { POETRY_OPS.iter() } else { [].iter() })
+                .find(|op| c.starts_with(**op));
+            match op {
+                Some(op) => version_chars_ok(c[op.len()..].trim()),
+                None => poetry && version_chars_ok(c),
+            }
+        })
+    })
+}
+
+/// NuGet version or range: `13.0.3`, `1.0.0-beta.2`, `1.*`, `[1.0,2.0)`,
+/// `(,1.0]`, `[1.0]`.
+fn nuget_range_ok(spec: &str) -> bool {
+    let s = spec.trim();
+    let open = s.starts_with('[') || s.starts_with('(');
+    if !open {
+        return version_chars_ok(s)
+            && s.as_bytes()
+                .first()
+                .is_some_and(|b| b.is_ascii_digit() || *b == b'*');
+    }
+    let close = s.ends_with(']') || s.ends_with(')');
+    if !close || s.len() < 2 {
+        return false;
+    }
+    let inner = &s[1..s.len() - 1];
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+    match parts.as_slice() {
+        [one] => s.starts_with('[') && s.ends_with(']') && version_chars_ok(one),
+        [lo, hi] => {
+            (lo.is_empty() || version_chars_ok(lo))
+                && (hi.is_empty() || version_chars_ok(hi))
+                && !(lo.is_empty() && hi.is_empty())
+        }
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PEP 508 requirement strings.
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Pep508 {
+    name: String,
+    spec: Option<String>,
+    url: Option<String>,
+    marker: Option<String>,
+}
+
+/// Split `name [extras] (spec | @ url) ; marker`. `None` if there is no
+/// valid project name.
+fn parse_pep508(s: &str) -> Option<Pep508> {
+    let s = s.trim();
+    let first = s.bytes().next()?;
+    if !first.is_ascii_alphanumeric() {
+        return None;
+    }
+    let end = s
+        .bytes()
+        .position(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
+        .unwrap_or(s.len());
+    let name = s[..end].to_string();
+    let mut rest = s[end..].trim_start();
+    if let Some(r) = rest.strip_prefix('[') {
+        let close = r.find(']')?;
+        rest = r[close + 1..].trim_start();
+    }
+    if let Some(r) = rest.strip_prefix('@') {
+        // PEP 508: a marker after a URL must be preceded by whitespace.
+        let (url, marker) = match r.find(" ;").or_else(|| r.find("\t;")) {
+            Some(i) => (&r[..i], Some(r[i + 2..].trim())),
+            None => (r, None),
+        };
+        let url = url.trim();
+        if url.is_empty() {
+            return None;
+        }
+        return Some(Pep508 {
+            name,
+            spec: None,
+            url: Some(url.to_string()),
+            marker: marker.filter(|m| !m.is_empty()).map(str::to_string),
+        });
+    }
+    let (spec, marker) = match rest.find(';') {
+        Some(i) => (&rest[..i], Some(rest[i + 1..].trim())),
+        None => (rest, None),
+    };
+    let mut spec = spec.trim();
+    if let Some(inner) = spec.strip_prefix('(').and_then(|x| x.strip_suffix(')')) {
+        spec = inner.trim();
+    }
+    // Anything left that is not an operator is junk (`foo bar`).
+    if !spec.is_empty() && !spec.starts_with(['<', '>', '=', '!', '~']) {
+        return None;
+    }
+    Some(Pep508 {
+        name,
+        spec: (!spec.is_empty()).then(|| spec.to_string()),
+        url: None,
+        marker: marker.filter(|m| !m.is_empty()).map(str::to_string),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Python
+// ---------------------------------------------------------------------------
+
+/// A dependency as read from a Python file, before module resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RawDep {
+    /// As spelled; empty for a bare path/URL entry with no known name.
+    name: String,
+    spec: Option<String>,
+    url: Option<String>,
+    /// Local path, relative to the declaring file's directory.
+    path: Option<String>,
+    scope: Scope,
+    line: u32,
+    /// Poetry constraint grammar.
+    poetry: bool,
+    /// A transitive pin of a compiled requirements file (pip-compile, uv,
+    /// a freeze section), not a direct declaration.
+    pin: bool,
+}
+
+impl RawDep {
+    fn new(name: &str, scope: Scope, line: u32) -> Self {
+        RawDep {
+            name: name.to_string(),
+            spec: None,
+            url: None,
+            path: None,
+            scope,
+            line,
+            poetry: false,
+            pin: false,
+        }
+    }
+
+    fn from_pep508(r: Pep508, scope: Scope, line: u32) -> Self {
+        RawDep {
+            name: r.name,
+            spec: r.spec,
+            url: r.url,
+            path: None,
+            scope,
+            line,
+            poetry: false,
+            pin: false,
+        }
+    }
+}
+
+/// Scope of a dependency group / Poetry group by its name.
+fn group_scope(group: &str) -> Scope {
+    if group.to_ascii_lowercase().contains("test") {
+        Scope::Test
+    } else {
+        Scope::Dev
+    }
+}
+
+/// Scope of a requirements file from its path: test paths -> test,
+/// dev/docs/lint/CI -> dev, else compile.
+fn requirements_scope(path: &str) -> Scope {
+    let lower = path.to_ascii_lowercase();
+    let toks: Vec<&str> = lower
+        .split(['/', '-', '_', '.'])
+        .filter(|t| !t.is_empty())
+        .collect();
+    if toks
+        .iter()
+        .any(|t| matches!(*t, "test" | "tests" | "testing"))
+    {
+        return Scope::Test;
+    }
+    if toks.iter().any(|t| {
+        matches!(
+            *t,
+            "dev"
+                | "develop"
+                | "development"
+                | "doc"
+                | "docs"
+                | "lint"
+                | "typing"
+                | "mypy"
+                | "ci"
+                | "bench"
+                | "benchmark"
+                | "benchmarks"
+                | "build"
+                | "constraints"
+        )
+    }) {
+        return Scope::Dev;
+    }
+    Scope::Compile
+}
+
+/// The directory whose module a Python file belongs to.
+fn py_module_dir(path: &str) -> &str {
+    let d = dirname(path);
+    if is_requirements(path) && basename(d) == "requirements" {
+        dirname(d)
+    } else {
+        d
+    }
+}
+
+#[derive(Debug, Default)]
+struct PyDraft<'f> {
+    pyproject: Option<&'f SourceFile>,
+    setup_cfg: Option<&'f SourceFile>,
+    setup_py: Option<&'f SourceFile>,
+    reqs: Vec<&'f SourceFile>,
+    locks: Vec<&'f SourceFile>,
+}
+
+#[derive(Debug)]
+struct NameFact<'f> {
+    name: String,
+    version: Option<String>,
+    line: Option<u32>,
+    confidence: Confidence,
+    file: &'f SourceFile,
+}
+
+/// What one manifest says: its name, and its dependencies.
+#[derive(Debug, Default)]
+struct PyFacts {
+    name: Option<(String, Option<u32>)>,
+    version: Option<String>,
+    deps: Vec<RawDep>,
+}
+
+#[derive(Debug)]
+enum ReqEntry {
+    Dep(RawDep),
+    Include {
+        target: String,
+        constraint: bool,
+        line: u32,
+    },
+}
+
+/// The declared dependencies one file contributes to a module.
+type FileDeps<'f> = (&'f SourceFile, Vec<RawDep>);
+
+#[derive(Debug, Clone)]
+struct PyModuleInfo {
+    idx: ModuleIdx,
+    /// Normalized name.
+    name: Option<String>,
+}
+
+fn run_python(files: &[&SourceFile], out: &mut Out<'_>) {
+    let mut drafts: BTreeMap<String, PyDraft<'_>> = BTreeMap::new();
+    for f in files {
+        let d = drafts
+            .entry(py_module_dir(&f.path).to_string())
+            .or_default();
+        match basename(&f.path) {
+            "pyproject.toml" => d.pyproject = Some(f),
+            "setup.cfg" => d.setup_cfg = Some(f),
+            "setup.py" => d.setup_py = Some(f),
+            "uv.lock" | "poetry.lock" => d.locks.push(f),
+            _ if is_requirements(&f.path) => d.reqs.push(f),
+            _ => {}
+        }
+    }
+
+    // Phase 1: read each module's manifests, create modules and publications.
+    let mut dir_modules: HashMap<String, PyModuleInfo> = HashMap::new();
+    let mut pending: Vec<(PyModuleInfo, Vec<FileDeps<'_>>)> = Vec::new();
+    for (dir, d) in &drafts {
+        let mut names: Vec<NameFact<'_>> = Vec::new();
+        let mut decls: Vec<FileDeps<'_>> = Vec::new();
+        if let Some(f) = d.pyproject {
+            if let Some(text) = text_of(f, out) {
+                let (project, poetry) = parse_pyproject(f, text, out);
+                for (facts, conf) in [(project, Confidence::Exact), (poetry, Confidence::Exact)] {
+                    if let Some((n, line)) = facts.name.clone() {
+                        names.push(NameFact {
+                            name: n,
+                            version: facts.version.clone(),
+                            line,
+                            confidence: conf,
+                            file: f,
+                        });
+                    }
+                    decls.push((f, facts.deps));
+                }
+            }
+        }
+        if let Some(f) = d.setup_cfg {
+            if let Some(text) = text_of(f, out) {
+                let facts = parse_setup_cfg(f, text, out);
+                if let Some((n, line)) = facts.name.clone() {
+                    names.push(NameFact {
+                        name: n,
+                        version: facts.version.clone(),
+                        line,
+                        confidence: Confidence::Exact,
+                        file: f,
+                    });
+                }
+                decls.push((f, facts.deps));
+            }
+        }
+        if let Some(f) = d.setup_py {
+            if let Some(text) = text_of(f, out) {
+                let facts = parse_setup_py(f, text, names.is_empty(), out);
+                if let Some((n, line)) = facts.name.clone() {
+                    names.push(NameFact {
+                        name: n,
+                        version: None,
+                        line,
+                        confidence: Confidence::Inferred,
+                        file: f,
+                    });
+                }
+                decls.push((f, facts.deps));
+            }
+        }
+        let manifest = d
+            .pyproject
+            .or(d.setup_cfg)
+            .or(d.setup_py)
+            .or(d.reqs.first().copied())
+            .or(d.locks.first().copied());
+        let Some(manifest) = manifest else { continue };
+        let name = names.into_iter().next();
+        let role = classify_role(&manifest.path);
+        let idx = out.module(Module {
+            ecosystem: Ecosystem::Pypi,
+            build_system: BuildSystem::Python,
+            path: dir.clone(),
+            manifest_path: manifest.path.clone(),
+            name: name.as_ref().map(|n| n.name.clone()),
+            role,
+            parent: None,
+            // The line that declares the name, in whichever of the
+            // project's files does (pyproject, setup.cfg or setup.py).
+            provenance: match &name {
+                Some(n) if n.line.is_some() => n.file.at(n.line),
+                _ => manifest.at(None),
+            },
+        });
+        if let Some(n) = &name {
+            if role == ModuleRole::Primary {
+                out.publish(Publication {
+                    module: idx,
+                    coordinate: Coordinate::new(Ecosystem::Pypi, &n.name),
+                    version: n.version.clone(),
+                    confidence: n.confidence,
+                    provenance: n.file.at(n.line),
+                });
+            }
+        }
+        let info = PyModuleInfo {
+            idx,
+            name: name.map(|n| Coordinate::new(Ecosystem::Pypi, &n.name).name),
+        };
+        dir_modules.insert(dir.clone(), info.clone());
+        pending.push((info, decls));
+    }
+
+    // Phase 2: declared dependencies (path deps resolve against phase 1).
+    for (info, decls) in &pending {
+        for (f, deps) in decls {
+            for d in deps {
+                emit_py_dep(out, f, info, d, &dir_modules);
+            }
+        }
+    }
+
+    // Requirements files, following `-r` includes.
+    let by_path: HashMap<&str, &SourceFile> = files.iter().map(|f| (f.path.as_str(), *f)).collect();
+    let mut parsed_reqs: HashMap<String, Vec<ReqEntry>> = HashMap::new();
+    for d in drafts.values() {
+        for f in &d.reqs {
+            if let Some(text) = text_of(f, out) {
+                let entries = parse_requirements(f, text, out);
+                parsed_reqs.insert(f.path.clone(), entries);
+            }
+        }
+    }
+    for (dir, d) in &drafts {
+        let Some(info) = dir_modules.get(dir) else {
+            continue;
+        };
+        let packaged = d.pyproject.or(d.setup_cfg).or(d.setup_py).is_some();
+        for f in &d.reqs {
+            let mut stack = vec![f.path.clone()];
+            let mut scope = requirements_scope(&f.path);
+            // A requirements file that installs the packaged module itself
+            // (`-e .`, `.[extras]`) describes an environment around it
+            // (tooling, docs, tests), not the package's own dependencies,
+            // which its manifest declares.
+            if scope == Scope::Compile
+                && packaged
+                && installs_self(f, info, parsed_reqs.get(&f.path), &dir_modules)
+            {
+                scope = Scope::Dev;
+            }
+            emit_requirements(
+                out,
+                f,
+                info,
+                scope,
+                &mut stack,
+                &parsed_reqs,
+                &by_path,
+                &dir_modules,
+            );
+        }
+    }
+
+    // Lockfiles last, so they can borrow the declared scopes.
+    for (dir, d) in &drafts {
+        let Some(info) = dir_modules.get(dir) else {
+            continue;
+        };
+        for f in &d.locks {
+            let Some(text) = text_of(f, out) else {
+                continue;
+            };
+            // A name declared several times borrows its strongest scope.
+            let mut declared: HashMap<String, Scope> = HashMap::new();
+            for x in out
+                .o
+                .dependencies
+                .iter()
+                .filter(|x| x.module == info.idx && x.source == DepSource::Declared)
+            {
+                declared
+                    .entry(x.coordinate.name.clone())
+                    .and_modify(|s| *s = (*s).min(x.scope))
+                    .or_insert(x.scope);
+            }
+            let (root, errs) = toml_lite::parse(text, out.limits.max_nesting);
+            report_toml_errors(out, f, &errs);
+            let pkgs = if basename(&f.path) == "uv.lock" {
+                uv_packages(&root)
+            } else {
+                poetry_packages(&root)
+            };
+            emit_lock(out, f, info, &pkgs, &declared);
+        }
+    }
+}
+
+/// Whether requirements file `f` installs its own module by local path.
+fn installs_self(
+    f: &SourceFile,
+    info: &PyModuleInfo,
+    entries: Option<&Vec<ReqEntry>>,
+    dir_modules: &HashMap<String, PyModuleInfo>,
+) -> bool {
+    entries.into_iter().flatten().any(|e| match e {
+        ReqEntry::Dep(d) => d.path.as_deref().is_some_and(|p| {
+            join_norm(dirname(&f.path), strip_extras(p))
+                .and_then(|t| dir_modules.get(&t))
+                .is_some_and(|m| m.idx == info.idx)
+        }),
+        ReqEntry::Include { .. } => false,
+    })
+}
+
+fn report_toml_errors(out: &mut Out<'_>, f: &SourceFile, errs: &[toml_lite::Error]) {
+    for e in errs {
+        let code = match e.kind {
+            toml_lite::ErrKind::Depth => DiagCode::DepthCap,
+            toml_lite::ErrKind::Syntax => DiagCode::ParseError,
+        };
+        out.warn(f.at(Some(e.line)), code, format!("TOML: {}", e.msg));
+    }
+}
+
+/// Emit one declared Python dependency of `info`'s module.
+fn emit_py_dep(
+    out: &mut Out<'_>,
+    f: &SourceFile,
+    info: &PyModuleInfo,
+    d: &RawDep,
+    dir_modules: &HashMap<String, PyModuleInfo>,
+) {
+    let prov = f.at(Some(d.line));
+    let mut coord = Coordinate::new(Ecosystem::Pypi, &d.name);
+    let spec_constraint = d
+        .spec
+        .as_deref()
+        .map(|s| constraint(s, pep440_ok(s, d.poetry)));
+    if let Some(p) = &d.path {
+        let dir = dirname(&f.path);
+        let target = match join_norm(dir, strip_extras(p)) {
+            None => Resolution::Unresolved {
+                reason: "local path escapes the repository".into(),
+            },
+            Some(t) => match dir_modules.get(&t) {
+                Some(m) if m.idx == info.idx => return, // `-e .`: the module itself
+                Some(m) => {
+                    if let Some(n) = &m.name {
+                        coord = Coordinate::new(Ecosystem::Pypi, n);
+                    }
+                    Resolution::InternalResolved { module: m.idx }
+                }
+                None => {
+                    out.info(
+                        prov.clone(),
+                        DiagCode::UnevaluatedExpression,
+                        format!(
+                            "local path requirement {p:?} has no Python module in this snapshot"
+                        ),
+                    );
+                    Resolution::Unresolved {
+                        reason: "local path with no Python manifest".into(),
+                    }
+                }
+            },
+        };
+        if coord.name.is_empty() {
+            let stem = basename(strip_extras(p).trim_end_matches('/'));
+            coord = Coordinate::new(Ecosystem::Pypi, stem);
+        }
+        if coord.name.is_empty() {
+            return;
+        }
+        out.dep(Dependency {
+            published: None,
+            module: info.idx,
+            coordinate: coord,
+            raw_name: if d.name.is_empty() {
+                p.clone()
+            } else {
+                d.name.clone()
+            },
+            constraint: spec_constraint,
+            locked_version: None,
+            scope: d.scope,
+            source: DepSource::Declared,
+            target,
+            provenance: prov,
+        });
+        return;
+    }
+    if coord.name.is_empty() {
+        return;
+    }
+    // Self-references through extras (`all = ["pkg[a,b]"]`).
+    if info.name.as_deref() == Some(coord.name.as_str()) {
+        return;
+    }
+    // A PEP 508 direct reference names no registry package: a VCS URL is a
+    // git dependency (matched against corpus clone URLs in phase 2, like
+    // npm git specs), anything else is unresolved, never pypi external.
+    let mut target = Resolution::Pending;
+    let c = if let Some(url) = &d.url {
+        out.info(
+            prov.clone(),
+            DiagCode::UnevaluatedExpression,
+            format!("{} is a direct URL reference; no version", d.name),
+        );
+        target = Resolution::Unresolved {
+            reason: direct_url_reason(url),
+        };
+        Some(constraint(&format!("@ {url}"), false))
+    } else {
+        spec_constraint
+    };
+    if let Some(c) = &c {
+        if !c.parsed && d.url.is_none() {
+            out.info(
+                prov.clone(),
+                DiagCode::ParseError,
+                format!("unrecognized version constraint {:?} for {}", c.raw, d.name),
+            );
+        }
+    }
+    // A compiled pin is a locked fact: `==X` is its locked version.
+    let (source, constraint, locked_version) = match (d.pin, &c) {
+        (true, Some(k)) if k.parsed => match exact_pin(&k.raw) {
+            Some(v) => (DepSource::Locked, None, Some(v)),
+            None => (DepSource::Locked, c, None),
+        },
+        (true, _) => (DepSource::Locked, c, None),
+        (false, _) => (DepSource::Declared, c, None),
+    };
+    out.dep(Dependency {
+        published: None,
+        module: info.idx,
+        coordinate: coord,
+        raw_name: d.name.clone(),
+        constraint,
+        locked_version,
+        scope: d.scope,
+        source,
+        target,
+        provenance: prov,
+    });
+}
+
+/// The unresolved reason of a PEP 508 / pip direct URL reference.
+fn direct_url_reason(url: &str) -> String {
+    let u = url.trim();
+    if let Some(rest) = u.strip_prefix("git+") {
+        // `git+https://host/o/r.git@ref#egg=x` -> the repository URL.
+        let rest = rest.split(['#', '?']).next().unwrap_or(rest);
+        let repo = match rest.rsplit_once('@') {
+            Some((r, rev)) if !rev.contains('/') && r.contains("://") => r,
+            _ => rest,
+        };
+        return format!("git dependency: {repo}");
+    }
+    if u.starts_with("file:") {
+        return format!("local file URL dependency: {u}");
+    }
+    for vcs in ["hg+", "svn+", "bzr+"] {
+        if u.starts_with(vcs) {
+            return format!("{} dependency: {u}", vcs.trim_end_matches('+'));
+        }
+    }
+    format!("direct URL dependency: {u}")
+}
+
+/// `==1.2.3` (no wildcard, no other clause) -> `1.2.3`.
+fn exact_pin(spec: &str) -> Option<String> {
+    let v = spec.trim().strip_prefix("==")?.trim();
+    (!v.is_empty() && !v.contains([',', '*', ' ', ';'])).then(|| v.to_string())
+}
+
+/// How a requirements file was produced, from its comments.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Compiled {
+    /// A pip-compile / uv header, or `# via` annotations.
+    annotated: bool,
+}
+
+/// `# via` annotation text of a comment line, if it is one.
+fn via_text(line: &str) -> Option<&str> {
+    let c = line.trim().strip_prefix('#')?.trim();
+    let rest = c.strip_prefix("via")?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
+}
+
+/// A `# via` source that names a direct input (`-r requirements.in`,
+/// `pkg (pyproject.toml)`, `setup.py`, `setup.cfg`).
+fn via_is_direct(v: &str) -> bool {
+    let v = v.trim().trim_start_matches('#').trim();
+    v.starts_with("-r ")
+        || v.starts_with("-c ")
+        || ["(pyproject.toml)", "(setup.py)", "(setup.cfg)"]
+            .iter()
+            .any(|m| v.contains(m))
+}
+
+/// Section header comments of hand-maintained freeze files: `# primary`
+/// before the direct pins, `# dependencies` before the transitive ones.
+fn section_kind(line: &str) -> Option<bool> {
+    let c = line.trim().strip_prefix('#')?.trim().to_ascii_lowercase();
+    let c = c.trim_end_matches(':');
+    match c {
+        "primary" | "direct" | "direct dependencies" | "top-level" | "top level" => Some(false),
+        "dependencies"
+        | "transitive"
+        | "transitive dependencies"
+        | "indirect"
+        | "indirect dependencies"
+        | "sub-dependencies"
+        | "subdependencies" => Some(true),
+        _ => None,
+    }
+}
+
+fn detect_compiled(lines: &[&str]) -> Compiled {
+    let header = lines.iter().take(20).any(|l| {
+        let t = l.trim_start();
+        t.starts_with('#') && {
+            let lower = t.to_ascii_lowercase();
+            lower.contains("autogenerated by pip-compile")
+                || lower.contains("autogenerated by uv")
+                || lower.contains("uv pip compile")
+        }
+    });
+    Compiled {
+        annotated: header || lines.iter().any(|l| via_text(l).is_some()),
+    }
+}
+
+/// `.[socks]` -> `.`, `../pkg[extra]` -> `../pkg`.
+fn strip_extras(p: &str) -> &str {
+    match p.find('[') {
+        Some(i) if p.ends_with(']') => &p[..i],
+        _ => p,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_requirements(
+    out: &mut Out<'_>,
+    f: &SourceFile,
+    info: &PyModuleInfo,
+    scope: Scope,
+    stack: &mut Vec<String>,
+    parsed: &HashMap<String, Vec<ReqEntry>>,
+    by_path: &HashMap<&str, &SourceFile>,
+    dir_modules: &HashMap<String, PyModuleInfo>,
+) {
+    let Some(entries) = parsed.get(&f.path) else {
+        return;
+    };
+    for e in entries {
+        match e {
+            ReqEntry::Dep(d) => {
+                let d = RawDep {
+                    scope: d.scope.max(scope),
+                    ..d.clone()
+                };
+                emit_py_dep(out, f, info, &d, dir_modules);
+            }
+            ReqEntry::Include {
+                target,
+                constraint,
+                line,
+            } => {
+                let prov = f.at(Some(*line));
+                let Some(path) = join_norm(dirname(&f.path), target) else {
+                    out.info(
+                        prov,
+                        DiagCode::UnevaluatedExpression,
+                        format!("include {target:?} escapes the repository"),
+                    );
+                    continue;
+                };
+                // A `-c` constraints file pins versions; it adds no deps.
+                if *constraint {
+                    continue;
+                }
+                let Some(inc) = by_path.get(path.as_str()) else {
+                    out.info(
+                        prov,
+                        DiagCode::UnevaluatedExpression,
+                        format!("included requirements file {path:?} was not read"),
+                    );
+                    continue;
+                };
+                if stack.contains(&path) {
+                    continue;
+                }
+                if stack.len() > out.limits.max_indirection {
+                    out.warn(
+                        prov,
+                        DiagCode::DepthCap,
+                        format!(
+                            "requirements include chain deeper than {}",
+                            out.limits.max_indirection
+                        ),
+                    );
+                    continue;
+                }
+                stack.push(path);
+                emit_requirements(out, inc, info, scope, stack, parsed, by_path, dir_modules);
+                stack.pop();
+            }
+        }
+    }
+}
+
+/// `-r`, `-c`, `-e`, path and URL entries, PEP 508 lines with markers,
+/// `\` continuations, inline comments and per-line `--hash` options.
+///
+/// Compiled files are recognized from their comments, never by running
+/// anything: with a pip-compile / uv header or `# via` annotations, a
+/// requirement whose `# via` names no direct input (`-r x.in`,
+/// `pkg (pyproject.toml)`) is a transitive pin; in a hand-written freeze
+/// file, requirements under a `# dependencies` header that follows a
+/// `# primary` header are pins.
+fn parse_requirements(f: &SourceFile, text: &str, out: &mut Out<'_>) -> Vec<ReqEntry> {
+    let scope = requirements_scope(&f.path);
+    let mut entries = Vec::new();
+    let mut logical = String::new();
+    let mut start_line = 0u32;
+    let lines: Vec<&str> = text.lines().collect();
+    let compiled = detect_compiled(&lines);
+    // Index into `entries` of the requirement the next `# via` lines annotate.
+    let mut via_owner: Option<usize> = None;
+    let mut via_direct = false;
+    let mut seen_primary = false;
+    let mut in_pin_section = false;
+    let settle = |entries: &mut Vec<ReqEntry>, owner: Option<usize>, direct: bool| {
+        if let Some(ReqEntry::Dep(d)) = owner.and_then(|i| entries.get_mut(i)) {
+            d.pin = !direct;
+        }
+    };
+    for (i, raw) in lines.iter().enumerate() {
+        let lineno = u32::try_from(i + 1).unwrap_or(u32::MAX);
+        if logical.is_empty() {
+            start_line = lineno;
+            if compiled.annotated && via_owner.is_some() {
+                if let Some(v) = via_text(raw) {
+                    via_direct |= via_is_direct(v);
+                    continue;
+                }
+                // Continuation lines of a multi-line `# via` block.
+                let t = raw.trim_start();
+                if t.starts_with('#') && raw.starts_with(char::is_whitespace) {
+                    via_direct |= via_is_direct(t);
+                    continue;
+                }
+            }
+            match section_kind(raw) {
+                Some(false) => {
+                    seen_primary = true;
+                    in_pin_section = false;
+                }
+                Some(true) if seen_primary => in_pin_section = true,
+                _ => {}
+            }
+        }
+        let (body, cont) = match raw.trim_end().strip_suffix('\\') {
+            Some(b) => (b, true),
+            None => (*raw, false),
+        };
+        logical.push_str(body);
+        if cont && i + 1 < lines.len() {
+            logical.push(' ');
+            continue;
+        }
+        let line = std::mem::take(&mut logical);
+        if let Some(mut e) = parse_requirement_line(f, &line, start_line, scope, out) {
+            if let ReqEntry::Dep(d) = &mut e {
+                if compiled.annotated {
+                    // Settled when its `# via` block ends; unannotated
+                    // entries of a compiled file are pins.
+                    settle(&mut entries, via_owner, via_direct);
+                    d.pin = true;
+                    via_owner = Some(entries.len());
+                    // Older pip-compile writes `pkg==1.0  # via x` inline.
+                    via_direct = line
+                        .find(" # via ")
+                        .or_else(|| line.find("\t# via "))
+                        .is_some_and(|k| via_is_direct(&line[k + 7..]));
+                } else if in_pin_section {
+                    d.pin = true;
+                }
+            }
+            entries.push(e);
+        }
+    }
+    settle(&mut entries, via_owner, via_direct);
+    entries
+}
+
+fn strip_req_comment(s: &str) -> &str {
+    if s.trim_start().starts_with('#') {
+        return "";
+    }
+    let b = s.as_bytes();
+    for i in 1..b.len() {
+        if b[i] == b'#' && b[i - 1].is_ascii_whitespace() {
+            return &s[..i];
+        }
+    }
+    s
+}
+
+/// `--opt value`, `--opt=value` or `-ovalue`, for one of `names`.
+fn option_value<'s>(s: &'s str, names: &[&str]) -> Option<&'s str> {
+    for n in names {
+        if let Some(rest) = s.strip_prefix(n) {
+            let rest = if n.starts_with("--") {
+                match rest.strip_prefix('=') {
+                    Some(r) => r,
+                    None if rest.starts_with(char::is_whitespace) => rest,
+                    None => continue,
+                }
+            } else {
+                rest
+            };
+            let v = rest.trim();
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn is_url(s: &str) -> bool {
+    s.contains("://") || s.starts_with("git+") || s.starts_with("hg+") || s.starts_with("svn+")
+}
+
+fn egg_name(url: &str) -> Option<&str> {
+    let frag = url.split_once('#')?.1;
+    frag.split('&')
+        .find_map(|kv| kv.strip_prefix("egg="))
+        .filter(|n| !n.is_empty())
+}
+
+fn looks_like_path(s: &str) -> bool {
+    s.starts_with('.') || s.starts_with('/') || s.starts_with("file:") || s.contains('/')
+}
+
+fn parse_requirement_line(
+    f: &SourceFile,
+    line: &str,
+    lineno: u32,
+    scope: Scope,
+    out: &mut Out<'_>,
+) -> Option<ReqEntry> {
+    let s = strip_req_comment(line).trim();
+    if s.is_empty() {
+        return None;
+    }
+    let prov = f.at(Some(lineno));
+    if s.starts_with('-') {
+        if let Some(t) = option_value(s, &["--requirement", "-r"]) {
+            return Some(ReqEntry::Include {
+                target: t.to_string(),
+                constraint: false,
+                line: lineno,
+            });
+        }
+        if let Some(t) = option_value(s, &["--constraint", "-c"]) {
+            return Some(ReqEntry::Include {
+                target: t.to_string(),
+                constraint: true,
+                line: lineno,
+            });
+        }
+        if let Some(t) = option_value(s, &["--editable", "-e"]) {
+            return path_or_url_entry(t, lineno, scope, &prov, out);
+        }
+        // Index, find-links, binary and hash-mode options carry no deps.
+        return None;
+    }
+    // Per-requirement options (`--hash=...`) follow the requirement.
+    let s = match s.find(" --").or_else(|| s.find("\t--")) {
+        Some(i) => s[..i].trim(),
+        None => s,
+    };
+    if let Some(r) = parse_pep508(s) {
+        return Some(ReqEntry::Dep(RawDep::from_pep508(r, scope, lineno)));
+    }
+    if is_url(s) || looks_like_path(s) {
+        return path_or_url_entry(s, lineno, scope, &prov, out);
+    }
+    out.warn(
+        prov,
+        DiagCode::ParseError,
+        format!("not a PEP 508 requirement: {s:?}"),
+    );
+    None
+}
+
+fn path_or_url_entry(
+    t: &str,
+    lineno: u32,
+    scope: Scope,
+    prov: &Provenance,
+    out: &mut Out<'_>,
+) -> Option<ReqEntry> {
+    let t = t.split(';').next().unwrap_or(t).trim();
+    if is_url(t) && !t.starts_with("file:") {
+        if let Some(name) = egg_name(t) {
+            let mut d = RawDep::new(name, scope, lineno);
+            d.url = Some(t.to_string());
+            return Some(ReqEntry::Dep(d));
+        }
+        out.info(
+            prov.clone(),
+            DiagCode::UnevaluatedExpression,
+            format!("URL requirement with no #egg= name: {t:?}"),
+        );
+        return None;
+    }
+    let p = t.strip_prefix("file:").unwrap_or(t);
+    let p = p.strip_prefix("//").unwrap_or(p);
+    let mut d = RawDep::new("", scope, lineno);
+    d.path = Some(p.to_string());
+    Some(ReqEntry::Dep(d))
+}
+
+/// Requirement strings from a TOML array.
+fn pep508_array(
+    out: &mut Out<'_>,
+    f: &SourceFile,
+    v: Option<&toml_lite::Value>,
+    scope: Scope,
+    deps: &mut Vec<RawDep>,
+) {
+    let Some(v) = v else { return };
+    let Some(items) = v.as_arr() else {
+        out.warn(
+            f.at(Some(v.line())),
+            DiagCode::ParseError,
+            "expected an array of requirement strings",
+        );
+        return;
+    };
+    for it in items {
+        match it.as_str() {
+            Some(s) => match parse_pep508(s) {
+                Some(r) => deps.push(RawDep::from_pep508(r, scope, it.line())),
+                None => out.warn(
+                    f.at(Some(it.line())),
+                    DiagCode::ParseError,
+                    format!("not a PEP 508 requirement: {s:?}"),
+                ),
+            },
+            None => out.info(
+                f.at(Some(it.line())),
+                DiagCode::UnevaluatedExpression,
+                "non-string requirement entry",
+            ),
+        }
+    }
+}
+
+/// `[project]`/`[dependency-groups]`/`[build-system]` facts, and
+/// `[tool.poetry]` facts, separately.
+fn parse_pyproject(f: &SourceFile, text: &str, out: &mut Out<'_>) -> (PyFacts, PyFacts) {
+    let (root, errs) = toml_lite::parse(text, out.limits.max_nesting);
+    report_toml_errors(out, f, &errs);
+    let mut pep = PyFacts::default();
+    if let Some(project) = root.get("project") {
+        if let Some(n) = project.get("name") {
+            match n.as_str() {
+                Some(s) => pep.name = Some((s.to_string(), Some(n.line()))),
+                None => out.info(
+                    f.at(Some(n.line())),
+                    DiagCode::ParseError,
+                    "[project] name is not a string",
+                ),
+            }
+        }
+        pep.version = project
+            .get("version")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        pep508_array(
+            out,
+            f,
+            project.get("dependencies"),
+            Scope::Compile,
+            &mut pep.deps,
+        );
+        if let Some(extras) = project
+            .get("optional-dependencies")
+            .and_then(|v| v.as_table())
+        {
+            for (_, arr) in extras {
+                pep508_array(out, f, Some(arr), Scope::Optional, &mut pep.deps);
+            }
+        }
+    }
+    if let Some(groups) = root.get("dependency-groups").and_then(|v| v.as_table()) {
+        for (g, _) in groups {
+            let mut seen = Vec::new();
+            dependency_group(out, f, groups, g, group_scope(g), &mut seen, &mut pep.deps);
+        }
+    }
+    pep508_array(
+        out,
+        f,
+        root.path(&["build-system", "requires"]),
+        Scope::Build,
+        &mut pep.deps,
+    );
+    pep508_array(
+        out,
+        f,
+        root.path(&["tool", "uv", "dev-dependencies"]),
+        Scope::Dev,
+        &mut pep.deps,
+    );
+
+    let mut poetry = PyFacts::default();
+    if let Some(tp) = root.path(&["tool", "poetry"]) {
+        if let Some(n) = tp.get("name") {
+            if let Some(s) = n.as_str() {
+                poetry.name = Some((s.to_string(), Some(n.line())));
+            }
+        }
+        poetry.version = tp
+            .get("version")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        poetry_table(
+            out,
+            f,
+            tp.get("dependencies"),
+            Scope::Compile,
+            &mut poetry.deps,
+        );
+        poetry_table(
+            out,
+            f,
+            tp.get("dev-dependencies"),
+            Scope::Dev,
+            &mut poetry.deps,
+        );
+        if let Some(groups) = tp.get("group").and_then(|v| v.as_table()) {
+            for (g, gv) in groups {
+                poetry_table(
+                    out,
+                    f,
+                    gv.get("dependencies"),
+                    group_scope(g),
+                    &mut poetry.deps,
+                );
+            }
+        }
+    }
+    (pep, poetry)
+}
+
+/// PEP 735: strings and `{include-group = "..."}`, cycle-safe.
+fn dependency_group(
+    out: &mut Out<'_>,
+    f: &SourceFile,
+    groups: &[(String, toml_lite::Value)],
+    name: &str,
+    scope: Scope,
+    seen: &mut Vec<String>,
+    deps: &mut Vec<RawDep>,
+) {
+    let norm = Coordinate::new(Ecosystem::Pypi, name).name;
+    if seen.contains(&norm) {
+        return;
+    }
+    if seen.len() > out.limits.max_indirection {
+        out.warn(
+            f.at(None),
+            DiagCode::DepthCap,
+            "include-group chain too deep",
+        );
+        return;
+    }
+    seen.push(norm.clone());
+    let Some((_, v)) = groups
+        .iter()
+        .find(|(k, _)| Coordinate::new(Ecosystem::Pypi, k).name == norm)
+    else {
+        out.info(
+            f.at(None),
+            DiagCode::ParseError,
+            format!("include-group {name:?} is not defined"),
+        );
+        return;
+    };
+    for it in v.as_arr().unwrap_or(&[]) {
+        if let Some(s) = it.as_str() {
+            match parse_pep508(s) {
+                Some(r) => deps.push(RawDep::from_pep508(r, scope, it.line())),
+                None => out.warn(
+                    f.at(Some(it.line())),
+                    DiagCode::ParseError,
+                    format!("not a PEP 508 requirement: {s:?}"),
+                ),
+            }
+        } else if let Some(inc) = it.get("include-group").and_then(|x| x.as_str()) {
+            dependency_group(out, f, groups, inc, scope, seen, deps);
+        }
+    }
+}
+
+/// A Poetry dependency table: `name = "^1.2"`, `name = { version, optional,
+/// path, git, url }`, or an array of those (multiple-constraint form).
+fn poetry_table(
+    out: &mut Out<'_>,
+    f: &SourceFile,
+    v: Option<&toml_lite::Value>,
+    scope: Scope,
+    deps: &mut Vec<RawDep>,
+) {
+    let Some(entries) = v.and_then(|v| v.as_table()) else {
+        return;
+    };
+    for (name, val) in entries {
+        if name.eq_ignore_ascii_case("python") {
+            continue;
+        }
+        let mut d = RawDep::new(name, scope, val.line());
+        d.poetry = true;
+        let spec_tbl = match val {
+            toml_lite::Value::Arr(items, _) => items.first(),
+            other => Some(other),
+        };
+        match spec_tbl {
+            Some(toml_lite::Value::Str(s, _)) => d.spec = Some(s.clone()),
+            Some(t @ toml_lite::Value::Table(..)) => {
+                d.spec = t
+                    .get("version")
+                    .and_then(|x| x.as_str())
+                    .map(str::to_string);
+                if t.get("optional").is_some_and(|x| x.is_true()) {
+                    d.scope = Scope::Optional.max(scope);
+                }
+                d.path = t.get("path").and_then(|x| x.as_str()).map(str::to_string);
+                d.url = t
+                    .get("git")
+                    .or_else(|| t.get("url"))
+                    .and_then(|x| x.as_str())
+                    .map(str::to_string);
+            }
+            _ => out.info(
+                f.at(Some(val.line())),
+                DiagCode::ParseError,
+                format!("unrecognized Poetry dependency value for {name}"),
+            ),
+        }
+        deps.push(d);
+    }
+}
+
+/// A section name and its `(key, value, line)` entries.
+type IniSection = (String, Vec<(String, String, u32)>);
+
+/// A minimal configparser: sections, `key = value` / `key: value`, indented
+/// continuation lines, `#`/`;` comment lines.
+fn parse_ini(text: &str) -> Vec<IniSection> {
+    let mut sections: Vec<IniSection> = vec![(String::new(), Vec::new())];
+    // Blank and comment lines since the last value line: a continuation
+    // after them keeps one empty segment each, so a list item's offset in
+    // the value stays its line offset from the key.
+    let mut skipped = 0usize;
+    for (i, raw) in text.lines().enumerate() {
+        let lineno = u32::try_from(i + 1).unwrap_or(u32::MAX);
+        let t = raw.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
+            skipped += 1;
+            continue;
+        }
+        let gap = std::mem::take(&mut skipped);
+        let indented = raw.starts_with([' ', '\t']);
+        if indented {
+            if let Some((_, entries)) = sections.last_mut() {
+                if let Some((_, v, _)) = entries.last_mut() {
+                    for _ in 0..gap {
+                        v.push('\n');
+                    }
+                    v.push('\n');
+                    v.push_str(t);
+                    continue;
+                }
+            }
+        }
+        if let Some(name) = t.strip_prefix('[').and_then(|x| x.split_once(']')) {
+            sections.push((name.0.trim().to_ascii_lowercase(), Vec::new()));
+            continue;
+        }
+        let split = t.find(['=', ':']);
+        if let Some(i) = split {
+            let (k, v) = (t[..i].trim(), t[i + 1..].trim());
+            if let Some((_, entries)) = sections.last_mut() {
+                entries.push((
+                    k.to_ascii_lowercase().replace('-', "_"),
+                    v.to_string(),
+                    lineno,
+                ));
+            }
+        }
+    }
+    sections
+}
+
+/// setuptools' list syntax: one item per line, or comma-separated on one line.
+fn ini_list(v: &str) -> Vec<(usize, &str)> {
+    if v.contains('\n') {
+        v.split('\n')
+            .enumerate()
+            .map(|(i, s)| (i, s.trim()))
+            .filter(|(_, s)| !s.is_empty() && !s.starts_with('#'))
+            .collect()
+    } else {
+        v.split(',')
+            .map(|s| (0, s.trim()))
+            .filter(|(_, s)| !s.is_empty())
+            .collect()
+    }
+}
+
+fn parse_setup_cfg(f: &SourceFile, text: &str, out: &mut Out<'_>) -> PyFacts {
+    let mut facts = PyFacts::default();
+    let sections = parse_ini(text);
+    let add = |out: &mut Out<'_>, v: &str, line: u32, scope: Scope, deps: &mut Vec<RawDep>| {
+        if v.trim_start().starts_with("file:") {
+            out.info(
+                f.at(Some(line)),
+                DiagCode::UnevaluatedExpression,
+                "requirements loaded from a file: directive are not followed",
+            );
+            return;
+        }
+        for (off, item) in ini_list(v) {
+            let l = line.saturating_add(u32::try_from(off).unwrap_or(0));
+            match parse_pep508(item) {
+                Some(r) => deps.push(RawDep::from_pep508(r, scope, l)),
+                None => out.warn(
+                    f.at(Some(l)),
+                    DiagCode::ParseError,
+                    format!("not a PEP 508 requirement: {item:?}"),
+                ),
+            }
+        }
+    };
+    for (sec, entries) in &sections {
+        for (k, v, line) in entries {
+            match (sec.as_str(), k.as_str()) {
+                ("metadata", "name") => facts.name = Some((v.clone(), Some(*line))),
+                ("metadata", "version") => {
+                    if v.starts_with("attr:") || v.starts_with("file:") {
+                        out.info(
+                            f.at(Some(*line)),
+                            DiagCode::UnevaluatedExpression,
+                            "version is computed by setuptools",
+                        );
+                    } else {
+                        facts.version = Some(v.clone());
+                    }
+                }
+                ("options", "install_requires") => {
+                    add(out, v, *line, Scope::Compile, &mut facts.deps)
+                }
+                ("options", "tests_require") => add(out, v, *line, Scope::Test, &mut facts.deps),
+                ("options", "setup_requires") => add(out, v, *line, Scope::Build, &mut facts.deps),
+                ("options.extras_require", _) => {
+                    add(out, v, *line, Scope::Optional, &mut facts.deps)
+                }
+                _ => {}
+            }
+        }
+    }
+    facts
+}
+
+// --- setup.py: a Python tokenizer, read for literals only -----------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PyTok {
+    Ident(String),
+    /// A string literal; `literal` is false for f-strings.
+    Str {
+        val: String,
+        literal: bool,
+    },
+    Punct(u8),
+    Other,
+}
+
+fn py_tokens(src: &str, max_tokens: usize) -> Vec<(PyTok, u32)> {
+    let b = src.as_bytes();
+    let mut toks = Vec::new();
+    let mut i = 0usize;
+    let mut line = 1u32;
+    while i < b.len() && toks.len() < max_tokens {
+        let c = b[i];
+        match c {
+            b'\n' => {
+                line += 1;
+                i += 1;
+            }
+            b' ' | b'\t' | b'\r' | b'\x0c' => i += 1,
+            b'\\' => i += 1,
+            b'#' => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'"' | b'\'' => {
+                let start_line = line;
+                let (val, ni, nl) = py_string(b, i, false, line);
+                i = ni;
+                line = nl;
+                toks.push((PyTok::Str { val, literal: true }, start_line));
+            }
+            c if c.is_ascii_alphabetic() || c == b'_' || c >= 0x80 => {
+                let s = i;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] >= 0x80)
+                {
+                    i += 1;
+                }
+                let word = String::from_utf8_lossy(&b[s..i]).into_owned();
+                let lw = word.to_ascii_lowercase();
+                let is_prefix = matches!(
+                    lw.as_str(),
+                    "r" | "b" | "u" | "f" | "rb" | "br" | "fr" | "rf" | "t" | "tr" | "rt"
+                );
+                if is_prefix && i < b.len() && (b[i] == b'"' || b[i] == b'\'') {
+                    let start_line = line;
+                    let (val, ni, nl) = py_string(b, i, lw.contains('r'), line);
+                    i = ni;
+                    line = nl;
+                    let literal = !lw.contains('f') && !lw.contains('t');
+                    toks.push((PyTok::Str { val, literal }, start_line));
+                } else {
+                    toks.push((PyTok::Ident(word), line));
+                }
+            }
+            c if c.is_ascii_digit() => {
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'.' || b[i] == b'_')
+                {
+                    i += 1;
+                }
+                toks.push((PyTok::Other, line));
+            }
+            c => {
+                toks.push((PyTok::Punct(c), line));
+                i += 1;
+            }
+        }
+    }
+    toks
+}
+
+/// Read a string starting at the quote at `i`. Returns (value, next index,
+/// line). Unterminated strings end at end of line (single) or input (triple).
+fn py_string(b: &[u8], mut i: usize, raw: bool, mut line: u32) -> (String, usize, u32) {
+    let q = b[i];
+    let triple = b.get(i + 1) == Some(&q) && b.get(i + 2) == Some(&q);
+    i += if triple { 3 } else { 1 };
+    let mut val = Vec::new();
+    while i < b.len() {
+        let c = b[i];
+        if c == q {
+            if !triple {
+                i += 1;
+                break;
+            }
+            if b.get(i + 1) == Some(&q) && b.get(i + 2) == Some(&q) {
+                i += 3;
+                break;
+            }
+        }
+        if c == b'\n' {
+            line += 1;
+            if !triple {
+                i += 1;
+                break;
+            }
+        }
+        if c == b'\\' && i + 1 < b.len() {
+            let n = b[i + 1];
+            if n == b'\n' {
+                line += 1;
+            }
+            if raw {
+                val.push(c);
+                val.push(n);
+            } else {
+                match n {
+                    b'n' => val.push(b'\n'),
+                    b't' => val.push(b'\t'),
+                    b'\\' | b'\'' | b'"' => val.push(n),
+                    b'\n' => {}
+                    _ => {
+                        val.push(c);
+                        val.push(n);
+                    }
+                }
+            }
+            i += 2;
+            continue;
+        }
+        val.push(c);
+        i += 1;
+    }
+    (String::from_utf8_lossy(&val).into_owned(), i, line)
+}
+
+/// Concatenated adjacent literals starting at `i`: (value, next index), or
+/// `None` if the first token is not a plain literal.
+fn literal_run(toks: &[(PyTok, u32)], mut i: usize) -> Option<(String, usize)> {
+    let mut s = String::new();
+    let mut any = false;
+    while let Some((PyTok::Str { val, literal }, _)) = toks.get(i) {
+        if !literal {
+            return None;
+        }
+        s.push_str(val);
+        any = true;
+        i += 1;
+    }
+    any.then_some((s, i))
+}
+
+fn is_punct(toks: &[(PyTok, u32)], i: usize, c: u8) -> bool {
+    matches!(toks.get(i), Some((PyTok::Punct(p), _)) if *p == c)
+}
+
+fn parse_setup_py(f: &SourceFile, text: &str, need_name: bool, out: &mut Out<'_>) -> PyFacts {
+    let mut facts = PyFacts::default();
+    let toks = py_tokens(text, out.limits.max_facts_per_file.saturating_mul(10));
+    let mut depth = 0usize;
+    let mut setup_depth: Option<usize> = None;
+    let mut saw_setup = false;
+    let mut i = 0usize;
+    while i < toks.len() {
+        let (tok, line) = &toks[i];
+        match tok {
+            PyTok::Punct(b'(' | b'[' | b'{') => {
+                if setup_depth.is_none()
+                    && is_punct(&toks, i, b'(')
+                    && matches!(toks.get(i.wrapping_sub(1)), Some((PyTok::Ident(n), _)) if n == "setup")
+                    && i > 0
+                {
+                    setup_depth = Some(depth);
+                    saw_setup = true;
+                }
+                depth += 1;
+            }
+            PyTok::Punct(b')' | b']' | b'}') => {
+                depth = depth.saturating_sub(1);
+                if setup_depth == Some(depth) {
+                    setup_depth = None;
+                }
+            }
+            PyTok::Ident(k)
+                if setup_depth.is_some_and(|d| depth == d + 1)
+                    && is_punct(&toks, i + 1, b'=')
+                    && !is_punct(&toks, i + 2, b'=') =>
+            {
+                let line = *line;
+                match k.as_str() {
+                    "name" => match literal_run(&toks, i + 2) {
+                        Some((v, j)) if is_punct(&toks, j, b',') || is_punct(&toks, j, b')') => {
+                            if facts.name.is_none() {
+                                facts.name = Some((v, Some(line)));
+                            }
+                        }
+                        _ => out.info(
+                            f.at(Some(line)),
+                            DiagCode::UnevaluatedExpression,
+                            "setup(name=...) is not a string literal",
+                        ),
+                    },
+                    "install_requires" => {
+                        setup_requires_list(&toks, i + 2, line, f, out, &mut facts.deps);
+                    }
+                    "extras_require" | "tests_require" | "setup_requires" => out.info(
+                        f.at(Some(line)),
+                        DiagCode::UnevaluatedExpression,
+                        format!("setup({k}=...) is not extracted (setup.py is never evaluated)"),
+                    ),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if need_name && facts.name.is_none() {
+        let msg = if saw_setup {
+            "setup.py has no literal name=; the project name is unknown"
+        } else {
+            "setup.py has no setup(...) call that can be read statically"
+        };
+        out.info(f.at(None), DiagCode::UnevaluatedExpression, msg);
+    }
+    facts
+}
+
+fn setup_requires_list(
+    toks: &[(PyTok, u32)],
+    mut i: usize,
+    line: u32,
+    f: &SourceFile,
+    out: &mut Out<'_>,
+    deps: &mut Vec<RawDep>,
+) {
+    let close = match toks.get(i) {
+        Some((PyTok::Punct(b'['), _)) => b']',
+        Some((PyTok::Punct(b'('), _)) => b')',
+        _ => {
+            out.info(
+                f.at(Some(line)),
+                DiagCode::UnevaluatedExpression,
+                "install_requires is not a literal list",
+            );
+            return;
+        }
+    };
+    i += 1;
+    loop {
+        if is_punct(toks, i, close) {
+            return;
+        }
+        let item_line = toks.get(i).map_or(line, |t| t.1);
+        let Some((v, j)) = literal_run(toks, i) else {
+            out.info(
+                f.at(Some(item_line)),
+                DiagCode::UnevaluatedExpression,
+                "install_requires contains a non-literal entry; the rest is not extracted",
+            );
+            return;
+        };
+        match parse_pep508(&v) {
+            Some(r) => deps.push(RawDep::from_pep508(r, Scope::Compile, item_line)),
+            None => out.warn(
+                f.at(Some(item_line)),
+                DiagCode::ParseError,
+                format!("not a PEP 508 requirement: {v:?}"),
+            ),
+        }
+        i = j;
+        if is_punct(toks, i, b',') {
+            i += 1;
+        } else if !is_punct(toks, i, close) {
+            out.info(
+                f.at(Some(item_line)),
+                DiagCode::UnevaluatedExpression,
+                "install_requires is not a plain literal list",
+            );
+            return;
+        }
+    }
+}
+
+// --- lockfiles -------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+struct LockPkg {
+    raw_name: String,
+    /// Normalized.
+    name: String,
+    version: Option<String>,
+    line: u32,
+    /// A local source (editable/virtual/directory/path), e.g. `.`.
+    local: Option<String>,
+    deps: Vec<String>,
+    optional: Vec<String>,
+    dev: Vec<(Scope, String)>,
+    /// poetry.lock < 1.5 `category`.
+    category: Option<String>,
+}
+
+fn norm_py(s: &str) -> String {
+    Coordinate::new(Ecosystem::Pypi, s).name
+}
+
+fn uv_packages(root: &toml_lite::Value) -> Vec<LockPkg> {
+    let names = |v: Option<&toml_lite::Value>| -> Vec<String> {
+        v.and_then(|v| v.as_arr())
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|d| d.get("name").and_then(|n| n.as_str()).map(norm_py))
+            .collect()
+    };
+    let mut out = Vec::new();
+    for p in root.get("package").and_then(|v| v.as_arr()).unwrap_or(&[]) {
+        let Some(n) = p.get("name") else { continue };
+        let Some(raw) = n.as_str() else { continue };
+        let local = p.get("source").and_then(|s| {
+            ["editable", "virtual", "directory", "path"]
+                .iter()
+                .find_map(|k| s.get(k).and_then(|x| x.as_str()).map(str::to_string))
+        });
+        let mut pkg = LockPkg {
+            raw_name: raw.to_string(),
+            name: norm_py(raw),
+            version: p
+                .get("version")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            line: n.line(),
+            local,
+            deps: names(p.get("dependencies")),
+            ..LockPkg::default()
+        };
+        for (_, arr) in p
+            .get("optional-dependencies")
+            .and_then(|v| v.as_table())
+            .unwrap_or(&[])
+        {
+            pkg.optional.extend(names(Some(arr)));
+        }
+        for (g, arr) in p
+            .get("dev-dependencies")
+            .and_then(|v| v.as_table())
+            .unwrap_or(&[])
+        {
+            let s = group_scope(g);
+            pkg.dev.extend(names(Some(arr)).into_iter().map(|n| (s, n)));
+        }
+        out.push(pkg);
+    }
+    out
+}
+
+fn poetry_packages(root: &toml_lite::Value) -> Vec<LockPkg> {
+    let mut out = Vec::new();
+    for p in root.get("package").and_then(|v| v.as_arr()).unwrap_or(&[]) {
+        let Some(n) = p.get("name") else { continue };
+        let Some(raw) = n.as_str() else { continue };
+        let local = p.get("source").and_then(|s| {
+            let ty = s.get("type").and_then(|x| x.as_str())?;
+            matches!(ty, "directory" | "file").then(|| {
+                s.get("url")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or(".")
+                    .to_string()
+            })
+        });
+        out.push(LockPkg {
+            raw_name: raw.to_string(),
+            name: norm_py(raw),
+            version: p
+                .get("version")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            line: n.line(),
+            local,
+            deps: p
+                .get("dependencies")
+                .and_then(|v| v.as_table())
+                .unwrap_or(&[])
+                .iter()
+                .map(|(k, _)| norm_py(k))
+                .collect(),
+            category: p
+                .get("category")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            ..LockPkg::default()
+        });
+    }
+    out
+}
+
+fn emit_lock(
+    out: &mut Out<'_>,
+    f: &SourceFile,
+    info: &PyModuleInfo,
+    pkgs: &[LockPkg],
+    declared: &HashMap<String, Scope>,
+) {
+    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, p) in pkgs.iter().enumerate() {
+        by_name.entry(p.name.as_str()).or_default().push(i);
+    }
+    let is_root = |p: &LockPkg| {
+        p.local.as_deref() == Some(".") || info.name.as_deref() == Some(p.name.as_str())
+    };
+    let mut queue: VecDeque<(String, Scope)> =
+        declared.iter().map(|(n, s)| (n.clone(), *s)).collect();
+    for p in pkgs.iter().filter(|p| is_root(p)) {
+        queue.extend(p.deps.iter().map(|n| (n.clone(), Scope::Compile)));
+        queue.extend(p.optional.iter().map(|n| (n.clone(), Scope::Optional)));
+        queue.extend(p.dev.iter().map(|(s, n)| (n.clone(), *s)));
+    }
+    let mut best: HashMap<String, Scope> = HashMap::new();
+    let mut budget = pkgs.len().saturating_mul(12).saturating_add(1024);
+    while let Some((n, s)) = queue.pop_front() {
+        budget = budget.saturating_sub(1);
+        if budget == 0 {
+            out.warn(
+                f.at(None),
+                DiagCode::CountCap,
+                "lock graph traversal budget exhausted",
+            );
+            break;
+        }
+        if best.get(&n).is_some_and(|b| *b <= s) {
+            continue;
+        }
+        best.insert(n.clone(), s);
+        for &i in by_name.get(n.as_str()).map_or(&[][..], |v| v.as_slice()) {
+            queue.extend(pkgs[i].deps.iter().map(|d| (d.clone(), s)));
+        }
+    }
+    for p in pkgs {
+        if p.local.is_some() || is_root(p) || p.name.is_empty() {
+            continue;
+        }
+        let scope = declared
+            .get(&p.name)
+            .copied()
+            .or_else(|| {
+                best.get(&p.name).map(|s| {
+                    if *s == Scope::Compile {
+                        Scope::Runtime
+                    } else {
+                        *s
+                    }
+                })
+            })
+            .or((p.category.as_deref() == Some("main")).then_some(Scope::Runtime))
+            .unwrap_or(Scope::Dev);
+        out.dep(Dependency {
+            published: None,
+            module: info.idx,
+            coordinate: Coordinate::new(Ecosystem::Pypi, &p.raw_name),
+            raw_name: p.raw_name.clone(),
+            constraint: None,
+            locked_version: p.version.clone(),
+            scope,
+            source: DepSource::Locked,
+            target: Resolution::Pending,
+            provenance: f.at(Some(p.line)),
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NuGet / MSBuild
+// ---------------------------------------------------------------------------
+
+/// A property value and where it was set.
+#[derive(Debug, Clone)]
+struct Prop<'f> {
+    value: String,
+    file: Option<&'f SourceFile>,
+    line: u32,
+    /// The value had a raw `$(...)` that could not be substituted.
+    unresolved: bool,
+    /// A conditional assignment that was not decided may have changed (or
+    /// not made) this value, so a condition cannot rely on it.
+    uncertain: bool,
+}
+
+#[derive(Debug, Clone)]
+struct Item<'f> {
+    include: String,
+    version: Option<String>,
+    version_override: Option<String>,
+    private_all: bool,
+    analyzer: bool,
+    /// `IncludeAssets` / `ExcludeAssets` / `PrivateAssets` as written
+    /// (agent-tools §5.2); an `Update` that sets one replaces it.
+    assets: crate::nuget_published::AssetMeta,
+    file: &'f SourceFile,
+    line: u32,
+    /// Raw `Condition`s of the item and its `ItemGroup`, evaluated against
+    /// the final property table (MSBuild evaluates every property before
+    /// any item).
+    conds: Vec<String>,
+    /// A central `PackageVersion`'s versions set by conditional items
+    /// (`<ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">`
+    /// `<PackageVersion Update=...>`): which one applies depends on the
+    /// evaluation (TFM, configuration), so every one is kept.
+    alts: Vec<String>,
+}
+
+impl Item<'_> {
+    fn prov(&self) -> Provenance {
+        self.file.at(Some(self.line))
+    }
+}
+
+/// The parsed XML of every NuGet file, with a case-insensitive path index.
+#[derive(Debug)]
+struct NetCx<'f> {
+    docs: HashMap<String, (&'f SourceFile, xml_lite::Doc)>,
+    lower: HashMap<String, String>,
+    /// Lowercased names of every property some read MSBuild file sets.
+    defined: HashSet<String>,
+}
+
+impl NetCx<'_> {
+    fn lookup(&self, path: &str) -> Option<&str> {
+        if let Some((k, _)) = self.docs.get_key_value(path) {
+            return Some(k.as_str());
+        }
+        self.lower
+            .get(&path.to_ascii_lowercase())
+            .map(String::as_str)
+    }
+
+    /// `name` in `dir` or the nearest ancestor that has it.
+    fn find_up(&self, dir: &str, name: &str) -> Option<String> {
+        let mut d = dir.to_string();
+        loop {
+            let cand = if d.is_empty() {
+                name.to_string()
+            } else {
+                format!("{d}/{name}")
+            };
+            if let Some(p) = self.lookup(&cand) {
+                return Some(p.to_string());
+            }
+            if d.is_empty() {
+                return None;
+            }
+            d = dirname(&d).to_string();
+        }
+    }
+}
+
+/// A project's evaluation state.
+#[derive(Debug, Default)]
+struct Eval<'f> {
+    props: HashMap<String, Prop<'f>>,
+    package_refs: Vec<Item<'f>>,
+    project_refs: Vec<Item<'f>>,
+    global_refs: Vec<Item<'f>>,
+    /// Lowercased id -> central `PackageVersion`.
+    package_versions: HashMap<String, Item<'f>>,
+    visited: HashSet<String>,
+    /// `PrunePackageReference` ids (lowercased; `*` when not literal).
+    prune_items: Vec<String>,
+}
+
+/// Substitute `$(Name)` from `props`. Property functions (`$([...]::...)`,
+/// `$(X.Substring(...))`) and unknown names stay raw; the bool is false if
+/// anything stayed raw.
+fn interp(s: &str, props: &HashMap<String, Prop<'_>>) -> (String, bool) {
+    let mut out = String::with_capacity(s.len());
+    let mut ok = true;
+    let mut rest = s;
+    while let Some(i) = rest.find("$(") {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 2..];
+        // Matching `)`, honoring nesting.
+        let mut depth = 1usize;
+        let mut end = None;
+        for (j, c) in after.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(j);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else {
+            out.push_str(&rest[i..]);
+            return (out, false);
+        };
+        let name = after[..end].trim();
+        let simple = !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        let func = if name.starts_with('[') {
+            prop_function(name, props)
+        } else {
+            None
+        };
+        match (
+            func,
+            props.get(&name.to_ascii_lowercase()).filter(|_| simple),
+        ) {
+            (Some(v), _) => out.push_str(&v),
+            (None, Some(p)) => {
+                out.push_str(&p.value);
+                ok &= !p.unresolved;
+            }
+            (None, None) => {
+                out.push_str(&rest[i..i + 2 + end + 1]);
+                ok = false;
+            }
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    (out, ok)
+}
+
+/// Evaluate the pure path property functions whose result depends only on
+/// their arguments: `[System.IO.Path]::Combine`, and `GetFullPath`,
+/// `[MSBuild]::NormalizeDirectory` / `NormalizePath` /
+/// `EnsureTrailingSlash` when the path is rooted. A rooted path here starts
+/// with `/` and is relative to the repository root, as
+/// `$(MSBuildThisFileDirectory)` is. `None` (left raw, unresolved) for
+/// anything else: other functions, a relative path that would depend on the
+/// process's working directory, a path above the root, an argument that is
+/// not a literal or a fully substituted property, or trailing member calls.
+fn prop_function(expr: &str, props: &HashMap<String, Prop<'_>>) -> Option<String> {
+    let close = expr.find("]::")?;
+    let class = expr[1..close].trim().to_ascii_lowercase();
+    let rest = &expr[close + 3..];
+    let open = rest.find('(')?;
+    let method = rest[..open].trim().to_ascii_lowercase();
+    let inner = rest[open + 1..].strip_suffix(')')?;
+    // `inner` must be exactly the argument list: reject `F(a).Replace(b)`
+    // and `F(a)(b)`, whose `)` the split above would hide.
+    let mut depth = 0i32;
+    let mut quote = None;
+    for c in inner.chars() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"' | '`') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => {
+                depth -= 1;
+                if depth < 0 {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    let args = func_args(inner, props)?;
+    let is_sep = |c: char| c == '/' || c == '\\';
+    let combine = |args: &[String]| {
+        let mut acc = String::new();
+        for a in args.iter().filter(|a| !a.is_empty()) {
+            if a.starts_with(is_sep) || a.get(1..2) == Some(":") {
+                acc.clear();
+            } else if !acc.is_empty() && !acc.ends_with(is_sep) {
+                acc.push('/');
+            }
+            acc.push_str(a);
+        }
+        acc
+    };
+    // A rooted path, normalized; `None` when relative or above the root.
+    let full = |p: &str, dir: bool| -> Option<String> {
+        if !p.starts_with(is_sep) {
+            return None;
+        }
+        let n = join_norm("", p)?;
+        let mut r = format!("/{n}");
+        if (dir || p.ends_with(is_sep)) && !r.ends_with('/') {
+            r.push('/');
+        }
+        Some(r)
+    };
+    match (class.as_str(), method.as_str()) {
+        ("system.io.path", "combine") if !args.is_empty() => Some(combine(&args)),
+        ("system.io.path", "getfullpath") if args.len() == 1 => full(&args[0], false),
+        ("msbuild", "normalizedirectory") if !args.is_empty() => full(&combine(&args), true),
+        ("msbuild", "normalizepath") if !args.is_empty() => full(&combine(&args), false),
+        ("msbuild", "ensuretrailingslash") if args.len() == 1 => {
+            let a = &args[0];
+            Some(if a.is_empty() || a.ends_with(is_sep) {
+                a.clone()
+            } else {
+                format!("{a}/")
+            })
+        }
+        _ => None,
+    }
+}
+
+/// A property function's arguments: quoted strings (with `$(...)` substituted
+/// inside) or bare `$(...)` expressions. `None` if any argument stays raw.
+fn func_args(inner: &str, props: &HashMap<String, Prop<'_>>) -> Option<Vec<String>> {
+    let mut parts = Vec::new();
+    let (mut depth, mut quote, mut start) = (0usize, None, 0usize);
+    for (i, c) in inner.char_indices() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"' | '`') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => depth = depth.saturating_sub(1),
+            (None, ',') if depth == 0 => {
+                parts.push(&inner[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    parts.push(&inner[start..]);
+    if parts.len() == 1 && parts[0].trim().is_empty() {
+        return Some(Vec::new());
+    }
+    parts
+        .into_iter()
+        .map(|a| {
+            let a = a.trim();
+            let body = match a.chars().next() {
+                Some(q @ ('\'' | '"' | '`')) => a.strip_prefix(q)?.strip_suffix(q)?,
+                // A bare argument must be one property expression.
+                _ if a.starts_with("$(") && a.ends_with(')') => a,
+                _ => return None,
+            };
+            let (v, ok) = interp(body, props);
+            ok.then_some(v)
+        })
+        .collect()
+}
+
+/// An item's metadata, as attribute or child element.
+/// Properties a condition cannot be decided on statically: set per inner
+/// build or by the build engine, SDK or command line.
+const COND_UNKNOWN_PROPS: &[&str] = &[
+    "targetframework",
+    "targetframeworks",
+    "targetframeworkidentifier",
+    "targetframeworkversion",
+    "targetplatformidentifier",
+    "targetplatformversion",
+    "configuration",
+    "platform",
+    "platformtarget",
+    "runtimeidentifier",
+    "runtimeidentifiers",
+    "os",
+    "designtimebuild",
+    "buildingproject",
+    "buildinginsidevisualstudio",
+    "continuousintegrationbuild",
+    // SDK or package defaults a project need not write.
+    "ispackable",
+    "includebuildoutput",
+    "istestproject",
+    "outputtype",
+    "packageid",
+    "version",
+    "versionprefix",
+    "versionsuffix",
+    "nullable",
+    "implicitusings",
+    "langversion",
+    "generatedocumentationfile",
+    "generatepackageonbuild",
+    "ispublishable",
+    "publishaot",
+    "istrimmable",
+    "isaotcompatible",
+    "selfcontained",
+    "signassembly",
+    "usewpf",
+    "usewindowsforms",
+    "enabledefaultitems",
+    "enabledefaultcompileitems",
+    "enablenetanalyzers",
+    "runanalyzers",
+    "debugtype",
+    "optimize",
+    "defineconstants",
+    "outputpath",
+    "baseoutputpath",
+    "intermediateoutputpath",
+];
+
+/// A property's value for a condition: `None` when it cannot be known
+/// statically (see [`COND_UNKNOWN_PROPS`], `MSBuild*`, an unevaluated
+/// value, or a name no read file ever sets, which the SDK, a package or the
+/// environment may set). A property some read file sets but this
+/// project's evaluation never reached is empty, as in MSBuild.
+fn cond_prop(
+    props: &HashMap<String, Prop<'_>>,
+    defined: &HashSet<String>,
+    name: &str,
+) -> Option<String> {
+    let n = name.to_ascii_lowercase();
+    // The project's own name is fixed by its file; other `MSBuild*`
+    // properties depend on the file being evaluated or the engine.
+    if n == "msbuildprojectname" {
+        return props.get(&n).map(|p| p.value.trim().to_string());
+    }
+    if n.starts_with("msbuild") || COND_UNKNOWN_PROPS.contains(&n.as_str()) {
+        return None;
+    }
+    match props.get(&n) {
+        Some(p) if p.unresolved || p.uncertain || p.file.is_none() => None,
+        Some(p) => Some(p.value.trim().to_string()),
+        // The SDK defaults these to the project name.
+        None if matches!(n.as_str(), "assemblyname" | "rootnamespace" | "targetname") => props
+            .get("msbuildprojectname")
+            .map(|p| p.value.trim().to_string()),
+        None if defined.contains(&n) => Some(String::new()),
+        None => None,
+    }
+}
+
+fn item_meta<'d>(doc: &'d xml_lite::Doc, it: &'d xml_lite::Elem, name: &str) -> Option<&'d str> {
+    it.attr(name).or_else(|| {
+        doc.children(it)
+            .find(|c| c.name == name)
+            .map(|c| c.text.trim())
+    })
+}
+
+impl<'f> Eval<'f> {
+    /// Drop references whose `Condition` (own or `ItemGroup`) is definitely
+    /// false with the final properties: orleans' root
+    /// `Directory.Build.targets` adds the code generator only under
+    /// `'$(OrleansBuildTimeCodeGen)' == 'true'`, which most projects never
+    /// set. A condition that is not definitely false keeps the item.
+    fn drop_false_items(&mut self, cx: &NetCx<'_>) {
+        let props = &self.props;
+        let lookup = |name: &str| cond_prop(props, &cx.defined, name);
+        let keep = |it: &Item<'_>| {
+            !it.conds
+                .iter()
+                .any(|c| msbuild_cond::eval(c, &lookup) == Some(false))
+        };
+        self.package_refs.retain(keep);
+        self.project_refs.retain(keep);
+        self.global_refs.retain(keep);
+    }
+
+    /// The conjunction of `conds` against the current properties.
+    fn decide<'c>(&self, cx: &NetCx<'_>, conds: impl Iterator<Item = &'c str>) -> Option<bool> {
+        let lookup = |name: &str| cond_prop(&self.props, &cx.defined, name);
+        let mut all = Some(true);
+        for c in conds {
+            match msbuild_cond::eval(c, &lookup) {
+                Some(false) => return Some(false),
+                Some(true) => {}
+                None => all = None,
+            }
+        }
+        all
+    }
+
+    fn set_builtin(&mut self, name: &str, value: String) {
+        self.props.insert(
+            name.to_string(),
+            Prop {
+                value,
+                file: None,
+                line: 0,
+                unresolved: false,
+                uncertain: false,
+            },
+        );
+    }
+
+    fn prop(&self, name: &str) -> Option<&Prop<'f>> {
+        self.props.get(name).filter(|p| !p.value.trim().is_empty())
+    }
+
+    fn eval_file(&mut self, cx: &NetCx<'f>, path: &str, depth: usize, out: &mut Out<'_>) {
+        let Some((f, doc)) = cx.docs.get(path) else {
+            return;
+        };
+        let f: &'f SourceFile = f;
+        if !self.visited.insert(path.to_string()) {
+            return;
+        }
+        if depth > out.limits.max_indirection {
+            out.warn(
+                f.at(None),
+                DiagCode::DepthCap,
+                format!(
+                    "MSBuild import chain deeper than {}",
+                    out.limits.max_indirection
+                ),
+            );
+            return;
+        }
+        let Some(root) = doc.root() else { return };
+        let saved = self.props.get("msbuildthisfiledirectory").cloned();
+        self.set_builtin("msbuildthisfiledirectory", format!("/{}/", dirname(path)));
+        self.walk(cx, f, doc, root, false, depth, out);
+        match saved {
+            Some(p) => {
+                self.props.insert("msbuildthisfiledirectory".into(), p);
+            }
+            None => {
+                self.props.remove("msbuildthisfiledirectory");
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk<'d>(
+        &mut self,
+        cx: &'d NetCx<'f>,
+        f: &'f SourceFile,
+        doc: &'d xml_lite::Doc,
+        elem: &'d xml_lite::Elem,
+        cond: bool,
+        depth: usize,
+        out: &mut Out<'_>,
+    ) {
+        for child in doc.children(elem) {
+            let c_cond = cond || child.attr("condition").is_some();
+            match child.name.as_str() {
+                "propertygroup" => {
+                    for p in doc.children(child) {
+                        let p_cond = c_cond || p.attr("condition").is_some();
+                        // Properties are evaluated in order, so a property's
+                        // own condition is decided against the table so far.
+                        let decided = if cond {
+                            None
+                        } else {
+                            self.decide(
+                                cx,
+                                child
+                                    .attr("condition")
+                                    .into_iter()
+                                    .chain(p.attr("condition")),
+                            )
+                        };
+                        if p_cond && self.props.contains_key(&p.name) {
+                            // the `default-if-unset` idiom: the value stays
+                            // for substitution, but unless the condition is
+                            // false it may have been replaced.
+                            if decided != Some(false) {
+                                if let Some(old) = self.props.get_mut(&p.name) {
+                                    old.uncertain = true;
+                                }
+                            }
+                            continue;
+                        }
+                        let raw = p.text.trim();
+                        let (value, ok) = interp(raw, &self.props);
+                        self.props.insert(
+                            p.name.clone(),
+                            Prop {
+                                value,
+                                file: Some(f),
+                                line: p.line,
+                                unresolved: !ok,
+                                uncertain: p_cond && decided != Some(true),
+                            },
+                        );
+                    }
+                }
+                "itemgroup" => {
+                    let group_cond = child.attr("condition");
+                    for it in doc.children(child) {
+                        self.item(f, doc, it, group_cond);
+                    }
+                }
+                "import" => {
+                    if child.attr("sdk").is_some() {
+                        continue;
+                    }
+                    let Some(proj) = child.attr("project") else {
+                        continue;
+                    };
+                    match self.resolve_import(cx, &f.path, proj) {
+                        Ok(Some(p)) => self.eval_file(cx, &p, depth + 1, out),
+                        Ok(None) => {}
+                        // A conditional import that cannot be resolved is
+                        // most often guarded by its own (unevaluated)
+                        // condition, e.g. `Condition="$(X) != ''"` or
+                        // `Exists(...)`: a missing file is expected, but a
+                        // path that needs evaluation is reported.
+                        Err(msg) if c_cond => {
+                            if msg.contains("needs evaluation") {
+                                out.info(
+                                    f.at(Some(child.line)),
+                                    DiagCode::UnevaluatedExpression,
+                                    format!("conditional {msg}; not imported"),
+                                );
+                            }
+                        }
+                        Err(msg) => {
+                            out.info(f.at(Some(child.line)), DiagCode::UnevaluatedExpression, msg)
+                        }
+                    }
+                }
+                "choose" | "when" | "otherwise" => {
+                    self.walk(cx, f, doc, child, true, depth, out);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// `Ok(None)`: nothing to import (e.g. no file above). `Err`: the path
+    /// needs evaluation or names a file that was not read.
+    fn resolve_import(
+        &self,
+        cx: &NetCx<'f>,
+        this: &str,
+        raw: &str,
+    ) -> Result<Option<String>, String> {
+        if let Some(i) = raw.to_ascii_lowercase().find("getpathoffileabove(") {
+            let args = &raw[i + "getpathoffileabove(".len()..];
+            let fname = args
+                .split([',', ')'])
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches(['\'', '"'])
+                .trim();
+            if fname.is_empty() || fname.contains("$(") {
+                return Err(format!("import {raw:?} needs evaluation"));
+            }
+            let this_dir = dirname(this);
+            if this_dir.is_empty() {
+                return Ok(None);
+            }
+            return Ok(cx.find_up(dirname(this_dir), fname));
+        }
+        let (v, ok) = interp(raw, &self.props);
+        if !ok {
+            return Err(format!("import {raw:?} needs evaluation"));
+        }
+        let Some(p) = join_norm(dirname(this), &v) else {
+            return Err(format!("import {raw:?} points outside the repository"));
+        };
+        match cx.lookup(&p) {
+            Some(p) => Ok(Some(p.to_string())),
+            None => Err(format!("imported file {p:?} was not read")),
+        }
+    }
+
+    fn item(
+        &mut self,
+        f: &'f SourceFile,
+        doc: &xml_lite::Doc,
+        it: &xml_lite::Elem,
+        group_cond: Option<&str>,
+    ) {
+        let kind = it.name.as_str();
+        if kind == "prunepackagereference" {
+            match it.attr("include").map(|s| interp(s, &self.props)) {
+                Some((v, true)) if !v.contains("%(") && !v.contains("@(") => self
+                    .prune_items
+                    .extend(v.split(';').map(|x| x.trim().to_ascii_lowercase())),
+                _ => self.prune_items.push("*".into()),
+            }
+            return;
+        }
+        if !matches!(
+            kind,
+            "packagereference" | "projectreference" | "packageversion" | "globalpackagereference"
+        ) {
+            return;
+        }
+        let ip = |s: &str| interp(s, &self.props).0;
+        let version = item_meta(doc, it, "version").map(ip);
+        let version_override = item_meta(doc, it, "versionoverride").map(ip);
+        let private_all = item_meta(doc, it, "privateassets")
+            .is_some_and(|v| v.split(';').any(|x| x.trim().eq_ignore_ascii_case("all")));
+        let assets = crate::nuget_published::AssetMeta {
+            include: item_meta(doc, it, "includeassets").map(ip),
+            exclude: item_meta(doc, it, "excludeassets").map(ip),
+            private: item_meta(doc, it, "privateassets").map(ip),
+        };
+        let analyzer = item_meta(doc, it, "outputitemtype")
+            .is_some_and(|v| v.eq_ignore_ascii_case("analyzer"))
+            || item_meta(doc, it, "referenceoutputassembly")
+                .is_some_and(|v| v.eq_ignore_ascii_case("false"));
+        let ids = |s: &str| -> Vec<String> {
+            s.split(';')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect()
+        };
+        if let Some(rm) = it.attr("remove") {
+            for id in ids(&ip(rm)) {
+                let list = match kind {
+                    "projectreference" => &mut self.project_refs,
+                    _ => &mut self.package_refs,
+                };
+                list.retain(|x| !x.include.eq_ignore_ascii_case(&id));
+            }
+            return;
+        }
+        if let Some(up) = it.attr("update") {
+            for id in ids(&ip(up)) {
+                let targets: Vec<&mut Item<'f>> = match kind {
+                    "packageversion" => self
+                        .package_versions
+                        .get_mut(&id.to_ascii_lowercase())
+                        .into_iter()
+                        .collect(),
+                    "projectreference" => Vec::new(),
+                    _ => self
+                        .package_refs
+                        .iter_mut()
+                        .filter(|x| x.include.eq_ignore_ascii_case(&id))
+                        .collect(),
+                };
+                let conditional = group_cond.is_some() || it.attr("condition").is_some();
+                for t in targets {
+                    match &version {
+                        Some(v) if conditional && kind == "packageversion" => {
+                            if t.version.as_ref() != Some(v) && !t.alts.contains(v) {
+                                t.alts.push(v.clone());
+                            }
+                        }
+                        Some(_) => t.version = version.clone(),
+                        None => {}
+                    }
+                    if version_override.is_some() {
+                        t.version_override = version_override.clone();
+                    }
+                    t.private_all |= private_all;
+                    for (have, new) in [
+                        (&mut t.assets.include, &assets.include),
+                        (&mut t.assets.exclude, &assets.exclude),
+                        (&mut t.assets.private, &assets.private),
+                    ] {
+                        if new.is_some() {
+                            have.clone_from(new);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        let Some(inc) = it.attr("include") else {
+            return;
+        };
+        for id in ids(&ip(inc)) {
+            let item = Item {
+                include: id,
+                version: version.clone(),
+                version_override: version_override.clone(),
+                private_all,
+                analyzer,
+                assets: assets.clone(),
+                file: f,
+                // The `Include="..."` line, which names the reference.
+                line: it.attr_line("include").unwrap_or(it.line),
+                conds: group_cond
+                    .into_iter()
+                    .chain(it.attr("condition"))
+                    .map(str::to_string)
+                    .collect(),
+                alts: Vec::new(),
+            };
+            match kind {
+                "packagereference" => self.package_refs.push(item),
+                "projectreference" => self.project_refs.push(item),
+                "globalpackagereference" => self.global_refs.push(item),
+                _ => {
+                    let key = item.include.to_ascii_lowercase();
+                    match self.package_versions.get_mut(&key) {
+                        // A conditional second `PackageVersion` for the same
+                        // id: another possible version, not a replacement.
+                        Some(have) if !item.conds.is_empty() => {
+                            if let Some(v) = item.version
+                                && have.version.as_ref() != Some(&v)
+                                && !have.alts.contains(&v)
+                            {
+                                have.alts.push(v);
+                            }
+                        }
+                        _ => {
+                            self.package_versions.insert(key, item);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ProjDraft<'f> {
+    file: &'f SourceFile,
+    eval: Eval<'f>,
+    id: String,
+    id_prov: Provenance,
+    confidence: Confidence,
+    version: Option<String>,
+    packable: bool,
+    scope: Scope,
+    /// A literal `PackageId` written in the project file itself.
+    own_id: bool,
+    /// `PackageId` set anywhere (own file or imported).
+    explicit_id: bool,
+    /// NuGet package metadata (`Authors`, `PackageLicense*`, ...) in the
+    /// project file itself / anywhere.
+    own_meta: bool,
+    meta: bool,
+    /// An explicit packing opt-in (`IsPackable`, `GeneratePackageOnBuild`
+    /// or `PackAsTool` true).
+    opt_in: bool,
+    /// Literal packing properties (agent-tools §5.2).
+    pack: crate::nuget_published::ProjectPack,
+    /// The project's own `DevelopmentDependency`.
+    dev: Option<bool>,
+}
+
+/// Properties that only matter when a project is packed.
+const PACKAGE_META: &[&str] = &[
+    "authors",
+    "packagelicenseexpression",
+    "packagelicensefile",
+    "packageprojecturl",
+    "repositoryurl",
+    "packagetags",
+    "packagedescription",
+    "packagereadmefile",
+    "packageicon",
+];
+
+fn stem_of(path: &str) -> &str {
+    let b = basename(path);
+    b.rsplit_once('.').map_or(b, |(s, _)| s)
+}
+
+fn is_test_stem(stem: &str) -> bool {
+    let s = stem.to_ascii_lowercase();
+    [
+        "tests",
+        ".test",
+        "specs",
+        ".testing",
+        "testapp",
+        ".fuzz",
+        "fuzztests",
+    ]
+    .iter()
+    .any(|sfx| s.ends_with(sfx))
+}
+
+fn is_bench_stem(stem: &str) -> bool {
+    let s = stem.to_ascii_lowercase();
+    s.ends_with("benchmarks") || s.ends_with("benchmark") || s.ends_with(".perf")
+}
+
+fn eval_project<'f>(cx: &NetCx<'f>, f: &'f SourceFile, out: &mut Out<'_>) -> ProjDraft<'f> {
+    let dir = dirname(&f.path);
+    let stem = stem_of(&f.path);
+    let mut ev = Eval::default();
+    ev.set_builtin("msbuildprojectname", stem.to_string());
+    ev.set_builtin("msbuildprojectdirectory", format!("/{dir}/"));
+    ev.set_builtin("msbuildprojectfile", basename(&f.path).to_string());
+    // The SDK's documented order: `Microsoft.Common.props` names and finds
+    // `Directory.Build.props` (`_DirectoryBuildPropsFile`,
+    // `_DirectoryBuildPropsBasePath`, `DirectoryBuildPropsPath`) and imports
+    // it before the project body; `Microsoft.Common.targets` does the same
+    // for `Directory.Build.targets` after it. Nested files chain to their
+    // parent through these names (`Path.Combine('..',
+    // '$(_DirectoryBuildPropsFile)')`), so they must be set.
+    let props_path = cx.find_up(dir, "Directory.Build.props");
+    ev.set_builtin("_directorybuildpropsfile", "Directory.Build.props".into());
+    if let Some(p) = &props_path {
+        ev.set_builtin("_directorybuildpropsbasepath", format!("/{}", dirname(p)));
+        ev.set_builtin("directorybuildpropspath", format!("/{p}"));
+        ev.eval_file(cx, p, 1, out);
+    }
+    // `ImportDirectoryPackagesProps` / `ImportDirectoryBuildTargets` set to
+    // `false` before the SDK reaches the import switch it off.
+    let off = |ev: &Eval<'_>, name: &str| {
+        ev.prop(name)
+            .is_some_and(|p| p.value.trim().eq_ignore_ascii_case("false"))
+    };
+    if !off(&ev, "importdirectorypackagesprops") {
+        if let Some(p) = cx.find_up(dir, "Directory.Packages.props") {
+            ev.eval_file(cx, &p, 1, out);
+        }
+    }
+    ev.eval_file(cx, &f.path, 0, out);
+    if !ev.props.contains_key("_directorybuildtargetsfile") {
+        ev.set_builtin(
+            "_directorybuildtargetsfile",
+            "Directory.Build.targets".into(),
+        );
+    }
+    let import_targets = !off(&ev, "importdirectorybuildtargets");
+    let targets_name = ev.props["_directorybuildtargetsfile"].value.clone();
+    let targets_path = (import_targets && !targets_name.contains("$("))
+        .then(|| cx.find_up(dir, &targets_name))
+        .flatten();
+    if let Some(p) = &targets_path {
+        ev.set_builtin("_directorybuildtargetsbasepath", format!("/{}", dirname(p)));
+        ev.set_builtin("directorybuildtargetspath", format!("/{p}"));
+        ev.eval_file(cx, p, 1, out);
+    }
+    ev.drop_false_items(cx);
+
+    let file_prov = f.at(None);
+    let at = |p: &Prop<'f>| {
+        p.file
+            .map_or_else(|| file_prov.clone(), |pf| pf.at(Some(p.line)))
+    };
+    let (id, id_prov, confidence, explicit_id) = match ev.prop("packageid") {
+        Some(p) if !p.unresolved => {
+            let literal = p.file.is_some_and(|_| !p.value.is_empty());
+            let raw_literal = literal && !raw_has_expr(cx, p);
+            let conf = if raw_literal {
+                Confidence::Exact
+            } else {
+                Confidence::Inferred
+            };
+            (p.value.trim().to_string(), at(p), conf, true)
+        }
+        _ => match ev.prop("assemblyname").filter(|p| !p.unresolved) {
+            Some(p) => (
+                p.value.trim().to_string(),
+                at(p),
+                Confidence::Inferred,
+                false,
+            ),
+            None => (
+                stem.to_string(),
+                file_prov.clone(),
+                Confidence::Inferred,
+                false,
+            ),
+        },
+    };
+    let version = match ev.prop("version") {
+        Some(p) => Some(p.value.trim().to_string()),
+        None => ev.prop("versionprefix").map(|p| {
+            let mut v = p.value.trim().to_string();
+            if let Some(sfx) = ev.prop("versionsuffix") {
+                v.push('-');
+                v.push_str(sfx.value.trim());
+            }
+            v
+        }),
+    };
+    if let Some(v) = &version {
+        if v.contains("$(") {
+            out.info(
+                f.at(None),
+                DiagCode::UnevaluatedExpression,
+                format!("package version {v:?} needs evaluation"),
+            );
+        }
+    }
+    let flag = |n: &str| ev.prop(n).map(|p| p.value.trim().to_ascii_lowercase());
+    let is_test = flag("istestproject").as_deref() == Some("true") || is_test_stem(stem);
+    let not_packable = flag("ispackable").as_deref() == Some("false");
+    // An application is not a library package unless it is a dotnet tool.
+    let app = matches!(flag("outputtype").as_deref(), Some("exe" | "winexe"))
+        && flag("packastool").as_deref() != Some("true")
+        && flag("ispackable").as_deref() != Some("true");
+    let packable = !not_packable
+        && !app
+        && flag("istestproject").as_deref() != Some("true")
+        && !((is_test_stem(stem) || is_bench_stem(stem)) && !explicit_id);
+    let scope = if is_test {
+        Scope::Test
+    } else if is_bench_stem(stem) {
+        Scope::Dev
+    } else {
+        Scope::Compile
+    };
+    let own = |p: &Prop<'_>| p.file.is_some_and(|pf| pf.path == f.path);
+    let own_id =
+        explicit_id && confidence == Confidence::Exact && ev.prop("packageid").is_some_and(own);
+    let meta_props = || PACKAGE_META.iter().filter_map(|n| ev.prop(n));
+    let own_meta = meta_props().any(own);
+    let meta = meta_props().next().is_some();
+    let opt_in = ["ispackable", "generatepackageonbuild", "packastool"]
+        .iter()
+        .any(|n| flag(n).as_deref() == Some("true"));
+    // Published form (agent-tools §5.2): literal properties only; every
+    // file read is in this snapshot.
+    use crate::nuget_published::{Lit, ProjectPack, pruning_may_apply};
+    let lit = |n: &str| match ev.prop(n) {
+        None => Lit::Absent,
+        Some(p) if p.unresolved || p.uncertain || p.value.contains("$(") => Lit::Computed,
+        Some(p) => Lit::Value(p.value.trim().to_ascii_lowercase()),
+    };
+    let tfms: Option<Vec<String>> = match (lit("targetframeworks"), lit("targetframework")) {
+        (Lit::Value(v), _) | (Lit::Absent, Lit::Value(v)) => Some(
+            v.split(';')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect(),
+        ),
+        _ => None,
+    };
+    let item_defs = ev.visited.iter().any(|path| {
+        cx.docs.get(path).is_some_and(|(_, doc)| {
+            doc.elems.iter().any(|e| {
+                e.name == "itemdefinitiongroup"
+                    && doc
+                        .children(e)
+                        .any(|c| matches!(c.name.as_str(), "packagereference" | "projectreference"))
+            })
+        })
+    });
+    let pack = ProjectPack {
+        is_packable: lit("ispackable"),
+        suppress: lit("suppressdependencieswhenpacking"),
+        pruning: pruning_may_apply(tfms.as_deref(), &lit("restoreenablepackagepruning")),
+        prune_items: ev.prune_items.clone(),
+        item_defs,
+        nuspec: lit("nuspecfile"),
+    };
+    // A package packed from a .nuspec takes `developmentDependency` from
+    // it, which is not read: unknown, never "not a development dependency".
+    let dev = if pack.nuspec == Lit::Absent {
+        lit("developmentdependency").flag(false)
+    } else {
+        None
+    };
+    ProjDraft {
+        file: f,
+        eval: ev,
+        id,
+        id_prov,
+        confidence,
+        version,
+        packable,
+        scope,
+        own_id,
+        explicit_id,
+        own_meta,
+        meta,
+        opt_in,
+        pack,
+        dev,
+    }
+}
+
+/// Whether the property's declaring element text had a `$(` (inferred id).
+fn raw_has_expr(cx: &NetCx<'_>, p: &Prop<'_>) -> bool {
+    let Some(f) = p.file else { return true };
+    let Some((_, doc)) = cx.docs.get(&f.path) else {
+        return true;
+    };
+    doc.elems
+        .iter()
+        .any(|e| e.line == p.line && e.name == "packageid" && e.text.contains("$("))
+}
+
+fn run_dotnet(files: &[&SourceFile], out: &mut Out<'_>) {
+    let mut cx = NetCx {
+        docs: HashMap::new(),
+        lower: HashMap::new(),
+        defined: HashSet::new(),
+    };
+    let mut configs = Vec::new();
+    let mut locks = Vec::new();
+    for f in files {
+        match basename(&f.path) {
+            "packages.lock.json" => {
+                locks.push(*f);
+                continue;
+            }
+            "packages.config" => configs.push(*f),
+            _ => {}
+        }
+        let Some(text) = text_of(f, out) else {
+            continue;
+        };
+        match xml_lite::parse(
+            text,
+            out.limits.max_nesting,
+            out.limits.max_facts_per_file.saturating_mul(4),
+        ) {
+            Ok(doc) => {
+                for g in doc.elems.iter().filter(|e| e.name == "propertygroup") {
+                    cx.defined.extend(doc.children(g).map(|p| p.name.clone()));
+                }
+                cx.lower.insert(f.path.to_ascii_lowercase(), f.path.clone());
+                cx.docs.insert(f.path.clone(), (*f, doc));
+            }
+            Err(e) => {
+                let code = match e.kind {
+                    xml_lite::ErrKind::Depth => DiagCode::DepthCap,
+                    xml_lite::ErrKind::Syntax => DiagCode::ParseError,
+                };
+                out.warn(f.at(Some(e.line)), code, format!("XML: {}", e.msg));
+            }
+        }
+    }
+
+    // Phase 1: evaluate projects, create modules and publications.
+    let mut drafts = Vec::new();
+    for f in files.iter().filter(|f| is_msbuild_project(&f.path)) {
+        if cx.docs.contains_key(&f.path) {
+            drafts.push(eval_project(&cx, f, out));
+        }
+    }
+    // A repo that names its packages explicitly (a literal `PackageId` with
+    // package metadata in the project file) does not ship the projects that
+    // have neither: those are applications and internal libraries, not
+    // packages under their file stem.
+    let id_convention = drafts.iter().any(|d| {
+        d.packable && d.own_id && d.own_meta && classify_role(&d.file.path) == ModuleRole::Primary
+    });
+    let mut proj_modules: HashMap<String, (ModuleIdx, String)> = HashMap::new();
+    let mut dir_project: HashMap<String, (ModuleIdx, Scope)> = HashMap::new();
+    let mut idxs = Vec::new();
+    let mut publishes = Vec::new();
+    for d in &drafts {
+        let role = classify_role(&d.file.path);
+        let idx = out.module(Module {
+            ecosystem: Ecosystem::Nuget,
+            build_system: BuildSystem::Msbuild,
+            path: dirname(&d.file.path).to_string(),
+            manifest_path: d.file.path.clone(),
+            name: Some(d.id.clone()),
+            role,
+            parent: None,
+            // The PackageId / AssemblyName line, when the project file
+            // itself sets it; an id that is the file stem has no line.
+            provenance: if d.id_prov.path == d.file.path {
+                d.id_prov.clone()
+            } else {
+                d.file.at(None)
+            },
+        });
+        let unnamed = id_convention && !d.explicit_id && !d.meta && !d.opt_in;
+        if role == ModuleRole::Primary && d.packable && unnamed {
+            out.info(
+                d.file.at(None),
+                DiagCode::UnevaluatedExpression,
+                format!(
+                    "{} has no PackageId or package metadata, unlike this repo's packages; no publication",
+                    d.id
+                ),
+            );
+        } else if role == ModuleRole::Primary && d.packable && !d.id.is_empty() {
+            out.publish(Publication {
+                module: idx,
+                coordinate: Coordinate::new(Ecosystem::Nuget, &d.id),
+                version: d.version.clone(),
+                confidence: d.confidence,
+                provenance: d.id_prov.clone(),
+            });
+        }
+        proj_modules.insert(d.file.path.to_ascii_lowercase(), (idx, d.id.clone()));
+        dir_project
+            .entry(dirname(&d.file.path).to_string())
+            .or_insert((idx, d.scope));
+        idxs.push(idx);
+        publishes.push(role == ModuleRole::Primary && d.packable && !unnamed && !d.id.is_empty());
+    }
+
+    // Phase 2: references.
+    let dev_of: HashMap<ModuleIdx, Option<bool>> =
+        drafts.iter().zip(&idxs).map(|(d, &i)| (i, d.dev)).collect();
+    for ((d, &idx), &publishes) in drafts.iter().zip(&idxs).zip(&publishes) {
+        out.dev_dependency(idx, d.dev);
+        emit_project_deps(out, d, idx, &proj_modules, &dev_of, publishes);
+    }
+
+    for f in configs {
+        let Some((_, doc)) = cx.docs.get(&f.path) else {
+            continue;
+        };
+        let (idx, scope) = owner_module(out, f, &mut dir_project);
+        let Some(root) = doc.root() else { continue };
+        for p in doc.children(root).filter(|e| e.name == "package") {
+            let Some(id) = p.attr("id") else { continue };
+            let ver = p.attr("version");
+            let dev = p
+                .attr("developmentdependency")
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+            out.dep(Dependency {
+                published: None,
+                module: idx,
+                coordinate: Coordinate::new(Ecosystem::Nuget, id),
+                raw_name: id.to_string(),
+                constraint: ver.map(|v| constraint(v, nuget_range_ok(v))),
+                locked_version: None,
+                scope: if dev { Scope::Dev.max(scope) } else { scope },
+                source: DepSource::Declared,
+                target: Resolution::Pending,
+                provenance: f.at(Some(p.line)),
+            });
+        }
+    }
+
+    for f in locks {
+        let (idx, scope) = owner_module(out, f, &mut dir_project);
+        emit_nuget_lock(out, f, idx, scope);
+    }
+}
+
+/// The project module in the file's directory, or a new module for it.
+fn owner_module(
+    out: &mut Out<'_>,
+    f: &SourceFile,
+    dir_project: &mut HashMap<String, (ModuleIdx, Scope)>,
+) -> (ModuleIdx, Scope) {
+    let dir = dirname(&f.path).to_string();
+    if let Some(m) = dir_project.get(&dir) {
+        return *m;
+    }
+    let idx = out.module(Module {
+        ecosystem: Ecosystem::Nuget,
+        build_system: BuildSystem::Msbuild,
+        path: dir.clone(),
+        manifest_path: f.path.clone(),
+        name: None,
+        role: classify_role(&f.path),
+        parent: None,
+        provenance: f.at(None),
+    });
+    dir_project.insert(dir, (idx, Scope::Compile));
+    (idx, Scope::Compile)
+}
+
+fn emit_project_deps(
+    out: &mut Out<'_>,
+    d: &ProjDraft<'_>,
+    idx: ModuleIdx,
+    proj_modules: &HashMap<String, (ModuleIdx, String)>,
+    dev_of: &HashMap<ModuleIdx, Option<bool>>,
+    publishes: bool,
+) {
+    let ev = &d.eval;
+    // A project the graph gives no publication (an application, test or
+    // sample, by heuristics) keeps only literal outcomes; the rest have no
+    // rule (`not_computed`), never `confirmed` for an artifact that may not
+    // exist.
+    let gate = |v: crate::model::Published| -> crate::model::Published {
+        use crate::model::{PublishedForm, published_why as why};
+        let literal = v.why.as_deref() == Some(why::NOT_PUBLISHED)
+            || (v.form == PublishedForm::Differs
+                && v.how == Some(crate::model::PublishedHow::Dropped));
+        if publishes || literal {
+            v
+        } else {
+            crate::model::Published::unchecked(why::NOT_COMPUTED, Vec::new())
+        }
+    };
+    for r in &ev.package_refs {
+        if r.include.contains("$(") {
+            out.info(
+                r.prov(),
+                DiagCode::UnevaluatedExpression,
+                format!("package id {:?} needs evaluation", r.include),
+            );
+            continue;
+        }
+        let explicit = r.version_override.as_ref().or(r.version.as_ref());
+        let (c, source) = match explicit {
+            Some(v) => (Some(v.clone()), DepSource::Declared),
+            None => match ev.package_versions.get(&r.include.to_ascii_lowercase()) {
+                Some(pv) if pv.alts.is_empty() => (pv.version.clone(), DepSource::CentralPackage),
+                Some(pv) => {
+                    let mut all: Vec<String> = pv.version.iter().cloned().collect();
+                    for a in &pv.alts {
+                        if !all.contains(a) {
+                            all.push(a.clone());
+                        }
+                    }
+                    (Some(all.join(" || ")), DepSource::CentralPackage)
+                }
+                None => {
+                    out.info(
+                        r.prov(),
+                        DiagCode::UnevaluatedExpression,
+                        format!(
+                            "PackageReference {} has no version and no central PackageVersion",
+                            r.include
+                        ),
+                    );
+                    (None, DepSource::Declared)
+                }
+            },
+        };
+        let c = c.map(|v| {
+            let ok = !v.contains("$(") && nuget_range_ok(&v);
+            if v.contains("$(") {
+                out.info(
+                    r.prov(),
+                    DiagCode::UnevaluatedExpression,
+                    format!("version {v:?} of {} needs evaluation", r.include),
+                );
+            }
+            constraint(&v, ok)
+        });
+        let scope = if r.private_all {
+            Scope::Build.max(d.scope)
+        } else {
+            d.scope
+        };
+        out.dep(Dependency {
+            published: Some(gate(crate::nuget_published::package_verdict(
+                &d.pack,
+                &r.assets,
+                &r.include,
+                !r.conds.is_empty(),
+            ))),
+            module: idx,
+            coordinate: Coordinate::new(Ecosystem::Nuget, &r.include),
+            raw_name: r.include.clone(),
+            constraint: c,
+            locked_version: None,
+            scope,
+            source,
+            target: Resolution::Pending,
+            provenance: r.prov(),
+        });
+    }
+    for r in &ev.global_refs {
+        out.dep(Dependency {
+            published: None,
+            module: idx,
+            coordinate: Coordinate::new(Ecosystem::Nuget, &r.include),
+            raw_name: r.include.clone(),
+            constraint: r
+                .version
+                .as_deref()
+                .map(|v| constraint(v, nuget_range_ok(v))),
+            locked_version: None,
+            scope: Scope::Build,
+            source: DepSource::CentralPackage,
+            target: Resolution::Pending,
+            provenance: r.prov(),
+        });
+    }
+    let proj_dir = dirname(&d.file.path);
+    for r in &ev.project_refs {
+        let prov = r.prov();
+        let scope = if r.analyzer {
+            Scope::Build.max(d.scope)
+        } else {
+            d.scope
+        };
+        let target_path = if r.include.contains("$(") {
+            None
+        } else {
+            join_norm(proj_dir, &r.include)
+        };
+        let resolved = target_path
+            .as_deref()
+            .and_then(|p| proj_modules.get(&p.to_ascii_lowercase()));
+        if resolved.is_some_and(|(m, _)| *m == idx) {
+            // A shared `Directory.Build.*` reference reaching the project it
+            // names, normally excluded by an item `Condition` that is not
+            // evaluated. MSBuild does not build a project against itself.
+            out.info(
+                prov,
+                DiagCode::UnevaluatedExpression,
+                format!(
+                    "ProjectReference {:?} names the project itself; skipped",
+                    r.include
+                ),
+            );
+            continue;
+        }
+        let (coord, target) = match resolved {
+            Some((m, id)) => (
+                Coordinate::new(Ecosystem::Nuget, id),
+                Resolution::InternalResolved { module: *m },
+            ),
+            None => {
+                out.info(
+                    prov.clone(),
+                    DiagCode::UnevaluatedExpression,
+                    format!(
+                        "ProjectReference {:?} is not a project of this snapshot",
+                        r.include
+                    ),
+                );
+                let stem = stem_of(&r.include.replace('\\', "/")).to_string();
+                (
+                    Coordinate::new(Ecosystem::Nuget, &stem),
+                    Resolution::Unresolved {
+                        reason: "project reference outside the snapshot or computed".into(),
+                    },
+                )
+            }
+        };
+        if coord.name.is_empty() {
+            continue;
+        }
+        let target_dev = match &target {
+            Resolution::InternalResolved { module } => dev_of.get(module).copied().flatten(),
+            _ => None,
+        };
+        out.dep(Dependency {
+            published: Some(gate(crate::nuget_published::project_verdict(
+                &d.pack,
+                &r.assets,
+                target_dev,
+                !r.conds.is_empty(),
+            ))),
+            module: idx,
+            coordinate: coord,
+            raw_name: r.include.clone(),
+            constraint: None,
+            locked_version: None,
+            scope,
+            source: DepSource::Declared,
+            target,
+            provenance: prov,
+        });
+    }
+}
+
+/// `packages.lock.json`: `{"dependencies": {"<tfm>": {"Id": {"type",
+/// "resolved", ...}}}}`; `Project` entries are skipped.
+fn emit_nuget_lock(out: &mut Out<'_>, f: &SourceFile, idx: ModuleIdx, scope: Scope) {
+    let bytes = f.bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&f.bytes);
+    let v: serde_json::Value = match serde_json::from_slice(bytes) {
+        Ok(v) => v,
+        Err(e) => {
+            out.warn(
+                f.at(Some(u32::try_from(e.line()).unwrap_or(0))),
+                DiagCode::ParseError,
+                format!("JSON: {e}"),
+            );
+            return;
+        }
+    };
+    let Some(tfms) = v.get("dependencies").and_then(|d| d.as_object()) else {
+        return;
+    };
+    // serde_json keeps no positions: the line of each `"<Id>": {` key under
+    // `dependencies.<tfm>` comes from a string-aware scan of the text.
+    let mut lines: HashMap<(String, String), u32> = HashMap::new();
+    let text = String::from_utf8_lossy(bytes);
+    crate::js::json_lines::walk(&text, |path, line| {
+        if let [top, tfm, id] = path {
+            if top == "dependencies" {
+                lines.entry((tfm.clone(), id.clone())).or_insert(line);
+            }
+        }
+    });
+    // One row per (id, resolved version), citing its entry under the first
+    // framework in key order: the same pin under several frameworks is one
+    // fact (as it was when every row was file-only and so merged).
+    let mut seen: HashSet<(String, Option<String>)> = HashSet::new();
+    for (tfm, deps) in tfms {
+        let Some(deps) = deps.as_object() else {
+            continue;
+        };
+        for (id, d) in deps {
+            if d.get("type").and_then(|t| t.as_str()) == Some("Project") {
+                continue;
+            }
+            let resolved = d
+                .get("resolved")
+                .and_then(|r| r.as_str())
+                .map(str::to_string);
+            if !seen.insert((id.clone(), resolved)) {
+                continue;
+            }
+            out.dep(Dependency {
+                published: None,
+                module: idx,
+                coordinate: Coordinate::new(Ecosystem::Nuget, id),
+                raw_name: id.clone(),
+                constraint: None,
+                locked_version: d
+                    .get("resolved")
+                    .and_then(|r| r.as_str())
+                    .map(str::to_string),
+                scope,
+                source: DepSource::Locked,
+                target: Resolution::Pending,
+                provenance: f.at(lines.get(&(tfm.clone(), id.clone())).copied()),
+            });
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A bounded TOML subset.
+// ---------------------------------------------------------------------------
+
+/// A static subset of MSBuild conditions, three-valued: `Some(b)` only
+/// when every part is decided. Quoted or bare operands with `$(Name)`
+/// substitution, `==` / `!=` (case-insensitive, numeric when both sides are
+/// numbers), `and`, `or`, `!` and parentheses. Anything else (functions such
+/// as `Exists(...)`, property functions, item or metadata references, `<`)
+/// is undecided, and so is a property the caller cannot value.
+mod msbuild_cond {
+    #[derive(Debug, Clone, PartialEq)]
+    enum Tok {
+        /// An operand: its value, `None` when undecided.
+        Val(Option<String>),
+        Eq,
+        Ne,
+        Not,
+        And,
+        Or,
+        Open,
+        Close,
+        /// Something outside the subset.
+        Other,
+    }
+
+    /// Bound on tokens, so a hostile condition costs little.
+    const MAX_TOKENS: usize = 256;
+
+    pub fn eval(cond: &str, prop: &dyn Fn(&str) -> Option<String>) -> Option<bool> {
+        let toks = lex(cond, prop)?;
+        let mut p = Parser { toks: &toks, i: 0 };
+        let v = p.or()?;
+        (p.i == toks.len()).then_some(v)?
+    }
+
+    /// Substitute `$(Name)` in `s`; `None` if anything is not a plain
+    /// property or the property is undecided.
+    fn subst(s: &str, prop: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+        if s.contains("@(") || s.contains("%(") {
+            return None;
+        }
+        let mut out = String::new();
+        let mut rest = s;
+        while let Some(i) = rest.find("$(") {
+            out.push_str(&rest[..i]);
+            let after = &rest[i + 2..];
+            let end = after.find(')')?;
+            let name = after[..end].trim();
+            let plain = name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            if !plain {
+                return None;
+            }
+            out.push_str(&prop(name)?);
+            rest = &after[end + 1..];
+        }
+        out.push_str(rest);
+        Some(out)
+    }
+
+    fn lex(s: &str, prop: &dyn Fn(&str) -> Option<String>) -> Option<Vec<Tok>> {
+        let b = s.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < b.len() {
+            if out.len() > MAX_TOKENS {
+                return None;
+            }
+            let c = b[i];
+            match c {
+                b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+                b'\'' => {
+                    let end = s[i + 1..].find('\'')? + i + 1;
+                    out.push(Tok::Val(subst(&s[i + 1..end], prop)));
+                    i = end + 1;
+                }
+                b'=' if b.get(i + 1) == Some(&b'=') => {
+                    out.push(Tok::Eq);
+                    i += 2;
+                }
+                b'!' if b.get(i + 1) == Some(&b'=') => {
+                    out.push(Tok::Ne);
+                    i += 2;
+                }
+                b'!' => {
+                    out.push(Tok::Not);
+                    i += 1;
+                }
+                b'(' => {
+                    out.push(Tok::Open);
+                    i += 1;
+                }
+                b')' => {
+                    out.push(Tok::Close);
+                    i += 1;
+                }
+                b'$' if b.get(i + 1) == Some(&b'(') => {
+                    let end = s[i..].find(')')? + i;
+                    out.push(Tok::Val(subst(&s[i..=end], prop)));
+                    i = end + 1;
+                }
+                _ if c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c == b'-' => {
+                    let start = i;
+                    while i < b.len()
+                        && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'_' | b'.' | b'-'))
+                    {
+                        i += 1;
+                    }
+                    let w = &s[start..i];
+                    out.push(if w.eq_ignore_ascii_case("and") {
+                        Tok::And
+                    } else if w.eq_ignore_ascii_case("or") {
+                        Tok::Or
+                    } else if b.get(i) == Some(&b'(') {
+                        Tok::Other // a function call such as `Exists(`
+                    } else {
+                        Tok::Val(Some(w.to_string()))
+                    });
+                }
+                _ => {
+                    out.push(Tok::Other);
+                    i += 1;
+                }
+            }
+        }
+        if out.contains(&Tok::Other) {
+            return None;
+        }
+        Some(out)
+    }
+
+    struct Parser<'t> {
+        toks: &'t [Tok],
+        i: usize,
+    }
+
+    /// `Some(v)`: parsed, with value `v` (itself `None` when undecided).
+    /// `None`: not in the subset.
+    type Parsed = Option<Option<bool>>;
+
+    impl Parser<'_> {
+        fn peek(&self) -> Option<&Tok> {
+            self.toks.get(self.i)
+        }
+
+        fn or(&mut self) -> Parsed {
+            let mut v = self.and()?;
+            while self.peek() == Some(&Tok::Or) {
+                self.i += 1;
+                let r = self.and()?;
+                v = match (v, r) {
+                    (Some(true), _) | (_, Some(true)) => Some(true),
+                    (Some(false), Some(false)) => Some(false),
+                    _ => None,
+                };
+            }
+            Some(v)
+        }
+
+        fn and(&mut self) -> Parsed {
+            let mut v = self.not()?;
+            while self.peek() == Some(&Tok::And) {
+                self.i += 1;
+                let r = self.not()?;
+                v = match (v, r) {
+                    (Some(false), _) | (_, Some(false)) => Some(false),
+                    (Some(true), Some(true)) => Some(true),
+                    _ => None,
+                };
+            }
+            Some(v)
+        }
+
+        fn not(&mut self) -> Parsed {
+            if self.peek() == Some(&Tok::Not) {
+                self.i += 1;
+                return Some(self.not()?.map(|b| !b));
+            }
+            self.cmp()
+        }
+
+        fn cmp(&mut self) -> Parsed {
+            match self.peek()?.clone() {
+                Tok::Open => {
+                    self.i += 1;
+                    let v = self.or()?;
+                    (self.peek() == Some(&Tok::Close)).then_some(())?;
+                    self.i += 1;
+                    Some(v)
+                }
+                Tok::Val(l) => {
+                    self.i += 1;
+                    let op = match self.peek() {
+                        Some(Tok::Eq) => true,
+                        Some(Tok::Ne) => false,
+                        // A lone operand is a boolean: `true` / `false`.
+                        _ => {
+                            return Some(l.and_then(|v| {
+                                let v = v.trim();
+                                if v.eq_ignore_ascii_case("true") {
+                                    Some(true)
+                                } else if v.eq_ignore_ascii_case("false") {
+                                    Some(false)
+                                } else {
+                                    None
+                                }
+                            }));
+                        }
+                    };
+                    self.i += 1;
+                    let Some(Tok::Val(r)) = self.peek().cloned() else {
+                        return None;
+                    };
+                    self.i += 1;
+                    Some(match (l, r) {
+                        (Some(l), Some(r)) => Some(same(&l, &r) == op),
+                        _ => None,
+                    })
+                }
+                _ => None,
+            }
+        }
+    }
+
+    fn same(l: &str, r: &str) -> bool {
+        let (l, r) = (l.trim(), r.trim());
+        match (l.parse::<f64>(), r.parse::<f64>()) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => l.eq_ignore_ascii_case(r),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::eval;
+
+        fn props(name: &str) -> Option<String> {
+            match name.to_ascii_lowercase().as_str() {
+                "on" => Some("True".into()),
+                "off" => Some(String::new()),
+                "ver" => Some("1.0".into()),
+                _ => None,
+            }
+        }
+
+        #[test]
+        fn decides_the_subset_and_nothing_else() {
+            let e = |c: &str| eval(c, &props);
+            assert_eq!(e("'$(On)' == 'true'"), Some(true));
+            assert_eq!(e(" '$(Off)' == 'true' "), Some(false));
+            assert_eq!(e("'$(Off)' != ''"), Some(false));
+            assert_eq!(e("'$(On)' == 'true' and '$(Off)' == 'true'"), Some(false));
+            assert_eq!(
+                e("'$(On)' == 'true' AND ('$(Off)' == '' or '$(X)' == 'y')"),
+                Some(true)
+            );
+            assert_eq!(e("!('$(Off)' == 'true')"), Some(true));
+            assert_eq!(e("$(On)"), Some(true));
+            assert_eq!(e("'$(Ver)' == '1'"), Some(true));
+            // Undecided: an unknown property, unless the rest decides.
+            assert_eq!(e("'$(X)' == 'true'"), None);
+            assert_eq!(e("'$(X)' == 'true' and '$(Off)' == 'true'"), Some(false));
+            assert_eq!(e("'$(X)' == 'true' or '$(On)' == 'true'"), Some(true));
+            // Outside the subset: never decided.
+            for c in [
+                "Exists('$(Off)')",
+                "'$(Off)' == 'true' and Exists('a')",
+                "'$([System.IO.Path]::Combine($(Off)))' == ''",
+                "'@(Compile)' == ''",
+                "'%(Identity)' == ''",
+                "'$(Ver)' < '2'",
+                "'$(Off)' ==",
+                "('$(Off)' == ''",
+                "'unterminated",
+                "$(Off.Length) == 0",
+            ] {
+                assert_eq!(e(c), None, "{c}");
+            }
+        }
+    }
+}
+
+mod toml_lite {
+    /// A TOML value. Strings, arrays and tables are structured; numbers,
+    /// booleans and dates are kept as raw text in `Other`. Each carries the
+    /// 1-based line it starts on.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum Value {
+        Str(String, u32),
+        Arr(Vec<Value>, u32),
+        Table(Vec<(String, Value)>, u32),
+        Other(String, u32),
+    }
+
+    impl Value {
+        pub fn line(&self) -> u32 {
+            match self {
+                Value::Str(_, l) | Value::Arr(_, l) | Value::Table(_, l) | Value::Other(_, l) => *l,
+            }
+        }
+
+        pub fn as_str(&self) -> Option<&str> {
+            match self {
+                Value::Str(s, _) => Some(s),
+                _ => None,
+            }
+        }
+
+        pub fn as_arr(&self) -> Option<&[Value]> {
+            match self {
+                Value::Arr(v, _) => Some(v),
+                _ => None,
+            }
+        }
+
+        pub fn as_table(&self) -> Option<&[(String, Value)]> {
+            match self {
+                Value::Table(t, _) => Some(t),
+                _ => None,
+            }
+        }
+
+        pub fn get(&self, key: &str) -> Option<&Value> {
+            self.as_table()?
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v)
+        }
+
+        pub fn path(&self, keys: &[&str]) -> Option<&Value> {
+            keys.iter().try_fold(self, |v, k| v.get(k))
+        }
+
+        pub fn is_true(&self) -> bool {
+            matches!(self, Value::Other(s, _) if s == "true")
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ErrKind {
+        Syntax,
+        Depth,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Error {
+        pub line: u32,
+        pub kind: ErrKind,
+        pub msg: String,
+    }
+
+    const MAX_ERRORS: usize = 20;
+
+    struct P<'a> {
+        b: &'a [u8],
+        s: &'a str,
+        pos: usize,
+        line: u32,
+        max_depth: usize,
+    }
+
+    type Entries = Vec<(String, Value)>;
+
+    /// Parse `src`. Errors are collected and the parser resynchronizes at the
+    /// next table header; whatever parsed is returned.
+    pub fn parse(src: &str, max_depth: usize) -> (Value, Vec<Error>) {
+        let mut p = P {
+            b: src.as_bytes(),
+            s: src,
+            pos: 0,
+            line: 1,
+            max_depth,
+        };
+        let mut root: Entries = Vec::new();
+        let mut current: Vec<String> = Vec::new();
+        let mut errors = Vec::new();
+        loop {
+            p.skip_ws_nl_comments();
+            let Some(c) = p.peek() else { break };
+            let res = if c == b'[' {
+                p.header(&mut root).map(|path| current = path)
+            } else {
+                p.key_value(&mut root, &current)
+            };
+            if let Err(e) = res {
+                errors.push(e);
+                if errors.len() >= MAX_ERRORS {
+                    break;
+                }
+                p.recover();
+            }
+        }
+        (Value::Table(root, 1), errors)
+    }
+
+    fn bare(c: u8) -> bool {
+        c.is_ascii_alphanumeric() || c == b'_' || c == b'-'
+    }
+
+    impl P<'_> {
+        fn err(&self, msg: impl Into<String>) -> Error {
+            Error {
+                line: self.line,
+                kind: ErrKind::Syntax,
+                msg: msg.into(),
+            }
+        }
+
+        fn peek(&self) -> Option<u8> {
+            self.b.get(self.pos).copied()
+        }
+
+        fn peek_at(&self, k: usize) -> Option<u8> {
+            self.b.get(self.pos + k).copied()
+        }
+
+        fn bump(&mut self) -> Option<u8> {
+            let c = self.peek()?;
+            self.pos += 1;
+            if c == b'\n' {
+                self.line += 1;
+            }
+            Some(c)
+        }
+
+        fn skip_ws(&mut self) {
+            while matches!(self.peek(), Some(b' ' | b'\t')) {
+                self.pos += 1;
+            }
+        }
+
+        fn skip_comment(&mut self) {
+            if self.peek() == Some(b'#') {
+                while !matches!(self.peek(), None | Some(b'\n')) {
+                    self.pos += 1;
+                }
+            }
+        }
+
+        fn skip_ws_nl_comments(&mut self) {
+            loop {
+                match self.peek() {
+                    Some(b' ' | b'\t' | b'\r' | b'\n') => {
+                        self.bump();
+                    }
+                    Some(b'#') => self.skip_comment(),
+                    _ => break,
+                }
+            }
+        }
+
+        fn expect_eol(&mut self) -> Result<(), Error> {
+            self.skip_ws();
+            self.skip_comment();
+            match self.peek() {
+                None => Ok(()),
+                Some(b'\n') => {
+                    self.bump();
+                    Ok(())
+                }
+                Some(b'\r') if self.peek_at(1) == Some(b'\n') => {
+                    self.pos += 1;
+                    self.bump();
+                    Ok(())
+                }
+                _ => Err(self.err("expected end of line")),
+            }
+        }
+
+        /// Skip to the next line that starts with `[`.
+        fn recover(&mut self) {
+            loop {
+                while !matches!(self.peek(), None | Some(b'\n')) {
+                    self.pos += 1;
+                }
+                if self.bump().is_none() {
+                    return;
+                }
+                self.skip_ws();
+                if matches!(self.peek(), None | Some(b'[')) {
+                    return;
+                }
+            }
+        }
+
+        fn expect(&mut self, c: u8) -> Result<(), Error> {
+            if self.peek() == Some(c) {
+                self.bump();
+                Ok(())
+            } else {
+                Err(self.err(format!("expected '{}'", c as char)))
+            }
+        }
+
+        fn key(&mut self) -> Result<Vec<String>, Error> {
+            let mut parts = Vec::new();
+            loop {
+                self.skip_ws();
+                let part = match self.peek() {
+                    Some(b'"') => {
+                        self.bump();
+                        self.basic(false)?
+                    }
+                    Some(b'\'') => {
+                        self.bump();
+                        self.literal(false)?
+                    }
+                    Some(c) if bare(c) => {
+                        let start = self.pos;
+                        while self.peek().is_some_and(bare) {
+                            self.pos += 1;
+                        }
+                        self.s.get(start..self.pos).unwrap_or("").to_string()
+                    }
+                    _ => return Err(self.err("expected a key")),
+                };
+                parts.push(part);
+                if parts.len() > self.max_depth {
+                    return Err(Error {
+                        kind: ErrKind::Depth,
+                        ..self.err("dotted key too deep")
+                    });
+                }
+                self.skip_ws();
+                if self.peek() == Some(b'.') {
+                    self.bump();
+                    continue;
+                }
+                return Ok(parts);
+            }
+        }
+
+        fn header(&mut self, root: &mut Entries) -> Result<Vec<String>, Error> {
+            let line = self.line;
+            self.expect(b'[')?;
+            let array = self.peek() == Some(b'[');
+            if array {
+                self.bump();
+            }
+            let keys = self.key()?;
+            self.skip_ws();
+            self.expect(b']')?;
+            if array {
+                self.expect(b']')?;
+            }
+            self.expect_eol()?;
+            if array {
+                let Some((last, parent)) = keys.split_last() else {
+                    return Err(self.err("empty table header"));
+                };
+                let t = navigate(root, parent, line).map_err(|m| self.err(m))?;
+                match t.iter_mut().find(|(k, _)| k == last) {
+                    Some((_, Value::Arr(items, _))) => items.push(Value::Table(Vec::new(), line)),
+                    Some(_) => return Err(self.err(format!("{last} is not an array of tables"))),
+                    None => t.push((
+                        last.clone(),
+                        Value::Arr(vec![Value::Table(Vec::new(), line)], line),
+                    )),
+                }
+            } else {
+                navigate(root, &keys, line).map_err(|m| self.err(m))?;
+            }
+            Ok(keys)
+        }
+
+        fn key_value(&mut self, root: &mut Entries, current: &[String]) -> Result<(), Error> {
+            let line = self.line;
+            let keys = self.key()?;
+            self.skip_ws();
+            self.expect(b'=')?;
+            self.skip_ws();
+            let v = self.value(1)?;
+            self.expect_eol()?;
+            let t = navigate(root, current, line).map_err(|m| self.err(m))?;
+            insert(t, &keys, v, line).map_err(|m| self.err(m))
+        }
+
+        fn value(&mut self, depth: usize) -> Result<Value, Error> {
+            if depth > self.max_depth {
+                return Err(Error {
+                    kind: ErrKind::Depth,
+                    ..self.err(format!("nesting deeper than {}", self.max_depth))
+                });
+            }
+            let line = self.line;
+            match self.peek() {
+                Some(b'"') => {
+                    if self.peek_at(1) == Some(b'"') && self.peek_at(2) == Some(b'"') {
+                        self.pos += 3;
+                        self.trim_leading_newline();
+                        Ok(Value::Str(self.basic(true)?, line))
+                    } else {
+                        self.bump();
+                        Ok(Value::Str(self.basic(false)?, line))
+                    }
+                }
+                Some(b'\'') => {
+                    if self.peek_at(1) == Some(b'\'') && self.peek_at(2) == Some(b'\'') {
+                        self.pos += 3;
+                        self.trim_leading_newline();
+                        Ok(Value::Str(self.literal(true)?, line))
+                    } else {
+                        self.bump();
+                        Ok(Value::Str(self.literal(false)?, line))
+                    }
+                }
+                Some(b'[') => {
+                    self.bump();
+                    let mut items = Vec::new();
+                    loop {
+                        self.skip_ws_nl_comments();
+                        if self.peek() == Some(b']') {
+                            self.bump();
+                            break;
+                        }
+                        items.push(self.value(depth + 1)?);
+                        self.skip_ws_nl_comments();
+                        match self.peek() {
+                            Some(b',') => {
+                                self.bump();
+                            }
+                            Some(b']') => {
+                                self.bump();
+                                break;
+                            }
+                            _ => return Err(self.err("expected ',' or ']' in array")),
+                        }
+                    }
+                    Ok(Value::Arr(items, line))
+                }
+                Some(b'{') => {
+                    self.bump();
+                    let mut entries = Vec::new();
+                    loop {
+                        self.skip_ws_nl_comments();
+                        if self.peek() == Some(b'}') {
+                            self.bump();
+                            break;
+                        }
+                        let kline = self.line;
+                        let keys = self.key()?;
+                        self.skip_ws();
+                        self.expect(b'=')?;
+                        self.skip_ws();
+                        let v = self.value(depth + 1)?;
+                        insert(&mut entries, &keys, v, kline).map_err(|m| self.err(m))?;
+                        self.skip_ws_nl_comments();
+                        match self.peek() {
+                            Some(b',') => {
+                                self.bump();
+                            }
+                            Some(b'}') => {
+                                self.bump();
+                                break;
+                            }
+                            _ => return Err(self.err("expected ',' or '}' in inline table")),
+                        }
+                    }
+                    Ok(Value::Table(entries, line))
+                }
+                None => Err(self.err("expected a value")),
+                Some(_) => {
+                    let start = self.pos;
+                    while let Some(c) = self.peek() {
+                        if matches!(c, b',' | b']' | b'}' | b'#' | b'\n' | b'\r') {
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                    let raw = self.s.get(start..self.pos).unwrap_or("").trim();
+                    if raw.is_empty() {
+                        return Err(self.err("expected a value"));
+                    }
+                    Ok(Value::Other(raw.to_string(), line))
+                }
+            }
+        }
+
+        fn trim_leading_newline(&mut self) {
+            if self.peek() == Some(b'\n') {
+                self.bump();
+            } else if self.peek() == Some(b'\r') && self.peek_at(1) == Some(b'\n') {
+                self.pos += 1;
+                self.bump();
+            }
+        }
+
+        fn hex(&mut self, n: usize) -> Result<char, Error> {
+            let digits = self
+                .s
+                .get(self.pos..self.pos + n)
+                .ok_or_else(|| self.err("short unicode escape"))?;
+            let code =
+                u32::from_str_radix(digits, 16).map_err(|_| self.err("bad unicode escape"))?;
+            self.pos += n;
+            char::from_u32(code).ok_or_else(|| self.err("invalid unicode scalar"))
+        }
+
+        fn basic(&mut self, multi: bool) -> Result<String, Error> {
+            let mut out: Vec<u8> = Vec::new();
+            loop {
+                let c = self.bump().ok_or_else(|| self.err("unterminated string"))?;
+                match c {
+                    b'"' => {
+                        if !multi {
+                            break;
+                        }
+                        if self.peek() == Some(b'"') && self.peek_at(1) == Some(b'"') {
+                            self.pos += 2;
+                            // Up to two quotes may precede the closing delimiter.
+                            let mut extra = 0;
+                            while self.peek() == Some(b'"') && extra < 2 {
+                                out.push(b'"');
+                                self.pos += 1;
+                                extra += 1;
+                            }
+                            break;
+                        }
+                        out.push(b'"');
+                    }
+                    b'\\' => {
+                        let e = self.bump().ok_or_else(|| self.err("unterminated escape"))?;
+                        match e {
+                            b'n' => out.push(b'\n'),
+                            b't' => out.push(b'\t'),
+                            b'r' => out.push(b'\r'),
+                            b'b' => out.push(0x08),
+                            b'f' => out.push(0x0c),
+                            b'e' => out.push(0x1b),
+                            b'"' | b'\\' => out.push(e),
+                            b'u' | b'U' => {
+                                let ch = self.hex(if e == b'u' { 4 } else { 8 })?;
+                                let mut buf = [0u8; 4];
+                                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                            }
+                            b' ' | b'\t' | b'\r' | b'\n' if multi => {
+                                // Line-ending backslash: trim whitespace and newlines.
+                                while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+                                    self.bump();
+                                }
+                            }
+                            _ => return Err(self.err("invalid escape")),
+                        }
+                    }
+                    b'\n' if !multi => return Err(self.err("newline in string")),
+                    _ => out.push(c),
+                }
+            }
+            Ok(String::from_utf8_lossy(&out).into_owned())
+        }
+
+        fn literal(&mut self, multi: bool) -> Result<String, Error> {
+            let mut out: Vec<u8> = Vec::new();
+            loop {
+                let c = self.bump().ok_or_else(|| self.err("unterminated string"))?;
+                match c {
+                    b'\'' => {
+                        if !multi {
+                            break;
+                        }
+                        if self.peek() == Some(b'\'') && self.peek_at(1) == Some(b'\'') {
+                            self.pos += 2;
+                            let mut extra = 0;
+                            while self.peek() == Some(b'\'') && extra < 2 {
+                                out.push(b'\'');
+                                self.pos += 1;
+                                extra += 1;
+                            }
+                            break;
+                        }
+                        out.push(b'\'');
+                    }
+                    b'\n' if !multi => return Err(self.err("newline in string")),
+                    _ => out.push(c),
+                }
+            }
+            Ok(String::from_utf8_lossy(&out).into_owned())
+        }
+    }
+
+    /// The table at `keys` (creating tables; the last element of an array
+    /// of tables stands for the array).
+    fn navigate<'t>(
+        entries: &'t mut Entries,
+        keys: &[String],
+        line: u32,
+    ) -> Result<&'t mut Entries, String> {
+        let Some((first, rest)) = keys.split_first() else {
+            return Ok(entries);
+        };
+        let idx = match entries.iter().position(|(k, _)| k == first) {
+            Some(i) => i,
+            None => {
+                entries.push((first.clone(), Value::Table(Vec::new(), line)));
+                entries.len() - 1
+            }
+        };
+        match &mut entries[idx].1 {
+            Value::Table(t, _) => navigate(t, rest, line),
+            Value::Arr(items, _) => match items.last_mut() {
+                Some(Value::Table(t, _)) => navigate(t, rest, line),
+                _ => Err(format!("{first} is not a table")),
+            },
+            _ => Err(format!("{first} is not a table")),
+        }
+    }
+
+    fn insert(entries: &mut Entries, keys: &[String], v: Value, line: u32) -> Result<(), String> {
+        let Some((first, rest)) = keys.split_first() else {
+            return Err("empty key".into());
+        };
+        if rest.is_empty() {
+            if entries.iter().any(|(k, _)| k == first) {
+                return Err(format!("duplicate key {first}"));
+            }
+            entries.push((first.clone(), v));
+            return Ok(());
+        }
+        let t = navigate(entries, std::slice::from_ref(first), line)?;
+        insert(t, rest, v, line)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A bounded XML subset (elements, attributes, text, comments, CDATA).
+// ---------------------------------------------------------------------------
+
+mod xml_lite {
+    /// An element. Names are lowercased local names (MSBuild is
+    /// case-insensitive); attribute names likewise.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct Elem {
+        pub name: String,
+        pub attrs: Vec<(String, String)>,
+        /// 1-based line of each attribute in `attrs` (a start tag may span
+        /// lines: `<ProjectReference\n    Include="...">`).
+        pub attr_lines: Vec<u32>,
+        pub children: Vec<usize>,
+        pub text: String,
+        pub line: u32,
+    }
+
+    impl Elem {
+        pub fn attr(&self, name: &str) -> Option<&str> {
+            self.attrs
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+        }
+
+        /// The line of attribute `name`.
+        pub fn attr_line(&self, name: &str) -> Option<u32> {
+            let i = self.attrs.iter().position(|(k, _)| k == name)?;
+            self.attr_lines.get(i).copied()
+        }
+    }
+
+    /// Element arena; index 0 is the document node.
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct Doc {
+        pub elems: Vec<Elem>,
+    }
+
+    impl Doc {
+        pub fn root(&self) -> Option<&Elem> {
+            let i = *self.elems.first()?.children.first()?;
+            self.elems.get(i)
+        }
+
+        pub fn children<'d>(&'d self, e: &'d Elem) -> impl Iterator<Item = &'d Elem> + 'd {
+            e.children.iter().filter_map(|&i| self.elems.get(i))
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ErrKind {
+        Syntax,
+        Depth,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Error {
+        pub line: u32,
+        pub kind: ErrKind,
+        pub msg: String,
+    }
+
+    fn find(b: &[u8], from: usize, pat: &[u8]) -> Option<usize> {
+        b.get(from..)?
+            .windows(pat.len())
+            .position(|w| w == pat)
+            .map(|i| i + from)
+    }
+
+    fn local_lower(name: &str) -> String {
+        name.rsplit(':').next().unwrap_or(name).to_ascii_lowercase()
+    }
+
+    pub fn decode(s: &str) -> String {
+        if !s.contains('&') {
+            return s.to_string();
+        }
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s;
+        while let Some(i) = rest.find('&') {
+            out.push_str(&rest[..i]);
+            let tail = &rest[i..];
+            let semi = tail.find(';').filter(|&j| j <= 12);
+            let decoded = semi.and_then(|j| {
+                let ent = &tail[1..j];
+                let ch = match ent {
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "amp" => Some('&'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    _ => ent
+                        .strip_prefix("#x")
+                        .or_else(|| ent.strip_prefix("#X"))
+                        .and_then(|h| u32::from_str_radix(h, 16).ok())
+                        .or_else(|| ent.strip_prefix('#').and_then(|d| d.parse().ok()))
+                        .and_then(char::from_u32),
+                }?;
+                Some((ch, j + 1))
+            });
+            match decoded {
+                Some((ch, len)) => {
+                    out.push(ch);
+                    rest = &tail[len..];
+                }
+                None => {
+                    out.push('&');
+                    rest = &tail[1..];
+                }
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
+    struct Cursor<'a> {
+        b: &'a [u8],
+        s: &'a str,
+        pos: usize,
+        line: u32,
+    }
+
+    impl Cursor<'_> {
+        fn advance_to(&mut self, to: usize) {
+            let to = to.min(self.b.len());
+            if to > self.pos {
+                let n = self.b[self.pos..to].iter().filter(|&&c| c == b'\n').count();
+                self.line = self
+                    .line
+                    .saturating_add(u32::try_from(n).unwrap_or(u32::MAX));
+                self.pos = to;
+            }
+        }
+
+        fn err(&self, msg: impl Into<String>) -> Error {
+            Error {
+                line: self.line,
+                kind: ErrKind::Syntax,
+                msg: msg.into(),
+            }
+        }
+
+        fn slice(&self, a: usize, b: usize) -> Result<&str, Error> {
+            self.s.get(a..b).ok_or_else(|| self.err("bad slice"))
+        }
+    }
+
+    /// Parse `src` into an element tree. Nesting beyond `max_depth` or more
+    /// than `max_elems` elements is an error.
+    pub fn parse(src: &str, max_depth: usize, max_elems: usize) -> Result<Doc, Error> {
+        let mut c = Cursor {
+            b: src.as_bytes(),
+            s: src,
+            pos: 0,
+            line: 1,
+        };
+        let mut elems = vec![Elem::default()];
+        let mut stack: Vec<usize> = vec![0];
+        while c.pos < c.b.len() {
+            let b = c.b;
+            if b[c.pos] != b'<' {
+                let end = find(b, c.pos, b"<").unwrap_or(b.len());
+                let text = c.slice(c.pos, end)?;
+                if let Some(&top) = stack.last() {
+                    if top != 0 {
+                        elems[top].text.push_str(&decode(text));
+                    }
+                }
+                c.advance_to(end);
+                continue;
+            }
+            let rest = &b[c.pos..];
+            if rest.starts_with(b"<!--") {
+                let end =
+                    find(b, c.pos + 4, b"-->").ok_or_else(|| c.err("unterminated comment"))?;
+                c.advance_to(end + 3);
+            } else if rest.starts_with(b"<![CDATA[") {
+                let end = find(b, c.pos + 9, b"]]>").ok_or_else(|| c.err("unterminated CDATA"))?;
+                let text = c.slice(c.pos + 9, end)?.to_string();
+                if let Some(&top) = stack.last() {
+                    if top != 0 {
+                        elems[top].text.push_str(&text);
+                    }
+                }
+                c.advance_to(end + 3);
+            } else if rest.starts_with(b"<?") {
+                let end = find(b, c.pos + 2, b"?>")
+                    .ok_or_else(|| c.err("unterminated processing instruction"))?;
+                c.advance_to(end + 2);
+            } else if rest.starts_with(b"<!") {
+                let end =
+                    find(b, c.pos + 2, b">").ok_or_else(|| c.err("unterminated declaration"))?;
+                if c.slice(c.pos, end)?.contains('[') {
+                    return Err(c.err("DTD internal subsets are not supported"));
+                }
+                c.advance_to(end + 1);
+            } else if rest.starts_with(b"</") {
+                let end =
+                    find(b, c.pos + 2, b">").ok_or_else(|| c.err("unterminated closing tag"))?;
+                let name = local_lower(c.slice(c.pos + 2, end)?.trim());
+                if stack.len() <= 1 {
+                    return Err(c.err(format!("unexpected closing tag </{name}>")));
+                }
+                let top = stack.pop().unwrap_or(0);
+                if elems[top].name != name {
+                    return Err(c.err(format!("</{name}> closes <{}>", elems[top].name)));
+                }
+                c.advance_to(end + 1);
+            } else {
+                let line = c.line;
+                let mut i = c.pos + 1;
+                let ns = i;
+                while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'/' && b[i] != b'>' {
+                    i += 1;
+                }
+                let name = local_lower(c.slice(ns, i)?);
+                if name.is_empty() {
+                    return Err(c.err("empty tag name"));
+                }
+                let mut attrs = Vec::new();
+                let mut attr_lines = Vec::new();
+                let (mut aline, mut scanned) = (line, c.pos);
+                let self_close;
+                loop {
+                    while i < b.len() && b[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    match b.get(i) {
+                        None => return Err(c.err("unterminated tag")),
+                        Some(b'>') => {
+                            self_close = false;
+                            i += 1;
+                            break;
+                        }
+                        Some(b'/') if b.get(i + 1) == Some(&b'>') => {
+                            self_close = true;
+                            i += 2;
+                            break;
+                        }
+                        Some(_) => {}
+                    }
+                    let an = i;
+                    while i < b.len()
+                        && !b[i].is_ascii_whitespace()
+                        && !matches!(b[i], b'=' | b'>' | b'/')
+                    {
+                        i += 1;
+                    }
+                    let aname = local_lower(c.slice(an, i)?);
+                    let skipped = b.get(scanned..an).unwrap_or_default();
+                    let nl = skipped.iter().filter(|&&x| x == b'\n').count();
+                    aline = aline.saturating_add(u32::try_from(nl).unwrap_or(u32::MAX));
+                    scanned = an;
+                    while i < b.len() && b[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if b.get(i) != Some(&b'=') || aname.is_empty() {
+                        return Err(c.err(format!("malformed attribute in <{name}>")));
+                    }
+                    i += 1;
+                    while i < b.len() && b[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    let q = match b.get(i) {
+                        Some(&q @ (b'"' | b'\'')) => q,
+                        _ => return Err(c.err(format!("unquoted attribute in <{name}>"))),
+                    };
+                    let vend = find(b, i + 1, &[q])
+                        .ok_or_else(|| c.err("unterminated attribute value"))?;
+                    let val = decode(c.slice(i + 1, vend)?);
+                    attrs.push((aname, val));
+                    attr_lines.push(aline);
+                    i = vend + 1;
+                }
+                if elems.len() >= max_elems {
+                    return Err(c.err(format!("more than {max_elems} elements")));
+                }
+                let idx = elems.len();
+                elems.push(Elem {
+                    name,
+                    attrs,
+                    attr_lines,
+                    children: Vec::new(),
+                    text: String::new(),
+                    line,
+                });
+                let parent = stack.last().copied().unwrap_or(0);
+                elems[parent].children.push(idx);
+                if !self_close {
+                    if stack.len() > max_depth {
+                        return Err(Error {
+                            kind: ErrKind::Depth,
+                            ..c.err(format!("nesting deeper than {max_depth}"))
+                        });
+                    }
+                    stack.push(idx);
+                }
+                c.advance_to(i);
+            }
+        }
+        if stack.len() > 1 {
+            return Err(c.err("unclosed element at end of file"));
+        }
+        Ok(Doc { elems })
+    }
+}
+
+/// The `published_form` of a `pyproject.toml`'s publishable rows
+/// ([`crate::published`]): a static PEP 621 `[project]` table is
+/// `confirmed`; `dynamic` dependencies are `dynamic_metadata`; a file that
+/// does not parse, or whose rows may come from a Poetry table, is not
+/// settled.
+pub(crate) fn pyproject_published(text: &str, max_depth: usize) -> crate::model::Published {
+    use crate::model::{Published, published_why as why};
+    let (root, errs) = toml_lite::parse(text, max_depth);
+    if !errs.is_empty() {
+        return Published::unchecked(why::COMPUTED_CONFIG, Vec::new());
+    }
+    let Some(project) = root.get("project") else {
+        return Published::unchecked(why::NOT_COMPUTED, Vec::new());
+    };
+    let dynamic = project
+        .get("dynamic")
+        .and_then(|v| v.as_arr())
+        .unwrap_or(&[])
+        .iter()
+        .any(|v| matches!(v.as_str(), Some("dependencies" | "optional-dependencies")));
+    if dynamic {
+        Published::unchecked(why::DYNAMIC_METADATA, Vec::new())
+    } else if root.path(&["tool", "poetry", "dependencies"]).is_some() {
+        Published::unchecked(why::NOT_COMPUTED, Vec::new())
+    } else {
+        Published::confirmed(Vec::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::SnapshotId;
+
+    fn snap() -> SnapshotId {
+        SnapshotId {
+            repo_id: "example.com/r".into(),
+            ref_name: "refs/heads/main".into(),
+            commit: "c".repeat(40),
+        }
+    }
+
+    fn file(path: &str, text: &str) -> SourceFile {
+        SourceFile {
+            path: path.into(),
+            blob_oid: format!("{:040}", path.len()),
+            kind: if path.ends_with(".lock") || path.ends_with("lock.json") {
+                FileKind::Lockfile
+            } else {
+                FileKind::Manifest
+            },
+            bytes: text.as_bytes().to_vec(),
+        }
+    }
+
+    fn run_with(files: &[SourceFile], limits: &Limits) -> ParseOutput {
+        let s = snap();
+        PythonDotnetParser.parse(&ParseInput {
+            snapshot: &s,
+            files,
+            gitlinks: &[],
+            superproject_url: "",
+            limits,
+        })
+    }
+
+    fn run(files: &[SourceFile]) -> ParseOutput {
+        run_with(files, &Limits::DEFAULT)
+    }
+
+    fn dep<'o>(o: &'o ParseOutput, eco: Ecosystem, name: &str) -> Vec<&'o Dependency> {
+        let c = Coordinate::new(eco, name);
+        o.dependencies
+            .iter()
+            .filter(|d| d.coordinate == c)
+            .collect()
+    }
+
+    fn one<'o>(o: &'o ParseOutput, eco: Ecosystem, name: &str, src: DepSource) -> &'o Dependency {
+        let v: Vec<_> = dep(o, eco, name)
+            .into_iter()
+            .filter(|d| d.source == src)
+            .collect();
+        assert_eq!(v.len(), 1, "{name} {src:?}: {v:#?}");
+        v[0]
+    }
+
+    fn pubs(o: &ParseOutput) -> Vec<String> {
+        o.publications
+            .iter()
+            .map(|p| p.coordinate.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn pep508_direct_references_are_not_registry_packages() {
+        let o = run(&[file(
+            "pyproject.toml",
+            "[project]\nname = \"x\"\ndependencies = [\n  \"evil @ file:///etc/passwd\",\n  \"pylib @ git+https://github.com/o/pylib.git@v1.2#egg=pylib\",\n  \"tar @ https://example.com/tar-1.0.tar.gz\",\n]\n",
+        )]);
+        let reason = |n: &str| match &one(&o, Ecosystem::Pypi, n, DepSource::Declared).target {
+            Resolution::Unresolved { reason } => reason.clone(),
+            t => panic!("{n}: {t:?}"),
+        };
+        assert!(reason("evil").starts_with("local file URL dependency"));
+        assert_eq!(
+            reason("pylib"),
+            "git dependency: https://github.com/o/pylib.git"
+        );
+        assert!(reason("tar").starts_with("direct URL dependency"));
+    }
+
+    #[test]
+    fn compiled_requirements_pins_are_locked_not_declared() {
+        // pip-compile output: direct inputs carry `# via ... (pyproject.toml)`
+        // or `# via -r`, everything else is a transitive pin.
+        let compiled = "#\n# This file is autogenerated by pip-compile with Python 3.11\n# by the following command:\n#\n#    pip-compile --resolver=backtracking pyproject.toml\n#\namqp==5.1.1\n    # via kombu\ncelery[redis]==5.2.7\n    # via flask-example-celery (pyproject.toml)\nclick==8.1.3\n    # via\n    #   celery\n    #   click-didyoumean\nflask==2.3.2\n    # via flask-example-celery (pyproject.toml)\nkombu==5.2.4  # via celery\nrich==13.0.0  # via -r requirements.in\n";
+        let o = run(&[
+            file(
+                "examples/celery/pyproject.toml",
+                "[project]\nname = \"flask-example-celery\"\ndependencies = [\"flask\", \"celery[redis]\"]\n",
+            ),
+            file("examples/celery/requirements.txt", compiled),
+        ]);
+        let req = |name: &str| -> &Dependency {
+            dep(&o, Ecosystem::Pypi, name)
+                .into_iter()
+                .find(|d| d.provenance.path == "examples/celery/requirements.txt")
+                .unwrap_or_else(|| panic!("{name}"))
+        };
+        for pin in ["amqp", "click", "kombu"] {
+            let d = req(pin);
+            assert_eq!(d.source, DepSource::Locked, "{pin}");
+            assert!(
+                d.locked_version.is_some() && d.constraint.is_none(),
+                "{pin}"
+            );
+        }
+        assert_eq!(req("kombu").locked_version.as_deref(), Some("5.2.4"));
+        for direct in ["celery", "flask", "rich"] {
+            assert_eq!(req(direct).source, DepSource::Declared, "{direct}");
+        }
+
+        // libuv docs/requirements.txt: no header, `# primary` then
+        // `# dependencies` sections.
+        let o = run(&[file(
+            "docs/requirements.txt",
+            "# primary\nfuro==2024.8.6\nSphinx==7.0.1\n\n# dependencies\ncertifi==2025.1.31\nrequests==2.32.3\n",
+        )]);
+        assert_eq!(
+            one(&o, Ecosystem::Pypi, "furo", DepSource::Declared)
+                .provenance
+                .line,
+            Some(2)
+        );
+        one(&o, Ecosystem::Pypi, "sphinx", DepSource::Declared);
+        let r = one(&o, Ecosystem::Pypi, "requests", DepSource::Locked);
+        assert_eq!(r.locked_version.as_deref(), Some("2.32.3"));
+
+        // A small hand-pinned file stays declared.
+        let o = run(&[file(
+            "requirements.txt",
+            "flask==2.0\n# dependencies\nclick==8.0\n",
+        )]);
+        one(&o, Ecosystem::Pypi, "flask", DepSource::Declared);
+        one(&o, Ecosystem::Pypi, "click", DepSource::Declared);
+    }
+
+    #[test]
+    fn rows_from_different_files_and_lines_never_merge() {
+        // flask examples/celery: a bare pyproject dependency and a pin in a
+        // hand-written requirements file of the same module.
+        let o = run(&[
+            file(
+                "examples/celery/pyproject.toml",
+                "[project]\nname = \"flask-example-celery\"\ndependencies = [\"flask\", \"celery[redis]\"]\n",
+            ),
+            file(
+                "examples/celery/requirements.txt",
+                "flask==2.3.2\ncelery[redis]==5.2.7\n",
+            ),
+        ]);
+        for (name, pin, line) in [("flask", "==2.3.2", 1), ("celery", "==5.2.7", 2)] {
+            let mut rows: Vec<_> = dep(&o, Ecosystem::Pypi, name)
+                .iter()
+                .map(|d| {
+                    (
+                        d.provenance.path.clone(),
+                        d.provenance.line,
+                        d.constraint.as_ref().map(|c| c.raw.clone()),
+                    )
+                })
+                .collect();
+            rows.sort();
+            assert_eq!(
+                rows,
+                [
+                    ("examples/celery/pyproject.toml".to_string(), Some(3), None),
+                    (
+                        "examples/celery/requirements.txt".to_string(),
+                        Some(line),
+                        Some(pin.to_string())
+                    ),
+                ],
+                "{name}"
+            );
+        }
+
+        // psf/requests: an optional extra and a dependency group both name
+        // chardet; requirements-dev.txt repeats the test group's names.
+        let o = run(&[
+            file(
+                "pyproject.toml",
+                "[project]\nname = \"requests\"\ndependencies = [\"idna\"]\n[project.optional-dependencies]\nuse_chardet_on_py3 = [\"chardet>=3.0.2,<8\"]\n[dependency-groups]\ntest = [\"pytest\", \"trustme\"]\ntypecheck = [\"chardet\"]\n",
+            ),
+            file(
+                "requirements-dev.txt",
+                "-e .[socks]\npytest>=2.8.0,<10\npytest-cov\ntrustme\nwheel\n",
+            ),
+        ]);
+        let chardet: Vec<_> = dep(&o, Ecosystem::Pypi, "chardet")
+            .iter()
+            .map(|d| (d.provenance.line, d.scope))
+            .collect();
+        assert_eq!(chardet, [(Some(5), Scope::Optional), (Some(8), Scope::Dev)]);
+        let pytest: Vec<_> = dep(&o, Ecosystem::Pypi, "pytest")
+            .iter()
+            .map(|d| {
+                (
+                    d.provenance.path.as_str(),
+                    d.constraint.as_ref().map(|c| c.raw.as_str()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            pytest,
+            [
+                ("pyproject.toml", None),
+                ("requirements-dev.txt", Some(">=2.8.0,<10"))
+            ]
+        );
+        for n in ["pytest-cov", "trustme", "wheel"] {
+            assert!(
+                dep(&o, Ecosystem::Pypi, n)
+                    .iter()
+                    .any(|d| d.provenance.path == "requirements-dev.txt"),
+                "{n}"
+            );
+        }
+    }
+
+    #[test]
+    fn modules_and_packages_cite_their_name_line() {
+        let spec = [
+            (
+                "pyproject.toml",
+                "[build-system]\nrequires = [\"hatchling\"]\n\n[project]\nversion = \"1.0\"\nname = \"Demo_Pkg\"\ndependencies = [\"requests>=2\"]\n",
+            ),
+            (
+                "src/Lib/Lib.csproj",
+                "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <PackageId>Acme.Lib</PackageId>\n    <Version>1.0.0</Version>\n  </PropertyGroup>\n</Project>\n",
+            ),
+            (
+                "src/Plain/Plain.csproj",
+                "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <ItemGroup>\n    <PackageReference Include=\"Newtonsoft.Json\" Version=\"13.0.3\" />\n  </ItemGroup>\n</Project>\n",
+            ),
+        ];
+        let files: Vec<SourceFile> = spec.iter().map(|(p, t)| file(p, t)).collect();
+        let out = run(&files);
+        let line = |p: &str| {
+            out.modules
+                .iter()
+                .find(|m| m.manifest_path == p)
+                .unwrap_or_else(|| panic!("no module {p}: {:#?}", out.modules))
+                .provenance
+                .line
+        };
+        assert_eq!(line("pyproject.toml"), Some(6));
+        assert_eq!(line("src/Lib/Lib.csproj"), Some(3));
+        // An id that is the file stem has no declaring line.
+        assert_eq!(line("src/Plain/Plain.csproj"), None);
+        // Plain's package id is its file stem: its publication is file-only.
+        let exempt = |name: &str, line: &str| name == "plain" && line.is_empty();
+        assert!(crate::audit::assert_cites_name(&spec, &out, exempt) >= 5);
+    }
+
+    #[test]
+    fn msbuild_references_cite_the_include_line() {
+        let spec = [
+            (
+                "src/Core/Core.csproj",
+                "<Project Sdk=\"Microsoft.NET.Sdk\" />\n",
+            ),
+            (
+                "src/App/App.csproj",
+                "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <ItemGroup>\n    <ProjectReference\n      Include=\"../Core/Core.csproj\" />\n    <PackageReference Condition=\"'$(X)' == 'true'\"\n                      Version=\"1.0\"\n                      Include=\"Acme.Tool\" />\n  </ItemGroup>\n</Project>\n",
+            ),
+        ];
+        let files: Vec<SourceFile> = spec.iter().map(|(p, t)| file(p, t)).collect();
+        let out = run(&files);
+        let line = |name: &str| {
+            out.dependencies
+                .iter()
+                .find(|d| d.coordinate.name == name)
+                .unwrap_or_else(|| panic!("no {name}: {:#?}", out.dependencies))
+                .provenance
+                .line
+        };
+        assert_eq!(line("core"), Some(4));
+        assert_eq!(line("acme.tool"), Some(7));
+        let stems = |name: &str, line: &str| line.is_empty() && matches!(name, "core" | "app");
+        assert!(crate::audit::assert_cites_name(&spec, &out, stems) >= 2);
+    }
+
+    #[test]
+    fn detects_python_and_nuget_files() {
+        let paths = [
+            "pyproject.toml",
+            "requirements.txt",
+            "docs/requirements-dev.txt",
+            "tests/requirements/postgres.txt",
+            "uv.lock",
+            "src/Polly/Polly.csproj",
+            "samples/Intro.VisualBasic/Intro.VisualBasic.vbproj",
+            "Directory.Packages.props",
+            "eng/Library.targets",
+            "notes.txt",
+            "setup.py",
+            "tests/test_setup.py",
+        ];
+        let got: Vec<_> = PythonDotnetParser
+            .detect(&paths)
+            .into_iter()
+            .map(|r| r.path)
+            .collect();
+        assert_eq!(got.len(), 10);
+        assert!(
+            !got.iter()
+                .any(|p| p == "notes.txt" || p.ends_with("test_setup.py"))
+        );
+    }
+
+    #[test]
+    fn pep508_splits_name_spec_url_marker() {
+        let p = parse_pep508("aiosmtpd >= 1.4.5").unwrap();
+        assert_eq!(
+            (p.name.as_str(), p.spec.as_deref()),
+            ("aiosmtpd", Some(">= 1.4.5"))
+        );
+        let p = parse_pep508("psycopg[binary]>=3.1.12").unwrap();
+        assert_eq!(
+            (p.name.as_str(), p.spec.as_deref()),
+            ("psycopg", Some(">=3.1.12"))
+        );
+        let p = parse_pep508("gha-update ; python_full_version >= '3.12'").unwrap();
+        assert_eq!(p.spec, None);
+        assert_eq!(p.marker.as_deref(), Some("python_full_version >= '3.12'"));
+        let p = parse_pep508("pylibmc >= 1.7.0; sys_platform != 'win32'").unwrap();
+        assert_eq!(p.spec.as_deref(), Some(">= 1.7.0"));
+        let p = parse_pep508("foo @ git+https://x/y.git ; python_version<'3'").unwrap();
+        assert_eq!(p.url.as_deref(), Some("git+https://x/y.git"));
+        assert!(p.marker.is_some());
+        let p = parse_pep508("requests (>=2.0,<3)").unwrap();
+        assert_eq!(p.spec.as_deref(), Some(">=2.0,<3"));
+        assert!(parse_pep508("-e .").is_none());
+        assert!(parse_pep508("foo bar").is_none());
+        assert!(parse_pep508("foo[unclosed").is_none());
+        assert!(parse_pep508("").is_none());
+    }
+
+    #[test]
+    fn version_grammars() {
+        for ok in [">=1.0,<2", "~=0.10.0", "==2.*", "!=1.5", "===1.0", "(>=1)"] {
+            assert!(pep440_ok(ok, false), "{ok}");
+        }
+        for bad in ["1.0", "^1.2", "latest", ">= "] {
+            assert!(!pep440_ok(bad, false), "{bad}");
+        }
+        for ok in ["^1.2", "~1.2", "*", "1.2.3", ">=1,<2", "^1 || ^2"] {
+            assert!(pep440_ok(ok, true), "{ok}");
+        }
+        for ok in [
+            "13.0.3",
+            "1.0.0-beta.2",
+            "1.*",
+            "[1.0,2.0)",
+            "(,1.0]",
+            "[1.0]",
+            "[1.0, )",
+        ] {
+            assert!(nuget_range_ok(ok), "{ok}");
+        }
+        for bad in ["", "[,]", "(1.0)", "v1", "$(Ver)"] {
+            assert!(!nuget_range_ok(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn pyproject_pep621_groups_and_build_system() {
+        let py = r#"
+[project]
+name = "Flask_Thing"
+version = "3.2.0.dev"
+dependencies = [
+    "blinker>=1.9.0",
+    # a comment inside the array
+    "click>=8.1.3",  # trailing
+    'markupsafe>=2.1.1',
+]
+
+[project.optional-dependencies]
+async = ["asgiref>=3.2"]
+all = ["flask-thing[async]"]
+
+[dependency-groups]
+dev = ["ruff", {include-group = "tests"}]
+tests = ["pytest", "python-dotenv"]
+cyc-a = [{include-group = "cyc-b"}]
+cyc-b = [{include-group = "cyc-a"}, "tox"]
+
+[build-system]
+requires = ["flit_core>=3.11,<4"]
+build-backend = "flit_core.buildapi"
+"#;
+        let o = run(&[file("pyproject.toml", py)]);
+        assert_eq!(o.modules.len(), 1);
+        assert_eq!(o.modules[0].name.as_deref(), Some("Flask_Thing"));
+        assert_eq!(pubs(&o), ["pypi:flask-thing"]);
+        assert_eq!(o.publications[0].version.as_deref(), Some("3.2.0.dev"));
+        assert_eq!(o.publications[0].confidence, Confidence::Exact);
+        assert_eq!(o.publications[0].provenance.line, Some(3));
+        let b = one(&o, Ecosystem::Pypi, "blinker", DepSource::Declared);
+        assert_eq!(b.scope, Scope::Compile);
+        assert_eq!(b.provenance.line, Some(6));
+        assert_eq!(b.constraint, Some(constraint(">=1.9.0", true)));
+        assert_eq!(
+            one(&o, Ecosystem::Pypi, "markupsafe", DepSource::Declared).scope,
+            Scope::Compile
+        );
+        assert_eq!(
+            one(&o, Ecosystem::Pypi, "asgiref", DepSource::Declared).scope,
+            Scope::Optional
+        );
+        assert_eq!(
+            one(&o, Ecosystem::Pypi, "ruff", DepSource::Declared).scope,
+            Scope::Dev
+        );
+        // `tests` is included by `dev` but keeps its own (stronger) test scope.
+        assert_eq!(
+            one(&o, Ecosystem::Pypi, "pytest", DepSource::Declared).scope,
+            Scope::Test
+        );
+        assert_eq!(
+            one(&o, Ecosystem::Pypi, "tox", DepSource::Declared).scope,
+            Scope::Dev
+        );
+        assert_eq!(
+            one(&o, Ecosystem::Pypi, "flit-core", DepSource::Declared).scope,
+            Scope::Build
+        );
+        // Self-reference through extras is not a dependency.
+        assert!(dep(&o, Ecosystem::Pypi, "flask-thing").is_empty());
+        assert!(o.diagnostics.is_empty(), "{:#?}", o.diagnostics);
+    }
+
+    #[test]
+    fn pyproject_poetry_tables() {
+        let py = r#"
+[tool.poetry]
+name = "poetry-app"
+version = "0.1.0"
+
+[tool.poetry.dependencies]
+python = "^3.10"
+requests = "^2.31"
+"pydantic" = { version = ">=2,<3", extras = ["email"] }
+lxml = { version = "*", optional = true }
+sibling = { path = "../sibling", develop = true }
+gitdep = { git = "https://github.com/x/gitdep.git", branch = "main" }
+multi = [
+  { version = "<2", python = "<3.8" },
+  { version = ">=2", python = ">=3.8" },
+]
+
+[tool.poetry.dev-dependencies]
+black = "^24"
+
+[tool.poetry.group.test.dependencies]
+pytest = "^8"
+"#;
+        let sib = "[project]\nname = \"sibling\"\n";
+        let o = run(&[
+            file("app/pyproject.toml", py),
+            file("sibling/pyproject.toml", sib),
+        ]);
+        assert_eq!(pubs(&o), ["pypi:poetry-app", "pypi:sibling"]);
+        assert!(dep(&o, Ecosystem::Pypi, "python").is_empty());
+        let r = one(&o, Ecosystem::Pypi, "requests", DepSource::Declared);
+        assert_eq!(r.constraint, Some(constraint("^2.31", true)));
+        assert_eq!(r.scope, Scope::Compile);
+        assert_eq!(
+            one(&o, Ecosystem::Pypi, "pydantic", DepSource::Declared).constraint,
+            Some(constraint(">=2,<3", true))
+        );
+        assert_eq!(
+            one(&o, Ecosystem::Pypi, "lxml", DepSource::Declared).scope,
+            Scope::Optional
+        );
+        let s = one(&o, Ecosystem::Pypi, "sibling", DepSource::Declared);
+        assert_eq!(
+            s.target,
+            Resolution::InternalResolved {
+                module: ModuleIdx(1)
+            }
+        );
+        let g = one(&o, Ecosystem::Pypi, "gitdep", DepSource::Declared);
+        assert!(!g.constraint.as_ref().unwrap().parsed);
+        assert_eq!(
+            one(&o, Ecosystem::Pypi, "multi", DepSource::Declared).constraint,
+            Some(constraint("<2", true))
+        );
+        assert_eq!(
+            one(&o, Ecosystem::Pypi, "black", DepSource::Declared).scope,
+            Scope::Dev
+        );
+        assert_eq!(
+            one(&o, Ecosystem::Pypi, "pytest", DepSource::Declared).scope,
+            Scope::Test
+        );
+    }
+
+    #[test]
+    fn setup_cfg_metadata_and_options() {
+        let cfg = "\
+[metadata]
+name = legacy-pkg
+version = attr: legacy.__version__
+
+[options]
+install_requires =
+    six>=1.0
+    attrs ; python_version < '3.8'
+tests_require = pytest, mock
+setup_requires = setuptools_scm
+
+[options.extras_require]
+fast =
+    ujson
+";
+        let o = run(&[file("setup.cfg", cfg)]);
+        assert_eq!(pubs(&o), ["pypi:legacy-pkg"]);
+        assert_eq!(o.publications[0].version, None);
+        let six = one(&o, Ecosystem::Pypi, "six", DepSource::Declared);
+        assert_eq!((six.scope, six.provenance.line), (Scope::Compile, Some(7)));
+        assert_eq!(
+            one(&o, Ecosystem::Pypi, "attrs", DepSource::Declared)
+                .provenance
+                .line,
+            Some(8)
+        );
+        assert_eq!(
+            one(&o, Ecosystem::Pypi, "mock", DepSource::Declared).scope,
+            Scope::Test
+        );
+        assert_eq!(
+            one(&o, Ecosystem::Pypi, "setuptools-scm", DepSource::Declared).scope,
+            Scope::Build
+        );
+        assert_eq!(
+            one(&o, Ecosystem::Pypi, "ujson", DepSource::Declared).scope,
+            Scope::Optional
+        );
+        assert!(
+            o.diagnostics
+                .iter()
+                .any(|d| d.code == DiagCode::UnevaluatedExpression)
+        );
+
+        // Comment and blank lines inside a list keep later items' lines.
+        let cfg =
+            "[options]\ninstall_requires =\n    # ours\n    six\n\n    # third-party\n    attrs\n";
+        let o = run(&[file("setup.cfg", cfg)]);
+        let line = |n: &str| {
+            one(&o, Ecosystem::Pypi, n, DepSource::Declared)
+                .provenance
+                .line
+        };
+        assert_eq!((line("six"), line("attrs")), (Some(4), Some(7)));
+    }
+
+    #[test]
+    fn setup_py_literals_only() {
+        let py = r#"
+import os
+NAME = "computed"
+setup(
+    name='literal-' "pkg",
+    version=os.environ["V"],
+    install_requires=[
+        "requests>=2",  # comment
+        'idna',
+        DYNAMIC,
+        "never",
+    ],
+    extras_require={"x": ["y"]},
+    ext_modules=[Extension(name="ext")],
+)
+"#;
+        let o = run(&[file("setup.py", py)]);
+        assert_eq!(pubs(&o), ["pypi:literal-pkg"]);
+        assert_eq!(o.publications[0].confidence, Confidence::Inferred);
+        assert_eq!(o.publications[0].provenance.line, Some(5));
+        assert_eq!(
+            one(&o, Ecosystem::Pypi, "requests", DepSource::Declared)
+                .provenance
+                .line,
+            Some(8)
+        );
+        assert_eq!(dep(&o, Ecosystem::Pypi, "idna").len(), 1);
+        assert!(dep(&o, Ecosystem::Pypi, "never").is_empty());
+        assert!(
+            o.diagnostics
+                .iter()
+                .any(|d| d.message.contains("non-literal"))
+        );
+        assert!(
+            o.diagnostics
+                .iter()
+                .any(|d| d.message.contains("extras_require"))
+        );
+
+        let o = run(&[file(
+            "setup.py",
+            "from setuptools import setup\nsetup(name=NAME)\n",
+        )]);
+        assert!(o.publications.is_empty());
+        assert_eq!(o.modules.len(), 1);
+        assert!(
+            o.diagnostics
+                .iter()
+                .any(|d| d.code == DiagCode::UnevaluatedExpression)
+        );
+
+        // pyproject names the project; a bare setup() is fine and silent.
+        let o = run(&[
+            file("pyproject.toml", "[project]\nname = \"requests\"\n"),
+            file("setup.py", "from setuptools import setup\n\nsetup()\n"),
+        ]);
+        assert_eq!(o.modules.len(), 1);
+        assert_eq!(o.modules[0].manifest_path, "pyproject.toml");
+        assert!(o.diagnostics.is_empty(), "{:#?}", o.diagnostics);
+    }
+
+    #[test]
+    fn requirements_files() {
+        let base = "\
+# pinned
+Django>=4.2 \\
+    --hash=sha256:abc
+pylibmc >= 1.7.0; sys_platform != 'win32'
+--index-url https://example.com/simple
+-c constraints.txt
+foo @ https://example.com/foo.tar.gz
+git+https://github.com/x/bar.git#egg=bar-pkg
+git+https://github.com/x/anon.git
+-r missing.txt
+not a requirement !!
+";
+        let dev =
+            "-r requirements.txt\n-e .[socks]\n-e ../lib\n./vendored/thing\npytest>=7  # inline\n";
+        let o = run(&[
+            file("app/pyproject.toml", "[project]\nname = \"app\"\n"),
+            file("app/requirements.txt", base),
+            file("app/requirements-dev.txt", dev),
+            file("app/constraints.txt", "Django<5\n"),
+            file("lib/setup.cfg", "[metadata]\nname = the-lib\n"),
+            file(
+                "tests/requirements/py3.txt",
+                "-r ../../app/requirements.txt\nasgiref >= 3.13\n",
+            ),
+        ]);
+        let dj: Vec<_> = dep(&o, Ecosystem::Pypi, "django");
+        assert_eq!(dj.len(), 2, "app (compile) and tests (via include)");
+        let app_dj = dj.iter().find(|d| d.module == ModuleIdx(0)).unwrap();
+        assert_eq!(app_dj.scope, Scope::Compile);
+        assert_eq!(app_dj.provenance.line, Some(2));
+        assert_eq!(app_dj.constraint, Some(constraint(">=4.2", true)));
+        let tests_dj = dj.iter().find(|d| d.module != ModuleIdx(0)).unwrap();
+        assert_eq!(tests_dj.scope, Scope::Test);
+        assert_eq!(tests_dj.provenance.path, "app/requirements.txt");
+        let app = |n: &str| -> &Dependency {
+            let v: Vec<_> = dep(&o, Ecosystem::Pypi, n)
+                .into_iter()
+                .filter(|d| d.module == ModuleIdx(0))
+                .collect();
+            assert_eq!(v.len(), 1, "{n}: {v:#?}");
+            v[0]
+        };
+        assert_eq!(
+            app("pylibmc").constraint,
+            Some(constraint(">= 1.7.0", true))
+        );
+        // A direct URL names no registry package.
+        assert_eq!(
+            app("foo").target,
+            Resolution::Unresolved {
+                reason: "direct URL dependency: https://example.com/foo.tar.gz".into()
+            }
+        );
+        assert_eq!(app("bar-pkg").scope, Scope::Compile);
+        // `-c` files never add requirements; constraints.txt is its own file
+        // but is not a requirements*.txt, so it is not read at all.
+        assert!(
+            dep(&o, Ecosystem::Pypi, "django")
+                .iter()
+                .all(|d| d.provenance.path != "app/constraints.txt")
+        );
+        let lib = app("the-lib");
+        assert!(matches!(lib.target, Resolution::InternalResolved { .. }));
+        assert_eq!(lib.scope, Scope::Dev);
+        let thing = app("thing");
+        assert!(matches!(thing.target, Resolution::Unresolved { .. }));
+        assert_eq!(app("pytest").constraint, Some(constraint(">=7", true)));
+        // `-e .[socks]` is the module itself.
+        assert!(dep(&o, Ecosystem::Pypi, "app").is_empty());
+        let msgs: Vec<&str> = o.diagnostics.iter().map(|d| d.message.as_str()).collect();
+        assert!(msgs.iter().any(|m| m.contains("missing.txt")), "{msgs:#?}");
+        assert!(msgs.iter().any(|m| m.contains("#egg=")), "{msgs:#?}");
+        assert!(
+            msgs.iter().any(|m| m.contains("not a PEP 508")),
+            "{msgs:#?}"
+        );
+        // requirements/ directories belong to their parent's module.
+        let t = o.modules.iter().find(|m| m.path == "tests").unwrap();
+        assert_eq!(t.manifest_path, "tests/requirements/py3.txt");
+        assert_eq!(
+            one(&o, Ecosystem::Pypi, "asgiref", DepSource::Declared).scope,
+            Scope::Test
+        );
+    }
+
+    #[test]
+    fn requirements_that_install_the_module_itself_are_dev() {
+        // httpx's shape: the top-level requirements.txt pins tooling around
+        // an editable install of the package.
+        let tooling = "-e .[brotli,cli]\n\n# Tests & Linting\nruff==0.12.11\npytest==8.4.1\n";
+        let o = run(&[
+            file(
+                "pyproject.toml",
+                "[project]\nname = \"httpx\"\ndependencies = [\"idna\"]\n",
+            ),
+            file("requirements.txt", tooling),
+            // The same file without a self-install stays compile.
+            file("svc/pyproject.toml", "[project]\nname = \"svc\"\n"),
+            file("svc/requirements.txt", "ruff==0.12.11\n"),
+            // A self-install with no packaging manifest is not a signal.
+            file("bare/requirements.txt", "-e .\nruff==0.12.11\n"),
+            // `-e ..` from a requirements/ directory names the parent module.
+            file(
+                "lib/setup.py",
+                "from setuptools import setup\nsetup(name=\"lib\")\n",
+            ),
+            file("lib/requirements/base.txt", "-e ..\nblack==24.1\n"),
+        ]);
+        let ruff = |dir: &str| -> Scope {
+            let m = o.modules.iter().position(|m| m.path == dir).unwrap();
+            dep(&o, Ecosystem::Pypi, "ruff")
+                .into_iter()
+                .find(|d| d.module == ModuleIdx(u32::try_from(m).unwrap()))
+                .unwrap()
+                .scope
+        };
+        assert_eq!(ruff(""), Scope::Dev);
+        assert_eq!(ruff("svc"), Scope::Compile);
+        assert_eq!(ruff("bare"), Scope::Compile);
+        assert_eq!(
+            one(&o, Ecosystem::Pypi, "black", DepSource::Declared).scope,
+            Scope::Dev
+        );
+        assert_eq!(
+            one(&o, Ecosystem::Pypi, "pytest", DepSource::Declared).scope,
+            Scope::Dev
+        );
+        // The manifest's own dependencies keep their scope.
+        assert_eq!(
+            one(&o, Ecosystem::Pypi, "idna", DepSource::Declared).scope,
+            Scope::Compile
+        );
+        assert!(dep(&o, Ecosystem::Pypi, "httpx").is_empty());
+    }
+
+    #[test]
+    fn requirements_include_cycles_and_depth_cap() {
+        let o = run(&[
+            file("a/requirements.txt", "-r ../b/requirements.txt\nx\n"),
+            file("b/requirements.txt", "-r ../a/requirements.txt\ny\n"),
+        ]);
+        assert_eq!(dep(&o, Ecosystem::Pypi, "x").len(), 2);
+        assert_eq!(dep(&o, Ecosystem::Pypi, "y").len(), 2);
+
+        let files: Vec<SourceFile> = (0..6)
+            .map(|i| {
+                file(
+                    &format!("d{i}/requirements.txt"),
+                    &format!("-r ../d{}/requirements.txt\np{i}\n", i + 1),
+                )
+            })
+            .collect();
+        let tight = Limits {
+            max_indirection: 2,
+            ..Limits::DEFAULT
+        };
+        let o = run_with(&files, &tight);
+        assert!(o.diagnostics.iter().any(|d| d.code == DiagCode::DepthCap));
+    }
+
+    #[test]
+    fn uv_lock_scopes() {
+        let py = "[project]\nname = \"flask\"\ndependencies = [\"click>=8\"]\n\n[dependency-groups]\ndocs = [\"sphinx\"]\n";
+        let lock = r#"
+version = 1
+requires-python = ">=3.11"
+
+[[package]]
+name = "click"
+version = "8.1.7"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "colorama", marker = "sys_platform == 'win32'" },
+]
+
+[[package]]
+name = "colorama"
+version = "0.4.6"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "flask"
+version = "3.2.0.dev0"
+source = { editable = "." }
+dependencies = [
+    { name = "click" },
+]
+
+[package.dev-dependencies]
+docs = [
+    { name = "sphinx" },
+]
+tests = [
+    { name = "pytest" },
+]
+
+[[package]]
+name = "sphinx"
+version = "8.0.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [{ name = "alabaster" }]
+
+[[package]]
+name = "alabaster"
+version = "1.0.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "pytest"
+version = "8.3.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "orphan"
+version = "1.0"
+source = { registry = "https://pypi.org/simple" }
+"#;
+        let o = run(&[file("pyproject.toml", py), file("uv.lock", lock)]);
+        let locked = |n| one(&o, Ecosystem::Pypi, n, DepSource::Locked);
+        assert_eq!(locked("click").scope, Scope::Compile);
+        assert_eq!(locked("click").locked_version.as_deref(), Some("8.1.7"));
+        assert_eq!(locked("click").provenance.line, Some(6));
+        assert_eq!(locked("colorama").scope, Scope::Runtime);
+        assert_eq!(locked("sphinx").scope, Scope::Dev);
+        assert_eq!(locked("alabaster").scope, Scope::Dev);
+        assert_eq!(locked("pytest").scope, Scope::Test);
+        assert_eq!(locked("orphan").scope, Scope::Dev);
+        assert!(dep(&o, Ecosystem::Pypi, "flask").is_empty());
+        // Declared and locked are separate rows.
+        assert_eq!(dep(&o, Ecosystem::Pypi, "click").len(), 2);
+    }
+
+    #[test]
+    fn poetry_lock() {
+        let py = "[tool.poetry]\nname = \"p\"\n[tool.poetry.dependencies]\nrequests = \"^2\"\n[tool.poetry.group.dev.dependencies]\nblack = \"*\"\n";
+        let lock = r#"
+[[package]]
+name = "requests"
+version = "2.31.0"
+optional = false
+
+[package.dependencies]
+urllib3 = ">=1.21.1,<3"
+"charset-normalizer" = ">=2,<4"
+
+[[package]]
+name = "urllib3"
+version = "2.2.0"
+
+[[package]]
+name = "charset-normalizer"
+version = "3.3.2"
+
+[[package]]
+name = "black"
+version = "24.1.0"
+category = "dev"
+
+[[package]]
+name = "local-thing"
+version = "0.0.0"
+
+[package.source]
+type = "directory"
+url = "../local-thing"
+
+[metadata]
+lock-version = "2.0"
+"#;
+        let o = run(&[file("pyproject.toml", py), file("poetry.lock", lock)]);
+        let locked = |n| one(&o, Ecosystem::Pypi, n, DepSource::Locked);
+        assert_eq!(locked("requests").scope, Scope::Compile);
+        assert_eq!(locked("urllib3").scope, Scope::Runtime);
+        assert_eq!(
+            locked("charset_normalizer").locked_version.as_deref(),
+            Some("3.3.2")
+        );
+        assert_eq!(locked("black").scope, Scope::Dev);
+        assert!(dep(&o, Ecosystem::Pypi, "local-thing").is_empty());
+    }
+
+    #[test]
+    fn toml_subset() {
+        let src = r#"
+# comment
+title = "a \"quoted\" \u00e9 string"
+lit = 'C:\path'
+ml = """
+line one \
+   continued"""
+mll = '''
+raw\n'''
+num = 3
+bool = true
+date = 1979-05-27T07:32:00Z
+"dotted.key" = 1
+a.b.c = "deep"
+inline = { x = 1, y = { z = "w" } }
+arr = [ [1, 2], ["x", 'y'], ]
+
+[t."quoted header"]
+k = "v"
+
+[[aot]]
+n = "1"
+[aot.sub]
+s = "x"
+[[aot]]
+n = "2"
+"#;
+        let (v, errs) = toml_lite::parse(src, 64);
+        assert!(errs.is_empty(), "{errs:#?}");
+        assert_eq!(
+            v.get("title").and_then(|x| x.as_str()),
+            Some("a \"quoted\" \u{e9} string")
+        );
+        assert_eq!(v.get("lit").and_then(|x| x.as_str()), Some("C:\\path"));
+        assert_eq!(
+            v.get("ml").and_then(|x| x.as_str()),
+            Some("line one continued")
+        );
+        assert_eq!(v.get("mll").and_then(|x| x.as_str()), Some("raw\\n"));
+        assert!(v.get("bool").unwrap().is_true());
+        assert_eq!(
+            v.get("date"),
+            Some(&toml_lite::Value::Other("1979-05-27T07:32:00Z".into(), 12))
+        );
+        assert!(v.get("dotted.key").is_some());
+        assert_eq!(
+            v.path(&["a", "b", "c"]).and_then(|x| x.as_str()),
+            Some("deep")
+        );
+        assert_eq!(
+            v.path(&["inline", "y", "z"]).and_then(|x| x.as_str()),
+            Some("w")
+        );
+        assert_eq!(
+            v.get("arr").and_then(|x| x.as_arr()).map(<[_]>::len),
+            Some(2)
+        );
+        assert_eq!(
+            v.path(&["t", "quoted header", "k"])
+                .and_then(|x| x.as_str()),
+            Some("v")
+        );
+        let aot = v.get("aot").and_then(|x| x.as_arr()).unwrap();
+        assert_eq!(aot.len(), 2);
+        assert_eq!(
+            aot[0].path(&["sub", "s"]).and_then(|x| x.as_str()),
+            Some("x")
+        );
+        assert_eq!(aot[1].get("n").and_then(|x| x.as_str()), Some("2"));
+
+        // Errors are reported and parsing resumes at the next header.
+        let (v, errs) = toml_lite::parse("a = \"unterminated\nb = [1,\n[ok]\nc = \"yes\"\n", 64);
+        assert!(!errs.is_empty());
+        assert_eq!(v.path(&["ok", "c"]).and_then(|x| x.as_str()), Some("yes"));
+        let (_, errs) = toml_lite::parse("x = 1\nx = 2\n", 64);
+        assert_eq!(errs.len(), 1);
+    }
+
+    #[test]
+    fn xml_subset() {
+        let src = "\u{feff}<?xml version=\"1.0\"?>\n<!DOCTYPE x>\n<Project Sdk='Microsoft.NET.Sdk'>\n  <!-- <PackageReference Include=\"Commented\" /> -->\n  <PropertyGroup><PackageId>A&amp;B</PackageId><D><![CDATA[<raw>]]></D></PropertyGroup>\n  <ItemGroup>\n    <PackageReference\n       Include=\"X\" Version=\"1.0\"/>\n  </ItemGroup>\n</Project>\n";
+        let src = src.trim_start_matches('\u{feff}');
+        let doc = xml_lite::parse(src, 64, 1000).unwrap();
+        let root = doc.root().unwrap();
+        assert_eq!(root.name, "project");
+        assert_eq!(root.attr("sdk"), Some("Microsoft.NET.Sdk"));
+        assert_eq!(root.line, 3);
+        let pg = doc.children(root).next().unwrap();
+        let ids: Vec<_> = doc.children(pg).map(|e| e.text.clone()).collect();
+        assert_eq!(ids, ["A&B", "<raw>"]);
+        let ig = doc.children(root).nth(1).unwrap();
+        let pr = doc.children(ig).next().unwrap();
+        assert_eq!(
+            (pr.name.as_str(), pr.attr("include"), pr.line),
+            ("packagereference", Some("X"), 7)
+        );
+        assert_eq!(doc.children(ig).count(), 1);
+        for bad in [
+            "<a><b></a>",
+            "<a>",
+            "</a>",
+            "<a x=1/>",
+            "<!DOCTYPE x [<!ENTITY e 'x'>]><a/>",
+            "<a><!-- x</a>",
+        ] {
+            assert!(xml_lite::parse(bad, 64, 1000).is_err(), "{bad}");
+        }
+        assert_eq!(xml_lite::decode("&lt;&#65;&#x42;&bogus;&"), "<AB&bogus;&");
+    }
+
+    const CPM: &str = r#"<Project>
+  <ItemGroup>
+    <PackageVersion Include="Newtonsoft.Json" Version="13.0.4" />
+    <PackageVersion Include="Microsoft.SourceLink.GitHub" Version="8.0.0" />
+    <PackageVersion Include="NUnit" Version="4.0.0" />
+    <GlobalPackageReference Include="Nerdbank.GitVersioning" Version="3.6.0" />
+  </ItemGroup>
+</Project>"#;
+
+    const ROOT_PROPS: &str = r#"<Project>
+  <PropertyGroup>
+    <VersionPrefix>12.0.0</VersionPrefix>
+    <VersionSuffix>preview.1</VersionSuffix>
+    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.SourceLink.GitHub" PrivateAssets="All" />
+  </ItemGroup>
+</Project>"#;
+
+    const TEST_PROPS: &str = r#"<Project>
+  <Import Project="$([MSBuild]::GetPathOfFileAbove('Directory.Build.props', '$(MSBuildThisFileDirectory)../'))" />
+  <PropertyGroup>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+</Project>"#;
+
+    const LIB: &str = "\u{feff}<Project Sdk=\"Microsoft.NET.Sdk\">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- <PackageReference Include=\"Commented.Out\" Version=\"1.0\" /> -->
+    <PackageReference Include=\"Newtonsoft.Json\" Condition=\"'$(TargetFramework)' == 'net8.0'\" />
+    <PackageReference Include=\"Newtonsoft.Json\" Condition=\"'$(TargetFramework)' == 'net6.0'\" />
+    <PackageReference Include=\"Explicit.Pkg\">
+      <Version>[1.0,2.0)</Version>
+    </PackageReference>
+    <PackageReference Include=\"No.Version.Anywhere\" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include=\"..\\Gen\\Gen.csproj\" OutputItemType=\"Analyzer\" ReferenceOutputAssembly=\"false\" />
+    <ProjectReference Include=\"..\\..\\..\\outside\\Nope.csproj\" />
+  </ItemGroup>
+</Project>";
+
+    const GEN: &str = r#"<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <PackageId>My.Generators</PackageId>
+    <AssemblyName>Ignored.Assembly</AssemblyName>
+    <Version>2.0.0</Version>
+  </PropertyGroup>
+</Project>"#;
+
+    const TESTS: &str = r#"<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <PackageReference Include="NUnit" />
+    <ProjectReference Include="../../src/Lib/Lib.csproj" />
+  </ItemGroup>
+</Project>"#;
+
+    fn dotnet_fixture() -> Vec<SourceFile> {
+        vec![
+            file("Directory.Packages.props", CPM),
+            file("Directory.Build.props", ROOT_PROPS),
+            file("src/Lib/Lib.csproj", LIB),
+            file("src/Gen/Gen.csproj", GEN),
+            file("test/Directory.Build.props", TEST_PROPS),
+            file("test/Lib.Tests/Lib.Tests.csproj", TESTS),
+            file(
+                "samples/Demo/Demo.csproj",
+                "<Project Sdk=\"Microsoft.NET.Sdk\"/>",
+            ),
+        ]
+    }
+
+    #[test]
+    fn msbuild_projects_cpm_props_and_references() {
+        let o = run(&dotnet_fixture());
+        assert_eq!(o.modules.len(), 4);
+        let names: Vec<_> = o.modules.iter().map(|m| m.name.clone().unwrap()).collect();
+        assert_eq!(names, ["Lib", "My.Generators", "Lib.Tests", "Demo"]);
+        // Tests are not packable (inherited IsPackable=false and stem); samples are not primary.
+        assert_eq!(pubs(&o), ["nuget:lib", "nuget:my.generators"]);
+        let lib = &o.publications[0];
+        assert_eq!(lib.version.as_deref(), Some("12.0.0-preview.1"));
+        assert_eq!(lib.confidence, Confidence::Inferred);
+        let g = &o.publications[1];
+        assert_eq!(
+            (g.confidence, g.version.as_deref()),
+            (Confidence::Exact, Some("2.0.0"))
+        );
+        assert_eq!(g.provenance.path, "src/Gen/Gen.csproj");
+        assert_eq!(g.provenance.line, Some(3));
+
+        // One row per PackageReference: each TFM condition keeps its citation.
+        let nj: Vec<_> = dep(&o, Ecosystem::Nuget, "Newtonsoft.Json");
+        assert_eq!(nj.len(), 2, "one row per reference: {nj:#?}");
+        for d in &nj {
+            assert_eq!(d.source, DepSource::CentralPackage);
+            assert_eq!(d.constraint, Some(constraint("13.0.4", true)));
+            assert_eq!(d.provenance.path, "src/Lib/Lib.csproj");
+        }
+        let lines: Vec<_> = nj.iter().map(|d| d.provenance.line).collect();
+        assert_eq!(lines, [Some(7), Some(8)]);
+        assert!(dep(&o, Ecosystem::Nuget, "Commented.Out").is_empty());
+        let ex = one(&o, Ecosystem::Nuget, "explicit.pkg", DepSource::Declared);
+        assert_eq!(ex.constraint, Some(constraint("[1.0,2.0)", true)));
+        assert!(
+            one(
+                &o,
+                Ecosystem::Nuget,
+                "No.Version.Anywhere",
+                DepSource::Declared
+            )
+            .constraint
+            .is_none()
+        );
+
+        // Directory.Build.props items apply to every project under it, at the props line.
+        let sl = dep(&o, Ecosystem::Nuget, "Microsoft.SourceLink.GitHub");
+        assert_eq!(sl.len(), 4);
+        assert!(
+            sl.iter()
+                .all(|d| d.provenance.path == "Directory.Build.props"
+                    && d.provenance.line == Some(8))
+        );
+        assert!(sl.iter().all(|d| d.scope >= Scope::Build));
+        let gv = dep(&o, Ecosystem::Nuget, "Nerdbank.GitVersioning");
+        assert_eq!(gv.len(), 4);
+        assert!(
+            gv.iter()
+                .all(|d| d.scope == Scope::Build && d.source == DepSource::CentralPackage)
+        );
+
+        let gen_ref = one(&o, Ecosystem::Nuget, "my.generators", DepSource::Declared);
+        assert_eq!(
+            gen_ref.target,
+            Resolution::InternalResolved {
+                module: ModuleIdx(1)
+            }
+        );
+        assert_eq!(gen_ref.scope, Scope::Build);
+        let nope = one(&o, Ecosystem::Nuget, "Nope", DepSource::Declared);
+        assert!(matches!(nope.target, Resolution::Unresolved { .. }));
+
+        let nunit = one(&o, Ecosystem::Nuget, "NUnit", DepSource::CentralPackage);
+        assert_eq!(nunit.scope, Scope::Test);
+        let lib_ref: Vec<_> = dep(&o, Ecosystem::Nuget, "Lib");
+        assert_eq!(lib_ref.len(), 1);
+        assert_eq!(
+            lib_ref[0].target,
+            Resolution::InternalResolved {
+                module: ModuleIdx(0)
+            }
+        );
+        assert_eq!(lib_ref[0].scope, Scope::Test);
+    }
+
+    #[test]
+    fn msbuild_imports_properties_and_update_remove() {
+        let props = r#"<Project>
+  <Import Project="$(MSBuildThisFileDirectory)eng/Common.props" />
+  <Import Project="eng/$(Missing).props" />
+  <Import Project="$(MSBuildThisFileDirectory)eng/NotRead.props" />
+</Project>"#;
+        let common = r#"<Project>
+  <PropertyGroup>
+    <ProjectType Condition="'$(ProjectType)' == ''">Library</ProjectType>
+    <Company>Acme</Company>
+    <PackageId>$(Company).$(MSBuildProjectName)</PackageId>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="MinVer" Version="5.0.0" PrivateAssets="all" />
+    <PackageReference Include="Removed.Pkg" Version="1.0" />
+  </ItemGroup>
+</Project>"#;
+        let targets = r#"<Project>
+  <Import Project="$(MSBuildThisFileDirectory)eng/$(ProjectType).targets" />
+</Project>"#;
+        let lib_targets = r#"<Project>
+  <ItemGroup>
+    <PackageReference Update="MinVer" Version="6.0.0" />
+    <PackageReference Remove="Removed.Pkg" />
+  </ItemGroup>
+</Project>"#;
+        let proj = r#"<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><ProjectType>Library</ProjectType></PropertyGroup>
+</Project>"#;
+        let o = run(&[
+            file("Directory.Build.props", props),
+            file("eng/Common.props", common),
+            file("Directory.Build.targets", targets),
+            file("eng/Library.targets", lib_targets),
+            file("src/Core/Core.csproj", proj),
+        ]);
+        assert_eq!(pubs(&o), ["nuget:acme.core"]);
+        assert_eq!(o.publications[0].confidence, Confidence::Inferred);
+        let mv = one(&o, Ecosystem::Nuget, "MinVer", DepSource::Declared);
+        assert_eq!(mv.constraint, Some(constraint("6.0.0", true)));
+        assert_eq!(mv.scope, Scope::Build);
+        assert!(dep(&o, Ecosystem::Nuget, "Removed.Pkg").is_empty());
+        let msgs: Vec<&str> = o.diagnostics.iter().map(|d| d.message.as_str()).collect();
+        assert!(msgs.iter().any(|m| m.contains("$(Missing)")), "{msgs:#?}");
+        assert!(
+            msgs.iter().any(|m| m.contains("NotRead.props")),
+            "{msgs:#?}"
+        );
+    }
+
+    /// dotnet/orleans' layout: `$(SourceRoot)` is set in the root
+    /// `Directory.Build.props`; `test/` has its own `Directory.Build.*` that
+    /// chain to the parent through the SDK's `_DirectoryBuild*File` names
+    /// and `Path.Combine`; the root `Directory.Build.targets` adds analyzer
+    /// references through `$(SourceRoot)`, only for projects that opt in
+    /// with `<CodeGen>true</CodeGen>`.
+    fn orleans_like() -> Vec<SourceFile> {
+        const PARENT_PROPS: &str = r#"<Project>
+  <PropertyGroup>
+    <_ParentDirectoryBuildPropsPath Condition="'$(_DirectoryBuildPropsFile)' != ''">$([System.IO.Path]::Combine('..', '$(_DirectoryBuildPropsFile)'))</_ParentDirectoryBuildPropsPath>
+  </PropertyGroup>
+  <Import Project="$(_ParentDirectoryBuildPropsPath)" Condition="Exists('$(_ParentDirectoryBuildPropsPath)')"/>
+</Project>"#;
+        const PARENT_TARGETS: &str = r#"<Project>
+  <PropertyGroup>
+    <_ParentDirectoryBuildTargetsPath Condition="'$(_DirectoryBuildTargetsFile)' != ''">$([System.IO.Path]::Combine('..', '$(_DirectoryBuildTargetsFile)'))</_ParentDirectoryBuildTargetsPath>
+  </PropertyGroup>
+  <Import Project="$(_ParentDirectoryBuildTargetsPath)" Condition="Exists('$(_ParentDirectoryBuildTargetsPath)')"/>
+</Project>"#;
+        vec![
+            file(
+                "Directory.Build.props",
+                r#"<Project>
+  <PropertyGroup>
+    <SourceRoot>$(MSBuildThisFileDirectory)</SourceRoot>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(SourceRoot)src/Abs/Abs.csproj" />
+    <PackageReference Include="Late.Pkg" Condition="'$(CodeGen)' == 'true'" />
+  </ItemGroup>
+</Project>"#,
+            ),
+            file(
+                "Directory.Build.targets",
+                r#"<Project>
+  <ItemGroup>
+    <ProjectReference Include="$(SourceRoot)src/Gen/Gen.csproj" OutputItemType="Analyzer" Condition="'$(CodeGen)' == 'true'" />
+  </ItemGroup>
+</Project>"#,
+            ),
+            file("test/Directory.Build.props", PARENT_PROPS),
+            file("test/Directory.Build.targets", PARENT_TARGETS),
+            file("src/Abs/Abs.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"/>"),
+            file("src/Gen/Gen.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"/>"),
+            file(
+                "src/Lib/Lib.csproj",
+                "<Project Sdk=\"Microsoft.NET.Sdk\">
+<PropertyGroup><CodeGen>true</CodeGen></PropertyGroup><ItemGroup>
+  <ProjectReference Include=\"$(SourceRoot)src\\Abs\\Abs.csproj\" />
+</ItemGroup></Project>",
+            ),
+            file(
+                "test/Lib.Tests/Lib.Tests.csproj",
+                "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup>
+  <ProjectReference Include=\"$(SourceRoot)src\\Lib\\Lib.csproj\" />
+</ItemGroup></Project>",
+            ),
+            // A snippet tree that does not chain to the root: `$(SourceRoot)`
+            // is not defined there, so its references stay unresolved.
+            file(
+                "docs/Directory.Build.props",
+                "<Project><PropertyGroup><Nullable>enable</Nullable></PropertyGroup></Project>",
+            ),
+            file(
+                "docs/snip/Snip.csproj",
+                r#"<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><CodeGen>True</CodeGen></PropertyGroup><ItemGroup>
+  <ProjectReference Include="$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\'))src\Lib\Lib.csproj" />
+  <ProjectReference Include="$(SourceRoot)src\Lib\Lib.csproj" />
+  <ProjectReference Include="$([System.IO.Path]::GetFullPath('..\..\src\Lib\Lib.csproj'))" />
+  <ProjectReference Include="$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\..\'))src\Lib\Lib.csproj" />
+  <ProjectReference Include="$([System.Environment]::GetEnvironmentVariable('ROOT'))src\Lib\Lib.csproj" />
+  <ProjectReference Include="$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)..\..\').Replace('x','y'))src\Lib\Lib.csproj" />
+</ItemGroup></Project>"#,
+            ),
+        ]
+    }
+
+    /// Item conditions are decided only when every property they read is
+    /// known: an undecided conditional assignment (Radarr's
+    /// `EndsWith('.Test')`) or an SDK default (`IsPackable`) keeps the item.
+    #[test]
+    fn msbuild_item_conditions_drop_only_definitely_false_items() {
+        let o = run(&[
+            file(
+                "Directory.Build.props",
+                r#"<Project>
+  <PropertyGroup>
+    <TestProject>false</TestProject>
+    <TestProject Condition="$(MSBuildProjectName.EndsWith('.Test'))">true</TestProject>
+    <Gen Condition="'$(Gen)' == ''">false</Gen>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(TestProject)'=='true'">
+    <PackageReference Include="NUnit" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(IsPackable)' == 'true'">
+    <PackageReference Include="SourceLink" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(AssemblyName)' != 'App.Test'">
+    <PackageReference Include="NotInTests" />
+  </ItemGroup>
+  <ItemGroup Condition=" '$(MSBuildProjectName)' != 'App.Test' AND '$(Configuration)' == 'Debug' ">
+    <PackageReference Include="Analyzers" />
+  </ItemGroup>
+</Project>"#,
+            ),
+            file(
+                "Directory.Build.targets",
+                r#"<Project>
+  <ItemGroup>
+    <PackageReference Include="Gen.Pkg" Condition=" '$(Gen)' == 'true' " />
+    <PackageReference Include="Multi" Condition="'$(TargetFramework)' == 'net8.0'" />
+  </ItemGroup>
+</Project>"#,
+            ),
+            file(
+                "App/App.csproj",
+                "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><Gen>true</Gen></PropertyGroup></Project>",
+            ),
+            file(
+                "App.Test/App.Test.csproj",
+                "<Project Sdk=\"Microsoft.NET.Sdk\"/>",
+            ),
+        ]);
+        let owners = |name: &str| -> Vec<String> {
+            dep(&o, Ecosystem::Nuget, name)
+                .into_iter()
+                .map(|d| o.modules[d.module.0 as usize].name.clone().unwrap())
+                .collect()
+        };
+        assert_eq!(owners("nunit"), ["App", "App.Test"]);
+        assert_eq!(owners("sourcelink"), ["App", "App.Test"]);
+        assert_eq!(owners("multi"), ["App", "App.Test"]);
+        // `Gen` defaults to false and only App sets it.
+        assert_eq!(owners("gen.pkg"), ["App"]);
+        // `AssemblyName` defaults to the project name.
+        assert_eq!(owners("notintests"), ["App"]);
+        // `MSBuildProjectName` is known; `Configuration` is not.
+        assert_eq!(owners("analyzers"), ["App"]);
+    }
+
+    #[test]
+    fn msbuild_nested_directory_build_files_chain_to_the_parent() {
+        let o = run(&orleans_like());
+        let names: Vec<_> = o.modules.iter().map(|m| m.name.clone().unwrap()).collect();
+        assert_eq!(names, ["Abs", "Gen", "Lib", "Lib.Tests", "Snip"]);
+        let m = |name: &str| Resolution::InternalResolved {
+            module: ModuleIdx(names.iter().position(|n| n == name).unwrap() as u32),
+        };
+        let owner = |d: &Dependency| names[d.module.0 as usize].as_str();
+
+        // The project-file reference resolves whether the project's nearest
+        // `Directory.Build.props` is the root one (src/Lib) or a nested one
+        // that chains to it (test/Lib.Tests).
+        let lib: Vec<_> = dep(&o, Ecosystem::Nuget, "Lib")
+            .into_iter()
+            .filter(|d| d.provenance.path == "test/Lib.Tests/Lib.Tests.csproj")
+            .collect();
+        assert_eq!(lib.len(), 1);
+        assert_eq!(lib[0].raw_name, "//src\\Lib\\Lib.csproj");
+        assert_eq!((owner(lib[0]), &lib[0].target), ("Lib.Tests", &m("Lib")));
+        let abs: Vec<_> = dep(&o, Ecosystem::Nuget, "Abs")
+            .into_iter()
+            .filter(|d| d.provenance.path == "src/Lib/Lib.csproj")
+            .collect();
+        assert_eq!(abs.len(), 1);
+        assert_eq!(abs[0].target, m("Abs"));
+
+        // Root props items and root targets items reach the same projects,
+        // with `$(SourceRoot)` resolved on both paths.
+        let by_file = |name: &str, path: &str| -> Vec<&str> {
+            dep(&o, Ecosystem::Nuget, name)
+                .into_iter()
+                .filter(|d| d.provenance.path == path && owner(d) != "Snip")
+                .map(|d| {
+                    assert_eq!(d.target, m(name), "{d:#?}");
+                    owner(d)
+                })
+                .collect()
+        };
+        // Abs itself and Gen itself are skipped: a project never references
+        // itself.
+        assert_eq!(
+            by_file("Abs", "Directory.Build.props"),
+            ["Gen", "Lib", "Lib.Tests"]
+        );
+        // The targets reference is conditional: only Lib (and Snip, below)
+        // set `CodeGen`, and a property some file sets is empty where it is
+        // not set, so Abs and Lib.Tests do not get it.
+        assert_eq!(by_file("Gen", "Directory.Build.targets"), ["Lib"]);
+        // MSBuild evaluates every property before any item: a root props
+        // item sees `CodeGen` that the project body sets later.
+        let late: Vec<&str> = dep(&o, Ecosystem::Nuget, "Late.Pkg")
+            .into_iter()
+            .map(owner)
+            .collect();
+        assert_eq!(late, ["Lib"]);
+        // Snip reaches the root targets but not the root props, so
+        // `$(SourceRoot)` is undefined there, as in MSBuild: unresolved.
+        let snip_gen: Vec<_> = dep(&o, Ecosystem::Nuget, "Gen")
+            .into_iter()
+            .filter(|d| owner(d) == "Snip")
+            .collect();
+        assert_eq!(snip_gen.len(), 1);
+        assert_eq!(snip_gen[0].raw_name, "$(SourceRoot)src/Gen/Gen.csproj");
+        assert!(matches!(snip_gen[0].target, Resolution::Unresolved { .. }));
+        let gen_scope = dep(&o, Ecosystem::Nuget, "Gen")
+            .into_iter()
+            .all(|d| d.scope >= Scope::Build);
+        assert!(gen_scope);
+        let msgs: Vec<&str> = o.diagnostics.iter().map(|d| d.message.as_str()).collect();
+        assert!(
+            msgs.iter().any(|m| m.contains("names the project itself")),
+            "{msgs:#?}"
+        );
+
+        // docs/: no chain to the root, so only pure functions of the file's
+        // own location resolve.
+        let snip: Vec<_> = o
+            .dependencies
+            .iter()
+            .filter(|d| d.provenance.path == "docs/snip/Snip.csproj")
+            .collect();
+        assert_eq!(snip.len(), 6);
+        assert_eq!(
+            snip[0].target,
+            m("Lib"),
+            "rooted GetFullPath: {:#?}",
+            snip[0]
+        );
+        for d in &snip[1..] {
+            assert_eq!(
+                d.target,
+                Resolution::Unresolved {
+                    reason: "project reference outside the snapshot or computed".into()
+                },
+                "{d:#?}"
+            );
+            assert!(d.raw_name.contains("$("), "left raw: {d:#?}");
+        }
+    }
+
+    #[test]
+    fn msbuild_import_directory_build_targets_switch() {
+        let mut files = orleans_like();
+        files.push(file(
+            "test/Off/Off.csproj",
+            r#"<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><ImportDirectoryBuildTargets>false</ImportDirectoryBuildTargets></PropertyGroup>
+</Project>"#,
+        ));
+        let o = run(&files);
+        let names: Vec<_> = o.modules.iter().map(|m| m.name.clone().unwrap()).collect();
+        let off = names.iter().position(|n| n == "Off").unwrap();
+        let rows: Vec<_> = o
+            .dependencies
+            .iter()
+            .filter(|d| d.module.0 as usize == off)
+            .map(|d| (d.provenance.path.as_str(), d.coordinate.name.as_str()))
+            .collect();
+        // Props still chain to the root; targets are switched off.
+        assert_eq!(rows, [("Directory.Build.props", "abs")]);
+    }
+
+    #[test]
+    fn msbuild_pure_property_functions() {
+        let mut props = HashMap::new();
+        for (k, v) in [("dir", "/a/b/"), ("file", "X.props"), ("rel", "c")] {
+            props.insert(
+                k.to_string(),
+                Prop {
+                    value: v.into(),
+                    file: None,
+                    line: 0,
+                    unresolved: false,
+                    uncertain: false,
+                },
+            );
+        }
+        let ev = |s: &str| interp(s, &props);
+        let ok = |s: &str| (s.to_string(), true);
+        assert_eq!(
+            ev("$([System.IO.Path]::Combine('..', '$(File)'))"),
+            ok("../X.props")
+        );
+        assert_eq!(
+            ev("$([System.IO.Path]::Combine($(Dir), 'x', '/abs', 'y'))"),
+            ok("/abs/y")
+        );
+        assert_eq!(
+            ev("$([System.IO.Path]::GetFullPath('$(Dir)..\\c'))"),
+            ok("/a/c")
+        );
+        assert_eq!(
+            ev("$([MSBuild]::NormalizeDirectory('$(Dir)', '..', 'd'))"),
+            ok("/a/d/")
+        );
+        assert_eq!(ev("$([MSBuild]::EnsureTrailingSlash('$(Rel)'))"), ok("c/"));
+        // Computed or host-dependent: left raw, unresolved.
+        for raw in [
+            "$([System.IO.Path]::GetFullPath('$(Rel)'))",
+            "$([System.IO.Path]::GetFullPath('$(Dir)..\\..\\..\\'))",
+            "$([System.IO.Path]::Combine('$(Missing)', 'x'))",
+            "$([System.IO.Path]::Combine($(Dir)x, 'y'))",
+            "$([System.Environment]::GetEnvironmentVariable('HOME'))",
+            "$([MSBuild]::GetDirectoryNameOfFileAbove('$(Dir)', 'x'))",
+            "$([System.IO.Path]::Combine('a', 'b').Replace('a', 'c'))",
+            "$([System.IO.Path]::Combine('a, 'b'))",
+            "$(Dir.TrimEnd('/'))",
+        ] {
+            assert_eq!(ev(raw), (raw.to_string(), false), "{raw}");
+        }
+    }
+
+    #[test]
+    fn msbuild_import_cycles_and_depth() {
+        let a = r#"<Project><Import Project="b.props" /></Project>"#;
+        let b = r#"<Project><Import Project="a.props" /></Project>"#;
+        let o = run(&[
+            file("a.props", a),
+            file("b.props", b),
+            file(
+                "Directory.Build.props",
+                r#"<Project><Import Project="a.props" /></Project>"#,
+            ),
+            file("P.csproj", "<Project/>"),
+        ]);
+        assert_eq!(o.modules.len(), 1);
+        let files: Vec<SourceFile> = (0..10)
+            .map(|i| {
+                file(
+                    &format!("p{i}.props"),
+                    &format!("<Project><Import Project=\"p{}.props\" /></Project>", i + 1),
+                )
+            })
+            .chain([
+                file(
+                    "Directory.Build.props",
+                    "<Project><Import Project=\"p0.props\" /></Project>",
+                ),
+                file("P.csproj", "<Project/>"),
+            ])
+            .collect();
+        let tight = Limits {
+            max_indirection: 3,
+            ..Limits::DEFAULT
+        };
+        let o = run_with(&files, &tight);
+        assert!(o.diagnostics.iter().any(|d| d.code == DiagCode::DepthCap));
+    }
+
+    #[test]
+    fn fsproj_references_csproj() {
+        let fs = r#"<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <PackageReference Include="FSharp.Core" Version="8.0.200" />
+    <ProjectReference Include="../Core/Core.csproj" />
+  </ItemGroup>
+</Project>"#;
+        let o = run(&[
+            file("src/Core/Core.csproj", "<Project/>"),
+            file("src/Intro.FSharp/Intro.FSharp.fsproj", fs),
+        ]);
+        assert_eq!(o.modules.len(), 2);
+        assert!(o.modules.iter().all(|m| m.ecosystem == Ecosystem::Nuget));
+        assert_eq!(pubs(&o), ["nuget:core", "nuget:intro.fsharp"]);
+        let core = one(&o, Ecosystem::Nuget, "Core", DepSource::Declared);
+        assert_eq!(core.module, ModuleIdx(1));
+        assert_eq!(
+            core.target,
+            Resolution::InternalResolved {
+                module: ModuleIdx(0)
+            }
+        );
+        assert_eq!(
+            one(&o, Ecosystem::Nuget, "FSharp.Core", DepSource::Declared).constraint,
+            Some(constraint("8.0.200", true))
+        );
+    }
+
+    #[test]
+    fn explicit_package_ids_set_the_repo_convention() {
+        let named = |id: &str| {
+            format!(
+                "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup>\n    <Authors>Team</Authors>\n    <PackageId>{id}</PackageId>\n    <PackageLicenseExpression>MIT</PackageLicenseExpression>\n  </PropertyGroup>\n</Project>"
+            )
+        };
+        let plain = "<Project Sdk=\"Microsoft.NET.Sdk\"/>";
+        // jellyfin's shape: the shipped projects carry a PackageId and
+        // metadata; the application libraries carry neither.
+        let o = run(&[
+            file(
+                "MediaBrowser.Model/MediaBrowser.Model.csproj",
+                &named("Jellyfin.Model"),
+            ),
+            file(
+                "Jellyfin.Data/Jellyfin.Data.csproj",
+                &named("Jellyfin.Data"),
+            ),
+            file("Jellyfin.Api/Jellyfin.Api.csproj", plain),
+            file(
+                "Jellyfin.Tool/Jellyfin.Tool.csproj",
+                "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><IsPackable>true</IsPackable></PropertyGroup></Project>",
+            ),
+            file(
+                "Jellyfin.Meta/Jellyfin.Meta.csproj",
+                "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><Authors>Team</Authors></PropertyGroup></Project>",
+            ),
+        ]);
+        assert_eq!(
+            pubs(&o),
+            [
+                "nuget:jellyfin.model",
+                "nuget:jellyfin.data",
+                "nuget:jellyfin.tool",
+                "nuget:jellyfin.meta"
+            ]
+        );
+        assert!(
+            o.diagnostics
+                .iter()
+                .any(|d| d.provenance.path == "Jellyfin.Api/Jellyfin.Api.csproj"
+                    && d.message.ends_with("; no publication"))
+        );
+        // The module is still there, so references to it still resolve.
+        assert!(
+            o.modules
+                .iter()
+                .any(|m| m.name.as_deref() == Some("Jellyfin.Api"))
+        );
+
+        // Metadata inherited from Directory.Build.props reaches every
+        // project, so nothing is dropped.
+        let o = run(&[
+            file(
+                "Directory.Build.props",
+                "<Project><PropertyGroup><Authors>Team</Authors></PropertyGroup></Project>",
+            ),
+            file("A/A.csproj", &named("Org.A")),
+            file("B/B.csproj", plain),
+        ]);
+        assert_eq!(pubs(&o), ["nuget:org.a", "nuget:b"]);
+
+        // An inherited PackageId is not a per-project convention.
+        let o = run(&[
+            file(
+                "Directory.Build.props",
+                "<Project><PropertyGroup><PackageId>Org.$(MSBuildProjectName)</PackageId></PropertyGroup></Project>",
+            ),
+            file("A/A.csproj", plain),
+            file("B/B.csproj", plain),
+        ]);
+        assert_eq!(pubs(&o), ["nuget:org.a", "nuget:org.b"]);
+
+        // No PackageId anywhere: inferred ids publish as before.
+        let o = run(&[file("A/A.csproj", plain), file("B/B.csproj", plain)]);
+        assert_eq!(pubs(&o), ["nuget:a", "nuget:b"]);
+    }
+
+    #[test]
+    fn applications_fuzzers_and_tools_do_not_publish() {
+        let exe = "<Project><PropertyGroup><OutputType>Exe</OutputType></PropertyGroup></Project>";
+        let tool = "<Project><PropertyGroup><OutputType>Exe</OutputType><PackAsTool>true</PackAsTool></PropertyGroup></Project>";
+        let o = run(&[
+            file("src/Server/Server.csproj", exe),
+            file("src/Tool/Tool.csproj", tool),
+            file("fuzz/Api.Fuzz/Api.Fuzz.csproj", "<Project/>"),
+            file("test/AotTestApp/AotTestApp.csproj", "<Project/>"),
+        ]);
+        assert_eq!(o.modules.len(), 4);
+        assert_eq!(pubs(&o), ["nuget:tool"]);
+    }
+
+    #[test]
+    fn packages_config_and_lock_json() {
+        let cfg = r#"<?xml version="1.0" encoding="utf-8"?>
+<packages>
+  <package id="Newtonsoft.Json" version="12.0.1" targetFramework="net472" />
+  <package id="StyleCop.Analyzers" version="1.1.118" developmentDependency="true" />
+</packages>"#;
+        let lock = r#"{
+  "version": 1,
+  "dependencies": {
+    "net8.0": {
+      "Serilog": { "type": "Direct", "requested": "[3.1.1, )", "resolved": "3.1.1" },
+      "System.Memory": { "type": "Transitive", "resolved": "4.5.5" },
+      "Other.Project": { "type": "Project" }
+    },
+    "net6.0": {
+      "Serilog": { "type": "Direct", "requested": "[3.1.1, )", "resolved": "3.1.1" }
+    }
+  }
+}"#;
+        let o = run(&[
+            file("Legacy/Legacy.csproj", "<Project ToolsVersion=\"15.0\" />"),
+            file("Legacy/packages.config", cfg),
+            file("App/packages.lock.json", lock),
+        ]);
+        assert_eq!(o.modules.len(), 2);
+        let nj = one(&o, Ecosystem::Nuget, "Newtonsoft.Json", DepSource::Declared);
+        assert_eq!(nj.module, ModuleIdx(0));
+        assert_eq!(nj.constraint, Some(constraint("12.0.1", true)));
+        assert_eq!(nj.provenance.line, Some(3));
+        assert_eq!(
+            one(
+                &o,
+                Ecosystem::Nuget,
+                "StyleCop.Analyzers",
+                DepSource::Declared
+            )
+            .scope,
+            Scope::Dev
+        );
+        let s = one(&o, Ecosystem::Nuget, "serilog", DepSource::Locked);
+        assert_eq!(s.locked_version.as_deref(), Some("3.1.1"));
+        assert_eq!(s.module, ModuleIdx(1));
+        assert_eq!(dep(&o, Ecosystem::Nuget, "System.Memory").len(), 1);
+        assert!(dep(&o, Ecosystem::Nuget, "Other.Project").is_empty());
+        // Lock rows cite their `"<Id>": {` line under the first framework
+        // (in key order) that pins that version.
+        assert_eq!(s.provenance.line, Some(10));
+        assert_eq!(
+            dep(&o, Ecosystem::Nuget, "System.Memory")[0]
+                .provenance
+                .line,
+            Some(6)
+        );
+
+        let o = run(&[file("X/packages.lock.json", "{ not json")]);
+        assert!(o.diagnostics.iter().any(|d| d.code == DiagCode::ParseError));
+    }
+
+    #[test]
+    fn caps_and_bad_input() {
+        // Non-UTF-8.
+        let mut bad = file("pyproject.toml", "");
+        bad.bytes = b"[project]\nname = \"\xff\"\n".to_vec();
+        let o = run(&[bad]);
+        assert!(o.diagnostics.iter().any(|d| d.code == DiagCode::NotUtf8));
+
+        // Deep nesting: TOML and XML.
+        let deep_toml = format!(
+            "[project]\ndependencies = {}{}\n",
+            "[".repeat(200),
+            "]".repeat(200)
+        );
+        let o = run(&[file("pyproject.toml", &deep_toml)]);
+        assert!(o.diagnostics.iter().any(|d| d.code == DiagCode::DepthCap));
+        let deep_xml = format!(
+            "<Project>{}{}</Project>",
+            "<a>".repeat(200),
+            "</a>".repeat(200)
+        );
+        let o = run(&[file("P.csproj", &deep_xml)]);
+        assert!(o.diagnostics.iter().any(|d| d.code == DiagCode::DepthCap));
+
+        // Facts per file.
+        let reqs: String = (0..50).map(|i| format!("pkg{i}\n")).collect();
+        let tight = Limits {
+            max_facts_per_file: 10,
+            ..Limits::DEFAULT
+        };
+        let o = run_with(&[file("requirements.txt", &reqs)], &tight);
+        assert!(o.dependencies.len() <= 10);
+        assert_eq!(
+            o.diagnostics
+                .iter()
+                .filter(|d| d.code == DiagCode::CountCap)
+                .count(),
+            1
+        );
+
+        // Size cap re-checked in the parser.
+        let tiny = Limits {
+            max_manifest_bytes: 4,
+            ..Limits::DEFAULT
+        };
+        let o = run_with(&[file("requirements.txt", "requests\n")], &tiny);
+        assert!(o.diagnostics.iter().any(|d| d.code == DiagCode::SizeCap));
+        assert!(o.dependencies.is_empty());
+    }
+
+    /// Every prefix of every fixture parses without panicking.
+    #[test]
+    fn no_panic_on_truncated_input() {
+        let mut fixtures: Vec<SourceFile> = dotnet_fixture();
+        fixtures.extend([
+            file("pyproject.toml", "[project]\nname = \"x\"\ndependencies = [\"a>=1\", 'b']\n[tool.poetry.dependencies]\nc = { version = \"^1\" }\nml = \"\"\"\nx\"\"\"\nu = \"\\u00e9\"\n"),
+            file("setup.cfg", "[metadata]\nname = n\n[options]\ninstall_requires =\n  a\n"),
+            file("setup.py", "setup(name='é', install_requires=[\"a\", r'''b''', f\"{x}\"])\n"),
+            file("requirements.txt", "-r other.txt\n-e ../x\nfoo[bar]>=1 ; python_version<'3' \\\n --hash=sha256:00\n"),
+            file("uv.lock", "[[package]]\nname = \"a\"\nversion = \"1\"\nsource = { editable = \".\" }\ndependencies = [{ name = \"b\" }]\n"),
+            file("P/packages.lock.json", "{\"dependencies\":{\"net8.0\":{\"A\":{\"type\":\"Direct\",\"resolved\":\"1.0\"}}}}"),
+            file("Q/packages.config", "<packages><package id=\"A\" version=\"1\"/></packages>"),
+        ]);
+        for f in &fixtures {
+            for n in 0..=f.bytes.len() {
+                let mut g = f.clone();
+                g.bytes.truncate(n);
+                let _ = run(&[g]);
+            }
+        }
+    }
+
+    /// Run over T0's default branches:
+    /// `LANTERNFISH_T0_MANIFEST=<data-dir>/manifests/T0.json
+    ///  cargo test -p lanternfish-deps --release t0_counts -- --ignored --nocapture`.
+    /// With `LANTERNFISH_T0_OUT=<file.json>` the summary is also written there.
+    #[test]
+    #[ignore = "needs LANTERNFISH_T0_MANIFEST and the T0 mirrors"]
+    fn t0_counts() {
+        use std::collections::BTreeMap;
+        let Ok(path) = std::env::var("LANTERNFISH_T0_MANIFEST") else {
+            eprintln!("LANTERNFISH_T0_MANIFEST not set; skipping");
+            return;
+        };
+        let manifest = lanternfish_core::Manifest::load(&path).expect("manifest");
+        let parser = PythonDotnetParser;
+        let parsers: [&dyn EcosystemParser; 1] = [&parser];
+        let mut per_eco: BTreeMap<String, [usize; 3]> = BTreeMap::new();
+        let mut diags: BTreeMap<String, usize> = BTreeMap::new();
+        let mut diag_list: Vec<String> = Vec::new();
+        let mut resolutions: BTreeMap<String, usize> = BTreeMap::new();
+        let mut sources: BTreeMap<String, usize> = BTreeMap::new();
+        let mut files = 0usize;
+        let mut publishers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut dependents: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
+        let watch = [
+            "nuget:newtonsoft.json",
+            "nuget:polly",
+            "nuget:npgsql",
+            "pypi:requests",
+            "pypi:flask",
+        ];
+        for repo in &manifest.repos {
+            let Some(rf) = crate::default_ref(repo) else {
+                continue;
+            };
+            let res =
+                crate::extract_snapshot(repo, rf, &parsers, &Limits::DEFAULT).expect("extract");
+            files += res.files_read.values().sum::<usize>();
+            let o = &res.output;
+            for m in &o.modules {
+                per_eco.entry(m.ecosystem.to_string()).or_default()[0] += 1;
+            }
+            for p in &o.publications {
+                per_eco
+                    .entry(p.coordinate.ecosystem.to_string())
+                    .or_default()[1] += 1;
+                publishers
+                    .entry(p.coordinate.to_string())
+                    .or_default()
+                    .push(format!(
+                        "{} ({})",
+                        repo.repo_id, o.modules[p.module.0 as usize].manifest_path
+                    ));
+            }
+            for d in &o.dependencies {
+                per_eco
+                    .entry(d.coordinate.ecosystem.to_string())
+                    .or_default()[2] += 1;
+                let kind = match &d.target {
+                    Resolution::Pending => "pending",
+                    Resolution::InternalResolved { .. } => "internal-resolved",
+                    Resolution::Unresolved { .. } => "unresolved",
+                    _ => "other",
+                };
+                *resolutions
+                    .entry(format!("{}:{kind}", d.coordinate.ecosystem))
+                    .or_default() += 1;
+                *sources
+                    .entry(format!("{}:{:?}", d.coordinate.ecosystem, d.source))
+                    .or_default() += 1;
+                let c = d.coordinate.to_string();
+                if watch.contains(&c.as_str()) {
+                    dependents
+                        .entry(c)
+                        .or_default()
+                        .entry(repo.repo_id.clone())
+                        .or_default()
+                        .push(format!("{:?}/{:?}", d.source, d.scope));
+                }
+            }
+            for d in &o.diagnostics {
+                *diags.entry(format!("{:?}", d.code)).or_default() += 1;
+                diag_list.push(format!(
+                    "{:?} {}: {}",
+                    d.code,
+                    d.provenance.cite(&res.snapshot),
+                    d.message
+                ));
+            }
+        }
+        let watched: BTreeMap<&str, serde_json::Value> = watch
+            .iter()
+            .map(|w| {
+                (
+                    *w,
+                    serde_json::json!({
+                        "publishers": publishers.get(*w).cloned().unwrap_or_default(),
+                        "dependents": dependents.get(*w).cloned().unwrap_or_default(),
+                    }),
+                )
+            })
+            .collect();
+        let tests_publishing: Vec<&String> = publishers
+            .keys()
+            .filter(|k| k.ends_with(".tests") || k.ends_with(".test"))
+            .collect();
+        let summary = serde_json::json!({
+            "files_read": files,
+            "per_ecosystem_modules_publications_dependencies": per_eco,
+            "diagnostics_by_code": diags,
+            "diagnostics": diag_list,
+            "resolutions": resolutions,
+            "sources": sources,
+            "watched": watched,
+            "test_projects_publishing": tests_publishing,
+            "publications": publishers,
+        });
+        let text = serde_json::to_string_pretty(&summary).expect("json");
+        if let Ok(out) = std::env::var("LANTERNFISH_T0_OUT") {
+            std::fs::write(&out, &text).expect("write summary");
+        }
+        println!("{text}");
+    }
+}

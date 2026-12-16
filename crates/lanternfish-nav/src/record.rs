@@ -1,0 +1,630 @@
+//! The nav record of one `(blob, grammar)`: what one parse produced
+//! (docs/design/nav.md §4.1), and its byte encoding (§4.5).
+//!
+//! A record is a pure function of `(grammar, content, nav scheme)`, except
+//! for the two statuses only the supervisor writes: `timeout` (the
+//! wall-clock backstop, residual N-R1) and `crash`. It holds no path, ref,
+//! repo or occurrence count.
+//!
+//! Encoding, all integers LEB128 varints unless noted:
+//!
+//! ```text
+//! status        u8
+//! flags         u8         bit 0: has_errors; other bits zero
+//! [backstop_ms]            only for status `timeout`
+//! n_defs, then n x { start delta from the previous def's start, len, kind u8 }
+//! n_noncode, then n x { start delta from the previous span's end, len, class u8 }
+//! n_errors, then n x { start delta from the previous span's end, len }
+//! crc           u32 LE     CRC-32 of every byte before it
+//! ```
+//!
+//! [`NavRecord::decode`] rejects anything [`NavRecord::encode`] would not
+//! write: a bad CRC, an unknown status, kind or class, a set flag bit,
+//! out-of-order, overlapping, empty or out-of-bounds ranges against the
+//! content length, lists on a failure status, defs inside error regions,
+//! and trailing bytes.
+
+use std::fmt;
+
+use crate::crc::crc32;
+
+/// What a definition defines. The `u8` codes are part of the record
+/// encoding and never change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum DefKind {
+    Function = 0,
+    Method = 1,
+    Class = 2,
+    Interface = 3,
+    Type = 4,
+    Module = 5,
+    Macro = 6,
+    Constant = 7,
+    Variable = 8,
+    Field = 9,
+    Enum = 10,
+}
+
+impl DefKind {
+    /// Every kind, in code order.
+    pub const ALL: [DefKind; 11] = [
+        DefKind::Function,
+        DefKind::Method,
+        DefKind::Class,
+        DefKind::Interface,
+        DefKind::Type,
+        DefKind::Module,
+        DefKind::Macro,
+        DefKind::Constant,
+        DefKind::Variable,
+        DefKind::Field,
+        DefKind::Enum,
+    ];
+
+    /// The name used in responses and in `@definition.<name>` captures.
+    pub const fn name(self) -> &'static str {
+        match self {
+            DefKind::Function => "function",
+            DefKind::Method => "method",
+            DefKind::Class => "class",
+            DefKind::Interface => "interface",
+            DefKind::Type => "type",
+            DefKind::Module => "module",
+            DefKind::Macro => "macro",
+            DefKind::Constant => "constant",
+            DefKind::Variable => "variable",
+            DefKind::Field => "field",
+            DefKind::Enum => "enum",
+        }
+    }
+
+    /// The kind named by a capture's suffix (`definition.<suffix>`).
+    pub fn from_name(name: &str) -> Option<DefKind> {
+        DefKind::ALL.into_iter().find(|k| k.name() == name)
+    }
+
+    fn from_code(code: u8) -> Option<DefKind> {
+        DefKind::ALL.into_iter().find(|k| *k as u8 == code)
+    }
+}
+
+/// One definition: the byte range of its `@name` capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Def {
+    pub start: u32,
+    pub len: u32,
+    pub kind: DefKind,
+}
+
+/// The class of a non-code span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum SpanClass {
+    Comment = 0,
+    String = 1,
+}
+
+impl SpanClass {
+    /// The role name (`comment`, `string`).
+    pub const fn name(self) -> &'static str {
+        match self {
+            SpanClass::Comment => "comment",
+            SpanClass::String => "string",
+        }
+    }
+}
+
+/// A comment or string span (merged, sorted, disjoint).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct NonCode {
+    pub start: u32,
+    pub len: u32,
+    pub class: SpanClass,
+}
+
+/// A parse-error region, widened to whole lines (merged, sorted, disjoint).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ErrorSpan {
+    pub start: u32,
+    pub len: u32,
+}
+
+/// The outcome of one `(blob, grammar)`. Every status but `Ok` makes all
+/// of that blob's rows `unparsed` with [`Status::reason`] as the reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Status {
+    /// Parsed; defs, comment and string spans and error regions apply.
+    Ok,
+    /// Over `NavLimits::max_file_bytes`.
+    TooLarge,
+    /// A line over `NavLimits::max_line_bytes`.
+    LongLines,
+    /// Bracket, indent or preprocessor nesting over `NavLimits::max_nesting`.
+    TooDeep,
+    /// The deterministic parse-work budget ran out.
+    ParseBudget,
+    /// The tree-size or query-work budget ran out (or the query match limit
+    /// was exceeded): partial results are discarded, never kept.
+    NodeBudget,
+    /// The supervisor's wall-clock backstop killed the worker twice
+    /// (nondeterministic, residual N-R1). Records the backstop it ran under.
+    Timeout { backstop_ms: u32 },
+    /// The worker died on this blob twice, the second time alone in a
+    /// fresh worker.
+    Crash,
+    /// The grammar could not be loaded by this binary (ABI outside 13-15).
+    /// Served as `unsupported_language`.
+    GrammarUnavailable,
+}
+
+impl Status {
+    const fn code(self) -> u8 {
+        match self {
+            Status::Ok => 0,
+            Status::TooLarge => 1,
+            Status::LongLines => 2,
+            Status::TooDeep => 3,
+            Status::ParseBudget => 4,
+            Status::NodeBudget => 5,
+            Status::Timeout { .. } => 6,
+            Status::Crash => 7,
+            Status::GrammarUnavailable => 8,
+        }
+    }
+
+    /// The `unparsed` reason this status is served as (design §3.1), or
+    /// `None` for `Ok`.
+    pub const fn reason(self) -> Option<&'static str> {
+        match self {
+            Status::Ok => None,
+            Status::TooLarge => Some("too_large"),
+            Status::LongLines => Some("long_lines"),
+            Status::TooDeep => Some("too_deep"),
+            Status::ParseBudget => Some("parse_budget"),
+            Status::NodeBudget => Some("node_budget"),
+            Status::Timeout { .. } => Some("timeout"),
+            Status::Crash => Some("crash"),
+            Status::GrammarUnavailable => Some("unsupported_language"),
+        }
+    }
+
+    /// Statuses only the supervisor may write. A worker frame carrying one
+    /// is malformed.
+    pub const fn is_supervisor_only(self) -> bool {
+        matches!(self, Status::Timeout { .. } | Status::Crash)
+    }
+}
+
+/// One record.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct NavRecord {
+    pub status: Status,
+    /// The tree had ERROR or MISSING nodes (`Ok` only).
+    pub has_errors: bool,
+    pub defs: Vec<Def>,
+    pub noncode: Vec<NonCode>,
+    pub errors: Vec<ErrorSpan>,
+}
+
+/// Why bytes did not decode as a record. Never shown to a caller (design
+/// §8.4): the reader treats the doc as `nav_unavailable` and counts it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordError(pub &'static str);
+
+impl fmt::Display for RecordError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "invalid nav record: {}", self.0)
+    }
+}
+
+impl std::error::Error for RecordError {}
+
+impl NavRecord {
+    /// A record with a failure status and no data.
+    pub fn failed(status: Status) -> NavRecord {
+        NavRecord {
+            status,
+            has_errors: false,
+            defs: Vec::new(),
+            noncode: Vec::new(),
+            errors: Vec::new(),
+        }
+    }
+
+    /// The bytes of this record. Panics only on a record that
+    /// [`NavRecord::validate`] rejects, which `extract` never builds.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut b =
+            Vec::with_capacity(8 + 4 * (self.defs.len() + self.noncode.len() + self.errors.len()));
+        b.push(self.status.code());
+        b.push(u8::from(self.has_errors));
+        if let Status::Timeout { backstop_ms } = self.status {
+            put(&mut b, u64::from(backstop_ms));
+        }
+        put(&mut b, self.defs.len() as u64);
+        let mut prev = 0u32;
+        for d in &self.defs {
+            put(&mut b, u64::from(d.start - prev));
+            put(&mut b, u64::from(d.len));
+            b.push(d.kind as u8);
+            prev = d.start;
+        }
+        put(&mut b, self.noncode.len() as u64);
+        let mut end = 0u32;
+        for s in &self.noncode {
+            put(&mut b, u64::from(s.start - end));
+            put(&mut b, u64::from(s.len));
+            b.push(s.class as u8);
+            end = s.start + s.len;
+        }
+        put(&mut b, self.errors.len() as u64);
+        let mut end = 0u32;
+        for s in &self.errors {
+            put(&mut b, u64::from(s.start - end));
+            put(&mut b, u64::from(s.len));
+            end = s.start + s.len;
+        }
+        let crc = crc32(&b);
+        b.extend_from_slice(&crc.to_le_bytes());
+        b
+    }
+
+    /// Decode and validate `bytes` as the record of a blob of
+    /// `content_len` bytes.
+    pub fn decode(bytes: &[u8], content_len: u64) -> Result<NavRecord, RecordError> {
+        if bytes.len() < 4 {
+            return Err(RecordError("short"));
+        }
+        let (body, crc) = bytes.split_at(bytes.len() - 4);
+        let stored = u32::from_le_bytes([crc[0], crc[1], crc[2], crc[3]]);
+        if crc32(body) != stored {
+            return Err(RecordError("crc mismatch"));
+        }
+        let mut r = Reader { b: body, at: 0 };
+        let code = r.byte()?;
+        let flags = r.byte()?;
+        if flags & !1 != 0 {
+            return Err(RecordError("unknown flag bits"));
+        }
+        let status = match code {
+            0 => Status::Ok,
+            1 => Status::TooLarge,
+            2 => Status::LongLines,
+            3 => Status::TooDeep,
+            4 => Status::ParseBudget,
+            5 => Status::NodeBudget,
+            6 => Status::Timeout {
+                backstop_ms: u32::try_from(r.var()?)
+                    .map_err(|_| RecordError("backstop out of range"))?,
+            },
+            7 => Status::Crash,
+            8 => Status::GrammarUnavailable,
+            _ => return Err(RecordError("unknown status")),
+        };
+        let n = r.count()?;
+        let mut defs = Vec::with_capacity(n);
+        let mut prev = 0u64;
+        for _ in 0..n {
+            let start = prev + r.var()?;
+            let len = r.var()?;
+            let kind = DefKind::from_code(r.byte()?).ok_or(RecordError("unknown kind"))?;
+            defs.push(Def {
+                start: u32_of(start)?,
+                len: u32_of(len)?,
+                kind,
+            });
+            prev = start;
+        }
+        let n = r.count()?;
+        let mut noncode = Vec::with_capacity(n);
+        let mut end = 0u64;
+        for _ in 0..n {
+            let start = end + r.var()?;
+            let len = r.var()?;
+            let class = match r.byte()? {
+                0 => SpanClass::Comment,
+                1 => SpanClass::String,
+                _ => return Err(RecordError("unknown span class")),
+            };
+            noncode.push(NonCode {
+                start: u32_of(start)?,
+                len: u32_of(len)?,
+                class,
+            });
+            end = start + len;
+        }
+        let n = r.count()?;
+        let mut errors = Vec::with_capacity(n);
+        let mut end = 0u64;
+        for _ in 0..n {
+            let start = end + r.var()?;
+            let len = r.var()?;
+            errors.push(ErrorSpan {
+                start: u32_of(start)?,
+                len: u32_of(len)?,
+            });
+            end = start + len;
+        }
+        if r.at != body.len() {
+            return Err(RecordError("trailing bytes"));
+        }
+        let rec = NavRecord {
+            status,
+            has_errors: flags & 1 != 0,
+            defs,
+            noncode,
+            errors,
+        };
+        rec.validate(content_len)?;
+        Ok(rec)
+    }
+
+    /// The structural rules every record obeys, against the content length.
+    pub fn validate(&self, content_len: u64) -> Result<(), RecordError> {
+        if self.status != Status::Ok
+            && (self.has_errors
+                || !self.defs.is_empty()
+                || !self.noncode.is_empty()
+                || !self.errors.is_empty())
+        {
+            return Err(RecordError("data on a failure status"));
+        }
+        let in_bounds =
+            |start: u32, len: u32| len > 0 && u64::from(start) + u64::from(len) <= content_len;
+        let mut prev_end = 0u64;
+        for (i, d) in self.defs.iter().enumerate() {
+            if !in_bounds(d.start, d.len) {
+                return Err(RecordError("def out of bounds"));
+            }
+            if i > 0 && u64::from(d.start) < prev_end {
+                return Err(RecordError("defs out of order or overlapping"));
+            }
+            prev_end = u64::from(d.start) + u64::from(d.len);
+        }
+        for spans in [
+            self.noncode
+                .iter()
+                .map(|s| (s.start, s.len))
+                .collect::<Vec<_>>(),
+            self.errors
+                .iter()
+                .map(|s| (s.start, s.len))
+                .collect::<Vec<_>>(),
+        ] {
+            let mut prev_end = 0u64;
+            for (i, &(start, len)) in spans.iter().enumerate() {
+                if !in_bounds(start, len) {
+                    return Err(RecordError("span out of bounds"));
+                }
+                if i > 0 && u64::from(start) < prev_end {
+                    return Err(RecordError("spans out of order or overlapping"));
+                }
+                prev_end = u64::from(start) + u64::from(len);
+            }
+        }
+        if !self.errors.is_empty() && !self.has_errors {
+            return Err(RecordError("error spans without has_errors"));
+        }
+        for d in &self.defs {
+            if overlaps_any(&self.errors, d.start, d.len) {
+                return Err(RecordError("def inside an error region"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Does `[start, start + len)` intersect any span of the sorted, disjoint
+/// `errors`?
+pub(crate) fn overlaps_any(errors: &[ErrorSpan], start: u32, len: u32) -> bool {
+    let end = u64::from(start) + u64::from(len);
+    // First span whose end is past `start`.
+    let i = errors.partition_point(|e| u64::from(e.start) + u64::from(e.len) <= u64::from(start));
+    errors.get(i).is_some_and(|e| u64::from(e.start) < end)
+}
+
+fn u32_of(v: u64) -> Result<u32, RecordError> {
+    u32::try_from(v).map_err(|_| RecordError("offset out of range"))
+}
+
+fn put(b: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let byte = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            b.push(byte);
+            return;
+        }
+        b.push(byte | 0x80);
+    }
+}
+
+struct Reader<'a> {
+    b: &'a [u8],
+    at: usize,
+}
+
+impl Reader<'_> {
+    fn byte(&mut self) -> Result<u8, RecordError> {
+        let v = *self.b.get(self.at).ok_or(RecordError("truncated"))?;
+        self.at += 1;
+        Ok(v)
+    }
+
+    fn var(&mut self) -> Result<u64, RecordError> {
+        let mut v = 0u64;
+        for shift in (0..64).step_by(7) {
+            let byte = self.byte()?;
+            let bits = u64::from(byte & 0x7f);
+            if shift == 63 && bits > 1 {
+                return Err(RecordError("varint overflow"));
+            }
+            v |= bits << shift;
+            if byte & 0x80 == 0 {
+                // Canonical form only: no trailing zero groups.
+                if byte == 0 && shift > 0 {
+                    return Err(RecordError("non-canonical varint"));
+                }
+                return Ok(v);
+            }
+        }
+        Err(RecordError("varint too long"))
+    }
+
+    /// A list length, bounded by the bytes left (each entry takes at least
+    /// two bytes), so a hostile length cannot reserve unbounded memory.
+    fn count(&mut self) -> Result<usize, RecordError> {
+        let n = self.var()?;
+        let left = (self.b.len() - self.at) as u64;
+        if n > left / 2 {
+            return Err(RecordError("list length exceeds the record"));
+        }
+        Ok(n as usize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> NavRecord {
+        NavRecord {
+            status: Status::Ok,
+            has_errors: true,
+            defs: vec![
+                Def {
+                    start: 3,
+                    len: 3,
+                    kind: DefKind::Function,
+                },
+                Def {
+                    start: 200,
+                    len: 70_000,
+                    kind: DefKind::Enum,
+                },
+            ],
+            noncode: vec![
+                NonCode {
+                    start: 0,
+                    len: 2,
+                    class: SpanClass::Comment,
+                },
+                NonCode {
+                    start: 2,
+                    len: 1,
+                    class: SpanClass::String,
+                },
+            ],
+            errors: vec![ErrorSpan {
+                start: 100,
+                len: 50,
+            }],
+        }
+    }
+
+    #[test]
+    fn round_trip() {
+        let r = sample();
+        let b = r.encode();
+        assert_eq!(NavRecord::decode(&b, 70_200).unwrap(), r);
+        for s in [
+            Status::TooLarge,
+            Status::LongLines,
+            Status::TooDeep,
+            Status::ParseBudget,
+            Status::NodeBudget,
+            Status::Timeout {
+                backstop_ms: 10_000,
+            },
+            Status::Crash,
+            Status::GrammarUnavailable,
+        ] {
+            let r = NavRecord::failed(s);
+            assert_eq!(NavRecord::decode(&r.encode(), 0).unwrap(), r);
+            assert!(s.reason().is_some());
+        }
+    }
+
+    #[test]
+    fn rejects_out_of_bounds_and_every_flipped_byte() {
+        let b = sample().encode();
+        assert!(NavRecord::decode(&b, 70_199).is_err(), "past content end");
+        for i in 0..b.len() {
+            for bit in 0..8 {
+                let mut c = b.clone();
+                c[i] ^= 1 << bit;
+                assert!(NavRecord::decode(&c, 70_200).is_err(), "byte {i} bit {bit}");
+            }
+        }
+        assert!(NavRecord::decode(&b[..b.len() - 1], 70_200).is_err());
+        assert!(NavRecord::decode(&[], 70_200).is_err());
+    }
+
+    /// Structurally bad records with a valid CRC: the validation, not the
+    /// CRC, must reject them.
+    #[test]
+    fn rejects_structurally_bad_records() {
+        let reseal = |mut body: Vec<u8>| {
+            let crc = crc32(&body);
+            body.extend_from_slice(&crc.to_le_bytes());
+            body
+        };
+        let mut bad = sample();
+        bad.defs[1].start = 4; // overlaps the first def
+        assert!(bad.validate(70_200).is_err());
+        let mut bad = sample();
+        bad.defs.swap(0, 1); // out of order
+        assert!(bad.validate(70_200).is_err());
+        let mut bad = sample();
+        bad.defs[0].start = 120; // inside the error span
+        bad.defs[0].len = 2;
+        assert_eq!(
+            bad.validate(70_200),
+            Err(RecordError("def inside an error region"))
+        );
+        let mut bad = sample();
+        bad.noncode[1].start = 1; // overlaps the comment
+        assert!(bad.validate(70_200).is_err());
+        let mut bad = NavRecord::failed(Status::Crash);
+        bad.defs.push(Def {
+            start: 0,
+            len: 1,
+            kind: DefKind::Field,
+        });
+        assert!(bad.validate(10).is_err());
+        let mut bad = sample();
+        bad.has_errors = false;
+        assert!(bad.validate(70_200).is_err());
+        let mut bad = sample();
+        bad.defs[0].len = 0;
+        assert!(bad.validate(70_200).is_err());
+        // Unknown status, kind and trailing bytes, resealed.
+        assert!(NavRecord::decode(&reseal(vec![9, 0, 0, 0, 0]), 0).is_err());
+        assert!(NavRecord::decode(&reseal(vec![0, 0, 1, 0, 1, 11, 0, 0]), 5).is_err());
+        assert!(NavRecord::decode(&reseal(vec![0, 0, 0, 0, 0, 0]), 0).is_err());
+        assert!(NavRecord::decode(&reseal(vec![0, 2, 0, 0, 0]), 0).is_err());
+        // A hostile list length cannot allocate.
+        let mut huge = vec![0, 0];
+        put(&mut huge, u64::MAX >> 1);
+        assert!(NavRecord::decode(&reseal(huge), 0).is_err());
+        // Non-canonical varint.
+        assert!(NavRecord::decode(&reseal(vec![0, 0, 0x80, 0x00, 0, 0]), 0).is_err());
+        assert!(NavRecord::decode(&reseal(vec![0, 0, 0, 0, 0]), 0).is_ok());
+    }
+
+    #[test]
+    fn overlaps_any_is_exact() {
+        let e = [
+            ErrorSpan { start: 10, len: 5 },
+            ErrorSpan { start: 20, len: 1 },
+        ];
+        assert!(!overlaps_any(&e, 0, 10));
+        assert!(overlaps_any(&e, 0, 11));
+        assert!(overlaps_any(&e, 14, 1));
+        assert!(!overlaps_any(&e, 15, 5));
+        assert!(overlaps_any(&e, 15, 6));
+        assert!(!overlaps_any(&e, 21, 100));
+        assert!(!overlaps_any(&[], 0, 100));
+    }
+}

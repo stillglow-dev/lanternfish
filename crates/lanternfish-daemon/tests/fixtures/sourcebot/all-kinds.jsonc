@@ -1,0 +1,21 @@
+{
+  "$schema": "./schemas/v3/index.json",
+  "settings": { "maxFileSize": 2000000, "reindexIntervalMs": 3600000 },
+  "contexts": { "web": { "include": ["github.com/acme/*"] } },
+  "environmentOverrides": {
+    "PERMISSION_SYNC_ENABLED": { "type": "boolean", "value": true }
+  },
+  "identityProviders": [
+    { "provider": "github", "purpose": "account_linking", "clientId": { "env": "GH_CLIENT" }, "clientSecret": { "env": "GH_SECRET" } }
+  ],
+  "connections": {
+    "gh": { "type": "github", "token": { "env": "GH" }, "orgs": ["acme"], "enforcePermissionsForPublicRepos": true },
+    "gl": { "type": "gitlab", "url": "https://gitlab.example.test", "token": { "env": "GL" }, "all": true },
+    "tea": { "type": "gitea", "url": "https://gitea.example.test", "token": { "env": "TEA" }, "orgs": ["core"] },
+    "review": { "type": "gerrit", "url": "https://review.example.test" },
+    "bb": { "type": "bitbucket", "deploymentType": "cloud", "token": { "env": "BB" }, "workspaces": ["acme-ws"] },
+    "ado": { "type": "azuredevops", "deploymentType": "cloud", "token": { "env": "ADO" }, "orgs": ["contoso", "fabrikam"] },
+    "tfs": { "type": "azuredevops", "deploymentType": "server", "url": "https://tfs.example.test", "token": { "env": "TFS" }, "orgs": ["DefaultCollection"] },
+    "git-a": { "type": "git", "url": "https://git.example.test/team/alpha.git" }
+  }
+}

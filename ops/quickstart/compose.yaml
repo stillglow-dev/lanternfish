@@ -1,0 +1,189 @@
+# lanternfish quick start: single-user evaluation (design notes, not published,
+# operator guide §1.0). Run it through ops/quickstart/quickstart.sh, which
+# sets the variables below and runs the one-shot services in order; do not
+# publish this project's port to a network.
+#
+# Variables (set by quickstart.sh):
+#   LF_IMAGE             the image, already present locally (never pulled)
+#   LF_PORT              the port published on the host's 127.0.0.1 only
+#   LF_MEMORY            the daemon's memory limit (default 4g)
+#   LF_INDEX_MEMORY_MB   the index build budget (default 1024)
+#
+# Rules every service follows (design notes, not published; a test in
+# crates/lanternfish-daemon/tests/docs_checks.rs keeps them):
+# - pull_policy never, read_only, cap_drop ALL, no-new-privileges, a noexec
+#   /tmp, a non-root uid, no restart policy;
+# - something mounted at /var/lib/lanternfish (a volume or a tmpfs), so the
+#   image's VOLUME never creates an anonymous volume;
+# - the image's HEALTHCHECK disabled everywhere but on `lanternfish`;
+# - the one-shots are in the `tools` profile: a plain `docker compose up`
+#   never starts them, and quickstart.sh runs them with `run --rm --no-deps`.
+
+services:
+  # Holds the network namespace that `lanternfish` (and, with
+  # compose.repos.yaml, the git sidecar) join. It runs nothing that listens.
+  # The only published port of the project: the host's 127.0.0.1.
+  net:
+    image: ${LF_IMAGE:?LF_IMAGE is not set}
+    pull_policy: never
+    entrypoint: ["/usr/bin/tini", "--", "/usr/bin/sleep", "infinity"]
+    command: []
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - "/tmp:rw,nosuid,nodev,noexec,size=1m"
+      - "/var/lib/lanternfish:rw,nosuid,nodev,noexec,size=1m"
+    healthcheck:
+      disable: true
+    networks: [default]
+    ports:
+      - "127.0.0.1:${LF_PORT:?LF_PORT is not set}:18765"
+
+  # The daemon: sync, index and serve, with the web UI. Joins `net`'s
+  # namespace; reads its config and secrets from `conf`, read-only.
+  lanternfish:
+    image: ${LF_IMAGE:?LF_IMAGE is not set}
+    pull_policy: never
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - "/tmp:rw,nosuid,nodev,noexec,size=256m"
+    network_mode: "service:net"
+    depends_on:
+      net:
+        condition: service_started
+    environment:
+      LANTERNFISH_INDEX_MEMORY_MB: "${LF_INDEX_MEMORY_MB:-1024}"
+    volumes:
+      - type: volume
+        source: conf
+        target: /etc/lanternfish
+        read_only: true
+      - type: volume
+        source: data
+        target: /var/lib/lanternfish
+    mem_limit: ${LF_MEMORY:-4g}
+    pids_limit: 4096
+    ulimits:
+      core: 0
+    stop_grace_period: 45s
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/lanternfish-daemon", "healthcheck", "--config", "/etc/lanternfish/lanternfish.toml"]
+      interval: 5s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+
+  # One-shot: free space on the data volume, as the daemon will see it.
+  # The data volume's first mount is here, at the daemon's path, so it is
+  # created owned by uid 10001 with mode 0700 (design notes, not published).
+  preflight:
+    image: ${LF_IMAGE:?LF_IMAGE is not set}
+    pull_policy: never
+    profiles: [tools]
+    entrypoint: ["/usr/bin/df", "-Pk", "/var/lib/lanternfish"]
+    command: []
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - "/tmp:rw,nosuid,nodev,noexec,size=1m"
+    network_mode: none
+    healthcheck:
+      disable: true
+    volumes:
+      - type: volume
+        source: data
+        target: /var/lib/lanternfish
+
+  # One-shot: generates the config and the tokens into `conf`, which is
+  # mounted where the image's 10001/0700 directory is, so its first mount
+  # gives uid 10001 a private volume. quickstart.sh passes the command.
+  # Its output never goes to a log driver.
+  init:
+    image: ${LF_IMAGE:?LF_IMAGE is not set}
+    pull_policy: never
+    profiles: [tools]
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - "/tmp:rw,nosuid,nodev,noexec,size=1m"
+    network_mode: none
+    healthcheck:
+      disable: true
+    logging:
+      driver: none
+    volumes:
+      - type: volume
+        source: conf
+        target: /var/lib/lanternfish
+
+  # One-shot: check-config with the daemon's own mounts, before it starts.
+  check:
+    image: ${LF_IMAGE:?LF_IMAGE is not set}
+    pull_policy: never
+    profiles: [tools]
+    command: ["check-config", "--config", "/etc/lanternfish/lanternfish.toml"]
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - "/tmp:rw,nosuid,nodev,noexec,size=16m"
+    network_mode: none
+    healthcheck:
+      disable: true
+    volumes:
+      - type: volume
+        source: conf
+        target: /etc/lanternfish
+        read_only: true
+      - type: volume
+        source: data
+        target: /var/lib/lanternfish
+
+  # One-shot: prints the stored sign-in token. `conf` is read-only and
+  # nothing it prints goes to a log driver.
+  token:
+    image: ${LF_IMAGE:?LF_IMAGE is not set}
+    pull_policy: never
+    profiles: [tools]
+    command: ["quickstart", "token", "--conf", "/etc/lanternfish"]
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - "/tmp:rw,nosuid,nodev,noexec,size=1m"
+      - "/var/lib/lanternfish:rw,nosuid,nodev,noexec,size=1m"
+    network_mode: none
+    healthcheck:
+      disable: true
+    logging:
+      driver: none
+    volumes:
+      - type: volume
+        source: conf
+        target: /etc/lanternfish
+        read_only: true
+
+networks:
+  default:
+    driver: bridge
+    driver_opts:
+      # Remote hosts never reach the published port or the container's
+      # address directly (design notes, not published, residual R14). An engine-wide
+      # direct-routing opt-in is outside this file.
+      com.docker.network.bridge.gateway_mode_ipv4: nat
+      com.docker.network.bridge.gateway_mode_ipv6: nat
+
+volumes:
+  conf: {}
+  data: {}

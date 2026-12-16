@@ -1,0 +1,12 @@
+{
+  "connections": {
+    "tea": {
+      "type": "gitea",
+      "url": "https://gitea.example.test",
+      "token": { "env": "GITEA_TOKEN" },
+      "orgs": ["core"],
+      "repos": ["alice/notes"],
+      "exclude": { "forks": true, "archived": true, "repos": ["core/old-*"] }
+    }
+  }
+}

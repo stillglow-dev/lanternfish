@@ -1,0 +1,1007 @@
+//! Which tools one server serves: the default toolset, or one of the
+//! evaluation arms (`--arm`).
+//!
+//! | arm | tools |
+//! |---|---|
+//! | `default` | the original eight plus `list_repos` ([`tools::TOOL_NAMES`]) |
+//! | `search` | the default set without `where_else` |
+//! | `deps` | `search` plus `lf_deps_*` plus the agent tools |
+//! | `deps_where` | `deps` plus `where_else` |
+//! | `full` | the default eight plus `lf_deps_*` plus the agent tools (the same list as `deps_where`) |
+//! | `deps1`, `deps_where1` | frozen: the `deps` / `deps_where` lists and instructions before the agent tools (design agent-tools §4.1) |
+//! | `deps1_union` | exactly the `deps1` surface; `lf_deps_dependents`, `lf_deps_resolved_versions` and `lf_deps_impact` add a text sweep section (design deps-experiment §2) |
+//! | `deps1_followup` | exactly the `deps1` surface; the same three tools add concrete `search_code` follow-up calls (design deps-experiment §4.1) |
+//! | `deps1_verify` | `deps1` plus `verify_claims`, whose use the instructions make mandatory (design deps-experiment §4.3) |
+//! | `search_ranked1` | exactly the `search` surface except the five order strings, which say "ranked order"; `search_code` answers in ranked order (design ranking §8.6) |
+//! | `search1` | frozen: `search` as agent-runs-2 measured it (S), from its golden of 2026-12-07 (R62) |
+//! | `full1` | frozen: `full` as agent-runs-2 measured it (F), from its golden of 2026-12-07, before R62's `verify_claims` wording fix |
+//!
+//! The agent tools ([`AGENT_TOOL_NAMES`], design agent-tools §2, §3) are
+//! added to the list as each is built, so no arm lists a tool that is not
+//! implemented.
+//!
+//! **Frozen evaluation arms** (D44 item 2, D76 item 1): `deps1`,
+//! `deps_where1`, `deps1_union`, `deps1_followup`, `deps1_verify`,
+//! `search_ranked1`, `search1` and `full1` serve their whole `tools/list` and instructions from
+//! **copies** in `src/frozen/` ([`Arm::frozen_copy`]), not from the live
+//! definitions, so no later change to a live description or instructions
+//! text can move them (R62, `docs/status/frozen-text.md`); the tools'
+//! *outputs* still follow the current code. `deps1_union` and
+//! `deps1_followup` serve `deps1`'s copy. Until R62 only the `lf_deps_*`
+//! definitions and the deps paragraph were copies; the base tools,
+//! `verify_claims` and the rest of the instructions were derived from live
+//! code and pinned only by their golden files.
+//!
+//! The default arm lists exactly [`tools::definitions`] and sends exactly
+//! [`tools::INSTRUCTIONS`]; it is not frozen (D44 item 1): its golden
+//! files are a tripwire, so a change to it is blessed deliberately and
+//! shows in review. `search`, `deps`, `deps_where` and `full` are live
+//! too: they are derived from the live definitions. Every other arm's instructions
+//! name only tools the arm has. Every surface (`tools/list`, `get_tool`,
+//! `tools/call`, `/v1/tools/{tool}`, the unknown-tool hint) asks the same
+//! [`Toolset`], and [`tools::call`] refuses a tool outside it, whichever
+//! transport called.
+//!
+//! **Nav** ([`Toolset::with_nav`], docs/design/nav.md §7.6): the two
+//! `lf_nav_*` tools are appended after the arm's tools, with one
+//! instructions paragraph, on `default`, `search`, `deps`, `deps_where`
+//! and `full`; the five frozen eval arms and `search_ranked1` refuse nav
+//! at construction. With nav off every arm's output is unchanged. The
+//! default arm alone also lists `lf_nav_outline` after them, with one more
+//! instructions bullet ([`NAV_DEFAULT_BULLETS`], D47), so the evaluation
+//! arms' nav surfaces stay as they were.
+//!
+//! **Order** (design ranking §8.6): `search_code`'s and `explain_query`'s
+//! `order` argument is offered on the default arm only, like `context`.
+//! Every other arm's schema omits it, and the five strings that say how
+//! results are ordered keep their frozen "canonical order" wording, except
+//! on `search_ranked1`, where they say "ranked order".
+
+use std::fmt;
+use std::str::FromStr;
+
+use serde_json::{Value, json};
+
+use crate::deps::{self, DEPS_INSTRUCTIONS, DEPS_TOOL_NAMES, DepsDb};
+use crate::tools;
+
+/// The agent tools of the deps arms and `full` (design agent-tools §4.1),
+/// in `tools/list` order after the `lf_deps_*` tools.
+pub const AGENT_TOOL_NAMES: [&str; 2] = [crate::claims::NAME, crate::sets::NAME];
+
+/// The agent-tool bullets appended to the deps instructions paragraph, in
+/// [`AGENT_TOOL_NAMES`] order.
+pub const AGENT_INSTRUCTIONS: [&str; 2] = [crate::claims::INSTRUCTIONS, crate::sets::INSTRUCTIONS];
+
+/// One frozen evaluation surface (R62): the arm's whole `tools/list`, as
+/// `{"tools": [...]}` with every object's keys sorted (pretty-printed), and
+/// its whole instructions text, byte for byte as the arm served them when it
+/// was frozen. The copy is the arm's golden file byte for byte. What it pins
+/// is the text; key order is not pinned by it: each tool's top-level keys go
+/// out in rmcp's `Tool` struct order, and the maps inside are sorted because
+/// serde_json's `preserve_order` is off in this build (with it on, they would
+/// keep the copy's own, sorted, order).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrozenCopy {
+    /// The copy's file stem in `src/frozen/` (`<stem>.tools.json`,
+    /// `<stem>.instructions.txt`).
+    pub stem: &'static str,
+    /// `src/frozen/<stem>.tools.json`.
+    pub tools: &'static str,
+    /// `src/frozen/<stem>.instructions.txt`.
+    pub instructions: &'static str,
+}
+
+impl FrozenCopy {
+    /// The `tools/list` entries of the copy.
+    pub fn definitions(&self) -> Vec<Value> {
+        match serde_json::from_str::<Value>(self.tools) {
+            Ok(Value::Object(mut o)) => match o.remove("tools") {
+                Some(Value::Array(v)) => v,
+                _ => unreachable!("src/frozen/{}.tools.json has a tools array", self.stem),
+            },
+            _ => unreachable!("src/frozen/{}.tools.json is a JSON object", self.stem),
+        }
+    }
+}
+
+/// `deps1` (agent-tools slice 1, `deb8f78f`); `deps1_union` and
+/// `deps1_followup` serve it too.
+const FROZEN_DEPS1: FrozenCopy = FrozenCopy {
+    stem: "deps1",
+    tools: include_str!("frozen/deps1.tools.json"),
+    instructions: include_str!("frozen/deps1.instructions.txt"),
+};
+/// `deps_where1` (`deb8f78f`).
+const FROZEN_DEPS_WHERE1: FrozenCopy = FrozenCopy {
+    stem: "deps_where1",
+    tools: include_str!("frozen/deps_where1.tools.json"),
+    instructions: include_str!("frozen/deps_where1.instructions.txt"),
+};
+/// `deps1_verify` (`e5d717bb`): `deps1` plus `verify_claims` as it was
+/// then, and the mandatory-call sentence ([`VERIFY_MANDATORY`]).
+const FROZEN_DEPS1_VERIFY: FrozenCopy = FrozenCopy {
+    stem: "deps1_verify",
+    tools: include_str!("frozen/deps1_verify.tools.json"),
+    instructions: include_str!("frozen/deps1_verify.instructions.txt"),
+};
+/// `search_ranked1` (`d44e19de`).
+const FROZEN_SEARCH_RANKED1: FrozenCopy = FrozenCopy {
+    stem: "search_ranked1",
+    tools: include_str!("frozen/search_ranked1.tools.json"),
+    instructions: include_str!("frozen/search_ranked1.instructions.txt"),
+};
+/// `search1`: `search` as frozen on 2026-12-07 (R62; its text unchanged
+/// since `73f84317`), the S arm of agent-runs-2.
+const FROZEN_SEARCH1: FrozenCopy = FrozenCopy {
+    stem: "search1",
+    tools: include_str!("frozen/search1.tools.json"),
+    instructions: include_str!("frozen/search1.instructions.txt"),
+};
+/// `full1`: `full` as frozen on 2026-12-07 (R62; its text unchanged since
+/// `3f6f70f4`), the F arm of agent-runs-2, before R62's `contains` wording.
+const FROZEN_FULL1: FrozenCopy = FrozenCopy {
+    stem: "full1",
+    tools: include_str!("frozen/full1.tools.json"),
+    instructions: include_str!("frozen/full1.instructions.txt"),
+};
+
+fn agent_definitions() -> Vec<Value> {
+    vec![crate::claims::definition(), crate::sets::definition()]
+}
+
+/// The `where_else` bullet of [`tools::INSTRUCTIONS`], dropped by the arms
+/// without `where_else`.
+pub const WHERE_ELSE_BULLET: &str = "\
+- where_else finds the same blob, file or snippet on other repos and refs; \
+mode:\"near\" finds near copies of a file.\n";
+
+/// The `list_repos` bullet of the default arm's instructions (web UI v2;
+/// design decision 2026-12-04). Every other arm's text is unchanged.
+pub const LIST_REPOS_BULLET: &str = "\
+- list_repos lists the repos you can read, with each one's default branch \
+and state (filters host, match, prefix; page with next_after as after).\n";
+
+/// The default arm's bullet on `search_code`'s cursor, in
+/// [`tools::INSTRUCTIONS`]; every other arm's text lacks it.
+pub const SEARCH_CURSOR_BULLET: &str = "\
+- When a search_code answer has `cursor`, pass it as cursor with the same \
+arguments for the next page.\n";
+
+/// The default arm's bullet on `list_tree`'s cursor (lane
+/// `list-tree-cursor`), in [`tools::INSTRUCTIONS`]; every other arm's
+/// text lacks it.
+pub const TREE_CURSOR_BULLET: &str = "\
+- When a list_tree answer has results.cursor, pass it as cursor with the \
+same arguments for the next page.\n";
+
+/// The instructions bullets the default arm adds after the nav paragraph
+/// (D47): the outline, and the nav cursors. Every other arm's nav text is
+/// unchanged.
+pub const NAV_DEFAULT_BULLETS: &str = "\n\
+- lf_nav_outline lists one file's syntactic definitions (name, kind, line) \
+in line order, by name, not type-checked; status says why a file has none.\n\
+- The three lf_nav_* tools page: when results.cursor is present, pass it as \
+cursor with the same arguments for the next page.";
+
+/// A toolset choice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Arm {
+    /// The default toolset: the original eight plus `list_repos`. Not
+    /// frozen (D44 item 1); pinned by its golden files.
+    #[default]
+    Default,
+    /// The default set without `where_else`.
+    Search,
+    /// `search` plus `lf_deps_*`.
+    Deps,
+    /// `search` plus `lf_deps_*` plus `where_else`.
+    DepsWhere,
+    /// The default eight plus `lf_deps_*` plus the agent tools.
+    Full,
+    /// Frozen pre-agent-tools `deps`.
+    Deps1,
+    /// Frozen pre-agent-tools `deps_where`.
+    DepsWhere1,
+    /// `deps1`'s surface, byte for byte; three deps tools add the union
+    /// text section (design deps-experiment §2).
+    Deps1Union,
+    /// `deps1`'s surface, byte for byte; three deps tools add follow-up
+    /// `search_code` calls (design deps-experiment §4).
+    Deps1Followup,
+    /// `deps1` plus `verify_claims`, with a mandatory-call sentence in the
+    /// instructions (design deps-experiment §4.3).
+    Deps1Verify,
+    /// `search`'s surface with the five order strings saying "ranked
+    /// order"; `search_code` answers in ranked order (design ranking §8.6).
+    /// Refused at startup when `[serve.rank] enabled = false`.
+    SearchRanked1,
+    /// Frozen `search` (R62): agent-runs-2's S, served from its copy.
+    Search1,
+    /// Frozen `full` (R62): agent-runs-2's F, served from its copy; its
+    /// tools' outputs follow the current code, as on every frozen arm.
+    Full1,
+}
+
+/// The fixed mandatory-call sentence of `deps1_verify` (design
+/// deps-experiment §4.3): `prompts/verify-mandatory.txt`, made mandatory.
+/// Served from the arm's frozen copy (R62), which ends with it.
+pub const VERIFY_MANDATORY: &str = "\n- Before you give your final answer, you must call \
+verify_claims on every repository you intend to list, and drop or re-check any claim it \
+does not confirm.";
+
+/// Every arm, in CLI order.
+pub const ARMS: [Arm; 13] = [
+    Arm::Default,
+    Arm::Search,
+    Arm::Deps,
+    Arm::DepsWhere,
+    Arm::Full,
+    Arm::Deps1,
+    Arm::DepsWhere1,
+    Arm::Deps1Union,
+    Arm::Deps1Followup,
+    Arm::Deps1Verify,
+    Arm::SearchRanked1,
+    Arm::Search1,
+    Arm::Full1,
+];
+
+impl Arm {
+    /// The CLI name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Arm::Default => "default",
+            Arm::Search => "search",
+            Arm::Deps => "deps",
+            Arm::DepsWhere => "deps_where",
+            Arm::Full => "full",
+            Arm::Deps1 => "deps1",
+            Arm::DepsWhere1 => "deps_where1",
+            Arm::Deps1Union => "deps1_union",
+            Arm::Deps1Followup => "deps1_followup",
+            Arm::Deps1Verify => "deps1_verify",
+            Arm::SearchRanked1 => "search_ranked1",
+            Arm::Search1 => "search1",
+            Arm::Full1 => "full1",
+        }
+    }
+
+    /// Whether the arm has the `lf_deps_*` tools.
+    pub fn has_deps(self) -> bool {
+        !matches!(
+            self,
+            Arm::Default | Arm::Search | Arm::SearchRanked1 | Arm::Search1
+        )
+    }
+
+    /// Whether `search_code` answers in ranked order on this arm whatever
+    /// the request (design ranking §8.6). The arm takes no `order`.
+    pub fn is_ranked(self) -> bool {
+        matches!(self, Arm::SearchRanked1)
+    }
+
+    /// Whether the arm offers `search_code`'s `order` and `context`
+    /// arguments: the default arm only, so every evaluation arm's schema
+    /// stays frozen.
+    pub fn offers_order(self) -> bool {
+        matches!(self, Arm::Default)
+    }
+
+    /// Whether the arm has `list_repos` (web UI v2): the default arm only,
+    /// so every evaluation arm's surface stays as it was.
+    pub fn has_list_repos(self) -> bool {
+        matches!(self, Arm::Default)
+    }
+
+    /// Whether the arm has `where_else`.
+    pub fn has_where_else(self) -> bool {
+        matches!(
+            self,
+            Arm::Default | Arm::DepsWhere | Arm::Full | Arm::DepsWhere1 | Arm::Full1
+        )
+    }
+
+    /// Whether the arm offers what D47 added to the nav tools for agents
+    /// (`lf_nav_outline`, the nav cursors): the default arm only, so
+    /// every evaluation arm's nav surface stays as it was.
+    pub fn offers_nav_extras(self) -> bool {
+        matches!(self, Arm::Default)
+    }
+
+    /// Whether the arm offers `search_code`'s `cursor`: the default arm
+    /// only, so every evaluation arm's schema, text and answers stay as
+    /// they were.
+    pub fn offers_search_cursor(self) -> bool {
+        matches!(self, Arm::Default)
+    }
+
+    /// Whether the arm offers `list_tree`'s `cursor` (lane
+    /// `list-tree-cursor`): the default arm only, so every evaluation
+    /// arm's schema, text and answers stay as they were.
+    pub fn offers_tree_cursor(self) -> bool {
+        matches!(self, Arm::Default)
+    }
+
+    /// Whether the arm offers `search_code`'s `spans` (lane
+    /// `list-tree-cursor`, web-ui.md Q5): the default arm only, so every
+    /// evaluation arm's schema and answers stay as they were.
+    pub fn offers_match_spans(self) -> bool {
+        matches!(self, Arm::Default)
+    }
+
+    /// Whether the arm offers `on_incomplete` on its tools and applies the
+    /// deployment's `[serve.tools]` default (R92, design
+    /// `r92-on-incomplete.md`): the default arm only, so every evaluation
+    /// arm's schemas and answers stay as they were.
+    pub fn offers_on_incomplete(self) -> bool {
+        matches!(self, Arm::Default)
+    }
+
+    /// Whether the arm has the agent tools ([`AGENT_TOOL_NAMES`]).
+    pub fn has_agent_tools(self) -> bool {
+        matches!(self, Arm::Deps | Arm::DepsWhere | Arm::Full | Arm::Full1)
+    }
+
+    /// Whether the arm serves the frozen pre-agent-tools deps definitions.
+    pub fn is_frozen_deps(self) -> bool {
+        matches!(
+            self,
+            Arm::Deps1 | Arm::DepsWhere1 | Arm::Deps1Union | Arm::Deps1Followup | Arm::Deps1Verify
+        )
+    }
+
+    /// Whether the arm adds `verify_claims` alone (not `search_sets`) to
+    /// the frozen deps surface, with the mandatory-call instructions.
+    pub fn has_verify_only(self) -> bool {
+        matches!(self, Arm::Deps1Verify)
+    }
+
+    /// Whether `lf_deps_dependents`, `lf_deps_resolved_versions` and
+    /// `lf_deps_impact` add follow-up calls ([`crate::deps_followup`]).
+    pub fn is_followup(self) -> bool {
+        matches!(self, Arm::Deps1Followup)
+    }
+
+    /// Whether `lf_deps_dependents`, `lf_deps_resolved_versions` and
+    /// `lf_deps_impact` add the union text section ([`crate::deps_union`]).
+    pub fn is_union(self) -> bool {
+        matches!(self, Arm::Deps1Union)
+    }
+
+    /// The frozen copy a frozen evaluation arm serves its `tools/list` and
+    /// instructions from (R62); `None` for the live arms.
+    pub fn frozen_copy(self) -> Option<FrozenCopy> {
+        match self {
+            Arm::Deps1 | Arm::Deps1Union | Arm::Deps1Followup => Some(FROZEN_DEPS1),
+            Arm::DepsWhere1 => Some(FROZEN_DEPS_WHERE1),
+            Arm::Deps1Verify => Some(FROZEN_DEPS1_VERIFY),
+            Arm::SearchRanked1 => Some(FROZEN_SEARCH_RANKED1),
+            Arm::Search1 => Some(FROZEN_SEARCH1),
+            Arm::Full1 => Some(FROZEN_FULL1),
+            Arm::Default | Arm::Search | Arm::Deps | Arm::DepsWhere | Arm::Full => None,
+        }
+    }
+
+    /// Whether the arm is a frozen evaluation arm: it serves a frozen copy
+    /// ([`Arm::frozen_copy`]) and refuses nav. Frozen arms reproduce
+    /// evaluations; later tool-text fixes never reach them.
+    pub fn is_frozen(self) -> bool {
+        self.frozen_copy().is_some()
+    }
+
+    /// How refusals name the arm: "a frozen evaluation arm" for the frozen
+    /// ones, "a non-default evaluation arm" for the live ones (`search`,
+    /// `deps`, `deps_where`, `full`), "the default arm" for the default.
+    pub fn kind(self) -> &'static str {
+        if self.is_frozen() {
+            "a frozen evaluation arm"
+        } else if self == Arm::Default {
+            "the default arm"
+        } else {
+            "a non-default evaluation arm"
+        }
+    }
+}
+
+impl FromStr for Arm {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "default" => Ok(Arm::Default),
+            "search" => Ok(Arm::Search),
+            "deps" => Ok(Arm::Deps),
+            "deps_where" => Ok(Arm::DepsWhere),
+            "full" => Ok(Arm::Full),
+            "deps1" => Ok(Arm::Deps1),
+            "deps_where1" => Ok(Arm::DepsWhere1),
+            "deps1_union" => Ok(Arm::Deps1Union),
+            "deps1_followup" => Ok(Arm::Deps1Followup),
+            "deps1_verify" => Ok(Arm::Deps1Verify),
+            "search_ranked1" => Ok(Arm::SearchRanked1),
+            "search1" => Ok(Arm::Search1),
+            "full1" => Ok(Arm::Full1),
+            o => Err(format!(
+                "unknown arm {o:?} (default, search, deps, deps_where, full, deps1, deps_where1, \
+                 deps1_union, deps1_followup, deps1_verify, search_ranked1, search1, full1)"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for Arm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The tools one server serves, with the dependency graph the deps arms
+/// read.
+#[derive(Debug, Clone, Default)]
+pub struct Toolset {
+    arm: Arm,
+    deps: Option<DepsDb>,
+    nav: bool,
+    history: bool,
+}
+
+impl Toolset {
+    /// The toolset of `arm`. A deps arm needs `deps`; the others refuse
+    /// one, so nothing half-works.
+    pub fn new(arm: Arm, deps: Option<DepsDb>) -> anyhow::Result<Self> {
+        match (arm.has_deps(), deps.is_some()) {
+            (true, false) => anyhow::bail!("arm {arm} needs a dependency graph (--deps-db)"),
+            (false, true) => anyhow::bail!("arm {arm} has no lf_deps_* tools; drop --deps-db"),
+            _ => Ok(Toolset {
+                arm,
+                deps,
+                nav: false,
+                history: false,
+            }),
+        }
+    }
+
+    /// Serve the `lf_nav_*` tools too (`enabled`), on every arm but the
+    /// frozen evaluation arms, which refuse (their surfaces are frozen,
+    /// design nav §7.6 arm table). `with_nav(false)` changes nothing.
+    pub fn with_nav(mut self, enabled: bool) -> anyhow::Result<Self> {
+        if enabled && self.arm.is_frozen() {
+            anyhow::bail!(
+                "arm {} is a frozen evaluation surface; the lf_nav_* tools are refused on it",
+                self.arm
+            );
+        }
+        self.nav = enabled;
+        Ok(self)
+    }
+
+    /// Serve the history tools too (`enabled`: `file_history`, `blame`,
+    /// `line_history`; design history §7.3). The default arm only: every
+    /// evaluation arm refuses, so their surfaces never change.
+    /// `with_history(false)` changes nothing.
+    pub fn with_history(mut self, enabled: bool) -> anyhow::Result<Self> {
+        if enabled && self.arm != Arm::Default {
+            anyhow::bail!(
+                "arm {} is an evaluation surface; the history tools are served on the default \
+                 arm only",
+                self.arm
+            );
+        }
+        self.history = enabled;
+        Ok(self)
+    }
+
+    /// Whether the history tools are served.
+    pub fn has_history(&self) -> bool {
+        self.history
+    }
+
+    /// Refuse `search_ranked1` when ranked order is disabled (design
+    /// ranking §8.6), as the frozen arms refuse nav at construction: the
+    /// arm never serves canonical answers under ranked strings.
+    pub fn check_rank(&self, rank: &crate::rank::RankConfig) -> anyhow::Result<()> {
+        if self.arm.is_ranked() && !rank.enabled {
+            anyhow::bail!(
+                "arm {} answers in ranked order; it is refused with ranked order disabled \
+                 ([serve.rank] enabled = false)",
+                self.arm
+            );
+        }
+        if rank.eval_variants && !self.arm.offers_order() {
+            anyhow::bail!(
+                "arm {} is {}; rank_eval (eval_variants = true) is served on the default arm \
+                 only",
+                self.arm,
+                self.arm.kind()
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether the `lf_nav_*` tools are served.
+    pub fn has_nav(&self) -> bool {
+        self.nav
+    }
+
+    /// The orders an answer on this tool set can carry, in
+    /// [`crate::meta::ORDERS`] order: every order but `nav_role` when the
+    /// nav tools are not served, since only they emit it. `rank` stays on
+    /// every arm: the UI's own calls may ask for it on any arm (ranking
+    /// §8.6), and the frozen arms' documents list it (D44 item 2).
+    pub fn orders(&self) -> Vec<&'static str> {
+        crate::meta::ORDERS
+            .into_iter()
+            .filter(|o| *o != crate::meta::ORDER_NAV_ROLE || self.has_nav())
+            .filter(|o| *o != crate::meta::ORDER_HISTORY || self.has_history())
+            .collect()
+    }
+
+    /// The arm.
+    pub fn arm(&self) -> Arm {
+        self.arm
+    }
+
+    /// The graph, for a deps arm.
+    pub fn deps(&self) -> Option<&DepsDb> {
+        self.deps.as_ref()
+    }
+
+    /// Tool names, in `tools/list` order.
+    pub fn names(&self) -> Vec<&'static str> {
+        let mut v: Vec<&'static str> = tools::TOOL_NAMES
+            .into_iter()
+            .filter(|n| *n != "where_else" || self.arm.has_where_else())
+            .filter(|n| *n != "list_repos" || self.arm.has_list_repos())
+            .collect();
+        if self.arm.has_deps() {
+            v.extend(DEPS_TOOL_NAMES);
+        }
+        if self.arm.has_agent_tools() {
+            v.extend(AGENT_TOOL_NAMES);
+        }
+        if self.arm.has_verify_only() {
+            v.push(crate::claims::NAME);
+        }
+        if self.nav {
+            v.extend(crate::nav::NAV_TOOL_NAMES);
+            if self.arm.offers_nav_extras() {
+                v.push(crate::nav::OUTLINE);
+            }
+        }
+        if self.history {
+            v.extend(crate::history::TOOL_NAMES);
+        }
+        v
+    }
+
+    /// Whether `tool` is served.
+    pub fn contains(&self, tool: &str) -> bool {
+        self.names().contains(&tool)
+    }
+
+    /// The `tools/list` entries, in [`Toolset::names`] order.
+    pub fn definitions(&self) -> Vec<Value> {
+        if let Some(f) = self.arm.frozen_copy() {
+            // A frozen evaluation arm: the copy, never the live text (R62).
+            // Nav is refused on these arms at construction.
+            debug_assert!(!self.nav, "nav on a frozen arm");
+            return f.definitions();
+        }
+        let mut v: Vec<Value> = tools::definitions()
+            .into_iter()
+            .filter(|d| d["name"] != "where_else" || self.arm.has_where_else())
+            .filter(|d| d["name"] != "list_repos" || self.arm.has_list_repos())
+            .map(|mut d| {
+                // `context` and `order` are offered on the default arm
+                // only, so the evaluation arms' schemas stay frozen
+                // (web-ui.md §16.2, ranking §8.6).
+                let searchy = d["name"] == "search_code" || d["name"] == "explain_query";
+                if searchy && self.has_history() {
+                    let props = &mut d["inputSchema"]["properties"];
+                    props["history"] = json!({"type":"string","enum":["commits","diffs"], "description":"Search commit metadata in history order. Diff search requires history content search."});
+                    for (key, description) in crate::history::search::FILTER_DESCRIPTIONS {
+                        props[key] = json!({"type":"string","description":description});
+                    }
+                }
+                if searchy && !self.arm.offers_order() {
+                    if let Some(p) = d["inputSchema"]["properties"].as_object_mut() {
+                        p.remove("context");
+                        p.remove("order");
+                    }
+                }
+                if d["name"] == "search_code" && !self.arm.offers_search_cursor() {
+                    if let Some(p) = d["inputSchema"]["properties"].as_object_mut() {
+                        p.remove("cursor");
+                    }
+                }
+                if d["name"] == "search_code" && !self.arm.offers_match_spans() {
+                    if let Some(p) = d["inputSchema"]["properties"].as_object_mut() {
+                        p.remove("spans");
+                    }
+                }
+                // R92: `on_incomplete` is the default arm's
+                // ([`tools::definitions`] carries it).
+                if !self.arm.offers_on_incomplete()
+                    && let Some(p) = d["inputSchema"]["properties"].as_object_mut()
+                {
+                    p.remove(crate::on_incomplete::ARG);
+                }
+                if d["name"] == "list_tree" && !self.arm.offers_tree_cursor() {
+                    if let Some(p) = d["inputSchema"]["properties"].as_object_mut() {
+                        p.remove("cursor");
+                    }
+                }
+                if searchy && !self.arm.offers_order() {
+                    // `rev:` is mentioned on the default arm only (R34).
+                    let refs = &mut d["inputSchema"]["properties"]["refs"]["description"];
+                    if let Some(s) = refs.as_str() {
+                        *refs = Value::String(s.replace(tools::REFS_REV_NOTE, ""));
+                    }
+                    reword(&mut d, &ORDER_STRINGS_FROZEN);
+                }
+                d
+            })
+            .collect();
+        if self.arm.has_deps() {
+            v.extend(deps::definitions());
+        }
+        if self.arm.has_agent_tools() {
+            v.extend(agent_definitions());
+        }
+        if self.nav {
+            let mut nav = crate::nav::definitions();
+            if self.arm.offers_nav_extras() {
+                nav.push(crate::nav::outline_definition());
+            } else {
+                // The nav cursor (D47 item 3) is the default arm's: every
+                // evaluation arm's nav schema stays as it was.
+                for d in &mut nav {
+                    if let Some(p) = d["inputSchema"]["properties"].as_object_mut() {
+                        p.remove("cursor");
+                    }
+                }
+            }
+            if self.arm.offers_on_incomplete() {
+                crate::on_incomplete::add_to(&mut nav);
+            }
+            v.extend(nav);
+        }
+        if self.history {
+            let mut history = crate::history::definitions();
+            if self.arm.offers_on_incomplete() {
+                crate::on_incomplete::add_to(&mut history);
+            }
+            v.extend(history);
+        }
+        v
+    }
+
+    /// The server instructions: [`tools::INSTRUCTIONS`] for the default
+    /// arm; the frozen copy for a frozen evaluation arm (R62); otherwise
+    /// without the `where_else` bullet when the arm lacks it, and with the
+    /// deps paragraph when it has the deps tools.
+    pub fn instructions(&self) -> String {
+        if let Some(f) = self.arm.frozen_copy() {
+            debug_assert!(!self.nav, "nav on a frozen arm");
+            return f.instructions.to_string();
+        }
+        let mut s = if self.arm.has_where_else() {
+            tools::INSTRUCTIONS.to_string()
+        } else {
+            tools::INSTRUCTIONS.replace(WHERE_ELSE_BULLET, "")
+        };
+        if !self.arm.has_list_repos() {
+            s = s.replace(LIST_REPOS_BULLET, "");
+        }
+        if !self.arm.offers_order() {
+            // `rev:` is mentioned on the default arm only (R34), so every
+            // evaluation arm's text stays as it was.
+            for (default, frozen) in REV_STRINGS {
+                s = s.replace(default, frozen);
+            }
+        }
+        if !self.arm.offers_search_cursor() {
+            s = s.replace(SEARCH_CURSOR_BULLET, "");
+        }
+        if !self.arm.offers_tree_cursor() {
+            s = s.replace(TREE_CURSOR_BULLET, "");
+        }
+        if self.arm.has_deps() {
+            s.push('\n');
+            s.push_str(DEPS_INSTRUCTIONS);
+        }
+        if self.arm.has_agent_tools() {
+            for b in AGENT_INSTRUCTIONS {
+                s.push_str(b);
+            }
+        }
+        if self.nav {
+            s.push('\n');
+            s.push_str(crate::nav::NAV_INSTRUCTIONS);
+            if self.arm.offers_nav_extras() {
+                s.push_str(NAV_DEFAULT_BULLETS);
+            }
+        }
+        if self.history {
+            s.push('\n');
+            s.push_str(crate::history::INSTRUCTIONS);
+        }
+        s
+    }
+}
+
+/// Where [`tools::INSTRUCTIONS`] mentions `rev:` (R34, D63): the default
+/// arm's phrase, then the phrase every other arm keeps.
+pub const REV_STRINGS: [(&str, &str); 2] = [
+    ("With no `refs` and no rev: term it", "With no `refs` it"),
+    (
+        "(repo:, file:, lang:, case:, rev:, or, -term). \
+rev: names the refs as `refs` does (rev:main, rev:heads/release/*), in place of `refs`, never \
+with it. ",
+        "(repo:, file:, lang:, case:, or, -term). ",
+    ),
+];
+
+/// The default arm's three order phrases (ranking §7.2), in the
+/// `search_code` description and in the `k` and `per_repo_limit`
+/// descriptions of `search_code` and `explain_query`.
+pub const ORDER_STRINGS_DEFAULT: [&str; 3] = [
+    "first k files in the requested order (canonical unless order says otherwise)",
+    "first k in the requested order",
+    "first in the requested order",
+];
+
+/// The same phrases as every evaluation arm but `search_ranked1` serves
+/// them (the frozen arms from their copies, R62).
+pub const ORDER_STRINGS_FROZEN: [&str; 3] = [
+    "first k files in canonical order",
+    "first k in canonical order",
+    "first in canonical order",
+];
+
+/// The same phrases on `search_ranked1` (D53 item 8, recorded as part of
+/// the treatment), which serves them from its frozen copy (R62).
+pub const ORDER_STRINGS_RANKED: [&str; 3] = [
+    "first k files in ranked order",
+    "first k in ranked order",
+    "first in ranked order",
+];
+
+/// Replace the default arm's order phrases in one definition by `to`'s.
+fn reword(d: &mut Value, to: &[&str; 3]) {
+    let swap = |v: &mut Value, from: &str, to: &str| {
+        if let Some(s) = v.as_str()
+            && s.contains(from)
+        {
+            *v = Value::String(s.replace(from, to));
+        }
+    };
+    swap(&mut d["description"], ORDER_STRINGS_DEFAULT[0], to[0]);
+    let props = &mut d["inputSchema"]["properties"];
+    swap(
+        &mut props["k"]["description"],
+        ORDER_STRINGS_DEFAULT[1],
+        to[1],
+    );
+    swap(
+        &mut props["per_repo_limit"]["description"],
+        ORDER_STRINGS_DEFAULT[2],
+        to[2],
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_where_else_bullet_is_in_the_instructions() {
+        assert!(tools::INSTRUCTIONS.contains(WHERE_ELSE_BULLET));
+        assert!(tools::INSTRUCTIONS.contains(LIST_REPOS_BULLET));
+        assert!(tools::INSTRUCTIONS.contains(SEARCH_CURSOR_BULLET));
+        assert!(tools::INSTRUCTIONS.contains(TREE_CURSOR_BULLET));
+        // R34: the default arm's text names `rev:`; no other arm's does.
+        for (default, _) in REV_STRINGS {
+            assert!(tools::INSTRUCTIONS.contains(default), "{default}");
+        }
+        for arm in ARMS.into_iter().filter(|a| *a != Arm::Default) {
+            if let Ok(t) = Toolset::new(arm, None) {
+                assert!(!t.instructions().contains("rev:"), "{arm}");
+                let defs = serde_json::to_string(&t.definitions()).unwrap();
+                assert!(!defs.contains("rev:"), "{arm}");
+            }
+        }
+        // Every evaluation arm's text lacks the cursor bullets.
+        for arm in ARMS.into_iter().filter(|a| *a != Arm::Default) {
+            if let Ok(t) = Toolset::new(arm, None) {
+                assert!(!t.instructions().contains("search_code answer has `cursor`"));
+                assert!(
+                    !t.instructions()
+                        .contains("list_tree answer has results.cursor")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn default_arm_is_the_frozen_set() {
+        let t = Toolset::default();
+        assert_eq!(t.names(), tools::TOOL_NAMES.to_vec());
+        assert_eq!(t.definitions(), tools::definitions());
+        assert_eq!(t.instructions(), tools::INSTRUCTIONS);
+    }
+
+    #[test]
+    fn deps_arms_need_a_graph_and_others_refuse_one() {
+        assert!(Toolset::new(Arm::Deps, None).is_err());
+        assert!(Toolset::new(Arm::DepsWhere, None).is_err());
+        assert!(Toolset::new(Arm::Full, None).is_err());
+        assert!(Toolset::new(Arm::Deps1, None).is_err());
+        assert!(Toolset::new(Arm::DepsWhere1, None).is_err());
+        assert!(Toolset::new(Arm::Deps1Union, None).is_err());
+        assert!(Toolset::new(Arm::Deps1Followup, None).is_err());
+        assert!(Toolset::new(Arm::Deps1Verify, None).is_err());
+        assert!(Toolset::new(Arm::Full1, None).is_err());
+        assert!(Toolset::new(Arm::Search1, None).is_ok());
+        assert!(Toolset::new(Arm::Search, None).is_ok());
+        assert!(Toolset::new(Arm::Default, None).is_ok());
+    }
+
+    #[test]
+    fn arms_parse() {
+        for a in ARMS {
+            assert_eq!(a.as_str().parse::<Arm>(), Ok(a));
+        }
+        assert!("deps-where".parse::<Arm>().is_err());
+    }
+
+    #[test]
+    fn frozen_copies_parse_and_match_the_names() {
+        // Exactly the five frozen deps arms, search_ranked1, search1 and
+        // full1 have a copy.
+        for a in ARMS {
+            assert_eq!(
+                a.frozen_copy().is_some(),
+                a.is_frozen_deps() || matches!(a, Arm::SearchRanked1 | Arm::Search1 | Arm::Full1),
+                "{a}"
+            );
+            assert_eq!(a.is_frozen(), a.frozen_copy().is_some(), "{a}");
+            let Some(f) = a.frozen_copy() else {
+                continue;
+            };
+            let t = Toolset {
+                arm: a,
+                deps: None,
+                nav: false,
+                history: false,
+            };
+            let v = f.definitions();
+            let names: Vec<&str> = v.iter().map(|d| d["name"].as_str().unwrap()).collect();
+            // The live name list (what tools/call accepts) is the copy's.
+            assert_eq!(names, t.names(), "{a}");
+            assert_eq!(t.definitions(), v, "{a}");
+            assert_eq!(t.instructions(), f.instructions, "{a}");
+            if a.has_deps() {
+                let deps: Vec<&str> = names
+                    .iter()
+                    .copied()
+                    .filter(|n| n.starts_with("lf_deps_"))
+                    .collect();
+                assert_eq!(deps, DEPS_TOOL_NAMES.to_vec(), "{a}");
+            }
+        }
+        assert!(FROZEN_DEPS1_VERIFY.instructions.ends_with(VERIFY_MANDATORY));
+        assert_eq!(
+            Arm::Deps1Union.frozen_copy(),
+            Arm::Deps1.frozen_copy(),
+            "deps1_union serves deps1's surface"
+        );
+        assert_eq!(Arm::Deps1Followup.frozen_copy(), Arm::Deps1.frozen_copy());
+    }
+
+    #[test]
+    fn agent_tool_names_never_collide() {
+        for n in AGENT_TOOL_NAMES {
+            assert!(!tools::TOOL_NAMES.contains(&n), "{n}");
+            assert!(!DEPS_TOOL_NAMES.contains(&n), "{n}");
+            assert!(!n.starts_with("lf_deps_"), "{n}");
+        }
+        let defs = agent_definitions();
+        let names: Vec<&str> = defs.iter().map(|d| d["name"].as_str().unwrap()).collect();
+        assert_eq!(names, AGENT_TOOL_NAMES.to_vec());
+    }
+
+    #[test]
+    fn nav_is_refused_on_exactly_the_frozen_arms() {
+        for a in ARMS {
+            let t = if a.has_deps() {
+                // A deps db is only opened in integration tests; the arm
+                // table does not depend on it.
+                Toolset {
+                    arm: a,
+                    deps: None,
+                    nav: false,
+                    history: false,
+                }
+            } else {
+                Toolset::new(a, None).unwrap()
+            };
+            let r = t.clone().with_nav(true);
+            assert_eq!(r.is_err(), a.is_frozen(), "{a}");
+            // History is the default arm's alone (design history §7.3).
+            let h = t.clone().with_history(true);
+            assert_eq!(h.is_err(), a != Arm::Default, "{a}");
+            assert!(t.clone().with_history(false).is_ok(), "{a}");
+            // Off is always allowed and changes nothing.
+            let off = t.clone().with_nav(false).unwrap();
+            assert_eq!(off.names(), t.names(), "{a}");
+            assert_eq!(off.instructions(), t.instructions(), "{a}");
+            if let Ok(on) = r {
+                let mut want = t.names();
+                want.extend(crate::nav::NAV_TOOL_NAMES);
+                // The outline (D47) on the default arm only.
+                let extras = a == Arm::Default;
+                assert_eq!(a.offers_nav_extras(), extras, "{a}");
+                if extras {
+                    want.push(crate::nav::OUTLINE);
+                }
+                assert_eq!(on.names(), want, "{a}");
+                assert!(on.instructions().starts_with(&t.instructions()), "{a}");
+                let tail = if extras {
+                    format!("{}{NAV_DEFAULT_BULLETS}", crate::nav::NAV_INSTRUCTIONS)
+                } else {
+                    crate::nav::NAV_INSTRUCTIONS.to_string()
+                };
+                assert!(on.instructions().ends_with(&tail), "{a}");
+                assert_eq!(
+                    on.definitions().len(),
+                    t.definitions().len() + 2 + usize::from(extras),
+                    "{a}"
+                );
+                let names: Vec<String> = on
+                    .definitions()
+                    .iter()
+                    .map(|d| d["name"].as_str().unwrap().to_string())
+                    .collect();
+                assert_eq!(names, on.names(), "{a}");
+            }
+        }
+        assert_eq!(
+            ARMS.iter().filter(|a| a.is_frozen_deps()).count(),
+            5,
+            "the five frozen arms"
+        );
+    }
+
+    #[test]
+    fn nav_names_never_collide() {
+        for n in crate::nav::NAV_TOOL_NAMES {
+            assert!(!tools::TOOL_NAMES.contains(&n), "{n}");
+            assert!(!DEPS_TOOL_NAMES.contains(&n), "{n}");
+            assert!(!AGENT_TOOL_NAMES.contains(&n), "{n}");
+            assert!(n.starts_with("lf_nav_"), "{n}");
+        }
+    }
+
+    #[test]
+    fn refusals_name_frozen_arms_only_as_frozen() {
+        for a in ARMS {
+            let k = a.kind();
+            assert_eq!(k.contains("frozen"), a.is_frozen(), "{a}");
+        }
+        assert_eq!(Arm::Search.kind(), "a non-default evaluation arm");
+        assert_eq!(Arm::Search1.kind(), "a frozen evaluation arm");
+        assert_eq!(Arm::Default.kind(), "the default arm");
+    }
+
+    #[test]
+    fn full_lists_what_deps_where_lists() {
+        assert_eq!(Arm::Full.has_deps(), Arm::DepsWhere.has_deps());
+        assert_eq!(Arm::Full.has_where_else(), Arm::DepsWhere.has_where_else());
+        assert_eq!(
+            Arm::Full.has_agent_tools(),
+            Arm::DepsWhere.has_agent_tools()
+        );
+    }
+}

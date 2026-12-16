@@ -1,0 +1,225 @@
+# TRAIN: the disjoint training split for sparse-gram pair weights
+# (decision D15).
+#
+# Weights trained here are never trained on an evaluation tier. Every repo
+# below is absent from t0.toml and t1.toml (checked against their URLs and
+# against GitHub's canonical name after redirects, e.g. square/okhttp ->
+# T1's canonical entry, junit5 -> junit-framework, so both were dropped).
+# None is a GitHub fork. Libraries that are commonly vendored into other
+# repos (zlib, lz4, zstd, rapidjson, googletest, abseil) were left out to
+# keep content overlap with T0/T1 low; residual blob overlap is measured
+# after mirroring (design note section 8.3), not assumed.
+#
+# Language mix: Go 5, Python 4, Rust 5, Kotlin 3, Java 2, C# 3,
+# TypeScript 3, JavaScript 2, C 2, C++ 3 (32 repos). GitHub-reported repo
+# sizes sum to well under 1 GB; the tier budget is <= 3 GB of mirrors.
+# Only the default branch is used for training (max_refs = 1).
+#
+# Format: the strict TOML subset in crates/lanternfish-corpus/src/toml_lite.rs.
+
+[tier]
+name = "train"
+max_refs = 1
+target_bytes = 3_000_000_000
+max_pack_bytes = 500_000_000
+max_blobs = 500_000
+
+[[repo]]
+url = "https://github.com/go-chi/chi.git"
+lang = "go"
+license = "MIT"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/urfave/cli.git"
+lang = "go"
+license = "MIT"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/minio/minio-go.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/nats-io/nats-server.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/sirupsen/logrus.git"
+lang = "go"
+license = "MIT"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/pallets/click.git"
+lang = "python"
+license = "BSD-3-Clause"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/pallets/jinja.git"
+lang = "python"
+license = "BSD-3-Clause"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/pytest-dev/pytest.git"
+lang = "python"
+license = "MIT"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/Kludex/starlette.git"
+lang = "python"
+license = "BSD-3-Clause"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/hyperium/hyper.git"
+lang = "rust"
+license = "MIT"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/rayon-rs/rayon.git"
+lang = "rust"
+license = "Apache-2.0"
+strata = ["library"]
+note = "dual Apache-2.0 / MIT"
+
+[[repo]]
+url = "https://github.com/tokio-rs/tracing.git"
+lang = "rust"
+license = "MIT"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/serde-rs/json.git"
+lang = "rust"
+license = "Apache-2.0"
+strata = ["library"]
+note = "dual Apache-2.0 / MIT"
+
+[[repo]]
+url = "https://github.com/dtolnay/syn.git"
+lang = "rust"
+license = "Apache-2.0"
+strata = ["library"]
+note = "dual Apache-2.0 / MIT"
+
+[[repo]]
+url = "https://github.com/Kotlin/kotlinx.serialization.git"
+lang = "kotlin"
+license = "Apache-2.0"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/square/kotlinpoet.git"
+lang = "kotlin"
+license = "Apache-2.0"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/arrow-kt/arrow.git"
+lang = "kotlin"
+license = "Apache-2.0"
+strata = ["library"]
+note = "GitHub SPDX NOASSERTION; LICENSE checked by hand (Apache-2.0)"
+
+[[repo]]
+url = "https://github.com/FasterXML/jackson-databind.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/apache/commons-io.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/FluentValidation/FluentValidation.git"
+lang = "csharp"
+license = "Apache-2.0"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/xunit/xunit.git"
+lang = "csharp"
+license = "Apache-2.0"
+strata = ["library"]
+note = "GitHub SPDX NOASSERTION; LICENSE checked by hand (Apache-2.0, .NET Foundation)"
+
+[[repo]]
+url = "https://github.com/Humanizr/Humanizer.git"
+lang = "csharp"
+license = "MIT"
+strata = ["library"]
+note = "GitHub SPDX NOASSERTION; license.txt checked by hand (MIT)"
+
+[[repo]]
+url = "https://github.com/reduxjs/redux-toolkit.git"
+lang = "typescript"
+license = "MIT"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/typeorm/typeorm.git"
+lang = "typescript"
+license = "MIT"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/sindresorhus/got.git"
+lang = "typescript"
+license = "MIT"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/mochajs/mocha.git"
+lang = "javascript"
+license = "MIT"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/yargs/yargs.git"
+lang = "javascript"
+license = "MIT"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/jqlang/jq.git"
+lang = "c"
+license = "MIT"
+strata = ["service"]
+note = "GitHub SPDX NOASSERTION; COPYING checked by hand (MIT; bundled decNumber is ICU-licensed)"
+
+[[repo]]
+url = "https://github.com/htop-dev/htop.git"
+lang = "c"
+license = "GPL-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/google/re2.git"
+lang = "cpp"
+license = "BSD-3-Clause"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/jbeder/yaml-cpp.git"
+lang = "cpp"
+license = "MIT"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/gabime/spdlog.git"
+lang = "cpp"
+license = "MIT"
+strata = ["library"]
+note = "GitHub SPDX NOASSERTION; LICENSE checked by hand (MIT); default branch v1.x"

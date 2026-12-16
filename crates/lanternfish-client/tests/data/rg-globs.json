@@ -1,0 +1,1773 @@
+{
+ "about": "rg's own -g selection over `paths`, the expected answer for tests/globs.rs. Generated with `rg --files --hidden --no-ignore --no-config -g G...` in a directory holding exactly `paths` (each file one line); regenerate the same way if a case is added. `type_cases` are the same with -t/-T arguments. The last 60 `type_cases` are random -g/-t/-T combinations (seed 98) over the `cases` globs.",
+ "rg": "ripgrep 16.0.0",
+ "paths": [
+  ".hidden/h.rs",
+  "CMakeLists.txt",
+  "Makefile",
+  "a[1]/b.rs",
+  "a{b}/c.rs",
+  "b/src/w.rs",
+  "deep/a/b/c/d/vendor/e.rs",
+  "dir.with.dots/x.go",
+  "docs/a.b/c.txt",
+  "docs/readme.md",
+  "file with space.txt",
+  "src/foo.test.js",
+  "src/lib.rs",
+  "src/main.rs",
+  "src/main.rs.bak",
+  "src/vendor/x.rs",
+  "src/x.min.js",
+  "sub/Makefile",
+  "sub/vendor",
+  "top.rs",
+  "unicode/é.rs",
+  "vendor/a/z.rs",
+  "vendor/b.go",
+  "xrs"
+ ],
+ "cases": [
+  {
+   "globs": [
+    "*.rs"
+   ],
+   "files": [
+    ".hidden/h.rs",
+    "a[1]/b.rs",
+    "a{b}/c.rs",
+    "b/src/w.rs",
+    "deep/a/b/c/d/vendor/e.rs",
+    "src/lib.rs",
+    "src/main.rs",
+    "src/vendor/x.rs",
+    "top.rs",
+    "unicode/é.rs",
+    "vendor/a/z.rs"
+   ]
+  },
+  {
+   "globs": [
+    "!*.rs"
+   ],
+   "files": [
+    "CMakeLists.txt",
+    "Makefile",
+    "dir.with.dots/x.go",
+    "docs/a.b/c.txt",
+    "docs/readme.md",
+    "file with space.txt",
+    "src/foo.test.js",
+    "src/main.rs.bak",
+    "src/x.min.js",
+    "sub/Makefile",
+    "sub/vendor",
+    "vendor/b.go",
+    "xrs"
+   ]
+  },
+  {
+   "globs": [
+    "src/*.rs"
+   ],
+   "files": [
+    "src/lib.rs",
+    "src/main.rs"
+   ]
+  },
+  {
+   "globs": [
+    "src/**"
+   ],
+   "files": [
+    "src/foo.test.js",
+    "src/lib.rs",
+    "src/main.rs",
+    "src/main.rs.bak",
+    "src/vendor/x.rs",
+    "src/x.min.js"
+   ]
+  },
+  {
+   "globs": [
+    "/src"
+   ],
+   "files": []
+  },
+  {
+   "globs": [
+    "!src"
+   ],
+   "files": [
+    ".hidden/h.rs",
+    "CMakeLists.txt",
+    "Makefile",
+    "a[1]/b.rs",
+    "a{b}/c.rs",
+    "deep/a/b/c/d/vendor/e.rs",
+    "dir.with.dots/x.go",
+    "docs/a.b/c.txt",
+    "docs/readme.md",
+    "file with space.txt",
+    "sub/Makefile",
+    "sub/vendor",
+    "top.rs",
+    "unicode/é.rs",
+    "vendor/a/z.rs",
+    "vendor/b.go",
+    "xrs"
+   ]
+  },
+  {
+   "globs": [
+    "vendor"
+   ],
+   "files": [
+    "sub/vendor"
+   ]
+  },
+  {
+   "globs": [
+    "!vendor"
+   ],
+   "files": [
+    ".hidden/h.rs",
+    "CMakeLists.txt",
+    "Makefile",
+    "a[1]/b.rs",
+    "a{b}/c.rs",
+    "b/src/w.rs",
+    "dir.with.dots/x.go",
+    "docs/a.b/c.txt",
+    "docs/readme.md",
+    "file with space.txt",
+    "src/foo.test.js",
+    "src/lib.rs",
+    "src/main.rs",
+    "src/main.rs.bak",
+    "src/x.min.js",
+    "sub/Makefile",
+    "top.rs",
+    "unicode/é.rs",
+    "xrs"
+   ]
+  },
+  {
+   "globs": [
+    "!vendor/"
+   ],
+   "files": [
+    ".hidden/h.rs",
+    "CMakeLists.txt",
+    "Makefile",
+    "a[1]/b.rs",
+    "a{b}/c.rs",
+    "b/src/w.rs",
+    "dir.with.dots/x.go",
+    "docs/a.b/c.txt",
+    "docs/readme.md",
+    "file with space.txt",
+    "src/foo.test.js",
+    "src/lib.rs",
+    "src/main.rs",
+    "src/main.rs.bak",
+    "src/x.min.js",
+    "sub/Makefile",
+    "sub/vendor",
+    "top.rs",
+    "unicode/é.rs",
+    "xrs"
+   ]
+  },
+  {
+   "globs": [
+    "!/vendor"
+   ],
+   "files": [
+    ".hidden/h.rs",
+    "CMakeLists.txt",
+    "Makefile",
+    "a[1]/b.rs",
+    "a{b}/c.rs",
+    "b/src/w.rs",
+    "deep/a/b/c/d/vendor/e.rs",
+    "dir.with.dots/x.go",
+    "docs/a.b/c.txt",
+    "docs/readme.md",
+    "file with space.txt",
+    "src/foo.test.js",
+    "src/lib.rs",
+    "src/main.rs",
+    "src/main.rs.bak",
+    "src/vendor/x.rs",
+    "src/x.min.js",
+    "sub/Makefile",
+    "sub/vendor",
+    "top.rs",
+    "unicode/é.rs",
+    "xrs"
+   ]
+  },
+  {
+   "globs": [
+    "**/vendor/**"
+   ],
+   "files": [
+    "deep/a/b/c/d/vendor/e.rs",
+    "src/vendor/x.rs",
+    "vendor/a/z.rs",
+    "vendor/b.go"
+   ]
+  },
+  {
+   "globs": [
+    "*.{rs,go}"
+   ],
+   "files": [
+    ".hidden/h.rs",
+    "a[1]/b.rs",
+    "a{b}/c.rs",
+    "b/src/w.rs",
+    "deep/a/b/c/d/vendor/e.rs",
+    "dir.with.dots/x.go",
+    "src/lib.rs",
+    "src/main.rs",
+    "src/vendor/x.rs",
+    "top.rs",
+    "unicode/é.rs",
+    "vendor/a/z.rs",
+    "vendor/b.go"
+   ]
+  },
+  {
+   "globs": [
+    "src/*.{rs,js}"
+   ],
+   "files": [
+    "src/foo.test.js",
+    "src/lib.rs",
+    "src/main.rs",
+    "src/x.min.js"
+   ]
+  },
+  {
+   "globs": [
+    "[a-c]*"
+   ],
+   "files": [
+    "a[1]/b.rs",
+    "a{b}/c.rs",
+    "docs/a.b/c.txt",
+    "vendor/b.go"
+   ]
+  },
+  {
+   "globs": [
+    "*.[ch]"
+   ],
+   "files": []
+  },
+  {
+   "globs": [
+    "*.min.js"
+   ],
+   "files": [
+    "src/x.min.js"
+   ]
+  },
+  {
+   "globs": [
+    "!*.min.js"
+   ],
+   "files": [
+    ".hidden/h.rs",
+    "CMakeLists.txt",
+    "Makefile",
+    "a[1]/b.rs",
+    "a{b}/c.rs",
+    "b/src/w.rs",
+    "deep/a/b/c/d/vendor/e.rs",
+    "dir.with.dots/x.go",
+    "docs/a.b/c.txt",
+    "docs/readme.md",
+    "file with space.txt",
+    "src/foo.test.js",
+    "src/lib.rs",
+    "src/main.rs",
+    "src/main.rs.bak",
+    "src/vendor/x.rs",
+    "sub/Makefile",
+    "sub/vendor",
+    "top.rs",
+    "unicode/é.rs",
+    "vendor/a/z.rs",
+    "vendor/b.go",
+    "xrs"
+   ]
+  },
+  {
+   "globs": [
+    "docs/*"
+   ],
+   "files": [
+    "docs/readme.md"
+   ]
+  },
+  {
+   "globs": [
+    "docs/**/*.txt"
+   ],
+   "files": [
+    "docs/a.b/c.txt"
+   ]
+  },
+  {
+   "globs": [
+    "?op.rs"
+   ],
+   "files": [
+    "top.rs"
+   ]
+  },
+  {
+   "globs": [
+    "*vendor*"
+   ],
+   "files": [
+    "sub/vendor"
+   ]
+  },
+  {
+   "globs": [
+    "Makefile"
+   ],
+   "files": [
+    "Makefile",
+    "sub/Makefile"
+   ]
+  },
+  {
+   "globs": [
+    "**/Makefile"
+   ],
+   "files": [
+    "Makefile",
+    "sub/Makefile"
+   ]
+  },
+  {
+   "globs": [
+    "sub/*"
+   ],
+   "files": [
+    "sub/Makefile",
+    "sub/vendor"
+   ]
+  },
+  {
+   "globs": [
+    "!sub/"
+   ],
+   "files": [
+    ".hidden/h.rs",
+    "CMakeLists.txt",
+    "Makefile",
+    "a[1]/b.rs",
+    "a{b}/c.rs",
+    "b/src/w.rs",
+    "deep/a/b/c/d/vendor/e.rs",
+    "dir.with.dots/x.go",
+    "docs/a.b/c.txt",
+    "docs/readme.md",
+    "file with space.txt",
+    "src/foo.test.js",
+    "src/lib.rs",
+    "src/main.rs",
+    "src/main.rs.bak",
+    "src/vendor/x.rs",
+    "src/x.min.js",
+    "top.rs",
+    "unicode/é.rs",
+    "vendor/a/z.rs",
+    "vendor/b.go",
+    "xrs"
+   ]
+  },
+  {
+   "globs": [
+    "*.rs",
+    "!src/**"
+   ],
+   "files": [
+    ".hidden/h.rs",
+    "a[1]/b.rs",
+    "a{b}/c.rs",
+    "b/src/w.rs",
+    "deep/a/b/c/d/vendor/e.rs",
+    "top.rs",
+    "unicode/é.rs",
+    "vendor/a/z.rs"
+   ]
+  },
+  {
+   "globs": [
+    "!src/**",
+    "src/lib.rs"
+   ],
+   "files": [
+    "src/lib.rs"
+   ]
+  },
+  {
+   "globs": [
+    "*.rs",
+    "!vendor"
+   ],
+   "files": [
+    ".hidden/h.rs",
+    "a[1]/b.rs",
+    "a{b}/c.rs",
+    "b/src/w.rs",
+    "src/lib.rs",
+    "src/main.rs",
+    "top.rs",
+    "unicode/é.rs"
+   ]
+  },
+  {
+   "globs": [
+    "deep/**/e.rs"
+   ],
+   "files": [
+    "deep/a/b/c/d/vendor/e.rs"
+   ]
+  },
+  {
+   "globs": [
+    ".hidden/*"
+   ],
+   "files": [
+    ".hidden/h.rs"
+   ]
+  },
+  {
+   "globs": [
+    "!*.rs",
+    "*.rs"
+   ],
+   "files": [
+    ".hidden/h.rs",
+    "a[1]/b.rs",
+    "a{b}/c.rs",
+    "b/src/w.rs",
+    "deep/a/b/c/d/vendor/e.rs",
+    "src/lib.rs",
+    "src/main.rs",
+    "src/vendor/x.rs",
+    "top.rs",
+    "unicode/é.rs",
+    "vendor/a/z.rs"
+   ]
+  },
+  {
+   "globs": [
+    "*.rs",
+    "!*.rs"
+   ],
+   "files": []
+  },
+  {
+   "globs": [
+    "!docs",
+    "!vendor"
+   ],
+   "files": [
+    ".hidden/h.rs",
+    "CMakeLists.txt",
+    "Makefile",
+    "a[1]/b.rs",
+    "a{b}/c.rs",
+    "b/src/w.rs",
+    "dir.with.dots/x.go",
+    "file with space.txt",
+    "src/foo.test.js",
+    "src/lib.rs",
+    "src/main.rs",
+    "src/main.rs.bak",
+    "src/x.min.js",
+    "sub/Makefile",
+    "top.rs",
+    "unicode/é.rs",
+    "xrs"
+   ]
+  },
+  {
+   "globs": [
+    "src"
+   ],
+   "files": []
+  },
+  {
+   "globs": [
+    "src/"
+   ],
+   "files": []
+  },
+  {
+   "globs": [
+    "*.go",
+    "*.md"
+   ],
+   "files": [
+    "dir.with.dots/x.go",
+    "docs/readme.md",
+    "vendor/b.go"
+   ]
+  },
+  {
+   "globs": [
+    "!**/vendor/**"
+   ],
+   "files": [
+    ".hidden/h.rs",
+    "CMakeLists.txt",
+    "Makefile",
+    "a[1]/b.rs",
+    "a{b}/c.rs",
+    "b/src/w.rs",
+    "dir.with.dots/x.go",
+    "docs/a.b/c.txt",
+    "docs/readme.md",
+    "file with space.txt",
+    "src/foo.test.js",
+    "src/lib.rs",
+    "src/main.rs",
+    "src/main.rs.bak",
+    "src/x.min.js",
+    "sub/Makefile",
+    "sub/vendor",
+    "top.rs",
+    "unicode/é.rs",
+    "xrs"
+   ]
+  },
+  {
+   "globs": [
+    "**"
+   ],
+   "files": [
+    ".hidden/h.rs",
+    "CMakeLists.txt",
+    "Makefile",
+    "a[1]/b.rs",
+    "a{b}/c.rs",
+    "b/src/w.rs",
+    "deep/a/b/c/d/vendor/e.rs",
+    "dir.with.dots/x.go",
+    "docs/a.b/c.txt",
+    "docs/readme.md",
+    "file with space.txt",
+    "src/foo.test.js",
+    "src/lib.rs",
+    "src/main.rs",
+    "src/main.rs.bak",
+    "src/vendor/x.rs",
+    "src/x.min.js",
+    "sub/Makefile",
+    "sub/vendor",
+    "top.rs",
+    "unicode/é.rs",
+    "vendor/a/z.rs",
+    "vendor/b.go",
+    "xrs"
+   ]
+  },
+  {
+   "globs": [
+    "!**"
+   ],
+   "files": []
+  },
+  {
+   "globs": [
+    "*"
+   ],
+   "files": [
+    ".hidden/h.rs",
+    "CMakeLists.txt",
+    "Makefile",
+    "a[1]/b.rs",
+    "a{b}/c.rs",
+    "b/src/w.rs",
+    "deep/a/b/c/d/vendor/e.rs",
+    "dir.with.dots/x.go",
+    "docs/a.b/c.txt",
+    "docs/readme.md",
+    "file with space.txt",
+    "src/foo.test.js",
+    "src/lib.rs",
+    "src/main.rs",
+    "src/main.rs.bak",
+    "src/vendor/x.rs",
+    "src/x.min.js",
+    "sub/Makefile",
+    "sub/vendor",
+    "top.rs",
+    "unicode/é.rs",
+    "vendor/a/z.rs",
+    "vendor/b.go",
+    "xrs"
+   ]
+  },
+  {
+   "globs": [
+    "*/*.rs"
+   ],
+   "files": [
+    ".hidden/h.rs",
+    "a[1]/b.rs",
+    "a{b}/c.rs",
+    "src/lib.rs",
+    "src/main.rs",
+    "unicode/é.rs"
+   ]
+  },
+  {
+   "globs": [
+    "!*/"
+   ],
+   "files": [
+    "CMakeLists.txt",
+    "Makefile",
+    "file with space.txt",
+    "top.rs",
+    "xrs"
+   ]
+  },
+  {
+   "globs": [
+    "é*"
+   ],
+   "files": [
+    "unicode/é.rs"
+   ]
+  },
+  {
+   "globs": [
+    "unicode/*"
+   ],
+   "files": [
+    "unicode/é.rs"
+   ]
+  },
+  {
+   "globs": [
+    "a*/b.rs"
+   ],
+   "files": [
+    "a[1]/b.rs"
+   ]
+  }
+ ],
+ "type_cases": [
+  {
+   "args": [
+    "-t",
+    "rust"
+   ],
+   "files": [
+    ".hidden/h.rs",
+    "a[1]/b.rs",
+    "a{b}/c.rs",
+    "b/src/w.rs",
+    "deep/a/b/c/d/vendor/e.rs",
+    "src/lib.rs",
+    "src/main.rs",
+    "src/vendor/x.rs",
+    "top.rs",
+    "unicode/é.rs",
+    "vendor/a/z.rs"
+   ]
+  },
+  {
+   "args": [
+    "-T",
+    "rust"
+   ],
+   "files": [
+    "CMakeLists.txt",
+    "Makefile",
+    "dir.with.dots/x.go",
+    "docs/a.b/c.txt",
+    "docs/readme.md",
+    "file with space.txt",
+    "src/foo.test.js",
+    "src/main.rs.bak",
+    "src/x.min.js",
+    "sub/Makefile",
+    "sub/vendor",
+    "vendor/b.go",
+    "xrs"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "make"
+   ],
+   "files": [
+    "Makefile",
+    "sub/Makefile"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "go",
+    "-t",
+    "md"
+   ],
+   "files": [
+    "dir.with.dots/x.go",
+    "docs/readme.md",
+    "vendor/b.go"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "rust",
+    "-g",
+    "!vendor"
+   ],
+   "files": [
+    ".hidden/h.rs",
+    "a[1]/b.rs",
+    "a{b}/c.rs",
+    "b/src/w.rs",
+    "src/lib.rs",
+    "src/main.rs",
+    "top.rs",
+    "unicode/é.rs"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "cmake"
+   ],
+   "files": [
+    "CMakeLists.txt"
+   ]
+  },
+  {
+   "args": [
+    "-T",
+    "rust",
+    "-T",
+    "make"
+   ],
+   "files": [
+    "CMakeLists.txt",
+    "dir.with.dots/x.go",
+    "docs/a.b/c.txt",
+    "docs/readme.md",
+    "file with space.txt",
+    "src/foo.test.js",
+    "src/main.rs.bak",
+    "src/x.min.js",
+    "sub/vendor",
+    "vendor/b.go",
+    "xrs"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "js"
+   ],
+   "files": [
+    "src/foo.test.js",
+    "src/x.min.js"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "rust",
+    "-g",
+    "src/**"
+   ],
+   "files": [
+    "src/foo.test.js",
+    "src/lib.rs",
+    "src/main.rs",
+    "src/main.rs.bak",
+    "src/vendor/x.rs",
+    "src/x.min.js"
+   ]
+  },
+  {
+   "args": [
+    "-T",
+    "rust",
+    "-g",
+    "*.rs"
+   ],
+   "files": [
+    ".hidden/h.rs",
+    "a[1]/b.rs",
+    "a{b}/c.rs",
+    "b/src/w.rs",
+    "deep/a/b/c/d/vendor/e.rs",
+    "src/lib.rs",
+    "src/main.rs",
+    "src/vendor/x.rs",
+    "top.rs",
+    "unicode/é.rs",
+    "vendor/a/z.rs"
+   ]
+  },
+  {
+   "args": [
+    "-T",
+    "js",
+    "-g",
+    "src/**"
+   ],
+   "files": [
+    "src/foo.test.js",
+    "src/lib.rs",
+    "src/main.rs",
+    "src/main.rs.bak",
+    "src/vendor/x.rs",
+    "src/x.min.js"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "js",
+    "-g",
+    "!src/**"
+   ],
+   "files": []
+  },
+  {
+   "args": [
+    "-t",
+    "go",
+    "-g",
+    "!*.rs"
+   ],
+   "files": [
+    "dir.with.dots/x.go",
+    "vendor/b.go"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "make",
+    "-g",
+    "/src"
+   ],
+   "files": []
+  },
+  {
+   "args": [
+    "-T",
+    "rust",
+    "-t",
+    "make",
+    "-g",
+    "*.{rs,go}"
+   ],
+   "files": [
+    ".hidden/h.rs",
+    "a[1]/b.rs",
+    "a{b}/c.rs",
+    "b/src/w.rs",
+    "deep/a/b/c/d/vendor/e.rs",
+    "dir.with.dots/x.go",
+    "src/lib.rs",
+    "src/main.rs",
+    "src/vendor/x.rs",
+    "top.rs",
+    "unicode/é.rs",
+    "vendor/a/z.rs",
+    "vendor/b.go"
+   ]
+  },
+  {
+   "args": [
+    "-T",
+    "js",
+    "-t",
+    "make",
+    "-g",
+    "src/*.rs"
+   ],
+   "files": [
+    "src/lib.rs",
+    "src/main.rs"
+   ]
+  },
+  {
+   "args": [
+    "-T",
+    "txt",
+    "-g",
+    "!src/**",
+    "-g",
+    "**"
+   ],
+   "files": [
+    ".hidden/h.rs",
+    "CMakeLists.txt",
+    "Makefile",
+    "a[1]/b.rs",
+    "a{b}/c.rs",
+    "b/src/w.rs",
+    "deep/a/b/c/d/vendor/e.rs",
+    "dir.with.dots/x.go",
+    "docs/a.b/c.txt",
+    "docs/readme.md",
+    "file with space.txt",
+    "src/foo.test.js",
+    "src/lib.rs",
+    "src/main.rs",
+    "src/main.rs.bak",
+    "src/vendor/x.rs",
+    "src/x.min.js",
+    "sub/Makefile",
+    "sub/vendor",
+    "top.rs",
+    "unicode/é.rs",
+    "vendor/a/z.rs",
+    "vendor/b.go",
+    "xrs"
+   ]
+  },
+  {
+   "args": [
+    "-T",
+    "txt",
+    "-t",
+    "txt",
+    "-g",
+    ".hidden/*"
+   ],
+   "files": [
+    ".hidden/h.rs"
+   ]
+  },
+  {
+   "args": [
+    "-T",
+    "js",
+    "-g",
+    "*.md",
+    "-g",
+    "src"
+   ],
+   "files": [
+    "docs/readme.md"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "make",
+    "-g",
+    "docs/*",
+    "-g",
+    "src"
+   ],
+   "files": [
+    "docs/readme.md"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "txt",
+    "-t",
+    "txt",
+    "-g",
+    "*.rs"
+   ],
+   "files": [
+    ".hidden/h.rs",
+    "a[1]/b.rs",
+    "a{b}/c.rs",
+    "b/src/w.rs",
+    "deep/a/b/c/d/vendor/e.rs",
+    "src/lib.rs",
+    "src/main.rs",
+    "src/vendor/x.rs",
+    "top.rs",
+    "unicode/é.rs",
+    "vendor/a/z.rs"
+   ]
+  },
+  {
+   "args": [
+    "-T",
+    "rust",
+    "-g",
+    "src/lib.rs"
+   ],
+   "files": [
+    "src/lib.rs"
+   ]
+  },
+  {
+   "args": [
+    "-T",
+    "cmake",
+    "-g",
+    "*/*.rs"
+   ],
+   "files": [
+    ".hidden/h.rs",
+    "a[1]/b.rs",
+    "a{b}/c.rs",
+    "src/lib.rs",
+    "src/main.rs",
+    "unicode/é.rs"
+   ]
+  },
+  {
+   "args": [
+    "-T",
+    "go",
+    "-g",
+    "**"
+   ],
+   "files": [
+    ".hidden/h.rs",
+    "CMakeLists.txt",
+    "Makefile",
+    "a[1]/b.rs",
+    "a{b}/c.rs",
+    "b/src/w.rs",
+    "deep/a/b/c/d/vendor/e.rs",
+    "dir.with.dots/x.go",
+    "docs/a.b/c.txt",
+    "docs/readme.md",
+    "file with space.txt",
+    "src/foo.test.js",
+    "src/lib.rs",
+    "src/main.rs",
+    "src/main.rs.bak",
+    "src/vendor/x.rs",
+    "src/x.min.js",
+    "sub/Makefile",
+    "sub/vendor",
+    "top.rs",
+    "unicode/é.rs",
+    "vendor/a/z.rs",
+    "vendor/b.go",
+    "xrs"
+   ]
+  },
+  {
+   "args": [
+    "-T",
+    "txt",
+    "-g",
+    "!**",
+    "-g",
+    "*.rs"
+   ],
+   "files": [
+    "top.rs"
+   ]
+  },
+  {
+   "args": [
+    "-T",
+    "cmake",
+    "-g",
+    "?op.rs"
+   ],
+   "files": [
+    "top.rs"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "make",
+    "-g",
+    "**/Makefile"
+   ],
+   "files": [
+    "Makefile",
+    "sub/Makefile"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "cmake",
+    "-T",
+    "cmake",
+    "-g",
+    "*.md"
+   ],
+   "files": [
+    "docs/readme.md"
+   ]
+  },
+  {
+   "args": [
+    "-T",
+    "cmake",
+    "-g",
+    ".hidden/*"
+   ],
+   "files": [
+    ".hidden/h.rs"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "js",
+    "-t",
+    "js",
+    "-g",
+    "*.[ch]",
+    "-g",
+    "docs/*"
+   ],
+   "files": [
+    "docs/readme.md"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "txt",
+    "-g",
+    "*.min.js"
+   ],
+   "files": [
+    "src/x.min.js"
+   ]
+  },
+  {
+   "args": [
+    "-T",
+    "cmake",
+    "-t",
+    "go",
+    "-g",
+    "é*"
+   ],
+   "files": [
+    "unicode/é.rs"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "js",
+    "-t",
+    "go",
+    "-g",
+    "?op.rs"
+   ],
+   "files": [
+    "top.rs"
+   ]
+  },
+  {
+   "args": [
+    "-T",
+    "cmake",
+    "-t",
+    "rust",
+    "-g",
+    "!vendor",
+    "-g",
+    "*.{rs,go}"
+   ],
+   "files": [
+    ".hidden/h.rs",
+    "a[1]/b.rs",
+    "a{b}/c.rs",
+    "b/src/w.rs",
+    "dir.with.dots/x.go",
+    "src/lib.rs",
+    "src/main.rs",
+    "top.rs",
+    "unicode/é.rs"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "make",
+    "-t",
+    "go",
+    "-g",
+    "!sub/"
+   ],
+   "files": [
+    "Makefile",
+    "dir.with.dots/x.go",
+    "vendor/b.go"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "cmake",
+    "-T",
+    "go",
+    "-g",
+    "é*"
+   ],
+   "files": [
+    "unicode/é.rs"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "rust",
+    "-g",
+    "!src/**"
+   ],
+   "files": [
+    ".hidden/h.rs",
+    "a[1]/b.rs",
+    "a{b}/c.rs",
+    "b/src/w.rs",
+    "deep/a/b/c/d/vendor/e.rs",
+    "top.rs",
+    "unicode/é.rs",
+    "vendor/a/z.rs"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "rust",
+    "-g",
+    "!**",
+    "-g",
+    "!*/"
+   ],
+   "files": []
+  },
+  {
+   "args": [
+    "-t",
+    "go",
+    "-t",
+    "cmake",
+    "-g",
+    "a*/b.rs",
+    "-g",
+    "?op.rs"
+   ],
+   "files": [
+    "a[1]/b.rs",
+    "top.rs"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "go",
+    "-T",
+    "go",
+    "-g",
+    "!**/vendor/**"
+   ],
+   "files": []
+  },
+  {
+   "args": [
+    "-t",
+    "js",
+    "-g",
+    "!sub/"
+   ],
+   "files": [
+    "src/foo.test.js",
+    "src/x.min.js"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "go",
+    "-g",
+    "sub/*"
+   ],
+   "files": [
+    "sub/Makefile",
+    "sub/vendor"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "cmake",
+    "-t",
+    "go",
+    "-g",
+    "!vendor"
+   ],
+   "files": [
+    "CMakeLists.txt",
+    "dir.with.dots/x.go"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "make",
+    "-t",
+    "go",
+    "-g",
+    "unicode/*"
+   ],
+   "files": [
+    "unicode/é.rs"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "cmake",
+    "-g",
+    "src",
+    "-g",
+    "Makefile"
+   ],
+   "files": [
+    "Makefile",
+    "sub/Makefile"
+   ]
+  },
+  {
+   "args": [
+    "-T",
+    "go",
+    "-t",
+    "txt",
+    "-g",
+    "!docs"
+   ],
+   "files": [
+    "CMakeLists.txt",
+    "file with space.txt"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "rust",
+    "-T",
+    "rust",
+    "-g",
+    "é*",
+    "-g",
+    "a*/b.rs"
+   ],
+   "files": [
+    "a[1]/b.rs",
+    "unicode/é.rs"
+   ]
+  },
+  {
+   "args": [
+    "-T",
+    "make",
+    "-g",
+    ".hidden/*"
+   ],
+   "files": [
+    ".hidden/h.rs"
+   ]
+  },
+  {
+   "args": [
+    "-T",
+    "go",
+    "-g",
+    "src/*.rs"
+   ],
+   "files": [
+    "src/lib.rs",
+    "src/main.rs"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "go",
+    "-T",
+    "txt",
+    "-g",
+    "!**"
+   ],
+   "files": []
+  },
+  {
+   "args": [
+    "-t",
+    "cmake",
+    "-g",
+    "?op.rs"
+   ],
+   "files": [
+    "top.rs"
+   ]
+  },
+  {
+   "args": [
+    "-T",
+    "js",
+    "-g",
+    "src/*.{rs,js}",
+    "-g",
+    "src/"
+   ],
+   "files": [
+    "src/foo.test.js",
+    "src/lib.rs",
+    "src/main.rs",
+    "src/x.min.js"
+   ]
+  },
+  {
+   "args": [
+    "-T",
+    "cmake",
+    "-g",
+    "src/lib.rs"
+   ],
+   "files": [
+    "src/lib.rs"
+   ]
+  },
+  {
+   "args": [
+    "-T",
+    "make",
+    "-g",
+    "unicode/*",
+    "-g",
+    "sub/*"
+   ],
+   "files": [
+    "sub/Makefile",
+    "sub/vendor",
+    "unicode/é.rs"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "txt",
+    "-g",
+    "!*.min.js"
+   ],
+   "files": [
+    "CMakeLists.txt",
+    "docs/a.b/c.txt",
+    "file with space.txt"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "rust",
+    "-T",
+    "js",
+    "-g",
+    "!**"
+   ],
+   "files": []
+  },
+  {
+   "args": [
+    "-t",
+    "txt",
+    "-g",
+    "**/vendor/**",
+    "-g",
+    "unicode/*"
+   ],
+   "files": [
+    "deep/a/b/c/d/vendor/e.rs",
+    "src/vendor/x.rs",
+    "unicode/é.rs",
+    "vendor/a/z.rs",
+    "vendor/b.go"
+   ]
+  },
+  {
+   "args": [
+    "-T",
+    "txt",
+    "-g",
+    "docs/*"
+   ],
+   "files": [
+    "docs/readme.md"
+   ]
+  },
+  {
+   "args": [
+    "-T",
+    "go",
+    "-g",
+    "src/**",
+    "-g",
+    "docs/**/*.txt"
+   ],
+   "files": [
+    "docs/a.b/c.txt",
+    "src/foo.test.js",
+    "src/lib.rs",
+    "src/main.rs",
+    "src/main.rs.bak",
+    "src/vendor/x.rs",
+    "src/x.min.js"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "make",
+    "-g",
+    "!src/**",
+    "-g",
+    "é*"
+   ],
+   "files": [
+    "unicode/é.rs"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "cmake",
+    "-g",
+    "!sub/"
+   ],
+   "files": [
+    "CMakeLists.txt"
+   ]
+  },
+  {
+   "args": [
+    "-T",
+    "cmake",
+    "-t",
+    "txt",
+    "-g",
+    "!**/vendor/**",
+    "-g",
+    "**"
+   ],
+   "files": [
+    ".hidden/h.rs",
+    "CMakeLists.txt",
+    "Makefile",
+    "a[1]/b.rs",
+    "a{b}/c.rs",
+    "b/src/w.rs",
+    "deep/a/b/c/d/vendor/e.rs",
+    "dir.with.dots/x.go",
+    "docs/a.b/c.txt",
+    "docs/readme.md",
+    "file with space.txt",
+    "src/foo.test.js",
+    "src/lib.rs",
+    "src/main.rs",
+    "src/main.rs.bak",
+    "src/vendor/x.rs",
+    "src/x.min.js",
+    "sub/Makefile",
+    "sub/vendor",
+    "top.rs",
+    "unicode/é.rs",
+    "vendor/a/z.rs",
+    "vendor/b.go",
+    "xrs"
+   ]
+  },
+  {
+   "args": [
+    "-T",
+    "go",
+    "-g",
+    "vendor",
+    "-g",
+    "!**/vendor/**"
+   ],
+   "files": [
+    "sub/vendor"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "txt",
+    "-g",
+    "*"
+   ],
+   "files": [
+    ".hidden/h.rs",
+    "CMakeLists.txt",
+    "Makefile",
+    "a[1]/b.rs",
+    "a{b}/c.rs",
+    "b/src/w.rs",
+    "deep/a/b/c/d/vendor/e.rs",
+    "dir.with.dots/x.go",
+    "docs/a.b/c.txt",
+    "docs/readme.md",
+    "file with space.txt",
+    "src/foo.test.js",
+    "src/lib.rs",
+    "src/main.rs",
+    "src/main.rs.bak",
+    "src/vendor/x.rs",
+    "src/x.min.js",
+    "sub/Makefile",
+    "sub/vendor",
+    "top.rs",
+    "unicode/é.rs",
+    "vendor/a/z.rs",
+    "vendor/b.go",
+    "xrs"
+   ]
+  },
+  {
+   "args": [
+    "-T",
+    "make",
+    "-g",
+    "**"
+   ],
+   "files": [
+    ".hidden/h.rs",
+    "CMakeLists.txt",
+    "Makefile",
+    "a[1]/b.rs",
+    "a{b}/c.rs",
+    "b/src/w.rs",
+    "deep/a/b/c/d/vendor/e.rs",
+    "dir.with.dots/x.go",
+    "docs/a.b/c.txt",
+    "docs/readme.md",
+    "file with space.txt",
+    "src/foo.test.js",
+    "src/lib.rs",
+    "src/main.rs",
+    "src/main.rs.bak",
+    "src/vendor/x.rs",
+    "src/x.min.js",
+    "sub/Makefile",
+    "sub/vendor",
+    "top.rs",
+    "unicode/é.rs",
+    "vendor/a/z.rs",
+    "vendor/b.go",
+    "xrs"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "cmake",
+    "-g",
+    "é*"
+   ],
+   "files": [
+    "unicode/é.rs"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "js",
+    "-t",
+    "go",
+    "-g",
+    "docs/*"
+   ],
+   "files": [
+    "docs/readme.md"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "cmake",
+    "-g",
+    "!*.min.js"
+   ],
+   "files": [
+    "CMakeLists.txt"
+   ]
+  },
+  {
+   "args": [
+    "-T",
+    "go",
+    "-g",
+    "a*/b.rs"
+   ],
+   "files": [
+    "a[1]/b.rs"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "cmake",
+    "-g",
+    "!src/**"
+   ],
+   "files": [
+    "CMakeLists.txt"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "make",
+    "-g",
+    "docs/*"
+   ],
+   "files": [
+    "docs/readme.md"
+   ]
+  },
+  {
+   "args": [
+    "-t",
+    "rust",
+    "-t",
+    "go",
+    "-g",
+    "!*.rs"
+   ],
+   "files": [
+    "dir.with.dots/x.go",
+    "vendor/b.go"
+   ]
+  }
+ ]
+}

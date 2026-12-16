@@ -1,0 +1,25 @@
+# /etc/gitconfig of the lanternfish image (design notes, not published).
+#
+# The daemon's own git processes never read this file: lanternfish_core::git
+# clears their environment, sets GIT_CONFIG_NOSYSTEM=1 and
+# GIT_CONFIG_GLOBAL=/dev/null, and passes the same settings with -c. This
+# copy is defence in depth for every other git in the image (an operator
+# shell, a git daemon sidecar built from this image). It must equal
+# lanternfish_core::git::HARDENED_CONFIG; a test in
+# crates/lanternfish-daemon/tests/release_files.rs keeps them equal.
+[core]
+	hooksPath = /dev/null
+	fsmonitor = false
+	quotePath = false
+[protocol]
+	allow = never
+[protocol "https"]
+	allow = always
+[protocol "git"]
+	allow = always
+[gc]
+	auto = 0
+	autoDetach = false
+[maintenance]
+	auto = false
+	autoDetach = false

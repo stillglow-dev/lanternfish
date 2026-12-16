@@ -1,0 +1,1063 @@
+{
+  "tools": [
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Search code"
+      },
+      "description": "Search file contents across repos and refs. Returns matching lines grouped by (repo, ref, path), first k files in the requested order (canonical unless order says otherwise), with complete, truncation_reason and skipped[].\nExamples:\n{\"query\": \"healthHandler\"}\n{\"query\": \"func \\\\w+Handler\", \"regex\": true, \"scope\": {\"path\": \"**/*.go\"}}\n{\"query\": \"case:yes (file:\\\\.go$ or file:\\\\.rs$) Handler -test\", \"syntax\": \"zoekt\"}\n{\"query\": \"TODO\", \"mode\": \"repo_counts\", \"refs\": [\"refs/heads/**\"]}",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "case_sensitive": {
+            "type": "boolean"
+          },
+          "context": {
+            "default": 0,
+            "description": "lines of context around each shown matching line (matches mode); cut before any match under the response size: rows from the one marked context_cut (response_size, unreadable or deadline) on have none",
+            "maximum": 5,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cursor": {
+            "description": "cursor of the previous answer, with the same arguments, for the next page (implies its snapshot; k may change)",
+            "type": "string"
+          },
+          "k": {
+            "default": 50,
+            "description": "files to return, first k in the requested order; null = exhaustive (batch)",
+            "maximum": 10000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "lines_per_file": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mode": {
+            "default": "matches",
+            "enum": [
+              "matches",
+              "files",
+              "repo_counts"
+            ],
+            "type": "string"
+          },
+          "on_incomplete": {
+            "description": "error: never a partial answer: an incomplete error naming skipped[] whenever anything was not searched or read, except the caller's own k or per_repo_limit and a page cut that returns a cursor, next_after or next_offset to continue; disclose: the partial answer with complete:false; absent: the server's default (disclose unless configured)",
+            "enum": [
+              "disclose",
+              "error"
+            ],
+            "type": "string"
+          },
+          "order": {
+            "description": "canonical: (repo, ref, path) byte order; rank: best matches first (every match is scored, so a broad search can stop at the budget); absent: the server's default, canonical unless configured; not for repo_counts",
+            "enum": [
+              "canonical",
+              "rank"
+            ],
+            "type": "string"
+          },
+          "per_repo_limit": {
+            "description": "at most this many files per repo (all its refs together), first in the requested order; matches and files modes; repos with more are listed in skipped[] as repo_cap",
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "description": "a literal (default), a regex with regex:true, or a query string with syntax:\"zoekt\"",
+            "type": "string"
+          },
+          "refs": {
+            "description": "refs per repo: exact (\"main\", \"heads/x\", \"refs/tags/v1\", \"HEAD\") or globs (\"refs/heads/*\", \"!refs/tags/*-rc*\"); default: each repo's default branch; with syntax:\"zoekt\" a rev: term in the query gives this list instead (not both)",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "regex": {
+            "type": "boolean"
+          },
+          "response_format": {
+            "default": "concise",
+            "description": "text rendering: concise repo@ref:path:line lines, or the full JSON",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
+            "type": "string"
+          },
+          "scope": {
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "description": "path glob: * within a segment, ** any depth, ?, [..], {a,b}",
+                "type": "string"
+              },
+              "repos": {
+                "description": "repo ids, e.g. host/owner/name",
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
+          "snapshot": {
+            "description": "snapshot token from an earlier response (pins the index state)",
+            "type": "string"
+          },
+          "spans": {
+            "default": false,
+            "description": "matches mode: each row adds spans, per shown line the [start, end) byte offsets of the matches in its text",
+            "type": "boolean"
+          },
+          "syntax": {
+            "default": "pattern",
+            "enum": [
+              "pattern",
+              "zoekt"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "search_code",
+      "title": "Search code"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Find paths"
+      },
+      "description": "Find file paths matching a glob over visible refs, including files content search skips (binary, too large, symlinks); each has searchable and reason. Default k 100.\nExamples:\n{\"pattern\": \"**/*.proto\"}\n{\"pattern\": \"src/**/test_*.py\", \"scope\": {\"repos\": [\"host/acme/api\"]}, \"refs\": [\"refs/heads/*\"]}",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "k": {
+            "default": 100,
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "on_incomplete": {
+            "description": "error: never a partial answer: an incomplete error naming skipped[] whenever anything was not searched or read, except the caller's own k or per_repo_limit and a page cut that returns a cursor, next_after or next_offset to continue; disclose: the partial answer with complete:false; absent: the server's default (disclose unless configured)",
+            "enum": [
+              "disclose",
+              "error"
+            ],
+            "type": "string"
+          },
+          "pattern": {
+            "type": "string"
+          },
+          "refs": {
+            "description": "refs per repo: exact (\"main\", \"heads/x\", \"refs/tags/v1\", \"HEAD\") or globs (\"refs/heads/*\", \"!refs/tags/*-rc*\"); default: each repo's default branch",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "response_format": {
+            "default": "concise",
+            "description": "text rendering: concise repo@ref:path:line lines, or the full JSON",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
+            "type": "string"
+          },
+          "scope": {
+            "additionalProperties": false,
+            "properties": {
+              "repos": {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
+          "snapshot": {
+            "description": "snapshot token from an earlier response (pins the index state)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pattern"
+        ],
+        "type": "object"
+      },
+      "name": "glob",
+      "title": "Find paths"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "List directory"
+      },
+      "description": "List one directory of a repo at a ref (default: the default branch). depth 1..=3.\nExample: {\"repo\": \"host/acme/api\", \"path\": \"src\", \"depth\": 2}",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "results.cursor of the previous page, with the same repo, ref, path and depth, for the next page (implies its snapshot)",
+            "type": "string"
+          },
+          "depth": {
+            "default": 1,
+            "maximum": 3,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "on_incomplete": {
+            "description": "error: never a partial answer: an incomplete error naming skipped[] whenever anything was not searched or read, except the caller's own k or per_repo_limit and a page cut that returns a cursor, next_after or next_offset to continue; disclose: the partial answer with complete:false; absent: the server's default (disclose unless configured)",
+            "enum": [
+              "disclose",
+              "error"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "default": "",
+            "description": "directory; \"\" is the root",
+            "type": "string"
+          },
+          "ref": {
+            "type": "string"
+          },
+          "repo": {
+            "type": "string"
+          },
+          "response_format": {
+            "default": "concise",
+            "description": "text rendering: concise repo@ref:path:line lines, or the full JSON",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
+            "type": "string"
+          },
+          "snapshot": {
+            "description": "snapshot token from an earlier response (pins the index state)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo"
+        ],
+        "type": "object"
+      },
+      "name": "list_tree",
+      "title": "List directory"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Read file"
+      },
+      "description": "Read a window of a file at a ref's pinned commit: at most 500 lines from offset (1-based); continue at next_offset.\nExample: {\"repo\": \"host/acme/api\", \"path\": \"src/main.go\", \"offset\": 120, \"limit\": 80}",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 500,
+            "maximum": 500,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "offset": {
+            "default": 1,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "on_incomplete": {
+            "description": "error: never a partial answer: an incomplete error naming skipped[] whenever anything was not searched or read, except the caller's own k or per_repo_limit and a page cut that returns a cursor, next_after or next_offset to continue; disclose: the partial answer with complete:false; absent: the server's default (disclose unless configured)",
+            "enum": [
+              "disclose",
+              "error"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "ref": {
+            "type": "string"
+          },
+          "repo": {
+            "type": "string"
+          },
+          "response_format": {
+            "default": "concise",
+            "description": "text rendering: concise repo@ref:path:line lines, or the full JSON",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
+            "type": "string"
+          },
+          "snapshot": {
+            "description": "snapshot token from an earlier response (pins the index state)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "path"
+        ],
+        "type": "object"
+      },
+      "name": "read_file",
+      "title": "Read file"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "List refs"
+      },
+      "description": "List a repo's branches and tags with their pinned commits, optionally only those containing a commit (full hex).\nExamples:\n{\"repo\": \"host/acme/api\", \"kind\": \"tag\"}\n{\"repo\": \"host/acme/api\", \"contains_commit\": \"<40 or 64 hex>\"}",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "contains_commit": {
+            "description": "full commit id",
+            "type": "string"
+          },
+          "glob": {
+            "description": "ref glob over full names, e.g. refs/heads/release/*",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "branch",
+              "tag"
+            ],
+            "type": "string"
+          },
+          "on_incomplete": {
+            "description": "error: never a partial answer: an incomplete error naming skipped[] whenever anything was not searched or read, except the caller's own k or per_repo_limit and a page cut that returns a cursor, next_after or next_offset to continue; disclose: the partial answer with complete:false; absent: the server's default (disclose unless configured)",
+            "enum": [
+              "disclose",
+              "error"
+            ],
+            "type": "string"
+          },
+          "repo": {
+            "type": "string"
+          },
+          "response_format": {
+            "default": "concise",
+            "description": "text rendering: concise repo@ref:path:line lines, or the full JSON",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
+            "type": "string"
+          },
+          "snapshot": {
+            "description": "snapshot token from an earlier response (pins the index state)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo"
+        ],
+        "type": "object"
+      },
+      "name": "list_refs",
+      "title": "List refs"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "List repositories"
+      },
+      "description": "List the repositories you can read, one row each, by id in byte order: host, default branch (when readable and indexed), state (indexed, no_visible_default, not_indexed, held, unavailable, empty) and the repository's skipped[] entries as notes. Filters apply before the page is cut: host (the id's first segment, exact), match (literal substring, ASCII case-insensitive; other bytes exact), prefix (literal, case-sensitive). Page with after = the previous next_after; limit 1..=500, default 100.\nExamples:\n{\"match\": \"api\"}\n{\"host\": \"github.com\", \"after\": \"github.com/acme/api\"}",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "after": {
+            "description": "list ids after this one (byte order): the previous next_after",
+            "type": "string"
+          },
+          "host": {
+            "description": "the id's first segment, exactly",
+            "type": "string"
+          },
+          "limit": {
+            "default": 100,
+            "maximum": 500,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "match": {
+            "description": "literal substring of the id, ASCII case-insensitive",
+            "type": "string"
+          },
+          "on_incomplete": {
+            "description": "error: never a partial answer: an incomplete error naming skipped[] whenever anything was not searched or read, except the caller's own k or per_repo_limit and a page cut that returns a cursor, next_after or next_offset to continue; disclose: the partial answer with complete:false; absent: the server's default (disclose unless configured)",
+            "enum": [
+              "disclose",
+              "error"
+            ],
+            "type": "string"
+          },
+          "prefix": {
+            "description": "literal id prefix, case-sensitive",
+            "type": "string"
+          },
+          "response_format": {
+            "default": "concise",
+            "description": "text rendering: concise repo@ref:path:line lines, or the full JSON",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
+            "type": "string"
+          },
+          "snapshot": {
+            "description": "snapshot token from an earlier response (pins the index state)",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "name": "list_repos",
+      "title": "List repositories"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Compare revisions"
+      },
+      "description": "Files changed from base to head in one repo (each a ref, or a full commit id reachable from a visible ref), in path order: status A/M/D/T, modes and blob ids, path-only files included. patch:true adds a unified diff per text file (at most 400 lines; binary, large and other path-only files get patch null with a reason). Default k 200 rows per page; when results.cursor is present, pass it as cursor for the next page.\nExamples:\n{\"repo\": \"host/acme/api\", \"base\": \"v1.2\", \"head\": \"main\"}\n{\"repo\": \"host/acme/api\", \"base\": \"<40 or 64 hex>\", \"head\": \"main\", \"path_glob\": \"src/**/*.go\", \"patch\": true}",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "base": {
+            "description": "ref or full commit id",
+            "type": "string"
+          },
+          "cursor": {
+            "description": "results.cursor of the previous page (implies its snapshot)",
+            "type": "string"
+          },
+          "head": {
+            "description": "ref or full commit id",
+            "type": "string"
+          },
+          "k": {
+            "default": 200,
+            "description": "rows per page",
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "on_incomplete": {
+            "description": "error: never a partial answer: an incomplete error naming skipped[] whenever anything was not searched or read, except the caller's own k or per_repo_limit and a page cut that returns a cursor, next_after or next_offset to continue; disclose: the partial answer with complete:false; absent: the server's default (disclose unless configured)",
+            "enum": [
+              "disclose",
+              "error"
+            ],
+            "type": "string"
+          },
+          "patch": {
+            "default": false,
+            "description": "add a unified diff (3 context lines) per text file",
+            "type": "boolean"
+          },
+          "path_glob": {
+            "description": "only paths matching this glob",
+            "type": "string"
+          },
+          "repo": {
+            "type": "string"
+          },
+          "response_format": {
+            "default": "concise",
+            "description": "text rendering: concise repo@ref:path:line lines, or the full JSON",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
+            "type": "string"
+          },
+          "snapshot": {
+            "description": "snapshot token from an earlier response (pins the index state)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "base",
+          "head"
+        ],
+        "type": "object"
+      },
+      "name": "compare_revisions",
+      "title": "Compare revisions"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Where else"
+      },
+      "description": "Where else the same content occurs, over every visible ref by default. target is one of: {\"blob\": full id}, {\"file\": {repo, ref?, path}} (exact: the same blob, searchable or not) or {\"snippet\": text} (exact bytes, up to 4096 bytes and 64 lines; one row per line an occurrence starts on). mode \"near\" (blob or file) lists files holding at least half of the target's fingerprint lines (distinctive lines, compared whitespace-trimmed), with matched/of, most similar first. Default k 100.\nExamples:\n{\"target\": {\"file\": {\"repo\": \"host/acme/api\", \"path\": \"src/client.go\"}}}\n{\"target\": {\"snippet\": \"retries := 3\\nbackoff := time.Second\"}}\n{\"target\": {\"file\": {\"repo\": \"host/acme/api\", \"path\": \"src/client.go\"}}, \"mode\": \"near\"}",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "k": {
+            "default": 100,
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "mode": {
+            "default": "exact",
+            "description": "near: blob or file targets only",
+            "enum": [
+              "exact",
+              "near"
+            ],
+            "type": "string"
+          },
+          "on_incomplete": {
+            "description": "error: never a partial answer: an incomplete error naming skipped[] whenever anything was not searched or read, except the caller's own k or per_repo_limit and a page cut that returns a cursor, next_after or next_offset to continue; disclose: the partial answer with complete:false; absent: the server's default (disclose unless configured)",
+            "enum": [
+              "disclose",
+              "error"
+            ],
+            "type": "string"
+          },
+          "refs": {
+            "description": "refs per repo, as search_code; default: every visible ref (refs/**)",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "response_format": {
+            "default": "concise",
+            "description": "text rendering: concise repo@ref:path:line lines, or the full JSON",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
+            "type": "string"
+          },
+          "scope": {
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "description": "path glob",
+                "type": "string"
+              },
+              "repos": {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
+          "snapshot": {
+            "description": "snapshot token from an earlier response (pins the index state)",
+            "type": "string"
+          },
+          "target": {
+            "additionalProperties": false,
+            "description": "exactly one of blob, file, snippet",
+            "maxProperties": 1,
+            "minProperties": 1,
+            "properties": {
+              "blob": {
+                "description": "full blob id (40 or 64 hex)",
+                "type": "string"
+              },
+              "file": {
+                "additionalProperties": false,
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  },
+                  "ref": {
+                    "description": "default: the repo's default branch",
+                    "type": "string"
+                  },
+                  "repo": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "repo",
+                  "path"
+                ],
+                "type": "object"
+              },
+              "snippet": {
+                "description": "literal text, matched byte for byte (newlines included)",
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "type": "object"
+      },
+      "name": "where_else",
+      "title": "Where else"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Explain query"
+      },
+      "description": "Explain how a search_code call would run: effective regex, gram plan, scope over visible refs, class, budgets and candidate files (post-ACL). Takes search_code's arguments.\nExample: {\"query\": \"foo.*bar\", \"regex\": true}",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "case_sensitive": {
+            "type": "boolean"
+          },
+          "k": {
+            "default": 50,
+            "description": "files to return, first k in the requested order; null = exhaustive (batch)",
+            "maximum": 10000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "lines_per_file": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mode": {
+            "default": "matches",
+            "enum": [
+              "matches",
+              "files",
+              "repo_counts"
+            ],
+            "type": "string"
+          },
+          "on_incomplete": {
+            "description": "error: never a partial answer: an incomplete error naming skipped[] whenever anything was not searched or read, except the caller's own k or per_repo_limit and a page cut that returns a cursor, next_after or next_offset to continue; disclose: the partial answer with complete:false; absent: the server's default (disclose unless configured)",
+            "enum": [
+              "disclose",
+              "error"
+            ],
+            "type": "string"
+          },
+          "order": {
+            "description": "canonical: (repo, ref, path) byte order; rank: best matches first (every match is scored, so a broad search can stop at the budget); absent: the server's default, canonical unless configured; not for repo_counts",
+            "enum": [
+              "canonical",
+              "rank"
+            ],
+            "type": "string"
+          },
+          "per_repo_limit": {
+            "description": "at most this many files per repo (all its refs together), first in the requested order; matches and files modes; repos with more are listed in skipped[] as repo_cap",
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "description": "a literal (default), a regex with regex:true, or a query string with syntax:\"zoekt\"",
+            "type": "string"
+          },
+          "refs": {
+            "description": "refs per repo: exact (\"main\", \"heads/x\", \"refs/tags/v1\", \"HEAD\") or globs (\"refs/heads/*\", \"!refs/tags/*-rc*\"); default: each repo's default branch; with syntax:\"zoekt\" a rev: term in the query gives this list instead (not both)",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "regex": {
+            "type": "boolean"
+          },
+          "response_format": {
+            "default": "concise",
+            "description": "text rendering: concise repo@ref:path:line lines, or the full JSON",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
+            "type": "string"
+          },
+          "scope": {
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "description": "path glob: * within a segment, ** any depth, ?, [..], {a,b}",
+                "type": "string"
+              },
+              "repos": {
+                "description": "repo ids, e.g. host/owner/name",
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
+          "snapshot": {
+            "description": "snapshot token from an earlier response (pins the index state)",
+            "type": "string"
+          },
+          "syntax": {
+            "default": "pattern",
+            "enum": [
+              "pattern",
+              "zoekt"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "explain_query",
+      "title": "Explain query"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Find definitions"
+      },
+      "description": "Where a symbol is defined: definitions first, then unparsed, code, string and comment rows. Every word-bounded occurrence of symbol in visible content, each with a tier (syntactic: parsed with tree-sitter; search: lexical only) and a role (definition, code, comment, string, or unparsed with a reason). No occurrence is ever dropped for lack of a parse; roles filters explicitly and counts cover every row. col_start/col_end are byte offsets in the line.\nExamples:\n{\"symbol\": \"parseConfig\"}\n{\"symbol\": \"Handler\", \"repo\": \"host/acme/api\", \"ref\": \"v1.2\"}\n{\"symbol\": \"Widget\", \"scope\": \"scope\", \"path\": \"**/*.go\", \"roles\": [\"definition\"]}",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "results.cursor of the previous page, with the same arguments (implies its snapshot; limit may change)",
+            "type": "string"
+          },
+          "limit": {
+            "default": 50,
+            "description": "rows returned",
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "on_incomplete": {
+            "description": "error: never a partial answer: an incomplete error naming skipped[] whenever anything was not searched or read, except the caller's own k or per_repo_limit and a page cut that returns a cursor, next_after or next_offset to continue; disclose: the partial answer with complete:false; absent: the server's default (disclose unless configured)",
+            "enum": [
+              "disclose",
+              "error"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "description": "path glob: * within a segment, ** any depth, ?, [..], {a,b}",
+            "type": "string"
+          },
+          "ref": {
+            "description": "a ref of repo (scope repo only); default: its default branch",
+            "type": "string"
+          },
+          "refs": {
+            "description": "scope scope: refs per repo, as search_code; default each repo's default branch",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "repo": {
+            "description": "repo id; scope repo (the default when given), deps_of_repo or dependents",
+            "type": "string"
+          },
+          "repos": {
+            "description": "scope scope: repo ids; default every visible repo",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "response_format": {
+            "default": "concise",
+            "description": "text rendering: concise repo@ref:path:line:col lines, or the full JSON",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
+            "type": "string"
+          },
+          "roles": {
+            "description": "keep only these roles; counts still cover every row",
+            "items": {
+              "enum": [
+                "definition",
+                "code",
+                "comment",
+                "string",
+                "unparsed"
+              ],
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "scope": {
+            "description": "repo: repo at ref; scope: repos/refs/path as search_code (default without repo); deps_of_repo / dependents: repo and the repos it depends on / that depend on it, at default branches (needs a dependency graph)",
+            "enum": [
+              "repo",
+              "deps_of_repo",
+              "dependents",
+              "scope"
+            ],
+            "type": "string"
+          },
+          "snapshot": {
+            "description": "snapshot token from an earlier response (pins the index state)",
+            "type": "string"
+          },
+          "symbol": {
+            "description": "one identifier, matched exactly (case-sensitive, word-bounded)",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "symbol"
+        ],
+        "type": "object"
+      },
+      "name": "lf_nav_definitions",
+      "title": "Find definitions"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Find references"
+      },
+      "description": "Where a symbol is used: code rows first, then unparsed, string, comment and definition rows. Every word-bounded occurrence of symbol in visible content, each with a tier (syntactic: parsed with tree-sitter; search: lexical only) and a role (definition, code, comment, string, or unparsed with a reason). No occurrence is ever dropped for lack of a parse; roles filters explicitly and counts cover every row. col_start/col_end are byte offsets in the line.\nExamples:\n{\"symbol\": \"parseConfig\"}\n{\"symbol\": \"Widget\", \"repo\": \"host/acme/lib\", \"scope\": \"dependents\"}",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "results.cursor of the previous page, with the same arguments (implies its snapshot; limit may change)",
+            "type": "string"
+          },
+          "limit": {
+            "default": 50,
+            "description": "rows returned",
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "on_incomplete": {
+            "description": "error: never a partial answer: an incomplete error naming skipped[] whenever anything was not searched or read, except the caller's own k or per_repo_limit and a page cut that returns a cursor, next_after or next_offset to continue; disclose: the partial answer with complete:false; absent: the server's default (disclose unless configured)",
+            "enum": [
+              "disclose",
+              "error"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "description": "path glob: * within a segment, ** any depth, ?, [..], {a,b}",
+            "type": "string"
+          },
+          "ref": {
+            "description": "a ref of repo (scope repo only); default: its default branch",
+            "type": "string"
+          },
+          "refs": {
+            "description": "scope scope: refs per repo, as search_code; default each repo's default branch",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "repo": {
+            "description": "repo id; scope repo (the default when given), deps_of_repo or dependents",
+            "type": "string"
+          },
+          "repos": {
+            "description": "scope scope: repo ids; default every visible repo",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "response_format": {
+            "default": "concise",
+            "description": "text rendering: concise repo@ref:path:line:col lines, or the full JSON",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
+            "type": "string"
+          },
+          "roles": {
+            "description": "keep only these roles; counts still cover every row",
+            "items": {
+              "enum": [
+                "definition",
+                "code",
+                "comment",
+                "string",
+                "unparsed"
+              ],
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "scope": {
+            "description": "repo: repo at ref; scope: repos/refs/path as search_code (default without repo); deps_of_repo / dependents: repo and the repos it depends on / that depend on it, at default branches (needs a dependency graph)",
+            "enum": [
+              "repo",
+              "deps_of_repo",
+              "dependents",
+              "scope"
+            ],
+            "type": "string"
+          },
+          "snapshot": {
+            "description": "snapshot token from an earlier response (pins the index state)",
+            "type": "string"
+          },
+          "symbol": {
+            "description": "one identifier, matched exactly (case-sensitive, word-bounded)",
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "symbol"
+        ],
+        "type": "object"
+      },
+      "name": "lf_nav_references",
+      "title": "Find references"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Outline a file"
+      },
+      "description": "The syntactic definitions of one file (parsed with tree-sitter: Rust, Go, Java, JavaScript, TypeScript, Python, C, C++), in line order: name, kind, line and byte columns. status says why there is none (not_indexed, unsupported_language, nav_unavailable, or a parse failure); definitions inside parse-error regions are counted in in_error_regions, not listed. By name, not type-checked. At most 500 per page; results.cursor continues.\nExamples:\n{\"repo\": \"host/acme/api\", \"path\": \"src/config.go\"}\n{\"repo\": \"host/acme/api\", \"ref\": \"v1.2\", \"path\": \"lib/parse.rs\"}",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "results.cursor of the previous page, with the same repo, ref and path (implies its snapshot)",
+            "type": "string"
+          },
+          "on_incomplete": {
+            "description": "error: never a partial answer: an incomplete error naming skipped[] whenever anything was not searched or read, except the caller's own k or per_repo_limit and a page cut that returns a cursor, next_after or next_offset to continue; disclose: the partial answer with complete:false; absent: the server's default (disclose unless configured)",
+            "enum": [
+              "disclose",
+              "error"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "description": "the file's path",
+            "type": "string"
+          },
+          "ref": {
+            "description": "a ref of repo; default: its default branch",
+            "type": "string"
+          },
+          "repo": {
+            "description": "repo id",
+            "type": "string"
+          },
+          "response_format": {
+            "default": "concise",
+            "description": "text rendering: concise line:col kind name lines, or the full JSON",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
+            "type": "string"
+          },
+          "snapshot": {
+            "description": "snapshot token from an earlier response (pins the index state)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "path"
+        ],
+        "type": "object"
+      },
+      "name": "lf_nav_outline",
+      "title": "Outline a file"
+    }
+  ]
+}

@@ -1,0 +1,3137 @@
+# T1: ~500 repos for nightly runs and the P1/P2 spikes.
+# DRAFT: not mirrored yet. Target <= 60 GB of mirrors.
+#
+# Contents:
+# - every T0 repo (T0 is a subset of T1), with fork clusters added;
+# - established GitHub repos per language (created before 2023, pushed since
+#   2025-06, SPDX-licensed, not forks or archives, < 350 MB), selected from
+#   `gh search repos --sort stars` with tutorials/lists/prompt collections
+#   filtered out, quotas: Java 45, Kotlin 35, C# 40, TypeScript 45,
+#   JavaScript 25, Go 45, Python 45, Rust 40, C 30, C++ 35;
+# - fork clusters, mostly corporate GitHub forks (OpenShift, Grafana,
+#   LinkedIn, Confluent, Rancher) that track their upstream;
+# - off-GitHub repos: Gerrit/Gitiles, gitlab.com and self-hosted GitLab
+#   (freedesktop, GNOME, KDE, Debian salsa), Codeberg, kernel.org and
+#   savannah cgit, sourcehut, Bitbucket Cloud.
+#
+# release-branches and vendored strata were auto-detected (ls-remote heads,
+# top-level vendor/third_party/deps dirs); licenses for GitHub repos are
+# GitHub's SPDX detection, off-GitHub ones were assigned by hand. Entries
+# beyond T0 are not split into service vs library and default to service.
+# TODO: hand-check off-GitHub licenses and the auto-detected strata before
+# mirroring T1.
+#
+# Format: the strict TOML subset in crates/lanternfish-corpus/src/toml_lite.rs.
+
+[tier]
+name = "T1"
+max_refs = 8
+target_bytes = 60_000_000_000
+max_pack_bytes = 1_500_000_000
+max_blobs = 2_000_000
+
+[[repo]]
+url = "https://github.com/prometheus/prometheus.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "release-branches", "fork-cluster"]
+cluster = "prometheus"
+note = "release-X.Y branches"
+
+[[repo]]
+url = "https://github.com/prometheus/node_exporter.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "release-branches", "fork-cluster"]
+cluster = "node_exporter"
+
+[[repo]]
+url = "https://github.com/spf13/cobra.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/gin-gonic/gin.git"
+lang = "go"
+license = "MIT"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/etcd-io/bbolt.git"
+lang = "go"
+license = "MIT"
+strata = ["library", "release-branches", "fork-cluster"]
+cluster = "bbolt"
+note = "release-1.x branches"
+
+[[repo]]
+url = "https://github.com/grpc/grpc-go.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["library", "release-branches"]
+note = "v1.NN.x branches"
+
+[[repo]]
+url = "https://github.com/caddyserver/caddy.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/containerd/containerd.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "vendored", "release-branches", "fork-cluster"]
+cluster = "containerd"
+note = "vendor/ tree, release/X.Y branches"
+
+[[repo]]
+url = "https://github.com/podman-container-tools/skopeo.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "vendored"]
+note = "formerly containers/skopeo; vendor/ tree"
+
+[[repo]]
+url = "https://github.com/podman-container-tools/buildah.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "vendored", "release-branches"]
+note = "formerly containers/buildah; vendor/ tree"
+
+[[repo]]
+url = "https://go.googlesource.com/sync"
+lang = "go"
+license = "BSD-3-Clause"
+strata = ["library", "off-github"]
+note = "Gerrit/Gitiles"
+
+[[repo]]
+url = "https://go.googlesource.com/text"
+lang = "go"
+license = "BSD-3-Clause"
+strata = ["library", "off-github"]
+note = "Gerrit/Gitiles"
+
+[[repo]]
+url = "https://gitlab.com/gitlab-org/cli.git"
+lang = "go"
+license = "MIT"
+strata = ["service", "off-github"]
+note = "GitLab"
+
+[[repo]]
+url = "https://codeberg.org/Codeberg/pages-server.git"
+lang = "go"
+license = "EUPL-1.2"
+strata = ["service", "off-github"]
+note = "Codeberg (Forgejo)"
+
+[[repo]]
+url = "https://github.com/apache/commons-lang.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/mockito/mockito.git"
+lang = "java"
+license = "MIT"
+strata = ["library", "release-branches"]
+note = "release/N.x branches"
+
+[[repo]]
+url = "https://github.com/junit-team/junit-framework.git"
+lang = "java"
+license = "EPL-2.0"
+strata = ["library", "release-branches"]
+note = "formerly junit-team/junit5"
+
+[[repo]]
+url = "https://github.com/spring-projects/spring-petclinic.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/apache/maven-resolver.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/lysine-dev/retrofit.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["library"]
+note = "formerly square/retrofit"
+
+[[repo]]
+url = "https://github.com/lysine-dev/okhttp.git"
+lang = "kotlin"
+license = "Apache-2.0"
+strata = ["library", "release-branches"]
+note = "formerly square/okhttp; okhttp_X.Y.x branches"
+
+[[repo]]
+url = "https://github.com/ktorio/ktor.git"
+lang = "kotlin"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/Kotlin/kotlinx.coroutines.git"
+lang = "kotlin"
+license = "Apache-2.0"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/JamesNK/Newtonsoft.Json.git"
+lang = "csharp"
+license = "MIT"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/serilog/serilog.git"
+lang = "csharp"
+license = "Apache-2.0"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/npgsql/npgsql.git"
+lang = "csharp"
+license = "PostgreSQL"
+strata = ["library", "release-branches"]
+note = "hotfix/X.Y.Z branches"
+
+[[repo]]
+url = "https://github.com/App-vNext/Polly.git"
+lang = "csharp"
+license = "BSD-3-Clause"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/MassTransit/MassTransit.git"
+lang = "csharp"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/jellyfin/jellyfin.git"
+lang = "csharp"
+license = "GPL-2.0-only"
+strata = ["service", "release-branches"]
+note = "release-10.X.z branches"
+
+[[repo]]
+url = "https://github.com/vuejs/core.git"
+lang = "typescript"
+license = "MIT"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/honojs/hono.git"
+lang = "typescript"
+license = "MIT"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/sveltejs/svelte.git"
+lang = "javascript"
+license = "MIT"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/axios/axios.git"
+lang = "javascript"
+license = "MIT"
+strata = ["library", "release-branches"]
+note = "v0.x / v1.x branches"
+
+[[repo]]
+url = "https://github.com/expressjs/express.git"
+lang = "javascript"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/microsoft/vscode-languageserver-node.git"
+lang = "typescript"
+license = "MIT"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/psf/requests.git"
+lang = "python"
+license = "Apache-2.0"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/pallets/flask.git"
+lang = "python"
+license = "BSD-3-Clause"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/encode/httpx.git"
+lang = "python"
+license = "BSD-3-Clause"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/sqlalchemy/sqlalchemy.git"
+lang = "python"
+license = "MIT"
+strata = ["library", "release-branches"]
+note = "rel_X_Y branches"
+
+[[repo]]
+url = "https://github.com/django/django.git"
+lang = "python"
+license = "BSD-3-Clause"
+strata = ["service", "release-branches"]
+note = "stable/X.Y.x branches"
+
+[[repo]]
+url = "https://gerrit.googlesource.com/git-repo"
+lang = "python"
+license = "Apache-2.0"
+strata = ["service", "off-github"]
+note = "Gerrit/Gitiles"
+
+[[repo]]
+url = "https://github.com/BurntSushi/ripgrep.git"
+lang = "rust"
+license = "Unlicense OR MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/serde-rs/serde.git"
+lang = "rust"
+license = "MIT OR Apache-2.0"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/clap-rs/clap.git"
+lang = "rust"
+license = "MIT OR Apache-2.0"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/tokio-rs/tokio.git"
+lang = "rust"
+license = "MIT"
+strata = ["library", "release-branches"]
+note = "tokio-1.NN.x LTS branches"
+
+[[repo]]
+url = "https://github.com/tikv/tikv.git"
+lang = "rust"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+note = "release-X.Y branches"
+
+[[repo]]
+url = "https://github.com/redis/redis.git"
+lang = "c"
+license = "RSALv2 OR SSPL-1.0 OR AGPL-3.0-only"
+strata = ["service", "release-branches", "vendored", "fork-cluster"]
+cluster = "redis"
+note = "upstream of the redis hard-fork cluster; deps/ vendored"
+
+[[repo]]
+url = "https://github.com/valkey-io/valkey.git"
+lang = "c"
+license = "BSD-3-Clause"
+strata = ["service", "release-branches", "vendored", "fork-cluster"]
+cluster = "redis"
+note = "hard fork of redis 7.2.4"
+
+[[repo]]
+url = "https://github.com/Snapchat/KeyDB.git"
+lang = "cpp"
+license = "BSD-3-Clause"
+strata = ["service", "vendored", "fork-cluster"]
+cluster = "redis"
+note = "hard fork of redis"
+
+[[repo]]
+url = "https://github.com/google/leveldb.git"
+lang = "cpp"
+license = "BSD-3-Clause"
+strata = ["library", "fork-cluster"]
+cluster = "leveldb"
+note = "upstream of a GitHub fork network"
+
+[[repo]]
+url = "https://github.com/bitcoin-core/leveldb-subtree.git"
+lang = "cpp"
+license = "BSD-3-Clause"
+strata = ["library", "fork-cluster"]
+cluster = "leveldb"
+note = "GitHub fork of google/leveldb"
+
+[[repo]]
+url = "https://github.com/Mojang/leveldb.git"
+lang = "cpp"
+license = "BSD-3-Clause"
+strata = ["library", "fork-cluster"]
+cluster = "leveldb"
+note = "GitHub fork of google/leveldb"
+
+[[repo]]
+url = "https://github.com/fmtlib/fmt.git"
+lang = "cpp"
+license = "MIT"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/google/googletest.git"
+lang = "cpp"
+license = "BSD-3-Clause"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/abseil/abseil-cpp.git"
+lang = "cpp"
+license = "Apache-2.0"
+strata = ["library", "release-branches"]
+note = "lts_YYYY_MM_DD branches"
+
+[[repo]]
+url = "https://github.com/libuv/libuv.git"
+lang = "c"
+license = "MIT"
+strata = ["library", "release-branches"]
+note = "default branch v1.x"
+
+[[repo]]
+url = "https://github.com/libgit2/libgit2.git"
+lang = "c"
+license = "GPL-2.0-only WITH GCC-exception-2.0"
+strata = ["library", "vendored", "release-branches"]
+note = "deps/ vendored; maint/vX.Y branches"
+
+[[repo]]
+url = "git://git.kernel.org/pub/scm/utils/kernel/kmod/kmod.git"
+lang = "c"
+license = "LGPL-2.1-or-later"
+strata = ["library", "off-github"]
+note = "kernel.org cgit over git://"
+
+[[repo]]
+url = "https://codeberg.org/dnkl/foot.git"
+lang = "c"
+license = "MIT"
+strata = ["service", "off-github", "release-branches"]
+note = "Codeberg; releases/X.Y branches"
+
+[[repo]]
+url = "https://github.com/macrozheng/mall.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/spring-projects/spring-boot.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/spring-projects/spring-framework.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/dbeaver/dbeaver.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/skylot/jadx.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/jeecgboot/JeecgBoot.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/ReactiveX/RxJava.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/apache/dubbo.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/TeamNewPipe/NewPipe.git"
+lang = "java"
+license = "GPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/YunaiV/ruoyi-vue-pro.git"
+lang = "java"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/halo-dev/halo.git"
+lang = "java"
+license = "GPL-3.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/alibaba/arthas.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/yuliskov/SmartTube.git"
+lang = "java"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/airbnb/lottie-android.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/netty/netty.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service", "fork-cluster", "release-branches"]
+cluster = "netty"
+
+[[repo]]
+url = "https://github.com/apache/kafka.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service", "fork-cluster", "release-branches"]
+cluster = "kafka"
+
+[[repo]]
+url = "https://github.com/zxing/zxing.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/alibaba/nacos.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/binarywang/WxJava.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/xuxueli/xxl-job.git"
+lang = "java"
+license = "GPL-3.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/kestra-io/kestra.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/chinabugotech/hutool.git"
+lang = "java"
+license = "MulanPSL-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/apolloconfig/apollo.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/alibaba/canal.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/alibaba/spring-cloud-alibaba.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/alibaba/druid.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/jenkinsci/jenkins.git"
+lang = "java"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/apache/incubator-seata.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/apache/skywalking.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/redisson/redisson.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/google/gson.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/alibaba/Sentinel.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/apache/rocketmq.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/elunez/eladmin.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/brettwooldridge/HikariCP.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/mybatis/mybatis-3.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/linlinjava/litemall.git"
+lang = "java"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/ReactiveX/RxAndroid.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/YunaiV/yudao-cloud.git"
+lang = "java"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/dromara/Sa-Token.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/antlr/antlr4.git"
+lang = "java"
+license = "BSD-3-Clause"
+strata = ["service", "fork-cluster"]
+cluster = "antlr4"
+
+[[repo]]
+url = "https://github.com/ben-manes/caffeine.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/infinilabs/analysis-ik.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/team-spotube/spotube.git"
+lang = "kotlin"
+license = "AGPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/PhilJay/MPAndroidChart.git"
+lang = "kotlin"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/RikkaApps/Shizuku.git"
+lang = "kotlin"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/JunkFood02/Seal.git"
+lang = "kotlin"
+license = "GPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/ReVanced/revanced-manager.git"
+lang = "kotlin"
+license = "GPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/CymChad/BaseRecyclerViewAdapterHelper.git"
+lang = "kotlin"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/android/nowinandroid.git"
+lang = "kotlin"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/tiann/KernelSU.git"
+lang = "kotlin"
+license = "GPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/JetBrains/compose-multiplatform.git"
+lang = "kotlin"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/meta/fresco.git"
+lang = "kotlin"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/thunderbird/thunderbird-android.git"
+lang = "kotlin"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/orhanobut/logger.git"
+lang = "kotlin"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/libre-tube/LibreTube.git"
+lang = "kotlin"
+license = "GPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/coil-kt/coil.git"
+lang = "kotlin"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/YiiGuxing/TranslationPlugin.git"
+lang = "kotlin"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/mikepenz/MaterialDrawer.git"
+lang = "kotlin"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/recloudstream/cloudstream.git"
+lang = "kotlin"
+license = "GPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/deniscerri/ytdlnis.git"
+lang = "kotlin"
+license = "GPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/JakeWharton/timber.git"
+lang = "kotlin"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/AppIntro/AppIntro.git"
+lang = "kotlin"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/iSoron/uhabits.git"
+lang = "kotlin"
+license = "GPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/JetBrains/ideavim.git"
+lang = "kotlin"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/square/moshi.git"
+lang = "kotlin"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/InsertKoinIO/koin.git"
+lang = "kotlin"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/bitwarden/android.git"
+lang = "kotlin"
+license = "GPL-3.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/zhanghai/MaterialFiles.git"
+lang = "kotlin"
+license = "GPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/lysine-dev/okio.git"
+lang = "kotlin"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/subhra74/xdm.git"
+lang = "kotlin"
+license = "GPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/florisboard/florisboard.git"
+lang = "kotlin"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/javalin/javalin.git"
+lang = "kotlin"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/d4rken-org/sdmaid-se.git"
+lang = "kotlin"
+license = "GPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/uber/RIBs.git"
+lang = "kotlin"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/Droid-ify/client.git"
+lang = "kotlin"
+license = "GPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/Kunzisoft/KeePassDX.git"
+lang = "kotlin"
+license = "GPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/ReadYouApp/ReadYou.git"
+lang = "kotlin"
+license = "GPL-3.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/PowerShell/PowerShell.git"
+lang = "csharp"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/files-community/Files.git"
+lang = "csharp"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/ShareX/ShareX.git"
+lang = "csharp"
+license = "GPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/DevToys-app/DevToys.git"
+lang = "csharp"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/AvaloniaUI/Avalonia.git"
+lang = "csharp"
+license = "MIT"
+strata = ["service", "release-branches", "vendored"]
+note = "top-level external/"
+
+[[repo]]
+url = "https://github.com/microsoft/calculator.git"
+lang = "csharp"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/NickeManarin/ScreenToGif.git"
+lang = "csharp"
+license = "MS-PL"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/icsharpcode/ILSpy.git"
+lang = "csharp"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/QL-Win/QuickLook.git"
+lang = "csharp"
+license = "GPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/BCUninstaller/Bulk-Crap-Uninstaller.git"
+lang = "csharp"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/jasontaylordev/CleanArchitecture.git"
+lang = "csharp"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/ppy/osu.git"
+lang = "csharp"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/ardalis/CleanArchitecture.git"
+lang = "csharp"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/Jackett/Jackett.git"
+lang = "csharp"
+license = "GPL-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/Flow-Launcher/Flow.Launcher.git"
+lang = "csharp"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/Tichau/FileConverter.git"
+lang = "csharp"
+license = "GPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/SubtitleEdit/subtitleedit.git"
+lang = "csharp"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/Radarr/Radarr.git"
+lang = "csharp"
+license = "GPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/dotnet/efcore.git"
+lang = "csharp"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/JosefNemec/Playnite.git"
+lang = "csharp"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/winsw/winsw.git"
+lang = "csharp"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/Tyrrrz/DiscordChatExporter.git"
+lang = "csharp"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/lostindark/DriverStoreExplorer.git"
+lang = "csharp"
+license = "GPL-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/Kareadita/Kavita.git"
+lang = "csharp"
+license = "GPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/spectreconsole/spectre.console.git"
+lang = "csharp"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/dotnet/BenchmarkDotNet.git"
+lang = "csharp"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/tui-cs/Terminal.Gui.git"
+lang = "csharp"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/Cysharp/UniTask.git"
+lang = "csharp"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/mRemoteNG/mRemoteNG.git"
+lang = "csharp"
+license = "GPL-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/dotnet/orleans.git"
+lang = "csharp"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/MathewSachin/Captura.git"
+lang = "csharp"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/MudBlazor/MudBlazor.git"
+lang = "csharp"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/TechnitiumSoftware/DnsServer.git"
+lang = "csharp"
+license = "GPL-3.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/runcat-dev/RunCat365.git"
+lang = "csharp"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/0x7c13/Notepads.git"
+lang = "csharp"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/AutoDarkMode/Windows-Auto-Night-Mode.git"
+lang = "csharp"
+license = "GPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/MahApps/MahApps.Metro.git"
+lang = "csharp"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/restsharp/RestSharp.git"
+lang = "csharp"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/lepoco/wpfui.git"
+lang = "csharp"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/excalidraw/excalidraw.git"
+lang = "typescript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/immich-app/immich.git"
+lang = "typescript"
+license = "AGPL-3.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/microsoft/playwright.git"
+lang = "typescript"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/ant-design/ant-design.git"
+lang = "typescript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/tailwindlabs/tailwindcss.git"
+lang = "typescript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/mermaid-js/mermaid.git"
+lang = "typescript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/vitejs/vite.git"
+lang = "typescript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/hoppscotch/hoppscotch.git"
+lang = "typescript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/coder/code-server.git"
+lang = "typescript"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/Eugeny/tabby.git"
+lang = "typescript"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/apache/echarts.git"
+lang = "typescript"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/marktext/marktext.git"
+lang = "typescript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/makeplane/plane.git"
+lang = "typescript"
+license = "AGPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/socketio/socket.io.git"
+lang = "typescript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/reduxjs/redux.git"
+lang = "typescript"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/nuxt/nuxt.git"
+lang = "typescript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/pmndrs/zustand.git"
+lang = "typescript"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/remix-run/react-router.git"
+lang = "typescript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/lyswhut/lx-music-desktop.git"
+lang = "typescript"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/TanStack/query.git"
+lang = "typescript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/slidevjs/slidev.git"
+lang = "typescript"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/pixijs/pixijs.git"
+lang = "typescript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/prisma/orm.git"
+lang = "typescript"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/slab/quill.git"
+lang = "typescript"
+license = "BSD-3-Clause"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/mifi/lossless-cut.git"
+lang = "typescript"
+license = "GPL-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/jestjs/jest.git"
+lang = "typescript"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/react-hook-form/react-hook-form.git"
+lang = "typescript"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/colinhacks/zod.git"
+lang = "typescript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/babel/babel.git"
+lang = "typescript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/streamich/react-use.git"
+lang = "typescript"
+license = "Unlicense"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/FuelLabs/fuels-ts.git"
+lang = "typescript"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/nolimits4web/swiper.git"
+lang = "typescript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/hexojs/hexo.git"
+lang = "typescript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/styled-components/styled-components.git"
+lang = "typescript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/trpc/trpc.git"
+lang = "typescript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/chakra-ui/chakra-ui.git"
+lang = "typescript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/umami-software/umami.git"
+lang = "typescript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/vadimdemedes/ink.git"
+lang = "typescript"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/Kong/insomnia.git"
+lang = "typescript"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/xyflow/xyflow.git"
+lang = "typescript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/ueberdosis/tiptap.git"
+lang = "typescript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/ant-design/ant-design-pro.git"
+lang = "typescript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/portainer/portainer.git"
+lang = "typescript"
+license = "Zlib"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/AdguardTeam/AdGuardHome.git"
+lang = "typescript"
+license = "GPL-3.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/solidjs/solid.git"
+lang = "typescript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/twbs/bootstrap.git"
+lang = "javascript"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/louislam/uptime-kuma.git"
+lang = "javascript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/typicode/json-server.git"
+lang = "javascript"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/juliangarnier/anime.git"
+lang = "javascript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/hakimel/reveal.js.git"
+lang = "javascript"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/gorhill/uBlock.git"
+lang = "javascript"
+license = "GPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/chartjs/Chart.js.git"
+lang = "javascript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/webpack/webpack.git"
+lang = "javascript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/jgraph/drawio-desktop.git"
+lang = "javascript"
+license = "GPL-3.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/adam-p/markdown-here.git"
+lang = "javascript"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/jquery/jquery.git"
+lang = "javascript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/mozilla/pdf.js.git"
+lang = "javascript"
+license = "Apache-2.0"
+strata = ["service", "vendored"]
+note = "top-level external/"
+
+[[repo]]
+url = "https://github.com/prettier/prettier.git"
+lang = "javascript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/iamkun/dayjs.git"
+lang = "javascript"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/usebruno/bruno.git"
+lang = "javascript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/moment/moment.git"
+lang = "javascript"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/microsoft/monaco-editor.git"
+lang = "javascript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/Leaflet/Leaflet.git"
+lang = "javascript"
+license = "BSD-2-Clause"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/google/zx.git"
+lang = "javascript"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/nwjs/nw.js.git"
+lang = "javascript"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/preactjs/preact.git"
+lang = "javascript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/naptha/tesseract.js.git"
+lang = "javascript"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/Dogfalo/materialize.git"
+lang = "javascript"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/impress/impress.js.git"
+lang = "javascript"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/fastify/fastify.git"
+lang = "javascript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/fatedier/frp.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/syncthing/syncthing.git"
+lang = "go"
+license = "MPL-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/gohugoio/hugo.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "release-branches", "vendored"]
+note = "top-level deps/"
+
+[[repo]]
+url = "https://github.com/junegunn/fzf.git"
+lang = "go"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/jesseduffield/lazygit.git"
+lang = "go"
+license = "MIT"
+strata = ["service", "vendored"]
+note = "top-level vendor/"
+
+[[repo]]
+url = "https://github.com/netdata/netdata.git"
+lang = "go"
+license = "GPL-3.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/nektos/act.git"
+lang = "go"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/moby/moby.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "release-branches", "vendored"]
+note = "top-level vendor/"
+
+[[repo]]
+url = "https://github.com/traefik/traefik.git"
+lang = "go"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/usememos/memos.git"
+lang = "go"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/wagoodman/dive.git"
+lang = "go"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/jesseduffield/lazydocker.git"
+lang = "go"
+license = "MIT"
+strata = ["service", "vendored"]
+note = "top-level vendor/"
+
+[[repo]]
+url = "https://github.com/etcd-io/etcd.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "fork-cluster", "release-branches"]
+cluster = "etcd"
+
+[[repo]]
+url = "https://github.com/ethereum/go-ethereum.git"
+lang = "go"
+license = "LGPL-3.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/cli/cli.git"
+lang = "go"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/juanfont/headscale.git"
+lang = "go"
+license = "BSD-3-Clause"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/charmbracelet/bubbletea.git"
+lang = "go"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/schollz/croc.git"
+lang = "go"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/gofiber/fiber.git"
+lang = "go"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/evanw/esbuild.git"
+lang = "go"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/go-gorm/gorm.git"
+lang = "go"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/tailscale/tailscale.git"
+lang = "go"
+license = "BSD-3-Clause"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/harness/harness.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/docker/compose.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/istio/istio.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/IceWhaleTech/CasaOS.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/1Panel-dev/1Panel.git"
+lang = "go"
+license = "GPL-3.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/restic/restic.git"
+lang = "go"
+license = "BSD-2-Clause"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/seaweedfs/seaweedfs.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/binwiederhier/ntfy.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/derailed/k9s.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/zeromicro/go-zero.git"
+lang = "go"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/podman-container-tools/podman.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "release-branches", "vendored"]
+note = "top-level vendor/"
+
+[[repo]]
+url = "https://github.com/projectdiscovery/nuclei.git"
+lang = "go"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/labstack/echo.git"
+lang = "go"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/grafana/k6.git"
+lang = "go"
+license = "AGPL-3.0"
+strata = ["service", "release-branches", "vendored"]
+note = "top-level vendor/"
+
+[[repo]]
+url = "https://github.com/kubernetes/minikube.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "vendored"]
+note = "top-level third_party/"
+
+[[repo]]
+url = "https://github.com/dokku/dokku.git"
+lang = "go"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/abiosoft/colima.git"
+lang = "go"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/chubin/wttr.in.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/spf13/viper.git"
+lang = "go"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/helm/helm.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "fork-cluster", "release-branches"]
+cluster = "helm"
+
+[[repo]]
+url = "https://github.com/micro-editor/micro.git"
+lang = "go"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/goharbor/harbor.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/trufflesecurity/trufflehog.git"
+lang = "go"
+license = "AGPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/yt-dlp/yt-dlp.git"
+lang = "python"
+license = "Unlicense"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/AUTOMATIC1111/stable-diffusion-webui.git"
+lang = "python"
+license = "AGPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/sherlock-project/sherlock.git"
+lang = "python"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/openai/whisper.git"
+lang = "python"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/fastapi/fastapi.git"
+lang = "python"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/3b1b/manim.git"
+lang = "python"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/ansible/ansible.git"
+lang = "python"
+license = "GPL-3.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/scrapy/scrapy.git"
+lang = "python"
+license = "BSD-3-Clause"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/karpathy/nanoGPT.git"
+lang = "python"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/keras-team/keras.git"
+lang = "python"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/ultralytics/ultralytics.git"
+lang = "python"
+license = "AGPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/ultralytics/yolov5.git"
+lang = "python"
+license = "AGPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/Textualize/rich.git"
+lang = "python"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/ageitgey/face_recognition.git"
+lang = "python"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/microsoft/qlib.git"
+lang = "python"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/hiroi-sora/Umi-OCR.git"
+lang = "python"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/paperless-ngx/paperless-ngx.git"
+lang = "python"
+license = "GPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/zhayujie/CowAgent.git"
+lang = "python"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/oobabooga/textgen.git"
+lang = "python"
+license = "AGPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/AstrBotDevs/AstrBot.git"
+lang = "python"
+license = "AGPL-3.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/9001/copyparty.git"
+lang = "python"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/vnpy/vnpy.git"
+lang = "python"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/gradio-app/gradio.git"
+lang = "python"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/deepspeedai/DeepSpeed.git"
+lang = "python"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/agno-agi/agno.git"
+lang = "python"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/ManimCommunity/manim.git"
+lang = "python"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/mingrammer/diagrams.git"
+lang = "python"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/psf/black.git"
+lang = "python"
+license = "MIT"
+strata = ["service", "fork-cluster"]
+cluster = "black"
+
+[[repo]]
+url = "https://github.com/hpcaitech/ColossalAI.git"
+lang = "python"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/soxoj/maigret.git"
+lang = "python"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/searxng/searxng.git"
+lang = "python"
+license = "AGPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/khoj-ai/khoj.git"
+lang = "python"
+license = "AGPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/blakeblackshear/frigate.git"
+lang = "python"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/jax-ml/jax.git"
+lang = "python"
+license = "Apache-2.0"
+strata = ["service", "release-branches", "vendored"]
+note = "top-level third_party/"
+
+[[repo]]
+url = "https://github.com/hankcs/HanLP.git"
+lang = "python"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/dgtlmoon/changedetection.io.git"
+lang = "python"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/kovidgoyal/kitty.git"
+lang = "python"
+license = "GPL-3.0"
+strata = ["service", "vendored"]
+note = "top-level 3rdparty/"
+
+[[repo]]
+url = "https://github.com/ocrmypdf/OCRmyPDF.git"
+lang = "python"
+license = "MPL-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/huggingface/diffusers.git"
+lang = "python"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/python-poetry/poetry.git"
+lang = "python"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/explosion/spaCy.git"
+lang = "python"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/tinygrad/tinygrad.git"
+lang = "python"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/openai/openai-python.git"
+lang = "python"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/jumpserver/jumpserver.git"
+lang = "python"
+license = "GPL-3.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/rustdesk/rustdesk.git"
+lang = "rust"
+license = "AGPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/tauri-apps/tauri.git"
+lang = "rust"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/denoland/deno.git"
+lang = "rust"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/dani-garcia/vaultwarden.git"
+lang = "rust"
+license = "AGPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/alacritty/alacritty.git"
+lang = "rust"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/tw93/Pake.git"
+lang = "rust"
+license = "GPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/sharkdp/bat.git"
+lang = "rust"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/FuelLabs/sway.git"
+lang = "rust"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/typst/typst.git"
+lang = "rust"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/astral-sh/ruff.git"
+lang = "rust"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/bevyengine/bevy.git"
+lang = "rust"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/helix-editor/helix.git"
+lang = "rust"
+license = "MPL-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/sharkdp/fd.git"
+lang = "rust"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/parcel-bundler/parcel.git"
+lang = "rust"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/FuelLabs/fuels-rs.git"
+lang = "rust"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/nushell/nushell.git"
+lang = "rust"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/ajeetdsouza/zoxide.git"
+lang = "rust"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/pola-rs/polars.git"
+lang = "rust"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/DioxusLabs/dioxus.git"
+lang = "rust"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/spacedriveapp/spacedrive.git"
+lang = "rust"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/lapce/lapce.git"
+lang = "rust"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/pnpm/pnpm.git"
+lang = "rust"
+license = "MIT"
+strata = ["service", "release-branches", "vendored"]
+note = "top-level vendor/"
+
+[[repo]]
+url = "https://github.com/casey/just.git"
+lang = "rust"
+license = "CC0-1.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/qdrant/qdrant.git"
+lang = "rust"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/dandavison/delta.git"
+lang = "rust"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/yewstack/yew.git"
+lang = "rust"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/atuinsh/atuin.git"
+lang = "rust"
+license = "MIT"
+strata = ["service", "vendored"]
+note = "top-level vendor/"
+
+[[repo]]
+url = "https://github.com/jj-vcs/jj.git"
+lang = "rust"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/emilk/egui.git"
+lang = "rust"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/iced-rs/iced.git"
+lang = "rust"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/linera-io/linera-protocol.git"
+lang = "rust"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/nautechsystems/nautilus_trader.git"
+lang = "rust"
+license = "LGPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/influxdata/influxdb.git"
+lang = "rust"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/sharkdp/hyperfine.git"
+lang = "rust"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/GraphiteEditor/Graphite.git"
+lang = "rust"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/tokio-rs/axum.git"
+lang = "rust"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/tree-sitter/tree-sitter.git"
+lang = "rust"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/Schniz/fnm.git"
+lang = "rust"
+license = "GPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/actix/actix-web.git"
+lang = "rust"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/uutils/coreutils.git"
+lang = "rust"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/Genymobile/scrcpy.git"
+lang = "c"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/ventoy/Ventoy.git"
+lang = "c"
+license = "GPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/obsproject/obs-studio.git"
+lang = "c"
+license = "GPL-2.0"
+strata = ["service", "release-branches", "vendored"]
+note = "top-level deps/"
+
+[[repo]]
+url = "https://github.com/tmux/tmux.git"
+lang = "c"
+license = "ISC"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/pbatard/rufus.git"
+lang = "c"
+license = "GPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/qier222/YesPlayMusic.git"
+lang = "c"
+license = "GPL-3.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/nginx/nginx.git"
+lang = "c"
+license = "BSD-2-Clause"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/asmvik/yabai.git"
+lang = "c"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/robertdavidgraham/masscan.git"
+lang = "c"
+license = "AGPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/fastfetch-cli/fastfetch.git"
+lang = "c"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/arendst/Tasmota.git"
+lang = "c"
+license = "GPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/DarkFlippers/unleashed-firmware.git"
+lang = "c"
+license = "GPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/iovisor/bcc.git"
+lang = "c"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/jarun/nnn.git"
+lang = "c"
+license = "BSD-2-Clause"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/jart/cosmopolitan.git"
+lang = "c"
+license = "ISC"
+strata = ["service", "vendored"]
+note = "top-level third_party/"
+
+[[repo]]
+url = "https://github.com/allinurl/goaccess.git"
+lang = "c"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/semgrep/semgrep.git"
+lang = "c"
+license = "LGPL-2.1"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/ffmpegwasm/ffmpeg.wasm.git"
+lang = "c"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/swaywm/sway.git"
+lang = "c"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/tursodatabase/libsql.git"
+lang = "c"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/libsdl-org/SDL.git"
+lang = "c"
+license = "Zlib"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/flipperdevices/flipperzero-firmware.git"
+lang = "c"
+license = "GPL-3.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/skywind3000/kcp.git"
+lang = "c"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/winsiderss/systeminformer.git"
+lang = "c"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/acidanthera/OpenCorePkg.git"
+lang = "c"
+license = "BSD-3-Clause"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/gojue/ecapture.git"
+lang = "c"
+license = "Apache-2.0"
+strata = ["service", "vendored"]
+note = "top-level deps/"
+
+[[repo]]
+url = "https://github.com/glfw/glfw.git"
+lang = "c"
+license = "Zlib"
+strata = ["service", "release-branches", "vendored"]
+note = "top-level deps/"
+
+[[repo]]
+url = "https://github.com/memcached/memcached.git"
+lang = "c"
+license = "BSD-3-Clause"
+strata = ["service", "vendored"]
+note = "top-level vendor/"
+
+[[repo]]
+url = "https://github.com/cloudwu/skynet.git"
+lang = "c"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/electron/electron.git"
+lang = "cpp"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/microsoft/terminal.git"
+lang = "cpp"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/bitcoin/bitcoin.git"
+lang = "cpp"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/tesseract-ocr/tesseract.git"
+lang = "cpp"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/ocornut/imgui.git"
+lang = "cpp"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/WerWolv/ImHex.git"
+lang = "cpp"
+license = "GPL-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/ggml-org/whisper.cpp.git"
+lang = "cpp"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/nlohmann/json.git"
+lang = "cpp"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/aria2/aria2.git"
+lang = "cpp"
+license = "GPL-2.0"
+strata = ["service", "release-branches", "vendored"]
+note = "top-level deps/"
+
+[[repo]]
+url = "https://github.com/hyprwm/Hyprland.git"
+lang = "cpp"
+license = "BSD-3-Clause"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/aristocratos/btop.git"
+lang = "cpp"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/microsoft/WSL.git"
+lang = "cpp"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/shadps4-emu/shadPS4.git"
+lang = "cpp"
+license = "GPL-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/SerenityOS/serenity.git"
+lang = "cpp"
+license = "BSD-2-Clause"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/barry-ran/QtScrcpy.git"
+lang = "cpp"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/meta/rocksdb.git"
+lang = "cpp"
+license = "GPL-2.0"
+strata = ["service", "release-branches", "vendored"]
+note = "top-level third-party/"
+
+[[repo]]
+url = "https://github.com/deskflow/deskflow.git"
+lang = "cpp"
+license = "GPL-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/flameshot-org/flameshot.git"
+lang = "cpp"
+license = "GPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/ossrs/srs.git"
+lang = "cpp"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/dmlc/xgboost.git"
+lang = "cpp"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/taichi-dev/taichi.git"
+lang = "cpp"
+license = "Apache-2.0"
+strata = ["service", "vendored"]
+note = "top-level external/"
+
+[[repo]]
+url = "https://github.com/typesense/typesense.git"
+lang = "cpp"
+license = "GPL-3.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/google/flatbuffers.git"
+lang = "cpp"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/microsoft/winget-cli.git"
+lang = "cpp"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/argotorg/solidity.git"
+lang = "cpp"
+license = "GPL-3.0"
+strata = ["service", "vendored"]
+note = "top-level deps/"
+
+[[repo]]
+url = "https://github.com/pqrs-org/Karabiner-Elements.git"
+lang = "cpp"
+license = "Unlicense"
+strata = ["service", "vendored"]
+note = "top-level vendor/"
+
+[[repo]]
+url = "https://github.com/catchorg/Catch2.git"
+lang = "cpp"
+license = "BSL-1.0"
+strata = ["service", "vendored"]
+note = "top-level third_party/"
+
+[[repo]]
+url = "https://github.com/TranslucentTB/TranslucentTB.git"
+lang = "cpp"
+license = "GPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/RPCS3/rpcs3.git"
+lang = "cpp"
+license = "GPL-2.0"
+strata = ["service", "vendored"]
+note = "top-level 3rdparty/"
+
+[[repo]]
+url = "https://github.com/Atmosphere-NX/Atmosphere.git"
+lang = "cpp"
+license = "GPL-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/rizinorg/cutter.git"
+lang = "cpp"
+license = "GPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/sandboxie-plus/Sandboxie.git"
+lang = "cpp"
+license = "GPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/kyleneideck/BackgroundMusic.git"
+lang = "cpp"
+license = "GPL-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/wled/WLED.git"
+lang = "cpp"
+license = "EUPL-1.2"
+strata = ["service"]
+
+[[repo]]
+url = "https://go.googlesource.com/net"
+lang = "go"
+license = "BSD-3-Clause"
+strata = ["service", "off-github", "release-branches"]
+
+[[repo]]
+url = "https://go.googlesource.com/tools"
+lang = "go"
+license = "BSD-3-Clause"
+strata = ["service", "off-github", "release-branches"]
+
+[[repo]]
+url = "https://go.googlesource.com/crypto"
+lang = "go"
+license = "BSD-3-Clause"
+strata = ["service", "off-github", "release-branches"]
+
+[[repo]]
+url = "https://go.googlesource.com/mod"
+lang = "go"
+license = "BSD-3-Clause"
+strata = ["service", "off-github", "release-branches"]
+
+[[repo]]
+url = "https://go.googlesource.com/oauth2"
+lang = "go"
+license = "BSD-3-Clause"
+strata = ["service", "off-github"]
+
+[[repo]]
+url = "https://go.googlesource.com/term"
+lang = "go"
+license = "BSD-3-Clause"
+strata = ["service", "off-github"]
+
+[[repo]]
+url = "https://go.googlesource.com/sys"
+lang = "go"
+license = "BSD-3-Clause"
+strata = ["service", "off-github", "release-branches"]
+
+[[repo]]
+url = "https://go.googlesource.com/exp"
+lang = "go"
+license = "BSD-3-Clause"
+strata = ["service", "off-github"]
+
+[[repo]]
+url = "https://go.googlesource.com/time"
+lang = "go"
+license = "BSD-3-Clause"
+strata = ["service", "off-github"]
+
+[[repo]]
+url = "https://go.googlesource.com/image"
+lang = "go"
+license = "BSD-3-Clause"
+strata = ["service", "off-github"]
+
+[[repo]]
+url = "https://go.googlesource.com/vuln"
+lang = "go"
+license = "BSD-3-Clause"
+strata = ["service", "off-github"]
+
+[[repo]]
+url = "https://go.googlesource.com/telemetry"
+lang = "go"
+license = "BSD-3-Clause"
+strata = ["service", "off-github"]
+
+[[repo]]
+url = "https://go.googlesource.com/arch"
+lang = "go"
+license = "BSD-3-Clause"
+strata = ["service", "off-github", "release-branches"]
+
+[[repo]]
+url = "https://gerrit.googlesource.com/plugins/replication"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service", "off-github", "release-branches"]
+
+[[repo]]
+url = "https://gerrit.googlesource.com/jgit"
+lang = "java"
+license = "BSD-3-Clause"
+strata = ["service", "off-github", "release-branches"]
+
+[[repo]]
+url = "https://gitlab.com/gitlab-org/gitlab-runner.git"
+lang = "go"
+license = "MIT"
+strata = ["service", "off-github", "release-branches"]
+
+[[repo]]
+url = "https://gitlab.com/gitlab-org/gitaly.git"
+lang = "go"
+license = "MIT"
+strata = ["service", "off-github", "release-branches"]
+
+[[repo]]
+url = "https://gitlab.com/gitlab-org/gitlab-shell.git"
+lang = "go"
+license = "MIT"
+strata = ["service", "off-github", "release-branches"]
+
+[[repo]]
+url = "https://gitlab.com/gitlab-org/container-registry.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "off-github", "release-branches"]
+
+[[repo]]
+url = "https://gitlab.com/fdroid/fdroidclient.git"
+lang = "java"
+license = "GPL-3.0-or-later"
+strata = ["service", "off-github", "release-branches"]
+
+[[repo]]
+url = "https://gitlab.com/libeigen/eigen.git"
+lang = "cpp"
+license = "MPL-2.0"
+strata = ["service", "off-github", "release-branches"]
+
+[[repo]]
+url = "https://gitlab.com/inkscape/lib2geom.git"
+lang = "cpp"
+license = "LGPL-2.1-only OR MPL-1.1"
+strata = ["service", "off-github", "release-branches"]
+
+[[repo]]
+url = "https://codeberg.org/forgejo/forgejo.git"
+lang = "go"
+license = "GPL-3.0-or-later"
+strata = ["service", "off-github"]
+
+[[repo]]
+url = "https://codeberg.org/dnkl/fuzzel.git"
+lang = "c"
+license = "MIT"
+strata = ["service", "off-github", "release-branches"]
+
+[[repo]]
+url = "https://git.kernel.org/pub/scm/network/iproute2/iproute2.git"
+lang = "c"
+license = "GPL-2.0-only"
+strata = ["service", "off-github"]
+
+[[repo]]
+url = "https://git.kernel.org/pub/scm/utils/dash/dash.git"
+lang = "c"
+license = "BSD-3-Clause"
+strata = ["service", "off-github"]
+
+[[repo]]
+url = "https://git.kernel.org/pub/scm/libs/libcap/libcap.git"
+lang = "c"
+license = "BSD-3-Clause OR GPL-2.0-only"
+strata = ["service", "off-github"]
+
+[[repo]]
+url = "https://git.kernel.org/pub/scm/fs/xfs/xfsprogs-dev.git"
+lang = "c"
+license = "GPL-2.0-only"
+strata = ["service", "off-github"]
+
+[[repo]]
+url = "https://git.kernel.org/pub/scm/linux/kernel/git/jaegeuk/f2fs-tools.git"
+lang = "c"
+license = "GPL-2.0-only"
+strata = ["service", "off-github"]
+
+[[repo]]
+url = "https://gitlab.freedesktop.org/wayland/wayland.git"
+lang = "c"
+license = "MIT"
+strata = ["service", "off-github", "release-branches"]
+
+[[repo]]
+url = "https://gitlab.freedesktop.org/mesa/drm.git"
+lang = "c"
+license = "MIT"
+strata = ["service", "off-github"]
+
+[[repo]]
+url = "https://gitlab.freedesktop.org/pipewire/pipewire.git"
+lang = "c"
+license = "MIT"
+strata = ["service", "off-github", "release-branches"]
+
+[[repo]]
+url = "https://gitlab.gnome.org/GNOME/glib.git"
+lang = "c"
+license = "LGPL-2.1-or-later"
+strata = ["service", "off-github", "release-branches"]
+
+[[repo]]
+url = "https://git.sr.ht/~sircmpwn/scdoc"
+lang = "c"
+license = "MIT"
+strata = ["service", "off-github"]
+
+[[repo]]
+url = "https://invent.kde.org/utilities/konsole.git"
+lang = "cpp"
+license = "GPL-2.0-or-later"
+strata = ["service", "off-github", "release-branches"]
+
+[[repo]]
+url = "https://salsa.debian.org/apt-team/apt.git"
+lang = "cpp"
+license = "GPL-2.0-or-later"
+strata = ["service", "off-github"]
+
+[[repo]]
+url = "https://bitbucket.org/multicoreware/x265_git.git"
+lang = "cpp"
+license = "GPL-2.0-or-later"
+strata = ["service", "off-github", "release-branches"]
+
+[[repo]]
+url = "https://bitbucket.org/blaze-lib/blaze.git"
+lang = "cpp"
+license = "BSD-3-Clause"
+strata = ["service", "off-github"]
+
+[[repo]]
+url = "https://git.savannah.gnu.org/git/grep.git"
+lang = "c"
+license = "GPL-3.0-or-later"
+strata = ["service", "off-github"]
+
+[[repo]]
+url = "https://github.com/openshift/prometheus.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "fork-cluster", "release-branches", "vendored"]
+cluster = "prometheus"
+note = "top-level vendor/"
+
+[[repo]]
+url = "https://github.com/grafana/mimir-prometheus.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "fork-cluster"]
+cluster = "prometheus"
+
+[[repo]]
+url = "https://github.com/linkedin/kafka.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service", "fork-cluster", "release-branches"]
+cluster = "kafka"
+
+[[repo]]
+url = "https://github.com/confluentinc/kafka.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service", "fork-cluster", "release-branches"]
+cluster = "kafka"
+
+[[repo]]
+url = "https://github.com/google/pyink.git"
+lang = "python"
+license = "MIT"
+strata = ["service", "fork-cluster"]
+cluster = "black"
+
+[[repo]]
+url = "https://github.com/jsh9/cercis.git"
+lang = "python"
+license = "MIT"
+strata = ["service", "fork-cluster"]
+cluster = "black"
+
+[[repo]]
+url = "https://github.com/openshift/etcd.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "fork-cluster", "release-branches"]
+cluster = "etcd"
+
+[[repo]]
+url = "https://github.com/openshift/bbolt.git"
+lang = "go"
+license = "MIT"
+strata = ["service", "fork-cluster", "release-branches"]
+cluster = "bbolt"
+
+[[repo]]
+url = "https://github.com/coredns/coredns.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "fork-cluster"]
+cluster = "coredns"
+
+[[repo]]
+url = "https://github.com/openshift/coredns.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "fork-cluster", "release-branches", "vendored"]
+cluster = "coredns"
+note = "top-level vendor/"
+
+[[repo]]
+url = "https://github.com/thanos-io/thanos.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "fork-cluster", "release-branches"]
+cluster = "thanos"
+
+[[repo]]
+url = "https://github.com/openshift/thanos.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "fork-cluster", "release-branches", "vendored"]
+cluster = "thanos"
+note = "top-level vendor/"
+
+[[repo]]
+url = "https://github.com/openshift/containerd.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "fork-cluster", "release-branches", "vendored"]
+cluster = "containerd"
+note = "top-level vendor/"
+
+[[repo]]
+url = "https://github.com/prometheus/alertmanager.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "fork-cluster", "release-branches"]
+cluster = "alertmanager"
+
+[[repo]]
+url = "https://github.com/openshift/prometheus-alertmanager.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "fork-cluster", "release-branches", "vendored"]
+cluster = "alertmanager"
+note = "top-level vendor/"
+
+[[repo]]
+url = "https://github.com/openshift/node_exporter.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "fork-cluster", "release-branches", "vendored"]
+cluster = "node_exporter"
+note = "top-level vendor/"
+
+[[repo]]
+url = "https://github.com/kubernetes/kube-state-metrics.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "fork-cluster", "release-branches"]
+cluster = "kube-state-metrics"
+
+[[repo]]
+url = "https://github.com/openshift/kube-state-metrics.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "fork-cluster", "release-branches", "vendored"]
+cluster = "kube-state-metrics"
+note = "top-level vendor/"
+
+[[repo]]
+url = "https://github.com/rancher/helm.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "fork-cluster", "release-branches"]
+cluster = "helm"
+
+[[repo]]
+url = "https://github.com/cri-o/cri-o.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "fork-cluster", "release-branches", "vendored"]
+cluster = "cri-o"
+note = "top-level vendor/"
+
+[[repo]]
+url = "https://github.com/openshift/cri-o.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "fork-cluster", "release-branches", "vendored"]
+cluster = "cri-o"
+note = "top-level vendor/"
+
+[[repo]]
+url = "https://github.com/antlr4rust/antlr4.git"
+lang = "java"
+license = "BSD-3-Clause"
+strata = ["service", "fork-cluster"]
+cluster = "antlr4"
+
+[[repo]]
+url = "https://github.com/normanmaurer/netty.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service", "fork-cluster", "release-branches"]
+cluster = "netty"

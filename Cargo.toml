@@ -1,0 +1,147 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/lanternfish-core",
+    "crates/lanternfish-corpus",
+    "crates/lanternfish-oracle",
+    "crates/lanternfish-queries",
+    "crates/lanternfish-harness",
+    "crates/lanternfish-index",
+    "crates/lanternfish-deps",
+    "crates/lanternfish-mcp",
+    "crates/lanternfish-server",
+    "crates/lanternfish-scm",
+    "crates/lanternfish-daemon",
+    "crates/lanternfish-nav",
+    "crates/lanternfish-client",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.89"
+publish = false
+
+# Lanes depend on these with `foo = { workspace = true }` only, so that the
+# lockfile stays stable across parallel lanes. Adding a new crate here is a
+# coordinated change, not a lane-local one.
+[workspace.dependencies]
+lanternfish-core = { path = "crates/lanternfish-core" }
+lanternfish-corpus = { path = "crates/lanternfish-corpus" }
+lanternfish-oracle = { path = "crates/lanternfish-oracle" }
+lanternfish-index = { path = "crates/lanternfish-index" }
+lanternfish-deps = { path = "crates/lanternfish-deps" }
+lanternfish-queries = { path = "crates/lanternfish-queries" }
+lanternfish-harness = { path = "crates/lanternfish-harness" }
+# e2e lane: the daemon wires scm and server together (design notes, not published).
+lanternfish-scm = { path = "crates/lanternfish-scm" }
+lanternfish-server = { path = "crates/lanternfish-server" }
+# nav lane: syntactic navigation (design notes, not published).
+lanternfish-nav = { path = "crates/lanternfish-nav" }
+
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+regex = "1"
+regex-syntax = "0.8"
+regex-automata = "0.4"
+memchr = "2"
+roaring = "0.10"
+memmap2 = "0.9"
+rayon = "1"
+rand = "0.9"
+rand_chacha = "0.9"
+hdrhistogram = "7"
+tempfile = "3"
+blake3 = "1"
+zstd = "0.13"
+# depgraph lane: SQLite graph store (coordinated change, see design notes, not published).
+rusqlite = { version = "0.40", features = ["bundled"] }
+# server lane: HTTP/JSON and MCP transports (design notes, not published).
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "macros", "sync", "time", "signal"] }
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+rmcp = { version = "=3.12.1", default-features = false, features = ["server", "transport-streamable-http-server"] }
+# scm lane (P7, design M2): webhook HMAC and the blocking HTTP transport for
+# REST adapters. Exact pins; ureq with rustls on ring (no C toolchain beyond cc).
+hmac = "=0.13.0"
+sha2 = "=0.11.0"
+ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
+# e2e lane: the daemon's TOML config (design notes, not published). MIT/Apache;
+# exact pin to a release more than two weeks old.
+# hardening lane: the test-only crash hook kills itself with kill(getpid(), SIGKILL).
+# MIT/Apache; exact pin (the version already in Cargo.lock).
+libc = "=0.2.191"
+toml = { version = "=1.2.1", default-features = false, features = ["std", "serde", "parse"] }
+# deploy lane: OIDC JWS verification (RS256, ES256) on ring, written by
+# hand (design notes, not published). Apache-2.0 AND ISC; exact pin to the
+# version already in Cargo.lock through rustls, so the lock gains nothing.
+ring = "=0.17.14"
+# deploy lane, tests only: the localhost TLS server of the OIDC key set
+# tests (ring provider, no aws-lc). Apache-2.0/ISC/MIT; the version already
+# in Cargo.lock through ureq.
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std"] }
+# R126 (lfrg's certificate pin, design notes, not published): the versions
+# rustls and ureq already use, as direct edges; the lock gains no package.
+webpki = { package = "rustls-webpki", version = "=0.103.17", default-features = false, features = ["ring", "std"] }
+webpki-roots = "=1.0.12"
+# nav lane: syntactic navigation (design notes, not published). All MIT;
+# exact pins; default features only (no `wasm`, so no wasmtime or bindgen).
+# The grammars compile C through `cc`, which is already locked.
+tree-sitter = "=0.27.2"
+tree-sitter-rust = "=0.24.2"
+tree-sitter-go = "=0.25.0"
+tree-sitter-java = "=0.23.5"
+tree-sitter-javascript = "=0.25.0"
+tree-sitter-typescript = "=0.23.2"
+tree-sitter-python = "=0.25.0"
+tree-sitter-c = "=0.24.2"
+tree-sitter-cpp = "=0.23.4"
+# security-gaps lane (design notes, not published): the
+# daemon's own accept loop (header-read timeout, connection cap) and
+# in-process TLS. hyper and hyper-util are the versions already in
+# Cargo.lock through axum; tokio-rustls (MIT/Apache) on the ring provider,
+# default features off so no aws-lc-sys or cmake is built. rcgen
+# (MIT/Apache, ring, tests only) makes test certificates in the test.
+hyper = { version = "=1.13.0", default-features = false, features = ["server", "http1"] }
+hyper-util = { version = "=0.1.21", default-features = false, features = ["tokio", "service"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring"] }
+rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+# Raising rust-version to 1.88 (D54) turned these style lints on in crates
+# other lanes are editing (about 100 sites, mostly in lanternfish-deps).
+# Allowed, not rewritten, so this change stays out of their files.
+# TODO: run `cargo clippy --fix` for these on an integration branch with no
+# lanes in flight, then delete these three lines.
+collapsible_if = "allow"
+manual_is_multiple_of = "allow"
+chunks_exact_to_as_chunks = "allow"
+
+[profile.release]
+debug = 1
+
+# deploy lane: the shipped binaries (design notes, not published). `release`
+# keeps debug info for profiling; `panic` stays `unwind` so a role-thread
+# panic is detected and the daemon exits non-zero.
+[profile.dist]
+inherits = "release"
+debug = 0
+strip = "symbols"
+lto = "thin"
+codegen-units = 1
+incremental = false
+
+# Unused-dependency lints. Pre-wired lane dependencies that went unused were
+# pruned at the lane merge.
+[workspace.lints.cargo]
+unused_dependencies = "warn"
+unused_workspace_dependencies = "warn"

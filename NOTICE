@@ -1,0 +1,13 @@
+lanternfish
+Copyright 2026 stillglow and the lanternfish contributors
+
+This product is licensed under the Apache License, Version 2.0 (see
+LICENSE).
+
+Binary distributions of lanternfish (the release tarball and the container
+image) include third-party crates under their own licences. They are
+listed in THIRD-PARTY-LICENSES.md, and their licence and notice texts are
+in THIRD-PARTY-LICENSE-TEXTS.txt.
+
+crates/lanternfish-daemon/tests/fixtures/sourcebot/schema-v3 contains files from
+Sourcebot, MIT licence, Copyright (c) 2026 Taqla, Inc.

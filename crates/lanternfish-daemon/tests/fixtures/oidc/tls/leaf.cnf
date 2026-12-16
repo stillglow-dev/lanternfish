@@ -1,0 +1,11 @@
+[req]
+distinguished_name = dn
+prompt = no
+[dn]
+CN = localhost
+[v3_leaf]
+basicConstraints = critical,CA:FALSE
+keyUsage = critical,digitalSignature,keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = IP:127.0.0.1,DNS:localhost
+authorityKeyIdentifier = keyid

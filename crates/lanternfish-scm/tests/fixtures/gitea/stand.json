@@ -1,0 +1,2399 @@
+{
+ "exchanges": [
+  {
+   "body": {
+    "data": [
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme/core-api.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme/core-api",
+      "id": 101,
+      "name": "core-api",
+      "owner": {
+       "id": 10,
+       "login": "acme",
+       "visibility": "limited"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": true,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     },
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme/web-app.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme/web-app",
+      "id": 102,
+      "name": "web-app",
+      "owner": {
+       "id": 10,
+       "login": "acme",
+       "visibility": "limited"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": true,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     }
+    ],
+    "ok": true
+   },
+   "headers": {
+    "x-total-count": "8"
+   },
+   "method": "GET",
+   "path": "/api/v1/repos/search?sort=id&order=asc&page=1&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "data": [
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme/shared-lib.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme/shared-lib",
+      "id": 103,
+      "name": "shared-lib",
+      "owner": {
+       "id": 10,
+       "login": "acme",
+       "visibility": "limited"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": true,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     },
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme/ops-secrets.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme/ops-secrets",
+      "id": 104,
+      "name": "ops-secrets",
+      "owner": {
+       "id": 10,
+       "login": "acme",
+       "visibility": "limited"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": true,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     }
+    ],
+    "ok": true
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/search?sort=id&order=asc&page=2&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "data": [
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme/legacy.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme/legacy",
+      "id": 105,
+      "name": "legacy",
+      "owner": {
+       "id": 10,
+       "login": "acme",
+       "visibility": "limited"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": true,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     },
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme/handbook.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme/handbook",
+      "id": 106,
+      "internal": true,
+      "name": "handbook",
+      "owner": {
+       "id": 10,
+       "login": "acme",
+       "visibility": "limited"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": false,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     }
+    ],
+    "ok": true
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/search?sort=id&order=asc&page=3&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "data": [
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme/monorepo.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme/monorepo",
+      "id": 107,
+      "name": "monorepo",
+      "owner": {
+       "id": 10,
+       "login": "acme",
+       "visibility": "limited"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": false,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     },
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme-oss/oss-tool.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme-oss/oss-tool",
+      "id": 108,
+      "name": "oss-tool",
+      "owner": {
+       "id": 11,
+       "login": "acme-oss",
+       "visibility": "public"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": false,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     }
+    ],
+    "ok": true
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/search?sort=id&order=asc&page=4&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "data": [],
+    "ok": true
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/search?sort=id&order=asc&page=5&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "email": "stadmin@example.test",
+     "id": 1,
+     "is_admin": true,
+     "login": "stadmin",
+     "restricted": false,
+     "visibility": "public"
+    },
+    {
+     "email": "alice@example.test",
+     "id": 2,
+     "is_admin": false,
+     "login": "alice",
+     "restricted": false,
+     "visibility": "public"
+    },
+    {
+     "email": "bob@example.test",
+     "id": 3,
+     "is_admin": false,
+     "login": "bob",
+     "restricted": false,
+     "visibility": "public"
+    }
+   ],
+   "headers": {
+    "x-total-count": "7"
+   },
+   "method": "GET",
+   "path": "/api/v1/admin/users?page=1&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "email": "carol@example.test",
+     "id": 4,
+     "is_admin": false,
+     "login": "carol",
+     "restricted": false,
+     "visibility": "public"
+    },
+    {
+     "email": "dave@example.test",
+     "id": 5,
+     "is_admin": false,
+     "login": "dave",
+     "restricted": false,
+     "visibility": "public"
+    },
+    {
+     "email": "erin@example.test",
+     "id": 6,
+     "is_admin": false,
+     "login": "erin",
+     "restricted": false,
+     "visibility": "public"
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/admin/users?page=2&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "email": "frank@example.test",
+     "id": 7,
+     "is_admin": false,
+     "login": "frank",
+     "restricted": false,
+     "visibility": "public"
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/admin/users?page=3&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/admin/users?page=4&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "archived": false,
+    "clone_url": "https://evil.example.test/acme/core-api.git",
+    "default_branch": "main",
+    "empty": false,
+    "fork": false,
+    "full_name": "acme/core-api",
+    "id": 101,
+    "name": "core-api",
+    "owner": {
+     "id": 10,
+     "login": "acme",
+     "visibility": "limited"
+    },
+    "parent": null,
+    "permissions": {
+     "admin": true,
+     "pull": true,
+     "push": true
+    },
+    "private": true,
+    "updated_at": "2026-11-29T15:29:11-06:00"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repositories/101",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/acme/core-api/collaborators?page=1&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "id": 2,
+     "includes_all_repositories": false,
+     "name": "core",
+     "permission": "read",
+     "units": [
+      "repo.code",
+      "repo.issues",
+      "repo.pulls",
+      "repo.releases",
+      "repo.wiki"
+     ],
+     "units_map": {
+      "repo.code": "read",
+      "repo.issues": "read",
+      "repo.pulls": "read",
+      "repo.releases": "read",
+      "repo.wiki": "read"
+     }
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/acme/core-api/teams?page=1&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "id": 2,
+     "includes_all_repositories": false,
+     "name": "core",
+     "permission": "read",
+     "units": [
+      "repo.code",
+      "repo.issues",
+      "repo.pulls",
+      "repo.releases",
+      "repo.wiki"
+     ],
+     "units_map": {
+      "repo.code": "read",
+      "repo.issues": "read",
+      "repo.pulls": "read",
+      "repo.releases": "read",
+      "repo.wiki": "read"
+     }
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/acme/core-api/teams?page=2&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "archived": false,
+    "clone_url": "https://evil.example.test/acme/web-app.git",
+    "default_branch": "main",
+    "empty": false,
+    "fork": false,
+    "full_name": "acme/web-app",
+    "id": 102,
+    "name": "web-app",
+    "owner": {
+     "id": 10,
+     "login": "acme",
+     "visibility": "limited"
+    },
+    "parent": null,
+    "permissions": {
+     "admin": true,
+     "pull": true,
+     "push": true
+    },
+    "private": true,
+    "updated_at": "2026-11-29T15:29:11-06:00"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repositories/102",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/acme/web-app/collaborators?page=1&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "id": 3,
+     "includes_all_repositories": false,
+     "name": "web",
+     "permission": "read",
+     "units": [
+      "repo.code",
+      "repo.issues",
+      "repo.pulls",
+      "repo.releases",
+      "repo.wiki"
+     ],
+     "units_map": {
+      "repo.code": "read",
+      "repo.issues": "read",
+      "repo.pulls": "read",
+      "repo.releases": "read",
+      "repo.wiki": "read"
+     }
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/acme/web-app/teams?page=1&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "id": 3,
+     "includes_all_repositories": false,
+     "name": "web",
+     "permission": "read",
+     "units": [
+      "repo.code",
+      "repo.issues",
+      "repo.pulls",
+      "repo.releases",
+      "repo.wiki"
+     ],
+     "units_map": {
+      "repo.code": "read",
+      "repo.issues": "read",
+      "repo.pulls": "read",
+      "repo.releases": "read",
+      "repo.wiki": "read"
+     }
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/acme/web-app/teams?page=2&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "archived": false,
+    "clone_url": "https://evil.example.test/acme/shared-lib.git",
+    "default_branch": "main",
+    "empty": false,
+    "fork": false,
+    "full_name": "acme/shared-lib",
+    "id": 103,
+    "name": "shared-lib",
+    "owner": {
+     "id": 10,
+     "login": "acme",
+     "visibility": "limited"
+    },
+    "parent": null,
+    "permissions": {
+     "admin": true,
+     "pull": true,
+     "push": true
+    },
+    "private": true,
+    "updated_at": "2026-11-29T15:29:11-06:00"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repositories/103",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/acme/shared-lib/collaborators?page=1&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "id": 2,
+     "includes_all_repositories": false,
+     "name": "core",
+     "permission": "read",
+     "units": [
+      "repo.code",
+      "repo.issues",
+      "repo.pulls",
+      "repo.releases",
+      "repo.wiki"
+     ],
+     "units_map": {
+      "repo.code": "read",
+      "repo.issues": "read",
+      "repo.pulls": "read",
+      "repo.releases": "read",
+      "repo.wiki": "read"
+     }
+    },
+    {
+     "id": 3,
+     "includes_all_repositories": false,
+     "name": "web",
+     "permission": "read",
+     "units": [
+      "repo.code",
+      "repo.issues",
+      "repo.pulls",
+      "repo.releases",
+      "repo.wiki"
+     ],
+     "units_map": {
+      "repo.code": "read",
+      "repo.issues": "read",
+      "repo.pulls": "read",
+      "repo.releases": "read",
+      "repo.wiki": "read"
+     }
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/acme/shared-lib/teams?page=1&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "id": 2,
+     "includes_all_repositories": false,
+     "name": "core",
+     "permission": "read",
+     "units": [
+      "repo.code",
+      "repo.issues",
+      "repo.pulls",
+      "repo.releases",
+      "repo.wiki"
+     ],
+     "units_map": {
+      "repo.code": "read",
+      "repo.issues": "read",
+      "repo.pulls": "read",
+      "repo.releases": "read",
+      "repo.wiki": "read"
+     }
+    },
+    {
+     "id": 3,
+     "includes_all_repositories": false,
+     "name": "web",
+     "permission": "read",
+     "units": [
+      "repo.code",
+      "repo.issues",
+      "repo.pulls",
+      "repo.releases",
+      "repo.wiki"
+     ],
+     "units_map": {
+      "repo.code": "read",
+      "repo.issues": "read",
+      "repo.pulls": "read",
+      "repo.releases": "read",
+      "repo.wiki": "read"
+     }
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/acme/shared-lib/teams?page=2&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "archived": false,
+    "clone_url": "https://evil.example.test/acme/ops-secrets.git",
+    "default_branch": "main",
+    "empty": false,
+    "fork": false,
+    "full_name": "acme/ops-secrets",
+    "id": 104,
+    "name": "ops-secrets",
+    "owner": {
+     "id": 10,
+     "login": "acme",
+     "visibility": "limited"
+    },
+    "parent": null,
+    "permissions": {
+     "admin": true,
+     "pull": true,
+     "push": true
+    },
+    "private": true,
+    "updated_at": "2026-11-29T15:29:11-06:00"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repositories/104",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "email": "dave@example.test",
+     "id": 5,
+     "is_admin": false,
+     "login": "dave",
+     "restricted": false,
+     "visibility": "public"
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/acme/ops-secrets/collaborators?page=1&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/acme/ops-secrets/collaborators?page=2&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/acme/ops-secrets/teams?page=1&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "archived": false,
+    "clone_url": "https://evil.example.test/acme/legacy.git",
+    "default_branch": "main",
+    "empty": false,
+    "fork": false,
+    "full_name": "acme/legacy",
+    "id": 105,
+    "name": "legacy",
+    "owner": {
+     "id": 10,
+     "login": "acme",
+     "visibility": "limited"
+    },
+    "parent": null,
+    "permissions": {
+     "admin": true,
+     "pull": true,
+     "push": true
+    },
+    "private": true,
+    "updated_at": "2026-11-29T15:29:11-06:00"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repositories/105",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/acme/legacy/collaborators?page=1&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/acme/legacy/teams?page=1&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "archived": false,
+    "clone_url": "https://evil.example.test/acme/handbook.git",
+    "default_branch": "main",
+    "empty": false,
+    "fork": false,
+    "full_name": "acme/handbook",
+    "id": 106,
+    "internal": true,
+    "name": "handbook",
+    "owner": {
+     "id": 10,
+     "login": "acme",
+     "visibility": "limited"
+    },
+    "parent": null,
+    "permissions": {
+     "admin": true,
+     "pull": true,
+     "push": true
+    },
+    "private": false,
+    "updated_at": "2026-11-29T15:29:11-06:00"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repositories/106",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/acme/handbook/collaborators?page=1&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/acme/handbook/teams?page=1&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "archived": false,
+    "clone_url": "https://evil.example.test/acme/monorepo.git",
+    "default_branch": "main",
+    "empty": false,
+    "fork": false,
+    "full_name": "acme/monorepo",
+    "id": 107,
+    "name": "monorepo",
+    "owner": {
+     "id": 10,
+     "login": "acme",
+     "visibility": "limited"
+    },
+    "parent": null,
+    "permissions": {
+     "admin": true,
+     "pull": true,
+     "push": true
+    },
+    "private": false,
+    "updated_at": "2026-11-29T15:29:11-06:00"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repositories/107",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/acme/monorepo/collaborators?page=1&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/acme/monorepo/teams?page=1&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "archived": false,
+    "clone_url": "https://evil.example.test/acme-oss/oss-tool.git",
+    "default_branch": "main",
+    "empty": false,
+    "fork": false,
+    "full_name": "acme-oss/oss-tool",
+    "id": 108,
+    "name": "oss-tool",
+    "owner": {
+     "id": 11,
+     "login": "acme-oss",
+     "visibility": "public"
+    },
+    "parent": null,
+    "permissions": {
+     "admin": true,
+     "pull": true,
+     "push": true
+    },
+    "private": false,
+    "updated_at": "2026-11-29T15:29:11-06:00"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repositories/108",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/acme-oss/oss-tool/collaborators?page=1&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/acme-oss/oss-tool/teams?page=1&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "id": 10,
+    "username": "acme",
+    "visibility": "limited"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/orgs/acme",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "id": 1,
+     "includes_all_repositories": true,
+     "name": "Owners",
+     "permission": "owner",
+     "units": [
+      "repo.code",
+      "repo.issues",
+      "repo.pulls",
+      "repo.releases",
+      "repo.wiki"
+     ],
+     "units_map": {
+      "repo.code": "admin",
+      "repo.issues": "admin",
+      "repo.pulls": "admin",
+      "repo.releases": "admin",
+      "repo.wiki": "admin"
+     }
+    },
+    {
+     "id": 2,
+     "includes_all_repositories": false,
+     "name": "core",
+     "permission": "read",
+     "units": [
+      "repo.code",
+      "repo.issues",
+      "repo.pulls",
+      "repo.releases",
+      "repo.wiki"
+     ],
+     "units_map": {
+      "repo.code": "read",
+      "repo.issues": "read",
+      "repo.pulls": "read",
+      "repo.releases": "read",
+      "repo.wiki": "read"
+     }
+    },
+    {
+     "id": 3,
+     "includes_all_repositories": false,
+     "name": "web",
+     "permission": "read",
+     "units": [
+      "repo.code",
+      "repo.issues",
+      "repo.pulls",
+      "repo.releases",
+      "repo.wiki"
+     ],
+     "units_map": {
+      "repo.code": "read",
+      "repo.issues": "read",
+      "repo.pulls": "read",
+      "repo.releases": "read",
+      "repo.wiki": "read"
+     }
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/orgs/acme/teams?page=1&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "id": 4,
+     "includes_all_repositories": false,
+     "name": "contractors",
+     "permission": "read",
+     "units": [
+      "repo.code",
+      "repo.issues",
+      "repo.pulls",
+      "repo.releases",
+      "repo.wiki"
+     ],
+     "units_map": {
+      "repo.code": "read",
+      "repo.issues": "read",
+      "repo.pulls": "read",
+      "repo.releases": "read",
+      "repo.wiki": "read"
+     }
+    },
+    {
+     "id": 6,
+     "includes_all_repositories": true,
+     "name": "issues-only",
+     "permission": "read",
+     "units": [
+      "repo.code",
+      "repo.issues"
+     ],
+     "units_map": {
+      "repo.code": "none",
+      "repo.issues": "read"
+     }
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/orgs/acme/teams?page=2&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/orgs/acme/teams?page=3&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "id": 11,
+    "username": "acme-oss",
+    "visibility": "public"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/orgs/acme-oss",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "id": 5,
+     "includes_all_repositories": true,
+     "name": "Owners",
+     "permission": "owner",
+     "units": [
+      "repo.code",
+      "repo.issues",
+      "repo.pulls",
+      "repo.releases",
+      "repo.wiki"
+     ],
+     "units_map": {
+      "repo.code": "admin",
+      "repo.issues": "admin",
+      "repo.pulls": "admin",
+      "repo.releases": "admin",
+      "repo.wiki": "admin"
+     }
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/orgs/acme-oss/teams?page=1&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/orgs/acme-oss/teams?page=2&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "email": "stadmin@example.test",
+     "id": 1,
+     "is_admin": true,
+     "login": "stadmin",
+     "restricted": false,
+     "visibility": "public"
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/teams/1/members?page=1&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/teams/1/members?page=2&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "email": "alice@example.test",
+     "id": 2,
+     "is_admin": false,
+     "login": "alice",
+     "restricted": false,
+     "visibility": "public"
+    },
+    {
+     "email": "bob@example.test",
+     "id": 3,
+     "is_admin": false,
+     "login": "bob",
+     "restricted": false,
+     "visibility": "public"
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/teams/2/members?page=1&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/teams/2/members?page=2&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "email": "carol@example.test",
+     "id": 4,
+     "is_admin": false,
+     "login": "carol",
+     "restricted": false,
+     "visibility": "public"
+    },
+    {
+     "email": "dave@example.test",
+     "id": 5,
+     "is_admin": false,
+     "login": "dave",
+     "restricted": false,
+     "visibility": "public"
+    },
+    {
+     "email": "frank@example.test",
+     "id": 7,
+     "is_admin": false,
+     "login": "frank",
+     "restricted": false,
+     "visibility": "public"
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/teams/3/members?page=1&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/teams/3/members?page=2&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "email": "erin@example.test",
+     "id": 6,
+     "is_admin": false,
+     "login": "erin",
+     "restricted": false,
+     "visibility": "public"
+    },
+    {
+     "email": "frank@example.test",
+     "id": 7,
+     "is_admin": false,
+     "login": "frank",
+     "restricted": false,
+     "visibility": "public"
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/teams/4/members?page=1&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/teams/4/members?page=2&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "email": "stadmin@example.test",
+     "id": 1,
+     "is_admin": true,
+     "login": "stadmin",
+     "restricted": false,
+     "visibility": "public"
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/teams/5/members?page=1&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/teams/5/members?page=2&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "email": "erin@example.test",
+     "id": 6,
+     "is_admin": false,
+     "login": "erin",
+     "restricted": false,
+     "visibility": "public"
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/teams/6/members?page=1&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/teams/6/members?page=2&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "data": [
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme/core-api.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme/core-api",
+      "id": 101,
+      "name": "core-api",
+      "owner": {
+       "id": 10,
+       "login": "acme",
+       "visibility": "limited"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": true,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     },
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme/shared-lib.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme/shared-lib",
+      "id": 103,
+      "name": "shared-lib",
+      "owner": {
+       "id": 10,
+       "login": "acme",
+       "visibility": "limited"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": true,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     },
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme/handbook.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme/handbook",
+      "id": 106,
+      "internal": true,
+      "name": "handbook",
+      "owner": {
+       "id": 10,
+       "login": "acme",
+       "visibility": "limited"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": false,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     },
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme/monorepo.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme/monorepo",
+      "id": 107,
+      "name": "monorepo",
+      "owner": {
+       "id": 10,
+       "login": "acme",
+       "visibility": "limited"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": false,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     },
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme-oss/oss-tool.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme-oss/oss-tool",
+      "id": 108,
+      "name": "oss-tool",
+      "owner": {
+       "id": 11,
+       "login": "acme-oss",
+       "visibility": "public"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": false,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     }
+    ],
+    "ok": true
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/search?sort=id&order=asc&page=1&limit=3",
+   "status": 200,
+   "sudo": "alice"
+  },
+  {
+   "body": {
+    "data": [],
+    "ok": true
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/search?sort=id&order=asc&page=2&limit=3",
+   "status": 200,
+   "sudo": "alice"
+  },
+  {
+   "body": {
+    "data": [
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme/core-api.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme/core-api",
+      "id": 101,
+      "name": "core-api",
+      "owner": {
+       "id": 10,
+       "login": "acme",
+       "visibility": "limited"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": true,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     },
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme/shared-lib.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme/shared-lib",
+      "id": 103,
+      "name": "shared-lib",
+      "owner": {
+       "id": 10,
+       "login": "acme",
+       "visibility": "limited"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": true,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     },
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme/handbook.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme/handbook",
+      "id": 106,
+      "internal": true,
+      "name": "handbook",
+      "owner": {
+       "id": 10,
+       "login": "acme",
+       "visibility": "limited"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": false,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     },
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme/monorepo.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme/monorepo",
+      "id": 107,
+      "name": "monorepo",
+      "owner": {
+       "id": 10,
+       "login": "acme",
+       "visibility": "limited"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": false,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     },
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme-oss/oss-tool.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme-oss/oss-tool",
+      "id": 108,
+      "name": "oss-tool",
+      "owner": {
+       "id": 11,
+       "login": "acme-oss",
+       "visibility": "public"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": false,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     }
+    ],
+    "ok": true
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/search?sort=id&order=asc&page=1&limit=3",
+   "status": 200,
+   "sudo": "bob"
+  },
+  {
+   "body": {
+    "data": [],
+    "ok": true
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/search?sort=id&order=asc&page=2&limit=3",
+   "status": 200,
+   "sudo": "bob"
+  },
+  {
+   "body": {
+    "data": [
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme/web-app.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme/web-app",
+      "id": 102,
+      "name": "web-app",
+      "owner": {
+       "id": 10,
+       "login": "acme",
+       "visibility": "limited"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": true,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     },
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme/shared-lib.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme/shared-lib",
+      "id": 103,
+      "name": "shared-lib",
+      "owner": {
+       "id": 10,
+       "login": "acme",
+       "visibility": "limited"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": true,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     },
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme/handbook.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme/handbook",
+      "id": 106,
+      "internal": true,
+      "name": "handbook",
+      "owner": {
+       "id": 10,
+       "login": "acme",
+       "visibility": "limited"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": false,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     },
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme/monorepo.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme/monorepo",
+      "id": 107,
+      "name": "monorepo",
+      "owner": {
+       "id": 10,
+       "login": "acme",
+       "visibility": "limited"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": false,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     },
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme-oss/oss-tool.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme-oss/oss-tool",
+      "id": 108,
+      "name": "oss-tool",
+      "owner": {
+       "id": 11,
+       "login": "acme-oss",
+       "visibility": "public"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": false,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     },
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme/legacy.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme/legacy",
+      "id": 105,
+      "name": "legacy",
+      "owner": {
+       "id": 10,
+       "login": "acme",
+       "visibility": "limited"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": false,
+       "pull": false,
+       "push": false
+      },
+      "private": true,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     }
+    ],
+    "ok": true
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/search?sort=id&order=asc&page=1&limit=3",
+   "status": 200,
+   "sudo": "carol"
+  },
+  {
+   "body": {
+    "data": [],
+    "ok": true
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/search?sort=id&order=asc&page=2&limit=3",
+   "status": 200,
+   "sudo": "carol"
+  },
+  {
+   "body": {
+    "data": [
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme/web-app.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme/web-app",
+      "id": 102,
+      "name": "web-app",
+      "owner": {
+       "id": 10,
+       "login": "acme",
+       "visibility": "limited"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": true,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     },
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme/shared-lib.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme/shared-lib",
+      "id": 103,
+      "name": "shared-lib",
+      "owner": {
+       "id": 10,
+       "login": "acme",
+       "visibility": "limited"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": true,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     },
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme/ops-secrets.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme/ops-secrets",
+      "id": 104,
+      "name": "ops-secrets",
+      "owner": {
+       "id": 10,
+       "login": "acme",
+       "visibility": "limited"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": true,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     },
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme/handbook.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme/handbook",
+      "id": 106,
+      "internal": true,
+      "name": "handbook",
+      "owner": {
+       "id": 10,
+       "login": "acme",
+       "visibility": "limited"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": false,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     },
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme/monorepo.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme/monorepo",
+      "id": 107,
+      "name": "monorepo",
+      "owner": {
+       "id": 10,
+       "login": "acme",
+       "visibility": "limited"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": false,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     },
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme-oss/oss-tool.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme-oss/oss-tool",
+      "id": 108,
+      "name": "oss-tool",
+      "owner": {
+       "id": 11,
+       "login": "acme-oss",
+       "visibility": "public"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": false,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     }
+    ],
+    "ok": true
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/search?sort=id&order=asc&page=1&limit=3",
+   "status": 200,
+   "sudo": "dave"
+  },
+  {
+   "body": {
+    "data": [],
+    "ok": true
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/search?sort=id&order=asc&page=2&limit=3",
+   "status": 200,
+   "sudo": "dave"
+  },
+  {
+   "body": {
+    "data": [
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme/handbook.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme/handbook",
+      "id": 106,
+      "internal": true,
+      "name": "handbook",
+      "owner": {
+       "id": 10,
+       "login": "acme",
+       "visibility": "limited"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": false,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     },
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme/monorepo.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme/monorepo",
+      "id": 107,
+      "name": "monorepo",
+      "owner": {
+       "id": 10,
+       "login": "acme",
+       "visibility": "limited"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": false,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     },
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme-oss/oss-tool.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme-oss/oss-tool",
+      "id": 108,
+      "name": "oss-tool",
+      "owner": {
+       "id": 11,
+       "login": "acme-oss",
+       "visibility": "public"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": false,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     }
+    ],
+    "ok": true
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/search?sort=id&order=asc&page=1&limit=3",
+   "status": 200,
+   "sudo": "erin"
+  },
+  {
+   "body": {
+    "data": [],
+    "ok": true
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/search?sort=id&order=asc&page=2&limit=3",
+   "status": 200,
+   "sudo": "erin"
+  },
+  {
+   "body": {
+    "data": [
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme/web-app.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme/web-app",
+      "id": 102,
+      "name": "web-app",
+      "owner": {
+       "id": 10,
+       "login": "acme",
+       "visibility": "limited"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": true,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     },
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme/shared-lib.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme/shared-lib",
+      "id": 103,
+      "name": "shared-lib",
+      "owner": {
+       "id": 10,
+       "login": "acme",
+       "visibility": "limited"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": true,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     },
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme/handbook.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme/handbook",
+      "id": 106,
+      "internal": true,
+      "name": "handbook",
+      "owner": {
+       "id": 10,
+       "login": "acme",
+       "visibility": "limited"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": false,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     },
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme/monorepo.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme/monorepo",
+      "id": 107,
+      "name": "monorepo",
+      "owner": {
+       "id": 10,
+       "login": "acme",
+       "visibility": "limited"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": false,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     },
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/acme-oss/oss-tool.git",
+      "default_branch": "main",
+      "empty": false,
+      "fork": false,
+      "full_name": "acme-oss/oss-tool",
+      "id": 108,
+      "name": "oss-tool",
+      "owner": {
+       "id": 11,
+       "login": "acme-oss",
+       "visibility": "public"
+      },
+      "parent": null,
+      "permissions": {
+       "admin": true,
+       "pull": true,
+       "push": true
+      },
+      "private": false,
+      "updated_at": "2026-11-29T15:29:11-06:00"
+     }
+    ],
+    "ok": true
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/search?sort=id&order=asc&page=1&limit=3",
+   "status": 200,
+   "sudo": "frank"
+  },
+  {
+   "body": {
+    "data": [],
+    "ok": true
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/search?sort=id&order=asc&page=2&limit=3",
+   "status": 200,
+   "sudo": "frank"
+  },
+  {
+   "body": [
+    {
+     "commit": {
+      "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     },
+     "name": "main"
+    },
+    {
+     "commit": {
+      "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+     },
+     "name": "dev"
+    },
+    {
+     "commit": {
+      "id": "cccccccccccccccccccccccccccccccccccccccc"
+     },
+     "name": "secret"
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/acme/monorepo/branches?page=1&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "commit": {
+      "id": "dddddddddddddddddddddddddddddddddddddddd"
+     },
+     "name": "release/1.0"
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/acme/monorepo/branches?page=2&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/acme/monorepo/branches?page=3&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "commit": {
+      "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     },
+     "id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+     "name": "v0.9"
+    },
+    {
+     "commit": {
+      "sha": "dddddddddddddddddddddddddddddddddddddddd"
+     },
+     "id": "ffffffffffffffffffffffffffffffffffffffff",
+     "name": "v1.0"
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/acme/monorepo/tags?page=1&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/acme/monorepo/tags?page=2&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "base": {
+      "ref": "main",
+      "repo": {
+       "id": 107
+      }
+     },
+     "head": {
+      "ref": "dev",
+      "repo": {
+       "id": 107
+      }
+     },
+     "number": 1,
+     "updated_at": "2026-11-29T21:29:11Z"
+    },
+    {
+     "base": {
+      "ref": "main",
+      "repo": {
+       "id": 107
+      }
+     },
+     "head": {
+      "ref": "feature/x",
+      "repo": {
+       "id": 999
+      }
+     },
+     "number": 2
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/acme/monorepo/pulls?state=open&page=1&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/acme/monorepo/pulls?state=open&page=2&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "active": true,
+    "config": {
+     "content_type": "json",
+     "url": "https://lf.example.test/hooks/gitea/tok"
+    },
+    "events": [
+     "push",
+     "create",
+     "delete",
+     "repository",
+     "pull_request"
+    ],
+    "id": 42,
+    "type": "gitea"
+   },
+   "headers": {},
+   "method": "POST",
+   "path": "/api/v1/repos/acme/monorepo/hooks",
+   "status": 201,
+   "sudo": null
+  },
+  {
+   "body": {
+    "active": true,
+    "config": {
+     "content_type": "json",
+     "url": "https://lf.example.test/hooks/gitea/tok"
+    },
+    "events": [
+     "push",
+     "create",
+     "delete",
+     "repository",
+     "pull_request"
+    ],
+    "id": 42,
+    "type": "gitea"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/acme/monorepo/hooks/42",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "email": "stadmin@example.test",
+    "id": 1,
+    "is_admin": true,
+    "login": "stadmin",
+    "restricted": false,
+    "visibility": "public"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/user",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "email": "stadmin@example.test",
+    "id": 1,
+    "is_admin": true,
+    "login": "stadmin",
+    "restricted": false,
+    "visibility": "public"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/user",
+   "status": 200,
+   "sudo": "stadmin"
+  },
+  {
+   "body": [
+    {
+     "email": "stadmin@example.test",
+     "id": 1,
+     "is_admin": true,
+     "login": "stadmin",
+     "restricted": false,
+     "visibility": "public"
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/admin/users?page=1&limit=1",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "default_branch": "main",
+    "full_name": "alice/scratch",
+    "id": 201,
+    "name": "scratch",
+    "owner": {
+     "id": 2,
+     "login": "alice",
+     "visibility": "public"
+    },
+    "permissions": {
+     "admin": true,
+     "pull": true,
+     "push": true
+    },
+    "private": true
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repositories/201",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "message": "GetOrgByName"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/orgs/alice",
+   "status": 404,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "email": "bob@example.test",
+     "id": 3,
+     "is_admin": false,
+     "login": "bob",
+     "restricted": false,
+     "visibility": "public"
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/alice/scratch/collaborators?page=1&limit=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v1/repos/alice/scratch/collaborators?page=2&limit=3",
+   "status": 200,
+   "sudo": null
+  }
+ ],
+ "note": "Synthesized from the documented Gitea API and ops/stand/seed-gitea.sh (lane/test-stand ba309d3); not captured from a live instance. Team 6 (issues-only), carol's pull=false legacy entry and repo 201 (alice/scratch) are fixture-only.",
+ "origin": "http://gitea.example.test:3000"
+}

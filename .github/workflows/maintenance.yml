@@ -1,0 +1,25 @@
+# Keep the expensive native build and tests in ci.yml on their own schedule.
+name: Maintenance
+on: [push]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: maintenance-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Check repository hygiene
+        run: |
+          scripts/check-no-local-paths.sh
+          python3 -I scripts/test_maintenance.py
+      - name: Record Rust maintenance indicators
+        run: python3 -I scripts/code-health.py

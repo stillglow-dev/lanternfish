@@ -1,0 +1,950 @@
+{
+  "tools": [
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Search code"
+      },
+      "description": "Search file contents across repos and refs. Returns matching lines grouped by (repo, ref, path), first k files in canonical order, with complete, truncation_reason and skipped[].\nExamples:\n{\"query\": \"healthHandler\"}\n{\"query\": \"func \\\\w+Handler\", \"regex\": true, \"scope\": {\"path\": \"**/*.go\"}}\n{\"query\": \"case:yes (file:\\\\.go$ or file:\\\\.rs$) Handler -test\", \"syntax\": \"zoekt\"}\n{\"query\": \"TODO\", \"mode\": \"repo_counts\", \"refs\": [\"refs/heads/**\"]}",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "case_sensitive": {
+            "type": "boolean"
+          },
+          "k": {
+            "default": 50,
+            "description": "files to return, first k in canonical order; null = exhaustive (batch)",
+            "maximum": 10000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "lines_per_file": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mode": {
+            "default": "matches",
+            "enum": [
+              "matches",
+              "files",
+              "repo_counts"
+            ],
+            "type": "string"
+          },
+          "per_repo_limit": {
+            "description": "at most this many files per repo (all its refs together), first in canonical order; matches and files modes; repos with more are listed in skipped[] as repo_cap",
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "description": "a literal (default), a regex with regex:true, or a query string with syntax:\"zoekt\"",
+            "type": "string"
+          },
+          "refs": {
+            "description": "refs per repo: exact (\"main\", \"heads/x\", \"refs/tags/v1\", \"HEAD\") or globs (\"refs/heads/*\", \"!refs/tags/*-rc*\"); default: each repo's default branch",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "regex": {
+            "type": "boolean"
+          },
+          "response_format": {
+            "default": "concise",
+            "description": "text rendering: concise repo@ref:path:line lines, or the full JSON",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
+            "type": "string"
+          },
+          "scope": {
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "description": "path glob: * within a segment, ** any depth, ?, [..], {a,b}",
+                "type": "string"
+              },
+              "repos": {
+                "description": "repo ids, e.g. host/owner/name",
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
+          "snapshot": {
+            "description": "snapshot token from an earlier response (pins the index state)",
+            "type": "string"
+          },
+          "syntax": {
+            "default": "pattern",
+            "enum": [
+              "pattern",
+              "zoekt"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "search_code",
+      "title": "Search code"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Find paths"
+      },
+      "description": "Find file paths matching a glob over visible refs, including files content search skips (binary, too large, symlinks); each has searchable and reason. Default k 100.\nExamples:\n{\"pattern\": \"**/*.proto\"}\n{\"pattern\": \"src/**/test_*.py\", \"scope\": {\"repos\": [\"host/acme/api\"]}, \"refs\": [\"refs/heads/*\"]}",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "k": {
+            "default": 100,
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "pattern": {
+            "type": "string"
+          },
+          "refs": {
+            "description": "refs per repo: exact (\"main\", \"heads/x\", \"refs/tags/v1\", \"HEAD\") or globs (\"refs/heads/*\", \"!refs/tags/*-rc*\"); default: each repo's default branch",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "response_format": {
+            "default": "concise",
+            "description": "text rendering: concise repo@ref:path:line lines, or the full JSON",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
+            "type": "string"
+          },
+          "scope": {
+            "additionalProperties": false,
+            "properties": {
+              "repos": {
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
+          "snapshot": {
+            "description": "snapshot token from an earlier response (pins the index state)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "pattern"
+        ],
+        "type": "object"
+      },
+      "name": "glob",
+      "title": "Find paths"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "List directory"
+      },
+      "description": "List one directory of a repo at a ref (default: the default branch). depth 1..=3.\nExample: {\"repo\": \"host/acme/api\", \"path\": \"src\", \"depth\": 2}",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "depth": {
+            "default": 1,
+            "maximum": 3,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "path": {
+            "default": "",
+            "description": "directory; \"\" is the root",
+            "type": "string"
+          },
+          "ref": {
+            "type": "string"
+          },
+          "repo": {
+            "type": "string"
+          },
+          "response_format": {
+            "default": "concise",
+            "description": "text rendering: concise repo@ref:path:line lines, or the full JSON",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
+            "type": "string"
+          },
+          "snapshot": {
+            "description": "snapshot token from an earlier response (pins the index state)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo"
+        ],
+        "type": "object"
+      },
+      "name": "list_tree",
+      "title": "List directory"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Read file"
+      },
+      "description": "Read a window of a file at a ref's pinned commit: at most 500 lines from offset (1-based); continue at next_offset.\nExample: {\"repo\": \"host/acme/api\", \"path\": \"src/main.go\", \"offset\": 120, \"limit\": 80}",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "limit": {
+            "default": 500,
+            "maximum": 500,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "offset": {
+            "default": 1,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          },
+          "ref": {
+            "type": "string"
+          },
+          "repo": {
+            "type": "string"
+          },
+          "response_format": {
+            "default": "concise",
+            "description": "text rendering: concise repo@ref:path:line lines, or the full JSON",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
+            "type": "string"
+          },
+          "snapshot": {
+            "description": "snapshot token from an earlier response (pins the index state)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "path"
+        ],
+        "type": "object"
+      },
+      "name": "read_file",
+      "title": "Read file"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "List refs"
+      },
+      "description": "List a repo's branches and tags with their pinned commits, optionally only those containing a commit (full hex).\nExamples:\n{\"repo\": \"host/acme/api\", \"kind\": \"tag\"}\n{\"repo\": \"host/acme/api\", \"contains_commit\": \"<40 or 64 hex>\"}",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "contains_commit": {
+            "description": "full commit id",
+            "type": "string"
+          },
+          "glob": {
+            "description": "ref glob over full names, e.g. refs/heads/release/*",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "branch",
+              "tag"
+            ],
+            "type": "string"
+          },
+          "repo": {
+            "type": "string"
+          },
+          "response_format": {
+            "default": "concise",
+            "description": "text rendering: concise repo@ref:path:line lines, or the full JSON",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
+            "type": "string"
+          },
+          "snapshot": {
+            "description": "snapshot token from an earlier response (pins the index state)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo"
+        ],
+        "type": "object"
+      },
+      "name": "list_refs",
+      "title": "List refs"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Compare revisions"
+      },
+      "description": "Files changed from base to head in one repo (each a ref, or a full commit id reachable from a visible ref), in path order: status A/M/D/T, modes and blob ids, path-only files included. patch:true adds a unified diff per text file (at most 400 lines; binary, large and other path-only files get patch null with a reason). Default k 200 rows per page; when results.cursor is present, pass it as cursor for the next page.\nExamples:\n{\"repo\": \"host/acme/api\", \"base\": \"v1.2\", \"head\": \"main\"}\n{\"repo\": \"host/acme/api\", \"base\": \"<40 or 64 hex>\", \"head\": \"main\", \"path_glob\": \"src/**/*.go\", \"patch\": true}",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "base": {
+            "description": "ref or full commit id",
+            "type": "string"
+          },
+          "cursor": {
+            "description": "results.cursor of the previous page (implies its snapshot)",
+            "type": "string"
+          },
+          "head": {
+            "description": "ref or full commit id",
+            "type": "string"
+          },
+          "k": {
+            "default": 200,
+            "description": "rows per page",
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "patch": {
+            "default": false,
+            "description": "add a unified diff (3 context lines) per text file",
+            "type": "boolean"
+          },
+          "path_glob": {
+            "description": "only paths matching this glob",
+            "type": "string"
+          },
+          "repo": {
+            "type": "string"
+          },
+          "response_format": {
+            "default": "concise",
+            "description": "text rendering: concise repo@ref:path:line lines, or the full JSON",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
+            "type": "string"
+          },
+          "snapshot": {
+            "description": "snapshot token from an earlier response (pins the index state)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "base",
+          "head"
+        ],
+        "type": "object"
+      },
+      "name": "compare_revisions",
+      "title": "Compare revisions"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Explain query"
+      },
+      "description": "Explain how a search_code call would run: effective regex, gram plan, scope over visible refs, class, budgets and candidate files (post-ACL). Takes search_code's arguments.\nExample: {\"query\": \"foo.*bar\", \"regex\": true}",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "case_sensitive": {
+            "type": "boolean"
+          },
+          "k": {
+            "default": 50,
+            "description": "files to return, first k in canonical order; null = exhaustive (batch)",
+            "maximum": 10000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "lines_per_file": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mode": {
+            "default": "matches",
+            "enum": [
+              "matches",
+              "files",
+              "repo_counts"
+            ],
+            "type": "string"
+          },
+          "per_repo_limit": {
+            "description": "at most this many files per repo (all its refs together), first in canonical order; matches and files modes; repos with more are listed in skipped[] as repo_cap",
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "query": {
+            "description": "a literal (default), a regex with regex:true, or a query string with syntax:\"zoekt\"",
+            "type": "string"
+          },
+          "refs": {
+            "description": "refs per repo: exact (\"main\", \"heads/x\", \"refs/tags/v1\", \"HEAD\") or globs (\"refs/heads/*\", \"!refs/tags/*-rc*\"); default: each repo's default branch",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          },
+          "regex": {
+            "type": "boolean"
+          },
+          "response_format": {
+            "default": "concise",
+            "description": "text rendering: concise repo@ref:path:line lines, or the full JSON",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
+            "type": "string"
+          },
+          "scope": {
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "description": "path glob: * within a segment, ** any depth, ?, [..], {a,b}",
+                "type": "string"
+              },
+              "repos": {
+                "description": "repo ids, e.g. host/owner/name",
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
+              }
+            },
+            "type": "object"
+          },
+          "snapshot": {
+            "description": "snapshot token from an earlier response (pins the index state)",
+            "type": "string"
+          },
+          "syntax": {
+            "default": "pattern",
+            "enum": [
+              "pattern",
+              "zoekt"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "name": "explain_query",
+      "title": "Explain query"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Package dependents"
+      },
+      "description": "Which repos and modules depend on a package coordinate (default branches), with declared and locked versions and a repo@ref:path#Lline citation per edge. Other repos first. hidden counts what the default filters left out. Edges are as declared in source build files; published_form says whether the published artifact keeps them; do not treat differs/unchecked edges as confirmed dependencies. resolved is the statically resolved build version (range: the build tool picks within it; unresolved: says why); version_range compares it. Default limit 50.\nExamples:\n{\"coordinate\": \"maven:com.example:widget\"}\n{\"coordinate\": \"npm:@acme/ui\", \"version_range\": \"<2.1.0\", \"include_transitive\": true}",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "coordinate": {
+            "description": "package coordinate ecosystem:name, ecosystem one of maven, npm, go, cargo, pypi, nuget, bazel, git-submodule (e.g. maven:com.example:widget, npm:@acme/ui, go:example.com/acme/lib); a Go package path resolves to its module by prefix",
+            "type": "string"
+          },
+          "include_nonprimary": {
+            "default": false,
+            "description": "also count fixture, example, vendored and build-logic modules",
+            "type": "boolean"
+          },
+          "include_transitive": {
+            "default": false,
+            "description": "also count lockfile-only and Go // indirect pins",
+            "type": "boolean"
+          },
+          "limit": {
+            "default": 50,
+            "description": "most entries returned",
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "response_format": {
+            "default": "concise",
+            "description": "text rendering: compact JSON of the results, or the full envelope",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
+            "type": "string"
+          },
+          "snapshot": {
+            "description": "snapshot token from an earlier response (pins the view)",
+            "type": "string"
+          },
+          "version_range": {
+            "description": "keep dependents whose locked (else declared) version is in this range, in the ecosystem's grammar",
+            "type": "string"
+          }
+        },
+        "required": [
+          "coordinate"
+        ],
+        "type": "object"
+      },
+      "name": "lf_deps_dependents",
+      "title": "Package dependents"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Repo dependencies"
+      },
+      "description": "Everything a repo's modules depend on (default branch), and how each edge resolved: cross-repo (to the corpus repo that publishes it), ambiguous, unresolved or external, with citations and parser diagnostics. Edges are as declared in source build files; published_form says whether the published artifact keeps them; do not treat differs/unchecked edges as confirmed dependencies. resolved is the statically resolved build version (range: the build tool picks within it; unresolved: says why). Default limit 50.\nExamples:\n{\"repo\": \"host/acme/api\"}\n{\"repo\": \"host/acme/api\", \"include_internal\": true, \"limit\": 100}",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "include_internal": {
+            "default": false,
+            "description": "also list same-repo edges",
+            "type": "boolean"
+          },
+          "include_nonprimary": {
+            "default": false,
+            "description": "also count fixture, example, vendored and build-logic modules",
+            "type": "boolean"
+          },
+          "include_transitive": {
+            "default": false,
+            "description": "also count lockfile-only and Go // indirect pins",
+            "type": "boolean"
+          },
+          "limit": {
+            "default": 50,
+            "description": "most entries returned",
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "repo": {
+            "description": "repo id, e.g. host/owner/name",
+            "type": "string"
+          },
+          "response_format": {
+            "default": "concise",
+            "description": "text rendering: compact JSON of the results, or the full envelope",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
+            "type": "string"
+          },
+          "snapshot": {
+            "description": "snapshot token from an earlier response (pins the view)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo"
+        ],
+        "type": "object"
+      },
+      "name": "lf_deps_dependencies",
+      "title": "Repo dependencies"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Repo publications"
+      },
+      "description": "The package coordinates a repo publishes from its manifests (default branch), with how many other repos depend on each, and the modules that publish nothing with why.\nExample: {\"repo\": \"host/acme/widget\"}",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "include_nonprimary": {
+            "default": false,
+            "description": "also count fixture, example, vendored and build-logic modules",
+            "type": "boolean"
+          },
+          "include_transitive": {
+            "default": false,
+            "description": "also count lockfile-only and Go // indirect pins",
+            "type": "boolean"
+          },
+          "limit": {
+            "default": 50,
+            "description": "most entries returned",
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "repo": {
+            "description": "repo id, e.g. host/owner/name",
+            "type": "string"
+          },
+          "response_format": {
+            "default": "concise",
+            "description": "text rendering: compact JSON of the results, or the full envelope",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
+            "type": "string"
+          },
+          "snapshot": {
+            "description": "snapshot token from an earlier response (pins the view)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo"
+        ],
+        "type": "object"
+      },
+      "name": "lf_deps_publishes",
+      "title": "Repo publications"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Resolve coordinate"
+      },
+      "description": "Which corpus repo (if any) publishes a coordinate: in-corpus, ambiguous (several publishers, forks clustered), external (depended on, published by no corpus repo) or unknown, with confidence and citations.\nExamples:\n{\"coordinate\": \"maven:com.example:widget\"}\n{\"coordinate\": \"go:example.com/acme/lib/retry\"}",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "coordinate": {
+            "description": "package coordinate ecosystem:name, ecosystem one of maven, npm, go, cargo, pypi, nuget, bazel, git-submodule (e.g. maven:com.example:widget, npm:@acme/ui, go:example.com/acme/lib); a Go package path resolves to its module by prefix",
+            "type": "string"
+          },
+          "response_format": {
+            "default": "concise",
+            "description": "text rendering: compact JSON of the results, or the full envelope",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
+            "type": "string"
+          },
+          "snapshot": {
+            "description": "snapshot token from an earlier response (pins the view)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "coordinate"
+        ],
+        "type": "object"
+      },
+      "name": "lf_deps_resolve",
+      "title": "Resolve coordinate"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Change impact"
+      },
+      "description": "Transitive dependents of a repo (a repo id, not a coordinate): a breadth-first walk over reverse cross-repo edges between default branches, nearest first, with depth and one cited witness path per dependent. Follows compile, runtime, provided, peer and build edges by default; excluded_by_scope lists dependents only other scopes reach. Edges are as declared in source build files: each hop's published_form says whether the published artifact keeps it, link whether the module the previous hop consumed reaches the declaring module, and path_form is the worst along the path; do not treat differs/unchecked paths as confirmed. Nothing is pruned for it. Each hop's resolved is the statically resolved build version. max_depth 1..=16 (default 8).\nExamples:\n{\"repo\": \"host/acme/widget\"}\n{\"repo\": \"host/acme/widget\", \"max_depth\": 2, \"include_test\": true}",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "include_build_plugin": {
+            "default": false,
+            "description": "also follow build-plugin edges",
+            "type": "boolean"
+          },
+          "include_nonprimary": {
+            "default": false,
+            "description": "also count fixture, example, vendored and build-logic modules",
+            "type": "boolean"
+          },
+          "include_other": {
+            "default": false,
+            "description": "also follow unmapped Gradle configurations",
+            "type": "boolean"
+          },
+          "include_test": {
+            "default": false,
+            "description": "also follow test, dev and BOM-import edges",
+            "type": "boolean"
+          },
+          "include_transitive": {
+            "default": false,
+            "description": "also count lockfile-only and Go // indirect pins",
+            "type": "boolean"
+          },
+          "limit": {
+            "default": 50,
+            "description": "most entries returned",
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "max_depth": {
+            "default": 8,
+            "maximum": 16,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "repo": {
+            "description": "repo id, e.g. host/owner/name",
+            "type": "string"
+          },
+          "response_format": {
+            "default": "concise",
+            "description": "text rendering: compact JSON of the results, or the full envelope",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
+            "type": "string"
+          },
+          "snapshot": {
+            "description": "snapshot token from an earlier response (pins the view)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo"
+        ],
+        "type": "object"
+      },
+      "name": "lf_deps_impact",
+      "title": "Change impact"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Build facts"
+      },
+      "description": "The version each module of a repo@ref actually builds with (lockfile beats declaration), what the declarations alone give, and the cited chain that supplies it (properties, parents, BOMs, catalogs, platforms, CPM, lockfiles), statically, without running the build. kind exact | range (the build tool picks within it) | unresolved (reason says why, e.g. external_bom g:a:V). Submodule pins map the gitlink commit to tags. Default limit 50.\nExamples:\n{\"repo\": \"host/acme/api\", \"coordinate\": \"maven:org.example:codec\"}\n{\"repo\": \"host/acme/api\", \"ref\": \"v3.2.0\", \"module\": \"svc/pom.xml\"}",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "coordinate": {
+            "description": "package coordinate ecosystem:name, ecosystem one of maven, npm, go, cargo, pypi, nuget, bazel, git-submodule (e.g. maven:com.example:widget, npm:@acme/ui, go:example.com/acme/lib); a Go package path resolves to its module by prefix",
+            "type": "string"
+          },
+          "include_lock_only": {
+            "default": false,
+            "description": "also list transitive lockfile entries",
+            "type": "boolean"
+          },
+          "include_nonprimary": {
+            "default": false,
+            "description": "also list fixture, example, vendored and build-logic modules",
+            "type": "boolean"
+          },
+          "limit": {
+            "default": 50,
+            "description": "most facts returned",
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "module": {
+            "description": "a module's manifest path or directory",
+            "type": "string"
+          },
+          "ref": {
+            "description": "branch or tag (default: the default branch)",
+            "type": "string"
+          },
+          "repo": {
+            "description": "repo id, e.g. host/owner/name",
+            "type": "string"
+          },
+          "response_format": {
+            "default": "concise",
+            "description": "text rendering: one line per fact, or the full envelope with every chain",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
+            "type": "string"
+          },
+          "scope": {
+            "description": "only this scope (compile, runtime, test, ...)",
+            "type": "string"
+          },
+          "snapshot": {
+            "description": "snapshot token from an earlier response (pins the view)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo"
+        ],
+        "type": "object"
+      },
+      "name": "lf_deps_build_facts",
+      "title": "Build facts"
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Resolved versions"
+      },
+      "description": "Which repos build a coordinate at which statically resolved version, across default branches (or refs). With range, rows are split into inside, outside and maybe (a range that straddles it, or not comparable); outside=true (default) returns outside plus maybe rows, never dropping maybe. Unresolved rows are listed with reasons and make the answer complete=false. Counts are per bucket. Default limit 50.\nExamples:\n{\"coordinate\": \"maven:org.example:codec\", \"range\": \"[1.16,)\"}\n{\"coordinate\": \"npm:lodash\", \"range\": \">=4.17.21\", \"group_by\": \"repo\"}",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "coordinate": {
+            "description": "package coordinate ecosystem:name, ecosystem one of maven, npm, go, cargo, pypi, nuget, bazel, git-submodule (e.g. maven:com.example:widget, npm:@acme/ui, go:example.com/acme/lib); a Go package path resolves to its module by prefix",
+            "type": "string"
+          },
+          "group_by": {
+            "default": "version",
+            "description": "row order: by bucket and version, or by repo",
+            "enum": [
+              "version",
+              "repo"
+            ],
+            "type": "string"
+          },
+          "include_lock_only": {
+            "default": true,
+            "description": "count transitive lockfile entries",
+            "type": "boolean"
+          },
+          "include_nonprimary": {
+            "default": false,
+            "description": "also count fixture, example, vendored and build-logic modules",
+            "type": "boolean"
+          },
+          "limit": {
+            "default": 50,
+            "description": "most rows returned",
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "outside": {
+            "default": true,
+            "description": "with range: list outside (true) or inside (false) rows; maybe rows are always listed",
+            "type": "boolean"
+          },
+          "range": {
+            "description": "version range R in the ecosystem's grammar",
+            "type": "string"
+          },
+          "refs": {
+            "description": "branches, tags or globs (refs/heads/release/*); default: default branches",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "response_format": {
+            "default": "concise",
+            "description": "text rendering: one line per row, or the full envelope",
+            "enum": [
+              "concise",
+              "detailed"
+            ],
+            "type": "string"
+          },
+          "scope": {
+            "description": "only this scope (compile, runtime, test, ...)",
+            "type": "string"
+          },
+          "snapshot": {
+            "description": "snapshot token from an earlier response (pins the view)",
+            "type": "string"
+          }
+        },
+        "required": [
+          "coordinate"
+        ],
+        "type": "object"
+      },
+      "name": "lf_deps_resolved_versions",
+      "title": "Resolved versions"
+    }
+  ]
+}

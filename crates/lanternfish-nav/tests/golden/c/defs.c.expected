@@ -1,0 +1,25 @@
+status ok has_errors false
+def macro MAX 3:9
+def macro SQUARE 4:9
+def variable global 6:5
+def variable initialized 7:5
+def variable name 8:14
+def variable table 9:5
+def class point 11:8
+def field x 12:9
+def field ptr 13:10
+def field buf 14:10
+def class bits 17:7
+def field i 18:9
+def type mode 21:6
+def constant FAST 21:13
+def constant SLOW 21:19
+def type point_t 23:22
+def function prototype 25:5
+def function parse_config 27:5
+def macro GUARD 33:9
+def variable guarded 34:5
+comment 1:1-1:39 "/* Golden: every C definition form. */"
+string 2:10-2:19 "<stdio.h>"
+string 8:21-8:31 "\"a string\""
+string 28:17-28:20 "'c'"

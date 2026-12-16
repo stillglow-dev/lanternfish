@@ -1,0 +1,17 @@
+# Allowlist: only what the build reads goes into the context.
+*
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!LICENSE
+!NOTICE
+!THIRD-PARTY-LICENSES.md
+!THIRD-PARTY-LICENSE-TEXTS.txt
+!crates/
+!docs/reference-config.md
+!docs/operator-guide.md
+!ops/release/
+!ops/quickstart/
+crates/*/target
+**/*.rs.bk
+**/.DS_Store

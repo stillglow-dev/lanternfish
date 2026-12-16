@@ -1,0 +1,14 @@
+{
+  "$schema": "https://raw.githubusercontent.com/sourcebot-dev/sourcebot/main/schemas/v3/index.json",
+  "connections": {
+    // GitHub.com, organisations and explicit repositories, classic PAT.
+    "gh-pat": {
+      "type": "github",
+      "token": { "env": "GITHUB_TOKEN" },
+      "orgs": ["acme"],
+      "repos": ["acme-labs/tool", "acme/extra"],
+      "exclude": { "archived": true, "repos": ["acme/legacy-*"] },
+      "revisions": { "branches": ["release/*"], "tags": ["v*"] }
+    }
+  }
+}

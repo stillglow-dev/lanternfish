@@ -1,0 +1,3715 @@
+{
+  "components": {
+    "responses": {
+      "ForbiddenOrigin": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "additionalProperties": false,
+              "properties": {
+                "error": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "code": {
+                      "const": "forbidden_origin"
+                    },
+                    "detail": {
+                      "type": "string"
+                    },
+                    "hint": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "code"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "error"
+              ],
+              "type": "object"
+            }
+          }
+        },
+        "description": "An Origin header that is not on the server's allowlist."
+      },
+      "PayloadTooLarge": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "additionalProperties": false,
+              "properties": {
+                "error": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "code": {
+                      "const": "cap"
+                    },
+                    "detail": {
+                      "type": "string"
+                    },
+                    "hint": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "code"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "error"
+              ],
+              "type": "object"
+            }
+          }
+        },
+        "description": "The request body is over the server's limit."
+      },
+      "ToolError400": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "additionalProperties": false,
+              "properties": {
+                "error": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ToolError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "invalid_repo",
+                            "invalid_ref",
+                            "invalid_commit",
+                            "invalid_path",
+                            "invalid_glob",
+                            "invalid_query",
+                            "unknown_repo",
+                            "unknown_ref",
+                            "ambiguous_ref",
+                            "unknown_commit",
+                            "regex_too_complex",
+                            "unsupported_regex",
+                            "unsupported_query",
+                            "use_batch",
+                            "invalid_argument",
+                            "unknown_path",
+                            "not_text",
+                            "not_a_file",
+                            "not_a_directory",
+                            "ref_not_indexed"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "error"
+              ],
+              "type": "object"
+            }
+          }
+        },
+        "description": "The arguments or the request are refused. Codes: invalid_repo, invalid_ref, invalid_commit, invalid_path, invalid_glob, invalid_query, unknown_repo, unknown_ref, ambiguous_ref, unknown_commit, regex_too_complex, unsupported_regex, unsupported_query, use_batch, invalid_argument, unknown_path, not_text, not_a_file, not_a_directory, ref_not_indexed."
+      },
+      "ToolError404": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "additionalProperties": false,
+              "properties": {
+                "error": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ToolError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "unknown_tool"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "error"
+              ],
+              "type": "object"
+            }
+          }
+        },
+        "description": "No tool of that name on this server (answered at /v1/tools/<name> for a name tools/list does not list). Codes: unknown_tool."
+      },
+      "ToolError409": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "additionalProperties": false,
+              "properties": {
+                "error": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ToolError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "snapshot_expired"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "error"
+              ],
+              "type": "object"
+            }
+          }
+        },
+        "description": "The snapshot token is expired, evicted, unknown or foreign; retry without it. Codes: snapshot_expired."
+      },
+      "ToolError422": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "additionalProperties": false,
+              "properties": {
+                "error": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ToolError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "incomplete"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "error"
+              ],
+              "type": "object"
+            }
+          }
+        },
+        "description": "The answer would be incomplete and the call (or the server's default) asked for on_incomplete \"error\"; the error names the skips, never a row. Codes: incomplete."
+      },
+      "ToolError429": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "additionalProperties": false,
+              "properties": {
+                "error": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ToolError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "overloaded"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "error"
+              ],
+              "type": "object"
+            }
+          }
+        },
+        "description": "The caller already has its cap of running calls of this class; nothing ran. Codes: overloaded.",
+        "headers": {
+          "Retry-After": {
+            "description": "whole seconds to wait before retrying",
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        }
+      },
+      "ToolError499": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "additionalProperties": false,
+              "properties": {
+                "error": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ToolError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "cancelled"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "error"
+              ],
+              "type": "object"
+            }
+          }
+        },
+        "description": "The call was cancelled; never sent to a client that has left. Codes: cancelled."
+      },
+      "ToolError500": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "additionalProperties": false,
+              "properties": {
+                "error": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ToolError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "internal"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "error"
+              ],
+              "type": "object"
+            }
+          }
+        },
+        "description": "A server-side failure; the body names nothing. Codes: internal."
+      },
+      "ToolError501": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "additionalProperties": false,
+              "properties": {
+                "error": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ToolError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "not_implemented"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "error"
+              ],
+              "type": "object"
+            }
+          }
+        },
+        "description": "A tool or mode that is not real yet; never an empty result. Codes: not_implemented."
+      },
+      "ToolError503": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "additionalProperties": false,
+              "properties": {
+                "error": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/ToolError"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "enum": [
+                            "not_ready"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "error"
+              ],
+              "type": "object"
+            }
+          }
+        },
+        "description": "No servable index yet; the same for every caller, tool and argument. Codes: not_ready."
+      },
+      "Unauthorized": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "additionalProperties": false,
+              "properties": {
+                "error": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "code": {
+                      "const": "unauthorized"
+                    },
+                    "detail": {
+                      "type": "string"
+                    },
+                    "hint": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "code"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "error"
+              ],
+              "type": "object"
+            }
+          }
+        },
+        "description": "The one 401: the same body and challenge for a missing, malformed or unknown token, on every authenticated route.",
+        "headers": {
+          "WWW-Authenticate": {
+            "description": "Bearer; with OIDC, Bearer with resource_metadata.",
+            "schema": {
+              "type": "string"
+            },
+            "x-lanternfish-conditional": "oidc: with OIDC and auth.oidc.resource set (the daemon), the challenge names the RFC 9728 document; otherwise it is plain Bearer"
+          }
+        }
+      }
+    },
+    "schemas": {
+      "ApiSearchDisclosure": {
+        "description": "Disclose mode (200) and every shortfall (422): complete, truncation, skipped[] and, where the view tracks the index, index_lag_s.",
+        "properties": {
+          "complete": {
+            "type": "boolean"
+          },
+          "index_lag_s": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "skipped": {
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "truncation": {}
+        },
+        "type": "object"
+      },
+      "ApiSearchError": {
+        "additionalProperties": false,
+        "properties": {
+          "Error": {
+            "type": "string"
+          },
+          "Lanternfish": {
+            "$ref": "#/components/schemas/ApiSearchDisclosure"
+          }
+        },
+        "required": [
+          "Error"
+        ],
+        "type": "object"
+      },
+      "ApiSearchReply": {
+        "additionalProperties": false,
+        "properties": {
+          "Lanternfish": {
+            "$ref": "#/components/schemas/ApiSearchDisclosure"
+          },
+          "Result": {
+            "additionalProperties": false,
+            "properties": {
+              "FileCount": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "Files": {
+                "items": {
+                  "additionalProperties": false,
+                  "properties": {
+                    "Branches": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "maxItems": 1,
+                      "minItems": 1,
+                      "type": "array"
+                    },
+                    "FileName": {
+                      "type": "string"
+                    },
+                    "LineMatches": {
+                      "items": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "After": {
+                            "contentEncoding": "base64",
+                            "description": "NumContextLines > 0 only: the lines after",
+                            "type": "string"
+                          },
+                          "Before": {
+                            "contentEncoding": "base64",
+                            "description": "NumContextLines > 0 only: the lines before",
+                            "type": "string"
+                          },
+                          "FileName": {
+                            "type": "boolean"
+                          },
+                          "Line": {
+                            "contentEncoding": "base64",
+                            "description": "base64 of the line text and a newline",
+                            "type": "string"
+                          },
+                          "LineNumber": {
+                            "minimum": 1,
+                            "type": "integer"
+                          }
+                        },
+                        "required": [
+                          "Line",
+                          "LineNumber",
+                          "FileName"
+                        ],
+                        "type": "object"
+                      },
+                      "type": "array"
+                    },
+                    "Repository": {
+                      "type": "string"
+                    },
+                    "Version": {
+                      "description": "the commit id",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "FileName",
+                    "Repository",
+                    "Branches",
+                    "Version",
+                    "LineMatches"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "FilesSkipped": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "FilesSkippedDueToCancellation": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "MatchCount": {
+                "minimum": 0,
+                "type": "integer"
+              },
+              "ShardsSkipped": {
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "Files",
+              "FileCount",
+              "MatchCount",
+              "FilesSkipped",
+              "ShardsSkipped",
+              "FilesSkippedDueToCancellation"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "Result"
+        ],
+        "type": "object"
+      },
+      "ApiSearchRequest": {
+        "properties": {
+          "Opts": {
+            "additionalProperties": true,
+            "description": "The honored part of Zoekt's SearchOptions; other fields are accepted and ignored.",
+            "properties": {
+              "ChunkMatches": {
+                "description": "true is refused",
+                "type": "boolean"
+              },
+              "Lanternfish": {
+                "properties": {
+                  "Partial": {
+                    "enum": [
+                      "error",
+                      "disclose"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "type": "object"
+              },
+              "MaxDocDisplayCount": {
+                "description": "0 or absent: exhaustive; n: n files",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "MaxWallTime": {
+                "description": "nanoseconds, on verification only; 0: none",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "NumContextLines": {
+                "maximum": 5,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "type": "object"
+          },
+          "Q": {
+            "description": "the query string",
+            "type": "string"
+          }
+        },
+        "required": [
+          "Q"
+        ],
+        "type": "object"
+      },
+      "RouteError": {
+        "additionalProperties": false,
+        "properties": {
+          "error": {
+            "additionalProperties": false,
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "detail": {
+                "type": "string"
+              },
+              "hint": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
+      "ToolAnswer": {
+        "description": "The envelope every tool answers in (meta.rs `Envelope`), the same value MCP returns as structuredContent. `results` is the tool's own and has no declared schema: the tools send no outputSchema, on purpose; each tool's description says what it returns. complete, truncation_reason and skipped[] say whether anything is missing.",
+        "properties": {
+          "before": {
+            "description": "search_code pages reached with a cursor",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "complete": {
+            "description": "no shortfall of any kind",
+            "type": "boolean"
+          },
+          "cursor": {
+            "description": "search_code: pass as cursor for the next page",
+            "type": "string"
+          },
+          "exact_topk": {
+            "type": "boolean"
+          },
+          "generation": {
+            "description": "the view generation",
+            "type": "string"
+          },
+          "index_lag_s": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "order": {
+            "enum": [
+              "canonical",
+              "rank",
+              "nav_role",
+              "history"
+            ],
+            "type": "string"
+          },
+          "perm_as_of": {
+            "type": "string"
+          },
+          "perm_source": {
+            "enum": [
+              "static",
+              "synced"
+            ],
+            "type": "string"
+          },
+          "perm_staleness_s": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rank": {
+            "description": "ranked answers only",
+            "type": "object"
+          },
+          "results": {
+            "description": "the tool's results (no declared schema)"
+          },
+          "skipped": {
+            "items": {
+              "properties": {
+                "count": {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "scope": {
+                  "properties": {
+                    "ref": {
+                      "type": "string"
+                    },
+                    "repo": {
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                },
+                "suggested": {
+                  "properties": {
+                    "hint": {
+                      "type": "string"
+                    },
+                    "param": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "param",
+                    "hint"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "reason",
+                "suggested"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "skipped_hint": {
+            "type": "string"
+          },
+          "snapshot": {
+            "description": "the snapshot token; pass it to stay on this state",
+            "type": "string"
+          },
+          "truncation_reason": {
+            "description": "why not complete (null when complete)",
+            "properties": {
+              "also": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "hint": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "complete",
+          "truncation_reason",
+          "exact_topk",
+          "order",
+          "generation",
+          "snapshot",
+          "index_lag_s",
+          "perm_as_of",
+          "perm_staleness_s",
+          "perm_source",
+          "skipped",
+          "results"
+        ],
+        "type": "object"
+      },
+      "ToolError": {
+        "additionalProperties": false,
+        "description": "The stable tool error, inside {\"error\": …}.",
+        "properties": {
+          "code": {
+            "description": "stable; additive only",
+            "enum": [
+              "invalid_repo",
+              "invalid_ref",
+              "invalid_commit",
+              "invalid_path",
+              "invalid_glob",
+              "invalid_query",
+              "unknown_repo",
+              "unknown_ref",
+              "ambiguous_ref",
+              "unknown_commit",
+              "snapshot_expired",
+              "not_implemented",
+              "regex_too_complex",
+              "unsupported_regex",
+              "unsupported_query",
+              "use_batch",
+              "cancelled",
+              "invalid_argument",
+              "unknown_path",
+              "not_text",
+              "not_a_file",
+              "not_a_directory",
+              "unknown_tool",
+              "internal",
+              "not_ready",
+              "ref_not_indexed",
+              "overloaded",
+              "incomplete"
+            ],
+            "type": "string"
+          },
+          "complete": {
+            "description": "on incomplete: always false (the answer was short)",
+            "type": "boolean"
+          },
+          "depends_on": {
+            "description": "on not_implemented: what the tool or mode waits for",
+            "type": "string"
+          },
+          "detail": {
+            "description": "human-readable; only caller-supplied strings or visible names",
+            "type": "string"
+          },
+          "hint": {
+            "description": "a concrete next step",
+            "type": "string"
+          },
+          "index_lag_s": {
+            "description": "on incomplete, where the index is tracked: the refused answer's index_lag_s",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reason": {
+            "description": "on not_text: why",
+            "type": "string"
+          },
+          "retry_after_ms": {
+            "description": "on overloaded: how long to wait before retrying",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "skipped": {
+            "description": "on incomplete: the refused answer's own skipped[] (post-ACL)",
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "tool": {
+            "description": "on not_implemented",
+            "type": "string"
+          },
+          "truncation": {
+            "description": "on incomplete: the refused answer's truncation_reason.kind",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "bearer": {
+        "description": "A static token (its BLAKE3 hash in the token file) or, on a daemon in OIDC mode, an access token from the configured issuer.",
+        "scheme": "bearer",
+        "type": "http"
+      }
+    }
+  },
+  "info": {
+    "description": "The HTTP API of a lanternfish query server: arm `default`, navigation on. Generated from the server's toolset: each /v1/tools path is one tool tools/list advertises on this configuration, and its request body is that tool's inputSchema. Every operation described here but /healthz needs `Authorization: Bearer <token>`, checked before any body is read; a missing, malformed or unknown token gets the one 401. A present Origin header must be on the server's allowlist (403 otherwise). Not described here: the browser UI's pages (/, /search, /file, /repos, /tree, /symbol, /find, /explain, /login, /logout, /assets, /auth/callback), under their own session sign-in and not the bearer token, which share this listener when the UI is on; the RFC 9728 protected resource metadata document, served unauthenticated (OPTIONS included) by a daemon in OIDC mode with auth.oidc.resource set; and the operator listener's /healthz, /readyz and /metrics (the daemon's [ops] listen), a different listener with a different token.",
+    "title": "lanternfish",
+    "version": "0.1.0",
+    "x-lanternfish-surface": {
+      "arm": "default",
+      "history": true,
+      "nav": true
+    }
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/search": {
+      "post": {
+        "description": "Q is a query string in the Zoekt-compatible subset, run over every visible ref. Lines are base64 of the line text plus a newline.",
+        "operationId": "api_search",
+        "parameters": [
+          {
+            "description": "error (any shortfall is a 422) or disclose (200 with the skips named); a server may refuse disclose (400).",
+            "in": "query",
+            "name": "partial",
+            "required": false,
+            "schema": {
+              "enum": [
+                "error",
+                "disclose"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApiSearchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiSearchReply"
+                }
+              }
+            },
+            "description": "Every visible ref searched to the end; or, in disclose mode, the results that exist with Lanternfish.complete and every skip named."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiSearchError"
+                }
+              }
+            },
+            "description": "The arguments or the request are refused. Error is \"<code>: <detail> (<hint>)\"; codes: invalid_repo, invalid_ref, invalid_commit, invalid_path, invalid_glob, invalid_query, unknown_repo, unknown_ref, ambiguous_ref, unknown_commit, regex_too_complex, unsupported_regex, unsupported_query, use_batch, invalid_argument, unknown_path, not_text, not_a_file, not_a_directory, ref_not_indexed."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/ApiSearchError"
+                    },
+                    {
+                      "additionalProperties": false,
+                      "properties": {
+                        "error": {
+                          "type": "string"
+                        }
+                      },
+                      "required": [
+                        "error"
+                      ],
+                      "type": "object"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "No tool of that name on this server (answered at /v1/tools/<name> for a name tools/list does not list). Error is \"<code>: <detail> (<hint>)\"; codes: unknown_tool. Also, with --backend: {\"error\": \"not served with --backend\"}.",
+            "x-lanternfish-conditional": "backend: a server started with --backend zoekt|rg answers this route with the 404"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiSearchError"
+                }
+              }
+            },
+            "description": "The snapshot token is expired, evicted, unknown or foreign; retry without it. Error is \"<code>: <detail> (<hint>)\"; codes: snapshot_expired."
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiSearchError"
+                }
+              }
+            },
+            "description": "The request body is over the server's limit (Error \"cap: …\")."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiSearchError"
+                }
+              }
+            },
+            "description": "A shortfall: this endpoint never returns a short list. Error says why; Lanternfish.skipped names each skip."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiSearchError"
+                }
+              }
+            },
+            "description": "The caller already has its cap of running calls of this class; nothing ran. Error is \"<code>: <detail> (<hint>)\"; codes: overloaded.",
+            "headers": {
+              "Retry-After": {
+                "description": "whole seconds to wait before retrying",
+                "schema": {
+                  "minimum": 0,
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "499": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiSearchError"
+                }
+              }
+            },
+            "description": "The call was cancelled; never sent to a client that has left. Error is \"<code>: <detail> (<hint>)\"; codes: cancelled."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiSearchError"
+                }
+              }
+            },
+            "description": "A server-side failure; the body names nothing. Error is \"<code>: <detail> (<hint>)\"; codes: internal."
+          },
+          "501": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiSearchError"
+                }
+              }
+            },
+            "description": "A tool or mode that is not real yet; never an empty result. Error is \"<code>: <detail> (<hint>)\"; codes: not_implemented."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/ApiSearchError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/RouteError"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "No servable index yet; the same for every caller, tool and argument. Error is \"<code>: <detail> (<hint>)\"; codes: not_ready. Before the first servable index the body is the tool error object {\"error\": {\"code\": \"not_ready\", …}}."
+          }
+        },
+        "summary": "Zoekt-shaped search",
+        "tags": [
+          "zoekt"
+        ]
+      }
+    },
+    "/healthz": {
+      "get": {
+        "description": "Unauthenticated. Answers ok, or why the server is not healthy; nothing else.",
+        "operationId": "healthz",
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "enum": [
+                    "ok"
+                  ],
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Serving."
+          },
+          "503": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "enum": [
+                    "refresh_failing",
+                    "not_ready"
+                  ],
+                  "type": "string"
+                }
+              }
+            },
+            "description": "refresh_failing: refreshing the index keeps failing (answers still come from the last good generation); not_ready: no servable index yet."
+          }
+        },
+        "security": [],
+        "summary": "Liveness",
+        "tags": [
+          "server"
+        ]
+      }
+    },
+    "/mcp": {
+      "post": {
+        "description": "The Model Context Protocol over Streamable HTTP, stateless (no sessions; JSON responses; GET and DELETE answer 405): the same tools as /v1/tools, through tools/list and tools/call. The JSON-RPC messages are defined by the MCP specification, not here: https://modelcontextprotocol.io/specification. The Host header must be an allowed host.",
+        "externalDocs": {
+          "description": "MCP specification",
+          "url": "https://modelcontextprotocol.io/specification"
+        },
+        "operationId": "mcp",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "description": "A JSON-RPC message (MCP specification)."
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "A JSON-RPC response (MCP specification)."
+                }
+              }
+            },
+            "description": "A JSON-RPC response (MCP specification)."
+          },
+          "202": {
+            "description": "A notification or response was accepted; no body (MCP specification, Streamable HTTP)."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "An Origin header not on the allowlist (the body is ForbiddenOrigin's, from the bearer layer), or a Host or Origin the MCP SDK refuses (the SDK's own body, not described here)."
+          },
+          "default": {
+            "description": "Transport-level answers defined by the MCP specification and the SDK, with the SDK's own bodies: 400 (a malformed message), 404, 405 (GET and DELETE: no sessions), 406 (an Accept header without application/json and text/event-stream), 413 (over the body limit), 415 (not application/json)."
+          }
+        },
+        "summary": "MCP Streamable HTTP",
+        "tags": [
+          "mcp"
+        ]
+      }
+    },
+    "/v1/identity": {
+      "get": {
+        "description": "The corpus and engine identity as hashes, for evaluation harnesses: no repo or ref names.",
+        "operationId": "identity",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "backend": {
+                      "type": "string"
+                    },
+                    "backend_config": {
+                      "type": "object"
+                    },
+                    "build": {
+                      "type": "object"
+                    },
+                    "catalog_refs": {
+                      "type": "integer"
+                    },
+                    "catalog_refs_digest": {
+                      "type": "string"
+                    },
+                    "engine_refs_digest": {
+                      "type": "string"
+                    },
+                    "engine_refs_missing": {
+                      "type": "integer"
+                    },
+                    "manifest_sha256": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "The identity record."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RouteError"
+                }
+              }
+            },
+            "description": "The fixed refusal (code identity_unavailable)."
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RouteError"
+                }
+              }
+            },
+            "description": "A server-side failure."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RouteError"
+                }
+              }
+            },
+            "description": "No servable index yet (not_ready)."
+          }
+        },
+        "summary": "Corpus and engine identity",
+        "tags": [
+          "server"
+        ],
+        "x-lanternfish-conditional": "identity: answered only by lanternfish-server serve without --visibility; every other server (the daemon included) answers the 404 refusal"
+      }
+    },
+    "/v1/tools/blame": {
+      "post": {
+        "description": "For each line of a file at a ref, the commit that last changed it, with that commit's author, committer and subject. At most the server's bound per call (500 lines by default): pass start_line and end_line for a window. The file must be readable with read_file (binary and other path-only files are refused the same way). Merges have no diff of their own.\nExample:\n{\"repo\": \"host/acme/api\", \"path\": \"src/config.go\", \"start_line\": 1, \"end_line\": 80}",
+        "operationId": "blame",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "end_line": {
+                    "description": "last line, inclusive (default: as many lines from start_line as the server's per-call bound allows, 500 by default)",
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "on_incomplete": {
+                    "description": "error: never a partial answer: an incomplete error naming skipped[] whenever anything was not searched or read, except the caller's own k or per_repo_limit and a page cut that returns a cursor, next_after or next_offset to continue; disclose: the partial answer with complete:false; absent: the server's default (disclose unless configured)",
+                    "enum": [
+                      "disclose",
+                      "error"
+                    ],
+                    "type": "string"
+                  },
+                  "path": {
+                    "description": "the file's path",
+                    "type": "string"
+                  },
+                  "ref": {
+                    "description": "a ref of repo (a name, as list_refs gives it), or a full commit id reachable from one of its visible refs; default: its default branch",
+                    "type": "string"
+                  },
+                  "repo": {
+                    "description": "repo id",
+                    "type": "string"
+                  },
+                  "response_format": {
+                    "default": "concise",
+                    "description": "text rendering: concise lines, or the full JSON",
+                    "enum": [
+                      "concise",
+                      "detailed"
+                    ],
+                    "type": "string"
+                  },
+                  "snapshot": {
+                    "description": "snapshot token from an earlier response (pins the index state)",
+                    "type": "string"
+                  },
+                  "start_line": {
+                    "description": "first line, 1-based (default 1)",
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "repo",
+                  "path"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "description": "The tool's arguments, a JSON object (an empty body is {}).",
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolAnswer"
+                }
+              }
+            },
+            "description": "The tool's answer: the same structured envelope MCP returns as structuredContent."
+          },
+          "400": {
+            "$ref": "#/components/responses/ToolError400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "404": {
+            "$ref": "#/components/responses/ToolError404"
+          },
+          "409": {
+            "$ref": "#/components/responses/ToolError409"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/ToolError422"
+          },
+          "429": {
+            "$ref": "#/components/responses/ToolError429"
+          },
+          "499": {
+            "$ref": "#/components/responses/ToolError499"
+          },
+          "500": {
+            "$ref": "#/components/responses/ToolError500"
+          },
+          "501": {
+            "$ref": "#/components/responses/ToolError501"
+          },
+          "503": {
+            "$ref": "#/components/responses/ToolError503"
+          }
+        },
+        "summary": "Blame a file",
+        "tags": [
+          "tools"
+        ],
+        "x-lanternfish-conditional": "history: listed only when the server runs with history on (lanternfish-server serve --history; the daemon's [history] enabled), on the default arm"
+      }
+    },
+    "/v1/tools/compare_revisions": {
+      "post": {
+        "description": "Files changed from base to head in one repo (each a ref, or a full commit id reachable from a visible ref), in path order: status A/M/D/T, modes and blob ids, path-only files included. patch:true adds a unified diff per text file (at most 400 lines; binary, large and other path-only files get patch null with a reason). Default k 200 rows per page; when results.cursor is present, pass it as cursor for the next page.\nExamples:\n{\"repo\": \"host/acme/api\", \"base\": \"v1.2\", \"head\": \"main\"}\n{\"repo\": \"host/acme/api\", \"base\": \"<40 or 64 hex>\", \"head\": \"main\", \"path_glob\": \"src/**/*.go\", \"patch\": true}",
+        "operationId": "compare_revisions",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "base": {
+                    "description": "ref or full commit id",
+                    "type": "string"
+                  },
+                  "cursor": {
+                    "description": "results.cursor of the previous page (implies its snapshot)",
+                    "type": "string"
+                  },
+                  "head": {
+                    "description": "ref or full commit id",
+                    "type": "string"
+                  },
+                  "k": {
+                    "default": 200,
+                    "description": "rows per page",
+                    "maximum": 10000,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "on_incomplete": {
+                    "description": "error: never a partial answer: an incomplete error naming skipped[] whenever anything was not searched or read, except the caller's own k or per_repo_limit and a page cut that returns a cursor, next_after or next_offset to continue; disclose: the partial answer with complete:false; absent: the server's default (disclose unless configured)",
+                    "enum": [
+                      "disclose",
+                      "error"
+                    ],
+                    "type": "string"
+                  },
+                  "patch": {
+                    "default": false,
+                    "description": "add a unified diff (3 context lines) per text file",
+                    "type": "boolean"
+                  },
+                  "path_glob": {
+                    "description": "only paths matching this glob",
+                    "type": "string"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "response_format": {
+                    "default": "concise",
+                    "description": "text rendering: concise repo@ref:path:line lines, or the full JSON",
+                    "enum": [
+                      "concise",
+                      "detailed"
+                    ],
+                    "type": "string"
+                  },
+                  "snapshot": {
+                    "description": "snapshot token from an earlier response (pins the index state)",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "repo",
+                  "base",
+                  "head"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "description": "The tool's arguments, a JSON object (an empty body is {}).",
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolAnswer"
+                }
+              }
+            },
+            "description": "The tool's answer: the same structured envelope MCP returns as structuredContent."
+          },
+          "400": {
+            "$ref": "#/components/responses/ToolError400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "404": {
+            "$ref": "#/components/responses/ToolError404"
+          },
+          "409": {
+            "$ref": "#/components/responses/ToolError409"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/ToolError422"
+          },
+          "429": {
+            "$ref": "#/components/responses/ToolError429"
+          },
+          "499": {
+            "$ref": "#/components/responses/ToolError499"
+          },
+          "500": {
+            "$ref": "#/components/responses/ToolError500"
+          },
+          "501": {
+            "$ref": "#/components/responses/ToolError501"
+          },
+          "503": {
+            "$ref": "#/components/responses/ToolError503"
+          }
+        },
+        "summary": "Compare revisions",
+        "tags": [
+          "tools"
+        ]
+      }
+    },
+    "/v1/tools/explain_query": {
+      "post": {
+        "description": "Explain how a search_code call would run: effective regex, gram plan, scope over visible refs, class, budgets and candidate files (post-ACL). Takes search_code's arguments.\nExample: {\"query\": \"foo.*bar\", \"regex\": true}",
+        "operationId": "explain_query",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "after": {
+                    "description": "Inclusive lower limit on the committer date in ISO 8601 format.",
+                    "type": "string"
+                  },
+                  "author": {
+                    "description": "Regular expression over the displayed author identity.",
+                    "type": "string"
+                  },
+                  "before": {
+                    "description": "Inclusive upper limit on the committer date in ISO 8601 format.",
+                    "type": "string"
+                  },
+                  "case_sensitive": {
+                    "type": "boolean"
+                  },
+                  "history": {
+                    "description": "Search commit metadata in history order. Diff search requires history content search.",
+                    "enum": [
+                      "commits",
+                      "diffs"
+                    ],
+                    "type": "string"
+                  },
+                  "k": {
+                    "default": 50,
+                    "description": "files to return, first k in the requested order; null = exhaustive (batch)",
+                    "maximum": 10000,
+                    "minimum": 1,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "lines_per_file": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "message": {
+                    "description": "Regular expression over the commit message. Requires history content search.",
+                    "type": "string"
+                  },
+                  "mode": {
+                    "default": "matches",
+                    "enum": [
+                      "matches",
+                      "files",
+                      "repo_counts"
+                    ],
+                    "type": "string"
+                  },
+                  "on_incomplete": {
+                    "description": "error: never a partial answer: an incomplete error naming skipped[] whenever anything was not searched or read, except the caller's own k or per_repo_limit and a page cut that returns a cursor, next_after or next_offset to continue; disclose: the partial answer with complete:false; absent: the server's default (disclose unless configured)",
+                    "enum": [
+                      "disclose",
+                      "error"
+                    ],
+                    "type": "string"
+                  },
+                  "order": {
+                    "description": "canonical: (repo, ref, path) byte order; rank: best matches first (every match is scored, so a broad search can stop at the budget); absent: the server's default, canonical unless configured; not for repo_counts",
+                    "enum": [
+                      "canonical",
+                      "rank"
+                    ],
+                    "type": "string"
+                  },
+                  "per_repo_limit": {
+                    "description": "at most this many files per repo (all its refs together), first in the requested order; matches and files modes; repos with more are listed in skipped[] as repo_cap",
+                    "maximum": 10000,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "query": {
+                    "description": "a literal (default), a regex with regex:true, or a query string with syntax:\"zoekt\"",
+                    "type": "string"
+                  },
+                  "refs": {
+                    "description": "refs per repo: exact (\"main\", \"heads/x\", \"refs/tags/v1\", \"HEAD\") or globs (\"refs/heads/*\", \"!refs/tags/*-rc*\"); default: each repo's default branch; with syntax:\"zoekt\" a rev: term in the query gives this list instead (not both)",
+                    "items": {
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "regex": {
+                    "type": "boolean"
+                  },
+                  "response_format": {
+                    "default": "concise",
+                    "description": "text rendering: concise repo@ref:path:line lines, or the full JSON",
+                    "enum": [
+                      "concise",
+                      "detailed"
+                    ],
+                    "type": "string"
+                  },
+                  "scope": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "path": {
+                        "description": "path glob: * within a segment, ** any depth, ?, [..], {a,b}",
+                        "type": "string"
+                      },
+                      "repos": {
+                        "description": "repo ids, e.g. host/owner/name",
+                        "items": {
+                          "type": "string"
+                        },
+                        "minItems": 1,
+                        "type": "array"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "snapshot": {
+                    "description": "snapshot token from an earlier response (pins the index state)",
+                    "type": "string"
+                  },
+                  "syntax": {
+                    "default": "pattern",
+                    "enum": [
+                      "pattern",
+                      "zoekt"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "query"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "description": "The tool's arguments, a JSON object (an empty body is {}).",
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolAnswer"
+                }
+              }
+            },
+            "description": "The tool's answer: the same structured envelope MCP returns as structuredContent."
+          },
+          "400": {
+            "$ref": "#/components/responses/ToolError400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "404": {
+            "$ref": "#/components/responses/ToolError404"
+          },
+          "409": {
+            "$ref": "#/components/responses/ToolError409"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/ToolError422"
+          },
+          "429": {
+            "$ref": "#/components/responses/ToolError429"
+          },
+          "499": {
+            "$ref": "#/components/responses/ToolError499"
+          },
+          "500": {
+            "$ref": "#/components/responses/ToolError500"
+          },
+          "501": {
+            "$ref": "#/components/responses/ToolError501"
+          },
+          "503": {
+            "$ref": "#/components/responses/ToolError503"
+          }
+        },
+        "summary": "Explain query",
+        "tags": [
+          "tools"
+        ],
+        "x-lanternfish-conditional-arguments": {
+          "after": "history: listed only when the server runs with history on (lanternfish-server serve --history; the daemon's [history] enabled), on the default arm",
+          "author": "history: listed only when the server runs with history on (lanternfish-server serve --history; the daemon's [history] enabled), on the default arm",
+          "before": "history: listed only when the server runs with history on (lanternfish-server serve --history; the daemon's [history] enabled), on the default arm",
+          "history": "history: listed only when the server runs with history on (lanternfish-server serve --history; the daemon's [history] enabled), on the default arm",
+          "message": "history: listed only when the server runs with history on (lanternfish-server serve --history; the daemon's [history] enabled), on the default arm",
+          "order": "rank: order \"rank\" is refused by a server with ranked order off (lanternfish-server serve --rank-enabled false; the daemon's [serve.rank] enabled = false); the argument is listed either way"
+        }
+      }
+    },
+    "/v1/tools/file_history": {
+      "post": {
+        "description": "The commits on a ref's history that changed a path (a file, or anything under a directory), newest first by committer time: id, author, committer and subject. Merges have no diff and are not listed. Renames are not followed: the commit that renamed a file is in the history of both paths. results.cursor continues.\nExample:\n{\"repo\": \"host/acme/api\", \"path\": \"src/config.go\"}",
+        "operationId": "file_history",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "cursor": {
+                    "description": "results.cursor of the previous page, with the same arguments (implies its snapshot)",
+                    "type": "string"
+                  },
+                  "k": {
+                    "default": 50,
+                    "description": "commits per page",
+                    "maximum": 200,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "on_incomplete": {
+                    "description": "error: never a partial answer: an incomplete error naming skipped[] whenever anything was not searched or read, except the caller's own k or per_repo_limit and a page cut that returns a cursor, next_after or next_offset to continue; disclose: the partial answer with complete:false; absent: the server's default (disclose unless configured)",
+                    "enum": [
+                      "disclose",
+                      "error"
+                    ],
+                    "type": "string"
+                  },
+                  "path": {
+                    "description": "a file or directory path",
+                    "type": "string"
+                  },
+                  "ref": {
+                    "description": "a ref of repo (a name, as list_refs gives it), or a full commit id reachable from one of its visible refs; default: its default branch",
+                    "type": "string"
+                  },
+                  "repo": {
+                    "description": "repo id",
+                    "type": "string"
+                  },
+                  "response_format": {
+                    "default": "concise",
+                    "description": "text rendering: concise lines, or the full JSON",
+                    "enum": [
+                      "concise",
+                      "detailed"
+                    ],
+                    "type": "string"
+                  },
+                  "snapshot": {
+                    "description": "snapshot token from an earlier response (pins the index state)",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "repo",
+                  "path"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "description": "The tool's arguments, a JSON object (an empty body is {}).",
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolAnswer"
+                }
+              }
+            },
+            "description": "The tool's answer: the same structured envelope MCP returns as structuredContent."
+          },
+          "400": {
+            "$ref": "#/components/responses/ToolError400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "404": {
+            "$ref": "#/components/responses/ToolError404"
+          },
+          "409": {
+            "$ref": "#/components/responses/ToolError409"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/ToolError422"
+          },
+          "429": {
+            "$ref": "#/components/responses/ToolError429"
+          },
+          "499": {
+            "$ref": "#/components/responses/ToolError499"
+          },
+          "500": {
+            "$ref": "#/components/responses/ToolError500"
+          },
+          "501": {
+            "$ref": "#/components/responses/ToolError501"
+          },
+          "503": {
+            "$ref": "#/components/responses/ToolError503"
+          }
+        },
+        "summary": "File history",
+        "tags": [
+          "tools"
+        ],
+        "x-lanternfish-conditional": "history: listed only when the server runs with history on (lanternfish-server serve --history; the daemon's [history] enabled), on the default arm"
+      }
+    },
+    "/v1/tools/glob": {
+      "post": {
+        "description": "Find file paths matching a glob over visible refs, including files content search skips (binary, too large, symlinks); each has searchable and reason. Default k 100.\nExamples:\n{\"pattern\": \"**/*.proto\"}\n{\"pattern\": \"src/**/test_*.py\", \"scope\": {\"repos\": [\"host/acme/api\"]}, \"refs\": [\"refs/heads/*\"]}",
+        "operationId": "glob",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "k": {
+                    "default": 100,
+                    "maximum": 10000,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "on_incomplete": {
+                    "description": "error: never a partial answer: an incomplete error naming skipped[] whenever anything was not searched or read, except the caller's own k or per_repo_limit and a page cut that returns a cursor, next_after or next_offset to continue; disclose: the partial answer with complete:false; absent: the server's default (disclose unless configured)",
+                    "enum": [
+                      "disclose",
+                      "error"
+                    ],
+                    "type": "string"
+                  },
+                  "pattern": {
+                    "type": "string"
+                  },
+                  "refs": {
+                    "description": "refs per repo: exact (\"main\", \"heads/x\", \"refs/tags/v1\", \"HEAD\") or globs (\"refs/heads/*\", \"!refs/tags/*-rc*\"); default: each repo's default branch",
+                    "items": {
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "response_format": {
+                    "default": "concise",
+                    "description": "text rendering: concise repo@ref:path:line lines, or the full JSON",
+                    "enum": [
+                      "concise",
+                      "detailed"
+                    ],
+                    "type": "string"
+                  },
+                  "scope": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "repos": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "minItems": 1,
+                        "type": "array"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "snapshot": {
+                    "description": "snapshot token from an earlier response (pins the index state)",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "pattern"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "description": "The tool's arguments, a JSON object (an empty body is {}).",
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolAnswer"
+                }
+              }
+            },
+            "description": "The tool's answer: the same structured envelope MCP returns as structuredContent."
+          },
+          "400": {
+            "$ref": "#/components/responses/ToolError400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "404": {
+            "$ref": "#/components/responses/ToolError404"
+          },
+          "409": {
+            "$ref": "#/components/responses/ToolError409"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/ToolError422"
+          },
+          "429": {
+            "$ref": "#/components/responses/ToolError429"
+          },
+          "499": {
+            "$ref": "#/components/responses/ToolError499"
+          },
+          "500": {
+            "$ref": "#/components/responses/ToolError500"
+          },
+          "501": {
+            "$ref": "#/components/responses/ToolError501"
+          },
+          "503": {
+            "$ref": "#/components/responses/ToolError503"
+          }
+        },
+        "summary": "Find paths",
+        "tags": [
+          "tools"
+        ]
+      }
+    },
+    "/v1/tools/lf_nav_definitions": {
+      "post": {
+        "description": "Where a symbol is defined: definitions first, then unparsed, code, string and comment rows. Every word-bounded occurrence of symbol in visible content, each with a tier (syntactic: parsed with tree-sitter; search: lexical only) and a role (definition, code, comment, string, or unparsed with a reason). No occurrence is ever dropped for lack of a parse; roles filters explicitly and counts cover every row. col_start/col_end are byte offsets in the line.\nExamples:\n{\"symbol\": \"parseConfig\"}\n{\"symbol\": \"Handler\", \"repo\": \"host/acme/api\", \"ref\": \"v1.2\"}\n{\"symbol\": \"Widget\", \"scope\": \"scope\", \"path\": \"**/*.go\", \"roles\": [\"definition\"]}",
+        "operationId": "lf_nav_definitions",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "cursor": {
+                    "description": "results.cursor of the previous page, with the same arguments (implies its snapshot; limit may change)",
+                    "type": "string"
+                  },
+                  "limit": {
+                    "default": 50,
+                    "description": "rows returned",
+                    "maximum": 200,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "on_incomplete": {
+                    "description": "error: never a partial answer: an incomplete error naming skipped[] whenever anything was not searched or read, except the caller's own k or per_repo_limit and a page cut that returns a cursor, next_after or next_offset to continue; disclose: the partial answer with complete:false; absent: the server's default (disclose unless configured)",
+                    "enum": [
+                      "disclose",
+                      "error"
+                    ],
+                    "type": "string"
+                  },
+                  "path": {
+                    "description": "path glob: * within a segment, ** any depth, ?, [..], {a,b}",
+                    "type": "string"
+                  },
+                  "ref": {
+                    "description": "a ref of repo (scope repo only); default: its default branch",
+                    "type": "string"
+                  },
+                  "refs": {
+                    "description": "scope scope: refs per repo, as search_code; default each repo's default branch",
+                    "items": {
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "repo": {
+                    "description": "repo id; scope repo (the default when given), deps_of_repo or dependents",
+                    "type": "string"
+                  },
+                  "repos": {
+                    "description": "scope scope: repo ids; default every visible repo",
+                    "items": {
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "response_format": {
+                    "default": "concise",
+                    "description": "text rendering: concise repo@ref:path:line:col lines, or the full JSON",
+                    "enum": [
+                      "concise",
+                      "detailed"
+                    ],
+                    "type": "string"
+                  },
+                  "roles": {
+                    "description": "keep only these roles; counts still cover every row",
+                    "items": {
+                      "enum": [
+                        "definition",
+                        "code",
+                        "comment",
+                        "string",
+                        "unparsed"
+                      ],
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "scope": {
+                    "description": "repo: repo at ref; scope: repos/refs/path as search_code (default without repo); deps_of_repo / dependents: repo and the repos it depends on / that depend on it, at default branches (needs a dependency graph)",
+                    "enum": [
+                      "repo",
+                      "deps_of_repo",
+                      "dependents",
+                      "scope"
+                    ],
+                    "type": "string"
+                  },
+                  "snapshot": {
+                    "description": "snapshot token from an earlier response (pins the index state)",
+                    "type": "string"
+                  },
+                  "symbol": {
+                    "description": "one identifier, matched exactly (case-sensitive, word-bounded)",
+                    "maxLength": 128,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "symbol"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "description": "The tool's arguments, a JSON object (an empty body is {}).",
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolAnswer"
+                }
+              }
+            },
+            "description": "The tool's answer: the same structured envelope MCP returns as structuredContent."
+          },
+          "400": {
+            "$ref": "#/components/responses/ToolError400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "404": {
+            "$ref": "#/components/responses/ToolError404"
+          },
+          "409": {
+            "$ref": "#/components/responses/ToolError409"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/ToolError422"
+          },
+          "429": {
+            "$ref": "#/components/responses/ToolError429"
+          },
+          "499": {
+            "$ref": "#/components/responses/ToolError499"
+          },
+          "500": {
+            "$ref": "#/components/responses/ToolError500"
+          },
+          "501": {
+            "$ref": "#/components/responses/ToolError501"
+          },
+          "503": {
+            "$ref": "#/components/responses/ToolError503"
+          }
+        },
+        "summary": "Find definitions",
+        "tags": [
+          "tools"
+        ],
+        "x-lanternfish-conditional": "navigation: listed only when the server runs with navigation on (lanternfish-server serve --nav; the daemon's [index.nav] enabled)"
+      }
+    },
+    "/v1/tools/lf_nav_outline": {
+      "post": {
+        "description": "The syntactic definitions of one file (parsed with tree-sitter: Rust, Go, Java, JavaScript, TypeScript, Python, C, C++), in line order: name, kind, line and byte columns. status says why there is none (not_indexed, unsupported_language, nav_unavailable, or a parse failure); definitions inside parse-error regions are counted in in_error_regions, not listed. By name, not type-checked. At most 500 per page; results.cursor continues.\nExamples:\n{\"repo\": \"host/acme/api\", \"path\": \"src/config.go\"}\n{\"repo\": \"host/acme/api\", \"ref\": \"v1.2\", \"path\": \"lib/parse.rs\"}",
+        "operationId": "lf_nav_outline",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "cursor": {
+                    "description": "results.cursor of the previous page, with the same repo, ref and path (implies its snapshot)",
+                    "type": "string"
+                  },
+                  "on_incomplete": {
+                    "description": "error: never a partial answer: an incomplete error naming skipped[] whenever anything was not searched or read, except the caller's own k or per_repo_limit and a page cut that returns a cursor, next_after or next_offset to continue; disclose: the partial answer with complete:false; absent: the server's default (disclose unless configured)",
+                    "enum": [
+                      "disclose",
+                      "error"
+                    ],
+                    "type": "string"
+                  },
+                  "path": {
+                    "description": "the file's path",
+                    "type": "string"
+                  },
+                  "ref": {
+                    "description": "a ref of repo; default: its default branch",
+                    "type": "string"
+                  },
+                  "repo": {
+                    "description": "repo id",
+                    "type": "string"
+                  },
+                  "response_format": {
+                    "default": "concise",
+                    "description": "text rendering: concise line:col kind name lines, or the full JSON",
+                    "enum": [
+                      "concise",
+                      "detailed"
+                    ],
+                    "type": "string"
+                  },
+                  "snapshot": {
+                    "description": "snapshot token from an earlier response (pins the index state)",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "repo",
+                  "path"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "description": "The tool's arguments, a JSON object (an empty body is {}).",
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolAnswer"
+                }
+              }
+            },
+            "description": "The tool's answer: the same structured envelope MCP returns as structuredContent."
+          },
+          "400": {
+            "$ref": "#/components/responses/ToolError400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "404": {
+            "$ref": "#/components/responses/ToolError404"
+          },
+          "409": {
+            "$ref": "#/components/responses/ToolError409"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/ToolError422"
+          },
+          "429": {
+            "$ref": "#/components/responses/ToolError429"
+          },
+          "499": {
+            "$ref": "#/components/responses/ToolError499"
+          },
+          "500": {
+            "$ref": "#/components/responses/ToolError500"
+          },
+          "501": {
+            "$ref": "#/components/responses/ToolError501"
+          },
+          "503": {
+            "$ref": "#/components/responses/ToolError503"
+          }
+        },
+        "summary": "Outline a file",
+        "tags": [
+          "tools"
+        ],
+        "x-lanternfish-conditional": "navigation: listed only when the server runs with navigation on (lanternfish-server serve --nav; the daemon's [index.nav] enabled)"
+      }
+    },
+    "/v1/tools/lf_nav_references": {
+      "post": {
+        "description": "Where a symbol is used: code rows first, then unparsed, string, comment and definition rows. Every word-bounded occurrence of symbol in visible content, each with a tier (syntactic: parsed with tree-sitter; search: lexical only) and a role (definition, code, comment, string, or unparsed with a reason). No occurrence is ever dropped for lack of a parse; roles filters explicitly and counts cover every row. col_start/col_end are byte offsets in the line.\nExamples:\n{\"symbol\": \"parseConfig\"}\n{\"symbol\": \"Widget\", \"repo\": \"host/acme/lib\", \"scope\": \"dependents\"}",
+        "operationId": "lf_nav_references",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "cursor": {
+                    "description": "results.cursor of the previous page, with the same arguments (implies its snapshot; limit may change)",
+                    "type": "string"
+                  },
+                  "limit": {
+                    "default": 50,
+                    "description": "rows returned",
+                    "maximum": 200,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "on_incomplete": {
+                    "description": "error: never a partial answer: an incomplete error naming skipped[] whenever anything was not searched or read, except the caller's own k or per_repo_limit and a page cut that returns a cursor, next_after or next_offset to continue; disclose: the partial answer with complete:false; absent: the server's default (disclose unless configured)",
+                    "enum": [
+                      "disclose",
+                      "error"
+                    ],
+                    "type": "string"
+                  },
+                  "path": {
+                    "description": "path glob: * within a segment, ** any depth, ?, [..], {a,b}",
+                    "type": "string"
+                  },
+                  "ref": {
+                    "description": "a ref of repo (scope repo only); default: its default branch",
+                    "type": "string"
+                  },
+                  "refs": {
+                    "description": "scope scope: refs per repo, as search_code; default each repo's default branch",
+                    "items": {
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "repo": {
+                    "description": "repo id; scope repo (the default when given), deps_of_repo or dependents",
+                    "type": "string"
+                  },
+                  "repos": {
+                    "description": "scope scope: repo ids; default every visible repo",
+                    "items": {
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "response_format": {
+                    "default": "concise",
+                    "description": "text rendering: concise repo@ref:path:line:col lines, or the full JSON",
+                    "enum": [
+                      "concise",
+                      "detailed"
+                    ],
+                    "type": "string"
+                  },
+                  "roles": {
+                    "description": "keep only these roles; counts still cover every row",
+                    "items": {
+                      "enum": [
+                        "definition",
+                        "code",
+                        "comment",
+                        "string",
+                        "unparsed"
+                      ],
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "scope": {
+                    "description": "repo: repo at ref; scope: repos/refs/path as search_code (default without repo); deps_of_repo / dependents: repo and the repos it depends on / that depend on it, at default branches (needs a dependency graph)",
+                    "enum": [
+                      "repo",
+                      "deps_of_repo",
+                      "dependents",
+                      "scope"
+                    ],
+                    "type": "string"
+                  },
+                  "snapshot": {
+                    "description": "snapshot token from an earlier response (pins the index state)",
+                    "type": "string"
+                  },
+                  "symbol": {
+                    "description": "one identifier, matched exactly (case-sensitive, word-bounded)",
+                    "maxLength": 128,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "symbol"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "description": "The tool's arguments, a JSON object (an empty body is {}).",
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolAnswer"
+                }
+              }
+            },
+            "description": "The tool's answer: the same structured envelope MCP returns as structuredContent."
+          },
+          "400": {
+            "$ref": "#/components/responses/ToolError400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "404": {
+            "$ref": "#/components/responses/ToolError404"
+          },
+          "409": {
+            "$ref": "#/components/responses/ToolError409"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/ToolError422"
+          },
+          "429": {
+            "$ref": "#/components/responses/ToolError429"
+          },
+          "499": {
+            "$ref": "#/components/responses/ToolError499"
+          },
+          "500": {
+            "$ref": "#/components/responses/ToolError500"
+          },
+          "501": {
+            "$ref": "#/components/responses/ToolError501"
+          },
+          "503": {
+            "$ref": "#/components/responses/ToolError503"
+          }
+        },
+        "summary": "Find references",
+        "tags": [
+          "tools"
+        ],
+        "x-lanternfish-conditional": "navigation: listed only when the server runs with navigation on (lanternfish-server serve --nav; the daemon's [index.nav] enabled)"
+      }
+    },
+    "/v1/tools/line_history": {
+      "post": {
+        "description": "The commits that changed a range of lines of a file at a ref, newest first, each with the line ranges it changed before and after (no patch text; compare_revisions shows a diff). Renames are not followed. Merges have no diff: a merge that changed the lines is listed with ranges null and reason \"merge\". results.cursor continues.\nExample:\n{\"repo\": \"host/acme/api\", \"path\": \"src/config.go\", \"start_line\": 10, \"end_line\": 20}",
+        "operationId": "line_history",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "cursor": {
+                    "description": "results.cursor of the previous page, with the same arguments (implies its snapshot)",
+                    "type": "string"
+                  },
+                  "end_line": {
+                    "description": "last line of the range, inclusive",
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "k": {
+                    "default": 50,
+                    "description": "commits per page",
+                    "maximum": 200,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "on_incomplete": {
+                    "description": "error: never a partial answer: an incomplete error naming skipped[] whenever anything was not searched or read, except the caller's own k or per_repo_limit and a page cut that returns a cursor, next_after or next_offset to continue; disclose: the partial answer with complete:false; absent: the server's default (disclose unless configured)",
+                    "enum": [
+                      "disclose",
+                      "error"
+                    ],
+                    "type": "string"
+                  },
+                  "path": {
+                    "description": "the file's path",
+                    "type": "string"
+                  },
+                  "ref": {
+                    "description": "a ref of repo (a name, as list_refs gives it), or a full commit id reachable from one of its visible refs; default: its default branch",
+                    "type": "string"
+                  },
+                  "repo": {
+                    "description": "repo id",
+                    "type": "string"
+                  },
+                  "response_format": {
+                    "default": "concise",
+                    "description": "text rendering: concise lines, or the full JSON",
+                    "enum": [
+                      "concise",
+                      "detailed"
+                    ],
+                    "type": "string"
+                  },
+                  "snapshot": {
+                    "description": "snapshot token from an earlier response (pins the index state)",
+                    "type": "string"
+                  },
+                  "start_line": {
+                    "description": "first line of the range, 1-based",
+                    "minimum": 1,
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "repo",
+                  "path",
+                  "start_line",
+                  "end_line"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "description": "The tool's arguments, a JSON object (an empty body is {}).",
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolAnswer"
+                }
+              }
+            },
+            "description": "The tool's answer: the same structured envelope MCP returns as structuredContent."
+          },
+          "400": {
+            "$ref": "#/components/responses/ToolError400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "404": {
+            "$ref": "#/components/responses/ToolError404"
+          },
+          "409": {
+            "$ref": "#/components/responses/ToolError409"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/ToolError422"
+          },
+          "429": {
+            "$ref": "#/components/responses/ToolError429"
+          },
+          "499": {
+            "$ref": "#/components/responses/ToolError499"
+          },
+          "500": {
+            "$ref": "#/components/responses/ToolError500"
+          },
+          "501": {
+            "$ref": "#/components/responses/ToolError501"
+          },
+          "503": {
+            "$ref": "#/components/responses/ToolError503"
+          }
+        },
+        "summary": "Line history",
+        "tags": [
+          "tools"
+        ],
+        "x-lanternfish-conditional": "history: listed only when the server runs with history on (lanternfish-server serve --history; the daemon's [history] enabled), on the default arm"
+      }
+    },
+    "/v1/tools/list_commits": {
+      "post": {
+        "description": "The commits on a ref's history, newest first by committer time, merges included: id, parents, author, committer and subject. Filter by author (a regex), before and after (ISO dates, on the committer date) and path. A merge has no diff, so it never matches path. results.cursor continues.\nExample:\n{\"repo\": \"host/acme/api\", \"author\": \"alice\", \"after\": \"2024-01-01\"}",
+        "operationId": "list_commits",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "after": {
+                    "description": "committer date at or after this ISO 8601 date, as before",
+                    "type": "string"
+                  },
+                  "author": {
+                    "description": "regular expression over the author's \"name <email>\" (the name alone when this server does not show emails), case-insensitive",
+                    "type": "string"
+                  },
+                  "before": {
+                    "description": "committer date at or before this ISO 8601 date (YYYY-MM-DD is midnight UTC; or YYYY-MM-DDTHH:MM:SS with Z or an offset); relative dates are refused",
+                    "type": "string"
+                  },
+                  "cursor": {
+                    "description": "results.cursor of the previous page, with the same arguments (implies its snapshot)",
+                    "type": "string"
+                  },
+                  "k": {
+                    "default": 50,
+                    "description": "commits per page",
+                    "maximum": 200,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "on_incomplete": {
+                    "description": "error: never a partial answer: an incomplete error naming skipped[] whenever anything was not searched or read, except the caller's own k or per_repo_limit and a page cut that returns a cursor, next_after or next_offset to continue; disclose: the partial answer with complete:false; absent: the server's default (disclose unless configured)",
+                    "enum": [
+                      "disclose",
+                      "error"
+                    ],
+                    "type": "string"
+                  },
+                  "path": {
+                    "description": "only the commits that changed this path (a file, or anything under a directory); merges have no diff and never match",
+                    "type": "string"
+                  },
+                  "ref": {
+                    "description": "a ref of repo (a name, as list_refs gives it), or a full commit id reachable from one of its visible refs; default: its default branch",
+                    "type": "string"
+                  },
+                  "repo": {
+                    "description": "repo id",
+                    "type": "string"
+                  },
+                  "response_format": {
+                    "default": "concise",
+                    "description": "text rendering: concise lines, or the full JSON",
+                    "enum": [
+                      "concise",
+                      "detailed"
+                    ],
+                    "type": "string"
+                  },
+                  "snapshot": {
+                    "description": "snapshot token from an earlier response (pins the index state)",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "repo"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "description": "The tool's arguments, a JSON object (an empty body is {}).",
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolAnswer"
+                }
+              }
+            },
+            "description": "The tool's answer: the same structured envelope MCP returns as structuredContent."
+          },
+          "400": {
+            "$ref": "#/components/responses/ToolError400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "404": {
+            "$ref": "#/components/responses/ToolError404"
+          },
+          "409": {
+            "$ref": "#/components/responses/ToolError409"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/ToolError422"
+          },
+          "429": {
+            "$ref": "#/components/responses/ToolError429"
+          },
+          "499": {
+            "$ref": "#/components/responses/ToolError499"
+          },
+          "500": {
+            "$ref": "#/components/responses/ToolError500"
+          },
+          "501": {
+            "$ref": "#/components/responses/ToolError501"
+          },
+          "503": {
+            "$ref": "#/components/responses/ToolError503"
+          }
+        },
+        "summary": "List commits",
+        "tags": [
+          "tools"
+        ],
+        "x-lanternfish-conditional": "history: listed only when the server runs with history on (lanternfish-server serve --history; the daemon's [history] enabled), on the default arm"
+      }
+    },
+    "/v1/tools/list_refs": {
+      "post": {
+        "description": "List a repo's branches and tags with their pinned commits, optionally only those containing a commit (full hex).\nExamples:\n{\"repo\": \"host/acme/api\", \"kind\": \"tag\"}\n{\"repo\": \"host/acme/api\", \"contains_commit\": \"<40 or 64 hex>\"}",
+        "operationId": "list_refs",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "contains_commit": {
+                    "description": "full commit id",
+                    "type": "string"
+                  },
+                  "glob": {
+                    "description": "ref glob over full names, e.g. refs/heads/release/*",
+                    "type": "string"
+                  },
+                  "kind": {
+                    "enum": [
+                      "branch",
+                      "tag"
+                    ],
+                    "type": "string"
+                  },
+                  "on_incomplete": {
+                    "description": "error: never a partial answer: an incomplete error naming skipped[] whenever anything was not searched or read, except the caller's own k or per_repo_limit and a page cut that returns a cursor, next_after or next_offset to continue; disclose: the partial answer with complete:false; absent: the server's default (disclose unless configured)",
+                    "enum": [
+                      "disclose",
+                      "error"
+                    ],
+                    "type": "string"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "response_format": {
+                    "default": "concise",
+                    "description": "text rendering: concise repo@ref:path:line lines, or the full JSON",
+                    "enum": [
+                      "concise",
+                      "detailed"
+                    ],
+                    "type": "string"
+                  },
+                  "snapshot": {
+                    "description": "snapshot token from an earlier response (pins the index state)",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "repo"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "description": "The tool's arguments, a JSON object (an empty body is {}).",
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolAnswer"
+                }
+              }
+            },
+            "description": "The tool's answer: the same structured envelope MCP returns as structuredContent."
+          },
+          "400": {
+            "$ref": "#/components/responses/ToolError400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "404": {
+            "$ref": "#/components/responses/ToolError404"
+          },
+          "409": {
+            "$ref": "#/components/responses/ToolError409"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/ToolError422"
+          },
+          "429": {
+            "$ref": "#/components/responses/ToolError429"
+          },
+          "499": {
+            "$ref": "#/components/responses/ToolError499"
+          },
+          "500": {
+            "$ref": "#/components/responses/ToolError500"
+          },
+          "501": {
+            "$ref": "#/components/responses/ToolError501"
+          },
+          "503": {
+            "$ref": "#/components/responses/ToolError503"
+          }
+        },
+        "summary": "List refs",
+        "tags": [
+          "tools"
+        ]
+      }
+    },
+    "/v1/tools/list_repos": {
+      "post": {
+        "description": "List the repositories you can read, one row each, by id in byte order: host, default branch (when readable and indexed), state (indexed, no_visible_default, not_indexed, held, unavailable, empty) and the repository's skipped[] entries as notes. Filters apply before the page is cut: host (the id's first segment, exact), match (literal substring, ASCII case-insensitive; other bytes exact), prefix (literal, case-sensitive). Page with after = the previous next_after; limit 1..=500, default 100.\nExamples:\n{\"match\": \"api\"}\n{\"host\": \"github.com\", \"after\": \"github.com/acme/api\"}",
+        "operationId": "list_repos",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "after": {
+                    "description": "list ids after this one (byte order): the previous next_after",
+                    "type": "string"
+                  },
+                  "host": {
+                    "description": "the id's first segment, exactly",
+                    "type": "string"
+                  },
+                  "limit": {
+                    "default": 100,
+                    "maximum": 500,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "match": {
+                    "description": "literal substring of the id, ASCII case-insensitive",
+                    "type": "string"
+                  },
+                  "on_incomplete": {
+                    "description": "error: never a partial answer: an incomplete error naming skipped[] whenever anything was not searched or read, except the caller's own k or per_repo_limit and a page cut that returns a cursor, next_after or next_offset to continue; disclose: the partial answer with complete:false; absent: the server's default (disclose unless configured)",
+                    "enum": [
+                      "disclose",
+                      "error"
+                    ],
+                    "type": "string"
+                  },
+                  "prefix": {
+                    "description": "literal id prefix, case-sensitive",
+                    "type": "string"
+                  },
+                  "response_format": {
+                    "default": "concise",
+                    "description": "text rendering: concise repo@ref:path:line lines, or the full JSON",
+                    "enum": [
+                      "concise",
+                      "detailed"
+                    ],
+                    "type": "string"
+                  },
+                  "snapshot": {
+                    "description": "snapshot token from an earlier response (pins the index state)",
+                    "type": "string"
+                  }
+                },
+                "required": [],
+                "type": "object"
+              }
+            }
+          },
+          "description": "The tool's arguments, a JSON object (an empty body is {}).",
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolAnswer"
+                }
+              }
+            },
+            "description": "The tool's answer: the same structured envelope MCP returns as structuredContent."
+          },
+          "400": {
+            "$ref": "#/components/responses/ToolError400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "404": {
+            "$ref": "#/components/responses/ToolError404"
+          },
+          "409": {
+            "$ref": "#/components/responses/ToolError409"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/ToolError422"
+          },
+          "429": {
+            "$ref": "#/components/responses/ToolError429"
+          },
+          "499": {
+            "$ref": "#/components/responses/ToolError499"
+          },
+          "500": {
+            "$ref": "#/components/responses/ToolError500"
+          },
+          "501": {
+            "$ref": "#/components/responses/ToolError501"
+          },
+          "503": {
+            "$ref": "#/components/responses/ToolError503"
+          }
+        },
+        "summary": "List repositories",
+        "tags": [
+          "tools"
+        ]
+      }
+    },
+    "/v1/tools/list_tree": {
+      "post": {
+        "description": "List one directory of a repo at a ref (default: the default branch). depth 1..=3.\nExample: {\"repo\": \"host/acme/api\", \"path\": \"src\", \"depth\": 2}",
+        "operationId": "list_tree",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "cursor": {
+                    "description": "results.cursor of the previous page, with the same repo, ref, path and depth, for the next page (implies its snapshot)",
+                    "type": "string"
+                  },
+                  "depth": {
+                    "default": 1,
+                    "maximum": 3,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "on_incomplete": {
+                    "description": "error: never a partial answer: an incomplete error naming skipped[] whenever anything was not searched or read, except the caller's own k or per_repo_limit and a page cut that returns a cursor, next_after or next_offset to continue; disclose: the partial answer with complete:false; absent: the server's default (disclose unless configured)",
+                    "enum": [
+                      "disclose",
+                      "error"
+                    ],
+                    "type": "string"
+                  },
+                  "path": {
+                    "default": "",
+                    "description": "directory; \"\" is the root",
+                    "type": "string"
+                  },
+                  "ref": {
+                    "type": "string"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "response_format": {
+                    "default": "concise",
+                    "description": "text rendering: concise repo@ref:path:line lines, or the full JSON",
+                    "enum": [
+                      "concise",
+                      "detailed"
+                    ],
+                    "type": "string"
+                  },
+                  "snapshot": {
+                    "description": "snapshot token from an earlier response (pins the index state)",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "repo"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "description": "The tool's arguments, a JSON object (an empty body is {}).",
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolAnswer"
+                }
+              }
+            },
+            "description": "The tool's answer: the same structured envelope MCP returns as structuredContent."
+          },
+          "400": {
+            "$ref": "#/components/responses/ToolError400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "404": {
+            "$ref": "#/components/responses/ToolError404"
+          },
+          "409": {
+            "$ref": "#/components/responses/ToolError409"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/ToolError422"
+          },
+          "429": {
+            "$ref": "#/components/responses/ToolError429"
+          },
+          "499": {
+            "$ref": "#/components/responses/ToolError499"
+          },
+          "500": {
+            "$ref": "#/components/responses/ToolError500"
+          },
+          "501": {
+            "$ref": "#/components/responses/ToolError501"
+          },
+          "503": {
+            "$ref": "#/components/responses/ToolError503"
+          }
+        },
+        "summary": "List directory",
+        "tags": [
+          "tools"
+        ]
+      }
+    },
+    "/v1/tools/read_commit": {
+      "post": {
+        "description": "One commit: its author, committer and message, then the files it changed against its first parent, as compare_revisions lists them (a root commit against the empty tree; a merge against its first parent only, labelled diff_against \"first parent\"). patch: true adds a unified diff per text file (path-only files get patch null with a reason). results.cursor continues.\nExample:\n{\"repo\": \"host/acme/api\", \"commit\": \"<40 hex>\", \"patch\": true}",
+        "operationId": "read_commit",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "commit": {
+                    "description": "a full commit id reachable from one of the repo's visible refs",
+                    "type": "string"
+                  },
+                  "cursor": {
+                    "description": "results.cursor of the previous page, with the same arguments (implies its snapshot)",
+                    "type": "string"
+                  },
+                  "k": {
+                    "default": 200,
+                    "description": "changed paths per page",
+                    "maximum": 10000,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "on_incomplete": {
+                    "description": "error: never a partial answer: an incomplete error naming skipped[] whenever anything was not searched or read, except the caller's own k or per_repo_limit and a page cut that returns a cursor, next_after or next_offset to continue; disclose: the partial answer with complete:false; absent: the server's default (disclose unless configured)",
+                    "enum": [
+                      "disclose",
+                      "error"
+                    ],
+                    "type": "string"
+                  },
+                  "patch": {
+                    "default": false,
+                    "description": "add a unified diff per text file (path-only files get patch null with a reason)",
+                    "type": "boolean"
+                  },
+                  "repo": {
+                    "description": "repo id",
+                    "type": "string"
+                  },
+                  "response_format": {
+                    "default": "concise",
+                    "description": "text rendering: concise lines, or the full JSON",
+                    "enum": [
+                      "concise",
+                      "detailed"
+                    ],
+                    "type": "string"
+                  },
+                  "snapshot": {
+                    "description": "snapshot token from an earlier response (pins the index state)",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "repo",
+                  "commit"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "description": "The tool's arguments, a JSON object (an empty body is {}).",
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolAnswer"
+                }
+              }
+            },
+            "description": "The tool's answer: the same structured envelope MCP returns as structuredContent."
+          },
+          "400": {
+            "$ref": "#/components/responses/ToolError400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "404": {
+            "$ref": "#/components/responses/ToolError404"
+          },
+          "409": {
+            "$ref": "#/components/responses/ToolError409"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/ToolError422"
+          },
+          "429": {
+            "$ref": "#/components/responses/ToolError429"
+          },
+          "499": {
+            "$ref": "#/components/responses/ToolError499"
+          },
+          "500": {
+            "$ref": "#/components/responses/ToolError500"
+          },
+          "501": {
+            "$ref": "#/components/responses/ToolError501"
+          },
+          "503": {
+            "$ref": "#/components/responses/ToolError503"
+          }
+        },
+        "summary": "Read a commit",
+        "tags": [
+          "tools"
+        ],
+        "x-lanternfish-conditional": "history: listed only when the server runs with history on (lanternfish-server serve --history; the daemon's [history] enabled), on the default arm"
+      }
+    },
+    "/v1/tools/read_file": {
+      "post": {
+        "description": "Read a window of a file at a ref's pinned commit: at most 500 lines from offset (1-based); continue at next_offset.\nExample: {\"repo\": \"host/acme/api\", \"path\": \"src/main.go\", \"offset\": 120, \"limit\": 80}",
+        "operationId": "read_file",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "limit": {
+                    "default": 500,
+                    "maximum": 500,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "offset": {
+                    "default": 1,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "on_incomplete": {
+                    "description": "error: never a partial answer: an incomplete error naming skipped[] whenever anything was not searched or read, except the caller's own k or per_repo_limit and a page cut that returns a cursor, next_after or next_offset to continue; disclose: the partial answer with complete:false; absent: the server's default (disclose unless configured)",
+                    "enum": [
+                      "disclose",
+                      "error"
+                    ],
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  },
+                  "ref": {
+                    "type": "string"
+                  },
+                  "repo": {
+                    "type": "string"
+                  },
+                  "response_format": {
+                    "default": "concise",
+                    "description": "text rendering: concise repo@ref:path:line lines, or the full JSON",
+                    "enum": [
+                      "concise",
+                      "detailed"
+                    ],
+                    "type": "string"
+                  },
+                  "snapshot": {
+                    "description": "snapshot token from an earlier response (pins the index state)",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "repo",
+                  "path"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "description": "The tool's arguments, a JSON object (an empty body is {}).",
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolAnswer"
+                }
+              }
+            },
+            "description": "The tool's answer: the same structured envelope MCP returns as structuredContent."
+          },
+          "400": {
+            "$ref": "#/components/responses/ToolError400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "404": {
+            "$ref": "#/components/responses/ToolError404"
+          },
+          "409": {
+            "$ref": "#/components/responses/ToolError409"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/ToolError422"
+          },
+          "429": {
+            "$ref": "#/components/responses/ToolError429"
+          },
+          "499": {
+            "$ref": "#/components/responses/ToolError499"
+          },
+          "500": {
+            "$ref": "#/components/responses/ToolError500"
+          },
+          "501": {
+            "$ref": "#/components/responses/ToolError501"
+          },
+          "503": {
+            "$ref": "#/components/responses/ToolError503"
+          }
+        },
+        "summary": "Read file",
+        "tags": [
+          "tools"
+        ]
+      }
+    },
+    "/v1/tools/search_code": {
+      "post": {
+        "description": "Search file contents across repos and refs. Returns matching lines grouped by (repo, ref, path), first k files in the requested order (canonical unless order says otherwise), with complete, truncation_reason and skipped[].\nExamples:\n{\"query\": \"healthHandler\"}\n{\"query\": \"func \\\\w+Handler\", \"regex\": true, \"scope\": {\"path\": \"**/*.go\"}}\n{\"query\": \"case:yes (file:\\\\.go$ or file:\\\\.rs$) Handler -test\", \"syntax\": \"zoekt\"}\n{\"query\": \"TODO\", \"mode\": \"repo_counts\", \"refs\": [\"refs/heads/**\"]}",
+        "operationId": "search_code",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "after": {
+                    "description": "Inclusive lower limit on the committer date in ISO 8601 format.",
+                    "type": "string"
+                  },
+                  "author": {
+                    "description": "Regular expression over the displayed author identity.",
+                    "type": "string"
+                  },
+                  "before": {
+                    "description": "Inclusive upper limit on the committer date in ISO 8601 format.",
+                    "type": "string"
+                  },
+                  "case_sensitive": {
+                    "type": "boolean"
+                  },
+                  "context": {
+                    "default": 0,
+                    "description": "lines of context around each shown matching line (matches mode); cut before any match under the response size: rows from the one marked context_cut (response_size, unreadable or deadline) on have none",
+                    "maximum": 5,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "cursor": {
+                    "description": "cursor of the previous answer, with the same arguments, for the next page (implies its snapshot; k may change)",
+                    "type": "string"
+                  },
+                  "history": {
+                    "description": "Search commit metadata in history order. Diff search requires history content search.",
+                    "enum": [
+                      "commits",
+                      "diffs"
+                    ],
+                    "type": "string"
+                  },
+                  "k": {
+                    "default": 50,
+                    "description": "files to return, first k in the requested order; null = exhaustive (batch)",
+                    "maximum": 10000,
+                    "minimum": 1,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "lines_per_file": {
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "message": {
+                    "description": "Regular expression over the commit message. Requires history content search.",
+                    "type": "string"
+                  },
+                  "mode": {
+                    "default": "matches",
+                    "enum": [
+                      "matches",
+                      "files",
+                      "repo_counts"
+                    ],
+                    "type": "string"
+                  },
+                  "on_incomplete": {
+                    "description": "error: never a partial answer: an incomplete error naming skipped[] whenever anything was not searched or read, except the caller's own k or per_repo_limit and a page cut that returns a cursor, next_after or next_offset to continue; disclose: the partial answer with complete:false; absent: the server's default (disclose unless configured)",
+                    "enum": [
+                      "disclose",
+                      "error"
+                    ],
+                    "type": "string"
+                  },
+                  "order": {
+                    "description": "canonical: (repo, ref, path) byte order; rank: best matches first (every match is scored, so a broad search can stop at the budget); absent: the server's default, canonical unless configured; not for repo_counts",
+                    "enum": [
+                      "canonical",
+                      "rank"
+                    ],
+                    "type": "string"
+                  },
+                  "per_repo_limit": {
+                    "description": "at most this many files per repo (all its refs together), first in the requested order; matches and files modes; repos with more are listed in skipped[] as repo_cap",
+                    "maximum": 10000,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "query": {
+                    "description": "a literal (default), a regex with regex:true, or a query string with syntax:\"zoekt\"",
+                    "type": "string"
+                  },
+                  "refs": {
+                    "description": "refs per repo: exact (\"main\", \"heads/x\", \"refs/tags/v1\", \"HEAD\") or globs (\"refs/heads/*\", \"!refs/tags/*-rc*\"); default: each repo's default branch; with syntax:\"zoekt\" a rev: term in the query gives this list instead (not both)",
+                    "items": {
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "regex": {
+                    "type": "boolean"
+                  },
+                  "response_format": {
+                    "default": "concise",
+                    "description": "text rendering: concise repo@ref:path:line lines, or the full JSON",
+                    "enum": [
+                      "concise",
+                      "detailed"
+                    ],
+                    "type": "string"
+                  },
+                  "scope": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "path": {
+                        "description": "path glob: * within a segment, ** any depth, ?, [..], {a,b}",
+                        "type": "string"
+                      },
+                      "repos": {
+                        "description": "repo ids, e.g. host/owner/name",
+                        "items": {
+                          "type": "string"
+                        },
+                        "minItems": 1,
+                        "type": "array"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "snapshot": {
+                    "description": "snapshot token from an earlier response (pins the index state)",
+                    "type": "string"
+                  },
+                  "spans": {
+                    "default": false,
+                    "description": "matches mode: each row adds spans, per shown line the [start, end) byte offsets of the matches in its text",
+                    "type": "boolean"
+                  },
+                  "syntax": {
+                    "default": "pattern",
+                    "enum": [
+                      "pattern",
+                      "zoekt"
+                    ],
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "query"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "description": "The tool's arguments, a JSON object (an empty body is {}).",
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolAnswer"
+                }
+              }
+            },
+            "description": "The tool's answer: the same structured envelope MCP returns as structuredContent."
+          },
+          "400": {
+            "$ref": "#/components/responses/ToolError400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "404": {
+            "$ref": "#/components/responses/ToolError404"
+          },
+          "409": {
+            "$ref": "#/components/responses/ToolError409"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/ToolError422"
+          },
+          "429": {
+            "$ref": "#/components/responses/ToolError429"
+          },
+          "499": {
+            "$ref": "#/components/responses/ToolError499"
+          },
+          "500": {
+            "$ref": "#/components/responses/ToolError500"
+          },
+          "501": {
+            "$ref": "#/components/responses/ToolError501"
+          },
+          "503": {
+            "$ref": "#/components/responses/ToolError503"
+          }
+        },
+        "summary": "Search code",
+        "tags": [
+          "tools"
+        ],
+        "x-lanternfish-conditional-arguments": {
+          "after": "history: listed only when the server runs with history on (lanternfish-server serve --history; the daemon's [history] enabled), on the default arm",
+          "author": "history: listed only when the server runs with history on (lanternfish-server serve --history; the daemon's [history] enabled), on the default arm",
+          "before": "history: listed only when the server runs with history on (lanternfish-server serve --history; the daemon's [history] enabled), on the default arm",
+          "history": "history: listed only when the server runs with history on (lanternfish-server serve --history; the daemon's [history] enabled), on the default arm",
+          "message": "history: listed only when the server runs with history on (lanternfish-server serve --history; the daemon's [history] enabled), on the default arm",
+          "order": "rank: order \"rank\" is refused by a server with ranked order off (lanternfish-server serve --rank-enabled false; the daemon's [serve.rank] enabled = false); the argument is listed either way"
+        }
+      }
+    },
+    "/v1/tools/where_else": {
+      "post": {
+        "description": "Where else the same content occurs, over every visible ref by default. target is one of: {\"blob\": full id}, {\"file\": {repo, ref?, path}} (exact: the same blob, searchable or not) or {\"snippet\": text} (exact bytes, up to 4096 bytes and 64 lines; one row per line an occurrence starts on). mode \"near\" (blob or file) lists files holding at least half of the target's fingerprint lines (distinctive lines, compared whitespace-trimmed), with matched/of, most similar first. Default k 100.\nExamples:\n{\"target\": {\"file\": {\"repo\": \"host/acme/api\", \"path\": \"src/client.go\"}}}\n{\"target\": {\"snippet\": \"retries := 3\\nbackoff := time.Second\"}}\n{\"target\": {\"file\": {\"repo\": \"host/acme/api\", \"path\": \"src/client.go\"}}, \"mode\": \"near\"}",
+        "operationId": "where_else",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "properties": {
+                  "k": {
+                    "default": 100,
+                    "maximum": 10000,
+                    "minimum": 1,
+                    "type": "integer"
+                  },
+                  "mode": {
+                    "default": "exact",
+                    "description": "near: blob or file targets only",
+                    "enum": [
+                      "exact",
+                      "near"
+                    ],
+                    "type": "string"
+                  },
+                  "on_incomplete": {
+                    "description": "error: never a partial answer: an incomplete error naming skipped[] whenever anything was not searched or read, except the caller's own k or per_repo_limit and a page cut that returns a cursor, next_after or next_offset to continue; disclose: the partial answer with complete:false; absent: the server's default (disclose unless configured)",
+                    "enum": [
+                      "disclose",
+                      "error"
+                    ],
+                    "type": "string"
+                  },
+                  "refs": {
+                    "description": "refs per repo, as search_code; default: every visible ref (refs/**)",
+                    "items": {
+                      "type": "string"
+                    },
+                    "minItems": 1,
+                    "type": "array"
+                  },
+                  "response_format": {
+                    "default": "concise",
+                    "description": "text rendering: concise repo@ref:path:line lines, or the full JSON",
+                    "enum": [
+                      "concise",
+                      "detailed"
+                    ],
+                    "type": "string"
+                  },
+                  "scope": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "path": {
+                        "description": "path glob",
+                        "type": "string"
+                      },
+                      "repos": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "minItems": 1,
+                        "type": "array"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  "snapshot": {
+                    "description": "snapshot token from an earlier response (pins the index state)",
+                    "type": "string"
+                  },
+                  "target": {
+                    "additionalProperties": false,
+                    "description": "exactly one of blob, file, snippet",
+                    "maxProperties": 1,
+                    "minProperties": 1,
+                    "properties": {
+                      "blob": {
+                        "description": "full blob id (40 or 64 hex)",
+                        "type": "string"
+                      },
+                      "file": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "path": {
+                            "type": "string"
+                          },
+                          "ref": {
+                            "description": "default: the repo's default branch",
+                            "type": "string"
+                          },
+                          "repo": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "repo",
+                          "path"
+                        ],
+                        "type": "object"
+                      },
+                      "snippet": {
+                        "description": "literal text, matched byte for byte (newlines included)",
+                        "type": "string"
+                      }
+                    },
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "target"
+                ],
+                "type": "object"
+              }
+            }
+          },
+          "description": "The tool's arguments, a JSON object (an empty body is {}).",
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ToolAnswer"
+                }
+              }
+            },
+            "description": "The tool's answer: the same structured envelope MCP returns as structuredContent."
+          },
+          "400": {
+            "$ref": "#/components/responses/ToolError400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/ForbiddenOrigin"
+          },
+          "404": {
+            "$ref": "#/components/responses/ToolError404"
+          },
+          "409": {
+            "$ref": "#/components/responses/ToolError409"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "422": {
+            "$ref": "#/components/responses/ToolError422"
+          },
+          "429": {
+            "$ref": "#/components/responses/ToolError429"
+          },
+          "499": {
+            "$ref": "#/components/responses/ToolError499"
+          },
+          "500": {
+            "$ref": "#/components/responses/ToolError500"
+          },
+          "501": {
+            "$ref": "#/components/responses/ToolError501"
+          },
+          "503": {
+            "$ref": "#/components/responses/ToolError503"
+          }
+        },
+        "summary": "Where else",
+        "tags": [
+          "tools"
+        ]
+      }
+    }
+  },
+  "security": [
+    {
+      "bearer": []
+    }
+  ],
+  "tags": [
+    {
+      "description": "The tools, one path each (the same tools and arguments as MCP tools/list).",
+      "name": "tools"
+    },
+    {
+      "description": "Identity and health.",
+      "name": "server"
+    },
+    {
+      "description": "The Zoekt-shaped search endpoint.",
+      "name": "zoekt"
+    },
+    {
+      "description": "MCP Streamable HTTP.",
+      "name": "mcp"
+    }
+  ]
+}

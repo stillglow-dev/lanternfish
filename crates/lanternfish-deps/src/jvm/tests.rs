@@ -1,0 +1,3206 @@
+//! Fixture tests for the JVM parser group: small inline repos, one per
+//! construct family, plus robustness checks and an ignored T0 run.
+
+use super::*;
+use crate::model::{BuildSystem, Confidence, ModuleRole, SnapshotId};
+
+fn snap(repo: &str) -> SnapshotId {
+    SnapshotId {
+        repo_id: repo.into(),
+        ref_name: "refs/heads/main".into(),
+        commit: "c".into(),
+    }
+}
+
+fn files(spec: &[(&str, &str)]) -> Vec<SourceFile> {
+    spec.iter()
+        .enumerate()
+        .map(|(i, (p, c))| SourceFile {
+            path: (*p).into(),
+            blob_oid: format!("{i:040}"),
+            kind: if p.ends_with(".lockfile") {
+                FileKind::Lockfile
+            } else {
+                FileKind::Manifest
+            },
+            bytes: c.as_bytes().to_vec(),
+        })
+        .collect()
+}
+
+fn run_with(parser: &dyn EcosystemParser, repo: &str, spec: &[(&str, &str)]) -> ParseOutput {
+    let fs = files(spec);
+    let s = snap(repo);
+    parser.parse(&ParseInput {
+        snapshot: &s,
+        files: &fs,
+        gitlinks: &[],
+        superproject_url: "",
+        limits: &Limits::DEFAULT,
+    })
+}
+
+fn run(spec: &[(&str, &str)]) -> ParseOutput {
+    run_with(&JvmParser, "example.com/r", spec)
+}
+
+fn module(out: &ParseOutput, manifest: &str) -> ModuleIdx {
+    let i = out
+        .modules
+        .iter()
+        .position(|m| m.manifest_path == manifest)
+        .unwrap_or_else(|| panic!("no module for {manifest}: {:#?}", out.modules));
+    ModuleIdx(i as u32)
+}
+
+fn deps<'a>(out: &'a ParseOutput, manifest: &str, coord: &str) -> Vec<&'a Dependency> {
+    let m = module(out, manifest);
+    out.dependencies
+        .iter()
+        .filter(|d| d.module == m && d.coordinate.name == coord)
+        .collect()
+}
+
+fn one<'a>(out: &'a ParseOutput, manifest: &str, coord: &str) -> &'a Dependency {
+    let ds = deps(out, manifest, coord);
+    assert_eq!(
+        ds.len(),
+        1,
+        "{manifest} -> {coord}: {ds:#?}\nall: {:#?}",
+        out.dependencies
+    );
+    ds[0]
+}
+
+fn pubs(out: &ParseOutput) -> Vec<(String, Option<String>, Confidence)> {
+    let mut v: Vec<_> = out
+        .publications
+        .iter()
+        .map(|p| (p.coordinate.name.clone(), p.version.clone(), p.confidence))
+        .collect();
+    v.sort_by(|a, b| a.0.cmp(&b.0));
+    v
+}
+
+fn raw(d: &Dependency) -> Option<&str> {
+    d.constraint.as_ref().map(|c| c.raw.as_str())
+}
+
+fn has_diag(out: &ParseOutput, code: DiagCode, needle: &str) -> bool {
+    out.diagnostics
+        .iter()
+        .any(|d| d.code == code && d.message.contains(needle))
+}
+
+/// Parse every byte-prefix of every fixture file, plus a non-UTF-8 copy:
+/// the parser must never panic.
+fn assert_robust(spec: &[(&str, &str)]) {
+    for (k, (path, content)) in spec.iter().enumerate() {
+        let mut ends: Vec<usize> = (0..=content.len()).collect();
+        if ends.len() > 600 {
+            ends = (0..=content.len())
+                .step_by(content.len() / 300 + 1)
+                .collect();
+            ends.push(content.len());
+        }
+        for i in ends {
+            let Some(prefix) = content.get(..i) else {
+                continue;
+            };
+            let mut s: Vec<(&str, &str)> = spec.to_vec();
+            s[k] = (path, prefix);
+            let _ = run(&s);
+        }
+        let mut fs = files(spec);
+        fs[k].bytes.extend_from_slice(b"\xff\xfe");
+        let sn = snap("x");
+        let out = JvmParser.parse(&ParseInput {
+            snapshot: &sn,
+            files: &fs,
+            gitlinks: &[],
+            superproject_url: "",
+            limits: &Limits::DEFAULT,
+        });
+        assert!(out.diagnostics.iter().any(|d| d.code == DiagCode::NotUtf8));
+    }
+}
+
+#[test]
+fn detects_maven_and_gradle_files() {
+    let paths = [
+        "pom.xml",
+        "core/pom.xml",
+        "settings.gradle.kts",
+        "lib/build.gradle",
+        "gradle/libs.versions.toml",
+        "gradle.properties",
+        "junit-bom/junit-bom.gradle.kts",
+        "build-logic/src/main/kotlin/x.conventions.gradle.kts",
+        "app/gradle.lockfile",
+        "src/main/java/Pom.java",
+        "README.md",
+        "go.mod",
+    ];
+    let got: Vec<_> = JvmParser.detect(&paths).into_iter().collect();
+    let names: Vec<&str> = got.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "pom.xml",
+            "core/pom.xml",
+            "settings.gradle.kts",
+            "lib/build.gradle",
+            "gradle/libs.versions.toml",
+            "gradle.properties",
+            "junit-bom/junit-bom.gradle.kts",
+            "build-logic/src/main/kotlin/x.conventions.gradle.kts",
+            "app/gradle.lockfile",
+        ]
+    );
+    assert_eq!(got.last().map(|r| r.kind), Some(FileKind::Lockfile));
+}
+
+#[test]
+fn version_constraints_classify_dynamic_and_ranges() {
+    let ok = |s: &str| version_constraint(s).0.parsed;
+    assert!(ok("1.2.3"));
+    assert!(ok("5.0.0-alpha.1"));
+    assert!(ok("[1.0,2.0)"));
+    assert!(ok("[1.0]"));
+    assert!(ok("(,1.0],[1.2,)"));
+    assert!(ok("[1,2["));
+    assert!(!ok("1.+"));
+    assert!(!ok("latest.release"));
+    assert!(!ok("${x}"));
+    assert!(!ok("[1.0"));
+    assert!(!ok(""));
+    assert!(version_constraint("1.+").1.unwrap().contains("dynamic"));
+}
+
+// ------------------------------------------------------------------ Maven
+
+const ROOT_POM: &str = r#"<?xml version="1.0"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>org.apache</groupId>
+    <artifactId>apache-parent</artifactId>
+    <version>33</version>
+  </parent>
+  <groupId>org.example</groupId>
+  <artifactId>example-parent</artifactId>
+  <version>${revision}</version>
+  <packaging>pom</packaging>
+  <properties>
+    <revision>2.1.0</revision>
+    <guava.version>33.0-jre</guava.version>
+    <lib.group>com.lib</lib.group>
+  </properties>
+  <modules>
+    <module>core</module>
+    <module>bom</module>
+    <module>app/pom.xml</module>
+  </modules>
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>com.google.guava</groupId>
+        <artifactId>guava</artifactId>
+        <version>${guava.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.junit</groupId>
+        <artifactId>junit-bom</artifactId>
+        <version>5.10.0</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+      <dependency>
+        <groupId>org.example</groupId>
+        <artifactId>example-bom</artifactId>
+        <version>${project.version}</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+  <build>
+    <plugins>
+      <plugin>
+        <artifactId>maven-compiler-plugin</artifactId>
+        <version>3.11.0</version>
+      </plugin>
+    </plugins>
+  </build>
+</project>
+"#;
+
+const CORE_POM: &str = r#"<project>
+  <parent>
+    <groupId>org.example</groupId>
+    <artifactId>example-parent</artifactId>
+    <version>2.1.0</version>
+  </parent>
+  <artifactId>example-core</artifactId>
+  <dependencies>
+    <dependency>
+      <groupId>com.google.guava</groupId>
+      <artifactId>guava</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>${lib.group}</groupId>
+      <artifactId>lib</artifactId>
+      <version>[1.0,2.0)</version>
+      <scope>provided</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.slf4j</groupId>
+      <artifactId>slf4j-api</artifactId>
+      <version>2.0.9</version>
+      <optional>true</optional>
+    </dependency>
+    <dependency>
+      <groupId>org.slf4j</groupId>
+      <artifactId>slf4j-simple</artifactId>
+      <version>2.0.9</version>
+      <scope>runtime</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.example</groupId>
+      <artifactId>shaded</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>${undefined.group}</groupId>
+      <artifactId>mystery</artifactId>
+      <version>1</version>
+    </dependency>
+  </dependencies>
+</project>
+"#;
+
+const BOM_POM: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.example</groupId>
+  <artifactId>example-bom</artifactId>
+  <version>2.1.0</version>
+  <packaging>pom</packaging>
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>org.example</groupId>
+        <artifactId>shaded</artifactId>
+        <version>9.9</version>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+</project>
+"#;
+
+const APP_POM: &str = r#"<project>
+  <parent>
+    <groupId>org.example</groupId>
+    <artifactId>example-parent</artifactId>
+    <version>2.1.0</version>
+  </parent>
+  <artifactId>example-app</artifactId>
+  <dependencies>
+    <dependency>
+      <groupId>${project.groupId}</groupId>
+      <artifactId>example-core</artifactId>
+      <version>${project.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+</project>
+"#;
+
+const IT_POM: &str = r#"<project>
+  <groupId>org.example.its</groupId>
+  <artifactId>it-fixture</artifactId>
+  <version>1</version>
+</project>
+"#;
+
+fn maven_repo() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("pom.xml", ROOT_POM),
+        ("core/pom.xml", CORE_POM),
+        ("bom/pom.xml", BOM_POM),
+        ("app/pom.xml", APP_POM),
+        ("core/src/it/basic/pom.xml", IT_POM),
+    ]
+}
+
+#[test]
+fn maven_modules_parents_and_publications() {
+    let out = run(&maven_repo());
+    assert_eq!(out.modules.len(), 5);
+    assert!(
+        out.modules
+            .iter()
+            .all(|m| m.build_system == BuildSystem::Maven && m.ecosystem == Ecosystem::Maven)
+    );
+    let root = module(&out, "pom.xml");
+    for child in ["core/pom.xml", "bom/pom.xml", "app/pom.xml"] {
+        let m = &out.modules[module(&out, child).0 as usize];
+        assert_eq!(m.parent, Some(root), "{child}");
+    }
+    let it = &out.modules[module(&out, "core/src/it/basic/pom.xml").0 as usize];
+    assert_eq!(it.role, ModuleRole::Fixture);
+    assert_eq!(it.parent, None);
+
+    assert_eq!(
+        pubs(&out),
+        [
+            (
+                "org.example:example-app".into(),
+                Some("2.1.0".into()),
+                Confidence::Inferred
+            ),
+            (
+                "org.example:example-bom".into(),
+                Some("2.1.0".into()),
+                Confidence::Exact
+            ),
+            (
+                "org.example:example-core".into(),
+                Some("2.1.0".into()),
+                Confidence::Inferred
+            ),
+            (
+                "org.example:example-parent".into(),
+                Some("2.1.0".into()),
+                Confidence::Exact
+            ),
+        ],
+        "the src/it fixture must not publish"
+    );
+}
+
+#[test]
+fn maven_interpolation_management_scopes_and_internal_links() {
+    let out = run(&maven_repo());
+    let core = module(&out, "core/pom.xml");
+
+    // dependencyManagement version, interpolated from the parent.
+    let guava = one(&out, "core/pom.xml", "com.google.guava:guava");
+    assert_eq!(guava.source, DepSource::BomManaged);
+    assert_eq!(raw(guava), Some("33.0-jre"));
+    assert_eq!(guava.scope, Scope::Compile);
+    assert_eq!(guava.target, Resolution::Pending);
+    assert_eq!(guava.provenance.line, Some(11));
+
+    // Version from an in-repo imported BOM.
+    let shaded = one(&out, "core/pom.xml", "org.example:shaded");
+    assert_eq!(shaded.source, DepSource::BomManaged);
+    assert_eq!(raw(shaded), Some("9.9"));
+
+    // Property in groupId from the parent; range kept and parsed.
+    let lib = one(&out, "core/pom.xml", "com.lib:lib");
+    assert_eq!(lib.raw_name, "${lib.group}:lib");
+    assert_eq!(lib.scope, Scope::Provided);
+    assert_eq!(
+        lib.constraint,
+        Some(Constraint {
+            raw: "[1.0,2.0)".into(),
+            parsed: true
+        })
+    );
+    assert_eq!(
+        one(&out, "core/pom.xml", "org.slf4j:slf4j-api").scope,
+        Scope::Optional
+    );
+    assert_eq!(
+        one(&out, "core/pom.xml", "org.slf4j:slf4j-simple").scope,
+        Scope::Runtime
+    );
+
+    // Unknown property in the coordinate: unresolved, with the reason.
+    let mystery = deps(&out, "core/pom.xml", "${undefined.group}:mystery");
+    assert_eq!(mystery.len(), 1);
+    match &mystery[0].target {
+        Resolution::Unresolved { reason } => {
+            assert!(reason.contains("${undefined.group}"), "{reason}");
+            assert!(reason.contains("org.apache:apache-parent:33"), "{reason}");
+        }
+        t => panic!("{t:?}"),
+    }
+
+    // Sibling module: internal, with ${project.*} built-ins.
+    let app_core = one(&out, "app/pom.xml", "org.example:example-core");
+    assert_eq!(
+        app_core.target,
+        Resolution::InternalResolved { module: core }
+    );
+    assert_eq!(raw(app_core), Some("2.1.0"));
+    let junit = one(&out, "app/pom.xml", "org.junit.jupiter:junit-jupiter");
+    assert_eq!(junit.scope, Scope::Test);
+    assert_eq!(junit.constraint, None, "managed by an external BOM");
+
+    // Parent edges: internal for children, pending for the external one.
+    let parent_edge = one(&out, "core/pom.xml", "org.example:example-parent");
+    assert_eq!(parent_edge.scope, Scope::Import);
+    assert_eq!(
+        parent_edge.target,
+        Resolution::InternalResolved {
+            module: module(&out, "pom.xml")
+        }
+    );
+    let ext = one(&out, "pom.xml", "org.apache:apache-parent");
+    assert_eq!(ext.target, Resolution::Pending);
+    assert!(has_diag(
+        &out,
+        DiagCode::ExternalParent,
+        "org.apache:apache-parent:33"
+    ));
+
+    // BOM imports are Import edges; build plugins are Build edges.
+    let bom = one(&out, "pom.xml", "org.junit:junit-bom");
+    assert_eq!((bom.scope, raw(bom)), (Scope::Import, Some("5.10.0")));
+    let own_bom = one(&out, "pom.xml", "org.example:example-bom");
+    assert_eq!(
+        own_bom.target,
+        Resolution::InternalResolved {
+            module: module(&out, "bom/pom.xml")
+        }
+    );
+    let plugin = one(
+        &out,
+        "pom.xml",
+        "org.apache.maven.plugins:maven-compiler-plugin",
+    );
+    assert_eq!(plugin.scope, Scope::BuildPlugin);
+}
+
+/// spring-petclinic shape: a checkstyle plugin whose own `<dependencies>`
+/// pull in checkstyle and nohttp. They are the build's tooling, not the
+/// artifact's classpath.
+const PLUGIN_DEPS_POM: &str = r#"<project>
+  <groupId>org.example</groupId>
+  <artifactId>app</artifactId>
+  <version>1.0</version>
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>io.spring.nohttp</groupId>
+        <artifactId>nohttp-checkstyle</artifactId>
+        <version>9.9.9</version>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-checkstyle-plugin</artifactId>
+        <version>3.6.0</version>
+        <dependencies>
+          <dependency>
+            <groupId>com.puppycrawl.tools</groupId>
+            <artifactId>checkstyle</artifactId>
+            <version>10.26.1</version>
+          </dependency>
+          <dependency>
+            <groupId>io.spring.nohttp</groupId>
+            <artifactId>nohttp-checkstyle</artifactId>
+          </dependency>
+          <dependency>
+            <artifactId>no-group</artifactId>
+          </dependency>
+        </dependencies>
+      </plugin>
+    </plugins>
+  </build>
+  <profiles>
+    <profile>
+      <build>
+        <plugins>
+          <plugin>
+            <artifactId>maven-enforcer-plugin</artifactId>
+            <dependencies>
+              <dependency>
+                <groupId>org.codehaus.mojo</groupId>
+                <artifactId>extra-enforcer-rules</artifactId>
+                <version>1.8.0</version>
+              </dependency>
+            </dependencies>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
+  </profiles>
+</project>
+"#;
+
+#[test]
+fn maven_plugin_dependencies_are_build_plugin_edges() {
+    let out = run(&[("pom.xml", PLUGIN_DEPS_POM)]);
+    let plugin = one(
+        &out,
+        "pom.xml",
+        "org.apache.maven.plugins:maven-checkstyle-plugin",
+    );
+    assert_eq!(
+        (plugin.scope, raw(plugin)),
+        (Scope::BuildPlugin, Some("3.6.0"))
+    );
+    let cs = one(&out, "pom.xml", "com.puppycrawl.tools:checkstyle");
+    assert_eq!((cs.scope, raw(cs)), (Scope::BuildPlugin, Some("10.26.1")));
+    assert_eq!(cs.provenance.line, Some(23));
+    // `dependencyManagement` does not reach a plugin's classpath.
+    let nohttp = one(&out, "pom.xml", "io.spring.nohttp:nohttp-checkstyle");
+    assert_eq!((nohttp.scope, raw(nohttp)), (Scope::BuildPlugin, None));
+    assert_eq!(nohttp.source, DepSource::Declared);
+    // Profiles count; a plugin dependency gets no default group.
+    let rules = one(&out, "pom.xml", "org.codehaus.mojo:extra-enforcer-rules");
+    assert_eq!(rules.scope, Scope::BuildPlugin);
+    assert!(
+        out.dependencies
+            .iter()
+            .all(|d| !d.coordinate.name.ends_with(":no-group"))
+    );
+    assert!(has_diag(
+        &out,
+        DiagCode::ParseError,
+        "dependency without groupId or artifactId"
+    ));
+    assert_robust(&[("pom.xml", PLUGIN_DEPS_POM)]);
+}
+
+const REPORTING_POM: &str = r#"<project>
+  <groupId>org.example</groupId>
+  <artifactId>lib</artifactId>
+  <version>1.0</version>
+  <reporting>
+    <plugins>
+      <plugin>
+        <artifactId>maven-pmd-plugin</artifactId>
+        <version>3.27.0</version>
+      </plugin>
+      <plugin>
+        <groupId>org.codehaus.mojo</groupId>
+        <artifactId>taglist-maven-plugin</artifactId>
+      </plugin>
+    </plugins>
+  </reporting>
+  <profiles>
+    <profile>
+      <reporting>
+        <plugins>
+          <plugin>
+            <groupId>com.github.spotbugs</groupId>
+            <artifactId>spotbugs-maven-plugin</artifactId>
+          </plugin>
+        </plugins>
+      </reporting>
+    </profile>
+  </profiles>
+</project>
+"#;
+
+#[test]
+fn maven_reporting_plugins_are_build_plugin_edges() {
+    let out = run(&[("pom.xml", REPORTING_POM)]);
+    let pmd = one(&out, "pom.xml", "org.apache.maven.plugins:maven-pmd-plugin");
+    assert_eq!((pmd.scope, raw(pmd)), (Scope::BuildPlugin, Some("3.27.0")));
+    assert_eq!(pmd.provenance.line, Some(8));
+    let taglist = one(&out, "pom.xml", "org.codehaus.mojo:taglist-maven-plugin");
+    assert_eq!(
+        (taglist.scope, taglist.provenance.line),
+        (Scope::BuildPlugin, Some(13))
+    );
+    // Profiles count too.
+    let spotbugs = one(&out, "pom.xml", "com.github.spotbugs:spotbugs-maven-plugin");
+    assert_eq!(
+        (spotbugs.scope, spotbugs.provenance.line),
+        (Scope::BuildPlugin, Some(23))
+    );
+    // A reporting plugin is not a publishing signal.
+    assert_eq!(out.dependencies.len(), 3);
+    assert_robust(&[("pom.xml", REPORTING_POM)]);
+}
+
+#[test]
+fn maven_property_cycles_hit_the_depth_cap() {
+    let pom = r#"<project><groupId>g</groupId><artifactId>a</artifactId><version>1</version>
+<properties><a>${b}</a><b>${a}</b></properties>
+<dependencies><dependency><groupId>x</groupId><artifactId>y</artifactId><version>${a}</version></dependency></dependencies>
+</project>"#;
+    let out = run(&[("pom.xml", pom)]);
+    assert!(out.diagnostics.iter().any(|d| d.code == DiagCode::DepthCap));
+    let d = one(&out, "pom.xml", "x:y");
+    assert!(!d.constraint.as_ref().unwrap().parsed);
+}
+
+#[test]
+fn maven_parent_cycles_and_bad_xml_are_bounded() {
+    let a = r#"<project><parent><groupId>g</groupId><artifactId>b</artifactId><version>1</version><relativePath>../b/pom.xml</relativePath></parent><artifactId>a</artifactId></project>"#;
+    let b = r#"<project><parent><groupId>g</groupId><artifactId>a</artifactId><version>1</version><relativePath>../a/pom.xml</relativePath></parent><artifactId>b</artifactId></project>"#;
+    let out = run(&[
+        ("a/pom.xml", a),
+        ("b/pom.xml", b),
+        ("c/pom.xml", "<project><x></project>"),
+    ]);
+    assert_eq!(out.modules.len(), 2);
+    assert!(out.diagnostics.iter().any(|d| d.code == DiagCode::DepthCap));
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.code == DiagCode::ParseError && d.provenance.path == "c/pom.xml")
+    );
+}
+
+#[test]
+fn maven_parent_from_another_corpus_repo() {
+    let parent = r#"<project>
+  <groupId>org.shared</groupId><artifactId>shared-parent</artifactId><version>7</version>
+  <packaging>pom</packaging>
+  <properties><commons.group>org.apache.commons</commons.group><lang.version>3.14.0</lang.version></properties>
+  <dependencyManagement><dependencies>
+    <dependency><groupId>org.apache.commons</groupId><artifactId>commons-lang3</artifactId><version>${lang.version}</version></dependency>
+  </dependencies></dependencyManagement>
+</project>"#;
+    let child = r#"<project>
+  <parent><groupId>org.shared</groupId><artifactId>shared-parent</artifactId><version>7</version></parent>
+  <artifactId>user</artifactId>
+  <dependencies>
+    <dependency><groupId>${commons.group}</groupId><artifactId>commons-lang3</artifactId></dependency>
+  </dependencies>
+</project>"#;
+
+    // Without the index: external parent, unresolved coordinate.
+    let alone = run_with(&JvmParser, "example.com/user", &[("pom.xml", child)]);
+    let d = one(&alone, "pom.xml", "${commons.group}:commons-lang3");
+    assert!(
+        matches!(&d.target, Resolution::Unresolved { reason } if reason.contains("outside the repo"))
+    );
+    assert!(
+        alone
+            .publications
+            .iter()
+            .any(|p| p.coordinate.name == "org.shared:user")
+    );
+
+    // With the index: inherited property and managed version.
+    let mut index = PomIndex::new();
+    let pf = files(&[("pom.xml", parent)]);
+    index.add_snapshot(&snap("example.com/shared"), &pf, &Limits::DEFAULT);
+    assert_eq!(index.len(), 1);
+    let corpus = JvmCorpusParser::new(Arc::new(index.clone()));
+    let out = run_with(&corpus, "example.com/user", &[("pom.xml", child)]);
+    let d = one(&out, "pom.xml", "org.apache.commons:commons-lang3");
+    assert_eq!(d.source, DepSource::BomManaged);
+    assert_eq!(raw(d), Some("3.14.0"));
+    assert_eq!(d.target, Resolution::Pending);
+    assert!(has_diag(
+        &out,
+        DiagCode::ExternalParent,
+        "example.com/shared"
+    ));
+
+    // Two repos publishing the parent: ambiguous, not inherited.
+    index.add_snapshot(&snap("example.com/fork"), &pf, &Limits::DEFAULT);
+    let corpus = JvmCorpusParser::new(Arc::new(index));
+    let out = run_with(&corpus, "example.com/user", &[("pom.xml", child)]);
+    assert!(has_diag(
+        &out,
+        DiagCode::ExternalParent,
+        "several corpus repos"
+    ));
+}
+
+#[test]
+fn maven_fixtures_never_panic() {
+    assert_robust(&maven_repo());
+}
+
+// ------------------------------------------------------------------ Gradle (Groovy)
+
+const G_SETTINGS: &str = r#"
+rootProject.name = 'demo-root'
+include ':lib', ':app'
+include ':tests:it'
+includeBuild 'build-logic'
+"#;
+
+const G_PROPS: &str = "GROUP=com.demo\nVERSION_NAME=1.4.0\nokioVersion=3.9.0\n";
+
+const G_CATALOG: &str = r#"
+[versions]
+okhttp = "4.12.0"
+junit = { strictly = "[5.9,6.0[", prefer = "5.10.1" }
+
+[libraries]
+okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
+okhttp-bom = { group = "com.squareup.okhttp3", name = "okhttp-bom", version.ref = "okhttp" }
+junit-api = { module = "org.junit.jupiter:junit-jupiter-api", version.ref = "junit" }
+junit-engine = "org.junit.jupiter:junit-jupiter-engine:5.10.1"
+truth = { module = "com.google.truth:truth" }
+mockito = "org.mockito:mockito-core:5.0.0"
+broken = { module = "x:y", version.ref = "nope" }
+
+[bundles]
+junit = ["junit-api", "junit-engine"]
+
+[plugins]
+kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version = "2.0.0" }
+"#;
+
+const G_ROOT: &str = r#"
+buildscript {
+  ext.kotlin_version = '1.9.22'
+  dependencies {
+    classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:$kotlin_version"
+  }
+}
+ext.versions = [okio: '3.9.0', retrofit: '2.11.0']
+allprojects {
+  group = GROUP
+}
+"#;
+
+const G_LIB: &str = r#"
+apply plugin: 'java-library'
+
+def guavaVersion = '33.0-jre'
+
+dependencies {
+  api platform(libs.okhttp.bom)
+  api libs.okhttp
+  implementation "com.google.guava:guava:$guavaVersion"
+  implementation "com.squareup.okio:okio:${versions.okio}"
+  implementation group: 'org.slf4j', name: 'slf4j-api', version: '2.0.9'
+  compileOnly 'org.projectlombok:lombok:1.18.30'
+  annotationProcessor 'org.projectlombok:lombok:1.18.30'
+  runtimeOnly 'com.h2database:h2:2.+'
+  implementation deps.computed
+  implementation "com.x:y:${System.getenv('V')}"
+  implementation files('libs/local.jar')
+  testImplementation libs.bundles.junit
+  testImplementation(libs.truth) {
+    exclude group: 'junit'
+  }
+  testImplementation libs.not.there
+  testImplementation library("mockito")
+  testImplementation library("unknown-alias")
+  implementation libs.broken
+  if (true) {
+    implementation 'com.cond:cond:1.0'
+  }
+}
+"#;
+
+const G_APP: &str = r#"
+plugins {
+  id 'application'
+  id 'com.github.johnrengelman.shadow' version '8.1.1'
+  alias(libs.plugins.kotlin.jvm)
+}
+dependencies {
+  implementation project(':lib')
+  implementation project(path: ':tests:it')
+  implementation 'com.google.guava:guava:33.0-jre'
+  testImplementation 'com.google.guava:guava:33.0-jre'
+  implementation project(':ghost')
+  implementation project(":$computedName")
+}
+"#;
+
+const G_IT: &str = "dependencies { testImplementation project(':app') }\n";
+
+const G_LOGIC: &str =
+    "plugins { id 'groovy-gradle-plugin' }\ndependencies { implementation 'com.logic:plugin:1' }\n";
+
+const G_LIB_PROPS: &str = "POM_ARTIFACT_ID=demo-lib\n";
+
+const G_LOCK: &str = "# lock\ncom.squareup.okhttp3:okhttp:4.12.0=compileClasspath,runtimeClasspath\norg.junit.jupiter:junit-jupiter-api:5.10.1=testCompileClasspath\nempty=annotationProcessor\nbad line\n";
+
+fn groovy_repo() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("settings.gradle", G_SETTINGS),
+        ("gradle.properties", G_PROPS),
+        ("gradle/libs.versions.toml", G_CATALOG),
+        ("build.gradle", G_ROOT),
+        ("lib/build.gradle", G_LIB),
+        ("lib/gradle.properties", G_LIB_PROPS),
+        ("lib/gradle.lockfile", G_LOCK),
+        ("app/build.gradle", G_APP),
+        ("tests/it/build.gradle", G_IT),
+        ("build-logic/build.gradle", G_LOGIC),
+    ]
+}
+
+#[test]
+fn gradle_groovy_modules_and_publications() {
+    let out = run(&groovy_repo());
+    let names: Vec<_> = out
+        .modules
+        .iter()
+        .map(|m| (m.manifest_path.as_str(), m.name.as_deref(), m.role))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("build.gradle", Some("demo-root"), ModuleRole::Primary),
+            ("lib/build.gradle", Some("lib"), ModuleRole::Primary),
+            ("app/build.gradle", Some("app"), ModuleRole::Primary),
+            // `tests/` is a fixture directory (parser::classify_role).
+            ("tests/it/build.gradle", Some("it"), ModuleRole::Fixture),
+            (
+                "build-logic/build.gradle",
+                Some("build-logic"),
+                ModuleRole::BuildLogic
+            ),
+        ]
+    );
+    let root = module(&out, "build.gradle");
+    assert_eq!(out.modules[1].parent, Some(root));
+    assert!(
+        out.modules
+            .iter()
+            .all(|m| m.build_system == BuildSystem::Gradle)
+    );
+    // Root aggregator and build logic do not publish; POM_ARTIFACT_ID wins.
+    // app applies `application` and no publishing plugin.
+    assert!(has_diag(
+        &out,
+        DiagCode::UnevaluatedExpression,
+        "project :app is an application"
+    ));
+    assert_eq!(
+        pubs(&out),
+        [(
+            "com.demo:demo-lib".into(),
+            Some("1.4.0".into()),
+            Confidence::Inferred
+        ),]
+    );
+}
+
+#[test]
+fn gradle_groovy_dependency_forms() {
+    let out = run(&groovy_repo());
+    let lib = "lib/build.gradle";
+
+    let bom = one(&out, lib, "com.squareup.okhttp3:okhttp-bom");
+    assert_eq!(
+        (bom.scope, bom.source, raw(bom)),
+        (Scope::Import, DepSource::VersionCatalog, Some("4.12.0"))
+    );
+    assert_eq!(bom.raw_name, "libs.okhttp.bom");
+    let okhttp: Vec<_> = deps(&out, lib, "com.squareup.okhttp3:okhttp");
+    let declared = okhttp
+        .iter()
+        .find(|d| d.source == DepSource::VersionCatalog)
+        .unwrap();
+    assert_eq!(
+        (declared.scope, raw(declared)),
+        (Scope::Compile, Some("4.12.0"))
+    );
+    let locked = okhttp
+        .iter()
+        .find(|d| d.source == DepSource::Locked)
+        .unwrap();
+    assert_eq!(locked.locked_version.as_deref(), Some("4.12.0"));
+    assert_eq!(locked.provenance.path, "lib/gradle.lockfile");
+    assert_eq!(locked.provenance.line, Some(2));
+    let api = deps(&out, lib, "org.junit.jupiter:junit-jupiter-api");
+    let locked_test = api.iter().find(|d| d.source == DepSource::Locked).unwrap();
+    assert_eq!(locked_test.scope, Scope::Test);
+    assert!(has_diag(&out, DiagCode::ParseError, "bad line"));
+
+    // Local `def`, Groovy ext map, map notation.
+    assert_eq!(
+        raw(one(&out, lib, "com.google.guava:guava")),
+        Some("33.0-jre")
+    );
+    assert_eq!(raw(one(&out, lib, "com.squareup.okio:okio")), Some("3.9.0"));
+    let slf4j = one(&out, lib, "org.slf4j:slf4j-api");
+    assert_eq!((slf4j.scope, raw(slf4j)), (Scope::Compile, Some("2.0.9")));
+
+    // One row per fact: compileOnly and annotationProcessor each keep theirs.
+    let mut lombok: Vec<Scope> = deps(&out, lib, "org.projectlombok:lombok")
+        .iter()
+        .map(|d| d.scope)
+        .collect();
+    lombok.sort();
+    assert_eq!(lombok, [Scope::Build, Scope::Provided]);
+
+    // Dynamic version: edge kept, version flagged.
+    let h2 = one(&out, lib, "com.h2database:h2");
+    assert_eq!(h2.scope, Scope::Runtime);
+    assert_eq!(
+        h2.constraint,
+        Some(Constraint {
+            raw: "2.+".into(),
+            parsed: false
+        })
+    );
+    assert_eq!(h2.target, Resolution::Pending);
+    assert!(has_diag(
+        &out,
+        DiagCode::UnevaluatedExpression,
+        "dynamic version \"2.+\""
+    ));
+
+    // Version computed by code: edge kept, version unparsed.
+    let xy = one(&out, lib, "com.x:y");
+    assert!(!xy.constraint.as_ref().unwrap().parsed);
+    assert_eq!(xy.target, Resolution::Pending);
+
+    // Coordinate computed by code: unresolved, with the reason.
+    let computed: Vec<_> = out
+        .dependencies
+        .iter()
+        .filter(|d| d.raw_name == "deps.computed")
+        .collect();
+    assert_eq!(computed.len(), 1);
+    assert!(
+        matches!(&computed[0].target, Resolution::Unresolved { reason } if reason.starts_with("computed Gradle notation"))
+    );
+    assert!(
+        !out.dependencies
+            .iter()
+            .any(|d| d.raw_name.contains("files"))
+    );
+
+    // Bundles and catalog aliases without versions.
+    assert_eq!(
+        raw(deps(&out, lib, "org.junit.jupiter:junit-jupiter-api")
+            .into_iter()
+            .find(|d| d.source == DepSource::VersionCatalog)
+            .unwrap()),
+        Some("strictly=[5.9,6.0[;prefer=5.10.1")
+    );
+    let engine = one(&out, lib, "org.junit.jupiter:junit-jupiter-engine");
+    assert_eq!((engine.scope, raw(engine)), (Scope::Test, Some("5.10.1")));
+    let truth = one(&out, lib, "com.google.truth:truth");
+    assert_eq!((truth.scope, truth.constraint.clone()), (Scope::Test, None));
+    assert!(has_diag(
+        &out,
+        DiagCode::UnknownCatalogAlias,
+        "libs.not.there"
+    ));
+    assert!(out.dependencies.iter().any(|d| d.raw_name == "libs.not.there"
+        && matches!(&d.target, Resolution::Unresolved { reason } if reason.contains("unknown catalog alias"))));
+    let broken = one(&out, lib, "x:y");
+    assert_eq!(
+        broken.constraint,
+        Some(Constraint {
+            raw: "version.ref=nope".into(),
+            parsed: false
+        })
+    );
+    // Repo-defined catalog helper with a literal alias: a noted guess.
+    let mockito = one(&out, lib, "org.mockito:mockito-core");
+    assert_eq!(
+        (mockito.source, raw(mockito)),
+        (DepSource::VersionCatalog, Some("5.0.0"))
+    );
+    assert!(has_diag(
+        &out,
+        DiagCode::UnevaluatedExpression,
+        "through helper library"
+    ));
+    assert!(
+        out.dependencies
+            .iter()
+            .any(|d| d.raw_name == "library(\"unknown-alias\")"
+                && matches!(d.target, Resolution::Unresolved { .. }))
+    );
+    // Inside a control-flow block.
+    assert_eq!(raw(one(&out, lib, "com.cond:cond")), Some("1.0"));
+
+    // Root: buildscript classpath with an ext variable.
+    let kgp = one(
+        &out,
+        "build.gradle",
+        "org.jetbrains.kotlin:kotlin-gradle-plugin",
+    );
+    assert_eq!((kgp.scope, raw(kgp)), (Scope::Build, Some("1.9.22")));
+}
+
+#[test]
+fn gradle_groovy_projects_plugins_and_dedupe() {
+    let out = run(&groovy_repo());
+    let app = "app/build.gradle";
+    let lib = module(&out, "lib/build.gradle");
+    let it = module(&out, "tests/it/build.gradle");
+
+    let to_lib = one(&out, app, "com.demo:demo-lib");
+    assert_eq!(to_lib.target, Resolution::InternalResolved { module: lib });
+    assert_eq!(to_lib.raw_name, "project(\":lib\")");
+    assert_eq!(
+        one(&out, app, "com.demo:it").target,
+        Resolution::InternalResolved { module: it }
+    );
+    let ghost: Vec<_> = out
+        .dependencies
+        .iter()
+        .filter(|d| d.raw_name.contains(":ghost"))
+        .collect();
+    assert!(
+        matches!(&ghost[0].target, Resolution::Unresolved { reason } if reason.contains("matches no project"))
+    );
+    assert!(out.dependencies.iter().any(|d| d.raw_name == "project(\":$computedName\")"
+        && matches!(&d.target, Resolution::Unresolved { reason } if reason.starts_with("project path needs evaluation"))));
+    // Test edge back to app from the it project.
+    assert_eq!(
+        one(&out, "tests/it/build.gradle", "com.demo:app").scope,
+        Scope::Test
+    );
+
+    // implementation + testImplementation of one coordinate: a row each.
+    let mut guava: Vec<Scope> = deps(&out, app, "com.google.guava:guava")
+        .iter()
+        .map(|d| d.scope)
+        .collect();
+    guava.sort();
+    assert_eq!(guava, [Scope::Compile, Scope::Test]);
+
+    // Plugins: core skipped, literal id + version, catalog alias.
+    let shadow = one(
+        &out,
+        app,
+        "com.github.johnrengelman.shadow:com.github.johnrengelman.shadow.gradle.plugin",
+    );
+    assert_eq!((shadow.scope, raw(shadow)), (Scope::Build, Some("8.1.1")));
+    let kjvm = one(
+        &out,
+        app,
+        "org.jetbrains.kotlin.jvm:org.jetbrains.kotlin.jvm.gradle.plugin",
+    );
+    assert_eq!(
+        (kjvm.source, raw(kjvm)),
+        (DepSource::VersionCatalog, Some("2.0.0"))
+    );
+    assert!(
+        !out.dependencies
+            .iter()
+            .any(|d| d.coordinate.name.contains("application"))
+    );
+}
+
+#[test]
+fn gradle_groovy_fixtures_never_panic() {
+    assert_robust(&groovy_repo());
+}
+
+// ------------------------------------------------------------------ Gradle (Kotlin DSL)
+
+const K_SETTINGS: &str = r#"
+pluginManagement {
+  includeBuild("build-logic")
+  plugins { id("ignored.in.pm") version "1" }
+}
+rootProject.name = "kroot"
+include(":core", ":mockserver", ":ext:extra-utils")
+project(":mockserver").name = "mockserver3"
+include(":bom")
+project(":bom").projectDir = file("platform/bom")
+fun module(path: String) {
+  include(path)
+}
+module("helpers")
+module("other")
+listOf("a", "b").forEach { include(it) }
+"#;
+
+const K_ROOT: &str = r#"
+plugins {
+  kotlin("jvm") version "2.0.0" apply false
+}
+"#;
+
+const K_CORE: &str = r#"
+plugins {
+  id("kroot.publish-conventions")
+  id("org.jetbrains.kotlin.multiplatform")
+}
+version = "3.0.0"
+val coroutinesVersion: String by project
+kotlin {
+  sourceSets {
+    commonMain.dependencies {
+      api("org.jetbrains.kotlinx:kotlinx-coroutines-core:$coroutinesVersion")
+      implementation(kotlin("stdlib"))
+      implementation(projects.mockserver3)
+      implementation(projects.ext.extraUtils)
+    }
+    val jvmTest by getting {
+      dependencies {
+        implementation(kotlin("test-junit", "2.0.0"))
+        implementation(libs.findLibrary("x").get())
+      }
+    }
+    named("jsTest") {
+      dependencies { implementation("org.test:jsonly:1") }
+    }
+  }
+}
+dependencies {
+  "implementation"("com.quoted:q:1")
+  add("api", "com.added:a:2")
+  compileOnly(project.dependencies.platform("io.netty:netty-bom:4.1.100.Final"))
+  implementation(enforcedPlatform(project(":bom")))
+  implementation(group = "com.kmap", name = "kmap", version = "0.1")
+  implementation("com.version:${libs.versions.v.get()}")
+  constraints {
+    implementation("com.constraint:c:9")
+  }
+}
+"#;
+
+const K_CONVENTION: &str = r#"
+plugins { id("kroot.base-conventions"); `maven-publish` }
+group = providers.gradleProperty("publishGroup").getOrElse(artifactGroup)
+"#;
+
+const K_BASE_CONVENTION: &str = r#"
+group = "io.kroot"
+val check = tasks.register<Verify>("verifyAll") {
+  group = "verification"
+}
+dependencies {
+  testImplementation("org.conv:dep:1")
+}
+"#;
+
+const K_MOCK: &str = r#"
+dependencies {
+  api(project(":core"))
+}
+mavenPublishing {
+  coordinates("io.kroot.mock", "mock-server", "3.0.0")
+}
+"#;
+
+const K_EXTRA: &str = r#"
+base { archivesName.set("kroot-extra") }
+dependencies { testImplementation("org.junit.jupiter:junit-jupiter:5.10.1") }
+"#;
+
+const K_BOM: &str = "plugins { `java-platform`; id(\"kroot.publish-conventions\") }\n";
+
+const K_PROPS: &str = "coroutinesVersion=1.8.0\n";
+
+const K_CATALOG: &str = "[versions]\nv = \"7\"\n";
+
+fn kotlin_repo() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("settings.gradle.kts", K_SETTINGS),
+        ("gradle.properties", K_PROPS),
+        ("gradle/libs.versions.toml", K_CATALOG),
+        ("build.gradle.kts", K_ROOT),
+        ("core/build.gradle.kts", K_CORE),
+        ("mockserver/build.gradle.kts", K_MOCK),
+        ("ext/extra-utils/build.gradle.kts", K_EXTRA),
+        ("platform/bom/bom.gradle.kts", K_BOM),
+        (
+            "build-logic/src/main/kotlin/kroot.publish-conventions.gradle.kts",
+            K_CONVENTION,
+        ),
+        (
+            "build-logic/src/main/kotlin/kroot.base-conventions.gradle.kts",
+            K_BASE_CONVENTION,
+        ),
+        (
+            "build-logic/settings.gradle.kts",
+            "rootProject.name = \"build-logic\"\n",
+        ),
+        ("build-logic/build.gradle.kts", "plugins { `kotlin-dsl` }\n"),
+    ]
+}
+
+#[test]
+fn gradle_kotlin_settings_conventions_and_publications() {
+    let out = run(&kotlin_repo());
+    let logic = module(&out, "build-logic/build.gradle.kts");
+    assert_eq!(out.modules[logic.0 as usize].role, ModuleRole::BuildLogic);
+    let mock = &out.modules[module(&out, "mockserver/build.gradle.kts").0 as usize];
+    assert_eq!(mock.name.as_deref(), Some("mockserver3"));
+    assert_eq!(
+        pubs(&out),
+        [
+            // vanniktech coordinates(), all literal.
+            (
+                "io.kroot.mock:mock-server".into(),
+                Some("3.0.0".into()),
+                Confidence::Exact
+            ),
+            // `<dir>/<dir>.gradle.kts` + projectDir + convention-plugin group.
+            ("io.kroot:bom".into(), None, Confidence::Inferred),
+            (
+                "io.kroot:core".into(),
+                Some("3.0.0".into()),
+                Confidence::Inferred
+            ),
+        ],
+        "extra-utils has no static group; root and build-logic do not publish"
+    );
+    assert!(has_diag(
+        &out,
+        DiagCode::UnevaluatedExpression,
+        "helper module(...)"
+    ));
+    // A computed group in a convention was bypassed: flagged on the publication.
+    assert!(has_diag(
+        &out,
+        DiagCode::UnevaluatedExpression,
+        "through a fallback group"
+    ));
+    assert!(has_diag(
+        &out,
+        DiagCode::UnevaluatedExpression,
+        "include(it)"
+    ));
+    // extra-utils applies no publishing plugin while other projects do.
+    assert!(has_diag(
+        &out,
+        DiagCode::UnevaluatedExpression,
+        "project :ext:extra-utils applies no publishing plugin"
+    ));
+}
+
+#[test]
+fn gradle_kotlin_dependency_forms() {
+    let out = run(&kotlin_repo());
+    let core = "core/build.gradle.kts";
+
+    let co = one(&out, core, "org.jetbrains.kotlinx:kotlinx-coroutines-core");
+    assert_eq!((co.scope, raw(co)), (Scope::Compile, Some("1.8.0")));
+    assert_eq!(
+        (one(&out, core, "org.jetbrains.kotlin:kotlin-stdlib").scope),
+        Scope::Compile
+    );
+    let kt = one(&out, core, "org.jetbrains.kotlin:kotlin-test-junit");
+    assert_eq!((kt.scope, raw(kt)), (Scope::Test, Some("2.0.0")));
+    assert_eq!(one(&out, core, "org.test:jsonly").scope, Scope::Test);
+
+    // Typesafe accessors match renamed and nested projects.
+    let mock = module(&out, "mockserver/build.gradle.kts");
+    let extra = module(&out, "ext/extra-utils/build.gradle.kts");
+    assert_eq!(
+        one(&out, core, "io.kroot.mock:mock-server").target,
+        Resolution::InternalResolved { module: mock }
+    );
+    let to_extra: Vec<_> = out
+        .dependencies
+        .iter()
+        .filter(|d| d.raw_name == "projects.ext.extraUtils")
+        .collect();
+    assert_eq!(
+        to_extra[0].target,
+        Resolution::InternalResolved { module: extra }
+    );
+
+    // Quoted configuration, add(), qualified platform, enforcedPlatform(project).
+    assert_eq!(raw(one(&out, core, "com.quoted:q")), Some("1"));
+    assert_eq!(raw(one(&out, core, "com.added:a")), Some("2"));
+    let netty = one(&out, core, "io.netty:netty-bom");
+    assert_eq!(netty.scope, Scope::Import);
+    let bom = one(&out, core, "io.kroot:bom");
+    assert_eq!(
+        (bom.scope, &bom.target),
+        (
+            Scope::Import,
+            &Resolution::InternalResolved {
+                module: module(&out, "platform/bom/bom.gradle.kts")
+            }
+        )
+    );
+    // Kotlin named-argument map notation.
+    assert_eq!(raw(one(&out, core, "com.kmap:kmap")), Some("0.1"));
+    // Catalog version accessor inside a template... in the artifact slot.
+    assert!(deps(&out, core, "com.version:7").len() == 1);
+    // Constraints are not dependencies.
+    assert!(deps(&out, core, "com.constraint:c").is_empty());
+    // findLibrary(...) is code: unresolved.
+    assert!(
+        out.dependencies
+            .iter()
+            .any(|d| d.raw_name.starts_with("libs.findLibrary")
+                && matches!(d.target, Resolution::Unresolved { .. }))
+    );
+
+    // Dependencies of applied convention plugins, cited in the plugin.
+    let conv = one(&out, core, "org.conv:dep");
+    assert_eq!(conv.scope, Scope::Test);
+    assert_eq!(
+        conv.provenance.path,
+        "build-logic/src/main/kotlin/kroot.base-conventions.gradle.kts"
+    );
+    assert!(deps(&out, "mockserver/build.gradle.kts", "org.conv:dep").is_empty());
+
+    // Edge back from mockserver to core is internal.
+    assert_eq!(
+        one(&out, "mockserver/build.gradle.kts", "io.kroot:core").target,
+        Resolution::InternalResolved {
+            module: module(&out, core)
+        }
+    );
+    // Plugins from the root (apply false) and from pluginManagement.
+    let kjvm = one(
+        &out,
+        "build.gradle.kts",
+        "org.jetbrains.kotlin.jvm:org.jetbrains.kotlin.jvm.gradle.plugin",
+    );
+    assert_eq!(raw(kjvm), Some("2.0.0"));
+    assert!(
+        !out.dependencies
+            .iter()
+            .any(|d| d.coordinate.name.contains("ignored.in.pm"))
+    );
+    // In-repo convention plugins are not external plugin edges.
+    assert!(
+        !out.dependencies
+            .iter()
+            .any(|d| d.coordinate.name.contains("conventions"))
+    );
+}
+
+#[test]
+fn gradle_kotlin_fixtures_never_panic() {
+    assert_robust(&kotlin_repo());
+}
+
+#[test]
+fn caps_limit_facts_per_file() {
+    let body: String = (0..50)
+        .map(|i| format!("  implementation(\"g:a{i}:1\")\n"))
+        .collect();
+    let script = format!("dependencies {{\n{body}}}\n");
+    let fs = files(&[("build.gradle.kts", script.as_str())]);
+    let s = snap("x");
+    let limits = Limits {
+        max_facts_per_file: 10,
+        ..Limits::DEFAULT
+    };
+    let out = JvmParser.parse(&ParseInput {
+        snapshot: &s,
+        files: &fs,
+        gitlinks: &[],
+        superproject_url: "",
+        limits: &limits,
+    });
+    assert_eq!(out.modules.len() + out.dependencies.len(), 10);
+    assert!(out.diagnostics.iter().any(|d| d.code == DiagCode::CountCap));
+}
+
+/// Run over T0's default branches and write counts to
+/// `<data-dir>/depgraph/jvm-t0.json`. Two passes: a
+/// [`PomIndex`] over every repo, then [`JvmCorpusParser`].
+#[test]
+#[ignore = "reads the T0 mirrors; run with --ignored"]
+fn t0_report() {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    let manifest_path = std::env::var("T0_MANIFEST").unwrap_or_else(|_| {
+        lanternfish_core::DataLayout::from_env()
+            .manifest("T0")
+            .to_string_lossy()
+            .into_owned()
+    });
+    let manifest = lanternfish_core::Manifest::load(std::path::Path::new(&manifest_path)).unwrap();
+
+    /// Pass 1: collects the JVM files of each snapshot.
+    #[derive(Debug, Default)]
+    struct Collect(Mutex<Vec<(SnapshotId, Vec<SourceFile>)>>);
+    impl EcosystemParser for Collect {
+        fn group(&self) -> ParserGroup {
+            ParserGroup::Jvm
+        }
+        fn ecosystems(&self) -> &'static [Ecosystem] {
+            &[Ecosystem::Maven]
+        }
+        fn detect(&self, paths: &[&str]) -> Vec<FileRequest> {
+            detect_jvm(paths)
+        }
+        fn parse(&self, input: &ParseInput<'_>) -> ParseOutput {
+            if let Ok(mut v) = self.0.lock() {
+                v.push((input.snapshot.clone(), input.files.to_vec()));
+            }
+            ParseOutput::default()
+        }
+    }
+    let collect = Collect::default();
+    let limits = Limits::DEFAULT;
+    for repo in &manifest.repos {
+        let Some(rf) = crate::default_ref(repo) else {
+            continue;
+        };
+        crate::extract_snapshot(repo, rf, &[&collect], &limits).unwrap();
+    }
+    let snaps = collect.0.into_inner().unwrap();
+    let mut index = PomIndex::new();
+    for (s, fs) in &snaps {
+        index.add_snapshot(s, fs, &limits);
+    }
+    let parser = JvmCorpusParser::new(Arc::new(index));
+
+    let mut report = serde_json::Map::new();
+    let mut tot: BTreeMap<String, usize> = BTreeMap::new();
+    let mut diag_codes: BTreeMap<String, usize> = BTreeMap::new();
+    let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
+    let mut targets: BTreeMap<String, usize> = BTreeMap::new();
+    let mut per_repo = serde_json::Map::new();
+    let mut all_pubs: Vec<(String, String, String)> = Vec::new();
+    let mut all_deps: Vec<serde_json::Value> = Vec::new();
+    for (s, fs) in &snaps {
+        if fs.is_empty() {
+            continue;
+        }
+        let out = parser.parse(&ParseInput {
+            snapshot: s,
+            files: fs,
+            gitlinks: &[],
+            superproject_url: "",
+            limits: &limits,
+        });
+        *tot.entry("files".into()).or_default() += fs.len();
+        *tot.entry("modules".into()).or_default() += out.modules.len();
+        *tot.entry("publications".into()).or_default() += out.publications.len();
+        *tot.entry("dependencies".into()).or_default() += out.dependencies.len();
+        *tot.entry("diagnostics".into()).or_default() += out.diagnostics.len();
+        for m in &out.modules {
+            *tot.entry(format!("modules.{:?}", m.build_system))
+                .or_default() += 1;
+        }
+        for d in &out.diagnostics {
+            *diag_codes.entry(format!("{:?}", d.code)).or_default() += 1;
+            if d.message
+                .starts_with("parent chain continues in corpus repo")
+            {
+                *tot.entry("maven_parents_in_corpus".into()).or_default() += 1;
+            }
+            if d.code == DiagCode::ExternalParent && d.message.contains("is not in the corpus") {
+                *tot.entry("maven_parents_outside_corpus".into())
+                    .or_default() += 1;
+            }
+        }
+        for d in &out.dependencies {
+            let k = match &d.target {
+                Resolution::Unresolved { reason } => {
+                    let short =
+                        if let Some(rest) = reason.strip_prefix("computed Gradle notation: ") {
+                            let head: String = rest
+                                .split(['(', '.', ' '])
+                                .next()
+                                .unwrap_or(rest)
+                                .chars()
+                                .take(40)
+                                .collect();
+                            format!("computed Gradle notation: {head}(...)")
+                        } else if reason.contains("matches no project") {
+                            "project reference matches no project in the build".to_string()
+                        } else if reason.starts_with("project path needs evaluation") {
+                            "project path needs evaluation".to_string()
+                        } else if reason.starts_with("not group:artifact") {
+                            "not group:artifact notation".to_string()
+                        } else if reason.starts_with("property ") {
+                            "Maven property undefined".to_string()
+                        } else {
+                            reason.chars().take(60).collect()
+                        };
+                    *reasons.entry(short).or_default() += 1;
+                    "unresolved"
+                }
+                Resolution::InternalResolved { .. } => "internal-resolved",
+                Resolution::Pending => "pending",
+                _ => "other",
+            };
+            *targets.entry(k.into()).or_default() += 1;
+            if d.constraint.as_ref().is_some_and(|c| !c.parsed) {
+                *targets.entry("version-unparsed".into()).or_default() += 1;
+            }
+            let m = &out.modules[d.module.0 as usize];
+            all_deps.push(serde_json::json!({
+                "repo": s.repo_id, "module": m.manifest_path, "role": m.role,
+                "coord": d.coordinate.name, "scope": d.scope, "source": d.source,
+                "version": d.constraint.as_ref().map(|c| c.raw.clone()),
+                "locked": d.locked_version, "target": d.target,
+                "cite": d.provenance.cite(s),
+            }));
+        }
+        for p in &out.publications {
+            all_pubs.push((
+                p.coordinate.name.clone(),
+                s.repo_id.clone(),
+                out.modules[p.module.0 as usize].manifest_path.clone(),
+            ));
+        }
+        per_repo.insert(
+            s.repo_id.clone(),
+            serde_json::json!({
+                "files": fs.len(),
+                "modules": out.modules.len(),
+                "publications": out.publications.len(),
+                "dependencies": out.dependencies.len(),
+                "diagnostics": out.diagnostics.len(),
+            }),
+        );
+    }
+    // Cross-repo edges by publication coordinate (spot check only).
+    let mut pub_repos: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (c, r, _) in &all_pubs {
+        pub_repos.entry(c.as_str()).or_default().push(r.as_str());
+    }
+    let mut cross: BTreeMap<String, usize> = BTreeMap::new();
+    for d in &all_deps {
+        let (Some(c), Some(r)) = (d["coord"].as_str(), d["repo"].as_str()) else {
+            continue;
+        };
+        if let Some(rs) = pub_repos.get(c) {
+            if rs.iter().any(|x| *x != r) && d["role"] == "primary" {
+                let mut owners: Vec<&str> = rs.clone();
+                owners.dedup();
+                *cross
+                    .entry(format!("{r} -> {} ({c})", owners.join("|")))
+                    .or_default() += 1;
+            }
+        }
+    }
+    report.insert("totals".into(), serde_json::to_value(&tot).unwrap());
+    report.insert(
+        "diagnostics_by_code".into(),
+        serde_json::to_value(&diag_codes).unwrap(),
+    );
+    report.insert(
+        "dependency_targets".into(),
+        serde_json::to_value(&targets).unwrap(),
+    );
+    report.insert(
+        "unresolved_reasons".into(),
+        serde_json::to_value(&reasons).unwrap(),
+    );
+    report.insert("per_repo".into(), serde_json::Value::Object(per_repo));
+    report.insert(
+        "cross_repo_edges".into(),
+        serde_json::to_value(&cross).unwrap(),
+    );
+    report.insert(
+        "publications".into(),
+        serde_json::to_value(&all_pubs).unwrap(),
+    );
+    let dir = lanternfish_core::DataLayout::from_env()
+        .root()
+        .join("depgraph");
+    let dir = dir.as_path();
+    std::fs::write(
+        dir.join("jvm-t0.json"),
+        serde_json::to_string_pretty(&serde_json::Value::Object(report)).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("jvm-t0-deps.json"),
+        serde_json::to_string(&all_deps).unwrap(),
+    )
+    .unwrap();
+    println!("{tot:?}\n{diag_codes:?}\n{targets:?}");
+}
+
+// ------------------------------------------------------------------ adversarial fan-out
+
+fn timed(spec: &[(&str, &str)]) -> (ParseOutput, std::time::Duration) {
+    let t = std::time::Instant::now();
+    let out = run(spec);
+    (out, t.elapsed())
+}
+
+#[test]
+fn gradle_template_fan_out_is_bounded() {
+    // v0 -> 10 x v1 -> 10 x v2 ... 16 levels: 10^16 expansions unbounded.
+    let mut script = String::from("val v16 = \"0123456789\"\n");
+    for i in (0..16).rev() {
+        script.push_str(&format!(
+            "val v{i} = \"{}\"\n",
+            format!("$v{}", i + 1).repeat(10)
+        ));
+    }
+    script.push_str(
+        "dependencies {\n  implementation(\"g:a:$v0\")\n  implementation(\"g:$v0:1\")\n}\n",
+    );
+    let (out, took) = timed(&[("build.gradle.kts", script.as_str())]);
+    assert!(took.as_secs() < 5, "took {took:?}");
+    assert!(out.diagnostics.iter().any(|d| d.code == DiagCode::DepthCap));
+    let ver = deps(&out, "build.gradle.kts", "g:a");
+    assert!(!ver[0].constraint.as_ref().unwrap().parsed);
+    assert!(
+        out.dependencies
+            .iter()
+            .any(|d| matches!(d.target, Resolution::Unresolved { .. }))
+    );
+}
+
+#[test]
+fn maven_bom_import_fan_out_is_bounded() {
+    let import = "<dependency><groupId>g</groupId><artifactId>{A}</artifactId><version>1</version><type>pom</type><scope>import</scope></dependency>";
+    let many = |target: &str| import.replace("{A}", target).repeat(1000);
+    let a = format!(
+        "<project><groupId>g</groupId><artifactId>a</artifactId><version>1</version><dependencyManagement><dependencies>{}{}</dependencies></dependencyManagement><dependencies><dependency><groupId>x</groupId><artifactId>y</artifactId></dependency></dependencies></project>",
+        many("a"),
+        many("b")
+    );
+    let b = format!(
+        "<project><groupId>g</groupId><artifactId>b</artifactId><version>1</version><dependencyManagement><dependencies>{}</dependencies></dependencyManagement></project>",
+        many("a")
+    );
+    let (out, took) = timed(&[("a/pom.xml", a.as_str()), ("b/pom.xml", b.as_str())]);
+    assert!(took.as_secs() < 5, "took {took:?}");
+    assert_eq!(out.modules.len(), 2);
+}
+
+#[test]
+fn maven_interpolation_length_is_bounded() {
+    let y = "z".repeat(60_000);
+    let x = "${y}".repeat(2_000);
+    let pom = format!(
+        "<project><groupId>g</groupId><artifactId>a</artifactId><version>1</version><properties><y>{y}</y><x>{x}</x></properties><dependencies><dependency><groupId>p</groupId><artifactId>q</artifactId><version>${{x}}</version></dependency></dependencies></project>"
+    );
+    let (out, took) = timed(&[("pom.xml", pom.as_str())]);
+    assert!(took.as_secs() < 5, "took {took:?}");
+    assert!(out.diagnostics.iter().any(|d| d.code == DiagCode::DepthCap));
+    let d = one(&out, "pom.xml", "p:q");
+    assert!(!d.constraint.as_ref().unwrap().parsed);
+}
+
+#[test]
+fn toml_wide_inline_tables_are_bounded() {
+    let body: String = (0..5000).map(|i| format!("k{i}.x = 1, ")).collect();
+    let cat = format!("[libraries]\na = {{ {body}module = \"g:a\" }}\n");
+    let (out, took) = timed(&[("gradle/libs.versions.toml", cat.as_str())]);
+    assert!(took.as_secs() < 5, "took {took:?}");
+    assert!(out.diagnostics.iter().any(|d| d.code == DiagCode::DepthCap));
+}
+
+/// JUnit derives each module's group from its name in build-logic Kotlin
+/// (`ProjectExtensions.kt`); the publishing convention sets
+/// `group = buildParameters.publishing.group.getOrElse(artifactGroup)`.
+fn junit_like_repo() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (
+            "settings.gradle.kts",
+            "rootProject.name = \"junit-framework\"\ninclude(\"junit-jupiter-api\")\ninclude(\"junit-platform-launcher\")\ninclude(\"junit-vintage-engine\")\ninclude(\"junit-bom\")\ninclude(\"jupiter-tests\")\n",
+        ),
+        ("build.gradle.kts", "group = \"org.junit\"\n"),
+        (
+            "gradle/base/dsl-extensions/src/main/kotlin/junitbuild/extensions/ProjectExtensions.kt",
+            r#"package junitbuild.extensions
+val Project.javaModuleName: String
+    get() = toModuleName(name)
+private fun toModuleName(name: String) = "org.${name.replace('-', '.')}"
+val Project.artifactGroup: String
+    get() = toArtifactGroup(name)
+private fun toArtifactGroup(name: String) = when {
+    name.startsWith("junit-jupiter") -> "org.junit.jupiter"
+    name.startsWith("junit-platform") -> "org.junit.platform"
+    name.startsWith("junit-vintage") -> "org.junit.vintage"
+    else -> "org.junit"
+}
+"#,
+        ),
+        (
+            "gradle/plugins/common/src/main/kotlin/junitbuild.publishing-conventions.gradle.kts",
+            "plugins {\n\t`maven-publish`\n}\ngroup = buildParameters.publishing.group.getOrElse(artifactGroup)\n",
+        ),
+        (
+            "junit-jupiter-api/build.gradle.kts",
+            "plugins { id(\"junitbuild.publishing-conventions\") }\n",
+        ),
+        (
+            "junit-platform-launcher/build.gradle.kts",
+            "plugins { id(\"junitbuild.publishing-conventions\") }\n",
+        ),
+        (
+            "junit-vintage-engine/build.gradle.kts",
+            "plugins { id(\"junitbuild.publishing-conventions\") }\ndependencies {\n  implementation(\"org.junit.platform:junit-platform-launcher:1.0\")\n}\n",
+        ),
+        (
+            "junit-bom/build.gradle.kts",
+            "plugins { id(\"junitbuild.publishing-conventions\") }\n",
+        ),
+        (
+            "jupiter-tests/build.gradle.kts",
+            "plugins { id(\"junitbuild.publishing-conventions\") }\ndependencies { testImplementation(projects.junitJupiterApi) }\n",
+        ),
+    ]
+}
+
+#[test]
+fn gradle_group_from_build_logic_name_rule() {
+    let out = run(&junit_like_repo());
+    let names: Vec<String> = pubs(&out).into_iter().map(|p| p.0).collect();
+    for want in [
+        "org.junit.jupiter:junit-jupiter-api",
+        "org.junit.platform:junit-platform-launcher",
+        "org.junit.vintage:junit-vintage-engine",
+        "org.junit:junit-bom",
+    ] {
+        assert!(names.iter().any(|n| n == want), "{want} missing: {names:?}");
+    }
+    assert!(!names.iter().any(|n| n == "org.junit:junit-jupiter-api"));
+    // The rule replaced the fallback: no "may be wrong" warning remains.
+    assert!(!has_diag(
+        &out,
+        DiagCode::UnevaluatedExpression,
+        "through a fallback group"
+    ));
+    // In-repo coordinate dependencies resolve against the rule's group.
+    let d = deps(
+        &out,
+        "junit-vintage-engine/build.gradle.kts",
+        "org.junit.platform:junit-platform-launcher",
+    );
+    assert_eq!(d.len(), 1);
+    assert!(matches!(d[0].target, Resolution::InternalResolved { .. }));
+}
+
+#[test]
+fn name_rule_rejects_non_literal_tables() {
+    let rules = gradle::scan_name_rules(
+        "val Project.g: String get() = f(name)\nfun f(name: String) = when {\n  name.startsWith(\"a\") -> \"x.a\"\n  name.length > 3 -> \"x.long\"\n  else -> \"x\"\n}\nval Project.h get() = when { name == \"b\" || name.endsWith(\"-c\") -> \"y\" }\n",
+        64,
+    );
+    assert!(
+        !rules.contains_key("g"),
+        "a computed condition rejects the table"
+    );
+    let h = rules.get("h").expect("literal table kept");
+    assert_eq!(h.apply("b"), Some("y".to_string()));
+    assert_eq!(h.apply("z-c"), Some("y".to_string()));
+    assert_eq!(h.apply("z"), None);
+    assert!(gradle::is_build_logic_kotlin(
+        "gradle/base/x/src/main/kotlin/a/B.kt"
+    ));
+    assert!(gradle::is_build_logic_kotlin(
+        "build-logic/src/main/kotlin/B.kt"
+    ));
+    assert!(!gradle::is_build_logic_kotlin("core/src/main/kotlin/B.kt"));
+    assert!(!gradle::is_build_logic_kotlin(
+        "gradle/src/test/kotlin/B.kt"
+    ));
+}
+
+#[test]
+fn utf8_bom_is_stripped_from_poms_and_catalogs() {
+    let pom = "\u{FEFF}<project><groupId>com.bom</groupId><artifactId>b</artifactId><version>1</version>\
+               <dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId><version>2</version></dependency></dependencies></project>";
+    let out = run(&[("bom8/pom.xml", pom)]);
+    assert_eq!(pubs(&out)[0].0, "com.bom:b");
+    assert_eq!(deps(&out, "bom8/pom.xml", "g:a").len(), 1);
+    assert!(!has_diag(&out, DiagCode::ParseError, ""));
+
+    let out = run(&[
+        (
+            "gradle/libs.versions.toml",
+            "\u{FEFF}[libraries]\nok = \"com.cat:ok:1.0\"\n",
+        ),
+        ("settings.gradle.kts", "rootProject.name = \"h4\"\n"),
+        (
+            "build.gradle.kts",
+            "group = \"h\"\ndependencies { implementation(libs.ok) }\n",
+        ),
+    ]);
+    let d = deps(&out, "build.gradle.kts", "com.cat:ok");
+    assert_eq!(d.len(), 1);
+    assert_eq!(d[0].target, Resolution::Pending);
+    assert!(!has_diag(&out, DiagCode::ParseError, ""));
+}
+
+#[test]
+fn every_dependency_fact_keeps_its_row_and_citation() {
+    let out = run(&[
+        (
+            "gradle/libs.versions.toml",
+            "[libraries]\nok = \"com.cat:ok:1.0\"\n",
+        ),
+        (
+            "settings.gradle.kts",
+            "rootProject.name = \"h3\"\ninclude(\"app\")\n",
+        ),
+        (
+            "app/build.gradle.kts",
+            "dependencies {\n  implementation(libs.ok)\n  testImplementation(libs.ok)\n  implementation(platform(libs.ok))\n\n  testImplementation(\"com.x:y:1\")\n  implementation(\"com.x:y:2\")\n}\n",
+        ),
+    ]);
+    let app = "app/build.gradle.kts";
+    let mut ok: Vec<(Option<u32>, Scope)> = deps(&out, app, "com.cat:ok")
+        .iter()
+        .map(|d| (d.provenance.line, d.scope))
+        .collect();
+    ok.sort();
+    assert_eq!(
+        ok,
+        [
+            (Some(2), Scope::Compile),
+            (Some(3), Scope::Test),
+            (Some(4), Scope::Import)
+        ]
+    );
+    let mut y: Vec<(Option<u32>, Scope, Option<&str>)> = deps(&out, app, "com.x:y")
+        .iter()
+        .map(|d| (d.provenance.line, d.scope, raw(d)))
+        .collect();
+    y.sort();
+    assert_eq!(
+        y,
+        [
+            (Some(6), Scope::Test, Some("1")),
+            (Some(7), Scope::Compile, Some("2"))
+        ]
+    );
+}
+
+#[test]
+fn gradle_only_publishing_projects_publish() {
+    // ktor-like: library projects reach a publishing plugin through
+    // conventions, internal/test projects do not.
+    let out = run(&[
+        (
+            "settings.gradle.kts",
+            "rootProject.name = \"k\"\ninclude(\":core\", \":core-tests\", \":demo-app\", \":catalog-lib\")\n",
+        ),
+        (
+            "gradle/libs.versions.toml",
+            "[plugins]\nvan = { id = \"com.vanniktech.maven.publish\", version = \"0.30.0\" }\n",
+        ),
+        (
+            "build.gradle.kts",
+            "group = \"io.k\"\nsubprojects { group = \"io.k\" }\n",
+        ),
+        (
+            "build-logic/src/main/kotlin/kb.kmp.gradle.kts",
+            "plugins { id(\"org.jetbrains.kotlin.multiplatform\") }\n",
+        ),
+        (
+            "build-logic/src/main/kotlin/kb.publish.gradle.kts",
+            "plugins { `maven-publish` }\npublishing { }\n",
+        ),
+        (
+            "build-logic/src/main/kotlin/kb.library.gradle.kts",
+            "plugins { id(\"kb.kmp\"); id(\"kb.publish\") }\n",
+        ),
+        (
+            "build-logic/src/main/kotlin/kb.internal.gradle.kts",
+            "plugins { id(\"kb.kmp\") }\n",
+        ),
+        ("build-logic/build.gradle.kts", "plugins { `kotlin-dsl` }\n"),
+        ("core/build.gradle.kts", "plugins { id(\"kb.library\") }\n"),
+        (
+            "core-tests/build.gradle.kts",
+            "plugins { id(\"kb.internal\") }\ndependencies { implementation(project(\":core\")) }\n",
+        ),
+        (
+            "demo-app/build.gradle.kts",
+            "plugins { id(\"com.android.application\") }\n",
+        ),
+        (
+            "catalog-lib/build.gradle.kts",
+            "plugins { alias(libs.plugins.van) }\n",
+        ),
+    ]);
+    let names: Vec<String> = pubs(&out).into_iter().map(|p| p.0).collect();
+    assert_eq!(names, ["io.k:catalog-lib", "io.k:core"]);
+    assert!(has_diag(
+        &out,
+        DiagCode::UnevaluatedExpression,
+        "project :core-tests applies no publishing plugin"
+    ));
+    // Internal project() links still resolve to the unpublished module.
+    let d = deps(&out, "core-tests/build.gradle.kts", "io.k:core");
+    assert!(matches!(d[0].target, Resolution::InternalResolved { .. }));
+
+    // Root `subprojects { apply(plugin = "maven-publish") }` publishes all.
+    let out = run(&[
+        ("settings.gradle", "include 'a', 'b'\n"),
+        (
+            "build.gradle",
+            "subprojects {\n  apply plugin: 'maven-publish'\n  group = 'io.s'\n}\n",
+        ),
+        ("a/build.gradle", "plugins { id 'java-library' }\n"),
+        ("b/build.gradle", "plugins { id 'java-library' }\n"),
+    ]);
+    let names: Vec<String> = pubs(&out).into_iter().map(|p| p.0).collect();
+    assert_eq!(names, ["io.s:a", "io.s:b"]);
+
+    // kotlinx.coroutines: `configure(subprojects.filter { ... }) {
+    // apply(plugin = "pub-conventions") }` from the root (filter unevaluated).
+    let out = run(&[
+        ("settings.gradle.kts", "include(\":c-core\", \":c-test\")\n"),
+        (
+            "build.gradle.kts",
+            "allprojects { group = \"io.c\" }\nconfigure(subprojects.filter { it.name != \"x\" }) {\n    apply(plugin = \"pub-conventions\")\n}\n",
+        ),
+        (
+            "buildSrc/src/main/kotlin/pub-conventions.gradle.kts",
+            "plugins { `maven-publish` }\n",
+        ),
+        ("buildSrc/build.gradle.kts", "plugins { `kotlin-dsl` }\n"),
+        (
+            "c-core/build.gradle.kts",
+            "plugins { id(\"pub-conventions\") }\n",
+        ),
+        ("c-test/build.gradle.kts", "plugins { kotlin(\"jvm\") }\n"),
+    ]);
+    let names: Vec<String> = pubs(&out).into_iter().map(|p| p.0).collect();
+    assert_eq!(names, ["io.c:c-core", "io.c:c-test"]);
+
+    // No visible publishing anywhere: libraries keep inferred coordinates,
+    // a Spring Boot application does not publish.
+    let out = run(&[
+        ("settings.gradle", "include 'lib', 'web'\n"),
+        ("build.gradle", "allprojects { group = 'io.n' }\n"),
+        ("lib/build.gradle", "plugins { id 'java-library' }\n"),
+        (
+            "web/build.gradle",
+            "plugins { id 'org.springframework.boot' version '3.3.0' }\n",
+        ),
+    ]);
+    let names: Vec<String> = pubs(&out).into_iter().map(|p| p.0).collect();
+    assert_eq!(names, ["io.n:lib"]);
+}
+
+#[test]
+fn malformed_jvm_coordinates_are_not_coordinates() {
+    let out = run(&[
+        ("settings.gradle", "rootProject.name = 'g'\n"),
+        (
+            "build.gradle",
+            "group = 'io.g'\ndependencies {\n  implementation \"a:b:c:d:e:f:g\"\n}\n",
+        ),
+    ]);
+    let d: Vec<_> = out
+        .dependencies
+        .iter()
+        .filter(|d| d.raw_name.contains("a:b:c:d"))
+        .collect();
+    assert_eq!(d.len(), 1);
+    assert!(
+        matches!(&d[0].target, Resolution::Unresolved { reason } if reason.contains("not group:artifact")),
+        "{:?}",
+        d[0].target
+    );
+
+    // XML entity references stay literal (no DTD processing) and never
+    // make a publication version or coordinate.
+    let pom = "<?xml version=\"1.0\"?>\n<!DOCTYPE project [<!ENTITY e11 \"1.0\"><!ENTITY g \"x\">]>\n<project><groupId>h.bomb</groupId><artifactId>bomb</artifactId><version>&e11;</version></project>\n";
+    let out = run(&[("pom.xml", pom)]);
+    assert_eq!(
+        pubs(&out),
+        [("h.bomb:bomb".to_string(), None, Confidence::Exact)]
+    );
+    assert!(has_diag(
+        &out,
+        DiagCode::UnevaluatedExpression,
+        "unexpanded reference"
+    ));
+    let pom =
+        "<project><groupId>&g;</groupId><artifactId>x</artifactId><version>1</version></project>\n";
+    assert!(run(&[("pom.xml", pom)]).publications.is_empty());
+}
+
+/// JUnit shape: the publishing convention is applied only under
+/// `if (project.isMavenized)`, and the settings include helper passes
+/// `mavenized = true` for the published projects only (default `false`).
+fn conditional_publishing_repo() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (
+            "settings.gradle.kts",
+            r#"rootProject.name = "jf"
+run {
+    fun includeProject(name: String, mavenized: Boolean = false, modular: Boolean = false) {
+        include(name)
+        project(rootDir.resolve(name)).buildFileName = "${name}.gradle.kts"
+    }
+    includeProject("documentation")
+    includeProject("jf-api", mavenized = true, modular = true)
+    includeProject("jf-engine", modular = false, mavenized = true)
+    includeProject("platform-tests")
+    includeProject("jf-positional", true)
+    includeProject("jf-computed", mavenized = isRelease)
+}
+"#,
+        ),
+        ("build.gradle.kts", "group = \"org.jf\"\n"),
+        (
+            "gradle/plugins/src/main/kotlin/jf.publishing-conventions.gradle.kts",
+            "plugins { `maven-publish` }\npublishing { }\n",
+        ),
+        (
+            "gradle/plugins/src/main/kotlin/jf.java-library-conventions.gradle.kts",
+            r#"plugins { `java-library` }
+if (project.isMavenized) {
+    apply(plugin = "jf.publishing-conventions")
+}
+"#,
+        ),
+        (
+            "jf-api/jf-api.gradle.kts",
+            "plugins { id(\"jf.java-library-conventions\") }\n",
+        ),
+        (
+            "jf-engine/jf-engine.gradle.kts",
+            "plugins { id(\"jf.java-library-conventions\") }\ndependencies { api(project(\":jf-api\")) }\n",
+        ),
+        (
+            "documentation/documentation.gradle.kts",
+            "plugins { id(\"jf.java-library-conventions\") }\ndependencies { implementation(project(\":jf-api\")) }\n",
+        ),
+        (
+            "platform-tests/platform-tests.gradle.kts",
+            "plugins { id(\"jf.java-library-conventions\") }\n",
+        ),
+        // A positional or computed flag settles nothing: these publish.
+        (
+            "jf-positional/jf-positional.gradle.kts",
+            "plugins { id(\"jf.java-library-conventions\") }\n",
+        ),
+        (
+            "jf-computed/jf-computed.gradle.kts",
+            "plugins { id(\"jf.java-library-conventions\") }\n",
+        ),
+    ]
+}
+
+#[test]
+fn conditional_publishing_is_settled_by_the_settings_helper() {
+    let out = run(&conditional_publishing_repo());
+    let names: Vec<String> = pubs(&out).into_iter().map(|p| p.0).collect();
+    assert_eq!(
+        names,
+        [
+            "org.jf:jf-api",
+            "org.jf:jf-computed",
+            "org.jf:jf-engine",
+            "org.jf:jf-positional"
+        ]
+    );
+    for p in [":documentation", ":platform-tests"] {
+        assert!(
+            out.diagnostics
+                .iter()
+                .any(|d| d.message.starts_with(&format!("project {p}: "))
+                    && d.message.contains("only under `if (project.isMavenized)`")
+                    && d.message
+                        .contains("leaves `mavenized` false (settings.gradle.kts#L")
+                    && d.message.ends_with("; no publication")),
+            "{p}: {:#?}",
+            out.diagnostics
+        );
+    }
+    // Unpublished projects keep their in-repo links.
+    let d = one(
+        &out,
+        "documentation/documentation.gradle.kts",
+        "org.jf:jf-api",
+    );
+    assert!(matches!(d.target, Resolution::InternalResolved { .. }));
+    assert_robust(&conditional_publishing_repo());
+}
+
+#[test]
+fn unsettled_conditions_fall_back_to_the_project_name() {
+    // The condition is not a helper flag: libraries keep publishing, a
+    // benchmarks project does not, an unconditional route always wins.
+    let out = run(&[
+        (
+            "settings.gradle.kts",
+            "rootProject.name = \"c\"\ninclude(\":lib\", \":lib-benchmarks\", \":lib-test\", \":direct-benchmarks\")\n",
+        ),
+        ("build.gradle.kts", "group = \"io.c\"\n"),
+        (
+            "buildSrc/src/main/kotlin/c.publish.gradle.kts",
+            "plugins { `maven-publish` }\n",
+        ),
+        (
+            "buildSrc/src/main/kotlin/c.lib.gradle.kts",
+            "if (System.getenv(\"RELEASE\") != null) {\n    apply(plugin = \"c.publish\")\n}\n",
+        ),
+        ("lib/build.gradle.kts", "plugins { id(\"c.lib\") }\n"),
+        (
+            "lib-benchmarks/build.gradle.kts",
+            "plugins { id(\"c.lib\") }\n",
+        ),
+        ("lib-test/build.gradle.kts", "plugins { id(\"c.lib\") }\n"),
+        (
+            "direct-benchmarks/build.gradle.kts",
+            "plugins { id(\"c.lib\"); id(\"c.publish\") }\n",
+        ),
+    ]);
+    let names: Vec<String> = pubs(&out).into_iter().map(|p| p.0).collect();
+    assert_eq!(
+        names,
+        ["io.c:direct-benchmarks", "io.c:lib", "io.c:lib-test"]
+    );
+    assert!(has_diag(
+        &out,
+        DiagCode::UnevaluatedExpression,
+        "project :lib-benchmarks: publishing is applied only under `if (System.getenv(\"RELEASE\")!=null)`, which is not evaluated"
+    ));
+}
+
+#[test]
+fn cross_project_dependency_blocks_reach_the_projects_they_configure() {
+    // kotlinx.coroutines shape: the root adds the core module to every
+    // other subproject, naming it through a build-logic constant.
+    let spec = [
+        (
+            "settings.gradle.kts",
+            "rootProject.name = \"kx\"\ninclude(\":kx-core\", \":kx-io\", \":kx-bom\")\n",
+        ),
+        (
+            "build.gradle.kts",
+            r#"allprojects {
+    group = "org.kx"
+    dependencies { "implementation"("org.all:everywhere:1") }
+}
+subprojects {
+    dependencies { testImplementation("junit:junit:4.13") }
+}
+configure(subprojects.filter { !sourceless.contains(it.name) && it.name != coreModule }) {
+    dependencies { add("api", project(":$coreModule")) }
+}
+configure(listOf(project(":kx-io"))) {
+    dependencies { implementation("org.opaque:target:1") }
+}
+dependencies { implementation("org.root:own:1") }
+"#,
+        ),
+        (
+            "buildSrc/src/main/kotlin/Projects.kt",
+            r#"val coreModule = "kx-core"
+val sourceless = setOf("kx", "kx-bom")
+fun local() { val shadow = "nope" }
+"#,
+        ),
+        ("kx-core/build.gradle.kts", "\n"),
+        ("kx-io/build.gradle.kts", "\n"),
+        ("kx-bom/build.gradle.kts", "\n"),
+    ];
+    let out = run(&spec);
+    let core = module(&out, "kx-core/build.gradle.kts");
+    let on = |manifest: &str, coord: &str| deps(&out, manifest, coord).len();
+    // The core reference resolves, sits on kx-io only (core and the
+    // sourceless bom are filtered out) and cites the root script.
+    let d = one(&out, "kx-io/build.gradle.kts", "org.kx:kx-core");
+    assert_eq!(
+        (d.scope, &d.target),
+        (
+            Scope::Compile,
+            &Resolution::InternalResolved { module: core }
+        )
+    );
+    assert_eq!(
+        (d.provenance.path.as_str(), d.provenance.line),
+        ("build.gradle.kts", Some(9))
+    );
+    assert_eq!(on("kx-core/build.gradle.kts", "org.kx:kx-core"), 0);
+    assert_eq!(on("kx-bom/build.gradle.kts", "org.kx:kx-core"), 0);
+    assert_eq!(on("build.gradle.kts", "org.kx:kx-core"), 0);
+    // `subprojects {}` reaches every subproject but not the root;
+    // `allprojects {}` reaches the root too.
+    for m in ["kx-core", "kx-io", "kx-bom"] {
+        let manifest = format!("{m}/build.gradle.kts");
+        assert_eq!(on(&manifest, "junit:junit"), 1, "{m}");
+        assert_eq!(on(&manifest, "org.all:everywhere"), 1, "{m}");
+        assert_eq!(on(&manifest, "org.root:own"), 0, "{m}");
+    }
+    assert_eq!(on("build.gradle.kts", "junit:junit"), 0);
+    assert_eq!(on("build.gradle.kts", "org.all:everywhere"), 1);
+    assert_eq!(on("build.gradle.kts", "org.root:own"), 1);
+    // An opaque `configure(...)` target keeps the row on the root.
+    assert_eq!(on("build.gradle.kts", "org.opaque:target"), 1);
+    assert_eq!(on("kx-io/build.gradle.kts", "org.opaque:target"), 0);
+    assert_robust(&spec);
+}
+
+#[test]
+fn cross_project_blocks_with_no_reachable_project_stay_on_the_root() {
+    let out = run(&[
+        ("settings.gradle.kts", "rootProject.name = \"solo\"\n"),
+        (
+            "build.gradle.kts",
+            "subprojects {\n    dependencies { implementation(\"org.x:y:1\") }\n}\ndependencies {\n    implementation(project(\":$shadow\"))\n    implementation(project(\":$shared\"))\n}\n",
+        ),
+        (
+            "buildSrc/src/main/kotlin/A.kt",
+            "val shared = \"a\"\nfun f() { val shadow = \"nope\" }\n",
+        ),
+        ("buildSrc/src/main/kotlin/B.kt", "val shared = \"b\"\n"),
+    ]);
+    assert_eq!(deps(&out, "build.gradle.kts", "org.x:y").len(), 1);
+    // Only top-level constants with one value resolve: `shadow` is a
+    // function local, and `shared` has two conflicting values.
+    for name in ["shadow", "shared"] {
+        let raw = format!("project(\":${name}\")");
+        let d = out
+            .dependencies
+            .iter()
+            .find(|d| d.raw_name == raw)
+            .unwrap_or_else(|| panic!("{raw}: {:#?}", out.dependencies));
+        assert_eq!(
+            d.target,
+            Resolution::Unresolved {
+                reason: format!("project path needs evaluation: ${{{name}}}")
+            }
+        );
+    }
+}
+
+#[test]
+fn publishing_filters_rule_out_literal_name_sets() {
+    // kotlinx.coroutines shape: `configure(subprojects.filter { ... })`
+    // applies the publishing convention, minus a literal build-logic set.
+    let spec = [
+        (
+            "settings.gradle.kts",
+            "rootProject.name = \"kx\"\ninclude(\":kx-core\", \":kx-test\", \":test-utils\", \":benchmarks\", \":other\")\n",
+        ),
+        (
+            "build.gradle.kts",
+            r#"allprojects { group = "org.kx" }
+configure(subprojects.filter {
+    !unpublished.contains(it.name) && it.name != coreModule && it.name != "other"
+}) {
+    apply(plugin = "pub-conventions")
+}
+"#,
+        ),
+        (
+            "buildSrc/src/main/kotlin/Projects.kt",
+            r#"val coreModule = "kx-core"
+val testUtilsModule = "test-utils"
+// Not published
+val unpublished = setOf("kx", "benchmarks", testUtilsModule)
+"#,
+        ),
+        (
+            "buildSrc/src/main/kotlin/pub-conventions.gradle.kts",
+            "plugins { id(\"maven-publish\") }\n",
+        ),
+        // The core module applies the convention itself.
+        (
+            "kx-core/build.gradle.kts",
+            "plugins { id(\"pub-conventions\") }\n",
+        ),
+        (
+            "kx-test/build.gradle.kts",
+            "dependencies { api(project(\":kx-core\")) }\n",
+        ),
+        (
+            "test-utils/build.gradle.kts",
+            "dependencies { api(project(\":kx-core\")) }\n",
+        ),
+        (
+            "benchmarks/build.gradle.kts",
+            "dependencies { implementation(project(\":kx-core\")) }\n",
+        ),
+        ("other/build.gradle.kts", "\n"),
+    ];
+    let out = run(&spec);
+    let names: Vec<String> = pubs(&out).into_iter().map(|p| p.0).collect();
+    assert_eq!(names, ["org.kx:kx-core", "org.kx:kx-test"]);
+    // (`benchmarks/` is an example-role directory and never publishes.)
+    assert!(has_diag(
+        &out,
+        DiagCode::UnevaluatedExpression,
+        "project :test-utils: listed in the build-logic name set `unpublished`"
+    ));
+    assert!(has_diag(
+        &out,
+        DiagCode::UnevaluatedExpression,
+        "project :other: excluded by name"
+    ));
+    // An `||` makes the filter opaque: nothing is ruled out.
+    let mut opaque = spec.to_vec();
+    opaque[1].1 = "allprojects { group = \"org.kx\" }\nconfigure(subprojects.filter { !unpublished.contains(it.name) || it.name == \"x\" }) {\n    apply(plugin = \"pub-conventions\")\n}\n";
+    let names: Vec<String> = pubs(&run(&opaque)).into_iter().map(|p| p.0).collect();
+    assert_eq!(
+        names,
+        [
+            "org.kx:kx-core",
+            "org.kx:kx-test",
+            "org.kx:other",
+            "org.kx:test-utils"
+        ]
+    );
+    assert_robust(&spec);
+}
+
+const DEPLOY_SKIP_PARENT: &str = r#"<project>
+  <groupId>org.r</groupId>
+  <artifactId>demos</artifactId>
+  <version>1.0</version>
+  <packaging>pom</packaging>
+  <properties>
+    <maven.deploy.skip>true</maven.deploy.skip>
+  </properties>
+  <modules>
+    <module>snippets</module>
+    <module>shipped</module>
+  </modules>
+</project>
+"#;
+
+#[test]
+fn maven_deploy_skip_keeps_modules_unpublished() {
+    let child = |a: &str, extra: &str| {
+        format!(
+            "<project>\n  <parent><groupId>org.r</groupId><artifactId>demos</artifactId><version>1.0</version></parent>\n  <artifactId>{a}</artifactId>\n  {extra}\n</project>\n"
+        )
+    };
+    let snippets = child("snippets", "");
+    let shipped = child(
+        "shipped",
+        "<properties><maven.deploy.skip>false</maven.deploy.skip></properties>",
+    );
+    let out = run(&[
+        ("demos/pom.xml", DEPLOY_SKIP_PARENT),
+        ("demos/snippets/pom.xml", &snippets),
+        ("demos/shipped/pom.xml", &shipped),
+    ]);
+    let names: Vec<String> = pubs(&out).into_iter().map(|p| p.0).collect();
+    assert_eq!(names, ["org.r:shipped"]);
+    // A deployer that is not maven-deploy-plugin may ignore the property.
+    let staged = DEPLOY_SKIP_PARENT.replace(
+        "</modules>",
+        "</modules>\n  <build><plugins><plugin><groupId>org.sonatype.central</groupId><artifactId>central-publishing-maven-plugin</artifactId></plugin></plugins></build>",
+    );
+    let out2 = run(&[
+        ("demos/pom.xml", &staged),
+        ("demos/snippets/pom.xml", &snippets),
+    ]);
+    assert_eq!(pubs(&out2).len(), 2);
+    let skipped = out
+        .diagnostics
+        .iter()
+        .filter(|d| {
+            d.message.starts_with("maven.deploy.skip is true")
+                && d.message.ends_with("; no publication")
+        })
+        .map(|d| d.provenance.path.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(skipped, ["demos/pom.xml", "demos/snippets/pom.xml"]);
+}
+
+#[test]
+fn computed_add_configurations_are_kept_as_other() {
+    let out = run(&[
+        ("settings.gradle.kts", "rootProject.name = \"a\"\n"),
+        (
+            "build.gradle.kts",
+            "dependencies {\n  add(\"implementation\", \"g:lit:1\")\n  add(runtimeOnly.name, \"g:computed:1\")\n  addProvider(\"testRuntimeOnly\", \"g:prov:1\")\n}\n",
+        ),
+    ]);
+    assert_eq!(one(&out, "build.gradle.kts", "g:lit").scope, Scope::Compile);
+    assert_eq!(
+        one(&out, "build.gradle.kts", "g:computed").scope,
+        Scope::Other
+    );
+    assert_eq!(one(&out, "build.gradle.kts", "g:prov").scope, Scope::Test);
+    assert!(has_diag(
+        &out,
+        DiagCode::UnevaluatedExpression,
+        "configuration \"<computed: runtimeOnly.name>\""
+    ));
+}
+
+#[test]
+fn project_names_that_look_unpublished() {
+    for n in [
+        "documentation",
+        "jupiter-tests",
+        "lib-benchmarks",
+        "my_samples",
+        "x.jmh",
+        "docs",
+    ] {
+        assert!(gradle::looks_unpublished(n), "{n}");
+    }
+    for n in [
+        "kotlinx-coroutines-test",
+        "tokio-test",
+        "junit-platform-testkit",
+        "testing",
+        "lib",
+    ] {
+        assert!(!gradle::looks_unpublished(n), "{n}");
+    }
+}
+
+#[test]
+fn gradle_task_groups_are_not_project_groups() {
+    // caffeine: convention plugins set task groups inside element-scoped
+    // blocks (`tasks.withType<T>().configureEach { group = "PMD" }`); the
+    // project group comes from `base`'s `if (project != rootProject)`.
+    let out = run(&[
+        (
+            "settings.gradle.kts",
+            "rootProject.name = \"c\"\ninclude(\"caffeine\", \"jcache\")\n",
+        ),
+        ("build.gradle.kts", "plugins { `maven-publish` }\n"),
+        (
+            "gradle/plugins/build.gradle.kts",
+            "plugins { `kotlin-dsl` }\n",
+        ),
+        (
+            "gradle/plugins/src/main/kotlin/pmd.c.gradle.kts",
+            "plugins { pmd }\ntasks.register(\"pmd\") {\n  group = \"PMD\"\n}\n\
+             tasks.withType<Pmd>().configureEach {\n  group = \"PMD\"\n  version = \"9\"\n}\n",
+        ),
+        (
+            "gradle/plugins/src/main/kotlin/jmh.c.gradle.kts",
+            "tasks.withType<JmhTask>().configureEach {\n  group = \"Benchmarks\"\n}\n",
+        ),
+        (
+            "gradle/plugins/src/main/kotlin/base.c.gradle.kts",
+            "if (project != rootProject) {\n  group = \"com.github.c\"\n}\n",
+        ),
+        (
+            "gradle/plugins/src/main/kotlin/lib.c.gradle.kts",
+            "plugins {\n  `java-library`\n  `maven-publish`\n  id(\"pmd.c\")\n  id(\"jmh.c\")\n  id(\"base.c\")\n}\npublishing { }\n",
+        ),
+        ("caffeine/build.gradle.kts", "plugins { id(\"lib.c\") }\n"),
+        ("jcache/build.gradle.kts", "plugins { id(\"lib.c\") }\n"),
+    ]);
+    let names: Vec<String> = pubs(&out).into_iter().map(|p| p.0).collect();
+    assert_eq!(names, ["com.github.c:caffeine", "com.github.c:jcache"]);
+    assert!(
+        pubs(&out).iter().all(|p| p.1.is_none()),
+        "task version leaked"
+    );
+
+    // kafka: `configure(checkstyleMain) { group = 'Verification' }` inside
+    // `subprojects {}` configures a task; `configure(javaProjects)` names
+    // projects and still sets the group.
+    let out = run(&[
+        ("settings.gradle", "include 'clients', 'server'\n"),
+        (
+            "build.gradle",
+            "subprojects {\n  apply plugin: 'maven-publish'\n  configure(checkstyleMain) {\n    group = 'Verification'\n  }\n  group = 'org.apache.k'\n}\n",
+        ),
+        ("clients/build.gradle", "plugins { id 'java-library' }\n"),
+        ("server/build.gradle", "plugins { id 'java-library' }\n"),
+    ]);
+    let names: Vec<String> = pubs(&out).into_iter().map(|p| p.0).collect();
+    assert_eq!(names, ["org.apache.k:clients", "org.apache.k:server"]);
+    let out = run(&[
+        ("settings.gradle", "include 'a'\n"),
+        (
+            "build.gradle",
+            "def javaProjects = subprojects\nconfigure(javaProjects) {\n  apply plugin: 'maven-publish'\n  group = 'io.j'\n}\n",
+        ),
+        ("a/build.gradle", "plugins { id 'java-library' }\n"),
+    ]);
+    let names: Vec<String> = pubs(&out).into_iter().map(|p| p.0).collect();
+    assert_eq!(names, ["io.j:a"]);
+
+    // A group no Maven id can have (a task group with a space) never
+    // publishes, even when it is the only candidate.
+    let out = run(&[
+        ("settings.gradle", "include 'a'\n"),
+        (
+            "build.gradle",
+            "subprojects {\n  apply plugin: 'maven-publish'\n  group = 'Coverage reports'\n}\n",
+        ),
+        ("a/build.gradle", "plugins { id 'java-library' }\n"),
+    ]);
+    assert!(pubs(&out).is_empty(), "{:?}", pubs(&out));
+    assert!(has_diag(
+        &out,
+        DiagCode::UnevaluatedExpression,
+        "has no valid Maven coordinate"
+    ));
+}
+
+#[test]
+fn maven_tycho_units_do_not_publish() {
+    // dbeaver-like: a Tycho build whose plugins, features and p2 update
+    // site are POM modules. Only the parent (packaging pom) and a plain jar
+    // are Maven artifacts; links between the modules still resolve.
+    let parent = "<project><groupId>org.t</groupId><artifactId>t-parent</artifactId>\
+        <version>1.0</version><packaging>pom</packaging>\
+        <modules><module>plugin</module><module>feature</module><module>site</module>\
+        <module>lib</module></modules></project>";
+    let child = |a: &str, k: &str, deps: &str| {
+        format!(
+            "<project><parent><groupId>org.t</groupId><artifactId>t-parent</artifactId>\
+             <version>1.0</version></parent><artifactId>{a}</artifactId>\
+             <packaging>{k}</packaging>{deps}</project>"
+        )
+    };
+    let plugin = child("org.t.core", "eclipse-plugin", "");
+    let feature = child(
+        "org.t.feature",
+        " eclipse-feature ",
+        "<dependencies><dependency><groupId>org.t</groupId>\
+         <artifactId>org.t.core</artifactId><version>1.0</version></dependency></dependencies>",
+    );
+    let site = child("org.t.updateSite", "eclipse-repository", "");
+    let lib = child("t-lib", "jar", "");
+    let out = run(&[
+        ("pom.xml", parent),
+        ("plugin/pom.xml", &plugin),
+        ("feature/pom.xml", &feature),
+        ("site/pom.xml", &site),
+        ("lib/pom.xml", &lib),
+    ]);
+    let names: Vec<String> = pubs(&out).into_iter().map(|p| p.0).collect();
+    assert_eq!(names, ["org.t:t-lib", "org.t:t-parent"]);
+    assert!(has_diag(
+        &out,
+        DiagCode::UnevaluatedExpression,
+        "packaging eclipse-repository is an Eclipse Tycho (p2) unit"
+    ));
+    let d = deps(&out, "feature/pom.xml", "org.t:org.t.core");
+    assert!(
+        matches!(d[0].target, Resolution::InternalResolved { .. }),
+        "{:?}",
+        d[0].target
+    );
+}
+
+// ------------------------------------------------- citations name the fact
+
+use crate::audit::assert_cites_name;
+
+#[test]
+fn gradle_publications_cite_the_line_that_names_the_artifact() {
+    let spec = [
+        (
+            "settings.gradle.kts",
+            r#"rootProject.name = "demo"
+include(":core")
+include(":ext")
+fun module(path: String) {
+    val name = path.substringAfterLast("/")
+    include(name)
+    project(":$name").projectDir = file(path)
+}
+module("integration/guava")
+include(":old")
+project(":old").name = "renamed"
+projects {
+    +"dsl-only"
+}
+"#,
+        ),
+        (
+            "build.gradle.kts",
+            r#"allprojects {
+    group = "com.demo"
+    version = "1.0"
+}
+subprojects {
+    apply(plugin = "maven-publish")
+}
+"#,
+        ),
+        (
+            "core/build.gradle.kts",
+            r#"dependencies {
+    api(
+        "com.squareup.okio:okio:3.9.0"
+    )
+}
+"#,
+        ),
+        (
+            "ext/gradle.properties",
+            "# artifact\nPOM_ARTIFACT_ID=demo-ext\n",
+        ),
+        (
+            "ext/build.gradle.kts",
+            "dependencies { api(project(\":core\")) }\n",
+        ),
+        (
+            "integration/guava/build.gradle.kts",
+            "base {\n    archivesName = \"demo-guava\"\n}\n",
+        ),
+        ("old/build.gradle.kts", "\n"),
+        ("dsl-only/build.gradle.kts", "\n"),
+    ];
+    let out = run(&spec);
+    let cite = |coord: &str| {
+        let p = out
+            .publications
+            .iter()
+            .find(|p| p.coordinate.name == coord)
+            .unwrap_or_else(|| panic!("no {coord}: {:#?}", out.publications));
+        (p.provenance.path.as_str(), p.provenance.line)
+    };
+    assert_eq!(cite("com.demo:core"), ("settings.gradle.kts", Some(2)));
+    assert_eq!(
+        cite("com.demo:demo-ext"),
+        ("ext/gradle.properties", Some(2))
+    );
+    assert_eq!(
+        cite("com.demo:demo-guava"),
+        ("integration/guava/build.gradle.kts", Some(2))
+    );
+    assert_eq!(cite("com.demo:renamed"), ("settings.gradle.kts", Some(11)));
+    assert_eq!(cite("com.demo:dsl-only"), ("settings.gradle.kts", Some(13)));
+    // A call split over lines cites the notation, not `api(`.
+    assert_eq!(
+        one(&out, "core/build.gradle.kts", "com.squareup.okio:okio")
+            .provenance
+            .line,
+        Some(3)
+    );
+    // 7 publications and dependencies, 6 modules (settings lines).
+    assert_eq!(assert_cites_name(&spec, &out, |_, _| false), 13);
+}
+
+/// Two projects with the same leaf name, declared by a two-argument
+/// helper (compose-multiplatform `html/`): each cites the line holding its
+/// own directory, never the other project's line; a project that no line
+/// tells apart stays file-only.
+#[test]
+fn gradle_shared_leaf_names_cite_their_own_settings_line() {
+    let spec = [
+        (
+            "settings.gradle.kts",
+            r#"rootProject.name = "web"
+fun module(name: String, path: String) {
+    include(name)
+    project(name).projectDir = rootDir.resolve(path)
+}
+module(":html-core", "core")
+module(":html-svg", "svg")
+module(":html-core-eap", "eap/core")
+module(":html-svg-eap", "eap/svg")
+module(":runtime", "runtime")
+module(":runtime-eap", "eap/runtime")
+module(":serialization-eap", "eap/serialization")
+"#,
+        ),
+        (
+            "build.gradle.kts",
+            "subprojects {\n    group = \"org.web\"\n    apply(plugin = \"maven-publish\")\n}\n",
+        ),
+        ("core/build.gradle.kts", "\n"),
+        ("eap/core/build.gradle.kts", "\n"),
+        ("svg/build.gradle.kts", "\n"),
+        ("eap/svg/build.gradle.kts", "\n"),
+        ("runtime/build.gradle.kts", "\n"),
+        ("eap/runtime/build.gradle.kts", "\n"),
+        ("eap/serialization/build.gradle.kts", "\n"),
+    ];
+    let out = run(&spec);
+    let cites: std::collections::BTreeMap<&str, Option<u32>> = out
+        .publications
+        .iter()
+        .map(|p| {
+            (
+                out.modules[p.module.0 as usize].path.as_str(),
+                p.provenance.line,
+            )
+        })
+        .collect();
+    assert_eq!(cites.get("core"), Some(&Some(6)), "{cites:?}");
+    assert_eq!(cites.get("svg"), Some(&Some(7)), "{cites:?}");
+    assert_eq!(cites.get("eap/core"), Some(&Some(8)), "{cites:?}");
+    assert_eq!(cites.get("eap/svg"), Some(&Some(9)), "{cites:?}");
+    // The first argument equals the leaf for `runtime`, not for its eap twin.
+    assert_eq!(cites.get("runtime"), Some(&Some(10)), "{cites:?}");
+    assert_eq!(cites.get("eap/runtime"), Some(&Some(11)), "{cites:?}");
+    // A unique leaf that no literal names whole: its directory's line.
+    assert_eq!(cites.get("eap/serialization"), Some(&Some(12)), "{cites:?}");
+    assert_eq!(assert_cites_name(&spec, &out, |_, _| false), 15);
+}
+
+#[test]
+fn gradle_fixture_repos_cite_named_lines() {
+    for spec in [groovy_repo(), kotlin_repo(), junit_like_repo()] {
+        let out = run(&spec);
+        assert!(assert_cites_name(&spec, &out, |_, _| false) > 0);
+    }
+}
+
+#[test]
+fn maven_fixture_repos_cite_named_lines() {
+    // POM facts cite the `<artifactId>` line, not `<project>`,
+    // `<dependency>` or `<plugin>`.
+    let pom_specs: Vec<Vec<(&str, &str)>> = vec![
+        maven_repo(),
+        vec![("pom.xml", PLUGIN_DEPS_POM)],
+        vec![("pom.xml", REPORTING_POM)],
+    ];
+    for spec in pom_specs {
+        let out = run(&spec);
+        assert!(assert_cites_name(&spec, &out, |_, _| false) > 0);
+    }
+}
+
+// ------------------------------------------------- published_form (Maven)
+
+mod published_form {
+    use super::*;
+    use crate::model::{PublishedForm, PublishedHow, published_why as why};
+
+    fn pom(build: &str, deps: &str, extra: &str) -> String {
+        format!(
+            r#"<project>
+  <groupId>org.ex</groupId><artifactId>agg</artifactId><version>1</version>
+  <dependencies>{deps}</dependencies>
+  <build><plugins>{build}</plugins></build>
+  {extra}
+</project>"#
+        )
+    }
+
+    const DEPS: &str = r#"
+    <dependency><groupId>org.ex</groupId><artifactId>impl</artifactId><version>1</version></dependency>
+    <dependency><groupId>org.other</groupId><artifactId>kept</artifactId><version>1</version></dependency>
+    <dependency><groupId>org.ex</groupId><artifactId>prov</artifactId><version>1</version><scope>provided</scope></dependency>
+    <dependency><groupId>junit</groupId><artifactId>junit</artifactId><version>4</version><scope>test</scope></dependency>"#;
+
+    fn shade(cfg: &str, exec_extra: &str) -> String {
+        format!(
+            r#"<plugin><artifactId>maven-shade-plugin</artifactId>
+  <executions><execution>{exec_extra}<goals><goal>shade</goal></goals></execution></executions>
+  <configuration>{cfg}</configuration></plugin>"#
+        )
+    }
+
+    fn verdict(
+        out: &ParseOutput,
+        coord: &str,
+    ) -> (PublishedForm, Option<PublishedHow>, Option<String>) {
+        let d = one(out, "pom.xml", coord);
+        let p = d.published.as_ref().expect("publishable row has a verdict");
+        (p.form, p.how, p.why.clone())
+    }
+
+    const INCLUDE_EX: &str =
+        "<artifactSet><includes><include>org.ex:*</include></includes></artifactSet>";
+
+    #[test]
+    fn shade_with_reduced_pom_bundles_the_artifact_set() {
+        let out = run(&[("pom.xml", &pom(&shade(INCLUDE_EX, ""), DEPS, ""))]);
+        assert_eq!(
+            verdict(&out, "org.ex:impl"),
+            (
+                PublishedForm::Differs,
+                Some(PublishedHow::Bundled),
+                Some(why::SHADE_REDUCED_POM.into())
+            )
+        );
+        // Outside the artifact set, and provided: kept.
+        assert_eq!(verdict(&out, "org.other:kept").0, PublishedForm::Confirmed);
+        assert_eq!(verdict(&out, "org.ex:prov").0, PublishedForm::Confirmed);
+        // Test rows never carry a verdict.
+        assert!(one(&out, "pom.xml", "junit:junit").published.is_none());
+        // The plugin row itself (build-plugin scope) neither.
+        assert!(
+            one(
+                &out,
+                "pom.xml",
+                "org.apache.maven.plugins:maven-shade-plugin"
+            )
+            .published
+            .is_none()
+        );
+        // No artifactSet: every compile/runtime dependency.
+        let out = run(&[("pom.xml", &pom(&shade("", ""), DEPS, ""))]);
+        assert_eq!(verdict(&out, "org.other:kept").0, PublishedForm::Differs);
+        // Excluded: kept.
+        let ex = "<artifactSet><excludes><exclude>org.ex:impl</exclude></excludes></artifactSet>";
+        let out = run(&[("pom.xml", &pom(&shade(ex, ""), DEPS, ""))]);
+        assert_eq!(verdict(&out, "org.ex:impl").0, PublishedForm::Confirmed);
+    }
+
+    #[test]
+    fn shade_near_misses_stay_confirmed_or_unchecked() {
+        // No reduced POM: the POM keeps every dependency.
+        let cfg =
+            format!("{INCLUDE_EX}<createDependencyReducedPom>false</createDependencyReducedPom>");
+        let out = run(&[("pom.xml", &pom(&shade(&cfg, ""), DEPS, ""))]);
+        assert_eq!(verdict(&out, "org.ex:impl").0, PublishedForm::Confirmed);
+        // Execution disabled.
+        let out = run(&[(
+            "pom.xml",
+            &pom(&shade(INCLUDE_EX, "<phase>none</phase>"), DEPS, ""),
+        )]);
+        assert_eq!(verdict(&out, "org.ex:impl").0, PublishedForm::Confirmed);
+        // Declared without an execution: never runs.
+        let bare = format!(
+            "<plugin><artifactId>maven-shade-plugin</artifactId><configuration>{INCLUDE_EX}</configuration></plugin>"
+        );
+        let out = run(&[("pom.xml", &pom(&bare, DEPS, ""))]);
+        assert_eq!(verdict(&out, "org.ex:impl").0, PublishedForm::Confirmed);
+        // Only in pluginManagement: configured, not run.
+        let managed = format!(
+            "<build><pluginManagement><plugins>{}</plugins></pluginManagement></build>",
+            shade(INCLUDE_EX, "")
+        );
+        let p = format!(
+            r#"<project><groupId>org.ex</groupId><artifactId>agg</artifactId><version>1</version>
+  <dependencies>{DEPS}</dependencies>{managed}</project>"#
+        );
+        let out = run(&[("pom.xml", &p)]);
+        assert_eq!(verdict(&out, "org.ex:impl").0, PublishedForm::Confirmed);
+        // A computed artifact set.
+        let cfg = "<artifactSet><includes><include>${shade.set}</include></includes></artifactSet>";
+        let out = run(&[("pom.xml", &pom(&shade(cfg, ""), DEPS, ""))]);
+        assert_eq!(
+            verdict(&out, "org.ex:impl"),
+            (
+                PublishedForm::Unchecked,
+                None,
+                Some(why::COMPUTED_CONFIG.into())
+            )
+        );
+        // An attached shaded artifact.
+        let cfg = format!("{INCLUDE_EX}<shadedArtifactAttached>true</shadedArtifactAttached>");
+        let out = run(&[("pom.xml", &pom(&shade(&cfg, ""), DEPS, ""))]);
+        assert_eq!(verdict(&out, "org.ex:impl").0, PublishedForm::Unchecked);
+    }
+
+    #[test]
+    fn flatten_removing_dependencies_drops_them() {
+        let flatten = |cfg: &str| {
+            format!(
+                r#"<plugin><groupId>org.codehaus.mojo</groupId><artifactId>flatten-maven-plugin</artifactId>
+  <configuration>{cfg}</configuration>
+  <executions><execution><id>flatten</id><phase>process-resources</phase><goals><goal>flatten</goal></goals></execution></executions></plugin>"#
+            )
+        };
+        let out = run(&[(
+            "pom.xml",
+            &pom(
+                &flatten("<pomElements><dependencies>remove</dependencies></pomElements>"),
+                DEPS,
+                "",
+            ),
+        )]);
+        assert_eq!(
+            verdict(&out, "org.ex:impl"),
+            (
+                PublishedForm::Differs,
+                Some(PublishedHow::Dropped),
+                Some(why::FLATTEN_REMOVES_DEPENDENCIES.into())
+            )
+        );
+        assert_eq!(verdict(&out, "org.ex:prov").0, PublishedForm::Differs);
+        // Near-miss: any other flatten configuration is not settled.
+        let out = run(&[(
+            "pom.xml",
+            &pom(
+                &flatten("<flattenMode>resolveCiFriendliesOnly</flattenMode>"),
+                DEPS,
+                "",
+            ),
+        )]);
+        assert_eq!(
+            verdict(&out, "org.ex:impl"),
+            (
+                PublishedForm::Unchecked,
+                None,
+                Some(why::COMPUTED_CONFIG.into())
+            )
+        );
+    }
+
+    #[test]
+    fn confirmed_never_with_external_parent_profile_or_extension() {
+        // Plain POM: confirmed.
+        let out = run(&[("pom.xml", &pom("", DEPS, ""))]);
+        assert_eq!(verdict(&out, "org.ex:impl").0, PublishedForm::Confirmed);
+        // A parent outside the corpus.
+        let child = r#"<project>
+  <parent><groupId>org.up</groupId><artifactId>up-parent</artifactId><version>1</version></parent>
+  <artifactId>agg</artifactId>
+  <dependencies><dependency><groupId>org.ex</groupId><artifactId>impl</artifactId><version>1</version></dependency></dependencies>
+</project>"#;
+        let out = run(&[("pom.xml", child)]);
+        assert_eq!(
+            verdict(&out, "org.ex:impl"),
+            (
+                PublishedForm::Unchecked,
+                None,
+                Some(why::EXTERNAL_PARENT.into())
+            )
+        );
+        assert_eq!(
+            verdict(&out, "org.up:up-parent").2.as_deref(),
+            Some(why::EXTERNAL_PARENT)
+        );
+        // A profile that mentions shade.
+        let prof = format!(
+            "<profiles><profile><id>p</id><build><plugins>{}</plugins></build></profile></profiles>",
+            shade("", "")
+        );
+        let out = run(&[("pom.xml", &pom("", DEPS, &prof))]);
+        assert_eq!(
+            verdict(&out, "org.ex:impl").2.as_deref(),
+            Some(why::PROFILE_GATED)
+        );
+        // A row declared inside a profile.
+        let prof = r#"<profiles><profile><id>p</id><dependencies><dependency><groupId>org.p</groupId><artifactId>only-in-profile</artifactId><version>1</version></dependency></dependencies></profile></profiles>"#;
+        let out = run(&[("pom.xml", &pom("", DEPS, prof))]);
+        assert_eq!(
+            verdict(&out, "org.p:only-in-profile").2.as_deref(),
+            Some(why::PROFILE_GATED)
+        );
+        assert_eq!(verdict(&out, "org.ex:impl").0, PublishedForm::Confirmed);
+        // A build extension.
+        let ext = r#"<plugin><groupId>org.x</groupId><artifactId>ext-plugin</artifactId><extensions>true</extensions></plugin>"#;
+        let out = run(&[("pom.xml", &pom(ext, DEPS, ""))]);
+        assert_eq!(
+            verdict(&out, "org.ex:impl").2.as_deref(),
+            Some(why::UNMODELLED_BUILD_EXTENSION)
+        );
+        // A module that does not deploy.
+        let skip = "<properties><maven.deploy.skip>true</maven.deploy.skip></properties>";
+        let out = run(&[("pom.xml", &pom("", DEPS, skip))]);
+        assert_eq!(
+            verdict(&out, "org.ex:impl").2.as_deref(),
+            Some(why::NOT_PUBLISHED)
+        );
+    }
+
+    #[test]
+    fn a_corpus_parent_with_shade_is_inherited_and_is_the_basis() {
+        let parent = format!(
+            r#"<project><groupId>org.ex</groupId><artifactId>ex-parent</artifactId><version>1</version><packaging>pom</packaging>
+  <build><plugins>{}</plugins></build></project>"#,
+            shade(INCLUDE_EX, "")
+        );
+        let child = r#"<project>
+  <parent><groupId>org.ex</groupId><artifactId>ex-parent</artifactId><version>1</version></parent>
+  <artifactId>agg</artifactId>
+  <dependencies><dependency><groupId>org.ex</groupId><artifactId>impl</artifactId><version>1</version></dependency></dependencies>
+</project>"#;
+        let mut index = PomIndex::new();
+        index.add_snapshot(
+            &snap("example.com/parent"),
+            &files(&[("pom.xml", &parent)]),
+            &Limits::DEFAULT,
+        );
+        let corpus = JvmCorpusParser::new(Arc::new(index));
+        let out = run_with(&corpus, "example.com/user", &[("pom.xml", child)]);
+        let d = one(&out, "pom.xml", "org.ex:impl");
+        let p = d.published.as_ref().unwrap();
+        assert_eq!(p.form, PublishedForm::Differs);
+        assert_eq!(p.basis.len(), 1);
+        assert_eq!(p.basis[0].repo_id, "example.com/parent");
+        assert_eq!(p.basis[0].ref_name, "refs/heads/main");
+        assert_eq!(p.basis[0].path, "pom.xml");
+    }
+
+    #[test]
+    fn shade_patterns() {
+        use super::super::maven::shade_pattern_matches as m;
+        assert_eq!(m("org.ex:*", "org.ex", "a"), Some(true));
+        assert_eq!(m("org.ex", "org.ex", "a"), Some(true));
+        assert_eq!(m("org.*", "org.ex", "a"), Some(true));
+        assert_eq!(m("*:impl", "org.ex", "impl"), Some(true));
+        assert_eq!(m("org.ex:impl", "org.ex", "impl2"), Some(false));
+        assert_eq!(m("org.ex:impl:jar:*", "org.ex", "impl"), None);
+        assert_eq!(m("org.ex:impl:*:*", "org.ex", "impl"), Some(true));
+    }
+}
+
+// ------------------------------------------ Gradle published form (§5.1)
+
+fn verdict(d: &Dependency) -> (String, Option<String>, Option<String>) {
+    let p = d.published.as_ref().expect("publishable row has a verdict");
+    (
+        p.form.as_str().to_string(),
+        p.how.map(|h| h.as_str().to_string()),
+        p.why.clone(),
+    )
+}
+
+const GLIB: &str = r#"plugins {
+    `java-library`
+    `maven-publish`
+}
+group = "org.ex"
+version = "1.0"
+dependencies {
+    api("org.dep:api-dep:1.0")
+    implementation("org.dep:impl-dep:1.0")
+    runtimeOnly("org.dep:rt-dep:1.0")
+    compileOnly("org.dep:co-dep:1.0")
+    compileOnlyApi("org.dep:coa-dep:1.0")
+    api(platform("org.dep:bom:1.0"))
+    testImplementation("org.dep:test-dep:1.0")
+    fooImplementation("org.dep:feature-dep:1.0")
+    if (System.getenv("X") != null) {
+        api("org.dep:cond-dep:1.0")
+    }
+}
+publishing {
+    publications {
+        create<MavenPublication>("maven") {
+            from(components["java"])
+        }
+    }
+}
+"#;
+
+#[test]
+fn gradle_published_form_rule_table() {
+    let out = run(&[
+        ("settings.gradle.kts", "rootProject.name = \"lib\"\n"),
+        ("build.gradle.kts", GLIB),
+    ]);
+    let v = |c: &str| verdict(one(&out, "build.gradle.kts", c));
+    let s = |x: &str| Some(x.to_string());
+    assert_eq!(v("org.dep:api-dep"), ("confirmed".into(), None, None));
+    assert_eq!(
+        v("org.dep:impl-dep"),
+        (
+            "differs".into(),
+            s("rescoped"),
+            s("gradle_implementation_runtime")
+        )
+    );
+    assert_eq!(v("org.dep:rt-dep"), ("confirmed".into(), None, None));
+    assert_eq!(
+        v("org.dep:co-dep"),
+        ("differs".into(), s("dropped"), s("gradle_compile_only"))
+    );
+    assert_eq!(
+        v("org.dep:coa-dep"),
+        ("unchecked".into(), None, s("consumer_tool_dependent"))
+    );
+    // Platform rows and source-set-prefixed configurations: no rule.
+    assert_eq!(v("org.dep:bom").2, s("not_computed"));
+    assert_eq!(v("org.dep:feature-dep").2, s("not_computed"));
+    // A declaration inside a branch is not known to be published.
+    assert_eq!(
+        v("org.dep:cond-dep"),
+        ("unchecked".into(), None, s("computed_config"))
+    );
+    assert!(
+        one(&out, "build.gradle.kts", "org.dep:test-dep")
+            .published
+            .is_none()
+    );
+}
+
+#[test]
+fn gradle_published_form_groovy_and_java_plugin() {
+    let groovy = "apply plugin: 'java'\napply plugin: 'maven-publish'\ngroup = 'org.ex'\ndependencies {\n    implementation 'org.dep:impl-dep:1.0'\n    api 'org.dep:api-dep:1.0'\n}\npublishing {\n    publications {\n        maven(MavenPublication) {\n            from components.java\n        }\n    }\n}\n";
+    let out = run(&[("build.gradle", groovy)]);
+    let v = |c: &str| verdict(one(&out, "build.gradle", c));
+    assert_eq!(v("org.dep:impl-dep").1.as_deref(), Some("rescoped"));
+    // `api` does not exist without java-library: never confirmed.
+    assert_eq!(v("org.dep:api-dep").2.as_deref(), Some("computed_config"));
+}
+
+#[test]
+fn gradle_published_form_near_misses_stay_unchecked() {
+    let why = |files: &[(&str, &str)], manifest: &str| {
+        let out = run(files);
+        verdict(one(&out, manifest, "org.dep:api-dep")).2
+    };
+    let lib = GLIB.to_string();
+    // Convention plugin applied by id.
+    let conv = lib.replace(
+        "`maven-publish`",
+        "`maven-publish`\n    id(\"my.java-conventions\")",
+    );
+    assert_eq!(
+        why(
+            &[
+                ("build.gradle.kts", &conv),
+                (
+                    "buildSrc/src/main/kotlin/my.java-conventions.gradle.kts",
+                    "plugins { `java-library` }\n"
+                ),
+            ],
+            "build.gradle.kts"
+        )
+        .as_deref(),
+        Some("convention_plugin")
+    );
+    // Root cross-project block that applies plugins.
+    let sub = lib.clone();
+    assert_eq!(
+        why(
+            &[
+                ("settings.gradle.kts", "include(\":a\")\n"),
+                (
+                    "build.gradle.kts",
+                    "subprojects {\n    apply(plugin = \"java-library\")\n}\n"
+                ),
+                ("a/build.gradle.kts", &sub),
+            ],
+            "a/build.gradle.kts"
+        )
+        .as_deref(),
+        Some("convention_plugin")
+    );
+    // A root block that only sets repositories and coordinates is harmless.
+    assert_eq!(
+        why(
+            &[
+                ("settings.gradle.kts", "include(\":a\")\n"),
+                (
+                    "build.gradle.kts",
+                    "allprojects {\n    group = \"org.ex\"\n    repositories { mavenCentral() }\n}\n"
+                ),
+                ("a/build.gradle.kts", &sub),
+            ],
+            "a/build.gradle.kts"
+        ),
+        None
+    );
+    // Unknown third-party plugin, POM rewriting, shadow component, feature variant.
+    let unknown = lib.replace(
+        "`maven-publish`",
+        "`maven-publish`\n    id(\"org.example.custom\") version \"1\"",
+    );
+    assert_eq!(
+        why(&[("build.gradle.kts", &unknown)], "build.gradle.kts").as_deref(),
+        Some("computed_config")
+    );
+    let xml = lib.replace(
+        "from(components[\"java\"])",
+        "from(components[\"java\"])\n            pom { withXml { } }",
+    );
+    assert_eq!(
+        why(&[("build.gradle.kts", &xml)], "build.gradle.kts").as_deref(),
+        Some("computed_config")
+    );
+    let shadow = lib.replace("from(components[\"java\"])", "from(components[\"shadow\"])");
+    assert_eq!(
+        why(&[("build.gradle.kts", &shadow)], "build.gradle.kts").as_deref(),
+        Some("gradle_shadow_component")
+    );
+    let feature = lib.replace("group = \"org.ex\"", "group = \"org.ex\"\njava { registerFeature(\"x\") { usingSourceSet(sourceSets[\"main\"]) } }");
+    assert_eq!(
+        why(&[("build.gradle.kts", &feature)], "build.gradle.kts").as_deref(),
+        Some("unmodelled_variant")
+    );
+    // A catalog plugin alias the catalog does not name: an unknown plugin.
+    let alias = lib.replace(
+        "`maven-publish`",
+        "`maven-publish`\n    alias(libs.plugins.missing)",
+    );
+    assert_eq!(
+        why(&[("build.gradle.kts", &alias)], "build.gradle.kts").as_deref(),
+        Some("computed_config")
+    );
+    // No publication from the java component.
+    let nopub = lib.replace("from(components[\"java\"])", "");
+    assert_eq!(
+        why(&[("build.gradle.kts", &nopub)], "build.gradle.kts").as_deref(),
+        Some("computed_config")
+    );
+    // No publishing plugin at all: no rule, as before.
+    let none = lib.replace("    `maven-publish`\n", "");
+    assert_eq!(
+        why(&[("build.gradle.kts", &none)], "build.gradle.kts").as_deref(),
+        Some("not_computed")
+    );
+}

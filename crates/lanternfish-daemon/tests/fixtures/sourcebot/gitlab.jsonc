@@ -1,0 +1,13 @@
+{
+  "connections": {
+    "gl": {
+      "type": "gitlab",
+      "url": "https://gitlab.example.test",
+      "token": { "env": "GITLAB_TOKEN" },
+      "groups": ["platform", "infra/tools"],
+      "projects": ["web/site"],
+      "users": ["alice"],
+      "exclude": { "archived": true, "projects": ["platform/sandbox-*"] }
+    }
+  }
+}

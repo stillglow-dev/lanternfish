@@ -1,0 +1,274 @@
+{
+ "about": "rg's own piped output for tests/output.rs, over `files`. Generated with `rg --no-config --sort path --color never ARGS... -- PATHS` (PATHS: the sorted keys of `files`) in a directory holding exactly `files`.",
+ "rg": "ripgrep 16.0.0",
+ "files": {
+  "Makefile": "all: HttpClient\n\tcall Client() here\n",
+  "src/a.go": "package a\n// HttpClient is here\nfunc NewHttpClient() {}\nx\ny\nz\nw\nHttpClient again HttpClient\nend\n",
+  "src/b.txt": "foo-bar foo_bar -foo-\nFOO\nnothing\nfoo\nfoo foo\n"
+ },
+ "cases": [
+  {
+   "args": [
+    "HttpClient"
+   ],
+   "exit": 0,
+   "stdout": "Makefile:all: HttpClient\nsrc/a.go:// HttpClient is here\nsrc/a.go:func NewHttpClient() {}\nsrc/a.go:HttpClient again HttpClient\n"
+  },
+  {
+   "args": [
+    "-n",
+    "HttpClient"
+   ],
+   "exit": 0,
+   "stdout": "Makefile:1:all: HttpClient\nsrc/a.go:2:// HttpClient is here\nsrc/a.go:3:func NewHttpClient() {}\nsrc/a.go:8:HttpClient again HttpClient\n"
+  },
+  {
+   "args": [
+    "-n",
+    "-C",
+    "1",
+    "HttpClient"
+   ],
+   "exit": 0,
+   "stdout": "Makefile:1:all: HttpClient\nMakefile-2-\tcall Client() here\n--\nsrc/a.go-1-package a\nsrc/a.go:2:// HttpClient is here\nsrc/a.go:3:func NewHttpClient() {}\nsrc/a.go-4-x\n--\nsrc/a.go-7-w\nsrc/a.go:8:HttpClient again HttpClient\nsrc/a.go-9-end\n"
+  },
+  {
+   "args": [
+    "-n",
+    "-A",
+    "1",
+    "HttpClient"
+   ],
+   "exit": 0,
+   "stdout": "Makefile:1:all: HttpClient\nMakefile-2-\tcall Client() here\n--\nsrc/a.go:2:// HttpClient is here\nsrc/a.go:3:func NewHttpClient() {}\nsrc/a.go-4-x\n--\nsrc/a.go:8:HttpClient again HttpClient\nsrc/a.go-9-end\n"
+  },
+  {
+   "args": [
+    "-n",
+    "-B",
+    "2",
+    "HttpClient"
+   ],
+   "exit": 0,
+   "stdout": "Makefile:1:all: HttpClient\n--\nsrc/a.go-1-package a\nsrc/a.go:2:// HttpClient is here\nsrc/a.go:3:func NewHttpClient() {}\n--\nsrc/a.go-6-z\nsrc/a.go-7-w\nsrc/a.go:8:HttpClient again HttpClient\n"
+  },
+  {
+   "args": [
+    "-o",
+    "-n",
+    "HttpClient"
+   ],
+   "exit": 0,
+   "stdout": "Makefile:1:HttpClient\nsrc/a.go:2:HttpClient\nsrc/a.go:3:HttpClient\nsrc/a.go:8:HttpClient\nsrc/a.go:8:HttpClient\n"
+  },
+  {
+   "args": [
+    "--column",
+    "HttpClient"
+   ],
+   "exit": 0,
+   "stdout": "Makefile:1:6:all: HttpClient\nsrc/a.go:2:4:// HttpClient is here\nsrc/a.go:3:9:func NewHttpClient() {}\nsrc/a.go:8:1:HttpClient again HttpClient\n"
+  },
+  {
+   "args": [
+    "--vimgrep",
+    "HttpClient"
+   ],
+   "exit": 0,
+   "stdout": "Makefile:1:6:all: HttpClient\nsrc/a.go:2:4:// HttpClient is here\nsrc/a.go:3:9:func NewHttpClient() {}\nsrc/a.go:8:1:HttpClient again HttpClient\nsrc/a.go:8:18:HttpClient again HttpClient\n"
+  },
+  {
+   "args": [
+    "-l",
+    "HttpClient"
+   ],
+   "exit": 0,
+   "stdout": "Makefile\nsrc/a.go\n"
+  },
+  {
+   "args": [
+    "-c",
+    "HttpClient"
+   ],
+   "exit": 0,
+   "stdout": "Makefile:1\nsrc/a.go:3\n"
+  },
+  {
+   "args": [
+    "-m",
+    "1",
+    "-n",
+    "HttpClient"
+   ],
+   "exit": 0,
+   "stdout": "Makefile:1:all: HttpClient\nsrc/a.go:2:// HttpClient is here\n"
+  },
+  {
+   "args": [
+    "-w",
+    "-o",
+    "foo"
+   ],
+   "exit": 0,
+   "stdout": "src/b.txt:foo\nsrc/b.txt:foo\nsrc/b.txt:foo\nsrc/b.txt:foo\nsrc/b.txt:foo\n"
+  },
+  {
+   "args": [
+    "-w",
+    "-n",
+    "foo"
+   ],
+   "exit": 0,
+   "stdout": "src/b.txt:1:foo-bar foo_bar -foo-\nsrc/b.txt:4:foo\nsrc/b.txt:5:foo foo\n"
+  },
+  {
+   "args": [
+    "-F",
+    "-n",
+    "Client()"
+   ],
+   "exit": 0,
+   "stdout": "Makefile:2:\tcall Client() here\nsrc/a.go:3:func NewHttpClient() {}\n"
+  },
+  {
+   "args": [
+    "-e",
+    "HttpClient",
+    "-e",
+    "FOO",
+    "-n"
+   ],
+   "exit": 0,
+   "stdout": "Makefile:1:all: HttpClient\nsrc/a.go:2:// HttpClient is here\nsrc/a.go:3:func NewHttpClient() {}\nsrc/a.go:8:HttpClient again HttpClient\nsrc/b.txt:2:FOO\n"
+  },
+  {
+   "args": [
+    "-S",
+    "-n",
+    "httpclient"
+   ],
+   "exit": 0,
+   "stdout": "Makefile:1:all: HttpClient\nsrc/a.go:2:// HttpClient is here\nsrc/a.go:3:func NewHttpClient() {}\nsrc/a.go:8:HttpClient again HttpClient\n"
+  },
+  {
+   "args": [
+    "-S",
+    "-n",
+    "HttpClient"
+   ],
+   "exit": 0,
+   "stdout": "Makefile:1:all: HttpClient\nsrc/a.go:2:// HttpClient is here\nsrc/a.go:3:func NewHttpClient() {}\nsrc/a.go:8:HttpClient again HttpClient\n"
+  },
+  {
+   "args": [
+    "-i",
+    "-c",
+    "foo"
+   ],
+   "exit": 0,
+   "stdout": "src/b.txt:4\n"
+  },
+  {
+   "args": [
+    "--heading",
+    "-n",
+    "HttpClient"
+   ],
+   "exit": 0,
+   "stdout": "Makefile\n1:all: HttpClient\n\nsrc/a.go\n2:// HttpClient is here\n3:func NewHttpClient() {}\n8:HttpClient again HttpClient\n"
+  },
+  {
+   "args": [
+    "--no-heading",
+    "-n",
+    "HttpClient"
+   ],
+   "exit": 0,
+   "stdout": "Makefile:1:all: HttpClient\nsrc/a.go:2:// HttpClient is here\nsrc/a.go:3:func NewHttpClient() {}\nsrc/a.go:8:HttpClient again HttpClient\n"
+  },
+  {
+   "args": [
+    "-0",
+    "-l",
+    "HttpClient"
+   ],
+   "exit": 0,
+   "stdout": "Makefile\u0000src/a.go\u0000"
+  },
+  {
+   "args": [
+    "-0",
+    "-n",
+    "HttpClient"
+   ],
+   "exit": 0,
+   "stdout": "Makefile\u00001:all: HttpClient\nsrc/a.go\u00002:// HttpClient is here\nsrc/a.go\u00003:func NewHttpClient() {}\nsrc/a.go\u00008:HttpClient again HttpClient\n"
+  },
+  {
+   "args": [
+    "--heading",
+    "-n",
+    "-C",
+    "1",
+    "HttpClient"
+   ],
+   "exit": 0,
+   "stdout": "Makefile\n1:all: HttpClient\n2-\tcall Client() here\n\nsrc/a.go\n1-package a\n2:// HttpClient is here\n3:func NewHttpClient() {}\n4-x\n--\n7-w\n8:HttpClient again HttpClient\n9-end\n"
+  },
+  {
+   "args": [
+    "-w",
+    "--vimgrep",
+    "foo"
+   ],
+   "exit": 0,
+   "stdout": "src/b.txt:1:1:foo-bar foo_bar -foo-\nsrc/b.txt:1:18:foo-bar foo_bar -foo-\nsrc/b.txt:4:1:foo\nsrc/b.txt:5:1:foo foo\nsrc/b.txt:5:5:foo foo\n"
+  },
+  {
+   "args": [
+    "-o",
+    "-w",
+    "-n",
+    "-i",
+    "foo"
+   ],
+   "exit": 0,
+   "stdout": "src/b.txt:1:foo\nsrc/b.txt:1:foo\nsrc/b.txt:2:FOO\nsrc/b.txt:4:foo\nsrc/b.txt:5:foo\nsrc/b.txt:5:foo\n"
+  },
+  {
+   "args": [
+    "--files"
+   ],
+   "exit": 0,
+   "stdout": "Makefile\nsrc/a.go\nsrc/b.txt\n"
+  },
+  {
+   "args": [
+    "-c",
+    "-w",
+    "foo"
+   ],
+   "exit": 0,
+   "stdout": "src/b.txt:3\n"
+  },
+  {
+   "args": [
+    "-n",
+    "-e",
+    "foo",
+    "-e",
+    "bar"
+   ],
+   "exit": 0,
+   "stdout": "src/b.txt:1:foo-bar foo_bar -foo-\nsrc/b.txt:4:foo\nsrc/b.txt:5:foo foo\n"
+  },
+  {
+   "args": [
+    "-l",
+    "nomatchatall"
+   ],
+   "exit": 1,
+   "stdout": ""
+  }
+ ]
+}

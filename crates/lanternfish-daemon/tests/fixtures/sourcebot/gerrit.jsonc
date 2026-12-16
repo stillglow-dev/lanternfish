@@ -1,0 +1,10 @@
+{
+  "connections": {
+    "review": {
+      "type": "gerrit",
+      "url": "https://review.example.test",
+      "projects": ["platform/web", "platform/attic", "tools"],
+      "exclude": { "hidden": true, "projects": ["platform/attic"] }
+    }
+  }
+}

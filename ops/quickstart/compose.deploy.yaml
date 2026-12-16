@@ -1,0 +1,88 @@
+# lanternfish deployment example (operator guide
+# §1.5): the same image as the quick start, with a config the operator
+# writes. Not used by quickstart.sh. Copy it, then set:
+#
+#   LF_IMAGE       lanternfish/daemon:<version>, loaded with `docker load`
+#   LF_ETC         host directory with lanternfish.toml (and the TLS
+#                  certificate), root-owned, not writable by others
+#   LF_SECRETS     host directory with the secret files (uid 10001, 0600;
+#                  the directory not writable by group or others), mounted
+#                  at /run/secrets
+#   LF_BACKUP      host directory for `backup` output (uid 10001, 0700)
+#   LF_LISTEN      the host address to publish the TLS query port on
+#
+# The config uses transport = "tls" (or "tls_proxy" with a proxy in the same
+# network namespace), names its secrets as file:/run/secrets/<name>, and
+# keeps data_dir = "/var/lib/lanternfish". `published_loopback` is refused
+# with OIDC and is not for deployments.
+#
+# PRECONDITION (operator guide §1.5 step 0): uid and gid 10001 must belong to
+# nobody else on the host. `getent passwd 10001` and `getent group 10001`
+# must print nothing (or only a dedicated no-login `lanternfish` system
+# user): a host login with that uid would own the secrets and backups. If
+# either prints another name, use Docker userns-remap (or rootless Docker)
+# and chown the host directories to the remapped ids: LF_SECRETS and
+# LF_BACKUP to container uid and gid 10001, LF_ETC to container root (a
+# host-root LF_ETC reads as nobody inside and is refused). Operator guide
+# §1.5 step 0 gives the host ids.
+#
+# check-config runs first, with the daemon's mounts; a refused config never
+# starts the daemon.
+
+services:
+  check:
+    image: ${LF_IMAGE:?LF_IMAGE is not set}
+    pull_policy: never
+    command: ["check-config", "--config", "/etc/lanternfish/lanternfish.toml"]
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - "/tmp:rw,nosuid,nodev,noexec,size=16m"
+    network_mode: none
+    healthcheck:
+      disable: true
+    restart: "no"
+    volumes: &mounts
+      - type: bind
+        source: ${LF_ETC:?LF_ETC is not set}
+        target: /etc/lanternfish
+        read_only: true
+      - type: bind
+        source: ${LF_SECRETS:?LF_SECRETS is not set}
+        target: /run/secrets
+        read_only: true
+      - type: volume
+        source: data
+        target: /var/lib/lanternfish
+      - type: bind
+        source: ${LF_BACKUP:?LF_BACKUP is not set}
+        target: /backup
+
+  lanternfish:
+    image: ${LF_IMAGE:?LF_IMAGE is not set}
+    pull_policy: never
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - "/tmp:rw,nosuid,nodev,noexec,size=256m"
+    depends_on:
+      check:
+        condition: service_completed_successfully
+    volumes: *mounts
+    # TLS on the listener ([serve] transport = "tls", [serve.tls]); publish
+    # on one address, never all of them by accident.
+    ports:
+      - "${LF_LISTEN:?LF_LISTEN is not set}:18765:18765"
+    mem_limit: 8g
+    pids_limit: 4096
+    ulimits:
+      core: 0
+    stop_grace_period: 45s
+    restart: unless-stopped
+
+volumes:
+  data: {}

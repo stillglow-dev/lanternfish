@@ -1,0 +1,1356 @@
+//! The frozen default toolset (design §6): names, schemas, descriptions,
+//! one dispatcher both transports call, and the concise /
+//! detailed text rendering.
+//!
+//! Both transports go through [`call`] with the authenticated principal;
+//! no argument can name or change it (every argument struct refuses
+//! unknown fields). The structured result is the envelope; the text is a
+//! rendering of it.
+
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use crate::admission::CancelToken;
+use crate::compare::{COMPARE_DEFAULT_K, CompareArgs, PATCH_MAX_LINES, compare_revisions};
+use crate::core::Core;
+use crate::error::{ErrorCode, ToolError};
+use crate::explain::explain_query;
+use crate::file_tools::{
+    GLOB_DEFAULT_K, GlobArgs, ListRefsArgs, ListTreeArgs, MAX_READ_LINES, MAX_TREE_DEPTH,
+    ReadFileArgs, TreePaging, glob, list_refs, list_tree, list_tree_paged, read_file,
+};
+use crate::principal::Principal;
+use crate::search_code::{
+    DEFAULT_K, Format, MAX_K, SearchCodeArgs, search_code, search_code_paged,
+};
+use crate::where_else::{
+    MAX_SNIPPET_BYTES, MAX_SNIPPET_LINES, WHERE_DEFAULT_K, WhereArgs, where_else,
+};
+
+/// The default tool names, in `tools/list` order: the original eight plus
+/// `list_repos` (web UI v2; served by the `default` arm only, so the
+/// evaluation arms' lists stay as they were, see [`crate::toolset`]).
+pub const TOOL_NAMES: [&str; 9] = [
+    "search_code",
+    "glob",
+    "list_tree",
+    "read_file",
+    "list_refs",
+    "list_repos",
+    "compare_revisions",
+    "where_else",
+    "explain_query",
+];
+
+/// Most bytes of the text rendering (MCP concise budget); the structured
+/// content always has everything.
+pub const MAX_TEXT_BYTES: usize = 48 << 10;
+
+/// Server instructions sent at MCP `initialize`.
+pub const INSTRUCTIONS: &str = "\
+lanternfish searches code across many repos and branches, read-only, and only \
+over what your token may see.
+
+- Start with search_code. With no `refs` and no rev: term it searches each repo's default \
+branch; pass refs (\"refs/heads/*\", \"v1.0\", \"!refs/tags/*-rc*\") for others. \
+`k` counts files; check `complete` and `skipped[]`: false or non-empty means \
+there is more, and each entry says what to change.
+- When a search_code answer has `cursor`, pass it as cursor with the same \
+arguments for the next page.
+- syntax:\"zoekt\" takes a query string (repo:, file:, lang:, case:, rev:, or, -term). \
+rev: names the refs as `refs` does (rev:main, rev:heads/release/*), in place of `refs`, never \
+with it. A leading `(` opens a group, so a regex that starts with one must be quoted \
+inside the query string: `\"(get|set)Value\"`, not `(get|set)Value`.
+- glob finds paths (including binary and large files content search skips); \
+list_tree browses one directory; read_file reads 500-line windows (follow \
+next_offset); list_refs lists branches and tags, or the refs containing a \
+commit.
+- When a list_tree answer has results.cursor, pass it as cursor with the \
+same arguments for the next page.
+- list_repos lists the repos you can read, with each one's default branch \
+and state (filters host, match, prefix; page with next_after as after).
+- Pass the `snapshot` token from a response to keep later calls on the same \
+index state; `snapshot_expired` means retry without it.
+- compare_revisions lists the files changed between two refs or commits of a \
+repo (patch:true adds diffs); follow results.cursor for more pages.
+- where_else finds the same blob, file or snippet on other repos and refs; \
+mode:\"near\" finds near copies of a file.
+- explain_query shows how a search_code call would run.";
+
+fn obj(props: Value, required: &[&str]) -> Value {
+    json!({
+        "type": "object",
+        "properties": props,
+        "required": required,
+        "additionalProperties": false,
+    })
+}
+
+fn common() -> (Value, Value) {
+    (
+        json!({"type": "string", "description": "snapshot token from an earlier response (pins the index state)"}),
+        json!({"type": "string", "enum": ["concise", "detailed"], "default": "concise",
+               "description": "text rendering: concise repo@ref:path:line lines, or the full JSON"}),
+    )
+}
+
+fn refs_schema() -> Value {
+    json!({"type": "array", "items": {"type": "string"}, "minItems": 1,
+           "description": "refs per repo: exact (\"main\", \"heads/x\", \"refs/tags/v1\", \"HEAD\") or globs (\"refs/heads/*\", \"!refs/tags/*-rc*\"); default: each repo's default branch"})
+}
+
+/// What the `refs` description of `search_code` and `explain_query` adds
+/// to [`refs_schema`]'s (D63: `rev:` in the query string is the same list).
+/// Default arm only; [`crate::toolset::Toolset`] removes it elsewhere.
+pub const REFS_REV_NOTE: &str =
+    "; with syntax:\"zoekt\" a rev: term in the query gives this list instead (not both)";
+
+/// [`refs_schema`] for the two tools whose query string takes `rev:`.
+fn search_refs_schema() -> Value {
+    let mut v = refs_schema();
+    let d = format!("{}{REFS_REV_NOTE}", v["description"].as_str().unwrap_or(""));
+    v["description"] = Value::String(d);
+    v
+}
+
+/// `search_code`'s input schema: [`search_props`] plus `context`
+/// (default arm only; [`crate::toolset::Toolset`] removes it elsewhere).
+fn search_code_schema() -> Value {
+    let mut v = obj(search_props(), &["query"]);
+    v["properties"]["context"] = json!({"type": "integer", "minimum": 0,
+        "maximum": crate::search_code::MAX_CONTEXT, "default": 0,
+        "description": "lines of context around each shown matching line (matches mode); \
+                        cut before any match under the response size: rows from the one \
+                        marked context_cut (response_size, unreadable or deadline) on have none"});
+    // Default arm only, as `context`; never `explain_query`'s.
+    v["properties"]["cursor"] = json!({"type": "string",
+        "description": "cursor of the previous answer, with the same arguments, for the next \
+                        page (implies its snapshot; k may change)"});
+    // Default arm only, as `cursor` (lane `list-tree-cursor`).
+    v["properties"]["spans"] = json!({"type": "boolean", "default": false,
+        "description": "matches mode: each row adds spans, per shown line the [start, end) \
+                        byte offsets of the matches in its text"});
+    v
+}
+
+fn search_props() -> Value {
+    let (snap, fmt) = common();
+    json!({
+        "query": {"type": "string", "description": "a literal (default), a regex with regex:true, or a query string with syntax:\"zoekt\""},
+        "syntax": {"type": "string", "enum": ["pattern", "zoekt"], "default": "pattern"},
+        "regex": {"type": "boolean"},
+        "case_sensitive": {"type": "boolean"},
+        "mode": {"type": "string", "enum": ["matches", "files", "repo_counts"], "default": "matches"},
+        "scope": {"type": "object", "additionalProperties": false, "properties": {
+            "repos": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "repo ids, e.g. host/owner/name"},
+            "path": {"type": "string", "description": "path glob: * within a segment, ** any depth, ?, [..], {a,b}"}}},
+        "refs": search_refs_schema(),
+        "k": {"type": ["integer", "null"], "minimum": 1, "maximum": MAX_K, "default": DEFAULT_K,
+              "description": "files to return, first k in the requested order; null = exhaustive (batch)"},
+        "per_repo_limit": {"type": "integer", "minimum": 1, "maximum": MAX_K,
+              "description": "at most this many files per repo (all its refs together), first in the requested order; matches and files modes; repos with more are listed in skipped[] as repo_cap"},
+        "order": {"type": "string", "enum": ["canonical", "rank"],
+              "description": "canonical: (repo, ref, path) byte order; rank: best matches first (every match is scored, so a broad search can stop at the budget); absent: the server's default, canonical unless configured; not for repo_counts"},
+        "lines_per_file": {"type": "integer", "minimum": 0},
+        "snapshot": snap,
+        "response_format": fmt,
+    })
+}
+
+/// The `tools/list` entries: name, title, description, input schema and
+/// annotations (every tool is read-only). Every one takes `on_incomplete`
+/// (R92), which [`crate::toolset::Toolset`] removes on the evaluation
+/// arms.
+pub fn definitions() -> Vec<Value> {
+    let mut v = base_definitions();
+    crate::on_incomplete::add_to(&mut v);
+    v
+}
+
+fn base_definitions() -> Vec<Value> {
+    let (snap, fmt) = common();
+    let ann = |title: &str| {
+        json!({"title": title, "readOnlyHint": true, "destructiveHint": false,
+               "idempotentHint": true, "openWorldHint": false})
+    };
+    let def = |name: &str, title: &str, desc: String, schema: Value| {
+        json!({"name": name, "title": title, "description": desc,
+               "inputSchema": schema, "annotations": ann(title)})
+    };
+    vec![
+        def(
+            "search_code",
+            "Search code",
+            "Search file contents across repos and refs. Returns matching lines grouped by \
+             (repo, ref, path), first k files in the requested order (canonical unless order \
+             says otherwise), with complete, \
+             truncation_reason and skipped[].\nExamples:\n\
+             {\"query\": \"healthHandler\"}\n\
+             {\"query\": \"func \\\\w+Handler\", \"regex\": true, \"scope\": {\"path\": \"**/*.go\"}}\n\
+             {\"query\": \"case:yes (file:\\\\.go$ or file:\\\\.rs$) Handler -test\", \"syntax\": \"zoekt\"}\n\
+             {\"query\": \"TODO\", \"mode\": \"repo_counts\", \"refs\": [\"refs/heads/**\"]}"
+                .into(),
+            search_code_schema(),
+        ),
+        def(
+            "glob",
+            "Find paths",
+            format!(
+                "Find file paths matching a glob over visible refs, including files content \
+                 search skips (binary, too large, symlinks); each has searchable and reason. \
+                 Default k {GLOB_DEFAULT_K}.\nExamples:\n\
+                 {{\"pattern\": \"**/*.proto\"}}\n\
+                 {{\"pattern\": \"src/**/test_*.py\", \"scope\": {{\"repos\": [\"host/acme/api\"]}}, \"refs\": [\"refs/heads/*\"]}}"
+            ),
+            obj(
+                json!({
+                    "pattern": {"type": "string"},
+                    "scope": {"type": "object", "additionalProperties": false, "properties": {
+                        "repos": {"type": "array", "items": {"type": "string"}, "minItems": 1}}},
+                    "refs": refs_schema(),
+                    "k": {"type": "integer", "minimum": 1, "maximum": MAX_K, "default": GLOB_DEFAULT_K},
+                    "snapshot": snap,
+                    "response_format": fmt,
+                }),
+                &["pattern"],
+            ),
+        ),
+        def(
+            "list_tree",
+            "List directory",
+            format!(
+                "List one directory of a repo at a ref (default: the default branch). \
+                 depth 1..={MAX_TREE_DEPTH}.\nExample: {{\"repo\": \"host/acme/api\", \"path\": \"src\", \"depth\": 2}}"
+            ),
+            obj(
+                json!({
+                    "repo": {"type": "string"},
+                    "ref": {"type": "string"},
+                    "path": {"type": "string", "default": "", "description": "directory; \"\" is the root"},
+                    "depth": {"type": "integer", "minimum": 1, "maximum": MAX_TREE_DEPTH, "default": 1},
+                    // Default arm only ([`crate::toolset::Toolset`]
+                    // removes it elsewhere).
+                    "cursor": {"type": "string", "description": "results.cursor of the previous page, with the same repo, ref, path and depth, for the next page (implies its snapshot)"},
+                    "snapshot": snap,
+                    "response_format": fmt,
+                }),
+                &["repo"],
+            ),
+        ),
+        def(
+            "read_file",
+            "Read file",
+            format!(
+                "Read a window of a file at a ref's pinned commit: at most {MAX_READ_LINES} \
+                 lines from offset (1-based); continue at next_offset.\nExample: \
+                 {{\"repo\": \"host/acme/api\", \"path\": \"src/main.go\", \"offset\": 120, \"limit\": 80}}"
+            ),
+            obj(
+                json!({
+                    "repo": {"type": "string"},
+                    "ref": {"type": "string"},
+                    "path": {"type": "string"},
+                    "offset": {"type": "integer", "minimum": 1, "default": 1},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": MAX_READ_LINES, "default": MAX_READ_LINES},
+                    "snapshot": snap,
+                    "response_format": fmt,
+                }),
+                &["repo", "path"],
+            ),
+        ),
+        def(
+            "list_refs",
+            "List refs",
+            "List a repo's branches and tags with their pinned commits, optionally only \
+             those containing a commit (full hex).\nExamples:\n\
+             {\"repo\": \"host/acme/api\", \"kind\": \"tag\"}\n\
+             {\"repo\": \"host/acme/api\", \"contains_commit\": \"<40 or 64 hex>\"}"
+                .into(),
+            obj(
+                json!({
+                    "repo": {"type": "string"},
+                    "kind": {"type": "string", "enum": ["branch", "tag"]},
+                    "glob": {"type": "string", "description": "ref glob over full names, e.g. refs/heads/release/*"},
+                    "contains_commit": {"type": "string", "description": "full commit id"},
+                    "snapshot": snap,
+                    "response_format": fmt,
+                }),
+                &["repo"],
+            ),
+        ),
+        def(
+            "list_repos",
+            "List repositories",
+            format!(
+                "List the repositories you can read, one row each, by id in byte order: \
+                 host, default branch (when readable and indexed), state (indexed, \
+                 no_visible_default, not_indexed, held, unavailable, empty) and the \
+                 repository's skipped[] entries as notes. Filters apply before the page is \
+                 cut: host (the id's first segment, exact), match (literal substring, ASCII \
+                 case-insensitive; other bytes exact), prefix (literal, case-sensitive). \
+                 Page with after = the previous next_after; limit 1..={max}, default \
+                 {default}.\nExamples:\n\
+                 {{\"match\": \"api\"}}\n\
+                 {{\"host\": \"github.com\", \"after\": \"github.com/acme/api\"}}",
+                max = crate::list_repos::MAX_LIMIT,
+                default = crate::list_repos::DEFAULT_LIMIT,
+            ),
+            obj(
+                json!({
+                    "host": {"type": "string", "description": "the id's first segment, exactly"},
+                    "match": {"type": "string", "description": "literal substring of the id, ASCII case-insensitive"},
+                    "prefix": {"type": "string", "description": "literal id prefix, case-sensitive"},
+                    "after": {"type": "string", "description": "list ids after this one (byte order): the previous next_after"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": crate::list_repos::MAX_LIMIT, "default": crate::list_repos::DEFAULT_LIMIT},
+                    "snapshot": snap,
+                    "response_format": fmt,
+                }),
+                &[],
+            ),
+        ),
+        def(
+            "compare_revisions",
+            "Compare revisions",
+            format!(
+                "Files changed from base to head in one repo (each a ref, or a full commit \
+                 id reachable from a visible ref), in path order: status A/M/D/T, modes and \
+                 blob ids, path-only files included. patch:true adds a unified diff per text \
+                 file (at most {PATCH_MAX_LINES} lines; binary, large and other path-only files \
+                 get patch null with a reason). Default k {COMPARE_DEFAULT_K} rows per page; \
+                 when results.cursor is present, pass it as cursor for the next page.\nExamples:\n\
+                 {{\"repo\": \"host/acme/api\", \"base\": \"v1.2\", \"head\": \"main\"}}\n\
+                 {{\"repo\": \"host/acme/api\", \"base\": \"<40 or 64 hex>\", \"head\": \"main\", \"path_glob\": \"src/**/*.go\", \"patch\": true}}"
+            ),
+            obj(
+                json!({
+                    "repo": {"type": "string"},
+                    "base": {"type": "string", "description": "ref or full commit id"},
+                    "head": {"type": "string", "description": "ref or full commit id"},
+                    "path_glob": {"type": "string", "description": "only paths matching this glob"},
+                    "patch": {"type": "boolean", "default": false,
+                              "description": "add a unified diff (3 context lines) per text file"},
+                    "k": {"type": "integer", "minimum": 1, "maximum": MAX_K, "default": COMPARE_DEFAULT_K,
+                          "description": "rows per page"},
+                    "cursor": {"type": "string", "description": "results.cursor of the previous page (implies its snapshot)"},
+                    "snapshot": snap,
+                    "response_format": fmt,
+                }),
+                &["repo", "base", "head"],
+            ),
+        ),
+        def(
+            "where_else",
+            "Where else",
+            format!(
+                "Where else the same content occurs, over every visible ref by default. \
+                 target is one of: {{\"blob\": full id}}, {{\"file\": {{repo, ref?, path}}}} \
+                 (exact: the same blob, searchable or not) or {{\"snippet\": text}} (exact \
+                 bytes, up to {MAX_SNIPPET_BYTES} bytes and {MAX_SNIPPET_LINES} lines; one row \
+                 per line an occurrence starts on). mode \"near\" (blob or file) lists files \
+                 holding at least half of the target's fingerprint lines (distinctive lines, \
+                 compared whitespace-trimmed), with matched/of, most similar first. Default k \
+                 {WHERE_DEFAULT_K}.\nExamples:\n\
+                 {{\"target\": {{\"file\": {{\"repo\": \"host/acme/api\", \"path\": \"src/client.go\"}}}}}}\n\
+                 {{\"target\": {{\"snippet\": \"retries := 3\\nbackoff := time.Second\"}}}}\n\
+                 {{\"target\": {{\"file\": {{\"repo\": \"host/acme/api\", \"path\": \"src/client.go\"}}}}, \"mode\": \"near\"}}"
+            ),
+            obj(
+                json!({
+                    "target": {"type": "object", "minProperties": 1, "maxProperties": 1,
+                        "additionalProperties": false,
+                        "description": "exactly one of blob, file, snippet",
+                        "properties": {
+                            "blob": {"type": "string", "description": "full blob id (40 or 64 hex)"},
+                            "file": {"type": "object", "additionalProperties": false,
+                                "required": ["repo", "path"],
+                                "properties": {
+                                    "repo": {"type": "string"},
+                                    "ref": {"type": "string", "description": "default: the repo's default branch"},
+                                    "path": {"type": "string"}}},
+                            "snippet": {"type": "string",
+                                "description": "literal text, matched byte for byte (newlines included)"}}},
+                    "mode": {"type": "string", "enum": ["exact", "near"], "default": "exact",
+                             "description": "near: blob or file targets only"},
+                    "scope": {"type": "object", "additionalProperties": false, "properties": {
+                        "repos": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+                        "path": {"type": "string", "description": "path glob"}}},
+                    "refs": {"type": "array", "items": {"type": "string"}, "minItems": 1,
+                             "description": "refs per repo, as search_code; default: every visible ref (refs/**)"},
+                    "k": {"type": "integer", "minimum": 1, "maximum": MAX_K, "default": WHERE_DEFAULT_K},
+                    "snapshot": snap,
+                    "response_format": fmt,
+                }),
+                &["target"],
+            ),
+        ),
+        def(
+            "explain_query",
+            "Explain query",
+            "Explain how a search_code call would run: effective regex, gram plan, scope over \
+             visible refs, class, budgets and candidate files (post-ACL). Takes \
+             search_code's arguments.\nExample: {\"query\": \"foo.*bar\", \"regex\": true}"
+                .into(),
+            obj(search_props(), &["query"]),
+        ),
+    ]
+}
+
+/// A tool's output: the structured envelope and its text rendering.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolOutput {
+    /// The envelope.
+    pub structured: Value,
+    /// Concise or detailed text.
+    pub text: String,
+}
+
+fn parse<T: DeserializeOwned>(args: &Value) -> Result<T, ToolError> {
+    let v = match args {
+        Value::Null => json!({}),
+        v => v.clone(),
+    };
+    serde_json::from_value(v).map_err(|e| {
+        ToolError::new(ErrorCode::InvalidArgument)
+            .detail(e.to_string())
+            .hint("see the tool's input schema")
+    })
+}
+
+fn to_value<T: serde::Serialize>(v: &T) -> Result<Value, ToolError> {
+    serde_json::to_value(v).map_err(|_| ToolError::internal())
+}
+
+fn format_of(args: &Value) -> Format {
+    match args.get("response_format").and_then(Value::as_str) {
+        Some("detailed") => Format::Detailed,
+        _ => Format::Concise,
+    }
+}
+
+/// Call `tool` for `p`. Errors are tool errors (`isError` over MCP, a
+/// status code over HTTP).
+pub fn call(
+    core: &Core,
+    p: &Principal,
+    tool: &str,
+    args: &Value,
+    cancel: CancelToken,
+) -> Result<ToolOutput, ToolError> {
+    call_as(core, p, tool, args, cancel, false)
+}
+
+/// The tools the web UI's pages call (design `web-ui.md` §15.1). The arm
+/// (`--arm`) chooses what agents are offered; the UI's pages are the
+/// server's own and call exactly these whatever the arm, through the same
+/// dispatcher, visibility and log.
+///
+/// The nav tools (§16.3) are on the list only when the server has nav on
+/// ([`crate::toolset::Toolset::has_nav`]); otherwise the UI's nav calls
+/// are refused like any unknown tool. `lf_nav_outline` is on the default
+/// arm's `tools/list` with nav on (D47 item 1) and on no evaluation arm's,
+/// so agents' transports refuse it there.
+/// `glob` and `explain_query` serve the file finder and the query help
+/// page (§17).
+pub const UI_TOOLS: [&str; 11] = [
+    "search_code",
+    "list_tree",
+    "list_refs",
+    crate::compare::TOOL,
+    "read_file",
+    "list_repos",
+    "glob",
+    "explain_query",
+    "lf_nav_definitions",
+    "lf_nav_references",
+    crate::nav::OUTLINE,
+];
+
+/// The history tools the web UI's pages call:
+/// `file_history` and `line_history` (the History tab) and `blame` (the
+/// Blame view), plus the commit list and detail tools. Allowed only when the server serves
+/// history ([`crate::toolset::Toolset::has_history`]); otherwise refused
+/// like any unknown tool. Kept out of [`UI_TOOLS`], whose names are in
+/// every server's tool metrics: with history off nothing about the
+/// server changes.
+pub const UI_HISTORY_TOOLS: [&str; 5] = [
+    crate::history::FILE_HISTORY,
+    crate::history::LINE_HISTORY,
+    crate::history::BLAME,
+    crate::history::LIST_COMMITS,
+    crate::history::READ_COMMIT,
+];
+
+/// The admission class of a call on this server (history S5 review S-L3):
+/// the one place admission and the HTTP layer's refusal metrics and query
+/// log read it, so a logged class is always the class the cap used.
+pub(crate) fn admission_class(core: &Core, tool: &str, args: &Value) -> crate::admission::Class {
+    crate::admission::call_class_with_history(tool, args, core.toolset().has_history())
+}
+
+/// [`call`], gated by [`UI_TOOLS`] and [`UI_HISTORY_TOOLS`] when `ui` (the
+/// web UI's transport), else by the arm's toolset.
+pub fn call_as(
+    core: &Core,
+    p: &Principal,
+    tool: &str,
+    args: &Value,
+    cancel: CancelToken,
+    ui: bool,
+) -> Result<ToolOutput, ToolError> {
+    let set = core.toolset();
+    let allowed = if ui {
+        (UI_TOOLS.contains(&tool) && (!tool.starts_with("lf_nav_") || set.has_nav()))
+            || (UI_HISTORY_TOOLS.contains(&tool) && set.has_history())
+    } else {
+        set.contains(tool)
+    };
+    if !allowed {
+        return Err(ToolError::new(ErrorCode::UnknownTool)
+            .detail(format!("no tool {tool:?}"))
+            .hint(format!("tools: {}", set.names().join(", "))));
+    }
+    // R92 (design `r92-on-incomplete.md`): `on_incomplete` on the default
+    // arm's agent transports. Taken out and resolved here, from the
+    // arguments and the configuration only, before admission and any
+    // index work; the tool then runs on the rest exactly as before. Every
+    // evaluation arm parses the arguments as before (so `on_incomplete`
+    // there is the unknown field it always was) and ignores the
+    // deployment default; the web UI's calls never take it.
+    let (rest, strict) = if !ui && set.arm().offers_on_incomplete() {
+        let mut rest = args.clone();
+        let asked = crate::on_incomplete::take(&mut rest)?;
+        let mode = crate::on_incomplete::resolve(&core.on_incomplete_policy(), asked)?;
+        (Some(rest), mode == crate::zoekt_api::PartialMode::Error)
+    } else {
+        (None, false)
+    };
+    let args = rest.as_ref().unwrap_or(args);
+    // `context` is offered on the default arm only (web-ui.md §16.2): the
+    // evaluation arms are frozen, so an agent there gets the refusal its
+    // schema implies. The UI's own calls carry it on every arm.
+    if !ui
+        && !set.arm().has_list_repos()
+        && matches!(tool, "search_code" | "explain_query")
+        && args.get("context").is_some_and(|c| c != &json!(0))
+    {
+        return Err(ToolError::new(ErrorCode::InvalidArgument)
+            .detail("context is not offered on this server's tool set")
+            .hint("see the tool's input schema"));
+    }
+    // `order` likewise (ranking §8.6): the evaluation arms serve one order
+    // each (`search_ranked1` ranked, the others canonical), so an agent
+    // there gets the refusal its schema implies, whatever the value. The
+    // UI's own calls may carry it on every arm.
+    if !ui
+        && !set.arm().offers_order()
+        && matches!(tool, "search_code" | "explain_query")
+        && args.get("order").is_some()
+    {
+        return Err(ToolError::new(ErrorCode::InvalidArgument)
+            .detail("order is not offered on this server's tool set")
+            .hint("see the tool's input schema"));
+    }
+    // The nav cursors (D47 item 3) likewise: the default arm's and the
+    // UI's. An evaluation arm's agent gets the refusal its schema implies,
+    // before any lease, and its answers never carry one.
+    let nav_paging = ui || set.arm().offers_nav_extras();
+    // The `sym:` refusal points to `lf_nav_definitions` where an agent is
+    // offered it (backlog R15): the default arm with nav on, agents'
+    // transports. Every evaluation arm, nav off and the UI's own calls keep
+    // the parser's hint byte for byte.
+    let nav_sym = |e: ToolError| {
+        if !ui && set.has_nav() && set.arm().offers_nav_extras() {
+            crate::nav::sym_refusal_with_nav(e)
+        } else {
+            e
+        }
+    };
+    // `search_code`'s cursor likewise (the default arm and the UI).
+    let search_paging = ui || set.arm().offers_search_cursor();
+    // `list_tree`'s cursor (lane `list-tree-cursor`): the default arm's
+    // agent transports only. Every evaluation arm parses the arguments
+    // exactly as before, so `cursor` there is the unknown field it always
+    // was.
+    // TODO(web): the UI's `/tree` page would follow `results.cursor` to a
+    // next page of a capped directory (web-ui.md §15.4, §15.9 Q2). It is
+    // not offered to the UI's calls yet: `web/view.rs`'s `TreeListing`
+    // refuses unknown fields, so a capped listing with `cursor` would
+    // render the page's error. Offer it with `ui` once the view accepts
+    // `cursor` and `before`.
+    let tree_paging = !ui && set.arm().offers_tree_cursor();
+    if !nav_paging && tool.starts_with("lf_nav_") && args.get("cursor").is_some() {
+        return Err(ToolError::new(ErrorCode::InvalidArgument)
+            .detail(crate::nav::NO_CURSOR)
+            .hint("see the tool's input schema"));
+    }
+    // The caller's in-flight cap (D46 item 1), after the gate above so an
+    // unserved name answers the same at any load, and before any work.
+    // Held until the answer is rendered; released on every exit. The web
+    // UI's calls count apart from the principal's agents (`Surface`).
+    let surface = if ui {
+        crate::admission::Surface::Ui
+    } else {
+        crate::admission::Surface::Agent
+    };
+    let _slot = core
+        .in_flight()
+        .admit(&p.id, surface, admission_class(core, tool, args))?;
+    let history = if set.has_history() && matches!(tool, "search_code" | "explain_query") {
+        crate::history::search::request(tool, args).map_err(nav_sym)?
+    } else {
+        None
+    };
+    if let Some(history) = history {
+        // R130: the page says which of its `budget` entries its cursor
+        // continues; error mode reads those as the page boundary.
+        let (structured, continuation) = history.run(core, p, tool, &cancel)?;
+        if strict {
+            refuse_incomplete(core, p, &structured, Some(&continuation))?;
+        }
+        let text = text_of(tool, args, &structured);
+        return Ok(ToolOutput { structured, text });
+    }
+    let structured = match tool {
+        // The default arm's and the UI's calls page (`cursor`); every
+        // evaluation arm's agent transport parses the arguments exactly as
+        // before, so `cursor` there is the unknown field it always was.
+        "search_code" if search_paging => {
+            let mut rest = args.clone();
+            let cursor = match rest.as_object_mut().and_then(|o| o.remove("cursor")) {
+                None | Some(Value::Null) => None,
+                Some(Value::String(c)) => Some(c),
+                Some(_) => {
+                    return Err(ToolError::new(ErrorCode::InvalidArgument)
+                        .detail("cursor must be a string")
+                        .hint("pass the cursor of the previous answer as it was given"));
+                }
+            };
+            // `rank_eval` (ranking design §7.8, evaluation variants): taken
+            // out and served only where the operator turned it on, on the
+            // default arm, from an agent transport. Everywhere else it
+            // stays in and is refused below as any unknown argument is.
+            let rank_eval = if !ui && set.arm().offers_order() && core.rank_config().eval_variants {
+                match rest.as_object_mut().and_then(|o| o.remove("rank_eval")) {
+                    None => None,
+                    Some(v) => Some(
+                        serde_json::from_value::<crate::rank::EvalVariant>(v).map_err(|e| {
+                            ToolError::new(ErrorCode::InvalidArgument)
+                                .detail(format!("rank_eval: {e}"))
+                                .hint("rank_eval: {\"weights\": ..., \"score\": ..., \"profile\": ...}")
+                        })?,
+                    ),
+                }
+            } else {
+                None
+            };
+            // `spans` (lane `list-tree-cursor`): taken out on the default
+            // arm's agent transports only; everywhere else it stays in and
+            // is refused as any unknown argument is.
+            // TODO(web): `/search` would mark each shown line from these
+            // spans instead of recomputing them (`web/spans.rs`; web-ui.md
+            // Q5, OD9), exact on cut and non-UTF-8 lines. The UI's calls
+            // do not send `spans` yet: `web/view.rs`'s `MatchRow` refuses
+            // unknown fields. Take it out for `ui` too once the view
+            // accepts `spans`.
+            let spans = if !ui && set.arm().offers_match_spans() {
+                match rest.as_object_mut().and_then(|o| o.remove("spans")) {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(b)) => b,
+                    Some(_) => {
+                        return Err(ToolError::new(ErrorCode::InvalidArgument)
+                            .detail("spans must be a boolean")
+                            .hint("see the tool's input schema"));
+                    }
+                }
+            } else {
+                false
+            };
+            let paging = crate::search_code::Paging {
+                cursor,
+                text_args: (!ui).then(|| args.clone()),
+                // The default arm's agent transports (`search_paging`
+                // without `ui`). TODO(web): the UI's `view::Truncation`
+                // refuses unknown fields, so its calls get neither `also`
+                // nor a budget page's cursor until the view shows them.
+                budget_cap: !ui,
+            };
+            let mut a = parse::<SearchCodeArgs>(&rest)?;
+            a.rank_eval = rank_eval;
+            a.spans = spans;
+            to_value(&search_code_paged(core, p, &a, cancel, Some(&paging)).map_err(nav_sym)?)?
+        }
+        "search_code" => to_value(
+            &search_code(core, p, &parse::<SearchCodeArgs>(args)?, cancel).map_err(nav_sym)?,
+        )?,
+        "glob" => to_value(&glob(core, p, &parse::<GlobArgs>(args)?, &cancel)?)?,
+        "list_tree" if tree_paging => {
+            let mut rest = args.clone();
+            let cursor = match rest.as_object_mut().and_then(|o| o.remove("cursor")) {
+                None | Some(Value::Null) => None,
+                Some(Value::String(c)) => Some(c),
+                Some(_) => {
+                    return Err(ToolError::new(ErrorCode::InvalidArgument)
+                        .detail("cursor must be a string")
+                        .hint("pass results.cursor of the previous answer as it was given"));
+                }
+            };
+            let paging = TreePaging {
+                cursor,
+                text_args: Some(args.clone()),
+            };
+            to_value(&list_tree_paged(
+                core,
+                p,
+                &parse::<ListTreeArgs>(&rest)?,
+                Some(&paging),
+            )?)?
+        }
+        "list_tree" => to_value(&list_tree(core, p, &parse::<ListTreeArgs>(args)?)?)?,
+        "read_file" => to_value(&read_file(core, p, &parse::<ReadFileArgs>(args)?)?)?,
+        "list_refs" => to_value(&list_refs(core, p, &parse::<ListRefsArgs>(args)?, &cancel)?)?,
+        "list_repos" => to_value(&crate::list_repos::list_repos(
+            core,
+            p,
+            &parse::<crate::list_repos::ListReposArgs>(args)?,
+            &cancel,
+        )?)?,
+        "explain_query" => {
+            to_value(&explain_query(core, p, &parse::<SearchCodeArgs>(args)?).map_err(nav_sym)?)?
+        }
+        "where_else" => to_value(&where_else(core, p, &parse::<WhereArgs>(args)?, cancel)?)?,
+        "compare_revisions" => {
+            let a = if ui {
+                let mut rest = args.clone();
+                let path = rest.as_object_mut().and_then(|o| o.remove("path"));
+                let mut compare: CompareArgs = parse(&rest)?;
+                if let Some(value) = path.filter(|v| !v.is_null()) {
+                    compare.literal_path = Some(parse(&value)?);
+                }
+                compare
+            } else {
+                parse(args)?
+            };
+            to_value(&compare_revisions(core, p, &a, &cancel)?)?
+        }
+        t if t.starts_with("lf_deps_") => match set.deps() {
+            Some(db) if set.arm().is_union() && crate::deps_union::extends(t) => {
+                crate::deps_union::call(core, db, p, t, args, cancel)?
+            }
+            Some(db) if set.arm().is_followup() && crate::deps_followup::extends(t) => {
+                crate::deps_followup::call(core, db, p, t, args)?
+            }
+            Some(db) => crate::deps::call(core, db, p, t, args)?,
+            None => return Err(ToolError::internal()),
+        },
+        crate::claims::NAME => crate::claims::call(core, set.deps(), p, args, cancel)?,
+        crate::sets::NAME => crate::sets::call(core, set.deps(), p, args, cancel)?,
+        // The UI's, and the default arm's with nav on (D47 item 1).
+        crate::nav::OUTLINE => to_value(&crate::nav::outline(core, p, args, nav_paging)?)?,
+        crate::history::FILE_HISTORY => to_value(&crate::history::file_history(core, p, args)?)?,
+        crate::history::BLAME => to_value(&crate::history::blame(core, p, args)?)?,
+        crate::history::LINE_HISTORY => to_value(&crate::history::line_history(core, p, args)?)?,
+        crate::history::LIST_COMMITS => to_value(&crate::history::list_commits_with_cancel(
+            core, p, args, &cancel,
+        )?)?,
+        crate::history::READ_COMMIT => {
+            to_value(&crate::history::read_commit(core, p, args, &cancel)?)?
+        }
+        t if t.starts_with("lf_nav_") => {
+            crate::nav::call(core, set.deps(), p, t, args, cancel, nav_paging)?
+        }
+        _ => {
+            return Err(ToolError::new(ErrorCode::UnknownTool)
+                .detail(format!("no tool {tool:?}"))
+                .hint(format!("tools: {}", TOOL_NAMES.join(", "))));
+        }
+    };
+    if strict {
+        refuse_incomplete(core, p, &structured, None)?;
+    }
+    let text = text_of(tool, args, &structured);
+    Ok(ToolOutput { structured, text })
+}
+
+/// Error mode (R92): [`crate::on_incomplete::check`] over the finished
+/// answer. A refused page's cursor was minted by the tool but is never
+/// handed out, so it is forgotten (review nit 1). The work and the
+/// answer are the same whatever the caller can see, so this is too.
+fn refuse_incomplete(
+    core: &Core,
+    p: &Principal,
+    structured: &Value,
+    continuation: Option<&crate::on_incomplete::Continuation>,
+) -> Result<(), ToolError> {
+    crate::on_incomplete::check_page(structured, continuation).inspect_err(|_| {
+        for c in [&structured["cursor"], &structured["results"]["cursor"]] {
+            if let Some(c) = c.as_str() {
+                core.forget_cursor(p, c);
+            }
+        }
+    })
+}
+
+/// The text of `tool`'s answer `structured` (the envelope) for `args`'
+/// `response_format`, capped to [`MAX_TEXT_BYTES`].
+fn text_of(tool: &str, args: &Value, structured: &Value) -> String {
+    match format_of(args) {
+        Format::Detailed => cap_text(
+            serde_json::to_string_pretty(structured).unwrap_or_default(),
+            &facts(structured),
+            true,
+        ),
+        Format::Concise => cap_text(concise(tool, structured), &facts(structured), false),
+    }
+}
+
+/// Whether [`call`]'s text of the envelope `structured` fits
+/// [`MAX_TEXT_BYTES`] whole, so the text cut ([`cap_text`]) removes
+/// nothing. The deps experiment arms shrink their sections until it does,
+/// so what they add always reaches the agent.
+pub(crate) fn text_fits(tool: &str, args: &Value, structured: &Value) -> bool {
+    let len = match format_of(args) {
+        Format::Detailed => {
+            serde_json::to_string_pretty(structured).map_or(usize::MAX, |t| t.len())
+        }
+        Format::Concise => concise(tool, structured).len() + 1 + facts(structured).len(),
+    };
+    len <= MAX_TEXT_BYTES
+}
+
+/// The text of an error result.
+pub fn error_text(e: &ToolError) -> String {
+    serde_json::to_string(&e.to_json()).unwrap_or_default()
+}
+
+const TRUNCATED: &str = "\n… (text truncated; structuredContent has the full answer)";
+
+/// Cut `body` to fit [`MAX_TEXT_BYTES`] together with `facts` (the
+/// envelope facts an agent must not miss: completeness, skipped[], the
+/// snapshot token), which always survive. Concise text ends with the
+/// facts; detailed text (JSON, which holds them already) gets them
+/// appended only when it is cut.
+fn cap_text(body: String, facts: &str, detailed: bool) -> String {
+    let whole = if detailed {
+        body.len()
+    } else {
+        body.len() + 1 + facts.len()
+    };
+    if whole <= MAX_TEXT_BYTES {
+        return if detailed {
+            body
+        } else {
+            format!("{body}\n{facts}")
+        };
+    }
+    // The snapshot token is the last fact and always survives whole.
+    let facts = match facts.rsplit_once('\n') {
+        Some((head, snap)) => format!("{}\n{snap}", truncate_at(head, MAX_TEXT_BYTES / 2)),
+        None => truncate_at(facts, MAX_TEXT_BYTES / 2),
+    };
+    let room = MAX_TEXT_BYTES.saturating_sub(facts.len() + 2 * TRUNCATED.len() + 1);
+    let mut out = truncate_at(&body, room);
+    out.push_str(TRUNCATED);
+    out.push('\n');
+    out.push_str(&facts);
+    out
+}
+
+/// `t` cut at a character boundary to at most `max` bytes, with the
+/// truncation marker when cut.
+fn truncate_at(t: &str, max: usize) -> String {
+    if t.len() <= max {
+        return t.to_string();
+    }
+    let mut end = max.saturating_sub(TRUNCATED.len());
+    while !t.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = t[..end].to_string();
+    out.push_str(TRUNCATED);
+    out
+}
+
+fn s<'a>(v: &'a Value, k: &str) -> &'a str {
+    v.get(k).and_then(Value::as_str).unwrap_or("")
+}
+
+fn n(v: &Value, k: &str) -> u64 {
+    v.get(k).and_then(Value::as_u64).unwrap_or(0)
+}
+
+fn rows(v: &Value) -> &[Value] {
+    v.as_array().map_or(&[], Vec::as_slice)
+}
+
+/// What a `cut_lines` note says.
+const LINE_CUT_NOTE: &str = "the line byte budget";
+
+/// The concise rendering of the rows: readable `repo@ref:path:line` ids.
+/// [`facts`] follow them.
+fn concise(tool: &str, env: &Value) -> String {
+    let r = &env["results"];
+    let mut out = Vec::new();
+    match tool {
+        "search_code" if env["order"] == "history" => {
+            for row in rows(r) {
+                out.push(format!(
+                    "{}@{} {}",
+                    s(row, "repo"),
+                    s(row, "commit"),
+                    s(row, "subject")
+                ));
+            }
+        }
+        "search_code" => {
+            for row in rows(r) {
+                let id = format!("{}@{}", s(row, "repo"), s(row, "ref"));
+                if let Some(lines) = row.get("lines").and_then(Value::as_array) {
+                    // Matched lines `path:n:` and context lines `path-n-`,
+                    // merged in line order, grep style; `--` between blocks.
+                    let none = Vec::new();
+                    let ctx = row
+                        .get("context")
+                        .and_then(Value::as_array)
+                        .unwrap_or(&none);
+                    let mut all: Vec<(u64, bool, &str)> = lines
+                        .iter()
+                        .map(|l| {
+                            (
+                                l[0].as_u64().unwrap_or(0),
+                                true,
+                                l[1].as_str().unwrap_or(""),
+                            )
+                        })
+                        .chain(ctx.iter().map(|l| {
+                            (
+                                l[0].as_u64().unwrap_or(0),
+                                false,
+                                l[1].as_str().unwrap_or(""),
+                            )
+                        }))
+                        .collect();
+                    all.sort_by_key(|x| x.0);
+                    let mut prev: Option<u64> = None;
+                    for (no, hit, text) in all {
+                        if !ctx.is_empty() && prev.is_some_and(|p| no > p + 1) {
+                            out.push("--".to_string());
+                        }
+                        prev = Some(no);
+                        let sep = if hit { ':' } else { '-' };
+                        out.push(format!("{id}:{}{sep}{no}{sep} {text}", s(row, "path")));
+                    }
+                    if n(row, "context_cut_lines") > 0 {
+                        out.push(format!(
+                            "{id}:{}: … {} context lines cut at {LINE_CUT_NOTE}",
+                            s(row, "path"),
+                            n(row, "context_cut_lines")
+                        ));
+                    }
+                    if let Some(why) = row["context_cut"].as_str() {
+                        out.push(format!(
+                            "… context stops here ({why}): this file and the files after it have none"
+                        ));
+                    }
+                    if n(row, "lines_omitted") > 0 {
+                        out.push(format!(
+                            "{id}:{}: … {} more matching lines",
+                            s(row, "path"),
+                            n(row, "lines_omitted")
+                        ));
+                    }
+                    if n(row, "cut_lines") > 0 {
+                        out.push(format!(
+                            "{id}:{}: … {} of these lines cut at {LINE_CUT_NOTE}",
+                            s(row, "path"),
+                            n(row, "cut_lines")
+                        ));
+                    }
+                } else if row.get("file_count").is_some() {
+                    out.push(format!(
+                        "{id}: {} matches in {} files{}",
+                        n(row, "match_count"),
+                        n(row, "file_count"),
+                        if row["exact"] == json!(false) {
+                            " (lower bound)"
+                        } else {
+                            ""
+                        }
+                    ));
+                } else {
+                    out.push(format!(
+                        "{id}:{} ({} matches)",
+                        s(row, "path"),
+                        n(row, "match_count")
+                    ));
+                }
+            }
+        }
+        "glob" => {
+            for row in rows(r) {
+                let why = row
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(|x| format!(" [not searchable: {x}]"))
+                    .unwrap_or_default();
+                out.push(format!(
+                    "{}@{}:{}{why}",
+                    s(row, "repo"),
+                    s(row, "ref"),
+                    s(row, "path")
+                ));
+            }
+        }
+        "list_tree" => {
+            out.push(format!(
+                "{}@{}:{}",
+                s(r, "repo"),
+                s(r, "ref"),
+                if s(r, "path").is_empty() {
+                    "/"
+                } else {
+                    s(r, "path")
+                }
+            ));
+            for e in rows(&r["entries"]) {
+                let why = e
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(|x| format!(" [not searchable: {x}]"))
+                    .unwrap_or_default();
+                let slash = if s(e, "kind") == "dir" { "/" } else { "" };
+                out.push(format!("{}{slash}{why}", s(e, "path")));
+            }
+            // A page reached with a cursor says where it is (default arm).
+            if let Some(b) = r.get("before").and_then(Value::as_u64) {
+                let n = rows(&r["entries"]).len() as u64;
+                out.push(if n == 0 {
+                    format!("page: no entries after the {b} on earlier pages")
+                } else {
+                    format!("page: entries {}-{} of the listing", b + 1, b + n)
+                });
+            }
+        }
+        "read_file" => {
+            out.push(format!(
+                "{}@{}:{} lines {}-{} of {}",
+                s(r, "repo"),
+                s(r, "ref"),
+                s(r, "path"),
+                n(r, "offset"),
+                n(r, "offset") + rows(&r["lines"]).len().saturating_sub(1) as u64,
+                n(r, "total_lines")
+            ));
+            for l in rows(&r["lines"]) {
+                out.push(format!("{}: {}", l[0], l[1].as_str().unwrap_or("")));
+            }
+            if n(r, "cut_lines") > 0 {
+                out.push(format!(
+                    "… {} of these lines cut at {LINE_CUT_NOTE}",
+                    n(r, "cut_lines")
+                ));
+            }
+            if let Some(next) = r.get("next_offset").and_then(Value::as_u64) {
+                out.push(format!("next_offset: {next}"));
+            }
+        }
+        "list_refs" => {
+            for e in rows(&r["refs"]) {
+                out.push(format!(
+                    "{} {}{}",
+                    s(e, "name"),
+                    s(e, "commit"),
+                    if e["is_default"] == json!(true) {
+                        " (default)"
+                    } else {
+                        ""
+                    }
+                ));
+            }
+        }
+        "list_repos" => {
+            for e in rows(&r["repos"]) {
+                let mut line = format!("{} {}", s(e, "repo"), s(e, "state"));
+                if let Some(d) = e.get("default_ref").and_then(Value::as_str) {
+                    line.push_str(&format!(" default {d}"));
+                }
+                for n in rows(&e["notes"]) {
+                    line.push_str(&format!("; {}", s(n, "reason")));
+                    if let Some(rf) = n.get("ref").and_then(Value::as_str) {
+                        line.push_str(&format!(" {rf}"));
+                    }
+                }
+                out.push(line);
+            }
+            if let Some(a) = r.get("next_after").and_then(Value::as_str) {
+                out.push(format!("next_after: {a}"));
+            }
+        }
+        "where_else" => {
+            if let Some(b) = r.get("blob").and_then(Value::as_str) {
+                out.push(format!("blob {b}"));
+            }
+            for row in rows(&r["occurrences"]) {
+                let line = row
+                    .get("line")
+                    .and_then(Value::as_u64)
+                    .map(|l| format!(":{l}"))
+                    .unwrap_or_default();
+                let near = match (row.get("matched"), row.get("of")) {
+                    (Some(m), Some(o)) => format!(" {m}/{o}"),
+                    _ => String::new(),
+                };
+                let why = match (row.get("searchable"), s(row, "kind")) {
+                    (Some(Value::Bool(false)), k) => format!(" [{k}, not searchable]"),
+                    (_, k) if !k.is_empty() && k != "file" => format!(" [{k}]"),
+                    _ => String::new(),
+                };
+                out.push(format!(
+                    "{}@{}:{}{line} {}{near}{why}",
+                    s(row, "repo"),
+                    s(row, "ref"),
+                    s(row, "path"),
+                    s(row, "match"),
+                ));
+            }
+            if rows(&r["occurrences"]).is_empty() {
+                out.push("(no results)".into());
+            }
+        }
+        "compare_revisions" => {
+            let side = |v: &Value| match v.get("ref").and_then(Value::as_str) {
+                Some(rf) => format!("{rf} ({})", s(v, "commit")),
+                None => s(v, "commit").to_string(),
+            };
+            out.push(format!(
+                "{}: {} .. {}: {} changed paths",
+                s(r, "repo"),
+                side(&r["base"]),
+                side(&r["head"]),
+                n(r, "change_count")
+            ));
+            for row in rows(&r["changes"]) {
+                let kind = match s(row, "kind") {
+                    "file" => String::new(),
+                    k => format!(" [{k}]"),
+                };
+                let why = row
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(|x| format!(" [no patch: {x}]"))
+                    .unwrap_or_default();
+                out.push(format!(
+                    "{} {}{kind}{why}",
+                    s(row, "status"),
+                    s(row, "path")
+                ));
+                if let Some(p) = row.get("patch").and_then(Value::as_str) {
+                    out.push(p.trim_end_matches('\n').to_string());
+                    if n(row, "cut_lines") > 0 {
+                        out.push(format!("… {} more patch lines", n(row, "cut_lines")));
+                    }
+                    if n(row, "cut_line_bytes") > 0 {
+                        out.push(format!(
+                            "… {} of these patch lines cut at {LINE_CUT_NOTE}",
+                            n(row, "cut_line_bytes")
+                        ));
+                    }
+                }
+            }
+        }
+        t if t.starts_with("lf_deps_") => out.push(crate::deps_text::concise(t, r)),
+        crate::claims::NAME => out.push(crate::claims::concise(r)),
+        crate::sets::NAME => out.push(crate::sets::concise(r)),
+        crate::nav::OUTLINE => out.push(crate::nav_text::outline(r)),
+        t if crate::history::TOOL_NAMES.contains(&t) => out.push(crate::history::concise(t, r)),
+        t if t.starts_with("lf_nav_") => out.push(crate::nav_text::concise(t, r)),
+        _ => out.push(serde_json::to_string_pretty(r).unwrap_or_default()),
+    }
+    if out.is_empty()
+        || (tool == "list_refs" && rows(&r["refs"]).is_empty())
+        || (tool == "list_repos" && rows(&r["repos"]).is_empty())
+    {
+        out.push("(no results)".into());
+    }
+    out.join("\n")
+}
+
+/// The envelope facts, one per line: `complete: false (…)`, each
+/// `skipped:` entry, and `snapshot:`.
+fn facts(env: &Value) -> String {
+    let mut out = Vec::new();
+    // First, so a cut text keeps it (the head of the facts survives).
+    // `search_code`'s is in the envelope (its `results` is an array).
+    let cursor = env["results"]
+        .get("cursor")
+        .or_else(|| env.get("cursor"))
+        .and_then(Value::as_str);
+    if let Some(c) = cursor {
+        out.push(format!("cursor: {c} (more results: pass it as cursor)"));
+    }
+    if let Some(b) = env.get("before").and_then(Value::as_u64) {
+        let n = rows(&env["results"]).len() as u64;
+        out.push(if n == 0 {
+            format!("page: no rows after the {b} on earlier pages")
+        } else {
+            format!("page: rows {}-{} of the answer", b + 1, b + n)
+        });
+    }
+    if let Some(coverage) = env.get("history").and_then(Value::as_array) {
+        let walked = coverage.iter().map(|r| n(r, "commits_walked")).sum::<u64>();
+        let total: Option<u64> = coverage
+            .iter()
+            .map(|r| r["commits_in_scope"].as_u64())
+            .sum();
+        let repos = coverage.len();
+        out.push(match total {
+            Some(total) => format!("history: walked {walked} of {total} commits in {repos} repos"),
+            None => format!("history: walked {walked} commits in {repos} repos; total unavailable"),
+        });
+    }
+    if env["complete"] == json!(false) {
+        let why = &env["truncation_reason"];
+        out.push(format!(
+            "complete: false{}",
+            if why.is_null() {
+                String::new()
+            } else {
+                // `also` (search_code, P5§23.7): every cut that applied.
+                let also: String = rows(&why["also"])
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|k| format!(" + {k}"))
+                    .collect();
+                format!(" ({}{also}: {})", s(why, "kind"), s(why, "hint"))
+            }
+        ));
+    }
+    for sk in rows(&env["skipped"]) {
+        let sc = &sk["scope"];
+        let at = match (sc.get("repo"), sc.get("ref")) {
+            (Some(r), Some(f)) => {
+                format!(" {}@{}", r.as_str().unwrap_or(""), f.as_str().unwrap_or(""))
+            }
+            (Some(r), None) => format!(" {}", r.as_str().unwrap_or("")),
+            (None, Some(f)) => format!(" {}", f.as_str().unwrap_or("")),
+            (None, None) => String::new(),
+        };
+        let count = sk
+            .get("count")
+            .and_then(Value::as_u64)
+            .map(|c| format!(" ({c})"))
+            .unwrap_or_default();
+        out.push(format!(
+            "skipped: {}{at}{count}; {}: {}",
+            s(sk, "reason"),
+            s(&sk["suggested"], "param"),
+            s(&sk["suggested"], "hint")
+        ));
+    }
+    if let Some(h) = env.get("skipped_hint").and_then(Value::as_str) {
+        out.push(format!("note: {h}"));
+    }
+    // R123 (absence audit A5, D37): inside the lag bound the answer stays
+    // complete, so the lag is the only sign that the newest commits were
+    // not searched. Shown when non-zero; `null` (not tracked) and 0 add
+    // nothing.
+    if let Some(lag) = env.get("index_lag_s").and_then(Value::as_u64)
+        && lag > 0
+    {
+        out.push(format!(
+            "index lag: {lag} s (a change fetched {lag} s ago is not searched yet; retry for the newest commits)"
+        ));
+    }
+    out.push(format!("snapshot: {}", s(env, "snapshot")));
+    out.join("\n")
+}
+
+/// The HTTP status of a tool error (design §9.1). Invisible objects are
+/// never 404: they answer like nonexistent ones, with the uniform code.
+pub fn http_status(code: ErrorCode) -> u16 {
+    match code {
+        ErrorCode::SnapshotExpired => 409,
+        ErrorCode::NotImplemented => 501,
+        ErrorCode::UnknownTool => 404,
+        ErrorCode::Internal => 500,
+        ErrorCode::NotReady => 503,
+        ErrorCode::Cancelled => 499,
+        ErrorCode::Overloaded => 429,
+        // As `/api/search`'s error mode (D41, R92).
+        ErrorCode::Incomplete => 422,
+        _ => 400,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A search_code envelope whose rows are far over the text cap, with a
+    /// budget cut and skipped[] entries.
+    fn big_envelope() -> Value {
+        let lines: Vec<Value> = (1..=40).map(|i| json!([i, "e".repeat(400)])).collect();
+        let results: Vec<Value> = (0..60)
+            .map(|f| {
+                json!({"repo": "fixtures/alpha", "ref": "refs/heads/main",
+                       "path": format!("src/f{f}.go"), "match_count": 40,
+                       "lines": lines, "cut_lines": 2})
+            })
+            .collect();
+        json!({
+            "complete": false,
+            "truncation_reason": {"kind": "budget", "hint": "narrow the scope"},
+            "results": results,
+            "skipped": [
+                {"reason": "budget", "scope": {"repo": "fixtures/beta", "ref": "refs/heads/main"},
+                 "suggested": {"param": "scope", "hint": "search this ref alone"}},
+                {"reason": "budget", "scope": {"repo": "fixtures/gamma", "ref": "refs/heads/dev"},
+                 "suggested": {"param": "scope", "hint": "search this ref alone"}}
+            ],
+            "snapshot": "lfs1.token"
+        })
+    }
+
+    fn assert_facts(t: &str) {
+        assert!(t.len() <= MAX_TEXT_BYTES, "{}", t.len());
+        assert!(t.contains("text truncated"), "not cut");
+        assert!(
+            t.contains("complete: false (budget: narrow the scope)"),
+            "lost completeness"
+        );
+        assert!(t.contains("skipped: budget fixtures/beta@refs/heads/main;"));
+        assert!(t.contains("skipped: budget fixtures/gamma@refs/heads/dev;"));
+        assert!(t.ends_with("snapshot: lfs1.token"), "lost snapshot");
+    }
+
+    #[test]
+    fn cut_text_keeps_the_envelope_facts() {
+        let env = big_envelope();
+        let concise = cap_text(concise("search_code", &env), &facts(&env), false);
+        assert_facts(&concise);
+        assert!(concise.contains("2 of these lines cut at the line byte budget"));
+        let detailed = cap_text(
+            serde_json::to_string_pretty(&env).unwrap(),
+            &facts(&env),
+            true,
+        );
+        assert_facts(&detailed);
+    }
+
+    #[test]
+    fn small_text_is_unchanged() {
+        let env = json!({"complete": true, "results": [], "skipped": [], "snapshot": "s"});
+        let c = cap_text(concise("search_code", &env), &facts(&env), false);
+        assert_eq!(c, "(no results)\nsnapshot: s");
+        let d = serde_json::to_string_pretty(&env).unwrap();
+        assert_eq!(cap_text(d.clone(), &facts(&env), true), d);
+    }
+
+    #[test]
+    fn huge_facts_are_cut_too() {
+        let body = "x".repeat(10);
+        let facts = format!("{}\nsnapshot: lfs1.t", "y".repeat(MAX_TEXT_BYTES));
+        let t = cap_text(body, &facts, false);
+        assert!(t.len() <= MAX_TEXT_BYTES);
+        assert!(t.ends_with("\nsnapshot: lfs1.t"), "lost snapshot");
+    }
+}

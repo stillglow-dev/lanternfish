@@ -1,0 +1,51 @@
+# rank score golden, weights r1 (D_max 1500)
+
+{"case_sensitive":false,"k":null,"query":"handler","refs":["refs/**"]}
+1639	g/app@refs/heads/main:src/handler.go
+1539	g/app@refs/heads/dev:src/handler.go
+1449	g/app@refs/heads/main:docs/handler.md
+1449	g/app@refs/heads/main:src/handler_test.go
+1352	g/app@refs/heads/main:one.go
+1196	g/app@refs/heads/main:vendor/lib/handler.go
+1099	g/app@refs/heads/main:web/handler.min.js
+1006	g/app@refs/heads/main:a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/deep.go
+748	g/app@refs/heads/main:gen/x.go
+
+{"k":null,"query":"Handler","refs":["refs/**"]}
+1248	g/app@refs/heads/main:src/handler.go
+1148	g/app@refs/heads/dev:src/handler.go
+946	g/app@refs/heads/main:vendor/lib/handler.go
+799	g/app@refs/heads/main:src/handler_test.go
+748	g/app@refs/heads/main:gen/x.go
+
+{"k":null,"query":"hand.er","regex":true}
+1498	g/app@refs/heads/main:src/handler.go
+1349	g/app@refs/heads/main:docs/handler.md
+1349	g/app@refs/heads/main:src/handler_test.go
+1252	g/app@refs/heads/main:one.go
+999	g/app@refs/heads/main:web/handler.min.js
+906	g/app@refs/heads/main:a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/deep.go
+
+{"k":null,"query":"e"}
+1252	g/solo@refs/heads/main:only.rs
+1239	g/app@refs/heads/main:src/handler.go
+1202	g/app@refs/heads/main:one.go
+1156	g/app@refs/heads/main:a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/deep.go
+1049	g/app@refs/heads/main:docs/handler.md
+1049	g/app@refs/heads/main:src/handler_test.go
+896	g/app@refs/heads/main:vendor/lib/handler.go
+699	g/app@refs/heads/main:web/handler.min.js
+569	g/app@refs/heads/main:gen/x.go
+
+{"case_sensitive":false,"k":null,"query":"handler or nothing","regex":false,"syntax":"zoekt"}
+1466	g/app@refs/heads/main:src/handler.go
+1296	g/app@refs/heads/main:docs/handler.md
+1296	g/app@refs/heads/main:src/handler_test.go
+1199	g/app@refs/heads/main:one.go
+1043	g/app@refs/heads/main:vendor/lib/handler.go
+946	g/app@refs/heads/main:web/handler.min.js
+853	g/app@refs/heads/main:a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/deep.go
+595	g/app@refs/heads/main:gen/x.go
+
+one-doc generation: {"k":null,"query":"x"}
+1252	g/one@refs/heads/main:a.go

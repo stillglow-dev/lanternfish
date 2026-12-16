@@ -1,0 +1,60 @@
+# Connecting an MCP client
+
+The server speaks MCP over Streamable HTTP (stateless) at `/mcp` on its query listener. A client needs two things:
+- the URL, for example `https://search.example.test/mcp`;
+- an `Authorization: Bearer <token>` header (operator guide §4 and §5).
+
+Every tool is read-only.
+
+**Keep the token out of files you commit.** Read it from an environment variable, here `LANTERNFISH_TOKEN`.
+
+## Claude Code
+
+From the operator guide, §5:
+
+```bash
+claude mcp add --transport http lanternfish https://search.example.test/mcp \
+  --header "Authorization: Bearer $LANTERNFISH_TOKEN"
+claude mcp list
+```
+
+This keeps the entry in the default `local` scope, outside the repository.
+
+To share the server entry with a team through a committed `.mcp.json`, reference the variable instead of the token. Claude Code expands `${VAR}` in `.mcp.json` according to its own documentation; that expansion is the client's behaviour and is not tested here:
+
+```json
+{
+  "mcpServers": {
+    "lanternfish": {
+      "type": "http",
+      "url": "https://search.example.test/mcp",
+      "headers": { "Authorization": "Bearer ${LANTERNFISH_TOKEN}" }
+    }
+  }
+}
+```
+
+## Other clients
+
+Any client that supports Streamable HTTP servers with custom headers can connect: give it the `/mcp` URL and the bearer header. Configuration file names and keys differ between clients and change over time, so take them from your client's documentation. Then confirm that the client lists the tools (`search_code`, `glob`, `list_tree`, `read_file`, `list_refs`, `list_repos`, `compare_revisions`, `where_else`, `explain_query`).
+
+## With OIDC
+
+The client must send a current access token whose audience the server accepts. Unless the operator set `auth.oidc.resource`, the server publishes no OAuth discovery metadata, so a client's built-in OAuth sign-in will not start by itself. Obtain the token from your identity provider and send it as the bearer header (operator guide §4.3 and §5).
+
+## Check without an agent
+
+```bash
+printf 'header = "Authorization: Bearer %s"\n' "$LANTERNFISH_TOKEN" |
+  curl -s -K - -H 'Content-Type: application/json' \
+  -d '{"query": "func main", "k": 3}' https://search.example.test/v1/tools/search_code \
+  | jq '{complete, skipped, snapshot}'
+```
+
+The token reaches curl on stdin from the shell's builtin `printf`, not on its command line, where another local user could read it.
+
+`/v1/tools/<tool>` answers with the same envelope as MCP's structured content, so the same fields can be read there.
+
+## Then add the instructions
+
+The server sends its own instructions at connect time, but not every client shows them to the model. Add [`AGENTS-snippet.md`](AGENTS-snippet.md) or the [skill](skills/lanternfish-search/SKILL.md) as well.

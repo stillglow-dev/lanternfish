@@ -1,0 +1,10 @@
+{
+  "connections": {
+    "ghes": {
+      "type": "github",
+      "url": "https://ghes.example.test",
+      "token": { "googleCloudSecret": "projects/p1/secrets/ghes-token/versions/2" },
+      "orgs": ["platform"]
+    }
+  }
+}

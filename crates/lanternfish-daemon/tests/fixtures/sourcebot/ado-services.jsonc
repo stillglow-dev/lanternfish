@@ -1,0 +1,12 @@
+{
+  "connections": {
+    "ado": {
+      "type": "azuredevops",
+      "deploymentType": "cloud",
+      "token": { "env": "ADO_PAT" },
+      "orgs": ["contoso"],
+      "projects": ["fabrikam/Web Apps"],
+      "exclude": { "disabled": true, "repos": ["Legacy/*"] }
+    }
+  }
+}

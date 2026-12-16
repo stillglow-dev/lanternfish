@@ -1,0 +1,13 @@
+{
+  "connections": {
+    "git-a": {
+      "type": "git",
+      "url": "https://git.example.test/team/alpha.git"
+    },
+    "git-b": {
+      "type": "git",
+      "url": "https://git.example.test/team/beta",
+      "revisions": { "branches": ["main", "release/*"], "tags": ["v*"] }
+    }
+  }
+}

@@ -1,0 +1,656 @@
+//! The [`EcosystemParser`] trait, the inputs and outputs it works on, the
+//! resource caps, and file selection from a tree listing.
+//!
+//! Parsers are **pure**: they never touch git, the filesystem, the network or
+//! a subprocess. The driver lists the tree, asks each parser which paths it
+//! wants ([`EcosystemParser::detect`]), applies the size caps *before*
+//! reading any blob, and hands the bytes to [`EcosystemParser::parse`]. That
+//! split is the security boundary: hostile repo content only ever reaches
+//! bounded, panic-free parsing code.
+
+use lanternfish_core::{EntryMode, TreeEntry};
+use serde::{Deserialize, Serialize};
+
+use crate::model::{
+    Dependency, DiagCode, Diagnostic, Ecosystem, Module, ModuleRole, Provenance, Publication,
+    Severity, SnapshotId,
+};
+
+/// Which size cap applies to a requested file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FileKind {
+    /// A hand-written manifest or settings file.
+    Manifest,
+    /// A machine-written lockfile (larger).
+    Lockfile,
+}
+
+/// A path a parser wants to read, with its size class.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FileRequest {
+    /// Path relative to the root tree.
+    pub path: String,
+    /// Size class.
+    pub kind: FileKind,
+}
+
+/// The bytes of one requested file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceFile {
+    /// Path relative to the root tree.
+    pub path: String,
+    /// Blob id.
+    pub blob_oid: String,
+    /// Size class it was read under.
+    pub kind: FileKind,
+    /// Contents (at most the cap for `kind`).
+    pub bytes: Vec<u8>,
+}
+
+impl SourceFile {
+    /// Provenance for a fact at `line` (1-based) in this file.
+    pub fn at(&self, line: Option<u32>) -> Provenance {
+        Provenance {
+            path: self.path.clone(),
+            line,
+            blob_oid: self.blob_oid.clone(),
+        }
+    }
+}
+
+/// Everything one parser group extracted from one snapshot. Module indices
+/// in publications and dependencies refer to `modules`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParseOutput {
+    /// Buildable units found.
+    pub modules: Vec<Module>,
+    /// Coordinates produced.
+    pub publications: Vec<Publication>,
+    /// Coordinates consumed.
+    pub dependencies: Vec<Dependency>,
+    /// Everything that was skipped, capped or not understood.
+    pub diagnostics: Vec<Diagnostic>,
+    /// NuGet projects' own `DevelopmentDependency` (agent-tools §5.2):
+    /// `Some(true)` literally true, `Some(false)` absent or literally
+    /// false, `None` not a literal.
+    pub dev_dependency: Vec<(crate::model::ModuleIdx, Option<bool>)>,
+}
+
+impl ParseOutput {
+    /// Append another output, re-basing its module indices.
+    pub fn extend(&mut self, other: ParseOutput) {
+        let base = u32::try_from(self.modules.len()).unwrap_or(u32::MAX);
+        let shift = |m: crate::model::ModuleIdx| crate::model::ModuleIdx(m.0.saturating_add(base));
+        self.modules.extend(other.modules.into_iter().map(|mut m| {
+            m.parent = m.parent.map(shift);
+            m
+        }));
+        self.publications
+            .extend(other.publications.into_iter().map(|mut p| {
+                p.module = shift(p.module);
+                p
+            }));
+        self.dependencies
+            .extend(other.dependencies.into_iter().map(|mut d| {
+                d.module = shift(d.module);
+                if let crate::model::Resolution::InternalResolved { module } = &mut d.target {
+                    *module = shift(*module);
+                }
+                d
+            }));
+        self.diagnostics.extend(other.diagnostics);
+        self.dev_dependency
+            .extend(other.dev_dependency.into_iter().map(|(m, v)| (shift(m), v)));
+    }
+}
+
+/// The parser groups, one source file each (design §8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ParserGroup {
+    /// Maven + Gradle: `jvm.rs`.
+    Jvm,
+    /// npm, pnpm, yarn, bun: `js.rs`.
+    Js,
+    /// Go + Cargo: `gomod_cargo.rs`.
+    GoCargo,
+    /// Python + NuGet: `python_dotnet.rs`.
+    PythonDotnet,
+    /// Git submodules (`.gitmodules` paired with gitlink entries): `gitlink.rs`.
+    Gitlink,
+}
+
+/// A static, side-effect-free extractor for one group of ecosystems.
+///
+/// Implementations must not panic on any input, must respect [`Limits`], and
+/// must report everything they skip as a [`Diagnostic`].
+pub trait EcosystemParser: Send + Sync + std::fmt::Debug {
+    /// Which group this is.
+    fn group(&self) -> ParserGroup;
+
+    /// The ecosystems whose coordinates it emits.
+    fn ecosystems(&self) -> &'static [Ecosystem];
+
+    /// Pick the files to read from a snapshot's full path list (UTF-8 paths
+    /// of regular files, in tree order). Called once per snapshot.
+    fn detect(&self, paths: &[&str]) -> Vec<FileRequest>;
+
+    /// Extract modules, publications and dependencies from the requested
+    /// files of one snapshot. Called once per snapshot with *all* of the
+    /// group's files, because resolution inside a repo (Maven parents, Gradle
+    /// catalogs, NuGet CPM, Cargo workspaces) needs several files together.
+    /// Dependencies come back `Pending` unless an intra-repo link is proven.
+    fn parse(&self, input: &ParseInput<'_>) -> ParseOutput;
+}
+
+/// A gitlink (submodule commit) entry of the tree. Parsers never see the
+/// gitlink as a file; `.gitmodules` maps its path to a URL.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Gitlink {
+    /// Path of the submodule, relative to the root tree.
+    pub path: String,
+    /// The pinned commit in the submodule's repo.
+    pub commit: String,
+}
+
+/// Everything a parser group gets for one snapshot.
+#[derive(Debug, Clone, Copy)]
+pub struct ParseInput<'a> {
+    /// Which snapshot.
+    pub snapshot: &'a SnapshotId,
+    /// The group's requested files that passed the caps, in tree order.
+    pub files: &'a [SourceFile],
+    /// Every gitlink of the snapshot (for submodule edges).
+    pub gitlinks: &'a [Gitlink],
+    /// The superproject's clone URL (the manifest's `clone_url`): the base
+    /// that relative `.gitmodules` URLs (`../x.git`) resolve against.
+    pub superproject_url: &'a str,
+    /// Resource caps.
+    pub limits: &'a Limits,
+}
+
+/// The gitlink entries of a tree listing (UTF-8 paths only).
+pub fn gitlinks(entries: &[TreeEntry]) -> Vec<Gitlink> {
+    entries
+        .iter()
+        .filter(|e| e.mode == EntryMode::Gitlink)
+        .filter_map(|e| {
+            Some(Gitlink {
+                path: e.path_str()?.to_string(),
+                commit: e.oid.clone(),
+            })
+        })
+        .collect()
+}
+
+/// Resource caps for untrusted input (design §2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limits {
+    /// Largest manifest read, in bytes.
+    pub max_manifest_bytes: u64,
+    /// Largest lockfile read, in bytes.
+    pub max_lockfile_bytes: u64,
+    /// Most files read per snapshot, across all groups.
+    pub max_files_per_snapshot: usize,
+    /// Most bytes read per snapshot, across all groups. Git stores identical
+    /// content once, so a small mirror can list thousands of copies of one
+    /// large blob; this bounds what extraction holds in memory at once.
+    pub max_snapshot_bytes: u64,
+    /// Most facts (modules + publications + dependencies) per file.
+    pub max_facts_per_file: usize,
+    /// Deepest structural nesting (XML/JSON/TOML/YAML).
+    pub max_nesting: usize,
+    /// Deepest property interpolation / include / parent chain.
+    pub max_indirection: usize,
+}
+
+impl Limits {
+    /// Defaults: comfortably above every T0 file (largest lockfile 610 KB,
+    /// largest manifest 36 KB).
+    pub const DEFAULT: Limits = Limits {
+        max_manifest_bytes: 256 * 1024,
+        max_lockfile_bytes: 8 * 1024 * 1024,
+        max_files_per_snapshot: 5_000,
+        max_snapshot_bytes: 64 * 1024 * 1024,
+        max_facts_per_file: 100_000,
+        max_nesting: 64,
+        max_indirection: 16,
+    };
+
+    /// The size cap for `kind`.
+    pub fn cap(&self, kind: FileKind) -> u64 {
+        match kind {
+            FileKind::Manifest => self.max_manifest_bytes,
+            FileKind::Lockfile => self.max_lockfile_bytes,
+        }
+    }
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits::DEFAULT
+    }
+}
+
+/// The last `/`-separated component of `path`.
+pub fn basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// The directory part of `path` (`""` for a root file).
+pub fn dirname(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(d, _)| d)
+}
+
+/// Classify a module's role from its manifest path (design §4.3). The first
+/// matching directory segment from the root wins.
+///
+/// A segment is matched with its decoration stripped: leading `.` / `_` and
+/// trailing `_` (`.fixtures`, `__tests__`, `__fixtures__`), plus the JS
+/// test-runner directories `__mocks__` and `__snapshots__`. Any other
+/// dot-prefixed (hidden) directory (`.github/actions/x`, `.teamcity`,
+/// `.bingo`, `.mise`) holds repo tooling, never a published module: it is
+/// [`ModuleRole::BuildLogic`] unless a later segment says fixture, example
+/// or vendored.
+pub fn classify_role(path: &str) -> ModuleRole {
+    let dir = dirname(path);
+    let segs: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
+    let mut hidden = false;
+    for (i, raw) in segs.iter().enumerate() {
+        let next = segs.get(i + 1).copied();
+        let seg = raw.trim_start_matches(['.', '_']).trim_end_matches('_');
+        let decorated = seg.len() != raw.len();
+        if decorated && matches!(seg, "mocks" | "snapshots") {
+            return ModuleRole::Fixture;
+        }
+        hidden |= raw.starts_with('.');
+        match seg {
+            "vendor" | "vendored" | "_vendor" | "node_modules" | "bower_components"
+            | "third_party" | "third-party" => {
+                return ModuleRole::Vendored;
+            }
+            "testdata"
+            | "test-data"
+            | "fixtures"
+            | "fixture"
+            | "platform-tooling-support-tests" => {
+                return ModuleRole::Fixture;
+            }
+            "src" if next == Some("it") => return ModuleRole::Fixture,
+            // A top-level or nested `test/` / `tests/` directory holds test
+            // projects (serilog `test/TestDummies`, axios `tests/module/*`,
+            // grpc-go `test/tools`), never a repo's published modules.
+            // `spec/` / `specs/` are the Jasmine / Mocha / RSpec test-suite
+            // directories (electron `spec/package.json`, antlr4
+            // `runtime/JavaScript/spec/imports/builds/*`).
+            "tests" | "test" | "spec" | "specs" => return ModuleRole::Fixture,
+            "examples" | "example" | "samples" | "sample" | "benchmarks" | "benchmark" | "docs"
+            | "testbed" | "playground" | "packages-private" => {
+                return ModuleRole::Example;
+            }
+            "buildSrc" | "build-logic" | "build-settings-logic" => return ModuleRole::BuildLogic,
+            _ => {}
+        }
+    }
+    if hidden {
+        ModuleRole::BuildLogic
+    } else {
+        ModuleRole::Primary
+    }
+}
+
+/// A file chosen for reading by a parser group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selected {
+    /// Index of the parser in the slice given to [`select_files`].
+    pub parser: usize,
+    /// Path.
+    pub path: String,
+    /// Blob id.
+    pub blob_oid: String,
+    /// Size class.
+    pub kind: FileKind,
+}
+
+/// Run every parser's `detect` over a tree listing and apply the size and
+/// count caps, without reading anything. Oversized and over-count files
+/// become diagnostics. Symlinks, gitlinks and non-UTF-8 paths are never
+/// offered to parsers.
+pub fn select_files(
+    entries: &[TreeEntry],
+    parsers: &[&dyn EcosystemParser],
+    limits: &Limits,
+) -> (Vec<Selected>, Vec<Diagnostic>) {
+    let files: Vec<&TreeEntry> = entries
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.mode,
+                EntryMode::Regular | EntryMode::Executable | EntryMode::Other(_)
+            ) && e.path_str().is_some()
+        })
+        .collect();
+    let paths: Vec<&str> = files.iter().filter_map(|e| e.path_str()).collect();
+    let by_path: std::collections::HashMap<&str, &TreeEntry> = files
+        .iter()
+        .filter_map(|e| Some((e.path_str()?, *e)))
+        .collect();
+
+    // Every request that names a selectable file, in parser then tree order.
+    let mut diags = Vec::new();
+    let mut cands: Vec<(Selected, u64)> = Vec::new();
+    for (pi, parser) in parsers.iter().enumerate() {
+        for req in parser.detect(&paths) {
+            let Some(entry) = by_path.get(req.path.as_str()) else {
+                continue;
+            };
+            let size = entry.size.unwrap_or(0);
+            if size > limits.cap(req.kind) {
+                diags.push(Diagnostic {
+                    provenance: Provenance {
+                        path: req.path.clone(),
+                        line: None,
+                        blob_oid: entry.oid.clone(),
+                    },
+                    severity: Severity::Warn,
+                    code: DiagCode::SizeCap,
+                    message: format!(
+                        "{size} bytes exceeds the {:?} cap of {}",
+                        req.kind,
+                        limits.cap(req.kind)
+                    ),
+                });
+                continue;
+            }
+            cands.push((
+                Selected {
+                    parser: pi,
+                    path: req.path,
+                    blob_oid: entry.oid.clone(),
+                    kind: req.kind,
+                },
+                size,
+            ));
+        }
+    }
+
+    // Admit manifests before lockfiles, so a pile of large lockfiles cannot
+    // starve the small files that define modules, under the count cap and
+    // the snapshot byte budget.
+    let mut admit = vec![false; cands.len()];
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+    for kind in [FileKind::Manifest, FileKind::Lockfile] {
+        for (i, (sel, size)) in cands.iter().enumerate() {
+            if sel.kind != kind {
+                continue;
+            }
+            let prov = || Provenance {
+                path: sel.path.clone(),
+                line: None,
+                blob_oid: sel.blob_oid.clone(),
+            };
+            if count >= limits.max_files_per_snapshot {
+                diags.push(Diagnostic {
+                    provenance: prov(),
+                    severity: Severity::Warn,
+                    code: DiagCode::CountCap,
+                    message: format!(
+                        "more than {} dependency files in this snapshot",
+                        limits.max_files_per_snapshot
+                    ),
+                });
+                continue;
+            }
+            match bytes.checked_add(*size) {
+                Some(b) if b <= limits.max_snapshot_bytes => bytes = b,
+                _ => {
+                    diags.push(Diagnostic {
+                        provenance: prov(),
+                        severity: Severity::Warn,
+                        code: DiagCode::SizeCap,
+                        message: format!(
+                            "{size} bytes would take this snapshot past its {} byte budget",
+                            limits.max_snapshot_bytes
+                        ),
+                    });
+                    continue;
+                }
+            }
+            count += 1;
+            if let Some(a) = admit.get_mut(i) {
+                *a = true;
+            }
+        }
+    }
+    let selected = cands
+        .into_iter()
+        .zip(admit)
+        .filter_map(|((sel, _), ok)| ok.then_some(sel))
+        .collect();
+    (selected, diags)
+}
+
+/// A detect helper: request every path whose basename satisfies `pick`.
+pub fn detect_by_basename(
+    paths: &[&str],
+    mut pick: impl FnMut(&str) -> Option<FileKind>,
+) -> Vec<FileRequest> {
+    paths
+        .iter()
+        .filter_map(|p| {
+            pick(basename(p)).map(|kind| FileRequest {
+                path: (*p).to_string(),
+                kind,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roles_follow_path_segments() {
+        let r = classify_role;
+        assert_eq!(r("go.mod"), ModuleRole::Primary);
+        assert_eq!(r("api/go.mod"), ModuleRole::Primary);
+        assert_eq!(r("vendor/github.com/x/y/go.work"), ModuleRole::Vendored);
+        assert_eq!(
+            r("maven-resolver-demos/plugin/src/it/resolve-artifact/pom.xml"),
+            ModuleRole::Fixture
+        );
+        assert_eq!(r("examples/helloworld/go.mod"), ModuleRole::Example);
+        assert_eq!(
+            r("platform-tooling-support-tests/projects/a/settings.gradle.kts"),
+            ModuleRole::Fixture
+        );
+        assert_eq!(r("tests/resources/sub/.gitmodules"), ModuleRole::Fixture);
+        assert_eq!(r("samples/Foo/Foo.csproj"), ModuleRole::Example);
+        assert_eq!(r("build-logic/build.gradle.kts"), ModuleRole::BuildLogic);
+        // Only whole segments count.
+        assert_eq!(r("my-vendored-lib/Cargo.toml"), ModuleRole::Primary);
+        assert_eq!(r("src/main/pom.xml"), ModuleRole::Primary);
+        assert_eq!(
+            r("test/TestDummies/TestDummies.csproj"),
+            ModuleRole::Fixture
+        );
+        assert_eq!(r("tests/module/cjs/package.json"), ModuleRole::Fixture);
+        assert_eq!(r("testbed/package.json"), ModuleRole::Example);
+        assert_eq!(
+            r("packages-private/sfc-playground/src/download/template/package.json"),
+            ModuleRole::Example
+        );
+        assert_eq!(r("node_modules/x/package.json"), ModuleRole::Vendored);
+        // Decorated segments: dot / underscore prefixes and dunder suffixes.
+        assert_eq!(
+            r("pnpr/.fixtures/packages/@pnpm.e2e/circular-symbol/3.1.1/package.json"),
+            ModuleRole::Fixture
+        );
+        assert_eq!(r("e2e/__tests__/a/package.json"), ModuleRole::Fixture);
+        assert_eq!(
+            r("packages/x/__fixtures__/y/package.json"),
+            ModuleRole::Fixture
+        );
+        assert_eq!(
+            r("packages/x/__mocks__/y/package.json"),
+            ModuleRole::Fixture
+        );
+        assert_eq!(r("src/__snapshots__/package.json"), ModuleRole::Fixture);
+        assert_eq!(r("_examples/demo/go.mod"), ModuleRole::Example);
+        // Other hidden directories hold repo tooling.
+        assert_eq!(r(".github/actions/x/package.json"), ModuleRole::BuildLogic);
+        assert_eq!(r(".teamcity/pom.xml"), ModuleRole::BuildLogic);
+        assert_eq!(r(".bingo/golangci-lint.mod"), ModuleRole::BuildLogic);
+        // A later segment still wins over the hidden-directory default.
+        assert_eq!(r(".github/test/x/package.json"), ModuleRole::Fixture);
+        assert_eq!(r("spec/package.json"), ModuleRole::Fixture);
+        assert_eq!(
+            r("runtime/JavaScript/spec/imports/builds/node-esm-ts/package.json"),
+            ModuleRole::Fixture
+        );
+        assert_eq!(r("openapi-spec/package.json"), ModuleRole::Primary);
+        // Undecorated look-alikes and underscore-only names stay primary.
+        assert_eq!(r("mocks/package.json"), ModuleRole::Primary);
+        assert_eq!(r("_asm/go.mod"), ModuleRole::Primary);
+        assert_eq!(r("packages/_internal/package.json"), ModuleRole::Primary);
+        // Names that merely contain "test" stay primary.
+        assert_eq!(r("tokio-test/Cargo.toml"), ModuleRole::Primary);
+        assert_eq!(
+            r("kotlinx-coroutines-test/build.gradle.kts"),
+            ModuleRole::Primary
+        );
+    }
+
+    fn entry(mode: EntryMode, path: &str, size: u64) -> TreeEntry {
+        TreeEntry {
+            mode,
+            oid: "0".repeat(40),
+            size: Some(size),
+            path: path.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn select_applies_caps_and_skips_links() {
+        let entries = vec![
+            entry(EntryMode::Regular, "go.mod", 100),
+            entry(EntryMode::Symlink, "lib/go.mod", 10),
+            entry(EntryMode::Regular, "big/go.mod", 300 * 1024),
+            entry(EntryMode::Regular, "Cargo.lock", 300 * 1024),
+            TreeEntry {
+                mode: EntryMode::Regular,
+                oid: "1".repeat(40),
+                size: Some(5),
+                path: b"bad\xff/go.mod".to_vec(),
+            },
+        ];
+        let parser = crate::gomod_cargo::GoCargoParser;
+        let parsers: [&dyn EcosystemParser; 1] = [&parser];
+        let (sel, diags) = select_files(&entries, &parsers, &Limits::DEFAULT);
+        let paths: Vec<_> = sel.iter().map(|s| s.path.as_str()).collect();
+        assert_eq!(paths, ["go.mod", "Cargo.lock"]);
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].code, DiagCode::SizeCap);
+        assert_eq!(diags[0].provenance.path, "big/go.mod");
+
+        let mut with_link = entries.clone();
+        with_link.push(TreeEntry {
+            mode: EntryMode::Gitlink,
+            oid: "a".repeat(40),
+            size: None,
+            path: b"third_party/googletest".to_vec(),
+        });
+        let (sel2, _) = select_files(&with_link, &parsers, &Limits::DEFAULT);
+        assert_eq!(sel2.len(), sel.len());
+        assert_eq!(
+            gitlinks(&with_link),
+            [Gitlink {
+                path: "third_party/googletest".into(),
+                commit: "a".repeat(40)
+            }]
+        );
+
+        let tight = Limits {
+            max_files_per_snapshot: 1,
+            ..Limits::DEFAULT
+        };
+        let (sel, diags) = select_files(&entries, &parsers, &tight);
+        assert_eq!(sel.len(), 1);
+        assert!(diags.iter().any(|d| d.code == DiagCode::CountCap));
+    }
+
+    #[test]
+    fn snapshot_byte_budget_bounds_duplicate_blobs() {
+        // One 7 MB lockfile blob listed in many directories, plus small
+        // manifests that come after the lockfiles in tree order.
+        let mut entries = Vec::new();
+        for d in 0..20 {
+            entries.push(entry(
+                EntryMode::Regular,
+                &format!("d{d:02}/Cargo.lock"),
+                7 * 1024 * 1024,
+            ));
+        }
+        for d in 0..20 {
+            entries.push(entry(
+                EntryMode::Regular,
+                &format!("d{d:02}/Cargo.toml"),
+                1000,
+            ));
+        }
+        let parser = crate::gomod_cargo::GoCargoParser;
+        let parsers: [&dyn EcosystemParser; 1] = [&parser];
+        let limits = Limits {
+            max_snapshot_bytes: 30 * 1024 * 1024,
+            ..Limits::DEFAULT
+        };
+        let (sel, diags) = select_files(&entries, &parsers, &limits);
+        let total: u64 = sel
+            .iter()
+            .map(|s| {
+                if s.kind == FileKind::Lockfile {
+                    7 * 1024 * 1024
+                } else {
+                    1000
+                }
+            })
+            .sum();
+        assert!(total <= limits.max_snapshot_bytes);
+        // Every manifest is admitted; only lockfiles are dropped.
+        assert_eq!(
+            sel.iter().filter(|s| s.kind == FileKind::Manifest).count(),
+            20
+        );
+        assert_eq!(
+            sel.iter().filter(|s| s.kind == FileKind::Lockfile).count(),
+            4
+        );
+        assert_eq!(
+            diags.iter().filter(|d| d.code == DiagCode::SizeCap).count(),
+            16
+        );
+        // Selection stays in tree order.
+        let paths: Vec<&str> = sel.iter().map(|s| s.path.as_str()).collect();
+        let mut sorted = paths.clone();
+        sorted.sort_by_key(|p| entries.iter().position(|e| e.path == p.as_bytes()));
+        assert_eq!(paths, sorted);
+    }
+
+    #[test]
+    fn path_helpers() {
+        assert_eq!(basename("a/b/go.mod"), "go.mod");
+        assert_eq!(basename("go.mod"), "go.mod");
+        assert_eq!(dirname("a/b/go.mod"), "a/b");
+        assert_eq!(dirname("go.mod"), "");
+    }
+
+    #[test]
+    fn limits_pick_cap_by_kind() {
+        let l = Limits::DEFAULT;
+        assert_eq!(l.cap(FileKind::Manifest), 256 * 1024);
+        assert_eq!(l.cap(FileKind::Lockfile), 8 * 1024 * 1024);
+    }
+}

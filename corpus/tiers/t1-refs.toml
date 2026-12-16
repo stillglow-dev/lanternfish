@@ -1,0 +1,141 @@
+# T1-refs: the ref-stress tier, ~20 T1 repos with
+# many refs, mixed ecosystems and hosts, indexed with ALL heads and tags
+# (all_refs = true), capped at 2000 refs per repo (max_refs).
+#
+# Every repo is a T1 repo: the mirrors are T1's (the mirror tool fetches
+# every head and tag), so this tier adds no mirror bytes. Entries are
+# copied from t1.toml. Chosen by ref count, at moderate tree sizes, across
+# Go, Rust, TypeScript, Python, Java, Kotlin, C#, C and C++ and 8 hosts
+# (GitHub, gitlab.com, GNOME and freedesktop GitLab, Debian salsa, KDE
+# invent, kernel.org, Gerrit/Gitiles).
+#
+# Format: the strict TOML subset in crates/lanternfish-corpus/src/toml_lite.rs.
+
+[tier]
+name = "T1-refs"
+max_refs = 2000
+all_refs = true
+target_bytes = 60_000_000_000
+max_pack_bytes = 1_500_000_000
+max_blobs = 2_000_000
+
+[[repo]]
+url = "https://github.com/ueberdosis/tiptap.git"
+lang = "typescript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/Jackett/Jackett.git"
+lang = "csharp"
+license = "GPL-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/tauri-apps/tauri.git"
+lang = "rust"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/tailscale/tailscale.git"
+lang = "go"
+license = "BSD-3-Clause"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/remix-run/react-router.git"
+lang = "typescript"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/ultralytics/ultralytics.git"
+lang = "python"
+license = "AGPL-3.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/yuliskov/SmartTube.git"
+lang = "java"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/Genymobile/scrcpy.git"
+lang = "c"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/clap-rs/clap.git"
+lang = "rust"
+license = "MIT OR Apache-2.0"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/mockito/mockito.git"
+lang = "java"
+license = "MIT"
+strata = ["library", "release-branches"]
+note = "release/N.x branches"
+
+[[repo]]
+url = "https://github.com/Kotlin/kotlinx.coroutines.git"
+lang = "kotlin"
+license = "Apache-2.0"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/mikepenz/MaterialDrawer.git"
+lang = "kotlin"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/MudBlazor/MudBlazor.git"
+lang = "csharp"
+license = "MIT"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://gitlab.com/gitlab-org/gitaly.git"
+lang = "go"
+license = "MIT"
+strata = ["service", "off-github", "release-branches"]
+
+[[repo]]
+url = "https://gitlab.gnome.org/GNOME/glib.git"
+lang = "c"
+license = "LGPL-2.1-or-later"
+strata = ["service", "off-github", "release-branches"]
+
+[[repo]]
+url = "https://salsa.debian.org/apt-team/apt.git"
+lang = "cpp"
+license = "GPL-2.0-or-later"
+strata = ["service", "off-github"]
+
+[[repo]]
+url = "https://invent.kde.org/utilities/konsole.git"
+lang = "cpp"
+license = "GPL-2.0-or-later"
+strata = ["service", "off-github", "release-branches"]
+
+[[repo]]
+url = "https://git.kernel.org/pub/scm/linux/kernel/git/jaegeuk/f2fs-tools.git"
+lang = "c"
+license = "GPL-2.0-only"
+strata = ["service", "off-github"]
+
+[[repo]]
+url = "https://gerrit.googlesource.com/jgit"
+lang = "java"
+license = "BSD-3-Clause"
+strata = ["service", "off-github", "release-branches"]
+
+[[repo]]
+url = "https://gitlab.freedesktop.org/mesa/drm.git"
+lang = "c"
+license = "MIT"
+strata = ["service", "off-github"]

@@ -1,0 +1,322 @@
+### initialize 2025-06-18
+200
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"lanternfish","version":"0.1.0"},"instructions":"<instructions.txt>"}}
+
+### initialize 2025-03-26
+200
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"lanternfish","version":"0.1.0"},"instructions":"<instructions.txt>"}}
+
+### initialize 1900-01-01
+200
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"lanternfish","version":"0.1.0"},"instructions":"<instructions.txt>"}}
+
+### initialize 2026-07-28
+200
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"lanternfish","version":"0.1.0"},"instructions":"<instructions.txt>"}}
+
+### initialize unknown capabilities
+200
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"lanternfish","version":"0.1.0"},"instructions":"<instructions.txt>"}}
+
+### initialize non-object capabilities
+200
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"initialize"}}
+
+### initialize without capabilities
+200
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"initialize"}}
+
+### legacy notifications/initialized
+202
+connection: close
+
+
+
+### legacy notifications/cancelled
+202
+connection: close
+
+
+
+### legacy unknown notification
+202
+connection: close
+
+
+
+### 2026-07-28 notifications/initialized
+202
+connection: close
+
+
+
+### client response
+400
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","error":{"code":-32600,"message":"stateless server does not accept JSON-RPC responses"}}
+
+### 2026-07-28 server/discover
+200
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","supportedVersions":["2024-11-05","2025-03-26","2025-06-18","2025-11-25","2026-07-28"],"capabilities":{"tools":{}},"instructions":"<instructions.txt>","ttlMs":0,"cacheScope":"private","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"lanternfish","version":"0.1.0"}}}}
+
+### legacy server/discover
+400
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"Invalid params: request _meta is missing or has malformed required fields: io.modelcontextprotocol/protocolVersion, io.modelcontextprotocol/clientCapabilities"}}
+
+### 2026-07-28 server/discover, unknown capabilities
+200
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","supportedVersions":["2024-11-05","2025-03-26","2025-06-18","2025-11-25","2026-07-28"],"capabilities":{"tools":{}},"instructions":"<instructions.txt>","ttlMs":0,"cacheScope":"private","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"lanternfish","version":"0.1.0"}}}}
+
+### 2026-07-28 tools/list, unknown capabilities
+200
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","id":3,"result":{"ttlMs":0,"cacheScope":"private","tools":"<tools_list.json>"}}
+
+### 2026-07-28 server/discover, non-object capabilities
+400
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"request _meta is missing or has malformed required fields: io.modelcontextprotocol/clientCapabilities"}}
+
+### 2026-07-28 tools/list, non-object capabilities
+400
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"request _meta is missing or has malformed required fields: io.modelcontextprotocol/clientCapabilities"}}
+
+### 2026-07-28 tools/list
+200
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","id":4,"result":{"ttlMs":0,"cacheScope":"private","tools":"<tools_list.json>"}}
+
+### legacy tools/list
+200
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","id":4,"result":{"tools":"<tools_list.json>"}}
+
+### 2026-07-28 tools/call
+200
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","id":4,"result":{"resultType":"complete","content":[{"type":"text","text":"refs/heads/feature-x 0eae092832b90534a9f980ceb01a8ad1ae9aa66e\nrefs/heads/main 7a7fdfaf3ff9faa5c57e22a742122d6d5fd1cb75 (default)\nrefs/heads/release-1.0 04221dcabbb133549d1f9671e1a8058098ae5b0a\nrefs/tags/v0.9 7981b6da415284b866916b26c7d69cd85bc519d2\nrefs/tags/v1.0 04221dcabbb133549d1f9671e1a8058098ae5b0a\nsnapshot: lfs1.<token>"}],"structuredContent":{"complete":true,"exact_topk":true,"generation":"v1:e5be4468ddf52ca8d2b137d375196654","index_lag_s":null,"order":"canonical","perm_as_of":"<perm_as_of>","perm_source":"static","perm_staleness_s":0,"results":{"refs":[{"commit":"0eae092832b90534a9f980ceb01a8ad1ae9aa66e","indexed":true,"is_default":false,"kind":"branch","name":"refs/heads/feature-x"},{"commit":"7a7fdfaf3ff9faa5c57e22a742122d6d5fd1cb75","indexed":true,"is_default":true,"kind":"branch","name":"refs/heads/main"},{"commit":"04221dcabbb133549d1f9671e1a8058098ae5b0a","indexed":true,"is_default":false,"kind":"branch","name":"refs/heads/release-1.0"},{"commit":"7981b6da415284b866916b26c7d69cd85bc519d2","indexed":true,"is_default":false,"kind":"tag","name":"refs/tags/v0.9"},{"commit":"04221dcabbb133549d1f9671e1a8058098ae5b0a","indexed":true,"is_default":false,"kind":"tag","name":"refs/tags/v1.0"}],"repo":"fixtures/alpha"},"skipped":[],"snapshot":"lfs1.<token>","truncation_reason":null},"isError":false}}
+
+### legacy tools/call
+200
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"refs/heads/feature-x 0eae092832b90534a9f980ceb01a8ad1ae9aa66e\nrefs/heads/main 7a7fdfaf3ff9faa5c57e22a742122d6d5fd1cb75 (default)\nrefs/heads/release-1.0 04221dcabbb133549d1f9671e1a8058098ae5b0a\nrefs/tags/v0.9 7981b6da415284b866916b26c7d69cd85bc519d2\nrefs/tags/v1.0 04221dcabbb133549d1f9671e1a8058098ae5b0a\nsnapshot: lfs1.<token>"}],"structuredContent":{"complete":true,"exact_topk":true,"generation":"v1:e5be4468ddf52ca8d2b137d375196654","index_lag_s":null,"order":"canonical","perm_as_of":"<perm_as_of>","perm_source":"static","perm_staleness_s":0,"results":{"refs":[{"commit":"0eae092832b90534a9f980ceb01a8ad1ae9aa66e","indexed":true,"is_default":false,"kind":"branch","name":"refs/heads/feature-x"},{"commit":"7a7fdfaf3ff9faa5c57e22a742122d6d5fd1cb75","indexed":true,"is_default":true,"kind":"branch","name":"refs/heads/main"},{"commit":"04221dcabbb133549d1f9671e1a8058098ae5b0a","indexed":true,"is_default":false,"kind":"branch","name":"refs/heads/release-1.0"},{"commit":"7981b6da415284b866916b26c7d69cd85bc519d2","indexed":true,"is_default":false,"kind":"tag","name":"refs/tags/v0.9"},{"commit":"04221dcabbb133549d1f9671e1a8058098ae5b0a","indexed":true,"is_default":false,"kind":"tag","name":"refs/tags/v1.0"}],"repo":"fixtures/alpha"},"skipped":[],"snapshot":"lfs1.<token>","truncation_reason":null},"isError":false}}
+
+### 2026-07-28 ping
+404
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","id":4,"error":{"code":-32601,"message":"ping"}}
+
+### legacy ping
+200
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","id":4,"result":{}}
+
+### 2026-07-28 foo/bar
+404
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","id":4,"error":{"code":-32601,"message":"foo/bar"}}
+
+### legacy foo/bar
+200
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","id":4,"error":{"code":-32601,"message":"foo/bar"}}
+
+### version header Some("1900-01-01"), _meta Some("1900-01-01")
+400
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","id":5,"error":{"code":-32022,"message":"Unsupported protocol version","data":{"requested":"1900-01-01","supported":["2024-11-05","2025-03-26","2025-06-18","2025-11-25","2026-07-28"]}}}
+
+### version header Some("1900-01-01"), _meta None
+400
+connection: close
+
+Bad Request: Unsupported MCP-Protocol-Version: 1900-01-01
+
+### version header Some("2026-07-28"), _meta Some("1900-01-01")
+400
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","id":5,"error":{"code":-32020,"message":"MCP-Protocol-Version header (2026-07-28) does not match request _meta protocolVersion (1900-01-01)"}}
+
+### version header Some("1900-01-01"), _meta Some("2026-07-28")
+400
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","id":5,"error":{"code":-32020,"message":"MCP-Protocol-Version header (1900-01-01) does not match request _meta protocolVersion (2026-07-28)"}}
+
+### version header Some("2025-06-18"), _meta Some("2026-07-28")
+400
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","id":5,"error":{"code":-32020,"message":"MCP-Protocol-Version header (2025-06-18) does not match request _meta protocolVersion (2026-07-28)"}}
+
+### version header Some("2099-01-01"), _meta Some("2099-01-01")
+400
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","id":5,"error":{"code":-32022,"message":"Unsupported protocol version","data":{"requested":"2099-01-01","supported":["2024-11-05","2025-03-26","2025-06-18","2025-11-25","2026-07-28"]}}}
+
+### version header None, _meta Some("2026-07-28")
+400
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","id":5,"error":{"code":-32020,"message":"request _meta protocolVersion requires MCP-Protocol-Version header"}}
+
+### legacy, version header 1900-01-01
+400
+connection: close
+
+Bad Request: Unsupported MCP-Protocol-Version: 1900-01-01
+
+### legacy body 
+400
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error: EOF while parsing a value at line 1 column 0"}}
+
+### 2026-07-28 body 
+400
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error: EOF while parsing a value at line 1 column 0"}}
+
+### legacy body {
+400
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error: EOF while parsing an object at line 1 column 1"}}
+
+### 2026-07-28 body {
+400
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error: EOF while parsing an object at line 1 column 1"}}
+
+### legacy body {"jsonrpc":"2.0","id":6}
+400
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","id":6,"error":{"code":-32600,"message":"Invalid request: unrecognized JSON-RPC message"}}
+
+### 2026-07-28 body {"jsonrpc":"2.0","id":6}
+400
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","id":6,"error":{"code":-32600,"message":"Invalid request: unrecognized JSON-RPC message"}}
+
+### legacy body {"jsonrpc":"1.0","id":6,"method":"tools/list"}
+400
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","id":6,"error":{"code":-32600,"message":"Invalid request: unrecognized JSON-RPC message"}}
+
+### 2026-07-28 body {"jsonrpc":"1.0","id":6,"method":"tools/list"}
+400
+connection: close
+content-type: application/json
+
+{"jsonrpc":"2.0","id":6,"error":{"code":-32600,"message":"Invalid request: unrecognized JSON-RPC message"}}
+
+### wrong Content-Type
+415
+connection: close
+
+Unsupported Media Type: Content-Type must be application/json
+
+### Accept without text/event-stream
+406
+connection: close
+
+Not Acceptable: Client must accept both application/json and text/event-stream
+
+### no token
+401
+connection: close
+content-type: application/json
+www-authenticate: Bearer
+
+{"error":{"code":"unauthorized"}}
+
+### GET /mcp
+405
+allow: POST
+connection: close
+
+Method Not Allowed
+
+### DELETE /mcp
+405
+allow: POST
+connection: close
+
+Method Not Allowed
+

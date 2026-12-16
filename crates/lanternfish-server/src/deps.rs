@@ -1,0 +1,1293 @@
+//! The opt-in, namespaced dependency toolset `lf_deps_*` (design §6: P5b,
+//! outside the frozen default set): `lf_deps_dependents`,
+//! `lf_deps_dependencies`, `lf_deps_publishes`, `lf_deps_resolve`,
+//! `lf_deps_impact`, and the build-fact tools `lf_deps_build_facts` and
+//! `lf_deps_resolved_versions` (design build-facts §6) over
+//! [`lanternfish_deps::query`] and [`lanternfish_deps::facts::serve`]
+//! against a read-only graph database (`--deps-db`).
+//!
+//! **Build facts.** Versions are statically resolved per `(repo, ref)`
+//! and selected per caller (design build-facts §5.3): a value a hidden
+//! publisher supplies reads exactly as one from a publisher outside the
+//! corpus. `lf_deps_resolved_versions` rows with no value make the answer
+//! `complete: false` with one `unresolved_version` `skipped[]` entry per
+//! `(repo, ref)` (a proposed additive reason, like `no_visible_default`).
+//!
+//! **Visibility (D18).** Every call computes the principal's view through
+//! [`Core::begin`] and passes it to the graph as
+//! [`Visible::Refs`]: the exact `(repo, full ref name)` pairs the principal
+//! may see. The graph removes facts of every other `(repo, ref)` before it
+//! counts, ranks or walks anything, and reports a resolution to an invisible
+//! publisher as `external`. `Visible::Refs` is used even when every ref is
+//! visible, so a restricted and an unrestricted principal run the same code
+//! path.
+//!
+//! **Errors.** Repo arguments go through [`crate::core::Ctx::resolve_repo`]
+//! first, so a hidden repo and a nonexistent one give the identical
+//! `unknown_repo`. Coordinate and version-range syntax errors are
+//! `invalid_argument` carrying only the caller's strings; anything else the
+//! graph reports is `internal`, with no detail.
+//!
+//! **Caps.** `limit` is at most [`MAX_LIMIT`], `max_depth` at most
+//! [`MAX_DEPTH`]. With concise text the rendered lines are at most
+//! [`MAX_CONCISE_BYTES`] and the structured results at most
+//! [`MAX_STRUCTURED_BYTES`]; with detailed text the structured results are
+//! at most [`MAX_RESULT_BYTES`]. Past a cap, trailing entries are dropped
+//! from both and the envelope says `complete: false` (`cap`).
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use lanternfish_deps::Scope as DepScope;
+use lanternfish_deps::facts::serve as facts;
+use lanternfish_deps::query::{self, Filters, IMPACT_DEFAULT_SCOPES, Visible, parse_coordinate};
+use lanternfish_deps::version::parse_range;
+use rusqlite::Connection;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::core::{Core, Ctx};
+use crate::error::{ErrorCode, ToolError};
+use crate::meta::{Envelope, SkipScope, Skipped, Truncation, TruncationReason};
+use crate::principal::Principal;
+
+/// The tool names, in `tools/list` order.
+pub const DEPS_TOOL_NAMES: [&str; 7] = [
+    "lf_deps_dependents",
+    "lf_deps_dependencies",
+    "lf_deps_publishes",
+    "lf_deps_resolve",
+    "lf_deps_impact",
+    "lf_deps_build_facts",
+    "lf_deps_resolved_versions",
+];
+
+/// Default `limit`.
+pub const DEFAULT_LIMIT: usize = 50;
+/// Largest `limit`.
+pub const MAX_LIMIT: usize = 200;
+/// Default `max_depth` of `lf_deps_impact`.
+pub const DEFAULT_DEPTH: usize = 8;
+/// Largest `max_depth` of `lf_deps_impact`.
+pub const MAX_DEPTH: usize = 16;
+/// Most bytes of the structured `results` (compact JSON) with
+/// `response_format: "detailed"`. Below the text cap
+/// ([`crate::tools::MAX_TEXT_BYTES`], 48 KiB) with room for the envelope
+/// facts, so a client that shows the model only the text block sees whole
+/// results and `complete: false (cap)`.
+pub const MAX_RESULT_BYTES: usize = 44 << 10;
+/// Most bytes of the concise text body (one line per row). Leaves room
+/// in the text cap for the envelope facts (up to 50 `skipped[]` lines),
+/// so the body is never cut: rows that do not fit are dropped from the
+/// structured results too and the envelope says `complete: false (cap)`.
+pub const MAX_CONCISE_BYTES: usize = 32 << 10;
+
+/// The server instructions paragraph for the deps toolset.
+pub const DEPS_INSTRUCTIONS: &str = "\
+- The lf_deps_* tools answer package-dependency questions from a static \
+graph of the manifests and lockfiles (Maven/Gradle, npm, Go, Cargo, PyPI, \
+NuGet, Bazel, git submodules) on the refs it was built from: each repo's \
+default branch, or every pinned ref. A visible ref the graph does not cover, \
+or that changed since it was built, is reported as a no_dep_graph shortfall. \
+Coordinates are ecosystem:name \
+(\"maven:com.example:widget\", \"npm:@acme/ui\", \"go:example.com/acme/lib\"). \
+lf_deps_dependents: who depends on a coordinate; lf_deps_dependencies: what a \
+repo depends on and how each edge resolved; lf_deps_publishes: what a repo \
+publishes; lf_deps_resolve: which repo publishes a coordinate; \
+lf_deps_impact: transitive dependents of a repo (takes a repo id, not a \
+coordinate); lf_deps_build_facts: the version each module of a repo@ref \
+actually builds with, and why; lf_deps_resolved_versions: which repos build \
+a coordinate at which version, inside or outside a range. Versions marked \
+resolved are statically resolved build facts with a citation chain: \
+\"range\" means the build tool picks within it, \"unresolved\" says why. \
+Every fact cites repo@ref:path#Lline; `hidden` counts what the \
+default filters left out. Edges are as declared in source build files; \
+published_form says whether the published artifact keeps them (confirmed, \
+differs, unchecked) and exposure what its consumers inherit: \
+transitive_compile is inherited, transitive_runtime is inherited at run \
+time only, conditional only under its note, dropped/bundled/not_transitive/\
+not_published are not inherited, and unknown is not settled (never read it \
+as absent). The graph is static: confirm with read_file or search_code when \
+it matters.";
+
+/// A read-only dependency graph, shared by every request.
+#[derive(Clone)]
+pub struct DepsDb {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl std::fmt::Debug for DepsDb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DepsDb")
+    }
+}
+
+impl DepsDb {
+    /// Open a `lanternfish-deps build` output read-only.
+    pub fn open(path: &Path) -> anyhow::Result<Self> {
+        Ok(DepsDb {
+            conn: Arc::new(Mutex::new(lanternfish_deps::store::open_read_only(path)?)),
+        })
+    }
+
+    pub(crate) fn with<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, ToolError>,
+    ) -> Result<T, ToolError> {
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| crate::oplog::internal_at("deps.lock", "deps_store"))?;
+        f(&guard)
+    }
+}
+
+fn obj(props: Value, required: &[&str]) -> Value {
+    json!({
+        "type": "object",
+        "properties": props,
+        "required": required,
+        "additionalProperties": false,
+    })
+}
+
+/// The `tools/list` entries of the deps toolset.
+pub fn definitions() -> Vec<Value> {
+    let ann = |title: &str| {
+        json!({"title": title, "readOnlyHint": true, "destructiveHint": false,
+               "idempotentHint": true, "openWorldHint": false})
+    };
+    let def = |name: &str, title: &str, desc: String, schema: Value| {
+        json!({"name": name, "title": title, "description": desc,
+               "inputSchema": schema, "annotations": ann(title)})
+    };
+    let coord = "package coordinate ecosystem:name, ecosystem one of maven, npm, go, cargo, \
+                 pypi, nuget, bazel, git-submodule (e.g. maven:com.example:widget, \
+                 npm:@acme/ui, go:example.com/acme/lib); a Go package path resolves to its \
+                 module by prefix";
+    let common = || {
+        json!({
+            "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": DEFAULT_LIMIT,
+                      "description": "most entries returned"},
+            "include_nonprimary": {"type": "boolean", "default": false,
+                      "description": "also count fixture, example, vendored and build-logic modules"},
+            "include_transitive": {"type": "boolean", "default": false,
+                      "description": "also count lockfile-only and Go // indirect pins"},
+            "snapshot": {"type": "string", "description": "snapshot token from an earlier response (pins the view)"},
+            "response_format": {"type": "string", "enum": ["concise", "detailed"], "default": "concise",
+                      "description": "text rendering: compact JSON of the results, or the full envelope"},
+        })
+    };
+    let with = |extra: Value, required: &[&str]| {
+        let mut props = common();
+        if let (Some(p), Value::Object(e)) = (props.as_object_mut(), extra) {
+            p.extend(e);
+        }
+        obj(props, required)
+    };
+    let repo = json!({"type": "string", "description": "repo id, e.g. host/owner/name"});
+    vec![
+        def(
+            "lf_deps_dependents",
+            "Package dependents",
+            format!(
+                "Which repos and modules depend on a package coordinate (on the refs the \
+                 graph was built from; a visible ref not covered, or changed, is reported as \
+                 a no_dep_graph shortfall), with declared and locked versions and a repo@ref:path#Lline citation per \
+                 edge. Other repos first. hidden counts what the default filters left out. \
+                 Edges are as declared in source build files; published_form says whether \
+                 the published artifact keeps them; do not treat differs/unchecked edges as \
+                 confirmed dependencies. resolved is the statically resolved build version \
+                 (range: the build tool picks within it; unresolved: says why); \
+                 version_range compares it. Default limit {DEFAULT_LIMIT}.\nExamples:\n\
+                 {{\"coordinate\": \"maven:com.example:widget\"}}\n\
+                 {{\"coordinate\": \"npm:@acme/ui\", \"version_range\": \"<2.1.0\", \"include_transitive\": true}}"
+            ),
+            with(
+                json!({
+                    "coordinate": {"type": "string", "description": coord},
+                    "version_range": {"type": "string",
+                        "description": "keep dependents whose locked (else declared) version is in this range, in the ecosystem's grammar"},
+                }),
+                &["coordinate"],
+            ),
+        ),
+        def(
+            "lf_deps_dependencies",
+            "Repo dependencies",
+            format!(
+                "Everything a repo's modules depend on (on the refs the graph was built from; \
+                 a visible ref not covered, or changed, is reported as a no_dep_graph \
+                 shortfall), and how each edge resolved: cross-repo (to the corpus repo that publishes it), ambiguous, \
+                 unresolved or external, with citations and parser diagnostics. \
+                 Edges are as declared in source build files; published_form says whether \
+                 the published artifact keeps them; do not treat differs/unchecked edges as \
+                 confirmed dependencies. resolved is the statically resolved build version \
+                 (range: the build tool picks within it; unresolved: says why). \
+                 Default limit {DEFAULT_LIMIT}.\nExamples:\n\
+                 {{\"repo\": \"host/acme/api\"}}\n\
+                 {{\"repo\": \"host/acme/api\", \"include_internal\": true, \"limit\": 100}}"
+            ),
+            with(
+                json!({
+                    "repo": repo,
+                    "include_internal": {"type": "boolean", "default": false,
+                        "description": "also list same-repo edges"},
+                }),
+                &["repo"],
+            ),
+        ),
+        def(
+            "lf_deps_publishes",
+            "Repo publications",
+            "The package coordinates a repo publishes from its manifests (on the refs the graph \
+             was built from; a visible ref not covered, or changed, is reported as a \
+             no_dep_graph shortfall), with how many other repos depend on each, and the modules that publish nothing \
+             with why.\nExample: {\"repo\": \"host/acme/widget\"}"
+                .into(),
+            with(json!({"repo": repo}), &["repo"]),
+        ),
+        def(
+            "lf_deps_resolve",
+            "Resolve coordinate",
+            "Which corpus repo (if any) publishes a coordinate: in-corpus, ambiguous \
+             (several publishers, forks clustered), external (depended on, published by no \
+             corpus repo) or unknown, with confidence and citations.\nExamples:\n\
+             {\"coordinate\": \"maven:com.example:widget\"}\n\
+             {\"coordinate\": \"go:example.com/acme/lib/retry\"}"
+                .into(),
+            obj(
+                json!({
+                    "coordinate": {"type": "string", "description": coord},
+                    "snapshot": {"type": "string", "description": "snapshot token from an earlier response (pins the view)"},
+                    "response_format": {"type": "string", "enum": ["concise", "detailed"], "default": "concise",
+                        "description": "text rendering: compact JSON of the results, or the full envelope"},
+                }),
+                &["coordinate"],
+            ),
+        ),
+        def(
+            "lf_deps_impact",
+            "Change impact",
+            format!(
+                "Transitive dependents of a repo (a repo id, not a coordinate): a \
+                 breadth-first walk over reverse cross-repo edges between the refs the graph \
+                 was built from (a visible ref not covered, or changed, is reported as a \
+                 no_dep_graph shortfall), nearest first, with depth and one cited witness path per dependent. Follows \
+                 compile, runtime, provided, peer and build edges by default; \
+                 excluded_by_scope lists dependents only other scopes reach. Edges are as \
+                 declared in source build files: each hop's published_form says whether the \
+                 published artifact keeps it, link whether the module the previous hop \
+                 consumed reaches the declaring module, and path_form is the worst along the \
+                 path; do not treat differs/unchecked paths as confirmed. Nothing is pruned \
+                 for it. Each hop's resolved is the statically resolved build version. max_depth \
+                 1..={MAX_DEPTH} (default {DEFAULT_DEPTH}).\nExamples:\n\
+                 {{\"repo\": \"host/acme/widget\"}}\n\
+                 {{\"repo\": \"host/acme/widget\", \"max_depth\": 2, \"include_test\": true}}"
+            ),
+            with(
+                json!({
+                    "repo": repo,
+                    "max_depth": {"type": "integer", "minimum": 1, "maximum": MAX_DEPTH, "default": DEFAULT_DEPTH},
+                    "include_test": {"type": "boolean", "default": false,
+                        "description": "also follow test, dev and BOM-import edges"},
+                    "include_build_plugin": {"type": "boolean", "default": false,
+                        "description": "also follow build-plugin edges"},
+                    "include_other": {"type": "boolean", "default": false,
+                        "description": "also follow unmapped Gradle configurations"},
+                }),
+                &["repo"],
+            ),
+        ),
+        def(
+            "lf_deps_build_facts",
+            "Build facts",
+            format!(
+                "The version each module of a repo@ref actually builds with (lockfile beats \
+                 declaration), what the declarations alone give, and the cited chain that \
+                 supplies it (properties, parents, BOMs, catalogs, platforms, CPM, lockfiles), \
+                 statically, without running the build. kind exact | range (the build tool \
+                 picks within it) | unresolved (reason says why, e.g. external_bom g:a:V). \
+                 Submodule pins map the gitlink commit to tags. Default limit \
+                 {DEFAULT_LIMIT}.\nExamples:\n\
+                 {{\"repo\": \"host/acme/api\", \"coordinate\": \"maven:org.example:codec\"}}\n\
+                 {{\"repo\": \"host/acme/api\", \"ref\": \"v3.2.0\", \"module\": \"svc/pom.xml\"}}"
+            ),
+            obj(
+                json!({
+                    "repo": repo,
+                    "ref": {"type": "string", "description": "branch or tag (default: the default branch)"},
+                    "module": {"type": "string", "description": "a module's manifest path or directory"},
+                    "coordinate": {"type": "string", "description": coord},
+                    "scope": {"type": "string", "description": "only this scope (compile, runtime, test, ...)"},
+                    "include_lock_only": {"type": "boolean", "default": false,
+                        "description": "also list transitive lockfile entries"},
+                    "include_nonprimary": {"type": "boolean", "default": false,
+                        "description": "also list fixture, example, vendored and build-logic modules"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": DEFAULT_LIMIT,
+                        "description": "most facts returned"},
+                    "snapshot": {"type": "string", "description": "snapshot token from an earlier response (pins the view)"},
+                    "response_format": {"type": "string", "enum": ["concise", "detailed"], "default": "concise",
+                        "description": "text rendering: one line per fact, or the full envelope with every chain"},
+                }),
+                &["repo"],
+            ),
+        ),
+        def(
+            "lf_deps_resolved_versions",
+            "Resolved versions",
+            format!(
+                "Which repos build a coordinate at which statically resolved version, across \
+                 default branches (or refs). With range, rows are split into inside, outside \
+                 and maybe (a range that straddles it, or not comparable); outside=true \
+                 (default) returns outside plus maybe rows, never dropping maybe. Unresolved \
+                 rows are listed with reasons and make the answer complete=false. Counts are \
+                 per bucket. Default limit {DEFAULT_LIMIT}.\nExamples:\n\
+                 {{\"coordinate\": \"maven:org.example:codec\", \"range\": \"[1.16,)\"}}\n\
+                 {{\"coordinate\": \"npm:lodash\", \"range\": \">=4.17.21\", \"group_by\": \"repo\"}}"
+            ),
+            obj(
+                json!({
+                    "coordinate": {"type": "string", "description": coord},
+                    "range": {"type": "string", "description": "version range R in the ecosystem's grammar"},
+                    "outside": {"type": "boolean", "default": true,
+                        "description": "with range: list outside (true) or inside (false) rows; maybe rows are always listed"},
+                    "refs": {"type": "array", "items": {"type": "string"},
+                        "description": "branches, tags or globs (refs/heads/release/*); default: default branches"},
+                    "scope": {"type": "string", "description": "only this scope (compile, runtime, test, ...)"},
+                    "include_lock_only": {"type": "boolean", "default": true,
+                        "description": "count transitive lockfile entries"},
+                    "include_nonprimary": {"type": "boolean", "default": false,
+                        "description": "also count fixture, example, vendored and build-logic modules"},
+                    "group_by": {"type": "string", "enum": ["version", "repo"], "default": "version",
+                        "description": "row order: by bucket and version, or by repo"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": DEFAULT_LIMIT,
+                        "description": "most rows returned"},
+                    "snapshot": {"type": "string", "description": "snapshot token from an earlier response (pins the view)"},
+                    "response_format": {"type": "string", "enum": ["concise", "detailed"], "default": "concise",
+                        "description": "text rendering: one line per row, or the full envelope"},
+                }),
+                &["coordinate"],
+            ),
+        ),
+    ]
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DependentsArgs {
+    coordinate: String,
+    version_range: Option<String>,
+    limit: Option<usize>,
+    include_nonprimary: Option<bool>,
+    include_transitive: Option<bool>,
+    snapshot: Option<String>,
+    #[allow(dead_code)]
+    response_format: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RepoArgs {
+    repo: String,
+    include_internal: Option<bool>,
+    limit: Option<usize>,
+    include_nonprimary: Option<bool>,
+    include_transitive: Option<bool>,
+    snapshot: Option<String>,
+    #[allow(dead_code)]
+    response_format: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublishesArgs {
+    repo: String,
+    limit: Option<usize>,
+    include_nonprimary: Option<bool>,
+    include_transitive: Option<bool>,
+    snapshot: Option<String>,
+    #[allow(dead_code)]
+    response_format: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResolveArgs {
+    coordinate: String,
+    snapshot: Option<String>,
+    #[allow(dead_code)]
+    response_format: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImpactArgs {
+    repo: String,
+    max_depth: Option<usize>,
+    include_test: Option<bool>,
+    include_build_plugin: Option<bool>,
+    include_other: Option<bool>,
+    limit: Option<usize>,
+    include_nonprimary: Option<bool>,
+    include_transitive: Option<bool>,
+    snapshot: Option<String>,
+    #[allow(dead_code)]
+    response_format: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BuildFactsArgs {
+    repo: String,
+    #[serde(rename = "ref")]
+    ref_name: Option<String>,
+    module: Option<String>,
+    coordinate: Option<String>,
+    scope: Option<String>,
+    include_lock_only: Option<bool>,
+    include_nonprimary: Option<bool>,
+    limit: Option<usize>,
+    snapshot: Option<String>,
+    #[allow(dead_code)]
+    response_format: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResolvedVersionsArgs {
+    coordinate: String,
+    range: Option<String>,
+    outside: Option<bool>,
+    refs: Option<Vec<String>>,
+    scope: Option<String>,
+    include_lock_only: Option<bool>,
+    include_nonprimary: Option<bool>,
+    group_by: Option<String>,
+    limit: Option<usize>,
+    snapshot: Option<String>,
+    #[allow(dead_code)]
+    response_format: Option<String>,
+}
+
+fn scope_arg(s: Option<&str>) -> Result<Vec<DepScope>, ToolError> {
+    match s {
+        None => Ok(Vec::new()),
+        Some(x) => serde_json::from_value::<DepScope>(Value::String(x.trim().to_string()))
+            .map(|sc| vec![sc])
+            .map_err(|_| {
+                invalid(format!("unknown scope {x:?}")).hint(
+                    "one of compile, runtime, provided, peer, build, optional, import, test, dev, \
+                     build-plugin, other",
+                )
+            }),
+    }
+}
+
+/// `unresolved_version` `skipped[]` entries, one per `(repo, ref)` of the
+/// unresolved rows. The hint names only reason classes the rows carry.
+fn unresolved_skips(rows: &[(String, String, String)]) -> Vec<Skipped> {
+    let mut by: std::collections::BTreeMap<
+        (String, String),
+        (u64, std::collections::BTreeSet<String>),
+    > = std::collections::BTreeMap::new();
+    for (repo, rf, reason) in rows {
+        let e = by.entry((repo.clone(), rf.clone())).or_default();
+        e.0 += 1;
+        let class = reason.split_whitespace().next().unwrap_or("unknown");
+        e.1.insert(class.to_string());
+    }
+    by.into_iter()
+        .map(|((repo, rf), (count, classes))| {
+            let external = classes.iter().any(|c| c.starts_with("external_"));
+            let hint = format!(
+                "build version not statically resolved ({}); the unresolved rows cite the line{}",
+                classes.into_iter().collect::<Vec<_>>().join(", "),
+                if external {
+                    " that names the parent / BOM / platform: read it, or index that \
+                     coordinate's release tag"
+                } else {
+                    ": read it with read_file"
+                }
+            );
+            let mut sk = Skipped::new(
+                "unresolved_version",
+                SkipScope {
+                    repo: Some(repo),
+                    ref_name: Some(rf),
+                },
+                "read_file",
+                hint,
+            );
+            sk.count = Some(count);
+            sk
+        })
+        .collect()
+}
+
+/// `unresolved_version` `skipped[]` entries for modules whose facts a cap
+/// cut short (one per `(repo, ref)`, `count` = modules): a fact for the
+/// coordinate may be missing there, so the answer is never silently short.
+fn capped_skips(rows: &[(String, String, String)]) -> Vec<Skipped> {
+    let mut by: std::collections::BTreeMap<
+        (String, String),
+        (u64, std::collections::BTreeSet<String>),
+    > = std::collections::BTreeMap::new();
+    for (repo, rf, reason) in rows {
+        let e = by.entry((repo.clone(), rf.clone())).or_default();
+        e.0 += 1;
+        e.1.insert(
+            reason
+                .split_whitespace()
+                .next()
+                .unwrap_or("cap")
+                .to_string(),
+        );
+    }
+    by.into_iter()
+        .map(|((repo, rf), (count, classes))| {
+            let hint = format!(
+                "build facts of {count} module(s) were cut short ({}); a value for this \
+                 coordinate may be missing there: read the module's build files",
+                classes.into_iter().collect::<Vec<_>>().join(", ")
+            );
+            let mut sk = Skipped::new(
+                "unresolved_version",
+                SkipScope {
+                    repo: Some(repo),
+                    ref_name: Some(rf),
+                },
+                "read_file",
+                hint,
+            );
+            sk.count = Some(count);
+            sk
+        })
+        .collect()
+}
+
+fn parse<T: serde::de::DeserializeOwned>(args: &Value) -> Result<T, ToolError> {
+    let v = match args {
+        Value::Null => json!({}),
+        v => v.clone(),
+    };
+    serde_json::from_value(v).map_err(|e| {
+        ToolError::new(ErrorCode::InvalidArgument)
+            .detail(e.to_string())
+            .hint("see the tool's input schema")
+    })
+}
+
+fn invalid(detail: String) -> ToolError {
+    ToolError::new(ErrorCode::InvalidArgument).detail(detail)
+}
+
+fn in_range(name: &str, v: Option<usize>, default: usize, max: usize) -> Result<usize, ToolError> {
+    match v.unwrap_or(default) {
+        n if (1..=max).contains(&n) => Ok(n),
+        n => Err(invalid(format!("{name} must be 1..={max}, got {n}"))),
+    }
+}
+
+fn filters(
+    limit: Option<usize>,
+    nonprimary: Option<bool>,
+    transitive: Option<bool>,
+) -> Result<Filters, ToolError> {
+    Ok(Filters {
+        limit: in_range("limit", limit, DEFAULT_LIMIT, MAX_LIMIT)?,
+        include_nonprimary: nonprimary.unwrap_or(false),
+        include_transitive: transitive.unwrap_or(false),
+        include_internal: false,
+        scopes: Vec::new(),
+    })
+}
+
+fn coordinate(s: &str) -> Result<lanternfish_deps::Coordinate, ToolError> {
+    parse_coordinate(s).map_err(|e| {
+        invalid(e.to_string()).hint(
+            "ecosystem:name with ecosystem one of maven, npm, go, cargo, pypi, nuget, bazel, \
+             git-submodule",
+        )
+    })
+}
+
+/// The principal's view as `(repo id, full ref name)` pairs (D18).
+fn visible(ctx: &Ctx) -> Visible {
+    let mut pairs = HashSet::new();
+    for repo in ctx.visible_repos() {
+        for rf in ctx.visible_refs(&repo) {
+            let (r, name) = ctx.ref_name(&rf);
+            pairs.insert((r.to_string(), name.to_string()));
+        }
+    }
+    Visible::Refs(pairs)
+}
+
+/// How many of the caller's visible refs the graph does not cover (A7,
+/// D104): no snapshot, or a snapshot of another commit than the one the
+/// index serves (the ref changed since the build). It iterates the
+/// caller's visible refs, never graph rows, so a hidden ref (with or
+/// without a snapshot, stale or not) changes neither the count nor the
+/// text.
+fn refs_not_in_graph(db: &DepsDb, ctx: &Ctx) -> Result<u64, ToolError> {
+    let built = db.with(|conn| {
+        query::snapshot_refs(conn)
+            .map_err(|_| crate::oplog::internal_at("deps.snapshots", "deps_store"))
+    })?;
+    let mut n = 0u64;
+    for r in ctx.visible_repos() {
+        for rf in ctx.visible_refs(&r) {
+            let (id, name) = ctx.ref_name(&rf);
+            let covered = built
+                .get(&(id.to_string(), name.to_string()))
+                .is_some_and(|commit| commit == ctx.indexed_commit(&rf));
+            if !covered {
+                n += 1;
+            }
+        }
+    }
+    Ok(n)
+}
+
+/// The aggregate `no_dep_graph` shortfall for `n` visible refs the graph
+/// does not cover. It has no scope: every graph tool's answer draws on
+/// the whole view (`dependent_repos`, how an edge resolved).
+fn no_dep_graph_skip(n: u64) -> Skipped {
+    let hint = if n == 1 {
+        "1 visible ref is not in the dependency graph or has changed since it was built; \
+         search it with search_code"
+            .to_string()
+    } else {
+        format!(
+            "{n} visible refs are not in the dependency graph or have changed since it was \
+             built; search them with search_code"
+        )
+    };
+    let mut sk = Skipped::new(
+        "no_dep_graph",
+        SkipScope {
+            repo: None,
+            ref_name: None,
+        },
+        "search_code",
+        hint,
+    );
+    sk.count = Some(n);
+    sk
+}
+
+/// A visible repo the graph has no record of. The repo is visible, so
+/// saying so reveals nothing.
+fn not_in_graph(repo: &str) -> ToolError {
+    ToolError::new(ErrorCode::UnknownRepo)
+        .detail(format!("no dependency graph for {repo:?}"))
+        .hint("the graph covers the repos of the manifest it was built from")
+}
+
+/// Map a graph error on a visible repo: a missing repo is
+/// [`not_in_graph`], anything else `internal`.
+fn graph_err(repo: &str) -> impl Fn(anyhow::Error) -> ToolError + '_ {
+    move |e| {
+        if e.to_string().starts_with("unknown repo") {
+            not_in_graph(repo)
+        } else {
+            crate::oplog::internal_at("deps.graph", "deps_store")
+        }
+    }
+}
+
+fn to_value<T: serde::Serialize>(v: &T) -> Result<Value, ToolError> {
+    serde_json::to_value(v).map_err(|_| ToolError::internal())
+}
+
+fn bytes(v: &Value) -> usize {
+    serde_json::to_vec(v).map_or(usize::MAX, |b| b.len())
+}
+
+/// Most bytes of the structured `results` when the text is concise: the
+/// concise text (one line per row) must fit [`MAX_CONCISE_BYTES`], and the
+/// structured content, which carries every field, may be larger up to
+/// this bound.
+pub const MAX_STRUCTURED_BYTES: usize = 96 << 10;
+
+/// Response caps of a deps answer's `results`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Caps {
+    /// Concise text body bytes.
+    pub concise: usize,
+    /// Structured JSON bytes when the text is concise.
+    pub structured: usize,
+    /// JSON bytes when the text is detailed (the text is that JSON).
+    pub detailed: usize,
+}
+
+/// The caps of every arm but the union arm.
+pub const CAPS: Caps = Caps {
+    concise: MAX_CONCISE_BYTES,
+    structured: MAX_STRUCTURED_BYTES,
+    detailed: MAX_RESULT_BYTES,
+};
+
+/// Whether `v` (a tool's `results`) is over its budget: with concise
+/// text (`tool` given), the concise rendering over `caps.concise` or
+/// the JSON over `caps.structured`; with detailed text, the JSON over
+/// `caps.detailed` (the detailed text is that JSON). With [`CAPS`]:
+/// [`MAX_CONCISE_BYTES`], [`MAX_STRUCTURED_BYTES`], [`MAX_RESULT_BYTES`].
+fn over(v: &Value, concise: Option<&str>, caps: Caps) -> bool {
+    match concise {
+        Some(tool) => {
+            bytes(v) > caps.structured || crate::deps_text::concise(tool, v).len() > caps.concise
+        }
+        None => bytes(v) > caps.detailed,
+    }
+}
+
+/// Drop trailing entries of `lists` (in that order of preference: the
+/// longest list first) until `v` fits its budget ([`over`]). Returns
+/// whether anything was dropped; the graph's own `truncated` is set too.
+pub(crate) fn cap_results(
+    v: &mut Value,
+    lists: &[&str],
+    concise: Option<&str>,
+    caps: Caps,
+) -> bool {
+    let mut cut = false;
+    while over(v, concise, caps) {
+        if !drop_tail(v, lists) {
+            break;
+        }
+        cut = true;
+    }
+    if cut && let Some(t) = v.get_mut("truncated") {
+        *t = Value::Bool(true);
+    }
+    cut
+}
+
+/// Drop the trailing eighth (at least one entry) of the longest non-empty
+/// list of `lists` in `v`; false when every one is empty.
+fn drop_tail(v: &mut Value, lists: &[&str]) -> bool {
+    let longest = lists
+        .iter()
+        .filter_map(|k| {
+            v.get(*k)
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty())
+                .map(|a| (a.len(), *k))
+        })
+        .max();
+    let Some((_, k)) = longest else {
+        return false;
+    };
+    match v.get_mut(k).and_then(Value::as_array_mut) {
+        Some(a) => {
+            let drop = (a.len() / 8).max(1);
+            a.truncate(a.len() - drop);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Shrink a deps experiment arm's `results` until the tool's whole text
+/// of the envelope `build` makes fits the text cap uncut
+/// ([`crate::tools::text_fits`]): the graph section's `lists` first, by
+/// [`cap_results`]' rule, then the rows of `results[extra]` (the arm's own
+/// section). The served text is the pretty envelope or the concise text
+/// plus every envelope fact, either of which can outgrow the per-section
+/// byte caps, and the text cut ([`crate::tools`]) removes the end, where
+/// the arm's own section is. `build(results, graph_cut, extra_cut)` makes
+/// the envelope for the cuts so far. Stops when nothing is left to cut
+/// (the facts alone can exceed the cap); the text cut then applies, with
+/// its explicit marker. Returns the final envelope.
+pub(crate) fn fit_text(
+    tool: &str,
+    args: &Value,
+    results: &mut Value,
+    lists: &[&str],
+    extra: Option<&str>,
+    build: &dyn Fn(&Value, bool, bool) -> Result<Value, ToolError>,
+) -> Result<Value, ToolError> {
+    let (mut a, mut b) = (false, false);
+    loop {
+        let env = build(results, a, b)?;
+        if crate::tools::text_fits(tool, args, &env) {
+            return Ok(env);
+        }
+        if drop_tail(results, lists) {
+            a = true;
+            if let Some(t) = results.get_mut("truncated") {
+                *t = Value::Bool(true);
+            }
+            continue;
+        }
+        let rows = extra.and_then(|k| results.get_mut(k));
+        if let Some(sec) = rows
+            && drop_tail(sec, &["rows"])
+        {
+            b = true;
+            if let Some(t) = sec.get_mut("truncated") {
+                *t = Value::Bool(true);
+            }
+            continue;
+        }
+        return Ok(env);
+    }
+}
+
+/// The graph half of one deps call: the tool's `results` before the
+/// response caps, with the shortfalls the envelope reports.
+pub(crate) struct GraphPart {
+    /// The tool's results (the graph output), uncapped.
+    pub results: Value,
+    /// The graph cut its list at `limit`.
+    pub truncated: bool,
+    /// `lf_deps_impact` stopped at `max_depth`.
+    pub depth_capped: bool,
+    /// The list keys the response cap may cut, in preference order.
+    pub lists: &'static [&'static str],
+    /// Shortfalls other than truncation (unresolved build versions, refs
+    /// with no visible default branch).
+    pub skipped: Vec<Skipped>,
+    /// Whether `skipped` makes the answer incomplete.
+    pub incomplete: bool,
+}
+
+/// Call one deps tool for `p`. `db` is `None` only when the arm has no
+/// deps tools, in which case the caller never gets here.
+pub fn call(
+    core: &Core,
+    db: &DepsDb,
+    p: &Principal,
+    tool: &str,
+    args: &Value,
+) -> Result<Value, ToolError> {
+    let (g, ctx) = graph(core, db, p, tool, args, None, false)?;
+    let Some(ctx) = ctx else {
+        return Err(crate::oplog::internal_at("deps.snapshot", "invariant"));
+    };
+    finish(&ctx, tool, args, g)
+}
+
+/// Run one deps tool's graph query. With `pinned`, it runs on that ctx
+/// (and returns no ctx); otherwise on a new one from [`Core::begin`],
+/// returned with the part. `unbounded` lifts `limit` and nothing else, so
+/// the union arm can compare against the whole post-ACL graph answer
+/// (design deps-experiment §2.1).
+pub(crate) fn graph(
+    core: &Core,
+    db: &DepsDb,
+    p: &Principal,
+    tool: &str,
+    args: &Value,
+    pinned: Option<&Ctx>,
+    unbounded: bool,
+) -> Result<(GraphPart, Option<Ctx>), ToolError> {
+    let begin = |snapshot: Option<&str>| -> Result<Option<Ctx>, ToolError> {
+        match pinned {
+            Some(_) => Ok(None),
+            None => core.begin(p, snapshot).map(Some),
+        }
+    };
+    let lift = |f: &mut Filters| {
+        if unbounded {
+            f.limit = usize::MAX;
+        }
+    };
+    let mut skipped: Vec<Skipped> = Vec::new();
+    let mut incomplete = false;
+    // A7: the tool answers from the graph's snapshots over the whole
+    // visible view (false for a tool that takes refs).
+    let mut from_graph = false;
+    // (results, limit truncated, depth capped, list keys the cap may cut)
+    let (results, truncated, depth_capped, lists, owned): (
+        Value,
+        bool,
+        bool,
+        &'static [&'static str],
+        Option<Ctx>,
+    ) = match tool {
+        "lf_deps_dependents" => {
+            let a: DependentsArgs = parse(args)?;
+            let c = coordinate(&a.coordinate)?;
+            if let Some(r) = &a.version_range
+                && parse_range(c.ecosystem, r).is_none()
+            {
+                return Err(invalid(format!(
+                    "cannot parse {r:?} as a {} version range",
+                    c.ecosystem.as_str()
+                )));
+            }
+            let mut f = filters(a.limit, a.include_nonprimary, a.include_transitive)?;
+            lift(&mut f);
+            let owned = begin(a.snapshot.as_deref())?;
+            let ctx = pinned
+                .or(owned.as_ref())
+                .ok_or_else(|| crate::oplog::internal_at("deps.snapshot", "invariant"))?;
+            let vis = visible(ctx);
+            from_graph = true;
+            let out = db.with(|conn| {
+                query::dependents(conn, &c, a.version_range.as_deref(), &f, &vis)
+                    .map_err(|_| crate::oplog::internal_at("deps.dependents", "deps_store"))
+            })?;
+            let t = out.truncated;
+            (to_value(&out)?, t, false, &["results"], owned)
+        }
+        "lf_deps_dependencies" => {
+            let a: RepoArgs = parse(args)?;
+            let mut f = filters(a.limit, a.include_nonprimary, a.include_transitive)?;
+            f.include_internal = a.include_internal.unwrap_or(false);
+            lift(&mut f);
+            let owned = begin(a.snapshot.as_deref())?;
+            let ctx = pinned
+                .or(owned.as_ref())
+                .ok_or_else(|| crate::oplog::internal_at("deps.snapshot", "invariant"))?;
+            // Its answer spans the graph (second leak review, LOW b).
+            ctx.see_whole_view();
+            let repo = ctx.resolve_repo(&a.repo)?;
+            let id = ctx.repo_name(&repo).to_string();
+            let vis = visible(ctx);
+            from_graph = true;
+            let out =
+                db.with(|conn| query::dependencies(conn, &id, &f, &vis).map_err(graph_err(&id)))?;
+            let t = out.truncated;
+            (to_value(&out)?, t, false, &["results"], owned)
+        }
+        "lf_deps_publishes" => {
+            let a: PublishesArgs = parse(args)?;
+            let mut f = filters(a.limit, a.include_nonprimary, a.include_transitive)?;
+            lift(&mut f);
+            let owned = begin(a.snapshot.as_deref())?;
+            let ctx = pinned
+                .or(owned.as_ref())
+                .ok_or_else(|| crate::oplog::internal_at("deps.snapshot", "invariant"))?;
+            // Its answer spans the graph (second leak review, LOW b).
+            ctx.see_whole_view();
+            let repo = ctx.resolve_repo(&a.repo)?;
+            let id = ctx.repo_name(&repo).to_string();
+            let vis = visible(ctx);
+            from_graph = true;
+            let out =
+                db.with(|conn| query::publishes(conn, &id, &f, &vis).map_err(graph_err(&id)))?;
+            let t = out.truncated || out.non_publishing.len() < out.non_publishing_total;
+            (
+                to_value(&out)?,
+                t,
+                false,
+                &["results", "non_publishing"],
+                owned,
+            )
+        }
+        "lf_deps_resolve" => {
+            let a: ResolveArgs = parse(args)?;
+            let c = coordinate(&a.coordinate)?;
+            let owned = begin(a.snapshot.as_deref())?;
+            let ctx = pinned
+                .or(owned.as_ref())
+                .ok_or_else(|| crate::oplog::internal_at("deps.snapshot", "invariant"))?;
+            let vis = visible(ctx);
+            from_graph = true;
+            let out = db.with(|conn| {
+                query::resolve(conn, &c, &vis)
+                    .map_err(|_| crate::oplog::internal_at("deps.resolve", "deps_store"))
+            })?;
+            (
+                to_value(&out)?,
+                false,
+                false,
+                &["candidates", "non_source_copies"],
+                owned,
+            )
+        }
+        "lf_deps_impact" => {
+            let a: ImpactArgs = parse(args)?;
+            let mut f = filters(a.limit, a.include_nonprimary, a.include_transitive)?;
+            let depth = in_range("max_depth", a.max_depth, DEFAULT_DEPTH, MAX_DEPTH)?;
+            lift(&mut f);
+            let mut follow = IMPACT_DEFAULT_SCOPES.to_vec();
+            if a.include_test.unwrap_or(false) {
+                follow.extend([DepScope::Test, DepScope::Dev, DepScope::Import]);
+            }
+            if a.include_build_plugin.unwrap_or(false) {
+                follow.push(DepScope::BuildPlugin);
+            }
+            if a.include_other.unwrap_or(false) {
+                follow.push(DepScope::Other);
+            }
+            follow.sort();
+            follow.dedup();
+            let owned = begin(a.snapshot.as_deref())?;
+            let ctx = pinned
+                .or(owned.as_ref())
+                .ok_or_else(|| crate::oplog::internal_at("deps.snapshot", "invariant"))?;
+            // Its answer spans the graph (second leak review, LOW b).
+            ctx.see_whole_view();
+            let repo = ctx.resolve_repo(&a.repo)?;
+            let id = ctx.repo_name(&repo).to_string();
+            let vis = visible(ctx);
+            from_graph = true;
+            let out = db.with(|conn| {
+                query::impact(conn, &id, &follow, depth, &f, &vis).map_err(graph_err(&id))
+            })?;
+            let t = out.truncated || out.excluded_by_scope.len() < out.excluded_total;
+            let d = out.depth_capped;
+            (
+                to_value(&out)?,
+                t,
+                d,
+                &["results", "excluded_by_scope"],
+                owned,
+            )
+        }
+        "lf_deps_build_facts" => {
+            let a: BuildFactsArgs = parse(args)?;
+            let limit = in_range("limit", a.limit, DEFAULT_LIMIT, MAX_LIMIT)?;
+            let coordinate = a.coordinate.as_deref().map(coordinate).transpose()?;
+            let scopes = scope_arg(a.scope.as_deref())?;
+            let owned = begin(a.snapshot.as_deref())?;
+            let ctx = pinned
+                .or(owned.as_ref())
+                .ok_or_else(|| crate::oplog::internal_at("deps.snapshot", "invariant"))?;
+            let repo = ctx.resolve_repo(&a.repo)?;
+            let rf = ctx.resolve_ref(&repo, a.ref_name.as_deref().unwrap_or("HEAD"))?;
+            let (id, ref_name) = {
+                let (r, n) = ctx.ref_name(&rf);
+                (r.to_string(), n.to_string())
+            };
+            let vis = visible(ctx);
+            let ff = facts::FactFilters {
+                module: a.module,
+                coordinate,
+                scopes,
+                include_lock_only: a.include_lock_only.unwrap_or(false),
+                include_nonprimary: a.include_nonprimary.unwrap_or(false),
+                limit,
+            };
+            let out = db.with(|conn| {
+                facts::build_facts(conn, &id, &ref_name, &ff, &vis).map_err(|e| {
+                    if e.to_string().starts_with("no snapshot") {
+                        ToolError::new(ErrorCode::UnknownRef)
+                            .detail(format!("no dependency graph for {id}@{ref_name}"))
+                            .hint("the graph covers the refs of the manifest it was built from")
+                    } else {
+                        graph_err(&id)(e)
+                    }
+                })
+            })?;
+            let t = out.truncated;
+            (to_value(&out)?, t, false, &["results", "pins"], owned)
+        }
+        "lf_deps_resolved_versions" => {
+            let a: ResolvedVersionsArgs = parse(args)?;
+            let c = coordinate(&a.coordinate)?;
+            if let Some(r) = &a.range
+                && lanternfish_deps::version::parse_query_range(c.ecosystem, r).is_none()
+            {
+                return Err(invalid(format!(
+                    "cannot parse {r:?} as a {} version range",
+                    c.ecosystem.as_str()
+                )));
+            }
+            let mut limit = in_range("limit", a.limit, DEFAULT_LIMIT, MAX_LIMIT)?;
+            if unbounded {
+                limit = usize::MAX;
+            }
+            let scopes = scope_arg(a.scope.as_deref())?;
+            let by_repo = match a.group_by.as_deref() {
+                None | Some("version") => false,
+                Some("repo") => true,
+                Some(o) => {
+                    return Err(invalid(format!(
+                        "group_by must be version or repo, got {o:?}"
+                    )));
+                }
+            };
+            let owned = begin(a.snapshot.as_deref())?;
+            let ctx = pinned
+                .or(owned.as_ref())
+                .ok_or_else(|| crate::oplog::internal_at("deps.snapshot", "invariant"))?;
+            let scope = ctx.scope_where(None, a.refs.as_deref(), &|_| true)?;
+            let pairs: HashSet<(String, String)> = scope
+                .refs()
+                .iter()
+                .map(|h| {
+                    let (r, n) = ctx.ref_name(h);
+                    (r.to_string(), n.to_string())
+                })
+                .collect();
+            if !scope.skipped.is_empty() {
+                incomplete = true;
+                skipped.extend(scope.skipped.iter().cloned());
+            }
+            let vis = visible(ctx);
+            let rf = facts::RvFilters {
+                range: a.range,
+                outside: a.outside.unwrap_or(true),
+                refs: Some(pairs),
+                scopes,
+                include_lock_only: a.include_lock_only.unwrap_or(true),
+                include_nonprimary: a.include_nonprimary.unwrap_or(false),
+                by_repo,
+                limit,
+            };
+            let out = db.with(|conn| {
+                facts::resolved_versions(conn, &c, &rf, &vis)
+                    .map_err(|_| crate::oplog::internal_at("deps.resolved_versions", "deps_store"))
+            })?;
+            if out.unresolved_total > 0 {
+                incomplete = true;
+                skipped.extend(unresolved_skips(&out.unresolved_at));
+            }
+            if !out.capped_at.is_empty() {
+                incomplete = true;
+                skipped.extend(capped_skips(&out.capped_at));
+            }
+            let t = out.truncated;
+            (to_value(&out)?, t, false, &["results", "unresolved"], owned)
+        }
+        _ => return Err(crate::oplog::internal_at("deps.tool", "invariant")),
+    };
+    // A7 (R123, D104): a visible ref with no graph snapshot, or one that
+    // changed since the build, was never looked at as served, so the
+    // answer may be short. Counted over the caller's visible refs only (a
+    // hidden ref never enters the count); not on the frozen deps arms
+    // (D44). Once per call: `deps_union` and `deps_followup` call `graph`
+    // twice and would sum two entries, which is safe only because their
+    // arms (`is_union`, `is_followup`) are frozen deps arms. A live union
+    // arm must count once per answer instead.
+    debug_assert!(
+        !(core.toolset().arm().is_union() || core.toolset().arm().is_followup())
+            || core.toolset().arm().is_frozen_deps(),
+        "A7: a live union/followup arm would count no_dep_graph twice"
+    );
+    if from_graph && !core.toolset().arm().is_frozen_deps() {
+        let ctx = pinned
+            .or(owned.as_ref())
+            .ok_or_else(|| crate::oplog::internal_at("deps.snapshot", "invariant"))?;
+        let n = refs_not_in_graph(db, ctx)?;
+        if n > 0 {
+            incomplete = true;
+            skipped.push(no_dep_graph_skip(n));
+        }
+    }
+    Ok((
+        GraphPart {
+            results,
+            truncated,
+            depth_capped,
+            lists,
+            skipped,
+            incomplete,
+        },
+        owned,
+    ))
+}
+
+/// Cap a graph part to the response budgets and wrap it in the envelope.
+fn finish(ctx: &Ctx, tool: &str, args: &Value, mut g: GraphPart) -> Result<Value, ToolError> {
+    let (reason, _) = reason(&mut g, tool, args, CAPS);
+    to_value(&Envelope::of(
+        ctx,
+        reason.is_none() && !g.incomplete,
+        reason,
+        g.skipped,
+        g.results,
+    ))
+}
+
+/// Cap `g.results` to `caps` and say why the answer is short, if it is;
+/// the flag says whether the cap cut anything.
+pub(crate) fn reason(
+    g: &mut GraphPart,
+    tool: &str,
+    args: &Value,
+    caps: Caps,
+) -> (Option<TruncationReason>, bool) {
+    let (truncated, depth_capped) = (g.truncated, g.depth_capped);
+    let concise =
+        (args.get("response_format").and_then(Value::as_str) != Some("detailed")).then_some(tool);
+    let capped = cap_results(&mut g.results, g.lists, concise, caps);
+    let reason = if capped {
+        Some(TruncationReason { also: Vec::new(),
+            kind: Truncation::Cap,
+            hint: Some("response size cap: lower limit, narrow with version_range, or drop include_transitive / include_nonprimary".into()),
+        })
+    } else if truncated {
+        Some(TruncationReason {
+            also: Vec::new(),
+            kind: Truncation::KLimit,
+            hint: Some(format!("raise limit (at most {MAX_LIMIT})")),
+        })
+    } else if depth_capped {
+        Some(TruncationReason {
+            also: Vec::new(),
+            kind: Truncation::Cap,
+            hint: Some(format!(
+                "dependents exist beyond max_depth; raise it (at most {MAX_DEPTH})"
+            )),
+        })
+    } else {
+        None
+    };
+    (reason, capped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cap_cuts_the_longest_list_and_flags_it() {
+        let big: Vec<Value> = (0..5000)
+            .map(|i| json!({"cite": "x".repeat(80), "i": i}))
+            .collect();
+        let mut v = json!({"truncated": false, "results": big, "other": [1, 2]});
+        assert!(cap_results(&mut v, &["results", "other"], None, CAPS));
+        assert!(bytes(&v) <= MAX_RESULT_BYTES);
+        assert_eq!(v["truncated"], json!(true));
+        assert_eq!(v["other"], json!([1, 2]));
+        let mut small = json!({"truncated": false, "results": [1]});
+        assert!(!cap_results(&mut small, &["results"], None, CAPS));
+        assert_eq!(small["truncated"], json!(false));
+    }
+
+    #[test]
+    fn concise_text_is_capped_on_its_own_lines() {
+        // Rows whose JSON is far larger than their concise line.
+        let row = json!({"repo": "r", "module": "m", "role": "primary", "kind": "package",
+            "coordinate": "npm:x", "scopes": ["compile"], "transitive": false,
+            "declared": [{"value": "^1", "source": "declared", "scope": "compile",
+                          "cite": "r@main:package.json#L3", "parsed": true}],
+            "resolution": {"kind": "external"}, "compat": "unknown",
+            "exposure": "not_published", "pad": "p".repeat(300)});
+        let big = || {
+            json!({"coordinate": "npm:x", "publisher": {"status": "external", "candidates": []},
+                   "total": 120, "total_repos": 1, "truncated": false, "hidden": {},
+                   "results": vec![row.clone(); 120]})
+        };
+        let mut c = big();
+        assert!(!cap_results(
+            &mut c,
+            &["results"],
+            Some("lf_deps_dependents"),
+            CAPS
+        ));
+        assert_eq!(c["results"].as_array().unwrap().len(), 120);
+        let mut d = big();
+        assert!(cap_results(&mut d, &["results"], None, CAPS));
+        assert!(d["results"].as_array().unwrap().len() < 120);
+        assert_eq!(d["truncated"], json!(true));
+    }
+
+    #[test]
+    fn definitions_follow_the_freeze_rules() {
+        let d = definitions();
+        assert_eq!(d.len(), DEPS_TOOL_NAMES.len());
+        for (def, name) in d.iter().zip(DEPS_TOOL_NAMES) {
+            assert_eq!(def["name"], json!(name));
+            assert_eq!(def["inputSchema"]["additionalProperties"], json!(false));
+        }
+    }
+}

@@ -1,0 +1,369 @@
+exclude github	acme/web	exit 0	@default @default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* gh:acme/web
+exclude gitea	acme/web	exit 0	@default @default @default @default tea:** tea:** tea:** tea:42/* tea:acme/* tea:acme/web
+exclude gitlab	acme/web	exit 0	@default @default @default gl:** gl:** gl:acme/web
+exclude gerrit	acme/web	exit 0	@default @default @default review:** review:** review:All-Archived-Projects review:All-Avatars review:acme/web
+exclude bitbucket	acme/web	exit 0	@default @default @default bb:** bb:** bb:** bb:acme/*
+exclude azuredevops	acme/web	exit 0	@default @default @default ado-contoso:** ado-contoso:** ado-contoso:acme/web
+branches	acme/web	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/heads/acme/web
+tags	acme/web	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/tags/acme/web
+gerrit projects	acme/web	exit 0	@default @default @default @default review:** review:** review:** review:All-Archived-Projects review:All-Avatars review:acme/web review:tools
+exclude github	Acme/Web	exit 0	@default @default @default @default gh:** gh:** gh:** gh:42/* gh:Acme/Web gh:acme/*
+exclude gitea	Acme/Web	exit 0	@default @default @default @default tea:** tea:** tea:** tea:42/* tea:Acme/Web tea:acme/*
+exclude gitlab	Acme/Web	exit 0	@default @default @default gl:** gl:** gl:Acme/Web
+exclude gerrit	Acme/Web	exit 0	@default @default @default review:** review:** review:Acme/Web review:All-Archived-Projects review:All-Avatars
+exclude bitbucket	Acme/Web	exit 0	@default @default @default bb:** bb:** bb:** bb:acme/*
+exclude azuredevops	Acme/Web	exit 0	@default @default @default ado-contoso:** ado-contoso:** ado-contoso:Acme/Web
+branches	Acme/Web	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/heads/Acme/Web
+tags	Acme/Web	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/tags/Acme/Web
+gerrit projects	Acme/Web	exit 0	@default @default @default @default review:** review:** review:** review:Acme/Web review:All-Archived-Projects review:All-Avatars review:tools
+exclude github	acme/web-*	exit 0	@default @default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* gh:acme/web-*
+exclude gitea	acme/web-*	exit 0	@default @default @default @default tea:** tea:** tea:** tea:42/* tea:acme/* tea:acme/web-*
+exclude gitlab	acme/web-*	exit 0	@default @default @default gl:** gl:** gl:acme/web-*
+exclude gerrit	acme/web-*	exit 0	@default @default @default review:** review:** review:All-Archived-Projects review:All-Avatars review:acme/web-*
+exclude bitbucket	acme/web-*	exit 0	@default @default @default bb:** bb:** bb:** bb:acme/*
+exclude azuredevops	acme/web-*	exit 0	@default @default @default ado-contoso:** ado-contoso:** ado-contoso:acme/web-*
+branches	acme/web-*	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/heads/acme/web-*
+tags	acme/web-*	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/tags/acme/web-*
+gerrit projects	acme/web-*	exit 2	
+exclude github	acme/w*b	exit 0	@default @default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* gh:acme/w*b
+exclude gitea	acme/w*b	exit 0	@default @default @default @default tea:** tea:** tea:** tea:42/* tea:acme/* tea:acme/w*b
+exclude gitlab	acme/w*b	exit 0	@default @default @default gl:** gl:** gl:acme/w*b
+exclude gerrit	acme/w*b	exit 0	@default @default @default review:** review:** review:All-Archived-Projects review:All-Avatars review:acme/w*b
+exclude bitbucket	acme/w*b	exit 0	@default @default @default bb:** bb:** bb:** bb:acme/*
+exclude azuredevops	acme/w*b	exit 0	@default @default @default ado-contoso:** ado-contoso:** ado-contoso:acme/w*b
+branches	acme/w*b	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/heads/acme/w*b
+tags	acme/w*b	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/tags/acme/w*b
+gerrit projects	acme/w*b	exit 2	
+exclude github	a*/web	exit 0	@default @default @default @default gh:** gh:** gh:** gh:42/* gh:a*/web gh:acme/*
+exclude gitea	a*/web	exit 0	@default @default @default @default tea:** tea:** tea:** tea:42/* tea:a*/web tea:acme/*
+exclude gitlab	a*/web	exit 0	@default @default @default gl:** gl:** gl:a*/web
+exclude gerrit	a*/web	exit 0	@default @default @default review:** review:** review:All-Archived-Projects review:All-Avatars review:a*/web
+exclude bitbucket	a*/web	exit 0	@default @default @default bb:** bb:** bb:** bb:acme/*
+exclude azuredevops	a*/web	exit 0	@default @default @default ado-contoso:** ado-contoso:** ado-contoso:a*/web
+branches	a*/web	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/heads/a*/web
+tags	a*/web	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/tags/a*/web
+gerrit projects	a*/web	exit 2	
+exclude github	ac*e/x*	exit 0	@default @default @default @default gh:** gh:** gh:** gh:42/* gh:ac*e/x* gh:acme/*
+exclude gitea	ac*e/x*	exit 0	@default @default @default @default tea:** tea:** tea:** tea:42/* tea:ac*e/x* tea:acme/*
+exclude gitlab	ac*e/x*	exit 0	@default @default @default gl:** gl:** gl:ac*e/x*
+exclude gerrit	ac*e/x*	exit 0	@default @default @default review:** review:** review:All-Archived-Projects review:All-Avatars review:ac*e/x*
+exclude bitbucket	ac*e/x*	exit 0	@default @default @default bb:** bb:** bb:** bb:acme/*
+exclude azuredevops	ac*e/x*	exit 0	@default @default @default ado-contoso:** ado-contoso:** ado-contoso:ac*e/x*
+branches	ac*e/x*	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/heads/ac*e/x*
+tags	ac*e/x*	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/tags/ac*e/x*
+gerrit projects	ac*e/x*	exit 2	
+exclude github	acme/{web,api}	exit 2	
+exclude gitea	acme/{web,api}	exit 2	
+exclude gitlab	acme/{web,api}	exit 2	
+exclude gerrit	acme/{web,api}	exit 2	
+exclude bitbucket	acme/{web,api}	exit 2	
+exclude azuredevops	acme/{web,api}	exit 2	
+branches	acme/{web,api}	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/*
+tags	acme/{web,api}	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/*
+gerrit projects	acme/{web,api}	exit 2	
+exclude github	acme/web.v2	exit 0	@default @default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* gh:acme/web.v2
+exclude gitea	acme/web.v2	exit 0	@default @default @default @default tea:** tea:** tea:** tea:42/* tea:acme/* tea:acme/web.v2
+exclude gitlab	acme/web.v2	exit 0	@default @default @default gl:** gl:** gl:acme/web.v2
+exclude gerrit	acme/web.v2	exit 0	@default @default @default review:** review:** review:All-Archived-Projects review:All-Avatars review:acme/web.v2
+exclude bitbucket	acme/web.v2	exit 0	@default @default @default bb:** bb:** bb:** bb:acme/*
+exclude azuredevops	acme/web.v2	exit 0	@default @default @default ado-contoso:** ado-contoso:** ado-contoso:acme/web.v2
+branches	acme/web.v2	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/heads/acme/web.v2
+tags	acme/web.v2	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/tags/acme/web.v2
+gerrit projects	acme/web.v2	exit 0	@default @default @default @default review:** review:** review:** review:All-Archived-Projects review:All-Avatars review:acme/web.v2 review:tools
+exclude github	acme	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/*
+exclude gitea	acme	exit 0	@default @default @default tea:** tea:** tea:** tea:42/* tea:acme/*
+exclude gitlab	acme	exit 0	@default @default gl:** gl:**
+exclude gerrit	acme	exit 0	@default @default @default review:** review:** review:All-Archived-Projects review:All-Avatars review:acme
+exclude bitbucket	acme	exit 0	@default @default @default bb:** bb:** bb:** bb:acme/*
+exclude azuredevops	acme	exit 0	@default @default ado-contoso:** ado-contoso:**
+branches	acme	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/heads/acme
+tags	acme	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/tags/acme
+gerrit projects	acme	exit 0	@default @default @default @default review:** review:** review:** review:All-Archived-Projects review:All-Avatars review:acme review:tools
+exclude github	acme/web/x	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/*
+exclude gitea	acme/web/x	exit 0	@default @default @default tea:** tea:** tea:** tea:42/* tea:acme/*
+exclude gitlab	acme/web/x	exit 0	@default @default @default gl:** gl:** gl:acme/web/x
+exclude gerrit	acme/web/x	exit 0	@default @default @default review:** review:** review:All-Archived-Projects review:All-Avatars review:acme/web/x
+exclude bitbucket	acme/web/x	exit 0	@default @default @default @default bb:** bb:** bb:** bb:acme/* bb:acme/x
+exclude azuredevops	acme/web/x	exit 0	@default @default ado-contoso:** ado-contoso:**
+branches	acme/web/x	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/heads/acme/web/x
+tags	acme/web/x	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/tags/acme/web/x
+gerrit projects	acme/web/x	exit 0	@default @default @default @default review:** review:** review:** review:All-Archived-Projects review:All-Avatars review:acme/web/x review:tools
+exclude github	acme/we?	exit 0	@default @default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* gh:acme/we*
+exclude gitea	acme/we?	exit 0	@default @default @default @default tea:** tea:** tea:** tea:42/* tea:acme/* tea:acme/we*
+exclude gitlab	acme/we?	exit 0	@default @default @default gl:** gl:** gl:acme/we*
+exclude gerrit	acme/we?	exit 0	@default @default @default review:** review:** review:All-Archived-Projects review:All-Avatars review:acme/we*
+exclude bitbucket	acme/we?	exit 0	@default @default @default bb:** bb:** bb:** bb:acme/*
+exclude azuredevops	acme/we?	exit 0	@default @default @default ado-contoso:** ado-contoso:** ado-contoso:acme/we*
+branches	acme/we?	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/*
+tags	acme/we?	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/*
+gerrit projects	acme/we?	exit 2	
+exclude github	acme/[w]eb	exit 0	@default @default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* gh:acme/*eb
+exclude gitea	acme/[w]eb	exit 0	@default @default @default @default tea:** tea:** tea:** tea:42/* tea:acme/* tea:acme/*eb
+exclude gitlab	acme/[w]eb	exit 0	@default @default @default gl:** gl:** gl:acme/*eb
+exclude gerrit	acme/[w]eb	exit 0	@default @default @default review:** review:** review:All-Archived-Projects review:All-Avatars review:acme/*eb
+exclude bitbucket	acme/[w]eb	exit 0	@default @default @default bb:** bb:** bb:** bb:acme/*
+exclude azuredevops	acme/[w]eb	exit 0	@default @default @default ado-contoso:** ado-contoso:** ado-contoso:acme/*eb
+branches	acme/[w]eb	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/*
+tags	acme/[w]eb	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/*
+gerrit projects	acme/[w]eb	exit 2	
+exclude github	acme/[a-c]x	exit 0	@default @default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* gh:acme/*x
+exclude gitea	acme/[a-c]x	exit 0	@default @default @default @default tea:** tea:** tea:** tea:42/* tea:acme/* tea:acme/*x
+exclude gitlab	acme/[a-c]x	exit 0	@default @default @default gl:** gl:** gl:acme/*x
+exclude gerrit	acme/[a-c]x	exit 0	@default @default @default review:** review:** review:All-Archived-Projects review:All-Avatars review:acme/*x
+exclude bitbucket	acme/[a-c]x	exit 0	@default @default @default bb:** bb:** bb:** bb:acme/*
+exclude azuredevops	acme/[a-c]x	exit 0	@default @default @default ado-contoso:** ado-contoso:** ado-contoso:acme/*x
+branches	acme/[a-c]x	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/*
+tags	acme/[a-c]x	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/*
+gerrit projects	acme/[a-c]x	exit 2	
+exclude github	acme/*	exit 0	@default @default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* gh:acme/*
+exclude gitea	acme/*	exit 0	@default @default @default @default tea:** tea:** tea:** tea:42/* tea:acme/* tea:acme/*
+exclude gitlab	acme/*	exit 0	@default @default @default gl:** gl:** gl:acme/*
+exclude gerrit	acme/*	exit 0	@default @default @default review:** review:** review:All-Archived-Projects review:All-Avatars review:acme/*
+exclude bitbucket	acme/*	exit 0	@default @default @default bb:** bb:** bb:** bb:acme/*
+exclude azuredevops	acme/*	exit 0	@default @default @default ado-contoso:** ado-contoso:** ado-contoso:acme/*
+branches	acme/*	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/heads/acme/*
+tags	acme/*	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/tags/acme/*
+gerrit projects	acme/*	exit 2	
+exclude github	*/web	exit 0	@default @default @default @default gh:** gh:** gh:** gh:*/web gh:42/* gh:acme/*
+exclude gitea	*/web	exit 0	@default @default @default @default tea:** tea:** tea:** tea:*/web tea:42/* tea:acme/*
+exclude gitlab	*/web	exit 0	@default @default @default gl:** gl:** gl:*/web
+exclude gerrit	*/web	exit 0	@default @default @default review:** review:** review:*/web review:All-Archived-Projects review:All-Avatars
+exclude bitbucket	*/web	exit 0	@default @default @default bb:** bb:** bb:** bb:acme/*
+exclude azuredevops	*/web	exit 0	@default @default @default ado-contoso:** ado-contoso:** ado-contoso:*/web
+branches	*/web	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/heads/*/web
+tags	*/web	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/tags/*/web
+gerrit projects	*/web	exit 2	
+exclude github	acme/**	exit 0	@default @default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* gh:acme/*
+exclude gitea	acme/**	exit 0	@default @default @default @default tea:** tea:** tea:** tea:42/* tea:acme/* tea:acme/*
+exclude gitlab	acme/**	exit 0	@default @default @default gl:** gl:** gl:acme/**
+exclude gerrit	acme/**	exit 0	@default @default @default review:** review:** review:All-Archived-Projects review:All-Avatars review:acme/**
+exclude bitbucket	acme/**	exit 0	@default @default @default @default bb:** bb:** bb:** bb:acme/* bb:acme/*
+exclude azuredevops	acme/**	exit 0	@default @default @default ado-contoso:** ado-contoso:** ado-contoso:acme/*
+branches	acme/**	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/heads/acme/**
+tags	acme/**	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/tags/acme/**
+gerrit projects	acme/**	exit 2	
+exclude github	g*/web	exit 0	@default @default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* gh:g*/web
+exclude gitea	g*/web	exit 0	@default @default @default @default tea:** tea:** tea:** tea:42/* tea:acme/* tea:g*/web
+exclude gitlab	g*/web	exit 0	@default @default @default gl:** gl:** gl:g*/web
+exclude gerrit	g*/web	exit 0	@default @default @default review:** review:** review:All-Archived-Projects review:All-Avatars review:g*/web
+exclude bitbucket	g*/web	exit 0	@default @default @default bb:** bb:** bb:** bb:acme/*
+exclude azuredevops	g*/web	exit 0	@default @default @default ado-contoso:** ado-contoso:** ado-contoso:g*/web
+branches	g*/web	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/heads/g*/web
+tags	g*/web	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/tags/g*/web
+gerrit projects	g*/web	exit 2	
+exclude github	g*/*	exit 0	@default @default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* gh:g*/*
+exclude gitea	g*/*	exit 0	@default @default @default @default tea:** tea:** tea:** tea:42/* tea:acme/* tea:g*/*
+exclude gitlab	g*/*	exit 0	@default @default @default gl:** gl:** gl:g*/*
+exclude gerrit	g*/*	exit 0	@default @default @default review:** review:** review:All-Archived-Projects review:All-Avatars review:g*/*
+exclude bitbucket	g*/*	exit 0	@default @default @default bb:** bb:** bb:** bb:acme/*
+exclude azuredevops	g*/*	exit 0	@default @default @default ado-contoso:** ado-contoso:** ado-contoso:g*/*
+branches	g*/*	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/heads/g*/*
+tags	g*/*	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/tags/g*/*
+gerrit projects	g*/*	exit 2	
+exclude github	github.com/acme/web	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/*
+exclude gitea	github.com/acme/web	exit 0	@default @default @default tea:** tea:** tea:** tea:42/* tea:acme/*
+exclude gitlab	github.com/acme/web	exit 0	@default @default @default gl:** gl:** gl:github.com/acme/web
+exclude gerrit	github.com/acme/web	exit 0	@default @default @default review:** review:** review:All-Archived-Projects review:All-Avatars review:github.com/acme/web
+exclude bitbucket	github.com/acme/web	exit 0	@default @default @default @default bb:** bb:** bb:** bb:acme/* bb:github.com/web
+exclude azuredevops	github.com/acme/web	exit 0	@default @default ado-contoso:** ado-contoso:**
+branches	github.com/acme/web	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/heads/github.com/acme/web
+tags	github.com/acme/web	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/tags/github.com/acme/web
+gerrit projects	github.com/acme/web	exit 0	@default @default @default @default review:** review:** review:** review:All-Archived-Projects review:All-Avatars review:github.com/acme/web review:tools
+exclude github	gitea.corp.test/acme/x	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/*
+exclude gitea	gitea.corp.test/acme/x	exit 0	@default @default @default tea:** tea:** tea:** tea:42/* tea:acme/*
+exclude gitlab	gitea.corp.test/acme/x	exit 0	@default @default @default gl:** gl:** gl:gitea.corp.test/acme/x
+exclude gerrit	gitea.corp.test/acme/x	exit 0	@default @default @default review:** review:** review:All-Archived-Projects review:All-Avatars review:gitea.corp.test/acme/x
+exclude bitbucket	gitea.corp.test/acme/x	exit 0	@default @default @default @default bb:** bb:** bb:** bb:acme/* bb:gitea.corp.test/x
+exclude azuredevops	gitea.corp.test/acme/x	exit 0	@default @default ado-contoso:** ado-contoso:**
+branches	gitea.corp.test/acme/x	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/heads/gitea.corp.test/acme/x
+tags	gitea.corp.test/acme/x	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/tags/gitea.corp.test/acme/x
+gerrit projects	gitea.corp.test/acme/x	exit 0	@default @default @default @default review:** review:** review:** review:All-Archived-Projects review:All-Avatars review:gitea.corp.test/acme/x review:tools
+exclude github	gl.corp.test/platform/attic	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/*
+exclude gitea	gl.corp.test/platform/attic	exit 0	@default @default @default tea:** tea:** tea:** tea:42/* tea:acme/*
+exclude gitlab	gl.corp.test/platform/attic	exit 0	@default @default @default gl:** gl:** gl:gl.corp.test/platform/attic
+exclude gerrit	gl.corp.test/platform/attic	exit 0	@default @default @default review:** review:** review:All-Archived-Projects review:All-Avatars review:gl.corp.test/platform/attic
+exclude bitbucket	gl.corp.test/platform/attic	exit 0	@default @default @default @default bb:** bb:** bb:** bb:acme/* bb:gl.corp.test/attic
+exclude azuredevops	gl.corp.test/platform/attic	exit 0	@default @default ado-contoso:** ado-contoso:**
+branches	gl.corp.test/platform/attic	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/heads/gl.corp.test/platform/attic
+tags	gl.corp.test/platform/attic	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/tags/gl.corp.test/platform/attic
+gerrit projects	gl.corp.test/platform/attic	exit 0	@default @default @default @default review:** review:** review:** review:All-Archived-Projects review:All-Avatars review:gl.corp.test/platform/attic review:tools
+exclude github	review.corp.test/platform/attic	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/*
+exclude gitea	review.corp.test/platform/attic	exit 0	@default @default @default tea:** tea:** tea:** tea:42/* tea:acme/*
+exclude gitlab	review.corp.test/platform/attic	exit 0	@default @default @default gl:** gl:** gl:review.corp.test/platform/attic
+exclude gerrit	review.corp.test/platform/attic	exit 0	@default @default @default review:** review:** review:All-Archived-Projects review:All-Avatars review:review.corp.test/platform/attic
+exclude bitbucket	review.corp.test/platform/attic	exit 0	@default @default @default @default bb:** bb:** bb:** bb:acme/* bb:review.corp.test/attic
+exclude azuredevops	review.corp.test/platform/attic	exit 0	@default @default ado-contoso:** ado-contoso:**
+branches	review.corp.test/platform/attic	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/heads/review.corp.test/platform/attic
+tags	review.corp.test/platform/attic	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/tags/review.corp.test/platform/attic
+gerrit projects	review.corp.test/platform/attic	exit 0	@default @default @default @default review:** review:** review:** review:All-Archived-Projects review:All-Avatars review:review.corp.test/platform/attic review:tools
+exclude github	bitbucket.org/acme/x	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/*
+exclude gitea	bitbucket.org/acme/x	exit 0	@default @default @default tea:** tea:** tea:** tea:42/* tea:acme/*
+exclude gitlab	bitbucket.org/acme/x	exit 0	@default @default @default gl:** gl:** gl:bitbucket.org/acme/x
+exclude gerrit	bitbucket.org/acme/x	exit 0	@default @default @default review:** review:** review:All-Archived-Projects review:All-Avatars review:bitbucket.org/acme/x
+exclude bitbucket	bitbucket.org/acme/x	exit 0	@default @default @default @default bb:** bb:** bb:** bb:acme/* bb:bitbucket.org/x
+exclude azuredevops	bitbucket.org/acme/x	exit 0	@default @default ado-contoso:** ado-contoso:**
+branches	bitbucket.org/acme/x	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/heads/bitbucket.org/acme/x
+tags	bitbucket.org/acme/x	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/tags/bitbucket.org/acme/x
+gerrit projects	bitbucket.org/acme/x	exit 0	@default @default @default @default review:** review:** review:** review:All-Archived-Projects review:All-Avatars review:bitbucket.org/acme/x review:tools
+exclude github	dev.azure.com/contoso/Proj/x	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/*
+exclude gitea	dev.azure.com/contoso/Proj/x	exit 0	@default @default @default tea:** tea:** tea:** tea:42/* tea:acme/*
+exclude gitlab	dev.azure.com/contoso/Proj/x	exit 0	@default @default @default gl:** gl:** gl:dev.azure.com/contoso/Proj/x
+exclude gerrit	dev.azure.com/contoso/Proj/x	exit 0	@default @default @default review:** review:** review:All-Archived-Projects review:All-Avatars review:dev.azure.com/contoso/Proj/x
+exclude bitbucket	dev.azure.com/contoso/Proj/x	exit 0	@default @default @default bb:** bb:** bb:** bb:acme/*
+exclude azuredevops	dev.azure.com/contoso/Proj/x	exit 0	@default @default ado-contoso:** ado-contoso:**
+branches	dev.azure.com/contoso/Proj/x	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/heads/dev.azure.com/contoso/Proj/x
+tags	dev.azure.com/contoso/Proj/x	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/tags/dev.azure.com/contoso/Proj/x
+gerrit projects	dev.azure.com/contoso/Proj/x	exit 0	@default @default @default @default review:** review:** review:** review:All-Archived-Projects review:All-Avatars review:dev.azure.com/contoso/Proj/x review:tools
+exclude github	contoso/Proj/x	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/*
+exclude gitea	contoso/Proj/x	exit 0	@default @default @default tea:** tea:** tea:** tea:42/* tea:acme/*
+exclude gitlab	contoso/Proj/x	exit 0	@default @default @default gl:** gl:** gl:contoso/Proj/x
+exclude gerrit	contoso/Proj/x	exit 0	@default @default @default review:** review:** review:All-Archived-Projects review:All-Avatars review:contoso/Proj/x
+exclude bitbucket	contoso/Proj/x	exit 0	@default @default @default @default bb:** bb:** bb:** bb:acme/* bb:contoso/x
+exclude azuredevops	contoso/Proj/x	exit 0	@default @default ado-contoso:** ado-contoso:**
+branches	contoso/Proj/x	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/heads/contoso/Proj/x
+tags	contoso/Proj/x	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/tags/contoso/Proj/x
+gerrit projects	contoso/Proj/x	exit 0	@default @default @default @default review:** review:** review:** review:All-Archived-Projects review:All-Avatars review:contoso/Proj/x review:tools
+exclude github	acme/PROJ/secret	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/*
+exclude gitea	acme/PROJ/secret	exit 0	@default @default @default tea:** tea:** tea:** tea:42/* tea:acme/*
+exclude gitlab	acme/PROJ/secret	exit 0	@default @default @default gl:** gl:** gl:acme/PROJ/secret
+exclude gerrit	acme/PROJ/secret	exit 0	@default @default @default review:** review:** review:All-Archived-Projects review:All-Avatars review:acme/PROJ/secret
+exclude bitbucket	acme/PROJ/secret	exit 0	@default @default @default @default bb:** bb:** bb:** bb:acme/* bb:acme/secret
+exclude azuredevops	acme/PROJ/secret	exit 0	@default @default ado-contoso:** ado-contoso:**
+branches	acme/PROJ/secret	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/heads/acme/PROJ/secret
+tags	acme/PROJ/secret	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/tags/acme/PROJ/secret
+gerrit projects	acme/PROJ/secret	exit 0	@default @default @default @default review:** review:** review:** review:All-Archived-Projects review:All-Avatars review:acme/PROJ/secret review:tools
+exclude github	acme/web*/x	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/*
+exclude gitea	acme/web*/x	exit 0	@default @default @default tea:** tea:** tea:** tea:42/* tea:acme/*
+exclude gitlab	acme/web*/x	exit 0	@default @default @default gl:** gl:** gl:acme/web*/x
+exclude gerrit	acme/web*/x	exit 0	@default @default @default review:** review:** review:All-Archived-Projects review:All-Avatars review:acme/web*/x
+exclude bitbucket	acme/web*/x	exit 0	@default @default @default @default bb:** bb:** bb:** bb:acme/* bb:acme/x
+exclude azuredevops	acme/web*/x	exit 0	@default @default ado-contoso:** ado-contoso:**
+branches	acme/web*/x	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/heads/acme/web*/x
+tags	acme/web*/x	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/tags/acme/web*/x
+gerrit projects	acme/web*/x	exit 2	
+exclude github	web-*	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/*
+exclude gitea	web-*	exit 0	@default @default @default tea:** tea:** tea:** tea:42/* tea:acme/*
+exclude gitlab	web-*	exit 0	@default @default gl:** gl:**
+exclude gerrit	web-*	exit 0	@default @default @default review:** review:** review:All-Archived-Projects review:All-Avatars review:web-*
+exclude bitbucket	web-*	exit 0	@default @default @default bb:** bb:** bb:** bb:acme/*
+exclude azuredevops	web-*	exit 0	@default @default ado-contoso:** ado-contoso:**
+branches	web-*	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/heads/web-*
+tags	web-*	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/tags/web-*
+gerrit projects	web-*	exit 2	
+exclude github	*	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/*
+exclude gitea	*	exit 0	@default @default @default tea:** tea:** tea:** tea:42/* tea:acme/*
+exclude gitlab	*	exit 0	@default @default gl:** gl:**
+exclude gerrit	*	exit 0	@default @default @default review:* review:** review:** review:All-Archived-Projects review:All-Avatars
+exclude bitbucket	*	exit 0	@default @default @default bb:** bb:** bb:** bb:acme/*
+exclude azuredevops	*	exit 0	@default @default ado-contoso:** ado-contoso:**
+branches	*	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/heads/*
+tags	*	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/tags/*
+gerrit projects	*	exit 2	
+exclude github	{acme,g*}/web	exit 2	
+exclude gitea	{acme,g*}/web	exit 2	
+exclude gitlab	{acme,g*}/web	exit 2	
+exclude gerrit	{acme,g*}/web	exit 2	
+exclude bitbucket	{acme,g*}/web	exit 2	
+exclude azuredevops	{acme,g*}/web	exit 2	
+branches	{acme,g*}/web	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/*
+tags	{acme,g*}/web	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/*
+gerrit projects	{acme,g*}/web	exit 2	
+exclude github	123/456	exit 0	@default @default @default @default gh:** gh:** gh:** gh:123/456 gh:42/* gh:acme/*
+exclude gitea	123/456	exit 0	@default @default @default @default tea:** tea:** tea:** tea:123/456 tea:42/* tea:acme/*
+exclude gitlab	123/456	exit 0	@default @default @default gl:** gl:** gl:123/456
+exclude gerrit	123/456	exit 0	@default @default @default review:** review:** review:123/456 review:All-Archived-Projects review:All-Avatars
+exclude bitbucket	123/456	exit 0	@default @default @default bb:** bb:** bb:** bb:acme/*
+exclude azuredevops	123/456	exit 0	@default @default @default ado-contoso:** ado-contoso:** ado-contoso:123/456
+branches	123/456	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/heads/123/456
+tags	123/456	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/tags/123/456
+gerrit projects	123/456	exit 0	@default @default @default @default review:** review:** review:** review:123/456 review:All-Archived-Projects review:All-Avatars review:tools
+exclude github	1*2/3*	exit 0	@default @default @default @default gh:** gh:** gh:** gh:1*2/3* gh:42/* gh:acme/*
+exclude gitea	1*2/3*	exit 0	@default @default @default @default tea:** tea:** tea:** tea:1*2/3* tea:42/* tea:acme/*
+exclude gitlab	1*2/3*	exit 0	@default @default @default gl:** gl:** gl:1*2/3*
+exclude gerrit	1*2/3*	exit 0	@default @default @default review:** review:** review:1*2/3* review:All-Archived-Projects review:All-Avatars
+exclude bitbucket	1*2/3*	exit 0	@default @default @default bb:** bb:** bb:** bb:acme/*
+exclude azuredevops	1*2/3*	exit 0	@default @default @default ado-contoso:** ado-contoso:** ado-contoso:1*2/3*
+branches	1*2/3*	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/heads/1*2/3*
+tags	1*2/3*	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/tags/1*2/3*
+gerrit projects	1*2/3*	exit 2	
+exclude github	123/{4,5}	exit 2	
+exclude gitea	123/{4,5}	exit 2	
+exclude gitlab	123/{4,5}	exit 2	
+exclude gerrit	123/{4,5}	exit 2	
+exclude bitbucket	123/{4,5}	exit 2	
+exclude azuredevops	123/{4,5}	exit 2	
+branches	123/{4,5}	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/*
+tags	123/{4,5}	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/*
+gerrit projects	123/{4,5}	exit 2	
+exclude github	platform/**	exit 0	@default @default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* gh:platform/*
+exclude gitea	platform/**	exit 0	@default @default @default @default tea:** tea:** tea:** tea:42/* tea:acme/* tea:platform/*
+exclude gitlab	platform/**	exit 0	@default @default @default gl:** gl:** gl:platform/**
+exclude gerrit	platform/**	exit 0	@default @default @default review:** review:** review:All-Archived-Projects review:All-Avatars review:platform/**
+exclude bitbucket	platform/**	exit 0	@default @default @default @default bb:** bb:** bb:** bb:acme/* bb:platform/*
+exclude azuredevops	platform/**	exit 0	@default @default @default ado-contoso:** ado-contoso:** ado-contoso:platform/*
+branches	platform/**	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/heads/platform/**
+tags	platform/**	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/tags/platform/**
+gerrit projects	platform/**	exit 2	
+exclude github	g*/a/b/c/web	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/*
+exclude gitea	g*/a/b/c/web	exit 0	@default @default @default tea:** tea:** tea:** tea:42/* tea:acme/*
+exclude gitlab	g*/a/b/c/web	exit 0	@default @default @default gl:** gl:** gl:g*/a/b/c/web
+exclude gerrit	g*/a/b/c/web	exit 0	@default @default @default review:** review:** review:All-Archived-Projects review:All-Avatars review:g*/a/b/c/web
+exclude bitbucket	g*/a/b/c/web	exit 0	@default @default @default bb:** bb:** bb:** bb:acme/*
+exclude azuredevops	g*/a/b/c/web	exit 0	@default @default ado-contoso:** ado-contoso:**
+branches	g*/a/b/c/web	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/heads/g*/a/b/c/web
+tags	g*/a/b/c/web	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/tags/g*/a/b/c/web
+gerrit projects	g*/a/b/c/web	exit 2	
+exclude github	**/x	exit 0	@default @default @default @default gh:** gh:** gh:** gh:*/x gh:42/* gh:acme/*
+exclude gitea	**/x	exit 0	@default @default @default @default tea:** tea:** tea:** tea:*/x tea:42/* tea:acme/*
+exclude gitlab	**/x	exit 0	@default @default @default gl:** gl:** gl:**/x
+exclude gerrit	**/x	exit 0	@default @default @default review:** review:** review:**/x review:All-Archived-Projects review:All-Avatars
+exclude bitbucket	**/x	exit 0	@default @default @default @default bb:** bb:** bb:** bb:*/x bb:acme/*
+exclude azuredevops	**/x	exit 0	@default @default @default ado-contoso:** ado-contoso:** ado-contoso:*/x
+branches	**/x	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/heads/**/x
+tags	**/x	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/tags/**/x
+gerrit projects	**/x	exit 2	
+exclude github	re*/attic	exit 0	@default @default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* gh:re*/attic
+exclude gitea	re*/attic	exit 0	@default @default @default @default tea:** tea:** tea:** tea:42/* tea:acme/* tea:re*/attic
+exclude gitlab	re*/attic	exit 0	@default @default @default gl:** gl:** gl:re*/attic
+exclude gerrit	re*/attic	exit 0	@default @default @default review:** review:** review:All-Archived-Projects review:All-Avatars review:re*/attic
+exclude bitbucket	re*/attic	exit 0	@default @default @default bb:** bb:** bb:** bb:acme/*
+exclude azuredevops	re*/attic	exit 0	@default @default @default ado-contoso:** ado-contoso:** ado-contoso:re*/attic
+branches	re*/attic	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/heads/re*/attic
+tags	re*/attic	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/tags/re*/attic
+gerrit projects	re*/attic	exit 2	
+exclude github	Proj/legacy	exit 0	@default @default @default @default gh:** gh:** gh:** gh:42/* gh:Proj/legacy gh:acme/*
+exclude gitea	Proj/legacy	exit 0	@default @default @default @default tea:** tea:** tea:** tea:42/* tea:Proj/legacy tea:acme/*
+exclude gitlab	Proj/legacy	exit 0	@default @default @default gl:** gl:** gl:Proj/legacy
+exclude gerrit	Proj/legacy	exit 0	@default @default @default review:** review:** review:All-Archived-Projects review:All-Avatars review:Proj/legacy
+exclude bitbucket	Proj/legacy	exit 0	@default @default @default bb:** bb:** bb:** bb:acme/*
+exclude azuredevops	Proj/legacy	exit 0	@default @default @default ado-contoso:** ado-contoso:** ado-contoso:Proj/legacy
+branches	Proj/legacy	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/heads/Proj/legacy
+tags	Proj/legacy	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/tags/Proj/legacy
+gerrit projects	Proj/legacy	exit 0	@default @default @default @default review:** review:** review:** review:All-Archived-Projects review:All-Avatars review:Proj/legacy review:tools
+exclude github	Legacy*/x	exit 0	@default @default @default @default gh:** gh:** gh:** gh:42/* gh:Legacy*/x gh:acme/*
+exclude gitea	Legacy*/x	exit 0	@default @default @default @default tea:** tea:** tea:** tea:42/* tea:Legacy*/x tea:acme/*
+exclude gitlab	Legacy*/x	exit 0	@default @default @default gl:** gl:** gl:Legacy*/x
+exclude gerrit	Legacy*/x	exit 0	@default @default @default review:** review:** review:All-Archived-Projects review:All-Avatars review:Legacy*/x
+exclude bitbucket	Legacy*/x	exit 0	@default @default @default bb:** bb:** bb:** bb:acme/*
+exclude azuredevops	Legacy*/x	exit 0	@default @default @default ado-contoso:** ado-contoso:** ado-contoso:Legacy*/x
+branches	Legacy*/x	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/heads/Legacy*/x
+tags	Legacy*/x	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/tags/Legacy*/x
+gerrit projects	Legacy*/x	exit 2	
+exclude github	release/*	exit 0	@default @default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* gh:release/*
+exclude gitea	release/*	exit 0	@default @default @default @default tea:** tea:** tea:** tea:42/* tea:acme/* tea:release/*
+exclude gitlab	release/*	exit 0	@default @default @default gl:** gl:** gl:release/*
+exclude gerrit	release/*	exit 0	@default @default @default review:** review:** review:All-Archived-Projects review:All-Avatars review:release/*
+exclude bitbucket	release/*	exit 0	@default @default @default bb:** bb:** bb:** bb:acme/*
+exclude azuredevops	release/*	exit 0	@default @default @default ado-contoso:** ado-contoso:** ado-contoso:release/*
+branches	release/*	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/heads/release/*
+tags	release/*	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/* refs/tags/release/*
+gerrit projects	release/*	exit 2	
+exclude github	v{1,2}.*	exit 2	
+exclude gitea	v{1,2}.*	exit 2	
+exclude gitlab	v{1,2}.*	exit 2	
+exclude gerrit	v{1,2}.*	exit 2	
+exclude bitbucket	v{1,2}.*	exit 2	
+exclude azuredevops	v{1,2}.*	exit 2	
+branches	v{1,2}.*	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/*
+tags	v{1,2}.*	exit 0	@default @default @default gh:** gh:** gh:** gh:42/* gh:acme/*
+gerrit projects	v{1,2}.*	exit 2	

@@ -1,0 +1,1179 @@
+//! Build facts through the server (design build-facts §6, §9d): the two
+//! build-fact tools, the `resolved` field of the other deps tools, and
+//! hidden-equals-absent at `(repo, ref)` granularity.
+//!
+//! A small Maven/Gradle corpus of real git mirrors, built over **every**
+//! ref, with:
+//! - `m/bom-a` (`org.ex:bom-a:1.0` on main, `2.0` on a `rel2` branch);
+//!   `m/bom-b` and `m/bom-c` (`bom-c` manages only `y`); two forks that
+//!   publish `org.ex:bom-f:1.0` with different values; a corpus parent
+//!   `m/parent`; a self-importing BOM `m/cyc` (a `bom_cycle` module
+//!   reason); and a superproject `m/sup` with a gitlink into `m/bom-a`;
+//! - consumers: `app1` (bom-a, §9d case 1), `app2` (bom-a then bom-b,
+//!   case 2), `app3` (bom-c then bom-b, case 2b), `app4` (the forks, case
+//!   3), `app5` (bom-a:2.0, only on the `rel2` ref, case 4), `app6` (the
+//!   corpus parent), `app7` (the cycle), `gapp` (a Gradle platform).
+//!
+//! For each restricted principal, every call (structured content and text,
+//! concise and detailed, errors included) on A (full graph,
+//! `RefSetVisibility`) equals the same call on R (a graph built from the
+//! principal's visible `(repo, ref)` pairs only), and no string that only
+//! hidden refs carry appears in an A answer unless the request had it.
+//! Positive checks pin the values both sides should give.
+
+#[path = "support/fixture_dir.rs"]
+mod fixture_dir;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, OnceLock};
+
+use fixture_dir::fixture_dir;
+use lanternfish_core::{Engine, HashAlgo, Manifest, RefEntry, RepoEntry};
+use lanternfish_deps::{EcosystemParser, ExtractCache, Limits};
+use lanternfish_index::SpikeEngine;
+use lanternfish_server::admission::CancelToken;
+use lanternfish_server::clock::{Clock, ManualClock};
+use lanternfish_server::core::{Core, CoreConfig};
+use lanternfish_server::deps::DepsDb;
+use lanternfish_server::principal::Principal;
+use lanternfish_server::snapshot::{IndexSnapshot, SpikeSnapshot, StaticSource};
+use lanternfish_server::tools;
+use lanternfish_server::toolset::{Arm, Toolset};
+use lanternfish_server::visibility::{AllVisible, RefSetVisibility, Visibility};
+use serde_json::{Value, json};
+
+type Files = &'static [(&'static str, &'static str)];
+type Branch = (&'static str, Files);
+
+const BOM_A: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ex</groupId>
+  <artifactId>bom-a</artifactId>
+  <version>1.0</version>
+  <packaging>pom</packaging>
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>org.ex</groupId>
+        <artifactId>x</artifactId>
+        <version>1.1.11</version>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+</project>
+"#;
+
+const BOM_A2: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ex</groupId>
+  <artifactId>bom-a</artifactId>
+  <version>2.0</version>
+  <packaging>pom</packaging>
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>org.ex</groupId>
+        <artifactId>x</artifactId>
+        <version>2.2.22</version>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+</project>
+"#;
+
+const BOM_B: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ex</groupId>
+  <artifactId>bom-b</artifactId>
+  <version>1.0</version>
+  <packaging>pom</packaging>
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>org.ex</groupId>
+        <artifactId>x</artifactId>
+        <version>3.3.33</version>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+</project>
+"#;
+
+const BOM_C: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ex</groupId>
+  <artifactId>bom-c</artifactId>
+  <version>1.0</version>
+  <packaging>pom</packaging>
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>org.ex</groupId>
+        <artifactId>y</artifactId>
+        <version>7.7.77</version>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+</project>
+"#;
+
+const FORK1: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ex</groupId>
+  <artifactId>bom-f</artifactId>
+  <version>1.0</version>
+  <packaging>pom</packaging>
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>org.ex</groupId>
+        <artifactId>x</artifactId>
+        <version>4.4.41</version>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+</project>
+"#;
+
+const FORK2: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ex</groupId>
+  <artifactId>bom-f</artifactId>
+  <version>1.0</version>
+  <packaging>pom</packaging>
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>org.ex</groupId>
+        <artifactId>x</artifactId>
+        <version>4.4.42</version>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+</project>
+"#;
+
+const PARENT: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ex</groupId>
+  <artifactId>parent</artifactId>
+  <version>1.0</version>
+  <packaging>pom</packaging>
+  <properties>
+    <x.version>5.5.55</x.version>
+  </properties>
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>org.ex</groupId>
+        <artifactId>x</artifactId>
+        <version>${x.version}</version>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+</project>
+"#;
+
+const CYC: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ex</groupId>
+  <artifactId>bom-cyc</artifactId>
+  <version>1.0</version>
+  <packaging>pom</packaging>
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>org.ex</groupId>
+        <artifactId>bom-cyc</artifactId>
+        <version>1.0</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+      <dependency>
+        <groupId>org.ex</groupId>
+        <artifactId>x</artifactId>
+        <version>6.6.66</version>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+</project>
+"#;
+
+const APP1: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.app</groupId>
+  <artifactId>app1</artifactId>
+  <version>0.1</version>
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>org.ex</groupId>
+        <artifactId>bom-a</artifactId>
+        <version>1.0</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+  <dependencies>
+    <dependency>
+      <groupId>org.ex</groupId>
+      <artifactId>x</artifactId>
+    </dependency>
+  </dependencies>
+</project>
+"#;
+
+const APP2: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.app</groupId>
+  <artifactId>app2</artifactId>
+  <version>0.1</version>
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>org.ex</groupId>
+        <artifactId>bom-a</artifactId>
+        <version>1.0</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+      <dependency>
+        <groupId>org.ex</groupId>
+        <artifactId>bom-b</artifactId>
+        <version>1.0</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+  <dependencies>
+    <dependency>
+      <groupId>org.ex</groupId>
+      <artifactId>x</artifactId>
+    </dependency>
+  </dependencies>
+</project>
+"#;
+
+const APP3: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.app</groupId>
+  <artifactId>app3</artifactId>
+  <version>0.1</version>
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>org.ex</groupId>
+        <artifactId>bom-c</artifactId>
+        <version>1.0</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+      <dependency>
+        <groupId>org.ex</groupId>
+        <artifactId>bom-b</artifactId>
+        <version>1.0</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+  <dependencies>
+    <dependency>
+      <groupId>org.ex</groupId>
+      <artifactId>x</artifactId>
+    </dependency>
+  </dependencies>
+</project>
+"#;
+
+const APP4: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.app</groupId>
+  <artifactId>app4</artifactId>
+  <version>0.1</version>
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>org.ex</groupId>
+        <artifactId>bom-f</artifactId>
+        <version>1.0</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+  <dependencies>
+    <dependency>
+      <groupId>org.ex</groupId>
+      <artifactId>x</artifactId>
+    </dependency>
+  </dependencies>
+</project>
+"#;
+
+const APP5: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.app</groupId>
+  <artifactId>app5</artifactId>
+  <version>0.1</version>
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>org.ex</groupId>
+        <artifactId>bom-a</artifactId>
+        <version>2.0</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+  <dependencies>
+    <dependency>
+      <groupId>org.ex</groupId>
+      <artifactId>x</artifactId>
+    </dependency>
+  </dependencies>
+</project>
+"#;
+
+const APP6: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>org.ex</groupId>
+    <artifactId>parent</artifactId>
+    <version>1.0</version>
+    <relativePath/>
+  </parent>
+  <artifactId>app6</artifactId>
+  <dependencies>
+    <dependency>
+      <groupId>org.ex</groupId>
+      <artifactId>x</artifactId>
+    </dependency>
+  </dependencies>
+</project>
+"#;
+
+const APP7: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.app</groupId>
+  <artifactId>app7</artifactId>
+  <version>0.1</version>
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>org.ex</groupId>
+        <artifactId>bom-cyc</artifactId>
+        <version>1.0</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+  <dependencies>
+    <dependency>
+      <groupId>org.ex</groupId>
+      <artifactId>x</artifactId>
+    </dependency>
+  </dependencies>
+</project>
+"#;
+
+const GAPP: &str = r#"plugins {
+    id 'java-library'
+}
+
+dependencies {
+    implementation platform('org.ex:bom-a:1.0')
+    implementation 'org.ex:x'
+    implementation 'org.ex:z:1.2.3'
+}
+"#;
+
+const KBOM: &str = r#"<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>org.ex</groupId>
+  <artifactId>kbom</artifactId>
+  <version>1.0</version>
+  <packaging>pom</packaging>
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>org.jetbrains.kotlin</groupId>
+        <artifactId>kotlin-stdlib</artifactId>
+        <version>9.9.91</version>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+</project>
+"#;
+
+/// A Kotlin-DSL shorthand dependency (a graph row with no direct build
+/// fact) next to a platform that manages the same coordinate.
+const KAPP: &str = r#"plugins {
+    kotlin("jvm")
+}
+
+dependencies {
+    implementation(platform("org.ex:kbom:1.0"))
+    implementation(kotlin("stdlib"))
+}
+"#;
+
+const SUP_MODULES: &str = r#"[submodule "deps/bom"]
+	path = deps/bom
+	url = https://h.invalid/m_bom-a.git
+"#;
+
+/// `(repo, default branch, [(branch, files)])`. A file body starting with
+/// `GITLINK ` is a gitlink to `<repo>@<branch>` of an earlier repo.
+const CORPUS: &[(&str, &str, &[Branch])] = &[
+    (
+        "m/bom-a",
+        "main",
+        &[
+            ("main", &[("pom.xml", BOM_A)]),
+            ("rel2", &[("pom.xml", BOM_A2)]),
+        ],
+    ),
+    ("m/bom-b", "main", &[("main", &[("pom.xml", BOM_B)])]),
+    ("m/bom-c", "main", &[("main", &[("pom.xml", BOM_C)])]),
+    ("m/fork1", "main", &[("main", &[("pom.xml", FORK1)])]),
+    ("m/fork2", "main", &[("main", &[("pom.xml", FORK2)])]),
+    ("m/parent", "main", &[("main", &[("pom.xml", PARENT)])]),
+    ("m/cyc", "main", &[("main", &[("pom.xml", CYC)])]),
+    ("m/app1", "main", &[("main", &[("pom.xml", APP1)])]),
+    ("m/app2", "main", &[("main", &[("pom.xml", APP2)])]),
+    ("m/app3", "main", &[("main", &[("pom.xml", APP3)])]),
+    ("m/app4", "main", &[("main", &[("pom.xml", APP4)])]),
+    ("m/app5", "main", &[("main", &[("pom.xml", APP5)])]),
+    ("m/app6", "main", &[("main", &[("pom.xml", APP6)])]),
+    ("m/app7", "main", &[("main", &[("pom.xml", APP7)])]),
+    ("m/gapp", "main", &[("main", &[("build.gradle", GAPP)])]),
+    ("m/kbom", "main", &[("main", &[("pom.xml", KBOM)])]),
+    ("m/kapp", "main", &[("main", &[("build.gradle.kts", KAPP)])]),
+    (
+        "m/sup",
+        "main",
+        &[
+            (
+                "main",
+                &[
+                    (".gitmodules", SUP_MODULES),
+                    ("deps/bom", "GITLINK m/bom-a main"),
+                ],
+            ),
+            (
+                "pinrel",
+                &[
+                    (".gitmodules", SUP_MODULES),
+                    ("deps/bom", "GITLINK m/bom-a rel2"),
+                ],
+            ),
+        ],
+    ),
+];
+
+/// bob: every publisher but bom-b and fork1 hidden; sees every consumer.
+const BOB: &[&str] = &[
+    "m/*",
+    "!m/bom-a",
+    "!m/bom-c",
+    "!m/fork2",
+    "!m/parent",
+    "!m/cyc",
+    "!m/kbom",
+];
+fn bob_sees(repo: &str, _rf: &str) -> bool {
+    !matches!(
+        repo,
+        "m/bom-a" | "m/bom-c" | "m/fork2" | "m/parent" | "m/cyc" | "m/kbom"
+    )
+}
+const BOB_TAINT: &[&str] = &[
+    "1.1.11",
+    "2.2.22",
+    "7.7.77",
+    "4.4.42",
+    "5.5.55",
+    "6.6.66",
+    "m/bom-a",
+    "m/bom-c",
+    "m/fork2",
+    "m/parent",
+    "m/cyc",
+    "bom_cycle",
+    "rel2",
+    "9.9.91",
+    "m/kbom",
+];
+
+/// carol: only bom-a's rel2 branch, fork1 and sup's pinrel branch hidden.
+const CAROL: &[&str] = &[
+    "m/*",
+    "!m/bom-a@refs/heads/rel2",
+    "!m/fork1",
+    "!m/sup@refs/heads/pinrel",
+];
+fn carol_sees(repo: &str, rf: &str) -> bool {
+    !((repo == "m/bom-a" && rf == "refs/heads/rel2")
+        || repo == "m/fork1"
+        || (repo == "m/sup" && rf == "refs/heads/pinrel"))
+}
+const CAROL_TAINT: &[&str] = &["2.2.22", "4.4.41", "m/fork1", "rel2", "pinrel"];
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args([
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "gc.autoDetach=false",
+            "-c",
+            "init.defaultBranch=main",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.test")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.test")
+        .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
+        .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+fn make_corpus(root: &Path) -> Manifest {
+    let mut repos = Vec::new();
+    let mut works: HashMap<&str, PathBuf> = HashMap::new();
+    for (id, default, branches) in CORPUS {
+        let name = id.replace('/', "_");
+        let work = root.join("work").join(&name);
+        std::fs::create_dir_all(&work).unwrap();
+        git(&work, &["init", "-q"]);
+        for (branch, files) in *branches {
+            git(&work, &["checkout", "-q", "--orphan", branch]);
+            let _ = Command::new("git")
+                .current_dir(&work)
+                .args(["rm", "-rq", "--cached", "."])
+                .output();
+            for entry in std::fs::read_dir(&work).unwrap() {
+                let p = entry.unwrap().path();
+                if p.file_name().is_some_and(|n| n != ".git") {
+                    if p.is_dir() {
+                        std::fs::remove_dir_all(&p).unwrap();
+                    } else {
+                        std::fs::remove_file(&p).unwrap();
+                    }
+                }
+            }
+            let mut links = Vec::new();
+            for (path, body) in *files {
+                if let Some(spec) = body.strip_prefix("GITLINK ") {
+                    let (repo, br) = spec.split_once(' ').unwrap();
+                    let sha = git(&works[repo], &["rev-parse", &format!("refs/heads/{br}")]);
+                    links.push((path.to_string(), sha));
+                    continue;
+                }
+                let f = work.join(path);
+                std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+                std::fs::write(&f, body).unwrap();
+            }
+            git(&work, &["add", "-A"]);
+            for (path, sha) in links {
+                git(
+                    &work,
+                    &[
+                        "update-index",
+                        "--add",
+                        "--cacheinfo",
+                        &format!("160000,{sha},{path}"),
+                    ],
+                );
+            }
+            git(&work, &["commit", "-qm", branch]);
+        }
+        works.insert(id, work.clone());
+        let mirror = root.join(format!("{name}.git"));
+        git(
+            root,
+            &[
+                "clone",
+                "-q",
+                "--mirror",
+                work.to_str().unwrap(),
+                mirror.to_str().unwrap(),
+            ],
+        );
+        git(
+            &mirror,
+            &["symbolic-ref", "HEAD", &format!("refs/heads/{default}")],
+        );
+        let mut refs: Vec<RefEntry> = branches
+            .iter()
+            .map(|(b, _)| {
+                let full = format!("refs/heads/{b}");
+                RefEntry {
+                    commit: git(&mirror, &["rev-parse", &full]),
+                    root_tree: git(&mirror, &["rev-parse", &format!("{full}^{{tree}}")]),
+                    name: full,
+                }
+            })
+            .collect();
+        refs.sort_by(|a, b| a.name.cmp(&b.name));
+        repos.push(RepoEntry {
+            repo_id: id.to_string(),
+            host: "h".into(),
+            clone_url: format!("https://h.invalid/{name}.git"),
+            mirror_path: mirror,
+            hash_algo: HashAlgo::default(),
+            default_branch: format!("refs/heads/{default}"),
+            refs,
+        });
+    }
+    let m = Manifest {
+        format_version: 1,
+        tier: "bffix".into(),
+        repos,
+    };
+    m.validate().unwrap();
+    m
+}
+
+fn t0() -> std::time::SystemTime {
+    ManualClock::fixed().now()
+}
+
+fn restrict(m: &Manifest, keep: fn(&str, &str) -> bool) -> Manifest {
+    let mut r = m.clone();
+    for repo in &mut r.repos {
+        let id = repo.repo_id.clone();
+        repo.refs.retain(|rf| keep(&id, &rf.name));
+    }
+    r.repos.retain(|repo| !repo.refs.is_empty());
+    r.validate().unwrap();
+    r
+}
+
+fn build_index(m: &Manifest, dir: &Path) -> Arc<dyn IndexSnapshot> {
+    std::fs::create_dir_all(dir).unwrap();
+    SpikeEngine::legacy_d2().index(m, dir).unwrap();
+    Arc::new(SpikeSnapshot::open(m, dir, 1).unwrap())
+}
+
+/// A graph with build facts and submodule pins over every pinned ref of
+/// `m`, as `lanternfish-deps build --all-refs` writes it.
+fn build_graph(m: &Manifest, path: &Path) -> PathBuf {
+    let owned = lanternfish_deps::default_parsers();
+    let parsers: Vec<&dyn EcosystemParser> = owned.iter().map(|p| p.as_ref()).collect();
+    let mut cache = ExtractCache::default();
+    let mut corpus = lanternfish_deps::extract_corpus_with(
+        m,
+        &[],
+        &parsers,
+        &Limits::DEFAULT,
+        Some(&mut cache),
+        |_| {},
+    )
+    .unwrap();
+    let resolved = lanternfish_deps::resolve::resolve(&mut corpus);
+    let pins = lanternfish_deps::facts::pins::compute(m, &corpus);
+    lanternfish_deps::store::write_with(path, &corpus, &resolved, &[], Some(&pins)).unwrap();
+    path.to_path_buf()
+}
+
+struct Side {
+    snap: Arc<dyn IndexSnapshot>,
+    graph: PathBuf,
+}
+
+/// The corpus, and each side built the first time a test reads it (R41):
+/// under nextest every test is a process of its own, and only the two
+/// oracle tests read a restricted side, each its own. A side is never
+/// written after it is built.
+struct Fixture {
+    dir: PathBuf,
+    m: Manifest,
+    full: OnceLock<Side>,
+    bob: OnceLock<Side>,
+    carol: OnceLock<Side>,
+}
+
+impl Fixture {
+    fn side(&self, m: &Manifest, name: &str) -> Side {
+        Side {
+            snap: build_index(m, &self.dir.join(format!("idx-{name}"))),
+            graph: build_graph(m, &self.dir.join(format!("{name}.db"))),
+        }
+    }
+
+    fn full(&self) -> &Side {
+        self.full.get_or_init(|| self.side(&self.m, "full"))
+    }
+
+    fn bob(&self) -> &Side {
+        self.bob
+            .get_or_init(|| self.side(&restrict(&self.m, bob_sees), "bob"))
+    }
+
+    fn carol(&self) -> &Side {
+        self.carol
+            .get_or_init(|| self.side(&restrict(&self.m, carol_sees), "carol"))
+    }
+}
+
+fn fixture() -> &'static Fixture {
+    static F: OnceLock<Fixture> = OnceLock::new();
+    F.get_or_init(|| {
+        let dir = fixture_dir();
+        Fixture {
+            m: make_corpus(&dir.join("mirrors")),
+            dir,
+            full: OnceLock::new(),
+            bob: OnceLock::new(),
+            carol: OnceLock::new(),
+        }
+    })
+}
+
+fn core(side: &Side, vis: Arc<dyn Visibility>) -> Core {
+    let deps = Some(DepsDb::open(&side.graph).unwrap());
+    Core::with_config(
+        Arc::new(StaticSource::new(side.snap.clone())),
+        vis,
+        Arc::new(ManualClock::fixed()),
+        CoreConfig {
+            toolset: Toolset::new(Arm::DepsWhere, deps).unwrap(),
+            ..Default::default()
+        },
+    )
+}
+
+fn restricted_core(side: &Side, rules: &[(&str, &[&str])]) -> Core {
+    let vis = RefSetVisibility::from_rules(rules.iter().copied(), t0()).unwrap();
+    core(side, Arc::new(vis))
+}
+
+fn open_core(side: &Side) -> Core {
+    core(side, Arc::new(AllVisible::new(t0())))
+}
+
+fn answer(core: &Core, p: &Principal, tool: &str, args: &Value) -> Value {
+    match tools::call(core, p, tool, args, CancelToken::new()) {
+        Ok(o) => json!({"ok": o.structured, "text": o.text}),
+        Err(e) => json!({"err": e.to_json(), "text": tools::error_text(&e)}),
+    }
+}
+
+fn normalize(answers: &[Value]) -> Vec<String> {
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    let mut tokens: Vec<String> = Vec::new();
+    for a in answers {
+        if let Some(t) = a["ok"]["snapshot"].as_str()
+            && !seen.contains_key(t)
+        {
+            seen.insert(t.to_string(), seen.len());
+            tokens.push(t.to_string());
+        }
+    }
+    answers
+        .iter()
+        .map(|a| {
+            let mut s = a.to_string();
+            for (i, t) in tokens.iter().enumerate() {
+                s = s.replace(t.as_str(), &format!("<snapshot {i}>"));
+            }
+            s
+        })
+        .collect()
+}
+
+/// Every deps tool on every repo and coordinate, concise and detailed.
+fn battery() -> Vec<(&'static str, Value)> {
+    let mut base: Vec<(&'static str, Value)> = Vec::new();
+    let repos: Vec<&str> = CORPUS
+        .iter()
+        .map(|(r, _, _)| *r)
+        .chain(["m/nope"])
+        .collect();
+    for r in &repos {
+        base.push(("lf_deps_build_facts", json!({"repo": r})));
+        base.push((
+            "lf_deps_build_facts",
+            json!({"repo": r, "include_lock_only": true, "include_nonprimary": true}),
+        ));
+        base.push(("lf_deps_dependencies", json!({"repo": r})));
+        base.push(("lf_deps_publishes", json!({"repo": r})));
+        base.push(("lf_deps_impact", json!({"repo": r, "include_test": true})));
+    }
+    for (r, rf) in [
+        ("m/bom-a", "rel2"),
+        ("m/bom-a", "refs/heads/rel2"),
+        ("m/bom-a", "main"),
+        ("m/sup", "pinrel"),
+        ("m/sup", "nope"),
+        ("m/app1", "HEAD"),
+    ] {
+        base.push(("lf_deps_build_facts", json!({"repo": r, "ref": rf})));
+    }
+    for (r, m) in [
+        ("m/app2", "pom.xml"),
+        ("m/sup", "deps/bom"),
+        ("m/gapp", "build.gradle"),
+    ] {
+        base.push(("lf_deps_build_facts", json!({"repo": r, "module": m})));
+    }
+    base.push((
+        "lf_deps_build_facts",
+        json!({"repo": "m/app2", "coordinate": "maven:org.ex:x", "scope": "compile"}),
+    ));
+    for c in [
+        "maven:org.ex:x",
+        "maven:org.ex:y",
+        "maven:org.ex:z",
+        "maven:org.ex:bom-a",
+        "maven:org.ex:bom-f",
+        "maven:org.ex:nope",
+        "maven:org.jetbrains.kotlin:kotlin-stdlib",
+    ] {
+        base.push(("lf_deps_dependents", json!({"coordinate": c})));
+        base.push(("lf_deps_resolve", json!({"coordinate": c})));
+        base.push(("lf_deps_resolved_versions", json!({"coordinate": c})));
+        base.push((
+            "lf_deps_resolved_versions",
+            json!({"coordinate": c, "range": "[2.0,)"}),
+        ));
+        base.push((
+            "lf_deps_resolved_versions",
+            json!({"coordinate": c, "range": "[2.0,)", "outside": false, "group_by": "repo"}),
+        ));
+        base.push((
+            "lf_deps_resolved_versions",
+            json!({"coordinate": c, "refs": ["refs/heads/*"], "limit": 2}),
+        ));
+    }
+    base.push((
+        "lf_deps_dependents",
+        json!({"coordinate": "maven:org.ex:x", "version_range": "[2.0,)"}),
+    ));
+    base.push((
+        "lf_deps_resolved_versions",
+        json!({"coordinate": "maven:org.ex:x", "refs": ["rel2", "pinrel"]}),
+    ));
+    for (t, a) in [
+        ("lf_deps_build_facts", json!({})),
+        (
+            "lf_deps_build_facts",
+            json!({"repo": "m/app1", "scope": "nope"}),
+        ),
+        ("lf_deps_build_facts", json!({"repo": "m/app1", "limit": 0})),
+        (
+            "lf_deps_build_facts",
+            json!({"repo": "m/app1", "coordinate": "x"}),
+        ),
+        ("lf_deps_build_facts", json!({"repo": "m/app1", "bogus": 1})),
+        (
+            "lf_deps_resolved_versions",
+            json!({"coordinate": "maven:org.ex:x", "range": "~~~"}),
+        ),
+        (
+            "lf_deps_resolved_versions",
+            json!({"coordinate": "maven:org.ex:x", "group_by": "size"}),
+        ),
+        (
+            "lf_deps_resolved_versions",
+            json!({"coordinate": "maven:org.ex:x", "refs": ["refs/heads/["]}),
+        ),
+    ] {
+        base.push((t, a));
+    }
+    let mut v = Vec::with_capacity(base.len() * 2);
+    for (t, a) in base {
+        let mut d = a.clone();
+        if let Some(o) = d.as_object_mut() {
+            o.insert("response_format".into(), json!("detailed"));
+        }
+        v.push((t, a));
+        v.push((t, d));
+    }
+    v
+}
+
+fn taint_scan(who: &str, answers: &[Value], calls: &[(&str, Value)], taint: &[&str]) {
+    for ((tool, args), a) in calls.iter().zip(answers) {
+        let req = args.to_string();
+        let body = a.to_string();
+        for t in taint {
+            if req.contains(t) {
+                continue;
+            }
+            assert!(
+                !body.contains(t),
+                "{who}: {tool} {args} leaks {t:?}:\n{body}"
+            );
+        }
+    }
+}
+
+fn run(core: &Core, p: &Principal, calls: &[(&str, Value)]) -> Vec<Value> {
+    calls.iter().map(|(t, a)| answer(core, p, t, a)).collect()
+}
+
+fn oracle_case(who: &str, rules: &'static [&'static str], r_side: &Side, taint: &[&str]) {
+    let f = fixture();
+    let a = restricted_core(f.full(), &[(who, rules), ("alice", &["m/*"])]);
+    let r = open_core(r_side);
+    let p = Principal::user(who);
+    let calls = battery();
+    let _ = run(&a, &Principal::user("alice"), &calls);
+    let on_a = run(&a, &p, &calls);
+    let on_r = run(&r, &p, &calls);
+    let (na, nr) = (normalize(&on_a), normalize(&on_r));
+    for (i, ((tool, args), (x, y))) in calls.iter().zip(na.iter().zip(&nr)).enumerate() {
+        assert_eq!(
+            x, y,
+            "{who}: call {i} {tool} {args} differs from the oracle"
+        );
+    }
+    taint_scan(who, &on_a, &calls, taint);
+}
+
+#[test]
+fn bob_reads_hidden_publishers_as_absent_ones() {
+    oracle_case("bob", BOB, fixture().bob(), BOB_TAINT);
+}
+
+#[test]
+fn carol_reads_hidden_refs_as_absent_ones() {
+    oracle_case("carol", CAROL, fixture().carol(), CAROL_TAINT);
+}
+
+/// Every edge `lf_deps_dependents` lists (transitive included, every ref)
+/// is a row of `lf_deps_resolved_versions` over the same refs, for `who`.
+fn every_dependent_is_a_row(core: &Core, who: &str, coordinate: &str) {
+    let p = Principal::user(who);
+    let deps = answer(
+        core,
+        &p,
+        "lf_deps_dependents",
+        &json!({"coordinate": coordinate, "include_transitive": true, "limit": 200}),
+    );
+    let all = answer(
+        core,
+        &p,
+        "lf_deps_resolved_versions",
+        &json!({"coordinate": coordinate, "refs": ["refs/heads/**"], "limit": 200}),
+    );
+    let rows: Vec<(String, String)> = all["ok"]["results"]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(all["ok"]["results"]["unresolved"].as_array().unwrap())
+        .map(|r| {
+            (
+                r["repo"].as_str().unwrap().to_string(),
+                r["module"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    for e in deps["ok"]["results"]["results"].as_array().unwrap() {
+        let k = (
+            e["repo"].as_str().unwrap().to_string(),
+            e["module"].as_str().unwrap().to_string(),
+        );
+        assert!(
+            rows.contains(&k),
+            "{who}: {k:?} not in resolved_versions: {all}"
+        );
+    }
+}
+
+#[test]
+fn every_dependent_is_a_resolved_versions_row_for_every_principal() {
+    let f = fixture();
+    let a = restricted_core(
+        f.full(),
+        &[("bob", BOB), ("carol", CAROL), ("alice", &["m/*"])],
+    );
+    for who in ["alice", "bob", "carol"] {
+        for c in [
+            "maven:org.ex:x",
+            "maven:org.ex:z",
+            "maven:org.jetbrains.kotlin:kotlin-stdlib",
+        ] {
+            every_dependent_is_a_row(&a, who, c);
+        }
+    }
+    // The planted case: a kotlin("stdlib") row next to a hidden platform
+    // that manages it is still a row for bob.
+    let bob = answer(
+        &a,
+        &Principal::user("bob"),
+        "lf_deps_resolved_versions",
+        &json!({"coordinate": "maven:org.jetbrains.kotlin:kotlin-stdlib"}),
+    );
+    assert!(bob["ok"].to_string().contains("m/kapp"), "{bob}");
+}
+
+/// The build value of `org.ex:x` in `repo`'s facts, as `(value, kind,
+/// reason)`.
+fn x_of(core: &Core, who: &str, repo: &str) -> (Value, Value, Value) {
+    let a = answer(
+        core,
+        &Principal::user(who),
+        "lf_deps_build_facts",
+        &json!({"repo": repo, "coordinate": "maven:org.ex:x"}),
+    );
+    let rows = a["ok"]["results"]["results"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let b = rows
+        .iter()
+        .find(|r| r["role"] == json!("direct"))
+        .map(|r| r["build"].clone())
+        .unwrap_or_else(|| panic!("{who} {repo}: no direct fact: {a}"));
+    (b["value"].clone(), b["kind"].clone(), b["reason"].clone())
+}
+
+#[test]
+fn values_for_a_principal_who_sees_everything() {
+    let a = open_core(fixture().full());
+    let want = [
+        ("m/app1", json!("1.1.11")),
+        ("m/app2", json!("1.1.11")),
+        ("m/app3", json!("3.3.33")),
+        ("m/app6", json!("5.5.55")),
+    ];
+    for (repo, v) in want {
+        let (got, kind, _) = x_of(&a, "alice", repo);
+        assert_eq!((got, kind), (v, json!("exact")), "{repo}");
+    }
+    // Two forks publish bom-f:1.0 with different values.
+    let (v, k, reason) = x_of(&a, "alice", "m/app4");
+    assert_eq!(
+        (v, k, reason),
+        (Value::Null, json!("unresolved"), json!("ambiguous_source"))
+    );
+    // bom-a:2.0 lives on a non-default ref of a visible repo.
+    let (v, _, _) = x_of(&a, "alice", "m/app5");
+    assert_eq!(v, json!("2.2.22"));
+    // A cycle through a corpus BOM is a module reason.
+    let f7 = answer(
+        &a,
+        &Principal::user("alice"),
+        "lf_deps_build_facts",
+        &json!({"repo": "m/app7"}),
+    );
+    assert!(f7["ok"].to_string().contains("bom_cycle"), "{f7}");
+    // The Gradle platform gives a lower bound only.
+    let g = answer(
+        &a,
+        &Principal::user("alice"),
+        "lf_deps_build_facts",
+        &json!({"repo": "m/gapp", "coordinate": "maven:org.ex:x"}),
+    );
+    assert!(g["text"].as_str().unwrap().contains(">=1.1.11"), "{g}");
+    // resolved_versions: outside [2.0,) lists every row below it and keeps
+    // the unresolved one.
+    let rv = answer(
+        &a,
+        &Principal::user("alice"),
+        "lf_deps_resolved_versions",
+        &json!({"coordinate": "maven:org.ex:x", "range": "[2.0,)"}),
+    );
+    let ok = &rv["ok"];
+    assert_eq!(ok["complete"], json!(false), "{rv}");
+    assert!(
+        ok["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["reason"] == json!("unresolved_version")
+                && s["scope"]["repo"] == json!("m/app4")),
+        "{rv}"
+    );
+    let res = &ok["results"]["results"];
+    let repos: Vec<&str> = res
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["repo"].as_str().unwrap())
+        .collect();
+    for want in ["m/app1", "m/app2"] {
+        assert!(repos.contains(&want), "{want} missing: {rv}");
+    }
+    // The Gradle lower bound straddles R: a flagged maybe, never dropped.
+    assert!(
+        res.as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["repo"] == json!("m/gapp") && r["bucket"] == json!("maybe")),
+        "{rv}"
+    );
+    every_dependent_is_a_row(&a, "alice", "maven:org.ex:x");
+    // The submodule pin of sup@main is the commit bom-a's main points at.
+    let sup = answer(
+        &a,
+        &Principal::user("alice"),
+        "lf_deps_build_facts",
+        &json!({"repo": "m/sup"}),
+    );
+    assert!(sup["text"].as_str().unwrap().contains("pin "), "{sup}");
+}
+
+#[test]
+fn values_for_restricted_principals() {
+    let f = fixture();
+    let a = restricted_core(f.full(), &[("bob", BOB), ("carol", CAROL)]);
+    // Case 1: the only BOM supplying x is hidden.
+    let (v, k, r) = x_of(&a, "bob", "m/app1");
+    assert_eq!(
+        (v, k, r),
+        (
+            Value::Null,
+            json!("unresolved"),
+            json!("external_bom org.ex:bom-a:1.0")
+        )
+    );
+    // Case 2: the higher-precedence BOM is hidden: never the lower one's
+    // value.
+    let (_, _, r) = x_of(&a, "bob", "m/app2");
+    assert_eq!(r, json!("external_bom org.ex:bom-a:1.0"));
+    // Case 2b: a hidden BOM that does not manage x still stops the walk.
+    let (_, _, r) = x_of(&a, "bob", "m/app3");
+    assert_eq!(r, json!("external_bom org.ex:bom-c:1.0"));
+    // Case 3: one fork hidden: the visible one's value, not ambiguous.
+    let (v, _, _) = x_of(&a, "bob", "m/app4");
+    assert_eq!(v, json!("4.4.41"));
+    let (v, _, _) = x_of(&a, "carol", "m/app4");
+    assert_eq!(v, json!("4.4.42"));
+    // Case 4: the matching BOM version only on a hidden ref.
+    let (_, _, r) = x_of(&a, "carol", "m/app5");
+    assert_eq!(r, json!("external_bom org.ex:bom-a:2.0"));
+    // A hidden corpus parent reads as an external one.
+    let (_, _, r) = x_of(&a, "bob", "m/app6");
+    assert_eq!(r, json!("external_parent org.ex:parent:1.0"));
+    // Carol sees the rest.
+    let (v, _, _) = x_of(&a, "carol", "m/app2");
+    assert_eq!(v, json!("1.1.11"));
+}

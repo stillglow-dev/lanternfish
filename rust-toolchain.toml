@@ -1,0 +1,10 @@
+# Exact pin (design notes, not published): every lane's gates and the release
+# builder (rust:1.100.1-slim-trixie, ops/release/builder.digest) run 1.100.1.
+# No `targets` line: the release builder adds the targets it needs (the
+# platform's gnu target, cross-compiled when foreign, and its musl target
+# for lfrg) in its networked step (ops/release/Dockerfile); listing them
+# here would make every lane's rustup download them too.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

@@ -1,0 +1,1269 @@
+### lf_deps_dependents {"coordinate":"npm:lib"}
+{
+  "ok": {
+    "complete": true,
+    "exact_topk": true,
+    "generation": "v1:a345c67d2d680df92d644315cbc542c9",
+    "index_lag_s": null,
+    "order": "canonical",
+    "perm_as_of": "2026-01-01T00:00:00Z",
+    "perm_source": "static",
+    "perm_staleness_s": 0,
+    "results": {
+      "coordinate": "npm:lib",
+      "hidden": {
+        "filtered": 0,
+        "internal": 0,
+        "nonprimary": 0,
+        "transitive": 0
+      },
+      "publisher": {
+        "candidates": [
+          {
+            "cite": "h/lib@main:package.json#L1",
+            "confidence": "exact",
+            "is_fork": false,
+            "manifest_path": "package.json",
+            "repo": "h/lib",
+            "version": "1.5.0"
+          }
+        ],
+        "coordinate": "npm:lib",
+        "dependent_repos": 5,
+        "match": "exact",
+        "matched": "npm:lib",
+        "status": "in-corpus"
+      },
+      "results": [
+        {
+          "compat": "satisfies",
+          "compat_note": "declared ^1.2.0 admits published@HEAD 1.5.0",
+          "coordinate": "npm:lib",
+          "declared": [
+            {
+              "cite": "h/app@main:package.json#L2",
+              "parsed": true,
+              "scope": "compile",
+              "source": "declared",
+              "value": "^1.2.0"
+            }
+          ],
+          "exposure": "not_published",
+          "kind": "package",
+          "module": "package.json",
+          "module_name": "app",
+          "published_form": "unchecked",
+          "published_why": "not_published",
+          "repo": "h/app",
+          "resolution": {
+            "kind": "cross-repo",
+            "manifest_path": "package.json",
+            "repo": "h/lib"
+          },
+          "resolved": {
+            "cite": "h/app@main:package.json#L2",
+            "kind": "range",
+            "source": "declared",
+            "value": "^1.2.0"
+          },
+          "role": "primary",
+          "scopes": [
+            "compile"
+          ],
+          "transitive": false
+        },
+        {
+          "compat": "outside",
+          "compat_note": "published@HEAD 1.5.0 is below declared ^9",
+          "coordinate": "npm:lib",
+          "declared": [
+            {
+              "cite": "h/app@private:package.json#L2",
+              "parsed": true,
+              "scope": "compile",
+              "source": "declared",
+              "value": "^9"
+            }
+          ],
+          "exposure": "not_published",
+          "kind": "package",
+          "module": "package.json",
+          "module_name": "app",
+          "published_form": "unchecked",
+          "published_why": "not_published",
+          "repo": "h/app",
+          "resolution": {
+            "kind": "cross-repo",
+            "manifest_path": "package.json",
+            "repo": "h/lib"
+          },
+          "resolved": {
+            "cite": "h/app@private:package.json#L2",
+            "kind": "range",
+            "source": "declared",
+            "value": "^9"
+          },
+          "role": "primary",
+          "scopes": [
+            "compile"
+          ],
+          "transitive": false
+        },
+        {
+          "compat": "satisfies",
+          "compat_note": "declared ^1 admits published@HEAD 1.5.0",
+          "coordinate": "npm:lib",
+          "declared": [
+            {
+              "cite": "h/dup2@main:package.json#L1",
+              "parsed": true,
+              "scope": "compile",
+              "source": "declared",
+              "value": "^1"
+            }
+          ],
+          "exposure": "transitive_compile",
+          "kind": "package",
+          "module": "package.json",
+          "module_name": "dup",
+          "published_form": "confirmed",
+          "repo": "h/dup2",
+          "resolution": {
+            "kind": "cross-repo",
+            "manifest_path": "package.json",
+            "repo": "h/lib"
+          },
+          "resolved": {
+            "cite": "h/dup2@main:package.json#L1",
+            "kind": "range",
+            "source": "declared",
+            "value": "^1"
+          },
+          "role": "primary",
+          "scopes": [
+            "compile"
+          ],
+          "transitive": false
+        },
+        {
+          "compat": "satisfies",
+          "compat_note": "declared ^1 admits published@HEAD 1.5.0",
+          "coordinate": "npm:lib",
+          "declared": [
+            {
+              "cite": "h/hid@main:package.json#L1",
+              "parsed": true,
+              "scope": "compile",
+              "source": "declared",
+              "value": "^1"
+            }
+          ],
+          "exposure": "transitive_compile",
+          "kind": "package",
+          "module": "package.json",
+          "module_name": "hidden-pub",
+          "published_form": "confirmed",
+          "repo": "h/hid",
+          "resolution": {
+            "kind": "cross-repo",
+            "manifest_path": "package.json",
+            "repo": "h/lib"
+          },
+          "resolved": {
+            "cite": "h/hid@main:package.json#L1",
+            "kind": "range",
+            "source": "declared",
+            "value": "^1"
+          },
+          "role": "primary",
+          "scopes": [
+            "compile"
+          ],
+          "transitive": false
+        },
+        {
+          "compat": "satisfies",
+          "compat_note": "declared ^1.2.0 admits published@HEAD 1.5.0",
+          "coordinate": "npm:lib",
+          "declared": [
+            {
+              "cite": "h/mid@main:package.json#L1",
+              "parsed": true,
+              "scope": "compile",
+              "source": "declared",
+              "value": "^1.2.0"
+            }
+          ],
+          "exposure": "transitive_compile",
+          "kind": "package",
+          "module": "package.json",
+          "module_name": "mid",
+          "published_form": "confirmed",
+          "repo": "h/mid",
+          "resolution": {
+            "kind": "cross-repo",
+            "manifest_path": "package.json",
+            "repo": "h/lib"
+          },
+          "resolved": {
+            "cite": "h/mid@main:package.json#L1",
+            "kind": "range",
+            "source": "declared",
+            "value": "^1.2.0"
+          },
+          "role": "primary",
+          "scopes": [
+            "compile"
+          ],
+          "transitive": false
+        },
+        {
+          "compat": "satisfies",
+          "compat_note": "declared ^1 admits published@HEAD 1.5.0",
+          "coordinate": "npm:lib",
+          "declared": [
+            {
+              "cite": "h/nodefault@main:package.json#L1",
+              "parsed": true,
+              "scope": "compile",
+              "source": "declared",
+              "value": "^1"
+            }
+          ],
+          "exposure": "transitive_compile",
+          "kind": "package",
+          "module": "package.json",
+          "module_name": "nodefault",
+          "published_form": "confirmed",
+          "repo": "h/nodefault",
+          "resolution": {
+            "kind": "cross-repo",
+            "manifest_path": "package.json",
+            "repo": "h/lib"
+          },
+          "resolved": {
+            "cite": "h/nodefault@main:package.json#L1",
+            "kind": "range",
+            "source": "declared",
+            "value": "^1"
+          },
+          "role": "primary",
+          "scopes": [
+            "compile"
+          ],
+          "transitive": false
+        }
+      ],
+      "total": 6,
+      "total_repos": 5,
+      "truncated": false
+    },
+    "skipped": [],
+    "snapshot": "<snapshot 0>",
+    "truncation_reason": null
+  },
+  "text": "npm:lib: publisher in-corpus h/lib 1.5.0; 6 edges in 5 repos\nh/app@main:package.json#L2 compile decl ^1.2.0 → ^1.2.0 range published unchecked (not_published) exposure not_published\nh/app@private:package.json#L2 compile decl ^9 → ^9 range compat outside (published@HEAD 1.5.0 is below declared ^9) published unchecked (not_published) exposure not_published\nh/dup2@main:package.json#L1 compile decl ^1 → ^1 range\nh/hid@main:package.json#L1 compile decl ^1 → ^1 range\nh/mid@main:package.json#L1 compile decl ^1.2.0 → ^1.2.0 range\nh/nodefault@main:package.json#L1 compile decl ^1 → ^1 range\nsnapshot: <snapshot 0>"
+}
+### lf_deps_dependents {"coordinate":"npm:lib","include_transitive":true,"limit":1}
+{
+  "ok": {
+    "complete": false,
+    "exact_topk": true,
+    "generation": "v1:a345c67d2d680df92d644315cbc542c9",
+    "index_lag_s": null,
+    "order": "canonical",
+    "perm_as_of": "2026-01-01T00:00:00Z",
+    "perm_source": "static",
+    "perm_staleness_s": 0,
+    "results": {
+      "coordinate": "npm:lib",
+      "hidden": {
+        "filtered": 0,
+        "internal": 0,
+        "nonprimary": 0,
+        "transitive": 0
+      },
+      "publisher": {
+        "candidates": [
+          {
+            "cite": "h/lib@main:package.json#L1",
+            "confidence": "exact",
+            "is_fork": false,
+            "manifest_path": "package.json",
+            "repo": "h/lib",
+            "version": "1.5.0"
+          }
+        ],
+        "coordinate": "npm:lib",
+        "dependent_repos": 5,
+        "match": "exact",
+        "matched": "npm:lib",
+        "status": "in-corpus"
+      },
+      "results": [
+        {
+          "compat": "satisfies",
+          "compat_note": "declared ^1.2.0 admits published@HEAD 1.5.0",
+          "coordinate": "npm:lib",
+          "declared": [
+            {
+              "cite": "h/app@main:package.json#L2",
+              "parsed": true,
+              "scope": "compile",
+              "source": "declared",
+              "value": "^1.2.0"
+            }
+          ],
+          "exposure": "not_published",
+          "kind": "package",
+          "module": "package.json",
+          "module_name": "app",
+          "published_form": "unchecked",
+          "published_why": "not_published",
+          "repo": "h/app",
+          "resolution": {
+            "kind": "cross-repo",
+            "manifest_path": "package.json",
+            "repo": "h/lib"
+          },
+          "resolved": {
+            "cite": "h/app@main:package.json#L2",
+            "kind": "range",
+            "source": "declared",
+            "value": "^1.2.0"
+          },
+          "role": "primary",
+          "scopes": [
+            "compile"
+          ],
+          "transitive": false
+        }
+      ],
+      "total": 6,
+      "total_repos": 5,
+      "truncated": true
+    },
+    "skipped": [],
+    "snapshot": "<snapshot 0>",
+    "truncation_reason": {
+      "hint": "raise limit (at most 200)",
+      "kind": "k_limit"
+    }
+  },
+  "text": "npm:lib: publisher in-corpus h/lib 1.5.0; 6 edges in 5 repos\nh/app@main:package.json#L2 compile decl ^1.2.0 → ^1.2.0 range published unchecked (not_published) exposure not_published\ncomplete: false (k_limit: raise limit (at most 200))\nsnapshot: <snapshot 0>"
+}
+### lf_deps_dependents {"coordinate":"npm:mid","response_format":"detailed"}
+{
+  "ok": {
+    "complete": true,
+    "exact_topk": true,
+    "generation": "v1:a345c67d2d680df92d644315cbc542c9",
+    "index_lag_s": null,
+    "order": "canonical",
+    "perm_as_of": "2026-01-01T00:00:00Z",
+    "perm_source": "static",
+    "perm_staleness_s": 0,
+    "results": {
+      "coordinate": "npm:mid",
+      "hidden": {
+        "filtered": 0,
+        "internal": 0,
+        "nonprimary": 0,
+        "transitive": 0
+      },
+      "publisher": {
+        "candidates": [
+          {
+            "cite": "h/mid@main:package.json#L1",
+            "confidence": "exact",
+            "is_fork": false,
+            "manifest_path": "package.json",
+            "repo": "h/mid",
+            "version": "2.2.2"
+          }
+        ],
+        "coordinate": "npm:mid",
+        "dependent_repos": 3,
+        "match": "exact",
+        "matched": "npm:mid",
+        "status": "in-corpus"
+      },
+      "results": [
+        {
+          "compat": "satisfies",
+          "compat_note": "declared ^2 admits published@HEAD 2.2.2",
+          "coordinate": "npm:mid",
+          "declared": [
+            {
+              "cite": "h/app@main:package.json#L2",
+              "parsed": true,
+              "scope": "compile",
+              "source": "declared",
+              "value": "^2"
+            }
+          ],
+          "exposure": "not_published",
+          "kind": "package",
+          "module": "package.json",
+          "module_name": "app",
+          "published_form": "unchecked",
+          "published_why": "not_published",
+          "repo": "h/app",
+          "resolution": {
+            "kind": "cross-repo",
+            "manifest_path": "package.json",
+            "repo": "h/mid"
+          },
+          "resolved": {
+            "cite": "h/app@main:package.json#L2",
+            "kind": "range",
+            "source": "declared",
+            "value": "^2"
+          },
+          "role": "primary",
+          "scopes": [
+            "compile"
+          ],
+          "transitive": false
+        },
+        {
+          "compat": "satisfies",
+          "compat_note": "declared ^2 admits published@HEAD 2.2.2",
+          "coordinate": "npm:mid",
+          "declared": [
+            {
+              "cite": "h/hid@main:package.json#L1",
+              "parsed": true,
+              "scope": "compile",
+              "source": "declared",
+              "value": "^2"
+            }
+          ],
+          "exposure": "transitive_compile",
+          "kind": "package",
+          "module": "package.json",
+          "module_name": "hidden-pub",
+          "published_form": "confirmed",
+          "repo": "h/hid",
+          "resolution": {
+            "kind": "cross-repo",
+            "manifest_path": "package.json",
+            "repo": "h/mid"
+          },
+          "resolved": {
+            "cite": "h/hid@main:package.json#L1",
+            "kind": "range",
+            "source": "declared",
+            "value": "^2"
+          },
+          "role": "primary",
+          "scopes": [
+            "compile"
+          ],
+          "transitive": false
+        },
+        {
+          "compat": "satisfies",
+          "compat_note": "declared ^2 admits published@HEAD 2.2.2",
+          "coordinate": "npm:mid",
+          "declared": [
+            {
+              "cite": "h/nodefault@dev:package.json#L1",
+              "parsed": true,
+              "scope": "compile",
+              "source": "declared",
+              "value": "^2"
+            }
+          ],
+          "exposure": "transitive_compile",
+          "kind": "package",
+          "module": "package.json",
+          "module_name": "nodefault",
+          "published_form": "confirmed",
+          "repo": "h/nodefault",
+          "resolution": {
+            "kind": "cross-repo",
+            "manifest_path": "package.json",
+            "repo": "h/mid"
+          },
+          "resolved": {
+            "cite": "h/nodefault@dev:package.json#L1",
+            "kind": "range",
+            "source": "declared",
+            "value": "^2"
+          },
+          "role": "primary",
+          "scopes": [
+            "compile"
+          ],
+          "transitive": false
+        }
+      ],
+      "total": 3,
+      "total_repos": 3,
+      "truncated": false
+    },
+    "skipped": [],
+    "snapshot": "<snapshot 0>",
+    "truncation_reason": null
+  },
+  "text": "{\n  \"complete\": true,\n  \"exact_topk\": true,\n  \"generation\": \"v1:a345c67d2d680df92d644315cbc542c9\",\n  \"index_lag_s\": null,\n  \"order\": \"canonical\",\n  \"perm_as_of\": \"2026-01-01T00:00:00Z\",\n  \"perm_source\": \"static\",\n  \"perm_staleness_s\": 0,\n  \"results\": {\n    \"coordinate\": \"npm:mid\",\n    \"hidden\": {\n      \"filtered\": 0,\n      \"internal\": 0,\n      \"nonprimary\": 0,\n      \"transitive\": 0\n    },\n    \"publisher\": {\n      \"candidates\": [\n        {\n          \"cite\": \"h/mid@main:package.json#L1\",\n          \"confidence\": \"exact\",\n          \"is_fork\": false,\n          \"manifest_path\": \"package.json\",\n          \"repo\": \"h/mid\",\n          \"version\": \"2.2.2\"\n        }\n      ],\n      \"coordinate\": \"npm:mid\",\n      \"dependent_repos\": 3,\n      \"match\": \"exact\",\n      \"matched\": \"npm:mid\",\n      \"status\": \"in-corpus\"\n    },\n    \"results\": [\n      {\n        \"compat\": \"satisfies\",\n        \"compat_note\": \"declared ^2 admits published@HEAD 2.2.2\",\n        \"coordinate\": \"npm:mid\",\n        \"declared\": [\n          {\n            \"cite\": \"h/app@main:package.json#L2\",\n            \"parsed\": true,\n            \"scope\": \"compile\",\n            \"source\": \"declared\",\n            \"value\": \"^2\"\n          }\n        ],\n        \"exposure\": \"not_published\",\n        \"kind\": \"package\",\n        \"module\": \"package.json\",\n        \"module_name\": \"app\",\n        \"published_form\": \"unchecked\",\n        \"published_why\": \"not_published\",\n        \"repo\": \"h/app\",\n        \"resolution\": {\n          \"kind\": \"cross-repo\",\n          \"manifest_path\": \"package.json\",\n          \"repo\": \"h/mid\"\n        },\n        \"resolved\": {\n          \"cite\": \"h/app@main:package.json#L2\",\n          \"kind\": \"range\",\n          \"source\": \"declared\",\n          \"value\": \"^2\"\n        },\n        \"role\": \"primary\",\n        \"scopes\": [\n          \"compile\"\n        ],\n        \"transitive\": false\n      },\n      {\n        \"compat\": \"satisfies\",\n        \"compat_note\": \"declared ^2 admits published@HEAD 2.2.2\",\n        \"coordinate\": \"npm:mid\",\n        \"declared\": [\n          {\n            \"cite\": \"h/hid@main:package.json#L1\",\n            \"parsed\": true,\n            \"scope\": \"compile\",\n            \"source\": \"declared\",\n            \"value\": \"^2\"\n          }\n        ],\n        \"exposure\": \"transitive_compile\",\n        \"kind\": \"package\",\n        \"module\": \"package.json\",\n        \"module_name\": \"hidden-pub\",\n        \"published_form\": \"confirmed\",\n        \"repo\": \"h/hid\",\n        \"resolution\": {\n          \"kind\": \"cross-repo\",\n          \"manifest_path\": \"package.json\",\n          \"repo\": \"h/mid\"\n        },\n        \"resolved\": {\n          \"cite\": \"h/hid@main:package.json#L1\",\n          \"kind\": \"range\",\n          \"source\": \"declared\",\n          \"value\": \"^2\"\n        },\n        \"role\": \"primary\",\n        \"scopes\": [\n          \"compile\"\n        ],\n        \"transitive\": false\n      },\n      {\n        \"compat\": \"satisfies\",\n        \"compat_note\": \"declared ^2 admits published@HEAD 2.2.2\",\n        \"coordinate\": \"npm:mid\",\n        \"declared\": [\n          {\n            \"cite\": \"h/nodefault@dev:package.json#L1\",\n            \"parsed\": true,\n            \"scope\": \"compile\",\n            \"source\": \"declared\",\n            \"value\": \"^2\"\n          }\n        ],\n        \"exposure\": \"transitive_compile\",\n        \"kind\": \"package\",\n        \"module\": \"package.json\",\n        \"module_name\": \"nodefault\",\n        \"published_form\": \"confirmed\",\n        \"repo\": \"h/nodefault\",\n        \"resolution\": {\n          \"kind\": \"cross-repo\",\n          \"manifest_path\": \"package.json\",\n          \"repo\": \"h/mid\"\n        },\n        \"resolved\": {\n          \"cite\": \"h/nodefault@dev:package.json#L1\",\n          \"kind\": \"range\",\n          \"source\": \"declared\",\n          \"value\": \"^2\"\n        },\n        \"role\": \"primary\",\n        \"scopes\": [\n          \"compile\"\n        ],\n        \"transitive\": false\n      }\n    ],\n    \"total\": 3,\n    \"total_repos\": 3,\n    \"truncated\": false\n  },\n  \"skipped\": [],\n  \"snapshot\": \"<snapshot 0>\",\n  \"truncation_reason\": null\n}"
+}
+### lf_deps_dependents {"coordinate":"npm:nope"}
+{
+  "ok": {
+    "complete": true,
+    "exact_topk": true,
+    "generation": "v1:a345c67d2d680df92d644315cbc542c9",
+    "index_lag_s": null,
+    "order": "canonical",
+    "perm_as_of": "2026-01-01T00:00:00Z",
+    "perm_source": "static",
+    "perm_staleness_s": 0,
+    "results": {
+      "coordinate": "npm:nope",
+      "hidden": {
+        "filtered": 0,
+        "internal": 0,
+        "nonprimary": 0,
+        "transitive": 0
+      },
+      "publisher": {
+        "candidates": [],
+        "coordinate": "npm:nope",
+        "dependent_repos": 0,
+        "match": "exact",
+        "matched": "npm:nope",
+        "status": "unknown"
+      },
+      "results": [],
+      "total": 0,
+      "total_repos": 0,
+      "truncated": false
+    },
+    "skipped": [],
+    "snapshot": "<snapshot 0>",
+    "truncation_reason": null
+  },
+  "text": "npm:nope: publisher unknown ; 0 edges in 0 repos\nsnapshot: <snapshot 0>"
+}
+### lf_deps_impact {"repo":"h/lib"}
+{
+  "ok": {
+    "complete": true,
+    "exact_topk": true,
+    "generation": "v1:a345c67d2d680df92d644315cbc542c9",
+    "index_lag_s": null,
+    "order": "canonical",
+    "perm_as_of": "2026-01-01T00:00:00Z",
+    "perm_source": "static",
+    "perm_staleness_s": 0,
+    "results": {
+      "depth_capped": false,
+      "excluded_total": 0,
+      "max_depth": 8,
+      "repo": "h/lib",
+      "results": [
+        {
+          "depth": 1,
+          "edges": 1,
+          "path": [
+            {
+              "cite": "h/app@main:package.json#L2",
+              "coordinate": "npm:lib",
+              "exposure": "not_published",
+              "from": "h/app",
+              "kind": "package",
+              "published_form": "unchecked",
+              "published_why": "not_published",
+              "resolved": {
+                "cite": "h/app@main:package.json#L2",
+                "kind": "range",
+                "source": "declared",
+                "value": "^1.2.0"
+              },
+              "scope": "compile",
+              "to": "h/lib"
+            }
+          ],
+          "path_form": "unchecked",
+          "path_form_counts": {
+            "confirmed": 0,
+            "differs": 0,
+            "unchecked": 1
+          },
+          "repo": "h/app",
+          "via_ambiguous": false
+        },
+        {
+          "depth": 1,
+          "edges": 1,
+          "path": [
+            {
+              "cite": "h/dup2@main:package.json#L1",
+              "coordinate": "npm:lib",
+              "exposure": "transitive_compile",
+              "from": "h/dup2",
+              "kind": "package",
+              "published_form": "confirmed",
+              "resolved": {
+                "cite": "h/dup2@main:package.json#L1",
+                "kind": "range",
+                "source": "declared",
+                "value": "^1"
+              },
+              "scope": "compile",
+              "to": "h/lib"
+            }
+          ],
+          "path_form": "confirmed",
+          "path_form_counts": {
+            "confirmed": 1,
+            "differs": 0,
+            "unchecked": 0
+          },
+          "repo": "h/dup2",
+          "via_ambiguous": false
+        },
+        {
+          "depth": 1,
+          "edges": 1,
+          "path": [
+            {
+              "cite": "h/hid@main:package.json#L1",
+              "coordinate": "npm:lib",
+              "exposure": "transitive_compile",
+              "from": "h/hid",
+              "kind": "package",
+              "published_form": "confirmed",
+              "resolved": {
+                "cite": "h/hid@main:package.json#L1",
+                "kind": "range",
+                "source": "declared",
+                "value": "^1"
+              },
+              "scope": "compile",
+              "to": "h/lib"
+            }
+          ],
+          "path_form": "confirmed",
+          "path_form_counts": {
+            "confirmed": 1,
+            "differs": 0,
+            "unchecked": 0
+          },
+          "repo": "h/hid",
+          "via_ambiguous": false
+        },
+        {
+          "depth": 1,
+          "edges": 1,
+          "path": [
+            {
+              "cite": "h/mid@main:package.json#L1",
+              "coordinate": "npm:lib",
+              "exposure": "transitive_compile",
+              "from": "h/mid",
+              "kind": "package",
+              "published_form": "confirmed",
+              "resolved": {
+                "cite": "h/mid@main:package.json#L1",
+                "kind": "range",
+                "source": "declared",
+                "value": "^1.2.0"
+              },
+              "scope": "compile",
+              "to": "h/lib"
+            }
+          ],
+          "path_form": "confirmed",
+          "path_form_counts": {
+            "confirmed": 1,
+            "differs": 0,
+            "unchecked": 0
+          },
+          "repo": "h/mid",
+          "via_ambiguous": false
+        },
+        {
+          "depth": 1,
+          "edges": 1,
+          "path": [
+            {
+              "cite": "h/nodefault@main:package.json#L1",
+              "coordinate": "npm:lib",
+              "exposure": "transitive_compile",
+              "from": "h/nodefault",
+              "kind": "package",
+              "published_form": "confirmed",
+              "resolved": {
+                "cite": "h/nodefault@main:package.json#L1",
+                "kind": "range",
+                "source": "declared",
+                "value": "^1"
+              },
+              "scope": "compile",
+              "to": "h/lib"
+            }
+          ],
+          "path_form": "confirmed",
+          "path_form_counts": {
+            "confirmed": 1,
+            "differs": 0,
+            "unchecked": 0
+          },
+          "repo": "h/nodefault",
+          "via_ambiguous": false
+        },
+        {
+          "depth": 2,
+          "edges": 1,
+          "path": [
+            {
+              "cite": "h/top@main:package.json#L1",
+              "coordinate": "npm:hidden-pub",
+              "exposure": "transitive_compile",
+              "from": "h/top",
+              "kind": "package",
+              "published_form": "confirmed",
+              "resolved": {
+                "cite": "h/top@main:package.json#L1",
+                "kind": "range",
+                "source": "declared",
+                "value": "^5"
+              },
+              "scope": "compile",
+              "to": "h/hid"
+            },
+            {
+              "cite": "h/hid@main:package.json#L1",
+              "coordinate": "npm:lib",
+              "exposure": "transitive_compile",
+              "from": "h/hid",
+              "kind": "package",
+              "link": "same_module",
+              "published_form": "confirmed",
+              "resolved": {
+                "cite": "h/hid@main:package.json#L1",
+                "kind": "range",
+                "source": "declared",
+                "value": "^1"
+              },
+              "scope": "compile",
+              "to": "h/lib"
+            }
+          ],
+          "path_form": "confirmed",
+          "path_form_counts": {
+            "confirmed": 2,
+            "differs": 0,
+            "unchecked": 0
+          },
+          "repo": "h/top",
+          "via_ambiguous": false
+        }
+      ],
+      "scopes": [
+        "compile",
+        "runtime",
+        "build",
+        "peer",
+        "provided"
+      ],
+      "total": 6,
+      "truncated": false
+    },
+    "skipped": [],
+    "snapshot": "<snapshot 0>",
+    "truncation_reason": null
+  },
+  "text": "h/lib: 6 dependents (scopes compile,runtime,build,peer,provided; max_depth 8)\ndepth 1 h/app (1 coordinates) path unchecked\n  h/app → h/lib npm:lib compile h/app@main:package.json#L2 → ^1.2.0 range published unchecked (not_published) exposure not_published\ndepth 1 h/dup2 (1 coordinates) path confirmed\n  h/dup2 → h/lib npm:lib compile h/dup2@main:package.json#L1 → ^1 range\ndepth 1 h/hid (1 coordinates) path confirmed\n  h/hid → h/lib npm:lib compile h/hid@main:package.json#L1 → ^1 range\ndepth 1 h/mid (1 coordinates) path confirmed\n  h/mid → h/lib npm:lib compile h/mid@main:package.json#L1 → ^1.2.0 range\ndepth 1 h/nodefault (1 coordinates) path confirmed\n  h/nodefault → h/lib npm:lib compile h/nodefault@main:package.json#L1 → ^1 range\ndepth 2 h/top (1 coordinates) path confirmed\n  h/top → h/hid npm:hidden-pub compile h/top@main:package.json#L1 → ^5 range\n  h/hid → h/lib npm:lib compile h/hid@main:package.json#L1 → ^1 range link same_module\nsnapshot: <snapshot 0>"
+}
+### lf_deps_impact {"max_depth":1,"repo":"h/hid"}
+{
+  "ok": {
+    "complete": true,
+    "exact_topk": true,
+    "generation": "v1:a345c67d2d680df92d644315cbc542c9",
+    "index_lag_s": null,
+    "order": "canonical",
+    "perm_as_of": "2026-01-01T00:00:00Z",
+    "perm_source": "static",
+    "perm_staleness_s": 0,
+    "results": {
+      "depth_capped": false,
+      "excluded_total": 0,
+      "max_depth": 1,
+      "repo": "h/hid",
+      "results": [
+        {
+          "depth": 1,
+          "edges": 1,
+          "path": [
+            {
+              "cite": "h/app@main:package.json#L2",
+              "coordinate": "npm:hidden-pub",
+              "exposure": "not_published",
+              "from": "h/app",
+              "kind": "package",
+              "published_form": "unchecked",
+              "published_why": "not_published",
+              "resolved": {
+                "cite": "h/app@main:package.json#L2",
+                "kind": "range",
+                "source": "declared",
+                "value": "^5"
+              },
+              "scope": "compile",
+              "to": "h/hid"
+            }
+          ],
+          "path_form": "unchecked",
+          "path_form_counts": {
+            "confirmed": 0,
+            "differs": 0,
+            "unchecked": 1
+          },
+          "repo": "h/app",
+          "via_ambiguous": false
+        },
+        {
+          "depth": 1,
+          "edges": 1,
+          "path": [
+            {
+              "cite": "h/top@main:package.json#L1",
+              "coordinate": "npm:hidden-pub",
+              "exposure": "transitive_compile",
+              "from": "h/top",
+              "kind": "package",
+              "published_form": "confirmed",
+              "resolved": {
+                "cite": "h/top@main:package.json#L1",
+                "kind": "range",
+                "source": "declared",
+                "value": "^5"
+              },
+              "scope": "compile",
+              "to": "h/hid"
+            }
+          ],
+          "path_form": "confirmed",
+          "path_form_counts": {
+            "confirmed": 1,
+            "differs": 0,
+            "unchecked": 0
+          },
+          "repo": "h/top",
+          "via_ambiguous": false
+        }
+      ],
+      "scopes": [
+        "compile",
+        "runtime",
+        "build",
+        "peer",
+        "provided"
+      ],
+      "total": 2,
+      "truncated": false
+    },
+    "skipped": [],
+    "snapshot": "<snapshot 0>",
+    "truncation_reason": null
+  },
+  "text": "h/hid: 2 dependents (scopes compile,runtime,build,peer,provided; max_depth 1)\ndepth 1 h/app (1 coordinates) path unchecked\n  h/app → h/hid npm:hidden-pub compile h/app@main:package.json#L2 → ^5 range published unchecked (not_published) exposure not_published\ndepth 1 h/top (1 coordinates) path confirmed\n  h/top → h/hid npm:hidden-pub compile h/top@main:package.json#L1 → ^5 range\nsnapshot: <snapshot 0>"
+}
+### lf_deps_impact {"limit":1,"repo":"h/lib","response_format":"detailed"}
+{
+  "ok": {
+    "complete": false,
+    "exact_topk": true,
+    "generation": "v1:a345c67d2d680df92d644315cbc542c9",
+    "index_lag_s": null,
+    "order": "canonical",
+    "perm_as_of": "2026-01-01T00:00:00Z",
+    "perm_source": "static",
+    "perm_staleness_s": 0,
+    "results": {
+      "depth_capped": false,
+      "excluded_total": 0,
+      "max_depth": 8,
+      "repo": "h/lib",
+      "results": [
+        {
+          "depth": 1,
+          "edges": 1,
+          "path": [
+            {
+              "cite": "h/app@main:package.json#L2",
+              "coordinate": "npm:lib",
+              "exposure": "not_published",
+              "from": "h/app",
+              "kind": "package",
+              "published_form": "unchecked",
+              "published_why": "not_published",
+              "resolved": {
+                "cite": "h/app@main:package.json#L2",
+                "kind": "range",
+                "source": "declared",
+                "value": "^1.2.0"
+              },
+              "scope": "compile",
+              "to": "h/lib"
+            }
+          ],
+          "path_form": "unchecked",
+          "path_form_counts": {
+            "confirmed": 0,
+            "differs": 0,
+            "unchecked": 1
+          },
+          "repo": "h/app",
+          "via_ambiguous": false
+        }
+      ],
+      "scopes": [
+        "compile",
+        "runtime",
+        "build",
+        "peer",
+        "provided"
+      ],
+      "total": 6,
+      "truncated": true
+    },
+    "skipped": [],
+    "snapshot": "<snapshot 0>",
+    "truncation_reason": {
+      "hint": "raise limit (at most 200)",
+      "kind": "k_limit"
+    }
+  },
+  "text": "{\n  \"complete\": false,\n  \"exact_topk\": true,\n  \"generation\": \"v1:a345c67d2d680df92d644315cbc542c9\",\n  \"index_lag_s\": null,\n  \"order\": \"canonical\",\n  \"perm_as_of\": \"2026-01-01T00:00:00Z\",\n  \"perm_source\": \"static\",\n  \"perm_staleness_s\": 0,\n  \"results\": {\n    \"depth_capped\": false,\n    \"excluded_total\": 0,\n    \"max_depth\": 8,\n    \"repo\": \"h/lib\",\n    \"results\": [\n      {\n        \"depth\": 1,\n        \"edges\": 1,\n        \"path\": [\n          {\n            \"cite\": \"h/app@main:package.json#L2\",\n            \"coordinate\": \"npm:lib\",\n            \"exposure\": \"not_published\",\n            \"from\": \"h/app\",\n            \"kind\": \"package\",\n            \"published_form\": \"unchecked\",\n            \"published_why\": \"not_published\",\n            \"resolved\": {\n              \"cite\": \"h/app@main:package.json#L2\",\n              \"kind\": \"range\",\n              \"source\": \"declared\",\n              \"value\": \"^1.2.0\"\n            },\n            \"scope\": \"compile\",\n            \"to\": \"h/lib\"\n          }\n        ],\n        \"path_form\": \"unchecked\",\n        \"path_form_counts\": {\n          \"confirmed\": 0,\n          \"differs\": 0,\n          \"unchecked\": 1\n        },\n        \"repo\": \"h/app\",\n        \"via_ambiguous\": false\n      }\n    ],\n    \"scopes\": [\n      \"compile\",\n      \"runtime\",\n      \"build\",\n      \"peer\",\n      \"provided\"\n    ],\n    \"total\": 6,\n    \"truncated\": true\n  },\n  \"skipped\": [],\n  \"snapshot\": \"<snapshot 0>\",\n  \"truncation_reason\": {\n    \"hint\": \"raise limit (at most 200)\",\n    \"kind\": \"k_limit\"\n  }\n}"
+}
+### lf_deps_resolved_versions {"coordinate":"npm:lib"}
+{
+  "ok": {
+    "complete": true,
+    "exact_topk": true,
+    "generation": "v1:a345c67d2d680df92d644315cbc542c9",
+    "index_lag_s": null,
+    "order": "canonical",
+    "perm_as_of": "2026-01-01T00:00:00Z",
+    "perm_source": "static",
+    "perm_staleness_s": 0,
+    "results": {
+      "computed": true,
+      "coordinate": "npm:lib",
+      "hidden": {
+        "filtered": 0,
+        "lock_only": 0,
+        "nonprimary": 0,
+        "other_bucket": 0
+      },
+      "results": [
+        {
+          "build": {
+            "cite": "h/dup2@main:package.json#L1",
+            "kind": "range",
+            "source": "declared",
+            "value": "^1"
+          },
+          "module": "package.json",
+          "ref": "refs/heads/main",
+          "repo": "h/dup2",
+          "role": "direct",
+          "scope": "compile"
+        },
+        {
+          "build": {
+            "cite": "h/hid@main:package.json#L1",
+            "kind": "range",
+            "source": "declared",
+            "value": "^1"
+          },
+          "module": "package.json",
+          "ref": "refs/heads/main",
+          "repo": "h/hid",
+          "role": "direct",
+          "scope": "compile"
+        },
+        {
+          "build": {
+            "cite": "h/nodefault@main:package.json#L1",
+            "kind": "range",
+            "source": "declared",
+            "value": "^1"
+          },
+          "module": "package.json",
+          "ref": "refs/heads/main",
+          "repo": "h/nodefault",
+          "role": "direct",
+          "scope": "compile"
+        },
+        {
+          "build": {
+            "cite": "h/app@main:package.json#L2",
+            "kind": "range",
+            "source": "declared",
+            "value": "^1.2.0"
+          },
+          "module": "package.json",
+          "ref": "refs/heads/main",
+          "repo": "h/app",
+          "role": "direct",
+          "scope": "compile"
+        },
+        {
+          "build": {
+            "cite": "h/mid@main:package.json#L1",
+            "kind": "range",
+            "source": "declared",
+            "value": "^1.2.0"
+          },
+          "module": "package.json",
+          "ref": "refs/heads/main",
+          "repo": "h/mid",
+          "role": "direct",
+          "scope": "compile"
+        }
+      ],
+      "total": 5,
+      "total_repos": 5,
+      "truncated": false,
+      "unresolved": [],
+      "unresolved_total": 0,
+      "versions": [
+        {
+          "kind": "range",
+          "repos": 3,
+          "rows": 3,
+          "value": "^1"
+        },
+        {
+          "kind": "range",
+          "repos": 2,
+          "rows": 2,
+          "value": "^1.2.0"
+        }
+      ],
+      "versions_total": 2
+    },
+    "skipped": [],
+    "snapshot": "<snapshot 0>",
+    "truncation_reason": null
+  },
+  "text": "npm:lib: 5 repos\nversions: ^1 range ×3, ^1.2.0 range ×2\nh/dup2@main:package.json compile ^1 range @ h/dup2@main:package.json#L1\nh/hid@main:package.json compile ^1 range @ h/hid@main:package.json#L1\nh/nodefault@main:package.json compile ^1 range @ h/nodefault@main:package.json#L1\nh/app@main:package.json compile ^1.2.0 range @ h/app@main:package.json#L2\nh/mid@main:package.json compile ^1.2.0 range @ h/mid@main:package.json#L1\nsnapshot: <snapshot 0>"
+}
+### lf_deps_resolved_versions {"coordinate":"npm:lib","range":">=2","refs":["refs/heads/**"]}
+{
+  "ok": {
+    "complete": true,
+    "exact_topk": true,
+    "generation": "v1:a345c67d2d680df92d644315cbc542c9",
+    "index_lag_s": null,
+    "order": "canonical",
+    "perm_as_of": "2026-01-01T00:00:00Z",
+    "perm_source": "static",
+    "perm_staleness_s": 0,
+    "results": {
+      "computed": true,
+      "coordinate": "npm:lib",
+      "hidden": {
+        "filtered": 0,
+        "lock_only": 0,
+        "nonprimary": 0,
+        "other_bucket": 1
+      },
+      "range": ">=2",
+      "repos": {
+        "inside": 1,
+        "maybe": 0,
+        "outside": 5,
+        "unresolved": 0
+      },
+      "results": [
+        {
+          "bucket": "outside",
+          "build": {
+            "cite": "h/dup2@main:package.json#L1",
+            "kind": "range",
+            "source": "declared",
+            "value": "^1"
+          },
+          "module": "package.json",
+          "ref": "refs/heads/main",
+          "repo": "h/dup2",
+          "role": "direct",
+          "scope": "compile"
+        },
+        {
+          "bucket": "outside",
+          "build": {
+            "cite": "h/hid@main:package.json#L1",
+            "kind": "range",
+            "source": "declared",
+            "value": "^1"
+          },
+          "module": "package.json",
+          "ref": "refs/heads/main",
+          "repo": "h/hid",
+          "role": "direct",
+          "scope": "compile"
+        },
+        {
+          "bucket": "outside",
+          "build": {
+            "cite": "h/nodefault@main:package.json#L1",
+            "kind": "range",
+            "source": "declared",
+            "value": "^1"
+          },
+          "module": "package.json",
+          "ref": "refs/heads/main",
+          "repo": "h/nodefault",
+          "role": "direct",
+          "scope": "compile"
+        },
+        {
+          "bucket": "outside",
+          "build": {
+            "cite": "h/app@main:package.json#L2",
+            "kind": "range",
+            "source": "declared",
+            "value": "^1.2.0"
+          },
+          "module": "package.json",
+          "ref": "refs/heads/main",
+          "repo": "h/app",
+          "role": "direct",
+          "scope": "compile"
+        },
+        {
+          "bucket": "outside",
+          "build": {
+            "cite": "h/mid@main:package.json#L1",
+            "kind": "range",
+            "source": "declared",
+            "value": "^1.2.0"
+          },
+          "module": "package.json",
+          "ref": "refs/heads/main",
+          "repo": "h/mid",
+          "role": "direct",
+          "scope": "compile"
+        }
+      ],
+      "rows": {
+        "inside": 1,
+        "maybe": 0,
+        "outside": 5,
+        "unresolved": 0
+      },
+      "side": "outside",
+      "total": 5,
+      "total_repos": 5,
+      "truncated": false,
+      "unresolved": [],
+      "unresolved_total": 0,
+      "versions": [
+        {
+          "bucket": "outside",
+          "kind": "range",
+          "repos": 3,
+          "rows": 3,
+          "value": "^1"
+        },
+        {
+          "bucket": "outside",
+          "kind": "range",
+          "repos": 2,
+          "rows": 2,
+          "value": "^1.2.0"
+        },
+        {
+          "bucket": "inside",
+          "kind": "range",
+          "repos": 1,
+          "rows": 1,
+          "value": "^9"
+        }
+      ],
+      "versions_total": 3
+    },
+    "skipped": [],
+    "snapshot": "<snapshot 0>",
+    "truncation_reason": null
+  },
+  "text": "npm:lib outside >=2: rows inside 1, outside 5; repos inside 1, outside 5; not shown by default: other_bucket 1\nversions: ^1 range outside ×3, ^1.2.0 range outside ×2, ^9 range inside ×1\nh/dup2@main:package.json compile ^1 range @ h/dup2@main:package.json#L1\nh/hid@main:package.json compile ^1 range @ h/hid@main:package.json#L1\nh/nodefault@main:package.json compile ^1 range @ h/nodefault@main:package.json#L1\nh/app@main:package.json compile ^1.2.0 range @ h/app@main:package.json#L2\nh/mid@main:package.json compile ^1.2.0 range @ h/mid@main:package.json#L1\nsnapshot: <snapshot 0>"
+}
+### lf_deps_resolved_versions {"coordinate":"npm:mid","group_by":"repo","response_format":"detailed"}
+{
+  "ok": {
+    "complete": true,
+    "exact_topk": true,
+    "generation": "v1:a345c67d2d680df92d644315cbc542c9",
+    "index_lag_s": null,
+    "order": "canonical",
+    "perm_as_of": "2026-01-01T00:00:00Z",
+    "perm_source": "static",
+    "perm_staleness_s": 0,
+    "results": {
+      "computed": true,
+      "coordinate": "npm:mid",
+      "hidden": {
+        "filtered": 0,
+        "lock_only": 0,
+        "nonprimary": 0,
+        "other_bucket": 0
+      },
+      "results": [
+        {
+          "build": {
+            "cite": "h/app@main:package.json#L2",
+            "kind": "range",
+            "source": "declared",
+            "value": "^2"
+          },
+          "module": "package.json",
+          "ref": "refs/heads/main",
+          "repo": "h/app",
+          "role": "direct",
+          "scope": "compile"
+        },
+        {
+          "build": {
+            "cite": "h/hid@main:package.json#L1",
+            "kind": "range",
+            "source": "declared",
+            "value": "^2"
+          },
+          "module": "package.json",
+          "ref": "refs/heads/main",
+          "repo": "h/hid",
+          "role": "direct",
+          "scope": "compile"
+        }
+      ],
+      "total": 2,
+      "total_repos": 2,
+      "truncated": false,
+      "unresolved": [],
+      "unresolved_total": 0,
+      "versions": [
+        {
+          "kind": "range",
+          "repos": 2,
+          "rows": 2,
+          "value": "^2"
+        }
+      ],
+      "versions_total": 1
+    },
+    "skipped": [],
+    "snapshot": "<snapshot 0>",
+    "truncation_reason": null
+  },
+  "text": "{\n  \"complete\": true,\n  \"exact_topk\": true,\n  \"generation\": \"v1:a345c67d2d680df92d644315cbc542c9\",\n  \"index_lag_s\": null,\n  \"order\": \"canonical\",\n  \"perm_as_of\": \"2026-01-01T00:00:00Z\",\n  \"perm_source\": \"static\",\n  \"perm_staleness_s\": 0,\n  \"results\": {\n    \"computed\": true,\n    \"coordinate\": \"npm:mid\",\n    \"hidden\": {\n      \"filtered\": 0,\n      \"lock_only\": 0,\n      \"nonprimary\": 0,\n      \"other_bucket\": 0\n    },\n    \"results\": [\n      {\n        \"build\": {\n          \"cite\": \"h/app@main:package.json#L2\",\n          \"kind\": \"range\",\n          \"source\": \"declared\",\n          \"value\": \"^2\"\n        },\n        \"module\": \"package.json\",\n        \"ref\": \"refs/heads/main\",\n        \"repo\": \"h/app\",\n        \"role\": \"direct\",\n        \"scope\": \"compile\"\n      },\n      {\n        \"build\": {\n          \"cite\": \"h/hid@main:package.json#L1\",\n          \"kind\": \"range\",\n          \"source\": \"declared\",\n          \"value\": \"^2\"\n        },\n        \"module\": \"package.json\",\n        \"ref\": \"refs/heads/main\",\n        \"repo\": \"h/hid\",\n        \"role\": \"direct\",\n        \"scope\": \"compile\"\n      }\n    ],\n    \"total\": 2,\n    \"total_repos\": 2,\n    \"truncated\": false,\n    \"unresolved\": [],\n    \"unresolved_total\": 0,\n    \"versions\": [\n      {\n        \"kind\": \"range\",\n        \"repos\": 2,\n        \"rows\": 2,\n        \"value\": \"^2\"\n      }\n    ],\n    \"versions_total\": 1\n  },\n  \"skipped\": [],\n  \"snapshot\": \"<snapshot 0>\",\n  \"truncation_reason\": null\n}"
+}

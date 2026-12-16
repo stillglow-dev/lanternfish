@@ -1,0 +1,415 @@
+# T0: ~50 real open-source repos for CI.
+#
+# Curated for the first phase: language-mixed (Java, Kotlin, C#, TypeScript,
+# Go, Python, Rust, C/C++), with long-lived release branches, two fork
+# clusters (redis hard forks; google/leveldb GitHub forks), vendored-heavy
+# repos and off-GitHub hosts (Gerrit/Gitiles, GitLab, Codeberg, kernel.org
+# over git://). Every repo carries an open-source license; repos whose
+# GitHub SPDX id is NOASSERTION were checked by hand (LICENSE/COPYING).
+# Repos that GitHub redirected to a new owner are listed under the
+# canonical new name.
+#
+# Mirrors: <data>/mirrors/<host>/<path>.git. Manifest refs: default branch +
+# up to 7 release branches / version tags (max_refs).
+#
+# Format: the strict TOML subset in crates/lanternfish-corpus/src/toml_lite.rs.
+
+[tier]
+name = "T0"
+max_refs = 8
+target_bytes = 6_000_000_000
+max_pack_bytes = 1_500_000_000
+max_blobs = 2_000_000
+
+[[repo]]
+url = "https://github.com/prometheus/prometheus.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+note = "release-X.Y branches"
+
+[[repo]]
+url = "https://github.com/prometheus/node_exporter.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+
+[[repo]]
+url = "https://github.com/spf13/cobra.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/gin-gonic/gin.git"
+lang = "go"
+license = "MIT"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/etcd-io/bbolt.git"
+lang = "go"
+license = "MIT"
+strata = ["library", "release-branches"]
+note = "release-1.x branches"
+
+[[repo]]
+url = "https://github.com/grpc/grpc-go.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["library", "release-branches"]
+note = "v1.NN.x branches"
+
+[[repo]]
+url = "https://github.com/caddyserver/caddy.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/containerd/containerd.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "vendored", "release-branches"]
+note = "vendor/ tree, release/X.Y branches"
+
+[[repo]]
+url = "https://github.com/podman-container-tools/skopeo.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "vendored"]
+note = "formerly containers/skopeo; vendor/ tree"
+
+[[repo]]
+url = "https://github.com/podman-container-tools/buildah.git"
+lang = "go"
+license = "Apache-2.0"
+strata = ["service", "vendored", "release-branches"]
+note = "formerly containers/buildah; vendor/ tree"
+
+[[repo]]
+url = "https://go.googlesource.com/sync"
+lang = "go"
+license = "BSD-3-Clause"
+strata = ["library", "off-github"]
+note = "Gerrit/Gitiles"
+
+[[repo]]
+url = "https://go.googlesource.com/text"
+lang = "go"
+license = "BSD-3-Clause"
+strata = ["library", "off-github"]
+note = "Gerrit/Gitiles"
+
+[[repo]]
+url = "https://gitlab.com/gitlab-org/cli.git"
+lang = "go"
+license = "MIT"
+strata = ["service", "off-github"]
+note = "GitLab"
+
+[[repo]]
+url = "https://codeberg.org/Codeberg/pages-server.git"
+lang = "go"
+license = "EUPL-1.2"
+strata = ["service", "off-github"]
+note = "Codeberg (Forgejo)"
+
+[[repo]]
+url = "https://github.com/apache/commons-lang.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/mockito/mockito.git"
+lang = "java"
+license = "MIT"
+strata = ["library", "release-branches"]
+note = "release/N.x branches"
+
+[[repo]]
+url = "https://github.com/junit-team/junit-framework.git"
+lang = "java"
+license = "EPL-2.0"
+strata = ["library", "release-branches"]
+note = "formerly junit-team/junit5"
+
+[[repo]]
+url = "https://github.com/spring-projects/spring-petclinic.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/apache/maven-resolver.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/lysine-dev/retrofit.git"
+lang = "java"
+license = "Apache-2.0"
+strata = ["library"]
+note = "formerly square/retrofit"
+
+[[repo]]
+url = "https://github.com/lysine-dev/okhttp.git"
+lang = "kotlin"
+license = "Apache-2.0"
+strata = ["library", "release-branches"]
+note = "formerly square/okhttp; okhttp_X.Y.x branches"
+
+[[repo]]
+url = "https://github.com/ktorio/ktor.git"
+lang = "kotlin"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/Kotlin/kotlinx.coroutines.git"
+lang = "kotlin"
+license = "Apache-2.0"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/JamesNK/Newtonsoft.Json.git"
+lang = "csharp"
+license = "MIT"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/serilog/serilog.git"
+lang = "csharp"
+license = "Apache-2.0"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/npgsql/npgsql.git"
+lang = "csharp"
+license = "PostgreSQL"
+strata = ["library", "release-branches"]
+note = "hotfix/X.Y.Z branches"
+
+[[repo]]
+url = "https://github.com/App-vNext/Polly.git"
+lang = "csharp"
+license = "BSD-3-Clause"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/MassTransit/MassTransit.git"
+lang = "csharp"
+license = "Apache-2.0"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/jellyfin/jellyfin.git"
+lang = "csharp"
+license = "GPL-2.0-only"
+strata = ["service", "release-branches"]
+note = "release-10.X.z branches"
+
+[[repo]]
+url = "https://github.com/vuejs/core.git"
+lang = "typescript"
+license = "MIT"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/honojs/hono.git"
+lang = "typescript"
+license = "MIT"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/sveltejs/svelte.git"
+lang = "javascript"
+license = "MIT"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/axios/axios.git"
+lang = "javascript"
+license = "MIT"
+strata = ["library", "release-branches"]
+note = "v0.x / v1.x branches"
+
+[[repo]]
+url = "https://github.com/expressjs/express.git"
+lang = "javascript"
+license = "MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/microsoft/vscode-languageserver-node.git"
+lang = "typescript"
+license = "MIT"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/psf/requests.git"
+lang = "python"
+license = "Apache-2.0"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/pallets/flask.git"
+lang = "python"
+license = "BSD-3-Clause"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/encode/httpx.git"
+lang = "python"
+license = "BSD-3-Clause"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/sqlalchemy/sqlalchemy.git"
+lang = "python"
+license = "MIT"
+strata = ["library", "release-branches"]
+note = "rel_X_Y branches"
+
+[[repo]]
+url = "https://github.com/django/django.git"
+lang = "python"
+license = "BSD-3-Clause"
+strata = ["service", "release-branches"]
+note = "stable/X.Y.x branches"
+
+[[repo]]
+url = "https://gerrit.googlesource.com/git-repo"
+lang = "python"
+license = "Apache-2.0"
+strata = ["service", "off-github"]
+note = "Gerrit/Gitiles"
+
+[[repo]]
+url = "https://github.com/BurntSushi/ripgrep.git"
+lang = "rust"
+license = "Unlicense OR MIT"
+strata = ["service"]
+
+[[repo]]
+url = "https://github.com/serde-rs/serde.git"
+lang = "rust"
+license = "MIT OR Apache-2.0"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/clap-rs/clap.git"
+lang = "rust"
+license = "MIT OR Apache-2.0"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/tokio-rs/tokio.git"
+lang = "rust"
+license = "MIT"
+strata = ["library", "release-branches"]
+note = "tokio-1.NN.x LTS branches"
+
+[[repo]]
+url = "https://github.com/tikv/tikv.git"
+lang = "rust"
+license = "Apache-2.0"
+strata = ["service", "release-branches"]
+note = "release-X.Y branches"
+
+[[repo]]
+url = "https://github.com/redis/redis.git"
+lang = "c"
+license = "RSALv2 OR SSPL-1.0 OR AGPL-3.0-only"
+strata = ["service", "release-branches", "vendored", "fork-cluster"]
+cluster = "redis"
+note = "upstream of the redis hard-fork cluster; deps/ vendored"
+
+[[repo]]
+url = "https://github.com/valkey-io/valkey.git"
+lang = "c"
+license = "BSD-3-Clause"
+strata = ["service", "release-branches", "vendored", "fork-cluster"]
+cluster = "redis"
+note = "hard fork of redis 7.2.4"
+
+[[repo]]
+url = "https://github.com/Snapchat/KeyDB.git"
+lang = "cpp"
+license = "BSD-3-Clause"
+strata = ["service", "vendored", "fork-cluster"]
+cluster = "redis"
+note = "hard fork of redis"
+
+[[repo]]
+url = "https://github.com/google/leveldb.git"
+lang = "cpp"
+license = "BSD-3-Clause"
+strata = ["library", "fork-cluster"]
+cluster = "leveldb"
+note = "upstream of a GitHub fork network"
+
+[[repo]]
+url = "https://github.com/bitcoin-core/leveldb-subtree.git"
+lang = "cpp"
+license = "BSD-3-Clause"
+strata = ["library", "fork-cluster"]
+cluster = "leveldb"
+note = "GitHub fork of google/leveldb"
+
+[[repo]]
+url = "https://github.com/Mojang/leveldb.git"
+lang = "cpp"
+license = "BSD-3-Clause"
+strata = ["library", "fork-cluster"]
+cluster = "leveldb"
+note = "GitHub fork of google/leveldb"
+
+[[repo]]
+url = "https://github.com/fmtlib/fmt.git"
+lang = "cpp"
+license = "MIT"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/google/googletest.git"
+lang = "cpp"
+license = "BSD-3-Clause"
+strata = ["library"]
+
+[[repo]]
+url = "https://github.com/abseil/abseil-cpp.git"
+lang = "cpp"
+license = "Apache-2.0"
+strata = ["library", "release-branches"]
+note = "lts_YYYY_MM_DD branches"
+
+[[repo]]
+url = "https://github.com/libuv/libuv.git"
+lang = "c"
+license = "MIT"
+strata = ["library", "release-branches"]
+note = "default branch v1.x"
+
+[[repo]]
+url = "https://github.com/libgit2/libgit2.git"
+lang = "c"
+license = "GPL-2.0-only WITH GCC-exception-2.0"
+strata = ["library", "vendored", "release-branches"]
+note = "deps/ vendored; maint/vX.Y branches"
+
+[[repo]]
+url = "git://git.kernel.org/pub/scm/utils/kernel/kmod/kmod.git"
+lang = "c"
+license = "LGPL-2.1-or-later"
+strata = ["library", "off-github"]
+note = "kernel.org cgit over git://"
+
+[[repo]]
+url = "https://codeberg.org/dnkl/foot.git"
+lang = "c"
+license = "MIT"
+strata = ["service", "off-github", "release-branches"]
+note = "Codeberg; releases/X.Y branches"

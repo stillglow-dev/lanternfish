@@ -1,0 +1,82 @@
+# The merge gate on GitHub's amd64 Linux runners (2026-12-11). It runs the
+# same scripts/gate.sh as the local gate, so a pass here is the same verdict
+# on a second machine and a second architecture.
+#
+# One full run takes about 83 minutes, so this job does NOT run on push or
+# pull_request. Triggers: a weekly schedule (Sunday 06:17 UTC) and manual
+# runs (Actions tab, or `gh workflow run ci.yml --ref <branch>`).
+#
+# Actions are pinned by commit SHA; the version is in the comment.
+name: gate (amd64)
+
+on:
+  schedule:
+    - cron: "17 6 * * 0"
+  workflow_dispatch:
+    inputs:
+      full:
+        description: Run the full gate
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gate-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 110
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: never
+      LF_GATE_DIR: /home/runner/lf-gate
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: free disk for the gate's 30 GB floor (D52)
+        # The runner starts with about 14 GB free; drop preinstalled SDKs
+        # the gate never uses.
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: main for the gate's merge base
+        # fetch-depth 0 already fetched every branch into refs/remotes/origin;
+        # a second fetch has no credentials (persist-credentials: false).
+        run: |
+          git show-ref -q --verify refs/remotes/origin/main || { echo "origin/main was not fetched by checkout" >&2; exit 1; }
+          git show-ref -q --verify refs/heads/main || git branch main origin/main
+      - name: toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        with:
+          tool: cargo-nextest
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: tools the product defaults resolve (git >= 2.46, rg, ggrep under /opt/homebrew/bin)
+        run: bash scripts/cloud-setup.sh
+      - name: git identity for the gate's worktree
+        run: git config --global user.name ci && git config --global user.email ci@lanternfish.invalid
+      - name: gate
+        env:
+          EVENT: ${{ github.event_name }}
+          FULL: ${{ inputs.full }}
+        run: |
+          if [ "$EVENT" = schedule ] || [ "$FULL" = true ]; then
+            scripts/gate.sh --full
+          else
+            scripts/gate.sh
+          fi
+      - name: gate log
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: gate-log-${{ github.run_id }}
+          path: /home/runner/lf-gate/logs/
+          retention-days: 3
+          if-no-files-found: warn

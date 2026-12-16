@@ -1,0 +1,10 @@
+status ok has_errors false
+def function foo 2:10
+def interface Props 3:11
+def field title 4:3
+def function View 6:7
+def enum Color 7:6
+def constant Red 8:3
+def type Alias 10:6
+comment 1:1-1:46 "// Golden: TSX shares the TypeScript que…"
+string 6:43-6:46 "\"x\""

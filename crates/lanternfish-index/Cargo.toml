@@ -1,0 +1,61 @@
+[package]
+name = "lanternfish-index"
+description = "Lane engine: the P1 spike (folded trigram postings, planner, verifier)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "lanternfish"
+path = "src/main.rs"
+
+[dependencies]
+thiserror = { workspace = true }
+lanternfish-core = { workspace = true }
+lanternfish-nav = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+regex = { workspace = true }
+regex-syntax = { workspace = true }
+# The verifier's buffer regex is a meta regex with the bounded backtracker
+# off (docs/status/regex-bound.md §2); already in the tree through regex.
+regex-automata = { workspace = true }
+memchr = { workspace = true }
+roaring = { workspace = true }
+memmap2 = { workspace = true }
+rayon = { workspace = true }
+blake3 = { workspace = true }
+libc = { workspace = true }
+
+[features]
+# Test-only fault seams: LANTERNFISH_TEST_CRASH_AT, LANTERNFISH_TEST_ENOSPC_AT,
+# LANTERNFISH_TEST_UPDATE_PAUSE_MS, LANTERNFISH_TEST_COUNT_FAULTS. Off by
+# default: compiled out of any build without test targets (release, dist,
+# Docker). Enabled through the dev-dependencies below (this crate's and
+# lanternfish-daemon's), so `cargo test --workspace` builds the binaries
+# its tests spawn with the seams on (`tests/test_seams.rs`). Under
+# resolver 3 a build with test targets (`cargo test --release`, `cargo
+# build --all-targets`) unifies them into its binaries too: those binaries
+# warn at start, and ops/release/check-no-seams.sh refuses to ship one.
+test-seams = []
+
+[dev-dependencies]
+# Itself, with the seams: dev-dependency features apply only to builds
+# with test targets.
+lanternfish-index = { path = ".", features = ["test-seams"] }
+# The nav worker's test hooks, for `tests/nav.rs` (the `lanternfish` binary
+# it spawns as the worker).
+lanternfish-nav = { workspace = true, features = ["test-seams"] }
+tempfile = { workspace = true }
+rand = { workspace = true }
+rand_chacha = { workspace = true }
+
+[lints]
+workspace = true

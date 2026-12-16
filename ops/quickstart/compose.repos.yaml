@@ -1,0 +1,68 @@
+# lanternfish quick start, local repositories (design notes, not published):
+# an overlay on compose.yaml, used by quickstart.sh with --repos.
+#
+# Variables (set by quickstart.sh):
+#   LF_REPOS     the host directory holding the git repositories (absolute)
+#   LF_UID       the uid that owns it (the person running quickstart.sh;
+#   LF_GID       never 0) and its gid
+#
+# `scan` and `git` run as that uid, so they read exactly what that person
+# can read. The directory is mounted read-only with the long syntax (a host
+# path holding `:` or `,` cannot change the mount). The git sidecar listens
+# on 127.0.0.1 inside `net`'s namespace: the daemon reaches it, nothing else
+# does.
+
+services:
+  # One-shot: lists the repositories under /repos (directory entries and
+  # lstat only, no network). quickstart.sh pipes its report into `init`.
+  scan:
+    image: ${LF_IMAGE:?LF_IMAGE is not set}
+    pull_policy: never
+    profiles: [tools]
+    user: "${LF_UID:?LF_UID is not set}:${LF_GID:?LF_GID is not set}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - "/tmp:rw,nosuid,nodev,noexec,size=1m"
+      - "/var/lib/lanternfish:rw,nosuid,nodev,noexec,size=1m"
+    network_mode: none
+    healthcheck:
+      disable: true
+    volumes:
+      - type: bind
+        source: ${LF_REPOS:?LF_REPOS is not set}
+        target: /repos
+        read_only: true
+
+  # Serves /repos over git:// on the shared loopback. tini stays PID 1 so a
+  # stop is immediate and upload-pack children are reaped.
+  git:
+    image: ${LF_IMAGE:?LF_IMAGE is not set}
+    pull_policy: never
+    entrypoint: ["/usr/bin/tini", "--", "/usr/bin/git"]
+    command: ["daemon", "--export-all", "--base-path=/repos", "--listen=127.0.0.1", "--port=9418", "--reuseaddr", "/repos"]
+    user: "${LF_UID:?LF_UID is not set}:${LF_GID:?LF_GID is not set}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - "/tmp:rw,nosuid,nodev,noexec,size=16m"
+      - "/var/lib/lanternfish:rw,nosuid,nodev,noexec,size=1m"
+    network_mode: "service:net"
+    depends_on:
+      net:
+        condition: service_started
+    healthcheck:
+      disable: true
+    volumes:
+      - type: bind
+        source: ${LF_REPOS:?LF_REPOS is not set}
+        target: /repos
+        read_only: true
+
+  # The sidecar listens before the daemon's first fetch.
+  lanternfish:
+    depends_on:
+      git:
+        condition: service_started

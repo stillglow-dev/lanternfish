@@ -1,0 +1,217 @@
+; lanternfish-nav supplement definitions for C (Apache-2.0).
+; The stock query has no macros and no variables (docs/design/nav.md §2
+; F13). Variables are tagged where they are file-scope declarations: under
+; the translation unit, a preprocessor conditional (header guards), or a declaration list (extern "C"
+; blocks).
+; Locals inside function bodies are left to the `code` role.
+
+(preproc_def
+  name: (identifier) @name) @definition.macro
+
+(preproc_function_def
+  name: (identifier) @name) @definition.macro
+
+(enumerator
+  name: (identifier) @name) @definition.constant
+
+(union_specifier
+  name: (type_identifier) @name
+  body: (_)) @definition.class
+
+(field_declaration
+  declarator: (field_identifier) @name) @definition.field
+
+(field_declaration
+  declarator: (pointer_declarator
+    declarator: (field_identifier) @name)) @definition.field
+
+(field_declaration
+  declarator: (array_declarator
+    declarator: (field_identifier) @name)) @definition.field
+
+(translation_unit
+  (declaration
+    declarator: (identifier) @name) @definition.variable)
+
+(translation_unit
+  (declaration
+    declarator: (init_declarator
+      declarator: (identifier) @name)) @definition.variable)
+
+(translation_unit
+  (declaration
+    declarator: (pointer_declarator
+      declarator: (identifier) @name)) @definition.variable)
+
+(translation_unit
+  (declaration
+    declarator: (init_declarator
+      declarator: (pointer_declarator
+        declarator: (identifier) @name))) @definition.variable)
+
+(translation_unit
+  (declaration
+    declarator: (array_declarator
+      declarator: (identifier) @name)) @definition.variable)
+
+(translation_unit
+  (declaration
+    declarator: (init_declarator
+      declarator: (array_declarator
+        declarator: (identifier) @name))) @definition.variable)
+
+(preproc_ifdef
+  (declaration
+    declarator: (identifier) @name) @definition.variable)
+
+(preproc_ifdef
+  (declaration
+    declarator: (init_declarator
+      declarator: (identifier) @name)) @definition.variable)
+
+(preproc_ifdef
+  (declaration
+    declarator: (pointer_declarator
+      declarator: (identifier) @name)) @definition.variable)
+
+(preproc_ifdef
+  (declaration
+    declarator: (init_declarator
+      declarator: (pointer_declarator
+        declarator: (identifier) @name))) @definition.variable)
+
+(preproc_ifdef
+  (declaration
+    declarator: (array_declarator
+      declarator: (identifier) @name)) @definition.variable)
+
+(preproc_ifdef
+  (declaration
+    declarator: (init_declarator
+      declarator: (array_declarator
+        declarator: (identifier) @name))) @definition.variable)
+
+(preproc_if
+  (declaration
+    declarator: (identifier) @name) @definition.variable)
+
+(preproc_if
+  (declaration
+    declarator: (init_declarator
+      declarator: (identifier) @name)) @definition.variable)
+
+(preproc_if
+  (declaration
+    declarator: (pointer_declarator
+      declarator: (identifier) @name)) @definition.variable)
+
+(preproc_if
+  (declaration
+    declarator: (init_declarator
+      declarator: (pointer_declarator
+        declarator: (identifier) @name))) @definition.variable)
+
+(preproc_if
+  (declaration
+    declarator: (array_declarator
+      declarator: (identifier) @name)) @definition.variable)
+
+(preproc_if
+  (declaration
+    declarator: (init_declarator
+      declarator: (array_declarator
+        declarator: (identifier) @name))) @definition.variable)
+
+(preproc_else
+  (declaration
+    declarator: (identifier) @name) @definition.variable)
+
+(preproc_else
+  (declaration
+    declarator: (init_declarator
+      declarator: (identifier) @name)) @definition.variable)
+
+(preproc_else
+  (declaration
+    declarator: (pointer_declarator
+      declarator: (identifier) @name)) @definition.variable)
+
+(preproc_else
+  (declaration
+    declarator: (init_declarator
+      declarator: (pointer_declarator
+        declarator: (identifier) @name))) @definition.variable)
+
+(preproc_else
+  (declaration
+    declarator: (array_declarator
+      declarator: (identifier) @name)) @definition.variable)
+
+(preproc_else
+  (declaration
+    declarator: (init_declarator
+      declarator: (array_declarator
+        declarator: (identifier) @name))) @definition.variable)
+
+(preproc_elif
+  (declaration
+    declarator: (identifier) @name) @definition.variable)
+
+(preproc_elif
+  (declaration
+    declarator: (init_declarator
+      declarator: (identifier) @name)) @definition.variable)
+
+(preproc_elif
+  (declaration
+    declarator: (pointer_declarator
+      declarator: (identifier) @name)) @definition.variable)
+
+(preproc_elif
+  (declaration
+    declarator: (init_declarator
+      declarator: (pointer_declarator
+        declarator: (identifier) @name))) @definition.variable)
+
+(preproc_elif
+  (declaration
+    declarator: (array_declarator
+      declarator: (identifier) @name)) @definition.variable)
+
+(preproc_elif
+  (declaration
+    declarator: (init_declarator
+      declarator: (array_declarator
+        declarator: (identifier) @name))) @definition.variable)
+
+(declaration_list
+  (declaration
+    declarator: (identifier) @name) @definition.variable)
+
+(declaration_list
+  (declaration
+    declarator: (init_declarator
+      declarator: (identifier) @name)) @definition.variable)
+
+(declaration_list
+  (declaration
+    declarator: (pointer_declarator
+      declarator: (identifier) @name)) @definition.variable)
+
+(declaration_list
+  (declaration
+    declarator: (init_declarator
+      declarator: (pointer_declarator
+        declarator: (identifier) @name))) @definition.variable)
+
+(declaration_list
+  (declaration
+    declarator: (array_declarator
+      declarator: (identifier) @name)) @definition.variable)
+
+(declaration_list
+  (declaration
+    declarator: (init_declarator
+      declarator: (array_declarator
+        declarator: (identifier) @name))) @definition.variable)
+

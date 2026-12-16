@@ -1,0 +1,21 @@
+status ok has_errors false
+def class Defs 5:14
+def field count 6:17
+def field NAME 7:25
+def field OTHER 7:44
+def method Defs 9:12
+def method method 11:10
+def interface Store 16:11
+def constant SIZE 17:9
+def method get 18:9
+def enum Mode 21:6
+def constant FAST 22:5
+def constant SLOW 22:11
+def class Point 25:8
+def interface Marker 27:12
+def method value 28:12
+comment 1:1-1:39 "// Golden: every Java definition form."
+comment 4:1-4:20 "/* block comment */"
+string 7:32-7:42 "\"a string\""
+string 7:52-7:55 "\"b\""
+string 12:18-12:21 "'x'"

@@ -1,0 +1,1550 @@
+[
+  {
+    "query": {
+      "id": "G01",
+      "class": "C1",
+      "pattern": "NEEDLE_IN_LONG_LINE",
+      "is_regex": false,
+      "case_sensitive": true,
+      "filters": {},
+      "k": null
+    },
+    "note": "needle in the middle of a 100 kB line",
+    "expected": [
+      {
+        "repo": "fixtures/edge",
+        "ref_name": "refs/heads/main",
+        "path": "long_line.txt",
+        "line_number": 1
+      }
+    ]
+  },
+  {
+    "query": {
+      "id": "G02",
+      "class": "C8",
+      "pattern": "TOO_LARGE_MARKER",
+      "is_regex": false,
+      "case_sensitive": true,
+      "filters": {},
+      "k": null
+    },
+    "note": "file of 1 MiB + 1 byte is path-only",
+    "expected": []
+  },
+  {
+    "query": {
+      "id": "G03",
+      "class": "C8",
+      "pattern": "BINARY_MARKER",
+      "is_regex": false,
+      "case_sensitive": true,
+      "filters": {},
+      "k": null
+    },
+    "note": "NUL in first 8 KiB is binary, path-only",
+    "expected": []
+  },
+  {
+    "query": {
+      "id": "G04",
+      "class": "C8",
+      "pattern": "SYMLINK_TARGET_MARKER",
+      "is_regex": false,
+      "case_sensitive": true,
+      "filters": {},
+      "k": null
+    },
+    "note": "symlink target text is never searched",
+    "expected": []
+  },
+  {
+    "query": {
+      "id": "G05",
+      "class": "C8",
+      "pattern": "NON_UTF8_PATH_MARKER",
+      "is_regex": false,
+      "case_sensitive": true,
+      "filters": {},
+      "k": null
+    },
+    "note": "non-UTF-8 path is skipped",
+    "expected": []
+  },
+  {
+    "query": {
+      "id": "G06",
+      "class": "C1",
+      "pattern": "LATE_NUL_MARKER",
+      "is_regex": false,
+      "case_sensitive": true,
+      "filters": {},
+      "k": null
+    },
+    "note": "NUL after the 8 KiB probe: indexed, searched as text",
+    "expected": [
+      {
+        "repo": "fixtures/edge",
+        "ref_name": "refs/heads/main",
+        "path": "late_nul.txt",
+        "line_number": 1
+      }
+    ]
+  },
+  {
+    "query": {
+      "id": "G07",
+      "class": "C1",
+      "pattern": "EXACT_MIB_MARKER",
+      "is_regex": false,
+      "case_sensitive": true,
+      "filters": {},
+      "k": null
+    },
+    "note": "file of exactly 1 MiB is indexed",
+    "expected": [
+      {
+        "repo": "fixtures/edge",
+        "ref_name": "refs/heads/main",
+        "path": "exactly_1mib.txt",
+        "line_number": 1
+      }
+    ]
+  },
+  {
+    "query": {
+      "id": "G08",
+      "class": "C1",
+      "pattern": "NO_EOL_MARKER",
+      "is_regex": false,
+      "case_sensitive": true,
+      "filters": {},
+      "k": null
+    },
+    "note": "last line without trailing newline counts",
+    "expected": [
+      {
+        "repo": "fixtures/edge",
+        "ref_name": "refs/heads/main",
+        "path": "no_trailing_newline.txt",
+        "line_number": 2
+      }
+    ]
+  },
+  {
+    "query": {
+      "id": "G09",
+      "class": "C5",
+      "pattern": "kelvin",
+      "is_regex": false,
+      "case_sensitive": false,
+      "filters": {},
+      "k": null
+    },
+    "note": "ASCII-only case folding: U+212A KELVIN SIGN does not match k",
+    "expected": [
+      {
+        "repo": "fixtures/edge",
+        "ref_name": "refs/heads/main",
+        "path": "unicode.txt",
+        "line_number": 3
+      },
+      {
+        "repo": "fixtures/edge",
+        "ref_name": "refs/heads/main",
+        "path": "unicode.txt",
+        "line_number": 4
+      }
+    ]
+  },
+  {
+    "query": {
+      "id": "G10",
+      "class": "C5",
+      "pattern": "stop",
+      "is_regex": false,
+      "case_sensitive": false,
+      "filters": {},
+      "k": null
+    },
+    "note": "ASCII-only case folding: U+017F LONG S does not match s",
+    "expected": [
+      {
+        "repo": "fixtures/edge",
+        "ref_name": "refs/heads/main",
+        "path": "unicode.txt",
+        "line_number": 3
+      },
+      {
+        "repo": "fixtures/edge",
+        "ref_name": "refs/heads/main",
+        "path": "unicode.txt",
+        "line_number": 4
+      }
+    ]
+  },
+  {
+    "query": {
+      "id": "G11",
+      "class": "C6",
+      "pattern": "CRLF_MARKER end$",
+      "is_regex": true,
+      "case_sensitive": true,
+      "filters": {},
+      "k": null
+    },
+    "note": "CR stays in the line, so $ does not match before CRLF",
+    "expected": []
+  },
+  {
+    "query": {
+      "id": "G12",
+      "class": "C6",
+      "pattern": "CRLF_MARKER end\\r$",
+      "is_regex": true,
+      "case_sensitive": true,
+      "filters": {},
+      "k": null
+    },
+    "note": "explicit CR before end of line",
+    "expected": [
+      {
+        "repo": "fixtures/edge",
+        "ref_name": "refs/heads/main",
+        "path": "crlf.txt",
+        "line_number": 3
+      }
+    ]
+  },
+  {
+    "query": {
+      "id": "G13",
+      "class": "C4",
+      "pattern": "if err != nil {",
+      "is_regex": false,
+      "case_sensitive": true,
+      "filters": {},
+      "k": null
+    },
+    "note": "punctuation literal, expanded over refs and forks",
+    "expected": [
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/feature-x",
+        "path": "src/main.go",
+        "line_number": 18
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/main",
+        "path": "src/main.go",
+        "line_number": 18
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/main.go",
+        "line_number": 18
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v0.9",
+        "path": "src/main.go",
+        "line_number": 18
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/main.go",
+        "line_number": 18
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/main",
+        "path": "src/main.go",
+        "line_number": 18
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/main.go",
+        "line_number": 18
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/main.go",
+        "line_number": 18
+      },
+      {
+        "repo": "fixtures/edge",
+        "ref_name": "refs/heads/main",
+        "path": "crlf.txt",
+        "line_number": 2
+      }
+    ]
+  },
+  {
+    "query": {
+      "id": "G14",
+      "class": "C4",
+      "pattern": "::new(",
+      "is_regex": false,
+      "case_sensitive": true,
+      "filters": {},
+      "k": null
+    },
+    "note": "punctuation literal",
+    "expected": [
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/feature-x",
+        "path": "src/lib.rs",
+        "line_number": 12
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/main",
+        "path": "src/lib.rs",
+        "line_number": 12
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/lib.rs",
+        "line_number": 12
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v0.9",
+        "path": "src/lib.rs",
+        "line_number": 12
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/lib.rs",
+        "line_number": 12
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/main",
+        "path": "src/lib.rs",
+        "line_number": 12
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/lib.rs",
+        "line_number": 12
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/lib.rs",
+        "line_number": 12
+      },
+      {
+        "repo": "fixtures/edge",
+        "ref_name": "refs/heads/main",
+        "path": "punct.go",
+        "line_number": 2
+      },
+      {
+        "repo": "fixtures/edge",
+        "ref_name": "refs/heads/main",
+        "path": "punct.go",
+        "line_number": 4
+      }
+    ]
+  },
+  {
+    "query": {
+      "id": "G15",
+      "class": "C4",
+      "pattern": "y!= nil {",
+      "is_regex": false,
+      "case_sensitive": true,
+      "filters": {},
+      "k": null
+    },
+    "note": "mid-token punctuation",
+    "expected": [
+      {
+        "repo": "fixtures/edge",
+        "ref_name": "refs/heads/main",
+        "path": "punct.go",
+        "line_number": 5
+      }
+    ]
+  },
+  {
+    "query": {
+      "id": "G16",
+      "class": "C10",
+      "pattern": "HttpClient",
+      "is_regex": false,
+      "case_sensitive": true,
+      "filters": {
+        "repo": [
+          "fixtures/vendorer"
+        ]
+      },
+      "k": null
+    },
+    "note": "repo filter; vendored copy shares alpha's blob",
+    "expected": [
+      {
+        "repo": "fixtures/vendorer",
+        "ref_name": "refs/heads/trunk",
+        "path": "cmd/app/main.go",
+        "line_number": 6
+      },
+      {
+        "repo": "fixtures/vendorer",
+        "ref_name": "refs/heads/trunk",
+        "path": "vendor/github.com/acme/alpha/src/http_client.go",
+        "line_number": 5
+      },
+      {
+        "repo": "fixtures/vendorer",
+        "ref_name": "refs/heads/trunk",
+        "path": "vendor/github.com/acme/alpha/src/http_client.go",
+        "line_number": 6
+      },
+      {
+        "repo": "fixtures/vendorer",
+        "ref_name": "refs/heads/trunk",
+        "path": "vendor/github.com/acme/alpha/src/http_client.go",
+        "line_number": 10
+      },
+      {
+        "repo": "fixtures/vendorer",
+        "ref_name": "refs/heads/trunk",
+        "path": "vendor/github.com/acme/alpha/src/http_client.go",
+        "line_number": 12
+      },
+      {
+        "repo": "fixtures/vendorer",
+        "ref_name": "refs/heads/trunk",
+        "path": "vendor/github.com/acme/alpha/src/http_client.go",
+        "line_number": 13
+      },
+      {
+        "repo": "fixtures/vendorer",
+        "ref_name": "refs/heads/trunk",
+        "path": "vendor/github.com/acme/alpha/src/http_client.go",
+        "line_number": 16
+      }
+    ]
+  },
+  {
+    "query": {
+      "id": "G17",
+      "class": "C9",
+      "pattern": "fooClient|FooClient|foo_client",
+      "is_regex": true,
+      "case_sensitive": true,
+      "filters": {},
+      "k": null
+    },
+    "note": "identifier alternation",
+    "expected": [
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/feature-x",
+        "path": "src/http_client.go",
+        "line_number": 10
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/main",
+        "path": "src/http_client.go",
+        "line_number": 10
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/http_client.go",
+        "line_number": 10
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v0.9",
+        "path": "src/http_client.go",
+        "line_number": 10
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/http_client.go",
+        "line_number": 10
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/http_client.go",
+        "line_number": 10
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/http_client.go",
+        "line_number": 10
+      },
+      {
+        "repo": "fixtures/vendorer",
+        "ref_name": "refs/heads/trunk",
+        "path": "vendor/github.com/acme/alpha/src/http_client.go",
+        "line_number": 10
+      }
+    ]
+  },
+  {
+    "query": {
+      "id": "G18",
+      "class": "C7",
+      "pattern": "[A-Z]{3}[0-9]+",
+      "is_regex": true,
+      "case_sensitive": true,
+      "filters": {},
+      "k": null
+    },
+    "note": "no usable literal",
+    "expected": [
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/feature-x",
+        "path": "README.md",
+        "line_number": 4
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/main",
+        "path": "README.md",
+        "line_number": 4
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "README.md",
+        "line_number": 4
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v0.9",
+        "path": "README.md",
+        "line_number": 4
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v1.0",
+        "path": "README.md",
+        "line_number": 4
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/main",
+        "path": "README.md",
+        "line_number": 4
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "README.md",
+        "line_number": 4
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/tags/v1.0",
+        "path": "README.md",
+        "line_number": 4
+      }
+    ]
+  },
+  {
+    "query": {
+      "id": "G19",
+      "class": "C2",
+      "pattern": "context.WithValue",
+      "is_regex": false,
+      "case_sensitive": true,
+      "filters": {},
+      "k": null
+    },
+    "note": "literal with a dot (escaped)",
+    "expected": [
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/feature-x",
+        "path": "src/main.go",
+        "line_number": 9
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/main",
+        "path": "src/main.go",
+        "line_number": 9
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/main.go",
+        "line_number": 9
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v0.9",
+        "path": "src/main.go",
+        "line_number": 9
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/main.go",
+        "line_number": 9
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/main",
+        "path": "src/main.go",
+        "line_number": 9
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/main.go",
+        "line_number": 9
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/main.go",
+        "line_number": 9
+      }
+    ]
+  },
+  {
+    "query": {
+      "id": "G20",
+      "class": "C1",
+      "pattern": "healthHandler",
+      "is_regex": false,
+      "case_sensitive": true,
+      "filters": {},
+      "k": null
+    },
+    "note": "present only on some refs",
+    "expected": [
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/feature-x",
+        "path": "src/main.go",
+        "line_number": 25
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/main",
+        "path": "src/main.go",
+        "line_number": 25
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/main",
+        "path": "src/main.go",
+        "line_number": 25
+      }
+    ]
+  },
+  {
+    "query": {
+      "id": "G21",
+      "class": "C5",
+      "pattern": "httpclient",
+      "is_regex": false,
+      "case_sensitive": false,
+      "filters": {},
+      "k": null
+    },
+    "note": "case-insensitive literal",
+    "expected": [
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/feature-x",
+        "path": "src/http_client.go",
+        "line_number": 5
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/feature-x",
+        "path": "src/http_client.go",
+        "line_number": 6
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/feature-x",
+        "path": "src/http_client.go",
+        "line_number": 10
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/feature-x",
+        "path": "src/http_client.go",
+        "line_number": 12
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/feature-x",
+        "path": "src/http_client.go",
+        "line_number": 13
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/feature-x",
+        "path": "src/http_client.go",
+        "line_number": 16
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/feature-x",
+        "path": "src/main.go",
+        "line_number": 16
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/main",
+        "path": "src/http_client.go",
+        "line_number": 5
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/main",
+        "path": "src/http_client.go",
+        "line_number": 6
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/main",
+        "path": "src/http_client.go",
+        "line_number": 10
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/main",
+        "path": "src/http_client.go",
+        "line_number": 12
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/main",
+        "path": "src/http_client.go",
+        "line_number": 13
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/main",
+        "path": "src/http_client.go",
+        "line_number": 16
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/main",
+        "path": "src/main.go",
+        "line_number": 16
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/http_client.go",
+        "line_number": 5
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/http_client.go",
+        "line_number": 6
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/http_client.go",
+        "line_number": 10
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/http_client.go",
+        "line_number": 12
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/http_client.go",
+        "line_number": 13
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/http_client.go",
+        "line_number": 16
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/main.go",
+        "line_number": 16
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v0.9",
+        "path": "src/http_client.go",
+        "line_number": 5
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v0.9",
+        "path": "src/http_client.go",
+        "line_number": 6
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v0.9",
+        "path": "src/http_client.go",
+        "line_number": 10
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v0.9",
+        "path": "src/http_client.go",
+        "line_number": 12
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v0.9",
+        "path": "src/http_client.go",
+        "line_number": 13
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v0.9",
+        "path": "src/http_client.go",
+        "line_number": 16
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v0.9",
+        "path": "src/main.go",
+        "line_number": 16
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/http_client.go",
+        "line_number": 5
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/http_client.go",
+        "line_number": 6
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/http_client.go",
+        "line_number": 10
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/http_client.go",
+        "line_number": 12
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/http_client.go",
+        "line_number": 13
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/http_client.go",
+        "line_number": 16
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/main.go",
+        "line_number": 16
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/main",
+        "path": "src/http_client.go",
+        "line_number": 5
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/main",
+        "path": "src/http_client.go",
+        "line_number": 6
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/main",
+        "path": "src/http_client.go",
+        "line_number": 11
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/main",
+        "path": "src/http_client.go",
+        "line_number": 12
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/main",
+        "path": "src/http_client.go",
+        "line_number": 15
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/main",
+        "path": "src/main.go",
+        "line_number": 16
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/http_client.go",
+        "line_number": 5
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/http_client.go",
+        "line_number": 6
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/http_client.go",
+        "line_number": 10
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/http_client.go",
+        "line_number": 12
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/http_client.go",
+        "line_number": 13
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/http_client.go",
+        "line_number": 16
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/main.go",
+        "line_number": 16
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/http_client.go",
+        "line_number": 5
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/http_client.go",
+        "line_number": 6
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/http_client.go",
+        "line_number": 10
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/http_client.go",
+        "line_number": 12
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/http_client.go",
+        "line_number": 13
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/http_client.go",
+        "line_number": 16
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/main.go",
+        "line_number": 16
+      },
+      {
+        "repo": "fixtures/vendorer",
+        "ref_name": "refs/heads/trunk",
+        "path": "cmd/app/main.go",
+        "line_number": 6
+      },
+      {
+        "repo": "fixtures/vendorer",
+        "ref_name": "refs/heads/trunk",
+        "path": "vendor/github.com/acme/alpha/src/http_client.go",
+        "line_number": 5
+      },
+      {
+        "repo": "fixtures/vendorer",
+        "ref_name": "refs/heads/trunk",
+        "path": "vendor/github.com/acme/alpha/src/http_client.go",
+        "line_number": 6
+      },
+      {
+        "repo": "fixtures/vendorer",
+        "ref_name": "refs/heads/trunk",
+        "path": "vendor/github.com/acme/alpha/src/http_client.go",
+        "line_number": 10
+      },
+      {
+        "repo": "fixtures/vendorer",
+        "ref_name": "refs/heads/trunk",
+        "path": "vendor/github.com/acme/alpha/src/http_client.go",
+        "line_number": 12
+      },
+      {
+        "repo": "fixtures/vendorer",
+        "ref_name": "refs/heads/trunk",
+        "path": "vendor/github.com/acme/alpha/src/http_client.go",
+        "line_number": 13
+      },
+      {
+        "repo": "fixtures/vendorer",
+        "ref_name": "refs/heads/trunk",
+        "path": "vendor/github.com/acme/alpha/src/http_client.go",
+        "line_number": 16
+      }
+    ]
+  },
+  {
+    "query": {
+      "id": "G22",
+      "class": "C1",
+      "pattern": "EXEC_MARKER",
+      "is_regex": false,
+      "case_sensitive": true,
+      "filters": {},
+      "k": null
+    },
+    "note": "mode 100755 is indexed",
+    "expected": [
+      {
+        "repo": "fixtures/edge",
+        "ref_name": "refs/heads/main",
+        "path": "script.sh",
+        "line_number": 2
+      }
+    ]
+  },
+  {
+    "query": {
+      "id": "G23",
+      "class": "C1",
+      "pattern": "SPACE_PATH_MARKER",
+      "is_regex": false,
+      "case_sensitive": true,
+      "filters": {},
+      "k": null
+    },
+    "note": "path with spaces",
+    "expected": [
+      {
+        "repo": "fixtures/edge",
+        "ref_name": "refs/heads/main",
+        "path": "dir with space/a b.txt",
+        "line_number": 1
+      }
+    ]
+  },
+  {
+    "query": {
+      "id": "G24",
+      "class": "C8",
+      "pattern": "CAFÉ",
+      "is_regex": false,
+      "case_sensitive": false,
+      "filters": {},
+      "k": null
+    },
+    "note": "non-ASCII letters do not fold under (?i-u)",
+    "expected": []
+  },
+  {
+    "query": {
+      "id": "G25",
+      "class": "C3",
+      "pattern": "err",
+      "is_regex": false,
+      "case_sensitive": true,
+      "filters": {},
+      "k": 2
+    },
+    "note": "top-k: k=2 groups; expected is the exhaustive truth",
+    "expected": [
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/feature-x",
+        "path": "src/feature_x.go",
+        "line_number": 5
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/feature-x",
+        "path": "src/http_client.go",
+        "line_number": 16
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/feature-x",
+        "path": "src/main.go",
+        "line_number": 10
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/feature-x",
+        "path": "src/main.go",
+        "line_number": 11
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/feature-x",
+        "path": "src/main.go",
+        "line_number": 15
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/feature-x",
+        "path": "src/main.go",
+        "line_number": 17
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/feature-x",
+        "path": "src/main.go",
+        "line_number": 18
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/feature-x",
+        "path": "src/main.go",
+        "line_number": 19
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/feature-x",
+        "path": "src/main.go",
+        "line_number": 25
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/main",
+        "path": "src/http_client.go",
+        "line_number": 16
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/main",
+        "path": "src/main.go",
+        "line_number": 10
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/main",
+        "path": "src/main.go",
+        "line_number": 11
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/main",
+        "path": "src/main.go",
+        "line_number": 15
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/main",
+        "path": "src/main.go",
+        "line_number": 17
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/main",
+        "path": "src/main.go",
+        "line_number": 18
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/main",
+        "path": "src/main.go",
+        "line_number": 19
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/main",
+        "path": "src/main.go",
+        "line_number": 25
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/http_client.go",
+        "line_number": 16
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/main.go",
+        "line_number": 10
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/main.go",
+        "line_number": 11
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/main.go",
+        "line_number": 15
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/main.go",
+        "line_number": 17
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/main.go",
+        "line_number": 18
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/main.go",
+        "line_number": 19
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v0.9",
+        "path": "src/http_client.go",
+        "line_number": 16
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v0.9",
+        "path": "src/main.go",
+        "line_number": 10
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v0.9",
+        "path": "src/main.go",
+        "line_number": 11
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v0.9",
+        "path": "src/main.go",
+        "line_number": 15
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v0.9",
+        "path": "src/main.go",
+        "line_number": 17
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v0.9",
+        "path": "src/main.go",
+        "line_number": 18
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v0.9",
+        "path": "src/main.go",
+        "line_number": 19
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/http_client.go",
+        "line_number": 16
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/main.go",
+        "line_number": 10
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/main.go",
+        "line_number": 11
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/main.go",
+        "line_number": 15
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/main.go",
+        "line_number": 17
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/main.go",
+        "line_number": 18
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/main.go",
+        "line_number": 19
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/main",
+        "path": "src/http_client.go",
+        "line_number": 15
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/main",
+        "path": "src/main.go",
+        "line_number": 10
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/main",
+        "path": "src/main.go",
+        "line_number": 11
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/main",
+        "path": "src/main.go",
+        "line_number": 15
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/main",
+        "path": "src/main.go",
+        "line_number": 17
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/main",
+        "path": "src/main.go",
+        "line_number": 18
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/main",
+        "path": "src/main.go",
+        "line_number": 19
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/main",
+        "path": "src/main.go",
+        "line_number": 25
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/http_client.go",
+        "line_number": 16
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/main.go",
+        "line_number": 10
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/main.go",
+        "line_number": 11
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/main.go",
+        "line_number": 15
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/main.go",
+        "line_number": 17
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/main.go",
+        "line_number": 18
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/release-1.0",
+        "path": "src/main.go",
+        "line_number": 19
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/http_client.go",
+        "line_number": 16
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/main.go",
+        "line_number": 10
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/main.go",
+        "line_number": 11
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/main.go",
+        "line_number": 15
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/main.go",
+        "line_number": 17
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/main.go",
+        "line_number": 18
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/tags/v1.0",
+        "path": "src/main.go",
+        "line_number": 19
+      },
+      {
+        "repo": "fixtures/edge",
+        "ref_name": "refs/heads/main",
+        "path": "crlf.txt",
+        "line_number": 2
+      },
+      {
+        "repo": "fixtures/vendorer",
+        "ref_name": "refs/heads/trunk",
+        "path": "vendor/github.com/acme/alpha/src/http_client.go",
+        "line_number": 16
+      }
+    ]
+  },
+  {
+    "query": {
+      "id": "G26",
+      "class": "C8",
+      "pattern": "git-lfs",
+      "is_regex": false,
+      "case_sensitive": true,
+      "filters": {},
+      "k": null
+    },
+    "note": "LFS pointer content is excluded",
+    "expected": []
+  },
+  {
+    "query": {
+      "id": "G27",
+      "class": "C6",
+      "pattern": "^func [A-Za-z0-9_]+Handler\\(",
+      "is_regex": true,
+      "case_sensitive": true,
+      "filters": {},
+      "k": null
+    },
+    "note": "anchored regex",
+    "expected": [
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/feature-x",
+        "path": "src/feature_x.go",
+        "line_number": 5
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/feature-x",
+        "path": "src/main.go",
+        "line_number": 25
+      },
+      {
+        "repo": "fixtures/alpha",
+        "ref_name": "refs/heads/main",
+        "path": "src/main.go",
+        "line_number": 25
+      },
+      {
+        "repo": "fixtures/alpha-fork",
+        "ref_name": "refs/heads/main",
+        "path": "src/main.go",
+        "line_number": 25
+      }
+    ]
+  },
+  {
+    "query": {
+      "id": "G28",
+      "class": "C10",
+      "pattern": "nil",
+      "is_regex": false,
+      "case_sensitive": true,
+      "filters": {
+        "repo": []
+      },
+      "k": null
+    },
+    "note": "empty repo filter matches nothing",
+    "expected": []
+  }
+]

@@ -1,0 +1,75 @@
+# lanternfish end-to-end stand on the dev machine.
+# Always run through lib.sh `dc` (project lf-e2e). No container_name: names
+# are lf-e2e-<svc>-1. Every port binds to 127.0.0.1. The daemon runs on the
+# dev machine and reaches both hosts only through the TLS front (18443, 18444); the
+# plain-http ports (18300, 18480) are for seeding and contract tests.
+name: lf-e2e
+
+x-common: &common
+  restart: "no"
+  logging:
+    driver: local
+    options: { max-size: "10m", max-file: "2" }
+
+services:
+  gitea:
+    <<: *common
+    image: gitea/gitea:28.4.0
+    environment:
+      USER_UID: "1000"
+      USER_GID: "1000"
+      GITEA__security__INSTALL_LOCK: "true"
+      GITEA__server__ROOT_URL: https://127.0.0.1:18443/
+      GITEA__server__DISABLE_SSH: "true"
+      GITEA__database__DB_TYPE: sqlite3
+      GITEA__service__DISABLE_REGISTRATION: "true"
+      GITEA__mailer__ENABLED: "false"
+      GITEA__repository__ENABLE_PUSH_CREATE_USER: "false"
+    ports:
+      - "127.0.0.1:18300:3000"
+    volumes:
+      - gitea-data:/data
+    cpus: 1.0
+    mem_limit: 768m
+
+  gerrit:
+    <<: *common
+    image: gerritcodereview/gerrit:3.15.0-2-ubuntu26
+    # auth.type = DEVELOPMENT_BECOME_ANY_ACCOUNT; account 1000000 is admin
+    # (ops/stand/seed-gerrit.sh signs in as it).
+    environment:
+      CANONICAL_WEB_URL: https://127.0.0.1:18444/
+      # Behind the TLS front (EQ2): with an https canonical URL and a plain
+      # http listener Gerrit redirects every request to https on its own port.
+      HTTPD_LISTEN_URL: proxy-https://*:8080/
+    ports:
+      - "127.0.0.1:18480:8080"
+    volumes:
+      - gerrit-git:/var/gerrit/git
+      - gerrit-index:/var/gerrit/index
+      - gerrit-cache:/var/gerrit/cache
+      - gerrit-db:/var/gerrit/db
+      - gerrit-etc:/var/gerrit/etc
+    cpus: 2.0
+    mem_limit: 2g
+
+  tls:
+    <<: *common
+    image: caddy:2.10.2-alpine
+    depends_on: [gitea, gerrit]
+    ports:
+      - "127.0.0.1:18443:18443"
+      - "127.0.0.1:18444:18444"
+    volumes:
+      - ./tls/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${LF_E2E_RUN:?run ops/e2e/up.sh}/tls:/tls:ro
+    cpus: 0.5
+    mem_limit: 128m
+
+volumes:
+  gitea-data:
+  gerrit-git:
+  gerrit-index:
+  gerrit-cache:
+  gerrit-db:
+  gerrit-etc:

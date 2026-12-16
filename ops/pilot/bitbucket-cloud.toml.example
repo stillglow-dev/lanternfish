@@ -1,0 +1,88 @@
+# Single-workspace Bitbucket Cloud deployment for ops/quickstart/compose.deploy.yaml.
+# Fill the markers and save as LF_ETC/lanternfish.toml. See operator-guide.md §2.2.
+data_dir = "/var/lib/lanternfish"
+roles = ["sync", "index", "serve"]
+
+[serve]
+listen = "0.0.0.0:18765"
+transport = "tls"
+
+[serve.tls]
+cert_file = "/etc/lanternfish/tls.crt"
+key_file = "/run/secrets/tls.key"
+
+[serve.ui]
+enabled = true
+# Use the host and port users open in their browsers. With the direct
+# Compose mapping, include :18765 (e.g. search.example.test:18765).
+# Use that same public address for the OIDC audience and redirect URI.
+public_url = "https://<PUBLIC_HOST>"
+
+[serve.ui.oidc]
+client_id = "<UI_CLIENT_ID>"
+client_secret = "file:/run/secrets/ui-client.secret"
+scopes = ["openid", "profile", "<UI_AUDIENCE_SCOPE>"]
+
+# ---------------------------------------------------------------------------
+# Ranked order (on in this template; D53:
+# the profile stays `auto`, so `profile` is not set). `enabled` is already
+# true by default. Under `auto`, the strict/open label on ranked answers can
+# change when a repository the reader cannot see becomes searchable: guide
+# §4.5, "Ranked order on the search page", and §3.5. `profile = "strict"`
+# removes that signal; changing it is an operator decision.
+[serve.rank]
+default_order = "rank"
+
+[ops]
+listen = "127.0.0.1:18766"
+token = "file:/run/secrets/ops.token"
+
+[auth]
+mode = "oidc"
+
+[auth.oidc]
+issuer = "<IDP_ISSUER_URL>"
+audience = "https://<PUBLIC_HOST>/mcp"
+resource = "https://<PUBLIC_HOST>/mcp"
+principal_claim = "<PRINCIPAL_CLAIM>"
+principal_prefix = "oidc:"
+# require_claims is the tenant-wide gate: never delete it to make sign-in work.
+# If the IdP puts no `groups` in the access token, configure that claim in the
+# IdP (or require another claim); without the gate every account of the IdP
+# tenant can authenticate. The audience must be unique to lanternfish: never
+# `account` or the UI client_id (check-config warns).
+require_claims = { groups = { contains = "<ACCESS_GROUP>" } }
+# For an IdP with a private CA, install its PEM bundle and set ca_file.
+
+[[host]]
+id = "bbc"
+kind = "bbc"
+base_url = "https://api.bitbucket.org"
+webhooks = false
+
+[host.sync_identity]
+# API token belonging to a dedicated workspace administrator.
+cred_kind = "api_token"
+secret = "file:/run/secrets/bbc-perms.token"
+
+[host.bbc]
+workspaces = ["<WORKSPACE_SLUG>"]
+workspace_uuids = { "<WORKSPACE_SLUG>" = "<WORKSPACE_UUID>" }
+
+[host.bbc.inventory_identity]
+# Free-tier inventory and Git fetch use a separate read credential.
+cred_kind = "api_token"
+secret = "file:/run/secrets/bbc-inventory.token"
+
+# Repeat this block once per initial user. Supply the stable claim used by
+# both UI and agent clients and the verified Bitbucket account UUID in braces.
+[[principal]]
+id = "oidc:<PRINCIPAL_CLAIM_VALUE>"
+links = { bbc = { id = "<BITBUCKET_ACCOUNT_UUID>" } }
+
+[perms]
+repo_sweep_interval_s = 300
+max_staleness_s = 14400
+
+[index]
+disk_floor_gb = <DISK_FLOOR_GB>

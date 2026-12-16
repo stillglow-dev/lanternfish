@@ -1,0 +1,8 @@
+lanternfish searches code across many repos and branches, read-only, and only over what your token may see.
+
+- Start with search_code. With no `refs` it searches each repo's default branch; pass refs ("refs/heads/*", "v1.0", "!refs/tags/*-rc*") for others. `k` counts files; check `complete` and `skipped[]`: false or non-empty means there is more, and each entry says what to change.
+- syntax:"zoekt" takes a query string (repo:, file:, lang:, case:, or, -term). A leading `(` opens a group, so a regex that starts with one must be quoted inside the query string: `"(get|set)Value"`, not `(get|set)Value`.
+- glob finds paths (including binary and large files content search skips); list_tree browses one directory; read_file reads 500-line windows (follow next_offset); list_refs lists branches and tags, or the refs containing a commit.
+- Pass the `snapshot` token from a response to keep later calls on the same index state; `snapshot_expired` means retry without it.
+- compare_revisions lists the files changed between two refs or commits of a repo (patch:true adds diffs); follow results.cursor for more pages.
+- explain_query shows how a search_code call would run.

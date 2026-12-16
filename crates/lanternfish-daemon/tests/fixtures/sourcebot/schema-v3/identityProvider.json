@@ -1,0 +1,403 @@
+{
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "title": "IdentityProviderConfig",
+    "definitions": {
+        "GitHubIdentityProviderConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "provider": {
+                    "const": "github"
+                },
+                "displayName": {
+                    "type": "string",
+                    "description": "Optional human-readable label shown on the login screen. Defaults to 'GitHub'."
+                },
+                "purpose": {
+                    "enum": ["sso", "account_linking"]
+                },
+                "clientId": {
+                    "$ref": "./shared.json#/definitions/Token"
+                },
+                "clientSecret": {
+                    "$ref": "./shared.json#/definitions/Token"
+                },
+                "baseUrl": {
+                    "type": "string",
+                    "format": "url",
+                    "default": "https://github.com",
+                    "description": "The URL of the GitHub host. Defaults to https://github.com",
+                    "examples": [
+                        "https://github.com",
+                        "https://github.example.com"
+                    ],
+                    "pattern": "^https?:\\/\\/[^\\s/$.?#].[^\\s]*$"
+                },
+                "accountLinkingRequired": {
+                    "type": "boolean",
+                    "default": false
+                }
+            },
+            "required": ["provider", "purpose", "clientId", "clientSecret"]
+        },
+        "GitLabIdentityProviderConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "provider": {
+                    "const": "gitlab"
+                },
+                "displayName": {
+                    "type": "string",
+                    "description": "Optional human-readable label shown on the login screen. Defaults to 'GitLab'."
+                },
+                "purpose": {
+                    "enum": ["sso", "account_linking"]
+                },
+                "clientId": {
+                    "$ref": "./shared.json#/definitions/Token"
+                },
+                "clientSecret": {
+                    "$ref": "./shared.json#/definitions/Token"
+                },
+                "baseUrl": {
+                    "type": "string",
+                    "format": "url",
+                    "default": "https://gitlab.com",
+                    "description": "The URL of the GitLab host. Defaults to https://gitlab.com",
+                    "examples": [
+                        "https://gitlab.com",
+                        "https://gitlab.example.com"
+                    ],
+                    "pattern": "^https?:\\/\\/[^\\s/$.?#].[^\\s]*$"
+                },
+                "accountLinkingRequired": {
+                    "type": "boolean",
+                    "default": false
+                }
+            },
+            "required": ["provider", "purpose", "clientId", "clientSecret"]
+        },
+        "AzureDevOpsIdentityProviderConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "provider": { "const": "azuredevops" },
+                "displayName": {
+                    "type": "string",
+                    "description": "Optional label for the Microsoft Entra-backed Azure DevOps Cloud provider. Defaults to 'Azure DevOps'."
+                },
+                "purpose": { "enum": ["sso", "account_linking"] },
+                "clientId": { "$ref": "./shared.json#/definitions/Token" },
+                "clientSecret": { "$ref": "./shared.json#/definitions/Token" },
+                "tenantId": {
+                    "type": "string",
+                    "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+                    "description": "Microsoft Entra directory tenant ID. Register the application in the tenant connected to your Azure DevOps organizations."
+                },
+                "accountLinkingRequired": { "type": "boolean", "default": false }
+            },
+            "required": ["provider", "purpose", "clientId", "clientSecret", "tenantId"]
+        },
+        "GoogleIdentityProviderConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "provider": {
+                    "const": "google"
+                },
+                "displayName": {
+                    "type": "string",
+                    "description": "Optional human-readable label shown on the login screen. Defaults to 'Google'."
+                },
+                "purpose": {
+                    "const": "sso"
+                },
+                "clientId": {
+                    "$ref": "./shared.json#/definitions/Token"
+                },
+                "clientSecret": {
+                    "$ref": "./shared.json#/definitions/Token"
+                }
+            },
+            "required": ["provider", "purpose", "clientId", "clientSecret"]
+        },
+        "OktaIdentityProviderConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "provider": {
+                    "const": "okta"
+                },
+                "displayName": {
+                    "type": "string",
+                    "description": "Optional human-readable label shown on the login screen. Defaults to 'Okta'."
+                },
+                "purpose": {
+                    "const": "sso"
+                },
+                "clientId": {
+                    "$ref": "./shared.json#/definitions/Token"
+                },
+                "clientSecret": {
+                    "$ref": "./shared.json#/definitions/Token"
+                },
+                "issuer": {
+                    "$ref": "./shared.json#/definitions/Token"
+                }
+            },
+            "required": ["provider", "purpose", "clientId", "clientSecret", "issuer"]
+        },
+        "KeycloakIdentityProviderConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "provider": {
+                    "const": "keycloak"
+                },
+                "displayName": {
+                    "type": "string",
+                    "description": "Optional human-readable label shown on the login screen. Defaults to 'Keycloak'."
+                },
+                "purpose": {
+                    "const": "sso"
+                },
+                "clientId": {
+                    "$ref": "./shared.json#/definitions/Token"
+                },
+                "clientSecret": {
+                    "$ref": "./shared.json#/definitions/Token"
+                },
+                "issuer": {
+                    "$ref": "./shared.json#/definitions/Token"
+                }
+            },
+            "required": ["provider", "purpose", "clientId", "clientSecret", "issuer"]
+        },
+        "MicrosoftEntraIDIdentityProviderConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "provider": {
+                    "const": "microsoft-entra-id"
+                },
+                "displayName": {
+                    "type": "string",
+                    "description": "Optional human-readable label shown on the login screen. Defaults to 'Microsoft Entra ID'."
+                },
+                "purpose": {
+                    "const": "sso"
+                },
+                "clientId": {
+                    "$ref": "./shared.json#/definitions/Token"
+                },
+                "clientSecret": {
+                    "$ref": "./shared.json#/definitions/Token"
+                },
+                "issuer": {
+                    "$ref": "./shared.json#/definitions/Token"
+                }
+            },
+            "required": ["provider", "purpose", "clientId", "clientSecret", "issuer"]
+        },
+        "GCPIAPIdentityProviderConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "provider": {
+                    "const": "gcp-iap"
+                },
+                "displayName": {
+                    "type": "string",
+                    "description": "Optional human-readable label shown on the login screen. Defaults to 'Google Cloud IAP'."
+                },
+                "purpose": {
+                    "const": "sso"
+                },
+                "audience": {
+                    "$ref": "./shared.json#/definitions/Token"
+                }
+            },
+            "required": ["provider", "purpose", "audience"]
+        },
+        "BitbucketCloudIdentityProviderConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "provider": {
+                    "const": "bitbucket-cloud"
+                },
+                "displayName": {
+                    "type": "string",
+                    "description": "Optional human-readable label shown on the login screen and account settings. Defaults to 'Bitbucket Cloud'."
+                },
+                "purpose": {
+                    "enum": ["sso", "account_linking"]
+                },
+                "clientId": {
+                    "$ref": "./shared.json#/definitions/Token"
+                },
+                "clientSecret": {
+                    "$ref": "./shared.json#/definitions/Token"
+                },
+                "accountLinkingRequired": {
+                    "type": "boolean",
+                    "default": false
+                }
+            },
+            "required": ["provider", "purpose", "clientId", "clientSecret"]
+        },
+        "AuthentikIdentityProviderConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "provider": {
+                    "const": "authentik"
+                },
+                "displayName": {
+                    "type": "string",
+                    "description": "Optional human-readable label shown on the login screen. Defaults to 'Authentik'."
+                },
+                "purpose": {
+                    "const": "sso"
+                },
+                "clientId": {
+                    "$ref": "./shared.json#/definitions/Token"
+                },
+                "clientSecret": {
+                    "$ref": "./shared.json#/definitions/Token"
+                },
+                "issuer": {
+                    "$ref": "./shared.json#/definitions/Token"
+                }
+            },
+            "required": ["provider", "purpose", "clientId", "clientSecret", "issuer"]
+        },
+        "JumpCloudIdentityProviderConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "provider": {
+                    "const": "jumpcloud"
+                },
+                "displayName": {
+                    "type": "string",
+                    "description": "Optional human-readable label shown on the login screen. Defaults to 'JumpCloud'."
+                },
+                "purpose": {
+                    "const": "sso"
+                },
+                "clientId": {
+                    "$ref": "./shared.json#/definitions/Token"
+                },
+                "clientSecret": {
+                    "$ref": "./shared.json#/definitions/Token"
+                },
+                "issuer": {
+                    "$ref": "./shared.json#/definitions/Token"
+                }
+            },
+            "required": ["provider", "purpose", "clientId", "clientSecret", "issuer"]
+        },
+        "IdiraIdentityProviderConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "provider": {
+                    "const": "idira"
+                },
+                "displayName": {
+                    "type": "string",
+                    "description": "Optional human-readable label shown on the login screen. Defaults to 'Idira'."
+                },
+                "purpose": {
+                    "const": "sso"
+                },
+                "clientId": {
+                    "$ref": "./shared.json#/definitions/Token"
+                },
+                "clientSecret": {
+                    "$ref": "./shared.json#/definitions/Token"
+                },
+                "issuer": {
+                    "$ref": "./shared.json#/definitions/Token"
+                }
+            },
+            "required": ["provider", "purpose", "clientId", "clientSecret", "issuer"]
+        },
+        "BitbucketServerIdentityProviderConfig": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "provider": {
+                    "const": "bitbucket-server"
+                },
+                "displayName": {
+                    "type": "string",
+                    "description": "Optional human-readable label shown on the login screen and account settings. Defaults to 'Bitbucket Server'."
+                },
+                "purpose": {
+                    "enum": ["sso", "account_linking"]
+                },
+                "clientId": {
+                    "$ref": "./shared.json#/definitions/Token"
+                },
+                "clientSecret": {
+                    "$ref": "./shared.json#/definitions/Token"
+                },
+                "baseUrl": {
+                    "type": "string",
+                    "description": "The URL of the Bitbucket Server/Data Center host.",
+                    "examples": ["https://bitbucket.example.com"],
+                    "pattern": "^https?:\\/\\/[^\\s/$.?#].[^\\s]*$"
+                },
+                "accountLinkingRequired": {
+                    "type": "boolean",
+                    "default": false
+                }
+            },
+            "required": ["provider", "purpose", "clientId", "clientSecret", "baseUrl"]
+        }
+    },
+    "oneOf": [
+        {
+            "$ref": "#/definitions/AzureDevOpsIdentityProviderConfig"
+        },
+        {
+            "$ref": "#/definitions/GitHubIdentityProviderConfig"
+        },
+        {
+            "$ref": "#/definitions/GitLabIdentityProviderConfig"
+        },
+        {
+            "$ref": "#/definitions/GoogleIdentityProviderConfig"
+        },
+        {
+            "$ref": "#/definitions/OktaIdentityProviderConfig"
+        },
+        {
+            "$ref": "#/definitions/KeycloakIdentityProviderConfig"
+        },
+        {
+            "$ref": "#/definitions/MicrosoftEntraIDIdentityProviderConfig"
+        },
+        {
+            "$ref": "#/definitions/GCPIAPIdentityProviderConfig"
+        },
+        {
+            "$ref": "#/definitions/AuthentikIdentityProviderConfig"
+        },
+        {
+            "$ref": "#/definitions/BitbucketCloudIdentityProviderConfig"
+        },
+        {
+            "$ref": "#/definitions/JumpCloudIdentityProviderConfig"
+        },
+        {
+            "$ref": "#/definitions/IdiraIdentityProviderConfig"
+        },
+        {
+            "$ref": "#/definitions/BitbucketServerIdentityProviderConfig"
+        }
+    ]
+}

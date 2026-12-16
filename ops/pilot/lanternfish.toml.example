@@ -1,0 +1,206 @@
+# lanternfish: GitLab + OIDC configuration template
+#
+# One process with every role, one self-managed GitLab, OIDC sign-in, the web
+# UI on and ranked order by default. Written for ops/quickstart/compose.deploy.yaml:
+#
+#   /etc/lanternfish/   LF_ETC, read-only: this file (as lanternfish.toml),
+#                       the TLS certificate and any CA bundles
+#   /run/secrets/       LF_SECRETS, read-only: every secret, one file each,
+#                       owned by uid 10001, mode 0600, in a directory that
+#                       group and others cannot write
+#   /var/lib/lanternfish  the `data` volume
+#
+# Replace every upper-case marker in angle brackets, then run check-config before the first start
+# (compose.deploy.yaml's `check` service does it on every start). The file is
+# deliberately not valid TOML until `<DISK_FLOOR_GB>` is replaced.
+#
+# Secret files expected under /run/secrets/ (names only; never put a value in
+# this file):
+#   tls.key            the private key of the certificate below
+#   ops.token          the operator listener's bearer token (random, 32 bytes)
+#   ui-client.secret   the web UI's OIDC client secret
+#   gitlab.token       the GitLab sync administrator's personal access token
+#
+# Keys are checked against the config structs at the deployed commit; the full
+# list is docs/reference-config.md, the reasoning docs/operator-guide.md.
+
+data_dir = "/var/lib/lanternfish"
+roles = ["sync", "index", "serve"]
+
+# ---------------------------------------------------------------------------
+# Query listener: TLS terminated by the daemon (TLS 1.3 only), on the port
+# compose.deploy.yaml publishes at LF_LISTEN. Agents and browsers must trust
+# the certificate's CA, and it must name <PUBLIC_HOST>.
+# With the web UI on, /mcp also accepts the UI's public host, so
+# `allowed_hosts` is needed only for a second name agents use.
+[serve]
+listen = "0.0.0.0:18765"
+transport = "tls"
+# allowed_hosts = ["<OTHER_AGENT_HOST>"]
+
+[serve.tls]
+cert_file = "/etc/lanternfish/tls.crt"   # full chain, PEM; replacing it needs a restart
+key_file = "/run/secrets/tls.key"        # 0600: checked like a secret
+
+# ---------------------------------------------------------------------------
+# Web UI (D83: on), signing people in with the IdP below (authorization code
+# with PKCE S256). Register a confidential web client at the IdP with:
+#   redirect URI              https://<PUBLIC_HOST>/auth/callback
+#   post-logout redirect URI  https://<PUBLIC_HOST>/login?signed_out=1
+# and give its tokens the `audience` below (guide §4.5, "IdP setup for the UI").
+# A proxy in front must pass Host through unchanged.
+[serve.ui]
+enabled = true
+public_url = "https://<PUBLIC_HOST>"
+
+[serve.ui.oidc]
+client_id = "<UI_CLIENT_ID>"
+client_secret = "file:/run/secrets/ui-client.secret"
+# `openid` lets lanternfish check a fresh sign-in after a sign-out and offer
+# the IdP sign-out. Add whatever scope makes the IdP put `audience` into the
+# UI's access tokens (Keycloak: a client scope with an Audience mapper).
+scopes = ["openid", "profile", "<UI_AUDIENCE_SCOPE>"]
+# pkce_s256_confirmed = true   # only if the IdP's discovery omits S256 (Entra)
+
+# ---------------------------------------------------------------------------
+# Ranked order (on in this template; D53: the profile stays
+# `auto`, so `profile` is not set). `enabled` is already true by default.
+# Under `auto`, the strict/open label on ranked answers can change when a
+# repository the reader cannot see becomes searchable: guide §4.5, "Ranked
+# order on the search page", and §3.5. `profile = "strict"` removes that
+# signal; changing it is an operator decision.
+[serve.rank]
+default_order = "rank"
+
+# ---------------------------------------------------------------------------
+# Operator listener: /healthz, /readyz, /metrics. On loopback inside the
+# container, so the image's HEALTHCHECK reaches it and nothing outside does.
+# To scrape /metrics from the host, move it to a private address with
+# `transport = "tls"` (it reuses [serve.tls]) and publish its port.
+[ops]
+listen = "127.0.0.1:18766"
+token = "file:/run/secrets/ops.token"
+
+# ---------------------------------------------------------------------------
+# Identity: OIDC access tokens (JWT, RS256/ES256) from your IdP.
+# The IdP has not been tested live with GitLab linking. GitLab itself issues
+# opaque OAuth tokens and cannot be the IdP directly.
+[auth]
+mode = "oidc"
+
+[auth.oidc]
+# Byte for byte the `iss` of the tokens (a trailing slash matters).
+issuer = "<IDP_ISSUER_URL>"
+# What the IdP puts into access tokens' `aud` for lanternfish (a resource
+# identifier, never the agents' client id): the MCP URL agents use, the
+# same as `resource`. MCP clients that follow the protected-resource
+# metadata ask for a token for `resource` (RFC 8707); lanternfish accepts
+# only tokens whose `aud` holds `audience`, so the two are equal here. The
+# IdP must put this URL into `aud` of the UI's and the agents' access
+# tokens (Keycloak: an Audience mapper with this URL as the custom
+# audience, on a client scope the clients get, access token only. Keycloak
+# 26.5.2 ignores RFC 8707's `resource` parameter: it neither refuses it nor
+# puts it into `aud`, so the mapper alone supplies it (seen on R63's stand,
+# password grant only; other IdPs may differ). guide §4.3.
+audience = "https://<PUBLIC_HOST>/mcp"
+resource = "https://<PUBLIC_HOST>/mcp"
+# Recommended when the IdP issues azp: list the UI and every approved agent
+# client ID. With this enabled, tokens missing azp are refused.
+# azp_allowlist = ["<UI_CLIENT_ID>", "<AGENT_CLIENT_ID>"]
+# An immutable, never-reassigned user id (guide §4.3 table): Keycloak and
+# Google `sub`, Okta `uid`, Entra `oid`. Never email, a username or a login;
+# check-config refuses the usual ones. At Entra, `sub` is pairwise per client:
+# it splits one person across the UI and agents. Use `oid`.
+principal_claim = "<PRINCIPAL_CLAIM>"
+principal_prefix = "oidc:"
+display_claim = "preferred_username"   # the UI header only; never an identity
+# The IdP's private CA, if its TLS certificate is not publicly trusted; only
+# this CA is then trusted for discovery, keys and the token endpoint. Remove
+# the line if the IdP's certificate is publicly trusted (a missing file is
+# refused).
+ca_file = "/etc/lanternfish/idp-ca.pem"
+# Only members of one IdP group may use lanternfish at all. Without this
+# line, anyone who can get a token for `audience` from the IdP can use
+# lanternfish and see the names of public projects. Removing it is a
+# deliberate choice, not a default.
+require_claims = { groups = { contains = "<ACCESS_GROUP>" } }
+
+# Person-to-GitLab linking, primary path: the IdP puts each person's numeric
+# GitLab user id (GET /api/v4/users?username=<name> -> id) into a claim that
+# only IdP administrators can set (Keycloak: a user attribute the user
+# profile marks admin-editable, with a mapper into access tokens). Whoever
+# can edit it can read as another GitLab account. Tokens must carry `iat`.
+[auth.oidc.link_claims]
+gitlab = { claim = "<GITLAB_ID_CLAIM>" }
+
+# ---------------------------------------------------------------------------
+# The GitLab host (one, self-managed; gitlab.com is not supported). base_url
+# is the bare https origin: an instance under a relative URL root is refused.
+[[host]]
+id = "gitlab"
+kind = "gitlab"
+display = "GitLab"
+base_url = "https://<GITLAB_HOST>"
+ca_file = "/etc/lanternfish/gitlab-ca.pem"   # remove if GitLab's certificate is publicly trusted
+# GitLab uses polling. check-config refuses webhooks = true.
+webhooks = false
+
+# A personal access token of a dedicated GitLab administrator with no project
+# or group memberships, scopes exactly read_api, read_repository and sudo,
+# plus admin_mode if the instance has Admin Mode on. Set an expiry and rotate
+# it before it passes (an expired token stops every update; S1).
+#
+# What this token reaches: with sudo, read_api and read_repository it can act
+# as any user and read every project and every user's data on the instance.
+# /run/secrets/gitlab.token is therefore read access to the whole GitLab, and
+# whoever takes over the daemon host gets all of its source code. So:
+# - give it an expiry no later than the deployment's end;
+# - treat the host and the file like a GitLab administrator credential: mode
+#   0400, owned by the daemon's user (uid 10001), never in a backup or an
+#   image;
+# - watch GitLab's audit log for this token's use from anywhere but the
+#   daemon.
+[host.sync_identity]
+cred_kind = "pat"
+secret = "file:/run/secrets/gitlab.token"
+scopes = ["read_api", "read_repository", "sudo"]   # + "admin_mode" with Admin Mode
+
+# Rate limits default to GitLab's documented ones; raise them only if the
+# instance's own limits were raised (guide §2.2.2).
+# [host.gitlab]
+# members_per_minute = 200
+# projects_per_10min = 2000
+# project_gets_per_minute = 400
+# api_per_hour = 36000
+
+# Person-to-GitLab linking, alternative path: operator links in this file,
+# applied only when the process restarts (guide §1.4, §4.4). Use it if the
+# IdP cannot carry an administrator-only claim. An operator link wins over an
+# IdP claim for the same GitLab account.
+# [[principal]]
+# id = "oidc:<PRINCIPAL_CLAIM_VALUE>"   # the person's name goes in a comment, never in the id
+# links = { gitlab = { id = "<GITLAB_USER_ID>" } }
+
+# ---------------------------------------------------------------------------
+# Permission freshness (S4). With no webhooks, a removed membership or a
+# blocked account is seen at the next sweep or user round: these intervals
+# plus one round. 300 s is the starting point; the real revocation bound is
+# measured on the stand (a round's `age_ms` on the `gitlab_user_round` log
+# line) and then written into your revocation terms. While sync fails, access
+# lasts until `max_staleness_s`; after it every repository is refused,
+# public ones too (an outage, not a leak).
+[perms]
+repo_sweep_interval_s = 300
+user_sync_interval_s = 300
+max_staleness_s = 14400
+
+# ---------------------------------------------------------------------------
+[index]
+# Free space (GB) the index role keeps on the data volume; a build that
+# would cross it is skipped and reported. Size it for your volume
+# from the dry run. Under Docker Desktop the check sees the Linux VM's disk,
+# not the build machine's.
+disk_floor_gb = <DISK_FLOOR_GB>
+
+# Syntactic navigation (`[index.nav]`) is left at its shipped default: off.
+# The lf_nav_* tools are then not listed.

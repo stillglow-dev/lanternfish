@@ -1,0 +1,3680 @@
+{
+ "accounts": {
+  "alice": 11,
+  "bob": 12,
+  "carol": 13,
+  "dave": 14,
+  "erin": 15,
+  "frank": 16,
+  "sync-bot": 9
+ },
+ "exchanges": [
+  {
+   "body": [
+    {
+     "archived": false,
+     "clone_url": "https://evil.example.test/x.git",
+     "default_branch": "main",
+     "disabled": false,
+     "fork": false,
+     "full_name": "acme/app",
+     "html_url": "https://evil.example.test/x",
+     "id": 1001,
+     "name": "app",
+     "node_id": "R_1001",
+     "owner": {
+      "id": 100,
+      "login": "acme",
+      "type": "Organization"
+     },
+     "permissions": {
+      "admin": false,
+      "maintain": false,
+      "pull": true,
+      "push": false,
+      "triage": false
+     },
+     "private": true,
+     "pushed_at": "2026-11-30T12:00:00Z",
+     "updated_at": "2026-11-30T12:00:00Z",
+     "visibility": "private"
+    },
+    {
+     "archived": false,
+     "clone_url": "https://evil.example.test/x.git",
+     "default_branch": "main",
+     "disabled": false,
+     "fork": false,
+     "full_name": "acme/site",
+     "html_url": "https://evil.example.test/x",
+     "id": 1002,
+     "name": "site",
+     "node_id": "R_1002",
+     "owner": {
+      "id": 100,
+      "login": "acme",
+      "type": "Organization"
+     },
+     "permissions": {
+      "admin": false,
+      "maintain": false,
+      "pull": true,
+      "push": false,
+      "triage": false
+     },
+     "private": false,
+     "pushed_at": "2026-11-30T12:00:00Z",
+     "updated_at": "2026-11-30T12:00:00Z",
+     "visibility": "public"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/organizations/100/repos?type=all&sort=created&direction=asc&per_page=2&page=2>; rel=\"next\", <https://api.github.example.test/organizations/100/repos?type=all&sort=created&direction=asc&per_page=2&page=3>; rel=\"last\""
+   },
+   "method": "GET",
+   "path": "/orgs/acme/repos?type=all&sort=created&direction=asc&per_page=2&page=1",
+   "provenance": "docs-example",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": [
+    {
+     "archived": false,
+     "clone_url": "https://evil.example.test/x.git",
+     "default_branch": "main",
+     "disabled": false,
+     "fork": false,
+     "full_name": "acme/handbook",
+     "html_url": "https://evil.example.test/x",
+     "id": 1003,
+     "name": "handbook",
+     "node_id": "R_1003",
+     "owner": {
+      "id": 100,
+      "login": "acme",
+      "type": "Organization"
+     },
+     "permissions": {
+      "admin": false,
+      "maintain": false,
+      "pull": true,
+      "push": false,
+      "triage": false
+     },
+     "private": true,
+     "pushed_at": "2026-11-30T12:00:00Z",
+     "updated_at": "2026-11-30T12:00:00Z",
+     "visibility": "internal"
+    },
+    {
+     "archived": true,
+     "clone_url": "https://evil.example.test/x.git",
+     "default_branch": "main",
+     "disabled": false,
+     "fork": false,
+     "full_name": "acme/old",
+     "html_url": "https://evil.example.test/x",
+     "id": 1004,
+     "name": "old",
+     "node_id": "R_1004",
+     "owner": {
+      "id": 100,
+      "login": "acme",
+      "type": "Organization"
+     },
+     "permissions": {
+      "admin": false,
+      "maintain": false,
+      "pull": true,
+      "push": false,
+      "triage": false
+     },
+     "private": false,
+     "pushed_at": "2026-11-30T12:00:00Z",
+     "updated_at": "2026-11-30T12:00:00Z",
+     "visibility": "public"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/organizations/100/repos?type=all&sort=created&direction=asc&per_page=2&page=3>; rel=\"next\", <https://api.github.example.test/organizations/100/repos?type=all&sort=created&direction=asc&per_page=2&page=3>; rel=\"last\", <https://api.github.example.test/organizations/100/repos?type=all&sort=created&direction=asc&per_page=2&page=1>; rel=\"prev\", <https://api.github.example.test/organizations/100/repos?type=all&sort=created&direction=asc&per_page=2&page=1>; rel=\"first\""
+   },
+   "method": "GET",
+   "path": "/orgs/acme/repos?type=all&sort=created&direction=asc&per_page=2&page=2",
+   "provenance": "docs-example",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": [
+    {
+     "archived": false,
+     "clone_url": "https://evil.example.test/x.git",
+     "default_branch": "main",
+     "disabled": true,
+     "fork": false,
+     "full_name": "acme/frozen",
+     "html_url": "https://evil.example.test/x",
+     "id": 1005,
+     "name": "frozen",
+     "node_id": "R_1005",
+     "owner": {
+      "id": 100,
+      "login": "acme",
+      "type": "Organization"
+     },
+     "permissions": {
+      "admin": false,
+      "maintain": false,
+      "pull": true,
+      "push": false,
+      "triage": false
+     },
+     "private": true,
+     "pushed_at": "2026-11-30T12:00:00Z",
+     "updated_at": "2026-11-30T12:00:00Z",
+     "visibility": "private"
+    },
+    {
+     "archived": false,
+     "clone_url": "https://evil.example.test/x.git",
+     "default_branch": "main",
+     "disabled": false,
+     "fork": true,
+     "full_name": "acme/app-fork",
+     "html_url": "https://evil.example.test/x",
+     "id": 1006,
+     "name": "app-fork",
+     "node_id": "R_1006",
+     "owner": {
+      "id": 100,
+      "login": "acme",
+      "type": "Organization"
+     },
+     "permissions": {
+      "admin": false,
+      "maintain": false,
+      "pull": true,
+      "push": false,
+      "triage": false
+     },
+     "private": true,
+     "pushed_at": "2026-11-30T12:00:00Z",
+     "updated_at": "2026-11-30T12:00:00Z",
+     "visibility": "private"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/organizations/100/repos?type=all&sort=created&direction=asc&per_page=2&page=2>; rel=\"prev\", <https://api.github.example.test/organizations/100/repos?type=all&sort=created&direction=asc&per_page=2&page=1>; rel=\"first\""
+   },
+   "method": "GET",
+   "path": "/orgs/acme/repos?type=all&sort=created&direction=asc&per_page=2&page=3",
+   "provenance": "docs-example",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": [
+    {
+     "archived": false,
+     "clone_url": "https://evil.example.test/x.git",
+     "default_branch": "main",
+     "disabled": false,
+     "fork": false,
+     "full_name": "tools/lib",
+     "html_url": "https://evil.example.test/x",
+     "id": 2001,
+     "name": "lib",
+     "node_id": "R_2001",
+     "owner": {
+      "id": 200,
+      "login": "tools",
+      "type": "Organization"
+     },
+     "permissions": {
+      "admin": false,
+      "maintain": false,
+      "pull": true,
+      "push": false,
+      "triage": false
+     },
+     "private": true,
+     "pushed_at": "2026-11-30T12:00:00Z",
+     "updated_at": "2026-11-30T12:00:00Z",
+     "visibility": "private"
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/orgs/tools/repos?type=all&sort=created&direction=asc&per_page=2&page=1",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": {
+    "id": 100,
+    "login": "acme",
+    "node_id": "O_100"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/orgs/acme",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": {
+    "id": 100,
+    "login": "acme",
+    "node_id": "O_100"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/orgs/acme",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "inst-acme"
+  },
+  {
+   "body": {
+    "id": 200,
+    "login": "tools",
+    "node_id": "O_200"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/orgs/tools",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": {
+    "id": 200,
+    "login": "tools",
+    "node_id": "O_200"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/orgs/tools",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "inst-tools"
+  },
+  {
+   "body": {
+    "repositories": [
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/x.git",
+      "default_branch": "main",
+      "disabled": false,
+      "fork": false,
+      "full_name": "acme/app",
+      "html_url": "https://evil.example.test/x",
+      "id": 1001,
+      "name": "app",
+      "node_id": "R_1001",
+      "owner": {
+       "id": 100,
+       "login": "acme",
+       "type": "Organization"
+      },
+      "permissions": {
+       "admin": false,
+       "maintain": false,
+       "pull": true,
+       "push": false,
+       "triage": false
+      },
+      "private": true,
+      "pushed_at": "2026-11-30T12:00:00Z",
+      "updated_at": "2026-11-30T12:00:00Z",
+      "visibility": "private"
+     },
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/x.git",
+      "default_branch": "main",
+      "disabled": false,
+      "fork": false,
+      "full_name": "acme/site",
+      "html_url": "https://evil.example.test/x",
+      "id": 1002,
+      "name": "site",
+      "node_id": "R_1002",
+      "owner": {
+       "id": 100,
+       "login": "acme",
+       "type": "Organization"
+      },
+      "permissions": {
+       "admin": false,
+       "maintain": false,
+       "pull": true,
+       "push": false,
+       "triage": false
+      },
+      "private": false,
+      "pushed_at": "2026-11-30T12:00:00Z",
+      "updated_at": "2026-11-30T12:00:00Z",
+      "visibility": "public"
+     }
+    ],
+    "repository_selection": "all",
+    "total_count": 6
+   },
+   "headers": {
+    "link": "<https://api.github.example.test/installation/repositories?per_page=2&page=2>; rel=\"next\", <https://api.github.example.test/installation/repositories?per_page=2&page=3>; rel=\"last\""
+   },
+   "method": "GET",
+   "path": "/installation/repositories?per_page=2&page=1",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "inst-acme"
+  },
+  {
+   "body": {
+    "repositories": [
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/x.git",
+      "default_branch": "main",
+      "disabled": false,
+      "fork": false,
+      "full_name": "acme/handbook",
+      "html_url": "https://evil.example.test/x",
+      "id": 1003,
+      "name": "handbook",
+      "node_id": "R_1003",
+      "owner": {
+       "id": 100,
+       "login": "acme",
+       "type": "Organization"
+      },
+      "permissions": {
+       "admin": false,
+       "maintain": false,
+       "pull": true,
+       "push": false,
+       "triage": false
+      },
+      "private": true,
+      "pushed_at": "2026-11-30T12:00:00Z",
+      "updated_at": "2026-11-30T12:00:00Z",
+      "visibility": "internal"
+     },
+     {
+      "archived": true,
+      "clone_url": "https://evil.example.test/x.git",
+      "default_branch": "main",
+      "disabled": false,
+      "fork": false,
+      "full_name": "acme/old",
+      "html_url": "https://evil.example.test/x",
+      "id": 1004,
+      "name": "old",
+      "node_id": "R_1004",
+      "owner": {
+       "id": 100,
+       "login": "acme",
+       "type": "Organization"
+      },
+      "permissions": {
+       "admin": false,
+       "maintain": false,
+       "pull": true,
+       "push": false,
+       "triage": false
+      },
+      "private": false,
+      "pushed_at": "2026-11-30T12:00:00Z",
+      "updated_at": "2026-11-30T12:00:00Z",
+      "visibility": "public"
+     }
+    ],
+    "repository_selection": "all",
+    "total_count": 6
+   },
+   "headers": {
+    "link": "<https://api.github.example.test/installation/repositories?per_page=2&page=3>; rel=\"next\", <https://api.github.example.test/installation/repositories?per_page=2&page=3>; rel=\"last\", <https://api.github.example.test/installation/repositories?per_page=2&page=1>; rel=\"prev\", <https://api.github.example.test/installation/repositories?per_page=2&page=1>; rel=\"first\""
+   },
+   "method": "GET",
+   "path": "/installation/repositories?per_page=2&page=2",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "inst-acme"
+  },
+  {
+   "body": {
+    "repositories": [
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/x.git",
+      "default_branch": "main",
+      "disabled": true,
+      "fork": false,
+      "full_name": "acme/frozen",
+      "html_url": "https://evil.example.test/x",
+      "id": 1005,
+      "name": "frozen",
+      "node_id": "R_1005",
+      "owner": {
+       "id": 100,
+       "login": "acme",
+       "type": "Organization"
+      },
+      "permissions": {
+       "admin": false,
+       "maintain": false,
+       "pull": true,
+       "push": false,
+       "triage": false
+      },
+      "private": true,
+      "pushed_at": "2026-11-30T12:00:00Z",
+      "updated_at": "2026-11-30T12:00:00Z",
+      "visibility": "private"
+     },
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/x.git",
+      "default_branch": "main",
+      "disabled": false,
+      "fork": true,
+      "full_name": "acme/app-fork",
+      "html_url": "https://evil.example.test/x",
+      "id": 1006,
+      "name": "app-fork",
+      "node_id": "R_1006",
+      "owner": {
+       "id": 100,
+       "login": "acme",
+       "type": "Organization"
+      },
+      "permissions": {
+       "admin": false,
+       "maintain": false,
+       "pull": true,
+       "push": false,
+       "triage": false
+      },
+      "private": true,
+      "pushed_at": "2026-11-30T12:00:00Z",
+      "updated_at": "2026-11-30T12:00:00Z",
+      "visibility": "private"
+     }
+    ],
+    "repository_selection": "all",
+    "total_count": 6
+   },
+   "headers": {
+    "link": "<https://api.github.example.test/installation/repositories?per_page=2&page=2>; rel=\"prev\", <https://api.github.example.test/installation/repositories?per_page=2&page=1>; rel=\"first\""
+   },
+   "method": "GET",
+   "path": "/installation/repositories?per_page=2&page=3",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "inst-acme"
+  },
+  {
+   "body": {
+    "repositories": [
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/x.git",
+      "default_branch": "main",
+      "disabled": false,
+      "fork": false,
+      "full_name": "acme/app",
+      "html_url": "https://evil.example.test/x",
+      "id": 1001,
+      "name": "app",
+      "node_id": "R_1001",
+      "owner": {
+       "id": 100,
+       "login": "acme",
+       "type": "Organization"
+      },
+      "permissions": {
+       "admin": false,
+       "maintain": false,
+       "pull": true,
+       "push": false,
+       "triage": false
+      },
+      "private": true,
+      "pushed_at": "2026-11-30T12:00:00Z",
+      "updated_at": "2026-11-30T12:00:00Z",
+      "visibility": "private"
+     }
+    ],
+    "repository_selection": "all",
+    "total_count": 6
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/installation/repositories?per_page=1&page=1",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "inst-acme"
+  },
+  {
+   "body": {
+    "repositories": [
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/x.git",
+      "default_branch": "main",
+      "disabled": false,
+      "fork": false,
+      "full_name": "tools/lib",
+      "html_url": "https://evil.example.test/x",
+      "id": 2001,
+      "name": "lib",
+      "node_id": "R_2001",
+      "owner": {
+       "id": 200,
+       "login": "tools",
+       "type": "Organization"
+      },
+      "permissions": {
+       "admin": false,
+       "maintain": false,
+       "pull": true,
+       "push": false,
+       "triage": false
+      },
+      "private": true,
+      "pushed_at": "2026-11-30T12:00:00Z",
+      "updated_at": "2026-11-30T12:00:00Z",
+      "visibility": "private"
+     }
+    ],
+    "repository_selection": "all",
+    "total_count": 1
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/installation/repositories?per_page=2&page=1",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "inst-tools"
+  },
+  {
+   "body": {
+    "repositories": [
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/x.git",
+      "default_branch": "main",
+      "disabled": false,
+      "fork": false,
+      "full_name": "tools/lib",
+      "html_url": "https://evil.example.test/x",
+      "id": 2001,
+      "name": "lib",
+      "node_id": "R_2001",
+      "owner": {
+       "id": 200,
+       "login": "tools",
+       "type": "Organization"
+      },
+      "permissions": {
+       "admin": false,
+       "maintain": false,
+       "pull": true,
+       "push": false,
+       "triage": false
+      },
+      "private": true,
+      "pushed_at": "2026-11-30T12:00:00Z",
+      "updated_at": "2026-11-30T12:00:00Z",
+      "visibility": "private"
+     }
+    ],
+    "repository_selection": "all",
+    "total_count": 1
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/installation/repositories?per_page=1&page=1",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "inst-tools"
+  },
+  {
+   "body": {
+    "account": {
+     "id": 100,
+     "login": "acme",
+     "type": "Organization"
+    },
+    "app_id": 77,
+    "app_slug": "lanternfish-test",
+    "events": [],
+    "id": 501,
+    "permissions": {
+     "contents": "read",
+     "members": "read",
+     "metadata": "read",
+     "pull_requests": "read"
+    },
+    "repository_selection": "all",
+    "suspended_at": null,
+    "target_type": "Organization"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/orgs/acme/installation",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "app"
+  },
+  {
+   "body": {
+    "expires_at": "2027-01-15T09:00:00Z",
+    "permissions": {
+     "contents": "read",
+     "members": "read",
+     "metadata": "read"
+    },
+    "repository_selection": "all",
+    "token": "ghs_acme-token"
+   },
+   "headers": {},
+   "method": "POST",
+   "path": "/app/installations/501/access_tokens",
+   "provenance": "docs",
+   "status": 201,
+   "sudo": "app"
+  },
+  {
+   "body": {
+    "account": {
+     "id": 200,
+     "login": "tools",
+     "type": "Organization"
+    },
+    "app_id": 77,
+    "app_slug": "lanternfish-test",
+    "events": [],
+    "id": 502,
+    "permissions": {
+     "contents": "read",
+     "members": "read",
+     "metadata": "read",
+     "pull_requests": "read"
+    },
+    "repository_selection": "all",
+    "suspended_at": null,
+    "target_type": "Organization"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/orgs/tools/installation",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "app"
+  },
+  {
+   "body": {
+    "expires_at": "2027-01-15T09:00:00Z",
+    "permissions": {
+     "contents": "read",
+     "members": "read",
+     "metadata": "read"
+    },
+    "repository_selection": "all",
+    "token": "ghs_tools-token"
+   },
+   "headers": {},
+   "method": "POST",
+   "path": "/app/installations/502/access_tokens",
+   "provenance": "docs",
+   "status": 201,
+   "sudo": "app"
+  },
+  {
+   "body": {
+    "archived": false,
+    "clone_url": "https://evil.example.test/x.git",
+    "default_branch": "main",
+    "disabled": false,
+    "fork": false,
+    "full_name": "acme/app",
+    "html_url": "https://evil.example.test/x",
+    "id": 1001,
+    "name": "app",
+    "node_id": "R_1001",
+    "owner": {
+     "id": 100,
+     "login": "acme",
+     "type": "Organization"
+    },
+    "permissions": {
+     "admin": false,
+     "maintain": false,
+     "pull": true,
+     "push": false,
+     "triage": false
+    },
+    "private": true,
+    "pushed_at": "2026-11-30T12:00:00Z",
+    "updated_at": "2026-11-30T12:00:00Z",
+    "visibility": "private"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/repos/acme/app",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": {
+    "archived": false,
+    "clone_url": "https://evil.example.test/x.git",
+    "default_branch": "main",
+    "disabled": false,
+    "fork": true,
+    "full_name": "acme/app-fork",
+    "html_url": "https://evil.example.test/x",
+    "id": 1006,
+    "name": "app-fork",
+    "node_id": "R_1006",
+    "owner": {
+     "id": 100,
+     "login": "acme",
+     "type": "Organization"
+    },
+    "parent": {
+     "full_name": "acme/app",
+     "id": 1001,
+     "name": "app",
+     "owner": {
+      "id": 100,
+      "login": "acme",
+      "type": "Organization"
+     }
+    },
+    "permissions": {
+     "admin": false,
+     "maintain": false,
+     "pull": true,
+     "push": false,
+     "triage": false
+    },
+    "private": true,
+    "pushed_at": "2026-11-30T12:00:00Z",
+    "updated_at": "2026-11-30T12:00:00Z",
+    "visibility": "private"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/repos/acme/app-fork",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": {
+    "archived": false,
+    "clone_url": "https://evil.example.test/x.git",
+    "default_branch": "main",
+    "disabled": false,
+    "fork": false,
+    "full_name": "acme/site",
+    "html_url": "https://evil.example.test/x",
+    "id": 1002,
+    "name": "site",
+    "node_id": "R_1002",
+    "owner": {
+     "id": 100,
+     "login": "acme",
+     "type": "Organization"
+    },
+    "permissions": {
+     "admin": false,
+     "maintain": false,
+     "pull": true,
+     "push": false,
+     "triage": false
+    },
+    "private": false,
+    "pushed_at": "2026-11-30T12:00:00Z",
+    "updated_at": "2026-11-30T12:00:00Z",
+    "visibility": "public"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/repos/acme/site",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": {
+    "archived": false,
+    "clone_url": "https://evil.example.test/x.git",
+    "default_branch": "main",
+    "disabled": false,
+    "fork": false,
+    "full_name": "acme/handbook",
+    "html_url": "https://evil.example.test/x",
+    "id": 1003,
+    "name": "handbook",
+    "node_id": "R_1003",
+    "owner": {
+     "id": 100,
+     "login": "acme",
+     "type": "Organization"
+    },
+    "permissions": {
+     "admin": false,
+     "maintain": false,
+     "pull": true,
+     "push": false,
+     "triage": false
+    },
+    "private": true,
+    "pushed_at": "2026-11-30T12:00:00Z",
+    "updated_at": "2026-11-30T12:00:00Z",
+    "visibility": "internal"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/repos/acme/handbook",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": {
+    "archived": true,
+    "clone_url": "https://evil.example.test/x.git",
+    "default_branch": "main",
+    "disabled": false,
+    "fork": false,
+    "full_name": "acme/old",
+    "html_url": "https://evil.example.test/x",
+    "id": 1004,
+    "name": "old",
+    "node_id": "R_1004",
+    "owner": {
+     "id": 100,
+     "login": "acme",
+     "type": "Organization"
+    },
+    "permissions": {
+     "admin": false,
+     "maintain": false,
+     "pull": true,
+     "push": false,
+     "triage": false
+    },
+    "private": false,
+    "pushed_at": "2026-11-30T12:00:00Z",
+    "updated_at": "2026-11-30T12:00:00Z",
+    "visibility": "public"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/repos/acme/old",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": {
+    "archived": false,
+    "clone_url": "https://evil.example.test/x.git",
+    "default_branch": "main",
+    "disabled": true,
+    "fork": false,
+    "full_name": "acme/frozen",
+    "html_url": "https://evil.example.test/x",
+    "id": 1005,
+    "name": "frozen",
+    "node_id": "R_1005",
+    "owner": {
+     "id": 100,
+     "login": "acme",
+     "type": "Organization"
+    },
+    "permissions": {
+     "admin": false,
+     "maintain": false,
+     "pull": true,
+     "push": false,
+     "triage": false
+    },
+    "private": true,
+    "pushed_at": "2026-11-30T12:00:00Z",
+    "updated_at": "2026-11-30T12:00:00Z",
+    "visibility": "private"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/repos/acme/frozen",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": {
+    "documentation_url": "https://docs.github.com/rest",
+    "message": "Not Found"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/repos/acme/gone",
+   "provenance": "docs",
+   "status": 404,
+   "sudo": "pat"
+  },
+  {
+   "body": {
+    "archived": false,
+    "clone_url": "https://evil.example.test/x.git",
+    "default_branch": "main",
+    "disabled": false,
+    "fork": false,
+    "full_name": "acme/app",
+    "html_url": "https://evil.example.test/x",
+    "id": 1001,
+    "name": "app",
+    "node_id": "R_1001",
+    "owner": {
+     "id": 100,
+     "login": "acme",
+     "type": "Organization"
+    },
+    "permissions": {
+     "admin": false,
+     "maintain": false,
+     "pull": true,
+     "push": false,
+     "triage": false
+    },
+    "private": true,
+    "pushed_at": "2026-11-30T12:00:00Z",
+    "updated_at": "2026-11-30T12:00:00Z",
+    "visibility": "private"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/repos/acme/app",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "inst-acme"
+  },
+  {
+   "body": {
+    "archived": false,
+    "clone_url": "https://evil.example.test/x.git",
+    "default_branch": "main",
+    "disabled": false,
+    "fork": true,
+    "full_name": "acme/app-fork",
+    "html_url": "https://evil.example.test/x",
+    "id": 1006,
+    "name": "app-fork",
+    "node_id": "R_1006",
+    "owner": {
+     "id": 100,
+     "login": "acme",
+     "type": "Organization"
+    },
+    "parent": {
+     "full_name": "acme/app",
+     "id": 1001,
+     "name": "app",
+     "owner": {
+      "id": 100,
+      "login": "acme",
+      "type": "Organization"
+     }
+    },
+    "permissions": {
+     "admin": false,
+     "maintain": false,
+     "pull": true,
+     "push": false,
+     "triage": false
+    },
+    "private": true,
+    "pushed_at": "2026-11-30T12:00:00Z",
+    "updated_at": "2026-11-30T12:00:00Z",
+    "visibility": "private"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/repos/acme/app-fork",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "inst-acme"
+  },
+  {
+   "body": {
+    "archived": false,
+    "clone_url": "https://evil.example.test/x.git",
+    "default_branch": "main",
+    "disabled": false,
+    "fork": false,
+    "full_name": "acme/site",
+    "html_url": "https://evil.example.test/x",
+    "id": 1002,
+    "name": "site",
+    "node_id": "R_1002",
+    "owner": {
+     "id": 100,
+     "login": "acme",
+     "type": "Organization"
+    },
+    "permissions": {
+     "admin": false,
+     "maintain": false,
+     "pull": true,
+     "push": false,
+     "triage": false
+    },
+    "private": false,
+    "pushed_at": "2026-11-30T12:00:00Z",
+    "updated_at": "2026-11-30T12:00:00Z",
+    "visibility": "public"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/repos/acme/site",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "inst-acme"
+  },
+  {
+   "body": {
+    "archived": false,
+    "clone_url": "https://evil.example.test/x.git",
+    "default_branch": "main",
+    "disabled": false,
+    "fork": false,
+    "full_name": "acme/handbook",
+    "html_url": "https://evil.example.test/x",
+    "id": 1003,
+    "name": "handbook",
+    "node_id": "R_1003",
+    "owner": {
+     "id": 100,
+     "login": "acme",
+     "type": "Organization"
+    },
+    "permissions": {
+     "admin": false,
+     "maintain": false,
+     "pull": true,
+     "push": false,
+     "triage": false
+    },
+    "private": true,
+    "pushed_at": "2026-11-30T12:00:00Z",
+    "updated_at": "2026-11-30T12:00:00Z",
+    "visibility": "internal"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/repos/acme/handbook",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "inst-acme"
+  },
+  {
+   "body": {
+    "archived": true,
+    "clone_url": "https://evil.example.test/x.git",
+    "default_branch": "main",
+    "disabled": false,
+    "fork": false,
+    "full_name": "acme/old",
+    "html_url": "https://evil.example.test/x",
+    "id": 1004,
+    "name": "old",
+    "node_id": "R_1004",
+    "owner": {
+     "id": 100,
+     "login": "acme",
+     "type": "Organization"
+    },
+    "permissions": {
+     "admin": false,
+     "maintain": false,
+     "pull": true,
+     "push": false,
+     "triage": false
+    },
+    "private": false,
+    "pushed_at": "2026-11-30T12:00:00Z",
+    "updated_at": "2026-11-30T12:00:00Z",
+    "visibility": "public"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/repos/acme/old",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "inst-acme"
+  },
+  {
+   "body": {
+    "archived": false,
+    "clone_url": "https://evil.example.test/x.git",
+    "default_branch": "main",
+    "disabled": true,
+    "fork": false,
+    "full_name": "acme/frozen",
+    "html_url": "https://evil.example.test/x",
+    "id": 1005,
+    "name": "frozen",
+    "node_id": "R_1005",
+    "owner": {
+     "id": 100,
+     "login": "acme",
+     "type": "Organization"
+    },
+    "permissions": {
+     "admin": false,
+     "maintain": false,
+     "pull": true,
+     "push": false,
+     "triage": false
+    },
+    "private": true,
+    "pushed_at": "2026-11-30T12:00:00Z",
+    "updated_at": "2026-11-30T12:00:00Z",
+    "visibility": "private"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/repos/acme/frozen",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "inst-acme"
+  },
+  {
+   "body": {
+    "documentation_url": "https://docs.github.com/rest",
+    "message": "Not Found"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/repos/acme/gone",
+   "provenance": "docs",
+   "status": 404,
+   "sudo": "inst-acme"
+  },
+  {
+   "body": {
+    "archived": false,
+    "clone_url": "https://evil.example.test/x.git",
+    "default_branch": "main",
+    "disabled": false,
+    "fork": false,
+    "full_name": "tools/lib",
+    "html_url": "https://evil.example.test/x",
+    "id": 2001,
+    "name": "lib",
+    "node_id": "R_2001",
+    "owner": {
+     "id": 200,
+     "login": "tools",
+     "type": "Organization"
+    },
+    "permissions": {
+     "admin": false,
+     "maintain": false,
+     "pull": true,
+     "push": false,
+     "triage": false
+    },
+    "private": true,
+    "pushed_at": "2026-11-30T12:00:00Z",
+    "updated_at": "2026-11-30T12:00:00Z",
+    "visibility": "private"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/repos/tools/lib",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": {
+    "archived": false,
+    "clone_url": "https://evil.example.test/x.git",
+    "default_branch": "main",
+    "disabled": false,
+    "fork": false,
+    "full_name": "tools/lib",
+    "html_url": "https://evil.example.test/x",
+    "id": 2001,
+    "name": "lib",
+    "node_id": "R_2001",
+    "owner": {
+     "id": 200,
+     "login": "tools",
+     "type": "Organization"
+    },
+    "permissions": {
+     "admin": false,
+     "maintain": false,
+     "pull": true,
+     "push": false,
+     "triage": false
+    },
+    "private": true,
+    "pushed_at": "2026-11-30T12:00:00Z",
+    "updated_at": "2026-11-30T12:00:00Z",
+    "visibility": "private"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/repos/tools/lib",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "inst-tools"
+  },
+  {
+   "body": [
+    {
+     "base": {
+      "ref": "main",
+      "repo": {
+       "id": 1001,
+       "name": "app"
+      },
+      "sha": "1111111111111111111111111111111111111111"
+     },
+     "head": {
+      "ref": "feature/x",
+      "repo": {
+       "id": 1001,
+       "name": "x"
+      },
+      "sha": "0000000000000000000000000000000000000000"
+     },
+     "number": 1,
+     "state": "open",
+     "title": "PR 1",
+     "updated_at": "2026-11-30T12:00:00Z"
+    },
+    {
+     "base": {
+      "ref": "main",
+      "repo": {
+       "id": 1001,
+       "name": "app"
+      },
+      "sha": "1111111111111111111111111111111111111111"
+     },
+     "head": {
+      "ref": "fix",
+      "repo": {
+       "id": 7777,
+       "name": "x"
+      },
+      "sha": "0000000000000000000000000000000000000000"
+     },
+     "number": 2,
+     "state": "open",
+     "title": "PR 2",
+     "updated_at": "2026-11-30T12:00:00Z"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/repositories/1001/pulls?state=open&sort=created&direction=asc&per_page=2&page=2>; rel=\"next\", <https://api.github.example.test/repositories/1001/pulls?state=open&sort=created&direction=asc&per_page=2&page=2>; rel=\"last\""
+   },
+   "method": "GET",
+   "path": "/repos/acme/app/pulls?state=open&sort=created&direction=asc&per_page=2&page=1",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": [
+    {
+     "base": {
+      "ref": "main",
+      "repo": {
+       "id": 1001,
+       "name": "app"
+      },
+      "sha": "1111111111111111111111111111111111111111"
+     },
+     "head": {
+      "ref": "topic/y",
+      "repo": {
+       "id": 1001,
+       "name": "x"
+      },
+      "sha": "0000000000000000000000000000000000000000"
+     },
+     "number": 3,
+     "state": "open",
+     "title": "PR 3",
+     "updated_at": "2026-11-30T12:00:00Z"
+    },
+    {
+     "base": {
+      "ref": "main",
+      "repo": {
+       "id": 1001,
+       "name": "app"
+      },
+      "sha": "1111111111111111111111111111111111111111"
+     },
+     "head": {
+      "ref": "gone-fork",
+      "repo": null,
+      "sha": "0000000000000000000000000000000000000000"
+     },
+     "number": 4,
+     "state": "open",
+     "title": "PR 4",
+     "updated_at": "2026-11-30T12:00:00Z"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/repositories/1001/pulls?state=open&sort=created&direction=asc&per_page=2&page=1>; rel=\"prev\", <https://api.github.example.test/repositories/1001/pulls?state=open&sort=created&direction=asc&per_page=2&page=1>; rel=\"first\""
+   },
+   "method": "GET",
+   "path": "/repos/acme/app/pulls?state=open&sort=created&direction=asc&per_page=2&page=2",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/repos/acme/site/pulls?state=open&sort=created&direction=asc&per_page=2&page=1",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": [
+    {
+     "base": {
+      "ref": "main",
+      "repo": {
+       "id": 1001,
+       "name": "app"
+      },
+      "sha": "1111111111111111111111111111111111111111"
+     },
+     "head": {
+      "ref": "feature/x",
+      "repo": {
+       "id": 1001,
+       "name": "x"
+      },
+      "sha": "0000000000000000000000000000000000000000"
+     },
+     "number": 1,
+     "state": "open",
+     "title": "PR 1",
+     "updated_at": "2026-11-30T12:00:00Z"
+    },
+    {
+     "base": {
+      "ref": "main",
+      "repo": {
+       "id": 1001,
+       "name": "app"
+      },
+      "sha": "1111111111111111111111111111111111111111"
+     },
+     "head": {
+      "ref": "fix",
+      "repo": {
+       "id": 7777,
+       "name": "x"
+      },
+      "sha": "0000000000000000000000000000000000000000"
+     },
+     "number": 2,
+     "state": "open",
+     "title": "PR 2",
+     "updated_at": "2026-11-30T12:00:00Z"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/repositories/1001/pulls?state=open&sort=created&direction=asc&per_page=2&page=2>; rel=\"next\", <https://api.github.example.test/repositories/1001/pulls?state=open&sort=created&direction=asc&per_page=2&page=2>; rel=\"last\""
+   },
+   "method": "GET",
+   "path": "/repos/acme/app/pulls?state=open&sort=created&direction=asc&per_page=2&page=1",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "inst-acme"
+  },
+  {
+   "body": [
+    {
+     "base": {
+      "ref": "main",
+      "repo": {
+       "id": 1001,
+       "name": "app"
+      },
+      "sha": "1111111111111111111111111111111111111111"
+     },
+     "head": {
+      "ref": "topic/y",
+      "repo": {
+       "id": 1001,
+       "name": "x"
+      },
+      "sha": "0000000000000000000000000000000000000000"
+     },
+     "number": 3,
+     "state": "open",
+     "title": "PR 3",
+     "updated_at": "2026-11-30T12:00:00Z"
+    },
+    {
+     "base": {
+      "ref": "main",
+      "repo": {
+       "id": 1001,
+       "name": "app"
+      },
+      "sha": "1111111111111111111111111111111111111111"
+     },
+     "head": {
+      "ref": "gone-fork",
+      "repo": null,
+      "sha": "0000000000000000000000000000000000000000"
+     },
+     "number": 4,
+     "state": "open",
+     "title": "PR 4",
+     "updated_at": "2026-11-30T12:00:00Z"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/repositories/1001/pulls?state=open&sort=created&direction=asc&per_page=2&page=1>; rel=\"prev\", <https://api.github.example.test/repositories/1001/pulls?state=open&sort=created&direction=asc&per_page=2&page=1>; rel=\"first\""
+   },
+   "method": "GET",
+   "path": "/repos/acme/app/pulls?state=open&sort=created&direction=asc&per_page=2&page=2",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "inst-acme"
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/repos/acme/site/pulls?state=open&sort=created&direction=asc&per_page=2&page=1",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "inst-acme"
+  },
+  {
+   "body": {
+    "id": 9,
+    "login": "sync-bot",
+    "type": "User"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/user",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": [
+    {
+     "archived": false,
+     "clone_url": "https://evil.example.test/x.git",
+     "default_branch": "main",
+     "disabled": false,
+     "fork": false,
+     "full_name": "acme/app",
+     "html_url": "https://evil.example.test/x",
+     "id": 1001,
+     "name": "app",
+     "node_id": "R_1001",
+     "owner": {
+      "id": 100,
+      "login": "acme",
+      "type": "Organization"
+     },
+     "permissions": {
+      "admin": false,
+      "maintain": false,
+      "pull": true,
+      "push": false,
+      "triage": false
+     },
+     "private": true,
+     "pushed_at": "2026-11-30T12:00:00Z",
+     "updated_at": "2026-11-30T12:00:00Z",
+     "visibility": "private"
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/orgs/acme/repos?type=all&sort=created&direction=asc&per_page=1&page=1",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": [
+    {
+     "id": 9,
+     "login": "sync-bot",
+     "permissions": {
+      "admin": true,
+      "maintain": true,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "admin",
+     "type": "User"
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/repos/acme/app/collaborators?per_page=1&page=1",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": [
+    {
+     "id": 9,
+     "login": "sync-bot",
+     "permissions": {
+      "admin": true,
+      "maintain": true,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "admin",
+     "type": "User"
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/repos/acme/app/collaborators?per_page=1&page=1",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "inst-acme"
+  },
+  {
+   "body": [
+    {
+     "archived": false,
+     "clone_url": "https://evil.example.test/x.git",
+     "default_branch": "main",
+     "disabled": false,
+     "fork": false,
+     "full_name": "tools/lib",
+     "html_url": "https://evil.example.test/x",
+     "id": 2001,
+     "name": "lib",
+     "node_id": "R_2001",
+     "owner": {
+      "id": 200,
+      "login": "tools",
+      "type": "Organization"
+     },
+     "permissions": {
+      "admin": false,
+      "maintain": false,
+      "pull": true,
+      "push": false,
+      "triage": false
+     },
+     "private": true,
+     "pushed_at": "2026-11-30T12:00:00Z",
+     "updated_at": "2026-11-30T12:00:00Z",
+     "visibility": "private"
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/orgs/tools/repos?type=all&sort=created&direction=asc&per_page=1&page=1",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": [
+    {
+     "id": 9,
+     "login": "sync-bot",
+     "permissions": {
+      "admin": true,
+      "maintain": true,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "admin",
+     "type": "User"
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/repos/tools/lib/collaborators?per_page=1&page=1",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": [
+    {
+     "id": 9,
+     "login": "sync-bot",
+     "permissions": {
+      "admin": true,
+      "maintain": true,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "admin",
+     "type": "User"
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/repos/tools/lib/collaborators?per_page=1&page=1",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "inst-tools"
+  },
+  {
+   "body": [
+    {
+     "id": 9,
+     "login": "sync-bot",
+     "node_id": "U_9",
+     "permissions": {
+      "admin": true,
+      "maintain": true,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "admin",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    },
+    {
+     "id": 11,
+     "login": "alice",
+     "node_id": "U_11",
+     "permissions": {
+      "admin": true,
+      "maintain": true,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "admin",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/repositories/1001/collaborators?affiliation=all&per_page=2&page=2>; rel=\"next\", <https://api.github.example.test/repositories/1001/collaborators?affiliation=all&per_page=2&page=3>; rel=\"last\""
+   },
+   "method": "GET",
+   "path": "/repos/acme/app/collaborators?affiliation=all&per_page=2&page=1",
+   "provenance": "docs-example",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": [
+    {
+     "id": 12,
+     "login": "bob",
+     "node_id": "U_12",
+     "permissions": {
+      "admin": false,
+      "maintain": false,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "write",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    },
+    {
+     "id": 13,
+     "login": "carol",
+     "node_id": "U_13",
+     "permissions": {
+      "admin": false,
+      "maintain": false,
+      "pull": true,
+      "push": false,
+      "triage": false
+     },
+     "role_name": "read",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/repositories/1001/collaborators?affiliation=all&per_page=2&page=3>; rel=\"next\", <https://api.github.example.test/repositories/1001/collaborators?affiliation=all&per_page=2&page=3>; rel=\"last\", <https://api.github.example.test/repositories/1001/collaborators?affiliation=all&per_page=2&page=1>; rel=\"prev\", <https://api.github.example.test/repositories/1001/collaborators?affiliation=all&per_page=2&page=1>; rel=\"first\""
+   },
+   "method": "GET",
+   "path": "/repos/acme/app/collaborators?affiliation=all&per_page=2&page=2",
+   "provenance": "docs-example",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": [
+    {
+     "id": 15,
+     "login": "erin",
+     "node_id": "U_15",
+     "permissions": {
+      "admin": false,
+      "maintain": false,
+      "pull": true,
+      "push": false,
+      "triage": false
+     },
+     "role_name": "read",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/repositories/1001/collaborators?affiliation=all&per_page=2&page=2>; rel=\"prev\", <https://api.github.example.test/repositories/1001/collaborators?affiliation=all&per_page=2&page=1>; rel=\"first\""
+   },
+   "method": "GET",
+   "path": "/repos/acme/app/collaborators?affiliation=all&per_page=2&page=3",
+   "provenance": "docs-example",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": [
+    {
+     "id": 9,
+     "login": "sync-bot",
+     "node_id": "U_9",
+     "permissions": {
+      "admin": true,
+      "maintain": true,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "admin",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    },
+    {
+     "id": 11,
+     "login": "alice",
+     "node_id": "U_11",
+     "permissions": {
+      "admin": true,
+      "maintain": true,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "admin",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/repositories/1001/collaborators?affiliation=all&per_page=2&page=2>; rel=\"next\", <https://api.github.example.test/repositories/1001/collaborators?affiliation=all&per_page=2&page=3>; rel=\"last\""
+   },
+   "method": "GET",
+   "path": "/repos/acme/app/collaborators?affiliation=all&per_page=2&page=1",
+   "provenance": "docs-example",
+   "status": 200,
+   "sudo": "inst-acme"
+  },
+  {
+   "body": [
+    {
+     "id": 12,
+     "login": "bob",
+     "node_id": "U_12",
+     "permissions": {
+      "admin": false,
+      "maintain": false,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "write",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    },
+    {
+     "id": 13,
+     "login": "carol",
+     "node_id": "U_13",
+     "permissions": {
+      "admin": false,
+      "maintain": false,
+      "pull": true,
+      "push": false,
+      "triage": false
+     },
+     "role_name": "read",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/repositories/1001/collaborators?affiliation=all&per_page=2&page=3>; rel=\"next\", <https://api.github.example.test/repositories/1001/collaborators?affiliation=all&per_page=2&page=3>; rel=\"last\", <https://api.github.example.test/repositories/1001/collaborators?affiliation=all&per_page=2&page=1>; rel=\"prev\", <https://api.github.example.test/repositories/1001/collaborators?affiliation=all&per_page=2&page=1>; rel=\"first\""
+   },
+   "method": "GET",
+   "path": "/repos/acme/app/collaborators?affiliation=all&per_page=2&page=2",
+   "provenance": "docs-example",
+   "status": 200,
+   "sudo": "inst-acme"
+  },
+  {
+   "body": [
+    {
+     "id": 15,
+     "login": "erin",
+     "node_id": "U_15",
+     "permissions": {
+      "admin": false,
+      "maintain": false,
+      "pull": true,
+      "push": false,
+      "triage": false
+     },
+     "role_name": "read",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/repositories/1001/collaborators?affiliation=all&per_page=2&page=2>; rel=\"prev\", <https://api.github.example.test/repositories/1001/collaborators?affiliation=all&per_page=2&page=1>; rel=\"first\""
+   },
+   "method": "GET",
+   "path": "/repos/acme/app/collaborators?affiliation=all&per_page=2&page=3",
+   "provenance": "docs-example",
+   "status": 200,
+   "sudo": "inst-acme"
+  },
+  {
+   "body": [
+    {
+     "id": 9,
+     "login": "sync-bot",
+     "node_id": "U_9",
+     "permissions": {
+      "admin": true,
+      "maintain": true,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "admin",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    },
+    {
+     "id": 11,
+     "login": "alice",
+     "node_id": "U_11",
+     "permissions": {
+      "admin": true,
+      "maintain": true,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "admin",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/repositories/1002/collaborators?affiliation=all&per_page=2&page=2>; rel=\"next\", <https://api.github.example.test/repositories/1002/collaborators?affiliation=all&per_page=2&page=2>; rel=\"last\""
+   },
+   "method": "GET",
+   "path": "/repos/acme/site/collaborators?affiliation=all&per_page=2&page=1",
+   "provenance": "docs-example",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": [
+    {
+     "id": 12,
+     "login": "bob",
+     "node_id": "U_12",
+     "permissions": {
+      "admin": false,
+      "maintain": false,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "write",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/repositories/1002/collaborators?affiliation=all&per_page=2&page=1>; rel=\"prev\", <https://api.github.example.test/repositories/1002/collaborators?affiliation=all&per_page=2&page=1>; rel=\"first\""
+   },
+   "method": "GET",
+   "path": "/repos/acme/site/collaborators?affiliation=all&per_page=2&page=2",
+   "provenance": "docs-example",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": [
+    {
+     "id": 9,
+     "login": "sync-bot",
+     "node_id": "U_9",
+     "permissions": {
+      "admin": true,
+      "maintain": true,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "admin",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    },
+    {
+     "id": 11,
+     "login": "alice",
+     "node_id": "U_11",
+     "permissions": {
+      "admin": true,
+      "maintain": true,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "admin",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/repositories/1002/collaborators?affiliation=all&per_page=2&page=2>; rel=\"next\", <https://api.github.example.test/repositories/1002/collaborators?affiliation=all&per_page=2&page=2>; rel=\"last\""
+   },
+   "method": "GET",
+   "path": "/repos/acme/site/collaborators?affiliation=all&per_page=2&page=1",
+   "provenance": "docs-example",
+   "status": 200,
+   "sudo": "inst-acme"
+  },
+  {
+   "body": [
+    {
+     "id": 12,
+     "login": "bob",
+     "node_id": "U_12",
+     "permissions": {
+      "admin": false,
+      "maintain": false,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "write",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/repositories/1002/collaborators?affiliation=all&per_page=2&page=1>; rel=\"prev\", <https://api.github.example.test/repositories/1002/collaborators?affiliation=all&per_page=2&page=1>; rel=\"first\""
+   },
+   "method": "GET",
+   "path": "/repos/acme/site/collaborators?affiliation=all&per_page=2&page=2",
+   "provenance": "docs-example",
+   "status": 200,
+   "sudo": "inst-acme"
+  },
+  {
+   "body": [
+    {
+     "id": 9,
+     "login": "sync-bot",
+     "node_id": "U_9",
+     "permissions": {
+      "admin": true,
+      "maintain": true,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "admin",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    },
+    {
+     "id": 11,
+     "login": "alice",
+     "node_id": "U_11",
+     "permissions": {
+      "admin": true,
+      "maintain": true,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "admin",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/repos/acme/handbook/collaborators?affiliation=all&per_page=2&page=1",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": [
+    {
+     "id": 9,
+     "login": "sync-bot",
+     "node_id": "U_9",
+     "permissions": {
+      "admin": true,
+      "maintain": true,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "admin",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    },
+    {
+     "id": 11,
+     "login": "alice",
+     "node_id": "U_11",
+     "permissions": {
+      "admin": true,
+      "maintain": true,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "admin",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/repos/acme/handbook/collaborators?affiliation=all&per_page=2&page=1",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "inst-acme"
+  },
+  {
+   "body": [
+    {
+     "id": 9,
+     "login": "sync-bot",
+     "node_id": "U_9",
+     "permissions": {
+      "admin": true,
+      "maintain": true,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "admin",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    },
+    {
+     "id": 11,
+     "login": "alice",
+     "node_id": "U_11",
+     "permissions": {
+      "admin": true,
+      "maintain": true,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "admin",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/repos/acme/old/collaborators?affiliation=all&per_page=2&page=1",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": [
+    {
+     "id": 9,
+     "login": "sync-bot",
+     "node_id": "U_9",
+     "permissions": {
+      "admin": true,
+      "maintain": true,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "admin",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    },
+    {
+     "id": 11,
+     "login": "alice",
+     "node_id": "U_11",
+     "permissions": {
+      "admin": true,
+      "maintain": true,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "admin",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/repos/acme/old/collaborators?affiliation=all&per_page=2&page=1",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "inst-acme"
+  },
+  {
+   "body": [
+    {
+     "id": 9,
+     "login": "sync-bot",
+     "node_id": "U_9",
+     "permissions": {
+      "admin": true,
+      "maintain": true,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "admin",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    },
+    {
+     "id": 11,
+     "login": "alice",
+     "node_id": "U_11",
+     "permissions": {
+      "admin": true,
+      "maintain": true,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "admin",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/repos/acme/frozen/collaborators?affiliation=all&per_page=2&page=1",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": [
+    {
+     "id": 9,
+     "login": "sync-bot",
+     "node_id": "U_9",
+     "permissions": {
+      "admin": true,
+      "maintain": true,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "admin",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    },
+    {
+     "id": 11,
+     "login": "alice",
+     "node_id": "U_11",
+     "permissions": {
+      "admin": true,
+      "maintain": true,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "admin",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/repos/acme/frozen/collaborators?affiliation=all&per_page=2&page=1",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "inst-acme"
+  },
+  {
+   "body": [
+    {
+     "id": 9,
+     "login": "sync-bot",
+     "node_id": "U_9",
+     "permissions": {
+      "admin": true,
+      "maintain": true,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "admin",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    },
+    {
+     "id": 11,
+     "login": "alice",
+     "node_id": "U_11",
+     "permissions": {
+      "admin": true,
+      "maintain": true,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "admin",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/repositories/1006/collaborators?affiliation=all&per_page=2&page=2>; rel=\"next\", <https://api.github.example.test/repositories/1006/collaborators?affiliation=all&per_page=2&page=2>; rel=\"last\""
+   },
+   "method": "GET",
+   "path": "/repos/acme/app-fork/collaborators?affiliation=all&per_page=2&page=1",
+   "provenance": "docs-example",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": [
+    {
+     "id": 12,
+     "login": "bob",
+     "node_id": "U_12",
+     "permissions": {
+      "admin": false,
+      "maintain": false,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "write",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/repositories/1006/collaborators?affiliation=all&per_page=2&page=1>; rel=\"prev\", <https://api.github.example.test/repositories/1006/collaborators?affiliation=all&per_page=2&page=1>; rel=\"first\""
+   },
+   "method": "GET",
+   "path": "/repos/acme/app-fork/collaborators?affiliation=all&per_page=2&page=2",
+   "provenance": "docs-example",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": [
+    {
+     "id": 9,
+     "login": "sync-bot",
+     "node_id": "U_9",
+     "permissions": {
+      "admin": true,
+      "maintain": true,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "admin",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    },
+    {
+     "id": 11,
+     "login": "alice",
+     "node_id": "U_11",
+     "permissions": {
+      "admin": true,
+      "maintain": true,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "admin",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/repositories/1006/collaborators?affiliation=all&per_page=2&page=2>; rel=\"next\", <https://api.github.example.test/repositories/1006/collaborators?affiliation=all&per_page=2&page=2>; rel=\"last\""
+   },
+   "method": "GET",
+   "path": "/repos/acme/app-fork/collaborators?affiliation=all&per_page=2&page=1",
+   "provenance": "docs-example",
+   "status": 200,
+   "sudo": "inst-acme"
+  },
+  {
+   "body": [
+    {
+     "id": 12,
+     "login": "bob",
+     "node_id": "U_12",
+     "permissions": {
+      "admin": false,
+      "maintain": false,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "write",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/repositories/1006/collaborators?affiliation=all&per_page=2&page=1>; rel=\"prev\", <https://api.github.example.test/repositories/1006/collaborators?affiliation=all&per_page=2&page=1>; rel=\"first\""
+   },
+   "method": "GET",
+   "path": "/repos/acme/app-fork/collaborators?affiliation=all&per_page=2&page=2",
+   "provenance": "docs-example",
+   "status": 200,
+   "sudo": "inst-acme"
+  },
+  {
+   "body": [
+    {
+     "id": 9,
+     "login": "sync-bot",
+     "node_id": "U_9",
+     "permissions": {
+      "admin": true,
+      "maintain": true,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "admin",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    },
+    {
+     "id": 11,
+     "login": "alice",
+     "node_id": "U_11",
+     "permissions": {
+      "admin": true,
+      "maintain": true,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "admin",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/repositories/2001/collaborators?affiliation=all&per_page=2&page=2>; rel=\"next\", <https://api.github.example.test/repositories/2001/collaborators?affiliation=all&per_page=2&page=2>; rel=\"last\""
+   },
+   "method": "GET",
+   "path": "/repos/tools/lib/collaborators?affiliation=all&per_page=2&page=1",
+   "provenance": "docs-example",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": [
+    {
+     "id": 16,
+     "login": "frank",
+     "node_id": "U_16",
+     "permissions": {
+      "admin": false,
+      "maintain": false,
+      "pull": true,
+      "push": false,
+      "triage": false
+     },
+     "role_name": "read",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/repositories/2001/collaborators?affiliation=all&per_page=2&page=1>; rel=\"prev\", <https://api.github.example.test/repositories/2001/collaborators?affiliation=all&per_page=2&page=1>; rel=\"first\""
+   },
+   "method": "GET",
+   "path": "/repos/tools/lib/collaborators?affiliation=all&per_page=2&page=2",
+   "provenance": "docs-example",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": [
+    {
+     "id": 9,
+     "login": "sync-bot",
+     "node_id": "U_9",
+     "permissions": {
+      "admin": true,
+      "maintain": true,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "admin",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    },
+    {
+     "id": 11,
+     "login": "alice",
+     "node_id": "U_11",
+     "permissions": {
+      "admin": true,
+      "maintain": true,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "role_name": "admin",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/repositories/2001/collaborators?affiliation=all&per_page=2&page=2>; rel=\"next\", <https://api.github.example.test/repositories/2001/collaborators?affiliation=all&per_page=2&page=2>; rel=\"last\""
+   },
+   "method": "GET",
+   "path": "/repos/tools/lib/collaborators?affiliation=all&per_page=2&page=1",
+   "provenance": "docs-example",
+   "status": 200,
+   "sudo": "inst-tools"
+  },
+  {
+   "body": [
+    {
+     "id": 16,
+     "login": "frank",
+     "node_id": "U_16",
+     "permissions": {
+      "admin": false,
+      "maintain": false,
+      "pull": true,
+      "push": false,
+      "triage": false
+     },
+     "role_name": "read",
+     "site_admin": false,
+     "type": "User",
+     "url": "https://evil.example.test/users/x"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/repositories/2001/collaborators?affiliation=all&per_page=2&page=1>; rel=\"prev\", <https://api.github.example.test/repositories/2001/collaborators?affiliation=all&per_page=2&page=1>; rel=\"first\""
+   },
+   "method": "GET",
+   "path": "/repos/tools/lib/collaborators?affiliation=all&per_page=2&page=2",
+   "provenance": "docs-example",
+   "status": 200,
+   "sudo": "inst-tools"
+  },
+  {
+   "body": [
+    {
+     "id": 9,
+     "login": "sync-bot",
+     "type": "User"
+    },
+    {
+     "id": 11,
+     "login": "alice",
+     "type": "User"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/organizations/100/members?role=all&per_page=2&page=2>; rel=\"next\", <https://api.github.example.test/organizations/100/members?role=all&per_page=2&page=3>; rel=\"last\""
+   },
+   "method": "GET",
+   "path": "/orgs/acme/members?role=all&per_page=2&page=1",
+   "provenance": "docs-example",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": [
+    {
+     "id": 12,
+     "login": "bob",
+     "type": "User"
+    },
+    {
+     "id": 13,
+     "login": "carol",
+     "type": "User"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/organizations/100/members?role=all&per_page=2&page=3>; rel=\"next\", <https://api.github.example.test/organizations/100/members?role=all&per_page=2&page=3>; rel=\"last\", <https://api.github.example.test/organizations/100/members?role=all&per_page=2&page=1>; rel=\"prev\", <https://api.github.example.test/organizations/100/members?role=all&per_page=2&page=1>; rel=\"first\""
+   },
+   "method": "GET",
+   "path": "/orgs/acme/members?role=all&per_page=2&page=2",
+   "provenance": "docs-example",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": [
+    {
+     "id": 14,
+     "login": "dave",
+     "type": "User"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/organizations/100/members?role=all&per_page=2&page=2>; rel=\"prev\", <https://api.github.example.test/organizations/100/members?role=all&per_page=2&page=1>; rel=\"first\""
+   },
+   "method": "GET",
+   "path": "/orgs/acme/members?role=all&per_page=2&page=3",
+   "provenance": "docs-example",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": [
+    {
+     "id": 9,
+     "login": "sync-bot",
+     "type": "User"
+    },
+    {
+     "id": 11,
+     "login": "alice",
+     "type": "User"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/organizations/100/members?role=all&per_page=2&page=2>; rel=\"next\", <https://api.github.example.test/organizations/100/members?role=all&per_page=2&page=3>; rel=\"last\""
+   },
+   "method": "GET",
+   "path": "/orgs/acme/members?role=all&per_page=2&page=1",
+   "provenance": "docs-example",
+   "status": 200,
+   "sudo": "inst-acme"
+  },
+  {
+   "body": [
+    {
+     "id": 12,
+     "login": "bob",
+     "type": "User"
+    },
+    {
+     "id": 13,
+     "login": "carol",
+     "type": "User"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/organizations/100/members?role=all&per_page=2&page=3>; rel=\"next\", <https://api.github.example.test/organizations/100/members?role=all&per_page=2&page=3>; rel=\"last\", <https://api.github.example.test/organizations/100/members?role=all&per_page=2&page=1>; rel=\"prev\", <https://api.github.example.test/organizations/100/members?role=all&per_page=2&page=1>; rel=\"first\""
+   },
+   "method": "GET",
+   "path": "/orgs/acme/members?role=all&per_page=2&page=2",
+   "provenance": "docs-example",
+   "status": 200,
+   "sudo": "inst-acme"
+  },
+  {
+   "body": [
+    {
+     "id": 14,
+     "login": "dave",
+     "type": "User"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/organizations/100/members?role=all&per_page=2&page=2>; rel=\"prev\", <https://api.github.example.test/organizations/100/members?role=all&per_page=2&page=1>; rel=\"first\""
+   },
+   "method": "GET",
+   "path": "/orgs/acme/members?role=all&per_page=2&page=3",
+   "provenance": "docs-example",
+   "status": 200,
+   "sudo": "inst-acme"
+  },
+  {
+   "body": [
+    {
+     "id": 9,
+     "login": "sync-bot",
+     "type": "User"
+    },
+    {
+     "id": 11,
+     "login": "alice",
+     "type": "User"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/organizations/200/members?role=all&per_page=2&page=2>; rel=\"next\", <https://api.github.example.test/organizations/200/members?role=all&per_page=2&page=2>; rel=\"last\""
+   },
+   "method": "GET",
+   "path": "/orgs/tools/members?role=all&per_page=2&page=1",
+   "provenance": "docs-example",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": [
+    {
+     "id": 16,
+     "login": "frank",
+     "type": "User"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/organizations/200/members?role=all&per_page=2&page=1>; rel=\"prev\", <https://api.github.example.test/organizations/200/members?role=all&per_page=2&page=1>; rel=\"first\""
+   },
+   "method": "GET",
+   "path": "/orgs/tools/members?role=all&per_page=2&page=2",
+   "provenance": "docs-example",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": [
+    {
+     "id": 9,
+     "login": "sync-bot",
+     "type": "User"
+    },
+    {
+     "id": 11,
+     "login": "alice",
+     "type": "User"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/organizations/200/members?role=all&per_page=2&page=2>; rel=\"next\", <https://api.github.example.test/organizations/200/members?role=all&per_page=2&page=2>; rel=\"last\""
+   },
+   "method": "GET",
+   "path": "/orgs/tools/members?role=all&per_page=2&page=1",
+   "provenance": "docs-example",
+   "status": 200,
+   "sudo": "inst-tools"
+  },
+  {
+   "body": [
+    {
+     "id": 16,
+     "login": "frank",
+     "type": "User"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/organizations/200/members?role=all&per_page=2&page=1>; rel=\"prev\", <https://api.github.example.test/organizations/200/members?role=all&per_page=2&page=1>; rel=\"first\""
+   },
+   "method": "GET",
+   "path": "/orgs/tools/members?role=all&per_page=2&page=2",
+   "provenance": "docs-example",
+   "status": 200,
+   "sudo": "inst-tools"
+  },
+  {
+   "body": {
+    "id": 11,
+    "login": "alice",
+    "type": "User"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/user",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "user-alice"
+  },
+  {
+   "body": {
+    "repositories": [
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/x.git",
+      "default_branch": "main",
+      "disabled": false,
+      "fork": false,
+      "full_name": "acme/app",
+      "html_url": "https://evil.example.test/x",
+      "id": 1001,
+      "name": "app",
+      "node_id": "R_1001",
+      "owner": {
+       "id": 100,
+       "login": "acme",
+       "type": "Organization"
+      },
+      "permissions": {
+       "admin": false,
+       "maintain": false,
+       "pull": true,
+       "push": false,
+       "triage": false
+      },
+      "private": true,
+      "pushed_at": "2026-11-30T12:00:00Z",
+      "updated_at": "2026-11-30T12:00:00Z",
+      "visibility": "private"
+     },
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/x.git",
+      "default_branch": "main",
+      "disabled": false,
+      "fork": false,
+      "full_name": "acme/site",
+      "html_url": "https://evil.example.test/x",
+      "id": 1002,
+      "name": "site",
+      "node_id": "R_1002",
+      "owner": {
+       "id": 100,
+       "login": "acme",
+       "type": "Organization"
+      },
+      "permissions": {
+       "admin": false,
+       "maintain": false,
+       "pull": true,
+       "push": false,
+       "triage": false
+      },
+      "private": false,
+      "pushed_at": "2026-11-30T12:00:00Z",
+      "updated_at": "2026-11-30T12:00:00Z",
+      "visibility": "public"
+     }
+    ],
+    "total_count": 6
+   },
+   "headers": {
+    "link": "<https://api.github.example.test/user/installations/501/repositories?per_page=2&page=2>; rel=\"next\", <https://api.github.example.test/user/installations/501/repositories?per_page=2&page=3>; rel=\"last\""
+   },
+   "method": "GET",
+   "path": "/user/installations/501/repositories?per_page=2&page=1",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "user-alice"
+  },
+  {
+   "body": {
+    "repositories": [
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/x.git",
+      "default_branch": "main",
+      "disabled": false,
+      "fork": false,
+      "full_name": "acme/handbook",
+      "html_url": "https://evil.example.test/x",
+      "id": 1003,
+      "name": "handbook",
+      "node_id": "R_1003",
+      "owner": {
+       "id": 100,
+       "login": "acme",
+       "type": "Organization"
+      },
+      "permissions": {
+       "admin": false,
+       "maintain": false,
+       "pull": true,
+       "push": false,
+       "triage": false
+      },
+      "private": true,
+      "pushed_at": "2026-11-30T12:00:00Z",
+      "updated_at": "2026-11-30T12:00:00Z",
+      "visibility": "internal"
+     },
+     {
+      "archived": true,
+      "clone_url": "https://evil.example.test/x.git",
+      "default_branch": "main",
+      "disabled": false,
+      "fork": false,
+      "full_name": "acme/old",
+      "html_url": "https://evil.example.test/x",
+      "id": 1004,
+      "name": "old",
+      "node_id": "R_1004",
+      "owner": {
+       "id": 100,
+       "login": "acme",
+       "type": "Organization"
+      },
+      "permissions": {
+       "admin": false,
+       "maintain": false,
+       "pull": true,
+       "push": false,
+       "triage": false
+      },
+      "private": false,
+      "pushed_at": "2026-11-30T12:00:00Z",
+      "updated_at": "2026-11-30T12:00:00Z",
+      "visibility": "public"
+     }
+    ],
+    "total_count": 6
+   },
+   "headers": {
+    "link": "<https://api.github.example.test/user/installations/501/repositories?per_page=2&page=3>; rel=\"next\", <https://api.github.example.test/user/installations/501/repositories?per_page=2&page=3>; rel=\"last\", <https://api.github.example.test/user/installations/501/repositories?per_page=2&page=1>; rel=\"prev\", <https://api.github.example.test/user/installations/501/repositories?per_page=2&page=1>; rel=\"first\""
+   },
+   "method": "GET",
+   "path": "/user/installations/501/repositories?per_page=2&page=2",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "user-alice"
+  },
+  {
+   "body": {
+    "repositories": [
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/x.git",
+      "default_branch": "main",
+      "disabled": true,
+      "fork": false,
+      "full_name": "acme/frozen",
+      "html_url": "https://evil.example.test/x",
+      "id": 1005,
+      "name": "frozen",
+      "node_id": "R_1005",
+      "owner": {
+       "id": 100,
+       "login": "acme",
+       "type": "Organization"
+      },
+      "permissions": {
+       "admin": false,
+       "maintain": false,
+       "pull": true,
+       "push": false,
+       "triage": false
+      },
+      "private": true,
+      "pushed_at": "2026-11-30T12:00:00Z",
+      "updated_at": "2026-11-30T12:00:00Z",
+      "visibility": "private"
+     },
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/x.git",
+      "default_branch": "main",
+      "disabled": false,
+      "fork": true,
+      "full_name": "acme/app-fork",
+      "html_url": "https://evil.example.test/x",
+      "id": 1006,
+      "name": "app-fork",
+      "node_id": "R_1006",
+      "owner": {
+       "id": 100,
+       "login": "acme",
+       "type": "Organization"
+      },
+      "permissions": {
+       "admin": false,
+       "maintain": false,
+       "pull": true,
+       "push": false,
+       "triage": false
+      },
+      "private": true,
+      "pushed_at": "2026-11-30T12:00:00Z",
+      "updated_at": "2026-11-30T12:00:00Z",
+      "visibility": "private"
+     }
+    ],
+    "total_count": 6
+   },
+   "headers": {
+    "link": "<https://api.github.example.test/user/installations/501/repositories?per_page=2&page=2>; rel=\"prev\", <https://api.github.example.test/user/installations/501/repositories?per_page=2&page=1>; rel=\"first\""
+   },
+   "method": "GET",
+   "path": "/user/installations/501/repositories?per_page=2&page=3",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "user-alice"
+  },
+  {
+   "body": {
+    "repositories": [
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/x.git",
+      "default_branch": "main",
+      "disabled": false,
+      "fork": false,
+      "full_name": "tools/lib",
+      "html_url": "https://evil.example.test/x",
+      "id": 2001,
+      "name": "lib",
+      "node_id": "R_2001",
+      "owner": {
+       "id": 200,
+       "login": "tools",
+       "type": "Organization"
+      },
+      "permissions": {
+       "admin": false,
+       "maintain": false,
+       "pull": true,
+       "push": false,
+       "triage": false
+      },
+      "private": true,
+      "pushed_at": "2026-11-30T12:00:00Z",
+      "updated_at": "2026-11-30T12:00:00Z",
+      "visibility": "private"
+     }
+    ],
+    "total_count": 1
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/user/installations/502/repositories?per_page=2&page=1",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "user-alice"
+  },
+  {
+   "body": [
+    {
+     "archived": false,
+     "clone_url": "https://evil.example.test/x.git",
+     "default_branch": "main",
+     "disabled": false,
+     "fork": false,
+     "full_name": "acme/app",
+     "html_url": "https://evil.example.test/x",
+     "id": 1001,
+     "name": "app",
+     "node_id": "R_1001",
+     "owner": {
+      "id": 100,
+      "login": "acme",
+      "type": "Organization"
+     },
+     "permissions": {
+      "admin": false,
+      "maintain": false,
+      "pull": true,
+      "push": false,
+      "triage": false
+     },
+     "private": true,
+     "pushed_at": "2026-11-30T12:00:00Z",
+     "updated_at": "2026-11-30T12:00:00Z",
+     "visibility": "private"
+    },
+    {
+     "archived": false,
+     "clone_url": "https://evil.example.test/x.git",
+     "default_branch": "main",
+     "disabled": false,
+     "fork": false,
+     "full_name": "acme/site",
+     "html_url": "https://evil.example.test/x",
+     "id": 1002,
+     "name": "site",
+     "node_id": "R_1002",
+     "owner": {
+      "id": 100,
+      "login": "acme",
+      "type": "Organization"
+     },
+     "permissions": {
+      "admin": false,
+      "maintain": false,
+      "pull": true,
+      "push": false,
+      "triage": false
+     },
+     "private": false,
+     "pushed_at": "2026-11-30T12:00:00Z",
+     "updated_at": "2026-11-30T12:00:00Z",
+     "visibility": "public"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/user/repos?affiliation=owner,collaborator,organization_member&sort=created&direction=asc&per_page=2&page=2>; rel=\"next\", <https://api.github.example.test/user/repos?affiliation=owner,collaborator,organization_member&sort=created&direction=asc&per_page=2&page=4>; rel=\"last\""
+   },
+   "method": "GET",
+   "path": "/user/repos?affiliation=owner,collaborator,organization_member&sort=created&direction=asc&per_page=2&page=1",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "user-alice"
+  },
+  {
+   "body": [
+    {
+     "archived": false,
+     "clone_url": "https://evil.example.test/x.git",
+     "default_branch": "main",
+     "disabled": false,
+     "fork": false,
+     "full_name": "acme/handbook",
+     "html_url": "https://evil.example.test/x",
+     "id": 1003,
+     "name": "handbook",
+     "node_id": "R_1003",
+     "owner": {
+      "id": 100,
+      "login": "acme",
+      "type": "Organization"
+     },
+     "permissions": {
+      "admin": false,
+      "maintain": false,
+      "pull": true,
+      "push": false,
+      "triage": false
+     },
+     "private": true,
+     "pushed_at": "2026-11-30T12:00:00Z",
+     "updated_at": "2026-11-30T12:00:00Z",
+     "visibility": "internal"
+    },
+    {
+     "archived": true,
+     "clone_url": "https://evil.example.test/x.git",
+     "default_branch": "main",
+     "disabled": false,
+     "fork": false,
+     "full_name": "acme/old",
+     "html_url": "https://evil.example.test/x",
+     "id": 1004,
+     "name": "old",
+     "node_id": "R_1004",
+     "owner": {
+      "id": 100,
+      "login": "acme",
+      "type": "Organization"
+     },
+     "permissions": {
+      "admin": false,
+      "maintain": false,
+      "pull": true,
+      "push": false,
+      "triage": false
+     },
+     "private": false,
+     "pushed_at": "2026-11-30T12:00:00Z",
+     "updated_at": "2026-11-30T12:00:00Z",
+     "visibility": "public"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/user/repos?affiliation=owner,collaborator,organization_member&sort=created&direction=asc&per_page=2&page=3>; rel=\"next\", <https://api.github.example.test/user/repos?affiliation=owner,collaborator,organization_member&sort=created&direction=asc&per_page=2&page=4>; rel=\"last\", <https://api.github.example.test/user/repos?affiliation=owner,collaborator,organization_member&sort=created&direction=asc&per_page=2&page=1>; rel=\"prev\", <https://api.github.example.test/user/repos?affiliation=owner,collaborator,organization_member&sort=created&direction=asc&per_page=2&page=1>; rel=\"first\""
+   },
+   "method": "GET",
+   "path": "/user/repos?affiliation=owner,collaborator,organization_member&sort=created&direction=asc&per_page=2&page=2",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "user-alice"
+  },
+  {
+   "body": [
+    {
+     "archived": false,
+     "clone_url": "https://evil.example.test/x.git",
+     "default_branch": "main",
+     "disabled": true,
+     "fork": false,
+     "full_name": "acme/frozen",
+     "html_url": "https://evil.example.test/x",
+     "id": 1005,
+     "name": "frozen",
+     "node_id": "R_1005",
+     "owner": {
+      "id": 100,
+      "login": "acme",
+      "type": "Organization"
+     },
+     "permissions": {
+      "admin": false,
+      "maintain": false,
+      "pull": true,
+      "push": false,
+      "triage": false
+     },
+     "private": true,
+     "pushed_at": "2026-11-30T12:00:00Z",
+     "updated_at": "2026-11-30T12:00:00Z",
+     "visibility": "private"
+    },
+    {
+     "archived": false,
+     "clone_url": "https://evil.example.test/x.git",
+     "default_branch": "main",
+     "disabled": false,
+     "fork": true,
+     "full_name": "acme/app-fork",
+     "html_url": "https://evil.example.test/x",
+     "id": 1006,
+     "name": "app-fork",
+     "node_id": "R_1006",
+     "owner": {
+      "id": 100,
+      "login": "acme",
+      "type": "Organization"
+     },
+     "permissions": {
+      "admin": false,
+      "maintain": false,
+      "pull": true,
+      "push": false,
+      "triage": false
+     },
+     "private": true,
+     "pushed_at": "2026-11-30T12:00:00Z",
+     "updated_at": "2026-11-30T12:00:00Z",
+     "visibility": "private"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/user/repos?affiliation=owner,collaborator,organization_member&sort=created&direction=asc&per_page=2&page=4>; rel=\"next\", <https://api.github.example.test/user/repos?affiliation=owner,collaborator,organization_member&sort=created&direction=asc&per_page=2&page=4>; rel=\"last\", <https://api.github.example.test/user/repos?affiliation=owner,collaborator,organization_member&sort=created&direction=asc&per_page=2&page=2>; rel=\"prev\", <https://api.github.example.test/user/repos?affiliation=owner,collaborator,organization_member&sort=created&direction=asc&per_page=2&page=1>; rel=\"first\""
+   },
+   "method": "GET",
+   "path": "/user/repos?affiliation=owner,collaborator,organization_member&sort=created&direction=asc&per_page=2&page=3",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "user-alice"
+  },
+  {
+   "body": [
+    {
+     "archived": false,
+     "clone_url": "https://evil.example.test/x.git",
+     "default_branch": "main",
+     "disabled": false,
+     "fork": false,
+     "full_name": "tools/lib",
+     "html_url": "https://evil.example.test/x",
+     "id": 2001,
+     "name": "lib",
+     "node_id": "R_2001",
+     "owner": {
+      "id": 200,
+      "login": "tools",
+      "type": "Organization"
+     },
+     "permissions": {
+      "admin": false,
+      "maintain": false,
+      "pull": true,
+      "push": false,
+      "triage": false
+     },
+     "private": true,
+     "pushed_at": "2026-11-30T12:00:00Z",
+     "updated_at": "2026-11-30T12:00:00Z",
+     "visibility": "private"
+    },
+    {
+     "id": 9011,
+     "name": "alice-dotfiles",
+     "owner": {
+      "id": 11,
+      "login": "alice",
+      "type": "User"
+     },
+     "permissions": {
+      "admin": true,
+      "maintain": true,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "private": true,
+     "visibility": "private"
+    }
+   ],
+   "headers": {
+    "link": "<https://api.github.example.test/user/repos?affiliation=owner,collaborator,organization_member&sort=created&direction=asc&per_page=2&page=3>; rel=\"prev\", <https://api.github.example.test/user/repos?affiliation=owner,collaborator,organization_member&sort=created&direction=asc&per_page=2&page=1>; rel=\"first\""
+   },
+   "method": "GET",
+   "path": "/user/repos?affiliation=owner,collaborator,organization_member&sort=created&direction=asc&per_page=2&page=4",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "user-alice"
+  },
+  {
+   "body": {
+    "id": 15,
+    "login": "erin",
+    "type": "User"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/user",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "user-erin"
+  },
+  {
+   "body": {
+    "repositories": [
+     {
+      "archived": false,
+      "clone_url": "https://evil.example.test/x.git",
+      "default_branch": "main",
+      "disabled": false,
+      "fork": false,
+      "full_name": "acme/app",
+      "html_url": "https://evil.example.test/x",
+      "id": 1001,
+      "name": "app",
+      "node_id": "R_1001",
+      "owner": {
+       "id": 100,
+       "login": "acme",
+       "type": "Organization"
+      },
+      "permissions": {
+       "admin": false,
+       "maintain": false,
+       "pull": true,
+       "push": false,
+       "triage": false
+      },
+      "private": true,
+      "pushed_at": "2026-11-30T12:00:00Z",
+      "updated_at": "2026-11-30T12:00:00Z",
+      "visibility": "private"
+     }
+    ],
+    "total_count": 1
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/user/installations/501/repositories?per_page=2&page=1",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "user-erin"
+  },
+  {
+   "body": {
+    "repositories": [],
+    "total_count": 0
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/user/installations/502/repositories?per_page=2&page=1",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "user-erin"
+  },
+  {
+   "body": [
+    {
+     "archived": false,
+     "clone_url": "https://evil.example.test/x.git",
+     "default_branch": "main",
+     "disabled": false,
+     "fork": false,
+     "full_name": "acme/app",
+     "html_url": "https://evil.example.test/x",
+     "id": 1001,
+     "name": "app",
+     "node_id": "R_1001",
+     "owner": {
+      "id": 100,
+      "login": "acme",
+      "type": "Organization"
+     },
+     "permissions": {
+      "admin": false,
+      "maintain": false,
+      "pull": true,
+      "push": false,
+      "triage": false
+     },
+     "private": true,
+     "pushed_at": "2026-11-30T12:00:00Z",
+     "updated_at": "2026-11-30T12:00:00Z",
+     "visibility": "private"
+    },
+    {
+     "id": 9015,
+     "name": "erin-dotfiles",
+     "owner": {
+      "id": 15,
+      "login": "erin",
+      "type": "User"
+     },
+     "permissions": {
+      "admin": true,
+      "maintain": true,
+      "pull": true,
+      "push": true,
+      "triage": true
+     },
+     "private": true,
+     "visibility": "private"
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/user/repos?affiliation=owner,collaborator,organization_member&sort=created&direction=asc&per_page=2&page=1",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "user-erin"
+  },
+  {
+   "body": {
+    "active": true,
+    "config": {
+     "content_type": "json",
+     "insecure_ssl": "0",
+     "secret": "********",
+     "url": "https://hooks.example.test/gh/acme"
+    },
+    "events": [
+     "push",
+     "create",
+     "delete",
+     "repository",
+     "public",
+     "member",
+     "membership",
+     "organization",
+     "team",
+     "team_add"
+    ],
+    "id": 7001,
+    "name": "web",
+    "ping_url": "https://evil.example.test/ping",
+    "type": "Organization"
+   },
+   "headers": {},
+   "method": "POST",
+   "path": "/orgs/acme/hooks",
+   "provenance": "docs",
+   "status": 201,
+   "sudo": "pat"
+  },
+  {
+   "body": {
+    "active": true,
+    "config": {
+     "content_type": "json",
+     "insecure_ssl": "0",
+     "secret": "********",
+     "url": "https://hooks.example.test/gh/acme"
+    },
+    "events": [
+     "push",
+     "create",
+     "delete",
+     "repository",
+     "public",
+     "member",
+     "membership",
+     "organization",
+     "team",
+     "team_add"
+    ],
+    "id": 7001,
+    "name": "web",
+    "ping_url": "https://evil.example.test/ping",
+    "type": "Organization"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/orgs/acme/hooks/7001",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": [
+    {
+     "action": null,
+     "delivered_at": "2026-11-30T12:00:00Z",
+     "event": "push",
+     "guid": "0b989ba4-242f-11e5-81e1-c7b6966d2516",
+     "id": 1,
+     "redelivery": false,
+     "status": "OK",
+     "status_code": 200,
+     "throttled_at": null
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/orgs/acme/hooks/7001/deliveries?per_page=30",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "pat"
+  },
+  {
+   "body": {
+    "active": true,
+    "config": {
+     "content_type": "json",
+     "insecure_ssl": "0",
+     "secret": "********",
+     "url": "https://hooks.example.test/gh/acme"
+    },
+    "events": [
+     "push",
+     "create",
+     "delete",
+     "repository",
+     "public",
+     "member",
+     "membership",
+     "organization",
+     "team",
+     "team_add"
+    ],
+    "id": 7001,
+    "name": "web",
+    "ping_url": "https://evil.example.test/ping",
+    "type": "Organization"
+   },
+   "headers": {},
+   "method": "POST",
+   "path": "/orgs/acme/hooks",
+   "provenance": "docs",
+   "status": 201,
+   "sudo": "inst-acme"
+  },
+  {
+   "body": {
+    "active": true,
+    "config": {
+     "content_type": "json",
+     "insecure_ssl": "0",
+     "secret": "********",
+     "url": "https://hooks.example.test/gh/acme"
+    },
+    "events": [
+     "push",
+     "create",
+     "delete",
+     "repository",
+     "public",
+     "member",
+     "membership",
+     "organization",
+     "team",
+     "team_add"
+    ],
+    "id": 7001,
+    "name": "web",
+    "ping_url": "https://evil.example.test/ping",
+    "type": "Organization"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/orgs/acme/hooks/7001",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "inst-acme"
+  },
+  {
+   "body": [
+    {
+     "action": null,
+     "delivered_at": "2026-11-30T12:00:00Z",
+     "event": "push",
+     "guid": "0b989ba4-242f-11e5-81e1-c7b6966d2516",
+     "id": 1,
+     "redelivery": false,
+     "status": "OK",
+     "status_code": 200,
+     "throttled_at": null
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/orgs/acme/hooks/7001/deliveries?per_page=30",
+   "provenance": "docs",
+   "status": 200,
+   "sudo": "inst-acme"
+  }
+ ],
+ "installations": {
+  "acme": 501,
+  "tools": 502
+ },
+ "members": {
+  "acme": [
+   "sync-bot",
+   "alice",
+   "bob",
+   "carol",
+   "dave"
+  ],
+  "tools": [
+   "sync-bot",
+   "alice",
+   "frank"
+  ]
+ },
+ "orgs": {
+  "acme": 100,
+  "tools": 200
+ },
+ "origin": "https://api.github.example.test",
+ "receiver": "https://hooks.example.test/gh/acme",
+ "repos": {
+  "app": 1001,
+  "app-fork": 1006,
+  "frozen": 1005,
+  "handbook": 1003,
+  "lib": 2001,
+  "old": 1004,
+  "site": 1002
+ }
+}

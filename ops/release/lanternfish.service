@@ -1,0 +1,81 @@
+# lanternfish daemon, systemd unit (design notes, not published).
+#
+# Install: the binaries to /usr/local/bin, this file to
+# /etc/systemd/system/lanternfish.service, the config to
+# /etc/lanternfish/lanternfish.toml (keys: docs/reference-config.md), and
+# create the user: useradd --system --no-create-home --shell /usr/sbin/nologin lanternfish
+#
+# Secrets: one LoadCredential= line per secret file; the config names them
+# as file:/run/credentials/lanternfish.service/<name>. The static token
+# file is a path key (auth.static_tokens), so it is loaded the same way.
+#
+# There is no reload: restart to apply a config change.
+
+[Unit]
+Description=lanternfish code search daemon
+Documentation=file:///usr/share/doc/lanternfish/operator-guide.md file:///usr/share/doc/lanternfish/reference-config.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=lanternfish
+Group=lanternfish
+ExecStartPre=/usr/local/bin/lanternfish-daemon check-config --config /etc/lanternfish/lanternfish.toml
+ExecStart=/usr/local/bin/lanternfish-daemon run --config /etc/lanternfish/lanternfish.toml
+Environment=LANTERNFISH_GIT=/usr/bin/git
+# data_dir = "/var/lib/lanternfish": created 0700 and owned by the service user.
+StateDirectory=lanternfish
+StateDirectoryMode=0700
+ConfigurationDirectory=lanternfish
+ConfigurationDirectoryMode=0755
+# Example secrets (uncomment and match the config):
+#LoadCredential=tokens.json:/etc/lanternfish/secrets/tokens.json
+#LoadCredential=ops.token:/etc/lanternfish/secrets/ops.token
+#LoadCredential=gitea.token:/etc/lanternfish/secrets/gitea.token
+UMask=0077
+Restart=on-failure
+RestartSec=5
+# The daemon joins its roles within 30 s of SIGTERM; nothing relies on a
+# clean stop (every write is crash-safe).
+TimeoutStopSec=45
+KillMode=mixed
+LimitNOFILE=65536
+
+# Sandbox. The only writable paths are the state directory and a private
+# /tmp; everything else is read-only or hidden.
+ReadWritePaths=/var/lib/lanternfish
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+# Hides other processes, including a git child's environment (which may
+# carry a host credential header), from other users.
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+DevicePolicy=closed
+KeyringMode=private
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

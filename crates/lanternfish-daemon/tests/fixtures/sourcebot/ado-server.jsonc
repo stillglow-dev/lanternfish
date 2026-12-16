@@ -1,0 +1,11 @@
+{
+  "connections": {
+    "tfs": {
+      "type": "azuredevops",
+      "deploymentType": "server",
+      "url": "https://tfs.example.test",
+      "token": { "env": "TFS_PAT" },
+      "orgs": ["DefaultCollection"]
+    }
+  }
+}

@@ -1,0 +1,3604 @@
+{
+ "accounts": {
+  "alice": 1000001,
+  "bob": 1000002,
+  "carol": 1000003,
+  "dave": 1000004,
+  "erin": 1000005,
+  "frank": 1000006
+ },
+ "admin": 1000000,
+ "exchanges": [
+  {
+   "method": "GET",
+   "path": "/a/projects/?type=CODE&n=3&S=0&state=ACTIVE",
+   "raw": ")]}'\n{\"All-Projects\": {\"id\": \"All-Projects\", \"name\": \"All-Projects\", \"state\": \"ACTIVE\"}, \"All-Users\": {\"id\": \"All-Users\", \"name\": \"All-Users\", \"state\": \"ACTIVE\"}, \"core-api\": {\"_more_projects\": true, \"id\": \"core-api\", \"name\": \"core-api\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/?type=CODE&n=3&S=1&state=ACTIVE",
+   "raw": ")]}'\n{\"All-Users\": {\"id\": \"All-Users\", \"name\": \"All-Users\", \"state\": \"ACTIVE\"}, \"core-api\": {\"id\": \"core-api\", \"name\": \"core-api\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}, \"handbook\": {\"_more_projects\": true, \"id\": \"handbook\", \"name\": \"handbook\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/?type=CODE&n=3&S=2&state=ACTIVE",
+   "raw": ")]}'\n{\"core-api\": {\"id\": \"core-api\", \"name\": \"core-api\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}, \"handbook\": {\"id\": \"handbook\", \"name\": \"handbook\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}, \"legacy\": {\"_more_projects\": true, \"id\": \"legacy\", \"name\": \"legacy\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/?type=CODE&n=3&S=3&state=ACTIVE",
+   "raw": ")]}'\n{\"handbook\": {\"id\": \"handbook\", \"name\": \"handbook\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}, \"legacy\": {\"id\": \"legacy\", \"name\": \"legacy\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}, \"monorepo\": {\"_more_projects\": true, \"id\": \"monorepo\", \"name\": \"monorepo\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/?type=CODE&n=3&S=4&state=ACTIVE",
+   "raw": ")]}'\n{\"legacy\": {\"id\": \"legacy\", \"name\": \"legacy\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}, \"monorepo\": {\"id\": \"monorepo\", \"name\": \"monorepo\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}, \"monorepo-child\": {\"_more_projects\": true, \"id\": \"monorepo-child\", \"name\": \"monorepo-child\", \"parent\": \"monorepo\", \"state\": \"ACTIVE\"}}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/?type=CODE&n=3&S=5&state=ACTIVE",
+   "raw": ")]}'\n{\"monorepo\": {\"id\": \"monorepo\", \"name\": \"monorepo\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}, \"monorepo-child\": {\"id\": \"monorepo-child\", \"name\": \"monorepo-child\", \"parent\": \"monorepo\", \"state\": \"ACTIVE\"}, \"ops-secrets\": {\"_more_projects\": true, \"id\": \"ops-secrets\", \"name\": \"ops-secrets\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/?type=CODE&n=3&S=6&state=ACTIVE",
+   "raw": ")]}'\n{\"monorepo-child\": {\"id\": \"monorepo-child\", \"name\": \"monorepo-child\", \"parent\": \"monorepo\", \"state\": \"ACTIVE\"}, \"ops-secrets\": {\"id\": \"ops-secrets\", \"name\": \"ops-secrets\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}, \"oss-tool\": {\"_more_projects\": true, \"id\": \"oss-tool\", \"name\": \"oss-tool\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/?type=CODE&n=3&S=7&state=ACTIVE",
+   "raw": ")]}'\n{\"ops-secrets\": {\"id\": \"ops-secrets\", \"name\": \"ops-secrets\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}, \"oss-tool\": {\"id\": \"oss-tool\", \"name\": \"oss-tool\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}, \"restricted\": {\"_more_projects\": true, \"id\": \"restricted\", \"name\": \"restricted\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/?type=CODE&n=3&S=8&state=ACTIVE",
+   "raw": ")]}'\n{\"oss-tool\": {\"id\": \"oss-tool\", \"name\": \"oss-tool\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}, \"restricted\": {\"id\": \"restricted\", \"name\": \"restricted\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}, \"shared-lib\": {\"_more_projects\": true, \"id\": \"shared-lib\", \"name\": \"shared-lib\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/?type=CODE&n=3&S=9&state=ACTIVE",
+   "raw": ")]}'\n{\"restricted\": {\"id\": \"restricted\", \"name\": \"restricted\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}, \"shared-lib\": {\"id\": \"shared-lib\", \"name\": \"shared-lib\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}, \"web-app\": {\"id\": \"web-app\", \"name\": \"web-app\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/?type=CODE&n=3&S=10&state=ACTIVE",
+   "raw": ")]}'\n{\"shared-lib\": {\"id\": \"shared-lib\", \"name\": \"shared-lib\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}, \"web-app\": {\"id\": \"web-app\", \"name\": \"web-app\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/?type=CODE&n=3&S=11&state=ACTIVE",
+   "raw": ")]}'\n{\"web-app\": {\"id\": \"web-app\", \"name\": \"web-app\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/?type=CODE&n=3&S=0&state=READ_ONLY",
+   "raw": ")]}'\n{\"frozen\": {\"id\": \"frozen\", \"name\": \"frozen\", \"parent\": \"All-Projects\", \"state\": \"READ_ONLY\"}}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/?type=CODE&n=3&S=0&state=HIDDEN",
+   "raw": ")]}'\n{\"vault\": {\"id\": \"vault\", \"name\": \"vault\", \"state\": \"HIDDEN\"}}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/accounts/self",
+   "raw": ")]}'\n{\"_account_id\": 1000000, \"username\": \"admin\"}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/accounts/self/capabilities",
+   "raw": ")]}'\n{\"accessDatabase\": true, \"administrateServer\": true, \"streamEvents\": true, \"viewAccess\": true}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/config/server/version",
+   "raw": ")]}'\n\"3.15.0-2\"",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/accounts/1000000/tokens",
+   "raw": ")]}'\n[{\"expiration\": \"2027-06-01 00:00:00.000000000\", \"id\": \"lanternfish\"}]",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/All-Projects/access",
+   "raw": ")]}'\n{\"local\": {\"refs/*\": {\"permissions\": {\"read\": {\"rules\": {\"adm0000000000000000000000000000000000001\": {\"action\": \"ALLOW\"}, \"global:Registered-Users\": {\"action\": \"ALLOW\"}}}}}, \"refs/for/*\": {\"permissions\": {\"push\": {\"rules\": {\"global:Registered-Users\": {\"action\": \"ALLOW\"}}}}}, \"refs/meta/config\": {\"permissions\": {\"read\": {\"exclusive\": true, \"rules\": {\"adm0000000000000000000000000000000000001\": {\"action\": \"ALLOW\"}, \"global:Project-Owners\": {\"action\": \"ALLOW\"}}}}}, \"refs/meta/version\": {\"permissions\": {}}}, \"revision\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/access",
+   "raw": ")]}'\n{\"inherits_from\": {\"id\": \"All-Projects\", \"name\": \"All-Projects\"}, \"local\": {\"refs/*\": {\"permissions\": {\"read\": {\"rules\": {\"adm0000000000000000000000000000000000001\": {\"action\": \"ALLOW\"}, \"core000000000000000000000000000000000002\": {\"action\": \"ALLOW\"}, \"global:Registered-Users\": {\"action\": \"DENY\"}}}}}}, \"revision\": \"c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1\"}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api",
+   "raw": ")]}'\n{\"id\": \"core-api\", \"name\": \"core-api\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000000",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000000&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000001&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000002&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000003&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"message\": \"user 1000003 cannot read refs/heads/main\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000004&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"message\": \"user 1000004 cannot read refs/heads/main\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000005&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"message\": \"user 1000005 cannot read refs/heads/main\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000006&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"message\": \"user 1000006 cannot read refs/heads/main\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000000&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000001&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000002&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000003&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"message\": \"user 1000003 cannot read refs/heads/dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000004&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"message\": \"user 1000004 cannot read refs/heads/dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000005&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"message\": \"user 1000005 cannot read refs/heads/dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000006&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"message\": \"user 1000006 cannot read refs/heads/dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000000&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000001&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000002&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000003&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"message\": \"user 1000003 cannot read refs/heads/feature/x\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000004&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"message\": \"user 1000004 cannot read refs/heads/feature/x\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000005&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"message\": \"user 1000005 cannot read refs/heads/feature/x\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000006&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"message\": \"user 1000006 cannot read refs/heads/feature/x\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000000&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000001&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000002&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000003&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"message\": \"user 1000003 cannot read refs/tags/v0.1\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000004&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"message\": \"user 1000004 cannot read refs/tags/v0.1\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000005&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"message\": \"user 1000005 cannot read refs/tags/v0.1\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000006&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"message\": \"user 1000006 cannot read refs/tags/v0.1\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000000&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000001&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000002&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000003&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"message\": \"user 1000003 cannot read refs/tags/v0.2-dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000004&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"message\": \"user 1000004 cannot read refs/tags/v0.2-dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000005&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"message\": \"user 1000005 cannot read refs/tags/v0.2-dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/core-api/check.access?account=1000006&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"message\": \"user 1000006 cannot read refs/tags/v0.2-dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/access",
+   "raw": ")]}'\n{\"inherits_from\": {\"id\": \"All-Projects\", \"name\": \"All-Projects\"}, \"local\": {\"refs/*\": {\"permissions\": {\"read\": {\"rules\": {\"adm0000000000000000000000000000000000001\": {\"action\": \"ALLOW\"}, \"global:Registered-Users\": {\"action\": \"DENY\"}, \"web0000000000000000000000000000000000003\": {\"action\": \"ALLOW\"}}}}}}, \"revision\": \"c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2\"}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app",
+   "raw": ")]}'\n{\"id\": \"web-app\", \"name\": \"web-app\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000000",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000000&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000001&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"message\": \"user 1000001 cannot read refs/heads/main\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000002&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"message\": \"user 1000002 cannot read refs/heads/main\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000003&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000004&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000005&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"message\": \"user 1000005 cannot read refs/heads/main\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000006&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000000&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000001&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"message\": \"user 1000001 cannot read refs/heads/dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000002&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"message\": \"user 1000002 cannot read refs/heads/dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000003&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000004&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000005&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"message\": \"user 1000005 cannot read refs/heads/dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000006&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000000&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000001&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"message\": \"user 1000001 cannot read refs/heads/feature/x\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000002&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"message\": \"user 1000002 cannot read refs/heads/feature/x\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000003&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000004&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000005&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"message\": \"user 1000005 cannot read refs/heads/feature/x\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000006&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000000&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000001&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"message\": \"user 1000001 cannot read refs/tags/v0.1\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000002&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"message\": \"user 1000002 cannot read refs/tags/v0.1\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000003&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000004&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000005&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"message\": \"user 1000005 cannot read refs/tags/v0.1\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000006&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000000&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000001&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"message\": \"user 1000001 cannot read refs/tags/v0.2-dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000002&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"message\": \"user 1000002 cannot read refs/tags/v0.2-dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000003&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000004&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000005&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"message\": \"user 1000005 cannot read refs/tags/v0.2-dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/web-app/check.access?account=1000006&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/access",
+   "raw": ")]}'\n{\"inherits_from\": {\"id\": \"All-Projects\", \"name\": \"All-Projects\"}, \"local\": {\"refs/*\": {\"permissions\": {\"read\": {\"rules\": {\"adm0000000000000000000000000000000000001\": {\"action\": \"ALLOW\"}, \"core000000000000000000000000000000000002\": {\"action\": \"ALLOW\"}, \"global:Registered-Users\": {\"action\": \"DENY\"}, \"web0000000000000000000000000000000000003\": {\"action\": \"ALLOW\"}}}}}}, \"revision\": \"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3\"}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib",
+   "raw": ")]}'\n{\"id\": \"shared-lib\", \"name\": \"shared-lib\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000000",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000000&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000001&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000002&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000003&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000004&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000005&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"message\": \"user 1000005 cannot read refs/heads/main\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000006&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000000&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000001&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000002&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000003&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000004&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000005&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"message\": \"user 1000005 cannot read refs/heads/dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000006&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000000&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000001&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000002&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000003&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000004&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000005&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"message\": \"user 1000005 cannot read refs/heads/feature/x\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000006&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000000&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000001&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000002&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000003&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000004&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000005&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"message\": \"user 1000005 cannot read refs/tags/v0.1\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000006&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000000&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000001&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000002&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000003&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000004&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000005&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"message\": \"user 1000005 cannot read refs/tags/v0.2-dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/shared-lib/check.access?account=1000006&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/access",
+   "raw": ")]}'\n{\"inherits_from\": {\"id\": \"All-Projects\", \"name\": \"All-Projects\"}, \"local\": {\"refs/*\": {\"permissions\": {\"read\": {\"rules\": {\"adm0000000000000000000000000000000000001\": {\"action\": \"ALLOW\"}, \"dav0000000000000000000000000000000000005\": {\"action\": \"ALLOW\"}, \"global:Registered-Users\": {\"action\": \"DENY\"}}}}}}, \"revision\": \"c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4\"}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets",
+   "raw": ")]}'\n{\"id\": \"ops-secrets\", \"name\": \"ops-secrets\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000000",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000000&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000001&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"message\": \"user 1000001 cannot read refs/heads/main\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000002&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"message\": \"user 1000002 cannot read refs/heads/main\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000003&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"message\": \"user 1000003 cannot read refs/heads/main\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000004&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000005&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"message\": \"user 1000005 cannot read refs/heads/main\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000006&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"message\": \"user 1000006 cannot read refs/heads/main\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000000&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000001&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"message\": \"user 1000001 cannot read refs/heads/dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000002&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"message\": \"user 1000002 cannot read refs/heads/dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000003&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"message\": \"user 1000003 cannot read refs/heads/dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000004&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000005&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"message\": \"user 1000005 cannot read refs/heads/dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000006&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"message\": \"user 1000006 cannot read refs/heads/dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000000&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000001&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"message\": \"user 1000001 cannot read refs/heads/feature/x\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000002&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"message\": \"user 1000002 cannot read refs/heads/feature/x\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000003&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"message\": \"user 1000003 cannot read refs/heads/feature/x\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000004&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000005&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"message\": \"user 1000005 cannot read refs/heads/feature/x\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000006&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"message\": \"user 1000006 cannot read refs/heads/feature/x\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000000&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000001&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"message\": \"user 1000001 cannot read refs/tags/v0.1\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000002&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"message\": \"user 1000002 cannot read refs/tags/v0.1\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000003&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"message\": \"user 1000003 cannot read refs/tags/v0.1\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000004&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000005&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"message\": \"user 1000005 cannot read refs/tags/v0.1\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000006&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"message\": \"user 1000006 cannot read refs/tags/v0.1\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000000&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000001&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"message\": \"user 1000001 cannot read refs/tags/v0.2-dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000002&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"message\": \"user 1000002 cannot read refs/tags/v0.2-dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000003&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"message\": \"user 1000003 cannot read refs/tags/v0.2-dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000004&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000005&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"message\": \"user 1000005 cannot read refs/tags/v0.2-dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/ops-secrets/check.access?account=1000006&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"message\": \"user 1000006 cannot read refs/tags/v0.2-dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/access",
+   "raw": ")]}'\n{\"inherits_from\": {\"id\": \"All-Projects\", \"name\": \"All-Projects\"}, \"local\": {\"refs/*\": {\"permissions\": {\"read\": {\"rules\": {\"adm0000000000000000000000000000000000001\": {\"action\": \"ALLOW\"}, \"global:Registered-Users\": {\"action\": \"DENY\"}}}}}}, \"revision\": \"c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5\"}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy",
+   "raw": ")]}'\n{\"id\": \"legacy\", \"name\": \"legacy\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000000",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000000&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000001&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"message\": \"user 1000001 cannot read refs/heads/main\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000002&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"message\": \"user 1000002 cannot read refs/heads/main\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000003&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"message\": \"user 1000003 cannot read refs/heads/main\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000004&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"message\": \"user 1000004 cannot read refs/heads/main\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000005&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"message\": \"user 1000005 cannot read refs/heads/main\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000006&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"message\": \"user 1000006 cannot read refs/heads/main\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000000&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000001&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"message\": \"user 1000001 cannot read refs/heads/dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000002&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"message\": \"user 1000002 cannot read refs/heads/dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000003&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"message\": \"user 1000003 cannot read refs/heads/dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000004&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"message\": \"user 1000004 cannot read refs/heads/dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000005&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"message\": \"user 1000005 cannot read refs/heads/dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000006&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"message\": \"user 1000006 cannot read refs/heads/dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000000&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000001&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"message\": \"user 1000001 cannot read refs/heads/feature/x\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000002&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"message\": \"user 1000002 cannot read refs/heads/feature/x\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000003&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"message\": \"user 1000003 cannot read refs/heads/feature/x\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000004&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"message\": \"user 1000004 cannot read refs/heads/feature/x\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000005&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"message\": \"user 1000005 cannot read refs/heads/feature/x\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000006&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"message\": \"user 1000006 cannot read refs/heads/feature/x\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000000&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000001&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"message\": \"user 1000001 cannot read refs/tags/v0.1\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000002&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"message\": \"user 1000002 cannot read refs/tags/v0.1\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000003&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"message\": \"user 1000003 cannot read refs/tags/v0.1\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000004&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"message\": \"user 1000004 cannot read refs/tags/v0.1\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000005&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"message\": \"user 1000005 cannot read refs/tags/v0.1\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000006&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"message\": \"user 1000006 cannot read refs/tags/v0.1\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000000&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000001&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"message\": \"user 1000001 cannot read refs/tags/v0.2-dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000002&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"message\": \"user 1000002 cannot read refs/tags/v0.2-dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000003&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"message\": \"user 1000003 cannot read refs/tags/v0.2-dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000004&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"message\": \"user 1000004 cannot read refs/tags/v0.2-dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000005&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"message\": \"user 1000005 cannot read refs/tags/v0.2-dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/legacy/check.access?account=1000006&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"message\": \"user 1000006 cannot read refs/tags/v0.2-dev\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/access",
+   "raw": ")]}'\n{\"inherits_from\": {\"id\": \"All-Projects\", \"name\": \"All-Projects\"}, \"local\": {}, \"revision\": \"c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6c6\"}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook",
+   "raw": ")]}'\n{\"id\": \"handbook\", \"name\": \"handbook\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000000",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000000&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000001&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000002&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000003&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000004&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000005&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000006&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000000&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000001&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000002&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000003&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000004&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000005&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000006&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000000&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000001&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000002&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000003&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000004&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000005&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000006&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000000&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000001&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000002&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000003&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000004&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000005&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000006&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000000&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000001&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000002&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000003&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000004&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000005&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/handbook/check.access?account=1000006&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/access",
+   "raw": ")]}'\n{\"inherits_from\": {\"id\": \"All-Projects\", \"name\": \"All-Projects\"}, \"local\": {\"refs/*\": {\"permissions\": {\"read\": {\"rules\": {\"global:Anonymous-Users\": {\"action\": \"ALLOW\"}}}}}}, \"revision\": \"c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7\"}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool",
+   "raw": ")]}'\n{\"id\": \"oss-tool\", \"name\": \"oss-tool\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000000",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000000&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000001&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000002&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000003&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000004&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000005&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000006&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000000&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000001&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000002&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000003&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000004&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000005&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000006&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000000&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000001&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000002&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000003&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000004&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000005&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000006&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000000&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000001&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000002&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000003&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000004&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000005&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000006&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000000&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000001&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000002&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000003&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000004&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000005&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/oss-tool/check.access?account=1000006&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/access",
+   "raw": ")]}'\n{\"inherits_from\": {\"id\": \"All-Projects\", \"name\": \"All-Projects\"}, \"local\": {\"refs/heads/release/*\": {\"permissions\": {\"read\": {\"rules\": {\"con0000000000000000000000000000000000004\": {\"action\": \"BLOCK\"}}}}}, \"refs/heads/secret\": {\"permissions\": {\"read\": {\"rules\": {\"con0000000000000000000000000000000000004\": {\"action\": \"DENY\"}}}}}}, \"revision\": \"c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8\"}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo",
+   "raw": ")]}'\n{\"id\": \"monorepo\", \"name\": \"monorepo\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000000",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000000&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000001&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000002&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000003&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000004&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000005&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000006&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000000&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000001&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000002&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000003&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000004&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000005&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000006&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000000&perm=read&ref=refs%2Fheads%2Fsecret",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000001&perm=read&ref=refs%2Fheads%2Fsecret",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000002&perm=read&ref=refs%2Fheads%2Fsecret",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000003&perm=read&ref=refs%2Fheads%2Fsecret",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000004&perm=read&ref=refs%2Fheads%2Fsecret",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000005&perm=read&ref=refs%2Fheads%2Fsecret",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000006&perm=read&ref=refs%2Fheads%2Fsecret",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000000&perm=read&ref=refs%2Fheads%2Frelease%2F1.0",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000001&perm=read&ref=refs%2Fheads%2Frelease%2F1.0",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000002&perm=read&ref=refs%2Fheads%2Frelease%2F1.0",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000003&perm=read&ref=refs%2Fheads%2Frelease%2F1.0",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000004&perm=read&ref=refs%2Fheads%2Frelease%2F1.0",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000005&perm=read&ref=refs%2Fheads%2Frelease%2F1.0",
+   "raw": ")]}'\n{\"message\": \"user 1000005 cannot read refs/heads/release/1.0\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000006&perm=read&ref=refs%2Fheads%2Frelease%2F1.0",
+   "raw": ")]}'\n{\"message\": \"user 1000006 cannot read refs/heads/release/1.0\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000000&perm=read&ref=refs%2Ftags%2Fv0.9",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000001&perm=read&ref=refs%2Ftags%2Fv0.9",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000002&perm=read&ref=refs%2Ftags%2Fv0.9",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000003&perm=read&ref=refs%2Ftags%2Fv0.9",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000004&perm=read&ref=refs%2Ftags%2Fv0.9",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000005&perm=read&ref=refs%2Ftags%2Fv0.9",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000006&perm=read&ref=refs%2Ftags%2Fv0.9",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000000&perm=read&ref=refs%2Ftags%2Fv1.0",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000001&perm=read&ref=refs%2Ftags%2Fv1.0",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000002&perm=read&ref=refs%2Ftags%2Fv1.0",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000003&perm=read&ref=refs%2Ftags%2Fv1.0",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000004&perm=read&ref=refs%2Ftags%2Fv1.0",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000005&perm=read&ref=refs%2Ftags%2Fv1.0",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo/check.access?account=1000006&perm=read&ref=refs%2Ftags%2Fv1.0",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/access",
+   "raw": ")]}'\n{\"inherits_from\": {\"id\": \"monorepo\", \"name\": \"monorepo\"}, \"local\": {\"refs/heads/release/*\": {\"permissions\": {\"read\": {\"rules\": {\"con0000000000000000000000000000000000004\": {\"action\": \"ALLOW\"}}}}}}, \"revision\": \"c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9c9\"}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child",
+   "raw": ")]}'\n{\"id\": \"monorepo-child\", \"name\": \"monorepo-child\", \"parent\": \"monorepo\", \"state\": \"ACTIVE\"}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000000",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000000&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000001&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000002&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000003&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000004&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000005&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000006&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000000&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000001&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000002&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000003&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000004&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000005&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000006&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000000&perm=read&ref=refs%2Fheads%2Fsecret",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000001&perm=read&ref=refs%2Fheads%2Fsecret",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000002&perm=read&ref=refs%2Fheads%2Fsecret",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000003&perm=read&ref=refs%2Fheads%2Fsecret",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000004&perm=read&ref=refs%2Fheads%2Fsecret",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000005&perm=read&ref=refs%2Fheads%2Fsecret",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000006&perm=read&ref=refs%2Fheads%2Fsecret",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000000&perm=read&ref=refs%2Fheads%2Frelease%2F1.0",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000001&perm=read&ref=refs%2Fheads%2Frelease%2F1.0",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000002&perm=read&ref=refs%2Fheads%2Frelease%2F1.0",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000003&perm=read&ref=refs%2Fheads%2Frelease%2F1.0",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000004&perm=read&ref=refs%2Fheads%2Frelease%2F1.0",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000005&perm=read&ref=refs%2Fheads%2Frelease%2F1.0",
+   "raw": ")]}'\n{\"message\": \"user 1000005 cannot read refs/heads/release/1.0\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000006&perm=read&ref=refs%2Fheads%2Frelease%2F1.0",
+   "raw": ")]}'\n{\"message\": \"user 1000006 cannot read refs/heads/release/1.0\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000000&perm=read&ref=refs%2Ftags%2Fv0.9",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000001&perm=read&ref=refs%2Ftags%2Fv0.9",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000002&perm=read&ref=refs%2Ftags%2Fv0.9",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000003&perm=read&ref=refs%2Ftags%2Fv0.9",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000004&perm=read&ref=refs%2Ftags%2Fv0.9",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000005&perm=read&ref=refs%2Ftags%2Fv0.9",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000006&perm=read&ref=refs%2Ftags%2Fv0.9",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000000&perm=read&ref=refs%2Ftags%2Fv1.0",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000001&perm=read&ref=refs%2Ftags%2Fv1.0",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000002&perm=read&ref=refs%2Ftags%2Fv1.0",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000003&perm=read&ref=refs%2Ftags%2Fv1.0",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000004&perm=read&ref=refs%2Ftags%2Fv1.0",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000005&perm=read&ref=refs%2Ftags%2Fv1.0",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/monorepo-child/check.access?account=1000006&perm=read&ref=refs%2Ftags%2Fv1.0",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/access",
+   "raw": ")]}'\n{\"inherits_from\": {\"id\": \"All-Projects\", \"name\": \"All-Projects\"}, \"local\": {}, \"revision\": \"cacacacacacacacacacacacacacacacacacacaca\"}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen",
+   "raw": ")]}'\n{\"id\": \"frozen\", \"name\": \"frozen\", \"parent\": \"All-Projects\", \"state\": \"READ_ONLY\"}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000000",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000000&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000001&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000002&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000003&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000004&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000005&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000006&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000000&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000001&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000002&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000003&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000004&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000005&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000006&perm=read&ref=refs%2Fheads%2Fdev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000000&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000001&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000002&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000003&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000004&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000005&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000006&perm=read&ref=refs%2Fheads%2Ffeature%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000000&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000001&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000002&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000003&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000004&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000005&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000006&perm=read&ref=refs%2Ftags%2Fv0.1",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000000&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000001&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000002&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000003&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000004&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000005&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/frozen/check.access?account=1000006&perm=read&ref=refs%2Ftags%2Fv0.2-dev",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/restricted/access",
+   "raw": ")]}'\n{\"inherits_from\": {\"id\": \"All-Projects\", \"name\": \"All-Projects\"}, \"local\": {\"refs/heads/restricted/*\": {\"permissions\": {\"read\": {\"exclusive\": true, \"rules\": {\"core000000000000000000000000000000000002\": {\"action\": \"ALLOW\"}}}}}}, \"revision\": \"cbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcbcb\"}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/restricted",
+   "raw": ")]}'\n{\"id\": \"restricted\", \"name\": \"restricted\", \"parent\": \"All-Projects\", \"state\": \"ACTIVE\"}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/restricted/check.access?account=1000000",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/restricted/check.access?account=1000000&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/restricted/check.access?account=1000001&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/restricted/check.access?account=1000002&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/restricted/check.access?account=1000003&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/restricted/check.access?account=1000004&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/restricted/check.access?account=1000005&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/restricted/check.access?account=1000006&perm=read&ref=refs%2Fheads%2Fmain",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/restricted/check.access?account=1000000&perm=read&ref=refs%2Fheads%2Frestricted%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/restricted/check.access?account=1000001&perm=read&ref=refs%2Fheads%2Frestricted%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/restricted/check.access?account=1000002&perm=read&ref=refs%2Fheads%2Frestricted%2Fx",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/restricted/check.access?account=1000003&perm=read&ref=refs%2Fheads%2Frestricted%2Fx",
+   "raw": ")]}'\n{\"message\": \"user 1000003 cannot read refs/heads/restricted/x\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/restricted/check.access?account=1000004&perm=read&ref=refs%2Fheads%2Frestricted%2Fx",
+   "raw": ")]}'\n{\"message\": \"user 1000004 cannot read refs/heads/restricted/x\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/restricted/check.access?account=1000005&perm=read&ref=refs%2Fheads%2Frestricted%2Fx",
+   "raw": ")]}'\n{\"message\": \"user 1000005 cannot read refs/heads/restricted/x\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/restricted/check.access?account=1000006&perm=read&ref=refs%2Fheads%2Frestricted%2Fx",
+   "raw": ")]}'\n{\"message\": \"user 1000006 cannot read refs/heads/restricted/x\", \"status\": 403}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/restricted/check.access?account=1000000&perm=read&ref=refs%2Ftags%2Fv-main",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/restricted/check.access?account=1000001&perm=read&ref=refs%2Ftags%2Fv-main",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/restricted/check.access?account=1000002&perm=read&ref=refs%2Ftags%2Fv-main",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/restricted/check.access?account=1000003&perm=read&ref=refs%2Ftags%2Fv-main",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/restricted/check.access?account=1000004&perm=read&ref=refs%2Ftags%2Fv-main",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/restricted/check.access?account=1000005&perm=read&ref=refs%2Ftags%2Fv-main",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/restricted/check.access?account=1000006&perm=read&ref=refs%2Ftags%2Fv-main",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/restricted/check.access?account=1000000&perm=read&ref=refs%2Ftags%2Fv-r",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/restricted/check.access?account=1000001&perm=read&ref=refs%2Ftags%2Fv-r",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/restricted/check.access?account=1000002&perm=read&ref=refs%2Ftags%2Fv-r",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/restricted/check.access?account=1000003&perm=read&ref=refs%2Ftags%2Fv-r",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/restricted/check.access?account=1000004&perm=read&ref=refs%2Ftags%2Fv-r",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/restricted/check.access?account=1000005&perm=read&ref=refs%2Ftags%2Fv-r",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/restricted/check.access?account=1000006&perm=read&ref=refs%2Ftags%2Fv-r",
+   "raw": ")]}'\n{\"status\": 200}",
+   "runas": null,
+   "status": 200
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/vault",
+   "raw": "Not found: vault",
+   "runas": null,
+   "status": 404
+  },
+  {
+   "method": "GET",
+   "path": "/a/projects/vault/access",
+   "raw": "Not found: vault",
+   "runas": null,
+   "status": 404
+  }
+ ],
+ "origin": "http://gerrit.example.test:8080",
+ "reach": [
+  [
+   "1010000000000000000000000000000000000000",
+   "1020000000000000000000000000000000000000"
+  ],
+  [
+   "1010000000000000000000000000000000000000",
+   "1030000000000000000000000000000000000000"
+  ],
+  [
+   "2010000000000000000000000000000000000000",
+   "2020000000000000000000000000000000000000"
+  ],
+  [
+   "2010000000000000000000000000000000000000",
+   "2030000000000000000000000000000000000000"
+  ],
+  [
+   "3010000000000000000000000000000000000000",
+   "3020000000000000000000000000000000000000"
+  ],
+  [
+   "3010000000000000000000000000000000000000",
+   "3030000000000000000000000000000000000000"
+  ],
+  [
+   "4010000000000000000000000000000000000000",
+   "4020000000000000000000000000000000000000"
+  ],
+  [
+   "4010000000000000000000000000000000000000",
+   "4030000000000000000000000000000000000000"
+  ],
+  [
+   "5010000000000000000000000000000000000000",
+   "5020000000000000000000000000000000000000"
+  ],
+  [
+   "5010000000000000000000000000000000000000",
+   "5030000000000000000000000000000000000000"
+  ],
+  [
+   "6010000000000000000000000000000000000000",
+   "6020000000000000000000000000000000000000"
+  ],
+  [
+   "6010000000000000000000000000000000000000",
+   "6030000000000000000000000000000000000000"
+  ],
+  [
+   "7010000000000000000000000000000000000000",
+   "7020000000000000000000000000000000000000"
+  ],
+  [
+   "7010000000000000000000000000000000000000",
+   "7030000000000000000000000000000000000000"
+  ],
+  [
+   "8010000000000000000000000000000000000000",
+   "8020000000000000000000000000000000000000"
+  ],
+  [
+   "8010000000000000000000000000000000000000",
+   "8030000000000000000000000000000000000000"
+  ],
+  [
+   "c010000000000000000000000000000000000000",
+   "c020000000000000000000000000000000000000"
+  ],
+  [
+   "a010000000000000000000000000000000000000",
+   "a020000000000000000000000000000000000000"
+  ],
+  [
+   "a010000000000000000000000000000000000000",
+   "a030000000000000000000000000000000000000"
+  ],
+  [
+   "a010000000000000000000000000000000000000",
+   "a040000000000000000000000000000000000000"
+  ],
+  [
+   "b010000000000000000000000000000000000000",
+   "b020000000000000000000000000000000000000"
+  ],
+  [
+   "b010000000000000000000000000000000000000",
+   "b030000000000000000000000000000000000000"
+  ],
+  [
+   "b010000000000000000000000000000000000000",
+   "b040000000000000000000000000000000000000"
+  ]
+ ],
+ "refs": {
+  "core-api": [
+   {
+    "name": "refs/heads/main",
+    "oid": "1010000000000000000000000000000000000000",
+    "peeled": null
+   },
+   {
+    "name": "refs/heads/dev",
+    "oid": "1020000000000000000000000000000000000000",
+    "peeled": null
+   },
+   {
+    "name": "refs/heads/feature/x",
+    "oid": "1030000000000000000000000000000000000000",
+    "peeled": null
+   },
+   {
+    "name": "refs/tags/v0.1",
+    "oid": "1090000000000000000000000000000000000000",
+    "peeled": "1010000000000000000000000000000000000000"
+   },
+   {
+    "name": "refs/tags/v0.2-dev",
+    "oid": "1020000000000000000000000000000000000000",
+    "peeled": null
+   }
+  ],
+  "frozen": [
+   {
+    "name": "refs/heads/main",
+    "oid": "8010000000000000000000000000000000000000",
+    "peeled": null
+   },
+   {
+    "name": "refs/heads/dev",
+    "oid": "8020000000000000000000000000000000000000",
+    "peeled": null
+   },
+   {
+    "name": "refs/heads/feature/x",
+    "oid": "8030000000000000000000000000000000000000",
+    "peeled": null
+   },
+   {
+    "name": "refs/tags/v0.1",
+    "oid": "8090000000000000000000000000000000000000",
+    "peeled": "8010000000000000000000000000000000000000"
+   },
+   {
+    "name": "refs/tags/v0.2-dev",
+    "oid": "8020000000000000000000000000000000000000",
+    "peeled": null
+   }
+  ],
+  "handbook": [
+   {
+    "name": "refs/heads/main",
+    "oid": "6010000000000000000000000000000000000000",
+    "peeled": null
+   },
+   {
+    "name": "refs/heads/dev",
+    "oid": "6020000000000000000000000000000000000000",
+    "peeled": null
+   },
+   {
+    "name": "refs/heads/feature/x",
+    "oid": "6030000000000000000000000000000000000000",
+    "peeled": null
+   },
+   {
+    "name": "refs/tags/v0.1",
+    "oid": "6090000000000000000000000000000000000000",
+    "peeled": "6010000000000000000000000000000000000000"
+   },
+   {
+    "name": "refs/tags/v0.2-dev",
+    "oid": "6020000000000000000000000000000000000000",
+    "peeled": null
+   }
+  ],
+  "legacy": [
+   {
+    "name": "refs/heads/main",
+    "oid": "5010000000000000000000000000000000000000",
+    "peeled": null
+   },
+   {
+    "name": "refs/heads/dev",
+    "oid": "5020000000000000000000000000000000000000",
+    "peeled": null
+   },
+   {
+    "name": "refs/heads/feature/x",
+    "oid": "5030000000000000000000000000000000000000",
+    "peeled": null
+   },
+   {
+    "name": "refs/tags/v0.1",
+    "oid": "5090000000000000000000000000000000000000",
+    "peeled": "5010000000000000000000000000000000000000"
+   },
+   {
+    "name": "refs/tags/v0.2-dev",
+    "oid": "5020000000000000000000000000000000000000",
+    "peeled": null
+   }
+  ],
+  "monorepo": [
+   {
+    "name": "refs/heads/main",
+    "oid": "a010000000000000000000000000000000000000",
+    "peeled": null
+   },
+   {
+    "name": "refs/heads/dev",
+    "oid": "a020000000000000000000000000000000000000",
+    "peeled": null
+   },
+   {
+    "name": "refs/heads/secret",
+    "oid": "a030000000000000000000000000000000000000",
+    "peeled": null
+   },
+   {
+    "name": "refs/heads/release/1.0",
+    "oid": "a040000000000000000000000000000000000000",
+    "peeled": null
+   },
+   {
+    "name": "refs/tags/v0.9",
+    "oid": "a080000000000000000000000000000000000000",
+    "peeled": "a010000000000000000000000000000000000000"
+   },
+   {
+    "name": "refs/tags/v1.0",
+    "oid": "a090000000000000000000000000000000000000",
+    "peeled": "a040000000000000000000000000000000000000"
+   }
+  ],
+  "monorepo-child": [
+   {
+    "name": "refs/heads/main",
+    "oid": "b010000000000000000000000000000000000000",
+    "peeled": null
+   },
+   {
+    "name": "refs/heads/dev",
+    "oid": "b020000000000000000000000000000000000000",
+    "peeled": null
+   },
+   {
+    "name": "refs/heads/secret",
+    "oid": "b030000000000000000000000000000000000000",
+    "peeled": null
+   },
+   {
+    "name": "refs/heads/release/1.0",
+    "oid": "b040000000000000000000000000000000000000",
+    "peeled": null
+   },
+   {
+    "name": "refs/tags/v0.9",
+    "oid": "b080000000000000000000000000000000000000",
+    "peeled": "b010000000000000000000000000000000000000"
+   },
+   {
+    "name": "refs/tags/v1.0",
+    "oid": "b090000000000000000000000000000000000000",
+    "peeled": "b040000000000000000000000000000000000000"
+   }
+  ],
+  "ops-secrets": [
+   {
+    "name": "refs/heads/main",
+    "oid": "4010000000000000000000000000000000000000",
+    "peeled": null
+   },
+   {
+    "name": "refs/heads/dev",
+    "oid": "4020000000000000000000000000000000000000",
+    "peeled": null
+   },
+   {
+    "name": "refs/heads/feature/x",
+    "oid": "4030000000000000000000000000000000000000",
+    "peeled": null
+   },
+   {
+    "name": "refs/tags/v0.1",
+    "oid": "4090000000000000000000000000000000000000",
+    "peeled": "4010000000000000000000000000000000000000"
+   },
+   {
+    "name": "refs/tags/v0.2-dev",
+    "oid": "4020000000000000000000000000000000000000",
+    "peeled": null
+   }
+  ],
+  "oss-tool": [
+   {
+    "name": "refs/heads/main",
+    "oid": "7010000000000000000000000000000000000000",
+    "peeled": null
+   },
+   {
+    "name": "refs/heads/dev",
+    "oid": "7020000000000000000000000000000000000000",
+    "peeled": null
+   },
+   {
+    "name": "refs/heads/feature/x",
+    "oid": "7030000000000000000000000000000000000000",
+    "peeled": null
+   },
+   {
+    "name": "refs/tags/v0.1",
+    "oid": "7090000000000000000000000000000000000000",
+    "peeled": "7010000000000000000000000000000000000000"
+   },
+   {
+    "name": "refs/tags/v0.2-dev",
+    "oid": "7020000000000000000000000000000000000000",
+    "peeled": null
+   }
+  ],
+  "restricted": [
+   {
+    "name": "refs/heads/main",
+    "oid": "c010000000000000000000000000000000000000",
+    "peeled": null
+   },
+   {
+    "name": "refs/heads/restricted/x",
+    "oid": "c020000000000000000000000000000000000000",
+    "peeled": null
+   },
+   {
+    "name": "refs/tags/v-main",
+    "oid": "c080000000000000000000000000000000000000",
+    "peeled": "c010000000000000000000000000000000000000"
+   },
+   {
+    "name": "refs/tags/v-r",
+    "oid": "c020000000000000000000000000000000000000",
+    "peeled": null
+   }
+  ],
+  "shared-lib": [
+   {
+    "name": "refs/heads/main",
+    "oid": "3010000000000000000000000000000000000000",
+    "peeled": null
+   },
+   {
+    "name": "refs/heads/dev",
+    "oid": "3020000000000000000000000000000000000000",
+    "peeled": null
+   },
+   {
+    "name": "refs/heads/feature/x",
+    "oid": "3030000000000000000000000000000000000000",
+    "peeled": null
+   },
+   {
+    "name": "refs/tags/v0.1",
+    "oid": "3090000000000000000000000000000000000000",
+    "peeled": "3010000000000000000000000000000000000000"
+   },
+   {
+    "name": "refs/tags/v0.2-dev",
+    "oid": "3020000000000000000000000000000000000000",
+    "peeled": null
+   }
+  ],
+  "web-app": [
+   {
+    "name": "refs/heads/main",
+    "oid": "2010000000000000000000000000000000000000",
+    "peeled": null
+   },
+   {
+    "name": "refs/heads/dev",
+    "oid": "2020000000000000000000000000000000000000",
+    "peeled": null
+   },
+   {
+    "name": "refs/heads/feature/x",
+    "oid": "2030000000000000000000000000000000000000",
+    "peeled": null
+   },
+   {
+    "name": "refs/tags/v0.1",
+    "oid": "2090000000000000000000000000000000000000",
+    "peeled": "2010000000000000000000000000000000000000"
+   },
+   {
+    "name": "refs/tags/v0.2-dev",
+    "oid": "2020000000000000000000000000000000000000",
+    "peeled": null
+   }
+  ]
+ },
+ "truth_extra": {
+  "frozen": {
+   "refs/heads/dev": [
+    "alice",
+    "bob",
+    "carol",
+    "dave",
+    "erin",
+    "frank"
+   ],
+   "refs/heads/feature/x": [
+    "alice",
+    "bob",
+    "carol",
+    "dave",
+    "erin",
+    "frank"
+   ],
+   "refs/heads/main": [
+    "alice",
+    "bob",
+    "carol",
+    "dave",
+    "erin",
+    "frank"
+   ],
+   "refs/tags/v0.1": [
+    "alice",
+    "bob",
+    "carol",
+    "dave",
+    "erin",
+    "frank"
+   ],
+   "refs/tags/v0.2-dev": [
+    "alice",
+    "bob",
+    "carol",
+    "dave",
+    "erin",
+    "frank"
+   ]
+  },
+  "restricted": {
+   "refs/heads/main": [
+    "alice",
+    "bob",
+    "carol",
+    "dave",
+    "erin",
+    "frank"
+   ],
+   "refs/heads/restricted/x": [
+    "alice",
+    "bob"
+   ],
+   "refs/tags/v-main": [
+    "alice",
+    "bob",
+    "carol",
+    "dave",
+    "erin",
+    "frank"
+   ],
+   "refs/tags/v-r": [
+    "alice",
+    "bob"
+   ]
+  }
+ }
+}

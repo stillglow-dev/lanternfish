@@ -1,0 +1,334 @@
+## {"counts":true,"expr":"A AND NOT B","terms":{"A":{"query":"RetryPolicy"},"B":{"query":"CircuitBreaker"}},"within":"repo"}
+within repo: 0 matched, 0 unknown, of 5 (a term holds for a repo when it holds on some in-scope ref, fails when it fails on every one, else is unknown; expr is evaluated on those repo-level values)
+snapshot: <token 0>
+
+## {"counts":true,"expr":"A AND NOT B","refs":["refs/**"],"terms":{"A":{"query":"RetryPolicy"},"B":{"query":"CircuitBreaker"}},"within":"repo"}
+within repo: 0 matched, 0 unknown, of 5 (a term holds for a repo when it holds on some in-scope ref, fails when it fails on every one, else is unknown; expr is evaluated on those repo-level values)
+snapshot: <token 1>
+
+## {"counts":true,"expr":"A AND NOT B","refs":["other"],"terms":{"A":{"query":"RetryPolicy"},"B":{"query":"CircuitBreaker"}},"within":"repo"}
+within repo: 0 matched, 0 unknown, of 0 (a term holds for a repo when it holds on some in-scope ref, fails when it fails on every one, else is unknown; expr is evaluated on those repo-level values)
+complete: false
+skipped: unknown_ref other; refs: no visible ref matches; list_refs shows the visible refs
+snapshot: <token 2>
+
+## {"counts":true,"expr":"A OR B","terms":{"A":{"query":"RetryPolicy"},"B":{"query":"CircuitBreaker"}},"within":"repo"}
+within repo: 2 matched, 0 unknown, of 5 (a term holds for a repo when it holds on some in-scope ref, fails when it fails on every one, else is unknown; expr is evaluated on those repo-level values)
+h/app@main  A✓ 1f 1l  B✓ 1f 1l  — A: src/App.java#L4:     RetryPolicy policy; | B: src/Big.java#L2: class Big { CircuitBreaker b; }
+h/lib@main  A✓ 1f 1l  B✓ 1f 1l  — A: src/Lib.java#L2:     RetryPolicy r; | B: src/Lib.java#L3:     CircuitBreaker c;
+snapshot: <token 3>
+
+## {"counts":true,"expr":"A OR B","refs":["refs/**"],"terms":{"A":{"query":"RetryPolicy"},"B":{"query":"CircuitBreaker"}},"within":"repo"}
+within repo: 2 matched, 0 unknown, of 5 (a term holds for a repo when it holds on some in-scope ref, fails when it fails on every one, else is unknown; expr is evaluated on those repo-level values)
+h/app@main  A✓ 1f 1l  B✓ 1f 1l  — A: src/App.java#L4:     RetryPolicy policy; | B: src/Big.java#L2: class Big { CircuitBreaker b; }
+h/lib@main  A✓ 1f 1l  B✓ 1f 1l  — A: src/Lib.java#L2:     RetryPolicy r; | B: src/Lib.java#L3:     CircuitBreaker c;
+snapshot: <token 4>
+
+## {"counts":true,"expr":"A OR B","refs":["other"],"terms":{"A":{"query":"RetryPolicy"},"B":{"query":"CircuitBreaker"}},"within":"repo"}
+within repo: 0 matched, 0 unknown, of 0 (a term holds for a repo when it holds on some in-scope ref, fails when it fails on every one, else is unknown; expr is evaluated on those repo-level values)
+complete: false
+skipped: unknown_ref other; refs: no visible ref matches; list_refs shows the visible refs
+snapshot: <token 5>
+
+## {"counts":true,"expr":"A B","terms":{"A":{"query":"RetryPolicy"},"B":{"query":"CircuitBreaker"}},"within":"repo"}
+within repo: 2 matched, 0 unknown, of 5 (a term holds for a repo when it holds on some in-scope ref, fails when it fails on every one, else is unknown; expr is evaluated on those repo-level values)
+h/app@main  A✓ 1f 1l  B✓ 1f 1l  — A: src/App.java#L4:     RetryPolicy policy; | B: src/Big.java#L2: class Big { CircuitBreaker b; }
+h/lib@main  A✓ 1f 1l  B✓ 1f 1l  — A: src/Lib.java#L2:     RetryPolicy r; | B: src/Lib.java#L3:     CircuitBreaker c;
+snapshot: <token 6>
+
+## {"counts":true,"expr":"A B","refs":["refs/**"],"terms":{"A":{"query":"RetryPolicy"},"B":{"query":"CircuitBreaker"}},"within":"repo"}
+within repo: 2 matched, 0 unknown, of 5 (a term holds for a repo when it holds on some in-scope ref, fails when it fails on every one, else is unknown; expr is evaluated on those repo-level values)
+h/app@main  A✓ 1f 1l  B✓ 1f 1l  — A: src/App.java#L4:     RetryPolicy policy; | B: src/Big.java#L2: class Big { CircuitBreaker b; }
+h/lib@main  A✓ 1f 1l  B✓ 1f 1l  — A: src/Lib.java#L2:     RetryPolicy r; | B: src/Lib.java#L3:     CircuitBreaker c;
+snapshot: <token 7>
+
+## {"counts":true,"expr":"A B","refs":["other"],"terms":{"A":{"query":"RetryPolicy"},"B":{"query":"CircuitBreaker"}},"within":"repo"}
+within repo: 0 matched, 0 unknown, of 0 (a term holds for a repo when it holds on some in-scope ref, fails when it fails on every one, else is unknown; expr is evaluated on those repo-level values)
+complete: false
+skipped: unknown_ref other; refs: no visible ref matches; list_refs shows the visible refs
+snapshot: <token 8>
+
+## {"counts":true,"expr":"A AND NOT B","terms":{"A":{"query":"RetryPolicy"},"B":{"query":"CircuitBreaker"}},"within":"ref"}
+within ref: 0 matched, 0 unknown, of 5 (one row per (repo, ref) in scope; each term is evaluated on that ref)
+snapshot: <token 9>
+
+## {"counts":true,"expr":"A AND NOT B","refs":["refs/**"],"terms":{"A":{"query":"RetryPolicy"},"B":{"query":"CircuitBreaker"}},"within":"ref"}
+within ref: 0 matched, 0 unknown, of 5 (one row per (repo, ref) in scope; each term is evaluated on that ref)
+snapshot: <token 10>
+
+## {"counts":true,"expr":"A AND NOT B","refs":["other"],"terms":{"A":{"query":"RetryPolicy"},"B":{"query":"CircuitBreaker"}},"within":"ref"}
+within ref: 0 matched, 0 unknown, of 0 (one row per (repo, ref) in scope; each term is evaluated on that ref)
+complete: false
+skipped: unknown_ref other; refs: no visible ref matches; list_refs shows the visible refs
+snapshot: <token 11>
+
+## {"counts":true,"expr":"A OR B","terms":{"A":{"query":"RetryPolicy"},"B":{"query":"CircuitBreaker"}},"within":"ref"}
+within ref: 2 matched, 0 unknown, of 5 (one row per (repo, ref) in scope; each term is evaluated on that ref)
+h/app@main  A✓ 1f 1l  B✓ 1f 1l  — A: src/App.java#L4:     RetryPolicy policy; | B: src/Big.java#L2: class Big { CircuitBreaker b; }
+h/lib@main  A✓ 1f 1l  B✓ 1f 1l  — A: src/Lib.java#L2:     RetryPolicy r; | B: src/Lib.java#L3:     CircuitBreaker c;
+snapshot: <token 12>
+
+## {"counts":true,"expr":"A OR B","refs":["refs/**"],"terms":{"A":{"query":"RetryPolicy"},"B":{"query":"CircuitBreaker"}},"within":"ref"}
+within ref: 2 matched, 0 unknown, of 5 (one row per (repo, ref) in scope; each term is evaluated on that ref)
+h/app@main  A✓ 1f 1l  B✓ 1f 1l  — A: src/App.java#L4:     RetryPolicy policy; | B: src/Big.java#L2: class Big { CircuitBreaker b; }
+h/lib@main  A✓ 1f 1l  B✓ 1f 1l  — A: src/Lib.java#L2:     RetryPolicy r; | B: src/Lib.java#L3:     CircuitBreaker c;
+snapshot: <token 13>
+
+## {"counts":true,"expr":"A OR B","refs":["other"],"terms":{"A":{"query":"RetryPolicy"},"B":{"query":"CircuitBreaker"}},"within":"ref"}
+within ref: 0 matched, 0 unknown, of 0 (one row per (repo, ref) in scope; each term is evaluated on that ref)
+complete: false
+skipped: unknown_ref other; refs: no visible ref matches; list_refs shows the visible refs
+snapshot: <token 14>
+
+## {"counts":true,"expr":"A B","terms":{"A":{"query":"RetryPolicy"},"B":{"query":"CircuitBreaker"}},"within":"ref"}
+within ref: 2 matched, 0 unknown, of 5 (one row per (repo, ref) in scope; each term is evaluated on that ref)
+h/app@main  A✓ 1f 1l  B✓ 1f 1l  — A: src/App.java#L4:     RetryPolicy policy; | B: src/Big.java#L2: class Big { CircuitBreaker b; }
+h/lib@main  A✓ 1f 1l  B✓ 1f 1l  — A: src/Lib.java#L2:     RetryPolicy r; | B: src/Lib.java#L3:     CircuitBreaker c;
+snapshot: <token 15>
+
+## {"counts":true,"expr":"A B","refs":["refs/**"],"terms":{"A":{"query":"RetryPolicy"},"B":{"query":"CircuitBreaker"}},"within":"ref"}
+within ref: 2 matched, 0 unknown, of 5 (one row per (repo, ref) in scope; each term is evaluated on that ref)
+h/app@main  A✓ 1f 1l  B✓ 1f 1l  — A: src/App.java#L4:     RetryPolicy policy; | B: src/Big.java#L2: class Big { CircuitBreaker b; }
+h/lib@main  A✓ 1f 1l  B✓ 1f 1l  — A: src/Lib.java#L2:     RetryPolicy r; | B: src/Lib.java#L3:     CircuitBreaker c;
+snapshot: <token 16>
+
+## {"counts":true,"expr":"A B","refs":["other"],"terms":{"A":{"query":"RetryPolicy"},"B":{"query":"CircuitBreaker"}},"within":"ref"}
+within ref: 0 matched, 0 unknown, of 0 (one row per (repo, ref) in scope; each term is evaluated on that ref)
+complete: false
+skipped: unknown_ref other; refs: no visible ref matches; list_refs shows the visible refs
+snapshot: <token 17>
+
+## {"counts":true,"expr":"A AND NOT B","terms":{"A":{"query":"RetryPolicy"},"B":{"query":"CircuitBreaker"}},"within":"file"}
+within file: 1 matched, 0 unknown, of 5 (the terms form one formula evaluated per file; a (repo, ref) matches when some file satisfies it)
+h/app@main  1f 1l  — src/App.java#L4:     RetryPolicy policy;
+snapshot: <token 18>
+
+## {"counts":true,"expr":"A AND NOT B","refs":["refs/**"],"terms":{"A":{"query":"RetryPolicy"},"B":{"query":"CircuitBreaker"}},"within":"file"}
+within file: 1 matched, 0 unknown, of 5 (the terms form one formula evaluated per file; a (repo, ref) matches when some file satisfies it)
+h/app@main  1f 1l  — src/App.java#L4:     RetryPolicy policy;
+snapshot: <token 19>
+
+## {"counts":true,"expr":"A AND NOT B","refs":["other"],"terms":{"A":{"query":"RetryPolicy"},"B":{"query":"CircuitBreaker"}},"within":"file"}
+within file: 0 matched, 0 unknown, of 0 (the terms form one formula evaluated per file; a (repo, ref) matches when some file satisfies it)
+complete: false
+skipped: unknown_ref other; refs: no visible ref matches; list_refs shows the visible refs
+snapshot: <token 20>
+
+## {"counts":true,"expr":"A OR B","terms":{"A":{"query":"RetryPolicy"},"B":{"query":"CircuitBreaker"}},"within":"file"}
+within file: 2 matched, 0 unknown, of 5 (the terms form one formula evaluated per file; a (repo, ref) matches when some file satisfies it)
+h/app@main  2f 2l  — src/App.java#L4:     RetryPolicy policy;
+h/lib@main  1f 2l  — src/Lib.java#L2:     RetryPolicy r;
+snapshot: <token 21>
+
+## {"counts":true,"expr":"A OR B","refs":["refs/**"],"terms":{"A":{"query":"RetryPolicy"},"B":{"query":"CircuitBreaker"}},"within":"file"}
+within file: 2 matched, 0 unknown, of 5 (the terms form one formula evaluated per file; a (repo, ref) matches when some file satisfies it)
+h/app@main  2f 2l  — src/App.java#L4:     RetryPolicy policy;
+h/lib@main  1f 2l  — src/Lib.java#L2:     RetryPolicy r;
+snapshot: <token 22>
+
+## {"counts":true,"expr":"A OR B","refs":["other"],"terms":{"A":{"query":"RetryPolicy"},"B":{"query":"CircuitBreaker"}},"within":"file"}
+within file: 0 matched, 0 unknown, of 0 (the terms form one formula evaluated per file; a (repo, ref) matches when some file satisfies it)
+complete: false
+skipped: unknown_ref other; refs: no visible ref matches; list_refs shows the visible refs
+snapshot: <token 23>
+
+## {"counts":true,"expr":"A B","terms":{"A":{"query":"RetryPolicy"},"B":{"query":"CircuitBreaker"}},"within":"file"}
+within file: 1 matched, 1 unknown, of 5 (the terms form one formula evaluated per file; a (repo, ref) matches when some file satisfies it)
+h/lib@main  1f 2l  — src/Lib.java#L2:     RetryPolicy r;
+? unknown (neither in nor out):
+h/app@main  ? (path_only_in_scope)
+skipped: unknown_membership h/app@refs/heads/main (1); terms: a term could not be settled here (see the row's why); check it with verify_claims or read the files
+snapshot: <token 24>
+
+## {"counts":true,"expr":"A B","refs":["refs/**"],"terms":{"A":{"query":"RetryPolicy"},"B":{"query":"CircuitBreaker"}},"within":"file"}
+within file: 1 matched, 1 unknown, of 5 (the terms form one formula evaluated per file; a (repo, ref) matches when some file satisfies it)
+h/lib@main  1f 2l  — src/Lib.java#L2:     RetryPolicy r;
+? unknown (neither in nor out):
+h/app@main  ? (path_only_in_scope)
+skipped: unknown_membership h/app@refs/heads/main (1); terms: a term could not be settled here (see the row's why); check it with verify_claims or read the files
+snapshot: <token 25>
+
+## {"counts":true,"expr":"A B","refs":["other"],"terms":{"A":{"query":"RetryPolicy"},"B":{"query":"CircuitBreaker"}},"within":"file"}
+within file: 0 matched, 0 unknown, of 0 (the terms form one formula evaluated per file; a (repo, ref) matches when some file satisfies it)
+complete: false
+skipped: unknown_ref other; refs: no visible ref matches; list_refs shows the visible refs
+snapshot: <token 26>
+
+## {"expr":"A AND NOT B","scope":{"repos":["h/hid"]},"terms":{"A":{"query":"RetryPolicy"},"B":{"query":"CircuitBreaker"}}}
+within repo: 0 matched, 0 unknown, of 0 (a term holds for a repo when it holds on some in-scope ref, fails when it fails on every one, else is unknown; expr is evaluated on those repo-level values)
+complete: false
+skipped: unknown_ref h/hid; scope: no visible repo with that id; repo ids are full, e.g. host/owner/name
+snapshot: <token 27>
+
+## {"expr":"A AND NOT B","scope":{"repos":["h/nosuch"]},"terms":{"A":{"query":"RetryPolicy"},"B":{"query":"CircuitBreaker"}}}
+within repo: 0 matched, 0 unknown, of 0 (a term holds for a repo when it holds on some in-scope ref, fails when it fails on every one, else is unknown; expr is evaluated on those repo-level values)
+complete: false
+skipped: unknown_ref h/nosuch; scope: no visible repo with that id; repo ids are full, e.g. host/owner/name
+snapshot: <token 28>
+
+## {"expr":"A AND NOT B","scope":{"repos":["h/app","h/hid"]},"terms":{"A":{"query":"RetryPolicy"},"B":{"query":"CircuitBreaker"}}}
+within repo: 0 matched, 0 unknown, of 1 (a term holds for a repo when it holds on some in-scope ref, fails when it fails on every one, else is unknown; expr is evaluated on those repo-level values)
+complete: false
+skipped: unknown_ref h/hid; scope: no visible repo with that id; repo ids are full, e.g. host/owner/name
+snapshot: <token 29>
+
+## {"expr":"A","terms":{"A":{"query":"hiddenpolicy"}}}
+within repo: 0 matched, 1 unknown, of 5 (a term holds for a repo when it holds on some in-scope ref, fails when it fails on every one, else is unknown; expr is evaluated on those repo-level values)
+? unknown (neither in nor out):
+h/app@main  A? (path_only_in_scope)
+skipped: unknown_membership h/app (1); terms: a term could not be settled here (see the row's why); check it with verify_claims or read the files
+snapshot: <token 30>
+
+## {"expr":"NOT A","terms":{"A":{"query":"hiddenpolicy"}},"within":"ref"}
+within ref: 4 matched, 1 unknown, of 5 (one row per (repo, ref) in scope; each term is evaluated on that ref)
+h/conv@main  A✗
+h/lib@main  A✗
+h/plain@main  A✗
+h/starter@main  A✗
+? unknown (neither in nor out):
+h/app@main  A? (path_only_in_scope)
+skipped: unknown_membership h/app@refs/heads/main (1); terms: a term could not be settled here (see the row's why); check it with verify_claims or read the files
+snapshot: <token 31>
+
+## {"expr":"NOT A","refs":["refs/**"],"terms":{"A":{"query":"SECRETPHRASE"}}}
+within repo: 4 matched, 1 unknown, of 5 (a term holds for a repo when it holds on some in-scope ref, fails when it fails on every one, else is unknown; expr is evaluated on those repo-level values)
+h/conv@main  A✗
+h/lib@main  A✗
+h/plain@main  A✗
+h/starter@main  A✗
+? unknown (neither in nor out):
+h/app@main  A? (path_only_in_scope)
+skipped: unknown_membership h/app (1); terms: a term could not be settled here (see the row's why); check it with verify_claims or read the files
+snapshot: <token 32>
+
+## {"expr":"D","terms":{"D":{"dep":"maven:org.s:starter","via":"direct"}}}
+within repo: 1 matched, 3 unknown, of 5 (a term holds for a repo when it holds on some in-scope ref, fails when it fails on every one, else is unknown; expr is evaluated on those repo-level values)
+h/app@main  D✓  — D: pom.xml#L6
+? unknown (neither in nor out):
+h/conv@main  D? (model_incomplete)
+h/lib@main  D? (model_incomplete)
+h/starter@main  D? (unmodelled_mention)
+skipped: unknown_membership h/conv (1); terms: a term could not be settled here (see the row's why); check it with verify_claims or read the files
+skipped: unknown_membership h/lib (1); terms: a term could not be settled here (see the row's why); check it with verify_claims or read the files
+skipped: unknown_membership h/starter (1); terms: a term could not be settled here (see the row's why); check it with verify_claims or read the files
+snapshot: <token 33>
+
+## {"expr":"NOT D","terms":{"D":{"dep":"maven:org.s:starter"}},"within":"ref"}
+within ref: 0 matched, 4 unknown, of 5 (one row per (repo, ref) in scope; each term is evaluated on that ref)
+? unknown (neither in nor out):
+h/conv@main  D? (route_unchecked)
+h/lib@main  D? (route_unchecked)
+h/plain@main  D? (route_unchecked)
+h/starter@main  D? (route_unchecked)
+skipped: unknown_membership h/conv@refs/heads/main (1); terms: a term could not be settled here (see the row's why); check it with verify_claims or read the files
+skipped: unknown_membership h/lib@refs/heads/main (1); terms: a term could not be settled here (see the row's why); check it with verify_claims or read the files
+skipped: unknown_membership h/plain@refs/heads/main (1); terms: a term could not be settled here (see the row's why); check it with verify_claims or read the files
+skipped: unknown_membership h/starter@refs/heads/main (1); terms: a term could not be settled here (see the row's why); check it with verify_claims or read the files
+snapshot: <token 34>
+
+## {"expr":"D OR NOT D","terms":{"D":{"dep":"maven:org.h:hidlib","via":"direct"}}}
+within repo: 3 matched, 2 unknown, of 5 (a term holds for a repo when it holds on some in-scope ref, fails when it fails on every one, else is unknown; expr is evaluated on those repo-level values)
+h/app@main  D✗
+h/plain@main  D✗
+h/starter@main  D✗
+? unknown (neither in nor out):
+h/conv@main  D? (model_incomplete)
+h/lib@main  D? (model_incomplete)
+skipped: unknown_membership h/conv (1); terms: a term could not be settled here (see the row's why); check it with verify_claims or read the files
+skipped: unknown_membership h/lib (1); terms: a term could not be settled here (see the row's why); check it with verify_claims or read the files
+snapshot: <token 35>
+
+## {"expr":"P AND NOT A","refs":["refs/**"],"terms":{"A":{"query":"RetryPolicy"},"P":{"path":"src/*.java"}}}
+within repo: 0 matched, 0 unknown, of 5 (a term holds for a repo when it holds on some in-scope ref, fails when it fails on every one, else is unknown; expr is evaluated on those repo-level values)
+snapshot: <token 36>
+
+## {"expr":"P OR NOT P","terms":{"P":{"path":"**/Hid.java"}}}
+within repo: 5 matched, 0 unknown, of 5 (a term holds for a repo when it holds on some in-scope ref, fails when it fails on every one, else is unknown; expr is evaluated on those repo-level values)
+h/app@main  P✗
+h/conv@main  P✗
+h/lib@main  P✗
+h/plain@main  P✗
+h/starter@main  P✗
+snapshot: <token 37>
+
+## {"expr":"A OR B","output":"repos","response_format":"detailed","terms":{"A":{"query":"RetryPolicy"},"B":{"query":"CircuitBreaker"}}}
+{
+  "complete": true,
+  "exact_topk": true,
+  "generation": "v1:95df7e356ed48b1fd26f24cbc9f1bb9b",
+  "index_lag_s": null,
+  "order": "canonical",
+  "perm_as_of": "2026-01-01T00:00:00Z",
+  "perm_source": "static",
+  "perm_staleness_s": 0,
+  "results": {
+    "matched": [
+      "h/app",
+      "h/lib"
+    ],
+    "matched_total": 2,
+    "universe": 5,
+    "unknown": [],
+    "unknown_total": 0,
+    "within": "repo",
+    "within_rule": "a term holds for a repo when it holds on some in-scope ref, fails when it fails on every one, else is unknown; expr is evaluated on those repo-level values"
+  },
+  "skipped": [],
+  "snapshot": "<token 38>",
+  "truncation_reason": null
+}
+
+## {"expr":"A AND NOT B","refs":["refs/**"],"terms":{"A":{"query":"RetryPolicy"},"B":{"query":"CircuitBreaker"}},"within":"ref"}
+within ref: 0 matched, 2 unknown, of 5 (one row per (repo, ref) in scope; each term is evaluated on that ref)
+? unknown (neither in nor out):
+h/app@main  A? (budget)  B? (budget)
+h/lib@main  A? (budget)  B? (budget)
+complete: false (budget: the call's verification or listing budget ran out: the budget rows are under unknown; narrow scope.path or the terms, or split scope.repos)
+skipped: budget h/app@refs/heads/main; scope: this row's membership was not settled within the call's budget: narrow scope.path or the terms, or query this repo alone
+skipped: budget h/lib@refs/heads/main; scope: this row's membership was not settled within the call's budget: narrow scope.path or the terms, or query this repo alone
+snapshot: <token 39>
+
+## {"expr":"A AND NOT B","refs":["refs/**"],"terms":{"A":{"query":"RetryPolicy"},"B":{"query":"CircuitBreaker"}},"within":"ref"}
+within ref: 0 matched, 2 unknown, of 5 (one row per (repo, ref) in scope; each term is evaluated on that ref)
+? unknown (neither in nor out):
+h/app@main  A✓  B? (budget)  — A: src/App.java#L4:     RetryPolicy policy;
+h/lib@main  A? (budget)  B? (budget)
+complete: false (budget: the call's verification or listing budget ran out: the budget rows are under unknown; narrow scope.path or the terms, or split scope.repos)
+skipped: budget h/app@refs/heads/main; scope: this row's membership was not settled within the call's budget: narrow scope.path or the terms, or query this repo alone
+skipped: budget h/lib@refs/heads/main; scope: this row's membership was not settled within the call's budget: narrow scope.path or the terms, or query this repo alone
+snapshot: <token 40>
+
+## {"expr":"A AND NOT B","refs":["refs/**"],"terms":{"A":{"query":"RetryPolicy"},"B":{"query":"CircuitBreaker"}},"within":"ref"}
+within ref: 0 matched, 2 unknown, of 5 (one row per (repo, ref) in scope; each term is evaluated on that ref)
+? unknown (neither in nor out):
+h/app@main  A✓  B? (budget)  — A: src/App.java#L4:     RetryPolicy policy;
+h/lib@main  A✓  B? (budget)  — A: src/Lib.java#L2:     RetryPolicy r;
+complete: false (budget: the call's verification or listing budget ran out: the budget rows are under unknown; narrow scope.path or the terms, or split scope.repos)
+skipped: budget h/app@refs/heads/main; scope: this row's membership was not settled within the call's budget: narrow scope.path or the terms, or query this repo alone
+skipped: budget h/lib@refs/heads/main; scope: this row's membership was not settled within the call's budget: narrow scope.path or the terms, or query this repo alone
+snapshot: <token 41>
+
+## {"expr":"A AND NOT B","refs":["refs/**"],"terms":{"A":{"query":"RetryPolicy"},"B":{"query":"CircuitBreaker"}},"within":"ref"}
+within ref: 0 matched, 2 unknown, of 5 (one row per (repo, ref) in scope; each term is evaluated on that ref)
+? unknown (neither in nor out):
+h/app@main  A✓  B? (budget)  — A: src/App.java#L4:     RetryPolicy policy;
+h/lib@main  A✓  B? (budget)  — A: src/Lib.java#L2:     RetryPolicy r;
+complete: false (budget: the call's verification or listing budget ran out: the budget rows are under unknown; narrow scope.path or the terms, or split scope.repos)
+skipped: budget h/app@refs/heads/main; scope: this row's membership was not settled within the call's budget: narrow scope.path or the terms, or query this repo alone
+skipped: budget h/lib@refs/heads/main; scope: this row's membership was not settled within the call's budget: narrow scope.path or the terms, or query this repo alone
+snapshot: <token 42>
+
+## {"expr":"G","terms":{"G":{"path":"**"}},"within":"ref"}
+within ref: 1 matched, 4 unknown, of 5 (one row per (repo, ref) in scope; each term is evaluated on that ref)
+h/app@main  G✓  — G: data/huge.txt
+? unknown (neither in nor out):
+h/conv@main  G? (budget)
+h/lib@main  G? (budget)
+h/plain@main  G? (budget)
+h/starter@main  G? (budget)
+complete: false (budget: the call's verification or listing budget ran out: the budget rows are under unknown; narrow scope.path or the terms, or split scope.repos)
+skipped: budget h/conv@refs/heads/main; scope: this row's membership was not settled within the call's budget: narrow scope.path or the terms, or query this repo alone
+skipped: budget h/lib@refs/heads/main; scope: this row's membership was not settled within the call's budget: narrow scope.path or the terms, or query this repo alone
+skipped: budget h/plain@refs/heads/main; scope: this row's membership was not settled within the call's budget: narrow scope.path or the terms, or query this repo alone
+skipped: budget h/starter@refs/heads/main; scope: this row's membership was not settled within the call's budget: narrow scope.path or the terms, or query this repo alone
+snapshot: <token 43>

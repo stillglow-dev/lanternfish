@@ -1,0 +1,26 @@
+status ok has_errors false
+def constant MAX 3:7
+def variable GLOBAL 4:8
+def class Config 5:12
+def field name 6:9
+def field port 7:5
+def class Mode 9:6
+def constant Fast 10:5
+def constant Slow 11:5
+def class Bits 13:7
+def field i 14:5
+def class Alias 16:6
+def interface Store 17:7
+def type Item 18:10
+def method get 19:8
+def method put 20:8
+def method new 23:8
+def function parse_config 29:4
+def module inner 30:5
+def macro shout 31:14
+def function after_comments 36:4
+comment 1:1-2:42 "//! Golden: every Rust definition form (…"
+string 4:23-4:58 "\"a string with parse_config inside\""
+string 24:19-24:34 "r#\"raw string\"#"
+string 25:17-25:20 "'x'"
+comment 34:1-35:20 "// line comment one\n// line comment two"

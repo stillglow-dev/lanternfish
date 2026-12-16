@@ -1,0 +1,2 @@
+422
+{"Error":"incomplete: ref_not_indexed; this endpoint never returns a short list (see Lanternfish.skipped)","Lanternfish":{"complete":false,"index_lag_s":300,"skipped":[{"reason":"ref_not_indexed","scope":{"repo":"fixtures/new"},"suggested":{"hint":"synced, not yet indexed; retry after index_lag_s","param":"scope"}}],"truncation":null}}

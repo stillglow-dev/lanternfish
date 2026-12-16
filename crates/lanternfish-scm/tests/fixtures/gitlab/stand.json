@@ -1,0 +1,3250 @@
+{
+ "exchanges": [
+  {
+   "body": [
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/core-api.git",
+     "id": 101,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "core-api",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "core-api",
+     "path_with_namespace": "acme/core-api",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/core-api.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "private"
+    },
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/web-app.git",
+     "id": 102,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "web-app",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "web-app",
+     "path_with_namespace": "acme/web-app",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/web-app.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "private"
+    },
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/shared-lib.git",
+     "id": 103,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "shared-lib",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "shared-lib",
+     "path_with_namespace": "acme/shared-lib",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/shared-lib.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "private"
+    }
+   ],
+   "headers": {
+    "link": "<https://evil.example.test/api/v4/projects?id_after=0>; rel=\"next\""
+   },
+   "method": "GET",
+   "path": "/api/v4/projects?pagination=keyset&order_by=id&sort=asc&per_page=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/ops-secrets.git",
+     "id": 104,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "ops-secrets",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "ops-secrets",
+     "path_with_namespace": "acme/ops-secrets",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/ops-secrets.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "private"
+    },
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/legacy.git",
+     "id": 105,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "legacy",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "legacy",
+     "path_with_namespace": "acme/legacy",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/legacy.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "private"
+    },
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/handbook.git",
+     "id": 106,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "handbook",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "handbook",
+     "path_with_namespace": "acme/handbook",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/handbook.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "internal"
+    }
+   ],
+   "headers": {
+    "link": "<https://evil.example.test/api/v4/projects?id_after=0>; rel=\"next\""
+   },
+   "method": "GET",
+   "path": "/api/v4/projects?pagination=keyset&order_by=id&sort=asc&per_page=3&id_after=103",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/monorepo.git",
+     "id": 107,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "monorepo",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "monorepo",
+     "path_with_namespace": "acme/monorepo",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/monorepo.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "internal"
+    },
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/oss-tool.git",
+     "id": 108,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "oss-tool",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "oss-tool",
+     "path_with_namespace": "acme/oss-tool",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/oss-tool.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "public"
+    },
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/docs-site.git",
+     "id": 109,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "docs-site",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "docs-site",
+     "path_with_namespace": "acme/docs-site",
+     "repository_access_level": "private",
+     "ssh_url_to_repo": "git@evil.example.test:acme/docs-site.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "public"
+    }
+   ],
+   "headers": {
+    "link": "<https://evil.example.test/api/v4/projects?id_after=0>; rel=\"next\""
+   },
+   "method": "GET",
+   "path": "/api/v4/projects?pagination=keyset&order_by=id&sort=asc&per_page=3&id_after=106",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/dark.git",
+     "id": 110,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "dark",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "dark",
+     "path_with_namespace": "acme/dark",
+     "repository_access_level": "disabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/dark.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "private"
+    },
+    {
+     "archived": true,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/attic.git",
+     "id": 111,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "attic",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "attic",
+     "path_with_namespace": "acme/attic",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/attic.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "private"
+    },
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/doomed.git",
+     "id": 112,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": "2026-12-01",
+     "name": "doomed",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "doomed",
+     "path_with_namespace": "acme/doomed",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/doomed.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "private"
+    }
+   ],
+   "headers": {
+    "link": "<https://evil.example.test/api/v4/projects?id_after=0>; rel=\"next\""
+   },
+   "method": "GET",
+   "path": "/api/v4/projects?pagination=keyset&order_by=id&sort=asc&per_page=3&id_after=109",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/roles.git",
+     "id": 113,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "roles",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "roles",
+     "path_with_namespace": "acme/roles",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/roles.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "private"
+    },
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/custom.git",
+     "id": 114,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "custom",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "custom",
+     "path_with_namespace": "acme/custom",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/custom.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "private"
+    },
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/docs-int.git",
+     "id": 115,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "docs-int",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "docs-int",
+     "path_with_namespace": "acme/docs-int",
+     "repository_access_level": "private",
+     "ssh_url_to_repo": "git@evil.example.test:acme/docs-int.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "internal"
+    }
+   ],
+   "headers": {
+    "link": "<https://evil.example.test/api/v4/projects?id_after=0>; rel=\"next\""
+   },
+   "method": "GET",
+   "path": "/api/v4/projects?pagination=keyset&order_by=id&sort=asc&per_page=3&id_after=112",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects?pagination=keyset&order_by=id&sort=asc&per_page=3&id_after=115",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "archived": false,
+    "default_branch": "main",
+    "empty_repo": false,
+    "http_url_to_repo": "https://evil.example.test/acme/core-api.git",
+    "id": 101,
+    "last_activity_at": "2026-11-29T21:00:00.000Z",
+    "marked_for_deletion_on": null,
+    "name": "core-api",
+    "namespace": {
+     "full_path": "acme",
+     "id": 20,
+     "kind": "group"
+    },
+    "path": "core-api",
+    "path_with_namespace": "acme/core-api",
+    "repository_access_level": "enabled",
+    "ssh_url_to_repo": "git@evil.example.test:acme/core-api.git",
+    "updated_at": "2026-11-29T21:29:11.000Z",
+    "visibility": "private"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/101",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "access_level": 50,
+     "expires_at": null,
+     "id": 1,
+     "name": "root",
+     "state": "active",
+     "username": "root",
+     "web_url": "http://gitlab.example.test:8929/root"
+    },
+    {
+     "access_level": 20,
+     "expires_at": null,
+     "id": 2,
+     "name": "alice",
+     "state": "active",
+     "username": "alice",
+     "web_url": "http://gitlab.example.test:8929/alice"
+    },
+    {
+     "access_level": 20,
+     "expires_at": null,
+     "id": 3,
+     "name": "bob",
+     "state": "active",
+     "username": "bob",
+     "web_url": "http://gitlab.example.test:8929/bob"
+    }
+   ],
+   "headers": {
+    "x-page": "1",
+    "x-total": "3"
+   },
+   "method": "GET",
+   "path": "/api/v4/projects/101/members/all?per_page=3&page=1",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/101/members/all?per_page=3&page=2",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "archived": false,
+    "default_branch": "main",
+    "empty_repo": false,
+    "http_url_to_repo": "https://evil.example.test/acme/web-app.git",
+    "id": 102,
+    "last_activity_at": "2026-11-29T21:00:00.000Z",
+    "marked_for_deletion_on": null,
+    "name": "web-app",
+    "namespace": {
+     "full_path": "acme",
+     "id": 20,
+     "kind": "group"
+    },
+    "path": "web-app",
+    "path_with_namespace": "acme/web-app",
+    "repository_access_level": "enabled",
+    "ssh_url_to_repo": "git@evil.example.test:acme/web-app.git",
+    "updated_at": "2026-11-29T21:29:11.000Z",
+    "visibility": "private"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/102",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "access_level": 50,
+     "expires_at": null,
+     "id": 1,
+     "name": "root",
+     "state": "active",
+     "username": "root",
+     "web_url": "http://gitlab.example.test:8929/root"
+    },
+    {
+     "access_level": 20,
+     "expires_at": null,
+     "id": 4,
+     "name": "carol",
+     "state": "active",
+     "username": "carol",
+     "web_url": "http://gitlab.example.test:8929/carol"
+    },
+    {
+     "access_level": 20,
+     "expires_at": null,
+     "id": 5,
+     "name": "dave",
+     "state": "active",
+     "username": "dave",
+     "web_url": "http://gitlab.example.test:8929/dave"
+    }
+   ],
+   "headers": {
+    "x-page": "1",
+    "x-total": "4"
+   },
+   "method": "GET",
+   "path": "/api/v4/projects/102/members/all?per_page=3&page=1",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "access_level": 20,
+     "expires_at": null,
+     "id": 7,
+     "name": "frank",
+     "state": "active",
+     "username": "frank",
+     "web_url": "http://gitlab.example.test:8929/frank"
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/102/members/all?per_page=3&page=2",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/102/members/all?per_page=3&page=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "archived": false,
+    "default_branch": "main",
+    "empty_repo": false,
+    "http_url_to_repo": "https://evil.example.test/acme/shared-lib.git",
+    "id": 103,
+    "last_activity_at": "2026-11-29T21:00:00.000Z",
+    "marked_for_deletion_on": null,
+    "name": "shared-lib",
+    "namespace": {
+     "full_path": "acme",
+     "id": 20,
+     "kind": "group"
+    },
+    "path": "shared-lib",
+    "path_with_namespace": "acme/shared-lib",
+    "repository_access_level": "enabled",
+    "ssh_url_to_repo": "git@evil.example.test:acme/shared-lib.git",
+    "updated_at": "2026-11-29T21:29:11.000Z",
+    "visibility": "private"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/103",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "access_level": 50,
+     "expires_at": null,
+     "id": 1,
+     "name": "root",
+     "state": "active",
+     "username": "root",
+     "web_url": "http://gitlab.example.test:8929/root"
+    },
+    {
+     "access_level": 20,
+     "expires_at": null,
+     "id": 2,
+     "name": "alice",
+     "state": "active",
+     "username": "alice",
+     "web_url": "http://gitlab.example.test:8929/alice"
+    },
+    {
+     "access_level": 20,
+     "expires_at": null,
+     "id": 3,
+     "name": "bob",
+     "state": "active",
+     "username": "bob",
+     "web_url": "http://gitlab.example.test:8929/bob"
+    }
+   ],
+   "headers": {
+    "x-page": "1",
+    "x-total": "6"
+   },
+   "method": "GET",
+   "path": "/api/v4/projects/103/members/all?per_page=3&page=1",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "access_level": 20,
+     "expires_at": null,
+     "id": 4,
+     "name": "carol",
+     "state": "active",
+     "username": "carol",
+     "web_url": "http://gitlab.example.test:8929/carol"
+    },
+    {
+     "access_level": 20,
+     "expires_at": null,
+     "id": 5,
+     "name": "dave",
+     "state": "active",
+     "username": "dave",
+     "web_url": "http://gitlab.example.test:8929/dave"
+    },
+    {
+     "access_level": 20,
+     "expires_at": null,
+     "id": 7,
+     "name": "frank",
+     "state": "active",
+     "username": "frank",
+     "web_url": "http://gitlab.example.test:8929/frank"
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/103/members/all?per_page=3&page=2",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/103/members/all?per_page=3&page=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "archived": false,
+    "default_branch": "main",
+    "empty_repo": false,
+    "http_url_to_repo": "https://evil.example.test/acme/ops-secrets.git",
+    "id": 104,
+    "last_activity_at": "2026-11-29T21:00:00.000Z",
+    "marked_for_deletion_on": null,
+    "name": "ops-secrets",
+    "namespace": {
+     "full_path": "acme",
+     "id": 20,
+     "kind": "group"
+    },
+    "path": "ops-secrets",
+    "path_with_namespace": "acme/ops-secrets",
+    "repository_access_level": "enabled",
+    "ssh_url_to_repo": "git@evil.example.test:acme/ops-secrets.git",
+    "updated_at": "2026-11-29T21:29:11.000Z",
+    "visibility": "private"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/104",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "access_level": 50,
+     "expires_at": null,
+     "id": 1,
+     "name": "root",
+     "state": "active",
+     "username": "root",
+     "web_url": "http://gitlab.example.test:8929/root"
+    },
+    {
+     "access_level": 20,
+     "expires_at": null,
+     "id": 5,
+     "name": "dave",
+     "state": "active",
+     "username": "dave",
+     "web_url": "http://gitlab.example.test:8929/dave"
+    }
+   ],
+   "headers": {
+    "x-page": "1",
+    "x-total": "2"
+   },
+   "method": "GET",
+   "path": "/api/v4/projects/104/members/all?per_page=3&page=1",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/104/members/all?per_page=3&page=2",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "archived": false,
+    "default_branch": "main",
+    "empty_repo": false,
+    "http_url_to_repo": "https://evil.example.test/acme/legacy.git",
+    "id": 105,
+    "last_activity_at": "2026-11-29T21:00:00.000Z",
+    "marked_for_deletion_on": null,
+    "name": "legacy",
+    "namespace": {
+     "full_path": "acme",
+     "id": 20,
+     "kind": "group"
+    },
+    "path": "legacy",
+    "path_with_namespace": "acme/legacy",
+    "repository_access_level": "enabled",
+    "ssh_url_to_repo": "git@evil.example.test:acme/legacy.git",
+    "updated_at": "2026-11-29T21:29:11.000Z",
+    "visibility": "private"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/105",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "access_level": 50,
+     "expires_at": null,
+     "id": 1,
+     "name": "root",
+     "state": "active",
+     "username": "root",
+     "web_url": "http://gitlab.example.test:8929/root"
+    }
+   ],
+   "headers": {
+    "x-page": "1",
+    "x-total": "1"
+   },
+   "method": "GET",
+   "path": "/api/v4/projects/105/members/all?per_page=3&page=1",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/105/members/all?per_page=3&page=2",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "archived": false,
+    "default_branch": "main",
+    "empty_repo": false,
+    "http_url_to_repo": "https://evil.example.test/acme/handbook.git",
+    "id": 106,
+    "last_activity_at": "2026-11-29T21:00:00.000Z",
+    "marked_for_deletion_on": null,
+    "name": "handbook",
+    "namespace": {
+     "full_path": "acme",
+     "id": 20,
+     "kind": "group"
+    },
+    "path": "handbook",
+    "path_with_namespace": "acme/handbook",
+    "repository_access_level": "enabled",
+    "ssh_url_to_repo": "git@evil.example.test:acme/handbook.git",
+    "updated_at": "2026-11-29T21:29:11.000Z",
+    "visibility": "internal"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/106",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "access_level": 50,
+     "expires_at": null,
+     "id": 1,
+     "name": "root",
+     "state": "active",
+     "username": "root",
+     "web_url": "http://gitlab.example.test:8929/root"
+    }
+   ],
+   "headers": {
+    "x-page": "1",
+    "x-total": "1"
+   },
+   "method": "GET",
+   "path": "/api/v4/projects/106/members/all?per_page=3&page=1",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/106/members/all?per_page=3&page=2",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "archived": false,
+    "default_branch": "main",
+    "empty_repo": false,
+    "http_url_to_repo": "https://evil.example.test/acme/monorepo.git",
+    "id": 107,
+    "last_activity_at": "2026-11-29T21:00:00.000Z",
+    "marked_for_deletion_on": null,
+    "name": "monorepo",
+    "namespace": {
+     "full_path": "acme",
+     "id": 20,
+     "kind": "group"
+    },
+    "path": "monorepo",
+    "path_with_namespace": "acme/monorepo",
+    "repository_access_level": "enabled",
+    "ssh_url_to_repo": "git@evil.example.test:acme/monorepo.git",
+    "updated_at": "2026-11-29T21:29:11.000Z",
+    "visibility": "internal"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/107",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "access_level": 50,
+     "expires_at": null,
+     "id": 1,
+     "name": "root",
+     "state": "active",
+     "username": "root",
+     "web_url": "http://gitlab.example.test:8929/root"
+    }
+   ],
+   "headers": {
+    "x-page": "1",
+    "x-total": "1"
+   },
+   "method": "GET",
+   "path": "/api/v4/projects/107/members/all?per_page=3&page=1",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/107/members/all?per_page=3&page=2",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "archived": false,
+    "default_branch": "main",
+    "empty_repo": false,
+    "http_url_to_repo": "https://evil.example.test/acme/oss-tool.git",
+    "id": 108,
+    "last_activity_at": "2026-11-29T21:00:00.000Z",
+    "marked_for_deletion_on": null,
+    "name": "oss-tool",
+    "namespace": {
+     "full_path": "acme",
+     "id": 20,
+     "kind": "group"
+    },
+    "path": "oss-tool",
+    "path_with_namespace": "acme/oss-tool",
+    "repository_access_level": "enabled",
+    "ssh_url_to_repo": "git@evil.example.test:acme/oss-tool.git",
+    "updated_at": "2026-11-29T21:29:11.000Z",
+    "visibility": "public"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/108",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "access_level": 50,
+     "expires_at": null,
+     "id": 1,
+     "name": "root",
+     "state": "active",
+     "username": "root",
+     "web_url": "http://gitlab.example.test:8929/root"
+    }
+   ],
+   "headers": {
+    "x-page": "1",
+    "x-total": "1"
+   },
+   "method": "GET",
+   "path": "/api/v4/projects/108/members/all?per_page=3&page=1",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/108/members/all?per_page=3&page=2",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "archived": false,
+    "default_branch": "main",
+    "empty_repo": false,
+    "http_url_to_repo": "https://evil.example.test/acme/docs-site.git",
+    "id": 109,
+    "last_activity_at": "2026-11-29T21:00:00.000Z",
+    "marked_for_deletion_on": null,
+    "name": "docs-site",
+    "namespace": {
+     "full_path": "acme",
+     "id": 20,
+     "kind": "group"
+    },
+    "path": "docs-site",
+    "path_with_namespace": "acme/docs-site",
+    "repository_access_level": "private",
+    "ssh_url_to_repo": "git@evil.example.test:acme/docs-site.git",
+    "updated_at": "2026-11-29T21:29:11.000Z",
+    "visibility": "public"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/109",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "access_level": 50,
+     "expires_at": null,
+     "id": 1,
+     "name": "root",
+     "state": "active",
+     "username": "root",
+     "web_url": "http://gitlab.example.test:8929/root"
+    },
+    {
+     "access_level": 20,
+     "expires_at": null,
+     "id": 2,
+     "name": "alice",
+     "state": "active",
+     "username": "alice",
+     "web_url": "http://gitlab.example.test:8929/alice"
+    },
+    {
+     "access_level": 10,
+     "expires_at": null,
+     "id": 6,
+     "name": "erin",
+     "state": "active",
+     "username": "erin",
+     "web_url": "http://gitlab.example.test:8929/erin"
+    }
+   ],
+   "headers": {
+    "x-page": "1",
+    "x-total": "3"
+   },
+   "method": "GET",
+   "path": "/api/v4/projects/109/members/all?per_page=3&page=1",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/109/members/all?per_page=3&page=2",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "archived": false,
+    "default_branch": "main",
+    "empty_repo": false,
+    "http_url_to_repo": "https://evil.example.test/acme/dark.git",
+    "id": 110,
+    "last_activity_at": "2026-11-29T21:00:00.000Z",
+    "marked_for_deletion_on": null,
+    "name": "dark",
+    "namespace": {
+     "full_path": "acme",
+     "id": 20,
+     "kind": "group"
+    },
+    "path": "dark",
+    "path_with_namespace": "acme/dark",
+    "repository_access_level": "disabled",
+    "ssh_url_to_repo": "git@evil.example.test:acme/dark.git",
+    "updated_at": "2026-11-29T21:29:11.000Z",
+    "visibility": "private"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/110",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "archived": true,
+    "default_branch": "main",
+    "empty_repo": false,
+    "forked_from_project": {
+     "id": 101
+    },
+    "http_url_to_repo": "https://evil.example.test/acme/attic.git",
+    "id": 111,
+    "last_activity_at": "2026-11-29T21:00:00.000Z",
+    "marked_for_deletion_on": null,
+    "name": "attic",
+    "namespace": {
+     "full_path": "acme",
+     "id": 20,
+     "kind": "group"
+    },
+    "path": "attic",
+    "path_with_namespace": "acme/attic",
+    "repository_access_level": "enabled",
+    "ssh_url_to_repo": "git@evil.example.test:acme/attic.git",
+    "updated_at": "2026-11-29T21:29:11.000Z",
+    "visibility": "private"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/111",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "access_level": 50,
+     "expires_at": null,
+     "id": 1,
+     "name": "root",
+     "state": "active",
+     "username": "root",
+     "web_url": "http://gitlab.example.test:8929/root"
+    },
+    {
+     "access_level": 30,
+     "expires_at": null,
+     "id": 3,
+     "name": "bob",
+     "state": "active",
+     "username": "bob",
+     "web_url": "http://gitlab.example.test:8929/bob"
+    }
+   ],
+   "headers": {
+    "x-page": "1",
+    "x-total": "2"
+   },
+   "method": "GET",
+   "path": "/api/v4/projects/111/members/all?per_page=3&page=1",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/111/members/all?per_page=3&page=2",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "archived": false,
+    "default_branch": "main",
+    "empty_repo": false,
+    "http_url_to_repo": "https://evil.example.test/acme/doomed.git",
+    "id": 112,
+    "last_activity_at": "2026-11-29T21:00:00.000Z",
+    "marked_for_deletion_on": "2026-12-01",
+    "name": "doomed",
+    "namespace": {
+     "full_path": "acme",
+     "id": 20,
+     "kind": "group"
+    },
+    "path": "doomed",
+    "path_with_namespace": "acme/doomed",
+    "repository_access_level": "enabled",
+    "ssh_url_to_repo": "git@evil.example.test:acme/doomed.git",
+    "updated_at": "2026-11-29T21:29:11.000Z",
+    "visibility": "private"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/112",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "archived": false,
+    "default_branch": "main",
+    "empty_repo": false,
+    "http_url_to_repo": "https://evil.example.test/acme/roles.git",
+    "id": 113,
+    "last_activity_at": "2026-11-29T21:00:00.000Z",
+    "marked_for_deletion_on": null,
+    "name": "roles",
+    "namespace": {
+     "full_path": "acme",
+     "id": 20,
+     "kind": "group"
+    },
+    "path": "roles",
+    "path_with_namespace": "acme/roles",
+    "repository_access_level": "enabled",
+    "ssh_url_to_repo": "git@evil.example.test:acme/roles.git",
+    "updated_at": "2026-11-29T21:29:11.000Z",
+    "visibility": "private"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/113",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "access_level": 50,
+     "expires_at": null,
+     "id": 1,
+     "name": "root",
+     "state": "active",
+     "username": "root",
+     "web_url": "http://gitlab.example.test:8929/root"
+    },
+    {
+     "access_level": 15,
+     "expires_at": null,
+     "id": 4,
+     "name": "carol",
+     "state": "active",
+     "username": "carol",
+     "web_url": "http://gitlab.example.test:8929/carol"
+    },
+    {
+     "access_level": 10,
+     "expires_at": null,
+     "id": 5,
+     "name": "dave",
+     "state": "active",
+     "username": "dave",
+     "web_url": "http://gitlab.example.test:8929/dave"
+    }
+   ],
+   "headers": {
+    "x-page": "1",
+    "x-total": "8"
+   },
+   "method": "GET",
+   "path": "/api/v4/projects/113/members/all?per_page=3&page=1",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "access_level": 25,
+     "expires_at": null,
+     "id": 7,
+     "name": "frank",
+     "state": "active",
+     "username": "frank",
+     "web_url": "http://gitlab.example.test:8929/frank"
+    },
+    {
+     "access_level": 30,
+     "expires_at": null,
+     "id": 9,
+     "name": "mallory",
+     "state": "blocked",
+     "username": "mallory",
+     "web_url": "http://gitlab.example.test:8929/mallory"
+    },
+    {
+     "access_level": 30,
+     "expires_at": "2020-01-01",
+     "id": 2,
+     "name": "alice",
+     "state": "active",
+     "username": "alice",
+     "web_url": "http://gitlab.example.test:8929/alice"
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/113/members/all?per_page=3&page=2",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "access_level": 30,
+     "expires_at": "2099-01-01",
+     "id": 3,
+     "name": "bob",
+     "state": "active",
+     "username": "bob",
+     "web_url": "http://gitlab.example.test:8929/bob"
+    },
+    {
+     "access_level": 20,
+     "expires_at": null,
+     "id": 8,
+     "name": "xavier",
+     "state": "active",
+     "username": "xavier",
+     "web_url": "http://gitlab.example.test:8929/xavier"
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/113/members/all?per_page=3&page=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/113/members/all?per_page=3&page=4",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "archived": false,
+    "default_branch": "main",
+    "empty_repo": false,
+    "http_url_to_repo": "https://evil.example.test/acme/custom.git",
+    "id": 114,
+    "last_activity_at": "2026-11-29T21:00:00.000Z",
+    "marked_for_deletion_on": null,
+    "name": "custom",
+    "namespace": {
+     "full_path": "acme",
+     "id": 20,
+     "kind": "group"
+    },
+    "path": "custom",
+    "path_with_namespace": "acme/custom",
+    "repository_access_level": "enabled",
+    "ssh_url_to_repo": "git@evil.example.test:acme/custom.git",
+    "updated_at": "2026-11-29T21:29:11.000Z",
+    "visibility": "private"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/114",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "access_level": 50,
+     "expires_at": null,
+     "id": 1,
+     "name": "root",
+     "state": "active",
+     "username": "root",
+     "web_url": "http://gitlab.example.test:8929/root"
+    },
+    {
+     "access_level": 10,
+     "expires_at": null,
+     "id": 6,
+     "member_role": {
+      "base_access_level": 10,
+      "id": 7,
+      "name": "code reader"
+     },
+     "name": "erin",
+     "state": "active",
+     "username": "erin",
+     "web_url": "http://gitlab.example.test:8929/erin"
+    }
+   ],
+   "headers": {
+    "x-page": "1",
+    "x-total": "2"
+   },
+   "method": "GET",
+   "path": "/api/v4/projects/114/members/all?per_page=3&page=1",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/114/members/all?per_page=3&page=2",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "archived": false,
+    "default_branch": "main",
+    "empty_repo": false,
+    "http_url_to_repo": "https://evil.example.test/acme/docs-int.git",
+    "id": 115,
+    "last_activity_at": "2026-11-29T21:00:00.000Z",
+    "marked_for_deletion_on": null,
+    "name": "docs-int",
+    "namespace": {
+     "full_path": "acme",
+     "id": 20,
+     "kind": "group"
+    },
+    "path": "docs-int",
+    "path_with_namespace": "acme/docs-int",
+    "repository_access_level": "private",
+    "ssh_url_to_repo": "git@evil.example.test:acme/docs-int.git",
+    "updated_at": "2026-11-29T21:29:11.000Z",
+    "visibility": "internal"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/115",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "access_level": 50,
+     "expires_at": null,
+     "id": 1,
+     "name": "root",
+     "state": "active",
+     "username": "root",
+     "web_url": "http://gitlab.example.test:8929/root"
+    },
+    {
+     "access_level": 20,
+     "expires_at": null,
+     "id": 4,
+     "name": "carol",
+     "state": "active",
+     "username": "carol",
+     "web_url": "http://gitlab.example.test:8929/carol"
+    },
+    {
+     "access_level": 10,
+     "expires_at": null,
+     "id": 6,
+     "name": "erin",
+     "state": "active",
+     "username": "erin",
+     "web_url": "http://gitlab.example.test:8929/erin"
+    }
+   ],
+   "headers": {
+    "x-page": "1",
+    "x-total": "4"
+   },
+   "method": "GET",
+   "path": "/api/v4/projects/115/members/all?per_page=3&page=1",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "access_level": 10,
+     "expires_at": null,
+     "id": 8,
+     "name": "xavier",
+     "state": "active",
+     "username": "xavier",
+     "web_url": "http://gitlab.example.test:8929/xavier"
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/115/members/all?per_page=3&page=2",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/115/members/all?per_page=3&page=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "enterprise": false,
+    "revision": "6f3e1d2a",
+    "version": "19.6.2"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/version",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "bot": false,
+    "external": false,
+    "id": 1,
+    "is_admin": true,
+    "is_auditor": false,
+    "locked": false,
+    "name": "root",
+    "state": "active",
+    "username": "root",
+    "web_url": "http://gitlab.example.test:8929/root"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/users/1",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "bot": false,
+    "external": false,
+    "id": 2,
+    "is_admin": false,
+    "is_auditor": false,
+    "locked": false,
+    "name": "alice",
+    "state": "active",
+    "username": "alice",
+    "web_url": "http://gitlab.example.test:8929/alice"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/users/2",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "bot": false,
+    "external": false,
+    "id": 3,
+    "is_admin": false,
+    "is_auditor": false,
+    "locked": false,
+    "name": "bob",
+    "state": "active",
+    "username": "bob",
+    "web_url": "http://gitlab.example.test:8929/bob"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/users/3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "bot": false,
+    "external": false,
+    "id": 4,
+    "is_admin": false,
+    "is_auditor": false,
+    "locked": false,
+    "name": "carol",
+    "state": "active",
+    "username": "carol",
+    "web_url": "http://gitlab.example.test:8929/carol"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/users/4",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "bot": false,
+    "external": false,
+    "id": 5,
+    "is_admin": false,
+    "is_auditor": false,
+    "locked": false,
+    "name": "dave",
+    "state": "active",
+    "username": "dave",
+    "web_url": "http://gitlab.example.test:8929/dave"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/users/5",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "bot": false,
+    "external": false,
+    "id": 6,
+    "is_admin": false,
+    "is_auditor": false,
+    "locked": false,
+    "name": "erin",
+    "state": "active",
+    "username": "erin",
+    "web_url": "http://gitlab.example.test:8929/erin"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/users/6",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "bot": false,
+    "external": false,
+    "id": 7,
+    "is_admin": false,
+    "is_auditor": false,
+    "locked": false,
+    "name": "frank",
+    "state": "active",
+    "username": "frank",
+    "web_url": "http://gitlab.example.test:8929/frank"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/users/7",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "bot": false,
+    "external": true,
+    "id": 8,
+    "is_admin": false,
+    "is_auditor": false,
+    "locked": false,
+    "name": "xavier",
+    "state": "active",
+    "username": "xavier",
+    "web_url": "http://gitlab.example.test:8929/xavier"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/users/8",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "bot": false,
+    "external": false,
+    "id": 9,
+    "is_admin": false,
+    "is_auditor": false,
+    "locked": false,
+    "name": "mallory",
+    "state": "blocked",
+    "username": "mallory",
+    "web_url": "http://gitlab.example.test:8929/mallory"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/users/9",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "bot": false,
+    "external": false,
+    "id": 10,
+    "is_admin": false,
+    "is_auditor": false,
+    "locked": true,
+    "name": "lou",
+    "state": "active",
+    "username": "lou",
+    "web_url": "http://gitlab.example.test:8929/lou"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/users/10",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "bot": false,
+    "external": false,
+    "id": 11,
+    "is_admin": false,
+    "is_auditor": false,
+    "locked": false,
+    "name": "dee",
+    "state": "deactivated",
+    "username": "dee",
+    "web_url": "http://gitlab.example.test:8929/dee"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/users/11",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "bot": false,
+    "external": false,
+    "id": 50,
+    "is_admin": true,
+    "is_auditor": false,
+    "locked": false,
+    "name": "lfsync",
+    "state": "active",
+    "username": "lfsync",
+    "web_url": "http://gitlab.example.test:8929/lfsync"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/users/50",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "message": "404 User Not Found"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/users/12",
+   "status": 404,
+   "sudo": null
+  },
+  {
+   "body": {
+    "bot": false,
+    "id": 2,
+    "locked": false,
+    "name": "alice",
+    "state": "active",
+    "username": "alice",
+    "web_url": "http://gitlab.example.test:8929/alice"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/user",
+   "status": 200,
+   "sudo": "2"
+  },
+  {
+   "body": [
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/core-api.git",
+     "id": 101,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "core-api",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "core-api",
+     "path_with_namespace": "acme/core-api",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/core-api.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "public"
+    },
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/shared-lib.git",
+     "id": 103,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "shared-lib",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "shared-lib",
+     "path_with_namespace": "acme/shared-lib",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/shared-lib.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "public"
+    },
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/docs-site.git",
+     "id": 109,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "docs-site",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "docs-site",
+     "path_with_namespace": "acme/docs-site",
+     "repository_access_level": "private",
+     "ssh_url_to_repo": "git@evil.example.test:acme/docs-site.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "public"
+    }
+   ],
+   "headers": {
+    "link": "<https://evil.example.test/api/v4/projects?id_after=0>; rel=\"next\""
+   },
+   "method": "GET",
+   "path": "/api/v4/projects?min_access_level=15&pagination=keyset&order_by=id&sort=asc&per_page=3",
+   "status": 200,
+   "sudo": "2"
+  },
+  {
+   "body": [
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/dark.git",
+     "id": 110,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "dark",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "dark",
+     "path_with_namespace": "acme/dark",
+     "repository_access_level": "disabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/dark.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "public"
+    }
+   ],
+   "headers": {
+    "link": "<https://evil.example.test/api/v4/projects?id_after=0>; rel=\"next\""
+   },
+   "method": "GET",
+   "path": "/api/v4/projects?min_access_level=15&pagination=keyset&order_by=id&sort=asc&per_page=3&id_after=109",
+   "status": 200,
+   "sudo": "2"
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects?min_access_level=15&pagination=keyset&order_by=id&sort=asc&per_page=3&id_after=110",
+   "status": 200,
+   "sudo": "2"
+  },
+  {
+   "body": [
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/core-api.git",
+     "id": 101,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "core-api",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "core-api",
+     "path_with_namespace": "acme/core-api",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/core-api.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "private"
+    },
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/shared-lib.git",
+     "id": 103,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "shared-lib",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "shared-lib",
+     "path_with_namespace": "acme/shared-lib",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/shared-lib.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "private"
+    },
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/docs-site.git",
+     "id": 109,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "docs-site",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "docs-site",
+     "path_with_namespace": "acme/docs-site",
+     "repository_access_level": "private",
+     "ssh_url_to_repo": "git@evil.example.test:acme/docs-site.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "private"
+    }
+   ],
+   "headers": {
+    "link": "<https://evil.example.test/api/v4/projects?id_after=0>; rel=\"next\""
+   },
+   "method": "GET",
+   "path": "/api/v4/projects?min_access_level=10&pagination=keyset&order_by=id&sort=asc&per_page=3",
+   "status": 200,
+   "sudo": "2"
+  },
+  {
+   "body": [
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/dark.git",
+     "id": 110,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "dark",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "dark",
+     "path_with_namespace": "acme/dark",
+     "repository_access_level": "disabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/dark.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "private"
+    }
+   ],
+   "headers": {
+    "link": "<https://evil.example.test/api/v4/projects?id_after=0>; rel=\"next\""
+   },
+   "method": "GET",
+   "path": "/api/v4/projects?min_access_level=10&pagination=keyset&order_by=id&sort=asc&per_page=3&id_after=109",
+   "status": 200,
+   "sudo": "2"
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects?min_access_level=10&pagination=keyset&order_by=id&sort=asc&per_page=3&id_after=110",
+   "status": 200,
+   "sudo": "2"
+  },
+  {
+   "body": {
+    "bot": false,
+    "id": 3,
+    "locked": false,
+    "name": "bob",
+    "state": "active",
+    "username": "bob",
+    "web_url": "http://gitlab.example.test:8929/bob"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/user",
+   "status": 200,
+   "sudo": "3"
+  },
+  {
+   "body": [
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/core-api.git",
+     "id": 101,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "core-api",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "core-api",
+     "path_with_namespace": "acme/core-api",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/core-api.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "public"
+    },
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/shared-lib.git",
+     "id": 103,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "shared-lib",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "shared-lib",
+     "path_with_namespace": "acme/shared-lib",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/shared-lib.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "public"
+    },
+    {
+     "archived": true,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/attic.git",
+     "id": 111,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "attic",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "attic",
+     "path_with_namespace": "acme/attic",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/attic.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "public"
+    }
+   ],
+   "headers": {
+    "link": "<https://evil.example.test/api/v4/projects?id_after=0>; rel=\"next\""
+   },
+   "method": "GET",
+   "path": "/api/v4/projects?min_access_level=15&pagination=keyset&order_by=id&sort=asc&per_page=3",
+   "status": 200,
+   "sudo": "3"
+  },
+  {
+   "body": [
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/roles.git",
+     "id": 113,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "roles",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "roles",
+     "path_with_namespace": "acme/roles",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/roles.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "public"
+    }
+   ],
+   "headers": {
+    "link": "<https://evil.example.test/api/v4/projects?id_after=0>; rel=\"next\""
+   },
+   "method": "GET",
+   "path": "/api/v4/projects?min_access_level=15&pagination=keyset&order_by=id&sort=asc&per_page=3&id_after=111",
+   "status": 200,
+   "sudo": "3"
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects?min_access_level=15&pagination=keyset&order_by=id&sort=asc&per_page=3&id_after=113",
+   "status": 200,
+   "sudo": "3"
+  },
+  {
+   "body": [
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/core-api.git",
+     "id": 101,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "core-api",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "core-api",
+     "path_with_namespace": "acme/core-api",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/core-api.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "private"
+    },
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/shared-lib.git",
+     "id": 103,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "shared-lib",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "shared-lib",
+     "path_with_namespace": "acme/shared-lib",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/shared-lib.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "private"
+    },
+    {
+     "archived": true,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/attic.git",
+     "id": 111,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "attic",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "attic",
+     "path_with_namespace": "acme/attic",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/attic.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "private"
+    }
+   ],
+   "headers": {
+    "link": "<https://evil.example.test/api/v4/projects?id_after=0>; rel=\"next\""
+   },
+   "method": "GET",
+   "path": "/api/v4/projects?min_access_level=10&pagination=keyset&order_by=id&sort=asc&per_page=3",
+   "status": 200,
+   "sudo": "3"
+  },
+  {
+   "body": [
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/roles.git",
+     "id": 113,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "roles",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "roles",
+     "path_with_namespace": "acme/roles",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/roles.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "private"
+    }
+   ],
+   "headers": {
+    "link": "<https://evil.example.test/api/v4/projects?id_after=0>; rel=\"next\""
+   },
+   "method": "GET",
+   "path": "/api/v4/projects?min_access_level=10&pagination=keyset&order_by=id&sort=asc&per_page=3&id_after=111",
+   "status": 200,
+   "sudo": "3"
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects?min_access_level=10&pagination=keyset&order_by=id&sort=asc&per_page=3&id_after=113",
+   "status": 200,
+   "sudo": "3"
+  },
+  {
+   "body": {
+    "bot": false,
+    "id": 4,
+    "locked": false,
+    "name": "carol",
+    "state": "active",
+    "username": "carol",
+    "web_url": "http://gitlab.example.test:8929/carol"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/user",
+   "status": 200,
+   "sudo": "4"
+  },
+  {
+   "body": [
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/web-app.git",
+     "id": 102,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "web-app",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "web-app",
+     "path_with_namespace": "acme/web-app",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/web-app.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "public"
+    },
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/shared-lib.git",
+     "id": 103,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "shared-lib",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "shared-lib",
+     "path_with_namespace": "acme/shared-lib",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/shared-lib.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "public"
+    },
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/roles.git",
+     "id": 113,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "roles",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "roles",
+     "path_with_namespace": "acme/roles",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/roles.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "public"
+    }
+   ],
+   "headers": {
+    "link": "<https://evil.example.test/api/v4/projects?id_after=0>; rel=\"next\""
+   },
+   "method": "GET",
+   "path": "/api/v4/projects?min_access_level=15&pagination=keyset&order_by=id&sort=asc&per_page=3",
+   "status": 200,
+   "sudo": "4"
+  },
+  {
+   "body": [
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/docs-int.git",
+     "id": 115,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "docs-int",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "docs-int",
+     "path_with_namespace": "acme/docs-int",
+     "repository_access_level": "private",
+     "ssh_url_to_repo": "git@evil.example.test:acme/docs-int.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "public"
+    }
+   ],
+   "headers": {
+    "link": "<https://evil.example.test/api/v4/projects?id_after=0>; rel=\"next\""
+   },
+   "method": "GET",
+   "path": "/api/v4/projects?min_access_level=15&pagination=keyset&order_by=id&sort=asc&per_page=3&id_after=113",
+   "status": 200,
+   "sudo": "4"
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects?min_access_level=15&pagination=keyset&order_by=id&sort=asc&per_page=3&id_after=115",
+   "status": 200,
+   "sudo": "4"
+  },
+  {
+   "body": [
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/web-app.git",
+     "id": 102,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "web-app",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "web-app",
+     "path_with_namespace": "acme/web-app",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/web-app.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "private"
+    },
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/shared-lib.git",
+     "id": 103,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "shared-lib",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "shared-lib",
+     "path_with_namespace": "acme/shared-lib",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/shared-lib.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "private"
+    },
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/roles.git",
+     "id": 113,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "roles",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "roles",
+     "path_with_namespace": "acme/roles",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/roles.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "private"
+    }
+   ],
+   "headers": {
+    "link": "<https://evil.example.test/api/v4/projects?id_after=0>; rel=\"next\""
+   },
+   "method": "GET",
+   "path": "/api/v4/projects?min_access_level=10&pagination=keyset&order_by=id&sort=asc&per_page=3",
+   "status": 200,
+   "sudo": "4"
+  },
+  {
+   "body": [
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/docs-int.git",
+     "id": 115,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "docs-int",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "docs-int",
+     "path_with_namespace": "acme/docs-int",
+     "repository_access_level": "private",
+     "ssh_url_to_repo": "git@evil.example.test:acme/docs-int.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "private"
+    }
+   ],
+   "headers": {
+    "link": "<https://evil.example.test/api/v4/projects?id_after=0>; rel=\"next\""
+   },
+   "method": "GET",
+   "path": "/api/v4/projects?min_access_level=10&pagination=keyset&order_by=id&sort=asc&per_page=3&id_after=113",
+   "status": 200,
+   "sudo": "4"
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects?min_access_level=10&pagination=keyset&order_by=id&sort=asc&per_page=3&id_after=115",
+   "status": 200,
+   "sudo": "4"
+  },
+  {
+   "body": {
+    "bot": false,
+    "id": 5,
+    "locked": false,
+    "name": "dave",
+    "state": "active",
+    "username": "dave",
+    "web_url": "http://gitlab.example.test:8929/dave"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/user",
+   "status": 200,
+   "sudo": "5"
+  },
+  {
+   "body": [
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/web-app.git",
+     "id": 102,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "web-app",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "web-app",
+     "path_with_namespace": "acme/web-app",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/web-app.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "public"
+    },
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/shared-lib.git",
+     "id": 103,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "shared-lib",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "shared-lib",
+     "path_with_namespace": "acme/shared-lib",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/shared-lib.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "public"
+    },
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/ops-secrets.git",
+     "id": 104,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "ops-secrets",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "ops-secrets",
+     "path_with_namespace": "acme/ops-secrets",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/ops-secrets.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "public"
+    }
+   ],
+   "headers": {
+    "link": "<https://evil.example.test/api/v4/projects?id_after=0>; rel=\"next\""
+   },
+   "method": "GET",
+   "path": "/api/v4/projects?min_access_level=15&pagination=keyset&order_by=id&sort=asc&per_page=3",
+   "status": 200,
+   "sudo": "5"
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects?min_access_level=15&pagination=keyset&order_by=id&sort=asc&per_page=3&id_after=104",
+   "status": 200,
+   "sudo": "5"
+  },
+  {
+   "body": [
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/web-app.git",
+     "id": 102,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "web-app",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "web-app",
+     "path_with_namespace": "acme/web-app",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/web-app.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "private"
+    },
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/shared-lib.git",
+     "id": 103,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "shared-lib",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "shared-lib",
+     "path_with_namespace": "acme/shared-lib",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/shared-lib.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "private"
+    },
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/ops-secrets.git",
+     "id": 104,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "ops-secrets",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "ops-secrets",
+     "path_with_namespace": "acme/ops-secrets",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/ops-secrets.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "private"
+    }
+   ],
+   "headers": {
+    "link": "<https://evil.example.test/api/v4/projects?id_after=0>; rel=\"next\""
+   },
+   "method": "GET",
+   "path": "/api/v4/projects?min_access_level=10&pagination=keyset&order_by=id&sort=asc&per_page=3",
+   "status": 200,
+   "sudo": "5"
+  },
+  {
+   "body": [
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/roles.git",
+     "id": 113,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "roles",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "roles",
+     "path_with_namespace": "acme/roles",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/roles.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "private"
+    }
+   ],
+   "headers": {
+    "link": "<https://evil.example.test/api/v4/projects?id_after=0>; rel=\"next\""
+   },
+   "method": "GET",
+   "path": "/api/v4/projects?min_access_level=10&pagination=keyset&order_by=id&sort=asc&per_page=3&id_after=104",
+   "status": 200,
+   "sudo": "5"
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects?min_access_level=10&pagination=keyset&order_by=id&sort=asc&per_page=3&id_after=113",
+   "status": 200,
+   "sudo": "5"
+  },
+  {
+   "body": {
+    "bot": false,
+    "id": 6,
+    "locked": false,
+    "name": "erin",
+    "state": "active",
+    "username": "erin",
+    "web_url": "http://gitlab.example.test:8929/erin"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/user",
+   "status": 200,
+   "sudo": "6"
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects?min_access_level=15&pagination=keyset&order_by=id&sort=asc&per_page=3",
+   "status": 200,
+   "sudo": "6"
+  },
+  {
+   "body": [
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/docs-site.git",
+     "id": 109,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "docs-site",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "docs-site",
+     "path_with_namespace": "acme/docs-site",
+     "repository_access_level": "private",
+     "ssh_url_to_repo": "git@evil.example.test:acme/docs-site.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "private"
+    },
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/custom.git",
+     "id": 114,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "custom",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "custom",
+     "path_with_namespace": "acme/custom",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/custom.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "private"
+    },
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/docs-int.git",
+     "id": 115,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "docs-int",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "docs-int",
+     "path_with_namespace": "acme/docs-int",
+     "repository_access_level": "private",
+     "ssh_url_to_repo": "git@evil.example.test:acme/docs-int.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "private"
+    }
+   ],
+   "headers": {
+    "link": "<https://evil.example.test/api/v4/projects?id_after=0>; rel=\"next\""
+   },
+   "method": "GET",
+   "path": "/api/v4/projects?min_access_level=10&pagination=keyset&order_by=id&sort=asc&per_page=3",
+   "status": 200,
+   "sudo": "6"
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects?min_access_level=10&pagination=keyset&order_by=id&sort=asc&per_page=3&id_after=115",
+   "status": 200,
+   "sudo": "6"
+  },
+  {
+   "body": {
+    "bot": false,
+    "id": 7,
+    "locked": false,
+    "name": "frank",
+    "state": "active",
+    "username": "frank",
+    "web_url": "http://gitlab.example.test:8929/frank"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/user",
+   "status": 200,
+   "sudo": "7"
+  },
+  {
+   "body": [
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/web-app.git",
+     "id": 102,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "web-app",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "web-app",
+     "path_with_namespace": "acme/web-app",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/web-app.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "public"
+    },
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/shared-lib.git",
+     "id": 103,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "shared-lib",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "shared-lib",
+     "path_with_namespace": "acme/shared-lib",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/shared-lib.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "public"
+    },
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/roles.git",
+     "id": 113,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "roles",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "roles",
+     "path_with_namespace": "acme/roles",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/roles.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "public"
+    }
+   ],
+   "headers": {
+    "link": "<https://evil.example.test/api/v4/projects?id_after=0>; rel=\"next\""
+   },
+   "method": "GET",
+   "path": "/api/v4/projects?min_access_level=15&pagination=keyset&order_by=id&sort=asc&per_page=3",
+   "status": 200,
+   "sudo": "7"
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects?min_access_level=15&pagination=keyset&order_by=id&sort=asc&per_page=3&id_after=113",
+   "status": 200,
+   "sudo": "7"
+  },
+  {
+   "body": [
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/web-app.git",
+     "id": 102,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "web-app",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "web-app",
+     "path_with_namespace": "acme/web-app",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/web-app.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "private"
+    },
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/shared-lib.git",
+     "id": 103,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "shared-lib",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "shared-lib",
+     "path_with_namespace": "acme/shared-lib",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/shared-lib.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "private"
+    },
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/roles.git",
+     "id": 113,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "roles",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "roles",
+     "path_with_namespace": "acme/roles",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/roles.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "private"
+    }
+   ],
+   "headers": {
+    "link": "<https://evil.example.test/api/v4/projects?id_after=0>; rel=\"next\""
+   },
+   "method": "GET",
+   "path": "/api/v4/projects?min_access_level=10&pagination=keyset&order_by=id&sort=asc&per_page=3",
+   "status": 200,
+   "sudo": "7"
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects?min_access_level=10&pagination=keyset&order_by=id&sort=asc&per_page=3&id_after=113",
+   "status": 200,
+   "sudo": "7"
+  },
+  {
+   "body": {
+    "bot": false,
+    "id": 8,
+    "locked": false,
+    "name": "xavier",
+    "state": "active",
+    "username": "xavier",
+    "web_url": "http://gitlab.example.test:8929/xavier"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/user",
+   "status": 200,
+   "sudo": "8"
+  },
+  {
+   "body": [
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/roles.git",
+     "id": 113,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "roles",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "roles",
+     "path_with_namespace": "acme/roles",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/roles.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "public"
+    }
+   ],
+   "headers": {
+    "link": "<https://evil.example.test/api/v4/projects?id_after=0>; rel=\"next\""
+   },
+   "method": "GET",
+   "path": "/api/v4/projects?min_access_level=15&pagination=keyset&order_by=id&sort=asc&per_page=3",
+   "status": 200,
+   "sudo": "8"
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects?min_access_level=15&pagination=keyset&order_by=id&sort=asc&per_page=3&id_after=113",
+   "status": 200,
+   "sudo": "8"
+  },
+  {
+   "body": [
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/roles.git",
+     "id": 113,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "roles",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "roles",
+     "path_with_namespace": "acme/roles",
+     "repository_access_level": "enabled",
+     "ssh_url_to_repo": "git@evil.example.test:acme/roles.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "private"
+    },
+    {
+     "archived": false,
+     "default_branch": "main",
+     "empty_repo": false,
+     "http_url_to_repo": "https://evil.example.test/acme/docs-int.git",
+     "id": 115,
+     "last_activity_at": "2026-11-29T21:00:00.000Z",
+     "marked_for_deletion_on": null,
+     "name": "docs-int",
+     "namespace": {
+      "full_path": "acme",
+      "id": 20,
+      "kind": "group"
+     },
+     "path": "docs-int",
+     "path_with_namespace": "acme/docs-int",
+     "repository_access_level": "private",
+     "ssh_url_to_repo": "git@evil.example.test:acme/docs-int.git",
+     "updated_at": "2026-11-29T21:29:11.000Z",
+     "visibility": "private"
+    }
+   ],
+   "headers": {
+    "link": "<https://evil.example.test/api/v4/projects?id_after=0>; rel=\"next\""
+   },
+   "method": "GET",
+   "path": "/api/v4/projects?min_access_level=10&pagination=keyset&order_by=id&sort=asc&per_page=3",
+   "status": 200,
+   "sudo": "8"
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects?min_access_level=10&pagination=keyset&order_by=id&sort=asc&per_page=3&id_after=115",
+   "status": 200,
+   "sudo": "8"
+  },
+  {
+   "body": {
+    "bot": false,
+    "external": false,
+    "id": 50,
+    "is_admin": true,
+    "is_auditor": false,
+    "locked": false,
+    "name": "lfsync",
+    "state": "active",
+    "username": "lfsync",
+    "web_url": "http://gitlab.example.test:8929/lfsync"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/user",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": {
+    "bot": false,
+    "external": false,
+    "id": 50,
+    "is_admin": true,
+    "is_auditor": false,
+    "locked": false,
+    "name": "lfsync",
+    "state": "active",
+    "username": "lfsync",
+    "web_url": "http://gitlab.example.test:8929/lfsync"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/user",
+   "status": 200,
+   "sudo": "50"
+  },
+  {
+   "body": {
+    "active": true,
+    "created_at": "2026-12-01T00:00:00.000Z",
+    "expires_at": "2099-01-01",
+    "id": 900,
+    "name": "lanternfish",
+    "revoked": false,
+    "scopes": [
+     "read_api",
+     "sudo",
+     "read_repository"
+    ],
+    "user_id": 50
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/personal_access_tokens/self",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/users/50/memberships?per_page=1&page=1",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "commit": {
+      "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     },
+     "name": "main"
+    },
+    {
+     "commit": {
+      "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+     },
+     "name": "dev"
+    },
+    {
+     "commit": {
+      "id": "cccccccccccccccccccccccccccccccccccccccc"
+     },
+     "name": "secret"
+    }
+   ],
+   "headers": {
+    "x-page": "1",
+    "x-total": "4"
+   },
+   "method": "GET",
+   "path": "/api/v4/projects/107/repository/branches?per_page=3&page=1",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "commit": {
+      "id": "dddddddddddddddddddddddddddddddddddddddd"
+     },
+     "name": "release/1.0"
+    }
+   ],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/107/repository/branches?per_page=3&page=2",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/107/repository/branches?per_page=3&page=3",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "commit": {
+      "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+     },
+     "name": "v0.9"
+    },
+    {
+     "commit": {
+      "id": "dddddddddddddddddddddddddddddddddddddddd"
+     },
+     "name": "v1.0"
+    }
+   ],
+   "headers": {
+    "x-page": "1",
+    "x-total": "2"
+   },
+   "method": "GET",
+   "path": "/api/v4/projects/107/repository/tags?per_page=3&page=1",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/107/repository/tags?per_page=3&page=2",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [
+    {
+     "iid": 1,
+     "source_branch": "dev",
+     "source_project_id": 107,
+     "state": "opened",
+     "target_project_id": 107,
+     "updated_at": "2026-11-29T21:29:11.000Z"
+    },
+    {
+     "iid": 2,
+     "source_branch": "feature/x",
+     "source_project_id": 999,
+     "state": "opened",
+     "target_project_id": 107
+    },
+    {
+     "iid": 3,
+     "source_branch": "bad..name",
+     "source_project_id": 107,
+     "state": "opened",
+     "target_project_id": 107
+    }
+   ],
+   "headers": {
+    "x-page": "1",
+    "x-total": "3"
+   },
+   "method": "GET",
+   "path": "/api/v4/projects/107/merge_requests?state=opened&order_by=updated_at&sort=desc&per_page=3&page=1",
+   "status": 200,
+   "sudo": null
+  },
+  {
+   "body": [],
+   "headers": {},
+   "method": "GET",
+   "path": "/api/v4/projects/107/merge_requests?state=opened&order_by=updated_at&sort=desc&per_page=3&page=2",
+   "status": 200,
+   "sudo": null
+  }
+ ],
+ "note": "Synthesized from the documented GitLab API (read 2026-12-02) and ops/stand/seed-gitlab.sh; not captured from a live instance. Projects 109-115 and users xavier, mallory, lou, dee, lfsync and id 12 are fixture-only.",
+ "origin": "http://gitlab.example.test:8929"
+}

@@ -1,0 +1,7 @@
+{
+  "connections": {
+    "gh": { "type": "github", "orgs": ["acme"], "repos": ["Acme/foo"] },
+    "bb": { "type": "bitbucket", "deploymentType": "cloud", "workspaces": ["ws"], "repos": ["WS/r"] },
+    "ado": { "type": "azuredevops", "deploymentType": "cloud", "token": { "env": "ADO" }, "orgs": ["org"], "projects": ["Org/p"] }
+  }
+}

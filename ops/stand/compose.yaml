@@ -1,0 +1,140 @@
+# lanternfish P7 code-host test stand. See README.md.
+# Every published port binds to 127.0.0.1: Docker-published ports bypass ufw.
+# Reach the hosts from the dev machine with the tunnel that tunnel.sh prints.
+# Budget: 5.5 CPUs / 12.5 GB in total (P7 limit: <= 6 CPUs, <= 16 GB).
+# cpu_shares 128 (default 1024) keeps the stand behind benchmark processes under contention.
+name: lf-stand
+
+x-common: &common
+  restart: "no"
+  cpu_shares: 128
+  logging:
+    driver: local
+    options: { max-size: "20m", max-file: "3" }
+
+services:
+  gitea:
+    <<: *common
+    image: gitea/gitea:28.4.0
+    container_name: stand-gitea
+    environment:
+      USER_UID: "1000"
+      USER_GID: "1000"
+      GITEA__security__INSTALL_LOCK: "true"
+      GITEA__server__ROOT_URL: http://localhost:3000/
+      GITEA__server__SSH_PORT: "2222"
+      GITEA__database__DB_TYPE: sqlite3
+      GITEA__service__DISABLE_REGISTRATION: "true"
+      GITEA__mailer__ENABLED: "false"
+      GITEA__repository__ENABLE_PUSH_CREATE_USER: "false"
+    ports:
+      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:2222:22"
+    volumes:
+      - gitea-data:/data
+    cpus: 0.5
+    mem_limit: 512m
+
+  gitlab:
+    <<: *common
+    image: gitlab/gitlab-ce:19.6.2-ce.0
+    container_name: stand-gitlab
+    hostname: localhost
+    shm_size: 256m
+    environment:
+      GITLAB_ROOT_PASSWORD: ${GITLAB_ROOT_PASSWORD:?run gen-secrets.sh}
+      GITLAB_OMNIBUS_CONFIG: |
+        external_url 'http://localhost:8929'
+        gitlab_rails['gitlab_shell_ssh_port'] = 2224
+        gitlab_rails['initial_root_password'] = ENV['GITLAB_ROOT_PASSWORD']
+        gitlab_rails['usage_ping_enabled'] = false
+        puma['worker_processes'] = 2
+        sidekiq['concurrency'] = 8
+        prometheus_monitoring['enable'] = false
+        gitlab_kas['enable'] = false
+        registry['enable'] = false
+    ports:
+      - "127.0.0.1:8929:8929"
+      - "127.0.0.1:2224:22"
+    volumes:
+      - gitlab-config:/etc/gitlab
+      - gitlab-logs:/var/log/gitlab
+      - gitlab-data:/var/opt/gitlab
+    cpus: 2.0
+    mem_limit: 6g
+
+  gerrit:
+    <<: *common
+    image: gerritcodereview/gerrit:3.15.0-2-ubuntu26
+    container_name: stand-gerrit
+    # The image starts with auth.type = DEVELOPMENT_BECOME_ANY_ACCOUNT. The first
+    # account created becomes the administrator; seed-gerrit.sh does that.
+    environment:
+      CANONICAL_WEB_URL: http://localhost:18080/  # dev-machine side of the tunnel (8080 is the AG backend there)
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:29418:29418"
+    volumes:
+      - gerrit-git:/var/gerrit/git
+      - gerrit-index:/var/gerrit/index
+      - gerrit-cache:/var/gerrit/cache
+      - gerrit-db:/var/gerrit/db
+      - gerrit-etc:/var/gerrit/etc
+    cpus: 1.0
+    mem_limit: 2g
+
+  # Bitbucket Data Center needs an evaluation license that the user obtains.
+  # With no bitbucket.env it stops at the setup wizard; see README "Bitbucket".
+  bitbucket-db:
+    <<: *common
+    image: postgres:17.12
+    container_name: stand-bitbucket-db
+    profiles: [bitbucket]
+    environment:
+      POSTGRES_DB: bitbucket
+      POSTGRES_USER: bitbucket
+      POSTGRES_PASSWORD: ${BITBUCKET_DB_PASSWORD:?run gen-secrets.sh}
+    volumes:
+      - bitbucket-db:/var/lib/postgresql/data
+    cpus: 0.5
+    mem_limit: 1g
+
+  bitbucket:
+    <<: *common
+    image: atlassian/bitbucket:10.5.3
+    container_name: stand-bitbucket
+    profiles: [bitbucket]
+    depends_on: [bitbucket-db]
+    environment:
+      JDBC_DRIVER: org.postgresql.Driver
+      JDBC_URL: jdbc:postgresql://bitbucket-db:5432/bitbucket
+      JDBC_USER: bitbucket
+      JDBC_PASSWORD: ${BITBUCKET_DB_PASSWORD:?run gen-secrets.sh}
+      SEARCH_ENABLED: "false"
+      JVM_MINIMUM_MEMORY: 512m
+      JVM_MAXIMUM_MEMORY: 1536m
+      SETUP_BASEURL: http://localhost:7990
+    env_file:
+      # Optional unattended setup (license + sysadmin). Written by the user; see README.
+      - path: ./bitbucket.env
+        required: false
+    ports:
+      - "127.0.0.1:7990:7990"
+      - "127.0.0.1:7999:7999"
+    volumes:
+      - bitbucket-data:/var/atlassian/application-data/bitbucket
+    cpus: 1.5
+    mem_limit: 3g
+
+volumes:
+  gitea-data:
+  gitlab-config:
+  gitlab-logs:
+  gitlab-data:
+  gerrit-git:
+  gerrit-index:
+  gerrit-cache:
+  gerrit-db:
+  gerrit-etc:
+  bitbucket-db:
+  bitbucket-data:

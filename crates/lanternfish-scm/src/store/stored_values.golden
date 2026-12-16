@@ -1,0 +1,273 @@
+# Values this build can write into store columns without a CHECK (R68).
+# Written by store::stored_values (LANTERNFISH_STORE_VALUES_BLESS=1); append only, never edit a block.
+# The rule: schema.rs module docs.
+
+schema 15
+GuardMode (host.guard_mode) = fail_closed | hold
+HostKind (host.kind) = plain_git | bbdc | gerrit | gitlab | ado_services | ado_server | bbc | gitea | forgejo | github
+HostKind serde (host.caps_json .kind) = "plain_git" | "bbdc" | "gerrit" | "git_lab" | "ado_services" | "ado_server" | "bbc" | "gitea" | "forgejo" | "github"
+Visibility (repo.visibility, perm_snapshot.visibility, outbox repo visibility_changed .from/.to) = private | internal | limited | public
+GuestAudience (repo.guest_audience) = none | non_external | any
+DropReason (ref_dropped.reason, outbox ref .reason) = host_internal | policy_excluded | not_included | inactive | ref_cap | tag_cap | case_collision | repo_cap | invalid_name | not_commit | object_check
+Tier (schedule.tier) = hint | hot | perm_active | meta | warm_cold | perm_sweep | bootstrap
+SubHealth (subscription.state/state_detail) = healthy | degraded/d | disabled/true | disabled/false | missing | unmanaged | unsupported
+SyncHoldCause (repo_sync_hold.cause) = host_maintenance | ref_cap
+Subject (perm_grant.subject_kind/subject_id, suspension.subject_kind/subject_id) = account/a1 | group/g1 | pseudo/all_authenticated | pseudo/non_external_authenticated | pseudo/non_restricted | pseudo/anonymous
+RepoKey::encode (every repo_key column, repo.fork_of) = h:g/r
+AclUnit::unit_id (acl_unit.unit_id, perm_grant/suspension/explicit_grant.unit_id) = repo|h:g/r | class|5|h:g/r|c
+HostCaps (host.caps_json) = {"kind":"gitea","version":"v","ref_read_acl":true,"perm_events":"full","lifecycle_events":{"create":true,"delete":true,"rename":true,"transfer":true,"visibility":true,"archive":true},"webhook_kinds":["repo"],"webhook_signature":{"kind":"basic_auth"},"user_centric_mode":"none","repo_centric_perms":"effective","group_expansion":{"kind":"complete"},"push_payload_trust":"never","git_transport":["https"],"default_concurrency":4}
+PermEvents (host.caps_json .perm_events) = "none" | "membership" | "full"
+WebhookKind (host.caps_json .webhook_kinds[], subscription.kind) = "system" | "group" | "workspace" | "project" | "repo" | "stream_events" | "server_hook"
+SigScheme (host.caps_json .webhook_signature) = {"kind":"hmac_sha256","header":"x"} | {"kind":"shared_secret_header","header":"x"} | {"kind":"basic_auth"} | {"kind":"standard_webhooks"} | {"kind":"none"}
+UserCentric (host.caps_json .user_centric_mode) = "none" | "delegated_token" | "impersonate"
+RepoCentric (host.caps_json .repo_centric_perms) = "none" | "self_evaluated" | "explicit_only" | "effective"
+GroupExpansion (host.caps_json .group_expansion) = {"kind":"none"} | {"kind":"lossy","reason":"r"} | {"kind":"complete"}
+Trust (host.caps_json .push_payload_trust) = "never"
+Transport (host.caps_json .git_transport[]) = "https" | "ssh" | "git"
+LossReason (perm_snapshot.lossy_json []) = "external_subgroup_dropped" | "nesting_undocumented" | "graph_depth1" | {"other":"o"}
+Granularity (perm_snapshot.granularity_json) = {"kind":"repo"} | {"kind":"repo_ref","patterns":["refs/*"]}
+SubScope (subscription.scope_json) = {"kind":"system"} | {"kind":"group","id":"g"} | {"kind":"workspace","id":"w"} | {"kind":"project","id":"p"} | {"kind":"repo","id":"g/r"}
+RestoreMarker (store_meta.value of restore_pending) = {"source_instance":"i","epoch":1,"taken_at":2}
+store_meta values (store_meta.key/value) = instance_id=32 lowercase hex | restore_pending=RestoreMarker | restored_at=decimal unix ms | clock_high_water=decimal unix ms
+advertised refs (repo_sync_error.advertised_json) = {"refs/heads/a":"cccccccccccccccccccccccccccccccccccccccc"}
+ChangeCause (outbox ref .cause) = "bootstrap" | "poll" | "hint" | "policy_change" | "repair"
+RefChange (outbox ref payload) = {"id":[7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7],"seq":0,"repo":{"host":"h","repo":"g/r"},"repo_id":"g/r","ref":"refs/tags/t","generation":3,"old":{"name":"refs/tags/t","oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","peeled":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"new":{"name":"refs/tags/t","oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","peeled":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"cause":"poll","reason":"ref_cap","observed_at":5,"mirror":"m"}
+RepoEvent (outbox repo payload) = {"kind":"discovered","repo":{"host":"h","repo":"g/r"},"repo_id":"g/r"} | {"kind":"renamed","repo":{"host":"h","repo":"g/r"},"from":"a","to":"b"} | {"kind":"transferred","repo":{"host":"h","repo":"g/r"},"from":"a","to":"b"} | {"kind":"visibility_changed","repo":{"host":"h","repo":"g/r"},"from":"private","to":"public"} | {"kind":"archived","repo":{"host":"h","repo":"g/r"}} | {"kind":"unarchived","repo":{"host":"h","repo":"g/r"}} | {"kind":"default_branch_changed","repo":{"host":"h","repo":"g/r"},"from":"a","to":"b"} | {"kind":"quarantined","repo":{"host":"h","repo":"g/r"},"reason":"q"} | {"kind":"unsynced","repo":{"host":"h","repo":"g/r"}} | {"kind":"gone","repo":{"host":"h","repo":"g/r"}}
+AclDelta (outbox acl payload) = {"epoch":9,"units":[{"kind":"repo","repo":{"host":"h","repo":"g/r"}},{"kind":"repo_ref_class","repo":{"host":"h","repo":"g/r"},"class":"c"}],"ref_classes":[{"kind":"assigned","repo":{"host":"h","repo":"g/r"},"ref":"refs/heads/a","class":"c"},{"kind":"cleared","repo":{"host":"h","repo":"g/r"},"ref":"refs/heads/a"},{"kind":"mode","repo":{"host":"h","repo":"g/r"},"mode":"repo"},{"kind":"mode","repo":{"host":"h","repo":"g/r"},"mode":"classes"}]}
+
+schema 16
+GuardMode (host.guard_mode) = fail_closed | hold
+HostKind (host.kind) = plain_git | bbdc | gerrit | gitlab | ado_services | ado_server | bbc | gitea | forgejo | github
+HostKind serde (host.caps_json .kind) = "plain_git" | "bbdc" | "gerrit" | "git_lab" | "ado_services" | "ado_server" | "bbc" | "gitea" | "forgejo" | "github"
+Visibility (repo.visibility, perm_snapshot.visibility, outbox repo visibility_changed .from/.to) = private | internal | limited | public
+GuestAudience (repo.guest_audience) = none | non_external | any
+DropReason (ref_dropped.reason, outbox ref .reason) = host_internal | policy_excluded | not_included | inactive | ref_cap | tag_cap | case_collision | repo_cap | invalid_name | not_commit | object_check
+Tier (schedule.tier) = hint | hot | perm_active | meta | warm_cold | perm_sweep | bootstrap
+SubHealth (subscription.state/state_detail) = healthy | degraded/d | disabled/true | disabled/false | missing | unmanaged | unsupported
+SyncHoldCause (repo_sync_hold.cause) = host_maintenance | ref_cap
+Subject (perm_grant.subject_kind/subject_id, suspension.subject_kind/subject_id) = account/a1 | group/g1 | pseudo/all_authenticated | pseudo/non_external_authenticated | pseudo/non_restricted | pseudo/anonymous
+RepoKey::encode (every repo_key column, repo.fork_of) = h:g/r
+AclUnit::unit_id (acl_unit.unit_id, perm_grant/suspension/explicit_grant.unit_id) = repo|h:g/r | class|5|h:g/r|c
+HostCaps (host.caps_json) = {"kind":"gitea","version":"v","ref_read_acl":true,"perm_events":"full","lifecycle_events":{"create":true,"delete":true,"rename":true,"transfer":true,"visibility":true,"archive":true},"webhook_kinds":["repo"],"webhook_signature":{"kind":"basic_auth"},"user_centric_mode":"none","repo_centric_perms":"effective","group_expansion":{"kind":"complete"},"push_payload_trust":"never","git_transport":["https"],"default_concurrency":4}
+PermEvents (host.caps_json .perm_events) = "none" | "membership" | "full"
+WebhookKind (host.caps_json .webhook_kinds[], subscription.kind) = "system" | "group" | "workspace" | "project" | "repo" | "stream_events" | "server_hook"
+SigScheme (host.caps_json .webhook_signature) = {"kind":"hmac_sha256","header":"x"} | {"kind":"shared_secret_header","header":"x"} | {"kind":"basic_auth"} | {"kind":"standard_webhooks"} | {"kind":"none"}
+UserCentric (host.caps_json .user_centric_mode) = "none" | "delegated_token" | "impersonate"
+RepoCentric (host.caps_json .repo_centric_perms) = "none" | "self_evaluated" | "explicit_only" | "effective"
+GroupExpansion (host.caps_json .group_expansion) = {"kind":"none"} | {"kind":"lossy","reason":"r"} | {"kind":"complete"}
+Trust (host.caps_json .push_payload_trust) = "never"
+Transport (host.caps_json .git_transport[]) = "https" | "ssh" | "git"
+LossReason (perm_snapshot.lossy_json []) = "external_subgroup_dropped" | "nesting_undocumented" | "graph_depth1" | {"other":"o"}
+Granularity (perm_snapshot.granularity_json) = {"kind":"repo"} | {"kind":"repo_ref","patterns":["refs/*"]}
+SubScope (subscription.scope_json) = {"kind":"system"} | {"kind":"group","id":"g"} | {"kind":"workspace","id":"w"} | {"kind":"project","id":"p"} | {"kind":"repo","id":"g/r"}
+RestoreMarker (store_meta.value of restore_pending) = {"source_instance":"i","epoch":1,"taken_at":2}
+store_meta values (store_meta.key/value) = instance_id=32 lowercase hex | restore_pending=RestoreMarker | restored_at=decimal unix ms | clock_high_water=decimal unix ms
+advertised refs (repo_sync_error.advertised_json) = {"refs/heads/a":"cccccccccccccccccccccccccccccccccccccccc"}
+ChangeCause (outbox ref .cause) = "bootstrap" | "poll" | "hint" | "policy_change" | "repair"
+RefChange (outbox ref payload) = {"id":[7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7],"seq":0,"repo":{"host":"h","repo":"g/r"},"repo_id":"g/r","ref":"refs/tags/t","generation":3,"old":{"name":"refs/tags/t","oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","peeled":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"new":{"name":"refs/tags/t","oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","peeled":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"cause":"poll","reason":"ref_cap","observed_at":5,"mirror":"m"}
+RepoEvent (outbox repo payload) = {"kind":"discovered","repo":{"host":"h","repo":"g/r"},"repo_id":"g/r"} | {"kind":"renamed","repo":{"host":"h","repo":"g/r"},"from":"a","to":"b"} | {"kind":"transferred","repo":{"host":"h","repo":"g/r"},"from":"a","to":"b"} | {"kind":"visibility_changed","repo":{"host":"h","repo":"g/r"},"from":"private","to":"public"} | {"kind":"archived","repo":{"host":"h","repo":"g/r"}} | {"kind":"unarchived","repo":{"host":"h","repo":"g/r"}} | {"kind":"default_branch_changed","repo":{"host":"h","repo":"g/r"},"from":"a","to":"b"} | {"kind":"quarantined","repo":{"host":"h","repo":"g/r"},"reason":"q"} | {"kind":"unsynced","repo":{"host":"h","repo":"g/r"}} | {"kind":"gone","repo":{"host":"h","repo":"g/r"}}
+AclDelta (outbox acl payload) = {"epoch":9,"units":[{"kind":"repo","repo":{"host":"h","repo":"g/r"}},{"kind":"repo_ref_class","repo":{"host":"h","repo":"g/r"},"class":"c"}],"ref_classes":[{"kind":"assigned","repo":{"host":"h","repo":"g/r"},"ref":"refs/heads/a","class":"c"},{"kind":"cleared","repo":{"host":"h","repo":"g/r"},"ref":"refs/heads/a"},{"kind":"mode","repo":{"host":"h","repo":"g/r"},"mode":"repo"},{"kind":"mode","repo":{"host":"h","repo":"g/r"},"mode":"classes"}]}
+
+schema 17
+GuardMode (host.guard_mode) = fail_closed | hold
+HostKind (host.kind) = plain_git | bbdc | gerrit | gitlab | ado_services | ado_server | bbc | gitea | forgejo | github
+HostKind serde (host.caps_json .kind) = "plain_git" | "bbdc" | "gerrit" | "git_lab" | "ado_services" | "ado_server" | "bbc" | "gitea" | "forgejo" | "github"
+Visibility (repo.visibility, perm_snapshot.visibility, outbox repo visibility_changed .from/.to) = private | internal | limited | public
+GuestAudience (repo.guest_audience) = none | non_external | any
+DropReason (ref_dropped.reason, outbox ref .reason) = host_internal | policy_excluded | not_included | inactive | ref_cap | tag_cap | case_collision | repo_cap | invalid_name | not_commit | object_check
+Tier (schedule.tier) = hint | hot | perm_active | meta | warm_cold | perm_sweep | bootstrap
+SubHealth (subscription.state/state_detail) = healthy | degraded/d | disabled/true | disabled/false | missing | unmanaged | unsupported
+SyncHoldCause (repo_sync_hold.cause) = host_maintenance | ref_cap
+StructureHoldCause (repo_structure_hold.cause) = classes | reach_budget | reach_timeout
+Subject (perm_grant.subject_kind/subject_id, suspension.subject_kind/subject_id) = account/a1 | group/g1 | pseudo/all_authenticated | pseudo/non_external_authenticated | pseudo/non_restricted | pseudo/anonymous
+RepoKey::encode (every repo_key column, repo.fork_of) = h:g/r
+AclUnit::unit_id (acl_unit.unit_id, perm_grant/suspension/explicit_grant.unit_id) = repo|h:g/r | class|5|h:g/r|c
+HostCaps (host.caps_json) = {"kind":"gitea","version":"v","ref_read_acl":true,"perm_events":"full","lifecycle_events":{"create":true,"delete":true,"rename":true,"transfer":true,"visibility":true,"archive":true},"webhook_kinds":["repo"],"webhook_signature":{"kind":"basic_auth"},"user_centric_mode":"none","repo_centric_perms":"effective","group_expansion":{"kind":"complete"},"push_payload_trust":"never","git_transport":["https"],"default_concurrency":4}
+PermEvents (host.caps_json .perm_events) = "none" | "membership" | "full"
+WebhookKind (host.caps_json .webhook_kinds[], subscription.kind) = "system" | "group" | "workspace" | "project" | "repo" | "stream_events" | "server_hook"
+SigScheme (host.caps_json .webhook_signature) = {"kind":"hmac_sha256","header":"x"} | {"kind":"shared_secret_header","header":"x"} | {"kind":"basic_auth"} | {"kind":"standard_webhooks"} | {"kind":"none"}
+UserCentric (host.caps_json .user_centric_mode) = "none" | "delegated_token" | "impersonate"
+RepoCentric (host.caps_json .repo_centric_perms) = "none" | "self_evaluated" | "explicit_only" | "effective"
+GroupExpansion (host.caps_json .group_expansion) = {"kind":"none"} | {"kind":"lossy","reason":"r"} | {"kind":"complete"}
+Trust (host.caps_json .push_payload_trust) = "never"
+Transport (host.caps_json .git_transport[]) = "https" | "ssh" | "git"
+LossReason (perm_snapshot.lossy_json []) = "external_subgroup_dropped" | "nesting_undocumented" | "graph_depth1" | {"other":"o"}
+Granularity (perm_snapshot.granularity_json) = {"kind":"repo"} | {"kind":"repo_ref","patterns":["refs/*"]}
+SubScope (subscription.scope_json) = {"kind":"system"} | {"kind":"group","id":"g"} | {"kind":"workspace","id":"w"} | {"kind":"project","id":"p"} | {"kind":"repo","id":"g/r"}
+RestoreMarker (store_meta.value of restore_pending) = {"source_instance":"i","epoch":1,"taken_at":2}
+store_meta values (store_meta.key/value) = instance_id=32 lowercase hex | restore_pending=RestoreMarker | restored_at=decimal unix ms | clock_high_water=decimal unix ms
+advertised refs (repo_sync_error.advertised_json) = {"refs/heads/a":"cccccccccccccccccccccccccccccccccccccccc"}
+ChangeCause (outbox ref .cause) = "bootstrap" | "poll" | "hint" | "policy_change" | "repair"
+RefChange (outbox ref payload) = {"id":[7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7],"seq":0,"repo":{"host":"h","repo":"g/r"},"repo_id":"g/r","ref":"refs/tags/t","generation":3,"old":{"name":"refs/tags/t","oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","peeled":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"new":{"name":"refs/tags/t","oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","peeled":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"cause":"poll","reason":"ref_cap","observed_at":5,"mirror":"m"}
+RepoEvent (outbox repo payload) = {"kind":"discovered","repo":{"host":"h","repo":"g/r"},"repo_id":"g/r"} | {"kind":"renamed","repo":{"host":"h","repo":"g/r"},"from":"a","to":"b"} | {"kind":"transferred","repo":{"host":"h","repo":"g/r"},"from":"a","to":"b"} | {"kind":"visibility_changed","repo":{"host":"h","repo":"g/r"},"from":"private","to":"public"} | {"kind":"archived","repo":{"host":"h","repo":"g/r"}} | {"kind":"unarchived","repo":{"host":"h","repo":"g/r"}} | {"kind":"default_branch_changed","repo":{"host":"h","repo":"g/r"},"from":"a","to":"b"} | {"kind":"quarantined","repo":{"host":"h","repo":"g/r"},"reason":"q"} | {"kind":"unsynced","repo":{"host":"h","repo":"g/r"}} | {"kind":"gone","repo":{"host":"h","repo":"g/r"}}
+AclDelta (outbox acl payload) = {"epoch":9,"units":[{"kind":"repo","repo":{"host":"h","repo":"g/r"}},{"kind":"repo_ref_class","repo":{"host":"h","repo":"g/r"},"class":"c"}],"ref_classes":[{"kind":"assigned","repo":{"host":"h","repo":"g/r"},"ref":"refs/heads/a","class":"c"},{"kind":"cleared","repo":{"host":"h","repo":"g/r"},"ref":"refs/heads/a"},{"kind":"mode","repo":{"host":"h","repo":"g/r"},"mode":"repo"},{"kind":"mode","repo":{"host":"h","repo":"g/r"},"mode":"classes"}]}
+
+schema 18
+GuardMode (host.guard_mode) = fail_closed | hold
+HostKind (host.kind) = plain_git | bbdc | gerrit | gitlab | ado_services | ado_server | bbc | gitea | forgejo | github
+HostKind serde (host.caps_json .kind) = "plain_git" | "bbdc" | "gerrit" | "git_lab" | "ado_services" | "ado_server" | "bbc" | "gitea" | "forgejo" | "github"
+Visibility (repo.visibility, perm_snapshot.visibility, outbox repo visibility_changed .from/.to) = private | internal | limited | public
+GuestAudience (repo.guest_audience) = none | non_external | any
+DropReason (ref_dropped.reason, outbox ref .reason) = host_internal | policy_excluded | not_included | inactive | ref_cap | tag_cap | case_collision | repo_cap | invalid_name | not_commit | object_check
+Tier (schedule.tier) = hint | hot | perm_active | meta | warm_cold | perm_sweep | bootstrap
+SubHealth (subscription.state/state_detail) = healthy | degraded/d | disabled/true | disabled/false | missing | unmanaged | unsupported
+SyncHoldCause (repo_sync_hold.cause) = host_maintenance | ref_cap
+StructureHoldCause (repo_structure_hold.cause) = classes | reach_budget | reach_timeout
+Subject (perm_grant.subject_kind/subject_id, suspension.subject_kind/subject_id) = account/a1 | group/g1 | pseudo/all_authenticated | pseudo/non_external_authenticated | pseudo/non_restricted | pseudo/anonymous
+RepoKey::encode (every repo_key column, repo.fork_of) = h:g/r
+AclUnit::unit_id (acl_unit.unit_id, perm_grant/suspension/explicit_grant.unit_id) = repo|h:g/r | class|5|h:g/r|c
+HostCaps (host.caps_json) = {"kind":"gitea","version":"v","ref_read_acl":true,"perm_events":"full","lifecycle_events":{"create":true,"delete":true,"rename":true,"transfer":true,"visibility":true,"archive":true},"webhook_kinds":["repo"],"webhook_signature":{"kind":"basic_auth"},"user_centric_mode":"none","repo_centric_perms":"effective","group_expansion":{"kind":"complete"},"push_payload_trust":"never","git_transport":["https"],"default_concurrency":4}
+PermEvents (host.caps_json .perm_events) = "none" | "membership" | "full"
+WebhookKind (host.caps_json .webhook_kinds[], subscription.kind) = "system" | "group" | "workspace" | "project" | "repo" | "stream_events" | "server_hook"
+SigScheme (host.caps_json .webhook_signature) = {"kind":"hmac_sha256","header":"x"} | {"kind":"shared_secret_header","header":"x"} | {"kind":"basic_auth"} | {"kind":"standard_webhooks"} | {"kind":"none"}
+UserCentric (host.caps_json .user_centric_mode) = "none" | "delegated_token" | "impersonate"
+RepoCentric (host.caps_json .repo_centric_perms) = "none" | "self_evaluated" | "explicit_only" | "effective"
+GroupExpansion (host.caps_json .group_expansion) = {"kind":"none"} | {"kind":"lossy","reason":"r"} | {"kind":"complete"}
+Trust (host.caps_json .push_payload_trust) = "never"
+Transport (host.caps_json .git_transport[]) = "https" | "ssh" | "git"
+LossReason (perm_snapshot.lossy_json []) = "external_subgroup_dropped" | "nesting_undocumented" | "graph_depth1" | {"other":"o"}
+Granularity (perm_snapshot.granularity_json) = {"kind":"repo"} | {"kind":"repo_ref","patterns":["refs/*"]}
+SubScope (subscription.scope_json) = {"kind":"system"} | {"kind":"group","id":"g"} | {"kind":"workspace","id":"w"} | {"kind":"project","id":"p"} | {"kind":"repo","id":"g/r"}
+RestoreMarker (store_meta.value of restore_pending) = {"source_instance":"i","epoch":1,"taken_at":2}
+store_meta values (store_meta.key/value) = instance_id=32 lowercase hex | restore_pending=RestoreMarker | restored_at=decimal unix ms | clock_high_water=decimal unix ms
+advertised refs (repo_sync_error.advertised_json) = {"refs/heads/a":"cccccccccccccccccccccccccccccccccccccccc"}
+ChangeCause (outbox ref .cause) = "bootstrap" | "poll" | "hint" | "policy_change" | "repair"
+RefChange (outbox ref payload) = {"id":[7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7],"seq":0,"repo":{"host":"h","repo":"g/r"},"repo_id":"g/r","ref":"refs/tags/t","generation":3,"old":{"name":"refs/tags/t","oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","peeled":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"new":{"name":"refs/tags/t","oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","peeled":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"cause":"poll","reason":"ref_cap","observed_at":5,"mirror":"m"}
+RepoEvent (outbox repo payload) = {"kind":"discovered","repo":{"host":"h","repo":"g/r"},"repo_id":"g/r"} | {"kind":"renamed","repo":{"host":"h","repo":"g/r"},"from":"a","to":"b"} | {"kind":"transferred","repo":{"host":"h","repo":"g/r"},"from":"a","to":"b"} | {"kind":"visibility_changed","repo":{"host":"h","repo":"g/r"},"from":"private","to":"public"} | {"kind":"archived","repo":{"host":"h","repo":"g/r"}} | {"kind":"unarchived","repo":{"host":"h","repo":"g/r"}} | {"kind":"default_branch_changed","repo":{"host":"h","repo":"g/r"},"from":"a","to":"b"} | {"kind":"quarantined","repo":{"host":"h","repo":"g/r"},"reason":"q"} | {"kind":"unsynced","repo":{"host":"h","repo":"g/r"}} | {"kind":"gone","repo":{"host":"h","repo":"g/r"}}
+AclDelta (outbox acl payload) = {"epoch":9,"units":[{"kind":"repo","repo":{"host":"h","repo":"g/r"}},{"kind":"repo_ref_class","repo":{"host":"h","repo":"g/r"},"class":"c"}],"ref_classes":[{"kind":"assigned","repo":{"host":"h","repo":"g/r"},"ref":"refs/heads/a","class":"c"},{"kind":"cleared","repo":{"host":"h","repo":"g/r"},"ref":"refs/heads/a"},{"kind":"mode","repo":{"host":"h","repo":"g/r"},"mode":"repo"},{"kind":"mode","repo":{"host":"h","repo":"g/r"},"mode":"classes"}]}
+
+schema 19
+GuardMode (host.guard_mode) = fail_closed | hold
+HostKind (host.kind) = plain_git | bbdc | gerrit | gitlab | ado_services | ado_server | bbc | gitea | forgejo | github
+HostKind serde (host.caps_json .kind) = "plain_git" | "bbdc" | "gerrit" | "git_lab" | "ado_services" | "ado_server" | "bbc" | "gitea" | "forgejo" | "github"
+Visibility (repo.visibility, perm_snapshot.visibility, outbox repo visibility_changed .from/.to) = private | internal | limited | public
+GuestAudience (repo.guest_audience) = none | non_external | any
+DropReason (ref_dropped.reason, outbox ref .reason) = host_internal | policy_excluded | not_included | inactive | ref_cap | tag_cap | case_collision | repo_cap | invalid_name | not_commit | object_check
+Tier (schedule.tier) = hint | hot | perm_active | meta | warm_cold | perm_sweep | bootstrap
+SubHealth (subscription.state/state_detail) = healthy | degraded/d | disabled/true | disabled/false | missing | unmanaged | unsupported
+SyncHoldCause (repo_sync_hold.cause) = host_maintenance | ref_cap
+StructureHoldCause (repo_structure_hold.cause) = classes | reach_budget | reach_timeout
+Subject (perm_grant.subject_kind/subject_id, suspension.subject_kind/subject_id) = account/a1 | group/g1 | pseudo/all_authenticated | pseudo/non_external_authenticated | pseudo/non_restricted | pseudo/anonymous
+RepoKey::encode (every repo_key column, repo.fork_of) = h:g/r
+AclUnit::unit_id (acl_unit.unit_id, perm_grant/suspension/explicit_grant.unit_id) = repo|h:g/r | class|5|h:g/r|c
+HostCaps (host.caps_json) = {"kind":"gitea","version":"v","ref_read_acl":true,"perm_events":"full","lifecycle_events":{"create":true,"delete":true,"rename":true,"transfer":true,"visibility":true,"archive":true},"webhook_kinds":["repo"],"webhook_signature":{"kind":"basic_auth"},"user_centric_mode":"none","repo_centric_perms":"effective","group_expansion":{"kind":"complete"},"push_payload_trust":"never","git_transport":["https"],"default_concurrency":4}
+PermEvents (host.caps_json .perm_events) = "none" | "membership" | "full"
+WebhookKind (host.caps_json .webhook_kinds[], subscription.kind) = "system" | "group" | "workspace" | "project" | "repo" | "stream_events" | "server_hook"
+SigScheme (host.caps_json .webhook_signature) = {"kind":"hmac_sha256","header":"x"} | {"kind":"shared_secret_header","header":"x"} | {"kind":"basic_auth"} | {"kind":"standard_webhooks"} | {"kind":"none"}
+UserCentric (host.caps_json .user_centric_mode) = "none" | "delegated_token" | "impersonate"
+RepoCentric (host.caps_json .repo_centric_perms) = "none" | "self_evaluated" | "explicit_only" | "effective"
+GroupExpansion (host.caps_json .group_expansion) = {"kind":"none"} | {"kind":"lossy","reason":"r"} | {"kind":"complete"}
+Trust (host.caps_json .push_payload_trust) = "never"
+Transport (host.caps_json .git_transport[]) = "https" | "ssh" | "git"
+LossReason (perm_snapshot.lossy_json []) = "external_subgroup_dropped" | "nesting_undocumented" | "graph_depth1" | {"other":"o"}
+Granularity (perm_snapshot.granularity_json) = {"kind":"repo"} | {"kind":"repo_ref","patterns":["refs/*"]}
+SubScope (subscription.scope_json) = {"kind":"system"} | {"kind":"group","id":"g"} | {"kind":"workspace","id":"w"} | {"kind":"project","id":"p"} | {"kind":"repo","id":"g/r"}
+RestoreMarker (store_meta.value of restore_pending) = {"source_instance":"i","epoch":1,"taken_at":2}
+store_meta values (store_meta.key/value) = instance_id=32 lowercase hex | restore_pending=RestoreMarker | restored_at=decimal unix ms | clock_high_water=decimal unix ms
+advertised refs (repo_sync_error.advertised_json) = {"refs/heads/a":"cccccccccccccccccccccccccccccccccccccccc"}
+ChangeCause (outbox ref .cause) = "bootstrap" | "poll" | "hint" | "policy_change" | "repair"
+RefChange (outbox ref payload) = {"id":[7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7],"seq":0,"repo":{"host":"h","repo":"g/r"},"repo_id":"g/r","ref":"refs/tags/t","generation":3,"old":{"name":"refs/tags/t","oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","peeled":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"new":{"name":"refs/tags/t","oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","peeled":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"cause":"poll","reason":"ref_cap","observed_at":5,"mirror":"m"}
+RepoEvent (outbox repo payload) = {"kind":"discovered","repo":{"host":"h","repo":"g/r"},"repo_id":"g/r"} | {"kind":"renamed","repo":{"host":"h","repo":"g/r"},"from":"a","to":"b"} | {"kind":"transferred","repo":{"host":"h","repo":"g/r"},"from":"a","to":"b"} | {"kind":"visibility_changed","repo":{"host":"h","repo":"g/r"},"from":"private","to":"public"} | {"kind":"archived","repo":{"host":"h","repo":"g/r"}} | {"kind":"unarchived","repo":{"host":"h","repo":"g/r"}} | {"kind":"default_branch_changed","repo":{"host":"h","repo":"g/r"},"from":"a","to":"b"} | {"kind":"quarantined","repo":{"host":"h","repo":"g/r"},"reason":"q"} | {"kind":"unsynced","repo":{"host":"h","repo":"g/r"}} | {"kind":"gone","repo":{"host":"h","repo":"g/r"}}
+AclDelta (outbox acl payload) = {"epoch":9,"units":[{"kind":"repo","repo":{"host":"h","repo":"g/r"}},{"kind":"repo_ref_class","repo":{"host":"h","repo":"g/r"},"class":"c"}],"ref_classes":[{"kind":"assigned","repo":{"host":"h","repo":"g/r"},"ref":"refs/heads/a","class":"c"},{"kind":"cleared","repo":{"host":"h","repo":"g/r"},"ref":"refs/heads/a"},{"kind":"mode","repo":{"host":"h","repo":"g/r"},"mode":"repo"},{"kind":"mode","repo":{"host":"h","repo":"g/r"},"mode":"classes"}]}
+
+schema 20
+GuardMode (host.guard_mode) = fail_closed | hold
+HostKind (host.kind) = plain_git | bbdc | gerrit | gitlab | ado_services | ado_server | bbc | gitea | forgejo | github
+HostKind serde (host.caps_json .kind) = "plain_git" | "bbdc" | "gerrit" | "git_lab" | "ado_services" | "ado_server" | "bbc" | "gitea" | "forgejo" | "github"
+Visibility (repo.visibility, perm_snapshot.visibility, outbox repo visibility_changed .from/.to) = private | internal | limited | public
+GuestAudience (repo.guest_audience) = none | non_external | any
+DropReason (ref_dropped.reason, outbox ref .reason) = host_internal | policy_excluded | not_included | inactive | ref_cap | tag_cap | case_collision | repo_cap | invalid_name | not_commit | object_check
+Tier (schedule.tier) = hint | hot | perm_active | meta | warm_cold | perm_sweep | bootstrap
+SubHealth (subscription.state/state_detail) = healthy | degraded/d | disabled/true | disabled/false | missing | unmanaged | unsupported
+SyncHoldCause (repo_sync_hold.cause) = host_maintenance | ref_cap
+StructureHoldCause (repo_structure_hold.cause) = classes | reach_budget | reach_timeout
+Subject (perm_grant.subject_kind/subject_id, suspension.subject_kind/subject_id) = account/a1 | group/g1 | pseudo/all_authenticated | pseudo/non_external_authenticated | pseudo/non_restricted | pseudo/anonymous
+RepoKey::encode (every repo_key column, repo.fork_of) = h:g/r
+AclUnit::unit_id (acl_unit.unit_id, perm_grant/suspension/explicit_grant.unit_id) = repo|h:g/r | class|5|h:g/r|c
+HostCaps (host.caps_json) = {"kind":"gitea","version":"v","ref_read_acl":true,"perm_events":"full","lifecycle_events":{"create":true,"delete":true,"rename":true,"transfer":true,"visibility":true,"archive":true},"webhook_kinds":["repo"],"webhook_signature":{"kind":"basic_auth"},"user_centric_mode":"none","repo_centric_perms":"effective","group_expansion":{"kind":"complete"},"push_payload_trust":"never","git_transport":["https"],"default_concurrency":4}
+PermEvents (host.caps_json .perm_events) = "none" | "membership" | "full"
+WebhookKind (host.caps_json .webhook_kinds[], subscription.kind) = "system" | "group" | "workspace" | "project" | "repo" | "stream_events" | "server_hook"
+SigScheme (host.caps_json .webhook_signature) = {"kind":"hmac_sha256","header":"x"} | {"kind":"shared_secret_header","header":"x"} | {"kind":"basic_auth"} | {"kind":"standard_webhooks"} | {"kind":"none"}
+UserCentric (host.caps_json .user_centric_mode) = "none" | "delegated_token" | "impersonate"
+RepoCentric (host.caps_json .repo_centric_perms) = "none" | "self_evaluated" | "explicit_only" | "effective"
+GroupExpansion (host.caps_json .group_expansion) = {"kind":"none"} | {"kind":"lossy","reason":"r"} | {"kind":"complete"}
+Trust (host.caps_json .push_payload_trust) = "never"
+Transport (host.caps_json .git_transport[]) = "https" | "ssh" | "git"
+LossReason (perm_snapshot.lossy_json []) = "external_subgroup_dropped" | "nesting_undocumented" | "graph_depth1" | {"other":"o"}
+Granularity (perm_snapshot.granularity_json) = {"kind":"repo"} | {"kind":"repo_ref","patterns":["refs/*"]}
+SubScope (subscription.scope_json) = {"kind":"system"} | {"kind":"group","id":"g"} | {"kind":"workspace","id":"w"} | {"kind":"project","id":"p"} | {"kind":"repo","id":"g/r"}
+RestoreMarker (store_meta.value of restore_pending) = {"source_instance":"i","epoch":1,"taken_at":2}
+store_meta values (store_meta.key/value) = instance_id=32 lowercase hex | restore_pending=RestoreMarker | restored_at=decimal unix ms | clock_high_water=decimal unix ms
+advertised refs (repo_sync_error.advertised_json) = {"refs/heads/a":"cccccccccccccccccccccccccccccccccccccccc"}
+ChangeCause (outbox ref .cause) = "bootstrap" | "poll" | "hint" | "policy_change" | "repair"
+RefChange (outbox ref payload) = {"id":[7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7],"seq":0,"repo":{"host":"h","repo":"g/r"},"repo_id":"g/r","ref":"refs/tags/t","generation":3,"old":{"name":"refs/tags/t","oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","peeled":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"new":{"name":"refs/tags/t","oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","peeled":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"cause":"poll","reason":"ref_cap","observed_at":5,"mirror":"m"}
+RepoEvent (outbox repo payload) = {"kind":"discovered","repo":{"host":"h","repo":"g/r"},"repo_id":"g/r"} | {"kind":"renamed","repo":{"host":"h","repo":"g/r"},"from":"a","to":"b"} | {"kind":"transferred","repo":{"host":"h","repo":"g/r"},"from":"a","to":"b"} | {"kind":"visibility_changed","repo":{"host":"h","repo":"g/r"},"from":"private","to":"public"} | {"kind":"archived","repo":{"host":"h","repo":"g/r"}} | {"kind":"unarchived","repo":{"host":"h","repo":"g/r"}} | {"kind":"default_branch_changed","repo":{"host":"h","repo":"g/r"},"from":"a","to":"b"} | {"kind":"quarantined","repo":{"host":"h","repo":"g/r"},"reason":"q"} | {"kind":"unsynced","repo":{"host":"h","repo":"g/r"}} | {"kind":"gone","repo":{"host":"h","repo":"g/r"}}
+AclDelta (outbox acl payload) = {"epoch":9,"units":[{"kind":"repo","repo":{"host":"h","repo":"g/r"}},{"kind":"repo_ref_class","repo":{"host":"h","repo":"g/r"},"class":"c"}],"ref_classes":[{"kind":"assigned","repo":{"host":"h","repo":"g/r"},"ref":"refs/heads/a","class":"c"},{"kind":"cleared","repo":{"host":"h","repo":"g/r"},"ref":"refs/heads/a"},{"kind":"mode","repo":{"host":"h","repo":"g/r"},"mode":"repo"},{"kind":"mode","repo":{"host":"h","repo":"g/r"},"mode":"classes"}]}
+
+schema 21
+GuardMode (host.guard_mode) = fail_closed | hold
+HostKind (host.kind) = plain_git | bbdc | gerrit | gitlab | ado_services | ado_server | bbc | gitea | forgejo | github
+HostKind serde (host.caps_json .kind) = "plain_git" | "bbdc" | "gerrit" | "git_lab" | "ado_services" | "ado_server" | "bbc" | "gitea" | "forgejo" | "github"
+Visibility (repo.visibility, perm_snapshot.visibility, outbox repo visibility_changed .from/.to) = private | internal | limited | public
+GuestAudience (repo.guest_audience) = none | non_external | any
+DropReason (ref_dropped.reason, outbox ref .reason) = host_internal | policy_excluded | not_included | inactive | ref_cap | tag_cap | case_collision | repo_cap | invalid_name | not_commit | object_check
+Tier (schedule.tier) = hint | hot | perm_active | meta | warm_cold | perm_sweep | bootstrap
+SubHealth (subscription.state/state_detail) = healthy | degraded/d | disabled/true | disabled/false | missing | unmanaged | unsupported
+SyncHoldCause (repo_sync_hold.cause) = host_maintenance | ref_cap
+StructureHoldCause (repo_structure_hold.cause) = classes | reach_budget | reach_timeout
+Subject (perm_grant.subject_kind/subject_id, suspension.subject_kind/subject_id) = account/a1 | group/g1 | pseudo/all_authenticated | pseudo/non_external_authenticated | pseudo/non_restricted | pseudo/anonymous
+RepoKey::encode (every repo_key column, repo.fork_of) = h:g/r
+AclUnit::unit_id (acl_unit.unit_id, perm_grant/suspension/explicit_grant.unit_id) = repo|h:g/r | class|5|h:g/r|c
+HostCaps (host.caps_json) = {"kind":"gitea","version":"v","ref_read_acl":true,"perm_events":"full","lifecycle_events":{"create":true,"delete":true,"rename":true,"transfer":true,"visibility":true,"archive":true},"webhook_kinds":["repo"],"webhook_signature":{"kind":"basic_auth"},"user_centric_mode":"none","repo_centric_perms":"effective","group_expansion":{"kind":"complete"},"push_payload_trust":"never","git_transport":["https"],"default_concurrency":4}
+PermEvents (host.caps_json .perm_events) = "none" | "membership" | "full"
+WebhookKind (host.caps_json .webhook_kinds[], subscription.kind) = "system" | "group" | "workspace" | "project" | "repo" | "stream_events" | "server_hook"
+SigScheme (host.caps_json .webhook_signature) = {"kind":"hmac_sha256","header":"x"} | {"kind":"shared_secret_header","header":"x"} | {"kind":"basic_auth"} | {"kind":"standard_webhooks"} | {"kind":"none"}
+UserCentric (host.caps_json .user_centric_mode) = "none" | "delegated_token" | "impersonate"
+RepoCentric (host.caps_json .repo_centric_perms) = "none" | "self_evaluated" | "explicit_only" | "effective"
+GroupExpansion (host.caps_json .group_expansion) = {"kind":"none"} | {"kind":"lossy","reason":"r"} | {"kind":"complete"}
+Trust (host.caps_json .push_payload_trust) = "never"
+Transport (host.caps_json .git_transport[]) = "https" | "ssh" | "git"
+LossReason (perm_snapshot.lossy_json []) = "external_subgroup_dropped" | "nesting_undocumented" | "graph_depth1" | {"other":"o"}
+Granularity (perm_snapshot.granularity_json) = {"kind":"repo"} | {"kind":"repo_ref","patterns":["refs/*"]}
+SubScope (subscription.scope_json) = {"kind":"system"} | {"kind":"group","id":"g"} | {"kind":"workspace","id":"w"} | {"kind":"project","id":"p"} | {"kind":"repo","id":"g/r"}
+RestoreMarker (store_meta.value of restore_pending) = {"source_instance":"i","epoch":1,"taken_at":2}
+store_meta values (store_meta.key/value) = instance_id=32 lowercase hex | restore_pending=RestoreMarker | restored_at=decimal unix ms | clock_high_water=decimal unix ms
+advertised refs (repo_sync_error.advertised_json) = {"refs/heads/a":"cccccccccccccccccccccccccccccccccccccccc"}
+ChangeCause (outbox ref .cause) = "bootstrap" | "poll" | "hint" | "policy_change" | "repair"
+RefChange (outbox ref payload) = {"id":[7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7],"seq":0,"repo":{"host":"h","repo":"g/r"},"repo_id":"g/r","ref":"refs/tags/t","generation":3,"old":{"name":"refs/tags/t","oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","peeled":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"new":{"name":"refs/tags/t","oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","peeled":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"cause":"poll","reason":"ref_cap","observed_at":5,"mirror":"m"}
+RepoEvent (outbox repo payload) = {"kind":"discovered","repo":{"host":"h","repo":"g/r"},"repo_id":"g/r"} | {"kind":"renamed","repo":{"host":"h","repo":"g/r"},"from":"a","to":"b"} | {"kind":"transferred","repo":{"host":"h","repo":"g/r"},"from":"a","to":"b"} | {"kind":"visibility_changed","repo":{"host":"h","repo":"g/r"},"from":"private","to":"public"} | {"kind":"archived","repo":{"host":"h","repo":"g/r"}} | {"kind":"unarchived","repo":{"host":"h","repo":"g/r"}} | {"kind":"default_branch_changed","repo":{"host":"h","repo":"g/r"},"from":"a","to":"b"} | {"kind":"quarantined","repo":{"host":"h","repo":"g/r"},"reason":"q"} | {"kind":"unsynced","repo":{"host":"h","repo":"g/r"}} | {"kind":"gone","repo":{"host":"h","repo":"g/r"}}
+AclDelta (outbox acl payload) = {"epoch":9,"units":[{"kind":"repo","repo":{"host":"h","repo":"g/r"}},{"kind":"repo_ref_class","repo":{"host":"h","repo":"g/r"},"class":"c"}],"ref_classes":[{"kind":"assigned","repo":{"host":"h","repo":"g/r"},"ref":"refs/heads/a","class":"c"},{"kind":"cleared","repo":{"host":"h","repo":"g/r"},"ref":"refs/heads/a"},{"kind":"mode","repo":{"host":"h","repo":"g/r"},"mode":"repo"},{"kind":"mode","repo":{"host":"h","repo":"g/r"},"mode":"classes"}]}
+
+schema 22
+GuardMode (host.guard_mode) = fail_closed | hold
+HostKind (host.kind) = plain_git | bbdc | gerrit | gitlab | ado_services | ado_server | bbc | gitea | forgejo | github
+HostKind serde (host.caps_json .kind) = "plain_git" | "bbdc" | "gerrit" | "git_lab" | "ado_services" | "ado_server" | "bbc" | "gitea" | "forgejo" | "github"
+Visibility (repo.visibility, perm_snapshot.visibility, outbox repo visibility_changed .from/.to) = private | internal | limited | public
+GuestAudience (repo.guest_audience) = none | non_external | any
+DropReason (ref_dropped.reason, outbox ref .reason) = host_internal | policy_excluded | not_included | inactive | ref_cap | tag_cap | case_collision | repo_cap | invalid_name | not_commit | object_check
+Tier (schedule.tier) = hint | hot | perm_active | meta | warm_cold | perm_sweep | bootstrap
+SubHealth (subscription.state/state_detail) = healthy | degraded/d | disabled/true | disabled/false | missing | unmanaged | unsupported
+SyncHoldCause (repo_sync_hold.cause) = host_maintenance | ref_cap
+StructureHoldCause (repo_structure_hold.cause) = classes | reach_budget | reach_timeout
+Subject (perm_grant.subject_kind/subject_id, suspension.subject_kind/subject_id) = account/a1 | group/g1 | pseudo/all_authenticated | pseudo/non_external_authenticated | pseudo/non_restricted | pseudo/anonymous
+RepoKey::encode (every repo_key column, repo.fork_of) = h:g/r
+AclUnit::unit_id (acl_unit.unit_id, perm_grant/suspension/explicit_grant.unit_id) = repo|h:g/r | class|5|h:g/r|c
+HostCaps (host.caps_json) = {"kind":"gitea","version":"v","ref_read_acl":true,"perm_events":"full","lifecycle_events":{"create":true,"delete":true,"rename":true,"transfer":true,"visibility":true,"archive":true},"webhook_kinds":["repo"],"webhook_signature":{"kind":"basic_auth"},"user_centric_mode":"none","repo_centric_perms":"effective","group_expansion":{"kind":"complete"},"push_payload_trust":"never","git_transport":["https"],"default_concurrency":4}
+PermEvents (host.caps_json .perm_events) = "none" | "membership" | "full"
+WebhookKind (host.caps_json .webhook_kinds[], subscription.kind) = "system" | "group" | "workspace" | "project" | "repo" | "stream_events" | "server_hook"
+SigScheme (host.caps_json .webhook_signature) = {"kind":"hmac_sha256","header":"x"} | {"kind":"shared_secret_header","header":"x"} | {"kind":"basic_auth"} | {"kind":"standard_webhooks"} | {"kind":"none"}
+UserCentric (host.caps_json .user_centric_mode) = "none" | "delegated_token" | "impersonate"
+RepoCentric (host.caps_json .repo_centric_perms) = "none" | "self_evaluated" | "explicit_only" | "effective"
+GroupExpansion (host.caps_json .group_expansion) = {"kind":"none"} | {"kind":"lossy","reason":"r"} | {"kind":"complete"}
+Trust (host.caps_json .push_payload_trust) = "never"
+Transport (host.caps_json .git_transport[]) = "https" | "ssh" | "git"
+LossReason (perm_snapshot.lossy_json []) = "external_subgroup_dropped" | "nesting_undocumented" | "graph_depth1" | {"other":"o"}
+Granularity (perm_snapshot.granularity_json) = {"kind":"repo"} | {"kind":"repo_ref","patterns":["refs/*"]}
+SubScope (subscription.scope_json) = {"kind":"system"} | {"kind":"group","id":"g"} | {"kind":"workspace","id":"w"} | {"kind":"project","id":"p"} | {"kind":"repo","id":"g/r"}
+RestoreMarker (store_meta.value of restore_pending) = {"source_instance":"i","epoch":1,"taken_at":2}
+store_meta values (store_meta.key/value) = instance_id=32 lowercase hex | restore_pending=RestoreMarker | restored_at=decimal unix ms | clock_high_water=decimal unix ms
+advertised refs (repo_sync_error.advertised_json) = {"refs/heads/a":"cccccccccccccccccccccccccccccccccccccccc"}
+ChangeCause (outbox ref .cause) = "bootstrap" | "poll" | "hint" | "policy_change" | "repair"
+RefChange (outbox ref payload) = {"id":[7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7],"seq":0,"repo":{"host":"h","repo":"g/r"},"repo_id":"g/r","ref":"refs/tags/t","generation":3,"old":{"name":"refs/tags/t","oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","peeled":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"new":{"name":"refs/tags/t","oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","peeled":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"cause":"poll","reason":"ref_cap","observed_at":5,"mirror":"m"}
+RepoEvent (outbox repo payload) = {"kind":"discovered","repo":{"host":"h","repo":"g/r"},"repo_id":"g/r"} | {"kind":"renamed","repo":{"host":"h","repo":"g/r"},"from":"a","to":"b"} | {"kind":"transferred","repo":{"host":"h","repo":"g/r"},"from":"a","to":"b"} | {"kind":"visibility_changed","repo":{"host":"h","repo":"g/r"},"from":"private","to":"public"} | {"kind":"archived","repo":{"host":"h","repo":"g/r"}} | {"kind":"unarchived","repo":{"host":"h","repo":"g/r"}} | {"kind":"default_branch_changed","repo":{"host":"h","repo":"g/r"},"from":"a","to":"b"} | {"kind":"quarantined","repo":{"host":"h","repo":"g/r"},"reason":"q"} | {"kind":"unsynced","repo":{"host":"h","repo":"g/r"}} | {"kind":"gone","repo":{"host":"h","repo":"g/r"}}
+AclDelta (outbox acl payload) = {"epoch":9,"units":[{"kind":"repo","repo":{"host":"h","repo":"g/r"}},{"kind":"repo_ref_class","repo":{"host":"h","repo":"g/r"},"class":"c"}],"ref_classes":[{"kind":"assigned","repo":{"host":"h","repo":"g/r"},"ref":"refs/heads/a","class":"c"},{"kind":"cleared","repo":{"host":"h","repo":"g/r"},"ref":"refs/heads/a"},{"kind":"mode","repo":{"host":"h","repo":"g/r"},"mode":"repo"},{"kind":"mode","repo":{"host":"h","repo":"g/r"},"mode":"classes"}]}

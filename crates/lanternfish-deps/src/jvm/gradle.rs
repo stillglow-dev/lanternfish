@@ -1,0 +1,4738 @@
+//! Gradle, statically: Groovy and Kotlin DSL scripts are tokenized and only
+//! literal shapes are recognized, never evaluated.
+//!
+//! - `settings.gradle(.kts)`: `rootProject.name`, `include(...)`,
+//!   `includeBuild(...)`, `project(":x").projectDir / .name`.
+//! - Build scripts (`build.gradle(.kts)` or `<dir>/<dir>.gradle(.kts)`):
+//!   `dependencies {}` blocks (string, map, `platform` / `enforcedPlatform`,
+//!   `project(":x")`, `projects.x` accessors, `libs.*` catalog accessors and
+//!   bundles, `kotlin("x")`), `plugins {}`, `group` / `version`,
+//!   `archivesName`, publishing `artifactId` / `coordinates(...)`, simple
+//!   `val` / `def` / `ext` string variables, and top-level string
+//!   constants of build-logic Kotlin. `dependencies {}` inside the root's
+//!   `allprojects {}` / `subprojects {}` / `configure(subprojects.filter
+//!   { ... }) {}` land on the projects they configure (minus those the
+//!   filter visibly rules out), cited in the root script.
+//! - Precompiled convention plugins (`src/main/kotlin/<id>.gradle.kts`):
+//!   their `group` / `version` flow into every project that applies them.
+//! - `gradle.properties`: `GROUP`, `group`, `VERSION_NAME`, `version`,
+//!   `POM_ARTIFACT_ID`, and every key as a variable.
+//! - `gradle/<name>.versions.toml`: libraries, bundles, plugins, versions.
+//! - `gradle.lockfile`: locked versions.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use super::{Out, at, dep, join, maven_coord, toml, version_constraint};
+use crate::model::{
+    BuildSystem, Confidence, Constraint, Coordinate, DepSource, DiagCode, Ecosystem, Module,
+    ModuleIdx, ModuleRole, Provenance, Publication, Published, Resolution, Scope, Severity,
+};
+use crate::parser::{ParseInput, SourceFile, basename, classify_role, dirname};
+
+/// Stands in for an escaped `\$` inside a string literal.
+const ESCAPED_DOLLAR: char = '\u{E000}';
+pub(crate) const NO_MATCH: usize = usize::MAX;
+/// Template expansions (references resolved) per top-level value.
+const EXPANSION_BUDGET: usize = 10_000;
+/// Longest expanded string.
+const MAX_EXPANDED_LEN: usize = 64 * 1024;
+/// Marker for a reference abandoned by the budget or length cap.
+const EXPANSION_CAP: &str = "<expansion cap>";
+
+// ---------------------------------------------------------------- lexer
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Ident,
+    Str,
+    Num,
+    Punct,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Tok {
+    pub(crate) kind: Kind,
+    pub(crate) text: String,
+    pub(crate) line: u32,
+    /// A double-quoted string (templates `$x` / `${x}` apply).
+    pub(crate) interp: bool,
+}
+
+impl Tok {
+    pub(crate) fn is_p(&self, c: char) -> bool {
+        self.kind == Kind::Punct && self.text.len() == c.len_utf8() && self.text.starts_with(c)
+    }
+
+    pub(crate) fn is_id(&self, s: &str) -> bool {
+        self.kind == Kind::Ident && self.text == s
+    }
+
+    fn is_open(&self) -> bool {
+        self.is_p('(') || self.is_p('[') || self.is_p('{')
+    }
+}
+
+pub(crate) fn lex(src: &str, kotlin: bool, max_nesting: usize) -> Vec<Tok> {
+    let cs: Vec<char> = src.chars().collect();
+    let at = |k: usize| cs.get(k).copied();
+    let mut toks = Vec::new();
+    let mut i = 0usize;
+    let mut line = 1u32;
+    while let Some(c) = at(i) {
+        if c == '\n' {
+            line = line.saturating_add(1);
+            i += 1;
+        } else if c.is_whitespace() {
+            i += 1;
+        } else if c == '/' && at(i + 1) == Some('/') {
+            while at(i).is_some_and(|c| c != '\n') {
+                i += 1;
+            }
+        } else if c == '/' && at(i + 1) == Some('*') {
+            i += 2;
+            let mut depth = 1usize;
+            while let Some(c) = at(i) {
+                if c == '\n' {
+                    line = line.saturating_add(1);
+                }
+                if c == '*' && at(i + 1) == Some('/') {
+                    i += 2;
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                if kotlin && c == '/' && at(i + 1) == Some('*') && depth < max_nesting {
+                    depth += 1;
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+            }
+        } else if c == '#' && i == 0 && at(1) == Some('!') {
+            while at(i).is_some_and(|c| c != '\n') {
+                i += 1;
+            }
+        } else if c == '"' || c == '\'' {
+            let start_line = line;
+            let triple = at(i + 1) == Some(c) && at(i + 2) == Some(c);
+            let raw = triple && kotlin;
+            i += if triple { 3 } else { 1 };
+            let mut s = String::new();
+            while let Some(d) = at(i) {
+                if triple {
+                    if d == c && at(i + 1) == Some(c) && at(i + 2) == Some(c) {
+                        i += 3;
+                        break;
+                    }
+                } else if d == c {
+                    i += 1;
+                    break;
+                } else if d == '\n' {
+                    break; // unterminated: stop at the line end
+                }
+                if d == '\\' && !raw {
+                    match at(i + 1) {
+                        Some('$') => s.push(ESCAPED_DOLLAR),
+                        Some('n') => s.push('\n'),
+                        Some('t') => s.push('\t'),
+                        Some('\n') => line = line.saturating_add(1),
+                        Some(x) => s.push(x),
+                        None => {}
+                    }
+                    i += 2;
+                    continue;
+                }
+                if c == '"' && d == '$' && at(i + 1) == Some('{') {
+                    // Copy a template verbatim, skipping nested strings.
+                    s.push_str("${");
+                    i += 2;
+                    let mut depth = 1usize;
+                    while let Some(e) = at(i) {
+                        if e == '\n' {
+                            line = line.saturating_add(1);
+                        }
+                        if e == '{' {
+                            depth += 1;
+                            if depth > max_nesting {
+                                break;
+                            }
+                        } else if e == '}' {
+                            depth -= 1;
+                            if depth == 0 {
+                                s.push('}');
+                                i += 1;
+                                break;
+                            }
+                        } else if e == '"' || e == '\'' {
+                            s.push(e);
+                            i += 1;
+                            while let Some(g) = at(i) {
+                                s.push(g);
+                                i += 1;
+                                if g == '\\' {
+                                    if let Some(h) = at(i) {
+                                        s.push(h);
+                                        i += 1;
+                                    }
+                                    continue;
+                                }
+                                if g == e || g == '\n' {
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+                        s.push(e);
+                        i += 1;
+                    }
+                    continue;
+                }
+                if d == '\n' {
+                    line = line.saturating_add(1);
+                }
+                s.push(d);
+                i += 1;
+            }
+            toks.push(Tok {
+                kind: Kind::Str,
+                text: s,
+                line: start_line,
+                interp: c == '"',
+            });
+        } else if c == '`' {
+            i += 1;
+            let mut s = String::new();
+            while let Some(d) = at(i) {
+                i += 1;
+                if d == '`' || d == '\n' {
+                    break;
+                }
+                s.push(d);
+            }
+            toks.push(Tok {
+                kind: Kind::Ident,
+                text: s,
+                line,
+                interp: false,
+            });
+        } else if c.is_alphabetic() || c == '_' || c == '$' {
+            let mut s = String::new();
+            while let Some(d) = at(i).filter(|d| d.is_alphanumeric() || *d == '_' || *d == '$') {
+                s.push(d);
+                i += 1;
+            }
+            toks.push(Tok {
+                kind: Kind::Ident,
+                text: s,
+                line,
+                interp: false,
+            });
+        } else if c.is_ascii_digit() {
+            let mut s = String::new();
+            while let Some(d) =
+                at(i).filter(|d| d.is_ascii_alphanumeric() || *d == '_' || *d == '.')
+            {
+                s.push(d);
+                i += 1;
+            }
+            toks.push(Tok {
+                kind: Kind::Num,
+                text: s,
+                line,
+                interp: false,
+            });
+        } else {
+            toks.push(Tok {
+                kind: Kind::Punct,
+                text: c.to_string(),
+                line,
+                interp: false,
+            });
+            i += 1;
+        }
+    }
+    toks
+}
+
+/// For each bracket token, the index of its partner (or [`NO_MATCH`]).
+pub(crate) fn matching(toks: &[Tok]) -> Vec<usize> {
+    let mut m = vec![NO_MATCH; toks.len()];
+    let mut stack: Vec<(char, usize)> = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        if t.kind != Kind::Punct {
+            continue;
+        }
+        let c = t.text.chars().next().unwrap_or(' ');
+        let open = match c {
+            '(' | '[' | '{' => {
+                stack.push((c, i));
+                continue;
+            }
+            ')' => '(',
+            ']' => '[',
+            '}' => '{',
+            _ => continue,
+        };
+        if let Some(&(o, j)) = stack.last() {
+            if o == open {
+                stack.pop();
+                if let Some(x) = m.get_mut(j) {
+                    *x = i;
+                }
+                if let Some(x) = m.get_mut(i) {
+                    *x = j;
+                }
+            }
+        }
+    }
+    m
+}
+
+fn text_of(toks: &[Tok]) -> String {
+    let mut s = String::new();
+    for t in toks {
+        match t.kind {
+            Kind::Str => {
+                s.push('"');
+                s.push_str(&t.text);
+                s.push('"');
+            }
+            _ => s.push_str(&t.text),
+        }
+        if s.len() > 120 {
+            s.push('…');
+            break;
+        }
+    }
+    s
+}
+
+/// Split on top-level commas.
+pub(crate) fn split_commas(toks: &[Tok]) -> Vec<Vec<Tok>> {
+    let mut out = Vec::new();
+    let mut cur = Vec::new();
+    let mut depth = 0usize;
+    for t in toks {
+        if t.is_open() {
+            depth += 1;
+        } else if t.is_p(')') || t.is_p(']') || t.is_p('}') {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 && t.is_p(',') {
+            out.push(std::mem::take(&mut cur));
+            continue;
+        }
+        cur.push(t.clone());
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// End (exclusive) of the logical line starting at `start`: brackets are
+/// skipped whole; the line ends at a newline not preceded by a continuation
+/// token, or at `;` / `}` / (when `stop_at_brace`) `{` at depth 0.
+fn logical_end(toks: &[Tok], m: &[usize], start: usize, stop_at_brace: bool) -> usize {
+    let mut k = start;
+    while let Some(t) = toks.get(k) {
+        if k > start && (t.is_p(';') || t.is_p('}') || (stop_at_brace && t.is_p('{'))) {
+            return k;
+        }
+        let mut last = k;
+        if t.is_open() {
+            match m.get(k).copied() {
+                Some(c) if c != NO_MATCH && c > k => last = c,
+                _ => return toks.len(),
+            }
+        }
+        let Some(lt) = toks.get(last) else {
+            return toks.len();
+        };
+        let Some(next) = toks.get(last + 1) else {
+            return toks.len();
+        };
+        let cont = [',', '.', '=', '+', '?', ':', '-', '*', '&', '|']
+            .iter()
+            .any(|&c| lt.is_p(c))
+            || next.is_p('.')
+            || next.is_p('?');
+        if next.line > lt.line && !cont {
+            return last + 1;
+        }
+        k = last + 1;
+    }
+    toks.len()
+}
+
+/// Arguments of a call whose callee is at `i`: `callee(...)` or Groovy's
+/// command form `callee a, b` on the same line. Returns the argument
+/// expressions and the end index.
+pub(crate) fn call_args(toks: &[Tok], m: &[usize], i: usize) -> Option<(Vec<Vec<Tok>>, usize)> {
+    let callee = toks.get(i)?;
+    let next = toks.get(i + 1)?;
+    if next.is_p('(') {
+        let close = *m.get(i + 1)?;
+        if close == NO_MATCH || close <= i + 1 {
+            return None;
+        }
+        let inner = toks.get(i + 2..close)?;
+        return Some((split_commas(inner), close + 1));
+    }
+    if next.line != callee.line || !matches!(next.kind, Kind::Str | Kind::Ident | Kind::Num) {
+        return None;
+    }
+    let end = logical_end(toks, m, i + 1, true);
+    let inner = toks.get(i + 1..end)?;
+    Some((split_commas(inner), end))
+}
+
+// ---------------------------------------------------------------- scan
+
+/// A value assigned in a script.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Val {
+    /// A string literal (templates expand when `interp`).
+    Lit { text: String, interp: bool },
+    /// An identifier chain such as `versions.okio`.
+    Ref(String),
+    /// Anything else, kept as text for the diagnostic.
+    Computed(String),
+}
+
+fn val_of(toks: &[Tok]) -> Val {
+    match toks {
+        [t] if t.kind == Kind::Str => Val::Lit {
+            text: t.text.clone(),
+            interp: t.interp,
+        },
+        _ if !toks.is_empty()
+            && toks.iter().enumerate().all(|(k, t)| {
+                if k % 2 == 0 {
+                    t.kind == Kind::Ident
+                } else {
+                    t.is_p('.')
+                }
+            })
+            && toks.len() % 2 == 1 =>
+        {
+            Val::Ref(toks.iter().map(|t| t.text.as_str()).collect())
+        }
+        _ => Val::Computed(text_of(toks)),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RawGradleDep {
+    config: String,
+    args: Vec<Vec<Tok>>,
+    line: u32,
+    buildscript: bool,
+    test_set: bool,
+    /// Declared inside `allprojects {}` / `subprojects {}` /
+    /// `configure(<subprojects|allprojects>...) {}`.
+    spread: Option<Spread>,
+}
+
+/// Which projects of the build a cross-project block configures.
+#[derive(Debug, Clone)]
+struct Spread {
+    /// The declaring project itself too (`allprojects`).
+    with_self: bool,
+    /// Projects a `configure(... .filter { ... })` predicate rules out.
+    excl: Vec<Excl>,
+}
+
+/// The cross-project block a dependency sits in, when its target set is
+/// known: `allprojects`, `subprojects`, or `configure(...)` over one of
+/// them (filtered or not). Any other `configure(...)` argument is opaque.
+fn spread_of(blocks: &[Block]) -> Option<Spread> {
+    let b = blocks
+        .iter()
+        .rev()
+        .find(|b| matches!(b.name.as_str(), "allprojects" | "subprojects" | "configure"))?;
+    let over = match b.name.as_str() {
+        "configure" => b.head.first().map(|t| t.text.as_str())?,
+        n => n,
+    };
+    let with_self = match over {
+        "allprojects" => true,
+        "subprojects" => false,
+        _ => return None,
+    };
+    Some(Spread {
+        with_self,
+        excl: filter_exclusions(&b.head),
+    })
+}
+
+#[derive(Debug, Clone)]
+struct PluginUse {
+    id: Option<String>,
+    /// `alias(libs.plugins.x)` accessor tokens.
+    alias: Option<Vec<Tok>>,
+    version: Option<Val>,
+    line: u32,
+}
+
+/// What one script says, before cross-file resolution.
+#[derive(Debug, Clone, Default)]
+struct Facts {
+    deps: Vec<RawGradleDep>,
+    plugins: Vec<PluginUse>,
+    applied: Vec<String>,
+    apply_from: Vec<String>,
+    vars: HashMap<String, Val>,
+    group: Option<(Val, u32)>,
+    version: Option<(Val, u32)>,
+    all_group: Option<(Val, u32)>,
+    all_version: Option<(Val, u32)>,
+    pub_group: Option<(Val, u32)>,
+    pub_artifact: Option<(Val, u32)>,
+    pub_version: Option<(Val, u32)>,
+    /// `coordinates(g, a, v)` were all literals.
+    pub_exact: bool,
+    archives_name: Option<(Val, u32)>,
+    /// A `publishing {}` / `mavenPublishing {}` block.
+    publishing_block: bool,
+    /// Plugins applied inside `allprojects {}` / `subprojects {}` /
+    /// `configure(...) {}`.
+    all_applied: Vec<String>,
+    /// A publishing block inside `allprojects {}` / `subprojects {}`.
+    all_publishing: bool,
+    /// A publishing block outside any `if` / `else` / `when` branch.
+    uncond_publishing_block: bool,
+    /// The condition of a publishing block inside a branch.
+    cond_publishing: Option<String>,
+    /// Plugins applied inside an `if` / `else` / `when` branch, with the
+    /// branch condition as written.
+    cond_applied: Vec<(String, String)>,
+    /// Every `all_applied` plugin with the exclusions of its
+    /// `configure(subprojects.filter { ... })` predicate (empty: none).
+    all_applied_filters: Vec<(String, Vec<Excl>)>,
+    // Settings only.
+    root_name: Option<Val>,
+    /// Line of the `rootProject.name = ...` assignment.
+    root_name_line: Option<u32>,
+    includes: Vec<(String, u32)>,
+    include_builds: Vec<String>,
+    project_dirs: Vec<(String, String)>,
+    /// `project(path).name = "x"`: (path, name, line).
+    renames: Vec<(String, String, u32)>,
+    helpers: Vec<(String, u32, usize)>,
+    /// Boolean parameters (with defaults) of each include helper.
+    helper_params: HashMap<String, Vec<(String, bool)>>,
+    /// `helper("name", flag = true)` calls: project path, every boolean
+    /// parameter's value (default unless passed), line.
+    helper_calls: Vec<HelperCall>,
+    /// `(line, message)` for constructs that need evaluation.
+    notes: Vec<(u32, String)>,
+}
+
+#[derive(Debug, Clone)]
+struct Block {
+    name: String,
+    /// `commonMain` in `commonMain.dependencies {`, or a `named("x")` /
+    /// `val x by getting` label.
+    label: Option<String>,
+    pd: usize,
+    test_set: bool,
+    /// The parenthesized head of an `if (...)` / `configure(...)` block
+    /// (capped), for conditional and filtered applications.
+    head: Vec<Tok>,
+}
+
+/// Most head tokens kept per block.
+const MAX_HEAD_TOKS: usize = 256;
+
+/// A term of a `configure(subprojects.filter { ... })` predicate that rules
+/// projects out. The predicate is a conjunction, so each such term excludes
+/// on its own, whatever the other terms say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Excl {
+    /// `it.name != "x"`.
+    Name(String),
+    /// `it.name != x`, with `x` a constant of build-logic Kotlin.
+    NameRef(String),
+    /// `!s.contains(it.name)` / `it.name !in s`, with `s` a literal set of
+    /// build-logic Kotlin.
+    Set(String),
+}
+
+/// Plugins that publish a project's artifacts.
+const PUBLISH_PLUGINS: &[&str] = &[
+    "maven-publish",
+    "ivy-publish",
+    "com.vanniktech.maven.publish",
+    "com.vanniktech.maven.publish.base",
+    "com.gradle.plugin-publish",
+];
+
+/// A settings include-helper call: project path, the value of each of the
+/// helper's Boolean parameters, line.
+type HelperCall = (String, Vec<(String, bool)>, u32);
+
+/// What [`Gradle::publishing_signal`] found for one project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PubSignal {
+    /// A publishing path reaches the project.
+    publish: bool,
+    /// The project is an application.
+    app: bool,
+    /// Why no path reaches it, when that is known (a filter or a condition
+    /// settled false).
+    reason: Option<String>,
+}
+
+/// The branch condition under which script facts `f` apply plugin `id`,
+/// when every application of it is inside a branch.
+fn own_cond(f: &Facts, id: &str) -> Option<String> {
+    let all = f.applied.iter().filter(|a| *a == id).count();
+    let conds: Vec<&String> = f
+        .cond_applied
+        .iter()
+        .filter(|(a, _)| a == id)
+        .map(|(_, c)| c)
+        .collect();
+    (all > 0 && conds.len() >= all).then(|| conds[0].clone())
+}
+
+/// A project name that names a test, docs, sample or benchmark project:
+/// the whole name, or its last `-` / `_` / `.` segment, is one of a fixed
+/// list. `-test` alone does not count (`kotlinx-coroutines-test` and
+/// `tokio-test` are published test libraries); this is only a tie-breaker
+/// for publishing applied under a condition that is not evaluated.
+pub(crate) fn looks_unpublished(name: &str) -> bool {
+    const WHOLE: &[&str] = &["test", "docs", "doc", "documentation", "site", "website"];
+    const LAST: &[&str] = &[
+        "tests",
+        "docs",
+        "documentation",
+        "samples",
+        "sample",
+        "examples",
+        "example",
+        "demo",
+        "demos",
+        "benchmarks",
+        "benchmark",
+        "bench",
+        "jmh",
+        "e2e",
+        "it",
+    ];
+    let n = name.to_lowercase();
+    WHOLE.contains(&n.as_str())
+        || n.rsplit(['-', '_', '.'])
+            .next()
+            .is_some_and(|last| LAST.contains(&last))
+}
+
+/// Plugins that make a project an application, not a library.
+const APP_PLUGINS: &[&str] = &[
+    "application",
+    "com.android.application",
+    "org.springframework.boot",
+];
+
+const TRANSPARENT: &[&str] = &[
+    "<anon>",
+    "if",
+    "else",
+    "for",
+    "while",
+    "when",
+    "try",
+    "catch",
+    "finally",
+    "forEach",
+    "each",
+    "forEachIndexed",
+    "configureEach",
+    "all",
+    "let",
+    "run",
+    "also",
+    "apply",
+    "with",
+    "afterEvaluate",
+    "withId",
+    "withPlugin",
+    "withType",
+];
+
+const NOT_CONFIGS: &[&str] = &[
+    "val",
+    "var",
+    "def",
+    "if",
+    "else",
+    "for",
+    "while",
+    "when",
+    "return",
+    "throw",
+    "try",
+    "constraints",
+    "components",
+    "modules",
+    "attributesSchema",
+    "exclude",
+    "because",
+    "version",
+    "println",
+    "print",
+    "require",
+    "check",
+    "error",
+    "listOf",
+    "setOf",
+    "mapOf",
+    "arrayOf",
+    "dependencies",
+    "configurations",
+    "apply",
+    "fun",
+    "import",
+    "logger",
+];
+
+fn is_transparent(name: &str) -> bool {
+    TRANSPARENT.contains(&name)
+}
+
+/// Blocks whose receiver is an element of a container (a task, a source
+/// set, a configuration), not the project, although they are transparent
+/// for dependency scoping: a `group` / `version` written inside one is the
+/// element's (a task group such as `"Verification"`), never the project's
+/// coordinate.
+const ELEMENT_SCOPES: &[&str] = &[
+    "configureEach",
+    "withType",
+    "all",
+    "each",
+    "forEach",
+    "forEachIndexed",
+    "matching",
+];
+
+/// Whether a `group = ...` / `version = ...` statement inside `blocks`
+/// assigns the coordinate of a project: no enclosing block configures a
+/// container element, and every enclosing `configure(...)` names projects
+/// (`configure(subprojects.filter { ... })`, `configure(javaProjects)`), not
+/// a task (`configure(checkstyleMain)`).
+fn coord_scope_ok(blocks: &[Block]) -> bool {
+    blocks.iter().all(|b| {
+        if ELEMENT_SCOPES.contains(&b.name.as_str()) {
+            return false;
+        }
+        if b.name == "configure" {
+            return b
+                .head
+                .iter()
+                .any(|t| t.kind == Kind::Ident && t.text.to_ascii_lowercase().contains("project"));
+        }
+        true
+    })
+}
+
+/// The condition of the innermost enclosing `if` / `else` / `when` branch,
+/// as written (`else` for an else branch).
+fn branch_cond(blocks: &[Block]) -> Option<String> {
+    blocks
+        .iter()
+        .rev()
+        .find(|b| matches!(b.name.as_str(), "if" | "else" | "when"))
+        .map(|b| {
+            if b.name == "else" {
+                "else".to_string()
+            } else {
+                text_of(&b.head)
+            }
+        })
+}
+
+/// The exclusions of a `configure(<x>.filter { <predicate> })` head. Only
+/// a top-level conjunction is read; any `||` makes the filter opaque (no
+/// exclusions).
+fn filter_exclusions(head: &[Tok]) -> Vec<Excl> {
+    let Some(f) = head
+        .windows(2)
+        .position(|w| w[0].is_id("filter") && w[1].is_p('{'))
+    else {
+        return Vec::new();
+    };
+    let body = &head[f + 2..];
+    let mut depth = 0usize;
+    let mut end = body.len();
+    for (k, t) in body.iter().enumerate() {
+        if t.is_p('{') || t.is_p('(') || t.is_p('[') {
+            depth += 1;
+        } else if t.is_p(')') || t.is_p(']') {
+            depth = depth.saturating_sub(1);
+        } else if t.is_p('}') {
+            if depth == 0 {
+                end = k;
+                break;
+            }
+            depth -= 1;
+        }
+    }
+    let body = &body[..end];
+    if body.windows(2).any(|w| w[0].is_p('|') && w[1].is_p('|')) {
+        return Vec::new();
+    }
+    let is_name =
+        |t: &[Tok]| matches!(t, [a, d, n] if a.is_id("it") && d.is_p('.') && n.is_id("name"));
+    let mut out = Vec::new();
+    for term in body.split(|t| t.is_p('&')).filter(|t| !t.is_empty()) {
+        match term {
+            // !s.contains(it.name)
+            [bang, s, d, c, o, rest @ .., cl]
+                if bang.is_p('!')
+                    && s.kind == Kind::Ident
+                    && d.is_p('.')
+                    && c.is_id("contains")
+                    && o.is_p('(')
+                    && cl.is_p(')')
+                    && is_name(rest) =>
+            {
+                out.push(Excl::Set(s.text.clone()))
+            }
+            // it.name !in s
+            [a, d, n, bang, kw, s]
+                if is_name(&[a.clone(), d.clone(), n.clone()])
+                    && bang.is_p('!')
+                    && kw.is_id("in")
+                    && s.kind == Kind::Ident =>
+            {
+                out.push(Excl::Set(s.text.clone()))
+            }
+            // it.name != "x" | it.name != x
+            [a, d, n, bang, eq, v]
+                if is_name(&[a.clone(), d.clone(), n.clone()])
+                    && bang.is_p('!')
+                    && eq.is_p('=') =>
+            {
+                if let Some(lit) = plain_str(v) {
+                    out.push(Excl::Name(lit));
+                } else if v.kind == Kind::Ident {
+                    out.push(Excl::NameRef(v.text.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Literal name sets and string constants of a build-logic Kotlin file:
+/// `val s = setOf("a", b)` (also `listOf` / `mutableSetOf` /
+/// `mutableListOf` / `hashSetOf`) and `[const] val b = "x"`. Elements that
+/// are identifiers stay names, resolved against the constants later. The
+/// third map holds the constants declared at the top level of the file
+/// (outside any `{}`), which build scripts can reference by name.
+fn scan_name_sets(src: &str, max_nesting: usize) -> NameSets {
+    let toks = lex(src, true, max_nesting);
+    let m = matching(&toks);
+    let mut sets = HashMap::new();
+    let mut consts = HashMap::new();
+    let mut top = HashMap::new();
+    let mut depth = 0usize;
+    for (i, t) in toks.iter().enumerate() {
+        if t.is_p('{') {
+            depth += 1;
+        } else if t.is_p('}') {
+            depth = depth.saturating_sub(1);
+        }
+        if !t.is_id("val") {
+            continue;
+        }
+        let (Some(n), Some(eq), Some(v)) = (toks.get(i + 1), toks.get(i + 2), toks.get(i + 3))
+        else {
+            continue;
+        };
+        if n.kind != Kind::Ident || !eq.is_p('=') {
+            continue;
+        }
+        if let Some(lit) = plain_str(v) {
+            // Only a whole-statement literal (`val x = "a" + y` is computed).
+            if toks
+                .get(i + 4)
+                .is_none_or(|t| t.line != v.line || t.is_p(';'))
+            {
+                if depth == 0 {
+                    top.entry(n.text.clone()).or_insert_with(|| lit.clone());
+                }
+                consts.entry(n.text.clone()).or_insert(lit);
+            }
+            continue;
+        }
+        let ctor = matches!(
+            v.text.as_str(),
+            "setOf" | "listOf" | "mutableSetOf" | "mutableListOf" | "hashSetOf"
+        );
+        if v.kind != Kind::Ident || !ctor || !toks.get(i + 4).is_some_and(|t| t.is_p('(')) {
+            continue;
+        }
+        let Some(close) = m
+            .get(i + 4)
+            .copied()
+            .filter(|&c| c != NO_MATCH && c > i + 4)
+        else {
+            continue;
+        };
+        let elems: Vec<Tok> = toks
+            .get(i + 5..close)
+            .unwrap_or(&[])
+            .iter()
+            .filter(|t| !t.is_p(','))
+            .cloned()
+            .collect();
+        // Every element a plain literal or a bare identifier.
+        if elems
+            .iter()
+            .all(|t| plain_str(t).is_some() || t.kind == Kind::Ident)
+        {
+            sets.entry(n.text.clone()).or_insert(elems);
+        }
+    }
+    (sets, consts, top)
+}
+
+/// Name sets, all string constants, top-level string constants.
+type NameSets = (
+    HashMap<String, Vec<Tok>>,
+    HashMap<String, String>,
+    HashMap<String, String>,
+);
+
+fn block_info(toks: &[Tok], m: &[usize], i: usize, pd: usize, blocks: &[Block]) -> Block {
+    let get = |k: Option<usize>| k.and_then(|k| toks.get(k));
+    let mut name = "<anon>".to_string();
+    let mut label = None;
+    let mut head = Vec::new();
+    match get(i.checked_sub(1)) {
+        Some(p) if p.kind == Kind::Ident => {
+            name = p.text.clone();
+            if get(i.checked_sub(2)).is_some_and(|t| t.is_p('.')) {
+                label = get(i.checked_sub(3))
+                    .filter(|t| t.kind == Kind::Ident)
+                    .map(|t| t.text.clone());
+            } else if get(i.checked_sub(2)).is_some_and(|t| t.is_id("by")) {
+                label = get(i.checked_sub(3))
+                    .filter(|t| t.kind == Kind::Ident)
+                    .map(|t| t.text.clone());
+            }
+        }
+        Some(p) if p.is_p(')') => {
+            if let Some(open) = m.get(i - 1).copied().filter(|&o| o != NO_MATCH && o < i) {
+                name = "<call>".to_string();
+                // Callee before `(`, skipping a generic `<...>` argument list.
+                let mut k = open.checked_sub(1);
+                if get(k).is_some_and(|t| t.is_p('>')) {
+                    let mut depth = 0usize;
+                    let stop = open.saturating_sub(32);
+                    while let Some(j) = k.filter(|&j| j >= stop) {
+                        let Some(t) = toks.get(j) else { break };
+                        if t.is_p('>') {
+                            depth += 1;
+                        } else if t.is_p('<') {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                k = j.checked_sub(1);
+                                break;
+                            }
+                        }
+                        k = j.checked_sub(1);
+                    }
+                }
+                if let Some(t) = get(k).filter(|t| t.kind == Kind::Ident) {
+                    name = t.text.clone();
+                }
+                if matches!(name.as_str(), "if" | "configure" | "when") {
+                    head = toks
+                        .get(open + 1..i - 1)
+                        .unwrap_or(&[])
+                        .iter()
+                        .take(MAX_HEAD_TOKS)
+                        .cloned()
+                        .collect();
+                }
+                label = get(Some(open + 1))
+                    .filter(|t| t.kind == Kind::Str)
+                    .map(|t| t.text.clone());
+                if label.is_none() && get(open.checked_sub(2)).is_some_and(|t| t.is_p('.')) {
+                    label = get(open.checked_sub(3))
+                        .filter(|t| t.kind == Kind::Ident)
+                        .map(|t| t.text.clone());
+                }
+            }
+        }
+        _ => {}
+    }
+    let enclosing = blocks.iter().rev().find(|b| !is_transparent(&b.name));
+    let scope_name = label
+        .clone()
+        .or_else(|| enclosing.map(|b| b.label.clone().unwrap_or_else(|| b.name.clone())))
+        .unwrap_or_default();
+    let test_set = enclosing.is_some_and(|b| b.test_set)
+        || (name == "dependencies" && scope_name.to_lowercase().contains("test"))
+        || name.to_lowercase().contains("test")
+        || label
+            .as_deref()
+            .is_some_and(|l| l.to_lowercase().contains("test"));
+    Block {
+        name,
+        label,
+        pd,
+        test_set,
+        head,
+    }
+}
+
+fn stmt_start(toks: &[Tok], i: usize) -> bool {
+    let Some(t) = toks.get(i) else {
+        return false;
+    };
+    let Some(prev) = i.checked_sub(1).and_then(|k| toks.get(k)) else {
+        return true;
+    };
+    if prev.is_p('{') || prev.is_p('}') || prev.is_p(';') {
+        return true;
+    }
+    if prev.line == t.line {
+        return false;
+    }
+    ![
+        '.', ',', '=', '+', '-', '*', '/', '(', '[', ':', '?', '&', '|', '!', '<',
+    ]
+    .iter()
+    .any(|&c| prev.is_p(c))
+}
+
+struct Scanner<'t> {
+    toks: &'t [Tok],
+    m: Vec<usize>,
+    settings: bool,
+    f: Facts,
+    /// The current statement sits where `group` / `version` do not name
+    /// the project's coordinate (see [`coord_scope_ok`]).
+    not_coord_scope: bool,
+}
+
+impl Scanner<'_> {
+    fn tok(&self, k: usize) -> Option<&Tok> {
+        self.toks.get(k)
+    }
+
+    fn run(mut self, max_nesting: usize) -> Facts {
+        let mut blocks: Vec<Block> = Vec::new();
+        let mut pd = 0usize;
+        let mut skip_until = 0usize;
+        let mut i = 0usize;
+        while let Some(t) = self.toks.get(i) {
+            if t.kind == Kind::Punct {
+                if t.is_p('(') || t.is_p('[') {
+                    pd += 1;
+                } else if t.is_p(')') || t.is_p(']') {
+                    pd = pd.saturating_sub(1);
+                } else if t.is_p('{') {
+                    let b = block_info(self.toks, &self.m, i, pd, &blocks);
+                    if blocks.len() >= max_nesting.saturating_mul(4) {
+                        self.f
+                            .notes
+                            .push((t.line, "block nesting cap hit; rest skipped".into()));
+                        break;
+                    }
+                    if matches!(b.name.as_str(), "publishing" | "mavenPublishing") {
+                        self.f.publishing_block = true;
+                        match branch_cond(&blocks) {
+                            Some(c) => {
+                                self.f.cond_publishing.get_or_insert(c);
+                            }
+                            None => self.f.uncond_publishing_block = true,
+                        }
+                        if blocks.iter().any(|x| {
+                            matches!(x.name.as_str(), "allprojects" | "subprojects" | "configure")
+                        }) {
+                            self.f.all_publishing = true;
+                        }
+                    }
+                    blocks.push(b);
+                } else if t.is_p('}') {
+                    if let Some(b) = blocks.pop() {
+                        pd = b.pd;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            let base_pd = blocks.last().map_or(0, |b| b.pd);
+            if i >= skip_until && pd == base_pd && stmt_start(self.toks, i) {
+                if let Some(end) = self.statement(i, &blocks) {
+                    skip_until = end;
+                }
+            }
+            i += 1;
+        }
+        self.f
+    }
+
+    /// Handle a statement starting at `i`; returns the index to skip to.
+    fn statement(&mut self, i: usize, blocks: &[Block]) -> Option<usize> {
+        let inner = blocks.iter().rev().find(|b| !is_transparent(&b.name));
+        let inner_name = inner.map_or("", |b| b.name.as_str());
+        let any = |n: &str| blocks.iter().any(|b| b.name == n);
+        if self.settings {
+            return self.settings_statement(i, inner_name);
+        }
+        if inner_name == "plugins" && !any("pluginManagement") {
+            return self.plugin_statement(i);
+        }
+        if inner_name == "dependencies" {
+            let buildscript = any("buildscript");
+            let test_set = inner.is_some_and(|b| b.test_set);
+            return self.dep_statement(i, buildscript, test_set, spread_of(blocks));
+        }
+        // Strip `project.` qualifiers.
+        let mut h = i;
+        while self.tok(h).is_some_and(|t| t.is_id("project"))
+            && self.tok(h + 1).is_some_and(|t| t.is_p('.'))
+        {
+            h += 2;
+        }
+        let head = self.tok(h)?.clone();
+        if head.is_id("apply")
+            || (head.is_id("plugins")
+                && self.tok(h + 1).is_some_and(|t| t.is_p('.'))
+                && self.tok(h + 2).is_some_and(|t| t.is_id("apply")))
+        {
+            let a = if head.is_id("plugins") { h + 2 } else { h };
+            let before = self.f.applied.len();
+            let end = self.apply_statement(a);
+            let added = self.f.applied.get(before..).unwrap_or(&[]).to_vec();
+            if let Some(c) = branch_cond(blocks) {
+                self.f
+                    .cond_applied
+                    .extend(added.iter().map(|id| (id.clone(), c.clone())));
+            }
+            // `configure(subprojects.filter { ... }) {}` applies to all
+            // subprojects except those its predicate visibly rules out (a
+            // literal name or a literal name set); the rest of the filter
+            // is not evaluated.
+            if any("allprojects") || any("subprojects") || any("configure") {
+                let excl = blocks
+                    .iter()
+                    .rev()
+                    .find(|b| b.name == "configure")
+                    .map(|b| filter_exclusions(&b.head))
+                    .unwrap_or_default();
+                self.f
+                    .all_applied_filters
+                    .extend(added.iter().map(|id| (id.clone(), excl.clone())));
+                self.f.all_applied.extend(added);
+            }
+            return end;
+        }
+        let publishing = any("publishing") || any("mavenPublishing") || any("publications");
+        let top = inner.is_none() || inner_name == "buildscript";
+        let all = matches!(inner_name, "allprojects" | "subprojects" | "configure");
+        let ext = inner_name == "ext";
+        if !(top || all || ext || publishing || inner_name == "base") {
+            return None;
+        }
+        self.not_coord_scope = !coord_scope_ok(blocks);
+        self.assignment(h, top, all, ext, publishing, inner_name == "base")
+    }
+
+    fn settings_statement(&mut self, i: usize, inner_name: &str) -> Option<usize> {
+        let t = self.tok(i)?.clone();
+        if t.is_id("include") {
+            let (args, end) = call_args(self.toks, &self.m, i)?;
+            for a in args {
+                match a.as_slice() {
+                    [s] if s.kind == Kind::Str && !s.text.contains('$') => {
+                        let p = if s.text.starts_with(':') {
+                            s.text.clone()
+                        } else {
+                            format!(":{}", s.text)
+                        };
+                        self.f.includes.push((p, s.line));
+                    }
+                    other => self.f.notes.push((
+                        t.line,
+                        format!("include({}) needs evaluation", text_of(other)),
+                    )),
+                }
+            }
+            return Some(end);
+        }
+        if t.is_id("includeBuild") {
+            let (args, end) = call_args(self.toks, &self.m, i)?;
+            if let Some([s]) = args.first().map(Vec::as_slice) {
+                if s.kind == Kind::Str {
+                    self.f.include_builds.push(s.text.clone());
+                }
+            }
+            return Some(end);
+        }
+        if t.is_id("rootProject")
+            && self.tok(i + 1).is_some_and(|t| t.is_p('.'))
+            && self.tok(i + 2).is_some_and(|t| t.is_id("name"))
+        {
+            let mut k = i + 3;
+            if self.tok(k).is_some_and(|t| t.is_p('=')) {
+                k += 1;
+            }
+            let end = logical_end(self.toks, &self.m, k, true);
+            self.f.root_name = Some(val_of(self.toks.get(k..end)?));
+            self.f.root_name_line = Some(t.line);
+            return Some(end);
+        }
+        if t.is_id("project") && self.tok(i + 1).is_some_and(|t| t.is_p('(')) {
+            let close = self
+                .m
+                .get(i + 1)
+                .copied()
+                .filter(|&c| c != NO_MATCH && c > i)?;
+            let path = self
+                .tok(i + 2)
+                .filter(|s| s.kind == Kind::Str && close == i + 3)?
+                .text
+                .clone();
+            let prop = self.tok(close + 2)?.clone();
+            if !self.tok(close + 1).is_some_and(|t| t.is_p('.'))
+                || !self.tok(close + 3).is_some_and(|t| t.is_p('='))
+            {
+                return None;
+            }
+            let end = logical_end(self.toks, &self.m, close + 4, true);
+            let rhs = self.toks.get(close + 4..end)?;
+            let strs: Vec<&Tok> = rhs.iter().filter(|t| t.kind == Kind::Str).collect();
+            let path = if path.starts_with(':') {
+                path
+            } else {
+                format!(":{path}")
+            };
+            match (prop.text.as_str(), strs.as_slice()) {
+                ("name", [s]) => self.f.renames.push((path, s.text.clone(), s.line)),
+                ("projectDir", [.., s]) => self.f.project_dirs.push((path, s.text.clone())),
+                (p, _) => self.f.notes.push((
+                    t.line,
+                    format!("project({path}).{p} = {} needs evaluation", text_of(rhs)),
+                )),
+            }
+            return Some(end);
+        }
+        if (t.is_id("fun") || t.is_id("def"))
+            && self.tok(i + 1).is_some_and(|t| t.kind == Kind::Ident)
+            && self.tok(i + 2).is_some_and(|t| t.is_p('('))
+        {
+            let name = self.tok(i + 1)?.text.clone();
+            let close = self
+                .m
+                .get(i + 2)
+                .copied()
+                .filter(|&c| c != NO_MATCH && c > i)?;
+            // The body is the next `{ ... }`.
+            let body_open = (close.saturating_add(1)..self.toks.len().min(close + 8))
+                .find(|&k| self.tok(k).is_some_and(|t| t.is_p('{')))?;
+            let body_close = self
+                .m
+                .get(body_open)
+                .copied()
+                .filter(|&c| c != NO_MATCH && c > body_open)?;
+            let includes = self
+                .toks
+                .get(body_open..body_close.min(self.toks.len()))
+                .is_some_and(|b| b.iter().any(|t| t.is_id("include")));
+            if includes {
+                // `flag: Boolean = false` parameters.
+                let params = self.toks.get(i + 3..close).unwrap_or(&[]);
+                let flags: Vec<(String, bool)> = params
+                    .windows(5)
+                    .filter_map(|w| match w {
+                        [n, c, ty, eq, v]
+                            if n.kind == Kind::Ident
+                                && c.is_p(':')
+                                && ty.is_id("Boolean")
+                                && eq.is_p('=')
+                                && (v.is_id("true") || v.is_id("false")) =>
+                        {
+                            Some((n.text.clone(), v.is_id("true")))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                self.f.helper_params.insert(name.clone(), flags);
+                self.f.helpers.push((name, t.line, 0));
+            }
+            return Some(body_close.saturating_add(1));
+        }
+        if t.kind == Kind::Ident && inner_name.is_empty() {
+            if let Some(h) = self.f.helpers.iter_mut().find(|h| h.0 == t.text) {
+                h.2 += 1;
+                let defaults = self
+                    .f
+                    .helper_params
+                    .get(&t.text)
+                    .cloned()
+                    .unwrap_or_default();
+                if self.tok(i + 1).is_some_and(|n| n.is_p('(')) {
+                    let (args, end) = call_args(self.toks, &self.m, i)?;
+                    let path = match args.first().map(Vec::as_slice) {
+                        Some([s]) if s.kind == Kind::Str && !s.text.contains('$') => {
+                            if s.text.starts_with(':') {
+                                s.text.clone()
+                            } else {
+                                format!(":{}", s.text)
+                            }
+                        }
+                        _ => return Some(end),
+                    };
+                    // Every later argument must be `flag = true|false` for a
+                    // known flag; a positional or computed argument makes the
+                    // call opaque (no settled flags), never a silent default.
+                    let mut flags = defaults;
+                    for a in args.iter().skip(1) {
+                        let set = match a.as_slice() {
+                            [k, eq, v] if eq.is_p('=') && (v.is_id("true") || v.is_id("false")) => {
+                                flags
+                                    .iter_mut()
+                                    .find(|f| f.0 == k.text)
+                                    .map(|f| f.1 = v.is_id("true"))
+                            }
+                            _ => None,
+                        };
+                        if set.is_none() {
+                            return Some(end);
+                        }
+                    }
+                    self.f.helper_calls.push((path, flags, t.line));
+                    return Some(end);
+                }
+            }
+        }
+        None
+    }
+
+    fn plugin_statement(&mut self, i: usize) -> Option<usize> {
+        let t = self.tok(i)?.clone();
+        let end = logical_end(self.toks, &self.m, i, true);
+        let line = self.toks.get(i..end)?;
+        let version = line.iter().position(|t| t.is_id("version")).and_then(|v| {
+            let rest = line.get(v + 1..)?;
+            let rest = if rest.first().is_some_and(|t| t.is_p('(')) {
+                let close = rest.iter().position(|t| t.is_p(')'))?;
+                rest.get(1..close)?
+            } else {
+                let stop = rest
+                    .iter()
+                    .position(|t| t.is_id("apply"))
+                    .unwrap_or(rest.len());
+                rest.get(..stop)?
+            };
+            Some(val_of(rest))
+        });
+        let first_str = line
+            .iter()
+            .find(|t| t.kind == Kind::Str)
+            .map(|t| t.text.clone());
+        let mut u = PluginUse {
+            id: None,
+            alias: None,
+            version,
+            line: t.line,
+        };
+        if t.is_id("id") {
+            u.id = first_str;
+        } else if t.is_id("kotlin") {
+            u.id = first_str.map(|s| format!("org.jetbrains.kotlin.{s}"));
+        } else if t.is_id("alias") {
+            let close = self
+                .m
+                .get(i + 1)
+                .copied()
+                .filter(|&c| c != NO_MATCH && c > i)?;
+            u.alias = Some(self.toks.get(i + 2..close)?.to_vec());
+        } else if t.kind == Kind::Ident {
+            // `java`, `java-library`, `maven-publish`: core plugins.
+            self.f.applied.push(t.text.clone());
+            return Some(end);
+        } else {
+            return Some(end);
+        }
+        if let Some(id) = &u.id {
+            self.f.applied.push(id.clone());
+        }
+        self.f.plugins.push(u);
+        Some(end)
+    }
+
+    fn apply_statement(&mut self, i: usize) -> Option<usize> {
+        let (args, end) = call_args(self.toks, &self.m, i)?;
+        for a in &args {
+            match a.as_slice() {
+                [s] if s.kind == Kind::Str => self.f.applied.push(s.text.clone()),
+                [k, sep, rest @ ..]
+                    if k.kind == Kind::Ident && (sep.is_p(':') || sep.is_p('=')) =>
+                {
+                    let s = rest.iter().find(|t| t.kind == Kind::Str);
+                    match (k.text.as_str(), s) {
+                        ("plugin", Some(s)) => self.f.applied.push(s.text.clone()),
+                        ("from", Some(s)) if !s.text.contains('$') => {
+                            self.f.apply_from.push(s.text.clone())
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(end)
+    }
+
+    fn dep_statement(
+        &mut self,
+        i: usize,
+        buildscript: bool,
+        test_set: bool,
+        spread: Option<Spread>,
+    ) -> Option<usize> {
+        let t = self.tok(i)?.clone();
+        let (config, args, end) = match t.kind {
+            Kind::Ident
+                if (t.text == "add" || t.text == "addProvider")
+                    && self.tok(i + 1).is_some_and(|n| n.is_p('(')) =>
+            {
+                let (mut args, end) = call_args(self.toks, &self.m, i)?;
+                let first = args.first()?.clone();
+                args.remove(0);
+                // A literal configuration name maps as usual; a computed one
+                // (`add(runtimeOnly.name, ...)`) is kept with scope `other`
+                // instead of dropping the dependency.
+                match first.as_slice() {
+                    [c] if c.kind == Kind::Str && !c.text.contains('$') => {
+                        (c.text.clone(), args, end)
+                    }
+                    _ => (format!("<computed: {}>", text_of(&first)), args, end),
+                }
+            }
+            Kind::Ident if NOT_CONFIGS.contains(&t.text.as_str()) => return None,
+            Kind::Ident => {
+                let (args, end) = call_args(self.toks, &self.m, i)?;
+                (t.text.clone(), args, end)
+            }
+            Kind::Str if self.tok(i + 1).is_some_and(|n| n.is_p('(')) => {
+                let (args, end) = call_args(self.toks, &self.m, i)?;
+                (t.text.clone(), args, end)
+            }
+            _ => return None,
+        };
+        if !args.is_empty() {
+            // The notation's own line: in a call split over lines
+            // (`api(\n  variantOf(libs.x) { ... })`) that is where the
+            // coordinate is written, not the configuration name.
+            let line = args
+                .first()
+                .and_then(|a| a.first())
+                .map_or(t.line, |x| x.line);
+            self.f.deps.push(RawGradleDep {
+                config,
+                args,
+                line,
+                buildscript,
+                test_set,
+                spread,
+            });
+        }
+        Some(end)
+    }
+
+    fn assignment(
+        &mut self,
+        h: usize,
+        top: bool,
+        all: bool,
+        ext: bool,
+        publishing: bool,
+        base: bool,
+    ) -> Option<usize> {
+        let t = self.tok(h)?.clone();
+        let next = self.tok(h + 1)?.clone();
+        // `val x = "..."`, `def x = '...'`, `String x = "..."`.
+        if (t.is_id("val") || t.is_id("var") || t.is_id("def") || t.is_id("String"))
+            && next.kind == Kind::Ident
+        {
+            let mut k = h + 2;
+            if self.tok(k).is_some_and(|t| t.is_p(':')) {
+                k += 2; // `: String`
+            }
+            if self.tok(k).is_some_and(|t| t.is_p('=')) {
+                let end = logical_end(self.toks, &self.m, k + 1, true);
+                let rhs = self.toks.get(k + 1..end)?;
+                self.var(&next.text, rhs);
+                return Some(end);
+            }
+            if self.tok(k).is_some_and(|t| t.is_id("by")) {
+                // `val x by extra("...")`
+                let end = logical_end(self.toks, &self.m, k + 1, true);
+                let rhs = self.toks.get(k + 1..end)?;
+                if let [e, o, s, c] = rhs {
+                    if e.is_id("extra") && o.is_p('(') && s.kind == Kind::Str && c.is_p(')') {
+                        self.var(&next.text, std::slice::from_ref(s));
+                    }
+                }
+                return Some(end);
+            }
+            return None;
+        }
+        // `ext.x = ...`, `extra["x"] = ...`, `ext["x"] = ...`, `ext.set("x", ...)`.
+        if t.is_id("ext") || t.is_id("extra") || (ext && t.is_id("set")) {
+            let (name, k) = if next.is_p('.')
+                && self
+                    .tok(h + 2)
+                    .is_some_and(|t| t.kind == Kind::Ident && t.text != "set")
+            {
+                (self.tok(h + 2)?.text.clone(), h + 3)
+            } else if next.is_p('[')
+                && self.tok(h + 2).is_some_and(|t| t.kind == Kind::Str)
+                && self.tok(h + 3).is_some_and(|t| t.is_p(']'))
+            {
+                (self.tok(h + 2)?.text.clone(), h + 4)
+            } else {
+                let callee = if t.is_id("set") { h } else { h + 2 };
+                if !self.tok(callee).is_some_and(|t| t.is_id("set")) {
+                    return None;
+                }
+                let (args, end) = call_args(self.toks, &self.m, callee)?;
+                if let [n, v] = args.as_slice() {
+                    if let [n] = n.as_slice() {
+                        if n.kind == Kind::Str {
+                            let v = v.clone();
+                            self.var(&n.text.clone(), &v);
+                        }
+                    }
+                }
+                return Some(end);
+            };
+            if self.tok(k).is_some_and(|t| t.is_p('=')) {
+                let end = logical_end(self.toks, &self.m, k + 1, true);
+                let rhs = self.toks.get(k + 1..end)?.to_vec();
+                self.var(&name, &rhs);
+                return Some(end);
+            }
+            return None;
+        }
+        if t.kind != Kind::Ident {
+            return None;
+        }
+        // `base.archivesName = ...`, `archivesName.set(...)`.
+        let (name, mut k) = if t.is_id("base")
+            && next.is_p('.')
+            && self.tok(h + 2).is_some_and(|t| t.is_id("archivesName"))
+        {
+            ("archivesName".to_string(), h + 3)
+        } else {
+            (t.text.clone(), h + 1)
+        };
+        if name == "coordinates" && publishing {
+            let (args, end) = call_args(self.toks, &self.m, h)?;
+            let vals: Vec<Val> = args.iter().map(|a| val_of(a)).collect();
+            let all_lit = vals.iter().all(|v| matches!(v, Val::Lit { .. }));
+            let mut it = vals.into_iter();
+            self.f.pub_group = it.next().map(|v| (v, t.line));
+            self.f.pub_artifact = it.next().map(|v| (v, t.line));
+            self.f.pub_version = it.next().map(|v| (v, t.line));
+            self.f.pub_exact = all_lit && self.f.pub_artifact.is_some();
+            return Some(end);
+        }
+        let rhs_start = if self.tok(k).is_some_and(|t| t.is_p('=')) {
+            k + 1
+        } else if self.tok(k).is_some_and(|t| t.is_p('.'))
+            && self.tok(k + 1).is_some_and(|t| t.is_id("set"))
+            && self.tok(k + 2).is_some_and(|t| t.is_p('('))
+        {
+            k += 2;
+            let close = self.m.get(k).copied().filter(|&c| c != NO_MATCH && c > k)?;
+            let v = val_of(self.toks.get(k + 1..close)?);
+            self.set_field(&name, v, t.line, top, all, ext, publishing, base);
+            return Some(close + 1);
+        } else if self
+            .tok(k)
+            .is_some_and(|n| n.kind == Kind::Str && n.line == t.line)
+            && !ext
+        {
+            k // Groovy `group 'x'`
+        } else if ext && self.tok(k).is_some_and(|t| t.is_p('=')) {
+            k + 1
+        } else {
+            return None;
+        };
+        let end = logical_end(self.toks, &self.m, rhs_start, true);
+        let rhs = self.toks.get(rhs_start..end)?.to_vec();
+        if ext {
+            self.var(&name, &rhs);
+        } else {
+            self.set_field(&name, val_of(&rhs), t.line, top, all, ext, publishing, base);
+        }
+        Some(end)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn set_field(
+        &mut self,
+        name: &str,
+        v: Val,
+        line: u32,
+        top: bool,
+        all: bool,
+        ext: bool,
+        publishing: bool,
+        base: bool,
+    ) {
+        // A task's or another element's `group` / `version` (`tasks.withType<T>()
+        // .configureEach { group = "Verification" }`, `configure(checkstyleMain)
+        // { ... }`) is not the project's coordinate.
+        if self.not_coord_scope && matches!(name, "group" | "version") && (top || all) {
+            return;
+        }
+        let f = &mut self.f;
+        let slot = match name {
+            "group" if top => &mut f.group,
+            "version" if top => &mut f.version,
+            "group" if all => &mut f.all_group,
+            "version" if all => &mut f.all_version,
+            "groupId" if publishing => &mut f.pub_group,
+            "artifactId" if publishing => &mut f.pub_artifact,
+            "version" if publishing => &mut f.pub_version,
+            "archivesBaseName" if top => &mut f.archives_name,
+            "archivesName" if top || base => &mut f.archives_name,
+            _ => {
+                if ext {
+                    f.vars.insert(name.to_string(), v);
+                }
+                return;
+            }
+        };
+        if slot.is_none() {
+            *slot = Some((v, line));
+        }
+    }
+
+    /// Record a variable; a Groovy map literal `[k: 'v']` becomes `name.k`.
+    fn var(&mut self, name: &str, rhs: &[Tok]) {
+        if let (Some(o), Some(c)) = (rhs.first(), rhs.last()) {
+            if o.is_p('[') && c.is_p(']') && rhs.len() >= 2 {
+                for entry in split_commas(rhs.get(1..rhs.len() - 1).unwrap_or(&[])) {
+                    if let [k, sep, v @ ..] = entry.as_slice() {
+                        if (k.kind == Kind::Ident || k.kind == Kind::Str) && sep.is_p(':') {
+                            self.f.vars.insert(format!("{name}.{}", k.text), val_of(v));
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        self.f.vars.insert(name.to_string(), val_of(rhs));
+    }
+}
+
+fn scan(src: &str, kotlin: bool, settings: bool, max_nesting: usize) -> Facts {
+    let toks = lex(src, kotlin, max_nesting);
+    let m = matching(&toks);
+    Scanner {
+        toks: &toks,
+        m,
+        settings,
+        f: Facts::default(),
+        not_coord_scope: false,
+    }
+    .run(max_nesting)
+}
+
+// ------------------------------------------------- build-logic name rules
+
+/// One branch condition of a name rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NameCond {
+    StartsWith(String),
+    EndsWith(String),
+    Equals(String),
+}
+
+/// A literal `when` table over a project's name, read from build-logic
+/// Kotlin sources (`val Project.artifactGroup get() = toArtifactGroup(name)`
+/// with `fun toArtifactGroup(name: String) = when { name.startsWith("x") ->
+/// "g" ... else -> "g" }`). It is matched, never evaluated: any branch that
+/// is not a literal condition with a literal result rejects the whole table.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct NameRule {
+    branches: Vec<(Vec<NameCond>, String)>,
+    default: Option<String>,
+}
+
+impl NameRule {
+    pub(crate) fn apply(&self, name: &str) -> Option<String> {
+        for (conds, v) in &self.branches {
+            let hit = conds.iter().any(|c| match c {
+                NameCond::StartsWith(s) => name.starts_with(s.as_str()),
+                NameCond::EndsWith(s) => name.ends_with(s.as_str()),
+                NameCond::Equals(s) => name == s,
+            });
+            if hit {
+                return Some(v.clone());
+            }
+        }
+        self.default.clone()
+    }
+}
+
+/// Most branches in one `when` table.
+const MAX_RULE_BRANCHES: usize = 64;
+
+/// A plain string literal (no template).
+fn plain_str(t: &Tok) -> Option<String> {
+    (t.kind == Kind::Str && !(t.interp && t.text.contains('$'))).then(|| t.text.clone())
+}
+
+/// Parse `when { <cond> -> "lit" ... }` whose `{` is at `open`, with
+/// conditions over `param`.
+fn when_table(toks: &[Tok], m: &[usize], open: usize, param: &str) -> Option<NameRule> {
+    let close = m
+        .get(open)
+        .copied()
+        .filter(|&c| c != NO_MATCH && c > open)?;
+    let body = toks.get(open + 1..close)?;
+    let mut rule = NameRule::default();
+    let mut k = 0usize;
+    while k < body.len() {
+        if rule.branches.len() > MAX_RULE_BRANCHES {
+            return None;
+        }
+        // Conditions up to `->`.
+        let mut conds = Vec::new();
+        let mut is_else = false;
+        loop {
+            let t = body.get(k)?;
+            if t.is_id("else") {
+                is_else = true;
+                k += 1;
+            } else if t.is_id(param) {
+                let next = body.get(k + 1)?;
+                if next.is_p('=') && body.get(k + 2)?.is_p('=') {
+                    conds.push(NameCond::Equals(plain_str(body.get(k + 3)?)?));
+                    k += 4;
+                } else if next.is_p('.')
+                    && body.get(k + 3).is_some_and(|t| t.is_p('('))
+                    && body.get(k + 5).is_some_and(|t| t.is_p(')'))
+                {
+                    let lit = plain_str(body.get(k + 4)?)?;
+                    let f = body.get(k + 2)?;
+                    conds.push(if f.is_id("startsWith") {
+                        NameCond::StartsWith(lit)
+                    } else if f.is_id("endsWith") {
+                        NameCond::EndsWith(lit)
+                    } else {
+                        return None;
+                    });
+                    k += 6;
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+            let t = body.get(k)?;
+            if t.is_p('|') && body.get(k + 1).is_some_and(|t| t.is_p('|')) && !is_else {
+                k += 2;
+                continue;
+            }
+            if t.is_p('-') && body.get(k + 1).is_some_and(|t| t.is_p('>')) {
+                k += 2;
+                break;
+            }
+            return None;
+        }
+        let v = plain_str(body.get(k)?)?;
+        k += 1;
+        if is_else {
+            rule.default = Some(v);
+        } else {
+            rule.branches.push((conds, v));
+        }
+    }
+    (!rule.branches.is_empty()).then_some(rule)
+}
+
+/// The `when {` that a definition body starts with: `= when {` or
+/// `{ return when {`, at or after `k`. Returns the index of its `{`.
+fn when_at(toks: &[Tok], k: usize) -> Option<usize> {
+    let mut k = k;
+    if toks.get(k)?.is_p('{') && toks.get(k + 1)?.is_id("return") {
+        k += 2;
+    } else if toks.get(k)?.is_p('=') {
+        k += 1;
+    } else {
+        return None;
+    }
+    (toks.get(k)?.is_id("when") && toks.get(k + 1)?.is_p('{')).then_some(k + 1)
+}
+
+/// Name rules of one build-logic Kotlin file: `Project` extension
+/// properties that map the project name through a literal `when` table,
+/// directly or through a one-argument function of the same file.
+pub(crate) fn scan_name_rules(src: &str, max_nesting: usize) -> HashMap<String, NameRule> {
+    let toks = lex(src, true, max_nesting);
+    let m = matching(&toks);
+    let mut funs: HashMap<String, NameRule> = HashMap::new();
+    // property -> Ok(direct rule) | Err(function name)
+    let mut props: Vec<(String, Result<NameRule, String>)> = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        if t.is_id("fun") {
+            // fun <f>(<param>: String)[: String] = when { ... }
+            let (Some(f), Some(open)) = (toks.get(i + 1), toks.get(i + 2)) else {
+                continue;
+            };
+            if f.kind != Kind::Ident || !open.is_p('(') {
+                continue;
+            }
+            let Some(param) = toks.get(i + 3).filter(|t| t.kind == Kind::Ident) else {
+                continue;
+            };
+            let Some(close) = m.get(i + 2).copied().filter(|&c| c != NO_MATCH && c > i) else {
+                continue;
+            };
+            // Exactly one parameter.
+            if toks
+                .get(i + 3..close)
+                .is_none_or(|a| a.iter().any(|t| t.is_p(',')))
+            {
+                continue;
+            }
+            let mut k = close + 1;
+            if toks.get(k).is_some_and(|t| t.is_p(':')) {
+                k += 2;
+            }
+            if let Some(w) = when_at(&toks, k) {
+                if let Some(r) = when_table(&toks, &m, w, &param.text) {
+                    funs.entry(f.text.clone()).or_insert(r);
+                }
+            }
+        } else if t.is_id("val")
+            && toks.get(i + 1).is_some_and(|t| t.is_id("Project"))
+            && toks.get(i + 2).is_some_and(|t| t.is_p('.'))
+        {
+            // val Project.<p>[: String] get() = when {...} | <f>(name)
+            let Some(p) = toks.get(i + 3).filter(|t| t.kind == Kind::Ident) else {
+                continue;
+            };
+            let mut k = i + 4;
+            if toks.get(k).is_some_and(|t| t.is_p(':')) {
+                k += 2;
+            }
+            let getter = toks.get(k).is_some_and(|t| t.is_id("get"))
+                && toks.get(k + 1).is_some_and(|t| t.is_p('('))
+                && toks.get(k + 2).is_some_and(|t| t.is_p(')'));
+            if !getter {
+                continue;
+            }
+            k += 3;
+            if let Some(w) = when_at(&toks, k) {
+                if let Some(r) = when_table(&toks, &m, w, "name") {
+                    props.push((p.text.clone(), Ok(r)));
+                }
+                continue;
+            }
+            let call = toks.get(k).is_some_and(|t| t.is_p('='))
+                && toks.get(k + 2).is_some_and(|t| t.is_p('('))
+                && toks.get(k + 3).is_some_and(|t| t.is_id("name"))
+                && toks.get(k + 4).is_some_and(|t| t.is_p(')'));
+            if let (true, Some(f)) = (call, toks.get(k + 1).filter(|t| t.kind == Kind::Ident)) {
+                props.push((p.text.clone(), Err(f.text.clone())));
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    for (p, r) in props {
+        let rule = match r {
+            Ok(r) => Some(r),
+            Err(f) => funs.get(&f).cloned(),
+        };
+        if let Some(r) = rule {
+            out.entry(p).or_insert(r);
+        }
+    }
+    out
+}
+
+/// A build-logic Kotlin source that may define name rules: under
+/// `src/main/kotlin/` inside `buildSrc/`, `build-logic/`,
+/// `build-settings-logic/` or a top-level `gradle/` tree.
+pub(crate) fn is_build_logic_kotlin(path: &str) -> bool {
+    if !path.ends_with(".kt") || !format!("/{path}").contains("/src/main/kotlin/") {
+        return false;
+    }
+    let mut segs = path.split('/');
+    segs.next() == Some("gradle")
+        || path
+            .split('/')
+            .any(|s| matches!(s, "buildSrc" | "build-logic" | "build-settings-logic"))
+}
+
+/// Identifiers (whole words) of an expression's text.
+fn idents_of(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|s| {
+            s.chars()
+                .next()
+                .is_some_and(|c| c.is_alphabetic() || c == '_')
+        })
+}
+
+// ---------------------------------------------------------------- catalogs
+
+#[derive(Debug, Clone)]
+struct Versioned {
+    raw: String,
+    reason: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct CatLib {
+    group: String,
+    artifact: String,
+    version: Option<Versioned>,
+}
+
+#[derive(Debug, Clone)]
+struct CatPlugin {
+    id: String,
+    version: Option<Versioned>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Catalog {
+    name: String,
+    /// Directory the catalog serves (the build root that owns `gradle/`).
+    root: String,
+    libs: HashMap<String, CatLib>,
+    bundles: HashMap<String, Vec<String>>,
+    plugins: HashMap<String, CatPlugin>,
+    versions: HashMap<String, Versioned>,
+}
+
+/// `.`, `-` and `_` are one separator in accessors; case is compared loosely.
+pub(crate) fn alias_key(s: &str) -> String {
+    s.chars()
+        .map(|c| if c == '-' || c == '_' { '.' } else { c })
+        .collect::<String>()
+        .to_lowercase()
+}
+
+fn rich_version(v: &toml::Value, versions: &HashMap<String, Versioned>) -> Option<Versioned> {
+    match v {
+        toml::Value::Str(s) => {
+            let (c, reason) = version_constraint(s);
+            Some(Versioned { raw: c.raw, reason })
+        }
+        toml::Value::Table(_) => {
+            if let Some(r) = v.get("ref").and_then(toml::Value::as_str) {
+                return Some(versions.get(&alias_key(r)).cloned().unwrap_or(Versioned {
+                    raw: format!("version.ref={r}"),
+                    reason: Some(format!("version.ref {r:?} is not in [versions]")),
+                }));
+            }
+            let parts: Vec<(&str, &str)> = ["strictly", "require", "prefer", "reject"]
+                .iter()
+                .filter_map(|k| Some((*k, v.get(k)?.as_str()?)))
+                .collect();
+            let principal = parts.iter().find(|(k, _)| *k != "reject")?.1;
+            let raw = match parts.as_slice() {
+                [("require", s)] => s.to_string(),
+                _ => parts
+                    .iter()
+                    .map(|(k, s)| format!("{k}={s}"))
+                    .collect::<Vec<_>>()
+                    .join(";"),
+            };
+            let (_, reason) = version_constraint(principal);
+            Some(Versioned { raw, reason })
+        }
+        _ => None,
+    }
+}
+
+fn parse_catalog(
+    f: &SourceFile,
+    text: &str,
+    input: &ParseInput<'_>,
+    out: &mut Out<'_>,
+) -> Option<Catalog> {
+    let doc = match toml::parse(
+        text,
+        input.limits.max_nesting,
+        input.limits.max_facts_per_file,
+    ) {
+        Ok(d) => d,
+        Err(e) => {
+            out.diag(
+                at(f, e.line),
+                Severity::Warn,
+                if e.depth_cap {
+                    DiagCode::DepthCap
+                } else {
+                    DiagCode::ParseError
+                },
+                e.message,
+            );
+            return None;
+        }
+    };
+    let b = basename(&f.path);
+    let dir = dirname(&f.path);
+    let mut cat = Catalog {
+        name: b.strip_suffix(".versions.toml").unwrap_or(b).to_string(),
+        root: if basename(dir) == "gradle" {
+            dirname(dir).to_string()
+        } else {
+            dir.to_string()
+        },
+        ..Catalog::default()
+    };
+    let table = |name: &'static str| {
+        doc.iter()
+            .filter(move |(h, _)| h == name)
+            .flat_map(|(_, e)| e.iter())
+    };
+    for e in table("versions") {
+        if let Some(v) = rich_version(&e.value, &HashMap::new()) {
+            cat.versions.insert(alias_key(&e.key.join(".")), v);
+        }
+    }
+    for e in table("libraries") {
+        let alias = e.key.join(".");
+        let lib = match &e.value {
+            toml::Value::Str(s) => {
+                let mut parts = s.splitn(3, ':');
+                let (g, a) = (parts.next(), parts.next());
+                let v = parts.next();
+                match (g, a) {
+                    (Some(g), Some(a)) => Some(CatLib {
+                        group: g.to_string(),
+                        artifact: a.to_string(),
+                        version: v
+                            .and_then(|v| rich_version(&toml::Value::Str(v.into()), &cat.versions)),
+                    }),
+                    _ => None,
+                }
+            }
+            t @ toml::Value::Table(_) => {
+                let ga = match t.get("module").and_then(toml::Value::as_str) {
+                    Some(m) => m
+                        .split_once(':')
+                        .map(|(g, a)| (g.to_string(), a.to_string())),
+                    None => t
+                        .get("group")
+                        .and_then(toml::Value::as_str)
+                        .zip(t.get("name").and_then(toml::Value::as_str))
+                        .map(|(g, a)| (g.to_string(), a.to_string())),
+                };
+                ga.map(|(group, artifact)| CatLib {
+                    group,
+                    artifact,
+                    version: t
+                        .get("version")
+                        .and_then(|v| rich_version(v, &cat.versions)),
+                })
+            }
+            _ => None,
+        };
+        match lib {
+            Some(l) => {
+                cat.libs.insert(alias_key(&alias), l);
+            }
+            None => out.diag(
+                at(f, e.line),
+                Severity::Warn,
+                DiagCode::ParseError,
+                format!("catalog library {alias:?} has no group:artifact"),
+            ),
+        }
+    }
+    for e in table("bundles") {
+        if let toml::Value::Array(items) = &e.value {
+            cat.bundles.insert(
+                alias_key(&e.key.join(".")),
+                items
+                    .iter()
+                    .filter_map(|i| i.as_str().map(alias_key))
+                    .collect(),
+            );
+        }
+    }
+    for e in table("plugins") {
+        let p = match &e.value {
+            toml::Value::Str(s) => {
+                let (id, v) = s
+                    .split_once(':')
+                    .map_or((s.as_str(), None), |(i, v)| (i, Some(v)));
+                Some(CatPlugin {
+                    id: id.to_string(),
+                    version: v
+                        .and_then(|v| rich_version(&toml::Value::Str(v.into()), &cat.versions)),
+                })
+            }
+            t @ toml::Value::Table(_) => {
+                t.get("id")
+                    .and_then(toml::Value::as_str)
+                    .map(|id| CatPlugin {
+                        id: id.to_string(),
+                        version: t
+                            .get("version")
+                            .and_then(|v| rich_version(v, &cat.versions)),
+                    })
+            }
+            _ => None,
+        };
+        if let Some(p) = p {
+            cat.plugins.insert(alias_key(&e.key.join(".")), p);
+        }
+    }
+    Some(cat)
+}
+
+/// `gradle.properties`: `key=value`, `key: value`, `#` / `!` comments,
+/// backslash continuations.
+pub(crate) fn parse_properties(text: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let mut pending = String::new();
+    for raw in text.lines() {
+        let line = raw.trim_start();
+        if pending.is_empty() && (line.starts_with('#') || line.starts_with('!')) {
+            continue;
+        }
+        if let Some(cont) = line.strip_suffix('\\') {
+            pending.push_str(cont);
+            continue;
+        }
+        pending.push_str(line);
+        let full = std::mem::take(&mut pending);
+        if let Some(i) = full.find(['=', ':']) {
+            let k = full.get(..i).unwrap_or("").trim();
+            let v = full.get(i + 1..).unwrap_or("").trim();
+            if !k.is_empty() {
+                out.insert(k.to_string(), v.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// `gradle.properties`: the line each key's (last) logical line starts on,
+/// with the same comment and continuation rules as [`parse_properties`].
+pub(crate) fn property_lines(text: &str) -> HashMap<String, u32> {
+    let mut out = HashMap::new();
+    let mut pending = String::new();
+    let mut start = 0u32;
+    for (i, raw) in text.lines().enumerate() {
+        let n = u32::try_from(i + 1).unwrap_or(u32::MAX);
+        let line = raw.trim_start();
+        if pending.is_empty() && (line.starts_with('#') || line.starts_with('!')) {
+            continue;
+        }
+        if pending.is_empty() {
+            start = n;
+        }
+        if let Some(cont) = line.strip_suffix('\\') {
+            pending.push_str(cont);
+            continue;
+        }
+        pending.push_str(line);
+        let full = std::mem::take(&mut pending);
+        if let Some(i) = full.find(['=', ':']) {
+            let k = full.get(..i).unwrap_or("").trim();
+            if !k.is_empty() {
+                out.insert(k.to_string(), start);
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- model
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScriptKind {
+    Build,
+    Settings,
+    Convention,
+    ScriptPlugin,
+}
+
+pub(crate) fn script_kind(path: &str) -> Option<ScriptKind> {
+    let b = basename(path);
+    let stem = b
+        .strip_suffix(".gradle.kts")
+        .or_else(|| b.strip_suffix(".gradle"))?;
+    if stem == "settings" {
+        return Some(ScriptKind::Settings);
+    }
+    if stem.ends_with(".settings") {
+        return None; // settings plugin: no project, no publication
+    }
+    let p = format!("/{path}");
+    if p.contains("/src/main/kotlin/") || p.contains("/src/main/groovy/") {
+        return Some(ScriptKind::Convention);
+    }
+    if stem == "build" || stem == basename(dirname(path)) {
+        return Some(ScriptKind::Build);
+    }
+    Some(ScriptKind::ScriptPlugin)
+}
+
+struct Script<'a> {
+    file: &'a SourceFile,
+    text: &'a str,
+    facts: Facts,
+}
+
+struct Project {
+    script: usize,
+    dir: String,
+    root: String,
+    path: String,
+    name: String,
+    role: ModuleRole,
+    module: Option<ModuleIdx>,
+    /// Catalog name -> index of the catalog that serves this project.
+    catalogs: HashMap<String, usize>,
+}
+
+struct Gradle<'a> {
+    limits: &'a crate::parser::Limits,
+    scripts: Vec<Script<'a>>,
+    settings: BTreeMap<String, usize>,
+    conventions: HashMap<String, usize>,
+    script_plugins: HashMap<String, usize>,
+    props: HashMap<String, HashMap<String, String>>,
+    /// Dir -> its `gradle.properties` and the line of each key.
+    prop_lines: HashMap<String, (&'a SourceFile, HashMap<String, u32>)>,
+    catalogs: Vec<Catalog>,
+    projects: Vec<Project>,
+    included: Vec<String>,
+    /// Build-logic `Project` extension properties with a literal name table.
+    name_rules: HashMap<String, NameRule>,
+    /// Build-logic literal name sets (`val unpublished = setOf(...)`).
+    name_sets: HashMap<String, Vec<Tok>>,
+    /// Build-logic string constants (`val testUtilsModule = "test-utils"`).
+    consts: HashMap<String, String>,
+    /// Top-level build-logic string constants, visible to build scripts as
+    /// plain names (`None`: declared with conflicting values).
+    top_consts: HashMap<String, Option<String>>,
+    /// Remaining expansion steps for the value being resolved.
+    budget: std::cell::Cell<usize>,
+    /// The budget or length cap stopped the value being resolved.
+    cap_hit: std::cell::Cell<bool>,
+    /// Project dir -> project.
+    root_of: HashMap<String, usize>,
+    /// (build root, project path) -> project.
+    by_path: HashMap<(String, String), usize>,
+    /// (build root, name or dir basename) -> projects.
+    by_name: HashMap<(String, String), Vec<usize>>,
+    /// (build root, loose accessor) -> projects.
+    by_accessor: HashMap<(String, String), Vec<usize>>,
+    /// (build root, loose leaf name) -> projects.
+    by_leaf: HashMap<(String, String), Vec<usize>>,
+}
+
+/// `dir` equals `anc` or lies under it.
+fn under(dir: &str, anc: &str) -> bool {
+    anc.is_empty() || dir == anc || dir.strip_prefix(anc).is_some_and(|r| r.starts_with('/'))
+}
+
+/// The resolution of one notation.
+enum Notation {
+    Coord {
+        group: String,
+        artifact: String,
+        version: Option<Versioned>,
+        raw: String,
+        coord_reason: Option<String>,
+        source: DepSource,
+    },
+    Project {
+        target: Option<usize>,
+        raw: String,
+    },
+}
+
+impl<'a> Gradle<'a> {
+    fn build_root(&self, dir: &str) -> String {
+        self.settings
+            .keys()
+            .filter(|s| under(dir, s))
+            .max_by_key(|s| s.len())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn settings_facts(&self, root: &str) -> Option<&Facts> {
+        self.settings
+            .get(root)
+            .and_then(|&i| self.scripts.get(i))
+            .map(|s| &s.facts)
+    }
+
+    fn root_project(&self, root: &str) -> Option<&Project> {
+        self.root_of.get(root).and_then(|&i| self.projects.get(i))
+    }
+
+    /// Fill the per-project catalog choice and the lookup maps.
+    fn index_projects(&mut self) {
+        for p in self.projects.iter_mut() {
+            for (ci, c) in self.catalogs.iter().enumerate() {
+                if !under(&p.dir, &c.root) {
+                    continue;
+                }
+                let better = p
+                    .catalogs
+                    .get(&c.name)
+                    .and_then(|&o| self.catalogs.get(o))
+                    .is_none_or(|o| o.root.len() < c.root.len());
+                if better {
+                    p.catalogs.insert(c.name.clone(), ci);
+                }
+            }
+        }
+        let mut accessors = Vec::with_capacity(self.projects.len());
+        for p in &self.projects {
+            accessors.push(self.accessor_of(p));
+        }
+        for (i, (p, acc)) in self.projects.iter().zip(accessors).enumerate() {
+            self.root_of.entry(p.dir.clone()).or_insert(i);
+            self.by_path
+                .entry((p.root.clone(), p.path.clone()))
+                .or_insert(i);
+            let mut names = vec![p.name.clone()];
+            if basename(&p.dir) != p.name {
+                names.push(basename(&p.dir).to_string());
+            }
+            for n in names {
+                self.by_name.entry((p.root.clone(), n)).or_default().push(i);
+            }
+            self.by_accessor
+                .entry((p.root.clone(), acc))
+                .or_default()
+                .push(i);
+            self.by_leaf
+                .entry((p.root.clone(), loose(&p.name)))
+                .or_default()
+                .push(i);
+        }
+    }
+
+    /// Property files that apply to `dir` within build `root`, nearest first.
+    fn prop_chain(&self, dir: &str, root: &str) -> Vec<&HashMap<String, String>> {
+        let mut out = Vec::new();
+        let mut d = dir.to_string();
+        loop {
+            if let Some(p) = self.props.get(&d) {
+                out.push(p);
+            }
+            if d == root || d.is_empty() || out.len() > self.limits.max_indirection {
+                break;
+            }
+            d = dirname(&d).to_string();
+            if !under(&d, root) {
+                break;
+            }
+        }
+        out
+    }
+
+    fn prop(&self, p: &Project, keys: &[&str], own_dir_only: bool) -> Option<String> {
+        let chain = if own_dir_only {
+            self.props.get(&p.dir).into_iter().collect()
+        } else {
+            self.prop_chain(&p.dir, &p.root)
+        };
+        chain
+            .iter()
+            .find_map(|m| keys.iter().find_map(|k| m.get(*k)).cloned())
+            .filter(|v| !v.is_empty())
+    }
+
+    /// Scripts whose variables are visible to `p`, nearest first.
+    fn var_scripts(&self, p: &Project) -> Vec<usize> {
+        let mut v = vec![p.script];
+        let push_from = |s: usize, v: &mut Vec<usize>| {
+            if let Some(sc) = self.scripts.get(s) {
+                for from in &sc.facts.apply_from {
+                    if let Some(path) = join(dirname(&sc.file.path), from) {
+                        if let Some(&i) = self.script_plugins.get(&path) {
+                            v.push(i);
+                        }
+                    }
+                }
+            }
+        };
+        push_from(p.script, &mut v);
+        if let Some(r) = self.root_project(&p.root) {
+            if r.script != p.script {
+                v.push(r.script);
+                push_from(r.script, &mut v);
+            }
+        }
+        v
+    }
+
+    fn lookup_var(&self, p: &Project, name: &str) -> Option<(String, bool)> {
+        for s in self.var_scripts(p) {
+            if let Some(v) = self.scripts.get(s).and_then(|s| s.facts.vars.get(name)) {
+                return match v {
+                    Val::Lit { text, interp } => Some((text.clone(), *interp)),
+                    Val::Ref(r) => Some((format!("${{{r}}}"), true)),
+                    Val::Computed(_) => None,
+                };
+            }
+        }
+        self.prop_chain(&p.dir, &p.root)
+            .iter()
+            .find_map(|m| m.get(name))
+            .map(|v| (v.clone(), false))
+    }
+
+    fn catalog(&self, p: &Project, name: &str) -> Option<&Catalog> {
+        p.catalogs.get(name).and_then(|&i| self.catalogs.get(i))
+    }
+
+    fn is_catalog_name(&self, p: &Project, name: &str) -> bool {
+        self.catalog(p, name).is_some()
+    }
+
+    /// Expand `$x` / `${expr}` templates. Returns the text and the
+    /// references that could not be expanded.
+    fn expand(&self, p: &Project, text: &str, interp: bool, depth: usize) -> (String, Vec<String>) {
+        if depth == 0 {
+            self.budget.set(EXPANSION_BUDGET);
+            self.cap_hit.set(false);
+        }
+        let mut out = String::new();
+        let mut bad = Vec::new();
+        let cs: Vec<char> = text.chars().collect();
+        let mut i = 0usize;
+        while let Some(&c) = cs.get(i) {
+            if c == ESCAPED_DOLLAR {
+                out.push('$');
+                i += 1;
+                continue;
+            }
+            if !(interp && c == '$') {
+                out.push(c);
+                i += 1;
+                continue;
+            }
+            let (expr, next) = if cs.get(i + 1) == Some(&'{') {
+                let mut d = 0usize;
+                let mut j = i + 1;
+                while let Some(&e) = cs.get(j) {
+                    if e == '{' {
+                        d += 1;
+                    } else if e == '}' {
+                        d = d.saturating_sub(1);
+                        if d == 0 {
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                (
+                    cs.get(i + 2..j.min(cs.len()))
+                        .unwrap_or(&[])
+                        .iter()
+                        .collect::<String>(),
+                    j + 1,
+                )
+            } else {
+                let mut j = i + 1;
+                while cs.get(j).is_some_and(|c| c.is_alphanumeric() || *c == '_') {
+                    j += 1;
+                }
+                if j == i + 1 {
+                    out.push('$');
+                    i += 1;
+                    continue;
+                }
+                (cs.get(i + 1..j).unwrap_or(&[]).iter().collect(), j)
+            };
+            let left = self.budget.get();
+            if left == 0 {
+                self.cap_hit.set(true);
+                bad.push(EXPANSION_CAP.to_string());
+                break;
+            }
+            self.budget.set(left - 1);
+            match self.resolve_expr(p, expr.trim(), depth) {
+                Some(v) if out.len() + v.len() > MAX_EXPANDED_LEN => {
+                    bad.push(EXPANSION_CAP.to_string());
+                    break;
+                }
+                Some(v) => out.push_str(&v),
+                None => {
+                    out.push_str("${");
+                    out.push_str(&expr);
+                    out.push('}');
+                    bad.push(expr.trim().to_string());
+                }
+            }
+            i = next;
+        }
+        if depth == 0 && self.cap_hit.get() && !bad.iter().any(|b| b == EXPANSION_CAP) {
+            bad.push(EXPANSION_CAP.to_string());
+        }
+        (out, bad)
+    }
+
+    /// Statically resolve a template expression or identifier chain.
+    fn resolve_expr(&self, p: &Project, expr: &str, depth: usize) -> Option<String> {
+        if depth > self.limits.max_indirection {
+            return None;
+        }
+        let e = expr
+            .trim()
+            .trim_end_matches(".get()")
+            .trim_end_matches("!!")
+            .trim();
+        // `property("x")`, `extra["x"]`, `providers.gradleProperty("x")`, ...
+        if ["property", "Property", "extra", "ext", "properties"]
+            .iter()
+            .any(|k| e.contains(k))
+        {
+            if let Some(q) = e.find(['"', '\'']) {
+                let quote = e.get(q..q + 1).unwrap_or("\"");
+                let rest = e.get(q + 1..).unwrap_or("");
+                if let Some(end) = rest.find(quote) {
+                    let key = rest.get(..end).unwrap_or("");
+                    let (v, interp) = self.lookup_var(p, key)?;
+                    let (s, bad) = self.expand(p, &v, interp, depth + 1);
+                    return bad.is_empty().then_some(s);
+                }
+            }
+        }
+        if !e
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+            || e.is_empty()
+        {
+            return None;
+        }
+        let mut chain = e;
+        for prefix in ["project.", "rootProject.", "ext.", "extra."] {
+            chain = chain.strip_prefix(prefix).unwrap_or(chain);
+        }
+        if let Some((cat, rest)) = chain.split_once('.') {
+            if let Some(alias) = rest.strip_prefix("versions.") {
+                if let Some(c) = self.catalog(p, cat) {
+                    return c
+                        .versions
+                        .get(&alias_key(alias))
+                        .filter(|v| v.reason.is_none())
+                        .map(|v| v.raw.clone());
+                }
+            }
+        }
+        // A bare name no script or property defines may be a top-level
+        // constant of build-logic Kotlin (`$coreModule`).
+        let (v, interp) = self.lookup_var(p, chain).or_else(|| {
+            (chain == e && !chain.contains('.'))
+                .then(|| self.top_consts.get(chain).cloned().flatten())
+                .flatten()
+                .map(|v| (v, false))
+        })?;
+        let (s, bad) = self.expand(p, &v, interp, depth + 1);
+        bad.is_empty().then_some(s)
+    }
+
+    fn resolve_val(&self, p: &Project, v: &Val) -> Result<String, String> {
+        match v {
+            Val::Lit { text, interp } => {
+                let (s, bad) = self.expand(p, text, *interp, 0);
+                if bad.is_empty() {
+                    Ok(s)
+                } else {
+                    Err(format!("unresolved {}", bad.join(", ")))
+                }
+            }
+            Val::Ref(r) => {
+                self.budget.set(EXPANSION_BUDGET);
+                self.cap_hit.set(false);
+                let v = self.resolve_expr(p, r, 0);
+                if self.cap_hit.get() {
+                    return Err(format!("unresolved reference {r} ({EXPANSION_CAP})"));
+                }
+                v.ok_or_else(|| format!("unresolved reference {r}"))
+            }
+            Val::Computed(t) => Err(format!("computed expression {t}")),
+        }
+    }
+
+    /// Accessor of a project for `projects.x.y`, loosely normalized.
+    fn accessor_of(&self, pr: &Project) -> String {
+        let mut segs: Vec<&str> = pr.path.split(':').filter(|s| !s.is_empty()).collect();
+        if let Some(last) = segs.last_mut() {
+            *last = &pr.name;
+        }
+        segs.iter().map(|s| loose(s)).collect::<Vec<_>>().join(".")
+    }
+
+    fn find_project(&self, from: &Project, path: &str) -> Option<usize> {
+        let path = if path.starts_with(':') {
+            path.to_string()
+        } else if from.path == ":" {
+            format!(":{path}")
+        } else {
+            format!("{}:{path}", from.path)
+        };
+        if let Some(&i) = self.by_path.get(&(from.root.clone(), path.clone())) {
+            return Some(i);
+        }
+        let leaf = path.rsplit(':').next().unwrap_or("");
+        match self
+            .by_name
+            .get(&(from.root.clone(), leaf.to_string()))
+            .map(Vec::as_slice)
+        {
+            Some([i]) => Some(*i),
+            _ => None,
+        }
+    }
+
+    /// Interpret one argument expression of a dependency declaration.
+    fn interpret(
+        &self,
+        p: &Project,
+        expr: &[Tok],
+        scope: Scope,
+        depth: usize,
+        out: &mut Vec<(Notation, Scope)>,
+        notes: &mut Vec<(DiagCode, String)>,
+    ) {
+        if depth > self.limits.max_indirection || expr.is_empty() {
+            return;
+        }
+        // Strip `project.dependencies.` / `dependencies.` qualifiers.
+        let mut e = expr;
+        while let [q, dot, rest @ ..] = e {
+            if (q.is_id("project") || q.is_id("dependencies") || q.is_id("rootProject"))
+                && dot.is_p('.')
+                && rest.first().is_some_and(|t| t.kind == Kind::Ident)
+            {
+                e = rest;
+            } else {
+                break;
+            }
+        }
+        let Some(head) = e.first() else {
+            return;
+        };
+        if let Some(ns) = self.catalog_helper(p, e, notes) {
+            out.extend(ns.into_iter().map(|n| (n, scope)));
+            return;
+        }
+        let call_inner = || -> Option<Vec<Vec<Tok>>> {
+            if !e.get(1)?.is_p('(') {
+                return None;
+            }
+            let m = matching(e);
+            let close = *m.get(1)?;
+            if close == NO_MATCH {
+                return None;
+            }
+            Some(split_commas(e.get(2..close)?))
+        };
+        if head.kind == Kind::Str {
+            if e.len() > 1 {
+                out.push((self.computed(e), scope));
+                return;
+            }
+            out.push((self.string_notation(p, head), scope));
+            return;
+        }
+        if head.kind != Kind::Ident {
+            out.push((self.computed(e), scope));
+            return;
+        }
+        match head.text.as_str() {
+            "platform" | "enforcedPlatform" => {
+                if let Some(inner) = call_inner().and_then(|a| a.into_iter().next()) {
+                    self.interpret(p, &inner, Scope::Import, depth + 1, out, notes);
+                }
+            }
+            "testFixtures" | "variantOf" => {
+                if let Some(inner) = call_inner().and_then(|a| a.into_iter().next()) {
+                    self.interpret(p, &inner, scope, depth + 1, out, notes);
+                }
+            }
+            "project" if e.get(1).is_some_and(|t| t.is_p('(')) => {
+                let args = call_inner().unwrap_or_default();
+                let path_tok = args.iter().find_map(|a| match a.as_slice() {
+                    [s] if s.kind == Kind::Str => Some(s.clone()),
+                    [k, sep, s]
+                        if k.is_id("path")
+                            && (sep.is_p(':') || sep.is_p('='))
+                            && s.kind == Kind::Str =>
+                    {
+                        Some(s.clone())
+                    }
+                    _ => None,
+                });
+                let mut path = None;
+                if let Some(t) = path_tok {
+                    let (expanded, bad) = self.expand(p, &t.text, t.interp, 0);
+                    if bad.is_empty() {
+                        path = Some(expanded);
+                    } else {
+                        let raw = format!("project({:?})", t.text.replace(ESCAPED_DOLLAR, "$"));
+                        out.push((
+                            Notation::Coord {
+                                group: String::new(),
+                                artifact: raw.clone(),
+                                version: None,
+                                raw,
+                                coord_reason: Some(format!(
+                                    "project path needs evaluation: {}",
+                                    bad.iter()
+                                        .map(|b| format!("${{{b}}}"))
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                )),
+                                source: DepSource::Declared,
+                            },
+                            scope,
+                        ));
+                        return;
+                    }
+                }
+                match path {
+                    Some(path) => out.push((
+                        Notation::Project {
+                            target: self.find_project(p, &path),
+                            raw: format!("project({path:?})"),
+                        },
+                        scope,
+                    )),
+                    None => out.push((self.computed(e), scope)),
+                }
+            }
+            "kotlin" if e.get(1).is_some_and(|t| t.is_p('(')) => {
+                let args = call_inner().unwrap_or_default();
+                let strs: Vec<&Tok> = args
+                    .iter()
+                    .filter_map(|a| match a.as_slice() {
+                        [s] if s.kind == Kind::Str => Some(s),
+                        _ => None,
+                    })
+                    .collect();
+                match strs.as_slice() {
+                    [m, rest @ ..] => {
+                        let version = rest.first().map(|v| {
+                            let (s, bad) = self.expand(p, &v.text, v.interp, 0);
+                            let (c, reason) = version_constraint(&s);
+                            Versioned {
+                                raw: if bad.is_empty() {
+                                    c.raw
+                                } else {
+                                    v.text.clone()
+                                },
+                                reason: if bad.is_empty() {
+                                    reason
+                                } else {
+                                    Some(format!("unresolved {}", bad.join(", ")))
+                                },
+                            }
+                        });
+                        out.push((
+                            Notation::Coord {
+                                group: "org.jetbrains.kotlin".into(),
+                                artifact: format!("kotlin-{}", m.text),
+                                version,
+                                raw: format!("kotlin({:?})", m.text),
+                                coord_reason: None,
+                                source: DepSource::Declared,
+                            },
+                            scope,
+                        ));
+                    }
+                    [] => out.push((self.computed(e), scope)),
+                }
+            }
+            "files" | "fileTree" | "gradleApi" | "gradleTestKit" | "localGroovy" | "zipTree"
+            | "layout" | "sourceSets" | "configurations" | "components" | "npm" => {}
+            "projects" if e.get(1).is_some_and(|t| t.is_p('.')) => {
+                let chain = ident_chain(e.get(2..).unwrap_or(&[]));
+                let want = chain
+                    .iter()
+                    .filter(|s| !matches!(s.as_str(), "dependencyProject" | "get"))
+                    .map(|s| loose(s))
+                    .collect::<Vec<_>>()
+                    .join(".");
+                let unique = |m: &HashMap<(String, String), Vec<usize>>, k: String| match m
+                    .get(&(p.root.clone(), k))
+                    .map(Vec::as_slice)
+                {
+                    Some([i]) => Some(*i),
+                    _ => None,
+                };
+                // Flat accessors for nested directories (custom settings
+                // DSLs) fall back to a unique leaf name.
+                let target = unique(&self.by_accessor, want.clone()).or_else(|| {
+                    (chain.len() == 1)
+                        .then(|| unique(&self.by_leaf, want.clone()))
+                        .flatten()
+                });
+                out.push((
+                    Notation::Project {
+                        target,
+                        raw: format!("projects.{}", chain.join(".")),
+                    },
+                    scope,
+                ));
+            }
+            name if e.get(1).is_some_and(|t| t.is_p('.')) && self.is_catalog_name(p, name) => {
+                let Some(cat) = self.catalog(p, name) else {
+                    return;
+                };
+                let mut chain = ident_chain(e.get(2..).unwrap_or(&[]));
+                while chain
+                    .last()
+                    .is_some_and(|s| matches!(s.as_str(), "get" | "asProvider"))
+                {
+                    chain.pop();
+                }
+                let raw = format!("{name}.{}", chain.join("."));
+                match chain.first().map(String::as_str) {
+                    Some("bundles") => {
+                        let key = alias_key(&chain.get(1..).unwrap_or(&[]).join("."));
+                        match cat.bundles.get(&key) {
+                            Some(members) => {
+                                for m in members {
+                                    match cat.libs.get(m) {
+                                        Some(l) => out.push((catalog_coord(l, &raw), scope)),
+                                        None => notes.push((
+                                            DiagCode::UnknownCatalogAlias,
+                                            format!("bundle {raw} names unknown library {m:?}"),
+                                        )),
+                                    }
+                                }
+                            }
+                            None => {
+                                notes.push((
+                                    DiagCode::UnknownCatalogAlias,
+                                    format!("{raw} is not a bundle of catalog {name}"),
+                                ));
+                                out.push((unknown_alias(&raw), scope));
+                            }
+                        }
+                    }
+                    Some("versions") => {}
+                    Some("plugins") => {
+                        let key = alias_key(&chain.get(1..).unwrap_or(&[]).join("."));
+                        if let Some(pl) = cat.plugins.get(&key) {
+                            out.push((
+                                plugin_coord(
+                                    &pl.id,
+                                    pl.version.clone(),
+                                    &raw,
+                                    DepSource::VersionCatalog,
+                                ),
+                                scope,
+                            ));
+                        }
+                    }
+                    _ => {
+                        let key = alias_key(&chain.join("."));
+                        match cat.libs.get(&key) {
+                            Some(l) => out.push((catalog_coord(l, &raw), scope)),
+                            None => {
+                                notes.push((
+                                    DiagCode::UnknownCatalogAlias,
+                                    format!("{raw} is not in catalog {name}"),
+                                ));
+                                out.push((unknown_alias(&raw), scope));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {
+                // Map notation inside one expression is handled by the
+                // caller; non-coordinate file collections are skipped.
+                let t = text_of(e);
+                if t.ends_with(".output") || t.ends_with(".outputs") || t.contains("sourceSets") {
+                    return;
+                }
+                out.push((self.computed(e), scope));
+            }
+        }
+    }
+
+    /// `helper("alias")` where `"alias"` names an entry of the catalog:
+    /// repo-defined lookups such as `library("x")`, `dependencyFromLibs("x")`
+    /// or `libs.findLibrary("x").get()`. A guess, so it is noted.
+    fn catalog_helper(
+        &self,
+        p: &Project,
+        e: &[Tok],
+        notes: &mut Vec<(DiagCode, String)>,
+    ) -> Option<Vec<Notation>> {
+        const NOT_HELPERS: &[&str] = &[
+            "project",
+            "kotlin",
+            "platform",
+            "enforcedPlatform",
+            "testFixtures",
+            "files",
+            "fileTree",
+            "npm",
+            "add",
+        ];
+        let j = (0..e.len()).find(|&j| {
+            e.get(j).is_some_and(|t| t.kind == Kind::Ident)
+                && e.get(j + 1).is_some_and(|t| t.is_p('('))
+                && e.get(j + 2).is_some_and(|t| t.kind == Kind::Str)
+                && e.get(j + 3).is_some_and(|t| t.is_p(')'))
+        })?;
+        let callee = e.get(j)?;
+        let alias = e.get(j + 2)?;
+        if NOT_HELPERS.contains(&callee.text.as_str()) || alias.text.contains('$') {
+            return None;
+        }
+        let qualifier_ok = e
+            .get(..j)?
+            .iter()
+            .all(|t| t.kind == Kind::Ident || t.is_p('.'));
+        let tail_ok = e
+            .get(j + 4..)?
+            .iter()
+            .all(|t| t.is_p('.') || t.is_p('(') || t.is_p(')') || t.is_p('!') || t.is_id("get"));
+        if !qualifier_ok || !tail_ok {
+            return None;
+        }
+        let cat_name = e
+            .first()
+            .filter(|t| j > 0 && self.is_catalog_name(p, &t.text))
+            .map_or("libs", |t| t.text.as_str());
+        let cat = self.catalog(p, cat_name)?;
+        let key = alias_key(&alias.text);
+        let raw = text_of(e);
+        let found: Vec<Notation> = if callee.text.to_lowercase().contains("bundle") {
+            cat.bundles
+                .get(&key)?
+                .iter()
+                .filter_map(|m| cat.libs.get(m))
+                .map(|l| catalog_coord(l, &raw))
+                .collect()
+        } else {
+            vec![catalog_coord(cat.libs.get(&key)?, &raw)]
+        };
+        notes.push((
+            DiagCode::UnevaluatedExpression,
+            format!(
+                "{raw}: read as catalog alias {:?} of {cat_name} through helper {}",
+                alias.text, callee.text
+            ),
+        ));
+        Some(found)
+    }
+
+    fn computed(&self, e: &[Tok]) -> Notation {
+        let t = text_of(e);
+        Notation::Coord {
+            group: String::new(),
+            artifact: t.clone(),
+            version: None,
+            raw: t.clone(),
+            coord_reason: Some(format!("computed Gradle notation: {t}")),
+            source: DepSource::Declared,
+        }
+    }
+
+    /// `"g:a[:v[:classifier]][@ext]"`, with templates.
+    fn string_notation(&self, p: &Project, s: &Tok) -> Notation {
+        let parts = split_notation(&s.text);
+        let mut exp: Vec<(String, Vec<String>)> = parts
+            .iter()
+            .map(|x| self.expand(p, x, s.interp, 0))
+            .collect();
+        if let Some(last) = exp.last_mut() {
+            if let Some(i) = last.0.find('@') {
+                last.0.truncate(i);
+            }
+        }
+        let raw = s.text.replace(ESCAPED_DOLLAR, "$");
+        // `group:artifact[:version[:classifier]][@ext]`: at most four parts.
+        let (g, a) = match (exp.first(), exp.get(1)) {
+            (Some(g), Some(a)) if exp.len() <= 4 => (g, a),
+            _ => {
+                return Notation::Coord {
+                    group: String::new(),
+                    artifact: raw.clone(),
+                    version: None,
+                    raw: raw.clone(),
+                    coord_reason: Some(format!("not group:artifact notation: {raw:?}")),
+                    source: DepSource::Declared,
+                };
+            }
+        };
+        let mut bad: Vec<String> = g.1.clone();
+        bad.extend(a.1.iter().cloned());
+        let coord_reason = (!bad.is_empty()).then(|| {
+            format!(
+                "group or artifact needs evaluation: {}",
+                bad.iter()
+                    .map(|b| format!("${{{b}}}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        });
+        let version = exp.get(2).filter(|v| !v.0.is_empty()).map(|(v, vbad)| {
+            if vbad.is_empty() {
+                let (c, reason) = version_constraint(v);
+                Versioned { raw: c.raw, reason }
+            } else {
+                Versioned {
+                    raw: parts
+                        .get(2)
+                        .cloned()
+                        .unwrap_or_default()
+                        .replace(ESCAPED_DOLLAR, "$"),
+                    reason: Some(format!(
+                        "version needs evaluation: {}",
+                        vbad.iter()
+                            .map(|b| format!("${{{b}}}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )),
+                }
+            }
+        });
+        Notation::Coord {
+            group: g.0.clone(),
+            artifact: a.0.clone(),
+            version,
+            raw,
+            coord_reason,
+            source: DepSource::Declared,
+        }
+    }
+
+    /// Map notation `group: 'g', name: 'a', version: 'v'` (Groovy `:`,
+    /// Kotlin `=`), spread over the call's arguments.
+    fn map_notation(&self, p: &Project, args: &[Vec<Tok>]) -> Option<Notation> {
+        let mut fields: HashMap<String, &[Tok]> = HashMap::new();
+        for a in args {
+            if let [k, sep, v @ ..] = a.as_slice() {
+                if k.kind == Kind::Ident && (sep.is_p(':') || sep.is_p('=')) {
+                    fields.insert(k.text.clone(), v);
+                }
+            }
+        }
+        let name = fields.get("name")?;
+        let get = |k: &str| -> Option<Result<String, String>> {
+            fields.get(k).map(|v| self.resolve_val(p, &val_of(v)))
+        };
+        let g = get("group").unwrap_or(Ok(String::new()));
+        let a = self.resolve_val(p, &val_of(name));
+        let raw = args
+            .iter()
+            .map(|a| text_of(a))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let coord_reason = match (&g, &a) {
+            (Ok(_), Ok(_)) => None,
+            (Err(e), _) | (_, Err(e)) => Some(format!("map notation needs evaluation: {e}")),
+        };
+        let version = get("version").map(|v| match v {
+            Ok(s) => {
+                let (c, reason) = version_constraint(&s);
+                Versioned { raw: c.raw, reason }
+            }
+            Err(e) => Versioned {
+                raw: fields
+                    .get("version")
+                    .map(|t| text_of(t))
+                    .unwrap_or_default(),
+                reason: Some(e),
+            },
+        });
+        Some(Notation::Coord {
+            group: g.clone().unwrap_or_default(),
+            artifact: a.clone().unwrap_or_else(|_| text_of(name)),
+            version,
+            raw,
+            coord_reason,
+            source: DepSource::Declared,
+        })
+    }
+
+    /// Effective group / version for `p`, with the reason a value could
+    /// not be found when a computed one was in the way.
+    fn coordinate_of(&self, p: &Project) -> (Option<String>, Option<String>, Vec<String>) {
+        let mut notes = Vec::new();
+        let script = self.scripts.get(p.script);
+        let facts = script.map(|s| &s.facts);
+        let root = self.root_project(&p.root);
+        let root_facts = root
+            .and_then(|r| self.scripts.get(r.script))
+            .map(|s| &s.facts);
+        let conventions = self.conventions_of(p.script);
+
+        let mut pick = |label: &str, cands: Vec<Option<&(Val, u32)>>| -> Option<String> {
+            for v in cands.into_iter().flatten() {
+                match self.resolve_val(p, &v.0) {
+                    Ok(s) if !s.is_empty() => return Some(s),
+                    Ok(_) => {}
+                    Err(e) => {
+                        if label == "group" {
+                            if let Some(g) = self.name_rule_group(p, &v.0) {
+                                return Some(g);
+                            }
+                        }
+                        notes.push(format!("{label} of {}: {e}", p.path));
+                    }
+                }
+            }
+            None
+        };
+        let conv_group: Vec<Option<&(Val, u32)>> = conventions
+            .iter()
+            .filter_map(|&c| self.scripts.get(c))
+            .map(|s| s.facts.group.as_ref())
+            .collect();
+        let conv_version: Vec<Option<&(Val, u32)>> = conventions
+            .iter()
+            .filter_map(|&c| self.scripts.get(c))
+            .map(|s| s.facts.version.as_ref())
+            .collect();
+        let not_root = root.is_some_and(|r| r.script != p.script);
+
+        let mut gc = vec![
+            facts.and_then(|f| f.pub_group.as_ref()),
+            facts.and_then(|f| f.group.as_ref()),
+        ];
+        gc.extend(conv_group);
+        gc.push(root_facts.and_then(|f| f.all_group.as_ref()));
+        let mut group = pick("group", gc);
+        if group.is_none() {
+            group = self.prop(p, &["GROUP", "group"], false);
+        }
+        if group.is_none() && not_root {
+            group = pick("group", vec![root_facts.and_then(|f| f.group.as_ref())]);
+        }
+
+        let mut vc = vec![
+            facts.and_then(|f| f.pub_version.as_ref()),
+            facts.and_then(|f| f.version.as_ref()),
+        ];
+        vc.extend(conv_version);
+        vc.push(root_facts.and_then(|f| f.all_version.as_ref()));
+        let mut version = pick("version", vc);
+        if version.is_none() {
+            version = self.prop(p, &["VERSION_NAME", "version"], false);
+        }
+        if version.is_none() && not_root {
+            version = pick("version", vec![root_facts.and_then(|f| f.version.as_ref())]);
+        }
+        (group, version, notes)
+    }
+
+    /// A computed group that names exactly one build-logic name rule
+    /// (`group = artifactGroup`, `x.getOrElse(artifactGroup)`): the rule
+    /// applied to the project name.
+    fn name_rule_group(&self, p: &Project, v: &Val) -> Option<String> {
+        let text = match v {
+            Val::Ref(r) | Val::Computed(r) => r.as_str(),
+            Val::Lit { .. } => return None,
+        };
+        let mut hits: Vec<&NameRule> = idents_of(text)
+            .filter_map(|id| self.name_rules.get(id))
+            .collect();
+        hits.dedup();
+        match hits.as_slice() {
+            [r] => r.apply(&p.name).filter(|g| !g.is_empty()),
+            _ => None,
+        }
+    }
+
+    /// Plugin ids a script applies, with `alias(libs.plugins.x)` resolved
+    /// through the catalog that serves `p`.
+    fn plugin_ids(&self, p: &Project, script: usize) -> Vec<String> {
+        let Some(sc) = self.scripts.get(script) else {
+            return Vec::new();
+        };
+        let mut ids = sc.facts.applied.clone();
+        for u in &sc.facts.plugins {
+            let Some(alias) = &u.alias else { continue };
+            let chain = ident_chain(alias);
+            if let (Some(cat), Some("plugins")) = (chain.first(), chain.get(1).map(String::as_str))
+            {
+                if let Some(pl) = self.catalog(p, cat).and_then(|c| {
+                    c.plugins
+                        .get(&alias_key(&chain.get(2..).unwrap_or(&[]).join(".")))
+                }) {
+                    ids.push(pl.id.clone());
+                }
+            }
+        }
+        ids
+    }
+
+    /// Whether `p` visibly publishes, from the publishing paths that reach
+    /// it: a publishing plugin or block in its script, an applied convention
+    /// or script plugin, or the root's `allprojects` / `subprojects` /
+    /// `configure(...)`. A path through an `if` / `else` / `when` branch is
+    /// conditional; a `configure(subprojects.filter { ... })` path that
+    /// visibly rules the project out does not reach it.
+    fn publishing_signal(&self, p: &Project) -> PubSignal {
+        let mut paths: Vec<Option<String>> = Vec::new();
+        let mut filtered: Vec<String> = Vec::new();
+        let mut app = false;
+        let mut scripts = self.var_scripts(p);
+        scripts.retain(|&s| {
+            self.root_project(&p.root)
+                .is_none_or(|r| r.script != s || r.script == p.script)
+        });
+        let mut reached: Vec<(usize, Option<String>)> =
+            scripts.iter().map(|&s| (s, None)).collect();
+        for &s in &scripts {
+            reached.extend(self.conventions_cond(s, None));
+        }
+        for (s, cond) in &reached {
+            paths.extend(self.direct_publishing(p, *s, cond));
+            app |= self
+                .plugin_ids(p, *s)
+                .iter()
+                .any(|i| APP_PLUGINS.contains(&i.as_str()));
+        }
+        if let Some(rf) = self
+            .root_project(&p.root)
+            .filter(|r| r.script != p.script)
+            .and_then(|r| self.scripts.get(r.script))
+            .map(|s| &s.facts)
+        {
+            if rf.all_publishing {
+                paths.push(None);
+            }
+            for (id, excl) in &rf.all_applied_filters {
+                if let Some(why) = self.excluded(p, excl) {
+                    filtered.push(why);
+                    continue;
+                }
+                let cond = rf
+                    .cond_applied
+                    .iter()
+                    .find(|(c, _)| c == id)
+                    .map(|(_, c)| c.clone());
+                if PUBLISH_PLUGINS.contains(&id.as_str()) {
+                    paths.push(cond.clone());
+                }
+                if let Some(&c) = self.conventions.get(id) {
+                    let mut via = vec![(c, cond.clone())];
+                    via.extend(self.conventions_cond(c, cond.clone()));
+                    for (s, cond) in &via {
+                        paths.extend(self.direct_publishing(p, *s, cond));
+                    }
+                }
+            }
+        }
+        if paths.iter().any(Option::is_none) {
+            return PubSignal {
+                publish: true,
+                app,
+                reason: None,
+            };
+        }
+        if paths.is_empty() {
+            filtered.sort();
+            filtered.dedup();
+            return PubSignal {
+                publish: false,
+                app,
+                reason: filtered.first().cloned(),
+            };
+        }
+        // Only conditional paths: settle the condition statically, or not at
+        // all.
+        let mut conds: Vec<String> = paths.into_iter().flatten().collect();
+        conds.sort();
+        conds.dedup();
+        let mut unknown = false;
+        let mut falses = Vec::new();
+        for c in &conds {
+            match self.eval_cond(p, c) {
+                Some((true, _)) => {
+                    return PubSignal {
+                        publish: true,
+                        app,
+                        reason: None,
+                    };
+                }
+                Some((false, why)) => falses.push(why),
+                None => unknown = true,
+            }
+        }
+        if !unknown {
+            return PubSignal {
+                publish: false,
+                app,
+                reason: Some(falses.join("; ")),
+            };
+        }
+        if looks_unpublished(&p.name) {
+            return PubSignal {
+                publish: false,
+                app,
+                reason: Some(format!(
+                    "publishing is applied only under `if ({})`, which is not evaluated, \
+                     and the project name {:?} names a test / docs / sample / benchmark project",
+                    conds.join(" | "),
+                    p.name
+                )),
+            };
+        }
+        PubSignal {
+            publish: true,
+            app,
+            reason: None,
+        }
+    }
+
+    /// The publishing paths that script `s` (reached under `cond`) adds: a
+    /// publishing block or plugin of its own.
+    fn direct_publishing(
+        &self,
+        p: &Project,
+        s: usize,
+        cond: &Option<String>,
+    ) -> Vec<Option<String>> {
+        let Some(sc) = self.scripts.get(s) else {
+            return Vec::new();
+        };
+        let f = &sc.facts;
+        let mut out = Vec::new();
+        if f.publishing_block {
+            out.push(if f.uncond_publishing_block {
+                cond.clone()
+            } else {
+                cond.clone().or_else(|| f.cond_publishing.clone())
+            });
+        }
+        for id in self.plugin_ids(p, s) {
+            if PUBLISH_PLUGINS.contains(&id.as_str()) {
+                out.push(cond.clone().or_else(|| own_cond(f, &id)));
+            }
+        }
+        out
+    }
+
+    /// Convention plugins applied by `script`, transitively, with the first
+    /// branch condition on the way (`None`: reached unconditionally; an
+    /// unconditional route wins over a conditional one).
+    fn conventions_cond(
+        &self,
+        script: usize,
+        cond: Option<String>,
+    ) -> Vec<(usize, Option<String>)> {
+        let mut best: HashMap<usize, Option<String>> = HashMap::new();
+        let mut order = Vec::new();
+        let mut frontier = vec![(script, cond, 0usize)];
+        while let Some((s, c, d)) = frontier.pop() {
+            if d > self.limits.max_indirection {
+                continue;
+            }
+            let Some(sc) = self.scripts.get(s) else {
+                continue;
+            };
+            for id in &sc.facts.applied {
+                let Some(&next) = self.conventions.get(id) else {
+                    continue;
+                };
+                let nc = c.clone().or_else(|| own_cond(&sc.facts, id));
+                let improves = match best.get(&next) {
+                    None => true,
+                    Some(Some(_)) => nc.is_none(),
+                    Some(None) => false,
+                };
+                if improves {
+                    if !best.contains_key(&next) {
+                        order.push(next);
+                    }
+                    best.insert(next, nc.clone());
+                    frontier.push((next, nc, d + 1));
+                }
+            }
+        }
+        order
+            .into_iter()
+            .map(|s| (s, best.get(&s).cloned().flatten()))
+            .collect()
+    }
+
+    /// Why `excl` rules project `p` out, if it does.
+    fn excluded(&self, p: &Project, excl: &[Excl]) -> Option<String> {
+        for e in excl {
+            match e {
+                Excl::Name(n) if *n == p.name => {
+                    return Some(
+                        "excluded by name from the publishing `configure(subprojects.filter { ... })`"
+                            .to_string(),
+                    );
+                }
+                Excl::NameRef(r) if self.consts.get(r) == Some(&p.name) => {
+                    return Some(format!(
+                        "excluded from the publishing `configure(subprojects.filter {{ ... }})` by `{r}`"
+                    ));
+                }
+                Excl::Set(set) => {
+                    let hit = self.name_sets.get(set).is_some_and(|elems| {
+                        elems.iter().any(|t| {
+                            plain_str(t)
+                                .or_else(|| self.consts.get(&t.text).cloned())
+                                .is_some_and(|n| n == p.name)
+                        })
+                    });
+                    if hit {
+                        return Some(format!(
+                            "listed in the build-logic name set `{set}`, which the publishing \
+                             `configure(subprojects.filter {{ ... }})` rules out"
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Settle a branch condition for `p`: `project.isX` / `isX` / `X` where
+    /// the settings include helper has a Boolean parameter `x` (JUnit's
+    /// `includeProject(name, mavenized = true)` behind `project.isMavenized`).
+    /// `None` when the condition is anything else.
+    fn eval_cond(&self, p: &Project, cond: &str) -> Option<(bool, String)> {
+        let c = cond.trim();
+        let c = c
+            .strip_prefix("project.")
+            .or_else(|| c.strip_prefix("this."))
+            .unwrap_or(c);
+        if c.is_empty() || !c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
+            return None;
+        }
+        let stem = c
+            .strip_prefix("is")
+            .filter(|r| r.starts_with(|ch: char| ch.is_ascii_uppercase()))
+            .unwrap_or(c);
+        let mut chars = stem.chars();
+        let param: String = chars
+            .next()
+            .map(|f| f.to_ascii_lowercase())
+            .into_iter()
+            .chain(chars)
+            .collect();
+        let settings = self
+            .settings
+            .get(&p.root)
+            .and_then(|&s| self.scripts.get(s))?;
+        let (path, flags, line) = settings
+            .facts
+            .helper_calls
+            .iter()
+            .find(|(path, _, _)| *path == p.path)?;
+        let &(_, v) = flags.iter().find(|(n, _)| *n == param)?;
+        let cite = format!("{}#L{line}", settings.file.path);
+        Some((
+            v,
+            format!(
+                "publishing is applied only under `if ({cond})`, and the settings include of {path} \
+                 leaves `{param}` {v} ({cite})"
+            ),
+        ))
+    }
+
+    /// Convention plugins applied by `script`, transitively, nearest first.
+    fn conventions_of(&self, script: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        let mut frontier = vec![(script, 0usize)];
+        while let Some((s, d)) = frontier.pop() {
+            if d > self.limits.max_indirection {
+                continue;
+            }
+            let Some(sc) = self.scripts.get(s) else {
+                continue;
+            };
+            for id in &sc.facts.applied {
+                if let Some(&c) = self.conventions.get(id) {
+                    if seen.insert(c) {
+                        out.push(c);
+                        frontier.push((c, d + 1));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The artifactId of `p`, whether it is exact, and the line that
+    /// declares it: the `POM_ARTIFACT_ID` property, the publication's
+    /// `artifactId` / `archivesName` in the project's script, or else the
+    /// settings line that names the project (`include(":x")`,
+    /// `project(":x").name = ...`, `rootProject.name = ...`).
+    fn artifact_of(&self, p: &Project) -> (String, bool, Option<Provenance>) {
+        if let Some(a) = self.prop(p, &["POM_ARTIFACT_ID"], true) {
+            let at_line = self
+                .prop_lines
+                .get(&p.dir)
+                .and_then(|(f, m)| m.get("POM_ARTIFACT_ID").map(|&l| at(f, l)));
+            return (a, false, at_line);
+        }
+        let sc = self.scripts.get(p.script);
+        let facts = sc.map(|s| &s.facts);
+        for v in [
+            facts.and_then(|f| f.pub_artifact.as_ref()),
+            facts.and_then(|f| f.archives_name.as_ref()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Ok(s) = self.resolve_val(p, &v.0) {
+                if !s.is_empty() {
+                    return (
+                        s,
+                        facts.is_some_and(|f| f.pub_exact),
+                        sc.map(|sc| at(sc.file, v.1)),
+                    );
+                }
+            }
+        }
+        (p.name.clone(), false, self.name_provenance(p))
+    }
+
+    /// The settings line that gives `p` its name, following the same order
+    /// as project discovery: a `project(path).name = ...` rename, the root
+    /// project's literal `rootProject.name`, then the `include` of its path.
+    /// `None` for a project no settings file names (a build file found with
+    /// no settings, or an include that needs evaluation).
+    fn name_provenance(&self, p: &Project) -> Option<Provenance> {
+        let sc = self
+            .settings
+            .get(&p.root)
+            .and_then(|&i| self.scripts.get(i))?;
+        let f = &sc.facts;
+        if let Some((_, _, l)) = f.renames.iter().find(|(path, ..)| *path == p.path) {
+            return Some(at(sc.file, *l));
+        }
+        if p.path == ":" {
+            return match (&f.root_name, f.root_name_line) {
+                (Some(Val::Lit { .. }), Some(l)) => Some(at(sc.file, l)),
+                _ => None,
+            };
+        }
+        if let Some((_, l)) = f.includes.iter().find(|(path, _)| *path == p.path) {
+            return Some(at(sc.file, *l));
+        }
+        // The fallbacks below match on a name or directory, not a project
+        // path. A bare leaf name names this project only when no other
+        // project of the same build shares it (`html/core` and
+        // `html/eap/core` are both `core`); the directory relative to the
+        // settings file is specific to it.
+        let rel = p
+            .dir
+            .strip_prefix(p.root.as_str())
+            .unwrap_or(&p.dir)
+            .trim_start_matches('/');
+        let rel = (!rel.is_empty()).then_some(rel);
+        let leaf_unique = !self
+            .projects
+            .iter()
+            .any(|o| o.root == p.root && o.dir != p.dir && o.name == p.name);
+        // An include helper (`module("integration/x")`, `includeProject("x")`):
+        // its first argument is the project path, or a directory whose last
+        // segment is the project name.
+        let calls: Vec<u32> = f
+            .helper_calls
+            .iter()
+            .filter(|(path, _, _)| {
+                *path == p.path
+                    || path.replace('/', ":") == p.path
+                    || rel.is_some_and(|r| path.trim_start_matches(':') == r)
+                    || (leaf_unique && path.rsplit([':', '/']).next() == Some(p.name.as_str()))
+            })
+            .map(|(_, _, l)| *l)
+            .collect();
+        if let [l] = calls.as_slice() {
+            return Some(at(sc.file, *l));
+        }
+        // A custom settings DSL (`+"ktor-server-core"`, `module(":x", "dir")`):
+        // the one line that holds the project's name (leaf unique), or else
+        // its directory, as a whole string literal.
+        let unique_line = |lit: &str| {
+            let quoted = [format!("\"{lit}\""), format!("'{lit}'")];
+            let mut hits = sc
+                .text
+                .lines()
+                .enumerate()
+                .filter(|(_, l)| quoted.iter().any(|q| l.contains(q.as_str())));
+            match (hits.next(), hits.next()) {
+                (Some((i, _)), None) => u32::try_from(i + 1).ok().map(|l| at(sc.file, l)),
+                _ => None,
+            }
+        };
+        let by_name = leaf_unique.then(|| unique_line(&p.name)).flatten();
+        by_name.or_else(|| rel.and_then(unique_line))
+    }
+}
+
+/// A non-empty Maven groupId / artifactId made only of the characters
+/// Maven accepts there (`[A-Za-z0-9_.-]`): a task group such as
+/// `"Coverage reports"` or an empty root-project name never is one.
+fn maven_id_part(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+fn ident_chain(toks: &[Tok]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut expect_ident = true;
+    for t in toks {
+        if expect_ident && t.kind == Kind::Ident {
+            out.push(t.text.clone());
+            expect_ident = false;
+        } else if !expect_ident && t.is_p('.') {
+            expect_ident = true;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Lowercase with `-`, `_` and `.` removed (project-accessor matching).
+fn loose(s: &str) -> String {
+    s.chars()
+        .filter(|c| !matches!(c, '-' | '_' | '.'))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Split a string notation on `:` outside `${...}` templates.
+fn split_notation(s: &str) -> Vec<String> {
+    let mut parts = vec![String::new()];
+    let mut depth = 0usize;
+    let mut prev = ' ';
+    for c in s.chars() {
+        if c == '{' && prev == '$' {
+            depth += 1;
+        } else if c == '}' && depth > 0 {
+            depth -= 1;
+        }
+        if c == ':' && depth == 0 {
+            parts.push(String::new());
+        } else if let Some(last) = parts.last_mut() {
+            last.push(c);
+        }
+        prev = c;
+        if parts.len() > 8 {
+            break;
+        }
+    }
+    parts
+}
+
+fn catalog_coord(l: &CatLib, raw: &str) -> Notation {
+    Notation::Coord {
+        group: l.group.clone(),
+        artifact: l.artifact.clone(),
+        version: l.version.clone(),
+        raw: raw.to_string(),
+        coord_reason: None,
+        source: DepSource::VersionCatalog,
+    }
+}
+
+fn unknown_alias(raw: &str) -> Notation {
+    Notation::Coord {
+        group: String::new(),
+        artifact: raw.to_string(),
+        version: None,
+        raw: raw.to_string(),
+        coord_reason: Some(format!("unknown catalog alias {raw}")),
+        source: DepSource::VersionCatalog,
+    }
+}
+
+fn plugin_coord(id: &str, version: Option<Versioned>, raw: &str, source: DepSource) -> Notation {
+    Notation::Coord {
+        group: id.to_string(),
+        artifact: format!("{id}.gradle.plugin"),
+        version,
+        raw: raw.to_string(),
+        coord_reason: None,
+        source,
+    }
+}
+
+/// Configurations of code-quality, coverage, documentation and API-check
+/// plugins: the tool's own classpath, never part of the artifact
+/// (lowercased).
+const TOOL_CONFIGS: &[&str] = &[
+    "checkstyle",
+    "pmd",
+    "pmdaux",
+    "spotbugs",
+    "spotbugsplugins",
+    "spotbugsslf4j",
+    "codenarc",
+    "jacocoagent",
+    "jacocoant",
+    "detekt",
+    "detektplugins",
+    "ktlint",
+    "ktlintruleset",
+    "ktlintreporter",
+    "errorprone",
+    "errorprone_javac",
+    "errorpronejavac",
+    "lintchecks",
+    "lintpublish",
+    "signature",
+    "forbiddenapis",
+    "pitest",
+    "japicmp",
+    "revapi",
+    "kover",
+    "asciidoctor",
+    "asciidoctorext",
+    "asciidoctorgems",
+    "antora",
+    "javadocclasspath",
+];
+
+/// Map a Gradle configuration name to a scope. Every known configuration is
+/// mapped explicitly: the core and plugin configurations, plus the source-set
+/// grammar `<sourceSet>{Implementation, Api, CompileOnly, CompileOnlyApi,
+/// RuntimeOnly, AnnotationProcessor}` (`commonMainApi`,
+/// `jvmMainImplementation`, `debugImplementation`, feature variants).
+/// Anything else is a configuration defined in build code (`osgiVerification`,
+/// a helper function called inside `dependencies {}`) and maps to
+/// [`Scope::Other`], never to compile.
+pub(crate) fn config_scope(config: &str, buildscript: bool, test_set: bool) -> Scope {
+    let c = config.to_lowercase();
+    if buildscript || c == "classpath" {
+        return Scope::Build;
+    }
+    if TOOL_CONFIGS.contains(&c.as_str()) || (c.starts_with("dokka") && c.ends_with("plugin")) {
+        return Scope::BuildPlugin;
+    }
+    if matches!(c.as_str(), "developmentonly" | "testanddevelopmentonly")
+        || c.starts_with("jmh")
+        || c.contains("benchmark")
+    {
+        return Scope::Dev;
+    }
+    if c.contains("test") || test_set {
+        return Scope::Test;
+    }
+    if c.contains("annotationprocessor")
+        || c.starts_with("kapt")
+        || c.starts_with("ksp")
+        || c == "corelibrarydesugaring"
+        || c.contains("compilerpluginclasspath")
+        || (c.starts_with("kotlin") && c.ends_with("classpath"))
+    {
+        return Scope::Build;
+    }
+    // Source-set suffixes keep their camel-case hump, so a custom `openapi`
+    // configuration is not read as `<open>Api`.
+    let suffix = |s: &str| c == s.to_lowercase() || config.ends_with(s);
+    if suffix("CompileOnly") || suffix("CompileOnlyApi") || c.starts_with("provided") {
+        return Scope::Provided;
+    }
+    if suffix("RuntimeOnly") || suffix("RuntimeClasspath") || c == "runtime" || c == "shadow" {
+        return Scope::Runtime;
+    }
+    if suffix("Implementation")
+        || suffix("Api")
+        || suffix("CompileClasspath")
+        || c == "compile"
+        // Conventional names for dependencies bundled into the artifact.
+        || matches!(c.as_str(), "embedded" | "shadowed" | "shaded" | "bundled")
+    {
+        return Scope::Compile;
+    }
+    if c == "optional" {
+        return Scope::Optional;
+    }
+    Scope::Other
+}
+
+/// The scope of a `gradle.lockfile` line: the most impact-relevant scope
+/// among the configurations it lists (`compileClasspath,testRuntimeClasspath`
+/// is compile). An empty list keeps the historical compile default.
+pub(crate) fn lock_scope(confs: &str, buildscript: bool) -> Scope {
+    if buildscript {
+        return Scope::Build;
+    }
+    confs
+        .split(',')
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(|c| config_scope(c, false, false))
+        .min_by_key(|&s| crate::query::scope_rank(crate::store::kebab(&s).as_str()))
+        .unwrap_or(Scope::Compile)
+}
+
+// ---------------------------------------------------------------- extract
+
+pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out: &mut Out<'_>) {
+    let limits = input.limits;
+    let mut g = Gradle {
+        limits,
+        scripts: Vec::new(),
+        settings: BTreeMap::new(),
+        conventions: HashMap::new(),
+        script_plugins: HashMap::new(),
+        props: HashMap::new(),
+        prop_lines: HashMap::new(),
+        catalogs: Vec::new(),
+        projects: Vec::new(),
+        included: Vec::new(),
+        name_rules: HashMap::new(),
+        name_sets: HashMap::new(),
+        consts: HashMap::new(),
+        top_consts: HashMap::new(),
+        budget: std::cell::Cell::new(EXPANSION_BUDGET),
+        cap_hit: std::cell::Cell::new(false),
+        root_of: HashMap::new(),
+        by_path: HashMap::new(),
+        by_name: HashMap::new(),
+        by_accessor: HashMap::new(),
+        by_leaf: HashMap::new(),
+    };
+    let mut build_scripts = Vec::new();
+    let mut lockfiles = Vec::new();
+    for (f, text) in files {
+        let b = basename(&f.path);
+        if b == "gradle.properties" {
+            g.props
+                .insert(dirname(&f.path).to_string(), parse_properties(text));
+            g.prop_lines
+                .insert(dirname(&f.path).to_string(), (*f, property_lines(text)));
+            continue;
+        }
+        if b.ends_with(".versions.toml") {
+            if let Some(c) = parse_catalog(f, text, input, out) {
+                g.catalogs.push(c);
+            }
+            continue;
+        }
+        if b.ends_with(".lockfile") {
+            lockfiles.push((*f, *text));
+            continue;
+        }
+        if b.ends_with(".kt") {
+            for (k, r) in scan_name_rules(text, limits.max_nesting) {
+                g.name_rules.entry(k).or_insert(r);
+            }
+            let (sets, consts, top) = scan_name_sets(text, limits.max_nesting);
+            for (k, v) in sets {
+                g.name_sets.entry(k).or_insert(v);
+            }
+            for (k, v) in consts {
+                g.consts.entry(k).or_insert(v);
+            }
+            // Two files giving one name different values: neither is used.
+            for (k, v) in top {
+                g.top_consts
+                    .entry(k)
+                    .and_modify(|old| {
+                        if old.as_deref() != Some(v.as_str()) {
+                            *old = None;
+                        }
+                    })
+                    .or_insert(Some(v));
+            }
+            continue;
+        }
+        let Some(kind) = script_kind(&f.path) else {
+            continue;
+        };
+        let kotlin = b.ends_with(".kts");
+        let facts = scan(
+            text,
+            kotlin,
+            kind == ScriptKind::Settings,
+            limits.max_nesting,
+        );
+        for (line, msg) in &facts.notes {
+            out.diag(
+                at(f, *line),
+                Severity::Info,
+                DiagCode::UnevaluatedExpression,
+                msg.clone(),
+            );
+        }
+        let idx = g.scripts.len();
+        match kind {
+            ScriptKind::Settings => {
+                let dir = dirname(&f.path).to_string();
+                for b in &facts.include_builds {
+                    if let Some(p) = join(&dir, b) {
+                        g.included.push(p);
+                    }
+                }
+                for (name, line, calls) in &facts.helpers {
+                    out.diag(
+                        at(f, *line),
+                        Severity::Info,
+                        DiagCode::UnevaluatedExpression,
+                        format!(
+                            "{calls} include(s) go through helper {name}(...); projects come from build files instead"
+                        ),
+                    );
+                }
+                g.settings.insert(dir, idx);
+            }
+            ScriptKind::Convention => {
+                let stem = b
+                    .strip_suffix(".gradle.kts")
+                    .or_else(|| b.strip_suffix(".gradle"))
+                    .unwrap_or(b);
+                g.conventions.insert(stem.to_string(), idx);
+            }
+            ScriptKind::ScriptPlugin => {
+                g.script_plugins.insert(f.path.clone(), idx);
+            }
+            ScriptKind::Build => build_scripts.push(idx),
+        }
+        g.scripts.push(Script {
+            file: f,
+            text,
+            facts,
+        });
+    }
+
+    // Projects.
+    for &s in &build_scripts {
+        let Some(sc) = g.scripts.get(s) else {
+            continue;
+        };
+        let dir = dirname(&sc.file.path).to_string();
+        let root = g.build_root(&dir);
+        let settings = g.settings_facts(&root);
+        let rel = if root.is_empty() {
+            dir.clone()
+        } else {
+            dir.strip_prefix(&root)
+                .unwrap_or("")
+                .trim_start_matches('/')
+                .to_string()
+        };
+        let path = settings
+            .and_then(|st| {
+                st.project_dirs.iter().find_map(|(p, d)| {
+                    (join(&root, d).as_deref() == Some(dir.as_str())).then(|| p.clone())
+                })
+            })
+            .unwrap_or_else(|| {
+                if rel.is_empty() {
+                    ":".to_string()
+                } else {
+                    format!(":{}", rel.replace('/', ":"))
+                }
+            });
+        let name = settings
+            .and_then(|st| {
+                st.renames
+                    .iter()
+                    .find_map(|(p, n, _)| (*p == path).then(|| n.clone()))
+            })
+            .or_else(|| {
+                (path == ":")
+                    .then(|| {
+                        settings.and_then(|st| match &st.root_name {
+                            Some(Val::Lit { text, .. }) => Some(text.clone()),
+                            _ => None,
+                        })
+                    })
+                    .flatten()
+            })
+            .unwrap_or_else(|| basename(&dir).to_string());
+        let mut role = classify_role(&sc.file.path);
+        if role == ModuleRole::Primary
+            && (g.included.iter().any(|inc| under(&dir, inc)) || basename(&root) == "buildSrc")
+        {
+            role = ModuleRole::BuildLogic;
+        }
+        g.projects.push(Project {
+            script: s,
+            dir,
+            root,
+            path,
+            name,
+            role,
+            module: None,
+            catalogs: HashMap::new(),
+        });
+    }
+
+    g.index_projects();
+
+    // Modules.
+    for i in 0..g.projects.len() {
+        let Some(p) = g.projects.get(i) else {
+            continue;
+        };
+        let Some(sc) = g.scripts.get(p.script) else {
+            continue;
+        };
+        let m = out.module(Module {
+            ecosystem: Ecosystem::Maven,
+            build_system: BuildSystem::Gradle,
+            path: p.dir.clone(),
+            manifest_path: sc.file.path.clone(),
+            name: Some(p.name.clone()),
+            role: p.role,
+            parent: None,
+            // The settings line that names the project (the build script,
+            // file-only, when no settings line does).
+            provenance: g.name_provenance(p).unwrap_or_else(|| sc.file.at(None)),
+        });
+        if let Some(p) = g.projects.get_mut(i) {
+            p.module = m;
+        }
+    }
+    for p in &g.projects {
+        if let (Some(m), Some(Some(r))) = (p.module, g.root_project(&p.root).map(|r| r.module)) {
+            out.set_parent(m, r);
+        }
+    }
+
+    // Publications. A build in which some project visibly publishes
+    // (publishing plugin or block, directly or through conventions) only
+    // publishes those projects; a build with no visible signal keeps the
+    // inferred coordinates, except for applications.
+    let signals: Vec<PubSignal> = g.projects.iter().map(|p| g.publishing_signal(p)).collect();
+    let mut build_publishes: HashSet<&str> = HashSet::new();
+    for (p, sig) in g.projects.iter().zip(&signals) {
+        if sig.publish {
+            build_publishes.insert(p.root.as_str());
+        }
+    }
+    let mut published: HashMap<usize, Coordinate> = HashMap::new();
+    let mut by_coord: HashMap<Coordinate, ModuleIdx> = HashMap::new();
+    for (i, p) in g.projects.iter().enumerate() {
+        let (Some(module), Some(sc)) = (p.module, g.scripts.get(p.script)) else {
+            continue;
+        };
+        let (group, version, notes) = g.coordinate_of(p);
+        let (artifact, exact, artifact_at) = g.artifact_of(p);
+        let multi = g
+            .projects
+            .iter()
+            .any(|q| q.root == p.root && q.dir != p.dir);
+        let is_root = p.path == ":";
+        if let Some(gr) = &group {
+            published.insert(i, maven_coord(gr, &artifact));
+        }
+        if p.role != ModuleRole::Primary || (is_root && multi) {
+            continue;
+        }
+        let sig = signals.get(i).cloned().unwrap_or(PubSignal {
+            publish: true,
+            app: false,
+            reason: None,
+        });
+        // A settled reason (a filter or condition that visibly rules the
+        // project out) is itself a publishing signal of the build.
+        if !sig.publish
+            && (sig.app || sig.reason.is_some() || build_publishes.contains(p.root.as_str()))
+        {
+            let why = match (&sig.reason, sig.app) {
+                (Some(r), _) => format!(": {r}"),
+                (None, true) => " is an application and applies no publishing plugin".to_string(),
+                (None, false) => {
+                    " applies no publishing plugin or block (other projects of this build do)"
+                        .to_string()
+                }
+            };
+            out.diag(
+                sc.file.at(None),
+                Severity::Info,
+                DiagCode::UnevaluatedExpression,
+                format!("project {}{why}; no publication", p.path),
+            );
+            continue;
+        }
+        let Some(group) = group else {
+            for n in notes {
+                out.diag(
+                    sc.file.at(None),
+                    Severity::Info,
+                    DiagCode::UnevaluatedExpression,
+                    n,
+                );
+            }
+            out.diag(
+                sc.file.at(None),
+                Severity::Info,
+                DiagCode::UnevaluatedExpression,
+                format!("no static group for project {}; no publication", p.path),
+            );
+            continue;
+        };
+        if !maven_id_part(&group) || !maven_id_part(&artifact) {
+            out.diag(
+                sc.file.at(None),
+                Severity::Info,
+                DiagCode::UnevaluatedExpression,
+                format!(
+                    "project {} has no valid Maven coordinate ({group:?}:{artifact:?}); no publication",
+                    p.path
+                ),
+            );
+            continue;
+        }
+        let coord = maven_coord(&group, &artifact);
+        for n in notes.iter().filter(|n| n.starts_with("group of")) {
+            out.diag(
+                sc.file.at(None),
+                Severity::Warn,
+                DiagCode::UnevaluatedExpression,
+                format!("{n}; published as {coord} through a fallback group, which may be wrong"),
+            );
+        }
+        by_coord.entry(coord.clone()).or_insert(module);
+        out.publication(Publication {
+            module,
+            coordinate: coord,
+            version,
+            confidence: if exact {
+                Confidence::Exact
+            } else {
+                Confidence::Inferred
+            },
+            // The line that declares the artifactId (TODO: a project that no
+            // settings file names, or whose include needs evaluation, still
+            // cites its build file without a line).
+            provenance: artifact_at.unwrap_or_else(|| sc.file.at(None)),
+        });
+    }
+
+    // Dependencies.
+    let shape_of = |sc: &Script<'_>| {
+        super::gradle_published::shape(sc.text, sc.file.path.ends_with(".kts"), limits.max_nesting)
+    };
+    // Each project script's shape, read once. A cross-project block in any
+    // other project script of the same build (`subprojects {}` of an
+    // intermediate parent, `project(":x") {}` or `configure(...) {}` from
+    // anywhere) may apply plugins to, or rewrite the publication of, a
+    // project: every project of that build loses its rule-based verdicts.
+    // The settings script's `gradle.allprojects {}` / `beforeProject {}`
+    // counts too.
+    let shapes: HashMap<usize, super::gradle_published::Shape> = g
+        .projects
+        .iter()
+        .map(|p| p.script)
+        .chain(g.settings.values().copied())
+        .filter_map(|i| g.scripts.get(i).map(|sc| (i, shape_of(sc))))
+        .collect();
+    let cross_scripts: Vec<(&str, usize)> = g
+        .projects
+        .iter()
+        .filter(|p| shapes.get(&p.script).is_some_and(|sh| sh.cross_project))
+        .map(|p| (p.root.as_str(), p.script))
+        .chain(
+            g.settings
+                .iter()
+                .filter(|(_, i)| {
+                    shapes
+                        .get(i)
+                        .is_some_and(|sh| sh.cross_project || sh.rewrites)
+                })
+                .map(|(root, i)| (root.as_str(), *i)),
+        )
+        .collect();
+    for p in &g.projects {
+        let (Some(module), Some(sc)) = (p.module, g.scripts.get(p.script)) else {
+            continue;
+        };
+        let f = sc.file;
+        // Published form (agent-tools §5.1): the project's precondition and
+        // its own script's shape. Every input is in this snapshot.
+        let own_shape = shapes.get(&p.script).cloned().unwrap_or_default();
+        let root_cross = cross_scripts
+            .iter()
+            .any(|(root, i)| *root == p.root && *i != p.script);
+        let mut ids = g.plugin_ids(p, p.script);
+        // A catalog alias that names no catalog plugin is an unknown plugin.
+        let aliases = sc
+            .facts
+            .plugins
+            .iter()
+            .filter(|u| u.alias.is_some())
+            .count();
+        if ids.len() < sc.facts.applied.len() + aliases {
+            ids.push("<unresolved plugin alias>".into());
+        }
+        let pre = super::gradle_published::precondition(
+            &ids,
+            !g.conventions_of(p.script).is_empty(),
+            !sc.facts.apply_from.is_empty(),
+            root_cross,
+            &own_shape,
+        );
+        // Plugins.
+        for u in &sc.facts.plugins {
+            let note = |out: &mut Out<'_>, n: &Notation| {
+                emit(
+                    out,
+                    &g,
+                    module,
+                    n,
+                    Scope::Build,
+                    f,
+                    u.line,
+                    &published,
+                    &by_coord,
+                    None,
+                )
+            };
+            if let Some(alias) = &u.alias {
+                let chain = ident_chain(alias);
+                if let (Some(cat_name), Some("plugins")) =
+                    (chain.first(), chain.get(1).map(String::as_str))
+                {
+                    let raw = chain.join(".");
+                    match g.catalog(p, cat_name).and_then(|c| {
+                        c.plugins
+                            .get(&alias_key(&chain.get(2..).unwrap_or(&[]).join(".")))
+                    }) {
+                        Some(pl) => {
+                            let n = plugin_coord(
+                                &pl.id,
+                                pl.version.clone(),
+                                &raw,
+                                DepSource::VersionCatalog,
+                            );
+                            note(out, &n);
+                        }
+                        None => {
+                            out.diag(
+                                at(f, u.line),
+                                Severity::Warn,
+                                DiagCode::UnknownCatalogAlias,
+                                format!("{raw} is not in a catalog"),
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
+            let Some(id) = &u.id else {
+                continue;
+            };
+            if !id.contains('.') || g.conventions.contains_key(id) {
+                continue; // core or in-repo convention plugin
+            }
+            let version = u.version.as_ref().map(|v| match g.resolve_val(p, v) {
+                Ok(s) => {
+                    let (c, reason) = version_constraint(&s);
+                    Versioned { raw: c.raw, reason }
+                }
+                Err(e) => Versioned {
+                    raw: match v {
+                        Val::Lit { text, .. } => text.clone(),
+                        Val::Ref(r) | Val::Computed(r) => r.clone(),
+                    },
+                    reason: Some(e),
+                },
+            });
+            let n = plugin_coord(id, version, &format!("id({id:?})"), DepSource::Declared);
+            note(out, &n);
+        }
+        // Declarations, then those of applied convention plugins (cited
+        // in the convention file), then the build root's cross-project
+        // blocks that reach this project (cited in the root script). The
+        // root keeps the blocks that include itself, and those that reach
+        // no project found in the build (never dropped for want of one).
+        let root = g.root_project(&p.root).filter(|r| r.script != p.script);
+        let is_root = g
+            .root_project(&p.root)
+            .is_some_and(|r| r.script == p.script);
+        let reaches_other = |sp: &Spread| {
+            g.projects.iter().any(|q| {
+                q.root == p.root
+                    && q.script != p.script
+                    && q.module.is_some()
+                    && g.excluded(q, &sp.excl).is_none()
+            })
+        };
+        let mut sources: Vec<&Script<'_>> = vec![sc];
+        sources.extend(
+            g.conventions_of(p.script)
+                .into_iter()
+                .filter_map(|c| g.scripts.get(c)),
+        );
+        let own = sources.iter().flat_map(|s| {
+            s.facts
+                .deps
+                .iter()
+                .filter(move |d| {
+                    !(is_root && s.file.path == sc.file.path)
+                        || d.spread
+                            .as_ref()
+                            .is_none_or(|sp| sp.with_self || !reaches_other(sp))
+                })
+                .map(move |d| (d, s.file))
+        });
+        let inherited = root
+            .and_then(|r| g.scripts.get(r.script))
+            .into_iter()
+            .flat_map(|rs| {
+                rs.facts
+                    .deps
+                    .iter()
+                    .filter(|d| {
+                        d.spread
+                            .as_ref()
+                            .is_some_and(|sp| g.excluded(p, &sp.excl).is_none())
+                    })
+                    .map(move |d| (d, rs.file))
+            });
+        for (d, f) in own.chain(inherited) {
+            let scope = config_scope(&d.config, d.buildscript, d.test_set);
+            let mut ns: Vec<(Notation, Scope)> = Vec::new();
+            let mut notes: Vec<(DiagCode, String)> = Vec::new();
+            if scope == Scope::Other {
+                notes.push((
+                    DiagCode::UnevaluatedExpression,
+                    format!(
+                        "configuration {:?} is not a known Gradle configuration (defined in build code?); scope other",
+                        d.config
+                    ),
+                ));
+            }
+            let is_map = d.args.first().is_some_and(|a| {
+                matches!(a.as_slice(), [k, sep, ..] if k.kind == Kind::Ident && (sep.is_p(':') || sep.is_p('=')))
+            });
+            if is_map {
+                if let Some(n) = g.map_notation(p, &d.args) {
+                    ns.push((n, scope));
+                }
+            } else {
+                for a in &d.args {
+                    // Kotlin named / trailing lambda args are not notations.
+                    if a.first().is_some_and(|t| t.is_p('{')) {
+                        continue;
+                    }
+                    g.interpret(p, a, scope, 0, &mut ns, &mut notes);
+                }
+            }
+            for (code, msg) in notes {
+                let sev = if code == DiagCode::UnevaluatedExpression {
+                    Severity::Info
+                } else {
+                    Severity::Warn
+                };
+                out.diag(at(f, d.line), sev, code, msg);
+            }
+            let verdict = match &pre {
+                _ if d.buildscript || d.test_set => None,
+                None => None,
+                // A row from a convention plugin or the root's
+                // cross-project block: the precondition already failed.
+                Some(_) if f.path != sc.file.path => Some(Published::unchecked(
+                    crate::model::published_why::CONVENTION_PLUGIN,
+                    Vec::new(),
+                )),
+                Some(pre) => {
+                    super::gradle_published::row_verdict(pre, &own_shape, &d.config, d.line)
+                }
+            };
+            for (n, s) in ns {
+                // Platform rows keep today's verdict (`not_computed`).
+                let v = verdict.clone().filter(|_| s != Scope::Import);
+                emit(out, &g, module, &n, s, f, d.line, &published, &by_coord, v);
+            }
+        }
+    }
+
+    // Lockfiles.
+    for (f, text) in lockfiles {
+        let dir = dirname(&f.path);
+        let Some(module) = g
+            .projects
+            .iter()
+            .find(|p| p.dir == dir)
+            .and_then(|p| p.module)
+        else {
+            out.diag(
+                f.at(None),
+                Severity::Info,
+                DiagCode::ParseError,
+                "lockfile outside any Gradle project".into(),
+            );
+            continue;
+        };
+        let buildscript = basename(&f.path).starts_with("buildscript");
+        for (n, line) in text.lines().enumerate() {
+            let line_no = u32::try_from(n + 1).unwrap_or(u32::MAX);
+            let l = line.trim();
+            if l.is_empty() || l.starts_with('#') || l.starts_with("empty=") {
+                continue;
+            }
+            let (gav, confs) = l.split_once('=').unwrap_or((l, ""));
+            let mut it = gav.split(':');
+            let (Some(gr), Some(a), Some(v)) = (it.next(), it.next(), it.next()) else {
+                out.diag(
+                    at(f, line_no),
+                    Severity::Warn,
+                    DiagCode::ParseError,
+                    format!("not a g:a:v lock line: {l:?}"),
+                );
+                continue;
+            };
+            let scope = lock_scope(confs, buildscript);
+            let coord = maven_coord(gr, a);
+            let target = match by_coord.get(&coord) {
+                Some(&m) if m != module => Resolution::InternalResolved { module: m },
+                _ => Resolution::Pending,
+            };
+            let mut d = dep(
+                module,
+                coord,
+                format!("{gr}:{a}"),
+                None,
+                scope,
+                DepSource::Locked,
+                target,
+                at(f, line_no),
+            );
+            d.locked_version = Some(v.to_string());
+            out.dependency(d);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit(
+    out: &mut Out<'_>,
+    g: &Gradle<'_>,
+    module: ModuleIdx,
+    n: &Notation,
+    scope: Scope,
+    f: &SourceFile,
+    line: u32,
+    published: &HashMap<usize, Coordinate>,
+    by_coord: &HashMap<Coordinate, ModuleIdx>,
+    verdict: Option<Published>,
+) {
+    match n {
+        Notation::Coord {
+            group,
+            artifact,
+            version,
+            raw,
+            coord_reason,
+            source,
+        } => {
+            let constraint = version.as_ref().map(|v| Constraint {
+                raw: v.raw.clone(),
+                parsed: v.reason.is_none(),
+            });
+            let capped = coord_reason
+                .iter()
+                .chain(version.iter().filter_map(|v| v.reason.as_ref()))
+                .any(|r| r.contains(EXPANSION_CAP));
+            if capped {
+                out.diag(
+                    at(f, line),
+                    Severity::Warn,
+                    DiagCode::DepthCap,
+                    format!("{raw}: template expansion hit the work or length cap"),
+                );
+            }
+            if let (Some(v), None) = (version, coord_reason) {
+                if let Some(r) = &v.reason {
+                    out.diag(
+                        at(f, line),
+                        Severity::Info,
+                        DiagCode::UnevaluatedExpression,
+                        format!("{group}:{artifact}: {r}"),
+                    );
+                }
+            }
+            let (coordinate, target) = match coord_reason {
+                Some(reason) => (
+                    if group.is_empty() {
+                        Coordinate::new(Ecosystem::Maven, artifact)
+                    } else {
+                        maven_coord(group, artifact)
+                    },
+                    Resolution::Unresolved {
+                        reason: reason.clone(),
+                    },
+                ),
+                None => {
+                    let c = maven_coord(group, artifact);
+                    let t = match by_coord.get(&c) {
+                        Some(&m) if m != module => Resolution::InternalResolved { module: m },
+                        _ => Resolution::Pending,
+                    };
+                    (c, t)
+                }
+            };
+            let mut d = dep(
+                module,
+                coordinate,
+                raw.clone(),
+                constraint,
+                scope,
+                *source,
+                target,
+                at(f, line),
+            );
+            d.published = verdict;
+            out.dependency(d);
+        }
+        Notation::Project { target, raw } => {
+            let (coordinate, resolution) =
+                match target.and_then(|t| g.projects.get(t).map(|p| (t, p))) {
+                    Some((t, tp)) => {
+                        let c = published.get(&t).cloned().unwrap_or_else(|| {
+                            Coordinate::new(
+                                Ecosystem::Maven,
+                                &format!("{}{}", basename(&tp.root), tp.path),
+                            )
+                        });
+                        match tp.module {
+                            Some(m) => (c, Resolution::InternalResolved { module: m }),
+                            None => (c, Resolution::Pending),
+                        }
+                    }
+                    None => (
+                        Coordinate::new(Ecosystem::Maven, raw),
+                        Resolution::Unresolved {
+                            reason: format!("{raw} matches no project in this build"),
+                        },
+                    ),
+                };
+            if matches!(resolution, Resolution::InternalResolved { module: m } if m == module) {
+                return;
+            }
+            let mut d = dep(
+                module,
+                coordinate,
+                raw.clone(),
+                None,
+                scope,
+                DepSource::Declared,
+                resolution,
+                at(f, line),
+            );
+            d.published = verdict;
+            out.dependency(d);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::normalize_path;
+    use super::*;
+
+    fn ids(toks: &[Tok]) -> Vec<&str> {
+        toks.iter().map(|t| t.text.as_str()).collect()
+    }
+
+    #[test]
+    fn lexer_handles_strings_templates_and_comments() {
+        let src = "// c\n/* a /* b */ x */ api(\"g:a:${v(\"x\")}\") 'lit$' \"\\$no\" `java-library` 1.2\n";
+        let t = lex(src, true, 8);
+        assert_eq!(
+            ids(&t),
+            [
+                "api",
+                "(",
+                "g:a:${v(\"x\")}",
+                ")",
+                "lit$",
+                "\u{E000}no",
+                "java-library",
+                "1.2"
+            ]
+        );
+        assert!(t[2].interp && !t[4].interp);
+        assert_eq!(t[0].line, 2);
+        // Groovy does not nest block comments.
+        let g = lex("/* a /* b */ x", false, 8);
+        assert_eq!(ids(&g), ["x"]);
+        // Never panics on truncated input.
+        let src = "dependencies { implementation(\"a:b:${x}\") '''q''' \"\"\"r\"\"\" }";
+        for i in 0..=src.len() {
+            if let Some(s) = src.get(..i) {
+                let toks = lex(s, true, 8);
+                let _ = matching(&toks);
+                let _ = scan(s, true, false, 8);
+                let _ = scan(s, false, true, 8);
+            }
+        }
+    }
+
+    #[test]
+    fn split_notation_respects_templates() {
+        assert_eq!(split_notation("g:a:${x:y}"), ["g", "a", "${x:y}"]);
+        assert_eq!(split_notation("g:a"), ["g", "a"]);
+    }
+
+    #[test]
+    fn scope_from_configuration_names() {
+        assert_eq!(config_scope("implementation", false, false), Scope::Compile);
+        assert_eq!(config_scope("api", false, false), Scope::Compile);
+        assert_eq!(
+            config_scope("testImplementation", false, false),
+            Scope::Test
+        );
+        assert_eq!(
+            config_scope("androidTestImplementation", false, false),
+            Scope::Test
+        );
+        assert_eq!(config_scope("compileOnly", false, false), Scope::Provided);
+        assert_eq!(config_scope("runtimeOnly", false, false), Scope::Runtime);
+        assert_eq!(config_scope("kapt", false, false), Scope::Build);
+        assert_eq!(config_scope("ksp", false, false), Scope::Build);
+        assert_eq!(
+            config_scope("annotationProcessor", false, false),
+            Scope::Build
+        );
+        assert_eq!(config_scope("classpath", true, false), Scope::Build);
+        assert_eq!(config_scope("implementation", false, true), Scope::Test);
+        // Legacy and source-set configurations.
+        assert_eq!(config_scope("compile", false, false), Scope::Compile);
+        assert_eq!(config_scope("testCompile", false, false), Scope::Test);
+        assert_eq!(config_scope("commonMainApi", false, false), Scope::Compile);
+        assert_eq!(
+            config_scope("jvmMainImplementation", false, false),
+            Scope::Compile
+        );
+        assert_eq!(
+            config_scope("debugImplementation", false, false),
+            Scope::Compile
+        );
+        assert_eq!(
+            config_scope("compileOnlyApi", false, false),
+            Scope::Provided
+        );
+        assert_eq!(
+            config_scope("jvmMainCompileOnly", false, false),
+            Scope::Provided
+        );
+        assert_eq!(
+            config_scope("providedCompile", false, false),
+            Scope::Provided
+        );
+        assert_eq!(config_scope("runtime", false, false), Scope::Runtime);
+        assert_eq!(config_scope("shadow", false, false), Scope::Runtime);
+        assert_eq!(config_scope("shadowed", false, false), Scope::Compile);
+        assert_eq!(config_scope("optional", false, false), Scope::Optional);
+        assert_eq!(config_scope("testFixturesApi", false, false), Scope::Test);
+        // Tooling and development-only configurations are never compile.
+        for tool in [
+            "checkstyle",
+            "pmd",
+            "spotbugsPlugins",
+            "jacocoAgent",
+            "detektPlugins",
+        ] {
+            assert_eq!(
+                config_scope(tool, false, false),
+                Scope::BuildPlugin,
+                "{tool}"
+            );
+        }
+        assert_eq!(
+            config_scope("dokkaHtmlPlugin", false, false),
+            Scope::BuildPlugin
+        );
+        assert_eq!(config_scope("developmentOnly", false, false), Scope::Dev);
+        assert_eq!(config_scope("jmh", false, false), Scope::Dev);
+        assert_eq!(config_scope("jmhImplementation", false, false), Scope::Dev);
+        // Configurations defined in build code are not guessed.
+        for custom in ["osgiVerification", "openapi", "javaagent", "myHelper"] {
+            assert_eq!(config_scope(custom, false, false), Scope::Other, "{custom}");
+        }
+    }
+
+    #[test]
+    fn lockfile_scope_takes_the_strongest_configuration() {
+        assert_eq!(
+            lock_scope("compileClasspath,testRuntimeClasspath", false),
+            Scope::Compile
+        );
+        assert_eq!(lock_scope("runtimeClasspath", false), Scope::Runtime);
+        assert_eq!(
+            lock_scope("testCompileClasspath,testRuntimeClasspath", false),
+            Scope::Test
+        );
+        assert_eq!(lock_scope("checkstyle", false), Scope::BuildPlugin);
+        assert_eq!(lock_scope("osgiVerification", false), Scope::Other);
+        assert_eq!(lock_scope("", false), Scope::Compile);
+        assert_eq!(lock_scope("compileClasspath", true), Scope::Build);
+    }
+
+    #[test]
+    fn script_kinds_from_paths() {
+        assert_eq!(script_kind("build.gradle.kts"), Some(ScriptKind::Build));
+        assert_eq!(script_kind("a/build.gradle"), Some(ScriptKind::Build));
+        assert_eq!(script_kind("settings.gradle"), Some(ScriptKind::Settings));
+        assert_eq!(
+            script_kind("junit-bom/junit-bom.gradle.kts"),
+            Some(ScriptKind::Build)
+        );
+        assert_eq!(
+            script_kind("build-logic/src/main/kotlin/okhttp.base-conventions.gradle.kts"),
+            Some(ScriptKind::Convention)
+        );
+        assert_eq!(
+            script_kind("gradle/publish.gradle"),
+            Some(ScriptKind::ScriptPlugin)
+        );
+        assert_eq!(script_kind("x/y.settings.gradle.kts"), None);
+        assert_eq!(script_kind("pom.xml"), None);
+    }
+
+    #[test]
+    fn properties_parse() {
+        let p = parse_properties("# c\nGROUP=com.x\nVERSION_NAME : 1.0\nlong=a\\\n  b\n!bang\n");
+        assert_eq!(p.get("GROUP").map(String::as_str), Some("com.x"));
+        assert_eq!(p.get("VERSION_NAME").map(String::as_str), Some("1.0"));
+        assert_eq!(p.get("long").map(String::as_str), Some("ab"));
+        assert_eq!(p.len(), 3);
+    }
+
+    #[test]
+    fn normalize_helpers() {
+        assert_eq!(normalize_path("a/./b/../c").as_deref(), Some("a/c"));
+        assert_eq!(normalize_path("../x"), None);
+        assert_eq!(
+            loose("mockwebserver3-junit5"),
+            loose("mockwebserver3Junit5")
+        );
+        assert_eq!(alias_key("okhttp-client"), alias_key("okhttp.client"));
+        assert_eq!(alias_key("kotlin_stdLib"), "kotlin.stdlib");
+    }
+}

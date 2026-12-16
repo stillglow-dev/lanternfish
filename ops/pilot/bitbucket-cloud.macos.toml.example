@@ -1,0 +1,99 @@
+# Single-workspace Bitbucket Cloud deployment for the native macOS install:
+# everything under /opt/lanternfish. Fill the markers and save as
+# /opt/lanternfish/etc/lanternfish.toml. This is the
+# bitbucket-cloud.toml.example form (Compose, amd64) with the macOS paths,
+# [log] file and pid_file, and expires_at on both identities. Keep the two
+# in step. Token files are named by path only; create them 0600 under
+# /opt/lanternfish/etc/secrets/, owned by the service user; secrets/,
+# var/log and var/run are 0700 and owned by the service user.
+data_dir = "/opt/lanternfish/var/data"
+roles = ["sync", "index", "serve"]
+
+# The daemon opens its own log and writes its pid; newsyslog rotates by them.
+# Both directories belong to the service user.
+[log]
+file = "/opt/lanternfish/var/log/lanternfish.log"
+pid_file = "/opt/lanternfish/var/run/lanternfish.pid"
+
+[serve]
+listen = "0.0.0.0:18765"
+transport = "tls"
+
+[serve.tls]
+cert_file = "/opt/lanternfish/etc/tls.crt"
+key_file = "/opt/lanternfish/etc/secrets/tls.key"
+
+[serve.ui]
+enabled = true
+# Use the host and port users open in their browsers. With the direct
+# listener, include :18765 (e.g. search.example.test:18765).
+# Use that same public address for the OIDC audience and redirect URI.
+public_url = "https://<PUBLIC_HOST>"
+
+[serve.ui.oidc]
+client_id = "<UI_CLIENT_ID>"
+client_secret = "file:/opt/lanternfish/etc/secrets/ui-client.secret"
+scopes = ["openid", "profile", "<UI_AUDIENCE_SCOPE>"]
+
+# ---------------------------------------------------------------------------
+# Ranked order (on in this template; D53:
+# the profile stays `auto`, so `profile` is not set). `enabled` is already
+# true by default. Under `auto`, the strict/open label on ranked answers can
+# change when a repository the reader cannot see becomes searchable: guide
+# §4.5, "Ranked order on the search page", and §3.5. `profile = "strict"`
+# removes that signal; changing it is an operator decision.
+[serve.rank]
+default_order = "rank"
+
+[ops]
+listen = "127.0.0.1:18766"
+token = "file:/opt/lanternfish/etc/secrets/ops.token"
+
+[auth]
+mode = "oidc"
+
+[auth.oidc]
+issuer = "<IDP_ISSUER_URL>"
+audience = "https://<PUBLIC_HOST>/mcp"
+resource = "https://<PUBLIC_HOST>/mcp"
+principal_claim = "<PRINCIPAL_CLAIM>"
+principal_prefix = "oidc:"
+require_claims = { groups = { contains = "<ACCESS_GROUP>" } }
+# For an IdP with a private CA, install its PEM bundle and set ca_file.
+
+[[host]]
+id = "bbc"
+kind = "bbc"
+base_url = "https://api.bitbucket.org"
+webhooks = false
+
+[host.sync_identity]
+# API token belonging to a dedicated workspace administrator.
+cred_kind = "api_token"
+secret = "file:/opt/lanternfish/etc/secrets/bbc-perms.token"
+# The expiry chosen when the token was created, YYYY-MM-DD. Bitbucket does not
+# report it, so this is how the daemon warns before it lapses.
+expires_at = "<PERMS_TOKEN_EXPIRES>"
+
+[host.bbc]
+workspaces = ["<WORKSPACE_SLUG>"]
+workspace_uuids = { "<WORKSPACE_SLUG>" = "<WORKSPACE_UUID>" }
+
+[host.bbc.inventory_identity]
+# Free-tier inventory and Git fetch use a separate read credential.
+cred_kind = "api_token"
+secret = "file:/opt/lanternfish/etc/secrets/bbc-inventory.token"
+expires_at = "<INVENTORY_TOKEN_EXPIRES>"
+
+# Repeat this block once per initial user. Supply the stable claim used by
+# both UI and agent clients and the verified Bitbucket account UUID in braces.
+[[principal]]
+id = "oidc:<PRINCIPAL_CLAIM_VALUE>"
+links = { bbc = { id = "<BITBUCKET_ACCOUNT_UUID>" } }
+
+[perms]
+repo_sweep_interval_s = 300
+max_staleness_s = 14400
+
+[index]
+disk_floor_gb = <DISK_FLOOR_GB>

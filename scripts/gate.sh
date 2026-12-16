@@ -1,0 +1,1000 @@
+#!/usr/bin/env bash
+# The merge gate, one run at a time on a machine.
+#
+#   scripts/gate.sh [--full] [--stale-ok] [<commit>]
+#                                         gate a commit (default: HEAD)
+#   scripts/gate.sh --plan [<commit>]     say what a gate of it would run
+#   scripts/gate.sh --status              who holds the gate, the last verdicts
+#   scripts/gate.sh --clean               delete the gate's build cache
+#
+# It gates a commit, not a working tree: commit first. The commit is
+# checked out in the gate's own worktree and built into the gate's own
+# target directory, so every gate on the machine shares one build cache and
+# a lane's own cache is not needed for it. Only one gate runs at a time;
+# a second caller waits its turn and then runs.
+#
+# What runs depends on what the commit changes against its merge base with
+# main (D58). Gate the commit that merges, so the base is main's tip.
+#
+#   only docs/ and top-level *.md     the path and licence checks, and the
+#                                     daemon crate's tests, which hold the
+#                                     documentation checks
+#   only eval/, ops/, scripts/        the same, the test files of the changed
+#                                     directory, and the tests of the one
+#                                     other crate that reads it
+#   crates/<name>/                    fmt, clippy on the whole workspace, and
+#                                     the tests of each changed crate and of
+#                                     every crate that depends on it
+#   anything else (Cargo.toml,        the full gate: fmt, clippy, every
+#   Cargo.lock, the toolchain,        workspace test, every eval/ops/scripts
+#   fixtures/, ...), or --full        test file, the path and licence checks
+#
+# A change to a crate everything depends on is therefore a full gate by
+# itself. The gate also runs in full when no full gate has passed in the
+# last LF_GATE_FULL_EVERY_H hours, so a scoped gate's blind spot is bounded.
+# All steps run even when an earlier one fails, except that tests are
+# skipped when clippy fails.
+#
+# Tests run in parallel under cargo-nextest (D65), with the groups of
+# .config/nextest.toml for the tests that must run alone, and the doctests
+# under cargo test --doc. Without cargo-nextest on PATH the gate runs
+# cargo test, one program after another, and its verdict says so.
+#
+# The slow set, four seeded fuzz and differential test programs, runs in
+# every full gate. A scoped gate runs a program of the set only when the
+# change touches what it exercises (the SLOW table below) and names what it
+# left to the full gate in its verdict.
+#
+# A docs re-check: when an ancestor X of the commit has a GATE PASS of its
+# own on this machine, the commit adds only merges of main to X, and the
+# files that differ between X and the commit are all under docs/ or
+# top-level *.md, the gate runs fmt, the documentation scope and the path
+# and licence checks, and says "docs re-check of X". X's pass must have been
+# measured against the same base branch, not under --stale-ok, and must
+# have run everything the commit's own plan would run; the gate keeps that
+# record beside each pass (proof/). A pass that was itself a docs re-check
+# is never the X of another.
+#
+# Between a pass and its merge: the lock is released at the verdict, and
+# the session that passed fast-forwards main a moment later. A run that
+# starts in that moment would be stale seconds after it began. So a run
+# that gets the lock looks at the newest verdict: when it is a GATE PASS,
+# less than LF_GATE_FF_GRACE_S old, of a commit that contains main's tip
+# and is not on main yet, and the run's own commit does not contain it, the
+# run waits, lock in hand, until main moves or the grace is over, and only
+# then makes the stale test. It adds a bounded wait and changes no verdict.
+#
+# What the tests leave behind (D72): cargo gives tests a directory in the
+# build cache, target/tmp, and many tests keep a shared fixture there that
+# is never dropped. nextest runs every test in a process of its own, so
+# each test leaves one: 17 GB in a day. The gate empties its own
+# target/tmp when it has the lock and again when its run ends, and
+# nothing else: see clean_tmp.
+#
+# A commit that does not contain main's tip cannot merge by fast-forward,
+# so its verdict would be of no use. When such a run gets its turn it stops
+# at once with GATE STALE and builds nothing (D65): merge main and queue
+# again. A commit that is on main is never stale. --stale-ok gates an old
+# commit on purpose.
+#
+# Exit codes:
+#   0   every step passed
+#   1   a step failed (the summary names it)
+#   2   usage, or the commit or the base branch does not exist
+#   74  too little free disk, at the start or during the run
+#   75  another gate held the lock for longer than the wait
+#   76  the commit lacks main's tip (GATE STALE); nothing was built
+# It never waits for disk space. On 74, 75 or 76 it says why and stops, so
+# the caller can report it instead of sleeping.
+#
+# Environment:
+#   LF_GATE_DIR           gate state (default $HOME/.cache/lanternfish-gate)
+#   LF_GATE_MIN_FREE_GB   free GB needed to start (default 30, D52)
+#   LF_GATE_STOP_FREE_GB  free GB below which a running gate stops (default 10)
+#   LF_GATE_WAIT_MIN      minutes to wait for the lock (default 120)
+#   LF_GATE_BASE          branch the change is measured against (default main)
+#   LF_GATE_FULL_EVERY_H  hours a full pass stays fresh (default 24)
+#   LF_GATE_FF_GRACE_S    seconds a fresh pass is given to reach main before
+#                         the next run starts (default 180)
+#   LF_GATE_LIST_S        seconds the count of the deferred tests may take
+#                         after the run before it is stopped (default 120)
+#   LANTERNFISH_DATA      data directory (default $HOME/lanternfish-data)
+#   LANTERNFISH_MIN_FREE_GB  floor of the oracle and harness disk guard in
+#                         the tests, which run over the fixtures (default 2, D57)
+set -uo pipefail
+
+# Inside a git hook GIT_DIR and its relatives are set; the gate works on
+# the repository of its working directory and on its own worktree.
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars 2>/dev/null)
+
+GATE_DIR="${LF_GATE_DIR:-$HOME/.cache/lanternfish-gate}"
+MIN_FREE_GB="${LF_GATE_MIN_FREE_GB:-30}"
+STOP_FREE_GB="${LF_GATE_STOP_FREE_GB:-10}"
+WAIT_MIN="${LF_GATE_WAIT_MIN:-120}"
+BASE_BRANCH="${LF_GATE_BASE:-main}"
+FULL_EVERY_H="${LF_GATE_FULL_EVERY_H:-24}"
+FF_GRACE_S="${LF_GATE_FF_GRACE_S:-180}"
+LIST_S="${LF_GATE_LIST_S:-120}"
+FORCE_FULL=0
+PLAN_ONLY=0
+STALE_OK=0
+NEXTEST_PIN=0.9.152
+LOCK="$GATE_DIR/lock"
+WT="$GATE_DIR/wt"
+
+for d in /opt/homebrew/opt/rustup/bin "$HOME/.cargo/bin" /opt/homebrew/bin; do
+  [ -d "$d" ] && PATH="$d:$PATH"
+done
+export PATH
+
+# Free space on the gate's volume, in whole GB (10^9 bytes, as D52 counts).
+free_gb() {
+  df -Pk "$GATE_DIR" | awk 'NR==2 { printf "%d\n", $4 * 1024 / 1000000000 }'
+}
+
+holder() {
+  if [ -f "$LOCK/owner" ]; then cat "$LOCK/owner"; else echo "unknown"; fi
+}
+
+mkdir -p "$GATE_DIR/logs" "$GATE_DIR/results"
+
+case "${1:-}" in
+  --status)
+    if [ -d "$LOCK" ]; then echo "gate: held by $(holder)"; else echo "gate: free"; fi
+    echo "free disk: $(free_gb) GB (needs $MIN_FREE_GB to start)"
+    # Measured at the end of each run, not here: du over the cache takes
+    # minutes, and --status must answer at once.
+    if [ -f "$GATE_DIR/cache-size" ]; then
+      echo "build cache: $(cat "$GATE_DIR/cache-size")"
+    else
+      echo "build cache: not measured yet (du -sh $GATE_DIR/target)"
+    fi
+    if [ -f "$GATE_DIR/last-full" ]; then
+      echo "last full pass: $(cut -d' ' -f2- "$GATE_DIR/last-full")"
+    else
+      echo "last full pass: none recorded"
+    fi
+    echo "last verdicts:"
+    # shellcheck disable=SC2012
+    ls -t "$GATE_DIR/results" 2>/dev/null | head -5 | while read -r f; do
+      echo "  $(cat "$GATE_DIR/results/$f")"
+    done
+    exit 0
+    ;;
+  --clean)
+    if [ -d "$LOCK" ]; then
+      echo "gate: held by $(holder); not cleaning" >&2
+      exit 75
+    fi
+    rm -rf "$GATE_DIR/target"
+    echo "gate: build cache deleted; $(free_gb) GB free"
+    exit 0
+    ;;
+esac
+
+while :; do
+  case "${1:-}" in
+    --full) FORCE_FULL=1 ;;
+    --plan) PLAN_ONLY=1 ;;
+    --stale-ok) STALE_OK=1 ;;
+    -*)
+      sed -n '2,8p' "$0" >&2
+      exit 2
+      ;;
+    *) break ;;
+  esac
+  shift
+done
+
+REF="${1:-HEAD}"
+SHA="$(git rev-parse --verify --quiet "$REF^{commit}")" || {
+  echo "gate: no such commit: $REF" >&2
+  exit 2
+}
+SHORT="$(git rev-parse --short "$SHA")"
+BASE_TIP="$(git rev-parse --verify --quiet "$BASE_BRANCH^{commit}")" || {
+  echo "gate: no such base branch: $BASE_BRANCH (LF_GATE_BASE)" >&2
+  exit 2
+}
+# Stale: the commit lacks the base's tip and is not itself on the base.
+is_stale() {
+  ! git merge-base --is-ancestor "$BASE_TIP" "$SHA" &&
+    ! git merge-base --is-ancestor "$SHA" "$BASE_TIP"
+}
+mkdir -p "$GATE_DIR/proof"
+
+# ---- the docs re-check (D65). Looks for a commit X that passed on this
+# machine and from which $SHA differs only by merges of main whose net
+# effect is on documents. The proof is the list of files that differ; any
+# other path, and any doubt, leaves the plan as it was computed.
+docs_only_diff() { # X: true when X..SHA changes documents and nothing else
+  local f n=0
+  while IFS= read -r f; do
+    n=$((n + 1))
+    case "$f" in
+      docs/?*) ;;
+      */*) return 1 ;;
+      ?*.md) ;;
+      *) return 1 ;;
+    esac
+  done < <(git diff --name-only --no-renames --ignore-submodules=none "$1" "$SHA" || echo "/diff-failed")
+  [ "$n" -gt 0 ]
+}
+
+proof_get() { # file, key
+  sed -n "s/^$2=//p" "$1" | head -1
+}
+
+covers() { # X's list, the commit's list: every word of the second is in the first
+  local w
+  case " $1 " in *" --workspace "*) return 0 ;; esac
+  for w in $2; do
+    case " $1 " in *" $w "*) ;; *) return 1 ;; esac
+  done
+  return 0
+}
+
+# X's pass ran, against the same base, everything this commit's plan asks.
+proof_covers() { # X
+  local pf="$GATE_DIR/proof/$1" w
+  [ -f "$pf" ] || return 1
+  # A record cut short is no record: its last line says it is whole.
+  [ "$(tail -1 "$pf")" = "end=1" ] || return 1
+  [ "$(proof_get "$pf" base)" = "$BASE_BRANCH" ] || return 1
+  [ "$(proof_get "$pf" lint)" = 1 ] || return 1
+  covers "$(proof_get "$pf" tests)" "$TEST_ARGS" || return 1
+  covers "$(proof_get "$pf" scripts)" "$SCRIPT_TESTS" || return 1
+  # What X left to the full gate, this commit's plan leaves too.
+  covers "$(echo "$SLOW_NAMES" | tr -d ,)" "$(proof_get "$pf" slow | tr -d ,)" || return 1
+  return 0
+}
+
+docs_recheck() {
+  RECHECK_OF=""
+  [ "$STALE_OK" -eq 0 ] || return
+  case "$TIER" in scoped:*) ;; *) return ;; esac
+  [ "$LINT" = 1 ] || return # nothing to save on a change that is documents already
+  local x f
+  # shellcheck disable=SC2012
+  for f in $(ls -t "$GATE_DIR/results" 2>/dev/null | head -200); do
+    x="$f"
+    [ "$x" != "$SHA" ] || continue
+    case "$x" in *[!0-9a-f]*) continue ;; esac
+    [ "${#x}" -eq 40 ] || continue
+    grep -q '^GATE PASS ' "$GATE_DIR/results/$f" || continue
+    grep -q 'docs re-check' "$GATE_DIR/results/$f" && continue
+    git cat-file -e "$x^{commit}" 2>/dev/null || continue
+    git merge-base --is-ancestor "$x" "$SHA" || continue
+    # Every commit added on top of X is on main, or is a merge.
+    [ -z "$(git rev-list --max-parents=1 "$x..$SHA" "^$BASE_BRANCH" 2>/dev/null || echo fail)" ] || continue
+    docs_only_diff "$x" || continue
+    proof_covers "$x" || continue
+    RECHECK_OF="$(git rev-parse --short "$x")"
+    break
+  done
+  [ -n "$RECHECK_OF" ] || return
+  TIER="docs re-check of $RECHECK_OF"
+  LINT=fmt
+  TEST_ARGS="-p lanternfish-daemon"
+  SCRIPT_TESTS=""
+  if [ "$RUNNER" = nextest ]; then
+    SLOW_FILTER="(package(=lanternfish-daemon) & binary(=sb_import_differential))"
+    SLOW_NAMES="sb_import_differential"
+  fi
+}
+
+# Every script test file under eval/, ops/ and scripts/, listed as the
+# plan's script_tests() lists them (one search per pattern, sorted, not
+# deduplicated), for the full run that stands in when the plan fails (R32).
+all_script_tests() {
+  local d p
+  for d in eval ops scripts; do
+    for p in 'test_*.py' 'test-*.sh' '*-test.sh'; do
+      find "$d" -mindepth 1 -name "$p" 2>/dev/null
+    done
+  done | LC_ALL=C sort | paste -sd' ' -
+}
+
+# ---- what this commit needs (D58). Runs in the tree it is to judge.
+compute_plan() {
+  BASE="$(git merge-base "$BASE_BRANCH" "$SHA" 2>/dev/null || true)"
+  WHY_FULL=""
+  if [ "$FORCE_FULL" -eq 1 ]; then
+    WHY_FULL="--full was given"
+  elif [ -z "$BASE" ]; then
+    WHY_FULL="no merge base with $BASE_BRANCH"
+  elif [ "$BASE" = "$SHA" ]; then
+    WHY_FULL="the commit is already on $BASE_BRANCH, so there is no change to scope by"
+  elif [ ! -f "$GATE_DIR/last-full" ]; then
+    WHY_FULL="no full pass is recorded on this machine"
+  elif [ $(($(date +%s) - $(cut -d' ' -f1 "$GATE_DIR/last-full"))) -ge $((FULL_EVERY_H * 3600)) ]; then
+    WHY_FULL="the last full pass is more than $FULL_EVERY_H hours old"
+  fi
+
+  PLAN="$GATE_DIR/plan.$$"
+  if [ -n "$BASE" ] && [ "$BASE" != "$SHA" ]; then
+    git diff --name-only --no-renames --ignore-submodules=none "$BASE" "$SHA"
+  fi | WHY_FULL="$WHY_FULL" python3 -I -c '
+import json, os, subprocess, sys
+from pathlib import Path
+
+files = [l.rstrip("\n") for l in sys.stdin if l.rstrip("\n")]
+why_full = os.environ.get("WHY_FULL", "")
+SCRIPT_DIRS = ("eval", "ops", "scripts")
+crates, dirs, root_md = set(), set(), set()
+for f in files:
+    parts = f.split("/")
+    if parts[0] == "crates" and len(parts) > 2:
+        crates.add(parts[1])
+    elif parts[0] in ("docs",) + SCRIPT_DIRS and len(parts) > 1:
+        dirs.add(parts[0])
+    elif len(parts) == 1 and f.endswith(".md"):
+        root_md.add(f)
+    elif not why_full:
+        why_full = f + " is outside the scoped rules"
+
+# The slow set (D65): seeded fuzz and differential programs that a scoped
+# gate leaves to the full gate unless the change touches what they
+# exercise. Each row: the crate, its test programs, the crates whose every
+# file counts (None: all it depends on), and a test of a path inside the
+# crate itself. When in doubt
+# a path counts: the lists err wide.
+def server_touch(rest):
+    if rest.startswith("src/web/"):
+        return False
+    if rest.startswith("tests/"):
+        return (rest.startswith("tests/support/")
+                or rest in ("tests/fuzz_qs.rs", "tests/fuzz_canon.rs",
+                            "tests/fuzz_oracle.rs"))
+    return True
+
+def daemon_touch(rest):
+    if rest.startswith("tests/"):
+        return (rest.startswith(("tests/common/", "tests/fixtures/sourcebot/"))
+                or rest == "tests/sb_import_differential.rs")
+    if rest.startswith("src/"):
+        return rest.startswith(("src/sbimport", "src/config", "src/github",
+                                "src/lib.rs", "src/main.rs"))
+    return True
+
+SLOW = [
+    # None: every crate the server depends on, from cargo metadata.
+    ("lanternfish-server", ("fuzz_qs", "fuzz_canon", "fuzz_oracle"),
+     None, server_touch),
+    ("lanternfish-daemon", ("sb_import_differential",),
+     {"lanternfish-core", "lanternfish-corpus", "lanternfish-scm"},
+     daemon_touch),
+]
+
+def below(crate):
+    # Every crate the given one depends on, directly or not.
+    seen, todo = set(), [crate]
+    while todo:
+        for d in deps.get(todo.pop(), ()):
+            if d not in seen and d != crate:
+                seen.add(d)
+                todo.append(d)
+    return seen
+
+def deferred(tests):
+    # The slow programs of the crates under test that this change does not touch.
+    out = []
+    for crate, bins, whole, touch in SLOW:
+        if crate not in tests:
+            continue
+        if whole is None:
+            whole = below(crate)
+        hit = False
+        for f in files:
+            parts = f.split("/")
+            if parts[0] != "crates" or len(parts) < 3:
+                continue
+            if parts[1] in whole or (parts[1] == crate and touch("/".join(parts[2:]))):
+                hit = True
+                break
+        if not hit:
+            out += [(crate, b) for b in bins]
+    return out
+
+def script_tests(ds):
+    out = []
+    for d in ds:
+        for pat in ("test_*.py", "test-*.sh", "*-test.sh"):
+            out += [str(p) for p in Path(d).rglob(pat)]
+    return sorted(out)
+
+if why_full:
+    print("full: " + why_full)
+    print("1")
+    print("--workspace")
+    print(" ".join(script_tests(SCRIPT_DIRS)))
+    print()
+    print()
+    sys.exit(0)
+
+meta = json.loads(subprocess.run(
+    ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+    check=True, capture_output=True, text=True).stdout)
+members = {p["name"] for p in meta["packages"]}
+deps = {p["name"]: {d["name"] for d in p["dependencies"]} & members
+        for p in meta["packages"]}
+unknown = crates - members
+if unknown:
+    print("full: " + ", ".join(sorted(unknown)) + " is not a workspace member")
+    print("1")
+    print("--workspace")
+    print(" ".join(script_tests(SCRIPT_DIRS)))
+    print()
+    print()
+    sys.exit(0)
+
+# Every crate that depends on a changed crate, directly or not.
+affected = set(crates)
+grew = True
+while grew:
+    grew = False
+    for name, ds in deps.items():
+        if name not in affected and ds & affected:
+            affected.add(name)
+            grew = True
+
+# Crates whose tests read the repository files outside crates/. The
+# documentation, release-file and reference-config checks live in the
+# daemon crate; a new test that reads such a file goes there, or its crate
+# is added here.
+READERS = {
+    "docs": {"lanternfish-daemon"},
+    "*.md": {"lanternfish-daemon"},
+    "ops": {"lanternfish-daemon", "lanternfish-index"},
+    "scripts": {"lanternfish-daemon", "lanternfish-index"},
+    "eval": {"lanternfish-daemon", "lanternfish-server"},
+}
+readers = set()
+for d in dirs:
+    readers |= READERS[d]
+if root_md:
+    readers |= READERS["*.md"]
+readers = (readers & members) - affected
+
+what = []
+if crates:
+    extra = len(affected) - len(crates)
+    what.append(", ".join(sorted(crates))
+                + (" and what depends on it (%d more)" % extra if extra else ""))
+what += sorted(dirs) + sorted(root_md)
+if readers:
+    what.append("checked by the tests of " + ", ".join(sorted(readers)))
+tests = affected | readers
+slow = deferred(tests)
+print("scoped: " + "; ".join(what))
+print("1" if crates else "0")
+print("--workspace" if tests == members
+      else " ".join("-p " + t for t in sorted(tests)))
+print(" ".join(script_tests(sorted(dirs & set(SCRIPT_DIRS)))))
+print(" | ".join("(package(=%s) & binary(=%s))" % cb for cb in slow))
+print(", ".join(b for _, b in slow))
+  ' >"$PLAN" 2>>"$LOG" || {
+    printf 'full: the plan could not be computed (see the log)\n1\n--workspace\n%s\n\n\n' "$(all_script_tests)" >"$PLAN"
+  }
+  {
+    read -r TIER
+    read -r LINT
+    read -r TEST_ARGS
+    read -r SCRIPT_TESTS
+    read -r SLOW_FILTER
+    read -r SLOW_NAMES
+  } <"$PLAN"
+  rm -f "$PLAN"
+  RUNNER="cargo test"
+  NEXTEST_V="$(cargo nextest --version 2>/dev/null | sed -n 's/^cargo-nextest \([0-9.]*\).*/\1/p' | head -1)"
+  [ -n "$NEXTEST_V" ] && RUNNER="nextest"
+  # cargo test cannot leave a test program out, so without nextest the slow
+  # set runs.
+  if [ "$RUNNER" != nextest ]; then SLOW_FILTER="" SLOW_NAMES=""; fi
+  docs_recheck
+  NOTE=""
+  # How many programs were left out, so that "left out" in the count line
+  # is not read as ignored tests alone (R32).
+  SLOW_SAY=""
+  if [ -n "$SLOW_NAMES" ]; then
+    SLOW_SAY="$(echo "$SLOW_NAMES" | tr ',' '\n' | grep -c .) programs"
+    [ "$SLOW_SAY" = "1 programs" ] && SLOW_SAY="1 program"
+    NOTE="; slow set deferred to full: $SLOW_NAMES ($SLOW_SAY)"
+  fi
+  [ "$RUNNER" != nextest ] && [ -n "$TEST_ARGS" ] && NOTE="$NOTE; cargo-nextest absent, tests run one program at a time"
+  [ "$RUNNER" = nextest ] && [ "$NEXTEST_V" != "$NEXTEST_PIN" ] && NOTE="$NOTE; cargo-nextest $NEXTEST_V, not the pinned $NEXTEST_PIN"
+  [ "$BASE_BRANCH" != main ] && NOTE="$NOTE; base $BASE_BRANCH@$(git rev-parse --short "$BASE_TIP")"
+  [ "$STALE_OK" -eq 1 ] && is_stale && NOTE="$NOTE; stale-ok: lacks $BASE_BRANCH's tip"
+  # What a later docs re-check may rely on: the plan before any note.
+  PROOF_LINT="$LINT" PROOF_TESTS="$TEST_ARGS" PROOF_SCRIPTS="$SCRIPT_TESTS" PROOF_SLOW="$SLOW_NAMES"
+  TIER="$TIER$NOTE"
+  echo "gate: $TIER"
+  case "$LINT" in
+    1) echo "  lint: fmt and clippy" ;;
+    fmt) echo "  lint: fmt" ;;
+    *) echo "  lint: none" ;;
+  esac
+  echo "  runner: $RUNNER"
+    echo "  tests: ${TEST_ARGS:-none}"
+    echo "  test files: ${SCRIPT_TESTS:-none}"
+    echo "== plan: $TIER | lint=$LINT | tests: ${TEST_ARGS:-none} | files: ${SCRIPT_TESTS:-none}" >>"$LOG"
+}
+
+if [ "$PLAN_ONLY" -eq 1 ]; then
+  cd "$(git rev-parse --show-toplevel)" || exit 1
+  LOG=/dev/null
+  compute_plan
+  # Advice only, no verdict changes (R57): sync code also wants the Linux
+  # tier (CONTRIBUTING.md, "The Linux tier").
+  if [ -n "$BASE" ] && [ "$BASE" != "$SHA" ]; then
+    CHANGED="$(git diff --name-only --no-renames "$BASE" "$SHA" 2>/dev/null)"
+    if grep -qE '^(crates/lanternfish-(scm|core)/|crates/lanternfish-daemon/src/(sync|engine|github|gitlab|ado|unquarantine|preflight|run|config|restore|visibility|perms)\.rs$|crates/lanternfish-daemon/tests/|ops/gate-linux/|ops/release/(builder\.digest|Dockerfile|gitconfig)$|Cargo\.lock$|rust-toolchain\.toml$|scripts/gate-linux\.sh$)' <<<"$CHANGED"; then
+      echo "  linux tier advised: scripts/gate-linux.sh $SHORT"
+    fi
+  fi
+  exit 0
+fi
+
+# ---- the lock: a directory, with the holder's pid inside
+take_lock() {
+  if mkdir "$LOCK" 2>/dev/null; then
+    echo $$ >"$LOCK/pid"
+    echo "pid $$, commit $SHORT, from $(pwd), since $(date '+%Y-%m-%d %H:%M')" >"$LOCK/owner"
+    HAVE_LOCK=1
+    return 0
+  fi
+  # A holder that no longer runs left a stale lock behind. One process at
+  # a time may break it, and it looks again once it is the one: without
+  # that, a waiter that read the dead pid could remove the lock a new
+  # holder had taken meanwhile, and two gates would run (and, since D72,
+  # one would empty the other's temp directory).
+  # A lock with no pid in it is one whose taker died between making it and
+  # signing it; it is stale once it is a minute old.
+  local pid
+  pid="$(cat "$LOCK/pid" 2>/dev/null || true)"
+  if [ -z "$pid" ] && [ -n "$(find "$LOCK" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
+    pid=none
+  fi
+  if [ -n "$pid" ] && { [ "$pid" = none ] || ! kill -0 "$pid" 2>/dev/null; }; then
+    # A breaker that died left its mark: it never holds it a minute.
+    find "$LOCK.break" -maxdepth 0 -mmin +1 -exec rmdir {} \; 2>/dev/null
+    if mkdir "$LOCK.break" 2>/dev/null; then
+      if { [ "$pid" = none ] && [ ! -s "$LOCK/pid" ] && [ -d "$LOCK" ]; } ||
+        { [ "$pid" != none ] && [ "$(cat "$LOCK/pid" 2>/dev/null || true)" = "$pid" ] && ! kill -0 "$pid" 2>/dev/null; }; then
+        echo "gate: removing a stale lock ($(holder))" >&2
+        rm -rf "$LOCK"
+      fi
+      rmdir "$LOCK.break" 2>/dev/null
+    fi
+  fi
+  return 1
+}
+
+
+# ---- what tests left in the cache's temp directory (D72)
+# Removes the entries directly under this gate's own target/tmp, and only
+# those, and only while this process holds the lock, so that no other
+# gate's test is using it. The gate directory must be given as an absolute
+# path and resolve to itself (a name ending in a newline resolves to
+# another directory's name: refused), and not to the root or the home
+# directory; target and target/tmp must not be links; the removal runs
+# from inside the resolved directory, on names relative to it. Anything
+# odd: nothing is removed, and one line says why.
+HAVE_LOCK=0
+clean_tmp() {
+  local g t
+  [ "${HAVE_LOCK:-0}" = 1 ] && [ "$(cat "${LOCK:-/nonexistent}/pid" 2>/dev/null)" = "$$" ] || return 0
+  case "${GATE_DIR:-}" in
+    /?*) ;;
+    *)
+      echo "gate: temp directory not cleaned: the gate directory is not an absolute path" >&2
+      return 0
+      ;;
+  esac
+  g="$(cd "$GATE_DIR" 2>/dev/null && pwd -P)" || return 0
+  case "$g" in /?*) ;; *) return 0 ;; esac
+  if ! [ "$g" -ef "$GATE_DIR" ] || [ "$g" -ef "$HOME" ] || [ "$g" -ef / ]; then
+    echo "gate: temp directory not cleaned: $g is not a gate directory of its own" >&2
+    return 0
+  fi
+  [ -e "$g/target/tmp" ] || [ -L "$g/target" ] || [ -L "$g/target/tmp" ] || return 0
+  if [ -L "$g/target" ] || [ -L "$g/target/tmp" ] || [ ! -d "$g/target/tmp" ]; then
+    echo "gate: temp directory not cleaned: $g/target/tmp is a link or not a directory" >&2
+    return 0
+  fi
+  t="$g/target/tmp"
+  (
+    cd "$t" 2>/dev/null && [ "$(pwd -P)" = "$t" ] || {
+      echo "gate: temp directory not cleaned: $t does not resolve to itself" >&2
+      exit 0
+    }
+    find . -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null
+  )
+  return 0
+}
+
+WATCH=""
+STEP_PID=""
+# The watcher of the deferred-test listing, and the listing's file (R32).
+LIST_WATCH=""
+LISTED=""
+# The watcher first, so that it cannot go on to stop anything; then its
+# sleep.
+stop_list_watch() {
+  local sleeper
+  [ -n "$LIST_WATCH" ] || return 0
+  sleeper="$(pgrep -P "$LIST_WATCH" 2>/dev/null)"
+  kill "$LIST_WATCH" 2>/dev/null
+  wait "$LIST_WATCH" 2>/dev/null
+  # shellcheck disable=SC2086
+  [ -n "$sleeper" ] && kill $sleeper 2>/dev/null
+  LIST_WATCH=""
+}
+# Send a signal only while the listing is still this gate's child.
+signal_listing() {
+  [ "$(ps -o ppid= -p "$STEP_PID" 2>/dev/null | tr -d ' ')" = "$$" ] || return 1
+  pkill -"$1" -P "$STEP_PID" 2>/dev/null
+  kill -"$1" "$STEP_PID" 2>/dev/null
+}
+start_list_watch() {
+  (
+    sleep "$1"
+    # A listing may handle TERM and exit zero after writing partial output.
+    : >"$LISTED.timeout"
+    signal_listing TERM || exit 0
+    sleep 10
+    signal_listing KILL
+  ) >/dev/null 2>&1 &
+  LIST_WATCH=$!
+}
+# Set before the lock is asked for, so that a run stopped at any moment
+# gives the lock back. It gives back only a lock that is its own.
+cleanup() {
+  if [ -n "$LISTED" ] && [ -n "$STEP_PID" ]; then
+    # A gate interrupted during the listing starts the grace period now.
+    stop_list_watch
+    start_list_watch 0
+    wait "$STEP_PID" 2>/dev/null
+    STEP_PID=""
+  fi
+  stop_list_watch
+  [ -n "$LISTED" ] && rm -f "$LISTED" "$LISTED.timeout"
+  [ -n "$WATCH" ] && kill "$WATCH" 2>/dev/null
+  if [ -n "$STEP_PID" ]; then
+    # The step, and the test binary it was running.
+    pkill -TERM -P "$STEP_PID" 2>/dev/null
+    kill "$STEP_PID" 2>/dev/null
+    wait "$STEP_PID" 2>/dev/null
+  fi
+  if [ "$(cat "$LOCK/pid" 2>/dev/null || true)" = "$$" ]; then
+    clean_tmp
+    rm -rf "$LOCK"
+  fi
+  HAVE_LOCK=0
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+# ---- disk, before waiting for anything. What tests left behind is the
+# likeliest thing to be in the way: when the gate is free, it is cleared
+# first and the disk is measured again.
+FREE="$(free_gb)"
+if [ "$FREE" -lt "$MIN_FREE_GB" ] && take_lock; then
+  clean_tmp
+  rm -rf "$LOCK"
+  HAVE_LOCK=0
+  FREE="$(free_gb)"
+fi
+if [ "$FREE" -lt "$MIN_FREE_GB" ]; then
+  echo "GATE BLOCKED $SHORT: disk: $FREE GB free, $MIN_FREE_GB needed to start." >&2
+  echo "Free space (scripts/gate.sh --clean, old lane build caches) and run it again." >&2
+  exit 74
+fi
+
+DEADLINE=$(($(date +%s) + WAIT_MIN * 60))
+SAID=0
+until take_lock; do
+  if [ "$(date +%s)" -ge "$DEADLINE" ]; then
+    echo "GATE BLOCKED $SHORT: lock: still held after $WAIT_MIN min by $(holder)." >&2
+    exit 75
+  fi
+  if [ "$SAID" -eq 0 ]; then
+    echo "gate: waiting, up to $WAIT_MIN min, for $(holder)" >&2
+    SAID=1
+  fi
+  sleep 10
+done
+
+clean_tmp
+
+# ---- a commit without main's tip cannot merge by fast-forward (D65).
+# Checked now, with the lock held, and not when the run joined the queue:
+# main may have moved while it waited.
+BASE_TIP="$(git rev-parse --verify --quiet "$BASE_BRANCH^{commit}" || echo "$BASE_TIP")"
+
+# ---- a pass that has not reached main yet (see the head of this file)
+mtime() { stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null || echo 0; }
+pending_pass() { # prints the commit of a fresh pass still on its way to main
+  local f x age
+  # shellcheck disable=SC2012
+  f="$(ls -t "$GATE_DIR/results" 2>/dev/null | head -1)"
+  [ -n "$f" ] || return 1
+  x="$f"
+  case "$x" in *[!0-9a-f]*) return 1 ;; esac
+  [ "${#x}" -eq 40 ] && [ "$x" != "$SHA" ] || return 1
+  grep -q '^GATE PASS ' "$GATE_DIR/results/$f" || return 1
+  age=$(($(date +%s) - $(mtime "$GATE_DIR/results/$f")))
+  [ "$age" -ge 0 ] && [ "$age" -lt "$FF_GRACE_S" ] || return 1
+  git cat-file -e "$x^{commit}" 2>/dev/null || return 1
+  # On its way to main: it contains main's tip and is not on main.
+  [ "$x" != "$BASE_TIP" ] && git merge-base --is-ancestor "$BASE_TIP" "$x" || return 1
+  # A run of a commit that already contains it loses nothing by starting.
+  git merge-base --is-ancestor "$x" "$SHA" && return 1
+  echo "$x"
+}
+if [ "$STALE_OK" -eq 0 ] && PENDING="$(pending_pass)"; then
+  echo "gate: $(git rev-parse --short "$PENDING") passed a moment ago and is not on $BASE_BRANCH yet; waiting up to $FF_GRACE_S s for its merge" >&2
+  while PENDING="$(pending_pass)"; do sleep 3; done
+  BASE_TIP="$(git rev-parse --verify --quiet "$BASE_BRANCH^{commit}" || echo "$BASE_TIP")"
+fi
+
+if [ "$STALE_OK" -eq 0 ]; then
+  if is_stale; then
+    echo "GATE STALE $SHORT: $BASE_BRANCH has moved to $(git rev-parse --short "$BASE_TIP"); merge $BASE_BRANCH and queue again (--stale-ok gates it as it is). Nothing was built. ($(date '+%Y-%m-%d %H:%M'))"
+    exit 76
+  fi
+fi
+
+# ---- the commit, in the gate's own worktree
+if [ -e "$WT/.git" ]; then
+  git -C "$WT" checkout -q --detach -f "$SHA" && git -C "$WT" clean -qfdx
+else
+  git worktree prune
+  git worktree add -q --detach "$WT" "$SHA"
+fi || {
+  echo "GATE FAIL $SHORT: could not check the commit out in $WT" >&2
+  exit 1
+}
+cd "$WT" || exit 1
+
+export CARGO_TARGET_DIR="$GATE_DIR/target"
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+# The caller's settings do not reach the test run: no retries, no other
+# profile, no colour codes in the log the counts are read from.
+for v in $(env | sed -n 's/^\(NEXTEST_[A-Z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+export CARGO_TERM_COLOR=never NO_COLOR=1
+export LANTERNFISH_DATA="${LANTERNFISH_DATA:-$HOME/lanternfish-data}"
+export LANTERNFISH_MIN_FREE_GB="${LANTERNFISH_MIN_FREE_GB:-2}"
+
+LOG="$GATE_DIR/logs/$SHORT-$(date +%Y%m%d-%H%M%S)-$$.log"
+LOW="$GATE_DIR/low-disk.$$"
+rm -f "$LOW"
+echo "gate: $SHORT, log $LOG"
+
+# ---- stop the run, rather than fill the disk
+(
+  while sleep 20; do
+    if [ "$(free_gb)" -lt "$STOP_FREE_GB" ]; then
+      : >"$LOW"
+      pkill -TERM -P $$ -f cargo 2>/dev/null
+      exit 0
+    fi
+  done
+) >/dev/null 2>&1 &
+WATCH=$!
+
+FAILED=""
+step() {
+  local name="$1"
+  shift
+  [ -e "$LOW" ] && return
+  echo "== $name: $*" >>"$LOG"
+  "$@" >>"$LOG" 2>&1 &
+  STEP_PID=$!
+  wait "$STEP_PID"
+  local rc=$?
+  STEP_PID=""
+  echo "== $name: exit $rc" >>"$LOG"
+  if [ "$rc" -eq 0 ]; then
+    echo "  ok    $name"
+  else
+    echo "  FAIL  $name"
+    FAILED="$FAILED $name"
+  fi
+  return "$rc"
+}
+
+compute_plan
+
+run_script_tests() {
+  local rc=0 f
+  for f in "$@"; do
+    echo "-- $f"
+    case "$f" in
+      *.py) python3 -I "$f" || rc=1 ;;
+      *) bash "$f" || rc=1 ;;
+    esac
+  done
+  return "$rc"
+}
+
+CLIPPY_OK=1
+if [ "$LINT" = 1 ] || [ "$LINT" = fmt ]; then
+  step fmt cargo fmt --all --check
+fi
+if [ "$LINT" = 1 ]; then
+  step clippy cargo clippy --workspace --all-targets -- -D warnings || CLIPPY_OK=0
+fi
+if [ -n "$TEST_ARGS" ]; then
+  if [ "$CLIPPY_OK" -eq 1 ] && [ "$RUNNER" = nextest ]; then
+    # shellcheck disable=SC2086
+    if [ -n "$SLOW_FILTER" ]; then
+      step test cargo nextest run $TEST_ARGS --no-fail-fast --no-tests=pass -E "not ($SLOW_FILTER)"
+    else
+      step test cargo nextest run $TEST_ARGS --no-fail-fast --no-tests=pass
+    fi
+    # nextest does not run doctests.
+    # shellcheck disable=SC2086
+    step doctest cargo test --doc $TEST_ARGS --no-fail-fast
+  elif [ "$CLIPPY_OK" -eq 1 ]; then
+    # shellcheck disable=SC2086
+    step test cargo test $TEST_ARGS --no-fail-fast
+  else
+    echo "  skip  test (clippy failed)"
+  fi
+fi
+if [ -n "$SCRIPT_TESTS" ]; then
+  # shellcheck disable=SC2086
+  step script-tests run_script_tests $SCRIPT_TESTS
+fi
+# The tests the slow set left out, counted for the count line and the
+# verdict (R32). A listing, after the run, of what was built for it; not a
+# step, so it changes no verdict. Without a nextest summary in the test
+# step's part of the log the binaries may not be built, and the listing is
+# not tried. It runs in the background like a step, so a TERM stops it at
+# once, and is stopped after LIST_S seconds.
+DEFERRED=""
+if [ -n "$SLOW_SAY" ] && [ -n "$SLOW_FILTER" ] && [ -n "$TEST_ARGS" ] &&
+  [ "$RUNNER" = nextest ] && [ "$CLIPPY_OK" -eq 1 ]; then
+  DEFERRED="tests not counted"
+  if [ ! -e "$LOW" ] && sed -n '/^== test: cargo nextest /,/^== test: exit /p' "$LOG" | grep -q -E '^ +Summary \['; then
+    echo "== deferred: cargo nextest list $TEST_ARGS -E $SLOW_FILTER" >>"$LOG"
+    LISTED="$GATE_DIR/deferred.$$"
+    rm -f "$LISTED.timeout"
+    # shellcheck disable=SC2086
+    cargo nextest list $TEST_ARGS --message-format oneline -E "$SLOW_FILTER" >"$LISTED" 2>>"$LOG" &
+    STEP_PID=$!
+    start_list_watch "$LIST_S"
+    wait "$STEP_PID" 2>/dev/null
+    lrc=$?
+    STEP_PID=""
+    stop_list_watch
+    [ "$lrc" -eq 0 ] || echo "== deferred: exit $lrc (stopped after $LIST_S s, or failed)" >>"$LOG"
+    if [ -e "$LISTED.timeout" ]; then
+      echo "== deferred: listing timed out after $LIST_S s" >>"$LOG"
+    elif [ "$lrc" -eq 0 ] && [ -f "$LISTED" ]; then
+      DEFERRED="$(grep -c . "$LISTED") tests"
+      [ "$DEFERRED" = "1 tests" ] && DEFERRED="1 test"
+      pre="${TIER%%"($SLOW_SAY)"*}"
+      post="${TIER#*"($SLOW_SAY)"}"
+      TIER="$pre($SLOW_SAY, $DEFERRED)$post"
+    fi
+    rm -f "$LISTED" "$LISTED.timeout"
+    LISTED=""
+  fi
+fi
+step paths bash scripts/check-no-local-paths.sh
+step licences python3 -I scripts/third-party-licenses.py --check
+
+if [ -e "$LOW" ]; then
+  rm -f "$LOW"
+  VERDICT="GATE BLOCKED $SHORT: disk: fell below $STOP_FREE_GB GB free during the run; stopped."
+  RC=74
+elif [ -n "$FAILED" ]; then
+  VERDICT="GATE FAIL $SHORT:$FAILED [$TIER]"
+  RC=1
+else
+  RC=0
+  PASS_STALE=0
+  if [ "$STALE_OK" -eq 1 ] && is_stale; then PASS_STALE=1; fi
+  rm -f "$GATE_DIR/proof/$SHA"
+  if [ -z "$RECHECK_OF" ] && [ "$PASS_STALE" -eq 0 ]; then
+    printf 'base=%s\nbase_tip=%s\nlint=%s\ntests=%s\nscripts=%s\nslow=%s\nend=1\n' \
+      "$BASE_BRANCH" "$BASE_TIP" "$PROOF_LINT" "$PROOF_TESTS" "$PROOF_SCRIPTS" "$PROOF_SLOW" \
+      >"$GATE_DIR/proof/$SHA.$$" && mv "$GATE_DIR/proof/$SHA.$$" "$GATE_DIR/proof/$SHA"
+  fi
+  NOW_TIP="$(git rev-parse --verify --quiet "$BASE_BRANCH^{commit}" || true)"
+  if [ -n "$NOW_TIP" ] && [ "$NOW_TIP" != "$BASE_TIP" ] &&
+    ! git merge-base --is-ancestor "$NOW_TIP" "$SHA" &&
+    ! git merge-base --is-ancestor "$SHA" "$NOW_TIP"; then
+    TIER="$TIER; $BASE_BRANCH moved to $(git rev-parse --short "$NOW_TIP") during the run: merge $BASE_BRANCH and gate again"
+  fi
+  VERDICT="GATE PASS $SHORT [$TIER]"
+  # The daily full gate bounds what scoped gates can miss on today's tree.
+  # A full pass of an old commit, of a stale one, or against another base
+  # says nothing about that tree and does not count.
+  case "$TIER" in
+    full:*)
+      if [ "$BASE_BRANCH" = main ] && [ "$PASS_STALE" -eq 0 ] &&
+        git merge-base --is-ancestor "$BASE_TIP" "$SHA"; then
+        echo "$(date +%s) $SHORT, $(date '+%Y-%m-%d %H:%M')" >"$GATE_DIR/last-full"
+      fi
+      ;;
+  esac
+fi
+
+# Read only the runner steps. A script test can itself print a gate or
+# nextest summary. When nextest never prints its summary, its last
+# progress counter still tells us how many tests finished.
+python3 -I - "$LOG" "$SLOW_SAY" "$DEFERRED" <<'PYCOUNTS'
+import re, sys
+
+passed = failed = skipped = 0
+completed = 0
+scheduled = None
+nextest = summary = cargo_result = False
+step = None
+for line in open(sys.argv[1], errors="replace"):
+    if line.startswith("== "):
+        step = None
+        if line.startswith("== test: cargo nextest run "):
+            nextest = True
+            step = "nextest"
+        elif line.startswith(("== test: cargo test ", "== doctest: cargo test ")):
+            step = "cargo"
+        continue
+    if step == "cargo":
+        m = re.match(r"test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored", line)
+        if m:
+            cargo_result = True
+            passed += int(m[1])
+            failed += int(m[2])
+            skipped += int(m[3])
+    if step != "nextest":
+        continue
+    if re.match(r"^ +Summary \[", line):
+        summary = True
+        for n, word in re.findall(r"(\d+) (passed|failed|timed out|exec failed|skipped)", line):
+            if word == "passed":
+                passed += int(n)
+            elif word == "skipped":
+                skipped += int(n)
+            else:
+                failed += int(n)
+    elif m := re.match(r"^ +Starting (\d+) tests? across ", line):
+        scheduled = int(m[1])
+    elif m := re.match(r"^ +[A-Z][A-Z0-9 +_-]* +\[[^\]]+\] +\( *(\d+)/(\d+)\) ", line):
+        completed = max(completed, int(m[1]))
+        scheduled = int(m[2])
+
+if nextest and not summary:
+    progress = f"{completed} of {scheduled} tests finished" if scheduled is not None else "test count unknown"
+    say = f"  tests: nextest stopped before its summary ({progress})"
+    if cargo_result:
+        say += f"; doctests: {passed} passed, {failed} failed, {skipped} ignored"
+elif summary or cargo_result:
+    say = f"  tests: {passed} passed, {failed} failed, {skipped} ignored or left out"
+else:
+    sys.exit(0)
+# What the slow set left to the full gate, when it left anything (R32).
+# nextest leaves a program out whole, and does not count its tests among
+# the skipped ones, so they are said apart.
+programs, tests = sys.argv[2], sys.argv[3]
+if programs and tests and tests != "tests not counted":
+    say += "; deferred to the full gate and not counted here: %s (%s)" % (tests, programs)
+elif programs:
+    say += "; deferred to the full gate and not counted here: %s (tests not counted)" % programs
+print(say)
+PYCOUNTS
+grep -E '^test .* FAILED$|^ +(FAIL|TIMEOUT|SIGABRT|SIGSEGV) \[' "$LOG" | sort -u | head -20 | sed 's/^ */  /'
+echo "$VERDICT ($(date '+%Y-%m-%d %H:%M'), log $LOG)" | tee "$GATE_DIR/results/$SHA"
+# The cache's size, for --status, measured after this run and apart from
+# it: du takes minutes. Its output goes nowhere a caller could wait on.
+(
+  sz="$(du -sh "$GATE_DIR/target" 2>/dev/null | cut -f1 | tr -d ' ')"
+  [ -n "$sz" ] && echo "$sz, measured $(date '+%Y-%m-%d %H:%M')" >"$GATE_DIR/cache-size.$$" &&
+    mv "$GATE_DIR/cache-size.$$" "$GATE_DIR/cache-size"
+) </dev/null >/dev/null 2>&1 &
+disown 2>/dev/null || true
+exit "$RC"

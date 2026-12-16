@@ -1,0 +1,28 @@
+# Ground-truth read matrix for the stand. Columns (tab-separated):
+#   hosts  repo  ref  readers
+# hosts: all | gitea,gitlab | gerrit | bitbucket ...
+# ref:   * means the repo itself (can the principal see / clone it at all);
+#        otherwise a full ref name the principal must or must not see.
+# readers: comma list of principals that CAN read; everyone else in
+#        alice,bob,carol,dave,erin,frank,anonymous must NOT. "-" = nobody.
+# Admin accounts can read everything and are not listed.
+all	core-api	*	alice,bob
+all	web-app	*	carol,dave,frank
+all	shared-lib	*	alice,bob,carol,dave,frank
+all	ops-secrets	*	dave
+all	legacy	*	-
+all	handbook	*	alice,bob,carol,dave,erin,frank
+all	oss-tool	*	alice,bob,carol,dave,erin,frank,anonymous
+all	monorepo	*	alice,bob,carol,dave,erin,frank
+gitea,gitlab	monorepo	refs/heads/secret	alice,bob,carol,dave,erin,frank
+gitea,gitlab	monorepo	refs/heads/release/1.0	alice,bob,carol,dave,erin,frank
+gerrit	monorepo	refs/heads/main	alice,bob,carol,dave,erin,frank
+gerrit	monorepo	refs/heads/secret	alice,bob,carol,dave,erin,frank
+gerrit	monorepo	refs/heads/release/1.0	alice,bob,carol,dave
+gerrit	monorepo	refs/tags/v0.9	alice,bob,carol,dave,erin,frank
+gerrit	monorepo	refs/tags/v1.0	alice,bob,carol,dave
+gerrit	monorepo-child	*	alice,bob,carol,dave,erin,frank
+gerrit	monorepo-child	refs/heads/secret	alice,bob,carol,dave,erin,frank
+gerrit	monorepo-child	refs/heads/release/1.0	alice,bob,carol,dave
+gerrit	monorepo-child	refs/tags/v1.0	alice,bob,carol,dave
+gerrit	core-api	refs/heads/dev	alice,bob

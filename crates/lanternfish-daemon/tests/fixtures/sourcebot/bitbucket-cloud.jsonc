@@ -1,0 +1,13 @@
+{
+  "connections": {
+    "bb": {
+      "type": "bitbucket",
+      "deploymentType": "cloud",
+      "user": "ops@example.test",
+      "token": { "env": "BB_TOKEN" },
+      "workspaces": ["acme-ws"],
+      "repos": ["other-ws/app"],
+      "exclude": { "forks": true, "repos": ["acme-ws/PROJ/attic"] }
+    }
+  }
+}

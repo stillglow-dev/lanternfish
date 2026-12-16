@@ -1,0 +1,3 @@
+status ok has_errors true
+def class Good 1:7
+error 2:1-4:1

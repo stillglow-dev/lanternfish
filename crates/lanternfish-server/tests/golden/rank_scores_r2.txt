@@ -1,0 +1,224 @@
+# rank score golden, weights r2 (D_max strict 1900, open 2000)
+
+## nav unavailable; live docs 10, avgdl 1
+
+{"case_sensitive":false,"k":null,"query":"handler","refs":["refs/**"]} strict
+1639	g/app@refs/heads/main:src/handler.go
+1639	g/fork@refs/heads/main:src/handler.go
+1639	g/third@refs/heads/main:x/handler.go
+1539	g/app@refs/heads/dev:src/handler.go
+1449	g/app@refs/heads/main:docs/handler.md
+1449	g/app@refs/heads/main:src/handler_test.go
+1352	g/app@refs/heads/main:common1.go
+1352	g/app@refs/heads/main:one.go
+1349	g/app@refs/heads/main:src/helper.go
+1349	g/fork@refs/heads/main:lib/helper.go
+1196	g/app@refs/heads/main:vendor/lib/handler.go
+
+{"case_sensitive":false,"k":null,"query":"handler","refs":["refs/**"]} open
+1526	g/app@refs/heads/main:src/handler.go
+1526	g/fork@refs/heads/main:src/handler.go
+1526	g/third@refs/heads/main:x/handler.go
+1426	g/app@refs/heads/dev:src/handler.go
+1424	g/app@refs/heads/main:docs/handler.md
+1424	g/app@refs/heads/main:src/handler_test.go
+1327	g/app@refs/heads/main:common1.go
+1327	g/app@refs/heads/main:one.go
+1274	g/app@refs/heads/main:src/helper.go
+1274	g/fork@refs/heads/main:lib/helper.go
+1171	g/app@refs/heads/main:vendor/lib/handler.go
+
+{"k":null,"query":"Handler","refs":["refs/**"]} strict
+1248	g/app@refs/heads/main:src/handler.go
+1248	g/fork@refs/heads/main:src/handler.go
+1248	g/third@refs/heads/main:x/handler.go
+1148	g/app@refs/heads/dev:src/handler.go
+946	g/app@refs/heads/main:vendor/lib/handler.go
+799	g/app@refs/heads/main:src/handler_test.go
+
+{"k":null,"query":"Handler","refs":["refs/**"]} open
+1109	g/app@refs/heads/main:src/handler.go
+1109	g/fork@refs/heads/main:src/handler.go
+1109	g/third@refs/heads/main:x/handler.go
+1009	g/app@refs/heads/dev:src/handler.go
+921	g/app@refs/heads/main:vendor/lib/handler.go
+774	g/app@refs/heads/main:src/handler_test.go
+
+{"k":null,"query":"e"} strict
+1239	g/app@refs/heads/main:src/handler.go
+1239	g/fork@refs/heads/main:src/handler.go
+1239	g/third@refs/heads/main:x/handler.go
+1202	g/app@refs/heads/main:one.go
+1199	g/app@refs/heads/main:src/helper.go
+1199	g/fork@refs/heads/main:lib/helper.go
+1049	g/app@refs/heads/main:docs/handler.md
+1049	g/app@refs/heads/main:src/handler_test.go
+952	g/app@refs/heads/main:common1.go
+952	g/app@refs/heads/main:common2.go
+952	g/app@refs/heads/main:common3.go
+896	g/app@refs/heads/main:vendor/lib/handler.go
+
+{"k":null,"query":"e"} open
+1177	g/app@refs/heads/main:one.go
+1126	g/app@refs/heads/main:src/handler.go
+1126	g/fork@refs/heads/main:src/handler.go
+1126	g/third@refs/heads/main:x/handler.go
+1124	g/app@refs/heads/main:src/helper.go
+1124	g/fork@refs/heads/main:lib/helper.go
+1024	g/app@refs/heads/main:docs/handler.md
+1024	g/app@refs/heads/main:src/handler_test.go
+927	g/app@refs/heads/main:common1.go
+927	g/app@refs/heads/main:common2.go
+927	g/app@refs/heads/main:common3.go
+871	g/app@refs/heads/main:vendor/lib/handler.go
+
+{"k":null,"query":"common the","regex":false,"syntax":"zoekt"} strict
+1602	g/app@refs/heads/main:common1.go
+1602	g/app@refs/heads/main:common2.go
+1602	g/app@refs/heads/main:common3.go
+
+{"k":null,"query":"common the","regex":false,"syntax":"zoekt"} open
+1577	g/app@refs/heads/main:common1.go
+1577	g/app@refs/heads/main:common2.go
+1577	g/app@refs/heads/main:common3.go
+
+{"case_sensitive":false,"k":null,"query":"handler or common","regex":false,"syntax":"zoekt"} strict
+1602	g/app@refs/heads/main:common1.go
+1466	g/app@refs/heads/main:src/handler.go
+1466	g/fork@refs/heads/main:src/handler.go
+1466	g/third@refs/heads/main:x/handler.go
+1449	g/app@refs/heads/main:common2.go
+1449	g/app@refs/heads/main:common3.go
+1296	g/app@refs/heads/main:docs/handler.md
+1296	g/app@refs/heads/main:src/handler_test.go
+1199	g/app@refs/heads/main:one.go
+1196	g/app@refs/heads/main:src/helper.go
+1196	g/fork@refs/heads/main:lib/helper.go
+1043	g/app@refs/heads/main:vendor/lib/handler.go
+
+{"case_sensitive":false,"k":null,"query":"handler or common","regex":false,"syntax":"zoekt"} open
+1577	g/app@refs/heads/main:common1.go
+1509	g/app@refs/heads/main:common2.go
+1509	g/app@refs/heads/main:common3.go
+1404	g/app@refs/heads/main:src/handler.go
+1404	g/fork@refs/heads/main:src/handler.go
+1404	g/third@refs/heads/main:x/handler.go
+1311	g/app@refs/heads/main:docs/handler.md
+1311	g/app@refs/heads/main:src/handler_test.go
+1214	g/app@refs/heads/main:one.go
+1161	g/app@refs/heads/main:src/helper.go
+1161	g/fork@refs/heads/main:lib/helper.go
+1058	g/app@refs/heads/main:vendor/lib/handler.go
+
+## nav available; live docs 10, avgdl 1
+
+{"case_sensitive":false,"k":null,"query":"handler","refs":["refs/**"]} strict
+2039	g/app@refs/heads/main:src/handler.go
+2039	g/fork@refs/heads/main:src/handler.go
+2039	g/third@refs/heads/main:x/handler.go
+1939	g/app@refs/heads/dev:src/handler.go
+1596	g/app@refs/heads/main:vendor/lib/handler.go
+1449	g/app@refs/heads/main:docs/handler.md
+1449	g/app@refs/heads/main:src/handler_test.go
+1352	g/app@refs/heads/main:common1.go
+1352	g/app@refs/heads/main:one.go
+1349	g/app@refs/heads/main:src/helper.go
+1349	g/fork@refs/heads/main:lib/helper.go
+
+{"case_sensitive":false,"k":null,"query":"handler","refs":["refs/**"]} open
+1926	g/app@refs/heads/main:src/handler.go
+1926	g/fork@refs/heads/main:src/handler.go
+1926	g/third@refs/heads/main:x/handler.go
+1826	g/app@refs/heads/dev:src/handler.go
+1571	g/app@refs/heads/main:vendor/lib/handler.go
+1424	g/app@refs/heads/main:docs/handler.md
+1424	g/app@refs/heads/main:src/handler_test.go
+1327	g/app@refs/heads/main:common1.go
+1327	g/app@refs/heads/main:one.go
+1274	g/app@refs/heads/main:src/helper.go
+1274	g/fork@refs/heads/main:lib/helper.go
+
+{"k":null,"query":"Handler","refs":["refs/**"]} strict
+1648	g/app@refs/heads/main:src/handler.go
+1648	g/fork@refs/heads/main:src/handler.go
+1648	g/third@refs/heads/main:x/handler.go
+1548	g/app@refs/heads/dev:src/handler.go
+1346	g/app@refs/heads/main:vendor/lib/handler.go
+799	g/app@refs/heads/main:src/handler_test.go
+
+{"k":null,"query":"Handler","refs":["refs/**"]} open
+1509	g/app@refs/heads/main:src/handler.go
+1509	g/fork@refs/heads/main:src/handler.go
+1509	g/third@refs/heads/main:x/handler.go
+1409	g/app@refs/heads/dev:src/handler.go
+1321	g/app@refs/heads/main:vendor/lib/handler.go
+774	g/app@refs/heads/main:src/handler_test.go
+
+{"k":null,"query":"e"} strict
+1639	g/app@refs/heads/main:src/handler.go
+1639	g/fork@refs/heads/main:src/handler.go
+1639	g/third@refs/heads/main:x/handler.go
+1599	g/app@refs/heads/main:src/helper.go
+1599	g/fork@refs/heads/main:lib/helper.go
+1296	g/app@refs/heads/main:vendor/lib/handler.go
+1202	g/app@refs/heads/main:one.go
+1049	g/app@refs/heads/main:docs/handler.md
+1049	g/app@refs/heads/main:src/handler_test.go
+952	g/app@refs/heads/main:common1.go
+952	g/app@refs/heads/main:common2.go
+952	g/app@refs/heads/main:common3.go
+
+{"k":null,"query":"e"} open
+1526	g/app@refs/heads/main:src/handler.go
+1526	g/fork@refs/heads/main:src/handler.go
+1526	g/third@refs/heads/main:x/handler.go
+1524	g/app@refs/heads/main:src/helper.go
+1524	g/fork@refs/heads/main:lib/helper.go
+1271	g/app@refs/heads/main:vendor/lib/handler.go
+1177	g/app@refs/heads/main:one.go
+1024	g/app@refs/heads/main:docs/handler.md
+1024	g/app@refs/heads/main:src/handler_test.go
+927	g/app@refs/heads/main:common1.go
+927	g/app@refs/heads/main:common2.go
+927	g/app@refs/heads/main:common3.go
+
+{"k":null,"query":"common the","regex":false,"syntax":"zoekt"} strict
+1602	g/app@refs/heads/main:common1.go
+1602	g/app@refs/heads/main:common2.go
+1602	g/app@refs/heads/main:common3.go
+
+{"k":null,"query":"common the","regex":false,"syntax":"zoekt"} open
+1577	g/app@refs/heads/main:common1.go
+1577	g/app@refs/heads/main:common2.go
+1577	g/app@refs/heads/main:common3.go
+
+{"case_sensitive":false,"k":null,"query":"handler or common","regex":false,"syntax":"zoekt"} strict
+1866	g/app@refs/heads/main:src/handler.go
+1866	g/fork@refs/heads/main:src/handler.go
+1866	g/third@refs/heads/main:x/handler.go
+1602	g/app@refs/heads/main:common1.go
+1449	g/app@refs/heads/main:common2.go
+1449	g/app@refs/heads/main:common3.go
+1443	g/app@refs/heads/main:vendor/lib/handler.go
+1296	g/app@refs/heads/main:docs/handler.md
+1296	g/app@refs/heads/main:src/handler_test.go
+1199	g/app@refs/heads/main:one.go
+1196	g/app@refs/heads/main:src/helper.go
+1196	g/fork@refs/heads/main:lib/helper.go
+
+{"case_sensitive":false,"k":null,"query":"handler or common","regex":false,"syntax":"zoekt"} open
+1804	g/app@refs/heads/main:src/handler.go
+1804	g/fork@refs/heads/main:src/handler.go
+1804	g/third@refs/heads/main:x/handler.go
+1577	g/app@refs/heads/main:common1.go
+1509	g/app@refs/heads/main:common2.go
+1509	g/app@refs/heads/main:common3.go
+1458	g/app@refs/heads/main:vendor/lib/handler.go
+1311	g/app@refs/heads/main:docs/handler.md
+1311	g/app@refs/heads/main:src/handler_test.go
+1214	g/app@refs/heads/main:one.go
+1161	g/app@refs/heads/main:src/helper.go
+1161	g/fork@refs/heads/main:lib/helper.go
+
+one-doc generation: {"k":null,"query":"x"} open
+1227	g/one@refs/heads/main:a.go

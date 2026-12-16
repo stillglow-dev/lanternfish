@@ -1,0 +1,131 @@
+# R84 / R127: build the amd64 release natively on a GitHub x86_64 runner
+# (the server tarball, the client tarball with lfrg, the image archive, all
+# from the pinned builder with the dist profile), smoke-test the image
+# offline, run lfrg on the runner, assemble the unsigned MANIFEST fragment
+# for x86_64-unknown-linux-gnu (scripts/release-manifest.sh), and keep the
+# fragment as a workflow artifact for 3 days. Manual only:
+#   gh workflow run release-amd64.yml --ref <branch>
+# (the file keeps the name main registered, so a lane branch can dispatch
+# its own copy before it lands)
+# Nothing is published or signed: no release, no registry push, no
+# secrets, no key (signing is separate: scripts/release-sign.sh). The
+# smoke uses static test tokens it makes itself and a private git daemon;
+# no code host is called.
+#
+# One job, no matrix, a time cap, Linux only. --check-reproducible doubles
+# the build; it is an input, off by default.
+#
+# The image is loaded as lanternfish/daemon:<version>-amd64 (--tag), never
+# as lanternfish/daemon:<version>, the name a quick start runs.
+#
+# Actions are pinned by commit SHA; the version is in the comment.
+name: amd64 release (R84)
+
+on:
+  workflow_dispatch:
+    inputs:
+      reproducible:
+        description: Build twice and require identical SHA256SUMS
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: amd64-release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    # bash -eo pipefail: a failure before `| tee` fails the step.
+    shell: bash
+
+jobs:
+  amd64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: runner facts
+        run: |
+          set -x
+          uname -m; nproc; free -g; df -h /
+          docker version --format 'server {{.Server.Version}} {{.Server.Arch}}'
+          docker buildx version
+          git rev-parse HEAD
+          echo "VERSION=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)" >> "$GITHUB_ENV"
+      - name: release build (pinned builder, linux/amd64, image archive)
+        env:
+          REPRO: ${{ inputs.reproducible }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/logs"
+          args=(--platform linux/amd64 --image-archive --tag "lanternfish/daemon:${VERSION}-amd64")
+          if [ "$REPRO" = true ]; then args+=(--check-reproducible); fi
+          start=$(date +%s)
+          scripts/release.sh "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/logs/release.log"
+          echo "release.sh took $(( $(date +%s) - start )) s" | tee -a "$RUNNER_TEMP/logs/release.log"
+      - name: image facts
+        run: |
+          D="dist/${VERSION}/linux-amd64"
+          { echo "image id: $(docker image inspect -f '{{.Id}}' "lanternfish/daemon:${VERSION}-amd64")"
+            echo "image arch: $(docker image inspect -f '{{.Os}}/{{.Architecture}}' "lanternfish/daemon:${VERSION}-amd64")"
+            echo "daemon ELF: $(bash ops/release/elf-arch.sh "$D/lanternfish-daemon")"
+            echo "--- SHA256SUMS"; cat "$D/SHA256SUMS"
+            echo "--- IMAGE-SHA256SUMS"; cat "$D/IMAGE-SHA256SUMS"
+            echo "--- BUILDINFO.json"; cat "$D/BUILDINFO.json"
+            echo "--- files"; ls -l "$D"
+          } | tee "$RUNNER_TEMP/logs/image-facts.txt"
+      - name: container smoke (offline, --expect-arch amd64)
+        run: |
+          start=$(date +%s)
+          ops/release/smoke.sh --image "lanternfish/daemon:${VERSION}-amd64" --expect-arch amd64 2>&1 | tee "$RUNNER_TEMP/logs/smoke.log"
+          echo "smoke.sh took $(( $(date +%s) - start )) s" | tee -a "$RUNNER_TEMP/logs/smoke.log"
+      - name: unit check (systemd-analyze)
+        run: ops/release/check-unit.sh --image "lanternfish/daemon:${VERSION}-amd64" 2>&1 | tee "$RUNNER_TEMP/logs/check-unit.log"
+      - name: lfrg facts (from the pinned builder, dist profile)
+        run: |
+          D="dist/${VERSION}/linux-amd64"
+          { echo "lfrg ELF: $(bash ops/release/elf-arch.sh "$D/lfrg")"
+            "$D/lfrg" --version
+            echo "--- file (lfrg: static musl, no glibc floor)"; file "$D/lfrg" "$D/lanternfish-daemon" "$D/lanternfish"
+            file "$D/lfrg" | grep -q 'static'
+            echo "--- glibc floor, objdump -T on the runner (BUILDINFO.json has the builder's)"
+            for b in lanternfish-daemon lanternfish; do
+              echo "$b $(objdump -T "$D/$b" | grep -o 'GLIBC_[0-9][0-9.]*' | sort -t. -k2,2n -k3,3n -u | tail -1)"
+            done
+            echo "--- client archive"; tar -tzvf "$D/lanternfish-client-${VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          } 2>&1 | tee "$RUNNER_TEMP/logs/lfrg.txt"
+      - name: manifest fragment (unsigned)
+        run: |
+          scripts/release-manifest.sh assemble --out "$RUNNER_TEMP/artifact/fragment" "dist/${VERSION}/linux-amd64" 2>&1 | tee "$RUNNER_TEMP/logs/manifest.txt"
+          scripts/release-manifest.sh verify "$RUNNER_TEMP/artifact/fragment" 2>&1 | tee -a "$RUNNER_TEMP/logs/manifest.txt"
+      - name: collect
+        if: always()
+        run: |
+          # The fragment holds the archives, BUILDINFO-<target>.json and
+          # the MANIFEST; when it was not made, the release files and sums
+          # are kept instead, for the failure's reading.
+          A="$RUNNER_TEMP/artifact"
+          mkdir -p "$A"
+          cp -r "$RUNNER_TEMP/logs" "$A/" 2>/dev/null || true
+          D="dist/${VERSION}/linux-amd64"
+          if [ ! -f "$A/fragment/MANIFEST" ]; then
+            mkdir -p "$A/release"
+            for f in "$D"/*.tar.gz "$D/SHA256SUMS" "$D/IMAGE-SHA256SUMS" "$D/BUILDINFO.json"; do
+              [ -f "$f" ] && cp "$f" "$A/release/"
+            done
+          fi
+          ls -lR "$A"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: amd64-release-${{ github.sha }}
+          retention-days: 3
+          if-no-files-found: warn
+          path: ${{ runner.temp }}/artifact/

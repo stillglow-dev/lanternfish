@@ -1,0 +1,1123 @@
+{
+ "accounts": {
+  "alice": "{e0000000-0000-4000-8000-000000000003}",
+  "bob": "{e0000000-0000-4000-8000-000000000004}",
+  "carol": "{e0000000-0000-4000-8000-000000000005}",
+  "dave": "{e0000000-0000-4000-8000-000000000006}",
+  "owner": "{e0000000-0000-4000-8000-000000000002}",
+  "sync": "{e0000000-0000-4000-8000-000000000001}"
+ },
+ "exchanges": [
+  {
+   "body": {
+    "is_private": true,
+    "name": "Acme",
+    "slug": "acme",
+    "type": "workspace",
+    "uuid": "{a0000000-0000-4000-8000-000000000001}"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/workspaces/acme",
+   "provenance": "swagger",
+   "status": 200,
+   "sudo": "inv"
+  },
+  {
+   "body": {
+    "is_private": true,
+    "name": "Beta",
+    "slug": "beta",
+    "type": "workspace",
+    "uuid": "{b0000000-0000-4000-8000-000000000002}"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/workspaces/beta",
+   "provenance": "swagger",
+   "status": 200,
+   "sudo": "inv"
+  },
+  {
+   "body": {
+    "is_private": true,
+    "name": "Acme",
+    "slug": "acme",
+    "type": "workspace",
+    "uuid": "{a0000000-0000-4000-8000-000000000001}"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/workspaces/acme",
+   "provenance": "swagger",
+   "status": 200,
+   "sudo": "perms"
+  },
+  {
+   "body": {
+    "is_private": true,
+    "name": "Beta",
+    "slug": "beta",
+    "type": "workspace",
+    "uuid": "{b0000000-0000-4000-8000-000000000002}"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/workspaces/beta",
+   "provenance": "swagger",
+   "status": 200,
+   "sudo": "perms"
+  },
+  {
+   "body": {
+    "is_private": true,
+    "name": "Acme",
+    "slug": "acme",
+    "type": "workspace",
+    "uuid": "{a0000000-0000-4000-8000-000000000001}"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/workspaces/acme",
+   "provenance": "swagger",
+   "status": 200,
+   "sudo": "hooks"
+  },
+  {
+   "body": {
+    "is_private": true,
+    "name": "Beta",
+    "slug": "beta",
+    "type": "workspace",
+    "uuid": "{b0000000-0000-4000-8000-000000000002}"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/workspaces/beta",
+   "provenance": "swagger",
+   "status": 200,
+   "sudo": "hooks"
+  },
+  {
+   "body": {
+    "next": "https://api.bbc.example.test/2.0/repositories/{a0000000-0000-4000-8000-000000000001}?pagelen=2&sort=created_on&page=2",
+    "page": 1,
+    "pagelen": 2,
+    "size": 3,
+    "values": [
+     {
+      "created_on": "2026-01-01T00:00:00.000000+00:00",
+      "full_name": "acme/app",
+      "is_private": true,
+      "links": {
+       "clone": [
+        {
+         "href": "https://evil.example.test/x.git",
+         "name": "https"
+        }
+       ]
+      },
+      "mainbranch": {
+       "name": "main",
+       "type": "branch"
+      },
+      "name": "App",
+      "parent": null,
+      "project": {
+       "key": "P1",
+       "type": "project",
+       "uuid": "{c0000000-0000-4000-8000-000000000001}"
+      },
+      "scm": "git",
+      "slug": "app",
+      "type": "repository",
+      "updated_on": "2026-11-30T12:00:00.000000+00:00",
+      "uuid": "{d0000000-0000-4000-8000-000000000001}",
+      "workspace": {
+       "slug": "acme",
+       "type": "workspace",
+       "uuid": "{a0000000-0000-4000-8000-000000000001}"
+      }
+     },
+     {
+      "created_on": "2026-01-01T00:00:00.000000+00:00",
+      "full_name": "acme/lib",
+      "is_private": false,
+      "links": {
+       "clone": [
+        {
+         "href": "https://evil.example.test/x.git",
+         "name": "https"
+        }
+       ]
+      },
+      "mainbranch": {
+       "name": "main",
+       "type": "branch"
+      },
+      "name": "Lib",
+      "parent": null,
+      "project": {
+       "key": "P1",
+       "type": "project",
+       "uuid": "{c0000000-0000-4000-8000-000000000001}"
+      },
+      "scm": "git",
+      "slug": "lib",
+      "type": "repository",
+      "updated_on": "2026-11-30T12:00:00.000000+00:00",
+      "uuid": "{d0000000-0000-4000-8000-000000000002}",
+      "workspace": {
+       "slug": "acme",
+       "type": "workspace",
+       "uuid": "{a0000000-0000-4000-8000-000000000001}"
+      }
+     }
+    ]
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/repositories/%7Ba0000000-0000-4000-8000-000000000001%7D?pagelen=2&sort=created_on&page=1",
+   "provenance": "live-shape",
+   "status": 200,
+   "sudo": "inv"
+  },
+  {
+   "body": {
+    "page": 2,
+    "pagelen": 2,
+    "size": 3,
+    "values": [
+     {
+      "created_on": "2026-01-01T00:00:00.000000+00:00",
+      "full_name": "acme/tools",
+      "is_private": true,
+      "links": {
+       "clone": [
+        {
+         "href": "https://evil.example.test/x.git",
+         "name": "https"
+        }
+       ]
+      },
+      "mainbranch": {
+       "name": "main",
+       "type": "branch"
+      },
+      "name": "Tools",
+      "parent": {
+       "type": "repository",
+       "uuid": "{d0000000-0000-4000-8000-000000000001}"
+      },
+      "project": {
+       "key": "P2",
+       "type": "project",
+       "uuid": "{c0000000-0000-4000-8000-000000000002}"
+      },
+      "scm": "git",
+      "slug": "tools",
+      "type": "repository",
+      "updated_on": "2026-11-30T12:00:00.000000+00:00",
+      "uuid": "{d0000000-0000-4000-8000-000000000003}",
+      "workspace": {
+       "slug": "acme",
+       "type": "workspace",
+       "uuid": "{a0000000-0000-4000-8000-000000000001}"
+      }
+     }
+    ]
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/repositories/%7Ba0000000-0000-4000-8000-000000000001%7D?pagelen=2&sort=created_on&page=2",
+   "provenance": "live-shape",
+   "status": 200,
+   "sudo": "inv"
+  },
+  {
+   "body": {
+    "page": 1,
+    "pagelen": 2,
+    "size": 1,
+    "values": [
+     {
+      "created_on": "2026-01-01T00:00:00.000000+00:00",
+      "full_name": "beta/site",
+      "is_private": true,
+      "links": {
+       "clone": [
+        {
+         "href": "https://evil.example.test/x.git",
+         "name": "https"
+        }
+       ]
+      },
+      "mainbranch": {
+       "name": "main",
+       "type": "branch"
+      },
+      "name": "Site",
+      "parent": null,
+      "project": {
+       "key": "Q1",
+       "type": "project",
+       "uuid": "{c0000000-0000-4000-8000-000000000003}"
+      },
+      "scm": "git",
+      "slug": "site",
+      "type": "repository",
+      "updated_on": "2026-11-30T12:00:00.000000+00:00",
+      "uuid": "{d0000000-0000-4000-8000-000000000004}"
+     }
+    ]
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/repositories/%7Bb0000000-0000-4000-8000-000000000002%7D?pagelen=2&sort=created_on&page=1",
+   "provenance": "live-shape",
+   "status": 200,
+   "sudo": "inv"
+  },
+  {
+   "body": {
+    "created_on": "2026-01-01T00:00:00.000000+00:00",
+    "full_name": "acme/app",
+    "is_private": true,
+    "links": {
+     "clone": [
+      {
+       "href": "https://evil.example.test/x.git",
+       "name": "https"
+      }
+     ]
+    },
+    "mainbranch": {
+     "name": "main",
+     "type": "branch"
+    },
+    "name": "App",
+    "parent": null,
+    "project": {
+     "key": "P1",
+     "type": "project",
+     "uuid": "{c0000000-0000-4000-8000-000000000001}"
+    },
+    "scm": "git",
+    "slug": "app",
+    "type": "repository",
+    "updated_on": "2026-11-30T12:00:00.000000+00:00",
+    "uuid": "{d0000000-0000-4000-8000-000000000001}",
+    "workspace": {
+     "slug": "acme",
+     "type": "workspace",
+     "uuid": "{a0000000-0000-4000-8000-000000000001}"
+    }
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/repositories/%7Ba0000000-0000-4000-8000-000000000001%7D/%7Bd0000000-0000-4000-8000-000000000001%7D",
+   "provenance": "swagger",
+   "status": 200,
+   "sudo": "inv"
+  },
+  {
+   "body": {
+    "error": {
+     "message": "Repository not found"
+    },
+    "type": "error"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/repositories/%7Ba0000000-0000-4000-8000-000000000001%7D/%7Bd0000000-0000-4000-8000-000000000002%7D",
+   "provenance": "swagger",
+   "status": 404,
+   "sudo": "inv"
+  },
+  {
+   "body": {
+    "next": "https://api.bbc.example.test/2.0/repositories/%7Ba0000000-0000-4000-8000-000000000001%7D/%7Bd0000000-0000-4000-8000-000000000001%7D/pullrequests?state=OPEN&pagelen=2&page=2",
+    "page": 1,
+    "pagelen": 2,
+    "size": 3,
+    "values": [
+     {
+      "destination": {
+       "branch": {
+        "name": "main"
+       },
+       "repository": {
+        "type": "repository",
+        "uuid": "{d0000000-0000-4000-8000-000000000001}"
+       }
+      },
+      "id": 1,
+      "source": {
+       "branch": {
+        "name": "feature/x"
+       },
+       "commit": {
+        "hash": "000000000000"
+       },
+       "repository": {
+        "type": "repository",
+        "uuid": "{d0000000-0000-4000-8000-000000000001}"
+       }
+      },
+      "state": "OPEN",
+      "title": "PR 1",
+      "type": "pullrequest",
+      "updated_on": "2026-11-30T12:00:00.000000+00:00"
+     },
+     {
+      "destination": {
+       "branch": {
+        "name": "main"
+       },
+       "repository": {
+        "type": "repository",
+        "uuid": "{d0000000-0000-4000-8000-000000000001}"
+       }
+      },
+      "id": 2,
+      "source": {
+       "branch": {
+        "name": "fix"
+       },
+       "commit": {
+        "hash": "000000000000"
+       },
+       "repository": {
+        "type": "repository",
+        "uuid": "{d0000000-0000-4000-8000-000000000003}"
+       }
+      },
+      "state": "OPEN",
+      "title": "PR 2",
+      "type": "pullrequest",
+      "updated_on": "2026-11-30T12:00:00.000000+00:00"
+     }
+    ]
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/repositories/%7Ba0000000-0000-4000-8000-000000000001%7D/%7Bd0000000-0000-4000-8000-000000000001%7D/pullrequests?state=OPEN&pagelen=2&page=1",
+   "provenance": "swagger",
+   "status": 200,
+   "sudo": "inv"
+  },
+  {
+   "body": {
+    "page": 2,
+    "pagelen": 2,
+    "size": 3,
+    "values": [
+     {
+      "destination": {
+       "branch": {
+        "name": "main"
+       },
+       "repository": {
+        "type": "repository",
+        "uuid": "{d0000000-0000-4000-8000-000000000001}"
+       }
+      },
+      "id": 3,
+      "source": {
+       "branch": {
+        "name": "topic/y"
+       },
+       "commit": {
+        "hash": "000000000000"
+       },
+       "repository": {
+        "type": "repository",
+        "uuid": "{d0000000-0000-4000-8000-000000000001}"
+       }
+      },
+      "state": "OPEN",
+      "title": "PR 3",
+      "type": "pullrequest",
+      "updated_on": "2026-11-30T12:00:00.000000+00:00"
+     }
+    ]
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/repositories/%7Ba0000000-0000-4000-8000-000000000001%7D/%7Bd0000000-0000-4000-8000-000000000001%7D/pullrequests?state=OPEN&pagelen=2&page=2",
+   "provenance": "swagger",
+   "status": 200,
+   "sudo": "inv"
+  },
+  {
+   "body": {
+    "account_id": "5f00:sync",
+    "display_name": "Sync",
+    "nickname": "sync",
+    "type": "user",
+    "uuid": "{e0000000-0000-4000-8000-000000000001}"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/user",
+   "provenance": "swagger",
+   "status": 200,
+   "sudo": "perms"
+  },
+  {
+   "body": {
+    "account_id": "5f00:owner",
+    "display_name": "Owner",
+    "nickname": "owner",
+    "type": "user",
+    "uuid": "{e0000000-0000-4000-8000-000000000002}"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/user",
+   "provenance": "swagger",
+   "status": 200,
+   "sudo": "hooks"
+  },
+  {
+   "body": {
+    "error": {
+     "message": "Unauthorized"
+    },
+    "type": "error"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/user",
+   "provenance": "inferred",
+   "status": 401,
+   "sudo": "inv"
+  },
+  {
+   "body": {
+    "page": 1,
+    "pagelen": 100,
+    "size": 2,
+    "values": [
+     {
+      "administrator": true,
+      "type": "workspace_access",
+      "workspace": {
+       "slug": "acme",
+       "type": "workspace_base",
+       "uuid": "{a0000000-0000-4000-8000-000000000001}"
+      }
+     },
+     {
+      "administrator": true,
+      "type": "workspace_access",
+      "workspace": {
+       "slug": "beta",
+       "type": "workspace_base",
+       "uuid": "{b0000000-0000-4000-8000-000000000002}"
+      }
+     }
+    ]
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/user/workspaces?pagelen=100&page=1",
+   "provenance": "swagger",
+   "status": 200,
+   "sudo": "perms"
+  },
+  {
+   "body": {
+    "page": 1,
+    "pagelen": 100,
+    "size": 2,
+    "values": [
+     {
+      "administrator": true,
+      "type": "workspace_access",
+      "workspace": {
+       "slug": "acme",
+       "type": "workspace_base",
+       "uuid": "{a0000000-0000-4000-8000-000000000001}"
+      }
+     },
+     {
+      "administrator": false,
+      "type": "workspace_access",
+      "workspace": {
+       "slug": "beta",
+       "type": "workspace_base",
+       "uuid": "{b0000000-0000-4000-8000-000000000002}"
+      }
+     }
+    ]
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/user/workspaces?pagelen=100&page=1",
+   "provenance": "swagger",
+   "status": 200,
+   "sudo": "hooks"
+  },
+  {
+   "body": {
+    "page": 1,
+    "pagelen": 1,
+    "values": [
+     {
+      "permission": "admin",
+      "repository": {
+       "type": "repository",
+       "uuid": "{d0000000-0000-4000-8000-000000000001}"
+      },
+      "type": "repository_permission",
+      "user": {
+       "type": "user",
+       "uuid": "{e0000000-0000-4000-8000-000000000001}"
+      }
+     }
+    ]
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/workspaces/%7Ba0000000-0000-4000-8000-000000000001%7D/permissions/repositories?pagelen=1&page=1",
+   "provenance": "swagger",
+   "status": 200,
+   "sudo": "perms"
+  },
+  {
+   "body": {
+    "page": 1,
+    "pagelen": 1,
+    "values": []
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/repositories/%7Ba0000000-0000-4000-8000-000000000001%7D?pagelen=1&page=1",
+   "provenance": "swagger",
+   "status": 200,
+   "sudo": "inv"
+  },
+  {
+   "body": {
+    "page": 1,
+    "pagelen": 1,
+    "values": [
+     {
+      "permission": "admin",
+      "repository": {
+       "type": "repository",
+       "uuid": "{d0000000-0000-4000-8000-000000000001}"
+      },
+      "type": "repository_permission",
+      "user": {
+       "type": "user",
+       "uuid": "{e0000000-0000-4000-8000-000000000001}"
+      }
+     }
+    ]
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/workspaces/%7Bb0000000-0000-4000-8000-000000000002%7D/permissions/repositories?pagelen=1&page=1",
+   "provenance": "swagger",
+   "status": 200,
+   "sudo": "perms"
+  },
+  {
+   "body": {
+    "page": 1,
+    "pagelen": 1,
+    "values": []
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/repositories/%7Bb0000000-0000-4000-8000-000000000002%7D?pagelen=1&page=1",
+   "provenance": "swagger",
+   "status": 200,
+   "sudo": "inv"
+  },
+  {
+   "body": {
+    "page": 1,
+    "pagelen": 1,
+    "values": []
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/workspaces/%7Ba0000000-0000-4000-8000-000000000001%7D/hooks?pagelen=1&page=1",
+   "provenance": "swagger",
+   "status": 200,
+   "sudo": "hooks"
+  },
+  {
+   "body": {
+    "error": {
+     "message": "You must be an owner of this workspace"
+    },
+    "type": "error"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/workspaces/%7Bb0000000-0000-4000-8000-000000000002%7D/hooks?pagelen=1&page=1",
+   "provenance": "swagger",
+   "status": 403,
+   "sudo": "hooks"
+  },
+  {
+   "body": {
+    "next": "https://api.bbc.example.test/2.0/workspaces/%7Ba0000000-0000-4000-8000-000000000001%7D/permissions/repositories?pagelen=2&sort=repository.created_on&page=2",
+    "page": 1,
+    "pagelen": 2,
+    "size": 5,
+    "values": [
+     {
+      "permission": "admin",
+      "repository": {
+       "full_name": "acme/app",
+       "name": "App",
+       "type": "repository",
+       "uuid": "{d0000000-0000-4000-8000-000000000001}"
+      },
+      "type": "repository_permission",
+      "user": {
+       "nickname": "sync",
+       "type": "user",
+       "uuid": "{e0000000-0000-4000-8000-000000000001}"
+      }
+     },
+     {
+      "permission": "read",
+      "repository": {
+       "full_name": "acme/app",
+       "name": "App",
+       "type": "repository",
+       "uuid": "{d0000000-0000-4000-8000-000000000001}"
+      },
+      "type": "repository_permission",
+      "user": {
+       "nickname": "alice",
+       "type": "user",
+       "uuid": "{e0000000-0000-4000-8000-000000000003}"
+      }
+     }
+    ]
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/workspaces/%7Ba0000000-0000-4000-8000-000000000001%7D/permissions/repositories?pagelen=2&sort=repository.created_on&page=1",
+   "provenance": "swagger",
+   "status": 200,
+   "sudo": "perms"
+  },
+  {
+   "body": {
+    "next": "https://api.bbc.example.test/2.0/workspaces/%7Ba0000000-0000-4000-8000-000000000001%7D/permissions/repositories?pagelen=2&sort=repository.created_on&page=3",
+    "page": 2,
+    "pagelen": 2,
+    "size": 5,
+    "values": [
+     {
+      "permission": "write",
+      "repository": {
+       "full_name": "acme/app",
+       "name": "App",
+       "type": "repository",
+       "uuid": "{d0000000-0000-4000-8000-000000000001}"
+      },
+      "type": "repository_permission",
+      "user": {
+       "nickname": "bob",
+       "type": "user",
+       "uuid": "{e0000000-0000-4000-8000-000000000004}"
+      }
+     },
+     {
+      "permission": "none",
+      "repository": {
+       "full_name": "acme/app",
+       "name": "App",
+       "type": "repository",
+       "uuid": "{d0000000-0000-4000-8000-000000000001}"
+      },
+      "type": "repository_permission",
+      "user": {
+       "nickname": "carol",
+       "type": "user",
+       "uuid": "{e0000000-0000-4000-8000-000000000005}"
+      }
+     }
+    ]
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/workspaces/%7Ba0000000-0000-4000-8000-000000000001%7D/permissions/repositories?pagelen=2&sort=repository.created_on&page=2",
+   "provenance": "swagger",
+   "status": 200,
+   "sudo": "perms"
+  },
+  {
+   "body": {
+    "page": 3,
+    "pagelen": 2,
+    "size": 5,
+    "values": [
+     {
+      "permission": "read",
+      "repository": {
+       "full_name": "acme/lib",
+       "name": "Lib",
+       "type": "repository",
+       "uuid": "{d0000000-0000-4000-8000-000000000002}"
+      },
+      "type": "repository_permission",
+      "user": {
+       "nickname": "dave",
+       "type": "user",
+       "uuid": "{e0000000-0000-4000-8000-000000000006}"
+      }
+     }
+    ]
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/workspaces/%7Ba0000000-0000-4000-8000-000000000001%7D/permissions/repositories?pagelen=2&sort=repository.created_on&page=3",
+   "provenance": "swagger",
+   "status": 200,
+   "sudo": "perms"
+  },
+  {
+   "body": {
+    "page": 1,
+    "pagelen": 2,
+    "size": 1,
+    "values": [
+     {
+      "permission": "read",
+      "repository": {
+       "full_name": "beta/site",
+       "name": "Site",
+       "type": "repository",
+       "uuid": "{d0000000-0000-4000-8000-000000000004}"
+      },
+      "type": "repository_permission",
+      "user": {
+       "nickname": "alice",
+       "type": "user",
+       "uuid": "{e0000000-0000-4000-8000-000000000003}"
+      }
+     }
+    ]
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/workspaces/%7Bb0000000-0000-4000-8000-000000000002%7D/permissions/repositories?pagelen=2&sort=repository.created_on&page=1",
+   "provenance": "swagger",
+   "status": 200,
+   "sudo": "perms"
+  },
+  {
+   "body": {
+    "next": "https://api.bbc.example.test/2.0/workspaces/%7Ba0000000-0000-4000-8000-000000000001%7D/permissions/repositories/%7Bd0000000-0000-4000-8000-000000000001%7D?pagelen=2&page=2",
+    "page": 1,
+    "pagelen": 2,
+    "size": 3,
+    "values": [
+     {
+      "permission": "admin",
+      "repository": {
+       "full_name": "acme/app",
+       "name": "App",
+       "type": "repository",
+       "uuid": "{d0000000-0000-4000-8000-000000000001}"
+      },
+      "type": "repository_permission",
+      "user": {
+       "nickname": "sync",
+       "type": "user",
+       "uuid": "{e0000000-0000-4000-8000-000000000001}"
+      }
+     },
+     {
+      "permission": "read",
+      "repository": {
+       "full_name": "acme/app",
+       "name": "App",
+       "type": "repository",
+       "uuid": "{d0000000-0000-4000-8000-000000000001}"
+      },
+      "type": "repository_permission",
+      "user": {
+       "nickname": "alice",
+       "type": "user",
+       "uuid": "{e0000000-0000-4000-8000-000000000003}"
+      }
+     }
+    ]
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/workspaces/%7Ba0000000-0000-4000-8000-000000000001%7D/permissions/repositories/%7Bd0000000-0000-4000-8000-000000000001%7D?pagelen=2&page=1",
+   "provenance": "swagger",
+   "status": 200,
+   "sudo": "perms"
+  },
+  {
+   "body": {
+    "page": 2,
+    "pagelen": 2,
+    "size": 3,
+    "values": [
+     {
+      "permission": "write",
+      "repository": {
+       "full_name": "acme/app",
+       "name": "App",
+       "type": "repository",
+       "uuid": "{d0000000-0000-4000-8000-000000000001}"
+      },
+      "type": "repository_permission",
+      "user": {
+       "nickname": "bob",
+       "type": "user",
+       "uuid": "{e0000000-0000-4000-8000-000000000004}"
+      }
+     }
+    ]
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/workspaces/%7Ba0000000-0000-4000-8000-000000000001%7D/permissions/repositories/%7Bd0000000-0000-4000-8000-000000000001%7D?pagelen=2&page=2",
+   "provenance": "swagger",
+   "status": 200,
+   "sudo": "perms"
+  },
+  {
+   "body": {
+    "account_id": "5f00:alice",
+    "display_name": "Alice",
+    "nickname": "alice",
+    "type": "user",
+    "uuid": "{e0000000-0000-4000-8000-000000000003}"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/user",
+   "provenance": "swagger",
+   "status": 200,
+   "sudo": "alice"
+  },
+  {
+   "body": {
+    "account_id": "5f00:bob",
+    "display_name": "Bob",
+    "nickname": "bob",
+    "type": "user",
+    "uuid": "{e0000000-0000-4000-8000-000000000004}"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/user",
+   "provenance": "swagger",
+   "status": 200,
+   "sudo": "bob"
+  },
+  {
+   "body": {
+    "page": 1,
+    "pagelen": 2,
+    "size": 1,
+    "values": [
+     {
+      "created_on": "2026-01-01T00:00:00.000000+00:00",
+      "full_name": "acme/app",
+      "is_private": true,
+      "links": {
+       "clone": [
+        {
+         "href": "https://evil.example.test/x.git",
+         "name": "https"
+        }
+       ]
+      },
+      "mainbranch": {
+       "name": "main",
+       "type": "branch"
+      },
+      "name": "App",
+      "parent": null,
+      "project": {
+       "key": "P1",
+       "type": "project",
+       "uuid": "{c0000000-0000-4000-8000-000000000001}"
+      },
+      "scm": "git",
+      "slug": "app",
+      "type": "repository",
+      "updated_on": "2026-11-30T12:00:00.000000+00:00",
+      "uuid": "{d0000000-0000-4000-8000-000000000001}",
+      "workspace": {
+       "slug": "acme",
+       "type": "workspace",
+       "uuid": "{a0000000-0000-4000-8000-000000000001}"
+      }
+     }
+    ]
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/repositories/%7Ba0000000-0000-4000-8000-000000000001%7D?q=is_private%3Dtrue&pagelen=2&sort=created_on&page=1",
+   "provenance": "swagger",
+   "status": 200,
+   "sudo": "alice"
+  },
+  {
+   "body": {
+    "page": 1,
+    "pagelen": 2,
+    "size": 1,
+    "values": [
+     {
+      "created_on": "2026-01-01T00:00:00.000000+00:00",
+      "full_name": "beta/site",
+      "is_private": true,
+      "links": {
+       "clone": [
+        {
+         "href": "https://evil.example.test/x.git",
+         "name": "https"
+        }
+       ]
+      },
+      "mainbranch": {
+       "name": "main",
+       "type": "branch"
+      },
+      "name": "Site",
+      "parent": null,
+      "project": {
+       "key": "Q1",
+       "type": "project",
+       "uuid": "{c0000000-0000-4000-8000-000000000003}"
+      },
+      "scm": "git",
+      "slug": "site",
+      "type": "repository",
+      "updated_on": "2026-11-30T12:00:00.000000+00:00",
+      "uuid": "{d0000000-0000-4000-8000-000000000004}",
+      "workspace": {
+       "slug": "beta",
+       "type": "workspace",
+       "uuid": "{b0000000-0000-4000-8000-000000000002}"
+      }
+     }
+    ]
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/repositories/%7Bb0000000-0000-4000-8000-000000000002%7D?q=is_private%3Dtrue&pagelen=2&sort=created_on&page=1",
+   "provenance": "swagger",
+   "status": 200,
+   "sudo": "alice"
+  },
+  {
+   "body": {
+    "page": 1,
+    "pagelen": 2,
+    "size": 0,
+    "values": []
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/repositories/%7Ba0000000-0000-4000-8000-000000000001%7D?q=is_private%3Dtrue&pagelen=2&sort=created_on&page=1",
+   "provenance": "swagger",
+   "status": 200,
+   "sudo": "bob"
+  },
+  {
+   "body": {
+    "page": 1,
+    "pagelen": 2,
+    "size": 0,
+    "values": []
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/repositories/%7Bb0000000-0000-4000-8000-000000000002%7D?q=is_private%3Dtrue&pagelen=2&sort=created_on&page=1",
+   "provenance": "swagger",
+   "status": 200,
+   "sudo": "bob"
+  },
+  {
+   "body": {
+    "active": true,
+    "description": "lanternfish",
+    "events": [
+     "repo:push",
+     "repo:updated",
+     "repo:transfer",
+     "repo:created",
+     "repo:deleted",
+     "repo:imported",
+     "project:updated"
+    ],
+    "secret_set": true,
+    "subject_type": "workspace",
+    "type": "webhook_subscription",
+    "url": "https://hooks.example.com/bbc/acme",
+    "uuid": "{f0000000-0000-4000-8000-000000000001}"
+   },
+   "headers": {},
+   "method": "POST",
+   "path": "/2.0/workspaces/%7Ba0000000-0000-4000-8000-000000000001%7D/hooks",
+   "provenance": "swagger",
+   "status": 201,
+   "sudo": "hooks"
+  },
+  {
+   "body": {
+    "active": true,
+    "description": "lanternfish",
+    "events": [
+     "repo:push",
+     "repo:updated",
+     "repo:transfer",
+     "repo:created",
+     "repo:deleted",
+     "repo:imported",
+     "project:updated"
+    ],
+    "secret_set": true,
+    "subject_type": "workspace",
+    "type": "webhook_subscription",
+    "url": "https://hooks.example.com/bbc/acme",
+    "uuid": "{f0000000-0000-4000-8000-000000000001}"
+   },
+   "headers": {},
+   "method": "GET",
+   "path": "/2.0/workspaces/%7Ba0000000-0000-4000-8000-000000000001%7D/hooks/%7Bf0000000-0000-4000-8000-000000000001%7D",
+   "provenance": "swagger",
+   "status": 200,
+   "sudo": "hooks"
+  }
+ ],
+ "hooks": {
+  "acme": "{f0000000-0000-4000-8000-000000000001}"
+ },
+ "origin": "https://api.bbc.example.test",
+ "projects": {
+  "P1": "{c0000000-0000-4000-8000-000000000001}",
+  "P2": "{c0000000-0000-4000-8000-000000000002}",
+  "Q1": "{c0000000-0000-4000-8000-000000000003}"
+ },
+ "repos": {
+  "app": "{d0000000-0000-4000-8000-000000000001}",
+  "lib": "{d0000000-0000-4000-8000-000000000002}",
+  "site": "{d0000000-0000-4000-8000-000000000004}",
+  "tools": "{d0000000-0000-4000-8000-000000000003}"
+ },
+ "workspaces": {
+  "acme": "{a0000000-0000-4000-8000-000000000001}",
+  "beta": "{b0000000-0000-4000-8000-000000000002}"
+ }
+}

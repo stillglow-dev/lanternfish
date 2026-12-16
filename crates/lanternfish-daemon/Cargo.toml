@@ -1,0 +1,54 @@
+[package]
+name = "lanternfish-daemon"
+description = "The lanternfish daemon: config, identity, synced visibility and the serve role over lanternfish-scm and lanternfish-server (docs/design/e2e.md)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "lanternfish-daemon"
+path = "src/main.rs"
+
+[dependencies]
+lanternfish-scm = { workspace = true }
+lanternfish-server = { workspace = true }
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+clap = { workspace = true }
+roaring = { workspace = true }
+blake3 = { workspace = true }
+tokio = { workspace = true }
+axum = { workspace = true }
+toml = { workspace = true }
+lanternfish-core = { workspace = true }
+lanternfish-index = { workspace = true }
+lanternfish-nav = { workspace = true }
+ring = { workspace = true }
+rustls = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+tokio-rustls = { workspace = true }
+libc = { workspace = true }
+
+[dev-dependencies]
+# The index's test-only fault seams, for the binaries the tests spawn
+# (`pipeline_bin.rs` pauses an update); only in builds with test targets.
+lanternfish-index = { workspace = true, features = ["test-seams"] }
+rcgen = { workspace = true }
+# R124 slice 3: the team certificate and the member bundle are checked
+# with lfrg's own rules (`pin::check_self_signed`, `setup::parse_bundle`).
+# A workspace crate, test builds only.
+lanternfish-client = { path = "../lanternfish-client" }
+tempfile = { workspace = true }
+rand = { workspace = true }
+rand_chacha = { workspace = true }
+rusqlite = { workspace = true }
+
+[lints]
+workspace = true

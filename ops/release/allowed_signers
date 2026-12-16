@@ -1,0 +1,9 @@
+# The release signing key.
+#
+# scripts/release-sign.sh signs only with a key listed here, and checks
+# each new MANIFEST.sig against this file. It lists no key yet: the release
+# maintainer adds theirs, one line, when the signing key is chosen:
+#
+#   release@lanternfish.io namespaces="lanternfish-release,lanternfish-installer" ssh-ed25519 AAAA...
+#
+# Until then release-sign.sh refuses every key.

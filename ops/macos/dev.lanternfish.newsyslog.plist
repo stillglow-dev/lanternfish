@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  lanternfish's log rotator on macOS (design notes, not published).
+  Install as /Library/LaunchDaemons/dev.lanternfish.newsyslog.plist,
+  root:wheel, mode 0644, with its rule ops/macos/newsyslog.conf at
+  /opt/lanternfish/etc/newsyslog.conf, root:wheel, mode 0644: neither may be
+  writable by _lanternfish, or it could rewrite its own rule.
+    sudo launchctl bootstrap system /Library/LaunchDaemons/dev.lanternfish.newsyslog.plist
+  Remove: sudo launchctl bootout system/dev.lanternfish.newsyslog
+  newsyslog runs as the daemon's user, never as root, and never from
+  /etc/newsyslog.d: root's newsyslog follows links in the directory it
+  rotates (which _lanternfish owns) and signals whatever pid the pid file
+  holds (which _lanternfish writes) (rev-r86mac H1). As _lanternfish, -r
+  lets it run without root; it creates the new log as _lanternfish (the
+  rule has no owner field) and can signal only _lanternfish's processes.
+  Hourly, at minute 30, as macOS's own newsyslog job.
+  Not loaded by any script in this repository (it needs sudo).
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>dev.lanternfish.newsyslog</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/sbin/newsyslog</string>
+		<string>-r</string>
+		<string>-f</string>
+		<string>/opt/lanternfish/etc/newsyslog.conf</string>
+	</array>
+	<key>UserName</key>
+	<string>_lanternfish</string>
+	<key>GroupName</key>
+	<string>_lanternfish</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+	<key>WorkingDirectory</key>
+	<string>/opt/lanternfish/var</string>
+	<!-- 0077 (decimal 63): the new log is created 0600. -->
+	<key>Umask</key>
+	<integer>63</integer>
+	<key>StartCalendarInterval</key>
+	<dict>
+		<key>Minute</key>
+		<integer>30</integer>
+	</dict>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<!-- newsyslog's own complaints ("can't open pid file", a config error)
+	     go here, outside var/ (root-owned directory, file pre-created as
+	     _lanternfish 0600 by the installer). -->
+	<key>StandardOutPath</key>
+	<string>/opt/lanternfish/log/newsyslog-stderr.log</string>
+	<key>StandardErrorPath</key>
+	<string>/opt/lanternfish/log/newsyslog-stderr.log</string>
+</dict>
+</plist>

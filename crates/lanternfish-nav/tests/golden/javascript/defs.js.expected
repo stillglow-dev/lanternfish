@@ -1,0 +1,18 @@
+status ok has_errors false
+def function parseConfig 3:10
+def function gen 4:11
+def class Config 5:7
+def field count 6:3
+def method method 8:3
+def function arrow 10:7
+def variable plain 11:5
+def variable old 12:5
+def variable tpl 13:7
+def function assigned 14:5
+def variable o 15:7
+def function key 15:13
+comment 1:1-2:20 "// Golden: every JavaScript definition f…"
+string 11:13-11:23 "\"a string\""
+string 12:11-12:19 "'single'"
+string 13:13-13:21 "`before "
+string 13:29-13:36 " after`"

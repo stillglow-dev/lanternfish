@@ -1,0 +1,4 @@
+status ok has_errors true
+def function Good 3:6
+error 5:1-6:1
+error 7:1-8:1

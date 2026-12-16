@@ -1,0 +1,252 @@
+$ {"claims":[{"kind":"contains","repo":"h/app","subject":{"query":"RetryPolicy"}}]}
+[0] supported match contains h/app@main — matched in h/app@main | h/app@main:src/App.java#L4
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"contains","repo":"h/app","subject":{"query":"NoSuchThingAnywhere"}}]}
+[0] unverifiable path_only_in_scope contains h/app@main — 1 file(s) in scope of h/app@main could hold the text but are not content-searchable (too large, LFS or unclassified)
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"contains","repo":"h/app","subject":{"query":"SECRETPHRASE"}}]}
+[0] unverifiable path_only_in_scope contains h/app@main — 1 file(s) in scope of h/app@main could hold the text but are not content-searchable (too large, LFS or unclassified)
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"contains","repo":"h/app","subject":{"query":"Retry","scope":{"path":"src/**"}}}]}
+[0] supported match contains h/app@main — matched in h/app@main | h/app@main:src/App.java#L4
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"contains","repo":"h/app","subject":{"query":"(","regex":true}}]}
+[0] unverifiable invalid_claim contains h/app@main — invalid claim: invalid_query: regex: unclosed group (the dialect is RE2 ∩ Rust regex; escape metacharacters, or pass regex:false)
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"contains","repo":"h/hid","subject":{"query":"RetryPolicy"}}]}
+[0] unverifiable unknown_target contains h/hid — repo or ref not found
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"contains","repo":"h/nosuch","subject":{"query":"RetryPolicy"}}]}
+[0] unverifiable unknown_target contains h/nosuch — repo or ref not found
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"contains","repo":"h/app@other","subject":{"query":"RetryPolicy"}}]}
+[0] unverifiable unknown_target contains h/app — repo or ref not found
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"contains","repo":"h/app@nosuch","subject":{"query":"RetryPolicy"}}]}
+[0] unverifiable unknown_target contains h/app — repo or ref not found
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"contains","repo":"h/app@refs/heads/other","subject":{"query":"RetryPolicy"}}]}
+[0] unverifiable unknown_target contains h/app — repo or ref not found
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"contains","repo":"not a repo id!","subject":{"query":"RetryPolicy"}}]}
+[0] unverifiable invalid_claim contains not a repo id! — invalid claim: malformed repo id
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"contains","repo":"h/app"}]}
+[0] unverifiable invalid_claim contains h/app — invalid claim: missing field `subject`
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"teleports","repo":"h/app","subject":{}}]}
+[0] unverifiable invalid_claim teleports h/app@main — invalid claim: unknown kind "teleports"
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"depends_on","repo":"h/app","subject":{"coordinate":"maven:org.s:starter","via":"direct"}}]}
+[0] supported edge depends_on h/app@main — h/app@main declares maven:org.s:starter (compile) | h/app@main:pom.xml#L6
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"depends_on","repo":"h/app","subject":{"coordinate":"maven:org.nope:nope","via":"direct"}}]}
+[0] contradicted no_edge_complete depends_on h/app@main — no module of h/app@main declares maven:org.nope:nope (complete static model)
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"depends_on","repo":"h/app","subject":{"coordinate":"maven:org.other:thing","via":"direct"}}]}
+[0] contradicted no_edge_complete depends_on h/app@main — no module of h/app@main declares maven:org.other:thing (complete static model)
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"depends_on","repo":"h/app","subject":{"coordinate":"maven:org.leaf:leaf","via":"transitive"}}]}
+[0] unverifiable route_drops depends_on h/app@main — the only route found loses it at hop 3: h/r's published artifact loses its own module (dropped) | h/app@main:pom.xml#L6, h/r@main:impl/pom.xml#L2
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"depends_on","repo":"h/app","subject":{"coordinate":"maven:org.leaf:leaf","via":"any"}}]}
+[0] unverifiable route_drops depends_on h/app@main — the only route found loses it at hop 3: h/r's published artifact loses its own module (dropped) | h/app@main:pom.xml#L6, h/r@main:impl/pom.xml#L2
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"depends_on","repo":"h/app","subject":{"coordinate":"maven:org.h:hidlib","via":"direct"}}]}
+[0] supported edge depends_on h/app@main — h/app@main declares maven:org.h:hidlib (compile) | h/app@main:pom.xml#L7
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"depends_on","repo":"h/app","subject":{"coordinate":"maven:org.s:starter@[1,2)","via":"direct"}}]}
+[0] supported edge depends_on h/app@main — h/app@main declares maven:org.s:starter, built inside [1,2) | h/app@main:pom.xml#L6
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"depends_on","repo":"h/app","subject":{"coordinate":"maven:org.s:starter","exposure":"compile","via":"direct"}}]}
+[0] supported edge depends_on h/app@main — h/app@main declares maven:org.s:starter (compile) | h/app@main:pom.xml#L6
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"depends_on","repo":"h/starter","subject":{"coordinate":"maven:org.leaf:leaf","via":"transitive"}}]}
+[0] unverifiable route_drops depends_on h/starter@main — the only route found loses it at hop 2: h/r's published artifact loses its own module (dropped) | h/starter@main:pom.xml#L6, h/r@main:impl/pom.xml#L2
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"depends_on","repo":"h/conv","subject":{"coordinate":"maven:org.magic:magic","via":"direct"}}]}
+[0] unverifiable model_incomplete depends_on h/conv@main — module build.gradle.kts is not fully modelled (convention_plugin)
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"depends_on","repo":"h/conv","subject":{"coordinate":"maven:org.x:y","via":"direct"}}]}
+[0] supported edge depends_on h/conv@main — h/conv@main declares maven:org.x:y (compile) | h/conv@main:build.gradle.kts#L6
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"depends_on","repo":"h/hid","subject":{"coordinate":"maven:org.leaf:leaf","via":"direct"}}]}
+[0] unverifiable unknown_target depends_on h/hid — repo or ref not found
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"resolved_version_in_range","repo":"h/app","subject":{"coordinate":"maven:org.s:starter","range":"[1,2)"}}]}
+[0] supported fact_inside resolved_version_in_range h/app@main — every build of maven:org.s:starter in h/app@main is inside [1,2) | h/app@main:pom.xml#L6
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"resolved_version_in_range","repo":"h/app","subject":{"coordinate":"maven:org.s:starter","range":"[2,)"}}]}
+[0] contradicted fact_outside resolved_version_in_range h/app@main — h/app@main builds maven:org.s:starter at 1 in pom.xml, outside [2,) | h/app@main:pom.xml#L6
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"resolved_version_in_range","repo":"h/app","subject":{"coordinate":"maven:org.nope:nope","range":"[1,)"}}]}
+[0] unverifiable no_fact resolved_version_in_range h/app@main — no build fact for maven:org.nope:nope in h/app@main; check depends_on
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"publishes","repo":"h/r","subject":{"coordinate":"maven:org.r:agg"}}]}
+[0] supported published publishes h/r@main — h/r@main publishes maven:org.r:agg from agg/pom.xml | h/r@main:agg/pom.xml#L1
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"publishes","repo":"h/r","subject":{"coordinate":"maven:org.r:nope"}}]}
+[0] unverifiable model_incomplete publishes h/r@main — h/r@main publishes maven:org.r:agg by convention (inferred); the claimed coordinate may be it | h/r@main:agg/pom.xml#L1
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"publishes","repo":"h/leaf","subject":{"coordinate":"maven:org.leaf:nope"}}]}
+[0] contradicted not_published_complete publishes h/leaf@main — no module of h/leaf@main publishes maven:org.leaf:nope (complete static model)
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"depends_on","repo":"h/goapp","subject":{"coordinate":"go:example.test/acme/lib/retry","via":"direct"}}]}
+[0] supported edge depends_on h/goapp@main — h/goapp@main declares go:example.test/acme/lib/retry (compile) | h/goapp@main:go.mod#L5
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"depends_on","repo":"h/goapp","subject":{"coordinate":"go:example.test/acme/libx","via":"direct"}}]}
+[0] contradicted no_edge_complete depends_on h/goapp@main — no module of h/goapp@main declares go:example.test/acme/libx (complete static model)
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"publishes","repo":"h/hid","subject":{"coordinate":"maven:org.h:hidlib"}}]}
+[0] unverifiable unknown_target publishes h/hid — repo or ref not found
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"exposes","repo":"h/r","subject":{"dependency":"maven:org.r:impl","publication":"maven:org.r:agg"}}]}
+[0] contradicted not_exposed exposes h/r@main — maven:org.r:agg passes maven:org.r:impl on as dropped | h/r@main:agg/pom.xml#L2, h/r@main:agg/pom.xml#L1
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"exposes","repo":"h/r","subject":{"dependency":"maven:org.leaf:leaf","exposure":"compile","publication":"maven:org.r:impl"}}]}
+[0] supported exposed exposes h/r@main — maven:org.r:impl passes maven:org.leaf:leaf on as transitive_compile | h/r@main:impl/pom.xml#L2, h/r@main:impl/pom.xml#L1
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"exposes","repo":"h/r","subject":{"dependency":"maven:org.leaf:leaf","publication":"maven:org.r:agg"}}]}
+[0] unverifiable exposure_unknown exposes h/r@main — maven:org.leaf:leaf is declared by impl/pom.xml, not by maven:org.r:agg's module; the internal link is not checked | h/r@main:impl/pom.xml#L2
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"exposes","repo":"h/r","subject":{"dependency":"maven:org.leaf:leaf","publication":"maven:org.r:none"}}]}
+[0] unverifiable publication_not_found exposes h/r@main — h/r@main has no publication maven:org.r:none in the graph (it may be computed)
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"vendors","repo":"h/app","subject":{"source":"h/leaf@main:src/Util.java"}}]}
+[0] supported copy vendors h/app@main — h/app@main holds an exact copy | h/app@main:third_party/Util.java
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"vendors","repo":"h/app","subject":{"source":"h/hid@main:src/Hid.java"}}]}
+[0] unverifiable unknown_target vendors h/app@main — source not found
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"vendors","repo":"h/app","subject":{"source":"h/zzz@main:src/Hid.java"}}]}
+[0] unverifiable unknown_target vendors h/app@main — source not found
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"vendors","repo":"h/app","subject":{"snippet":"return 2 * x;"}}]}
+[0] supported copy vendors h/app@main — h/app@main holds the snippet | h/app@main:third_party/Util.java#L5
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"vendors","repo":"h/app","subject":{"snippet":"hiddenpolicy"}}]}
+[0] unverifiable no_copy_found vendors h/app@main — the snippet is not in h/app@main; an edited copy can differ
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"vendors","repo":"h/app","subject":{"coordinate":"git-submodule:https://h.invalid/x.git"}}]}
+[0] unverifiable no_copy_found vendors h/app@main — no gitlink to git-submodule:h.invalid/x in h/app@main; a copied or downloaded package is not modelled
+snapshot: <snapshot 0>
+
+$ {"claims":[{"cite":"h/app@main:src/App.java#L4","kind":"depends_on","repo":"h/app","subject":{"coordinate":"maven:org.s:starter","via":"direct"}}]}
+[0] supported edge depends_on h/app@main — h/app@main declares maven:org.s:starter (compile) | h/app@main:pom.xml#L6  cite:not_evidence → h/app@main:pom.xml#L6
+snapshot: <snapshot 0>
+
+$ {"claims":[{"cite":"h/app@main:pom.xml","kind":"depends_on","repo":"h/app","subject":{"coordinate":"maven:org.s:starter","via":"direct"}}]}
+[0] supported edge depends_on h/app@main — h/app@main declares maven:org.s:starter (compile) | h/app@main:pom.xml#L6  cite:ok
+snapshot: <snapshot 0>
+
+$ {"claims":[{"cite":"h/app@main:src/App.java#L4","kind":"contains","repo":"h/app","subject":{"query":"RetryPolicy"}}]}
+[0] supported match contains h/app@main — matched in h/app@main | h/app@main:src/App.java#L4  cite:ok
+snapshot: <snapshot 0>
+
+$ {"claims":[{"cite":"h/app@main:pom.xml#L1","kind":"contains","repo":"h/app","subject":{"query":"RetryPolicy"}}]}
+[0] supported match contains h/app@main — matched in h/app@main | h/app@main:src/App.java#L4  cite:not_evidence → h/app@main:src/App.java#L4
+snapshot: <snapshot 0>
+
+$ {"claims":[{"cite":"h/hid@main:src/Hid.java#L2","kind":"contains","repo":"h/app","subject":{"query":"RetryPolicy"}}]}
+[0] supported match contains h/app@main — matched in h/app@main | h/app@main:src/App.java#L4  cite:not_found → h/app@main:src/App.java#L4
+snapshot: <snapshot 0>
+
+$ {"claims":[{"cite":"h/zzz@main:src/Hid.java#L2","kind":"contains","repo":"h/app","subject":{"query":"RetryPolicy"}}]}
+[0] supported match contains h/app@main — matched in h/app@main | h/app@main:src/App.java#L4  cite:not_found → h/app@main:src/App.java#L4
+snapshot: <snapshot 0>
+
+$ {"claims":[{"cite":"h/app@other:src/App.java#L4","kind":"contains","repo":"h/app","subject":{"query":"RetryPolicy"}}]}
+[0] supported match contains h/app@main — matched in h/app@main | h/app@main:src/App.java#L4  cite:not_found → h/app@main:src/App.java#L4
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"contains","repo":"h/app","subject":{"query":"RetryPolicy"}},{"kind":"contains","repo":"h/app"},{"kind":"contains","repo":"h/hid","subject":{"query":"RetryPolicy"}},{"kind":"depends_on","repo":"h/app","subject":{"coordinate":"maven:org.s:starter","via":"direct"}}]}
+[0] supported match contains h/app@main — matched in h/app@main | h/app@main:src/App.java#L4
+[1] unverifiable invalid_claim contains h/app — invalid claim: missing field `subject`
+[2] unverifiable unknown_target contains h/hid — repo or ref not found
+[3] supported edge depends_on h/app@main — h/app@main declares maven:org.s:starter (compile) | h/app@main:pom.xml#L6
+snapshot: <snapshot 0>
+
+$ {"claims":[{"kind":"contains","repo":"h/nosuch","subject":{"query":"RetryPolicy"}},{"kind":"contains","repo":"h/app","subject":{"query":"NoSuchThingAnywhere"}}],"response_format":"detailed"}
+{
+  "complete": true,
+  "exact_topk": true,
+  "generation": "v1:8ef92e90f02a13b2baa7be2fb6a39b84",
+  "index_lag_s": null,
+  "order": "canonical",
+  "perm_as_of": "2026-01-01T00:00:00Z",
+  "perm_source": "static",
+  "perm_staleness_s": 0,
+  "results": [
+    {
+      "evidence": [],
+      "id": "0",
+      "kind": "contains",
+      "reason": "repo or ref not found",
+      "reason_code": "unknown_target",
+      "repo": "h/nosuch",
+      "verdict": "unverifiable"
+    },
+    {
+      "evidence": [],
+      "id": "1",
+      "kind": "contains",
+      "qualifiers": {
+        "path_only": {
+          "file_too_large": 1
+        }
+      },
+      "reason": "1 file(s) in scope of h/app@main could hold the text but are not content-searchable (too large, LFS or unclassified)",
+      "reason_code": "path_only_in_scope",
+      "ref": "refs/heads/main",
+      "repo": "h/app",
+      "verdict": "unverifiable"
+    }
+  ],
+  "skipped": [],
+  "snapshot": "<snapshot 0>",
+  "truncation_reason": null
+}
+

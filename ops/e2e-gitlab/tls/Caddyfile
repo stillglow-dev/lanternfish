@@ -1,0 +1,11 @@
+# TLS front for GitLab: the per-run leaf (CA in $LF_E2E_GITLAB_RUN/tls/ca.pem).
+{
+	auto_https off
+	admin off
+	persist_config off
+}
+
+https://:18945 {
+	tls /tls/leaf.pem /tls/leaf.key
+	reverse_proxy gitlab:8929
+}

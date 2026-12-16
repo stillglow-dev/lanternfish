@@ -1,0 +1,12 @@
+{
+  "connections": {
+    "gh-app": {
+      "type": "github",
+      "orgs": ["acme", "acme-labs"]
+    }
+  },
+  /* The App's private key is a reference; the importer never reads it. */
+  "apps": [
+    { "type": "github", "id": "123456", "privateKey": { "env": "GH_APP_KEY" } }
+  ]
+}

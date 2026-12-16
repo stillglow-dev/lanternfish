@@ -1,0 +1,22 @@
+# Ground-truth read matrix for the synthetic GitHub fixture (gen.py), in
+# the format of ../gitea/expected.tsv. Columns (tab-separated):
+#   hosts  repo  ref  readers
+# hosts: github (deployment = cloud) | github-server (deployment = server,
+#        anonymous_public unset). Both read the same stand.json.
+# readers: comma list of fixture accounts that CAN read; everyone else in
+#        alice,bob,carol,dave,erin,frank,anonymous must NOT. "-" = nobody.
+# sync-bot (the PAT owner, an owner of both organisations) is not listed.
+# Accounts: alice owner of acme (member of tools); bob acme member through
+# a team; carol acme member through a child team; dave acme member with no
+# grant; erin outside collaborator of acme/app; frank member of tools only.
+# handbook is internal: the owning organisation's members read it; erin
+# (outside collaborator) and frank (another organisation) must not (F15).
+github,github-server	app	*	alice,bob,carol,erin
+github	site	*	alice,bob,carol,dave,erin,frank,anonymous
+github-server	site	*	alice,bob,carol,dave,erin,frank
+github,github-server	handbook	*	alice,bob,carol,dave
+github	old	*	alice,bob,carol,dave,erin,frank,anonymous
+github-server	old	*	alice,bob,carol,dave,erin,frank
+github,github-server	frozen	*	alice
+github,github-server	app-fork	*	alice,bob
+github,github-server	lib	*	alice,frank

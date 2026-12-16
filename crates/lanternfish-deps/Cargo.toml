@@ -1,0 +1,27 @@
+[package]
+name = "lanternfish-deps"
+description = "Lane depgraph: static cross-repo dependency graph built from manifests and lockfiles read out of bare mirrors."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "lanternfish-deps"
+path = "src/main.rs"
+
+[dependencies]
+lanternfish-core = { workspace = true }
+anyhow = { workspace = true }
+blake3 = { workspace = true }
+clap = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+rusqlite = { workspace = true }
+
+[lints]
+workspace = true

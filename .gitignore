@@ -1,0 +1,21 @@
+/target/
+**/*.rs.bk
+.DS_Store
+
+# Corpus data lives in $LANTERNFISH_DATA, never here.
+/data/
+/lanternfish-data/
+*.git/
+/fixtures/out/
+/mirrors/
+/blobs/
+/indexes/
+/truth/
+/reports/
+
+# scripts/release.sh output.
+/dist/
+
+.claude/
+.playwright-mcp/
+.impeccable/config.json

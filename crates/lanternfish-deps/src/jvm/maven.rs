@@ -1,0 +1,1616 @@
+//! Maven: `pom.xml` with parent inheritance, `${property}` interpolation,
+//! `dependencyManagement` (including `import`-scoped BOMs), `<modules>`
+//! aggregation, scopes and `optional`. Parents are looked up inside the
+//! snapshot first (`relativePath`, then `group:artifact`), then in an
+//! optional corpus-wide [`PomIndex`].
+
+use std::collections::{HashMap, HashSet};
+
+use super::{Out, at, dep, join, maven_coord, version_constraint, xml};
+use crate::model::{
+    BasisFact, BuildSystem, Confidence, DepSource, DiagCode, Diagnostic, Ecosystem, Module,
+    ModuleIdx, ModuleRole, Provenance, Publication, Published, PublishedForm, PublishedHow,
+    Resolution, Scope, Severity, SnapshotId, published_why as why,
+};
+use crate::parser::{Limits, ParseInput, SourceFile, basename, classify_role, dirname};
+
+/// Interpolated strings longer than this stop expanding (property bombs).
+const MAX_INTERP_LEN: usize = 64 * 1024;
+
+/// A `<dependency>` or `<plugin>` as written.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RawDep {
+    /// `groupId`, verbatim.
+    pub group: Option<String>,
+    /// `artifactId`, verbatim.
+    pub artifact: Option<String>,
+    /// `version`, verbatim.
+    pub version: Option<String>,
+    /// `scope`, verbatim.
+    pub scope: Option<String>,
+    /// `type`, verbatim.
+    pub kind: Option<String>,
+    /// `<optional>true</optional>`.
+    pub optional: bool,
+    /// Line of the element.
+    pub line: u32,
+    /// Declared inside a `<profile>`.
+    pub in_profile: bool,
+}
+
+/// A build plugin that rewrites the published POM (§7.3 of
+/// `serving-incremental.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Rewriter {
+    /// `maven-shade-plugin`: a dependency-reduced POM drops shaded artifacts.
+    Shade,
+    /// `flatten-maven-plugin`: the flattened POM replaces the project's.
+    Flatten,
+}
+
+/// The literal, publishing-relevant part of one shade or flatten
+/// `<configuration>` (verbatim, uninterpolated).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RewriteCfg {
+    /// `createDependencyReducedPom`.
+    pub reduced_pom: Option<String>,
+    /// `shadedArtifactAttached`.
+    pub attached: Option<String>,
+    /// `artifactSet/includes/include`.
+    pub includes: Option<Vec<String>>,
+    /// `artifactSet/excludes/exclude`.
+    pub excludes: Option<Vec<String>>,
+    /// flatten `pomElements/dependencies`.
+    pub pom_dependencies: Option<String>,
+    /// flatten `flattenMode`.
+    pub flatten_mode: Option<String>,
+}
+
+impl RewriteCfg {
+    /// `over`'s fields where set, else `self`'s (execution over plugin).
+    fn overlay(&self, over: &RewriteCfg) -> RewriteCfg {
+        RewriteCfg {
+            reduced_pom: over.reduced_pom.clone().or(self.reduced_pom.clone()),
+            attached: over.attached.clone().or(self.attached.clone()),
+            includes: over.includes.clone().or(self.includes.clone()),
+            excludes: over.excludes.clone().or(self.excludes.clone()),
+            pom_dependencies: over
+                .pom_dependencies
+                .clone()
+                .or(self.pom_dependencies.clone()),
+            flatten_mode: over.flatten_mode.clone().or(self.flatten_mode.clone()),
+        }
+    }
+
+    fn computed(&self) -> bool {
+        let opt = |o: &Option<String>| o.as_deref().is_some_and(|v| v.contains("${"));
+        let list = |o: &Option<Vec<String>>| {
+            o.as_ref()
+                .is_some_and(|v| v.iter().any(|x| x.contains("${")))
+        };
+        opt(&self.reduced_pom)
+            || opt(&self.attached)
+            || list(&self.includes)
+            || list(&self.excludes)
+            || opt(&self.pom_dependencies)
+            || opt(&self.flatten_mode)
+    }
+}
+
+/// One `<execution>` of a rewriting plugin.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RewriteExec {
+    /// `<phase>`.
+    pub phase: Option<String>,
+    /// `<goals><goal>`.
+    pub goals: Vec<String>,
+    /// Its own `<configuration>`.
+    pub cfg: RewriteCfg,
+}
+
+/// A shade or flatten plugin declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RewriterDecl {
+    /// Which plugin.
+    pub kind: Rewriter,
+    /// Line of its `artifactId`.
+    pub line: u32,
+    /// Declared inside a `<profile>`.
+    pub in_profile: bool,
+    /// Declared under `<pluginManagement>` (configures, does not run).
+    pub managed: bool,
+    /// `<inherited>`, verbatim.
+    pub inherited: Option<String>,
+    /// Plugin-level `<configuration>`.
+    pub cfg: RewriteCfg,
+    /// `<executions>`.
+    pub executions: Vec<RewriteExec>,
+}
+
+/// A `<parent>` reference.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParentRef {
+    /// `groupId`.
+    pub group: String,
+    /// `artifactId`.
+    pub artifact: String,
+    /// `version`.
+    pub version: Option<String>,
+    /// `relativePath`: `None` when absent (Maven's default `../pom.xml`),
+    /// `Some("")` for an explicit empty element (no local lookup).
+    pub relative_path: Option<String>,
+    /// Line of the element.
+    pub line: u32,
+}
+
+/// The parts of one POM the graph needs, uninterpolated.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PomModel {
+    /// Path in its snapshot.
+    pub path: String,
+    /// Blob id.
+    pub blob_oid: String,
+    /// Line of `<project>`.
+    pub line: u32,
+    /// Own `groupId`.
+    pub group: Option<String>,
+    /// Own `artifactId`.
+    pub artifact: Option<String>,
+    /// Own `version`.
+    pub version: Option<String>,
+    /// `packaging`.
+    pub packaging: Option<String>,
+    /// `<parent>`.
+    pub parent: Option<ParentRef>,
+    /// `<properties>` in order.
+    pub properties: Vec<(String, String)>,
+    /// `<dependencyManagement><dependencies>` (profiles included).
+    pub managed: Vec<RawDep>,
+    /// `<dependencies>` (profiles included).
+    pub deps: Vec<RawDep>,
+    /// `<build><plugins>` (profiles included).
+    pub plugins: Vec<RawDep>,
+    /// `<build><plugins><plugin><dependencies>`: the plugins' own classpath
+    /// (profiles included).
+    pub plugin_deps: Vec<RawDep>,
+    /// `<reporting><plugins>` (profiles included). Kept apart from
+    /// `plugins`, which also feeds publication detection.
+    pub report_plugins: Vec<RawDep>,
+    /// `<modules>` entries with their lines (profiles included).
+    pub modules: Vec<(String, u32)>,
+    /// Shade and flatten declarations (`<plugins>` and `<pluginManagement>`,
+    /// profiles included and marked).
+    pub rewriters: Vec<RewriterDecl>,
+    /// A build extension: a plugin with `<extensions>` (other than a
+    /// literal `false`) or a `<build><extensions>` entry, profiles included.
+    pub extensions: bool,
+}
+
+impl PomModel {
+    /// `groupId`, falling back to the parent's.
+    pub fn group_or_parent(&self) -> Option<&str> {
+        self.group
+            .as_deref()
+            .or(self.parent.as_ref().map(|p| p.group.as_str()))
+    }
+
+    /// `version`, falling back to the parent's.
+    pub fn version_or_parent(&self) -> Option<&str> {
+        self.version
+            .as_deref()
+            .or(self.parent.as_ref().and_then(|p| p.version.as_deref()))
+    }
+
+    /// `(group, artifact)` interpolated with this POM's own properties only.
+    fn key(&self, limits: &Limits) -> Option<(String, String)> {
+        let props: HashMap<String, String> = self.properties.iter().cloned().collect();
+        let g = interp(self.group_or_parent()?, &props, limits.max_indirection).value;
+        let a = interp(self.artifact.as_deref()?, &props, limits.max_indirection).value;
+        Some((g, a))
+    }
+}
+
+fn raw_dep(e: &xml::Element, default_group: Option<&str>) -> RawDep {
+    RawDep {
+        group: e
+            .text_of("groupId")
+            .map(str::to_string)
+            .or(default_group.map(str::to_string)),
+        artifact: e.text_of("artifactId").map(str::to_string),
+        version: e.text_of("version").map(str::to_string),
+        scope: e.text_of("scope").map(str::to_string),
+        kind: e.text_of("type").map(str::to_string),
+        optional: e.text_of("optional") == Some("true"),
+        line: artifact_line(e),
+        in_profile: false,
+    }
+}
+
+fn texts(e: Option<&xml::Element>, item: &str) -> Option<Vec<String>> {
+    e.map(|e| {
+        e.children_named(item)
+            .map(|c| c.text.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect()
+    })
+}
+
+fn rewrite_cfg(c: Option<&xml::Element>) -> RewriteCfg {
+    let Some(c) = c else {
+        return RewriteCfg::default();
+    };
+    RewriteCfg {
+        reduced_pom: c.text_of("createDependencyReducedPom").map(str::to_string),
+        attached: c.text_of("shadedArtifactAttached").map(str::to_string),
+        includes: texts(c.path(&["artifactSet", "includes"]), "include"),
+        excludes: texts(c.path(&["artifactSet", "excludes"]), "exclude"),
+        pom_dependencies: c
+            .path(&["pomElements", "dependencies"])
+            .map(|d| d.text.trim().to_string()),
+        flatten_mode: c.text_of("flattenMode").map(str::to_string),
+    }
+}
+
+fn rewriter_decl(p: &xml::Element, in_profile: bool, managed: bool) -> Option<RewriterDecl> {
+    let kind = match p.text_of("artifactId")? {
+        "maven-shade-plugin" => Rewriter::Shade,
+        "flatten-maven-plugin" => Rewriter::Flatten,
+        _ => return None,
+    };
+    let executions = p
+        .child("executions")
+        .map(|es| {
+            es.children_named("execution")
+                .map(|x| RewriteExec {
+                    phase: x.text_of("phase").map(str::to_string),
+                    goals: texts(x.child("goals"), "goal").unwrap_or_default(),
+                    cfg: rewrite_cfg(x.child("configuration")),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(RewriterDecl {
+        kind,
+        line: artifact_line(p),
+        in_profile,
+        managed,
+        inherited: p.text_of("inherited").map(str::to_string),
+        cfg: rewrite_cfg(p.child("configuration")),
+        executions,
+    })
+}
+
+/// The line of `e`'s `<artifactId>` child: the line that names the
+/// coordinate (`e`'s own start tag when it has none).
+fn artifact_line(e: &xml::Element) -> u32 {
+    e.child("artifactId").map_or(e.line, |a| a.line)
+}
+
+/// Collect deps / managed / plugins / modules from `<project>` or `<profile>`.
+fn collect_section(e: &xml::Element, m: &mut PomModel, in_profile: bool) {
+    if let Some(ds) = e.child("dependencies") {
+        m.deps
+            .extend(ds.children_named("dependency").map(|d| RawDep {
+                in_profile,
+                ..raw_dep(d, None)
+            }));
+    }
+    if let Some(ps) = e.path(&["build", "plugins"]) {
+        for p in ps.children_named("plugin") {
+            m.rewriters.extend(rewriter_decl(p, in_profile, false));
+            if p.text_of("extensions").is_some_and(|x| x != "false") {
+                m.extensions = true;
+            }
+        }
+    }
+    if let Some(ps) = e.path(&["build", "pluginManagement", "plugins"]) {
+        for p in ps.children_named("plugin") {
+            m.rewriters.extend(rewriter_decl(p, in_profile, true));
+        }
+    }
+    if e.path(&["build", "extensions"])
+        .is_some_and(|x| x.children_named("extension").next().is_some())
+    {
+        m.extensions = true;
+    }
+    if let Some(ds) = e.path(&["dependencyManagement", "dependencies"]) {
+        m.managed
+            .extend(ds.children_named("dependency").map(|d| raw_dep(d, None)));
+    }
+    if let Some(ps) = e.path(&["build", "plugins"]) {
+        for p in ps.children_named("plugin") {
+            m.plugins.push(raw_dep(p, Some("org.apache.maven.plugins")));
+            // A plugin's dependencies have no default group and take no
+            // version from `dependencyManagement` (Maven applies neither).
+            if let Some(ds) = p.child("dependencies") {
+                m.plugin_deps
+                    .extend(ds.children_named("dependency").map(|d| raw_dep(d, None)));
+            }
+        }
+    }
+    // Report plugins have no `<dependencies>` of their own.
+    if let Some(ps) = e.path(&["reporting", "plugins"]) {
+        m.report_plugins.extend(
+            ps.children_named("plugin")
+                .map(|p| raw_dep(p, Some("org.apache.maven.plugins"))),
+        );
+    }
+    if let Some(ms) = e.child("modules") {
+        for c in ms.children_named("module") {
+            let t = c.text.trim();
+            if !t.is_empty() {
+                m.modules.push((t.to_string(), c.line));
+            }
+        }
+    }
+}
+
+/// Parse one POM. Errors come back as a ready diagnostic.
+pub fn parse_pom(
+    path: &str,
+    blob_oid: &str,
+    text: &str,
+    limits: &Limits,
+) -> Result<PomModel, Diagnostic> {
+    let root = xml::parse(text, limits.max_nesting, limits.max_facts_per_file).map_err(|e| {
+        Diagnostic {
+            provenance: Provenance {
+                path: path.to_string(),
+                line: Some(e.line),
+                blob_oid: blob_oid.to_string(),
+            },
+            severity: Severity::Warn,
+            code: if e.depth_cap {
+                DiagCode::DepthCap
+            } else {
+                DiagCode::ParseError
+            },
+            message: e.message,
+        }
+    })?;
+    if root.name != "project" {
+        return Err(Diagnostic {
+            provenance: Provenance {
+                path: path.to_string(),
+                line: Some(root.line),
+                blob_oid: blob_oid.to_string(),
+            },
+            severity: Severity::Warn,
+            code: DiagCode::ParseError,
+            message: format!("root element is <{}>, not <project>", root.name),
+        });
+    }
+    let mut m = PomModel {
+        path: path.to_string(),
+        blob_oid: blob_oid.to_string(),
+        line: artifact_line(&root),
+        group: root.text_of("groupId").map(str::to_string),
+        artifact: root.text_of("artifactId").map(str::to_string),
+        version: root.text_of("version").map(str::to_string),
+        packaging: root.text_of("packaging").map(str::to_string),
+        ..PomModel::default()
+    };
+    if let Some(p) = root.child("parent") {
+        if let (Some(g), Some(a)) = (p.text_of("groupId"), p.text_of("artifactId")) {
+            m.parent = Some(ParentRef {
+                group: g.to_string(),
+                artifact: a.to_string(),
+                version: p.text_of("version").map(str::to_string),
+                relative_path: p.child("relativePath").map(|r| r.text.trim().to_string()),
+                line: artifact_line(p),
+            });
+        }
+    }
+    if let Some(props) = root.child("properties") {
+        m.properties = props
+            .children
+            .iter()
+            .map(|c| (c.name.clone(), c.text.trim().to_string()))
+            .collect();
+    }
+    collect_section(&root, &mut m, false);
+    if let Some(profiles) = root.child("profiles") {
+        for p in profiles.children_named("profile") {
+            collect_section(p, &mut m, true);
+        }
+    }
+    Ok(m)
+}
+
+/// The result of interpolating one string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Interp {
+    pub value: String,
+    /// Names of `${...}` references with no value.
+    pub unresolved: Vec<String>,
+    /// The indirection or length cap stopped expansion.
+    pub capped: bool,
+}
+
+/// Expand `${name}` references from `props`, at most `max_depth` rounds.
+pub(crate) fn interp(s: &str, props: &HashMap<String, String>, max_depth: usize) -> Interp {
+    let mut cur = s.to_string();
+    let mut unresolved: Vec<String> = Vec::new();
+    for _ in 0..=max_depth {
+        if !cur.contains("${") {
+            return Interp {
+                value: cur,
+                unresolved,
+                capped: false,
+            };
+        }
+        let mut next = String::with_capacity(cur.len());
+        let mut changed = false;
+        let mut rest = cur.as_str();
+        while let Some(i) = rest.find("${") {
+            next.push_str(rest.get(..i).unwrap_or(""));
+            let after = rest.get(i + 2..).unwrap_or("");
+            let Some(end) = after.find('}') else {
+                next.push_str(rest.get(i..).unwrap_or(""));
+                rest = "";
+                break;
+            };
+            let name = after.get(..end).unwrap_or("");
+            match props.get(name) {
+                Some(v) if next.len() + v.len() > MAX_INTERP_LEN => {
+                    return Interp {
+                        value: s.to_string(),
+                        unresolved,
+                        capped: true,
+                    };
+                }
+                Some(v) => {
+                    next.push_str(v);
+                    changed = true;
+                }
+                None => {
+                    if !unresolved.iter().any(|u| u == name) {
+                        unresolved.push(name.to_string());
+                    }
+                    next.push_str("${");
+                    next.push_str(name);
+                    next.push('}');
+                }
+            }
+            rest = after.get(end + 1..).unwrap_or("");
+        }
+        next.push_str(rest);
+        if next.len() > MAX_INTERP_LEN {
+            return Interp {
+                value: s.to_string(),
+                unresolved,
+                capped: true,
+            };
+        }
+        cur = next;
+        if !changed {
+            return Interp {
+                value: cur,
+                unresolved,
+                capped: false,
+            };
+        }
+    }
+    Interp {
+        value: cur,
+        unresolved,
+        capped: true,
+    }
+}
+
+/// Every POM of a corpus, by `group:artifact`, for parents and BOMs that
+/// live in another repo. Build it with [`PomIndex::add_snapshot`] over every
+/// snapshot before running [`super::JvmCorpusParser`].
+#[derive(Debug, Clone, Default)]
+pub struct PomIndex {
+    /// `(repo_id, ref_name, pom)`.
+    poms: Vec<(String, String, PomModel)>,
+    by_ga: HashMap<(String, String), Vec<usize>>,
+}
+
+/// Outcome of an index lookup.
+enum Found<'a> {
+    /// `(repo, ref, pom)`.
+    One(&'a str, &'a str, &'a PomModel),
+    Many(Vec<String>),
+    None,
+}
+
+impl PomIndex {
+    /// An empty index.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add every parseable `pom.xml` among `files` (one snapshot's JVM files).
+    pub fn add_snapshot(&mut self, snapshot: &SnapshotId, files: &[SourceFile], limits: &Limits) {
+        for f in files {
+            if basename(&f.path) != "pom.xml" {
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(&f.bytes) else {
+                continue;
+            };
+            if let Ok(m) = parse_pom(&f.path, &f.blob_oid, text, limits) {
+                self.add_at(&snapshot.repo_id, &snapshot.ref_name, m, limits);
+            }
+        }
+    }
+
+    /// Add one parsed POM of `repo_id` (at an unnamed ref).
+    pub fn add(&mut self, repo_id: &str, pom: PomModel, limits: &Limits) {
+        self.add_at(repo_id, "", pom, limits);
+    }
+
+    /// Add one parsed POM of `repo_id` at `ref_name`.
+    pub fn add_at(&mut self, repo_id: &str, ref_name: &str, pom: PomModel, limits: &Limits) {
+        if let Some(key) = pom.key(limits) {
+            self.by_ga.entry(key).or_default().push(self.poms.len());
+            self.poms
+                .push((repo_id.to_string(), ref_name.to_string(), pom));
+        }
+    }
+
+    /// Number of POMs indexed.
+    pub fn len(&self) -> usize {
+        self.poms.len()
+    }
+
+    /// Whether the index is empty.
+    pub fn is_empty(&self) -> bool {
+        self.poms.is_empty()
+    }
+
+    /// Find `g:a` (preferring version `v`) outside `exclude_repo`, or
+    /// inside `prefer_repo` first.
+    fn find(
+        &self,
+        g: &str,
+        a: &str,
+        v: Option<&str>,
+        exclude_repo: Option<&str>,
+        prefer_repo: Option<&str>,
+    ) -> Found<'_> {
+        let Some(ids) = self.by_ga.get(&(g.to_string(), a.to_string())) else {
+            return Found::None;
+        };
+        let cands: Vec<&(String, String, PomModel)> = ids
+            .iter()
+            .filter_map(|&i| self.poms.get(i))
+            .filter(|(r, _, _)| Some(r.as_str()) != exclude_repo)
+            .collect();
+        if let Some(pr) = prefer_repo {
+            if let Some((r, rf, p)) = cands.iter().find(|(r, _, _)| r == pr) {
+                return Found::One(r, rf, p);
+            }
+        }
+        let by_version: Vec<&&(String, String, PomModel)> = cands
+            .iter()
+            .filter(|(_, _, p)| v.is_some() && p.version_or_parent() == v)
+            .collect();
+        let pick = if by_version.is_empty() {
+            cands.iter().collect::<Vec<_>>()
+        } else {
+            by_version
+        };
+        let mut repos: Vec<String> = pick.iter().map(|(r, _, _)| r.clone()).collect();
+        repos.sort();
+        repos.dedup();
+        match (pick.first(), repos.len()) {
+            (Some((r, rf, p)), 1) => Found::One(r, rf, p),
+            (_, 0) => Found::None,
+            _ => Found::Many(repos),
+        }
+    }
+}
+
+/// Where a POM in a resolved chain lives.
+#[derive(Clone, Copy)]
+enum Loc<'a> {
+    /// Index into this snapshot's POMs.
+    Local(usize),
+    /// Another repo's POM from the index: `(repo, ref)`.
+    Corpus(&'a str, &'a str),
+}
+
+/// One POM's inheritance chain, self first.
+struct Chain<'a> {
+    links: Vec<(Loc<'a>, &'a PomModel)>,
+    /// The first parent that could not be found anywhere.
+    missing_parent: Option<ParentRef>,
+    /// Several corpus repos publish the parent.
+    ambiguous_parent: Option<(ParentRef, Vec<String>)>,
+    capped: bool,
+}
+
+struct Ctx<'a> {
+    snapshot: &'a SnapshotId,
+    poms: &'a [PomModel],
+    by_path: HashMap<&'a str, usize>,
+    by_ga: HashMap<(String, String), Vec<usize>>,
+    index: Option<&'a PomIndex>,
+    limits: &'a Limits,
+}
+
+impl<'a> Ctx<'a> {
+    fn local_by_ga(&self, g: &str, a: &str) -> Option<usize> {
+        match self.by_ga.get(&(g.to_string(), a.to_string())) {
+            Some(v) if v.len() == 1 => v.first().copied(),
+            _ => None,
+        }
+    }
+
+    /// Find the parent of `child` (at `loc`).
+    fn parent_of(&self, loc: Loc<'a>, child: &'a PomModel, pr: &ParentRef) -> Found2<'a> {
+        match loc {
+            Loc::Local(_) => {
+                let rel = pr.relative_path.as_deref().unwrap_or("../pom.xml");
+                if !rel.is_empty() {
+                    let target = if rel.ends_with(".xml") {
+                        join(dirname(&child.path), rel)
+                    } else {
+                        join(dirname(&child.path), &format!("{rel}/pom.xml"))
+                    };
+                    if let Some(&i) = target.as_deref().and_then(|t| self.by_path.get(t)) {
+                        if let Some(p) = self.poms.get(i) {
+                            if p.key(self.limits) == Some((pr.group.clone(), pr.artifact.clone())) {
+                                return Found2::Loc(Loc::Local(i), p);
+                            }
+                        }
+                    }
+                }
+                if let Some(i) = self.local_by_ga(&pr.group, &pr.artifact) {
+                    if let Some(p) = self.poms.get(i) {
+                        return Found2::Loc(Loc::Local(i), p);
+                    }
+                }
+                self.corpus(&pr.group, &pr.artifact, pr.version.as_deref(), None)
+            }
+            Loc::Corpus(repo, _) => {
+                self.corpus(&pr.group, &pr.artifact, pr.version.as_deref(), Some(repo))
+            }
+        }
+    }
+
+    fn corpus(&self, g: &str, a: &str, v: Option<&str>, prefer: Option<&'a str>) -> Found2<'a> {
+        let Some(index) = self.index else {
+            return Found2::None;
+        };
+        match index.find(g, a, v, Some(&self.snapshot.repo_id), prefer) {
+            Found::One(r, rf, p) => Found2::Loc(Loc::Corpus(r, rf), p),
+            Found::Many(rs) => Found2::Many(rs),
+            Found::None => Found2::None,
+        }
+    }
+
+    fn chain(&self, start: Loc<'a>, pom: &'a PomModel) -> Chain<'a> {
+        let mut c = Chain {
+            links: vec![(start, pom)],
+            missing_parent: None,
+            ambiguous_parent: None,
+            capped: false,
+        };
+        let mut seen: HashSet<*const PomModel> = HashSet::new();
+        seen.insert(pom as *const PomModel);
+        let (mut loc, mut cur) = (start, pom);
+        while let Some(pr) = &cur.parent {
+            if c.links.len() > self.limits.max_indirection {
+                c.capped = true;
+                break;
+            }
+            match self.parent_of(loc, cur, pr) {
+                Found2::Loc(l, p) => {
+                    if !seen.insert(p as *const PomModel) {
+                        c.capped = true;
+                        break;
+                    }
+                    c.links.push((l, p));
+                    loc = l;
+                    cur = p;
+                }
+                Found2::Many(rs) => {
+                    c.ambiguous_parent = Some((pr.clone(), rs));
+                    break;
+                }
+                Found2::None => {
+                    c.missing_parent = Some(pr.clone());
+                    break;
+                }
+            }
+        }
+        c
+    }
+}
+
+enum Found2<'a> {
+    Loc(Loc<'a>, &'a PomModel),
+    Many(Vec<String>),
+    None,
+}
+
+/// Effective (inherited + interpolated) view of one POM.
+struct Effective {
+    props: HashMap<String, String>,
+    group: Option<String>,
+    artifact: Option<String>,
+    version: Option<String>,
+    /// `g:a` -> managed version (raw, then interpolated by the caller).
+    managed: HashMap<(String, String), String>,
+    /// Corpus repo the parent chain reached, if any.
+    corpus_parent: Option<String>,
+    capped: bool,
+}
+
+/// Most imported BOMs followed for one POM.
+const MAX_BOM_IMPORTS: usize = 256;
+
+fn effective<'a>(
+    ctx: &Ctx<'a>,
+    chain: &Chain<'a>,
+    depth: usize,
+    visited: &mut HashSet<(String, String)>,
+) -> Effective {
+    let Some(&(_, me)) = chain.links.first() else {
+        return Effective {
+            props: HashMap::new(),
+            group: None,
+            artifact: None,
+            version: None,
+            managed: HashMap::new(),
+            corpus_parent: None,
+            capped: false,
+        };
+    };
+    let mut props: HashMap<String, String> = HashMap::new();
+    for (_, p) in chain.links.iter().rev() {
+        for (k, v) in &p.properties {
+            props.insert(k.clone(), v.clone());
+        }
+    }
+    let group = me.group_or_parent().map(str::to_string);
+    let version = me.version_or_parent().map(str::to_string);
+    let artifact = me.artifact.clone();
+    let mut builtin = |k: &str, v: &Option<String>| {
+        if let Some(v) = v {
+            for prefix in ["project.", "pom.", ""] {
+                props.insert(format!("{prefix}{k}"), v.clone());
+            }
+        }
+    };
+    builtin("groupId", &group);
+    builtin("artifactId", &artifact);
+    builtin("version", &version);
+    builtin("packaging", &me.packaging);
+    if let Some(pr) = &me.parent {
+        props.insert("project.parent.groupId".into(), pr.group.clone());
+        props.insert("project.parent.artifactId".into(), pr.artifact.clone());
+        if let Some(v) = &pr.version {
+            props.insert("project.parent.version".into(), v.clone());
+        }
+    }
+    let max = ctx.limits.max_indirection;
+    let mut capped = chain.capped;
+    let mut ip = |s: &str| {
+        let r = interp(s, &props, max);
+        capped |= r.capped;
+        r.value
+    };
+    let group = group.map(|g| ip(&g));
+    let artifact = artifact.map(|a| ip(&a));
+    let version = version.map(|v| ip(&v));
+
+    // Managed versions: root of the chain first, so children override.
+    let mut managed: HashMap<(String, String), String> = HashMap::new();
+    let mut imports: Vec<(String, String, Option<String>)> = Vec::new();
+    for (_, p) in chain.links.iter().rev() {
+        for d in &p.managed {
+            let (Some(g), Some(a)) = (&d.group, &d.artifact) else {
+                continue;
+            };
+            let (g, a) = (ip(g), ip(a));
+            if d.scope.as_deref() == Some("import") {
+                imports.push((g, a, d.version.as_ref().map(|v| ip(v))));
+            } else if let Some(v) = &d.version {
+                managed.insert((g, a), v.clone());
+            }
+        }
+    }
+    // Imported BOMs contribute below direct entries.
+    if depth < max {
+        for (g, a, v) in imports {
+            if visited.len() >= MAX_BOM_IMPORTS {
+                capped = true;
+                break;
+            }
+            if !visited.insert((g.clone(), a.clone())) {
+                continue;
+            }
+            let bom = match ctx.local_by_ga(&g, &a) {
+                Some(i) => ctx.poms.get(i).map(|p| (Loc::Local(i), p)),
+                None => match ctx.corpus(&g, &a, v.as_deref(), None) {
+                    Found2::Loc(l, p) => Some((l, p)),
+                    _ => None,
+                },
+            };
+            if let Some((l, p)) = bom {
+                let sub = effective(ctx, &ctx.chain(l, p), depth + 1, visited);
+                capped |= sub.capped;
+                for (k, v) in sub.managed {
+                    managed.entry(k).or_insert(v);
+                }
+            }
+        }
+    } else {
+        capped = true;
+    }
+    let corpus_parent = chain.links.iter().find_map(|(l, _)| match l {
+        Loc::Corpus(r, _) => Some(r.to_string()),
+        Loc::Local(_) => None,
+    });
+    Effective {
+        props,
+        group,
+        artifact,
+        version,
+        managed,
+        corpus_parent,
+        capped,
+    }
+}
+
+fn maven_scope(d: &RawDep) -> Scope {
+    if d.optional {
+        return Scope::Optional;
+    }
+    match d.scope.as_deref().map(str::trim) {
+        Some("test") => Scope::Test,
+        Some("provided") | Some("system") => Scope::Provided,
+        Some("runtime") => Scope::Runtime,
+        Some("import") => Scope::Import,
+        _ => Scope::Compile,
+    }
+}
+
+/// Eclipse Tycho packagings (`eclipse-plugin`, `eclipse-feature`,
+/// `eclipse-repository`, `eclipse-test-plugin`, `eclipse-target-definition`,
+/// `p2-installable-unit`, ...). Their output is a p2 unit or site, consumed
+/// through OSGi metadata (`MANIFEST.MF`, `feature.xml`), not a Maven
+/// coordinate anyone declares. Packaging is never inherited from a parent,
+/// so only the POM's own `<packaging>` counts.
+fn is_tycho_packaging(packaging: &str) -> bool {
+    packaging.starts_with("eclipse-") || packaging.starts_with("p2-")
+}
+
+/// The published-form verdict of one POM's rows (§7.3): a base verdict for
+/// rows no rewriter touches, plus the rewriters that run.
+struct PomPublish {
+    base: Published,
+    /// A shade run with a dependency-reduced POM: `(includes, excludes)`
+    /// (empty includes: every compile and runtime dependency).
+    shade: Option<(Vec<String>, Vec<String>)>,
+    /// A flatten run with `<dependencies>remove</dependencies>`.
+    flatten_drop: bool,
+    /// Flatten runs (any configuration): parent and BOM rows are not settled.
+    flatten_runs: bool,
+}
+
+/// Whether a shade `artifactSet` pattern (`groupId[:artifactId[:type[:classifier]]]`,
+/// `*` wildcards) matches `g:a`. `None` when the pattern cannot be decided
+/// statically (a type or classifier part).
+pub(crate) fn shade_pattern_matches(pattern: &str, g: &str, a: &str) -> Option<bool> {
+    let parts: Vec<&str> = pattern.trim().split(':').collect();
+    if parts.len() > 2 && parts[2..].iter().any(|p| *p != "*") {
+        return None;
+    }
+    let pg = parts.first().copied().unwrap_or("*");
+    let pa = parts.get(1).copied().unwrap_or("*");
+    Some(glob(pg, g) && glob(pa, a))
+}
+
+/// `*`-only glob.
+fn glob(pat: &str, s: &str) -> bool {
+    let Some((first, rest)) = pat.split_once('*') else {
+        return pat == s;
+    };
+    let Some(mut tail) = s.strip_prefix(first) else {
+        return false;
+    };
+    let mut pieces: Vec<&str> = rest.split('*').collect();
+    let last = pieces.pop().unwrap_or("");
+    for p in pieces {
+        match tail.find(p) {
+            Some(i) => tail = &tail[i + p.len()..],
+            None => return false,
+        }
+    }
+    tail.len() >= last.len() && tail.ends_with(last)
+}
+
+/// The corpus POMs of `chain` (other repos), as basis facts. Links in the
+/// row's own snapshot are left out: they are visible exactly when the row
+/// is, and a parse output never names its own ref (the per-ref extraction
+/// cache reuses one output for every ref with the same files).
+fn basis_of(chain: &Chain<'_>) -> Vec<BasisFact> {
+    chain
+        .links
+        .iter()
+        .skip(1)
+        .filter_map(|(l, p)| match l {
+            Loc::Local(_) => None,
+            Loc::Corpus(repo, rf) => Some(BasisFact {
+                repo_id: repo.to_string(),
+                ref_name: rf.to_string(),
+                path: p.path.clone(),
+                blob_oid: p.blob_oid.clone(),
+            }),
+        })
+        .collect()
+}
+
+/// The verdict of one POM, from its whole chain. Anything that came from
+/// outside the corpus (or that the static reader cannot settle) makes the
+/// base `unchecked`; the chain's files are the basis, so a parent the caller
+/// cannot see reads exactly like a parent outside the corpus (§7.4).
+fn pom_publish(chain: &Chain<'_>, publishes: bool) -> PomPublish {
+    let basis = basis_of(chain);
+    let fixed = |why: &str| PomPublish {
+        base: Published::unchecked(why, basis.clone()),
+        shade: None,
+        flatten_drop: false,
+        flatten_runs: false,
+    };
+    if chain.missing_parent.is_some() || chain.ambiguous_parent.is_some() {
+        return fixed(why::EXTERNAL_PARENT);
+    }
+    if chain.capped {
+        return fixed(why::COMPUTED_CONFIG);
+    }
+    if !publishes {
+        return fixed(why::NOT_PUBLISHED);
+    }
+    if chain.links.iter().any(|(_, p)| p.extensions) {
+        return fixed(why::UNMODELLED_BUILD_EXTENSION);
+    }
+    let decls: Vec<(usize, &RewriterDecl)> = chain
+        .links
+        .iter()
+        .enumerate()
+        .flat_map(|(i, (_, p))| p.rewriters.iter().map(move |d| (i, d)))
+        .collect();
+    if decls.iter().any(|(_, d)| d.in_profile) {
+        return fixed(why::PROFILE_GATED);
+    }
+    let mut out = PomPublish {
+        base: Published::confirmed(basis.clone()),
+        shade: None,
+        flatten_drop: false,
+        flatten_runs: false,
+    };
+    for kind in [Rewriter::Shade, Rewriter::Flatten] {
+        let of_kind: Vec<&(usize, &RewriterDecl)> =
+            decls.iter().filter(|(_, d)| d.kind == kind).collect();
+        let active: Vec<&RewriterDecl> = of_kind
+            .iter()
+            .filter(|(_, d)| !d.managed)
+            .map(|(_, d)| *d)
+            .collect();
+        if active.is_empty() {
+            continue; // only managed: configured, never run
+        }
+        // Inheritance controls, merged declarations and pluginManagement
+        // configuration of a running plugin are not modelled.
+        if of_kind.len() > 1 || of_kind.iter().any(|(_, d)| d.inherited.is_some()) {
+            return fixed(why::COMPUTED_CONFIG);
+        }
+        let d = active[0];
+        let goal = match kind {
+            Rewriter::Shade => "shade",
+            Rewriter::Flatten => "flatten",
+        };
+        let mut runs = Vec::new();
+        for x in &d.executions {
+            if x.phase.as_deref().is_some_and(|p| p.contains("${"))
+                || x.goals.iter().any(|g| g.contains("${"))
+            {
+                return fixed(why::COMPUTED_CONFIG);
+            }
+            if x.goals.iter().any(|g| g == goal) && x.phase.as_deref() != Some("none") {
+                runs.push(d.cfg.overlay(&x.cfg));
+            }
+        }
+        let cfg = match runs.as_slice() {
+            [] => continue, // declared without a run of its goal
+            [one] => one.clone(),
+            _ => return fixed(why::COMPUTED_CONFIG),
+        };
+        if cfg.computed() {
+            return fixed(why::COMPUTED_CONFIG);
+        }
+        match kind {
+            Rewriter::Shade => {
+                if cfg.attached.as_deref().is_some_and(|a| a != "false") {
+                    return fixed(why::COMPUTED_CONFIG);
+                }
+                match cfg.reduced_pom.as_deref() {
+                    None | Some("true") => {
+                        out.shade = Some((
+                            cfg.includes.unwrap_or_default(),
+                            cfg.excludes.unwrap_or_default(),
+                        ));
+                    }
+                    Some("false") => {}
+                    Some(_) => return fixed(why::COMPUTED_CONFIG),
+                }
+            }
+            Rewriter::Flatten => {
+                out.flatten_runs = true;
+                if cfg.pom_dependencies.as_deref() == Some("remove") {
+                    out.flatten_drop = true;
+                } else {
+                    // Every other flatten configuration rewrites the POM in
+                    // ways not modelled here.
+                    out.base = Published::unchecked(why::COMPUTED_CONFIG, basis.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The verdict of one row of a POM with verdict `pp`. `ga` is the row's
+/// interpolated `(group, artifact)`, `None` when it did not resolve.
+fn row_published(
+    pp: &PomPublish,
+    scope: Scope,
+    in_profile: bool,
+    ga: Option<(&str, &str)>,
+) -> Option<Published> {
+    if !scope.publishable() {
+        return None;
+    }
+    let basis = || pp.base.basis.clone();
+    if pp.base.form != PublishedForm::Confirmed {
+        return Some(pp.base.clone());
+    }
+    if in_profile {
+        return Some(Published::unchecked(why::PROFILE_GATED, basis()));
+    }
+    if scope == Scope::Import {
+        // The parent and imported BOMs: flatten rewrites both.
+        if pp.flatten_runs {
+            return Some(Published::unchecked(why::COMPUTED_CONFIG, basis()));
+        }
+        return Some(pp.base.clone());
+    }
+    if pp.flatten_drop {
+        return Some(Published::differs(
+            PublishedHow::Dropped,
+            why::FLATTEN_REMOVES_DEPENDENCIES,
+            basis(),
+        ));
+    }
+    if let Some((includes, excludes)) = &pp.shade {
+        match scope {
+            Scope::Compile | Scope::Runtime => {
+                let Some((g, a)) = ga else {
+                    return Some(Published::unchecked(why::COMPUTED_CONFIG, basis()));
+                };
+                let any = |pats: &[String]| -> Option<bool> {
+                    let mut hit = false;
+                    for p in pats {
+                        hit |= shade_pattern_matches(p, g, a)?;
+                    }
+                    Some(hit)
+                };
+                let (Some(inc), Some(exc)) = (any(includes), any(excludes)) else {
+                    return Some(Published::unchecked(why::COMPUTED_CONFIG, basis()));
+                };
+                if (includes.is_empty() || inc) && !exc {
+                    return Some(Published::differs(
+                        PublishedHow::Bundled,
+                        why::SHADE_REDUCED_POM,
+                        basis(),
+                    ));
+                }
+            }
+            // Whether shade bundles optional dependencies is not modelled.
+            Scope::Optional => {
+                return Some(Published::unchecked(why::COMPUTED_CONFIG, basis()));
+            }
+            _ => {}
+        }
+    }
+    Some(pp.base.clone())
+}
+
+/// Emit modules, publications and dependencies for every POM in `files`.
+pub(crate) fn extract(
+    files: &[(&SourceFile, &str)],
+    input: &ParseInput<'_>,
+    index: Option<&PomIndex>,
+    out: &mut Out<'_>,
+) {
+    let limits = input.limits;
+    let mut poms: Vec<PomModel> = Vec::new();
+    let mut sources: Vec<&SourceFile> = Vec::new();
+    for (f, text) in files {
+        match parse_pom(&f.path, &f.blob_oid, text, limits) {
+            Ok(m) => {
+                poms.push(m);
+                sources.push(f);
+            }
+            Err(d) => out.diag(d.provenance, d.severity, d.code, d.message),
+        }
+    }
+    if poms.is_empty() {
+        return;
+    }
+    let mut ctx = Ctx {
+        snapshot: input.snapshot,
+        poms: &poms,
+        by_path: poms
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.path.as_str(), i))
+            .collect(),
+        by_ga: HashMap::new(),
+        index,
+        limits,
+    };
+    for (i, p) in poms.iter().enumerate() {
+        if let Some(k) = p.key(limits) {
+            ctx.by_ga.entry(k).or_default().push(i);
+        }
+    }
+
+    // Modules first, so parents and internal links can point at them.
+    let mut chains = Vec::with_capacity(poms.len());
+    let mut effs = Vec::with_capacity(poms.len());
+    let mut idxs: Vec<Option<ModuleIdx>> = Vec::with_capacity(poms.len());
+    for (i, p) in poms.iter().enumerate() {
+        let chain = ctx.chain(Loc::Local(i), p);
+        let mut visited = HashSet::new();
+        if let Some(k) = p.key(limits) {
+            visited.insert(k);
+        }
+        let eff = effective(&ctx, &chain, 0, &mut visited);
+        let f = sources.get(i).copied();
+        let prov = f.map_or_else(
+            || Provenance {
+                path: p.path.clone(),
+                line: Some(p.line),
+                blob_oid: p.blob_oid.clone(),
+            },
+            |f| at(f, p.line),
+        );
+        idxs.push(out.module(Module {
+            ecosystem: Ecosystem::Maven,
+            build_system: BuildSystem::Maven,
+            path: dirname(&p.path).to_string(),
+            manifest_path: p.path.clone(),
+            name: eff.artifact.clone(),
+            role: classify_role(&p.path),
+            parent: None,
+            provenance: prov,
+        }));
+        chains.push(chain);
+        effs.push(eff);
+    }
+
+    // Aggregators (<modules>) win over inheritance parents for Module.parent.
+    let mut aggregator: HashMap<usize, usize> = HashMap::new();
+    for (i, p) in poms.iter().enumerate() {
+        for (m, _) in &p.modules {
+            let target = if m.ends_with(".xml") {
+                join(dirname(&p.path), m)
+            } else {
+                join(dirname(&p.path), &format!("{m}/pom.xml"))
+            };
+            if let Some(&c) = target.as_deref().and_then(|t| ctx.by_path.get(t)) {
+                aggregator.entry(c).or_insert(i);
+            }
+        }
+    }
+    for i in 0..poms.len() {
+        let parent = aggregator.get(&i).copied().or_else(|| {
+            chains.get(i).and_then(|c| {
+                c.links.get(1).and_then(|(l, _)| match l {
+                    Loc::Local(j) => Some(*j),
+                    Loc::Corpus(..) => None,
+                })
+            })
+        });
+        if let (Some(Some(m)), Some(Some(pm))) = (idxs.get(i), parent.and_then(|j| idxs.get(j))) {
+            out.set_parent(*m, *pm);
+        }
+    }
+
+    // Sibling coordinates for internal resolution.
+    let mut sibling: HashMap<(String, String), ModuleIdx> = HashMap::new();
+    for (i, e) in effs.iter().enumerate() {
+        if let (Some(g), Some(a), Some(Some(m))) = (&e.group, &e.artifact, idxs.get(i)) {
+            if !g.contains("${") && !a.contains("${") {
+                sibling.entry((g.clone(), a.clone())).or_insert(*m);
+            }
+        }
+    }
+
+    for (i, p) in poms.iter().enumerate() {
+        let (Some(Some(module)), Some(f), Some(eff), Some(chain)) =
+            (idxs.get(i), sources.get(i), effs.get(i), chains.get(i))
+        else {
+            continue;
+        };
+        let module = *module;
+        let role = classify_role(&p.path);
+        let max = limits.max_indirection;
+        let ext_note = chain.missing_parent.as_ref().map(|pr| {
+            format!(
+                " (parent {}:{}:{} is outside the {})",
+                pr.group,
+                pr.artifact,
+                pr.version.as_deref().unwrap_or("?"),
+                if index.is_some() { "corpus" } else { "repo" }
+            )
+        });
+        let ext_note = ext_note.as_deref().unwrap_or("");
+        if eff.capped {
+            out.diag(
+                at(f, p.line),
+                Severity::Warn,
+                DiagCode::DepthCap,
+                format!("parent chain or property expansion deeper than {max}"),
+            );
+        }
+
+        // The parent itself is an edge: changing it changes this module.
+        // Its published form is settled below, once publication is known.
+        let parent_row = out.out.dependencies.len();
+        if let Some(pr) = &p.parent {
+            let target = match chain.links.get(1) {
+                Some((Loc::Local(j), _)) => match idxs.get(*j) {
+                    Some(Some(m)) => Resolution::InternalResolved { module: *m },
+                    _ => Resolution::Pending,
+                },
+                _ => Resolution::Pending,
+            };
+            let constraint = pr.version.as_deref().map(|v| version_constraint(v).0);
+            out.dependency(dep(
+                module,
+                maven_coord(&pr.group, &pr.artifact),
+                format!("{}:{}", pr.group, pr.artifact),
+                constraint,
+                Scope::Import,
+                DepSource::Declared,
+                target,
+                at(f, pr.line),
+            ));
+            if let Some(mp) = &chain.missing_parent {
+                out.diag(
+                    at(f, mp.line),
+                    Severity::Info,
+                    DiagCode::ExternalParent,
+                    format!(
+                        "parent {}:{}:{} is not in the {}; its properties and managed versions are unknown",
+                        mp.group,
+                        mp.artifact,
+                        mp.version.as_deref().unwrap_or("?"),
+                        if index.is_some() { "corpus" } else { "repo" }
+                    ),
+                );
+            } else if let Some((ap, repos)) = &chain.ambiguous_parent {
+                out.diag(
+                    at(f, ap.line),
+                    Severity::Warn,
+                    DiagCode::ExternalParent,
+                    format!(
+                        "parent {}:{} is published by several corpus repos ({}); not inherited",
+                        ap.group,
+                        ap.artifact,
+                        repos.join(", ")
+                    ),
+                );
+            } else if let Some(r) = &eff.corpus_parent {
+                out.diag(
+                    at(f, pr.line),
+                    Severity::Info,
+                    DiagCode::ExternalParent,
+                    format!("parent chain continues in corpus repo {r}"),
+                );
+            }
+        }
+
+        let mut publishes = false;
+        // Publication. `maven.deploy.skip` (inherited through the parent
+        // chain, overridable per module) keeps a module out of deployment.
+        let deploy_skip = eff
+            .props
+            .get("maven.deploy.skip")
+            .map(|v| interp(v, &eff.props, max).value);
+        // Deploy plugins that do not go through maven-deploy-plugin may
+        // ignore the property: then it settles nothing.
+        let other_deployer = chain.links.iter().any(|(_, pom)| {
+            pom.plugins.iter().any(|d| {
+                matches!(
+                    d.artifact.as_deref(),
+                    Some("nexus-staging-maven-plugin" | "central-publishing-maven-plugin")
+                )
+            })
+        });
+        let tycho = p
+            .packaging
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| is_tycho_packaging(k));
+        if role == ModuleRole::Primary && tycho.is_some() {
+            out.diag(
+                at(f, p.line),
+                Severity::Info,
+                DiagCode::UnevaluatedExpression,
+                format!(
+                    "packaging {} is an Eclipse Tycho (p2) unit, not a Maven artifact; no publication",
+                    tycho.unwrap_or_default()
+                ),
+            );
+        } else if role == ModuleRole::Primary
+            && !other_deployer
+            && deploy_skip.as_deref().map(str::trim) == Some("true")
+        {
+            out.diag(
+                at(f, p.line),
+                Severity::Info,
+                DiagCode::UnevaluatedExpression,
+                "maven.deploy.skip is true for this module (own or inherited property); no publication"
+                    .into(),
+            );
+        } else if role == ModuleRole::Primary {
+            match (&eff.group, &eff.artifact) {
+                // `&name;` is an XML entity reference, left unexpanded (no
+                // DTD processing): never part of a real coordinate.
+                (Some(g), Some(a))
+                    if !g.contains("${")
+                        && !a.contains("${")
+                        && !g.contains('&')
+                        && !a.contains('&') =>
+                {
+                    let literal =
+                        |s: &Option<String>| s.as_deref().is_some_and(|s| !s.contains("${"));
+                    let exact = literal(&p.group) && literal(&p.artifact);
+                    let version = match eff.version.as_deref() {
+                        Some(v) if v.contains('&') || v.contains('$') => {
+                            out.diag(
+                                at(f, p.line),
+                                Severity::Warn,
+                                DiagCode::UnevaluatedExpression,
+                                format!(
+                                    "publication version {v:?} is an unexpanded reference; version unknown"
+                                ),
+                            );
+                            None
+                        }
+                        v => v.map(str::to_string),
+                    };
+                    publishes = true;
+                    out.publication(Publication {
+                        module,
+                        coordinate: maven_coord(g, a),
+                        version,
+                        confidence: if exact {
+                            Confidence::Exact
+                        } else {
+                            Confidence::Inferred
+                        },
+                        provenance: at(f, p.line),
+                    });
+                }
+                (g, a) => out.diag(
+                    at(f, p.line),
+                    Severity::Warn,
+                    DiagCode::UnevaluatedExpression,
+                    format!(
+                        "publication coordinate {}:{} not determinable{ext_note}",
+                        g.as_deref().unwrap_or("?"),
+                        a.as_deref().unwrap_or("?")
+                    ),
+                ),
+            }
+        }
+
+        let pp = pom_publish(chain, publishes);
+        if p.parent.is_some() {
+            if let Some(d) = out.out.dependencies.get_mut(parent_row) {
+                d.published = row_published(&pp, d.scope, false, None);
+            }
+        }
+
+        // Dependencies, imported BOMs, build and reporting plugins and the
+        // build plugins' own dependencies (`build-plugin` scope: the build's
+        // tooling, not the artifact's classpath).
+        let imports = p
+            .managed
+            .iter()
+            .filter(|d| d.scope.as_deref() == Some("import"));
+        let rows = p
+            .deps
+            .iter()
+            .map(|d| (d, false))
+            .chain(imports.map(|d| (d, false)))
+            .chain(p.plugins.iter().map(|d| (d, true)))
+            .chain(p.plugin_deps.iter().map(|d| (d, true)))
+            .chain(p.report_plugins.iter().map(|d| (d, true)));
+        for (d, plugin) in rows {
+            let (Some(rg), Some(ra)) = (&d.group, &d.artifact) else {
+                out.diag(
+                    at(f, d.line),
+                    Severity::Warn,
+                    DiagCode::ParseError,
+                    "dependency without groupId or artifactId".into(),
+                );
+                continue;
+            };
+            let g = interp(rg, &eff.props, max);
+            let a = interp(ra, &eff.props, max);
+            let raw_name = format!("{rg}:{ra}");
+            let scope = if plugin {
+                Scope::BuildPlugin
+            } else {
+                maven_scope(d)
+            };
+            let mut unresolved: Vec<String> = g.unresolved.clone();
+            unresolved.extend(a.unresolved.iter().cloned());
+            if g.capped || a.capped {
+                out.diag(
+                    at(f, d.line),
+                    Severity::Warn,
+                    DiagCode::DepthCap,
+                    format!("{raw_name}: property expansion deeper than {max}"),
+                );
+            }
+            if !unresolved.is_empty() || g.capped || a.capped {
+                let reason = if g.capped || a.capped {
+                    "property expansion hit the depth cap".to_string()
+                } else {
+                    format!(
+                        "property {} undefined{ext_note}",
+                        unresolved
+                            .iter()
+                            .map(|u| format!("${{{u}}}"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                };
+                let constraint = d.version.as_deref().map(|v| {
+                    let mut c = version_constraint(&interp(v, &eff.props, max).value).0;
+                    c.raw = v.to_string();
+                    c
+                });
+                let mut row = dep(
+                    module,
+                    maven_coord(&g.value, &a.value),
+                    raw_name,
+                    constraint,
+                    scope,
+                    DepSource::Declared,
+                    Resolution::Unresolved { reason },
+                    at(f, d.line),
+                );
+                row.published = row_published(&pp, scope, d.in_profile, None);
+                out.dependency(row);
+                continue;
+            }
+            let (version, source) = match &d.version {
+                Some(v) => (Some(v.clone()), DepSource::Declared),
+                None if !plugin => match eff.managed.get(&(g.value.clone(), a.value.clone())) {
+                    Some(v) => (Some(v.clone()), DepSource::BomManaged),
+                    None => (None, DepSource::Declared),
+                },
+                None => (None, DepSource::Declared),
+            };
+            let constraint = version.map(|v| {
+                let iv = interp(&v, &eff.props, max);
+                if iv.capped {
+                    out.diag(
+                        at(f, d.line),
+                        Severity::Warn,
+                        DiagCode::DepthCap,
+                        format!("version {v}: property expansion deeper than {max}"),
+                    );
+                }
+                let (mut c, reason) = version_constraint(&iv.value);
+                if let Some(reason) = reason {
+                    c.raw = v.clone();
+                    out.diag(
+                        at(f, d.line),
+                        Severity::Info,
+                        DiagCode::UnevaluatedExpression,
+                        format!("{g}:{a}: {reason}{ext_note}", g = g.value, a = a.value),
+                    );
+                }
+                c
+            });
+            let target = match sibling.get(&(g.value.clone(), a.value.clone())) {
+                Some(&m) if m != module => Resolution::InternalResolved { module: m },
+                _ => Resolution::Pending,
+            };
+            let mut row = dep(
+                module,
+                maven_coord(&g.value, &a.value),
+                raw_name,
+                constraint,
+                scope,
+                source,
+                target,
+                at(f, d.line),
+            );
+            row.published = row_published(
+                &pp,
+                scope,
+                d.in_profile,
+                Some((g.value.as_str(), a.value.as_str())),
+            );
+            out.dependency(row);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interpolation_resolves_nested_and_reports_missing() {
+        let props: HashMap<String, String> = [
+            ("a".to_string(), "${b}-x".to_string()),
+            ("b".to_string(), "1".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let r = interp("${a}/${zz}", &props, 4);
+        assert_eq!(r.value, "1-x/${zz}");
+        assert_eq!(r.unresolved, ["zz"]);
+        assert!(!r.capped);
+
+        let cyc: HashMap<String, String> = [
+            ("a".to_string(), "${b}".to_string()),
+            ("b".to_string(), "${a}".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        assert!(interp("${a}", &cyc, 4).capped);
+
+        let bomb: HashMap<String, String> = [("a".to_string(), "${a}${a}".to_string())]
+            .into_iter()
+            .collect();
+        assert!(interp("${a}", &bomb, 64).capped);
+    }
+
+    #[test]
+    fn parse_pom_reads_sections_and_profiles() {
+        let src = r#"<project>
+  <parent><groupId>p</groupId><artifactId>pa</artifactId><version>1</version><relativePath/></parent>
+  <artifactId>me</artifactId>
+  <properties><x.version>2</x.version></properties>
+  <dependencies><dependency><groupId>g</groupId><artifactId>a</artifactId></dependency></dependencies>
+  <build><plugins><plugin><artifactId>maven-jar-plugin</artifactId></plugin></plugins></build>
+  <profiles><profile><modules><module>extra</module></modules>
+    <dependencies><dependency><groupId>g</groupId><artifactId>b</artifactId><optional>true</optional></dependency></dependencies>
+  </profile></profiles>
+</project>"#;
+        let m = parse_pom("pom.xml", "b", src, &Limits::DEFAULT).unwrap();
+        assert_eq!(m.group_or_parent(), Some("p"));
+        assert_eq!(m.version_or_parent(), Some("1"));
+        assert_eq!(
+            m.parent.as_ref().unwrap().relative_path.as_deref(),
+            Some("")
+        );
+        assert_eq!(m.properties, [("x.version".to_string(), "2".to_string())]);
+        assert_eq!(m.deps.len(), 2);
+        assert!(m.deps[1].optional);
+        assert_eq!(
+            m.plugins[0].group.as_deref(),
+            Some("org.apache.maven.plugins")
+        );
+        assert_eq!(m.modules, [("extra".to_string(), 7)]);
+        assert!(parse_pom("pom.xml", "b", "<settings/>", &Limits::DEFAULT).is_err());
+    }
+}
