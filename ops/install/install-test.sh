@@ -62,8 +62,10 @@ TMP="$(mktemp -d "${TMPDIR:-/tmp}/install-test.XXXXXXXX")"
 TMP="$(cd "$TMP" && pwd -P)"
 SRV_PID="" PORT_PID=""
 cleanup() {
-  [ -z "$SRV_PID" ] || { kill "$SRV_PID" 2>/dev/null; wait "$SRV_PID" 2>/dev/null; } || true
-  [ -z "$PORT_PID" ] || { kill "$PORT_PID" 2>/dev/null; wait "$PORT_PID" 2>/dev/null; } || true
+  # (KILL: the helpers keep nothing, and a suite started with TERM ignored
+  # passes the ignore on to them)
+  [ -z "$SRV_PID" ] || { kill -KILL "$SRV_PID" 2>/dev/null; wait "$SRV_PID" 2>/dev/null; } || true
+  [ -z "$PORT_PID" ] || { kill -KILL "$PORT_PID" 2>/dev/null; wait "$PORT_PID" 2>/dev/null; } || true
   chmod -R u+rwX "$TMP" 2>/dev/null || true
   rm -rf "$TMP"
 }
