@@ -41,7 +41,7 @@ pinned base images, rustup, apt and crates.io), and takes some minutes. It
 refuses a tree with uncommitted changes unless you pass `--allow-dirty`.
 
 The `lfrg` client and server tarballs are on the project's Releases page
-(https://github.com/stillglow-dev/lanternfish-oss/releases) once a release is published.
+(https://github.com/stillglow-dev/lanternfish/releases).
 
 This is a single-user evaluation mode. It listens on 127.0.0.1 only, uses
 one generated token without TLS, and lets that token read every repository
