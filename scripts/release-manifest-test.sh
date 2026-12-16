@@ -306,6 +306,35 @@ check "assemble --complete: the whole release" 0 "$rc" "$out" "ok, complete"
 fresh; out="$(bash "$RM" assemble --complete --out "$TMP/m" "$TMP/in/amd" "$TMP/in/arm" "$TMP/in/mac" 2>&1)"; rc=$?
 check "assemble --complete refuses inputs with image archives" 1 "$rc" "$out" "a public release carries no image archive"
 truth "assemble --complete with images refused: no MANIFEST left" "$([ ! -e "$TMP/m/MANIFEST" ]; echo $?)"
+# A partial release (--partial): the Linux builds only, for the Linux install
+# tests while the macOS build is not there. It is never a release.
+fresh; noimg; out="$(bash "$RM" assemble --partial --out "$TMP/m" "$TMP/in/amd" "$TMP/in/arm" 2>&1)"; rc=$?
+check "assemble --partial: the two Linux builds say they are partial" 0 "$rc" "$out" "PARTIAL: no macOS client, not a release"
+out="$(bash "$RM" verify --partial "$TMP/m" 2>&1)"; rc=$?
+check "verify --partial: says partial" 0 "$rc" "$out" "PARTIAL: no macOS client, not a release"
+out="$(bash "$RM" verify --complete "$TMP/m" 2>&1)"; rc=$?
+check "verify --complete refuses the partial release" 1 "$rc" "$out" "PARTIAL release (no macOS client), not a release"
+truth "the partial MANIFEST itself says partial: it lists PARTIAL-NOT-A-RELEASE.txt" "$(grep -q '^[0-9a-f]\{64\}  PARTIAL-NOT-A-RELEASE.txt$' "$TMP/m/MANIFEST"; echo $?)"
+out="$(bash "$RM" verify "$TMP/m" 2>&1)"; rc=$?
+check "plain verify refuses the partial release (so does anything that verifies before signing)" 1 "$rc" "$out" "PARTIAL release (no macOS client), not a release"
+mkdir -p "$TMP/renamed" && rm -rf "$TMP/renamed/release" && cp -R "$TMP/m" "$TMP/renamed/release"
+out="$(bash "$RM" verify --complete "$TMP/renamed/release" 2>&1)"; rc=$?
+check "a renamed copy is still refused by verify --complete" 1 "$rc" "$out" "PARTIAL release (no macOS client), not a release"
+fresh; noimg; out="$(bash "$RM" assemble --complete --out "$TMP/m2" "$TMP/renamed/release" "$TMP/in/mac" 2>&1)"; rc=$?
+check "a partial is not an input of another assembly" 1 "$rc" "$out" "PARTIAL release (no macOS client), not a release"
+fresh; noimg; bash "$RM" assemble --partial --out "$TMP/m" "$TMP/in/amd" "$TMP/in/arm" >/dev/null 2>&1
+fresh; noimg; out="$(bash "$RM" assemble --partial --out "$TMP/m" "$TMP/in/amd" "$TMP/in/arm" "$TMP/in/mac" 2>&1)"; rc=$?
+check "assemble --partial refuses a macOS client: with it the release is complete" 1 "$rc" "$out" "a partial release has no macOS client"
+truth "assemble --partial refused: no MANIFEST left" "$([ ! -e "$TMP/m/MANIFEST" ]; echo $?)"
+fresh; noimg; out="$(bash "$RM" assemble --partial --out "$TMP/m" "$TMP/in/amd" 2>&1)"; rc=$?
+check "assemble --partial refuses one Linux build only" 1 "$rc" "$out" "not whole: no BUILDINFO-aarch64-unknown-linux-gnu.json"
+fresh; out="$(bash "$RM" assemble --partial --out "$TMP/m" "$TMP/in/amd" "$TMP/in/arm" 2>&1)"; rc=$?
+check "assemble --partial refuses image archives" 1 "$rc" "$out" "carries no image archive"
+fresh; noimg; asm "$TMP/in/amd" "$TMP/in/arm" "$TMP/in/mac"
+out="$(bash "$RM" verify --partial "$TMP/m" 2>&1)"; rc=$?
+check "verify --partial refuses the complete release" 1 "$rc" "$out" "a partial release has no macOS client"
+out="$(bash "$RM" verify --partial --complete "$TMP/m" 2>&1)"; rc=$?
+check "--partial and --complete together are a usage error" 2 "$rc" "$out" "usage"
 # A fragment with its quick-start archive, then the rest.
 fresh; noimg; rm -rf "$TMP/frag"; mkdir -p "$TMP/frag"; asm "$TMP/in/amd"; mv "$TMP/m" "$TMP/frag/amd"
 asm "$TMP/frag/amd" "$TMP/in/arm" "$TMP/in/mac"
@@ -421,7 +450,7 @@ sign() { out="$(bash "$RS" "$@" 2>&1 </dev/null)"; rc=$?; }
 tsign() { out="$(bash "$TMP/tree/scripts/release-sign.sh" "$@" 2>&1 </dev/null)"; rc=$?; }
 nosig() { truth "sign refused ($1): no MANIFEST.sig" "$([ ! -e "$TMP/m/MANIFEST.sig" ] && [ ! -L "$TMP/m/MANIFEST.sig" ]; echo $?)"; }
 
-fresh; asm "$TMP/in/amd" "$TMP/in/mac"
+fresh; noimg; asm "$TMP/in/amd" "$TMP/in/arm" "$TMP/in/mac"
 sign "$TMP/m"
 check "sign refuses: no --key" 2 "$rc" "$out" "key"
 nosig "no --key"
@@ -468,6 +497,18 @@ echo x >>"$TMP/m/lanternfish-client-$V-aarch64-apple-darwin.tar.gz"
 tsign --key "$K/k1" "$TMP/m"
 check "sign refuses: a directory that fails verify" 1 "$rc" "$out" "sha256"
 nosig "verify"
+fresh; noimg; bash "$RM" assemble --partial --out "$TMP/m" "$TMP/in/amd" "$TMP/in/arm" >/dev/null 2>&1
+tsign --key "$K/k1" "$TMP/m"
+check "sign refuses: a partial release (the MANIFEST says so)" 1 "$rc" "$out" "PARTIAL release (no macOS client), not a release"
+nosig "partial"
+fresh; noimg; asm "$TMP/in/amd" "$TMP/in/arm"
+tsign --key "$K/k1" "$TMP/m"
+check "sign refuses: a Linux-only MANIFEST without a marker (not complete)" 1 "$rc" "$out" "not complete: no BUILDINFO-aarch64-apple-darwin.json"
+nosig "linux-only"
+fresh; asm "$TMP/in/amd" "$TMP/in/arm" "$TMP/in/mac"
+tsign --key "$K/k1" "$TMP/m"
+check "sign refuses: a complete release with image archives" 1 "$rc" "$out" "carries no image archive"
+nosig "images"
 # The signature is verified against allowed_signers after signing: a
 # stand-in ssh-keygen that signs with the unlisted key is caught, and no
 # MANIFEST.sig is left.
@@ -485,7 +526,7 @@ exec "$real" "$@"
 WRAP
 } >"$TMP/wrap/ssh-keygen"
 chmod +x "$TMP/wrap/ssh-keygen"
-fresh; asm "$TMP/in/amd" "$TMP/in/mac"
+fresh; noimg; asm "$TMP/in/amd" "$TMP/in/arm" "$TMP/in/mac"
 out="$(PATH="$TMP/wrap:$PATH" bash "$TMP/tree/scripts/release-sign.sh" --key "$K/k1" "$TMP/m" 2>&1 </dev/null)"; rc=$?
 check "sign refuses: a signature that does not verify against allowed_signers" 1 "$rc" "$out" "verify"
 nosig "post-sign verify"

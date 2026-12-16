@@ -61,6 +61,18 @@ install -m 0755 "$BIN" "$OUT/lfrg"
 (cd "$OUT" && shasum -a 256 "$CNAME.tar.gz" lfrg >SHA256SUMS)
 SIZE="$(wc -c <"$OUT/$CNAME.tar.gz" | tr -d ' ')"
 SHA="$(shasum -a 256 "$OUT/$CNAME.tar.gz" | cut -d' ' -f1)"
+# built_by: begin
+# Who built it: a GitHub-hosted runner, or some other machine. Informational
+# (the environment is the builder's word); the values are cut to a safe set
+# of characters because they go into JSON.
+if [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
+  BUILT_BY="GitHub-hosted runner ($(printf %s "${ImageOS:-unknown}" | tr -cd 'A-Za-z0-9._-'), image $(printf %s "${ImageVersion:-unknown}" | tr -cd 'A-Za-z0-9._-'))"
+elif [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+  BUILT_BY="GitHub Actions on a self-hosted runner, not a hosted one"
+else
+  BUILT_BY="a local machine, not a hosted runner"
+fi
+# built_by: end
 cat >"$OUT/BUILDINFO.json" <<JSON
 {
   "version": "${LF_VERSION}",
@@ -68,6 +80,7 @@ cat >"$OUT/BUILDINFO.json" <<JSON
   "source_date_epoch": ${SOURCE_DATE_EPOCH},
   "target": "${TARGET}",
   "toolchain": "$(rustc -V)",
+  "built_by": "${BUILT_BY}",
   "builder": "native macOS $(sw_vers -productVersion) $(uname -m), not a pinned builder; not claimed reproducible",
   "cargo_lock_sha256": "$(shasum -a 256 Cargo.lock | cut -d' ' -f1)",
   "profile": "dist",

@@ -114,8 +114,19 @@ def sha256(path):
     return h.hexdigest()
 
 
+# A partial release lists this file in its MANIFEST, so the signed bytes
+# themselves say it is not a release; only verify --partial accepts it.
+PARTIAL_MARK = "PARTIAL-NOT-A-RELEASE.txt"
+PARTIAL_TEXT = ("PARTIAL: the Linux builds without the macOS client. This is not a release: "
+                "it is never signed, published or finished.\n")
+PARTIAL_REFUSAL = ("this is a PARTIAL release (no macOS client), not a release: it lists " + PARTIAL_MARK +
+                   "; only verify --partial takes it, and it cannot be signed, finished or assembled further")
+
+
 def kind(name, version):
     """(kind, target-or-arch) for a release name of VERSION, else None."""
+    if name == PARTIAL_MARK:
+        return "partial-mark", None
     v = re.escape(version)
     for k, pat in (
         ("client", rf"^lanternfish-client-{v}-({TARGET})\.tar\.gz$"),
@@ -253,7 +264,7 @@ def read_manifest(d):
     return version, entries
 
 
-def verify(d, complete=False):
+def verify(d, complete=False, partial=False):
     version, entries = read_manifest(d)
     listed = {n: s for s, n in entries}
     # Exactly the listed files, plus MANIFEST and an optional MANIFEST.sig.
@@ -264,6 +275,8 @@ def verify(d, complete=False):
             raise Refused(f"{n} is in the directory but not listed in MANIFEST")
     if os.path.lexists(os.path.join(d, "MANIFEST.sig")) and not regular(os.path.join(d, "MANIFEST.sig")):
         raise Refused("MANIFEST.sig is not a regular file")
+    if PARTIAL_MARK in listed and not partial:
+        raise Refused(PARTIAL_REFUSAL)
     kinds = {}
     for s, n in entries:
         k = kind(n, version)
@@ -367,6 +380,28 @@ def verify(d, complete=False):
             a = ARCH_OF.get(target.split("-")[0])
             if "linux" in target and a not in images:
                 raise Refused(f"no image archive for {a} (lanternfish-daemon-{version}-{a}.tar.gz), which {infos[target]} builds")
+    if partial:
+        # The Linux builds without the macOS client, for the Linux install
+        # tests when the macOS build is not there. Never a release:
+        # --complete refuses it (it lacks the macOS client) and so does
+        # release-finish.sh.
+        for fn, (k, _) in sorted(kinds.items()):
+            if k == "image":
+                raise Refused(f"{fn}: a partial release carries no image archive either")
+        mac = sorted(n for n in listed if "apple-darwin" in n)
+        if mac:
+            raise Refused(f"a partial release has no macOS client; {', '.join(mac)} is listed: that is a complete release's file")
+        need = {PARTIAL_MARK, f"lanternfish-quickstart-{version}.tar.gz"}
+        for target in COMPLETE_LINUX:
+            need |= {f"BUILDINFO-{target}.json", f"lanternfish-{version}-{target}.tar.gz",
+                     f"lanternfish-client-{version}-{target[: -len('-gnu')]}-musl.tar.gz"}
+        missing = sorted(need - set(listed))
+        if PARTIAL_MARK in listed:
+            with open(os.path.join(d, PARTIAL_MARK), encoding="ascii", errors="replace") as f:
+                if f.read() != PARTIAL_TEXT:
+                    raise Refused(f"{PARTIAL_MARK} is not the partial release's text")
+        if missing:
+            raise Refused(f"the partial release is not whole: no {', '.join(missing)}")
     if complete:
         for fn, (k, _) in sorted(kinds.items()):
             if k == "image":
@@ -437,7 +472,7 @@ def gather(src):
     return files, version, commit, [target]
 
 
-def assemble(out, srcs, complete=False):
+def assemble(out, srcs, complete=False, partial=False):
     if os.path.lexists(out):
         if os.path.islink(out) or not os.path.isdir(out) or os.listdir(out):
             raise Refused(f"--out {out} must be absent or an empty directory")
@@ -474,14 +509,19 @@ def assemble(out, srcs, complete=False):
         for n, p in sorted(files.items()):
             written.append(n)
             shutil.copyfile(p, os.path.join(out, n))
+        if partial:
+            written.append(PARTIAL_MARK)
+            with open(os.path.join(out, PARTIAL_MARK), "w", encoding="ascii") as f:
+                f.write(PARTIAL_TEXT)
+        names = sorted(list(files) + ([PARTIAL_MARK] if partial else []))
         lines = [f"lanternfish-release {version}"]
-        lines += [f"{sha256(os.path.join(out, n))}  {n}" for n in sorted(files)]
+        lines += [f"{sha256(os.path.join(out, n))}  {n}" for n in names]
         written.append(".MANIFEST.tmp")
         with open(os.path.join(out, ".MANIFEST.tmp"), "w", encoding="ascii") as f:
             f.write("\n".join(lines) + "\n")
         written.append("MANIFEST")
         os.rename(os.path.join(out, ".MANIFEST.tmp"), os.path.join(out, "MANIFEST"))
-        verify(out, complete)
+        verify(out, complete, partial)
     except BaseException:
         # Only what this run wrote goes; OUT was absent or empty.
         for n in written:
@@ -495,28 +535,37 @@ def assemble(out, srcs, complete=False):
     return version, targets
 
 
+PARTIAL_NOTE = "PARTIAL: no macOS client, not a release"
+
+
 def main(argv):
     try:
         cmd, args = (argv[1] if len(argv) > 1 else ""), argv[2:]
-        complete = bool(args) and args[0] == "--complete"
-        if complete:
+        flags = set()
+        while args and args[0] in ("--complete", "--partial"):
+            flags.add(args[0])
             args = args[1:]
+        if flags == {"--complete", "--partial"}:
+            print("usage: --partial and --complete exclude each other", file=sys.stderr)
+            return 2
+        complete, partial = "--complete" in flags, "--partial" in flags
+        tag = ", complete" if complete else f", {PARTIAL_NOTE}" if partial else ""
         if cmd == "verify" and len(args) == 1:
-            version, entries = verify(args[0], complete)
-            print(f"manifest: ok: {args[0]}/MANIFEST, lanternfish-release {version}, {len(entries)} files{', complete' if complete else ''}")
+            version, entries = verify(args[0], complete, partial)
+            print(f"manifest: ok: {args[0]}/MANIFEST, lanternfish-release {version}, {len(entries)} files{tag}")
             return 0
         if cmd == "assemble" and len(args) >= 2:
-            version, targets = assemble(args[0], args[1:], complete)
+            version, targets = assemble(args[0], args[1:], complete, partial)
             print(f"manifest: wrote {args[0]}/MANIFEST (unsigned): lanternfish-release {version}, targets {', '.join(sorted(targets))}")
             with open(os.path.join(args[0], "MANIFEST")) as f:
                 sys.stdout.write(f.read())
-            print(f"manifest: ok{', complete' if complete else ''}")
+            print(f"manifest: ok{tag}")
             return 0
         if cmd == "check-quickstart" and len(argv) == 5 and re.match(r"^[0-9]{1,12}$", argv[4]):
             check_quickstart(argv[2], argv[3], int(argv[4]))
             print(f"manifest: ok: {os.path.basename(argv[2])}")
             return 0
-        print("usage: manifest.py assemble [--complete] OUT SRC... | verify [--complete] DIR | check-quickstart FILE VERSION EPOCH", file=sys.stderr)
+        print("usage: manifest.py assemble [--complete|--partial] OUT SRC... | verify [--complete|--partial] DIR | check-quickstart FILE VERSION EPOCH", file=sys.stderr)
         return 2
     except Refused as e:
         print(f"manifest: REFUSED: {e}", file=sys.stderr)
