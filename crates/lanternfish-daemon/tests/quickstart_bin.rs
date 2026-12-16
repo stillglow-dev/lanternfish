@@ -4,10 +4,13 @@
 //! commits, piped into `quickstart init`, with `--git-port` pointed at the
 //! localhost `git daemon` of `tests/common`. The daemon runs the generated
 //! config with `[serve] listen` moved to `127.0.0.1:<port>` (rule 3 accepts
-//! loopback, so `public_url` and the listener agree). Then: UI sign-in with
-//! CSRF, search, file view, a wrong token (401), a bad `Host` (400), a
-//! stop and a restart that reuses the token and the stored generation, and
-//! neither token in any log. Localhost only; fixture-verified only.
+//! loopback, so `public_url` and the listener agree). The solo quick start
+//! serves TLS with its own certificate: every request here goes over TLS
+//! to exactly that certificate (the pin `init` prints), and plain HTTP to
+//! the listener gets no answer. Then: UI sign-in with CSRF, search, file
+//! view, a wrong token (401), a bad `Host` (400, 403), a stop and a restart
+//! that reuses the token and the stored generation, and neither token in
+//! any log. Localhost only; fixture-verified only.
 
 mod common;
 
@@ -16,9 +19,10 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{Daemon, GitDaemon, eventually, spawn, tool};
+use common::{Daemon, GitDaemon, eventually, spawn};
 use serde_json::{Value, json};
 
 struct Stand {
@@ -130,7 +134,15 @@ fn stand() -> Stand {
             &format!("listen = \"127.0.0.1:{port}\""),
         )
         .replace("listen = \"127.0.0.1:18766\"", "listen = \"127.0.0.1:0\"");
-    std::fs::write(&config, t).unwrap();
+    std::fs::write(&config, &t).unwrap();
+    // Every request of these tests goes to exactly the certificate init
+    // made (the daemon's own pinned client, as `healthcheck` uses).
+    let tls = lanternfish_daemon::config::Config::parse(&t)
+        .unwrap()
+        .serve
+        .tls
+        .expect("the solo quick start serves TLS");
+    *CLIENT.lock().unwrap() = Some(lanternfish_daemon::tls::pinned_client_config(&tls).unwrap());
     Stand {
         dir,
         _git: g,
@@ -177,18 +189,37 @@ impl Resp {
     }
 }
 
-/// One HTTP/1.1 request with an explicit `Host`.
+/// The pinned TLS client of the current stand.
+static CLIENT: Mutex<Option<Arc<rustls::ClientConfig>>> = Mutex::new(None);
+
+/// One exchange over TLS with the stand's certificate: what came back.
+fn exchange(addr: &str, req: &[u8]) -> Vec<u8> {
+    let cfg = CLIENT.lock().unwrap().clone().expect("a stand");
+    let tcp = TcpStream::connect(addr).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    let name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
+    let conn = rustls::ClientConnection::new(cfg, name).unwrap();
+    let mut s = rustls::StreamOwned::new(conn, tcp);
+    s.write_all(req).unwrap();
+    s.flush().unwrap();
+    let mut out = Vec::new();
+    match s.read_to_end(&mut out) {
+        Ok(_) => {}
+        // A peer that closes without close_notify after a full response.
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !out.is_empty() => {}
+        Err(e) => panic!("TLS read from {addr}: {e}"),
+    }
+    out
+}
+
+/// One HTTP/1.1 request over TLS with an explicit `Host`.
 fn raw(addr: &str, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> Resp {
-    let mut s = TcpStream::connect(addr).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
     let mut req = format!("{method} {path} HTTP/1.1\r\nConnection: close\r\n");
     for (k, v) in headers {
         req.push_str(&format!("{k}: {v}\r\n"));
     }
     req.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
-    s.write_all(req.as_bytes()).unwrap();
-    let mut out = Vec::new();
-    let _ = s.read_to_end(&mut out);
+    let out = exchange(addr, req.as_bytes());
     let end = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
     let head = String::from_utf8(out[..end].to_vec()).unwrap();
     let mut lines = head.split("\r\n");
@@ -242,16 +273,36 @@ fn enc(s: &str) -> String {
         .collect()
 }
 
+/// One API tool call over TLS (`Host` the listener's address).
+fn tool(addr: &str, token: &str, name: &str, args: Value) -> (u16, Value) {
+    let auth = format!("Bearer {token}");
+    let r = raw(
+        addr,
+        "POST",
+        &format!("/v1/tools/{name}"),
+        &[
+            ("Host", addr),
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        &args.to_string(),
+    );
+    (
+        r.status,
+        serde_json::from_str(&r.body).unwrap_or(Value::Null),
+    )
+}
+
 /// Sign in through the UI's form (CSRF, exact `Origin`): the session
 /// cookie.
 fn sign_in(s: &Stand, addr: &str, token: &str) -> Result<String, u16> {
     let host = s.authority();
     let r = raw(addr, "GET", "/login", &[("Host", &host)], "");
     assert_eq!(r.status, 200, "{}", r.body);
-    let login = r.cookie("lf_login").expect("login cookie");
+    let login = r.cookie("__Host-lf_login").expect("login cookie");
     let i = r.body.find("name=\"csrf\" value=\"").expect("csrf field") + 19;
     let csrf = r.body[i..i + r.body[i..].find('"').unwrap()].to_string();
-    let origin = format!("http://{host}");
+    let origin = format!("https://{host}");
     let r = raw(
         addr,
         "POST",
@@ -268,7 +319,7 @@ fn sign_in(s: &Stand, addr: &str, token: &str) -> Result<String, u16> {
     if r.status != 303 {
         return Err(r.status);
     }
-    Ok(r.cookie("lf_session").expect("session cookie"))
+    Ok(r.cookie("__Host-lf_session").expect("session cookie"))
 }
 
 /// Repos with a hit for `q` on any ref.
@@ -296,6 +347,21 @@ fn listening_generation(d: &Daemon) -> (usize, u64) {
         .position(|v| v["event"] == "listening" && v["listener"] == "query")
         .unwrap();
     (i, ev[i]["generation"].as_u64().unwrap())
+}
+
+/// One plain-HTTP request to `addr` with the token: whatever came back.
+fn plain_http(addr: &str, path: &str, token: &str) -> Vec<u8> {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\
+         Authorization: Bearer {token}\r\nContent-Type: application/json\r\n\
+         Content-Length: 2\r\n\r\n{{}}"
+    );
+    let _ = s.write_all(req.as_bytes());
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    out
 }
 
 fn sigterm(d: &mut Daemon) {
@@ -371,11 +437,14 @@ fn a_disk_floor_the_volume_cannot_meet_is_refused_and_named_on_readyz() {
 fn quick_start_end_to_end() {
     let _serial = common::serial();
     let s = stand();
-    // init's own output: the configured count, no token.
+    // init's own output: the configured count and the certificate's pin,
+    // no token.
+    let pin = lanternfish_daemon::selfcert::leaf_pin(&s.conf.join("secrets/tls.crt")).unwrap();
     assert!(
-        s.init_out.ends_with(
-            "configured: 6 repositories (6 local, 0 by URL); skipped: 0; sign-in token: new\n"
-        ),
+        s.init_out.ends_with(&format!(
+            "configured: 6 repositories (6 local, 0 by URL); skipped: 0; sign-in token: new; \
+             certificate: new {pin}\n"
+        )),
         "{}",
         s.init_out
     );
@@ -391,6 +460,26 @@ fn quick_start_end_to_end() {
     let q = d.wait_query(Duration::from_secs(180));
     assert_eq!(q, s.authority());
     let (_, gen1) = listening_generation(&d);
+    // The query listener serves TLS only: plain HTTP, with the right token
+    // or a wrong one, gets no HTTP answer: one fatal TLS alert
+    // (decode_error) and the connection closed, the same bytes either way.
+    for path in ["/v1/tools/list_refs", "/mcp", "/login"] {
+        let r = plain_http(&q, path, &token);
+        assert_eq!(
+            r,
+            [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x32],
+            "{path}: {r:02x?}"
+        );
+        assert_eq!(r, plain_http(&q, path, "wrong-token-0123456789"), "{path}");
+    }
+    {
+        let ev = d.events.lock().unwrap();
+        let bound = ev
+            .iter()
+            .find(|v| v["event"] == "bound" && v["listener"] == "query")
+            .unwrap();
+        assert_eq!(bound["transport"], "tls", "{bound}");
+    }
 
     // Every fixture repository with commits answers (the working copy
     // holds alpha's history).
@@ -452,8 +541,26 @@ fn quick_start_end_to_end() {
     assert_eq!(r.status, 302, "{}", r.body);
     assert_eq!(
         r.header("location"),
-        Some(format!("http://{}/login?x=1", s.authority()).as_str())
+        Some(format!("https://{}/login?x=1", s.authority()).as_str())
     );
+    // A name that is not a loopback name is refused before the token is
+    // read, on the API, /mcp and the UI alike (R128).
+    let auth = format!("Bearer {token}");
+    for (m, path) in [
+        ("POST", "/v1/tools/list_refs"),
+        ("POST", "/mcp"),
+        ("GET", "/login"),
+    ] {
+        let r = raw(
+            &q,
+            m,
+            path,
+            &[("Host", "search.example.test"), ("Authorization", &auth)],
+            "{}",
+        );
+        assert_eq!(r.status, 403, "{path}: {}", r.body);
+        assert!(r.body.contains("forbidden_host"), "{path}: {}", r.body);
+    }
 
     // ---- stop and start again
     sigterm(&mut d);
@@ -486,7 +593,7 @@ fn quick_start_end_to_end() {
     for log in [&log1, &log2] {
         assert!(!log.contains(&token), "sign-in token in the log");
         assert!(!log.contains(ops.trim()), "ops token in the log");
-        assert!(log.contains("\"event\":\"published_loopback\""));
+        assert!(!log.contains("published_loopback"));
     }
     let _ = &s.dir;
 }

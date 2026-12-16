@@ -202,6 +202,97 @@ pub fn generate(name: &str, now_s: i64) -> Result<SelfSigned> {
     })
 }
 
+// ------------------------------------------------------- reading back
+
+/// One DER TLV at the start of `b`: `(tag, body, rest)`. Definite lengths
+/// of at most four octets only; `None` on anything else.
+fn read_tlv(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, b) = b.split_first()?;
+    let (&l, b) = b.split_first()?;
+    let (len, b) = if l < 0x80 {
+        (usize::from(l), b)
+    } else {
+        let n = usize::from(l & 0x7F);
+        if n == 0 || n > 4 || b.len() < n {
+            return None;
+        }
+        let len = b[..n]
+            .iter()
+            .fold(0usize, |acc, x| (acc << 8) | usize::from(*x));
+        (len, &b[n..])
+    };
+    (b.len() >= len).then(|| (tag, &b[..len], &b[len..]))
+}
+
+/// Days since 1970-01-01 of a proleptic Gregorian date (civil calendar).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// A UTCTime or GeneralizedTime (`…Z`, whole seconds) as Unix seconds.
+fn read_time(tag: u8, body: &[u8]) -> Option<i64> {
+    let s = std::str::from_utf8(body).ok()?;
+    let s = s.strip_suffix('Z')?;
+    let (year, rest) = match tag {
+        0x17 if s.len() == 12 => {
+            let yy: i64 = s[..2].parse().ok()?;
+            (if yy < 50 { 2000 + yy } else { 1900 + yy }, &s[2..])
+        }
+        0x18 if s.len() == 14 => (s[..4].parse().ok()?, &s[4..]),
+        _ => return None,
+    };
+    if !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = |i: usize| -> i64 { rest[i..i + 2].parse().unwrap_or(-1) };
+    let (mo, d, h, mi, se) = (n(0), n(2), n(4), n(6), n(8));
+    if !(1..=12).contains(&mo)
+        || !(1..=31).contains(&d)
+        || !(0..24).contains(&h)
+        || !(0..60).contains(&mi)
+        || !(0..60).contains(&se)
+    {
+        return None;
+    }
+    Some(days_from_civil(year, mo, d) * 86_400 + h * 3600 + mi * 60 + se)
+}
+
+/// A certificate's `notAfter` as Unix seconds, read from its DER.
+pub fn not_after_s(der: &[u8]) -> Result<i64> {
+    let bad = || anyhow!("the certificate's validity could not be read");
+    let (_, cert, _) = read_tlv(der).filter(|t| t.0 == 0x30).ok_or_else(bad)?;
+    let (_, tbs, _) = read_tlv(cert).filter(|t| t.0 == 0x30).ok_or_else(bad)?;
+    let mut rest = tbs;
+    // [0] version (optional), serial, signature algorithm, issuer, then
+    // the validity.
+    let (tag, _, r) = read_tlv(rest).ok_or_else(bad)?;
+    if tag == 0xA0 {
+        rest = r;
+    }
+    for want in [0x02, 0x30, 0x30] {
+        let (tag, _, r) = read_tlv(rest).ok_or_else(bad)?;
+        ensure!(tag == want, bad());
+        rest = r;
+    }
+    let (tag, validity, _) = read_tlv(rest).ok_or_else(bad)?;
+    ensure!(tag == 0x30, bad());
+    let (_, _, r) = read_tlv(validity).ok_or_else(bad)?;
+    let (tag, t, _) = read_tlv(r).ok_or_else(bad)?;
+    read_time(tag, t).ok_or_else(bad)
+}
+
+/// The `notAfter` of the leaf (first) certificate of a PEM file.
+pub fn leaf_not_after_s(cert_file: &Path) -> Result<i64> {
+    let certs = crate::tls::read_certs("cert_file", cert_file)?;
+    not_after_s(certs[0].as_ref())
+}
+
 // ------------------------------------------------------------------ PEM
 
 fn b64_std(b: &[u8]) -> String {
@@ -270,6 +361,29 @@ mod tests {
         assert_eq!(time(0), tlv(0x17, b"700101000000Z"));
         // 2050-01-01T00:00:00Z
         assert_eq!(time(2_524_608_000), tlv(0x18, b"20500101000000Z"));
+    }
+
+    #[test]
+    fn not_after_reads_back_what_generate_wrote() {
+        for now in [1_700_000_000_i64, 2_600_000_000] {
+            let c = generate("127.0.0.1", now).unwrap();
+            assert_eq!(
+                not_after_s(&c.der).unwrap(),
+                now - 3600 + CERT_DAYS * 86_400,
+                "{now}"
+            );
+        }
+        // Both time forms, and the civil calendar across a leap day.
+        assert_eq!(read_time(0x17, b"700101000000Z"), Some(0));
+        assert_eq!(read_time(0x18, b"20500101000000Z"), Some(2_524_608_000));
+        assert_eq!(read_time(0x17, b"240229120000Z"), Some(1_709_208_000));
+        assert_eq!(read_time(0x17, b"241301000000Z"), None);
+        assert_eq!(read_time(0x17, b"2401010000Z"), None);
+        assert!(not_after_s(b"\x30\x03\x02\x01\x01").is_err());
+        assert!(not_after_s(&[]).is_err());
+        // A cut certificate is refused, never read past its end.
+        let c = generate("127.0.0.1", 1_700_000_000).unwrap();
+        assert!(not_after_s(&c.der[..c.der.len() / 2]).is_err());
     }
 
     #[test]

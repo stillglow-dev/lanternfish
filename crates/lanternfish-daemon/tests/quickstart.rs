@@ -1,9 +1,11 @@
 //! The `published_loopback` transport's `check-config` rules (design
 //! `install.md` §3.2 rules 1–8, test plan §8.1 item 7), over the config
-//! `quickstart init` generates: the generated shape is accepted, every
-//! rule refuses its own breach with its own message, `check-config` prints
-//! the warning, and the daemon's `bound` line carries the transport with a
-//! `published_loopback` warning at start. Localhost only.
+//! `quickstart init` generates turned into that transport (the quick start
+//! now serves TLS; the transport stays for configs operators write): the
+//! shape is accepted, every rule refuses its own breach with its own
+//! message, `check-config` prints the warning, and the daemon's `bound`
+//! line carries the transport with a `published_loopback` warning at
+//! start. Localhost only.
 
 mod common;
 
@@ -46,6 +48,20 @@ fn world() -> World {
         &mut scan.as_bytes(),
     )
     .unwrap();
+    // The generated TLS config, served as published_loopback instead.
+    let p = conf.join(CONFIG_FILE);
+    let t = std::fs::read_to_string(&p).unwrap();
+    let (a, b) = (
+        t.find("[serve]\n").unwrap(),
+        t.find("[serve.ui]\n").unwrap(),
+    );
+    let t = format!(
+        "{}[serve]\n{LISTEN}\n{TRANSPORT}{NOTE}{DEV}\n{}",
+        &t[..a],
+        &t[b..]
+    )
+    .replace("public_url = \"https://127.0.0.1:8765\"", PUBLIC);
+    common::private_file(&p, &t);
     World { dir, conf }
 }
 
