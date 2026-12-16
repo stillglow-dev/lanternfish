@@ -179,6 +179,7 @@ stdin="$(cat)"
   printf 'ddp %%s\n' "${DOCKER_DEFAULT_PLATFORM-unset}"
   printf 'stdin %%s\n' "${#stdin}"
   printf 'docker %%s\n' "$(command -v docker)"
+  printf 'cmd %%s\n' "${LF_QUICKSTART_CMD-unset}"
 } >>"$log"
 docker version --format '{{.Server.Version}}' >/dev/null || { echo "fake quickstart: no docker" >&2; exit 4; }
 st="${LF_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/lanternfish-quickstart}/${LF_PROJECT:-lanternfish-quickstart}"
@@ -188,6 +189,7 @@ case "${1:-}" in
     while [ $# -gt 0 ]; do case "$1" in --port) port="$2"; shift ;; esac; shift; done
     mkdir -p "$st"; printf 'port=%%s\n' "$port" >"$st/args"
     echo "fake quickstart: up"
+    [ -z "${FQ_UP_SLEEP:-}" ] || sleep "$FQ_UP_SLEEP"
     exit "${FQ_UP_RC:-0}" ;;
   destroy) rm -rf "$st"; echo "fake quickstart: destroyed" ;;
   *) echo "fake quickstart: $*" ;;
@@ -460,6 +462,7 @@ case "$*" in
     echo "#1 [internal] load build definition from Dockerfile"
     # as BuildKit does: the step echoed, with the refusal text in it
     echo "#6 [2/5] RUN apt-get update  && apt-get install -y git ca-certificates tini  && git --version | awk '{ print \"lanternfish: git is missing or older than 2.46, the minimum of lanternfish-daemon (MIN_GIT)\" }'"
+    [ -z "${FD_BUILD_CR:-}" ] || printf 'step one\r\nprogress 10%%\rprogress 50%%\n\033[1mbold\n'
     [ -z "${FD_BUILD_SLEEP:-}" ] || sleep "$FD_BUILD_SLEEP"
     if [ "${FD_TAG_DURING_BUILD:-0}" = 1 ]; then
       o=$(hexof other); echo "linux|arm64|10001:10001|0.2.0|other|1765000000|2025-12-06T05:46:40Z|$LABELS" >"$S/ids/$o"
@@ -1202,6 +1205,7 @@ b"
   wait "$n" && rc=0 || rc=$?
   : >"$SRVLOG.tmp"; grep -v "^GET /slow/" "$SRVLOG" >"$SRVLOG.tmp" || true; mv -f "$SRVLOG.tmp" "$SRVLOG"
   truth "[$SH] interrupted during the server archive download: it stopped (exit $rc)" "$([ "$rc" != 0 ]; echo $?)"
+  check "[$SH] TERM during a download: exit 143, and it says nothing was installed or started" 143 "$rc" "$(cat "$TMP/int.out")" "interrupted (TERM): nothing was installed and nothing was started"
   truth "[$SH] interrupted: nothing installed, nothing built, no temporary directory left" "$(nothing && [ ! -e "$(E)/build" ] && [ -z "$(ls -A "$TMP/t")" ]; echo $?)"
   rm -f "$TMP/www/slow/$SRV_ARM.slow"
   inst slow --try "$REPOS"
@@ -1218,9 +1222,11 @@ b"
   set +m
   for _ in $(seq 1 150); do [ -s "$(E)/build" ] && break; sleep 0.1; done
   sleep 0.3
-  kill -TERM -- "-$n" 2>/dev/null || kill -TERM "$n" 2>/dev/null || true
+  # (set -m: the job is its own process group, with SIGINT at its default)
+  kill -INT -- "-$n" 2>/dev/null || kill -INT "$n" 2>/dev/null || true
   wait "$n" && rc=0 || rc=$?
   truth "[$SH] interrupted during the image build: it stopped (exit $rc)" "$([ "$rc" != 0 ] && [ -s "$(E)/build" ]; echo $?)"
+  check "[$SH] INT during the build: exit 130, and it says nothing was installed or started" 130 "$rc" "$(cat "$TMP/int.out")" "interrupted (INT): nothing was installed and nothing was started"
   truth "[$SH] interrupted during the build: nothing installed, no image, no temporary directory left" \
     "$(nothing && ! named && [ -z "$(ls -A "$(E)/ids")" ] && [ -z "$(ls -A "$TMP/t")" ]; echo $?)"
   # the installer's shell alone stopped (not its process group): it stops the build
@@ -1231,11 +1237,45 @@ b"
   n=$!
   for _ in $(seq 1 150); do [ -s "$(E)/build" ] && break; sleep 0.1; done
   sleep 0.3
-  kill -TERM "$n" 2>/dev/null || true
+  kill -HUP "$n" 2>/dev/null || true
   wait "$n" && rc=0 || rc=$?
+  check "[$SH] HUP to the installer alone during the build: exit 129, and the message" 129 "$rc" "$(cat "$TMP/int.out")" "interrupted (HUP): nothing was installed and nothing was started"
   sleep 4
   truth "[$SH] the installer alone stopped during the build: the build stopped too, no image left" \
     "$([ "$rc" != 0 ] && [ -s "$(E)/build" ] && [ -z "$(ls -A "$(E)/ids")" ] && ! named && nothing && [ -z "$(ls -A "$TMP/t")" ]; echo $?)"
+  # interrupted while the quick start starts: the files are in place, and it says so
+  newhome; fdenv; : >"$TMP/docker.log"
+  set -m
+  (cd "$TMP/cwd" && exec env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
+    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" FQ_UP_SLEEP=30 $SH "$TMP/s/good.sh" --try "$REPOS" \
+    >"$TMP/int.out" 2>&1 </dev/null) &
+  n=$!
+  set +m
+  for _ in $(seq 1 150); do grep -q '^run up' "$H/qs.log" 2>/dev/null && break; sleep 0.1; done
+  sleep 0.3
+  kill -TERM -- "-$n" 2>/dev/null || kill -TERM "$n" 2>/dev/null || true
+  wait "$n" && rc=0 || rc=$?
+  o="$(cat "$TMP/int.out")"
+  check "[$SH] TERM while the quick start starts: exit 143, and what is in place is named" 143 "$rc" "$o" "interrupted (TERM) while the quick start was starting"
+  check "[$SH] ... the client is named as installed" 143 "$rc" "$o" "$H/$SHARE/client/"
+  check "[$SH] ... and a re-run is said to continue" 143 "$rc" "$o" "run this installer again"
+  truth "[$SH] ... and it does not claim nothing was installed" "$(! grep -q 'nothing was installed' <<<"$o"; echo $?)"
+  truth "[$SH] ... no temporary directory left" "$([ -z "$(ls -A "$TMP/t")" ]; echo $?)"
+  inst good --try "$REPOS"
+  check "[$SH] after that, a re-run completes" 0 "$rc" "$out" "already installed"
+  # the build's output: a carriage return is a line end, not a '?'; other control characters are
+  newhome; fdenv FD_BUILD_CR=1; : >"$TMP/docker.log"
+  XENV=(FD_BUILD_CR=1)
+  inst good --try "$REPOS"
+  XENV=()
+  check "[$SH] build output: CR LF is one line end" 0 "$rc" "$out" "^  | step one\$"
+  check "[$SH] build output: a lone CR ends a line" 0 "$rc" "$out" "^  | progress 50%\$"
+  check "[$SH] build output: an escape is still made printable" 0 "$rc" "$out" "^  | ?\[1mbold\$"
+  truth "[$SH] build output: no line ends in '?', none is empty" "$(! grep -qE '^  \| (.*\?)?$' <<<"$out"; echo $?)"
+  # through the wrapper, the quick start names itself as the installer does
+  newhome
+  inst good --try "$REPOS"
+  check "[$SH] the wrapper tells the quick start its name (lanternfish-quickstart)" 0 "$rc" "$(cat "$H/qs.log")" "^cmd lanternfish-quickstart\$"
   # the quick start fails to start: files stay, the message says how to go on
   newhome; XENV=(FQ_UP_RC=3)
   inst good --try "$REPOS"

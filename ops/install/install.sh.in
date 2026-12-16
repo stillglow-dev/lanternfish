@@ -263,8 +263,11 @@ lf_install_main() {
   [ -d "$lf_tmp" ] && [ ! -L "$lf_tmp" ] || lf_die "temporary directory is not a directory: $lf_tmp"
   chmod 700 "$lf_tmp" || lf_die "chmod 700 $lf_tmp failed"
   lf_stages=''
+  lf_phase=prepare lf_placed=''
   trap 'lf_cleanup' EXIT
-  trap 'lf_cleanup; exit 130' INT TERM HUP
+  trap 'lf_interrupted INT 130' INT
+  trap 'lf_interrupted TERM 143' TERM
+  trap 'lf_interrupted HUP 129' HUP
   # Absolute (a relative TMPDIR would put a relative entry on the quick
   # start's PATH), and with --try free of ':', which would split it.
   lf_abs=$(cd -P "$lf_tmp" 2>/dev/null && pwd -P) || lf_die "cannot enter the temporary directory $lf_tmp"
@@ -326,11 +329,13 @@ lf_install_main() {
   fi
 
   # ---- install --------------------------------------------------------------
+  lf_phase=install
   if [ "$lf_need_client" = 1 ]; then
     mkdir -p "$lf_root" || lf_die "could not create $lf_root"
     lf_remove_stale "$lf_root"
     lf_extract "$lf_tmp/$lf_archive" "$lf_top" "$lf_root" client
     mv "$lf_stage/$lf_top" "$lf_dest" || lf_die "could not move the release into $lf_dest"
+    lf_placed_add "the client in $lf_dest"
     lf_say "installed     $lf_dest"
   else
     lf_say "the client $LF_VERSION is already installed in $lf_dest"
@@ -349,6 +354,7 @@ lf_install_main() {
       lf_remove_stale "$lf_qroot"
       lf_extract "$lf_tmp/$lf_qarchive" "$lf_qtop" "$lf_qroot" quickstart
       mv "$lf_stage/$lf_qtop" "$lf_qdest" || lf_die "could not move the quick start into $lf_qdest"
+      lf_placed_add "the quick start in $lf_qdest"
       lf_say "installed     $lf_qdest"
     else
       lf_say "the quick start $LF_VERSION is already installed in $lf_qdest"
@@ -376,7 +382,9 @@ lanternfish-quickstart"
       ;;
   esac
   if [ "$lf_try" = 1 ]; then
+    lf_phase=up
     lf_run_up
+    lf_phase=done
     lf_say "the trial: lanternfish-quickstart status | logs | stop | start | down | destroy --yes"
     lf_say "done. To remove everything: lanternfish-quickstart destroy --yes (its index and token), then sh install.sh --uninstall"
   else
@@ -1081,6 +1089,30 @@ lf_remove_stale() {
   done
 }
 
+lf_placed_add() { lf_placed="$lf_placed${lf_placed:+; }$*"; }
+
+# A signal (name, exit status: 130 INT, 143 TERM, 129 HUP): clean up,
+# then say what is in place at this point, and only that.
+lf_interrupted() {
+  trap '' INT TERM HUP
+  lf_cleanup
+  case "${lf_phase:-prepare}:$lf_placed" in
+    prepare:)
+      printf 'lanternfish-install: interrupted (%s): nothing was installed and nothing was started\n' "$1" >&2 ;;
+    prepare:*)
+      printf 'lanternfish-install: interrupted (%s): nothing was installed and nothing was started; in place already: %s. Run this installer again to continue\n' "$1" "$lf_placed" >&2 ;;
+    install:)
+      printf 'lanternfish-install: interrupted (%s) while installing, before anything was in place; nothing was started. Run this installer again to continue\n' "$1" >&2 ;;
+    install:*)
+      printf 'lanternfish-install: interrupted (%s) while installing; in place: %s. Nothing was started. Run this installer again to continue\n' "$1" "$lf_placed" >&2 ;;
+    up:*)
+      printf 'lanternfish-install: interrupted (%s) while the quick start was starting; installed: %s. The quick start may be partly started (lanternfish-quickstart status shows it): run this installer again to continue\n' "$1" "${lf_placed:-what an earlier run put in place}" >&2 ;;
+    *)
+      printf 'lanternfish-install: interrupted (%s)\n' "$1" >&2 ;;
+  esac
+  exit "$2"
+}
+
 lf_cleanup() {
   # A build still running (this script was stopped alone, not with its
   # process group): stop it, so it loads nothing.
@@ -1108,6 +1140,7 @@ lf_place_link() {
   rm -f "${2%/*}/.${2##*/}.lanternfish-new"
   ln -s "$1" "${2%/*}/.${2##*/}.lanternfish-new" || lf_die "could not create a link in ${2%/*}"
   mv -f "${2%/*}/.${2##*/}.lanternfish-new" "$2" || lf_die "could not place the link $2"
+  lf_placed_add "the link $2"
   lf_say "linked        $2 -> $1"
 }
 
@@ -1160,6 +1193,9 @@ lf_write_wrapper() {
 # The image was built for the engine's own platform: another default
 # platform would make docker refuse it.
 unset DOCKER_DEFAULT_PLATFORM
+# The commands quickstart.sh prints (token, logs, ...) name this wrapper.
+LF_QUICKSTART_CMD=lanternfish-quickstart
+export LF_QUICKSTART_CMD
 # Note where quickstart.sh keeps its state (worked out as it does), so
 # that the installer's --uninstall finds a quick start that is set up.
 lf_s=${LF_STATE_DIR:-${XDG_STATE_HOME:-${HOME:-}/.local/state}/lanternfish-quickstart}
@@ -1225,7 +1261,7 @@ lf_build_image() {
     fi
     lf_dk "$@" </dev/null 2>&1
     echo "$?" >"$lf_tmp/build.rc"
-  ) | tr -c '\n -~' '?' | cut -c1-300 | tee "$lf_tmp/build.log" | sed 's/^/  | /' &
+  ) | tr '\r' '\n' | tr -c '\n -~' '?' | sed '/^$/d' | cut -c1-300 | tee "$lf_tmp/build.log" | sed 's/^/  | /' &
   wait "$!"
   lf_brc=$(cat "$lf_tmp/build.rc" 2>/dev/null) || lf_brc=''
   [ "$lf_brc" = 0 ] || lf_build_failed
@@ -1292,6 +1328,7 @@ lf_build_image() {
   lf_image_id "$lf_image_name" "Nothing was installed and nothing was started" && [ "$lf_fid" = "$lf_iid" ] ||
     lf_die "after docker tag, $lf_image_name does not name the image built (another image took the name at the same moment); that image is left as it is. Nothing was installed and nothing was started"
   lf_built_id=''
+  lf_placed_add "the image $lf_image_name ($lf_iid), which a re-run uses"
   lf_say "built         $lf_image_name ($lf_iid)"
 }
 
