@@ -1610,6 +1610,29 @@ cmd_token() {
   printf '%s\n' "$tok"
 }
 
+# A solo quick start's certificate near its end: init's last run named the
+# end in Unix seconds (`certificate ends: <date> (unix <s>)`); a warning
+# when fewer than 30 days are left. init renews such a certificate, and a
+# stopped quick start's start runs init.
+cert_end_warning() {
+  local end left days
+  end="$(grep '^certificate ends: ' "$STATE/init.out" 2>/dev/null | tail -1 |
+    sed -n 's/^certificate ends: .* (unix \([0-9]\{1,12\}\))$/\1/p' || true)"
+  [[ -n "$end" ]] || return 0
+  left=$((10#$end - $(date +%s)))
+  if ((left <= 0)); then
+    say "warning: the certificate has ended: run $ME stop, then $ME start, to renew it"
+  elif ((left < 30 * 86400)); then
+    days=$((left / 86400))
+    case $days in
+      0) days="less than a day" ;;
+      1) days="1 day" ;;
+      *) days="$days days" ;;
+    esac
+    say "warning: the certificate ends in $days: run $ME stop, then $ME start, to renew it"
+  fi
+}
+
 cmd_status() {
   load_state
   setup_compose
@@ -1621,6 +1644,7 @@ cmd_status() {
     before_tls_text
   else
     say "url:      https://127.0.0.1:$PORT/ (certificate $(solo_pin))"
+    cert_end_warning
   fi
   say "image:    $IMAGE"
   [[ -z "$REPOS" ]] || say "repos:    $REPOS"

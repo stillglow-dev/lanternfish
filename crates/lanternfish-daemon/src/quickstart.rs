@@ -724,6 +724,8 @@ pub struct InitSummary {
     pub new_cert: bool,
     /// The certificate's pin, `sha256/<hex>`.
     pub pin: String,
+    /// The certificate's notAfter, Unix seconds.
+    pub cert_ends_s: i64,
 }
 
 /// `dir` is a directory (not a symlink) owned by the effective uid with
@@ -926,6 +928,7 @@ pub fn init(opts: &InitOpts, scan_input: &mut dyn Read) -> Result<InitSummary> {
         new_token,
         new_cert,
         pin: crate::selfcert::leaf_pin(&secrets.join(TLS_CERT))?,
+        cert_ends_s: crate::selfcert::leaf_not_after_s(&secrets.join(TLS_CERT))?,
     })
 }
 
@@ -1023,6 +1026,14 @@ pub fn summary_lines(s: &InitSummary) -> Vec<String> {
             s.skipped.len() - MAX_PRINTED_SKIPS
         ));
     }
+    // The script's status warns from this number before the certificate ends.
+    out.push(format!(
+        "certificate ends: {} (unix {})",
+        lanternfish_core::time::rfc3339(
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(s.cert_ends_s.max(0) as u64)
+        ),
+        s.cert_ends_s
+    ));
     out.push(format!(
         "configured: {} repositories ({} local, {} by URL); skipped: {}; sign-in token: {}; \
          certificate: {} {}",
@@ -2531,7 +2542,8 @@ mod tests {
             !lines.bytes().any(|b| b < 0x20 && b != b'\n' || b == 0x7f),
             "{lines:?}"
         );
-        assert_eq!(lines.lines().count(), s.skipped.len() + 1);
+        // One per skip, `certificate ends:` and `configured:`.
+        assert_eq!(lines.lines().count(), s.skipped.len() + 2);
         assert!(lines.contains("\\u{1b}]0;pwned\\u{7}\\nline (symlink\\u{1b})"));
         assert!(lines.ends_with(&format!(
             "configured: 2 repositories (2 local, 0 by URL); skipped: 8; sign-in token: new; \
@@ -2830,6 +2842,32 @@ mod tests {
         assert!(!last.contains(&token(&c).unwrap()));
         // `fingerprint` prints the same pin for a solo conf.
         assert_eq!(fingerprint(&c).unwrap(), pin_of(&c));
+    }
+
+    /// `init` names when the certificate it kept or made ends, as a date
+    /// and as Unix seconds (the script compares the number), on the line
+    /// before `configured:`.
+    #[test]
+    fn solo_quickstart_summary_names_the_certificate_end() {
+        let (_d, c) = conf_dir();
+        let scan = report(&[("api", false)]);
+        for _ in 0..2 {
+            let s = run_init(&opts(&c), &scan).unwrap();
+            let end =
+                crate::selfcert::leaf_not_after_s(&c.join("secrets").join("tls.crt")).unwrap();
+            let date = lanternfish_core::time::rfc3339(
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(end as u64),
+            );
+            let lines = summary_lines(&s);
+            let n = lines.len();
+            assert!(n >= 2, "{lines:?}");
+            assert_eq!(
+                lines[n - 2],
+                format!("certificate ends: {date} (unix {end})"),
+                "{lines:?}"
+            );
+            assert!(lines[n - 1].starts_with("configured: "), "{lines:?}");
+        }
     }
 
     #[test]

@@ -71,6 +71,7 @@ if [[ "${1:-}" == compose ]]; then
           if [[ -e "$FAKE/old-init" ]]; then
             echo "configured: 1 repositories (0 local, 1 by URL); skipped: 0; sign-in token: kept"
           else
+            echo "certificate ends: 2099-01-01T00:00:00Z (unix 4070908800)"
             echo "configured: 1 repositories (0 local, 1 by URL); skipped: 0; sign-in token: new; certificate: $(cat "$FAKE/cert" 2>/dev/null || echo new) $(cat "$FAKE/pin")"
           fi
           exit 0 ;;
@@ -455,6 +456,38 @@ u="$(grep -nE ' up -d ' "$d/fake/calls" | head -1 | cut -d: -f1)"
 has "$d/out" "open https://127.0.0.1:47765/ (certificate $PIN1)"; check "start: says the https address and the pin" $? "$(tail -3 "$d/out")"
 has "$d/out" "the sign-in token is new at every start"; check "start: says the token is new at every start" $?
 ! has "$d/out" "the certificate was renewed"; check "start: a kept certificate prints no renewal line" $?
+
+# status: a warning when the certificate has fewer than 30 days left
+# (init's `certificate ends:` line), and none otherwise.
+ends_in() { # ends_in DIR DAYS: init.out names an end DAYS days from now (plus an hour)
+  local st="$1/state/qs-test" e
+  e=$(( $(date +%s) + $2 * 86400 + 3600 ))
+  { printf 'certificate ends: 2099-01-01T00:00:00Z (unix %s)\n' "$e"
+    printf 'configured: 1 repositories (0 local, 1 by URL); skipped: 0; sign-in token: new; certificate: new %s\n' "$PIN1"
+  } >"$st/init.out"
+}
+d="$(new status-soon)"
+solo_state "$d"
+ends_in "$d" 10
+run "$d" status
+[[ "$(cat "$d/rc")" == 0 ]]; check "expiry: status runs" $? "$(tail -3 "$d/out")"
+has "$d/out" "warning: the certificate ends in 10 days: run $QS stop, then $QS start, to renew it"
+check "expiry: status warns under 30 days" $? "$(grep -i warn "$d/out")"
+d="$(new status-ended)"
+solo_state "$d"
+ends_in "$d" -3
+run "$d" status
+has "$d/out" "warning: the certificate has ended: run $QS stop, then $QS start, to renew it"
+check "expiry: status says an ended certificate has ended" $? "$(grep -i warn "$d/out")"
+d="$(new status-later)"
+solo_state "$d"
+ends_in "$d" 31
+run "$d" status
+[[ "$(cat "$d/rc")" == 0 ]] && ! grep -qi 'warning' "$d/out"; check "expiry: no warning with 30 days or more" $? "$(grep -i warn "$d/out")"
+d="$(new status-noline)"
+solo_state "$d"
+run "$d" status
+[[ "$(cat "$d/rc")" == 0 ]] && ! grep -qi 'warning' "$d/out"; check "expiry: no line, no warning" $? "$(tail -3 "$d/out")"
 
 # rotate-token: init with a new token and --tls-clients.
 d="$(new rotate-token)"
