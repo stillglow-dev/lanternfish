@@ -3,7 +3,7 @@
 # (.github/workflows/release-amd64.yml) has built every asset:
 #
 #   scripts/release-finish.sh --version X.Y.Z --key PATH --tap DIR
-#                             --out OUT ARTIFACT
+#                             --tap-commit SHA --out OUT ARTIFACT
 #
 # ARTIFACT  the workflow's artifact, unpacked: ARTIFACT/release (the
 #           assembled release: MANIFEST and every asset it lists, unsigned,
@@ -14,6 +14,11 @@
 #           both namespaces, lanternfish-release and lanternfish-installer.
 # --tap     a checkout of the Homebrew tap; its scripts/gen-lfrg-formula.py
 #           writes the formula. The tap is only read.
+# --tap-commit  the full commit id of the tap whose generator you have
+#           read: the tap checkout must be at that commit, with no changed
+#           or untracked file. The generator is another repository's code
+#           and runs on the machine that holds the release key, so it is
+#           pinned by hand, not taken from whatever was last pulled.
 # --out     a directory that must not exist; it is written whole or not
 #           at all (OUT.partial, renamed at the end).
 #
@@ -21,7 +26,8 @@
 #   1. this checkout is the release's: its workspace version is X.Y.Z,
 #      HEAD is the commit every BUILDINFO names, and no tracked file is
 #      changed and no untracked file is present (the installer template
-#      and allowed_signers used below are the release commit's own);
+#      and allowed_signers used below are the release commit's own); the
+#      tap checkout is clean and at --tap-commit;
 #   2. ARTIFACT/release verifies as the complete release of X.Y.Z
 #      (scripts/release-manifest.sh verify --complete: every asset of the
 #      install contract, each sha256, each BUILDINFO, each image and the
@@ -37,7 +43,12 @@
 #   5. the formula is written by the tap's generator from the signed
 #      MANIFEST, with the same download URL;
 #   6. OUT/PUBLISH.txt: the publish commands, printed, in a safe order
-#      (assets, then the installer, then the formula).
+#      (assets, then the installer, then the formula). The installer files
+#      are attached to the draft release with the assets, before it is made
+#      public (with immutable releases a published release's files are
+#      fixed); the site publishes the installer in step 2. The image
+#      archives' upload is printed as held (commented out): how the
+#      sources of their GPL-licensed packages are offered is not decided.
 #
 # OUT holds release/ (the files of the GitHub release, MANIFEST.sig
 # included), image-sources/, installer/install.sh and install.sh.sig,
@@ -58,12 +69,13 @@ DL="https://github.com/$REPO/releases/download"
 SITE=https://lanternfish.io
 
 die2() { echo "release-finish.sh: $*; nothing written" >&2; exit 2; }
-VERSION="" KEY="" TAP="" OUT="" ART=""
+VERSION="" KEY="" TAP="" TAPC="" OUT="" ART=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --version) [[ $# -ge 2 ]] || die2 "--version needs X.Y.Z"; VERSION="$2"; shift ;;
     --key) [[ $# -ge 2 ]] || die2 "--key needs a path"; KEY="$2"; shift ;;
     --tap) [[ $# -ge 2 ]] || die2 "--tap needs a directory"; TAP="$2"; shift ;;
+    --tap-commit) [[ $# -ge 2 ]] || die2 "--tap-commit needs a commit id"; TAPC="$2"; shift ;;
     --out) [[ $# -ge 2 ]] || die2 "--out needs a directory"; OUT="$2"; shift ;;
     -h|--help) awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; exit 0 ;;
     -*) die2 "unknown argument $1 (see --help)" ;;
@@ -79,6 +91,8 @@ done
 [[ -n "$TAP" ]] || die2 "no --tap: a checkout of the Homebrew tap"
 GEN="$TAP/scripts/gen-lfrg-formula.py"
 [[ -f "$GEN" ]] || die2 "--tap $TAP has no scripts/gen-lfrg-formula.py"
+[[ -n "$TAPC" ]] || die2 "no --tap-commit: the full commit id of the tap whose generator you have read"
+[[ "$TAPC" =~ ^[0-9a-f]{40}$ ]] || die2 "--tap-commit must be a full commit id (40 hex): $TAPC"
 [[ -n "$OUT" ]] || die2 "no --out directory"
 [[ -n "$ART" ]] || die2 "no ARTIFACT directory"
 
@@ -118,6 +132,12 @@ HEAD_C="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null)" || die "$ROOT is not a git
   die "this checkout is at commit $HEAD_C, the release was built from $COMMIT: check out the release commit"
 dirty="$(git -C "$ROOT" status --porcelain --untracked-files=normal 2>/dev/null)" || die "git status failed in $ROOT"
 [[ -z "$dirty" ]] || { printf '%s\n' "$dirty" >&2; die "this checkout is not clean (above): the installer and keys must be the release commit's"; }
+TAP_ABS="$(cd "$TAP" && pwd -P)"
+TAP_COMMIT="$(git -C "$TAP_ABS" rev-parse HEAD 2>/dev/null)" || die "--tap $TAP is not a git checkout"
+[[ "$TAP_COMMIT" == "$TAPC" ]] ||
+  die "the tap checkout is at $TAP_COMMIT, not --tap-commit $TAPC: read the generator at the commit you name"
+tdirty="$(git -C "$TAP_ABS" status --porcelain --untracked-files=normal 2>/dev/null)" || die "git status failed in $TAP_ABS"
+[[ -z "$tdirty" ]] || { printf '%s\n' "$tdirty" >&2; die "the tap checkout is not clean (above): the generator run must be the one at --tap-commit"; }
 
 # --- 2. the image sources --------------------------------------------------------
 [[ -f "$SRCS" && ! -L "$SRCS" ]] || die "no $SRCS (the workflow artifact's image-sources/)"
@@ -182,17 +202,19 @@ ssh-keygen -Y verify -f "$AS" -I "$PRINCIPAL" -n lanternfish-installer \
   die "install.sh.sig does not verify (namespace lanternfish-installer)"
 
 # --- 5. the formula ------------------------------------------------------------------
-python3 -I "$GEN" --manifest "$P/release/MANIFEST" --version "$VERSION" \
+python3 -I "$TAP_ABS/scripts/gen-lfrg-formula.py" --manifest "$P/release/MANIFEST" --version "$VERSION" \
   --base-url "$DL/v$VERSION" --out "$P/tap/Formula/lfrg.rb" ||
   die "the tap's gen-lfrg-formula.py refused"
 [[ -s "$P/tap/Formula/lfrg.rb" ]] || die "gen-lfrg-formula.py wrote no formula"
-TAP_ABS="$(cd "$TAP" && pwd -P)"
-TAP_COMMIT="$(git -C "$TAP_ABS" rev-parse HEAD 2>/dev/null || echo "not a git checkout")"
 
 cp -p "$SRCS" "$P/image-sources/"
 
 # --- 6. the publish commands -----------------------------------------------------------
 q() { printf '%q' "$1"; }
+files="" images=""
+for n in $names; do
+  case "$n" in lanternfish-daemon-*.tar.gz) images="$images $n" ;; *) files="$files $n" ;; esac
+done
 sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
 V="$VERSION" T="v$VERSION"
 {
@@ -203,9 +225,12 @@ V="$VERSION" T="v$VERSION"
   echo "Before step 1"
   echo "  - Run the clean-machine install tests on this directory (docs/releasing.md):"
   echo "      $(q "$ROOT/ops/install/clean-machine.sh") --release $(q "$OUT/release") host"
-  echo "  - The image archives in release/ carry GPL-licensed Debian packages. Their"
-  echo "    sources, image-sources/lanternfish-image-sources-$V.tar, are published with"
-  echo "    them (step 1); do not publish the images in any other way."
+  echo "  - The image archives in release/ carry GPL-licensed Debian packages. How their"
+  echo "    sources are offered is not decided yet; until it is, the image archives and"
+  echo "    image-sources/lanternfish-image-sources-$V.tar are not uploaded anywhere (their"
+  echo "    lines below are held, commented out), and --try does not work from this release."
+  echo "    If the repository has immutable releases on, a published release takes no new"
+  echo "    files: decide before step 1, or this release stays without images."
   echo
   echo "1. Assets: the tag and the GitHub release"
   echo "  cd $(q "$ROOT")"
@@ -214,15 +239,19 @@ V="$VERSION" T="v$VERSION"
   echo "  gh release create $T --repo $REPO --verify-tag --draft --title 'lanternfish $V' --notes 'lanternfish $V'"
   echo "  cd $(q "$OUT/release")"
   # shellcheck disable=SC2086  # one name per word, checked by verify
-  echo "  gh release upload $T --repo $REPO MANIFEST MANIFEST.sig $(echo $names)"
-  echo "  gh release upload $T --repo $REPO $(q "$OUT/image-sources/lanternfish-image-sources-$V.tar")"
+  echo "  gh release upload $T --repo $REPO MANIFEST MANIFEST.sig $(echo $files)"
+  echo "  # held until the way the image's GPL sources are offered is decided (see above):"
+  # shellcheck disable=SC2086
+  echo "  #   gh release upload $T --repo $REPO $(echo $images)"
+  echo "  #   gh release upload $T --repo $REPO $(q "$OUT/image-sources/lanternfish-image-sources-$V.tar")"
+  echo "  # the installer, attached to the draft (a published release's files may be fixed):"
+  echo "  gh release upload $T --repo $REPO $(q "$OUT/installer/install.sh") $(q "$OUT/installer/install.sh.sig")"
   echo "  gh release edit $T --repo $REPO --draft=false"
   echo "  curl -fsSL $DL/$T/MANIFEST | cmp - MANIFEST"
   echo "  curl -fsSL $DL/$T/MANIFEST.sig | cmp - MANIFEST.sig"
   echo
-  echo "2. The installer (after the assets are public: it downloads them)"
+  echo "2. The installer on the site (after the assets are public: it downloads them)"
   echo "  cd $(q "$OUT/installer")"
-  echo "  gh release upload $T --repo $REPO install.sh install.sh.sig"
   echo "  In a checkout of the site: copy install.sh and install.sh.sig to install/$T/"
   echo "  (immutable: never replaced), point /install.sh at /install/$T/install.sh with a"
   echo "  short-cache redirect, and deploy as the site's README says. Then:"

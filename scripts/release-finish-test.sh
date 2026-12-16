@@ -114,6 +114,12 @@ with open(opt["--out"], "w") as f:
     f.write(body)
 EOF
 
+TG() { "$REAL_GIT" -C "$TAP" -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false "$@"; }
+TG init -q
+TG add -A
+TG commit -q -m tap
+TAPC="$(TG rev-parse HEAD)"
+
 # --- fixture release (as release-manifest-test.sh builds it) ---------------
 cat >"$TMP/mkimg.py" <<'EOF'
 import gzip, hashlib, io, json, sys, tarfile
@@ -244,7 +250,7 @@ cp -R "$TMP/art" "$TMP/art.orig"
 
 OUT="$TMP/out"
 fin() { rm -rf "$OUT"; out="$(bash "$FIN" "$@" 2>&1 </dev/null)"; rc=$?; }
-std() { fin --version "$V" --key "$K/k1" --tap "$TAP" --out "$OUT" "$@"; }
+std() { fin --version "$V" --key "$K/k1" --tap "$TAP" --tap-commit "$TAPC" --out "$OUT" "$@"; }
 nothing() { # name: no OUT, no OUT.partial, nothing called
   truth "$1: nothing written" "$([ ! -e "$OUT" ] && [ ! -e "$OUT.partial" ]; echo $?)"
   truth "$1: no publishing command run" "$([ ! -s "$CALLS" ]; echo $?)"
@@ -294,32 +300,57 @@ truth "finish: the tag is v$V on the release commit" "$(grep -q "git tag -a v$V 
 truth "finish: the release is created from the existing tag only" "$(grep -q "gh release create v$V .*--verify-tag" "$P"; echo $?)"
 truth "finish: the commands say they were not run" "$(grep -qi 'not been run\|nothing below has been run' "$P"; echo $?)"
 truth "finish: the image hold is stated" "$(grep -qi 'GPL' "$P"; echo $?)"
+truth "finish: no image archive or image source is uploaded (their lines are held)" \
+  "$(! grep -E '^ *gh release upload' "$P" | grep -q 'lanternfish-daemon-\|image-sources'; echo $?)"
+truth "finish: the held image upload names both archives, commented out" \
+  "$(grep -q "^  #   gh release upload v$V .*lanternfish-daemon-$V-amd64.tar.gz lanternfish-daemon-$V-arm64.tar.gz" "$P"; echo $?)"
+truth "finish: the GPL sources are not said to be published" "$(! grep -qi 'published with' "$P"; echo $?)"
+i="$(ln_of 'gh release upload.*install.sh.sig')"; d="$(ln_of 'draft=false')"
+truth "finish: the installer is attached to the draft, before it is made public" \
+  "$([ -n "$i" ] && [ -n "$d" ] && [ "$i" -lt "$d" ]; echo $?)"
 truth "finish: the input artifact is unchanged" "$(diff -r "$TMP/art" "$TMP/art.orig" >/dev/null; echo $?)"
 rm -rf "$OUT"; mkdir -p "$OUT"; echo keep >"$OUT/x"
-out="$(bash "$FIN" --version "$V" --key "$K/k1" --tap "$TAP" --out "$OUT" "$TMP/art" 2>&1 </dev/null)"; rc=$?
+out="$(bash "$FIN" --version "$V" --key "$K/k1" --tap "$TAP" --tap-commit "$TAPC" --out "$OUT" "$TMP/art" 2>&1 </dev/null)"; rc=$?
 check "finish refuses: OUT exists" 1 "$rc" "$out" "exists"
 truth "finish refused: an existing OUT is left alone" "$([ "$(cat "$OUT/x")" = keep ] && [ "$(ls "$OUT")" = x ]; echo $?)"
 
 # --- arguments ---------------------------------------------------------------
 : >"$CALLS"
-fin --key "$K/k1" --tap "$TAP" --out "$OUT" "$TMP/art"
+fin --key "$K/k1" --tap "$TAP" --tap-commit "$TAPC" --out "$OUT" "$TMP/art"
 check "finish refuses: no --version" 2 "$rc" "$out" "version"
 nothing "no --version"
-fin --version "$V" --tap "$TAP" --out "$OUT" "$TMP/art"
+fin --version "$V" --tap "$TAP" --tap-commit "$TAPC" --out "$OUT" "$TMP/art"
 check "finish refuses: no --key" 2 "$rc" "$out" "key"
 nothing "no --key"
 fin --version "$V" --key "$K/k1" --out "$OUT" "$TMP/art"
 check "finish refuses: no --tap" 2 "$rc" "$out" "tap"
-fin --version "$V" --key "$K/k1" --tap "$TAP" "$TMP/art"
+fin --version "$V" --key "$K/k1" --tap "$TAP" --out "$OUT" "$TMP/art"
+check "finish refuses: no --tap-commit" 2 "$rc" "$out" "tap-commit"
+nothing "no --tap-commit"
+fin --version "$V" --key "$K/k1" --tap "$TAP" --tap-commit "${TAPC%????}" --out "$OUT" "$TMP/art"
+check "finish refuses: a short --tap-commit" 2 "$rc" "$out" "40 hex"
+fin --version "$V" --key "$K/k1" --tap "$TAP" --tap-commit "$C" --out "$OUT" "$TMP/art"
+check "finish refuses: the tap is not at --tap-commit" 1 "$rc" "$out" "not --tap-commit"
+nothing "tap at another commit"
+echo 'print("not the reviewed generator")' >>"$TAP/scripts/gen-lfrg-formula.py"
+std "$TMP/art"
+check "finish refuses: a changed generator in the tap" 1 "$rc" "$out" "tap checkout is not clean"
+nothing "changed generator"
+TG checkout -q -- scripts/gen-lfrg-formula.py
+echo x >"$TAP/untracked"
+std "$TMP/art"
+check "finish refuses: an untracked file in the tap" 1 "$rc" "$out" "tap checkout is not clean"
+rm -f "$TAP/untracked"
+fin --version "$V" --key "$K/k1" --tap "$TAP" --tap-commit "$TAPC" "$TMP/art"
 check "finish refuses: no --out" 2 "$rc" "$out" "out"
-fin --version "v$V" --key "$K/k1" --tap "$TAP" --out "$OUT" "$TMP/art"
+fin --version "v$V" --key "$K/k1" --tap "$TAP" --tap-commit "$TAPC" --out "$OUT" "$TMP/art"
 check "finish refuses: a version with a v" 2 "$rc" "$out" "X.Y.Z"
 fin --version "$V" --key "$K/k1" --tap "$TMP/no-such-tap" --out "$OUT" "$TMP/art"
 check "finish refuses: a tap without the generator" 2 "$rc" "$out" "gen-lfrg-formula.py"
 nothing "no generator"
 
 # --- version and commit -----------------------------------------------------
-fin --version 0.2.0 --key "$K/k1" --tap "$TAP" --out "$OUT" "$TMP/art"
+fin --version 0.2.0 --key "$K/k1" --tap "$TAP" --tap-commit "$TAPC" --out "$OUT" "$TMP/art"
 check "finish refuses: --version is not the release's" 1 "$rc" "$out" "0.2.0"
 nothing "other version"
 sed -i.b "s/^version = \"$V\"/version = \"0.3.0\"/" "$TREE/Cargo.toml"; rm -f "$TREE/Cargo.toml.b"
@@ -381,16 +412,16 @@ check "finish refuses: image sources whose top directory is another version's" 1
 nothing "sources top"
 
 # --- signatures -----------------------------------------------------------------
-fin --version "$V" --key "$K/k2" --tap "$TAP" --out "$OUT" "$TMP/art"
+fin --version "$V" --key "$K/k2" --tap "$TAP" --tap-commit "$TAPC" --out "$OUT" "$TMP/art"
 check "finish refuses: a key allowed_signers does not list" 1 "$rc" "$out" "not listed"
 nothing "unlisted key"
-fin --version "$V" --key "$K/k1.pub" --tap "$TAP" --out "$OUT" "$TMP/art"
+fin --version "$V" --key "$K/k1.pub" --tap "$TAP" --tap-commit "$TAPC" --out "$OUT" "$TMP/art"
 check "finish refuses: a public key file" 2 "$rc" "$out" "private key"
 nothing "public key"
 truth "finish refused: the input still has no MANIFEST.sig" "$([ ! -e "$TMP/art/release/MANIFEST.sig" ]; echo $?)"
 # A key listed for the manifest namespace only: the manifest would sign, the
 # installer may not; nothing is left.
-fin --version "$V" --key "$K/k3" --tap "$TAP" --out "$OUT" "$TMP/art"
+fin --version "$V" --key "$K/k3" --tap "$TAP" --tap-commit "$TAPC" --out "$OUT" "$TMP/art"
 check "finish refuses: a key not listed for lanternfish-installer" 1 "$rc" "$out" "lanternfish-installer"
 nothing "key for lanternfish-release only"
 # Already signed: the signature is checked and kept, not made again.
@@ -415,7 +446,7 @@ check "finish refuses: a MANIFEST.sig made in the installer namespace" 1 "$rc" "
 nothing "installer-namespace signature"
 
 # --- the formula generator ------------------------------------------------------
-out="$(FAKE_TAP_FAIL=1 bash "$FIN" --version "$V" --key "$K/k1" --tap "$TAP" --out "$OUT" "$TMP/art" 2>&1 </dev/null)"; rc=$?
+out="$(FAKE_TAP_FAIL=1 bash "$FIN" --version "$V" --key "$K/k1" --tap "$TAP" --tap-commit "$TAPC" --out "$OUT" "$TMP/art" 2>&1 </dev/null)"; rc=$?
 check "finish refuses: the formula generator refuses" 1 "$rc" "$out" "gen-lfrg-formula"
 nothing "generator refused"
 
