@@ -594,9 +594,9 @@ check "build-inner.sh writes the quick-start archive into SHA256SUMS and BUILDIN
 # from its script's one unindented `LF_VERSION=` or `VERSION=` line, run in the
 # checkout. release.sh may add -dirty, so that form is staged too. An
 # image built without the argument stops at build-inner.sh's first line.
-n=0
+found=""
 while IFS= read -r f; do
-  rel="${f#"$ROOT"/}" n=$((n + 1))
+  rel="${f#"$ROOT"/}" found="$found $rel"
   vals="$(sed -n 's/.*--build-arg "\{0,1\}LF_VERSION=\([^" ]*\).*/\1/p' "$f")"
   check "$rel: one LF_VERSION build argument" 0 0 "$(grep -c . <<<"$vals")" "^1\$"
   case "$vals" in
@@ -612,7 +612,8 @@ while IFS= read -r f; do
     check "$rel: LF_VERSION $v is one the archive step takes" 0 $? "$out" ""
   done
 done < <(grep -rlI --exclude=release-test.sh -e '-f ops/release/Dockerfile' "$ROOT/ops" "$ROOT/scripts" "$ROOT/docs" "$ROOT/.github" | sort)
-check "the Dockerfile's builders were found (release.sh, both smokes, the documented build)" 0 0 "$n" "^4\$"
+check "the Dockerfile's builders were found (release.sh, both smokes, the documented build)" 0 0 "$found " \
+  " ops/quickstart/smoke.sh ops/release/Dockerfile ops/release/smoke.sh .*scripts/release.sh "
 check "build-inner.sh refuses an empty LF_VERSION before the compile" 0 0 \
   "$(sed -n '1,/^cargo /p' "$ROOT/ops/release/build-inner.sh" | grep -c '"${LF_VERSION:?}"')" "^1\$"
 
