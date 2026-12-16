@@ -612,13 +612,17 @@ roles = ["sync", "index", "serve"]
 
 [serve]
 listen = "0.0.0.0:18765"
-transport = "published_loopback"
-published_loopback_note = "lanternfish quick start: compose publishes 127.0.0.1:8765 only"
+transport = "tls"
 allow_dev_tokens_on_network = true
+allowed_hosts = ["127.0.0.1"]
+
+[serve.tls]
+cert_file = "/etc/lanternfish/secrets/tls.crt"
+key_file = "/etc/lanternfish/secrets/tls.key"
 
 [serve.ui]
 enabled = true
-public_url = "http://127.0.0.1:8765"
+public_url = "https://127.0.0.1:8765"
 
 [ops]
 listen = "127.0.0.1:18766"
