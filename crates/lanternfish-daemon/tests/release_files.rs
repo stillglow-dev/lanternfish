@@ -360,6 +360,8 @@ fn scripts_parse() {
             "scripts/release-manifest.sh",
             "scripts/release-manifest-test.sh",
             "scripts/release-sign.sh",
+            "scripts/release-image-sources.sh",
+            "scripts/release-image-sources-test.sh",
         ] {
             let out = Command::new(sh)
                 .arg("-n")
