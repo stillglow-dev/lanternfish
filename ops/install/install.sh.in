@@ -38,15 +38,19 @@
 #      signed manifest; lists each tar archive and refuses absolute paths,
 #      "..", links, devices and anything outside its one top directory;
 #      extracts it into a temporary directory and checks the result;
-#   6. with --try, unless an image of that name is already in the engine:
-#      builds lanternfish/daemon:<version> on the Docker engine from the
+#   6. with --try: checks that the engine sees DIR as this machine does
+#      (one container of the Debian base image, pulled first when it is
+#      missing, lists it read-only, with no network); then, unless an
+#      image of that name is already in the engine: builds lanternfish/daemon:<version> on the Docker engine from the
 #      Linux server archive of the engine's architecture: its Dockerfile
 #      (stamped and signed with it) and its binaries, licences and
 #      gitconfig, copied into a small build context; the engine pulls the
 #      Debian base image by digest from Docker Hub and installs git,
 #      ca-certificates and tini from Debian. Nothing is compiled. The image
-#      is checked (platform, user, version, commit, created label and date,
-#      labels) and only then named, if the name is still free;
+#      is built under a temporary name, found by it, checked (the
+#      engine's id against the build's report; platform, user, version,
+#      commit, created label and date, labels) and only then named, if the
+#      name is still free;
 #      a failed build installs nothing and starts nothing;
 #   7. installs: one rename into ~/.local/share/lanternfish/client/<version>
 #      and links in ~/.local/bin; with --try also
