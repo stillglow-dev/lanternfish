@@ -20,23 +20,32 @@
 #     commits, a symlink, a .git file);
 #     `docker compose config -q` on the three compose files;
 #  3. quickstart.sh up --repos; the skipped list names the symlink and the
-#     .git file; `--help` exits 0; the banner's `claude mcp add` and curl
-#     lines are there and the curl line answers (it lists search_code);
-#     MCP initialize, tools/list and tools/call as an agent does them
-#     (R125, the "first 15 minutes" of the evaluator review); with lfrg on
-#     PATH or LF_SMOKE_LFRG, `lfrg` with no environment variables works from
-#     the client.toml and 0600 token file `up` wrote, and `lfrg login`
-#     says static tokens; the whole journey is under 15 minutes;
+#     .git file; `--help` exits 0; the banner names https://127.0.0.1:<port>/,
+#     the certificate's pin (the one served, and `fingerprint`'s) and one
+#     `claude mcp add lanternfish -- <lfrg> mcp` line, and no http, Bearer
+#     or curl line; plain http to the port gets no HTTP answer; MCP
+#     initialize, tools/list and tools/call over https, and through
+#     `lfrg mcp` as an agent does them (R125, the "first 15 minutes" of
+#     the evaluator review); `lfrg whoami` and a search with no
+#     environment variables work from the pinned client.toml and the bound
+#     0600 token file `up` wrote; the whole journey is under 15 minutes.
+#     Needs lfrg (on PATH or LF_SMOKE_LFRG);
 #  4. sign in, search (polled until every repository with commits answers),
 #     the hidden branch's marker is found, open a file; a wrong token is
 #     401. Tokens reach curl on stdin only;
-#  5. exposure: only 127.0.0.1 is published; from another container on the
+#  5. exposure: only 127.0.0.1 and, where the host has ::1, [::1] are
+#     published (serving the same certificate), or the [::1] fallback note
+#     was printed (the case is recorded); from another container on the
 #     project network the git sidecar, the ops listener and 9418 do not
 #     answer; secrets: conf modes, no token in docker inspect or the logs;
-#  6. stop and start: same token, search answers, generation not lower;
+#  6. stop, then a program with another certificate on the port: lfrg
+#     whoami and lfrg mcp refuse it and it reads no request; start while it
+#     holds the port fails with the held-port text; then start: a new
+#     token (the old one 401), search answers, generation not lower; start
+#     again changes nothing;
 #  7. rotate-token: old token 401, new one works, and a new commit is
 #     fetched through the sidecar after the daemon's restart;
-#  8. down and up: token kept, data kept;
+#  8. down and up: a new token, data kept;
 #  9. fetch failures: --repos, then only an unreachable https:// URL
 #     without a destroy (refused: nothing served for this configuration),
 #     the same again at once (retried, refused with the fetch error), then
@@ -44,8 +53,8 @@
 #     the others answer), stop and start (the same, with the fetch error);
 #     then that URL alone on a first start (refused). A refusal stops the
 #     containers and prints no token;
-# 10. destroy: no volume left (named or anonymous), the token file and
-#     client.toml gone; then the guard: nothing of the smoke's left (the
+# 10. destroy: no volume left (named or anonymous), the token file,
+#     client.toml and the project's own lfrg config gone; then the guard: nothing of the smoke's left (the
 #     built tag removed), nothing that was there before gone, no pull.
 # --team (R124 slice 3), as compose project lf-team (or $LF_SMOKE_PROJECT),
 # with no code host reachable (--gitlab https://gitlab.invalid: .invalid
@@ -60,6 +69,8 @@
 #      and accepts the whole printed line (review M-1); lfrg then answers;
 #  T4. `lfrg hello` shows only the member's repositories: needs a host
 #      fixture (LF_SMOKE_TEAM_GITLAB, not built yet): SKIP, recorded;
+#  T8. stop and start: the member's lfrg whoami works before and after,
+#      and the certificate is the same;
 #  T5. a UI session signed in with the member's token is dropped by
 #      revoke, and the next lfrg call exits 2;
 #  T6. the member token is in no `docker compose logs`, docker inspect,
@@ -292,6 +303,25 @@ docker image inspect "$IMAGE" >/dev/null 2>&1 || fail "$IMAGE is not present"
 # From here on containers start (the guard then needs to see them in its stream).
 STARTED=1
 
+LFRG="${LF_SMOKE_LFRG:-$(command -v lfrg || true)}"
+[[ -n "$LFRG" && -x "$LFRG" ]] || fail "the smoke needs lfrg (on PATH or LF_SMOKE_LFRG)"
+LFRG="$(cd "$(dirname "$LFRG")" && pwd -P)/$(basename "$LFRG")"
+# The banner names this lfrg (quickstart.sh's LF_LFRG).
+export LF_LFRG="$LFRG"
+
+# The sha256 pin of the certificate served on $1:$2.
+served_pin() {
+  python3 -I -c '
+import hashlib, ssl, sys
+pem = ssl.get_server_certificate((sys.argv[1], int(sys.argv[2])))
+print("sha256/" + hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest())' "$1" "$2"
+}
+# Whether this host has the IPv6 loopback ::1.
+host_has_v6() {
+  if command -v ip >/dev/null 2>&1; then ip -6 addr show dev lo 2>/dev/null | grep -q 'inet6 ::1/128'
+  else ifconfig lo0 2>/dev/null | grep -q 'inet6 ::1 '; fi
+}
+
 # ---------------------------------------------------------------- --team
 team_smoke() {
   local p
@@ -381,6 +411,17 @@ assert [(x["HostIp"], x["HostPort"]) for x in b] == [("127.0.0.1", sys.argv[2])]
   record "team: lfrg setup - accepted the whole printed line in a clean HOME; a wrong pin was refused; lfrg hello exit $rc"
   echo "ok  wrong pin refused; the printed line accepted"
 
+  step "T8: stop and start keep the members and the certificate"
+  member whoami >"$WORK/tw1.out" 2>&1 || { cat "$WORK/tw1.out"; fail "the member's lfrg whoami before stop"; }
+  "${QS[@]}" stop
+  "${QS[@]}" start | tee "$WORK/tstart.out"
+  grep -qF "open $URL/ (members:" "$WORK/tstart.out" || fail "team start did not name $URL"
+  [[ "$("${QS[@]}" fingerprint)" == "$PIN" ]] || fail "the certificate changed across stop and start"
+  [[ "$(served_pin 127.0.0.1 "$PORT")" == "$PIN" ]] || fail "the served certificate changed across stop and start"
+  member whoami >"$WORK/tw2.out" 2>&1 || { cat "$WORK/tw2.out"; fail "the member's lfrg whoami after start"; }
+  record "team: stop and start kept the member token (lfrg whoami before and after) and the certificate ($PIN)"
+  echo "ok  member token and certificate kept across stop and start"
+
   step "T4: lfrg hello shows only the member's repositories"
   record "team T4: SKIP (needs a host fixture with the member's account; .invalid host here)"
 
@@ -448,14 +489,15 @@ ln -s alpha.git "$REPOS/link"
 mkdir "$REPOS/gitfile" && printf 'gitdir: /elsewhere\n' >"$REPOS/gitfile/.git"
 ls "$REPOS"
 
-step "docker compose config -q (all three files)"
+step "docker compose config -q (every file)"
 Q="$ROOT/ops/quickstart"
 LF_PORT=8765 LF_REPOS="$REPOS" LF_UID="$(id -u)" LF_GID="$(id -g)" \
   dc -f "$Q/compose.yaml" -f "$Q/compose.repos.yaml" config -q
 LF_PORT=8765 dc -f "$Q/compose.yaml" config -q
+LF_PORT=8765 dc -f "$Q/compose.yaml" -f "$Q/compose.v6.yaml" config -q
 LF_ETC="$WORK" LF_SECRETS="$WORK" LF_BACKUP="$WORK" LF_LISTEN=127.0.0.1 \
   dc -f "$Q/compose.deploy.yaml" config -q
-echo "ok  three files parse"
+echo "ok  every file parses"
 
 port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 PORT=""
@@ -463,7 +505,7 @@ for p in $(seq 18800 18899); do
   if ! port_open "$p"; then PORT="$p"; break; fi
 done
 [[ -n "$PORT" ]] || fail "no free port in 18800-18899"
-URL="http://127.0.0.1:$PORT"
+URL="https://127.0.0.1:$PORT"
 
 step "quickstart.sh up --repos (port $PORT)"
 T0=$SECONDS
@@ -487,18 +529,23 @@ step "the first 15 minutes: pasteable lines, MCP as an agent, lfrg with no envir
 # --help exits 0 with the usage on stdout.
 "${QS[@]}" --help >"$WORK/help.out" 2>"$WORK/help.err" || fail "quickstart.sh --help did not exit 0"
 grep -q 'quickstart.sh up --repos DIR' "$WORK/help.out" && [[ ! -s "$WORK/help.err" ]] || fail "--help: usage not on stdout"
-# The banner's agent line and curl check are pasteable as printed.
+# The banner: the https address, the pin, the lfrg mcp line; no token in
+# an agent line, no http transport, no curl.
+PIN="$(sed -n 's/^  certificate: \(sha256\/[0-9a-f]\{64\}\)$/\1/p' "$WORK/up.out")"
+[[ -n "$PIN" ]] || fail "no certificate pin in the banner"
+[[ "$("${QS[@]}" fingerprint)" == "$PIN" ]] || fail "fingerprint does not print the banner's pin"
+[[ "$(served_pin 127.0.0.1 "$PORT")" == "$PIN" ]] || fail "the served certificate is not the banner's pin"
 ADD="$(grep '^  claude mcp add ' "$WORK/up.out" || true)"
-[[ "$ADD" == "  claude mcp add --transport http lanternfish $URL/mcp --header \"Authorization: Bearer $TOKEN\"" ]] ||
-  fail "up did not print the claude mcp add line for $URL/mcp"
-CURL="$(grep '^  curl ' "$WORK/up.out" || true)"
-[[ -n "$CURL" && "$(grep -c '^  curl ' "$WORK/up.out")" == 1 ]] || fail "up did not print one curl check line"
-CHECK="$(bash -c "${CURL#  }")" || fail "the printed curl check failed"
-grep -q 'search_code' <<<"$CHECK" || fail "the printed curl check did not list search_code: ${CHECK:0:200}"
-# MCP exactly as an agent does it: initialize, tools/list, tools/call.
+[[ "$ADD" == "  claude mcp add lanternfish -- $LFRG mcp" ]] || fail "up did not print the lfrg mcp line: $ADD"
+grep -qxF "            check:  $LFRG whoami" "$WORK/up.out" || fail "up did not print the lfrg whoami check"
+! grep -qE -- '--transport http|Bearer|curl |http://' "$WORK/up.out" || fail "up printed an http, Bearer or curl line"
+# Plain http to the TLS port gets no HTTP answer.
+PLAIN="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "http://127.0.0.1:$PORT/login" || true)"
+[[ "$PLAIN" == 000 ]] || fail "plain http to the port got HTTP $PLAIN"
+# MCP over https, as a client with the token does it.
 mcp() { # TOKEN JSON -> the response body
   printf 'header = "Authorization: Bearer %s"\n' "$1" |
-    curl -sS --config - --max-time 30 -X POST "$URL/mcp" -H 'Content-Type: application/json' \
+    curl -ksS --config - --max-time 30 -X POST "$URL/mcp" -H 'Content-Type: application/json' \
       -H 'Accept: application/json, text/event-stream' -d "$2"
 }
 mcp "$TOKEN" '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}' |
@@ -512,31 +559,34 @@ c = v["result"]["structuredContent"]
 assert c.get("complete") is True, c.get("complete")
 ' <<<"$CALL" || fail "MCP tools/call search_code: ${CALL:0:300}"
 # A wrong token is 401 and a foreign Host is 403 on /mcp.
-[[ "$(printf 'header = "Authorization: Bearer not-a-token-0123456789"\n' | curl -s --config - -o /dev/null -w '%{http_code}' -X POST "$URL/mcp" -H 'Content-Type: application/json' -d '{}')" == 401 ]] ||
+[[ "$(printf 'header = "Authorization: Bearer not-a-token-0123456789"\n' | curl -ks --config - -o /dev/null -w '%{http_code}' -X POST "$URL/mcp" -H 'Content-Type: application/json' -d '{}')" == 401 ]] ||
   fail "/mcp: a wrong token is not 401"
-[[ "$(printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | curl -s --config - -o /dev/null -w '%{http_code}' -X POST "$URL/mcp" -H 'Host: evil.test' -H 'Content-Type: application/json' -d '{}')" == 403 ]] ||
+[[ "$(printf 'header = "Authorization: Bearer %s"\n' "$TOKEN" | curl -ks --config - -o /dev/null -w '%{http_code}' -X POST "$URL/mcp" -H 'Host: evil.test' -H 'Content-Type: application/json' -d '{}')" == 403 ]] ||
   fail "/mcp: Host evil.test is not 403"
-# The files `up` wrote: a 0600 token file and a client.toml that names it.
+# The files `up` wrote: a 0600 token file bound to the server and pin, and
+# a client.toml that pins the certificate.
 CFG="$XDG_CONFIG_HOME/lanternfish"
-[[ "$(cat "$CFG/quickstart-$P.token")" == "$TOKEN" ]] || fail "the token file does not hold the sign-in token"
+[[ "$(cat "$CFG/quickstart-$P.token")" == "$TOKEN
+# lfrg setup: server=$URL pin=$PIN" ]] || fail "the token file does not hold the token and its binding"
 [[ "$(stat -c '%a' "$CFG/quickstart-$P.token" 2>/dev/null || stat -f '%Lp' "$CFG/quickstart-$P.token")" == 600 ]] || fail "the token file is not 0600"
-grep -qF "server = \"$URL\"" "$CFG/client.toml" && grep -qF "token_file = \"$CFG/quickstart-$P.token\"" "$CFG/client.toml" || fail "client.toml"
+grep -qxF "server = \"$URL\"" "$CFG/client.toml" && grep -qxF "token_file = \"$CFG/quickstart-$P.token\"" "$CFG/client.toml" &&
+  grep -qxF "pin = \"$PIN\"" "$CFG/client.toml" || fail "client.toml: $(cat "$CFG/client.toml")"
 ! grep -qF "$TOKEN" "$CFG/client.toml" || fail "the token is in client.toml"
-LFRG="${LF_SMOKE_LFRG:-$(command -v lfrg || true)}"
-if [[ -n "$LFRG" && -x "$LFRG" ]]; then
-  # No LANTERNFISH_* variable, no flag: the config `up` wrote (under
-  # XDG_CONFIG_HOME) is all there is. HOME is a throwaway, never the user's.
-  mkdir -m 0700 "$WORK/home"
-  OUT="$(env -u LANTERNFISH_TOKEN -u LANTERNFISH_TOKEN_FILE -u LANTERNFISH_SERVER HOME="$WORK/home" "$LFRG" HttpClient)" || fail "lfrg with no environment failed"
-  grep -q '^local/alpha' <<<"$OUT" || fail "lfrg with no environment found nothing: ${OUT:0:200}"
-  LOGIN="$(env -u LANTERNFISH_TOKEN -u LANTERNFISH_TOKEN_FILE -u LANTERNFISH_SERVER HOME="$WORK/home" "$LFRG" login 2>&1 || true)"
-  grep -q 'static tokens' <<<"$LOGIN" || fail "lfrg login does not say static tokens: ${LOGIN:0:200}"
-  ! grep -q 'pass --issuer' <<<"$LOGIN" || fail "lfrg login still says pass --issuer"
-  record "lfrg: worked with no environment variables; login named static tokens"
-else
-  record "lfrg: not run (no lfrg on PATH; set LF_SMOKE_LFRG)"
-fi
-echo "ok  agent lines, MCP as an agent, config files, lfrg"
+# lfrg with no LANTERNFISH_* variable and no flag: the config `up` wrote
+# (under XDG_CONFIG_HOME) is all there is. HOME is a throwaway.
+mkdir -m 0700 "$WORK/home"
+lfrg_clean() { env -u LANTERNFISH_TOKEN -u LANTERNFISH_TOKEN_FILE -u LANTERNFISH_SERVER HOME="$WORK/home" "$LFRG" "$@"; }
+lfrg_clean whoami >"$WORK/whoami.out" 2>&1 || { cat "$WORK/whoami.out"; fail "lfrg whoami with the written files failed"; }
+OUT="$(lfrg_clean HttpClient)" || fail "lfrg with no environment failed"
+grep -q '^local/alpha' <<<"$OUT" || fail "lfrg with no environment found nothing: ${OUT:0:200}"
+# MCP through lfrg mcp, as Claude Code runs it.
+MCPIN='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+MCPOUT="$(printf '%s\n' "$MCPIN" | lfrg_clean mcp 2>"$WORK/mcp.err")" || { cat "$WORK/mcp.err"; fail "lfrg mcp failed"; }
+grep -q '"serverInfo"' <<<"$MCPOUT" && grep -q 'search_code' <<<"$MCPOUT" || fail "lfrg mcp: ${MCPOUT:0:300}"
+! grep -qF "$TOKEN" <<<"$MCPOUT" || fail "lfrg mcp printed the token"
+record "lfrg: whoami, a search and lfrg mcp (initialize, tools/list) worked from the pinned files with no environment variables"
+echo "ok  https, pin, the lfrg mcp line, no http answer, MCP over https and through lfrg, pinned files"
 # The evaluator's whole journey, from the start of this run (an image build
 # included when the smoke built it) to a working agent and lfrg.
 ((SECONDS - T_JOURNEY < 900)) || fail "the journey to a working agent took $((SECONDS - T_JOURNEY)) s, over the 15 minute bar"
@@ -545,7 +595,7 @@ record "journey to a working agent and lfrg: $((SECONDS - T_JOURNEY)) s (bar: 90
 # ---- HTTP helpers: a token reaches curl on stdin, never in argv.
 search() { # TOKEN QUERY -> sorted distinct repos, or ERROR <json>
   printf 'header = "Authorization: Bearer %s"\n' "$1" |
-    curl -sS --config - --max-time 30 -X POST "$URL/v1/tools/search_code" \
+    curl -ksS --config - --max-time 30 -X POST "$URL/v1/tools/search_code" \
       -H 'Content-Type: application/json' \
       -d "{\"query\": \"$2\", \"k\": null, \"mode\": \"files\", \"refs\": [\"refs/**\"]}" |
     python3 -I -c '
@@ -557,7 +607,7 @@ print(" ".join(sorted({r["repo"] for r in v["results"] if isinstance(r.get("repo
 }
 code() { # TOKEN -> HTTP status of a search
   printf 'header = "Authorization: Bearer %s"\n' "$1" |
-    curl -s --config - -o /dev/null -w '%{http_code}' --max-time 30 -X POST "$URL/v1/tools/search_code" \
+    curl -ks --config - -o /dev/null -w '%{http_code}' --max-time 30 -X POST "$URL/v1/tools/search_code" \
       -H 'Content-Type: application/json' -d '{"query": "HttpClient"}'
 }
 WANT_HTTP="local/alpha local/alpha-fork local/vendorer local/wc"
@@ -574,9 +624,9 @@ every_repo_answers() { # TOKEN
 csrf_of() { sed -n 's/.*name="csrf" value="\([^"]*\)".*/\1/p' | head -n 1; }
 sign_in() { # TOKEN JAR -> 0 when signed in
   local csrf st
-  csrf="$(curl -s -c "$2" "$URL/login" | csrf_of)"
+  csrf="$(curl -ks -c "$2" "$URL/login" | csrf_of)"
   [[ -n "$csrf" ]] || fail "no CSRF field on /login"
-  st="$(printf '%s' "$1" | curl -s -o /dev/null -w '%{http_code}' -b "$2" -c "$2" \
+  st="$(printf '%s' "$1" | curl -ks -o /dev/null -w '%{http_code}' -b "$2" -c "$2" \
     -H "Origin: $URL" -H 'Sec-Fetch-Site: same-origin' \
     --data-urlencode "csrf=$csrf" --data-urlencode "token@-" "$URL/login")"
   [[ "$st" == 303 ]]
@@ -589,18 +639,18 @@ GOT="$(search "$TOKEN" HiddenRefSmokeMarker 2>/dev/null || true)"
 [[ "$GOT" == "local/wc" ]] || fail "a branch the repository hides from fetches was not indexed: '$GOT'"
 echo "ok  a branch and HEAD the repository hides are served and indexed"
 sign_in "$TOKEN" "$WORK/jar" || fail "sign-in with the printed token"
-PAGE="$(curl -s -b "$WORK/jar" "$URL/search?q=HttpClient&refs=refs%2F**")"
+PAGE="$(curl -ks -b "$WORK/jar" "$URL/search?q=HttpClient&refs=refs%2F**")"
 grep -q 'local/alpha' <<<"$PAGE" && grep -q 'http_client.go' <<<"$PAGE" || fail "search page has no results"
 grep -q 'Complete' <<<"$PAGE" || fail "no honesty panel"
-PAGE="$(curl -s -b "$WORK/jar" "$URL/file?repo=local%2Fwc&path=src%2Fhttp_client.go")"
+PAGE="$(curl -ks -b "$WORK/jar" "$URL/file?repo=local%2Fwc&path=src%2Fhttp_client.go")"
 grep -q '<tr id="L1">' <<<"$PAGE" || fail "the file view has no lines"
 [[ "$(code not-a-token-0123456789)" == 401 ]] || fail "a wrong token is not 401"
-REDIRECT="$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' -H "Host: localhost:$PORT" "$URL/login?x=1")"
+REDIRECT="$(curl -ks -o /dev/null -w '%{http_code} %{redirect_url}' -H "Host: localhost:$PORT" "$URL/login?x=1")"
 [[ "$REDIRECT" == "302 $URL/login?x=1" ]] ||
   fail "a page GET on localhost is not redirected to $URL/login?x=1: $REDIRECT"
-[[ "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Host: localhost:$PORT" "$URL/login")" == 400 ]] ||
+[[ "$(curl -ks -o /dev/null -w '%{http_code}' -X POST -H "Host: localhost:$PORT" "$URL/login")" == 400 ]] ||
   fail "a POST with a Host other than public_url's is not 400"
-LOCALHOST="$(curl -s -X POST -H "Host: localhost:$PORT" "$URL/login")"
+LOCALHOST="$(curl -ks -X POST -H "Host: localhost:$PORT" "$URL/login")"
 grep -qF "Open $URL instead." <<<"$LOCALHOST" || fail "the 400 for localhost does not say 'Open $URL instead.': ${LOCALHOST:0:300}"
 echo "ok  sign-in, search page, file view; wrong token 401; Host localhost: GET 302 to $URL/login, POST 400 naming $URL"
 EMPTY="$(search "$TOKEN" HttpClient)"
@@ -610,12 +660,26 @@ record "repository with no commits: not in results; up names it NOT INDEXED (fro
 step "exposure"
 NETC="$(dcp ps -q net)"
 BINDS="$(docker inspect -f '{{json .NetworkSettings.Ports}}' "$NETC")"
+# [::1]: published beside 127.0.0.1 where the host has ::1, unless the
+# engine refused it (the fallback note); recorded either way.
+if grep -q 'cannot publish on \[::1\]' "$WORK/up.out"; then V6CASE=fallback
+elif host_has_v6; then V6CASE=held
+else V6CASE=none; fi
+WANT_HOSTS='["127.0.0.1"]'
+[[ $V6CASE != held ]] || WANT_HOSTS='["127.0.0.1", "::1"]'
 python3 -I -c '
 import json, sys
 ports = json.loads(sys.argv[1])
-hosts = {b["HostIp"] for v in ports.values() if v for b in v}
-assert hosts == {"127.0.0.1"}, ports
-' "$BINDS" || fail "a port is published beyond 127.0.0.1: $BINDS"
+hosts = sorted({b["HostIp"] for v in ports.values() if v for b in v})
+assert hosts == json.loads(sys.argv[2]), (hosts, ports)
+' "$BINDS" "$WANT_HOSTS" || fail "published on other than $WANT_HOSTS: $BINDS"
+case $V6CASE in
+  held)
+    [[ "$(served_pin ::1 "$PORT")" == "$PIN" ]] || fail "[::1]:$PORT does not serve the quick start's certificate"
+    record "[::1]: published and held by the quick start while it runs ([::1]:$PORT serves its certificate)" ;;
+  fallback) record "[::1]: this engine refused the publish; the fallback note was printed; 127.0.0.1 only" ;;
+  none) record "[::1]: this host has no ::1; 127.0.0.1 only" ;;
+esac
 for c in $(dcp ps -q); do
   [[ "$c" == "$NETC" ]] && continue
   case "$(docker inspect -f '{{json .HostConfig.PortBindings}}' "$c")" in
@@ -623,7 +687,6 @@ for c in $(dcp ps -q); do
     *) fail "a container other than net publishes a port" ;;
   esac
 done
-[[ "$(dcp port net 18765)" == "127.0.0.1:$PORT" ]] || fail "compose port: $(dcp port net 18765)"
 # No anonymous volume (design notes, not published): every volume mounted into a
 # project container is conf or data; the VOLUME path is otherwise a tmpfs.
 for c in $(dcp ps -aq); do
@@ -631,7 +694,7 @@ for c in $(dcp ps -aq); do
     [[ "$v" == "${P}_conf" || "$v" == "${P}_data" ]] || fail "container $c mounts volume $v (anonymous?)"
   done
 done
-echo "ok  only 127.0.0.1 published, only by net; no volume but conf and data mounted"
+echo "ok  only 127.0.0.1 (and [::1]: $V6CASE) published, only by net; no volume but conf and data mounted"
 PROBE="$(docker run --rm "${RUNL[@]}" --network "${P}_default" --tmpfs /var/lib/lanternfish --tmpfs /tmp --read-only \
   --cap-drop ALL --security-opt no-new-privileges --entrypoint /bin/bash "$IMAGE" -c '
   for p in 9418 18766 18765; do
@@ -657,6 +720,9 @@ WANT_MODES="/c 10001 700
 /c/lanternfish.toml 10001 600
 /c/secrets/ops.token 10001 600
 /c/secrets/signin.token 10001 600
+/c/secrets/tls.crt 10001 600
+/c/secrets/tls.key 10001 600
+/c/secrets/tls.name 10001 600
 /c/secrets/tokens.json 10001 600
 /d 10001 700"
 [[ "$MODES" == "$WANT_MODES" ]] || fail "conf or data owner/mode"
@@ -673,15 +739,70 @@ dcp logs --no-color >"$WORK/logs.txt" 2>&1
 no_tokens "the compose logs" "$WORK/logs.txt"
 echo "ok  conf 10001/0700, files 0600; no token in docker inspect or the logs"
 
-step "stop and start"
+step "stop; another program with another certificate on the port"
 "${QS[@]}" stop
+# A TLS listener with its own certificate on 127.0.0.1:$PORT: lfrg must
+# refuse it in the handshake and send it nothing.
+OTHER="$WORK/other"
+mkdir -m 0700 "$OTHER"
+openssl req -x509 -newkey rsa:2048 -nodes -keyout "$OTHER/key.pem" -out "$OTHER/cert.pem" -days 2 \
+  -subj /CN=127.0.0.1 >/dev/null 2>&1 || fail "openssl could not make the other certificate"
+python3 -I -c '
+import socket, ssl, sys
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(sys.argv[2] + "/cert.pem", sys.argv[2] + "/key.pem")
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(8)
+log = open(sys.argv[2] + "/seen", "ab", buffering=0)
+print("ready", flush=True)
+while True:
+    c, _ = s.accept(); c.settimeout(10)
+    try:
+        t = ctx.wrap_socket(c, server_side=True)
+        d = t.recv(65536)
+        log.write(b"DATA " + d + b"\n")
+    except Exception as e:
+        log.write(b"NONE " + type(e).__name__.encode() + b"\n")
+    finally:
+        c.close()' "$PORT" "$OTHER" >"$OTHER/out" 2>&1 &
+OTHER_PID=$!
+for _ in $(seq 1 50); do grep -q ready "$OTHER/out" 2>/dev/null && break; sleep 0.1; done
+grep -q ready "$OTHER/out" || fail "the other listener did not start: $(cat "$OTHER/out")"
+if lfrg_clean whoami >"$WORK/other-whoami.out" 2>&1; then fail "lfrg whoami accepted another certificate"; fi
+grep -q 'is not the one lfrg was set up for' "$WORK/other-whoami.out" || fail "lfrg whoami: $(cat "$WORK/other-whoami.out")"
+OTHERMCP="$(printf '%s\n' "$MCPIN" | lfrg_clean mcp 2>&1 || true)"
+grep -q 'is not the one lfrg was set up for' <<<"$OTHERMCP" || fail "lfrg mcp: ${OTHERMCP:0:300}"
+! grep -qF "$TOKEN" "$WORK/other-whoami.out" && ! grep -qF "$TOKEN" <<<"$OTHERMCP" || fail "lfrg printed the token"
+[[ -s "$OTHER/seen" ]] || fail "lfrg never reached the other listener"
+! grep -q '^DATA' "$OTHER/seen" || fail "the other listener read a request: $(head -c 300 "$OTHER/seen")"
+record "after stop, a TLS listener with another certificate on 127.0.0.1:$PORT: lfrg whoami and lfrg mcp refused it in the handshake; it read no request ($(sort -u "$OTHER/seen" | tr '\n' ' '))"
+# start while it holds the port: the held-port text, nothing started.
+if "${QS[@]}" start >"$WORK/held.out" 2>&1; then cat "$WORK/held.out"; fail "start went on while another program held the port"; fi
+grep -qF "port $PORT on 127.0.0.1 is held by another program, so the quick start cannot start." "$WORK/held.out" ||
+  fail "start: not the held-port text: $(cat "$WORK/held.out")"
+[[ -z "$(docker ps -q --filter "label=com.docker.compose.project=$P" --filter status=running)" ]] ||
+  fail "start while the port was held left containers running"
+kill "$OTHER_PID" 2>/dev/null; wait "$OTHER_PID" 2>/dev/null || true
+echo "ok  lfrg refused another certificate and sent nothing; start named the held port"
+
+step "start: a new sign-in token"
 "${QS[@]}" start | tee "$WORK/start.out"
 GEN2="$(sed -n 's/^ready: "generation":\([0-9]*\);.*/\1/p' "$WORK/start.out")"
 [[ -n "$GEN2" && "$GEN2" -ge "$GEN1" ]] || fail "generation after start: '$GEN2' < $GEN1"
-[[ "$("${QS[@]}" token)" == "$TOKEN" ]] || fail "the token changed across stop and start"
+NEW="$("${QS[@]}" token)"
+[[ -n "$NEW" && "$NEW" != "$TOKEN" ]] || fail "the token did not change at start"
+[[ "$(code "$TOKEN")" == 401 ]] || fail "the token from before the start still works"
+[[ "$(head -1 "$CFG/quickstart-$P.token")" == "$NEW" ]] || fail "start did not write the new token to lfrg's file"
+lfrg_clean whoami >/dev/null 2>&1 || fail "lfrg whoami after start"
+grep -qF "open $URL/ (certificate $PIN)" "$WORK/start.out" || fail "start did not name $URL and the pin"
+TOKEN="$NEW"
 sign_in "$TOKEN" "$WORK/jar2" || fail "sign-in after start"
 every_repo_answers "$TOKEN"
-echo "ok  same token, generation $GEN2 >= $GEN1"
+"${QS[@]}" start >"$WORK/start2.out" 2>&1 || fail "start on a running quick start failed"
+grep -qF "the quick start is running ($URL/); nothing changed" "$WORK/start2.out" || fail "start on a running quick start: $(cat "$WORK/start2.out")"
+[[ "$("${QS[@]}" token)" == "$TOKEN" ]] || fail "start on a running quick start changed the token"
+echo "ok  new token, the old one 401, lfrg follows; generation $GEN2 >= $GEN1; start while running changes nothing"
 
 step "rotate-token"
 GITC="$(dcp ps -q git)"
@@ -690,7 +811,7 @@ GIT_STARTED="$(docker inspect -f '{{.State.StartedAt}}' "$GITC")"
 NEW="$(token_of "$WORK/rotate.out")"
 [[ -n "$NEW" && "$NEW" != "$TOKEN" ]] || fail "rotate-token printed no new token"
 [[ "$(code "$TOKEN")" == 401 ]] || fail "the old token still works"
-[[ "$(cat "$XDG_CONFIG_HOME/lanternfish/quickstart-$P.token")" == "$NEW" ]] || fail "rotate-token did not update the token file"
+[[ "$(head -1 "$XDG_CONFIG_HOME/lanternfish/quickstart-$P.token")" == "$NEW" ]] || fail "rotate-token did not update the token file"
 sign_in "$NEW" "$WORK/jar3" || fail "sign-in with the new token"
 [[ "$(docker inspect -f '{{.State.StartedAt}}' "$GITC")" == "$GIT_STARTED" ]] || fail "the git sidecar was restarted"
 printf 'package wc\n\nfunc RotateSmokeMarker() {}\n' >"$REPOS/wc/rotate_marker.go"
@@ -716,12 +837,15 @@ step "down and up"
 LEFT="$(anon_left)"
 [[ -z "$LEFT" ]] || fail "down left an anonymous volume: $(echo $LEFT)"
 "${QS[@]}" up --repos "$REPOS" --port "$PORT" | tee "$WORK/up2.out"
-[[ "$(token_of "$WORK/up2.out")" == "$TOKEN" ]] || fail "the token changed across down and up"
-grep -q 'sign-in token: kept' "$WORK/up2.out" || fail "init did not keep the token"
+UP2="$(token_of "$WORK/up2.out")"
+[[ -n "$UP2" && "$UP2" != "$TOKEN" ]] || fail "up did not make a new token"
+grep -q 'sign-in token: new' "$WORK/up2.out" || fail "init did not say the token is new"
+[[ "$(code "$TOKEN")" == 401 ]] || fail "the token from before up still works"
+TOKEN="$UP2"
 GEN3="$(sed -n 's/^ready: "generation":\([0-9]*\);.*/\1/p' "$WORK/up2.out")"
 [[ -n "$GEN3" && "$GEN3" -ge "$GEN2" ]] || fail "generation after down/up: '$GEN3' < $GEN2 (data lost?)"
 [[ "$(search "$TOKEN" RotateSmokeMarker)" == "local/wc" ]] || fail "data did not survive down and up"
-echo "ok  token kept; generation $GEN3; data kept"
+echo "ok  a new token; generation $GEN3; data kept"
 
 step "fetch failures, first start and restarts"
 # 127.0.0.1:9 inside the daemon's network namespace: refused at once, and
@@ -787,8 +911,9 @@ step "destroy"
 LEFT="$(anon_left)"
 [[ -z "$LEFT" ]] || fail "an anonymous volume was left: $(echo $LEFT)"
 [[ -z "$(docker ps -aq --filter "label=com.docker.compose.project=$P")" ]] || fail "a container is left"
-[[ ! -e "$XDG_CONFIG_HOME/lanternfish/quickstart-$P.token" && ! -e "$XDG_CONFIG_HOME/lanternfish/client.toml" ]] ||
-  fail "destroy left the token file or client.toml"
+[[ ! -e "$XDG_CONFIG_HOME/lanternfish/quickstart-$P.token" && ! -e "$XDG_CONFIG_HOME/lanternfish/client.toml" &&
+  ! -e "$XDG_CONFIG_HOME/lanternfish/quickstart-$P" ]] ||
+  fail "destroy left the token file, client.toml or the project's own lfrg config"
 echo "ok  no container, no named or anonymous volume left; token file and client.toml removed"
 
 # The guard (no pull, nothing else touched) runs in cleanup.
