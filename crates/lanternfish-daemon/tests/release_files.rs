@@ -365,6 +365,11 @@ fn scripts_parse() {
             "scripts/release-installer.sh",
             "ops/install/install.sh.in",
             "ops/install/install-test.sh",
+            "scripts/release-finish.sh",
+            "scripts/release-finish-test.sh",
+            "ops/install/clean-machine.sh",
+            "ops/install/clean-machine-steps.sh",
+            "ops/install/clean-machine-test.sh",
         ] {
             let out = Command::new(sh)
                 .arg("-n")
