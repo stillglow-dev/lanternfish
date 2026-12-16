@@ -171,6 +171,27 @@ EOF
 out="$(PATH="$TMP/fakebin:$PATH" bash "$CM" --release "$TMP/good" --throwaway-key host --try 2>&1 </dev/null)"; rc=$?
 check "host --try: No such image with an empty line on standard output is a clean engine (the next check runs)" 2 "$rc" "$out" "could not list Docker's containers"
 
+# host --try: the temporary HOME has no docker configuration, so docker
+# finds no CLI plugin there (Docker Desktop's docker looks for compose and
+# buildx only in the configuration directory's cli-plugins): the caller's
+# plugins are reached through a docker configuration of the test's own.
+mkdir -p "$TMP/uhome/.docker/cli-plugins"; : >"$TMP/uhome/.docker/cli-plugins/docker-compose"
+cat >"$TMP/fakebin/docker" <<EOF
+#!/bin/sh
+case "\$1 \$2" in
+  "version "* | "version") echo 29.1.3 ;;
+  "image inspect") eval "ref=\\\${\$#}"; echo "Error response from daemon: No such image: \$ref" >&2; exit 1 ;;
+  "compose version")
+    if [ -e "\${DOCKER_CONFIG:-\$HOME/.docker}/cli-plugins/docker-compose" ]; then echo found >>"$TMP/compose.seen"; echo "Docker Compose version v5.0.0";
+    else echo missing >>"$TMP/compose.seen"; echo "docker: unknown command: docker compose" >&2; exit 1; fi ;;
+  *) exit 0 ;;
+esac
+EOF
+: >"$TMP/compose.seen"
+out="$(HOME="$TMP/uhome" PATH="$TMP/fakebin:$PATH" bash "$CM" --release "$TMP/good" --throwaway-key host --try 2>&1 </dev/null)"; rc=$?
+check "host --try: the installer's docker finds the caller's compose plugin from the temporary HOME" 0 0 "$(cat "$TMP/compose.seen")" "^found$"
+check "host --try: ... and never misses it" 0 0 "$(grep -c missing "$TMP/compose.seen")" "^0$"
+
 # The steps' Docker comparison at the end of a --try run.
 STEPS="$ROOT/ops/install/clean-machine-steps.sh"
 cat >"$TMP/fakebin/docker" <<'EOF'
@@ -256,6 +277,25 @@ own "$TMP/classic.log" "./.docker/.token_seed  cksum 123-36"
 check "steps, HOME: the classic builder: the token seed is not allowed" 1 "$rc" "$out" ""
 own "$TMP/nobuild.log" "./.docker/.token_seed  cksum 123-36"
 check "steps, HOME: no build ran: the token seed is not allowed" 1 "$rc" "$out" ""
+
+# Docker Desktop's docker makes ~/Library/Containers/com.docker.docker/Data
+# in any HOME it runs under (macOS only): allowed by name, as directories.
+dd() { # ENTRY
+  out="$(HOME="$TMP/ddhome" sh -c '
+    eval "$(awk '"'"'/^docker_desktop_own\(\) \{$/ { p = 1 } p { print } p && /^}$/ { exit }'"'"' "$1")"
+    command -v docker_desktop_own >/dev/null 2>&1 || { echo "no docker_desktop_own in clean-machine-steps.sh"; exit 9; }
+    docker_desktop_own "$2"' dd "$STEPS" "$1" 2>&1)"; rc=$?
+}
+mkdir -p "$TMP/ddhome/Library/Containers/com.docker.docker/Data/x"
+if [ "$(uname -s)" = Darwin ]; then w=0; else w=1; fi
+dd ./Library/Containers/com.docker.docker/Data
+check "steps, HOME: Docker Desktop's Data directory is its own (on macOS)" "$w" "$rc" "$out" ""
+dd ./Library
+check "steps, HOME: ... and ~/Library that holds it (on macOS)" "$w" "$rc" "$out" ""
+dd ./Library/Containers/com.docker.docker/Data/x
+check "steps, HOME: something inside it is not allowed" 1 "$rc" "$out" ""
+dd ./Library/Preferences
+check "steps, HOME: another directory in ~/Library is not allowed" 1 "$rc" "$out" ""
 
 echo "clean-machine-test.sh: $CHECKS checks, $FAILS failed"
 [ "$FAILS" = 0 ]
