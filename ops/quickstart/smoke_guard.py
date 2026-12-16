@@ -29,7 +29,9 @@ the tab-separated lists smoke.sh's snapshot() writes) and events (the
 action to after the last). A missing file fails: no guard is a failure.
 
   smoke_guard.py check       --dir D --project P --image I --built 0|1 --run R
-      FAIL and NOTE lines; exit 1 on any FAIL, else 0.
+      [--min-ours N]: FAIL and NOTE lines; exit 1 on any FAIL, else 0.
+      --min-ours: a run that started containers passes 1, so an event
+      stream that records nothing fails rather than ties nothing.
   smoke_guard.py our-volumes --dir D --project P --image I --built 0|1 --run R
       the volumes our containers mounted, other than project-named ones
       (for the mid-run "no anonymous volume left" checks); needs only events.
@@ -132,6 +134,7 @@ class Guard:
         self.image = a.image
         self.built = a.built == "1"
         self.run = a.run
+        self.min_ours = a.min_ours
 
     def named_ours(self, name):
         return name.startswith(self.p + "-") or name.startswith(self.p + "_")
@@ -173,6 +176,11 @@ class Guard:
         except Missing:
             return ["no Docker event stream: the guard cannot tie volumes or pulls to the smoke"], []
         cids, cimages, mounted = self.ours_from_events(events)
+        notes.append("%d events; %d containers of the smoke's; %d volumes they mounted"
+                     % (len(events), len(cids), len(mounted)))
+        if len(cids) < self.min_ours:
+            fails.append("the event stream recorded %d containers of the smoke's (wanted %d or more): "
+                         "it is not recording, so nothing can be tied to the smoke" % (len(cids), self.min_ours))
 
         # 1. Nothing of ours is left.
         for cid, c in sorted(after["containers"].items()):
@@ -256,6 +264,8 @@ def main(argv):
     ap.add_argument("--image", required=True)
     ap.add_argument("--built", required=True, choices=("0", "1"))
     ap.add_argument("--run", required=True)
+    ap.add_argument("--min-ours", type=int, default=0,
+                    help="fail unless the events show this many containers of the smoke's")
     a = ap.parse_args(argv)
     g = Guard(a)
     if a.command == "our-volumes":

@@ -176,8 +176,14 @@ d="$(new_case earlier-leftover)"
 printf '%s_conf\tcom.docker.compose.project=%s\n' "$P" "$P" >>"$d/before/volumes"
 guard "$d"; expect_pass earlier-leftover "$d"
 
-# Fail closed: no event stream, an empty snapshot list, a missing snapshot.
+# Fail closed: no event stream, an event stream that recorded nothing, a missing snapshot.
 d="$(new_case no-events)"; rm "$d/events"; guard "$d"; expect_fail no-events "$d" "event"
+d="$(new_case empty-events)"; : >"$d/events"
+rc=0; python3 -I "$GUARD" check --dir "$d" --project "$P" --image "$IMAGE" --built 1 --run "$RUN" --min-ours 1 >"$d/out" 2>&1 || rc=$?; echo "$rc" >"$d/rc"
+expect_fail empty-events "$d" "recorded 0 containers"
+d="$(new_case min-ours-met)"
+rc=0; python3 -I "$GUARD" check --dir "$d" --project "$P" --image "$IMAGE" --built 1 --run "$RUN" --min-ours 1 >"$d/out" 2>&1 || rc=$?; echo "$rc" >"$d/rc"
+expect_pass min-ours-met "$d"
 d="$(new_case no-after)"; rm "$d/after/networks"; guard "$d"; expect_fail no-after "$d" "snapshot"
 
 # our-volumes: the anonymous volumes the smoke's containers mounted, for the

@@ -78,7 +78,8 @@
 # fails when an object that was there before is gone or a tag moved, when a
 # lanternfish/* image or an image a container of ours ran is pulled, when a
 # container of ours ran an image not present before, and when the event
-# stream is missing or stopped. Other differences are NOTE lines.
+# stream is missing, stopped, or (in a run that finished) shows no
+# container of the smoke's. Other differences are NOTE lines.
 # Blind spots: a pull of an image that no container of ours runs is only a
 # NOTE; the anonymous volume of a container of ours that was created but
 # never started has no mount event, so it is not tied to the smoke (every
@@ -197,7 +198,8 @@ cleanup() {
     fi
     kill "$EV_PID" 2>/dev/null
     wait "$EV_PID" 2>/dev/null
-    "${GUARD[@]}" check "${GARGS[@]}" >"$G/out" 2>&1 || changed=1
+    # A finished run started containers: its stream must show them.
+    "${GUARD[@]}" check "${GARGS[@]}" --min-ours "$([[ $finished == 1 ]] && echo 1 || echo 0)" >"$G/out" 2>&1 || changed=1
     grep '^NOTE' "$G/out"
     grep -v '^NOTE' "$G/out" >&2
   else
