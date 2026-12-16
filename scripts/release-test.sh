@@ -95,8 +95,75 @@ check "elf-arch: a missing file is refused" 1 $? "x$out" "^x\$"
 #                  the name asked for); FAKE_SAVE_ARCH its config's arch
 #                  (default FAKE_IMAGE_ARCH); FAKE_SAVE_ELF its daemon
 #                  binary's machine (default FAKE_ELF); FAKE_SAVE_TWO a
-#                  second image (other/x:y) in the same archive
+#                  second image (other/x:y) in the same archive;
+#                  FAKE_SAVE_STORE=classic the classic store's layout
+#                  (default: containerd's, as Docker Desktop saves)
 # FAKE_RUNNING     a container name `docker inspect` reports as running
+# fakesave.py NAME ARCH DAEMON TWO STORE: a `docker save` archive on stdout,
+# laid out as Docker 25+ writes it: blobs/sha256/<digest> (config, one
+# layer holding DAEMON as usr/local/bin/lanternfish-daemon, the OCI
+# manifest), manifest.json (RepoTags), index.json (the containerd name
+# annotations) and oci-layout. STORE containerd: index.json points at an
+# image index holding the manifest and an attestation, as Docker Desktop's
+# store saves it; classic: at the manifest, plus `repositories`. TWO: a
+# second image, other/x:y, in the same archive.
+cat >"$TMP/fakesave.py" <<'PYEOF'
+import hashlib, io, json, sys, tarfile
+name, arch, daemon, two, store = sys.argv[1:6]
+blobs = {}
+def blob(data):
+    h = hashlib.sha256(data).hexdigest()
+    blobs[h] = data
+    return h, len(data)
+lb = io.BytesIO()
+with tarfile.open(fileobj=lb, mode="w") as lt:
+    for dname in ("usr", "usr/local", "usr/local/bin"):
+        i = tarfile.TarInfo(dname); i.type = tarfile.DIRTYPE; i.mode = 0o755; lt.addfile(i)
+    data = open(daemon, "rb").read()
+    i = tarfile.TarInfo("usr/local/bin/lanternfish-daemon"); i.size = len(data); i.mode = 0o755
+    lt.addfile(i, io.BytesIO(data))
+layer, lsize = blob(lb.getvalue())
+cfg, csize = blob(json.dumps({"architecture": arch, "os": "linux", "rootfs": {"type": "layers", "diff_ids": ["sha256:" + layer]}}).encode())
+man, msize = blob(json.dumps({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+    "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": "sha256:" + cfg, "size": csize},
+    "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar", "digest": "sha256:" + layer, "size": lsize}]}).encode())
+top, tsize, ttype = man, msize, "application/vnd.oci.image.manifest.v1+json"
+if store == "containerd":
+    att, asize = blob(json.dumps({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": "sha256:" + cfg, "size": csize},
+        "layers": []}).encode())
+    top, tsize = blob(json.dumps({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json", "manifests": [
+        {"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": "sha256:" + man, "size": msize, "platform": {"architecture": arch, "os": "linux"}},
+        {"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": "sha256:" + att, "size": asize, "platform": {"architecture": "unknown", "os": "unknown"},
+         "annotations": {"vnd.docker.reference.digest": "sha256:" + man, "vnd.docker.reference.type": "attestation-manifest"}}]}).encode())
+    ttype = "application/vnd.oci.image.index.v1+json"
+names = [name] + (["other/x:y"] if two else [])
+def ann(n):
+    return {"io.containerd.image.name": "docker.io/" + n, "org.opencontainers.image.ref.name": n.rsplit(":", 1)[1]}
+index = {"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json",
+         "manifests": [{"mediaType": ttype, "digest": "sha256:" + top, "size": tsize, "annotations": ann(n)} for n in names]}
+manifest = [{"Config": "blobs/sha256/" + cfg, "RepoTags": [n], "Layers": ["blobs/sha256/" + layer]} for n in names]
+out = tarfile.open(fileobj=sys.stdout.buffer, mode="w|")
+def add(n, data=None, d=False):
+    i = tarfile.TarInfo(n)
+    if d:
+        i.type = tarfile.DIRTYPE; i.mode = 0o755; out.addfile(i)
+    else:
+        i.size = len(data); i.mode = 0o444; out.addfile(i, io.BytesIO(data))
+add("blobs", d=True); add("blobs/sha256", d=True)
+for h in sorted(blobs):
+    add("blobs/sha256/" + h, blobs[h])
+add("index.json", json.dumps(index, separators=(",", ":")).encode())
+add("manifest.json", json.dumps(manifest, separators=(",", ":")).encode())
+add("oci-layout", b'{"imageLayoutVersion":"1.0.0"}')
+if store == "classic":
+    repos = {}
+    for n in names:
+        r, t = n.rsplit(":", 1)
+        repos.setdefault(r, {})[t] = cfg
+    add("repositories", json.dumps(repos, separators=(",", ":")).encode())
+out.close()
+PYEOF
 mkdir -p "$TMP/bin"
 cat >"$TMP/bin/docker" <<EOF
 #!/usr/bin/env bash
@@ -142,15 +209,13 @@ case "$1" in
     esac
     exit 0 ;;
   save)
-    # A docker save archive: manifest.json, a config blob, one layer.
-    d="$(mktemp -d)"; mkdir -p "$d/l/usr/local/bin" "$d/a/blobs/sha256"
-    ELF_OF "$d/l/usr/local/bin/lanternfish-daemon" "${FAKE_SAVE_ELF:-$FAKE_ELF}"
-    tar -C "$d/l" -cf "$d/a/blobs/sha256/layer" usr
-    printf '{"os":"linux","architecture":"%s"}' "${FAKE_SAVE_ARCH:-$FAKE_IMAGE_ARCH}" >"$d/a/blobs/sha256/config"
-    two=""; [ -z "${FAKE_SAVE_TWO:-}" ] || two=',{"Config":"blobs/sha256/config","RepoTags":["other/x:y"],"Layers":["blobs/sha256/layer"]}'
-    printf '[{"Config":"blobs/sha256/config","RepoTags":["%s"],"Layers":["blobs/sha256/layer"]}%s]' "${FAKE_SAVE_NAME:-$2}" "$two" >"$d/a/manifest.json"
-    tar -C "$d/a" -cf - manifest.json blobs
-    rm -rf "$d"; exit 0 ;;
+    # A docker save archive as Docker 25+ writes it (fakesave.py):
+    # manifest.json, index.json (OCI), blobs named by digest; a classic
+    # store (FAKE_SAVE_STORE=classic) adds `repositories`.
+    d="$(mktemp -d)"
+    ELF_OF "$d/daemon" "${FAKE_SAVE_ELF:-$FAKE_ELF}"
+    python3 -I "$FAKESAVE" "${FAKE_SAVE_NAME:-$2}" "${FAKE_SAVE_ARCH:-$FAKE_IMAGE_ARCH}" "$d/daemon" "${FAKE_SAVE_TWO:-}" "${FAKE_SAVE_STORE:-containerd}"
+    rc=$?; rm -rf "$d"; exit $rc ;;
   inspect)
     case "$3" in '{{.State.Running}}') [ "$4" = "${FAKE_RUNNING:-}" ] && echo true || echo false ;; esac
     exit 0 ;;
@@ -167,7 +232,7 @@ esac
 EOF
 chmod +x "$TMP/bin/docker"
 { echo 'f="$1"; k="$2"'; declare -f elf; echo 'elf "$f" "$k"'; } >"$TMP/elf.sh"
-export PATH="$TMP/bin:$PATH" FAKE_LOG="$TMP/log" LC_ALL=C
+export PATH="$TMP/bin:$PATH" FAKE_LOG="$TMP/log" FAKESAVE="$TMP/fakesave.py" LC_ALL=C
 [ "$(command -v docker)" = "$TMP/bin/docker" ] || { echo "release-test.sh: ABORT: docker is not the stand-in; nothing run"; exit 2; }
 
 VER="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml")"
@@ -182,8 +247,8 @@ rel() { # env assignments are the caller's; args to release.sh
   bash "$ROOT/scripts/release.sh" --allow-dirty --out "$TMP/out" "$@" >"$TMP/o" 2>&1
   echo $? >"$TMP/rc"
 }
-arm() { unset FAKE_LFRG_ELF FAKE_DEAD_AFTER FAKE_HANG FAKE_MAPS FAKE_SAVE_NAME FAKE_SAVE_ARCH FAKE_SAVE_ELF FAKE_SAVE_TWO FAKE_RUNNING; export FAKE_ENGINE=arm64 FAKE_TARGET=aarch64-unknown-linux-gnu FAKE_ELF=arm64 FAKE_IMAGE_ARCH=arm64; unset FAKE_TAR_TARGET; }
-amd() { unset FAKE_LFRG_ELF FAKE_DEAD_AFTER FAKE_HANG FAKE_MAPS FAKE_SAVE_NAME FAKE_SAVE_ARCH FAKE_SAVE_ELF FAKE_SAVE_TWO FAKE_RUNNING; export FAKE_ENGINE=arm64 FAKE_TARGET=x86_64-unknown-linux-gnu FAKE_ELF=amd64 FAKE_IMAGE_ARCH=amd64; unset FAKE_TAR_TARGET; }
+arm() { unset FAKE_LFRG_ELF FAKE_DEAD_AFTER FAKE_HANG FAKE_MAPS FAKE_SAVE_NAME FAKE_SAVE_ARCH FAKE_SAVE_ELF FAKE_SAVE_TWO FAKE_SAVE_STORE FAKE_RUNNING; export FAKE_ENGINE=arm64 FAKE_TARGET=aarch64-unknown-linux-gnu FAKE_ELF=arm64 FAKE_IMAGE_ARCH=arm64; unset FAKE_TAR_TARGET; }
+amd() { unset FAKE_LFRG_ELF FAKE_DEAD_AFTER FAKE_HANG FAKE_MAPS FAKE_SAVE_NAME FAKE_SAVE_ARCH FAKE_SAVE_ELF FAKE_SAVE_TWO FAKE_SAVE_STORE FAKE_RUNNING; export FAKE_ENGINE=arm64 FAKE_TARGET=x86_64-unknown-linux-gnu FAKE_ELF=amd64 FAKE_IMAGE_ARCH=amd64; unset FAKE_TAR_TARGET; }
 
 # --- release.sh -------------------------------------------------------------
 arm; rel
@@ -343,12 +408,62 @@ check "archive under another name: refused" 1 "$(cat "$TMP/rc")" "$(cat "$TMP/o"
 amd; export FAKE_SAVE_TWO=1; rel --platform linux/amd64 --image-archive --tag "lanternfish/daemon:$DV-amd64"
 check "archive with a second image: refused" 1 "$(cat "$TMP/rc")" "$(cat "$TMP/o")" "holds 2 images (lanternfish/daemon:$DV-amd64, other/x:y), not one"
 
+# --- release.sh: the published archive loads as lanternfish/daemon:<version> --
+# Whichever local tag the build took (a foreign or CI build's -<arch>, a
+# --tag of the native one), the archive a site loads names exactly the
+# image the quick start runs, lanternfish/daemon:<version>, in every place
+# a loader reads a name: manifest.json (classic store), index.json
+# (containerd store) and repositories (classic save). The local tags are
+# not moved to make it so.
+qs_load() { # ARCHIVE_DIR STORE: quickstart.sh's own load_archive, docker stubbed
+  # The stub loads like the engine: the classic store takes manifest.json's
+  # RepoTags, the containerd store index.json's name annotations.
+  (
+    eval "$(sed -n '/^host_arch() {$/,/^}$/p; /^load_archive() {$/,/^}$/p' "$ROOT/ops/quickstart/quickstart.sh")"
+    die() { echo "quickstart.sh: $*"; exit 1; }
+    say() { echo "$*"; }
+    IMAGE="lanternfish/daemon:$DV" LF_IMAGE_DIR="$1" STORE="$2" LOADED="$TMP/qs-loaded"
+    rm -f "$LOADED"
+    docker() {
+      case "$1" in
+        info) echo "${QS_ARCH:-x86_64}" ;;
+        load) python3 -I -c 'import json, sys, tarfile
+t = tarfile.open(sys.argv[1])
+if sys.argv[2] == "classic":
+    names = [n for e in json.load(t.extractfile("manifest.json")) for n in e.get("RepoTags") or []]
+else:
+    names = [e["annotations"]["io.containerd.image.name"].replace("docker.io/", "", 1) for e in json.load(t.extractfile("index.json"))["manifests"]]
+print("\n".join(names))' "$3" "$STORE" >"$LOADED" ;;
+        image) [ -f "$LOADED" ] && grep -qxF "$3" "$LOADED" ;;
+      esac
+    }
+    load_archive && echo "loaded as $IMAGE"
+  ) 2>&1
+}
+amd; rel --platform linux/amd64 --image-archive --tag "lanternfish/daemon:$DV-amd64"
+A="$TMP/out/lanternfish-daemon-$DV-amd64.tar.gz"
+out="$(python3 -I "$ROOT/ops/release/archive-facts.py" "$A" "lanternfish/daemon:$DV" "$TMP/head" 2>&1; echo "exit $?")"
+check "foreign archive: it loads as lanternfish/daemon:$DV, the quick start's name" 0 0 "$(echo $out)" "^name lanternfish/daemon:$DV platform linux/amd64 exit 0\$"
+for st in containerd classic; do
+  rm -rf "$TMP/qs"; mkdir -p "$TMP/qs"; cp "$A" "$TMP/out/IMAGE-SHA256SUMS" "$TMP/qs/"
+  out="$(qs_load "$TMP/qs" "$st")"
+  check "foreign archive: quickstart.sh's loader takes it as lanternfish/daemon:$DV ($st store)" 0 0 "$out" "^loaded as lanternfish/daemon:$DV\$"
+done
+check "foreign archive: the local tag is still only the -amd64 one" 0 0 "$(grep -o -- ' -t [^ ]*' "$FAKE_LOG" | sort -u)" "^ -t lanternfish/daemon:$DV-amd64\$"
+amd; export FAKE_SAVE_STORE=classic; rel --platform linux/amd64 --image-archive --tag "lanternfish/daemon:$DV-amd64"
+out="$(tar -xzOf "$TMP/out/lanternfish-daemon-$DV-amd64.tar.gz" repositories 2>&1)"
+check "foreign archive, classic store: repositories names lanternfish/daemon:$DV" 0 0 "$out" "^{\"lanternfish/daemon\":{\"$DV\":\"[0-9a-f]\{64\}\"}}\$"
+arm; rel --image-archive --tag lanternfish/daemon:mine-arm64
+out="$(python3 -I "$ROOT/ops/release/archive-facts.py" "$TMP/out/lanternfish-daemon-$DV-arm64.tar.gz" "lanternfish/daemon:$DV" "$TMP/head" 2>&1; echo "exit $?")"
+check "native archive with --tag: it loads as lanternfish/daemon:$DV too" 0 0 "$(echo $out)" "exit 0\$"
+lacks "native archive with --tag: lanternfish/daemon:$DV is not tagged locally" "$(cat "$FAKE_LOG")" "-t lanternfish/daemon:$DV"
+
 # --- archive-facts.py on crafted archives (S-M1, L-a) -------------------------
 # mkarch.py OUT SPEC: SPEC is JSON {"images": [{"tags", "arch", "layers":
 # [[[name, kind, arg], ...], ...]}], "gzip_layers", "bad_config"}; kind is
 # file (arg: amd64, arm64 or text), dir, sym (arg: target).
 cat >"$TMP/mkarch.py" <<'EOF'
-import gzip, io, json, sys, tarfile
+import gzip, hashlib, io, json, sys, tarfile
 ELF = {"amd64": b"\x7fELF\x02\x01\x01" + b"\0" * 9 + b"\x02\x00\x3e\x00",
        "arm64": b"\x7fELF\x02\x01\x01" + b"\0" * 9 + b"\x02\x00\xb7\x00"}
 spec = json.loads(sys.argv[2])
@@ -358,11 +473,19 @@ def add(t, name, data=None, kind="file", target=""):
     elif kind == "sym": i.type = tarfile.SYMTYPE; i.linkname = target
     else: i.size = len(data)
     t.addfile(i, io.BytesIO(data) if kind == "file" else None)
-manifest = []
+# "oci": blobs named by digest, an OCI manifest per image and index.json
+# naming each image ("index_names" overrides the names written there,
+# "index_ref" the ref.name annotation, "index_config" points the OCI
+# manifest at another config); "repositories": that file, as given.
+oci = spec.get("oci")
+def bname(prefix, data):
+    return "blobs/sha256/" + hashlib.sha256(data).hexdigest() if oci else prefix
+manifest, index = [], []
 with tarfile.open(sys.argv[1], "w") as out:
     for n, im in enumerate(spec["images"]):
         cfg = b"{not json" if spec.get("bad_config") else json.dumps({"os": "linux", "architecture": im["arch"]}).encode()
-        add(out, "blobs/cfg%d" % n, cfg)
+        cname = bname("blobs/cfg%d" % n, cfg)
+        add(out, cname, cfg)
         layers = []
         for m, entries in enumerate(im["layers"]):
             b = io.BytesIO()
@@ -370,12 +493,34 @@ with tarfile.open(sys.argv[1], "w") as out:
                 for name, kind, arg in entries:
                     add(lt, name, ELF.get(arg, arg.encode()), kind, arg)
             data = gzip.compress(b.getvalue()) if spec.get("gzip_layers") else b.getvalue()
-            add(out, "blobs/l%d_%d" % (n, m), data)
-            layers.append("blobs/l%d_%d" % (n, m))
-        manifest.append({"Config": "blobs/cfg%d" % n, "RepoTags": im["tags"], "Layers": layers})
+            lname = bname("blobs/l%d_%d" % (n, m), data)
+            add(out, lname, data)
+            layers.append(lname)
+        manifest.append({"Config": cname, "RepoTags": im["tags"], "Layers": layers})
+        if oci:
+            other = spec.get("index_config")
+            if other:
+                cdata = json.dumps({"os": "linux", "architecture": other}).encode()
+                cdig = hashlib.sha256(cdata).hexdigest()
+                add(out, "blobs/sha256/" + cdig, cdata)
+            else:
+                cdig = cname.rsplit("/", 1)[1]
+            mdata = json.dumps({"schemaVersion": 2, "config": {"digest": "sha256:" + cdig},
+                                "layers": [{"digest": "sha256:" + l.rsplit("/", 1)[1]} for l in layers]}).encode()
+            mdig = hashlib.sha256(mdata).hexdigest()
+            add(out, "blobs/sha256/" + mdig, mdata)
+            for t in spec.get("index_names", im["tags"]):
+                a = {"io.containerd.image.name": "docker.io/" + t,
+                     "org.opencontainers.image.ref.name": spec.get("index_ref", t.rsplit(":", 1)[1])}
+                index.append({"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": "sha256:" + mdig,
+                              "size": len(mdata), "annotations": a})
     add(out, "manifest.json", json.dumps(manifest).encode())
     if spec.get("dup_manifest"):
         add(out, "manifest.json", json.dumps(manifest).encode())
+    if oci:
+        add(out, "index.json", json.dumps({"schemaVersion": 2, "manifests": index}).encode())
+    if "repositories" in spec:
+        add(out, "repositories", json.dumps(spec["repositories"]).encode())
 EOF
 AF="$ROOT/ops/release/archive-facts.py"
 D='"usr/local/bin/lanternfish-daemon"'
@@ -427,6 +572,24 @@ out="$(af "$T" "{\"images\":[$(img "$T" amd64 "[[[$D,\"file\",\"amd64\"],[$D,\"f
 check "archive-facts: the daemon twice in one layer is refused" 0 0 "$(echo $out)" "appears twice in one layer.* exit 1\$"
 out="$(af "$T" "{\"dup_manifest\":true,\"images\":[$(img "$T" amd64 "[[[$D,\"file\",\"amd64\"]]]")]}")"
 check "archive-facts: manifest.json twice in the archive is refused" 0 0 "$(echo $out)" "manifest 'manifest.json' appears 2 times.* exit 1\$"
+# The archive names exactly NAME, in every place a loader reads a name.
+DT="[[[$D,\"file\",\"amd64\"]]]"
+out="$(af "$T" "{\"images\":[{\"tags\":[\"$T\",\"lanternfish/daemon:extra\"],\"arch\":\"amd64\",\"layers\":$DT}]}")"
+check "archive-facts: a second tag on the image is refused" 0 0 "$(echo $out)" "not exactly $T.* exit 1\$"
+out="$(af "$T" "{\"oci\":true,\"images\":[$(img "$T" amd64 "$DT")]}")"
+check "archive-facts: manifest.json and index.json agreeing: accepted" 0 0 "$(echo $out)" "^name $T platform linux/amd64 exit 0 elf amd64\$"
+out="$(af "$T" "{\"oci\":true,\"index_names\":[\"$T-amd64\"],\"images\":[$(img "$T" amd64 "$DT")]}")"
+check "archive-facts: index.json naming another tag is refused (containerd store)" 0 0 "$(echo $out)" "index.json names docker.io/$T-amd64.* exit 1\$"
+out="$(af "$T" "{\"oci\":true,\"index_names\":[\"$T\",\"other/x:y\"],\"images\":[$(img "$T" amd64 "$DT")]}")"
+check "archive-facts: index.json with two entries is refused" 0 0 "$(echo $out)" "index.json lists 2 images.* exit 1\$"
+out="$(af "$T" "{\"oci\":true,\"index_ref\":\"latest\",\"images\":[$(img "$T" amd64 "$DT")]}")"
+check "archive-facts: an index.json ref.name of another tag is refused" 0 0 "$(echo $out)" "ref.name.* exit 1\$"
+out="$(af "$T" "{\"oci\":true,\"index_config\":\"arm64\",\"images\":[$(img "$T" amd64 "$DT")]}")"
+check "archive-facts: index.json leading to another config is refused" 0 0 "$(echo $out)" "not manifest.json's.* exit 1\$"
+out="$(af "$T" "{\"repositories\":{\"lanternfish/daemon\":{\"x-amd64\":\"00\",\"x-arm64\":\"00\"}},\"images\":[$(img "$T" amd64 "$DT")]}")"
+check "archive-facts: repositories naming another tag is refused (classic save)" 0 0 "$(echo $out)" "repositories names.* exit 1\$"
+out="$(af "$T" "{\"repositories\":{\"lanternfish/daemon\":{\"x-amd64\":\"00\"}},\"images\":[$(img "$T" amd64 "$DT")]}")"
+check "archive-facts: repositories naming exactly NAME is accepted" 0 0 "$(echo $out)" "exit 0 elf amd64\$"
 printf 'not a tar at all' >"$TMP/junk"
 out="$(python3 -I "$AF" "$TMP/junk" "$T" "$TMP/a.head" 2>&1; echo "exit $?")"
 check "archive-facts: not an archive: one line" 0 0 "$(echo $out)" "^archive-facts: .* exit 1\$"
