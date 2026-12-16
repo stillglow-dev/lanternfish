@@ -45,7 +45,7 @@ GitHub dispatches a workflow only when a file of that name is on the default bra
 | `linux` (amd64) | `ubuntu-24.04` | `scripts/release.sh --platform linux/amd64 --image`: server and static client tarballs, the quick-start archive; the image loaded on the runner only, for the offline container smoke and the unit check; `lfrg --version`; the MANIFEST fragment |
 | `linux` (arm64) | `ubuntu-24.04-arm` | the same, natively on arm64 |
 | `macos` | `macos-15` (Apple silicon) | `scripts/release.sh --platform darwin/arm64`: the macOS client |
-| `assemble` | `ubuntu-24.04` | `scripts/release-manifest.sh assemble --complete` and `verify --complete` over the three fragments |
+| `assemble` | `ubuntu-24.04` | first `ops/release/check-base-index.py` on the raw bytes of `docker buildx imagetools inspect --raw` of the pinned base (`ops/release/runtime.digest`): they must hash to the pinned digest and be an index with linux/amd64 and linux/arm64 images, the two platforms `install.sh --try` builds for; then `scripts/release-manifest.sh assemble --complete` and `verify --complete` over the three fragments |
 | `install-test` | all three | `ops/install/clean-machine.sh` on the result (below), with a throwaway key made in the job |
 
 The result is one artifact, `lanternfish-<version>-unsigned-<commit>`, kept 7 days:
@@ -89,6 +89,7 @@ ops/install/clean-machine.sh --release <out>/release host            # this mach
 ops/install/clean-machine.sh --release <out>/release container debian  # Debian trixie, its own Docker engine, --try
 ops/install/clean-machine.sh --release <out>/release container ubuntu  # Ubuntu 24.04
 ops/install/clean-machine.sh --release <out>/release container debian --platform linux/amd64  # the other architecture's client, emulated
+ops/install/clean-machine.sh --release <out>/release container debian --buildx  # --try builds with buildx (the box has none by default: the classic builder)
 ```
 
 `host --try` uses the machine's own Docker engine and refuses one that already holds `lanternfish/daemon:<version>` or a quick start, or that cannot say whether it does: it is meant for CI runners. `container` makes its own privileged `docker:dind` engine and removes it, its containers and its volumes at the end; the images it pulls (pinned by digest in the script) stay. With an unsigned artifact, `--throwaway-key` signs a copy of the `MANIFEST` with a key made for the run. The script's own checks run without Docker in `ops/install/clean-machine-test.sh` (part of the gate); the script itself is not part of the gate.
@@ -117,6 +118,8 @@ Nothing else is published: no image archive, no registry image, no source archiv
 
 Run locally before R169, when a release still carried image archives (`--try` then loaded them), on an arm64 Mac, from a throwaway checkout whose `allowed_signers` listed a throwaway key: `scripts/release.sh` for linux/arm64 and linux/amd64 (with image archives) and darwin/arm64; the workflow's assemble steps (`assemble --complete`, `verify --complete`, `release-image-sources.sh collect`); `release-finish.sh` with that key and the tap's real generator; `clean-machine.sh` on the result: Debian and Ubuntu containers with `--try` (arm64, in a nested engine), the same with the amd64 client under emulation (the engine and so the image stayed arm64), and the macOS client in a temporary HOME. Every container run then failed one check, "nothing left in HOME": `lanternfish-quickstart destroy` left two empty directories of its own, `~/.config/lanternfish` and `~/.local/state/lanternfish-quickstart`. `destroy` now removes them when nothing else is in them. After that change, from a linux/arm64 and darwin/arm64 build of this change (a throwaway key for the signature): the Debian and Ubuntu arm64 containers with `--try` passed every check, including nothing left in `HOME`, `TMPDIR` and Docker, and so did the macOS client in a temporary HOME. The amd64 client under emulation was not run again after the change.
 
+Run locally after R169 (the image built by `install.sh --try` from the server archive), on an arm64 0.1.0 release with a throwaway key, in a nested Docker Engine 29: `clean-machine.sh container debian` without buildx (the classic builder) and `container debian --buildx`, both 22/22 to the end (`--buildx`: the build cache and BuildKit's `~/.docker/.token_seed` named, nothing else left). The Docker before-and-after comparison and the HOME allowance also have Docker-free tests (`clean-machine-test.sh`, a fake docker).
+
 Not tested:
 
 - **The workflow has never run on GitHub.** It cannot run before it is pushed. It was checked with actionlint (with shellcheck) and the repository's static checks (`scripts/test_release_workflow.py`): actions pinned by commit, read-only permissions, no secrets, manual dispatch only, time limits, the runner labels.
@@ -126,4 +129,3 @@ Not tested:
 - A real release key, including a hardware (`sk-ssh-ed25519`) key: only throwaway Ed25519 keys.
 - `brew install` of a formula written by `release-finish.sh` (the tap's generator has its own tests).
 - The clean-machine tests with `XDG_CONFIG_HOME`, `XDG_STATE_HOME` or `XDG_DATA_HOME` set: every run used the default paths.
-- The clean-machine `--try` legs with the local build (`install.sh --try` building the image from the server archive) on a full release: the installer's build was run for real in a nested engine, the clean-machine script on it was not. The Docker before-and-after comparison has a Docker-free test of its own (`clean-machine-test.sh`, a fake docker).

@@ -50,9 +50,10 @@ carried-in image archive (with its `IMAGE-SHA256SUMS`) in
 `~/.local/share/lanternfish/images` and `up` loads it after checking the sum,
 instead of building. `scripts/release.sh --image-archive` writes such an
 archive for an offline hand-over, loading as `lanternfish/daemon:<version>`.
-A release also carries a small quick-start archive (`lanternfish-quickstart-<version>.tar.gz`: the script,
-its compose files and the operator guide), which the install script uses;
-no release carries an image archive.
+Releases after 0.1.0 also carry a small quick-start archive
+(`lanternfish-quickstart-<version>.tar.gz`: the script, its compose files and
+the operator guide), which the install script uses; 0.1.0 has none. No
+release carries an image archive.
 
 `scripts/release.sh --image` needs Docker with buildx and network access (the
 pinned base images, rustup, apt and crates.io), and takes some minutes. It

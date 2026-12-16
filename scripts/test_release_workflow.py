@@ -136,6 +136,24 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("ops/release/runtime.digest", a)
         self.assertLess(a.index("check-base-index.py"), a.index("release-manifest.sh assemble --complete"))
 
+    def test_the_base_index_check_can_fail_the_job(self):
+        # Its two commands run under bash -eo pipefail (the workflow's
+        # default shell: `| tee` does not hide a failure), with nothing that
+        # swallows their status, in a step that may not fail quietly.
+        self.assertRegex(self.t, r"(?m)^defaults:\n  run:\n(    #.*\n)*    shell: bash\n")
+        a = self.jobs.get("assemble", "")
+        m = re.search(r"(?ms)^      - name: base image index.*?(?=^      - )", a)
+        self.assertTrue(m, "no base image index step")
+        step = m.group(0)
+        self.assertNotIn("shell:", step)
+        self.assertNotIn("continue-on-error", step)
+        for line in step.splitlines():
+            if "imagetools inspect --raw" in line or "check-base-index.py" in line:
+                self.assertNotRegex(line, r"\|\|", line)
+                self.assertNotRegex(line, r"(^|[;&])\s*(true|:)\s*$", line)
+        self.assertNotIn("set +e", step)
+        self.assertNotIn("set +o pipefail", step)
+
     def test_runs_the_clean_machine_tests(self):
         c = self.jobs.get("install-test", "")
         self.assertIn("ops/install/clean-machine.sh", c)
