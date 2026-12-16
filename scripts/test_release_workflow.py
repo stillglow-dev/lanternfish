@@ -14,7 +14,10 @@ and collects no image sources (a release carries no Docker image: install.sh
 install tests; publishes nothing.
 """
 
+import json
+import pathlib
 import re
+import sys
 import unittest
 from pathlib import Path
 
@@ -123,10 +126,100 @@ class ReleaseWorkflow(unittest.TestCase):
                     "lanternfish-daemon-${VERSION}"):
             self.assertNotIn(bad, code, bad)
 
+    def test_checks_the_base_image_index(self):
+        # R169: install.sh --try builds on the pinned base for the engine's
+        # architecture; the image facts cannot tell (the platform is what
+        # --platform asked for), so the release checks the digest itself.
+        a = self.jobs.get("assemble", "")
+        self.assertIn("docker buildx imagetools inspect --raw", a)
+        self.assertIn("ops/release/check-base-index.py", a)
+        self.assertIn("ops/release/runtime.digest", a)
+        self.assertLess(a.index("check-base-index.py"), a.index("release-manifest.sh assemble --complete"))
+
     def test_runs_the_clean_machine_tests(self):
         c = self.jobs.get("install-test", "")
         self.assertIn("ops/install/clean-machine.sh", c)
         self.assertRegex(c, r"needs: assemble")
+
+
+class BaseIndexCheck(unittest.TestCase):
+    """ops/release/check-base-index.py REF FILE: FILE (the raw bytes of
+    `docker buildx imagetools inspect --raw REF`) must hash to REF's
+    digest and be an index with linux/amd64 and linux/arm64 images."""
+
+    MT_INDEX = "application/vnd.oci.image.index.v1+json"
+    MT_IMAGE = "application/vnd.oci.image.manifest.v1+json"
+
+    def run_check(self, doc, ref_digest=None, raw=None):
+        import hashlib, subprocess, tempfile
+        b = raw if raw is not None else json.dumps(doc).encode()
+        d = ref_digest or "sha256:" + hashlib.sha256(b).hexdigest()
+        with tempfile.TemporaryDirectory() as td:
+            f = pathlib.Path(td) / "raw.json"
+            f.write_bytes(b)
+            return subprocess.run([sys.executable, "-I", str(ROOT / "ops/release/check-base-index.py"),
+                                   "debian:trixie-slim@" + d, str(f)], capture_output=True, text=True)
+
+    def entry(self, arch, variant=None, os_="linux", mt=None):
+        p = {"architecture": arch, "os": os_}
+        if variant:
+            p["variant"] = variant
+        return {"mediaType": mt or self.MT_IMAGE, "digest": "sha256:" + "a" * 64, "size": 1, "platform": p}
+
+    def test_an_index_with_both_passes(self):
+        doc = {"schemaVersion": 2, "mediaType": self.MT_INDEX, "manifests": [
+            self.entry("amd64"), self.entry("unknown", os_="unknown"), self.entry("arm64", "v8"), self.entry("386")]}
+        r = self.run_check(doc)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("linux/amd64", r.stdout)
+        self.assertIn("linux/arm64", r.stdout)
+
+    def test_a_docker_manifest_list_passes(self):
+        mt = "application/vnd.docker.distribution.manifest.v2+json"
+        doc = {"schemaVersion": 2, "mediaType": "application/vnd.docker.distribution.manifest.list.v2+json",
+               "manifests": [self.entry("amd64", mt=mt), self.entry("arm64", "v8", mt=mt)]}
+        self.assertEqual(self.run_check(doc).returncode, 0)
+
+    def test_a_single_arch_digest_fails(self):
+        doc = {"schemaVersion": 2, "mediaType": self.MT_IMAGE, "config": {"digest": "sha256:" + "b" * 64},
+               "layers": []}
+        r = self.run_check(doc)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("not an index", r.stderr)
+
+    def test_an_index_without_arm64_fails(self):
+        doc = {"schemaVersion": 2, "mediaType": self.MT_INDEX, "manifests": [
+            self.entry("amd64"), self.entry("arm", "v7"), self.entry("unknown", os_="unknown")]}
+        r = self.run_check(doc)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("linux/arm64", r.stderr)
+
+    def test_an_index_without_amd64_fails(self):
+        doc = {"schemaVersion": 2, "mediaType": self.MT_INDEX, "manifests": [self.entry("arm64", "v8")]}
+        r = self.run_check(doc)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("linux/amd64", r.stderr)
+
+    def test_an_arm64_entry_of_another_variant_does_not_count(self):
+        doc = {"schemaVersion": 2, "mediaType": self.MT_INDEX, "manifests": [
+            self.entry("amd64"), self.entry("arm64", "v9")]}
+        self.assertEqual(self.run_check(doc).returncode, 1)
+
+    def test_bytes_that_do_not_hash_to_the_digest_fail(self):
+        doc = {"schemaVersion": 2, "mediaType": self.MT_INDEX, "manifests": [self.entry("amd64"), self.entry("arm64")]}
+        r = self.run_check(doc, ref_digest="sha256:" + "0" * 64)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("do not hash", r.stderr)
+
+    def test_a_ref_without_a_digest_fails(self):
+        import subprocess
+        r = subprocess.run([sys.executable, "-I", str(ROOT / "ops/release/check-base-index.py"),
+                            "debian:trixie-slim", "/dev/null"], capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_the_pinned_ref_is_the_one_checked(self):
+        self.assertRegex((ROOT / "ops/release/runtime.digest").read_text().strip(),
+                         r"^debian:trixie-slim@sha256:[0-9a-f]{64}$")
 
 
 if __name__ == "__main__":

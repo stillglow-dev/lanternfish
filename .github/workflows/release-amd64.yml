@@ -17,7 +17,11 @@
 #             (scripts/release-manifest.sh).
 #   macos     the arm64 macOS client on macos-15 (Apple silicon), natively
 #             (ops/release/build-darwin.sh through release.sh).
-#   assemble  the three fragments into release/: assemble --complete, then
+#   assemble  first, the Debian base digest install.sh --try builds on
+#             (ops/release/runtime.digest) must be an index with linux/amd64
+#             and linux/arm64 images (ops/release/check-base-index.py on the
+#             registry's raw bytes); then the three fragments into release/:
+#             assemble --complete, then
 #             verify --complete (every asset, each sha256, each BUILDINFO,
 #             one commit, the quick-start archive read; no image archive:
 #             --complete refuses one). One artifact,
@@ -254,6 +258,12 @@ jobs:
         with:
           pattern: fragment-*
           path: ${{ runner.temp }}/in
+      - name: base image index (ops/release/runtime.digest covers linux/amd64 and linux/arm64)
+        run: |
+          mkdir -p "$RUNNER_TEMP/artifact/logs"
+          REF="$(cat ops/release/runtime.digest)"
+          docker buildx imagetools inspect --raw "$REF" >"$RUNNER_TEMP/base-index.json"
+          python3 -I ops/release/check-base-index.py "$REF" "$RUNNER_TEMP/base-index.json" 2>&1 | tee "$RUNNER_TEMP/artifact/logs/base-index.txt"
       - name: assemble and verify the complete release
         run: |
           IN="$RUNNER_TEMP/in" A="$RUNNER_TEMP/artifact"
