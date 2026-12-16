@@ -881,6 +881,131 @@ fn quickstart_team_overlay_rules() {
     assert!(base.contains("- \"127.0.0.1:${LF_PORT:?LF_PORT is not set}:18765\""));
 }
 
+/// `compose.v6.yaml` (solo `up` on a host with ::1) only adds one more
+/// published port to `net`: the same port on the host's IPv6 loopback,
+/// `[::1]`. No `!override` (compose merges it with `compose.yaml`'s
+/// 127.0.0.1 entry), no other address, service or key. The base file and
+/// the team overlay keep their own rules, so `[::1]` is refused there.
+fn v6_overlay_violations(text: &str) -> Vec<String> {
+    let mut bad = Vec::new();
+    let services = compose_services(text);
+    let names: Vec<&str> = services.iter().map(|(n, _)| n.as_str()).collect();
+    if names != ["net"] {
+        bad.push(format!("the [::1] overlay may name net only: {names:?}"));
+    }
+    let want = [
+        "ports:".to_string(),
+        "- \"[::1]:${LF_PORT:?LF_PORT is not set}:18765\"".to_string(),
+    ];
+    for (_, b) in &services {
+        let lines: Vec<String> = b.iter().map(|l| l.trim().to_string()).collect();
+        if lines != want {
+            bad.push(format!("net in the [::1] overlay: {lines:?}"));
+        }
+    }
+    let top: Vec<&str> = text
+        .lines()
+        .filter(|l| !l.starts_with(' ') && !l.starts_with('#') && !l.trim().is_empty())
+        .collect();
+    if top != ["services:"] {
+        bad.push(format!("the [::1] overlay may hold services only: {top:?}"));
+    }
+    bad
+}
+
+#[test]
+fn quickstart_v6_overlay_rules() {
+    let text = read("ops/quickstart/compose.v6.yaml");
+    let bad = v6_overlay_violations(&text);
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    for (what, from, to) in [
+        ("a replaced port list", "ports:", "ports: !override"),
+        ("every IPv6 address", "\"[::1]:", "\"[::]:"),
+        ("every address", "\"[::1]:", "\"0.0.0.0:"),
+        (
+            "a second port",
+            ":18765\"\n",
+            ":18765\"\n      - \"[::1]:8080:18766\"\n",
+        ),
+        (
+            "another service",
+            "services:\n",
+            "services:\n  lanternfish:\n    privileged: true\n",
+        ),
+        (
+            "a network",
+            "services:\n",
+            "networks:\n  default: {}\nservices:\n",
+        ),
+    ] {
+        assert!(text.contains(from), "{what}: pattern gone");
+        assert!(
+            !v6_overlay_violations(&text.replacen(from, to, 1)).is_empty(),
+            "breaking {what} was not caught"
+        );
+    }
+    // [::1] stays out of the base file and the team overlay.
+    let base = read("ops/quickstart/compose.yaml");
+    let repos = read("ops/quickstart/compose.repos.yaml");
+    let line = "      - \"127.0.0.1:${LF_PORT:?LF_PORT is not set}:18765\"\n";
+    assert!(base.contains(line));
+    let with_v6 = base.replacen(
+        line,
+        &format!("{line}      - \"[::1]:${{LF_PORT:?LF_PORT is not set}}:18765\"\n"),
+        1,
+    );
+    assert!(
+        !quickstart_rule_violations(&with_v6, &repos).is_empty(),
+        "[::1] in compose.yaml was not caught"
+    );
+    let team = read("ops/quickstart/compose.team.yaml");
+    let team_v6 = team.replacen(
+        ":18765\"\n",
+        ":18765\"\n      - \"[::1]:${LF_PORT:?LF_PORT is not set}:18765\"\n",
+        1,
+    );
+    assert!(
+        !team_overlay_violations(&team_v6).is_empty(),
+        "[::1] in compose.team.yaml was not caught"
+    );
+    // The script adds it in solo mode only.
+    let qs = read("ops/quickstart/quickstart.sh");
+    let setup = &qs[qs.find("\nsetup_compose() {").expect("setup_compose")..];
+    let setup = &setup[..setup.find("\n}\n").unwrap()];
+    let team_branch =
+        &setup[setup.find("if [[ $TEAM == 1 ]]; then").unwrap()..setup.find("  else\n").unwrap()];
+    assert!(!team_branch.contains("compose.v6.yaml"), "{setup}");
+    assert!(
+        setup.contains("FILES+=(-f \"$HERE/compose.v6.yaml\")"),
+        "{setup}"
+    );
+}
+
+/// Every compose file the quick start ships has its own rule test above;
+/// a new one must get one before it lands.
+#[test]
+fn every_quickstart_compose_file_has_rules() {
+    const RULED: [&str; 5] = [
+        "compose.yaml",
+        "compose.repos.yaml",
+        "compose.team.yaml",
+        "compose.deploy.yaml",
+        "compose.v6.yaml",
+    ];
+    let mut found: Vec<String> = std::fs::read_dir(root().join("ops/quickstart"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("compose") && n.ends_with(".yaml"))
+        .collect();
+    found.sort();
+    for f in &found {
+        assert!(
+            RULED.contains(&f.as_str()),
+            "ops/quickstart/{f} has no rule test"
+        );
+    }
+}
+
 /// §1.2 (systemd): the service user cannot enter the root-only secrets
 /// directory, so the static token file is named by its credential path, and
 /// the install steps do not check the config as root: the credential exists
