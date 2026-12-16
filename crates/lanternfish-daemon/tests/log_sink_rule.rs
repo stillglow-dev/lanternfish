@@ -6,12 +6,22 @@
 //! nextest each test is a process of its own and a missing lock never
 //! shows; under `cargo test` (the Linux tier) the tests are threads of one
 //! process, and one test's events reach another's reading.
+//!
+//! What it does not see: a read inside a macro (a `macro_rules!` body is no
+//! function, so a test that uses the macro is not taken for a reader); a
+//! reader passed or kept as a function pointer or closure (only a call,
+//! `name(`, makes a caller a reader); a name of the log module imported
+//! under another (`use ...::log::hold as h;`); modules below `tests/` (only
+//! the binaries' roots, `tests/*.rs`, are read).
 
 use std::collections::BTreeSet;
 use std::path::Path;
 
 /// What reads the log.
 const READS: [&str; 4] = ["log::hold(", "log::take_held(", "dup2(", "oplog::set_sink("];
+/// What reads the log when called bare, once a `use` of the log module
+/// (`log::` or `oplog::`) brings it in.
+const IMPORTED: [&str; 3] = ["hold", "take_held", "set_sink"];
 const ALONE: &str = "let _log = log_sink::alone();";
 const SHARED: &str = "let _log = log_sink::shared();";
 
@@ -114,13 +124,18 @@ fn code_only(src: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Each function with a body: name, whether `#[test]` marks it, body. A
+/// Each function with a body: name, whether `#[test]` (or
+/// `#[tokio::test]`) marks it, body. A
 /// function inside another's body (a `Drop` impl in a test) is part of
 /// that body, not one of its own.
 fn functions(code: &str) -> Vec<(String, bool, String)> {
     let b = code.as_bytes();
     let word = |i: usize| i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_');
-    let tests: Vec<usize> = code.match_indices("#[test]").map(|(at, _)| at).collect();
+    let tests: Vec<usize> = code
+        .match_indices("#[test]")
+        .chain(code.match_indices("#[tokio::test"))
+        .map(|(at, _)| at)
+        .collect();
     let mut fns = Vec::new();
     let mut outer = 0..0;
     let mut prev = 0;
@@ -163,7 +178,7 @@ fn functions(code: &str) -> Vec<(String, bool, String)> {
             continue;
         }
         outer = open..close;
-        // `#[test]` between the previous function and this one.
+        // A test attribute between the previous function and this one.
         let test = tests.iter().any(|&t| prev <= t && t < at);
         prev = at;
         fns.push((name, test, code[open + 1..close].to_string()));
@@ -171,21 +186,42 @@ fn functions(code: &str) -> Vec<(String, bool, String)> {
     fns
 }
 
+/// Whether `text` holds `name` as a word (ending with `end`, if given).
+fn has_word(text: &str, name: &str, end: &str) -> bool {
+    let w = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let b = text.as_bytes();
+    text.match_indices(&format!("{name}{end}")).any(|(at, m)| {
+        (at == 0 || !w(b[at - 1]))
+            && (!end.is_empty() || b.get(at + m.len()).is_none_or(|&c| !w(c)))
+    })
+}
+
+/// The names of `IMPORTED` a `use` of the log module brings in.
+fn imported(code: &str) -> Vec<&'static str> {
+    let uses: Vec<&str> = code
+        .split(';')
+        .filter(|s| has_word(s, "use", " ") && s.contains("log::"))
+        .collect();
+    IMPORTED
+        .into_iter()
+        .filter(|n| {
+            uses.iter()
+                .any(|u| has_word(u, n, "") || u.contains("log::*"))
+        })
+        .collect()
+}
+
 /// The rule's breaches in one source file.
 fn breaches(file: &str, src: &str) -> Vec<String> {
     let code = code_only(src);
     let fns = functions(&code);
-    let calls = |body: &str, name: &str| {
-        body.match_indices(&format!("{name}(")).any(|(at, _)| {
-            at == 0 || {
-                let c = body.as_bytes()[at - 1];
-                !(c.is_ascii_alphanumeric() || c == b'_')
-            }
-        })
-    };
+    let calls = |body: &str, name: &str| has_word(body, name, "(");
+    let bare = imported(&code);
     let mut readers: BTreeSet<&str> = fns
         .iter()
-        .filter(|(_, _, body)| READS.iter().any(|r| body.contains(r)))
+        .filter(|(_, _, body)| {
+            READS.iter().any(|r| body.contains(r)) || bare.iter().any(|n| calls(body, n))
+        })
         .map(|(n, _, _)| n.as_str())
         .collect();
     loop {
@@ -299,6 +335,31 @@ fn quiet() {
     // moves fd 2 back makes no reader of a test that calls `drop(x)`.
     let inner = "mod log_sink;\n#[test]\nfn a() {\n    let _log = log_sink::alone();\n    struct R;\n    impl Drop for R {\n        fn drop(&mut self) {\n            unsafe { libc::dup2(3, 2) };\n        }\n    }\n}\n#[test]\nfn b() {\n    let _log = log_sink::shared();\n    drop(1);\n}\n";
     assert_eq!(breaches("g.rs", inner), Vec::<String>::new());
+    // A read through a name imported from the log module, called bare.
+    let imported = "use lanternfish_daemon::log::{hold, take_held};\n#[test]\nfn t() {\n    hold();\n    let _ = take_held();\n}\n";
+    assert_eq!(
+        breaches("h.rs", imported),
+        [
+            "h.rs: reads the log but has no `mod log_sink;`",
+            "h.rs: test t does not start with `let _log = log_sink::alone();`"
+        ]
+    );
+    // A function of the file's own named like one of them reads nothing.
+    let own = "fn hold() {}\n#[test]\nfn t() {\n    hold();\n}\n";
+    assert!(breaches("i.rs", own).is_empty());
+    // A tokio test is a test: it takes the sink as one does.
+    let tokio = ok.replace(
+        "#[test]\nfn reads()",
+        "#[tokio::test(flavor = \"current_thread\")]\nasync fn reads()",
+    );
+    assert_eq!(breaches("j.rs", &tokio), Vec::<String>::new());
+    assert_eq!(
+        breaches(
+            "j.rs",
+            &tokio.replace("    let _log = log_sink::alone();\n", "")
+        ),
+        ["j.rs: test reads does not start with `let _log = log_sink::alone();`"]
+    );
     // Nothing that reads the log: no rule.
     assert!(breaches("f.rs", "#[test]\nfn t() { let s = \"dup2(\"; }\n").is_empty());
 }
