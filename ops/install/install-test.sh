@@ -854,7 +854,11 @@ hand() { # name, sed expression, pattern
   truth "a hand-edited script ($1) wrote nothing" "$(nothing; echo $?)"
 }
 hand "an http:// URL" "s|^  LF_BASE_URL='https://|  LF_BASE_URL='http://|" "not https"
-hand "a fingerprint that is not the key's" "s|^  LF_PUBKEY_FPRS='SHA256:.|  LF_PUBKEY_FPRS='SHA256:x|" "fingerprint"
+# The key is new each run: its fingerprint's first character becomes
+# another (x, or y when it is x already; the edit is never a no-op).
+hand "a fingerprint that is not the key's" "s|^  LF_PUBKEY_FPRS='SHA256:x|  LF_PUBKEY_FPRS='SHA256:y|
+t
+s|^  LF_PUBKEY_FPRS='SHA256:.|  LF_PUBKEY_FPRS='SHA256:x|" "fingerprint"
 hand "one fingerprint for two keys" "s|^  LF_PUBKEY_FPRS='\([^ ]*\) .*'|  LF_PUBKEY_FPRS='\1'|" "fingerprint"
 hand "a bad version" "s|^  LF_VERSION='.*'|  LF_VERSION='0.2.0-x'|" "version"
 hand "a placeholder put back" "s|^  LF_BINARIES='.*'|  LF_BINARIES='@@CLIENT_BINARIES@@'|" "placeholder"
