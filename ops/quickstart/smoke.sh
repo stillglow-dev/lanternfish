@@ -11,9 +11,10 @@
 # plugin is missing, the engine is unreachable, or free space under $HOME
 # is under LF_SMOKE_MIN_FREE_GB (default 30, the floor for an image build).
 # Otherwise, as compose project lf-install (or $LF_SMOKE_PROJECT):
-#  1. snapshot every Docker object that is not ours (the guard); build
-#     lanternfish/daemon:install-smoke unless --image names one
-#     (LF_SMOKE_PROJECT=name changes the project and the built tag);
+#  1. start the guard (below); build lanternfish/daemon:install-smoke
+#     unless --image names one (LF_SMOKE_PROJECT=name changes the project
+#     and the built tag; a built tag already present is refused, never
+#     overwritten);
 #  2. fixtures in a 0700 temp dir (make_fixtures.sh, a working copy whose
 #     own config hides a branch and HEAD from fetches, a repository with no
 #     commits, a symlink, a .git file);
@@ -43,9 +44,9 @@
 #     the others answer), stop and start (the same, with the fetch error);
 #     then that URL alone on a first start (refused). A refusal stops the
 #     containers and prints no token;
-# 10. no pull (the guard); destroy: no volume left (named or anonymous),
-#     the token file and client.toml gone, guard clean, the built tag
-#     removed.
+# 10. destroy: no volume left (named or anonymous), the token file and
+#     client.toml gone; then the guard: nothing of the smoke's left (the
+#     built tag removed), nothing that was there before gone, no pull.
 # --team (R124 slice 3), as compose project lf-team (or $LF_SMOKE_PROJECT),
 # with no code host reachable (--gitlab https://gitlab.invalid: .invalid
 # never resolves, so no host is ever called):
@@ -65,6 +66,38 @@
 #      state directory or config file except lfrg's 0600 token file;
 #  T7. up --team without --name, and with --repos, is refused.
 # Needs lfrg on PATH or LF_SMOKE_LFRG for T3-T5.
+#
+# The guard (ops/quickstart/smoke_guard.py, tested by smoke-guard-test.sh).
+# The Docker engine is shared with other projects, so the guard does not
+# fail on every change. It lists every container, image, volume and network
+# before and after, and records the Docker event stream in between. It
+# fails when anything of the smoke's is left: labelled or named for the
+# project, labelled with this run's id (every direct `docker run` carries
+# lanternfish.smoke.run), a volume one of those containers mounted (the
+# mount event ties an anonymous volume to the smoke), or the built tag. It
+# fails when an object that was there before is gone or a tag moved, when a
+# lanternfish/* image or an image a container of ours ran is pulled, when a
+# container of ours ran an image not present before, and when the event
+# stream is missing, stopped, or (in a run that finished) shows no
+# container of the smoke's. Other differences are NOTE lines.
+# Blind spots: a container, volume or network labelled as another
+# project's (com.docker.compose.project or a *.project label, not
+# lanternfish*) that is removed with a destroy event is only a NOTE, since
+# other projects' CI comes and goes on the same engine and the smoke
+# removes only by its own project, run label, network name and built tag;
+# a pull of an image that no container of ours runs is only a NOTE; the
+# anonymous volume of a container of ours that was created but never
+# started has no mount event, so it is not tied to the smoke (every
+# container here starts); base images the build pulls are not checked (the
+# build may use the network); events in the last second before the stream
+# stops can be missed (none matter: mounts and pulls come before the
+# removals); a mount event the engine drops, or a stream that records
+# nothing in a run that failed before any container started (none started,
+# so none leaked), leaves an anonymous volume untied: a NOTE. An unlabelled
+# object that its owner removes during the run fails the guard: rerun.
+# It refuses to start (exit 2, before any change) for a project named
+# lanternfish-quickstart*, or one that already has a container, volume or
+# network labelled or named for it: its cleanup would remove them.
 #
 # It prints RECORD lines for the status doc: time to the first `listening`,
 # what the sidecar sees as owner of the mounted files, the compose version,
@@ -101,6 +134,11 @@ FREE_GB=$((FREE_KB / 1024 / 1024))
 
 if [[ $TEAM_SMOKE == 1 ]]; then P="${LF_SMOKE_PROJECT:-lf-team}"; else P="${LF_SMOKE_PROJECT:-lf-install}"; fi
 [[ "$P" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || { echo "smoke.sh: LF_SMOKE_PROJECT must be lowercase letters, digits, '-' and '_'" >&2; exit 2; }
+# The cleanup destroys the project: never the quick start's own.
+case "$P" in lanternfish-quickstart*)
+  echo "smoke.sh: refusing project $P: lanternfish-quickstart* is the quick start's own project, which the smoke's cleanup would destroy" >&2
+  exit 2 ;;
+esac
 T_JOURNEY=$SECONDS
 if [[ -z "$IMAGE" ]]; then
   # The built tag is named for the project when LF_SMOKE_PROJECT changes it, so
@@ -109,6 +147,11 @@ if [[ -z "$IMAGE" ]]; then
   BUILT=1
 fi
 case "$IMAGE" in lanternfish/*) ;; *) echo "smoke.sh: only lanternfish/* images" >&2; exit 2 ;; esac
+if [[ $BUILT == 1 ]] && docker image inspect "$IMAGE" >/dev/null 2>&1; then
+  echo "smoke.sh: $IMAGE is already present; the smoke builds and then removes that tag, so it will not overwrite it." >&2
+  echo "smoke.sh: remove it if an earlier smoke left it, or set LF_SMOKE_PROJECT." >&2
+  exit 2
+fi
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/lf-install-smoke.XXXXXX")"
 chmod 0700 "$WORK"
@@ -117,20 +160,48 @@ QS=(/bin/bash "$ROOT/ops/quickstart/quickstart.sh")
 # user's own ~/.config.
 export LF_PROJECT="$P" LF_STATE_DIR="$WORK/state" LF_IMAGE="$IMAGE" LF_WAIT_S=600 XDG_CONFIG_HOME="$WORK/cfg"
 
-snapshot() { # DIR: every Docker object that is not ours
-  docker ps -a --format '{{.ID}} {{.Names}} {{.Image}} {{.State}}' | grep -v " $P-" | sort >"$1/ps" || true
-  docker images --format '{{.Repository}}:{{.Tag}} {{.ID}}' | grep -v '^lanternfish/' | sort >"$1/images" || true
-  docker volume ls -q | grep -v "^${P}_" | sort >"$1/volumes" || true
-  docker network ls --format '{{.Name}}' | grep -v "^${P}_" | sort >"$1/networks" || true
+# ---- the guard (see the header). A run id labels every direct `docker run`.
+RUN_ID="$P-$$-$(date +%s)"
+RUNL=(--label "lanternfish.smoke.run=$RUN_ID")
+G="$WORK/guard"
+GUARD=(python3 -I "$ROOT/ops/quickstart/smoke_guard.py")
+GARGS=(--dir "$G" --project "$P" --image "$IMAGE" --built "$BUILT" --run "$RUN_ID")
+snapshot() { # DIR: every Docker object; a failed listing leaves no file, and the guard then fails
+  mkdir -p "$1"
+  docker ps -a --no-trunc --format '{{.ID}}\t{{.Names}}\t{{.Image}}\t{{.State}}\t{{.Labels}}' >"$1/containers.tmp" &&
+    docker images --no-trunc --format '{{.ID}}\t{{.Repository}}:{{.Tag}}' >"$1/images.tmp" &&
+    docker volume ls --format '{{.Name}}\t{{.Labels}}' >"$1/volumes.tmp" &&
+    docker network ls --no-trunc --format '{{.ID}}\t{{.Name}}\t{{.Labels}}' >"$1/networks.tmp" || return 1
+  local f
+  for f in containers images volumes networks; do mv "$1/$f.tmp" "$1/$f"; done
 }
-mkdir -p "$WORK/before" "$WORK/after"
-snapshot "$WORK/before"
+# The anonymous volumes a container of ours mounted that still exist.
+anon_left() {
+  local vs v
+  vs="$("${GUARD[@]}" our-volumes "${GARGS[@]}")" || fail "the guard's event stream is missing"
+  for v in $vs; do
+    if docker volume inspect "$v" >/dev/null 2>&1; then echo "$v"; fi
+  done
+}
+# Refuse, before anything changes and before the cleanup trap exists, when
+# the project already has objects: the cleanup would remove them, and they
+# may be a real quick start and its data.
+snapshot "$WORK/pre" || { rm -rf "$WORK"; echo "smoke.sh: could not list the Docker objects" >&2; exit 1; }
+rc=0
+FOUND="$("${GUARD[@]}" ours --snap "$WORK/pre" "${GARGS[@]}")" || rc=$?
+if [[ $rc != 0 ]]; then
+  rm -rf "$WORK"
+  echo "smoke.sh: refusing to start: compose project $P already has Docker objects, which the smoke's cleanup would remove:" >&2
+  sed 's/^/  /' <<<"$FOUND" >&2
+  echo "smoke.sh: if an earlier smoke left them, remove them yourself; otherwise set LF_SMOKE_PROJECT to a project that has none." >&2
+  exit 2
+fi
 RECORDS=()
 record() { RECORDS+=("$*"); echo "RECORD: $*"; }
 
 # bash 3.2 (macOS /bin/bash) enters an EXIT trap with $?=0 after a set -u abort and exits 0;
 # `finished` is set as the last line of the normal path so the trap can tell.
-finished=0
+finished=0 STARTED=0
 cleanup() {
   local rc=$?
   set +e
@@ -141,19 +212,26 @@ cleanup() {
   "${QS[@]}" destroy --yes >/dev/null 2>&1
   # Belt and braces: anything still labelled with our project.
   docker ps -aq --filter "label=com.docker.compose.project=$P" | xargs docker rm -f -v >/dev/null 2>&1
+  docker ps -aq --filter "label=lanternfish.smoke.run=$RUN_ID" | xargs docker rm -f -v >/dev/null 2>&1
   docker volume ls -q --filter "label=com.docker.compose.project=$P" | xargs docker volume rm >/dev/null 2>&1
-  docker network rm "${P}_default" >/dev/null 2>&1
+  docker network ls -q --filter "label=com.docker.compose.project=$P" | xargs docker network rm >/dev/null 2>&1
   if [[ $BUILT == 1 ]]; then docker image rm "$IMAGE" >/dev/null 2>&1; fi
-  snapshot "$WORK/after"
-  local changed=0 f
-  for f in ps images volumes networks; do
-    if ! diff -u "$WORK/before/$f" "$WORK/after/$f" >&2; then
-      echo "smoke.sh: GUARD: non-lanternfish Docker $f changed" >&2
+  local changed=0
+  if [[ -n "${EV_PID:-}" ]]; then
+    snapshot "$G/after"
+    sleep 1
+    if ! kill -0 "$EV_PID" 2>/dev/null; then
+      echo "smoke.sh: GUARD: the Docker event stream stopped early: $(head -c 300 "$G/events.err" 2>/dev/null)" >&2
       changed=1
     fi
-  done
-  if [[ $BUILT == 1 ]] && docker image inspect "$IMAGE" >/dev/null 2>&1; then
-    echo "smoke.sh: the built tag $IMAGE is still present" >&2
+    kill "$EV_PID" 2>/dev/null
+    wait "$EV_PID" 2>/dev/null
+    # A run that got as far as starting containers: its stream must show them.
+    "${GUARD[@]}" check "${GARGS[@]}" --min-ours "$([[ $finished == 1 || $STARTED == 1 ]] && echo 1 || echo 0)" >"$G/out" 2>&1 || changed=1
+    grep '^NOTE' "$G/out"
+    grep -v '^NOTE' "$G/out" >&2
+  else
+    echo "smoke.sh: GUARD: not started" >&2
     changed=1
   fi
   rm -rf "$WORK"
@@ -165,6 +243,16 @@ cleanup() {
   exit $rc
 }
 trap cleanup EXIT
+mkdir -p "$G"
+# The engine replays only its last 256 events, and other projects' health
+# checks fill those in minutes, so the stream is recorded live from here.
+docker events --since "$(date +%s)" --format '{{json .}}' \
+  --filter type=container --filter type=volume --filter type=image --filter type=network \
+  --filter event=create --filter event=destroy --filter event=mount --filter event=connect \
+  --filter event=pull --filter event=tag --filter event=untag --filter event=delete \
+  >"$G/events" 2>"$G/events.err" &
+EV_PID=$!
+snapshot "$G/before" || { echo "smoke.sh: GUARD: could not list the Docker objects" >&2; exit 1; }
 
 fail() { echo "smoke.sh: $*" >&2; exit 1; }
 step() { echo "== $*"; }
@@ -201,7 +289,8 @@ if [[ $BUILT == 1 ]]; then
     --load -t "$IMAGE" . >"$WORK/build.log" 2>&1 || { tail -40 "$WORK/build.log" >&2; fail "image build failed"; }
 fi
 docker image inspect "$IMAGE" >/dev/null 2>&1 || fail "$IMAGE is not present"
-DANGLING_BEFORE="$(docker volume ls -q --filter dangling=true | grep -v "^${P}_" | sort || true)"
+# From here on containers start (the guard then needs to see them in its stream).
+STARTED=1
 
 # ---------------------------------------------------------------- --team
 team_smoke() {
@@ -237,7 +326,7 @@ team_smoke() {
   [[ "$("${QS[@]}" fingerprint)" == "$PIN" ]] || fail "fingerprint does not print the banner's pin"
   ! grep -q 'glpat-' "$WORK/up.out" || fail "up printed the sync token"
   local CONF
-  CONF="$(docker run --rm --network none --user 10001:10001 --read-only --tmpfs /var/lib/lanternfish \
+  CONF="$(docker run --rm "${RUNL[@]}" --network none --user 10001:10001 --read-only --tmpfs /var/lib/lanternfish \
     -v "${P}_conf:/c:ro" --entrypoint /bin/cat "$IMAGE" /c/lanternfish.toml)"
   grep -qF "public_url = \"$URL\"" <<<"$CONF" || fail "public_url is not $URL"
   grep -qF 'allowed_hosts = ["127.0.0.1"]' <<<"$CONF" || fail "allowed_hosts is not [127.0.0.1]"
@@ -245,7 +334,7 @@ team_smoke() {
   grep -qF 'base_url = "https://gitlab.invalid"' <<<"$CONF" || fail "no --gitlab host in the config"
   ! grep -q 'glpat-' <<<"$CONF" || fail "the sync token is in the config"
   local GLT
-  GLT="$(docker run --rm --network none --user 10001:10001 --read-only --tmpfs /var/lib/lanternfish \
+  GLT="$(docker run --rm "${RUNL[@]}" --network none --user 10001:10001 --read-only --tmpfs /var/lib/lanternfish \
     -v "${P}_conf:/c:ro" --entrypoint /bin/cat "$IMAGE" /c/secrets/gitlab.token)"
   [[ "$GLT" == glpat-smoke-sync-token-0123456789 ]] || fail "the sync token did not reach init through run -T stdin"
   record "team: --sync-token-file reached quickstart init through 'compose run -T' stdin (in the conf volume, 0600)"
@@ -435,10 +524,12 @@ grep -qF "server = \"$URL\"" "$CFG/client.toml" && grep -qF "token_file = \"$CFG
 ! grep -qF "$TOKEN" "$CFG/client.toml" || fail "the token is in client.toml"
 LFRG="${LF_SMOKE_LFRG:-$(command -v lfrg || true)}"
 if [[ -n "$LFRG" && -x "$LFRG" ]]; then
-  # No LANTERNFISH_* variable, no flag: the config `up` wrote is all there is.
-  OUT="$(env -u LANTERNFISH_TOKEN -u LANTERNFISH_TOKEN_FILE -u LANTERNFISH_SERVER "$LFRG" HttpClient)" || fail "lfrg with no environment failed"
+  # No LANTERNFISH_* variable, no flag: the config `up` wrote (under
+  # XDG_CONFIG_HOME) is all there is. HOME is a throwaway, never the user's.
+  mkdir -m 0700 "$WORK/home"
+  OUT="$(env -u LANTERNFISH_TOKEN -u LANTERNFISH_TOKEN_FILE -u LANTERNFISH_SERVER HOME="$WORK/home" "$LFRG" HttpClient)" || fail "lfrg with no environment failed"
   grep -q '^local/alpha' <<<"$OUT" || fail "lfrg with no environment found nothing: ${OUT:0:200}"
-  LOGIN="$(env -u LANTERNFISH_TOKEN -u LANTERNFISH_TOKEN_FILE -u LANTERNFISH_SERVER "$LFRG" login 2>&1 || true)"
+  LOGIN="$(env -u LANTERNFISH_TOKEN -u LANTERNFISH_TOKEN_FILE -u LANTERNFISH_SERVER HOME="$WORK/home" "$LFRG" login 2>&1 || true)"
   grep -q 'static tokens' <<<"$LOGIN" || fail "lfrg login does not say static tokens: ${LOGIN:0:200}"
   ! grep -q 'pass --issuer' <<<"$LOGIN" || fail "lfrg login still says pass --issuer"
   record "lfrg: worked with no environment variables; login named static tokens"
@@ -510,8 +601,8 @@ REDIRECT="$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' -H "Host: loc
 [[ "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "Host: localhost:$PORT" "$URL/login")" == 400 ]] ||
   fail "a POST with a Host other than public_url's is not 400"
 LOCALHOST="$(curl -s -X POST -H "Host: localhost:$PORT" "$URL/login")"
-grep -qF "$URL/" <<<"$LOCALHOST" || fail "the 400 for localhost does not name $URL/: ${LOCALHOST:0:200}"
-echo "ok  sign-in, search page, file view; wrong token 401; Host localhost: GET 302 to $URL/, POST 400 naming it"
+grep -qF "Open $URL instead." <<<"$LOCALHOST" || fail "the 400 for localhost does not say 'Open $URL instead.': ${LOCALHOST:0:300}"
+echo "ok  sign-in, search page, file view; wrong token 401; Host localhost: GET 302 to $URL/login, POST 400 naming $URL"
 EMPTY="$(search "$TOKEN" HttpClient)"
 [[ " $EMPTY " != *" local/empty "* ]] || fail "unexpected: the empty repository answers"
 record "repository with no commits: not in results; up names it NOT INDEXED (from the daemon's startup_unserved log line); the search page does not (B1)"
@@ -541,7 +632,7 @@ for c in $(dcp ps -aq); do
   done
 done
 echo "ok  only 127.0.0.1 published, only by net; no volume but conf and data mounted"
-PROBE="$(docker run --rm --network "${P}_default" --tmpfs /var/lib/lanternfish --tmpfs /tmp --read-only \
+PROBE="$(docker run --rm "${RUNL[@]}" --network "${P}_default" --tmpfs /var/lib/lanternfish --tmpfs /tmp --read-only \
   --cap-drop ALL --security-opt no-new-privileges --entrypoint /bin/bash "$IMAGE" -c '
   for p in 9418 18766 18765; do
     if (exec 3<>/dev/tcp/net/$p) 2>/dev/null; then echo "open $p"; else echo "closed $p"; fi
@@ -557,7 +648,7 @@ OWN="$(dcp exec -T git stat -c '%u:%g %a' /repos /repos/alpha.git/HEAD | tr '\n'
 record "git sidecar (uid $(id -u):$(id -g) on the host) sees /repos and alpha.git/HEAD as: $OWN"
 
 step "secrets"
-MODES="$(docker run --rm --network none --user 10001:10001 --read-only --tmpfs /var/lib/lanternfish \
+MODES="$(docker run --rm "${RUNL[@]}" --network none --user 10001:10001 --read-only --tmpfs /var/lib/lanternfish \
   -v "${P}_conf:/c:ro" -v "${P}_data:/d:ro" --entrypoint /bin/bash "$IMAGE" -c \
   'stat -c "%n %u %a" /c /c/secrets /c/lanternfish.toml /c/secrets/* /d')"
 echo "$MODES"
@@ -569,7 +660,7 @@ WANT_MODES="/c 10001 700
 /c/secrets/tokens.json 10001 600
 /d 10001 700"
 [[ "$MODES" == "$WANT_MODES" ]] || fail "conf or data owner/mode"
-OPS="$(docker run --rm --network none --user 10001:10001 --read-only --tmpfs /var/lib/lanternfish \
+OPS="$(docker run --rm "${RUNL[@]}" --network none --user 10001:10001 --read-only --tmpfs /var/lib/lanternfish \
   -v "${P}_conf:/c:ro" --entrypoint /bin/cat "$IMAGE" /c/secrets/ops.token)"
 [[ ${#OPS} -eq 43 ]] || fail "ops token shape"
 no_tokens() { # WHAT FILE
@@ -620,9 +711,10 @@ TOKEN="$NEW"
 
 step "down and up"
 "${QS[@]}" down
-# `down` keeps named volumes, and would keep anonymous ones (A2): none.
-LEFT="$(docker volume ls -q --filter dangling=true | grep -v "^${P}_" | sort || true)"
-[[ "$LEFT" == "$DANGLING_BEFORE" ]] || fail "down left an anonymous volume: $(comm -13 <(echo "$DANGLING_BEFORE") <(echo "$LEFT") | tr '\n' ' ')"
+# `down` keeps named volumes, and would keep anonymous ones (A2): none of
+# the volumes our containers mounted is left, apart from conf and data.
+LEFT="$(anon_left)"
+[[ -z "$LEFT" ]] || fail "down left an anonymous volume: $(echo $LEFT)"
 "${QS[@]}" up --repos "$REPOS" --port "$PORT" | tee "$WORK/up2.out"
 [[ "$(token_of "$WORK/up2.out")" == "$TOKEN" ]] || fail "the token changed across down and up"
 grep -q 'sign-in token: kept' "$WORK/up2.out" || fail "init did not keep the token"
@@ -692,8 +784,8 @@ echo "ok  first start and restarts: nothing served is refused; partial names wha
 step "destroy"
 "${QS[@]}" destroy --yes
 [[ -z "$(docker volume ls -q --filter "label=com.docker.compose.project=$P")" ]] || fail "a project volume is left"
-DANGLING_AFTER="$(docker volume ls -q --filter dangling=true | grep -v "^${P}_" | sort || true)"
-[[ "$DANGLING_AFTER" == "$DANGLING_BEFORE" ]] || fail "an anonymous volume was left: $(comm -13 <(echo "$DANGLING_BEFORE") <(echo "$DANGLING_AFTER") | tr '\n' ' ')"
+LEFT="$(anon_left)"
+[[ -z "$LEFT" ]] || fail "an anonymous volume was left: $(echo $LEFT)"
 [[ -z "$(docker ps -aq --filter "label=com.docker.compose.project=$P")" ]] || fail "a container is left"
 [[ ! -e "$XDG_CONFIG_HOME/lanternfish/quickstart-$P.token" && ! -e "$XDG_CONFIG_HOME/lanternfish/client.toml" ]] ||
   fail "destroy left the token file or client.toml"
