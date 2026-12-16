@@ -69,6 +69,9 @@
 #      and accepts the whole printed line (review M-1); lfrg then answers;
 #  T4. `lfrg hello` shows only the member's repositories: needs a host
 #      fixture (LF_SMOKE_TEAM_GITLAB, not built yet): SKIP, recorded;
+#  T0. a solo up on the same project first (refused over an unreachable
+#      URL, after init wrote the solo conf); T1's up --team over it makes
+#      a new certificate and ops token and leaves no sign-in token;
 #  T8. stop and start: the member's lfrg whoami works before and after,
 #      and the certificate is the same;
 #  T5. a UI session signed in with the member's token is dropped by
@@ -345,6 +348,20 @@ team_smoke() {
   ! grep -q 'glpat-' "$WORK/t7.out" "$WORK/t7b.out" || fail "a refusal printed the sync token"
   echo "ok  refused"
 
+  step "T0: a solo quick start on this project first"
+  # Over an unreachable URL: init writes the solo conf (certificate, sign-in
+  # and ops tokens), then up refuses an index that serves nothing.
+  if "${QS[@]}" up --url https://127.0.0.1:9/none.git --port "$PORT" >"$WORK/t0.out" 2>&1; then
+    cat "$WORK/t0.out"; fail "the solo up over an unreachable URL went on"
+  fi
+  local SOLOPIN SOLOOPS
+  SOLOPIN="$(sed -n 's/.*; certificate: new \(sha256\/[0-9a-f]\{64\}\)$/\1/p' "$WORK/t0.out" | head -1)"
+  [[ -n "$SOLOPIN" ]] || { cat "$WORK/t0.out"; fail "the solo up made no certificate"; }
+  SOLOOPS="$(docker run --rm "${RUNL[@]}" --network none --user 10001:10001 --read-only --tmpfs /var/lib/lanternfish \
+    -v "${P}_conf:/c:ro" --entrypoint /bin/cat "$IMAGE" /c/secrets/ops.token)"
+  [[ ${#SOLOOPS} -eq 43 ]] || fail "the solo conf has no ops token"
+  echo "ok  solo conf in place ($SOLOPIN)"
+
   step "T1: up --team --name 127.0.0.1 (port $PORT)"
   "${QS[@]}" up --team --name 127.0.0.1 --port "$PORT" \
     --gitlab https://gitlab.invalid --sync-token-file "$WORK/gl.token" | tee "$WORK/up.out"
@@ -355,6 +372,16 @@ team_smoke() {
   [[ -n "$PIN" ]] || fail "no pin in the banner"
   [[ "$("${QS[@]}" fingerprint)" == "$PIN" ]] || fail "fingerprint does not print the banner's pin"
   ! grep -q 'glpat-' "$WORK/up.out" || fail "up printed the sync token"
+  # Solo to team: nothing of the solo sign-in is kept.
+  [[ "$PIN" != "$SOLOPIN" ]] || fail "--team kept the solo certificate"
+  local SECRETS_LS TEAMOPS
+  SECRETS_LS="$(docker run --rm "${RUNL[@]}" --network none --user 10001:10001 --read-only --tmpfs /var/lib/lanternfish \
+    -v "${P}_conf:/c:ro" --entrypoint /bin/ls "$IMAGE" /c/secrets)"
+  ! grep -qx 'signin.token' <<<"$SECRETS_LS" || fail "--team kept the solo sign-in token"
+  TEAMOPS="$(docker run --rm "${RUNL[@]}" --network none --user 10001:10001 --read-only --tmpfs /var/lib/lanternfish \
+    -v "${P}_conf:/c:ro" --entrypoint /bin/cat "$IMAGE" /c/secrets/ops.token)"
+  [[ "$TEAMOPS" != "$SOLOOPS" ]] || fail "--team kept the solo ops token"
+  record "team: up --team over a solo quick start made a new certificate and ops token; no sign-in token left"
   local CONF
   CONF="$(docker run --rm "${RUNL[@]}" --network none --user 10001:10001 --read-only --tmpfs /var/lib/lanternfish \
     -v "${P}_conf:/c:ro" --entrypoint /bin/cat "$IMAGE" /c/lanternfish.toml)"
