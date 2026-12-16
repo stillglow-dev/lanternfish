@@ -20,7 +20,9 @@
 # end HOME must hold exactly what it held at the start, names and the
 # content of every file (the test's own repository removed first); empty
 # standard directories (.local, .local/bin, .local/share, .local/state,
-# .config, .cache) are listed but allowed. Shell start-up files (.profile,
+# .config, .cache) are listed but allowed, and so are BuildKit's
+# ~/.docker/.token_seed and .token_seed.lock (docker_own), by name, when
+# --try built with buildx. Shell start-up files (.profile,
 # .bashrc, .zshrc) are made first when HOME has none, so an edit of one
 # shows. TMPDIR (or /tmp) must hold at the end what it held at the start
 # (the installer stages its downloads there). With
@@ -79,11 +81,13 @@ snap_docker() { # OUT: fails when a listing fails (an empty list is not taken fo
 # the start) and the build cache. Prints the notes and any other
 # difference; fails on a difference, or when docker cannot answer.
 docker_left() {
-  dl_bid=$(docker image inspect --format '{{.Id}}' "$3" 2>&1) && dl_rc=0 || dl_rc=$?
-  if [ "$dl_rc" != 0 ]; then
-    case "$dl_bid" in
+  # (docker prints an empty line on standard output for an image it does
+  # not hold: only standard error is read for the answer.)
+  if ! dl_bid=$(docker image inspect --format '{{.Id}}' "$3" 2>/dev/null); then
+    dl_err=$(docker image inspect --format '{{.Id}}' "$3" 2>&1 >/dev/null)
+    case "$dl_err" in
       "Error response from daemon: No such image: $3" | "Error: No such image: $3") dl_bid="" ;;
-      *) echo "could not tell whether the base image $3 is there: $dl_bid"; return 1 ;;
+      *) echo "could not tell whether the base image $3 is there: $dl_err"; return 1 ;;
     esac
   fi
   dl_keep=""
@@ -101,6 +105,22 @@ docker_left() {
   fi
   diff "$1" "$2" | grep '^[<>] ' | grep -vxF "${dl_keep:-x}" >"$1.left" || :
   [ ! -s "$1.left" ] || { cat "$1.left"; return 1; }
+}
+# docker_own LOG ENTRY: whether ENTRY (a line of snap_home, new at the end)
+# is one of the files Docker itself writes in ~/.docker when --try's build
+# runs on buildx (LOG: that run's output): BuildKit's registry token seed
+# and its lock, made the first time a build pulls from a registry, whose
+# place is docker's config directory (the installer moves buildx's own
+# state out of HOME with BUILDX_CONFIG; it cannot move these without
+# replacing your docker configuration), and the ~/.docker directory that
+# holds them. By name, and only when a buildx build ran.
+docker_own() {
+  grep -q '^lanternfish-install: builder:      buildx' "$1" 2>/dev/null &&
+    grep -q '^lanternfish-install: building      lanternfish/daemon:' "$1" || return 1
+  case "$2" in
+    ./.docker | "./.docker/.token_seed  cksum "* | "./.docker/.token_seed.lock  cksum "*) return 0 ;;
+  esac
+  return 1
 }
 lfrg="$HOME/.local/bin/lfrg"
 
@@ -180,6 +200,7 @@ while IFS= read -r p; do
     done
     if [ "$inner_ok" = 1 ]; then echo "note: empty directory left: ~/${p#./}"; continue; fi
   fi
+  if docker_own "$L/3.log" "$p"; then q=${p%%  cksum *}; echo "note: Docker's own file left: ~/${q#./} (BuildKit's registry token seed: the buildx build pulled)"; continue; fi
   echo "$p" >>"$L/left"
 done <"$L/new"
 LC_ALL=C comm -23 "$L/home.before" "$L/home.after" | sed 's/^/removed: /' >>"$L/left"

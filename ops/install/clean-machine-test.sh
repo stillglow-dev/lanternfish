@@ -138,6 +138,8 @@ run --release "$TMP/good" --throwaway-key
 check "no mode: refused" 2 "$rc" "$out" "host or container"
 run --release "$TMP/good" --throwaway-key container plan9
 check "container: an unknown distribution is refused" 2 "$rc" "$out" "debian or ubuntu"
+run --release "$TMP/good" --throwaway-key host --buildx
+check "host: --buildx (a container's builder) is refused" 2 "$rc" "$out" "--buildx is for container mode"
 run --release "$TMP/no-such" --throwaway-key host
 check "no release directory: refused" 2 "$rc" "$out" "MANIFEST"
 
@@ -155,13 +157,26 @@ EOF
 chmod 755 "$TMP/fakebin/docker"
 out="$(PATH="$TMP/fakebin:$PATH" bash "$CM" --release "$TMP/good" --throwaway-key host --try 2>&1 </dev/null)"; rc=$?
 check "host --try: docker image inspect failing other than with No such image is refused" 2 "$rc" "$out" "could not tell whether lanternfish/daemon:0.4.0 is loaded.*permission denied"
+# As docker 29 does: an empty line on standard output, the answer on standard
+# error. "No such image" is a clean engine: the run goes on to the next check.
+cat >"$TMP/fakebin/docker" <<'EOF'
+#!/bin/sh
+case "$1 $2" in
+  "version "* | "version") echo 29.1.3 ;;
+  "image inspect") eval "ref=\${$#}"; echo; echo "Error response from daemon: No such image: $ref" >&2; exit 1 ;;
+  "ps -a") echo "fake: no containers listed" >&2; exit 1 ;;
+  *) exit 0 ;;
+esac
+EOF
+out="$(PATH="$TMP/fakebin:$PATH" bash "$CM" --release "$TMP/good" --throwaway-key host --try 2>&1 </dev/null)"; rc=$?
+check "host --try: No such image with an empty line on standard output is a clean engine (the next check runs)" 2 "$rc" "$out" "could not list Docker's containers"
 
 # The steps' Docker comparison at the end of a --try run.
 STEPS="$ROOT/ops/install/clean-machine-steps.sh"
 cat >"$TMP/fakebin/docker" <<'EOF'
 #!/bin/sh
 case "$1 $2" in
-  "image inspect") eval "ref=\${$#}"; [ -n "${FAKE_BASE_ID:-}" ] || { echo "Error response from daemon: No such image: $ref" >&2; exit 1; }
+  "image inspect") eval "ref=\${$#}"; [ -n "${FAKE_BASE_ID:-}" ] || { echo; echo "Error response from daemon: No such image: $ref" >&2; exit 1; }
     case "$FAKE_BASE_ID" in sha256:*) echo "$FAKE_BASE_ID" ;; *) echo "$FAKE_BASE_ID" >&2; exit 1 ;; esac ;;
   "buildx version") [ -z "${FAKE_NO_BUILDX:-}" ] || { echo "docker: unknown command: docker buildx" >&2; exit 1; }; echo "github.com/docker/buildx v0.30.1" ;;
   "builder du") [ -z "${FAKE_NO_BUILDX:-}" ] || { echo "docker: unknown command: docker builder du" >&2; exit 1; }; printf 'ID  RECLAIMABLE  SIZE  LAST ACCESSED
@@ -213,6 +228,34 @@ NOBX=1 dleft "$BID" "sha256:aaaa" "sha256:aaaa $BID sha256:eeee"
 check "steps, Docker: no buildx: an intermediate image left still fails" 1 "$rc" "$out" "^> sha256:eeee"
 dleft "permission denied" "sha256:aaaa" "sha256:aaaa"
 check "steps, Docker: a base-image check that fails other than with No such image fails" 1 "$rc" "$out" "could not tell whether the base image"
+
+# The steps' HOME comparison: Docker's own files in ~/.docker, allowed by
+# name, and only when --try built with buildx.
+printf 'lanternfish-install: builder:      buildx, the engine'"'"'s own builder (default, driver docker)\nlanternfish-install: building      lanternfish/daemon:0.4.0 for linux/arm64\n' >"$TMP/bx.log"
+printf 'lanternfish-install: builder:      the classic builder (docker build): buildx is not installed\nlanternfish-install: building      lanternfish/daemon:0.4.0 for linux/arm64\n' >"$TMP/classic.log"
+printf 'lanternfish-install: builder:      buildx, the engine'"'"'s own builder (default, driver docker)\nlanternfish-install: note: lanternfish/daemon:0.4.0 is already in this Docker engine\n' >"$TMP/nobuild.log"
+own() { # LOG ENTRY
+  out="$(sh -c '
+    eval "$(awk '"'"'/^docker_own\(\) \{$/ { p = 1 } p { print } p && /^}$/ { exit }'"'"' "$1")"
+    command -v docker_own >/dev/null 2>&1 || { echo "no docker_own in clean-machine-steps.sh"; exit 9; }
+    docker_own "$2" "$3"' own "$STEPS" "$1" "$2" 2>&1)"; rc=$?
+}
+own "$TMP/bx.log" "./.docker/.token_seed  cksum 123-36"
+check "steps, HOME: a buildx build: ~/.docker/.token_seed is Docker's own" 0 "$rc" "$out" ""
+own "$TMP/bx.log" "./.docker/.token_seed.lock  cksum 0-0"
+check "steps, HOME: ... and its .lock" 0 "$rc" "$out" ""
+own "$TMP/bx.log" "./.docker"
+check "steps, HOME: ... and the ~/.docker directory" 0 "$rc" "$out" ""
+own "$TMP/bx.log" "./.docker  cksum 1-1"
+check "steps, HOME: a file named ~/.docker is not" 1 "$rc" "$out" ""
+own "$TMP/bx.log" "./.docker/buildx"
+check "steps, HOME: buildx's state (~/.docker/buildx) is not allowed" 1 "$rc" "$out" ""
+own "$TMP/bx.log" "./.docker/config.json  cksum 1-2"
+check "steps, HOME: another file in ~/.docker is not allowed" 1 "$rc" "$out" ""
+own "$TMP/classic.log" "./.docker/.token_seed  cksum 123-36"
+check "steps, HOME: the classic builder: the token seed is not allowed" 1 "$rc" "$out" ""
+own "$TMP/nobuild.log" "./.docker/.token_seed  cksum 123-36"
+check "steps, HOME: no build ran: the token seed is not allowed" 1 "$rc" "$out" ""
 
 echo "clean-machine-test.sh: $CHECKS checks, $FAILS failed"
 [ "$FAILS" = 0 ]

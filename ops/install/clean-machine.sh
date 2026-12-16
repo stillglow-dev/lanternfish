@@ -3,7 +3,7 @@
 #
 #   ops/install/clean-machine.sh --release DIR [KEYS] host [--try]
 #   ops/install/clean-machine.sh --release DIR [KEYS] container debian|ubuntu
-#       [--platform linux/amd64|linux/arm64] [--no-try]
+#       [--platform linux/amd64|linux/arm64] [--buildx] [--no-try]
 #
 # DIR    a release directory: MANIFEST and the files it lists (a workflow
 #        artifact's release/, or release-finish.sh's OUT/release), with
@@ -42,7 +42,9 @@
 #            for the test repository). --platform runs the container (and
 #            so the client) for another architecture under emulation; the
 #            engine, and so the image the installer picks, stays the
-#            machine's own. Every container and volume is named
+#            machine's own. The box has no buildx, so --try builds with the
+#            classic builder; --buildx also gives it docker:cli's buildx
+#            plugin, so --try builds with buildx. Every container and volume is named
 #            lfcm-<pid>-<n>-* and removed at the end; the pulled images
 #            (pinned by digest below) stay.
 #
@@ -63,7 +65,7 @@ UBUNTU=ubuntu:24.04@sha256:71ce974fca8456629225ce15108a7d8907a5a24da3afc1d45936d
 
 die2() { echo "clean-machine.sh: $*" >&2; exit 2; }
 usage() { awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; }
-REL="" AS="" THROW=0 MODE="" DISTRO="" TRY="" PLATFORM=""
+REL="" AS="" THROW=0 MODE="" DISTRO="" TRY="" PLATFORM="" BUILDX=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --release) [[ $# -ge 2 ]] || die2 "--release needs a directory"; REL="$2"; shift ;;
@@ -72,6 +74,7 @@ while [[ $# -gt 0 ]]; do
     --try) TRY=1 ;;
     --no-try) TRY=0 ;;
     --platform) [[ $# -ge 2 ]] || die2 "--platform needs linux/amd64 or linux/arm64"; PLATFORM="$2"; shift ;;
+    --buildx) BUILDX=1 ;;
     -h|--help) usage; exit 0 ;;
     host) [[ -z "$MODE" ]] || die2 "one mode only"; MODE=host ;;
     container)
@@ -85,6 +88,7 @@ done
 case "$DISTRO" in ''|debian|ubuntu) ;; *) die2 "container: debian or ubuntu, not $DISTRO" ;; esac
 case "$PLATFORM" in ''|linux/amd64|linux/arm64) ;; *) die2 "--platform: linux/amd64 or linux/arm64" ;; esac
 [[ "$MODE" == container || -z "$PLATFORM" ]] || die2 "--platform is for container mode"
+[[ "$MODE" == container || "$BUILDX" == 0 ]] || die2 "--buildx is for container mode"
 [[ "$MODE" == host || "$TRY" != 1 ]] || die2 "--try is the default in container mode (--no-try to skip it)"
 [[ "$MODE" == container || "$TRY" != 0 ]] || die2 "--no-try is for container mode (host runs --try only when asked)"
 [[ -n "$TRY" ]] || { if [[ "$MODE" == container ]]; then TRY=1; else TRY=0; fi; }
@@ -189,7 +193,9 @@ if [[ "$MODE" == host ]]; then
     # Loaded, not loaded, or unknown: an inspect that fails for any reason
     # but "No such image" is not taken for a clean engine (the steps
     # remove that name at the end).
-    if ierr="$(docker image inspect --format '{{.Id}}' "lanternfish/daemon:$V" 2>&1)"; then
+    # (Standard error only: docker prints an empty line on standard output
+    # for an image it does not hold.)
+    if ierr="$(docker image inspect --format '{{.Id}}' "lanternfish/daemon:$V" 2>&1 >/dev/null)"; then
       die2 "not a clean machine: lanternfish/daemon:$V is already loaded (run without --try here)"
     fi
     case "$ierr" in
@@ -219,7 +225,7 @@ case "$DISTRO" in debian) IMG="$DEBIAN" ;; ubuntu) IMG="$UBUNTU" ;; esac
 ENGINE_ARCH="$(docker version --format '{{.Server.Arch}}')" || die2 "the Docker engine does not answer"
 case "$ENGINE_ARCH" in amd64|arm64) ;; *) die2 "engine architecture $ENGINE_ARCH (amd64 or arm64 only)" ;; esac
 PLATFORM="${PLATFORM:-linux/$ENGINE_ARCH}"
-echo "clean-machine.sh: container $DISTRO ($PLATFORM), engine linux/$ENGINE_ARCH, release $V, $([[ "$TRY" == 1 ]] && echo "with --try" || echo "client only")"
+echo "clean-machine.sh: container $DISTRO ($PLATFORM), engine linux/$ENGINE_ARCH, release $V, $([[ "$TRY" == 1 ]] && echo "with --try" || echo "client only")$([[ "$BUILDX" == 1 ]] && echo ", buildx" || echo ", no buildx (the classic builder)")"
 dk() { docker "$@" >>"$W/setup.log" 2>&1 || { tail -30 "$W/setup.log" >&2; die2 "setup failed: docker $1 $2"; }; }
 MADE_VOLUMES="$N-home $N-run"
 dk volume create "$N-home"
@@ -244,16 +250,18 @@ dk create --platform "$PLATFORM" --name "$N-cli" "$CLI"
 mkdir -p "$W/cli"
 dk cp "$N-cli:/usr/local/bin/docker" "$W/cli/docker"
 dk cp "$N-cli:/usr/local/libexec/docker/cli-plugins/docker-compose" "$W/cli/docker-compose"
+[[ "$BUILDX" == 0 ]] || dk cp "$N-cli:/usr/local/libexec/docker/cli-plugins/docker-buildx" "$W/cli/docker-buildx"
 dk rm -f "$N-cli"
 dk exec "$N-box" mkdir -p /usr/local/libexec/docker/cli-plugins /usr/local/lib/lfcm
 dk cp "$W/cli/docker" "$N-box:/usr/local/bin/docker"
 dk cp "$W/cli/docker-compose" "$N-box:/usr/local/libexec/docker/cli-plugins/docker-compose"
+[[ "$BUILDX" == 0 ]] || dk cp "$W/cli/docker-buildx" "$N-box:/usr/local/libexec/docker/cli-plugins/docker-buildx"
 dk cp "$STEPS" "$N-box:/usr/local/lib/lfcm/steps.sh"
 dk cp "$W/ca/cert.pem" "$N-box:/usr/local/lib/lfcm/ca.pem"
 dk exec "$N-box" sh -c '
   set -e
   chown -R root:root /usr/local/bin/docker /usr/local/libexec/docker /usr/local/lib/lfcm
-  chmod 755 /usr/local/bin/docker /usr/local/libexec/docker/cli-plugins/docker-compose
+  chmod 755 /usr/local/bin/docker /usr/local/libexec/docker/cli-plugins/*
   chmod 644 /usr/local/lib/lfcm/steps.sh /usr/local/lib/lfcm/ca.pem
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq
