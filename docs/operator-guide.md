@@ -73,7 +73,7 @@ ops/quickstart/quickstart.sh up --url-file urls.txt # one URL per line, # commen
 
 `up` also prints two lines to paste: a `claude mcp add --transport http lanternfish http://127.0.0.1:<port>/mcp --header "Authorization: Bearer …"` line (Claude Code keeps the token in its own user config; after `rotate-token`, run `claude mcp remove lanternfish` and paste the new line) and a `curl` that lists the server's tools. It writes `~/.config/lanternfish/client.toml` (`server` and `token_file`) and a 0600 token file `quickstart-<project>.token` beside it, so `lfrg hello` works at once. A `client.toml` that `up` did not write is never touched; `up` then prints the `LANTERNFISH_SERVER` and `LANTERNFISH_TOKEN_FILE` to set instead. `rotate-token` rewrites the token file and `destroy` removes it (and the `client.toml` it wrote). `lfrg login` is for OIDC servers; against the quick start it says the server uses static tokens and names the token file and the environment variable.
 
-If the default image is not loaded, `up` looks in `~/.local/share/lanternfish/images` (or `LF_IMAGE_DIR`) for `lanternfish-daemon-<version>-<arch>.tar.gz` with its `IMAGE-SHA256SUMS`, and loads a private copy of it with `docker load` only when that copy's sha256 matches its line there; any other case is a refusal that says why, and nothing is pulled. The check is against the sums file, not of the sums file: compare `IMAGE-SHA256SUMS` with values you received over a separate authenticated channel first (release signing is R7; the sums are unsigned until then). `up` prints the loaded image's commit, and says so when it is not the checkout's.
+If the default image is not loaded, `up` looks in `~/.local/share/lanternfish/images` (or `LF_IMAGE_DIR`) for `lanternfish-daemon-<version>-<arch>.tar.gz` with its `IMAGE-SHA256SUMS`, and loads a private copy of it with `docker load` only when that copy's sha256 matches its line there; any other case is a refusal that says why, and nothing is pulled. The check is against the sums file, not of the sums file: compare `IMAGE-SHA256SUMS` with values you received over a separate authenticated channel first, or with a signed `MANIFEST` (§1.1). The installer's `--try` (§1.1) places the archive with its line taken from the signed `MANIFEST`. `up` prints the loaded image's commit, and says so when it is not the checkout's.
 
 | Command | Does |
 |---|---|
@@ -242,7 +242,45 @@ The output directory holds:
 sha256sum -c SHA256SUMS
 ```
 
-Release signing is not built: the checksum comparison is the only integrity check.
+**The signed MANIFEST.** A release lists its files in `MANIFEST` (first line `lanternfish-release <version>`, then one `<sha256>  <name>` line per file) and signs that one file: `MANIFEST.sig` is an SSH signature (`ssh-keygen -Y`, OpenSSH 8.1 or newer, already on macOS and most Linux systems) by `release@lanternfish.io` in the namespace `lanternfish-release`, made by hand with an offline key (`scripts/release-sign.sh`). The release keys, a primary and a backup, are the lines of `ops/release/allowed_signers`. **It lists no key yet: until it does, no release is signed and comparing checksums with published values is the only integrity check.** Take the key line from a source other than the one that gave you the files (this repository, the release notes, the project's site) and compare its fingerprint (`ssh-keygen -l -f` of the key) in two of them. Then, online or air-gapped, in the directory that holds the files:
+
+```bash
+# allowed_signers holds the published line, for example:
+# release@lanternfish.io namespaces="lanternfish-release,lanternfish-installer" ssh-ed25519 AAAA...
+ssh-keygen -Y verify -f allowed_signers -I release@lanternfish.io \
+  -n lanternfish-release -s MANIFEST.sig < MANIFEST
+head -1 MANIFEST                                  # lanternfish-release <the version you expect>
+sed 1d MANIFEST | sha256sum -c --ignore-missing   # macOS: shasum -a 256 -c --ignore-missing
+```
+
+`Good "lanternfish-release" signature for release@lanternfish.io` and `OK` for each file you carry mean those files are the release's. Read the version line yourself: an older release's manifest verifies too. (busybox `sha256sum` has no `--ignore-missing`: keep only the lines of the files you have, `sed 1d MANIFEST | grep -E '  (file1|file2)$' | sha256sum -c`.)
+
+**The installer.** `ops/install/install.sh.in` is the template of the release's `install.sh`; `scripts/release-installer.sh --version <version> --out install.sh` fills it for one release (the version, the release's download URL, the keys of `ops/release/allowed_signers` with their fingerprints, and the client binary `lfrg`) and refuses a missing or malformed value. The unfilled template refuses to run.
+
+```bash
+sh install.sh                    # the client: lfrg, for this user
+sh install.sh --try ~/code       # the client, then the quick start (§1.0) on ~/code
+sh install.sh --dry-run --try ~/code   # what it would download, check and write
+sh install.sh --uninstall
+```
+
+Piped from a download (`... | sh -s -- --try ~/code`) it behaves the same: it reads nothing from its input and asks nothing. It downloads `MANIFEST` and `MANIFEST.sig` over HTTPS only, verifies the signature with the keys written into the script, requires the manifest's version line to be the script's own version, then downloads each archive it needs and requires its sha256 to be the manifest's. An archive it extracts (the client, the quick start) must list only plain files and directories under its one top directory (no absolute path, no `..`, no link or device) before it is extracted, and it is checked again after. Nothing is installed until every download has passed; there is no unsigned fallback and no flag that skips a check. It runs as you, never as root (`--allow-root` overrides that refusal, and nothing needs it), uses no `sudo`, edits no shell start-up file, and makes no other network call: no update check, no reporting.
+
+- **The client** goes to `~/.local/share/lanternfish/client/<version>/`, with links in `~/.local/bin` (`--bin-dir DIR` for another place). An existing file or a link it did not make is refused, never replaced. A newer installed version is refused (`--allow-downgrade`).
+- **`--try DIR`** also installs the quick start (`~/.local/share/lanternfish/quickstart/<version>/`), places the image archive for **the Docker engine's architecture** (not the shell's) in `~/.local/share/lanternfish/images/` with its `IMAGE-SHA256SUMS` line taken from the signed manifest, writes the command `~/.local/bin/lanternfish-quickstart` (a small script that runs the installed `quickstart.sh`), and runs `lanternfish-quickstart up --repos DIR` (`--port N` to choose the port). The quick start's own loader then checks the archive against that line and runs `docker load`; nothing is pulled. Before any download it checks Docker (the compose plugin; Docker Desktop, or Engine 28.0 or later), the engine's architecture, `bash`, `DIR`, free space (1 GB in your home and temporary directories, and 8 GB in a local engine's data directory; on Docker Desktop the quick start checks that after loading) and the port, and it says that it will load a Docker image. If an image named `lanternfish/daemon:<version>` is already loaded, the quick start uses it and not the verified archive; the installer says so.
+- **Which docker.** The installer resets `PATH` to the system directories for everything it runs, except docker: it takes the first `docker` in an absolute directory of your own `PATH` (an empty or relative entry, which would mean the current directory, is skipped), refuses it if it or its directory is writable by other users, prints its path, and gives the quick start only that program, through a link of its own placed before the system directories. Your docker is the one you already run; the installer adds no other program from outside the system directories.
+- **Re-running** is safe: what is installed and matches is kept, the image archive is checked again rather than downloaded, and `up` runs again. A run that stops part way leaves a temporary directory that is removed on exit, or (if killed outright) staging directories the next run removes; each file is put in place by one rename.
+- **`--uninstall`** removes the links, `lanternfish-quickstart`, `~/.local/share/lanternfish/client` and `quickstart`, and the image archives the installer placed (with their `IMAGE-SHA256SUMS` lines; archives you put there yourself stay). While a quick start is still set up it removes nothing: its containers, index and token live in Docker, and `lanternfish-quickstart destroy --yes` is what removes them, so run that first. The loaded image stays in Docker (`docker image rm lanternfish/daemon:<version>`).
+
+**To read the script before running it,** download it, compare it with the copy published for the release, and read it; when the release publishes `install.sh.sig` (signed in the separate namespace `lanternfish-installer`, so a script signature can never pass as a manifest signature or the reverse), check it with the same `allowed_signers` line:
+
+```bash
+ssh-keygen -Y verify -f allowed_signers -I release@lanternfish.io \
+  -n lanternfish-installer -s install.sh.sig < install.sh
+sh install.sh --dry-run --try ~/code
+```
+
+A script piped straight from a web page is only as trustworthy as that page: the signature protects every file the script downloads, not the script itself.
 
 **Requirements on the host:**
 - Linux, x86_64 or aarch64. The release build runs natively per platform (`--platform`); it has been exercised on linux/arm64 only so far.
@@ -430,7 +468,7 @@ A deployment uses the same image as the quick start (§1.0), with a config you w
    - **The release tarball with its `SHA256SUMS`** (§1.1). It includes `ops/quickstart/`. The quick-start archive (`lanternfish-quickstart-<version>.tar.gz`, §1.1) holds the same quick-start files on their own.
    - **On the target,** Docker Engine 28.0 or later (Linux) or Docker Desktop, with the compose plugin. The files use `--wait`, `network_mode: service:`, `service_completed_successfully` and `pull_policy: never`; they were run with Compose 5.0.2.
 
-   There, run `shasum -a 256 -c SHA256SUMS` and `shasum -a 256 -c IMAGE-SHA256SUMS` (or `sha256sum -c`), then `docker load -i lanternfish-daemon-<version>-<arch>.tar.gz`. Comparing the checksums with the published values is the only integrity check: release signing is not built (R7), so `MANIFEST` and the sums files are unsigned until signing is built. A sums file that travels next to the archive proves nothing: whoever can swap one can swap the other.
+   There, run `shasum -a 256 -c SHA256SUMS` and `shasum -a 256 -c IMAGE-SHA256SUMS` (or `sha256sum -c`), then `docker load -i lanternfish-daemon-<version>-<arch>.tar.gz`. Comparing the checksums with the published values is the only integrity check until releases are signed: once `ops/release/allowed_signers` lists the release key, verify `MANIFEST.sig` and then the files against `MANIFEST` as §1.1 shows, which needs no network. A sums file that travels next to the archive proves nothing: whoever can swap one can swap the other.
 
    **Hand-off.** The sender computes the sha256 of the image archive and of `MANIFEST` (`sha256sum <file>` on Linux, `shasum -a 256 <file>` on macOS) and sends those two values over a separate authenticated channel (a call, or a message in an account the recipient already trusts), never in the same transfer as the files. The recipient checks both values before `docker load`, then records `docker image inspect --format '{{.Id}}'` of the loaded image.
 10. **Monitoring.** `/readyz` and `/metrics` on the operator listener, with a token (§3.2, §9.2).
