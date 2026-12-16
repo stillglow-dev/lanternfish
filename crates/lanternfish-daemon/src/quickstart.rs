@@ -894,13 +894,19 @@ pub fn init(opts: &InitOpts, scan_input: &mut dyn Read) -> Result<InitSummary> {
     // own TLS one, whichever init wrote it) is not kept.
     let was_solo_tls = solo_tls_config(&opts.conf);
     let now = lanternfish_scm::model::UnixMillis::now().0;
-    let new_cert = ensure_solo_cert(&secrets, now)?;
+    // Renewal is decided first and the tokens are rotated before the new
+    // certificate is written: a run that stops in between leaves the old
+    // certificate, which the next run renews again, with new tokens.
+    let new_cert = solo_cert_due(&secrets, now)?;
     let rotate = opts.rotate_token || new_cert || !was_solo_tls;
     let (token, new_token) = ensure_token(&secrets, SIGNIN_TOKEN, rotate)?;
     ensure_token(&secrets, OPS_TOKEN, rotate)?;
     // Derived from the sign-in token on every run, so the pair never
     // disagrees after an interrupted run.
     replace(&secrets, TOKENS_JSON, tokens_json(&token).as_bytes())?;
+    if new_cert {
+        ensure_cert(&secrets, SOLO_NAME, true, now)?;
+    }
 
     // Validate the config with the secret paths where this process wrote
     // them (review amendment A9), then write the real one.
@@ -944,12 +950,13 @@ fn solo_tls_config(conf: &Path) -> bool {
             .unwrap_or(false)
 }
 
-/// The solo certificate: kept when it was made for [`SOLO_NAME`] and has
-/// at least [`RENEW_DAYS`] left, else made anew (a validity that cannot be
-/// read counts as ended). A team project's conf (a certificate for another
-/// name, or an enrollment key, which solo `init` never writes) is refused
-/// before anything is written. `true` when the certificate is new.
-fn ensure_solo_cert(secrets: &Path, now_ms: i64) -> Result<bool> {
+/// Whether the solo certificate must be made anew. It is kept only when it
+/// was made for [`SOLO_NAME`], is valid now with at least [`RENEW_DAYS`]
+/// left (a validity that cannot be read counts as ended), and its key
+/// reads and belongs to it. A team project's conf (a certificate for
+/// another name, or an enrollment key, which solo `init` never writes) is
+/// refused before anything is written.
+fn solo_cert_due(secrets: &Path, now_ms: i64) -> Result<bool> {
     let kept_name = || {
         fs::read_to_string(secrets.join(TLS_NAME))
             .map(|n| n.trim_end().to_string())
@@ -973,13 +980,24 @@ fn ensure_solo_cert(secrets: &Path, now_ms: i64) -> Result<bool> {
         if name.as_deref() != Some(SOLO_NAME) {
             return Err(team(name));
         }
-        let left_ok = crate::selfcert::leaf_not_after_s(&secrets.join(TLS_CERT))
-            .is_ok_and(|end| end.saturating_mul(1000) - now_ms >= RENEW_DAYS * DAY_MS);
-        if left_ok {
+        let valid_ok =
+            crate::selfcert::leaf_validity_s(&secrets.join(TLS_CERT)).is_ok_and(|(start, end)| {
+                start.saturating_mul(1000) <= now_ms
+                    && end.saturating_mul(1000) - now_ms >= RENEW_DAYS * DAY_MS
+            });
+        let pair_ok = || {
+            crate::tls::server_config(&crate::config::TlsConfig {
+                cert_file: secrets.join(TLS_CERT),
+                key_file: secrets.join(TLS_KEY),
+                client_ca_file: None,
+            })
+            .is_ok()
+        };
+        if valid_ok && pair_ok() {
             return Ok(false);
         }
     }
-    ensure_cert(secrets, SOLO_NAME, true, now_ms)
+    Ok(true)
 }
 
 /// The lines `init` prints: every skipped entry (escaped), then a summary.
@@ -1695,6 +1713,14 @@ pub fn init_team(opts: &InitOpts, team: &TeamOpts, input: &mut dyn Read) -> Resu
 
     check_private_dir("--conf", &opts.conf)?;
     let secrets = opts.conf.join(SECRETS_DIR);
+    // A solo quick start's conf (its config, its sign-in token, or secrets
+    // without an enrollment key; also after a switch to team that stopped
+    // part way, since the config and the sign-in token go last): nothing
+    // of its sign-in survives the switch. The ops token, the certificate
+    // and its key are made anew.
+    let from_solo = solo_tls_config(&opts.conf)
+        || lstat(&secrets.join(SIGNIN_TOKEN)).is_ok()
+        || (lstat(&secrets).is_ok() && lstat(&secrets.join(ENROLL_KEY)).is_err());
     let have_secrets = match lstat(&secrets) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => return Err(e).with_context(|| format!("reading {}", secrets.display())),
@@ -1739,7 +1765,7 @@ pub fn init_team(opts: &InitOpts, team: &TeamOpts, input: &mut dyn Read) -> Resu
         for (n, b) in &files {
             replace(&st, n, b)?;
         }
-        ensure_token(&st, OPS_TOKEN, false)?;
+        ensure_token(&st, OPS_TOKEN, from_solo)?;
         // No shared sign-in token in team mode (OD3's kept raw token does
         // not exist here): the token file is empty, everyone is enrolled.
         match fs::remove_file(st.join(SIGNIN_TOKEN)) {
@@ -1748,7 +1774,7 @@ pub fn init_team(opts: &InitOpts, team: &TeamOpts, input: &mut dyn Read) -> Resu
         }
         replace(&st, TOKENS_JSON, br#"{"tokens":[]}"#)?;
         ensure_enroll_key(&st)?;
-        let new_cert = ensure_cert(&st, &team.name, team.rotate_cert, now)?;
+        let new_cert = ensure_cert(&st, &team.name, team.rotate_cert || from_solo, now)?;
 
         // Validate with the paths this process wrote to (review amendment
         // A9). In the one-shot the conf volume is mounted at the daemon's
@@ -2689,6 +2715,83 @@ mod tests {
         assert_ne!(token(&c).unwrap(), t5);
         relocated(&c).check_startup_files().unwrap();
         crate::tls::server_config(relocated(&c).serve.tls.as_ref().unwrap()).unwrap();
+    }
+
+    /// A renewal that stops part way still ends in a new token: the tokens
+    /// are rotated before the certificate is replaced, so a run that stops
+    /// before the tokens leaves the old certificate, which the next run
+    /// renews again (with a new token).
+    #[test]
+    fn an_interrupted_renewal_still_rotates_the_token() {
+        let (_d, c) = conf_dir();
+        let scan = report(&[("api", false)]);
+        run_init(&opts(&c), &scan).unwrap();
+        let secrets = c.join("secrets");
+        let now = lanternfish_scm::model::UnixMillis::now().0;
+        ensure_cert(&secrets, SOLO_NAME, true, now - 797 * DAY_MS).unwrap();
+        let (t0, p0) = (token(&c).unwrap(), pin_of(&c));
+        // The sign-in token cannot be written: the run stops there.
+        fs::remove_file(secrets.join(SIGNIN_TOKEN)).unwrap();
+        fs::create_dir_all(secrets.join(SIGNIN_TOKEN).join("x")).unwrap();
+        assert!(run_init(&opts(&c), &scan).is_err());
+        assert_eq!(
+            pin_of(&c),
+            p0,
+            "the certificate was replaced before the tokens"
+        );
+        // The old token comes back (as if the stop had come after the
+        // certificate under the old order); the next run must rotate it.
+        fs::remove_dir_all(secrets.join(SIGNIN_TOKEN)).unwrap();
+        fs::write(secrets.join(SIGNIN_TOKEN), &t0).unwrap();
+        fs::set_permissions(
+            secrets.join(SIGNIN_TOKEN),
+            fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let s = run_init(&opts(&c), &scan).unwrap();
+        assert!(s.new_token && s.new_cert);
+        assert_ne!(token(&c).unwrap(), t0);
+        assert_ne!(pin_of(&c), p0);
+    }
+
+    /// A certificate that is not valid yet (made with the clock ahead) is
+    /// renewed, and so is a key that is damaged or not the certificate's.
+    #[test]
+    fn an_unusable_certificate_or_key_is_renewed() {
+        let (_d, c) = conf_dir();
+        let scan = report(&[("api", false)]);
+        run_init(&opts(&c), &scan).unwrap();
+        let secrets = c.join("secrets");
+        let now = lanternfish_scm::model::UnixMillis::now().0;
+        let usable = |c: &Path| {
+            relocated(c).check_startup_files().unwrap();
+            crate::tls::server_config(relocated(c).serve.tls.as_ref().unwrap()).unwrap();
+        };
+
+        ensure_cert(&secrets, SOLO_NAME, true, now + 10 * DAY_MS).unwrap();
+        let (t, p) = (token(&c).unwrap(), pin_of(&c));
+        let s = run_init(&opts(&c), &scan).unwrap();
+        assert!(
+            s.new_cert && s.new_token,
+            "a certificate not valid yet was kept"
+        );
+        assert_ne!((token(&c).unwrap(), pin_of(&c)), (t, p));
+        usable(&c);
+
+        for bad_key in [
+            b"not a key".to_vec(),
+            crate::selfcert::generate(SOLO_NAME, now / 1000)
+                .unwrap()
+                .key_pem
+                .into_bytes(),
+        ] {
+            fs::write(secrets.join(TLS_KEY), &bad_key).unwrap();
+            let (t, p) = (token(&c).unwrap(), pin_of(&c));
+            let s = run_init(&opts(&c), &scan).unwrap();
+            assert!(s.new_cert && s.new_token, "an unusable key was kept");
+            assert_ne!((token(&c).unwrap(), pin_of(&c)), (t, p));
+            usable(&c);
+        }
     }
 
     #[test]

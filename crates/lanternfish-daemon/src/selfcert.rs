@@ -236,9 +236,13 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 }
 
 /// A UTCTime or GeneralizedTime (`…Z`, whole seconds) as Unix seconds.
+/// Anything but ASCII digits before the `Z` is unreadable.
 fn read_time(tag: u8, body: &[u8]) -> Option<i64> {
     let s = std::str::from_utf8(body).ok()?;
     let s = s.strip_suffix('Z')?;
+    if !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let (year, rest) = match tag {
         0x17 if s.len() == 12 => {
             let yy: i64 = s[..2].parse().ok()?;
@@ -265,6 +269,11 @@ fn read_time(tag: u8, body: &[u8]) -> Option<i64> {
 
 /// A certificate's `notAfter` as Unix seconds, read from its DER.
 pub fn not_after_s(der: &[u8]) -> Result<i64> {
+    validity_s(der).map(|(_, end)| end)
+}
+
+/// A certificate's `(notBefore, notAfter)` as Unix seconds.
+pub fn validity_s(der: &[u8]) -> Result<(i64, i64)> {
     let bad = || anyhow!("the certificate's validity could not be read");
     let (_, cert, _) = read_tlv(der).filter(|t| t.0 == 0x30).ok_or_else(bad)?;
     let (_, tbs, _) = read_tlv(cert).filter(|t| t.0 == 0x30).ok_or_else(bad)?;
@@ -282,15 +291,21 @@ pub fn not_after_s(der: &[u8]) -> Result<i64> {
     }
     let (tag, validity, _) = read_tlv(rest).ok_or_else(bad)?;
     ensure!(tag == 0x30, bad());
-    let (_, _, r) = read_tlv(validity).ok_or_else(bad)?;
+    let (tag, t, r) = read_tlv(validity).ok_or_else(bad)?;
+    let start = read_time(tag, t).ok_or_else(bad)?;
     let (tag, t, _) = read_tlv(r).ok_or_else(bad)?;
-    read_time(tag, t).ok_or_else(bad)
+    Ok((start, read_time(tag, t).ok_or_else(bad)?))
 }
 
 /// The `notAfter` of the leaf (first) certificate of a PEM file.
 pub fn leaf_not_after_s(cert_file: &Path) -> Result<i64> {
+    leaf_validity_s(cert_file).map(|(_, end)| end)
+}
+
+/// The `(notBefore, notAfter)` of the leaf certificate of a PEM file.
+pub fn leaf_validity_s(cert_file: &Path) -> Result<(i64, i64)> {
     let certs = crate::tls::read_certs("cert_file", cert_file)?;
-    not_after_s(certs[0].as_ref())
+    validity_s(certs[0].as_ref())
 }
 
 // ------------------------------------------------------------------ PEM
@@ -354,6 +369,16 @@ mod tests {
         assert_eq!(tlv(0x04, &[0; 3]), vec![0x04, 3, 0, 0, 0]);
         assert_eq!(&tlv(0x04, &[0; 200])[..3], &[0x04, 0x81, 200]);
         assert_eq!(&tlv(0x04, &[0; 300])[..4], &[0x04, 0x82, 0x01, 0x2C]);
+    }
+
+    /// A time that is not plain ASCII digits is unreadable (the
+    /// certificate then counts as damaged): never a panic, never a sign.
+    #[test]
+    fn odd_times_are_unreadable() {
+        assert_eq!(read_time(0x17, "2\u{e9}345678901Z".as_bytes()), None);
+        assert_eq!(read_time(0x18, "200\u{e9}123123595Z".as_bytes()), None);
+        assert_eq!(read_time(0x18, b"+0501231235959Z"), None);
+        assert_eq!(read_time(0x17, b"+51231235959Z"), None);
     }
 
     #[test]

@@ -749,6 +749,84 @@ fn refused_team_init_changes_nothing() {
     assert_eq!(quickstart::fingerprint(&conf).unwrap(), s.pin);
 }
 
+/// A solo quick start's conf, as this version's solo `init` writes it.
+fn solo(conf: &Path, data: &Path) {
+    let o = InitOpts {
+        urls: vec!["https://git.example.test/team/api.git".into()],
+        ..opts(conf, data)
+    };
+    quickstart::init(&o, &mut std::io::empty()).unwrap();
+}
+
+fn secret(conf: &Path, name: &str) -> Vec<u8> {
+    std::fs::read(conf.join("secrets").join(name)).unwrap()
+}
+
+/// Solo to team works as before the solo certificate existed: team init
+/// makes its own certificate for --name (127.0.0.1 included) and nothing
+/// of the solo sign-in survives: sign-in token, ops token, certificate,
+/// key. Also after a switch that stopped part way. Team to solo stays
+/// refused.
+#[test]
+fn solo_to_team_replaces_every_solo_secret() {
+    for name in [NAME, "127.0.0.1"] {
+        let (_d, conf, data) = conf_dir();
+        solo(&conf, &data);
+        let (pin, ops, key) = (
+            quickstart::fingerprint(&conf).unwrap(),
+            secret(&conf, "ops.token"),
+            secret(&conf, "tls.key"),
+        );
+        let team = TeamOpts {
+            name: name.into(),
+            ..gitlab_team()
+        };
+        let s = init(&conf, &data, &team, &[("gitlab.token", GL_TOKEN)]).unwrap();
+        assert!(s.new_cert, "--name {name}");
+        assert_ne!(s.pin, pin, "--name {name}: the solo certificate was kept");
+        assert_ne!(
+            secret(&conf, "ops.token"),
+            ops,
+            "--name {name}: the solo ops token was kept"
+        );
+        assert_ne!(
+            secret(&conf, "tls.key"),
+            key,
+            "--name {name}: the solo key was kept"
+        );
+        assert_eq!(secret(&conf, "tls.name"), format!("{name}\n").into_bytes());
+        assert!(!conf.join("secrets/signin.token").exists());
+        let e = format!(
+            "{:#}",
+            quickstart::init(
+                &InitOpts {
+                    urls: vec!["https://git.example.test/team/api.git".into()],
+                    ..opts(&conf, &data)
+                },
+                &mut std::io::empty()
+            )
+            .unwrap_err()
+        );
+        assert!(e.contains("team quick start's certificate"), "{e}");
+    }
+
+    // Stopped part way: the enrollment key and the team's tokens.json are
+    // in, the solo certificate, key, ops and sign-in tokens and config are
+    // still there. The next team init still replaces them all.
+    let (_d, conf, data) = conf_dir();
+    solo(&conf, &data);
+    let (pin, ops) = (
+        quickstart::fingerprint(&conf).unwrap(),
+        secret(&conf, "ops.token"),
+    );
+    private(&conf.join("secrets/enroll.key"), &[7u8; 32]);
+    private(&conf.join("secrets/tokens.json"), br#"{"tokens":[]}"#);
+    let s = init(&conf, &data, &gitlab_team(), &[("gitlab.token", GL_TOKEN)]).unwrap();
+    assert!(s.new_cert && s.pin != pin);
+    assert_ne!(secret(&conf, "ops.token"), ops);
+    assert!(!conf.join("secrets/signin.token").exists());
+}
+
 /// Review LOW-4: a host file may not name the quick start's own secrets
 /// as a host credential (the daemon would send them to the host).
 #[test]
