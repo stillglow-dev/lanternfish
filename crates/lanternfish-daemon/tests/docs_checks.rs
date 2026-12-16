@@ -59,7 +59,8 @@ fn write_secret(p: &Path, body: &str) {
 
 /// Each guide config, relocated: `/var/lib/lanternfish` and the secret
 /// directories move under a temp dir, every `file:` secret and the static
-/// token file are created `0600`; then `Config::load` (parse + validate).
+/// token file are created `0600`, and a `[serve.tls]` gets a self-signed
+/// certificate and key; then `Config::load` (parse + validate).
 #[test]
 fn operator_guide_configs_parse() {
     let blocks = fenced(&guide(), "toml");
@@ -93,6 +94,14 @@ fn operator_guide_configs_parse() {
         }
         if let Some(t) = &c.auth.static_tokens {
             write_secret(t, "{\"tokens\": []}\n");
+        }
+        // A config with in-process TLS gets a real certificate and key at
+        // its paths (the quick start's own kind).
+        if let Some(t) = &c.serve.tls {
+            let now = lanternfish_scm::model::UnixMillis::now().0 / 1000;
+            let cert = lanternfish_daemon::selfcert::generate("127.0.0.1", now).unwrap();
+            write_secret(&t.cert_file, &cert.cert_pem);
+            write_secret(&t.key_file, &cert.key_pem);
         }
         let path = dir.path().join("lanternfish.toml");
         std::fs::write(&path, &text).unwrap();
