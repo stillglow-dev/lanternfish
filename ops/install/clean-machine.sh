@@ -186,10 +186,19 @@ if [[ "$MODE" == host ]]; then
   if [[ "$TRY" == 1 ]]; then
     D="$(command -v docker)"
     docker version >/dev/null 2>&1 || die2 "the Docker engine does not answer"
-    if docker image inspect "lanternfish/daemon:$V" >/dev/null 2>&1; then
+    # Loaded, not loaded, or unknown: an inspect that fails for any reason
+    # but "No such image" is not taken for a clean engine (the steps
+    # remove that name at the end).
+    if ierr="$(docker image inspect --format '{{.Id}}' "lanternfish/daemon:$V" 2>&1)"; then
       die2 "not a clean machine: lanternfish/daemon:$V is already loaded (run without --try here)"
     fi
-    left="$( { docker ps -a --format '{{.Names}}'; docker volume ls --format '{{.Name}}'; docker network ls --format '{{.Name}}'; } | grep '^lanternfish-quickstart' || true)"
+    case "$ierr" in
+      "Error response from daemon: No such image: lanternfish/daemon:$V" | "Error: No such image: lanternfish/daemon:$V") ;;
+      *) die2 "could not tell whether lanternfish/daemon:$V is loaded: docker image inspect gave '$ierr'" ;;
+    esac
+    dls="$(docker ps -a --format '{{.Names}}' && docker volume ls --format '{{.Name}}' && docker network ls --format '{{.Name}}')" ||
+      die2 "could not list Docker's containers, volumes and networks: $dls"
+    left="$(printf '%s\n' "$dls" | grep '^lanternfish-quickstart' || true)"
     [[ -z "$left" ]] || die2 "not a clean machine: Docker holds a quick start ($(echo $left)); run without --try here"
     upath="$(dirname "$D"):$upath"
     # The temporary HOME has no docker config: name the engine the caller uses.

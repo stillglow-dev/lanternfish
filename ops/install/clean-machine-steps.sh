@@ -26,7 +26,11 @@
 # (the installer stages its downloads there). With
 # TRY, the Docker engine must also hold what it held at the start once the
 # image lanternfish/daemon:VERSION, which uninstall leaves by design, is
-# removed (the caller checked it was not loaded before).
+# removed (the caller checked it was not loaded before), with two named
+# exceptions --try's local build leaves by design: the Debian base image
+# the installer pins (LF_BASE_IMAGE in the install.sh served), when the
+# build pulled it, and the build cache (its size from docker builder du).
+# Anything else fails, and so does a docker command that does not answer.
 set -u
 [ "$#" = 3 ] || { echo "usage: clean-machine-steps.sh BASE VERSION TRY" >&2; exit 2; }
 base=$1 v=$2 try=$3
@@ -61,18 +65,42 @@ snap_home() {
   done)
 }
 snap_tmp() { find "$tmpd" -mindepth 1 -maxdepth 1 ! -path "$L" -print 2>/dev/null | LC_ALL=C sort; }
-snap_docker() {
-  echo "containers"; docker ps -aq --no-trunc | LC_ALL=C sort
-  echo "volumes"; docker volume ls -q | LC_ALL=C sort
-  echo "networks"; docker network ls -q --no-trunc | LC_ALL=C sort
-  echo "images"; docker images -aq --no-trunc | LC_ALL=C sort -u
+snap_docker() { # OUT: fails when a listing fails (an empty list is not taken for a clean one)
+  { echo "containers"; docker ps -aq --no-trunc >"$L/snap.part" 2>&1 && LC_ALL=C sort "$L/snap.part" &&
+    echo "volumes" && docker volume ls -q >"$L/snap.part" 2>&1 && LC_ALL=C sort "$L/snap.part" &&
+    echo "networks" && docker network ls -q --no-trunc >"$L/snap.part" 2>&1 && LC_ALL=C sort "$L/snap.part" &&
+    echo "images" && docker images -aq --no-trunc >"$L/snap.part" 2>&1 && LC_ALL=C sort -u "$L/snap.part"; } >"$1" ||
+    { cat "$L/snap.part" >>"$1"; return 1; }
+}
+# docker_left BEFORE AFTER BASE-REF: what the engine holds now that it did
+# not hold at the start (or the reverse), less what --try's local build
+# leaves by design, each named: the base image (when it was not there at
+# the start) and the build cache. Prints the notes and any other
+# difference; fails on a difference, or when docker cannot answer.
+docker_left() {
+  dl_bid=$(docker image inspect --format '{{.Id}}' "$3" 2>&1) && dl_rc=0 || dl_rc=$?
+  if [ "$dl_rc" != 0 ]; then
+    case "$dl_bid" in
+      "Error response from daemon: No such image: $3" | "Error: No such image: $3") dl_bid="" ;;
+      *) echo "could not tell whether the base image $3 is there: $dl_bid"; return 1 ;;
+    esac
+  fi
+  dl_keep=""
+  if [ -n "$dl_bid" ] && ! grep -qxF "$dl_bid" "$1"; then
+    dl_keep="> $dl_bid"
+    echo "note: the Debian base image the build pulled stays: $3 ($dl_bid)"
+  fi
+  dl_du=$(docker builder du 2>&1) || { echo "could not read the build cache (docker builder du): $dl_du"; return 1; }
+  echo "note: the build cache stays: $(printf '%s\n' "$dl_du" | awk '$1 == "Total:" { print $2 }') in all (docker builder du)"
+  diff "$1" "$2" | grep '^[<>] ' | grep -vxF "${dl_keep:-x}" >"$1.left" || :
+  [ ! -s "$1.left" ] || { cat "$1.left"; return 1; }
 }
 lfrg="$HOME/.local/bin/lfrg"
 
 if [ "$try" = 1 ]; then
   docker version >"$L/docker.txt" 2>&1 && docker compose version >>"$L/docker.txt" 2>&1 ||
     { bad "docker and its compose plugin answer" "$L/docker.txt"; exit 1; }
-  snap_docker >"$L/docker.before"
+  snap_docker "$L/docker.before" || { bad "docker lists its containers, volumes, networks and images" "$L/docker.before"; exit 1; }
 fi
 for f in .profile .bashrc .zshrc; do
   [ -e "$HOME/$f" ] || [ -L "$HOME/$f" ] ||
@@ -167,11 +195,16 @@ if [ "$try" = 1 ]; then
   else
     bad "lanternfish/daemon:$v was loaded by --try"
   fi
-  snap_docker >"$L/docker.after"
-  if diff "$L/docker.before" "$L/docker.after" >"$L/docker.diff" 2>&1; then
-    ok "nothing left in Docker (containers, volumes, networks, images)"
+  base_ref=$(sed -n "s/^ *LF_BASE_IMAGE='\([^']*\)'\$/\1/p" "$L/install.sh")
+  if [ "$(printf '%s\n' "$base_ref" | grep -c .)" != 1 ]; then
+    bad "the install.sh served names one base image (LF_BASE_IMAGE)"
+  elif ! snap_docker "$L/docker.after"; then
+    bad "docker lists its containers, volumes, networks and images" "$L/docker.after"
+  elif docker_left "$L/docker.before" "$L/docker.after" "$base_ref" >"$L/docker.diff" 2>&1; then
+    cat "$L/docker.diff"
+    ok "nothing left in Docker but the base image and the build cache (containers, volumes, networks, images)"
   else
-    bad "nothing left in Docker (containers, volumes, networks, images)" "$L/docker.diff"
+    bad "nothing left in Docker but the base image and the build cache (containers, volumes, networks, images)" "$L/docker.diff"
   fi
 fi
 rm -rf "$L"

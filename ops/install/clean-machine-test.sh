@@ -6,8 +6,12 @@
 # edits an existing shell start-up file, leaves a directory in TMPDIR, or
 # leaves an empty ~/.config/lanternfish (the quick start's own directory).
 # A release with no MANIFEST.sig is refused unless --throwaway-key is
-# given. Everything is local: throwaway keys and certificate, a server on
-# 127.0.0.1, a temporary HOME.
+# given. host --try is refused when docker cannot say whether the image is
+# loaded. The steps' Docker comparison (docker_left, cut out of
+# clean-machine-steps.sh) runs against a fake docker: the Debian base
+# image the build pulled and the build cache are named and allowed,
+# anything else fails. Everything is local: throwaway keys and
+# certificate, a server on 127.0.0.1, a temporary HOME.
 #
 # Needs python3, openssl, /usr/bin/curl and /usr/bin/ssh-keygen.
 set -uo pipefail
@@ -44,8 +48,8 @@ check() { # name, wanted exit, got exit, output, pattern the output must hold
 
 # mkrel.py OUT VERSION LFRG: a release with the three client archives
 # (bin/lfrg is the shell script LFRG, %V% replaced by the version), the
-# quick-start archive and the image archives as names only (the client
-# path does not read them), and an unsigned MANIFEST.
+# quick-start archive as a name only (the client path does not read it),
+# and an unsigned MANIFEST. No image archive: a release carries none.
 cat >"$TMP/mkrel.py" <<'EOF'
 import gzip, hashlib, io, os, sys, tarfile
 out, ver, lfrg = sys.argv[1], sys.argv[2], sys.argv[3].replace("%V%", sys.argv[2]).encode()
@@ -69,8 +73,7 @@ for tg in ("aarch64-apple-darwin", "x86_64-unknown-linux-musl", "aarch64-unknown
     top = "lanternfish-client-%s-%s" % (ver, tg)
     targz(os.path.join(out, top + ".tar.gz"), top, {"bin/lfrg": (lfrg, 0o755), "LICENSE": (b"l\n", 0o644)})
     names.append(top + ".tar.gz")
-for n in ("lanternfish-quickstart-%s.tar.gz" % ver, "lanternfish-daemon-%s-amd64.tar.gz" % ver,
-          "lanternfish-daemon-%s-arm64.tar.gz" % ver):
+for n in ("lanternfish-quickstart-%s.tar.gz" % ver,):
     with open(os.path.join(out, n), "wb") as f:
         f.write(n.encode())
     names.append(n)
@@ -137,6 +140,74 @@ run --release "$TMP/good" --throwaway-key container plan9
 check "container: an unknown distribution is refused" 2 "$rc" "$out" "debian or ubuntu"
 run --release "$TMP/no-such" --throwaway-key host
 check "no release directory: refused" 2 "$rc" "$out" "MANIFEST"
+
+# host --try: an engine that cannot say whether the image is loaded is not
+# taken for a clean one (its image could be removed at the end).
+mkdir -p "$TMP/fakebin"
+cat >"$TMP/fakebin/docker" <<'EOF'
+#!/bin/sh
+case "$1 $2" in
+  "version "* | "version") echo 29.1.3 ;;
+  "image inspect") echo "permission denied while trying to connect to the docker API at unix:///var/run/docker.sock" >&2; exit 1 ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod 755 "$TMP/fakebin/docker"
+out="$(PATH="$TMP/fakebin:$PATH" bash "$CM" --release "$TMP/good" --throwaway-key host --try 2>&1 </dev/null)"; rc=$?
+check "host --try: docker image inspect failing other than with No such image is refused" 2 "$rc" "$out" "could not tell whether lanternfish/daemon:0.4.0 is loaded.*permission denied"
+
+# The steps' Docker comparison at the end of a --try run.
+STEPS="$ROOT/ops/install/clean-machine-steps.sh"
+cat >"$TMP/fakebin/docker" <<'EOF'
+#!/bin/sh
+case "$1 $2" in
+  "image inspect") eval "ref=\${$#}"; [ -n "${FAKE_BASE_ID:-}" ] || { echo "Error response from daemon: No such image: $ref" >&2; exit 1; }
+    case "$FAKE_BASE_ID" in sha256:*) echo "$FAKE_BASE_ID" ;; *) echo "$FAKE_BASE_ID" >&2; exit 1 ;; esac ;;
+  "builder du") printf 'ID  RECLAIMABLE  SIZE  LAST ACCESSED
+x   true         42MB  now
+Shared:  0B
+Private: 42MB
+Reclaimable: 42MB
+Total:   42MB
+' ;;
+  *) exit 3 ;;
+esac
+EOF
+BASE=debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+BID=sha256:bbbb000000000000000000000000000000000000000000000000000000000000
+snap() { printf 'containers
+c1
+volumes
+networks
+n1
+images
+'; printf '%s
+' "$@"; }
+dleft() { # FAKE_BASE_ID, then the images before and after (space separated)
+  local bid="$1" b="$2" a="$3"
+  # shellcheck disable=SC2086
+  snap $b >"$TMP/d.before"
+  # shellcheck disable=SC2086
+  snap $a >"$TMP/d.after"
+  out="$(FAKE_BASE_ID="$bid" PATH="$TMP/fakebin:/usr/bin:/bin" sh -c '
+    eval "$(awk '"'"'/^docker_left\(\) \{$/ { p = 1 } p { print } p && /^}$/ { exit }'"'"' "$1")"
+    command -v docker_left >/dev/null 2>&1 || { echo "no docker_left in clean-machine-steps.sh"; exit 9; }
+    docker_left "$2" "$3" "$4"' dleft "$STEPS" "$TMP/d.before" "$TMP/d.after" "$BASE" 2>&1)"; rc=$?
+}
+dleft "$BID" "sha256:aaaa" "sha256:aaaa $BID"
+check "steps, Docker: the base image the build pulled is allowed" 0 "$rc" "$out" "base image the build pulled stays.*$BASE ($BID)"
+check "steps, Docker: and the build cache is named, with its size" 0 "$rc" "$out" "build cache stays: 42MB in all"
+dleft "$BID" "sha256:aaaa" "sha256:aaaa $BID sha256:cccc"
+check "steps, Docker: another image left fails, and is named" 1 "$rc" "$out" "^> sha256:cccc"
+dleft "$BID" "sha256:aaaa $BID" "sha256:aaaa $BID"
+check "steps, Docker: a base image there at the start: nothing to name" 0 "$rc" "$out" "build cache"
+check "steps, Docker: ... and not called pulled" 0 "$rc" "$(grep -c 'base image the build pulled' <<<"$out")" "^0\$"
+dleft "" "sha256:aaaa" "sha256:aaaa sha256:dddd"
+check "steps, Docker: an image left that is not the base fails" 1 "$rc" "$out" "^> sha256:dddd"
+dleft "$BID" "sha256:aaaa $BID" "sha256:aaaa"
+check "steps, Docker: an image removed fails too" 1 "$rc" "$out" "^< $BID"
+dleft "permission denied" "sha256:aaaa" "sha256:aaaa"
+check "steps, Docker: a base-image check that fails other than with No such image fails" 1 "$rc" "$out" "could not tell whether the base image"
 
 echo "clean-machine-test.sh: $CHECKS checks, $FAILS failed"
 [ "$FAILS" = 0 ]
