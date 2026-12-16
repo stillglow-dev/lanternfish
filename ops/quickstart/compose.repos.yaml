@@ -59,8 +59,15 @@ services:
     depends_on:
       net:
         condition: service_started
+    # It answers on the shared loopback (a TCP connect; nothing is fetched).
+    # Probed every second until the first pass, then every 30 s.
     healthcheck:
-      disable: true
+      test: ["CMD", "/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9418"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+      start_interval: 1s
     volumes:
       - type: bind
         source: ${LF_REPOS:?LF_REPOS is not set}

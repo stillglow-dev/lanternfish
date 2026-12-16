@@ -633,6 +633,12 @@ fn quickstart_rule_violations(base: &str, repos: &str) -> Vec<String> {
                     "{name}: health check must stay on with a 5 s interval"
                 ));
             }
+        } else if name == "net" || name == "git" {
+            // `up --wait` waits on them: a check of their own (R178;
+            // `quickstart_up_wait_needs_live_health_checks`).
+            if health_off || !b.iter().any(|l| l.trim().starts_with("test: [\"CMD\", ")) {
+                bad.push(format!("{name}: needs a health check of its own"));
+            }
         } else if !health_off {
             bad.push(format!("{name}: the image's health check is not disabled"));
         }
@@ -756,9 +762,14 @@ fn quickstart_compose_rules() {
             "    volumes:\n      - type: volume\n        source: conf\n        target: /etc/lanternfish\n",
         ),
         (
-            "the health check",
-            "    healthcheck:\n      disable: true\n    networks",
-            "    networks",
+            "net's health check",
+            "      test: [\"CMD\", \"/usr/bin/true\"]\n",
+            "      disable: true\n",
+        ),
+        (
+            "preflight's health check",
+            "    network_mode: none\n    healthcheck:\n      disable: true\n    volumes:\n      - type: volume\n        source: data\n",
+            "    network_mode: none\n    volumes:\n      - type: volume\n        source: data\n",
         ),
         (
             "the gateway mode",
@@ -775,6 +786,11 @@ fn quickstart_compose_rules() {
     }
     for (what, from, to) in [
         ("the bind's read_only", "        read_only: true\n", ""),
+        (
+            "the sidecar's health check",
+            "test: [\"CMD\", \"/bin/bash\", \"-c\", \"exec 3<>/dev/tcp/127.0.0.1/9418\"]",
+            "disable: true",
+        ),
         (
             "the sidecar's listen address",
             "--listen=127.0.0.1",
@@ -928,8 +944,9 @@ fn operator_guide_systemd_secrets_are_credentials() {
 // `test:` of its own it would inherit the image's HEALTHCHECK, which
 // probes the daemon: only a service that runs the image's own entrypoint
 // and command (the daemon) may do that. A service with its own `test:`
-// sets every timing field, so none falls back to the image's 30 s
-// interval and 60 s start period, which would slow `up` down.
+// sets every timing field the image's HEALTHCHECK sets, so none falls
+// back to its 30 s interval and 60 s start period, which would slow `up`
+// down.
 
 /// One service as Compose merges it over several files, as far as the
 /// wait is concerned.
@@ -1051,7 +1068,7 @@ fn wait_violations(label: &str, files: &[&str], named: &[&str]) -> Vec<String> {
             )),
             None => {}
             Some(_) => {
-                for k in ["interval", "timeout", "retries", "start_period", "start_interval"] {
+                for k in ["interval", "timeout", "retries", "start_period"] {
                     if !h.contains_key(k) {
                         bad.push(format!(
                             "{label}: {n}'s health check does not set {k} (the image's value applies)"
@@ -1075,7 +1092,7 @@ fn script_up_services(script: &str) -> Vec<String> {
     let mut out = Vec::new();
     for part in body.split("printf '%s\\n'").skip(1) {
         for w in part
-            .split(|c: char| c == ';' || c == '\n')
+            .split([';', '\n'])
             .next()
             .unwrap_or("")
             .split_whitespace()
@@ -1212,17 +1229,17 @@ fn quickstart_up_wait_rule_is_not_vacuous() {
         caught(&[&base, &format!("services:\n  net:\n{disabled}")]),
         "an overlay disabling net"
     );
-    // A missing start_interval falls back to the image's timing.
+    // A missing interval falls back to the image's 30 s.
     let (h, e) = health(&base, "net");
-    let no_start = base[h..e]
+    let no_interval = base[h..e]
         .lines()
-        .filter(|l| !l.trim().starts_with("start_interval:"))
+        .filter(|l| !l.trim().starts_with("interval:"))
         .map(|l| format!("{l}\n"))
         .collect::<String>();
-    assert_ne!(no_start, base[h..e], "net sets no start_interval");
+    assert_ne!(no_interval, base[h..e], "net sets no interval");
     assert!(
-        caught(&[&format!("{}{no_start}{}", &base[..h], &base[e..])]),
-        "net without start_interval"
+        caught(&[&format!("{}{no_interval}{}", &base[..h], &base[e..])]),
+        "net without interval"
     );
     // A one-shot the daemon depends on as merely started.
     assert!(
