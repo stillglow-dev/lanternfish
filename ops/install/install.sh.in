@@ -652,25 +652,107 @@ lf_show_facts() {
     "$(lf_show "$lf_f_user")" "$(lf_show "$lf_f_ver")" "$(lf_show "$lf_f_rev")"
 }
 
-# Removes the image this run built (lf_built_id: an id the engine did not
-# hold before the build) if nothing names it, once (lf_built_id is
-# cleared), and says in lf_gone what happened to it. --no-prune: docker
-# would also remove the untagged parents (the classic builder's steps),
-# among them steps the engine held before the build.
+# The build names its image with a temporary name of its own (lf_btag,
+# lanternfish/daemon:<version>-try.<16 hex>, checked free before the
+# build): the engine's own answer for that name is the image it made,
+# whatever id the builder reports (see lf_build_image).
+#
+# lf_btag_state: what the temporary name names now. lf_bt_id its id and
+# lf_bt_n how many names the image has; false, with lf_bt_err set, when
+# docker cannot say, and lf_bt_id empty when the name is gone.
+lf_btag_state() {
+  lf_bt_id='' lf_bt_n='' lf_bt_err=''
+  if lf_bt_out=$(lf_dk image inspect --format '{{.Id}} {{len .RepoTags}}' "$1" 2>"$lf_tmp/btag.err" </dev/null); then
+    lf_bt_id=${lf_bt_out% *} lf_bt_n=${lf_bt_out##* }
+    case "$lf_bt_n" in
+      '' | *[!0-9]*) lf_bt_err="docker image inspect gave '$(lf_clean "$lf_bt_out")'"; return 1 ;;
+    esac
+    printf '%s\n' "$lf_bt_id" | grep -qx 'sha256:[0-9a-f]\{64\}' && [ "$lf_bt_n" -ge 1 ] && return 0
+    lf_bt_err="docker image inspect gave '$(lf_clean "$lf_bt_out")'"
+    return 1
+  fi
+  if grep -qxF -e "Error response from daemon: No such image: $1" -e "Error: No such image: $1" "$lf_tmp/btag.err"; then
+    lf_bt_id=''
+    return 0
+  fi
+  lf_bt_err="docker image inspect said: $(tr '\n' ' ' <"$lf_tmp/btag.err" | lf_clean_lines)"
+  return 1
+}
+
+# Removes the temporary name once the image has another name (the
+# release's name, or one given meanwhile): docker then removes only the
+# name, never the image. Once (lf_btag is cleared). Adds to lf_gone what
+# could not be done.
+lf_drop_btag() {
+  lf_bt=${lf_btag:-}
+  lf_btag=''
+  [ -n "$lf_bt" ] || return 0
+  if ! lf_btag_state "$lf_bt"; then
+    lf_gone="${lf_gone:-} The build's temporary name $lf_bt may be left: docker could not say what it names ($lf_bt_err); docker image rm $lf_bt removes the name."
+  elif [ -z "$lf_bt_id" ]; then
+    :
+  elif [ "$lf_bt_n" -lt 2 ]; then
+    lf_gone="${lf_gone:-} The build's temporary name $lf_bt is left on the image $lf_bt_id, its only name now; docker image rm $lf_bt removes the name and the image."
+  elif ! lf_re=$(lf_dk image rm "$lf_bt" 2>&1 >/dev/null </dev/null); then
+    lf_gone="${lf_gone:-} The build's temporary name $lf_bt could not be removed (docker image rm said: $(printf '%s' "$lf_re" | tr '\n' ' ' | lf_clean_lines)); docker image rm $lf_bt removes the name."
+  fi
+}
+
+# Removes what this run's build made, once (lf_btag is cleared), and says
+# in lf_gone what happened to it. The image under the temporary name is
+# removed by that name when it is this build's (the engine did not hold
+# it before the build: lf_tmp/ids-before) and nothing else names it;
+# otherwise only the name goes, or, when the name is all an image held
+# before has, nothing does: removing its only name would remove it.
+# --no-prune: docker would also remove the untagged parents (the classic
+# builder's steps), among them steps the engine held before the build.
 lf_rm_built() {
-  lf_rb=${lf_built_id:-}
-  lf_built_id=''
-  [ -n "$lf_rb" ] || return 0
-  if lf_rt=$(lf_dk image inspect --format '{{len .RepoTags}}' "$lf_rb" 2>&1 </dev/null); then
-    if [ "$lf_rt" != 0 ]; then
-      lf_gone="The image built ($lf_rb) is left as it is: something names it now."
-    elif lf_re=$(lf_dk image rm --no-prune "$lf_rb" 2>&1 >/dev/null </dev/null); then
+  lf_bt=${lf_btag:-}
+  [ -n "$lf_bt" ] || return 0
+  if ! lf_btag_state "$lf_bt"; then
+    lf_btag=''
+    lf_gone="The image built may be left, under the temporary name $lf_bt: docker could not say what that name names ($lf_bt_err); docker image ls shows it, docker image rm $lf_bt removes it."
+    return 0
+  fi
+  lf_rb=$lf_bt_id
+  if [ -z "$lf_rb" ]; then
+    lf_btag=''
+    return 0
+  fi
+  if grep -qxF "$lf_rb" "$lf_tmp/ids-before" 2>/dev/null; then
+    if [ "$lf_bt_n" -ge 2 ]; then
+      lf_gone=''
+      lf_drop_btag
+      lf_gone="The image the build gave back ($lf_rb) was in this Docker engine before the build; it is left as it is.$lf_gone"
+    else
+      lf_btag=''
+      lf_gone="The image the build gave back ($lf_rb) was in this Docker engine before the build, with no name; it is left as it is, now named $lf_bt (docker image rm $lf_bt removes that name and the image)."
+    fi
+    return 0
+  fi
+  if [ "$lf_bt_n" -ge 2 ]; then
+    lf_gone=''
+    lf_drop_btag
+    lf_gone="The image built ($lf_rb) is left as it is: something names it now.$lf_gone"
+    return 0
+  fi
+  lf_btag=''
+  if ! lf_re=$(lf_dk image rm --no-prune "$lf_bt" 2>&1 >/dev/null </dev/null); then
+    lf_gone="The image built ($lf_rb) could not be removed (docker image rm said: $(printf '%s' "$lf_re" | tr '\n' ' ' | lf_clean_lines)); remove it with: docker image rm $lf_bt."
+    return 0
+  fi
+  # Removing its name removes the image; should the engine keep it
+  # unnamed, it is removed by its id, if nothing has named it meanwhile.
+  if lf_dk image inspect --format '{{len .RepoTags}}' "$lf_rb" >"$lf_tmp/rb.n" 2>"$lf_tmp/rb.err" </dev/null; then
+    if [ "$(cat "$lf_tmp/rb.n")" = 0 ] && lf_dk image rm --no-prune "$lf_rb" >/dev/null 2>&1 </dev/null; then
       lf_gone="The image built ($lf_rb) is removed."
     else
-      lf_gone="The image built ($lf_rb) could not be removed (docker image rm said: $(printf '%s' "$lf_re" | tr '\n' ' ' | lf_clean_lines)); remove it with: docker image rm $lf_rb."
+      lf_gone="The image built ($lf_rb) is left, without the temporary name: docker image ls --all shows it, docker image rm $lf_rb removes it."
     fi
+  elif grep -qxF -e "Error response from daemon: No such image: $lf_rb" -e "Error: No such image: $lf_rb" "$lf_tmp/rb.err"; then
+    lf_gone="The image built ($lf_rb) is removed."
   else
-    lf_gone="The image built ($lf_rb) may be left: docker could not say whether something names it ($(printf '%s' "$lf_rt" | tr '\n' ' ' | lf_clean_lines)); docker image ls shows it, docker image rm $lf_rb removes it."
+    lf_gone="The image built ($lf_rb) may be left: docker could not say after its name was removed ($(tr '\n' ' ' <"$lf_tmp/rb.err" | lf_clean_lines)); docker image ls --all shows it, docker image rm $lf_rb removes it."
   fi
 }
 
@@ -744,7 +826,8 @@ lf_base_state() {
 lf_after_build() {
   lf_in_build=0
   if [ "${1:-}" = kept ]; then
-    lf_built_id='' lf_gone=''
+    lf_gone=''
+    lf_drop_btag
   else
     lf_rm_built
     lf_rm_steps
@@ -1463,8 +1546,14 @@ lf_build_image() {
   # From here a failure or a signal removes what the build made and says
   # what stays (lf_after_build): whether the base is here before the build
   # tells whether the build pulled it.
-  lf_gone='' lf_iid='' lf_built_id=''
+  lf_gone='' lf_iid='' lf_btag=''
   lf_base_before=$(lf_base_state)
+  # The build's temporary name: random, and checked free (see lf_rm_built).
+  lf_r=$(od -An -tx1 -N8 /dev/urandom 2>/dev/null | tr -d ' \n')
+  printf '%s\n' "$lf_r" | grep -qx '[0-9a-f]\{16\}' || lf_die "could not read 8 random bytes from /dev/urandom. Nothing was installed and nothing was started"
+  ! lf_image_id "$lf_image_name-try.$lf_r" "Nothing was installed and nothing was started" ||
+    lf_die "the temporary name $lf_image_name-try.$lf_r for the build names an image already ($lf_fid); run this again. Nothing was installed and nothing was started"
+  lf_btag=$lf_image_name-try.$lf_r
   lf_in_build=1
   lf_say "building      $lf_image_name for linux/$lf_engine_arch (the build's output follows)"
   # The output, made printable, is shown and kept to name a failure.
@@ -1476,11 +1565,11 @@ lf_build_image() {
     lf_dk_pid=$lf_tmp/build.pid
     if [ "$lf_builder" = buildx ]; then
       set -- buildx build --builder "$lf_ctxname" --platform "linux/$lf_engine_arch" --load \
-        --provenance=false --sbom=false --progress=plain --iidfile "$lf_tmp/iid" \
-        --file "$lf_ctx/Dockerfile" "$lf_ctx"
+        --provenance=false --sbom=false --progress=plain --tag "$lf_btag" --iidfile "$lf_tmp/iid" \
+        --metadata-file "$lf_tmp/metadata.json" --file "$lf_ctx/Dockerfile" "$lf_ctx"
     else
       lf_dk_set=DOCKER_BUILDKIT=0
-      set -- build --force-rm --platform "linux/$lf_engine_arch" --iidfile "$lf_tmp/iid" \
+      set -- build --force-rm --platform "linux/$lf_engine_arch" --tag "$lf_btag" --iidfile "$lf_tmp/iid" \
         --file "$lf_ctx/Dockerfile" "$lf_ctx"
     fi
     lf_dk "$@" </dev/null 2>&1
@@ -1489,23 +1578,30 @@ lf_build_image() {
   wait "$!"
   lf_brc=$(cat "$lf_tmp/build.rc" 2>/dev/null) || lf_brc=''
   [ "$lf_brc" = 0 ] || lf_build_failed
-  lf_iid=$(sed -n '1p' "$lf_tmp/iid" 2>/dev/null) || lf_iid=''
-  case "$lf_iid" in
-    sha256:*) ;;
-    *) lf_die "the image build gave no image id; nothing was installed and nothing was started" ;;
-  esac
-  case "${lf_iid#sha256:}" in
-    '' | *[!0-9a-f]*) lf_die "the image build gave no image id; nothing was installed and nothing was started" ;;
-  esac
-  [ "${#lf_iid}" -eq 71 ] || lf_die "the image build gave no image id; nothing was installed and nothing was started"
-  if grep -qxF "$lf_iid" "$lf_tmp/ids-before"; then
-    lf_built_id=''
-    lf_gone="The image the build gave back ($lf_iid) was in this Docker engine before the build; it is left as it is."
-  else
-    lf_built_id=$lf_iid
+  # The id the builder reports (--iidfile): buildx writes the image's
+  # config digest there, the classic builder the engine's image id. The
+  # engine's own id for the image is what its temporary name names: with
+  # the classic image store that is the config digest; with the containerd
+  # image store it is the manifest digest, which buildx reports as
+  # containerimage.digest in --metadata-file. Any other answer is unclear,
+  # and nothing is used.
+  lf_rid=$(sed -n '1p' "$lf_tmp/iid" 2>/dev/null) || lf_rid=''
+  printf '%s\n' "$lf_rid" | grep -qx 'sha256:[0-9a-f]\{64\}' ||
+    lf_die "the image build gave no image id; nothing was installed and nothing was started"
+  lf_image_id "$lf_btag" "Nothing was installed and nothing was started" ||
+    lf_die "the build finished, but its image ($lf_rid) is not in this Docker engine (it was not loaded); nothing was installed and nothing was started"
+  lf_iid=$lf_fid
+  if [ "$lf_iid" != "$lf_rid" ]; then
+    lf_md='' lf_mc=''
+    if [ "$lf_builder" = buildx ] && [ -f "$lf_tmp/metadata.json" ]; then
+      lf_md=$(sed -n 's/^ *"containerimage\.digest": *"\(sha256:[0-9a-f]\{64\}\)",\{0,1\} *$/\1/p' "$lf_tmp/metadata.json")
+      lf_mc=$(sed -n 's/^ *"containerimage\.config\.digest": *"\(sha256:[0-9a-f]\{64\}\)",\{0,1\} *$/\1/p' "$lf_tmp/metadata.json")
+    fi
+    lf_meta=''
+    [ -z "$lf_md$lf_mc" ] || lf_meta=" (its metadata: image ${lf_md:-none}, config ${lf_mc:-none})"
+    [ -n "$lf_md" ] && [ "$lf_md" = "$lf_iid" ] && [ "$lf_mc" = "$lf_rid" ] ||
+      lf_die "could not tell which image the build made: this Docker engine gives the image named $lf_btag the id $lf_iid, and the build reported $lf_rid$lf_meta. Nothing was installed and nothing was started"
   fi
-  lf_image_id "$lf_iid" "Nothing was installed and nothing was started" ||
-    lf_die "the build finished, but its image ($lf_iid) is not in this Docker engine (it was not loaded); nothing was installed and nothing was started"
   lf_image_facts "$lf_iid" ||
     lf_die "could not read the image built ($lf_iid): docker image inspect failed. Nothing was installed and nothing was started"
   # The release image's facts: platform, user, the version and commit
@@ -1534,8 +1630,9 @@ lf_build_image() {
   # it off an image that took it meanwhile.
   if lf_image_id "$lf_image_name" "Nothing was installed and nothing was started"; then
     if [ "$lf_fid" = "$lf_iid" ]; then
-      lf_in_build=0 lf_built_id='' lf_built=1
-      lf_say "note: $lf_image_name already names the image built ($lf_iid)"
+      lf_in_build=0 lf_built=1 lf_gone=''
+      lf_drop_btag
+      lf_say "note: $lf_image_name already names the image built ($lf_iid)${lf_gone}"
       return 0
     fi
     lf_image_facts "$lf_fid" && lf_known=$(lf_show_facts) || lf_known="its facts could not be read"
@@ -1552,8 +1649,10 @@ lf_build_image() {
   # and the tag is as short as two docker calls. Read the name back.
   lf_image_id "$lf_image_name" "Nothing was installed and nothing was started" && [ "$lf_fid" = "$lf_iid" ] ||
     lf_die "after docker tag, $lf_image_name does not name the image built (another image took the name at the same moment); that image is left as it is. Nothing was installed and nothing was started"
-  lf_in_build=0 lf_built_id='' lf_built=1
+  lf_in_build=0 lf_built=1 lf_gone=''
+  lf_drop_btag
   lf_say "built         $lf_image_name ($lf_iid)"
+  [ -z "$lf_gone" ] || lf_say "note:${lf_gone}"
 }
 
 # The first match of the extended regular expression $1 in the build's
