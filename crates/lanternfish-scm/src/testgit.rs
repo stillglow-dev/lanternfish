@@ -15,7 +15,11 @@ pub fn opts(scratch: &Path) -> GitOptions {
     o
 }
 
-fn ident(cmd: &mut Command) -> &mut Command {
+/// The fixed synthetic identity (and, unless the caller dated the command,
+/// fixed dates): a fixture never depends on the machine's git configuration
+/// or host name (git refuses to guess an identity on a host without a
+/// domain).
+pub(crate) fn ident(cmd: &mut Command) -> &mut Command {
     let dated = cmd
         .get_envs()
         .any(|(k, _)| k == std::ffi::OsStr::new("GIT_COMMITTER_DATE"));
