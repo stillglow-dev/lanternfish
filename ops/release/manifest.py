@@ -114,8 +114,19 @@ def sha256(path):
     return h.hexdigest()
 
 
+# A partial release lists this file in its MANIFEST, so the signed bytes
+# themselves say it is not a release; only verify --partial accepts it.
+PARTIAL_MARK = "PARTIAL-NOT-A-RELEASE.txt"
+PARTIAL_TEXT = ("PARTIAL: the Linux builds without the macOS client. This is not a release: "
+                "it is never signed, published or finished.\n")
+PARTIAL_REFUSAL = ("this is a PARTIAL release (no macOS client), not a release: it lists " + PARTIAL_MARK +
+                   "; only verify --partial takes it, and it cannot be signed, finished or assembled further")
+
+
 def kind(name, version):
     """(kind, target-or-arch) for a release name of VERSION, else None."""
+    if name == PARTIAL_MARK:
+        return "partial-mark", None
     v = re.escape(version)
     for k, pat in (
         ("client", rf"^lanternfish-client-{v}-({TARGET})\.tar\.gz$"),
@@ -264,6 +275,8 @@ def verify(d, complete=False, partial=False):
             raise Refused(f"{n} is in the directory but not listed in MANIFEST")
     if os.path.lexists(os.path.join(d, "MANIFEST.sig")) and not regular(os.path.join(d, "MANIFEST.sig")):
         raise Refused("MANIFEST.sig is not a regular file")
+    if PARTIAL_MARK in listed and not partial:
+        raise Refused(PARTIAL_REFUSAL)
     kinds = {}
     for s, n in entries:
         k = kind(n, version)
@@ -378,11 +391,15 @@ def verify(d, complete=False, partial=False):
         mac = sorted(n for n in listed if "apple-darwin" in n)
         if mac:
             raise Refused(f"a partial release has no macOS client; {', '.join(mac)} is listed: that is a complete release's file")
-        need = {f"lanternfish-quickstart-{version}.tar.gz"}
+        need = {PARTIAL_MARK, f"lanternfish-quickstart-{version}.tar.gz"}
         for target in COMPLETE_LINUX:
             need |= {f"BUILDINFO-{target}.json", f"lanternfish-{version}-{target}.tar.gz",
                      f"lanternfish-client-{version}-{target[: -len('-gnu')]}-musl.tar.gz"}
         missing = sorted(need - set(listed))
+        if PARTIAL_MARK in listed:
+            with open(os.path.join(d, PARTIAL_MARK), encoding="ascii", errors="replace") as f:
+                if f.read() != PARTIAL_TEXT:
+                    raise Refused(f"{PARTIAL_MARK} is not the partial release's text")
         if missing:
             raise Refused(f"the partial release is not whole: no {', '.join(missing)}")
     if complete:
@@ -492,8 +509,13 @@ def assemble(out, srcs, complete=False, partial=False):
         for n, p in sorted(files.items()):
             written.append(n)
             shutil.copyfile(p, os.path.join(out, n))
+        if partial:
+            written.append(PARTIAL_MARK)
+            with open(os.path.join(out, PARTIAL_MARK), "w", encoding="ascii") as f:
+                f.write(PARTIAL_TEXT)
+        names = sorted(list(files) + ([PARTIAL_MARK] if partial else []))
         lines = [f"lanternfish-release {version}"]
-        lines += [f"{sha256(os.path.join(out, n))}  {n}" for n in sorted(files)]
+        lines += [f"{sha256(os.path.join(out, n))}  {n}" for n in names]
         written.append(".MANIFEST.tmp")
         with open(os.path.join(out, ".MANIFEST.tmp"), "w", encoding="ascii") as f:
             f.write("\n".join(lines) + "\n")

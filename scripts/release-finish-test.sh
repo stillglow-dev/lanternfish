@@ -392,7 +392,7 @@ nothing "partial directory"
 rm -rf "$TMP/incp2"; mkdir -p "$TMP/incp2"
 bash "$RMAN" assemble --partial --out "$TMP/incp2/release" "$TMP/in/amd" "$TMP/in/arm" >/dev/null 2>&1
 std "$TMP/incp2"
-check "finish refuses: a partial assembly renamed release/" 1 "$rc" "$out" "complete"
+check "finish refuses: a partial assembly renamed release/" 1 "$rc" "$out" "PARTIAL release (no macOS client), not a release"
 nothing "partial renamed"
 std "$TMP/no-such-artifact"
 check "finish refuses: no artifact directory" 1 "$rc" "$out" "release"

@@ -313,10 +313,16 @@ check "assemble --partial: the two Linux builds say they are partial" 0 "$rc" "$
 out="$(bash "$RM" verify --partial "$TMP/m" 2>&1)"; rc=$?
 check "verify --partial: says partial" 0 "$rc" "$out" "PARTIAL: no macOS client, not a release"
 out="$(bash "$RM" verify --complete "$TMP/m" 2>&1)"; rc=$?
-check "verify --complete refuses the partial release" 1 "$rc" "$out" "not complete: no BUILDINFO-aarch64-apple-darwin.json"
+check "verify --complete refuses the partial release" 1 "$rc" "$out" "PARTIAL release (no macOS client), not a release"
+truth "the partial MANIFEST itself says partial: it lists PARTIAL-NOT-A-RELEASE.txt" "$(grep -q '^[0-9a-f]\{64\}  PARTIAL-NOT-A-RELEASE.txt$' "$TMP/m/MANIFEST"; echo $?)"
 out="$(bash "$RM" verify "$TMP/m" 2>&1)"; rc=$?
-check "... plain verify takes it (it is a fragment) and does not say complete" 0 "$rc" "$out" "ok"
-truth "... without the word complete" "$(! grep -q 'complete' <<<"$out"; echo $?)"
+check "plain verify refuses the partial release (so does anything that verifies before signing)" 1 "$rc" "$out" "PARTIAL release (no macOS client), not a release"
+mkdir -p "$TMP/renamed" && rm -rf "$TMP/renamed/release" && cp -R "$TMP/m" "$TMP/renamed/release"
+out="$(bash "$RM" verify --complete "$TMP/renamed/release" 2>&1)"; rc=$?
+check "a renamed copy is still refused by verify --complete" 1 "$rc" "$out" "PARTIAL release (no macOS client), not a release"
+fresh; noimg; out="$(bash "$RM" assemble --complete --out "$TMP/m2" "$TMP/renamed/release" "$TMP/in/mac" 2>&1)"; rc=$?
+check "a partial is not an input of another assembly" 1 "$rc" "$out" "PARTIAL release (no macOS client), not a release"
+fresh; noimg; bash "$RM" assemble --partial --out "$TMP/m" "$TMP/in/amd" "$TMP/in/arm" >/dev/null 2>&1
 fresh; noimg; out="$(bash "$RM" assemble --partial --out "$TMP/m" "$TMP/in/amd" "$TMP/in/arm" "$TMP/in/mac" 2>&1)"; rc=$?
 check "assemble --partial refuses a macOS client: with it the release is complete" 1 "$rc" "$out" "a partial release has no macOS client"
 truth "assemble --partial refused: no MANIFEST left" "$([ ! -e "$TMP/m/MANIFEST" ]; echo $?)"
@@ -491,6 +497,10 @@ echo x >>"$TMP/m/lanternfish-client-$V-aarch64-apple-darwin.tar.gz"
 tsign --key "$K/k1" "$TMP/m"
 check "sign refuses: a directory that fails verify" 1 "$rc" "$out" "sha256"
 nosig "verify"
+fresh; noimg; bash "$RM" assemble --partial --out "$TMP/m" "$TMP/in/amd" "$TMP/in/arm" >/dev/null 2>&1
+tsign --key "$K/k1" "$TMP/m"
+check "sign refuses: a partial release (the MANIFEST says so)" 1 "$rc" "$out" "PARTIAL release (no macOS client), not a release"
+nosig "partial"
 # The signature is verified against allowed_signers after signing: a
 # stand-in ssh-keygen that signs with the unlisted key is caught, and no
 # MANIFEST.sig is left.

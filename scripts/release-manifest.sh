@@ -38,14 +38,18 @@
 #           the macOS build is not there. It prints `PARTIAL: no macOS
 #           client, not a release`; --complete and release-finish.sh refuse
 #           it, and it is kept in a directory named release-partial, never
-#           release/. Exclusive with --complete.
+#           release/. Its MANIFEST lists PARTIAL-NOT-A-RELEASE.txt, so the
+#           signed bytes themselves say so: plain verify, verify
+#           --complete, release-sign.sh, release-finish.sh and another
+#           assemble refuse a directory that lists it, whatever it is
+#           called. Exclusive with --complete.
 #
 # Signing is scripts/release-sign.sh, with the release maintainer's key. Logic:
 # ops/release/manifest.py.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 M="$ROOT/ops/release/manifest.py"
-usage() { sed -n '2,44p' "$0" >&2; exit 2; }
+usage() { sed -n '2,48p' "$0" >&2; exit 2; }
 [[ $# -ge 1 ]] || usage
 case "$1" in
   verify)
@@ -59,6 +63,6 @@ case "$1" in
     [[ "${1:-}" == --out && $# -ge 3 ]] || { echo "release-manifest.sh: assemble needs --out DIR and at least one SRC" >&2; exit 2; }
     out="$2"; shift 2
     exec python3 -I "$M" assemble ${c[@]+"${c[@]}"} "$out" "$@" ;;
-  -h|--help) sed -n '2,44p' "$0"; exit 0 ;;
+  -h|--help) sed -n '2,48p' "$0"; exit 0 ;;
   *) usage ;;
 esac
