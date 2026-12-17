@@ -46,6 +46,8 @@ sign-in token (a new one at every start), and a line to paste into Claude
 Code (`claude mcp add lanternfish -- <path>/lfrg mcp`): agents connect
 through `lfrg`, so install it first (above). It also writes `lfrg`'s config,
 pinned to that certificate, so `lfrg whoami` and `lfrg hello` work at once.
+On a Mac, `lfrg open` opens the web page in your browser, signed in: no
+certificate warning and no token to paste (the quick start names it too).
 Use the quick start script of the same version as the image.
 `quickstart.sh up` itself never pulls or builds an image, and downloads
 only the repositories you name with `--url`. The installer's `--try` builds

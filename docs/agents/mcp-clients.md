@@ -47,6 +47,8 @@ claude mcp list
 
 Never set `NODE_TLS_REJECT_UNAUTHORIZED=0`, and never point `NODE_EXTRA_CA_CERTS` or `SSL_CERT_FILE` at the quick start's certificate: that would trust it for every connection the agent makes. `lfrg mcp` holds the pin for this server only.
 
+For yourself, on a Mac, `lfrg open` opens the web page in your browser through the same pinned connection and token, signed in, with no certificate warning (operator guide §1.0). It is for a person at a browser, not for agents: agents use `lfrg mcp`.
+
 ## Other clients
 
 Any client that supports Streamable HTTP servers with custom headers can connect: give it the `/mcp` URL and the bearer header. Configuration file names and keys differ between clients and change over time, so take them from your client's documentation. Then confirm that the client lists the tools (`search_code`, `glob`, `list_tree`, `read_file`, `list_refs`, `list_repos`, `compare_revisions`, `where_else`, `explain_query`).
