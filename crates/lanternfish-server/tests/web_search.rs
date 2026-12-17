@@ -2147,3 +2147,23 @@ fn an_empty_param_skip_renders_as_before_history() {
     assert_eq!(st, 200, "{t}");
     assert!(t.contains("</td><td>: narrow the query</td></tr>"), "{t}");
 }
+
+/// R175 (review M1): the quick start's `setup_skipped` entry (view-wide,
+/// no scope) is named in words on the search page.
+#[test]
+fn setup_skipped_is_named_in_words() {
+    let mut e = envelope(json!([]));
+    e["complete"] = json!(false);
+    e["skipped"] = json!([{"reason": "setup_skipped", "count": 2,
+        "suggested": {"param": "scope", "hint": "the quick start's scan skipped 2 directories"}}]);
+    let (st, t) = rendered("q=x", &e);
+    assert_eq!(st, 200, "{t}");
+    assert!(
+        t.contains("Incomplete: directories skipped at setup"),
+        "{t}"
+    );
+    assert!(
+        t.contains("<td>directories skipped at setup (setup_skipped)</td>"),
+        "{t}"
+    );
+}

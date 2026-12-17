@@ -1238,3 +1238,38 @@ fn the_footer_names_a_nonzero_index_lag() {
         );
     }
 }
+
+/// R175 (review M1): an empty answer made incomplete by the quick start's
+/// `setup_skipped` entry exits 3 and shows its hint (which names no
+/// directory) as a note, escaped.
+#[test]
+fn lfrg_notes_setup_skipped_on_an_empty_incomplete_answer() {
+    let hint = "the quick start's scan skipped 2 directories that may hold repositories";
+    let entry = |h: &str| {
+        json!({"reason": "setup_skipped", "scope": {}, "count": 2,
+               "suggested": {"param": "scope", "hint": h}})
+    };
+    let (r, _, _) = run_script(
+        vec![ok(env(vec![], false, None, vec![entry(hint)], None))],
+        false,
+        &["hit"],
+    );
+    assert_eq!(r.code, 3, "{}", r.err());
+    assert!(r.out.is_empty());
+    let err = r.err();
+    assert!(err.contains(&format!("note: {hint}")), "{err}");
+    assert!(err.contains("INCOMPLETE (exit 3)"), "{err}");
+    let (r, _, _) = run_script(
+        vec![ok(env(
+            vec![],
+            false,
+            None,
+            vec![entry("x\x1b[31my")],
+            None,
+        ))],
+        false,
+        &["hit"],
+    );
+    assert!(!r.err().contains('\x1b'), "{:?}", r.err());
+    assert!(r.err().contains("note: x"), "{}", r.err());
+}

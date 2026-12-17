@@ -2624,3 +2624,48 @@ fn setup_skipped_reaches_only_the_named_principal() {
         assert_eq!(format!("{a:?}"), format!("{b:?}"), "{who}");
     }
 }
+
+/// R175 (review M1): the config `init` writes reaches the serving
+/// visibility through the code the serve role builds it with
+/// (`run::serving_visibility`): with `[quickstart]`, the principal it
+/// names gets the count and every other principal's view is that of the
+/// same config without the section.
+#[test]
+fn the_quickstart_section_reaches_the_serving_visibility() {
+    use lanternfish_daemon::quickstart::{PRINCIPAL, RepoEntry, Spec, render};
+    let _log = log_sink::shared();
+    let w = World::with_hosts(&[("local", HostKind::PlainGit)]);
+    let data = w.root.parent().unwrap();
+    let spec = Spec {
+        port: 8443,
+        disk_floor_gb: 1,
+        local: vec![RepoEntry {
+            path: "r".into(),
+            url: "git://127.0.0.1:9418/r/.git".into(),
+        }],
+        urls: Vec::new(),
+        skipped: 3,
+    };
+    let text = render(&spec, Path::new("/etc/lanternfish"), data);
+    let told = lanternfish_daemon::config::Config::parse(&text).unwrap();
+    assert!(told.quickstart.is_some(), "{text}");
+    let mut plain = told.clone();
+    plain.quickstart = None;
+    let build = |c: &lanternfish_daemon::config::Config| {
+        lanternfish_daemon::run::serving_visibility(c, w.mem.clone(), w.clock.clone(), None)
+            .unwrap()
+    };
+    let (told, plain) = (build(&told), build(&plain));
+    let k = key("local", "r");
+    w.mem.repo(&k, RepoVis::Private);
+    let s = snap(1, &[(&k, w.bound(&k), &[("refs/heads/main", 'a')])]);
+    let me = told.view(&p(PRINCIPAL), &s).unwrap();
+    assert_eq!(me.setup_skipped(), Some(3));
+    assert!(!me.has_no_shortfall());
+    for who in ["alice", "other"] {
+        let a = told.view(&p(who), &s).unwrap();
+        let b = plain.view(&p(who), &s).unwrap();
+        assert_eq!(a.setup_skipped(), None, "{who}");
+        assert_eq!(format!("{a:?}"), format!("{b:?}"), "{who}");
+    }
+}

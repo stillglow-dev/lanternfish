@@ -2226,6 +2226,31 @@ fn scrub_config(cfg: &Config) -> lanternfish_index::scrub::ScrubConfig {
     c
 }
 
+/// The visibility the serve role answers with, built from `cfg`: the
+/// synced settings, the index lag bound, the IdP gate when OIDC is on, and
+/// `[quickstart]`'s disclosure for the principal it names (R175).
+pub fn serving_visibility(
+    cfg: &Config,
+    perms: Arc<dyn crate::perms::PermFactsSource>,
+    clock: Arc<dyn Clock>,
+    idp_gate: Option<Arc<dyn crate::visibility::IdpLinkGate>>,
+) -> Result<SyncedVisibility> {
+    let mut vis = SyncedVisibility::new(perms, clock, synced_config(cfg)?).with_index_lag_bound(
+        Duration::from_secs(
+            cfg.serve
+                .index_lag_bound_s
+                .unwrap_or(crate::config::DEFAULT_INDEX_LAG_BOUND_S),
+        ),
+    );
+    if let Some(g) = idp_gate {
+        vis = vis.with_idp_gate(g);
+    }
+    if let Some(q) = &cfg.quickstart {
+        vis = vis.with_setup_skipped(q.principal.clone(), q.skipped);
+    }
+    Ok(vis)
+}
+
 fn open_serving(
     cfg: &Config,
     oidc: Option<&Oidc>,
@@ -2235,19 +2260,12 @@ fn open_serving(
 ) -> Result<(Serving, axum::Router)> {
     let perms = Arc::new(StorePermSource::open(&cfg.store_path())?);
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
-    let mut vis = SyncedVisibility::new(perms.clone(), clock.clone(), synced_config(cfg)?)
-        .with_index_lag_bound(Duration::from_secs(
-            cfg.serve
-                .index_lag_bound_s
-                .unwrap_or(crate::config::DEFAULT_INDEX_LAG_BOUND_S),
-        ));
-    if let Some(o) = oidc {
-        vis = vis.with_idp_gate(o.asserted.clone());
-    }
-    if let Some(q) = &cfg.quickstart {
-        vis = vis.with_setup_skipped(q.principal.clone(), q.skipped);
-    }
-    let vis = Arc::new(vis);
+    let vis = Arc::new(serving_visibility(
+        cfg,
+        perms.clone(),
+        clock.clone(),
+        oidc.map(|o| o.asserted.clone() as Arc<dyn crate::visibility::IdpLinkGate>),
+    )?);
     let index = cfg.index_dir();
     let nav_scheme = nav_config(cfg).map(|n| n.scheme());
     let verify = cfg.content_verify();

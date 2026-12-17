@@ -1435,6 +1435,70 @@ fn perm_stale_graph_negatives_are_unverifiable() {
     assert_eq!(r["reason_code"], json!("no_match_complete"), "{r}");
 }
 
+/// `inner`'s view with the quick start's `setup_skipped` disclosure
+/// (R175), and with `perm_stale` as well when `stale`.
+#[derive(Debug)]
+struct SetupSkippedVis(Arc<dyn Visibility>, bool);
+
+impl Visibility for SetupSkippedVis {
+    fn view(
+        &self,
+        p: &Principal,
+        snap: &dyn IndexSnapshot,
+    ) -> anyhow::Result<lanternfish_server::visibility::VisibleView> {
+        let v = if self.1 {
+            StaleVis(self.0.clone()).view(p, snap)?
+        } else {
+            self.0.view(p, snap)?
+        };
+        Ok(v.with_setup_skipped(2))
+    }
+}
+
+/// R175 (review M1): under `setup_skipped` a graph negative is
+/// `unverifiable` with that reason (a repository may be missing from the
+/// view), `perm_stale` wins when both apply, and a content negative over
+/// the claimed ref stays definite.
+#[test]
+fn setup_skipped_graph_negatives_are_unverifiable() {
+    let f = fixture();
+    let cores = [false, true].map(|stale| {
+        let vis = RefSetVisibility::from_rules([("bob", BOB)], t0()).unwrap();
+        core_with(
+            &f.full,
+            Arc::new(SetupSkippedVis(Arc::new(vis), stale)),
+            Arm::Full,
+            Budgets::default(),
+        )
+    });
+    let p = Principal::user("bob");
+    let ask = |c: &Core, cl: Value| {
+        let a = answer(c, &p, &json!({"claims": [cl]}));
+        (a["ok"]["complete"].clone(), result(&a).clone())
+    };
+    let negative = claim(
+        "h/app",
+        "resolved_version_in_range",
+        json!({"coordinate": "maven:org.s:starter", "range": "[2,)"}),
+    );
+    for (c, code) in cores.iter().zip(["setup_skipped", "perm_stale"]) {
+        let (complete, r) = ask(c, negative.clone());
+        assert_eq!(complete, json!(false), "{r}");
+        assert_eq!(r["verdict"], json!("unverifiable"), "{r}");
+        assert_eq!(r["reason_code"], json!(code), "{r}");
+    }
+    let (_, r) = ask(
+        &cores[0],
+        claim(
+            "h/leaf",
+            "contains",
+            json!({"query": "NoSuchThingAnywhere"}),
+        ),
+    );
+    assert_eq!(r["verdict"], json!("contradicted"), "{r}");
+    assert_eq!(r["reason_code"], json!("no_match_complete"), "{r}");
+}
+
 // ===================================================================
 // index lag (index-lag port A5, review item 4)
 // ===================================================================
