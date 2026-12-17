@@ -114,7 +114,7 @@ pub fn unreachable(server: &str, e: &str) -> String {
 }
 
 /// A body of `{"error":{"code":"forbidden_host"}}` (R128).
-fn forbidden_host(body: &[u8]) -> bool {
+pub(crate) fn forbidden_host(body: &[u8]) -> bool {
     serde_json::from_slice::<Value>(body)
         .is_ok_and(|v| v["error"]["code"].as_str() == Some("forbidden_host"))
 }

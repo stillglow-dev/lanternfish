@@ -167,6 +167,11 @@ fn ok(ctype: &str, body: &[u8], extra: &str) -> Vec<u8> {
 const FORM: &[u8] = br#"<form method="post" action="/logout"><input type="hidden" name="csrf" value="abc"><button>Sign out</button></form>"#;
 
 fn stub(whoami: u16) -> Stub {
+    stub_with(whoami, "")
+}
+
+/// As [`stub`], with `body` as the whoami answer's body when it is not 200.
+fn stub_with(whoami: u16, body: &'static str) -> Stub {
     let delay = Arc::new(Mutex::new(Duration::ZERO));
     let d = delay.clone();
     let s = scripted(move |head| {
@@ -180,7 +185,8 @@ fn stub(whoami: u16) -> Stub {
             if whoami != 200 {
                 return script(
                     format!(
-                        "HTTP/1.1 {whoami} No\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                        "HTTP/1.1 {whoami} No\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
                     )
                     .into_bytes(),
                     End::Notify,
@@ -615,6 +621,30 @@ fn open_never_shows_the_token() {
         "lfrg open: the server refused the token (401). For a lanternfish quick start: lanternfish-quickstart start rewrites lfrg's files. For a team server: ask your operator for a new lfrg setup line.\n"
     );
     assert!(!e.contains(TOK));
+}
+
+/// A server that does not serve its pages under client.toml's address
+/// says so with a 403 that is not about the token: lfrg open names the
+/// address, not the token. Any other 403 is the token's.
+#[test]
+fn open_names_the_address_when_the_server_refuses_it() {
+    let s = stub_with(403, r#"{"error":{"code":"forbidden_host","message":"no"}}"#);
+    let h = home(&s.s.url(), &s.s.pin(), TOK);
+    let e = refused(&h, &[], |_| {});
+    assert_eq!(
+        e,
+        format!(
+            "lfrg open: {} does not serve its pages under this address (it answered 403); lfrg open needs client.toml's server to be the server's public address.\n",
+            s.s.url()
+        )
+    );
+    let s = stub_with(403, r#"{"error":{"code":"forbidden","message":"no"}}"#);
+    let h = home(&s.s.url(), &s.s.pin(), TOK);
+    let e = refused(&h, &[], |_| {});
+    assert!(
+        e.starts_with("lfrg open: the server refused the token (403)."),
+        "{e}"
+    );
 }
 
 /// The command is reserved: `lfrg open --help` is the command's help, not

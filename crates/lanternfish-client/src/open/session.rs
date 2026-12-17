@@ -443,6 +443,8 @@ impl Session {
                     .or_else(|| s("id"))
                     .or_else(|| v["principal"]["id"].as_str().map(str::to_string)))
             }
+            // The server refuses its own name, not the token.
+            403 if crate::whoami::forbidden_host(&r.body) => Err(StartError::Host(403)),
             401 | 403 => Err(StartError::Token(r.status)),
             404 => Ok(None),
             s => Err(StartError::Upstream(s)),
