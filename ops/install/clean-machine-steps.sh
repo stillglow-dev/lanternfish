@@ -122,6 +122,17 @@ docker_own() {
   esac
   return 1
 }
+# docker_desktop_own ENTRY: whether ENTRY is the directory Docker Desktop's
+# docker CLI makes on macOS in any HOME it runs under
+# (~/Library/Containers/com.docker.docker/Data, and what holds it), by
+# name, whatever the installer did.
+docker_desktop_own() {
+  [ "$(uname -s)" = Darwin ] || return 1
+  case "$1" in
+    ./Library | ./Library/Containers | ./Library/Containers/com.docker.docker | ./Library/Containers/com.docker.docker/Data) [ -d "$HOME/$1" ] && [ ! -L "$HOME/$1" ] ;;
+    *) return 1 ;;
+  esac
+}
 lfrg="$HOME/.local/bin/lfrg"
 
 if [ "$try" = 1 ]; then
@@ -200,6 +211,7 @@ while IFS= read -r p; do
     done
     if [ "$inner_ok" = 1 ]; then echo "note: empty directory left: ~/${p#./}"; continue; fi
   fi
+  if docker_desktop_own "$p"; then echo "note: Docker Desktop's own directory left: ~/${p#./} (its docker CLI makes it in any HOME)"; continue; fi
   if docker_own "$L/3.log" "$p"; then q=${p%%  cksum *}; echo "note: Docker's own file left: ~/${q#./} (BuildKit's registry token seed: the buildx build pulled)"; continue; fi
   echo "$p" >>"$L/left"
 done <"$L/new"

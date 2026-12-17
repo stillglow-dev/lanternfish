@@ -149,7 +149,7 @@ else
     -s "$www/v$V/MANIFEST.sig" <"$www/v$V/MANIFEST" >/dev/null ||
     { echo "clean-machine.sh: MANIFEST.sig does not verify against $AS" >&2; exit 1; }
 fi
-(cd "$W/ca" && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+(cd "$W/ca" && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -pkeyopt ec_param_enc:named_curve -nodes \
   -keyout key.pem -out cert.pem -days 2 -subj /CN=127.0.0.1 \
   -addext "subjectAltName=IP:127.0.0.1" >/dev/null 2>&1) || die2 "openssl could not make a certificate"
 chmod 644 "$W/ca/key.pem"  # read by the server container's user; thrown away with W
@@ -210,6 +210,17 @@ if [[ "$MODE" == host ]]; then
     # The temporary HOME has no docker config: name the engine the caller uses.
     DH="${DOCKER_HOST:-$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)}"
     [[ -z "$DH" ]] || denv=("DOCKER_HOST=$DH")
+    # Nor does it have docker's CLI plugins: Docker Desktop's docker finds
+    # compose and buildx only in the configuration directory's
+    # cli-plugins (on Linux, the packages put them in a system directory
+    # too). A docker configuration of its own, outside the HOME under
+    # test, links the caller's.
+    CP="${DOCKER_CONFIG:-$HOME/.docker}/cli-plugins"
+    if [[ -d "$CP" ]]; then
+      mkdir "$W/docker-config" && ln -s "$CP" "$W/docker-config/cli-plugins" ||
+        die2 "could not make a docker configuration for the test"
+      denv+=("DOCKER_CONFIG=$W/docker-config")
+    fi
   fi
   mkdir -p "$W/home" "$W/tmp"
   echo "clean-machine.sh: host $(uname -s)/$(uname -m), release $V, $([[ "$TRY" == 1 ]] && echo "with --try" || echo "client only")"

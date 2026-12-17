@@ -38,15 +38,21 @@
 #      signed manifest; lists each tar archive and refuses absolute paths,
 #      "..", links, devices and anything outside its one top directory;
 #      extracts it into a temporary directory and checks the result;
-#   6. with --try, unless an image of that name is already in the engine:
-#      builds lanternfish/daemon:<version> on the Docker engine from the
+#   6. with --try: checks that the engine lists the same entries in DIR
+#      as this machine does (one container lists it read-only, with no
+#      network: of the image already named lanternfish/daemon:<version>
+#      when the engine holds it, otherwise of the Debian base image, pulled
+#      first when it is missing); then, unless an
+#      image of that name is already in the engine: builds lanternfish/daemon:<version> on the Docker engine from the
 #      Linux server archive of the engine's architecture: its Dockerfile
 #      (stamped and signed with it) and its binaries, licences and
 #      gitconfig, copied into a small build context; the engine pulls the
 #      Debian base image by digest from Docker Hub and installs git,
 #      ca-certificates and tini from Debian. Nothing is compiled. The image
-#      is checked (platform, user, version, commit, created label and date,
-#      labels) and only then named, if the name is still free;
+#      is built under a temporary name, found by it, checked (the
+#      engine's id against the build's report; platform, user, version,
+#      commit, created label and date, labels) and only then named, if the
+#      name is still free;
 #      a failed build installs nothing and starts nothing;
 #   7. installs: one rename into ~/.local/share/lanternfish/client/<version>
 #      and links in ~/.local/bin; with --try also
@@ -68,6 +74,16 @@
 # marker: a download cut short runs nothing.
 
 lf_install_main() {
+  # No variable of this script's own (lf_*) comes from the environment:
+  # each one starts unset, so nothing the script acts on (a docker object
+  # it removes, a process it stops, a file it writes, a flag of its
+  # cleanup) can be named by the caller.
+  while IFS= read -r lf_v; do
+    [ -z "$lf_v" ] || unset "$lf_v"
+  done <<EOF
+$(PATH=/usr/bin:/bin /usr/bin/env | PATH=/usr/bin:/bin sed -n 's/^\(lf_[A-Za-z0-9_]*\)=.*/\1/p')
+EOF
+  unset lf_v
   lf_path_before=${PATH:-}
 
   # ---- release values: filled per version, at release time -----------
@@ -265,6 +281,9 @@ lf_install_main() {
   chmod 700 "$lf_tmp" || lf_die "chmod 700 $lf_tmp failed"
   lf_stages=''
   lf_phase=prepare lf_placed=''
+  # What the cleanup and a signal act on, empty until this run makes it.
+  lf_btag='' lf_probe='' lf_in_build=0 lf_built=0 lf_iid='' lf_gone='' lf_after=''
+  lf_base_before='' lf_pulling=0 lf_sig='' lf_bg_left=0
   trap 'lf_cleanup' EXIT
   trap 'lf_interrupted INT 130' INT
   trap 'lf_interrupted TERM 143' TERM
@@ -328,6 +347,7 @@ lf_install_main() {
     lf_dk_path=$lf_up_path
     # buildx's state for the build: in the temporary directory, not ~/.docker.
     lf_dk_bxcfg=$lf_tmp/buildx
+    lf_check_shared
     [ "$lf_need_build" = 0 ] || lf_build_image
   fi
 
@@ -428,7 +448,8 @@ lanternfish installer, version $LF_VERSION
                      start the quick start, which indexes the git
                      repositories in DIR and listens on 127.0.0.1. Needs
                      Docker Desktop, or Docker Engine $LF_MIN_ENGINE or later
-                     with the compose plugin, and bash
+                     (on Linux, or in a VM such as Colima) with the
+                     compose plugin, and bash
   --port N           with --try: the port (default 8765)
   --dry-run          print what would be downloaded and written; touch nothing
   --bin-dir DIR      where the links go (default \$HOME/.local/bin)
@@ -652,25 +673,111 @@ lf_show_facts() {
     "$(lf_show "$lf_f_user")" "$(lf_show "$lf_f_ver")" "$(lf_show "$lf_f_rev")"
 }
 
-# Removes the image this run built (lf_built_id: an id the engine did not
-# hold before the build) if nothing names it, once (lf_built_id is
-# cleared), and says in lf_gone what happened to it. --no-prune: docker
-# would also remove the untagged parents (the classic builder's steps),
-# among them steps the engine held before the build.
+# The build names its image with a temporary name of its own (lf_btag,
+# lanternfish/daemon:<version>-try.<16 hex>, checked free before the
+# build): the engine's own answer for that name is the image it made,
+# whatever id the builder reports (see lf_build_image).
+#
+# lf_btag_state: what the temporary name names now. lf_bt_id its id and
+# lf_bt_n how many names the image has; false, with lf_bt_err set, when
+# docker cannot say, and lf_bt_id empty when the name is gone.
+lf_btag_state() {
+  lf_bt_id='' lf_bt_n='' lf_bt_err=''
+  if lf_bt_out=$(lf_dk image inspect --format '{{.Id}} {{len .RepoTags}}' "$1" 2>"$lf_tmp/btag.err" </dev/null); then
+    lf_bt_id=${lf_bt_out% *} lf_bt_n=${lf_bt_out##* }
+    case "$lf_bt_n" in
+      '' | *[!0-9]*) lf_bt_err="docker image inspect gave '$(lf_clean "$lf_bt_out")'"; return 1 ;;
+    esac
+    printf '%s\n' "$lf_bt_id" | grep -qx 'sha256:[0-9a-f]\{64\}' && [ "$lf_bt_n" -ge 1 ] && return 0
+    lf_bt_err="docker image inspect gave '$(lf_clean "$lf_bt_out")'"
+    return 1
+  fi
+  if grep -qxF -e "Error response from daemon: No such image: $1" -e "Error: No such image: $1" "$lf_tmp/btag.err"; then
+    lf_bt_id=''
+    return 0
+  fi
+  lf_bt_err="docker image inspect said: $(tr '\n' ' ' <"$lf_tmp/btag.err" | lf_clean_lines)"
+  return 1
+}
+
+# Removes the temporary name once the image has another name (the
+# release's name, or one given meanwhile): docker then removes only the
+# name, never the image. Once (lf_btag is cleared). Adds to lf_gone what
+# could not be done.
+lf_drop_btag() {
+  lf_bt=${lf_btag:-}
+  lf_btag=''
+  [ -n "$lf_bt" ] || return 0
+  if ! lf_btag_state "$lf_bt"; then
+    lf_gone="${lf_gone:-} The build's temporary name $lf_bt may be left: docker could not say what it names ($lf_bt_err); docker image rm $lf_bt removes the name."
+  elif [ -z "$lf_bt_id" ]; then
+    :
+  elif [ "$lf_bt_n" -lt 2 ]; then
+    lf_gone="${lf_gone:-} The build's temporary name $lf_bt is left on the image $lf_bt_id, its only name now; docker image rm $lf_bt removes the name and the image."
+  elif ! lf_re=$(lf_dk image rm --no-prune "$lf_bt" 2>&1 >/dev/null </dev/null); then
+    lf_gone="${lf_gone:-} The build's temporary name $lf_bt could not be removed (docker image rm said: $(printf '%s' "$lf_re" | tr '\n' ' ' | lf_clean_lines)); docker image rm $lf_bt removes the name."
+  fi
+}
+
+# Removes what this run's build made, once (lf_btag is cleared), and says
+# in lf_gone what happened to it. The image under the temporary name is
+# removed by that name when it is this build's (the engine did not hold
+# it before the build: lf_tmp/ids-before) and nothing else names it;
+# otherwise only the name goes, or, when the name is all an image held
+# before has, nothing does: removing its only name would remove it.
+# --no-prune: docker would also remove the untagged parents (the classic
+# builder's steps), among them steps the engine held before the build.
 lf_rm_built() {
-  lf_rb=${lf_built_id:-}
-  lf_built_id=''
-  [ -n "$lf_rb" ] || return 0
-  if lf_rt=$(lf_dk image inspect --format '{{len .RepoTags}}' "$lf_rb" 2>&1 </dev/null); then
-    if [ "$lf_rt" != 0 ]; then
-      lf_gone="The image built ($lf_rb) is left as it is: something names it now."
-    elif lf_re=$(lf_dk image rm --no-prune "$lf_rb" 2>&1 >/dev/null </dev/null); then
+  lf_bt=${lf_btag:-}
+  [ -n "$lf_bt" ] || return 0
+  if ! lf_btag_state "$lf_bt"; then
+    lf_btag=''
+    lf_gone="The image built may be left, under the temporary name $lf_bt: docker could not say what that name names ($lf_bt_err); docker image ls shows it, docker image rm $lf_bt removes it."
+    return 0
+  fi
+  lf_rb=$lf_bt_id
+  if [ -z "$lf_rb" ]; then
+    lf_btag=''
+    # The build had not ended when the script stopped (lf_stop_bg): it may
+    # still load its image under that name.
+    [ "${lf_bg_left:-0}" != 1 ] ||
+      lf_gone="The build had not ended when this script stopped, and may still load its image under the temporary name $lf_bt: docker image ls shows it, docker image rm $lf_bt removes it."
+    return 0
+  fi
+  if grep -qxF "$lf_rb" "$lf_tmp/ids-before" 2>/dev/null; then
+    if [ "$lf_bt_n" -ge 2 ]; then
+      lf_gone=''
+      lf_drop_btag
+      lf_gone="The image the build gave back ($lf_rb) was in this Docker engine before the build; it is left as it is.$lf_gone"
+    else
+      lf_btag=''
+      lf_gone="The image the build gave back ($lf_rb) was in this Docker engine before the build, with no name; it is left as it is, now named $lf_bt (docker image rm $lf_bt removes that name and the image)."
+    fi
+    return 0
+  fi
+  if [ "$lf_bt_n" -ge 2 ]; then
+    lf_gone=''
+    lf_drop_btag
+    lf_gone="The image built ($lf_rb) is left as it is: something names it now.$lf_gone"
+    return 0
+  fi
+  lf_btag=''
+  if ! lf_re=$(lf_dk image rm --no-prune "$lf_bt" 2>&1 >/dev/null </dev/null); then
+    lf_gone="The image built ($lf_rb) could not be removed (docker image rm said: $(printf '%s' "$lf_re" | tr '\n' ' ' | lf_clean_lines)); remove it with: docker image rm $lf_bt."
+    return 0
+  fi
+  # Removing its name removes the image; should the engine keep it
+  # unnamed, it is removed by its id, if nothing has named it meanwhile.
+  if lf_dk image inspect --format '{{len .RepoTags}}' "$lf_rb" >"$lf_tmp/rb.n" 2>"$lf_tmp/rb.err" </dev/null; then
+    if [ "$(cat "$lf_tmp/rb.n")" = 0 ] && lf_dk image rm --no-prune "$lf_rb" >/dev/null 2>&1 </dev/null; then
       lf_gone="The image built ($lf_rb) is removed."
     else
-      lf_gone="The image built ($lf_rb) could not be removed (docker image rm said: $(printf '%s' "$lf_re" | tr '\n' ' ' | lf_clean_lines)); remove it with: docker image rm $lf_rb."
+      lf_gone="The image built ($lf_rb) is left, without the temporary name: docker image ls --all shows it, docker image rm $lf_rb removes it."
     fi
+  elif grep -qxF -e "Error response from daemon: No such image: $lf_rb" -e "Error: No such image: $lf_rb" "$lf_tmp/rb.err"; then
+    lf_gone="The image built ($lf_rb) is removed."
   else
-    lf_gone="The image built ($lf_rb) may be left: docker could not say whether something names it ($(printf '%s' "$lf_rt" | tr '\n' ' ' | lf_clean_lines)); docker image ls shows it, docker image rm $lf_rb removes it."
+    lf_gone="The image built ($lf_rb) may be left: docker could not say after its name was removed ($(tr '\n' ' ' <"$lf_tmp/rb.err" | lf_clean_lines)); docker image ls --all shows it, docker image rm $lf_rb removes it."
   fi
 }
 
@@ -682,7 +789,7 @@ lf_rm_built() {
 # on), each alone (--no-prune: never a parent with it). Adds to lf_gone
 # what happened.
 lf_rm_steps() {
-  [ "$lf_builder" = classic ] && [ -f "$lf_tmp/build.log" ] || return 0
+  [ "$lf_builder" = classic ] && [ -f "$lf_tmp/build.raw" ] || return 0
   if ! lf_dk image ls --all --quiet --no-trunc >"$lf_tmp/ids-after" 2>/dev/null </dev/null; then
     lf_gone="$lf_gone The classic builder's step images could not be listed (docker image ls failed); docker image ls --all shows them."
     return 0
@@ -701,7 +808,7 @@ lf_rm_steps() {
     return 0
   fi
   lf_steps=''
-  for lf_s in $(sed -n 's/^ ---> \([0-9a-f]\{12\}\)$/\1/p' "$lf_tmp/build.log"); do
+  for lf_s in $(tr '\r' '\n' <"$lf_tmp/build.raw" | sed -n 's/^ ---> \([0-9a-f]\{12\}\)$/\1/p'); do
     lf_full=$(grep "^sha256:$lf_s" "$lf_tmp/ids-after" | sed -n '1p')
     [ -n "$lf_full" ] && [ "$lf_full" != "$lf_bid" ] && ! grep -qxF "$lf_full" "$lf_tmp/ids-before" || continue
     case "$lf_nl$lf_steps" in
@@ -744,7 +851,8 @@ lf_base_state() {
 lf_after_build() {
   lf_in_build=0
   if [ "${1:-}" = kept ]; then
-    lf_built_id='' lf_gone=''
+    lf_gone=''
+    lf_drop_btag
   else
     lf_rm_built
     lf_rm_steps
@@ -756,17 +864,13 @@ lf_after_build() {
 }
 
 # What a build of this run leaves in Docker for a re-run (lf_stays), each
-# with the command that removes it: the Debian base image, when the build
+# with the command that removes it: the Debian base image, when this run
 # pulled it (it is there now and was not before), and buildx's build
 # cache. Said in every failure message once a build has started, also
 # after it succeeded (lf_built).
 lf_stays() {
-  lf_stays=''
-  case "${lf_base_before:-unknown}:$(lf_base_state)" in
-    absent:there) lf_stays="The build pulled the Debian base image $LF_BASE_IMAGE; it stays in Docker, for a re-run (to remove it: docker image rm $LF_BASE_IMAGE)." ;;
-    there:* | *:absent) ;;
-    *) lf_stays="If the build pulled the Debian base image $LF_BASE_IMAGE, it stays in Docker (docker image ls shows it; to remove it: docker image rm $LF_BASE_IMAGE)." ;;
-  esac
+  lf_base_stays
+  lf_stays=$lf_bstays
   [ "$lf_builder" != buildx ] ||
     lf_stays="${lf_stays:+$lf_stays }Docker's build cache keeps what the build fetched and the steps it finished, for a re-run (docker builder du shows it; to remove it: docker builder prune, which empties the build cache of every project on this Docker engine, not only lanternfish's)."
 }
@@ -809,6 +913,7 @@ lf_try_preflight() {
   lf_need_build=1
   if lf_image_id "$lf_image_name" "Nothing was downloaded"; then
     lf_need_build=0
+    lf_have_id=$lf_fid
     lf_have_facts=0
     ! lf_image_facts "$lf_fid" || lf_have_facts=1
   fi
@@ -966,7 +1071,7 @@ lf_find_docker() {
   set +f
   IFS=$lf_old_ifs
   [ -n "$lf_docker" ] ||
-    lf_die "Docker is not installed or not on your PATH. The trial needs Docker Desktop, or Docker Engine $LF_MIN_ENGINE or later with the compose plugin (Linux), with docker on your PATH. Install it, then run this again; nothing was downloaded"
+    lf_die "Docker is not installed or not on your PATH. The trial needs Docker Desktop, or Docker Engine $LF_MIN_ENGINE or later with the compose plugin (on Linux, or in a VM such as Colima), with docker on your PATH. Install it, then run this again; nothing was downloaded"
   case "$lf_docker" in
     *[[:cntrl:]]*) lf_die "the path of docker holds a control character" ;;
   esac
@@ -997,9 +1102,9 @@ lf_find_docker() {
 
 lf_check_docker() {
   lf_dk compose version >/dev/null 2>&1 </dev/null ||
-    lf_die "the docker compose plugin is not installed (docker compose version failed). Docker Desktop has it; on Linux install the docker-compose-plugin package. Then run this again; nothing was downloaded"
+    lf_die "the docker compose plugin is not installed (docker compose version failed). Docker Desktop has it; with Docker Engine on Linux install the docker-compose-plugin package; with another engine (Colima, for one) install Docker's compose plugin where docker looks for plugins (~/.docker/cli-plugins). Then run this again; nothing was downloaded"
   lf_engine_ver=$(lf_dk version --format '{{.Server.Version}}' 2>/dev/null </dev/null) && [ -n "$lf_engine_ver" ] ||
-    lf_die "the Docker engine is not reachable (docker version failed). Start Docker Desktop or the docker service, and check that you may use it (docker info). Then run this again; nothing was downloaded"
+    lf_die "the Docker engine is not reachable (docker version failed). Start it (Docker Desktop, colima start, or the docker service), and check that you may use it (docker info). Then run this again; nothing was downloaded"
   lf_engine_os=$(lf_dk info --format '{{.OperatingSystem}}' 2>/dev/null </dev/null) || lf_engine_os=''
   case "$lf_engine_os" in
     *"Docker Desktop"*) ;;
@@ -1033,16 +1138,26 @@ lf_check_docker() {
 # there (or is a link) is found; a link there that leads nowhere is
 # followed (8 links at most, a loop is unknown); a directory there that
 # cannot be searched hides what is below it. Otherwise PATH is gone, or
-# lies under something that is not a directory: false.
+# lies under something that is not a directory: false. lf_unk_why says
+# why it is unknown, lf_unk_fix what to do.
 lf_unknown() {
   lf_u=$1 lf_hops=0
+  lf_unk_why='a directory on its way, or on the way of a link it is, cannot be searched'
+  lf_unk_fix='make it readable'
   while :; do
     while [ -n "$lf_u" ] && [ ! -e "$lf_u" ] && [ ! -L "$lf_u" ]; do lf_u=${lf_u%/*}; done
     [ -n "$lf_u" ] || return 1
     if [ -L "$lf_u" ] && [ ! -e "$lf_u" ]; then
       lf_hops=$((lf_hops + 1))
-      [ "$lf_hops" -le 8 ] || return 0
-      lf_t=$(readlink "$lf_u") || return 0
+      if [ "$lf_hops" -gt 8 ]; then
+        lf_unk_why='it is a link that still ends nowhere after 8 links: links that lead to each other, or a chain of more than 8'
+        lf_unk_fix='fix the links'
+        return 0
+      fi
+      if ! lf_t=$(readlink "$lf_u"); then
+        lf_unk_why="a link on its way ($lf_u) cannot be read"
+        return 0
+      fi
       case "$lf_t" in /*) lf_u=$lf_t ;; *) lf_u=${lf_u%/*}/$lf_t ;; esac
       continue
     fi
@@ -1085,15 +1200,16 @@ $lf_l" ;;
     done <"$lf_state_note"
   fi
   while IFS= read -r lf_d; do
+    lf_fix='make it readable'
     if [ -d "$lf_d" ]; then
       [ ! -r "$lf_d" ] || [ ! -x "$lf_d" ] || continue
       lf_why='it is a directory you cannot read'
     else
       lf_unknown "$lf_d" || continue
-      lf_why='a directory on its way, or on the way of a link it is, cannot be searched'
+      lf_why=$lf_unk_why lf_fix=$lf_unk_fix
     fi
     if [ -f "$lf_state_note" ] && grep -qxF -e "$lf_d" "$lf_state_note"; then
-      lf_die "cannot check $lf_d for a quick start that is set up: $lf_why. lanternfish-quickstart noted it in $lf_state_note: make it readable, or, if no quick start keeps its state there, remove that line from the note. Nothing was changed"
+      lf_die "cannot check $lf_d for a quick start that is set up: $lf_why. lanternfish-quickstart noted it in $lf_state_note: $lf_fix, or, if no quick start keeps its state there, remove that line from the note. Nothing was changed"
     fi
     lf_die "cannot check $lf_d for a quick start that is set up: $lf_why. Nothing was changed"
   done <<LF_EOF
@@ -1290,11 +1406,20 @@ lf_in_place() {
   done | awk 'NR > 1 { printf "; " } { printf "%s", $0 }'
 }
 
-# A signal (name, exit status: 130 INT, 143 TERM, 129 HUP): clean up,
-# then say what is in place at this point, and only that.
+# A signal (name, exit status: 130 INT, 143 TERM, 129 HUP): noted, and
+# the script exits; the cleanup (the EXIT trap) stops what docker runs for
+# it, waits for that to end, and says what is in place at this point, and
+# only that. In the EXIT trap, not here: bash runs no trap for a signal
+# while that signal's own trap runs, and a second signal must be able to
+# end the wait.
 lf_interrupted() {
   trap '' INT TERM HUP
-  lf_stop_build
+  lf_sig=$1
+  exit "$2"
+}
+
+# What a signal leaves, said once docker's command has ended (lf_cleanup).
+lf_said_interrupted() {
   # During the build: what it made is removed (unless the name took, see
   # lf_in_place), and the message says what stays.
   lf_after=''
@@ -1308,41 +1433,102 @@ lf_interrupted() {
     lf_built=0
     lf_stays
     lf_after=$lf_stays
+  elif [ "${lf_pulling:-0}" = 1 ] && [ "${lf_bg_left:-0}" = 1 ]; then
+    lf_after="This run was pulling the Debian base image $LF_BASE_IMAGE, and docker had not stopped: it may be in Docker, where it stays (docker image ls shows it; to remove it: docker image rm $LF_BASE_IMAGE)."
+  elif [ -n "${lf_base_before:-}" ]; then
+    lf_base_stays
+    lf_after=$lf_bstays
   fi
   lf_now=$(lf_in_place)
-  lf_cleanup
   lf_aft=${lf_after:+. $lf_after}
   case "${lf_phase:-prepare}:$lf_now" in
     prepare:)
-      printf 'lanternfish-install: interrupted (%s): nothing was installed and nothing was started%s\n' "$1" "$lf_aft" >&2 ;;
+      printf 'lanternfish-install: interrupted (%s): nothing was installed and nothing was started%s\n' "$lf_sig" "$lf_aft" >&2 ;;
     prepare:*)
-      printf 'lanternfish-install: interrupted (%s) before the files were installed; in place: %s. Nothing was started. Run this installer again to continue%s\n' "$1" "$lf_now" "$lf_aft" >&2 ;;
+      printf 'lanternfish-install: interrupted (%s) before the files were installed; in place: %s. Nothing was started. Run this installer again to continue%s\n' "$lf_sig" "$lf_now" "$lf_aft" >&2 ;;
     install:)
-      printf 'lanternfish-install: interrupted (%s) while installing, before anything was in place; nothing was started. Run this installer again to continue%s\n' "$1" "$lf_aft" >&2 ;;
+      printf 'lanternfish-install: interrupted (%s) while installing, before anything was in place; nothing was started. Run this installer again to continue%s\n' "$lf_sig" "$lf_aft" >&2 ;;
     install:*)
-      printf 'lanternfish-install: interrupted (%s) while installing; in place: %s. Nothing was started. Run this installer again to continue%s\n' "$1" "$lf_now" "$lf_aft" >&2 ;;
+      printf 'lanternfish-install: interrupted (%s) while installing; in place: %s. Nothing was started. Run this installer again to continue%s\n' "$lf_sig" "$lf_now" "$lf_aft" >&2 ;;
     up:*)
-      printf 'lanternfish-install: interrupted (%s) while the quick start was starting; installed: %s. The quick start may be partly started (lanternfish-quickstart status shows it): run this installer again to continue%s\n' "$1" "${lf_now:-what an earlier run put in place}" "$lf_aft" >&2 ;;
+      printf 'lanternfish-install: interrupted (%s) while the quick start was starting; installed: %s. The quick start may be partly started (lanternfish-quickstart status shows it): run this installer again to continue%s\n' "$lf_sig" "${lf_now:-what an earlier run put in place}" "$lf_aft" >&2 ;;
     *)
-      printf 'lanternfish-install: interrupted (%s)\n' "$1" >&2 ;;
+      printf 'lanternfish-install: interrupted (%s)\n' "$lf_sig" >&2 ;;
   esac
-  exit "$2"
 }
 
-# A build still running (this script was stopped alone, not with its
-# process group): stop it, so it loads nothing.
-lf_stop_build() {
-  if [ -n "${lf_tmp:-}" ] && [ -s "$lf_tmp/build.pid" ] && [ ! -e "$lf_tmp/build.rc" ]; then
-    lf_p=$(sed -n '1p' "$lf_tmp/build.pid")
-    case "$lf_p" in
-      '' | *[!0-9]*) ;;
-      *) kill -TERM "$lf_p" 2>/dev/null || true ;;
-    esac
-  fi
+# docker in the background, waited for: lf_dk_bg OUT ERR ARGS... (ERR
+# empty: with OUT) (a trap interrupts wait at once; a foreground command
+# is waited for first). Its
+# process id goes to lf_tmp/bg.pid (see lf_stop_bg) and its exit status to
+# lf_tmp/bg.rc and lf_bg_rc; true when it is 0.
+lf_dk_bg() {
+  lf_bgo=$1 lf_bge=$2
+  shift 2
+  rm -f "$lf_tmp/bg.pid" "$lf_tmp/bg.rc"
+  (
+    lf_dk_pid=$lf_tmp/bg.pid
+    if [ -n "$lf_bge" ]; then
+      lf_dk "$@" </dev/null >"$lf_bgo" 2>"$lf_bge"
+    else
+      lf_dk "$@" </dev/null >"$lf_bgo" 2>&1
+    fi
+    echo "$?" >"$lf_tmp/bg.rc"
+  ) &
+  wait "$!"
+  lf_bg_rc=$(cat "$lf_tmp/bg.rc" 2>/dev/null) || lf_bg_rc=''
+  [ "$lf_bg_rc" = 0 ]
+}
+
+# The docker command this run started in the background (lf_dk_bg, the
+# build), still running when the script stops: stopped, and waited for,
+# so that nothing it makes appears after the cleanup has looked. TERM goes
+# to that docker process and to its own child processes (buildx runs as
+# one: docker passes a stop on to it through a socket in TMPDIR, and
+# cannot when that path is too long, so buildx would build and load its
+# image after docker was told to stop); never to another process. The
+# wait ends when they have all ended, after 60 s, or at a second signal
+# to the script's process group (a second Ctrl-C). lf_bg_left=1 when they
+# had not ended.
+lf_stop_bg() {
+  lf_bg_left=0
+  [ -n "${lf_tmp:-}" ] && [ -s "$lf_tmp/bg.pid" ] && [ ! -e "$lf_tmp/bg.rc" ] || return 0
+  lf_p=$(sed -n '1p' "$lf_tmp/bg.pid")
+  case "$lf_p" in
+    '' | *[!0-9]*) return 0 ;;
+  esac
+  kill -0 "$lf_p" 2>/dev/null || return 0
+  # Its children, listed before docker is stopped (they lose it as their
+  # parent when it ends).
+  lf_ps=$(ps -A -o pid= -o ppid= 2>/dev/null | awk -v p="$lf_p" '$2 == p && $1 ~ /^[0-9]+$/ { print $1 }')
+  kill -TERM $lf_ps "$lf_p" 2>/dev/null || :
+  lf_say "stopping docker (process $lf_p${lf_ps:+ and its child processes $(echo $lf_ps)}) and waiting for it to end, for 60 s at most (a second Ctrl-C stops waiting)" >&2
+  lf_hurry=0 lf_w=0
+  trap 'lf_hurry=1' INT TERM HUP
+  while [ "$lf_hurry" = 0 ] && [ "$lf_w" -lt 60 ]; do
+    lf_up=''
+    for lf_q in "$lf_p" $lf_ps; do
+      ! kill -0 "$lf_q" 2>/dev/null || lf_up=1
+    done
+    [ -n "$lf_up" ] || break
+    # A second signal to the process group stops sleep too (bash runs no
+    # second trap for INT while the EXIT trap runs).
+    sleep 1 || lf_hurry=1
+    lf_w=$((lf_w + 1))
+  done
+  trap '' INT TERM HUP
+  [ -z "${lf_up:-}" ] || lf_bg_left=1
 }
 
 lf_cleanup() {
-  lf_stop_build
+  lf_stop_bg
+  [ -z "${lf_sig:-}" ] || lf_said_interrupted
+  # The check of the folder (lf_check_shared), stopped by a signal: its
+  # container, by its random name, if docker still has it.
+  if [ -n "${lf_probe:-}" ]; then
+    lf_dk rm -f "$lf_probe" >/dev/null 2>&1 </dev/null || :
+    lf_probe=''
+  fi
   # An image this run built and has not named, on any other way out:
   # removed, if it is still untagged.
   lf_rm_built
@@ -1396,6 +1582,14 @@ lf_check_wrapper_slot() {
 
 # $1 with every ' made safe inside single quotes.
 lf_squote() { printf '%s' "$1" | sed "s/'/'\\\\''/g"; }
+# $1 as one shell word: as it is when it holds only characters no shell
+# treats specially, else in single quotes.
+lf_shq() {
+  case "$1" in
+    '' | *[!A-Za-z0-9_./:@%+=,-]*) printf "'%s'" "$(lf_squote "$1")" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
 
 lf_write_wrapper() {
   lf_new=$lf_bin_dir/.lanternfish-quickstart.lanternfish-new
@@ -1440,6 +1634,108 @@ LF_EOF
   lf_say "wrote         $lf_wrapper (runs $lf_qdest/quickstart.sh)"
 }
 
+# The Debian base image, when this run pulled it: what stays in Docker
+# (lf_bstays), with the command that removes it. Empty when the engine
+# held it before this run.
+lf_base_stays() {
+  lf_bstays=''
+  [ "$lf_need_build" = 1 ] || return 0
+  case "${lf_base_before:-unknown}:$(lf_base_state)" in
+    absent:there) lf_bstays="This run pulled the Debian base image $LF_BASE_IMAGE; it stays in Docker, for a re-run (to remove it: docker image rm $LF_BASE_IMAGE)." ;;
+    there:* | *:absent) ;;
+    *) lf_bstays="If this run pulled the Debian base image $LF_BASE_IMAGE, it stays in Docker (docker image ls shows it; to remove it: docker image rm $LF_BASE_IMAGE)." ;;
+  esac
+}
+
+# Why docker failed to get something from a registry or to build, as far
+# as its output ($1) tells (lf_why). The builders echo the RUN step (as it
+# runs, in their error and in an excerpt of the Dockerfile), and its text
+# holds the git refusal: those lines are left out.
+lf_why_failed() {
+  grep -v -e 'apt-get' -e 'git --version' "$1" >"$lf_tmp/build.why" 2>/dev/null || :
+  if grep -qi 'no space left on device' "$lf_tmp/build.why"; then
+    lf_why="the Docker engine ran out of disk space (no space left on device). Free space in Docker (docker system df shows what uses it)"
+  elif grep -qi 'toomanyrequests' "$lf_tmp/build.why"; then
+    lf_why="Docker Hub's pull rate limit was reached (registry-1.docker.io answered toomanyrequests) for the base image. Wait, or sign in to Docker Hub with docker login"
+  elif lf_l=$(lf_build_match 'lanternfish: git is missing or older than [0-9.]*'); [ -n "$lf_l" ]; then
+    lf_why="Debian's ${lf_l#lanternfish: }, the daemon's minimum, so the image would not work"
+  elif lf_h=$(lf_build_match '([a-z0-9-]+\.)*debian\.org'); [ -n "$lf_h" ] &&
+    grep -qiE 'Failed to fetch|Temporary failure resolving|Could not resolve|Unable to connect|Could not connect|Connection (timed out|refused|failed)|Err:[0-9]' "$lf_tmp/build.why"; then
+    lf_why="could not reach $lf_h (Debian's package servers) for git, ca-certificates and tini. Check that the Docker engine can reach it (its network, proxy and firewall)"
+  elif lf_h=$(lf_build_match '(registry-1|auth|index|production\.cloudflare)\.docker\.(io|com)'); [ -n "$lf_h" ]; then
+    lf_why="could not reach $lf_h (Docker Hub) for the base image $LF_BASE_IMAGE. Check that the Docker engine can reach it (its network, proxy, firewall and registry mirror)"
+  else
+    lf_why=''
+  fi
+}
+
+# Whether the Docker engine lists the same entries in DIR as this machine
+# does, checked before anything is built or installed. An engine in a
+# virtual machine (Docker Desktop, Colima, others) sees only the folders
+# shared with it: Docker Desktop refuses a bind mount of any other
+# ("mounts denied"); with Colima, a path the virtual machine does not have
+# is refused ("bind source path does not exist"), and one it has is its
+# own folder, empty or another one. An engine on another machine sees
+# that machine's folders. So a one-shot container, with no network, as
+# you, lists DIR read-only, and the list must be the one this machine
+# gives. Only DIR's own entries are compared: what a link in DIR points to
+# is not (a link to a folder the engine does not see lists the same). Its
+# image: with a build, the Debian base image (pulled first when the engine
+# does not hold it; the build needs it anyway); with no build, the image
+# already named lanternfish/daemon:<version>, by its id (the one the quick
+# start runs), and nothing is pulled. Its name is random (lf_probe), and the
+# cleanup removes it by that name should a signal stop the run first.
+lf_check_shared() {
+  lf_ck_img=$LF_BASE_IMAGE
+  if [ "$lf_need_build" = 0 ]; then
+    lf_ck_img=$lf_have_id
+  else
+    lf_base_before=$(lf_base_state)
+  fi
+  if [ "$lf_need_build" = 1 ] && [ "$lf_base_before" != there ]; then
+    lf_say "pulling       the Debian base image $LF_BASE_IMAGE for linux/$lf_engine_arch (the build starts from it), to check what the Docker engine lists in $lf_repos"
+    # A signal during the pull: docker is stopped and waited for, then the
+    # message says whether the base is there (lf_said_interrupted).
+    lf_pulling=1
+    if ! lf_dk_bg "$lf_tmp/pull.log" '' pull --platform "linux/$lf_engine_arch" "$LF_BASE_IMAGE"; then
+      lf_pulling=0
+      tr '\r' '\n' <"$lf_tmp/pull.log" | tr -c '\n -~' '?' | sed '/^$/d' | cut -c1-300 >"$lf_tmp/pull.out"
+      lf_why_failed "$lf_tmp/pull.out"
+      lf_base_stays
+      lf_die "could not pull the Debian base image $LF_BASE_IMAGE: ${lf_why:-docker pull said: $(tail -3 "$lf_tmp/pull.out" | lf_clean_lines)}. Nothing was installed and nothing was started; run this again once that is fixed${lf_bstays:+. $lf_bstays}"
+    fi
+    lf_pulling=0
+  fi
+  lf_r=$(od -An -tx1 -N8 /dev/urandom 2>/dev/null | tr -d ' \n')
+  printf '%s\n' "$lf_r" | grep -qx '[0-9a-f]\{16\}' || lf_die "could not read 8 random bytes from /dev/urandom. Nothing was installed and nothing was started"
+  # --mount takes comma-separated fields; a field in double quotes may
+  # hold commas, and a double quote is doubled.
+  lf_src=$(printf '%s' "$lf_repos" | sed 's/"/""/g')
+  lf_probe=lf-try-check-$lf_r
+  lf_dk_bg "$lf_tmp/seen.engine" "$lf_tmp/seen.err" run --rm --pull never --network none --platform "linux/$lf_engine_arch" --name "$lf_probe" \
+    --user "$(id -u):$(id -g)" --read-only --entrypoint /bin/ls \
+    --mount "type=bind,\"src=$lf_src\",dst=/lf-repos,readonly" "$lf_ck_img" -A1 /lf-repos
+  lf_src=$lf_bg_rc
+  lf_probe=''
+  lf_base_stays
+  lf_shtext="A Docker engine in a virtual machine sees only the folders shared with it: with Docker Desktop, add $lf_repos (or a folder above it) in Settings > Resources > File sharing; with Colima, only your home folder is shared unless you mount more (colima start --mount, or mounts in its colima.yaml); or put your repositories under a folder that is shared. A Docker engine on another machine (DOCKER_HOST, or a remote context) sees that machine's folders, not this one's. Nothing was installed and nothing was started${lf_bstays:+. $lf_bstays}"
+  if [ "$lf_src" != 0 ]; then
+    lf_e=$(tr '\n' ' ' <"$lf_tmp/seen.err" | lf_clean_lines)
+    if grep -qiE 'mounts denied|not shared from the host|is not known to Docker|bind source path does not exist' "$lf_tmp/seen.err"; then
+      lf_die "the Docker engine cannot see $lf_repos (docker run said: $lf_e). $lf_shtext"
+    fi
+    lf_die "could not check what the Docker engine lists in $lf_repos: a container that lists it failed (docker run said: $lf_e). Nothing was installed and nothing was started${lf_bstays:+. $lf_bstays}"
+  fi
+  ls -A1 "$lf_repos" >"$lf_tmp/seen.here" 2>/dev/null </dev/null ||
+    lf_die "--try $lf_repos: cannot list the directory. Nothing was installed and nothing was started${lf_bstays:+. $lf_bstays}"
+  if ! cmp -s "$lf_tmp/seen.here" "$lf_tmp/seen.engine"; then
+    lf_n_here=$(wc -l <"$lf_tmp/seen.here" | tr -d ' ')
+    lf_n_eng=$(wc -l <"$lf_tmp/seen.engine" | tr -d ' ')
+    lf_die "the Docker engine does not list the same entries in $lf_repos as this machine does: it lists $lf_n_eng entries there, this machine $lf_n_here, not the same ones. $lf_shtext"
+  fi
+  lf_say "ok: the Docker engine lists the same entries in $lf_repos as this machine does"
+}
+
 # Build the image on the engine from the verified server archive: a
 # context of the files its Dockerfile copies, with the release image's
 # modes; the engine's own builder, the engine's platform, and docker run
@@ -1463,49 +1759,65 @@ lf_build_image() {
   # From here a failure or a signal removes what the build made and says
   # what stays (lf_after_build): whether the base is here before the build
   # tells whether the build pulled it.
-  lf_gone='' lf_iid='' lf_built_id=''
-  lf_base_before=$(lf_base_state)
+  lf_gone='' lf_iid='' lf_btag=''
+  # The build's temporary name: random, and checked free (see lf_rm_built).
+  lf_r=$(od -An -tx1 -N8 /dev/urandom 2>/dev/null | tr -d ' \n')
+  printf '%s\n' "$lf_r" | grep -qx '[0-9a-f]\{16\}' || lf_die "could not read 8 random bytes from /dev/urandom. Nothing was installed and nothing was started"
+  ! lf_image_id "$lf_image_name-try.$lf_r" "Nothing was installed and nothing was started" ||
+    lf_die "the temporary name $lf_image_name-try.$lf_r for the build names an image already ($lf_fid); run this again. Nothing was installed and nothing was started"
+  lf_btag=$lf_image_name-try.$lf_r
   lf_in_build=1
   lf_say "building      $lf_image_name for linux/$lf_engine_arch (the build's output follows)"
-  # The output, made printable, is shown and kept to name a failure.
-  # docker notes its process id first (build.pid), so that a stop of this
-  # script alone also stops the build (lf_cleanup). The pipeline runs in
-  # the background and is waited for: a trap waits for a foreground
-  # command to end, but interrupts wait.
+  # The output, made printable, is shown and kept to name a failure; as
+  # docker writes it, it is also kept whole (build.raw: tee does not hold
+  # output back, the filters after it may, and a signal to the process
+  # group ends them too), for the classic builder's step ids (lf_rm_steps).
+  # docker notes its process id first (bg.pid), so that a stop of this
+  # script alone also stops the build, and the cleanup waits for its end
+  # (lf_stop_bg). The pipeline runs in the background and is waited for: a
+  # trap waits for a foreground command to end, but interrupts wait.
+  rm -f "$lf_tmp/bg.pid" "$lf_tmp/bg.rc"
   (
-    lf_dk_pid=$lf_tmp/build.pid
+    lf_dk_pid=$lf_tmp/bg.pid
     if [ "$lf_builder" = buildx ]; then
       set -- buildx build --builder "$lf_ctxname" --platform "linux/$lf_engine_arch" --load \
-        --provenance=false --sbom=false --progress=plain --iidfile "$lf_tmp/iid" \
-        --file "$lf_ctx/Dockerfile" "$lf_ctx"
+        --provenance=false --sbom=false --progress=plain --tag "$lf_btag" --iidfile "$lf_tmp/iid" \
+        --metadata-file "$lf_tmp/metadata.json" --file "$lf_ctx/Dockerfile" "$lf_ctx"
     else
       lf_dk_set=DOCKER_BUILDKIT=0
-      set -- build --force-rm --platform "linux/$lf_engine_arch" --iidfile "$lf_tmp/iid" \
+      set -- build --force-rm --platform "linux/$lf_engine_arch" --tag "$lf_btag" --iidfile "$lf_tmp/iid" \
         --file "$lf_ctx/Dockerfile" "$lf_ctx"
     fi
     lf_dk "$@" </dev/null 2>&1
-    echo "$?" >"$lf_tmp/build.rc"
-  ) | tr '\r' '\n' | tr -c '\n -~' '?' | sed '/^$/d' | cut -c1-300 | tee "$lf_tmp/build.log" | sed 's/^/  | /' &
+    echo "$?" >"$lf_tmp/bg.rc"
+  ) | tee "$lf_tmp/build.raw" | tr '\r' '\n' | tr -c '\n -~' '?' | sed '/^$/d' | cut -c1-300 | tee "$lf_tmp/build.log" | sed 's/^/  | /' &
   wait "$!"
-  lf_brc=$(cat "$lf_tmp/build.rc" 2>/dev/null) || lf_brc=''
+  lf_brc=$(cat "$lf_tmp/bg.rc" 2>/dev/null) || lf_brc=''
   [ "$lf_brc" = 0 ] || lf_build_failed
-  lf_iid=$(sed -n '1p' "$lf_tmp/iid" 2>/dev/null) || lf_iid=''
-  case "$lf_iid" in
-    sha256:*) ;;
-    *) lf_die "the image build gave no image id; nothing was installed and nothing was started" ;;
-  esac
-  case "${lf_iid#sha256:}" in
-    '' | *[!0-9a-f]*) lf_die "the image build gave no image id; nothing was installed and nothing was started" ;;
-  esac
-  [ "${#lf_iid}" -eq 71 ] || lf_die "the image build gave no image id; nothing was installed and nothing was started"
-  if grep -qxF "$lf_iid" "$lf_tmp/ids-before"; then
-    lf_built_id=''
-    lf_gone="The image the build gave back ($lf_iid) was in this Docker engine before the build; it is left as it is."
-  else
-    lf_built_id=$lf_iid
+  # The id the builder reports (--iidfile): buildx writes the image's
+  # config digest there, the classic builder the engine's image id. The
+  # engine's own id for the image is what its temporary name names: with
+  # the classic image store that is the config digest; with the containerd
+  # image store it is the manifest digest, which buildx reports as
+  # containerimage.digest in --metadata-file. Any other answer is unclear,
+  # and nothing is used.
+  lf_rid=$(sed -n '1p' "$lf_tmp/iid" 2>/dev/null) || lf_rid=''
+  printf '%s\n' "$lf_rid" | grep -qx 'sha256:[0-9a-f]\{64\}' ||
+    lf_die "the image build gave no image id; nothing was installed and nothing was started"
+  lf_image_id "$lf_btag" "Nothing was installed and nothing was started" ||
+    lf_die "the build finished, but its image ($lf_rid) is not in this Docker engine (it was not loaded); nothing was installed and nothing was started"
+  lf_iid=$lf_fid
+  if [ "$lf_iid" != "$lf_rid" ]; then
+    lf_md='' lf_mc=''
+    if [ "$lf_builder" = buildx ] && [ -f "$lf_tmp/metadata.json" ]; then
+      lf_md=$(sed -n 's/^ *"containerimage\.digest": *"\(sha256:[0-9a-f]\{64\}\)",\{0,1\} *$/\1/p' "$lf_tmp/metadata.json")
+      lf_mc=$(sed -n 's/^ *"containerimage\.config\.digest": *"\(sha256:[0-9a-f]\{64\}\)",\{0,1\} *$/\1/p' "$lf_tmp/metadata.json")
+    fi
+    lf_meta=''
+    [ -z "$lf_md$lf_mc" ] || lf_meta=" (its metadata: image ${lf_md:-none}, config ${lf_mc:-none})"
+    [ -n "$lf_md" ] && [ "$lf_md" = "$lf_iid" ] && [ "$lf_mc" = "$lf_rid" ] ||
+      lf_die "could not tell which image the build made: this Docker engine gives the image named $lf_btag the id $lf_iid, and the build reported $lf_rid$lf_meta. Nothing was installed and nothing was started"
   fi
-  lf_image_id "$lf_iid" "Nothing was installed and nothing was started" ||
-    lf_die "the build finished, but its image ($lf_iid) is not in this Docker engine (it was not loaded); nothing was installed and nothing was started"
   lf_image_facts "$lf_iid" ||
     lf_die "could not read the image built ($lf_iid): docker image inspect failed. Nothing was installed and nothing was started"
   # The release image's facts: platform, user, the version and commit
@@ -1534,8 +1846,9 @@ lf_build_image() {
   # it off an image that took it meanwhile.
   if lf_image_id "$lf_image_name" "Nothing was installed and nothing was started"; then
     if [ "$lf_fid" = "$lf_iid" ]; then
-      lf_in_build=0 lf_built_id='' lf_built=1
-      lf_say "note: $lf_image_name already names the image built ($lf_iid)"
+      lf_in_build=0 lf_built=1 lf_gone=''
+      lf_drop_btag
+      lf_say "note: $lf_image_name already names the image built ($lf_iid)${lf_gone}"
       return 0
     fi
     lf_image_facts "$lf_fid" && lf_known=$(lf_show_facts) || lf_known="its facts could not be read"
@@ -1552,39 +1865,27 @@ lf_build_image() {
   # and the tag is as short as two docker calls. Read the name back.
   lf_image_id "$lf_image_name" "Nothing was installed and nothing was started" && [ "$lf_fid" = "$lf_iid" ] ||
     lf_die "after docker tag, $lf_image_name does not name the image built (another image took the name at the same moment); that image is left as it is. Nothing was installed and nothing was started"
-  lf_in_build=0 lf_built_id='' lf_built=1
+  lf_in_build=0 lf_built=1 lf_gone=''
+  lf_drop_btag
   lf_say "built         $lf_image_name ($lf_iid)"
+  [ -z "$lf_gone" ] || lf_say "note:${lf_gone}"
 }
 
 # The first match of the extended regular expression $1 in the build's
 # own output, if any.
 lf_build_match() { grep -oE "$1" "$lf_tmp/build.why" 2>/dev/null | sed -n '1p'; }
 
-# A failed build: say why, as far as its output tells, and stop. Nothing
-# is installed yet and nothing was started. The builders echo the RUN
-# step (as it runs, in their error and in an excerpt of the Dockerfile),
-# and its text holds the git refusal: those lines are left out.
+# A failed build: say why, as far as its output tells (lf_why_failed),
+# and stop. Nothing is installed yet and nothing was started.
 lf_build_failed() {
-  grep -v -e 'apt-get' -e 'git --version' "$lf_tmp/build.log" >"$lf_tmp/build.why" 2>/dev/null || :
-  if grep -qi 'no space left on device' "$lf_tmp/build.why"; then
-    lf_why="the Docker engine ran out of disk space (no space left on device). Free space in Docker (docker system df shows what uses it)"
-  elif grep -qi 'toomanyrequests' "$lf_tmp/build.why"; then
-    lf_why="Docker Hub's pull rate limit was reached (registry-1.docker.io answered toomanyrequests) for the base image. Wait, or sign in to Docker Hub with docker login"
-  elif lf_l=$(lf_build_match 'lanternfish: git is missing or older than [0-9.]*'); [ -n "$lf_l" ]; then
-    lf_why="Debian's ${lf_l#lanternfish: }, the daemon's minimum, so the image would not work"
-  elif lf_h=$(lf_build_match '([a-z0-9-]+\.)*debian\.org'); [ -n "$lf_h" ] &&
-    grep -qiE 'Failed to fetch|Temporary failure resolving|Could not resolve|Unable to connect|Could not connect|Connection (timed out|refused|failed)|Err:[0-9]' "$lf_tmp/build.why"; then
-    lf_why="could not reach $lf_h (Debian's package servers) for git, ca-certificates and tini. Check that the Docker engine can reach it (its network, proxy and firewall)"
-  elif lf_h=$(lf_build_match '(registry-1|auth|index|production\.cloudflare)\.docker\.(io|com)'); [ -n "$lf_h" ]; then
-    lf_why="could not reach $lf_h (Docker Hub) for the base image $LF_BASE_IMAGE. Check that the Docker engine can reach it (its network, proxy, firewall and registry mirror)"
-  else
-    lf_why="docker exited ${lf_brc:-without a status}; its output is above"
-  fi
+  lf_why_failed "$lf_tmp/build.log"
+  [ -n "$lf_why" ] || lf_why="docker exited ${lf_brc:-without a status}; its output is above"
   lf_die "the image build failed: $lf_why. Nothing was installed and nothing was started; run this again once that is fixed"
 }
 
 lf_run_up() {
-  lf_up_args="up --repos $lf_repos${lf_port:+ --port $lf_port}"
+  # For the messages: as a shell reads it, so that it can be pasted.
+  lf_up_args="up --repos $(lf_shq "$lf_repos")${lf_port:+ --port $lf_port}"
   lf_say "running       lanternfish-quickstart $lf_up_args"
   (
     unset LF_IMAGE LF_IMAGE_DIR LF_PROJECT LF_STATE_DIR DOCKER_DEFAULT_PLATFORM
@@ -1694,7 +1995,7 @@ ${lf_v##*/}" ;;
     lf_say "note: the Docker image lanternfish/daemon:$lf_v stays in Docker (this script runs no docker command to uninstall); remove it with: docker image rm lanternfish/daemon:$lf_v"
   done
   [ -z "$lf_versions" ] ||
-    lf_say "note: Docker may also keep the Debian base image the build pulled ($LF_BASE_IMAGE) and the build cache; docker image ls and docker builder du show them; docker image rm $LF_BASE_IMAGE removes the base image; to remove the build cache: docker builder prune, which empties the build cache of every project on this Docker engine, not only lanternfish's"
+    lf_say "note: Docker may also keep the Debian base image the trial pulled ($LF_BASE_IMAGE) and the build cache; docker image ls and docker builder du show them; docker image rm $LF_BASE_IMAGE removes the base image; to remove the build cache: docker builder prune, which empties the build cache of every project on this Docker engine, not only lanternfish's"
   [ -z "$lf_versions" ] ||
     lf_say "note: a buildx build that pulled may also have made BuildKit's registry token seed, .token_seed and .token_seed.lock in docker's configuration directory ($(printf '%s' "${DOCKER_CONFIG:-$HOME/.docker}" | tr -d '[:cntrl:]')); they are docker's own, other builds use them too, and they stay (docker makes them again if they are removed)"
   lf_say "uninstall done (no shell start-up file was ever edited)"

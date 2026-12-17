@@ -15,7 +15,11 @@
 #   /tmp, a non-root uid, no restart policy;
 # - something mounted at /var/lib/lanternfish (a volume or a tmpfs), so the
 #   image's VOLUME never creates an anonymous volume;
-# - the image's HEALTHCHECK disabled everywhere but on `lanternfish`;
+# - the image's HEALTHCHECK (it probes the daemon) disabled on the one-shots;
+#   `net` and the git sidecar have a check of their own, with every timing
+#   field set: `up --wait` waits on them, and Compose before 5.0.2 fails it
+#   on a container whose check is disabled ("has no healthcheck
+#   configured");
 # - the one-shots are in the `tools` profile: a plain `docker compose up`
 #   never starts them, and quickstart.sh runs them with `run --rm --no-deps`.
 
@@ -35,8 +39,15 @@ services:
     tmpfs:
       - "/tmp:rw,nosuid,nodev,noexec,size=1m"
       - "/var/lib/lanternfish:rw,nosuid,nodev,noexec,size=1m"
+    # It runs. Probed every second until the first pass, so `up --wait` is
+    # not slowed down, then every 30 s.
     healthcheck:
-      disable: true
+      test: ["CMD", "/usr/bin/true"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+      start_interval: 1s
     networks: [default]
     ports:
       - "127.0.0.1:${LF_PORT:?LF_PORT is not set}:18765"

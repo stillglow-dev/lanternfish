@@ -103,7 +103,7 @@ aline() { printf 'release@lanternfish.io namespaces="lanternfish-release,lantern
 aline primary >"$K/primary_only"
 
 # --- TLS: a throwaway certificate for 127.0.0.1 ----------------------------
-(cd "$TMP/ca" && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+(cd "$TMP/ca" && openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -pkeyopt ec_param_enc:named_curve -nodes \
   -keyout key.pem -out cert.pem -days 2 -subj /CN=127.0.0.1 \
   -addext "subjectAltName=IP:127.0.0.1" >/dev/null 2>&1) || { echo "install-test.sh: openssl could not make a certificate" >&2; exit 1; }
 
@@ -366,7 +366,8 @@ gets() { grep -c "^GET /$1/" "$SRVLOG" || true; }
 #     created label and date, and BUILDX_GIT_LABELS=full labels the image
 #     with a git revision and source.
 # FD_INSPECT_FAIL makes image inspect fail with another error: all, facts
-# (only the facts template), name-after-build (a name, once a build ran),
+# (only the facts template), name-after-build (a name but the build's
+# temporary one, once a build ran), tmp-after-build (that one, then),
 # base (the Debian base image's reference, never an id);
 # FD_INSPECT_ODD=base has image inspect of that reference succeed and
 # print nothing;
@@ -393,11 +394,40 @@ gets() { grep -c "^GET /$1/" "$SRVLOG" || true; }
 # makes image rm fail. As the engine does, each classic step image has the
 # step before as its parent (the classic build's image has the last step),
 # and image rm also removes the untagged parents that no other image
-# builds on, unless --no-prune. Every call is logged to FD_LOG.
+# builds on, unless --no-prune. image rm of a name the image shares with
+# others removes only that name. A build's --tag names the image it made.
+# FD_STORE=containerd is the containerd image store: the engine's id of a
+# built image is its manifest digest, while buildx's --iidfile holds its
+# config digest (buildx always writes the config digest there); buildx's
+# --metadata-file holds both (containerimage.digest and
+# containerimage.config.digest), whatever the store. FD_IID_ODD=1 has the
+# build report, in --iidfile and the metadata, an id the engine does not
+# give the image. pull makes the Debian base image as the classic build
+# does, and fails as a registry does (FD_BUILD_FAIL ratelimit or hub);
+# run of an image the engine holds lists its --mount's src as ls -A1 does,
+# but FD_SHARE=denied (Docker Desktop's "mounts denied"), empty (Colima:
+# the virtual machine's own, empty folder), other (as many entries, other
+# names) or fail (another error). --mount is read as docker reads it, as
+# one CSV record: a double quote inside a quoted field must be doubled,
+# and one in a field not quoted is refused. FD_RUN_SLEEP waits first
+# (FD_STATE/running marks it); FD_PULL_SLEEP has pull wait first
+# (FD_STATE/pulling, its process id), and FD_PULL_IGNORE=1 has it ignore
+# INT, TERM and HUP. FD_META_ODD=1 has buildx's metadata give another
+# config digest than its --iidfile. FD_DROP_NAME=1 has something remove
+# the release's name just before the installer asks how many names the
+# image under the temporary name has. buildx build runs as docker runs
+# its plugins: docker starts the build as a child process and waits for
+# it. A TERM to docker does not reach that child (as when docker cannot
+# make its socket in TMPDIR): docker goes on waiting, and the child builds
+# and loads; a TERM to the child stops it. FD_PLUGIN=orphan: docker dies
+# of a TERM, and the child ignores it, builds and loads after docker died
+# (FD_STATE/plugin holds the child's process id). FD_STEPS_FIRST=1 has
+# the classic build make its steps first, then wait FD_BUILD_SLEEP.
+# Every call is logged to FD_LOG.
 cat >"$TMP/fakebin/docker" <<'EOF'
 #!/bin/sh
 if [ -z "${FD_STATE:-}" ] && [ -f "${HOME:-/nonexistent}/.fd-env" ]; then . "$HOME/.fd-env"; fi
-printf '%s\n' "$*" >>"${FD_LOG:-/dev/null}"
+[ -n "${FD_IN_PLUGIN:-}" ] || printf '%s\n' "$*" >>"${FD_LOG:-/dev/null}"
 S=${FD_STATE:-/nonexistent-fd-state}
 mkdir -p "$S/ids" "$S/tags" 2>/dev/null || true
 LABELS=org.opencontainers.image.created,org.opencontainers.image.description,org.opencontainers.image.licenses,org.opencontainers.image.revision,org.opencontainers.image.title,org.opencontainers.image.version
@@ -452,13 +482,17 @@ case "$*" in
     eval "last=\${$#}"
     fmt=''; [ "$3" != --format ] || fmt=$4
     [ "${FD_INSPECT_FAIL:-}" != all ] || denied
-    case "$last" in sha256:*) ;; *) [ "${FD_INSPECT_FAIL:-}" != name-after-build ] || [ ! -e "$S/built" ] || denied ;; esac
+    case "$last" in sha256:* | *-try.*) ;; *) [ "${FD_INSPECT_FAIL:-}" != name-after-build ] || [ ! -e "$S/built" ] || denied ;; esac
+    case "$last" in *-try.*) [ "${FD_INSPECT_FAIL:-}" != tmp-after-build ] || [ ! -e "$S/built" ] || denied ;; esac
     case "$last" in debian:*@sha256:*) [ "${FD_INSPECT_FAIL:-}" != base ] || denied ;; esac
     case "$last" in debian:*@sha256:*) [ "${FD_INSPECT_ODD:-}" != base ] || exit 0 ;; esac
     i=$(idof "$last") || nosuch "$last"
     case "$fmt" in
       '{{.Id}}') echo "sha256:$i" ;;
       '{{len .RepoTags}}') ntags "sha256:$i" ;;
+      '{{.Id}} {{len .RepoTags}}')
+        case "$last" in *-try.*) [ "${FD_DROP_NAME:-0}" != 1 ] || rm -f "$(tagf "${last%-try.*}")" ;; esac
+        echo "sha256:$i $(ntags "sha256:$i")" ;;
       *'{{.Config.User}}'*)
         [ "${FD_INSPECT_FAIL:-}" != facts ] || denied
         [ -n "$(fld "$i" 3)" ] || { echo "template parsing error: template: :1:43: executing \"\" at <.Config.User>: map has no entry for key \"User\"" >&2; exit 1; }
@@ -483,6 +517,10 @@ case "$*" in
   "image rm "*)
     eval "last=\${$#}"
     i=$(idof "$last") || nosuch "$last"
+    case "$last" in
+      sha256:*) ;;
+      *) if [ "$(ntags "sha256:$i")" -gt 1 ]; then rm -f "$(tagf "$last")"; echo "Untagged: $last"; exit 0; fi ;;
+    esac
     [ "${FD_RM_FAIL:-0}" != 1 ] || { echo "Error response from daemon: conflict: unable to delete $i (cannot be forced) - image is being used by running container 0123abcd" >&2; exit 1; }
     [ "$(ntags "sha256:$i")" -le 1 ] || { echo "Error response from daemon: conflict: unable to delete $i (must be forced) - image is referenced in multiple repositories" >&2; exit 1; }
     for t in "$S"/tags/*; do [ -f "$t" ] && [ "$(cat "$t")" = "sha256:$i" ] && { echo "Untagged: ${t##*/}"; rm -f "$t"; }; done
@@ -495,12 +533,97 @@ case "$*" in
         rm -f "$S/ids/$pp"; echo "Deleted: sha256:$pp"; i=$pp
       done
     fi ;;
+  "pull "*)
+    eval "last=\${$#}"
+    case "${FD_BUILD_FAIL:-}" in
+      ratelimit) echo "Error response from daemon: toomanyrequests: You have reached your unauthenticated pull rate limit. https://www.docker.com/increase-rate-limit" >&2; exit 1 ;;
+      hub) echo "Error response from daemon: Get \"https://registry-1.docker.io/v2/\": dial tcp: lookup registry-1.docker.io on 192.0.2.1:53: no such host" >&2; exit 1 ;;
+    esac
+    [ "${FD_PULL_IGNORE:-0}" != 1 ] || trap '' TERM HUP INT
+    [ -z "${FD_PULL_SLEEP:-}" ] || { echo "$$" >"$S/pulling"; sleep "$FD_PULL_SLEEP"; }
+    if ! idof "$last" >/dev/null; then
+      echo "linux|arm64||||||" >"$S/ids/$(hexof "$last")"
+      if [ "${FD_BASE_DIGEST:-0}" = 1 ]; then
+        mkdir -p "$S/digests"; echo "sha256:$(hexof "$last")" >"$(digf "$last")"
+      else
+        echo "sha256:$(hexof "$last")" >"$(tagf "$last")"
+      fi
+    fi
+    echo "Status: Downloaded newer image for $last" ;;
+  "run "*)
+    src='' img=''
+    shift
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --mount)
+          src=$(printf '%s' "$2" | awk 'BEGIN { RS = "\001" } {
+            s = $0; n = length(s); i = 1; out = ""
+            while (1) {
+              f = ""
+              if (substr(s, i, 1) == "\"") {
+                i++
+                while (1) {
+                  if (i > n) { print "extraneous or missing \" in quoted-field"; exit 1 }
+                  c = substr(s, i, 1)
+                  if (c == "\"") {
+                    d = substr(s, i + 1, 1)
+                    if (d == "\"") { f = f "\""; i += 2; continue }
+                    if (d == "," || i + 1 > n) { i++; break }
+                    print "extraneous or missing \" in quoted-field"; exit 1
+                  }
+                  f = f c; i++
+                }
+              } else {
+                while (i <= n && substr(s, i, 1) != ",") {
+                  c = substr(s, i, 1)
+                  if (c == "\"") { print "bare \" in non-quoted-field"; exit 1 }
+                  f = f c; i++
+                }
+              }
+              if (f ~ /^src=/) out = substr(f, 5)
+              if (i > n) break
+              i++
+            }
+            printf "%s", out
+          }') || { echo "invalid argument \"$2\" for \"--mount\" flag: parse error on line 1: $src" >&2; exit 125; }
+          shift ;;
+        --pull | --network | --platform | --name | --user | --entrypoint) shift ;;
+        --*) ;;
+        *) img=$1; break ;;
+      esac
+      shift
+    done
+    idof "$img" >/dev/null || { echo "docker: Error response from daemon: No such image: $img" >&2; exit 125; }
+    : >"$S/ran"
+    [ -z "${FD_RUN_SLEEP:-}" ] || { : >"$S/running"; sleep "$FD_RUN_SLEEP"; }
+    case "${FD_SHARE:-}" in
+      denied) echo "docker: Error response from daemon: mounts denied: " >&2
+        echo "The path $src is not shared from the host and is not known to Docker." >&2; exit 125 ;;
+      empty) exit 0 ;;
+      fail) echo "docker: Error response from daemon: something else" >&2; exit 125 ;;
+      other) ls -A1 "$src" | sed 's/^/other-/'; exit 0 ;;
+    esac
+    ls -A1 "$src" ;;
   "buildx build "* | "build "*)
+    if [ "$1" = buildx ] && [ -z "${FD_IN_PLUGIN:-}" ]; then
+      [ "${FD_PLUGIN:-}" = orphan ] || trap ':' TERM HUP
+      FD_IN_PLUGIN=1 "$0" "$@" &
+      k=$!
+      r=0
+      while kill -0 "$k" 2>/dev/null; do wait "$k" && r=0 || r=$?; done
+      exit "$r"
+    fi
+    if [ -n "${FD_IN_PLUGIN:-}" ] && [ "${FD_PLUGIN:-}" = orphan ]; then
+      trap '' TERM HUP INT
+      echo "$$" >"$S/plugin"
+    fi
     bx=0; [ "$1" != buildx ] || bx=1
-    iid='' plat='' ctx=''
+    iid='' plat='' ctx='' btag='' meta=''
     while [ "$#" -gt 0 ]; do
       case "$1" in
         --iidfile) iid=$2; shift ;;
+        --tag) btag=$2; shift ;;
+        --metadata-file) meta=$2; shift ;;
         --platform) plat=$2; shift ;;
         --builder | --file) shift ;;
         --*) ;;
@@ -514,14 +637,14 @@ case "$*" in
       echo "bxcfg ${BUILDX_CONFIG-unset}"
       echo "env DOCKER_DEFAULT_PLATFORM=${DOCKER_DEFAULT_PLATFORM-unset} BUILDX_BUILDER=${BUILDX_BUILDER-unset} DOCKER_BUILDKIT=${DOCKER_BUILDKIT-unset}"
       echo "path $PATH"
-      echo "envnames $(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | grep -vxE 'PWD|OLDPWD|SHLVL|_' | sort | tr '\n' ' ')"
+      echo "envnames $(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | grep -vxE 'PWD|OLDPWD|SHLVL|_|FD_IN_PLUGIN' | sort | tr '\n' ' ')"
       ls -ln "$ctx" | awk 'NR > 1 { print "ctx " substr($1, 1, 10) " " $NF }' | sort
     } >"$S/build"
     echo "#1 [internal] load build definition from Dockerfile"
     # as BuildKit does: the step echoed, with the refusal text in it
     echo "#6 [2/5] RUN apt-get update  && apt-get install -y git ca-certificates tini  && git --version | awk '{ print \"lanternfish: git is missing or older than 2.46, the minimum of lanternfish-daemon (MIN_GIT)\" }'"
     [ -z "${FD_BUILD_CR:-}" ] || printf 'step one\r\nprogress 10%%\rprogress 50%%\n\033[1mbold\n'
-    [ -z "${FD_BUILD_SLEEP:-}" ] || sleep "$FD_BUILD_SLEEP"
+    [ -z "${FD_BUILD_SLEEP:-}" ] || [ "${FD_STEPS_FIRST:-0}" = 1 ] || sleep "$FD_BUILD_SLEEP"
     if [ "${FD_TAG_DURING_BUILD:-0}" = 1 ]; then
       o=$(hexof other); echo "linux|arm64|10001:10001|0.2.0|other|1765000000|2025-12-06T05:46:40Z|$LABELS" >"$S/ids/$o"
       echo "sha256:$o" >"$(tagf "lanternfish/daemon:$(sed -n 's/^ARG LF_VERSION=//p' "$ctx/Dockerfile")")"
@@ -549,6 +672,7 @@ case "$*" in
             echo " ---> $(printf '%s' "$si" | cut -c1-12)"
           done ;;
       esac
+      [ "${FD_STEPS_FIRST:-0}" != 1 ] || sleep "$FD_BUILD_SLEEP"
     fi
     case "${FD_BUILD_FAIL:-}" in
       ratelimit) echo "#2 ERROR: failed to resolve source metadata for docker.io/library/debian@sha256:x: unexpected status from GET request to https://registry-1.docker.io/v2/library/debian/manifests/sha256:x: 429 Too Many Requests"
@@ -584,12 +708,21 @@ case "$*" in
     [ "${FD_BAD_FACTS:-}" != date ] || created=2001-01-01T00:00:00Z
     [ "${FD_BAD_FACTS:-}" != labels ] || keys="com.example.extra,$LABELS"
     [ "${FD_BAD_FACTS:-}" != rev ] || rev=fedcbafedcbafedcbafedcbafedcbafedcbafedc
-    i=$(hexof "$ver $com $p")
-    [ "${FD_BUILD_FAIL:-}" = noload ] || echo "${p%%/*}|${p#*/}|$user|$ver|$rev|$clabel|$created|$keys" >"$S/ids/$i"
-    [ "$bx" = 1 ] || [ -z "${pa:-}" ] || echo "$pa" >"$S/parent/$i"
-    [ "${FD_NAME_BUILT:-0}" != 1 ] || echo "sha256:$i" >"$(tagf someone/else:1)"
+    i=$(hexof "$ver $com $p")   # the config digest
+    m=$(hexof "manifest $i")     # the manifest digest
+    e=$i; [ "${FD_STORE:-}" != containerd ] || e=$m
+    if [ "${FD_BUILD_FAIL:-}" != noload ]; then
+      echo "${p%%/*}|${p#*/}|$user|$ver|$rev|$clabel|$created|$keys" >"$S/ids/$e"
+      [ -z "$btag" ] || echo "sha256:$e" >"$(tagf "$btag")"
+    fi
+    [ "$bx" = 1 ] || [ -z "${pa:-}" ] || echo "$pa" >"$S/parent/$e"
+    [ "${FD_NAME_BUILT:-0}" != 1 ] || echo "sha256:$e" >"$(tagf someone/else:1)"
     : >"$S/built"
-    printf 'sha256:%s' "$i" >"$iid"
+    r=$i; [ "$bx" = 1 ] || r=$e
+    [ "${FD_IID_ODD:-0}" != 1 ] || { r=$(hexof odd); i=$r; m=$r; }
+    printf 'sha256:%s' "$r" >"$iid"
+    [ "$bx" = 0 ] || [ -z "$meta" ] ||
+      printf '{\n  "buildx.build.ref": "default/default/x",\n  "containerimage.config.digest": "sha256:%s",\n  "containerimage.descriptor": {\n    "digest": "sha256:%s",\n    "mediaType": "application/vnd.oci.image.manifest.v1+json",\n    "size": 1\n  },\n  "containerimage.digest": "sha256:%s"\n}' "$([ "${FD_META_ODD:-0}" != 1 ] && echo "$i" || hexof odd-config)" "$m" "$m" >"$meta"
     echo "#9 DONE 0.1s" ;;
   *) exit 0 ;;
 esac
@@ -672,6 +805,16 @@ getf() { grep -c "^GET /$1/$2\$" "$SRVLOG" || true; } # SCENARIO FILE: how often
 E() { printf '%s' "$TMP/engine/$HN"; }                # the fake engine of the current home
 named() { [ -f "$(E)/tags/lanternfish_daemon_$V" ]; }  # lanternfish/daemon:$V is in it
 builds() { grep -cE '^(buildx )?build ' "$TMP/docker.log" || true; }
+# nothing in the engine but, at most, the Debian base image (--try pulls
+# it, when the engine does not hold it, to check what the engine lists in DIR)
+nobuilt() {
+  [ -z "$(ls "$(E)/ids" 2>/dev/null | grep -vx "$(hx "$BASEREF")")" ] &&
+    [ -z "$(ls "$(E)/tags" 2>/dev/null | grep -vx "$(printf '%s' "$BASEREF" | tr '/:' '__')")" ]
+}
+TRYTAG='lanternfish/daemon:[0-9.]*-try\.[0-9a-f]\{16\}' # the build's temporary name
+# no image rm but of the build's temporary name alone (without --no-prune:
+# docker then removes only the name, the image having another)
+rm_only_tmp() { ! grep "^image rm" "$TMP/docker.log" | grep -vqx "image rm --no-prune $TRYTAG"; }
 hx() { printf '%s' "$1" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64; } # the fake's ids
 LABELS=org.opencontainers.image.created,org.opencontainers.image.description,org.opencontainers.image.licenses,org.opencontainers.image.revision,org.opencontainers.image.title,org.opencontainers.image.version
 CTX_WANT="ctx -rw-r--r-- Dockerfile
@@ -777,7 +920,11 @@ hand() { # name, sed expression, pattern
   truth "a hand-edited script ($1) wrote nothing" "$(nothing; echo $?)"
 }
 hand "an http:// URL" "s|^  LF_BASE_URL='https://|  LF_BASE_URL='http://|" "not https"
-hand "a fingerprint that is not the key's" "s|^  LF_PUBKEY_FPRS='SHA256:.|  LF_PUBKEY_FPRS='SHA256:x|" "fingerprint"
+# The key is new each run: its fingerprint's first character becomes
+# another (x, or y when it is x already; the edit is never a no-op).
+hand "a fingerprint that is not the key's" "s|^  LF_PUBKEY_FPRS='SHA256:x|  LF_PUBKEY_FPRS='SHA256:y|
+t
+s|^  LF_PUBKEY_FPRS='SHA256:.|  LF_PUBKEY_FPRS='SHA256:x|" "fingerprint"
 hand "one fingerprint for two keys" "s|^  LF_PUBKEY_FPRS='\([^ ]*\) .*'|  LF_PUBKEY_FPRS='\1'|" "fingerprint"
 hand "a bad version" "s|^  LF_VERSION='.*'|  LF_VERSION='0.2.0-x'|" "version"
 hand "a placeholder put back" "s|^  LF_BINARIES='.*'|  LF_BINARIES='@@CLIENT_BINARIES@@'|" "placeholder"
@@ -850,7 +997,7 @@ suite() {
   truth "[$SH] --try: the server archive of the engine's arch (arm64) is fetched once, not amd64's" \
     "$([ "$(getf good "$SRV_ARM")" = $((g + 1)) ] && [ "$(getf good "$SRV_AMD")" = "$ga" ]; echo $?)"
   truth "[$SH] --try: one build, by the engine's own builder, for linux/arm64, loaded" \
-    "$([ "$(builds)" = 1 ] && grep -qx "buildx build --builder default --platform linux/arm64 --load --provenance=false --sbom=false --progress=plain --iidfile /.*/iid --file /.*/context/Dockerfile /.*/context" "$TMP/docker.log"; echo $?)"
+    "$([ "$(builds)" = 1 ] && grep -qx "buildx build --builder default --platform linux/arm64 --load --provenance=false --sbom=false --progress=plain --tag $TRYTAG --iidfile /.*/iid --metadata-file /.*/metadata.json --file /.*/context/Dockerfile /.*/context" "$TMP/docker.log"; echo $?)"
   truth "[$SH] --try: the build's context is exactly the eight verified files, 0755 and 0644" \
     "$([ "$(grep '^ctx ' "$(E)/build")" = "$CTX_WANT" ]; echo $?)"
   truth "[$SH] --try: the image built was named lanternfish/daemon:$V (docker tag of its id)" \
@@ -874,8 +1021,8 @@ suite() {
   truth "[$SH] --try: the temporary directory is gone" "$([ -z "$(ls -A "$TMP/t")" ]; echo $?)"
   truth "[$SH] --try: the engine was asked its version, compose, architecture and builder" \
     "$(grep -q '^version --format' "$TMP/docker.log" && grep -q '^compose version' "$TMP/docker.log" && grep -q '^info --format {{.Architecture}}' "$TMP/docker.log" && grep -qx 'buildx inspect default' "$TMP/docker.log"; echo $?)"
-  truth "[$SH] --try: docker only builds, inspects and tags: it never loads, pulls, runs or removes" \
-    "$(! grep -vE '^(version|info|context (inspect|show)|compose version|image (inspect|ls)|buildx (version|inspect|build)|tag)( |$)' "$TMP/docker.log" | grep -q .; echo $?)"
+  truth "[$SH] --try: docker builds, inspects and tags; besides, it only pulls the base, runs the one check of DIR, and removes the build's temporary name" \
+    "$(! grep -vE '^(version|info|context (inspect|show)|compose version|image (inspect|ls)|buildx (version|inspect|build)|tag)( |$)' "$TMP/docker.log" | grep -vx "image rm --no-prune $TRYTAG" | grep -vx "pull --platform linux/arm64 $BASEREF" | grep -v '^run --rm --pull never --network none --platform linux/arm64 --name lf-try-check-' | grep -q . && grep -qx "image rm --no-prune $TRYTAG" "$TMP/docker.log" && [ "$(grep -c '^run ' "$TMP/docker.log")" = 1 ] && ! grep -q '^load' "$TMP/docker.log"; echo $?)"
   g="$(gets good)"; : >"$TMP/docker.log"
   inst good --try "$REPOS"
   check "[$SH] --try re-run: safe" 0 "$rc" "$out" "already installed"
@@ -966,6 +1113,15 @@ suite() {
   check "[$SH] uninstall with a noted directory under one that cannot be searched: refused, naming it and the note" 1 "$rc" "$out" \
     "cannot check $L/locked/real .*noted it in $H/$SHARE/quickstart/.state-dirs"
   truth "[$SH] that refused uninstall removed nothing (noted, unsearchable parent)" "$(kept; echo $?)"
+  # a noted link loop: refused, for what it is (not a directory that cannot be searched)
+  newhome; inst good --try "$REPOS"; qsrun destroy --yes; L="$TMP/xs/$HN"
+  mkdir -p "$L"; ln -s "$L/loopb" "$L/loopa"; ln -s "$L/loopa" "$L/loopb"
+  printf '%s\n' "$L/loopa" >>"$H/$SHARE/quickstart/.state-dirs"
+  inst good --uninstall
+  check "[$SH] uninstall with a noted link loop: refused, saying it is a loop of links" 1 "$rc" "$out" \
+    "cannot check $L/loopa .*links that lead to each other.*remove that line from the note"
+  truth "[$SH] ... and not that something cannot be searched or made readable" "$(! grep -q 'cannot be searched\|make it readable' <<<"$out"; echo $?)"
+  truth "[$SH] that refused uninstall removed nothing (noted link loop)" "$(kept; echo $?)"
   # a noted path that is gone, under a directory that can be searched, is
   # passed over, directly or through a link
   newhome; inst good --try "$REPOS"; qsrun destroy --yes; L="$TMP/xs/$HN"
@@ -1005,7 +1161,7 @@ suite() {
   newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
   check "[$SH] no buildx: the classic builder, said so" 0 "$rc" "$out" "classic builder"
   truth "[$SH] classic: docker build --force-rm for linux/arm64, with DOCKER_BUILDKIT=0" \
-    "$(grep -qx "build --force-rm --platform linux/arm64 --iidfile /.*/iid --file /.*/context/Dockerfile /.*/context" "$TMP/docker.log" && grep -qx 'env DOCKER_DEFAULT_PLATFORM=unset BUILDX_BUILDER=unset DOCKER_BUILDKIT=0' "$(E)/build" && named; echo $?)"
+    "$(grep -qx "build --force-rm --platform linux/arm64 --tag $TRYTAG --iidfile /.*/iid --file /.*/context/Dockerfile /.*/context" "$TMP/docker.log" && grep -qx 'env DOCKER_DEFAULT_PLATFORM=unset BUILDX_BUILDER=unset DOCKER_BUILDKIT=0' "$(E)/build" && named; echo $?)"
   XENV=(FD_ARCH=x86_64)
   newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
   check "[$SH] an x86_64 engine gets the amd64 server archive, whatever the shell's machine" 0 "$rc" "$out" "$SRV_AMD"
@@ -1020,7 +1176,129 @@ suite() {
   newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
   check "[$SH] an image takes the name during the build: left as it is" 0 "$rc" "$out" "appeared.*left as it is"
   truth "[$SH] ... it is not retagged, and the image built here is removed" \
-    "$([ "$(cat "$(E)/tags/lanternfish_daemon_$V")" = "sha256:$(printf other | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64)" ] && ! grep -q '^tag ' "$TMP/docker.log" && grep -q '^image rm --no-prune sha256:' "$TMP/docker.log" && [ "$(ls "$(E)/ids" | wc -l | tr -d ' ')" = 1 ]; echo $?)"
+    "$([ "$(cat "$(E)/tags/lanternfish_daemon_$V")" = "sha256:$(printf other | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64)" ] && ! grep -q '^tag ' "$TMP/docker.log" && grep -qx "image rm --no-prune $TRYTAG" "$TMP/docker.log" && [ "$(ls "$(E)/ids" | grep -vxc "$(hx "$BASEREF")")" = 1 ] && [ "$(ls "$(E)/tags" | grep -vc '^debian')" = 1 ]; echo $?)"
+
+  # --- a folder the engine does not see: found before anything is built or installed ---
+  for how in denied empty; do
+    XENV=(FD_SHARE=$how)
+    newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+    check "[$SH] the engine does not see DIR ($how): refused, saying how to share it" 1 "$rc" "$out" \
+      "the Docker engine .*$REPOS.*File sharing.*Colima.*colima start --mount.*Nothing was installed and nothing was started"
+    check "[$SH] ... and that the base image this run pulled stays, with how to remove it" 1 "$rc" "$(grep 'error:' <<<"$out")" \
+      "This run pulled the Debian base image $BASEREF; it stays in Docker, for a re-run (to remove it: docker image rm $BASEREF)"
+    truth "[$SH] ... nothing built, nothing installed, no temporary directory" \
+      "$([ "$(builds)" = 0 ] && nothing && [ -z "$(ls -A "$TMP/t")" ] && [ -e "$(E)/ran" ]; echo $?)"
+  done
+  check "[$SH] ... Colima's empty folder: the entries counted" 1 "$rc" "$out" "it lists 0 entries there, this machine 1"
+  XENV=(FD_SHARE=fail)
+  newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+  check "[$SH] the check container fails otherwise: refused, docker's answer named" 1 "$rc" "$out" \
+    "could not check what the Docker engine lists in $REPOS: a container that lists it failed (docker run said: .*something else *)"
+  truth "[$SH] ... nothing built, nothing installed" "$([ "$(builds)" = 0 ] && nothing; echo $?)"
+  XENV=(FD_LOADED="$BASEREF")
+  newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+  check "[$SH] the base image there already: the folder checked, nothing pulled" 0 "$rc" "$out" "ok: the Docker engine lists the same entries in $REPOS as this machine does"
+  truth "[$SH] ... with a one-shot container: no network, as the caller, read-only, removed, never pulling" \
+    "$(! grep -q '^pull ' "$TMP/docker.log" && grep -qx "run --rm --pull never --network none --platform linux/arm64 --name lf-try-check-[0-9a-f]\\{16\\} --user $(id -u):$(id -g) --read-only --entrypoint /bin/ls --mount type=bind,\"src=$REPOS\",dst=/lf-repos,readonly $BASEREF -A1 /lf-repos" "$TMP/docker.log"; echo $?)"
+  mkdir -p "$TMP/a,b \"c\"/r/.git"
+  XENV=(FD_LOADED="$BASEREF")
+  newhome; : >"$TMP/docker.log"; inst good --try "$TMP/a,b \"c\""
+  check "[$SH] a DIR with a comma and a double quote is mounted as it is" 0 "$rc" "$out" "ok: the Docker engine lists the same entries in $TMP/a,b \"c\" as this machine does"
+  XENV=(FD_LOADED="lanternfish/daemon:$V" FD_BUILD_FAIL=hub)
+  newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+  check "[$SH] the image already there, Docker Hub out of reach: the folder checked with that image, the trial runs" 0 "$rc" "$out" "ok: the Docker engine lists the same entries in $REPOS as this machine does"
+  truth "[$SH] ... nothing pulled, the check runs the image by its id, no base image named" \
+    "$(! grep -q '^pull ' "$TMP/docker.log" && grep -q "^run --rm --pull never --network none .* --entrypoint /bin/ls --mount type=bind,\"src=$REPOS\",dst=/lf-repos,readonly sha256:$(hx "lanternfish/daemon:$V") -A1 /lf-repos\$" "$TMP/docker.log" && ! grep -q 'Debian base image' <<<"$out"; echo $?)"
+  XENV=(FD_LOADED="lanternfish/daemon:$V" FD_SHARE=denied)
+  newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+  check "[$SH] the image already there, DIR not shared: refused, no base image named" 1 "$rc" "$out" \
+    "the Docker engine cannot see $REPOS.*File sharing.*Nothing was installed and nothing was started\$"
+  truth "[$SH] ... nothing pulled, nothing installed" "$(! grep -q '^pull ' "$TMP/docker.log" && nothing; echo $?)"
+  XENV=(FD_LOADED="lanternfish/daemon:$V" FD_SHARE=fail)
+  newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+  check "[$SH] the image already there cannot list DIR: refused, docker's answer named" 1 "$rc" "$out" \
+    "could not check what the Docker engine lists in $REPOS: a container that lists it failed (docker run said: .*something else *). Nothing was installed and nothing was started\$"
+  XENV=(FD_BUILD_FAIL=ratelimit)
+  newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+  check "[$SH] the pull of the base hits Docker Hub's rate limit: said, nothing built" 1 "$rc" "$out" "could not pull the Debian base image $BASEREF: Docker Hub's pull rate limit"
+  # as many entries, other names: refused (the names are compared, not counted)
+  XENV=(FD_SHARE=other)
+  newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+  check "[$SH] the engine lists as many entries in DIR, other ones: refused" 1 "$rc" "$out" \
+    "the Docker engine does not list the same entries in $REPOS as this machine does: it lists 1 entries there, this machine 1, not the same ones.*Nothing was installed"
+  truth "[$SH] ... nothing built, nothing installed" "$([ "$(builds)" = 0 ] && nothing; echo $?)"
+  # the DIR with a comma and a double quote, as docker reads --mount: the quote doubled
+  XENV=(FD_LOADED="$BASEREF")
+  newhome; : >"$TMP/docker.log"; inst good --try "$TMP/a,b \"c\""
+  truth "[$SH] the DIR with a double quote: --mount's src quoted, its quote doubled" \
+    "$([ "$rc" = 0 ] && grep -qF -- "--mount type=bind,\"src=$TMP/a,b \"\"c\"\"\",dst=/lf-repos,readonly " "$TMP/docker.log"; echo $?)"
+  # the image already there, and the base too: the check of DIR fails, and
+  # nothing is said of the base (this run pulls none without a build)
+  XENV=(FD_LOADED="lanternfish/daemon:$V $BASEREF" FD_SHARE=denied)
+  newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+  check "[$SH] the image and the base already there, DIR not shared: refused" 1 "$rc" "$out" "the Docker engine cannot see $REPOS"
+  truth "[$SH] ... and the base image is not named (no build, nothing pulled)" "$(! grep -q 'Debian base image' <<<"$out" && ! grep -q '^pull ' "$TMP/docker.log"; echo $?)"
+  XENV=()
+
+  # --- the containerd image store: the engine's id is not buildx's --iidfile ------
+  # (buildx writes the config digest there; the engine names the image by
+  # its manifest digest). The image is found by its temporary name, and the
+  # id the engine gives it is the one checked, named and recorded.
+  cfgd="$(hx "$V $C linux/arm64")"; mand="$(hx "manifest $cfgd")"
+  XENV=(FD_STORE=containerd)
+  newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+  check "[$SH] containerd image store, buildx: built and named" 0 "$rc" "$out" "built  *lanternfish/daemon:$V (sha256:$mand)"
+  truth "[$SH] ... the name is on the engine's id (the manifest digest), not buildx's config digest" \
+    "$([ "$(cat "$(E)/tags/lanternfish_daemon_$V" 2>/dev/null)" = "sha256:$mand" ] && grep -qx "tag sha256:$mand lanternfish/daemon:$V" "$TMP/docker.log"; echo $?)"
+  truth "[$SH] ... built under a temporary name of its own, with the build's metadata" \
+    "$(grep -qx "buildx build --builder default --platform linux/arm64 --load --provenance=false --sbom=false --progress=plain --tag lanternfish/daemon:$V-try\\.[0-9a-f]\\{16\\} --iidfile /.*/iid --metadata-file /.*/metadata.json --file /.*/context/Dockerfile /.*/context" "$TMP/docker.log"; echo $?)"
+  truth "[$SH] ... one image, one name: the temporary name is gone, no untagged image is left" \
+    "$([ "$(ls "$(E)/ids" | grep -vx "$(hx "$BASEREF")")" = "$mand" ] && [ "$(ls "$(E)/tags" | grep -v '^debian')" = "lanternfish_daemon_$V" ]; echo $?)"
+  XENV=(FD_STORE=containerd FD_NOBUILDX=1)
+  newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+  check "[$SH] containerd image store, classic builder: built and named" 0 "$rc" "$out" "built  *lanternfish/daemon:$V (sha256:$mand)"
+  truth "[$SH] ... under a temporary name, which is gone afterwards" \
+    "$(grep -q "^build --force-rm --platform linux/arm64 --tag lanternfish/daemon:$V-try\\.[0-9a-f]\\{16\\} --iidfile " "$TMP/docker.log" && [ "$(cat "$(E)/tags/lanternfish_daemon_$V")" = "sha256:$mand" ] && ! ls "$(E)/tags" | grep -q -- '-try'; echo $?)"
+  XENV=(FD_STORE=containerd FD_BAD_FACTS=arch)
+  newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+  check "[$SH] containerd image store, an image of another platform: refused, naming the engine's id" 1 "$rc" "$out" "the image built (sha256:$(hx "manifest $(hx "$V $C linux/s390x")")) is not this release's image.*platform is linux/s390x"
+  check "[$SH] ... and that it is removed" 1 "$rc" "$out" "The image built (sha256:$(hx "manifest $(hx "$V $C linux/s390x")")) is removed"
+  truth "[$SH] ... no image and no name left, nothing installed" "$(nobuilt && nothing; echo $?)"
+  for st in containerd classic; do
+    XENV=(FD_STORE=$st FD_IID_ODD=1)
+    newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+    check "[$SH] the build reports an id the engine does not give its image ($st store): refused" 1 "$rc" "$out" "could not tell which image the build made"
+    truth "[$SH] ... not named, the image under its temporary name removed, nothing installed" \
+      "$(! named && nobuilt && nothing; echo $?)"
+  done
+  XENV=(FD_IID_ODD=1 FD_NOBUILDX=1)
+  newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+  check "[$SH] the classic builder reports an id the engine does not give its image: refused" 1 "$rc" "$out" "could not tell which image the build made"
+  # buildx's metadata: the image digest is the engine's id, but its config
+  # digest is not the id the build reported: refused all the same
+  XENV=(FD_STORE=containerd FD_META_ODD=1)
+  newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+  check "[$SH] containerd store, metadata whose config digest is not the reported id: refused" 1 "$rc" "$out" \
+    "could not tell which image the build made: .*the id sha256:$mand, and the build reported sha256:$cfgd (its metadata: image sha256:$mand, config sha256:$(hx odd-config))"
+  truth "[$SH] ... not named, the image removed, nothing installed" "$(! named && nobuilt && nothing; echo $?)"
+  # the release's name removed by something else between the read-back and
+  # the removal of the temporary name: the temporary name, now the image's
+  # only one, is left (removing it would remove the image), and said
+  XENV=(FD_DROP_NAME=1)
+  newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+  check "[$SH] the release's name gone before the temporary name is removed: that name is left, and said" 0 "$rc" "$out" \
+    "note: The build's temporary name lanternfish/daemon:$V-try\.[0-9a-f]\{16\} is left on the image sha256:$cfgd, its only name now; docker image rm lanternfish/daemon:$V-try\.[0-9a-f]\{16\} removes the name and the image"
+  truth "[$SH] ... the image stays, under the temporary name; nothing is removed" \
+    "$([ -f "$(E)/ids/$cfgd" ] && ls "$(E)/tags" | grep -q -- "-try\." && ! grep -q '^image rm' "$TMP/docker.log"; echo $?)"
+  # the build gives back an image the engine held, unnamed: never removed
+  # (removing the temporary name, its only one, would remove it)
+  bi="$(hx "$V $C linux/arm64")"
+  newhome; : >"$TMP/docker.log"; mkdir -p "$(E)/ids" "$(E)/tags"
+  echo "linux|arm64|10001:10001|$V|$C|1765000000|2025-12-06T05:46:40Z|$LABELS" >"$(E)/ids/$bi"
+  XENV=(FD_TAG_DURING_BUILD=1); inst good --try "$REPOS"
+  check "[$SH] the build gives back an unnamed image the engine held, and the name is taken meanwhile: said, left" 0 "$rc" "$out" "was in this Docker engine before the build.*left as it is.*docker image rm lanternfish/daemon:$V-try\\.[0-9a-f]\\{16\\}"
+  truth "[$SH] ... that image stays" "$([ -f "$(E)/ids/$bi" ] && ! grep -q '^image rm' "$TMP/docker.log"; echo $?)"
+  XENV=()
 
   # --- an image of that name: kept, whatever docker can read of it ---------------
   XENV=(FD_LOADED="lanternfish/daemon:$V" "FD_LOADED_FACTS=linux|arm64||||||")
@@ -1045,7 +1323,12 @@ suite() {
   newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
   check "[$SH] the name cannot be checked right before it is given: refused" 1 "$rc" "$out" "could not tell whether this Docker engine holds lanternfish/daemon:$V"
   truth "[$SH] ... no tag, the image built is removed, nothing installed" \
-    "$(! grep -q '^tag ' "$TMP/docker.log" && ! named && [ -z "$(ls -A "$(E)/ids")" ] && nothing; echo $?)"
+    "$(! grep -q '^tag ' "$TMP/docker.log" && ! named && nobuilt && nothing; echo $?)"
+  XENV=(FD_INSPECT_FAIL=tmp-after-build)
+  newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+  check "[$SH] the build's temporary name cannot be read after the build: refused, the image named as maybe left, with the command" 1 "$rc" "$out" \
+    "could not tell whether this Docker engine holds $TRYTAG.*The image built may be left, under the temporary name $TRYTAG: docker could not say.*docker image rm $TRYTAG removes it"
+  truth "[$SH] ... nothing removed that docker could not name, nothing installed" "$(! grep -q '^image rm' "$TMP/docker.log" && ! named && nothing; echo $?)"
   XENV=(FD_LS_FAIL=1)
   newhome; inst good --try "$REPOS"
   check "[$SH] the engine's images cannot be listed before the build: refused" 1 "$rc" "$out" "could not list the images"
@@ -1059,7 +1342,7 @@ suite() {
   inst good --try "$REPOS"
   check "[$SH] the image built was already there as backup:1, and the name is taken meanwhile" 0 "$rc" "$out" "appeared.*left as it is"
   truth "[$SH] ... backup:1 keeps its name and its image" \
-    "$([ -f "$(E)/ids/$bi" ] && [ "$(cat "$(E)/tags/backup_1")" = "sha256:$bi" ] && ! grep -q '^image rm' "$TMP/docker.log"; echo $?)"
+    "$([ -f "$(E)/ids/$bi" ] && [ "$(cat "$(E)/tags/backup_1")" = "sha256:$bi" ] && rm_only_tmp && [ "$(ls "$(E)/tags" | grep -c try)" = 0 ]; echo $?)"
   bi="$(hx "$V $C linux/s390x")"
   XENV=(FD_BAD_FACTS=arch)
   newhome; : >"$TMP/docker.log"; mkdir -p "$(E)/ids" "$(E)/tags"
@@ -1073,8 +1356,8 @@ suite() {
   XENV=(SOURCE_DATE_EPOCH=1 BUILDX_GIT_LABELS=full BUILDX_CONFIG=/nonexistent FOO_SECRET=x DOCKER_CONTEXT=default "http_proxy=http://127.0.0.1:9" NO_PROXY=localhost)
   newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
   check "[$SH] SOURCE_DATE_EPOCH, BUILDX_GIT_LABELS and more in the caller's environment: built as usual" 0 "$rc" "$out" "built  *lanternfish/daemon:$V"
-  truth "[$SH] ... docker got only the engine's and the proxies' variables, HOME, TMPDIR, its PATH and the installer's own BUILDX_CONFIG" \
-    "$(grep -qx 'envnames BUILDX_CONFIG DOCKER_CONTEXT HOME NO_PROXY PATH TMPDIR http_proxy ' "$(E)/build" && ! grep -qx 'bxcfg /nonexistent' "$(E)/build"; echo $?)"
+  check "[$SH] ... docker got only the engine's and the proxies' variables, HOME, TMPDIR, its PATH and the installer's own BUILDX_CONFIG" \
+    0 "$(! grep -qx 'bxcfg /nonexistent' "$(E)/build"; echo $?)" "$(cat "$(E)/build")" '^envnames BUILDX_CONFIG DOCKER_CONTEXT HOME NO_PROXY PATH TMPDIR http_proxy $'
   truth "[$SH] ... the image has the Dockerfile's created label and commit, a created date of today, and no git labels" \
     "$([[ "$(cat "$(E)/ids/$(cut -c8- "$(E)/tags/lanternfish_daemon_$V")")" == "linux|arm64|10001:10001|$V|$C|1765000000|$(date -u +%Y-%m-%d)T"*"|$LABELS" ]]; echo $?)"
   XENV=()
@@ -1088,7 +1371,7 @@ suite() {
     check "[$SH] build fails ($name): the cause is named" 1 "$rc" "$out" "$p"
     check "[$SH] build fails ($name): says nothing was installed or started" 1 "$rc" "$out" "[Nn]othing was installed and nothing was started"
     truth "[$SH] build fails ($name): nothing written, no up, no image named, no image left, no temporary directory" \
-      "$(nothing && ! named && [ -z "$(ls -A "$(E)/ids" 2>/dev/null)" ] && ! grep -q '^compose up' "$TMP/docker.log" && [ -z "$(ls -A "$TMP/t")" ]; echo $?)"
+      "$(nothing && ! named && nobuilt && ! grep -q '^compose up' "$TMP/docker.log" && [ -z "$(ls -A "$TMP/t")" ]; echo $?)"
     XENV=()
   }
   bfail "Docker Hub rate limit" "rate limit.*registry-1.docker.io" FD_BUILD_FAIL=ratelimit
@@ -1099,8 +1382,8 @@ suite() {
   bfail "another failure" "the image build failed" FD_BUILD_FAIL=other
   bfail "built but not loaded" "not in this Docker engine" FD_BUILD_FAIL=noload
   bfail "an image of another platform" "platform is linux/s390x, not linux/arm64" FD_BAD_FACTS=arch
-  truth "[$SH] build of another platform: that image was removed (docker image rm --no-prune of its id)" \
-    "$(grep -q '^image rm --no-prune sha256:' "$TMP/docker.log"; echo $?)"
+  truth "[$SH] build of another platform: that image was removed (docker image rm --no-prune of its temporary name)" \
+    "$(grep -qx "image rm --no-prune $TRYTAG" "$TMP/docker.log"; echo $?)"
   bfail "an image with another created label" "created label is 1, not 1765000000" FD_BAD_FACTS=created
   bfail "an image dated before the release's source date" "created 2001-01-01T00:00:00, before" FD_BAD_FACTS=date
   bfail "an image with a label more" "labels are .*com.example.extra" FD_BAD_FACTS=labels
@@ -1135,15 +1418,15 @@ suite() {
   XENV=(FD_BUILD_FAIL=debian); newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
   check "[$SH] buildx, Debian unreachable: it says the build cache stays, and how to remove it" 1 "$rc" "$out" \
     "Docker's build cache keeps what the build fetched and the steps it finished, for a re-run (docker builder du shows it; to remove it: docker builder prune, which empties the build cache of every project on this Docker engine, not only lanternfish's)"
-  truth "[$SH] ... no pull is claimed (buildx keeps the base in its cache, not as an image), nothing left" \
-    "$(! grep -q 'pulled' <<<"$out" && [ -z "$(ls -A "$(E)/ids")" ] && nothing; echo $?)"
+  truth "[$SH] ... the base this run pulled (to check DIR) is named as staying, nothing else is left" \
+    "$(grep -q 'This run pulled the Debian base image' <<<"$out" && nobuilt && nothing; echo $?)"
   XENV=(FD_NOBUILDX=1 FD_BAD_FACTS=arch); newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
   check "[$SH] classic build of another platform: the image built is said removed, after it was" 1 "$rc" "$out" "The image built (sha256:[0-9a-f]*) is removed"
   check "[$SH] ... and the base it pulled is named" 1 "$rc" "$out" "pulled the Debian base image $BASEREF"
   truth "[$SH] ... the image and the steps are gone, the base stays" "$(only_base && ! named; echo $?)"
   XENV=(FD_BAD_FACTS=arch FD_RM_FAIL=1); newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
   check "[$SH] the image built cannot be removed: said, with docker's answer and the command" 1 "$rc" "$out" \
-    "The image built (sha256:[0-9a-f]*) could not be removed (docker image rm said: Error response from daemon: conflict.*); remove it with: docker image rm sha256:"
+    "The image built (sha256:[0-9a-f]*) could not be removed (docker image rm said: Error response from daemon: conflict.*); remove it with: docker image rm $TRYTAG"
   truth "[$SH] ... and it is not said to be removed" "$(! grep -qi 'image built.* is removed' <<<"$out"; echo $?)"
 
   # --- each guard of what a failed classic build removes, alone -------------------
@@ -1161,8 +1444,11 @@ suite() {
   truth "[$SH] ... nothing is removed: the base and both steps stay" \
     "$(base_kept && [ -f "$(E)/ids/$(hx "step1 $V")" ] && [ -f "$(E)/ids/$s2" ] && ! grep -q '^image rm' "$TMP/docker.log"; echo $?)"
   check "[$SH] ... and, the base's state before the build unknown, it says the base stays if the build pulled it" 1 "$rc" "$out" \
-    "If the build pulled the Debian base image $BASEREF, it stays in Docker (docker image ls shows it; to remove it: docker image rm $BASEREF)"
-  XENV=(FD_NOBUILDX=1 FD_BUILD_FAIL=debian FD_BASE_DIGEST=1 FD_INSPECT_ODD=base); newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+    "If this run pulled the Debian base image $BASEREF, it stays in Docker (docker image ls shows it; to remove it: docker image rm $BASEREF)"
+  # (the base is there, by digest, so the check of DIR can run)
+  XENV=(FD_NOBUILDX=1 FD_BUILD_FAIL=debian FD_BASE_DIGEST=1 FD_INSPECT_ODD=base); newhome; : >"$TMP/docker.log"
+  mkdir -p "$(E)/ids" "$(E)/digests"; echo "linux|arm64||||||" >"$(E)/ids/$bid"; echo "sha256:$bid" >"$(E)/digests/$(printf '%s' "$BASEREF" | tr '/:@' '___')"
+  inst good --try "$REPOS"
   check "[$SH] classic build, docker's inspect of the base succeeds but gives no id: the step images are left, and said" 1 "$rc" "$out" \
     "The classic builder's step images are left: docker could not say which image is the Debian base image $BASEREF"
   truth "[$SH] ... nothing is removed: the base and both steps stay (no id)" \
@@ -1178,7 +1464,7 @@ suite() {
   XENV=(FD_NOBUILDX=1); inst good --try "$REPOS" --bin-dir "$H/afile/bin"; XENV=()
   check "[$SH] the build succeeded, then the install fails: it says the base it pulled stays" 1 "$rc" "$(grep 'error:' <<<"$out")" \
     "could not create $H/afile/bin.*pulled the Debian base image $BASEREF; it stays in Docker, for a re-run (to remove it: docker image rm $BASEREF)"
-  truth "[$SH] ... and it removes nothing: the image is named, its steps stay" "$(named && ! grep -q '^image rm' "$TMP/docker.log"; echo $?)"
+  truth "[$SH] ... and it removes nothing: the image is named, its steps stay" "$(named && rm_only_tmp; echo $?)"
 
   # --- the read-back after docker tag; each guard of what is removed, alone --------
   XENV=(FD_TAG_STEAL=1); newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
@@ -1191,11 +1477,11 @@ suite() {
   inst good --try "$REPOS"
   check "[$SH] the build gives back an untagged image the engine held already, and a check fails: refused" 1 "$rc" "$out" "platform is linux/s390x"
   truth "[$SH] ... that image is not removed (it was there before the build), and the message says so" \
-    "$([ -f "$(E)/ids/$bi" ] && ! grep -q '^image rm' "$TMP/docker.log" && grep -q 'was in this Docker engine before the build' <<<"$out"; echo $?)"
+    "$([ -f "$(E)/ids/$bi" ] && rm_only_tmp && grep -q 'was in this Docker engine before the build' <<<"$out"; echo $?)"
   XENV=(FD_BAD_FACTS=arch FD_NAME_BUILT=1); newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
   check "[$SH] something names the image built during the build, and a check fails: refused" 1 "$rc" "$out" "platform is linux/s390x"
   truth "[$SH] ... that image keeps its name and is not removed, and the message says so" \
-    "$([ -f "$(E)/ids/$bi" ] && [ "$(cat "$(E)/tags/someone_else_1")" = "sha256:$bi" ] && ! grep -q '^image rm' "$TMP/docker.log" && grep -q 'something names it now' <<<"$out"; echo $?)"
+    "$([ -f "$(E)/ids/$bi" ] && [ "$(cat "$(E)/tags/someone_else_1")" = "sha256:$bi" ] && rm_only_tmp && grep -q 'something names it now' <<<"$out"; echo $?)"
   XENV=()
   # buildx keeps its own state (instances, activity, build references) out of HOME
   newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
@@ -1346,7 +1632,7 @@ suite() {
   }
   IPATH="$TMP/nodocker:/usr/bin:/bin:/usr/sbin:/sbin"
   if [ ! -e /usr/bin/docker ] && [ ! -e /bin/docker ] && [ ! -e /usr/sbin/docker ] && [ ! -e /sbin/docker ]; then
-    pre "no docker on PATH" "Docker is not installed or not on your PATH" -- --try "$REPOS"
+    pre "no docker on PATH" "Docker is not installed or not on your PATH.*Colima" -- --try "$REPOS"
   else
     echo "skip [$SH] no docker on PATH: this machine has docker in a system directory"
   fi
@@ -1389,8 +1675,8 @@ suite() {
     echo "skip [$SH] group admin: not macOS, or not a member of admin"
   fi
   IPATH="$TPATH"
-  pre "engine unreachable" "not reachable" FD_UNREACHABLE=1 -- --try "$REPOS"
-  pre "no compose plugin" "compose plugin" FD_NOCOMPOSE=1 -- --try "$REPOS"
+  pre "engine unreachable (names Desktop, Colima and the service)" "not reachable.*Docker Desktop, colima start, or the docker service" FD_UNREACHABLE=1 -- --try "$REPOS"
+  pre "no compose plugin (says where, for Colima too)" "compose plugin.*Colima.*cli-plugins" FD_NOCOMPOSE=1 -- --try "$REPOS"
   pre "Docker Engine 27 on Linux" "older than 28" FD_VERSION=27.5.1 -- --try "$REPOS"
   pre "an engine on s390x" "s390x" FD_ARCH=s390x -- --try "$REPOS"
   pre "no builder of the engine's own (buildx inspect fails)" "own builder" FD_NOBUILDER=1 -- --try "$REPOS"
@@ -1418,6 +1704,30 @@ b"
   check "[$SH] environment: LF_*, LANTERNFISH_* and XDG_DATA_HOME change nothing" 0 "$rc" "$out" "up --repos"
   truth "[$SH] environment: lanternfish/daemon:$V built and named, quickstart.sh saw LF_IMAGE and LF_IMAGE_DIR unset" \
     "$(named && [ ! -e "$TMP/xdg" ] && grep -qx 'lf_image unset' "$H/qs.log" && grep -qx "lf_image_dir unset" "$H/qs.log"; echo $?)"
+  # --- no variable of the installer's own comes from the caller ------------------------
+  # Every lf_* name in the script, set in the caller's environment to the
+  # name of an image of the caller's (and, in a second round, to 1: every
+  # flag on): a run that fails once its cleanup is armed (no signature) and
+  # one that builds run the same docker commands and say the same as
+  # without them, and the caller's image stays.
+  lfnames=($(grep -o 'lf_[A-Za-z0-9_]*' "$TMP/s/good.sh" | sort -u))
+  norm() { sed -e "s#$TMP/[^ ,\"')]*#P#g" -e 's/[0-9a-f]\{16\}/R/g'; }
+  cwd0="$(ls -A "$TMP/cwd")"
+  for sc in nosig good; do
+    XENV=(FD_LOADED=victim/img:1)
+    newhome; : >"$TMP/docker.log"; inst "$sc" --try "$REPOS"
+    rc0=$rc; out0="$(norm <<<"$out")"; log0="$(norm <"$TMP/docker.log")"
+    for val in victim/img:1 1; do
+      XENV=(FD_LOADED=victim/img:1)
+      for nm in "${lfnames[@]}"; do XENV+=("$nm=$val"); done
+      newhome; : >"$TMP/docker.log"; inst "$sc" --try "$REPOS"
+      truth "[$SH] the caller's lf_* variables (${#lfnames[@]}, set to $val; $sc): the same exit, output and docker commands as without them" \
+        "$([ "$rc" = "$rc0" ] && [ "$(norm <<<"$out")" = "$out0" ] && [ "$(norm <"$TMP/docker.log")" = "$log0" ]; echo $?)"
+      check "[$SH] ... the caller's image stays, and nothing is written where the installer runs" 0 \
+        "$([ -f "$(E)/tags/victim_img_1" ] && [ "$(ls -A "$TMP/cwd")" = "$cwd0" ]; echo $?)" "tags: $(ls "$(E)/tags" | tr '\n' ' ') cwd: $(ls -A "$TMP/cwd" | tr '\n' ' ')" "tags"
+    done
+  done
+  XENV=()
   XENV=()
   newhome; printf 'insecure\n' >"$H/.curlrc"
   out="$(cd "$TMP/cwd" && env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" $SH "$TMP/s/good.sh" 2>&1 </dev/null)" && rc=0 || rc=$?
@@ -1462,7 +1772,7 @@ b"
   truth "[$SH] interrupted during the image build: it stopped (exit $rc)" "$([ "$rc" != 0 ] && [ -s "$(E)/build" ]; echo $?)"
   check "[$SH] INT during the build: exit 130, and it says nothing was installed or started" 130 "$rc" "$(cat "$TMP/int.out")" "interrupted (INT): nothing was installed and nothing was started"
   truth "[$SH] interrupted during the build: nothing installed, no image, no temporary directory left" \
-    "$(nothing && ! named && [ -z "$(ls -A "$(E)/ids")" ] && [ -z "$(ls -A "$TMP/t")" ]; echo $?)"
+    "$(nothing && ! named && nobuilt && [ -z "$(ls -A "$TMP/t")" ]; echo $?)"
   # the installer's shell alone stopped (not its process group): it stops the build
   newhome; fdenv FD_BUILD_SLEEP=3; : >"$TMP/docker.log"
   (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
@@ -1476,7 +1786,151 @@ b"
   check "[$SH] HUP to the installer alone during the build: exit 129, and the message" 129 "$rc" "$(cat "$TMP/int.out")" "interrupted (HUP): nothing was installed and nothing was started"
   sleep 4
   truth "[$SH] the installer alone stopped during the build: the build stopped too, no image left" \
-    "$([ "$rc" != 0 ] && [ -s "$(E)/build" ] && [ -z "$(ls -A "$(E)/ids")" ] && ! named && nothing && [ -z "$(ls -A "$TMP/t")" ]; echo $?)"
+    "$([ "$rc" != 0 ] && [ -s "$(E)/build" ] && nobuilt && ! named && nothing && [ -z "$(ls -A "$TMP/t")" ]; echo $?)"
+  # A signal during the build, to the installer alone or to its process
+  # group, with buildx (the build a child process of docker, which a TERM
+  # to docker does not reach) and with the classic builder: the build is
+  # stopped and waited for, and nothing it made is left, when the
+  # installer exits or later.
+  for bld in buildx classic; do
+    for sg in INT TERM HUP; do
+      for to in alone group; do
+        xe=(FD_BUILD_SLEEP=3); [ "$bld" = buildx ] || xe+=(FD_NOBUILDX=1)
+        newhome; fdenv "${xe[@]}"; : >"$TMP/docker.log"
+        [ "$to" = alone ] || set -m
+        (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
+          CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" "${xe[@]}" $SH "$TMP/s/good.sh" --try "$REPOS" \
+          >"$TMP/int.out" 2>&1 </dev/null) &
+        n=$!
+        set +m
+        for _ in $(seq 1 150); do [ -s "$(E)/build" ] && break; sleep 0.1; done
+        sleep 0.3
+        if [ "$to" = alone ]; then kill -"$sg" "$n" 2>/dev/null || true; else kill -"$sg" -- "-$n" 2>/dev/null || true; fi
+        wait "$n" && rc=0 || rc=$?
+        case "$sg" in INT) w=130 ;; TERM) w=143 ;; HUP) w=129 ;; esac
+        check "[$SH] $sg to the installer ($to) during the build ($bld): exit $w, and it says nothing was installed or started" "$w" "$rc" "$(cat "$TMP/int.out")" \
+          "interrupted ($sg): nothing was installed and nothing was started"
+        truth "[$SH] ... no image and no name left when it exits, nothing installed, no temporary directory" \
+          "$(nobuilt && ! ls "$(E)/tags" | grep -q -- '-try\.' && ! named && nothing && [ -z "$(ls -A "$TMP/t")" ]; echo $?)"
+        if [ "$bld:$to" = buildx:alone ]; then
+          truth "[$SH] ... the build was stopped before it loaded anything: nothing to remove" "$(! grep -q '^image rm' "$TMP/docker.log"; echo $?)"
+          sleep 3
+          truth "[$SH] ... nor once the build's time is over (docker's child was stopped too)" "$(nobuilt && ! ls "$(E)/tags" | grep -q -- '-try\.'; echo $?)"
+        fi
+      done
+    done
+  done
+  # the classic builder's steps made, then TERM or HUP to the process
+  # group, which also ends the filters of the build's output: its steps
+  # are still found (in docker's output as it came), removed and said
+  for sg in TERM HUP; do
+    newhome; fdenv FD_NOBUILDX=1 FD_STEPS_FIRST=1 FD_BUILD_SLEEP=5; : >"$TMP/docker.log"
+    set -m
+    (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
+      CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/good.sh" --try "$REPOS" \
+      >"$TMP/int.out" 2>&1 </dev/null) &
+    n=$!
+    set +m
+    for _ in $(seq 1 150); do [ -f "$(E)/ids/$(hx "step2 $V")" ] && break; sleep 0.1; done
+    sleep 0.5
+    kill -"$sg" -- "-$n" 2>/dev/null || true
+    wait "$n" && rc=0 || rc=$?
+    check "[$SH] classic build, its steps made, $sg to the process group: the steps removed, and said" "$([ "$sg" = TERM ] && echo 143 || echo 129)" "$rc" "$(cat "$TMP/int.out")" \
+      "interrupted ($sg): nothing was installed and nothing was started. The classic builder's unnamed step images (2) are removed"
+    truth "[$SH] ... no step image left" "$(nobuilt; echo $?)"
+  done
+  # docker dies of the TERM, its build goes on and loads the image after
+  # docker died: the installer waits for that end, then removes the image
+  newhome; fdenv FD_BUILD_SLEEP=3 FD_PLUGIN=orphan; : >"$TMP/docker.log"
+  (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
+    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/good.sh" --try "$REPOS" \
+    >"$TMP/int.out" 2>&1 </dev/null) &
+  n=$!
+  for _ in $(seq 1 150); do [ -s "$(E)/build" ] && break; sleep 0.1; done
+  sleep 0.3
+  kill -TERM "$n" 2>/dev/null || true
+  wait "$n" && rc=0 || rc=$?
+  o="$(cat "$TMP/int.out")"
+  check "[$SH] the build loads its image after docker died of the TERM: the installer waited for it, and removed it" 143 "$rc" "$o" \
+    "interrupted (TERM): nothing was installed and nothing was started. The image built (sha256:[0-9a-f]\{64\}) is removed"
+  check "[$SH] ... saying that it stops docker and its child and waits" 143 "$rc" "$o" \
+    "stopping docker (process [0-9]* and its child processes [0-9 ]*) and waiting for it to end, for 60 s at most"
+  truth "[$SH] ... by its temporary name; no image and no name left, then or later" \
+    "$(grep -qx "image rm --no-prune $TRYTAG" "$TMP/docker.log" && nobuilt && sleep 1 && nobuilt && ! ls "$(E)/tags" | grep -q -- '-try\.'; echo $?)"
+  # the same, a build that takes long: TERM to the installer, then a second
+  # signal, to its process group (a second Ctrl-C), ends the wait, and the
+  # message names the temporary name and the command
+  newhome; fdenv FD_BUILD_SLEEP=30 FD_PLUGIN=orphan; : >"$TMP/docker.log"
+  set -m
+  (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
+    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/good.sh" --try "$REPOS" \
+    >"$TMP/int.out" 2>&1 </dev/null) &
+  n=$!
+  set +m
+  for _ in $(seq 1 150); do [ -s "$(E)/plugin" ] && break; sleep 0.1; done
+  sleep 0.3
+  t0=$SECONDS
+  kill -TERM "$n" 2>/dev/null || true
+  for _ in $(seq 1 50); do grep -q 'stopping docker' "$TMP/int.out" && break; sleep 0.1; done
+  sleep 1.5
+  kill -INT -- "-$n" 2>/dev/null || true
+  wait "$n" && rc=0 || rc=$?
+  o="$(cat "$TMP/int.out")"
+  check "[$SH] a second signal ends the wait: exit 143, the temporary name and the command named" 143 "$rc" "$o" \
+    "interrupted (TERM): nothing was installed and nothing was started. The build had not ended when this script stopped, and may still load its image under the temporary name $TRYTAG: docker image ls shows it, docker image rm $TRYTAG removes it"
+  truth "[$SH] ... within seconds of the second signal (took $((SECONDS - t0)) s)" "$([ "$((SECONDS - t0))" -lt 10 ]; echo $?)"
+  kill -KILL "$(cat "$(E)/plugin")" 2>/dev/null || true
+  # sig_at SETTING MARK SIG: the installer (good.sh --try) as a job of its
+  # own, with the fake's SETTING; SIG to its process group once the fake
+  # has made the file MARK in its state; the output in $TMP/int.out, rc set
+  sig_at() {
+    newhome; fdenv "$1"; : >"$TMP/docker.log"
+    set -m
+    (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
+      CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" "$1" $SH "$TMP/s/good.sh" --try "$REPOS" \
+      >"$TMP/int.out" 2>&1 </dev/null) &
+    n=$!
+    set +m
+    for _ in $(seq 1 150); do [ -e "$(E)/$2" ] && break; sleep 0.1; done
+    sleep 0.3
+    kill -"$3" -- "-$n" 2>/dev/null || kill -"$3" "$n" 2>/dev/null || true
+    wait "$n" && rc=0 || rc=$?
+  }
+  # a signal while the container that lists DIR runs: removed by its name
+  sig_at FD_RUN_SLEEP=30 running TERM
+  ck="$(sed -n 's/^run .* --name \(lf-try-check-[0-9a-f]\{16\}\) .*/\1/p' "$TMP/docker.log")"
+  check "[$SH] TERM during the check of DIR: exit 143, nothing installed, and the base this run pulled is named" 143 "$rc" "$(cat "$TMP/int.out")" \
+    "interrupted (TERM): nothing was installed and nothing was started. This run pulled the Debian base image $BASEREF; it stays in Docker"
+  truth "[$SH] ... the check's container is removed by its own name, nothing else" \
+    "$([ -n "$ck" ] && grep -qx "rm -f $ck" "$TMP/docker.log" && [ "$(grep -c '^rm ' "$TMP/docker.log")" = 1 ] && nothing; echo $?)"
+  # a signal while the base is pulled: the pull is stopped and waited for,
+  # and the base, not there, is not named
+  sig_at FD_PULL_SLEEP=30 pulling INT
+  o="$(cat "$TMP/int.out")"
+  check "[$SH] INT during the pull of the base: exit 130, the pull stopped and waited for" 130 "$rc" "$o" \
+    "stopping docker (process [0-9]*.*) and waiting for it to end"
+  check "[$SH] ... nothing was installed or started, and no base image is named (none came)" 130 "$rc" "$o" \
+    "interrupted (INT): nothing was installed and nothing was started\$"
+  truth "[$SH] ... nothing built, nothing installed, no base image" "$([ "$(builds)" = 0 ] && nothing && nobuilt && [ ! -e "$(E)/ids/$(hx "$BASEREF")" ]; echo $?)"
+  # a pull that does not stop: a second signal ends the wait, and the base
+  # is named as maybe there
+  newhome; fdenv FD_PULL_SLEEP=30 FD_PULL_IGNORE=1; : >"$TMP/docker.log"
+  set -m
+  (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
+    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/good.sh" --try "$REPOS" \
+    >"$TMP/int.out" 2>&1 </dev/null) &
+  n=$!
+  set +m
+  for _ in $(seq 1 150); do [ -s "$(E)/pulling" ] && break; sleep 0.1; done
+  sleep 0.3
+  kill -TERM "$n" 2>/dev/null || true
+  for _ in $(seq 1 50); do grep -q 'stopping docker' "$TMP/int.out" && break; sleep 0.1; done
+  sleep 1.5
+  kill -INT -- "-$n" 2>/dev/null || true
+  wait "$n" && rc=0 || rc=$?
+  check "[$SH] TERM during a pull that goes on, then a second signal: the base named as maybe in Docker" 143 "$rc" "$(cat "$TMP/int.out")" \
+    "interrupted (TERM): nothing was installed and nothing was started. This run was pulling the Debian base image $BASEREF, and docker had not stopped: it may be in Docker, where it stays (docker image ls shows it; to remove it: docker image rm $BASEREF)"
+  kill -KILL "$(cat "$(E)/pulling")" 2>/dev/null || true
   # sig_when SIG COND...: the installer (good.sh --try) as a job of its own, SIG to
   # its process group once COND holds; the output in $TMP/int.out, rc set
   sig_when() {
@@ -1507,13 +1961,13 @@ b"
   check "[$SH] classic build, TERM just after docker tag named the image: exit 143, the image in place" 143 "$rc" "$o" \
     "interrupted (TERM) before the files were installed; in place: the image lanternfish/daemon:$V (sha256:[0-9a-f]*)"
   truth "[$SH] ... its step images stay, nothing is removed or said removed" \
-    "$(named && [ -f "$(E)/ids/$(hx "step1 $V")" ] && [ -f "$(E)/ids/$(hx "step2 $V")" ] && ! grep -q '^image rm' "$TMP/docker.log" && ! grep -qiE 'step images|names it now|image built' <<<"$o"; echo $?)"
+    "$(named && [ -f "$(E)/ids/$(hx "step1 $V")" ] && [ -f "$(E)/ids/$(hx "step2 $V")" ] && rm_only_tmp && ! grep -qiE 'step images|names it now|image built' <<<"$o"; echo $?)"
   # interrupted while docker tag runs, before it named the image: nothing is in place
   newhome; fdenv FD_TAG_SLEEP=before:30; : >"$TMP/docker.log"
   sig_when TERM grep -q '^tag ' "$TMP/docker.log"
   check "[$SH] TERM while docker tag runs, before the name is given: nothing was installed" 143 "$rc" "$(cat "$TMP/int.out")" \
     "interrupted (TERM): nothing was installed and nothing was started"
-  truth "[$SH] ... no name, the image built removed, nothing written" "$(! named && [ -z "$(ls -A "$(E)/ids")" ] && nothing; echo $?)"
+  truth "[$SH] ... no name, the image built removed, nothing written" "$(! named && nobuilt && nothing; echo $?)"
   # interrupted while installing (removing a big stale staging directory of the
   # quick start's): the client and its link are in place, and said
   newhome; fdenv; : >"$TMP/docker.log"
@@ -1564,6 +2018,14 @@ b"
   inst good --try "$REPOS"
   check "[$SH] up fails: the files stay and the message says how to resume" 3 "$rc" "$out" "lanternfish-quickstart up --repos $REPOS"
   check "[$SH] ... and says the build cache stays" 3 "$rc" "$(grep 'did not start' <<<"$out")" "Docker's build cache keeps what the build fetched.*docker builder prune, which empties the build cache of every project on this Docker engine, not only lanternfish's"
+  # ... in a directory whose name needs quoting: the command printed pastes as it is
+  newhome; mkdir -p "$TMP/my repos's/a/.git"; XENV=(FQ_UP_RC=3)
+  inst good --try "$TMP/my repos's"
+  check "[$SH] up fails, DIR with a space and a quote: the re-run command is quoted for the shell" 3 "$rc" "$(grep 'did not start' <<<"$out")" \
+    "then run: lanternfish-quickstart up --repos '$TMP/my repos'\\\\''s' (or"
+  l="$(grep 'did not start' <<<"$out" | sed -n "s/.*then run: lanternfish-quickstart \(.*\) (or this installer again).*/\1/p")"
+  truth "[$SH] ... and a shell reads it back as the same arguments" "$([ "$(eval "printf '%s|' $l")" = "up|--repos|$TMP/my repos's|" ]; echo $?)"
+  check "[$SH] ... the running line quotes it too" 3 "$rc" "$out" "running  *lanternfish-quickstart up --repos '$TMP/my repos'"
   XENV=()
   g="$(gets good)"
   inst good --try "$REPOS"
