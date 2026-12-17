@@ -6282,4 +6282,27 @@ mod tests {
         let r = scan(&t, None).unwrap();
         assert!(r.skipped.is_empty(), "{r:?}");
     }
+
+    /// Review 3 L2: a bare repository whose HEAD is detached at a commit no
+    /// branch or tag reaches is taken and not counted (it has no checkout).
+    #[test]
+    fn a_bare_repository_with_a_detached_head_is_not_counted() {
+        let d = tempfile::tempdir().unwrap();
+        let h = d.path();
+        let t = h.join("t");
+        fs::create_dir(&t).unwrap();
+        let src = t.join("src");
+        let s = src.to_str().unwrap();
+        git(h, &["init", "-q", "-b", "main", s]);
+        git(h, &["-C", s, "commit", "-q", "--allow-empty", "-m", "a"]);
+        git(h, &["-C", s, "commit", "-q", "--allow-empty", "-m", "b"]);
+        let first = git_out(h, &["-C", s, "rev-parse", "HEAD~1"]);
+        let b = t.join("b.git");
+        git(h, &["clone", "-q", "--bare", s, b.to_str().unwrap()]);
+        fs::remove_dir_all(&src).unwrap();
+        fs::write(b.join("HEAD"), format!("{first}\n")).unwrap();
+        let r = scan(&t, None).unwrap();
+        assert!(r.repos.iter().any(|x| x.path == "b.git" && x.bare), "{r:?}");
+        assert!(r.skipped.is_empty(), "{r:?}");
+    }
 }
