@@ -853,9 +853,19 @@ for bad in 0.2 0.2.0-dirty v0.2.0 0.2.0.1 '0.2.0 ' 1.2.x; do
   frun --version "$bad" --allowed-signers "$K/allowed_signers" --out "$fo/a.sh"
   check "fill refuses version '$bad'" 2 "$rc" "$out" "version"
 done
-frun --version "$V" --out "$fo/a.sh"
-check "fill refuses: the committed allowed_signers lists no key yet" 1 "$rc" "$out" "no release key"
+grep '^#' "$ROOT/ops/release/allowed_signers" >"$fo/nokeys"
+frun --version "$V" --allowed-signers "$fo/nokeys" --out "$fo/a.sh"
+check "fill refuses: an allowed_signers with comments only" 1 "$rc" "$out" "no release key"
 truth "fill refused: nothing written" "$([ ! -e "$fo/a.sh" ]; echo $?)"
+# The committed keys, by default: the two fingerprints its own comments
+# state, in order, and the fill names both.
+frun --version "$V" --out "$fo/committed.sh"
+cfps="$(awk '$1 == "#" && ($2 == "primary" || $2 == "backup") { print $3 }' "$ROOT/ops/release/allowed_signers")"
+kfps="$(grep -v '^#' "$ROOT/ops/release/allowed_signers" | while read -r _ _ t b _; do
+  printf '%s %s\n' "$t" "$b" >"$fo/one.pub"; /usr/bin/ssh-keygen -l -E sha256 -f "$fo/one.pub" | awk '{ print $2 }'; done)"
+check "fill: the committed allowed_signers" 0 "$rc" "$out" "$(printf '%s\n' "$kfps" | head -1 | sed 's/[].[*^$]/\\&/g')"
+truth "the committed allowed_signers holds two keys, with the fingerprints it states" \
+  "$([ "$(printf '%s\n' "$kfps" | grep -c '^SHA256:')" = 2 ] && [ "$kfps" = "$cfps" ]; echo $?)"
 mkas() { printf '%s\n' "$@" >"$fo/as"; }
 P1="$(cut -d' ' -f1,2 "$K/primary.pub")" P2="$(cut -d' ' -f1,2 "$K/backup.pub")" P3="$(cut -d' ' -f1,2 "$K/wrong.pub")"
 NSL='namespaces="lanternfish-release,lanternfish-installer"'

@@ -21,8 +21,7 @@
 #     no agent is ever asked;
 #   - the key's public half (read from the file, with no passphrase) is
 #     listed in ops/release/allowed_signers for release@lanternfish.io and
-#     the namespace signed in. That file is committed with no key until
-#     the release maintainer adds theirs, so until then this always refuses;
+#     the namespace signed in;
 #   - DIR is an assembled release directory (scripts/release-manifest.sh)
 #     that verifies, with no MANIFEST.sig yet; or FILE is a regular file
 #     (not a link) with no FILE.sig yet.

@@ -68,7 +68,8 @@ cp "$ROOT/ops/release/manifest.py" "$ROOT/ops/release/archive-facts.py" "$TREE/o
 cp "$ROOT/ops/install/install.sh.in" "$TREE/ops/install/"
 printf '[workspace]\nmembers = []\n\n[workspace.package]\nversion = "%s"\nedition = "2024"\n' "$V" >"$TREE/Cargo.toml"
 # k1: both namespaces (the release key); k3: lanternfish-release only.
-{ cat "$ROOT/ops/release/allowed_signers"; echo "$BOTH"; echo "$ONLY_RELEASE"; } >"$TREE/ops/release/allowed_signers"
+# In place of the committed keys, as an installer holds two at most.
+{ grep '^#' "$ROOT/ops/release/allowed_signers"; echo "$BOTH"; echo "$ONLY_RELEASE"; } >"$TREE/ops/release/allowed_signers"
 G() { "$REAL_GIT" -C "$TREE" -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false "$@"; }
 G init -q
 G add -A

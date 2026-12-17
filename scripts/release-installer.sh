@@ -176,7 +176,7 @@ for n, line in enumerate(lines, 1):
         die(1, "%s: bad key: %s" % (where, e))
     keys.append((kt + " " + fs[3], fpr))
 if not keys:
-    die(1, "no release key in %s (it lists none until the release maintainer adds theirs)" % allowed)
+    die(1, "no release key in %s (it holds comments only)" % allowed)
 if len(keys) > 2:
     die(1, "%s lists %d keys; at most two (a primary and a backup)" % (allowed, len(keys)))
 if len({k for k, _ in keys}) != len(keys):

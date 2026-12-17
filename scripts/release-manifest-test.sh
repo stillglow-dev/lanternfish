@@ -430,8 +430,8 @@ check "assemble refuses: no --out" 2 "$rc" "$out" "out"
 # Real ssh-keygen, throwaway Ed25519 keys made here in $TMP and removed with
 # it; no real key is used or made. SSH_AUTH_SOCK is unset above, so the
 # caller's agent is never reached; the one agent below is this test's own,
-# on a socket in $TMP, killed on exit. The committed allowed_signers lists
-# no key, so the checks that need a listed key run on a copy of the script
+# on a socket in $TMP, killed on exit. The committed allowed_signers
+# lists other keys, so the checks that need a listed key run on a copy of the script
 # in $TMP/tree whose allowed_signers lists the throwaway key.
 SSHKG="$(command -v ssh-keygen)" || { echo "release-manifest-test.sh: ABORT: no ssh-keygen"; exit 2; }
 K="$TMP/keys"; mkdir -p "$K"; chmod 700 "$K"
@@ -460,7 +460,7 @@ sign --key "$K" "$TMP/m"
 check "sign refuses: a key path that is a directory" 2 "$rc" "$out" "key"
 nosig "directory"
 sign --key "$K/k1" "$TMP/m"
-check "sign refuses: the committed allowed_signers lists no key" 1 "$rc" "$out" "not listed"
+check "sign refuses: a key the committed allowed_signers does not list" 1 "$rc" "$out" "not listed"
 nosig "committed allowed_signers"
 tsign --key "$K/k1.pub" "$TMP/m"
 check "sign refuses: a .pub key (ssh-keygen would use an agent's key)" 2 "$rc" "$out" "private key"

@@ -1,9 +1,11 @@
-# The release signing key.
+# The release signing keys: the primary, then the backup.
 #
 # scripts/release-sign.sh signs only with a key listed here, and checks
-# each new MANIFEST.sig against this file. It lists no key yet: the release
-# maintainer adds theirs, one line, when the signing key is chosen:
+# each new signature against this file; install.sh embeds these keys. The
+# private halves are never in the repository. Fingerprints (ssh-keygen -l):
 #
-#   release@lanternfish.io namespaces="lanternfish-release,lanternfish-installer" ssh-ed25519 AAAA...
+#   primary  SHA256:35mqPHLS4chvbgl4SSaoH40HgHmTB3Gv0EPh5W+teqU
+#   backup   SHA256:DqxgfkxkJVZil4CZNExQBJ4tzcrjduLJ/G8QbC3Ltlo
 #
-# Until then release-sign.sh refuses every key.
+release@lanternfish.io namespaces="lanternfish-release,lanternfish-installer" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILhyaVvKfvVREjGA6IYoNVMFKENLMen3ygIxkulP3jZN lanternfish release
+release@lanternfish.io namespaces="lanternfish-release,lanternfish-installer" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIF30s64s+TTJUCDIvG11fc1JIsuR7o15Hy6oUHU38Are lanternfish release backup

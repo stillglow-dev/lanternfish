@@ -263,7 +263,7 @@ sha256sum -c SHA256SUMS
 **The signed MANIFEST.** A release lists its files in `MANIFEST` (first line `lanternfish-release <version>`, then one `<sha256>  <name>` line per file) and signs that one file: `MANIFEST.sig` is an SSH signature (`ssh-keygen -Y`, OpenSSH 8.1 or newer, already on macOS and most Linux systems) by `release@lanternfish.io` in the namespace `lanternfish-release`, made by hand with an offline key (`scripts/release-sign.sh`). The release keys, a primary and a backup, are the lines of `ops/release/allowed_signers`. **It lists no key yet: until it does, no release is signed and comparing checksums with published values is the only integrity check.** Take the key line from a source other than the one that gave you the files (this repository, the release notes, the project's site) and compare its fingerprint (`ssh-keygen -l -f` of the key) in two of them. Then, online or air-gapped, in the directory that holds the files:
 
 ```bash
-# allowed_signers holds the published line, for example:
+# allowed_signers holds the published lines, such as:
 # release@lanternfish.io namespaces="lanternfish-release,lanternfish-installer" ssh-ed25519 AAAA...
 ssh-keygen -Y verify -f allowed_signers -I release@lanternfish.io \
   -n lanternfish-release -s MANIFEST.sig < MANIFEST
