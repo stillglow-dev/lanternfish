@@ -1157,6 +1157,35 @@ fn read_body(s: &mut TcpStream, rest: &[u8], n: usize) -> Option<Vec<u8>> {
     Some(body)
 }
 
+/// Has the other end closed (or reset) the connection without sending a
+/// byte? Asked without reading: the socket is readable and holds nothing.
+#[cfg(unix)]
+fn closed_unused(s: &TcpStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let fd = s.as_raw_fd();
+    let mut p = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd, count 1, no wait.
+    #[allow(unsafe_code)]
+    let ready = unsafe { libc::poll(&mut p, 1, 0) };
+    if ready != 1 {
+        return false;
+    }
+    let mut queued: libc::c_int = 0;
+    // SAFETY: FIONREAD writes one c_int to the pointer given.
+    #[allow(unsafe_code)]
+    let r = unsafe { libc::ioctl(fd, libc::FIONREAD, &mut queued) };
+    r == 0 && queued == 0
+}
+
+#[cfg(not(unix))]
+fn closed_unused(_: &TcpStream) -> bool {
+    false
+}
+
 /// One connection, start to end.
 fn connection(sh: &Shared, mut s: TcpStream) {
     let _ = s.set_nonblocking(false);
@@ -1165,7 +1194,11 @@ fn connection(sh: &Shared, mut s: TcpStream) {
     };
     // The peer check, before a byte is read.
     if !matches!(sh.opts.peer.lookup(ours, theirs), Verdict::One(_)) {
-        sh.refused_notice();
+        // A connection its own program already closed unused (a browser
+        // drops spare ones) is not worth a warning.
+        if !closed_unused(&s) {
+            sh.refused_notice();
+        }
         let _ = s.shutdown(Shutdown::Both);
         return;
     }

@@ -1229,3 +1229,35 @@ fn open_checks_the_peer_before_reading() {
     let _ = s.read_to_end(&mut out);
     assert_eq!(parse(out).status, 303);
 }
+
+/// A connection its own program closed before the peer check is not
+/// reported as refused (a browser drops spare connections); one still
+/// open is, once.
+#[test]
+fn open_reports_only_refusals_of_open_connections() {
+    let (tx, called) = std::sync::mpsc::channel();
+    let (open_gate, gate) = std::sync::mpsc::channel();
+    let look = Arc::new(Reported {
+        verdict: Verdict::None,
+        called: Mutex::new(tx),
+        gate: Mutex::new(Some(gate)),
+    });
+    let r = run_with(look, |_| Ok(page(200, "x")));
+    let addr = format!("127.0.0.1:{}", r.port);
+    let s = TcpStream::connect(&addr).unwrap();
+    called.recv_timeout(Duration::from_secs(5)).unwrap();
+    drop(s);
+    std::thread::sleep(Duration::from_millis(200));
+    open_gate.send(()).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(r.notices.lock().unwrap().is_empty());
+    // A program that keeps its connection open is refused and reported.
+    let mut s = TcpStream::connect(&addr).unwrap();
+    called.recv_timeout(Duration::from_secs(5)).unwrap();
+    open_gate.send(()).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    assert!(out.is_empty());
+    assert_eq!(*r.notices.lock().unwrap(), vec![Notice::Refused]);
+}
