@@ -886,7 +886,8 @@ pub fn skip_remedy(k: &ScanSkip, host_root: Option<&str>) -> Option<String> {
         "reftable" => format!(
             "its refs are in the reftable format, which the scan cannot read, so it cannot \
              tell whether the checked-out commit is searched: run `{g} refs migrate \
-             --ref-format=files`{at} (git 2.46 or later), then up again"
+             --ref-format=files`{at} (with git 2.49 or later: an older git refuses, or \
+             loses its stashes), then up again"
         ),
         "symlink" => "it points out of the folder, or to something the scan did not look \
                       into, so it is not searched (not counted as missing)"
@@ -6031,6 +6032,18 @@ mod tests {
             .split('`')
             .find(|c| c.contains(" refs migrate "))
             .unwrap();
+        // Before 2.48 git refuses a repository with reflogs; 2.48 drops the
+        // stashes' reflog (git's release notes, 2.48 and 2.49).
+        assert!(rem.contains("git 2.49 or later"), "{rem}");
+        let v = git_out(d.path(), &["version"]);
+        let mut n = v
+            .trim_start_matches("git version ")
+            .split('.')
+            .map(|x| x.parse::<u32>().unwrap_or(0));
+        if (n.next().unwrap_or(0), n.next().unwrap_or(0)) < (2, 49) {
+            eprintln!("the remedy is not run: {v}");
+            return;
+        }
         let out = std::process::Command::new("sh")
             .args(["-c", cmd])
             .env("HOME", d.path())
