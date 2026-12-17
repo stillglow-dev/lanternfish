@@ -489,6 +489,9 @@ pub struct Spec {
     pub local: Vec<RepoEntry>,
     /// Repositories by `https://` URL (`urls` host).
     pub urls: Vec<RepoEntry>,
+    /// Directories the scan (or `init`) skipped: with any, `[quickstart]`
+    /// makes every answer to the principal incomplete (R175).
+    pub skipped: u64,
 }
 
 /// A TOML basic string: `"`, `\` and every control character escaped.
@@ -570,6 +573,16 @@ pub fn render(spec: &Spec, conf: &Path, data: &Path) -> String {
         tokens = toml_str(&secret(TOKENS_JSON)),
         floor = spec.disk_floor_gb,
     );
+    if spec.skipped > 0 {
+        let _ = write!(
+            t,
+            "\n# The scan skipped these directories (`quickstart.sh status` names each):\n\
+             # every answer says so until they are fixed and up runs again.\n\
+             [quickstart]\nskipped = {}\nprincipal = {}\n",
+            spec.skipped,
+            toml_str(PRINCIPAL)
+        );
+    }
     let host = |t: &mut String, id: &str, base: &str, git: bool, repos: &[RepoEntry]| {
         let _ = write!(
             t,
@@ -969,6 +982,7 @@ pub fn init(opts: &InitOpts, scan_input: &mut dyn Read) -> Result<InitSummary> {
         disk_floor_gb: opts.disk_floor_gb,
         local,
         urls,
+        skipped: skipped.len() as u64,
     };
 
     check_private_dir("--conf", &opts.conf)?;
@@ -2525,6 +2539,7 @@ mod tests {
                 path: "h.example.test/x".into(),
                 url: "https://h.example.test/x.git".into(),
             }],
+            skipped: 0,
         };
         let conf = Path::new("/c o\"nf\\");
         let text = render(&spec, conf, Path::new("/d"));
@@ -3242,6 +3257,31 @@ mod tests {
         taken.sort();
         assert_eq!(taken, ["full", "partial", "shallow", "shbare.git"], "{r:?}");
         assert!(r.skipped.is_empty(), "{r:?}");
+    }
+
+    /// R175: a scan that skipped anything makes `init` write
+    /// `[quickstart]` (every answer to the evaluator is then incomplete);
+    /// nothing skipped, no section.
+    #[test]
+    fn init_records_what_the_scan_skipped_in_the_config() {
+        let d = tempfile::tempdir().unwrap();
+        let t = d.path().join("tree");
+        mkrepo(&t.join("ok"), false);
+        mkrepo(&t.join("has space"), false);
+        let r = scan(&t, None).unwrap();
+        let (_d, c) = conf_dir();
+        run_init(&opts(&c), &serde_json::to_string(&r).unwrap()).unwrap();
+        let text = read(&c.join(CONFIG_FILE));
+        let cfg = Config::parse(&text).unwrap();
+        let q = cfg.quickstart.as_ref().expect("[quickstart] written");
+        assert_eq!((q.skipped, q.principal.as_str()), (1, PRINCIPAL));
+        // Nothing skipped: no section.
+        fs::remove_dir_all(t.join("has space")).unwrap();
+        let r = scan(&t, None).unwrap();
+        run_init(&opts(&c), &serde_json::to_string(&r).unwrap()).unwrap();
+        let text = read(&c.join(CONFIG_FILE));
+        assert!(!text.contains("[quickstart]"), "{text}");
+        assert!(Config::parse(&text).unwrap().quickstart.is_none());
     }
 
     #[test]

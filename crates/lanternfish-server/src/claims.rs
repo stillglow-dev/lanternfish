@@ -89,7 +89,7 @@ const WALK_DEPTH: usize = crate::deps::MAX_DEPTH;
 pub const ROUTE_WALK_UNITS: u64 = 2_000_000;
 
 /// The closed reason vocabulary (design §2.4): `(verdict, code)`.
-pub const REASON_CODES: [(&str, &str); 31] = [
+pub const REASON_CODES: [(&str, &str); 32] = [
     ("supported", "match"),
     ("supported", "edge"),
     ("supported", "path"),
@@ -120,6 +120,7 @@ pub const REASON_CODES: [(&str, &str); 31] = [
     ("unverifiable", "publication_not_found"),
     ("unverifiable", "no_copy_found"),
     ("unverifiable", "perm_stale"),
+    ("unverifiable", "setup_skipped"),
     ("unverifiable", "index_stale"),
 ];
 
@@ -134,6 +135,11 @@ pub const INDEX_STALE_REASON: &str = "the index is behind the code host for a re
 pub const PERM_STALE_REASON: &str = "permissions for a code host are stale or not yet \
      probed (see skipped[] perm_stale): a ref this negative rests on may be hidden; re-check \
      after the next permission sync";
+
+/// The one reason text of `setup_skipped` (R175). Names no directory.
+pub const SETUP_SKIPPED_REASON: &str = "the setup that configured this server skipped \
+     directories that may hold repositories (see skipped[] setup_skipped): a repository this \
+     negative rests on may not be searched";
 
 /// The one reason text of `unknown_target`, whatever is hidden or absent.
 pub const UNKNOWN_TARGET: &str = "repo or ref not found";
@@ -563,18 +569,25 @@ type Fatal = ToolError;
 /// other refs) is `unverifiable` (`perm_stale`). A content negative
 /// (`no_match_complete`) reads only the claimed ref, which was resolved as
 /// visible; an under-grant hides whole refs, never part of a visible one,
-/// so it stays definite.
+/// so it stays definite. R175: a `setup_skipped` disclosure is the same
+/// kind of shortfall (whole repositories missing from the view) and
+/// answers `unverifiable` (`setup_skipped`) under the same rule;
+/// `perm_stale` wins when both are present.
 fn stale_guard(ctx: &Ctx, v: V) -> V {
-    if v.verdict != "contradicted"
-        || v.code == "no_match_complete"
-        || ctx.view().perm_stale().is_none()
-    {
+    if v.verdict != "contradicted" || v.code == "no_match_complete" {
         return v;
     }
+    let (code, reason) = if ctx.view().perm_stale().is_some() {
+        ("perm_stale", PERM_STALE_REASON)
+    } else if ctx.view().setup_skipped().is_some() {
+        ("setup_skipped", SETUP_SKIPPED_REASON)
+    } else {
+        return v;
+    };
     V {
         verdict: "unverifiable",
-        code: "perm_stale",
-        reason: PERM_STALE_REASON.to_string(),
+        code,
+        reason: reason.to_string(),
         ..v
     }
 }

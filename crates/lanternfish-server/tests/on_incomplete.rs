@@ -825,3 +825,70 @@ fn the_refusal_over_http_and_mcp() {
     );
     assert_eq!(r.status, 200, "{}", r.text());
 }
+
+/// R175: a view that carries `setup_skipped` (the quick start's scan
+/// skipped directories) makes every default tool's answer incomplete with
+/// one view-wide `setup_skipped` entry, the web UI's calls included, and
+/// error mode refuses it.
+#[test]
+fn setup_skipped_makes_every_answer_incomplete() {
+    #[derive(Debug)]
+    struct Skipped(AllVisible);
+    impl Visibility for Skipped {
+        fn view(&self, p: &Principal, snap: &dyn IndexSnapshot) -> anyhow::Result<VisibleView> {
+            Ok(self.0.view(p, snap)?.with_setup_skipped(2))
+        }
+    }
+    let clock = Arc::new(ManualClock::fixed());
+    let c = Core::with_config(
+        Arc::new(StaticSource::new(fixture().snap.clone())),
+        Arc::new(Skipped(AllVisible::new(clock.now()))),
+        clock,
+        CoreConfig {
+            toolset: Toolset::new(Arm::Default, None).unwrap(),
+            ..Default::default()
+        },
+    );
+    let calls = [
+        ("search_code", health()),
+        ("glob", json!({"pattern": "**/*.go"})),
+        ("list_tree", json!({"repo": "fixtures/alpha"})),
+        (
+            "read_file",
+            json!({"repo": "fixtures/alpha", "path": "src/main.go", "limit": 5}),
+        ),
+        ("list_refs", json!({"repo": "fixtures/alpha"})),
+        ("list_repos", json!({})),
+        (
+            "compare_revisions",
+            json!({"repo": "fixtures/alpha", "base": "main", "head": "main"}),
+        ),
+        (
+            "where_else",
+            json!({"target": {"file": {"repo": "fixtures/alpha", "path": "src/main.go"}}}),
+        ),
+        ("explain_query", health()),
+    ];
+    for (tool, a) in calls {
+        for o in [call(&c, tool, &a), call_ui(&c, tool, &a)] {
+            // The web UI calls only some of the tools.
+            if matches!(&o, Err(e) if e.code == ErrorCode::UnknownTool) {
+                continue;
+            }
+            let o = o.unwrap_or_else(|e| panic!("{tool}: {e}"));
+            assert_eq!(o.structured["complete"], false, "{tool}: {}", o.structured);
+            let s: Vec<&Value> = o.structured["skipped"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|s| s["reason"] == "setup_skipped")
+                .collect();
+            assert_eq!(s.len(), 1, "{tool}: {}", o.structured);
+            assert_eq!(s[0]["count"], 2, "{tool}");
+            // A view-wide entry: it names no repository.
+            assert!(s[0]["scope"].get("repo").is_none(), "{tool}");
+        }
+        let e = err(call(&c, tool, &with_mode(&a, json!("error"))));
+        assert_eq!(e.code, ErrorCode::Incomplete, "{tool}");
+    }
+}

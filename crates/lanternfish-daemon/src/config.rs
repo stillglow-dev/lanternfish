@@ -77,6 +77,20 @@ pub struct Config {
     /// by default.
     #[serde(default)]
     pub history: HistoryConfig,
+    /// `[quickstart]` (R175): written by the solo quick start's `init`
+    /// only, when its scan skipped something.
+    #[serde(default)]
+    pub quickstart: Option<QuickstartConfig>,
+}
+
+/// `[quickstart]` (R175): the quick start's scan skipped `skipped`
+/// directories that may hold repositories. Every answer to `principal`
+/// (and to no one else) is incomplete with one `setup_skipped` entry.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuickstartConfig {
+    pub skipped: u64,
+    pub principal: String,
 }
 
 /// `[history]` (docs/design/history.md §11): the history tools
@@ -3276,6 +3290,16 @@ impl Config {
             );
         }
         self.content_rules()?;
+        if let Some(q) = &self.quickstart {
+            ensure!(
+                q.skipped >= 1,
+                "quickstart.skipped must be at least 1 (leave [quickstart] out when nothing was skipped)"
+            );
+            ensure!(
+                self.principals.iter().any(|p| p.id == q.principal),
+                "quickstart.principal must be a configured [[principal]]"
+            );
+        }
         ensure!(!self.roles.is_empty(), "roles must not be empty");
         let roles: BTreeSet<Role> = self.roles.iter().copied().collect();
         ensure!(roles.len() == self.roles.len(), "roles must be unique");
@@ -3731,6 +3755,33 @@ mod parse_error_tests {
     #[test]
     fn the_base_parses() {
         Config::parse(BASE).unwrap();
+    }
+
+    /// R175: `[quickstart]` names a configured principal and a count of at
+    /// least 1; anything else is refused.
+    #[test]
+    fn quickstart_names_a_configured_principal() {
+        let at = |q: &str| {
+            let text = format!("{BASE}[quickstart]\n{q}\n[[principal]]\nid = \"evaluator\"\n");
+            Config::parse(&text)
+                .unwrap()
+                .validate()
+                .err()
+                .map(|e| format!("{e:#}"))
+                .unwrap_or_default()
+        };
+        assert!(
+            at("skipped = 2\nprincipal = \"someone\"")
+                .contains("quickstart.principal must be a configured [[principal]]")
+        );
+        assert!(at("skipped = 0\nprincipal = \"evaluator\"").contains("at least 1"));
+        assert!(!at("skipped = 2\nprincipal = \"evaluator\"").contains("quickstart"));
+        assert!(
+            err(&format!(
+                "{BASE}[quickstart]\nskipped = 1\nprincipal = \"evaluator\"\nx = 1\n"
+            ))
+            .contains("unknown field")
+        );
     }
 
     /// D81: the daemon has no budget profile. It serves the default budgets

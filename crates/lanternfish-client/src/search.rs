@@ -1584,7 +1584,12 @@ pub(crate) fn execute(
         // `--why` already lists the entries.
         if !found && !plan.why && !plan.quiet {
             let mut seen = BTreeSet::new();
-            for s in skipped.iter().filter(|s| s["reason"] == "perm_stale") {
+            // R175: so does `setup_skipped` (directories the quick start's
+            // scan skipped; the hint names none).
+            for s in skipped
+                .iter()
+                .filter(|s| s["reason"] == "perm_stale" || s["reason"] == "setup_skipped")
+            {
                 if let Some(h) = s["suggested"]["hint"].as_str()
                     && seen.insert(h.to_string())
                 {

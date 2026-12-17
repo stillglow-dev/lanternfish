@@ -142,6 +142,27 @@ pub fn perm_stale_entry(d: &crate::visibility::PermStale) -> Skipped {
     }
 }
 
+/// The one `setup_skipped` entry of a view (R175): like `perm_stale`, an
+/// empty scope and a count, `param: "scope"`. It names no directory: the
+/// setup that skipped them lists each with its reason.
+pub fn setup_skipped_entry(n: u64) -> Skipped {
+    Skipped {
+        walked_until: None,
+        reason: "setup_skipped",
+        scope: SkipScope::default(),
+        count: Some(n),
+        suggested: Suggested {
+            param: "scope",
+            hint: format!(
+                "the setup that configured this server skipped {n} director{} that may hold \
+                 repositories, so nothing in them is searched; the quick start lists each \
+                 with its reason and remedy (quickstart.sh status)",
+                if n == 1 { "y" } else { "ies" }
+            ),
+        },
+    }
+}
+
 /// `entries` plus the view's disclosures that bear on this request (D37:
 /// scoped to the query).
 ///
@@ -159,6 +180,11 @@ pub fn with_view_disclosures(mut entries: Vec<Skipped>, ctx: &crate::core::Ctx) 
     let view = ctx.view();
     if let Some(d) = view.perm_stale() {
         entries.push(perm_stale_entry(d));
+    }
+    // R175: view-wide, like `perm_stale`: a skipped directory may hold
+    // anything the query asks for.
+    if let Some(n) = view.setup_skipped() {
+        entries.push(setup_skipped_entry(n));
     }
     // TM-G8: a visible repo whose latest fetch failed the object checks
     // serves older content (security-gaps §3.4). Names the repo only.
@@ -304,6 +330,7 @@ pub fn has_view_shortfall(entries: &[Skipped]) -> bool {
         matches!(
             e.reason,
             "perm_stale"
+                | "setup_skipped"
                 | "sync_error"
                 | "ref_not_indexed"
                 | "index_stale"

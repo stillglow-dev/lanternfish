@@ -2244,6 +2244,9 @@ fn open_serving(
     if let Some(o) = oidc {
         vis = vis.with_idp_gate(o.asserted.clone());
     }
+    if let Some(q) = &cfg.quickstart {
+        vis = vis.with_setup_skipped(q.principal.clone(), q.skipped);
+    }
     let vis = Arc::new(vis);
     let index = cfg.index_dir();
     let nav_scheme = nav_config(cfg).map(|n| n.scheme());

@@ -2591,3 +2591,36 @@ fn the_evidence_floor_is_the_same_whether_a_hidden_repo_exists_or_not() {
         }
     }
 }
+
+/// R175: `[quickstart]` tells only the principal it names that the setup
+/// skipped directories. Every other principal's view, and the answers
+/// built from it, are those of a server with nothing skipped.
+#[test]
+fn setup_skipped_reaches_only_the_named_principal() {
+    let _log = log_sink::shared();
+    let w = World::with_hosts(&[("pg", HostKind::PlainGit)]);
+    let k = key("pg", "r");
+    w.mem.repo(&k, RepoVis::Private);
+    w.mem.link("alice", &hid("pg"), "a");
+    w.mem.link("bob", &hid("pg"), "b");
+    w.mem
+        .repo_snapshot(&k, at(0), &[(acct("a"), unit(&k)), (acct("b"), unit(&k))]);
+    let s = snap(1, &[(&k, w.bound(&k), &[("refs/heads/main", 'a')])]);
+    let plain = w.vis();
+    let told = w.vis().with_setup_skipped("alice".into(), 3);
+    let alice = told.view(&p("alice"), &s).unwrap();
+    assert_eq!(alice.setup_skipped(), Some(3));
+    assert!(!alice.has_no_shortfall());
+    let entries = lanternfish_server::meta::finish_skipped(vec![
+        lanternfish_server::meta::setup_skipped_entry(3),
+    ]);
+    assert!(lanternfish_server::meta::has_view_shortfall(&entries));
+    for who in ["bob", "carol"] {
+        let a = told.view(&p(who), &s).unwrap();
+        let b = plain.view(&p(who), &s).unwrap();
+        assert_eq!(a.setup_skipped(), None, "{who}");
+        assert_eq!(a.ref_ids(), b.ref_ids(), "{who}");
+        assert_eq!(a.has_no_shortfall(), b.has_no_shortfall(), "{who}");
+        assert_eq!(format!("{a:?}"), format!("{b:?}"), "{who}");
+    }
+}

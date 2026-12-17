@@ -38,6 +38,7 @@ Read by: every role.
 | `grant` | array of tables | `[]` | Explicit plain-git grants, `[[grant]]`. |
 | `secrets` | table | see `[secrets]` | How secret files are checked. |
 | `history` | table | see `[history]` | The history tools (off by default). |
+| `quickstart` | table | absent | Written by the quick start's `init` only, when its scan skipped something. See `[quickstart]`. |
 
 ## `[log]`
 
@@ -385,6 +386,15 @@ The table lists the supported settings for the history tools.
 | `spill_max_chains` | positive integer | `64` | Maximum searches holding retained keys across all principals on the server. |
 
 With `enabled = true` on a serve role, `check-config` and `run` also refuse an existing `data_dir/history-spill` that is not a private directory (a symlink, or any group or other permission bit): the server would refuse every spill in it. An absent directory is fine; the server creates it with mode 0700.
+
+## `[quickstart]`
+
+Read by: serve. The quick start's `init` writes it when its scan skipped directories that may hold repositories: names it cannot index (a space, for example), shallow and partial clones, symlinks, `.git` files and the other reasons `quickstart.sh status` lists. Do not write it by hand. While it is present, every answer to `principal` is incomplete (`complete: false`) with one `setup_skipped` entry in `skipped[]`: an empty scope, the count, and a hint that names no directory. No other principal's answers change. With the default `[serve.api_search]`, `/api/search` answers 422 for that principal. Fix the skipped directories and run `up` again; `init` leaves the table out when nothing is skipped.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `skipped` | integer | required | How many directories the scan skipped. At least 1. |
+| `principal` | string | required | The one principal told. Must be a configured `[[principal]]`. |
 
 ## `[[host]]`
 

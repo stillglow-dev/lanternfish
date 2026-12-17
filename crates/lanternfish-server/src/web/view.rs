@@ -1549,6 +1549,7 @@ pub fn short_ref(full: &str) -> (&str, &'static str) {
 pub fn reason_label(reason: &str) -> Option<&'static str> {
     Some(match reason {
         "perm_stale" => "permissions stale",
+        "setup_skipped" => "directories skipped at setup",
         "sync_error" => "fetch from the code host failing",
         "ref_not_indexed" => "not indexed yet",
         "index_stale" => "may be behind the code host",

@@ -906,6 +906,9 @@ pub struct SyncedVisibility {
     disclosure_work: AtomicU64,
     /// D37: `[serve] index_lag_bound_s`.
     lag_bound: Duration,
+    /// R175: `[quickstart]`: the one principal told how many directories
+    /// the setup skipped, and the count.
+    setup_skipped: Option<(String, u64)>,
 }
 
 impl SyncedVisibility {
@@ -924,7 +927,15 @@ impl SyncedVisibility {
             unbound: AtomicU64::new(0),
             disclosure_work: AtomicU64::new(0),
             lag_bound: Duration::from_secs(30),
+            setup_skipped: None,
         }
+    }
+
+    /// R175: `principal`'s views (and no other's) disclose that the setup
+    /// skipped `n` directories ([`VisibleView::with_setup_skipped`]).
+    pub fn with_setup_skipped(mut self, principal: String, n: u64) -> Self {
+        self.setup_skipped = Some((principal, n));
+        self
     }
 
     /// D37: how long a served ref may trail the store before an answer
@@ -1301,11 +1312,17 @@ impl Visibility for SyncedVisibility {
         let stale_repos = idx.stale_repos(&f, &ev, now, &mut work);
         let pv = self.pending_view(&idx, &f, &ev, snap, &refs, &errs, now, &mut work);
         self.disclosure_work.fetch_add(work, Ordering::Relaxed);
+        // R175: only the principal the configuration names learns of it.
+        let setup_skipped = match &self.setup_skipped {
+            Some((who, n)) if *who == pid.0 => *n,
+            _ => 0,
+        };
         Ok(VisibleView::new(refs, perm_as_of, PermSource::Synced)
             .with_freshness(staleness, stale)
             .with_sync_errors(snap, sync_errors)
             .with_stale_repos(snap, stale_repos)
-            .with_pending(snap, pv))
+            .with_pending(snap, pv)
+            .with_setup_skipped(setup_skipped))
     }
 
     /// Ranking design §5.3: the length compare and the whole-view shortfall

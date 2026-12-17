@@ -276,6 +276,7 @@ pub struct VisibleView {
     sync_errors: Vec<RepoSyncError>,
     stale_repos: Vec<RepoStale>,
     pending: Option<PendingView>,
+    setup_skipped: Option<u64>,
 }
 
 impl VisibleView {
@@ -297,6 +298,7 @@ impl VisibleView {
             sync_errors: Vec::new(),
             stale_repos: Vec::new(),
             pending: None,
+            setup_skipped: None,
         }
     }
 
@@ -417,6 +419,23 @@ impl VisibleView {
         self
     }
 
+    /// R175: the setup that wrote this deployment's configuration skipped
+    /// `n` directories that may hold repositories (the quick start's scan:
+    /// names it cannot index, shallow and partial clones, symlinks...).
+    /// Set by the daemon only for the one principal the configuration
+    /// names (`[quickstart] principal`): no other principal's view carries
+    /// it. Rendered as one `setup_skipped` entry of `skipped[]` with an
+    /// empty scope; a shortfall of every answer. `0` sets nothing.
+    pub fn with_setup_skipped(mut self, n: u64) -> Self {
+        self.setup_skipped = (n > 0).then_some(n);
+        self
+    }
+
+    /// See [`VisibleView::with_setup_skipped`].
+    pub fn setup_skipped(&self) -> Option<u64> {
+        self.setup_skipped
+    }
+
     /// A handle for `ref_id` iff it is visible.
     pub fn handle(&self, ref_id: u32) -> Option<RefHandle> {
         self.refs.contains(ref_id).then_some(RefHandle {
@@ -485,12 +504,13 @@ impl VisibleView {
     /// Does the whole view carry none of the shortfalls of
     /// [`crate::meta::has_view_shortfall`] (ranking design §5.3)? Read from
     /// the view itself, never from one request's in-scope disclosures: no
-    /// `perm_stale`, no `sync_error`, no `index_stale`, and in the pending
+    /// `perm_stale`, no `setup_skipped`, no `sync_error`, no `index_stale`, and in the pending
     /// view no ref being indexed, no unindexed repo, no held repo and no
     /// `ref_stale` entry. A ref dropped by policy, `repo_unavailable`,
     /// empty repos and a lag alone are not shortfalls.
     pub fn has_no_shortfall(&self) -> bool {
         self.perm_stale.is_none()
+            && self.setup_skipped.is_none()
             && self.sync_errors.is_empty()
             && self.stale_repos.is_empty()
             && self.pending.as_ref().is_none_or(|p| {

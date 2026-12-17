@@ -125,6 +125,7 @@ fn tables() -> BTreeMap<&'static str, Vec<&'static str>> {
         ("grant", fields::<GrantConfig>()),
         ("secrets", fields::<SecretsConfig>()),
         ("history", fields::<HistoryConfig>()),
+        ("quickstart", fields::<QuickstartConfig>()),
     ])
 }
 
@@ -323,6 +324,7 @@ fn the_quick_start_config_uses_documented_keys_only() {
             path: "git.example.test/org/repo".into(),
             url: "https://git.example.test/org/repo.git".into(),
         }],
+        skipped: 2,
     };
     let text = render(
         &spec,
@@ -389,6 +391,7 @@ fn the_quick_start_example_is_the_generator_output() {
                 url: "git://127.0.0.1:9418/api/.git".into(),
             }],
             urls: Vec::new(),
+            skipped: 0,
         },
         std::path::Path::new("/etc/lanternfish"),
         std::path::Path::new("/var/lib/lanternfish"),
