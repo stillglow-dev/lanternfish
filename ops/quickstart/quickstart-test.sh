@@ -31,7 +31,10 @@ cat >"$T/bin/docker" <<'EOF'
 # "certificate: <cert>"), composev (the version Compose reports;
 # default 2.40.3), v6refuse (a publish on [::1] fails), upfail (a
 # number: that many next ups fail for another reason, whatever the
-# files), held (the port is held: compose up fails as Docker does). Every call is logged to
+# files), held (the port is held: compose up fails as Docker Desktop
+# says it), heldlinux (the same, as a Linux engine says it), v6alloc (a
+# container publishes [::1]:<port> already: a start with [::1] fails as
+# Docker says it). Every call is logged to
 # $FAKE/calls, one line each.
 printf '%s\n' "$*" >>"$FAKE/calls"
 if [[ "${1:-}" == compose ]]; then
@@ -84,6 +87,14 @@ if [[ "${1:-}" == compose ]]; then
     up)
       if [[ -e "$FAKE/held" ]]; then
         echo "Error response from daemon: ports are not available: exposing port TCP $(cat "$FAKE/held") -> 127.0.0.1:0: listen tcp4 $(cat "$FAKE/held"): bind: address already in use" >&2
+        exit 1
+      fi
+      if [[ -e "$FAKE/heldlinux" ]]; then
+        echo "Error response from daemon: failed to set up container networking: driver failed programming external connectivity on endpoint qs-test-net-1 (0123): failed to bind host port for $(cat "$FAKE/heldlinux"):172.18.0.2:18765/tcp: listen tcp6 $(cat "$FAKE/heldlinux"): bind: address already in use" >&2
+        exit 1
+      fi
+      if [[ -e "$FAKE/v6alloc" && "$files" == *compose.v6.yaml* ]]; then
+        echo "Error response from daemon: driver failed programming external connectivity on endpoint qs-test-net-1 (0123): Bind for [::1]:47765 failed: port is already allocated" >&2
         exit 1
       fi
       n="$(cat "$FAKE/upfail" 2>/dev/null || echo 0)"
@@ -401,14 +412,15 @@ EXTRA_ENV=()
 has "$d/out" "  claude mcp add lanternfish -- lfrg mcp"; check "lfrg: one in a directory others can write is skipped" $? "$(grep 'mcp add' "$d/out")"
 
 # Who owns lfrg and its directory: the user or root only. No second user
-# here, so a fake ls (first on PATH) shows the owner the case names in
-# $FAKE/owner ("PATH UID" lines) and is otherwise the real one.
+# here, so a fake ls (first on PATH) shows the owner (and group) the case
+# names in $FAKE/owner ("PATH UID [GID]" lines) and is otherwise the real one.
 mkdir -p "$T/ls-owner"
 cat >"$T/ls-owner/ls" <<'EOF'
 #!/bin/bash
 out="$(/bin/ls "$@")" || exit
 uid="$(awk -v p="${!#}" '$1 == p { print $2 }' "$FAKE/owner" 2>/dev/null)"
-if [[ -n "$uid" ]]; then printf '%s\n' "$out" | awk -v u="$uid" '{ $3 = u; print }'; else printf '%s\n' "$out"; fi
+gid="$(awk -v p="${!#}" '$1 == p { print $3 }' "$FAKE/owner" 2>/dev/null)"
+if [[ -n "$uid" ]]; then printf '%s\n' "$out" | awk -v u="$uid" -v g="$gid" '{ $3 = u; if (g != "") $4 = g; print }'; else printf '%s\n' "$out"; fi
 EOF
 chmod 0755 "$T/ls-owner/ls"
 for what in file dir; do
@@ -421,7 +433,21 @@ for what in file dir; do
   EXTRA_ENV=()
   [[ "$(cat "$d/rc")" == 0 ]] && has "$d/out" "  claude mcp add lanternfish -- lfrg mcp"
   check "lfrg: one whose $what another user owns is skipped" $? "$(grep 'mcp add' "$d/out")"
+  if [[ $what == file ]]; then w=""; else w=" (its directory $o)"; fi
+  has "$d/out" "lfrg was not used: $T/lfrg-owner-$what/lfrg$w is owned by uid 4242, not by you or root"
+  check "lfrg: the refused one is named, with why ($what)" $? "$(grep -A3 'mcp add' "$d/out")"
+  ! has "$d/out" "lfrg is not installed"; check "lfrg: and not called not installed ($what)" $?
 done
+# ~/.local/bin writable by a group that is not root's, admin or the
+# user's own (0775 with a shared group): what to do is said.
+d="$(new lfrg-group)"
+stub_lfrg "$d/home/.local/bin"
+chmod 0775 "$d/home/.local/bin"
+printf '%s %s 4343\n' "$d/home/.local/bin" "$(id -u)" >"$d/fake/owner"
+run_in "$d" "$d" "$T/ls-owner" up --url "$URL" --port 47765
+has "$d/out" "lfrg was not used: $d/home/.local/bin/lfrg (its directory $d/home/.local/bin) can be written by its group (gid 4343)"
+check "lfrg: a group-writable ~/.local/bin is named, with why" $? "$(grep -A4 'mcp add' "$d/out")"
+has "$d/out" "chmod go-w $d/home/.local/bin"; check "lfrg: and what to do" $? "$(grep -A4 'mcp add' "$d/out")"
 d="$(new lfrg-owner-root)"
 stub_lfrg "$T/lfrg-owner-root"
 printf '%s 0\n%s 0\n' "$T/lfrg-owner-root/lfrg" "$T/lfrg-owner-root" >"$d/fake/owner"
@@ -697,6 +723,26 @@ for a in '[::1]' 127.0.0.1; do
   [[ "$(grep -cE ' up -d ' "$d/fake/calls")" == 1 ]]; check "held: no second try on 127.0.0.1 alone ($a)" $?
 done
 
+# The same as a Linux engine says it ("address already in use" alone).
+d="$(new "held linux")"
+solo_state "$d"
+: >"$d/fake/v6"; printf '[::1]:47765' >"$d/fake/heldlinux"
+run "$d" start
+[[ "$(cat "$d/rc")" == 1 ]] && has "$d/out" "port 47765 on [::1] is held by another program, so the quick start cannot start."
+check "held: a Linux engine's refusal on [::1] is named" $? "$(tail -3 "$d/out")"
+[[ "$(grep -cE ' up -d ' "$d/fake/calls")" == 1 && ! -e "$d/state/qs-test/v6" ]]; check "held: no second try and nothing kept (Linux wording)" $?
+
+# A container that already publishes [::1]:<port>: held, not an engine
+# that cannot publish there; nothing kept.
+d="$(new "held by a container")"
+solo_state "$d"
+: >"$d/fake/v6"; : >"$d/fake/v6alloc"
+run "$d" start
+[[ "$(cat "$d/rc")" == 1 ]] && has "$d/out" "port 47765 on [::1] is held by another program, so the quick start cannot start."
+check "held: a port another container publishes on [::1] is named as held" $? "$(tail -3 "$d/out")"
+[[ ! -e "$d/state/qs-test/v6" ]] && ! has "$d/out" "cannot publish on [::1]"; check "held: and nothing is kept (container)" $?
+[[ "$(grep -cE ' up -d ' "$d/fake/calls")" == 1 ]]; check "held: one start (container)" $?
+
 # A listener of another program on the port, seen before anything runs.
 free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
 hold() { # hold FAMILY ADDR PORT: a listener until the test kills it; prints its pid
@@ -750,6 +796,11 @@ d="$(new "compose desktop")"
 printf '2.38.2-desktop.1' >"$d/fake/composev"
 run "$d" up --url https://example.invalid/r.git --port 47765
 [[ "$(cat "$d/rc")" == 0 ]]; check "compose: a version with a suffix (2.38.2-desktop.1) is read" $? "$(tail -3 "$d/out")"
+# A version that cannot be read is left to Compose itself.
+d="$(new "compose unreadable")"
+printf 'dev' >"$d/fake/composev"
+run "$d" up --url https://example.invalid/r.git --port 47765
+[[ "$(cat "$d/rc")" == 0 ]] && ! has "$d/out" "needs Docker Compose"; check "compose: a version that cannot be read is left to Compose" $? "$(tail -3 "$d/out")"
 # A stopped solo quick start's start checks it too.
 d="$(new "compose start")"
 solo_state "$d"

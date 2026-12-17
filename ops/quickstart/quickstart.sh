@@ -820,7 +820,10 @@ solo_up_once() {
   # shellcheck disable=SC2046
   dc up -d --no-build --pull never --remove-orphans --wait --wait-timeout 300 $(services) 2>"$err" || rc=$?
   cat "$err" >&2
-  if ((rc != 0)) && grep -qiE 'ports are not available|address already in use' "$err"; then
+  # Docker's words for a held port: a program ("address already in use",
+  # Desktop adding "ports are not available"), or another container
+  # ("port is already allocated").
+  if ((rc != 0)) && grep -qiE 'ports are not available|address already in use|port is already allocated' "$err"; then
     if grep -qE '\[::1\]|tcp6|::1:' "$err"; then
       rm -f "$err"
       port_held '[::1]'
@@ -1286,24 +1289,36 @@ remove_client_config() {
   rmdir "$dir" 2>/dev/null || true
 }
 
-# Whether $1 (a file or a directory) may be trusted to hold the lfrg this
-# names: owned by the user or root, and by its mode bits not writable by
-# others, nor by a group other than root's, the user's own private group
-# or, on macOS, admin (the installer's rule for docker).
-not_writable_by_others() {
+# Why $1 (a file or a directory) may not be trusted to hold the lfrg this
+# names; nothing when it may. It must be owned by the user or root and, by
+# its mode bits, not be writable by others, nor by a group other than
+# root's, the user's own private group or, on macOS, admin (the
+# installer's rule for docker; access control lists are not read).
+trust_problem() {
   local m g o upg=""
   [[ "$(id -gn 2>/dev/null)" != "$(id -un 2>/dev/null)" ]] || upg="$(id -g 2>/dev/null || true)"
   m="$(ls -lLdn "$1" 2>/dev/null | awk 'NR == 1 { print $3 " " substr($1, 6, 1) substr($1, 9, 1) " " $4 }')"
+  [[ -n "$m" ]] || { echo "cannot be read"; return 0; }
   o="${m%% *}"
   m="${m#* }"
-  [[ -n "$o" && ( "$o" == 0 || "$o" == "$(id -u 2>/dev/null)" ) ]] || return 1
   g="${m#* }"
+  if [[ "$o" != 0 && "$o" != "$(id -u 2>/dev/null)" ]]; then
+    echo "is owned by uid $o, not by you or root"
+    return 0
+  fi
   case "$m" in
-    "-- "[0-9]*) return 0 ;;
-    "w- "[0-9]*) [[ "$g" == 0 || ( "$g" == 80 && "$(uname -s)" == Darwin ) || ( -n "$upg" && "$g" == "$upg" ) ]] ;;
-    *) return 1 ;;
+    "-- "[0-9]*) ;;
+    "w- "[0-9]*)
+      [[ "$g" == 0 || ( "$g" == 80 && "$(uname -s)" == Darwin ) || ( -n "$upg" && "$g" == "$upg" ) ]] ||
+        echo "can be written by its group (gid $g)"
+      ;;
+    ?w" "*) echo "can be written by others" ;;
+    *) echo "has permissions that cannot be read" ;;
   esac
+  return 0
 }
+
+not_writable_by_others() { [[ -z "$(trust_problem "$1")" ]]; }
 
 # $1 as lfrg: an absolute path to an executable file, it and its
 # directory owned by the user or root and not writable by others.
@@ -1311,6 +1326,39 @@ lfrg_ok() {
   [[ "$1" == /* && "$1" != *[[:cntrl:]]* && -f "$1" && -x "$1" ]] || return 1
   local d="${1%/*}"
   not_writable_by_others "$1" && not_writable_by_others "${d:-/}"
+}
+
+# The first lfrg find_lfrg would have taken but the rule above refused,
+# as two lines: what and why, then what to do. Nothing when there is none.
+lfrg_refusal() {
+  local p d old_ifs="$IFS" c=() why
+  [[ -z "${LF_LFRG:-}" ]] || c+=("$LF_LFRG")
+  IFS=:
+  set -f
+  for d in $PATH; do [[ "$d" != /* ]] || c+=("${d%/}/lfrg"); done
+  set +f
+  IFS="$old_ifs"
+  c+=("$HOME/.local/bin/lfrg")
+  for p in "${c[@]}"; do
+    [[ "$p" == /* && "$p" != *[[:cntrl:]]* && -f "$p" && -x "$p" ]] || continue
+    d="${p%/*}"
+    d="${d:-/}"
+    why="$(trust_problem "$p")"
+    if [[ -n "$why" ]]; then
+      printf '%s %s\n' "$p" "$why"
+    else
+      why="$(trust_problem "$d")"
+      [[ -n "$why" ]] || continue
+      printf '%s (its directory %s) %s\n' "$p" "$d" "$why"
+      p="$d"
+    fi
+    case "$why" in
+      "can be written"*) printf 'chmod go-w %s, then run this again\n' "$(shq "$p")" ;;
+      *) printf 'use an lfrg that you or root own, in a directory you or root own (LF_LFRG names it)\n' ;;
+    esac
+    return 0
+  done
+  return 0
 }
 
 # The lfrg the banner names (M2): LF_LFRG if set, else the first lfrg in an
@@ -1343,8 +1391,9 @@ shq() {
 # The lines a user pastes: the `claude mcp add` line, through lfrg (which
 # pins the certificate before it sends the token), and the check. $1 the
 # lfrg path (empty: not found), $2 the project's own config home when the
-# per-project form is needed (empty: the plain form). Each paste line is a
-# single line at two spaces.
+# per-project form is needed (empty: the plain form), $3 (with $1 empty)
+# lfrg_refusal's lines, when an lfrg was found but refused. Each paste line
+# is a single line at two spaces.
 agent_lines() {
   local lfrg env="" name=lanternfish
   lfrg="$(shq "${1:-lfrg}")"
@@ -1357,14 +1406,25 @@ agent_lines() {
     printf '  claude mcp add %s -- %s mcp\n' "$name" "$lfrg"
     printf '            check:  %s whoami\n' "$lfrg"
   fi
-  [[ -n "$1" ]] || printf '            lfrg is not installed: the site installer puts it in ~/.local/bin;\n            then use its absolute path in the line above\n'
+  if [[ -n "$1" ]]; then
+    :
+  elif [[ -n "${3:-}" ]]; then
+    printf '            lfrg was not used: %s\n' "${3%%$'\n'*}"
+    printf '            lfrg must be owned by you or root, in a directory only you or root can\n'
+    printf '            write (operator guide §1.0). To use it: %s\n' "${3#*$'\n'}"
+  else
+    printf '            lfrg is not installed: the site installer puts it in ~/.local/bin;\n            then use its absolute path in the line above\n'
+  fi
   return 0
 }
 
 banner() {
   local token="$1" pin="$2" last s url="https://127.0.0.1:$PORT" where="" skipnote="" missing="" agents addrs=127.0.0.1
   [[ $V6 != 1 ]] || addrs='127.0.0.1 and [::1]'
-  agents="$(agent_lines "$(find_lfrg)" "$CLIENT_XDG")"
+  local found refused=""
+  found="$(find_lfrg)"
+  [[ -n "$found" ]] || refused="$(lfrg_refusal)"
+  agents="$(agent_lines "$found" "$CLIENT_XDG" "$refused")"
   last="$(tail -1 "$STATE/init.out" 2>/dev/null || true)"
   s="$(printf '%s\n' "$last" | sed -n 's/.*; skipped: \([0-9]*\);.*/\1/p')"
   [[ -z "$REPOS" ]] || where=" from $REPOS"
