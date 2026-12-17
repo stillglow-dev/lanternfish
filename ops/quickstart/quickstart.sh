@@ -724,7 +724,7 @@ generate() {
     say "== scanning $REPOS (committed history only: uncommitted changes and untracked files are not indexed)"
     local name
     name="$(basename "$REPOS")"
-    if ! dcrun scan quickstart scan --root /repos "--root-name=$name" </dev/null |
+    if ! dcrun scan quickstart scan --root /repos "--root-name=$name" "--host-root=$REPOS" </dev/null |
       dcrun init "${init[@]}" --repos-from - ${urlargs[@]+"${urlargs[@]}"} ${rotate[@]+"${rotate[@]}"} |
       tee "$STATE/init.out.tmp"; then
       rm -f "$STATE/init.out.tmp"
@@ -1450,7 +1450,7 @@ open_lines() {
 banner() {
   local token="$1" pin="$2" last s url="https://127.0.0.1:$PORT" where="" skipnote="" missing="" agents addrs=127.0.0.1
   [[ $V6 != 1 ]] || addrs='127.0.0.1 and [::1]'
-  local found refused="" opener
+  local found refused="" opener ns
   found="$(find_lfrg)"
   [[ -n "$found" ]] || refused="$(lfrg_refusal)"
   PASTE_LINE=1
@@ -1460,11 +1460,13 @@ banner() {
   [[ -z "$opener" ]] || opener="$opener"$'\n'
   last="$(tail -1 "$STATE/init.out" 2>/dev/null || true)"
   s="$(printf '%s\n' "$last" | sed -n 's/.*; skipped: \([0-9]*\);.*/\1/p')"
+  ns="$(printf '%s\n' "$last" | sed -n 's/.*; not searched: \([0-9]*\);.*/\1/p')"
   [[ -z "$REPOS" ]] || where=" from $REPOS"
   [[ ${#URLS[@]} -eq 0 ]] || where="$where (${#URLS[@]} by URL)"
-  [[ "${s:-0}" == 0 ]] || skipnote=" (listed above; again: $ME status)
-            Not searched: every answer says it is incomplete
-            (setup_skipped) until they are fixed and up runs again."
+  [[ "${s:-0}" == 0 ]] || skipnote=" (listed above; again: $ME status)"
+  [[ "${ns:-0}" == 0 ]] || skipnote="$skipnote
+            $ns of them may hide a repository: every answer says it is
+            incomplete (setup_skipped) until they are fixed and up runs again."
   ((MISSING == 0)) || missing="
   NOT INDEXED: $MISSING (listed above), missing from the search."
   ((STALE == 0)) || missing="$missing

@@ -389,11 +389,11 @@ With `enabled = true` on a serve role, `check-config` and `run` also refuse an e
 
 ## `[quickstart]`
 
-Read by: serve. The quick start's `init` writes it when its scan skipped directories that may hold repositories: names it cannot index (a space, for example), shallow and partial clones, symlinks, `.git` files and the other reasons `quickstart.sh status` lists. Do not write it by hand. While it is present, every answer to `principal` is incomplete (`complete: false`) with one `setup_skipped` entry in `skipped[]`: an empty scope, the count, and a hint that names no directory. No other principal's answers change. With the default `[serve.api_search]`, `/api/search` answers 422 for that principal. Fix the skipped directories and run `up` again; `init` leaves the table out when nothing is skipped.
+Read by: serve. The quick start's `init` writes it when its scan skipped repositories or directories that may hold one (the operator guide's "What the scan skips" lists which count: shallow and partial clones, names it cannot index, and others; a symlink never counts). Do not write it by hand. While it is present, every answer to `principal` is incomplete (`complete: false`) with one `setup_skipped` entry in `skipped[]`: an empty scope, the count, and a hint that names no directory. No other principal's answers change. With the default `[serve.api_search]`, `/api/search` answers 422 for that principal. Fix the skipped directories and run `up` again; `init` leaves the table out when nothing is skipped.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `skipped` | integer | required | How many directories the scan skipped. At least 1. |
+| `skipped` | integer | required | How many of the scan's skipped entries may hide a repository. At least 1. |
 | `principal` | string | required | The one principal told. Must be a configured `[[principal]]`. |
 
 ## `[[host]]`

@@ -165,6 +165,10 @@ pub struct ScanSkip {
     /// included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unvisited: Option<u64>,
+    /// With `partial_clone`: the promisor remote, when its name is plain
+    /// (letters, digits, `.`, `_`, `-`); re-checked before it is printed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
 }
 
 /// What `scan` prints: one JSON object, `done` last (a truncated pipe is
@@ -248,66 +252,168 @@ fn subdirs(dir: &Path) -> std::io::Result<Vec<(Vec<u8>, bool)>> {
 
 /// The most of a repository's `config` the scan reads [T].
 const MAX_CONFIG_BYTES: u64 = 64 << 10;
+/// The most of a `.git` file the scan reads [T].
+const MAX_GITFILE_BYTES: u64 = 4 << 10;
 
-/// Why the sidecar cannot serve the repository at `git_dir` whole, if it
-/// cannot (R175): `shallow_clone` when `shallow` exists (git refuses to
-/// fetch from shallow roots: the fetch exits 0 and brings no refs), else
-/// `partial_clone` when its `config` names a promisor remote or a partial
-/// clone (blobs are missing and the fetch fails). This is the one file the
-/// scan reads: a regular file opened without following a symlink, at most
-/// [`MAX_CONFIG_BYTES`] (a larger one counts as partial), searched by line
-/// for the two keys and nothing else. One that cannot be read is taken, as
-/// before: the daemon still names it as not indexed.
-fn clone_kind(git_dir: &Path) -> Option<&'static str> {
-    if lstat(&git_dir.join("shallow")).is_ok() {
-        return Some("shallow_clone");
-    }
+/// Read at most `max` bytes of the regular file `p`, opened without
+/// following a symlink (and without blocking on a FIFO). `None` when it
+/// is not a regular file, cannot be read or is larger.
+fn read_small(p: &Path, max: u64) -> Option<Vec<u8>> {
     let f = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(git_dir.join("config"))
+        .open(p)
         .ok()?;
     if !f.metadata().ok()?.is_file() {
         return None;
     }
     let mut buf = Vec::new();
-    f.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut buf).ok()?;
-    if buf.len() as u64 > MAX_CONFIG_BYTES || config_is_partial(&buf) {
-        return Some("partial_clone");
+    f.take(max + 1).read_to_end(&mut buf).ok()?;
+    (buf.len() as u64 <= max).then_some(buf)
+}
+
+/// Why the sidecar cannot serve the repository at `git_dir` whole, if it
+/// cannot (R175): `shallow_clone` when `shallow` exists (git refuses to
+/// fetch from shallow roots: the fetch exits 0 and brings no refs), else
+/// `partial_clone` when its `config` names a promisor remote or a partial
+/// clone (blobs are missing and the fetch fails), with the remote's name
+/// when it is plain. `config` is read by [`read_small`], at most
+/// [`MAX_CONFIG_BYTES`] (a larger one counts as partial), and searched by
+/// line for the two keys and section headers only; `[include]` files are
+/// not followed. One that cannot be read is taken, as before: the daemon
+/// still names it as not indexed.
+fn clone_kind(git_dir: &Path) -> Option<(&'static str, Option<String>)> {
+    if lstat(&git_dir.join("shallow")).is_ok() {
+        return Some(("shallow_clone", None));
     }
-    None
+    let p = git_dir.join("config");
+    if lstat(&p).is_ok_and(|m| m.is_file() && m.len() > MAX_CONFIG_BYTES) {
+        return Some(("partial_clone", None));
+    }
+    let buf = read_small(&p, MAX_CONFIG_BYTES)?;
+    config_partial(&buf).map(|remote| ("partial_clone", remote))
 }
 
-/// A git config names a promisor remote (`promisor` set to anything but a
-/// false value) or a partial clone (`partialclone`, any value).
-fn config_is_partial(text: &[u8]) -> bool {
-    text.split(|&b| b == b'\n').any(|line| {
-        let line = String::from_utf8_lossy(line).trim().to_ascii_lowercase();
-        let (key, value) = match line.split_once('=') {
-            Some((k, v)) => (k.trim(), v.trim().trim_matches('"')),
-            None => (line.as_str(), "true"),
+/// A plain remote name: safe to print in a command line as is.
+fn plain_remote(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && !s.starts_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Whether a git config names a promisor remote (`promisor` set to
+/// anything but a false value) or a partial clone (`partialclone`, any
+/// value): `Some(remote)`, with the remote's name when it is plain.
+fn config_partial(text: &[u8]) -> Option<Option<String>> {
+    let mut section = String::new();
+    let mut found: Option<Option<String>> = None;
+    for line in text.split(|&b| b == b'\n') {
+        let line = String::from_utf8_lossy(line);
+        let line = line.trim();
+        if let Some(h) = line.strip_prefix('[') {
+            section = h.split(']').next().unwrap_or("").to_string();
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        let (key, value) = match lower.split_once('=') {
+            Some((k, v)) => (k.trim().to_string(), v.trim().trim_matches('"').to_string()),
+            None => (lower.clone(), "true".to_string()),
         };
-        match key {
-            "partialclone" => !value.is_empty(),
-            "promisor" => !matches!(value, "false" | "no" | "off" | "0" | ""),
-            _ => false,
-        }
-    })
+        let remote = match key.as_str() {
+            "promisor" if !matches!(value.as_str(), "false" | "no" | "off" | "0" | "") => section
+                .split_once(char::is_whitespace)
+                .filter(|(kind, _)| kind.eq_ignore_ascii_case("remote"))
+                .map(|(_, n)| n.trim().trim_matches('"').to_string()),
+            "partialclone" if !value.is_empty() && section.eq_ignore_ascii_case("extensions") => {
+                // The value is the remote's name (case kept from the line).
+                line.split_once('=')
+                    .map(|(_, v)| v.trim().trim_matches('"').to_string())
+            }
+            _ => continue,
+        };
+        let remote = remote.filter(|r| plain_remote(r));
+        found = Some(match found {
+            Some(Some(prev)) if remote.as_ref().is_some_and(|r| *r != prev) => None,
+            Some(prev @ Some(_)) => prev,
+            _ => remote,
+        });
+    }
+    found
 }
 
-/// What `up` and `status` say after a skip reason: the remedy, when the
-/// user has one.
-pub fn skip_remedy(reason: &str, path: &str) -> Option<String> {
-    Some(match reason {
-        "shallow_clone" => {
-            format!("run `git -C {path} fetch --unshallow`, then up again")
+/// The reasons that mean a repository in the folder is not searched, or
+/// the scan could not look (team-lead's rules, R175): they make every
+/// answer incomplete (`setup_skipped`). `symlink` (pointing out of the
+/// folder, or not resolvable) is named but not counted: what it names is
+/// not in the folder.
+pub fn counts_as_unsearched(reason: &str) -> bool {
+    matches!(
+        reason,
+        "shallow_clone"
+            | "partial_clone"
+            | "git_dir_incomplete"
+            | "name"
+            | "unreadable"
+            | "depth_limit"
+            | "cap_reached"
+            | "git_file"
+            | "path_collision"
+    )
+}
+
+/// What `up` and `status` say after a skip reason: the remedy. `path` is
+/// already escaped; it is put in a command only when it is a valid path.
+pub fn skip_remedy(k: &ScanSkip) -> Option<String> {
+    let path = printable(&k.path);
+    let at = if valid_rel_path(&k.path) {
+        format!("git -C {path}")
+    } else {
+        format!("in {path}: git")
+    };
+    Some(match k.reason.as_str() {
+        "shallow_clone" => format!("run `{at} fetch --unshallow`, then up again"),
+        "partial_clone" => match k.remote.as_deref().filter(|r| plain_remote(r)) {
+            Some(r) => format!(
+                "run `{at} config --unset remote.{r}.promisor`, \
+                 `{at} config --unset remote.{r}.partialclonefilter` \
+                 (and `extensions.partialclone` if it is set) and \
+                 `{at} fetch --refetch {r}`, then up again"
+            ),
+            None => format!(
+                "find its promisor remote with `{at} config --get-regexp '^remote\\..*\\.promisor$'`, \
+                 unset that remote's promisor and partialclonefilter (and \
+                 extensions.partialclone if it is set), run `{at} fetch --refetch <that remote>`, \
+                 then up again"
+            ),
+        },
+        "git_dir_incomplete" => {
+            "its .git directory lacks HEAD, objects or refs: repair or remove it, then up again"
+                .into()
         }
-        "partial_clone" => format!(
-            "run `git -C {path} config --unset remote.origin.promisor`, \
-             `git -C {path} config --unset remote.origin.partialclonefilter` \
-             (and `extensions.partialclone` if it is set) and \
-             `git -C {path} fetch --refetch origin`, then up again"
-        ),
+        "name" => "a directory in its path has a name the quick start cannot index: rename it \
+                   to letters, digits, '.', '_' and '-' (not starting with '.' or '-'), then up \
+                   again"
+            .into(),
+        "unreadable" => {
+            "the scan could not list it: make it readable by your user, then up again".into()
+        }
+        "depth_limit" => "it holds directories more than 3 levels below the folder: run up with \
+                          --repos nearer to the repositories, or move them up, then up again"
+            .into(),
+        "cap_reached" => "the scan stops at 1000 repositories: run up with --repos on a smaller \
+                          directory"
+            .into(),
+        "git_file" => "its .git is a file (a submodule, or a worktree of a repository not \
+                       indexed here): clone the repository itself into the folder, then up again"
+            .into(),
+        "path_collision" => "its name collides with another repository's (x and x.git): rename \
+                             one, then up again"
+            .into(),
+        "symlink" => {
+            "it points out of the folder, so it is not searched (not counted as missing)".into()
+        }
         _ => return None,
     })
 }
@@ -321,9 +427,62 @@ fn join_rel(parent: &[String], name: &[u8]) -> String {
     p
 }
 
+/// `target` (a symlink's, or a `.git` file's gitdir), seen from the
+/// directory `base` (raw components below the root), resolved lexically:
+/// its components below the root, or `None` when it leaves the root or
+/// cannot be told. `root` holds the root's spellings: as given, its real
+/// path, and its path on the host (the scan runs in a container that
+/// mounts the folder at another path); an absolute target counts when it
+/// starts with one of them. Nothing is followed.
+fn lexical_under(
+    root: &[PathBuf],
+    base: &[std::ffi::OsString],
+    target: &Path,
+) -> Option<Vec<std::ffi::OsString>> {
+    use std::path::Component;
+    let (mut out, rest): (Vec<std::ffi::OsString>, &Path) = if target.is_absolute() {
+        let rest = root.iter().find_map(|r| target.strip_prefix(r).ok())?;
+        (Vec::new(), rest)
+    } else {
+        (base.to_vec(), target)
+    };
+    for c in rest.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop()?;
+            }
+            Component::Normal(n) => out.push(n.to_os_string()),
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(out)
+}
+
+/// The escaped `/`-joined form of raw components (as taken repositories'
+/// `git_dir`).
+fn rel_string(parts: &[std::ffi::OsString]) -> String {
+    parts
+        .iter()
+        .map(|p| escape_name(p.as_bytes()))
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// Walk `root` (design §3.3). `root_name` names the root when it is a
 /// repository itself (default: its own file name).
 pub fn scan(root: &Path, root_name: Option<&[u8]>) -> Result<ScanReport> {
+    scan_with(root, root_name, None)
+}
+
+/// [`scan`], with `host_root`, the folder's path on the host, for
+/// absolute symlink and gitdir targets ([`lexical_under`]).
+pub fn scan_with(
+    root: &Path,
+    root_name: Option<&[u8]>,
+    host_root: Option<&Path>,
+) -> Result<ScanReport> {
+    use std::ffi::OsString;
     let mut rep = ScanReport {
         format: SCAN_FORMAT,
         repos: Vec::new(),
@@ -347,18 +506,16 @@ pub fn scan(root: &Path, root_name: Option<&[u8]>) -> Result<ScanReport> {
         } else {
             root.join(".git")
         };
+        let skip = |reason: &str, remote: Option<String>| ScanSkip {
+            path: escape_name(&name),
+            reason: reason.into(),
+            unvisited: None,
+            remote,
+        };
         if !valid_segment(&name) {
-            rep.skipped.push(ScanSkip {
-                path: escape_name(&name),
-                reason: "name".into(),
-                unvisited: None,
-            });
-        } else if let Some(why) = clone_kind(&git_dir) {
-            rep.skipped.push(ScanSkip {
-                path: escape_name(&name),
-                reason: why.into(),
-                unvisited: None,
-            });
+            rep.skipped.push(skip("name", None));
+        } else if let Some((why, remote)) = clone_kind(&git_dir) {
+            rep.skipped.push(skip(why, remote));
         } else {
             let bare = root_kind == Kind::Bare;
             rep.repos.push(ScanRepo {
@@ -370,38 +527,67 @@ pub fn scan(root: &Path, root_name: Option<&[u8]>) -> Result<ScanReport> {
         }
         return Ok(rep);
     }
+    let roots: Vec<PathBuf> = [Some(root.to_path_buf()), fs::canonicalize(root).ok()]
+        .into_iter()
+        .chain([host_root.map(Path::to_path_buf)])
+        .flatten()
+        .collect();
     // Depth-first, children in name order. Each stack entry is a directory
-    // to list, with its relative path segments (escaped; all valid).
-    let mut stack: Vec<(PathBuf, Vec<String>)> = vec![(root.to_path_buf(), Vec::new())];
+    // to list, its relative path (escaped segments, and raw components),
+    // and whether a segment of it has a name the scan refuses: such a
+    // directory is looked into under the same rules, and a repository in
+    // it is named (`name`), never taken.
+    struct Dir {
+        path: PathBuf,
+        rel: Vec<String>,
+        raw: Vec<OsString>,
+        refused: bool,
+    }
+    let mut stack = vec![Dir {
+        path: root.to_path_buf(),
+        rel: Vec::new(),
+        raw: Vec::new(),
+        refused: false,
+    }];
     let skip = |rep: &mut ScanReport, path: String, reason: &str| {
         rep.skipped.push(ScanSkip {
             path,
             reason: reason.into(),
             unvisited: None,
+            remote: None,
         })
     };
-    while let Some((dir, rel)) = stack.pop() {
-        let children = match subdirs(&dir) {
+    // Repositories found (taken or named): the cap counts both.
+    let mut found = 0usize;
+    // `.git` files that name a linked worktree `<git dir>/worktrees/<x>`
+    // under the root: (index in `skipped`, that git dir).
+    let mut worktrees: Vec<(usize, String)> = Vec::new();
+    while let Some(d) = stack.pop() {
+        let children = match subdirs(&d.path) {
             Ok(c) => c,
-            Err(_) if rel.is_empty() => bail!("scan root {} is not readable", root.display()),
+            Err(_) if d.rel.is_empty() => bail!("scan root {} is not readable", root.display()),
             Err(_) => {
-                skip(&mut rep, rel.join("/"), "unreadable");
+                skip(&mut rep, d.rel.join("/"), "unreadable");
                 continue;
             }
         };
-        let depth = rel.len() + 1;
+        let depth = d.rel.len() + 1;
         let mut descend = Vec::new();
         for (i, (name, is_link)) in children.iter().enumerate() {
-            let path = join_rel(&rel, name);
+            let path = join_rel(&d.rel, name);
+            let child = d.path.join(std::ffi::OsStr::from_bytes(name));
             if *is_link {
-                skip(&mut rep, path, "symlink");
+                // Under the root: scanned at its own place, not listed.
+                let under = fs::read_link(&child)
+                    .ok()
+                    .and_then(|t| lexical_under(&roots, &d.raw, &t))
+                    .is_some();
+                if !under {
+                    skip(&mut rep, path, "symlink");
+                }
                 continue;
             }
-            if !valid_segment(name) {
-                skip(&mut rep, path, "name");
-                continue;
-            }
-            let child = dir.join(std::ffi::OsStr::from_bytes(name));
+            let refused = d.refused || !valid_segment(name);
             let kind = match classify(&child) {
                 Ok(k) => k,
                 Err(_) => {
@@ -409,9 +595,11 @@ pub fn scan(root: &Path, root_name: Option<&[u8]>) -> Result<ScanReport> {
                     continue;
                 }
             };
+            let mut raw = d.raw.clone();
+            raw.push(std::ffi::OsStr::from_bytes(name).to_os_string());
             match kind {
                 Kind::Bare | Kind::WorkingCopy => {
-                    if rep.repos.len() == MAX_REPOS {
+                    if found == MAX_REPOS {
                         // This one, its unvisited siblings, and every
                         // directory still on the stack or queued here.
                         let siblings = children[i + 1..].iter().filter(|(_, l)| !l).count();
@@ -420,8 +608,14 @@ pub fn scan(root: &Path, root_name: Option<&[u8]>) -> Result<ScanReport> {
                             path,
                             reason: "cap_reached".into(),
                             unvisited: Some(n as u64),
+                            remote: None,
                         });
-                        return Ok(rep);
+                        break;
+                    }
+                    found += 1;
+                    if refused {
+                        skip(&mut rep, path, "name");
+                        continue;
                     }
                     let bare = kind == Kind::Bare;
                     let git_dir = if bare {
@@ -429,8 +623,13 @@ pub fn scan(root: &Path, root_name: Option<&[u8]>) -> Result<ScanReport> {
                     } else {
                         child.join(".git")
                     };
-                    if let Some(why) = clone_kind(&git_dir) {
-                        skip(&mut rep, path, why);
+                    if let Some((why, remote)) = clone_kind(&git_dir) {
+                        rep.skipped.push(ScanSkip {
+                            path,
+                            reason: why.into(),
+                            unvisited: None,
+                            remote,
+                        });
                         continue;
                     }
                     rep.repos.push(ScanRepo {
@@ -444,13 +643,46 @@ pub fn scan(root: &Path, root_name: Option<&[u8]>) -> Result<ScanReport> {
                         root: false,
                     });
                 }
-                Kind::GitFile => skip(&mut rep, path, "git_file"),
-                Kind::GitSymlink => skip(&mut rep, path, "symlink"),
+                Kind::GitFile => {
+                    // A linked worktree's `.git` file: `gitdir: <main git
+                    // dir>/worktrees/<name>`. Untrusted: bounded, resolved
+                    // lexically, under the root or it counts.
+                    let main = read_small(&child.join(".git"), MAX_GITFILE_BYTES)
+                        .and_then(|b| String::from_utf8(b).ok())
+                        .and_then(|s| {
+                            let t = s.strip_prefix("gitdir:")?.trim_end_matches(['\n', '\r']);
+                            let t = t.trim_start();
+                            (!t.is_empty() && !t.contains('\n')).then(|| t.to_string())
+                        })
+                        .and_then(|t| lexical_under(&roots, &raw, Path::new(&t)))
+                        .and_then(|mut parts| {
+                            parts.pop()?;
+                            (parts.pop()? == "worktrees").then_some(parts)
+                        });
+                    if let Some(main) = main.filter(|_| !refused) {
+                        worktrees.push((rep.skipped.len(), rel_string(&main)));
+                    }
+                    skip(&mut rep, path, "git_file");
+                }
+                Kind::GitSymlink => {
+                    let under = fs::read_link(child.join(".git"))
+                        .ok()
+                        .and_then(|t| lexical_under(&roots, &raw, &t))
+                        .is_some();
+                    if !under {
+                        skip(&mut rep, path, "symlink");
+                    }
+                }
                 Kind::GitIncomplete => skip(&mut rep, path, "git_dir_incomplete"),
                 Kind::Plain if depth < MAX_DEPTH => {
-                    let mut r = rel.clone();
-                    r.push(escape_name(name));
-                    descend.push((child, r));
+                    let mut rel = d.rel.clone();
+                    rel.push(escape_name(name));
+                    descend.push(Dir {
+                        path: child,
+                        rel,
+                        raw,
+                        refused,
+                    });
                 }
                 Kind::Plain => {
                     // Not descended: named when it could hold a repository
@@ -463,9 +695,28 @@ pub fn scan(root: &Path, root_name: Option<&[u8]>) -> Result<ScanReport> {
                 }
             }
         }
+        if rep
+            .skipped
+            .last()
+            .is_some_and(|k| k.reason == "cap_reached")
+        {
+            break;
+        }
         // Reverse, so the stack pops them in name order.
         stack.extend(descend.into_iter().rev());
     }
+    // A linked worktree of a repository this scan takes is searched there.
+    let taken: BTreeSet<&str> = rep.repos.iter().map(|r| r.git_dir.as_str()).collect();
+    let drop: BTreeSet<usize> = worktrees
+        .iter()
+        .filter(|(_, main)| taken.contains(main.as_str()))
+        .map(|(i, _)| *i)
+        .collect();
+    let mut i = 0;
+    rep.skipped.retain(|_| {
+        i += 1;
+        !drop.contains(&(i - 1))
+    });
     Ok(rep)
 }
 
@@ -768,6 +1019,7 @@ pub fn local_entries(r: &ScanReport, git_port: u16, skipped: &mut Vec<ScanSkip>)
                 path: escape_name(x.path.as_bytes()),
                 reason: "name".into(),
                 unvisited: None,
+                remote: None,
             });
             continue;
         }
@@ -784,6 +1036,7 @@ pub fn local_entries(r: &ScanReport, git_port: u16, skipped: &mut Vec<ScanSkip>)
                 path: escape_name(x.path.as_bytes()),
                 reason: "path_collision".into(),
                 unvisited: None,
+                remote: None,
             });
             continue;
         }
@@ -819,6 +1072,9 @@ pub struct InitSummary {
     pub local: usize,
     pub urls: usize,
     pub skipped: Vec<ScanSkip>,
+    /// Of `skipped`, those that may hide a repository
+    /// ([`counts_as_unsearched`]): every answer says so.
+    pub not_searched: usize,
     /// A new sign-in token was generated (first run or rotation).
     pub new_token: bool,
     /// A new certificate was made (first run, renewal or damage).
@@ -977,12 +1233,17 @@ pub fn init(opts: &InitOpts, scan_input: &mut dyn Read) -> Result<InitSummary> {
         Vec::new()
     };
     let urls = url_entries(&opts.urls)?;
+    // R175: only what may hide a repository makes answers incomplete.
+    let not_searched = skipped
+        .iter()
+        .filter(|k| counts_as_unsearched(&k.reason))
+        .count();
     let spec = Spec {
         port: opts.port,
         disk_floor_gb: opts.disk_floor_gb,
         local,
         urls,
-        skipped: skipped.len() as u64,
+        skipped: not_searched as u64,
     };
 
     check_private_dir("--conf", &opts.conf)?;
@@ -1027,6 +1288,7 @@ pub fn init(opts: &InitOpts, scan_input: &mut dyn Read) -> Result<InitSummary> {
         local: spec.local.len(),
         urls: spec.urls.len(),
         skipped,
+        not_searched,
         new_token,
         new_cert,
         pin: crate::selfcert::leaf_pin(&secrets.join(TLS_CERT))?,
@@ -1119,7 +1381,7 @@ pub fn summary_lines(s: &InitSummary) -> Vec<String> {
                 "skipped: {path} ({reason}: {n} director{} not visited)",
                 if n == 1 { "y" } else { "ies" }
             ),
-            None => match skip_remedy(&k.reason, &path) {
+            None => match skip_remedy(k) {
                 Some(r) => format!("skipped: {path} ({reason}: {r})"),
                 None => format!("skipped: {path} ({reason})"),
             },
@@ -1140,12 +1402,13 @@ pub fn summary_lines(s: &InitSummary) -> Vec<String> {
         s.cert_ends_s
     ));
     out.push(format!(
-        "configured: {} repositories ({} local, {} by URL); skipped: {}; sign-in token: {}; \
-         certificate: {} {}",
+        "configured: {} repositories ({} local, {} by URL); skipped: {}; not searched: {}; \
+         sign-in token: {}; certificate: {} {}",
         s.local + s.urls,
         s.local,
         s.urls,
         s.skipped.len(),
+        s.not_searched,
         if s.new_token { "new" } else { "kept" },
         if s.new_cert { "new" } else { "kept" },
         s.pin
@@ -2019,6 +2282,10 @@ pub enum Cmd {
         /// The name of the root when it is a repository itself.
         #[arg(long)]
         root_name: Option<std::ffi::OsString>,
+        /// The root's path on the host, when it is mounted elsewhere: an
+        /// absolute symlink or worktree target under it is under the root.
+        #[arg(long)]
+        host_root: Option<PathBuf>,
     },
     /// Generate the quick start's config and tokens into --conf.
     Init {
@@ -2093,8 +2360,16 @@ pub enum Cmd {
 pub fn main(cmd: Cmd) -> Result<()> {
     let mut out = std::io::stdout().lock();
     match cmd {
-        Cmd::Scan { root, root_name } => {
-            let r = scan(&root, root_name.as_deref().map(|n| n.as_bytes()))?;
+        Cmd::Scan {
+            root,
+            root_name,
+            host_root,
+        } => {
+            let r = scan_with(
+                &root,
+                root_name.as_deref().map(|n| n.as_bytes()),
+                host_root.as_deref(),
+            )?;
             writeln!(out, "{}", serde_json::to_string(&r)?)?;
         }
         Cmd::Init {
@@ -2652,7 +2927,8 @@ mod tests {
         assert_eq!(lines.lines().count(), s.skipped.len() + 2);
         assert!(lines.contains("\\u{1b}]0;pwned\\u{7}\\nline (symlink\\u{1b})"));
         assert!(lines.ends_with(&format!(
-            "configured: 2 repositories (2 local, 0 by URL); skipped: 8; sign-in token: new; \
+            "configured: 2 repositories (2 local, 0 by URL); skipped: 8; not searched: 7; \
+             sign-in token: new; \
              certificate: new {}",
             pin_of(&c)
         )));
@@ -2931,7 +3207,8 @@ mod tests {
         assert_eq!(
             last,
             format!(
-                "configured: 1 repositories (1 local, 0 by URL); skipped: 0; sign-in token: new; \
+                "configured: 1 repositories (1 local, 0 by URL); skipped: 0; not searched: 0; \
+                 sign-in token: new; \
                  certificate: new {}",
                 pin_of(&c)
             )
@@ -3102,7 +3379,7 @@ mod tests {
             ]
         );
         let reason = |p: &str| skip_of(&r, p).map(|k| k.reason.as_str());
-        assert_eq!(reason("link"), Some("symlink"));
+        assert_eq!(reason("link"), None, "under the root: scanned at its place");
         assert_eq!(reason("wt"), Some("git_file"));
         assert_eq!(reason("half"), Some("git_dir_incomplete"));
         assert_eq!(reason("has space"), Some("name"));
@@ -3119,7 +3396,7 @@ mod tests {
         assert!(!r.repos.iter().any(|x| x.path.contains("deep4")));
         assert_eq!(
             r.skipped.len(),
-            9 + usize::from(non_utf8),
+            8 + usize::from(non_utf8),
             "{:?}",
             r.skipped
         );
@@ -3302,6 +3579,174 @@ mod tests {
                 "{n} after the remedy"
             );
         }
+    }
+
+    /// The config `init` wrote and its printed lines, for a scan of `t`.
+    fn init_of(t: &Path) -> (String, String) {
+        let r = scan(t, None).unwrap();
+        let (_d, c) = conf_dir();
+        let s = run_init(&opts(&c), &serde_json::to_string(&r).unwrap()).unwrap();
+        (read(&c.join(CONFIG_FILE)), summary_lines(&s).join("\n"))
+    }
+
+    /// R175 (team-lead's counting rules): an ordinary folder, with a
+    /// symlink to a repository in it, a symlink out of it, a plain
+    /// directory whose name the scan refuses and a linked worktree of a
+    /// repository it indexes, is searched whole: no `[quickstart]`, so
+    /// every answer stays complete.
+    #[test]
+    fn an_ordinary_folder_stays_complete() {
+        let d = tempfile::tempdir().unwrap();
+        let t = clones(d.path());
+        for n in ["shallow", "shbare.git", "partial"] {
+            fs::remove_dir_all(t.join(n)).unwrap();
+        }
+        let full = t.join("full");
+        git(
+            d.path(),
+            &[
+                "-C",
+                full.to_str().unwrap(),
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "side",
+                t.join("full-wt").to_str().unwrap(),
+            ],
+        );
+        std::os::unix::fs::symlink("full", t.join("link")).unwrap();
+        std::os::unix::fs::symlink(d.path().join("src"), t.join("out")).unwrap();
+        fs::create_dir_all(t.join("My Files/photos")).unwrap();
+        fs::write(t.join("My Files/notes.txt"), "x").unwrap();
+        let (cfg, lines) = init_of(&t);
+        assert!(!cfg.contains("[quickstart]"), "{cfg}\n{lines}");
+        assert!(lines.contains("not searched: 0"), "{lines}");
+        // The symlink out is still named; the rest is not listed.
+        assert!(lines.contains("skipped: out (symlink"), "{lines}");
+        for n in ["skipped: link", "My Files", "full-wt"] {
+            assert!(!lines.contains(n), "{n}: {lines}");
+        }
+    }
+
+    /// R175: what is counted (a repository in the folder is not searched,
+    /// or the scan could not look) and named with a remedy.
+    #[test]
+    fn what_may_hide_a_repository_is_counted_with_a_remedy() {
+        let d = tempfile::tempdir().unwrap();
+        let t = d.path().join("tree");
+        mkrepo(&t.join("ok"), false);
+        mkrepo(&t.join("bad dir/inner"), false); // under a refused name
+        mkrepo(&t.join("Bad Repo"), false); // a refused name itself
+        fs::create_dir_all(t.join("empty dir/sub")).unwrap(); // nothing inside
+        fs::create_dir_all(t.join("half/.git")).unwrap();
+        fs::create_dir_all(t.join("sub")).unwrap();
+        fs::write(t.join("sub/.git"), "gitdir: /elsewhere/.git/modules/sub\n").unwrap();
+        mkrepo(&t.join("a/b/c/deep"), false);
+        std::os::unix::fs::symlink("/nowhere", t.join("out")).unwrap();
+        let (cfg, lines) = init_of(&t);
+        assert!(
+            cfg.contains("[quickstart]\nskipped = 5\n"),
+            "{cfg}\n{lines}"
+        );
+        assert!(lines.contains("not searched: 5"), "{lines}");
+        for (path, reason) in [
+            ("bad dir/inner", "name"),
+            ("Bad Repo", "name"),
+            ("half", "git_dir_incomplete"),
+            ("sub", "git_file"),
+            ("a/b/c", "depth_limit"),
+        ] {
+            let line = lines
+                .lines()
+                .find(|l| l.starts_with(&format!("skipped: {path} ({reason}: ")))
+                .unwrap_or_else(|| panic!("{path}: {lines}"));
+            assert!(line.contains("then up again"), "{line}");
+        }
+        assert!(!lines.contains("empty dir"), "{lines}");
+        assert!(lines.contains("skipped: out (symlink"), "{lines}");
+    }
+
+    /// R175: a worktree counts unless the repository it belongs to is
+    /// taken by this scan; the folder's path on the host is the root too;
+    /// a symlink is not counted, whichever way it points.
+    #[test]
+    fn worktrees_and_symlinks_by_where_they_point() {
+        let d = tempfile::tempdir().unwrap();
+        let t = d.path().join("tree");
+        mkrepo(&t.join("ok"), false);
+        let gitfile = |dir: &str, body: &str| {
+            fs::create_dir_all(t.join(dir)).unwrap();
+            fs::write(t.join(dir).join(".git"), body).unwrap();
+        };
+        gitfile("rel-wt", "gitdir: ../ok/.git/worktrees/rel-wt\n");
+        gitfile("host-wt", "gitdir: /host/code/ok/.git/worktrees/host-wt\n");
+        gitfile("orphan-wt", "gitdir: ../gone/.git/worktrees/orphan-wt\n");
+        gitfile("escape-wt", "gitdir: ../../ok/.git/worktrees/escape-wt\n");
+        gitfile("bad\u{1b}-wt", "gitdir: ../ok/.git/worktrees/x\n");
+        std::os::unix::fs::symlink("/host/code/ok", t.join("host-link")).unwrap();
+        std::os::unix::fs::symlink("../..", t.join("up-link")).unwrap();
+        let r = scan_with(&t, None, Some(Path::new("/host/code"))).unwrap();
+        let listed: Vec<(&str, &str)> = r
+            .skipped
+            .iter()
+            .map(|k| (k.path.as_str(), k.reason.as_str()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("bad\\u{1b}-wt", "git_file"),
+                ("escape-wt", "git_file"),
+                ("orphan-wt", "git_file"),
+                ("up-link", "symlink"),
+            ]
+        );
+        assert!(counts_as_unsearched("git_file") && !counts_as_unsearched("symlink"));
+        for reason in [
+            "shallow_clone",
+            "partial_clone",
+            "git_dir_incomplete",
+            "name",
+            "unreadable",
+            "depth_limit",
+            "cap_reached",
+            "path_collision",
+        ] {
+            assert!(counts_as_unsearched(reason), "{reason}");
+        }
+    }
+
+    /// R175: a partial clone's remedy names its own promisor remote, and
+    /// a name that is not plain is never printed.
+    #[test]
+    fn the_partial_remedy_names_the_real_remote() {
+        let d = tempfile::tempdir().unwrap();
+        let t = d.path().join("tree");
+        mkrepo(&t.join("ok"), false);
+        mkrepo(&t.join("up"), false);
+        fs::write(
+            t.join("up/.git/config"),
+            "[core]\n[remote \"upstream\"]\n\turl = x\n\tpromisor = true\n",
+        )
+        .unwrap();
+        mkrepo(&t.join("odd"), false);
+        fs::write(
+            t.join("odd/.git/config"),
+            "[remote \"e\u{1b}[2Jvil`$(x)\"]\n\tpromisor = true\n",
+        )
+        .unwrap();
+        let (_, lines) = init_of(&t);
+        assert!(
+            lines.contains("`git -C up config --unset remote.upstream.promisor`")
+                && lines.contains("`git -C up fetch --refetch upstream`"),
+            "{lines}"
+        );
+        let odd = lines
+            .lines()
+            .find(|l| l.starts_with("skipped: odd (partial_clone: "))
+            .unwrap();
+        assert!(!odd.contains("vil") && !odd.contains('\u{1b}'), "{odd}");
+        assert!(odd.contains("git -C odd config --get-regexp"), "{odd}");
     }
 
     /// R175: a scan that skipped anything makes `init` write

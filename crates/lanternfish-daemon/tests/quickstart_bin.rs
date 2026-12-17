@@ -643,7 +643,8 @@ fn quick_start_end_to_end() {
     let pin = lanternfish_daemon::selfcert::leaf_pin(&s.conf.join("secrets/tls.crt")).unwrap();
     assert!(
         s.init_out.ends_with(&format!(
-            "configured: 6 repositories (6 local, 0 by URL); skipped: 0; sign-in token: new; \
+            "configured: 6 repositories (6 local, 0 by URL); skipped: 0; not searched: 0; \
+             sign-in token: new; \
              certificate: new {pin}\n"
         )),
         "{}",

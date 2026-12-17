@@ -154,10 +154,9 @@ pub fn setup_skipped_entry(n: u64) -> Skipped {
         suggested: Suggested {
             param: "scope",
             hint: format!(
-                "the setup that configured this server skipped {n} director{} that may hold \
-                 repositories, so nothing in them is searched; the quick start lists each \
-                 with its reason and remedy (quickstart.sh status)",
-                if n == 1 { "y" } else { "ies" }
+                "the setup that configured this server skipped {n} repositories or directories \
+                 that may hold repositories, so nothing in them is searched; the quick start \
+                 lists each with its reason and remedy (quickstart.sh status)"
             ),
         },
     }

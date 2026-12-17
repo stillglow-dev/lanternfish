@@ -80,9 +80,14 @@ if [[ "${1:-}" == compose ]]; then
           else
             # skips: lines init prints for skipped directories, one each.
             sk=0
-            if [[ -e "$FAKE/skips" ]]; then cat "$FAKE/skips"; sk="$(wc -l <"$FAKE/skips" | tr -d ' ')"; fi
+            ns=0
+            if [[ -e "$FAKE/skips" ]]; then
+              cat "$FAKE/skips"; sk="$(wc -l <"$FAKE/skips" | tr -d ' ')"
+              # A symlink out of the folder is named, not counted.
+              ns="$(grep -vc '(symlink' "$FAKE/skips" || true)"
+            fi
             echo "certificate ends: 2099-01-01T00:00:00Z (unix 4070908800)"
-            echo "configured: 1 repositories (0 local, 1 by URL); skipped: $sk; sign-in token: new; certificate: $(cat "$FAKE/cert" 2>/dev/null || echo new) $(cat "$FAKE/pin")"
+            echo "configured: 1 repositories (0 local, 1 by URL); skipped: $sk; not searched: $ns; sign-in token: new; certificate: $(cat "$FAKE/cert" 2>/dev/null || echo new) $(cat "$FAKE/pin")"
           fi
           exit 0 ;;
       esac
@@ -402,9 +407,16 @@ run "$d" up --url "$URL" --port 47765
 has "$d/out" 'skipped: shallow (shallow_clone: run `git -C shallow fetch --unshallow`, then up again)'; check "skipped: up names the shallow clone with its remedy" $?
 has "$d/out" 'skipped: has space (name)'; check "skipped: up names the name with a space" $?
 has "$d/out" "  skipped:  2 (listed above; again: "; check "skipped: the banner counts them" $? "$(grep 'skipped:' "$d/out")"
-has "$d/out" "(setup_skipped) until they are fixed and up runs again."; check "skipped: the banner says every answer is incomplete" $?
+has "$d/out" "2 of them may hide a repository: every answer says it is"; check "skipped: the banner says every answer is incomplete" $? "$(grep -A3 'skipped:' "$d/out")"
 run "$d" status
 has "$d/out" 'skipped: shallow (shallow_clone: run `git -C shallow fetch --unshallow`, then up again)'; check "skipped: status names the remedy" $? "$(cat "$d/out")"
+# A symlink out of the folder only: named, and answers stay complete.
+d="$(new skipped-link)"
+stub_lfrg "$d/home/.local/bin"
+printf 'skipped: out (symlink: it points out of the folder, so it is not searched (not counted as missing))\n' >"$d/fake/skips"
+run "$d" up --url "$URL" --port 47765
+has "$d/out" "  skipped:  1 (listed above; again: "; check "skipped: a symlink out is counted in the banner's list" $? "$(grep 'skipped:' "$d/out")"
+! has "$d/out" "may hide a repository"; check "skipped: a symlink out does not make answers incomplete" $?
 
 # A relative LF_LFRG and a relative PATH entry are skipped; ~/.local/bin/lfrg is next.
 d="$(new lfrg-rel)"

@@ -17,11 +17,14 @@
 #     overwritten);
 #  2. fixtures in a 0700 temp dir (make_fixtures.sh, a working copy whose
 #     own config hides a branch and HEAD from fetches, a repository with no
-#     commits, a symlink, a .git file, a shallow and a partial clone, a
-#     name with a space);
+#     commits, an ordinary folder's symlinks, plain directory and linked
+#     worktree);
 #     `docker compose config -q` on the three compose files;
-#  3. quickstart.sh up --repos; the skipped list names the symlink, the
-#     .git file, the name with a space, and both clones with their remedy; `--help` exits 0; the banner names https://127.0.0.1:<port>/,
+#  3. quickstart.sh up --repos; the skipped list names only the symlink out
+#     of the folder, and answers are complete (MCP, lfrg, /api/search, the
+#     page); at "down and up", a .git file, a shallow and a partial clone
+#     and a name with a space are named with remedies and every answer is
+#     incomplete (setup_skipped); `--help` exits 0; the banner names https://127.0.0.1:<port>/,
 #     the certificate's pin (the one served, and `fingerprint`'s) and one
 #     `claude mcp add lanternfish -- <lfrg> mcp` line, and no http, Bearer
 #     or curl line; plain http to the port gets no HTTP answer; MCP
@@ -520,18 +523,14 @@ git -C "$REPOS/wc" checkout -q -
 git -C "$REPOS/wc" config uploadpack.hideRefs refs/heads/hidden
 git -C "$REPOS/wc" config --add transfer.hideRefs HEAD
 git init -q "$REPOS/empty"
+# An ordinary folder (R175): a symlink to a repository in it, a symlink
+# out of it, a plain directory whose name the scan refuses, and a linked
+# worktree of a repository it indexes. Nothing in it is unsearched, so
+# every answer stays complete.
 ln -s alpha.git "$REPOS/link"
-mkdir "$REPOS/gitfile" && printf 'gitdir: /elsewhere\n' >"$REPOS/gitfile/.git"
-# Clones git cannot fetch whole (skipped, with the remedy) and a name the
-# scan refuses (skipped, and every answer says so).
-git clone -q --depth 1 "file://$REPOS/alpha.git" "$REPOS/shallow"
-git clone -q --bare "$REPOS/alpha.git" "$WORK/filtersrc.git"
-git -C "$WORK/filtersrc.git" config uploadpack.allowFilter true
-git clone -q --filter=blob:none "file://$WORK/filtersrc.git" "$REPOS/partial"
-git clone -q "$REPOS/alpha.git" "$REPOS/has space"
-printf 'package spaced\n\nfunc SpacedNameSmokeMarker() {}\n' >"$REPOS/has space/spaced_marker.go"
-git -C "$REPOS/has space" add spaced_marker.go
-git -C "$REPOS/has space" -c user.email=smoke@example.test -c user.name=smoke commit -qm "smoke: only the skipped repository holds this"
+ln -s "$WORK" "$REPOS/out"
+mkdir -p "$REPOS/My Files/photos" && printf 'x\n' >"$REPOS/My Files/notes.txt"
+git -C "$REPOS/wc" worktree add -q -b smoke-wt "$REPOS/wc-wt"
 ls "$REPOS"
 
 step "docker compose config -q (every file)"
@@ -561,11 +560,10 @@ TOKEN="$(token_of "$WORK/up.out")"
 [[ -n "$TOKEN" ]] || fail "no token in up's output (attached stdout with log driver none: F18)"
 record "token printed through run --rm with logging driver none: yes (F18)"
 grep -q "^  open:     $URL/\$" "$WORK/up.out" || fail "up did not print $URL/"
-grep -q '^skipped: link (symlink)$' "$WORK/up.out" || fail "the symlink is not named as skipped"
-grep -q '^skipped: gitfile (git_file)$' "$WORK/up.out" || fail "the .git file is not named as skipped"
-grep -qF 'skipped: shallow (shallow_clone: run `git -C shallow fetch --unshallow`, then up again)' "$WORK/up.out" || fail "the shallow clone is not named with its remedy"
-grep -qF 'skipped: partial (partial_clone: run `git -C partial config --unset remote.origin.promisor`' "$WORK/up.out" || fail "the partial clone is not named with its remedy"
-grep -q '^skipped: has space (name)$' "$WORK/up.out" || fail "the name with a space is not named as skipped"
+grep -q '^skipped: out (symlink: ' "$WORK/up.out" || fail "the symlink out of the folder is not named"
+! grep -qE '^skipped: (link|My Files|wc-wt)' "$WORK/up.out" || fail "a symlink inside, a plain directory or a linked worktree is listed"
+grep -q 'skipped: 1; not searched: 0;' "$WORK/up.out" || fail "the ordinary folder counts something as not searched"
+! grep -q 'may hide a repository' "$WORK/up.out" || fail "the banner says answers are incomplete for an ordinary folder"
 grep -q 'configured: 6 repositories' "$WORK/up.out" || fail "configured count"
 grep -q 'indexed: 5 of 6 configured repositories' "$WORK/up.out" || fail "up did not say 5 of 6 are indexed"
 grep -q 'NOT INDEXED: 1 of 6' "$WORK/up.out" && grep -q 'local/empty  git://127.0.0.1:9418/empty/.git' "$WORK/up.out" ||
@@ -604,24 +602,9 @@ import json, sys
 t = sys.stdin.read()
 v = json.loads(t[t.index("{"):])
 c = v["result"]["structuredContent"]
-# Five directories were skipped (link, gitfile, shallow, partial, has
-# space): every answer says so, with one view-wide setup_skipped entry.
-assert c.get("complete") is False, c.get("complete")
-s = [x for x in c["skipped"] if x["reason"] == "setup_skipped"]
-assert len(s) == 1 and s[0]["count"] == 5 and "repo" not in s[0].get("scope", {}), c["skipped"]
-assert c["results"], "nothing found"
+# An ordinary folder: complete (R175).
+assert c.get("complete") is True, c.get("complete")
 ' <<<"$CALL" || fail "MCP tools/call search_code: ${CALL:0:300}"
-# Something only the skipped repository holds: no result, and not complete.
-CALL="$(mcp "$TOKEN" '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search_code","arguments":{"query":"SpacedNameSmokeMarker","k":50}}}')"
-python3 -I -c '
-import json, sys
-t = sys.stdin.read()
-v = json.loads(t[t.index("{"):])
-c = v["result"]["structuredContent"]
-assert c.get("complete") is False and not c["results"], c
-assert any(x["reason"] == "setup_skipped" for x in c["skipped"]), c["skipped"]
-' <<<"$CALL" || fail "a search for what only the skipped repository holds: ${CALL:0:300}"
-record "skipped directories: every answer is complete: false with one setup_skipped entry (count 5)"
 # A wrong token is 401 and a foreign Host is 403 on /mcp.
 [[ "$(printf 'header = "Authorization: Bearer not-a-token-0123456789"\n' | curl -ks --config - -o /dev/null -w '%{http_code}' -X POST "$URL/mcp" -H 'Content-Type: application/json' -d '{}')" == 401 ]] ||
   fail "/mcp: a wrong token is not 401"
@@ -641,12 +624,8 @@ grep -qxF "server = \"$URL\"" "$CFG/client.toml" && grep -qxF "token_file = \"$C
 mkdir -m 0700 "$WORK/home"
 lfrg_clean() { env -u LANTERNFISH_TOKEN -u LANTERNFISH_TOKEN_FILE -u LANTERNFISH_SERVER HOME="$WORK/home" "$LFRG" "$@"; }
 lfrg_clean whoami >"$WORK/whoami.out" 2>&1 || { cat "$WORK/whoami.out"; fail "lfrg whoami with the written files failed"; }
-# Incomplete (directories were skipped): lfrg exits 3 and says so.
-rc=0
-OUT="$(lfrg_clean HttpClient 2>&1)" || rc=$?
-[[ $rc == 3 ]] || fail "lfrg with no environment: exit $rc, not 3 (incomplete): ${OUT:0:300}"
+OUT="$(lfrg_clean HttpClient)" || fail "lfrg with no environment failed (exit $?)"
 grep -q '^local/alpha' <<<"$OUT" || fail "lfrg with no environment found nothing: ${OUT:0:200}"
-grep -q 'setup_skipped\|skipped at setup' <<<"$OUT" || fail "lfrg did not name setup_skipped: ${OUT:0:300}"
 # MCP through lfrg mcp, as Claude Code runs it.
 MCPIN='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}
 {"jsonrpc":"2.0","id":2,"method":"tools/list"}'
@@ -709,8 +688,7 @@ echo "ok  a branch and HEAD the repository hides are served and indexed"
 sign_in "$TOKEN" "$WORK/jar" || fail "sign-in with the printed token"
 PAGE="$(curl -ks -b "$WORK/jar" "$URL/search?q=HttpClient&refs=refs%2F**")"
 grep -q 'local/alpha' <<<"$PAGE" && grep -q 'http_client.go' <<<"$PAGE" || fail "search page has no results"
-grep -q 'Incomplete: directories skipped at setup' <<<"$PAGE" && grep -q 'directories skipped at setup (setup_skipped)' <<<"$PAGE" ||
-  fail "the search page does not say the setup skipped directories"
+grep -q '<strong>Complete</strong>' <<<"$PAGE" || fail "the search page of an ordinary folder is not complete"
 PAGE="$(curl -ks -b "$WORK/jar" "$URL/file?repo=local%2Fwc&path=src%2Fhttp_client.go")"
 grep -q '<tr id="L1">' <<<"$PAGE" || fail "the file view has no lines"
 [[ "$(code not-a-token-0123456789)" == 401 ]] || fail "a wrong token is not 401"
@@ -721,6 +699,12 @@ REDIRECT="$(curl -ks -o /dev/null -w '%{http_code} %{redirect_url}' -H "Host: lo
   fail "a POST with a Host other than public_url's is not 400"
 LOCALHOST="$(curl -ks -X POST -H "Host: localhost:$PORT" "$URL/login")"
 grep -qF "Open $URL instead." <<<"$LOCALHOST" || fail "the 400 for localhost does not say 'Open $URL instead.': ${LOCALHOST:0:300}"
+APISEARCH() { # TOKEN -> HTTP status of /api/search
+  printf 'header = "Authorization: Bearer %s"\n' "$1" |
+    curl -ks --config - -o "$WORK/api.out" -w '%{http_code}' --max-time 30 -X POST "$URL/api/search" \
+      -H 'Content-Type: application/json' -d '{"Q":"HttpClient","Opts":{"MaxDocDisplayCount":5}}'
+}
+[[ "$(APISEARCH "$TOKEN")" == 200 ]] || fail "/api/search on an ordinary folder: $(head -c 300 "$WORK/api.out")"
 echo "ok  sign-in, search page, file view; wrong token 401; Host localhost: GET 302 to $URL/login, POST 400 naming $URL"
 EMPTY="$(search "$TOKEN" HttpClient)"
 [[ " $EMPTY " != *" local/empty "* ]] || fail "unexpected: the empty repository answers"
@@ -965,7 +949,19 @@ record "a new commit in a quiet repository became searchable after $((SECONDS - 
 echo "ok  old token 401; new token signs in; the sidecar (not restarted) serves a new commit to the restarted daemon"
 TOKEN="$NEW"
 
-step "down and up"
+step "down and up, with directories that may hide a repository"
+# Clones git cannot fetch whole, a name the scan refuses and a .git file
+# that points out of the folder: each is named with its remedy, and every
+# answer says it is incomplete (setup_skipped, count 4).
+mkdir "$REPOS/gitfile" && printf 'gitdir: /elsewhere\n' >"$REPOS/gitfile/.git"
+git clone -q --depth 1 "file://$REPOS/alpha.git" "$REPOS/shallow"
+git clone -q --bare "$REPOS/alpha.git" "$WORK/filtersrc.git"
+git -C "$WORK/filtersrc.git" config uploadpack.allowFilter true
+git clone -q --filter=blob:none -o upstream "file://$WORK/filtersrc.git" "$REPOS/partial"
+git clone -q "$REPOS/alpha.git" "$REPOS/has space"
+printf 'package spaced\n\nfunc SpacedNameSmokeMarker() {}\n' >"$REPOS/has space/spaced_marker.go"
+git -C "$REPOS/has space" add spaced_marker.go
+git -C "$REPOS/has space" -c user.email=smoke@example.test -c user.name=smoke commit -qm "smoke: only the skipped repository holds this"
 "${QS[@]}" down
 # `down` keeps named volumes, and would keep anonymous ones (A2): none of
 # the volumes our containers mounted is left, apart from conf and data.
@@ -981,6 +977,43 @@ GEN3="$(sed -n 's/^ready: "generation":\([0-9]*\);.*/\1/p' "$WORK/up2.out")"
 [[ -n "$GEN3" && "$GEN3" -ge "$GEN2" ]] || fail "generation after down/up: '$GEN3' < $GEN2 (data lost?)"
 [[ "$(search "$TOKEN" RotateSmokeMarker)" == "local/wc" ]] || fail "data did not survive down and up"
 echo "ok  a new token; generation $GEN3; data kept"
+grep -q '^skipped: gitfile (git_file: ' "$WORK/up2.out" || fail "the .git file is not named with its remedy"
+grep -qF 'skipped: shallow (shallow_clone: run `git -C shallow fetch --unshallow`, then up again)' "$WORK/up2.out" || fail "the shallow clone is not named with its remedy"
+grep -qF '`git -C partial fetch --refetch upstream`' "$WORK/up2.out" || fail "the partial clone's remedy does not name its remote"
+grep -q '^skipped: has space (name: ' "$WORK/up2.out" || fail "the name with a space is not named"
+grep -q 'skipped: 5; not searched: 4;' "$WORK/up2.out" || fail "up2: the counts"
+grep -q '4 of them may hide a repository' "$WORK/up2.out" || fail "the banner does not say answers are incomplete"
+CALL="$(mcp "$TOKEN" '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_code","arguments":{"query":"HttpClient","k":50}}}')"
+python3 -I -c '
+import json, sys
+t = sys.stdin.read()
+v = json.loads(t[t.index("{"):])
+c = v["result"]["structuredContent"]
+assert c.get("complete") is False, c.get("complete")
+s = [x for x in c["skipped"] if x["reason"] == "setup_skipped"]
+assert len(s) == 1 and s[0]["count"] == 4 and "repo" not in s[0].get("scope", {}), c["skipped"]
+assert c["results"], "nothing found"
+' <<<"$CALL" || fail "MCP search_code with skipped directories: ${CALL:0:300}"
+# Something only the skipped repository holds: no result, and not complete.
+CALL="$(mcp "$TOKEN" '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search_code","arguments":{"query":"SpacedNameSmokeMarker","k":50}}}')"
+python3 -I -c '
+import json, sys
+t = sys.stdin.read()
+v = json.loads(t[t.index("{"):])
+c = v["result"]["structuredContent"]
+assert c.get("complete") is False and not c["results"], c
+assert any(x["reason"] == "setup_skipped" for x in c["skipped"]), c["skipped"]
+' <<<"$CALL" || fail "a search for what only the skipped repository holds: ${CALL:0:300}"
+rc=0
+OUT="$(lfrg_clean HttpClient 2>&1)" || rc=$?
+[[ $rc == 3 ]] || fail "lfrg with skipped directories: exit $rc, not 3 (incomplete): ${OUT:0:300}"
+grep -q 'setup_skipped' <<<"$OUT" || fail "lfrg did not name setup_skipped: ${OUT:0:300}"
+[[ "$(APISEARCH "$TOKEN")" == 422 ]] || fail "/api/search with skipped directories is not 422: $(head -c 300 "$WORK/api.out")"
+sign_in "$TOKEN" "$WORK/jar2" || fail "sign-in after down and up"
+PAGE="$(curl -ks -b "$WORK/jar2" "$URL/search?q=HttpClient&refs=refs%2F**")"
+grep -q 'Incomplete: directories skipped at setup' <<<"$PAGE" || fail "the search page does not say the setup skipped directories"
+record "skipped directories: every answer is complete: false with one setup_skipped entry (count 4); lfrg exit 3; /api/search 422"
+echo "ok  directories that may hide a repository: named with remedies; every answer incomplete"
 
 step "fetch failures, first start and restarts"
 # 127.0.0.1:9 inside the daemon's network namespace: refused at once, and
