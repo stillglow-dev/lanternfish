@@ -903,6 +903,7 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "httparse",
  "lanternfish-core",
  "lanternfish-index",
  "lanternfish-server",

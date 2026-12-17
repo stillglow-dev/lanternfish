@@ -34,6 +34,9 @@ libc = { workspace = true }
 rustls = { workspace = true }
 webpki = { workspace = true }
 webpki-roots = { workspace = true }
+# lfrg open parses the browser's requests with the parser ureq already
+# links (through ureq-proto): a direct edge only.
+httparse = { workspace = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }
