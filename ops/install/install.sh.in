@@ -409,7 +409,7 @@ lanternfish-quickstart"
     lf_run_up
     lf_phase=done
     lf_say "the trial: lanternfish-quickstart status | logs | stop | start | down | destroy --yes"
-    lf_say "done. To remove everything: lanternfish-quickstart destroy --yes (its index and token), then sh install.sh --uninstall"
+    lf_say "done. To remove everything: lanternfish-quickstart destroy --yes (its index, token and certificate), then sh install.sh --uninstall"
   else
     lf_say "done. To remove: sh install.sh --uninstall (or delete $lf_root and the links listed above)"
   fi
@@ -446,7 +446,7 @@ lanternfish installer, version $LF_VERSION
                      engine pulls a Debian base image from Docker Hub and
                      installs git from Debian; nothing is compiled) and
                      start the quick start, which indexes the git
-                     repositories in DIR and listens on 127.0.0.1. Needs
+                     repositories in DIR and serves https on 127.0.0.1. Needs
                      Docker Desktop, or Docker Engine $LF_MIN_ENGINE or later
                      (on Linux, or in a VM such as Colima) with the
                      compose plugin, and bash
@@ -974,7 +974,8 @@ lf_try_preflight() {
       ;;
   esac
 
-  # The port, on 127.0.0.1 (the quick start publishes nowhere else).
+  # The port, on 127.0.0.1 (the quick start also publishes it on [::1]
+  # where the host has it; its own up checks both).
   lf_try_port=${lf_port:-8765}
   if "$lf_bash" -c 'exec 3<>"/dev/tcp/127.0.0.1/$1"' lf-port "$lf_try_port" </dev/null >/dev/null 2>&1; then
     if lf_own_port "$lf_try_port"; then
@@ -987,6 +988,15 @@ lf_try_preflight() {
   fi
 
   if [ "$lf_need_build" = 0 ]; then
+    # Without the quick start's TLS label (an earlier version's image, or
+    # one made elsewhere), the quick start refuses the image: say so now,
+    # before anything is downloaded. The image is left as it is.
+    if [ "$lf_have_facts" = 1 ]; then
+      case "$lf_f_keys" in
+        *'"dev.lanternfish.quickstart-tls"'*) ;;
+        *) lf_die "an image named $lf_image_name is already in this Docker engine ($lf_fid), without the label dev.lanternfish.quickstart-tls ($(lf_show_facts | sed 's/^platform [^,]*, user [^,]*, //')), so this release's quick start would refuse it. --try never builds over an image that is there: remove the name with docker image rm $lf_image_name, then run this again; nothing was downloaded" ;;
+      esac
+    fi
     if [ "$lf_have_facts" = 0 ]; then
       lf_known="its platform, user, version and commit could not be read (docker image inspect failed)"
     else
@@ -1002,9 +1012,9 @@ lf_try_preflight() {
       fi
     fi
     lf_say "note: an image named $lf_image_name is already in this Docker engine ($lf_fid); the quick start uses it as it is, and it is not built again. $lf_known. To build it from this release instead: docker image rm $lf_image_name, then run this again"
-    lf_say "--try uses the image $lf_image_name already in the Docker engine above, and starts the quick start: it indexes $lf_repos (read-only) and listens on 127.0.0.1:$lf_try_port."
+    lf_say "--try uses the image $lf_image_name already in the Docker engine above, and starts the quick start: it indexes $lf_repos (read-only) and serves https://127.0.0.1:$lf_try_port/ with a certificate of its own."
   else
-    lf_say "--try builds a Docker image, $lf_image_name for linux/$lf_engine_arch, on the Docker engine above: from $lf_sarchive (signed and checked like the rest; its binaries are copied in, nothing is compiled), on the Debian base image $LF_BASE_IMAGE, with git, ca-certificates and tini from Debian (Debian's current versions, which can differ between machines and from the release's own image). For that the engine contacts Docker Hub (registry-1.docker.io, auth.docker.io and Docker Hub's download servers) and Debian (deb.debian.org), or the registry mirror and proxy it is set up with. Then it starts the quick start: it indexes $lf_repos (read-only) and listens on 127.0.0.1:$lf_try_port."
+    lf_say "--try builds a Docker image, $lf_image_name for linux/$lf_engine_arch, on the Docker engine above: from $lf_sarchive (signed and checked like the rest; its binaries are copied in, nothing is compiled), on the Debian base image $LF_BASE_IMAGE, with git, ca-certificates and tini from Debian (Debian's current versions, which can differ between machines and from the release's own image). For that the engine contacts Docker Hub (registry-1.docker.io, auth.docker.io and Docker Hub's download servers) and Debian (deb.debian.org), or the registry mirror and proxy it is set up with. Then it starts the quick start: it indexes $lf_repos (read-only) and serves https://127.0.0.1:$lf_try_port/ with a certificate of its own."
   fi
 }
 
@@ -1600,6 +1610,9 @@ lf_write_wrapper() {
     printf '%s\n' "$LF_WRAPPER_MARK"
     printf '# The quick start of lanternfish %s. The installer'"'"'s --uninstall removes this file.\n' "$LF_VERSION"
     printf "lf_note='%s'\n" "$(lf_squote "$lf_state_note")"
+    # quickstart.sh's agent line names this lfrg (the client installed
+    # beside the wrapper), whatever PATH it runs with.
+    printf "LF_LFRG='%s'\nexport LF_LFRG\n" "$(lf_squote "$lf_bin_dir/lfrg")"
     cat <<'LF_EOF'
 # The image was built for the engine's own platform: another default
 # platform would make docker refuse it.
@@ -1830,9 +1843,9 @@ lf_build_image() {
   [ "$lf_f_ver" = "\"$LF_VERSION\"" ] || lf_bad="$lf_bad; its version label is $(lf_show "$lf_f_ver"), not $LF_VERSION"
   [ "$lf_f_rev" = "\"$lf_commit\"" ] || lf_bad="$lf_bad; its commit label is $(lf_show "$lf_f_rev"), not $lf_commit"
   [ "$lf_f_clabel" = "\"$lf_epoch\"" ] || lf_bad="$lf_bad; its created label is $(lf_show "$lf_f_clabel"), not $lf_epoch"
-  lf_want_keys='"org.opencontainers.image.created""org.opencontainers.image.description""org.opencontainers.image.licenses""org.opencontainers.image.revision""org.opencontainers.image.title""org.opencontainers.image.version"'
+  lf_want_keys='"dev.lanternfish.quickstart-tls""org.opencontainers.image.created""org.opencontainers.image.description""org.opencontainers.image.licenses""org.opencontainers.image.revision""org.opencontainers.image.title""org.opencontainers.image.version"'
   [ "$lf_f_keys" = "$lf_want_keys" ] ||
-    lf_bad="$lf_bad; its labels are $(printf '%s' "$lf_f_keys" | sed 's/""/ /g; s/"//g' | lf_clean_lines), not the release's six (org.opencontainers.image. created, description, licenses, revision, title and version)"
+    lf_bad="$lf_bad; its labels are $(printf '%s' "$lf_f_keys" | sed 's/""/ /g; s/"//g' | lf_clean_lines), not the release's seven (dev.lanternfish.quickstart-tls, and org.opencontainers.image. created, description, licenses, revision, title and version)"
   lf_created=$(printf '%s' "$lf_f_created" | sed -n 's/^"\([0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]\)\(\.[0-9]*\)\{0,1\}Z"$/\1/p')
   lf_since=$(lf_utc "$lf_epoch")
   if [ -z "$lf_created" ]; then

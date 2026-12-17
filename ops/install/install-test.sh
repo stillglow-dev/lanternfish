@@ -191,6 +191,7 @@ stdin="$(cat)"
   printf 'stdin %%s\n' "${#stdin}"
   printf 'docker %%s\n' "$(command -v docker)"
   printf 'cmd %%s\n' "${LF_QUICKSTART_CMD-unset}"
+  printf 'lfrg %%s\n' "${LF_LFRG-unset}"
 } >>"$log"
 docker version --format '{{.Server.Version}}' >/dev/null || { echo "fake quickstart: no docker" >&2; exit 4; }
 st="${LF_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/lanternfish-quickstart}/${LF_PROJECT:-lanternfish-quickstart}"
@@ -200,6 +201,7 @@ case "${1:-}" in
     while [ $# -gt 0 ]; do case "$1" in --port) port="$2"; shift ;; esac; shift; done
     mkdir -p "$st"; printf 'port=%%s\n' "$port" >"$st/args"
     echo "fake quickstart: up"
+    echo "  claude mcp add lanternfish -- ${LF_LFRG:-lfrg} mcp"
     [ -z "${FQ_UP_SLEEP:-}" ] || sleep "$FQ_UP_SLEEP"
     exit "${FQ_UP_RC:-0}" ;;
   destroy) rm -rf "$st"; echo "fake quickstart: destroyed" ;;
@@ -430,7 +432,7 @@ if [ -z "${FD_STATE:-}" ] && [ -f "${HOME:-/nonexistent}/.fd-env" ]; then . "$HO
 [ -n "${FD_IN_PLUGIN:-}" ] || printf '%s\n' "$*" >>"${FD_LOG:-/dev/null}"
 S=${FD_STATE:-/nonexistent-fd-state}
 mkdir -p "$S/ids" "$S/tags" 2>/dev/null || true
-LABELS=org.opencontainers.image.created,org.opencontainers.image.description,org.opencontainers.image.licenses,org.opencontainers.image.revision,org.opencontainers.image.title,org.opencontainers.image.version
+LABELS=dev.lanternfish.quickstart-tls,org.opencontainers.image.created,org.opencontainers.image.description,org.opencontainers.image.licenses,org.opencontainers.image.revision,org.opencontainers.image.title,org.opencontainers.image.version
 tagf() { printf '%s/tags/%s' "$S" "$(printf '%s' "$1" | tr '/:' '__')"; }
 digf() { printf '%s/digests/%s' "$S" "$(printf '%s' "$1" | tr '/:@' '___')"; }
 hexof() { printf '%s' "$1" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64; }
@@ -816,7 +818,7 @@ TRYTAG='lanternfish/daemon:[0-9.]*-try\.[0-9a-f]\{16\}' # the build's temporary 
 # docker then removes only the name, the image having another)
 rm_only_tmp() { ! grep "^image rm" "$TMP/docker.log" | grep -vqx "image rm --no-prune $TRYTAG"; }
 hx() { printf '%s' "$1" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -c1-64; } # the fake's ids
-LABELS=org.opencontainers.image.created,org.opencontainers.image.description,org.opencontainers.image.licenses,org.opencontainers.image.revision,org.opencontainers.image.title,org.opencontainers.image.version
+LABELS=dev.lanternfish.quickstart-tls,org.opencontainers.image.created,org.opencontainers.image.description,org.opencontainers.image.licenses,org.opencontainers.image.revision,org.opencontainers.image.title,org.opencontainers.image.version
 CTX_WANT="ctx -rw-r--r-- Dockerfile
 ctx -rw-r--r-- LICENSE
 ctx -rw-r--r-- NOTICE
@@ -1010,6 +1012,11 @@ suite() {
   truth "[$SH] --try: the wrapper sets no LF_IMAGE_DIR" "$(! grep -q LF_IMAGE_DIR "$H/.local/bin/lanternfish-quickstart"; echo $?)"
   truth "[$SH] --try: quickstart.sh ran up --repos DIR" "$(grep -qx "run up --repos $REPOS" "$H/qs.log"; echo $?)"
   truth "[$SH] --try: quickstart.sh read nothing from stdin" "$(grep -qx "stdin 0" "$H/qs.log"; echo $?)"
+  truth "[$SH] --try: quickstart.sh got LF_LFRG, the client this run installed" "$(grep -qx "lfrg $H/.local/bin/lfrg" "$H/qs.log"; echo $?)"
+  check "[$SH] --try: the quick start's agent line names <bin dir>/lfrg" 0 "$rc" "$out" "claude mcp add lanternfish -- $H/.local/bin/lfrg mcp"
+  check "[$SH] --try: the plan names the https address" 0 "$rc" "$out" "serves https://127.0.0.1:8765/"
+  truth "[$SH] --try: the installer's own lines name no http address, token header or http transport" \
+    "$(! printf '%s\n' "$out" | grep -v '^  claude mcp add' | grep -qE 'http://127|Bearer|--transport http'; echo $?)"
   truth "[$SH] --try: quickstart.sh got LF_IMAGE and LF_IMAGE_DIR unset" \
     "$(grep -qx "lf_image unset" "$H/qs.log" && grep -qx "lf_image_dir unset" "$H/qs.log"; echo $?)"
   truth "[$SH] --try: quickstart.sh's docker is the caller's (through a private link)" \
@@ -1166,6 +1173,12 @@ suite() {
   newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
   check "[$SH] an x86_64 engine gets the amd64 server archive, whatever the shell's machine" 0 "$rc" "$out" "$SRV_AMD"
   truth "[$SH] amd64 engine: built for linux/amd64" "$(grep -q '^buildx build --builder default --platform linux/amd64 ' "$TMP/docker.log" && named; echo $?)"
+  # The wrapper sets LF_LFRG to the client it installed beside it, over a
+  # caller's own.
+  XENV=(LF_LFRG=/elsewhere/lfrg)
+  newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+  truth "[$SH] a caller's LF_LFRG: the wrapper passes its own bin dir's lfrg" \
+    "$(grep -qx "lfrg $H/.local/bin/lfrg" "$H/qs.log" && grep -qx "LF_LFRG='$H/.local/bin/lfrg'" "$H/.local/bin/lanternfish-quickstart"; echo $?)"
   XENV=(FD_LOADED="lanternfish/daemon:$V")
   newhome; : >"$TMP/docker.log"; g="$(getf good "$SRV_ARM")"; inst good --try "$REPOS"
   check "[$SH] an image of the same name already there: used as it is, said plainly" 0 "$rc" "$out" "already in this Docker engine.*not built again"
@@ -1301,16 +1314,28 @@ suite() {
   XENV=()
 
   # --- an image of that name: kept, whatever docker can read of it ---------------
+  # An image of that name without the quick start's TLS label (an earlier
+  # version's, or not this project's): the quick start would refuse it, so
+  # --try stops before any download, and the image keeps its name and id.
   XENV=(FD_LOADED="lanternfish/daemon:$V" "FD_LOADED_FACTS=linux|arm64||||||")
-  newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
-  check "[$SH] an image of that name with no User field and no labels: used as it is" 0 "$rc" "$out" "already in this Docker engine.*not built again"
-  check "[$SH] ... and the note names how it differs from this release" 0 "$rc" "$out" "differs from what this release builds: version (none) (this release's is $V); user (none) (this release's is 10001:10001)"
-  truth "[$SH] ... it keeps its name and id: no build, no tag, nothing removed" \
-    "$([ "$(cat "$(E)/tags/lanternfish_daemon_$V")" = "sha256:$(hx "lanternfish/daemon:$V")" ] && [ -f "$(E)/ids/$(hx "lanternfish/daemon:$V")" ] && [ "$(builds)" = 0 ] && ! grep -qE '^(tag|image rm) ' "$TMP/docker.log"; echo $?)"
-  XENV=(FD_LOADED="lanternfish/daemon:$V" "FD_LOADED_FACTS=linux|amd64|root|0.1.9|feedfacefeedfacefeedfacefeedfacefeedface|1|2025-01-01T00:00:00Z|")
+  newhome; : >"$TMP/docker.log"; g="$(gets good)"; inst good --try "$REPOS"
+  check "[$SH] an image of that name with no User field and no labels: refused before any download" 1 "$rc" "$out" \
+    "an image named lanternfish/daemon:$V is already in this Docker engine (sha256:[0-9a-f]*), without the label dev.lanternfish.quickstart-tls.*docker image rm lanternfish/daemon:$V, then run this again; nothing was downloaded"
+  truth "[$SH] ... nothing fetched, it keeps its name and id: no build, no tag, nothing removed, nothing installed" \
+    "$([ "$(gets good)" = "$g" ] && [ "$(cat "$(E)/tags/lanternfish_daemon_$V")" = "sha256:$(hx "lanternfish/daemon:$V")" ] && [ -f "$(E)/ids/$(hx "lanternfish/daemon:$V")" ] && [ "$(builds)" = 0 ] && ! grep -qE '^(tag|image rm|rm) ' "$TMP/docker.log" && nothing; echo $?)"
+  XENV=(FD_LOADED="lanternfish/daemon:$V" "FD_LOADED_FACTS=linux|amd64|root|0.1.9|feedfacefeedfacefeedfacefeedfacefeedface|1|2025-01-01T00:00:00Z|org.opencontainers.image.version")
   newhome; inst good --try "$REPOS"
-  check "[$SH] another version, platform and user under that name: used, each difference named" 0 "$rc" "$out" \
+  check "[$SH] an earlier version's image under that name (no TLS label): refused, its facts named" 1 "$rc" "$out" \
+    "without the label dev.lanternfish.quickstart-tls (version 0.1.9, commit feedface.*docker image rm lanternfish/daemon:$V"
+  XENV=(FD_LOADED="lanternfish/daemon:$V" "FD_LOADED_FACTS=linux|amd64|root|0.1.9|feedfacefeedfacefeedfacefeedfacefeedface|1|2025-01-01T00:00:00Z|$LABELS")
+  newhome; inst good --try "$REPOS"
+  check "[$SH] another version, platform and user under that name, with the label: used, each difference named" 0 "$rc" "$out" \
     "differs from what this release builds: version 0.1.9 (this release's is $V); platform linux/amd64 (this release's is linux/arm64); user root (this release's is 10001:10001)"
+  # An image of another version under its own name is never looked at.
+  XENV=(FD_LOADED="lanternfish/daemon:0.1.0" "FD_LOADED_FACTS=linux|arm64|10001:10001|0.1.0|feedfacefeedfacefeedfacefeedfacefeedface|1|2025-01-01T00:00:00Z|")
+  newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
+  check "[$SH] lanternfish/daemon:0.1.0 in the engine: this release builds its own" 0 "$rc" "$out" "built  *lanternfish/daemon:$V"
+  truth "[$SH] ... and leaves 0.1.0 alone" "$([ -f "$(E)/tags/lanternfish_daemon_0.1.0" ] && ! grep -E '^(tag|image rm|rm) ' "$TMP/docker.log" | grep -q '0\.1\.0'; echo $?)"
   XENV=(FD_LOADED="lanternfish/daemon:$V" FD_INSPECT_FAIL=facts)
   newhome; : >"$TMP/docker.log"; inst good --try "$REPOS"
   check "[$SH] an image of that name whose facts cannot be read: used, not built over" 0 "$rc" "$out" "already in this Docker engine.*could not be read"
