@@ -446,8 +446,10 @@ enum Head {
     Branch,
     /// A commit id.
     Detached(String),
-    /// Anything else: unreadable, too large, another symref, a reftable
-    /// repository's placeholder (`refs/heads/.invalid`).
+    /// A reftable repository's placeholder (`ref: refs/heads/.invalid`):
+    /// its HEAD and refs are in `reftable/`, which the scan does not read.
+    Reftable,
+    /// Anything else: unreadable, too large, another symref.
     Unknown,
 }
 
@@ -468,6 +470,9 @@ fn read_head(git: &Path) -> Head {
         return Head::Unknown;
     };
     if let Some(r) = l.strip_prefix("ref: ") {
+        if r == "refs/heads/.invalid" {
+            return Head::Reftable;
+        }
         return if r.starts_with("refs/heads/") && lanternfish_scm::model::valid_ref_name(r) {
             Head::Branch
         } else {
@@ -567,11 +572,14 @@ fn loose_refs(
         return None;
     }
     let dir = git.join(rel);
-    let entries = match fs::read_dir(&dir) {
-        Ok(e) => e,
+    // `refs/heads` or `refs/tags` itself a symlink cannot be told (deeper
+    // directories are `lstat`ed by the loop below).
+    match lstat(&dir) {
+        Ok(m) if m.is_dir() => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && depth == 0 => return Some(()),
-        Err(_) => return None,
-    };
+        _ => return None,
+    }
+    let entries = fs::read_dir(&dir).ok()?;
     for e in entries {
         let e = e.ok()?;
         *budget = budget.checked_sub(1)?;
@@ -608,6 +616,9 @@ fn loose_refs(
 /// never symbolic).
 fn remote_head(git: &Path) -> Option<String> {
     let remotes = git.join("refs/remotes");
+    if !lstat(&remotes).is_ok_and(|m| m.is_dir()) {
+        return None;
+    }
     let remote = if lstat(&remotes.join("origin")).is_ok_and(|m| m.is_dir()) {
         "origin".to_string()
     } else {
@@ -658,17 +669,20 @@ fn detached_default(head: &str, refs: &LocalRefs, remote: Option<&str>) -> (Opti
 }
 
 /// A taken repository's `HEAD`: the default branch to write (detached
-/// only) and whether its checked-out commit is left unsearched (detached
-/// and reached by no valid local branch or tag, or cannot be told).
-fn head_check(git: &Path) -> (Option<String>, bool) {
+/// only) and, when its checked-out commit may be left unsearched, the
+/// reason: `detached_head` (detached and reached by no valid local branch
+/// or tag, or cannot be told) or `reftable` (cannot be told without
+/// reading the reftable; converting it to files is the remedy).
+fn head_check(git: &Path) -> (Option<String>, Option<&'static str>) {
     match read_head(git) {
-        Head::Branch => (None, false),
-        Head::Unknown => (None, true),
+        Head::Branch => (None, None),
+        Head::Reftable => (None, Some("reftable")),
+        Head::Unknown => (None, Some("detached_head")),
         Head::Detached(h) => match read_refs(git) {
-            None => (None, true),
+            None => (None, Some("detached_head")),
             Some(r) => {
                 let (d, searched) = detached_default(&h, &r, remote_head(git).as_deref());
-                (d, !searched)
+                (d, (!searched).then_some("detached_head"))
             }
         },
     }
@@ -696,6 +710,7 @@ pub fn counts_as_unsearched(reason: &str) -> bool {
             | "detached_head"
             | "submodule_name"
             | "submodule_of_skipped"
+            | "reftable"
     )
 }
 
@@ -799,6 +814,11 @@ pub fn skip_remedy(k: &ScanSkip, host_root: Option<&str>) -> Option<String> {
              submodule update`, or a commit or tag checked out), so that code is not searched: \
              run `{g} branch -f {CHECKOUT_BRANCH} HEAD`{at}, then up again (again after each \
              update that moves it), or switch it to a branch"
+        ),
+        "reftable" => format!(
+            "its refs are in the reftable format, which the scan cannot read, so it cannot \
+             tell whether the checked-out commit is searched: run `{g} refs migrate \
+             --ref-format=files`{at} (git 2.46 or later), then up again"
         ),
         "symlink" => "it points out of the folder, or to something the scan did not look \
                       into, so it is not searched (not counted as missing)"
@@ -1188,10 +1208,10 @@ impl Walk<'_> {
             return;
         }
         let (default_branch, unsearched) = head_check(&git_fs);
-        if unsearched && !bare {
+        if let Some(why) = unsearched.filter(|_| !bare) {
             // Taken (its branches and tags are searched) and counted: the
-            // checked-out code is not.
-            self.skip_as(path.clone(), "detached_head", root);
+            // checked-out code may not be.
+            self.skip_as(path.clone(), why, root);
         }
         self.rep.repos.push(ScanRepo {
             path,
@@ -5398,6 +5418,7 @@ mod tests {
             "garbage",
             "reftable",
             "several",
+            "linkedheads",
         ] {
             git(h, &["clone", "-q", "--no-local", &file, &at(n)]);
             git(h, &["-C", &at(n), "branch", "-q", "main", "origin/main"]);
@@ -5455,6 +5476,18 @@ mod tests {
         // A HEAD that cannot be told.
         fs::write(t.join("garbage/.git/HEAD"), "not a commit\n").unwrap();
         fs::write(t.join("reftable/.git/HEAD"), "ref: refs/heads/.invalid\n").unwrap();
+        // `refs/heads` a symlink (to another clone's): never read.
+        git(
+            h,
+            &["-C", &at("linkedheads"), "checkout", "-q", "--detach", &c2],
+        );
+        fs::remove_dir_all(t.join("linkedheads/.git/refs/heads")).unwrap();
+        fs::remove_file(t.join("linkedheads/.git/packed-refs")).ok();
+        std::os::unix::fs::symlink(
+            "../../../several/.git/refs/heads",
+            t.join("linkedheads/.git/refs/heads"),
+        )
+        .unwrap();
         // Bare: detached on no branch, never counted; detached with no
         // branch, no default.
         git(h, &["clone", "-q", "--bare", &file, &at("bare.git")]);
@@ -5482,7 +5515,12 @@ mod tests {
         assert_eq!(got["stale"], want(Some("refs/heads/dev"), true));
         assert_eq!(got["nobranch"], want(None, true));
         assert_eq!(got["garbage"], want(None, true));
-        assert_eq!(got["reftable"], want(None, true));
+        assert_eq!(got["reftable"], want(None, false));
+        assert_eq!(
+            skip_of(&r, "reftable").map(|k| k.reason.as_str()),
+            Some("reftable")
+        );
+        assert_eq!(got["linkedheads"], want(None, true));
         assert_eq!(got["bare.git"], want(Some("refs/heads/dev"), false));
         // Without main or the remote's HEAD branch: name order.
         git(
@@ -5849,5 +5887,54 @@ mod tests {
             skip_of(&r, "up").map(|k| k.reason.as_str()),
             Some("symlink")
         );
+    }
+
+    /// A reftable repository's refs cannot be read by the scan: counted
+    /// (`reftable`), and the printed remedy, run as printed, converts it so
+    /// that the next scan reads it (skipped when the host's git has no
+    /// reftable).
+    #[test]
+    fn a_reftable_repository_is_counted_with_a_remedy_that_works() {
+        let d = tempfile::tempdir().unwrap();
+        let t = d.path().join("t");
+        fs::create_dir(&t).unwrap();
+        let r = t.join("rt");
+        let ok = std::process::Command::new("git")
+            .args(["init", "-q", "--ref-format=reftable", "-b", "main"])
+            .arg(&r)
+            .env("HOME", d.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            eprintln!("skipped: this git has no reftable");
+            return;
+        }
+        let rp = r.to_str().unwrap();
+        git(
+            d.path(),
+            &["-C", rp, "commit", "-q", "--allow-empty", "-m", "c"],
+        );
+        let rep = scan(&t, None).unwrap();
+        let k = skip_of(&rep, "rt").unwrap();
+        assert_eq!(k.reason, "reftable");
+        assert!(counts_as_unsearched("reftable"));
+        assert!(
+            rep.repos.iter().any(|x| x.path == "rt"),
+            "taken all the same"
+        );
+        let rem = skip_remedy(k, Some(t.to_str().unwrap())).unwrap();
+        let cmd = rem
+            .split('`')
+            .find(|c| c.contains(" refs migrate "))
+            .unwrap();
+        let out = std::process::Command::new("sh")
+            .args(["-c", cmd])
+            .env("HOME", d.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{cmd}: {out:?}");
+        let rep = scan(&t, None).unwrap();
+        assert!(rep.skipped.is_empty(), "{rep:?}");
     }
 }
