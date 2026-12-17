@@ -1433,15 +1433,31 @@ agent_lines() {
   return 0
 }
 
+# On macOS, the line that names lfrg open: the same lfrg as the paste
+# line, so none when no lfrg was found or the one found was refused. $1 the
+# lfrg path (empty: none), $2 the project's own config home (empty: none).
+# The https address stays the other way in.
+open_lines() {
+  [[ -n "$1" && "$(uname -s 2>/dev/null)" == Darwin ]] || return 0
+  local cmd
+  cmd="$(shq "$1") open"
+  [[ -z "$2" ]] || cmd="XDG_CONFIG_HOME=$(shq "$2") $cmd"
+  printf '  browser:  %s\n' "$cmd"
+  printf '            opens lanternfish in your browser, signed in: no certificate\n'
+  printf '            warning, no token to paste. Or open the address below.\n'
+}
+
 banner() {
   local token="$1" pin="$2" last s url="https://127.0.0.1:$PORT" where="" skipnote="" missing="" agents addrs=127.0.0.1
   [[ $V6 != 1 ]] || addrs='127.0.0.1 and [::1]'
-  local found refused=""
+  local found refused="" opener
   found="$(find_lfrg)"
   [[ -n "$found" ]] || refused="$(lfrg_refusal)"
   PASTE_LINE=1
   [[ -n "$found" || -z "$refused" ]] || PASTE_LINE=0
   agents="$(agent_lines "$found" "$CLIENT_XDG" "$refused")"
+  opener="$(open_lines "$found" "$CLIENT_XDG")"
+  [[ -z "$opener" ]] || opener="$opener"$'\n'
   last="$(tail -1 "$STATE/init.out" 2>/dev/null || true)"
   s="$(printf '%s\n' "$last" | sed -n 's/.*; skipped: \([0-9]*\);.*/\1/p')"
   [[ -z "$REPOS" ]] || where=" from $REPOS"
@@ -1455,7 +1471,7 @@ banner() {
 
 lanternfish quick start (single-user evaluation mode)
 
-  open:     $url/
+${opener}  open:     $url/
   certificate: $pin
             Your browser warns about this quick start's own certificate:
             compare this fingerprint on the warning page. lfrg pins it.

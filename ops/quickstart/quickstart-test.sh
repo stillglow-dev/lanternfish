@@ -429,6 +429,50 @@ EXTRA_ENV=()
 refused_text "$d" "others can write"
 has_line "$d/out" "              chmod go-w $T/lfrg-ow-bin"; check "lfrg: chmod go-w the user's own directory" $? "$(grep -A8 '^  agents:' "$d/out")"
 
+# On macOS the banner names lfrg open with the lfrg of the paste line, above
+# the https address; elsewhere, or with no usable lfrg, it does not. A fake
+# uname first on PATH says which system this is.
+for os in Darwin Linux; do
+  mkdir -p "$T/uname-$os"
+  printf '#!/bin/sh\necho %s\n' "$os" >"$T/uname-$os/uname"
+  chmod 0755 "$T/uname-$os/uname"
+done
+OPEN_TEXT="            opens lanternfish in your browser, signed in: no certificate"
+d="$(new open-mac)"
+stub_lfrg "$T/lfrg-open-bin"
+EXTRA_ENV=(LF_LFRG="$T/lfrg-open-bin/lfrg")
+run_in "$d" "$d" "$T/uname-Darwin" up --url "$URL" --port 47765
+EXTRA_ENV=()
+has_line "$d/out" "  browser:  $T/lfrg-open-bin/lfrg open"; check "open: macOS names lfrg open with the lfrg of the paste line" $? "$(grep -B1 -A3 '^  browser:' "$d/out")"
+has_line "$d/out" "$OPEN_TEXT"; check "open: and says what it does" $?
+grep -A3 '^  browser:' "$d/out" | tail -1 | grep -qxF "  open:     https://127.0.0.1:47765/"
+check "open: the https address follows it" $? "$(grep -A3 '^  browser:' "$d/out")"
+has "$d/out" "  claude mcp add lanternfish -- $T/lfrg-open-bin/lfrg mcp"; check "open: the paste line names the same lfrg" $?
+d="$(new open-linux)"
+EXTRA_ENV=(LF_LFRG="$T/lfrg-open-bin/lfrg")
+run_in "$d" "$d" "$T/uname-Linux" up --url "$URL" --port 47765
+EXTRA_ENV=()
+! grep -qE '^  browser:|lfrg open' "$d/out"; check "open: no lfrg open line on Linux" $? "$(grep -E 'browser:|lfrg open' "$d/out")"
+has_line "$d/out" "  open:     https://127.0.0.1:47765/"; check "open: Linux keeps the https address" $?
+d="$(new open-none)"
+run_in "$d" "$d" "$T/uname-Darwin" up --url "$URL" --port 47765
+! grep -qE '^  browser:|lfrg open' "$d/out"; check "open: no lfrg open line when no lfrg is found" $? "$(grep -E 'browser:|lfrg open' "$d/out")"
+has_line "$d/out" "  open:     https://127.0.0.1:47765/"; check "open: the https address without lfrg" $?
+d="$(new open-refused)"
+EXTRA_ENV=(LF_LFRG="$T/lfrg-ow-bin/lfrg")
+run_in "$d" "$d" "$T/uname-Darwin:$T/lfrg-ow-bin" up --url "$URL" --port 47765
+EXTRA_ENV=()
+refused_text "$d" "on macOS"
+! grep -qE '^  browser:|lfrg open' "$d/out"; check "open: no lfrg open line when the lfrg found is refused" $? "$(grep -E 'browser:|lfrg open' "$d/out")"
+d="$(new open-project)"
+mkdir -p "$d/home/.config/lanternfish"
+printf 'server = "https://real.example"\n' >"$d/home/.config/lanternfish/client.toml"
+EXTRA_ENV=(LF_LFRG="$T/lfrg-open-bin/lfrg")
+run_in "$d" "$d" "$T/uname-Darwin" up --url "$URL" --port 47765
+EXTRA_ENV=()
+has_line "$d/out" "  browser:  XDG_CONFIG_HOME=$d/home/.config/lanternfish/quickstart-qs-test $T/lfrg-open-bin/lfrg open"
+check "open: the project's own config home, as in the paste line" $? "$(grep '^  browser:' "$d/out")"
+
 # Who owns lfrg and its directory: the user or root only. No second user
 # here, so a fake ls (first on PATH) shows the owner (and group) the case
 # names in $FAKE/owner ("PATH UID [GID]" lines) and is otherwise the real one.

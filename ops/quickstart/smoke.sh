@@ -33,6 +33,10 @@
 #  4. sign in, search (polled until every repository with commits answers),
 #     the hidden branch's marker is found, open a file; a wrong token is
 #     401. Tokens reach curl on stdin only;
+#  4a. on macOS, lfrg open: the banner names `<lfrg> open`; `lfrg open
+#     --no-browser` prints a start link; curl, as the browser, follows it
+#     (a 303 with the cookie), gets the signed-in search page through it,
+#     and no byte curl received holds the token (step 6 goes on with it);
 #  5. exposure: only 127.0.0.1 and, where the host has ::1, [::1] are
 #     published (serving the same certificate), or the [::1] fallback note
 #     was printed (the case is recorded); from another container on the
@@ -42,7 +46,9 @@
 #     whoami and lfrg mcp refuse it and it reads no request; start while it
 #     holds the port fails with the held-port text; then start: a new
 #     token (the old one 401), search answers, generation not lower; start
-#     again changes nothing;
+#     again changes nothing; on macOS the running lfrg open serves the next
+#     page signed in with the new token, then ends on Ctrl-C (SIGINT),
+#     signed out;
 #  7. rotate-token: old token 401, new one works, and a new commit is
 #     fetched through the sidecar after the daemon's restart;
 #  8. down and up: a new token, data kept;
@@ -219,6 +225,7 @@ finished=0 STARTED=0
 cleanup() {
   local rc=$?
   set +e
+  if [[ -n "${OPEN_PID:-}" ]]; then kill "$OPEN_PID" 2>/dev/null; wait "$OPEN_PID" 2>/dev/null; fi
   if [[ $rc -ne 0 ]]; then
     echo "--- daemon log (last 40 lines) ---" >&2
     dcp logs --no-log-prefix --tail 40 lanternfish >&2 2>/dev/null
@@ -684,6 +691,52 @@ EMPTY="$(search "$TOKEN" HttpClient)"
 [[ " $EMPTY " != *" local/empty "* ]] || fail "unexpected: the empty repository answers"
 record "repository with no commits: not in results; up names it NOT INDEXED (from the daemon's startup_unserved log line); the search page does not (B1)"
 
+# ---- lfrg open (macOS): curl plays the browser on the per-run name.
+OPEN_PID=""
+open_get() { # NAME TARGET [CURL ARGS...]: headers in $WORK/open-NAME.h, body in $WORK/open-NAME.b
+  local n="$1" t="$2"
+  shift 2
+  curl -sS --max-time 60 --resolve "$OPEN_HOST:$OPEN_PORT:127.0.0.1" -D "$WORK/open-$n.h" -o "$WORK/open-$n.b" \
+    -w '%{http_code}' "$@" "http://$OPEN_HOST:$OPEN_PORT$t"
+}
+no_token_received() { # TOKEN...: in nothing lfrg open sent curl, nor on its terminal
+  local t
+  for t in "$@"; do
+    ! grep -qF "$t" "$WORK"/open-*.h "$WORK"/open-*.b "$WORK/open.err" || fail "lfrg open showed a sign-in token"
+  done
+}
+if [[ "$(uname -s)" == Darwin ]]; then
+  step "lfrg open: the web page through lfrg, signed in"
+  grep -qxF "  browser:  $LFRG open" "$WORK/up.out" || fail "the banner does not name $LFRG open: $(grep -A2 '^  browser:' "$WORK/up.out")"
+  lfrg_clean open --no-browser 2>"$WORK/open.err" &
+  OPEN_PID=$!
+  LINK=""
+  for _ in $(seq 1 60); do
+    LINK="$(sed -n 's#^  \(http://lf-[a-z2-7]*\.localhost:[0-9]*/\.lfrg/start?code=[A-Za-z0-9_-]*\)$#\1#p' "$WORK/open.err" | head -1)"
+    [[ -z "$LINK" ]] || break
+    kill -0 "$OPEN_PID" 2>/dev/null || fail "lfrg open ended: $(cat "$WORK/open.err")"
+    sleep 1
+  done
+  [[ -n "$LINK" ]] || fail "lfrg open printed no start link: $(cat "$WORK/open.err")"
+  OPEN_HOST="${LINK#http://}"
+  OPEN_HOST="${OPEN_HOST%%/*}"
+  OPEN_PORT="${OPEN_HOST##*:}"
+  OPEN_HOST="${OPEN_HOST%:*}"
+  [[ "$(open_get start "${LINK#http://"$OPEN_HOST:$OPEN_PORT"}" -H 'Sec-Fetch-Site: none')" == 303 ]] ||
+    fail "the start link: $(head -1 "$WORK/open-start.h")"
+  OPEN_COOKIE="$(tr -d '\r' <"$WORK/open-start.h" | sed -n 's/^[Ss]et-[Cc]ookie: \(lfrg_open=[^;]*\);.*/\1/p')"
+  [[ -n "$OPEN_COOKIE" ]] || fail "the start link set no cookie"
+  [[ "$(open_get page '/search?q=HttpClient&refs=refs%2F**' -H "Cookie: $OPEN_COOKIE")" == 200 ]] ||
+    fail "the search page through lfrg open: $(head -1 "$WORK/open-page.h")"
+  grep -q 'local/alpha' "$WORK/open-page.b" && grep -q 'http_client.go' "$WORK/open-page.b" ||
+    fail "the search page through lfrg open has no results"
+  [[ "$(open_get again "${LINK#http://"$OPEN_HOST:$OPEN_PORT"}" -H 'Sec-Fetch-Site: none')" == 403 ]] ||
+    fail "the start link worked twice"
+  no_token_received "$TOKEN"
+  record "lfrg open: start link 303 with the cookie, the signed-in search page, the link refused a second time; no token received"
+  echo "ok  lfrg open: start link, signed-in search page, no token in what curl received"
+fi
+
 step "exposure"
 NETC="$(dcp ps -q net)"
 BINDS="$(docker inspect -f '{{json .NetworkSettings.Ports}}' "$NETC")"
@@ -823,6 +876,7 @@ NEW="$("${QS[@]}" token)"
 [[ "$(head -1 "$CFG/quickstart-$P.token")" == "$NEW" ]] || fail "start did not write the new token to lfrg's file"
 lfrg_clean whoami >/dev/null 2>&1 || fail "lfrg whoami after start"
 grep -qF "open $URL/ (certificate $PIN)" "$WORK/start.out" || fail "start did not name $URL and the pin"
+OLD_TOKEN="$TOKEN"
 TOKEN="$NEW"
 sign_in "$TOKEN" "$WORK/jar2" || fail "sign-in after start"
 every_repo_answers "$TOKEN"
@@ -830,6 +884,22 @@ every_repo_answers "$TOKEN"
 grep -qF "the quick start is running ($URL/); nothing changed" "$WORK/start2.out" || fail "start on a running quick start: $(cat "$WORK/start2.out")"
 [[ "$("${QS[@]}" token)" == "$TOKEN" ]] || fail "start on a running quick start changed the token"
 echo "ok  new token, the old one 401, lfrg follows; generation $GEN2 >= $GEN1; start while running changes nothing"
+if [[ -n "$OPEN_PID" ]]; then
+  step "lfrg open after the restart: the next page signs in with the new token"
+  [[ "$(open_get page2 '/search?q=HttpClient&refs=refs%2F**' -H "Cookie: $OPEN_COOKIE")" == 200 ]] ||
+    fail "the search page through lfrg open after start: $(head -1 "$WORK/open-page2.h") $(cat "$WORK/open.err")"
+  grep -q 'local/alpha' "$WORK/open-page2.b" || fail "the search page through lfrg open after start has no results"
+  kill -INT "$OPEN_PID"
+  OPEN_RC=0
+  wait "$OPEN_PID" || OPEN_RC=$?
+  OPEN_PID=""
+  [[ "$OPEN_RC" == 0 ]] || fail "lfrg open exited $OPEN_RC on Ctrl-C: $(cat "$WORK/open.err")"
+  grep -qF "lfrg open: ended (signed out of the server)." "$WORK/open.err" || fail "lfrg open did not say it ended: $(cat "$WORK/open.err")"
+  [[ "$(open_get gone / -H "Cookie: $OPEN_COOKIE" 2>/dev/null)" != 200 ]] || fail "lfrg open still answers after its end"
+  no_token_received "$TOKEN" "$OLD_TOKEN"
+  record "lfrg open: after stop and start the next page was served with the new token; Ctrl-C ended it, signed out; no token received"
+  echo "ok  lfrg open follows the new token; Ctrl-C ends it, signed out"
+fi
 
 step "rotate-token"
 GITC="$(dcp ps -q git)"
