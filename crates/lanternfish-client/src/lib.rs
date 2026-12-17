@@ -14,6 +14,7 @@ pub mod escape;
 pub mod filter;
 pub mod jsonw;
 pub mod mcp;
+pub mod open;
 mod output;
 pub mod pin;
 mod search;
