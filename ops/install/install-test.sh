@@ -379,6 +379,9 @@ gets() { grep -c "^GET /$1/" "$SRVLOG" || true; }
 # escape) or succeed without loading the image (noload); FD_BAD_FACTS
 # gives the image another platform (arch), created label (created),
 # created date (date), an extra label (labels) or no user (user);
+# FD_CREATED gives the image that created date, as an engine outside UTC
+# prints it (2026-12-17T11:20:08.014631093-07:00: buildx on any store,
+# the classic builder on the containerd store);
 # FD_BUILD_SLEEP waits first; FD_TAG_DURING_BUILD=1 has another image take
 # the name meanwhile; FD_NAME_BUILT=1 has something name the image built
 # (someone/else:1). As the classic builder does, docker build (not buildx)
@@ -709,6 +712,7 @@ case "$*" in
     fi
     [ "${FD_BAD_FACTS:-}" != created ] || clabel=1
     [ "${FD_BAD_FACTS:-}" != date ] || created=2001-01-01T00:00:00Z
+    [ -z "${FD_CREATED:-}" ] || created=$FD_CREATED
     [ "${FD_BAD_FACTS:-}" != labels ] || keys="com.example.extra,$LABELS"
     [ "${FD_BAD_FACTS:-}" != rev ] || rev=fedcbafedcbafedcbafedcbafedcbafedcbafedc
     i=$(hexof "$ver $com $p")   # the config digest
@@ -1419,6 +1423,36 @@ suite() {
   truth "[$SH] the build's output reaches the terminal without escape sequences" \
     "$(! printf '%s' "$out" | LC_ALL=C grep -q "$(printf '\033')"; echo $?)"
   bfail "an image with another commit label" "commit label is fedcbafedcba.*, not $C" FD_BAD_FACTS=rev
+
+  # --- the created date in the engine's local time: the instant is compared -------
+  # The source date is 1765000000, 2025-12-06T05:46:40Z.
+  local_now=$(date -u -d "@$(($(date +%s) - 25200))" +%Y-%m-%dT%H:%M:%S 2>/dev/null || date -u -r "$(($(date +%s) - 25200))" +%Y-%m-%dT%H:%M:%S)
+  tzok() { # name, created, env...
+    local name="$1" c="$2"
+    shift 2
+    XENV=(FD_CREATED="$c" "$@"); newhome; : >"$TMP/docker.log"
+    inst good --try "$REPOS"
+    check "[$SH] created $c ($name): accepted" 0 "$rc" "$out" "built  *lanternfish/daemon:$V"
+    XENV=()
+  }
+  tzok "buildx, an engine at -07:00, today" "$local_now.014631093-07:00"
+  tzok "classic builder on the containerd store, an engine at -07:00, today" "$local_now.5041266-07:00" FD_STORE=containerd FD_NOBUILDX=1
+  tzok "buildx on the containerd store, -07:00" "$local_now.031022959-07:00" FD_STORE=containerd
+  tzok "the day before by its digits, after by its instant" "2025-12-05T23:50:00-06:00"
+  tzok "+14:00 across a year border" "2026-01-01T13:00:00+14:00"
+  tzok "+05:45, the source date to the second" "2025-12-06T11:31:40+05:45"
+  tzok "-00:00 (UTC, RFC 3339 4.3), the source date to the second" "2025-12-06T05:46:40-00:00"
+  tzok "February 29 of a leap year" "2028-02-29T00:00:00Z"
+  bfail "later digits, an earlier instant (+05:45)" "created 2025-12-06T05:45:00, before this release's source date (2025-12-06T05:46:40)" FD_CREATED=2025-12-06T11:30:00+05:45
+  bfail "one second early at +14:00" "created 2025-12-06T05:46:39, before" FD_CREATED=2025-12-06T19:46:39.999999999+14:00
+  bfail "one second early at -07:00" "created 2025-12-06T05:46:39, before" FD_CREATED=2025-12-05T22:46:39-07:00
+  for c in 2026-12-17T11:20:08+5:45 2026-12-17T11:20:08+0545 2026-12-17T11:20:08+05:60 2026-12-17T11:20:08+24:00 \
+    2026-12-17T11:20:08.0123456789Z 2026-12-17T11:20:08.Z 2026-12-17T11:20:08 2026-12-17T11:20:08z 2026-12-17t11:20:08Z \
+    2026-12-17T11:20:08Z+01:00 "2026-12-17T11:20:08Z x" 2026-12-17T24:00:00Z 2026-12-17T11:60:00Z 2026-12-17T11:20:60Z \
+    2026-13-17T11:20:08Z 2026-00-17T11:20:08Z 2026-12-00T11:20:08Z 2026-12-32T11:20:08Z 2027-02-29T11:20:08Z \
+    2100-02-29T11:20:08Z 2026-04-31T11:20:08Z 2026-12-17T11:20:08-07:00:00 "2026-12-17 11:20:08Z" 2026-12-17T11:20:08+07; do
+    bfail "created $c" "its created date ($(printf '%s' "$c" | sed 's/[].[*^$]/\\&/g')) is not an RFC 3339 date and time" "FD_CREATED=$c"
+  done
 
   # --- what a failed build leaves: named, with how to remove it; none of ours ------
   bid="$(hx "$BASEREF")"
