@@ -17,10 +17,11 @@
 #     overwritten);
 #  2. fixtures in a 0700 temp dir (make_fixtures.sh, a working copy whose
 #     own config hides a branch and HEAD from fetches, a repository with no
-#     commits, a symlink, a .git file);
+#     commits, a symlink, a .git file, a shallow and a partial clone, a
+#     name with a space);
 #     `docker compose config -q` on the three compose files;
-#  3. quickstart.sh up --repos; the skipped list names the symlink and the
-#     .git file; `--help` exits 0; the banner names https://127.0.0.1:<port>/,
+#  3. quickstart.sh up --repos; the skipped list names the symlink, the
+#     .git file, the name with a space, and both clones with their remedy; `--help` exits 0; the banner names https://127.0.0.1:<port>/,
 #     the certificate's pin (the one served, and `fingerprint`'s) and one
 #     `claude mcp add lanternfish -- <lfrg> mcp` line, and no http, Bearer
 #     or curl line; plain http to the port gets no HTTP answer; MCP
@@ -521,6 +522,13 @@ git -C "$REPOS/wc" config --add transfer.hideRefs HEAD
 git init -q "$REPOS/empty"
 ln -s alpha.git "$REPOS/link"
 mkdir "$REPOS/gitfile" && printf 'gitdir: /elsewhere\n' >"$REPOS/gitfile/.git"
+# Clones git cannot fetch whole (skipped, with the remedy) and a name the
+# scan refuses (skipped, and every answer says so).
+git clone -q --depth 1 "file://$REPOS/alpha.git" "$REPOS/shallow"
+git clone -q --bare "$REPOS/alpha.git" "$WORK/filtersrc.git"
+git -C "$WORK/filtersrc.git" config uploadpack.allowFilter true
+git clone -q --filter=blob:none "file://$WORK/filtersrc.git" "$REPOS/partial"
+git clone -q "$REPOS/alpha.git" "$REPOS/has space"
 ls "$REPOS"
 
 step "docker compose config -q (every file)"
@@ -552,6 +560,9 @@ record "token printed through run --rm with logging driver none: yes (F18)"
 grep -q "^  open:     $URL/\$" "$WORK/up.out" || fail "up did not print $URL/"
 grep -q '^skipped: link (symlink)$' "$WORK/up.out" || fail "the symlink is not named as skipped"
 grep -q '^skipped: gitfile (git_file)$' "$WORK/up.out" || fail "the .git file is not named as skipped"
+grep -qF 'skipped: shallow (shallow_clone: run `git -C shallow fetch --unshallow`, then up again)' "$WORK/up.out" || fail "the shallow clone is not named with its remedy"
+grep -qF 'skipped: partial (partial_clone: run `git -C partial config --unset remote.origin.promisor`' "$WORK/up.out" || fail "the partial clone is not named with its remedy"
+grep -q '^skipped: has space (name)$' "$WORK/up.out" || fail "the name with a space is not named as skipped"
 grep -q 'configured: 6 repositories' "$WORK/up.out" || fail "configured count"
 grep -q 'indexed: 5 of 6 configured repositories' "$WORK/up.out" || fail "up did not say 5 of 6 are indexed"
 grep -q 'NOT INDEXED: 1 of 6' "$WORK/up.out" && grep -q 'local/empty  git://127.0.0.1:9418/empty/.git' "$WORK/up.out" ||
