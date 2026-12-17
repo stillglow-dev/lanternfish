@@ -140,6 +140,10 @@ run --release "$TMP/good" --throwaway-key container plan9
 check "container: an unknown distribution is refused" 2 "$rc" "$out" "debian or ubuntu"
 run --release "$TMP/good" --throwaway-key host --buildx
 check "host: --buildx (a container's builder) is refused" 2 "$rc" "$out" "--buildx is for container mode"
+run --release "$TMP/good" --throwaway-key host --preload "$TMP/good/MANIFEST"
+check "host: --preload (the nested engine's) is refused" 2 "$rc" "$out" "--preload is for container mode"
+run --release "$TMP/good" --throwaway-key container debian --preload "$TMP/no-such.tar"
+check "container: --preload of a missing file is refused" 2 "$rc" "$out" "--preload: no file"
 run --release "$TMP/no-such" --throwaway-key host
 check "no release directory: refused" 2 "$rc" "$out" "MANIFEST"
 

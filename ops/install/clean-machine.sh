@@ -4,6 +4,7 @@
 #   ops/install/clean-machine.sh --release DIR [KEYS] host [--try]
 #   ops/install/clean-machine.sh --release DIR [KEYS] container debian|ubuntu
 #       [--platform linux/amd64|linux/arm64] [--buildx] [--no-try]
+#       [--preload ARCHIVE]
 #
 # DIR    a release directory: MANIFEST and the files it lists (a workflow
 #        artifact's release/, or release-finish.sh's OUT/release), with
@@ -44,7 +45,11 @@
 #            engine, and so the image the installer picks, stays the
 #            machine's own. The box has no buildx, so --try builds with the
 #            classic builder; --buildx also gives it docker:cli's buildx
-#            plugin, so --try builds with buildx. Every container and volume is named
+#            plugin, so --try builds with buildx. --preload loads ARCHIVE
+#            (`docker save` output, for example an earlier release's
+#            image) into the nested engine before the steps, and checks at
+#            the end that every image it holds is still there with the same
+#            id. Every container and volume is named
 #            lfcm-<pid>-<n>-* and removed at the end; the pulled images
 #            (pinned by digest below) stay.
 #
@@ -65,7 +70,7 @@ UBUNTU=ubuntu:24.04@sha256:71ce974fca8456629225ce15108a7d8907a5a24da3afc1d45936d
 
 die2() { echo "clean-machine.sh: $*" >&2; exit 2; }
 usage() { awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"; }
-REL="" AS="" THROW=0 MODE="" DISTRO="" TRY="" PLATFORM="" BUILDX=0
+REL="" AS="" THROW=0 MODE="" DISTRO="" TRY="" PLATFORM="" BUILDX=0 PRELOAD=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --release) [[ $# -ge 2 ]] || die2 "--release needs a directory"; REL="$2"; shift ;;
@@ -75,6 +80,7 @@ while [[ $# -gt 0 ]]; do
     --no-try) TRY=0 ;;
     --platform) [[ $# -ge 2 ]] || die2 "--platform needs linux/amd64 or linux/arm64"; PLATFORM="$2"; shift ;;
     --buildx) BUILDX=1 ;;
+    --preload) [[ $# -ge 2 ]] || die2 "--preload needs an image archive"; PRELOAD="$2"; shift ;;
     -h|--help) usage; exit 0 ;;
     host) [[ -z "$MODE" ]] || die2 "one mode only"; MODE=host ;;
     container)
@@ -89,6 +95,8 @@ case "$DISTRO" in ''|debian|ubuntu) ;; *) die2 "container: debian or ubuntu, not
 case "$PLATFORM" in ''|linux/amd64|linux/arm64) ;; *) die2 "--platform: linux/amd64 or linux/arm64" ;; esac
 [[ "$MODE" == container || -z "$PLATFORM" ]] || die2 "--platform is for container mode"
 [[ "$MODE" == container || "$BUILDX" == 0 ]] || die2 "--buildx is for container mode"
+[[ "$MODE" == container || -z "$PRELOAD" ]] || die2 "--preload is for container mode"
+[[ -z "$PRELOAD" || -f "$PRELOAD" ]] || die2 "--preload: no file $PRELOAD"
 [[ "$MODE" == host || "$TRY" != 1 ]] || die2 "--try is the default in container mode (--no-try to skip it)"
 [[ "$MODE" == container || "$TRY" != 0 ]] || die2 "--no-try is for container mode (host runs --try only when asked)"
 [[ -n "$TRY" ]] || { if [[ "$MODE" == container ]]; then TRY=1; else TRY=0; fi; }
@@ -251,6 +259,13 @@ for _ in $(seq 1 60); do
 done
 [[ "$up" == 1 ]] || { docker logs "$N-engine" 2>&1 | tail -20 >&2; die2 "the nested Docker engine did not start"; }
 dk exec "$N-engine" chmod 666 /run/lfcm/docker.sock
+pre_ids=""
+if [[ -n "$PRELOAD" ]]; then
+  docker exec -i "$N-engine" docker -H unix:///run/lfcm/docker.sock load <"$PRELOAD" >>"$W/setup.log" 2>&1 ||
+    { tail -10 "$W/setup.log" >&2; die2 "--preload: the nested engine could not load $PRELOAD"; }
+  pre_ids="$(docker exec "$N-engine" docker -H unix:///run/lfcm/docker.sock image ls --no-trunc --format '{{.Repository}}:{{.Tag}} {{.ID}}' | sort)"
+  echo "clean-machine.sh: preloaded into the nested engine: $(echo $pre_ids)"
+fi
 dk run -d --name "$N-www" --network "container:$N-engine" -v "$www:/srv:ro" -v "$W/ca:/ca:ro" \
   -v "$W/server.py:/server.py:ro" "$PY" python3 -I /server.py /srv /ca/cert.pem /ca/key.pem 8443 /tmp/port
 fill 8443
@@ -292,5 +307,14 @@ rc=0
 docker exec -u tester -w /home/tester -e HOME=/home/tester -e PATH=/usr/local/bin:/usr/bin:/bin \
   -e DOCKER_HOST=unix:///run/lfcm/docker.sock -e CURL_CA_BUNDLE=/usr/local/lib/lfcm/ca.pem -e LC_ALL=C \
   "$N-box" sh /usr/local/lib/lfcm/steps.sh https://127.0.0.1:8443 "$V" "$TRY" </dev/null || rc=$?
+if [[ -n "$pre_ids" ]]; then
+  now="$(docker exec "$N-engine" docker -H unix:///run/lfcm/docker.sock image ls --no-trunc --format '{{.Repository}}:{{.Tag}} {{.ID}}' | sort)"
+  if [[ -z "$(comm -23 <(printf '%s\n' "$pre_ids") <(printf '%s\n' "$now"))" ]]; then
+    echo "ok   the preloaded images are still there, with the same ids"
+  else
+    echo "FAIL the preloaded images are still there, with the same ids: $(comm -23 <(printf '%s\n' "$pre_ids") <(printf '%s\n' "$now") | tr '\n' ' ')"
+    rc=1
+  fi
+fi
 [[ "$rc" == 0 ]] || exit 1
 exit 0
