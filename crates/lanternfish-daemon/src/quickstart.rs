@@ -85,8 +85,8 @@ const MAX_PRINTED_SKIPS: usize = 1000;
 /// What `init` prints when it configured a working copy: repositories
 /// nested in one deeper than [`MAX_DEPTH`] are not looked for.
 pub const NESTED_DEPTH_NOTE: &str = "note: repositories nested inside a working copy more than 3 \
-     directory levels below the folder are not found and not counted; run up with --repos \
-     nearer to them to index them";
+     directory levels below the folder are not found and not counted (a submodule there is \
+     counted, as submodule_unreached); run up with --repos nearer to them to index them";
 
 // --------------------------------------------------------------- names
 
@@ -344,8 +344,55 @@ fn strip_comment(line: &str) -> &str {
 /// Comments are stripped; a key may follow its section header on the
 /// same line, as git allows.
 fn config_partial(text: &[u8]) -> Option<Option<String>> {
-    let mut section = String::new();
     let mut found: Option<Option<String>> = None;
+    config_each(text, |section, line| {
+        let lower = line.to_ascii_lowercase();
+        let (key, value) = match lower.split_once('=') {
+            Some((k, v)) => (k.trim().to_string(), v.trim().trim_matches('"').to_string()),
+            None => (lower.clone(), "true".to_string()),
+        };
+        let remote = match key.as_str() {
+            "promisor" if !matches!(value.as_str(), "false" | "no" | "off" | "0" | "") => section
+                .split_once(char::is_whitespace)
+                .filter(|(kind, _)| kind.eq_ignore_ascii_case("remote"))
+                .map(|(_, n)| n.trim().trim_matches('"').to_string()),
+            "partialclone" if !value.is_empty() && section.eq_ignore_ascii_case("extensions") => {
+                // The value is the remote's name (case kept from the line).
+                line.split_once('=')
+                    .map(|(_, v)| v.trim().trim_matches('"').to_string())
+            }
+            _ => return,
+        };
+        let remote = remote.filter(|r| plain_remote(r));
+        found = Some(match found.take() {
+            Some(Some(prev)) if remote.as_ref().is_some_and(|r| *r != prev) => None,
+            Some(prev @ Some(_)) => prev,
+            _ => remote,
+        });
+    });
+    found
+}
+
+/// `core.worktree` of a git config (the last one), unquoted; read with
+/// [`config_each`].
+fn config_worktree(text: &[u8]) -> Option<String> {
+    let mut found = None;
+    config_each(text, |section, line| {
+        if let Some((k, v)) = line.split_once('=')
+            && section.eq_ignore_ascii_case("core")
+            && k.trim().eq_ignore_ascii_case("worktree")
+        {
+            found = Some(v.trim().trim_matches('"').to_string());
+        }
+    });
+    found
+}
+
+/// Every key line of a git config with its section (the text between
+/// `[` and `]`): comments stripped, a key that follows its section header
+/// on the same line included, as git allows. Bounded by the caller's read.
+fn config_each(text: &[u8], mut f: impl FnMut(&str, &str)) {
+    let mut section = String::new();
     for line in text.split(|&b| b == b'\n') {
         let line = String::from_utf8_lossy(line);
         let mut line = strip_comment(&line).trim();
@@ -370,31 +417,10 @@ fn config_partial(text: &[u8]) -> Option<Option<String>> {
                 continue;
             }
         }
-        let lower = line.to_ascii_lowercase();
-        let (key, value) = match lower.split_once('=') {
-            Some((k, v)) => (k.trim().to_string(), v.trim().trim_matches('"').to_string()),
-            None => (lower.clone(), "true".to_string()),
-        };
-        let remote = match key.as_str() {
-            "promisor" if !matches!(value.as_str(), "false" | "no" | "off" | "0" | "") => section
-                .split_once(char::is_whitespace)
-                .filter(|(kind, _)| kind.eq_ignore_ascii_case("remote"))
-                .map(|(_, n)| n.trim().trim_matches('"').to_string()),
-            "partialclone" if !value.is_empty() && section.eq_ignore_ascii_case("extensions") => {
-                // The value is the remote's name (case kept from the line).
-                line.split_once('=')
-                    .map(|(_, v)| v.trim().trim_matches('"').to_string())
-            }
-            _ => continue,
-        };
-        let remote = remote.filter(|r| plain_remote(r));
-        found = Some(match found {
-            Some(Some(prev)) if remote.as_ref().is_some_and(|r| *r != prev) => None,
-            Some(prev @ Some(_)) => prev,
-            _ => remote,
-        });
+        if !line.is_empty() {
+            f(&section, line);
+        }
     }
-    found
 }
 
 // ------------------------------------------------- detached HEAD (R175)
@@ -668,6 +694,8 @@ pub fn counts_as_unsearched(reason: &str) -> bool {
             | "submodule_unreached"
             | "symlink_to_repo"
             | "detached_head"
+            | "submodule_name"
+            | "submodule_of_skipped"
     )
 }
 
@@ -747,9 +775,19 @@ pub fn skip_remedy(k: &ScanSkip, host_root: Option<&str>) -> Option<String> {
             .into(),
         "submodule_unreached" => "a submodule's repository the scan did not reach (more than 3 \
                                   levels below the folder, or not checked out): run up with \
-                                  --repos nearer to it, check it out (git submodule update), or \
-                                  remove its directory under .git/modules if it is no longer \
-                                  used, then up again"
+                                  --repos nearer to it, check it out with `git submodule update \
+                                  --init --recursive` in its superproject, or remove its \
+                                  directory under .git/modules if it is no longer used, then up \
+                                  again"
+            .into(),
+        "submodule_name" => "a submodule whose name (in .gitmodules, and its directory under \
+                             the superproject's .git/modules) the quick start cannot index: \
+                             renaming its directory does not help; clone its repository beside \
+                             the others under a name of letters, digits, '.', '_' and '-', then \
+                             up again"
+            .into(),
+        "submodule_of_skipped" => "a submodule of a repository the scan skipped (named in this \
+                                   list): apply that repository's remedy, then up again"
             .into(),
         "symlink_to_repo" => "it points to a repository in the folder that the scan did not \
                               take (more than 3 levels below the folder, inside a working \
@@ -810,6 +848,35 @@ fn lexical_under(
     Some(out)
 }
 
+/// A symlink's `target`, seen from the directory `base` (raw components
+/// below the root, no symlink among them), as components to resolve left
+/// to right ([`resolve_target`]): `..` is kept (as the component `..`,
+/// which no directory entry can be), so that one after a link applies to
+/// the link's target, as the kernel does (review 2 L3). `None` when an
+/// absolute target is not under the root.
+fn link_parts(
+    root: &[PathBuf],
+    base: &[std::ffi::OsString],
+    target: &Path,
+) -> Option<Vec<std::ffi::OsString>> {
+    use std::path::Component;
+    let (mut out, rest): (Vec<std::ffi::OsString>, &Path) = if target.is_absolute() {
+        let rest = root.iter().find_map(|r| target.strip_prefix(r).ok())?;
+        (Vec::new(), rest)
+    } else {
+        (base.to_vec(), target)
+    };
+    for c in rest.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => out.push("..".into()),
+            Component::Normal(n) => out.push(n.to_os_string()),
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(out)
+}
+
 /// The escaped `/`-joined form of raw components (as taken repositories'
 /// `git_dir`).
 fn rel_string(parts: &[std::ffi::OsString]) -> String {
@@ -857,8 +924,13 @@ enum GitFileIs {
     /// its `gitdir` points back at this `.git` file.
     Worktree(Vec<std::ffi::OsString>),
     /// A submodule: its git directory (raw) is `<g>/modules/<…>` for a git
-    /// directory `g` taken so far, and has a repository's shape.
+    /// directory `g` taken so far, this directory is below `g`'s working
+    /// tree, the git directory has a repository's shape, and its config's
+    /// `core.worktree` resolves back to this directory.
     Submodule(Vec<std::ffi::OsString>),
+    /// `<g>/modules/<…>` for a git directory `g` the scan named and did not
+    /// take: fixing that repository is the remedy.
+    OfSkipped,
     Other,
 }
 
@@ -869,7 +941,8 @@ fn git_file_is(
     roots: &[PathBuf],
     dir: &[std::ffi::OsString],
     file: &Path,
-    taken_git: &BTreeSet<Vec<std::ffi::OsString>>,
+    taken_git: &BTreeMap<Vec<std::ffi::OsString>, Vec<std::ffi::OsString>>,
+    skipped_git: &BTreeSet<Vec<std::ffi::OsString>>,
 ) -> GitFileIs {
     let Some(parts) =
         git_file_path(file, "gitdir:").and_then(|t| lexical_under(roots, dir, Path::new(&t)))
@@ -890,11 +963,30 @@ fn git_file_is(
             GitFileIs::Other
         };
     }
-    let owner =
-        (0..n).find(|&i| parts[i] == "modules" && i + 1 < n && taken_git.contains(&parts[..i]));
-    if owner.is_some() && under_root(root, &parts).is_some_and(|p| repo_shape(&p).unwrap_or(false))
-    {
-        return GitFileIs::Submodule(parts);
+    let owner = (0..n).find_map(|i| {
+        (parts[i] == "modules" && i + 1 < n)
+            .then(|| taken_git.get(&parts[..i]))
+            .flatten()
+    });
+    if let Some(wt) = owner {
+        // Below its owner's working tree, a repository, and its config's
+        // `core.worktree` (relative to the git directory) names this
+        // directory: a copy of the checkout, or a stray `.git` file, is not
+        // believed (review 2 L1).
+        let below = dir.len() > wt.len() && dir.starts_with(wt);
+        let git = under_root(root, &parts).filter(|p| repo_shape(p).unwrap_or(false));
+        let back = git
+            .as_ref()
+            .and_then(|p| read_small(&p.join("config"), MAX_CONFIG_BYTES))
+            .and_then(|c| config_worktree(&c))
+            .and_then(|t| lexical_under(roots, &parts, Path::new(&t)));
+        if below && back.as_deref() == Some(dir) {
+            return GitFileIs::Submodule(parts);
+        }
+        return GitFileIs::Other;
+    }
+    if (0..n).any(|i| parts[i] == "modules" && i + 1 < n && skipped_git.contains(&parts[..i])) {
+        return GitFileIs::OfSkipped;
     }
     GitFileIs::Other
 }
@@ -979,6 +1071,15 @@ fn resolve_target(root: &Path, roots: &[PathBuf], start: Vec<std::ffi::OsString>
     let mut at = root.to_path_buf();
     let mut hops = 0;
     while let Some(c) = todo.pop_front() {
+        if c == ".." {
+            // The parent of what is resolved so far: leaving the root
+            // cannot be told.
+            if done.pop().is_none() {
+                return Target::Unknown;
+            }
+            at = done.iter().fold(root.to_path_buf(), |p, c| p.join(c));
+            continue;
+        }
         let p = at.join(&c);
         let Ok(m) = lstat(&p) else {
             return Target::Unknown;
@@ -988,7 +1089,7 @@ fn resolve_target(root: &Path, roots: &[PathBuf], start: Vec<std::ffi::OsString>
             let Some(parts) = (hops <= MAX_LINK_HOPS)
                 .then(|| fs::read_link(&p).ok())
                 .flatten()
-                .and_then(|t| lexical_under(roots, &done, &t))
+                .and_then(|t| link_parts(roots, &done, &t))
             else {
                 return Target::Unknown;
             };
@@ -1022,8 +1123,11 @@ struct Walk<'a> {
     visited: BTreeSet<Vec<std::ffi::OsString>>,
     /// Taken repositories' directories and git directories.
     taken: BTreeSet<Vec<std::ffi::OsString>>,
-    /// Taken repositories' git directories.
-    taken_git: BTreeSet<Vec<std::ffi::OsString>>,
+    /// Taken repositories' git directories, with their working trees
+    /// (bare: the repository itself).
+    taken_git: BTreeMap<Vec<std::ffi::OsString>, Vec<std::ffi::OsString>>,
+    /// Git directories of repositories the scan named and did not take.
+    skipped_git: BTreeSet<Vec<std::ffi::OsString>>,
     /// Submodule git directories the walk reached, taken or not.
     reached: BTreeSet<Vec<std::ffi::OsString>>,
     /// Taken working copies' `.git` directories (not submodules'): their
@@ -1060,16 +1164,20 @@ impl Walk<'_> {
         refused: bool,
         root: bool,
     ) {
-        let refused = refused
-            || git.len() > MAX_GIT_DIR_SEGMENTS
+        let git_refused = git.len() > MAX_GIT_DIR_SEGMENTS
             || git
                 .iter()
                 .any(|s| s != ".git" && !valid_segment(s.as_bytes()));
-        if refused {
-            return self.skip_as(path, "name", root);
+        if refused || git_refused {
+            self.skipped_git.insert(git);
+            // A path the quick start can index with a git directory it
+            // cannot: a submodule's name (review 2 L2).
+            let why = if refused { "name" } else { "submodule_name" };
+            return self.skip_as(path, why, root);
         }
         let git_fs = git.iter().fold(self.root.to_path_buf(), |p, c| p.join(c));
         if let Some((why, remote)) = clone_kind(&git_fs) {
+            self.skipped_git.insert(git);
             self.rep.skipped.push(ScanSkip {
                 path,
                 reason: why.into(),
@@ -1095,9 +1203,9 @@ impl Walk<'_> {
         if !bare && git.last().is_some_and(|c| c == ".git") {
             self.owners.push(git.clone());
         }
-        self.taken.insert(raw);
+        self.taken.insert(raw.clone());
         self.taken.insert(git.clone());
-        self.taken_git.insert(git);
+        self.taken_git.insert(git, raw);
     }
 }
 
@@ -1158,7 +1266,8 @@ pub fn scan_with(
         found: 0,
         visited: BTreeSet::new(),
         taken: BTreeSet::new(),
-        taken_git: BTreeSet::new(),
+        taken_git: BTreeMap::new(),
+        skipped_git: BTreeSet::new(),
         reached: BTreeSet::new(),
         owners: Vec::new(),
         later: Vec::new(),
@@ -1187,7 +1296,14 @@ pub fn scan_with(
             true
         }
         Kind::GitFile => {
-            let what = git_file_is(root, &roots, &[], &root.join(".git"), &w.taken_git);
+            let what = git_file_is(
+                root,
+                &roots,
+                &[],
+                &root.join(".git"),
+                &w.taken_git,
+                &w.skipped_git,
+            );
             match what {
                 GitFileIs::Worktree(main) => {
                     w.later(shown, "git_file", true, Later::Worktree(main))
@@ -1199,7 +1315,7 @@ pub fn scan_with(
         Kind::GitSymlink => {
             let t = fs::read_link(root.join(".git"))
                 .ok()
-                .and_then(|t| lexical_under(&roots, &[], &t));
+                .and_then(|t| link_parts(&roots, &[], &t));
             w.later(shown, "symlink", true, Later::Link(t, false));
             true
         }
@@ -1255,7 +1371,7 @@ pub fn scan_with(
             if *is_link {
                 let t = fs::read_link(&child)
                     .ok()
-                    .and_then(|t| lexical_under(&roots, &d.raw, &t));
+                    .and_then(|t| link_parts(&roots, &d.raw, &t));
                 w.later(path, "symlink", false, Later::Link(t, d.in_wc));
                 continue;
             }
@@ -1268,7 +1384,14 @@ pub fn scan_with(
                 }
             };
             let gf = if kind == Kind::GitFile {
-                match git_file_is(root, &roots, &raw, &child.join(".git"), &w.taken_git) {
+                match git_file_is(
+                    root,
+                    &roots,
+                    &raw,
+                    &child.join(".git"),
+                    &w.taken_git,
+                    &w.skipped_git,
+                ) {
                     GitFileIs::Submodule(g) if w.reached.contains(&g) => GitFileIs::Other,
                     x => x,
                 }
@@ -1331,6 +1454,7 @@ pub fn scan_with(
                         GitFileIs::Worktree(main) if !refused => {
                             w.later(path, "git_file", false, Later::Worktree(main));
                         }
+                        GitFileIs::OfSkipped => w.skip(path, "submodule_of_skipped"),
                         _ => w.skip(path, "git_file"),
                     }
                     if deeper {
@@ -1340,7 +1464,7 @@ pub fn scan_with(
                 Kind::GitSymlink => {
                     let t = fs::read_link(child.join(".git"))
                         .ok()
-                        .and_then(|t| lexical_under(&roots, &raw, &t));
+                        .and_then(|t| link_parts(&roots, &raw, &t));
                     w.later(path, "symlink", false, Later::Link(t, d.in_wc));
                     if deeper {
                         descend.push(wc_dir(raw));
@@ -1392,7 +1516,7 @@ pub fn scan_with(
             let (mut budget, mut found) = (MAX_MODULE_DIRS, Vec::new());
             let whole = module_dirs(&p, &m, &mut budget, &mut found);
             for g in found {
-                if !w.reached.contains(&g) && !w.taken_git.contains(&g) {
+                if !w.reached.contains(&g) && !w.taken_git.contains_key(&g) {
                     w.skip(rel_string(&g), "submodule_unreached");
                 }
             }
@@ -1408,7 +1532,7 @@ pub fn scan_with(
     for (i, what) in std::mem::take(&mut w.later) {
         match what {
             Later::Worktree(main) => {
-                if w.taken_git.contains(&main) {
+                if w.taken_git.contains_key(&main) {
                     drop.insert(i);
                 }
             }
@@ -5512,5 +5636,134 @@ mod tests {
         );
         assert!(r.repos.iter().all(|x| x.path != "other/lib"), "{r:?}");
         assert!(r.repos.iter().any(|x| x.path == "super/lib"), "{r:?}");
+    }
+
+    // ------------------------------------ R175 round 5: the review's LOWs
+
+    /// Review 2 L1: a submodule is believed only when its git directory's
+    /// `core.worktree` points back at the directory and that directory is
+    /// below its superproject: a copy of the checkout, or a `.git` file
+    /// elsewhere naming the same git directory, counts (`git_file`) even
+    /// when the walk meets it first, and the real checkout is taken.
+    #[test]
+    fn a_submodule_is_believed_only_when_it_points_back() {
+        let d = tempfile::tempdir().unwrap();
+        let (_, sup) = superproject(d.path());
+        let t = d.path().join("tree");
+        let at = |p: &str| t.join(p).to_str().unwrap().to_string();
+        git(
+            d.path(),
+            &["clone", "-q", "--recurse-submodules", &sup, &at("super")],
+        );
+        // A copy, met before `lib` by name order.
+        let out = std::process::Command::new("cp")
+            .args(["-R", &at("super/lib"), &at("super/backup")])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        // A `.git` file outside the superproject, met before it.
+        fs::create_dir(t.join("aaa")).unwrap();
+        fs::write(t.join("aaa/.git"), "gitdir: ../super/.git/modules/lib\n").unwrap();
+        let r = scan(&t, None).unwrap();
+        for p in ["super/backup", "aaa"] {
+            assert_eq!(
+                skip_of(&r, p).map(|k| k.reason.as_str()),
+                Some("git_file"),
+                "{p}: {r:?}"
+            );
+        }
+        let taken: Vec<(&str, &str)> = r
+            .repos
+            .iter()
+            .map(|x| (x.path.as_str(), x.git_dir.as_str()))
+            .collect();
+        assert_eq!(
+            taken,
+            [("super", "super/.git"), ("super/lib", "super/.git/modules/lib")]
+        );
+    }
+
+    /// Review 2 L2: each case gets the remedy that fixes it. A submodule
+    /// whose name (not its path) is refused: `submodule_name`. A submodule
+    /// of a superproject the scan skipped: `submodule_of_skipped`, pointing
+    /// at that one's remedy. `submodule_unreached` names the recursive
+    /// update.
+    #[test]
+    fn submodule_remedies_name_what_fixes_them() {
+        let d = tempfile::tempdir().unwrap();
+        let (lib, sup) = superproject(d.path());
+        let s = sup.strip_prefix("file://").unwrap();
+        git(
+            d.path(),
+            &["-C", s, "submodule", "add", "-q", "--name", "bad name", &lib, "lib2"],
+        );
+        git(d.path(), &["-C", s, "commit", "-qm", "named"]);
+        let t = d.path().join("tree");
+        let at = |p: &str| t.join(p).to_str().unwrap().to_string();
+        git(
+            d.path(),
+            &["clone", "-q", "--recurse-submodules", &sup, &at("super")],
+        );
+        git(
+            d.path(),
+            &[
+                "clone",
+                "-q",
+                "--depth",
+                "1",
+                "--recurse-submodules",
+                &sup,
+                &at("shallow"),
+            ],
+        );
+        let r = scan(&t, None).unwrap();
+        let reason = |p: &str| skip_of(&r, p).map(|k| k.reason.clone());
+        assert_eq!(reason("super/lib2").as_deref(), Some("submodule_name"), "{r:?}");
+        assert_eq!(reason("shallow").as_deref(), Some("shallow_clone"), "{r:?}");
+        for p in ["shallow/lib", "shallow/lib2"] {
+            assert_eq!(reason(p).as_deref(), Some("submodule_of_skipped"), "{p}: {r:?}");
+        }
+        for why in ["submodule_name", "submodule_of_skipped"] {
+            assert!(counts_as_unsearched(why), "{why}");
+        }
+        let rem = |p: &str| skip_remedy(skip_of(&r, p).unwrap(), None).unwrap();
+        assert!(rem("super/lib2").contains(".gitmodules"), "{}", rem("super/lib2"));
+        assert!(rem("shallow/lib").contains("that repository's remedy"));
+        let k = ScanSkip {
+            path: "super/.git/modules/x".into(),
+            reason: "submodule_unreached".into(),
+            unvisited: None,
+            remote: None,
+            root: false,
+        };
+        assert!(
+            skip_remedy(&k, None)
+                .unwrap()
+                .contains("git submodule update --init --recursive")
+        );
+    }
+
+    /// Review 2 L3: a symlink's target is resolved left to right, as the
+    /// kernel does: `..` after a link applies to the link's target.
+    #[test]
+    fn symlink_targets_resolve_dot_dot_after_links() {
+        let d = tempfile::tempdir().unwrap();
+        let t = d.path().join("t");
+        let wc = t.join("wc");
+        fs::create_dir_all(wc.join("a/b/c")).unwrap();
+        mkrepo(&wc, false);
+        mkrepo(&wc.join("a/b/deep"), false);
+        std::os::unix::fs::symlink("wc/a/b/c", t.join("alias")).unwrap();
+        std::os::unix::fs::symlink("alias/../deep", t.join("viadotdot")).unwrap();
+        let r = scan(&t, None).unwrap();
+        assert_eq!(
+            skip_of(&r, "viadotdot").map(|k| k.reason.as_str()),
+            Some("symlink_to_repo"),
+            "{r:?}"
+        );
+        // `..` past the root cannot be told.
+        std::os::unix::fs::symlink("../../outside", t.join("up")).unwrap();
+        let r = scan(&t, None).unwrap();
+        assert_eq!(skip_of(&r, "up").map(|k| k.reason.as_str()), Some("symlink"));
     }
 }
