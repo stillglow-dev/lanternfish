@@ -5,6 +5,7 @@
 
 pub mod peer;
 pub mod serve;
+pub mod session;
 
 /// `s` escaped for HTML text and attribute values.
 pub(crate) fn html_escape(s: &str) -> String {

@@ -174,3 +174,297 @@ pub fn pinned(server: &str, pin: &str, timeout: Duration) -> HttpTransport {
     )
     .unwrap()
 }
+
+// ------------------------------------------------------------ the real UI
+
+/// A TLS terminator on 127.0.0.1 that passes bytes unchanged to a
+/// backend, whose certificate and backend a test can swap. It records the
+/// plaintext the client sent.
+pub struct Term {
+    pub port: u16,
+    pub config: Arc<Mutex<Arc<rustls::ServerConfig>>>,
+    /// The backend's address, and a generation that closes connections to
+    /// an older backend.
+    pub backend: Arc<Mutex<(String, u64)>>,
+    /// Every byte clients sent, decrypted.
+    pub plain: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Term {
+    pub fn url(&self) -> String {
+        format!("https://127.0.0.1:{}", self.port)
+    }
+    pub fn swap_backend(&self, addr: &str) {
+        let mut b = self.backend.lock().unwrap();
+        b.0 = addr.to_string();
+        b.1 += 1;
+    }
+    pub fn plain_text(&self) -> String {
+        String::from_utf8_lossy(&self.plain.lock().unwrap()).into_owned()
+    }
+    pub fn count(&self, needle: &str) -> usize {
+        self.plain_text().matches(needle).count()
+    }
+}
+
+pub fn terminator(cert: &Cert) -> Term {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let config = Arc::new(Mutex::new(server_config(cert)));
+    let backend = Arc::new(Mutex::new((String::new(), 0u64)));
+    let plain = Arc::new(Mutex::new(Vec::new()));
+    let (c2, b2, p2) = (config.clone(), backend.clone(), plain.clone());
+    std::thread::spawn(move || {
+        for tcp in l.incoming() {
+            let Ok(tcp) = tcp else { continue };
+            let (cfg, b, p) = (c2.lock().unwrap().clone(), b2.clone(), p2.clone());
+            std::thread::spawn(move || pipe(tcp, cfg, &b, &p));
+        }
+    });
+    Term {
+        port,
+        config,
+        backend,
+        plain,
+    }
+}
+
+fn quiet(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
+}
+
+fn pipe(
+    tcp: TcpStream,
+    cfg: Arc<rustls::ServerConfig>,
+    backend: &Mutex<(String, u64)>,
+    plain: &Mutex<Vec<u8>>,
+) {
+    let (addr, generation) = backend.lock().unwrap().clone();
+    let tick = Some(Duration::from_millis(3));
+    tcp.set_read_timeout(tick).unwrap();
+    let Ok(conn) = rustls::ServerConnection::new(cfg) else {
+        return;
+    };
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
+    let mut back: Option<TcpStream> = None;
+    let mut buf = vec![0u8; 64 << 10];
+    loop {
+        if backend.lock().unwrap().1 != generation {
+            tls.conn.send_close_notify();
+            let _ = tls.flush();
+            let _ = tls.sock.shutdown(std::net::Shutdown::Both);
+            return;
+        }
+        match tls.read(&mut buf) {
+            Ok(0) => return,
+            Ok(n) => {
+                plain.lock().unwrap().extend_from_slice(&buf[..n]);
+                if back.is_none() {
+                    let Ok(b) = TcpStream::connect(&addr) else {
+                        return;
+                    };
+                    b.set_read_timeout(tick).unwrap();
+                    back = Some(b);
+                }
+                if back.as_mut().unwrap().write_all(&buf[..n]).is_err() {
+                    return;
+                }
+            }
+            Err(e) if quiet(&e) => {}
+            Err(_) => return,
+        }
+        if let Some(b) = back.as_mut() {
+            match b.read(&mut buf) {
+                Ok(0) => {
+                    tls.conn.send_close_notify();
+                    let _ = tls.flush();
+                    return;
+                }
+                Ok(n) => {
+                    // Write whole, whatever the socket's read timeout.
+                    let mut at = 0;
+                    while at < n {
+                        match tls.write(&buf[at..n]) {
+                            Ok(k) => at += k,
+                            Err(e) if quiet(&e) => {}
+                            Err(_) => return,
+                        }
+                    }
+                    loop {
+                        match tls.flush() {
+                            Ok(()) => break,
+                            Err(e) if quiet(&e) => {}
+                            Err(_) => return,
+                        }
+                    }
+                }
+                Err(e) if quiet(&e) => {}
+                Err(_) => return,
+            }
+        }
+    }
+}
+
+/// A client home: `XDG_CONFIG_HOME` with a pinned `client.toml` for
+/// `server` and a bound token file.
+pub struct Home {
+    pub dir: tempfile::TempDir,
+    pub server: String,
+    pub pin: String,
+}
+
+impl Home {
+    pub fn config(&self) -> std::path::PathBuf {
+        self.dir.path().join("config").join("lanternfish")
+    }
+    pub fn token_file(&self) -> std::path::PathBuf {
+        self.config().join("token")
+    }
+    pub fn vars(&self) -> Vec<(String, String)> {
+        vec![
+            (
+                "XDG_CONFIG_HOME".into(),
+                self.dir.path().join("config").display().to_string(),
+            ),
+            ("HOME".into(), self.dir.path().display().to_string()),
+        ]
+    }
+    pub fn env(&self) -> lanternfish_client::open::session::Env {
+        let v = self.vars();
+        let r: Vec<(&str, &str)> = v.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        lanternfish_client::open::session::Env::from_vars(&r)
+    }
+    /// Write the token file (bound to this server and pin) in place, by
+    /// rename.
+    pub fn write_token(&self, token: &str) {
+        let text = format!(
+            "{token}\n{}\n",
+            lanternfish_client::auth::binding_line(&self.server, &self.pin)
+        );
+        write_private(&self.token_file(), text.as_bytes());
+    }
+    pub fn write_toml(&self, server: &str, pin: &str) {
+        let t = format!(
+            "server = \"{server}\"\ntoken_file = \"{}\"\npin = \"{pin}\"\n",
+            self.token_file().display()
+        );
+        write_private(&self.config().join("client.toml"), t.as_bytes());
+    }
+}
+
+pub fn write_private(p: &std::path::Path, b: &[u8]) {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = p.with_extension("tmp");
+    std::fs::write(&tmp, b).unwrap();
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::rename(&tmp, p).unwrap();
+}
+
+pub fn home(server: &str, pin: &str, token: &str) -> Home {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let h = Home {
+        dir,
+        server: server.to_string(),
+        pin: pin.to_string(),
+    };
+    std::fs::create_dir_all(h.config()).unwrap();
+    for d in [h.dir.path().join("config"), h.config()] {
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    h.write_token(token);
+    h.write_toml(server, pin);
+    h
+}
+
+// ------------------------------------------------------------ the browser
+
+/// Send `raw` to `addr` and read everything back.
+pub fn send_to(addr: &str, raw: &[u8]) -> Vec<u8> {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+    let _ = s.write_all(raw);
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    out
+}
+
+#[derive(Debug, Clone)]
+pub struct Resp {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    pub raw: Vec<u8>,
+}
+
+impl Resp {
+    pub fn header(&self, n: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k == n)
+            .map(|(_, v)| v.as_str())
+    }
+    pub fn all(&self, n: &str) -> Vec<&str> {
+        self.headers
+            .iter()
+            .filter(|(k, _)| k == n)
+            .map(|(_, v)| v.as_str())
+            .collect()
+    }
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+    pub fn titled(&self, title: &str) -> bool {
+        self.text()
+            .contains(&format!("<title>lfrg open: {title}</title>"))
+    }
+}
+
+pub fn parse(raw: Vec<u8>) -> Resp {
+    let end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or_else(|| panic!("no head in {:?}", String::from_utf8_lossy(&raw)))
+        + 4;
+    let head = String::from_utf8_lossy(&raw[..end - 4]).into_owned();
+    let mut lines = head.split("\r\n");
+    let status = lines
+        .next()
+        .unwrap()
+        .split(' ')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let headers = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
+    Resp {
+        status,
+        headers,
+        body: raw[end..].to_vec(),
+        raw: raw.clone(),
+    }
+}
+
+/// The page with every form field `csrf` value replaced (it is masked
+/// afresh on every render).
+pub fn unmasked(b: &[u8]) -> String {
+    let s = String::from_utf8_lossy(b).into_owned();
+    let pat = "name=\"csrf\" value=\"";
+    let mut out = String::new();
+    let mut rest = s.as_str();
+    while let Some(i) = rest.find(pat) {
+        out.push_str(&rest[..i + pat.len()]);
+        rest = &rest[i + pat.len()..];
+        let j = rest.find('"').unwrap_or(rest.len());
+        out.push_str("CSRF");
+        rest = &rest[j..];
+    }
+    out.push_str(rest);
+    out
+}
