@@ -1262,6 +1262,31 @@ fn open_reports_only_refusals_of_open_connections() {
     assert_eq!(*r.notices.lock().unwrap(), vec![Notice::Refused]);
 }
 
+/// A refused program that has sent bytes is reported, also when it has
+/// closed its connection since.
+#[test]
+fn open_reports_a_refused_connection_that_sent_bytes() {
+    let (tx, called) = std::sync::mpsc::channel();
+    let (open_gate, gate) = std::sync::mpsc::channel();
+    let look = Arc::new(Reported {
+        verdict: Verdict::None,
+        called: Mutex::new(tx),
+        gate: Mutex::new(Some(gate)),
+    });
+    let r = run_with(look, |_| Ok(page(200, "x")));
+    let mut s = TcpStream::connect(format!("127.0.0.1:{}", r.port)).unwrap();
+    called.recv_timeout(Duration::from_secs(5)).unwrap();
+    write!(s, "GET / HTTP/1.1\r\nhost: {}\r\n\r\n", r.host()).unwrap();
+    drop(s);
+    std::thread::sleep(Duration::from_millis(200));
+    open_gate.send(()).unwrap();
+    let t0 = Instant::now();
+    while r.notices.lock().unwrap().is_empty() && t0.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(*r.notices.lock().unwrap(), vec![Notice::Refused]);
+}
+
 /// After its answer a connection keeps reading what the client still
 /// sends for two seconds in all, not two seconds per byte.
 #[test]
