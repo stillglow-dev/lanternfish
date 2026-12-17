@@ -29,8 +29,9 @@ cat >"$T/bin/docker" <<'EOF'
 # quick-start TLS label's value), conf (the conf volume exists), container
 # (the daemon's container exists), running, cert (init prints
 # "certificate: <cert>"), composev (the version Compose reports;
-# default 2.40.3), v6refuse (a publish on [::1] fails), held (the
-# port is held: compose up fails as Docker does). Every call is logged to
+# default 2.40.3), v6refuse (a publish on [::1] fails), upfail (a
+# number: that many next ups fail for another reason, whatever the
+# files), held (the port is held: compose up fails as Docker does). Every call is logged to
 # $FAKE/calls, one line each.
 printf '%s\n' "$*" >>"$FAKE/calls"
 if [[ "${1:-}" == compose ]]; then
@@ -83,6 +84,12 @@ if [[ "${1:-}" == compose ]]; then
     up)
       if [[ -e "$FAKE/held" ]]; then
         echo "Error response from daemon: ports are not available: exposing port TCP $(cat "$FAKE/held") -> 127.0.0.1:0: listen tcp4 $(cat "$FAKE/held"): bind: address already in use" >&2
+        exit 1
+      fi
+      n="$(cat "$FAKE/upfail" 2>/dev/null || echo 0)"
+      if ((n > 0)); then
+        echo $((n - 1)) >"$FAKE/upfail"
+        echo "dependency failed to start: container qs-test-net-1 is unhealthy" >&2
         exit 1
       fi
       if [[ -e "$FAKE/v6refuse" && "$files" == *compose.v6.yaml* ]]; then
@@ -599,6 +606,52 @@ check "v6: the note" $?
 rm -f "$d/fake/running" "$d/fake/calls"
 run "$d" start
 ! v6_in_up "$d" && ! has "$d/out" "cannot publish on [::1]"; check "v6: the next start leaves it off and says nothing" $?
+ups() { grep -cE ' up -d ' "$1/fake/calls"; }
+[[ "$(cat "$d/state/qs-test/v6" 2>/dev/null)" == off && "$(ups "$d")" == 1 ]]; check "v6: one start, still off" $?
+
+# Off is kept only when [::1] fails twice and 127.0.0.1 alone works
+# between and after: with [::1], without, with [::1] again, without.
+d="$(new v6-refused-order)"
+solo_state "$d"
+: >"$d/fake/v6"; : >"$d/fake/v6refuse"
+run "$d" start
+[[ "$(ups "$d")" == 4 ]] && v6_in_up "$d" 1 && ! v6_in_up "$d" 2 && v6_in_up "$d" 3 && ! v6_in_up "$d" 4
+check "v6: off is kept after [::1] failed again once 127.0.0.1 alone worked" $? "$(grep -E ' up -d ' "$d/fake/calls")"
+
+# A start that fails once for another reason (a check not healthy yet)
+# is no reason to drop [::1]: it is tried again with [::1], works, and
+# nothing is kept.
+d="$(new v6-transient)"
+solo_state "$d"
+: >"$d/fake/v6"; echo 1 >"$d/fake/upfail"
+run "$d" start
+[[ "$(cat "$d/rc")" == 0 ]]; check "v6: a start that failed once for another reason still starts" $? "$(tail -3 "$d/out")"
+[[ ! -e "$d/state/qs-test/v6" ]]; check "v6: a failure of another kind keeps nothing" $?
+! has "$d/out" "cannot publish on [::1]"; check "v6: and says nothing about [::1]" $?
+v6_in_up "$d" "$(ups "$d")"; check "v6: the start that worked has [::1]" $? "$(grep -E ' up -d ' "$d/fake/calls")"
+has "$d/out" "qs-test-net-1 is unhealthy"; check "v6: the failure is shown as it is" $?
+
+# Failing with and without [::1]: reported as itself, nothing kept.
+d="$(new v6-fails)"
+solo_state "$d"
+: >"$d/fake/v6"; echo 9 >"$d/fake/upfail"
+run "$d" start
+[[ "$(cat "$d/rc")" == 1 ]] && has "$d/out" "the containers did not start, with or without [::1] (above)"; check "v6: a start failing either way fails" $? "$(tail -3 "$d/out")"
+[[ ! -e "$d/state/qs-test/v6" ]] && ! has "$d/out" "cannot publish on [::1]"; check "v6: and keeps nothing" $?
+[[ "$(ups "$d")" == 2 ]]; check "v6: two starts, then it stops" $? "$(grep -E ' up -d ' "$d/fake/calls")"
+
+# Kept by mistake (an engine that can publish [::1] now, or an earlier
+# start): up tries [::1] again and keeps nothing when it works; start
+# keeps to 127.0.0.1.
+d="$(new v6-recover)"
+solo_state "$d"
+: >"$d/fake/v6"; printf 'off\n' >"$d/state/qs-test/v6"
+run "$d" start
+! v6_in_up "$d"; check "v6: start keeps a kept off" $?
+rm -f "$d/fake/running" "$d/fake/calls"
+run "$d" up --url "$URL" --port 47765
+[[ "$(cat "$d/rc")" == 0 ]] && v6_in_up "$d" && [[ "$(ups "$d")" == 1 ]]; check "v6: up tries [::1] again" $? "$(tail -3 "$d/out")"
+[[ ! -e "$d/state/qs-test/v6" ]]; check "v6: up clears off when [::1] works" $?
 
 # A port held by another program, as the engine reports it: named, no fallback.
 for a in '[::1]' 127.0.0.1; do

@@ -419,7 +419,7 @@ RUNPULL=()
 
 # Solo, on a host with an IPv6 loopback: compose.v6.yaml publishes the
 # port on [::1] too, unless this engine could not (V6=off is kept in the
-# state directory, see bring_up). Team: never (compose.team.yaml replaces
+# state directory, see solo_compose_up; up tries [::1] again). Team: never (compose.team.yaml replaces
 # the published port).
 V6=0
 setup_compose() {
@@ -786,33 +786,49 @@ bring_up() {
 
 # Solo `compose up`. A port held by another program is named (the address
 # from the engine's message). When the [::1] publish was asked for and the
-# engine refused the start for any other reason, try once more on
-# 127.0.0.1 alone: if that works, this engine cannot publish on [::1], and
-# that is kept (V6=off) and said once.
+# start failed for another reason, [::1] is dropped only when the starts
+# themselves show that it is what fails, whatever the engine's words: the
+# same start works on 127.0.0.1 alone and then fails again with [::1].
+# Only then is that kept (V6=off, said once; `up` tries [::1] again). Any
+# other failure is reported as itself, and nothing is kept.
 solo_compose_up() {
+  local with=("${FILES[@]}")
+  solo_up_once && return 0
+  ((V6 == 1)) || die "the containers did not start (above); see: $ME logs"
+  FILES=("${with[@]:0:${#with[@]}-2}")
+  say "== starting on 127.0.0.1 alone, to see whether the [::1] publish is what failed"
+  solo_up_once || die "the containers did not start, with or without [::1] (above); see: $ME logs"
+  FILES=("${with[@]}")
+  say "== that worked; starting with [::1] again"
+  if solo_up_once; then
+    say "the start with [::1] worked this time; the failure above was not the [::1] publish"
+    return 0
+  fi
+  FILES=("${with[@]:0:${#with[@]}-2}")
+  V6=0
+  say "== starting on 127.0.0.1 alone"
+  solo_up_once || die "the containers did not start (above); see: $ME logs"
+  printf 'off\n' >"$STATE/v6"
+  say "this Docker engine cannot publish on [::1]; the quick start listens on 127.0.0.1 only (use https://127.0.0.1:$PORT/, not localhost). $ME up tries [::1] again."
+}
+
+# One solo `compose up`: its messages shown, a held port named (that
+# ends the script); the status is compose's.
+solo_up_once() {
   local err="$STATE/up.err" rc=0
   # shellcheck disable=SC2046
   dc up -d --no-build --pull never --remove-orphans --wait --wait-timeout 300 $(services) 2>"$err" || rc=$?
   cat "$err" >&2
   if ((rc != 0)) && grep -qiE 'ports are not available|address already in use' "$err"; then
-    if grep -qE '\[::1\]|tcp6|::1:' "$err"; then port_held '[::1]'; else port_held 127.0.0.1; fi
-  fi
-  if ((rc != 0 && V6 == 1)); then
-    FILES=("${FILES[@]:0:${#FILES[@]}-2}")
-    V6=0
-    rc=0
-    # shellcheck disable=SC2046
-    dc up -d --no-build --pull never --remove-orphans --wait --wait-timeout 300 $(services) 2>"$err" || rc=$?
-    cat "$err" >&2
-    if ((rc == 0)); then
-      printf 'off\n' >"$STATE/v6"
-      say "this Docker engine cannot publish on [::1]; the quick start listens on 127.0.0.1 only (use https://127.0.0.1:$PORT/, not localhost)"
-    elif grep -qiE 'ports are not available|address already in use' "$err"; then
-      port_held 127.0.0.1
+    if grep -qE '\[::1\]|tcp6|::1:' "$err"; then
+      rm -f "$err"
+      port_held '[::1]'
     fi
+    rm -f "$err"
+    port_held 127.0.0.1
   fi
   rm -f "$err"
-  ((rc == 0)) || die "the containers did not start (above); see: $ME logs"
+  return "$rc"
 }
 
 # --team: wait for the query listener only. Hosts sync in the background
@@ -1574,6 +1590,8 @@ cmd_up() {
   rm -f "$STATE/args.prev"
   if [[ -f "$STATE/args" ]]; then cp -p "$STATE/args" "$STATE/args.prev"; fi
   save_state
+  # up decides [::1] anew (solo_compose_up): a kept off goes.
+  [[ $TEAM == 1 ]] || rm -f "$STATE/v6"
   # The trap is cleared below once the checks pass, so reaching it with status 0
   # is an abort: bash 3.2 reports 0 after a set -u abort, so refuse to exit 0.
   trap 'rc=$?; [[ ! -f "$STATE/args.prev" ]] || mv -f "$STATE/args.prev" "$STATE/args"; exit $(( rc ? rc : 2 ))' EXIT
