@@ -708,7 +708,10 @@ no_token_received() { # TOKEN...: in nothing lfrg open sent curl, nor on its ter
 if [[ "$(uname -s)" == Darwin ]]; then
   step "lfrg open: the web page through lfrg, signed in"
   grep -qxF "  browser:  $LFRG open" "$WORK/up.out" || fail "the banner does not name $LFRG open: $(grep -A2 '^  browser:' "$WORK/up.out")"
-  lfrg_clean open --no-browser 2>"$WORK/open.err" &
+  # Not through lfrg_clean: a function in the background is a shell of its
+  # own, and OPEN_PID must be lfrg itself for the signals below.
+  (exec env -u LANTERNFISH_TOKEN -u LANTERNFISH_TOKEN_FILE -u LANTERNFISH_SERVER HOME="$WORK/home" \
+    "$LFRG" open --no-browser) 2>"$WORK/open.err" &
   OPEN_PID=$!
   LINK=""
   for _ in $(seq 1 60); do
