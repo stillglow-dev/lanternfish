@@ -100,23 +100,30 @@ fn golden_text(name: &str) -> String {
 /// that blessing alone cannot rewrite them.
 ///
 /// - `openapi_deps1.json` as it was before R67 (`56f59e7a`): a frozen
-///   evaluation arm never changes (D44 item 2).
+///   evaluation arm never changes (D44 item 2), except `info.version`,
+///   which follows the workspace version (D105, 0.2.0); the test below
+///   checks that everything else is still the pre-R67 document.
 /// - `openapi_default.json` as it was before R67, R67 adding nothing the
 ///   default arm without nav can emit, until R92 (D97) changed the default
 ///   arm's contract on purpose (`on_incomplete` and the 422 `incomplete`
 ///   error). The default arm is not frozen (D44 item 1), so its pin moves
-///   only with a recorded decision; this is D97's document.
+///   only with a recorded decision; this is D97's document, with
+///   `info.version` 0.2.0 (D105).
 const PRE_R67_OPENAPI_SHA256: [(Arm, &str, &str); 2] = [
     (
         Arm::Deps1,
         "openapi_deps1.json",
-        "b7ff4b75cbbe37a8f88a098e7c42087744243b1eceaa05047607ceef681e74f9",
+        // Pre-R67, version 0.1.0: b7ff4b75cbbe37a8f88a098e7c42087744243b1eceaa05047607ceef681e74f9
+        // (D105: only info.version moved, to 0.2.0)
+        "92e856db29890f23894bbd8496bfbe2b536d6f313df83501180db5673a99e1a4",
     ),
     (
         Arm::Default,
         "openapi_default.json",
         // Pre-R67 (and pre-R92): 2a7f43df9bd487ef5c34a0372e3262ee40daa27c58f05d8d91cbb9146dce9dee
-        "44426574a074c2a7a7b2af6a2a17fc3d65f65492a7c5b4d637feec3d4aba02aa",
+        // D97, version 0.1.0: 44426574a074c2a7a7b2af6a2a17fc3d65f65492a7c5b4d637feec3d4aba02aa
+        // (D105: only info.version moved, to 0.2.0)
+        "241c23cffbc9d831b3d0d03737433852b1055afa9397ecf994a1ab098d2762f9",
     ),
 ];
 
@@ -129,6 +136,24 @@ fn the_pre_r67_documents_are_byte_identical_to_their_pins() {
         assert_eq!(hex(&Sha256::digest(text.as_bytes())), want, "{file}");
         assert_eq!(golden_text(file), text, "{file}");
     }
+}
+
+/// The frozen deps1 arm's document, with `info.version` put back to 0.1.0,
+/// is still byte for byte the pre-R67 one (D44 item 2, D105): a version
+/// bump moves that one string and nothing the arm's tools, parameters or
+/// answers say.
+#[test]
+fn the_frozen_deps1_document_differs_from_its_pre_r67_pin_only_in_the_version() {
+    use sha2::{Digest, Sha256};
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let text = describe_text(&toolset(Arm::Deps1, false));
+    let line = format!("\n    \"version\": \"{}\",\n", env!("CARGO_PKG_VERSION"));
+    assert_eq!(text.matches(&line).count(), 1, "one info.version line");
+    let back = text.replace(&line, "\n    \"version\": \"0.1.0\",\n");
+    assert_eq!(
+        hex(&Sha256::digest(back.as_bytes())),
+        "b7ff4b75cbbe37a8f88a098e7c42087744243b1eceaa05047607ceef681e74f9"
+    );
 }
 
 /// Each arm's `ToolAnswer` `order` enum is exactly the orders that arm
