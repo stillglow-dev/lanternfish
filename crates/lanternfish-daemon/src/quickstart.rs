@@ -2,8 +2,9 @@
 //! one-command quick start (design `docs/design/install.md` §3.3–§3.6).
 //!
 //! - [`scan`] walks a mounted directory of git repositories with directory
-//!   entries and `lstat` only (it never follows a symlink, never reads a
-//!   file and never runs git), to at most [`MAX_DEPTH`] levels and
+//!   entries and `lstat` only (it never follows a symlink and never runs
+//!   git; the one file it reads is each repository's `config`, bounded,
+//!   for a partial clone), to at most [`MAX_DEPTH`] levels and
 //!   [`MAX_REPOS`] repositories, and reports everything it did not take
 //!   with a reason, `depth_limit` and `cap_reached` included.
 //! - [`init`] turns the scan (re-validated, never trusted) and a list of
@@ -157,7 +158,8 @@ pub struct ScanSkip {
     /// The escaped relative path ([`escape_name`] per segment).
     pub path: String,
     /// `symlink`, `git_file`, `git_dir_incomplete`, `unreadable`, `name`,
-    /// `depth_limit`, `cap_reached` (and, from `init`, `path_collision`).
+    /// `shallow_clone`, `partial_clone`, `depth_limit`, `cap_reached` (and,
+    /// from `init`, `path_collision`).
     pub reason: String,
     /// With `cap_reached`: the directories left unvisited, this one
     /// included.
@@ -244,6 +246,72 @@ fn subdirs(dir: &Path) -> std::io::Result<Vec<(Vec<u8>, bool)>> {
     Ok(out)
 }
 
+/// The most of a repository's `config` the scan reads [T].
+const MAX_CONFIG_BYTES: u64 = 64 << 10;
+
+/// Why the sidecar cannot serve the repository at `git_dir` whole, if it
+/// cannot (R175): `shallow_clone` when `shallow` exists (git refuses to
+/// fetch from shallow roots: the fetch exits 0 and brings no refs), else
+/// `partial_clone` when its `config` names a promisor remote or a partial
+/// clone (blobs are missing and the fetch fails). This is the one file the
+/// scan reads: a regular file opened without following a symlink, at most
+/// [`MAX_CONFIG_BYTES`] (a larger one counts as partial), searched by line
+/// for the two keys and nothing else. One that cannot be read is taken, as
+/// before: the daemon still names it as not indexed.
+fn clone_kind(git_dir: &Path) -> Option<&'static str> {
+    if lstat(&git_dir.join("shallow")).is_ok() {
+        return Some("shallow_clone");
+    }
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(git_dir.join("config"))
+        .ok()?;
+    if !f.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    f.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > MAX_CONFIG_BYTES || config_is_partial(&buf) {
+        return Some("partial_clone");
+    }
+    None
+}
+
+/// A git config names a promisor remote (`promisor` set to anything but a
+/// false value) or a partial clone (`partialclone`, any value).
+fn config_is_partial(text: &[u8]) -> bool {
+    text.split(|&b| b == b'\n').any(|line| {
+        let line = String::from_utf8_lossy(line).trim().to_ascii_lowercase();
+        let (key, value) = match line.split_once('=') {
+            Some((k, v)) => (k.trim(), v.trim().trim_matches('"')),
+            None => (line.as_str(), "true"),
+        };
+        match key {
+            "partialclone" => !value.is_empty(),
+            "promisor" => !matches!(value, "false" | "no" | "off" | "0" | ""),
+            _ => false,
+        }
+    })
+}
+
+/// What `up` and `status` say after a skip reason: the remedy, when the
+/// user has one.
+pub fn skip_remedy(reason: &str, path: &str) -> Option<String> {
+    Some(match reason {
+        "shallow_clone" => {
+            format!("run `git -C {path} fetch --unshallow`, then up again")
+        }
+        "partial_clone" => format!(
+            "run `git -C {path} config --unset remote.origin.promisor`, \
+             `git -C {path} config --unset remote.origin.partialclonefilter` \
+             (and `extensions.partialclone` if it is set) and \
+             `git -C {path} fetch --refetch origin`, then up again"
+        ),
+        _ => return None,
+    })
+}
+
 fn join_rel(parent: &[String], name: &[u8]) -> String {
     let mut p = parent.join("/");
     if !p.is_empty() {
@@ -274,19 +342,30 @@ pub fn scan(root: &Path, root_name: Option<&[u8]>) -> Result<ScanReport> {
             .map(<[u8]>::to_vec)
             .or_else(|| root.file_name().map(|n| n.as_bytes().to_vec()))
             .unwrap_or_default();
-        if valid_segment(&name) {
+        let git_dir = if root_kind == Kind::Bare {
+            root.to_path_buf()
+        } else {
+            root.join(".git")
+        };
+        if !valid_segment(&name) {
+            rep.skipped.push(ScanSkip {
+                path: escape_name(&name),
+                reason: "name".into(),
+                unvisited: None,
+            });
+        } else if let Some(why) = clone_kind(&git_dir) {
+            rep.skipped.push(ScanSkip {
+                path: escape_name(&name),
+                reason: why.into(),
+                unvisited: None,
+            });
+        } else {
             let bare = root_kind == Kind::Bare;
             rep.repos.push(ScanRepo {
                 path: String::from_utf8(name).expect("ASCII by the name rule"),
                 git_dir: if bare { String::new() } else { ".git".into() },
                 bare,
                 root: true,
-            });
-        } else {
-            rep.skipped.push(ScanSkip {
-                path: escape_name(&name),
-                reason: "name".into(),
-                unvisited: None,
             });
         }
         return Ok(rep);
@@ -345,6 +424,15 @@ pub fn scan(root: &Path, root_name: Option<&[u8]>) -> Result<ScanReport> {
                         return Ok(rep);
                     }
                     let bare = kind == Kind::Bare;
+                    let git_dir = if bare {
+                        child.clone()
+                    } else {
+                        child.join(".git")
+                    };
+                    if let Some(why) = clone_kind(&git_dir) {
+                        skip(&mut rep, path, why);
+                        continue;
+                    }
                     rep.repos.push(ScanRepo {
                         git_dir: if bare {
                             path.clone()
@@ -1017,7 +1105,10 @@ pub fn summary_lines(s: &InitSummary) -> Vec<String> {
                 "skipped: {path} ({reason}: {n} director{} not visited)",
                 if n == 1 { "y" } else { "ies" }
             ),
-            None => format!("skipped: {path} ({reason})"),
+            None => match skip_remedy(&k.reason, &path) {
+                Some(r) => format!("skipped: {path} ({reason}: {r})"),
+                None => format!("skipped: {path} ({reason})"),
+            },
         });
     }
     if s.skipped.len() > MAX_PRINTED_SKIPS {
@@ -2967,7 +3058,7 @@ mod tests {
         mkrepo(&t.join("a/b/c/deep4"), false);
         mkrepo(&t.join("a/b/three"), false);
         fs::create_dir_all(t.join("a/b/leaf")).unwrap(); // nothing below
-        // A repo whose config cannot be read is still found (no reads).
+        // A repo whose config cannot be read is still found (taken as whole).
         mkrepo(&t.join("locked"), false);
         fs::set_permissions(
             t.join("locked/.git/config"),
@@ -3025,6 +3116,132 @@ mod tests {
         let s = run_init(&opts(&c), &json).unwrap();
         assert_eq!(s.local, 6);
         assert_eq!(s.skipped.len(), r.skipped.len());
+    }
+
+    /// `git` with no system or user config, the file protocol allowed.
+    fn git(home: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(["-c", "protocol.file.allow=always"])
+            .args(args)
+            .env("HOME", home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    /// Real clones of both kinds from a source whose history modifies a
+    /// file (so a blobless clone misses blobs), and a full one.
+    fn clones(d: &Path) -> PathBuf {
+        let (src, t) = (d.join("src"), d.join("tree"));
+        let s = src.to_str().unwrap();
+        git(d, &["init", "-q", "-b", "main", s]);
+        for i in 0..3 {
+            fs::write(src.join("f"), format!("v{i}\n")).unwrap();
+            git(d, &["-C", s, "add", "f"]);
+            git(d, &["-C", s, "commit", "-qm", &format!("c{i}")]);
+        }
+        git(d, &["-C", s, "config", "uploadpack.allowFilter", "true"]);
+        let url = format!("file://{s}");
+        fs::create_dir_all(&t).unwrap();
+        let at = |n: &str| t.join(n).to_str().unwrap().to_string();
+        git(d, &["clone", "-q", "--depth", "1", &url, &at("shallow")]);
+        git(
+            d,
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                "--depth",
+                "1",
+                &url,
+                &at("shbare.git"),
+            ],
+        );
+        git(
+            d,
+            &["clone", "-q", "--filter=blob:none", &url, &at("partial")],
+        );
+        git(d, &["clone", "-q", &url, &at("full")]);
+        t
+    }
+
+    #[test]
+    fn scan_skips_shallow_and_partial_clones_with_their_remedy() {
+        let d = tempfile::tempdir().unwrap();
+        let t = clones(d.path());
+        let r = scan(&t, None).unwrap();
+        let taken: Vec<&str> = r.repos.iter().map(|x| x.path.as_str()).collect();
+        assert_eq!(taken, ["full"], "{r:?}");
+        let reason = |r: &ScanReport, p: &str| skip_of(r, p).map(|k| k.reason.clone());
+        assert_eq!(reason(&r, "shallow").as_deref(), Some("shallow_clone"));
+        assert_eq!(reason(&r, "shbare.git").as_deref(), Some("shallow_clone"));
+        assert_eq!(reason(&r, "partial").as_deref(), Some("partial_clone"));
+        // The root itself.
+        let root = scan(&t.join("shallow"), Some(b"me")).unwrap();
+        assert!(root.repos.is_empty());
+        assert_eq!(reason(&root, "me").as_deref(), Some("shallow_clone"));
+        // `up` (and `status`, which prints the same lines) names the remedy.
+        let (_d, c) = conf_dir();
+        let s = run_init(&opts(&c), &serde_json::to_string(&r).unwrap()).unwrap();
+        let lines = summary_lines(&s).join("\n");
+        assert!(
+            lines.contains(
+                "skipped: shallow (shallow_clone: run `git -C shallow fetch --unshallow`"
+            ),
+            "{lines}"
+        );
+        assert!(
+            lines.contains("`git -C partial fetch --refetch origin`"),
+            "{lines}"
+        );
+        // The remedies clear it.
+        let p = t.join("partial");
+        let p = p.to_str().unwrap();
+        git(
+            d.path(),
+            &[
+                "-C",
+                t.join("shallow").to_str().unwrap(),
+                "fetch",
+                "-q",
+                "--unshallow",
+            ],
+        );
+        git(
+            d.path(),
+            &[
+                "-C",
+                t.join("shbare.git").to_str().unwrap(),
+                "fetch",
+                "-q",
+                "--unshallow",
+            ],
+        );
+        git(
+            d.path(),
+            &["-C", p, "config", "--unset", "remote.origin.promisor"],
+        );
+        git(
+            d.path(),
+            &[
+                "-C",
+                p,
+                "config",
+                "--unset",
+                "remote.origin.partialclonefilter",
+            ],
+        );
+        git(d.path(), &["-C", p, "fetch", "-q", "--refetch", "origin"]);
+        let r = scan(&t, None).unwrap();
+        let mut taken: Vec<&str> = r.repos.iter().map(|x| x.path.as_str()).collect();
+        taken.sort();
+        assert_eq!(taken, ["full", "partial", "shallow", "shbare.git"], "{r:?}");
+        assert!(r.skipped.is_empty(), "{r:?}");
     }
 
     #[test]
