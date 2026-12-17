@@ -414,7 +414,8 @@ gets() { grep -c "^GET /$1/" "$SRVLOG" || true; }
 # and one in a field not quoted is refused. FD_RUN_SLEEP waits first
 # (FD_STATE/running marks it); FD_PULL_SLEEP has pull wait first
 # (FD_STATE/pulling, its process id), and FD_PULL_IGNORE=1 has it ignore
-# INT, TERM and HUP. FD_META_ODD=1 has buildx's metadata give another
+# INT, TERM and HUP. FD_RM_HANG has rm (a container's removal) wait that
+# many seconds first, as a hung engine. FD_META_ODD=1 has buildx's metadata give another
 # config digest than its --iidfile. FD_DROP_NAME=1 has something remove
 # the release's name just before the installer asks how many names the
 # image under the temporary name has. buildx build runs as docker runs
@@ -726,6 +727,7 @@ case "$*" in
     [ "$bx" = 0 ] || [ -z "$meta" ] ||
       printf '{\n  "buildx.build.ref": "default/default/x",\n  "containerimage.config.digest": "sha256:%s",\n  "containerimage.descriptor": {\n    "digest": "sha256:%s",\n    "mediaType": "application/vnd.oci.image.manifest.v1+json",\n    "size": 1\n  },\n  "containerimage.digest": "sha256:%s"\n}' "$([ "${FD_META_ODD:-0}" != 1 ] && echo "$i" || hexof odd-config)" "$m" "$m" >"$meta"
     echo "#9 DONE 0.1s" ;;
+  "rm "*) [ -z "${FD_RM_HANG:-}" ] || sleep "$FD_RM_HANG" ;;
   *) exit 0 ;;
 esac
 EOF
@@ -1905,6 +1907,99 @@ b"
     "interrupted (TERM): nothing was installed and nothing was started. The build had not ended when this script stopped, and may still load its image under the temporary name $TRYTAG: docker image ls shows it, docker image rm $TRYTAG removes it"
   truth "[$SH] ... within seconds of the second signal (took $((SECONDS - t0)) s)" "$([ "$((SECONDS - t0))" -lt 10 ]; echo $?)"
   kill -KILL "$(cat "$(E)/plugin")" 2>/dev/null || true
+  # the same, a real double Ctrl-C under a shell that runs no second trap
+  # for INT while the first one's exit runs (bash): the first INT to the
+  # installer alone, the second to its process group; the wait ends at once
+  newhome; fdenv FD_BUILD_SLEEP=30 FD_PLUGIN=orphan; : >"$TMP/docker.log"
+  set -m
+  (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
+    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/good.sh" --try "$REPOS" \
+    >"$TMP/int.out" 2>&1 </dev/null) &
+  n=$!
+  set +m
+  for _ in $(seq 1 150); do [ -s "$(E)/plugin" ] && break; sleep 0.1; done
+  sleep 0.3
+  kill -INT "$n" 2>/dev/null || true
+  for _ in $(seq 1 50); do grep -q 'stopping docker' "$TMP/int.out" && break; sleep 0.1; done
+  sleep 1.5
+  t0=$SECONDS
+  kill -INT -- "-$n" 2>/dev/null || true
+  wait "$n" && rc=0 || rc=$?
+  check "[$SH] INT, then INT to the process group: the wait ends, the temporary name named" 130 "$rc" "$(cat "$TMP/int.out")" \
+    "interrupted (INT): nothing was installed and nothing was started. The build had not ended when this script stopped, and may still load its image under the temporary name $TRYTAG"
+  truth "[$SH] ... within seconds of the second INT (took $((SECONDS - t0)) s)" "$([ "$((SECONDS - t0))" -lt 10 ]; echo $?)"
+  kill -KILL "$(cat "$(E)/plugin")" 2>/dev/null || true
+  # docker dies with its process group during a buildx build, the child
+  # goes on unseen: its end is not known, and the temporary name is named
+  newhome; fdenv FD_BUILD_SLEEP=6 FD_PLUGIN=orphan; : >"$TMP/docker.log"
+  set -m
+  (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
+    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/good.sh" --try "$REPOS" \
+    >"$TMP/int.out" 2>&1 </dev/null) &
+  n=$!
+  set +m
+  for _ in $(seq 1 150); do [ -s "$(E)/plugin" ] && break; sleep 0.1; done
+  sleep 0.3
+  kill -TERM -- "-$n" 2>/dev/null || true
+  wait "$n" && rc=0 || rc=$?
+  check "[$SH] TERM to the group, buildx's child outlives docker: the temporary name and its removal named" 143 "$rc" "$(cat "$TMP/int.out")" \
+    "may still load its image under the temporary name $TRYTAG: docker image ls shows it, docker image rm $TRYTAG removes it"
+  for _ in $(seq 1 100); do ls "$(E)/tags" | grep -q -- '-try\.' && break; sleep 0.1; done
+  truth "[$SH] ... (and it did load: the message was true)" "$(ls "$(E)/tags" | grep -q -- '-try\.'; echo $?)"
+  # a signal to the installer alone during the check of DIR, after the
+  # pull (which left its status): the check's docker is stopped and waited for
+  newhome; fdenv FD_RUN_SLEEP=30; : >"$TMP/docker.log"
+  (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
+    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" FD_RUN_SLEEP=30 $SH "$TMP/s/good.sh" --try "$REPOS" \
+    >"$TMP/int.out" 2>&1 </dev/null) &
+  n=$!
+  for _ in $(seq 1 150); do [ -e "$(E)/running" ] && break; sleep 0.1; done
+  sleep 0.3
+  t0=$SECONDS
+  kill -TERM "$n" 2>/dev/null || true
+  wait "$n" && rc=0 || rc=$?
+  check "[$SH] TERM to the installer alone during the check of DIR: its docker stopped and waited for" 143 "$rc" "$(cat "$TMP/int.out")" \
+    "stopping docker (process [0-9]*.*) and waiting for it to end"
+  truth "[$SH] ... promptly (took $((SECONDS - t0)) s)" "$([ "$((SECONDS - t0))" -lt 10 ]; echo $?)"
+  # a docker call of the cleanup that hangs: a second Ctrl-C stops it, and
+  # the message says the check's container may be left
+  newhome; fdenv FD_RUN_SLEEP=30 FD_RM_HANG=40; : >"$TMP/docker.log"
+  set -m
+  (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
+    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/good.sh" --try "$REPOS" \
+    >"$TMP/int.out" 2>&1 </dev/null) &
+  n=$!
+  set +m
+  for _ in $(seq 1 150); do [ -e "$(E)/running" ] && break; sleep 0.1; done
+  sleep 0.3
+  kill -TERM -- "-$n" 2>/dev/null || true
+  for _ in $(seq 1 50); do grep -q '^rm -f' "$TMP/docker.log" && break; sleep 0.1; done
+  sleep 1
+  t0=$SECONDS
+  kill -INT -- "-$n" 2>/dev/null || true
+  wait "$n" && rc=0 || rc=$?
+  o="$(cat "$TMP/int.out")"
+  ck="$(sed -n 's/^run .* --name \(lf-try-check-[0-9a-f]\{16\}\) .*/\1/p' "$TMP/docker.log")"
+  check "[$SH] a hung docker rm in the cleanup, then INT to the group: it ends, naming the check's container" 143 "$rc" "$o" \
+    "The check of the folder's container $ck may be left: docker ps --all shows it, docker rm -f $ck removes it"
+  check "[$SH] ... and that the cleanup ended early" 143 "$rc" "$o" "the cleanup ended early: what is said above to be removed or left may not be so"
+  truth "[$SH] ... within seconds of the INT (took $((SECONDS - t0)) s)" "$([ "$((SECONDS - t0))" -lt 10 ]; echo $?)"
+  # the same with no second signal: it ends by itself (20 s)
+  newhome; fdenv FD_RUN_SLEEP=30 FD_RM_HANG=60; : >"$TMP/docker.log"
+  set -m
+  (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
+    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/good.sh" --try "$REPOS" \
+    >"$TMP/int.out" 2>&1 </dev/null) &
+  n=$!
+  set +m
+  for _ in $(seq 1 150); do [ -e "$(E)/running" ] && break; sleep 0.1; done
+  sleep 0.3
+  t0=$SECONDS
+  kill -TERM -- "-$n" 2>/dev/null || true
+  wait "$n" && rc=0 || rc=$?
+  check "[$SH] a hung docker rm in the cleanup, no second signal: it ends by itself, and says so" 143 "$rc" "$(cat "$TMP/int.out")" \
+    "docker did not answer within 20 s during the cleanup"
+  truth "[$SH] ... after about 20 s (took $((SECONDS - t0)) s)" "$([ "$((SECONDS - t0))" -lt 35 ]; echo $?)"
   # sig_at SETTING MARK SIG: the installer (good.sh --try) as a job of its
   # own, with the fake's SETTING; SIG to its process group once the fake
   # has made the file MARK in its state; the output in $TMP/int.out, rc set

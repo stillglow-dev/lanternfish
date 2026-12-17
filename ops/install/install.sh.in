@@ -610,6 +610,20 @@ lf_clean() { printf '%s' "$1" | tr -c 'A-Za-z0-9 ._:()+/-' '?' | cut -c1-80; }
 # ~/.docker/.token_seed, made when a build first pulls, stays where docker
 # puts it: in docker's configuration directory, which is not replaced.)
 lf_dk() (
+  # In the cleanup (lf_cleanup sets lf_dk_cap): docker gets a TERM after
+  # lf_dk_cap seconds (a hung engine), and once a call was cut short, or
+  # a signal stopped it, no further call is made (lf_tmp/dk.cut).
+  if [ -n "${lf_dk_cap:-}" ]; then
+    if [ -e "$lf_tmp/dk.cut" ]; then
+      echo "not asked: docker did not answer earlier in this cleanup" >&2
+      exit 124
+    fi
+    rm -f "$lf_tmp/dk.pid"
+    lf_dk_pid=$lf_tmp/dk.pid
+    # This subshell outlives a signal to the process group, to note it;
+    # docker, below, gets the signal at its default.
+    trap ':' INT TERM HUP
+  fi
   set -- /bin/sh -c 'if [ -n "$1" ]; then echo "$$" >"$1" || exit 1; fi; shift; exec "$@"' lf-docker "${lf_dk_pid:-}" "$lf_docker" "$@"
   [ -z "${lf_dk_set:-}" ] || set -- "$lf_dk_set" "$@"
   [ -z "${lf_dk_bxcfg:-}" ] || set -- "BUILDX_CONFIG=$lf_dk_bxcfg" "$@"
@@ -617,7 +631,24 @@ lf_dk() (
     SSH_AUTH_SOCK XDG_RUNTIME_DIR TMPDIR http_proxy https_proxy no_proxy all_proxy HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY; do
     eval "[ -z \"\${$lf_n+x}\" ] || set -- \"$lf_n=\${$lf_n}\" \"\$@\""
   done
-  exec env -i "PATH=${lf_dk_path:-/usr/bin:/bin:/usr/sbin:/sbin:$lf_ddir}" "$@"
+  [ -n "${lf_dk_cap:-}" ] || exec env -i "PATH=${lf_dk_path:-/usr/bin:/bin:/usr/sbin:/sbin:$lf_ddir}" "$@"
+  (
+    lf_i=0
+    while [ ! -s "$lf_dk_pid" ] && [ "$lf_i" -lt 5 ]; do sleep 1; lf_i=$((lf_i + 1)); done
+    lf_k=$(sed -n '1p' "$lf_dk_pid" 2>/dev/null)
+    case "$lf_k" in
+      '' | *[!0-9]*) exit 0 ;;
+    esac
+    while [ "$lf_i" -lt "$lf_dk_cap" ] && kill -0 "$lf_k" 2>/dev/null; do sleep 1; lf_i=$((lf_i + 1)); done
+    kill -0 "$lf_k" 2>/dev/null || exit 0
+    : >"$lf_tmp/dk.cut"
+    kill -TERM "$lf_k" 2>/dev/null
+  ) </dev/null >/dev/null 2>&1 &
+  env -i "PATH=${lf_dk_path:-/usr/bin:/bin:/usr/sbin:/sbin:$lf_ddir}" "$@"
+  lf_rc=$?
+  [ "$lf_rc" -le 128 ] || : >"$lf_tmp/dk.cut"
+  [ ! -e "$lf_tmp/dk.cut" ] || echo "docker did not answer within $lf_dk_cap s, or a signal stopped it" >&2
+  exit "$lf_rc"
 )
 
 # Whether the engine holds an image named $1 (a name or an id): true, with
@@ -1449,6 +1480,7 @@ lf_said_interrupted() {
     lf_base_stays
     lf_after=$lf_bstays
   fi
+  [ -z "${lf_probe_left:-}" ] || lf_after="${lf_after:+$lf_after }$lf_probe_left"
   lf_now=$(lf_in_place)
   lf_aft=${lf_after:+. $lf_after}
   case "${lf_phase:-prepare}:$lf_now" in
@@ -1507,7 +1539,13 @@ lf_stop_bg() {
   case "$lf_p" in
     '' | *[!0-9]*) return 0 ;;
   esac
-  kill -0 "$lf_p" 2>/dev/null || return 0
+  if ! kill -0 "$lf_p" 2>/dev/null; then
+    # docker ended without noting its status (a signal to the process
+    # group): buildx, its child, may go on, and can no longer be found
+    # (it lost docker as its parent). Its end is not known.
+    [ "${lf_in_build:-0}" != 1 ] || [ "${lf_builder:-}" != buildx ] || lf_bg_left=1
+    return 0
+  fi
   # Its children, listed before docker is stopped (they lose it as their
   # parent when it ends).
   lf_ps=$(ps -A -o pid= -o ppid= 2>/dev/null | awk -v p="$lf_p" '$2 == p && $1 ~ /^[0-9]+$/ { print $1 }')
@@ -1526,22 +1564,32 @@ lf_stop_bg() {
     sleep 1 || lf_hurry=1
     lf_w=$((lf_w + 1))
   done
-  trap '' INT TERM HUP
   [ -z "${lf_up:-}" ] || lf_bg_left=1
 }
 
 lf_cleanup() {
+  # A signal now is noted, not ignored: a signal ignored here would be
+  # ignored by every docker call below too. Those calls end within
+  # lf_dk_cap seconds (see lf_dk), or at a signal to the process group.
+  trap 'lf_hurry=1' INT TERM HUP
+  [ -z "${lf_tmp:-}" ] || [ ! -d "$lf_tmp" ] || lf_dk_cap=20
   lf_stop_bg
-  [ -z "${lf_sig:-}" ] || lf_said_interrupted
   # The check of the folder (lf_check_shared), stopped by a signal: its
   # container, by its random name, if docker still has it.
+  lf_probe_left=''
   if [ -n "${lf_probe:-}" ]; then
-    lf_dk rm -f "$lf_probe" >/dev/null 2>&1 </dev/null || :
+    lf_dk rm -f "$lf_probe" >/dev/null 2>&1 </dev/null ||
+      lf_probe_left="The check of the folder's container $lf_probe may be left: docker ps --all shows it, docker rm -f $lf_probe removes it."
     lf_probe=''
   fi
+  [ -z "${lf_sig:-}" ] || lf_said_interrupted
   # An image this run built and has not named, on any other way out:
   # removed, if it is still untagged.
   lf_rm_built
+  if [ -n "${lf_dk_cap:-}" ] && [ -e "$lf_tmp/dk.cut" ]; then
+    printf 'lanternfish-install: docker did not answer within %s s during the cleanup, or a signal stopped it, so the cleanup ended early: what is said above to be removed or left may not be so; docker image ls --all and docker ps --all show what is in Docker\n' "$lf_dk_cap" >&2
+  fi
+  lf_dk_cap=''
   rm -rf "$lf_tmp"
   for lf_s in $lf_stages; do
     rm -rf "$lf_s"
