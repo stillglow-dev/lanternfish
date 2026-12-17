@@ -41,16 +41,51 @@ COPY crates ./crates
 # crates.io sources, exactly as Cargo.lock pins. musl-tools gives musl-gcc
 # for a native musl build; a cross build takes gcc-<arch>-linux-gnu and
 # libc6-dev-<debarch>-cross (a Recommends, so named), which
-# compiles lfrg's C (ring, blake3) and links both targets. The packages
-# are trixie's, not pinned beyond the base image's sources; build-inner.sh
-# records their versions in BUILDINFO.json (build_packages). Pinning them
-# (snapshot.debian.org or pkg=version) is owed before the first release.
+# compiles lfrg's C (ring, blake3) and links both targets.
+#
+# Those Debian packages link the released binaries, so they are pinned for
+# a byte-for-byte rebuild: apt reads only snapshot.debian.org at one fixed
+# timestamp (the latest import at or before it, for trixie, trixie-updates
+# and trixie-security), after every packaged version in the builder image
+# above, so nothing is downgraded; each package build-inner.sh records in
+# BUILDINFO.json (build_packages) is named with its exact version as well.
+# The base image's other sources are deleted, so the live mirror is never
+# read; a snapshot that cannot be reached, after a few retries
+# (snapshot.debian.org is rate-limited), or a version that differs fails
+# the build. Signatures are still verified against the base image's Debian
+# archive keyring (Signed-By); only the Valid-Until expiry is off, for
+# these sources alone, because a snapshot's Release files are old by
+# design (sources.list(5)). https works with the builder's own
+# ca-certificates and apt. To move the pin: a new timestamp, the versions
+# it offers, then scripts/release.sh --check-reproducible.
+COPY <<EOF /etc/apt/sources.list.d/snapshot.sources
+Types: deb
+URIs: https://snapshot.debian.org/archive/debian/20261201T000000Z
+Suites: trixie trixie-updates
+Components: main
+Check-Valid-Until: no
+Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp
+
+Types: deb
+URIs: https://snapshot.debian.org/archive/debian-security/20261201T000000Z
+Suites: trixie-security
+Components: main
+Check-Valid-Until: no
+Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp
+EOF
 RUN set -eu; \
     case "$TARGETARCH" in amd64) t=x86_64 ;; arm64) t=aarch64 ;; *) echo "unsupported $TARGETARCH" >&2; exit 1 ;; esac; \
     rustup target add --toolchain 1.100.1 "$t-unknown-linux-gnu" "$t-unknown-linux-musl"; \
-    if [ "$TARGETARCH" = "$BUILDARCH" ]; then pkgs=musl-tools; else pkgs="gcc-$(echo "$t" | tr _ -)-linux-gnu libc6-dev-$TARGETARCH-cross"; fi; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends $pkgs; \
+    if [ "$TARGETARCH" = "$BUILDARCH" ]; then \
+      pkgs="musl-tools=1.2.5-3.1~deb13u1 musl=1.2.5-3.1~deb13u1 musl-dev=1.2.5-3.1~deb13u1"; \
+    else \
+      a="$(echo "$t" | tr _ -)"; \
+      pkgs="gcc-$a-linux-gnu=4:14.2.0-1 binutils-$a-linux-gnu=2.44-3 libc6-dev-$TARGETARCH-cross=2.41-11cross1"; \
+    fi; \
+    rm -f /etc/apt/sources.list; \
+    find /etc/apt/sources.list.d -mindepth 1 ! -name snapshot.sources -delete; \
+    apt-get -o Acquire::Retries=5 --error-on=any update; \
+    apt-get -o Acquire::Retries=5 install -y --no-install-recommends $pkgs; \
     rm -rf /var/lib/apt/lists/*
 RUN cargo fetch --locked
 COPY LICENSE NOTICE THIRD-PARTY-LICENSES.md THIRD-PARTY-LICENSE-TEXTS.txt ./
@@ -72,7 +107,10 @@ ARG SOURCE_DATE_EPOCH
 ARG LANTERNFISH_GIT_COMMIT
 ARG LF_VERSION
 # git (>= 2.46, MIN_GIT: reftable, refs migrate; trixie ships 2.47), CA roots for https
-# hosts, tini to reap git grandchildren. No shell tools are added. A git
+# hosts, tini to reap git grandchildren. Not pinned, on purpose: unlike the
+# build stage's snapshot, these come from the live Debian mirror when the
+# image is built (by install.sh --try, on the user's own engine), so they
+# carry Debian's security updates. No shell tools are added. A git
 # below MIN_GIT fails the build. The
 # Debian packages' copyright files stay in /usr/share/doc (the image
 # redistributes git, tini and the base system); the rest of the docs go.

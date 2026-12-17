@@ -28,7 +28,9 @@ ARG SOURCE_DATE_EPOCH=@SOURCE_DATE_EPOCH@
 ARG LANTERNFISH_GIT_COMMIT=@LANTERNFISH_GIT_COMMIT@
 ARG LF_VERSION=@LF_VERSION@
 # git (>= 2.46, MIN_GIT: reftable, refs migrate; trixie ships 2.47), CA roots for https
-# hosts, tini to reap git grandchildren. No shell tools are added. A git
+# hosts, tini to reap git grandchildren. Not pinned, on purpose: they come
+# from the live Debian mirror when this image is built, so they carry
+# Debian's security updates. No shell tools are added. A git
 # below MIN_GIT fails the build. The
 # Debian packages' copyright files stay in /usr/share/doc (the image
 # redistributes git, tini and the base system); the rest of the docs go.

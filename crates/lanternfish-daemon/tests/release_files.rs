@@ -130,6 +130,277 @@ fn pins_agree() {
     );
 }
 
+/// The build stage of `ops/release/Dockerfile`: from its `FROM` to the
+/// `dist` stage.
+fn build_stage(df: &str) -> &str {
+    let from = df
+        .find("FROM --platform=$BUILDPLATFORM ${BUILDER} AS build\n")
+        .expect("the build stage");
+    let to = df.find("FROM scratch AS dist\n").expect("the dist stage");
+    &df[from..to]
+}
+
+/// What makes the build stage's apt packages (the ones that link the
+/// released binaries) the same on every rebuild, or a reason it does not:
+/// apt reads only snapshot.debian.org, at one timestamp, for trixie,
+/// trixie-updates and trixie-security, with signatures checked against the
+/// Debian archive keyring; the base image's own sources are deleted; a
+/// failed update fails the step; every package is named with its version.
+fn builder_apt_violations(stage: &str) -> Vec<String> {
+    let mut bad = Vec::new();
+    // Instructions and heredoc lines; comments say what they like.
+    let code: Vec<&str> = stage
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect();
+    let code = code.join("\n");
+    let lower = code.to_ascii_lowercase();
+    for word in [
+        "trusted",
+        "allow-unauthenticated",
+        "allowunauthenticated",
+        "allow-insecure",
+        "allowinsecure",
+        "allow-weak",
+        "allowweak",
+        "allow-downgrades",
+        "deb.debian.org",
+        "security.debian.org",
+        "ftp.debian.org",
+        "http://",
+    ] {
+        if lower.contains(word) {
+            bad.push(format!("the build stage names {word:?}"));
+        }
+    }
+    // The sources: exactly two deb822 stanzas, each a snapshot URI.
+    let uris: Vec<&str> = code
+        .lines()
+        .filter_map(|l| l.strip_prefix("URIs: "))
+        .collect();
+    let mut stamps = BTreeSet::new();
+    let mut archives = Vec::new();
+    for u in &uris {
+        let Some(rest) = u.strip_prefix("https://snapshot.debian.org/archive/") else {
+            bad.push(format!("a source that is not a snapshot: {u}"));
+            continue;
+        };
+        let (archive, stamp) = rest.split_once('/').unwrap_or((rest, ""));
+        let ok = stamp.len() == 16
+            && stamp.bytes().enumerate().all(|(i, b)| match i {
+                8 => b == b'T',
+                15 => b == b'Z',
+                _ => b.is_ascii_digit(),
+            });
+        if !ok {
+            bad.push(format!("not one fixed timestamp: {u}"));
+        }
+        stamps.insert(stamp.to_string());
+        archives.push(archive.to_string());
+    }
+    if stamps.len() != 1 {
+        bad.push(format!("{} snapshot timestamps: {stamps:?}", stamps.len()));
+    }
+    if archives != ["debian", "debian-security"] {
+        bad.push(format!("the snapshot archives are {archives:?}"));
+    }
+    let suites: Vec<&str> = code
+        .lines()
+        .filter_map(|l| l.strip_prefix("Suites: "))
+        .collect();
+    if suites != ["trixie trixie-updates", "trixie-security"] {
+        bad.push(format!("the suites are {suites:?}"));
+    }
+    let signed = "\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n";
+    let stanzas = code.matches("\nTypes: deb\n").count();
+    if stanzas != 2 || code.matches(signed).count() != stanzas {
+        bad.push(format!(
+            "{stanzas} stanzas, not each Signed-By the Debian archive keyring"
+        ));
+    }
+    if code.matches("Check-Valid-Until: no\n").count() != stanzas {
+        bad.push("Valid-Until is not off for each snapshot stanza".to_string());
+    }
+    // The base image's sources go; only the snapshot's stay.
+    for line in [
+        "COPY <<EOF /etc/apt/sources.list.d/snapshot.sources\n",
+        "    rm -f /etc/apt/sources.list; \\\n",
+        "    find /etc/apt/sources.list.d -mindepth 1 ! -name snapshot.sources -delete; \\\n",
+    ] {
+        if code.matches(line).count() != 1 {
+            bad.push(format!("not once: {line:?}"));
+        }
+    }
+    // apt-get: one update that fails on any error, then one install of
+    // $pkgs, both with retries; nothing else.
+    let update = "apt-get -o Acquire::Retries=5 --error-on=any update; \\\n";
+    let install = "apt-get -o Acquire::Retries=5 install -y --no-install-recommends $pkgs; \\\n";
+    let (u, i) = (code.find(update), code.find(install));
+    if code.matches("apt-get").count() != 2
+        || code.matches(update).count() != 1
+        || code.matches(install).count() != 1
+        || !matches!((u, i), (Some(u), Some(i)) if u < i)
+    {
+        bad.push("apt-get is not one update with --error-on=any, then one install of $pkgs".into());
+    }
+    if code.contains("apt ") || code.contains("aptitude") || code.contains("dpkg -i") {
+        bad.push("another package tool".into());
+    }
+    let find =
+        code.find("    find /etc/apt/sources.list.d -mindepth 1 ! -name snapshot.sources -delete;");
+    if !matches!((find, u), (Some(f), Some(u)) if f < u) {
+        bad.push("the base sources are not deleted before the update".into());
+    }
+    // Every package with its version, for the native and the cross build:
+    // the packages build-inner.sh records in BUILDINFO.json.
+    let sets: Vec<Vec<(String, String)>> = code
+        .split("pkgs=\"")
+        .skip(1)
+        .map(|s| {
+            s[..s.find('"').unwrap_or(s.len())]
+                .split_whitespace()
+                .map(|w| {
+                    let (n, v) = w.split_once('=').unwrap_or((w, ""));
+                    (n.to_string(), v.to_string())
+                })
+                .collect()
+        })
+        .collect();
+    let names: Vec<Vec<&str>> = sets
+        .iter()
+        .map(|s| s.iter().map(|(n, _)| n.as_str()).collect())
+        .collect();
+    if names
+        != [
+            vec!["musl-tools", "musl", "musl-dev"],
+            vec![
+                "gcc-$a-linux-gnu",
+                "binutils-$a-linux-gnu",
+                "libc6-dev-$TARGETARCH-cross",
+            ],
+        ]
+    {
+        bad.push(format!("the packages are {names:?}"));
+    }
+    for (n, v) in sets.iter().flatten() {
+        let ok = !v.is_empty()
+            && v.bytes().next().is_some_and(|b| b.is_ascii_digit())
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".+~:-".contains(&b));
+        if !ok {
+            bad.push(format!("{n} is not pinned to a version ({v:?})"));
+        }
+    }
+    bad
+}
+
+/// The build stage's Debian packages are pinned (review M4): one snapshot
+/// timestamp, no live mirror, every package at its version. The runtime
+/// stage is not, on purpose: it is built on the user's engine and takes
+/// Debian's security updates.
+#[test]
+fn builder_apt_is_pinned_to_one_snapshot() {
+    let df = read("ops/release/Dockerfile");
+    let stage = build_stage(&df);
+    let bad = builder_apt_violations(stage);
+    assert!(bad.is_empty(), "{bad:#?}");
+    let inner = read("ops/release/build-inner.sh");
+    assert!(inner.contains("  PKGS=(musl-tools musl musl-dev)\n"));
+    assert!(inner.contains(
+        "  PKGS=(\"gcc-${X//_/-}\" \"binutils-${X//_/-}\" \"libc6-dev-${LF_TARGETARCH}-cross\")\n"
+    ));
+    for f in ["ops/release/Dockerfile", "ops/release/runtime.Dockerfile"] {
+        let df = read(f);
+        let runtime = &df[df.rfind("FROM ${RUNTIME}\n").expect("runtime stage")..];
+        assert!(!runtime.contains("snapshot.debian.org"), "{f}");
+        assert!(
+            runtime.contains(
+                "apt-get install -y --no-install-recommends git ca-certificates tini \\\n"
+            ),
+            "{f}: the runtime packages are the live mirror's, unpinned"
+        );
+    }
+    // Each way of unpinning it is refused.
+    let stamp = {
+        let at = stage.find("/archive/debian/").unwrap() + "/archive/debian/".len();
+        &stage[at..at + 16]
+    };
+    let pin = "musl-tools=1.2.5-3.1~deb13u1 ";
+    assert!(stage.contains(pin), "the test's musl-tools pin is stale");
+    let live = "Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie\nComponents: main\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n\nTypes: deb\nURIs: https://snapshot";
+    let install = "apt-get -o Acquire::Retries=5 install -y --no-install-recommends $pkgs; \\\n";
+    for (what, mutated) in [
+        ("a package without its version", stage.replacen(pin, "musl-tools ", 1)),
+        (
+            "a second install, unpinned",
+            stage.replacen(
+                install,
+                &format!("{install}    apt-get install -y --no-install-recommends musl-tools; \\\n"),
+                1,
+            ),
+        ),
+        ("a live mirror", stage.replacen("Types: deb\nURIs: https://snapshot", live, 1)),
+        (
+            "the live mirror instead",
+            stage.replacen(
+                &format!("https://snapshot.debian.org/archive/debian/{stamp}"),
+                "https://deb.debian.org/debian",
+                1,
+            ),
+        ),
+        (
+            "a second timestamp",
+            stage.replacen(
+                &format!("debian-security/{stamp}"),
+                "debian-security/20261202T000000Z",
+                1,
+            ),
+        ),
+        (
+            "the latest snapshot",
+            stage.replace(&format!("/{stamp}\n"), "/now\n"),
+        ),
+        (
+            "a source trusted without a signature",
+            stage.replacen("Check-Valid-Until: no\n", "Check-Valid-Until: no\nTrusted: yes\n", 1),
+        ),
+        (
+            "no keyring",
+            stage.replacen(
+                "Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp\n",
+                "",
+                1,
+            ),
+        ),
+        (
+            "an update that ignores a failed download",
+            stage.replacen(" --error-on=any update", " update", 1),
+        ),
+        (
+            "the base sources kept",
+            stage.replacen(
+                "    find /etc/apt/sources.list.d -mindepth 1 ! -name snapshot.sources -delete; \\\n",
+                "",
+                1,
+            ),
+        ),
+        (
+            "an unauthenticated install",
+            stage.replacen(
+                "install -y --no-install-recommends $pkgs",
+                "install -y --allow-unauthenticated --no-install-recommends $pkgs",
+                1,
+            ),
+        ),
+    ] {
+        assert_ne!(mutated, stage, "{what}: the mutation applies");
+        assert!(
+            !builder_apt_violations(&mutated).is_empty(),
+            "{what} passes the check"
+        );
+    }
+}
+
 /// The runtime image keeps the properties `deploy.md` §4.3 promises.
 #[test]
 fn image_hardening_lines() {

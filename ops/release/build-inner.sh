@@ -159,8 +159,8 @@ G_CLI="$(glibc_floor /out/lanternfish)"
 # closed if objdump cannot read it).
 ops/release/check-static.sh "$OBJDUMP" /out/lfrg ||
   { echo "build-inner.sh: lfrg ($CTARGET) is not static" >&2; exit 1; }
-# The apt packages the build stage added (Dockerfile; trixie's, not pinned
-# beyond the base image's sources): their exact versions go into
+# The apt packages the build stage added (Dockerfile: pinned by version,
+# from snapshot.debian.org at one timestamp): their exact versions go into
 # BUILDINFO.json, so every artifact records what built it. Fail closed: a
 # package not installed stops the build.
 if [[ "$TARGET" == "$HOST" ]]; then
