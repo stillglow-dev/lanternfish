@@ -5389,17 +5389,30 @@ mod tests {
         let file = format!("file://{s}");
         // origin/HEAD names dev; dev is at c1, main at c2.
         for n in [
-            "onbranch", "remotehead", "attag", "nothing", "stale", "nobranch", "garbage",
-            "reftable", "several",
+            "onbranch",
+            "remotehead",
+            "attag",
+            "nothing",
+            "stale",
+            "nobranch",
+            "garbage",
+            "reftable",
+            "several",
         ] {
             git(h, &["clone", "-q", "--no-local", &file, &at(n)]);
             git(h, &["-C", &at(n), "branch", "-q", "main", "origin/main"]);
         }
         // Detached at c1, where dev (origin/HEAD's branch) and v1 are.
-        git(h, &["-C", &at("remotehead"), "checkout", "-q", "--detach", &c1]);
+        git(
+            h,
+            &["-C", &at("remotehead"), "checkout", "-q", "--detach", &c1],
+        );
         // Detached at c1, which no branch but the remote's HEAD... and a
         // branch elsewhere: several at the commit, by the order.
-        git(h, &["-C", &at("several"), "checkout", "-q", "--detach", &c2]);
+        git(
+            h,
+            &["-C", &at("several"), "checkout", "-q", "--detach", &c2],
+        );
         git(h, &["-C", &at("several"), "branch", "-q", "zz", &c2]);
         git(h, &["-C", &at("several"), "branch", "-q", "aa", &c2]);
         // At the annotated tag's commit only (packed, with its peeled line).
@@ -5407,15 +5420,38 @@ mod tests {
         git(h, &["-C", &at("attag"), "branch", "-q", "-f", "dev", &c2]);
         git(h, &["-C", &at("attag"), "pack-refs", "--all"]);
         // A commit on no branch or tag.
-        git(h, &["-C", &at("nothing"), "checkout", "-q", "--detach", &c2]);
-        git(h, &["-C", &at("nothing"), "commit", "-q", "--allow-empty", "-m", "x"]);
+        git(
+            h,
+            &["-C", &at("nothing"), "checkout", "-q", "--detach", &c2],
+        );
+        git(
+            h,
+            &[
+                "-C",
+                &at("nothing"),
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "x",
+            ],
+        );
         // A packed main at HEAD, but the loose main moved on.
-        git(h, &["-C", &at("stale"), "checkout", "-q", "--detach", "main"]);
+        git(
+            h,
+            &["-C", &at("stale"), "checkout", "-q", "--detach", "main"],
+        );
         git(h, &["-C", &at("stale"), "pack-refs", "--all"]);
         git(h, &["-C", &at("stale"), "branch", "-q", "-f", "main", &c1]);
         // No local branch at all.
-        git(h, &["-C", &at("nobranch"), "checkout", "-q", "--detach", &c2]);
-        git(h, &["-C", &at("nobranch"), "branch", "-q", "-D", "main", "dev"]);
+        git(
+            h,
+            &["-C", &at("nobranch"), "checkout", "-q", "--detach", &c2],
+        );
+        git(
+            h,
+            &["-C", &at("nobranch"), "branch", "-q", "-D", "main", "dev"],
+        );
         // A HEAD that cannot be told.
         fs::write(t.join("garbage/.git/HEAD"), "not a commit\n").unwrap();
         fs::write(t.join("reftable/.git/HEAD"), "ref: refs/heads/.invalid\n").unwrap();
@@ -5423,7 +5459,18 @@ mod tests {
         // branch, no default.
         git(h, &["clone", "-q", "--bare", &file, &at("bare.git")]);
         fs::write(t.join("bare.git/HEAD"), format!("{c1}\n")).unwrap();
-        git(h, &["--git-dir", &at("bare.git"), "branch", "-q", "-f", "main", &c2]);
+        git(
+            h,
+            &[
+                "--git-dir",
+                &at("bare.git"),
+                "branch",
+                "-q",
+                "-f",
+                "main",
+                &c2,
+            ],
+        );
         let r = scan(&t, None).unwrap();
         let got = heads(&r);
         let want = |b: Option<&str>, counted: bool| (b.map(String::from), counted);
@@ -5438,7 +5485,10 @@ mod tests {
         assert_eq!(got["reftable"], want(None, true));
         assert_eq!(got["bare.git"], want(Some("refs/heads/dev"), false));
         // Without main or the remote's HEAD branch: name order.
-        git(h, &["-C", &at("several"), "branch", "-q", "-f", "main", &c1]);
+        git(
+            h,
+            &["-C", &at("several"), "branch", "-q", "-f", "main", &c1],
+        );
         git(h, &["-C", &at("several"), "branch", "-q", "-f", "dev", &c1]);
         let got = heads(&scan(&t, None).unwrap());
         assert_eq!(got["several"], want(Some("refs/heads/aa"), false));
@@ -5479,7 +5529,11 @@ mod tests {
         };
         assert_eq!(repo("remotehead").as_deref(), Some("refs/heads/dev"));
         assert_eq!(repo("onbranch"), None);
-        assert!(s.skipped.iter().any(|k| k.path == "stale" && k.reason == "detached_head"));
+        assert!(
+            s.skipped
+                .iter()
+                .any(|k| k.path == "stale" && k.reason == "detached_head")
+        );
         let mut forged = r.clone();
         for x in &mut forged.repos {
             if x.path == "remotehead" {
@@ -5494,7 +5548,9 @@ mod tests {
         let cfg = relocated(&c);
         for p in ["remotehead", "onbranch"] {
             assert!(
-                s.skipped.iter().any(|k| k.path == p && k.reason == "detached_head"),
+                s.skipped
+                    .iter()
+                    .any(|k| k.path == p && k.reason == "detached_head"),
                 "{p}"
             );
             let e = cfg.hosts[0].repos.iter().find(|x| x.path == p).unwrap();
@@ -5679,7 +5735,10 @@ mod tests {
             .collect();
         assert_eq!(
             taken,
-            [("super", "super/.git"), ("super/lib", "super/.git/modules/lib")]
+            [
+                ("super", "super/.git"),
+                ("super/lib", "super/.git/modules/lib")
+            ]
         );
     }
 
@@ -5695,7 +5754,17 @@ mod tests {
         let s = sup.strip_prefix("file://").unwrap();
         git(
             d.path(),
-            &["-C", s, "submodule", "add", "-q", "--name", "bad name", &lib, "lib2"],
+            &[
+                "-C",
+                s,
+                "submodule",
+                "add",
+                "-q",
+                "--name",
+                "bad name",
+                &lib,
+                "lib2",
+            ],
         );
         git(d.path(), &["-C", s, "commit", "-qm", "named"]);
         let t = d.path().join("tree");
@@ -5718,16 +5787,28 @@ mod tests {
         );
         let r = scan(&t, None).unwrap();
         let reason = |p: &str| skip_of(&r, p).map(|k| k.reason.clone());
-        assert_eq!(reason("super/lib2").as_deref(), Some("submodule_name"), "{r:?}");
+        assert_eq!(
+            reason("super/lib2").as_deref(),
+            Some("submodule_name"),
+            "{r:?}"
+        );
         assert_eq!(reason("shallow").as_deref(), Some("shallow_clone"), "{r:?}");
         for p in ["shallow/lib", "shallow/lib2"] {
-            assert_eq!(reason(p).as_deref(), Some("submodule_of_skipped"), "{p}: {r:?}");
+            assert_eq!(
+                reason(p).as_deref(),
+                Some("submodule_of_skipped"),
+                "{p}: {r:?}"
+            );
         }
         for why in ["submodule_name", "submodule_of_skipped"] {
             assert!(counts_as_unsearched(why), "{why}");
         }
         let rem = |p: &str| skip_remedy(skip_of(&r, p).unwrap(), None).unwrap();
-        assert!(rem("super/lib2").contains(".gitmodules"), "{}", rem("super/lib2"));
+        assert!(
+            rem("super/lib2").contains(".gitmodules"),
+            "{}",
+            rem("super/lib2")
+        );
         assert!(rem("shallow/lib").contains("that repository's remedy"));
         let k = ScanSkip {
             path: "super/.git/modules/x".into(),
@@ -5764,6 +5845,9 @@ mod tests {
         // `..` past the root cannot be told.
         std::os::unix::fs::symlink("../../outside", t.join("up")).unwrap();
         let r = scan(&t, None).unwrap();
-        assert_eq!(skip_of(&r, "up").map(|k| k.reason.as_str()), Some("symlink"));
+        assert_eq!(
+            skip_of(&r, "up").map(|k| k.reason.as_str()),
+            Some("symlink")
+        );
     }
 }

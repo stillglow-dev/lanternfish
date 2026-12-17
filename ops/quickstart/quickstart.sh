@@ -721,7 +721,7 @@ generate() {
   # init generates (an image's solo init refuses without it).
   local init=(quickstart init --conf /var/lib/lanternfish --port "$PORT" --disk-floor-gb "$FLOOR" --tls-clients)
   if [[ -n "$REPOS" ]]; then
-    say "== scanning $REPOS (committed history only: uncommitted changes and untracked files are not indexed)"
+    say "== scanning $REPOS (committed history only: uncommitted changes, untracked files and a checked-out commit that no local branch or tag points at are not indexed)"
     local name
     name="$(basename "$REPOS")"
     if ! dcrun scan quickstart scan --root /repos "--root-name=$name" "--host-root=$REPOS" </dev/null |
@@ -1487,7 +1487,7 @@ ${opener}  open:     $url/
 $agents
   ${CLIENT_NOTE:-lfrg:     not configured}
 
-  indexed:  ${INDEXED:-?} of ${CONFIGURED:-?} configured repositories$where; committed history only
+  indexed:  ${INDEXED:-?} of ${CONFIGURED:-?} configured repositories$where; committed history only (a checked-out commit only when a local branch or tag points at it)
   skipped:  ${s:-?}$skipnote$missing
   This was checked once, when the daemon started. A fetch that fails later
   is in: $ME logs (reconcile_failed); the search page names a repository

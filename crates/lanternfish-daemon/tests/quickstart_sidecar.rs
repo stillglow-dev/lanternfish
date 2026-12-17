@@ -428,7 +428,10 @@ fn up(repos: &Path, work: &Path, port: u16) -> Up {
     let conf = work.join("conf");
     if !conf.exists() {
         use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new().mode(0o700).create(&conf).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&conf)
+            .unwrap();
     }
     let opts = quickstart::InitOpts {
         conf: conf.clone(),
@@ -540,11 +543,8 @@ fn sync_index_search(cfg: &lanternfish_daemon::config::Config, markers: &[&str])
             };
             let got = snap.search(&q, &opts).unwrap();
             assert!(got.complete);
-            let mut at: Vec<(String, String)> = got
-                .hits
-                .into_iter()
-                .map(|h| (h.repo, h.ref_name))
-                .collect();
+            let mut at: Vec<(String, String)> =
+                got.hits.into_iter().map(|h| (h.repo, h.ref_name)).collect();
             at.sort();
             at.dedup();
             at
@@ -598,13 +598,31 @@ fn a_recursive_clone_is_indexed_and_searched_whatever_its_submodules_check_out()
     let sp = src.join("super");
     let sp = sp.to_str().unwrap();
     let allow = ["-c", "protocol.file.allow=always"];
-    run(&[allow[0], allow[1], "-C", sp, "submodule", "add", "-q", &file("lib"), "lib"]);
+    run(&[
+        allow[0],
+        allow[1],
+        "-C",
+        sp,
+        "submodule",
+        "add",
+        "-q",
+        &file("lib"),
+        "lib",
+    ]);
     run(&["-C", sp, "commit", "-qm", "sub"]);
     let repos = dir.path().join("repos");
     std::fs::create_dir(&repos).unwrap();
     let sup = repos.join("super");
     let sup_s = sup.to_str().unwrap().to_string();
-    run(&[allow[0], allow[1], "clone", "-q", "--recurse-submodules", &file("super"), &sup_s]);
+    run(&[
+        allow[0],
+        allow[1],
+        "clone",
+        "-q",
+        "--recurse-submodules",
+        &file("super"),
+        &sup_s,
+    ]);
     let work = dir.path().join("work");
     std::fs::create_dir(&work).unwrap();
     let sidecar = Sidecar::start(&sidecar_command(), &repos);
@@ -634,11 +652,32 @@ fn a_recursive_clone_is_indexed_and_searched_whatever_its_submodules_check_out()
     std::fs::write(lib.join("new.go"), "func NewLibMarker() {}\n").unwrap();
     run(&["-C", lp, "add", "new.go"]);
     run(&["-C", lp, "commit", "-qm", "new"]);
-    run(&[allow[0], allow[1], "-C", sp, "submodule", "update", "-q", "--remote", "lib"]);
+    run(&[
+        allow[0],
+        allow[1],
+        "-C",
+        sp,
+        "submodule",
+        "update",
+        "-q",
+        "--remote",
+        "lib",
+    ]);
     run(&["-C", sp, "commit", "-qam", "bump"]);
     run(&["-C", &sup_s, "pull", "-q", "--no-rebase"]);
-    run(&[allow[0], allow[1], "-C", &sup_s, "submodule", "update", "-q"]);
-    assert!(sup.join("lib/new.go").exists(), "the new code is checked out");
+    run(&[
+        allow[0],
+        allow[1],
+        "-C",
+        &sup_s,
+        "submodule",
+        "update",
+        "-q",
+    ]);
+    assert!(
+        sup.join("lib/new.go").exists(),
+        "the new code is checked out"
+    );
     let u = up(&repos, &work, sidecar.port);
     let line = u
         .lines
@@ -673,14 +712,24 @@ fn a_recursive_clone_is_indexed_and_searched_whatever_its_submodules_check_out()
     assert!(u.cfg.quickstart.is_none());
     let s = sync_index_search(&u.cfg, &markers);
     let branch = s.defaults["local/super/lib"].clone();
-    assert_ne!(branch, "refs/heads/main", "the default moved to the remedy's branch");
+    assert_ne!(
+        branch, "refs/heads/main",
+        "the default moved to the remedy's branch"
+    );
     assert!(s.on_default(1, "local/super/lib"), "{:?}", s.hits);
     assert!(s.on_default(0, "local/super/lib"), "{:?}", s.hits);
 
     // 4. The user switches the submodule to a branch of their own and runs
     // up again: no default is written, and the checked-out branch (the
     // sidecar's HEAD) becomes the default, not the one written before.
-    run(&["-C", &sup.join("lib").to_string_lossy(), "switch", "-q", "-c", "work"]);
+    run(&[
+        "-C",
+        &sup.join("lib").to_string_lossy(),
+        "switch",
+        "-q",
+        "-c",
+        "work",
+    ]);
     let u = up(&repos, &work, sidecar.port);
     assert!(u.lines.iter().any(|l| l.contains("not searched: 0;")));
     let s = sync_index_search(&u.cfg, &markers);
@@ -695,7 +744,13 @@ fn a_recursive_clone_is_indexed_and_searched_whatever_its_submodules_check_out()
     // a branch at the commit is written as the default again, by name
     // order the remedy's, and the defaults written before leave nothing
     // stale.
-    run(&["-C", &sup.join("lib").to_string_lossy(), "checkout", "-q", "--detach"]);
+    run(&[
+        "-C",
+        &sup.join("lib").to_string_lossy(),
+        "checkout",
+        "-q",
+        "--detach",
+    ]);
     let u = up(&repos, &work, sidecar.port);
     assert!(u.lines.iter().any(|l| l.contains("not searched: 0;")));
     let s = sync_index_search(&u.cfg, &markers);
