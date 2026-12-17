@@ -307,3 +307,106 @@ fn the_sidecar_serves_refs_a_repository_hides() {
         wrong.join("\n")
     );
 }
+
+/// R175 round 3: a submodule of a recursive clone is served from its own
+/// git directory (`<super>/.git/modules/<name>`), and a clone nested in a
+/// working copy from its own: the scan finds both, `init`'s entries name
+/// them, and the sidecar's fetch of each URL brings every branch and tag.
+#[test]
+fn the_sidecar_serves_submodules_and_nested_clones() {
+    use lanternfish_daemon::quickstart;
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    repo(&src, "lib", &[]);
+    repo(&src, "super", &[]);
+    let file = |n: &str| format!("file://{}", src.join(n).display());
+    let sup = src.join("super");
+    let sp = sup.to_str().unwrap();
+    run(&[
+        "-c",
+        "protocol.file.allow=always",
+        "-C",
+        sp,
+        "submodule",
+        "add",
+        "-q",
+        &file("lib"),
+        "lib",
+    ]);
+    run(&["-C", sp, "commit", "-qm", "sub"]);
+    run(&["-C", sp, "tag", "-f", "v1"]);
+    run(&["-C", sp, "branch", "-f", "side"]);
+    let repos = dir.path().join("repos");
+    std::fs::create_dir(&repos).unwrap();
+    let at = |p: &str| repos.join(p).to_str().unwrap().to_string();
+    run(&[
+        "-c",
+        "protocol.file.allow=always",
+        "clone",
+        "-q",
+        "--recurse-submodules",
+        &file("super"),
+        &at("super"),
+    ]);
+    run(&["clone", "-q", &file("lib"), &at("super/vendor")]);
+    for p in ["super", "super/vendor"] {
+        // Every branch of the source, as the sidecar test's fixtures.
+        run(&["-C", &at(p), "branch", "-q", "side", "origin/side"]);
+    }
+    run(&["-C", &at("super/lib"), "branch", "-q", "-f", "main", "HEAD"]);
+    run(&[
+        "-C",
+        &at("super/lib"),
+        "branch",
+        "-q",
+        "side",
+        "origin/side",
+    ]);
+
+    let report = quickstart::scan(&repos, None).unwrap();
+    let sidecar = Sidecar::start(&sidecar_command(), &repos);
+    let mut skipped = Vec::new();
+    let entries = quickstart::local_entries(&report, sidecar.port, &mut skipped);
+    assert!(skipped.is_empty(), "{skipped:?}");
+    let mut got: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|e| {
+            (
+                e.path.as_str(),
+                e.url.rsplit_once(&format!(":{}/", sidecar.port)).unwrap().1,
+            )
+        })
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            ("super", "super/.git"),
+            ("super/lib", "super/.git/modules/lib"),
+            ("super/vendor", "super/vendor/.git"),
+        ]
+    );
+    for e in &entries {
+        let mirror = dir.path().join(format!("m-{}", e.path.replace('/', "-")));
+        let m = mirror.to_str().unwrap();
+        run(&["init", "-q", "--bare", m]);
+        run(&[
+            "--git-dir",
+            m,
+            "fetch",
+            "-q",
+            &e.url,
+            "+refs/heads/*:refs/heads/*",
+            "+refs/tags/*:refs/tags/*",
+        ]);
+        let refs = run(&["--git-dir", m, "for-each-ref", "--format=%(refname)"]);
+        let refs: Vec<&str> = refs.lines().collect();
+        assert_eq!(
+            refs,
+            ["refs/heads/main", "refs/heads/side", "refs/tags/v1"],
+            "{}",
+            e.path
+        );
+    }
+}
