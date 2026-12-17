@@ -23,8 +23,10 @@
 #  3. quickstart.sh up --repos; the skipped list names only the symlink out
 #     of the folder, and answers are complete (MCP, lfrg, /api/search, the
 #     page); at "down and up", a .git file, a shallow and a partial clone
-#     and a name with a space are named with remedies and every answer is
-#     incomplete (setup_skipped); `--help` exits 0; the banner names https://127.0.0.1:<port>/,
+#     and a name with a space are named with remedies (which name the
+#     folder's host path) and every answer is incomplete (setup_skipped),
+#     while a recursive clone's submodule and a clone nested in a working
+#     copy are indexed and searched; `--help` exits 0; the banner names https://127.0.0.1:<port>/,
 #     the certificate's pin (the one served, and `fingerprint`'s) and one
 #     `claude mcp add lanternfish -- <lfrg> mcp` line, and no http, Bearer
 #     or curl line; plain http to the port gets no HTTP answer; MCP
@@ -959,6 +961,18 @@ git clone -q --bare "$REPOS/alpha.git" "$WORK/filtersrc.git"
 git -C "$WORK/filtersrc.git" config uploadpack.allowFilter true
 git clone -q --filter=blob:none -o upstream "file://$WORK/filtersrc.git" "$REPOS/partial"
 git clone -q "$REPOS/alpha.git" "$REPOS/has space"
+# Inside a working copy (R175 round 3): a recursive clone's submodule is
+# indexed from the superproject's .git/modules, and a clone nested in the
+# working copy from its own .git. Both are searched; neither is skipped.
+git init -q "$WORK/libsrc"
+printf 'package lib\n\nfunc SubmoduleSmokeMarker() {}\n' >"$WORK/libsrc/lib.go"
+git -C "$WORK/libsrc" add lib.go
+git -C "$WORK/libsrc" -c user.email=smoke@example.test -c user.name=smoke commit -qm "smoke: a submodule's own commit"
+git clone -q "$REPOS/alpha.git" "$WORK/supersrc"
+git -C "$WORK/supersrc" -c protocol.file.allow=always submodule add -q "file://$WORK/libsrc" lib
+git -C "$WORK/supersrc" -c user.email=smoke@example.test -c user.name=smoke commit -qm "smoke: a submodule"
+git -c protocol.file.allow=always clone -q --recurse-submodules "file://$WORK/supersrc" "$REPOS/super"
+git clone -q "file://$WORK/libsrc" "$REPOS/super/nested"
 printf 'package spaced\n\nfunc SpacedNameSmokeMarker() {}\n' >"$REPOS/has space/spaced_marker.go"
 git -C "$REPOS/has space" add spaced_marker.go
 git -C "$REPOS/has space" -c user.email=smoke@example.test -c user.name=smoke commit -qm "smoke: only the skipped repository holds this"
@@ -978,8 +992,16 @@ GEN3="$(sed -n 's/^ready: "generation":\([0-9]*\);.*/\1/p' "$WORK/up2.out")"
 [[ "$(search "$TOKEN" RotateSmokeMarker)" == "local/wc" ]] || fail "data did not survive down and up"
 echo "ok  a new token; generation $GEN3; data kept"
 grep -q '^skipped: gitfile (git_file: ' "$WORK/up2.out" || fail "the .git file is not named with its remedy"
-grep -qF 'skipped: shallow (shallow_clone: run `git -C shallow fetch --unshallow`, then up again)' "$WORK/up2.out" || fail "the shallow clone is not named with its remedy"
-grep -qF '`git -C partial fetch --refetch upstream`' "$WORK/up2.out" || fail "the partial clone's remedy does not name its remote"
+# The remedies name the folder's host path (as quickstart.sh resolves it),
+# so they work from any directory.
+RREPOS="$(cd "$REPOS" && pwd -P)"
+grep -qF "skipped: shallow (shallow_clone: run \`git -C '$RREPOS/shallow' fetch --unshallow\`, then up again)" "$WORK/up2.out" || fail "the shallow clone is not named with its remedy"
+grep -qF "\`git -C '$RREPOS/partial' fetch --refetch upstream\`" "$WORK/up2.out" || fail "the partial clone's remedy does not name its remote"
+grep -q '^note: repositories nested inside a working copy more than 3' "$WORK/up2.out" || fail "up does not say how deep it looks inside a working copy"
+! grep -qE '^skipped: super' "$WORK/up2.out" || fail "the recursive clone or the nested clone is listed"
+GOT="$(search "$TOKEN" SubmoduleSmokeMarker 2>/dev/null || true)"
+[[ "$GOT" == "local/super/lib local/super/nested" ]] || fail "the submodule and the nested clone are not both searched: '$GOT'"
+echo "ok  a recursive clone's submodule and a clone nested in a working copy are indexed"
 grep -q '^skipped: has space (name: ' "$WORK/up2.out" || fail "the name with a space is not named"
 grep -q 'skipped: 5; not searched: 4;' "$WORK/up2.out" || fail "up2: the counts"
 grep -q '4 of them may hide a repository' "$WORK/up2.out" || fail "the banner does not say answers are incomplete"
@@ -1014,6 +1036,8 @@ PAGE="$(curl -ks -b "$WORK/jar2" "$URL/search?q=HttpClient&refs=refs%2F**")"
 grep -q 'Incomplete: directories skipped at setup' <<<"$PAGE" || fail "the search page does not say the setup skipped directories"
 record "skipped directories: every answer is complete: false with one setup_skipped entry (count 4); lfrg exit 3; /api/search 422"
 echo "ok  directories that may hide a repository: named with remedies; every answer incomplete"
+# The later steps count the folder's repositories as before.
+rm -rf "$REPOS/super"
 
 step "fetch failures, first start and restarts"
 # 127.0.0.1:9 inside the daemon's network namespace: refused at once, and
