@@ -476,7 +476,7 @@ fn open_launches_without_the_link_in_argv() {
     assert!(!e.contains("code="), "{e}");
     assert!(
         e.contains(&format!(
-            "lfrg open: opening http://{host}/ in your browser\n"
+            "lfrg open: opening http://{host}/ in your browser\n           Keep this running while you use the page; Ctrl-C ends it.\n"
         )),
         "{e}"
     );
@@ -507,6 +507,7 @@ fn open_launches_without_the_link_in_argv() {
             );
         }
         assert!(!e.contains("opening http"), "{e}");
+        assert!(!e.contains("use the address above"), "{e}");
         let cookie = r.browse(&printed);
         assert_eq!(r.get(&cookie, "/search?q=x").status, 200);
         assert_eq!(r.end(), 0);

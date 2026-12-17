@@ -353,17 +353,18 @@ pub fn run_with(argv: Vec<String>, sys: &mut dyn Sys, esc: &Escaper, mut hooks: 
     };
     if launched {
         line(sys, &format!("opening {page} in your browser"));
+        let _ = writeln!(
+            sys.err(),
+            "           Keep this running while you use the page; Ctrl-C ends it.\n           Only that browser is signed in: to reopen the page there, use the address above;\n           for another browser, run lfrg open again."
+        );
     } else {
+        // The printed link works once: no "use the address above" here.
         line(
             sys,
             "open this address in a browser on this computer within 2 minutes; it works once:",
         );
         let _ = writeln!(sys.err(), "  {start}");
     }
-    let _ = writeln!(
-        sys.err(),
-        "           Keep this running while you use the page; Ctrl-C ends it.\n           Only that browser is signed in: to reopen the page there, use the address above;\n           for another browser, run lfrg open again."
-    );
     let stopper = serve.stopper();
     let (tx, done) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
