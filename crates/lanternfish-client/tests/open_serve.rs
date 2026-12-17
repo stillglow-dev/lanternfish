@@ -1261,3 +1261,64 @@ fn open_reports_only_refusals_of_open_connections() {
     assert!(out.is_empty());
     assert_eq!(*r.notices.lock().unwrap(), vec![Notice::Refused]);
 }
+
+/// After its answer a connection keeps reading what the client still
+/// sends for two seconds in all, not two seconds per byte.
+#[test]
+fn open_closes_a_trickling_connection() {
+    let r = run();
+    let mut s = TcpStream::connect(format!("127.0.0.1:{}", r.port)).unwrap();
+    // A body the GET may not have: the answer is written before it is read.
+    write!(
+        s,
+        "GET /search HTTP/1.1\r\nhost: {}\r\ncontent-length: 1000000\r\n\r\n",
+        r.host()
+    )
+    .unwrap();
+    let t0 = Instant::now();
+    let mut closed = None;
+    while t0.elapsed() < Duration::from_secs(8) {
+        if s.write_all(b"x").is_err() {
+            closed = Some(t0.elapsed());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let closed = closed.expect("still open after 8 s");
+    assert!(closed < Duration::from_secs(5), "{closed:?}");
+}
+
+/// At the end, an answer already being written is finished before
+/// serving returns, though it takes longer than requests in flight may.
+#[test]
+fn open_end_finishes_an_answer_being_written() {
+    let big = vec![b'a'; 8 << 20];
+    let r = run_with(lookup(), move |_| {
+        let mut p = page(200, "");
+        p.body = big.clone();
+        Ok(p)
+    });
+    let c = format!("lfrg_open={}", sign_in(&r));
+    let mut s = TcpStream::connect(format!("127.0.0.1:{}", r.port)).unwrap();
+    write!(
+        s,
+        "GET /search HTTP/1.1\r\nhost: {}\r\ncookie: {c}\r\n\r\n",
+        r.host()
+    )
+    .unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let mut first = [0u8; 1024];
+    s.read_exact(&mut first).unwrap();
+    // The answer is being written; the end begins; the reader is slow.
+    r.stop.store(true, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_secs(7));
+    let early = r.done.lock().unwrap().try_recv().ok();
+    let mut rest = Vec::new();
+    let _ = s.read_to_end(&mut rest);
+    let mut all = first.to_vec();
+    all.extend(rest);
+    let a = parse(all);
+    assert_eq!(a.body.len(), 8 << 20);
+    assert_eq!(early, None, "serving ended while the answer was written");
+    assert_eq!(r.ended(), Some(Ended::Stopped));
+}

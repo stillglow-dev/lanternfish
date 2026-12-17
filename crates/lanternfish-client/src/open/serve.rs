@@ -23,7 +23,7 @@
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -48,6 +48,11 @@ pub const MAX_CONNS: usize = 32;
 const READ_TIME: Duration = Duration::from_secs(10);
 /// How long finishing requests may take at the end.
 const DRAIN_TIME: Duration = Duration::from_secs(5);
+/// How long the end waits, in all, for answers already being written.
+const WRITE_END: Duration = Duration::from_secs(30);
+/// How long, in all, a connection takes what the browser still sends
+/// after its answer.
+const LINGER: Duration = Duration::from_secs(2);
 /// A request header copied to the server is at most this long.
 const MAX_COPIED: usize = 1024;
 /// Binding a port free on both loopback addresses is tried this often.
@@ -199,6 +204,8 @@ struct Shared {
     signed_out: AtomicBool,
     last_refused: Mutex<Option<Instant>>,
     active: Mutex<usize>,
+    /// Connections writing their answer.
+    writing: AtomicUsize,
     idle: Condvar,
 }
 
@@ -272,6 +279,7 @@ impl Serve {
             signed_out: AtomicBool::new(false),
             last_refused: Mutex::new(None),
             active: Mutex::new(0),
+            writing: AtomicUsize::new(0),
             idle: Condvar::new(),
             opts,
         };
@@ -317,7 +325,8 @@ impl Serve {
     }
 
     /// Serve until the stop flag is set or the browser signs out; then
-    /// stop accepting and let requests in flight finish (at most 5 s).
+    /// stop accepting and let requests in flight finish (at most 5 s). An
+    /// answer already being written is finished (at most 30 s in all).
     pub fn run(self) -> Ended {
         for l in &self.listeners {
             let _ = l.set_nonblocking(true);
@@ -352,15 +361,23 @@ impl Serve {
             }
         }
         drop(self.listeners);
-        let until = Instant::now() + DRAIN_TIME;
+        let began = Instant::now();
         let mut n = sh.active.lock().expect("active lock");
-        while *n > 0 {
-            let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+        loop {
+            let now = Instant::now();
+            let draining = *n > 0 && now < began + DRAIN_TIME;
+            let writing = sh.writing.load(Ordering::SeqCst) > 0 && now < began + WRITE_END;
+            if !(draining || writing) {
                 break;
             }
-            n = sh.idle.wait_timeout(n, left).expect("active lock").0;
+            // Short waits: a finished write is not signalled under the lock.
+            n = sh
+                .idle
+                .wait_timeout(n, Duration::from_millis(50))
+                .expect("active lock")
+                .0;
         }
+        drop(n);
         if sh.signed_out.load(Ordering::SeqCst) {
             Ended::SignedOut
         } else {
@@ -1223,14 +1240,22 @@ fn connection(sh: &Shared, mut s: TcpStream) {
             (out, req.method == "HEAD")
         }
     };
+    sh.writing.fetch_add(1, Ordering::SeqCst);
     let _ = s.write_all(&out.0.bytes(out.1)).and_then(|_| s.flush());
     let _ = s.shutdown(Shutdown::Write);
+    sh.writing.fetch_sub(1, Ordering::SeqCst);
+    sh.idle.notify_all();
     // Take what the browser still sends (an unread body) before closing,
-    // so the close does not reset the connection under the answer.
-    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+    // so the close does not reset the connection under the answer: at
+    // most 64 KiB, within LINGER in all.
+    let until = Instant::now() + LINGER;
     let mut sink = [0u8; 4096];
     let mut drained = 0usize;
     while drained < (64 << 10) {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() || s.set_read_timeout(Some(left)).is_err() {
+            break;
+        }
         match s.read(&mut sink) {
             Ok(0) | Err(_) => break,
             Ok(n) => drained += n,
