@@ -1189,6 +1189,8 @@ project_cfg_home() { printf '%s/quickstart-%s' "$(cfg_dir)" "$PROJECT"; }
 # First words of the client.toml this script writes: how it knows it is its own.
 client_mark() { printf '%s' "# written by lanternfish quickstart.sh"; }
 CLIENT_NOTE="" CLIENT_XDG=""
+# Whether the last banner printed the paste lines (0: an lfrg was refused).
+PASTE_LINE=1
 
 # The pin of the quick start's certificate, from init's last `configured:`
 # line (never from the network), or empty.
@@ -1250,7 +1252,7 @@ write_client_config() {
     [[ "$(projects)" -le 1 ]] || CLIENT_XDG="$(project_cfg_home)"
   else
     CLIENT_NOTE="lfrg:     $toml is yours and was left alone; this quick start's own
-            lfrg config is $own/client.toml (the lines above use it)"
+            lfrg config is $own/client.toml (the lines to paste use it)"
     CLIENT_XDG="$(project_cfg_home)"
   fi
 }
@@ -1328,6 +1330,12 @@ lfrg_ok() {
   not_writable_by_others "$1" && not_writable_by_others "${d:-/}"
 }
 
+# Whether chmod go-w on $1 is the user's to run: $1 is the user's own
+# (by ls, as trust_problem reads it) and not a sticky shared directory.
+own_not_shared() {
+  [[ "$(ls -lLdn "$1" 2>/dev/null | awk 'NR == 1 { print $3 }')" == "$(id -u 2>/dev/null)" && ! -k "$1" ]]
+}
+
 # The first lfrg find_lfrg would have taken but the rule above refused,
 # as two lines: what and why, then what to do. Nothing when there is none.
 lfrg_refusal() {
@@ -1352,10 +1360,11 @@ lfrg_refusal() {
       printf '%s (its directory %s) %s\n' "$p" "$d" "$why"
       p="$d"
     fi
-    case "$why" in
-      "can be written"*) printf 'chmod go-w %s, then run this again\n' "$(shq "$p")" ;;
-      *) printf 'use an lfrg that you or root own, in a directory you or root own (LF_LFRG names it)\n' ;;
-    esac
+    if [[ "$why" == "can be written"* ]] && own_not_shared "$p"; then
+      printf 'chmod go-w %s\n' "$(shq "$p")"
+    else
+      printf 'use an lfrg that you or root own, in a directory only you or root can write (LF_LFRG names it)\n'
+    fi
     return 0
   done
   return 0
@@ -1393,9 +1402,21 @@ shq() {
 # lfrg path (empty: not found), $2 the project's own config home when the
 # per-project form is needed (empty: the plain form), $3 (with $1 empty)
 # lfrg_refusal's lines, when an lfrg was found but refused. Each paste line
-# is a single line at two spaces.
+# is a single line at two spaces. With an lfrg refused there is no paste
+# line: the name lfrg alone could run the refused one (Claude Code looks it
+# up in its own PATH). rotate-token prints the line once that is fixed.
 agent_lines() {
   local lfrg env="" name=lanternfish
+  if [[ -z "$1" && -n "${3:-}" ]]; then
+    printf '            No line to paste yet. lfrg was not used: %s\n' "${3%%$'\n'*}"
+    printf '            lfrg must be owned by you or root, in a directory only you or root\n'
+    printf '            can write (operator guide §1.0), and the name lfrg alone could run\n'
+    printf '            this one. What to do:\n'
+    printf '              %s\n' "${3#*$'\n'}"
+    printf '            Then run %s rotate-token: it prints the line to paste (and a\n' "$ME"
+    printf '            new sign-in token, which signs browsers out).\n'
+    return 0
+  fi
   lfrg="$(shq "${1:-lfrg}")"
   if [[ -n "$2" ]]; then
     env="XDG_CONFIG_HOME=$(shq "$2")"
@@ -1406,13 +1427,7 @@ agent_lines() {
     printf '  claude mcp add %s -- %s mcp\n' "$name" "$lfrg"
     printf '            check:  %s whoami\n' "$lfrg"
   fi
-  if [[ -n "$1" ]]; then
-    :
-  elif [[ -n "${3:-}" ]]; then
-    printf '            lfrg was not used: %s\n' "${3%%$'\n'*}"
-    printf '            lfrg must be owned by you or root, in a directory only you or root can\n'
-    printf '            write (operator guide §1.0). To use it: %s\n' "${3#*$'\n'}"
-  else
+  if [[ -z "$1" ]]; then
     printf '            lfrg is not installed: the site installer puts it in ~/.local/bin;\n            then use its absolute path in the line above\n'
   fi
   return 0
@@ -1424,6 +1439,8 @@ banner() {
   local found refused=""
   found="$(find_lfrg)"
   [[ -n "$found" ]] || refused="$(lfrg_refusal)"
+  PASTE_LINE=1
+  [[ -n "$found" || -z "$refused" ]] || PASTE_LINE=0
   agents="$(agent_lines "$found" "$CLIENT_XDG" "$refused")"
   last="$(tail -1 "$STATE/init.out" 2>/dev/null || true)"
   s="$(printf '%s\n' "$last" | sed -n 's/.*; skipped: \([0-9]*\);.*/\1/p')"
@@ -1522,7 +1539,9 @@ cert_word() {
 # over to it ($2 = 1), or when init renewed the certificate of a quick
 # start that had one ($1, the pin before).
 after_init_notes() {
-  local before="$1" moved="$2"
+  local before="$1" moved="$2" line="the 'claude mcp add' line above."
+  [[ "$PASTE_LINE" == 1 ]] || line="the 'claude mcp add' line that
+$ME rotate-token prints once lfrg can be used (see agents: above)."
   if [[ "$moved" == 1 ]]; then
     cat <<EOF
 
@@ -1530,7 +1549,7 @@ This quick start now serves https with its own certificate, and the sign-in
 token has changed (it changes at every start from now on). Claude Code still
 holds the old token, which no longer works: in each project where you added
 lanternfish ('claude mcp list' there shows it), run 'claude mcp remove
-lanternfish', then add it once with the 'claude mcp add' line above.
+lanternfish', then add it once with $line
 Browsers: open https://127.0.0.1:$PORT/ and sign in with the token above.
 If you exported LANTERNFISH_TOKEN or LANTERNFISH_TOKEN_FILE for this quick
 start, unset them: lfrg reads its own files.

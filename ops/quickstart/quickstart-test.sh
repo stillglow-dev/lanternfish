@@ -402,14 +402,32 @@ stub_lfrg "$d/home/.local/bin"
 run_in "$d" "$d" "$T/lfrg-path-bin" up --url "$URL" --port 47765
 has "$d/out" "  claude mcp add lanternfish -- $T/lfrg-path-bin/lfrg mcp"; check "lfrg: found on PATH" $? "$(grep 'mcp add' "$d/out")"
 
-# An lfrg in a directory others can write is skipped.
+# An lfrg found but refused: no paste line at all (the name lfrg alone
+# could run the refused one through Claude Code's PATH), why, what to do,
+# and the command that prints the line once that is done.
+has_line() { grep -qxF -- "$2" "$1"; }
+no_bare_lfrg() { ! grep -qE '(^|[ =])lfrg (mcp|whoami)' "$1" && ! grep -q 'claude mcp add' "$1"; }
+refused_text() { # refused_text DIR LABEL: what every refused case prints
+  [[ "$(cat "$1/rc")" == 0 ]] && no_bare_lfrg "$1/out"
+  check "lfrg: no line that can run the refused lfrg ($2)" $? "$(grep -E 'mcp add|whoami' "$1/out")"
+  has "$1/out" "            No line to paste yet. lfrg was not used: "
+  check "lfrg: no line to paste yet, said ($2)" $? "$(grep -A8 '^  agents:' "$1/out")"
+  has_line "$1/out" "            this one. What to do:"; check "lfrg: why there is none ($2)" $? "$(grep -A8 '^  agents:' "$1/out")"
+  has_line "$1/out" "            Then run $QS rotate-token: it prints the line to paste (and a"
+  check "lfrg: the command that prints it ($2)" $? "$(grep -A8 '^  agents:' "$1/out")"
+  ! has "$1/out" "lfrg is not installed"; check "lfrg: and not called not installed ($2)" $?
+}
+OTHER_LFRG="              use an lfrg that you or root own, in a directory only you or root can write (LF_LFRG names it)"
+
+# An lfrg in a directory others can write (the user's own) is refused.
 d="$(new lfrg-ow)"
 stub_lfrg "$T/lfrg-ow-bin"
 chmod 0757 "$T/lfrg-ow-bin"
 EXTRA_ENV=(LF_LFRG="$T/lfrg-ow-bin/lfrg")
 run_in "$d" "$d" "$T/lfrg-ow-bin" up --url "$URL" --port 47765
 EXTRA_ENV=()
-has "$d/out" "  claude mcp add lanternfish -- lfrg mcp"; check "lfrg: one in a directory others can write is skipped" $? "$(grep 'mcp add' "$d/out")"
+refused_text "$d" "others can write"
+has_line "$d/out" "              chmod go-w $T/lfrg-ow-bin"; check "lfrg: chmod go-w the user's own directory" $? "$(grep -A8 '^  agents:' "$d/out")"
 
 # Who owns lfrg and its directory: the user or root only. No second user
 # here, so a fake ls (first on PATH) shows the owner (and group) the case
@@ -423,20 +441,25 @@ gid="$(awk -v p="${!#}" '$1 == p { print $3 }' "$FAKE/owner" 2>/dev/null)"
 if [[ -n "$uid" ]]; then printf '%s\n' "$out" | awk -v u="$uid" -v g="$gid" '{ $3 = u; if (g != "") $4 = g; print }'; else printf '%s\n' "$out"; fi
 EOF
 chmod 0755 "$T/ls-owner/ls"
+# The file another user owns, named by LF_LFRG alone; the directory
+# another user owns, found on PATH alone.
 for what in file dir; do
   d="$(new "lfrg-owner-$what")"
   stub_lfrg "$T/lfrg-owner-$what"
-  if [[ $what == file ]]; then o="$T/lfrg-owner-$what/lfrg"; else o="$T/lfrg-owner-$what"; fi
+  if [[ $what == file ]]; then
+    o="$T/lfrg-owner-$what/lfrg" pre="$T/ls-owner"
+    EXTRA_ENV=(LF_LFRG="$T/lfrg-owner-$what/lfrg")
+  else
+    o="$T/lfrg-owner-$what" pre="$T/ls-owner:$T/lfrg-owner-$what"
+  fi
   printf '%s 4242\n' "$o" >"$d/fake/owner"
-  EXTRA_ENV=(LF_LFRG="$T/lfrg-owner-$what/lfrg")
-  run_in "$d" "$d" "$T/ls-owner:$T/lfrg-owner-$what" up --url "$URL" --port 47765
+  run_in "$d" "$d" "$pre" up --url "$URL" --port 47765
   EXTRA_ENV=()
-  [[ "$(cat "$d/rc")" == 0 ]] && has "$d/out" "  claude mcp add lanternfish -- lfrg mcp"
-  check "lfrg: one whose $what another user owns is skipped" $? "$(grep 'mcp add' "$d/out")"
   if [[ $what == file ]]; then w=""; else w=" (its directory $o)"; fi
   has "$d/out" "lfrg was not used: $T/lfrg-owner-$what/lfrg$w is owned by uid 4242, not by you or root"
-  check "lfrg: the refused one is named, with why ($what)" $? "$(grep -A3 'mcp add' "$d/out")"
-  ! has "$d/out" "lfrg is not installed"; check "lfrg: and not called not installed ($what)" $?
+  check "lfrg: the refused one is named, with why ($what)" $? "$(grep -A3 '^  agents:' "$d/out")"
+  refused_text "$d" "$what another user owns"
+  has_line "$d/out" "$OTHER_LFRG"; check "lfrg: use another lfrg ($what)" $? "$(grep -A8 '^  agents:' "$d/out")"
 done
 # ~/.local/bin writable by a group that is not root's, admin or the
 # user's own (0775 with a shared group): what to do is said.
@@ -446,8 +469,46 @@ chmod 0775 "$d/home/.local/bin"
 printf '%s %s 4343\n' "$d/home/.local/bin" "$(id -u)" >"$d/fake/owner"
 run_in "$d" "$d" "$T/ls-owner" up --url "$URL" --port 47765
 has "$d/out" "lfrg was not used: $d/home/.local/bin/lfrg (its directory $d/home/.local/bin) can be written by its group (gid 4343)"
-check "lfrg: a group-writable ~/.local/bin is named, with why" $? "$(grep -A4 'mcp add' "$d/out")"
-has "$d/out" "chmod go-w $d/home/.local/bin"; check "lfrg: and what to do" $? "$(grep -A4 'mcp add' "$d/out")"
+check "lfrg: a group-writable ~/.local/bin is named, with why" $? "$(grep -A8 '^  agents:' "$d/out")"
+has_line "$d/out" "              chmod go-w $d/home/.local/bin"; check "lfrg: and what to do" $? "$(grep -A8 '^  agents:' "$d/out")"
+refused_text "$d" "group-writable"
+# Once that is done, rotate-token prints the line with that lfrg.
+chmod go-w "$d/home/.local/bin"
+: >"$d/fake/owner"
+run_in "$d" "$d" "$T/ls-owner" rotate-token
+has "$d/out" "  claude mcp add lanternfish -- $d/home/.local/bin/lfrg mcp"
+check "lfrg: after chmod go-w, rotate-token prints the line" $? "$(grep -A8 '^  agents:' "$d/out")"
+! has "$d/out" "No line to paste yet"; check "lfrg: and no refusal" $?
+# A directory that is not the user's own, or a sticky shared one: no
+# chmod (the user cannot, and must not on a shared directory); use
+# another lfrg.
+d="$(new lfrg-root-group)"
+stub_lfrg "$T/lfrg-root-group"
+chmod 0775 "$T/lfrg-root-group"
+printf '%s 0 4343\n' "$T/lfrg-root-group" >"$d/fake/owner"
+run_in "$d" "$d" "$T/ls-owner:$T/lfrg-root-group" up --url "$URL" --port 47765
+has "$d/out" "lfrg was not used: $T/lfrg-root-group/lfrg (its directory $T/lfrg-root-group) can be written by its group (gid 4343)"
+check "lfrg: a group-writable directory root owns is named, with why" $? "$(grep -A8 '^  agents:' "$d/out")"
+! has "$d/out" "chmod"; check "lfrg: no chmod for a directory root owns" $? "$(grep chmod "$d/out")"
+has_line "$d/out" "$OTHER_LFRG"; check "lfrg: use another lfrg (root's directory)" $? "$(grep -A8 '^  agents:' "$d/out")"
+refused_text "$d" "root's directory"
+d="$(new lfrg-sticky)"
+stub_lfrg "$T/lfrg-sticky"
+chmod 1777 "$T/lfrg-sticky"
+run_in "$d" "$d" "$T/lfrg-sticky" up --url "$URL" --port 47765
+has "$d/out" "lfrg was not used: $T/lfrg-sticky/lfrg (its directory $T/lfrg-sticky) can be written by others"
+check "lfrg: a sticky shared directory is named, with why" $? "$(grep -A8 '^  agents:' "$d/out")"
+! has "$d/out" "chmod"; check "lfrg: no chmod for a sticky shared directory" $? "$(grep chmod "$d/out")"
+has_line "$d/out" "$OTHER_LFRG"; check "lfrg: use another lfrg (sticky directory)" $? "$(grep -A8 '^  agents:' "$d/out")"
+# The per-project form: no paste line either.
+d="$(new lfrg-mine-refused)"
+mkdir -p "$d/home/.config/lanternfish"
+printf 'server = "https://real.example"\n' >"$d/home/.config/lanternfish/client.toml"
+stub_lfrg "$T/lfrg-mine-refused"
+chmod 0757 "$T/lfrg-mine-refused"
+run_in "$d" "$d" "$T/lfrg-mine-refused" up --url "$URL" --port 47765
+refused_text "$d" "per-project form"
+! has "$d/out" "the lines above use it"; check "lfrg: the config note names no lines above" $? "$(grep -A1 'was left alone' "$d/out")"
 d="$(new lfrg-owner-root)"
 stub_lfrg "$T/lfrg-owner-root"
 printf '%s 0\n%s 0\n' "$T/lfrg-owner-root/lfrg" "$T/lfrg-owner-root" >"$d/fake/owner"
@@ -636,6 +697,17 @@ run "$d" up --url "$URL" --port 47765
 calls_has "$d" ' init quickstart init .* --rotate-token'; check "before TLS: up runs init with --rotate-token" $?
 calls_has "$d" ' init quickstart init .* --tls-clients( |$)'; check "tls-clients: up over a quick start from before TLS passes --tls-clients" $?
 has "$d/out" "This quick start now serves https with its own certificate, and the sign-in"; check "before TLS: up prints the move text" $? "$(tail -3 "$d/out")"
+has "$d/out" "the 'claude mcp add' line above."; check "before TLS: the move text points at the line above" $? "$(tail -8 "$d/out")"
+# With the lfrg found refused there is no line above: the move text says
+# which command prints it.
+d="$(new "before up refused")"
+before_tls "$d"
+stub_lfrg "$T/before-refused-bin"
+chmod 0757 "$T/before-refused-bin"
+run_in "$d" "$d" "$T/before-refused-bin" up --url "$URL" --port 47765
+has "$d/out" "This quick start now serves https with its own certificate, and the sign-in"; check "before TLS: up prints the move text (lfrg refused)" $? "$(tail -3 "$d/out")"
+! has "$d/out" "line above"; check "before TLS: no line above is named when there is none" $? "$(tail -10 "$d/out")"
+has "$d/out" "rotate-token prints once lfrg can be used"; check "before TLS: the command that prints the line is named" $? "$(tail -10 "$d/out")"
 
 # ---------------------------------------------------------------- [::1] and a held port
 

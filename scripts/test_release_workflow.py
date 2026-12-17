@@ -321,6 +321,7 @@ case "$1" in
   install)
     fail install
     hang install
+    ca="$(sed -n 's/^cacert = "\(.*\)"$/\1/p' "$HOMEBREW_CURLRC")"; cp "$ca" "$FAKE/cacert-used"
     name="${@: -1}"; f="$P/Homebrew/Library/Taps/${name%/*/*}/homebrew-${name#*/}"; f="${f%/lfrg}"
     mkdir -p "$f/Formula"; touch "$f/Formula/lfrg.rb"
     for url in $(grep -o 'https://[^"]*' "$f/Formula/lfrg.rb"); do
@@ -452,6 +453,34 @@ open(a["--out"], "w").write("".join(
         self.assertNotIn(str(self.d / "realhome"), homes)
         self.assertEqual(list(self.tmp.iterdir()), [], "left files in TMPDIR")
         self.assertEqual(list((self.fake / "prefix" / "Cellar").glob("lfrg*")), [])
+
+    def system_roots(self, name="roots.pem"):
+        import subprocess
+        k, c = self.d / (name + ".key"), self.d / name
+        subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(k)], check=True, capture_output=True)
+        subprocess.run(["openssl", "req", "-x509", "-new", "-key", str(k), "-out", str(c), "-days", "2", "-subj", "/CN=system-root"],
+                       check=True, capture_output=True)
+        return c
+
+    def test_the_trust_file_holds_the_system_roots_and_the_throwaway_certificate(self):
+        # a curl built on OpenSSL (macOS's brewed curl) trusts only the file
+        # it is given, so a file with the throwaway certificate alone cuts
+        # brew off from formulae.brew.sh
+        roots = self.system_roots()
+        r = self.local(env={"LF_SYSTEM_CA_FILES": f"{self.d}/nope.pem {roots}"})
+        self.assertEqual(r.returncode, 0, self.out(r))
+        used = (self.fake / "cacert-used").read_text()
+        self.assertEqual(used.count("BEGIN CERTIFICATE"), 2, used)
+        self.assertIn(roots.read_text().strip(), used)
+
+    def test_no_system_roots_is_refused_before_anything_is_installed(self):
+        r = self.local(env={"LF_SYSTEM_CA_FILES": f"{self.d}/nope.pem {self.d}/nor.crt"})
+        self.assertEqual(r.returncode, 1, self.out(r))
+        self.assertIn("system", r.stderr)
+        calls = (self.fake / "calls").read_text()
+        self.assertNotIn("brew install", calls)
+        self.assertFalse((self.fake / "cacert-used").exists())
+        self.assertEqual(list(self.tmp.iterdir()), [])
 
     def test_the_formula_points_at_the_local_server_only(self):
         r = self.local()

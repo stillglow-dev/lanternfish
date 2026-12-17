@@ -13,7 +13,8 @@
 #            generator the release maintainer's local step uses. The
 #            formula is made from that MANIFEST with the generator,
 #            pointing at the archives served over HTTPS on 127.0.0.1 (a
-#            throwaway certificate, trusted only through HOMEBREW_CURLRC),
+#            throwaway certificate, trusted through HOMEBREW_CURLRC together with the
+#            system's roots),
 #            put into a tap of its own (lf-ci/local), and installed from
 #            there by its full name.
 # published  installs the formula the live tap serves,
@@ -202,6 +203,20 @@ if [[ "$MODE" == local ]]; then
   openssl ecparam -name prime256v1 -genkey -noout -out "$W/ca/key.pem" >/dev/null 2>&1 || die "openssl could not make a key"
   openssl req -x509 -new -key "$W/ca/key.pem" -out "$W/ca/cert.pem" -days 2 -subj /CN=127.0.0.1 \
     -addext "subjectAltName=IP:127.0.0.1" >/dev/null 2>&1 || die "openssl could not make a certificate"
+  # The trust file brew's curl is given (HOMEBREW_CURLRC) holds the system's
+  # public roots and the throwaway certificate. A curl built on OpenSSL (the
+  # one Homebrew installs on macOS) trusts only the file it is given and has no
+  # certificate folder to fall back on there, so the throwaway certificate
+  # alone would cut brew off from formulae.brew.sh. Checking is never turned
+  # off. LF_SYSTEM_CA_FILES (space-separated paths) replaces the places looked
+  # at, for this script's own tests.
+  SYS_CA=""
+  for c in ${LF_SYSTEM_CA_FILES:-/etc/ssl/cert.pem /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt}; do
+    if [[ -s "$c" ]] && grep -q 'BEGIN CERTIFICATE' "$c"; then SYS_CA="$c"; break; fi
+  done
+  [[ -n "$SYS_CA" ]] || die "no file of the system's public root certificates found (macOS /etc/ssl/cert.pem, Debian and Ubuntu /etc/ssl/certs/ca-certificates.crt, Fedora /etc/pki/tls/certs/ca-bundle.crt): not going on with the throwaway certificate alone"
+  { cat "$SYS_CA"; echo; cat "$W/ca/cert.pem"; } >"$W/ca/trust.pem" || die "cannot make the trust file"
+  say "trust file: the roots of $SYS_CA and the throwaway certificate"
   cat >"$W/server.py" <<'PY'
 import functools, http.server, ssl, sys
 root, cert, key, port, portfile = sys.argv[1:6]
@@ -223,7 +238,7 @@ PY
   for _ in $(seq 1 100); do [[ -s "$W/port" ]] && break; sleep 0.1; done
   [[ -s "$W/port" ]] || die "the local HTTPS server did not start"
   PORT="$(cat "$W/port")"
-  printf 'cacert = "%s"\n' "$W/ca/cert.pem" >"$W/curlrc"
+  printf 'cacert = "%s"\n' "$W/ca/trust.pem" >"$W/curlrc"
   export HOMEBREW_CURLRC="$W/curlrc"
   BASE="https://127.0.0.1:$PORT/v$V"
   python3 -I "$TAP/scripts/gen-lfrg-formula.py" --manifest "$W/www/v$V/MANIFEST" --version "$V" \
