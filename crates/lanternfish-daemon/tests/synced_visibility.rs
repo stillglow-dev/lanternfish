@@ -2642,6 +2642,7 @@ fn the_quickstart_section_reaches_the_serving_visibility() {
         local: vec![RepoEntry {
             path: "r".into(),
             url: "git://127.0.0.1:9418/r/.git".into(),
+            default_branch: None,
         }],
         urls: Vec::new(),
         skipped: 3,

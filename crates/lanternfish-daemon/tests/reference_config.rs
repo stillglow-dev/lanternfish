@@ -319,10 +319,12 @@ fn the_quick_start_config_uses_documented_keys_only() {
         local: vec![RepoEntry {
             path: "api".into(),
             url: "git://127.0.0.1:9418/api/.git".into(),
+            default_branch: None,
         }],
         urls: vec![RepoEntry {
             path: "git.example.test/org/repo".into(),
             url: "https://git.example.test/org/repo.git".into(),
+            default_branch: None,
         }],
         skipped: 2,
     };
@@ -389,6 +391,7 @@ fn the_quick_start_example_is_the_generator_output() {
             local: vec![RepoEntry {
                 path: "api".into(),
                 url: "git://127.0.0.1:9418/api/.git".into(),
+                default_branch: None,
             }],
             urls: Vec::new(),
             skipped: 0,

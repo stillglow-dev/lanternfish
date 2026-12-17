@@ -24,7 +24,7 @@
 //! Every directory name is untrusted input: names that leave the scan are
 //! escaped ([`escape_name`]) and `init` prints only [`printable`] text.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -154,6 +154,12 @@ pub struct ScanRepo {
     /// The root itself is the repository.
     #[serde(default)]
     pub root: bool,
+    /// With a detached `HEAD` (a submodule's checkout, a tag or commit
+    /// checked out): the local branch the scan chose as the default
+    /// (`refs/heads/<name>`), which `init` writes as `default_branch`.
+    /// Absent when `HEAD` is on a branch: the sidecar's `HEAD` decides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
 }
 
 /// One directory the scan did not take, with the reason.
@@ -391,6 +397,257 @@ fn config_partial(text: &[u8]) -> Option<Option<String>> {
     found
 }
 
+// ------------------------------------------------- detached HEAD (R175)
+
+/// The most of `HEAD` or of one loose ref the scan reads **[T]**.
+const MAX_REF_BYTES: u64 = 4 << 10;
+/// The most of `packed-refs` the scan reads **[T]**; a larger one cannot
+/// be told.
+const MAX_PACKED_REFS_BYTES: u64 = 16 << 20;
+/// Loose branches and tags read per repository **[T]**; more cannot be
+/// told.
+const MAX_LOOSE_REFS: usize = 10_000;
+/// Directory levels below `refs/heads` and `refs/tags` **[T]**.
+const MAX_REF_DEPTH: usize = 16;
+/// The branch the `detached_head` remedy makes at the checked-out commit:
+/// a fixed name, so that running it again after the next update moves it.
+pub const CHECKOUT_BRANCH: &str = "lanternfish-checkout";
+
+/// A repository's `HEAD`, read without git.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Head {
+    /// `ref: refs/heads/<name>`.
+    Branch,
+    /// A commit id.
+    Detached(String),
+    /// Anything else: unreadable, too large, another symref, a reftable
+    /// repository's placeholder (`refs/heads/.invalid`).
+    Unknown,
+}
+
+/// 40 or 64 lowercase hex digits.
+fn is_oid(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The one line of a small file read by [`read_small`].
+fn one_line(p: &Path) -> Option<String> {
+    let s = String::from_utf8(read_small(p, MAX_REF_BYTES)?).ok()?;
+    let t = s.strip_suffix('\n').unwrap_or(&s);
+    (!t.contains(['\n', '\r'])).then(|| t.to_string())
+}
+
+fn read_head(git: &Path) -> Head {
+    let Some(l) = one_line(&git.join("HEAD")) else {
+        return Head::Unknown;
+    };
+    if let Some(r) = l.strip_prefix("ref: ") {
+        return if r.starts_with("refs/heads/") && lanternfish_scm::model::valid_ref_name(r) {
+            Head::Branch
+        } else {
+            Head::Unknown
+        };
+    }
+    if is_oid(&l) {
+        Head::Detached(l)
+    } else {
+        Head::Unknown
+    }
+}
+
+/// A repository's branches and tags, read without git: `packed-refs`, then
+/// the loose refs, which override it. Names that are not valid ref names
+/// are left out (they are never chosen, and never count as reaching the
+/// checked-out commit).
+#[derive(Debug, Default)]
+struct LocalRefs {
+    /// `refs/heads/<name>` → commit id.
+    branches: BTreeMap<String, String>,
+    /// `refs/tags/<name>` → the commit it reaches when known: a packed
+    /// tag's peeled line, else its own id (a loose annotated tag's id is
+    /// the tag object's, which never equals a commit: it does not count).
+    tags: BTreeMap<String, String>,
+}
+
+/// `None` when they cannot be told: a file too large, unreadable or
+/// malformed, a symlink, too many refs or too deep.
+fn read_refs(git: &Path) -> Option<LocalRefs> {
+    let mut r = LocalRefs::default();
+    let packed = git.join("packed-refs");
+    match lstat(&packed) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+        Ok(_) => {
+            let b = read_small(&packed, MAX_PACKED_REFS_BYTES)?;
+            let text = String::from_utf8(b).ok()?;
+            let mut last: Option<String> = None;
+            for line in text.lines() {
+                if line.starts_with('#') || line.is_empty() {
+                    continue;
+                }
+                if let Some(p) = line.strip_prefix('^') {
+                    if !is_oid(p) {
+                        return None;
+                    }
+                    // The peeled commit of the tag just before.
+                    if let Some(t) = last.take() {
+                        r.tags.insert(t, p.to_string());
+                    }
+                    continue;
+                }
+                let (oid, name) = line.split_once(' ')?;
+                if !is_oid(oid) {
+                    return None;
+                }
+                last = None;
+                if !lanternfish_scm::model::valid_ref_name(name) {
+                    continue;
+                }
+                if name.starts_with("refs/heads/") {
+                    r.branches.insert(name.to_string(), oid.to_string());
+                } else if name.starts_with("refs/tags/") {
+                    r.tags.insert(name.to_string(), oid.to_string());
+                    last = Some(name.to_string());
+                }
+            }
+        }
+    }
+    let mut budget = MAX_LOOSE_REFS;
+    for kind in ["heads", "tags"] {
+        let mut loose = BTreeMap::new();
+        loose_refs(git, &format!("refs/{kind}"), 0, &mut budget, &mut loose)?;
+        let into = if kind == "heads" {
+            &mut r.branches
+        } else {
+            &mut r.tags
+        };
+        into.extend(loose);
+    }
+    Some(r)
+}
+
+/// The loose refs below `<git>/<rel>`, into `out`. Directory entries and
+/// `lstat` only; a symlink, an unreadable entry or a malformed ref file
+/// cannot be told (`None`). A ref that is itself symbolic, a lock file
+/// and a name that is not a valid ref name are left out.
+fn loose_refs(
+    git: &Path,
+    rel: &str,
+    depth: usize,
+    budget: &mut usize,
+    out: &mut BTreeMap<String, String>,
+) -> Option<()> {
+    if depth > MAX_REF_DEPTH {
+        return None;
+    }
+    let dir = git.join(rel);
+    let entries = match fs::read_dir(&dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && depth == 0 => return Some(()),
+        Err(_) => return None,
+    };
+    for e in entries {
+        let e = e.ok()?;
+        *budget = budget.checked_sub(1)?;
+        let Ok(name) = e.file_name().into_string() else {
+            continue;
+        };
+        let ft = lstat(&e.path()).ok()?.file_type();
+        let full = format!("{rel}/{name}");
+        if ft.is_dir() {
+            loose_refs(git, &full, depth + 1, budget, out)?;
+        } else if ft.is_file() {
+            if name.ends_with(".lock") {
+                continue;
+            }
+            let l = one_line(&e.path())?;
+            if l.starts_with("ref: ") {
+                continue;
+            }
+            if !is_oid(&l) {
+                return None;
+            }
+            if lanternfish_scm::model::valid_ref_name(&full) {
+                out.insert(full, l);
+            }
+        } else {
+            return None;
+        }
+    }
+    Some(())
+}
+
+/// The branch `refs/remotes/<remote>/HEAD` names, as `refs/heads/<b>`: the
+/// remote `origin`, else the only remote. Loose only (packed refs are
+/// never symbolic).
+fn remote_head(git: &Path) -> Option<String> {
+    let remotes = git.join("refs/remotes");
+    let remote = if lstat(&remotes.join("origin")).is_ok_and(|m| m.is_dir()) {
+        "origin".to_string()
+    } else {
+        let mut names = Vec::new();
+        for e in fs::read_dir(&remotes).ok()?.take(2) {
+            names.push(e.ok()?.file_name().into_string().ok()?);
+        }
+        match names.as_slice() {
+            [one] if lstat(&remotes.join(one)).is_ok_and(|m| m.is_dir()) => one.clone(),
+            _ => return None,
+        }
+    };
+    let l = one_line(&remotes.join(&remote).join("HEAD"))?;
+    let b = l.strip_prefix(&format!("ref: refs/remotes/{remote}/"))?;
+    let name = format!("refs/heads/{b}");
+    lanternfish_scm::model::valid_ref_name(&name).then_some(name)
+}
+
+/// For a detached `HEAD` at `head`: the default branch to write, and
+/// whether the checked-out commit is searched (a valid local branch's tip
+/// equals it, or a tag's does and there is a default). The default is,
+/// among the branches whose tip is `head` if any, else among all: the one
+/// `refs/remotes/<remote>/HEAD` names, then `main`, then `master`, then
+/// the first by name (team-lead, R175 round 5).
+fn detached_default(head: &str, refs: &LocalRefs, remote: Option<&str>) -> (Option<String>, bool) {
+    let pick = |c: &[&String]| -> Option<String> {
+        let by = |n: &str| c.iter().find(|x| x.as_str() == n).map(|x| (*x).clone());
+        remote
+            .and_then(by)
+            .or_else(|| by("refs/heads/main"))
+            .or_else(|| by("refs/heads/master"))
+            .or_else(|| c.first().map(|x| (*x).clone()))
+    };
+    let at: Vec<&String> = refs
+        .branches
+        .iter()
+        .filter(|(_, o)| o.as_str() == head)
+        .map(|(n, _)| n)
+        .collect();
+    if !at.is_empty() {
+        return (pick(&at), true);
+    }
+    let all: Vec<&String> = refs.branches.keys().collect();
+    let d = pick(&all);
+    let tagged = refs.tags.values().any(|o| o == head);
+    let searched = tagged && d.is_some();
+    (d, searched)
+}
+
+/// A taken repository's `HEAD`: the default branch to write (detached
+/// only) and whether its checked-out commit is left unsearched (detached
+/// and reached by no valid local branch or tag, or cannot be told).
+fn head_check(git: &Path) -> (Option<String>, bool) {
+    match read_head(git) {
+        Head::Branch => (None, false),
+        Head::Unknown => (None, true),
+        Head::Detached(h) => match read_refs(git) {
+            None => (None, true),
+            Some(r) => {
+                let (d, searched) = detached_default(&h, &r, remote_head(git).as_deref());
+                (d, !searched)
+            }
+        },
+    }
+}
+
 /// The reasons that mean a repository in the folder is not searched, or
 /// the scan could not look (team-lead's rules, R175): they make every
 /// answer incomplete (`setup_skipped`). `symlink` (pointing out of the
@@ -410,6 +667,7 @@ pub fn counts_as_unsearched(reason: &str) -> bool {
             | "path_collision"
             | "submodule_unreached"
             | "symlink_to_repo"
+            | "detached_head"
     )
 }
 
@@ -498,6 +756,12 @@ pub fn skip_remedy(k: &ScanSkip, host_root: Option<&str>) -> Option<String> {
                               copy): run up with --repos nearer to it, or move it up, then up \
                               again"
             .into(),
+        "detached_head" => format!(
+            "its checked-out commit is on no local branch or tag (a submodule after `git \
+             submodule update`, or a commit or tag checked out), so that code is not searched: \
+             run `{g} branch -f {CHECKOUT_BRANCH} HEAD`{at}, then up again (again after each \
+             update that moves it), or switch it to a branch"
+        ),
         "symlink" => "it points out of the folder, or to something the scan did not look \
                       into, so it is not searched (not counted as missing)"
             .into(),
@@ -815,11 +1079,18 @@ impl Walk<'_> {
             });
             return;
         }
+        let (default_branch, unsearched) = head_check(&git_fs);
+        if unsearched && !bare {
+            // Taken (its branches and tags are searched) and counted: the
+            // checked-out code is not.
+            self.skip_as(path.clone(), "detached_head", root);
+        }
         self.rep.repos.push(ScanRepo {
             path,
             git_dir: rel_string(&git),
             bare,
             root,
+            default_branch,
         });
         if !bare && git.last().is_some_and(|c| c == ".git") {
             self.owners.push(git.clone());
@@ -1184,6 +1455,8 @@ pub fn scan_with(
 pub struct RepoEntry {
     pub path: String,
     pub url: String,
+    /// `default_branch` (a detached `HEAD`: the scan's choice).
+    pub default_branch: Option<String>,
 }
 
 /// Everything the generated config depends on.
@@ -1312,6 +1585,9 @@ pub fn render(spec: &Spec, conf: &Path, data: &Path) -> String {
                 toml_str(&r.path),
                 toml_str(&r.url)
             );
+            if let Some(b) = &r.default_branch {
+                let _ = writeln!(t, "default_branch = {}", toml_str(b));
+            }
         }
     };
     if let Some(first) = spec.local.first() {
@@ -1415,6 +1691,7 @@ pub fn url_entries(urls: &[String]) -> Result<Vec<RepoEntry>> {
         out.push(RepoEntry {
             path,
             url: u.clone(),
+            default_branch: None,
         });
     }
     Ok(out)
@@ -1523,9 +1800,31 @@ pub fn local_entries(r: &ScanReport, git_port: u16, skipped: &mut Vec<ScanSkip>)
             });
             continue;
         }
+        // A default branch the config would refuse is not written, and
+        // the repository is counted: its checked-out code may not be
+        // searched.
+        let default_branch = match &x.default_branch {
+            Some(b)
+                if b.starts_with("refs/heads/") && lanternfish_scm::model::valid_ref_name(b) =>
+            {
+                Some(b.clone())
+            }
+            Some(_) => {
+                skipped.push(ScanSkip {
+                    path: escape_name(x.path.as_bytes()),
+                    reason: "detached_head".into(),
+                    unvisited: None,
+                    remote: None,
+                    root: x.root,
+                });
+                None
+            }
+            None => None,
+        };
         out.push(RepoEntry {
             path: name,
             url: format!("git://127.0.0.1:{git_port}/{}", x.git_dir),
+            default_branch,
         });
     }
     out
@@ -2996,6 +3295,7 @@ mod tests {
                     },
                     bare: *bare,
                     root: false,
+                    default_branch: None,
                 })
                 .collect(),
             skipped: Vec::new(),
@@ -3306,10 +3606,12 @@ mod tests {
             local: vec![RepoEntry {
                 path: "a/b".into(),
                 url: "git://127.0.0.1:9418/a/b/.git".into(),
+                default_branch: None,
             }],
             urls: vec![RepoEntry {
                 path: "h.example.test/x".into(),
                 url: "https://h.example.test/x.git".into(),
+                default_branch: None,
             }],
             skipped: 0,
         };
@@ -4373,13 +4675,15 @@ mod tests {
                     path: "myrepo".into(),
                     git_dir: ".git".into(),
                     bare: false,
-                    root: true
+                    root: true,
+                    default_branch: None,
                 },
                 ScanRepo {
                     path: "sub".into(),
                     git_dir: "sub/.git".into(),
                     bare: false,
-                    root: false
+                    root: false,
+                    default_branch: None,
                 }
             ]
         );
@@ -4902,6 +5206,175 @@ mod tests {
             let e = init(&o, &mut std::io::empty()).unwrap_err();
             assert!(!format!("{e:#} {e:?}").contains("s3cr3t"), "{e:?}");
             assert!(entries(&c).is_empty(), "{bad:?}: something was written");
+        }
+    }
+
+    // ------------------------------------------ R175 round 5: detached HEAD
+
+    fn git_out(home: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .env("HOME", home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    }
+
+    /// The scan's view of each repository: `(default_branch, counted)`.
+    fn heads(r: &ScanReport) -> BTreeMap<String, (Option<String>, bool)> {
+        r.repos
+            .iter()
+            .map(|x| {
+                let counted = r
+                    .skipped
+                    .iter()
+                    .any(|k| k.path == x.path && k.reason == "detached_head");
+                (x.path.clone(), (x.default_branch.clone(), counted))
+            })
+            .collect()
+    }
+
+    /// Team-lead's rules A1-A5: a detached HEAD gets a local branch as its
+    /// default (a branch at the commit first, then the remote's HEAD
+    /// branch, main, master, name order); the checked-out commit is
+    /// counted when no valid local branch or tag reaches it exactly (a
+    /// loose ref overrides a stale packed one; a packed tag's peeled line
+    /// counts) or when nothing can be told; a bare repository is never
+    /// counted; HEAD on a branch writes nothing.
+    #[test]
+    fn a_detached_head_gets_a_default_branch_or_is_counted() {
+        let d = tempfile::tempdir().unwrap();
+        let h = d.path();
+        let src = h.join("src");
+        let s = src.to_str().unwrap();
+        git(h, &["init", "-q", "-b", "main", s]);
+        let commit = |msg: &str| {
+            git(h, &["-C", s, "commit", "-q", "--allow-empty", "-m", msg]);
+            git_out(h, &["-C", s, "rev-parse", "HEAD"])
+        };
+        let c1 = commit("one");
+        git(h, &["-C", s, "branch", "dev"]);
+        git(h, &["-C", s, "tag", "-a", "-m", "t", "v1"]);
+        let c2 = commit("two");
+        git(h, &["-C", s, "symbolic-ref", "HEAD", "refs/heads/dev"]);
+        let t = h.join("t");
+        fs::create_dir(&t).unwrap();
+        let at = |n: &str| t.join(n).to_str().unwrap().to_string();
+        let file = format!("file://{s}");
+        // origin/HEAD names dev; dev is at c1, main at c2.
+        for n in [
+            "onbranch", "remotehead", "attag", "nothing", "stale", "nobranch", "garbage",
+            "reftable", "several",
+        ] {
+            git(h, &["clone", "-q", "--no-local", &file, &at(n)]);
+            git(h, &["-C", &at(n), "branch", "-q", "main", "origin/main"]);
+        }
+        // Detached at c1, where dev (origin/HEAD's branch) and v1 are.
+        git(h, &["-C", &at("remotehead"), "checkout", "-q", "--detach", &c1]);
+        // Detached at c1, which no branch but the remote's HEAD... and a
+        // branch elsewhere: several at the commit, by the order.
+        git(h, &["-C", &at("several"), "checkout", "-q", "--detach", &c2]);
+        git(h, &["-C", &at("several"), "branch", "-q", "zz", &c2]);
+        git(h, &["-C", &at("several"), "branch", "-q", "aa", &c2]);
+        // At the annotated tag's commit only (packed, with its peeled line).
+        git(h, &["-C", &at("attag"), "checkout", "-q", "--detach", "v1"]);
+        git(h, &["-C", &at("attag"), "branch", "-q", "-f", "dev", &c2]);
+        git(h, &["-C", &at("attag"), "pack-refs", "--all"]);
+        // A commit on no branch or tag.
+        git(h, &["-C", &at("nothing"), "checkout", "-q", "--detach", &c2]);
+        git(h, &["-C", &at("nothing"), "commit", "-q", "--allow-empty", "-m", "x"]);
+        // A packed main at HEAD, but the loose main moved on.
+        git(h, &["-C", &at("stale"), "checkout", "-q", "--detach", "main"]);
+        git(h, &["-C", &at("stale"), "pack-refs", "--all"]);
+        git(h, &["-C", &at("stale"), "branch", "-q", "-f", "main", &c1]);
+        // No local branch at all.
+        git(h, &["-C", &at("nobranch"), "checkout", "-q", "--detach", &c2]);
+        git(h, &["-C", &at("nobranch"), "branch", "-q", "-D", "main", "dev"]);
+        // A HEAD that cannot be told.
+        fs::write(t.join("garbage/.git/HEAD"), "not a commit\n").unwrap();
+        fs::write(t.join("reftable/.git/HEAD"), "ref: refs/heads/.invalid\n").unwrap();
+        // Bare: detached on no branch, never counted; detached with no
+        // branch, no default.
+        git(h, &["clone", "-q", "--bare", &file, &at("bare.git")]);
+        fs::write(t.join("bare.git/HEAD"), format!("{c1}\n")).unwrap();
+        git(h, &["--git-dir", &at("bare.git"), "branch", "-q", "-f", "main", &c2]);
+        let r = scan(&t, None).unwrap();
+        let got = heads(&r);
+        let want = |b: Option<&str>, counted: bool| (b.map(String::from), counted);
+        assert_eq!(got["onbranch"], want(None, false));
+        assert_eq!(got["remotehead"], want(Some("refs/heads/dev"), false));
+        assert_eq!(got["several"], want(Some("refs/heads/main"), false));
+        assert_eq!(got["attag"], want(Some("refs/heads/dev"), false));
+        assert_eq!(got["nothing"], want(Some("refs/heads/dev"), true));
+        assert_eq!(got["stale"], want(Some("refs/heads/dev"), true));
+        assert_eq!(got["nobranch"], want(None, true));
+        assert_eq!(got["garbage"], want(None, true));
+        assert_eq!(got["reftable"], want(None, true));
+        assert_eq!(got["bare.git"], want(Some("refs/heads/dev"), false));
+        // Without main or the remote's HEAD branch: name order.
+        git(h, &["-C", &at("several"), "branch", "-q", "-f", "main", &c1]);
+        git(h, &["-C", &at("several"), "branch", "-q", "-f", "dev", &c1]);
+        let got = heads(&scan(&t, None).unwrap());
+        assert_eq!(got["several"], want(Some("refs/heads/aa"), false));
+        // The remedy, as printed, makes the checked-out commit searched.
+        let k = r
+            .skipped
+            .iter()
+            .find(|k| k.path == "nothing" && k.reason == "detached_head")
+            .unwrap();
+        let rem = skip_remedy(k, Some(t.to_str().unwrap())).unwrap();
+        let cmd = rem.split('`').find(|c| c.contains(" branch -f ")).unwrap();
+        let out = std::process::Command::new("sh")
+            .args(["-c", cmd])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{cmd}: {out:?}");
+        let got = heads(&scan(&t, None).unwrap());
+        assert_eq!(
+            got["nothing"],
+            want(Some(&format!("refs/heads/{CHECKOUT_BRANCH}")), false)
+        );
+
+        // init writes the default, which the config accepts; and refuses
+        // a forged one, counting the repository instead.
+        let r = scan(&t, None).unwrap();
+        let (_d, c) = conf_dir();
+        let s = run_init(&opts(&c), &serde_json::to_string(&r).unwrap()).unwrap();
+        let cfg = relocated(&c);
+        cfg.validate().unwrap();
+        let repo = |p: &str| {
+            cfg.hosts[0]
+                .repos
+                .iter()
+                .find(|x| x.path == p)
+                .unwrap()
+                .default_branch
+                .clone()
+        };
+        assert_eq!(repo("remotehead").as_deref(), Some("refs/heads/dev"));
+        assert_eq!(repo("onbranch"), None);
+        assert!(s.skipped.iter().any(|k| k.path == "stale" && k.reason == "detached_head"));
+        let mut forged = r.clone();
+        for x in &mut forged.repos {
+            if x.path == "remotehead" {
+                x.default_branch = Some("refs/heads/a\nb".into());
+            }
+            if x.path == "onbranch" {
+                x.default_branch = Some("refs/tags/v1".into());
+            }
+        }
+        let (_d, c) = conf_dir();
+        let s = run_init(&opts(&c), &serde_json::to_string(&forged).unwrap()).unwrap();
+        let cfg = relocated(&c);
+        for p in ["remotehead", "onbranch"] {
+            assert!(
+                s.skipped.iter().any(|k| k.path == p && k.reason == "detached_head"),
+                "{p}"
+            );
+            let e = cfg.hosts[0].repos.iter().find(|x| x.path == p).unwrap();
+            assert_eq!(e.default_branch, None, "{p}");
         }
     }
 }

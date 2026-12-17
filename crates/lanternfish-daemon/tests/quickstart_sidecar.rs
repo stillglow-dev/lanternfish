@@ -410,3 +410,295 @@ fn the_sidecar_serves_submodules_and_nested_clones() {
         );
     }
 }
+
+// ------------------------------------------- scan, init, sync, index, search
+
+/// One `up`: the scan of `repos` piped into `init` (the script's flags),
+/// then the daemon's sync and index over the config `init` wrote, with
+/// the sidecar serving `repos`. The data directory is kept between runs,
+/// as `down` and `up` keep it.
+struct Up {
+    lines: Vec<String>,
+    cfg: lanternfish_daemon::config::Config,
+}
+
+fn up(repos: &Path, work: &Path, port: u16) -> Up {
+    use lanternfish_daemon::quickstart;
+    let report = quickstart::scan_with(repos, None, Some(repos)).unwrap();
+    let conf = work.join("conf");
+    if !conf.exists() {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new().mode(0o700).create(&conf).unwrap();
+    }
+    let opts = quickstart::InitOpts {
+        conf: conf.clone(),
+        port: 8765,
+        local: true,
+        git_port: port,
+        urls: Vec::new(),
+        disk_floor_gb: 1,
+        rotate_token: false,
+        conf_mount: conf.clone(),
+        data_dir: work.join("data"),
+    };
+    let json = serde_json::to_string(&report).unwrap();
+    let s = quickstart::init(&opts, &mut json.as_bytes()).unwrap();
+    let text = std::fs::read_to_string(conf.join(quickstart::CONFIG_FILE)).unwrap();
+    let cfg = lanternfish_daemon::config::Config::parse(&text).unwrap();
+    cfg.validate().unwrap();
+    Up {
+        lines: quickstart::summary_lines(&s),
+        cfg,
+    }
+}
+
+/// Sync every repository once (as the daemon's first round does), sweep
+/// permissions, index; then every `(repo, ref)` holding `marker`, and each
+/// served repository's default branch.
+fn sync_index_search(cfg: &lanternfish_daemon::config::Config, markers: &[&str]) -> Served {
+    use lanternfish_daemon::identity::{self, NoResolver};
+    use lanternfish_daemon::indexer::{Indexer, IndexerConfig};
+    use lanternfish_daemon::sync::{HostSync, inventory, plain_budget, plain_perm_sweep, revive};
+    use lanternfish_scm::driver::SyncLoop;
+    use lanternfish_scm::gitx::GitCred;
+    use lanternfish_scm::model::UnixMillis;
+    use lanternfish_scm::reconcile::Reconciler;
+    use lanternfish_scm::schedule::Scheduler;
+    use lanternfish_scm::store::{Sinks, Store};
+    std::fs::create_dir_all(&cfg.data_dir).unwrap();
+    let hs = HostSync::from_config(cfg, &cfg.hosts[0]).unwrap();
+    let mut store = Store::open(&cfg.store_path()).unwrap();
+    identity::apply(&mut store, cfg, &NoResolver, UnixMillis::now()).unwrap();
+    let now = UnixMillis::now();
+    let keys = inventory(&mut store, &hs, now).unwrap();
+    revive(&mut store, &keys, now).unwrap();
+    let wake = lanternfish_daemon::indexer::Wake::default();
+    let mut lp = SyncLoop {
+        reconciler: Reconciler {
+            host: hs.host(),
+            identity: &hs.identity,
+            policy: &hs.policy,
+            advertiser: &hs.advertiser,
+            fetcher: &hs.fetcher,
+            cred: GitCred::none(),
+            cfg: hs.reconcile,
+            hook: None,
+            pr_sources: None,
+            location: None,
+        },
+        scheduler: Scheduler::new(hs.schedule, 1),
+        budget: plain_budget().unwrap(),
+    };
+    for k in &keys {
+        lp.scheduler.add_repo(k, now);
+    }
+    let sinks = Sinks {
+        refs: &wake,
+        repos: &wake,
+        acl: &wake,
+    };
+    let r = lp.tick(&mut store, &sinks, now, 1000).unwrap();
+    assert!(r.failed.is_empty(), "{r:?}");
+    plain_perm_sweep(&mut store, &hs, UnixMillis::now()).unwrap();
+    identity::apply(&mut store, cfg, &NoResolver, UnixMillis::now()).unwrap();
+    let mut icfg = IndexerConfig::from_config(cfg);
+    icfg.disk_floor_bytes = 0;
+    let mut ix = Indexer::with_free_space(icfg, Box::new(|_| Some(u64::MAX)));
+    ix.run_once(&store).unwrap();
+    let held: Vec<String> = ix
+        .last_isolated
+        .iter()
+        .map(|i| format!("{} {:?}", i.repo_id, i.cause))
+        .collect();
+    let snap = lanternfish_index::Snapshot::open(&cfg.index_dir(), None).unwrap();
+    let rec = lanternfish_index::snapshot::read_record(&cfg.index_dir())
+        .unwrap()
+        .unwrap();
+    let manifest = lanternfish_index::snapshot::read_manifest_copy(&cfg.index_dir(), &rec)
+        .unwrap()
+        .unwrap();
+    let defaults = manifest
+        .repos
+        .iter()
+        .map(|r| (r.repo_id.clone(), r.default_branch.clone()))
+        .collect();
+    let hits = markers
+        .iter()
+        .map(|m| {
+            let q = lanternfish_core::Query {
+                id: "q".into(),
+                class: lanternfish_core::QueryClass::C1,
+                pattern: (*m).into(),
+                is_regex: false,
+                case_sensitive: true,
+                filters: Default::default(),
+                k: None,
+            };
+            let opts = lanternfish_core::SearchOpts {
+                exhaustive: true,
+                ..Default::default()
+            };
+            let got = snap.search(&q, &opts).unwrap();
+            assert!(got.complete);
+            let mut at: Vec<(String, String)> = got
+                .hits
+                .into_iter()
+                .map(|h| (h.repo, h.ref_name))
+                .collect();
+            at.sort();
+            at.dedup();
+            at
+        })
+        .collect();
+    Served {
+        held,
+        defaults,
+        hits,
+    }
+}
+
+struct Served {
+    held: Vec<String>,
+    defaults: std::collections::BTreeMap<String, String>,
+    hits: Vec<Vec<(String, String)>>,
+}
+
+impl Served {
+    /// Whether `marker` number `i` is found in `repo` on its served
+    /// default branch, which a search without refs covers.
+    fn on_default(&self, i: usize, repo: &str) -> bool {
+        self.defaults
+            .get(repo)
+            .is_some_and(|d| self.hits[i].contains(&(repo.to_string(), d.clone())))
+    }
+}
+
+/// R175 round 5 (team-lead's D, the review's M1 and probe p6): a real
+/// `--recurse-submodules` clone, through the scan, `init`, the sidecar's
+/// own command, the daemon's sync and the index. Every submodule checkout
+/// is a detached HEAD: the submodule is searched on a branch the scan
+/// chose, at its checked-out commit. After the everyday update (`git pull`
+/// and `git submodule update`), the checked-out commit is on no local
+/// branch: the submodule is counted (`detached_head`), and running the
+/// printed remedy makes the new code searched on its default branch.
+/// Then the user switches to a branch and runs up again: HEAD wins.
+#[test]
+fn a_recursive_clone_is_indexed_and_searched_whatever_its_submodules_check_out() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    repo(&src, "lib", &[]);
+    repo(&src, "super", &[]);
+    let lib = src.join("lib");
+    let lp = lib.to_str().unwrap();
+    std::fs::write(lib.join("lib.go"), "func LibOnlyMarker() {}\n").unwrap();
+    run(&["-C", lp, "add", "lib.go"]);
+    run(&["-C", lp, "commit", "-qm", "marker"]);
+    let file = |n: &str| format!("file://{}", src.join(n).display());
+    let sp = src.join("super");
+    let sp = sp.to_str().unwrap();
+    let allow = ["-c", "protocol.file.allow=always"];
+    run(&[allow[0], allow[1], "-C", sp, "submodule", "add", "-q", &file("lib"), "lib"]);
+    run(&["-C", sp, "commit", "-qm", "sub"]);
+    let repos = dir.path().join("repos");
+    std::fs::create_dir(&repos).unwrap();
+    let sup = repos.join("super");
+    let sup_s = sup.to_str().unwrap().to_string();
+    run(&[allow[0], allow[1], "clone", "-q", "--recurse-submodules", &file("super"), &sup_s]);
+    let work = dir.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let sidecar = Sidecar::start(&sidecar_command(), &repos);
+    let markers = ["LibOnlyMarker", "NewLibMarker"];
+
+    // 1. Right after the clone: the submodule's HEAD is detached at the tip
+    // of its main. Nothing is counted and the marker is found on main.
+    let u = up(&repos, &work, sidecar.port);
+    assert!(
+        u.lines.iter().any(|l| l.contains("not searched: 0;")),
+        "{:#?}",
+        u.lines
+    );
+    let s = sync_index_search(&u.cfg, &markers);
+    assert!(s.held.is_empty(), "held: {:?}", s.held);
+    assert_eq!(
+        s.defaults.get("local/super/lib").map(String::as_str),
+        Some("refs/heads/main")
+    );
+    assert!(s.on_default(0, "local/super/lib"), "{:?}", s.hits);
+    assert!(s.hits[1].is_empty());
+
+    // 2. Upstream moves on: lib gets a commit, super records it, and the
+    // clone updates as usual. The checked-out commit is on no local
+    // branch: counted with its remedy, and an answer says it is not
+    // complete instead of finding nothing.
+    std::fs::write(lib.join("new.go"), "func NewLibMarker() {}\n").unwrap();
+    run(&["-C", lp, "add", "new.go"]);
+    run(&["-C", lp, "commit", "-qm", "new"]);
+    run(&[allow[0], allow[1], "-C", sp, "submodule", "update", "-q", "--remote", "lib"]);
+    run(&["-C", sp, "commit", "-qam", "bump"]);
+    run(&["-C", &sup_s, "pull", "-q", "--no-rebase"]);
+    run(&[allow[0], allow[1], "-C", &sup_s, "submodule", "update", "-q"]);
+    assert!(sup.join("lib/new.go").exists(), "the new code is checked out");
+    let u = up(&repos, &work, sidecar.port);
+    let line = u
+        .lines
+        .iter()
+        .find(|l| l.starts_with("skipped: super/lib (detached_head: "))
+        .unwrap_or_else(|| panic!("the submodule is not counted: {:#?}", u.lines));
+    assert!(
+        u.lines.iter().any(|l| l.contains("not searched: 1;")),
+        "{:#?}",
+        u.lines
+    );
+    assert_eq!(u.cfg.quickstart.as_ref().map(|q| q.skipped), Some(1));
+    let s = sync_index_search(&u.cfg, &markers);
+    assert!(s.held.is_empty(), "held: {:?}", s.held);
+    assert!(s.on_default(0, "local/super/lib"), "{:?}", s.hits);
+    assert!(s.hits[1].is_empty(), "{:?}", s.hits);
+
+    // 3. The printed remedy, run as printed, then up again: nothing is
+    // counted, and the new code is found on the submodule's default branch.
+    let cmd = line
+        .split('`')
+        .find(|c| c.contains(" branch -f "))
+        .unwrap_or_else(|| panic!("no command in {line:?}"));
+    let out = Command::new("sh").args(["-c", cmd]).output().unwrap();
+    assert!(out.status.success(), "{cmd}: {out:?}");
+    let u = up(&repos, &work, sidecar.port);
+    assert!(
+        u.lines.iter().any(|l| l.contains("not searched: 0;")),
+        "{:#?}",
+        u.lines
+    );
+    assert!(u.cfg.quickstart.is_none());
+    let s = sync_index_search(&u.cfg, &markers);
+    let branch = s.defaults["local/super/lib"].clone();
+    assert_ne!(branch, "refs/heads/main", "the default moved to the remedy's branch");
+    assert!(s.on_default(1, "local/super/lib"), "{:?}", s.hits);
+    assert!(s.on_default(0, "local/super/lib"), "{:?}", s.hits);
+
+    // 4. The user switches the submodule to a branch of their own and runs
+    // up again: no default is written, and the checked-out branch (the
+    // sidecar's HEAD) becomes the default, not the one written before.
+    run(&["-C", &sup.join("lib").to_string_lossy(), "switch", "-q", "-c", "work"]);
+    let u = up(&repos, &work, sidecar.port);
+    assert!(u.lines.iter().any(|l| l.contains("not searched: 0;")));
+    let s = sync_index_search(&u.cfg, &markers);
+    assert_eq!(
+        s.defaults.get("local/super/lib").map(String::as_str),
+        Some("refs/heads/work")
+    );
+    assert!(s.on_default(1, "local/super/lib"), "{:?}", s.hits);
+
+    // 5. Detached again (`git submodule update` leaves a checkout already
+    // at the recorded commit alone, so detach it as a later update would):
+    // a branch at the commit is written as the default again, by name
+    // order the remedy's, and the defaults written before leave nothing
+    // stale.
+    run(&["-C", &sup.join("lib").to_string_lossy(), "checkout", "-q", "--detach"]);
+    let u = up(&repos, &work, sidecar.port);
+    assert!(u.lines.iter().any(|l| l.contains("not searched: 0;")));
+    let s = sync_index_search(&u.cfg, &markers);
+    assert_eq!(s.defaults.get("local/super/lib"), Some(&branch));
+    assert!(s.on_default(1, "local/super/lib"), "{:?}", s.hits);
+}
