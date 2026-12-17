@@ -686,9 +686,66 @@ enum Later {
     /// A `.git` file that is a linked worktree of this git directory:
     /// dropped when the scan takes that repository.
     Worktree(Vec<std::ffi::OsString>),
-    /// A symlink and its target (raw components below the root), `None`
-    /// when it leaves the root or cannot be read.
-    Link(Option<Vec<std::ffi::OsString>>),
+    /// A symlink, its target resolved lexically from the link's directory
+    /// (raw components below the root; `None` when it leaves the root or
+    /// cannot be read), and whether the link is inside a working tree.
+    Link(Option<Vec<std::ffi::OsString>>, bool),
+}
+
+/// Symlinks followed, by their text, while a link's target is resolved
+/// **[T]**.
+const MAX_LINK_HOPS: usize = 16;
+
+/// Where a symlink's target leads, resolved by text one component at a
+/// time below the root: every link met on the way (at most
+/// [`MAX_LINK_HOPS`]) is read and resolved from its own directory.
+enum Target {
+    /// A directory (raw components, no symlink among them).
+    Dir(Vec<std::ffi::OsString>),
+    /// Something that is not a directory: it cannot hide a repository.
+    NotDir,
+    /// It leaves the root, or cannot be told (missing, unreadable, too
+    /// many links).
+    Unknown,
+}
+
+fn resolve_target(root: &Path, roots: &[PathBuf], start: Vec<std::ffi::OsString>) -> Target {
+    let mut todo: std::collections::VecDeque<std::ffi::OsString> = start.into();
+    let mut done: Vec<std::ffi::OsString> = Vec::new();
+    let mut at = root.to_path_buf();
+    let mut hops = 0;
+    while let Some(c) = todo.pop_front() {
+        let p = at.join(&c);
+        let Ok(m) = lstat(&p) else {
+            return Target::Unknown;
+        };
+        if m.file_type().is_symlink() {
+            hops += 1;
+            let Some(parts) = (hops <= MAX_LINK_HOPS)
+                .then(|| fs::read_link(&p).ok())
+                .flatten()
+                .and_then(|t| lexical_under(roots, &done, &t))
+            else {
+                return Target::Unknown;
+            };
+            let mut next: std::collections::VecDeque<_> = parts.into();
+            next.extend(todo);
+            todo = next;
+            done.clear();
+            at = root.to_path_buf();
+            continue;
+        }
+        if !m.is_dir() {
+            return if todo.is_empty() {
+                Target::NotDir
+            } else {
+                Target::Unknown
+            };
+        }
+        done.push(c);
+        at = p;
+    }
+    Target::Dir(done)
 }
 
 /// The scan's state (design §3.3, R175).
@@ -790,10 +847,13 @@ pub fn scan(root: &Path, root_name: Option<&[u8]>) -> Result<ScanReport> {
 /// A submodule (a `.git` file naming `<g>/modules/<…>` of a git directory
 /// `g` taken above it) is taken with its own git directory; one in a taken
 /// working copy's `.git/modules` that the walk did not reach is named
-/// (`submodule_unreached`). Symlinks are decided once the walk is over: a
-/// symlink whose target is a directory the scan listed or a repository it
-/// took is not listed; one whose target is a repository it did not take
-/// is named and counted (`symlink_to_repo`); any other is named.
+/// (`submodule_unreached`). Symlinks are decided once the walk is over,
+/// their targets resolved by text ([`resolve_target`]): one whose target
+/// is a repository the scan did not take is named and counted
+/// (`symlink_to_repo`); one to something that is not a directory, to a
+/// directory the scan listed or to a repository it took is not listed;
+/// any other is named outside a working tree and not listed inside one
+/// (it is the project's own content).
 pub fn scan_with(
     root: &Path,
     root_name: Option<&[u8]>,
@@ -869,7 +929,7 @@ pub fn scan_with(
             let t = fs::read_link(root.join(".git"))
                 .ok()
                 .and_then(|t| lexical_under(&roots, &[], &t));
-            w.later(shown, "symlink", true, Later::Link(t));
+            w.later(shown, "symlink", true, Later::Link(t, false));
             true
         }
         Kind::GitIncomplete => {
@@ -925,7 +985,7 @@ pub fn scan_with(
                 let t = fs::read_link(&child)
                     .ok()
                     .and_then(|t| lexical_under(&roots, &d.raw, &t));
-                w.later(path, "symlink", false, Later::Link(t));
+                w.later(path, "symlink", false, Later::Link(t, d.in_wc));
                 continue;
             }
             let refused = d.refused || !valid_segment(name);
@@ -1010,7 +1070,7 @@ pub fn scan_with(
                     let t = fs::read_link(child.join(".git"))
                         .ok()
                         .and_then(|t| lexical_under(&roots, &raw, &t));
-                    w.later(path, "symlink", false, Later::Link(t));
+                    w.later(path, "symlink", false, Later::Link(t, d.in_wc));
                     if deeper {
                         descend.push(wc_dir(raw));
                     }
@@ -1081,14 +1141,30 @@ pub fn scan_with(
                     drop.insert(i);
                 }
             }
-            Later::Link(None) => {}
-            Later::Link(Some(t)) => {
-                if w.visited.contains(&t) || w.taken.contains(&t) {
-                    drop.insert(i);
-                } else if under_root(root, &t)
-                    .is_some_and(|p| matches!(classify(&p), Ok(Kind::Bare | Kind::WorkingCopy)))
-                {
-                    w.rep.skipped[i].reason = "symlink_to_repo".into();
+            // Out of the folder, or cannot be told: named outside a working
+            // tree; inside one it is the project's own content.
+            Later::Link(t, in_wc) => {
+                match t.map_or(Target::Unknown, |t| resolve_target(root, &roots, t)) {
+                    Target::Unknown => {
+                        if in_wc {
+                            drop.insert(i);
+                        }
+                    }
+                    Target::NotDir => {
+                        drop.insert(i);
+                    }
+                    Target::Dir(t) => {
+                        if w.visited.contains(&t) || w.taken.contains(&t) {
+                            drop.insert(i);
+                        } else if matches!(
+                            classify(&t.iter().fold(root.to_path_buf(), |p, c| p.join(c))),
+                            Ok(Kind::Bare | Kind::WorkingCopy)
+                        ) {
+                            w.rep.skipped[i].reason = "symlink_to_repo".into();
+                        } else if in_wc {
+                            drop.insert(i);
+                        }
+                    }
                 }
             }
         }
@@ -4654,6 +4730,76 @@ mod tests {
             lines.contains("`git -C '/host/My Code/shallow' fetch --unshallow`"),
             "{lines}"
         );
+    }
+
+    /// A JavaScript-like checkout: 2,000 `.bin` links to files, links out
+    /// of the folder and a dangling one (the project's own content), a
+    /// link to a directory through another link, and one link, through a
+    /// link, to a repository nested deeper than the scan looks.
+    fn js_checkout(app: &Path) {
+        mkrepo(app, false);
+        fs::create_dir_all(app.join("lib")).unwrap();
+        fs::write(app.join("lib/index.js"), "x").unwrap();
+        fs::create_dir_all(app.join(".bin")).unwrap();
+        for i in 0..2000 {
+            std::os::unix::fs::symlink("../lib/index.js", app.join(format!(".bin/cli{i}")))
+                .unwrap();
+        }
+        std::os::unix::fs::symlink("/usr/bin/env", app.join(".bin/env")).unwrap();
+        std::os::unix::fs::symlink("../nowhere", app.join(".bin/dangling")).unwrap();
+        std::os::unix::fs::symlink("lib/index.js", app.join("main.js")).unwrap();
+        mkrepo(&app.join("x/y/z/deep"), false);
+        std::os::unix::fs::symlink("x", app.join("alias")).unwrap();
+        std::os::unix::fs::symlink("alias/y/z/deep", app.join("link-deep")).unwrap();
+    }
+
+    /// R175 round 4 (team-lead): a symlink to something that is not a
+    /// directory is never listed; inside a working copy a symlink is listed
+    /// only when it is counted (its target is a repository the scan did not
+    /// take). The checkout as the root and as a child: exactly one entry.
+    #[test]
+    fn symlinks_inside_a_working_copy_are_listed_only_when_counted() {
+        let d = tempfile::tempdir().unwrap();
+        let app = d.path().join("app");
+        js_checkout(&app);
+        let entries = |r: &ScanReport| -> Vec<(String, String)> {
+            r.skipped
+                .iter()
+                .map(|k| (k.path.clone(), k.reason.clone()))
+                .collect()
+        };
+        let r = scan(&app, Some(b"app")).unwrap();
+        assert_eq!(
+            entries(&r),
+            [("link-deep".to_string(), "symlink_to_repo".to_string())]
+        );
+        let t = d.path().join("tree");
+        fs::create_dir_all(&t).unwrap();
+        fs::rename(&app, t.join("app")).unwrap();
+        let r = scan(&t, None).unwrap();
+        assert_eq!(
+            entries(&r),
+            [("app/link-deep".to_string(), "symlink_to_repo".to_string())]
+        );
+        // Outside a working copy: a link to a file is not listed, a link
+        // out of the folder or one that cannot be told still is.
+        std::os::unix::fs::symlink("app/lib/index.js", t.join("file-link")).unwrap();
+        std::os::unix::fs::symlink("/usr/bin", t.join("out")).unwrap();
+        std::os::unix::fs::symlink("loop-b", t.join("loop-a")).unwrap();
+        std::os::unix::fs::symlink("loop-a", t.join("loop-b")).unwrap();
+        let r = scan(&t, None).unwrap();
+        let mut got = entries(&r);
+        got.sort();
+        let want: Vec<(String, String)> = [
+            ("app/link-deep", "symlink_to_repo"),
+            ("loop-a", "symlink"),
+            ("loop-b", "symlink"),
+            ("out", "symlink"),
+        ]
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+        assert_eq!(got, want);
     }
 
     // ----------------------------------------------- 6. URL rules
