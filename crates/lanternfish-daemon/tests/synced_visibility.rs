@@ -2632,8 +2632,8 @@ fn setup_skipped_reaches_only_the_named_principal() {
 /// same config without the section.
 #[test]
 fn the_quickstart_section_reaches_the_serving_visibility() {
-    use lanternfish_daemon::quickstart::{PRINCIPAL, RepoEntry, Spec, render};
     let _log = log_sink::shared();
+    use lanternfish_daemon::quickstart::{PRINCIPAL, RepoEntry, Spec, render};
     let w = World::with_hosts(&[("local", HostKind::PlainGit)]);
     let data = w.root.parent().unwrap();
     let spec = Spec {
