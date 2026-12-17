@@ -110,11 +110,12 @@ fn the_banner_shows_each_agent_line_once() {
         "ME=quickstart.sh PORT=8765 PROJECT=qs-p REPOS=/r URLS=() STATE='{}' MISSING=0 STALE=0 INDEXED=1 CONFIGURED=1 V6=1\n\
          CLIENT_NOTE='lfrg:     configured (x, pinned)' CLIENT_XDG=\n\
          guide() {{ printf 'docs/operator-guide.md'; }}\n\
-         find_lfrg() {{ printf '/opt/x/lfrg'; }}\n",
+         find_lfrg() {{ printf '/opt/x/lfrg'; }}\n\
+         uname() {{ printf 'Darwin\\n'; }}\n",
         state.path().display()
     );
     let r = bash(
-        &["shq", "agent_lines", "banner"],
+        &["shq", "agent_lines", "open_lines", "banner"],
         &prelude,
         &format!("banner {TOKEN} {PIN}"),
     );
@@ -132,6 +133,7 @@ fn the_banner_shows_each_agent_line_once() {
         "{}",
         r.out
     );
+    assert_eq!(count("  browser:  /opt/x/lfrg open"), 1, "{}", r.out);
     assert_eq!(count("  open:     https://127.0.0.1:8765/"), 1, "{}", r.out);
     assert_eq!(count(&format!("  certificate: {PIN}")), 1, "{}", r.out);
     assert_eq!(
