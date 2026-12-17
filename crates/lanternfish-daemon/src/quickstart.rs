@@ -5377,4 +5377,140 @@ mod tests {
             assert_eq!(e.default_branch, None, "{p}");
         }
     }
+
+    // --------------------------- R175 round 5: the review's M2 guard rails
+
+    /// A working copy whose `.git/modules` cannot be read whole is counted
+    /// (`submodule_unreached` on the `modules` directory itself): the
+    /// submodules under an unreadable directory never vanish silently.
+    #[test]
+    fn modules_that_cannot_be_read_whole_are_counted() {
+        let d = tempfile::tempdir().unwrap();
+        let (_, sup) = superproject(d.path());
+        let t = d.path().join("tree");
+        let at = |p: &str| t.join(p).to_str().unwrap().to_string();
+        git(
+            d.path(),
+            &["clone", "-q", "--recurse-submodules", &sup, &at("super")],
+        );
+        let locked = t.join("super/.git/modules/zz-locked");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let r = scan(&t, None);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        let r = r.unwrap();
+        assert_eq!(
+            skip_of(&r, "super/.git/modules").map(|k| k.reason.as_str()),
+            Some("submodule_unreached"),
+            "{r:?}"
+        );
+        assert!(counts_as_unsearched("submodule_unreached"));
+    }
+
+    /// `init` re-checks a forged report's submodule entries: the git
+    /// directory must be under another working copy's `.git/modules`, the
+    /// entry's path below that working copy, and every segment valid (no
+    /// `..`) and at most 16 of them; else the entry is counted (`name`).
+    #[test]
+    fn init_refuses_forged_submodule_entries() {
+        let entry = |path: &str, git_dir: &str| ScanRepo {
+            path: path.into(),
+            git_dir: git_dir.into(),
+            bare: false,
+            root: false,
+            default_branch: None,
+        };
+        let deep = format!("a/.git/modules/{}", vec!["m"; 15].join("/"));
+        let cases = [
+            ("outside its owner", entry("b/x", "a/.git/modules/x")),
+            ("dot-dot", entry("a/x", "a/.git/modules/../../b/.git")),
+            ("too deep", entry("a/y", &deep)),
+        ];
+        for (what, bad) in cases {
+            let r = ScanReport {
+                format: SCAN_FORMAT,
+                repos: vec![
+                    entry("a", "a/.git"),
+                    entry("b", "b/.git"),
+                    entry("a/ok", "a/.git/modules/ok"),
+                    bad.clone(),
+                ],
+                skipped: Vec::new(),
+                host_root: None,
+                done: true,
+            };
+            let mut skipped = Vec::new();
+            let got = local_entries(&r, 9418, &mut skipped);
+            let paths: Vec<&str> = got.iter().map(|e| e.path.as_str()).collect();
+            assert_eq!(paths, ["a", "b", "a/ok"], "{what}");
+            assert_eq!(
+                skipped
+                    .iter()
+                    .map(|k| (k.path.as_str(), k.reason.as_str()))
+                    .collect::<Vec<_>>(),
+                [(bad.path.as_str(), "name")],
+                "{what}"
+            );
+        }
+    }
+
+    /// A `.git` file naming `<g>/modules/<x>` where `<x>` is not a
+    /// repository (no HEAD, objects, refs), even with a config that points
+    /// back, is not a submodule: counted (`git_file`), never taken.
+    #[test]
+    fn a_submodule_git_directory_must_be_a_repository() {
+        let d = tempfile::tempdir().unwrap();
+        let (_, sup) = superproject(d.path());
+        let t = d.path().join("tree");
+        let at = |p: &str| t.join(p).to_str().unwrap().to_string();
+        git(
+            d.path(),
+            &["clone", "-q", "--recurse-submodules", &sup, &at("super")],
+        );
+        let m = t.join("super/.git/modules/notrepo");
+        fs::create_dir(&m).unwrap();
+        fs::write(m.join("config"), "[core]\n\tworktree = ../../../fake\n").unwrap();
+        fs::create_dir(t.join("super/fake")).unwrap();
+        fs::write(
+            t.join("super/fake/.git"),
+            "gitdir: ../.git/modules/notrepo\n",
+        )
+        .unwrap();
+        let r = scan(&t, None).unwrap();
+        assert_eq!(
+            skip_of(&r, "super/fake").map(|k| k.reason.as_str()),
+            Some("git_file"),
+            "{r:?}"
+        );
+        assert!(r.repos.iter().all(|x| x.path != "super/fake"), "{r:?}");
+    }
+
+    /// A submodule's git directory reached through a symlink below the
+    /// root (here `other/.git/modules` links to `super`'s) is not believed:
+    /// the `.git` file counts (`git_file`) and nothing is taken from
+    /// outside the working copy's own git directory.
+    #[test]
+    fn a_submodule_git_directory_behind_a_symlink_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let (_, sup) = superproject(d.path());
+        let t = d.path().join("tree");
+        let at = |p: &str| t.join(p).to_str().unwrap().to_string();
+        git(
+            d.path(),
+            &["clone", "-q", "--recurse-submodules", &sup, &at("super")],
+        );
+        git(d.path(), &["clone", "-q", &sup, &at("other")]);
+        std::os::unix::fs::symlink("../../super/.git/modules", t.join("other/.git/modules"))
+            .unwrap();
+        fs::create_dir_all(t.join("other/lib")).unwrap();
+        fs::write(t.join("other/lib/.git"), "gitdir: ../.git/modules/lib\n").unwrap();
+        let r = scan(&t, None).unwrap();
+        assert_eq!(
+            skip_of(&r, "other/lib").map(|k| k.reason.as_str()),
+            Some("git_file"),
+            "{r:?}"
+        );
+        assert!(r.repos.iter().all(|x| x.path != "other/lib"), "{r:?}");
+        assert!(r.repos.iter().any(|x| x.path == "super/lib"), "{r:?}");
+    }
 }
