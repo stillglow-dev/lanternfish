@@ -9,6 +9,7 @@
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv6Addr, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -302,6 +303,8 @@ struct PinVerifier {
     chain: Option<Arc<WebPkiServerVerifier>>,
     provider: Arc<CryptoProvider>,
     why: Arc<Mutex<Option<String>>>,
+    /// Set when the refusal was another certificate than the pinned one.
+    mismatch: Arc<AtomicBool>,
 }
 
 impl PinVerifier {
@@ -330,6 +333,7 @@ impl ServerCertVerifier for PinVerifier {
         }
         let got = sha256(end_entity.as_ref());
         if !ct_eq(&got, &self.pin.sha256) {
+            self.mismatch.store(true, Ordering::SeqCst);
             if is_loopback_host(self.pin.bare_host()) {
                 // A loopback origin is most often a lanternfish quick start
                 // (or a member's SSH tunnel): name its cases too.
@@ -409,7 +413,27 @@ pub struct PinnedConnector {
     pin: Pin,
     config: Arc<ClientConfig>,
     why: Arc<Mutex<Option<String>>>,
+    mismatch: Arc<AtomicBool>,
 }
+
+/// Why the pinned origin's handshake was refused: the text shown to the
+/// user, and whether the server presented another certificate than the
+/// pinned one (rather than, say, an expired pinned certificate).
+#[derive(Debug, Clone)]
+pub struct PinRefusal {
+    /// The refusal, as shown.
+    pub text: String,
+    /// Another certificate than the pinned one was presented.
+    pub mismatch: bool,
+}
+
+impl std::fmt::Display for PinRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for PinRefusal {}
 
 impl PinnedConnector {
     /// A connector for `pin`; chain mode verifies against `ca_pem` (else
@@ -417,6 +441,7 @@ impl PinnedConnector {
     pub fn new(pin: Pin, ca_pem: Option<&[u8]>) -> Result<Self, String> {
         let provider = provider();
         let why = Arc::new(Mutex::new(None));
+        let mismatch = Arc::new(AtomicBool::new(false));
         let chain = if pin.chain {
             Some(chain_verifier(ca_pem)?)
         } else {
@@ -427,6 +452,7 @@ impl PinnedConnector {
             chain,
             provider: provider.clone(),
             why: why.clone(),
+            mismatch: mismatch.clone(),
         };
         let config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -438,6 +464,7 @@ impl PinnedConnector {
             pin,
             config: Arc::new(config),
             why,
+            mismatch,
         })
     }
 
@@ -480,11 +507,16 @@ impl<In: UTransport> Connector<In> for PinnedConnector {
         let mut sock = TransportAdapter::new(t.boxed(), details.current_time.clone());
         sock.set_timeout(details.timeout);
         *self.why.lock().expect("why lock") = None;
+        self.mismatch.store(false, Ordering::SeqCst);
         if let Err(e) = conn.complete_io(&mut sock) {
             let why = self.why.lock().expect("why lock").take();
-            return Err(ureq::Error::Io(std::io::Error::other(
-                why.unwrap_or_else(|| e.to_string()),
-            )));
+            return Err(ureq::Error::Io(match why {
+                Some(text) => std::io::Error::other(PinRefusal {
+                    text,
+                    mismatch: self.mismatch.load(Ordering::SeqCst),
+                }),
+                None => std::io::Error::other(e.to_string()),
+            }));
         }
         let buffers = LazyBuffers::new(
             details.config.input_buffer_size(),
@@ -673,6 +705,7 @@ mod tests {
                 chain: None,
                 provider: provider(),
                 why: Arc::new(Mutex::new(None)),
+                mismatch: Arc::new(AtomicBool::new(false)),
                 pin: pin.clone(),
             };
             let name = server_name(pin.bare_host()).unwrap();

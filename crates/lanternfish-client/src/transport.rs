@@ -97,6 +97,12 @@ impl HttpTransport {
     /// origin accept exactly the pinned certificate; every other
     /// connection is verified as without one.
     pub fn with_tls(tls: &Tls) -> Result<Self, TransportError> {
+        Self::with_tls_timeout(tls, Duration::from_secs(150))
+    }
+
+    /// [`HttpTransport::with_tls`] with `timeout` for a whole exchange
+    /// (150 s there).
+    pub fn with_tls_timeout(tls: &Tls, timeout: Duration) -> Result<Self, TransportError> {
         let mut cfg = ureq::Agent::config_builder();
         if let Some(pem) = &tls.ca_pem {
             let mut certs = Vec::new();
@@ -124,7 +130,7 @@ impl HttpTransport {
             .proxy(None)
             .timeout_connect(Some(Duration::from_secs(10)))
             // Batch searches may take the server's 120 s deadline.
-            .timeout_global(Some(Duration::from_secs(150)))
+            .timeout_global(Some(timeout))
             .build();
         let agent = match &tls.pin {
             None => config.new_agent(),
@@ -207,6 +213,177 @@ impl Transport for HttpTransport {
             headers,
             body,
         })
+    }
+}
+
+/// Why [`HttpTransport::request_framed`] took no answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FramedError {
+    /// The request could not be built.
+    Request(String),
+    /// The answer does not say where its body ends, or says it in a way
+    /// this mode does not take.
+    Malformed,
+    /// The answer ended before its declared end.
+    Cut,
+    /// The body is larger than the cap.
+    Large,
+    /// No whole answer within the timeout.
+    Timeout,
+    /// No connection.
+    Refused,
+    /// The TLS handshake failed.
+    Tls(String),
+    /// The pinned origin presented another certificate (the refusal text).
+    Pin(String),
+}
+
+impl HttpTransport {
+    /// One exchange for `lfrg open`: a 3xx answer is returned, not
+    /// refused, and an answer is returned only when its body provably
+    /// ended where its framing says, and is at most `max_body` bytes.
+    /// Everything else uses [`Transport::request`], which is unchanged.
+    pub fn request_framed(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(&str, String)],
+        body: Option<&[u8]>,
+        max_body: u64,
+    ) -> Result<Reply, FramedError> {
+        let mut b = ureq::http::Request::builder().method(method).uri(url);
+        for (n, v) in headers {
+            b = b.header(*n, v.as_str());
+        }
+        let res = match body {
+            Some(body) => {
+                let req = b
+                    .body(body.to_vec())
+                    .map_err(|e| FramedError::Request(e.to_string()))?;
+                self.agent.run(req)
+            }
+            None => {
+                let req = b
+                    .body(())
+                    .map_err(|e| FramedError::Request(e.to_string()))?;
+                self.agent.run(req)
+            }
+        };
+        let mut resp = res.map_err(|e| framed_error(e, false))?;
+        let status = resp.status().as_u16();
+        let declared = framing(method, status, resp.version(), resp.headers(), max_body)?;
+        let headers = resp
+            .headers()
+            .iter()
+            .filter_map(|(n, v)| {
+                v.to_str()
+                    .ok()
+                    .map(|v| (n.as_str().to_ascii_lowercase(), v.to_string()))
+            })
+            .collect();
+        let body = resp
+            .body_mut()
+            .with_config()
+            .limit(max_body)
+            .read_to_vec()
+            .map_err(|e| framed_error(e, true))?;
+        if declared.is_some_and(|n| n != body.len() as u64) {
+            return Err(FramedError::Cut);
+        }
+        Ok(Reply {
+            status,
+            headers,
+            body,
+        })
+    }
+}
+
+/// The framing rule, read from the raw headers before the body: unless
+/// the answer has no body by definition (`HEAD`, 1xx, 204, 304), an
+/// HTTP/1.1 answer carries exactly one `Content-Length` of digits only and
+/// no `Transfer-Encoding`, or exactly one `Transfer-Encoding: chunked` and
+/// no `Content-Length`. Anything else (a body that ends where the
+/// connection ends, both headers, two lengths, another coding, an
+/// HTTP/1.0 answer) is refused, even when its body looks complete: its end
+/// cannot be told apart from a cut. Returns the declared length.
+fn framing(
+    method: &str,
+    status: u16,
+    version: ureq::http::Version,
+    headers: &ureq::http::HeaderMap,
+    max_body: u64,
+) -> Result<Option<u64>, FramedError> {
+    use ureq::http::header::{CONTENT_LENGTH, TRANSFER_ENCODING};
+    if version != ureq::http::Version::HTTP_11 {
+        return Err(FramedError::Malformed);
+    }
+    if method.eq_ignore_ascii_case("HEAD") || status < 200 || status == 204 || status == 304 {
+        return Ok(None);
+    }
+    let lengths: Vec<&[u8]> = headers
+        .get_all(CONTENT_LENGTH)
+        .iter()
+        .map(|v| v.as_bytes())
+        .collect();
+    let codings: Vec<&[u8]> = headers
+        .get_all(TRANSFER_ENCODING)
+        .iter()
+        .map(|v| v.as_bytes())
+        .collect();
+    match (lengths.as_slice(), codings.as_slice()) {
+        ([n], []) => {
+            if n.is_empty() || n.len() > 19 || !n.iter().all(u8::is_ascii_digit) {
+                return Err(FramedError::Malformed);
+            }
+            let n: u64 = std::str::from_utf8(n)
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .ok_or(FramedError::Malformed)?;
+            if n > max_body {
+                return Err(FramedError::Large);
+            }
+            Ok(Some(n))
+        }
+        ([], [c]) if c.eq_ignore_ascii_case(b"chunked") => Ok(None),
+        _ => Err(FramedError::Malformed),
+    }
+}
+
+/// The [`FramedError`] for a ureq error, before the answer's head
+/// (`in_body` false) or while reading its body.
+fn framed_error(e: ureq::Error, in_body: bool) -> FramedError {
+    use std::io::ErrorKind as K;
+    match e {
+        ureq::Error::BodyExceedsLimit(_) => FramedError::Large,
+        ureq::Error::Timeout(_) => FramedError::Timeout,
+        ureq::Error::Protocol(_) => FramedError::Malformed,
+        ureq::Error::ConnectionFailed | ureq::Error::HostNotFound => FramedError::Refused,
+        ureq::Error::Io(io) => {
+            if let Some(p) = io
+                .get_ref()
+                .and_then(|i| i.downcast_ref::<crate::pin::PinRefusal>())
+            {
+                return if p.mismatch {
+                    FramedError::Pin(p.text.clone())
+                } else {
+                    FramedError::Tls(p.text.clone())
+                };
+            }
+            match io.kind() {
+                K::TimedOut | K::WouldBlock => FramedError::Timeout,
+                K::ConnectionRefused | K::AddrNotAvailable if !in_body => FramedError::Refused,
+                K::InvalidData if !in_body => FramedError::Tls(io.to_string()),
+                _ if in_body => FramedError::Cut,
+                K::UnexpectedEof | K::ConnectionReset | K::ConnectionAborted | K::BrokenPipe => {
+                    FramedError::Cut
+                }
+                _ => FramedError::Tls(io.to_string()),
+            }
+        }
+        ureq::Error::Rustls(e) => FramedError::Tls(e.to_string()),
+        ureq::Error::Tls(e) => FramedError::Tls(e.to_string()),
+        _ if in_body => FramedError::Cut,
+        other => FramedError::Tls(other.to_string()),
     }
 }
 
