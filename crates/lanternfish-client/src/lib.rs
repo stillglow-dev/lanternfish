@@ -113,6 +113,7 @@ pub fn run(argv: Vec<String>, sys: &mut dyn Sys) -> i32 {
         Some("setup") => return setup::run(argv, sys, &esc_err),
         Some("mcp") => return mcp::run(argv, sys, &esc_err),
         Some("whoami") => return whoami::run(argv, sys, &esc_err),
+        Some("open") => return open::run(argv, sys, &esc_err),
         _ => {}
     }
     let cli = match cli::Cli::try_parse_from(&argv) {

@@ -45,6 +45,7 @@ use clap::{ArgAction, Parser};
   lfrg whoami     who the server says you are, and when your access ends
   lfrg mcp        the stdio MCP server for your agent: claude mcp add lanternfish -- lfrg mcp
   lfrg login      sign in to a server that uses an identity provider (OIDC)
+  lfrg open       open the web UI in your browser, signed in (macOS)
 To search for one of these words, use -e (lfrg -e setup)."
 )]
 pub struct Cli {
@@ -372,4 +373,16 @@ pub struct McpCli {
     /// Trust only the certificates in this PEM file.
     #[arg(long = "ca-file", value_name = "PATH")]
     pub ca_file: Option<String>,
+}
+
+/// `lfrg open`: the web UI in this computer's browser, signed in through
+/// lfrg's own pinned connection and token. It serves the UI on a per-run
+/// loopback address to your own programs only, and runs until Ctrl-C or
+/// until you sign out in the browser. macOS only for now.
+#[derive(Debug, Parser)]
+#[command(name = "lfrg open")]
+pub struct OpenCli {
+    /// Print the one-time start link instead of starting the browser.
+    #[arg(long = "no-browser")]
+    pub no_browser: bool,
 }
