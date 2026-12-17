@@ -529,6 +529,9 @@ git clone -q --bare "$REPOS/alpha.git" "$WORK/filtersrc.git"
 git -C "$WORK/filtersrc.git" config uploadpack.allowFilter true
 git clone -q --filter=blob:none "file://$WORK/filtersrc.git" "$REPOS/partial"
 git clone -q "$REPOS/alpha.git" "$REPOS/has space"
+printf 'package spaced\n\nfunc SpacedNameSmokeMarker() {}\n' >"$REPOS/has space/spaced_marker.go"
+git -C "$REPOS/has space" add spaced_marker.go
+git -C "$REPOS/has space" -c user.email=smoke@example.test -c user.name=smoke commit -qm "smoke: only the skipped repository holds this"
 ls "$REPOS"
 
 step "docker compose config -q (every file)"
@@ -601,8 +604,24 @@ import json, sys
 t = sys.stdin.read()
 v = json.loads(t[t.index("{"):])
 c = v["result"]["structuredContent"]
-assert c.get("complete") is True, c.get("complete")
+# Five directories were skipped (link, gitfile, shallow, partial, has
+# space): every answer says so, with one view-wide setup_skipped entry.
+assert c.get("complete") is False, c.get("complete")
+s = [x for x in c["skipped"] if x["reason"] == "setup_skipped"]
+assert len(s) == 1 and s[0]["count"] == 5 and "repo" not in s[0].get("scope", {}), c["skipped"]
+assert c["results"], "nothing found"
 ' <<<"$CALL" || fail "MCP tools/call search_code: ${CALL:0:300}"
+# Something only the skipped repository holds: no result, and not complete.
+CALL="$(mcp "$TOKEN" '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search_code","arguments":{"query":"SpacedNameSmokeMarker","k":50}}}')"
+python3 -I -c '
+import json, sys
+t = sys.stdin.read()
+v = json.loads(t[t.index("{"):])
+c = v["result"]["structuredContent"]
+assert c.get("complete") is False and not c["results"], c
+assert any(x["reason"] == "setup_skipped" for x in c["skipped"]), c["skipped"]
+' <<<"$CALL" || fail "a search for what only the skipped repository holds: ${CALL:0:300}"
+record "skipped directories: every answer is complete: false with one setup_skipped entry (count 5)"
 # A wrong token is 401 and a foreign Host is 403 on /mcp.
 [[ "$(printf 'header = "Authorization: Bearer not-a-token-0123456789"\n' | curl -ks --config - -o /dev/null -w '%{http_code}' -X POST "$URL/mcp" -H 'Content-Type: application/json' -d '{}')" == 401 ]] ||
   fail "/mcp: a wrong token is not 401"
@@ -622,8 +641,12 @@ grep -qxF "server = \"$URL\"" "$CFG/client.toml" && grep -qxF "token_file = \"$C
 mkdir -m 0700 "$WORK/home"
 lfrg_clean() { env -u LANTERNFISH_TOKEN -u LANTERNFISH_TOKEN_FILE -u LANTERNFISH_SERVER HOME="$WORK/home" "$LFRG" "$@"; }
 lfrg_clean whoami >"$WORK/whoami.out" 2>&1 || { cat "$WORK/whoami.out"; fail "lfrg whoami with the written files failed"; }
-OUT="$(lfrg_clean HttpClient)" || fail "lfrg with no environment failed"
+# Incomplete (directories were skipped): lfrg exits 3 and says so.
+rc=0
+OUT="$(lfrg_clean HttpClient 2>&1)" || rc=$?
+[[ $rc == 3 ]] || fail "lfrg with no environment: exit $rc, not 3 (incomplete): ${OUT:0:300}"
 grep -q '^local/alpha' <<<"$OUT" || fail "lfrg with no environment found nothing: ${OUT:0:200}"
+grep -q 'setup_skipped\|skipped at setup' <<<"$OUT" || fail "lfrg did not name setup_skipped: ${OUT:0:300}"
 # MCP through lfrg mcp, as Claude Code runs it.
 MCPIN='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}}
 {"jsonrpc":"2.0","id":2,"method":"tools/list"}'

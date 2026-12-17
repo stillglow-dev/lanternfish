@@ -1462,7 +1462,9 @@ banner() {
   s="$(printf '%s\n' "$last" | sed -n 's/.*; skipped: \([0-9]*\);.*/\1/p')"
   [[ -z "$REPOS" ]] || where=" from $REPOS"
   [[ ${#URLS[@]} -eq 0 ]] || where="$where (${#URLS[@]} by URL)"
-  [[ "${s:-0}" == 0 ]] || skipnote=" (listed above; again: $ME status)"
+  [[ "${s:-0}" == 0 ]] || skipnote=" (listed above; again: $ME status)
+            Not searched: every answer says it is incomplete
+            (setup_skipped) until they are fixed and up runs again."
   ((MISSING == 0)) || missing="
   NOT INDEXED: $MISSING (listed above), missing from the search."
   ((STALE == 0)) || missing="$missing

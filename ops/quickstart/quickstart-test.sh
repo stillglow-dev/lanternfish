@@ -78,8 +78,11 @@ if [[ "${1:-}" == compose ]]; then
           if [[ -e "$FAKE/old-init" ]]; then
             echo "configured: 1 repositories (0 local, 1 by URL); skipped: 0; sign-in token: kept"
           else
+            # skips: lines init prints for skipped directories, one each.
+            sk=0
+            if [[ -e "$FAKE/skips" ]]; then cat "$FAKE/skips"; sk="$(wc -l <"$FAKE/skips" | tr -d ' ')"; fi
             echo "certificate ends: 2099-01-01T00:00:00Z (unix 4070908800)"
-            echo "configured: 1 repositories (0 local, 1 by URL); skipped: 0; sign-in token: new; certificate: $(cat "$FAKE/cert" 2>/dev/null || echo new) $(cat "$FAKE/pin")"
+            echo "configured: 1 repositories (0 local, 1 by URL); skipped: $sk; sign-in token: new; certificate: $(cat "$FAKE/cert" 2>/dev/null || echo new) $(cat "$FAKE/pin")"
           fi
           exit 0 ;;
       esac
@@ -385,6 +388,23 @@ run "$d" up --url "$URL" --port 47765
 EXTRA_ENV=()
 has "$d/out" "  claude mcp add lanternfish -- $T/lfrg-env-bin/lfrg mcp"; check "lfrg: LF_LFRG is the one named" $? "$(grep 'mcp add' "$d/out")"
 has "$d/out" "check:  $T/lfrg-env-bin/lfrg whoami"; check "lfrg: and in the check line" $?
+
+# Skipped directories (R175): up names each with its remedy, says every
+# answer is incomplete until they are fixed, and status says the same.
+d="$(new skipped)"
+stub_lfrg "$d/home/.local/bin"
+cat >"$d/fake/skips" <<'EOT'
+skipped: shallow (shallow_clone: run `git -C shallow fetch --unshallow`, then up again)
+skipped: has space (name)
+EOT
+run "$d" up --url "$URL" --port 47765
+[[ "$(cat "$d/rc")" == 0 ]]; check "skipped: up succeeds" $? "$(tail -3 "$d/out")"
+has "$d/out" 'skipped: shallow (shallow_clone: run `git -C shallow fetch --unshallow`, then up again)'; check "skipped: up names the shallow clone with its remedy" $?
+has "$d/out" 'skipped: has space (name)'; check "skipped: up names the name with a space" $?
+has "$d/out" "  skipped:  2 (listed above; again: "; check "skipped: the banner counts them" $? "$(grep 'skipped:' "$d/out")"
+has "$d/out" "(setup_skipped) until they are fixed and up runs again."; check "skipped: the banner says every answer is incomplete" $?
+run "$d" status
+has "$d/out" 'skipped: shallow (shallow_clone: run `git -C shallow fetch --unshallow`, then up again)'; check "skipped: status names the remedy" $? "$(cat "$d/out")"
 
 # A relative LF_LFRG and a relative PATH entry are skipped; ~/.local/bin/lfrg is next.
 d="$(new lfrg-rel)"
