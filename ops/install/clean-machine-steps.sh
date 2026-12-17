@@ -13,10 +13,16 @@
 #
 # Each install is the documented pipe: install.sh is downloaded, then fed
 # to `sh -s --` on standard input. In order: the client; lfrg --version; the
-# same again (a re-run); with TRY, --try DIR, a search for a symbol only
-# the fixture repository holds (exit 0, its line), a search for a symbol
-# nobody holds (exit 1: complete, no match), --try again and the search
-# again, `lanternfish-quickstart destroy --yes`; then --uninstall. At the
+# same again (a re-run); with TRY, --try DIR with an image of this
+# version's name but without the quick start's label in the engine
+# (refused before any download, the image left; then removed), --try DIR
+# with an image of another version in the engine (left as it was), the
+# image's label, lfrg's pinned https client file, a search for a symbol
+# only the fixture repository holds (exit 0, its line), a search for a
+# symbol nobody holds (exit 1: complete, no match), --try again and the
+# search again, `lanternfish-quickstart destroy --yes`; then --uninstall.
+# The two images the test makes (docker import of an empty archive, no
+# download) are removed before Docker is compared. At the
 # end HOME must hold exactly what it held at the start, names and the
 # content of every file (the test's own repository removed first); empty
 # standard directories (.local, .local/bin, .local/share, .local/state,
@@ -172,8 +178,26 @@ if [ "$try" = 1 ]; then
       git -c user.name=test -c user.email=test@example.invalid -c commit.gpgsign=false commit -q -m probe
   ) >"$L/git.log" 2>&1
   is "a fixture repository with one commit" "$L/git.log" [ "$?" = 0 ]
+  other=lanternfish/daemon:0.0.1
+  tar -cf "$L/empty.tar" -T /dev/null 2>"$L/import.log" &&
+    docker import "$L/empty.tar" "lanternfish/daemon:$v" >>"$L/import.log" 2>&1 &&
+    docker import "$L/empty.tar" "$other" >>"$L/import.log" 2>&1
+  is "images of this version's name and of another version, made here (docker import)" "$L/import.log" [ "$?" = 0 ]
+  other_id=$(docker image inspect --format '{{.Id}}' "$other" 2>/dev/null)
+  install_run "$L/3r.log" --try "$HOME/repos"; rc=$?
+  is "--try DIR with this version's name on an image without the label: refused" "$L/3r.log" [ "$rc" != 0 ]
+  is "... naming the label, before any download" "$L/3r.log" grep -q "without the label dev.lanternfish.quickstart-tls.*nothing was downloaded" "$L/3r.log"
+  docker image rm "lanternfish/daemon:$v" >"$L/rmi0.log" 2>&1
+  is "... and the image is left as it was (removed here)" "$L/rmi0.log" [ "$?" = 0 ]
   install_run "$L/3.log" --try "$HOME/repos"; rc=$?
   is "--try DIR (client, quick start, image, up)" "$L/3.log" [ "$rc" = 0 ]
+  other_now=$(docker image inspect --format '{{.Id}}' "$other" 2>/dev/null)
+  is "the image of another version is left as it was" "$L/3.log" [ -n "$other_id" -a "$other_now" = "$other_id" ]
+  docker image inspect --format '{{index .Config.Labels "dev.lanternfish.quickstart-tls"}}' "lanternfish/daemon:$v" >"$L/label.txt" 2>&1
+  is "the image built carries dev.lanternfish.quickstart-tls=1" "$L/label.txt" grep -qx 1 "$L/label.txt"
+  ct="$HOME/.config/lanternfish/client.toml"
+  is "lfrg's client file: the https server and its pin" "$L/3.log" grep -q '^server = "https://127.0.0.1:' "$ct"
+  is "... with the pin" "$L/3.log" grep -q '^pin = "sha256/' "$ct"
   search() { # n: the probe is found, the absent symbol is not
     "$lfrg" "$probe" >"$L/s$1.txt" 2>&1; rc=$?
     is "search $1: the probe is found (exit 0)" "$L/s$1.txt" [ "$rc" = 0 ]
@@ -188,6 +212,8 @@ if [ "$try" = 1 ]; then
   search 2
   "$HOME/.local/bin/lanternfish-quickstart" destroy --yes >"$L/5.log" 2>&1; rc=$?
   is "lanternfish-quickstart destroy --yes" "$L/5.log" [ "$rc" = 0 ]
+  docker image rm "$other" >"$L/rmi1.log" 2>&1
+  is "the image of another version, removed here" "$L/rmi1.log" [ "$?" = 0 ]
 else
   echo "not tested: --try (no Docker engine for this run)"
 fi

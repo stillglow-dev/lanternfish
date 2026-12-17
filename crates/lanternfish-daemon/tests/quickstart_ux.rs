@@ -107,7 +107,7 @@ fn the_banner_shows_each_agent_line_once() {
     )
     .unwrap();
     let prelude = format!(
-        "ME=quickstart.sh PORT=8765 PROJECT=qs-p REPOS=/r URLS=() STATE='{}' MISSING=0 STALE=0 INDEXED=1 CONFIGURED=1\n\
+        "ME=quickstart.sh PORT=8765 PROJECT=qs-p REPOS=/r URLS=() STATE='{}' MISSING=0 STALE=0 INDEXED=1 CONFIGURED=1 V6=1\n\
          CLIENT_NOTE='lfrg:     configured (x, pinned)' CLIENT_XDG=\n\
          guide() {{ printf 'docs/operator-guide.md'; }}\n\
          find_lfrg() {{ printf '/opt/x/lfrg'; }}\n",
@@ -134,6 +134,12 @@ fn the_banner_shows_each_agent_line_once() {
     );
     assert_eq!(count("  open:     https://127.0.0.1:8765/"), 1, "{}", r.out);
     assert_eq!(count(&format!("  certificate: {PIN}")), 1, "{}", r.out);
+    assert_eq!(
+        count("It listens on this machine's loopback only (127.0.0.1 and [::1])"),
+        1,
+        "{}",
+        r.out
+    );
     for gone in ["Bearer", "curl ", "--transport http", "http://"] {
         assert!(!r.out.contains(gone), "{gone}: {}", r.out);
     }
