@@ -1763,6 +1763,11 @@ b"
 
   # --- interrupted, then resumed ----------------------------------------------------------
   newhome
+  # The wait below is for this run's fetch of the server archive: an
+  # earlier fetch in the log (the previous shell's resumed run) would send
+  # TERM during the checks before any download, where no trap is set yet.
+  : >"$SRVLOG.tmp"; grep -v "^GET /slow/" "$SRVLOG" >"$SRVLOG.tmp" || true; mv -f "$SRVLOG.tmp" "$SRVLOG"
+  truth "[$SH] interrupted download: no earlier fetch of the server archive in the log" "$(! grep -q "^GET /slow/$SRV_ARM" "$SRVLOG"; echo $?)"
   set -m
   (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
     CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/slow.sh" --try "$REPOS" \
@@ -1771,6 +1776,8 @@ b"
   set +m
   for _ in $(seq 1 150); do grep -q "^GET /slow/$SRV_ARM" "$SRVLOG" && break; sleep 0.1; done
   sleep 0.3
+  truth "[$SH] interrupted download: TERM is sent once the server archive's download has begun" \
+    "$(grep -q "^GET /slow/$SRV_ARM" "$SRVLOG" && grep -q "download .*/slow/$SRV_ARM" "$TMP/int.out"; echo $?)"
   kill -TERM -- "-$n" 2>/dev/null || kill -TERM "$n" 2>/dev/null || true
   wait "$n" && rc=0 || rc=$?
   : >"$SRVLOG.tmp"; grep -v "^GET /slow/" "$SRVLOG" >"$SRVLOG.tmp" || true; mv -f "$SRVLOG.tmp" "$SRVLOG"
