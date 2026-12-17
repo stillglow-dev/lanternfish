@@ -619,9 +619,11 @@ d="$(new v6-yes)"
 : >"$d/fake/v6"
 run "$d" up --url "$URL" --port 47765
 v6_in_up "$d"; check "v6: with ::1 on the host, compose.v6.yaml is in the compose files" $?
+has "$d/out" "It listens on this machine's loopback only (127.0.0.1 and [::1])"; check "v6: the banner names both addresses" $? "$(grep -A1 'single-user' "$d/out")"
 d="$(new v6-no)"
 run "$d" up --url "$URL" --port 47765
 ! v6_in_up "$d"; check "v6: without ::1, it is not" $?
+has "$d/out" "It listens on this machine's loopback only (127.0.0.1)"; check "v6: the banner names 127.0.0.1 alone" $? "$(grep -A1 'single-user' "$d/out")"
 
 # The engine refuses the [::1] publish: started on 127.0.0.1 alone, said once, kept.
 d="$(new v6-refused)"

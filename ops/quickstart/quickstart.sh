@@ -28,10 +28,11 @@
 #   quickstart.sh down           remove the containers, keep the data and the token
 #   quickstart.sh destroy [--yes]  remove the containers, the data and the token
 #
-# Without --team it listens on 127.0.0.1 only, serves TLS with its own
-# certificate, uses one generated sign-in token, a new one at every start,
-# and grants every configured repository to that one token. Neither mode
-# is a deployment: see the operator guide §1.5.
+# Without --team it listens on the loopback only (127.0.0.1, and [::1]
+# where the host has it and the engine can publish there), serves TLS with
+# its own certificate, uses one generated sign-in token (a new one at every
+# start), and grants every configured repository to that one token.
+# Neither mode is a deployment: see the operator guide §1.5.
 #
 # `up` and `start` also write lfrg's files under ~/.config/lanternfish: a
 # client.toml that pins the certificate (never over a client.toml it did
@@ -1361,7 +1362,8 @@ agent_lines() {
 }
 
 banner() {
-  local token="$1" pin="$2" last s url="https://127.0.0.1:$PORT" where="" skipnote="" missing="" agents
+  local token="$1" pin="$2" last s url="https://127.0.0.1:$PORT" where="" skipnote="" missing="" agents addrs=127.0.0.1
+  [[ $V6 != 1 ]] || addrs='127.0.0.1 and [::1]'
   agents="$(agent_lines "$(find_lfrg)" "$CLIENT_XDG")"
   last="$(tail -1 "$STATE/init.out" 2>/dev/null || true)"
   s="$(printf '%s\n' "$last" | sed -n 's/.*; skipped: \([0-9]*\);.*/\1/p')"
@@ -1394,10 +1396,11 @@ $agents
   is in: $ME logs (reconcile_failed); the search page names a repository
   whose fetch fails only if it was indexed before.
 
-This is a single-user evaluation mode. It listens on this machine's
-127.0.0.1 only, uses one static token over TLS with its own certificate,
-a new one at every start, and grants every configured repository to that
-one token. Do not publish the port to a network. For a team: sign-in
+This is a single-user evaluation mode.
+It listens on this machine's loopback only ($addrs), serves
+TLS with its own certificate, uses one static sign-in token (a new one
+at every start), and grants every configured repository to that token.
+Do not publish the port to a network. For a team: sign-in
 through your identity provider (OIDC), permissions synced from your code
 host, and your own config. See
 $(guide) §1.5 "From the quick start to a deployment".

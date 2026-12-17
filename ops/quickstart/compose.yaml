@@ -5,7 +5,8 @@
 #
 # Variables (set by quickstart.sh):
 #   LF_IMAGE             the image, already present locally (never pulled)
-#   LF_PORT              the port published on the host's 127.0.0.1 only
+#   LF_PORT              the port published on the host's 127.0.0.1 (and, by
+#                        compose.v6.yaml, [::1])
 #   LF_MEMORY            the daemon's memory limit (default 4g)
 #   LF_INDEX_MEMORY_MB   the index build budget (default 1024)
 #
