@@ -143,7 +143,7 @@ Nothing else is published: no image archive, no registry image, no source archiv
 
 ## What is manual
 
-- Listing the release key (step 0) and keeping the private key (or hardware key) offline.
+- Listing the release key (step 0) and keeping the private keys (or hardware keys) safe: each under a passphrase, the backup away from the machine that signs.
 - Setting the version and landing the release commit.
 - Starting the workflow, and downloading its artifact.
 - Signing: `release-finish.sh` runs on the maintainer's machine with the key; the workflow never sees it.
