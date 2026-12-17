@@ -3149,6 +3149,38 @@ mod tests {
         assert!(out.status.success(), "git {args:?}: {out:?}");
     }
 
+    /// How many refs a fresh bare mirror gets from `src` (as the sidecar
+    /// serves it: no lazy fetch), 0 when the fetch fails.
+    fn mirror_refs(home: &Path, src: &Path, name: &str) -> usize {
+        let m = home.join(format!("mirror-{name}"));
+        let _ = fs::remove_dir_all(&m);
+        git(home, &["init", "-q", "--bare", m.to_str().unwrap()]);
+        let url = format!("file://{}", src.display());
+        let fetch = std::process::Command::new("git")
+            .args([
+                "-c",
+                "protocol.file.allow=always",
+                "-C",
+                m.to_str().unwrap(),
+            ])
+            .args(["fetch", "-q", &url, "+refs/heads/*:refs/heads/*"])
+            .env("HOME", home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .output()
+            .expect("git runs");
+        if !fetch.status.success() {
+            return 0;
+        }
+        let out = std::process::Command::new("git")
+            .args(["-C", m.to_str().unwrap(), "for-each-ref"])
+            .env("HOME", home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("git runs");
+        String::from_utf8_lossy(&out.stdout).lines().count()
+    }
+
     /// Real clones of both kinds from a source whose history modifies a
     /// file (so a blobless clone misses blobs), and a full one.
     fn clones(d: &Path) -> PathBuf {
@@ -3189,6 +3221,11 @@ mod tests {
     fn scan_skips_shallow_and_partial_clones_with_their_remedy() {
         let d = tempfile::tempdir().unwrap();
         let t = clones(d.path());
+        // The defect: a mirror fetch of either kind brings nothing.
+        for n in ["shallow", "shbare.git", "partial"] {
+            assert_eq!(mirror_refs(d.path(), &t.join(n), n), 0, "{n} before");
+        }
+        assert_eq!(mirror_refs(d.path(), &t.join("full"), "full"), 1);
         let r = scan(&t, None).unwrap();
         let taken: Vec<&str> = r.repos.iter().map(|x| x.path.as_str()).collect();
         assert_eq!(taken, ["full"], "{r:?}");
@@ -3257,6 +3294,14 @@ mod tests {
         taken.sort();
         assert_eq!(taken, ["full", "partial", "shallow", "shbare.git"], "{r:?}");
         assert!(r.skipped.is_empty(), "{r:?}");
+        // And the sidecar's fetch now brings every ref.
+        for n in ["shallow", "shbare.git", "partial"] {
+            assert_eq!(
+                mirror_refs(d.path(), &t.join(n), n),
+                1,
+                "{n} after the remedy"
+            );
+        }
     }
 
     /// R175: a scan that skipped anything makes `init` write
