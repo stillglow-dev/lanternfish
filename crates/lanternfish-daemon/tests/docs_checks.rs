@@ -633,6 +633,12 @@ fn quickstart_rule_violations(base: &str, repos: &str) -> Vec<String> {
                     "{name}: health check must stay on with a 5 s interval"
                 ));
             }
+        } else if name == "net" || name == "git" {
+            // `up --wait` waits on them: a check of their own (R178;
+            // `quickstart_up_wait_needs_live_health_checks`).
+            if health_off || !b.iter().any(|l| l.trim().starts_with("test: [\"CMD\", ")) {
+                bad.push(format!("{name}: needs a health check of its own"));
+            }
         } else if !health_off {
             bad.push(format!("{name}: the image's health check is not disabled"));
         }
@@ -756,9 +762,14 @@ fn quickstart_compose_rules() {
             "    volumes:\n      - type: volume\n        source: conf\n        target: /etc/lanternfish\n",
         ),
         (
-            "the health check",
-            "    healthcheck:\n      disable: true\n    networks",
-            "    networks",
+            "net's health check",
+            "      test: [\"CMD\", \"/usr/bin/true\"]\n",
+            "      disable: true\n",
+        ),
+        (
+            "preflight's health check",
+            "    network_mode: none\n    healthcheck:\n      disable: true\n    volumes:\n      - type: volume\n        source: data\n",
+            "    network_mode: none\n    volumes:\n      - type: volume\n        source: data\n",
         ),
         (
             "the gateway mode",
@@ -775,6 +786,11 @@ fn quickstart_compose_rules() {
     }
     for (what, from, to) in [
         ("the bind's read_only", "        read_only: true\n", ""),
+        (
+            "the sidecar's health check",
+            "test: [\"CMD\", \"/bin/bash\", \"-c\", \"while read -r _ a _ s _; do [[ $$a == 0100007F:24CA && $$s == 0A ]] && exit 0; done </proc/net/tcp; exit 1\"]",
+            "disable: true",
+        ),
         (
             "the sidecar's listen address",
             "--listen=127.0.0.1",
@@ -911,6 +927,357 @@ fn operator_guide_systemd_secrets_are_credentials() {
     let unit = read("ops/release/lanternfish.service");
     assert!(unit.contains("ExecStartPre=/usr/local/bin/lanternfish-daemon check-config "));
     assert!(unit.contains("LoadCredential=tokens.json:/etc/lanternfish/secrets/tokens.json"));
+}
+
+// ------------------------------------------------- `up --wait` (R178)
+//
+// `quickstart.sh` starts with `docker compose up --wait <services()>`.
+// Compose waits on every service of the selected project (the named ones
+// and what they depend on): a service another one depends on with
+// `service_completed_successfully` must exit 0, every other one must be
+// running or healthy. A container whose health check is disabled has
+// `Healthcheck.Test = ["NONE"]`, and Compose before 5.0.2 falls back to
+// "running is enough" only when there is no health check at all: there,
+// `up --wait` fails with "container … has no healthcheck configured"
+// (pkg/compose/convergence.go, isServiceHealthy). So a service waited on
+// as running-or-healthy never has its health check disabled. Without a
+// `test:` of its own it would inherit the image's HEALTHCHECK, which
+// probes the daemon: only a service that runs the image's own entrypoint
+// and command (the daemon) may do that. A service with its own `test:`
+// sets every timing field the image's HEALTHCHECK sets, so none falls
+// back to its 30 s interval and 60 s start period, which would slow `up`
+// down.
+
+/// One service as Compose merges it over several files, as far as the
+/// wait is concerned.
+#[derive(Default, Clone, Debug)]
+struct WaitView {
+    /// Health-check keys (`test`, `disable`, `interval`, …) to values;
+    /// a later file's key replaces an earlier one's.
+    health: std::collections::BTreeMap<String, String>,
+    /// Dependencies to their condition (`service_started` if none).
+    depends_on: std::collections::BTreeMap<String, String>,
+    profiled: bool,
+    own_entrypoint: bool,
+}
+
+fn wait_views(files: &[&str]) -> std::collections::BTreeMap<String, WaitView> {
+    let mut out: std::collections::BTreeMap<String, WaitView> = Default::default();
+    for text in files {
+        for (name, b) in compose_services(text) {
+            let v = out.entry(name).or_default();
+            let mut section = "";
+            let mut dep = String::new();
+            for l in &b {
+                let ind = l.len() - l.trim_start().len();
+                let t = l.trim();
+                if t.starts_with('#') {
+                    continue;
+                }
+                if ind == 4 {
+                    section = "";
+                    if t == "healthcheck:" {
+                        section = "health";
+                    } else if t == "depends_on:" {
+                        section = "deps";
+                    } else if t.starts_with("profiles:") {
+                        v.profiled = true;
+                    } else if t.starts_with("entrypoint:") || t.starts_with("command:") {
+                        v.own_entrypoint = true;
+                    }
+                    continue;
+                }
+                match section {
+                    "health" if ind == 6 => {
+                        if let Some((k, val)) = t.split_once(':') {
+                            v.health.insert(k.trim().into(), val.trim().into());
+                        }
+                    }
+                    "deps" if ind == 6 => {
+                        dep = t.trim_end_matches(':').to_string();
+                        v.depends_on
+                            .entry(dep.clone())
+                            .or_insert_with(|| "service_started".into());
+                    }
+                    "deps" if ind == 8 => {
+                        if let Some(c) = t.strip_prefix("condition: ") {
+                            v.depends_on.insert(dep.clone(), c.trim().into());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Breaches of the rule above for `up --wait` on `files` merged, naming
+/// `named` (plus every service outside a profile, as a plain `up --wait`
+/// starts them).
+fn wait_violations(label: &str, files: &[&str], named: &[&str]) -> Vec<String> {
+    let views = wait_views(files);
+    let mut bad = Vec::new();
+    let mut want: Vec<String> = named
+        .iter()
+        .filter(|n| views.contains_key(**n))
+        .map(|n| n.to_string())
+        .collect();
+    want.extend(
+        views
+            .iter()
+            .filter(|(_, v)| !v.profiled)
+            .map(|(n, _)| n.clone()),
+    );
+    // Close over depends_on: Compose starts (and waits on) those too.
+    let mut waited = BTreeSet::new();
+    while let Some(n) = want.pop() {
+        if !waited.insert(n.clone()) {
+            continue;
+        }
+        match views.get(&n) {
+            Some(v) => want.extend(v.depends_on.keys().cloned()),
+            None => bad.push(format!("{label}: {n} is depended on but not defined")),
+        }
+    }
+    for n in &waited {
+        let Some(v) = views.get(n) else { continue };
+        let completed = waited.iter().any(|o| {
+            views
+                .get(o)
+                .and_then(|ov| ov.depends_on.get(n))
+                .map(String::as_str)
+                == Some("service_completed_successfully")
+        });
+        if completed {
+            continue;
+        }
+        let h = &v.health;
+        let test = h.get("test").map(String::as_str);
+        if h.get("disable").map(String::as_str) == Some("true")
+            || test.is_some_and(|t| t.starts_with("[\"NONE\"") || t == "NONE")
+        {
+            bad.push(format!(
+                "{label}: up --wait waits on {n} as running or healthy, and its health check is disabled (Compose before 5.0.2 fails: has no healthcheck configured)"
+            ));
+            continue;
+        }
+        match test {
+            None if v.own_entrypoint => bad.push(format!(
+                "{label}: {n} has its own entrypoint or command but no health-check test: it inherits the image's daemon probe, which never passes there"
+            )),
+            None => {}
+            Some(_) => {
+                for k in ["interval", "timeout", "retries", "start_period"] {
+                    if !h.contains_key(k) {
+                        bad.push(format!(
+                            "{label}: {n}'s health check does not set {k} (the image's value applies)"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    bad
+}
+
+/// The services `quickstart.sh`'s `services()` can print (`up --wait`
+/// names them).
+fn script_up_services(script: &str) -> Vec<String> {
+    let start = script
+        .find("\nservices() {\n")
+        .expect("quickstart.sh: services() is gone");
+    let body = &script[start..];
+    let body = &body[..body.find("\n}\n").expect("services(): no end")];
+    let mut out = Vec::new();
+    for part in body.split("printf '%s\\n'").skip(1) {
+        for w in part
+            .split([';', '\n'])
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+        {
+            if !out.iter().any(|o| o == w) {
+                out.push(w.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Every combination of quick-start files `up` can use: `compose.yaml`
+/// with any subset of the overlays (each `compose.*.yaml` but the deploy
+/// example), so a new overlay is covered as soon as it exists.
+fn quickstart_combinations() -> Vec<(String, Vec<String>)> {
+    let dir = root().join("ops/quickstart");
+    let mut overlays: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| {
+            n.starts_with("compose.")
+                && n.ends_with(".yaml")
+                && n != "compose.yaml"
+                && n != "compose.deploy.yaml"
+        })
+        .collect();
+    overlays.sort();
+    assert!(
+        overlays.iter().any(|o| o == "compose.repos.yaml")
+            && overlays.iter().any(|o| o == "compose.team.yaml"),
+        "overlays: {overlays:?}"
+    );
+    let base = read("ops/quickstart/compose.yaml");
+    let mut out = Vec::new();
+    for mask in 0..(1u32 << overlays.len()) {
+        let mut label = vec!["compose.yaml".to_string()];
+        let mut texts = vec![base.clone()];
+        for (i, o) in overlays.iter().enumerate() {
+            if mask & (1 << i) != 0 {
+                label.push(o.clone());
+                texts.push(read(&format!("ops/quickstart/{o}")));
+            }
+        }
+        out.push((label.join(" + "), texts));
+    }
+    out
+}
+
+#[test]
+fn quickstart_up_wait_needs_live_health_checks() {
+    let script = read("ops/quickstart/quickstart.sh");
+    let named = script_up_services(&script);
+    assert!(
+        named.iter().any(|n| n == "net") && named.iter().any(|n| n == "lanternfish"),
+        "services() names {named:?}"
+    );
+    let named: Vec<&str> = named.iter().map(String::as_str).collect();
+    let combos = quickstart_combinations();
+    assert!(combos.len() >= 4, "{} combinations", combos.len());
+    let mut bad = Vec::new();
+    for (label, texts) in &combos {
+        let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+        bad.extend(wait_violations(label, &texts, &named));
+    }
+    // Every name services() prints is a service of some combination.
+    for n in &named {
+        if !combos.iter().any(|(_, t)| {
+            t.iter()
+                .any(|t| compose_services(t).iter().any(|(s, _)| s == n))
+        }) {
+            bad.push(format!(
+                "services() names {n}, which no compose file defines"
+            ));
+        }
+    }
+    // The deploy example: its documented `up -d` (with or without --wait).
+    let deploy = read("ops/quickstart/compose.deploy.yaml");
+    bad.extend(wait_violations("compose.deploy.yaml", &[&deploy], &[]));
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+#[test]
+fn quickstart_up_wait_rule_is_not_vacuous() {
+    let script = read("ops/quickstart/quickstart.sh");
+    let named = script_up_services(&script);
+    let named: Vec<&str> = named.iter().map(String::as_str).collect();
+    let base = read("ops/quickstart/compose.yaml");
+    let repos = read("ops/quickstart/compose.repos.yaml");
+    let deploy = read("ops/quickstart/compose.deploy.yaml");
+    let caught = |files: &[&str]| !wait_violations("mutant", files, &named).is_empty();
+    let health = |text: &str, service: &str| -> (usize, usize) {
+        // The byte range of `service`'s healthcheck block.
+        let s = text
+            .find(&format!("\n  {service}:\n"))
+            .unwrap_or_else(|| panic!("{service}: gone"));
+        let h = s
+            + text[s..]
+                .find("\n    healthcheck:\n")
+                .expect("no healthcheck")
+            + 1;
+        let mut e = h + "    healthcheck:\n".len();
+        while text[e..].starts_with("      ") {
+            e += text[e..].find('\n').unwrap() + 1;
+        }
+        (h, e)
+    };
+    let replace_health = |text: &str, service: &str, with: &str| {
+        let (h, e) = health(text, service);
+        format!("{}{with}{}", &text[..h], &text[e..])
+    };
+    let disabled = "    healthcheck:\n      disable: true\n";
+    let none = "    healthcheck:\n      test: [\"NONE\"]\n";
+    // net and git disabled (the released files), or set to NONE.
+    assert!(
+        caught(&[&replace_health(&base, "net", disabled)]),
+        "net disabled"
+    );
+    assert!(caught(&[&replace_health(&base, "net", none)]), "net NONE");
+    assert!(
+        caught(&[&replace_health(&base, "net", "")]),
+        "net inheriting the image's probe"
+    );
+    assert!(
+        caught(&[&base, &replace_health(&repos, "git", disabled)]),
+        "git disabled"
+    );
+    assert!(
+        caught(&[&base, &replace_health(&repos, "git", "")]),
+        "git inheriting the image's probe"
+    );
+    // An overlay that disables net's check.
+    assert!(
+        caught(&[&base, &format!("services:\n  net:\n{disabled}")]),
+        "an overlay disabling net"
+    );
+    // A missing interval falls back to the image's 30 s.
+    let (h, e) = health(&base, "net");
+    let no_interval = base[h..e]
+        .lines()
+        .filter(|l| !l.trim().starts_with("interval:"))
+        .map(|l| format!("{l}\n"))
+        .collect::<String>();
+    assert_ne!(no_interval, base[h..e], "net sets no interval");
+    assert!(
+        caught(&[&format!("{}{no_interval}{}", &base[..h], &base[e..])]),
+        "net without interval"
+    );
+    // A one-shot the daemon depends on as merely started.
+    assert!(
+        caught(&[&base.replacen(
+            "    depends_on:\n      net:\n        condition: service_started\n",
+            "    depends_on:\n      net:\n        condition: service_started\n      token:\n        condition: service_started\n",
+            1
+        )]),
+        "the daemon depending on a one-shot"
+    );
+    // Deploy: the daemon's check disabled, or check-config waited on as
+    // merely started.
+    assert!(
+        !wait_violations(
+            "mutant",
+            &[&deploy.replacen(
+                "    stop_grace_period: 45s\n",
+                "    stop_grace_period: 45s\n    healthcheck:\n      disable: true\n",
+                1
+            )],
+            &[]
+        )
+        .is_empty(),
+        "deploy's daemon disabled"
+    );
+    assert!(
+        !wait_violations(
+            "mutant",
+            &[&deploy.replacen(
+                "condition: service_completed_successfully",
+                "condition: service_started",
+                1
+            )],
+            &[]
+        )
+        .is_empty(),
+        "deploy's check waited on as started"
+    );
 }
 
 /// `compose.deploy.yaml`: check-config gates the start, `/backup` is
