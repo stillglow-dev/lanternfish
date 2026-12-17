@@ -28,7 +28,8 @@ cat >"$T/bin/docker" <<'EOF'
 # Fake docker. State in $FAKE: image (the image is loaded), label (the
 # quick-start TLS label's value), conf (the conf volume exists), container
 # (the daemon's container exists), running, cert (init prints
-# "certificate: <cert>"), v6refuse (a publish on [::1] fails), held (the
+# "certificate: <cert>"), composev (the version Compose reports;
+# default 2.40.3), v6refuse (a publish on [::1] fails), held (the
 # port is held: compose up fails as Docker does). Every call is logged to
 # $FAKE/calls, one line each.
 printf '%s\n' "$*" >>"$FAKE/calls"
@@ -43,7 +44,9 @@ if [[ "${1:-}" == compose ]]; then
     esac
   done
   case "${1:-}" in
-    version) [[ "${2:-}" == --short ]] && echo "2.40.3" || echo "Docker Compose version v2.40.3"; exit 0 ;;
+    version)
+      cv="$(cat "$FAKE/composev" 2>/dev/null || echo 2.40.3)"
+      [[ "${2:-}" == --short ]] && echo "$cv" || echo "Docker Compose version v$cv"; exit 0 ;;
     run)
       [[ "${2:-}" == --help ]] && { echo "  --pull string"; exit 0; }
       while [[ $# -gt 0 && "$1" != scan && "$1" != init && "$1" != check && "$1" != token && "$1" != preflight ]]; do shift; done
@@ -640,6 +643,44 @@ for fam in 4 6; do
   fi
   kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
 done
+
+# ------------------------------------------------------- Compose version
+
+# Solo: Compose older than 2.20.2 cannot read the compose files; refused
+# with the version named, before anything runs. 2.20.2 itself passes.
+for cv in 2.20.0 2.19.1 1.29.2; do
+  d="$(new "compose $cv")"
+  printf '%s' "$cv" >"$d/fake/composev"
+  run "$d" up --url https://example.invalid/r.git --port 47765
+  [[ "$(cat "$d/rc")" == 1 ]] && has "$d/out" "needs Docker Compose 2.20.2 or later" && has "$d/out" "reports '$cv'"
+  check "compose: solo up with Compose $cv is refused, naming the version" $? "$(tail -3 "$d/out")"
+  ! calls_has "$d" 'run|up -d|image inspect'; check "compose: nothing ran with Compose $cv" $?
+done
+d="$(new "compose 2.20.2")"
+printf '2.20.2' >"$d/fake/composev"
+run "$d" up --url https://example.invalid/r.git --port 47765
+[[ "$(cat "$d/rc")" == 0 ]]; check "compose: solo up with Compose 2.20.2 runs" $? "$(tail -3 "$d/out")"
+# The version as Docker Desktop prints it (a suffix after the number).
+d="$(new "compose desktop")"
+printf '2.38.2-desktop.1' >"$d/fake/composev"
+run "$d" up --url https://example.invalid/r.git --port 47765
+[[ "$(cat "$d/rc")" == 0 ]]; check "compose: a version with a suffix (2.38.2-desktop.1) is read" $? "$(tail -3 "$d/out")"
+# A stopped solo quick start's start checks it too.
+d="$(new "compose start")"
+solo_state "$d"
+printf '2.20.1' >"$d/fake/composev"
+run "$d" start
+[[ "$(cat "$d/rc")" == 1 ]] && has "$d/out" "needs Docker Compose 2.20.2 or later"
+check "compose: solo start with Compose 2.20.1 is refused" $? "$(tail -3 "$d/out")"
+# Team keeps its own floor and wording (2.24.4).
+d="$(new "compose team")"
+printf '2.20.0' >"$d/fake/composev"
+mkdir -p "$d/state/qs-test"
+printf 'image=lanternfish/daemon:9.9.9\nport=47765\nrepos=\nuid=\ngid=\nmemory=4g\ndisk_floor_gb=5\nteam=1\nname=search.example\n' >"$d/state/qs-test/args"
+: >"$d/fake/conf"
+run "$d" start
+[[ "$(cat "$d/rc")" == 1 ]] && has "$d/out" "up --team needs Docker Compose 2.24.4 or later" && ! has "$d/out" "2.20.2"
+check "compose: team start keeps its 2.24.4 floor and text" $? "$(tail -3 "$d/out")"
 
 echo "$CHECKS checks, $FAILED failed"
 [[ $FAILED == 0 ]]

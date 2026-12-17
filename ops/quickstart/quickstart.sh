@@ -467,20 +467,40 @@ services() {
 # --team: compose.team.yaml's `ports: !override` needs Docker Compose
 # 2.24.4 or later (an older one may refuse the tag or merge the lists).
 compose_override_ok() {
-  local v a b c
+  local v
   v="$(docker compose version --short 2>/dev/null || true)"
+  compose_at_least "$v" 2 24 4 && return 0
+  die "up --team needs Docker Compose 2.24.4 or later (compose.team.yaml uses ports: !override); this one reports '$(compose_shown "$v")'. Upgrade Docker Compose (or Docker Desktop)"
+}
+
+# compose_at_least TEXT A B C: true when the first version number in TEXT
+# (docker compose version, with or without --short) is A.B.C or later;
+# status 2 when TEXT holds no version number.
+compose_at_least() {
+  local a b c
+  [[ "$1" =~ ([0-9]+)\.([0-9]+)\.([0-9]+) ]] || return 2
+  a=$((10#${BASH_REMATCH[1]})) b=$((10#${BASH_REMATCH[2]})) c=$((10#${BASH_REMATCH[3]}))
+  ((a > $2 || (a == $2 && (b > $3 || (b == $3 && c >= $4)))))
+}
+# A version Compose reported, for a message.
+compose_shown() { printf '%s' "${1:-nothing}" | head -c 40 | tr -c '[:alnum:].+_-' '?'; }
+
+# Solo: the compose files use healthcheck.start_interval, which Compose
+# before 2.20.2 refuses. A version that cannot be read is left to Compose.
+compose_floor_ok() {
+  local v="$1"
+  v="${v#Docker Compose version }"
   v="${v#v}"
-  if [[ "$v" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
-    a=$((10#${BASH_REMATCH[1]})) b=$((10#${BASH_REMATCH[2]})) c=$((10#${BASH_REMATCH[3]}))
-    if ((a > 2 || (a == 2 && (b > 24 || (b == 24 && c >= 4))))); then return 0; fi
-  fi
-  die "up --team needs Docker Compose 2.24.4 or later (compose.team.yaml uses ports: !override); this one reports '$(printf '%s' "${v:-nothing}" | head -c 40 | tr -c '[:alnum:].+_-' '?')'. Upgrade Docker Compose (or Docker Desktop)"
+  local rc=0
+  compose_at_least "$v" 2 20 2 || rc=$?
+  [[ $rc != 1 ]] || die "the quick start needs Docker Compose 2.20.2 or later; this one reports '$(compose_shown "$v")'. Upgrade Docker Compose (or Docker Desktop)"
 }
 
 preflight_docker() {
   command -v docker >/dev/null 2>&1 || die "docker is not installed (Docker Engine 28.0+ on Linux, or Docker Desktop)"
-  docker compose version >/dev/null 2>&1 || die "the docker compose plugin is not installed"
   local v os
+  v="$(docker compose version 2>/dev/null)" || die "the docker compose plugin is not installed"
+  [[ $TEAM == 1 ]] || compose_floor_ok "$v"
   v="$(docker version --format '{{.Server.Version}}' 2>/dev/null)" || die "the Docker engine is not reachable (is it running? may this user use it?)"
   os="$(docker info --format '{{.OperatingSystem}}' 2>/dev/null || true)"
   case "$os" in

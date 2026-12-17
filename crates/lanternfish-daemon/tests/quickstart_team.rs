@@ -516,7 +516,7 @@ fn refused_up_keeps_the_earlier_arguments() {
 fn team_mode_checks_the_compose_version() {
     let run = |v: &str| {
         bash(
-            &["compose_override_ok"],
+            &["compose_override_ok", "compose_at_least", "compose_shown"],
             &format!("docker() {{ printf '%s\\n' '{v}'; }}\n"),
             "compose_override_ok && echo OK",
         )
