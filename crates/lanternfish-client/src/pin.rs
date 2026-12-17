@@ -9,7 +9,6 @@
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv6Addr, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -302,15 +301,15 @@ struct PinVerifier {
     pin: Pin,
     chain: Option<Arc<WebPkiServerVerifier>>,
     provider: Arc<CryptoProvider>,
-    why: Arc<Mutex<Option<String>>>,
-    /// Set when the refusal was another certificate than the pinned one.
-    mismatch: Arc<AtomicBool>,
 }
 
 impl PinVerifier {
-    fn refuse(&self, m: String) -> Result<ServerCertVerified, rustls::Error> {
-        *self.why.lock().expect("why lock") = Some(m.clone());
-        Err(rustls::Error::General(m))
+    /// Refuse this handshake. The reason travels in this connection's own
+    /// error, so parallel handshakes never see each other's.
+    fn refuse(&self, text: String, mismatch: bool) -> Result<ServerCertVerified, rustls::Error> {
+        Err(rustls::Error::Other(rustls::OtherError(Arc::new(
+            PinRefusal { text, mismatch },
+        ))))
     }
 }
 
@@ -329,39 +328,47 @@ impl ServerCertVerifier for PinVerifier {
             other => other.to_str().to_ascii_lowercase(),
         };
         if name != self.pin.bare_host() {
-            return self.refuse(format!("the pin is for {}, not {name}", self.pin.host));
+            return self.refuse(
+                format!("the pin is for {}, not {name}", self.pin.host),
+                false,
+            );
         }
         let got = sha256(end_entity.as_ref());
         if !ct_eq(&got, &self.pin.sha256) {
-            self.mismatch.store(true, Ordering::SeqCst);
             if is_loopback_host(self.pin.bare_host()) {
                 // A loopback origin is most often a lanternfish quick start
                 // (or a member's SSH tunnel): name its cases too.
-                return self.refuse(format!(
+                return self.refuse(
+                    format!(
                     "https://{}:{}: the server there is not the one lfrg was set up for (its certificate {} is not the pinned {}); nothing was sent. If this is a lanternfish quick start: start it (lanternfish-quickstart start); if it is running, another program holds this port. If the server's certificate was renewed: run `lfrg setup --repin <new pin>`, or, for a quick start, `lanternfish-quickstart start` rewrites lfrg's files; then restart your agent, which keeps the certificate it started with.",
                     self.pin.host,
                     self.pin.port,
                     fingerprint(&got),
                     self.pin.fingerprint()
-                ));
+                ),
+                    true,
+                );
             }
-            return self.refuse(format!(
+            return self.refuse(
+                format!(
                 "the server's certificate ({}) is not the one pinned by lfrg setup ({}); if your operator renewed it, run `lfrg setup --repin <new pin>`, then restart your agent (a running lfrg mcp keeps the pin it started with)",
                 fingerprint(&got),
                 self.pin.fingerprint()
-            ));
+            ),
+                true,
+            );
         }
         match &self.chain {
             Some(v) => {
                 if let Err(e) =
                     v.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
                 {
-                    return self.refuse(format!("the pinned certificate's chain: {e}"));
+                    return self.refuse(format!("the pinned certificate's chain: {e}"), false);
                 }
             }
             None => {
                 if let Err(e) = check_self_signed(end_entity.as_ref(), self.pin.bare_host(), now) {
-                    return self.refuse(e);
+                    return self.refuse(e, false);
                 }
             }
         }
@@ -412,8 +419,6 @@ impl ServerCertVerifier for PinVerifier {
 pub struct PinnedConnector {
     pin: Pin,
     config: Arc<ClientConfig>,
-    why: Arc<Mutex<Option<String>>>,
-    mismatch: Arc<AtomicBool>,
 }
 
 /// Why the pinned origin's handshake was refused: the text shown to the
@@ -440,8 +445,6 @@ impl PinnedConnector {
     /// `webpki-roots`) as well.
     pub fn new(pin: Pin, ca_pem: Option<&[u8]>) -> Result<Self, String> {
         let provider = provider();
-        let why = Arc::new(Mutex::new(None));
-        let mismatch = Arc::new(AtomicBool::new(false));
         let chain = if pin.chain {
             Some(chain_verifier(ca_pem)?)
         } else {
@@ -451,8 +454,6 @@ impl PinnedConnector {
             pin: pin.clone(),
             chain,
             provider: provider.clone(),
-            why: why.clone(),
-            mismatch: mismatch.clone(),
         };
         let config = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
@@ -463,8 +464,6 @@ impl PinnedConnector {
         Ok(PinnedConnector {
             pin,
             config: Arc::new(config),
-            why,
-            mismatch,
         })
     }
 
@@ -506,15 +505,9 @@ impl<In: UTransport> Connector<In> for PinnedConnector {
             .map_err(|e| ureq::Error::Io(std::io::Error::other(e)))?;
         let mut sock = TransportAdapter::new(t.boxed(), details.current_time.clone());
         sock.set_timeout(details.timeout);
-        *self.why.lock().expect("why lock") = None;
-        self.mismatch.store(false, Ordering::SeqCst);
         if let Err(e) = conn.complete_io(&mut sock) {
-            let why = self.why.lock().expect("why lock").take();
-            return Err(ureq::Error::Io(match why {
-                Some(text) => std::io::Error::other(PinRefusal {
-                    text,
-                    mismatch: self.mismatch.load(Ordering::SeqCst),
-                }),
+            return Err(ureq::Error::Io(match refusal_of(&e) {
+                Some(p) => std::io::Error::other(p),
                 None => std::io::Error::other(e.to_string()),
             }));
         }
@@ -526,6 +519,15 @@ impl<In: UTransport> Connector<In> for PinnedConnector {
             buffers,
             stream: StreamOwned { conn, sock },
         })))
+    }
+}
+
+/// The verifier's refusal inside a failed handshake's error, if it was
+/// the verifier that refused.
+fn refusal_of(e: &std::io::Error) -> Option<PinRefusal> {
+    match e.get_ref()?.downcast_ref::<rustls::Error>()? {
+        rustls::Error::Other(o) => o.0.downcast_ref::<PinRefusal>().cloned(),
+        _ => None,
     }
 }
 
@@ -704,17 +706,17 @@ mod tests {
             let v = PinVerifier {
                 chain: None,
                 provider: provider(),
-                why: Arc::new(Mutex::new(None)),
-                mismatch: Arc::new(AtomicBool::new(false)),
                 pin: pin.clone(),
             };
             let name = server_name(pin.bare_host()).unwrap();
             let leaf = CertificateDer::from(vec![1u8, 2, 3]);
-            assert!(
-                v.verify_server_cert(&leaf, &[], &name, &[], UnixTime::now())
-                    .is_err()
-            );
-            v.why.lock().unwrap().clone().unwrap()
+            let e = v
+                .verify_server_cert(&leaf, &[], &name, &[], UnixTime::now())
+                .unwrap_err();
+            let io = std::io::Error::new(std::io::ErrorKind::InvalidData, e);
+            let p = refusal_of(&io).unwrap();
+            assert!(p.mismatch);
+            p.text
         };
         let got = fingerprint(&sha256(&[1, 2, 3]));
         let pinned = fingerprint(&[0xab; 32]);

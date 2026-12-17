@@ -341,3 +341,65 @@ fn redirects_still_refused_outside_open() {
     );
     let _ = HttpTransport::new(None).unwrap();
 }
+
+/// Two handshakes at once on one transport each report their own reason:
+/// one that meets another certificate says so, and one held back meanwhile
+/// that then meets the pinned certificate refused for an extra name gives
+/// its own TLS reason, not the other's.
+#[test]
+fn open_each_handshake_keeps_its_own_reason() {
+    use std::sync::Arc;
+    use std::sync::mpsc::channel;
+
+    // The pinned certificate, refused for naming another host too.
+    let key = rcgen::KeyPair::generate().unwrap();
+    let mut p =
+        rcgen::CertificateParams::new(vec!["127.0.0.1".into(), "other.example".into()]).unwrap();
+    p.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    let c = p.self_signed(&key).unwrap();
+    let pinned_cert = Cert {
+        der: c.der().clone(),
+        key: rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+            key.serialize_der(),
+        )),
+    };
+    let other = loopback_cert();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("https://127.0.0.1:{}", l.local_addr().unwrap().port());
+    let (held_tx, held_rx) = channel();
+    let (go_tx, go_rx) = channel::<()>();
+    let (pc, oc) = (server_config(&pinned_cert), server_config(&other));
+    std::thread::spawn(move || {
+        let handshake = |mut s: std::net::TcpStream, cfg: Arc<rustls::ServerConfig>| {
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut conn = rustls::ServerConnection::new(cfg).unwrap();
+            while conn.is_handshaking() {
+                if conn.complete_io(&mut s).is_err() {
+                    break;
+                }
+            }
+        };
+        let (first, _) = l.accept().unwrap();
+        held_tx.send(()).unwrap();
+        let (second, _) = l.accept().unwrap();
+        handshake(second, oc);
+        go_rx.recv().unwrap();
+        handshake(first, pc);
+    });
+    let t = Arc::new(pinned(&url, &pin_of(&pinned_cert), Duration::from_secs(10)));
+    let (t2, u2) = (t.clone(), url.clone());
+    let first =
+        std::thread::spawn(move || t2.request_framed("GET", &format!("{u2}/"), &[], None, CAP));
+    held_rx.recv().unwrap();
+    match t.request_framed("GET", &format!("{url}/"), &[], None, CAP) {
+        Err(FramedError::Pin(text)) => assert!(text.contains("is not the pinned"), "{text}"),
+        other => panic!("second: {other:?}"),
+    }
+    go_tx.send(()).unwrap();
+    match first.join().unwrap() {
+        Err(FramedError::Tls(text)) => {
+            assert!(text.contains("also names other.example"), "{text}")
+        }
+        other => panic!("first: {other:?}"),
+    }
+}
