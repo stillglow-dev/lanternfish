@@ -3,35 +3,35 @@
 connection: close
 content-type: application/json
 
-{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"lanternfish","version":"0.1.0"},"instructions":"<instructions.txt>"}}
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"lanternfish","version":"0.2.0"},"instructions":"<instructions.txt>"}}
 
 ### initialize 2025-03-26
 200
 connection: close
 content-type: application/json
 
-{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"lanternfish","version":"0.1.0"},"instructions":"<instructions.txt>"}}
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"lanternfish","version":"0.2.0"},"instructions":"<instructions.txt>"}}
 
 ### initialize 1900-01-01
 200
 connection: close
 content-type: application/json
 
-{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"lanternfish","version":"0.1.0"},"instructions":"<instructions.txt>"}}
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"lanternfish","version":"0.2.0"},"instructions":"<instructions.txt>"}}
 
 ### initialize 2026-07-28
 200
 connection: close
 content-type: application/json
 
-{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"lanternfish","version":"0.1.0"},"instructions":"<instructions.txt>"}}
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"lanternfish","version":"0.2.0"},"instructions":"<instructions.txt>"}}
 
 ### initialize unknown capabilities
 200
 connection: close
 content-type: application/json
 
-{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"lanternfish","version":"0.1.0"},"instructions":"<instructions.txt>"}}
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"lanternfish","version":"0.2.0"},"instructions":"<instructions.txt>"}}
 
 ### initialize non-object capabilities
 200
@@ -83,7 +83,7 @@ content-type: application/json
 connection: close
 content-type: application/json
 
-{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","supportedVersions":["2024-11-05","2025-03-26","2025-06-18","2025-11-25","2026-07-28"],"capabilities":{"tools":{}},"instructions":"<instructions.txt>","ttlMs":0,"cacheScope":"private","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"lanternfish","version":"0.1.0"}}}}
+{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","supportedVersions":["2024-11-05","2025-03-26","2025-06-18","2025-11-25","2026-07-28"],"capabilities":{"tools":{}},"instructions":"<instructions.txt>","ttlMs":0,"cacheScope":"private","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"lanternfish","version":"0.2.0"}}}}
 
 ### legacy server/discover
 400
@@ -97,7 +97,7 @@ content-type: application/json
 connection: close
 content-type: application/json
 
-{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","supportedVersions":["2024-11-05","2025-03-26","2025-06-18","2025-11-25","2026-07-28"],"capabilities":{"tools":{}},"instructions":"<instructions.txt>","ttlMs":0,"cacheScope":"private","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"lanternfish","version":"0.1.0"}}}}
+{"jsonrpc":"2.0","id":2,"result":{"resultType":"complete","supportedVersions":["2024-11-05","2025-03-26","2025-06-18","2025-11-25","2026-07-28"],"capabilities":{"tools":{}},"instructions":"<instructions.txt>","ttlMs":0,"cacheScope":"private","_meta":{"io.modelcontextprotocol/serverInfo":{"name":"lanternfish","version":"0.2.0"}}}}
 
 ### 2026-07-28 tools/list, unknown capabilities
 200

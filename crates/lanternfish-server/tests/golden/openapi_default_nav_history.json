@@ -915,7 +915,7 @@
   "info": {
     "description": "The HTTP API of a lanternfish query server: arm `default`, navigation on. Generated from the server's toolset: each /v1/tools path is one tool tools/list advertises on this configuration, and its request body is that tool's inputSchema. Every operation described here but /healthz needs `Authorization: Bearer <token>`, checked before any body is read; a missing, malformed or unknown token gets the one 401. A present Origin header must be on the server's allowlist (403 otherwise). Not described here: the browser UI's pages (/, /search, /file, /repos, /tree, /symbol, /find, /explain, /login, /logout, /assets, /auth/callback), under their own session sign-in and not the bearer token, which share this listener when the UI is on; the RFC 9728 protected resource metadata document, served unauthenticated (OPTIONS included) by a daemon in OIDC mode with auth.oidc.resource set; and the operator listener's /healthz, /readyz and /metrics (the daemon's [ops] listen), a different listener with a different token.",
     "title": "lanternfish",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "x-lanternfish-surface": {
       "arm": "default",
       "history": true,
