@@ -184,6 +184,11 @@ pub struct ScanSkip {
     /// the folder, not below it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub root: bool,
+    /// With `detached_head` or `refs_unreadable` on a linked worktree: the
+    /// branch its remedy makes, its own so that checkouts of one repository
+    /// never move each other's; re-checked before it is printed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 /// What `scan` prints: one JSON object, `done` last (a truncated pipe is
@@ -674,17 +679,62 @@ fn detached_default(head: &str, refs: &LocalRefs, remote: Option<&str>) -> (Opti
 /// or tag, or cannot be told) or `reftable` (cannot be told without
 /// reading the reftable; converting it to files is the remedy).
 fn head_check(git: &Path) -> (Option<String>, Option<&'static str>) {
-    match read_head(git) {
+    head_check_in(git, git)
+}
+
+/// [`head_check`] for the `HEAD` in `head_dir` against the refs of the
+/// repository whose git directory is `git` (a linked worktree's own git
+/// directory and its main repository's). Refs that cannot be read:
+/// `refs_unreadable` (review 3 L1).
+fn head_check_in(head_dir: &Path, git: &Path) -> (Option<String>, Option<&'static str>) {
+    match read_head(head_dir) {
         Head::Branch => (None, None),
         Head::Reftable => (None, Some("reftable")),
         Head::Unknown => (None, Some("detached_head")),
         Head::Detached(h) => match read_refs(git) {
-            None => (None, Some("detached_head")),
+            None => (None, Some("refs_unreadable")),
             Some(r) => {
                 let (d, searched) = detached_default(&h, &r, remote_head(git).as_deref());
                 (d, (!searched).then_some("detached_head"))
             }
         },
+    }
+}
+
+/// The branch a linked worktree's remedy makes: `lanternfish-checkout-<x>`
+/// for its id `x` under `<main>/worktrees` when that is a plain valid
+/// name, else `lanternfish-checkout--` and a hash of the id (a plain id
+/// never starts with `-`, so the two never meet).
+fn worktree_branch(id: &[u8]) -> String {
+    let plain = format!("{CHECKOUT_BRANCH}-{}", String::from_utf8_lossy(id));
+    if valid_segment(id)
+        && plain.len() <= 200
+        && lanternfish_scm::model::valid_ref_name(&format!("refs/heads/{plain}"))
+    {
+        return plain;
+    }
+    // FNV-1a, 64 bits: stable across builds.
+    let h = id.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{CHECKOUT_BRANCH}--{h:016x}")
+}
+
+/// A remedy branch name as `skip_remedy` prints it: the scan's own, re-checked.
+fn remedy_branch(k: &ScanSkip) -> Option<&str> {
+    match k.branch.as_deref() {
+        None => Some(CHECKOUT_BRANCH),
+        Some(b) => b
+            .strip_prefix(CHECKOUT_BRANCH)
+            .and_then(|r| r.strip_prefix('-'))
+            .filter(|r| {
+                !r.is_empty()
+                    && r.len() <= 200
+                    && r.bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+                    && lanternfish_scm::model::valid_ref_name(&format!("refs/heads/{b}"))
+            })
+            .map(|_| b),
     }
 }
 
@@ -711,6 +761,7 @@ pub fn counts_as_unsearched(reason: &str) -> bool {
             | "submodule_name"
             | "submodule_of_skipped"
             | "reftable"
+            | "refs_unreadable"
     )
 }
 
@@ -809,12 +860,29 @@ pub fn skip_remedy(k: &ScanSkip, host_root: Option<&str>) -> Option<String> {
                               copy): run up with --repos nearer to it, or move it up, then up \
                               again"
             .into(),
-        "detached_head" => format!(
-            "its checked-out commit is on no local branch or tag (a submodule after `git \
-             submodule update`, or a commit or tag checked out), so that code is not searched: \
-             run `{g} branch -f {CHECKOUT_BRANCH} HEAD`{at}, then up again (again after each \
-             update that moves it), or switch it to a branch"
-        ),
+        "detached_head" => match remedy_branch(k) {
+            Some(b) => format!(
+                "its checked-out commit is on no local branch or tag (a submodule after `git \
+                 submodule update`, or a commit or tag checked out), so that code is not \
+                 searched: run `{g} branch -f {b} HEAD`{at}, then up again (again after each \
+                 update that moves it), or switch it to a branch"
+            ),
+            None => "its checked-out commit is on no local branch or tag, so that code is not \
+                     searched: switch it to a branch, then up again"
+                .into(),
+        },
+        "refs_unreadable" => match remedy_branch(k) {
+            Some(b) => format!(
+                "the scan could not read its branches and tags (packed-refs over 16 MiB, a \
+                 symlinked ref, or a damaged line), so it cannot tell whether the checked-out \
+                 commit is searched: run `{g} switch -C {b}`{at} (if git reports a damaged \
+                 packed-refs, remove the line it names from .git/packed-refs first), then up \
+                 again"
+            ),
+            None => "the scan could not read its branches and tags, so it cannot tell whether \
+                     the checked-out commit is searched: switch it to a branch, then up again"
+                .into(),
+        },
         "reftable" => format!(
             "its refs are in the reftable format, which the scan cannot read, so it cannot \
              tell whether the checked-out commit is searched: run `{g} refs migrate \
@@ -941,8 +1009,9 @@ fn git_file_path(file: &Path, prefix: &str) -> Option<String> {
 enum GitFileIs {
     /// A linked worktree of the repository whose git directory is this
     /// (raw components below the root): `<main>/worktrees/<x>` exists and
-    /// its `gitdir` points back at this `.git` file.
-    Worktree(Vec<std::ffi::OsString>),
+    /// its `gitdir` points back at this `.git` file. With that git
+    /// directory, `<main>/worktrees/<x>` (raw).
+    Worktree(Vec<std::ffi::OsString>, Vec<std::ffi::OsString>),
     /// A submodule: its git directory (raw) is `<g>/modules/<…>` for a git
     /// directory `g` taken so far, this directory is below `g`'s working
     /// tree, the git directory has a repository's shape, and its config's
@@ -978,7 +1047,7 @@ fn git_file_is(
             .and_then(|p| git_file_path(&p.join("gitdir"), ""))
             .and_then(|t| lexical_under(roots, &parts, Path::new(&t)));
         return if back == Some(me) {
-            GitFileIs::Worktree(parts[..n - 2].to_vec())
+            GitFileIs::Worktree(parts[..n - 2].to_vec(), parts.clone())
         } else {
             GitFileIs::Other
         };
@@ -1059,9 +1128,10 @@ fn module_dirs(
 
 /// An entry the walk lists and decides on once it is over.
 enum Later {
-    /// A `.git` file that is a linked worktree of this git directory:
-    /// dropped when the scan takes that repository.
-    Worktree(Vec<std::ffi::OsString>),
+    /// A `.git` file that is a linked worktree of this git directory (and
+    /// its own git directory): dropped when the scan takes that repository,
+    /// unless its own `HEAD` may leave its checkout unsearched (review 3 M1).
+    Worktree(Vec<std::ffi::OsString>, Vec<std::ffi::OsString>),
     /// A symlink, its target resolved lexically from the link's directory
     /// (raw components below the root; `None` when it leaves the root or
     /// cannot be read), and whether the link is inside a working tree.
@@ -1164,6 +1234,7 @@ impl Walk<'_> {
             unvisited: None,
             remote: None,
             root,
+            branch: None,
         });
     }
     fn skip(&mut self, path: String, reason: &str) {
@@ -1204,6 +1275,7 @@ impl Walk<'_> {
                 unvisited: None,
                 remote,
                 root,
+                branch: None,
             });
             return;
         }
@@ -1325,8 +1397,8 @@ pub fn scan_with(
                 &w.skipped_git,
             );
             match what {
-                GitFileIs::Worktree(main) => {
-                    w.later(shown, "git_file", true, Later::Worktree(main))
+                GitFileIs::Worktree(main, wt) => {
+                    w.later(shown, "git_file", true, Later::Worktree(main, wt))
                 }
                 _ => w.skip_as(shown, "git_file", true),
             }
@@ -1434,6 +1506,7 @@ pub fn scan_with(
                     unvisited: Some(n as u64),
                     remote: None,
                     root: false,
+                    branch: None,
                 });
                 capped = true;
                 break;
@@ -1471,8 +1544,8 @@ pub fn scan_with(
                             w.reached.insert(g.clone());
                             w.repo(path, raw.clone(), g, false, refused, false);
                         }
-                        GitFileIs::Worktree(main) if !refused => {
-                            w.later(path, "git_file", false, Later::Worktree(main));
+                        GitFileIs::Worktree(main, wt) if !refused => {
+                            w.later(path, "git_file", false, Later::Worktree(main, wt));
                         }
                         GitFileIs::OfSkipped => w.skip(path, "submodule_of_skipped"),
                         _ => w.skip(path, "git_file"),
@@ -1551,9 +1624,27 @@ pub fn scan_with(
     let mut drop = BTreeSet::new();
     for (i, what) in std::mem::take(&mut w.later) {
         match what {
-            Later::Worktree(main) => {
+            // Its own HEAD against the main repository's refs, by the same
+            // rule; the main repository's default is not touched.
+            Later::Worktree(main, wt) => {
                 if w.taken_git.contains_key(&main) {
-                    drop.insert(i);
+                    let unsearched = match (under_root(root, &wt), under_root(root, &main)) {
+                        (Some(h), Some(g)) => head_check_in(&h, &g).1,
+                        _ => Some("detached_head"),
+                    };
+                    match unsearched {
+                        Some(why) => {
+                            let k = &mut w.rep.skipped[i];
+                            k.reason = why.into();
+                            if why != "reftable" {
+                                let id = wt.last().map_or(&[][..], |x| x.as_bytes());
+                                k.branch = Some(worktree_branch(id));
+                            }
+                        }
+                        None => {
+                            drop.insert(i);
+                        }
+                    }
                 }
             }
             // Out of the folder, or cannot be told: named outside a working
@@ -1920,6 +2011,7 @@ pub fn local_entries(r: &ScanReport, git_port: u16, skipped: &mut Vec<ScanSkip>)
                 unvisited: None,
                 remote: None,
                 root: x.root,
+                branch: None,
             });
             continue;
         }
@@ -1941,6 +2033,7 @@ pub fn local_entries(r: &ScanReport, git_port: u16, skipped: &mut Vec<ScanSkip>)
                 unvisited: None,
                 remote: None,
                 root: x.root,
+                branch: None,
             });
             continue;
         }
@@ -1960,6 +2053,7 @@ pub fn local_entries(r: &ScanReport, git_port: u16, skipped: &mut Vec<ScanSkip>)
                     unvisited: None,
                     remote: None,
                     root: x.root,
+                    branch: None,
                 });
                 None
             }
@@ -4637,6 +4731,8 @@ mod tests {
             let e = t.join("ok/.git/worktrees").join(n);
             fs::create_dir_all(&e).unwrap();
             fs::write(e.join("gitdir"), format!("{back}\n")).unwrap();
+            // On a branch: not counted (review 3 M1 checks its HEAD).
+            fs::write(e.join("HEAD"), "ref: refs/heads/main\n").unwrap();
         }
         gitfile("orphan-wt", "gitdir: ../gone/.git/worktrees/orphan-wt\n");
         gitfile("escape-wt", "gitdir: ../../ok/.git/worktrees/escape-wt\n");
@@ -5139,6 +5235,7 @@ mod tests {
             unvisited: None,
             remote: None,
             root,
+            branch: None,
         };
         let r = |k: &ScanSkip, h: Option<&str>| skip_remedy(k, h).unwrap();
         assert_eq!(
@@ -5520,7 +5617,12 @@ mod tests {
             skip_of(&r, "reftable").map(|k| k.reason.as_str()),
             Some("reftable")
         );
-        assert_eq!(got["linkedheads"], want(None, true));
+        // Refs that cannot be read: a reason of their own (review 3 L1).
+        assert_eq!(got["linkedheads"], want(None, false));
+        assert_eq!(
+            skip_of(&r, "linkedheads").map(|k| k.reason.as_str()),
+            Some("refs_unreadable")
+        );
         assert_eq!(got["bare.git"], want(Some("refs/heads/dev"), false));
         // Without main or the remote's HEAD branch: name order.
         git(
@@ -5854,6 +5956,7 @@ mod tests {
             unvisited: None,
             remote: None,
             root: false,
+            branch: None,
         };
         assert!(
             skip_remedy(&k, None)
@@ -5936,5 +6039,247 @@ mod tests {
         assert!(out.status.success(), "{cmd}: {out:?}");
         let rep = scan(&t, None).unwrap();
         assert!(rep.skipped.is_empty(), "{rep:?}");
+    }
+
+    // ------------------------- R175 round 6: worktrees, refs, bare repositories
+
+    /// Run the command a remedy prints (the backticked part containing
+    /// `has`), as printed, from `/`.
+    fn run_remedy(home: &Path, k: &ScanSkip, host: &Path, has: &str) -> std::process::Output {
+        let rem = skip_remedy(k, Some(host.to_str().unwrap())).unwrap();
+        let cmd = rem
+            .split('`')
+            .find(|c| c.contains(has))
+            .unwrap_or_else(|| panic!("{has} in {rem}"));
+        std::process::Command::new("sh")
+            .args(["-c", cmd])
+            .current_dir("/")
+            .env("HOME", home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap()
+    }
+
+    /// Review 3 M1: a linked worktree of a taken repository is checked by
+    /// its own HEAD against that repository's refs. Detached at a commit no
+    /// branch tip or tag equals: counted `detached_head`, with a remedy
+    /// that makes a branch of the worktree's own (so that two worktrees
+    /// and the main checkout never move each other's). On a branch, or
+    /// detached at a tip: not listed. A submodule's worktree is checked
+    /// the same way; the main repository's default is untouched; a root
+    /// that is a linked worktree stays `git_file`.
+    #[test]
+    fn a_detached_linked_worktree_is_counted_with_a_branch_of_its_own() {
+        let d = tempfile::tempdir().unwrap();
+        let h = d.path();
+        let t = h.join("t");
+        fs::create_dir(&t).unwrap();
+        let at = |p: &str| t.join(p).to_str().unwrap().to_string();
+        let commit = |p: &str, msg: &str| {
+            git(
+                h,
+                &["-C", &at(p), "commit", "-q", "--allow-empty", "-m", msg],
+            );
+            git_out(h, &["-C", &at(p), "rev-parse", "HEAD"])
+        };
+        git(h, &["init", "-q", "-b", "main", &at("wtmain")]);
+        commit("wtmain", "a");
+        let wt = |args: &[&str]| {
+            let mut a = vec![
+                "-C".to_string(),
+                at("wtmain"),
+                "worktree".into(),
+                "add".into(),
+                "-q".into(),
+            ];
+            a.extend(args.iter().map(|x| x.to_string()));
+            git(h, &a.iter().map(String::as_str).collect::<Vec<_>>());
+        };
+        wt(&["--detach", &at("wtdet")]);
+        commit("wtdet", "WtOnly");
+        wt(&["--detach", &at("wtdet2")]);
+        commit("wtdet2", "WtOnly2");
+        wt(&["-b", "feat", &at("wtbr")]);
+        commit("wtbr", "on feat");
+        wt(&["--detach", &at("wttip")]);
+        // A worktree whose id is not a plain name: added under one, moved
+        // to a path the scan can index (the id stays).
+        wt(&["--detach", &at("w é+q")]);
+        git(
+            h,
+            &[
+                "-C",
+                &at("wtmain"),
+                "worktree",
+                "move",
+                &at("w é+q"),
+                &at("wodd"),
+            ],
+        );
+        commit("wodd", "odd");
+        // The main checkout detached too.
+        git(h, &["-C", &at("wtmain"), "checkout", "-q", "--detach"]);
+        commit("wtmain", "MainOnly");
+        // A submodule's worktree, detached at a new commit.
+        git(h, &["init", "-q", "-b", "main", &at("libsrc")]);
+        commit("libsrc", "lib");
+        git(h, &["init", "-q", "-b", "main", &at("super")]);
+        git(
+            h,
+            &[
+                "-C",
+                &at("super"),
+                "submodule",
+                "add",
+                "-q",
+                &at("libsrc"),
+                "lib",
+            ],
+        );
+        commit("super", "sub");
+        fs::remove_dir_all(t.join("libsrc")).unwrap();
+        git(
+            h,
+            &[
+                "-C",
+                &at("super/lib"),
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                &at("subwt"),
+            ],
+        );
+        commit("subwt", "SubOnly");
+
+        let r = scan(&t, None).unwrap();
+        let reason = |p: &str| skip_of(&r, p).map(|k| k.reason.as_str());
+        for p in ["wtdet", "wtdet2", "wodd", "subwt", "wtmain"] {
+            assert_eq!(reason(p), Some("detached_head"), "{p}: {r:?}");
+        }
+        for p in ["wtbr", "wttip", "super", "super/lib"] {
+            assert_eq!(reason(p), None, "{p}: {r:?}");
+        }
+        let main = r.repos.iter().find(|x| x.path == "wtmain").unwrap();
+        assert_eq!(main.default_branch.as_deref(), Some("refs/heads/main"));
+        assert_eq!(
+            skip_of(&r, "wtdet").unwrap().branch.as_deref(),
+            Some("lanternfish-checkout-wtdet")
+        );
+        assert_eq!(skip_of(&r, "wtmain").unwrap().branch, None);
+        let odd = skip_of(&r, "wodd").unwrap().branch.clone().unwrap();
+        assert!(odd.starts_with("lanternfish-checkout--"), "{odd}");
+        assert!(lanternfish_scm::model::valid_ref_name(&format!(
+            "refs/heads/{odd}"
+        )));
+
+        // Every remedy, as printed; then nothing is counted, and each
+        // checkout's commit is on a branch of its own.
+        for p in ["wtdet", "wtdet2", "wodd", "subwt", "wtmain"] {
+            let out = run_remedy(h, skip_of(&r, p).unwrap(), &t, " branch -f ");
+            assert!(out.status.success(), "{p}: {out:?}");
+        }
+        let r2 = scan(&t, None).unwrap();
+        assert!(r2.skipped.is_empty(), "{r2:?}");
+        for (p, main, b) in [
+            ("wtdet", "wtmain", "lanternfish-checkout-wtdet".to_string()),
+            (
+                "wtdet2",
+                "wtmain",
+                "lanternfish-checkout-wtdet2".to_string(),
+            ),
+            ("wodd", "wtmain", odd.clone()),
+            ("wtmain", "wtmain", CHECKOUT_BRANCH.to_string()),
+            (
+                "subwt",
+                "super/lib",
+                "lanternfish-checkout-subwt".to_string(),
+            ),
+        ] {
+            assert_eq!(
+                git_out(
+                    h,
+                    &["-C", &at(main), "rev-parse", &format!("refs/heads/{b}")]
+                ),
+                git_out(h, &["-C", &at(p), "rev-parse", "HEAD"]),
+                "{p}"
+            );
+        }
+
+        // The root itself a linked worktree: `git_file`, as before.
+        let r = scan(&t.join("wtdet"), None).unwrap();
+        assert_eq!(r.skipped.len(), 1, "{r:?}");
+        assert_eq!(r.skipped[0].reason, "git_file");
+        assert!(r.skipped[0].root);
+    }
+
+    /// Review 3 L1: refs the scan cannot read (`packed-refs` over the
+    /// bound, a symlinked ref, a malformed line) are counted
+    /// `refs_unreadable`, and the printed remedy, run as printed, clears
+    /// it (a malformed `packed-refs`, which git refuses too, once the
+    /// damaged line is removed, as the remedy says).
+    #[test]
+    fn refs_that_cannot_be_read_are_counted_with_a_remedy_that_works() {
+        let d = tempfile::tempdir().unwrap();
+        let h = d.path();
+        let t = h.join("t");
+        fs::create_dir(&t).unwrap();
+        let at = |p: &str| t.join(p).to_str().unwrap().to_string();
+        for p in ["huge", "symref", "trunc"] {
+            git(h, &["init", "-q", "-b", "main", &at(p)]);
+            git(
+                h,
+                &["-C", &at(p), "commit", "-q", "--allow-empty", "-m", "a"],
+            );
+            git(h, &["-C", &at(p), "tag", "v1"]);
+            git(h, &["-C", &at(p), "pack-refs", "--all"]);
+            git(h, &["-C", &at(p), "checkout", "-q", "--detach", "main"]);
+        }
+        let oid = git_out(h, &["-C", &at("huge"), "rev-parse", "HEAD"]);
+        let mut big = fs::read_to_string(t.join("huge/.git/packed-refs")).unwrap();
+        let mut n = 0;
+        while big.len() as u64 <= MAX_PACKED_REFS_BYTES {
+            big.push_str(&format!("{oid} refs/tags/many/{n:07}\n"));
+            n += 1;
+        }
+        fs::write(t.join("huge/.git/packed-refs"), big).unwrap();
+        let sg = t.join("symref/.git");
+        fs::create_dir_all(sg.join("refs/heads")).unwrap();
+        fs::write(sg.join("side"), format!("{oid}\n")).unwrap();
+        std::os::unix::fs::symlink("../../side", sg.join("refs/heads/side")).unwrap();
+        let tp = t.join("trunc/.git/packed-refs");
+        let whole = fs::read_to_string(&tp).unwrap();
+        // The last line cut inside its commit id.
+        fs::write(&tp, &whole[..whole.len() - 20]).unwrap();
+
+        let r = scan(&t, None).unwrap();
+        for p in ["huge", "symref", "trunc"] {
+            let k = skip_of(&r, p).unwrap_or_else(|| panic!("{p}: {r:?}"));
+            assert_eq!(k.reason, "refs_unreadable", "{p}");
+            assert!(counts_as_unsearched(&k.reason));
+            assert!(
+                r.repos.iter().any(|x| x.path == p),
+                "{p} taken all the same"
+            );
+        }
+        assert!(counts_as_unsearched("refs_unreadable"));
+        // git refuses the damaged file as well; the remedy says to remove
+        // the damaged line first.
+        let k = skip_of(&r, "trunc").unwrap();
+        assert!(!run_remedy(h, k, &t, " switch ").status.success());
+        assert!(skip_remedy(k, None).unwrap().contains("packed-refs"));
+        fs::write(
+            &tp,
+            whole
+                .rsplit_once(&format!("{oid} refs/tags/v1"))
+                .map_or(whole.clone(), |(a, _)| a.to_string()),
+        )
+        .unwrap();
+        for p in ["huge", "symref", "trunc"] {
+            let out = run_remedy(h, skip_of(&r, p).unwrap(), &t, " switch ");
+            assert!(out.status.success(), "{p}: {out:?}");
+        }
+        let r = scan(&t, None).unwrap();
+        assert!(r.skipped.is_empty(), "{r:?}");
     }
 }
