@@ -881,27 +881,39 @@ fn open_refuses_unsafe_redirects() {
     let l2 = loc.clone();
     let r = run_with(lookup(), move |_| {
         let mut p = page(303, "");
-        p.headers
-            .push(("location".into(), l2.lock().unwrap().clone()));
+        for l in l2.lock().unwrap().iter() {
+            p.headers.push(("location".into(), l.clone()));
+        }
         Ok(p)
     });
     let c = format!("lfrg_open={}", sign_in(&r));
     for bad in [
-        "https://elsewhere.example/",
-        "//other.example/x",
-        "/\\other.example",
-        "",
-        "search",
-        "http://127.0.0.1/",
+        &["https://elsewhere.example/"][..],
+        &["//other.example/x"],
+        &["/\\other.example"],
+        &[""],
+        &["search"],
+        &["http://127.0.0.1/"],
+        // Browsers drop tabs and line breaks inside a URL and trim spaces
+        // and control bytes around it.
+        &["/\t/other.example/"],
+        &["/\n/other.example/"],
+        &["/\r/other.example/"],
+        &["/ /other.example/"],
+        &["/\x0b/other.example/"],
+        &["/\x7f"],
+        &["/search?q=a b"],
+        // Two answers to "where": a browser may take either.
+        &["/search", "//other.example/"],
     ] {
-        *loc.lock().unwrap() = bad.into();
+        *loc.lock().unwrap() = bad.iter().map(|s| s.to_string()).collect();
         let a = parse(req(&r, "GET", "/search", &[("cookie", &c)]));
         assert_eq!(a.status, 502, "{bad:?}");
         assert!(has_title(&a, "Answer not passed"), "{bad:?}");
         assert!(a.text().contains("(redirect outside this page)"));
         assert!(a.header("location").is_none());
     }
-    *loc.lock().unwrap() = "/search?q=1".into();
+    *loc.lock().unwrap() = vec!["/search?q=1".into()];
     let a = parse(req(&r, "GET", "/", &[("cookie", &c)]));
     assert_eq!(a.status, 303);
     assert_eq!(a.header("location"), Some("/search?q=1"));

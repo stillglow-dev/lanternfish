@@ -1089,9 +1089,9 @@ impl Shared {
                 headers.push((name, v.clone()));
             }
         }
-        if let Some(loc) = r.header("location") {
-            let b = loc.as_bytes();
-            if b.first() != Some(&b'/') || matches!(b.get(1), Some(b'/') | Some(b'\\')) {
+        let mut locations = r.headers.iter().filter(|(n, _)| n == "location");
+        if let Some((_, loc)) = locations.next() {
+            if locations.next().is_some() || !on_this_page(loc) {
                 return self.page(Page::Upstream("redirect outside this page"));
             }
             headers.push(("location", loc.to_string()));
@@ -1123,6 +1123,17 @@ impl Shared {
             length,
         }
     }
+}
+
+/// Is `loc` a path of this page? It must start with one `/` (a second `/`
+/// or `\` would name another host) and hold visible ASCII only: browsers
+/// drop tabs and line breaks from a URL, and trim spaces and control
+/// bytes, so any of those could turn it into a link to another host.
+fn on_this_page(loc: &str) -> bool {
+    let b = loc.as_bytes();
+    b.first() == Some(&b'/')
+        && !matches!(b.get(1), Some(b'/') | Some(b'\\'))
+        && b.iter().all(|c| c.is_ascii_graphic())
 }
 
 /// The body of `n` bytes: what was read with the head, then the rest.
