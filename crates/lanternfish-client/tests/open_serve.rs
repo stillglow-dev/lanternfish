@@ -286,7 +286,7 @@ fn has_title(a: &Resp, title: &str) -> bool {
 
 // ------------------------------------------------------------ tests
 
-/// Test 3: a connection whose other end is not found among the user's
+/// A connection whose other end is not found among the user's
 /// programs is closed with nothing written, and nothing is forwarded.
 #[test]
 fn open_refuses_a_peer_of_another_user() {
@@ -305,7 +305,7 @@ fn open_refuses_a_peer_of_another_user() {
     assert!(r.fake.seen.lock().unwrap().is_empty());
 }
 
-/// Test 5: only the exact per-run name and port is served.
+/// Only the exact per-run name and port is served.
 #[test]
 fn open_refuses_another_host() {
     let r = run();
@@ -338,7 +338,7 @@ fn open_refuses_another_host() {
     assert_eq!(r.forwarded(), 1);
 }
 
-/// Test 6: without this run's cookie every path gets the same page, and
+/// Without this run's cookie every path gets the same page, and
 /// nothing is forwarded; one right value among several is enough.
 #[test]
 fn open_requires_the_cookie_on_every_path() {
@@ -421,7 +421,7 @@ fn open_same_site_navigation_without_the_cookie_gets_the_clear_page() {
     assert_eq!(r.forwarded(), 0);
 }
 
-/// Test 7a: the start link works once.
+/// The start link works once.
 #[test]
 fn open_start_code_works_once() {
     let r = run();
@@ -443,7 +443,7 @@ fn open_start_code_works_once() {
     assert_eq!(r.forwarded(), 0);
 }
 
-/// Test 7b: a start link older than two minutes by either clock is
+/// A start link older than two minutes by either clock is
 /// refused, as is one whose wall-clock issue time lies in the future.
 #[test]
 fn open_start_code_expires() {
@@ -468,7 +468,7 @@ fn open_start_code_expires() {
     assert_eq!(a.status, 303);
 }
 
-/// Test 7c: only a direct navigation (`Sec-Fetch-Site` absent or `none`)
+/// Only a direct navigation (`Sec-Fetch-Site` absent or `none`)
 /// uses the start link; a refused try does not spend it.
 #[test]
 fn open_start_code_needs_a_direct_navigation() {
@@ -500,7 +500,7 @@ fn open_start_code_needs_a_direct_navigation() {
     assert_eq!(a.status, 303, "none");
 }
 
-/// Test 8: of sixteen parallel uses of the start link exactly one gets a
+/// Of sixteen parallel uses of the start link exactly one gets a
 /// cookie.
 #[test]
 fn open_start_code_is_taken_once_in_parallel() {
@@ -525,7 +525,7 @@ fn open_start_code_is_taken_once_in_parallel() {
     assert_eq!(answers.iter().filter(|a| a.status == 303).count(), 1);
 }
 
-/// Test 9: from another site only a top-level document navigation is
+/// From another site only a top-level document navigation is
 /// passed.
 #[test]
 fn open_applies_fetch_metadata() {
@@ -618,7 +618,7 @@ fn logout(r: &Run, extra: &[(&str, &str)]) -> Resp {
     parse(send(r, s.as_bytes()))
 }
 
-/// Test 10: a sign-out is passed only from this run's own page.
+/// A sign-out is passed only from this run's own page.
 #[test]
 fn open_refuses_a_foreign_origin_post() {
     let r = run_with(lookup(), |f| {
@@ -695,7 +695,7 @@ fn open_refuses_a_foreign_origin_post() {
     assert_eq!(r.ended(), Some(Ended::SignedOut));
 }
 
-/// Test 11: only the UI's routes are passed.
+/// Only the UI's routes are passed.
 #[test]
 fn open_passes_only_ui_routes() {
     let r = run();
@@ -757,7 +757,7 @@ fn open_passes_only_ui_routes() {
     assert_eq!(r.forwarded(), 17);
 }
 
-/// Test 12: the server's cookies and HSTS never reach the browser; only
+/// The server's cookies and HSTS never reach the browser; only
 /// listed answer headers do.
 #[test]
 fn open_never_passes_a_server_cookie() {
@@ -800,7 +800,7 @@ fn open_never_passes_a_server_cookie() {
     }
 }
 
-/// Test 14: the browser's credentials and other headers never reach the
+/// The browser's credentials and other headers never reach the
 /// server; only listed ones are copied.
 #[test]
 fn open_drops_browser_credentials() {
@@ -874,10 +874,10 @@ fn open_drops_browser_credentials() {
     assert!(seen[1].headers.iter().all(|(n, _)| *n != "accept"));
 }
 
-/// Test 19: a redirect is passed only to a path of this page.
+/// A redirect is passed only to a path of this page.
 #[test]
 fn open_refuses_unsafe_redirects() {
-    let loc = Arc::new(Mutex::new(String::new()));
+    let loc = Arc::new(Mutex::new(Vec::<String>::new()));
     let l2 = loc.clone();
     let r = run_with(lookup(), move |_| {
         let mut p = page(303, "");
@@ -919,7 +919,7 @@ fn open_refuses_unsafe_redirects() {
     assert_eq!(a.header("location"), Some("/search?q=1"));
 }
 
-/// Test 26: each out-of-bounds request gets its fixed refusal, with
+/// Each out-of-bounds request gets its fixed refusal, with
 /// nothing forwarded; a TLS ClientHello or an HTTP/2 preface gets nothing
 /// at all.
 #[test]
@@ -1028,7 +1028,7 @@ fn open_bounds_requests() {
     assert_eq!(r.forwarded(), 0);
 }
 
-/// Test 28: the cookie is host-only, with no lifetime, on a name of the
+/// The cookie is host-only, with no lifetime, on a name of the
 /// specified form, and both loopback addresses hold the port.
 #[test]
 fn open_cookie_is_host_only_on_the_name() {

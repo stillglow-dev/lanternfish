@@ -344,7 +344,7 @@ fn refused(h: &Home, extra_vars: &[(&str, &str)], k: impl FnOnce(&mut Hooks)) ->
 
 // ------------------------------------------------------------ tests
 
-/// Test 25.
+/// Linux, other systems, SSH sessions, root and setuid are refused.
 #[test]
 fn open_refuses_where_it_does_not_run() {
     let h = home("https://127.0.0.1:8765", &pin_of(&loopback_cert()), TOK);
@@ -374,8 +374,7 @@ fn open_refuses_where_it_does_not_run() {
     }
 }
 
-/// Test 4 at the start: a failing self-test gives R-peer; nothing bound,
-/// no launch; the server session it made is ended.
+/// A failing peer self-test refuses the start: nothing bound, no launch; the server session it made is ended.
 #[test]
 fn open_refuses_to_start_without_a_peer_check() {
     #[derive(Debug)]
@@ -397,8 +396,9 @@ fn open_refuses_to_start_without_a_peer_check() {
     assert_eq!(s.count("POST /logout "), 2);
 }
 
-/// Test 24 at the start: `http://` sends no request (R-unpinned); an
-/// OIDC server gives R-oidc; neither binds or launches anything.
+/// At the start, `http://` sends no request and is refused; a server that
+/// signs browsers in through an identity provider is refused; neither
+/// binds or launches anything.
 #[test]
 fn open_refuses_unpinned_and_oidc() {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -453,9 +453,9 @@ fn open_refuses_unpinned_and_oidc() {
     );
 }
 
-/// Test 29: the launcher runs exactly `/usr/bin/osascript` with no
+/// The launcher runs exactly `/usr/bin/osascript` with no
 /// arguments; the start link arrives only on its stdin and is not
-/// printed. A failing launcher gives M-print and nothing else is run;
+/// printed. A failing launcher prints the start link and nothing else is run;
 /// `--no-browser` runs nothing.
 #[test]
 fn open_launches_without_the_link_in_argv() {
@@ -520,9 +520,10 @@ fn open_launches_without_the_link_in_argv() {
     }
 }
 
-/// Test 27: each of SIGINT, SIGTERM and SIGHUP, with a response in
+/// Each of SIGINT, SIGTERM and SIGHUP, with a response in
 /// flight: it completes, the server session is ended, the port closes,
-/// M-end. A sign-out in the browser gives B-signedout, then the end.
+/// and the terminal says it ended. A sign-out in the browser gets the
+/// signed-out page, then the end.
 #[test]
 fn open_ends_cleanly() {
     let s = stub(200);
@@ -585,8 +586,8 @@ fn open_ends_cleanly() {
     assert!(std::net::TcpStream::connect(r.addr()).is_err());
 }
 
-/// Test 13, the terminal half: the token is on no line printed, on a
-/// normal run and on a refused one; nor in anything the browser gets.
+/// The token is on no line printed, on a normal run and on a refused
+/// one, nor in anything the browser gets.
 #[test]
 fn open_never_shows_the_token() {
     let s = stub(200);

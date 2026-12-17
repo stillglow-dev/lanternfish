@@ -276,7 +276,7 @@ const ALLOWED: &[&str] = &[
     "connection",
 ];
 
-/// Test 15: status and body equal a direct client's, as the same
+/// Status and body equal a direct client's, as the same
 /// principal; headers follow the allowlist; a `HEAD` keeps the server's
 /// length.
 #[test]
@@ -329,7 +329,7 @@ fn open_passes_pages_byte_for_byte() {
     assert_eq!(unmasked(&x.raw), unmasked(&y.raw));
 }
 
-/// Test 16: a repository the principal cannot see and one that does not
+/// A repository the principal cannot see and one that does not
 /// exist give byte-identical answers.
 #[test]
 fn open_hidden_equals_absent() {
@@ -391,7 +391,7 @@ fn open_largest_page_is_far_below_the_cap() {
     assert!(largest * 4 <= 32 << 20, "{largest}");
 }
 
-/// Test 20: after the server restarts, the next page signs in again and is
+/// After the server restarts, the next page signs in again and is
 /// served; eight requests at once make one new sign-in; a sign-out is not
 /// sent twice.
 #[test]
@@ -438,7 +438,7 @@ fn open_signs_in_again_after_a_restart() {
     assert_eq!(o.ended(), Some(Ended::SignedOut));
 }
 
-/// Test 21: a new token in the token file and on the server is picked up;
+/// A new token in the token file and on the server is picked up;
 /// the old one is never sent again. A token file still being rewritten at
 /// the first read is read again.
 #[test]
@@ -475,7 +475,7 @@ fn open_follows_a_rotated_token() {
 }
 
 /// A revoked token: the page says so, and the token appears nowhere the
-/// browser sees (test 13's browser half).
+/// browser sees.
 #[test]
 fn open_never_shows_the_token() {
     let w = world();
@@ -503,7 +503,7 @@ fn open_never_shows_the_token() {
     assert!(!seen.contains("Bearer"));
 }
 
-/// Test 22: a changed `client.toml` stops the session; nothing is sent
+/// A changed `client.toml` stops the session; nothing is sent
 /// with the new values.
 #[test]
 fn open_stops_when_client_toml_changes() {
@@ -522,7 +522,7 @@ fn open_stops_when_client_toml_changes() {
     assert_eq!(w.term.count("POST /login "), 1);
 }
 
-/// Test 23: another certificate on the server's address: nothing is sent
+/// Another certificate on the server's address: nothing is sent
 /// to it; once `client.toml` names the new pin, the page says the setup
 /// changed.
 #[test]
@@ -591,7 +591,7 @@ fn open_scripted(s: &Scripted, timeout: Duration, cap: u64) -> (Open, Home) {
 /// reason word.
 type Case = (&'static str, Vec<u8>, End, &'static str, &'static str);
 
-/// Test 17 end to end: no byte of an answer whose end is not proven, or
+/// End to end: no byte of an answer whose end is not proven, or
 /// that is cut or too large, reaches the browser, and never a 200.
 #[test]
 fn open_never_passes_a_partial_body() {
@@ -748,7 +748,7 @@ fn open_never_passes_a_partial_body() {
     assert!(h.header("content-length").is_none());
 }
 
-/// Test 18: a server that never finishes its answer gives the timeout
+/// A server that never finishes its answer gives the timeout
 /// page.
 #[test]
 fn open_times_out_whole() {
@@ -768,7 +768,7 @@ fn open_times_out_whole() {
     assert!(!a.text().contains("SERVERBODY"));
 }
 
-/// Test 24 (the session's part): an unpinned `client.toml` sends no
+/// The session: an unpinned `client.toml` sends no
 /// request at all; a server that signs browsers in elsewhere is refused.
 #[test]
 fn open_refuses_unpinned_and_oidc() {

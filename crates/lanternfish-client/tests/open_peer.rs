@@ -24,7 +24,7 @@ fn rec(local: &str, foreign: &str) -> SockRec {
     }
 }
 
-/// Test 2: only the exact socket of the user's process is accepted.
+/// Only the exact socket of the user's process is accepted.
 #[test]
 fn open_peer_match_compares_the_whole_tuple() {
     let ours = a("127.0.0.1:8000");
@@ -119,15 +119,14 @@ impl PeerLookup for Nobody {
     }
 }
 
-/// Test 4 (here the self-test alone; the start refusal is in the start
-/// tests): a lookup that cannot find this process's own connection fails
+/// The self-test (the refusal to start is in the start tests): a lookup that cannot find this process's own connection fails
 /// the self-test.
 #[test]
 fn open_refuses_to_start_without_a_peer_check() {
     assert!(self_test(&Nobody).is_err());
 }
 
-/// Test 1: the real lookup finds this test's own connections, both
+/// The real lookup finds this test's own connections, both
 /// families, established.
 #[cfg(target_os = "macos")]
 #[test]

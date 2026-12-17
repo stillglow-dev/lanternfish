@@ -29,7 +29,7 @@ fn body(n: usize) -> Vec<u8> {
     (0..n).map(|i| b'a' + (i % 26) as u8).collect()
 }
 
-/// Test 17's cases at the transport: every answer whose end cannot be
+/// At the transport: every answer whose end cannot be
 /// proven, or that ends early, or is too large, is refused.
 #[test]
 fn open_never_passes_a_partial_body() {
