@@ -1286,13 +1286,16 @@ remove_client_config() {
 }
 
 # Whether $1 (a file or a directory) may be trusted to hold the lfrg this
-# names: by its mode bits, not writable by others, nor by a group other
-# than root's, the user's own private group or, on macOS, admin (the
-# installer's rule for docker).
+# names: owned by the user or root, and by its mode bits not writable by
+# others, nor by a group other than root's, the user's own private group
+# or, on macOS, admin (the installer's rule for docker).
 not_writable_by_others() {
-  local m g upg=""
+  local m g o upg=""
   [[ "$(id -gn 2>/dev/null)" != "$(id -un 2>/dev/null)" ]] || upg="$(id -g 2>/dev/null || true)"
-  m="$(ls -lLdn "$1" 2>/dev/null | awk 'NR == 1 { print substr($1, 6, 1) substr($1, 9, 1) " " $4 }')"
+  m="$(ls -lLdn "$1" 2>/dev/null | awk 'NR == 1 { print $3 " " substr($1, 6, 1) substr($1, 9, 1) " " $4 }')"
+  o="${m%% *}"
+  m="${m#* }"
+  [[ -n "$o" && ( "$o" == 0 || "$o" == "$(id -u 2>/dev/null)" ) ]] || return 1
   g="${m#* }"
   case "$m" in
     "-- "[0-9]*) return 0 ;;
@@ -1302,7 +1305,7 @@ not_writable_by_others() {
 }
 
 # $1 as lfrg: an absolute path to an executable file, it and its
-# directory not writable by others.
+# directory owned by the user or root and not writable by others.
 lfrg_ok() {
   [[ "$1" == /* && "$1" != *[[:cntrl:]]* && -f "$1" && -x "$1" ]] || return 1
   local d="${1%/*}"

@@ -400,6 +400,36 @@ run_in "$d" "$d" "$T/lfrg-ow-bin" up --url "$URL" --port 47765
 EXTRA_ENV=()
 has "$d/out" "  claude mcp add lanternfish -- lfrg mcp"; check "lfrg: one in a directory others can write is skipped" $? "$(grep 'mcp add' "$d/out")"
 
+# Who owns lfrg and its directory: the user or root only. No second user
+# here, so a fake ls (first on PATH) shows the owner the case names in
+# $FAKE/owner ("PATH UID" lines) and is otherwise the real one.
+mkdir -p "$T/ls-owner"
+cat >"$T/ls-owner/ls" <<'EOF'
+#!/bin/bash
+out="$(/bin/ls "$@")" || exit
+uid="$(awk -v p="${!#}" '$1 == p { print $2 }' "$FAKE/owner" 2>/dev/null)"
+if [[ -n "$uid" ]]; then printf '%s\n' "$out" | awk -v u="$uid" '{ $3 = u; print }'; else printf '%s\n' "$out"; fi
+EOF
+chmod 0755 "$T/ls-owner/ls"
+for what in file dir; do
+  d="$(new "lfrg-owner-$what")"
+  stub_lfrg "$T/lfrg-owner-$what"
+  if [[ $what == file ]]; then o="$T/lfrg-owner-$what/lfrg"; else o="$T/lfrg-owner-$what"; fi
+  printf '%s 4242\n' "$o" >"$d/fake/owner"
+  EXTRA_ENV=(LF_LFRG="$T/lfrg-owner-$what/lfrg")
+  run_in "$d" "$d" "$T/ls-owner:$T/lfrg-owner-$what" up --url "$URL" --port 47765
+  EXTRA_ENV=()
+  [[ "$(cat "$d/rc")" == 0 ]] && has "$d/out" "  claude mcp add lanternfish -- lfrg mcp"
+  check "lfrg: one whose $what another user owns is skipped" $? "$(grep 'mcp add' "$d/out")"
+done
+d="$(new lfrg-owner-root)"
+stub_lfrg "$T/lfrg-owner-root"
+printf '%s 0\n%s 0\n' "$T/lfrg-owner-root/lfrg" "$T/lfrg-owner-root" >"$d/fake/owner"
+EXTRA_ENV=(LF_LFRG="$T/lfrg-owner-root/lfrg")
+run_in "$d" "$d" "$T/ls-owner" up --url "$URL" --port 47765
+EXTRA_ENV=()
+has "$d/out" "  claude mcp add lanternfish -- $T/lfrg-owner-root/lfrg mcp"; check "lfrg: one root owns is used" $? "$(grep 'mcp add' "$d/out")"
+
 # A client.toml of the user's own stays byte-identical; the per-project form is printed.
 d="$(new mine)"
 mkdir -p "$d/home/.config/lanternfish"
