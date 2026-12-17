@@ -1169,3 +1169,63 @@ fn open_shows_upstream_failures_as_its_own_pages() {
         assert!(has_title(&a, title), "{f:?}");
     }
 }
+
+/// A wrong code does not use up the start link: the right one still works
+/// afterwards.
+#[test]
+fn open_wrong_start_code_leaves_the_link_usable() {
+    let r = run();
+    for wrong in ["AAAA", "x", &format!("{}x", &start_target(&r)[18..])] {
+        let a = parse(req(&r, "GET", &format!("/.lfrg/start?code={wrong}"), &[]));
+        assert_eq!(a.status, 403, "{wrong}");
+        assert!(a.header("set-cookie").is_none());
+    }
+    let a = parse(req(&r, "GET", &start_target(&r), &[]));
+    assert_eq!(a.status, 303, "{}", a.text());
+    assert!(a.header("set-cookie").is_some());
+    assert!(r.notices.lock().unwrap().is_empty());
+}
+
+/// A lookup that reports each call, then answers `verdict`.
+#[derive(Debug)]
+struct Reported {
+    verdict: Verdict,
+    called: Mutex<std::sync::mpsc::Sender<()>>,
+    /// Held until the test lets the lookup answer.
+    gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl PeerLookup for Reported {
+    fn lookup(&self, _: SocketAddr, _: SocketAddr) -> Verdict {
+        let _ = self.called.lock().unwrap().send(());
+        if let Some(g) = self.gate.lock().unwrap().as_ref() {
+            let _ = g.recv_timeout(Duration::from_secs(10));
+        }
+        self.verdict
+    }
+}
+
+/// The peer check comes first: it runs while the client has sent nothing,
+/// so nothing of a refused program's request is ever read.
+#[test]
+fn open_checks_the_peer_before_reading() {
+    let (tx, called) = std::sync::mpsc::channel();
+    let look = Arc::new(Reported {
+        verdict: Verdict::One(1),
+        called: Mutex::new(tx),
+        gate: Mutex::new(None),
+    });
+    let r = run_with(look, |_| Ok(page(200, "x")));
+    let mut s = TcpStream::connect(format!("127.0.0.1:{}", r.port)).unwrap();
+    assert!(
+        called.recv_timeout(Duration::from_secs(3)).is_ok(),
+        "no peer check before the first byte"
+    );
+    // The connection then goes on as usual.
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let target = start_target(&r);
+    write!(s, "GET {target} HTTP/1.1\r\nhost: {}\r\n\r\n", r.host()).unwrap();
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out);
+    assert_eq!(parse(out).status, 303);
+}

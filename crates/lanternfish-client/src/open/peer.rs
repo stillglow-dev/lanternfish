@@ -196,6 +196,15 @@ mod macos {
     /// The TCP sockets whose own port is `port`, of every process of
     /// `uid` that can be read; `None` when a list could not be read whole.
     fn scan(uid: u32, port: u16) -> Option<Vec<SockRec>> {
+        scan_with(uid, port, owner)
+    }
+
+    /// [`scan`], with the process owner read by `owner`.
+    fn scan_with(
+        uid: u32,
+        port: u16,
+        owner: impl Fn(libc::c_int) -> Option<(u32, u32)>,
+    ) -> Option<Vec<SockRec>> {
         // SAFETY: with a null buffer proc_listpids only returns the size
         // it needs.
         #[allow(unsafe_code)]
@@ -322,5 +331,39 @@ mod macos {
             foreign: SocketAddr::new(addr(&b, OFF_FADDR, v6), u16_be(&b, OFF_FPORT)),
             state: i32_at(OFF_STATE),
         })
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::net::{TcpListener, TcpStream};
+
+        /// The scan records each process's real uid as read, so a process
+        /// whose real uid is not the user's is never the other end, even
+        /// when its effective uid is.
+        #[test]
+        fn scan_keeps_the_real_uid() {
+            // SAFETY: getuid(2) takes no arguments and cannot fail.
+            #[allow(unsafe_code)]
+            let uid = unsafe { libc::getuid() };
+            let me = i32::try_from(std::process::id()).unwrap();
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            let _client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            let (server, from) = l.accept().unwrap();
+            let ours = server.local_addr().unwrap();
+            let as_read = |ruid: u32| {
+                move |pid: libc::c_int| {
+                    owner(pid).map(|(e, _)| (e, if pid == me { ruid } else { e }))
+                }
+            };
+            let recs = scan_with(uid, from.port(), as_read(uid)).unwrap();
+            assert_eq!(find(&recs, uid, ours, from), Verdict::One(me));
+            let other = uid.wrapping_add(1);
+            let recs = scan_with(uid, from.port(), as_read(other)).unwrap();
+            assert!(
+                recs.iter().any(|r| r.pid == me && r.ruid == other),
+                "{recs:?}"
+            );
+            assert_eq!(find(&recs, uid, ours, from), Verdict::None);
+        }
     }
 }
