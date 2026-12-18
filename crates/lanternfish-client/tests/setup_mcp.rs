@@ -1140,6 +1140,79 @@ fn mcp_rereads_token_file_on_401() {
     );
 }
 
+/// `lfrg mcp` with no flags and no token variables takes `server` and
+/// `token_file` from client.toml and sends that file's token; a missing or
+/// unreadable file is an error, and nothing is sent without a token.
+#[test]
+fn mcp_reads_server_and_token_file_from_client_toml() {
+    let dir = tmp();
+    let cfg = dir.path().join("config/lanternfish");
+    std::fs::create_dir_all(&cfg).unwrap();
+    let f = cfg.join("quickstart.token");
+    std::fs::write(&f, format!("{TOK}\n")).unwrap();
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(
+        cfg.join("client.toml"),
+        format!(
+            "server = \"https://h.example.test\"\ntoken_file = \"{}\"\n",
+            f.display()
+        ),
+    )
+    .unwrap();
+    let new_sys = |fk: &Arc<McpFake>| {
+        let mut sys = Mem {
+            fake: Some(fk.clone()),
+            ..Mem::default()
+        };
+        sys.env.insert(
+            "XDG_CONFIG_HOME".into(),
+            config_home(dir.path()).display().to_string(),
+        );
+        sys
+    };
+    let call = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"search_code","arguments":{"query":"x"}}}"#;
+
+    let fk = fake(TOK);
+    let mut sys = new_sys(&fk);
+    assert!(sys.env.keys().all(|k| !k.starts_with("LANTERNFISH_")));
+    let r = mcp(&mut sys, &format!("{call}\n"));
+    assert_eq!(r.code, 0, "{}", r.err());
+    let l = lines(&r);
+    assert_eq!(l.len(), 1, "{}", r.out());
+    assert!(l[0].get("result").is_some(), "{}", r.out());
+    {
+        let h = fk.headers.lock().unwrap();
+        assert_eq!(h.len(), 1);
+        let auth: Vec<_> = h[0].iter().filter(|(n, _)| n == "authorization").collect();
+        assert_eq!(auth.len(), 1);
+        assert_eq!(auth[0].1, format!("Bearer {TOK}"));
+    }
+    assert!(
+        r.requests
+            .iter()
+            .all(|(_, u, _)| u == "https://h.example.test/mcp")
+    );
+    assert_no_token(&r, &[TOK]);
+
+    // Missing, then unreadable: an error that names the file, no request.
+    for unreadable in [false, true] {
+        if unreadable {
+            std::fs::write(&f, format!("{TOK}\n")).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
+        } else {
+            std::fs::remove_file(&f).unwrap();
+        }
+        let fk = fake(TOK);
+        let mut sys = new_sys(&fk);
+        let r = mcp(&mut sys, &format!("{call}\n"));
+        assert_eq!(r.code, 2, "unreadable={unreadable}: {}", r.err());
+        assert!(r.out().is_empty(), "{}", r.out());
+        assert!(r.err().contains("quickstart.token"), "{}", r.err());
+        assert!(fk.headers.lock().unwrap().is_empty(), "nothing was sent");
+        assert_no_token(&r, &[TOK]);
+    }
+}
+
 #[test]
 fn mcp_sends_protocol_version_after_initialize() {
     let fk = fake("t");
