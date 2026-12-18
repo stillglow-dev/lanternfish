@@ -1,10 +1,9 @@
 # lanternfish
 
-A Rust code search engine for large, multi-host enterprises: Bitbucket,
-GitLab, Gerrit and plain git, not only GitHub. It indexes every branch and
-tag, deduplicates across repositories, forks and vendored code, indexes
-incrementally, and syncs permissions per ref from the code host, so a search
-only returns what the caller may see.
+Open-source code search for organisations with code on more than one host
+(Bitbucket, GitLab, Gerrit, plain git, not only GitHub). It indexes every
+branch and tag, syncs permissions per ref from the code host, and tells you
+when an answer is partial.
 
 Search answers are never silently partial. An answer is never shorter than
 what the engine found without saying so: anything not searched is disclosed
@@ -35,7 +34,10 @@ To read the script before you run it, see
   [operator guide §1.0](docs/operator-guide.md#10-quick-start-evaluation) and
   [§1.1 Release files](docs/operator-guide.md#11-release-files).
 - For a team (OIDC sign-in, permissions synced from your code host):
-  [§1.5 From the quick start to a deployment](docs/operator-guide.md#15-from-the-quick-start-to-a-deployment).
+  [Run it for a team](https://lanternfish.io/docs/team) on systemd, the
+  reference shape. Choose the container deployment
+  ([§1.5](docs/operator-guide.md#15-from-the-quick-start-to-a-deployment))
+  only if you run containers already.
 
 The quick start listens on 127.0.0.1 only, serves TLS with its own
 certificate, and uses one generated token that can read every repository it
@@ -54,7 +56,7 @@ and backlog, which are not published.
 |---|---|
 | `crates/lanternfish-core` | Shared contracts: blob ids, manifests, skip rules, queries, hits, the `Engine` trait, hardened git access |
 | `crates/lanternfish-index` | The search engine: a trigram index, the query planner and the verifier |
-| `crates/lanternfish-server` | The query server: HTTP/JSON, a Zoekt-shaped `/api/search`, and MCP (the default toolset is the read-only tools of `tools::TOOL_NAMES`, plus the two `lf_nav_*` tools when navigation is on; `--arm` adds `lf_deps_*` and the agent tools such as `verify_claims` and `search_sets`) |
+| `crates/lanternfish-server` | The query server: HTTP/JSON, a Zoekt-shaped `/api/search`, and MCP |
 | `crates/lanternfish-scm` | Code-host sync and permissions: adapters, the reconciler, permission snapshots |
 | `crates/lanternfish-daemon` | The deployable binary: wires sync and the server together |
 | `crates/lanternfish-client` | `lfrg`: an rg-compatible command-line client for a lanternfish server |
@@ -70,8 +72,8 @@ and backlog, which are not published.
 | `ops/` | Operator scripts: the quick start, release builds, `e2e/` and `stand/` (code-host test stands), macOS and Linux install files |
 | `docs/` | `operator-guide.md`, `reference-config.md`, `agents/`, `design/threat-model.md`, `releasing.md`, `maintainers.md` |
 
-Server and operator steps are in
-[crates/lanternfish-server/README.md](crates/lanternfish-server/README.md).
+Server and operator steps are in [docs/operator-guide.md](docs/operator-guide.md);
+[Run it for a team](https://lanternfish.io/docs/team) is the short path.
 
 ## Building and testing
 

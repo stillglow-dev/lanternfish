@@ -4,24 +4,25 @@ Thank you for helping. This page says how to send a change and what it has
 to meet. lanternfish is made by stillglow and is licensed under
 Apache-2.0 ([LICENSE](LICENSE)).
 
-## No contributor licence agreement
+## Licence
 
 You do not sign a contributor licence agreement and you do not assign your
-copyright. You keep the copyright in your work and license it under
-Apache-2.0, the same licence as the rest of the repository.
+copyright. You keep it, and license your contribution under Apache-2.0
+(section 5: inbound = outbound), the same licence as the rest of the
+repository. No sign-off line is required.
 
-## Licence of contributions
-
-Contributions are licensed under Apache-2.0 (section 5: inbound = outbound).
-No sign-off line is required.
+Everything here stays Apache-2.0. Code under another licence, or behind a
+licence check, is not accepted. Third-party files listed in `NOTICE` keep
+their own licences.
 
 ## The rules every change must keep
 
 These are lanternfish's hard rules. A change that breaks one is not
 accepted, however fast or convenient it is.
 
-1. **Zero false negatives.** A search returns every match. One missed
-   match is a bug, not a trade-off.
+1. **Zero false negatives.** An answer is never shorter than what the
+   engine found without saying so. A match missed without disclosure is a
+   bug, not a trade-off.
 2. **A leak is worse than a false negative.** Nothing a principal may not
    read can surface, in any form: not a path, a count, a snippet, or an
    effect on ranking. When the two conflict, hide.
@@ -68,6 +69,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+One full run of the gate takes about 83 minutes on a GitHub runner; no
+figure is recorded for a laptop. While you work, `cargo nextest run -p
+<crate>` tests one crate. Run the whole set once before you send the change.
+
 `scripts/gate.sh --plan` shows which of these a change needs, and what a
 maintainer's gate will run for it. The gate itself is described in
 [docs/maintainers.md](docs/maintainers.md).
@@ -75,16 +80,18 @@ maintainer's gate will run for it. The gate itself is described in
 Add tests for what you change. A bug fix comes with a test that failed
 before the fix.
 
-## Code under another licence is not accepted
-
-Everything in this repository is and stays Apache-2.0, except the third-party files listed in `NOTICE`; code under another licence, or a feature gated behind a licence check, is not accepted.
-
 ## Sending a change
 
 1. Open an issue first for anything larger than a small fix, so the
    approach can be agreed before you write it.
 2. Keep a pull request to one change.
-3. Say in the description what you tested, and what you did not.
+3. Say in the description what you tested, and what you did not. Paste
+   the end of your `cargo test --workspace` output.
+
+No CI runs on pull requests (the full gate runs weekly or by hand, and a
+push only runs a short hygiene check), so no checks will appear on your
+pull request. That is normal. A maintainer runs the gate on your change
+before it is merged.
 
 Security problems are not reported in public issues: see
 [SECURITY.md](SECURITY.md).

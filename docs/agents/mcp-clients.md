@@ -57,10 +57,10 @@ Any client that supports Streamable HTTP servers with custom headers can connect
 
 The client must send a current access token whose audience the server accepts. Unless the operator set `auth.oidc.resource`, the server publishes no OAuth discovery metadata, so a client's built-in OAuth sign-in will not start by itself.
 
-Let `lfrg` do it. Sign in once, then give your agent `lfrg mcp` as the server command:
+Let `lfrg` do it. `lfrg login` finds the identity provider in one of two ways: the server publishes it (the operator set `auth.oidc.resource`), or you give the issuer, with `--issuer` or `issuer` in `client.toml`. Without either it stops and says the server uses static tokens. `lfrg` also needs its own public client at the provider: the device grant, or the authorization code with PKCE and the redirect `http://127.0.0.1:<any port>/callback`. Sign in once, then give your agent `lfrg mcp` as the server command:
 
 ```bash
-lfrg login --server https://search.example.test --client-id <id your operator registered>
+lfrg login --server https://search.example.test --client-id <id your operator registered for lfrg>
 claude mcp add lanternfish -- /absolute/path/to/lfrg mcp
 ```
 

@@ -60,7 +60,7 @@ Everything the daemon keeps is under **`data_dir`**:
 **Which path?**
 - **One person trying it on their own repositories:** the quick start, §1.0. One command.
 - **A small team evaluating for up to 90 days, with no identity provider:** `up --team`, at the end of §1.0.
-- **A deployment:** systemd (§1.2) or a container (§1.3), with a config from §2.
+- **A deployment:** systemd (§1.2) is the reference shape; choose a container (§1.3, §1.5) only if you run containers already. Either way, the config is from §2.
 
 ### 1.0 Quick start (evaluation)
 
@@ -1614,7 +1614,7 @@ claude mcp list
 
 - **`claude mcp add` takes the header on its command line**, so while it runs another local user can read the token from `ps`. Run it on a workstation you do not share, not on the server.
 - **Never put a literal token in a project-scoped config** (`--scope project` writes `.mcp.json` into the repo, and the token would be committed). Keep the entry in the default `local` scope, or reference an environment variable if your client expands it.
-- **With OIDC, the client must bring a current access token.** Unless `auth.oidc.resource` is set (§4.3), the daemon does not publish OAuth discovery metadata (no `resource_metadata` in the `WWW-Authenticate` challenge, no protected-resource document), so an MCP client's built-in OAuth sign-in will not start by itself. Either run `lfrg login` once and give the client `lfrg mcp` as its server command (lfrg sends the saved token and refreshes it once after a `401`; a test covers this with a stand-in identity provider; it has not been run against a real one), or obtain the token from your IdP (a token helper, or the client's header configuration) and send it as the bearer header. A request after `exp` is refused whatever MCP session it belongs to.
+- **With OIDC, the client must bring a current access token.** Unless `auth.oidc.resource` is set (§4.3), the daemon does not publish OAuth discovery metadata (no `resource_metadata` in the `WWW-Authenticate` challenge, no protected-resource document), so an MCP client's built-in OAuth sign-in will not start by itself. Either run `lfrg login` once (it finds the provider through the same metadata, so without `resource` pass `--issuer`; it needs its own public client at the provider, with the device grant or the redirect `http://127.0.0.1:<any port>/callback`) and give the client `lfrg mcp` as its server command (lfrg sends the saved token and refreshes it once after a `401`; a test covers this with a stand-in identity provider; it has not been run against a real one), or obtain the token from your IdP (a token helper, or the client's header configuration) and send it as the bearer header. A request after `exp` is refused whatever MCP session it belongs to.
 - A quick check without an agent:
 
 ```bash
