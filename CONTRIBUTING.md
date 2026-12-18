@@ -44,7 +44,10 @@ The threat model is in
   installs it the first time you run cargo in the checkout.
 - **git 2.46 or later.** The tests drive git directly (`LANTERNFISH_GIT`
   names a specific binary; otherwise the first `git` on `PATH`). macOS's
-  own `/usr/bin/git` is older: `brew install git`.
+  own `/usr/bin/git` is older: `brew install git`. Ubuntu 24.04 ships 2.43: run
+  `sudo add-apt-repository ppa:git-core/ppa`, then `sudo apt install git`.
+  (`scripts/cloud-setup.sh` also has a kernel.org tarball and a build from a
+  pinned tag as fallbacks, but it is for throwaway machines.)
 - **ripgrep and GNU grep.** The oracle tests compare the engine with them.
   They look for `/opt/homebrew/bin/rg` and `/opt/homebrew/bin/ggrep` (the
   macOS Homebrew paths: `brew install ripgrep grep`). Anywhere else, set

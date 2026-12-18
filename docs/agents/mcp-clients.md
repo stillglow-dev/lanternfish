@@ -34,11 +34,24 @@ claude mcp add lanternfish -- /absolute/path/to/lfrg mcp
 
 Without `lfrg`, obtain the token from your identity provider and send it as the bearer header (operator guide §4.3 and §5).
 
+## With a static token
+
+Use `lfrg mcp` here too. Put the token on the first line of a file only you can read (`chmod 600`), and name the server and the file in `~/.config/lanternfish/client.toml` (`$XDG_CONFIG_HOME/lanternfish/client.toml` when that is set):
+
+```bash
+mkdir -p ~/.config/lanternfish
+cat > ~/.config/lanternfish/client.toml <<'EOF'
+server = "https://search.example.test"
+token_file = "/home/you/.config/lanternfish/token"
+EOF
+claude mcp add lanternfish -- /absolute/path/to/lfrg mcp
+```
+
+`lfrg` keeps the token off the command line, and any agent can start it, because it reads `client.toml` and not your shell. The environment variables `LANTERNFISH_SERVER` and `LANTERNFISH_TOKEN_FILE` (or `LANTERNFISH_TOKEN`) do the same, but an agent started from an IDE or a desktop app does not see what you exported in a shell, and then `lfrg mcp` stops with `no server`. Where both are set, `--server` and `--token-file` win, then `LANTERNFISH_TOKEN_FILE` and `LANTERNFISH_TOKEN`, then `client.toml`; for the server, `client.toml` comes before `LANTERNFISH_SERVER`.
+
 ## With a static token, as a header
 
-**Keep the token out of files you commit.** Read it from an environment variable, here `LANTERNFISH_TOKEN`.
-
-`lfrg mcp` also works with a static token in a 0600 token file, and keeps it off the command line. To send the header yourself, from the operator guide, §5:
+Only for a client that cannot run `lfrg`. **Keep the token out of files you commit.** Read it from an environment variable, here `LANTERNFISH_TOKEN`; the header then shows in the process list while the command runs. From the operator guide, §5:
 
 ```bash
 claude mcp add --transport http lanternfish https://search.example.test/mcp \
