@@ -1,6 +1,6 @@
 # Connecting an MCP client
 
-The server speaks MCP over Streamable HTTP (stateless) at `/mcp` on its query listener, for example `https://search.example.test/mcp`. Every tool is read-only.
+The server speaks MCP over Streamable HTTP (stateless) at `/mcp` on its query listener, for example `https://search.example.test/mcp`. Every tool is read-only. The examples assume a proxy serves the name on port 443; otherwise the port is part of the address, for example `https://search.example.test:18765/mcp`.
 
 Use `lfrg mcp` when you can: it keeps the token off the command line and checks the certificate. A client that cannot run it sends the URL and an `Authorization: Bearer <token>` header itself (operator guide §4 and §5).
 

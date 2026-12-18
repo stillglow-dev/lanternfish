@@ -62,7 +62,7 @@ and backlog, which are not published.
 | `crates/lanternfish-client` | `lfrg`: an rg-compatible command-line client for a lanternfish server |
 | `crates/lanternfish-nav` | Syntactic code navigation (tree-sitter extraction in a worker process) |
 | `crates/lanternfish-deps` | A static cross-repo dependency graph over a corpus manifest |
-| `crates/lanternfish-mcp` | A single-user stdio MCP server over a local index (an experiment, not the server) |
+| `crates/lanternfish-mcp` | An experimental single-user stdio MCP server over a local index. Agents use `lfrg mcp` against a server. |
 | `crates/lanternfish-corpus` | Test and benchmark support: corpus selection, mirroring and manifests |
 | `crates/lanternfish-oracle` | Test and benchmark support: rg and `grep -P` oracles the engine is checked against |
 | `crates/lanternfish-queries` | Test and benchmark support: query generators and the dialect validator |
