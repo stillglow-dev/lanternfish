@@ -1837,10 +1837,12 @@ Each figure names its machine. **None is a gate.** The dev-machine figures were 
 **A restore never brings back old permissions.** A store backup carries the permissions of its time, and access revoked on a host since then must not come back (threat model G5). So a restored store forgets every permission it holds and waits for fresh sweeps:
 
 1. stop **every** daemon process on the `data_dir` (`restore` refuses while any of them holds `data_dir/.lock`);
-2. `lanternfish-daemon restore --config /etc/lanternfish/lanternfish.toml --from /backup/state-2026-12-01.sqlite`;
-3. if this machine's clock is known correct, `lanternfish-daemon reset-clock-mark --config /etc/lanternfish/lanternfish.toml`: the backup's clock high-water mark is as old as the backup (`restore` prints that lag as `clock_mark_lag_s`), and a clock stepped back by up to that much would go unseen (§10);
+2. as the service user, so that the files it writes in `data_dir` stay that user's own: `runuser -u lanternfish -- lanternfish-daemon restore --config /etc/lanternfish/lanternfish.toml --from /backup/state-2026-12-01.sqlite`;
+3. if this machine's clock is known correct, `runuser -u lanternfish -- lanternfish-daemon reset-clock-mark --config /etc/lanternfish/lanternfish.toml`: the backup's clock high-water mark is as old as the backup (`restore` prints that lag as `clock_mark_lag_s`), and a clock stepped back by up to that much would go unseen (§10);
 4. check the operator retirement record (§4.4). If the displaced live store was lost or overwritten, reapply any retirements missing from the backup using `remove-idp-link` after `restore` completes;
 5. start the daemon.
+
+In 0.2.0, `restore`, `reset-clock-mark` and `unquarantine` (§10.1) refuse under systemd while the service is stopped, with `secret file /run/credentials/lanternfish.service/…: No such file or directory`: they read the config's secrets, and systemd removes the credential copies when the service stops. This is fixed after 0.2.0: these three commands read no secret.
 
 The restored store resets at once: every repo's permissions go back to pending, every permission snapshot, group membership and IdP link is dropped (operator links and config grants are applied again from the config at start), and the log says `store_restored`. **Nothing is visible until each host's next permission sweep commits**, and what only a user round grants (Gitea/Forgejo teams, Gerrit, Bitbucket Cloud and GitHub delegated users, GitLab internal projects) until that round. Answers meanwhile say `complete: false` with `host …: never synced`. `/readyz` stays `503` with `"perms": {"restore": "restored"}` until every configured host has resynced. This trades availability for zero leaks.
 
@@ -2226,12 +2228,14 @@ A quarantine never ends by itself: the repository is not fetched again, and its 
 **Precondition: the content must already fit.** Either the large refs were deleted on the code host, or you raised a policy cap that was below 50 GiB. Otherwise the first fetch quarantines it again.
 
 1. Stop **every** lanternfish process on the `data_dir` (all roles). The command refuses while any of them holds `data_dir/.lock`.
-2. Run, with the repository's id as search results and `startup_unserved` name it:
+2. Run, as the service user (so that files in `data_dir` stay its own), with the repository's id as search results and `startup_unserved` name it:
    ```
-   lanternfish-daemon unquarantine --config /etc/lanternfish/lanternfish.toml <host>/<path>
+   runuser -u lanternfish -- lanternfish-daemon unquarantine --config /etc/lanternfish/lanternfish.toml <host>/<path>
    ```
    It measures the mirror as the fetch does, without the temporary files a killed fetch leaves (the next fetch removes them before it counts). If the mirror is still over the cap (usually, when you deleted content on the code host: the old objects still count), it refuses, says how many bytes against which cap, and changes nothing. Then, once the content on the code host fits, run it again with `--delete-mirror`: it removes that repository's mirror (and nothing else), and the next sync clones it again in full. Fitting under the cap is the minimum: leave room for at least what later fetches add, or it is quarantined again.
 3. Start lanternfish. The repository is due at once.
+
+In 0.2.0 this command refuses under systemd while the service is stopped (§7 says why); fixed after 0.2.0.
 
 Before it changes anything, the command backs the store up to `<data_dir>/scm/state.sqlite.unquarantine-<time>` and prints that path. Restoring that backup resets every permission until the next sync (§7), so it is a last resort, not an undo. The command then sets the repository `active`, makes it due, and prints a JSON summary: `previous_state`, `state`, `mirror_bytes`, `cap_bytes`, `mirror_deleted` (also when an interrupted earlier run had already moved the mirror aside), `stale_asides`, `backup` and what happens next. It also logs `repo_unquarantined`. It refuses, with a one-line error and nothing changed, an unknown id, a repository that is not quarantined (it names the state), and a mirror path that is not the repository's own (for example a symlink). One exception, as at any daemon start: opening the store first migrates a store of an older schema and completes a pending restore reset (§7), even when the command then refuses. With `--delete-mirror` it also removes mirror copies an interrupted earlier run left moved aside (`<mirror>.unquarantine-<time>`); without the flag it lists them as `stale_asides` and leaves them.
 

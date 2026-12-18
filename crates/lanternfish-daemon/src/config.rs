@@ -2616,8 +2616,11 @@ impl Config {
         Ok(c)
     }
 
-    /// [`Config::load`] for a command that must read no secret
-    /// (`estimate`): parse and [`Config::validate_without_secrets`].
+    /// [`Config::load`] for a command that must read no secret: `estimate`,
+    /// and the commands run with the service stopped (`restore`,
+    /// `reset-clock-mark`, `unquarantine`), whose secrets may be systemd
+    /// credential paths that exist only while the service runs. Parse and
+    /// [`Config::validate_without_secrets`].
     pub fn load_without_secrets(path: &Path) -> Result<Config> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("reading config {}", path.display()))?;
@@ -2626,9 +2629,9 @@ impl Config {
         Ok(c)
     }
 
-    /// [`Config::validate`] that neither opens a secret file nor reads an
-    /// `env:` secret's variable: every other check runs. The secrets need
-    /// not exist yet.
+    /// [`Config::validate`] that neither opens a secret file (the TLS key
+    /// included) nor reads an `env:` secret's variable: every other check
+    /// runs. The secrets need not exist.
     pub fn validate_without_secrets(&self) -> Result<()> {
         struct Reset;
         impl Drop for Reset {
@@ -2659,10 +2662,10 @@ impl Config {
     /// reads (R46): the static token file and the GitHub App private keys
     /// of a sync process, each through the function `run` uses. Only `run`
     /// and `check-config` call this, right after [`Config::load`], so they
-    /// give the same verdict. Other commands (`healthcheck`, `backup`,
-    /// `restore`, `reset-clock-mark`, `unquarantine`) only read these files' bytes in
-    /// `validate` and do not depend on their content. Errors never quote
-    /// the files.
+    /// give the same verdict. `healthcheck` and `backup` only read these
+    /// files' bytes in `validate` and do not depend on their content;
+    /// `restore`, `reset-clock-mark` and `unquarantine` do not read them
+    /// ([`Config::load_without_secrets`]). Errors never quote the files.
     pub fn check_startup_files(&self) -> Result<()> {
         let euid = lanternfish_scm::secfile::Ids::current().euid;
         if let Some(f) = &self.log.file {
@@ -3354,6 +3357,11 @@ impl Config {
                 .as_ref()
                 .is_some_and(|o| o.transport == Transport::Tls);
         match (&s.tls, tls_used) {
+            // The key is a secret: under systemd it is a credential path
+            // that exists only while the service runs.
+            (Some(t), true) if SKIP_SECRETS.with(std::cell::Cell::get) => {
+                crate::tls::check_without_key(t).context("serve.tls")?;
+            }
             (Some(t), true) => {
                 crate::tls::server_config(t).context("serve.tls")?;
             }

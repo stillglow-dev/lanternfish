@@ -101,6 +101,23 @@ pub fn server_config(t: &TlsConfig) -> Result<Arc<ServerConfig>> {
     Ok(Arc::new(cfg))
 }
 
+/// [`server_config`]'s checks that read no secret, for a config validated
+/// without its secrets ([`crate::config::Config::validate_without_secrets`]):
+/// the certificates of `cert_file` and `client_ca_file` are read and
+/// parsed, `key_file` is a secret, so only its path is checked (whether
+/// the key matches the leaf is left to `run` and `check-config`).
+pub fn check_without_key(t: &TlsConfig) -> Result<()> {
+    read_certs("cert_file", &t.cert_file)?;
+    ensure!(
+        t.key_file.is_absolute(),
+        "key_file must be an absolute path"
+    );
+    if let Some(ca) = &t.client_ca_file {
+        read_certs("client_ca_file", ca)?;
+    }
+    Ok(())
+}
+
 /// A client verifier for `healthcheck`: it trusts exactly the leaf
 /// certificate of `cert_file` (byte equality), so no name or chain check
 /// is needed. The probe sends no credential.

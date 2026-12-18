@@ -4,10 +4,10 @@
 //! authenticator with), so the two give the same verdict, and neither
 //! quotes the file: a parse error gives serde_json's category with a line
 //! and column, an unusable entry its index with a fixed reason. The other
-//! commands that load the config (`healthcheck`, `backup`, `restore`,
-//! `reset-clock-mark`) only read its bytes, as before, and do not depend
-//! on its content; `openapi` does not read it at all (R43). The same
-//! holds for a GitHub App private key.
+//! commands that load the config (`healthcheck`, `backup`) only read its
+//! bytes, as before, and do not depend on its content; `openapi`,
+//! `restore` and `reset-clock-mark` do not read it at all (R43,
+//! `offline_commands`). The same holds for a GitHub App private key.
 //!
 //! `run` fails right after loading the config, before it binds or opens
 //! anything, so these runs start no server.
@@ -127,9 +127,10 @@ fn run_and_check_config_refuse_a_hostile_token_file_alike_without_quoting_it() {
 /// exactly as with a good one (here each fails for its own reason: no
 /// `[ops]` listener, no store, no backup), and print no marker. Each run
 /// gets a fresh directory, so no run sees state another left; paths are
-/// replaced before comparing. (The byte-level checks every command makes
-/// of a secret file, owner, mode and the 4 MiB cap, are unchanged and not
-/// exercised here.)
+/// replaced before comparing. (The byte-level checks `healthcheck` and
+/// `backup` make of a secret file, owner, mode and the 4 MiB cap, are
+/// unchanged and not exercised here; `restore` and `reset-clock-mark`
+/// read no secret.)
 #[test]
 fn other_commands_do_not_depend_on_the_token_file() {
     let outcome = |cmd: &str, tokens_body: &[u8]| -> (Option<i32>, String, String) {
