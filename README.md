@@ -13,7 +13,8 @@ and `lfrg` is an rg-compatible client. The code is Apache-2.0.
 ## Quick start
 
 On a Mac with Apple silicon, or on Linux (x86-64 or arm64), with Docker
-(Docker Desktop, or Docker Engine 28.0 or later):
+(Docker Desktop, or Docker Engine 28.0 or later, with Compose 2.20.2 or
+later):
 
 ```bash
 curl -fsSL https://lanternfish.io/install.sh | sh -s -- --try ~/code
