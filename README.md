@@ -5,12 +5,11 @@ Open-source code search for organisations with code on more than one host
 every branch and tag, syncs permissions from the code host, and tells you
 when an answer is partial.
 
-Search answers are never silently partial. An answer is never shorter than
-what the engine found without saying so: anything not searched is disclosed
-(`complete: false`, with the skipped parts listed). Permissions that are
-unknown, stale or unreadable deny access. The server speaks HTTP/JSON, a
-Zoekt-shaped `/api/search`, and MCP, and `lfrg` is an rg-compatible client.
-The code is Apache-2.0.
+An answer is never shorter than what the engine found without saying so:
+anything not searched is disclosed (`complete: false`, with the skipped
+parts listed). Permissions that are unknown, stale or unreadable deny
+access. The server speaks HTTP/JSON, a Zoekt-shaped `/api/search`, and MCP,
+and `lfrg` is an rg-compatible client. The code is Apache-2.0.
 
 ## Quick start
 
@@ -80,13 +79,15 @@ Server and operator steps are in [docs/operator-guide.md](docs/operator-guide.md
 ## Building and testing
 
 ```bash
+export LANTERNFISH_DATA="$HOME/lanternfish-data"   # any directory outside the repo
+fixtures/make_fixtures.sh            # once; writes $LANTERNFISH_DATA/fixtures
 cargo build --workspace
 cargo test --workspace
 ```
 
-The tests need git 2.46 or later, ripgrep and GNU grep, and a data
-directory. [CONTRIBUTING.md](CONTRIBUTING.md) lists what to install, on
-macOS and on Linux, and the three checks a change must pass.
+The tests also need git 2.46 or later, ripgrep and GNU grep.
+[CONTRIBUTING.md](CONTRIBUTING.md) lists what to install, on macOS and on
+Linux, and the three checks a change must pass.
 
 ## Contributing and security
 

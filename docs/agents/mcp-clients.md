@@ -6,14 +6,16 @@ Use `lfrg mcp` when you can: it keeps the token off the command line and checks 
 
 ## The quick start
 
-The quick start (operator guide §1.0) serves TLS with its own self-signed certificate and makes a new sign-in token at every start. Agents connect to it through `lfrg mcp`, a stdio MCP server: `quickstart.sh` writes `lfrg`'s config with the certificate's pin and a token file bound to that server, and prints the line to add it:
+The quick start (operator guide §1.0) serves TLS with its own self-signed certificate and makes a new sign-in token at every start. Agents connect to it through `lfrg mcp`, a stdio MCP server: `quickstart.sh` writes `lfrg`'s config with the certificate's pin and a token file bound to that server, and prints the line to add it, with `lfrg`'s full path. This line does the same:
 
 ```bash
-claude mcp add lanternfish -- /absolute/path/to/lfrg mcp
+claude mcp add lanternfish -- "$(command -v lfrg)" mcp
 claude mcp list
 ```
 
-`lfrg` connects only when the server's certificate is the pinned one, and sends nothing otherwise. After a new token, `lfrg mcp` reads the token file again at the first `401`; after a renewed certificate, restart the agent, which keeps the pin it started with. A client that starts stdio servers from a configuration file takes the same command: `{"command": "/absolute/path/to/lfrg", "args": ["mcp"]}`.
+`"$(command -v lfrg)"` puts in `lfrg`'s full path, wherever the installer or Homebrew put it, and Claude Code stores that path: it may start its servers without your shell's `PATH`. If `command -v lfrg` prints nothing, put `lfrg`'s folder on your `PATH` first.
+
+`lfrg` connects only when the server's certificate is the pinned one, and sends nothing otherwise. After a new token, `lfrg mcp` reads the token file again at the first `401`; after a renewed certificate, restart the agent, which keeps the pin it started with. A client that starts stdio servers from a configuration file takes the same command, with the path `command -v lfrg` prints: `{"command": "<that path>", "args": ["mcp"]}`.
 
 Never set `NODE_TLS_REJECT_UNAUTHORIZED=0`, and never point `NODE_EXTRA_CA_CERTS` or `SSL_CERT_FILE` at the quick start's certificate: that would trust it for every connection the agent makes. `lfrg mcp` holds the pin for this server only.
 
@@ -23,45 +25,48 @@ For yourself, on a Mac, `lfrg open` opens the web page in your browser through t
 
 The client must send a current access token whose audience the server accepts. Unless the operator set `auth.oidc.resource`, the server publishes no OAuth discovery metadata, so a client's built-in OAuth sign-in will not start by itself.
 
-Let `lfrg` do it. `lfrg login` finds the identity provider in one of two ways: the server publishes it (the operator set `auth.oidc.resource`), or you give the issuer, with `--issuer` or `issuer` in `client.toml`. Without either it stops and says the server uses static tokens. `lfrg` also needs its own public client at the provider: the device grant, or the authorization code with PKCE and the redirect `http://127.0.0.1:<any port>/callback`. Sign in once, then give your agent `lfrg mcp` as the server command:
+Let `lfrg` do it. `lfrg login` finds the identity provider in one of two ways: the server publishes it (the operator set `auth.oidc.resource`), or you give the issuer, with `--issuer` or `issuer` in `client.toml`. Without either it stops and says the server uses static tokens. `lfrg` also needs its own public client at the provider: the device grant, or the authorization code with PKCE and the redirect `http://127.0.0.1:<any port>/callback`. Put the server and the client id in `client.toml`, sign in once, then give your agent `lfrg mcp`: it reads the same file.
 
 ```bash
-lfrg login --server https://search.example.test --client-id <id your operator registered for lfrg>
-claude mcp add lanternfish -- /absolute/path/to/lfrg mcp
+(umask 077 && mkdir -p ~/.config/lanternfish &&
+ printf 'server = "https://search.example.test"\nclient_id = "<id your operator registered for lfrg>"\n' > ~/.config/lanternfish/client.toml)
+lfrg login
+claude mcp add lanternfish -- "$(command -v lfrg)" mcp
 ```
 
-`lfrg mcp` sends the access token that `lfrg login` saved and, after a `401`, refreshes it once and tries again. If the refresh fails, run `lfrg login` again. A client test covers the saved login and its refresh under `lfrg mcp`, with a stand-in identity provider. `lfrg login` has run against Keycloak 26.5.2 with the device grant, and `lfrg` refreshed that saved login by itself on a later search. `lfrg mcp` has not been run against a real provider.
+`umask 077` keeps the folder and the file closed to others: `lfrg` refuses a `client.toml` that others can write. `lfrg login` saves the sign-in for that server; `lfrg mcp` sends it and renews it itself after a `401`. If renewal fails, run `lfrg login` again. Tested: against Keycloak 26.5.2, `lfrg` still searched 13 minutes after `lfrg login`. `lfrg mcp`'s renewal is covered by a test with a stand-in identity provider, not yet a run.
 
 Without `lfrg`, obtain the token from your identity provider and send it as the bearer header (operator guide §4.3 and §5).
 
 ## With a static token
 
-Use `lfrg mcp` here too. Put the token on the first line of a file only you can read (`chmod 600`), and name the server and the file in `~/.config/lanternfish/client.toml` (`$XDG_CONFIG_HOME/lanternfish/client.toml` when that is set):
+Use `lfrg mcp` here too. The first two lines save the token in a file only you can read and name the server and that file in `client.toml` (this replaces any `client.toml` you have). The second waits: paste the token, press Enter, then Ctrl-D.
 
 ```bash
-mkdir -p ~/.config/lanternfish
-cat > ~/.config/lanternfish/client.toml <<'EOF'
-server = "https://search.example.test"
-token_file = "/home/you/.config/lanternfish/token"
-EOF
-claude mcp add lanternfish -- /absolute/path/to/lfrg mcp
+(umask 077 && mkdir -p ~/.config/lanternfish &&
+ printf 'server = "https://search.example.test"\ntoken_file = "%s"\n' "$HOME/.lanternfish-token" > ~/.config/lanternfish/client.toml)
+(umask 077 && cat > "$HOME/.lanternfish-token")   # paste the token, Enter, Ctrl-D
+lfrg whoami
+claude mcp add lanternfish -- "$(command -v lfrg)" mcp
 ```
+
+With `XDG_CONFIG_HOME` set, `lfrg` reads `$XDG_CONFIG_HOME/lanternfish/client.toml` instead of `~/.config/lanternfish/client.toml`, here and with OIDC: write the file there.
 
 `lfrg` keeps the token off the command line, and any agent can start it, because it reads `client.toml` and not your shell. The environment variables `LANTERNFISH_SERVER` and `LANTERNFISH_TOKEN_FILE` (or `LANTERNFISH_TOKEN`) do the same, but an agent started from an IDE or a desktop app does not see what you exported in a shell, and then `lfrg mcp` stops with `no server`. Where both are set, `--server` and `--token-file` win, then `LANTERNFISH_TOKEN_FILE` and `LANTERNFISH_TOKEN`, then `client.toml`; for the server, `client.toml` comes before `LANTERNFISH_SERVER`.
 
 ## With a static token, as a header
 
-Only for a client that cannot run `lfrg`. **Keep the token out of files you commit.** Read it from an environment variable, here `LANTERNFISH_TOKEN`; the header then shows in the process list while the command runs. From the operator guide, §5:
+Only for a client that cannot run `lfrg`. **Keep the token out of files you commit.** Here it is read from the token file above; the header shows in the process list while the command runs. Claude Code:
 
 ```bash
 claude mcp add --transport http lanternfish https://search.example.test/mcp \
-  --header "Authorization: Bearer $LANTERNFISH_TOKEN"
+  --header "Authorization: Bearer $(head -n 1 "$HOME/.lanternfish-token")"
 claude mcp list
 ```
 
 This keeps the entry in the default `local` scope, outside the repository.
 
-To share the server entry with a team through a committed `.mcp.json`, reference the variable instead of the token. Claude Code expands `${VAR}` in `.mcp.json` according to its own documentation; that expansion is the client's behaviour and is not tested here:
+To share the server entry with a team through a committed `.mcp.json`, reference an environment variable, here `LANTERNFISH_TOKEN`, instead of the token. Claude Code expands `${VAR}` in `.mcp.json` according to its own documentation; that expansion is the client's behaviour and is not tested here:
 
 ```json
 {
@@ -82,7 +87,7 @@ Any client that supports Streamable HTTP servers with custom headers can connect
 ## Check without an agent
 
 ```bash
-printf 'header = "Authorization: Bearer %s"\n' "$LANTERNFISH_TOKEN" |
+printf 'header = "Authorization: Bearer %s"\n' "$(head -n 1 "$HOME/.lanternfish-token")" |
   curl -s -K - -H 'Content-Type: application/json' \
   -d '{"query": "func main", "k": 3}' https://search.example.test/v1/tools/search_code \
   | jq '{complete, skipped, snapshot}'

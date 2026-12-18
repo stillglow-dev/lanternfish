@@ -56,13 +56,9 @@ The threat model is in
   --version 0.9.152`. The per-crate command below uses it. `scripts/gate.sh`
   also uses it when it is there, and says so when it is not.
 
-`bash scripts/cloud-setup.sh` is for a fresh, disposable Debian or Ubuntu
-machine, not your own laptop. It runs `sudo apt-get`, may add the git-core
-PPA (or build git from source), and, as root, creates `/opt/homebrew/bin`
-and links `rg` and `ggrep` there so the defaults above resolve. It also
-installs rustup with the pinned toolchain and cargo-nextest. On macOS it
-skips the apt and link steps, so install git, ripgrep and GNU grep with
-`brew install git ripgrep grep`.
+`bash scripts/cloud-setup.sh` sets up a throwaway Debian or Ubuntu machine
+(it runs `sudo apt-get` and writes to `/opt/homebrew/bin`): do not run it
+on your own laptop. On macOS: `brew install git ripgrep grep`.
 
 ## The three checks
 
