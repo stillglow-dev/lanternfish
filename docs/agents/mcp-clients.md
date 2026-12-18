@@ -15,7 +15,7 @@ claude mcp list
 
 `"$(command -v lfrg)"` puts in `lfrg`'s full path, wherever the installer or Homebrew put it, and Claude Code stores that path: it may start its servers without your shell's `PATH`. If `command -v lfrg` prints nothing, put `lfrg`'s folder on your `PATH` first.
 
-`lfrg` connects only when the server's certificate is the pinned one, and sends nothing otherwise. After a new token, `lfrg mcp` reads the token file again at the first `401`; after a renewed certificate, restart the agent, which keeps the pin it started with. A client that starts stdio servers from a configuration file takes the same command, with the path `command -v lfrg` prints: `{"command": "<that path>", "args": ["mcp"]}`, plus `XDG_CONFIG_HOME` in its environment when the printed line sets it.
+`lfrg` connects only when the server's certificate is the pinned one, and sends nothing otherwise. After a new token, `lfrg mcp` reads the token file again at the first `401`; after a renewed certificate, restart the agent, which keeps the pin it started with. A client that starts stdio servers from a configuration file takes the same command, with the path `command -v lfrg` prints, as one entry in its list of servers: `{"command": "<that path>", "args": ["mcp"]}`, plus `XDG_CONFIG_HOME` in its environment when the printed line sets it.
 
 Never set `NODE_TLS_REJECT_UNAUTHORIZED=0`, and never point `NODE_EXTRA_CA_CERTS` or `SSL_CERT_FILE` at the quick start's certificate: that would trust it for every connection the agent makes. `lfrg mcp` holds the pin for this server only.
 
@@ -82,7 +82,7 @@ To share the server entry with a team through a committed `.mcp.json`, reference
 
 ## Other clients
 
-A client that starts stdio servers from a configuration file runs `lfrg mcp`: `{"command": "<absolute path to lfrg>", "args": ["mcp"]}`. The file runs no shell, so paste the path `command -v lfrg` prints. Set up `lfrg` first, as the sections above say.
+A client that starts stdio servers from a configuration file runs `lfrg mcp`, as one entry in its list of servers: `{"command": "<absolute path to lfrg>", "args": ["mcp"]}`. The file runs no shell, so paste the path `command -v lfrg` prints. Set up `lfrg` first, as the sections above say.
 
 A client that cannot run a command, but supports Streamable HTTP servers with custom headers, takes the `/mcp` URL and the bearer header. Configuration file names and keys differ between clients and change over time, so take them from your client's documentation. Then confirm that the client lists the tools (`search_code`, `glob`, `list_tree`, `read_file`, `list_refs`, `list_repos`, `compare_revisions`, `where_else`, `explain_query`).
 

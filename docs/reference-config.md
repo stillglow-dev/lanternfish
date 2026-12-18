@@ -262,7 +262,7 @@ Read by: serve. Every authentication failure is the same 401; nothing falls back
 | `require_at_jwt` | bool | `false` | Require the `at+jwt` token type (RFC 9068 access tokens). |
 | `azp_allowlist` | array of strings | `[]` | When non-empty, `azp` must be one of these; a token without `azp` is refused. Only `azp` is read, not `cid` or `client_id`: Okta access tokens carry no `azp` unless you add a custom `azp` claim (`app.clientId`) on the authorization server. Empty: any client the IdP issues the audience to is accepted. Whether `cid` / `client_id` should also be read is an open question. |
 | `require_claims` | table | `{}` | Extra claims a token must carry; see `[auth.oidc.require_claims]`. |
-| `ca_file` | path | built-in roots | Absolute PEM CA bundle for the IdP's TLS. Absent: the Mozilla root set compiled into the binary (`webpki-roots`), not the operating system's trust store, which is enough for a public IdP such as Okta. Set, it **replaces** the built-in roots, so it must hold every CA the IdP's chain needs. |
+| `ca_file` | path | built-in roots | Absolute PEM CA bundle for the IdP's TLS. Absent: the Mozilla root set compiled into the binary (`webpki-roots`), not the operating system's trust store, which is enough for a public IdP such as Okta. Set, it **replaces** the built-in roots, so it must hold every CA the IdP's chain needs. To keep the public roots as well, start from the system list: `cat /etc/ssl/certs/ca-certificates.crt company-ca.pem > /etc/lanternfish/oidc-ca.pem` (Debian and Ubuntu). |
 | `jwks_refresh_max_s` | integer | `3600` [T] | Upper bound of the key set refresh interval. |
 | `jwks_min_refresh_interval_s` | integer | `60` [T] | A token with an unknown key id triggers at most one refetch per this interval. |
 | `jwks_max_stale_s` | integer | `86400` [T] | Past this age of the last successful key set fetch, every token is refused and `/readyz` reports not ready. |
@@ -352,7 +352,7 @@ Read by the serve role. A document's checksum is checked the first time it is re
 
 ### `[index.nav]`
 
-Read by: index (sidecar builds), serve (the `lf_nav_definitions` / `lf_nav_references` tools). Off by default. The parse workers are this binary re-run as the hidden `lanternfish-daemon __nav-worker`, with a cleared environment and resource limits.
+Read by: index (sidecar builds), serve (the `lf_nav_definitions`, `lf_nav_references` and, on the `default` arm, `lf_nav_outline` tools). Off by default. The parse workers are this binary re-run as the hidden `lanternfish-daemon __nav-worker`, with a cleared environment and resource limits.
 
 The limits are part of the nav scheme. Turning nav on, or changing a limit, leaves the current generation nav-unavailable (every row answers at the search tier, `nav: "unavailable"`) until a compaction rebuilds it. The index role schedules that compaction on its own (reason `nav_unavailable`) at a fixed slot: `min_interval_s` of `[index.compact]` after the daemon starts (or after its first build), then every `resync_s` of `[index]` while the worker pool cannot start or the disk headroom of `[index.compact]` refuses it. Ref changes never move or trigger it.
 
@@ -360,7 +360,7 @@ If the worker pool cannot start (the executable cannot be spawned, or no worker 
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|
-| `enabled` | bool | `false` | Build nav sidecars and serve the two `lf_nav_*` tools. Read by the index and serve roles; set it the same for both. |
+| `enabled` | bool | `false` | Build nav sidecars and serve the `lf_nav_*` tools: three on the `default` arm, two on `search`, `deps`, `deps_where` and `full` (the frozen arms refuse nav). Read by the index and serve roles; set it the same for both. |
 | `workers` | integer | half the cores, 1 to 4 | Parse worker processes (1–64). |
 | `timeout_ms` | integer | `10000` | Wall-clock backstop per file parse (1–600000); a file over it is recorded as `timeout` and answers at the search tier. |
 | `worker_memory_mb` | integer | `1024` | Address-space limit of each worker process. |
