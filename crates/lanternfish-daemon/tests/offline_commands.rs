@@ -263,3 +263,20 @@ fn their_refusals_still_fire() {
         refused(args[0], &w.run(args), "it must be 0700");
     }
 }
+
+/// `reset-clock-mark` refuses a `data_dir` that its group or others can
+/// read or write, with the same refusal as `restore` and `unquarantine`.
+#[test]
+fn reset_clock_mark_refuses_an_open_data_dir() {
+    for mode in [0o750, 0o720, 0o705, 0o702] {
+        let w = world();
+        std::fs::set_permissions(&w.data, std::fs::Permissions::from_mode(mode)).unwrap();
+        for args in [&["reset-clock-mark"][..], &["unquarantine", REPO]] {
+            refused(
+                &format!("{} on a {mode:o} data_dir", args[0]),
+                &w.run(args),
+                "it must be 0700",
+            );
+        }
+    }
+}
