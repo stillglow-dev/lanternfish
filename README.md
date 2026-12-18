@@ -12,7 +12,7 @@ and `lfrg` is an rg-compatible client. The code is Apache-2.0.
 
 ## Quick start
 
-On a Mac with Apple silicon, or on Linux (x86_64 or aarch64), with Docker
+On a Mac with Apple silicon, or on Linux (x86-64 or arm64), with Docker
 (Docker Desktop, or Docker Engine 28.0 or later):
 
 ```bash
@@ -45,7 +45,7 @@ was given. It is an evaluation mode, not a deployment.
 
 ## Status
 
-Early software, 0.2.0. Interfaces and on-disk formats may change.
+Early software. Interfaces and on-disk formats may change.
 
 Ids such as D42 or R73 in code and docs refer to the project's decision log
 and backlog, which are not published.

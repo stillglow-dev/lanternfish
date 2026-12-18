@@ -82,7 +82,9 @@ To share the server entry with a team through a committed `.mcp.json`, reference
 
 ## Other clients
 
-Any client that supports Streamable HTTP servers with custom headers can connect: give it the `/mcp` URL and the bearer header. Configuration file names and keys differ between clients and change over time, so take them from your client's documentation. Then confirm that the client lists the tools (`search_code`, `glob`, `list_tree`, `read_file`, `list_refs`, `list_repos`, `compare_revisions`, `where_else`, `explain_query`).
+A client that starts stdio servers from a configuration file runs `lfrg mcp`: `{"command": "<absolute path to lfrg>", "args": ["mcp"]}`. The file runs no shell, so paste the path `command -v lfrg` prints. Set up `lfrg` first, as the sections above say.
+
+A client that cannot run a command, but supports Streamable HTTP servers with custom headers, takes the `/mcp` URL and the bearer header. Configuration file names and keys differ between clients and change over time, so take them from your client's documentation. Then confirm that the client lists the tools (`search_code`, `glob`, `list_tree`, `read_file`, `list_refs`, `list_repos`, `compare_revisions`, `where_else`, `explain_query`).
 
 ## Check without an agent
 
