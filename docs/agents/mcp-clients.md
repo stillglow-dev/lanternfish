@@ -55,7 +55,18 @@ Any client that supports Streamable HTTP servers with custom headers can connect
 
 ## With OIDC
 
-The client must send a current access token whose audience the server accepts. Unless the operator set `auth.oidc.resource`, the server publishes no OAuth discovery metadata, so a client's built-in OAuth sign-in will not start by itself. Obtain the token from your identity provider and send it as the bearer header (operator guide §4.3 and §5).
+The client must send a current access token whose audience the server accepts. Unless the operator set `auth.oidc.resource`, the server publishes no OAuth discovery metadata, so a client's built-in OAuth sign-in will not start by itself.
+
+Let `lfrg` do it. Sign in once, then give your agent `lfrg mcp` as the server command:
+
+```bash
+lfrg login --server https://search.example.test --client-id <id your operator registered>
+claude mcp add lanternfish -- /absolute/path/to/lfrg mcp
+```
+
+`lfrg mcp` sends the access token that `lfrg login` saved and, after a `401`, refreshes it once and tries again. If the refresh fails, run `lfrg login` again. What has been checked: the client code does this, and its tests cover the sign-in, the saved token and the single refresh for searches and `lfrg whoami`. `lfrg mcp` with a saved sign-in has not been run end to end against an identity provider.
+
+Without `lfrg`, obtain the token from your identity provider and send it as the bearer header (operator guide §4.3 and §5).
 
 ## Check without an agent
 

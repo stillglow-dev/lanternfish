@@ -19,9 +19,9 @@ In the default concise text these appear as closing lines: `cursor: …`, `compl
 
 **Absence claims need a complete answer.** "No repo calls X" is true only when `complete` is true and `skipped[]` is empty. Otherwise say what was not covered.
 
-Even a complete answer with an empty `skipped[]` does not cover:
-- **Files indexed by path only**: binaries, files over the size cap, LFS pointers, symlinks, submodules and paths the operator excluded. Their content is never searched, and `search_code` lists them only when the request has a path predicate (`scope.path`, a `file:` term or a `lang:` term, negated or not). If X could live in such a file, add a path predicate so they are listed, or run `glob`, which lists them with their reason. Without a path predicate the answer carries only a generic `skipped_hint`.
-- **Known gaps under repair:** a file whose path is not UTF-8, and a ref whose name cannot be represented, can be missing from a `search_code` answer with no entry. `list_tree` and `glob` do report such a path (a `non_utf8_path` entry, `complete: false`), but `search_code` does not, so for a claim that must not miss, say that these two cases are not covered.
+A complete answer does not cover:
+- **Files indexed by path only**: binaries, files over the size cap, LFS pointers, symlinks, submodules and paths the operator excluded. Their content is never searched, so "no match" says nothing about them. `search_code` lists them in `skipped[]`, one entry per reason and ref with a count, and `complete` stays true. An index built before these counts were recorded gives only a generic `skipped_hint`; then add a path predicate (`scope.path`, a `file:` term or a `lang:` term) so they are listed, or run `glob`, which lists them with their reason.
+- **Paths and refs that cannot be named.** A file whose path is not UTF-8 that matches the query is reported as `non_utf8_path` and the answer is `complete: false`. Under a ref glob, branches or tags whose names cannot be stored (not UTF-8, over 1,024 bytes, a control byte) are reported as `refs_unnameable`: an answer that found nothing is `complete: false`, and one that found rows keeps the entry as information. A request that names exact refs does not get it. Only a caller who can read the whole repository is told.
 - **Refs the operator's policy or a cap dropped**: they are disclosed only when asked for by exact name, not under a ref glob.
 
 ## Keep one index state per task
