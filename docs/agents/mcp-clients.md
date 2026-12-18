@@ -64,7 +64,7 @@ lfrg login --server https://search.example.test --client-id <id your operator re
 claude mcp add lanternfish -- /absolute/path/to/lfrg mcp
 ```
 
-`lfrg mcp` sends the access token that `lfrg login` saved and, after a `401`, refreshes it once and tries again. If the refresh fails, run `lfrg login` again. What has been checked: the client code does this, and its tests cover the sign-in, the saved token and the single refresh for searches and `lfrg whoami`. `lfrg mcp` with a saved sign-in has not been run end to end against an identity provider.
+`lfrg mcp` sends the access token that `lfrg login` saved and, after a `401`, refreshes it once and tries again. If the refresh fails, run `lfrg login` again. A test covers this with a stand-in identity provider; it has not been run against a real one.
 
 Without `lfrg`, obtain the token from your identity provider and send it as the bearer header (operator guide §4.3 and §5).
 
