@@ -1,8 +1,8 @@
 # lanternfish
 
 Open-source code search for organisations with code on more than one host
-(Bitbucket, GitLab, Gerrit, plain git, not only GitHub). It indexes every
-branch and tag, syncs permissions per ref from the code host, and tells you
+(Bitbucket Cloud, GitLab, Gerrit, plain git, not only GitHub). It indexes
+every branch and tag, syncs permissions from the code host, and tells you
 when an answer is partial.
 
 Search answers are never silently partial. An answer is never shorter than
@@ -34,7 +34,7 @@ To read the script before you run it, see
   [operator guide §1.0](docs/operator-guide.md#10-quick-start-evaluation) and
   [§1.1 Release files](docs/operator-guide.md#11-release-files).
 - For a team (OIDC sign-in, permissions synced from your code host):
-  [Run it for a team](https://lanternfish.io/docs/team) on systemd, the
+  [Run it for a team](https://lanternfish.io/docs/team.html) on systemd, the
   reference shape. Choose the container deployment
   ([§1.5](docs/operator-guide.md#15-from-the-quick-start-to-a-deployment))
   only if you run containers already.
@@ -73,7 +73,7 @@ and backlog, which are not published.
 | `docs/` | `operator-guide.md`, `reference-config.md`, `agents/`, `design/threat-model.md`, `releasing.md`, `maintainers.md` |
 
 Server and operator steps are in [docs/operator-guide.md](docs/operator-guide.md);
-[Run it for a team](https://lanternfish.io/docs/team) is the short path.
+[Run it for a team](https://lanternfish.io/docs/team.html) is the short path.
 
 ## Building and testing
 

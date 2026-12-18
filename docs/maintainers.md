@@ -15,8 +15,8 @@ It runs what the change can affect. A change to a crate runs format,
 lint on the whole workspace, and the tests of that crate and of every
 crate that depends on it. A change to documents or scripts alone runs the
 checks that read them. Anything else, and at least one run a day, is the
-full gate: the three commands above, the test files under `ops/`
-and `scripts/`, the local-path check and the licence check.
+full gate: the three checks of CONTRIBUTING.md (format, lint, tests),
+the test files under `ops/` and `scripts/`, the local-path check and the licence check.
 `scripts/gate.sh --plan` says what a commit would run, `--full` asks for
 everything, and `--status` shows who holds the gate. It stops with a
 reason, and never waits, when the disk is too full.
@@ -55,12 +55,16 @@ ref format, a case-sensitive filesystem and Debian trixie's git.
 `scripts/gate-linux.sh [<commit>]` runs the scm and daemon tests of a
 commit there, in the release builder that `ops/release/builder.digest`
 pins, as an ordinary user, with no network and a time limit on each test
-run. It needs Docker. Measured: 7 minutes from a cold cache, with
-about 2.5 GB of Docker's disk for its cache, and about 4 GB more for
-the builder image and the build's layers; about 9 minutes for a commit
-after another, every run rebuilding the workspace's own crates so that
-no older commit's binaries are tested (measured once, with other tests
-running on the machine). It is not a merge gate. Run it:
+run. It needs Docker. It is not a merge gate. Measured:
+
+- 7 minutes from a cold cache;
+- about 9 minutes for a commit after another (measured once, with other
+  tests running on the machine). Every run rebuilds the workspace's own
+  crates, so that no older commit's binaries are tested;
+- about 2.5 GB of Docker's disk for the cache, and about 4 GB more for
+  the builder image and the build's layers.
+
+Run it:
 
 - **before a release**, on the commit to be released;
 - **when a change touches sync code**: anything under

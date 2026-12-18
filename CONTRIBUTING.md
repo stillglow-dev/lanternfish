@@ -69,7 +69,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-One full run of the gate takes about 83 minutes on a GitHub runner; no
+The three checks together take about 83 minutes on a GitHub runner; no
 figure is recorded for a laptop. While you work, `cargo nextest run -p
 <crate>` tests one crate. Run the whole set once before you send the change.
 

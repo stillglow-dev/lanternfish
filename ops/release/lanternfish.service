@@ -8,6 +8,8 @@
 # Secrets: one LoadCredential= line per secret file; the config names them
 # as file:/run/credentials/lanternfish.service/<name>. The static token
 # file is a path key (auth.static_tokens), so it is loaded the same way.
+# Put these lines in a drop-in (operator guide section 1.2), not in this
+# file: an upgrade replaces this file.
 #
 # There is no reload: restart to apply a config change.
 
@@ -29,7 +31,8 @@ StateDirectory=lanternfish
 StateDirectoryMode=0700
 ConfigurationDirectory=lanternfish
 ConfigurationDirectoryMode=0755
-# Example secrets (uncomment and match the config):
+# Example secrets: put lines like these in a drop-in (see the operator guide
+# 1.2); an upgrade replaces this file.
 #LoadCredential=tokens.json:/etc/lanternfish/secrets/tokens.json
 #LoadCredential=ops.token:/etc/lanternfish/secrets/ops.token
 #LoadCredential=gitea.token:/etc/lanternfish/secrets/gitea.token

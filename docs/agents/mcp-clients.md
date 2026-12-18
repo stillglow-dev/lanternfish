@@ -64,7 +64,7 @@ lfrg login --server https://search.example.test --client-id <id your operator re
 claude mcp add lanternfish -- /absolute/path/to/lfrg mcp
 ```
 
-`lfrg mcp` sends the access token that `lfrg login` saved and, after a `401`, refreshes it once and tries again. If the refresh fails, run `lfrg login` again. A test covers this with a stand-in identity provider; it has not been run against a real one.
+`lfrg mcp` sends the access token that `lfrg login` saved and, after a `401`, refreshes it once and tries again. If the refresh fails, run `lfrg login` again. A client test covers the saved login and its refresh under `lfrg mcp`, with a stand-in identity provider. `lfrg login` has run against Keycloak 26.5.2 with the device grant, and `lfrg` refreshed that saved login by itself on a later search. `lfrg mcp` has not been run against a real provider.
 
 Without `lfrg`, obtain the token from your identity provider and send it as the bearer header (operator guide §4.3 and §5).
 

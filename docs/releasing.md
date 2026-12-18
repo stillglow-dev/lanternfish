@@ -153,17 +153,22 @@ Nothing else is published: no image archive, no registry image, no source archiv
 
 ## What has been run, and what has not
 
+**v0.2.0** was published on 2026-12-17 with these steps. The workflow built the Linux files on GitHub, and the macOS client was built on the maintainer's Mac. The maintainer signed the `MANIFEST` and the installer with the release key, listed in `ops/release/allowed_signers`. The clean-machine tests passed on the signed files. The files were published by hand, each compared with the signed one, then the Homebrew formula, and `ops/release/homebrew-check.sh published` passed. On 2026-12-18 the signature and checksum commands of the install page were run on Debian 13 against the published files. 0.1.0 was unsigned. What it did not show is under "Not tested".
+
+### Before v0.2.0
+
+The record from before the first signed release. Where it says a step had not been run, v0.2.0 ran it (the workflow on GitHub, the publish commands, a real release key); "Not tested" is brought up to date.
+
+
 Run locally before R169, when a release still carried image archives (`--try` then loaded them), on an arm64 Mac, from a throwaway checkout whose `allowed_signers` listed a throwaway key: `scripts/release.sh` for linux/arm64 and linux/amd64 (with image archives) and darwin/arm64; the workflow's assemble steps (`assemble --complete`, `verify --complete`, `release-image-sources.sh collect`); `release-finish.sh` with that key and the tap's real generator; `clean-machine.sh` on the result: Debian and Ubuntu containers with `--try` (arm64, in a nested engine), the same with the amd64 client under emulation (the engine and so the image stayed arm64), and the macOS client in a temporary HOME. Every container run then failed one check, "nothing left in HOME": `lanternfish-quickstart destroy` left two empty directories of its own, `~/.config/lanternfish` and `~/.local/state/lanternfish-quickstart`. `destroy` now removes them when nothing else is in them. After that change, from a linux/arm64 and darwin/arm64 build of this change (a throwaway key for the signature): the Debian and Ubuntu arm64 containers with `--try` passed every check, including nothing left in `HOME`, `TMPDIR` and Docker, and so did the macOS client in a temporary HOME. The amd64 client under emulation was not run again after the change.
 
 Run locally after R169 (the image built by `install.sh --try` from the server archive), on an arm64 0.1.0 release with a throwaway key, in a nested Docker Engine 29: `clean-machine.sh container debian` without buildx (the classic builder) and `container debian --buildx`, both 22/22 to the end (`--buildx`: the build cache and BuildKit's `~/.docker/.token_seed` named, nothing else left). The Docker before-and-after comparison and the HOME allowance also have Docker-free tests (`clean-machine-test.sh`, a fake docker).
 
 Not tested:
 
-- **The workflow has never run on GitHub.** It cannot run before it is pushed. It was checked with actionlint (with shellcheck) and the repository's static checks (`scripts/test_release_workflow.py`): actions pinned by commit, read-only permissions, no secrets, manual dispatch only, time limits, the runner labels.
-- On GitHub's runners: every job, including the native amd64 and arm64 builds, the `macos-15` build, and every `install-test` job.
-- `clean-machine.sh host --try` (meant for runners; it refuses a machine that holds a quick start), `--try` with an amd64 engine and image, and `--try` on macOS (Docker Desktop).
-- The publish commands in `PUBLISH.txt`: none has been run.
-- A real release key, including a hardware (`sk-ssh-ed25519`) key: only throwaway Ed25519 keys.
+- **The workflow has run on GitHub once, for v0.2.0**: the Linux builds and the install tests passed. Before that it was checked with actionlint (with shellcheck) and the repository's static checks (`scripts/test_release_workflow.py`): actions pinned by commit, read-only permissions, no secrets, manual dispatch only, time limits, the runner labels.
+- On GitHub's runners: the `macos-15` build (v0.2.0's macOS client was built on a Mac).
+- `clean-machine.sh host --try` (meant for runners; it refuses a machine that holds a quick start) and `--try` with an amd64 engine and image.
+- A hardware (`sk-ssh-ed25519`) key: not tried.
 - The Homebrew jobs on GitHub's runners: nothing has run there. Run locally only: `ops/release/homebrew-check.sh` in the official `homebrew/brew` container on arm64 (native, Homebrew 4.6.20 and, after `brew update`, 7.0.21), `local` and `published`, both passing; and `local` on x86-64 in an emulated container (qemu on an Apple silicon Mac), where Homebrew's own Ruby stopped making progress at `brew install` for over twenty minutes, so it proved nothing. Every `brew` call in the script has a time limit, so a hang like that fails the job instead of holding it. What only GitHub can show: that the runners' Homebrew (not on `PATH` on Linux; its owner and permissions for the `runner` user), `HOMEBREW_CURLRC` and the throwaway certificate work with the `curl` Homebrew uses on `macos-15` (the macOS install runs in Homebrew's sandbox), that the runner's glibc (2.39) adds none of the implicit dependencies the older container had, real x86-64 hardware, and the live tap's formula on each runner.
-- `brew install` of the formula `release-finish.sh` writes, as the maintainer will publish it (signed `MANIFEST`, the release's real URL): the homebrew job tests the same generator and the same archives, with the unsigned `MANIFEST` and local URLs.
 - The clean-machine tests with `XDG_CONFIG_HOME`, `XDG_STATE_HOME` or `XDG_DATA_HOME` set: every run used the default paths.
