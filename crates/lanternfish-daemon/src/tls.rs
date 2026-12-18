@@ -104,8 +104,10 @@ pub fn server_config(t: &TlsConfig) -> Result<Arc<ServerConfig>> {
 /// [`server_config`]'s checks that read no secret, for a config validated
 /// without its secrets ([`crate::config::Config::validate_without_secrets`]):
 /// the certificates of `cert_file` and `client_ca_file` are read and
-/// parsed, `key_file` is a secret, so only its path is checked (whether
-/// the key matches the leaf is left to `run` and `check-config`).
+/// parsed, `key_file` is a secret, so only its path is checked. Left to
+/// `run` and `check-config`: whether the key matches the leaf, and
+/// building the client verifier from `client_ca_file` (a parseable file
+/// it cannot use passes here).
 pub fn check_without_key(t: &TlsConfig) -> Result<()> {
     read_certs("cert_file", &t.cert_file)?;
     ensure!(

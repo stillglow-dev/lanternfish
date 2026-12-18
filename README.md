@@ -39,7 +39,7 @@ To read the script before you run it, see
 - For coding agents: [Agents](https://lanternfish.io/docs/agents.html) on the site,
   and the instructions kit in [docs/agents/](docs/agents/).
 
-The quick start listens on 127.0.0.1 only, serves TLS with its own
+The quick start listens on this machine's loopback only, serves TLS with its own
 certificate, and uses one generated token that can read every repository it
 was given. It is an evaluation mode, not a deployment.
 

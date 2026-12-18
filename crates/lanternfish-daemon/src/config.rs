@@ -2629,9 +2629,13 @@ impl Config {
         Ok(c)
     }
 
-    /// [`Config::validate`] that neither opens a secret file (the TLS key
-    /// included) nor reads an `env:` secret's variable: every other check
-    /// runs. The secrets need not exist.
+    /// [`Config::validate`] that neither checks nor reads a secret file
+    /// (its owner, mode or content; the TLS key included) nor reads an
+    /// `env:` secret's variable. The secrets need not exist. Skipped with
+    /// them: `ops.token`'s length, whether the TLS key matches the leaf,
+    /// and building the client verifier from `client_ca_file`, whose
+    /// certificates are still read and parsed
+    /// ([`crate::tls::check_without_key`]). Every other check runs.
     pub fn validate_without_secrets(&self) -> Result<()> {
         struct Reset;
         impl Drop for Reset {
