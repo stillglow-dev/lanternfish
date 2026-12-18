@@ -816,6 +816,44 @@ fn login_refuses_a_pinned_config() {
     assert!(r.requests.is_empty());
 }
 
+/// A pinned `client.toml` is written by `lfrg setup` (a team server) and
+/// by a lanternfish quick start's `up`, which also saves the token: the
+/// refusal is true for both, says there is nothing to sign in to, and
+/// does not send a quick start's user to an operator they do not have.
+#[test]
+fn login_with_a_pinned_config_says_the_token_is_saved() {
+    let (dir, mut sys) = home();
+    let d = cfg_dir(dir.path());
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(
+        d.join("client.toml"),
+        format!(
+            "server = \"https://127.0.0.1:18765\"\ntoken_file = \"{}\"\npin = \"{}\"\n",
+            d.join("quickstart-demo.token").display(),
+            fingerprint(&[1; 32])
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        d.join("client.toml"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    for args in [&["login"][..], &["login", "--client-id", "x"]] {
+        let r = lfrg_with(&mut sys, args);
+        assert_eq!(r.code, 2, "{args:?}");
+        let e = r.err();
+        assert!(e.contains("nothing to sign in to"), "{args:?}: {e}");
+        assert!(e.contains("already saved"), "{args:?}: {e}");
+        assert!(e.contains("lfrg whoami"), "{args:?}: {e}");
+        assert!(e.contains("quick start"), "{args:?}: {e}");
+        assert!(e.contains("lfrg setup"), "{args:?}: {e}");
+        assert!(!e.contains("enrolled tokens, not sign-in"), "{args:?}: {e}");
+        assert_eq!(e.trim_end().lines().count(), 1, "{args:?}: {e}");
+        assert!(r.requests.is_empty(), "{args:?}");
+    }
+}
+
 // ------------------------------------------------------------ the pin itself
 
 fn pinned(host: &str, port: u16, c: &Cert) -> HttpTransport {

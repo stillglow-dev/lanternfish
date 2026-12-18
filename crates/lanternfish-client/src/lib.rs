@@ -207,7 +207,9 @@ fn run_login(argv: Vec<String>, sys: &mut dyn Sys, esc: &escape::Escaper) -> i32
         let cfg = auth::load_config(sys)?;
         let server = server_url(sys, cli.server.as_deref(), &cfg)?;
         if cfg.pin.is_some() {
-            return Err("client.toml pins the server's certificate (lfrg setup): this server uses enrolled tokens, not sign-in; run `lfrg setup` with the line your operator sent".into());
+            // Both writers of a pin save the token with it: `lfrg setup`
+            // (a team server's enrolled token) and a quick start's `up`.
+            return Err("client.toml pins the server's certificate, so there is nothing to sign in to: the token is already saved (by `lfrg setup`, or by a lanternfish quick start's `up`); try `lfrg whoami`. If it fails: on a team server, run `lfrg setup` again with the line your operator sent; on a quick start, `lanternfish-quickstart start` rewrites lfrg's files".into());
         }
         let ca = read_ca(cli.ca_file.as_deref().or(cfg.ca_file.as_deref()))?;
         let t = sys
