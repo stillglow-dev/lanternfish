@@ -43,19 +43,23 @@ The threat model is in
 - **rustup.** The toolchain is pinned in `rust-toolchain.toml`; rustup
   installs it the first time you run cargo in the checkout.
 - **git 2.46 or later.** The tests drive git directly (`LANTERNFISH_GIT`
-  names a specific binary; otherwise the first `git` on `PATH`).
+  names a specific binary; otherwise the first `git` on `PATH`). macOS's
+  own `/usr/bin/git` is older: `brew install git`.
 - **ripgrep and GNU grep.** The oracle tests compare the engine with them.
   They look for `/opt/homebrew/bin/rg` and `/opt/homebrew/bin/ggrep` (the
   macOS Homebrew paths: `brew install ripgrep grep`). Anywhere else, set
   `LANTERNFISH_RG` and `LANTERNFISH_GREP` to their paths.
-- **cargo-nextest 0.9.152, optional.** `cargo install cargo-nextest --locked
-  --version 0.9.152`. `scripts/gate.sh` uses it when it is there and says so
-  when it is not.
+- **cargo-nextest 0.9.152.** `cargo install cargo-nextest --locked
+  --version 0.9.152`. The per-crate command below uses it. `scripts/gate.sh`
+  also uses it when it is there, and says so when it is not.
 
-On a fresh Linux machine, `bash scripts/cloud-setup.sh` installs all of
-this: rustup with the pinned toolchain, cargo-nextest, and, as needed, git,
-ripgrep and GNU grep, which it links into `/opt/homebrew/bin` so the
-defaults above resolve.
+`bash scripts/cloud-setup.sh` is for a fresh, disposable Debian or Ubuntu
+machine, not your own laptop. It runs `sudo apt-get`, may add the git-core
+PPA (or build git from source), and, as root, creates `/opt/homebrew/bin`
+and links `rg` and `ggrep` there so the defaults above resolve. It also
+installs rustup with the pinned toolchain and cargo-nextest. On macOS it
+skips the apt and link steps, so install git, ripgrep and GNU grep with
+`brew install git ripgrep grep`.
 
 ## The three checks
 
@@ -69,9 +73,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-The three checks together take about 83 minutes on a GitHub runner; no
-figure is recorded for a laptop. While you work, `cargo nextest run -p
-<crate>` tests one crate. Run the whole set once before you send the change.
+A maintainer's full gate, which includes these three, takes about 83
+minutes on a GitHub runner; no figure is recorded for a laptop. While you
+work, `cargo nextest run -p <crate>` (or `cargo test -p <crate>`) tests one
+crate. Run the whole set once before you send the change.
 
 `scripts/gate.sh --plan` shows which of these a change needs, and what a
 maintainer's gate will run for it. The gate itself is described in

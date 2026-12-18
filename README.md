@@ -38,6 +38,8 @@ To read the script before you run it, see
   reference shape. Choose the container deployment
   ([§1.5](docs/operator-guide.md#15-from-the-quick-start-to-a-deployment))
   only if you run containers already.
+- For coding agents: [Agents](https://lanternfish.io/docs/agents) on the site,
+  and the instructions kit in [docs/agents/](docs/agents/).
 
 The quick start listens on 127.0.0.1 only, serves TLS with its own
 certificate, and uses one generated token that can read every repository it

@@ -1,16 +1,44 @@
 # Connecting an MCP client
 
-The server speaks MCP over Streamable HTTP (stateless) at `/mcp` on its query listener. A client needs two things:
-- the URL, for example `https://search.example.test/mcp`;
-- an `Authorization: Bearer <token>` header (operator guide §4 and §5).
+The server speaks MCP over Streamable HTTP (stateless) at `/mcp` on its query listener, for example `https://search.example.test/mcp`. Every tool is read-only.
 
-Every tool is read-only.
+Use `lfrg mcp` when you can: it keeps the token off the command line and checks the certificate. A client that cannot run it sends the URL and an `Authorization: Bearer <token>` header itself (operator guide §4 and §5).
+
+## The quick start
+
+The quick start (operator guide §1.0) serves TLS with its own self-signed certificate and makes a new sign-in token at every start. Agents connect to it through `lfrg mcp`, a stdio MCP server: `quickstart.sh` writes `lfrg`'s config with the certificate's pin and a token file bound to that server, and prints the line to add it:
+
+```bash
+claude mcp add lanternfish -- /absolute/path/to/lfrg mcp
+claude mcp list
+```
+
+`lfrg` connects only when the server's certificate is the pinned one, and sends nothing otherwise. After a new token, `lfrg mcp` reads the token file again at the first `401`; after a renewed certificate, restart the agent, which keeps the pin it started with. A client that starts stdio servers from a configuration file takes the same command: `{"command": "/absolute/path/to/lfrg", "args": ["mcp"]}`.
+
+Never set `NODE_TLS_REJECT_UNAUTHORIZED=0`, and never point `NODE_EXTRA_CA_CERTS` or `SSL_CERT_FILE` at the quick start's certificate: that would trust it for every connection the agent makes. `lfrg mcp` holds the pin for this server only.
+
+For yourself, on a Mac, `lfrg open` opens the web page in your browser through the same pinned connection and token, signed in, with no certificate warning (operator guide §1.0). It is for a person at a browser, not for agents: agents use `lfrg mcp`.
+
+## With OIDC
+
+The client must send a current access token whose audience the server accepts. Unless the operator set `auth.oidc.resource`, the server publishes no OAuth discovery metadata, so a client's built-in OAuth sign-in will not start by itself.
+
+Let `lfrg` do it. `lfrg login` finds the identity provider in one of two ways: the server publishes it (the operator set `auth.oidc.resource`), or you give the issuer, with `--issuer` or `issuer` in `client.toml`. Without either it stops and says the server uses static tokens. `lfrg` also needs its own public client at the provider: the device grant, or the authorization code with PKCE and the redirect `http://127.0.0.1:<any port>/callback`. Sign in once, then give your agent `lfrg mcp` as the server command:
+
+```bash
+lfrg login --server https://search.example.test --client-id <id your operator registered for lfrg>
+claude mcp add lanternfish -- /absolute/path/to/lfrg mcp
+```
+
+`lfrg mcp` sends the access token that `lfrg login` saved and, after a `401`, refreshes it once and tries again. If the refresh fails, run `lfrg login` again. A client test covers the saved login and its refresh under `lfrg mcp`, with a stand-in identity provider. `lfrg login` has run against Keycloak 26.5.2 with the device grant, and `lfrg` refreshed that saved login by itself on a later search. `lfrg mcp` has not been run against a real provider.
+
+Without `lfrg`, obtain the token from your identity provider and send it as the bearer header (operator guide §4.3 and §5).
+
+## With a static token, as a header
 
 **Keep the token out of files you commit.** Read it from an environment variable, here `LANTERNFISH_TOKEN`.
 
-## Claude Code
-
-From the operator guide, §5:
+`lfrg mcp` also works with a static token in a 0600 token file, and keeps it off the command line. To send the header yourself, from the operator guide, §5:
 
 ```bash
 claude mcp add --transport http lanternfish https://search.example.test/mcp \
@@ -34,39 +62,9 @@ To share the server entry with a team through a committed `.mcp.json`, reference
 }
 ```
 
-## The quick start
-
-The quick start (operator guide §1.0) serves TLS with its own self-signed certificate and makes a new sign-in token at every start. Agents connect to it through `lfrg mcp`, a stdio MCP server: `quickstart.sh` writes `lfrg`'s config with the certificate's pin and a token file bound to that server, and prints the line to add it:
-
-```bash
-claude mcp add lanternfish -- /absolute/path/to/lfrg mcp
-claude mcp list
-```
-
-`lfrg` connects only when the server's certificate is the pinned one, and sends nothing otherwise. After a new token, `lfrg mcp` reads the token file again at the first `401`; after a renewed certificate, restart the agent, which keeps the pin it started with. A client that starts stdio servers from a configuration file takes the same command: `{"command": "/absolute/path/to/lfrg", "args": ["mcp"]}`.
-
-Never set `NODE_TLS_REJECT_UNAUTHORIZED=0`, and never point `NODE_EXTRA_CA_CERTS` or `SSL_CERT_FILE` at the quick start's certificate: that would trust it for every connection the agent makes. `lfrg mcp` holds the pin for this server only.
-
-For yourself, on a Mac, `lfrg open` opens the web page in your browser through the same pinned connection and token, signed in, with no certificate warning (operator guide §1.0). It is for a person at a browser, not for agents: agents use `lfrg mcp`.
-
 ## Other clients
 
 Any client that supports Streamable HTTP servers with custom headers can connect: give it the `/mcp` URL and the bearer header. Configuration file names and keys differ between clients and change over time, so take them from your client's documentation. Then confirm that the client lists the tools (`search_code`, `glob`, `list_tree`, `read_file`, `list_refs`, `list_repos`, `compare_revisions`, `where_else`, `explain_query`).
-
-## With OIDC
-
-The client must send a current access token whose audience the server accepts. Unless the operator set `auth.oidc.resource`, the server publishes no OAuth discovery metadata, so a client's built-in OAuth sign-in will not start by itself.
-
-Let `lfrg` do it. `lfrg login` finds the identity provider in one of two ways: the server publishes it (the operator set `auth.oidc.resource`), or you give the issuer, with `--issuer` or `issuer` in `client.toml`. Without either it stops and says the server uses static tokens. `lfrg` also needs its own public client at the provider: the device grant, or the authorization code with PKCE and the redirect `http://127.0.0.1:<any port>/callback`. Sign in once, then give your agent `lfrg mcp` as the server command:
-
-```bash
-lfrg login --server https://search.example.test --client-id <id your operator registered for lfrg>
-claude mcp add lanternfish -- /absolute/path/to/lfrg mcp
-```
-
-`lfrg mcp` sends the access token that `lfrg login` saved and, after a `401`, refreshes it once and tries again. If the refresh fails, run `lfrg login` again. A client test covers the saved login and its refresh under `lfrg mcp`, with a stand-in identity provider. `lfrg login` has run against Keycloak 26.5.2 with the device grant, and `lfrg` refreshed that saved login by itself on a later search. `lfrg mcp` has not been run against a real provider.
-
-Without `lfrg`, obtain the token from your identity provider and send it as the bearer header (operator guide §4.3 and §5).
 
 ## Check without an agent
 
