@@ -6,6 +6,8 @@ Every key of the `lanternfish-daemon` TOML config (`crates/lanternfish-daemon/sr
 lanternfish-daemon check-config --config /etc/lanternfish/lanternfish.toml
 ```
 
+Run it as the user the daemon runs as, never as root: as root it can pass a config whose secrets the daemon cannot read. Under systemd the unit runs it as that user before every start; `journalctl -u lanternfish` shows a refusal ([operator guide §1.2](operator-guide.md#12-systemd-the-reference-shape)).
+
 **Rules that hold everywhere:**
 - **Unknown keys are errors** at every level, so a typo fails `check-config`, never silently.
 - **Secrets are handles, never values.** A secret is `"file:/abs/path"` (preferred) or `"env:NAME"`. A secret file must be a regular file owned by the daemon's user or root, with no group or other permission bits (`0600` or `0400`; group read only with `[secrets] allow_group_read`). Every directory on its path, and on the path of any symlink it goes through, must be owned by the daemon's user or root and not writable by group or others, unless it is sticky (like `/tmp`) and the entry in it is owned by the daemon's user or root. The file is checked again at every read, and a file swapped between the check and the read is refused. The token file of static mode and `[serve.tls] key_file` are checked the same way. Certificates and CA bundles (`cert_file`, `client_ca_file`, both `ca_file` keys) follow the same owner and directory rules, and may be readable by anyone but writable only by their owner.

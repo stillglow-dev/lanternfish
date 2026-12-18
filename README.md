@@ -2,8 +2,7 @@
 
 Open-source code search for organisations with code on more than one host
 (Bitbucket Cloud, GitLab, Gerrit, plain git, not only GitHub). It indexes
-every branch and tag, syncs permissions from the code host, and tells you
-when an answer is partial.
+every branch and tag and syncs permissions from the code host.
 
 An answer is never shorter than what the engine found without saying so:
 anything not searched is disclosed (`complete: false`, with the skipped

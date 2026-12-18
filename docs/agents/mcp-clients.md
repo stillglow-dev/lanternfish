@@ -6,7 +6,7 @@ Use `lfrg mcp` when you can: it keeps the token off the command line and checks 
 
 ## The quick start
 
-The quick start (operator guide §1.0) serves TLS with its own self-signed certificate and makes a new sign-in token at every start. Agents connect to it through `lfrg mcp`, a stdio MCP server: `quickstart.sh` writes `lfrg`'s config with the certificate's pin and a token file bound to that server, and prints the line to add it, with `lfrg`'s full path. This line does the same:
+The quick start (operator guide §1.0) serves TLS with its own self-signed certificate and makes a new sign-in token at every start. Agents connect to it through `lfrg mcp`, a stdio MCP server: `quickstart.sh` writes `lfrg`'s config with the certificate's pin and a token file bound to that server, and prints the line to add it, with `lfrg`'s full path. Run that line as printed. When `lfrg` already had a `client.toml` that `up` did not write, or this machine has more than one quick start, the line sets `XDG_CONFIG_HOME` and names the server `lanternfish-<project>`: without that, the agent would read another server's settings. Otherwise this line does the same:
 
 ```bash
 claude mcp add lanternfish -- "$(command -v lfrg)" mcp
@@ -15,7 +15,7 @@ claude mcp list
 
 `"$(command -v lfrg)"` puts in `lfrg`'s full path, wherever the installer or Homebrew put it, and Claude Code stores that path: it may start its servers without your shell's `PATH`. If `command -v lfrg` prints nothing, put `lfrg`'s folder on your `PATH` first.
 
-`lfrg` connects only when the server's certificate is the pinned one, and sends nothing otherwise. After a new token, `lfrg mcp` reads the token file again at the first `401`; after a renewed certificate, restart the agent, which keeps the pin it started with. A client that starts stdio servers from a configuration file takes the same command, with the path `command -v lfrg` prints: `{"command": "<that path>", "args": ["mcp"]}`.
+`lfrg` connects only when the server's certificate is the pinned one, and sends nothing otherwise. After a new token, `lfrg mcp` reads the token file again at the first `401`; after a renewed certificate, restart the agent, which keeps the pin it started with. A client that starts stdio servers from a configuration file takes the same command, with the path `command -v lfrg` prints: `{"command": "<that path>", "args": ["mcp"]}`, plus `XDG_CONFIG_HOME` in its environment when the printed line sets it.
 
 Never set `NODE_TLS_REJECT_UNAUTHORIZED=0`, and never point `NODE_EXTRA_CA_CERTS` or `SSL_CERT_FILE` at the quick start's certificate: that would trust it for every connection the agent makes. `lfrg mcp` holds the pin for this server only.
 
@@ -40,7 +40,7 @@ Without `lfrg`, obtain the token from your identity provider and send it as the 
 
 ## With a static token
 
-Use `lfrg mcp` here too. The first two lines save the token in a file only you can read and name the server and that file in `client.toml` (this replaces any `client.toml` you have). The second waits: paste the token, press Enter, then Ctrl-D.
+Use `lfrg mcp` here too. The first command names the server and the token file in `client.toml` (this replaces any `client.toml` you have). The second saves the token in a file only you can read: it waits for you to paste the token, press Enter, then Ctrl-D.
 
 ```bash
 (umask 077 && mkdir -p ~/.config/lanternfish &&
