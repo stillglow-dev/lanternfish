@@ -481,7 +481,7 @@ Point `data_dir` at a `0700` subdirectory of the data volume (an `fsGroup` volum
 - process A: `roles = ["sync", "index"]`, with the `[[host]]` credentials;
 - process B: `roles = ["serve"]`, with `[auth]` and the same `[[host]]` ids (it needs them for display and staleness; its `sync_identity` may be omitted).
 
-`roles` is a top-level key: write it above the first `[section]` of the file, or TOML puts it in that section and the config is refused.
+`roles` is a top-level key: write it above the first `[section]` of the file. Written lower, TOML puts it in the section above it and the config is refused.
 
 Each process gets its own `[ops]` listener on its own port. Every process holds a shared lock on `data_dir/.lock` while it runs, so `restore` (§7) refuses until **all** of them are stopped. A process with the `sync` role also holds `data_dir/.lock-sync`, and one with the `index` role `data_dir/.lock-index`, exclusively: a second sync (or index) process on the same `data_dir` refuses to start with `... is held: another lanternfish-daemon process with the sync role runs on this data_dir`. Two sync processes with different configs would keep re-asserting links and grants the other one's operator removed. The supported layouts are unaffected: `sync`+`index` with `serve`, `sync` / `index` / `serve` as three processes, and any number of serve-only processes. This shape is supported but not the default; one process with every role is simpler.
 
