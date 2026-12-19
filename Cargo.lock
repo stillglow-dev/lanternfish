@@ -925,6 +925,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "lanternfish-content-bench"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "lanternfish-core",
+ "lanternfish-index",
+ "lz4_flex",
+ "rand 0.9.5",
+ "rand_chacha",
+ "rayon",
+ "regex",
+ "serde_json",
+ "zstd",
+]
+
+[[package]]
 name = "lanternfish-core"
 version = "0.2.0"
 dependencies = [
@@ -1203,6 +1220,12 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "lz4_flex"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
 
 [[package]]
 name = "matchit"

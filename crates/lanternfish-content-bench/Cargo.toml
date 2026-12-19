@@ -1,0 +1,28 @@
+[package]
+name = "lanternfish-content-bench"
+description = "Measurement tool: stored size, build cost and read cost of candidate formats for indexed file contents. Not shipped; nothing depends on it."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "content-bench"
+path = "src/main.rs"
+
+[dependencies]
+lanternfish-core = { workspace = true }
+lanternfish-index = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+serde_json = { workspace = true }
+rayon = { workspace = true }
+rand = { workspace = true }
+rand_chacha = { workspace = true }
+regex = { workspace = true }
+zstd = { workspace = true }
+lz4_flex = { workspace = true }
+
+[lints]
+workspace = true

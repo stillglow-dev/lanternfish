@@ -14,6 +14,7 @@ members = [
     "crates/lanternfish-daemon",
     "crates/lanternfish-nav",
     "crates/lanternfish-client",
+    "crates/lanternfish-content-bench",
 ]
 
 [workspace.package]
@@ -58,6 +59,9 @@ hdrhistogram = "7"
 tempfile = "3"
 blake3 = "1"
 zstd = "0.13"
+# content-compression measurement tool only (crates/lanternfish-content-bench,
+# which nothing depends on): LZ4 block format. MIT; exact pin; block API only.
+lz4_flex = { version = "=0.14.2", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
 # depgraph lane: SQLite graph store (coordinated change, see design notes, not published).
 rusqlite = { version = "0.40", features = ["bundled"] }
 # server lane: HTTP/JSON and MCP transports (design notes, not published).
