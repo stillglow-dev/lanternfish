@@ -1,8 +1,8 @@
 # lanternfish
 
 Open-source code search for organisations with code on more than one host
-(Bitbucket Cloud, GitLab, Gerrit, plain git, not only GitHub). It indexes
-every branch and tag and syncs permissions from the code host.
+(Bitbucket Cloud, self-managed GitLab, Gerrit, plain git, not only GitHub).
+It indexes every branch and tag and syncs permissions from the code host.
 
 An answer is never shorter than what the engine found without saying so:
 anything not searched is disclosed (`complete: false`, with the skipped
@@ -13,8 +13,8 @@ and `lfrg` is an rg-compatible client. The code is Apache-2.0.
 ## Quick start
 
 On a Mac with Apple silicon, or on Linux (x86-64 or arm64), with Docker
-(Docker Desktop, or Docker Engine 28.0 or later, with Compose 2.20.2 or
-later):
+(Docker Desktop, or Docker Engine 28.0 or later that you can use without
+sudo, with Compose 2.20.2 or later):
 
 ```bash
 curl -fsSL https://lanternfish.io/install.sh | sh -s -- --try ~/code
