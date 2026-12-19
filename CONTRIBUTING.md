@@ -51,7 +51,9 @@ The threat model is in
 - **ripgrep and GNU grep.** The oracle tests compare the engine with them.
   They look for `/opt/homebrew/bin/rg` and `/opt/homebrew/bin/ggrep` (the
   macOS Homebrew paths: `brew install ripgrep grep`). Anywhere else, set
-  `LANTERNFISH_RG` and `LANTERNFISH_GREP` to their paths.
+  `LANTERNFISH_RG` and `LANTERNFISH_GREP` to their paths. On Debian or
+  Ubuntu: `sudo apt install ripgrep`, then
+  `export LANTERNFISH_RG=/usr/bin/rg LANTERNFISH_GREP=/usr/bin/grep`.
 - **cargo-nextest 0.9.152.** `cargo install cargo-nextest --locked
   --version 0.9.152`. The per-crate command below uses it. `scripts/gate.sh`
   also uses it when it is there, and says so when it is not.
