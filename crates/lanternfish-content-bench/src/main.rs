@@ -150,6 +150,22 @@ impl<'a> Docs<'a> {
         self.idx.content(d)
     }
 
+    /// Bytes per primary repo, by repo id, of `bytes(doc)`.
+    fn per_repo(&self, bytes: impl Fn(u32) -> u64) -> Value {
+        let repos = &self.idx.meta().repos;
+        let mut v = vec![0u64; repos.len()];
+        for d in 0..self.n {
+            v[self.key[d as usize].0 as usize] += bytes(d);
+        }
+        Value::Object(
+            repos
+                .iter()
+                .cloned()
+                .zip(v.into_iter().map(Value::from))
+                .collect(),
+        )
+    }
+
     /// Docs grouped by repo, ordered by (path, doc) or by doc.
     fn ordered(&self, by_path: bool) -> Vec<u32> {
         let mut v: Vec<u32> = (0..self.n).collect();
@@ -619,6 +635,10 @@ fn build_per_doc(
         builds: vec![elapsed],
         ..Default::default()
     };
+    b.extra.insert(
+        "per_repo_doc_bytes".into(),
+        docs.per_repo(|d| u64::from(loc[d as usize].clen)),
+    );
     if !dicts.is_empty() {
         b.extra.insert("dict_bytes".into(), json!(dict_bytes));
     }
@@ -704,6 +724,19 @@ fn build_blocks(
         ..Default::default()
     };
     b.extra.insert("blocks".into(), json!(blocks.len()));
+    // A block's bytes are charged to its docs in proportion to their length.
+    b.extra.insert(
+        "per_repo_doc_bytes".into(),
+        docs.per_repo(|d| {
+            let (blk, _, len) = doc[d as usize];
+            let l = blocks[blk as usize];
+            if l.rlen == 0 {
+                0
+            } else {
+                u64::from(l.clen) * u64::from(len) / u64::from(l.rlen)
+            }
+        }),
+    );
     Ok((
         Blocks {
             name,
@@ -795,6 +828,10 @@ fn build_delta(docs: &Docs<'_>, depth: usize, level: i32, path: &Path) -> Result
         ..Default::default()
     };
     b.extra.insert("chains".into(), json!(chains.len()));
+    b.extra.insert(
+        "per_repo_doc_bytes".into(),
+        docs.per_repo(|d| u64::from(loc[d as usize].clen)),
+    );
     Ok((
         Delta {
             name: format!("delta-d{depth}-z{level}"),
@@ -1257,22 +1294,24 @@ fn main() -> Result<()> {
             }),
         ));
     }
-    for (by_path, block) in [
-        (true, 64 << 10),
-        (true, 1 << 20),
-        (false, 64 << 10),
-        (false, 1 << 20),
+    for (by_path, block, level) in [
+        (true, 64 << 10, 3),
+        (true, 256 << 10, 3),
+        (true, 1 << 20, 3),
+        (true, 1 << 20, 9),
+        (false, 64 << 10, 3),
+        (false, 1 << 20, 3),
     ] {
         let docs = &docs;
         let name = format!(
-            "blk-{}-{}k-z3",
+            "blk-{}-{}k-z{level}",
             if by_path { "path" } else { "doc" },
             block >> 10
         );
         builders.push((
             name,
             Box::new(move |p: &Path| {
-                let (s, b) = build_blocks(docs, by_path, block, 3, p)?;
+                let (s, b) = build_blocks(docs, by_path, block, level, p)?;
                 Ok((Box::new(s) as Box<dyn Store>, b))
             }),
         ));
@@ -1500,6 +1539,7 @@ fn main() -> Result<()> {
     let report = json!({
         "docs": docs.n,
         "raw_bytes": docs.raw_bytes,
+        "per_repo_raw_bytes": docs.per_repo(|d| idx.content_len(d).unwrap_or(0)),
         "repos": idx.meta().repos,
         "threads": threads,
         "passes": a.passes,
