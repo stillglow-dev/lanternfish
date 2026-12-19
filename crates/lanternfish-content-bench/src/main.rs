@@ -37,7 +37,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -104,6 +104,14 @@ struct Args {
     /// Only formats whose name contains one of these (default: all).
     #[arg(long)]
     only: Vec<String>,
+    /// Write every zstd frame with its content checksum (checked on every
+    /// decode).
+    #[arg(long)]
+    checksum: bool,
+    /// Exhaustive reads visit candidates in doc-id order, as the engine's
+    /// non-streaming exhaustive search does, instead of storage order.
+    #[arg(long)]
+    no_reorder: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -512,10 +520,19 @@ fn zstd_compress(cctx: &mut CCtx<'_>, src: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// `--checksum`: zstd frames carry their content checksum.
+static CHECKSUM: AtomicBool = AtomicBool::new(false);
+/// `--no-reorder`: exhaustive reads stay in doc-id order.
+static NO_REORDER: AtomicBool = AtomicBool::new(false);
+
 fn zstd_cctx(level: i32) -> Result<CCtx<'static>> {
     let mut c = CCtx::create();
     c.set_parameter(zstd_safe::CParameter::CompressionLevel(level))
         .map_err(zerr)?;
+    c.set_parameter(zstd_safe::CParameter::ChecksumFlag(
+        CHECKSUM.load(Ordering::Relaxed),
+    ))
+    .map_err(zerr)?;
     Ok(c)
 }
 
@@ -1174,7 +1191,7 @@ fn run_query(
     pool.install(|| -> Result<QueryRun> {
         let started = Instant::now();
         let mut cache = Cache::default();
-        if !rs.topk && s.reorders() {
+        if !rs.topk && s.reorders() && !NO_REORDER.load(Ordering::Relaxed) {
             // Exhaustive answers are sorted after verification, so an
             // exhaustive read may visit its docs in storage order.
             let mut docs = rs.docs.clone();
@@ -1234,6 +1251,8 @@ fn heavy_lock_held() -> bool {
 
 fn main() -> Result<()> {
     let a = Args::parse();
+    CHECKSUM.store(a.checksum, Ordering::Relaxed);
+    NO_REORDER.store(a.no_reorder, Ordering::Relaxed);
     std::fs::create_dir_all(&a.work)?;
     let threads = a.threads.unwrap_or_else(|| {
         std::thread::available_parallelism()
@@ -1544,6 +1563,8 @@ fn main() -> Result<()> {
         "threads": threads,
         "passes": a.passes,
         "git_passes": a.git_passes,
+        "checksum": a.checksum,
+        "no_reorder": a.no_reorder,
         "requested_bytes_per_pass": requested,
         "formats": formats,
         "pass_log": pass_log,
