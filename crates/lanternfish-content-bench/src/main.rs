@@ -29,6 +29,10 @@
 //! and sum them) or "verify" (produce the bytes and run the engine's
 //! verifier over them), single-threaded and on a parallel pool.
 //!
+//! `content-bench served` (module [`served`]) times block layouts in the
+//! server's own verify loop instead, and checks that a reader's block reads
+//! do not depend on content it cannot see.
+//!
 //! Nothing here is used by the engine; it only reads the index and the
 //! mirrors.
 
@@ -52,6 +56,8 @@ use rand_chacha::ChaCha8Rng;
 use rayon::prelude::*;
 use serde_json::{Value, json};
 use zstd::zstd_safe::{self, CCtx, CDict, DCtx, DDict};
+
+mod served;
 
 /// The engine's exhaustive verification batch.
 const EXHAUSTIVE_CHUNK: usize = 4096;
@@ -1250,6 +1256,15 @@ fn heavy_lock_held() -> bool {
 }
 
 fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("served") {
+        let a = served::ServedArgs::parse_from(
+            std::env::args()
+                .enumerate()
+                .filter(|(i, _)| *i != 1)
+                .map(|(_, s)| s),
+        );
+        return served::main(a);
+    }
     let a = Args::parse();
     CHECKSUM.store(a.checksum, Ordering::Relaxed);
     NO_REORDER.store(a.no_reorder, Ordering::Relaxed);

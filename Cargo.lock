@@ -929,6 +929,7 @@ name = "lanternfish-content-bench"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "blake3",
  "clap",
  "lanternfish-core",
  "lanternfish-index",
@@ -937,6 +938,7 @@ dependencies = [
  "rand_chacha",
  "rayon",
  "regex",
+ "roaring",
  "serde_json",
  "zstd",
 ]

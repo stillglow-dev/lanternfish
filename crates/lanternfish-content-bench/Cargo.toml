@@ -23,6 +23,8 @@ rand_chacha = { workspace = true }
 regex = { workspace = true }
 zstd = { workspace = true }
 lz4_flex = { workspace = true }
+roaring = { workspace = true }
+blake3 = { workspace = true }
 
 [lints]
 workspace = true
