@@ -53,12 +53,12 @@ use zstd::zstd_safe::{self, CCtx, DCtx};
 use crate::{load_sampled, loadavg, ms, quantile, zerr};
 
 /// The server's group key: (ref rank, path rank).
-type Key = (u32, u32);
+pub(super) type Key = (u32, u32);
 
 /// The interactive verify cap (`Budgets::default().verify_bytes_interactive`).
-const VERIFY_CAP: u64 = 1 << 30;
+pub(super) const VERIFY_CAP: u64 = 1 << 30;
 /// The interactive wall budget (`Budgets::default().wall_interactive`).
-const WALL: Duration = Duration::from_secs(10);
+pub(super) const WALL: Duration = Duration::from_secs(10);
 /// Block input size.
 const BLOCK: usize = 1 << 20;
 /// Size-scaled variant: a block of at least this much input closes at
@@ -107,23 +107,23 @@ pub struct ServedArgs {
 // ---------------------------------------------------------------------------
 // What the layouts and readers see.
 
-struct World<'g> {
-    g: &'g Generation,
-    n: u32,
+pub(super) struct World<'g> {
+    pub(super) g: &'g Generation,
+    pub(super) n: u32,
     /// Per doc: its occurrences (live ref, path id).
-    occ: Vec<Vec<(u32, u32)>>,
-    len: Vec<u32>,
-    blob: Vec<&'g str>,
-    path_rank: Vec<u32>,
+    pub(super) occ: Vec<Vec<(u32, u32)>>,
+    pub(super) len: Vec<u32>,
+    pub(super) blob: Vec<&'g str>,
+    pub(super) path_rank: Vec<u32>,
     /// Per live ref.
-    ref_repo: Vec<u32>,
-    ref_class: Vec<u32>,
-    ref_rank: Vec<u32>,
-    repos: Vec<String>,
-    classes: u32,
+    pub(super) ref_repo: Vec<u32>,
+    pub(super) ref_class: Vec<u32>,
+    pub(super) ref_rank: Vec<u32>,
+    pub(super) repos: Vec<String>,
+    pub(super) classes: u32,
 }
 
-fn fnv(s: &str) -> u64 {
+pub(super) fn fnv(s: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in s.bytes() {
         h ^= u64::from(b);
@@ -133,7 +133,7 @@ fn fnv(s: &str) -> u64 {
 }
 
 impl<'g> World<'g> {
-    fn new(g: &'g Generation, classes: u32) -> Result<Self> {
+    pub(super) fn new(g: &'g Generation, classes: u32) -> Result<Self> {
         let n = g.n_docs();
         let mut repos: Vec<String> = g.live_refs().iter().map(|r| r.repo.clone()).collect();
         repos.sort();
@@ -181,11 +181,11 @@ impl<'g> World<'g> {
         })
     }
 
-    fn content(&self, d: u32) -> Result<&'g [u8]> {
+    pub(super) fn content(&self, d: u32) -> Result<&'g [u8]> {
         self.g.content(d)
     }
 
-    fn copy_key(&self, how: CopyBy, r: u32) -> u32 {
+    pub(super) fn copy_key(&self, how: CopyBy, r: u32) -> u32 {
         match how {
             CopyBy::One => 0,
             CopyBy::Repo => self.ref_repo[r as usize],
@@ -196,7 +196,7 @@ impl<'g> World<'g> {
     }
 
     /// Docs shared by repositories in `mask` and outside it.
-    fn crossing(&self, mask: u32) -> usize {
+    pub(super) fn crossing(&self, mask: u32) -> usize {
         (0..self.n as usize)
             .filter(|&d| {
                 let (mut a, mut b) = (false, false);
@@ -220,7 +220,7 @@ impl<'g> World<'g> {
 /// or one per (repository, ref class); a reader takes the copy of its doc's
 /// smallest visible occurrence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CopyBy {
+pub(super) enum CopyBy {
     One,
     Repo,
     RepoClass,
@@ -561,13 +561,13 @@ impl Cache {
 // ---------------------------------------------------------------------------
 // Principals, queries and the served loop.
 
-struct Principal {
-    name: String,
-    refs: RoaringBitmap,
-    present: Vec<bool>,
+pub(super) struct Principal {
+    pub(super) name: String,
+    pub(super) refs: RoaringBitmap,
+    pub(super) present: Vec<bool>,
 }
 
-fn principal(w: &World<'_>, name: &str, keep: impl Fn(u32) -> bool) -> Principal {
+pub(super) fn principal(w: &World<'_>, name: &str, keep: impl Fn(u32) -> bool) -> Principal {
     let n = w.ref_repo.len() as u32;
     let refs: RoaringBitmap = (0..n).filter(|&r| keep(r)).collect();
     let present = (0..n).map(|r| refs.contains(r)).collect();
@@ -579,23 +579,23 @@ fn principal(w: &World<'_>, name: &str, keep: impl Fn(u32) -> bool) -> Principal
 }
 
 /// One doc of the served order.
-struct Entry {
-    doc: u32,
-    min_key: Key,
-    min_ref: u32,
-    keys: Vec<Key>,
-    len: u64,
+pub(super) struct Entry {
+    pub(super) doc: u32,
+    pub(super) min_key: Key,
+    pub(super) min_ref: u32,
+    pub(super) keys: Vec<Key>,
+    pub(super) len: u64,
 }
 
-struct Prepared {
-    k: Option<usize>,
-    order: Vec<Entry>,
+pub(super) struct Prepared {
+    pub(super) k: Option<usize>,
+    pub(super) order: Vec<Entry>,
 }
 
 /// `candidates()` of core.rs (2291-2335) for one positive atom: V = C ∩
 /// VB(P), each doc keyed by its visible occurrences, sorted by its smallest
 /// key. No path or repo filters.
-fn prepare(
+pub(super) fn prepare(
     w: &World<'_>,
     p: &Principal,
     cands: Option<&[u32]>,
@@ -726,7 +726,12 @@ fn serve(
 
 /// Queries cut from identifiers of random docs of `pool` (the mix of the
 /// first lane's `generate`).
-fn generate(w: &World<'_>, pool: &[u32], n: usize, rng: &mut ChaCha8Rng) -> Result<Vec<Query>> {
+pub(super) fn generate(
+    w: &World<'_>,
+    pool: &[u32],
+    n: usize,
+    rng: &mut ChaCha8Rng,
+) -> Result<Vec<Query>> {
     let ident = regex::bytes::Regex::new(r"[A-Za-z_][A-Za-z0-9_]{5,39}")?;
     let mut out = Vec::new();
     let mut tries = 0;
@@ -778,7 +783,7 @@ fn frame_median(l: &Layout) -> f64 {
     quantile(&v, 0.5)
 }
 
-fn dist(v: &mut [f64]) -> Value {
+pub(super) fn dist(v: &mut [f64]) -> Value {
     v.sort_by(f64::total_cmp);
     json!({
         "n": v.len(),

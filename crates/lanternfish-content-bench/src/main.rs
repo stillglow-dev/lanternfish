@@ -32,6 +32,8 @@
 //! `content-bench served` (module [`served`]) times block layouts in the
 //! server's own verify loop instead, and checks that a reader's block reads
 //! do not depend on content it cannot see.
+//! `content-bench served-doc` (module [`perdoc`]) does the same for one
+//! compressed frame per document.
 //!
 //! Nothing here is used by the engine; it only reads the index and the
 //! mirrors.
@@ -57,6 +59,7 @@ use rayon::prelude::*;
 use serde_json::{Value, json};
 use zstd::zstd_safe::{self, CCtx, CDict, DCtx, DDict};
 
+mod perdoc;
 mod served;
 
 /// The engine's exhaustive verification batch.
@@ -1264,6 +1267,15 @@ fn main() -> Result<()> {
                 .map(|(_, s)| s),
         );
         return served::main(a);
+    }
+    if std::env::args().nth(1).as_deref() == Some("served-doc") {
+        let a = perdoc::DocArgs::parse_from(
+            std::env::args()
+                .enumerate()
+                .filter(|(i, _)| *i != 1)
+                .map(|(_, s)| s),
+        );
+        return perdoc::main(a);
     }
     let a = Args::parse();
     CHECKSUM.store(a.checksum, Ordering::Relaxed);
