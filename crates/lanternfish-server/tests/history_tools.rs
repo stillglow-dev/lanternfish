@@ -1581,23 +1581,76 @@ fn shape_merge_reverts_main(g: &Mini) -> LineCase {
     }
 }
 
-/// A seeded merge DAG over `f` (about 8 lines, every line's text unique in
-/// the repo, so no diff is ambiguous) and `g` (changed alone, so some sides
-/// never touch `f`). Branches fork from any tip; a merge takes its first
-/// parent's `f`, its second's, or either with an evil edit; every branch
-/// is merged into main at the end.
+/// R156 review M1: two commits, no merge, with repeated lines. Git can
+/// align the child's two inserted lines at 4-5 (with the indent heuristic,
+/// as `diff-tree` and blame do by default here) or at 6-7 (without it, as
+/// `log -L` always does). Lines 4-5 then come from `child` under the first
+/// and from `root` under the second, so an oracle that diffs with the
+/// heuristic disagrees with `log -L` with no merge at all.
+fn shape_dup_lines_linear(g: &Mini) -> LineCase {
+    let root = g.commit(
+        &g.tree(&[("f", b"t1\n\n\nb\na\nreturn 0;\nx\nb\nt9\nt4\n")]),
+        &[],
+        1,
+    );
+    let t = g.tree(&[("f", b"\nt8\n\nb\na\nb\na\nreturn 0;\nx\n{\nt4\n")]);
+    let child = g.commit(&t, &[&root], 2);
+    LineCase {
+        ids: named(&[("root", &root), ("child", &child)]),
+        tip: child,
+        tree: t,
+        path: "f",
+        start: 4,
+        end: 5,
+    }
+}
+
+/// How a seed shapes its DAG ([`shape_generated`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GenMode {
+    /// Every line's text unique in the repo, two-parent merges, one root:
+    /// the first generator, its seeds' DAGs kept as they were.
+    Unique,
+    /// Unique lines, plus octopus merges and a second, unrelated root.
+    Shapes,
+    /// As `Shapes`, with about half the lines drawn from a small pool of
+    /// common ones (blank, braces, indented), so diffs have more than one
+    /// valid alignment (review M1).
+    Dup,
+}
+
+/// The seeds of the generated cases, by mode. Seeds below 40 are the first
+/// generator's and draw exactly what they drew before.
+fn gen_mode(seed: u64) -> GenMode {
+    match seed {
+        0..40 => GenMode::Unique,
+        40..60 => GenMode::Shapes,
+        _ => GenMode::Dup,
+    }
+}
+
+/// A seeded merge DAG over `f` (about 8 lines) and `g` (changed alone, so
+/// some sides never touch `f`). Branches fork from any tip; a merge takes
+/// one parent's `f`, or one with an evil edit; every branch is merged into
+/// main at the end. [`gen_mode`] says whether lines repeat and whether
+/// there are octopus merges and a second root.
 fn shape_generated(g: &Mini, seed: u64) -> LineCase {
     use rand::{Rng, SeedableRng};
     struct Gen<'a> {
         g: &'a Mini,
         rng: rand_chacha::ChaCha8Rng,
         seed: u64,
+        mode: GenMode,
         fresh: u32,
         n: i64,
         ids: Vec<(String, String)>,
     }
+    const POOL: [&str; 7] = ["", "}", "{", "    return 0;", "    x", "b", "a"];
     impl Gen<'_> {
         fn line(&mut self) -> String {
+            if self.mode == GenMode::Dup && self.rng.random_bool(0.5) {
+                return POOL[self.rng.random_range(0..POOL.len())].to_owned();
+            }
             self.fresh += 1;
             format!("s{}_t{}", self.seed, self.fresh)
         }
@@ -1638,12 +1691,19 @@ fn shape_generated(g: &Mini, seed: u64) -> LineCase {
         g,
         rng: rand_chacha::ChaCha8Rng::seed_from_u64(seed),
         seed,
+        mode: gen_mode(seed),
         fresh: 0,
         n: 0,
         ids: Vec::new(),
     };
     let f0: Vec<String> = (0..8).map(|_| x.line()).collect();
     let mut tips: Vec<Tip> = vec![x.commit(&f0, 0, &[])];
+    let extra = x.mode != GenMode::Unique;
+    if extra && x.rng.random_bool(0.5) {
+        // A second root with its own `f`, merged in like any branch.
+        let f1: Vec<String> = (0..6).map(|_| x.line()).collect();
+        tips.push(x.commit(&f1, 0, &[]));
+    }
     let mut gv = 0;
     for _ in 0..x.rng.random_range(10..=18) {
         let roll = x.rng.random_range(0..10);
@@ -1662,12 +1722,27 @@ fn shape_generated(g: &Mini, seed: u64) -> LineCase {
             if p1.0 == p2.0 {
                 continue;
             }
-            let mut f = if x.rng.random_bool(0.5) { p1.2 } else { p2.2 };
+            // An octopus: a third parent, distinct from the other two.
+            let p3 = if extra && tips.len() > 2 && x.rng.random_bool(0.3) {
+                let t = tips[x.rng.random_range(0..tips.len())].clone();
+                Some(t).filter(|t| t.0 != p1.0 && t.0 != p2.0)
+            } else {
+                None
+            };
+            let mut f = match &p3 {
+                None if x.rng.random_bool(0.5) => p1.2.clone(),
+                None => p2.2.clone(),
+                Some(p3) => [&p1.2, &p2.2, &p3.2][x.rng.random_range(0..3)].clone(),
+            };
             if x.rng.random_bool(0.25) {
                 x.edit(&mut f);
             }
             gv += 1;
-            tips[b] = x.commit(&f, gv, &[&p1.0, &p2.0]);
+            let mut parents = vec![p1.0.as_str(), p2.0.as_str()];
+            if let Some(p3) = &p3 {
+                parents.push(&p3.0);
+            }
+            tips[b] = x.commit(&f, gv, &parents);
             continue;
         }
         let (id, _, mut f, mut v) = tips[b].clone();
@@ -1705,8 +1780,8 @@ fn shape_generated(g: &Mini, seed: u64) -> LineCase {
     }
 }
 
-/// The seeds of the generated cases.
-const ORACLE_SEEDS: std::ops::Range<u64> = 0..40;
+/// The seeds of the generated cases (see [`gen_mode`]).
+const ORACLE_SEEDS: std::ops::Range<u64> = 0..100;
 
 /// What the product listed for a range, every page followed.
 struct LinePages {
@@ -1714,6 +1789,8 @@ struct LinePages {
     merges: BTreeSet<String>,
     /// Each page's `merge_side_history` entries.
     side: Vec<Vec<Value>>,
+    /// Each page's `complete`.
+    complete: Vec<bool>,
 }
 
 fn line_pages(core: &Core, args: &Value) -> LinePages {
@@ -1723,6 +1800,7 @@ fn line_pages(core: &Core, args: &Value) -> LinePages {
         commits: BTreeSet::new(),
         merges: BTreeSet::new(),
         side: Vec::new(),
+        complete: Vec::new(),
     };
     loop {
         let v = call(core, "bob", "line_history", &a);
@@ -1735,6 +1813,7 @@ fn line_pages(core: &Core, args: &Value) -> LinePages {
             }
         }
         out.side.push(side_entries(&v));
+        out.complete.push(ok(&v)["complete"] == json!(true));
         match ok(&v)["results"]["cursor"].as_str() {
             Some(c) => a["cursor"] = json!(c),
             None => return out,
@@ -1745,22 +1824,35 @@ fn line_pages(core: &Core, args: &Value) -> LinePages {
 /// A named builder of a fixed line-history case.
 type CaseBuilder = (&'static str, fn(&Mini) -> LineCase);
 
-/// Every oracle case: R123's three shapes, then the generated ones.
-fn oracle_cases(mut each: impl FnMut(&str, &Mini, &LineCase)) {
-    let fixed: [CaseBuilder; 3] = [
+/// Every oracle case: R123's three shapes and review M1's linear
+/// repeated-line case (mode `None`), then the generated ones.
+fn oracle_cases(mut each: impl FnMut(&str, Option<GenMode>, &Mini, &LineCase)) {
+    let fixed: [CaseBuilder; 4] = [
         ("side_same_change", shape_side_same_change),
         ("merge_keeps_side", shape_merge_keeps_side),
         ("merge_reverts_main", shape_merge_reverts_main),
+        ("dup_lines_linear", shape_dup_lines_linear),
     ];
     for (name, build) in fixed {
         let g = Mini::new();
         let sh = build(&g);
-        each(name, &g, &sh);
+        each(name, None, &g, &sh);
     }
     for seed in ORACLE_SEEDS {
         let g = Mini::new();
         let sh = shape_generated(&g, seed);
-        each(&format!("seed {seed}"), &g, &sh);
+        each(&format!("seed {seed}"), Some(gen_mode(seed)), &g, &sh);
+    }
+}
+
+/// Per-kind tallies printed by the oracle tests (`--nocapture`).
+#[derive(Default)]
+struct Tally(std::collections::BTreeMap<String, [u32; 4]>);
+
+impl Tally {
+    fn add(&mut self, mode: Option<GenMode>, i: usize) {
+        let k = mode.map_or_else(|| "fixed".to_owned(), |m| format!("{m:?}"));
+        self.0.entry(k).or_default()[i] += 1;
     }
 }
 
@@ -1770,25 +1862,54 @@ fn oracle_of(g: &Mini, sh: &LineCase) -> lanternfish_oracle::history::OLineHisto
         .unwrap()
 }
 
+/// Whether some child-to-parent diff of the case's file aligns
+/// differently with git's indent heuristic than without it: the case has
+/// repeated lines that git can place more than one way (review M1).
+fn alignment_varies(g: &Mini, sh: &LineCase) -> bool {
+    let hunks = |p: &str, c: &str, heuristic: &str| -> Vec<String> {
+        g.piped(
+            &["diff-tree", "-p", "-U0", heuristic, p, c, "--", sh.path],
+            b"",
+        )
+        .lines()
+        .filter(|l| l.starts_with("@@"))
+        .map(str::to_owned)
+        .collect()
+    };
+    g.piped(&["rev-list", "--parents", &sh.tip], b"")
+        .lines()
+        .any(|l| {
+            let mut f = l.split(' ');
+            let c = f.next().unwrap();
+            f.any(|p| hunks(p, c, "--indent-heuristic") != hunks(p, c, "--no-indent-heuristic"))
+        })
+}
+
 fn names(sh: &LineCase, ids: &BTreeSet<String>) -> Vec<String> {
     ids.iter().map(|i| sh.name(i)).collect()
 }
 
 /// R156: O5 (line history over every parent, built on plain diffs) is
-/// calibrated against git itself. O5's walk under git's merge rule (at a
-/// merge unchanged against some parent, follow only the first such
-/// parent) lists exactly what plain `log -L` lists, commits and merges, on
-/// every case: that checks O5's range mapping, which both walks share.
-/// O5 then differs from `log -L` only by the parents it adds: it lists
-/// everything `log -L` does, and where no merge had an unchanged parent
-/// the two agree. Every commit blame names for a line of the range is in
-/// O5's answer too (blame cannot enumerate the range's history, but what
-/// it names must be there).
+/// calibrated against git itself. O5 aligns its diffs as `log -L` does
+/// (myers, no indent heuristic), so on content with repeated lines the
+/// two agree on which commit touched a line. O5's walk under git's merge
+/// rule (at a merge unchanged against some parent, follow only the first
+/// such parent) lists exactly what plain `log -L` lists, commits and
+/// merges, on every case: that checks O5's range mapping, which both walks
+/// share. O5 then differs from `log -L` only by the parents it adds: it
+/// lists everything `log -L` does, and where no merge had an unchanged
+/// parent the two agree. Every commit blame names for a line of the range,
+/// with blame aligning as `log -L` does, is in O5's answer too (blame
+/// cannot enumerate the range's history, but what it names must be
+/// there). Run with `--nocapture` for the tallies per kind of case.
 #[test]
 fn line_history_oracle_agrees_with_git() {
-    let mut exact = 0;
-    let mut wider = 0;
-    oracle_cases(|name, g, sh| {
+    // Per kind: cases, no one-sided merge (exact), O5 wider than `log -L`,
+    // blame under the product's alignment naming a commit outside O5, and
+    // cases with a diff whose alignment depends on the indent heuristic.
+    let mut varies = std::collections::BTreeMap::<String, u32>::new();
+    let mut t = Tally::default();
+    oracle_cases(|name, mode, g, sh| {
         let o = oracle_of(g, sh);
         let hx = lanternfish_oracle::history::HistoryOracle::new(&g.git_dir, HashAlgo::Sha1);
         let (path, s, e) = (sh.path.as_bytes(), sh.start, sh.end);
@@ -1801,6 +1922,7 @@ fn line_history_oracle_agrees_with_git() {
                 log.insert(id);
             }
         }
+        t.add(mode, 0);
         assert_eq!(names(sh, &rule.commits), names(sh, &log), "{name}: commits");
         assert_eq!(
             names(sh, &rule.merges_changed),
@@ -1813,17 +1935,30 @@ fn line_history_oracle_agrees_with_git() {
             "{name}: log -L lists {:?} that O5 does not",
             names(sh, &extra)
         );
+        let extra: BTreeSet<_> = log_merges.difference(&o.merges_changed).cloned().collect();
+        assert!(
+            extra.is_empty(),
+            "{name}: log -L lists merges {:?} that O5 does not",
+            names(sh, &extra)
+        );
         if o.merges_one_side.is_empty() {
-            exact += 1;
+            t.add(mode, 1);
             assert_eq!(names(sh, &log), names(sh, &o.commits), "{name}");
+            assert_eq!(
+                names(sh, &log_merges),
+                names(sh, &o.merges_changed),
+                "{name}"
+            );
         }
         if o.commits != log {
-            wider += 1;
+            t.add(mode, 2);
         }
         let mut found = o.commits.clone();
         found.extend(o.merges_changed.iter().cloned());
-        for l in hx.blame(&sh.tip, path).unwrap() {
-            if (s..=e).contains(&l.final_line) {
+        let in_range =
+            |l: &lanternfish_oracle::history::OBlameLine| (s..=e).contains(&l.final_line);
+        for l in hx.blame_as_line_log(&sh.tip, path).unwrap() {
+            if in_range(&l) {
                 assert!(
                     found.contains(&l.commit),
                     "{name}: blame names {} for line {}, O5 does not",
@@ -1832,24 +1967,86 @@ fn line_history_oracle_agrees_with_git() {
                 );
             }
         }
+        // Not asserted: where the product's blame (indent heuristic on)
+        // aligns differently, it can name a commit outside O5 (and so
+        // outside `log -L`). Counted to show the repeated-line cases reach
+        // that.
+        let differs = hx
+            .blame(&sh.tip, path)
+            .unwrap()
+            .iter()
+            .any(|l| in_range(l) && !found.contains(&l.commit));
+        if differs {
+            t.add(mode, 3);
+        }
+        if alignment_varies(g, sh) {
+            let k = mode.map_or_else(|| "fixed".to_owned(), |m| format!("{m:?}"));
+            *varies.entry(k).or_default() += 1;
+        }
     });
-    // Neither side of the calibration may be vacuous.
-    assert!(exact >= 3, "only {exact} cases had no one-sided merge");
-    assert!(wider >= 3, "only {wider} cases where O5 adds commits");
+    for (k, [n, exact, wider, differs]) in &t.0 {
+        let v = varies.get(k).copied().unwrap_or(0);
+        println!(
+            "{k}: {n} cases, {exact} exact, {wider} wider, {v} with a heuristic-dependent diff, \
+             {differs} where blame's alignment names a commit outside O5"
+        );
+    }
+    // Neither side of the calibration may be vacuous, and the
+    // repeated-line cases must include ones where alignment matters.
+    let sum = |i: usize| t.0.values().map(|v| v[i]).sum::<u32>();
+    assert!(sum(1) >= 3, "only {} cases had no one-sided merge", sum(1));
+    assert!(sum(2) >= 3, "only {} cases where O5 adds commits", sum(2));
+    assert!(sum(3) >= 1, "no case where blame's alignment matters");
+    let dup = varies.get("Dup").copied().unwrap_or(0);
+    assert!(
+        dup >= 2,
+        "only {dup} repeated-line cases with a heuristic-dependent diff"
+    );
+}
+
+/// R156 review M1: O5 aligns as `log -L` does. On the linear repeated-line
+/// case it lists `root` (the inserted lines align at 6-7), as `log -L`
+/// does, while the product's blame, with the indent heuristic, names
+/// `child` for lines 4-5: the case tells the two alignments apart.
+#[test]
+fn line_history_oracle_aligns_as_line_log() {
+    let g = Mini::new();
+    let sh = shape_dup_lines_linear(&g);
+    let o = oracle_of(&g, &sh);
+    assert_eq!(names(&sh, &o.commits), ["root"]);
+    assert!(o.merges_changed.is_empty() && o.merges_one_side.is_empty());
+    let hx = lanternfish_oracle::history::HistoryOracle::new(&g.git_dir, HashAlgo::Sha1);
+    let log: Vec<_> = hx
+        .line_log(&sh.tip, b"f", 4, 5)
+        .unwrap()
+        .into_iter()
+        .map(|(id, _)| sh.name(&id))
+        .collect();
+    assert_eq!(log, ["root"]);
+    let blame: BTreeSet<_> = hx
+        .blame(&sh.tip, b"f")
+        .unwrap()
+        .into_iter()
+        .filter(|l| (4..=5).contains(&l.final_line))
+        .map(|l| sh.name(&l.commit))
+        .collect();
+    assert_eq!(blame.into_iter().collect::<Vec<_>>(), ["child"]);
 }
 
 /// R156 against the product today: what `line_history` lists is never
-/// outside O5's answer; whatever it misses is disclosed by a
-/// `merge_side_history` shortfall on every page whose count, when it has
-/// one, covers the missing commits; and with no such entry the answer
-/// equals O5's. Run with `--nocapture` to see the misses per case.
+/// outside O5's answer; whatever it misses is disclosed on every page by a
+/// `merge_side_history` shortfall, whose count, when it has one, covers
+/// the missing commits, with `complete: false`; and with no such entry the
+/// answer equals O5's. Run with `--nocapture` to see the misses per case.
 #[test]
 fn line_history_misses_only_what_it_discloses() {
-    let mut missing_cases = 0;
-    oracle_cases(|name, g, sh| {
+    // Per kind: cases, cases with a miss, commits missed.
+    let mut t = Tally::default();
+    oracle_cases(|name, mode, g, sh| {
         let o = oracle_of(g, sh);
         let core = core_on(&g.snap(&sh.tip, &sh.tree), small_vis(), true, None);
         let got = line_pages(&core, &sh.args());
+        t.add(mode, 0);
         let extra: BTreeSet<_> = got.commits.difference(&o.commits).cloned().collect();
         assert!(
             extra.is_empty(),
@@ -1858,10 +2055,13 @@ fn line_history_misses_only_what_it_discloses() {
         );
         let missing: BTreeSet<_> = o.commits.difference(&got.commits).cloned().collect();
         if !missing.is_empty() {
-            missing_cases += 1;
+            t.add(mode, 1);
+            for _ in &missing {
+                t.add(mode, 2);
+            }
             println!("{name}: misses {:?}", names(sh, &missing));
         }
-        for page in &got.side {
+        for (page, complete) in got.side.iter().zip(&got.complete) {
             if page.is_empty() {
                 assert!(
                     missing.is_empty(),
@@ -1871,6 +2071,7 @@ fn line_history_misses_only_what_it_discloses() {
                 continue;
             }
             assert_eq!(page.len(), 1, "{name}: {page:?}");
+            assert!(!complete, "{name}: merge_side_history on a complete page");
             if let Some(n) = page[0]["count"].as_u64() {
                 assert!(
                     n >= missing.len() as u64,
@@ -1881,35 +2082,58 @@ fn line_history_misses_only_what_it_discloses() {
             }
         }
     });
+    for (k, [n, cases, commits, _]) in &t.0 {
+        println!("{k}: {n} cases, {cases} miss {commits} commits");
+    }
+    let missing_cases: u32 = t.0.values().map(|v| v[1]).sum();
     assert!(
         missing_cases >= 3,
         "only {missing_cases} cases miss a commit"
     );
 }
 
-/// R156: the full answer. `line_history` lists exactly O5's non-merge
-/// commits on every case.
+/// R156: the full answer. On every case `line_history` lists exactly O5's
+/// non-merge commits and, as `reason: "merge"` rows, exactly the merges
+/// O5 finds changed against every parent; a finished walk says so on
+/// every page (no `merge_side_history` entry, `complete: true`).
 #[test]
 #[ignore = "line history does not yet follow every parent at a merge"]
 fn line_history_equals_the_oracle() {
     let mut bad = Vec::new();
-    oracle_cases(|name, g, sh| {
+    oracle_cases(|name, _, g, sh| {
         let o = oracle_of(g, sh);
         let core = core_on(&g.snap(&sh.tip, &sh.tree), small_vis(), true, None);
         let got = line_pages(&core, &sh.args());
-        if got.commits != o.commits {
-            let missing: BTreeSet<_> = o.commits.difference(&got.commits).cloned().collect();
-            let extra: BTreeSet<_> = got.commits.difference(&o.commits).cloned().collect();
-            bad.push(format!(
-                "{name}: missing {:?} extra {:?}",
+        let diff = |want: &BTreeSet<String>, have: &BTreeSet<String>| {
+            let missing: BTreeSet<_> = want.difference(have).cloned().collect();
+            let extra: BTreeSet<_> = have.difference(want).cloned().collect();
+            format!(
+                "missing {:?} extra {:?}",
                 names(sh, &missing),
                 names(sh, &extra)
+            )
+        };
+        if got.commits != o.commits {
+            bad.push(format!(
+                "{name}: commits {}",
+                diff(&o.commits, &got.commits)
+            ));
+        }
+        if got.merges != o.merges_changed {
+            bad.push(format!(
+                "{name}: merges {}",
+                diff(&o.merges_changed, &got.merges)
+            ));
+        }
+        if got.side.iter().any(|p| !p.is_empty()) || got.complete.iter().any(|c| !c) {
+            bad.push(format!(
+                "{name}: a page discloses a shortfall or is incomplete"
             ));
         }
     });
     assert!(
         bad.is_empty(),
-        "{} cases differ:\n{}",
+        "{} differences:\n{}",
         bad.len(),
         bad.join("\n")
     );

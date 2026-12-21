@@ -490,8 +490,21 @@ impl HistoryOracle {
     /// O4, blame: `blame --line-porcelain <tip> -- <path>`, parsed line by
     /// line (every field repeated on every line).
     pub fn blame(&self, tip: &str, path: &[u8]) -> Result<Vec<OBlameLine>> {
+        self.blame_with(&[], tip, path)
+    }
+
+    /// [`Self::blame`] with its diffs aligned as `log -L` aligns them
+    /// ([`LINE_LOG_DIFF`]), for O5's cross-check only: O4 keeps the
+    /// product's alignment.
+    pub fn blame_as_line_log(&self, tip: &str, path: &[u8]) -> Result<Vec<OBlameLine>> {
+        self.blame_with(LINE_LOG_DIFF, tip, path)
+    }
+
+    fn blame_with(&self, opts: &[&str], tip: &str, path: &[u8]) -> Result<Vec<OBlameLine>> {
         check_id(tip, self.algo)?;
-        let mut a = os(&["blame", "--line-porcelain", tip, "--"]);
+        let mut a = os(&["blame", "--line-porcelain"]);
+        a.extend(os(opts));
+        a.extend(os(&[tip, "--"]));
         a.push(OsString::from_vec(path.to_vec()));
         let out = self.git(&[], a, None)?;
         let mut res = Vec::new();
@@ -562,6 +575,9 @@ impl HistoryOracle {
 pub struct OLineHistory {
     /// Non-merge commits (roots included) whose diff against their parent,
     /// or the empty tree, touches the range as it stood in that commit.
+    /// "Touches" is defined by the diff as `log -L` aligns it
+    /// ([`LINE_LOG_DIFF`]): where lines repeat, other alignments (blame's,
+    /// with the indent heuristic) can name a different commit.
     pub commits: BTreeSet<String>,
     /// Merges whose range differs from every parent's (`log -L` lists
     /// these).
@@ -571,6 +587,16 @@ pub struct OLineHistory {
     /// so these are where it can lose commits.
     pub merges_one_side: BTreeSet<String>,
 }
+
+/// The diff options `log -L` uses, whatever the configuration: git's
+/// line-log runs its own diff with every option at its default, so it
+/// aligns as plain myers without the indent heuristic. Observed on git
+/// 2.56.1: neither `diff.algorithm`, `diff.indentHeuristic` nor the
+/// `--histogram`, `--patience`, `--minimal` or `--[no-]indent-heuristic`
+/// options change which commits it lists, while the same options do move
+/// `diff-tree`'s and blame's hunks where lines repeat. Given on the
+/// command line, they outrank any `-c` or repository config.
+pub const LINE_LOG_DIFF: &[&str] = &["--diff-algorithm=myers", "--no-indent-heuristic"];
 
 /// A `-U0` hunk: old and new start and length, as git prints them.
 #[derive(Debug, Clone, Copy)]
@@ -587,7 +613,8 @@ impl HistoryOracle {
     /// whole ancestry (`rev-list --topo-order --parents`, so a child comes
     /// before its parents) carrying a set of lines per commit. Across each
     /// child-to-parent edge the set is mapped back through git's own
-    /// `diff-tree -U0` of the two blobs: an unchanged line maps one to one,
+    /// `diff-tree -U0` of the two blobs, aligned as `log -L` aligns its
+    /// diffs ([`LINE_LOG_DIFF`]): an unchanged line maps one to one,
     /// a hunk that touches the set brings in its whole old side, and a pure
     /// deletion touches it when it falls between two lines of the set.
     /// Every parent of a merge is followed; a commit reached from several
@@ -696,9 +723,12 @@ impl HistoryOracle {
 
     /// A cross-check of O5, not an oracle (as O2 is of O1): plain
     /// `log -L<start>,<end>:<path> --no-renames` from `tip`, as (commit,
-    /// is a merge) in git's order. Where no merge in the walk is unchanged
-    /// against one parent and changed against another, its non-merge
-    /// commits equal O5's.
+    /// is a merge) in git's order. Its commits and merges are within O5's,
+    /// and equal them where no merge in O5's walk is unchanged against one
+    /// parent and changed against another; this holds because O5 diffs
+    /// with `log -L`'s own alignment ([`LINE_LOG_DIFF`]). Under another
+    /// alignment it fails on content with repeated lines, even with no
+    /// merge.
     pub fn line_log(
         &self,
         tip: &str,
@@ -734,8 +764,10 @@ impl HistoryOracle {
         Ok(res)
     }
 
-    /// The `-U0` hunks of `path` from `parent` to `child`; `None` when the
-    /// file is absent in `parent` (every line is new).
+    /// The `-U0` hunks of `path` from `parent` to `child`, aligned as
+    /// `log -L` aligns them ([`LINE_LOG_DIFF`], not the product's
+    /// `diff.algorithm`/`diff.indentHeuristic`); `None` when the file is
+    /// absent in `parent` (every line is new).
     fn hunks(&self, parent: &str, child: &str, path: &[u8]) -> Result<Option<Vec<Hunk>>> {
         check_id(parent, self.algo)?;
         check_id(child, self.algo)?;
@@ -743,6 +775,8 @@ impl HistoryOracle {
             "diff-tree",
             "-p",
             "-U0",
+            LINE_LOG_DIFF[0],
+            LINE_LOG_DIFF[1],
             "--no-renames",
             "--no-ext-diff",
             "--no-textconv",
