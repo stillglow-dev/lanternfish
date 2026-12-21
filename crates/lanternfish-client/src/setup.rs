@@ -362,7 +362,7 @@ fn report(sys: &mut dyn Sys, server: &str, p: &Pin, w: &Whoami, saved: &str) {
         if w.expires() {
             // A pinned config takes its token only from a file: no
             // sign-in renews it.
-            let e = w.expiry_for(&Source::Static);
+            let e = w.expiry_for(&Source::Static, std::time::SystemTime::now());
             l.push_str(&format!(", expires {}", esc.text(&e)));
         } else {
             l.push_str(", no expiry");
