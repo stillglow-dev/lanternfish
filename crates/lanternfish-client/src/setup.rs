@@ -359,8 +359,11 @@ fn report(sys: &mut dyn Sys, server: &str, p: &Pin, w: &Whoami, saved: &str) {
         if let Some(k) = &w.kind {
             l.push_str(&format!(" ({})", esc.text(k)));
         }
-        if w.expires_ms.is_some() || w.expires_text.is_some() {
-            l.push_str(&format!(", expires {}", esc.text(&w.expiry_long())));
+        if w.expires() {
+            // A pinned config takes its token only from a file: no
+            // sign-in renews it.
+            let e = w.expiry_for(&Source::Static, std::time::SystemTime::now());
+            l.push_str(&format!(", expires {}", esc.text(&e)));
         } else {
             l.push_str(", no expiry");
         }

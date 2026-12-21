@@ -335,6 +335,223 @@ fn whoami_shows_a_saved_sign_ins_expiry_and_renewal() {
     );
 }
 
+/// The search footer of a saved sign-in names the access token's expiry
+/// as `lfrg whoami` does, from what lfrg already holds (the login's
+/// `expires_in`), without asking the server: no `/v1/whoami` request.
+/// A sign-in that gave no expiry leaves the footer as it was.
+#[test]
+fn footer_shows_a_saved_sign_ins_expiry_without_a_request() {
+    let search = || json!({"complete": true, "skipped": [], "results": [], "generation": "g", "snapshot": "s"});
+    for (token_reply, then) in [
+        (
+            json!({"access_token": "AT1", "refresh_token": "RT1", "expires_in": 300}),
+            Some("(renewed automatically)"),
+        ),
+        (
+            json!({"access_token": "AT1", "expires_in": 300}),
+            Some("(then run `lfrg login` again)"),
+        ),
+        (json!({"access_token": "AT1", "refresh_token": "RT1"}), None),
+    ] {
+        let dir = tmp();
+        let idp = Arc::new(Idp::default());
+        discovery(&idp);
+        idp.push("POST", &format!("{ISSUER}/device"), 200, vec![],
+            json!({"device_code": "DC", "user_code": "U", "verification_uri": "https://idp.example.test/a", "interval": 1}));
+        idp.push("POST", &format!("{ISSUER}/token"), 200, vec![], token_reply);
+        let mut sys = mem(dir.path(), Some(idp.clone()));
+        assert_eq!(lfrg_with(&mut sys, &["login", "--client-id", "c"]).code, 0);
+        let before = idp.seen.lock().unwrap().len();
+        idp.push(
+            "POST",
+            &format!("{SERVER}/v1/tools/search_code"),
+            200,
+            vec![],
+            search(),
+        );
+        let r = lfrg_with(&mut sys, &["x"]);
+        assert_eq!(r.code, 1, "{}", r.err());
+        let seen = idp.seen.lock().unwrap();
+        assert_eq!(seen.len(), before + 1, "one request, the search: {seen:?}");
+        let footer = r.err().lines().last().unwrap_or("").to_string();
+        assert!(footer.starts_with("lfrg: complete"), "{footer}");
+        let (v, _) = saved(dir.path());
+        match then {
+            Some(then) => {
+                let secs = v["servers"][SERVER]["expires_at"].as_u64().unwrap();
+                let at = lanternfish_core::time::rfc3339(
+                    std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs),
+                );
+                assert!(
+                    footer.ends_with(&format!(" · expires {at} {then}")),
+                    "{footer}"
+                );
+            }
+            None => assert!(!footer.contains("expires"), "{footer}"),
+        }
+    }
+}
+
+/// A login saved by `lfrg login` whose token reply is `token_reply`.
+fn login_with(dir: &std::path::Path, token_reply: Value) -> (Mem, Arc<Idp>) {
+    let idp = Arc::new(Idp::default());
+    discovery(&idp);
+    idp.push("POST", &format!("{ISSUER}/device"), 200, vec![],
+        json!({"device_code": "DC", "user_code": "U", "verification_uri": "https://idp.example.test/a", "interval": 1}));
+    idp.push("POST", &format!("{ISSUER}/token"), 200, vec![], token_reply);
+    let mut sys = mem(dir, Some(idp.clone()));
+    assert_eq!(lfrg_with(&mut sys, &["login", "--client-id", "c"]).code, 0);
+    (sys, idp)
+}
+
+/// Sets the saved sign-in's `expires_at` (unix seconds), as if the login
+/// were that old. The file keeps its 0600 mode.
+fn set_saved_expiry(dir: &std::path::Path, secs: u64) {
+    let p = dir.join("config/lanternfish/token.json");
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+    v["servers"][SERVER]["expires_at"] = json!(secs);
+    std::fs::write(&p, v.to_string()).unwrap();
+}
+
+/// An instant in the past: 2001-09-09T01:46:40Z.
+const PAST_SECS: u64 = 1_000_000_000;
+const PAST: &str = "2001-09-09T01:46:40Z";
+
+fn search_reply() -> Value {
+    json!({"complete": true, "skipped": [], "results": [], "generation": "g", "snapshot": "s"})
+}
+
+/// A token whose expiry is already past (the server still accepted it:
+/// clock skew, or a login saved long ago) is said to be expired, not
+/// printed as a past instant that is "renewed automatically": with a
+/// refresh token it is renewed on the next request, without one the
+/// sign-in must be repeated.
+#[test]
+fn whoami_says_an_expired_token_is_expired() {
+    let who = json!({"principal": "oidc:alice", "kind": "user", "expires_at": null,
+                     "token_expires_at": PAST_SECS * 1000});
+    for (token_reply, then) in [
+        (
+            json!({"access_token": "AT1", "refresh_token": "RT1"}),
+            "(renewed on the next request)",
+        ),
+        (json!({"access_token": "AT1"}), "(run `lfrg login` again)"),
+    ] {
+        let dir = tmp();
+        let (mut sys, idp) = login_with(dir.path(), token_reply);
+        idp.push(
+            "GET",
+            &format!("{SERVER}/v1/whoami"),
+            200,
+            vec![],
+            who.clone(),
+        );
+        let r = lfrg_with(&mut sys, &["whoami"]);
+        assert_eq!(r.code, 0, "{}", r.err());
+        assert_eq!(
+            r.out(),
+            format!(
+                "server: {SERVER}\nprincipal: oidc:alice (user)\nexpires: expired {PAST} {then}\n"
+            )
+        );
+    }
+}
+
+/// The footer of a saved sign-in whose saved expiry is past says
+/// `expired`, with what happens next.
+#[test]
+fn footer_says_an_expired_saved_token_is_expired() {
+    for (token_reply, then) in [
+        (
+            json!({"access_token": "AT1", "refresh_token": "RT1", "expires_in": 300}),
+            "(renewed on the next request)",
+        ),
+        (
+            json!({"access_token": "AT1", "expires_in": 300}),
+            "(run `lfrg login` again)",
+        ),
+    ] {
+        let dir = tmp();
+        let (mut sys, idp) = login_with(dir.path(), token_reply);
+        set_saved_expiry(dir.path(), PAST_SECS);
+        idp.push(
+            "POST",
+            &format!("{SERVER}/v1/tools/search_code"),
+            200,
+            vec![],
+            search_reply(),
+        );
+        let r = lfrg_with(&mut sys, &["x"]);
+        assert_eq!(r.code, 1, "{}", r.err());
+        let footer = r.err().lines().last().unwrap_or("").to_string();
+        assert!(footer.starts_with("lfrg: complete"), "{footer}");
+        assert!(
+            footer.ends_with(&format!(" · expired {PAST} {then}")),
+            "{footer}"
+        );
+    }
+}
+
+/// After a search refreshed the sign-in (a 401, one refresh, the retry),
+/// the footer shows the refreshed token's expiry, not the stale one; a
+/// refresh reply without `expires_in` leaves the footer without one.
+#[test]
+fn footer_after_a_mid_search_refresh_shows_the_new_expiry() {
+    for (refresh_reply, fresh) in [
+        (json!({"access_token": "AT2", "expires_in": 600}), true),
+        (json!({"access_token": "AT2"}), false),
+    ] {
+        let dir = tmp();
+        let (mut sys, idp) = login_with(
+            dir.path(),
+            json!({"access_token": "AT1", "refresh_token": "RT1", "expires_in": 300}),
+        );
+        set_saved_expiry(dir.path(), PAST_SECS);
+        idp.push(
+            "POST",
+            &format!("{SERVER}/v1/tools/search_code"),
+            401,
+            vec![],
+            json!({}),
+        );
+        idp.push(
+            "POST",
+            &format!("{ISSUER}/token"),
+            200,
+            vec![],
+            refresh_reply,
+        );
+        idp.push(
+            "POST",
+            &format!("{SERVER}/v1/tools/search_code"),
+            200,
+            vec![],
+            search_reply(),
+        );
+        let r = lfrg_with(&mut sys, &["x"]);
+        assert_eq!(r.code, 1, "{}", r.err());
+        let footer = r.err().lines().last().unwrap_or("").to_string();
+        assert!(footer.starts_with("lfrg: complete"), "{footer}");
+        assert!(!footer.contains(PAST), "the stale expiry: {footer}");
+        let (v, _) = saved(dir.path());
+        assert_eq!(v["servers"][SERVER]["access_token"], "AT2");
+        if fresh {
+            let secs = v["servers"][SERVER]["expires_at"].as_u64().unwrap();
+            assert!(secs > PAST_SECS);
+            let at = lanternfish_core::time::rfc3339(
+                std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs),
+            );
+            assert!(
+                footer.ends_with(&format!(" · expires {at} (renewed automatically)")),
+                "{footer}"
+            );
+        } else {
+            assert!(v["servers"][SERVER]["expires_at"].is_null(), "{v}");
+            assert!(!footer.contains("expire"), "{footer}");
+        }
+    }
+}
+
 /// A login saved by `lfrg login` against the scripted identity provider.
 fn saved_login(dir: &std::path::Path) -> (Mem, Arc<Idp>) {
     let idp = Arc::new(Idp::default());
