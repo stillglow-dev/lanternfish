@@ -165,13 +165,13 @@ fn whoami_reports_only_the_callers_own_id_kind_and_expiry() {
         let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
         assert_eq!(
             v,
-            serde_json::json!({"principal": "alice", "kind": "user", "expires_at": 1_234_567})
+            serde_json::json!({"principal": "alice", "kind": "user", "expires_at": 1_234_567, "token_expires_at": null})
         );
         let r = bearer(srv, "GET", "/v1/whoami", BOB);
         let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
         assert_eq!(
             v,
-            serde_json::json!({"principal": "bob", "kind": "user", "expires_at": null})
+            serde_json::json!({"principal": "bob", "kind": "user", "expires_at": null, "token_expires_at": null})
         );
         // Refused like every other route.
         let r = bearer(srv, "GET", "/v1/whoami", "nope");

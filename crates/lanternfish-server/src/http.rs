@@ -36,8 +36,8 @@
 //! - `GET /v1/identity` (authenticated, AllVisible servers only) reports
 //!   the corpus and engine identity as hashes ([`crate::identity`]).
 //! - `GET /v1/whoami` (authenticated, every server and state) reports the
-//!   caller's own principal id, kind and credential expiry, nothing else
-//!   (R124). Not in the OpenAPI document yet (deferred to R92's re-bless).
+//!   caller's own principal id, kind and credential expiries (the
+//!   principal's and the token's), nothing else (R124). Not in the OpenAPI document yet (deferred to R92's re-bless).
 //! - `GET /healthz` is unauthenticated and answers `ok`, or
 //!   `refresh_failing` (503) while index refreshes fail; nothing else.
 //! - With [`HttpConfig::resource_metadata`] set (the daemon in OIDC mode
@@ -613,7 +613,10 @@ async fn check_auth(
 
 /// `GET /v1/whoami` (R124, `team-eval.md` §3.1): the caller's own
 /// principal id, kind and credential expiry (`null` when none is known),
-/// in the same shape in every mode and state. Nothing else.
+/// in the same shape in every mode and state. Nothing else. `expires_at`
+/// is the principal's end of access (an enrolled token's);
+/// `token_expires_at` the presented token's own (an identity provider's
+/// access token: its verified `exp`), each unix ms or `null`.
 async fn whoami_route(State(st): State<AppState>, req: Request) -> Response {
     whoami(&st.auth, &st.challenge, &req)
 }
@@ -632,6 +635,7 @@ fn whoami(auth: &Arc<dyn Authenticator>, challenge: &HeaderValue, req: &Request)
             "principal": p.id.as_str(),
             "kind": p.kind,
             "expires_at": auth.principal_expiry(&p.id),
+            "token_expires_at": p.token_expires_at,
         }),
     )
 }
