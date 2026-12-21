@@ -539,7 +539,7 @@ impl Request {
         };
         let mut enumeration_rows = 0usize;
         let mut enum_budget = false;
-        let sealed = {
+        let (first_here, sealed) = {
             let mut state = storage.0.lock().unwrap_or_else(|e| e.into_inner());
             // Every repository from here on has never been enumerated, on this
             // page or an earlier one: a failure is its first encounter.
@@ -596,7 +596,7 @@ impl Request {
                     break;
                 }
             }
-            state.runs.clone()
+            (first_here, state.runs.clone())
         };
         let mut runs = Vec::new();
         let mut coverage = BTreeMap::new();
@@ -882,7 +882,14 @@ impl Request {
             ),
             also: Vec::new(),
         });
-        let continuation = if more {
+        // A page that enumerated, retired and walked nothing would hand on
+        // a cursor that restarts where it began: in error mode an agent
+        // could follow such pages forever. It continues nothing, so error
+        // mode refuses it with the narrowing hint; disclose mode answers it.
+        let progressed = sealed.len() > first_here
+            || !dead.is_empty()
+            || runs.iter().any(|r| r.consumed > r.consumed_before);
+        let continuation = if more && progressed {
             continuation_of(&skipped, &continued)
         } else {
             Continuation::default()
