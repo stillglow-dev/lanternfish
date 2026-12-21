@@ -117,7 +117,7 @@ pub const NO_GRAPH: &str = "scope deps_of_repo/dependents needs a dependency gra
 /// The refusal of a graph scope with `ref`, `refs` or `repos`, or without
 /// `repo` (fixed text, §7.1).
 pub const GRAPH_ARGS: &str = "scope deps_of_repo/dependents takes repo and no ref, refs or \
-     repos: the dependency graph is built on default branches";
+     repos: the dependency graph covers the refs it was built from (default branches, or every pinned ref with --all-refs)";
 
 /// The server instructions paragraph for the nav tools.
 pub const NAV_INSTRUCTIONS: &str = "\
@@ -1727,7 +1727,7 @@ pub fn definitions() -> Vec<Value> {
         "repo": {"type": "string", "description": "repo id; scope repo (the default when given), deps_of_repo or dependents"},
         "ref": {"type": "string", "description": "a ref of repo (scope repo only); default: its default branch"},
         "scope": {"type": "string", "enum": ["repo", "deps_of_repo", "dependents", "scope"],
-                  "description": "repo: repo at ref; scope: repos/refs/path as search_code (default without repo); deps_of_repo / dependents: repo and the repos it depends on / that depend on it, at default branches (needs a dependency graph)"},
+                  "description": "repo: repo at ref; scope: repos/refs/path as search_code (default without repo); deps_of_repo / dependents: repo and the repos it depends on / that depend on it, over the refs the dependency graph was built from (needs a dependency graph; a visible ref without a fresh snapshot is disclosed as no_dep_graph)"},
         "repos": {"type": "array", "items": {"type": "string"}, "minItems": 1,
                   "description": "scope scope: repo ids; default every visible repo"},
         "refs": {"type": "array", "items": {"type": "string"}, "minItems": 1,
