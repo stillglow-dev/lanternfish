@@ -131,17 +131,13 @@ fn search_refuses_an_answer_whose_end_cannot_be_told() {
     let page = search_page();
     // Complete and valid JSON: only the framing can tell it is not whole.
     let cases = [
-        ("close-delimited, complete", close_delimited(&page), UNFRAMED),
         (
-            "content-length, cut",
-            short(&page[..page.len() - 1]),
-            CUT,
+            "close-delimited, complete",
+            close_delimited(&page),
+            UNFRAMED,
         ),
-        (
-            "chunked, no last chunk",
-            chunked(&page, false),
-            CUT,
-        ),
+        ("content-length, cut", short(&page[..page.len() - 1]), CUT),
+        ("chunked, no last chunk", chunked(&page, false), CUT),
     ];
     let mut wrong = Vec::new();
     for (case, bytes, want) in cases {
