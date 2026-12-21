@@ -1,135 +1,93 @@
 # lanternfish
 
-A Rust code search engine for large, multi-host enterprises: Bitbucket,
-GitLab, Gerrit and plain git, not only GitHub. It indexes every branch and
-tag, deduplicates across repositories, forks and vendored code, indexes
-incrementally, and syncs permissions per ref from the code host, so a search
-only returns what the caller may see.
+Open-source code search for organisations with code on more than one host
+(Bitbucket Cloud, self-managed GitLab, Gerrit, plain git, not only GitHub).
+It indexes every branch and tag and syncs permissions from the code host.
 
-Search answers are never silently partial. An answer is never shorter than
-what the engine found without saying so: anything not searched is disclosed
-(`complete: false`, with the skipped parts listed). Permissions that are
-unknown, stale or unreadable deny access. The server speaks HTTP/JSON, a
-Zoekt-shaped `/api/search`, and MCP, and `lfrg` is an rg-compatible client.
-The code is Apache-2.0.
+An answer is never shorter than what the engine found without saying so:
+anything not searched is disclosed (`complete: false`, with the skipped
+parts listed). Permissions that are unknown, stale or unreadable deny
+access. The server speaks HTTP/JSON, a Zoekt-shaped `/api/search`, and MCP,
+and `lfrg` is an rg-compatible client. The code is Apache-2.0.
 
 ## Quick start
 
-The `lfrg` client on macOS or Linux, from the Homebrew tap:
+On a Mac with Apple silicon, or on Linux (x86-64 or arm64), with Docker
+(Docker Desktop, or Docker Engine 28.0 or later that you can use without
+sudo, with Compose 2.20.2 or later):
 
 ```bash
-brew install stillglow-dev/tap/lfrg
+curl -fsSL https://lanternfish.io/install.sh | sh -s -- --try ~/code
 ```
 
-From the next release on, the site's install script installs the client
-and, with `--try DIR`, the quick start as well: it downloads the signed
-release, builds the server's Docker image on your own engine from the
-signed server archive, and starts it on the git repositories in `DIR`
-(operator guide §1.1). Nothing is published at that address yet.
+It checks the signed release, installs `lfrg`, builds the server's image on
+your Docker engine and starts a single-user quick start on the git
+repositories in `~/code`. It prints the address to open, a sign-in token and
+a line that adds the server to Claude Code. Then follow
+[the quick start page](https://lanternfish.io/docs/quick-start.html).
+To read the script before you run it, see
+[the install page](https://lanternfish.io/docs/install.html).
 
-Until then, to try lanternfish on your own code, on one machine with
-Docker (Docker Desktop, or Docker Engine 28.0 or later on Linux) and the
-image loaded, use a `git clone` of this repository (a zip download does
-not work: the build reads the commit from git):
+- Only the client: `brew install stillglow-dev/tap/lfrg`.
+- From a checkout, an air-gapped machine, or the image archive:
+  [operator guide §1.0](docs/operator-guide.md#10-quick-start-evaluation) and
+  [§1.1 Release files](docs/operator-guide.md#11-release-files).
+- For a team (OIDC sign-in, permissions synced from your code host):
+  [Run it for a team](https://lanternfish.io/docs/team.html) on systemd, the
+  reference shape. Choose the container deployment
+  ([§1.5](docs/operator-guide.md#15-from-the-quick-start-to-a-deployment))
+  only if you run containers already.
+- For coding agents: [Agents](https://lanternfish.io/docs/agents.html) on the site,
+  and the instructions kit in [docs/agents/](docs/agents/).
 
-```bash
-scripts/release.sh --image                        # from a clone: build the image
-ops/quickstart/quickstart.sh up --repos ~/code    # a directory of git repositories
-```
-
-or, for public repositories, `ops/quickstart/quickstart.sh up --url
-https://github.com/org/repo.git`. It indexes the committed history of every
-repository it finds and prints the address to open
-(`https://127.0.0.1:8765/`, served with the quick start's own self-signed
-certificate, whose fingerprint it prints for the browser's warning page), a
-sign-in token (a new one at every start), and a line to paste into Claude
-Code (`claude mcp add lanternfish -- <path>/lfrg mcp`): agents connect
-through `lfrg`, so install it first (above). It also writes `lfrg`'s config,
-pinned to that certificate, so `lfrg whoami` and `lfrg hello` work at once.
-On a Mac, `lfrg open` opens the web page in your browser, signed in: no
-certificate warning and no token to paste (the quick start names it too).
-Use the quick start script of the same version as the image.
-`quickstart.sh up` itself never pulls or builds an image, and downloads
-only the repositories you name with `--url`. The installer's `--try` builds
-the image on your own Docker engine from the signed server archive (a release
-publishes no image; operator guide §1.1). An air-gapped machine puts a
-carried-in image archive (with its `IMAGE-SHA256SUMS`) in
-`~/.local/share/lanternfish/images` and `up` loads it after checking the sum,
-instead of building. `scripts/release.sh --image-archive` writes such an
-archive for an offline hand-over, loading as `lanternfish/daemon:<version>`.
-Releases after 0.1.0 also carry a small quick-start archive
-(`lanternfish-quickstart-<version>.tar.gz`: the script, its compose files and
-the operator guide), which the install script uses; 0.1.0 has none. No
-release carries an image archive.
-
-`scripts/release.sh --image` needs Docker with buildx and network access (the
-pinned base images, rustup, apt and crates.io), and takes some minutes. It
-refuses a tree with uncommitted changes unless you pass `--allow-dirty`.
-
-The `lfrg` client and server tarballs are on the project's Releases page
-(https://github.com/stillglow-dev/lanternfish/releases).
-
-This is a single-user evaluation mode. It listens on 127.0.0.1 only (and on
-[::1] where the machine and its Docker engine allow it), serves TLS with its own
-certificate, uses one generated token, new at every start, and lets that
-token read every repository it was given. Other commands: `token`,
-`rotate-token`, `status`, `logs`, `stop`, `start`, `down` and `destroy`.
-For a team (OIDC sign-in, permissions synced from your code host), see the
-operator guide:
-[§1.0 Quick start](docs/operator-guide.md#10-quick-start-evaluation) and
-[§1.5 From the quick start to a deployment](docs/operator-guide.md#15-from-the-quick-start-to-a-deployment).
+The quick start listens on this machine's loopback only, serves TLS with its own
+certificate, and uses one generated token that can read every repository it
+was given. It is an evaluation mode, not a deployment.
 
 ## Status
 
-Early software. No stable release yet; interfaces and on-disk formats may change.
+Early software. Interfaces and on-disk formats may change.
 
-Ids such as D42, R73 or TM-G9 in code and docs refer to the project's internal decision log and backlog, which are not published.
+Ids such as D42 or R73 in code and docs refer to the project's decision log
+and backlog, which are not published.
 
 ## Layout
 
 | Path | What |
 |---|---|
-| `crates/lanternfish-core` | Frozen shared contracts: blob ids, manifests, skip rules, queries, hits, the `Engine` trait, hardened git access |
-| `crates/lanternfish-corpus` | `lanternfish-corpus`: corpus selection, mirroring and manifests |
-| `crates/lanternfish-oracle` | `lanternfish-oracle`: blob materializer, rg and grep -P oracles |
-| `crates/lanternfish-queries` | `lanternfish-queries`: query generators and the dialect validator |
-| `crates/lanternfish-harness` | `lanternfish-bench`: runs engines, diffs results against oracles, writes reports |
-| `crates/lanternfish-index` | `lanternfish`: the P1 spike engine |
-| `crates/lanternfish-deps` | `lanternfish-deps`: static cross-repo dependency graph over a corpus manifest |
-| `crates/lanternfish-scm` | P7 sync layer: code-host adapters, reconciler, permission snapshots |
-| `crates/lanternfish-server` | `lanternfish-server`: P5 query server (HTTP/JSON, Zoekt-shaped `/api/search`, and MCP; the default toolset is the read-only tools of `tools::TOOL_NAMES`, plus the two `lf_nav_*` tools when navigation is on; `--arm` adds `lf_deps_*` and the agent tools such as `verify_claims` and `search_sets`) |
-| `crates/lanternfish-daemon` | `lanternfish-daemon`: wires sync and the server into one deployable binary |
+| `crates/lanternfish-core` | Shared contracts: blob ids, manifests, skip rules, queries, hits, the `Engine` trait, hardened git access |
+| `crates/lanternfish-index` | The search engine: a trigram index, the query planner and the verifier |
+| `crates/lanternfish-server` | The query server: HTTP/JSON, a Zoekt-shaped `/api/search`, and MCP |
+| `crates/lanternfish-scm` | Code-host sync and permissions: adapters, the reconciler, permission snapshots |
+| `crates/lanternfish-daemon` | The deployable binary: wires sync and the server together |
 | `crates/lanternfish-client` | `lfrg`: an rg-compatible command-line client for a lanternfish server |
 | `crates/lanternfish-nav` | Syntactic code navigation (tree-sitter extraction in a worker process) |
-| `crates/lanternfish-mcp` | `lanternfish-mcp`: single-user stdio MCP server used for the agent-slice experiments |
+| `crates/lanternfish-deps` | A static cross-repo dependency graph over a corpus manifest |
+| `crates/lanternfish-mcp` | An experimental single-user stdio MCP server over a local index. Agents use `lfrg mcp` against a server. |
+| `crates/lanternfish-corpus` | Test and benchmark support: corpus selection, mirroring and manifests |
+| `crates/lanternfish-oracle` | Test and benchmark support: rg and `grep -P` oracles the engine is checked against |
+| `crates/lanternfish-queries` | Test and benchmark support: query generators and the dialect validator |
+| `crates/lanternfish-harness` | `lanternfish-bench`: runs engines, diffs results against the oracles, writes reports |
 | `fixtures/` | `make_fixtures.sh` (synthetic bare repos) and `golden.json` (golden queries) |
 | `corpus/tiers/` | Corpus tier definitions (`t0`, `t1`, `t1-refs`, `train`) |
 | `ops/` | Operator scripts: the quick start, release builds, `e2e/` and `stand/` (code-host test stands), macOS and Linux install files |
-| `docs/` | `operator-guide.md`, `reference-config.md`, `agents/`, `design/threat-model.md` |
+| `docs/` | `operator-guide.md`, `reference-config.md`, `agents/`, `design/threat-model.md`, `releasing.md`, `maintainers.md` |
 
-Server and operator steps are in
-[crates/lanternfish-server/README.md](crates/lanternfish-server/README.md).
+Server and operator steps are in [docs/operator-guide.md](docs/operator-guide.md);
+[Run it for a team](https://lanternfish.io/docs/team.html) is the short path.
 
-Corpus data never lives in this repo. It lives in `$LANTERNFISH_DATA`. Set
-it before running anything; if it is unset the default is
-`$HOME/lanternfish-data` (`default_data_root` in
-`crates/lanternfish-core/src/layout.rs`).
-
-## Running
+## Building and testing
 
 ```bash
-export PATH="/opt/homebrew/opt/rustup/bin:$HOME/.cargo/bin:/opt/homebrew/bin:$PATH"
-export LANTERNFISH_DATA="$HOME/lanternfish-data"   # outside the repo
-fixtures/make_fixtures.sh            # writes $LANTERNFISH_DATA/fixtures
+export LANTERNFISH_DATA="$HOME/lanternfish-data"   # any directory outside the repo
+fixtures/make_fixtures.sh            # once; writes $LANTERNFISH_DATA/fixtures
 cargo build --workspace
 cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt --all --check
 ```
 
-To re-bless the golden expectations after an intentional fixture change, run
-`LANTERNFISH_BLESS=1 cargo test -p lanternfish-core --test fixtures`. Review the
-diff by hand before committing it.
+The tests also need git 2.46 or later, ripgrep and GNU grep.
+[CONTRIBUTING.md](CONTRIBUTING.md) lists what to install, on macOS and on
+Linux, and the three checks a change must pass.
 
 ## Contributing and security
 

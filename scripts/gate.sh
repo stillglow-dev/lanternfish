@@ -526,7 +526,7 @@ if [ "$PLAN_ONLY" -eq 1 ]; then
   LOG=/dev/null
   compute_plan
   # Advice only, no verdict changes (R57): sync code also wants the Linux
-  # tier (CONTRIBUTING.md, "The Linux tier").
+  # tier (docs/maintainers.md, "The Linux tier").
   if [ -n "$BASE" ] && [ "$BASE" != "$SHA" ]; then
     CHANGED="$(git diff --name-only --no-renames "$BASE" "$SHA" 2>/dev/null)"
     if grep -qE '^(crates/lanternfish-(scm|core)/|crates/lanternfish-daemon/src/(sync|engine|github|gitlab|ado|unquarantine|preflight|run|config|restore|visibility|perms)\.rs$|crates/lanternfish-daemon/tests/|ops/gate-linux/|ops/release/(builder\.digest|Dockerfile|gitconfig)$|Cargo\.lock$|rust-toolchain\.toml$|scripts/gate-linux\.sh$)' <<<"$CHANGED"; then

@@ -172,6 +172,13 @@ fn remove_if_present(p: &Path) -> Result<()> {
 /// the window in which a clock stepped back can make stale evidence look
 /// fresh.
 pub fn reset_clock_mark(cfg: &Config) -> Result<Value> {
+    // The same owner and mode check as `restore` and `unquarantine`;
+    // creates nothing.
+    crate::preflight::check_data_dir(
+        &cfg.data_dir,
+        false,
+        lanternfish_scm::secfile::Ids::current(),
+    )?;
     let _lock = lock_data_dir(&cfg.data_dir, LockMode::Exclusive)?;
     let path = cfg.store_path();
     anyhow::ensure!(path.exists(), "no store at {}", path.display());

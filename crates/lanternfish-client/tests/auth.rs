@@ -280,6 +280,106 @@ fn whoami_refreshes_a_saved_sign_in_once_on_a_401() {
     assert_eq!(auth(n - 1).as_deref(), Some("Bearer AT2"));
 }
 
+/// A login saved by `lfrg login` against the scripted identity provider.
+fn saved_login(dir: &std::path::Path) -> (Mem, Arc<Idp>) {
+    let idp = Arc::new(Idp::default());
+    discovery(&idp);
+    idp.push("POST", &format!("{ISSUER}/device"), 200, vec![],
+        json!({"device_code": "DC", "user_code": "U", "verification_uri": "https://idp.example.test/a", "interval": 1}));
+    idp.push(
+        "POST",
+        &format!("{ISSUER}/token"),
+        200,
+        vec![],
+        json!({"access_token": "AT1", "refresh_token": "RT1"}),
+    );
+    let mut sys = mem(dir, Some(idp.clone()));
+    assert_eq!(lfrg_with(&mut sys, &["login", "--client-id", "c"]).code, 0);
+    (sys, idp)
+}
+
+const MCP_CALL: &str = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"search_code","arguments":{"query":"x"}}}"#;
+
+/// `lfrg mcp` with no token file, variable or command takes the login
+/// `lfrg login` saved, and after a 401 refreshes it once and retries.
+#[test]
+fn mcp_uses_a_saved_login_and_refreshes_it_once_on_a_401() {
+    let dir = tmp();
+    let (mut sys, idp) = saved_login(dir.path());
+    let before = idp.seen.lock().unwrap().len();
+    idp.push("POST", &format!("{SERVER}/mcp"), 401, vec![], json!({}));
+    idp.push(
+        "POST",
+        &format!("{ISSUER}/token"),
+        200,
+        vec![],
+        json!({"access_token": "AT2"}),
+    );
+    idp.push(
+        "POST",
+        &format!("{SERVER}/mcp"),
+        200,
+        vec![("content-type", "application/json")],
+        json!({"jsonrpc": "2.0", "id": 7, "result": {"content": [{"type": "text", "text": "found"}]}}),
+    );
+    sys.input = std::io::Cursor::new(format!("{MCP_CALL}\n").into_bytes());
+    let r = lfrg_with(&mut sys, &["mcp"]);
+    assert_eq!(r.code, 0, "{}", r.err());
+    let out: Value = serde_json::from_str(r.out().lines().next().unwrap()).unwrap();
+    assert_eq!(out["id"], 7, "{}", r.out());
+    assert!(out["result"].to_string().contains("found"), "{out}");
+    let seen = idp.seen.lock().unwrap();
+    let seen = &seen[before..];
+    assert_eq!(seen.len(), 3, "call, one refresh, retry: {seen:?}");
+    let auth = |i: usize| {
+        seen[i]
+            .3
+            .iter()
+            .find(|(k, _)| k == "authorization")
+            .map(|(_, v)| v.clone())
+    };
+    assert_eq!(auth(0).as_deref(), Some("Bearer AT1"));
+    assert_eq!(
+        seen[1].2,
+        "grant_type=refresh_token&refresh_token=RT1&client_id=c"
+    );
+    assert_eq!(auth(2).as_deref(), Some("Bearer AT2"));
+    assert!(!r.out().contains("AT1") && !r.out().contains("AT2"));
+    assert!(!r.err().contains("AT1") && !r.err().contains("AT2"));
+    let (v, _) = saved(dir.path());
+    assert_eq!(v["servers"][SERVER]["access_token"], "AT2");
+}
+
+/// A second 401 after the refresh is the bridge's -32001, not a loop.
+#[test]
+fn mcp_with_a_saved_login_stops_after_a_second_401() {
+    let dir = tmp();
+    let (mut sys, idp) = saved_login(dir.path());
+    let before = idp.seen.lock().unwrap().len();
+    idp.push("POST", &format!("{SERVER}/mcp"), 401, vec![], json!({}));
+    idp.push(
+        "POST",
+        &format!("{ISSUER}/token"),
+        200,
+        vec![],
+        json!({"access_token": "AT2"}),
+    );
+    idp.push("POST", &format!("{SERVER}/mcp"), 401, vec![], json!({}));
+    sys.input = std::io::Cursor::new(format!("{MCP_CALL}\n").into_bytes());
+    let r = lfrg_with(&mut sys, &["mcp"]);
+    let out: Value = serde_json::from_str(r.out().lines().next().unwrap()).unwrap();
+    assert_eq!(out["id"], 7, "{}", r.out());
+    assert_eq!(out["error"]["code"], -32001, "{}", r.out());
+    let seen = idp.seen.lock().unwrap();
+    let seen = &seen[before..];
+    let refreshes = seen
+        .iter()
+        .filter(|s| s.1.starts_with(&format!("{ISSUER}/token")))
+        .count();
+    assert_eq!(refreshes, 1, "one refresh, no loop: {seen:?}");
+    assert_eq!(seen.len(), 3, "call, refresh, retry, then stop");
+}
+
 #[test]
 fn a_saved_token_is_used_and_refreshed_once_on_a_401() {
     let dir = tmp();

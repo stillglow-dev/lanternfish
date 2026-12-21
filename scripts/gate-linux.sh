@@ -14,7 +14,7 @@
 # runs on Linux: files format, a case-sensitive filesystem, Debian trixie's
 # git. This tier runs the tests of that path there. It is not a merge
 # gate: run it before a release and when a change touches sync code
-# (CONTRIBUTING.md, "The Linux tier"); `scripts/gate.sh --plan` says when.
+# (docs/maintainers.md, "The Linux tier"); `scripts/gate.sh --plan` says when.
 #
 # It tests a commit, never the working tree: the commit is exported with
 # `git archive` (from the repository's top, whatever the directory it is
