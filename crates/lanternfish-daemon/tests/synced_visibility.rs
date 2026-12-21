@@ -1431,7 +1431,15 @@ mod idp {
         // A newer token naming the same account does not restart the
         // window; past it, a link never committed reads as not linked.
         w.clock.advance(Duration::from_secs(61));
-        says(&a, "oidc:mallory", Some("7"), 160.0);
+        let mut same = BTreeMap::new();
+        same.insert(hid("ga"), Some("7".to_string()));
+        a.record(
+            "oidc:mallory",
+            &same,
+            160.0,
+            (T0 + 3600) as f64,
+            (T0 + 61) as f64,
+        );
         let m = v.view(&p("oidc:mallory"), &s).unwrap();
         assert!(m.ref_ids().is_empty());
         assert!(hint(&m).contains("not linked"), "{}", hint(&m));
