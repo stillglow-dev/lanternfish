@@ -33,6 +33,9 @@ pub enum TransportError {
     Refused(String),
     /// Connection or protocol failure.
     Connection(String),
+    /// An answer refused because its end cannot be told, it ended before
+    /// its declared end, or it is too large.
+    Answer(String),
 }
 
 impl std::fmt::Display for TransportError {
@@ -40,11 +43,14 @@ impl std::fmt::Display for TransportError {
         match self {
             TransportError::Refused(s) => write!(f, "refused: {s}"),
             TransportError::Connection(s) => write!(f, "connection: {s}"),
+            TransportError::Answer(s) => f.write_str(s),
         }
     }
 }
 
-/// Sends one request.
+/// Sends one request. A server that was reached but whose answer is not
+/// taken (its end cannot be told, it was cut, or it is malformed) gives
+/// [`TransportError::Answer`].
 pub trait Transport: std::fmt::Debug {
     /// Send `method url` with `headers` and `body`.
     fn request(
@@ -193,6 +199,19 @@ impl Transport for HttpTransport {
                 "the server answered with a redirect ({status}); give its final URL"
             )));
         }
+        // The same framing rule as `lfrg open`: a body is whole only when
+        // its framing says so, never because the connection ended.
+        // An HTTP/1.0 answer with a Content-Length is taken here (its end
+        // can be told); `lfrg open` keeps its stricter HTTP/1.1-only rule.
+        let declared = framing(
+            method,
+            status,
+            resp.version(),
+            resp.headers(),
+            MAX_BODY,
+            true,
+        )
+        .map_err(answer_error)?;
         let headers = resp
             .headers()
             .iter()
@@ -207,13 +226,44 @@ impl Transport for HttpTransport {
             .with_config()
             .limit(MAX_BODY)
             .read_to_vec()
-            .map_err(|e| TransportError::Connection(e.to_string()))?;
+            .map_err(|e| {
+                let text = e.to_string();
+                match framed_error(e, true) {
+                    f @ (FramedError::Cut | FramedError::Large) => answer_error(f),
+                    // The head was read, so a protocol error here (a bad
+                    // chunk header) is about the server's answer.
+                    FramedError::Malformed => TransportError::Answer(
+                        "the server's answer is not well-formed HTTP, so it was not taken".into(),
+                    ),
+                    _ => TransportError::Connection(text),
+                }
+            })?;
+        // Unreachable under the current ureq (a cut body raises EOF first); kept as a guard.
+        if declared.is_some_and(|n| n != body.len() as u64) {
+            return Err(answer_error(FramedError::Cut));
+        }
         Ok(Reply {
             status,
             headers,
             body,
         })
     }
+}
+
+/// The [`TransportError`] for an answer the framing rule refuses.
+fn answer_error(e: FramedError) -> TransportError {
+    TransportError::Answer(
+        match e {
+            FramedError::Cut => "the server's answer ended before its declared end",
+            FramedError::Large => "the server's answer is larger than 256 MiB",
+            _ => {
+                "the server's answer does not say where it ends (one Content-Length, \
+                 or chunked encoding over HTTP/1.1, is needed), so a cut answer \
+                 could not be told from a whole one"
+            }
+        }
+        .into(),
+    )
 }
 
 /// Why [`HttpTransport::request_framed`] took no answer.
@@ -242,7 +292,8 @@ impl HttpTransport {
     /// One exchange for `lfrg open`: a 3xx answer is returned, not
     /// refused, and an answer is returned only when its body provably
     /// ended where its framing says, and is at most `max_body` bytes.
-    /// Everything else uses [`Transport::request`], which is unchanged.
+    /// Everything else uses [`Transport::request`], which applies the same
+    /// framing rule but also takes HTTP/1.0 with one Content-Length.
     pub fn request_framed(
         &self,
         method: &str,
@@ -271,7 +322,14 @@ impl HttpTransport {
         };
         let mut resp = res.map_err(|e| framed_error(e, false))?;
         let status = resp.status().as_u16();
-        let declared = framing(method, status, resp.version(), resp.headers(), max_body)?;
+        let declared = framing(
+            method,
+            status,
+            resp.version(),
+            resp.headers(),
+            max_body,
+            false,
+        )?;
         let headers = resp
             .headers()
             .iter()
@@ -306,15 +364,23 @@ impl HttpTransport {
 /// connection ends, both headers, two lengths, another coding, an
 /// HTTP/1.0 answer) is refused, even when its body looks complete: its end
 /// cannot be told apart from a cut. Returns the declared length.
+///
+/// With `http10_length`, an HTTP/1.0 answer is also taken when it carries
+/// one `Content-Length` and no `Transfer-Encoding`: its end can be told.
+/// Chunked never counts in HTTP/1.0, as ureq reads such a body to the
+/// close.
 fn framing(
     method: &str,
     status: u16,
     version: ureq::http::Version,
     headers: &ureq::http::HeaderMap,
     max_body: u64,
+    http10_length: bool,
 ) -> Result<Option<u64>, FramedError> {
+    use ureq::http::Version;
     use ureq::http::header::{CONTENT_LENGTH, TRANSFER_ENCODING};
-    if version != ureq::http::Version::HTTP_11 {
+    let http11 = version == Version::HTTP_11;
+    if !http11 && !(http10_length && version == Version::HTTP_10) {
         return Err(FramedError::Malformed);
     }
     if method.eq_ignore_ascii_case("HEAD") || status < 200 || status == 204 || status == 304 {
@@ -344,7 +410,7 @@ fn framing(
             }
             Ok(Some(n))
         }
-        ([], [c]) if c.eq_ignore_ascii_case(b"chunked") => Ok(None),
+        ([], [c]) if http11 && c.eq_ignore_ascii_case(b"chunked") => Ok(None),
         _ => Err(FramedError::Malformed),
     }
 }

@@ -2062,6 +2062,122 @@ fn r145_claim_linked_tokenless_account_is_probed_before_the_next_user_round() {
     assert_eq!(facts.links[0].user_snapshot.map(|(_, ok)| ok), Some(true));
 }
 
+/// `principal add <name> --link bbc=<account> --no-host-check`, as the CLI
+/// writes it: `Store::enroll_add` alone, with no reconcile after it (the
+/// store method inserts the link row in its own transaction).
+fn enroll_add_only(st: &mut Store, name: &str, account: &str) {
+    let k = enrolled_link::key();
+    let now = UnixMillis::now();
+    st.enroll_add(
+        &lanternfish_scm::store::EnrollAdd {
+            principal_id: format!("eval:{name}"),
+            display: name.into(),
+            kind: "user".into(),
+            token_mac: k.token_mac(&format!("token-of-{name}")),
+            expires_at: now.0 + 86_400_000,
+            unchecked: true,
+            links: vec![(HostId::new("bbc").unwrap(), account.into())],
+        },
+        &k,
+        now,
+    )
+    .unwrap();
+}
+
+/// A Bitbucket Cloud member enrolled with `principal add` (no delegated
+/// token) after the sync role's first round gets the token-less complete,
+/// empty snapshot at the loop's next tick, not at the next user round
+/// (`user_sync_interval_s` away), as an IdP-claimed link does. The
+/// round-end hook is the sync role's own (the config's and the enrolled
+/// links reconciled with the enrollment key), so nothing but
+/// `Store::enroll_add` links the account. Only one round runs.
+#[test]
+fn an_enrolled_tokenless_account_is_probed_at_the_next_tick() {
+    let _log = log_sink::shared();
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Instant;
+    let f = fx();
+    *f.swap.0.lock().unwrap() = Arc::new(replay_with(tools_row));
+    let cfg = check(&config_text(f._dir.path())).unwrap();
+    let key = enrolled_link::key();
+    let carol = uuid_of("accounts", "carol");
+    assert!(
+        enrolled_link::user_snap(&f.store, "bbc", &carol).is_none(),
+        "no user snapshot before the enrolment"
+    );
+    let stop = AtomicBool::new(false);
+    let rounds = AtomicUsize::new(0);
+    let seen = Mutex::new(None);
+    let store_path = f.store_path.clone();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut st = Store::open(&store_path).unwrap();
+            let t0 = Instant::now();
+            while rounds.load(Ordering::SeqCst) == 0 && t0.elapsed() < Duration::from_secs(60) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if rounds.load(Ordering::SeqCst) > 0 {
+                enroll_add_only(&mut st, "carol", &carol);
+                let t1 = Instant::now();
+                while t1.elapsed() < Duration::from_secs(10) {
+                    if let Some(c) = enrolled_link::user_snap(&st, "bbc", &carol) {
+                        *seen.lock().unwrap() = Some(c);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            stop.store(true, Ordering::SeqCst);
+        });
+        let after = |st: &mut Store| {
+            identity::apply_with(st, &cfg, &NoResolver, Some(&key), UnixMillis::now())?;
+            rounds.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        lanternfish_daemon::sync::run_host(
+            &f.hs,
+            &store_path,
+            &Default::default(),
+            &stop,
+            Duration::from_millis(20),
+            Duration::from_secs(3600),
+            &after,
+        )
+        .unwrap();
+    });
+    assert_eq!(rounds.load(Ordering::SeqCst), 1, "one round only");
+    let snap = seen
+        .into_inner()
+        .unwrap()
+        .expect("an enrolled token-less account is probed before the next user round");
+    assert!(snap.complete && snap.grants.is_empty(), "{snap:?}");
+    assert!(enrolled_link::probed(&f.store, "carol", "bbc"));
+}
+
+/// Fail closed: an enrolment revoked before the tick is not probed.
+#[test]
+fn a_revoked_enrolment_is_not_topped_up() {
+    let _log = log_sink::shared();
+    use lanternfish_daemon::engine::bbc_tokenless_top_up;
+    let mut f = fx();
+    *f.swap.0.lock().unwrap() = Arc::new(replay_with(tools_row));
+    f.setup();
+    let (carol, owner) = (uuid_of("accounts", "carol"), uuid_of("accounts", "owner"));
+    enroll_add_only(&mut f.store, "carol", &carol);
+    enroll_add_only(&mut f.store, "owner", &owner);
+    assert!(
+        f.store
+            .enroll_revoke("eval:owner", &enrolled_link::key(), UnixMillis::now())
+            .unwrap()
+    );
+    assert_eq!(bbc_tokenless_top_up(&mut f.store, &f.hs).unwrap(), 1);
+    assert!(enrolled_link::user_snap(&f.store, "bbc", &carol).is_some());
+    assert!(
+        enrolled_link::user_snap(&f.store, "bbc", &owner).is_none(),
+        "a revoked enrolment was probed"
+    );
+}
+
 /// Link `acct` to `principal` through an IdP claim, as the writer does.
 fn claim(store: &mut Store, principal: &str, acct: &str) {
     store

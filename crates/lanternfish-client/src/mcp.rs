@@ -256,6 +256,12 @@ impl Bridge<'_> {
             }
             let r = match self.t.request("POST", &self.url, &h, Some(raw)) {
                 Ok(r) => r,
+                // Reached, but its answer's end cannot be told, or it was cut.
+                Err(e @ crate::transport::TransportError::Answer(_)) => {
+                    let m = format!("lanternfish: {e}");
+                    self.fail(sys, &ids, code::INTERNAL, &m);
+                    return;
+                }
                 Err(e) => {
                     let m = format!("lanternfish: cannot reach the server: {e}");
                     self.fail(sys, &ids, code::UNREACHABLE, &m);

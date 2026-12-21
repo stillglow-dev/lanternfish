@@ -954,6 +954,13 @@ fn gitea_add_by_login_confirms_through_search() {
         ]
     );
     assert!(list(&w).contains("gt=7"));
+    // Gitea's team access comes from its user round only.
+    assert!(
+        r.err
+            .contains("first user round on each linked host (about 15 min)"),
+        "{}",
+        r.err
+    );
 }
 
 // ---- R124 operator UX (journey and slice-2 review findings) --------------
@@ -984,6 +991,51 @@ fn add_note_names_what_members_see_until_the_first_user_round() {
         r.err
     );
     assert!(!r.err.contains("link pending"), "{}", r.err);
+    // GitLab probes an enrolled account (its link is written with the
+    // enrolment) at the sync loop's next tick, not at the next user round.
+    assert!(r.err.contains("next tick"), "{}", r.err);
+    assert!(!r.err.contains("first user round"), "{}", r.err);
+}
+
+/// Bitbucket Cloud: an account with no delegated token is probed at the
+/// next tick (the tick writes its token-less snapshot); one with a token
+/// waits for its first user round, which reads the token's listing.
+#[test]
+fn add_note_for_bitbucket_cloud_depends_on_the_delegated_token() {
+    let _log = log_sink::shared();
+    let acct = "{b0000000-0000-4000-8000-0000000000b1}";
+    let with_token = world_with(|t| {
+        let end = t.find("perms.token").unwrap();
+        let start = t[..end].rfind("file:").unwrap();
+        let secret = format!("{}perms.token", &t[start..end]);
+        let at = t.find("[[host]]\nid = \"gt\"").unwrap();
+        format!(
+            "{}[[host.bbc.user_token]]\naccount = \"{acct}\"\nsecret = \"{secret}\"\n\n{}",
+            &t[..at],
+            &t[at..]
+        )
+    });
+    let note = |w: &World| {
+        let hosts = Hosts::new();
+        let r = add(
+            w,
+            &hosts,
+            AddArgs {
+                links: vec![format!("bbc={acct}")],
+                no_host_check: true,
+                ..args("jane")
+            },
+            true,
+        );
+        r.res.as_ref().unwrap();
+        r.err
+    };
+    let err = note(&world());
+    assert!(err.contains("next tick"), "{err}");
+    assert!(!err.contains("first user round"), "{err}");
+    let err = note(&with_token);
+    assert!(err.contains("first user round"), "{err}");
+    assert!(!err.contains("next tick"), "{err}");
 }
 
 /// A9 and slice-2 N2: everything that can be checked locally is checked
