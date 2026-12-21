@@ -781,8 +781,14 @@ fn zoekt_keeps_lines_of_atoms_under_a_false_and() {
     if skip() {
         return;
     }
-    never_silently_short(
-        &[json!({"query": "(alpha beta) or gamma", "syntax": "zoekt",
-                                  "k": null, "scope": {"repos": ["h/zf"]}})],
-    );
+    // The And false (beta absent), then true: a true And's atoms are
+    // reached twice, and each line still counts once.
+    never_silently_short(&[
+        json!({"query": "(alpha beta) or gamma", "syntax": "zoekt",
+               "k": null, "scope": {"repos": ["h/zf"]}}),
+        json!({"query": "(alpha gamma) or beta", "syntax": "zoekt",
+               "k": null, "scope": {"repos": ["h/zf"]}}),
+        json!({"query": "(alpha gamma) or beta", "syntax": "zoekt", "mode": "files",
+               "k": null, "scope": {"repos": ["h/zf"]}}),
+    ]);
 }
