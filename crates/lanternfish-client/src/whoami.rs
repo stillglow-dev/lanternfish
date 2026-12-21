@@ -10,6 +10,13 @@
 //! printed `2027-01-11`. lfrg prints the same date, and in `setup` and
 //! `whoami` also the instant: `2027-01-11 (the last day, UTC; access ends
 //! 2027-01-12T00:00:00Z)`.
+//!
+//! **An identity provider's token** (OIDC) has no end of access the
+//! operator set, but the access token itself expires, often in minutes:
+//! the server gives that instant as `token_expires_at` (the verified `exp`
+//! claim). `whoami` prints it, and with a saved `lfrg login` says whether
+//! lfrg renews it (a refresh token) or the sign-in must be repeated. No
+//! warning: the operator cannot extend it.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -35,6 +42,9 @@ pub struct Whoami {
     pub expires_ms: Option<u64>,
     /// `expires_at` given as a string (kept as given).
     pub expires_text: Option<String>,
+    /// `token_expires_at` as unix ms: the presented token's own expiry
+    /// (an identity provider's access token).
+    pub token_expires_ms: Option<u64>,
     /// The server has no `/v1/whoami` (404).
     pub unchecked: bool,
 }
@@ -81,6 +91,7 @@ fn fetch_status(
                 kind: s("kind"),
                 expires_ms: v["expires_at"].as_u64(),
                 expires_text: v["expires_at"].as_str().map(str::to_string),
+                token_expires_ms: v["token_expires_at"].as_u64(),
                 unchecked: false,
             })
         }
@@ -140,6 +151,25 @@ impl Whoami {
             ),
             (None, Some(t)) => t.clone(),
             (None, None) => "never".into(),
+        }
+    }
+
+    /// `whoami`'s `expires:` value with the token's `source`: the
+    /// principal's expiry when the server gives one ([`Self::expiry_long`],
+    /// unchanged), else the token's own instant and, for a saved sign-in,
+    /// whether lfrg renews it; `never` only when neither expires.
+    fn expiry_for(&self, source: &Source) -> String {
+        let principal_ends = self.expires_ms.is_some() || self.expires_text.is_some();
+        let Some(ms) = self.token_expires_ms.filter(|_| !principal_ends) else {
+            return self.expiry_long();
+        };
+        let at = rfc3339_ms(ms);
+        match source {
+            Source::Saved(s) if s.refresh_token.is_some() => {
+                format!("{at} (renewed automatically)")
+            }
+            Source::Saved(_) => format!("{at} (then run `lfrg login` again)"),
+            Source::Static => at,
         }
     }
 
@@ -241,15 +271,15 @@ pub fn run(argv: Vec<String>, sys: &mut dyn Sys, esc: &Escaper) -> i32 {
             return code;
         }
     };
-    let res = (|| -> Result<(String, Whoami), String> {
+    let res = (|| -> Result<(String, Whoami, Source), String> {
         let cfg = auth::load_config(sys)?;
         let server = crate::server_url(sys, cli.server.as_deref(), &cfg)?;
         let ca = crate::read_ca(cli.ca_file.as_deref().or(cfg.ca_file.as_deref()))?;
         let (token, source) = auth::token(sys, &cfg, cli.token_file.as_deref(), &server)?;
         let tls = crate::tls_for(&cfg, ca)?;
         let t = sys.transport(&tls).map_err(|e| e.to_string())?;
-        let w = match fetch_status(t.as_ref(), &server, &token, &source) {
-            Ok(w) => w,
+        let (w, source) = match fetch_status(t.as_ref(), &server, &token, &source) {
+            Ok(w) => (w, source),
             // Like a search: a saved sign-in is refreshed once on a 401
             // before it is blamed (R124 L-2).
             Err((Some(401), m)) => match &source {
@@ -260,7 +290,7 @@ pub fn run(argv: Vec<String>, sys: &mut dyn Sys, esc: &Escaper) -> i32 {
                             say(sys, &Escaper::for_stderr(tty).text(&w));
                         }
                         let src = Source::Saved(n.clone());
-                        fetch(t.as_ref(), &server, &n.access_token, &src)?
+                        (fetch(t.as_ref(), &server, &n.access_token, &src)?, src)
                     }
                     None => return Err(m),
                 },
@@ -273,10 +303,10 @@ pub fn run(argv: Vec<String>, sys: &mut dyn Sys, esc: &Escaper) -> i32 {
                 "{server} has no /v1/whoami (a server older than this client expects): it cannot say who this token is"
             ));
         }
-        Ok((server, w))
+        Ok((server, w, source))
     })();
     match res {
-        Ok((server, w)) => {
+        Ok((server, w, source)) => {
             let out_esc = Escaper::for_stderr(sys.out_is_tty());
             let mut p = out_esc.text(w.principal.as_deref().unwrap_or("(unnamed)"));
             if let Some(k) = &w.kind {
@@ -285,7 +315,7 @@ pub fn run(argv: Vec<String>, sys: &mut dyn Sys, esc: &Escaper) -> i32 {
             let lines = [
                 format!("server: {}", out_esc.text(&server)),
                 format!("principal: {p}"),
-                format!("expires: {}", out_esc.text(&w.expiry_long())),
+                format!("expires: {}", out_esc.text(&w.expiry_for(&source))),
             ];
             let out = sys.out();
             for l in lines {

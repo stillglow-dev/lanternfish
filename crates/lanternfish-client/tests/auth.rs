@@ -280,6 +280,61 @@ fn whoami_refreshes_a_saved_sign_in_once_on_a_401() {
     assert_eq!(auth(n - 1).as_deref(), Some("Bearer AT2"));
 }
 
+/// `lfrg whoami` with a saved sign-in: the access token's own expiry
+/// (the server's `token_expires_at`, from the validated `exp`), and that
+/// lfrg renews it when it holds a refresh token; without one, how to sign
+/// in again. Never "never" for a token that expires.
+#[test]
+fn whoami_shows_a_saved_sign_ins_expiry_and_renewal() {
+    let who = json!({"principal": "oidc:alice", "kind": "user", "expires_at": null,
+                     "token_expires_at": 1_799_712_300_000u64});
+    let dir = tmp();
+    let (mut sys, idp) = saved_login(dir.path());
+    idp.push(
+        "GET",
+        &format!("{SERVER}/v1/whoami"),
+        200,
+        vec![],
+        who.clone(),
+    );
+    let r = lfrg_with(&mut sys, &["whoami"]);
+    assert_eq!(r.code, 0, "{}", r.err());
+    assert_eq!(
+        r.out(),
+        format!(
+            "server: {SERVER}\nprincipal: oidc:alice (user)\n\
+             expires: 2027-01-12T00:05:00Z (renewed automatically)\n"
+        )
+    );
+    assert_eq!(r.err(), "");
+
+    // A sign-in without a refresh token.
+    let dir = tmp();
+    let idp = Arc::new(Idp::default());
+    discovery(&idp);
+    idp.push("POST", &format!("{ISSUER}/device"), 200, vec![],
+        json!({"device_code": "DC", "user_code": "U", "verification_uri": "https://idp.example.test/a", "interval": 1}));
+    idp.push(
+        "POST",
+        &format!("{ISSUER}/token"),
+        200,
+        vec![],
+        json!({"access_token": "AT1"}),
+    );
+    let mut sys = mem(dir.path(), Some(idp.clone()));
+    assert_eq!(lfrg_with(&mut sys, &["login", "--client-id", "c"]).code, 0);
+    idp.push("GET", &format!("{SERVER}/v1/whoami"), 200, vec![], who);
+    let r = lfrg_with(&mut sys, &["whoami"]);
+    assert_eq!(r.code, 0, "{}", r.err());
+    assert_eq!(
+        r.out(),
+        format!(
+            "server: {SERVER}\nprincipal: oidc:alice (user)\n\
+             expires: 2027-01-12T00:05:00Z (then run `lfrg login` again)\n"
+        )
+    );
+}
+
 /// A login saved by `lfrg login` against the scripted identity provider.
 fn saved_login(dir: &std::path::Path) -> (Mem, Arc<Idp>) {
     let idp = Arc::new(Idp::default());

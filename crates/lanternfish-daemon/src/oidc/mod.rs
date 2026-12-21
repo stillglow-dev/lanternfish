@@ -388,11 +388,16 @@ impl OidcAuthenticator {
         } else {
             PrincipalKind::User
         };
+        // The token's own expiry, from the verified `exp` (seconds), as
+        // the claim says: the leeway is the server's tolerance, not the
+        // token's life.
+        let token_expires_at = Some((c.exp * 1000.0) as i64);
         Ok(Principal {
             id,
             display,
             kind,
             restriction: None,
+            token_expires_at,
         })
     }
 

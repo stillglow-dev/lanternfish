@@ -769,21 +769,35 @@ fdenv() {
   } >"$H/.fd-env"
 }
 newhome() { HN=$((HN + 1)); H="$TMP/h/$HN"; mkdir -p "$H"; fdenv; }
+# --try probes its port on 127.0.0.1 and refuses a busy one, so no run may
+# depend on the real default (8765) being free: a run with --try and no
+# --port gets --port $FREE, a port this test found free. The default itself
+# is checked without binding it (the help text and the line that sets it).
+withport() { # ARGS...: sets WARGS to ARGS, plus --port $FREE for --try without --port
+  local a try=0 given=0
+  for a in "$@"; do
+    case "$a" in --try) try=1 ;; --port) given=1 ;; esac
+  done
+  WARGS=("$@")
+  if [ "$try" = 1 ] && [ "$given" = 0 ]; then WARGS+=(--port "$FREE"); fi
+}
 inst() { # SCENARIO ARGS...: run the filled script of SCENARIO, as $SH, in $H
   local s="$1"
   shift
+  withport "$@"
   fdenv
   out="$(cd "$TMP/cwd" && env -i HOME="$H" PATH="$IPATH" TMPDIR="$TMP/t" LC_ALL=C \
     CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" ${XENV[@]+"${XENV[@]}"} \
-    $SH "$TMP/s/$s.sh" "$@" 2>&1 </dev/null)" && rc=0 || rc=$?
+    $SH "$TMP/s/$s.sh" ${WARGS[@]+"${WARGS[@]}"} 2>&1 </dev/null)" && rc=0 || rc=$?
 }
 pinst() { # the same, piped as from curl: cat script | sh -s -- ARGS
   local s="$1"
   shift
+  withport "$@"
   fdenv
   out="$(cd "$TMP/cwd" && cat "$TMP/s/$s.sh" | env -i HOME="$H" PATH="$IPATH" TMPDIR="$TMP/t" LC_ALL=C \
     CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" ${XENV[@]+"${XENV[@]}"} \
-    $SH -s -- "$@" 2>&1)" && rc=0 || rc=$?
+    $SH -s -- ${WARGS[@]+"${WARGS[@]}"} 2>&1)" && rc=0 || rc=$?
 }
 qsrun() { # ARGS...: run the installed lanternfish-quickstart in $H, from $TMP/cwd
   out="$(cd "$TMP/cwd" && env -i HOME="$H" PATH="$TPATH" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" ${XENV[@]+"${XENV[@]}"} \
@@ -1026,11 +1040,15 @@ suite() {
   truth "[$SH] --try: the wrapper is a script, not a link, and execs the installed quickstart.sh" \
     "$([ -f "$H/.local/bin/lanternfish-quickstart" ] && [ ! -L "$H/.local/bin/lanternfish-quickstart" ] && [ -x "$H/.local/bin/lanternfish-quickstart" ] && grep -q "exec '$H/$SHARE/quickstart/$V/quickstart.sh' \"\$@\"" "$H/.local/bin/lanternfish-quickstart"; echo $?)"
   truth "[$SH] --try: the wrapper sets no LF_IMAGE_DIR" "$(! grep -q LF_IMAGE_DIR "$H/.local/bin/lanternfish-quickstart"; echo $?)"
-  truth "[$SH] --try: quickstart.sh ran up --repos DIR" "$(grep -qx "run up --repos $REPOS" "$H/qs.log"; echo $?)"
+  truth "[$SH] --try: quickstart.sh ran up --repos DIR" "$(grep -qx "run up --repos $REPOS --port $FREE" "$H/qs.log"; echo $?)"
   truth "[$SH] --try: quickstart.sh read nothing from stdin" "$(grep -qx "stdin 0" "$H/qs.log"; echo $?)"
   truth "[$SH] --try: quickstart.sh got LF_LFRG, the client this run installed" "$(grep -qx "lfrg $H/.local/bin/lfrg" "$H/qs.log"; echo $?)"
   check "[$SH] --try: the quick start's agent line names <bin dir>/lfrg" 0 "$rc" "$out" "claude mcp add lanternfish -- $H/.local/bin/lfrg mcp"
-  check "[$SH] --try: the plan names the https address" 0 "$rc" "$out" "serves https://127.0.0.1:8765/"
+  check "[$SH] --try: the plan names the https address" 0 "$rc" "$out" "serves https://127.0.0.1:$FREE/"
+  # the default port, without binding it: what --port N's help says, and the
+  # line that falls back to it (a run that used it would need 8765 free)
+  truth "[$SH] --try: without --port the port is 8765 (help text and the fallback line)" \
+    "$(grep -q -- '--port N .*(default 8765)' "$TMP/s/good.sh" && grep -qF 'lf_try_port=${lf_port:-8765}' "$TMP/s/good.sh"; echo $?)"
   truth "[$SH] --try: the installer's own lines name no http address, token header or http transport" \
     "$(! printf '%s\n' "$out" | grep -v '^  claude mcp add' | grep -qE 'http://127|Bearer|--transport http'; echo $?)"
   truth "[$SH] --try: quickstart.sh got LF_IMAGE and LF_IMAGE_DIR unset" \
@@ -1814,7 +1832,7 @@ b"
   truth "[$SH] interrupted download: no earlier fetch of the server archive in the log" "$(! grep -q "^GET /slow/$SRV_ARM" "$SRVLOG"; echo $?)"
   set -m
   (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
-    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/slow.sh" --try "$REPOS" \
+    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/slow.sh" --try "$REPOS" --port "$FREE" \
     >"$TMP/int.out" 2>&1 </dev/null) &
   n=$!
   set +m
@@ -1837,7 +1855,7 @@ b"
   newhome; fdenv FD_BUILD_SLEEP=30; : >"$TMP/docker.log"
   set -m
   (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
-    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" FD_BUILD_SLEEP=30 $SH "$TMP/s/good.sh" --try "$REPOS" \
+    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" FD_BUILD_SLEEP=30 $SH "$TMP/s/good.sh" --try "$REPOS" --port "$FREE" \
     >"$TMP/int.out" 2>&1 </dev/null) &
   n=$!
   set +m
@@ -1854,7 +1872,7 @@ b"
   # the installer's shell alone stopped (not its process group): it stops the build
   newhome; fdenv FD_BUILD_SLEEP=3; : >"$TMP/docker.log"
   (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
-    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" FD_BUILD_SLEEP=3 $SH "$TMP/s/good.sh" --try "$REPOS" \
+    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" FD_BUILD_SLEEP=3 $SH "$TMP/s/good.sh" --try "$REPOS" --port "$FREE" \
     >"$TMP/int.out" 2>&1 </dev/null) &
   n=$!
   for _ in $(seq 1 150); do [ -s "$(E)/build" ] && break; sleep 0.1; done
@@ -1877,7 +1895,7 @@ b"
         newhome; fdenv "${xe[@]}"; : >"$TMP/docker.log"
         [ "$to" = alone ] || set -m
         (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
-          CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" "${xe[@]}" $SH "$TMP/s/good.sh" --try "$REPOS" \
+          CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" "${xe[@]}" $SH "$TMP/s/good.sh" --try "$REPOS" --port "$FREE" \
           >"$TMP/int.out" 2>&1 </dev/null) &
         n=$!
         set +m
@@ -1905,7 +1923,7 @@ b"
     newhome; fdenv FD_NOBUILDX=1 FD_STEPS_FIRST=1 FD_BUILD_SLEEP=5; : >"$TMP/docker.log"
     set -m
     (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
-      CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/good.sh" --try "$REPOS" \
+      CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/good.sh" --try "$REPOS" --port "$FREE" \
       >"$TMP/int.out" 2>&1 </dev/null) &
     n=$!
     set +m
@@ -1921,7 +1939,7 @@ b"
   # docker died: the installer waits for that end, then removes the image
   newhome; fdenv FD_BUILD_SLEEP=3 FD_PLUGIN=orphan; : >"$TMP/docker.log"
   (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
-    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/good.sh" --try "$REPOS" \
+    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/good.sh" --try "$REPOS" --port "$FREE" \
     >"$TMP/int.out" 2>&1 </dev/null) &
   n=$!
   for _ in $(seq 1 150); do [ -s "$(E)/build" ] && break; sleep 0.1; done
@@ -1941,7 +1959,7 @@ b"
   newhome; fdenv FD_BUILD_SLEEP=30 FD_PLUGIN=orphan; : >"$TMP/docker.log"
   set -m
   (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
-    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/good.sh" --try "$REPOS" \
+    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/good.sh" --try "$REPOS" --port "$FREE" \
     >"$TMP/int.out" 2>&1 </dev/null) &
   n=$!
   set +m
@@ -1964,7 +1982,7 @@ b"
   newhome; fdenv FD_BUILD_SLEEP=30 FD_PLUGIN=orphan; : >"$TMP/docker.log"
   set -m
   (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
-    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/good.sh" --try "$REPOS" \
+    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/good.sh" --try "$REPOS" --port "$FREE" \
     >"$TMP/int.out" 2>&1 </dev/null) &
   n=$!
   set +m
@@ -1985,7 +2003,7 @@ b"
   newhome; fdenv FD_BUILD_SLEEP=6 FD_PLUGIN=orphan; : >"$TMP/docker.log"
   set -m
   (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
-    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/good.sh" --try "$REPOS" \
+    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/good.sh" --try "$REPOS" --port "$FREE" \
     >"$TMP/int.out" 2>&1 </dev/null) &
   n=$!
   set +m
@@ -2001,7 +2019,7 @@ b"
   # pull (which left its status): the check's docker is stopped and waited for
   newhome; fdenv FD_RUN_SLEEP=30; : >"$TMP/docker.log"
   (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
-    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" FD_RUN_SLEEP=30 $SH "$TMP/s/good.sh" --try "$REPOS" \
+    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" FD_RUN_SLEEP=30 $SH "$TMP/s/good.sh" --try "$REPOS" --port "$FREE" \
     >"$TMP/int.out" 2>&1 </dev/null) &
   n=$!
   for _ in $(seq 1 150); do [ -e "$(E)/running" ] && break; sleep 0.1; done
@@ -2017,7 +2035,7 @@ b"
   newhome; fdenv FD_RUN_SLEEP=30 FD_RM_HANG=40; : >"$TMP/docker.log"
   set -m
   (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
-    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/good.sh" --try "$REPOS" \
+    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/good.sh" --try "$REPOS" --port "$FREE" \
     >"$TMP/int.out" 2>&1 </dev/null) &
   n=$!
   set +m
@@ -2039,7 +2057,7 @@ b"
   newhome; fdenv FD_RUN_SLEEP=30 FD_RM_HANG=60; : >"$TMP/docker.log"
   set -m
   (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
-    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/good.sh" --try "$REPOS" \
+    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/good.sh" --try "$REPOS" --port "$FREE" \
     >"$TMP/int.out" 2>&1 </dev/null) &
   n=$!
   set +m
@@ -2058,7 +2076,7 @@ b"
     newhome; fdenv "$1"; : >"$TMP/docker.log"
     set -m
     (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
-      CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" "$1" $SH "$TMP/s/good.sh" --try "$REPOS" \
+      CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" "$1" $SH "$TMP/s/good.sh" --try "$REPOS" --port "$FREE" \
       >"$TMP/int.out" 2>&1 </dev/null) &
     n=$!
     set +m
@@ -2088,7 +2106,7 @@ b"
   newhome; fdenv FD_PULL_SLEEP=30 FD_PULL_IGNORE=1; : >"$TMP/docker.log"
   set -m
   (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
-    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/good.sh" --try "$REPOS" \
+    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/good.sh" --try "$REPOS" --port "$FREE" \
     >"$TMP/int.out" 2>&1 </dev/null) &
   n=$!
   set +m
@@ -2109,7 +2127,7 @@ b"
     shift
     set -m
     (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
-      CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/good.sh" --try "$REPOS" \
+      CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/good.sh" --try "$REPOS" --port "$FREE" \
       >"$TMP/int.out" 2>&1 </dev/null) &
     n=$!
     set +m
@@ -2154,7 +2172,7 @@ b"
   newhome; fdenv; : >"$TMP/docker.log"
   set -m
   (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
-    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" FQ_UP_SLEEP=30 $SH "$TMP/s/good.sh" --try "$REPOS" \
+    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" FQ_UP_SLEEP=30 $SH "$TMP/s/good.sh" --try "$REPOS" --port "$FREE" \
     >"$TMP/int.out" 2>&1 </dev/null) &
   n=$!
   set +m
@@ -2193,9 +2211,9 @@ b"
   newhome; mkdir -p "$TMP/my repos's/a/.git"; XENV=(FQ_UP_RC=3)
   inst good --try "$TMP/my repos's"
   check "[$SH] up fails, DIR with a space and a quote: the re-run command is quoted for the shell" 3 "$rc" "$(grep 'did not start' <<<"$out")" \
-    "then run: lanternfish-quickstart up --repos '$TMP/my repos'\\\\''s' (or"
+    "then run: lanternfish-quickstart up --repos '$TMP/my repos'\\\\''s' --port $FREE (or"
   l="$(grep 'did not start' <<<"$out" | sed -n "s/.*then run: lanternfish-quickstart \(.*\) (or this installer again).*/\1/p")"
-  truth "[$SH] ... and a shell reads it back as the same arguments" "$([ "$(eval "printf '%s|' $l")" = "up|--repos|$TMP/my repos's|" ]; echo $?)"
+  truth "[$SH] ... and a shell reads it back as the same arguments" "$([ "$(eval "printf '%s|' $l")" = "up|--repos|$TMP/my repos's|--port|$FREE|" ]; echo $?)"
   check "[$SH] ... the running line quotes it too" 3 "$rc" "$out" "running  *lanternfish-quickstart up --repos '$TMP/my repos'"
   XENV=()
   g="$(gets good)"
@@ -2214,7 +2232,7 @@ b"
     [ "$cut" -gt 0 ] && [ "$cut" -lt "$size" ] || continue
     newhome
     out="$(cd "$TMP/cwd" && head -c "$cut" "$TMP/s/good.sh" | env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" \
-      CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" $SH -s -- --try "$REPOS" 2>&1)" && rc=0 || rc=$?
+      CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" $SH -s -- --try "$REPOS" --port "$FREE" 2>&1)" && rc=0 || rc=$?
     nothing || { n=$((n + 1)); echo "    cut at $cut of $size wrote under HOME"; }
   done
   truth "[$SH] a script cut short anywhere does nothing" "$([ "$n" = 0 ]; echo $?)"
@@ -2230,6 +2248,11 @@ PORT_PID=$!
 for _ in $(seq 1 100); do [ -s "$TMP/busy.port" ] && break; sleep 0.1; done
 BUSY="$(cat "$TMP/busy.port")"
 [ -n "$BUSY" ] || { echo "install-test.sh: no busy port" >&2; exit 1; }
+# a port found free now (bound and released)
+FREE="$(python3 -I -c '
+import socket
+s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+[ -n "$FREE" ] && [ "$FREE" != "$BUSY" ] || { echo "install-test.sh: no free port" >&2; exit 1; }
 
 for SH in "${SHELLS[@]}"; do
   echo "== installer under $SH"

@@ -36,6 +36,8 @@ claude mcp add lanternfish -- "$(command -v lfrg)" mcp
 
 `umask 077` keeps the folder and the file closed to others: `lfrg` refuses a `client.toml` that others can write. `lfrg login` saves the sign-in for that server; `lfrg mcp` sends it and renews it itself after a `401`. If renewal fails, run `lfrg login` again. Tested: against Keycloak 26.5.2, `lfrg` still searched 13 minutes after `lfrg login`. `lfrg mcp`'s renewal is covered by a test with a stand-in identity provider, not yet a run.
 
+`lfrg whoami` shows when the current access token expires and whether `lfrg` renews it: `(renewed automatically)` when the saved sign-in has a refresh token, ``(then run `lfrg login` again)`` when it has none. The instant is the token's `exp` claim, which the server sends as `token_expires_at` in `GET /v1/whoami` (unix ms; `null` for static and enrolled tokens).
+
 Without `lfrg`, obtain the token from your identity provider and send it as the bearer header (operator guide §4.3 and §5).
 
 ## With a static token

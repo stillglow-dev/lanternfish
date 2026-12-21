@@ -51,7 +51,7 @@ pub enum PrincipalKind {
 pub struct Restriction {}
 
 /// An authenticated caller.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Principal {
     /// Stable id. Lease and visibility keys use this.
     pub id: PrincipalId,
@@ -64,7 +64,41 @@ pub struct Principal {
     /// Always `None` for now (P7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restriction: Option<Restriction>,
+    /// When the bearer that authenticated this request stops working (unix
+    /// ms), if the credential itself says so: the validated `exp` of an
+    /// identity provider's token. Set only by an authenticator after it
+    /// verified the token; never read from config or any stored form
+    /// (`serde(skip)`), and not part of who the caller is (equality
+    /// ignores it). For `GET /v1/whoami`.
+    #[serde(skip)]
+    pub token_expires_at: Option<i64>,
 }
+
+/// Who the caller is: the id, display name, kind and restriction. The
+/// token's expiry is per request, not identity.
+///
+/// The struct is destructured without `..`, so a new field does not
+/// compile until it is either compared here or ignored with a reason: a
+/// web session (`require_session`) ends when this comparison fails, so an
+/// identity or permission field left out would let a session survive a
+/// change to it.
+impl PartialEq for Principal {
+    fn eq(&self, o: &Self) -> bool {
+        let Principal {
+            id,
+            display,
+            kind,
+            restriction,
+            // Ignored: the expiry of the token presented with this request,
+            // not who the caller is. The same stored token gives the same
+            // `exp`, and a different caller differs in `id`.
+            token_expires_at: _,
+        } = self;
+        *id == o.id && *display == o.display && *kind == o.kind && *restriction == o.restriction
+    }
+}
+
+impl Eq for Principal {}
 
 impl Principal {
     /// A user principal whose display name is its id.
@@ -75,6 +109,7 @@ impl Principal {
             id: PrincipalId(id),
             kind: PrincipalKind::User,
             restriction: None,
+            token_expires_at: None,
         }
     }
 }
@@ -140,8 +175,10 @@ pub trait Authenticator: Send + Sync + std::fmt::Debug {
         self.authenticate(bearer)
     }
 
-    /// When `p`'s credential expires (unix ms), for `GET /v1/whoami`.
-    /// `None` (the default): no expiry known (config principals, OIDC).
+    /// When `p`'s credential expires (unix ms), for `GET /v1/whoami`'s
+    /// `expires_at`: the principal's own end of access (an enrolled
+    /// token's). `None` (the default): none (config principals, OIDC, whose
+    /// access token's own expiry is [`Principal::token_expires_at`]).
     fn principal_expiry(&self, _p: &PrincipalId) -> Option<i64> {
         None
     }
@@ -400,6 +437,7 @@ impl StaticTokens {
                     display: p.display,
                     kind: p.kind,
                     restriction: p.restriction.map(|_| Restriction::default()),
+                    token_expires_at: None,
                 },
             });
         }

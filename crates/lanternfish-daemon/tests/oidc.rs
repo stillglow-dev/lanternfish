@@ -959,7 +959,9 @@ fn whoami_over_http(auth: Arc<dyn Authenticator>, tok: &str) -> (u16, Value) {
 
 /// R124 §3.1 (re-review R-M1): `GET /v1/whoami` answers only the caller's
 /// own id, kind and expiry, in the same shape under OIDC as under static
-/// tokens (an OIDC principal has no enrolled expiry: `null`).
+/// tokens (an OIDC principal has no enrolled expiry: `null`). The access
+/// token's own expiry is `token_expires_at`: its validated `exp`, in unix
+/// ms (not widened by the leeway); `null` for a static token.
 #[test]
 fn whoami_returns_only_own_id_kind_expiry() {
     let a = Signer::rsa(RSA_A, "a");
@@ -973,12 +975,18 @@ fn whoami_returns_only_own_id_kind_expiry() {
     assert_eq!(status, 200);
     assert_eq!(
         v,
-        json!({"principal": "oidc:alice", "kind": "user", "expires_at": null})
+        json!({"principal": "oidc:alice", "kind": "user", "expires_at": null,
+               "token_expires_at": (T0 + 300) * 1000})
     );
     let mut other = payload();
     other["sub"] = json!("bob");
     let (_, v) = whoami_over_http(oidc.clone(), &a.token(&other));
     assert_eq!(v["principal"], "oidc:bob");
+    // Each token's own: not the principal's, not the first token's.
+    let mut later = payload();
+    later["exp"] = json!(T0 + 120);
+    let (_, v) = whoami_over_http(oidc.clone(), &a.token(&later));
+    assert_eq!(v["token_expires_at"], json!((T0 + 120) * 1000));
     // Refused like any route.
     assert_eq!(whoami_over_http(oidc, "garbage").0, 401);
     // The static shape has the same keys.
@@ -1001,6 +1009,7 @@ fn whoami_returns_only_own_id_kind_expiry() {
     assert_eq!(keys(&s), keys(&v));
     assert_eq!(
         s,
-        json!({"principal": "carol", "kind": "user", "expires_at": null})
+        json!({"principal": "carol", "kind": "user", "expires_at": null,
+               "token_expires_at": null})
     );
 }
