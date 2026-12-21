@@ -515,20 +515,31 @@ pub fn add_with(
 /// the repo sweep), the longest of the linked hosts. `None` when every link
 /// is probed at the sync loop's next tick: a GitLab account (the link is
 /// written with the enrolment, and the tick probes an account with no user
-/// snapshot yet with a Sudo listing).
+/// snapshot yet with a Sudo listing), or a Bitbucket Cloud account with no
+/// delegated token (the tick writes its token-less snapshot).
 fn round_wait_s(cfg: &Config, links: &[(HostId, String)]) -> Option<u64> {
     use lanternfish_scm::caps::HostKind;
     links
         .iter()
-        .filter_map(
-            |(h, _)| match cfg.host(h.as_str()).and_then(|c| c.host_kind()) {
+        .filter_map(|(h, acct)| {
+            let host = cfg.host(h.as_str());
+            match host.and_then(|c| c.host_kind()) {
                 Some(HostKind::GitLab) => None,
+                // No delegated token for the account: the tick writes its
+                // token-less snapshot (the same one the user round writes).
+                Some(HostKind::Bbc)
+                    if !host
+                        .and_then(|c| c.bbc.as_ref())
+                        .is_some_and(|b| b.user_tokens.iter().any(|u| &u.account == acct)) =>
+                {
+                    None
+                }
                 Some(HostKind::AdoServices | HostKind::AdoServer) => {
                     Some(cfg.perms.repo_sweep_interval_s)
                 }
                 _ => Some(cfg.perms.user_sync_interval_s),
-            },
-        )
+            }
+        })
         .max()
 }
 
