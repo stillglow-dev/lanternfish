@@ -76,12 +76,25 @@ pub struct Principal {
 
 /// Who the caller is: the id, display name, kind and restriction. The
 /// token's expiry is per request, not identity.
+///
+/// The struct is destructured without `..`, so a new field does not
+/// compile until it is either compared here or ignored with a reason: a
+/// web session (`require_session`) ends when this comparison fails, so an
+/// identity or permission field left out would let a session survive a
+/// change to it.
 impl PartialEq for Principal {
     fn eq(&self, o: &Self) -> bool {
-        self.id == o.id
-            && self.display == o.display
-            && self.kind == o.kind
-            && self.restriction == o.restriction
+        let Principal {
+            id,
+            display,
+            kind,
+            restriction,
+            // Ignored: the expiry of the token presented with this request,
+            // not who the caller is. The same stored token gives the same
+            // `exp`, and a different caller differs in `id`.
+            token_expires_at: _,
+        } = self;
+        *id == o.id && *display == o.display && *kind == o.kind && *restriction == o.restriction
     }
 }
 
