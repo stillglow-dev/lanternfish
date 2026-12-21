@@ -233,7 +233,8 @@ finished=0 STARTED=0
 remove_listed() { # COMMAND...
   local ids
   ids="$(cat)"
-  [[ -z "$ids" ]] || xargs "$@" <<<"$ids"
+  # Not a here-string: bash 3.2 writes those to a file, and the disk may be full.
+  [[ -z "$ids" ]] || printf '%s\n' "$ids" | xargs "$@"
 }
 cleanup() {
   local rc=$?
