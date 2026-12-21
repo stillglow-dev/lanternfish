@@ -135,45 +135,81 @@ MAIN_WAS="$(git rev-parse main)"
 git checkout -q -b sibling main
 commit sibling
 SIBLING="$(git rev-parse HEAD)"
-fresh_pass() { # the newest verdict is a pass of $PASSED
-  rm -f "$LF_GATE_DIR/results/$SIBLING"
+fresh_pass() { # the only verdict is a pass of $PASSED, made now
+  rm -f "$LF_GATE_DIR"/results/*
   echo "GATE PASS $PASSED [for the test]" >"$LF_GATE_DIR/results/$PASSED"
 }
-for kind in gnu bsd none; do
-  fresh_pass
-  : >"$TMP/out" # or the loop below could read the run before
-  PATH="$TMP/stat-$kind:$PATH" LF_GATE_FF_GRACE_S=120 bash "$GATE" "$SIBLING" >"$TMP/out" 2>&1 &
-  RUN=$!
-  # The merge comes once the run says that it waits, or never.
-  while kill -0 "$RUN" 2>/dev/null; do
-    if grep -q 'is not on main yet' "$TMP/out"; then
-      git branch -q -f main "$PASSED"
-      break
+# Runs a gate of $SIBLING with PATH-DIRS first on PATH. Once it says that it
+# waits, main moves to MOVE-TO (none: it stays). Sets rc, out and took, the
+# seconds from the move (none: from the start) to the end. A run still
+# there after 60 seconds is stopped: rc is then "stopped".
+gate_run() { # PATH-DIRS GRACE [MOVE-TO]
+  local run from=$SECONDS moved="" end=$((SECONDS + 60))
+  : >"$TMP/out" # or the loop could read the run before
+  PATH="$1:$PATH" LF_GATE_FF_GRACE_S="$2" bash "$GATE" "$SIBLING" >"$TMP/out" 2>&1 &
+  run=$!
+  rc=""
+  while kill -0 "$run" 2>/dev/null; do
+    if [ -n "${3:-}" ] && [ -z "$moved" ] && grep -q 'is not on main yet' "$TMP/out"; then
+      git branch -q -f main "$3"
+      moved=1 from=$SECONDS end=$((SECONDS + 60))
+    fi
+    if [ "$SECONDS" -ge "$end" ]; then
+      kill "$run"
+      rc=stopped
+      break # one TERM: a second would cut its clean-up short
     fi
     sleep 0.2
   done
-  wait "$RUN"
-  rc=$?
-  check "$kind stat: a run waits for the fresh pass, and is stale once it is merged" 76 "$rc" "$(cat "$TMP/out")" "^GATE STALE "
+  wait "$run"
+  rc="${rc:-$?}"
+  took=$((SECONDS - from))
+  out="$(cat "$TMP/out")"
   git branch -q -f main "$MAIN_WAS"
+}
+at_once() { # NAME: the last run ended well before its grace of 600 s
+  if [ "$took" -lt 45 ]; then echo "ok   $1"; else
+    echo "FAIL $1: it took $took s"
+    FAILS=$((FAILS + 1))
+  fi
+}
+for kind in gnu bsd none; do
+  fresh_pass
+  gate_run "$TMP/stat-$kind" 600 "$PASSED"
+  check "$kind stat: a run waits for the fresh pass, and is stale once it is merged" 76 "$rc" "$out" "^GATE STALE "
+  at_once "$kind stat: ... at once, not after the grace"
 done
-# The wait for a pass of unknown age ends too.
+# Main moves to another commit: the pass cannot be merged any more.
+git checkout -q -b other "$MAIN_WAS"
+commit other
+OTHER="$(git rev-parse HEAD)"
+git checkout -q sibling
 fresh_pass
-PATH="$TMP/stat-none:$PATH" LF_GATE_FF_GRACE_S=3 bash "$GATE" "$SIBLING" >"$TMP/out" 2>&1
-rc=$?
-out="$(cat "$TMP/out")"
-check "a pass of unreadable age is waited for" 1 "$rc" "$out" "is not on main yet"
-check "and for no longer than the grace" 1 "$rc" "$out" "^GATE FAIL "
+gate_run "$TMP/stat-gnu" 600 "$OTHER"
+check "main moves past the fresh pass: the waiting run is stale" 76 "$rc" "$out" "^GATE STALE "
+at_once "... at once, not after the grace"
+# The wait ends too when main stays, whatever cannot be read: the time of
+# the pass, the clock as well, or a clock that stands still.
+mkdir "$TMP/date-none" "$TMP/date-stuck"
+printf '#!/bin/sh\nexit 1\n' >"$TMP/date-none/date"
+chmod +x "$TMP/date-none/date"
+for kind in "stat-none" "stat-none:date-none" "stat-gnu:date-none" "stat-gnu:date-stuck"; do
+  fresh_pass
+  printf '#!/bin/sh\n[ "$1" = +%%s ] && { echo %s; exit 0; }\nexec /bin/date "$@"\n' "$(date +%s)" >"$TMP/date-stuck/date"
+  chmod +x "$TMP/date-stuck/date"
+  gate_run "$TMP/${kind/:/:$TMP/}" 6
+  check "$kind: the fresh pass is waited for" 1 "$rc" "$out" "is not on main yet"
+  check "$kind: ... and for no longer than the grace" 1 "$rc" "$out" "^GATE FAIL "
+done
 for kind in gnu bsd; do
   fresh_pass
   touch -t 202001010000 "$LF_GATE_DIR/results/$PASSED"
-  PATH="$TMP/stat-$kind:$PATH" LF_GATE_FF_GRACE_S=20 bash "$GATE" "$SIBLING" >"$TMP/out" 2>&1
-  rc=$?
-  if [ "$rc" -eq 1 ] && ! grep -q -e 'is not on main yet' -e 'unbound variable' "$TMP/out"; then
+  gate_run "$TMP/stat-$kind" 20
+  if [ "$rc" = 1 ] && ! grep -q -e 'is not on main yet' -e 'unbound variable' <<<"$out"; then
     echo "ok   $kind stat: an old pass is not waited for"
   else
     echo "FAIL $kind stat: an old pass (exit $rc), output:"
-    sed 's/^/    /' "$TMP/out"
+    printf '%s\n' "$out" | sed 's/^/    /'
     FAILS=$((FAILS + 1))
   fi
 done
