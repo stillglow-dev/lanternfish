@@ -1487,7 +1487,14 @@ pub fn call(
     } else {
         None
     };
-    let mut env = Envelope::of(&ctx, reason.is_none(), reason, skipped, results);
+    // A dep cell reads the graph through routes over other refs, so the
+    // answer rests on every visible ref the graph covers: one that it does
+    // not cover is disclosed, as by `verify_claims` and the deps tools.
+    // Dep terms are evaluated per call, so every page carries it.
+    let short = s.call.graph_shortfall()?;
+    let whole = short.is_none();
+    skipped.extend(short);
+    let mut env = Envelope::of(&ctx, reason.is_none() && whole, reason, skipped, results);
     // R121: no matched row in the whole answer is an absence answer.
     env.absence(head.matched_total == 0);
     serde_json::to_value(env).map_err(|_| ToolError::internal())

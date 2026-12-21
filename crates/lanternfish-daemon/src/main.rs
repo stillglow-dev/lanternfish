@@ -65,6 +65,15 @@ enum Cmd {
         /// Also list the N largest repositories by name.
         #[arg(long, default_value_t = 0)]
         top: usize,
+        /// A manifest of the kept refs and their mirrors, from a previous
+        /// index build (its generation keeps one in `manifests/`). Adds
+        /// the index content measured from the mirrors under the config's
+        /// content rules: what `content.bin` will hold (a re-estimate after
+        /// a build, not a preview before the first). Costs about the
+        /// content part of a build; reads the mirrors with read-only git;
+        /// writes nothing.
+        #[arg(long)]
+        manifest: Option<PathBuf>,
     },
     /// Exit 0 if the operator listener's `/healthz` answers 200 within 2 s
     /// (the container HEALTHCHECK; no curl in the image).
@@ -446,6 +455,7 @@ fn main() -> anyhow::Result<()> {
             host,
             json,
             top,
+            manifest,
         } => {
             let c = Config::load_without_secrets(&config)?;
             let inventory = std::fs::read(&inventory)
@@ -464,7 +474,7 @@ fn main() -> anyhow::Result<()> {
                 ),
                 None => None,
             };
-            let r =
+            let mut r =
                 lanternfish_daemon::estimate::estimate(&lanternfish_daemon::estimate::Inputs {
                     config: &c,
                     host: host.as_deref(),
@@ -474,6 +484,14 @@ fn main() -> anyhow::Result<()> {
                     now: lanternfish_scm::model::UnixMillis::now(),
                     top,
                 })?;
+            if let Some(p) = &manifest {
+                let m = lanternfish_core::Manifest::load(p)
+                    .map_err(|e| anyhow::anyhow!("reading manifest {}: {e}", p.display()))?;
+                r.content = Some(lanternfish_daemon::estimate::mirror_content(
+                    &m,
+                    &c.content_rules()?,
+                )?);
+            }
             if json {
                 println!("{}", serde_json::to_string_pretty(&r)?);
             } else {

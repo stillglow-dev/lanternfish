@@ -2073,7 +2073,7 @@
                     "type": "array"
                   },
                   "scope": {
-                    "description": "repo: repo at ref; scope: repos/refs/path as search_code (default without repo); deps_of_repo / dependents: repo and the repos it depends on / that depend on it, at default branches (needs a dependency graph)",
+                    "description": "repo: repo at ref; scope: repos/refs/path as search_code (default without repo); deps_of_repo / dependents: repo and the repos it depends on / that depend on it, over the refs the dependency graph was built from (needs a dependency graph; a visible ref without a fresh snapshot is disclosed as no_dep_graph)",
                     "enum": [
                       "repo",
                       "deps_of_repo",
@@ -2354,7 +2354,7 @@
                     "type": "array"
                   },
                   "scope": {
-                    "description": "repo: repo at ref; scope: repos/refs/path as search_code (default without repo); deps_of_repo / dependents: repo and the repos it depends on / that depend on it, at default branches (needs a dependency graph)",
+                    "description": "repo: repo at ref; scope: repos/refs/path as search_code (default without repo); deps_of_repo / dependents: repo and the repos it depends on / that depend on it, over the refs the dependency graph was built from (needs a dependency graph; a visible ref without a fresh snapshot is disclosed as no_dep_graph)",
                     "enum": [
                       "repo",
                       "deps_of_repo",

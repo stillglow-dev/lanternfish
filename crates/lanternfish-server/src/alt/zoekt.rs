@@ -48,8 +48,10 @@
 //!   cap stops at a file boundary and moves `FilesSkipped`; the total cap
 //!   skips whole shards, non-deterministically, and moves `ShardsSkipped`;
 //!   `FileCount` counts past `MaxDocDisplayCount`; a returned file
-//!   carries every matching line, except the lines of an atom under a
-//!   false `And` inside an `Or` (R155, in [`DEVIATIONS`]).
+//!   carries every matching line. Zoekt collects lines only from atoms
+//!   it reaches through true nodes, so a true atom under a false `And`
+//!   inside an `Or` would give none; [`translate`] conjoins the
+//!   disjunction of the positive atoms for such a formula.
 //! - **Index-time skips.** Zoekt indexes the one-line placeholder
 //!   `NOT-INDEXED: <reason>` for every file it skipped. A startup scan
 //!   collects them; per request, every placeholder path on a scope ref that
@@ -198,8 +200,6 @@ pub const DEVIATIONS: &[&str] = &[
     "`.sourcegraph/ignore`: zoekt-git-index drops the paths it lists, with no placeholder; a ref \
      holding the file is disclosed as `not_indexed` for every searchable file the query could \
      match, complete:false (R123).",
-    "lines under a false And: a positive atom under an And that is false inside an Or reports \
-     no lines, so the row has fewer lines and a lower match_count (R155, not disclosed yet).",
     "lfs pointers and symlinks are content in Zoekt: extra rows (read_file then answers not_text).",
     "non-UTF-8 paths come back lossy: extra rows with paths read_file cannot open.",
 ];
@@ -1027,6 +1027,16 @@ pub struct Translated {
 /// pushdown (exact ids), `file:` pushdowns of the positive path and
 /// language filters (supersets), and the content formula with each atom
 /// printed by [`super::re2::atom`]. Every filter is applied again locally.
+///
+/// Zoekt returns a file's lines from the atoms it reaches through nodes it
+/// found true (`visitMatches` at the pin), so a true positive atom under a
+/// false `And` inside an `Or` gives no lines: `(alpha beta) or gamma` on a
+/// file without beta would give only the gamma lines. When the formula has
+/// an `And` directly under an `Or` (outside every `Not`), the query gets
+/// `(a1 or … or an)` over the positive atoms as one more conjunct. A file
+/// that satisfies the formula has a true positive atom, so the file set is
+/// unchanged, and Zoekt evaluates every child of an `Or`, so each true
+/// atom's lines come back.
 pub fn translate(prog: &Program, repos: Option<&[&str]>) -> Result<Translated, ToolError> {
     fn node(
         n: &CNode,
@@ -1098,7 +1108,38 @@ pub fn translate(prog: &Program, repos: Option<&[&str]>) -> Result<Translated, T
     }
     let mut lossy = false;
     node(prog.content(), false, prog, &mut s, &mut lossy)?;
+    if and_under_or(prog.content()) {
+        let mut atoms: Vec<String> = Vec::new();
+        for i in (0..prog.atoms().len()).filter(|&i| prog.is_positive(i)) {
+            let mut a = String::new();
+            node(&CNode::Atom(i), false, prog, &mut a, &mut lossy)?;
+            if !atoms.contains(&a) {
+                atoms.push(a);
+            }
+        }
+        s.push(' ');
+        if let [one] = atoms.as_slice() {
+            s.push_str(one);
+        } else {
+            s.push('(');
+            s.push_str(&atoms.join(" or "));
+            s.push(')');
+        }
+    }
     Ok(Translated { query: s, lossy })
+}
+
+/// Does an `And` sit directly under an `Or`, outside every `Not`? Only
+/// then can a true positive atom have a false ancestor below a true one
+/// (a true `And` has only true children; a false `Or` has no true child).
+fn and_under_or(n: &CNode) -> bool {
+    match n {
+        CNode::Atom(_) | CNode::Not(_) => false,
+        CNode::And(xs) => xs.iter().any(and_under_or),
+        CNode::Or(xs) => xs
+            .iter()
+            .any(|x| matches!(x, CNode::And(_)) || and_under_or(x)),
+    }
 }
 
 /// `file:` clauses (RE2 accepts `regex_syntax::escape`'s escapes, all
@@ -1397,6 +1438,57 @@ mod tests {
             r#"case:yes (repo:"^r1$" or repo:"^r2$") ((content:"a" or content:"(?i)b") -content:"c" -((content:"a" content:"c")))"#
         );
         assert!(!translate(&p, None).unwrap().lossy);
+        // An And under an Or: the positive atoms are conjoined once each
+        // (c is positive too; the negated d is left out).
+        let p = Program::new(
+            vec![
+                q("alpha", false, true),
+                q("beta", false, true),
+                q("gamma", false, true),
+                q("d", false, true),
+            ],
+            Or(vec![
+                And(vec![Atom(0), Atom(1), Not(Box::new(Atom(3)))]),
+                Atom(2),
+                Atom(0),
+            ]),
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(
+            t(&p, None),
+            r#"case:yes ((content:"alpha" content:"beta" -content:"d") or content:"gamma" or content:"alpha") (content:"alpha" or content:"beta" or content:"gamma")"#
+        );
+        // An And under an Or under a Not adds nothing (no positive atom
+        // is below it), nor does an Or under an And.
+        let p = Program::new(
+            vec![
+                q("a", false, true),
+                q("b", false, true),
+                q("c", false, true),
+            ],
+            And(vec![
+                Or(vec![Atom(0), Atom(1)]),
+                Not(Box::new(Or(vec![And(vec![Atom(0), Atom(2)]), Atom(2)]))),
+            ]),
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(
+            t(&p, None),
+            r#"case:yes ((content:"a" or content:"b") -(((content:"a" content:"c") or content:"c")))"#
+        );
+        // One positive atom: the conjunct is the atom itself.
+        let p = Program::new(
+            vec![q("a", false, true), q("b", false, true)],
+            Or(vec![And(vec![Atom(0), Not(Box::new(Atom(1)))]), Atom(0)]),
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(
+            t(&p, None),
+            r#"case:yes ((content:"a" -content:"b") or content:"a") content:"a""#
+        );
     }
 
     #[test]

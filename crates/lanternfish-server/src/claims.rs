@@ -33,6 +33,15 @@
 //! charged in entries against `listing_entries`. A run that is not complete
 //! is `budget`, never a negative. `budget` and `cap` make the envelope
 //! `complete: false`; every other `unverifiable` is a finished answer.
+//!
+//! **Graph coverage (D104).** The graph covers the refs it was built
+//! from, as they were then. A claim whose ref has no snapshot, or a
+//! snapshot of another commit than the one served, is `unverifiable` /
+//! `no_dep_graph`. Once any claim read the graph, the caller's visible
+//! refs it does not cover (over the whole view, as the `lf_deps_*` tools
+//! count them; never a hidden ref) are one aggregate `no_dep_graph` entry
+//! in `skipped[]`, and the envelope is `complete: false`. Not on the
+//! frozen deps arms.
 
 // A claim's verdict is the error arm of its early exits on purpose.
 #![allow(clippy::result_large_err)]
@@ -492,6 +501,18 @@ fn no_graph_v(repo: &str, rf: &str) -> V {
     )
 }
 
+/// The claimed ref has a snapshot, but of another commit than the one
+/// the index serves: the graph's facts about it are not the served ref's.
+fn stale_graph_v(repo: &str, rf: &str) -> V {
+    V::unv(
+        "no_dep_graph",
+        format!(
+            "{} has changed since the dependency graph was built",
+            short(repo, rf)
+        ),
+    )
+}
+
 /// `repo@shortref`.
 fn short(repo: &str, rf: &str) -> String {
     format!("{repo}@{}", rf.strip_prefix("refs/heads/").unwrap_or(rf))
@@ -557,6 +578,15 @@ pub(crate) struct Call<'a> {
     skipped: Vec<Skipped>,
     /// The caller's `(repo, ref)` pairs.
     pairs: HashSet<(String, String)>,
+    /// The graph coverage rule applies (D104): not on a frozen deps arm,
+    /// whose answers stay as they were.
+    coverage: bool,
+    /// Whether a claim read the graph (a call that never did has nothing
+    /// to disclose about it).
+    graph_read: bool,
+    /// The caller's visible refs the graph does not cover, loaded on the
+    /// first graph read ([`crate::deps::uncovered_refs`]).
+    uncovered: Option<HashSet<(String, String)>>,
 }
 
 /// A call-level failure (cancellation, internal): fails the whole call.
@@ -700,10 +730,15 @@ pub fn call(
     } else {
         None
     };
-    let skipped = std::mem::take(&mut c.skipped);
+    let mut skipped = std::mem::take(&mut c.skipped);
+    // D104: verdicts drawn from the graph rest on the refs it covers; a
+    // visible ref it does not cover is disclosed, as by the deps tools.
+    let short = c.graph_shortfall()?;
+    let whole = short.is_none();
+    skipped.extend(short);
     serde_json::to_value(Envelope::of(
         &ctx,
-        reason.is_none(),
+        reason.is_none() && whole,
         reason,
         skipped,
         results,
@@ -795,6 +830,9 @@ impl<'a> Call<'a> {
             graph: 0,
             skipped: Vec::new(),
             pairs,
+            coverage: !core.toolset().arm().is_frozen_deps(),
+            graph_read: false,
+            uncovered: None,
         }
     }
 
@@ -1215,6 +1253,7 @@ impl Call<'_> {
     /// The caller's view less the claimed repo's other refs (a strict
     /// subset of the view).
     fn dvis(&mut self, t: &Tgt) -> Visible {
+        self.graph_read = true;
         self.charge_graph(self.pairs.len().saturating_add(1));
         Visible::Refs(
             self.pairs
@@ -1230,19 +1269,57 @@ impl Call<'_> {
             .ok_or_else(|| crate::oplog::internal_at("claims.db", "invariant"))
     }
 
-    /// The snapshot model of the claimed ref, or `None` when the graph has
-    /// no snapshot of it (or no record of the repo).
-    fn model(&self, t: &Tgt, vis: &Visible) -> Result<Option<facts::SnapshotModel>, Fatal> {
-        self.db()?.with(
-            |conn| match facts::snapshot_model(conn, &t.id, &t.ref_name, vis) {
-                Ok(m) => Ok(m),
-                Err(e) if e.to_string().starts_with("unknown repo") => Ok(None),
-                Err(_) => Err(crate::oplog::internal_at(
-                    "claims.snapshot_model",
-                    "deps_store",
-                )),
-            },
-        )
+    /// The snapshot model of the claimed ref: `Err(v)` with the claim's
+    /// `no_dep_graph` verdict when the graph has no snapshot of it (or no
+    /// record of the repo), or (D104) a snapshot of another commit than
+    /// the one the index serves.
+    fn model(&mut self, t: &Tgt, vis: &Visible) -> Result<Result<facts::SnapshotModel, V>, Fatal> {
+        let m =
+            self.db()?.with(
+                |conn| match facts::snapshot_model(conn, &t.id, &t.ref_name, vis) {
+                    Ok(m) => Ok(m),
+                    Err(e) if e.to_string().starts_with("unknown repo") => Ok(None),
+                    Err(_) => Err(crate::oplog::internal_at(
+                        "claims.snapshot_model",
+                        "deps_store",
+                    )),
+                },
+            )?;
+        let Some(m) = m else {
+            return Ok(Err(no_graph_v(&t.id, &t.ref_name)));
+        };
+        if self.coverage
+            && self
+                .uncovered()?
+                .contains(&(t.id.clone(), t.ref_name.clone()))
+        {
+            return Ok(Err(stale_graph_v(&t.id, &t.ref_name)));
+        }
+        Ok(Ok(m))
+    }
+
+    /// The caller's visible refs the graph does not cover (loaded once).
+    fn uncovered(&mut self) -> Result<&HashSet<(String, String)>, Fatal> {
+        if self.uncovered.is_none() {
+            let db = self.db()?;
+            self.uncovered = Some(crate::deps::uncovered_refs(db, self.ctx)?);
+        }
+        self.uncovered
+            .as_ref()
+            .ok_or_else(|| crate::oplog::internal_at("claims.uncovered", "invariant"))
+    }
+
+    /// The call's aggregate `no_dep_graph` shortfall (D104): once a claim
+    /// read the graph, the caller's visible refs it does not cover, over
+    /// the whole view, as the `lf_deps_*` tools count them. A hidden ref
+    /// never enters the count. `None` on a frozen deps arm, when no claim
+    /// read the graph, or when every visible ref is covered.
+    pub(crate) fn graph_shortfall(&mut self) -> Result<Option<Skipped>, Fatal> {
+        if !self.coverage || !self.graph_read || self.db.is_none() {
+            return Ok(None);
+        }
+        let n = self.uncovered()?.len() as u64;
+        Ok((n > 0).then(|| crate::deps::no_dep_graph_skip(n)))
     }
 
     fn dependencies(
@@ -1384,8 +1461,9 @@ impl Call<'_> {
             return Ok(budget_v());
         }
         let vis = self.dvis(t);
-        let Some(model) = self.model(t, &vis)? else {
-            return Ok(no_graph_v(&t.id, &t.ref_name));
+        let model = match self.model(t, &vis)? {
+            Ok(m) => m,
+            Err(v) => return Ok(v),
         };
         let deps = self.dependencies(t, &vis, true)?;
         self.charge_graph(model.modules.saturating_add(deps.results.len()));
@@ -1609,8 +1687,9 @@ impl Call<'_> {
             Some(_) => return Ok(invalid_v("quantifier must be all or any")),
         };
         let vis = self.dvis(t);
-        let Some(model) = self.model(t, &vis)? else {
-            return Ok(no_graph_v(&t.id, &t.ref_name));
+        let model = match self.model(t, &vis)? {
+            Ok(m) => m,
+            Err(v) => return Ok(v),
         };
         let ff = facts::FactFilters {
             module: s.module.clone(),
@@ -1808,8 +1887,9 @@ impl Call<'_> {
             return Ok(invalid_v("malformed coordinate"));
         };
         let vis = self.dvis(t);
-        let Some(model) = self.model(t, &vis)? else {
-            return Ok(no_graph_v(&t.id, &t.ref_name));
+        let model = match self.model(t, &vis)? {
+            Ok(m) => m,
+            Err(v) => return Ok(v),
         };
         let pubs = self.publications(t, &vis)?;
         let at = short(&t.id, &t.ref_name);
@@ -1906,8 +1986,9 @@ impl Call<'_> {
             return Ok(invalid_v("exposure must be compile, runtime or any"));
         }
         let vis = self.dvis(t);
-        let Some(model) = self.model(t, &vis)? else {
-            return Ok(no_graph_v(&t.id, &t.ref_name));
+        let model = match self.model(t, &vis)? {
+            Ok(m) => m,
+            Err(v) => return Ok(v),
         };
         let at = short(&t.id, &t.ref_name);
         let (ps, ds) = (pc.to_string(), dc.to_string());
@@ -2064,8 +2145,8 @@ impl Call<'_> {
                     ));
                 }
                 let vis = self.dvis(t);
-                if self.model(t, &vis)?.is_none() {
-                    return Ok(no_graph_v(&t.id, &t.ref_name));
+                if let Err(v) = self.model(t, &vis)? {
+                    return Ok(v);
                 }
                 let deps = self.dependencies(t, &vis, true)?;
                 let cs = c.to_string();

@@ -117,7 +117,7 @@ pub const NO_GRAPH: &str = "scope deps_of_repo/dependents needs a dependency gra
 /// The refusal of a graph scope with `ref`, `refs` or `repos`, or without
 /// `repo` (fixed text, §7.1).
 pub const GRAPH_ARGS: &str = "scope deps_of_repo/dependents takes repo and no ref, refs or \
-     repos: the dependency graph is built on default branches";
+     repos: the dependency graph covers the refs it was built from (default branches, or every pinned ref with --all-refs)";
 
 /// The server instructions paragraph for the nav tools.
 pub const NAV_INSTRUCTIONS: &str = "\
@@ -1082,6 +1082,13 @@ fn parse<T: DeserializeOwned>(args: &Value) -> Result<T, ToolError> {
 /// Graph-scope edges that named no repo, by status.
 type Notes = BTreeMap<&'static str, u64>;
 
+/// A resolved graph scope: its notes, and the aggregate `no_dep_graph`
+/// shortfall when the graph does not cover every visible ref (D104).
+struct GraphScope {
+    notes: Notes,
+    short: Option<Skipped>,
+}
+
 /// The principal's view as `(repo id, full ref name)` pairs (D18), as the
 /// deps tools pass it.
 fn visible(ctx: &Ctx) -> Visible {
@@ -1194,7 +1201,7 @@ fn resolve_scope(
     a: &NavArgs,
     c: &Checked,
     deps: Option<&DepsDb>,
-) -> Result<(Scope, Option<Notes>), ToolError> {
+) -> Result<(Scope, Option<GraphScope>), ToolError> {
     match c.scope {
         NavScope::Scope => Ok((
             ctx.scope_where(a.repos.as_deref(), a.refs.as_deref(), &|r| {
@@ -1224,7 +1231,16 @@ fn resolve_scope(
             let repo = ctx.resolve_repo(arg)?;
             let id = ctx.repo_name(&repo).to_string();
             let (repos, notes) = graph_repos(ctx, db, &id, c.scope)?;
-            Ok((ctx.scope_where(Some(&repos), None, &|_| true)?, Some(notes)))
+            // D104: the graph covers the refs it was built from, as they
+            // were then; a visible ref it does not cover may hold an edge
+            // that would have put another repo in this scope. Counted over
+            // the caller's visible refs only, as the deps tools count them.
+            let n = crate::deps::refs_not_in_graph(db, ctx)?;
+            let short = (n > 0).then(|| crate::deps::no_dep_graph_skip(n));
+            Ok((
+                ctx.scope_where(Some(&repos), None, &|_| true)?,
+                Some(GraphScope { notes, short }),
+            ))
         }
     }
 }
@@ -1317,7 +1333,11 @@ pub fn call_with_stop(
         }
         None => (core.begin(p, a.snapshot.as_deref())?, None),
     };
-    let (scope, notes) = resolve_scope(&ctx, &a, &c, deps)?;
+    let (scope, graph) = resolve_scope(&ctx, &a, &c, deps)?;
+    let (notes, graph_short) = match graph {
+        Some(g) => (Some(g.notes), g.short),
+        None => (None, None),
+    };
     let opts = RunOpts {
         k: None,
         class: Class::Batch,
@@ -1659,6 +1679,10 @@ pub fn call_with_stop(
 
     let mut truncation = o.truncation;
     let mut complete = o.complete;
+    if let Some(sk) = graph_short {
+        complete = false;
+        o.skipped.push(sk);
+    }
     if cap_hit {
         complete = false;
         if matches!(
@@ -1703,7 +1727,7 @@ pub fn definitions() -> Vec<Value> {
         "repo": {"type": "string", "description": "repo id; scope repo (the default when given), deps_of_repo or dependents"},
         "ref": {"type": "string", "description": "a ref of repo (scope repo only); default: its default branch"},
         "scope": {"type": "string", "enum": ["repo", "deps_of_repo", "dependents", "scope"],
-                  "description": "repo: repo at ref; scope: repos/refs/path as search_code (default without repo); deps_of_repo / dependents: repo and the repos it depends on / that depend on it, at default branches (needs a dependency graph)"},
+                  "description": "repo: repo at ref; scope: repos/refs/path as search_code (default without repo); deps_of_repo / dependents: repo and the repos it depends on / that depend on it, over the refs the dependency graph was built from (needs a dependency graph; a visible ref without a fresh snapshot is disclosed as no_dep_graph)"},
         "repos": {"type": "array", "items": {"type": "string"}, "minItems": 1,
                   "description": "scope scope: repo ids; default every visible repo"},
         "refs": {"type": "array", "items": {"type": "string"}, "minItems": 1,
