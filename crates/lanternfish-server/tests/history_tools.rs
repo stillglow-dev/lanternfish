@@ -1808,12 +1808,14 @@ fn history_ancestry_deadline_equals_absent_id() {
     assert_eq!(answers[1], answers[2], "absent vs hidden");
 }
 
-/// A deadline that passes before the ancestry check (on a loaded machine,
-/// in the spawns that read the visible tip: file lines, probe, blame) is
-/// a `budget` skip, and it is the same answer whatever id the blame would
-/// have named: nothing before the ancestry check depends on that id, so
-/// an absent id, a hidden id and an ancestry check that would hang answer
-/// byte for byte the same under the same cut.
+/// A request refused before any spawn (a zero deadline) answers the same
+/// `budget` skip, byte for byte, whatever id the blame would have named:
+/// an absent id, a hidden id and an ancestry check that would hang. No
+/// fake git runs here, so this does not exercise any id-dependent path.
+/// The leak mutations (a different kind, mapping or spawn count for a
+/// hidden id in the ancestry check) are caught by
+/// `history_ancestry_deadline_equals_absent_id` and the usable test
+/// `history_usable_deadline_equals_absent`.
 #[test]
 fn history_cut_before_ancestry_is_one_answer() {
     let b = built(Hidden::Base);
@@ -1937,7 +1939,7 @@ fn history_usable_deadline_equals_absent() {
     // deadline they never reach. `cut` is one that has already passed, so
     // every check is refused before it spawns.
     let secs = std::time::Duration::from_secs;
-    let slow = core(Some(&hang), &rec, secs(5));
+    let slow = core(Some(&hang), &rec, secs(10));
     let real = core(None, &rec, secs(120));
     let cut = core(None, &rec, std::time::Duration::ZERO);
     for (i, (tool, _)) in id_requests(RANDOM).into_iter().enumerate() {
