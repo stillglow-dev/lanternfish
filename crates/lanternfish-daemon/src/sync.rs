@@ -1267,6 +1267,11 @@ pub fn run_host_observed(
             // gets its token-less snapshot now, not at the next user round;
             // R150: a returning user's aged one is re-dated.
             crate::engine::bbc_tokenless_top_up(&mut store, hs)?;
+            // GitLab: an account linked since the last user round with no
+            // user snapshot yet is probed now (a Sudo listing), not at the
+            // next user round. It never waits for budget room, and an
+            // account is tried once per user round.
+            crate::gitlab::probe_new_links(&mut store, hs, &mut lp.budget, stop)?;
             let report = run_tick(&mut lp, &mut store, &sinks, hs, now, &mut saved_budget)?;
             log_report(hs.id(), &report);
             save_budget(&mut store, hs.id(), &mut lp.budget, &mut saved_budget, now)?;

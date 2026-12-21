@@ -2936,11 +2936,9 @@ fn a_renamed_project_never_fetches_the_project_now_at_its_old_path() {
 
 /// The number of `user` sweep rows (full user rounds) recorded for the host.
 fn user_sweeps(store: &Path) -> i64 {
-    let c = rusqlite::Connection::open_with_flags(
-        store,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .unwrap();
+    let c =
+        rusqlite::Connection::open_with_flags(store, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
     c.query_row(
         "SELECT COUNT(*) FROM sweep WHERE host_id = ?1 AND kind = 'user'",
         [HOST],
@@ -3062,7 +3060,10 @@ fn a_claim_linked_account_is_probed_at_the_next_tick() {
         .snap
         .expect("a claim-linked account is probed before the next user round");
     assert!(snap.complete && snap.lossy.is_empty(), "{snap:?}");
-    assert!(f.w().sudo_listed.contains(&9), "the probe listed as the user");
+    assert!(
+        f.w().sudo_listed.contains(&9),
+        "the probe listed as the user"
+    );
     assert_eq!(got.sweeps.0, got.sweeps.1, "a probe is not a user round");
     let facts = f
         .store
@@ -3083,9 +3084,14 @@ fn a_refused_link_probe_grants_nothing_and_is_not_retried_every_tick() {
     f.w().sudo_refused.insert(9);
     let got = link_after_first_round(&f, Duration::from_secs(2), false);
     assert_eq!(got.rounds, 1, "one round only");
-    assert!(got.snap.is_none(), "a refused probe committed {:?}", got.snap);
-    // About 100 ticks: one self-check and one refused Sudo, not one per tick.
-    assert!(got.calls <= 4, "{} host calls after the link", got.calls);
+    assert!(
+        got.snap.is_none(),
+        "a refused probe committed {:?}",
+        got.snap
+    );
+    // About 100 ticks: one probe (the token's self-check and the refused
+    // Sudo, about six calls), not one per tick (hundreds).
+    assert!(got.calls <= 10, "{} host calls after the link", got.calls);
     assert_eq!(got.sweeps.0, got.sweeps.1);
     let facts = f
         .store

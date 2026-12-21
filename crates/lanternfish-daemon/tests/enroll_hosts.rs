@@ -960,7 +960,8 @@ fn gitea_add_by_login_confirms_through_search() {
     assert!(list(&w).contains("gt=7"));
     // Gitea's team access comes from its user round only.
     assert!(
-        r.err.contains("first user round on each linked host (about 15 min)"),
+        r.err
+            .contains("first user round on each linked host (about 15 min)"),
         "{}",
         r.err
     );

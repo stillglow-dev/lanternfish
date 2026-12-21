@@ -93,6 +93,9 @@ const PERM_THROTTLE_TRIES: u32 = 3;
 const THROTTLE_DEFAULT: Duration = Duration::from_secs(60);
 /// The stop flag is looked at this often while waiting.
 const STOP_SLICE: Duration = Duration::from_millis(100);
+/// Most newly linked accounts one sync tick probes ([`probe_new_links`])
+/// **[T]**; the rest are probed at the following ticks.
+pub const LINK_PROBE_MAX: usize = 10;
 
 fn d_true() -> bool {
     true
@@ -296,6 +299,11 @@ pub struct GitLabSync {
     inventory_every: Duration,
     /// `max_staleness` of this host (D4).
     max_staleness: Duration,
+    /// Accounts [`probe_new_links`] tried since the last user round: each
+    /// is tried once, so an account whose probe fails (refused, throttled,
+    /// not reached) waits for the user round instead of costing the host a
+    /// call at every tick. A user round clears it.
+    link_probed: Mutex<BTreeSet<String>>,
 }
 
 impl GitLabSync {
@@ -313,6 +321,7 @@ impl GitLabSync {
             listed_at: Mutex::new(BTreeMap::new()),
             inventory_every: Duration::from_secs(every),
             max_staleness: Duration::from_secs(cfg.max_staleness_s(&h.id)),
+            link_probed: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -1086,10 +1095,107 @@ pub fn round(
         }
     }
     if user_due && !pacer.stopped() {
-        users(store, hs, s, own, &not_internal, budget, &mut pacer)?;
+        users(store, hs, s, own, &not_internal, None, budget, &mut pacer)?;
     }
     absorb(host, budget);
     Ok(())
+}
+
+/// A linked account with no user snapshot yet (an IdP claim's first link at
+/// a new colleague's first sign-in, or a `principal add` since the last
+/// round) is probed at the sync loop's next tick, not at the next user
+/// round (`perms.user_sync_interval_s` away). Runs between rounds, after the
+/// loop's credential check.
+///
+/// The probe is the user round's own per-account work ([`users`] with an
+/// account filter: the Sudo listing, the internal path, deny evidence), so
+/// it grants exactly what that round would, and fails closed the same way:
+/// a failed or refused listing commits nothing and the account stays "not
+/// yet probed". Before it, the token is checked as at a round's start (the
+/// same active administrator). It is not a user round: it records no
+/// `user` sweep (restore readiness counts those, security-gaps §6), and it
+/// never waits for budget room, so the tick is not held up: an account the
+/// budget has no room for waits for the user round. Each account is tried
+/// once until the next user round ([`GitLabSync::link_probed`]), at most
+/// [`LINK_PROBE_MAX`] per tick; with nothing new to probe it makes no host
+/// call. Returns the number of user snapshots committed.
+pub fn probe_new_links(
+    store: &mut Store,
+    hs: &HostSync,
+    budget: &mut Budget,
+    stop: &AtomicBool,
+) -> Result<usize> {
+    let Adapter::GitLab(s) = &hs.adapter else {
+        return Ok(0);
+    };
+    let host = &s.host;
+    let now = UnixMillis::now();
+    let mut fresh = BTreeSet::new();
+    {
+        let tried = s.link_probed.lock().expect("link_probed");
+        for acct in crate::engine::round_accounts(store, hs, now)? {
+            if fresh.len() >= LINK_PROBE_MAX {
+                break;
+            }
+            if tried.contains(&acct) {
+                continue;
+            }
+            let scope = SnapshotScope::User {
+                account: HostAccount {
+                    host: hs.id().clone(),
+                    account: acct.clone(),
+                },
+            };
+            if store.current_snapshot(&scope)?.is_none() {
+                fresh.insert(acct);
+            }
+        }
+    }
+    if fresh.is_empty() {
+        return Ok(0);
+    }
+    // Tried from here, whatever happens: one attempt per user interval.
+    s.link_probed
+        .lock()
+        .expect("link_probed")
+        .extend(fresh.iter().cloned());
+    // No waiting at a tick: any denied charge stops the probe.
+    let mut pacer = Pacer {
+        waited: PERM_ROUND_WAIT_MAX,
+        stop,
+    };
+    if !pacer.charge(hs, host, budget, Tier::PermActive, &Op::ValidateCredential) {
+        return Ok(0);
+    }
+    if let Err(e) = block_on(host.self_check(&hs.identity.id)) {
+        warn(
+            hs,
+            "gitlab_self_check_failed",
+            &[("error", Value::from(e.to_string()))],
+        );
+        absorb(host, budget);
+        return Ok(0);
+    }
+    let n = users(
+        store,
+        hs,
+        s,
+        None,
+        &BTreeSet::new(),
+        Some(&fresh),
+        budget,
+        &mut pacer,
+    )?;
+    absorb(host, budget);
+    info(
+        hs,
+        "gitlab_link_probe",
+        &[
+            ("accounts", Value::from(fresh.len())),
+            ("probed", Value::from(n)),
+        ],
+    );
+    Ok(n)
 }
 
 /// Repos among `snaps` (this round's repo reads) whose read carries no
@@ -1109,17 +1215,26 @@ fn observed_not_internal(snaps: &[PermSnapshot], out: &mut BTreeSet<RepoKey>) {
     }
 }
 
-/// The user round (GL§12.3 step 4; module docs).
+/// The user round (GL§12.3 step 4; module docs). With `only`, the probe of
+/// newly linked accounts ([`probe_new_links`]): only those accounts, and
+/// committed without recording a `user` sweep. Returns the number of user
+/// snapshots committed.
+#[allow(clippy::too_many_arguments)]
 fn users(
     store: &mut Store,
     hs: &HostSync,
     s: &GitLabSync,
     own: Option<UnixMillis>,
     not_internal: &BTreeSet<RepoKey>,
+    only: Option<&BTreeSet<String>>,
     budget: &mut Budget,
     pacer: &mut Pacer<'_>,
-) -> Result<()> {
+) -> Result<usize> {
     let host = &s.host;
+    if only.is_none() {
+        // This round tries every account: the next probe starts afresh.
+        s.link_probed.lock().expect("link_probed").clear();
+    }
     // The round counts as a `user` sweep from here (security-gaps §6).
     let started = UnixMillis::now();
     let t_r = UnixMillis::now();
@@ -1131,23 +1246,25 @@ fn users(
     // ago its reconcile and sweep began; else one within two intervals.
     let fresh = own.is_some_and(|t| t.0 <= t_r.0) || s.inventory_fresh(t_r);
     let last = s.last_inventory();
-    info(
-        hs,
-        "gitlab_user_round",
-        &[
-            ("t_r", Value::from(t_r.0)),
-            (
-                "last_inventory",
-                last.map_or(Value::Null, |t| Value::from(t.0)),
-            ),
-            ("own_listing", Value::from(own.is_some())),
-            (
-                "age_ms",
-                last.map_or(Value::Null, |t| Value::from(t_r.0 - t.0)),
-            ),
-            ("fresh", Value::from(fresh)),
-        ],
-    );
+    if only.is_none() {
+        info(
+            hs,
+            "gitlab_user_round",
+            &[
+                ("t_r", Value::from(t_r.0)),
+                (
+                    "last_inventory",
+                    last.map_or(Value::Null, |t| Value::from(t.0)),
+                ),
+                ("own_listing", Value::from(own.is_some())),
+                (
+                    "age_ms",
+                    last.map_or(Value::Null, |t| Value::from(t_r.0 - t.0)),
+                ),
+                ("fresh", Value::from(fresh)),
+            ],
+        );
+    }
     let ir = if fresh {
         let listed = s.listed_at.lock().expect("listed_at").clone();
         let mut ir = internal_readable(store, hs.id(), t_r, &listed, s.max_staleness)?;
@@ -1196,7 +1313,10 @@ fn users(
             .copied()
             .unwrap_or(KnownRepo::Unknown)
     };
-    let accounts = crate::engine::round_accounts(store, hs, t_r)?;
+    let mut accounts = crate::engine::round_accounts(store, hs, t_r)?;
+    if let Some(only) = only {
+        accounts.retain(|a| only.contains(a));
+    }
     // The account synced longest ago first (none yet: first), like the
     // repo sweep: a round cut short by the budget resumes from the
     // accounts it did not reach, so no account is starved.
@@ -1267,7 +1387,7 @@ fn users(
                     "gitlab_user_round_stopped",
                     &[("error", Value::from(e.to_string()))],
                 );
-                return Ok(());
+                return Ok(0);
             }
             Err(e) => crate::engine::user_failed(hs, acct, &e),
         }
@@ -1330,7 +1450,16 @@ fn users(
         .map(|(s, _)| s);
     crate::engine::keep_suspensions(store, keep, GITLAB_USER_DENY)?;
     let snaps: Vec<PermSnapshot> = got.into_iter().map(|(s, _)| s).collect();
-    crate::engine::commit_user_snaps(store, hs, &snaps, started)
+    if only.is_some() {
+        // A probe of some accounts, not a user round: no `user` sweep.
+        let a = crate::engine::assess_round(store, &snaps)?;
+        for snap in &snaps {
+            store.commit_perm_snapshot(snap, &a, None, UnixMillis::now())?;
+        }
+    } else {
+        crate::engine::commit_user_snaps(store, hs, &snaps, started)?;
+    }
+    Ok(snaps.len())
 }
 
 #[cfg(test)]
