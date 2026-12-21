@@ -228,6 +228,13 @@ record() { RECORDS+=("$*"); echo "RECORD: $*"; }
 # bash 3.2 (macOS /bin/bash) enters an EXIT trap with $?=0 after a set -u abort and exits 0;
 # `finished` is set as the last line of the normal path so the trap can tell.
 finished=0 STARTED=0
+# Runs COMMAND with the ids read from stdin, and not at all when there are
+# none: GNU xargs would run it once with no arguments, BSD's would not.
+remove_listed() { # COMMAND...
+  local ids
+  ids="$(cat)"
+  [[ -z "$ids" ]] || xargs "$@" <<<"$ids"
+}
 cleanup() {
   local rc=$?
   set +e
@@ -238,10 +245,10 @@ cleanup() {
   fi
   "${QS[@]}" destroy --yes >/dev/null 2>&1
   # Belt and braces: anything still labelled with our project.
-  docker ps -aq --filter "label=com.docker.compose.project=$P" | xargs docker rm -f -v >/dev/null 2>&1
-  docker ps -aq --filter "label=lanternfish.smoke.run=$RUN_ID" | xargs docker rm -f -v >/dev/null 2>&1
-  docker volume ls -q --filter "label=com.docker.compose.project=$P" | xargs docker volume rm >/dev/null 2>&1
-  docker network ls -q --filter "label=com.docker.compose.project=$P" | xargs docker network rm >/dev/null 2>&1
+  docker ps -aq --filter "label=com.docker.compose.project=$P" | remove_listed docker rm -f -v >/dev/null 2>&1
+  docker ps -aq --filter "label=lanternfish.smoke.run=$RUN_ID" | remove_listed docker rm -f -v >/dev/null 2>&1
+  docker volume ls -q --filter "label=com.docker.compose.project=$P" | remove_listed docker volume rm >/dev/null 2>&1
+  docker network ls -q --filter "label=com.docker.compose.project=$P" | remove_listed docker network rm >/dev/null 2>&1
   if [[ $BUILT == 1 ]]; then docker image rm "$IMAGE" >/dev/null 2>&1; fi
   local changed=0
   if [[ -n "${EV_PID:-}" ]]; then

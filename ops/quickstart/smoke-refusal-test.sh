@@ -21,22 +21,32 @@ cat >"$T/bin/docker" <<'EOF'
 #!/bin/bash
 # Fake docker: lists $FAKE/{containers,volumes,networks}; logs every call.
 # $FAKE/ps-fail-from N: the Nth container listing and later ones fail;
-# $FAKE/image: the image is present; $FAKE/project-networks: the ids a
-# listing of the project's networks by label gives.
+# $FAKE/image: the image is present; $FAKE/project-{containers,volumes,
+# networks} and $FAKE/run-containers: the ids a listing by the project's
+# label, or by the run's, gives.
 printf '%s\n' "$*" >>"$FAKE/calls"
 case "$1 ${2:-}" in
   "compose version") echo "Docker Compose version v5.0.2"; exit 0 ;;
   "version "*) echo "29.0.0"; exit 0 ;;
   "image inspect") [[ -e "$FAKE/image" ]]; exit ;;
   "ps "*)
-    case " $* " in *" -q "*|*" -aq "*) exit 0 ;; esac
+    case " $* " in
+      *" -aq --filter label=com.docker.compose.project="*) cat "$FAKE/project-containers" 2>/dev/null; exit 0 ;;
+      *" -aq --filter label=lanternfish.smoke.run="*) cat "$FAKE/run-containers" 2>/dev/null; exit 0 ;;
+      *" -q "*|*" -aq "*) exit 0 ;;
+    esac
     echo x >>"$FAKE/ps-count"
     if [[ -s "$FAKE/ps-fail-from" ]] && (($(wc -l <"$FAKE/ps-count") >= $(cat "$FAKE/ps-fail-from"))); then
       echo "Cannot connect to the Docker daemon" >&2; exit 1
     fi
     cat "$FAKE/containers"; exit 0 ;;
   "images "*) exit 0 ;;
-  "volume ls") case " $* " in *" -q "*) exit 0 ;; esac; cat "$FAKE/volumes"; exit 0 ;;
+  "volume ls")
+    case " $* " in
+      *" -q --filter label=com.docker.compose.project="*) cat "$FAKE/project-volumes" 2>/dev/null; exit 0 ;;
+      *" -q "*) exit 0 ;;
+    esac
+    cat "$FAKE/volumes"; exit 0 ;;
   "network ls")
     case " $* " in
       *" -q --filter label=com.docker.compose.project="*) cat "$FAKE/project-networks" 2>/dev/null; exit 0 ;;
@@ -48,6 +58,15 @@ esac
 exit 0
 EOF
 chmod +x "$T/bin/docker"
+# xargs as GNU's: it runs its command once even when it read nothing (the
+# BSD one does not), so that every system tests what Linux does.
+cat >"$T/bin/xargs" <<'EOF'
+#!/bin/bash
+args=()
+while read -r line; do for a in $line; do args+=("$a"); done; done
+exec "$@" ${args[@]+"${args[@]}"}
+EOF
+chmod +x "$T/bin/xargs"
 PY="$(command -v python3)"
 # python3 logs how the guard is run, then runs it.
 mkdir -p "$T/pybin"
@@ -111,14 +130,24 @@ run_case net-label lf-install; expect_refused net-label "network somenet"
 # smoke goes past the refusal (it starts the event stream), so the refusal
 # is not a blanket one. It then fails, as the fake has no image.
 new control; printf '%s\tother-git-1\tx:1\trunning\tcom.docker.compose.project=other\n' "$(printf '%064d' 3)" >"$T/control/containers"
-printf '%s\n' "$(printf '%064d' 9)" >"$T/control/project-networks"
+two() { printf '%064d\n%064d\n' "$1" "$2"; }
+two 9 10 >"$T/control/project-networks"
+two 11 12 >"$T/control/project-containers"
+two 13 14 >"$T/control/run-containers"
+printf 'lf-install_a\nlf-install_b\n' >"$T/control/project-volumes"
 run_case control lf-install
 if [[ "$(cat "$T/control/rc")" != 2 ]] && grep -q '^events ' "$T/control/calls"; then ok "control: went past the refusal"; else bad "control: refused or stopped early (rc $(cat "$T/control/rc"))"; sed 's/^/     | /' "$T/control/out"; fi
 
 # The control's cleanup removes networks only by the project label, never by name alone.
 if grep -q '^network rm lf-install_default' "$T/control/calls"; then bad "control: the cleanup removed a network by name"; else ok "control: no network removed by name"; fi
 if grep -q '^network ls -q --filter label=com.docker.compose.project=lf-install' "$T/control/calls"; then ok "control: networks listed by the project label"; else bad "control: networks not listed by the project label"; fi
-if grep -qx "network rm $(printf '%064d' 9)" "$T/control/calls"; then ok "control: the project's network, listed by its label, is removed"; else bad "control: the project's network was not removed"; fi
+removed() { # WHAT CALL
+  if grep -qxF "$2" "$T/control/calls"; then ok "control: $1 are all removed"; else bad "control: $1 were not all removed"; fi
+}
+removed "the project's networks, listed by its label," "network rm $(two 9 10 | paste -s -d ' ' -)"
+removed "the project's containers" "rm -f -v $(two 11 12 | paste -s -d ' ' -)"
+removed "the run's containers" "rm -f -v $(two 13 14 | paste -s -d ' ' -)"
+removed "the project's volumes" "volume rm lf-install_a lf-install_b"
 # The guard's check gets --min-ours 0: no container was started.
 if grep -q 'smoke_guard.py check .* --min-ours 0$' "$T/control/python"; then ok "control: stopped before starting containers, the guard's check gets --min-ours 0"; else bad "control: the guard's check did not get --min-ours 0"; sed 's/^/     | /' "$T/control/python"; fi
 
@@ -129,6 +158,9 @@ new started; touch "$T/started/image" "$T/started/gitfail"
 run_case started lf-install
 if grep -q 'smoke_guard.py check .* --min-ours 1$' "$T/started/python"; then ok "started: the guard's check gets --min-ours 1"; else bad "started: the guard's check did not get --min-ours 1"; sed 's/^/     | /' "$T/started/python"; fi
 if [[ "$(cat "$T/started/rc")" == 1 ]] && grep -q 'GUARD\|FAIL' "$T/started/out"; then ok "started: the run fails"; else bad "started: wanted exit 1, got $(cat "$T/started/rc")"; sed 's/^/     | /' "$T/started/out"; fi
+# Its cleanup listed nothing, so it asks docker to remove nothing.
+if grep -q '^network ls -q --filter label=com.docker.compose.project=lf-install' "$T/started/calls" &&
+  ! grep -qE '^(rm -f -v|volume rm|network rm) *$' "$T/started/calls"; then ok "started: an empty listing leads to no removal call"; else bad "started: a removal call with nothing to remove, or no listing"; fi
 
 # A listing that fails: before anything changes, the smoke stops (exit 1),
 # and once the guard has started, its before-snapshot failing stops it too.
