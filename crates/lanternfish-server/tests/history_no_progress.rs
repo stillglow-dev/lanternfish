@@ -13,6 +13,7 @@
 #[path = "support/fixture_dir.rs"]
 mod fixture_dirs;
 
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
 
@@ -23,6 +24,7 @@ use lanternfish_index::SpikeEngine;
 use lanternfish_server::admission::CancelToken;
 use lanternfish_server::clock::{Clock, ManualClock};
 use lanternfish_server::core::{Core, CoreConfig};
+use lanternfish_server::history::HistoryConfig;
 use lanternfish_server::principal::Principal;
 use lanternfish_server::snapshot::{IndexSnapshot, SpikeSnapshot, StaticSource};
 use lanternfish_server::tools;
@@ -50,6 +52,13 @@ fn world() -> &'static World {
 /// An index of `repos`, each the fixture's `main` (one shared mirror).
 fn snapshot(repos: &[&str]) -> (tempfile::TempDir, Arc<dyn IndexSnapshot>) {
     let fx = &world().fx;
+    let pairs: Vec<_> = repos.iter().map(|r| (*r, fx.git_dir.as_path())).collect();
+    snapshot_of(&pairs)
+}
+
+/// An index of `repos`, each the fixture's `main` served from its mirror.
+fn snapshot_of(repos: &[(&str, &Path)]) -> (tempfile::TempDir, Arc<dyn IndexSnapshot>) {
+    let fx = &world().fx;
     let tree = |c: &str| {
         let out = hardened_git()
             .arg("--git-dir")
@@ -71,11 +80,11 @@ fn snapshot(repos: &[&str]) -> (tempfile::TempDir, Arc<dyn IndexSnapshot>) {
         tier: "fixtures".into(),
         repos: repos
             .iter()
-            .map(|id| RepoEntry {
+            .map(|(id, mirror)| RepoEntry {
                 repo_id: (*id).into(),
                 host: "fixtures.local".into(),
                 clone_url: String::new(),
-                mirror_path: fx.git_dir.clone(),
+                mirror_path: mirror.to_path_buf(),
                 hash_algo: HashAlgo::Sha1,
                 default_branch: "refs/heads/main".into(),
                 refs: refs.clone(),
@@ -93,6 +102,10 @@ fn snapshot(repos: &[&str]) -> (tempfile::TempDir, Arc<dyn IndexSnapshot>) {
 
 /// Alice sees both repositories; bob only the first.
 fn core(snap: &Arc<dyn IndexSnapshot>) -> Core {
+    core_with(snap, HistoryConfig::default())
+}
+
+fn core_with(snap: &Arc<dyn IndexSnapshot>, history: HistoryConfig) -> Core {
     let clock = Arc::new(ManualClock::fixed());
     let rules = RefSetVisibility::from_rules(
         [
@@ -108,6 +121,7 @@ fn core(snap: &Arc<dyn IndexSnapshot>) -> Core {
         clock,
         CoreConfig {
             toolset: Toolset::default().with_history(true).unwrap(),
+            history,
             ..Default::default()
         },
     )
@@ -325,13 +339,164 @@ fn a_stalled_page_is_the_same_for_hidden_and_absent() {
             assert_refused(&a, &[REPO]);
         }
     }
+}
+
+/// Hidden equals absent with a `repo:` filter that leaves bob a non-empty
+/// scope, so the page reaches the stall check rather than the early answer
+/// for an empty scope: a filter that also matches the hidden copy, and one
+/// that names it next to the visible repository, give the same bytes as
+/// in an index without the copy and as naming a repository that does not
+/// exist. Disclose mode answers the stall, error mode refuses it.
+#[test]
+fn a_stalled_filtered_page_is_the_same_for_hidden_and_absent() {
+    let (_a, with) = snapshot(&[REPO, COPY]);
+    let (_b, without) = snapshot(&[REPO]);
+    // A fresh core per page: each disclosed stall holds a cursor slot.
+    let (hidden, absent) = (&with, &without);
+    let stalled = |snap: &Arc<dyn IndexSnapshot>, args: &Value| {
+        normalize(page(
+            &core(snap),
+            "bob",
+            args,
+            CancelToken::deadline_after_checks(0),
+        ))
+    };
     for mode in [json!("disclose"), json!("error")] {
         let filtered = |repo: &str| {
-            json!({"query": format!("repo:^{repo}$ type:commit"), "syntax": "zoekt",
+            json!({"query": format!("repo:{repo} type:commit"), "syntax": "zoekt",
                    "k": 7, "on_incomplete": mode})
         };
-        let a = stalled(&hidden, &filtered("fixtures/nowhere"));
-        assert_eq!(stalled(&hidden, &filtered(COPY)), a, "{mode}");
-        assert_eq!(stalled(&absent, &filtered(COPY)), a, "{mode}");
+        let prefix = filtered("^fixtures/history");
+        let a = stalled(absent, &prefix);
+        if mode == "error" {
+            assert_refused(&a, &[REPO]);
+        } else {
+            assert_eq!(rows_of(&a), [], "{a}");
+            assert_eq!(ok(&a)["truncation_reason"]["kind"], "budget", "{a}");
+            assert_eq!(budget_repos(&ok(&a)["skipped"]), [REPO], "{a}");
+        }
+        assert_eq!(stalled(hidden, &prefix), a, "{mode}");
+        let named = filtered(&format!("^({REPO}|{COPY})$"));
+        let nowhere = filtered(&format!("^({REPO}|fixtures/nowhere)$"));
+        assert_eq!(stalled(hidden, &named), a, "{mode}");
+        assert_eq!(stalled(absent, &named), a, "{mode}");
+        assert_eq!(stalled(hidden, &nowhere), a, "{mode}");
     }
+}
+
+/// The repository that sorts first, so its commits come first in a batch.
+const EARLY: &str = "fixtures/early";
+
+/// A page whose only progress is retiring a repository whose history
+/// cannot be read on its first encounter: page one enumerates `EARLY` (a
+/// copy of the fixture in its own mirror) and `REPO` and walks nothing;
+/// then `EARLY`'s metadata reads fail, and the next page reads them, retires
+/// `EARLY` and stops before walking `REPO`. That page continues `REPO`, so
+/// error mode names the real shortfall (`history_unavailable`), not a
+/// stall (`budget`); disclose mode answers it with a cursor whose chain
+/// returns every row of `REPO`.
+#[test]
+fn a_page_that_only_retires_an_unreadable_repo_is_not_a_stall() {
+    let fx = &world().fx;
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let mirror = dir.path().join("early-mirror");
+    let status = std::process::Command::new("cp")
+        .arg("-Rp")
+        .arg(&fx.git_dir)
+        .arg(&mirror)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let marker = dir.path().join("meta-broken");
+    let git = dir.path().join("git");
+    std::fs::write(
+        &git,
+        format!(
+            "#!/bin/sh\nearly=; batch=; for a in \"$@\"; do case \"$a\" in \
+             *early-mirror*) early=1;; --batch) batch=1;; esac; done\n\
+             if [ -n \"$early\" ] && [ -n \"$batch\" ] && [ -e '{}' ]; then \
+             /bin/cat >/dev/null; exit 1; fi\nexec '{}' \"$@\"\n",
+            marker.display(),
+            lanternfish_core::git::git_binary().display()
+        ),
+    )
+    .unwrap();
+    let mut perm = std::fs::metadata(&git).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o755);
+    std::fs::set_permissions(&git, perm).unwrap();
+    let (_d, snap) = snapshot_of(&[(EARLY, mirror.as_path()), (REPO, fx.git_dir.as_path())]);
+    let history = || HistoryConfig {
+        git: Some(git.clone()),
+        ..Default::default()
+    };
+    let q = query(7);
+    let full = core_with(&snap, history());
+    let want: Vec<_> = chain_rows(
+        &full,
+        "alice",
+        &q,
+        &page(&full, "alice", &q, CancelToken::new()),
+    )
+    .into_iter()
+    .filter(|(repo, _)| repo == REPO)
+    .collect();
+    assert!(want.len() > 7, "{}", want.len());
+    // Separate cores: each chain's page two meets `EARLY` for the first time.
+    let (loose, tight) = (core_with(&snap, history()), core_with(&snap, history()));
+    // Page one: both enumerated, nothing walked.
+    let first = page(&loose, "alice", &q, CancelToken::deadline_after_checks(2));
+    let start = page(
+        &tight,
+        "alice",
+        &strict(&q),
+        CancelToken::deadline_after_checks(2),
+    );
+    for p in [&first, &start] {
+        assert_eq!(rows_of(p), [], "{p}");
+        let cov = &ok(p)["history"];
+        assert_eq!(cov[0]["repo"], EARLY, "{p}");
+        assert_eq!(cov[1]["repo"], REPO, "{p}");
+        for c in cov.as_array().unwrap() {
+            assert_eq!(c["commits_walked"], 0, "{p}");
+            assert!(c["commits_in_scope"].as_u64().unwrap() > 0, "{p}");
+        }
+    }
+    std::fs::write(&marker, b"").unwrap();
+    // Page two: retires `EARLY`, then stops before `REPO`'s first read.
+    let second = page(
+        &loose,
+        "alice",
+        &resume(&q, &first),
+        CancelToken::deadline_after_checks(2),
+    );
+    assert_eq!(rows_of(&second), [], "{second}");
+    let env = ok(&second);
+    assert_eq!(env["truncation_reason"]["kind"], "budget", "{second}");
+    assert_eq!(budget_repos(&env["skipped"]), [REPO], "{second}");
+    let unreadable: Vec<_> = env["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["reason"] == "history_unavailable")
+        .map(|s| s["scope"]["repo"].as_str().unwrap())
+        .collect();
+    assert_eq!(unreadable, [EARLY], "{second}");
+    assert_eq!(env["history"][1]["commits_walked"], 0, "{second}");
+    let rest: Vec<_> = chain_rows(&loose, "alice", &q, &second);
+    assert_eq!(rest, want);
+    let refused = page(
+        &tight,
+        "alice",
+        &resume(&strict(&q), &start),
+        CancelToken::deadline_after_checks(2),
+    );
+    let e = &refused["err"]["error"];
+    assert_eq!(e["code"], "incomplete", "{refused}");
+    assert!(
+        e["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("incomplete: history_unavailable"),
+        "{refused}"
+    );
 }
