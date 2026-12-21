@@ -65,11 +65,13 @@ enum Cmd {
         /// Also list the N largest repositories by name.
         #[arg(long, default_value_t = 0)]
         top: usize,
-        /// Once mirrors are fetched: a manifest of the kept refs and their
-        /// mirrors (an index generation keeps one in `manifests/`). Adds
+        /// A manifest of the kept refs and their mirrors, from a previous
+        /// index build (its generation keeps one in `manifests/`). Adds
         /// the index content measured from the mirrors under the config's
-        /// content rules: what `content.bin` will hold. Reads the mirrors
-        /// with read-only git; writes nothing.
+        /// content rules: what `content.bin` will hold (a re-estimate after
+        /// a build, not a preview before the first). Costs about the
+        /// content part of a build; reads the mirrors with read-only git;
+        /// writes nothing.
         #[arg(long)]
         manifest: Option<PathBuf>,
     },

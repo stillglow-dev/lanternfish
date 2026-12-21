@@ -227,3 +227,164 @@ fn estimate_mirror_content_equals_the_built_content_bin() {
         assert!(t.contains(want), "{want:?} not in:\n{t}");
     }
 }
+
+/// The CLI (`estimate --manifest`) applies the config's content rules: its
+/// `content` equals the library's `mirror_content` under
+/// `Config::content_rules()`, and a lower `max_content_bytes` in the config
+/// lowers it (a CLI that used default rules would give the same figure
+/// for both configs).
+#[test]
+fn the_cli_estimate_applies_the_configs_content_rules() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let mirror = d.join("fixture.git");
+    assert!(
+        hardened_git()
+            .args(["init", "--bare", "-q"])
+            .arg(&mirror)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let small = vec![b's'; 300];
+    let large = vec![b'l'; 5000];
+    let mut s = Vec::new();
+    commit(
+        &mut s,
+        "refs/heads/main",
+        1,
+        None,
+        &[
+            ("100644", "small.txt", &small),
+            ("100644", "large.txt", &large),
+        ],
+    );
+    let mut child = git_cmd(&mirror)
+        .args(["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&s).unwrap();
+    assert!(child.wait().unwrap().success(), "git fast-import");
+    let manifest = Manifest {
+        format_version: lanternfish_core::manifest::MANIFEST_FORMAT_VERSION,
+        tier: "fixtures".into(),
+        repos: vec![RepoEntry {
+            repo_id: "fixtures/cli".into(),
+            host: "fixtures.local".into(),
+            clone_url: "file:///nowhere".into(),
+            mirror_path: mirror.clone(),
+            hash_algo: HashAlgo::Sha1,
+            default_branch: "refs/heads/main".into(),
+            refs: vec![RefEntry {
+                name: "refs/heads/main".into(),
+                commit: rev(&mirror, "refs/heads/main"),
+                root_tree: rev(&mirror, "refs/heads/main^{tree}"),
+            }],
+        }],
+    };
+    manifest.validate().unwrap();
+    let mpath = d.join("manifest.json");
+    manifest.save(&mpath).unwrap();
+    let inventory = d.join("repos.json");
+    std::fs::write(
+        &inventory,
+        r#"{"pagelen":100,"page":1,"size":1,"values":[{"type":"repository",
+        "uuid":"{c0000000-0000-4000-8000-000000000001}","full_name":"acme/r1",
+        "is_private":true}]}"#,
+    )
+    .unwrap();
+
+    let config_for = |name: &str, index: &str| -> PathBuf {
+        let secret = d.join("secret");
+        std::fs::write(&secret, "lfsecret\n").unwrap();
+        std::fs::set_permissions(&secret, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        let tokens = d.join("tokens.json");
+        std::fs::write(&tokens, "{\"tokens\":[]}").unwrap();
+        std::fs::set_permissions(&tokens, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        let p = d.join(name);
+        std::fs::write(
+            &p,
+            format!(
+                r#"data_dir = "{data}"
+roles = ["sync"]
+
+[serve]
+listen = "127.0.0.1:0"
+
+[auth]
+mode = "static"
+static_tokens = "{tokens}"
+
+[perms]
+repo_sweep_interval_s = 300
+
+{index}
+
+[[host]]
+id = "bbc"
+kind = "bbc"
+base_url = "https://api.bbc.example.test"
+
+[host.sync_identity]
+cred_kind = "api_token"
+secret = "file:{secret}"
+
+[host.bbc]
+workspaces = ["acme"]
+git_base = "https://api.bbc.example.test"
+
+[[host.bbc.user_token]]
+account = "{{a1000000-0000-4000-8000-0000000000a1}}"
+secret = "file:{secret}"
+
+[[principal]]
+id = "alice"
+links = {{ bbc = {{ id = "{{a1000000-0000-4000-8000-0000000000a1}}" }} }}
+"#,
+                data = d.join("data").display(),
+                tokens = tokens.display(),
+                secret = secret.display(),
+            ),
+        )
+        .unwrap();
+        p
+    };
+    let cli = |cfg: &Path| -> u64 {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_lanternfish-daemon"))
+            .args(["estimate", "--json", "--config"])
+            .arg(cfg)
+            .arg("--inventory")
+            .arg(&inventory)
+            .arg("--manifest")
+            .arg(&mpath)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        v["content"]["content_bytes"].as_u64().unwrap()
+    };
+    let lib = |cfg: &Path| -> u64 {
+        let c = lanternfish_daemon::config::Config::load_without_secrets(cfg).unwrap();
+        estimate::mirror_content(&manifest, &c.content_rules().unwrap())
+            .unwrap()
+            .content_bytes
+    };
+
+    let default_cfg = config_for("default.toml", "");
+    let capped_cfg = config_for("capped.toml", "[index]\nmax_content_bytes = 1000\n");
+    assert_eq!(cli(&default_cfg), (small.len() + large.len()) as u64);
+    assert_eq!(cli(&default_cfg), lib(&default_cfg));
+    assert_eq!(
+        cli(&capped_cfg),
+        small.len() as u64,
+        "the cap reaches the CLI"
+    );
+    assert_eq!(cli(&capped_cfg), lib(&capped_cfg));
+}
