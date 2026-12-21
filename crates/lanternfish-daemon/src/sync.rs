@@ -1269,8 +1269,9 @@ pub fn run_host_observed(
             crate::engine::bbc_tokenless_top_up(&mut store, hs)?;
             // GitLab: an account linked since the last user round with no
             // user snapshot yet is probed now (a Sudo listing), not at the
-            // next user round. It never waits for budget room, and an
-            // account is tried once per user round.
+            // next user round. It never waits for budget room (an account
+            // the budget has no room for is left for a later tick), and an
+            // account it reached the host for is tried once per user round.
             crate::gitlab::probe_new_links(&mut store, hs, &mut lp.budget, stop)?;
             let report = run_tick(&mut lp, &mut store, &sinks, hs, now, &mut saved_budget)?;
             log_report(hs.id(), &report);

@@ -300,10 +300,16 @@ pub struct GitLabSync {
     /// `max_staleness` of this host (D4).
     max_staleness: Duration,
     /// Accounts [`probe_new_links`] tried since the last user round: each
-    /// is tried once, so an account whose probe fails (refused, throttled,
-    /// not reached) waits for the user round instead of costing the host a
-    /// call at every tick. A user round clears it.
+    /// is tried once, so an account whose probe fails (refused, throttled
+    /// by the host, a failed self-check) waits for the user round instead
+    /// of costing the host a call at every tick. An account the budget had
+    /// no room for made no host call and is not in it: a later tick tries
+    /// it. A user round clears it.
     link_probed: Mutex<BTreeSet<String>>,
+    /// The accounts the last `gitlab_link_probe_deferred` line named: the
+    /// line is written when that set changes, not at every tick the budget
+    /// still has no room. Cleared by a charge that fits and by a user round.
+    link_deferred: Mutex<BTreeSet<String>>,
 }
 
 impl GitLabSync {
@@ -322,6 +328,7 @@ impl GitLabSync {
             inventory_every: Duration::from_secs(every),
             max_staleness: Duration::from_secs(cfg.max_staleness_s(&h.id)),
             link_probed: Mutex::new(BTreeSet::new()),
+            link_deferred: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -1115,10 +1122,12 @@ pub fn round(
 /// same active administrator). It is not a user round: it records no
 /// `user` sweep (restore readiness counts those, security-gaps §6), and it
 /// never waits for budget room, so the tick is not held up: an account the
-/// budget has no room for waits for the user round. Each account is tried
-/// once until the next user round ([`GitLabSync::link_probed`]), at most
-/// [`LINK_PROBE_MAX`] per tick; with nothing new to probe it makes no host
-/// call. Returns the number of user snapshots committed.
+/// budget has no room for is left for a later tick (it cost the host no
+/// call; `gitlab_link_probe_deferred`). Each account the probe reached the
+/// host for is tried once until the next user round
+/// ([`GitLabSync::link_probed`]), at most [`LINK_PROBE_MAX`] per tick; with
+/// nothing new to probe it makes no host call. Returns the number of user
+/// snapshots committed.
 pub fn probe_new_links(
     store: &mut Store,
     hs: &HostSync,
@@ -1154,23 +1163,28 @@ pub fn probe_new_links(
     if fresh.is_empty() {
         return Ok(0);
     }
-    // Tried from here, whatever happens: one attempt per user interval.
-    s.link_probed
-        .lock()
-        .expect("link_probed")
-        .extend(fresh.iter().cloned());
     // No waiting at a tick: any denied charge stops the probe.
     let mut pacer = Pacer {
         waited: PERM_ROUND_WAIT_MAX,
         stop,
     };
     if !pacer.charge(hs, host, budget, Tier::PermActive, &Op::ValidateCredential) {
+        // No host call was made: the accounts stay untried, so a later
+        // tick probes them (still at most LINK_PROBE_MAX per tick).
+        link_probe_deferred(hs, s, &fresh);
         return Ok(0);
     }
+    s.link_deferred.lock().expect("link_deferred").clear();
+    // Tried from here, whatever the host answers: one attempt per user
+    // interval.
+    s.link_probed
+        .lock()
+        .expect("link_probed")
+        .extend(fresh.iter().cloned());
     if let Err(e) = block_on(host.self_check(&hs.identity.id)) {
         warn(
             hs,
-            "gitlab_self_check_failed",
+            "gitlab_link_probe_self_check_failed",
             &[("error", Value::from(e.to_string()))],
         );
         absorb(host, budget);
@@ -1196,6 +1210,20 @@ pub fn probe_new_links(
         ],
     );
     Ok(n)
+}
+
+/// Log that the budget had no room to probe `accounts`, once per change of
+/// the deferred set (the probe retries at every tick while it has none).
+fn link_probe_deferred(hs: &HostSync, s: &GitLabSync, accounts: &BTreeSet<String>) {
+    let mut last = s.link_deferred.lock().expect("link_deferred");
+    if *last != *accounts {
+        info(
+            hs,
+            "gitlab_link_probe_deferred",
+            &[("accounts", Value::from(accounts.len()))],
+        );
+        last.clone_from(accounts);
+    }
 }
 
 /// Repos among `snaps` (this round's repo reads) whose read carries no
@@ -1234,6 +1262,7 @@ fn users(
     if only.is_none() {
         // This round tries every account: the next probe starts afresh.
         s.link_probed.lock().expect("link_probed").clear();
+        s.link_deferred.lock().expect("link_deferred").clear();
     }
     // The round counts as a `user` sweep from here (security-gaps §6).
     let started = UnixMillis::now();
@@ -1271,9 +1300,15 @@ fn users(
         ir.retain(|k, _| !not_internal.contains(k));
         ir
     } else {
+        // The probe logs under its own name: the round's event describes
+        // the round (operator guide, event table).
         warn(
             hs,
-            "gitlab_inventory_stale",
+            if only.is_some() {
+                "gitlab_link_probe_inventory_stale"
+            } else {
+                "gitlab_inventory_stale"
+            },
             &[
                 (
                     "last_inventory",
@@ -1345,7 +1380,18 @@ fn users(
             continue;
         }
         if !pacer.charge(hs, host, budget, Tier::PermActive, &Op::SyncPermsUser) {
-            warn(hs, "user_round_cut_short", &[]);
+            // The probe's accounts not reached stay tried: its self-check
+            // already cost host calls, so retrying at every tick would
+            // repeat them. They wait for the user round.
+            warn(
+                hs,
+                if only.is_some() {
+                    "gitlab_link_probe_cut_short"
+                } else {
+                    "user_round_cut_short"
+                },
+                &[],
+            );
             break;
         }
         let handle = UserCredHandle {
@@ -1384,7 +1430,11 @@ fn users(
                 // The token is at fault (GL§7.4): commit nothing this round.
                 warn(
                     hs,
-                    "gitlab_user_round_stopped",
+                    if only.is_some() {
+                        "gitlab_link_probe_stopped"
+                    } else {
+                        "gitlab_user_round_stopped"
+                    },
                     &[("error", Value::from(e.to_string()))],
                 );
                 return Ok(0);

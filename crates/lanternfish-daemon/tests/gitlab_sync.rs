@@ -3101,3 +3101,122 @@ fn a_refused_link_probe_grants_nothing_and_is_not_retried_every_tick() {
         .unwrap();
     assert_eq!(facts.links[0].user_snapshot, None, "still not yet probed");
 }
+
+/// Link GitLab account `n` to `oidc:p<n>` through an IdP claim (a first
+/// sign-in), after the fixture's round.
+fn claim_link(f: &mut Fx, n: i64) {
+    f.store
+        .assert_idp_link(
+            &PrincipalId(format!("oidc:p{n}")),
+            &HostId::new(HOST).unwrap(),
+            &n.to_string(),
+            UnixMillis(UnixMillis::now().0 + 3_600_000),
+            UnixMillis(1018),
+            UnixMillis::now(),
+        )
+        .unwrap();
+}
+
+/// One sync tick's probe of newly linked accounts.
+fn link_probe(f: &mut Fx, budget: &mut lanternfish_scm::cost::Budget) -> usize {
+    gitlab::probe_new_links(&mut f.store, &f.hs, budget, &AtomicBool::new(false)).unwrap()
+}
+
+/// Fail closed: the probe checks the token first, as a round does. A token
+/// that is no longer an active administrator lists nobody (the scripted
+/// host would still answer its Sudo listing) and commits nothing.
+#[test]
+fn a_link_probe_whose_self_check_fails_lists_nobody() {
+    let mut f = fx();
+    f.setup();
+    f.w().users.insert(9, active_user());
+    claim_link(&mut f, 9);
+    f.w().admin_demoted = true;
+    let listed = f.w().sudo_listed.len();
+    let mut budget = f.hs.budget().unwrap();
+    assert_eq!(link_probe(&mut f, &mut budget), 0);
+    assert!(
+        !f.w().sudo_listed[listed..].contains(&9),
+        "a Sudo listing after a failed self-check"
+    );
+    assert!(f.store.current_snapshot(&user_scope(9)).unwrap().is_none());
+}
+
+/// A probe the budget has no room for makes no host call and leaves the
+/// account untried: a later tick with room probes it, rather than the
+/// account waiting for the next user round.
+#[test]
+fn a_link_probe_the_budget_has_no_room_for_is_tried_at_a_later_tick() {
+    let mut f = fx();
+    f.setup();
+    f.w().users.insert(9, active_user());
+    claim_link(&mut f, 9);
+    let mut budget = f.hs.budget().unwrap();
+    let now = UnixMillis::now().0 as f64 / 1000.0;
+    budget.throttle(
+        &lanternfish_scm::error::BucketId(lanternfish_scm::hosts::gitlab::API.into()),
+        Duration::from_secs(3600),
+        now,
+    );
+    let calls = f.w().calls;
+    assert_eq!(link_probe(&mut f, &mut budget), 0);
+    assert_eq!(f.w().calls, calls, "no room, yet a host call");
+    assert!(f.store.current_snapshot(&user_scope(9)).unwrap().is_none());
+    let mut budget = f.hs.budget().unwrap();
+    assert_eq!(link_probe(&mut f, &mut budget), 1, "not tried again");
+    let snap = f.store.current_snapshot(&user_scope(9)).unwrap().unwrap();
+    assert!(snap.complete, "{snap:?}");
+}
+
+/// The per-tick cap: at most `LINK_PROBE_MAX` accounts at one tick; the
+/// rest at the next.
+#[test]
+fn a_link_probe_takes_at_most_its_cap_per_tick() {
+    let mut f = fx();
+    f.setup();
+    let new: Vec<i64> = (9..9 + gitlab::LINK_PROBE_MAX as i64 + 2).collect();
+    for &n in &new {
+        f.w().users.insert(n, active_user());
+        claim_link(&mut f, n);
+    }
+    let listed = f.w().sudo_listed.len();
+    let mut budget = f.hs.budget().unwrap();
+    assert_eq!(link_probe(&mut f, &mut budget), gitlab::LINK_PROBE_MAX);
+    // Accounts listed as themselves (a listing may take several pages).
+    let who: BTreeSet<i64> = f.w().sudo_listed[listed..].iter().copied().collect();
+    assert_eq!(who.len(), gitlab::LINK_PROBE_MAX, "{who:?}");
+    let mut budget = f.hs.budget().unwrap();
+    assert_eq!(link_probe(&mut f, &mut budget), 2);
+    for n in new {
+        assert!(f.store.current_snapshot(&user_scope(n)).unwrap().is_some());
+    }
+}
+
+/// A probe that failed is not repeated at the next tick, but a user round
+/// clears the tried set: after it, the probe tries the account again.
+#[test]
+fn a_user_round_lets_a_failed_link_probe_try_again() {
+    let mut f = fx();
+    f.setup();
+    f.w().users.insert(9, active_user());
+    f.w().sudo_refused.insert(9);
+    claim_link(&mut f, 9);
+    let mut budget = f.hs.budget().unwrap();
+    let calls = f.w().calls;
+    assert_eq!(link_probe(&mut f, &mut budget), 0);
+    assert!(f.w().calls > calls, "no probe ran");
+    let calls = f.w().calls;
+    assert_eq!(link_probe(&mut f, &mut budget), 0);
+    assert_eq!(f.w().calls, calls, "tried again before a user round");
+    // The round fails for 9 too (still refused): it only clears the set.
+    f.round(false, true);
+    assert!(f.store.current_snapshot(&user_scope(9)).unwrap().is_none());
+    f.w().sudo_refused.remove(&9);
+    let mut budget = f.hs.budget().unwrap();
+    assert_eq!(
+        link_probe(&mut f, &mut budget),
+        1,
+        "not tried after the round"
+    );
+    assert!(f.store.current_snapshot(&user_scope(9)).unwrap().is_some());
+}
