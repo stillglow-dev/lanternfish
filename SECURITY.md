@@ -56,4 +56,4 @@ follow them is your choice.
 
 ## Supported versions
 
-v0.1.0 will be the first release; only the latest release gets fixes.
+Only the latest release gets fixes. Releases are at https://github.com/stillglow-dev/lanternfish/releases.

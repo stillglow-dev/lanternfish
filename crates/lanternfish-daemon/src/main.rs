@@ -522,14 +522,17 @@ fn main() -> anyhow::Result<()> {
             println!("{v}");
             Ok(())
         }
+        // `restore`, `reset-clock-mark` and `unquarantine` run with the
+        // service stopped and read no secret; under systemd the secrets
+        // are credential paths that exist only while the service runs.
         Cmd::Restore { config, from } => {
-            let c = Config::load(&config)?;
+            let c = Config::load_without_secrets(&config)?;
             let v = lanternfish_daemon::restore::restore(&c, &from)?;
             println!("{v}");
             Ok(())
         }
         Cmd::ResetClockMark { config } => {
-            let c = Config::load(&config)?;
+            let c = Config::load_without_secrets(&config)?;
             let v = lanternfish_daemon::restore::reset_clock_mark(&c)?;
             println!("{v}");
             Ok(())
@@ -541,7 +544,7 @@ fn main() -> anyhow::Result<()> {
         } => {
             // One line on refusal, nothing else (every refusal changes
             // nothing; the message says so where a step had run).
-            let r = Config::load(&config).and_then(|c| {
+            let r = Config::load_without_secrets(&config).and_then(|c| {
                 lanternfish_daemon::unquarantine::unquarantine(
                     &c,
                     &lanternfish_daemon::unquarantine::Request {

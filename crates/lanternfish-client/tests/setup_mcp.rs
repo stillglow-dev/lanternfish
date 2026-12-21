@@ -816,6 +816,44 @@ fn login_refuses_a_pinned_config() {
     assert!(r.requests.is_empty());
 }
 
+/// A pinned `client.toml` is written by `lfrg setup` (a team server) and
+/// by a lanternfish quick start's `up`, which also saves the token: the
+/// refusal is true for both, says there is nothing to sign in to, and
+/// does not send a quick start's user to an operator they do not have.
+#[test]
+fn login_with_a_pinned_config_says_the_token_is_saved() {
+    let (dir, mut sys) = home();
+    let d = cfg_dir(dir.path());
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(
+        d.join("client.toml"),
+        format!(
+            "server = \"https://127.0.0.1:18765\"\ntoken_file = \"{}\"\npin = \"{}\"\n",
+            d.join("quickstart-demo.token").display(),
+            fingerprint(&[1; 32])
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        d.join("client.toml"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    for args in [&["login"][..], &["login", "--client-id", "x"]] {
+        let r = lfrg_with(&mut sys, args);
+        assert_eq!(r.code, 2, "{args:?}");
+        let e = r.err();
+        assert!(e.contains("nothing to sign in to"), "{args:?}: {e}");
+        assert!(e.contains("already saved"), "{args:?}: {e}");
+        assert!(e.contains("lfrg whoami"), "{args:?}: {e}");
+        assert!(e.contains("quick start"), "{args:?}: {e}");
+        assert!(e.contains("lfrg setup"), "{args:?}: {e}");
+        assert!(!e.contains("enrolled tokens, not sign-in"), "{args:?}: {e}");
+        assert_eq!(e.trim_end().lines().count(), 1, "{args:?}: {e}");
+        assert!(r.requests.is_empty(), "{args:?}");
+    }
+}
+
 // ------------------------------------------------------------ the pin itself
 
 fn pinned(host: &str, port: u16, c: &Cert) -> HttpTransport {
@@ -1138,6 +1176,79 @@ fn mcp_rereads_token_file_on_401() {
         1,
         "same token re-read: no retry"
     );
+}
+
+/// `lfrg mcp` with no flags and no token variables takes `server` and
+/// `token_file` from client.toml and sends that file's token; a missing or
+/// unreadable file is an error, and nothing is sent without a token.
+#[test]
+fn mcp_reads_server_and_token_file_from_client_toml() {
+    let dir = tmp();
+    let cfg = dir.path().join("config/lanternfish");
+    std::fs::create_dir_all(&cfg).unwrap();
+    let f = cfg.join("quickstart.token");
+    std::fs::write(&f, format!("{TOK}\n")).unwrap();
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(
+        cfg.join("client.toml"),
+        format!(
+            "server = \"https://h.example.test\"\ntoken_file = \"{}\"\n",
+            f.display()
+        ),
+    )
+    .unwrap();
+    let new_sys = |fk: &Arc<McpFake>| {
+        let mut sys = Mem {
+            fake: Some(fk.clone()),
+            ..Mem::default()
+        };
+        sys.env.insert(
+            "XDG_CONFIG_HOME".into(),
+            config_home(dir.path()).display().to_string(),
+        );
+        sys
+    };
+    let call = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"search_code","arguments":{"query":"x"}}}"#;
+
+    let fk = fake(TOK);
+    let mut sys = new_sys(&fk);
+    assert!(sys.env.keys().all(|k| !k.starts_with("LANTERNFISH_")));
+    let r = mcp(&mut sys, &format!("{call}\n"));
+    assert_eq!(r.code, 0, "{}", r.err());
+    let l = lines(&r);
+    assert_eq!(l.len(), 1, "{}", r.out());
+    assert!(l[0].get("result").is_some(), "{}", r.out());
+    {
+        let h = fk.headers.lock().unwrap();
+        assert_eq!(h.len(), 1);
+        let auth: Vec<_> = h[0].iter().filter(|(n, _)| n == "authorization").collect();
+        assert_eq!(auth.len(), 1);
+        assert_eq!(auth[0].1, format!("Bearer {TOK}"));
+    }
+    assert!(
+        r.requests
+            .iter()
+            .all(|(_, u, _)| u == "https://h.example.test/mcp")
+    );
+    assert_no_token(&r, &[TOK]);
+
+    // Missing, then unreadable: an error that names the file, no request.
+    for unreadable in [false, true] {
+        if unreadable {
+            std::fs::write(&f, format!("{TOK}\n")).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
+        } else {
+            std::fs::remove_file(&f).unwrap();
+        }
+        let fk = fake(TOK);
+        let mut sys = new_sys(&fk);
+        let r = mcp(&mut sys, &format!("{call}\n"));
+        assert_eq!(r.code, 2, "unreadable={unreadable}: {}", r.err());
+        assert!(r.out().is_empty(), "{}", r.out());
+        assert!(r.err().contains("quickstart.token"), "{}", r.err());
+        assert!(fk.headers.lock().unwrap().is_empty(), "nothing was sent");
+        assert_no_token(&r, &[TOK]);
+    }
 }
 
 #[test]

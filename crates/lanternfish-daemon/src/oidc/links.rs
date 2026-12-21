@@ -54,6 +54,12 @@ pub const FLUSH: Duration = Duration::from_secs(1);
 pub const MEMO_TTL: Duration = Duration::from_secs(60);
 /// Expiry sweep period of the writer.
 pub const SWEEP: Duration = Duration::from_secs(60);
+/// How long after a token first asserts an account the host reads as
+/// "linking" rather than "not linked" while no link counts: the writer
+/// commits within a flush or two. Bounded by time, not by the writer's
+/// outcome, so the words never tell whether the link was refused (an
+/// account held by another principal reads the same as a free one).
+pub const LINKING: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, PartialEq)]
 struct Assertion {
@@ -62,6 +68,10 @@ struct Assertion {
     issued: f64,
     /// Until when that token is acceptable (`exp + leeway`).
     valid_until: f64,
+    /// When tokens began asserting this account without a gap (the
+    /// request clock): a newer token naming the same account, while the
+    /// previous one is still valid, keeps it.
+    since: f64,
 }
 
 /// The accounts principals' newest tokens assert, per link-claim host.
@@ -146,13 +156,17 @@ impl AssertedLinks {
                     }
                     cur.valid_until = cur.valid_until.max(valid_until);
                 }
-                _ => {
+                cur => {
+                    let since = cur
+                        .filter(|c| c.account == *a && c.valid_until > now)
+                        .map_or(now, |c| c.since);
                     e.insert(
                         h.clone(),
                         Assertion {
                             account: a.clone(),
                             issued,
                             valid_until,
+                            since,
                         },
                     );
                 }
@@ -168,6 +182,21 @@ impl AssertedLinks {
             .is_some_and(|a| a.account.as_deref() == Some(account) && a.valid_until > now)
     }
 
+    /// The principal's current token asserts an account on `host`, first
+    /// asserted less than [`LINKING`] ago: a link the writer is about to
+    /// commit. Words only: it never makes a link count.
+    pub fn linking(&self, principal: &str, host: &HostId, now: f64) -> bool {
+        let m = self.m.lock().unwrap_or_else(|e| e.into_inner());
+        m.get(principal)
+            .and_then(|hs| hs.get(host))
+            .is_some_and(|a| {
+                a.account.is_some()
+                    && a.valid_until > now
+                    && now >= a.since
+                    && now - a.since < LINKING.as_secs_f64()
+            })
+    }
+
     /// Principals tracked.
     pub fn len(&self) -> usize {
         self.m.lock().unwrap_or_else(|e| e.into_inner()).len()
@@ -181,6 +210,10 @@ impl AssertedLinks {
 impl crate::visibility::IdpLinkGate for AssertedLinks {
     fn agrees(&self, p: &PrincipalId, host: &HostId, account: &str, now: UnixMillis) -> bool {
         AssertedLinks::agrees(self, &p.0, host, account, now.0 as f64 / 1000.0)
+    }
+
+    fn linking(&self, p: &PrincipalId, host: &HostId, now: UnixMillis) -> bool {
+        AssertedLinks::linking(self, &p.0, host, now.0 as f64 / 1000.0)
     }
 }
 

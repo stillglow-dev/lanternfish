@@ -15,11 +15,12 @@ may read. Its tools are read-only.
   `hint`). Each `skipped[]` entry names a `reason` and a `suggested` change
   (`param` and `hint`): follow it, or tell the user what was not searched.
   The concise text shows the same facts as `complete: false …` and
-  `skipped: …` lines at the end. Even then, files indexed by path only
-  (binary, too large, LFS, excluded) are listed only when the query has a
-  path predicate (`scope.path`, `file:` or `lang:`), so "no match" does not
-  cover their content; and a file whose path is not UTF-8, or a ref whose
-  name cannot be represented, can be missing with no entry (known gaps).
+  `skipped: …` lines at the end. Files indexed by path only
+  (binary, too large, LFS, excluded) are listed in `skipped[]` with a count
+  and leave `complete` true, so "no match" does not cover their content. A
+  match in a file whose path is not UTF-8 (`non_utf8_path`), or no match
+  under a ref glob when some refs have names that cannot be stored
+  (`refs_unnameable`), makes the answer `complete: false`.
 - If an answer has a `cursor`, pass it as `cursor` with the same arguments for
   the next page.
 - **Pin the index state.** Pass the `snapshot` from the first answer to every
