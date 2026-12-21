@@ -412,11 +412,72 @@ fn kill_at(fx: &Fx, verb: Verb, nav: bool, dir: &Path, k: usize, what: &str) {
     );
 }
 
+/// One part of a case's kill points: those `k` with `k % of == at`. A case
+/// is split into parts so that nextest runs them in parallel; the parts of
+/// a case together kill at every point.
+#[derive(Debug, Clone, Copy)]
+struct Part {
+    at: usize,
+    of: usize,
+}
+
+/// True when `v` holds each of `0..v.len()` exactly once: a split names
+/// every part once.
+const fn is_permutation(v: &[usize]) -> bool {
+    let mut i = 0;
+    while i < v.len() {
+        if v[i] >= v.len() {
+            return false;
+        }
+        let mut j = i + 1;
+        while j < v.len() {
+            if v[i] == v[j] {
+                return false;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// One `#[test]` per part of `$f`'s case, `$f(Part { at, of })`; the
+/// parts listed must be exactly `0..of`, checked at compile time, so no
+/// kill point is left without its test.
+macro_rules! parts {
+    ($f:ident, $of:literal; $($name:ident = $at:literal),+ $(,)?) => {
+        const _: () = assert!(
+            [$($at),+].len() == $of && is_permutation(&[$($at),+]),
+            "every part needs exactly one test"
+        );
+        $(
+            #[test]
+            fn $name() {
+                $f(Part { at: $at, of: $of });
+            }
+        )+
+    };
+}
+
 /// The whole matrix of one (verb, nav, pin) case; returns the points.
 fn case(fx: &Fx, verb: Verb, nav: bool, pin: bool, second_crash: bool) -> Vec<String> {
+    case_part(fx, verb, nav, pin, second_crash, Part { at: 0, of: 1 })
+}
+
+/// The kill points of `part` of one (verb, nav, pin) case; returns all the
+/// points the unkilled run passed (every part learns them the same way).
+fn case_part(
+    fx: &Fx,
+    verb: Verb,
+    nav: bool,
+    pin: bool,
+    second_crash: bool,
+    part: Part,
+) -> Vec<String> {
     let base = fx.root.join(format!("{verb:?}-nav{nav}-pin{pin}"));
     let ends = learn(fx, verb, nav, pin, &base.join("learn"));
     let n = ends.points.len();
+    assert!(part.at < part.of);
     let at = |k: usize| -> Option<(u64, &str, bool)> {
         if k < ends.publish_at {
             ends.old.as_ref().map(|(g, f, a)| (*g, f.as_str(), *a))
@@ -424,7 +485,7 @@ fn case(fx: &Fx, verb: Verb, nav: bool, pin: bool, second_crash: bool) -> Vec<St
             Some((ends.new.0, ends.new.1.as_str(), ends.new.2))
         }
     };
-    for k in 0..n {
+    for k in (part.at..n).step_by(part.of) {
         let name = &ends.points[k];
         let dir = base.join(format!("k{k}"));
         pre_state(fx, verb, &dir, nav);
@@ -533,16 +594,21 @@ fn case(fx: &Fx, verb: Verb, nav: bool, pin: bool, second_crash: bool) -> Vec<St
         std::fs::remove_dir_all(&dir).unwrap();
     }
     eprintln!(
-        "{verb:?} nav={nav} pin={pin}: killed at all {n} points (publish at {}): {:?}",
-        ends.publish_at, ends.points
+        "{verb:?} nav={nav} pin={pin}: killed at every point k with k % {} == {} of all {n} \
+         (publish at {}): {:?}",
+        part.of, part.at, ends.publish_at, ends.points
     );
     ends.points
 }
 
-#[test]
-fn every_point_of_update() {
-    let fx = fixture();
-    let p = case(&fx, Verb::Update, false, false, true);
+// Each case below is one (verb, nav, pin) combination, split into parts
+// by kill point (`parts!`). Together they are the cases the former
+// `every_point_of_update`, `every_point_of_compaction`,
+// `every_point_of_a_rebuild_over_current` and `every_point_of_a_first_build`
+// ran one after another.
+
+fn update_plain(part: Part) {
+    let p = case_part(&fixture(), Verb::Update, false, false, true, part);
     for want in [
         "update_clean_done",
         "overlay_json_written",
@@ -552,25 +618,63 @@ fn every_point_of_update() {
     ] {
         assert!(p.iter().any(|n| n == want), "{want} not reached: {p:?}");
     }
+}
+
+parts! { update_plain, 4;
+    every_point_of_update_0 = 0,
+    every_point_of_update_1 = 1,
+    every_point_of_update_2 = 2,
+    every_point_of_update_3 = 3,
+}
+
+fn update_pinned(part: Part) {
     // A pinned GC collects nothing.
-    let p = case(&fx, Verb::Update, false, true, true);
+    let p = case_part(&fixture(), Verb::Update, false, true, true, part);
     assert!(!p.iter().any(|n| n == "trash_moved"), "{p:?}");
-    let p = case(&fx, Verb::Update, true, false, true);
+}
+
+parts! { update_pinned, 4;
+    every_point_of_update_pinned_0 = 0,
+    every_point_of_update_pinned_1 = 1,
+    every_point_of_update_pinned_2 = 2,
+    every_point_of_update_pinned_3 = 3,
+}
+
+fn update_nav(part: Part) {
+    let p = case_part(&fixture(), Verb::Update, true, false, true, part);
     assert!(p.iter().any(|n| n == "nav_renamed"), "{p:?}");
 }
 
-#[test]
-fn every_point_of_compaction() {
-    let fx = fixture();
-    case(&fx, Verb::Compact, false, false, true);
-    let p = case(&fx, Verb::Compact, true, true, true);
+parts! { update_nav, 4;
+    every_point_of_update_nav_0 = 0,
+    every_point_of_update_nav_1 = 1,
+    every_point_of_update_nav_2 = 2,
+    every_point_of_update_nav_3 = 3,
+}
+
+fn compaction_plain(part: Part) {
+    case_part(&fixture(), Verb::Compact, false, false, true, part);
+}
+
+parts! { compaction_plain, 3;
+    every_point_of_compaction_0 = 0,
+    every_point_of_compaction_1 = 1,
+    every_point_of_compaction_2 = 2,
+}
+
+fn compaction_nav_pinned(part: Part) {
+    let p = case_part(&fixture(), Verb::Compact, true, true, true, part);
     assert!(p.iter().any(|n| n == "nav_renamed"), "{p:?}");
 }
 
-#[test]
-fn every_point_of_a_rebuild_over_current() {
-    let fx = fixture();
-    let p = case(&fx, Verb::Rebuild, false, false, true);
+parts! { compaction_nav_pinned, 3;
+    every_point_of_compaction_nav_pinned_0 = 0,
+    every_point_of_compaction_nav_pinned_1 = 1,
+    every_point_of_compaction_nav_pinned_2 = 2,
+}
+
+fn rebuild_plain(part: Part) {
+    let p = case_part(&fixture(), Verb::Rebuild, false, false, true, part);
     for want in [
         "rebuild_clean_done",
         "rebuild_built",
@@ -579,93 +683,101 @@ fn every_point_of_a_rebuild_over_current() {
     ] {
         assert!(p.iter().any(|n| n == want), "{want} not reached: {p:?}");
     }
-    case(&fx, Verb::Rebuild, false, true, false);
-    case(&fx, Verb::Rebuild, true, false, true);
+}
+
+parts! { rebuild_plain, 4;
+    every_point_of_a_rebuild_over_current_0 = 0,
+    every_point_of_a_rebuild_over_current_1 = 1,
+    every_point_of_a_rebuild_over_current_2 = 2,
+    every_point_of_a_rebuild_over_current_3 = 3,
+}
+
+#[test]
+fn every_point_of_a_rebuild_over_current_pinned() {
+    case(&fixture(), Verb::Rebuild, false, true, false);
+}
+
+fn rebuild_nav(part: Part) {
+    case_part(&fixture(), Verb::Rebuild, true, false, true, part);
+}
+
+parts! { rebuild_nav, 4;
+    every_point_of_a_rebuild_over_current_nav_0 = 0,
+    every_point_of_a_rebuild_over_current_nav_1 = 1,
+    every_point_of_a_rebuild_over_current_nav_2 = 2,
+    every_point_of_a_rebuild_over_current_nav_3 = 3,
 }
 
 #[test]
 fn every_point_of_a_first_build() {
-    let fx = fixture();
-    let p = case(&fx, Verb::First, false, false, true);
+    let p = case(&fixture(), Verb::First, false, false, true);
     assert!(p.iter().any(|n| n == "index_inplace_built"), "{p:?}");
-    case(&fx, Verb::First, true, false, true);
+}
+
+#[test]
+fn every_point_of_a_first_build_nav() {
+    case(&fixture(), Verb::First, true, false, true);
 }
 
 /// Disk full during publish: every I/O fault point of every writer fails
 /// with ENOSPC from that point on (a disk that stays full), one point per
 /// run. The run must fail cleanly (an error exit, not a crash), the old
 /// generation must keep serving unchanged, and the next run with room
-/// must succeed and leave no orphan.
-#[test]
-fn disk_full_at_every_write_fails_closed() {
+/// must succeed and leave no orphan. One test per writer.
+fn disk_full_at_every_write_fails_closed(verb: Verb) {
     use std::os::unix::process::ExitStatusExt;
     let fx = fixture();
-    for verb in [Verb::Update, Verb::Compact, Verb::Rebuild, Verb::First] {
-        for nav in [false, true] {
-            let base = fx.root.join(format!("enospc-{verb:?}-{nav}"));
-            let learn = base.join("learn");
-            pre_state(&fx, verb, &learn, nav);
-            let out = cli(verb, &fx, &learn, nav)
-                .env(TEST_COUNT_FAULTS_ENV, "1")
+    for nav in [false, true] {
+        let base = fx.root.join(format!("enospc-{verb:?}-{nav}"));
+        let learn = base.join("learn");
+        pre_state(&fx, verb, &learn, nav);
+        let out = cli(verb, &fx, &learn, nav)
+            .env(TEST_COUNT_FAULTS_ENV, "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let io = fault_points(&out, "IOFAULT ");
+        assert!(!io.is_empty(), "{verb:?}: no I/O fault points");
+        let new = read_record(&learn).unwrap().unwrap();
+        for want in ["fsync", "publish_rename", "build_rename"] {
+            assert!(
+                io.iter().any(|p| p == want),
+                "{verb:?}: {want} not reached: {io:?}"
+            );
+        }
+        let mut after_publish = 0;
+        for (k, name) in io.iter().enumerate() {
+            let what = format!("{verb:?} nav={nav}: ENOSPC from {k} ({name})");
+            let dir = base.join(format!("k{k}"));
+            let pre = pre_state(&fx, verb, &dir, nav);
+            let before = std::fs::read(dir.join(CURRENT_FILE)).ok();
+            let out = cli(verb, &fx, &dir, nav)
+                .env(TEST_ENOSPC_AT_ENV, k.to_string())
                 .output()
                 .unwrap();
-            assert!(out.status.success());
-            let io = fault_points(&out, "IOFAULT ");
-            assert!(!io.is_empty(), "{verb:?}: no I/O fault points");
-            let new = read_record(&learn).unwrap().unwrap();
-            for want in ["fsync", "publish_rename", "build_rename"] {
-                assert!(
-                    io.iter().any(|p| p == want),
-                    "{verb:?}: {want} not reached: {io:?}"
-                );
-            }
-            let mut after_publish = 0;
-            for (k, name) in io.iter().enumerate() {
-                let what = format!("{verb:?} nav={nav}: ENOSPC from {k} ({name})");
-                let dir = base.join(format!("k{k}"));
-                let pre = pre_state(&fx, verb, &dir, nav);
-                let before = std::fs::read(dir.join(CURRENT_FILE)).ok();
-                let out = cli(verb, &fx, &dir, nav)
-                    .env(TEST_ENOSPC_AT_ENV, k.to_string())
-                    .output()
-                    .unwrap();
-                let err = String::from_utf8_lossy(&out.stderr);
-                assert_eq!(out.status.signal(), None, "{what}: crashed: {err}");
-                assert!(!out.status.success(), "{what}: succeeded on a full disk");
-                assert!(
-                    err.contains("No space left on device") || err.contains("os error 28"),
-                    "{what}: the error must say why: {err}"
-                );
-                // Before the CURRENT rename: CURRENT is unchanged and the old
-                // generation serves. After it (the directory fsync, GC): the
-                // new generation is published and complete, and the run
-                // still reports the error (its durability is not known).
-                let now = std::fs::read(dir.join(CURRENT_FILE)).ok();
-                if now == before {
-                    let old = pre.as_ref().map(|r| {
-                        (
-                            r.generation,
-                            r.manifest_fingerprint.as_str(),
-                            nav && verb != Verb::First,
-                        )
-                    });
-                    check_serves(&fx, &dir, old, &what);
-                } else {
-                    after_publish += 1;
-                    let rec = read_record(&dir).unwrap().unwrap();
-                    check_serves(
-                        &fx,
-                        &dir,
-                        Some((rec.generation, &new.manifest_fingerprint, nav)),
-                        &what,
-                    );
-                }
-                let out = cli(verb, &fx, &dir, nav).output().unwrap();
-                assert!(
-                    out.status.success(),
-                    "{what}: the run with room failed: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.signal(), None, "{what}: crashed: {err}");
+            assert!(!out.status.success(), "{what}: succeeded on a full disk");
+            assert!(
+                err.contains("No space left on device") || err.contains("os error 28"),
+                "{what}: the error must say why: {err}"
+            );
+            // Before the CURRENT rename: CURRENT is unchanged and the old
+            // generation serves. After it (the directory fsync, GC): the
+            // new generation is published and complete, and the run
+            // still reports the error (its durability is not known).
+            let now = std::fs::read(dir.join(CURRENT_FILE)).ok();
+            if now == before {
+                let old = pre.as_ref().map(|r| {
+                    (
+                        r.generation,
+                        r.manifest_fingerprint.as_str(),
+                        nav && verb != Verb::First,
+                    )
+                });
+                check_serves(&fx, &dir, old, &what);
+            } else {
+                after_publish += 1;
                 let rec = read_record(&dir).unwrap().unwrap();
                 check_serves(
                     &fx,
@@ -673,14 +785,47 @@ fn disk_full_at_every_write_fails_closed() {
                     Some((rec.generation, &new.manifest_fingerprint, nav)),
                     &what,
                 );
-                assert_eq!(orphans(&dir), Vec::<String>::new(), "{what}: orphans");
-                std::fs::remove_dir_all(&dir).unwrap();
             }
-            eprintln!(
-                "ENOSPC {verb:?} nav={nav}: {} points, {after_publish} after the CURRENT rename: \
-                 {io:?}",
-                io.len()
+            let out = cli(verb, &fx, &dir, nav).output().unwrap();
+            assert!(
+                out.status.success(),
+                "{what}: the run with room failed: {}",
+                String::from_utf8_lossy(&out.stderr)
             );
+            let rec = read_record(&dir).unwrap().unwrap();
+            check_serves(
+                &fx,
+                &dir,
+                Some((rec.generation, &new.manifest_fingerprint, nav)),
+                &what,
+            );
+            assert_eq!(orphans(&dir), Vec::<String>::new(), "{what}: orphans");
+            std::fs::remove_dir_all(&dir).unwrap();
         }
+        eprintln!(
+            "ENOSPC {verb:?} nav={nav}: {} points, {after_publish} after the CURRENT rename: \
+             {io:?}",
+            io.len()
+        );
     }
+}
+
+#[test]
+fn disk_full_at_every_write_of_update_fails_closed() {
+    disk_full_at_every_write_fails_closed(Verb::Update);
+}
+
+#[test]
+fn disk_full_at_every_write_of_compaction_fails_closed() {
+    disk_full_at_every_write_fails_closed(Verb::Compact);
+}
+
+#[test]
+fn disk_full_at_every_write_of_a_rebuild_fails_closed() {
+    disk_full_at_every_write_fails_closed(Verb::Rebuild);
+}
+
+#[test]
+fn disk_full_at_every_write_of_a_first_build_fails_closed() {
+    disk_full_at_every_write_fails_closed(Verb::First);
 }
