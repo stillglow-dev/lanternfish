@@ -1705,6 +1705,15 @@ fn history_bounds() {
 /// A core whose history walks run `git` (a fake) under a short batch
 /// deadline.
 fn core_with_git(snap: &Arc<dyn IndexSnapshot>, git: &Path) -> Core {
+    core_with_git_wall(snap, git, std::time::Duration::from_secs(3))
+}
+
+/// [`core_with_git`] under a batch deadline of `wall`.
+fn core_with_git_wall(
+    snap: &Arc<dyn IndexSnapshot>,
+    git: &Path,
+    wall: std::time::Duration,
+) -> Core {
     Core::with_config(
         Arc::new(StaticSource::new(snap.clone())),
         Arc::new(rules()),
@@ -1712,7 +1721,7 @@ fn core_with_git(snap: &Arc<dyn IndexSnapshot>, git: &Path) -> Core {
         CoreConfig {
             toolset: Toolset::default().with_history(true).unwrap(),
             budgets: Budgets {
-                wall_batch: Some(std::time::Duration::from_secs(3)),
+                wall_batch: Some(wall),
                 ..Budgets::default()
             },
             history: HistoryConfig {
@@ -1761,7 +1770,7 @@ fn history_ancestry_deadline_equals_absent_id() {
             fake_git(
                 dir.path(),
                 "hang",
-                "for a in \"$@\"; do if [ \"$a\" = --max-count=1 ]; then exec /bin/sleep 30; fi; done",
+                "for a in \"$@\"; do if [ \"$a\" = --max-count=1 ]; then exec /bin/sleep 60; fi; done",
             ),
         ),
         ("absent", fake_git(dir.path(), "absent", &blamed(RANDOM))),
@@ -1773,7 +1782,14 @@ fn history_ancestry_deadline_equals_absent_id() {
     let args = json!({"repo": REPO, "path": "lit/a", "start_line": 1, "end_line": 1});
     let mut answers = Vec::new();
     for (case, git) in &gits {
-        let core = core_with_git(&b.snap, git);
+        // Only the hang needs a deadline to pass, and it must pass inside
+        // the ancestry check, not in the spawns before it (file lines,
+        // probe, blame): those answer `budget`. So the hang gets a wide
+        // margin over their cost, and the absent and hidden ids, which
+        // must not depend on wall time at all, get a deadline they never
+        // reach. A loaded machine cut the absent id's blame at 3 s once.
+        let wall = if *case == "hang" { 10 } else { 120 };
+        let core = core_with_git_wall(&b.snap, git, std::time::Duration::from_secs(wall));
         let mut v = vec![call(&core, "bob", "blame", &args)];
         normalize(&mut v);
         let r = ok(&v[0]);
@@ -1786,6 +1802,56 @@ fn history_ancestry_deadline_equals_absent_id() {
         );
         let hint = r["skipped"][0]["suggested"]["hint"].as_str().unwrap();
         assert!(!hint.contains("operator"), "{case}: {hint}");
+        answers.push(v.remove(0));
+    }
+    assert_eq!(answers[0], answers[1], "hang vs absent");
+    assert_eq!(answers[1], answers[2], "absent vs hidden");
+}
+
+/// A request refused before any spawn (a zero deadline) answers the same
+/// `budget` skip, byte for byte, whatever id the blame would have named:
+/// an absent id, a hidden id and an ancestry check that would hang. No
+/// fake git runs here, so this does not exercise any id-dependent path.
+/// The leak mutations (a different kind, mapping or spawn count for a
+/// hidden id in the ancestry check) are caught by
+/// `history_ancestry_deadline_equals_absent_id` and the usable test
+/// `history_usable_deadline_equals_absent`.
+#[test]
+fn history_cut_before_ancestry_is_one_answer() {
+    let b = built(Hidden::Base);
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let blamed = |id: &str| {
+        format!(
+            "for a in \"$@\"; do if [ \"$a\" = blame ]; then /bin/cat >/dev/null; \
+             printf '{id} 1 1 1\\nauthor x\\nfilename lit/a\\n\\ta changed\\n'; exit 0; fi; done"
+        )
+    };
+    let gits = [
+        (
+            "hang",
+            fake_git(
+                dir.path(),
+                "hang",
+                "for a in \"$@\"; do if [ \"$a\" = --max-count=1 ]; then exec /bin/sleep 60; fi; done",
+            ),
+        ),
+        ("absent", fake_git(dir.path(), "absent", &blamed(RANDOM))),
+        (
+            "hidden",
+            fake_git(dir.path(), "hidden", &blamed(b.fx.id("hidden"))),
+        ),
+    ];
+    let args = json!({"repo": REPO, "path": "lit/a", "start_line": 1, "end_line": 1});
+    let mut answers = Vec::new();
+    for (case, git) in &gits {
+        // A zero deadline refuses the first spawn (file lines) itself.
+        let core = core_with_git_wall(&b.snap, git, std::time::Duration::ZERO);
+        let mut v = vec![call(&core, "bob", "blame", &args)];
+        normalize(&mut v);
+        let r = ok(&v[0]);
+        assert_eq!(r["complete"], json!(false), "{case}");
+        assert_eq!(r["results"]["lines"], json!([]), "{case}");
+        assert_eq!(r["skipped"][0]["reason"], json!("budget"), "{case}");
         answers.push(v.remove(0));
     }
     assert_eq!(answers[0], answers[1], "hang vs absent");
@@ -1836,7 +1902,7 @@ fn history_usable_deadline_equals_absent() {
         "hang-ancestry",
         &format!(
             "next=; for a in \"$@\"; do if [ -n \"$next\" ]; then \
-             if [ \"$a\" != {empty} ]; then exec /bin/sleep 30; fi; next=; fi; \
+             if [ \"$a\" != {empty} ]; then exec /bin/sleep 60; fi; next=; fi; \
              if [ \"$a\" = --is-ancestor ]; then next=1; fi; done"
         ),
     );
@@ -1845,7 +1911,7 @@ fn history_usable_deadline_equals_absent() {
         Arc::new(RefSetVisibility::from_rules([("carl", CARL)], clock().now()).unwrap())
             as Arc<dyn Visibility>
     };
-    let core = |git: Option<&Path>, rec: &Arc<Rec>| {
+    let core = |git: Option<&Path>, rec: &Arc<Rec>, wall: std::time::Duration| {
         Core::with_config(
             Arc::new(StaticSource::new(b.snap.clone())),
             vis(),
@@ -1853,8 +1919,8 @@ fn history_usable_deadline_equals_absent() {
             CoreConfig {
                 toolset: Toolset::default().with_history(true).unwrap(),
                 budgets: Budgets {
-                    wall_batch: Some(std::time::Duration::from_secs(2)),
-                    wall_interactive: Some(std::time::Duration::from_secs(2)),
+                    wall_batch: Some(wall),
+                    wall_interactive: Some(wall),
                     ..Budgets::default()
                 },
                 history: HistoryConfig {
@@ -1867,15 +1933,22 @@ fn history_usable_deadline_equals_absent() {
         )
     };
     let rec = Arc::new(Rec::default());
-    let slow = core(Some(&hang), &rec);
-    let real = core(None, &rec);
+    // Only the hang needs a deadline to pass, inside its `merge-base`, so
+    // it gets a wide margin over the type check before it. The absent and
+    // hidden ids under real git must not depend on wall time at all: a
+    // deadline they never reach. `cut` is one that has already passed, so
+    // every check is refused before it spawns.
+    let secs = std::time::Duration::from_secs;
+    let slow = core(Some(&hang), &rec, secs(10));
+    let real = core(None, &rec, secs(120));
+    let cut = core(None, &rec, std::time::Duration::ZERO);
     for (i, (tool, _)) in id_requests(RANDOM).into_iter().enumerate() {
         let (_, hidden) = id_requests(b.fx.id("hidden")).swap_remove(i);
         let (_, absent) = id_requests(RANDOM).swap_remove(i);
         rec.take();
         let t = std::time::Instant::now();
         let h = call(&slow, "carl", tool, &hidden);
-        assert!(t.elapsed() < std::time::Duration::from_secs(10), "{tool}");
+        assert!(t.elapsed() < secs(30), "{tool}");
         let hs = shape(&rec.take());
         let a = call(&real, "carl", tool, &absent);
         let as_ = shape(&rec.take());
@@ -1886,6 +1959,16 @@ fn history_usable_deadline_equals_absent() {
         // under real git answers the same too, without the deadline.
         let r = call(&real, "carl", tool, &hidden);
         assert_eq!(r, a, "{tool}");
+        // A deadline that has passed before any check (a loaded machine)
+        // answers the same for both ids, bytes and spawns alike.
+        rec.take();
+        let ch = call(&cut, "carl", tool, &hidden);
+        let chs = shape(&rec.take());
+        let ca = call(&cut, "carl", tool, &absent);
+        let cas = shape(&rec.take());
+        assert_eq!(ch, a, "{tool}: cut hidden vs absent");
+        assert_eq!(ca, a, "{tool}: cut absent vs absent");
+        assert_eq!(chs, cas, "{tool}: cut spawn sequences");
     }
     // And the fake git is in use: a usable id under it times out too, so
     // it answers as unusable (a false negative under load, never a leak).

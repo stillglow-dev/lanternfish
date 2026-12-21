@@ -1082,6 +1082,13 @@ fn parse<T: DeserializeOwned>(args: &Value) -> Result<T, ToolError> {
 /// Graph-scope edges that named no repo, by status.
 type Notes = BTreeMap<&'static str, u64>;
 
+/// A resolved graph scope: its notes, and the aggregate `no_dep_graph`
+/// shortfall when the graph does not cover every visible ref (D104).
+struct GraphScope {
+    notes: Notes,
+    short: Option<Skipped>,
+}
+
 /// The principal's view as `(repo id, full ref name)` pairs (D18), as the
 /// deps tools pass it.
 fn visible(ctx: &Ctx) -> Visible {
@@ -1194,7 +1201,7 @@ fn resolve_scope(
     a: &NavArgs,
     c: &Checked,
     deps: Option<&DepsDb>,
-) -> Result<(Scope, Option<Notes>), ToolError> {
+) -> Result<(Scope, Option<GraphScope>), ToolError> {
     match c.scope {
         NavScope::Scope => Ok((
             ctx.scope_where(a.repos.as_deref(), a.refs.as_deref(), &|r| {
@@ -1224,7 +1231,16 @@ fn resolve_scope(
             let repo = ctx.resolve_repo(arg)?;
             let id = ctx.repo_name(&repo).to_string();
             let (repos, notes) = graph_repos(ctx, db, &id, c.scope)?;
-            Ok((ctx.scope_where(Some(&repos), None, &|_| true)?, Some(notes)))
+            // D104: the graph covers the refs it was built from, as they
+            // were then; a visible ref it does not cover may hold an edge
+            // that would have put another repo in this scope. Counted over
+            // the caller's visible refs only, as the deps tools count them.
+            let n = crate::deps::refs_not_in_graph(db, ctx)?;
+            let short = (n > 0).then(|| crate::deps::no_dep_graph_skip(n));
+            Ok((
+                ctx.scope_where(Some(&repos), None, &|_| true)?,
+                Some(GraphScope { notes, short }),
+            ))
         }
     }
 }
@@ -1317,7 +1333,11 @@ pub fn call_with_stop(
         }
         None => (core.begin(p, a.snapshot.as_deref())?, None),
     };
-    let (scope, notes) = resolve_scope(&ctx, &a, &c, deps)?;
+    let (scope, graph) = resolve_scope(&ctx, &a, &c, deps)?;
+    let (notes, graph_short) = match graph {
+        Some(g) => (Some(g.notes), g.short),
+        None => (None, None),
+    };
     let opts = RunOpts {
         k: None,
         class: Class::Batch,
@@ -1659,6 +1679,10 @@ pub fn call_with_stop(
 
     let mut truncation = o.truncation;
     let mut complete = o.complete;
+    if let Some(sk) = graph_short {
+        complete = false;
+        o.skipped.push(sk);
+    }
     if cap_hit {
         complete = false;
         if matches!(
