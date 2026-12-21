@@ -1,6 +1,6 @@
 //! The dependency graph's coverage rule outside the `lf_deps_*` tools:
-//! `verify_claims` deps kinds and the `lf_nav_*` graph scopes
-//! (`deps_of_repo`, `dependents`).
+//! `verify_claims` deps kinds, `search_sets` dep terms and the `lf_nav_*`
+//! graph scopes (`deps_of_repo`, `dependents`).
 //!
 //! The graph covers the refs it was built from, as they were then. A
 //! visible ref with no snapshot, or whose snapshot was taken at another
@@ -21,8 +21,9 @@
 //! ref's drawn state is not fresh. It calls no product helper.
 //!
 //! **Hidden equals absent.** Each case also builds a twin that redraws
-//! the graph state of the hidden refs only; every answer (claims, nav,
-//! the frozen `deps1_verify` arm) must be byte-identical between the two.
+//! the graph state of the hidden refs only; every answer (claims, sets,
+//! nav, the frozen `deps1_verify` arm) must be byte-identical between the
+//! two.
 //!
 //! `LANTERNFISH_FUZZ_CASES` / 500 cases (default 200);
 //! `LANTERNFISH_FUZZ_SEED` replays a failure.
@@ -335,7 +336,8 @@ fn answer(c: &Core, tool: &str, args: &Value) -> Value {
     }
 }
 
-/// Snapshot tokens replaced by their first-appearance index.
+/// Snapshot and cursor tokens replaced by their first-appearance index
+/// (a cursor is sealed with a key of its own core).
 fn normalize(answers: &[Value]) -> Vec<String> {
     let mut seen: HashMap<String, usize> = HashMap::new();
     answers
@@ -347,7 +349,23 @@ fn normalize(answers: &[Value]) -> Vec<String> {
                 let i = *seen.entry(t.to_string()).or_insert(n);
                 s = s.replace(t, &format!("T{i}"));
             }
-            s
+            let mut out = String::new();
+            let mut rest = s.as_str();
+            while let Some(i) = rest.find("lfc1.") {
+                out.push_str(&rest[..i]);
+                let tail = &rest[i..];
+                let end = tail
+                    .find(|c: char| {
+                        !(c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+                    })
+                    .unwrap_or(tail.len());
+                let n = seen.len();
+                let k = *seen.entry(tail[..end].to_string()).or_insert(n);
+                out.push_str(&format!("C{k}"));
+                rest = &tail[end..];
+            }
+            out.push_str(rest);
+            out
         })
         .collect()
 }
@@ -454,6 +472,34 @@ fn nav_calls() -> Vec<(&'static str, Value)> {
     out
 }
 
+/// `search_sets` calls with a dep term. A dep cell reads the graph
+/// through routes over other refs, so the answer rests on every visible
+/// ref the graph covers, not only the row's own.
+fn set_calls() -> Vec<Value> {
+    vec![
+        json!({"terms": {"D": {"dep": "npm:lib"}}, "expr": "NOT D", "within": "ref"}),
+        json!({"terms": {"D": {"dep": "npm:lib", "via": "direct"}}, "expr": "D"}),
+        json!({"terms": {"A": {"query": "libThing"}, "D": {"dep": "npm:lib"}},
+               "expr": "A AND NOT D", "within": "ref"}),
+    ]
+}
+
+/// Every page of a `search_sets` call, one row per page.
+fn set_pages(c: &Core, args: &Value) -> Vec<Value> {
+    let mut a = args.clone();
+    a["limit"] = json!(1);
+    let mut out = Vec::new();
+    loop {
+        let v = answer(c, "search_sets", &a);
+        let next = v["ok"]["results"]["cursor"].as_str().map(str::to_string);
+        out.push(v);
+        match next {
+            Some(cur) if out.len() < 20 => a["cursor"] = json!(cur),
+            _ => return out,
+        }
+    }
+}
+
 /// Whether the repo has a ref the world's caller sees.
 fn repo_visible(w: &World, repo: &str) -> bool {
     fx().refs
@@ -479,6 +525,10 @@ fn battery(w: &World, dir: &Path, name: &str, cl: &[Value]) -> Vec<Value> {
             for (tool, args) in nav_calls() {
                 out.push(answer(&c, tool, &args));
             }
+            for args in set_calls() {
+                out.push(answer(&c, "search_sets", &args));
+            }
+            out.extend(set_pages(&c, &set_calls()[0]));
         }
     }
     out
@@ -616,9 +666,98 @@ fn nav_graph_scopes_disclose_exactly_the_visible_refs_the_graph_does_not_cover()
     eprintln!("nav: {cases} cases, {seen:?}");
 }
 
+/// `search_sets` dep terms: every answer whose rows hold a ref carries the
+/// oracle's disclosure, on every page (the terms are evaluated per call).
+/// Without `refs`, the rows are the repos' default branches (every repo of
+/// [`specs`] defaults to `main`): with none visible, no dep cell is
+/// evaluated, the graph is never read, and there is nothing to disclose.
+#[test]
+fn search_sets_dep_terms_disclose_exactly_the_visible_refs_the_graph_does_not_cover() {
+    let mut seen: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let cases = for_cases("sets", |k, what| {
+        let rows = fx()
+            .refs
+            .iter()
+            .zip(&k.w.cells)
+            .any(|((_, rf), (vis, _))| *vis && rf == "refs/heads/main");
+        let want = if rows { oracle_count(&k.w) } else { 0 };
+        let c = core_of(&k.w, &k.graph, Arm::Full);
+        for args in set_calls() {
+            let msg = what(&format!("search_sets {args}"));
+            let a = answer(&c, "search_sets", &args);
+            assert!(a.get("ok").is_some(), "{msg}: {a}");
+            check_disclosure(&a, want, &msg);
+            *seen
+                .entry(if want > 0 { "short" } else { "whole" })
+                .or_default() += 1;
+        }
+        let first = &set_calls()[0];
+        let pages = set_pages(&c, first);
+        if pages.len() > 1 {
+            *seen.entry("paged").or_default() += 1;
+        }
+        for (n, a) in pages.iter().enumerate() {
+            let msg = what(&format!("search_sets {first} page {n}"));
+            assert!(a.get("ok").is_some(), "{msg}: {a}");
+            check_disclosure(a, want, &msg);
+        }
+    });
+    for key in ["short", "whole", "paged"] {
+        assert!(
+            seen.get(key).copied().unwrap_or(0) > 0,
+            "never drew {key}: {seen:?}"
+        );
+    }
+    eprintln!("sets: {cases} cases, {seen:?}");
+}
+
+/// The case that showed the gap: every ref visible and covered except
+/// `h/a@main`, whose snapshot is stale. A `depends_on` claim about
+/// `h/c@main` routes through `h/a` and discloses the stale ref; the same
+/// graph reads made by a `search_sets` dep term must disclose it too,
+/// on every page. Under `NOT D` a cell settled through the stale route
+/// would otherwise drop its row with nothing said.
+#[test]
+fn search_sets_discloses_a_stale_ref_its_dep_routes_read() {
+    let f = fx();
+    let stale = f
+        .refs
+        .iter()
+        .position(|(r, rf)| r == "h/a" && rf.ends_with("main"))
+        .unwrap();
+    let w = World {
+        cells: (0..f.refs.len())
+            .map(|i| (true, if i == stale { G::Stale } else { G::Fresh }))
+            .collect(),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let g = dir.path().join("w.db");
+    graph_of(&w, &g);
+    let c = core_of(&w, &g, Arm::Full);
+    let target = f
+        .refs
+        .iter()
+        .find(|(r, rf)| r == "h/c" && rf.ends_with("main"))
+        .map(|(r, rf)| format!("{r}@{rf}"))
+        .unwrap();
+    let claim = json!({"kind": "depends_on", "repo": target,
+                       "subject": {"coordinate": "npm:lib"}});
+    let a = answer(&c, "verify_claims", &json!({"claims": [claim]}));
+    check_disclosure(&a, 1, "verify_claims");
+    let args = json!({"terms": {"D": {"dep": "npm:lib"}}, "expr": "NOT D", "within": "ref"});
+    let s = answer(&c, "search_sets", &args);
+    check_disclosure(&s, 1, "search_sets NOT D");
+    let pages = set_pages(&c, &args);
+    assert!(pages.len() > 1, "want several pages: {pages:?}");
+    for (n, p) in pages.iter().enumerate() {
+        check_disclosure(p, 1, &format!("search_sets NOT D page {n}"));
+    }
+}
+
 /// Hidden equals absent: redrawing only the hidden refs' graph states
 /// (fresh, stale or missing) changes no answer, byte for byte: claims on
-/// the live and frozen arms, and every nav graph scope call.
+/// the live and frozen arms, every `search_sets` dep call (and its pages),
+/// and every nav graph scope call.
 #[test]
 fn a_hidden_refs_graph_state_changes_no_answer() {
     let mut differs = 0u64;
