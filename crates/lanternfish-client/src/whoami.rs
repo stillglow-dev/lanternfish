@@ -14,9 +14,12 @@
 //! **An identity provider's token** (OIDC) has no end of access the
 //! operator set, but the access token itself expires, often in minutes:
 //! the server gives that instant as `token_expires_at` (the verified `exp`
-//! claim). `whoami` prints it, and with a saved `lfrg login` says whether
-//! lfrg renews it (a refresh token) or the sign-in must be repeated. No
-//! warning: the operator cannot extend it.
+//! claim). `whoami` and `setup` print it, and with a saved `lfrg login`
+//! say whether lfrg renews it (a refresh token) or the sign-in must be
+//! repeated. The search footer asks the server only for an enrolled
+//! token; for a saved sign-in it prints the expiry the login saved, in
+//! the same words. An expiry already past is said to be past (`expired
+//! …`) with what happens next. No warning: the operator cannot extend it.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -139,6 +142,42 @@ pub fn last_day(ms: u64) -> String {
     rfc3339_ms(ms.saturating_sub(1))[..10].to_string()
 }
 
+/// A token's own expiry (unix ms) as `whoami`, `setup` and the search
+/// footer print it: whether it is already past at `now`, and the instant
+/// with, for a saved sign-in, what lfrg does next. A past expiry is said
+/// to be past: with a refresh token lfrg renews it on the next request
+/// (the server's 401), without one the sign-in must be repeated. A
+/// static token's instant is printed alone, as before.
+fn token_expiry(ms: u64, source: &Source, now: SystemTime) -> (bool, String) {
+    let at = rfc3339_ms(ms);
+    let past = UNIX_EPOCH + Duration::from_millis(ms) <= now;
+    let text = match source {
+        Source::Saved(s) if past && s.refresh_token.is_some() => {
+            format!("expired {at} (renewed on the next request)")
+        }
+        Source::Saved(_) if past => format!("expired {at} (run `lfrg login` again)"),
+        Source::Saved(s) if s.refresh_token.is_some() => format!("{at} (renewed automatically)"),
+        Source::Saved(_) => format!("{at} (then run `lfrg login` again)"),
+        Source::Static => at,
+    };
+    (past && matches!(source, Source::Saved(_)), text)
+}
+
+/// The footer's part for a saved sign-in: ` · expires …` (or ` · expired
+/// …` once past at `now`) from the expiry the login saved (no request);
+/// empty when it saved none.
+fn saved_footer(source: &Source, now: SystemTime) -> String {
+    match source {
+        Source::Saved(s) => s.expires_at.map_or_else(String::new, |secs| {
+            match token_expiry(secs.saturating_mul(1000), source, now) {
+                (true, text) => format!(" · {text}"),
+                (false, text) => format!(" · expires {text}"),
+            }
+        }),
+        Source::Static => String::new(),
+    }
+}
+
 impl Whoami {
     /// The expiry for `setup` and `whoami`: the date and the instant, or
     /// `never`; `None` when the server gave none it could say.
@@ -158,19 +197,17 @@ impl Whoami {
     /// principal's expiry when the server gives one ([`Self::expiry_long`],
     /// unchanged), else the token's own instant and, for a saved sign-in,
     /// whether lfrg renews it; `never` only when neither expires.
-    fn expiry_for(&self, source: &Source) -> String {
+    pub(crate) fn expiry_for(&self, source: &Source, now: SystemTime) -> String {
         let principal_ends = self.expires_ms.is_some() || self.expires_text.is_some();
         let Some(ms) = self.token_expires_ms.filter(|_| !principal_ends) else {
             return self.expiry_long();
         };
-        let at = rfc3339_ms(ms);
-        match source {
-            Source::Saved(s) if s.refresh_token.is_some() => {
-                format!("{at} (renewed automatically)")
-            }
-            Source::Saved(_) => format!("{at} (then run `lfrg login` again)"),
-            Source::Static => at,
-        }
+        token_expiry(ms, source, now).1
+    }
+
+    /// Whether the server gave any expiry: the principal's or the token's.
+    pub(crate) fn expires(&self) -> bool {
+        self.expires_ms.is_some() || self.expires_text.is_some() || self.token_expires_ms.is_some()
     }
 
     /// The footer's part: ` · as P, expires DATE` (unescaped: the footer
@@ -212,7 +249,11 @@ impl Whoami {
 /// `whoami` and return the footer's suffix, printing the expiry warning
 /// (a line before the footer, which stays the last `lfrg:` line). Any
 /// failure is silent and changes nothing: the answer is the search's.
-/// The suffix is not escaped; the caller escapes the whole footer.
+/// With a saved sign-in (`lfrg login`), the access token's expiry the
+/// login saved, worded as `whoami` words it, without a request; any other
+/// token: nothing (lfrg holds no expiry for it, and a request per search
+/// only for that is not worth it). The suffix is not escaped; the caller
+/// escapes the whole footer.
 pub(crate) fn footer_suffix(
     sys: &mut dyn Sys,
     t: &dyn Transport,
@@ -222,7 +263,7 @@ pub(crate) fn footer_suffix(
     esc: &Escaper,
 ) -> String {
     if !auth::is_enrolled(token) {
-        return String::new();
+        return saved_footer(source, SystemTime::now());
     }
     let Ok(w) = fetch(t, server, token, source) else {
         return String::new();
@@ -315,7 +356,10 @@ pub fn run(argv: Vec<String>, sys: &mut dyn Sys, esc: &Escaper) -> i32 {
             let lines = [
                 format!("server: {}", out_esc.text(&server)),
                 format!("principal: {p}"),
-                format!("expires: {}", out_esc.text(&w.expiry_for(&source))),
+                format!(
+                    "expires: {}",
+                    out_esc.text(&w.expiry_for(&source, SystemTime::now()))
+                ),
             ];
             let out = sys.out();
             for l in lines {
@@ -343,6 +387,51 @@ mod tests {
         assert_eq!(last_day(1_799_712_000_000), "2027-01-11");
         assert_eq!(last_day(1_799_712_000_001), "2027-01-12");
         assert_eq!(last_day(0), "1970-01-01");
+    }
+
+    #[test]
+    fn a_past_token_expiry_says_expired() {
+        let saved = |rt: Option<&str>| {
+            Source::Saved(auth::Saved {
+                access_token: "AT".into(),
+                refresh_token: rt.map(str::to_string),
+                expires_at: Some(1_000_000),
+                token_endpoint: "https://idp.example.test/token".into(),
+                client_id: "c".into(),
+            })
+        };
+        let ms = 1_000_000_000;
+        let at = "1970-01-12T13:46:40Z";
+        let before = UNIX_EPOCH + Duration::from_millis(ms - 1);
+        let on = UNIX_EPOCH + Duration::from_millis(ms);
+        let renews = saved(Some("RT"));
+        let once = saved(None);
+        assert_eq!(
+            token_expiry(ms, &renews, before),
+            (false, format!("{at} (renewed automatically)"))
+        );
+        assert_eq!(
+            token_expiry(ms, &once, before),
+            (false, format!("{at} (then run `lfrg login` again)"))
+        );
+        // `exp` is the first instant the token no longer works.
+        assert_eq!(
+            token_expiry(ms, &renews, on),
+            (true, format!("expired {at} (renewed on the next request)"))
+        );
+        assert_eq!(
+            token_expiry(ms, &once, on),
+            (true, format!("expired {at} (run `lfrg login` again)"))
+        );
+        assert_eq!(token_expiry(ms, &Source::Static, on), (false, at.into()));
+        assert_eq!(
+            saved_footer(&renews, on),
+            format!(" · expired {at} (renewed on the next request)")
+        );
+        assert_eq!(
+            saved_footer(&renews, before),
+            format!(" · expires {at} (renewed automatically)")
+        );
     }
 
     #[test]

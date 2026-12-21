@@ -2963,6 +2963,29 @@ struct Probed {
 /// IdP claim (a new colleague's first sign-in), then watch the store for
 /// `watch` or until frank's user snapshot appears.
 fn link_after_first_round(f: &Fx, watch: Duration, until_snapshot: bool) -> Probed {
+    let claim = |st: &mut Store| {
+        st.assert_idp_link(
+            &PrincipalId("oidc:frank".into()),
+            &HostId::new(HOST).unwrap(),
+            "9",
+            UnixMillis(UnixMillis::now().0 + 3_600_000),
+            UnixMillis(1018),
+            UnixMillis::now(),
+        )
+        .unwrap();
+    };
+    after_first_round(f, watch, until_snapshot, &claim, &|_| Ok(()))
+}
+
+/// [`link_after_first_round`] with the link written by `link`, and
+/// `after_inventory` run as each round ends (the sync role's hook).
+fn after_first_round(
+    f: &Fx,
+    watch: Duration,
+    until_snapshot: bool,
+    link: &(dyn Fn(&mut Store) + Sync),
+    after_inventory: &dyn Fn(&mut Store) -> anyhow::Result<()>,
+) -> Probed {
     use std::sync::atomic::AtomicUsize;
     use std::time::Instant;
     let stop = f.w().stop.clone();
@@ -2980,15 +3003,7 @@ fn link_after_first_round(f: &Fx, watch: Duration, until_snapshot: bool) -> Prob
             if rounds.load(Ordering::SeqCst) > 0 {
                 let before_sweeps = user_sweeps(&store_path);
                 let before_calls = world.lock().unwrap().calls;
-                st.assert_idp_link(
-                    &PrincipalId("oidc:frank".into()),
-                    &HostId::new(HOST).unwrap(),
-                    "9",
-                    UnixMillis(UnixMillis::now().0 + 3_600_000),
-                    UnixMillis(1018),
-                    UnixMillis::now(),
-                )
-                .unwrap();
+                link(&mut st);
                 let t1 = Instant::now();
                 let mut seen = None;
                 while t1.elapsed() < watch {
@@ -3008,7 +3023,8 @@ fn link_after_first_round(f: &Fx, watch: Duration, until_snapshot: bool) -> Prob
             }
             stop.store(true, Ordering::SeqCst);
         });
-        let after = |_: &mut Store| {
+        let after = |st: &mut Store| {
+            after_inventory(st)?;
             rounds.fetch_add(1, Ordering::SeqCst);
             Ok(())
         };
@@ -3219,4 +3235,148 @@ fn a_user_round_lets_a_failed_link_probe_try_again() {
         "not tried after the round"
     );
     assert!(f.store.current_snapshot(&user_scope(9)).unwrap().is_some());
+}
+
+// ---- an enrolled account is probed at the next tick ------------------------
+
+/// The enrollment key the enrolment tests write and reconcile with.
+fn enroll_key() -> lanternfish_scm::store::EnrollKey {
+    lanternfish_scm::store::EnrollKey::from_bytes(&[5u8; 32]).unwrap()
+}
+
+/// `principal add <name> --link gitlab=<account>`, as the CLI writes it.
+fn enroll(st: &mut Store, name: &str, account: i64) {
+    let key = enroll_key();
+    st.enroll_add(
+        &lanternfish_scm::store::EnrollAdd {
+            principal_id: format!("eval:{name}"),
+            display: name.into(),
+            kind: "user".into(),
+            token_mac: key.token_mac(name),
+            expires_at: UnixMillis::now().0 + 30 * DAY_MS,
+            unchecked: false,
+            links: vec![(HostId::new(HOST).unwrap(), account.to_string())],
+        },
+        &key,
+        UnixMillis::now(),
+    )
+    .unwrap();
+}
+
+/// `principal revoke eval:<name>`.
+fn revoke(st: &mut Store, name: &str) {
+    assert!(
+        st.enroll_revoke(&format!("eval:{name}"), &enroll_key(), UnixMillis::now())
+            .unwrap()
+    );
+}
+
+/// A team-mode member enrolled with `principal add` after the sync role's
+/// first round is probed at the loop's next tick, as an IdP-claimed link
+/// is, not at the next user round (`user_sync_interval_s` away). The
+/// round-end hook is the sync role's own (the config's and the enrolled
+/// links reconciled with the enrollment key), so the enrolment is not
+/// applied by the test. The probe is not a user round.
+#[test]
+fn an_enrolled_account_is_probed_at_the_next_tick() {
+    let f = fx();
+    f.w().projects.clear();
+    f.w().users.insert(9, active_user());
+    let key = enroll_key();
+    let cfg = f.cfg.clone();
+    let apply = |st: &mut Store| {
+        identity::apply_with(st, &cfg, &NoResolver, Some(&key), UnixMillis::now())?;
+        Ok(())
+    };
+    let got = after_first_round(
+        &f,
+        Duration::from_secs(10),
+        true,
+        &|st| enroll(st, "frank", 9),
+        &apply,
+    );
+    assert_eq!(got.rounds, 1, "one round only");
+    let snap = got
+        .snap
+        .expect("an enrolled account is probed before the next user round");
+    assert!(snap.complete && snap.lossy.is_empty(), "{snap:?}");
+    assert!(
+        f.w().sudo_listed.contains(&9),
+        "the probe listed as the user"
+    );
+    assert_eq!(got.sweeps.0, got.sweeps.1, "a probe is not a user round");
+    let facts = f
+        .store
+        .perm_facts(&PrincipalId("eval:frank".into()))
+        .unwrap();
+    assert_eq!(facts.links[0].user_snapshot.map(|(_, ok)| ok), Some(true));
+}
+
+/// Fail closed: an enrolment revoked before the tick is not probed and
+/// grants nothing; the account is not listed as the user at all.
+#[test]
+fn an_enrolment_revoked_before_the_tick_is_not_probed() {
+    let mut f = fx();
+    f.setup();
+    f.w().users.insert(9, active_user());
+    enroll(&mut f.store, "frank", 9);
+    revoke(&mut f.store, "frank");
+    let listed = f.w().sudo_listed.len();
+    let mut budget = f.hs.budget().unwrap();
+    assert_eq!(link_probe(&mut f, &mut budget), 0);
+    assert!(
+        !f.w().sudo_listed[listed..].contains(&9),
+        "a revoked enrolment was listed"
+    );
+    assert!(f.store.current_snapshot(&user_scope(9)).unwrap().is_none());
+    let facts = f
+        .store
+        .perm_facts(&PrincipalId("eval:frank".into()))
+        .unwrap();
+    assert!(facts.links.is_empty(), "{:?}", facts.links);
+}
+
+/// An account re-enrolled to someone else before the tick: the probe's
+/// snapshot reaches only the new holder; the revoked one keeps no link.
+#[test]
+fn a_re_enrolled_account_is_probed_for_its_new_holder_only() {
+    let mut f = fx();
+    f.setup();
+    f.w().users.insert(9, active_user());
+    enroll(&mut f.store, "frank", 9);
+    revoke(&mut f.store, "frank");
+    enroll(&mut f.store, "grace", 9);
+    let mut budget = f.hs.budget().unwrap();
+    assert_eq!(link_probe(&mut f, &mut budget), 1);
+    let old = f
+        .store
+        .perm_facts(&PrincipalId("eval:frank".into()))
+        .unwrap();
+    assert!(old.links.is_empty(), "{:?}", old.links);
+    let new = f
+        .store
+        .perm_facts(&PrincipalId("eval:grace".into()))
+        .unwrap();
+    assert_eq!(new.links[0].user_snapshot.map(|(_, ok)| ok), Some(true));
+}
+
+/// Fail closed: an enrolled account whose probe the host refuses gets no
+/// snapshot; the member stays "not yet probed".
+#[test]
+fn a_refused_probe_of_an_enrolled_account_grants_nothing() {
+    let mut f = fx();
+    f.setup();
+    f.w().users.insert(9, active_user());
+    f.w().sudo_refused.insert(9);
+    enroll(&mut f.store, "frank", 9);
+    let calls = f.w().calls;
+    let mut budget = f.hs.budget().unwrap();
+    assert_eq!(link_probe(&mut f, &mut budget), 0);
+    assert!(f.w().calls > calls, "no probe ran");
+    assert!(f.store.current_snapshot(&user_scope(9)).unwrap().is_none());
+    let facts = f
+        .store
+        .perm_facts(&PrincipalId("eval:frank".into()))
+        .unwrap();
+    assert_eq!(facts.links[0].user_snapshot, None, "still not yet probed");
 }
