@@ -26,7 +26,7 @@
 
 mod common;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
@@ -346,68 +346,35 @@ fn run(fx: &Fx, flips: bool, content_flips: bool, only: &[&str]) -> BTreeMap<&'s
     out
 }
 
-/// Every file kind of a generation, in [`kinds`]' order. The tests below
-/// are split by kind so they can run in parallel; `every_kind_has_its_tests`
-/// keeps this list equal to what [`kinds`] returns.
-const KINDS: [&str; 9] = [
-    "CURRENT",
-    "manifest copy",
-    "overlay.json",
-    "base lanternfish.idx",
-    "base content.bin",
-    "base nav.lfnav",
-    "overlay lanternfish.idx",
-    "overlay content.bin",
-    "overlay nav.lfnav",
+/// The file kinds of a generation, in groups: the segment-base test is
+/// split by group so its parts run in parallel (the two index files take
+/// most of the time). `every_kind_is_in_one_group` keeps the groups, taken
+/// together, equal to what [`kinds`] returns, each kind once.
+const KIND_GROUPS: [&[&str]; 4] = [
+    &["base lanternfish.idx"],
+    &["overlay lanternfish.idx"],
+    &["base nav.lfnav", "overlay nav.lfnav"],
+    &[
+        "CURRENT",
+        "manifest copy",
+        "overlay.json",
+        "base content.bin",
+        "overlay content.bin",
+    ],
 ];
 
-/// True when `v` holds each of `0..v.len()` exactly once: a split names
-/// every part once.
-const fn is_permutation(v: &[usize]) -> bool {
-    let mut i = 0;
-    while i < v.len() {
-        if v[i] >= v.len() {
-            return false;
-        }
-        let mut j = i + 1;
-        while j < v.len() {
-            if v[i] == v[j] {
-                return false;
-            }
-            j += 1;
-        }
-        i += 1;
-    }
-    true
-}
-
-/// One `#[test]` per listed index into `$list`, each calling `$f` with
-/// that entry; the indices must be exactly `0..$list.len()`, checked at
-/// compile time, so no entry can be left without its test.
-macro_rules! split_tests {
-    ($list:ident, $f:expr; $($name:ident = $i:literal),+ $(,)?) => {
-        const _: () = assert!(
-            [$($i),+].len() == $list.len() && is_permutation(&[$($i),+]),
-            "every entry needs exactly one test"
-        );
-        $(
-            #[test]
-            fn $name() {
-                ($f)($list[$i]);
-            }
-        )+
-    };
-}
-
 #[test]
-fn every_kind_has_its_tests() {
+fn every_kind_is_in_one_group() {
     let fx = fixture(true);
-    let names: Vec<&str> = kinds(&fx.clean).into_iter().map(|(k, _)| k).collect();
-    assert_eq!(names, KINDS);
+    let mut names: Vec<&str> = kinds(&fx.clean).into_iter().map(|(k, _)| k).collect();
+    let mut grouped: Vec<&str> = KIND_GROUPS.iter().flat_map(|g| g.iter().copied()).collect();
+    names.sort_unstable();
+    grouped.sort_unstable();
+    assert_eq!(grouped, names);
 }
 
-/// The checks of `corrupt_files_are_refused_or_harmless` on the tallies of
-/// whichever kinds were run.
+/// The checks of the corrupt-file tests on the tallies of whichever kinds
+/// were run.
 fn assert_refused_or_harmless(compacted: bool, tallies: &BTreeMap<&'static str, Tally>) {
     let wrong: Vec<&String> = tallies.values().flat_map(|t| &t.wrong).collect();
     assert!(
@@ -439,24 +406,41 @@ fn assert_refused_or_harmless(compacted: bool, tallies: &BTreeMap<&'static str, 
 
 /// Every kind but `content.bin` flips: refused or identical, never a
 /// different complete answer, never a panic. The base in a segment, with
-/// every flip, one test per file kind.
-fn corrupt_files_are_refused_or_harmless(kind: &str) {
+/// every flip, for one group of kinds.
+fn corrupt_files_are_refused_or_harmless(group: usize) {
     let fx = fixture(true);
-    let tallies = run(&fx, true, false, &[kind]);
-    assert_eq!(tallies.keys().copied().collect::<Vec<_>>(), [kind]);
+    let kinds = KIND_GROUPS[group];
+    let tallies = run(&fx, true, false, kinds);
+    let mut ran: Vec<&str> = tallies.keys().copied().collect();
+    let mut want = kinds.to_vec();
+    ran.sort_unstable();
+    want.sort_unstable();
+    assert_eq!(ran, want, "every kind of the group ran");
     assert_refused_or_harmless(true, &tallies);
 }
 
-split_tests! { KINDS, corrupt_files_are_refused_or_harmless;
-    corrupt_current_is_refused_or_harmless = 0,
-    corrupt_manifest_copy_is_refused_or_harmless = 1,
-    corrupt_overlay_json_is_refused_or_harmless = 2,
-    corrupt_base_idx_is_refused_or_harmless = 3,
-    corrupt_base_content_is_refused_or_harmless = 4,
-    corrupt_base_nav_is_refused_or_harmless = 5,
-    corrupt_overlay_idx_is_refused_or_harmless = 6,
-    corrupt_overlay_content_is_refused_or_harmless = 7,
-    corrupt_overlay_nav_is_refused_or_harmless = 8,
+// The four tests below take the groups 0 to 3: a fifth group must come
+// with a fifth test.
+const _: () = assert!(KIND_GROUPS.len() == 4, "one test per group below");
+
+#[test]
+fn corrupt_base_index_is_refused_or_harmless() {
+    corrupt_files_are_refused_or_harmless(0);
+}
+
+#[test]
+fn corrupt_overlay_index_is_refused_or_harmless() {
+    corrupt_files_are_refused_or_harmless(1);
+}
+
+#[test]
+fn corrupt_nav_files_are_refused_or_harmless() {
+    corrupt_files_are_refused_or_harmless(2);
+}
+
+#[test]
+fn corrupt_small_files_are_refused_or_harmless() {
+    corrupt_files_are_refused_or_harmless(3);
 }
 
 /// The base in place: truncations of every kind and CURRENT's flips (the
@@ -465,75 +449,65 @@ split_tests! { KINDS, corrupt_files_are_refused_or_harmless;
 fn corrupt_files_in_place_are_refused_or_harmless() {
     let fx = fixture(false);
     let tallies = run(&fx, false, false, &[]);
-    assert_eq!(
-        tallies.keys().copied().collect::<BTreeSet<_>>(),
-        KINDS.into()
-    );
+    assert_eq!(tallies.len(), kinds(&fx.clean).len(), "every kind ran");
     assert_refused_or_harmless(false, &tallies);
 }
 
 /// D1 (fixed by per-document checksums, format 7/8): a flipped byte in
 /// `content.bin` (a document's bytes) used to change answers still marked
 /// complete. Every such flip is now refused with the typed
-/// `ContentCorrupt` error when the document is read.
-///
-/// The base in a segment (written by a compaction) and in place (by
-/// `index`), each with an overlay (written by `update`). Review LOW b: and
-/// the sparse scheme (format 8), with every byte of its sum tables too
-/// (`a_flip_in_the_sparse_sum_table_is_refused_at_open`). One test per
-/// fixture and content file.
-fn content_flip_is_never_a_complete_wrong_answer(compacted: bool, sparse: bool, kind: &str) {
+/// `ContentCorrupt` error when the document is read. One test per fixture.
+fn content_flip_is_never_a_complete_wrong_answer(compacted: bool, sparse: bool) {
     let fx = fixture_with(compacted, sparse);
-    let tallies = run(&fx, true, true, &[kind]);
-    assert_eq!(tallies.keys().copied().collect::<Vec<_>>(), [kind]);
+    if sparse {
+        let rec = read_record(&fx.clean).unwrap().unwrap();
+        let base = lanternfish_index::Index::open(&fx.clean.join(&rec.base.dir), None).unwrap();
+        assert_eq!(
+            base.format_version(),
+            lanternfish_index::format::FORMAT_VERSION_V2
+        );
+        sum_table_flips_are_refused(&fx);
+    }
+    let tallies = run(
+        &fx,
+        true,
+        true,
+        &["base content.bin", "overlay content.bin"],
+    );
     let wrong: Vec<&String> = tallies.values().flat_map(|t| &t.wrong).collect();
     assert!(
         wrong.is_empty(),
-        "compacted={compacted} sparse={sparse}: {} wrong complete answers, first: {:?}",
+        "compacted={compacted}: {} wrong complete answers, first: {:?}",
         wrong.len(),
         wrong.iter().take(5).collect::<Vec<_>>()
     );
-    let t = &tallies[kind];
-    assert!(t.corrupt_content > 0, "{kind}: {t:?}");
-    // Every refusal of a flip is the typed error (the 4 truncations
-    // are refused at open, by the content length).
-    assert_eq!(t.corrupt_content + 4, t.refused, "{kind}: {t:?}");
+    for k in ["base content.bin", "overlay content.bin"] {
+        let t = &tallies[k];
+        assert!(t.corrupt_content > 0, "{k}: {t:?}");
+        // Every refusal of a flip is the typed error (the 4 truncations
+        // are refused at open, by the content length).
+        assert_eq!(t.corrupt_content + 4, t.refused, "{k}: {t:?}");
+    }
 }
 
-/// The content files of a generation, for the content flip tests.
-const CONTENT_KINDS: [&str; 2] = ["base content.bin", "overlay content.bin"];
-
+/// The base in a segment (written by a compaction), with an overlay
+/// (written by `update`).
 #[test]
-fn content_kinds_are_kinds() {
-    assert!(CONTENT_KINDS.iter().all(|k| KINDS.contains(k)));
+fn content_flip_in_a_compacted_base_is_never_a_complete_wrong_answer() {
+    content_flip_is_never_a_complete_wrong_answer(true, false);
 }
 
-split_tests! { CONTENT_KINDS, |k| content_flip_is_never_a_complete_wrong_answer(true, false, k);
-    content_flip_compacted_base_is_never_a_complete_wrong_answer = 0,
-    content_flip_compacted_overlay_is_never_a_complete_wrong_answer = 1,
-}
-
-split_tests! { CONTENT_KINDS, |k| content_flip_is_never_a_complete_wrong_answer(false, false, k);
-    content_flip_in_place_base_is_never_a_complete_wrong_answer = 0,
-    content_flip_in_place_overlay_is_never_a_complete_wrong_answer = 1,
-}
-
-split_tests! { CONTENT_KINDS, |k| content_flip_is_never_a_complete_wrong_answer(true, true, k);
-    content_flip_sparse_base_is_never_a_complete_wrong_answer = 0,
-    content_flip_sparse_overlay_is_never_a_complete_wrong_answer = 1,
-}
-
-/// The sparse scheme (format 8): every byte of its sum tables flipped.
+/// The base in place (written by `index`), with an overlay.
 #[test]
-fn a_flip_in_the_sparse_sum_table_is_refused_at_open() {
-    let fx = fixture_with(true, true);
-    let rec = read_record(&fx.clean).unwrap().unwrap();
-    let base = lanternfish_index::Index::open(&fx.clean.join(&rec.base.dir), None).unwrap();
-    assert_eq!(
-        base.format_version(),
-        lanternfish_index::format::FORMAT_VERSION_V2
-    );
-    sum_table_flips_are_refused(&fx);
+fn content_flip_in_an_in_place_base_is_never_a_complete_wrong_answer() {
+    content_flip_is_never_a_complete_wrong_answer(false, false);
+}
+
+/// Review LOW b: the sparse scheme (format 8), with every byte of its sum
+/// tables too.
+#[test]
+fn content_flip_in_the_sparse_scheme_is_never_a_complete_wrong_answer() {
+    content_flip_is_never_a_complete_wrong_answer(true, true);
 }
 
 /// Every byte of the per-document sum table, in the base and the overlay,

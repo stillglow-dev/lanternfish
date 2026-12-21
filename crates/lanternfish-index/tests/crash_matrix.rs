@@ -620,24 +620,16 @@ fn update_plain(part: Part) {
     }
 }
 
-parts! { update_plain, 4;
+parts! { update_plain, 2;
     every_point_of_update_0 = 0,
     every_point_of_update_1 = 1,
-    every_point_of_update_2 = 2,
-    every_point_of_update_3 = 3,
 }
 
-fn update_pinned(part: Part) {
+#[test]
+fn every_point_of_update_pinned() {
     // A pinned GC collects nothing.
-    let p = case_part(&fixture(), Verb::Update, false, true, true, part);
+    let p = case(&fixture(), Verb::Update, false, true, true);
     assert!(!p.iter().any(|n| n == "trash_moved"), "{p:?}");
-}
-
-parts! { update_pinned, 4;
-    every_point_of_update_pinned_0 = 0,
-    every_point_of_update_pinned_1 = 1,
-    every_point_of_update_pinned_2 = 2,
-    every_point_of_update_pinned_3 = 3,
 }
 
 fn update_nav(part: Part) {
@@ -645,32 +637,24 @@ fn update_nav(part: Part) {
     assert!(p.iter().any(|n| n == "nav_renamed"), "{p:?}");
 }
 
-parts! { update_nav, 4;
+parts! { update_nav, 2;
     every_point_of_update_nav_0 = 0,
     every_point_of_update_nav_1 = 1,
-    every_point_of_update_nav_2 = 2,
-    every_point_of_update_nav_3 = 3,
 }
 
 fn compaction_plain(part: Part) {
     case_part(&fixture(), Verb::Compact, false, false, true, part);
 }
 
-parts! { compaction_plain, 3;
+parts! { compaction_plain, 2;
     every_point_of_compaction_0 = 0,
     every_point_of_compaction_1 = 1,
-    every_point_of_compaction_2 = 2,
 }
 
-fn compaction_nav_pinned(part: Part) {
-    let p = case_part(&fixture(), Verb::Compact, true, true, true, part);
+#[test]
+fn every_point_of_compaction_nav_pinned() {
+    let p = case(&fixture(), Verb::Compact, true, true, true);
     assert!(p.iter().any(|n| n == "nav_renamed"), "{p:?}");
-}
-
-parts! { compaction_nav_pinned, 3;
-    every_point_of_compaction_nav_pinned_0 = 0,
-    every_point_of_compaction_nav_pinned_1 = 1,
-    every_point_of_compaction_nav_pinned_2 = 2,
 }
 
 fn rebuild_plain(part: Part) {
@@ -685,11 +669,9 @@ fn rebuild_plain(part: Part) {
     }
 }
 
-parts! { rebuild_plain, 4;
+parts! { rebuild_plain, 2;
     every_point_of_a_rebuild_over_current_0 = 0,
     every_point_of_a_rebuild_over_current_1 = 1,
-    every_point_of_a_rebuild_over_current_2 = 2,
-    every_point_of_a_rebuild_over_current_3 = 3,
 }
 
 #[test]
@@ -701,11 +683,9 @@ fn rebuild_nav(part: Part) {
     case_part(&fixture(), Verb::Rebuild, true, false, true, part);
 }
 
-parts! { rebuild_nav, 4;
+parts! { rebuild_nav, 2;
     every_point_of_a_rebuild_over_current_nav_0 = 0,
     every_point_of_a_rebuild_over_current_nav_1 = 1,
-    every_point_of_a_rebuild_over_current_nav_2 = 2,
-    every_point_of_a_rebuild_over_current_nav_3 = 3,
 }
 
 #[test]
@@ -723,61 +703,77 @@ fn every_point_of_a_first_build_nav() {
 /// with ENOSPC from that point on (a disk that stays full), one point per
 /// run. The run must fail cleanly (an error exit, not a crash), the old
 /// generation must keep serving unchanged, and the next run with room
-/// must succeed and leave no orphan. One test per writer.
-fn disk_full_at_every_write_fails_closed(verb: Verb) {
+/// must succeed and leave no orphan.
+#[test]
+fn disk_full_at_every_write_fails_closed() {
     use std::os::unix::process::ExitStatusExt;
     let fx = fixture();
-    for nav in [false, true] {
-        let base = fx.root.join(format!("enospc-{verb:?}-{nav}"));
-        let learn = base.join("learn");
-        pre_state(&fx, verb, &learn, nav);
-        let out = cli(verb, &fx, &learn, nav)
-            .env(TEST_COUNT_FAULTS_ENV, "1")
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-        let io = fault_points(&out, "IOFAULT ");
-        assert!(!io.is_empty(), "{verb:?}: no I/O fault points");
-        let new = read_record(&learn).unwrap().unwrap();
-        for want in ["fsync", "publish_rename", "build_rename"] {
-            assert!(
-                io.iter().any(|p| p == want),
-                "{verb:?}: {want} not reached: {io:?}"
-            );
-        }
-        let mut after_publish = 0;
-        for (k, name) in io.iter().enumerate() {
-            let what = format!("{verb:?} nav={nav}: ENOSPC from {k} ({name})");
-            let dir = base.join(format!("k{k}"));
-            let pre = pre_state(&fx, verb, &dir, nav);
-            let before = std::fs::read(dir.join(CURRENT_FILE)).ok();
-            let out = cli(verb, &fx, &dir, nav)
-                .env(TEST_ENOSPC_AT_ENV, k.to_string())
+    for verb in [Verb::Update, Verb::Compact, Verb::Rebuild, Verb::First] {
+        for nav in [false, true] {
+            let base = fx.root.join(format!("enospc-{verb:?}-{nav}"));
+            let learn = base.join("learn");
+            pre_state(&fx, verb, &learn, nav);
+            let out = cli(verb, &fx, &learn, nav)
+                .env(TEST_COUNT_FAULTS_ENV, "1")
                 .output()
                 .unwrap();
-            let err = String::from_utf8_lossy(&out.stderr);
-            assert_eq!(out.status.signal(), None, "{what}: crashed: {err}");
-            assert!(!out.status.success(), "{what}: succeeded on a full disk");
-            assert!(
-                err.contains("No space left on device") || err.contains("os error 28"),
-                "{what}: the error must say why: {err}"
-            );
-            // Before the CURRENT rename: CURRENT is unchanged and the old
-            // generation serves. After it (the directory fsync, GC): the
-            // new generation is published and complete, and the run
-            // still reports the error (its durability is not known).
-            let now = std::fs::read(dir.join(CURRENT_FILE)).ok();
-            if now == before {
-                let old = pre.as_ref().map(|r| {
-                    (
-                        r.generation,
-                        r.manifest_fingerprint.as_str(),
-                        nav && verb != Verb::First,
-                    )
-                });
-                check_serves(&fx, &dir, old, &what);
-            } else {
-                after_publish += 1;
+            assert!(out.status.success());
+            let io = fault_points(&out, "IOFAULT ");
+            assert!(!io.is_empty(), "{verb:?}: no I/O fault points");
+            let new = read_record(&learn).unwrap().unwrap();
+            for want in ["fsync", "publish_rename", "build_rename"] {
+                assert!(
+                    io.iter().any(|p| p == want),
+                    "{verb:?}: {want} not reached: {io:?}"
+                );
+            }
+            let mut after_publish = 0;
+            for (k, name) in io.iter().enumerate() {
+                let what = format!("{verb:?} nav={nav}: ENOSPC from {k} ({name})");
+                let dir = base.join(format!("k{k}"));
+                let pre = pre_state(&fx, verb, &dir, nav);
+                let before = std::fs::read(dir.join(CURRENT_FILE)).ok();
+                let out = cli(verb, &fx, &dir, nav)
+                    .env(TEST_ENOSPC_AT_ENV, k.to_string())
+                    .output()
+                    .unwrap();
+                let err = String::from_utf8_lossy(&out.stderr);
+                assert_eq!(out.status.signal(), None, "{what}: crashed: {err}");
+                assert!(!out.status.success(), "{what}: succeeded on a full disk");
+                assert!(
+                    err.contains("No space left on device") || err.contains("os error 28"),
+                    "{what}: the error must say why: {err}"
+                );
+                // Before the CURRENT rename: CURRENT is unchanged and the old
+                // generation serves. After it (the directory fsync, GC): the
+                // new generation is published and complete, and the run
+                // still reports the error (its durability is not known).
+                let now = std::fs::read(dir.join(CURRENT_FILE)).ok();
+                if now == before {
+                    let old = pre.as_ref().map(|r| {
+                        (
+                            r.generation,
+                            r.manifest_fingerprint.as_str(),
+                            nav && verb != Verb::First,
+                        )
+                    });
+                    check_serves(&fx, &dir, old, &what);
+                } else {
+                    after_publish += 1;
+                    let rec = read_record(&dir).unwrap().unwrap();
+                    check_serves(
+                        &fx,
+                        &dir,
+                        Some((rec.generation, &new.manifest_fingerprint, nav)),
+                        &what,
+                    );
+                }
+                let out = cli(verb, &fx, &dir, nav).output().unwrap();
+                assert!(
+                    out.status.success(),
+                    "{what}: the run with room failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
                 let rec = read_record(&dir).unwrap().unwrap();
                 check_serves(
                     &fx,
@@ -785,47 +781,14 @@ fn disk_full_at_every_write_fails_closed(verb: Verb) {
                     Some((rec.generation, &new.manifest_fingerprint, nav)),
                     &what,
                 );
+                assert_eq!(orphans(&dir), Vec::<String>::new(), "{what}: orphans");
+                std::fs::remove_dir_all(&dir).unwrap();
             }
-            let out = cli(verb, &fx, &dir, nav).output().unwrap();
-            assert!(
-                out.status.success(),
-                "{what}: the run with room failed: {}",
-                String::from_utf8_lossy(&out.stderr)
+            eprintln!(
+                "ENOSPC {verb:?} nav={nav}: {} points, {after_publish} after the CURRENT rename: \
+                 {io:?}",
+                io.len()
             );
-            let rec = read_record(&dir).unwrap().unwrap();
-            check_serves(
-                &fx,
-                &dir,
-                Some((rec.generation, &new.manifest_fingerprint, nav)),
-                &what,
-            );
-            assert_eq!(orphans(&dir), Vec::<String>::new(), "{what}: orphans");
-            std::fs::remove_dir_all(&dir).unwrap();
         }
-        eprintln!(
-            "ENOSPC {verb:?} nav={nav}: {} points, {after_publish} after the CURRENT rename: \
-             {io:?}",
-            io.len()
-        );
     }
-}
-
-#[test]
-fn disk_full_at_every_write_of_update_fails_closed() {
-    disk_full_at_every_write_fails_closed(Verb::Update);
-}
-
-#[test]
-fn disk_full_at_every_write_of_compaction_fails_closed() {
-    disk_full_at_every_write_fails_closed(Verb::Compact);
-}
-
-#[test]
-fn disk_full_at_every_write_of_a_rebuild_fails_closed() {
-    disk_full_at_every_write_fails_closed(Verb::Rebuild);
-}
-
-#[test]
-fn disk_full_at_every_write_of_a_first_build_fails_closed() {
-    disk_full_at_every_write_fails_closed(Verb::First);
 }
