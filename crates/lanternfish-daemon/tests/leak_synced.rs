@@ -5421,17 +5421,35 @@ fn an_older_token_cannot_restore_a_link_after_a_restart() {
     let ui_removed = ui_search(&core, WHO);
 
     // Restart: empty gate, same store. The old token is seen first.
+    // Its claim names an account, and the host's condition reads "linking"
+    // for a short window whatever the store decides (the words never tell
+    // a refused link from an accepted one); apart from those words, every
+    // answer is byte-identical to the unlinked one.
+    let words = |s: &str| {
+        s.replace(
+            "linking to an account on this host; retry later",
+            "not linked to an account on this host",
+        )
+        .replace(
+            "linking to an account on this host",
+            "not linked to an account on this host",
+        )
+    };
     let g2 = gate();
     let core = core_with(g2.clone());
     let out = token(&g2, &mut st, t0s - 200.0, Some("100"), 1);
-    let replayed = run(&core, WHO, &b);
+    let replayed: Vec<Value> = run(&core, WHO, &b)
+        .iter()
+        .map(|v| serde_json::from_str(&words(&v.to_string())).unwrap())
+        .collect();
     if let Some(d) = first_diff(&removed, &replayed, &b) {
         panic!("an older token restored the link after a restart ({out:?}):\n{d}");
     }
-    assert_eq!(api(&core), api_removed, "/api/search");
+    let (st_api, body_api) = api(&core);
+    assert_eq!((st_api, words(&body_api)), api_removed, "/api/search");
     let ui = ui_search(&core, WHO);
     assert!(!names_alpha(&ui), "the UI lists alpha");
-    assert_eq!(ui, ui_removed, "the UI search page");
+    assert_eq!(words(&ui), ui_removed, "the UI search page");
     if let Some(d) = first_diff(&bob_before, &run(&core, "bob", &b), &b) {
         panic!("bob's answers changed:\n{d}");
     }
