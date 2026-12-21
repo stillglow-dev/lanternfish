@@ -2931,3 +2931,164 @@ fn a_renamed_project_never_fetches_the_project_now_at_its_old_path() {
     assert!(rename_stand::holds_no(&f.store, &key(101), &other));
     assert!(!units(&f, "alice").contains(&key(202)));
 }
+
+// ---- a newly linked account is probed at the next tick --------------------
+
+/// The number of `user` sweep rows (full user rounds) recorded for the host.
+fn user_sweeps(f: &Fx) -> i64 {
+    let c = rusqlite::Connection::open_with_flags(
+        f.cfg.store_path(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    c.query_row(
+        "SELECT COUNT(*) FROM sweep WHERE host_id = ?1 AND kind = 'user'",
+        [HOST],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+/// What [`link_after_first_round`] saw.
+struct Probed {
+    rounds: usize,
+    /// The new account's user snapshot, once one appeared.
+    snap: Option<lanternfish_scm::store::StoredSnapshot>,
+    /// Host calls from the link until the loop stopped.
+    calls: usize,
+    /// `user` sweep rows when the link was written, and at the end.
+    sweeps: (i64, i64),
+}
+
+/// Run the sync loop (20 ms tick, user round every 900 s, repo sweep every
+/// hour); after its first round, link account 9 to `oidc:frank` through an
+/// IdP claim (a new colleague's first sign-in), then watch the store for
+/// `watch` or until frank's user snapshot appears.
+fn link_after_first_round(f: &Fx, watch: Duration, until_snapshot: bool) -> Probed {
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Instant;
+    let stop = f.w().stop.clone();
+    let rounds = AtomicUsize::new(0);
+    let out = Mutex::new((None, 0usize, (0i64, 0i64)));
+    let store_path = f.cfg.store_path();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut st = Store::open(&store_path).unwrap();
+            let t0 = Instant::now();
+            while rounds.load(Ordering::SeqCst) == 0 && t0.elapsed() < Duration::from_secs(60) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if rounds.load(Ordering::SeqCst) > 0 {
+                let before_sweeps = user_sweeps(f);
+                let before_calls = f.w().calls;
+                st.assert_idp_link(
+                    &PrincipalId("oidc:frank".into()),
+                    &HostId::new(HOST).unwrap(),
+                    "9",
+                    UnixMillis(UnixMillis::now().0 + 3_600_000),
+                    UnixMillis(1018),
+                    UnixMillis::now(),
+                )
+                .unwrap();
+                let t1 = Instant::now();
+                let mut seen = None;
+                while t1.elapsed() < watch {
+                    if let Some(c) = st.current_snapshot(&user_scope(9)).unwrap() {
+                        seen = Some(c);
+                        if until_snapshot {
+                            break;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                *out.lock().unwrap() = (
+                    seen,
+                    f.w().calls - before_calls,
+                    (before_sweeps, user_sweeps(f)),
+                );
+            }
+            stop.store(true, Ordering::SeqCst);
+        });
+        let after = |_: &mut Store| {
+            rounds.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        sync::run_host(
+            &f.hs,
+            &store_path,
+            &Default::default(),
+            &stop,
+            Duration::from_millis(20),
+            Duration::from_secs(3600),
+            &after,
+        )
+        .unwrap();
+    });
+    let (snap, calls, sweeps) = out.into_inner().unwrap();
+    Probed {
+        rounds: rounds.load(Ordering::SeqCst),
+        snap,
+        calls,
+        sweeps,
+    }
+}
+
+/// An active host account with no memberships.
+fn active_user() -> User {
+    User {
+        state: "active",
+        external: false,
+        locked: false,
+        admin: false,
+    }
+}
+
+/// A GitLab account first linked by an IdP claim after the sync role's
+/// first round (a new colleague's first sign-in) is probed at the loop's
+/// next tick, not at the next user round (`user_sync_interval_s` away), so
+/// the colleague's answers are not "not yet probed" for up to 15 minutes.
+/// The probe is not a user round: it records no `user` sweep (restore
+/// readiness counts those).
+#[test]
+fn a_claim_linked_account_is_probed_at_the_next_tick() {
+    let f = fx();
+    // No projects: the loop's reconcile would otherwise fetch over git.
+    f.w().projects.clear();
+    f.w().users.insert(9, active_user());
+    let got = link_after_first_round(&f, Duration::from_secs(10), true);
+    assert_eq!(got.rounds, 1, "one round only");
+    let snap = got
+        .snap
+        .expect("a claim-linked account is probed before the next user round");
+    assert!(snap.complete && snap.lossy.is_empty(), "{snap:?}");
+    assert!(f.w().sudo_listed.contains(&9), "the probe listed as the user");
+    assert_eq!(got.sweeps.0, got.sweeps.1, "a probe is not a user round");
+    let facts = f
+        .store
+        .perm_facts(&PrincipalId("oidc:frank".into()))
+        .unwrap();
+    assert_eq!(facts.links[0].user_snapshot.map(|(_, ok)| ok), Some(true));
+}
+
+/// Fail closed: a probe the host refuses commits nothing, so the account
+/// stays "not yet probed" until a user round succeeds; and it is not
+/// retried at every tick (one attempt per account until the next user
+/// round), so a refused account costs the host a bounded number of calls.
+#[test]
+fn a_refused_link_probe_grants_nothing_and_is_not_retried_every_tick() {
+    let f = fx();
+    f.w().projects.clear();
+    f.w().users.insert(9, active_user());
+    f.w().sudo_refused.insert(9);
+    let got = link_after_first_round(&f, Duration::from_secs(2), false);
+    assert_eq!(got.rounds, 1, "one round only");
+    assert!(got.snap.is_none(), "a refused probe committed {:?}", got.snap);
+    // About 100 ticks: one self-check and one refused Sudo, not one per tick.
+    assert!(got.calls <= 4, "{} host calls after the link", got.calls);
+    assert_eq!(got.sweeps.0, got.sweeps.1);
+    let facts = f
+        .store
+        .perm_facts(&PrincipalId("oidc:frank".into()))
+        .unwrap();
+    assert_eq!(facts.links[0].user_snapshot, None, "still not yet probed");
+}
