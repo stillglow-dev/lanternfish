@@ -772,18 +772,324 @@ fn zoekt_discloses_paths_a_sourcegraph_ignore_drops() {
     ]);
 }
 
-/// R123 (alt audit F2), red until R155: an `And` that fails inside an
-/// `Or` loses its matched atom's lines in Zoekt (`(alpha beta) or gamma`
-/// on a file with alpha and gamma, no beta: Zoekt gives the gamma line
-/// alone, the native engine both).
+/// R155 (alt audit F2): an `And` that fails inside an `Or` loses its
+/// matched atom's lines in Zoekt unless the query asks for them
+/// (`(alpha beta) or gamma` on a file with alpha and gamma, no beta: Zoekt
+/// alone gives the gamma line, the native engine both).
 #[test]
-#[ignore = "R155: Zoekt drops lines of atoms under a false And (red, not fixed in R123)"]
 fn zoekt_keeps_lines_of_atoms_under_a_false_and() {
     if skip() {
         return;
     }
-    never_silently_short(
-        &[json!({"query": "(alpha beta) or gamma", "syntax": "zoekt",
-                                  "k": null, "scope": {"repos": ["h/zf"]}})],
+    // The And false (beta absent), then true: a true And's atoms are
+    // reached twice, and each line still counts once.
+    never_silently_short(&[
+        json!({"query": "(alpha beta) or gamma", "syntax": "zoekt",
+               "k": null, "scope": {"repos": ["h/zf"]}}),
+        json!({"query": "(alpha gamma) or beta", "syntax": "zoekt",
+               "k": null, "scope": {"repos": ["h/zf"]}}),
+        json!({"query": "(alpha gamma) or beta", "syntax": "zoekt", "mode": "files",
+               "k": null, "scope": {"repos": ["h/zf"]}}),
+    ]);
+}
+
+// ---- R155 generative check -------------------------------------------
+//
+// Random formulas over eight atoms against the real Zoekt, the native
+// core, and an oracle that shares no code with the product: each atom is
+// a per-line regex, a file matches when the formula holds over the atoms
+// it contains, and the lines are every line any positive atom matches.
+
+/// `(query text, oracle regex)`. Lower-case terms fold case.
+const GEN_ATOMS: &[(&str, &str)] = &[
+    ("alpha", r"(?i)alpha"),
+    (r"\bbravo\b", r"(?i)\bbravo\b"),
+    ("char.ie", r"(?i)char.ie"),
+    ("Delta", r"Delta"),
+    ("\"echo|golf\"", r"(?i)echo|golf"),
+    ("kilo+", r"(?i)kilo+"),
+    ("zulu", r"(?i)zulu"),   // in no file
+    ("hotel", r"(?i)hotel"), // in one file
+];
+
+#[derive(Clone)]
+enum Q {
+    A(usize),
+    And(Vec<Q>),
+    Or(Vec<Q>),
+    Not(Box<Q>),
+}
+
+fn q_text(n: &Q) -> String {
+    let join = |xs: &[Q], sep: &str| {
+        let parts: Vec<String> = xs.iter().map(q_text).collect();
+        format!("({})", parts.join(sep))
+    };
+    match n {
+        Q::A(i) => GEN_ATOMS[*i].0.to_string(),
+        Q::And(xs) => join(xs, " "),
+        Q::Or(xs) => join(xs, " or "),
+        Q::Not(x) if matches!(**x, Q::Not(_)) => format!("-({})", q_text(x)),
+        Q::Not(x) => format!("-{}", q_text(x)),
+    }
+}
+
+/// Does the formula hold when atom `i` is true exactly where `t[i]`?
+fn q_holds(n: &Q, t: &[bool]) -> bool {
+    match n {
+        Q::A(i) => t[*i],
+        Q::And(xs) => xs.iter().all(|x| q_holds(x, t)),
+        Q::Or(xs) => xs.iter().any(|x| q_holds(x, t)),
+        Q::Not(x) => !q_holds(x, t),
+    }
+}
+
+/// The atoms outside every `Not`.
+fn q_positive(n: &Q, out: &mut BTreeSet<usize>) {
+    match n {
+        Q::A(i) => {
+            out.insert(*i);
+        }
+        Q::Not(_) => {}
+        Q::And(xs) | Q::Or(xs) => xs.iter().for_each(|x| q_positive(x, out)),
+    }
+}
+
+/// Positive atoms reached through true nodes only: what Zoekt reports
+/// without the translation's fix.
+fn q_reached(n: &Q, t: &[bool], out: &mut BTreeSet<usize>) {
+    if !q_holds(n, t) {
+        return;
+    }
+    match n {
+        Q::A(i) => {
+            out.insert(*i);
+        }
+        Q::Not(_) => {}
+        Q::And(xs) | Q::Or(xs) => xs.iter().for_each(|x| q_reached(x, t, out)),
+    }
+}
+
+/// xorshift64: a fixed seed gives the same queries on every run.
+struct Xorshift(u64);
+
+impl Xorshift {
+    fn below(&mut self, n: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % n
+    }
+}
+
+fn gen_q(r: &mut Xorshift, depth: u32) -> Q {
+    if depth >= 3 || r.below(100) < 30 {
+        // The six present atoms often, `zulu` and `hotel` rarely.
+        let x = r.below(20);
+        return Q::A(if x < 18 {
+            (x % 6) as usize
+        } else {
+            (x - 12) as usize
+        });
+    }
+    let k = 2 + r.below(2) as usize;
+    let kids = |r: &mut Xorshift| (0..k).map(|_| gen_q(r, depth + 1)).collect::<Vec<_>>();
+    match r.below(100) {
+        0..=37 => Q::And(kids(r)),
+        38..=79 => Q::Or(kids(r)),
+        _ => Q::Not(Box::new(gen_q(r, depth + 1))),
+    }
+}
+
+/// One file per subset of the six present atoms, with case and
+/// alternation variants and a few lines shared between atoms.
+fn gen_files() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for mask in 0u32..64 {
+        let has = |b: u32| mask & (1 << b) != 0;
+        let mut lines = vec!["filler line".to_string()];
+        if has(0) {
+            lines.push(
+                if mask % 3 == 0 {
+                    "x ALPHA x"
+                } else {
+                    "x alpha x"
+                }
+                .into(),
+            );
+        }
+        if has(1) {
+            lines.push("bravo here".into());
+        } else if mask % 5 == 2 {
+            lines.push("bravoless".into()); // no word match
+        }
+        if has(2) {
+            lines.push("charlie".into());
+        }
+        if has(3) {
+            lines.push("Delta".into());
+        } else if mask % 4 == 1 {
+            lines.push("delta lower".into()); // not `Delta`
+        }
+        if has(4) {
+            lines.push(if mask % 2 == 0 { "echo" } else { "golf" }.into());
+        }
+        if has(5) {
+            lines.push("kiloooo".into());
+        }
+        if has(0) && has(3) && mask % 5 == 0 {
+            lines.push("alpha Delta together".into());
+        }
+        if has(1) && has(2) && mask % 7 == 0 {
+            lines.push("bravo charlie".into());
+        }
+        if mask == 7 {
+            lines.push("hotel".into());
+        }
+        lines.push("tail".into());
+        out.push((format!("f/m{mask:02}.txt"), lines.join("\n") + "\n"));
+    }
+    out
+}
+
+/// R155: random formulas, fixed seed. Native equals the oracle; a Zoekt
+/// answer that says `complete` equals the native one (never fewer lines);
+/// an incomplete one carries a `skipped[]` entry. The oracle must find
+/// lines only under a false ancestor in some query, or the run proves
+/// nothing.
+#[test]
+fn zoekt_generative_formulas_never_silently_short() {
+    if skip() {
+        return;
+    }
+    const RANDOM_QUERIES: usize = 600;
+    let dir = tempfile::tempdir().unwrap();
+    let files = gen_files();
+    let specs: Vec<(&'static str, String)> = files
+        .iter()
+        .map(|(p, c)| (&*Box::leak(p.clone().into_boxed_str()), c.clone()))
+        .collect();
+    let m = corpus::make_corpus(
+        &dir.path().join("mirrors"),
+        "r155gen",
+        vec![("g/gen", "main", vec![("main", specs)])],
     );
+    let snap = corpus::build_index(&m, &dir.path().join("idx"));
+    let (_server, b) = start_on(dir.path(), &m, &snap);
+    let native = native_core(&snap);
+    let (zoekt, _) = alt_core(&snap, AltBackend::new(Arc::new(b)));
+
+    let res: Vec<regex::Regex> = GEN_ATOMS
+        .iter()
+        .map(|a| regex::Regex::new(a.1).unwrap())
+        .collect();
+    // Per file: its lines and which atoms match some line.
+    let per_file: Vec<(String, Vec<String>, Vec<bool>)> = files
+        .iter()
+        .map(|(p, c)| {
+            let ls: Vec<String> = c.lines().map(str::to_string).collect();
+            let t = res
+                .iter()
+                .map(|r| ls.iter().any(|l| r.is_match(l)))
+                .collect();
+            (p.clone(), ls, t)
+        })
+        .collect();
+
+    use Q::{A, And, Not, Or};
+    let mut qs: Vec<Q> = vec![
+        Or(vec![And(vec![And(vec![A(0), A(1)]), A(2)]), A(3)]),
+        Or(vec![And(vec![Or(vec![A(0), A(1)]), A(2)]), A(3)]),
+        Or(vec![
+            And(vec![A(0), Not(Box::new(And(vec![A(1), A(2)])))]),
+            A(3),
+        ]),
+        And(vec![Or(vec![And(vec![A(0), A(1)]), A(2)]), A(3)]),
+        Or(vec![And(vec![A(0), A(6)]), A(3)]),
+        Or(vec![And(vec![A(0), A(7)]), A(2)]),
+        Or(vec![
+            And(vec![Not(Box::new(A(0))), Not(Box::new(A(3)))]),
+            A(2),
+        ]),
+        Or(vec![
+            Or(vec![And(vec![A(0), A(3)]), And(vec![A(2), A(4)])]),
+            A(5),
+        ]),
+        Or(vec![And(vec![A(1), A(2)]), A(1)]),
+        Or(vec![Not(Box::new(Not(Box::new(A(0))))), A(3)]),
+    ];
+    let mut rng = Xorshift(0x9E37_79B9_7F4A_7C15);
+    qs.extend((0..RANDOM_QUERIES).map(|_| gen_q(&mut rng, 0)));
+
+    let started = Instant::now();
+    let mut teeth = 0; // queries with a line found only under a false ancestor
+    let mut bad: Vec<String> = Vec::new();
+    for f in &qs {
+        let q = q_text(f);
+        let args = json!({"query": q, "syntax": "zoekt", "k": null,
+                          "scope": {"repos": ["g/gen"]}});
+        let n = call(&native, "search_code", &args);
+        let z = call(&zoekt, "search_code", &args);
+        if n.get("err").is_some() {
+            // Not a valid query: Zoekt gives the same error.
+            if z != n {
+                bad.push(format!("error differs for {q}: native {n} zoekt {z}"));
+            }
+            continue;
+        }
+        // Oracle: lines of every positive atom, in files the formula holds for.
+        let mut pos = BTreeSet::new();
+        q_positive(f, &mut pos);
+        let mut want: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        let mut lost = false;
+        for (p, ls, t) in &per_file {
+            if !q_holds(f, t) {
+                continue;
+            }
+            let mut reached = BTreeSet::new();
+            q_reached(f, t, &mut reached);
+            let mut v = Vec::new();
+            for (i, l) in ls.iter().enumerate() {
+                if pos.iter().any(|&a| res[a].is_match(l)) {
+                    v.push(i as u64 + 1);
+                    lost |= !reached
+                        .iter()
+                        .any(|&a| pos.contains(&a) && res[a].is_match(l));
+                }
+            }
+            want.insert(p.clone(), v);
+        }
+        teeth += usize::from(lost);
+        let got: BTreeMap<String, Vec<u64>> = rows(&n)
+            .into_iter()
+            .map(|(k, v)| (k.2, v.into_iter().map(|x| x.0).collect()))
+            .collect();
+        if got != want {
+            bad.push(format!(
+                "native != oracle for {q}: native {got:?} oracle {want:?}"
+            ));
+        }
+        if z["ok"]["complete"] == true {
+            let (rz, rn) = (rows(&z), rows(&n));
+            if rz != rn {
+                bad.push(format!(
+                    "zoekt != native for {q}:\n zoekt {rz:?}\n native {rn:?}"
+                ));
+            }
+        } else if z["ok"]["skipped"].as_array().is_none_or(|a| a.is_empty()) {
+            bad.push(format!("incomplete without skipped for {q}: {z}"));
+        }
+    }
+    eprintln!(
+        "generative formulas: {} queries, {teeth} with lines only under a false ancestor, \
+         {} problems, {:?}",
+        qs.len(),
+        bad.len(),
+        started.elapsed()
+    );
+    for b in bad.iter().take(10) {
+        eprintln!("PROBLEM {b}");
+    }
+    assert!(teeth > 0, "no query exercised the defect");
+    assert!(bad.is_empty(), "{} problems", bad.len());
 }
