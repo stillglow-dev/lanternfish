@@ -772,12 +772,11 @@ fn zoekt_discloses_paths_a_sourcegraph_ignore_drops() {
     ]);
 }
 
-/// R123 (alt audit F2), red until R155: an `And` that fails inside an
-/// `Or` loses its matched atom's lines in Zoekt (`(alpha beta) or gamma`
-/// on a file with alpha and gamma, no beta: Zoekt gives the gamma line
-/// alone, the native engine both).
+/// R155 (alt audit F2): an `And` that fails inside an `Or` loses its
+/// matched atom's lines in Zoekt unless the query asks for them
+/// (`(alpha beta) or gamma` on a file with alpha and gamma, no beta: Zoekt
+/// alone gives the gamma line, the native engine both).
 #[test]
-#[ignore = "R155: Zoekt drops lines of atoms under a false And (red, not fixed in R123)"]
 fn zoekt_keeps_lines_of_atoms_under_a_false_and() {
     if skip() {
         return;
