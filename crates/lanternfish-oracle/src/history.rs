@@ -556,6 +556,278 @@ impl HistoryOracle {
     }
 }
 
+/// O5's answer: the commits whose change touched a line range, every
+/// parent followed at every merge.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OLineHistory {
+    /// Non-merge commits (roots included) whose diff against their parent,
+    /// or the empty tree, touches the range as it stood in that commit.
+    pub commits: BTreeSet<String>,
+    /// Merges whose range differs from every parent's (`log -L` lists
+    /// these).
+    pub merges_changed: BTreeSet<String>,
+    /// Merges whose range is unchanged against at least one parent:
+    /// `log -L` follows only one such parent there and drops the others,
+    /// so these are where it can lose commits.
+    pub merges_one_side: BTreeSet<String>,
+}
+
+/// A `-U0` hunk: old and new start and length, as git prints them.
+#[derive(Debug, Clone, Copy)]
+struct Hunk {
+    old_start: u32,
+    old_len: u32,
+    new_start: u32,
+    new_len: u32,
+}
+
+impl HistoryOracle {
+    /// O5, line history over every parent (backlog R156): the commits that
+    /// changed lines `start..=end` of `path` at `tip`, by a walk of the
+    /// whole ancestry (`rev-list --topo-order --parents`, so a child comes
+    /// before its parents) carrying a set of lines per commit. Across each
+    /// child-to-parent edge the set is mapped back through git's own
+    /// `diff-tree -U0` of the two blobs: an unchanged line maps one to one,
+    /// a hunk that touches the set brings in its whole old side, and a pure
+    /// deletion touches it when it falls between two lines of the set.
+    /// Every parent of a merge is followed; a commit reached from several
+    /// children takes the union. It never reads the walker's code or
+    /// `log -L`, only plain diffs, so it is independent of the product;
+    /// its agreement with `log -L` where `log -L` cannot lose a parent is
+    /// the calibration test.
+    pub fn line_history(
+        &self,
+        tip: &str,
+        path: &[u8],
+        start: u32,
+        end: u32,
+    ) -> Result<OLineHistory> {
+        self.line_walk(tip, path, start, end, true)
+    }
+
+    /// O5's walk under git's merge rule, for calibration only: at a merge
+    /// whose range is unchanged against some parent, follow only the first
+    /// such parent (as `log -L` does). Its commits and its
+    /// `merges_changed` must equal plain `log -L`'s on every history; any
+    /// difference is a fault in O5's mapping, which this shares.
+    pub fn line_history_git_rule(
+        &self,
+        tip: &str,
+        path: &[u8],
+        start: u32,
+        end: u32,
+    ) -> Result<OLineHistory> {
+        self.line_walk(tip, path, start, end, false)
+    }
+
+    fn line_walk(
+        &self,
+        tip: &str,
+        path: &[u8],
+        start: u32,
+        end: u32,
+        every_parent: bool,
+    ) -> Result<OLineHistory> {
+        if start == 0 || end < start {
+            bail!("bad range {start}..={end}");
+        }
+        let out = self.git(
+            &[],
+            os(&[
+                "rev-list",
+                "--topo-order",
+                "--parents",
+                "--stdin",
+                "--end-of-options",
+            ]),
+            Some(&stdin_ids(&[tip], self.algo)?),
+        )?;
+        let mut order = Vec::new();
+        for line in String::from_utf8(out)?.lines() {
+            let mut f = line.split(' ').map(str::to_owned);
+            let id = f.next().ok_or_else(|| anyhow!("empty rev-list line"))?;
+            order.push((id, f.collect::<Vec<_>>()));
+        }
+        let mut sets: std::collections::HashMap<String, BTreeSet<u32>> = Default::default();
+        sets.insert(tip.to_owned(), (start..=end).collect());
+        let mut res = OLineHistory::default();
+        for (id, parents) in &order {
+            let Some(set) = sets.remove(id) else { continue };
+            if set.is_empty() {
+                continue;
+            }
+            if parents.is_empty() {
+                res.commits.insert(id.clone());
+                continue;
+            }
+            let mut touched_by = 0;
+            let mut per_parent = Vec::new();
+            for p in parents {
+                let (touched, mapped) = match self.hunks(p, id, path)? {
+                    None => (true, BTreeSet::new()),
+                    Some(hunks) => map_lines(&set, &hunks),
+                };
+                touched_by += usize::from(touched);
+                per_parent.push((p, touched, mapped));
+            }
+            if !every_parent && parents.len() > 1 {
+                if let Some(i) = per_parent.iter().position(|(_, t, _)| !t) {
+                    per_parent = vec![per_parent.swap_remove(i)];
+                }
+            }
+            for (p, _, mapped) in per_parent {
+                sets.entry(p.clone()).or_default().extend(mapped);
+            }
+            match (parents.len(), touched_by) {
+                (1, 1) => {
+                    res.commits.insert(id.clone());
+                }
+                (1, _) => {}
+                (n, t) if t == n => {
+                    res.merges_changed.insert(id.clone());
+                }
+                _ => {
+                    res.merges_one_side.insert(id.clone());
+                }
+            }
+        }
+        Ok(res)
+    }
+
+    /// A cross-check of O5, not an oracle (as O2 is of O1): plain
+    /// `log -L<start>,<end>:<path> --no-renames` from `tip`, as (commit,
+    /// is a merge) in git's order. Where no merge in the walk is unchanged
+    /// against one parent and changed against another, its non-merge
+    /// commits equal O5's.
+    pub fn line_log(
+        &self,
+        tip: &str,
+        path: &[u8],
+        start: u32,
+        end: u32,
+    ) -> Result<Vec<(String, bool)>> {
+        let mut l = format!("-L{start},{end}:").into_bytes();
+        l.extend_from_slice(path);
+        let mut a = os(&["log"]);
+        a.push(OsString::from_vec(l));
+        a.extend(os(&[
+            "--no-renames",
+            "--no-notes",
+            "--no-decorate",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--format=%x00%H %P",
+            "--stdin",
+            "--end-of-options",
+        ]));
+        let out = self.git(&[], a, Some(&stdin_ids(&[tip], self.algo)?))?;
+        let mut res = Vec::new();
+        for line in out.split(|&b| b == b'\n') {
+            if let Some(h) = line.strip_prefix(b"\0") {
+                let h = std::str::from_utf8(h)?;
+                let mut f = h.split(' ').filter(|s| !s.is_empty());
+                let id = f.next().context("log -L header")?.to_owned();
+                res.push((id, f.count() > 1));
+            }
+        }
+        Ok(res)
+    }
+
+    /// The `-U0` hunks of `path` from `parent` to `child`; `None` when the
+    /// file is absent in `parent` (every line is new).
+    fn hunks(&self, parent: &str, child: &str, path: &[u8]) -> Result<Option<Vec<Hunk>>> {
+        check_id(parent, self.algo)?;
+        check_id(child, self.algo)?;
+        let mut a = os(&[
+            "diff-tree",
+            "-p",
+            "-U0",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--full-index",
+            parent,
+            child,
+            "--",
+        ]);
+        a.push(OsString::from_vec(path.to_vec()));
+        let out = self.git(&[], a, None)?;
+        let mut hunks = Vec::new();
+        for line in out.split(|&b| b == b'\n') {
+            if line.starts_with(b"new file mode") {
+                return Ok(None);
+            }
+            if line.starts_with(b"Binary files ") {
+                bail!("binary diff in a line-history fixture");
+            }
+            let Some(h) = line.strip_prefix(b"@@ -") else {
+                continue;
+            };
+            let h = std::str::from_utf8(h)?;
+            let (old, rest) = h.split_once(" +").context("hunk header")?;
+            let new = rest.split(' ').next().context("hunk header")?;
+            let pair = |s: &str| -> Result<(u32, u32)> {
+                Ok(match s.split_once(',') {
+                    Some((a, b)) => (a.parse()?, b.parse()?),
+                    None => (s.parse()?, 1),
+                })
+            };
+            let ((old_start, old_len), (new_start, new_len)) = (pair(old)?, pair(new)?);
+            hunks.push(Hunk {
+                old_start,
+                old_len,
+                new_start,
+                new_len,
+            });
+        }
+        Ok(Some(hunks))
+    }
+}
+
+/// Map a set of lines of the new side back through `-U0` hunks: whether a
+/// hunk touched it, and the old side's lines. `-U0` positions a pure
+/// insertion (`old_len` 0) after old line `old_start`, and a pure deletion
+/// (`new_len` 0) after new line `new_start`.
+fn map_lines(set: &BTreeSet<u32>, hunks: &[Hunk]) -> (bool, BTreeSet<u32>) {
+    let mut touched = false;
+    let mut out = BTreeSet::new();
+    for h in hunks {
+        let hit = if h.new_len == 0 {
+            set.contains(&h.new_start) && set.contains(&(h.new_start + 1))
+        } else {
+            set.range(h.new_start..h.new_start + h.new_len)
+                .next()
+                .is_some()
+        };
+        if hit {
+            touched = true;
+            out.extend(h.old_start..h.old_start + h.old_len);
+        }
+    }
+    'line: for &n in set {
+        // Old line = new line less the net growth of every hunk before it.
+        let mut delta: i64 = 0;
+        for h in hunks {
+            let new_end = if h.new_len == 0 {
+                h.new_start + 1
+            } else {
+                h.new_start + h.new_len
+            };
+            if h.new_len > 0 && (h.new_start..new_end).contains(&n) {
+                continue 'line;
+            }
+            if new_end <= n {
+                delta += i64::from(h.new_len) - i64::from(h.old_len);
+            }
+        }
+        let old = i64::from(n) - delta;
+        out.insert(u32::try_from(old).unwrap_or(0));
+    }
+    (touched, out)
+}
+
 fn os(a: &[&str]) -> Vec<OsString> {
     a.iter().map(OsString::from).collect()
 }
