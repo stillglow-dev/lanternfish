@@ -1131,7 +1131,7 @@ pub fn translate(prog: &Program, repos: Option<&[&str]>) -> Result<Translated, T
 
 /// Does an `And` sit directly under an `Or`, outside every `Not`? Only
 /// then can a true positive atom have a false ancestor below a true one
-/// (a true `And` has only true children; a false `Or` has no true atom).
+/// (a true `And` has only true children; a false `Or` has no true child).
 fn and_under_or(n: &CNode) -> bool {
     match n {
         CNode::Atom(_) | CNode::Not(_) => false,
