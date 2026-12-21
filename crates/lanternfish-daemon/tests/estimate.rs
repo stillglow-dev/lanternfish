@@ -1269,6 +1269,37 @@ fn the_estimate_ends_with_a_machine_readable_gate_line() {
     assert!(!verdict(&r, "sweep_pass").starts_with("pass: "));
     assert!(gate(&r).starts_with("gate: fail ("), "{}", r.text());
 
+    // The content measured from the mirrors (`--manifest`) is printed
+    // before the gate, which stays the last line; without it the JSON has
+    // no `content` key.
+    let mut r = run(&c, &inv, Some("members = 30\n"));
+    let before = gate(&r);
+    let json = serde_json::to_value(&r).unwrap();
+    assert!(json.get("content").is_none(), "{json}");
+    r.content = Some(estimate::MirrorContent {
+        repos: 1,
+        refs: 2,
+        files: 3,
+        unique_blobs: 1,
+        content_bytes: 4096,
+        max_content_bytes: 2 << 20,
+        binary_probe_len: 8192,
+        globs: false,
+        skipped: Default::default(),
+    });
+    let t = r.text();
+    assert_eq!(gate(&r), before, "{t}");
+    assert!(
+        t.contains("\nFrom the fetched mirrors\n  index content (content.bin): 4096 bytes"),
+        "{t}"
+    );
+    assert!(
+        t.contains("  counts: unique blobs of the kept refs' tip trees"),
+        "{t}"
+    );
+    let json = serde_json::to_value(&r).unwrap();
+    assert_eq!(json["content"]["content_bytes"], 4096, "{json}");
+
     // A sweep that fits every round on unmeasured facts (a mean, no
     // --perm-size): no sweep_pass, but the gate fails closed and names
     // the next step (r142-final-b-fixes LOW-1: never a pass on a mean).

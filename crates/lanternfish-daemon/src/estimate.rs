@@ -316,6 +316,10 @@ pub struct Report {
     /// R119: the sweep's size, measured from `--perm-size`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sweep_size: Option<SweepSizing>,
+    /// The index content measured from fetched mirrors (`--manifest`,
+    /// [`mirror_content`]); `None` before any fetch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<MirrorContent>,
     pub footer: Vec<&'static str>,
     /// R142 final B, NIT-4: the intake gate, machine-readable (the text's
     /// last line, `gate: pass (…)` or `gate: fail (…)`).
@@ -499,6 +503,12 @@ impl Report {
             let _ = writeln!(o, "\nLargest repos by listed size");
             for t in &self.top {
                 let _ = writeln!(o, "  {:<50} {} GiB", t.full_name, num(t.size_gib));
+            }
+        }
+        if let Some(c) = &self.content {
+            let _ = writeln!(o, "\nFrom the fetched mirrors");
+            for l in c.text().lines() {
+                let _ = writeln!(o, "  {l}");
             }
         }
         let _ = writeln!(o);
@@ -3280,6 +3290,7 @@ pub fn estimate(i: &Inputs<'_>) -> Result<Report> {
         disclosures,
         top,
         sweep_size,
+        content: None,
         footer: FOOTER.to_vec(),
         gate,
     })
