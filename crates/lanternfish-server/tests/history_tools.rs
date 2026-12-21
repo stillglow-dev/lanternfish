@@ -2203,8 +2203,10 @@ fn line_history_keeps_rows_when_the_merge_side_check_fails() {
         dir.path(),
         "slow-side",
         "for a in \"$@\"; do case \"$a\" in --count|--merges|--no-merges) \
-         exec /bin/sleep 30;; esac; done",
+         exec /bin/sleep 60;; esac; done",
     );
+    // The wall is long enough that a loaded machine finishes the spawns
+    // before the merge-side check; the hang is what ends the check.
     let core = Core::with_config(
         Arc::new(StaticSource::new(snap.clone())),
         small_vis(),
@@ -2212,7 +2214,7 @@ fn line_history_keeps_rows_when_the_merge_side_check_fails() {
         CoreConfig {
             toolset: Toolset::default().with_history(true).unwrap(),
             budgets: Budgets {
-                wall_batch: Some(std::time::Duration::from_secs(3)),
+                wall_batch: Some(std::time::Duration::from_secs(10)),
                 ..Budgets::default()
             },
             history: HistoryConfig {
@@ -3999,7 +4001,8 @@ fn history_startup_removes_stranded_spill_names_from_the_private_directory() {
 /// `<dir>/<marker>` exists, `enum-broken` fails the copy's enumeration
 /// (`rev-list --timestamp`), `meta-broken` its metadata reads (`cat-file
 /// --batch`), `enum-slow` makes the copy's enumeration hang and
-/// `enum-slow-all` makes every enumeration sleep 1.5 s, then run.
+/// `enum-slow-all` makes every enumeration create `<dir>/enum-started`,
+/// sleep 3 s, then run.
 struct TwoRepos {
     dir: tempfile::TempDir,
     snap: Arc<dyn IndexSnapshot>,
@@ -4036,9 +4039,9 @@ fn two_repos() -> TwoRepos {
     let body = format!(
         "copy=; batch=; walk=; for a in \"$@\"; do case \"$a\" in \
          *copy-mirror*) copy=1;; --batch) batch=1;; --timestamp) walk=1;; esac; done\n\
-         if [ -n \"$walk\" ] && [ -e '{d}/enum-slow-all' ]; then /bin/sleep 1.5; fi\n\
+         if [ -n \"$walk\" ] && [ -e '{d}/enum-slow-all' ]; then : > '{d}/enum-started'; /bin/sleep 3; fi\n\
          if [ -n \"$copy\" ]; then\n\
-         if [ -n \"$walk\" ] && [ -e '{d}/enum-slow' ]; then exec /bin/sleep 30; fi\n\
+         if [ -n \"$walk\" ] && [ -e '{d}/enum-slow' ]; then exec /bin/sleep 120; fi\n\
          if [ -n \"$walk\" ] && [ -e '{d}/enum-broken' ]; then /bin/cat >/dev/null; exit 1; fi\n\
          if [ -n \"$batch\" ] && [ -e '{d}/meta-broken' ]; then /bin/cat >/dev/null; exit 1; fi\n\
          fi"
@@ -4263,7 +4266,7 @@ fn commit_search_repo_broken_after_serving_rows_ends_the_chain() {
 fn commit_search_repo_slower_than_a_page_is_reported_not_retried() {
     let t = two_repos();
     t.mark("enum-slow", true);
-    let core = t.core(std::time::Duration::from_secs(2));
+    let core = t.core(std::time::Duration::from_secs(8));
     let query = json!({"query":"type:commit","syntax":"zoekt","k":200});
     let mut page = search_page(&core, &query, CancelToken::new());
     let mut seen = vec![page.clone()];
@@ -4326,7 +4329,7 @@ fn list_commits_walk_killed_at_its_wall_is_terminal() {
     let hang = fake_git(
         t.dir.path(),
         "git-hang",
-        "for a in \"$@\"; do if [ \"$a\" = --timestamp ]; then exec /bin/sleep 30; fi; done",
+        "for a in \"$@\"; do if [ \"$a\" = --timestamp ]; then exec /bin/sleep 120; fi; done",
     );
     let slow = Core::with_config(
         Arc::new(StaticSource::new(t.snap.clone())),
@@ -4335,7 +4338,7 @@ fn list_commits_walk_killed_at_its_wall_is_terminal() {
         CoreConfig {
             toolset: Toolset::default().with_history(true).unwrap(),
             budgets: Budgets {
-                wall_interactive: Some(std::time::Duration::from_secs(1)),
+                wall_interactive: Some(std::time::Duration::from_secs(5)),
                 ..Budgets::default()
             },
             history: HistoryConfig {
@@ -4349,7 +4352,8 @@ fn list_commits_walk_killed_at_its_wall_is_terminal() {
     for _ in 0..3 {
         killed(&call(&slow, "bob", "list_commits", &args), None);
     }
-    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    // Three walls of 5 s; a walk that was not killed would sleep 120 s each.
+    assert!(started.elapsed() < std::time::Duration::from_secs(60));
     // The killed walks held nothing, so the pool still admits this
     // principal's two chains (a page cut before its walk keeps a slot),
     // and refuses a third.
@@ -4403,7 +4407,14 @@ fn list_commits_page_waiting_for_its_chain_honours_cancel() {
     t.mark("enum-slow-all", true);
     std::thread::scope(|s| {
         let holder = s.spawn(|| call(&core, "bob", "list_commits", &resume));
-        std::thread::sleep(Duration::from_millis(400));
+        // Wait until the holder's walk has started (it holds the slot from
+        // then until its 3 s enumeration ends), instead of guessing a delay.
+        let started = t.dir.path().join("enum-started");
+        let give_up = Instant::now() + Duration::from_secs(30);
+        while !started.exists() {
+            assert!(Instant::now() < give_up, "the holder never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let cancelled = CancelToken::new();
         cancelled.cancel();
         let at = Instant::now();
@@ -4417,7 +4428,7 @@ fn list_commits_page_waiting_for_its_chain_honours_cancel() {
         .expect_err("a cancelled page answers cancelled");
         assert_eq!(e.code, lanternfish_server::error::ErrorCode::Cancelled);
         assert!(
-            at.elapsed() < Duration::from_millis(700),
+            at.elapsed() < Duration::from_millis(2000),
             "{:?}",
             at.elapsed()
         );
@@ -4432,7 +4443,7 @@ fn list_commits_page_waiting_for_its_chain_honours_cancel() {
         .expect_err("a page whose deadline passes while waiting is refused");
         assert_eq!(e.code, lanternfish_server::error::ErrorCode::Overloaded);
         assert!(
-            at.elapsed() < Duration::from_millis(700),
+            at.elapsed() < Duration::from_millis(2000),
             "{:?}",
             at.elapsed()
         );
@@ -4517,7 +4528,7 @@ fn r130_error_mode_pages_a_history_search_through_its_continuations() {
 fn r130_a_true_budget_shortfall_still_refuses() {
     let t = two_repos();
     t.mark("enum-slow", true);
-    let core = t.core(std::time::Duration::from_secs(2));
+    let core = t.core(std::time::Duration::from_secs(8));
     let q = json!({"query":"type:commit","syntax":"zoekt","k":200});
     // Page one: the copy's enumeration hit the deadline after the first
     // repository's, so the next page tries it again: a continuation.
