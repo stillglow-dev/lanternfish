@@ -954,6 +954,13 @@ fn gitea_add_by_login_confirms_through_search() {
         ]
     );
     assert!(list(&w).contains("gt=7"));
+    // Gitea's team access comes from its user round only.
+    assert!(
+        r.err
+            .contains("first user round on each linked host (about 15 min)"),
+        "{}",
+        r.err
+    );
 }
 
 // ---- R124 operator UX (journey and slice-2 review findings) --------------
@@ -984,6 +991,10 @@ fn add_note_names_what_members_see_until_the_first_user_round() {
         r.err
     );
     assert!(!r.err.contains("link pending"), "{}", r.err);
+    // GitLab probes an enrolled account (its link is written with the
+    // enrolment) at the sync loop's next tick, not at the next user round.
+    assert!(r.err.contains("next tick"), "{}", r.err);
+    assert!(!r.err.contains("first user round"), "{}", r.err);
 }
 
 /// A9 and slice-2 N2: everything that can be checked locally is checked
