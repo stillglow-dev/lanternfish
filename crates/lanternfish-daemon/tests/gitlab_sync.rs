@@ -2935,9 +2935,9 @@ fn a_renamed_project_never_fetches_the_project_now_at_its_old_path() {
 // ---- a newly linked account is probed at the next tick --------------------
 
 /// The number of `user` sweep rows (full user rounds) recorded for the host.
-fn user_sweeps(f: &Fx) -> i64 {
+fn user_sweeps(store: &Path) -> i64 {
     let c = rusqlite::Connection::open_with_flags(
-        f.cfg.store_path(),
+        store,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap();
@@ -2971,6 +2971,7 @@ fn link_after_first_round(f: &Fx, watch: Duration, until_snapshot: bool) -> Prob
     let rounds = AtomicUsize::new(0);
     let out = Mutex::new((None, 0usize, (0i64, 0i64)));
     let store_path = f.cfg.store_path();
+    let world = f.world.clone();
     std::thread::scope(|s| {
         s.spawn(|| {
             let mut st = Store::open(&store_path).unwrap();
@@ -2979,8 +2980,8 @@ fn link_after_first_round(f: &Fx, watch: Duration, until_snapshot: bool) -> Prob
                 std::thread::sleep(Duration::from_millis(10));
             }
             if rounds.load(Ordering::SeqCst) > 0 {
-                let before_sweeps = user_sweeps(f);
-                let before_calls = f.w().calls;
+                let before_sweeps = user_sweeps(&store_path);
+                let before_calls = world.lock().unwrap().calls;
                 st.assert_idp_link(
                     &PrincipalId("oidc:frank".into()),
                     &HostId::new(HOST).unwrap(),
@@ -3003,8 +3004,8 @@ fn link_after_first_round(f: &Fx, watch: Duration, until_snapshot: bool) -> Prob
                 }
                 *out.lock().unwrap() = (
                     seen,
-                    f.w().calls - before_calls,
-                    (before_sweeps, user_sweeps(f)),
+                    world.lock().unwrap().calls - before_calls,
+                    (before_sweeps, user_sweeps(&store_path)),
                 );
             }
             stop.store(true, Ordering::SeqCst);
