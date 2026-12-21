@@ -631,12 +631,22 @@ fn visible(ctx: &Ctx) -> Visible {
 /// caller's visible refs, never graph rows, so a hidden ref (with or
 /// without a snapshot, stale or not) changes neither the count nor the
 /// text.
-fn refs_not_in_graph(db: &DepsDb, ctx: &Ctx) -> Result<u64, ToolError> {
+pub(crate) fn refs_not_in_graph(db: &DepsDb, ctx: &Ctx) -> Result<u64, ToolError> {
+    Ok(uncovered_refs(db, ctx)?.len() as u64)
+}
+
+/// The caller's visible refs the graph does not cover, as `(repo id,
+/// full ref name)` ([`refs_not_in_graph`] counts them). Only visible refs
+/// are looked up, so the set never holds a hidden one.
+pub(crate) fn uncovered_refs(
+    db: &DepsDb,
+    ctx: &Ctx,
+) -> Result<HashSet<(String, String)>, ToolError> {
     let built = db.with(|conn| {
         query::snapshot_refs(conn)
             .map_err(|_| crate::oplog::internal_at("deps.snapshots", "deps_store"))
     })?;
-    let mut n = 0u64;
+    let mut out = HashSet::new();
     for r in ctx.visible_repos() {
         for rf in ctx.visible_refs(&r) {
             let (id, name) = ctx.ref_name(&rf);
@@ -644,17 +654,17 @@ fn refs_not_in_graph(db: &DepsDb, ctx: &Ctx) -> Result<u64, ToolError> {
                 .get(&(id.to_string(), name.to_string()))
                 .is_some_and(|commit| commit == ctx.indexed_commit(&rf));
             if !covered {
-                n += 1;
+                out.insert((id.to_string(), name.to_string()));
             }
         }
     }
-    Ok(n)
+    Ok(out)
 }
 
 /// The aggregate `no_dep_graph` shortfall for `n` visible refs the graph
 /// does not cover. It has no scope: every graph tool's answer draws on
 /// the whole view (`dependent_repos`, how an edge resolved).
-fn no_dep_graph_skip(n: u64) -> Skipped {
+pub(crate) fn no_dep_graph_skip(n: u64) -> Skipped {
     let hint = if n == 1 {
         "1 visible ref is not in the dependency graph or has changed since it was built; \
          search it with search_code"
