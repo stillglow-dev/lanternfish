@@ -1,7 +1,7 @@
 //! `lfrg open` serves a connection only when its other end is a socket
 //! held by a process of the user's own account.
 
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::SocketAddr;
 
 use lanternfish_client::open::peer::{ESTABLISHED, PeerLookup, SockRec, Verdict, find, self_test};
 
@@ -131,6 +131,8 @@ fn open_refuses_to_start_without_a_peer_check() {
 #[cfg(target_os = "macos")]
 #[test]
 fn open_peer_check_finds_its_own_connection() {
+    use std::net::{TcpListener, TcpStream};
+
     let look = lanternfish_client::open::peer::system().expect("macOS has a lookup");
     let me = std::process::id() as i32;
     for host in ["127.0.0.1:0", "[::1]:0"] {
