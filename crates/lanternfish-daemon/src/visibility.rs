@@ -74,6 +74,14 @@ impl SyncedConfig {
 /// `deploy.md` §2.6). Implemented by the OIDC layer's asserted-links table.
 pub trait IdpLinkGate: Send + Sync + std::fmt::Debug {
     fn agrees(&self, p: &PrincipalId, host: &HostId, account: &str, now: UnixMillis) -> bool;
+
+    /// The principal's current token asserts an account on `host` that the
+    /// link writer has had no time to commit yet (the first answer after a
+    /// first sign-in). Changes only the words of the host's condition
+    /// ([`LINKING`] instead of "not linked"), never what is visible.
+    fn linking(&self, _p: &PrincipalId, _host: &HostId, _now: UnixMillis) -> bool {
+        false
+    }
 }
 
 /// The facts with every IdP link that does not count right now removed:
@@ -882,6 +890,12 @@ struct Cached {
 /// `principal add` note, so the two cannot drift (R133).
 pub const NOT_PROBED: &str = "permissions not yet probed for this principal";
 
+/// The condition of a host with no link that counts while the caller's
+/// token asserts an account the link writer has not committed yet. It
+/// depends only on the caller's own token and the clock, never on whether
+/// the writer will accept the link, and clears with time alone.
+pub const LINKING: &str = "linking to an account on this host";
+
 /// R154: the host's permission account lists repositories its inventory
 /// cannot, so they are never indexed. Host-wide (E5): names no repository.
 pub const UNDISCOVERED: &str = "repositories the permission account lists are not indexed";
@@ -1208,7 +1222,8 @@ impl Visibility for SyncedVisibility {
 
         // Host-level disclosure (E4, E5): host-wide facts and own state only.
         let mut hint = Vec::new();
-        // Every host's only condition is "not yet probed" (operator UX P12).
+        // Every host's conditions clear with time alone: "not yet probed"
+        // (operator UX P12) or "linking" (a link the writer is committing).
         let mut wait_only = true;
         for (h, hf) in &f.hosts {
             let max = self.cfg.max_staleness(h);
@@ -1248,7 +1263,15 @@ impl Visibility for SyncedVisibility {
                 }
             }
             if own.is_empty() && hf.kind != HostKind::PlainGit {
-                c.push("not linked to an account on this host".into());
+                if self
+                    .gate
+                    .as_deref()
+                    .is_some_and(|g| g.linking(&pid, h, wall))
+                {
+                    c.push(LINKING.into());
+                } else {
+                    c.push("not linked to an account on this host".into());
+                }
             }
             if hf.lossy
                 || own
@@ -1277,7 +1300,7 @@ impl Visibility for SyncedVisibility {
                 c.push("tags hidden until the index catches up".into());
             }
             if !c.is_empty() {
-                wait_only &= c.len() == 1 && c[0] == NOT_PROBED;
+                wait_only &= c.iter().all(|x| x == NOT_PROBED || x == LINKING);
                 hint.push(format!("host {h}: {}", c.join(", ")));
             }
         }

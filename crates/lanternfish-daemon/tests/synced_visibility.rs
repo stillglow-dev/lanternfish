@@ -1385,6 +1385,69 @@ mod idp {
         assert!(v.view(&p("oidc:mallory"), &s).unwrap().ref_ids().is_empty());
     }
 
+    /// The first answer after a first sign-in: the token asserts an
+    /// account the link writer has not committed yet. The host still grants
+    /// nothing (fail closed), but the note says the link is being made, not
+    /// that there is none, and the condition clears with time alone. The
+    /// note depends only on the caller's own token and the clock: an account
+    /// another principal holds (the writer will refuse it) reads the same as
+    /// a free one. Past a short window, or for a token that asserts nothing,
+    /// it is "not linked" again, as before.
+    #[test]
+    fn a_first_sign_in_says_linking_until_the_link_is_committed() {
+        let _log = log_sink::shared();
+        let w = World::with_hosts(&[("ga", HostKind::Gitea)]);
+        let (_k, s) = setup(&w);
+        let a = asserted();
+        let v = w.vis().with_idp_gate(a.clone());
+        let linking = "host ga: linking to an account on this host";
+
+        says(&a, ALICE, Some("7"), 100.0);
+        let r = v.view(&p(ALICE), &s).unwrap();
+        assert!(r.ref_ids().is_empty(), "visible before the commit");
+        assert_eq!(hint(&r), linking);
+        assert!(r.perm_stale().is_some_and(|d| d.wait_only));
+
+        // Another principal claims the same account (the writer refuses
+        // it), a third a free one: the same words.
+        says(&a, "oidc:mallory", Some("7"), 100.0);
+        says(&a, "oidc:carol", Some("99"), 100.0);
+        let m = v.view(&p("oidc:mallory"), &s).unwrap();
+        let c = v.view(&p("oidc:carol"), &s).unwrap();
+        assert_eq!(hint(&m), linking);
+        assert_eq!(hint(&m), hint(&c));
+        assert_eq!(m.ref_ids(), c.ref_ids());
+
+        // A token without the claim: not linked, as before.
+        says(&a, "oidc:dave", None, 100.0);
+        assert!(hint(&v.view(&p("oidc:dave"), &s).unwrap()).contains("not linked"));
+
+        // Committed: visible, no condition left on the host.
+        w.mem.link_idp(ALICE, &hid("ga"), "7", at(86_400));
+        let r = v.view(&p(ALICE), &s).unwrap();
+        assert_eq!(names(&r, &s), ["ga/r@refs/heads/main"]);
+        assert_eq!(hint(&r), "");
+
+        // A newer token naming the same account does not restart the
+        // window; past it, a link never committed reads as not linked.
+        w.clock.advance(Duration::from_secs(61));
+        says(&a, "oidc:mallory", Some("7"), 160.0);
+        let m = v.view(&p("oidc:mallory"), &s).unwrap();
+        assert!(m.ref_ids().is_empty());
+        assert!(hint(&m).contains("not linked"), "{}", hint(&m));
+        // A newer token naming another account starts a new window.
+        let mut acc = BTreeMap::new();
+        acc.insert(hid("ga"), Some("98".to_string()));
+        a.record(
+            "oidc:carol",
+            &acc,
+            161.0,
+            (T0 + 3600) as f64,
+            (T0 + 61) as f64,
+        );
+        assert_eq!(hint(&v.view(&p("oidc:carol"), &s).unwrap()), linking);
+    }
+
     /// The only grant path is a group of the IdP-linked account: masking
     /// the link must drop the group too.
     #[test]
