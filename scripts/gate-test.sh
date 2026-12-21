@@ -104,6 +104,80 @@ rc=$?
 out="$(cat "$TMP/out")"
 check "a lane that merged main is not stale" 1 "$rc" "$out" "^GATE FAIL "
 
+# ---- a fresh pass on its way to main, with each kind of `stat`. GNU stat
+# takes -f for a file system: given BSD's `-f %m FILE` it prints a report
+# and fails. The gate must read the time with either, and one it cannot
+# read must not let the run start as if nothing had passed.
+mkdir "$TMP/stat-gnu" "$TMP/stat-bsd" "$TMP/stat-none"
+cat >"$TMP/mtime.py" <<'EOF'
+import os, sys
+print(int(os.stat(sys.argv[1]).st_mtime))
+EOF
+cat >"$TMP/stat-gnu/stat" <<EOF
+#!/bin/sh
+case "\$1 \$2" in
+  "-c %Y") exec python3 -I "$TMP/mtime.py" "\$3" ;;
+  "-f "*) printf '  File: "%s"\n    ID: 0 Namelen: 255 Type: ext2/ext3\n' "\$3" ;;
+esac
+echo "stat: cannot read file system information for '\$2': No such file or directory" >&2
+exit 1
+EOF
+cat >"$TMP/stat-bsd/stat" <<EOF
+#!/bin/sh
+[ "\$1 \$2" = "-f %m" ] && exec python3 -I "$TMP/mtime.py" "\$3"
+echo "stat: illegal option -- c" >&2
+exit 1
+EOF
+printf '#!/bin/sh\necho "?"\n' >"$TMP/stat-none/stat"
+chmod +x "$TMP"/stat-*/stat
+PASSED="$(git rev-parse HEAD)"
+MAIN_WAS="$(git rev-parse main)"
+git checkout -q -b sibling main
+commit sibling
+SIBLING="$(git rev-parse HEAD)"
+fresh_pass() { # the newest verdict is a pass of $PASSED
+  rm -f "$LF_GATE_DIR/results/$SIBLING"
+  echo "GATE PASS $PASSED [for the test]" >"$LF_GATE_DIR/results/$PASSED"
+}
+for kind in gnu bsd none; do
+  fresh_pass
+  : >"$TMP/out" # or the loop below could read the run before
+  PATH="$TMP/stat-$kind:$PATH" LF_GATE_FF_GRACE_S=120 bash "$GATE" "$SIBLING" >"$TMP/out" 2>&1 &
+  RUN=$!
+  # The merge comes once the run says that it waits, or never.
+  while kill -0 "$RUN" 2>/dev/null; do
+    if grep -q 'is not on main yet' "$TMP/out"; then
+      git branch -q -f main "$PASSED"
+      break
+    fi
+    sleep 0.2
+  done
+  wait "$RUN"
+  rc=$?
+  check "$kind stat: a run waits for the fresh pass, and is stale once it is merged" 76 "$rc" "$(cat "$TMP/out")" "^GATE STALE "
+  git branch -q -f main "$MAIN_WAS"
+done
+# The wait for a pass of unknown age ends too.
+fresh_pass
+PATH="$TMP/stat-none:$PATH" LF_GATE_FF_GRACE_S=3 bash "$GATE" "$SIBLING" >"$TMP/out" 2>&1
+rc=$?
+out="$(cat "$TMP/out")"
+check "a pass of unreadable age is waited for" 1 "$rc" "$out" "is not on main yet"
+check "and for no longer than the grace" 1 "$rc" "$out" "^GATE FAIL "
+for kind in gnu bsd; do
+  fresh_pass
+  touch -t 202001010000 "$LF_GATE_DIR/results/$PASSED"
+  PATH="$TMP/stat-$kind:$PATH" LF_GATE_FF_GRACE_S=20 bash "$GATE" "$SIBLING" >"$TMP/out" 2>&1
+  rc=$?
+  if [ "$rc" -eq 1 ] && ! grep -q -e 'is not on main yet' -e 'unbound variable' "$TMP/out"; then
+    echo "ok   $kind stat: an old pass is not waited for"
+  else
+    echo "FAIL $kind stat: an old pass (exit $rc), output:"
+    sed 's/^/    /' "$TMP/out"
+    FAILS=$((FAILS + 1))
+  fi
+done
+
 # ---- the plan: the slow set and the docs re-check, read from --plan in a
 # throwaway workspace with the two crates the slow set names.
 rm -rf "$LF_GATE_DIR"
