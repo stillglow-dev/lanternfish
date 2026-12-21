@@ -989,8 +989,8 @@ fn gitea_user_ids(mut s: PermSnapshot, hs: &HostSync, acct: &str, login: &str) -
 
 /// Every account a user round covers on `hs`'s host, read from the store
 /// at each round (R124 B1): the config's links, and the store's links of
-/// the host ([`Store::linked_accounts`]: operator rows, which include the
-/// active enrolled links reconcile keeps there, and unexpired IdP links,
+/// the host ([`Store::linked_accounts`]: operator rows, which `principal add`
+/// writes (the active enrolled links) and reconcile keeps, and unexpired IdP links,
 /// GL§7.8). `HostSync::links` alone is the config at start, so a member
 /// enrolled with `principal add` would never be probed. A config link that
 /// supersedes an enrolled one is the same account; a revoked or expired
