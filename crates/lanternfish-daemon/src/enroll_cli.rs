@@ -486,41 +486,50 @@ pub fn add_with(
         ],
     );
     token_line(&target, &token, out, err)?;
-    // The wait is the host's next round that evaluates the account: the
-    // user round, but on Azure DevOps (no user-centric source) the repo
-    // sweep. The longest of the linked hosts.
-    let wait_s = links
-        .iter()
-        .map(|(h, _)| {
-            let ado = cfg
-                .host(h.as_str())
-                .and_then(|c| c.host_kind())
-                .is_some_and(|k| {
-                    matches!(
-                        k,
-                        lanternfish_scm::caps::HostKind::AdoServices
-                            | lanternfish_scm::caps::HostKind::AdoServer
-                    )
-                });
-            if ado {
-                cfg.perms.repo_sweep_interval_s
-            } else {
-                cfg.perms.user_sync_interval_s
-            }
-        })
-        .max()
-        .unwrap_or(cfg.perms.user_sync_interval_s);
+    let user_min = cfg.perms.user_sync_interval_s.div_ceil(60);
+    let when = match round_wait_s(cfg, &links) {
+        Some(wait_s) => format!(
+            "{id} sees results after its first user round on each linked host (about {} min).",
+            wait_s.div_ceil(60)
+        ),
+        None => format!(
+            "{id} is probed at the sync loop's next tick on each linked host, within seconds \
+             (later while a permission round runs; at the next user round, about {user_min} \
+             min, if the probe fails)."
+        ),
+    };
     writeln!(
         err,
-        "{id} sees results after its first user round on each linked host (about {} min). \
-         Until then its answers are incomplete: perm_stale, \"{}\" (lfrg --why shows it). \
-         Expires {}.",
-        wait_s.div_ceil(60),
+        "{when} Until then its answers are incomplete: perm_stale, \"{}\" (lfrg --why shows \
+         it). Expires {}.",
         crate::visibility::NOT_PROBED,
         ms_date(expires_at - 1)
     )?;
     warn_expiring(cfg, &st.enrolled()?, err, now.0);
     Ok(())
+}
+
+/// How long until every one of `links` is first probed, when some link
+/// waits for a round: the host's next round that evaluates the account
+/// (the user round, but on Azure DevOps, which has no user-centric source,
+/// the repo sweep), the longest of the linked hosts. `None` when every link
+/// is probed at the sync loop's next tick: a GitLab account (the link is
+/// written with the enrolment, and the tick probes an account with no user
+/// snapshot yet with a Sudo listing).
+fn round_wait_s(cfg: &Config, links: &[(HostId, String)]) -> Option<u64> {
+    use lanternfish_scm::caps::HostKind;
+    links
+        .iter()
+        .filter_map(
+            |(h, _)| match cfg.host(h.as_str()).and_then(|c| c.host_kind()) {
+                Some(HostKind::GitLab) => None,
+                Some(HostKind::AdoServices | HostKind::AdoServer) => {
+                    Some(cfg.perms.repo_sweep_interval_s)
+                }
+                _ => Some(cfg.perms.user_sync_interval_s),
+            },
+        )
+        .max()
 }
 
 /// `principal lookup <host> <login>`: the id, login and display name the
