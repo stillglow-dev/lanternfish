@@ -207,3 +207,48 @@ fn mcp_refuses_an_answer_whose_end_cannot_be_told() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// HTTP/1.0 says where its body ends only with a `Content-Length`:
+/// taken then, refused when cut, and chunked over HTTP/1.0 (read to the
+/// close) is refused.
+#[test]
+fn http10_is_taken_only_with_a_content_length() {
+    let as10 = |b: Vec<u8>| {
+        let mut b = b;
+        b[..8].copy_from_slice(b"HTTP/1.0");
+        b
+    };
+    let page = search_page();
+    let r = search(&stub(as10(framed(&page))));
+    assert_eq!(r.code, 0, "{}", r.err());
+    assert!(r.out().contains("src/found.rs"), "{}", r.out());
+
+    let mut wrong = Vec::new();
+    for (case, bytes, want) in [
+        ("1.0 content-length, cut", as10(short(&page)), CUT),
+        (
+            "1.0 close-delimited",
+            as10(close_delimited(&page)),
+            UNFRAMED,
+        ),
+        (
+            "1.0 chunked, complete",
+            as10(chunked(&page, true)),
+            UNFRAMED,
+        ),
+    ] {
+        let r = search(&stub(bytes));
+        if r.code != 2 || !r.err().contains(want) || !r.out().is_empty() {
+            wrong.push(format!(
+                "{case}: code {} out {:?} err {:?}",
+                r.code,
+                r.out(),
+                r.err()
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+
+    let r = mcp(&stub(as10(framed(&pong()))));
+    assert!(r.out().contains("pong-from-server"), "{}", r.out());
+}
