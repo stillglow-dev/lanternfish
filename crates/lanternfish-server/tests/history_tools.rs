@@ -1742,9 +1742,12 @@ fn line_pages(core: &Core, args: &Value) -> LinePages {
     }
 }
 
+/// A named builder of a fixed line-history case.
+type CaseBuilder = (&'static str, fn(&Mini) -> LineCase);
+
 /// Every oracle case: R123's three shapes, then the generated ones.
 fn oracle_cases(mut each: impl FnMut(&str, &Mini, &LineCase)) {
-    let fixed: [(&str, fn(&Mini) -> LineCase); 3] = [
+    let fixed: [CaseBuilder; 3] = [
         ("side_same_change", shape_side_same_change),
         ("merge_keeps_side", shape_merge_keeps_side),
         ("merge_reverts_main", shape_merge_reverts_main),
