@@ -33,6 +33,9 @@ pub enum TransportError {
     Refused(String),
     /// Connection or protocol failure.
     Connection(String),
+    /// An answer refused because its end cannot be told, it ended before
+    /// its declared end, or it is too large.
+    Answer(String),
 }
 
 impl std::fmt::Display for TransportError {
@@ -40,6 +43,7 @@ impl std::fmt::Display for TransportError {
         match self {
             TransportError::Refused(s) => write!(f, "refused: {s}"),
             TransportError::Connection(s) => write!(f, "connection: {s}"),
+            TransportError::Answer(s) => f.write_str(s),
         }
     }
 }
@@ -193,6 +197,10 @@ impl Transport for HttpTransport {
                 "the server answered with a redirect ({status}); give its final URL"
             )));
         }
+        // The same framing rule as `lfrg open`: a body is whole only when
+        // its framing says so, never because the connection ended.
+        let declared = framing(method, status, resp.version(), resp.headers(), MAX_BODY)
+            .map_err(answer_error)?;
         let headers = resp
             .headers()
             .iter()
@@ -207,13 +215,38 @@ impl Transport for HttpTransport {
             .with_config()
             .limit(MAX_BODY)
             .read_to_vec()
-            .map_err(|e| TransportError::Connection(e.to_string()))?;
+            .map_err(|e| {
+                let text = e.to_string();
+                match framed_error(e, true) {
+                    f @ (FramedError::Cut | FramedError::Large) => answer_error(f),
+                    _ => TransportError::Connection(text),
+                }
+            })?;
+        if declared.is_some_and(|n| n != body.len() as u64) {
+            return Err(answer_error(FramedError::Cut));
+        }
         Ok(Reply {
             status,
             headers,
             body,
         })
     }
+}
+
+/// The [`TransportError`] for an answer the framing rule refuses.
+fn answer_error(e: FramedError) -> TransportError {
+    TransportError::Answer(
+        match e {
+            FramedError::Cut => "the server's answer ended before its declared end",
+            FramedError::Large => "the server's answer is larger than 256 MiB",
+            _ => {
+                "the server's answer does not say where it ends (HTTP/1.1 with one \
+                 Content-Length or chunked encoding is needed), so a cut answer \
+                 could not be told from a whole one"
+            }
+        }
+        .into(),
+    )
 }
 
 /// Why [`HttpTransport::request_framed`] took no answer.
