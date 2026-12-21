@@ -430,6 +430,7 @@ fn entry(r: EnrolledRow) -> Entry {
                 PrincipalKind::User
             },
             restriction: None,
+            token_expires_at: None,
         },
         token_mac: r.token_mac,
         expires_at: r.expires_at,

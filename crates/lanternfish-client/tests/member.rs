@@ -110,6 +110,56 @@ fn whoami_prints_principal_expiry_and_server() {
         vec!["GET https://s.example.test/v1/whoami".to_string()]
     );
     no_token(&r, TOK);
+    // An enrolled token's lines, byte for byte, with or without the
+    // server's `token_expires_at` (null for an enrolled token).
+    let want = "server: https://s.example.test\nprincipal: eval:jane (enrolled)\n\
+                expires: 2027-01-11 (the last day, UTC; access ends 2027-01-12T00:00:00Z)\n";
+    assert_eq!(out, want);
+    let f = fake(
+        ok(
+            json!({"principal": "eval:jane", "kind": "enrolled", "expires_at": ENDS_MS,
+                  "token_expires_at": null}),
+        ),
+        page(),
+    );
+    let r = lfrg_with(&mut sys_with(f, TOK), &["whoami"]);
+    assert_eq!(r.code, 0, "{}", r.err());
+    assert_eq!(r.out(), want);
+}
+
+/// An identity provider's access token (OIDC) has an expiry of its own,
+/// `token_expires_at`: `whoami` prints that instant, never "never", and
+/// no warning to ask the operator (the operator cannot extend it).
+#[test]
+fn whoami_shows_an_identity_provider_tokens_expiry() {
+    let f = fake(
+        ok(
+            json!({"principal": "oidc:alice", "kind": "user", "expires_at": null,
+                  "token_expires_at": ENDS_MS + 300_000}),
+        ),
+        page(),
+    );
+    let r = lfrg_with(&mut sys_with(f, STATIC), &["whoami"]);
+    assert_eq!(r.code, 0, "{}", r.err());
+    assert_eq!(
+        r.out(),
+        "server: https://s.example.test\nprincipal: oidc:alice (user)\n\
+         expires: 2027-01-12T00:05:00Z\n"
+    );
+    assert_eq!(r.err(), "");
+    // Ending within minutes is no reason to ask the operator either.
+    let soon = now_ms() + 60_000;
+    let f = fake(
+        ok(
+            json!({"principal": "oidc:alice", "kind": "user", "expires_at": null,
+                  "token_expires_at": soon}),
+        ),
+        page(),
+    );
+    let r = lfrg_with(&mut sys_with(f, STATIC), &["whoami"]);
+    assert_eq!(r.code, 0, "{}", r.err());
+    assert!(!r.out().contains("never"), "{}", r.out());
+    assert_eq!(r.err(), "");
 }
 
 #[test]
