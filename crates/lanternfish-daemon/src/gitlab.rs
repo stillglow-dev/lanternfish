@@ -1102,8 +1102,8 @@ pub fn round(
 }
 
 /// A linked account with no user snapshot yet (an IdP claim's first link at
-/// a new colleague's first sign-in, or a `principal add` since the last
-/// round) is probed at the sync loop's next tick, not at the next user
+/// a new colleague's first sign-in; also an enrolled link, which the sync
+/// role applies only as a round ends) is probed at the sync loop's next tick, not at the next user
 /// round (`perms.user_sync_interval_s` away). Runs between rounds, after the
 /// loop's credential check.
 ///

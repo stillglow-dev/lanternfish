@@ -3090,8 +3090,10 @@ fn a_refused_link_probe_grants_nothing_and_is_not_retried_every_tick() {
         got.snap
     );
     // About 100 ticks: one probe (the token's self-check and the refused
-    // Sudo, about six calls), not one per tick (hundreds).
+    // Sudo, about six calls), not one per tick (hundreds). And a probe did
+    // run: the refusal, not the absence of a probe, left no snapshot.
     assert!(got.calls <= 10, "{} host calls after the link", got.calls);
+    assert!(got.calls > 0, "no probe ran after the link");
     assert_eq!(got.sweeps.0, got.sweeps.1);
     let facts = f
         .store
