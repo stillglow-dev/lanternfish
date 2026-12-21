@@ -375,6 +375,31 @@ fn setup_reads_the_slice_one_whoami_shape() {
     }
 }
 
+/// A token the identity provider issued (the server's `token_expires_at`,
+/// `expires_at` null) is not "no expiry": setup prints its instant as
+/// `lfrg whoami` does for a token file. A pinned config takes its token
+/// only from a file, so there is no sign-in to renew it.
+#[test]
+fn setup_shows_an_identity_provider_tokens_expiry() {
+    let c = self_signed(&["127.0.0.1", "localhost"], false);
+    let srv = tls_server(
+        server_config(vec![c.der.clone()], c.key.clone_key()),
+        stub_whoami(
+            200,
+            json!({"principal": "oidc:alice", "kind": "user", "expires_at": null,
+                   "token_expires_at": 1_799_712_300_000u64}),
+        ),
+    );
+    let (_dir, mut sys) = home();
+    let r = lfrg_with(&mut sys, &["setup", &bundle(srv.port, &pin_of(&c), TOK)]);
+    assert_eq!(r.code, 0, "{}", r.err());
+    let out = r.out();
+    assert!(
+        out.contains("lfrg: signed in as oidc:alice (user), expires 2027-01-12T00:05:00Z\n"),
+        "{out}"
+    );
+}
+
 #[test]
 fn setup_writes_0600_and_prints_agent_line() {
     let c = self_signed(&["127.0.0.1", "localhost"], false);

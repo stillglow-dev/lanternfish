@@ -14,9 +14,11 @@
 //! **An identity provider's token** (OIDC) has no end of access the
 //! operator set, but the access token itself expires, often in minutes:
 //! the server gives that instant as `token_expires_at` (the verified `exp`
-//! claim). `whoami` prints it, and with a saved `lfrg login` says whether
-//! lfrg renews it (a refresh token) or the sign-in must be repeated. No
-//! warning: the operator cannot extend it.
+//! claim). `whoami` and `setup` print it, and with a saved `lfrg login`
+//! say whether lfrg renews it (a refresh token) or the sign-in must be
+//! repeated. The search footer asks the server only for an enrolled
+//! token; for a saved sign-in it prints the expiry the login saved, in
+//! the same words. No warning: the operator cannot extend it.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -139,6 +141,32 @@ pub fn last_day(ms: u64) -> String {
     rfc3339_ms(ms.saturating_sub(1))[..10].to_string()
 }
 
+/// A token's own expiry (unix ms) as `whoami`, `setup` and the search
+/// footer print it: the instant and, for a saved sign-in, whether lfrg
+/// renews it or the sign-in must be repeated.
+fn token_expiry(ms: u64, source: &Source) -> String {
+    let at = rfc3339_ms(ms);
+    match source {
+        Source::Saved(s) if s.refresh_token.is_some() => format!("{at} (renewed automatically)"),
+        Source::Saved(_) => format!("{at} (then run `lfrg login` again)"),
+        Source::Static => at,
+    }
+}
+
+/// The footer's part for a saved sign-in: ` · expires …` from the expiry
+/// the login saved (no request); empty when it saved none.
+fn saved_footer(source: &Source) -> String {
+    match source {
+        Source::Saved(s) => s.expires_at.map_or_else(String::new, |secs| {
+            format!(
+                " · expires {}",
+                token_expiry(secs.saturating_mul(1000), source)
+            )
+        }),
+        Source::Static => String::new(),
+    }
+}
+
 impl Whoami {
     /// The expiry for `setup` and `whoami`: the date and the instant, or
     /// `never`; `None` when the server gave none it could say.
@@ -158,19 +186,17 @@ impl Whoami {
     /// principal's expiry when the server gives one ([`Self::expiry_long`],
     /// unchanged), else the token's own instant and, for a saved sign-in,
     /// whether lfrg renews it; `never` only when neither expires.
-    fn expiry_for(&self, source: &Source) -> String {
+    pub(crate) fn expiry_for(&self, source: &Source) -> String {
         let principal_ends = self.expires_ms.is_some() || self.expires_text.is_some();
         let Some(ms) = self.token_expires_ms.filter(|_| !principal_ends) else {
             return self.expiry_long();
         };
-        let at = rfc3339_ms(ms);
-        match source {
-            Source::Saved(s) if s.refresh_token.is_some() => {
-                format!("{at} (renewed automatically)")
-            }
-            Source::Saved(_) => format!("{at} (then run `lfrg login` again)"),
-            Source::Static => at,
-        }
+        token_expiry(ms, source)
+    }
+
+    /// Whether the server gave any expiry: the principal's or the token's.
+    pub(crate) fn expires(&self) -> bool {
+        self.expires_ms.is_some() || self.expires_text.is_some() || self.token_expires_ms.is_some()
     }
 
     /// The footer's part: ` · as P, expires DATE` (unescaped: the footer
@@ -212,7 +238,11 @@ impl Whoami {
 /// `whoami` and return the footer's suffix, printing the expiry warning
 /// (a line before the footer, which stays the last `lfrg:` line). Any
 /// failure is silent and changes nothing: the answer is the search's.
-/// The suffix is not escaped; the caller escapes the whole footer.
+/// With a saved sign-in (`lfrg login`), the access token's expiry the
+/// login saved, worded as `whoami` words it, without a request; any other
+/// token: nothing (lfrg holds no expiry for it, and a request per search
+/// only for that is not worth it). The suffix is not escaped; the caller
+/// escapes the whole footer.
 pub(crate) fn footer_suffix(
     sys: &mut dyn Sys,
     t: &dyn Transport,
@@ -222,7 +252,7 @@ pub(crate) fn footer_suffix(
     esc: &Escaper,
 ) -> String {
     if !auth::is_enrolled(token) {
-        return String::new();
+        return saved_footer(source);
     }
     let Ok(w) = fetch(t, server, token, source) else {
         return String::new();
