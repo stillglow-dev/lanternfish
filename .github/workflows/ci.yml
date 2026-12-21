@@ -58,6 +58,10 @@ jobs:
         with:
           tool: cargo-nextest
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: crates of every platform, for the licence check
+        # It reads the whole dependency graph offline; the build fetches only
+        # the crates of this platform.
+        run: cargo fetch --locked
       - name: tools the product defaults resolve (git >= 2.46, rg, ggrep under /opt/homebrew/bin)
         run: bash scripts/cloud-setup.sh
       - name: git identity for the gate's worktree

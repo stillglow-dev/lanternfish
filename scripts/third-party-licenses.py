@@ -21,8 +21,10 @@ release targets (x86_64 and aarch64 Linux), the same command
 `ops/release/build-inner.sh` runs; that script refuses to build if a crate
 it links is missing from THIRD-PARTY-LICENSES.md. Licence fields and
 sources come from `cargo metadata`. Everything runs `--locked --offline`:
-the crate sources must already be in the local cargo registry (any
-`cargo build` or `cargo fetch` puts them there). Nothing is sent anywhere.
+the crate sources must already be in the local cargo registry, those of
+every platform, because `cargo metadata` reads the whole dependency graph.
+`cargo fetch --locked` puts them there; a `cargo build` fetches only the
+crates of its own platform. Nothing is sent anywhere.
 
 Re-run after any change to Cargo.lock and commit the two files.
 
