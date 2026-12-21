@@ -48,7 +48,9 @@ impl std::fmt::Display for TransportError {
     }
 }
 
-/// Sends one request.
+/// Sends one request. A server that was reached but whose answer is not
+/// taken (its end cannot be told, it was cut, or it is malformed) gives
+/// [`TransportError::Answer`].
 pub trait Transport: std::fmt::Debug {
     /// Send `method url` with `headers` and `body`.
     fn request(
@@ -228,9 +230,15 @@ impl Transport for HttpTransport {
                 let text = e.to_string();
                 match framed_error(e, true) {
                     f @ (FramedError::Cut | FramedError::Large) => answer_error(f),
+                    // The head was read, so a protocol error here (a bad
+                    // chunk header) is about the server's answer.
+                    FramedError::Malformed => TransportError::Answer(
+                        "the server's answer is not well-formed HTTP, so it was not taken".into(),
+                    ),
                     _ => TransportError::Connection(text),
                 }
             })?;
+        // Unreachable under the current ureq (a cut body raises EOF first); kept as a guard.
         if declared.is_some_and(|n| n != body.len() as u64) {
             return Err(answer_error(FramedError::Cut));
         }
@@ -284,7 +292,8 @@ impl HttpTransport {
     /// One exchange for `lfrg open`: a 3xx answer is returned, not
     /// refused, and an answer is returned only when its body provably
     /// ended where its framing says, and is at most `max_body` bytes.
-    /// Everything else uses [`Transport::request`], which is unchanged.
+    /// Everything else uses [`Transport::request`], which applies the same
+    /// framing rule but also takes HTTP/1.0 with one Content-Length.
     pub fn request_framed(
         &self,
         method: &str,

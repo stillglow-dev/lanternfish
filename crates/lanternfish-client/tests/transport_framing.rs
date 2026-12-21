@@ -15,6 +15,7 @@ use support::*;
 
 const UNFRAMED: &str = "does not say where it ends";
 const CUT: &str = "ended before its declared end";
+const MALFORMED: &str = "not well-formed HTTP";
 
 /// Reads one whole request (head and `content-length` body) from `s`.
 fn read_request(s: &mut TcpStream) {
@@ -104,6 +105,16 @@ fn short(body: &[u8]) -> Vec<u8> {
     b
 }
 
+/// A chunked answer whose chunk header is not a hex length.
+fn bad_chunk(body: &[u8]) -> Vec<u8> {
+    let mut b =
+        b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\nzz\r\n"
+            .to_vec();
+    b.extend_from_slice(body);
+    b.extend_from_slice(b"\r\n0\r\n\r\n");
+    b
+}
+
 fn search_page() -> Vec<u8> {
     env(vec![row("src/found.rs")], true, None, vec![], None)
         .to_string()
@@ -138,6 +149,7 @@ fn search_refuses_an_answer_whose_end_cannot_be_told() {
         ),
         ("content-length, cut", short(&page[..page.len() - 1]), CUT),
         ("chunked, no last chunk", chunked(&page, false), CUT),
+        ("chunked, bad chunk header", bad_chunk(&page), MALFORMED),
     ];
     let mut wrong = Vec::new();
     for (case, bytes, want) in cases {
@@ -191,17 +203,26 @@ fn mcp_refuses_an_answer_whose_end_cannot_be_told() {
         ("close-delimited, complete", close_delimited(&p), UNFRAMED),
         ("content-length, cut", short(&p), CUT),
         ("chunked, no last chunk", chunked(&p, false), CUT),
+        ("chunked, bad chunk header", bad_chunk(&p), MALFORMED),
     ];
     let mut wrong = Vec::new();
     for (case, bytes, want) in cases {
         let r = mcp(&stub(bytes));
         let out = r.out();
-        if r.code != 0
-            || out.contains("pong-from-server")
-            || !out.contains("\"id\":7")
-            || !out.contains("\"error\"")
-            || !out.contains(want)
-        {
+        // The server was reached: an internal error (-32603) for the
+        // request's own id, never "cannot reach the server" (-32000).
+        let v: Option<serde_json::Value> = out
+            .lines()
+            .next()
+            .and_then(|l| serde_json::from_str(l).ok());
+        let ok = v.as_ref().is_some_and(|v| {
+            v["id"] == json!(7)
+                && v["error"]["code"] == json!(-32603)
+                && v["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains(want))
+        });
+        if r.code != 0 || out.contains("pong-from-server") || out.lines().count() != 1 || !ok {
             wrong.push(format!("{case}: code {} out {out:?}", r.code));
         }
     }
