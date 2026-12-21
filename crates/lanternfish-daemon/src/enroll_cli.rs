@@ -487,17 +487,41 @@ pub fn add_with(
     );
     token_line(&target, &token, out, err)?;
     let user_min = cfg.perms.user_sync_interval_s.div_ceil(60);
-    let when = match round_wait_s(cfg, &links) {
-        Some(wait_s) => format!(
-            "{id} sees results after its first user round on each linked host (about {} min).",
-            wait_s.div_ceil(60)
-        ),
-        None => format!(
-            "{id} is probed at the sync loop's next tick on each linked host, within seconds \
-             (later while a permission round runs; at the next user round, about {user_min} \
-             min, if the probe fails)."
-        ),
+    // A Bitbucket Cloud host with no perms identity never runs a permission
+    // round (the sync's `no_perms_identity` warning) and the tick never
+    // probes on it: no wait applies there, and none is promised.
+    let (idle, live): (Vec<_>, Vec<_>) = links
+        .iter()
+        .cloned()
+        .partition(|(h, _)| bbc_without_perms(cfg, h));
+    let live_when = if live.is_empty() {
+        None
+    } else {
+        Some(match round_wait_s(cfg, &live) {
+            Some(wait_s) => format!(
+                "{id} sees results after its first user round on each linked host (about {} min).",
+                wait_s.div_ceil(60)
+            ),
+            None => format!(
+                "{id} is probed at the sync loop's next tick on each linked host, within seconds \
+                 (later while a permission round runs; at the next user round, about {user_min} \
+                 min, if the probe fails)."
+            ),
+        })
     };
+    let idle_when = (!idle.is_empty()).then(|| {
+        let hosts: Vec<String> = idle.iter().map(|(h, _)| h.to_string()).collect();
+        format!(
+            "{id} is not probed on host {}: it has no perms identity, so no permission round \
+             runs there and its answers stay incomplete until one is configured.",
+            hosts.join(", ")
+        )
+    });
+    let when = [live_when, idle_when]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ");
     writeln!(
         err,
         "{when} Until then its answers are incomplete: perm_stale, \"{}\" (lfrg --why shows \
@@ -507,6 +531,14 @@ pub fn add_with(
     )?;
     warn_expiring(cfg, &st.enrolled()?, err, now.0);
     Ok(())
+}
+
+/// A Bitbucket Cloud host whose config has no perms identity (`sync_identity`):
+/// its sync runs no permission round and the tick probes nothing.
+fn bbc_without_perms(cfg: &Config, h: &HostId) -> bool {
+    use lanternfish_scm::caps::HostKind;
+    cfg.host(h.as_str())
+        .is_some_and(|c| c.host_kind() == Some(HostKind::Bbc) && c.sync_identity.is_none())
 }
 
 /// How long until every one of `links` is first probed, when some link

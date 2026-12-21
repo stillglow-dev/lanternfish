@@ -337,7 +337,7 @@ fn answer(c: &Core, tool: &str, args: &Value) -> Value {
 }
 
 /// Snapshot and cursor tokens replaced by their first-appearance index
-/// (a cursor is sealed with a key of its own core).
+/// (a cursor is random on every call, so two runs never agree on its bytes).
 fn normalize(answers: &[Value]) -> Vec<String> {
     let mut seen: HashMap<String, usize> = HashMap::new();
     answers
@@ -528,7 +528,9 @@ fn battery(w: &World, dir: &Path, name: &str, cl: &[Value]) -> Vec<Value> {
             for args in set_calls() {
                 out.push(answer(&c, "search_sets", &args));
             }
-            out.extend(set_pages(&c, &set_calls()[0]));
+            for args in set_calls() {
+                out.extend(set_pages(&c, &args));
+            }
         }
     }
     out

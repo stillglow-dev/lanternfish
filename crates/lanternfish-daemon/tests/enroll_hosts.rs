@@ -1038,6 +1038,34 @@ fn add_note_for_bitbucket_cloud_depends_on_the_delegated_token() {
     assert!(!err.contains("next tick"), "{err}");
 }
 
+/// A Bitbucket Cloud host with no perms identity runs no permission round
+/// and is never probed, so the note must not promise a tick.
+#[test]
+fn add_note_for_bitbucket_cloud_without_a_perms_identity_promises_no_probe() {
+    let _log = log_sink::shared();
+    let acct = "{b0000000-0000-4000-8000-0000000000b1}";
+    let mut w = world();
+    for h in w.cfg.hosts.iter_mut().filter(|h| h.id == "bbc") {
+        h.sync_identity = None;
+    }
+    let hosts = Hosts::new();
+    let r = add(
+        &w,
+        &hosts,
+        AddArgs {
+            links: vec![format!("bbc={acct}")],
+            no_host_check: true,
+            ..args("jane")
+        },
+        true,
+    );
+    r.res.as_ref().unwrap();
+    assert!(r.err.contains("no perms identity"), "{}", r.err);
+    assert!(r.err.contains("no permission round"), "{}", r.err);
+    assert!(!r.err.contains("next tick"), "{}", r.err);
+    assert!(!r.err.contains("first user round"), "{}", r.err);
+}
+
 /// A9 and slice-2 N2: everything that can be checked locally is checked
 /// before the host is asked or the operator is: a bad or past `--until`, a
 /// bad or reused name, a key id that differs from the store's.

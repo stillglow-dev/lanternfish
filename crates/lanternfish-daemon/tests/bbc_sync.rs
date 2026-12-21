@@ -2154,24 +2154,71 @@ fn an_enrolled_tokenless_account_is_probed_at_the_next_tick() {
     assert!(enrolled_link::probed(&f.store, "carol", "bbc"));
 }
 
-/// Fail closed: an enrolment revoked before the tick is not probed.
+/// Fail closed: an enrolment revoked before the tick is not probed. The
+/// real sync loop runs one round; a second account is enrolled after it
+/// and probed at the next tick (so the tick's top-up has run), while the
+/// revoked one, enrolled and revoked before the loop started, is not.
 #[test]
 fn a_revoked_enrolment_is_not_topped_up() {
     let _log = log_sink::shared();
-    use lanternfish_daemon::engine::bbc_tokenless_top_up;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Instant;
     let mut f = fx();
     *f.swap.0.lock().unwrap() = Arc::new(replay_with(tools_row));
-    f.setup();
+    let cfg = check(&config_text(f._dir.path())).unwrap();
+    let key = enrolled_link::key();
     let (carol, owner) = (uuid_of("accounts", "carol"), uuid_of("accounts", "owner"));
-    enroll_add_only(&mut f.store, "carol", &carol);
     enroll_add_only(&mut f.store, "owner", &owner);
     assert!(
         f.store
-            .enroll_revoke("eval:owner", &enrolled_link::key(), UnixMillis::now())
+            .enroll_revoke("eval:owner", &key, UnixMillis::now())
             .unwrap()
     );
-    assert_eq!(bbc_tokenless_top_up(&mut f.store, &f.hs).unwrap(), 1);
-    assert!(enrolled_link::user_snap(&f.store, "bbc", &carol).is_some());
+    let stop = AtomicBool::new(false);
+    let rounds = AtomicUsize::new(0);
+    let seen = Mutex::new(None);
+    let store_path = f.store_path.clone();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut st = Store::open(&store_path).unwrap();
+            let t0 = Instant::now();
+            while rounds.load(Ordering::SeqCst) == 0 && t0.elapsed() < Duration::from_secs(60) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if rounds.load(Ordering::SeqCst) > 0 {
+                enroll_add_only(&mut st, "carol", &carol);
+                let t1 = Instant::now();
+                while t1.elapsed() < Duration::from_secs(10) {
+                    if let Some(c) = enrolled_link::user_snap(&st, "bbc", &carol) {
+                        *seen.lock().unwrap() = Some(c);
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            stop.store(true, Ordering::SeqCst);
+        });
+        let after = |st: &mut Store| {
+            identity::apply_with(st, &cfg, &NoResolver, Some(&key), UnixMillis::now())?;
+            rounds.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        lanternfish_daemon::sync::run_host(
+            &f.hs,
+            &store_path,
+            &Default::default(),
+            &stop,
+            Duration::from_millis(20),
+            Duration::from_secs(3600),
+            &after,
+        )
+        .unwrap();
+    });
+    assert_eq!(rounds.load(Ordering::SeqCst), 1, "one round only");
+    assert!(
+        seen.into_inner().unwrap().is_some(),
+        "the enrolled account was probed at the tick"
+    );
     assert!(
         enrolled_link::user_snap(&f.store, "bbc", &owner).is_none(),
         "a revoked enrolment was probed"
