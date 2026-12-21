@@ -384,3 +384,33 @@ impl IndexSnapshot for Planted {
         self.0.provenance()
     }
 }
+
+/// `repo:` filters scope the stored counts: the scope a search builds
+/// drops a repository its filters exclude before any count is read, so a
+/// negated filter removes that repository's entries, a positive one keeps
+/// only its own, and a repository with no stored counts lists none. Only
+/// the counts of the refs left in that (visible) scope are disclosed.
+#[test]
+fn stored_counts_follow_repo_filters() {
+    let core = core();
+    let edge: Counts = expected()
+        .iter()
+        .filter(|((repo, _), _)| repo == "fixtures/edge")
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    assert!(!edge.is_empty());
+    assert!(expected().keys().all(|(repo, _)| repo == "fixtures/edge"));
+    let counts = |filter: &str| {
+        let v = search(
+            &core,
+            json!({"query": format!("{filter} zzz_r146_no_such_token"),
+                   "syntax": "zoekt", "refs": ["refs/**"], "k": null}),
+        );
+        assert!(v.get("skipped_hint").is_none(), "{filter}: {v}");
+        path_only(&v)
+    };
+    assert_eq!(counts(""), edge);
+    assert_eq!(counts("repo:^fixtures/edge$"), edge);
+    assert_eq!(counts("-repo:^fixtures/edge$"), Counts::new());
+    assert_eq!(counts("repo:^fixtures/alpha$"), Counts::new());
+}
