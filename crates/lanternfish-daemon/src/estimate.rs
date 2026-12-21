@@ -22,6 +22,14 @@
 //! disclosed, never filled in: a total with an unknown part is printed as
 //! "at least" its known part. The constants are the code's own (the
 //! adapter's limits, the scheduler, the sweep's page size), never copies.
+//!
+//! Once mirrors exist (after the first fetch), [`mirror_content`] measures
+//! the index's content from them instead: the unique blobs of the kept
+//! refs' tip trees under the configured content rules, by the walk the
+//! index build runs, so it equals the `content.bin` a build would write
+//! (`tests/estimate_content.rs`). It reads the mirrors with the hardened,
+//! read-only git the indexer uses and writes nothing; the listing estimate
+//! above never calls it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -3274,6 +3282,116 @@ pub fn estimate(i: &Inputs<'_>) -> Result<Report> {
         sweep_size,
         footer: FOOTER.to_vec(),
         gate,
+    })
+}
+
+// ------------------------------------------- content, from the mirrors
+
+/// The index's content, measured from fetched mirrors: the second
+/// estimate, once a mirror exists. [`estimate`] above works from a
+/// listing before any fetch and stays as it is.
+///
+/// It counts what `content.bin` will hold: every unique blob of the kept
+/// refs' tip trees that the content rules index, at its logical size.
+/// Blobs only in history, symlinks, submodules, unsupported modes,
+/// non-UTF-8 paths, files over the cap, binaries (a NUL byte in the first
+/// 8 KiB), LFS pointers and files excluded by the operator's globs add
+/// nothing. `lanternfish.idx` (the postings and catalog) is not included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MirrorContent {
+    pub repos: u64,
+    /// Kept refs walked.
+    pub refs: u64,
+    /// Files listed in those refs' tip trees (an occurrence per ref).
+    pub files: u64,
+    /// Unique blobs whose content is indexed.
+    pub unique_blobs: u64,
+    /// Their logical bytes: the predicted size of `content.bin`.
+    pub content_bytes: u64,
+    /// The content cap the rules apply.
+    pub max_content_bytes: u64,
+    /// The binary probe: a NUL byte in this many leading bytes.
+    pub binary_probe_len: usize,
+    /// Operator globs (`always_index_content`, `never_index_content`) apply.
+    pub globs: bool,
+    /// Files not content-indexed, by reason (per occurrence).
+    pub skipped: BTreeMap<&'static str, u64>,
+}
+
+impl MirrorContent {
+    /// The estimate as text, saying what it counts.
+    pub fn text(&self) -> String {
+        let mut o = String::new();
+        let _ = writeln!(
+            o,
+            "index content (content.bin): {} bytes ({:.3} GiB) [M], {} unique blobs",
+            self.content_bytes,
+            self.content_bytes as f64 / GIB,
+            self.unique_blobs
+        );
+        let _ = writeln!(
+            o,
+            "  counts: unique blobs of the kept refs' tip trees ({} refs in {} repos, {} files), \
+             regular files only, at most {} bytes each, without a NUL byte in the first {} \
+             bytes, LFS pointers left out{}",
+            self.refs,
+            self.repos,
+            self.files,
+            self.max_content_bytes,
+            self.binary_probe_len,
+            if self.globs {
+                ", the operator's content globs applied"
+            } else {
+                ""
+            }
+        );
+        let _ = writeln!(
+            o,
+            "  not counted: blobs only in history, lanternfish.idx (postings and catalog), the \
+             mirrors, the compaction reserve"
+        );
+        if !self.skipped.is_empty() {
+            let parts: Vec<String> = self
+                .skipped
+                .iter()
+                .map(|(r, n)| format!("{r} {n}"))
+                .collect();
+            let _ = writeln!(o, "  files left out: {}", parts.join(", "));
+        }
+        o
+    }
+}
+
+/// [`MirrorContent`] of `manifest` (the kept refs, their mirrors) under
+/// `rules` (the configured content rules). Reads the mirrors with
+/// read-only git and writes nothing. A missing blob or unreadable mirror
+/// is an error, never a smaller figure.
+pub fn mirror_content(
+    manifest: &lanternfish_core::Manifest,
+    rules: &lanternfish_core::SkipRules,
+) -> Result<MirrorContent> {
+    // The walk the index build itself runs (`lanternfish_index` builds on
+    // `walk_manifest_with_trees`, whose entries and stats are these): the
+    // same occurrences, the same verdicts, each indexed blob's content
+    // counted once. So the figure is `content.bin` by construction, not a
+    // copy of the rules that could drift from them.
+    let stats = lanternfish_core::walk_manifest(manifest, rules, |_| Ok(()))
+        .context("walking the kept refs' tip trees in the mirrors")?;
+    let spec = rules.spec();
+    Ok(MirrorContent {
+        repos: stats.repos,
+        refs: stats.refs,
+        files: stats.occurrences,
+        unique_blobs: stats.unique_blobs,
+        content_bytes: stats.content_bytes,
+        max_content_bytes: spec.max_content_bytes,
+        binary_probe_len: spec.binary_probe_len,
+        globs: rules.has_globs(),
+        skipped: stats
+            .skipped
+            .into_iter()
+            .map(|(r, n)| (r.as_str(), n))
+            .collect(),
     })
 }
 
