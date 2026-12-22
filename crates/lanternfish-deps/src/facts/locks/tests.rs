@@ -1263,3 +1263,70 @@ impl Joined {
         out
     }
 }
+
+#[test]
+fn a_manifest_with_too_many_facts_is_not_read_in_full() {
+    use crate::parser::{EcosystemParser, FileKind, Limits, ParseInput, SourceFile};
+    let npm = [
+        (
+            "package.json",
+            r#"{"name":"x","dependencies":{"a":"1","b":"1"}}"#,
+        ),
+        (
+            "package-lock.json",
+            r#"{"lockfileVersion":1,"dependencies":{"a":{"version":"1.0.0"},"b":{"version":"1.0.0"}}}"#,
+        ),
+    ];
+    let index = "registry+https://github.com/rust-lang/crates.io-index";
+    let cargo_lock = format!(
+        "version = 4\n[[package]]\nname = \"a\"\nversion = \"1.0.0\"\nsource = \"{index}\"\n\
+         [[package]]\nname = \"x\"\nversion = \"0.1.0\"\ndependencies = [\"a\"]\n"
+    );
+    let cargo = [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"x\"\nversion = \"0.1.0\"\n[dependencies]\na = \"1\"\n\
+             [dev-dependencies]\na = \"1\"\n",
+        ),
+        ("Cargo.lock", &cargo_lock),
+    ];
+    let state = |parser: &dyn EcosystemParser, files: &[(&str, &str)], cap| {
+        let files: Vec<SourceFile> = files
+            .iter()
+            .map(|(path, text)| SourceFile {
+                path: (*path).into(),
+                blob_oid: format!("b-{path}"),
+                kind: if path.contains("lock") {
+                    FileKind::Lockfile
+                } else {
+                    FileKind::Manifest
+                },
+                bytes: text.as_bytes().to_vec(),
+            })
+            .collect();
+        let snapshot = crate::SnapshotId {
+            repo_id: "acme/app".into(),
+            ref_name: "refs/heads/main".into(),
+            commit: "c1".into(),
+        };
+        let out = parser.parse(&ParseInput {
+            snapshot: &snapshot,
+            files: &files,
+            gitlinks: &[],
+            superproject_url: "https://example.test/x.git",
+            limits: &Limits {
+                max_facts_per_file: cap,
+                ..Limits::DEFAULT
+            },
+        });
+        out.locks[0].modules[0].state
+    };
+    let cut = StartsState::Partial(StartsReason::ManifestNotRead);
+    for (parser, files) in [
+        (&crate::js::JsParser as &dyn EcosystemParser, &npm),
+        (&crate::gomod_cargo::GoCargoParser, &cargo),
+    ] {
+        assert_eq!(state(parser, files, 100), StartsState::Read);
+        assert_eq!(state(parser, files, 2), cut);
+    }
+}
