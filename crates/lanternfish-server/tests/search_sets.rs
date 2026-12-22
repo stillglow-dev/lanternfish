@@ -1158,6 +1158,25 @@ fn argument_errors_are_refused_before_any_run() {
             "{v}"
         );
     }
+    // A ref glob without a namespace: in `refs` the hint names what works
+    // there; in a term's `rev:` it does not name a `rev:` that is refused.
+    let v = answer(
+        &core,
+        "alice",
+        &json!({"terms": {"A": q}, "expr": "A", "refs": ["release-*"]}),
+    );
+    assert_eq!(v["err"]["error"]["code"], "invalid_ref", "{v}");
+    let hint = v["err"]["error"]["hint"].as_str().unwrap_or_default();
+    assert!(hint.contains("`refs/**` is every visible"), "{v}");
+    for rev in ["release-*", "!main", "*"] {
+        let t = json!({"query": format!("rev:{rev} x"), "syntax": "zoekt"});
+        let v = answer(&core, "alice", &json!({"terms": {"A": t}, "expr": "A"}));
+        assert_eq!(
+            v["err"]["error"]["hint"],
+            "drop the rev: term; the refs come from this tool's own arguments",
+            "{rev}: {v}"
+        );
+    }
     // R31, and R6's L3 and L4: a term of a migrated query is refused here as
     // by search_code, with the parser's hint (which gives the term back in
     // quotes), and in quotes it is text.
