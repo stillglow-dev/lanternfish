@@ -442,28 +442,35 @@ fn file_id(path: &Path) -> std::io::Result<(u64, u64)> {
 }
 
 /// Whether a `git fetch` had come to its refs, from its trace2 events: it
-/// opens the region `consume_refs` after the objects are in and before it
-/// locks the first ref. `false` when the trace cannot be read or does not
+/// enters the region `consume_refs` after the objects are in, runs `rev-list`
+/// there to check that they are connected (unless it has done so before) and
+/// then locks the refs. `false` when the trace cannot be read or does not
 /// say: a ref lock is then not known to be that fetch's.
+///
+/// What stays open: git reports nothing between that check and its first
+/// lock, nor after it has let its locks go. If it is killed in one of these
+/// moments while another process has just locked the same ref, that lock is
+/// taken for git's.
 fn came_to_refs(trace: &Path) -> bool {
-    use std::io::BufRead;
-    #[derive(Deserialize)]
-    struct Event<'a> {
-        event: &'a str,
-        label: Option<std::borrow::Cow<'a, str>>,
-    }
+    use std::io::{BufRead, Read};
     const MAX_TRACE_BYTES: u64 = 16 << 20;
     let Ok(file) = std::fs::File::open(trace) else {
         return false;
     };
-    std::io::BufReader::new(std::io::Read::take(file, MAX_TRACE_BYTES))
-        .split(b'\n')
-        .map_while(Result::ok)
-        .any(|line| {
-            serde_json::from_slice::<Event<'_>>(&line).is_ok_and(|e| {
-                e.event == "region_enter" && e.label.as_deref() == Some("consume_refs")
-            })
-        })
+    let mut at_refs = None;
+    let lines = std::io::BufReader::new(file.take(MAX_TRACE_BYTES)).split(b'\n');
+    for line in lines.map_while(Result::ok) {
+        let Ok(e) = serde_json::from_slice::<serde_json::Value>(&line) else {
+            continue;
+        };
+        match e["event"].as_str() {
+            Some("region_enter") if e["label"] == "consume_refs" => at_refs = Some(true),
+            Some("child_start") if e["argv"][1] == "rev-list" => at_refs = at_refs.and(Some(false)),
+            Some("child_exit") => at_refs = at_refs.and(Some(true)),
+            _ => {}
+        }
+    }
+    at_refs == Some(true)
 }
 
 /// The lock files that a fetch of `refs` (valid names) may take in the mirror

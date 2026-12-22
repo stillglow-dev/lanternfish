@@ -452,28 +452,35 @@ fn locks_of_refs_with_odd_names_are_removed() {
     x.next_run(&refs);
 }
 
-/// Only the event of git itself counts, not a text that quotes it.
+/// Only the events of git itself count, not a text that quotes them, and
+/// not while it still checks the objects.
 #[test]
 fn the_trace_says_whether_git_came_to_its_refs() {
+    const REFS: &str = r#"{"event":"region_enter","label":"consume_refs"}"#;
+    const CHECK: &str = r#"{"event":"child_start","argv":["git","rev-list","--objects"]}"#;
+    const OTHER: &str = r#"{"event":"child_start","argv":["git","remote-https"]}"#;
+    const EXIT: &str = r#"{"event":"child_exit","code":0}"#;
+    let quoted = format!(r#"{{"event":"start","argv":[{REFS:?}]}}"#);
     let d = tempfile::tempdir().unwrap();
     let p = d.path().join("trace");
     assert!(!super::came_to_refs(&p));
-    for (text, want) in [
-        ("", false),
-        (r#"{"event":"region_enter","label":"fetch_refs"}"#, false),
-        (r#"{"event":"region_leave","label":"consume_refs"}"#, false),
+    for (lines, want) in [
+        (&[][..], false),
+        (&[r#"{"event":"region_enter","label":"fetch_refs"}"#], false),
         (
-            r#"{"event":"start","argv":["\"event\":\"region_enter\",\"label\":\"consume_refs\""]}"#,
+            &[r#"{"event":"region_leave","label":"consume_refs"}"#],
             false,
         ),
-        (r#"{"event":"region_enter","label":"consume_re"#, false),
-        (
-            "{\"event\":\"exec\"}\nnot json \u{e9}\n{\"event\":\"region_enter\",\"label\":\"consume_refs\"}\n{\"ev",
-            true,
-        ),
+        (&[&quoted], false),
+        (&[&REFS[..40]], false),
+        (&[CHECK, EXIT], false),
+        (&[OTHER, "not json \u{e9}", REFS, r#"{"ev"#], true),
+        (&[CHECK, EXIT, REFS, OTHER], true),
+        (&[REFS, CHECK], false),
+        (&[REFS, CHECK, EXIT], true),
     ] {
-        std::fs::write(&p, text).unwrap();
-        assert_eq!(super::came_to_refs(&p), want, "{text}");
+        std::fs::write(&p, lines.join("\n")).unwrap();
+        assert_eq!(super::came_to_refs(&p), want, "{lines:?}");
     }
 }
 
