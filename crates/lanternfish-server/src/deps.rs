@@ -88,8 +88,8 @@ pub const MAX_CONCISE_BYTES: usize = 32 << 10;
 pub const DEPS_INSTRUCTIONS: &str = "\
 - The lf_deps_* tools answer package-dependency questions from a static \
 graph of the manifests and lockfiles (Maven/Gradle, npm, Go, Cargo, PyPI, \
-NuGet, Bazel, git submodules) on the refs it was built from: each repo's \
-default branch, or every pinned ref. A visible ref the graph does not cover, \
+NuGet, git submodules; Bazel files are not read) on the refs it was built \
+from: each repo's default branch, or every pinned ref. A visible ref the graph does not cover, \
 or that changed since it was built, is reported as a no_dep_graph shortfall. \
 Coordinates are ecosystem:name \
 (\"maven:com.example:widget\", \"npm:@acme/ui\", \"go:example.com/acme/lib\"). \
@@ -172,7 +172,7 @@ pub fn definitions() -> Vec<Value> {
                "inputSchema": schema, "annotations": ann(title)})
     };
     let coord = "package coordinate ecosystem:name, ecosystem one of maven, npm, go, cargo, \
-                 pypi, nuget, bazel, git-submodule (e.g. maven:com.example:widget, \
+                 pypi, nuget, git-submodule (e.g. maven:com.example:widget, \
                  npm:@acme/ui, go:example.com/acme/lib); a Go package path resolves to its \
                  module by prefix";
     let common = || {

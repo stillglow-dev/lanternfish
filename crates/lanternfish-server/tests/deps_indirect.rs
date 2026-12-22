@@ -1318,3 +1318,15 @@ fn an_exposes_claim_waits_for_indirect_packages() {
     let v = ask(Arm::Deps, "n/uv", p, d);
     assert_eq!(v.1, "not_exposed", "{v:?}");
 }
+
+/// No parser reads Bazel files (`bazel_not_read` in the graph crate), so
+/// no text names Bazel as covered.
+#[test]
+fn the_texts_do_not_claim_bazel() {
+    for d in lanternfish_server::deps::definitions() {
+        assert!(!d.to_string().to_lowercase().contains("bazel"), "{d}");
+    }
+    let t = lanternfish_server::deps::DEPS_INSTRUCTIONS;
+    assert!(t.contains("Bazel files are not read"), "{t}");
+    assert_eq!(t.matches("Bazel").count(), 1, "{t}");
+}
