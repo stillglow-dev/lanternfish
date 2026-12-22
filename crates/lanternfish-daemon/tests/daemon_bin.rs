@@ -913,3 +913,98 @@ scopes = ["read_api", "sudo", "read_repository"]
         assert!(!out.contains('{'), "{args:?}: {out}");
     }
 }
+
+/// A config with the index and the serve role and no host: its first index
+/// run publishes a generation of no repositories.
+fn deps_config(root: &Path, serve: &str, deps: &str) -> std::path::PathBuf {
+    let tokens = root.join("tokens.json");
+    private_file(&tokens, r#"{"tokens": []}"#);
+    let config = root.join("lanternfish.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+data_dir = "{data}"
+roles = ["index", "serve"]
+[serve]
+listen = "127.0.0.1:0"
+{serve}
+[ops]
+listen = "127.0.0.1:0"
+[auth]
+mode = "static"
+static_tokens = "{tokens}"
+[index]
+disk_floor_gb = 0
+{deps}
+"#,
+            data = root.join("data").display(),
+            tokens = tokens.display(),
+        ),
+    )
+    .unwrap();
+    config
+}
+
+/// `check-config` or `run`: whether it succeeded, and its stderr. Only for
+/// a `run` that must refuse to start.
+fn deps_cli(cmd: &str, config: &Path, seam: Option<&str>) -> (bool, String) {
+    let mut c = Command::new(bin());
+    c.args([cmd, "--config"])
+        .arg(config)
+        .env_remove("LANTERNFISH_TEST_DEPS")
+        .stdin(Stdio::null());
+    if let Some(v) = seam {
+        c.env("LANTERNFISH_TEST_DEPS", v);
+    }
+    let out = c.output().unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// `[deps]`: `check-config` and `run` refuse what this version cannot do
+/// and values that make no sense, and name the key.
+#[test]
+fn deps_settings_are_checked() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let root = dir.path();
+    let not_yet = "deps.enabled = true is not available in this version; leave it false";
+    for cmd in ["check-config", "run"] {
+        let c = deps_config(root, "", "[deps]\nenabled = true");
+        // Only the exact value `1` opens the exception for tests.
+        for seam in [None, Some("0"), Some("")] {
+            let (ok, err) = deps_cli(cmd, &c, seam);
+            assert!(!ok && err.contains(not_yet), "{cmd} {seam:?}: {err}");
+        }
+        for (serve, deps, want) in [
+            ("", "build_memory_mb = 511", "deps.build_memory_mb"),
+            ("", "release_files = 0", "deps.release_files"),
+            (
+                "",
+                "release_names = [\"ok/*\", \"x[\"]",
+                "deps.release_names",
+            ),
+            ("", "release_names = [\"\"]", "deps.release_names"),
+            ("", "release_name = []", "release_name"),
+            ("arm = \"search\"", "enabled = true", "[deps] enabled"),
+        ] {
+            let c = deps_config(root, serve, &format!("[deps]\n{deps}"));
+            let (ok, err) = deps_cli(cmd, &c, Some("1"));
+            assert!(!ok && err.contains(want), "{cmd} {deps}: {err}");
+        }
+    }
+    for deps in [
+        "",
+        "[deps]",
+        "[deps]\nenabled = false\nbuild_memory_mb = 512\nrelease_files = 1\nrelease_names = []",
+        "[deps]\nrelease_names = [\"release/*\"]",
+    ] {
+        let (ok, err) = deps_cli("check-config", &deps_config(root, "", deps), None);
+        assert!(ok, "{deps}: {err}");
+    }
+    let c = deps_config(root, "", "[deps]\nenabled = true");
+    let (ok, err) = deps_cli("check-config", &c, Some("1"));
+    assert!(ok, "{err}");
+}
