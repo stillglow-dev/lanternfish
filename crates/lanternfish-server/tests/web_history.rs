@@ -1139,6 +1139,58 @@ fn page_titles_hold_marks_as_plain_text() {
     }
 }
 
+/// Blame of a file whose path was not UTF-8 in an older commit: the line's
+/// tooltip and the path before the commit each say so, and an altered path
+/// names no file, so it gets no Compare link.
+#[test]
+fn blame_marks_each_altered_path_and_links_none() {
+    let a = asset_paths();
+    let p = BlameParams {
+        repo: Some("h/r".into()),
+        path: Some("new.txt".into()),
+        ..Default::default()
+    };
+    let id = |c: &str| c.repeat(40);
+    let page = |line_lossy: bool, previous_lossy: bool| {
+        let mut c = json!({"subject": "s", "author": full_person("A"),
+            "committer": full_person("C"), "boundary": false,
+            "previous": {"commit": id("b"), "path": "old\u{FFFD}.txt"}});
+        let mut line = json!({"line": 1, "commit": id("a"), "orig_line": 1,
+            "orig_path": "was\u{FFFD}.txt", "text": "x"});
+        if previous_lossy {
+            c["previous"]["path_lossy"] = json!(true);
+        }
+        if line_lossy {
+            line["orig_path_lossy"] = json!(true);
+        }
+        let mut v = full_env(json!({"repo": "h/r", "ref": "refs/heads/main",
+            "path": "new.txt", "indexed_commit": id("a"), "total_lines": 1,
+            "start_line": 1, "end_line": 1, "lines": [line], "commits": {}}));
+        v["results"]["commits"][id("a")] = c;
+        let (st, t) = render_blame(&p, Outcome::Ok(&v), 500, &a, None);
+        assert_eq!(st, 200, "{t}");
+        t
+    };
+    const SAYS: &str = "path not valid UTF-8";
+    for (line_lossy, previous_lossy) in [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let t = page(line_lossy, previous_lossy);
+        let (_, rest) = t
+            .split_once("title=\"line 1 in aaaaaaaaaaaa at was\u{FFFD}.txt")
+            .unwrap_or_else(|| panic!("no tooltip: {t}"));
+        let (tooltip, _) = rest.split_once('"').unwrap();
+        assert_eq!(tooltip.contains(SAYS), line_lossy, "{tooltip}");
+        let (_, rest) = t
+            .split_once("<span class=\"path\">old\u{FFFD}.txt</span>")
+            .unwrap_or_else(|| panic!("no path before: {t}"));
+        let (cell, _) = rest.split_once("</td>").unwrap();
+        assert_eq!(cell.contains(SAYS), previous_lossy, "{cell}");
+        assert_eq!(cell.contains(">Compare</a>"), !line_lossy, "{cell}");
+        let said = usize::from(line_lossy) + usize::from(previous_lossy);
+        assert_eq!(t.matches(SAYS).count(), said, "{t}");
+    }
+}
+
 // -------------------------------------------------------- honesty rule
 
 fn full_person(tag: &str) -> Value {
