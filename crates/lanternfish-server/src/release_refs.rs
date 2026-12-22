@@ -194,6 +194,7 @@ mod tests {
             "branch-3",
             "branch_10_2",
             "branch-10.2",
+            "branch-10-2",
             "Branch-2",
         ] {
             assert_eq!(built_in(b), Some(RefClass::Release), "{b}");
@@ -247,7 +248,15 @@ mod tests {
         }
         // Backport names that are not of the "never" form follow the other
         // rows.
-        for b in ["backport-x-to-3.x", "backport--to-3.x", "backport-3.x"] {
+        for b in [
+            "backport-x-to-3.x",
+            "backport--to-3.x",
+            "backport-3.x",
+            "backport-1-to.x",
+            "backport-1-top.x",
+            // Only ASCII letters lose their case: this K is the Kelvin sign.
+            "bac\u{212a}port-1-to-3.x",
+        ] {
             assert_eq!(built_in(b), Some(RefClass::Release), "{b}");
         }
     }
