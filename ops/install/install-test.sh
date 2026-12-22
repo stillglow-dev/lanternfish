@@ -452,7 +452,8 @@ gets() { grep -c "^GET /$1/" "$SRVLOG" || true; }
 # classic build make its steps first, then wait FD_BUILD_SLEEP.
 # FD_HOLD=PLACE: the first call that comes to PLACE makes FD_STATE/held and
 # waits there for FD_STATE/release. The places: ask (the image under the
-# build's temporary name is asked for, with its number of names), rm and
+# build's temporary name is asked for, with its number of names), inspect
+# (buildx inspect), rm and
 # rm-done (before and after an image is removed by that name).
 # FD_LATE=FILE: once FD_STATE/sent is there, an image inspect removes FILE
 # and gives what waits for that (see the "late" script) 3 s to run.
@@ -511,6 +512,7 @@ case "$*" in
     echo "github.com/docker/buildx v0.31.1 0000000" ;;
   "buildx inspect "*)
     d=${BUILDX_CONFIG:-${HOME:-/nonexistent}/.docker/buildx}; mkdir -p "$d/instances" 2>/dev/null || true
+    hold inspect
     [ "${FD_NOBUILDER:-0}" = 1 ] && { echo "ERROR: no builder \"$3\" found" >&2; exit 1; }
     printf 'Name:          %s\nDriver:        %s\n\nNodes:\nName:      %s\n' "$3" "${FD_DRIVER:-docker}" "$3" ;;
   "image ls --all --quiet --no-trunc")
@@ -2300,12 +2302,22 @@ suite_signals() {
     [ -z "$(ls -A "$TMP/t")" ] && [ -z "$(find "$H" -name '.staging.*' -o -name '.lanternfish-install.*' -o -name '*.lanternfish-new' -o -name '.current.new')" ]
   }
   # a signal just after a directory is made (the script sends it to itself
-  # there): the directory is removed
-  for x in 'lf_dk_bxcfg=$(lf_mktemp' 'lf_tmp=$(lf_mktemp' 'lf_stage_c=$(lf_mktemp' 'lf_stage_b=$(lf_mktemp' 'lf_stage_q=$(lf_mktemp'; do
+  # there), or to the process group while mktemp runs, once it has made the
+  # directory and before it has said so: the directory is removed
+  for x in 'lf_tmp=$(lf_mktemp' 'lf_stage_c=$(lf_mktemp' 'lf_stage_b=$(lf_mktemp' 'lf_stage_q=$(lf_mktemp'; do
     variant tmpd "$x" after 'kill -TERM "$$"'
     bgi tmpd alone
     wait "$n" && rc=0 || rc=$?
     truth "[$SH] TERM just after $x...: exit $rc (wanted 143), and the directory is removed" "$([ "$rc" = 143 ] && clean; echo $?)"
+    rm -rf "$TMP/t"/lanternfish-*
+  done
+  for x in "TERM 143 /t/lanternfish-" "TERM 143 /client/.staging." "INT 130 /client/.staging." "HUP 129 /client/.staging." \
+    "TERM 143 /bin/.lanternfish-install." "TERM 143 /quickstart/.staging."; do
+    read -r s w k <<<"$x"
+    variant mkt 'lf_install_main() {' after "mktemp() { case \"\$*\" in *'$k'*) /bin/sh -c 'd=\$(mktemp \"\$@\"); kill -$s 0; sleep 0.2; printf \"%s\\n\" \"\$d\"' mktemp \"\$@\" ;; *) command mktemp \"\$@\" ;; esac; }"
+    bgi mkt group
+    wait "$n" && rc=0 || rc=$?
+    truth "[$SH] $s to the group while mktemp makes $k*: exit $rc (wanted $w), and the directory is removed" "$([ "$rc" = "$w" ] && clean; echo $?)"
     rm -rf "$TMP/t"/lanternfish-*
   done
   # any signal just after a copy to be renamed into place is made (of a
@@ -2320,10 +2332,11 @@ suite_signals() {
       wait "$n" && rc=0 || rc=$?
       truth "[$SH] $s just after $k...: exit $rc (wanted $w), and the copy is removed" "$([ "$rc" = "$w" ] && [ -d "$H/.local/bin" ] && clean; echo $?)"
     done
-    # one at each rm -rf at the end of the cleanup: the run was done, and the
-    # cleanup removes everything all the same
+    # a signal as the cleanup begins, and one at each rm -rf at its end: the
+    # run was done, and the cleanup removes everything all the same
+    variant early 'lf_cleanup() {' after "kill -$s \"\$\$\""
     variant rmsig 'lf_cleanup() {' after "rm() { if [ \"\$1\" = -rf ]; then /bin/sh -c 'kill -$s \"\$\$\"; exec rm \"\$@\"' rm \"\$@\"; else command rm \"\$@\"; fi; }"
-    for k in rmsig; do
+    for k in early rmsig; do
       bgi "$k" alone
       wait "$n" && rc=0 || rc=$?
       truth "[$SH] $s in the cleanup ($k): exit $rc (wanted 0), nothing is left" "$([ "$rc" = 0 ] && clean; echo $?)"
@@ -2369,8 +2382,9 @@ suite_signals() {
       full) outf=/dev/full ;;
       tty) via=(python3 -I "$TMP/pty.py" "$TMP/hangup") ;;
     esac
-    bgi good group "$@"
+    bgi "$gs" "$gto" "$@"
   }
+  local gs=good gto=group
   noreader() { kill -KILL "$r" 2>/dev/null || true; wait "$r" 2>/dev/null || true; }
   local r
   for x in "pipe INT 130" "pipe TERM 143" "pipe HUP 129" "full TERM 143" "tty HUP 129"; do
@@ -2405,6 +2419,61 @@ suite_signals() {
   truth "[$SH] the reader of the output ends, no signal: exit $rc (wanted 141), no temporary directory or name left" \
     "$([ -e "$(E)/held" ] && [ "$rc" = 141 ] && [ -z "$(ls -A "$TMP/t")" ] && notry && nothing; echo $?)"
   rm -rf "$TMP/t"/lanternfish-*
+  # ... and that a failure's message, the one of a quick start that did not
+  # start, and one while installing are such messages too
+  gone_start pipe FD_BUILD_FAIL=other FD_HOLD=ask
+  await test -e "$(E)/held" || true
+  noreader
+  : >"$(E)/release"
+  wait "$n" && rc=0 || rc=$?
+  truth "[$SH] the reader ends, then the build's failure is said: exit $rc (wanted 141), nothing left" \
+    "$([ -e "$(E)/held" ] && [ "$rc" = 141 ] && clean && notry && nothing; echo $?)"
+  gs=ends
+  for x in 'lf_phase=install' 'if [ "$lf_rc" != 0 ]; then'; do
+    rm -f "$TMP/at.held" "$TMP/at.go"
+    if [ "$x" = lf_phase=install ]; then variant ends "$x" after "$HOLD"; else variant ends "$x" before "lf_rc=3; $HOLD"; fi
+    gone_start pipe
+    await test -e "$TMP/at.held" || true
+    noreader
+    : >"$TMP/at.go"
+    wait "$n" && rc=0 || rc=$?
+    truth "[$SH] the reader ends, then a message at $x: exit $rc (wanted 141), nothing of its own left" "$([ -e "$TMP/at.held" ] && [ "$rc" = 141 ] && clean; echo $?)"
+    [ "$x" != lf_phase=install ] ||
+      truth "[$SH] ... it stopped at that message: the client in place, no link" "$([ -d "$H/$SHARE/client/$V" ] && [ ! -L "$H/.local/bin/lfrg" ]; echo $?)"
+  done
+  # the signal that ended the reader comes a little after its end: the exit
+  # status is the signal's (the script sends it, once it has met the pipe)
+  variant ends 'lf_install_main() {' after 'sleep() { [ -z "${lf_pipe:-}" ] || kill -TERM "$$"; command sleep "$@"; }'
+  gone_start pipe FD_HOLD=ask
+  await test -e "$(E)/held" || true
+  noreader
+  : >"$(E)/release"
+  wait "$n" && rc=0 || rc=$?
+  truth "[$SH] the reader ends, then TERM: exit $rc (wanted 143), nothing left" "$([ "$rc" = 143 ] && clean && notry; echo $?)"
+  gs=good
+  # the reader is gone and the cleanup has a message first (docker is there
+  # to be stopped: the signal is the installer's alone)
+  gto=alone
+  gone_start pipe FD_BUILD_SLEEP=30
+  await test -e "$(E)/building" || true
+  noreader
+  sgn TERM
+  wait "$n" && rc=0 || rc=$?
+  truth "[$SH] output gone, TERM to the installer alone during the build: exit $rc (wanted 143), docker stopped, nothing left" \
+    "$([ "$rc" = 143 ] && clean && nobuilt && ! kill -0 "$(cat "$(E)/cli")" 2>/dev/null; echo $?)"
+  gto=group
+  # before any download, while buildx is asked for the engine's builder
+  for x in "TERM 143" "HUP 129" "INT 130"; do
+    read -r s w <<<"$x"
+    gone_start pipe FD_HOLD=inspect
+    await test -e "$(E)/held" || true
+    noreader
+    sgn "$s"
+    : >"$(E)/release"
+    wait "$n" && rc=0 || rc=$?
+    truth "[$SH] output gone, $s during buildx inspect: exit $rc (wanted $w), nothing left" "$([ -e "$(E)/held" ] && [ "$rc" = "$w" ] && clean && nothing; echo $?)"
+    rm -rf "$TMP/t"/lanternfish-*
+  done
   outf="$TMP/int.out" via=()
   # a signal to the installer alone during the check of DIR, after the
   # pull (which left its status): the check's docker is stopped and waited for

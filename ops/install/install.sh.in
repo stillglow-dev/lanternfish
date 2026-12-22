@@ -219,6 +219,24 @@ EOF
       lf_die "--port must be a number from 1024 to 65535"
   fi
 
+  # What the cleanup and a signal act on, empty until this run makes it.
+  # The rule for all of it: the traps come first; what this run is about to
+  # do is noted before the act, and that it is over only after the act (and
+  # after what is to be said of it), so that a signal in between finds it.
+  # Each directory it makes has its own variable (see lf_mktemp).
+  lf_tmp='' lf_stage_c='' lf_stage_q='' lf_stage_b=''
+  lf_phase=prepare lf_placed=''
+  lf_btag='' lf_probe='' lf_in_build=0 lf_built=0 lf_iid='' lf_gone='' lf_after=''
+  lf_base_before='' lf_pulling=0 lf_sig='' lf_bg_left=0
+  trap 'lf_cleanup' EXIT
+  trap 'lf_interrupted INT 130' INT
+  trap 'lf_interrupted TERM 143' TERM
+  trap 'lf_interrupted HUP 129' HUP
+  # The reader of the output has ended: only noted here (see lf_closed). A
+  # shell also writes there that a signal ended docker, and runs the trap
+  # for PIPE before the one for TERM: an exit here would hide the TERM.
+  trap 'lf_pipe=1' PIPE
+
   lf_find_tools
   lf_detect_target
   lf_archive=lanternfish-client-$LF_VERSION-$lf_target.tar.gz
@@ -262,50 +280,26 @@ EOF
     done
   fi
 
-  if [ "$lf_try" = 1 ]; then
-    lf_try_preflight
+  if [ "$lf_try" = 0 ] && [ "$lf_need_client" = 0 ] && [ "$lf_need_links" = 0 ] && [ "$lf_dry_run" = 0 ]; then
+    lf_say "$LF_VERSION is already installed and linked; nothing to do"
+    lf_exit 0
   fi
 
+  # Absolute: a relative TMPDIR would put a relative entry on the quick
+  # start's PATH, and one that begins with - would be read as an option.
+  if [ "$lf_try" = 1 ] || [ "$lf_dry_run" = 0 ]; then
+    lf_tmpdir=${TMPDIR:-/tmp}
+    case "$lf_tmpdir" in /*) ;; *) lf_tmpdir=./$lf_tmpdir ;; esac
+    lf_tmpdir=$(cd -P "$lf_tmpdir" 2>/dev/null && pwd -P) && lf_tmp=$(lf_mktemp "$lf_tmpdir/lanternfish-install") ||
+      lf_die "could not make a temporary directory"
+  fi
+  [ "$lf_try" = 0 ] || lf_try_preflight
   if [ "$lf_dry_run" = 1 ]; then
     lf_say "dry run: nothing downloaded, nothing written"
-    return 0
-  fi
-  if [ "$lf_try" = 0 ] && [ "$lf_need_client" = 0 ] && [ "$lf_need_links" = 0 ]; then
-    lf_say "$LF_VERSION is already installed and linked; nothing to do"
-    return 0
+    lf_exit 0
   fi
 
-  # What the cleanup and a signal act on, empty until this run makes it.
-  # The rule for all of it: what this run is about to do is noted before
-  # the act, and that it is over only after the act (and after what is to
-  # be said of it), so that a signal in between finds it.
-  # Each directory it makes has its own variable (see lf_mktemp).
-  lf_tmp='' lf_stage_c='' lf_stage_q='' lf_stage_b=''
-  lf_phase=prepare lf_placed=''
-  lf_btag='' lf_probe='' lf_in_build=0 lf_built=0 lf_iid='' lf_gone='' lf_after=''
-  lf_base_before='' lf_pulling=0 lf_sig='' lf_bg_left=0
-  trap 'lf_cleanup' EXIT
-  trap 'lf_interrupted INT 130' INT
-  trap 'lf_interrupted TERM 143' TERM
-  trap 'lf_interrupted HUP 129' HUP
-  # The reader of the output has ended: only noted here (see lf_closed). A
-  # shell also writes there that a signal ended docker, and runs the trap
-  # for PIPE before the one for TERM: an exit here would hide the TERM.
-  trap 'lf_pipe=1' PIPE
-  lf_tmpdir=${TMPDIR:-/tmp}
-  # (a path that begins with - would be read as an option)
-  case "$lf_tmpdir" in -*) lf_tmpdir=./$lf_tmpdir ;; esac
-  lf_tmp=$(lf_mktemp "$lf_tmpdir/lanternfish-install") ||
-    lf_die "could not make a temporary directory"
-  [ -d "$lf_tmp" ] && [ ! -L "$lf_tmp" ] || lf_die "temporary directory is not a directory: $lf_tmp"
-  chmod 700 "$lf_tmp" || lf_die "chmod 700 $lf_tmp failed"
-  # Absolute (a relative TMPDIR would put a relative entry on the quick
-  # start's PATH), and with --try free of ':', which would split it.
-  lf_abs=$(cd -P "$lf_tmp" 2>/dev/null && pwd -P) || lf_die "cannot enter the temporary directory $lf_tmp"
-  case "$lf_abs" in
-    /*) lf_tmp=$lf_abs ;;
-    *) lf_die "the temporary directory is not an absolute path: $lf_abs" ;;
-  esac
+  # (a ':' would split the quick start's PATH)
   case "$lf_try:$lf_tmp" in
     1:*:*) lf_die "the temporary directory ($lf_tmp) has a ':' in its path, which cannot go on the quick start's PATH. Set TMPDIR to another directory, then run this again; nothing was downloaded" ;;
   esac
@@ -356,8 +350,6 @@ EOF
       lf_die "could not link docker for the build and the quick start"
     lf_up_path=$lf_tmp/docker-bin:/usr/bin:/bin:/usr/sbin:/sbin:$lf_ddir
     lf_dk_path=$lf_up_path
-    # buildx's state for the build: in the temporary directory, not ~/.docker.
-    lf_dk_bxcfg=$lf_tmp/buildx
     lf_check_shared
     [ "$lf_need_build" = 0 ] || lf_build_image
   fi
@@ -428,12 +420,25 @@ lanternfish-quickstart"
   else
     lf_say "done. To remove: sh install.sh --uninstall (or delete $lf_root and the links listed above)"
   fi
+  lf_exit 0
 }
 
 lf_say() { printf 'lanternfish-install: %s\n' "$*"; lf_closed; }
 # After a message: when it could not be written because the reader of the
 # output has ended (install.sh | head), the script stops, and cleans up.
-lf_closed() { [ "${lf_pipe:-0}" = 0 ] || lf_interrupted PIPE 141; }
+# A signal to the process group ends the reader too, and can come here a
+# little later: it is given a second, and then the exit status is its own.
+lf_closed() { [ "${lf_pipe:-0}" = 0 ] || { sleep 1; lf_interrupted PIPE 141; }; }
+# The only way out once the traps are set: from here to the end of the
+# cleanup (the EXIT trap) a signal is only noted. Not ignored: every docker
+# call of the cleanup would ignore it too; those end within lf_dk_cap
+# seconds (see lf_dk), or at a signal to the process group. A message that
+# cannot be written is lost, and the cleanup goes on.
+lf_exit() {
+  trap 'lf_hurry=1' INT TERM HUP
+  lf_closed() { :; }
+  exit "$1"
+}
 lf_die() {
   lf_m="$*"
   # A failure once the image build has started: what it built is removed
@@ -449,7 +454,7 @@ lf_die() {
   printf 'lanternfish-install: error: %s\n' "$lf_m" >&2
   lf_closed
   lf_btag='' lf_in_build=0 lf_built=0
-  exit 1
+  lf_exit 1
 }
 
 lf_usage() {
@@ -1028,7 +1033,7 @@ lf_try_preflight() {
   lf_check_wrapper_slot
 
   # Free disk: here, then the engine's data directory when it is local.
-  for lf_d in "$HOME" "${TMPDIR:-/tmp}"; do
+  for lf_d in "$HOME" "$lf_tmpdir"; do
     lf_kb=$(lf_free_kb "$lf_d")
     case "$lf_kb" in
       '' | *[!0-9]*) lf_say "note: could not measure the free space at $lf_d" ;;
@@ -1115,20 +1120,9 @@ lf_find_builder() {
         lf_die "cannot tell the current Docker context (docker context show gave '$(lf_clean "$lf_ctxname")'); nothing was downloaded"
         ;;
     esac
-    # buildx inspect writes buildx's state: into a temporary directory,
-    # removed at once (also when a signal stops the script here).
-    lf_dk_bxcfg=''
-    trap 'rm -rf "$lf_dk_bxcfg"; exit 130' INT
-    trap 'rm -rf "$lf_dk_bxcfg"; exit 143' TERM
-    trap 'rm -rf "$lf_dk_bxcfg"; exit 129' HUP
-    lf_tmpdir=${TMPDIR:-/tmp}
-    case "$lf_tmpdir" in -*) lf_tmpdir=./$lf_tmpdir ;; esac
-    lf_dk_bxcfg=$(lf_mktemp "$lf_tmpdir/lanternfish-buildx") ||
-      lf_die "could not make a temporary directory; nothing was downloaded"
+    # buildx writes its state: in the temporary directory, not ~/.docker.
+    lf_dk_bxcfg=$lf_tmp/buildx
     lf_bdriver=$(lf_dk buildx inspect "$lf_ctxname" 2>/dev/null </dev/null | awk '$1 == "Driver:" { print $2; exit }') || lf_bdriver=''
-    rm -rf "$lf_dk_bxcfg"
-    lf_dk_bxcfg=''
-    trap - INT TERM HUP
     [ "$lf_bdriver" = docker ] ||
       lf_die "the Docker engine's own builder (buildx builder $lf_ctxname, driver docker) was not found: docker buildx inspect $lf_ctxname gave driver '$(lf_clean "$lf_bdriver")'. The image is built by the engine that runs it, with no other builder. Nothing was downloaded"
     lf_builder=buildx
@@ -1422,8 +1416,12 @@ lf_check_listing() {
 }
 
 # A new directory of this run's own, $1.<random>, noted by the assignment of
-# its path.
-lf_mktemp() { mktemp -d "$1.XXXXXXXX"; }
+# its path. Signals are ignored in here, so none ends mktemp with the
+# directory made and not said; the script gets them after the assignment.
+lf_mktemp() {
+  trap '' INT TERM HUP
+  mktemp -d "$1.XXXXXXXX"
+}
 
 # Extract archive $1 (top directory $2) into the new directory $3, check the
 # tree (kind $4: client, quickstart or server) and set the modes (the server
@@ -1519,11 +1517,7 @@ lf_in_place() {
 # only that. In the EXIT trap, not here: bash runs no trap for a signal
 # while that signal's own trap runs, and a second signal must be able to
 # end the wait.
-lf_interrupted() {
-  trap '' INT TERM HUP
-  lf_sig=$1
-  exit "$2"
-}
+lf_interrupted() { lf_sig=$1; lf_exit "$2"; }
 
 # What a signal leaves, said once docker's command has ended (lf_cleanup).
 lf_said_interrupted() {
@@ -1649,7 +1643,6 @@ lf_stop_bg() {
   kill -TERM $lf_ps "$lf_p" 2>/dev/null || :
   lf_say "stopping docker (process $lf_p${lf_ps:+ and its child processes $(echo $lf_ps)}) and waiting for it to end, for 60 s at most (a second Ctrl-C stops waiting)" >&2
   lf_hurry=0 lf_w=0
-  trap 'lf_hurry=1' INT TERM HUP
   while [ "$lf_hurry" = 0 ] && [ "$lf_w" -lt 60 ]; do
     lf_up=''
     for lf_q in "$lf_p" $lf_ps; do
@@ -1689,14 +1682,6 @@ lf_look_build() {
 }
 
 lf_cleanup() {
-  # A signal now is noted, not ignored: a signal ignored here would be
-  # ignored by every docker call below too. Those calls end within
-  # lf_dk_cap seconds (see lf_dk), or at a signal to the process group.
-  trap 'lf_hurry=1' INT TERM HUP
-  # The output may be gone (a Ctrl-C also ends the tee it goes to): a
-  # message that cannot be written is lost, and the cleanup goes on.
-  trap ':' PIPE
-  lf_pipe=0
   [ -z "${lf_tmp:-}" ] || [ ! -d "$lf_tmp" ] || lf_dk_cap=20
   lf_stop_bg
   # The check of the folder (lf_check_shared), stopped by a signal: its
@@ -2085,7 +2070,7 @@ lf_run_up() {
     [ "${lf_built:-0}" != 1 ] || lf_stays
     printf 'lanternfish-install: error: the quick start did not start (exit %s; its message is above). Everything is installed: fix what it says, then run: lanternfish-quickstart %s (or this installer again)%s\n' "$lf_rc" "$lf_up_args" "${lf_stays:+. $lf_stays}" >&2
     lf_closed
-    exit "$lf_rc"
+    lf_exit "$lf_rc"
   fi
 }
 
