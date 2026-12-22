@@ -95,12 +95,21 @@ if [ "$MODE" = hang ]; then
   while :; do sleep 1; done
 fi
 if [ "$MODE" = stop ]; then
-  d="$(mktemp -d "$REC/own.XXXXXX")"
-  trap 'rm -rf "$d"' EXIT
+  # Its clean-up takes a second, as does that of the shells it starts. The
+  # child, in a process group of its own, notes the TERM it gets.
+  own='d="$(mktemp -d "$REC/own.XXXXXX")"; trap "sleep 1; rm -rf \"$d\"" EXIT'
+  eval "$own"
+  for n in 1 2 3 4 5 6 7 8; do bash -c "$own; sleep 300; :" & done
   set -m
-  sleep 300 &
+  bash -c 'trap ": >\"\$REC/told\"; exit" TERM
+    sleep 300 &
+    echo $! >"$REC/sleep.pid"
+    wait' &
   echo $! >"$REC/child.pid"
   set +m
+  until [ -s "$REC/sleep.pid" ] && [ "$(ls -d "$REC"/own.* | wc -l)" -eq 9 ]; do sleep 0.1; done
+  sleep 0.3
+  ps -o ppid= -p "$PPID" >"$REC/runner"
   echo $$ >"$REC/hung.pid"
   sleep 300
 fi
@@ -130,10 +139,27 @@ cargo() {
     "test --doc") echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured' ;;
   esac
 }
+# The gate's runner of the script tests: RUNNER_LATE seconds late, and with
+# the stand-ins in the directory STUBS before its other programs.
+exec() {
+  : >"$REC/runner.starts"
+  sleep "${RUNNER_LATE:-0}"
+  PATH="${STUBS:+$STUBS:}$PATH"
+  builtin exec "$@"
+}
+pkill() {
+  sleep "${PKILL_LATE:-0}"
+  command pkill "$@"
+}
 gate="$1"
 shift
 source "$gate" --full HEAD
 MOCK
+PS="$(command -v ps)"
+mkdir "$TMP/slow" "$TMP/broken"
+printf '#!/bin/sh\nsleep 0.3\nexec %s "$@"\n' "$PS" >"$TMP/slow/ps"
+printf '#!/bin/sh\nexit 1\n' >"$TMP/broken/ps"
+chmod +x "$TMP"/*/ps
 START=(env) # what starts the gate
 wait_gate() { # SECONDS: waits for the gate, so long at most; sets rc and out
   local end=$((SECONDS + $1))
@@ -157,6 +183,9 @@ gate() { # MODE: runs a full gate of the toys; sets rc, out and log
   "${START[@]}" bash "$TMP/runner" "$GATE" >"$TMP/out" 2>&1 &
   GATE_PID=$!
   wait_gate 90
+  read_log
+}
+read_log() { # sets log: the step's part of the gate's log
   log="$(sed -n '/^== script-tests: /,/^== script-tests: exit /p' "$(sed -n 's/^gate: .*, log \(.*\.log\)$/\1/p' "$TMP/out")" 2>&1)"
 }
 all_ran() { # name: each of the five ran, once
@@ -255,40 +284,60 @@ gate hang
 truth "a file that hangs is stopped at the limit and fails the gate" \
   "$([ "$rc" = 1 ] && grep -q "$FAILED_AS" <<<"$out"; echo $?)" "$out"
 truth "... the log says so, after what the file had written" \
-  "$(grep -A1 '^b: out$' <<<"$log" | grep -q '^--- ops/x/b-test.sh: stopped: still running after 2 s'; echo $?)" "$log"
+  "$(sed -n '/^b: out$/,/^--- /p' <<<"$log" | grep '^--- ops/x/b-test.sh: stopped: still running after 2 s' >/dev/null; echo $?)" "$log"
 all_ran "... and the others still ran"
 gone "... and nothing of it is left, deaf to TERM or in a process group of its own" 0
 unset LF_GATE_SCRIPT_S
 
 # ---- a gate stopped while they run
-start_stop() { # starts a gate whose files run until they are stopped
-  MODE=stop
+start_stop() { # [MODE]: starts a gate whose files run until they are stopped
+  MODE="${1:-stop}"
   rm -rf "$REC"
   mkdir "$REC"
   # A process group of its own, signalled whole, as a terminal's Ctrl-C is.
   set -m
-  bash "$TMP/runner" "$GATE" >"$TMP/out" 2>&1 &
+  "${START[@]}" bash "$TMP/runner" "$GATE" >"$TMP/out" 2>&1 &
   GATE_PID=$!
   set +m
+  await "$REC/hung.pid"
+}
+await() { # FILE: waits until it holds something
   local n
   for n in $(seq 1 200); do
-    [ ! -s "$REC/hung.pid" ] || break
+    [ ! -s "$1" ] || break
     sleep 0.1
   done
 }
-stopped() { # SIGNAL, "-" for the whole group or "" for the gate alone
+stopped() { # SIGNAL, "-" for the whole group or "" for the gate alone, more signals after it
+  local s
   start_stop
   kill -"$1" -- "$2$GATE_PID"
+  for s in ${3:-}; do
+    sleep 0.3
+    kill -"$s" -- "$2$GATE_PID" 2>/dev/null
+  done
   wait_gate 30
-  truth "$1 to the gate${2:+ and its group} while the files run: it stops" "$([ "$rc" = 130 ]; echo $?)" "exit $rc, $out"
+  truth "$1${3:+ $3} to the gate${2:+ and its group} while the files run${STUBS:+, ps and pkill slow}: it stops" "$([ "$rc" = 130 ]; echo $?)" "exit $rc, $out"
   gone "... and when it has ended, nothing of theirs is left" 0
-  truth "... the file removed its own temporary directory" "$(! ls -d "$REC"/own.* >/dev/null 2>&1; echo $?)"
+  truth "... every shell of the file removed its own temporary directory" "$(! ls -d "$REC"/own.* >/dev/null 2>&1; echo $?)"
+  truth "... and its child got the TERM too" "$([ -e "$REC/told" ]; echo $?)"
   truth "... the lock is given back, and no verdict is recorded" \
     "$([ ! -e "$LF_GATE_DIR/lock" ] && ! grep -q '^GATE ' "$TMP/out"; echo $?)" "$out"
 }
 stopped INT -
 stopped TERM -
 stopped TERM ""
+# What stops the gate can also stop the ps that lists what is to be stopped.
+STUBS="$TMP/slow" PKILL_LATE=0.2 stopped TERM -
+# With no list at all, the files get their TERM all the same.
+STUBS="$TMP/broken" start_stop
+kill -TERM "$GATE_PID"
+wait_gate 30
+# (They get it at the same moment: a child may still die first, and its shell
+# not clean up.)
+truth "ps fails every time: the gate still stops, and the files could clean up" \
+  "$([ "$rc" = 130 ] && ! kill -0 "$(cat "$REC/hung.pid")" 2>/dev/null && [ "$(ls -d "$REC"/own.* 2>/dev/null | wc -l)" -lt 9 ]; echo $?)" "exit $rc, $out"
+kill -KILL $(cat "$REC"/*.pid) 2>/dev/null
 
 # The gate alone is killed, and cannot tell the runner.
 start_stop

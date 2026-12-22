@@ -886,26 +886,44 @@ def say(data):
 def family(known, leaders):
     # The live processes among the known ones, what descends from them, and
     # the members of the leaders' process groups and, where ps gives its
-    # number (not on macOS), session.
-    ps = subprocess.run(["ps", "-ax", "-o", "pid=", "-o", "ppid=", "-o", "pgid=",
-                         "-o", "sess=", "-o", "stat="],
-                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
-    rows = [l.split() for l in ps.stdout.splitlines()]
-    rows = [r for r in rows if len(r) == 5 and not r[4].startswith("Z")]
-    led = {str(p) for p in leaders}
-    found = {r[0] for r in rows if int(r[0]) in known or r[2] in led or r[3] in led}
+    # number (not on macOS), session; parents before their children. A ps
+    # that failed is not an empty list, and is asked again: what stops the
+    # gate can stop it too, though not through the gate's process group. With
+    # no list at all: the known ones and the leaders' groups (kill takes the
+    # negative number of its leader for a group).
+    for _ in range(5):
+        ps = subprocess.run(["ps", "-ax", "-o", "pid=", "-o", "ppid=", "-o", "pgid=",
+                             "-o", "sess=", "-o", "stat="], start_new_session=True,
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+        if ps.returncode == 0:
+            break
+    else:
+        return list({*known, *(-p for p in leaders)})
+    rows = [l.split() for l in ps.stdout.decode().splitlines()]
+    rows = [[int(n) for n in r[:3]] + r[3:] for r in rows if len(r) == 5 and r[4][0] != "Z"]
+    parent = {r[0]: r[1] for r in rows}
+    found = {r[0] for r in rows if r[0] in known or r[2] in leaders or r[3] in map(str, leaders)}
     while True:
-        more = {r[0] for r in rows if r[1] in found} - found
+        more = {p for p in parent if parent[p] in found} - found
         if not more:
-            return {int(p) for p in found}
+            break
         found |= more
 
+    def depth(p):
+        n = 0
+        while p in parent and n < 1000:
+            p, n = parent[p], n + 1
+        return n
 
-def send(pid, sig):
-    try:
-        os.kill(pid, sig)
-    except (ProcessLookupError, PermissionError):
-        pass
+    return sorted(found, key=depth)
+
+
+def send(pids, sig):
+    for pid in pids:
+        try:
+            os.kill(pid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
 
 
 def stop(procs):
@@ -913,20 +931,17 @@ def stop(procs):
         return
     # A file's shell can be dead already: its session shows what is left. Only
     # what runs now gets the TERM: what a file starts after it is its clean-up.
+    # A parent gets it before its children: one that saw its child die first
+    # would be in its clean-up already when its own TERM came, and be ended.
     leaders = {p.pid for p in procs}
     ours = family(leaders, leaders)
-    for pid in ours:
-        send(pid, signal.SIGTERM)
+    send(ours, signal.SIGTERM)
     began = time.monotonic()
-    while time.monotonic() - began < 15:
+    while ours and time.monotonic() - began < 15:
         time.sleep(0.1)
-        waiting = [p for p in procs if p.poll() is None]
         ours = family(ours, leaders)
-        if not ours and not waiting:
-            return
         if time.monotonic() - began > 10:
-            for pid in ours | {p.pid for p in waiting}:
-                send(pid, signal.SIGKILL)
+            send(ours, signal.SIGKILL)
 
 
 def size(i):
