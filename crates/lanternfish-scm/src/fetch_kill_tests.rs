@@ -311,6 +311,40 @@ fn a_lock_this_fetch_cannot_have_taken_stays() {
     assert_eq!(x.stop.left(), ["HEAD.lock", "packed-refs.lock"]);
 }
 
+/// Something else kills git (not its helpers) while it holds its ref locks.
+/// It is treated like a git we killed: its helpers are ended, and then what
+/// the fetch left goes, ref lock and object file alike.
+#[test]
+fn a_git_killed_by_something_else_leaves_nothing_behind() {
+    let x = Fix::new();
+    x.r.advance(MAIN);
+    let l = x.f.lock(&x.m).unwrap();
+    x.stop.arm(KILL_GIT);
+    let e = x.fetch(&[MAIN]).unwrap_err();
+    assert!(x.stop.reached(), "{e}");
+    assert_eq!(x.stop.left(), Vec::<String>::new());
+    drop(l);
+    x.next_run(&[MAIN]);
+}
+
+const KILL_GIT: &str = r#": >"$M/objects/pack/tmp_pack_Hook01"; kill -9 $PPID"#;
+
+/// The same with a helper that lives on: nothing is removed.
+#[test]
+fn a_live_helper_of_a_git_killed_by_something_else_keeps_its_files() {
+    let x = Fix::new();
+    x.r.advance(MAIN);
+    let _l = x.f.lock(&x.m).unwrap();
+    x.stop.arm(&format!("{}\n{KILL_GIT}", Stop::OUTSIDE));
+    let e = x.fetch(&[MAIN]).unwrap_err();
+    x.stop.end_outside();
+    assert!(x.stop.reached(), "{e}");
+    assert_eq!(
+        x.stop.left(),
+        ["objects/pack/tmp_pack_Hook01", "refs/heads/main.lock"]
+    );
+}
+
 /// A second process (the git of an earlier run that crashed) locks the very
 /// ref we ask for while our fetch still waits for the server. We kill ours,
 /// which never came to its refs: the lock is not its own, and stays.

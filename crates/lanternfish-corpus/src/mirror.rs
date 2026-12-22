@@ -649,10 +649,11 @@ struct Limits {
 /// How a git process we started came to its end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GitEnd {
-    /// It exited by itself.
+    /// It exited by itself, and so removed its own locks. All it started
+    /// has ended too, unless it was successful: that is not looked at.
     Exited,
-    /// We killed it, and all it started has ended too: nothing of it can
-    /// write any more.
+    /// A signal ended it, ours or another's, and all it started has ended
+    /// too: nothing of it can write any more.
     Killed,
     /// Something it started may still write.
     NotEnded,
@@ -708,7 +709,13 @@ impl Git {
     /// too) when it leads one. Then wait up to [`KILL_WAIT`] until git and
     /// all it started have ended: a helper that is still dying can finish
     /// creating a file.
+    ///
+    /// Git may have ended already, by itself or by another's signal, and been
+    /// reaped. While a helper is left in its group no new process gets its
+    /// number; with none left the signal finds no group. (The number would
+    /// have to be given out again in the moment since the reaping.)
     fn end(mut self) -> GitEnd {
+        use std::os::unix::process::ExitStatusExt;
         let Some(mut alive) = self.alive else {
             let _ = self.child.kill();
             let _ = self.child.wait();
@@ -729,7 +736,8 @@ impl Git {
             let reaped = self.child.wait();
             let closed = std::io::copy(&mut alive, &mut std::io::sink());
             let _ = tx.send(match (reaped, closed) {
-                (Ok(_), Ok(_)) => GitEnd::Killed,
+                (Ok(status), Ok(_)) if status.signal().is_some() => GitEnd::Killed,
+                (Ok(_), Ok(_)) => GitEnd::Exited,
                 _ => GitEnd::NotEnded,
             });
         };
@@ -760,7 +768,7 @@ fn watch_fetch(
             let text = log
                 .and_then(|p| std::fs::read_to_string(p).ok())
                 .unwrap_or_default();
-            return Ok((Fetch::Failed(format!("({status}) {text}")), GitEnd::Exited));
+            return Ok((Fetch::Failed(format!("({status}) {text}")), git.end()));
         }
         let size = dir_size(&objects);
         if size != last_size {
