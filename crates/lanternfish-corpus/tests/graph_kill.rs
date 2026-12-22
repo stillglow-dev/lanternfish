@@ -10,13 +10,13 @@ use lanternfish_corpus::mirror::{Caps, MirrorOptions, RefFetchOutcome, write_com
 
 /// Takes the chain lock, then puts the mirror over the cap: the kill always
 /// finds the lock. In `outside.git` a helper with a session of its own lives
-/// on.
+/// on. In `exits.git` git fails by itself, and the lock is another's.
 const FAKE: &str = r#"#!/bin/sh
 for a; do [ "$p" = --git-dir ] && d=$a; p=$a; done
 g=$d/objects/info/commit-graphs
 mkdir -p "$g"
 : >"$g/commit-graph-chain.lock"
-case $d in *outside.git)
+case $d in *exits.git) exit 1 ;; *outside.git)
     perl -MPOSIX -e 'POSIX::setsid(); open F, ">$ARGV[0].new"; print F $$; close F;
         rename "$ARGV[0].new", $ARGV[0]; exec "sleep", "60"' "$d/helper" &
     until [ -e "$d/helper" ]; do sleep 0.01; done ;;
@@ -45,6 +45,7 @@ fn a_killed_graph_write_is_cleaned_only_when_all_has_ended_under_the_lease() {
     let mut opts = MirrorOptions::new(root.path(), root.path());
     opts.poll_interval = Duration::from_millis(5);
     for (name, leased, cleaned) in [
+        ("exits.git", true, false),
         ("plain.git", true, true),
         ("outside.git", true, false),
         ("lost.git", false, false),
@@ -54,10 +55,14 @@ fn a_killed_graph_write_is_cleaned_only_when_all_has_ended_under_the_lease() {
         let log = root.path().join("log");
         let limit = Duration::from_secs(50);
         let got = write_commit_graph(&dir, caps, &opts, limit, &log, &|| leased).unwrap();
-        assert!(matches!(got, RefFetchOutcome::OverCap(_)), "{got:?}");
+        let exits = name == "exits.git";
+        let over = matches!(got, RefFetchOutcome::OverCap(_));
+        assert_eq!(over, !exits, "{got:?}");
         let graphs = dir.join("objects/info/commit-graphs");
         for left in ["commit-graph-chain.lock", "tmp_graph_Ab12Cd"] {
-            assert_eq!(graphs.join(left).exists(), !cleaned, "{name}: {left}");
+            let written = !exits || left.ends_with(".lock");
+            let there = graphs.join(left).exists();
+            assert_eq!(there, written && !cleaned, "{name}: {left}");
         }
     }
     let helper = std::fs::read_to_string(root.path().join("outside.git/helper")).unwrap();

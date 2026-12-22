@@ -1267,9 +1267,8 @@ const GRAPH_LOG_BYTES: u64 = 16 << 10;
 /// The object-byte watchdog also counts temporary graph layers. A local
 /// graph build can spend its whole deadline hashing paths without producing
 /// new bytes, so only the total deadline applies to this step. A write that
-/// is killed or fails has its leftovers removed before this returns (git
-/// and its group have ended: nothing else writes under the lease), unless a
-/// killed one has not ended or `leased` says the lease is lost.
+/// is killed or fails has its leftovers removed before this returns, unless
+/// something it started may still write or `leased` says the lease is lost.
 pub fn write_commit_graph(
     dir: &Path,
     caps: Caps,
@@ -1336,7 +1335,14 @@ pub fn write_commit_graph(
         }
     };
     if end != GitEnd::NotEnded && leased() {
-        clean_commit_graph(dir, Duration::ZERO)?;
+        // A git that failed by itself removed its own lock: one that is here
+        // is another's, whatever its age, and then nothing is removed.
+        let left_over = if end == GitEnd::Killed {
+            Duration::ZERO
+        } else {
+            Duration::MAX
+        };
+        clean_commit_graph(dir, left_over)?;
     }
     Ok(outcome)
 }
