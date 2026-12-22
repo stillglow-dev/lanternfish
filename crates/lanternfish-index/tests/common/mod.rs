@@ -11,13 +11,15 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 use lanternfish_core::git::{git_cmd, hardened_git};
 use lanternfish_core::{
-    Filters, HashAlgo, HitKey, HitSink, Manifest, Query, QueryClass, RefEntry, RepoEntry,
-    SearchOpts, check_group_order,
+    Filters, HashAlgo, HitKey, HitSink, LeaseError, Manifest, Query, QueryClass, RefEntry,
+    RepoEntry, SearchOpts, check_group_order,
 };
 use lanternfish_index::SpikeEngine;
+use lanternfish_index::locks::writer_lock;
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
 
@@ -525,4 +527,23 @@ pub fn tree_commit_raw(dir: &Path, refname: &str, files: &[(&[u8], &[u8])]) -> (
         String::from_utf8(out.stdout).unwrap().trim().to_owned()
     };
     (rev(refname), rev(&format!("{refname}^{{tree}}")))
+}
+
+/// Call after SIGKILLing a writer, before starting the next one. The killed
+/// writer may have forked a child that has not yet replaced itself with git;
+/// the `writer.lock` descriptor is close-on-exec, so until then the child
+/// holds the lock and the next writer is refused. Waits, at most 30 s, while
+/// the lock is held. Any other error fails at once, and the writer's own run
+/// is never retried.
+pub fn wait_for_writer_lock(dir: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let e = match writer_lock(dir, "crash test") {
+            Ok(_) => return,
+            Err(e) => e,
+        };
+        let held = matches!(e.downcast_ref(), Some(LeaseError::Held { .. }));
+        assert!(held && Instant::now() < deadline, "{e:#}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
