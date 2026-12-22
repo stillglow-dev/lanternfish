@@ -642,3 +642,58 @@ fn blame_says_an_old_path_was_altered() {
     let t = s.get(&url, Some(&cookie), &[]).text();
     assert!(t.contains("path not valid UTF-8"), "{t}");
 }
+
+/// A commit search and `list_commits` look for an author; a commit search
+/// also gets the note when another part of its query holds the character.
+#[test]
+fn an_author_with_the_replacement_character_gets_the_note() {
+    let c = core();
+    let zoekt = |q: &str| json!({"query": q, "syntax": "zoekt"});
+    let structured = |a: &str| json!({"query": "", "history": "commits", "author": a});
+    let list = |a: &str| json!({"repo": REPO, "author": a});
+    for (tool, bad, good) in [
+        (
+            "search_code",
+            zoekt("type:commit author:D\u{FFFD}"),
+            zoekt("type:commit author:D"),
+        ),
+        ("search_code", structured("D\u{FFFD}"), structured("D")),
+        (
+            "explain_query",
+            zoekt("type:commit author:D\u{FFFD}"),
+            zoekt("type:commit author:D"),
+        ),
+        ("list_commits", list("D\u{FFFD}"), list("D")),
+        (
+            "search_code",
+            zoekt("type:commit repo:\u{FFFD}"),
+            zoekt("type:commit repo:enc"),
+        ),
+    ] {
+        let (v, t) = call(&c, tool, bad);
+        assert_eq!(v["complete"], json!(true), "{v}");
+        assert!(v["query_note"].is_string(), "{v}");
+        assert!(t.contains("note: the query holds U+FFFD"), "{t}");
+        let (v, _) = call(&c, tool, good);
+        assert!(v.get("query_note").is_none(), "{v}");
+    }
+}
+
+/// The note of a commit search is a rule on the query: a caller who sees
+/// nothing, and one whose scope names a hidden repository, get the same.
+#[test]
+fn the_note_of_a_commit_search_does_not_depend_on_what_is_hidden() {
+    let args = |r: &str| {
+        json!({"query": "", "history": "commits", "author": "\u{FFFD}",
+               "scope": {"repos": [r]}})
+    };
+    let one = core_of(fx(), &["h/enc"], tools_on(), Budgets::default());
+    let none = core_of(fx(), &["h/none"], tools_on(), Budgets::default());
+    let note = |c: &Core, r: &str| call(c, "search_code", args(r)).0["query_note"].clone();
+    let want = note(&one, REPO);
+    assert!(want.is_string());
+    for r in ["h/hidden", "h/absent"] {
+        assert_eq!(note(&one, r), want, "{r}");
+        assert_eq!(note(&none, r), want, "{r}");
+    }
+}
