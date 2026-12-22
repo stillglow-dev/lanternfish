@@ -67,7 +67,7 @@ stub rustup <<'EOS'
 exit 0
 EOS
 stub cargo <<'EOS'
-exit 0
+echo "cargo $*" >>"$T/cargo.log"
 EOS
 stub cargo-nextest <<'EOS'
 exit 0
@@ -279,6 +279,21 @@ out="$(run)"
 has "full run: exits 0" "$out" "exit 0"
 has "full run: ends in the test-user step" "$out" "runuser -u lanternfish-test -- cargo "
 lacks "full run: no warning" "$out" WARNING
+
+# Without cargo-nextest the setup installs the version the gate pins.
+reset
+pin="$(sed -n 's/^NEXTEST_PIN=//p' "$HERE/gate.sh")"
+cp "$HERE/gate.sh" "$TMP/repo/scripts/"
+mv "$TMP/bin/cargo-nextest" "$TMP/cargo-nextest.stub"
+no_nextest=""
+while IFS= read -r d; do
+  [ -x "$d/cargo-nextest" ] || no_nextest="$no_nextest:$d"
+done < <(printf '%s\n' "$PATH" | tr ':' '\n')
+out="$(run PATH="$TMP/bin$no_nextest")"
+mv "$TMP/cargo-nextest.stub" "$TMP/bin/cargo-nextest"
+has "no cargo-nextest: exits 0" "$out" "exit 0"
+is "no cargo-nextest: installs the gate's pinned version" \
+  "cargo install --locked cargo-nextest --version $pin" "$(grep -F 'cargo install' "$TMP/cargo.log")"
 
 [ "$FAILS" -eq 0 ] || { echo "cloud-setup-test: $FAILS failed"; exit 1; }
 echo "cloud-setup-test: all passed"

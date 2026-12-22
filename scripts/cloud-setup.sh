@@ -181,7 +181,8 @@ fi
 rustup show active-toolchain >/dev/null 2>&1 || rustup toolchain install   # reads rust-toolchain.toml (1.100.1, rustfmt, clippy)
 
 if ! have cargo-nextest; then
-  cargo install --locked cargo-nextest
+  # The version the gate pins, read from where it pins it.
+  cargo install --locked cargo-nextest --version "$(sed -n 's/^NEXTEST_PIN=//p' scripts/gate.sh)"
 fi
 
 # --- Linux-only tools -------------------------------------------------------
