@@ -69,7 +69,7 @@ pub(crate) fn occurrence(
     caps: &LockCaps,
 ) -> LockOccurrence {
     let (graph, modules) = read_beside(&file.bytes, limits, caps, |graph, beside| {
-        let lookup = beside.map(|b| Lookup::new(graph, b, caps));
+        let lookup = beside.map(|b| Lookup::new(graph, b, manifests, caps));
         manifests
             .iter()
             .map(|m| start(m, lookup.as_ref()))
@@ -87,12 +87,27 @@ struct Lookup<'g> {
     caps: &'g LockCaps,
     /// Local entries by name.
     local: HashMap<&'g str, Vec<u32>>,
+    /// The names that more than one module has. Cargo refuses two members
+    /// with one name, so one of them is no member, and the lockfile does not
+    /// say which.
+    shared: HashSet<String>,
     /// The children of each local entry, by name.
     children: HashMap<(u32, &'g str), Vec<u32>>,
 }
 
 impl<'g> Lookup<'g> {
-    fn new(graph: &'g LockGraph, beside: &'g Beside<'g>, caps: &'g LockCaps) -> Self {
+    fn new(
+        graph: &'g LockGraph,
+        beside: &'g Beside<'g>,
+        manifests: &[Manifest<'_>],
+        caps: &'g LockCaps,
+    ) -> Self {
+        let mut names = HashSet::new();
+        let shared = manifests
+            .iter()
+            .filter_map(|m| Some(normalize_name(Ecosystem::Cargo, m.package?)))
+            .filter(|name| !names.insert(name.clone()))
+            .collect();
         let mut local: HashMap<&str, Vec<u32>> = HashMap::new();
         for (n, e) in graph.entries.iter().enumerate() {
             if e.source == EntrySource::Local {
@@ -114,6 +129,7 @@ impl<'g> Lookup<'g> {
             beside,
             caps,
             local,
+            shared,
             children,
         }
     }
@@ -123,6 +139,9 @@ impl<'g> Lookup<'g> {
     /// changes it without looking for other packages.
     fn own(&self, m: &Manifest<'_>) -> Option<u32> {
         let name = normalize_name(Ecosystem::Cargo, m.package?);
+        if self.shared.contains(&name) {
+            return None;
+        }
         let all = self.local.get(name.as_str())?;
         if all.len() > self.caps.candidates {
             return None;

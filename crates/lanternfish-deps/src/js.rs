@@ -1509,7 +1509,7 @@ fn globs_match(globs: &[&str], rel: &str) -> bool {
 /// Segment-wise glob match of `pattern` against a relative directory: `**`
 /// matches any number of segments, `*` and `?` work within one segment.
 /// Dynamic programming over segments, so hostile patterns stay polynomial.
-fn glob_match(pattern: &str, rel: &str) -> bool {
+pub(crate) fn glob_match(pattern: &str, rel: &str) -> bool {
     let mut p = pattern.trim();
     while let Some(r) = p.strip_prefix("./") {
         p = r;

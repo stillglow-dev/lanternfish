@@ -130,6 +130,164 @@ fn a_module_without_an_entry_is_not_read() {
     assert_eq!(got.starts("Cargo.toml"), ["app@0.0.9 Own"]);
 }
 
+/// Below a workspace: a root manifest with this text, and packages, each
+/// with its folder, name and what follows its `[package]` table. The
+/// lockfile has `member`, which needs `a`.
+fn workspace(root: &str, packages: &[(&str, &str, &str)]) -> Joined {
+    let a = registry("a 1.2.0");
+    let mut files = vec![
+        ("Cargo.toml".to_string(), root.to_string()),
+        (
+            "Cargo.lock".to_string(),
+            lock(&[(&a, &[]), ("member 0.1.0", &["a"])]),
+        ),
+    ];
+    for (dir, name, rest) in packages {
+        files.push((
+            format!("{dir}/Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n{rest}\n"),
+        ));
+    }
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    join(&files)
+}
+
+const NEEDS_A: &str = "[dependencies]\na = \"1\"";
+
+#[test]
+fn a_package_that_is_no_member_has_no_lockfile() {
+    // It has the name and the dependency of a member.
+    let got = workspace(
+        "[workspace]\nmembers = [\"m\"]\n",
+        &[("m", "member", NEEDS_A), ("examples/t", "member", NEEDS_A)],
+    );
+    assert_eq!(got.state("m/Cargo.toml"), "read");
+    assert_eq!(got.starts("m/Cargo.toml"), ["member@0.1.0 Own"]);
+    assert_eq!(got.lockfile("examples/t/Cargo.toml"), "none");
+    assert_eq!(got.state("Cargo.toml"), "read");
+}
+
+#[test]
+fn members_are_found_as_cargo_finds_them() {
+    let is_member = |root: &str, dir: &str, others: &[(&str, &str, &str)]| {
+        let mut packages = vec![(dir, "x", "")];
+        packages.extend_from_slice(others);
+        workspace(root, &packages).lockfile(&format!("{dir}/Cargo.toml")) == "Cargo.lock"
+    };
+    let ws = |fields: &str| format!("[workspace]\n{fields}\n");
+    for (fields, dir, want) in [
+        ("members = [\"c/*\"]", "c/x", true),
+        ("members = [\"./c/x/\"]", "c/x", true),
+        ("members = [\"c/?\"]", "c/x", true),
+        ("members = [\"**/x\"]", "c/d/x", true),
+        ("members = [\"c/*\"]", "c/d/x", false),
+        ("members = [\"c/*\"]", "d/x", false),
+        ("", "c/x", false),
+        ("members = [\"c/*\"]\nexclude = [\"c/x\"]", "c/x", false),
+        ("members = [\"c/x\"]\nexclude = [\"c\"]", "c/x", true),
+        // We do not know whether these name it.
+        ("members = [\"c/[a-z]\"]", "c/x", true),
+        ("members = [\"gone\"]", "c/x", true),
+        ("members = [7]", "c/x", true),
+        ("members = \"c/x\"", "c/x", true),
+    ] {
+        assert_eq!(is_member(&ws(fields), dir, &[]), want, "{fields}, {dir}");
+    }
+
+    // A path dependency of a member is one, and so on.
+    let on_x = "x = { path = \"../x\" }";
+    let members = ws("members = [\"m\"]");
+    for section in [
+        "dependencies",
+        "dev-dependencies",
+        "build-dependencies",
+        "target.'cfg(unix)'.dependencies",
+    ] {
+        let m = format!("[{section}]\ny = {{ path = \"../y\" }}");
+        let y = format!("[{section}]\n{on_x}");
+        assert!(is_member(&members, "x", &[("m", "m", &m), ("y", "y", &y)]));
+        // Not if only another package that is no member asks for it.
+        assert!(!is_member(&members, "x", &[("m", "m", ""), ("y", "y", &y)]));
+    }
+    // An inherited path starts at the workspace, and counts once it is used.
+    let inherited = format!("{members}[workspace.dependencies]\nx = {{ path = \"x\" }}");
+    let uses = "[dependencies]\nx.workspace = true";
+    assert!(is_member(&inherited, "x", &[("m", "m", uses)]));
+    assert!(!is_member(&inherited, "x", &[("m", "m", "")]));
+    // The root package is a member, so what it asks for is one too.
+    let root = app("[workspace]\n[dependencies]\nx = { path = \"x\" }");
+    assert!(is_member(&root, "x", &[]));
+    // A path dependency that is not there may have led to it, unless it is
+    // outside the workspace or left out of it.
+    let gone = "[dependencies]\ngone = { path = \"../gone\" }";
+    assert!(is_member(&members, "x", &[("m", "m", gone)]));
+    let excluded = ws("members = [\"m\"]\nexclude = [\"gone\"]");
+    assert!(!is_member(&excluded, "x", &[("m", "m", gone)]));
+    let outside = "[dependencies]\ngone = { path = \"../../gone\" }";
+    assert!(!is_member(&members, "x", &[("m", "m", outside)]));
+    // So may a member that was not read in full.
+    let cut = "[dependencies]\na = 7";
+    assert!(is_member(&members, "x", &[("m", "m", cut)]));
+    assert!(is_member(&format!("{members}[target]\ny = 7"), "x", &[]));
+}
+
+#[test]
+fn a_workspace_in_a_folder_has_its_own_members() {
+    let package = |name: &str, rest: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n{rest}\n")
+    };
+    let lock = lock(&[("x 0.1.0", &[]), ("y 0.1.0", &[])]);
+    // `z` is beside the workspace, so asking for it says nothing of it.
+    let y = package("y", "[dependencies]\nz = { path = \"../../z\" }");
+    let got = join(&[
+        ("ws/Cargo.toml", "[workspace]\nmembers = [\"c/*\"]\n"),
+        ("ws/Cargo.lock", &lock),
+        ("ws/c/x/Cargo.toml", &package("x", "")),
+        ("ws/y/Cargo.toml", &y),
+        ("z/Cargo.toml", &package("z", "")),
+        ("c/x/Cargo.toml", &package("x", "")),
+    ]);
+    for (manifest, lockfile) in [
+        ("ws/Cargo.toml", "ws/Cargo.lock"),
+        ("ws/c/x/Cargo.toml", "ws/Cargo.lock"),
+        ("ws/y/Cargo.toml", "none"),
+        ("z/Cargo.toml", "none"),
+        ("c/x/Cargo.toml", "none"),
+    ] {
+        assert_eq!(got.lockfile(manifest), lockfile, "{manifest}");
+    }
+}
+
+#[test]
+fn a_member_that_could_not_be_read_may_lead_to_others() {
+    let root = "[workspace]\nmembers = [\"c/*\"]\n";
+    for (broken, lockfile) in [("c/y/Cargo.toml", "Cargo.lock"), ("d/y/Cargo.toml", "none")] {
+        let got = join(&[
+            ("Cargo.toml", root),
+            ("Cargo.lock", "version = 4\n"),
+            ("x/Cargo.toml", &app("")),
+            (broken, "[package\n"),
+        ]);
+        assert_eq!(got.lockfile("x/Cargo.toml"), lockfile, "{broken}");
+    }
+}
+
+#[test]
+fn a_name_that_two_packages_have_leads_to_no_entry() {
+    // Whether the second is a member cannot be told.
+    let got = workspace(
+        "[workspace]\nmembers = [\"m\", \"examples/[a-z]\"]\n",
+        &[("m", "member", NEEDS_A), ("examples/t", "member", NEEDS_A)],
+    );
+    for manifest in ["m/Cargo.toml", "examples/t/Cargo.toml"] {
+        assert_eq!(got.state(manifest), NO_ENTRY, "{manifest}");
+        assert!(got.starts(manifest).is_empty());
+    }
+}
+
 #[test]
 fn a_new_declaration_is_stale() {
     let a = registry("a 1.2.0");
