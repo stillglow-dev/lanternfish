@@ -1,3 +1,434 @@
-//! Reader for `Cargo.lock`: bytes to a [`LockGraph`](super::LockGraph).
+//! Reader for `Cargo.lock`: bytes to a [`LockGraph`].
 //!
-//! Empty so far: no lockfile of this format is read into the lock tables.
+//! Every package, those of the workspace included, is a `[[package]]`, and
+//! in old files one of them is `[root]`. An edge is stated as `name`,
+//! `name version` or `name version (source)`: as much as the writing Cargo
+//! needed to tell the target from the others. The file does not say what
+//! kind of dependency an edge is, nor for which platform or feature.
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, HashSet};
+
+use super::{
+    EdgeKind, EntrySource, LockCaps, LockDraft, LockEdge, LockEntry, LockFormat, LockGraph,
+    LockReason, flag,
+};
+use crate::gomod_cargo::toml::{self, Table, Value};
+use crate::model::{Ecosystem, name_error, normalize_name};
+use crate::parser::Limits;
+
+/// The longest table header that is taken for one of Cargo's. It writes
+/// four, all of them shorter; another one is not understood.
+const HEADER_BYTES: usize = 128;
+
+/// Read one lockfile. A version without a fixture in the tests is not read.
+pub fn read(bytes: &[u8], limits: &Limits, caps: &LockCaps) -> LockGraph {
+    let mut draft = LockDraft::new(LockFormat::Cargo, None);
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return draft.stopped(LockReason::NotUtf8, caps);
+    };
+    if text
+        .lines()
+        .map(str::trim)
+        .any(|l| l.starts_with('[') && l.len() > HEADER_BYTES)
+    {
+        return draft.stopped(LockReason::ParseError, caps);
+    }
+    let top = match toml::parse(text, limits.max_nesting) {
+        Ok(top) => top,
+        Err(e) if e.depth => return draft.stopped(LockReason::DepthCap, caps),
+        Err(_) => return draft.stopped(LockReason::ParseError, caps),
+    };
+    // Of a key given twice the TOML reader keeps the last. Cargo refuses
+    // such a file, and what the first one said would be lost unseen.
+    if assignments(text) != values(&top) {
+        return draft.stopped(LockReason::ParseError, caps);
+    }
+    // Files of versions 1 and 2 do not state one, and Cargo takes no file
+    // that states 1 or 2.
+    let versioned = match top.get("version") {
+        None => false,
+        Some(Value::Scalar(v)) => {
+            draft.format_version = Some(v.clone());
+            if !matches!(v.as_str(), "3" | "4") {
+                return draft.stopped(LockReason::UnsupportedVersion, caps);
+            }
+            true
+        }
+        Some(_) => return draft.stopped(LockReason::UnsupportedVersion, caps),
+    };
+    // Cargo ends the file with a line break. The format has no closing mark,
+    // so a file cut at the end of a line can pass for a whole one; the join
+    // notices when a module's own entry or its dependencies are gone.
+    if !text.ends_with('\n') {
+        draft.skipped = 1;
+        draft.losses.lose_entries(LockReason::LinesSkipped);
+    }
+    match packages(&top) {
+        Some(tables) => read_packages(draft, &tables, versioned, caps),
+        None => draft.stopped(LockReason::ParseError, caps),
+    }
+}
+
+/// How many times the text gives a key a value: `=` outside strings and
+/// comments. The text is known to be TOML.
+fn assignments(text: &str) -> usize {
+    let b = text.as_bytes();
+    let mut found = 0;
+    let mut at = 0;
+    while let Some(&c) = b.get(at) {
+        match c {
+            b'=' => found += 1,
+            b'#' => {
+                while b.get(at).is_some_and(|c| *c != b'\n') {
+                    at += 1;
+                }
+                continue;
+            }
+            b'"' | b'\'' => {
+                at = after_string(b, at, c);
+                continue;
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    found
+}
+
+/// Where the string that starts at `at` with `quote` ends.
+fn after_string(b: &[u8], mut at: usize, quote: u8) -> usize {
+    let triple = [quote; 3];
+    let is_triple = |at: usize| b.get(at..at + 3) == Some(&triple[..]);
+    let long = is_triple(at);
+    at += if long { 3 } else { 1 };
+    while let Some(&c) = b.get(at) {
+        if c == b'\\' && quote == b'"' {
+            at += 2;
+        } else if long && is_triple(at) {
+            // Up to two more quotes belong to the text.
+            let more = b[at + 3..].iter().take(2).take_while(|c| **c == quote);
+            return at + 3 + more.count();
+        } else if !long && c == quote {
+            return at + 1;
+        } else {
+            at += 1;
+        }
+    }
+    at
+}
+
+/// How many values the tables hold. An inline table counts as less than the
+/// `=` it takes; Cargo writes none in a lockfile.
+fn values(t: &Table) -> usize {
+    t.entries()
+        .iter()
+        .map(|e| match &e.value {
+            Value::Table(t) => values(t),
+            Value::Array(a) if !a.is_empty() && a.iter().all(|v| matches!(v, Value::Table(_))) => a
+                .iter()
+                .map(|v| match v {
+                    Value::Table(t) => values(t),
+                    _ => 0,
+                })
+                .sum(),
+            _ => 1,
+        })
+        .sum()
+}
+
+/// The tables of all packages in file order. `None`: there is none, which
+/// is no lockfile (or a cut one), or something else has the name.
+fn packages(top: &Table) -> Option<Vec<&Table>> {
+    let mut tables = Vec::new();
+    match top.get("package") {
+        None => {}
+        Some(Value::Array(a)) => {
+            for v in a {
+                match v {
+                    Value::Table(t) => tables.push(t),
+                    _ => return None,
+                }
+            }
+        }
+        Some(_) => return None,
+    }
+    match top.get("root") {
+        None => {}
+        Some(Value::Table(root)) => {
+            let at = tables.partition_point(|t| t.line < root.line);
+            tables.insert(at, root);
+        }
+        Some(_) => return None,
+    }
+    (!tables.is_empty()).then_some(tables)
+}
+
+/// A field that is text. The outer `None`: it is something else.
+fn text<'t>(t: &'t Table, key: &str) -> Option<Option<&'t str>> {
+    match t.get(key) {
+        None => Some(None),
+        Some(Value::Str(s)) => Some(Some(s)),
+        Some(_) => None,
+    }
+}
+
+fn source_of(source: Option<&str>) -> Option<EntrySource> {
+    let Some(source) = source else {
+        return Some(EntrySource::Local);
+    };
+    match source.split_once('+')?.0 {
+        "registry" | "sparse" => Some(EntrySource::Registry),
+        "git" => Some(EntrySource::Git),
+        "path" => Some(EntrySource::Local),
+        _ => None,
+    }
+}
+
+/// A source as references compare it: without the commit, which only an
+/// entry states. Files without a version field also leave out the branch in
+/// a reference when it is `master`.
+fn comparable(source: &str, versioned: bool) -> &str {
+    let source = source.split('#').next().unwrap_or(source);
+    if versioned {
+        source
+    } else {
+        source.strip_suffix("?branch=master").unwrap_or(source)
+    }
+}
+
+/// `name`, `name version` or `name version (source)`.
+struct Reference<'t> {
+    name: &'t str,
+    version: Option<&'t str>,
+    source: Option<&'t str>,
+}
+
+impl<'t> Reference<'t> {
+    fn parse(text: &'t str, versioned: bool) -> Option<Self> {
+        let mut parts = text.splitn(3, ' ');
+        let name = parts.next().filter(|n| !n.is_empty())?;
+        let version = parts.next();
+        let source = match parts.next() {
+            None => None,
+            Some(s) => Some(comparable(
+                s.strip_prefix('(')?.strip_suffix(')')?,
+                versioned,
+            )),
+        };
+        Some(Reference {
+            name,
+            version,
+            source,
+        })
+    }
+}
+
+/// A package as a reference can name it.
+struct Named<'t> {
+    source: Option<&'t str>,
+    /// `None`: it was skipped.
+    entry: Option<u32>,
+}
+
+/// Packages of one name and version.
+type Same<'t> = Vec<Named<'t>>;
+
+/// Packages by name and then by version, both as written: Cargo compares
+/// them so, and `a_b` and `a-b` are two packages.
+#[derive(Default)]
+struct Index<'t> {
+    by_name: HashMap<&'t str, HashMap<&'t str, Same<'t>>>,
+}
+
+/// What a reference leads to.
+enum Target {
+    Entry(u32),
+    /// A package that was skipped.
+    Skipped,
+    Nothing,
+}
+
+impl<'t> Index<'t> {
+    /// The one package that Cargo takes for a reference.
+    fn find(&self, r: &Reference<'_>, caps: &LockCaps) -> Target {
+        let Some(versions) = self.by_name.get(r.name) else {
+            return Target::Nothing;
+        };
+        let same = match r.version {
+            Some(v) => versions.get(v),
+            None if versions.len() == 1 => versions.values().next(),
+            None => None,
+        };
+        let Some(same) = same.filter(|s| s.len() <= caps.candidates) else {
+            return Target::Nothing;
+        };
+        let mut fits = same.iter().filter(|p| p.source == r.source);
+        let found = match (fits.next(), fits.next()) {
+            (Some(p), None) => p,
+            (None, _) if r.source.is_none() && same.len() == 1 => &same[0],
+            _ => return Target::Nothing,
+        };
+        found.entry.map_or(Target::Skipped, Target::Entry)
+    }
+}
+
+/// The entry of a package's table, or `None` if it is broken.
+fn entry(t: &Table, caps: &LockCaps) -> Option<LockEntry> {
+    let name = normalize_name(Ecosystem::Cargo, text(t, "name")??);
+    if name_error(Ecosystem::Cargo, &name).is_some() {
+        return None;
+    }
+    let version = text(t, "version")??;
+    let is_version = !version.is_empty()
+        && version.len() <= caps.version_bytes
+        && version
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'+'));
+    if !is_version {
+        return None;
+    }
+    Some(LockEntry {
+        name,
+        version: version.to_string(),
+        source: source_of(text(t, "source")?)?,
+        // Only that it is replaced. The file has no word on development or
+        // optional packages.
+        flags: text(t, "replace")?.map(|_| flag::REPLACED),
+        // The line of the name, as for the direct dependencies.
+        line: t.entry("name").map(|e| e.line),
+    })
+}
+
+fn read_packages(
+    mut draft: LockDraft,
+    tables: &[&Table],
+    versioned: bool,
+    caps: &LockCaps,
+) -> LockGraph {
+    let mut index = Index::default();
+    let mut twice: HashSet<(&str, &str, Option<&str>)> = HashSet::new();
+    // The table of each entry.
+    let mut kept: Vec<&Table> = Vec::new();
+    for t in tables {
+        let made = entry(t, caps);
+        let n = match made {
+            Some(e) => {
+                if draft.entries.len() >= caps.entries {
+                    return draft.stopped(LockReason::EntryCap, caps);
+                }
+                draft.entries.push(e);
+                kept.push(t);
+                Some(draft.entries.len() as u32 - 1)
+            }
+            None => {
+                draft.skipped = draft.skipped.saturating_add(1);
+                draft.losses.lose_entries(LockReason::LinesSkipped);
+                None
+            }
+        };
+        // A skipped one keeps its place, so that a reference to it does not
+        // seem to mean another package of that name.
+        if let Some(name) = t.str("name") {
+            let version = t.str("version").unwrap_or("");
+            let source = t.str("source");
+            if n.is_some() && !twice.insert((name, version, source)) {
+                // Cargo refuses the file.
+                return draft.stopped(LockReason::ParseError, caps);
+            }
+            index
+                .by_name
+                .entry(name)
+                .or_default()
+                .entry(version)
+                .or_default()
+                .push(Named {
+                    source: source.map(|s| comparable(s, versioned)),
+                    entry: n,
+                });
+        }
+    }
+
+    // What takes the place of a replaced entry.
+    let mut replacements: HashMap<u32, Option<u32>> = HashMap::new();
+    for (n, t) in kept.iter().enumerate() {
+        if let Some(by) = t.str("replace") {
+            let target = Reference::parse(by, versioned).map(|r| index.find(&r, caps));
+            let to = match target {
+                Some(Target::Entry(to)) => Some(to),
+                _ => None,
+            };
+            replacements.insert(n as u32, to);
+        }
+    }
+
+    let mut lost_lines = 0u64;
+    let mut dangling = 0u64;
+    let mut over_cap = false;
+    for (n, t) in kept.iter().enumerate() {
+        let parent = n as u32;
+        let references = match t.get("dependencies") {
+            None => continue,
+            // A replaced package has none, so these mean something else.
+            Some(Value::Array(a)) if !replacements.contains_key(&parent) => a,
+            Some(_) => {
+                lost_lines += 1;
+                continue;
+            }
+        };
+        for v in references {
+            let reference = match v {
+                Value::Str(s) => Reference::parse(s, versioned),
+                _ => None,
+            };
+            let Some(r) = reference else {
+                lost_lines += 1;
+                continue;
+            };
+            let child = match index.find(&r, caps) {
+                Target::Skipped => continue,
+                Target::Nothing => None,
+                Target::Entry(to) => match replacements.get(&to) {
+                    None => Some(to),
+                    // One step: Cargo does not replace a replacement.
+                    Some(by) => by.filter(|by| !replacements.contains_key(by)),
+                },
+            };
+            match child {
+                None => {
+                    dangling += 1;
+                    if !index.by_name.contains_key(r.name) {
+                        // The file lacks a package.
+                        draft.losses.lose_entries(LockReason::Dangling);
+                    }
+                }
+                // Past the cap no edge is kept, but the rest is still
+                // searched for packages that the file lacks.
+                Some(_) if over_cap => {}
+                Some(child) => {
+                    draft.edges.push(LockEdge {
+                        child,
+                        parent,
+                        kind: EdgeKind::NotStated,
+                        one_of: false,
+                    });
+                    over_cap = draft.edges.len() > caps.edges;
+                }
+            }
+        }
+    }
+    if over_cap {
+        draft.losses.lose_edges(LockReason::EdgeCap);
+    }
+    if lost_lines > 0 {
+        draft.skipped = draft.skipped.saturating_add(lost_lines);
+        draft.losses.lose_edges(LockReason::LinesSkipped);
+    }
+    if dangling > 0 {
+        draft.dangling = dangling;
+        draft.losses.lose_edges(LockReason::Dangling);
+    }
+    draft.read_to_end(caps)
+}
