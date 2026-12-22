@@ -852,6 +852,7 @@ pub fn read_commit(
         perm_source: env.perm_source,
         skipped: env.skipped,
         skipped_hint: env.skipped_hint,
+        query_note: env.query_note,
         before: env.before,
         cursor: env.cursor,
         results,

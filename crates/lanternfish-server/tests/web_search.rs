@@ -797,6 +797,7 @@ fn envelope_keys_are_all_known() {
         assert!(
             seen.contains(k)
                 || k == "skipped_hint"
+                || k == "query_note"
                 || k == "before"
                 || k == "budget_profile"
                 || k == "rank"
@@ -1663,13 +1664,15 @@ fn every_read_field_is_shown_or_listed() {
         "skipped": [{"reason": "reasonA", "scope": {"repo": "srepoA", "ref": "srefA"},
                      "count": 103, "suggested": {"param": "paramA", "hint": "shintA"}}],
         "skipped_hint": "noteA",
+        "query_note": "noteQ",
         "before": 104,
         "cursor": "curA",
         "results": [{"repo": "repoA", "ref": "refs/heads/refA", "path": "dirA/pathA",
                      "indexed_commit": "commitA", "match_count": 105,
                      "lines": [[106, "lineA"]], "lines_omitted": 107, "cut_lines": 108,
                      "context": [[109, "ctxA"]], "context_cut_lines": 110,
-                     "context_cut": "response_size", "category": "source"}],
+                     "context_cut": "response_size", "category": "source",
+                     "text_lossy": true}],
     });
     let keys: std::collections::BTreeSet<&str> = full
         .as_object()

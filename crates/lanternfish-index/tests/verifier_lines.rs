@@ -447,14 +447,16 @@ fn stop_is_consulted_per_window() {
 /// grows with the rest of the window, which makes one window's cost grow
 /// with the square of its line count. It does not catch the bounded
 /// backtracker, which once did that (64 KB took 42 times the 16 KB time
-/// instead of 4) and which the buffer regex is now built without: the test
-/// still passes with `backtrack(true)` switched back on. `ScanWork` cannot
-/// see engine internals, so this compares times within one run: the best
-/// warm scan at 16 KB and at 64 KB, one window each, taken in turns so that
-/// a slow spell on a loaded machine falls on both sizes. It takes 50 rounds,
-/// and up to 500 while the ratio is still over the bound. Noise only adds
-/// time, so more rounds bring each best closer to the real cost; a quadratic
-/// cost that dominates the time stays over the bound. Linear is 4.
+/// instead of 4): 64 KB of this content does not fill the lazy DFA's cache
+/// once, so the DFA never gives up and no fallback runs. The unit test
+/// `the_fallback_does_not_depend_on_the_rest_of_the_window` in `search.rs`
+/// guards that. `ScanWork` cannot see engine internals, so this compares
+/// times within one run: the best warm scan at 16 KB and at 64 KB, one
+/// window each, taken in turns so that a slow spell on a loaded machine
+/// falls on both sizes. It takes 50 rounds, and up to 500 while the ratio
+/// is still over the bound. Noise only adds time, so more rounds bring
+/// each best closer to the real cost; a quadratic cost that dominates the
+/// time stays over the bound. Linear is 4.
 #[test]
 fn one_window_of_matching_lines_scales_linearly() {
     let mut seed = 0x1234_5678u64;

@@ -44,7 +44,7 @@ pub use engine::{
 };
 pub use error::{Error, Result};
 pub use git::{BlobReader, Bounded, GitRepo, TreeEntry};
-pub use hit::{GroupKey, Hit, HitDiff, HitKey, HitSet, TopKCheck, split_lines};
+pub use hit::{GroupKey, Hit, HitDiff, HitKey, HitSet, TopKCheck, is_lossy, split_lines};
 pub use layout::DataLayout;
 pub use lease::{Lease, LeaseError, LeaseMode};
 pub use manifest::{Manifest, RefEntry, RepoEntry};
