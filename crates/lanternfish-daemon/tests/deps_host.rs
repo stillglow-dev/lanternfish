@@ -1131,3 +1131,35 @@ fn with_the_setting_off_the_directory_goes() {
     assert!(std::fs::symlink_metadata(fx.dir()).is_err());
     assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 1);
 }
+
+/// One entry that cannot be removed keeps no other: the rest goes, then it
+/// is reported.
+#[test]
+fn what_cannot_be_removed_keeps_nothing_else() {
+    if !common::may_mount("what_cannot_be_removed_keeps_nothing_else") {
+        return;
+    }
+    let fx = Fx::new();
+    fx.publish();
+    let elsewhere = fx.root.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("x"), "x").unwrap();
+    // On any order of the directory's entries: each of them in turn.
+    for stuck in ["CURRENT", "build", "graph-9.db", "CURRENT.tmp"] {
+        std::fs::create_dir_all(fx.dir()).unwrap();
+        fx.leave();
+        let p = fx.dir().join(stuck);
+        let _ = std::fs::remove_dir_all(&p);
+        let _ = std::fs::remove_file(&p);
+        std::fs::create_dir(&p).unwrap();
+        common::bind(&elsewhere, &p);
+        let Outcome::Failed(e) = fx.wake(&fx.host("")) else {
+            panic!("{stuck}: not reported");
+        };
+        assert!(e.contains(stuck), "{e}");
+        assert_eq!(fx.files(), [stuck, "lock"], "{e}");
+        let st = std::process::Command::new("umount").arg(&p).status();
+        assert!(st.unwrap().success());
+        std::fs::remove_dir(&p).unwrap();
+    }
+}

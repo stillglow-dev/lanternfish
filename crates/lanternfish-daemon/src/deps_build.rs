@@ -289,16 +289,18 @@ pub(crate) fn remove_dir(dir: &Path) -> Result<()> {
 }
 
 /// Remove everything in `dir` but the lock and, of the graph in use,
-/// `CURRENT` and the graph.
+/// `CURRENT` and the graph. One error names all that could not be removed.
 fn sweep(dir: &Path, cur: Option<&Current>) -> Result<()> {
     let list = || format!("listing {}", dir.display());
+    let mut failed = Vec::new();
     for e in std::fs::read_dir(dir).with_context(list)? {
         let name = e.with_context(list)?.file_name();
         let used = cur.is_some_and(|c| name == CURRENT_FILE || name == c.file.as_str());
         if !used && name != LOCK_FILE {
-            remove_any(&dir.join(&name))?;
+            failed.extend(remove_any(&dir.join(&name)).err().map(|e| format!("{e:#}")));
         }
     }
+    ensure!(failed.is_empty(), "{}", failed.join("; "));
     Ok(())
 }
 
