@@ -400,7 +400,7 @@ Read by: index (builds the graph), serve (will serve it). The daemon is to build
 |---|---|---|---|
 | `enabled` | bool | `false` | Build the graph (index role) and serve its tools and pages (serve role). Only `false` is accepted in this version. With any other `serve.arm` than `default`, `true` is refused as well. |
 | `build_memory_mb` | integer, at least 512 | `1024` [T] | Memory of one build in MiB. Above it a build ends itself, and the previous graph stays. |
-| `release_files` | integer, at least 1 | `1000` [T] | Dependency files read in release branches, per repository. No effect on hosts with read rights per branch. |
+| `release_files` | integer, at least 1 | `1000` [T] | Dependency files read in release branches, per repository. |
 | `release_names` | array of strings | absent (the built-in rule) | Path globs over the branch name after `refs/heads/`. They replace the built-in rule for release branches as a whole. `*` stops at a `/`, and case counts. `[]` reads default branches only. |
 
 The built-in rule takes these branches as release branches and ignores case:
