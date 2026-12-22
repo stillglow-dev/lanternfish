@@ -17,6 +17,9 @@
 //!   replayed onto another database corrupts it), renames it into place
 //!   and opens it, which runs the permission reset. Nothing is visible
 //!   until every host has resynced (`/readyz` says `restored` until then).
+//!   Before the rename it also removes `data_dir/deps/`: the dependency
+//!   graph can always be built again, and an old one must not outlive the
+//!   state it was built from.
 
 use std::fs::File;
 use std::io::Write;
@@ -251,6 +254,10 @@ pub fn restore(cfg: &Config, from: &Path) -> Result<Value> {
         for ext in ["-wal", "-shm", "-journal"] {
             remove_if_present(&PathBuf::from(format!("{}{ext}", tmp.display())))?;
         }
+        // A link in its place is removed, not followed. Durable before the
+        // store changes, and a failure leaves the old store in place.
+        crate::deps_build::remove_dir(&cfg.deps_dir())
+            .context("removing the dependency graph of the old state")?;
         // The old store's WAL must never meet the restored file.
         for ext in ["-wal", "-shm"] {
             remove_if_present(&PathBuf::from(format!("{}{ext}", dest.display())))?;

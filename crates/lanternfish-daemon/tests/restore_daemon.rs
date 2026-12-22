@@ -471,6 +471,73 @@ fn restore_cannot_regrant(hand_copy: bool) {
     drop(d);
 }
 
+/// The dependency graph in `deps/` never outlives the state it was built
+/// from: `restore` removes it before it puts the store in place, removes a
+/// link there without following it, and fails, with the old store in
+/// place, when it cannot.
+#[test]
+fn restore_removes_the_dependency_graph() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let w = world(dir.path());
+    common::private_data_dir(&w.config);
+    let backup = dir.path().join("state.backup");
+    let run = |cmd: &str| {
+        let out = run_cli(&[cmd], &w.config, &backup);
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let deps = w.data.join("deps");
+    let fill = |d: &Path| {
+        std::fs::create_dir_all(d.join("build")).unwrap();
+        for f in ["CURRENT", "graph-1.db", "lock", "build/out"] {
+            std::fs::write(d.join(f), "x").unwrap();
+        }
+    };
+    fill(&deps);
+    let (ok, err) = run("backup");
+    assert!(ok, "{err}");
+    assert!(deps.join("graph-1.db").exists(), "backup leaves it");
+
+    // A backup that is not sound changes nothing.
+    let bad = dir.path().join("bad.backup");
+    std::fs::write(&bad, "not a store").unwrap();
+    assert!(!run_cli(&["restore"], &w.config, &bad).status.success());
+    assert!(deps.join("graph-1.db").exists());
+
+    let (ok, err) = run("restore");
+    assert!(ok, "{err}");
+    assert!(std::fs::symlink_metadata(&deps).is_err());
+
+    // A link: removed, and what it names stays.
+    let elsewhere = dir.path().join("elsewhere");
+    fill(&elsewhere);
+    std::os::unix::fs::symlink(&elsewhere, &deps).unwrap();
+    let (ok, err) = run("restore");
+    assert!(ok, "{err}");
+    assert!(std::fs::symlink_metadata(&deps).is_err());
+    assert!(elsewhere.join("build/out").exists());
+
+    // It cannot be removed (a directory nobody may write): no restore.
+    // Root may remove it all the same.
+    if lanternfish_scm::secfile::Ids::current().euid != 0 {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |m| {
+            std::fs::set_permissions(deps.join("build"), std::fs::Permissions::from_mode(m))
+                .unwrap()
+        };
+        fill(&deps);
+        mode(0o500);
+        let store = default_path(&w.data);
+        let before = std::fs::read(&store).unwrap();
+        let (ok, err) = run("restore");
+        mode(0o700);
+        assert!(!ok && err.contains("deps"), "{err}");
+        assert_eq!(std::fs::read(&store).unwrap(), before);
+    }
+}
+
 #[test]
 fn restore_subcommand_cannot_regrant_revoked_access() {
     restore_cannot_regrant(false);

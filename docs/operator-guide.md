@@ -50,6 +50,7 @@ Everything the daemon keeps is under **`data_dir`**:
 | `scm/state.sqlite` (plus `-wal`, `-shm`) | Inventory, ref tips, permission snapshots, account links, the sync schedule | From the hosts, by a fresh first sync (§7) |
 | `mirrors/` | Bare git mirrors, one per repo | Yes, by refetching |
 | `index/` | Index generations (`CURRENT`, base and overlay segments) | Yes, from the mirrors |
+| `deps/` | The dependency graph (`CURRENT`, `graph-<n>.db`), with `[deps] enabled` only, which this version refuses. The index role removes it when the setting is off, and `restore` always does | Yes, from the mirrors |
 
 **`data_dir` holds your source code and your permission data.** Protect it, and its backups, like the code hosts themselves.
 

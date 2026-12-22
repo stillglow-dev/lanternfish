@@ -913,3 +913,236 @@ scopes = ["read_api", "sudo", "read_repository"]
         assert!(!out.contains('{'), "{args:?}: {out}");
     }
 }
+
+/// A config with the index and the serve role and no host: its first index
+/// run publishes a generation of no repositories.
+fn deps_config(root: &Path, serve: &str, deps: &str) -> std::path::PathBuf {
+    let tokens = root.join("tokens.json");
+    private_file(&tokens, r#"{"tokens": []}"#);
+    let config = root.join("lanternfish.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+data_dir = "{data}"
+roles = ["index", "serve"]
+[serve]
+listen = "127.0.0.1:0"
+{serve}
+[ops]
+listen = "127.0.0.1:0"
+[auth]
+mode = "static"
+static_tokens = "{tokens}"
+[index]
+disk_floor_gb = 0
+{deps}
+"#,
+            data = root.join("data").display(),
+            tokens = tokens.display(),
+        ),
+    )
+    .unwrap();
+    config
+}
+
+/// `check-config` or `run`: whether it succeeded, and its stderr. Only for
+/// a `run` that must refuse to start.
+fn deps_cli(cmd: &str, config: &Path, seam: Option<&str>) -> (bool, String) {
+    let mut c = Command::new(bin());
+    c.args([cmd, "--config"])
+        .arg(config)
+        .env_remove("LANTERNFISH_TEST_DEPS")
+        .stdin(Stdio::null());
+    if let Some(v) = seam {
+        c.env("LANTERNFISH_TEST_DEPS", v);
+    }
+    let out = c.output().unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// `[deps]`: `check-config` and `run` refuse what this version cannot do
+/// and values that make no sense, and name the key.
+#[test]
+fn deps_settings_are_checked() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let root = dir.path();
+    let not_yet = "deps.enabled = true is not available in this version; leave it false";
+    for cmd in ["check-config", "run"] {
+        let c = deps_config(root, "", "[deps]\nenabled = true");
+        // Only the exact value `1` opens the exception for tests.
+        for seam in [None, Some("0"), Some("")] {
+            let (ok, err) = deps_cli(cmd, &c, seam);
+            assert!(!ok && err.contains(not_yet), "{cmd} {seam:?}: {err}");
+        }
+        for (serve, deps, want) in [
+            ("", "build_memory_mb = 511", "deps.build_memory_mb"),
+            ("", "release_files = 0", "deps.release_files"),
+            (
+                "",
+                "release_names = [\"ok/*\", \"x[\"]",
+                "deps.release_names",
+            ),
+            ("", "release_names = [\"\"]", "deps.release_names"),
+            ("", "release_name = []", "release_name"),
+            ("arm = \"search\"", "enabled = true", "[deps] enabled"),
+        ] {
+            let c = deps_config(root, serve, &format!("[deps]\n{deps}"));
+            let (ok, err) = deps_cli(cmd, &c, Some("1"));
+            assert!(!ok && err.contains(want), "{cmd} {deps}: {err}");
+        }
+    }
+    for deps in [
+        "",
+        "[deps]",
+        "[deps]\nenabled = false\nbuild_memory_mb = 512\nrelease_files = 1\nrelease_names = []",
+        "[deps]\nrelease_names = [\"release/*\"]",
+    ] {
+        let (ok, err) = deps_cli("check-config", &deps_config(root, "", deps), None);
+        assert!(ok, "{deps}: {err}");
+    }
+    let c = deps_config(root, "", "[deps]\nenabled = true");
+    let (ok, err) = deps_cli("check-config", &c, Some("1"));
+    assert!(ok, "{err}");
+}
+
+/// `/readyz` with what differs between any two runs taken out: every age,
+/// lag and time.
+fn readyz_shape(ops: &str) -> (u16, Value) {
+    fn strip(v: &mut Value) {
+        match v {
+            Value::Object(m) => {
+                m.retain(|k, _| !k.ends_with("_s") && !k.ends_with("_ms"));
+                m.values_mut().for_each(strip);
+            }
+            Value::Array(a) => a.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    let (st, b) = request(ops, "GET", "/readyz", None, b"");
+    let mut v = serde_json::from_slice(&b).unwrap();
+    strip(&mut v);
+    (st, v)
+}
+
+/// With `[deps]` on (tests only), the daemon runs the build thread, whose
+/// builder always fails: `/metrics` counts it, `/readyz` and the rest of
+/// the daemon are as without it. With the setting off there is no trace.
+#[test]
+fn deps_builds_fail_alone() {
+    let run = |deps: &str| {
+        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let c = deps_config(dir.path(), "", deps);
+        let mut d = common::spawn(&c, &[("LANTERNFISH_TEST_DEPS", "1".into())]);
+        d.wait_query(Duration::from_secs(60));
+        let ops = d.wait_ops(Duration::from_secs(60));
+        (dir, d, ops)
+    };
+    let metrics = |ops: &str| {
+        let (st, b) = request(ops, "GET", "/metrics", None, b"");
+        assert_eq!(st, 200);
+        String::from_utf8(b).unwrap()
+    };
+    let (off_dir, off, off_ops) = run("");
+    let (on_dir, mut on, on_ops) = run("[deps]\nenabled = true");
+    const FAILED: &str = "lf_deps_builds_total{outcome=\"failed\"} ";
+    let m = common::eventually(Duration::from_secs(60), "a failed build", || {
+        let m = metrics(&on_ops);
+        m.lines()
+            .find_map(|l| l.strip_prefix(FAILED))
+            .is_some_and(|n| n != "0")
+            .then_some(m)
+    });
+    for l in [
+        "lf_deps_builds_total{outcome=\"ok\"} 0",
+        "lf_deps_builds_total{outcome=\"disk_floor\"} 0",
+        "lf_deps_graph_bytes 0",
+    ] {
+        assert!(m.lines().any(|x| x == l), "{l}: {m}");
+    }
+    assert!(m.contains("\nlf_deps_last_build_seconds "), "{m}");
+    // No build has succeeded, so there is no time of one.
+    assert!(
+        !m.contains("\nlf_deps_last_success_timestamp_seconds "),
+        "{m}"
+    );
+    assert!(
+        on.log
+            .lock()
+            .unwrap()
+            .contains("no builder in this version"),
+        "{}",
+        on.log.lock().unwrap()
+    );
+    assert!(!on_dir.path().join("data/deps/CURRENT").exists());
+
+    let (st, ready) = readyz_shape(&on_ops);
+    assert_eq!(st, 200, "{ready}");
+    assert_eq!((st, ready), readyz_shape(&off_ops));
+    assert!(!metrics(&off_ops).contains("lf_deps_"));
+    assert!(!off_dir.path().join("data/deps").exists());
+    drop(off);
+
+    common::send_sigterm(&on.child);
+    let status = common::eventually(Duration::from_secs(30), "exit after SIGTERM", || {
+        on.child.try_wait().unwrap()
+    });
+    assert!(status.success(), "{status:?}");
+}
+
+/// With `[deps]` off, the index role removes the graph and what a killed
+/// build left, and nothing else differs. A process without the index role
+/// builds nothing and leaves `deps/` alone.
+#[test]
+fn deps_files_go_with_the_setting() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let c = deps_config(dir.path(), "", "");
+    let deps = dir.path().join("data/deps");
+    let fill = || {
+        std::fs::create_dir_all(deps.join("build")).unwrap();
+        for f in ["CURRENT", "graph-1.db", "lock", "build/out"] {
+            std::fs::write(deps.join(f), "x").unwrap();
+        }
+    };
+    fill();
+    common::private_data_dir(&c);
+    let run = |c: &Path| {
+        let mut d = common::spawn(c, &[("LANTERNFISH_TEST_DEPS", "1".into())]);
+        d.wait_query(Duration::from_secs(60));
+        let ops = d.wait_ops(Duration::from_secs(60));
+        (d, ops)
+    };
+    let metrics = |ops: &str| {
+        let (st, b) = request(ops, "GET", "/metrics", None, b"");
+        assert_eq!(st, 200);
+        String::from_utf8(b).unwrap()
+    };
+    let (d, ops) = run(&c);
+    common::eventually(Duration::from_secs(60), "deps/ is removed", || {
+        (!deps.exists()).then_some(())
+    });
+    assert!(!metrics(&ops).contains("lf_deps_"));
+    drop(d);
+
+    // Serve alone, over the generation the first process published, with
+    // the setting off and on.
+    fill();
+    for on in ["", "[deps]\nenabled = true"] {
+        let c = deps_config(dir.path(), "", on);
+        let text = std::fs::read_to_string(&c).unwrap();
+        std::fs::write(&c, text.replace("[\"index\", \"serve\"]", "[\"serve\"]")).unwrap();
+        let (mut d, ops) = run(&c);
+        assert!(!metrics(&ops).contains("lf_deps_"), "{on}");
+        common::send_sigterm(&d.child);
+        let status = common::eventually(Duration::from_secs(30), "exit after SIGTERM", || {
+            d.child.try_wait().unwrap()
+        });
+        assert!(status.success(), "{status:?}");
+        // The whole life of the process touched nothing.
+        assert!(deps.join("build/out").exists(), "{on}");
+        assert!(!d.log.lock().unwrap().contains("deps_"), "{on}");
+    }
+}
