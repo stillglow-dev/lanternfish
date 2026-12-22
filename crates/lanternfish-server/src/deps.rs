@@ -40,6 +40,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use lanternfish_deps::Scope as DepScope;
+use lanternfish_deps::facts::indirect;
 use lanternfish_deps::facts::serve as facts;
 use lanternfish_deps::query::{self, Filters, IMPACT_DEFAULT_SCOPES, Visible, parse_coordinate};
 use lanternfish_deps::version::parse_range;
@@ -110,6 +111,14 @@ time only, conditional only under its note, dropped/bundled/not_transitive/\
 not_published are not inherited, and unknown is not settled (never read it \
 as absent). The graph is static: confirm with read_file or search_code when \
 it matters.";
+
+/// What the three tools that can list indirect packages say about the ones
+/// the graph does not hold ([`indirect_skip`]).
+const INDIRECT_TEXT: &str = "Indirect packages (pulled in by another package) are held only for \
+Go (go 1.17+), uv, poetry and compiled requirements files, NuGet lockfiles and Gradle lockfiles, \
+not for npm, yarn, pnpm, bun, Cargo or Maven, nor without a lockfile. When they are asked for and \
+a module in scope lacks them, the answer is complete=false with indirect_not_read in skipped: no \
+row is then not proof that a package is unused.";
 
 /// A read-only dependency graph, shared by every request.
 #[derive(Clone)]
@@ -200,13 +209,15 @@ pub fn definitions() -> Vec<Value> {
                  the published artifact keeps them; do not treat differs/unchecked edges as \
                  confirmed dependencies. resolved is the statically resolved build version \
                  (range: the build tool picks within it; unresolved: says why); \
-                 version_range compares it. Default limit {DEFAULT_LIMIT}.\nExamples:\n\
+                 version_range compares it. {INDIRECT_TEXT} Default limit {DEFAULT_LIMIT}.\nExamples:\n\
                  {{\"coordinate\": \"maven:com.example:widget\"}}\n\
                  {{\"coordinate\": \"npm:@acme/ui\", \"version_range\": \"<2.1.0\", \"include_transitive\": true}}"
             ),
             with(
                 json!({
                     "coordinate": {"type": "string", "description": coord},
+                    "include_transitive": {"type": "boolean", "default": false,
+                        "description": "also count the indirect packages the graph holds (see indirect_not_read)"},
                     "version_range": {"type": "string",
                         "description": "keep dependents whose locked (else declared) version is in this range, in the ecosystem's grammar"},
                 }),
@@ -309,7 +320,7 @@ pub fn definitions() -> Vec<Value> {
                  supplies it (properties, parents, BOMs, catalogs, platforms, CPM, lockfiles), \
                  statically, without running the build. kind exact | range (the build tool \
                  picks within it) | unresolved (reason says why, e.g. external_bom g:a:V). \
-                 Submodule pins map the gitlink commit to tags. Default limit \
+                 Submodule pins map the gitlink commit to tags. {INDIRECT_TEXT} Default limit \
                  {DEFAULT_LIMIT}.\nExamples:\n\
                  {{\"repo\": \"host/acme/api\", \"coordinate\": \"maven:org.example:codec\"}}\n\
                  {{\"repo\": \"host/acme/api\", \"ref\": \"v3.2.0\", \"module\": \"svc/pom.xml\"}}"
@@ -322,7 +333,7 @@ pub fn definitions() -> Vec<Value> {
                     "coordinate": {"type": "string", "description": coord},
                     "scope": {"type": "string", "description": "only this scope (compile, runtime, test, ...)"},
                     "include_lock_only": {"type": "boolean", "default": false,
-                        "description": "also list transitive lockfile entries"},
+                        "description": "also list the indirect packages the graph holds (see indirect_not_read)"},
                     "include_nonprimary": {"type": "boolean", "default": false,
                         "description": "also list fixture, example, vendored and build-logic modules"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": DEFAULT_LIMIT,
@@ -343,7 +354,7 @@ pub fn definitions() -> Vec<Value> {
                  and maybe (a range that straddles it, or not comparable); outside=true \
                  (default) returns outside plus maybe rows, never dropping maybe. Unresolved \
                  rows are listed with reasons and make the answer complete=false. Counts are \
-                 per bucket. Default limit {DEFAULT_LIMIT}.\nExamples:\n\
+                 per bucket. {INDIRECT_TEXT} Default limit {DEFAULT_LIMIT}.\nExamples:\n\
                  {{\"coordinate\": \"maven:org.example:codec\", \"range\": \"[1.16,)\"}}\n\
                  {{\"coordinate\": \"npm:lodash\", \"range\": \">=4.17.21\", \"group_by\": \"repo\"}}"
             ),
@@ -357,7 +368,7 @@ pub fn definitions() -> Vec<Value> {
                         "description": "branches, tags or globs (refs/heads/release/*); default: default branches"},
                     "scope": {"type": "string", "description": "only this scope (compile, runtime, test, ...)"},
                     "include_lock_only": {"type": "boolean", "default": true,
-                        "description": "count transitive lockfile entries"},
+                        "description": "also count the indirect packages the graph holds (see indirect_not_read)"},
                     "include_nonprimary": {"type": "boolean", "default": false,
                         "description": "also count fixture, example, vendored and build-logic modules"},
                     "group_by": {"type": "string", "enum": ["version", "repo"], "default": "version",
@@ -565,6 +576,65 @@ fn capped_skips(rows: &[(String, String, String)]) -> Vec<Skipped> {
             sk
         })
         .collect()
+}
+
+/// The `indirect_not_read` shortfall of an answer that was asked to count
+/// indirect packages: the modules it covers whose indirect packages the
+/// graph does not hold in full ([`indirect::unread`]). One entry however
+/// many modules, so it never crowds out the others. `scope` is the
+/// `(repo, ref)` of a tool that answers for one. `None` when nothing is
+/// missing, and on the frozen deps arms, whose answers stay as they were.
+fn indirect_skip(
+    core: &Core,
+    conn: &Connection,
+    q: &indirect::Query<'_>,
+    vis: &Visible,
+    scope: Option<(&str, &str)>,
+) -> Result<Option<Skipped>, ToolError> {
+    if core.toolset().arm().is_frozen_deps() {
+        return Ok(None);
+    }
+    let u = indirect::unread(conn, q, vis)
+        .map_err(|_| crate::oplog::internal_at("deps.indirect", "deps_store"))?;
+    if u.modules == 0 {
+        return Ok(None);
+    }
+    let per: Vec<String> = u
+        .by_ecosystem
+        .iter()
+        .map(|(e, n)| format!("{e} {n}"))
+        .collect();
+    let mut why = Vec::new();
+    if u.locked > 0 {
+        why.push(format!(
+            "{} with a lockfile that is not read in full (search it with search_code)",
+            u.locked
+        ));
+    }
+    if u.modules > u.locked {
+        why.push(format!(
+            "{} with no lockfile that lists every package",
+            u.modules - u.locked
+        ));
+    }
+    let mut sk = Skipped::new(
+        "indirect_not_read",
+        SkipScope {
+            repo: scope.map(|s| s.0.to_string()),
+            ref_name: scope.map(|s| s.1.to_string()),
+        },
+        "search_code",
+        format!(
+            "indirect packages are missing for {} module(s) in {} repo(s) ({}): {}; a package \
+             with no row here may still be used there",
+            u.modules,
+            u.repos,
+            per.join(", "),
+            why.join(", ")
+        ),
+    );
+    sk.count = Some(u.modules);
+    Ok(Some(sk))
 }
 
 fn parse<T: serde::de::DeserializeOwned>(args: &Value) -> Result<T, ToolError> {
@@ -938,10 +1008,22 @@ pub(crate) fn graph(
                 .ok_or_else(|| crate::oplog::internal_at("deps.snapshot", "invariant"))?;
             let vis = visible(ctx);
             from_graph = true;
-            let out = db.with(|conn| {
-                query::dependents(conn, &c, a.version_range.as_deref(), &f, &vis)
-                    .map_err(|_| crate::oplog::internal_at("deps.dependents", "deps_store"))
+            let (out, short) = db.with(|conn| {
+                let out = query::dependents(conn, &c, a.version_range.as_deref(), &f, &vis)
+                    .map_err(|_| crate::oplog::internal_at("deps.dependents", "deps_store"))?;
+                let q = indirect::Query {
+                    ecosystem: Some(c.ecosystem),
+                    include_nonprimary: f.include_nonprimary,
+                    ..Default::default()
+                };
+                let short = match f.include_transitive {
+                    true => indirect_skip(core, conn, &q, &vis, None)?,
+                    false => None,
+                };
+                Ok((out, short))
             })?;
+            incomplete |= short.is_some();
+            skipped.extend(short);
             let t = out.truncated;
             (to_value(&out)?, t, false, &["results"], owned)
         }
@@ -1075,8 +1157,8 @@ pub(crate) fn graph(
                 include_nonprimary: a.include_nonprimary.unwrap_or(false),
                 limit,
             };
-            let out = db.with(|conn| {
-                facts::build_facts(conn, &id, &ref_name, &ff, &vis).map_err(|e| {
+            let (out, short) = db.with(|conn| {
+                let out = facts::build_facts(conn, &id, &ref_name, &ff, &vis).map_err(|e| {
                     if e.to_string().starts_with("no snapshot") {
                         ToolError::new(ErrorCode::UnknownRef)
                             .detail(format!("no dependency graph for {id}@{ref_name}"))
@@ -1084,8 +1166,22 @@ pub(crate) fn graph(
                     } else {
                         graph_err(&id)(e)
                     }
-                })
+                })?;
+                let refs = HashSet::from([(id.clone(), ref_name.clone())]);
+                let q = indirect::Query {
+                    ecosystem: ff.coordinate.as_ref().map(|c| c.ecosystem),
+                    refs: Some(&refs),
+                    module: ff.module.as_deref(),
+                    include_nonprimary: ff.include_nonprimary,
+                };
+                let short = match ff.include_lock_only {
+                    true => indirect_skip(core, conn, &q, &vis, Some((&id, &ref_name)))?,
+                    false => None,
+                };
+                Ok((out, short))
             })?;
+            incomplete |= short.is_some();
+            skipped.extend(short);
             let t = out.truncated;
             (to_value(&out)?, t, false, &["results", "pins"], owned)
         }
@@ -1142,10 +1238,24 @@ pub(crate) fn graph(
                 by_repo,
                 limit,
             };
-            let out = db.with(|conn| {
-                facts::resolved_versions(conn, &c, &rf, &vis)
-                    .map_err(|_| crate::oplog::internal_at("deps.resolved_versions", "deps_store"))
+            let (out, short) = db.with(|conn| {
+                let out = facts::resolved_versions(conn, &c, &rf, &vis).map_err(|_| {
+                    crate::oplog::internal_at("deps.resolved_versions", "deps_store")
+                })?;
+                let q = indirect::Query {
+                    ecosystem: Some(c.ecosystem),
+                    refs: rf.refs.as_ref(),
+                    module: None,
+                    include_nonprimary: rf.include_nonprimary,
+                };
+                let short = match rf.include_lock_only {
+                    true => indirect_skip(core, conn, &q, &vis, None)?,
+                    false => None,
+                };
+                Ok((out, short))
             })?;
+            incomplete |= short.is_some();
+            skipped.extend(short);
             if out.unresolved_total > 0 {
                 incomplete = true;
                 skipped.extend(unresolved_skips(&out.unresolved_at));

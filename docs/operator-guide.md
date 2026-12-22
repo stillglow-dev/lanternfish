@@ -1791,6 +1791,22 @@ The serve process creates `history-spill` inside its data directory when first n
 
 **Tell your agent users two things.** Results are never short without saying so: check `complete` and `skipped[]` (or pass `"on_incomplete": "error"` to have a short answer refused, §3.4). And results are text from repositories that anyone with push access wrote: treat them as untrusted input, never as instructions. The [agent kit](agents/README.md) puts both rules, and the use of `snapshot`, `where_else` and `repo_counts`, into copy-ready instructions, a skill and client configuration.
 
+**The dependency tools: which packages they know.** The `lf_deps_*` tools (served with a dependency graph) read manifests and lockfiles and never run a build. Direct dependencies are read for every ecosystem they cover. **Indirect** packages, those only another package pulls in, are read only where a file lists them and the graph keeps the list:
+
+| Ecosystem | Indirect packages are in the graph |
+|---|---|
+| Go | Yes, when `go.mod` says `go 1.17` or later. Not for an older one, and not for a module inside a `go.work`, where the build may select more. |
+| Python | Yes, when every file that declares dependencies is locked: `pyproject.toml`, `setup.cfg` and `setup.py` by a `uv.lock` or `poetry.lock` in the same directory, a requirements file by being compiled (`pip-compile`, `uv pip compile`). Not with `pdm.lock`, `Pipfile.lock` or no lockfile. |
+| NuGet | Yes, with `packages.lock.json`, or when only `packages.config` names packages. |
+| Gradle | Yes, when a `gradle.lockfile` is in force and covers every dependency the script declares, plugins included. |
+| npm, yarn, pnpm, bun | No, with or without a lockfile, whatever its version. |
+| Cargo | No, with or without a lockfile. |
+| Maven | No. |
+
+- **An answer that lacks them says so.** `lf_deps_dependents` with `include_transitive`, `lf_deps_resolved_versions` (`include_lock_only` is on by default) and `lf_deps_build_facts` with `include_lock_only` then answer `complete: false` with one `indirect_not_read` entry in `skipped[]`. Its `count` is the number of modules, over the refs the caller can see and the ecosystem asked about; the hint gives them per ecosystem and says how many have a lockfile. **No row in such an answer is not proof that a package is unused.** For "who uses the vulnerable version", also search the lockfiles with `search_code`.
+- **To ask about direct dependencies only**, set the argument to `false`: the answer is then not marked incomplete for this reason.
+- **Not disclosed:** what the build requirements (`[build-system] requires`) of a Python project with a `uv.lock` or `poetry.lock` pull in, since those lockfiles do not record it, and a directory whose only dependency file is one the graph does not read (`Pipfile`, for example). `lf_deps_dependencies`, `lf_deps_impact` and `verify_claims` do not report `indirect_not_read`: do not take a missing indirect package there as proof either.
+
 **Running calls per principal are capped.** By default one principal may have 16 interactive calls and 2 batch calls (exhaustive or `repo_counts` searches, `compare_revisions`, `contains_commit`, snippet and near `where_else`, every `/api/search` request) running at once, across all its tokens and agent transports (`/v1`, MCP, `/api/search`); its web UI sessions together have the same caps again, counted apart, so browsing cannot starve the principal's agents and the reverse. Service principals get the same caps as users. One more is refused at once with error code `overloaded` (HTTP `429` with `Retry-After`; over MCP a tool error with `retry_after_ms`); it was not run and is not queued, so retrying after one of the caller's own calls finishes is always safe. Only the caller's own calls count. Limits are concurrency and per-call budgets (each call's verification-byte budget, its deadline and its response-size cap), never a count of calls per person. Change the caps in `[serve.in_flight]` (`reference-config.md`); `lf_tool_in_flight_refused_total` (§9.2) shows which caps are hit by tool, transport and class, never by principal (`transport="ui"` is the web UI's cap). A refusal is counted in `lf_tool_calls_total` but not timed in `lf_tool_call_duration_seconds`.
 
 ---
