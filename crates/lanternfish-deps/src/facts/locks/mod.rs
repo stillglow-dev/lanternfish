@@ -1166,7 +1166,7 @@ impl LockOccurrence {
     ///
     /// Past [`LockCaps::loose`] the edges are not read, and without edges
     /// there is nothing to exchange.
-    pub fn finish(&mut self, caps: &LockCaps) {
+    fn finish(&mut self, caps: &LockCaps) {
         self.loose.sort_unstable();
         self.loose.dedup();
         if self.loose.len() > caps.loose {
@@ -1213,16 +1213,35 @@ impl LockOccurrence {
     }
 }
 
+/// The occurrences of one snapshot as [`finish_occurrences`] leaves them,
+/// and the only form in which they may be inserted: whatever writes them
+/// takes this type, so that forgetting the call does not compile. They can
+/// be read and not changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FinishedLocks(Vec<LockOccurrence>);
+
+impl FinishedLocks {
+    /// In path order.
+    pub fn as_slice(&self) -> &[LockOccurrence] {
+        &self.0
+    }
+}
+
 /// Put all occurrences of one snapshot in their stored form: each one
 /// finished ([`LockOccurrence::finish`]), one per path, each module under
-/// one, in path order. The writer calls this before it inserts anything.
+/// one, in path order.
 ///
 /// The tables refuse a second row for the same key, and an error there would
 /// stop the build of every repository because of one. Repeats that agree
 /// become one row. Repeats that do not agree leave nothing that says read:
 /// a path with two contents is not read, and a module under two lockfiles
 /// stays under the first and is [`StartsReason::DeclarationNotCompared`].
-pub fn finish_occurrences(locks: &mut Vec<LockOccurrence>, caps: &LockCaps) {
+///
+/// Whatever takes content away ([`LockOccurrence::drop_content`]) comes
+/// before this. The loose rows of the snapshot are capped here, in path
+/// order: an occurrence that would pass [`LockCaps::snapshot_loose`] keeps
+/// none and its edges are not read, and it uses up nothing.
+pub fn finish_occurrences(mut locks: Vec<LockOccurrence>, caps: &LockCaps) -> FinishedLocks {
     locks.sort_by(|a, b| a.path.cmp(&b.path));
     let mut one_per_path: Vec<LockOccurrence> = Vec::with_capacity(locks.len());
     for l in locks.drain(..) {
@@ -1231,13 +1250,19 @@ pub fn finish_occurrences(locks: &mut Vec<LockOccurrence>, caps: &LockCaps) {
             _ => one_per_path.push(l),
         }
     }
-    *locks = one_per_path;
+    let mut locks = one_per_path;
 
     // Module -> where it is kept (occurrence, position in it).
     let mut kept_at: HashMap<ModuleIdx, (usize, usize)> = HashMap::new();
     let mut doubted: Vec<((usize, usize), StartsState)> = Vec::new();
+    let mut loose = 0usize;
     for (i, l) in locks.iter_mut().enumerate() {
         l.finish(caps);
+        if loose.saturating_add(l.loose.len()) > caps.snapshot_loose {
+            l.status.lose_edges(LockReason::LooseCap);
+            l.loose = Vec::new();
+        }
+        loose += l.loose.len();
         let mut n = 0;
         l.modules.retain(|m| match kept_at.entry(m.module) {
             Entry::Occupied(at) => {
@@ -1257,4 +1282,5 @@ pub fn finish_occurrences(locks: &mut Vec<LockOccurrence>, caps: &LockCaps) {
             m.state = m.state.first(state).first(two);
         }
     }
+    FinishedLocks(locks)
 }
