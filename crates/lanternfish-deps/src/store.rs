@@ -267,7 +267,10 @@ impl GraphWriter {
     /// A database that is thrown away, for a caller that needs a corpus and
     /// no graph. SQLite keeps it in a temporary file of its own.
     pub fn scratch() -> Result<Self> {
-        Self::start(Connection::open("").context("open a scratch database")?, None)
+        Self::start(
+            Connection::open("").context("open a scratch database")?,
+            None,
+        )
     }
 
     fn start(conn: Connection, files: Option<(PathBuf, PathBuf)>) -> Result<Self> {
@@ -346,7 +349,10 @@ fn write_rows(
             "bf_resolver_version",
             crate::facts::RESOLVER_VERSION
         ])?;
-        ins_meta.execute(params!["bf_lock_version", crate::facts::locks::LOCK_VERSION])?;
+        ins_meta.execute(params![
+            "bf_lock_version",
+            crate::facts::locks::LOCK_VERSION
+        ])?;
         for (k, v) in meta {
             ins_meta.execute(params![k, v])?;
         }
