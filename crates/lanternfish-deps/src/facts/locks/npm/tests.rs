@@ -793,6 +793,31 @@ fn a_key_over_the_cap_is_skipped() {
 }
 
 #[test]
+fn a_version_1_key_over_the_cap_is_skipped() {
+    let key = "k".repeat(LockCaps::DEFAULT.key_bytes + 1);
+    let g = read_text(&v1(&[
+        &format!(
+            r#""{key}":{{"version":"npm:real@1.0.0","dependencies":{{"b":{{"version":"1.0.0"}}}}}}"#
+        ),
+        r#""a":{"version":"1.0.0"}"#,
+    ]));
+    assert_eq!(entry_lines(&g), ["b@1.0.0:2", "a@1.0.0:3"]);
+    assert_eq!(
+        (reasons(&g), g.skipped),
+        (both(LockReason::LinesSkipped), 1)
+    );
+    // At the cap it is an entry.
+    let g = read_text(&v1(&[&format!(
+        r#""{}":{{"version":"npm:real@1.0.0"}}"#,
+        &key[1..]
+    )]));
+    assert_eq!(
+        (entry_lines(&g), reasons(&g)),
+        (vec!["real@1.0.0:2".into()], READ)
+    );
+}
+
+#[test]
 fn folders_that_hold_nothing_cost_no_lookups() {
     // A key just under the cap, with 2,000 folders above it.
     let key = "a/".repeat(2_000) + "a";
