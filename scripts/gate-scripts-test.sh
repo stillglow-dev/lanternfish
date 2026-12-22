@@ -1,0 +1,530 @@
+#!/usr/bin/env bash
+# Tests of the script-tests step of scripts/gate.sh, which runs the script
+# test files side by side: every file runs, one that fails, hangs or is
+# killed fails the gate, each file's output stays whole and in the listed
+# order, no more run at once than the limit, and a gate that is stopped
+# leaves none of their processes behind. The gate runs in a throwaway
+# repository with toy test files and a stand-in for cargo. No build runs.
+# At the end the same for the shells of ops/install/install-test.sh.
+# INT, TERM, HUP and QUIT at their defaults, whatever the caller ignores, as
+# in gate-test.sh: the signals sent here must arrive.
+if [ -z "${LF_TEST_TERM_DFL:-}" ]; then
+  LF_TEST_TERM_DFL=1 exec python3 -I -c 'import os, signal, sys
+for s in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT", "SIGPIPE", "SIGXFSZ"):
+    signal.signal(getattr(signal, s), signal.SIG_DFL)
+os.execvp(sys.argv[1], sys.argv[1:])' bash "$0" "$@"
+fi
+set -uo pipefail
+GATE="$(cd "$(dirname "$0")" && pwd)/gate.sh"
+INSTALL_TEST="$(cd "$(dirname "$0")/.." && pwd)/ops/install/install-test.sh"
+# shellcheck disable=SC2046
+unset $(git rev-parse --local-env-vars 2>/dev/null)
+TMP="$(mktemp -d)" || exit 1
+[ -d "$TMP" ] || exit 1
+GATE_PID=""
+noted() { # the processes a toy noted that still run
+  local f p
+  for f in "$REC"/*.pid; do
+    # By their start too: the system gives the id of a dead one to another.
+    p="$(cat "$f" 2>/dev/null)"
+    [ -n "$p" ] && [ "$(ps -o lstart= -p "$p" 2>/dev/null)" = "$(cat "$f.start")" ] || continue
+    case "$(ps -o stat= -p "$p" 2>/dev/null)" in "" | Z*) ;; *) echo "$p" ;; esac
+  done
+}
+cleanup() {
+  local p
+  [ -z "$GATE_PID" ] || kill -KILL "$GATE_PID" 2>/dev/null
+  # What a toy left behind when a check fails.
+  for p in $(noted); do kill -KILL "$p" 2>/dev/null; done
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+FAILS=0
+truth() { # name, condition result (0 = ok), what to show when it fails
+  if [ "$2" = 0 ]; then echo "ok   $1"; else
+    echo "FAIL $1"
+    [ -z "${3:-}" ] || printf '%s\n' "$3" | sed 's/^/    /'
+    FAILS=$((FAILS + 1))
+  fi
+}
+
+unset CARGO_TARGET_DIR LF_GATE_SCRIPT_JOBS LF_GATE_SCRIPT_S
+export LF_GATE_DIR="$TMP/gate" LF_GATE_MIN_FREE_GB=0 LF_GATE_STOP_FREE_GB=0
+export LF_GATE_WAIT_MIN=0 LF_GATE_FF_GRACE_S=0 LF_GATE_BASE=main
+export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid
+export GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
+export REC="$TMP/rec" MODE=pass
+PS="$(command -v ps)" # not a stand-in, which the toys would find first
+export PS
+
+git init -q -b main "$TMP/repo"
+cd "$TMP/repo" || exit 1
+mkdir -p scripts ops/x eval
+touch scripts/check-no-local-paths.sh scripts/third-party-licenses.py
+# The toys, in the listed order: eval/test_a.py, then ops/x/b-test.sh, then
+# scripts/c-test.sh, d-test.sh and e-test.sh. Each notes that it ran.
+cat >eval/test_a.py <<'PY'
+import os, pathlib, signal, sys, time
+rec = pathlib.Path(os.environ["REC"])
+with open(rec / "ran", "a") as f:
+    f.write("a\n")
+print("a: first line", flush=True)
+if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
+    print("a: started with SIGCHLD ignored")
+    sys.exit(1)
+# In the mode "meet" it can only pass while the last file runs beside it.
+if os.environ["MODE"] == "meet":
+    end = time.monotonic() + 20
+    while not (rec / "e.started").exists():
+        if time.monotonic() > end:
+            print("a: e never started")
+            sys.exit(1)
+        time.sleep(0.05)
+    time.sleep(1)
+print("a: last line", file=sys.stderr)
+PY
+cat >ops/x/b-test.sh <<'SH'
+note() { # NAME PID
+  "$PS" -o lstart= -p "$2" >"$REC/$1.pid.start"
+  echo "$2" >"$REC/$1.pid"
+}
+export -f note
+echo b >>"$REC/ran"
+echo "b: out"
+[ "$MODE" != fail ] || { echo "b: this one fails"; exit 3; }
+[ "$MODE" != killed ] || kill -KILL $$
+# Ends with 0, but nothing is left to say so.
+if [ "$MODE" = unproven ]; then
+  sleep 300 &
+  note child $!
+  note hung $!
+  kill -KILL "$PPID"
+  exit 0
+fi
+if [ "$MODE" = hang ]; then
+  # Deaf to TERM, and a child in a process group of its own.
+  trap '' TERM
+  set -m
+  sleep 300 &
+  note child $!
+  set +m
+  note hung $$
+  while :; do sleep 1; done
+fi
+if [ "$MODE" = stop ]; then
+  # Its clean-up takes a second, as does that of the shells it starts. The
+  # child, in a process group of its own, notes the TERM it gets.
+  own='d="$(mktemp -d "$REC/own.XXXXXX")"; trap "sleep 1; rm -rf \"$d\"" EXIT'
+  eval "$own"
+  for n in 1 2 3 4 5 6 7 8; do bash -c "$own; sleep 300; :" & done
+  set -m
+  bash -c 'trap ": >\"\$REC/told\"; exit" TERM
+    sleep 300 &
+    note sleep $!
+    wait' &
+  note child $!
+  set +m
+  until [ -s "$REC/sleep.pid" ] && [ "$(ls -d "$REC"/own.* | wc -l)" -eq 9 ]; do sleep 0.1; done
+  sleep 0.3
+  "$PS" -o ppid= -p "$PPID" >"$REC/runner"
+  note hung $$
+  sleep 300
+fi
+if [ "$MODE" = kin ]; then
+  # Three processes, each found in one way only: by the session, by the
+  # process group (when ps gives no session), and, deaf to TERM in a session
+  # of its own, by its parent and then by having been known before.
+  (set -m; sleep 300 & note session $!)
+  (sleep 300 & note group $!)
+  python3 -I -c 'import os, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+os.setsid()
+open(sys.argv[1], "w").close()
+time.sleep(300)' "$REC/ready" &
+  note child $!
+  until [ -e "$REC/ready" ]; do sleep 0.1; done
+  note hung $$
+  sleep 300
+fi
+if [ "$MODE" = between ]; then
+  # TERM for the runner once it has seen this file end, and before it starts
+  # the next.
+  runner="$("$PS" -o ppid= -p "$PPID")"
+  (while kill -0 "$PPID"; do sleep 0.01; done; kill -TERM $runner) >/dev/null 2>&1 &
+fi
+if [ "$MODE" = hold ]; then
+  note hung $$
+  until [ -e "$REC/go" ]; do sleep 0.1; done
+fi
+printf 'b: no newline at the end'
+SH
+cat >scripts/c-test.sh <<'SH'
+echo c >>"$REC/ran"
+if [ "$MODE" = count ]; then
+  # How many of c, d and e run at once, as each of them sees it.
+  : >"$REC/in.$$"
+  sleep 0.7
+  ls "$REC" | grep -c '^in\.' >>"$REC/seen"
+  sleep 0.3
+  rm "$REC/in.$$"
+fi
+echo "c: out"
+SH
+sed 's/c: out/d: out/; s/echo c >>/echo d >>/' scripts/c-test.sh >scripts/d-test.sh
+sed 's/c: out/e: out/; s/echo c >>/: >"$REC\/e.started"; echo e >>/' scripts/c-test.sh >scripts/e-test.sh
+git add . && git commit -q -m base
+
+cat >"$TMP/runner" <<'MOCK'
+cargo() {
+  case "$1 $2" in
+    "nextest --version") echo 'cargo-nextest 0.9.152' ;;
+    "nextest run") echo '     Summary [   0.310s] 8 tests run: 8 passed' ;;
+    "test --doc") echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured' ;;
+  esac
+}
+# The gate's runner of the script tests: RUNNER_LATE seconds late, and with
+# the stand-ins in the directory STUBS before its other programs.
+exec() {
+  : >"$REC/runner.starts"
+  sleep "${RUNNER_LATE:-0}"
+  PATH="${STUBS:+$STUBS:}$PATH"
+  builtin exec "$@"
+}
+pkill() {
+  sleep "${PKILL_LATE:-0}"
+  command pkill "$@"
+}
+gate="$1"
+shift
+source "$gate" --full HEAD
+MOCK
+mkdir "$TMP/slow" "$TMP/broken" "$TMP/nosess"
+printf '#!/bin/sh\n%s "$@" | awk "{ \\$4 = 0; print }"\n' "$PS" >"$TMP/nosess/ps" # as on macOS
+printf '#!/bin/sh\nsleep 0.3\nexec %s "$@"\n' "$PS" >"$TMP/slow/ps"
+printf '#!/bin/sh\nexit 1\n' >"$TMP/broken/ps"
+chmod +x "$TMP"/*/ps
+START=(env) # what starts the gate
+wait_gate() { # SECONDS: waits for the gate, so long at most; sets rc and out
+  local end=$((SECONDS + $1))
+  while kill -0 "$GATE_PID" 2>/dev/null; do
+    if [ "$SECONDS" -ge "$end" ]; then
+      echo "the gate did not end in $1 s" >>"$TMP/out"
+      kill -KILL "$GATE_PID" $(noted) 2>/dev/null
+      break
+    fi
+    sleep 0.1
+  done
+  wait "$GATE_PID" 2>/dev/null
+  rc=$?
+  GATE_PID=""
+  out="$(cat "$TMP/out")"
+}
+gate() { # MODE: runs a full gate of the toys; sets rc, out and log
+  MODE="$1"
+  rm -rf "$REC"
+  mkdir "$REC"
+  "${START[@]}" bash "$TMP/runner" "$GATE" >"$TMP/out" 2>&1 &
+  GATE_PID=$!
+  wait_gate 90
+  read_log
+}
+read_log() { # sets log: the step's part of the gate's log
+  log="$(sed -n '/^== script-tests: /,/^== script-tests: exit /p' "$(sed -n 's/^gate: .*, log \(.*\.log\)$/\1/p' "$TMP/out")" 2>&1)"
+}
+all_ran() { # name: each of the five ran, once
+  truth "$1" "$([ "$(LC_ALL=C sort "$REC/ran" | tr '\n' ' ')" = "a b c d e " ]; echo $?)" "$(cat "$REC/ran")"
+}
+gone() { # name, seconds it may take: no process a toy noted still runs
+  local left end=$((SECONDS + $2))
+  while :; do
+    left="$(noted)"
+    [ -n "$left" ] && [ "$SECONDS" -lt "$end" ] || break
+    sleep 0.2
+  done
+  truth "$1" "$([ -s "$REC/child.pid" ] && [ -s "$REC/hung.pid" ] && [ -z "$left" ]; echo $?)" "left:$left"
+}
+FAILED_AS='^GATE FAIL [0-9a-f]*: script-tests \[full: --full was given\] ('
+
+# ---- side by side, and read as if one after another
+gate meet
+truth "the first file can meet the last: they run side by side" \
+  "$([ "$rc" = 0 ] && grep -q '^GATE PASS [0-9a-f]* \[full: --full was given\] (' <<<"$out"; echo $?)" "$out
+$log"
+all_ran "every file ran, once"
+want="-- eval/test_a.py
+a: first line
+a: last line
+-- ops/x/b-test.sh
+b: out
+b: no newline at the end
+-- scripts/c-test.sh
+c: out
+-- scripts/d-test.sh
+d: out
+-- scripts/e-test.sh
+e: out"
+truth "each file's output is whole, under its name, in the listed order" \
+  "$([ "$(grep -v -e '^== ' -e '^--- ' <<<"$log")" = "$want" ]; echo $?)" "$log"
+truth "the record beside the pass lists the files as before" \
+  "$(grep -qx 'scripts=eval/test_a.py ops/x/b-test.sh scripts/c-test.sh scripts/d-test.sh scripts/e-test.sh' "$LF_GATE_DIR/proof/$(git rev-parse HEAD)"; echo $?)"
+
+# ---- the limit
+export LF_GATE_SCRIPT_JOBS=2
+gate count
+truth "a limit of two: never more than two at once, and two are" \
+  "$([ "$rc" = 0 ] && [ "$(sort -n "$REC/seen" | tail -1)" = 2 ]; echo $?)" "$(cat "$REC/seen" 2>&1)"
+all_ran "... and every file still ran, once"
+unset LF_GATE_SCRIPT_JOBS
+
+for v in 0 -1 2.5 two; do
+  LF_GATE_SCRIPT_JOBS=$v gate pass
+  truth "a limit of $v is refused, and nothing runs" \
+    "$([ "$rc" = 2 ] && grep -q "LF_GATE_SCRIPT_JOBS is not a whole number of at least 1: $v" <<<"$out" && [ ! -e "$REC/ran" ]; echo $?)" "$out"
+  LF_GATE_SCRIPT_S=$v gate pass
+  truth "... and so is a time limit of $v" \
+    "$([ "$rc" = 2 ] && grep -q "LF_GATE_SCRIPT_S is not a whole number of at least 1: $v" <<<"$out" && [ ! -e "$REC/ran" ]; echo $?)" "$out"
+done
+
+# ---- one failure among them fails the gate
+gate fail
+truth "one file that fails, the others passing: GATE FAIL names the step" \
+  "$([ "$rc" = 1 ] && grep -q "$FAILED_AS" <<<"$out"; echo $?)" "$out"
+truth "... the log says which file, and with what exit" \
+  "$(grep -q '^--- ops/x/b-test.sh: exit 3' <<<"$log" && grep -q '^--- failed: ops/x/b-test.sh$' <<<"$log"; echo $?)" "$log"
+all_ran "... and the others still ran"
+
+gate killed
+truth "a file killed by a signal fails the gate" "$([ "$rc" = 1 ] && grep -q "$FAILED_AS" <<<"$out"; echo $?)" "$out"
+truth "... the log says so" "$(grep -q '^--- ops/x/b-test.sh: exit 137' <<<"$log"; echo $?)" "$log"
+all_ran "... and the others still ran"
+
+# A pass needs proof: no exit code is not exit 0.
+gate unproven
+truth "a file whose exit code nobody saw fails the gate" "$([ "$rc" = 1 ] && grep -q "$FAILED_AS" <<<"$out"; echo $?)" "$out"
+truth "... the log says so" \
+  "$(grep -q '^--- ops/x/b-test.sh: no exit code' <<<"$log" && grep -q '^--- failed: ops/x/b-test.sh$' <<<"$log"; echo $?)" "$log"
+all_ran "... and the others still ran"
+gone "... and what it left running is stopped" 0
+
+# A process started with SIGCHLD ignored passes that on, and then the system
+# does not keep the exit codes of its children.
+NOCHLD=(python3 -I -c 'import os, signal, sys
+signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+os.execvp(sys.argv[1], sys.argv[1:])')
+START=("${NOCHLD[@]}")
+for m in fail killed; do
+  gate "$m"
+  truth "SIGCHLD ignored, a file in the mode $m: GATE FAIL names the step" \
+    "$([ "$rc" = 1 ] && grep -q "$FAILED_AS" <<<"$out"; echo $?)" "$out"
+  truth "... and the log the file" "$(grep -q '^--- failed: ops/x/b-test.sh$' <<<"$log"; echo $?)" "$log"
+done
+gate pass
+truth "SIGCHLD ignored, no file fails: GATE PASS" "$([ "$rc" = 0 ] && grep -q '^GATE PASS ' <<<"$out"; echo $?)" "$out"
+START=(env)
+
+export LF_GATE_SCRIPT_S=2
+gate hang
+truth "a file that hangs is stopped at the limit and fails the gate" \
+  "$([ "$rc" = 1 ] && grep -q "$FAILED_AS" <<<"$out"; echo $?)" "$out"
+truth "... the log says so, after what the file had written" \
+  "$(sed -n '/^b: out$/,/^--- /p' <<<"$log" | grep '^--- ops/x/b-test.sh: stopped: still running after 2 s' >/dev/null; echo $?)" "$log"
+all_ran "... and the others still ran"
+gone "... and nothing of it is left, deaf to TERM or in a process group of its own" 0
+export LF_GATE_SCRIPT_S=4
+[ "$(uname)" = Linux ] || echo "skip a process found by its session alone: ps gives no session here"
+for stubs in "" "$TMP/nosess"; do
+  STUBS="$stubs" gate kin
+  # What cannot be found without a session.
+  if [ -n "$stubs" ] || [ "$(uname)" != Linux ]; then
+    p="$(cat "$REC/session.pid")"
+    ! noted | grep -qx "$p" || kill -KILL "$p"
+    rm "$REC/session.pid"
+  fi
+  gone "... nor are processes whose parent is gone, or with a session of their own${stubs:+, when ps gives no session}" 0
+done
+unset LF_GATE_SCRIPT_S
+
+# ---- the runner itself is told to stop: what did not run to its end is no pass
+LF_GATE_SCRIPT_JOBS=1 gate between
+truth "the runner is stopped before the next file: GATE FAIL" "$([ "$rc" = 1 ] && grep -q "$FAILED_AS" <<<"$out"; echo $?)" "$out
+$log"
+
+# ---- a name that the shell would split or expand
+git checkout -q -b names
+for f in "scripts/c-test.sh scripts/c-test.sh" "scripts/[c]-test.sh" "ops/a b/x-test.sh"; do
+  mkdir -p "$(dirname "$f")"
+  echo 'exit 1' >"$f"
+  git add . && git commit -q -m "$f"
+  gate pass
+  truth "a test file named '$f' is refused, and nothing runs" \
+    "$([ "$rc" = 1 ] && grep -qF "GATE FAIL $(git rev-parse --short HEAD): the path of a script test file" <<<"$out" && [ ! -e "$REC/ran" ]; echo $?)" "$out"
+  git reset -q --hard main
+done
+git rm -q -r eval ops scripts/*-test.sh && git commit -q -m none
+gate pass
+truth "a full gate that finds no script test file fails" "$([ "$rc" = 1 ] && grep -q "$FAILED_AS" <<<"$out"; echo $?)" "$out"
+git checkout -q main
+
+# ---- a gate stopped while they run
+start_stop() { # [MODE]: starts a gate whose files run until they are stopped
+  MODE="${1:-stop}"
+  rm -rf "$REC"
+  mkdir "$REC"
+  # A process group of its own, signalled whole, as a terminal's Ctrl-C is.
+  set -m
+  "${START[@]}" bash "$TMP/runner" "$GATE" >"$TMP/out" 2>&1 &
+  GATE_PID=$!
+  set +m
+  await "$REC/hung.pid"
+}
+await() { # FILE: waits until it holds something
+  local n
+  for n in $(seq 1 200); do
+    [ ! -s "$1" ] || break
+    sleep 0.1
+  done
+}
+stopped() { # SIGNAL, "-" for the whole group or "" for the gate alone, more signals after it
+  local s
+  start_stop
+  kill -"$1" -- "$2$GATE_PID"
+  for s in ${3:-}; do
+    sleep 0.3
+    kill -"$s" -- "$2$GATE_PID" 2>/dev/null
+  done
+  wait_gate 30
+  truth "$1${3:+ $3} to the gate${2:+ and its group} while the files run${STUBS:+, ps and pkill slow}: it stops" "$([ "$rc" = 130 ]; echo $?)" "exit $rc, $out"
+  gone "... and when it has ended, nothing of theirs is left" 0
+  truth "... every shell of the file removed its own temporary directory" "$(! ls -d "$REC"/own.* >/dev/null 2>&1; echo $?)"
+  truth "... and its child got the TERM too" "$([ -e "$REC/told" ]; echo $?)"
+  truth "... the lock is given back, and no verdict is recorded" \
+    "$([ ! -e "$LF_GATE_DIR/lock" ] && ! grep -q '^GATE ' "$TMP/out"; echo $?)" "$out"
+}
+stopped INT -
+stopped INT - "INT INT"
+stopped TERM -
+LF_GATE_SCRIPT_JOBS=1 stopped TERM ""
+truth "... and no other file was started" "$([ "$(cat "$REC/ran")" = b ]; echo $?)" "$(cat "$REC/ran")"
+stopped HUP -
+stopped HUP ""
+stopped TERM "" "TERM HUP INT TERM"
+# What stops the gate can also stop the ps that lists what is to be stopped.
+STUBS="$TMP/slow" PKILL_LATE=0.2 stopped TERM -
+# ... and go on doing so, as a Ctrl-C held down does: ps is out of its reach.
+STUBS="$TMP/slow" stopped TERM - "TERM TERM TERM TERM TERM TERM TERM"
+# With no list at all, the files get their TERM all the same.
+STUBS="$TMP/broken" start_stop
+kill -TERM "$GATE_PID"
+wait_gate 30
+# (They get it at the same moment: a child may still die first, and its shell
+# not clean up.)
+truth "ps fails every time: the gate still stops, and the files could clean up" \
+  "$([ "$rc" = 130 ] && ! noted | grep -qx "$(cat "$REC/hung.pid")" && [ "$(ls -d "$REC"/own.* 2>/dev/null | wc -l)" -lt 9 ]; echo $?)" "exit $rc, $out"
+kill -KILL $(noted) 2>/dev/null
+
+# The runner alone is told, when only one file still runs.
+start_stop
+for _ in $(seq 1 200); do [ "$(wc -l <"$REC/ran")" -lt 5 ] || break; sleep 0.1; done
+sleep 1
+kill -TERM $(cat "$REC/runner")
+wait_gate 30
+read_log
+truth "the runner is stopped while one file runs: GATE FAIL, and the log says so" \
+  "$([ "$rc" = 1 ] && grep -q "$FAILED_AS" <<<"$out" && grep -q '^--- failed: ops/x/b-test.sh$' <<<"$log"; echo $?)" "$out
+$log"
+gone "... and nothing of it is left" 0
+
+# QUIT, which the gate's own shell ignores.
+start_stop
+kill -QUIT $(cat "$REC/runner")
+wait_gate 30
+truth "QUIT to the runner: GATE FAIL" "$([ "$rc" = 1 ] && grep -q "$FAILED_AS" <<<"$out"; echo $?)" "$out"
+gone "... and nothing of the files is left" 0
+
+# The gate alone is killed, and cannot tell the runner.
+start_stop
+group="$GATE_PID"
+kill -KILL "$GATE_PID"
+wait_gate 30
+gone "the gate is killed: its files are stopped all the same" 20
+kill -KILL -- "-$group" 2>/dev/null
+rm -rf "$LF_GATE_DIR/lock"
+# Killed before the runner of the files has looked who its parent is.
+MODE=pass
+rm -rf "$REC"
+mkdir "$REC"
+set -m
+RUNNER_LATE=2 bash "$TMP/runner" "$GATE" >"$TMP/out" 2>&1 &
+GATE_PID=$!
+set +m
+for _ in $(seq 1 200); do [ ! -e "$REC/runner.starts" ] || break; sleep 0.1; done
+group="$GATE_PID"
+kill -KILL "$GATE_PID"
+wait_gate 30
+sleep 4
+truth "the gate is killed before the runner is there: no file is started" \
+  "$([ -e "$REC/runner.starts" ] && [ ! -e "$REC/ran" ]; echo $?)" "$(cat "$REC/ran" 2>&1)"
+# (What a killed gate cannot stop itself: its watcher of the disk.)
+kill -KILL -- "-$group" 2>/dev/null
+rm -rf "$LF_GATE_DIR/lock"
+
+# ---- a gate that ignores HUP, as under nohup, goes on after one
+START=(python3 -I -c 'import os, signal, sys
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+os.execvp(sys.argv[1], sys.argv[1:])')
+start_stop hold
+START=(env)
+kill -HUP -- "-$GATE_PID"
+sleep 0.5
+: >"$REC/go"
+wait_gate 90
+truth "HUP to the group of a gate that ignores it: it goes on, GATE PASS" \
+  "$([ "$rc" = 0 ] && grep -q '^GATE PASS ' <<<"$out"; echo $?)" "exit $rc, $out"
+all_ran "... and every file ran, once"
+
+# ---- the shells of the installer's test: its own driver, with a toy in
+# place of the tests
+mkdir -p "$TMP/inst/ops/install"
+toy="$TMP/inst/ops/install/install-test.sh"
+{
+  sed '/^SRV_PID=/,$d' "$INSTALL_TEST"
+  cat <<'SH'
+rm -rf "$TMP"
+echo "toy: under ${SHELLS[*]}"
+if [ "${SHELLS[0]}" = "/bin/bash --posix" ]; then
+  end() { echo "install-test.sh: $1 checks, $2 failed (shells: ${SHELLS[*]})"; exit "$3"; }
+  case "$MODE" in
+    fail) exit 3 ;;
+    killed) kill -KILL $$ ;;
+    unproven) exit 0 ;;
+    late) end 5 0 3 ;;
+    checks) end 5 2 0 ;;
+    nothing) end 0 0 0 ;;
+  esac
+fi
+echo "install-test.sh: 5 checks, 0 failed (shells: ${SHELLS[*]})"
+SH
+} >"$toy"
+inst() { # MODE, what starts it: sets rc and out
+  local m="$1"
+  shift
+  out="$(MODE="$m" "$@" bash "$toy" 2>&1)" && rc=0 || rc=$?
+}
+inst pass env
+truth "the installer's test: every shell passes" \
+  "$([ "$rc" = 0 ] && grep -q '^install-test.sh: passed under all [23] shells$' <<<"$out"; echo $?)" "$out"
+truth "... and the output of each is shown" \
+  "$(grep -qx 'toy: under /bin/sh' <<<"$out" && grep -qx 'toy: under /bin/bash --posix' <<<"$out"; echo $?)" "$out"
+# (late: exit 3 after the last line; checks: "2 failed"; nothing: "0 checks")
+for m in fail killed unproven late checks nothing; do
+  inst "$m" env
+  truth "... one shell in the mode $m: it fails and names the shell" \
+    "$([ "$rc" = 1 ] && grep -q '^install-test.sh: FAILED under /bin/bash --posix (' <<<"$out"; echo $?)" "$out"
+done
+for m in fail killed; do
+  inst "$m" "${NOCHLD[@]}"
+  truth "... the same with SIGCHLD ignored, in the mode $m" \
+    "$([ "$rc" = 1 ] && grep -q '^install-test.sh: FAILED under /bin/bash --posix (' <<<"$out"; echo $?)" "$out"
+done
+
+[ "$FAILS" -eq 0 ] || exit 1
