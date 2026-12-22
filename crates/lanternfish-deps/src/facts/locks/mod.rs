@@ -201,7 +201,10 @@ pub enum LockReason {
     SnapshotBudget,
     /// The blob listed in the tree could not be read.
     MissingBlob,
-    /// The file is not UTF-8.
+    /// The path is a symbolic link. It is not followed: its target may be
+    /// outside the repository, or a file that must not be read.
+    Symlink,
+    /// The file or its path is not UTF-8.
     NotUtf8,
     /// No reader for this format.
     FormatNotParsed,
@@ -242,11 +245,12 @@ pub enum LockReason {
 
 impl LockReason {
     /// Every reason, in order of precedence.
-    pub const ALL: [LockReason; 20] = [
+    pub const ALL: [LockReason; 21] = [
         LockReason::ExcludedByConfig,
         LockReason::SizeCap,
         LockReason::SnapshotBudget,
         LockReason::MissingBlob,
+        LockReason::Symlink,
         LockReason::NotUtf8,
         LockReason::FormatNotParsed,
         LockReason::BranchLockfile,
@@ -272,6 +276,7 @@ impl LockReason {
             LockReason::SizeCap => "size_cap",
             LockReason::SnapshotBudget => "snapshot_budget",
             LockReason::MissingBlob => "missing_blob",
+            LockReason::Symlink => "symlink",
             LockReason::NotUtf8 => "not_utf8",
             LockReason::FormatNotParsed => "format_not_parsed",
             LockReason::BranchLockfile => "branch_lockfile",
@@ -304,6 +309,7 @@ impl LockReason {
             | LockReason::SizeCap
             | LockReason::SnapshotBudget
             | LockReason::MissingBlob
+            | LockReason::Symlink
             | LockReason::NotUtf8
             | LockReason::FormatNotParsed
             | LockReason::BranchLockfile
