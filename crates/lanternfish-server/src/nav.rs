@@ -1697,9 +1697,9 @@ pub fn call_with_stop(
             truncation = Some(Truncation::Cap);
         }
     }
-    let why = truncation.map(|kind| TruncationReason { also: Vec::new(),
-        kind,
-        hint: Some(
+    let why = truncation.map(|kind| {
+        TruncationReason::new(
+            kind,
             match kind {
                 Truncation::Budget => {
                     "see skipped[] for what was not swept; narrow with path, repos or refs"
@@ -1709,9 +1709,9 @@ pub fn call_with_stop(
                     "more rows: raise limit (at most 200), filter roles, or narrow path, repos or refs"
                 }
                 Truncation::KLimit | Truncation::RepoCap => "narrow the scope",
-            }
-            .to_string(),
-        ),
+            },
+        )
+        .and(Truncation::Cap, cap_hit)
     });
     let absent = results.results.is_empty() && before.unwrap_or(0) == 0;
     let mut env = Envelope::of(&ctx, complete, why, o.skipped, results);
