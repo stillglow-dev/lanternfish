@@ -1,0 +1,500 @@
+//! Tests of the join of `package.json` files and npm lockfiles: one per
+//! rule.
+
+use super::*;
+use crate::facts::locks::tests::{Joined, join};
+
+const STALE: &str = "partial stale_lockfile";
+const NO_ENTRY: &str = "not_read stale_lockfile";
+const NOT_COMPARED: &str = "partial declaration_not_compared";
+
+/// A version 3 file with these members of `packages`.
+fn v3(packages: &[&str]) -> String {
+    format!(
+        "{{\"lockfileVersion\":3,\"packages\":{{{}}}}}",
+        packages.join(",")
+    )
+}
+
+/// A version 1 file with these members of `dependencies`.
+fn v1(dependencies: &[&str]) -> String {
+    format!(
+        "{{\"lockfileVersion\":1,\"requires\":true,\"dependencies\":{{{}}}}}",
+        dependencies.join(",")
+    )
+}
+
+fn pair(manifest: &str, lock: &str) -> Joined {
+    join(&[("package.json", manifest), ("package-lock.json", lock)])
+}
+
+/// The state of a `package.json` with these fields beside a version 3 file
+/// whose own entry has `own`, and which has `a` 1.2.0 installed.
+fn state_v3(manifest: &str, own: &str) -> String {
+    let lock = v3(&[
+        &format!(r#""":{own}"#),
+        r#""node_modules/a":{"version":"1.2.0"}"#,
+        r#""node_modules/alias":{"name":"real","version":"1.2.0"}"#,
+        r#""node_modules/git":{"version":"1.2.0","resolved":"git+ssh://git@host.example/o/git.git#0123"}"#,
+        r#""node_modules/member":{"resolved":"packages/member","link":true}"#,
+        r#""packages/member":{"version":"1.2.0"}"#,
+    ]);
+    pair(manifest, &lock).state("package.json")
+}
+
+/// The same for a version 1 file with this one dependency.
+fn state_v1(manifest: &str, dependency: &str) -> String {
+    pair(manifest, &v1(&[dependency])).state("package.json")
+}
+
+// ------------------------------------------------------ versions 2 and 3
+
+#[test]
+fn a_healthy_workspace_is_read_and_starts_at_its_own_entries() {
+    let lock = include_str!("../../fixtures/npm-v3.json");
+    let got = join(&[
+        (
+            "package.json",
+            r#"{"name":"shop","workspaces":["packages/*"],
+                "dependencies":{"left":"^1.0.0","right":"^1.0.0","cart":"*"},
+                "devDependencies":{"lint":"^5.0.0"}}"#,
+        ),
+        (
+            "packages/cart/package.json",
+            r#"{"name":"cart","dependencies":{"leaf":"^1.0.0"}}"#,
+        ),
+        ("package-lock.json", lock),
+    ]);
+    for (manifest, start) in [
+        ("package.json", "shop@1.0.0 Own"),
+        ("packages/cart/package.json", "@0.1.0 Own"),
+    ] {
+        assert_eq!(got.lockfile(manifest), "package-lock.json");
+        assert_eq!(got.state(manifest), "read", "{manifest}");
+        assert_eq!(got.starts(manifest), [start]);
+    }
+    assert_eq!(got.0.locks.len(), 1);
+}
+
+#[test]
+fn a_module_without_an_entry_is_not_read() {
+    let got = join(&[
+        (
+            "package.json",
+            r#"{"workspaces":["packages/*"],"dependencies":{"a":"1"}}"#,
+        ),
+        ("packages/new/package.json", r#"{"dependencies":{"b":"1"}}"#),
+        ("packages/empty/package.json", r#"{"name":"empty"}"#),
+        (
+            "package-lock.json",
+            &v3(&[
+                r#""":{"dependencies":{"a":"1"}}"#,
+                r#""node_modules/a":{"version":"1.2.0"}"#,
+            ]),
+        ),
+    ]);
+    assert_eq!(got.state("package.json"), "read");
+    assert_eq!(got.state("packages/new/package.json"), NO_ENTRY);
+    assert!(got.starts("packages/new/package.json").is_empty());
+    // One that declares nothing needs nothing.
+    assert_eq!(got.state("packages/empty/package.json"), "read");
+}
+
+#[test]
+fn a_new_declaration_is_stale() {
+    for section in [
+        "dependencies",
+        "devDependencies",
+        "optionalDependencies",
+        "peerDependencies",
+    ] {
+        let listed = format!(r#"{{"{section}":{{"a":"^1.0.0"}}}}"#);
+        assert_eq!(state_v3(&listed, &listed), "read", "{section}");
+        assert_eq!(state_v3(&listed, "{}"), STALE, "{section}");
+        // Listed in another section does not count.
+        let other = r#"{"dependencies":{"b":"1"},"bundleDependencies":["a"]}"#;
+        assert_eq!(state_v3(&listed, other), STALE, "{section}");
+    }
+}
+
+#[test]
+fn a_range_that_moved_is_stale_unless_the_locked_version_fits() {
+    let own = r#"{"dependencies":{"a":"^1.0.0"}}"#;
+    for (range, state) in [
+        ("^1.2.0", "read"),
+        ("", "read"),
+        ("*", "read"),
+        ("1 || 2", "read"),
+        ("^1.3.0", STALE),
+        ("^2.0.0", STALE),
+        ("latest", STALE),
+        ("git+ssh://git@host.example/o/a.git", STALE),
+        ("file:../a", STALE),
+        ("npm:other@^1.0.0", STALE),
+    ] {
+        let manifest = format!(r#"{{"dependencies":{{"a":"{range}"}}}}"#);
+        assert_eq!(state_v3(&manifest, own), state, "{range}");
+    }
+}
+
+#[test]
+fn a_source_that_changed_is_stale() {
+    let git = r#"{"dependencies":{"git":"git+ssh://git@host.example/o/git.git"}}"#;
+    assert_eq!(state_v3(git, git), "read");
+    let registry = r#"{"dependencies":{"git":"^1.0.0"}}"#;
+    assert_eq!(state_v3(registry, git), STALE);
+    // An alias that now stands for another package, or for none.
+    let alias = |spec: &str| format!(r#"{{"dependencies":{{"alias":"{spec}"}}}}"#);
+    let own = alias("npm:real@^1.0.0");
+    for (spec, state) in [
+        ("npm:real@^1.0.0", "read"),
+        ("npm:real@^1.1.0", "read"),
+        ("npm:real@^2.0.0", STALE),
+        ("npm:other@^1.0.0", STALE),
+        ("^1.0.0", STALE),
+    ] {
+        assert_eq!(state_v3(&alias(spec), &own), state, "{spec}");
+    }
+}
+
+#[test]
+fn a_member_is_not_checked_against_a_range() {
+    let own = r#"{"dependencies":{"member":"^1.0.0"}}"#;
+    let moved = r#"{"dependencies":{"member":"^2.0.0"}}"#;
+    assert_eq!(state_v3(moved, own), "read");
+    let path = r#"{"dependencies":{"member":"file:packages/member"}}"#;
+    assert_eq!(state_v3(path, path), "read");
+    assert_eq!(state_v3(moved, path), STALE);
+}
+
+#[test]
+fn an_optional_dependency_counts_once() {
+    // npm lists it as optional only, also when the manifest has it twice.
+    let manifest = r#"{"dependencies":{"a":"^1.0.0"},"optionalDependencies":{"a":"^1.0.0"}}"#;
+    let own = r#"{"optionalDependencies":{"a":"^1.0.0"}}"#;
+    assert_eq!(state_v3(manifest, own), "read");
+}
+
+#[test]
+fn a_package_can_be_a_peer_and_a_dev_dependency() {
+    let both = r#"{"peerDependencies":{"a":">=1"},"devDependencies":{"a":"^1.2.0"}}"#;
+    assert_eq!(state_v3(both, both), "read");
+    let moved = r#"{"peerDependencies":{"a":">=1"},"devDependencies":{"a":"^2.0.0"}}"#;
+    assert_eq!(state_v3(moved, both), STALE);
+    // npm goes by the dev dependency then.
+    let peer = r#"{"peerDependencies":{"a":">=9"},"devDependencies":{"a":"^1.2.0"}}"#;
+    assert_eq!(state_v3(peer, both), "read");
+}
+
+#[test]
+fn a_declaration_that_leads_to_no_entry_is_stale() {
+    for (section, state) in [
+        ("dependencies", STALE),
+        ("devDependencies", STALE),
+        ("optionalDependencies", STALE),
+        // A peer need not be installed.
+        ("peerDependencies", "read"),
+    ] {
+        let listed = format!(r#"{{"{section}":{{"gone":"^1.0.0"}}}}"#);
+        assert_eq!(state_v3(&listed, &listed), state, "{section}");
+    }
+    // Without the package nothing says whether the new range is met.
+    assert_eq!(
+        state_v3(
+            r#"{"peerDependencies":{"gone":"^2.0.0"}}"#,
+            r#"{"peerDependencies":{"gone":"^1.0.0"}}"#
+        ),
+        STALE
+    );
+}
+
+// -------------------------------------------------------------- version 1
+
+#[test]
+fn a_version_1_file_starts_at_the_direct_dependencies() {
+    let got = pair(
+        r#"{"dependencies":{"left":"^1.0.0"},"devDependencies":{"lint":"~5.0.0"},
+            "optionalDependencies":{"twin":"2.x"},"peerDependencies":{"nowhere":"1"}}"#,
+        include_str!("../../fixtures/npm-v1.json"),
+    );
+    assert_eq!(got.state("package.json"), "read");
+    assert_eq!(
+        got.starts("package.json"),
+        [
+            "left@1.2.0 Direct(Normal)",
+            "lint@5.0.0 Direct(Dev)",
+            "twin@2.0.0 Direct(Optional)",
+        ]
+    );
+}
+
+#[test]
+fn a_dependency_that_a_version_1_file_lacks_is_stale() {
+    let a = r#""a":{"version":"1.2.0","dependencies":{"b":{"version":"1.0.0"}}}"#;
+    for section in ["dependencies", "devDependencies", "optionalDependencies"] {
+        // `b` is only installed inside `a`.
+        let manifest = format!(r#"{{"{section}":{{"a":"1","b":"1"}}}}"#);
+        assert_eq!(state_v1(&manifest, a), STALE, "{section}");
+    }
+}
+
+#[test]
+fn a_version_1_file_without_dependencies_goes_with_a_module_that_has_none() {
+    let lock = r#"{"name":"x","version":"1.0.0","lockfileVersion":1}"#;
+    let state = |manifest: &str| pair(manifest, lock).state("package.json");
+    assert_eq!(state(r#"{"name":"x"}"#), "read");
+    assert_eq!(state(r#"{"dependencies":{"a":"1"}}"#), STALE);
+    assert_eq!(state(r#"{"peerDependencies":{"a":"1"}}"#), "read");
+}
+
+#[test]
+fn a_version_1_range_that_moved_is_stale() {
+    for (version, range, state) in [
+        ("1.2.0", "^1.0.0", "read"),
+        ("1.2.0", "", "read"),
+        ("1.2.0", "^2.0.0", STALE),
+        ("1.2.0", "<1", STALE),
+        // A pre-release is only in a range that names one.
+        ("2.0.0-rc.1", "^1.0.0", STALE),
+        ("2.0.0-rc.1", "^2.0.0-rc.0", "read"),
+        ("2.0.0-rc.1", "*", "read"),
+        ("1.2.0-rc.1", ">=1.0.0 <11.2.0-rc.0", STALE),
+        ("npm:real@1.2.0", "npm:real@^1.0.0", "read"),
+        ("npm:real@1.2.0", "npm:real", "read"),
+        ("npm:real@1.2.0", "npm:real@^2.0.0", STALE),
+        ("npm:real@1.2.0", "npm:other@^1.0.0", STALE),
+        ("npm:real@1.2.0", "^1.0.0", STALE),
+        ("1.2.0", "npm:real@^1.0.0", STALE),
+    ] {
+        assert_eq!(
+            state_v1(
+                &format!(r#"{{"dependencies":{{"a":"{range}"}}}}"#),
+                &format!(r#""a":{{"version":"{version}"}}"#)
+            ),
+            state,
+            "{version} for {range}"
+        );
+    }
+}
+
+#[test]
+fn a_version_1_address_is_compared_with_the_one_locked() {
+    let git = r#""version":"git+ssh://git@github.com/o/a.git#0123""#;
+    let hosted = r#""version":"github:o/a#0123""#;
+    let url = r#""version":"https://host.example/a.tgz""#;
+    let path = r#""version":"file:../a""#;
+    let registry = r#""version":"1.0.0""#;
+    for (spec, entry, state) in [
+        ("https://host.example/a.tgz", url.to_string(), "read"),
+        ("https://host.example/b.tgz", url.to_string(), STALE),
+        ("https://host.example/a.tgz", registry.to_string(), STALE),
+        ("^1.0.0", url.to_string(), STALE),
+        ("file:../a", path.to_string(), "read"),
+        ("../a", path.to_string(), "read"),
+        ("file:.././a/", path.to_string(), "read"),
+        ("file:../b", path.to_string(), STALE),
+        ("file:../a", registry.to_string(), STALE),
+        ("^1.0.0", path.to_string(), STALE),
+        (
+            "git+ssh://git@github.com/o/a.git#v1",
+            format!(r#"{git},"from":"git+ssh://git@github.com/o/a.git#v1""#),
+            "read",
+        ),
+        (
+            "git+ssh://git@github.com/o/a.git#v1",
+            format!(r#"{git},"from":"a@git+ssh://git@github.com/o/a.git#v1""#),
+            "read",
+        ),
+        (
+            "git+ssh://git@github.com/o/a.git#v2",
+            format!(r#"{git},"from":"git+ssh://git@github.com/o/a.git#v1""#),
+            STALE,
+        ),
+        (
+            "git+ssh://git@github.com/o/b.git#v1",
+            format!(r#"{git},"from":"git+ssh://git@github.com/o/a.git#v1""#),
+            STALE,
+        ),
+        // npm writes the short form out.
+        ("o/a#v1", format!(r#"{hosted},"from":"github:o/a#v1""#), "read"),
+        ("o/a#v2", format!(r#"{hosted},"from":"github:o/a#v1""#), STALE),
+        ("o/a", format!(r#"{hosted},"from":"github:o/a#v1""#), STALE),
+        // The port is part of the address.
+        (
+            "git+https://host.example:1/o/a.git",
+            r#""version":"git+https://host.example:2/o/a.git#0","from":"git+https://host.example:2/o/a.git""#.into(),
+            STALE,
+        ),
+        ("git+ssh://git@github.com/o/a.git#v1", git.to_string(), NOT_COMPARED),
+        ("git+ssh://git@github.com/o/a.git", registry.to_string(), STALE),
+        ("^1.0.0", git.to_string(), STALE),
+        ("latest", registry.to_string(), NOT_COMPARED),
+        ("npm:a@next", registry.to_string(), NOT_COMPARED),
+        ("latest", git.to_string(), STALE),
+        ("workspace:*", registry.to_string(), NOT_COMPARED),
+    ] {
+        assert_eq!(
+            state_v1(
+                &format!(r#"{{"dependencies":{{"a":"{spec}"}}}}"#),
+                &format!(r#""a":{{{entry}}}"#)
+            ),
+            state,
+            "{spec} with {entry}"
+        );
+    }
+}
+
+#[test]
+fn a_version_1_file_says_nothing_of_a_module_in_another_folder() {
+    let got = join(&[
+        (
+            "package.json",
+            r#"{"workspaces":["p/*"],"dependencies":{"a":"1"}}"#,
+        ),
+        ("p/x/package.json", r#"{"dependencies":{"a":"1"}}"#),
+        ("package-lock.json", &v1(&[r#""a":{"version":"1.2.0"}"#])),
+    ]);
+    assert_eq!(got.state("package.json"), "read");
+    assert_eq!(got.state("p/x/package.json"), STALE);
+    assert!(got.starts("p/x/package.json").is_empty());
+}
+
+// ------------------------------------------------- which lockfile, and gaps
+
+#[test]
+fn every_lockfile_has_an_occurrence() {
+    let manifest = r#"{"dependencies":{"a":"1"}}"#;
+    let npm = v3(&[
+        r#""":{"dependencies":{"a":"1"}}"#,
+        r#""node_modules/a":{"version":"1.2.0"}"#,
+    ]);
+    let got = join(&[
+        ("both/package.json", manifest),
+        ("both/package-lock.json", &npm),
+        ("both/npm-shrinkwrap.json", &npm),
+        ("orphan/package-lock.json", &npm),
+        ("yarn/package.json", manifest),
+        ("yarn/yarn.lock", "a@1:\n  version \"1.2.0\"\n"),
+        ("pnpm/package.json", manifest),
+        ("pnpm/pnpm-lock.yaml", "lockfileVersion: '9.0'\n"),
+        (
+            "bun/package.json",
+            r#"{"packageManager":"bun@1.2.0","dependencies":{"a":"1"}}"#,
+        ),
+        ("bun/package-lock.json", &npm),
+        ("alone/package.json", manifest),
+    ]);
+    let mut paths: Vec<_> = got
+        .0
+        .locks
+        .iter()
+        .map(|l| (l.path.as_str(), l.status.entries_state().as_str()))
+        .collect();
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        [
+            ("both/npm-shrinkwrap.json", "read"),
+            ("both/package-lock.json", "read"),
+            ("bun/package-lock.json", "read"),
+            ("orphan/package-lock.json", "read"),
+            ("pnpm/pnpm-lock.yaml", "not_read"),
+            ("yarn/yarn.lock", "not_read"),
+        ]
+    );
+    for (manifest, lockfile, state) in [
+        ("both/package.json", "both/npm-shrinkwrap.json", "read"),
+        ("yarn/package.json", "yarn/yarn.lock", "not_read"),
+        ("pnpm/package.json", "pnpm/pnpm-lock.yaml", "not_read"),
+        ("bun/package.json", "none", "none"),
+        ("alone/package.json", "none", "none"),
+    ] {
+        assert_eq!(got.lockfile(manifest), lockfile);
+        assert_eq!(got.state(manifest), state, "{manifest}");
+    }
+}
+
+#[test]
+fn a_lockfile_that_cannot_be_read_stays_in_force() {
+    let got = join(&[
+        ("package.json", r#"{"workspaces":["p"]}"#),
+        ("package-lock.json", "{"),
+        ("p/package.json", r#"{"dependencies":{"a":"1"}}"#),
+        ("p/package-lock.json", &v1(&[r#""a":{"version":"1.2.0"}"#])),
+    ]);
+    assert_eq!(got.lockfile("p/package.json"), "package-lock.json");
+    assert_eq!(got.state("p/package.json"), "not_read");
+    assert_eq!(got.state("package.json"), "read");
+}
+
+#[test]
+fn a_manifest_that_was_not_read_in_full_says_so_first() {
+    let listed = r#"{"dependencies":{"a":"1"}}"#;
+    for manifest in [
+        r#"{"dependencies":{"a":"1","b":7}}"#,
+        r#"{"dependencies":{"a":"1"},"devDependencies":["b"]}"#,
+        r#"{"dependencies":["a"]}"#,
+        r#"{"dependencies":{"new":"1"},"devDependencies":7}"#,
+    ] {
+        assert_eq!(
+            state_v3(manifest, listed),
+            "partial manifest_not_read",
+            "{manifest}"
+        );
+    }
+}
+
+#[test]
+fn no_address_is_kept() {
+    let spec = "https://user:secret@host.example/secret/a.tgz";
+    let git = "git+https://secret@host.example/secret/g.git";
+    let manifest = format!(r#"{{"dependencies":{{"a":"{spec}","g":"{git}#v1"}}}}"#);
+    let lock = v1(&[
+        &format!(r#""a":{{"version":"{spec}"}}"#),
+        &format!(r#""g":{{"version":"{git}#0123","from":"{git}#v0"}}"#),
+    ]);
+    let got = pair(&manifest, &lock);
+    assert_eq!(got.state("package.json"), STALE);
+    assert!(!format!("{:?}", got.0.locks).contains("secret"));
+}
+
+#[test]
+fn a_walk_that_was_stopped_compares_nothing() {
+    let listed = r#"{"dependencies":{"a":"1"}}"#;
+    let lock = v3(&[
+        &format!(r#""":{listed}"#),
+        r#""node_modules/a":{"version":"1.2.0"}"#,
+    ]);
+    let nested = v1(&[r#""a":{"version":"1.2.0"}"#]);
+    let declared = [Declared {
+        kind: EdgeKind::Normal,
+        name: "a",
+        spec: "1",
+    }];
+    for text in [lock, nested] {
+        let state = |walk_lookups| {
+            let caps = LockCaps {
+                walk_lookups,
+                ..LockCaps::DEFAULT
+            };
+            let file = SourceFile {
+                path: "package-lock.json".into(),
+                blob_oid: "b1".into(),
+                kind: crate::parser::FileKind::Lockfile,
+                bytes: text.clone().into_bytes(),
+            };
+            let module = Manifest {
+                module: ModuleIdx(0),
+                dir: "",
+                in_full: true,
+                declared: declared.to_vec(),
+            };
+            occurrence(&file, &[module], &Limits::DEFAULT, &caps).modules[0].state
+        };
+        assert_eq!(state(9), StartsState::Read, "{text}");
+        assert_eq!(
+            state(0).reason().map(|r| r.as_str()),
+            Some("declaration_not_compared")
+        );
+    }
+}

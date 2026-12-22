@@ -36,6 +36,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::Value;
 
+use crate::facts::locks::join::{cut_files, not_parsed};
+use crate::facts::locks::npm::join as npm_join;
+use crate::facts::locks::{EdgeKind, LockCaps, LockFormat};
 use crate::model::{
     BuildSystem, Confidence, Constraint, Coordinate, DepSource, Dependency, DiagCode, Diagnostic,
     Ecosystem, Module, ModuleIdx, ModuleRole, Publication, Resolution, Scope, Severity,
@@ -96,6 +99,20 @@ struct Decl {
     raw_name: String,
     spec: String,
     line: Option<u32>,
+}
+
+/// A declaration as the join with a lockfile takes it.
+fn declared(d: &Decl) -> npm_join::Declared<'_> {
+    npm_join::Declared {
+        kind: match d.scope {
+            Scope::Dev => EdgeKind::Dev,
+            Scope::Peer => EdgeKind::Peer,
+            Scope::Optional => EdgeKind::Optional,
+            _ => EdgeKind::Normal,
+        },
+        name: &d.raw_name,
+        spec: &d.spec,
+    }
 }
 
 /// One parsed `package.json`.
@@ -171,17 +188,26 @@ impl Lock {
 
     /// Preference among lockfiles in one directory, for a build system.
     fn rank(&self, bs: BuildSystem) -> u8 {
-        let own = self.build_system() == bs;
-        let base = match self {
-            Lock::Pnpm { .. } => 1,
-            Lock::Yarn { .. } => 2,
+        let shrinkwrap = matches!(
+            self,
             Lock::Npm {
-                shrinkwrap: true, ..
-            } => 3,
-            Lock::Npm { .. } => 4,
-        };
-        if own { base } else { base + 10 }
+                shrinkwrap: true,
+                ..
+            }
+        );
+        lock_rank(self.build_system(), shrinkwrap, bs)
     }
+}
+
+/// See [`Lock::rank`]; `tool` is the one that wrote the lockfile.
+fn lock_rank(tool: BuildSystem, shrinkwrap: bool, bs: BuildSystem) -> u8 {
+    let base = match tool {
+        BuildSystem::Pnpm => 1,
+        BuildSystem::Yarn => 2,
+        _ if shrinkwrap => 3,
+        _ => 4,
+    };
+    if tool == bs { base } else { base + 10 }
 }
 
 // ---------------------------------------------------------------------------
@@ -857,6 +883,99 @@ impl<'a> Extractor<'a> {
                 }
             }
         }
+
+        self.join_locks(pkgs, &ws_root);
+    }
+
+    /// Fill [`ParseOutput::locks`]: every lockfile, and under each the
+    /// modules it is in force for.
+    ///
+    /// The lockfile in force is the one [`choose_lock`] takes, but here a
+    /// file that could not be read counts too. The tool uses it all the
+    /// same, so another lockfile must not answer in its place.
+    fn join_locks(&mut self, pkgs: &[Pkg], ws_root: &[&str]) {
+        let files: &'a [SourceFile] = self.input.files;
+        // Folder -> its lockfiles: file, tool, whether a shrinkwrap.
+        let mut given: BTreeMap<&str, Vec<(usize, BuildSystem, bool)>> = BTreeMap::new();
+        for (i, f) in files.iter().enumerate() {
+            let (tool, shrinkwrap) = match basename(&f.path) {
+                "package-lock.json" => (BuildSystem::Npm, false),
+                "npm-shrinkwrap.json" => (BuildSystem::Npm, true),
+                "pnpm-lock.yaml" => (BuildSystem::Pnpm, false),
+                "yarn.lock" => (BuildSystem::Yarn, false),
+                _ => continue,
+            };
+            let dir = given.entry(dirname(&f.path)).or_default();
+            dir.push((i, tool, shrinkwrap));
+        }
+        if given.is_empty() {
+            return;
+        }
+        let mut in_force: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (i, p) in pkgs.iter().enumerate() {
+            let bs = self
+                .out
+                .modules
+                .get(i)
+                .map_or(BuildSystem::Npm, |m| m.build_system);
+            if bs == BuildSystem::Bun {
+                // Its lockfile is not read, and one of another tool beside
+                // it does not say what bun installs.
+                continue;
+            }
+            let root = ws_root.get(i).copied().unwrap_or(&p.dir);
+            let lock = [root, p.dir.as_str()].into_iter().find_map(|d| {
+                given
+                    .get(d)?
+                    .iter()
+                    .min_by_key(|(_, tool, shrinkwrap)| lock_rank(*tool, *shrinkwrap, bs))
+            });
+            if let Some((file, ..)) = lock {
+                in_force.entry(*file).or_default().push(i);
+            }
+        }
+
+        let cut = cut_files(&self.out.diagnostics);
+        let in_full = |p: &Pkg| files.get(p.file).is_some_and(|f| !cut.contains(&f.path));
+        let midx = |i: usize| ModuleIdx(u32::try_from(i).unwrap_or(u32::MAX));
+        for (dir, locks) in &given {
+            for (file, tool, _) in locks {
+                let Some(src) = files.get(*file) else {
+                    continue;
+                };
+                let of = in_force.remove(file).unwrap_or_default();
+                let of = of.iter().filter_map(|i| Some((*i, pkgs.get(*i)?)));
+                let format = match tool {
+                    BuildSystem::Pnpm => LockFormat::Pnpm,
+                    BuildSystem::Yarn => LockFormat::Yarn,
+                    _ => LockFormat::Npm,
+                };
+                let occurrence = if format == LockFormat::Npm {
+                    let manifests: Vec<npm_join::Manifest<'_>> = of
+                        .map(|(i, p)| npm_join::Manifest {
+                            module: midx(i),
+                            // A lockfile in force is in the module's folder
+                            // or in one above it.
+                            dir: p
+                                .dir
+                                .strip_prefix(*dir)
+                                .unwrap_or(&p.dir)
+                                .trim_start_matches('/'),
+                            in_full: in_full(p),
+                            declared: p.deps.iter().map(declared).collect(),
+                        })
+                        .collect();
+                    npm_join::occurrence(src, &manifests, self.input.limits, &LockCaps::DEFAULT)
+                } else {
+                    not_parsed(
+                        src,
+                        format,
+                        of.map(|(i, p)| (midx(i), in_full(p), !p.deps.is_empty())),
+                    )
+                };
+                self.out.locks.push(occurrence);
+            }
+        }
     }
 
     /// Coordinate name, resolution, declared constraint and (for `catalog:`)
@@ -1187,7 +1306,7 @@ fn join_rel(dir: &str, path: &str) -> Option<String> {
 
 /// What kind of thing a `package.json` specifier names.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Spec<'a> {
+pub(crate) enum Spec<'a> {
     /// A semver range or dist-tag.
     Range(&'a str),
     /// `workspace:<range>`.
@@ -1206,7 +1325,7 @@ enum Spec<'a> {
     Other(&'a str),
 }
 
-fn classify_spec(spec: &str) -> Spec<'_> {
+pub(crate) fn classify_spec(spec: &str) -> Spec<'_> {
     if let Some(r) = spec.strip_prefix("workspace:") {
         return Spec::Workspace(r);
     }
@@ -1274,7 +1393,7 @@ fn classify_spec(spec: &str) -> Spec<'_> {
 
 /// Whether `s` is an npm semver range (node-semver grammar, accepting the
 /// common loose forms: a leading `v`, whitespace after an operator).
-fn is_semver_range(s: &str) -> bool {
+pub(crate) fn is_semver_range(s: &str) -> bool {
     let s = s.trim();
     if s.is_empty() {
         return true;

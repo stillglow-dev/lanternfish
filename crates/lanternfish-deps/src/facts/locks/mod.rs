@@ -22,6 +22,7 @@
 //! hold credentials, so only its kind is kept ([`EntrySource`]).
 
 pub mod cargo;
+pub(crate) mod join;
 pub mod npm;
 pub mod pnpm;
 pub mod yarn;
