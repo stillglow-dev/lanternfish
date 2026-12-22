@@ -627,6 +627,10 @@ pub struct NavRow {
     /// `line_text` was cut.
     #[serde(skip_serializing_if = "is_false")]
     pub line_cut: bool,
+    /// `line_text`, as shown, is not the file's own bytes
+    /// ([`lanternfish_core::is_lossy`]); absent otherwise.
+    #[serde(skip_serializing_if = "is_false")]
+    pub text_lossy: bool,
     /// `syntactic` or `search`.
     pub tier: Tier,
     /// The role.
@@ -1581,8 +1585,8 @@ pub fn call_with_stop(
         let g = &o.groups[x.group];
         let (repo, rf) = ctx.ref_name(&g.rf);
         let content = ctx.doc_content(x.doc)?;
-        let text = String::from_utf8_lossy(&content[x.range.clone()]);
-        let (line_text, line_cut) = cut(&text, b.line_bytes);
+        let raw = &content[x.range.clone()];
+        let (line_text, line_cut) = cut(&String::from_utf8_lossy(raw), b.line_bytes);
         let row = NavRow {
             repo: repo.to_string(),
             ref_name: rf.to_string(),
@@ -1590,6 +1594,7 @@ pub fn call_with_stop(
             line: x.line,
             col_start: x.col as u64,
             col_end: (x.start + sym.len() - x.range.start) as u64,
+            text_lossy: lanternfish_core::is_lossy(raw, &line_text),
             line_text,
             line_cut,
             tier: x.label.role.tier(),
@@ -1714,6 +1719,7 @@ pub fn call_with_stop(
     env.absence(absent);
     env.order = crate::meta::ORDER_NAV_ROLE;
     env.skipped_hint = hint;
+    env.query_note = crate::meta::query_note(&c.symbol);
     serde_json::to_value(&env).map_err(|_| ToolError::internal())
 }
 

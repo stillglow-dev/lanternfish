@@ -84,7 +84,7 @@ pub fn concise(tool: &str, r: &Value) -> String {
             _ => String::new(),
         };
         out.push(format!(
-            "{}@{}:{}:{}:{} [{} {}{label}] {}{}",
+            "{}@{}:{}:{}:{} [{} {}{label}] {}{}{}",
             s(row, "repo"),
             short_ref(s(row, "ref")),
             s(row, "path"),
@@ -95,6 +95,11 @@ pub fn concise(tool: &str, r: &Value) -> String {
             s(row, "line_text"),
             if row.get("line_cut").and_then(Value::as_bool) == Some(true) {
                 " …"
+            } else {
+                ""
+            },
+            if row.get("text_lossy").and_then(Value::as_bool) == Some(true) {
+                crate::meta::LOSSY_MARK
             } else {
                 ""
             }
