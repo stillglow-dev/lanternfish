@@ -24,11 +24,15 @@ fn edge(child: u32, parent: u32) -> LockEdge {
     }
 }
 
-fn graph(entries: usize, edges: Vec<LockEdge>) -> LockGraph {
-    let mut g = LockGraph::new(LockFormat::Npm, Some("3".to_string()));
+fn draft(entries: usize, edges: Vec<LockEdge>) -> LockDraft {
+    let mut g = LockDraft::new(LockFormat::Npm, Some("3".to_string()));
     g.entries = (0..entries).map(|i| entry(&format!("p{i}"))).collect();
     g.edges = edges;
     g
+}
+
+fn graph(entries: usize, edges: Vec<LockEdge>) -> LockGraph {
+    draft(entries, edges).read_to_end(&LockCaps::DEFAULT)
 }
 
 fn occurrence(g: LockGraph) -> LockOccurrence {
@@ -161,7 +165,7 @@ fn reasons_are_in_order_and_the_first_decides_the_state() {
 fn every_status_round_trips_and_edges_are_never_better_than_entries() {
     for a in LockReason::ALL {
         for b in LockReason::ALL {
-            let mut s = LockStatus::default();
+            let mut s = LockStatus::READ;
             s.lose_edges(b);
             assert_eq!(s.entries_state(), LockState::Read);
             assert_eq!(s.edges_reason(), Some(b));
@@ -180,7 +184,7 @@ fn every_status_round_trips_and_edges_are_never_better_than_entries() {
             );
         }
     }
-    let read = LockStatus::default();
+    let read = LockStatus::READ;
     assert_eq!(
         LockStatus::from_columns("read", None, "read", None),
         Some(read)
@@ -209,15 +213,15 @@ fn a_stored_status_that_does_not_add_up_is_refused() {
 
 #[test]
 fn an_occurrence_is_the_worse_of_the_bytes_and_its_snapshot() {
-    let mut bytes = LockStatus::default();
+    let mut bytes = LockStatus::READ;
     bytes.lose_edges(LockReason::ExtensionsNotStated);
-    let mut here = LockStatus::default();
+    let mut here = LockStatus::READ;
     here.lose_entries(LockReason::Dangling);
     for s in [bytes.worse(here), here.worse(bytes)] {
         assert_eq!(s.entries_reason(), Some(LockReason::Dangling));
         assert_eq!(s.edges_reason(), Some(LockReason::Dangling));
     }
-    assert_eq!(bytes.worse(LockStatus::default()), bytes);
+    assert_eq!(bytes.worse(LockStatus::READ), bytes);
 }
 
 fn open(name: &str, name_has_entry: bool) -> OpenEdge {
@@ -232,7 +236,7 @@ fn open(name: &str, name_has_entry: bool) -> OpenEdge {
 fn classic(open: Vec<OpenEdge>) -> LockReading {
     let mut graph = graph(2, vec![edge(1, 0)]);
     graph.format = LockFormat::Yarn;
-    LockReading { graph, open }
+    LockReading::new(graph, open)
 }
 
 fn judge(reading: LockReading, members: &[&str]) -> LockOccurrence {
@@ -262,11 +266,14 @@ fn an_occurrence_judges_every_open_edge() {
     ] {
         let reading = classic(edges);
         let o = judge(reading.clone(), &members);
-        let case = format!("{:?} {members:?}", reading.open);
+        let case = format!("{:?} {members:?}", reading.open());
         assert_eq!(o.status.entries_reason(), entries_why, "{case}");
         assert_eq!(o.status.edges_reason(), edges_why, "{case}");
         // The graph is shared, so no member may show in it.
-        assert_eq!(o.content, LockContent::Graph(Box::new(reading.graph)));
+        assert_eq!(
+            o.content,
+            LockContent::Graph(Box::new(reading.graph.clone()))
+        );
     }
 }
 
@@ -360,21 +367,21 @@ fn stored_numbers_round_trip_and_do_not_collide() {
 
 #[test]
 fn a_graph_at_its_caps_is_kept_and_its_edges_are_sorted() {
-    let g = graph(3, vec![edge(2, 1), edge(1, 0), edge(2, 1)]).finish(&small());
-    assert_eq!(g.status, LockStatus::default());
+    let g = draft(3, vec![edge(2, 1), edge(1, 0), edge(2, 1)]).read_to_end(&small());
+    assert_eq!(g.status, LockStatus::READ);
     assert_eq!(g.entries.len(), 3);
     assert_eq!(g.edges, [edge(1, 0), edge(2, 1)]);
 }
 
 #[test]
 fn a_cap_drops_the_whole_layer() {
-    let g = graph(4, vec![edge(1, 0)]).finish(&small());
+    let g = draft(4, vec![edge(1, 0)]).read_to_end(&small());
     assert_eq!(g.status.entries_reason(), Some(LockReason::EntryCap));
     assert_eq!(g.status.edges_reason(), Some(LockReason::EntryCap));
     assert!(g.entries.is_empty() && g.edges.is_empty());
     assert_eq!(g.dangling, 0);
 
-    let g = graph(3, vec![edge(1, 0), edge(2, 0), edge(2, 1)]).finish(&small());
+    let g = draft(3, vec![edge(1, 0), edge(2, 0), edge(2, 1)]).read_to_end(&small());
     assert_eq!(g.status.entries_state(), LockState::Read);
     assert_eq!(g.status.edges_reason(), Some(LockReason::EdgeCap));
     assert_eq!(g.entries.len(), 3);
@@ -383,9 +390,9 @@ fn a_cap_drops_the_whole_layer() {
 
 #[test]
 fn a_long_format_version_is_unsupported_and_not_kept() {
-    let mut g = graph(1, vec![]);
+    let mut g = draft(1, vec![]);
     g.format_version = Some("12345".to_string());
-    let g = g.finish(&small());
+    let g = g.read_to_end(&small());
     assert_eq!(g.format_version, None);
     assert_eq!(
         g.status.entries_reason(),
@@ -396,25 +403,294 @@ fn a_long_format_version_is_unsupported_and_not_kept() {
 
 #[test]
 fn what_the_status_says_is_not_read_is_not_kept() {
-    let mut g = graph(2, vec![edge(1, 0)]);
-    g.status.lose_edges(LockReason::EdgesNotStated);
-    let g = g.finish(&small());
+    let mut g = draft(2, vec![edge(1, 0)]);
+    g.losses.lose_edges(LockReason::EdgesNotStated);
+    let g = g.read_to_end(&small());
     assert_eq!(g.entries.len(), 2);
     assert!(g.edges.is_empty());
 
-    let mut g = graph(2, vec![edge(1, 0)]);
-    g.status.lose_entries(LockReason::ParseError);
-    let g = g.finish(&small());
+    let mut g = draft(2, vec![edge(1, 0)]);
+    g.losses.lose_entries(LockReason::ParseError);
+    let g = g.read_to_end(&small());
     assert!(g.entries.is_empty() && g.edges.is_empty());
 }
 
 #[test]
-fn an_edge_to_an_entry_that_does_not_exist_is_dangling() {
-    let g = graph(2, vec![edge(1, 0), edge(2, 0)]).finish(&small());
-    assert_eq!(g.edges, [edge(1, 0)]);
-    assert_eq!(g.dangling, 1);
-    assert_eq!(g.status.entries_state(), LockState::Read);
-    assert_eq!(g.status.edges_reason(), Some(LockReason::Dangling));
+fn an_edge_to_or_from_an_entry_that_does_not_exist_is_dangling() {
+    for bad in [edge(2, 0), edge(0, 2)] {
+        let g = draft(2, vec![edge(1, 0), bad]).read_to_end(&small());
+        assert_eq!(g.edges, [edge(1, 0)], "{bad:?}");
+        assert_eq!(g.dangling, 1);
+        assert_eq!(g.status.entries_state(), LockState::Read);
+        assert_eq!(g.status.edges_reason(), Some(LockReason::Dangling));
+    }
+}
+
+#[test]
+fn the_caps_are_those_of_the_design() {
+    assert_eq!(
+        LockCaps::default(),
+        LockCaps {
+            entries: 100_000,
+            edges: 500_000,
+            snapshot_edges: 2_000_000,
+            loose: 10_000,
+            snapshot_loose: 50_000,
+            format_version_bytes: 64,
+            key_bytes: 4_096,
+            version_bytes: 256,
+            candidates: 64,
+            walk_levels: 128,
+            walk_lookups: 20_000_000,
+        }
+    );
+}
+
+/// Whether a type has a `Default`: the inherent constant exists only then,
+/// and comes before the one of the trait.
+struct Probe<T>(std::marker::PhantomData<T>);
+
+trait HasNoDefault {
+    const DEFAULT: bool = false;
+}
+
+impl<T> HasNoDefault for Probe<T> {}
+
+impl<T: Default> Probe<T> {
+    const DEFAULT: bool = true;
+}
+
+#[test]
+fn nothing_is_read_by_default() {
+    // The probe itself works.
+    assert_eq!(
+        [Probe::<LockCaps>::DEFAULT, Probe::<LockState>::DEFAULT],
+        [true, false]
+    );
+    // `from_columns(..).unwrap_or_default()` must not compile.
+    assert_eq!(
+        [
+            Probe::<LockStatus>::DEFAULT,
+            Probe::<StartsState>::DEFAULT,
+            Probe::<LockDraft>::DEFAULT,
+            Probe::<LockGraph>::DEFAULT,
+            Probe::<LockReading>::DEFAULT,
+            Probe::<LockContent>::DEFAULT,
+            Probe::<LockOccurrence>::DEFAULT,
+        ],
+        [false; 7]
+    );
+}
+
+#[test]
+fn a_reader_that_stops_leaves_nothing_whatever_reason_it_gives() {
+    for why in LockReason::ALL {
+        let g = draft(2, vec![edge(1, 0)]).stopped(why, &LockCaps::DEFAULT);
+        assert_eq!(g.status().entries_state(), LockState::NotRead, "{why:?}");
+        assert!(g.entries.is_empty() && g.edges.is_empty(), "{why:?}");
+        if why.state() == LockState::NotRead {
+            assert_eq!(g.status().entries_reason(), Some(why));
+        }
+    }
+}
+
+#[test]
+fn an_occurrence_without_content_is_not_read_whatever_reason_it_has() {
+    for why in LockReason::ALL {
+        let o = LockOccurrence::unread("Cargo.lock".into(), "b1".into(), LockFormat::Cargo, why);
+        let mut dropped = occurrence(graph(2, vec![]));
+        dropped.drop_content(why);
+        for o in [o, dropped] {
+            assert_eq!(o.content, LockContent::NotRead);
+            assert_eq!(o.status.entries_state(), LockState::NotRead, "{why:?}");
+            assert_eq!(o.status.edges_state(), LockState::NotRead, "{why:?}");
+        }
+    }
+}
+
+#[test]
+fn a_yarn_graph_without_a_list_of_open_edges_is_not_judged() {
+    let yarn = classic(vec![]).graph;
+    let path = || "yarn.lock".to_string();
+    let read = LockOccurrence::read(path(), "b1".into(), yarn.clone());
+    let judged = LockOccurrence::judged(path(), "b1".into(), yarn.clone().into(), |_| true);
+    for o in [read, judged] {
+        assert_eq!(o.status.entries_reason(), Some(LockReason::Dangling));
+        assert_eq!(o.status.edges_reason(), Some(LockReason::Dangling));
+    }
+    // Saying that there are none is another matter.
+    let o = LockOccurrence::read(path(), "b1".into(), LockReading::new(yarn, vec![]));
+    assert_eq!(o.status, LockStatus::READ);
+    assert_eq!(occurrence(graph(2, vec![])).status, LockStatus::READ);
+}
+
+// ------------------------------------------------------------ repeats
+
+fn uses(module: u32, state: StartsState, starts: &[u32]) -> LockModule {
+    LockModule {
+        module: ModuleIdx(module),
+        state,
+        starts: starts
+            .iter()
+            .map(|entry| LockStart {
+                entry: *entry,
+                kind: StartKind::Direct(EdgeKind::Normal),
+            })
+            .collect(),
+    }
+}
+
+fn finished(mut locks: Vec<LockOccurrence>) -> Vec<LockOccurrence> {
+    finish_occurrences(&mut locks, &LockCaps::DEFAULT);
+    locks
+}
+
+/// Two aliases of one package lead to the same entry.
+#[test]
+fn a_start_that_repeats_is_one_start() {
+    let mut o = occurrence(graph(3, vec![]));
+    o.modules = vec![uses(0, StartsState::Read, &[2, 1, 2])];
+    let locks = finished(vec![o]);
+    assert_eq!(locks[0].modules, [uses(0, StartsState::Read, &[1, 2])]);
+}
+
+#[test]
+fn a_module_that_repeats_in_one_lockfile_keeps_its_starts_and_its_doubts() {
+    let mut o = occurrence(graph(3, vec![]));
+    let stale = StartsState::Partial(StartsReason::StaleLockfile);
+    o.modules = vec![
+        uses(1, StartsState::Read, &[2]),
+        uses(0, StartsState::Read, &[0]),
+        uses(1, stale, &[1, 2]),
+    ];
+    let locks = finished(vec![o]);
+    assert_eq!(
+        locks[0].modules,
+        [uses(0, StartsState::Read, &[0]), uses(1, stale, &[1, 2])]
+    );
+}
+
+#[test]
+fn a_module_whose_starts_are_not_read_has_none() {
+    let mut o = occurrence(graph(3, vec![]));
+    o.modules = vec![
+        uses(0, StartsState::Read, &[1]),
+        uses(0, StartsState::NoOwnEntry, &[]),
+    ];
+    let locks = finished(vec![o]);
+    assert_eq!(locks[0].modules, [uses(0, StartsState::NoOwnEntry, &[])]);
+}
+
+#[test]
+fn a_module_under_two_lockfiles_stays_under_one_and_is_not_read() {
+    let at = |path: &str, modules| {
+        let mut o = occurrence(graph(3, vec![]));
+        o.path = path.into();
+        o.modules = modules;
+        o
+    };
+    let locks = finished(vec![
+        at("b/yarn.lock", vec![uses(0, StartsState::Read, &[1])]),
+        at(
+            "a/package-lock.json",
+            vec![
+                uses(0, StartsState::Read, &[2]),
+                uses(1, StartsState::Read, &[1]),
+            ],
+        ),
+    ]);
+    let doubt = StartsState::Partial(StartsReason::DeclarationNotCompared);
+    assert_eq!(
+        locks,
+        [
+            at(
+                "a/package-lock.json",
+                vec![uses(0, doubt, &[2]), uses(1, StartsState::Read, &[1])]
+            ),
+            at("b/yarn.lock", vec![]),
+        ]
+    );
+}
+
+#[test]
+fn a_path_that_repeats_is_one_occurrence_and_the_worse_one() {
+    let mut o = occurrence(graph(3, vec![]));
+    o.modules = vec![uses(0, StartsState::Read, &[1])];
+    assert_eq!(finished(vec![o.clone(), o.clone()]), [o.clone()]);
+
+    let unread = LockOccurrence::unread(
+        o.path.clone(),
+        o.blob_oid.clone(),
+        o.format,
+        LockReason::ExcludedByConfig,
+    );
+    for pair in [[o.clone(), unread.clone()], [unread, o.clone()]] {
+        let locks = finished(pair.to_vec());
+        assert_eq!(locks.len(), 1);
+        assert_eq!(locks[0].content, LockContent::NotRead);
+        assert_eq!(
+            locks[0].status.entries_reason(),
+            Some(LockReason::ExcludedByConfig)
+        );
+        assert_eq!(
+            locks[0].modules,
+            [uses(0, StartsState::LockfileNotRead, &[])]
+        );
+    }
+
+    // Two different contents: neither is trusted.
+    let mut other = o.clone();
+    other.content = LockContent::Graph(Box::new(graph(1, vec![])));
+    let locks = finished(vec![o, other]);
+    assert_eq!(locks.len(), 1);
+    assert_eq!(locks[0].content, LockContent::NotRead);
+    assert_eq!(locks[0].status.entries_state(), LockState::NotRead);
+}
+
+/// What `finish_occurrences` returns fits the keys of the tables.
+#[test]
+fn finished_occurrences_can_all_be_inserted() {
+    let mut a = occurrence(graph(3, vec![edge(1, 0), edge(1, 0)]));
+    a.loose = vec![LockLoose { entry: 1, group: 0 }; 2];
+    a.modules = vec![
+        uses(0, StartsState::Read, &[1, 1]),
+        uses(0, StartsState::Read, &[1]),
+    ];
+    let mut b = a.clone();
+    b.path = "x/package-lock.json".into();
+    let conn = Connection::open_in_memory().expect("db");
+    conn.execute_batch(crate::facts::store::BF_SCHEMA)
+        .expect("schema");
+    for (id, l) in finished(vec![b, a.clone(), a]).iter().enumerate() {
+        let id = id as i64;
+        conn.execute(
+            "INSERT INTO bf_lockfile(id, snapshot_id, path, format, blob_oid, entries_state,
+               edges_state) VALUES (?1, 1, ?2, 'npm', 'b1', 'read', 'read')",
+            rusqlite::params![id, l.path],
+        )
+        .expect("lockfile");
+        for r in &l.loose {
+            conn.execute(
+                "INSERT INTO bf_lock_loose VALUES (?1, ?2, ?3)",
+                [id, r.entry.into(), r.group.into()],
+            )
+            .expect("loose");
+        }
+        for m in &l.modules {
+            conn.execute(
+                "INSERT INTO bf_lock_module VALUES (?1, ?2, 'read', NULL)",
+                [m.module.0.into(), id],
+            )
+            .expect("module");
+            for s in &m.starts {
+                conn.execute(
+                    "INSERT INTO bf_lock_root VALUES (?1, ?2, ?3)",
+                    [m.module.0.into(), s.entry.into(), s.kind.code()],
+                )
+                .expect("start");
+            }
+        }
+    }
 }
 
 #[test]
@@ -422,19 +698,19 @@ fn loose_rows_past_the_cap_lose_the_edges_of_that_occurrence_only() {
     let row = |entry| LockLoose { entry, group: 0 };
     let mut o = occurrence(graph(3, vec![edge(1, 0)]));
     o.loose = vec![row(2), row(1), row(2)];
-    o.finish_loose(&small());
+    o.finish(&small());
     assert_eq!(o.loose, [row(1), row(2)]);
-    assert_eq!(o.status, LockStatus::default());
+    assert_eq!(o.status, LockStatus::READ);
 
     o.loose = vec![row(0), row(1), row(2)];
-    o.finish_loose(&small());
+    o.finish(&small());
     assert!(o.loose.is_empty());
     assert_eq!(o.status.entries_state(), LockState::Read);
     assert_eq!(o.status.edges_reason(), Some(LockReason::LooseCap));
     let LockContent::Graph(g) = &o.content else {
         panic!("content is kept");
     };
-    assert_eq!(g.status, LockStatus::default());
+    assert_eq!(g.status, LockStatus::READ);
 }
 
 #[test]
@@ -580,7 +856,8 @@ fn every_index_on_shared_rows_starts_with_the_lockfile() {
         .prepare(
             "SELECT t.name, c.name FROM sqlite_master t, pragma_index_list(t.name) i,
                     pragma_index_info(i.name) c
-              WHERE t.type = 'table' AND t.name IN ('bf_lock_entry', 'bf_lock_edge')
+              WHERE t.type = 'table'
+                AND t.name IN ('bf_lock_entry', 'bf_lock_edge')
                 AND c.seqno = 0 ORDER BY 1, 2",
         )
         .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
@@ -590,6 +867,31 @@ fn every_index_on_shared_rows_starts_with_the_lockfile() {
         .map(|t| (t.to_string(), "lock_id".to_string()))
         .collect();
     assert_eq!(first, want);
+}
+
+/// Both ways through the loose groups have an index: from an entry to its
+/// group, and from a group to its entries.
+#[test]
+fn loose_groups_are_found_from_both_sides() {
+    let conn = Connection::open_in_memory().expect("db");
+    conn.execute_batch(crate::facts::store::BF_SCHEMA)
+        .expect("schema");
+    for by in ["entry", "grp"] {
+        let plan: String = conn
+            .query_row(
+                &format!(
+                    "EXPLAIN QUERY PLAN SELECT * FROM bf_lock_loose
+                      WHERE lockfile_id = 1 AND {by} = 1"
+                ),
+                [],
+                |r| r.get(3),
+            )
+            .expect("plan");
+        assert!(
+            plan.contains(&format!("(lockfile_id=? AND {by}=?)")),
+            "{plan}"
+        );
+    }
 }
 
 #[test]

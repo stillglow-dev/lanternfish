@@ -29,6 +29,9 @@ pub mod yarn;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+
 use crate::model::{Ecosystem, ModuleIdx};
 
 /// Version of the lock tables and of what fills them, stored as
@@ -338,14 +341,27 @@ impl LockReason {
 
 /// What is known of a lockfile's entries and edges, and why not more. Used
 /// for the bytes alone ([`LockGraph::status`]) and for one occurrence
-/// ([`LockOccurrence::status`]). The default is "both read".
+/// ([`LockOccurrence::status`]).
+///
+/// It has no default on purpose: whoever says "read" writes
+/// [`LockStatus::READ`], and a stored value that is not understood
+/// ([`LockStatus::from_columns`]) cannot turn into it by accident.
 ///
 /// Losses are only ever added. Whatever makes the entries incomplete also
 /// makes the edges incomplete: a missing entry has missing edges.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LockStatus {
     entries: Option<LockReason>,
     edges: Option<LockReason>,
+}
+
+/// `why` where nothing is kept: a reason that loses only a part would leave
+/// a state that says some of it is there.
+fn whole(why: LockReason) -> LockReason {
+    match why.state() {
+        LockState::NotRead => why,
+        LockState::Read | LockState::Partial => LockReason::ParseError,
+    }
 }
 
 /// The first of two reasons in order of precedence.
@@ -357,6 +373,12 @@ fn first(a: Option<LockReason>, b: Option<LockReason>) -> Option<LockReason> {
 }
 
 impl LockStatus {
+    /// Entries and edges are both read in full.
+    pub const READ: LockStatus = LockStatus {
+        entries: None,
+        edges: None,
+    };
+
     /// Entries are missing for this reason, and with them edges.
     pub fn lose_entries(&mut self, why: LockReason) {
         self.entries = first(self.entries, Some(why));
@@ -494,12 +516,20 @@ pub struct LockEntry {
     pub version: String,
     /// Where it comes from.
     pub source: EntrySource,
-    /// Bits of [`flag`]; `None` when the entry states nothing.
+    /// Bits of [`flag`]. `None` when the format states none for its
+    /// entries.
     ///
-    /// A bit that is not set is only a statement where the format states
-    /// that bit. npm states [`flag::DEV`] for every entry, so there `Some(0)`
-    /// is "not a development dependency". Cargo and yarn never state it, so
-    /// `Some(flag::REPLACED)` leaves the scope unknown, as `None` does.
+    /// Whether a bit that is not set means "no" depends on the format:
+    ///
+    /// | Format | [`flag::DEV`] |
+    /// |---|---|
+    /// | npm | stated by leaving the field out: an ordinary entry is `Some(0)`, never `None`, and is not a development dependency |
+    /// | pnpm 5.x, 6.0 | stated for every entry: `Some(0)` as for npm |
+    /// | pnpm 9.0 | not stated: the scope is unknown, also with other bits set |
+    /// | yarn, Cargo | not stated: as pnpm 9.0 |
+    ///
+    /// So `Some(flag::REPLACED)` on a Cargo entry leaves the scope unknown,
+    /// as `None` does, and for pnpm `bf_lock.format_version` decides.
     pub flags: Option<u32>,
     /// Line in the lockfile (1-based).
     pub line: Option<u32>,
@@ -584,19 +614,84 @@ impl LockEdge {
     }
 }
 
+/// A graph while a reader fills it.
+///
+/// It becomes a [`LockGraph`] only when the reader says how it ended:
+/// [`LockDraft::read_to_end`], or [`LockDraft::stopped`] with a reason. So
+/// an early return cannot pass for a lockfile that was read and has nobody
+/// in it.
+#[derive(Debug, Clone)]
+pub struct LockDraft {
+    /// Which reader reads it.
+    pub format: LockFormat,
+    /// The format version as the file states it.
+    pub format_version: Option<String>,
+    /// What was lost on the way.
+    pub losses: LockStatus,
+    /// See [`LockGraph::skipped`].
+    pub skipped: u64,
+    /// See [`LockGraph::dangling`].
+    pub dangling: u64,
+    /// See [`LockGraph::entries`].
+    pub entries: Vec<LockEntry>,
+    /// See [`LockGraph::edges`]; in any order, repeats allowed.
+    pub edges: Vec<LockEdge>,
+}
+
+impl LockDraft {
+    /// Nothing read yet.
+    pub fn new(format: LockFormat, format_version: Option<String>) -> Self {
+        LockDraft {
+            format,
+            format_version,
+            losses: LockStatus::READ,
+            skipped: 0,
+            dangling: 0,
+            entries: Vec::new(),
+            edges: Vec::new(),
+        }
+    }
+
+    /// The reader gave up: nothing is kept. `why` is a reason that loses
+    /// everything; for any other the graph says [`LockReason::ParseError`].
+    pub fn stopped(mut self, why: LockReason, caps: &LockCaps) -> LockGraph {
+        self.losses.lose_entries(whole(why));
+        self.read_to_end(caps)
+    }
+
+    /// The reader saw the whole file. The graph is read, less what
+    /// [`LockDraft::losses`] says and what the caps take.
+    ///
+    /// This puts it in its stored form: it applies the caps, drops what is
+    /// not read, and sorts the edges without repeats. A cap drops the whole
+    /// layer: a list cut at the cap would depend on file order and look
+    /// complete. It bounds what is stored, not the work of a reader, which
+    /// has to stop by itself once it passes a cap.
+    pub fn read_to_end(self, caps: &LockCaps) -> LockGraph {
+        let mut g = LockGraph {
+            format: self.format,
+            format_version: self.format_version,
+            status: self.losses,
+            skipped: self.skipped,
+            dangling: self.dangling,
+            entries: self.entries,
+            edges: self.edges,
+        };
+        g.settle(caps);
+        g
+    }
+}
+
 /// What the bytes of one lockfile state, whoever has them. Two occurrences
 /// of the same bytes and format must give equal graphs, so nothing here may
-/// come from a path, a manifest or another file.
-///
-/// A reader fills it and passes it through [`LockGraph::finish`].
+/// come from a path, a manifest or another file. Made by [`LockDraft`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockGraph {
     /// Which reader read it.
     pub format: LockFormat,
     /// The format version as the file states it.
     pub format_version: Option<String>,
-    /// What is known, from the bytes alone.
-    pub status: LockStatus,
+    status: LockStatus,
     /// Entries or lines skipped.
     pub skipped: u64,
     /// Stated edges with no target in the file. For yarn classic, not those
@@ -605,33 +700,18 @@ pub struct LockGraph {
     pub dangling: u64,
     /// Installed instances, in file order.
     pub entries: Vec<LockEntry>,
-    /// Edges between them; may contain cycles.
+    /// Edges between them, sorted; may contain cycles.
     pub edges: Vec<LockEdge>,
 }
 
 impl LockGraph {
-    /// An empty graph that counts as read.
-    pub fn new(format: LockFormat, format_version: Option<String>) -> Self {
-        LockGraph {
-            format,
-            format_version,
-            status: LockStatus::default(),
-            skipped: 0,
-            dangling: 0,
-            entries: Vec::new(),
-            edges: Vec::new(),
-        }
+    /// What is known, from the bytes alone.
+    pub fn status(&self) -> LockStatus {
+        self.status
     }
 
-    /// Put the graph in its stored form: apply the caps, drop what the
-    /// status says is not read, and sort the edges without repeats. A cap
-    /// drops the whole layer: a list cut at the cap would depend on file
-    /// order and look complete.
-    ///
-    /// This bounds what is stored, not the work of a reader, which has to
-    /// stop by itself once it passes a cap.
-    #[must_use]
-    pub fn finish(mut self, caps: &LockCaps) -> Self {
+    /// See [`LockDraft::read_to_end`].
+    fn settle(&mut self, caps: &LockCaps) {
         if self
             .format_version
             .as_ref()
@@ -646,7 +726,7 @@ impl LockGraph {
         if self.status.entries_state() == LockState::NotRead {
             self.entries = Vec::new();
             self.edges = Vec::new();
-            return self;
+            return;
         }
         // A reader names only entries it made. An edge that does not would
         // point at nothing, so it is counted instead of stored.
@@ -667,7 +747,6 @@ impl LockGraph {
         if self.status.edges_state() == LockState::NotRead {
             self.edges = Vec::new();
         }
-        self
     }
 
     /// BLAKE3 over everything the graph holds. Equal graphs, and only
@@ -733,24 +812,41 @@ pub struct OpenEdge {
 
 /// What a reader returns: the graph, and beside it what only an occurrence
 /// can settle.
-///
-/// A reader hands over **every** open edge. One that it drops cannot be
-/// noticed later, and the lockfile would read as complete. They count
-/// towards [`LockCaps::edges`] while reading.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockReading {
-    /// What the bytes state.
-    pub graph: LockGraph,
-    /// Edges the bytes cannot settle; empty except for yarn classic.
-    pub open: Vec<OpenEdge>,
+    graph: LockGraph,
+    open: Option<Vec<OpenEdge>>,
 }
 
-impl From<LockGraph> for LockReading {
-    fn from(graph: LockGraph) -> Self {
+impl LockReading {
+    /// A graph and **every** open edge the reader met. An empty list says
+    /// that there is none: one that a reader drops cannot be noticed later,
+    /// and the lockfile would read as complete. Open edges count towards
+    /// [`LockCaps::edges`] while reading.
+    pub fn new(graph: LockGraph, open: Vec<OpenEdge>) -> Self {
         LockReading {
             graph,
-            open: Vec::new(),
+            open: Some(open),
         }
+    }
+
+    /// The open edges; `None` when the reader did not say.
+    pub fn open(&self) -> Option<&[OpenEdge]> {
+        self.open.as_deref()
+    }
+}
+
+/// For the formats that have no open edges. A yarn graph says nothing about
+/// them by itself, and then never becomes an occurrence that is read: a
+/// yarn reader, berry included, uses [`LockReading::new`].
+///
+/// A classic reader that stopped collecting them, because it passed
+/// [`LockCaps::edges`], uses this one too: the edges it has not seen may
+/// show that a package is missing.
+impl From<LockGraph> for LockReading {
+    fn from(graph: LockGraph) -> Self {
+        let open = (graph.format != LockFormat::Yarn).then(Vec::new);
+        LockReading { graph, open }
     }
 }
 
@@ -892,6 +988,24 @@ impl StartsState {
         }
     }
 
+    /// The one that decides when both apply: the order in which the join
+    /// looks for them.
+    fn first(self, other: StartsState) -> StartsState {
+        let rank = |s: StartsState| match s {
+            StartsState::Partial(StartsReason::ManifestNotRead) => 0,
+            StartsState::LockfileNotRead => 1,
+            StartsState::NoOwnEntry => 2,
+            StartsState::Partial(StartsReason::StaleLockfile) => 3,
+            StartsState::Partial(StartsReason::DeclarationNotCompared) => 4,
+            StartsState::Read => 5,
+        };
+        if rank(other) < rank(self) {
+            other
+        } else {
+            self
+        }
+    }
+
     /// The value stored as `state, reason`. `None` when the two do not
     /// belong together or a name is unknown: treat that as not read.
     pub fn from_columns(state: &str, reason: Option<&str>) -> Option<Self> {
@@ -952,11 +1066,12 @@ impl LockOccurrence {
     /// Open edges are not judged here. Each then counts as a package that
     /// is missing, so entries and edges are at best partial
     /// ([`LockReason::Dangling`]): a caller that forgets
-    /// [`LockOccurrence::judged`] never gets a lockfile that is read.
+    /// [`LockOccurrence::judged`] never gets a lockfile that is read. The
+    /// same holds when the reader did not say whether there are any.
     pub fn read(path: String, blob_oid: String, reading: impl Into<LockReading>) -> Self {
         let LockReading { graph, open } = reading.into();
         let mut status = graph.status;
-        if !open.is_empty() {
+        if open.is_none_or(|o| !o.is_empty()) {
             status.lose_entries(LockReason::Dangling);
         }
         Self::with_status(path, blob_oid, graph, status)
@@ -971,15 +1086,20 @@ impl LockOccurrence {
     /// | yes | either | edges [`LockReason::MemberEdge`] |
     /// | no | yes | edges [`LockReason::Overrides`] |
     /// | no | no | entries and edges [`LockReason::Dangling`] |
+    ///
+    /// Edges that the reader did not hand over cannot be judged, so without
+    /// a list the result is that of [`LockOccurrence::read`].
     pub fn judged(
         path: String,
         blob_oid: String,
         reading: LockReading,
         mut is_member: impl FnMut(&OpenEdge) -> bool,
     ) -> Self {
-        let LockReading { graph, open } = reading;
-        let mut status = graph.status;
-        for e in &open {
+        let Some(open) = &reading.open else {
+            return Self::read(path, blob_oid, reading);
+        };
+        let mut status = reading.graph.status;
+        for e in open {
             if is_member(e) {
                 status.lose_edges(LockReason::MemberEdge);
             } else if e.name_has_entry {
@@ -988,7 +1108,7 @@ impl LockOccurrence {
                 status.lose_entries(LockReason::Dangling);
             }
         }
-        Self::with_status(path, blob_oid, graph, status)
+        Self::with_status(path, blob_oid, reading.graph, status)
     }
 
     fn with_status(path: String, blob_oid: String, graph: LockGraph, status: LockStatus) -> Self {
@@ -1003,10 +1123,11 @@ impl LockOccurrence {
         }
     }
 
-    /// A lockfile that was not read in this snapshot.
+    /// A lockfile that was not read in this snapshot. `why` as for
+    /// [`LockDraft::stopped`].
     pub fn unread(path: String, blob_oid: String, format: LockFormat, why: LockReason) -> Self {
-        let mut status = LockStatus::default();
-        status.lose_entries(why);
+        let mut status = LockStatus::READ;
+        status.lose_entries(whole(why));
         LockOccurrence {
             path,
             blob_oid,
@@ -1023,10 +1144,13 @@ impl LockOccurrence {
     /// keeps a start or a state that says its starts are known.
     ///
     /// A manifest that was not read in full keeps saying so: that reason
-    /// comes first.
+    /// comes first. `why` as for [`LockDraft::stopped`].
+    ///
+    /// This cannot be undone, so a cached output that serves other
+    /// snapshots is copied first.
     pub fn drop_content(&mut self, why: LockReason) {
         self.content = LockContent::NotRead;
-        self.status.lose_entries(why);
+        self.status.lose_entries(whole(why));
         self.loose = Vec::new();
         for m in &mut self.modules {
             m.starts = Vec::new();
@@ -1036,10 +1160,13 @@ impl LockOccurrence {
         }
     }
 
-    /// Put the loose rows in their stored form: sorted, without repeats and
-    /// under [`LockCaps::loose`]. Past the cap the edges are not read, and
-    /// without edges there is nothing to exchange.
-    pub fn finish_loose(&mut self, caps: &LockCaps) {
+    /// Put what belongs to this occurrence in its stored form, without
+    /// repeats: loose rows, modules and starts. Two aliases of one package,
+    /// for example, give one start twice.
+    ///
+    /// Past [`LockCaps::loose`] the edges are not read, and without edges
+    /// there is nothing to exchange.
+    pub fn finish(&mut self, caps: &LockCaps) {
         self.loose.sort_unstable();
         self.loose.dedup();
         if self.loose.len() > caps.loose {
@@ -1048,6 +1175,33 @@ impl LockOccurrence {
         if self.status.edges_state() == LockState::NotRead {
             self.loose = Vec::new();
         }
+        self.modules.sort_by_key(|m| m.module);
+        self.modules.dedup_by(|m, kept| {
+            if m.module != kept.module {
+                return false;
+            }
+            kept.state = kept.state.first(m.state);
+            kept.starts.append(&mut m.starts);
+            true
+        });
+        for m in &mut self.modules {
+            if m.state.state() == LockState::NotRead {
+                m.starts = Vec::new();
+            }
+            m.starts.sort_unstable();
+            m.starts.dedup();
+        }
+    }
+
+    /// Take in another occurrence of the same path. If the two do not hold
+    /// the same content, neither is trusted.
+    fn merge(&mut self, mut other: LockOccurrence) {
+        self.status = self.status.worse(other.status);
+        self.loose.append(&mut other.loose);
+        self.modules.append(&mut other.modules);
+        if self.content != other.content {
+            self.drop_content(self.status.entries.unwrap_or(LockReason::ParseError));
+        }
     }
 
     /// Move the module indices up by `base` ([`crate::ParseOutput::extend`]).
@@ -1055,6 +1209,52 @@ impl LockOccurrence {
     pub(crate) fn rebase(&mut self, base: u32) {
         for m in &mut self.modules {
             m.module = ModuleIdx(m.module.0.saturating_add(base));
+        }
+    }
+}
+
+/// Put all occurrences of one snapshot in their stored form: each one
+/// finished ([`LockOccurrence::finish`]), one per path, each module under
+/// one, in path order. The writer calls this before it inserts anything.
+///
+/// The tables refuse a second row for the same key, and an error there would
+/// stop the build of every repository because of one. Repeats that agree
+/// become one row. Repeats that do not agree leave nothing that says read:
+/// a path with two contents is not read, and a module under two lockfiles
+/// stays under the first and is [`StartsReason::DeclarationNotCompared`].
+pub fn finish_occurrences(locks: &mut Vec<LockOccurrence>, caps: &LockCaps) {
+    locks.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut one_per_path: Vec<LockOccurrence> = Vec::with_capacity(locks.len());
+    for l in locks.drain(..) {
+        match one_per_path.last_mut() {
+            Some(kept) if kept.path == l.path => kept.merge(l),
+            _ => one_per_path.push(l),
+        }
+    }
+    *locks = one_per_path;
+
+    // Module -> where it is kept (occurrence, position in it).
+    let mut kept_at: HashMap<ModuleIdx, (usize, usize)> = HashMap::new();
+    let mut doubted: Vec<((usize, usize), StartsState)> = Vec::new();
+    for (i, l) in locks.iter_mut().enumerate() {
+        l.finish(caps);
+        let mut n = 0;
+        l.modules.retain(|m| match kept_at.entry(m.module) {
+            Entry::Occupied(at) => {
+                doubted.push((*at.get(), m.state));
+                false
+            }
+            Entry::Vacant(at) => {
+                at.insert((i, n));
+                n += 1;
+                true
+            }
+        });
+    }
+    for ((i, n), state) in doubted {
+        if let Some(m) = locks.get_mut(i).and_then(|l| l.modules.get_mut(n)) {
+            let two = StartsState::Partial(StartsReason::DeclarationNotCompared);
+            m.state = m.state.first(state).first(two);
         }
     }
 }
