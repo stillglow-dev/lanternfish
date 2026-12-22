@@ -93,6 +93,7 @@ fn only_printed_text_is_noted() {
         (&["--json", "-B1", "CTXMARK"], true),
         (&["-o", "LATINMARK"], false),
         (&["-o", "caf.+ LATINMARK"], true),
+        (&["--vimgrep", "LATINMARK"], true),
     ] {
         let r = lfrg(s, ALICE, false, args);
         assert_eq!(r.code, 0, "{args:?}: {}", r.err());
@@ -219,5 +220,31 @@ fn a_failure_on_a_later_page_keeps_the_notes_of_what_was_printed() {
         assert_eq!(r.code, code, "{why}: {}", r.err());
         assert_eq!(r.out(), "", "{why}");
         assert!(!r.err().contains("note:"), "{why}: {}", r.err());
+    }
+}
+
+/// The character may be the file's own: only a row the server marked is
+/// noted, in every form that prints text.
+#[test]
+fn a_row_the_server_did_not_mark_is_not_noted() {
+    let mut real = altered_row("real");
+    real.as_object_mut().unwrap().remove("text_lossy");
+    for args in [
+        &["hit"][..],
+        &["--json", "hit"],
+        &["--vimgrep", "hit"],
+        &["-o", "hit.*"],
+    ] {
+        for (r, noted) in [(altered_row("a"), true), (real.clone(), false)] {
+            let mut r = r;
+            if args[0] == "-o" {
+                r["spans"] = serde_json::json!([[[2, 9]]]);
+            }
+            let page = env(vec![r], true, None, vec![], None);
+            let (r, _, _) = run_script(vec![ok(page)], false, args);
+            assert_eq!(r.code, 0, "{args:?}: {}", r.err());
+            assert!(r.out().contains('\u{FFFD}'), "{args:?}: {}", r.out());
+            assert_eq!(r.err().contains(ALTERED), noted, "{args:?}: {}", r.err());
+        }
     }
 }
