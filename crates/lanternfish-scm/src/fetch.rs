@@ -47,22 +47,7 @@ pub struct MirrorHandle {
 /// The exclusive hold on a mirror for one reconcile (design §6.5 step 1).
 #[derive(Debug)]
 pub struct MirrorLock {
-    _lease: Option<Arc<HeldLease>>,
-}
-
-/// A mirror's lease, and the `(dev, ino)` its lock file had when taken.
-#[derive(Debug)]
-struct HeldLease {
-    lease: Lease,
-    id: (u64, u64),
-}
-
-impl HeldLease {
-    /// The lock file is still the one we locked. Once it is removed or
-    /// replaced, another process can take the lease on the new file.
-    fn holds(&self) -> bool {
-        file_id(self.lease.lock_file()).is_ok_and(|id| id == self.id)
-    }
+    _lease: Option<Arc<Lease>>,
 }
 
 impl MirrorLock {
@@ -245,7 +230,7 @@ type Lossless = Arc<Mutex<BTreeMap<PathBuf, (u64, u64)>>>;
 
 /// The leases [`RefFetcher::lock`] handed out and that are still held, by
 /// mirror directory.
-type Leases = Arc<Mutex<BTreeMap<PathBuf, Weak<HeldLease>>>>;
+type Leases = Arc<Mutex<BTreeMap<PathBuf, Weak<Lease>>>>;
 
 /// The mirror byte ceiling (50 GiB). No setting raises it: the policy's
 /// `budget.max_mirror_bytes` can only lower it ([`mirror_cap`]).
@@ -431,13 +416,6 @@ fn remove_if_present(r: std::io::Result<()>) -> std::io::Result<()> {
 fn dir_id(dir: &Path) -> std::io::Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let md = std::fs::metadata(dir)?;
-    Ok((md.dev(), md.ino()))
-}
-
-/// The `(dev, ino)` of `path` itself (a link is not followed).
-fn file_id(path: &Path) -> std::io::Result<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let md = std::fs::symlink_metadata(path)?;
     Ok((md.dev(), md.ino()))
 }
 
@@ -940,12 +918,12 @@ impl HardenedFetcher {
 
     /// Whether we hold the lease on the mirror at `dir`. The lease cannot
     /// be released while the returned value lives.
-    fn held_lease(&self, dir: &Path) -> Option<Arc<HeldLease>> {
+    fn held_lease(&self, dir: &Path) -> Option<Arc<Lease>> {
         let leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
         leases
             .get(dir)
             .and_then(Weak::upgrade)
-            .filter(|l| l.holds())
+            .filter(|l| l.in_place())
     }
 
     fn mirror_options(&self, repo_path: Option<&str>) -> MirrorOptions {
@@ -1105,7 +1083,7 @@ impl HardenedFetcher {
                 let failure = match self.cfg.git.scratch_file("graph-log") {
                     Err(e) => Some(("write", format!("scratch: {e}"))),
                     Ok(glog) => {
-                        let graph = lanternfish_corpus::mirror::write_commit_graph_leased(
+                        let graph = lanternfish_corpus::mirror::write_commit_graph(
                             &m.dir,
                             caps,
                             &options,
@@ -1305,8 +1283,7 @@ impl RefFetcher for HardenedFetcher {
             remove_if_present(std::fs::remove_file(&f))
                 .map_err(|e| io("removing stale lock", e))?;
         }
-        let id = file_id(lease.lock_file()).map_err(|e| io("mirror lease", e))?;
-        let lease = Arc::new(HeldLease { lease, id });
+        let lease = Arc::new(lease);
         let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
         leases.retain(|_, l| l.strong_count() > 0);
         leases.insert(m.dir.clone(), Arc::downgrade(&lease));

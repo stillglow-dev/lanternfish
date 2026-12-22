@@ -1262,17 +1262,6 @@ pub fn remove_commit_graph(dir: &Path) -> Result<()> {
 /// Git's stderr kept from a failed graph write (bounded).
 const GRAPH_LOG_BYTES: u64 = 16 << 10;
 
-/// [`write_commit_graph_leased`] for a mirror only the caller can reach.
-pub fn write_commit_graph(
-    dir: &Path,
-    caps: Caps,
-    opts: &MirrorOptions,
-    deadline: Duration,
-    log: &Path,
-) -> Result<RefFetchOutcome> {
-    write_commit_graph_leased(dir, caps, opts, deadline, log, &|| true)
-}
-
 /// Write an incremental commit graph with v2 path Bloom filters in a locked
 /// sync mirror, after [`clean_commit_graph`]. Git's stderr goes to `log`.
 /// The object-byte watchdog also counts temporary graph layers. A local
@@ -1281,7 +1270,7 @@ pub fn write_commit_graph(
 /// is killed or fails has its leftovers removed before this returns (git
 /// and its group have ended: nothing else writes under the lease), unless a
 /// killed one has not ended or `leased` says the lease is lost.
-pub fn write_commit_graph_leased(
+pub fn write_commit_graph(
     dir: &Path,
     caps: Caps,
     opts: &MirrorOptions,

@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 
-use lanternfish_corpus::mirror::{Caps, MirrorOptions, RefFetchOutcome, write_commit_graph_leased};
+use lanternfish_corpus::mirror::{Caps, MirrorOptions, RefFetchOutcome, write_commit_graph};
 
 /// Takes the chain lock, then puts the mirror over the cap: the kill always
 /// finds the lock. In `outside.git` a helper with a session of its own lives
@@ -53,7 +53,7 @@ fn a_killed_graph_write_is_cleaned_only_when_all_has_ended_under_the_lease() {
         std::fs::create_dir_all(dir.join("objects/info")).unwrap();
         let log = root.path().join("log");
         let limit = Duration::from_secs(50);
-        let got = write_commit_graph_leased(&dir, caps, &opts, limit, &log, &|| leased).unwrap();
+        let got = write_commit_graph(&dir, caps, &opts, limit, &log, &|| leased).unwrap();
         assert!(matches!(got, RefFetchOutcome::OverCap(_)), "{got:?}");
         let graphs = dir.join("objects/info/commit-graphs");
         for left in ["commit-graph-chain.lock", "tmp_graph_Ab12Cd"] {
