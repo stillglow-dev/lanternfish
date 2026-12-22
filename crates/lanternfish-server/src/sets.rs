@@ -1492,7 +1492,7 @@ pub fn call(
     // not cover is disclosed, as by `verify_claims` and the deps tools.
     // Dep terms are evaluated per call, so every page carries it.
     let short = s.call.graph_shortfall()?;
-    let whole = short.is_none();
+    let whole = short.is_empty();
     skipped.extend(short);
     let mut env = Envelope::of(&ctx, reason.is_none() && whole, reason, skipped, results);
     // R121: no matched row in the whole answer is an absence answer.

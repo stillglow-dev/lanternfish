@@ -863,7 +863,12 @@ fn outdated_skip(core: &Core, conn: &Connection) -> Option<Skipped> {
     if core.toolset().arm().is_frozen_deps() || lanternfish_deps::facts::store::is_current(conn) {
         return None;
     }
-    Some(Skipped::new(
+    Some(dep_graph_outdated_skip())
+}
+
+/// The entry itself, for any tool that reads the graph.
+pub(crate) fn dep_graph_outdated_skip() -> Skipped {
+    Skipped::new(
         "dep_graph_outdated",
         SkipScope::default(),
         "search_code",
@@ -871,7 +876,7 @@ fn outdated_skip(core: &Core, conn: &Connection) -> Option<Skipped> {
          saying so; the operator has to rebuild it with lanternfish-deps build, until then search \
          the manifests with search_code"
             .into(),
-    ))
+    )
 }
 
 /// Most bytes of file names in one entry; the first one is always named.

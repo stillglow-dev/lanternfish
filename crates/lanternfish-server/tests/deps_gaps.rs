@@ -1581,11 +1581,8 @@ fn a_computed_project_name_is_disclosed_where_a_publisher_is_asked_for() {
     assert!(reasons(&uses(&all, "y/alone")).is_empty());
 }
 
-/// An older graph lacks notes that newer ones have, so no answer over it is
-/// complete.
-#[test]
-fn an_answer_over_an_older_graph_says_to_rebuild_it() {
-    let f = fixture();
+/// A copy of the graph as an earlier version of the parsers wrote it.
+fn older(f: &Built) -> PathBuf {
     let old = fixture_dir().join("older.db");
     std::fs::copy(&f.graph, &old).unwrap();
     let conn = rusqlite::Connection::open(&old).unwrap();
@@ -1596,7 +1593,89 @@ fn an_answer_over_an_older_graph_says_to_rebuild_it() {
         )
         .unwrap();
     assert_eq!(n, 1);
-    drop(conn);
+    // It did not note a file that it could not read in full.
+    conn.execute(
+        "DELETE FROM diagnostic WHERE message LIKE 'not read in full%'",
+        [],
+    )
+    .unwrap();
+    old
+}
+
+/// A claim is not settled over a graph that may lack a declaration without
+/// saying so: neither "nothing declares it" nor "every version is".
+#[test]
+fn a_claim_over_an_older_graph_is_not_settled() {
+    let dir = fixture_dir();
+    let pom = |body: &str| {
+        format!(
+            "<project><groupId>org.ex</groupId><artifactId>app</artifactId><version>1</version>{body}</project>"
+        )
+    };
+    let modules = pom("<packaging>pom</packaging><modules><module>${m}</module></modules>");
+    let uses = pom(
+        "<dependencies><dependency><groupId>org.ex</groupId><artifactId>left</artifactId><version>1.0</version></dependency></dependencies>",
+    );
+    let b = build(
+        &dir,
+        vec![
+            repo(&dir, "v/modules", &[("pom.xml", modules.as_str())]),
+            repo(&dir, "v/uses", &[("pom.xml", uses.as_str())]),
+            repo(&dir, "v/plain", &[("pom.xml", pom("").as_str())]),
+        ],
+    );
+    let old = older(&b);
+    let ask_one = |graph: &Path, arm, repo: &str, kind: &str, subject: Value| {
+        let core = core_on(&b, graph, &[repo], arm);
+        let claim = json!({"kind": kind, "repo": repo, "subject": subject});
+        let a = ask(&core, "verify_claims", json!({"claims": [claim]}));
+        let r = &a["ok"]["results"][0];
+        let of = |k: &str| r[k].as_str().unwrap_or_else(|| panic!("{a}")).to_string();
+        (of("verdict"), of("reason_code"), of("reason"), a)
+    };
+    let left = "maven:org.ex:left";
+    let direct = json!({"coordinate": left, "via": "direct"});
+    let outside = json!({"coordinate": format!("{left}@[2.0,)"), "via": "direct"});
+    let published = json!({"coordinate": "maven:org.ex:other"});
+    let exposed = json!({"publication": "maven:org.ex:app", "dependency": left});
+    for (repo, kind, subject) in [
+        ("v/modules", "depends_on", &direct),
+        ("v/plain", "depends_on", &direct),
+        ("v/uses", "depends_on", &outside),
+        ("v/plain", "publishes", &published),
+        ("v/plain", "exposes", &exposed),
+    ] {
+        let (verdict, code, reason, a) = ask_one(&old, Arm::Full, repo, kind, subject.clone());
+        assert_eq!(
+            (verdict.as_str(), code.as_str()),
+            ("unverifiable", "model_incomplete"),
+            "{repo} {kind}: {a}"
+        );
+        assert!(reason.contains("rebuilt"), "{reason}");
+        assert_eq!(reasons(&a), ["dep_graph_outdated"], "{a}");
+        // The arms whose answers are frozen say what they said.
+        let (.., frozen) = ask_one(&old, Arm::Deps1Verify, repo, kind, subject.clone());
+        assert!(!frozen.to_string().contains("rebuilt"), "{frozen}");
+    }
+    // One row that settles the claim still does, and the answer says what
+    // it rests on.
+    let (verdict, .., a) = ask_one(&old, Arm::Full, "v/uses", "depends_on", direct.clone());
+    assert_eq!(verdict, "supported", "{a}");
+    assert_eq!(reasons(&a), ["dep_graph_outdated"], "{a}");
+    // A graph of this version settles what it can.
+    let (verdict, .., a) = ask_one(&b.graph, Arm::Full, "v/plain", "depends_on", direct.clone());
+    assert_eq!(verdict, "contradicted", "{a}");
+    assert!(reasons(&a).is_empty(), "{a}");
+    let (verdict, .., a) = ask_one(&b.graph, Arm::Full, "v/modules", "depends_on", direct);
+    assert_eq!(verdict, "unverifiable", "{a}");
+}
+
+/// An older graph lacks notes that newer ones have, so no answer over it is
+/// complete.
+#[test]
+fn an_answer_over_an_older_graph_says_to_rebuild_it() {
+    let f = fixture();
+    let old = older(f);
     let core = core_on(f, &old, &["k/healthy"], Arm::Deps);
     for (tool, args) in direct("k/healthy", "npm:left")
         .into_iter()

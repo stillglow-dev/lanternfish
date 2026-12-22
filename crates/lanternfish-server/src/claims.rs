@@ -495,6 +495,11 @@ fn budget_v() -> V {
     )
 }
 
+/// Why no claim that rests on a missing row is settled over the graph of
+/// another version.
+const OUTDATED: &str = "the dependency graph was built by an older version and may miss \
+                        declarations without saying so; it has to be rebuilt";
+
 /// The verdict of a claim that rests on no other row, over a ref whose
 /// indirect packages are not all in the graph.
 fn indirect_gap_v(at: &str) -> V {
@@ -604,6 +609,8 @@ pub(crate) struct Call<'a> {
     /// The caller's visible refs the graph does not cover, loaded on the
     /// first graph read ([`crate::deps::uncovered_refs`]).
     uncovered: Option<HashSet<(String, String)>>,
+    /// Whether another version built the graph, once looked up.
+    outdated: Option<bool>,
 }
 
 /// A call-level failure (cancellation, internal): fails the whole call.
@@ -751,7 +758,7 @@ pub fn call(
     // D104: verdicts drawn from the graph rest on the refs it covers; a
     // visible ref it does not cover is disclosed, as by the deps tools.
     let short = c.graph_shortfall()?;
-    let whole = short.is_none();
+    let whole = short.is_empty();
     skipped.extend(short);
     serde_json::to_value(Envelope::of(
         &ctx,
@@ -850,6 +857,7 @@ impl<'a> Call<'a> {
             coverage: !core.toolset().arm().is_frozen_deps(),
             graph_read: false,
             uncovered: None,
+            outdated: None,
         }
     }
 
@@ -1331,12 +1339,39 @@ impl Call<'_> {
     /// the whole view, as the `lf_deps_*` tools count them. A hidden ref
     /// never enters the count. `None` on a frozen deps arm, when no claim
     /// read the graph, or when every visible ref is covered.
-    pub(crate) fn graph_shortfall(&mut self) -> Result<Option<Skipped>, Fatal> {
+    ///
+    /// With it the entry of a graph that an earlier version built
+    /// (`dep_graph_outdated`): its notes lack what this version looks for.
+    pub(crate) fn graph_shortfall(&mut self) -> Result<Vec<Skipped>, Fatal> {
         if !self.coverage || !self.graph_read || self.db.is_none() {
-            return Ok(None);
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        if self.outdated()? {
+            out.push(crate::deps::dep_graph_outdated_skip());
         }
         let n = self.uncovered()?.len() as u64;
-        Ok((n > 0).then(|| crate::deps::no_dep_graph_skip(n)))
+        if n > 0 {
+            out.push(crate::deps::no_dep_graph_skip(n));
+        }
+        Ok(out)
+    }
+
+    /// Whether another version built the graph (looked up once). Then the
+    /// absence of a row, or of a note on a file, settles nothing. `false` on
+    /// a frozen deps arm.
+    fn outdated(&mut self) -> Result<bool, Fatal> {
+        if !self.coverage {
+            return Ok(false);
+        }
+        if let Some(o) = self.outdated {
+            return Ok(o);
+        }
+        let o = self
+            .db()?
+            .with(|conn| Ok(!lanternfish_deps::facts::store::is_current(conn)))?;
+        self.outdated = Some(o);
+        Ok(o)
     }
 
     /// Why a verdict on `eco` that rests on there being no other row is not
@@ -1354,6 +1389,9 @@ impl Call<'_> {
     ) -> Result<Option<V>, Fatal> {
         if !self.coverage {
             return Ok(None);
+        }
+        if self.outdated()? {
+            return Ok(Some(V::unv("model_incomplete", OUTDATED)));
         }
         self.charge_graph(1);
         let refs = HashSet::from([(t.id.clone(), t.ref_name.clone())]);
@@ -1400,7 +1438,18 @@ impl Call<'_> {
     }
 
     /// Why the snapshot's declarations may be incomplete, if they may.
-    fn incomplete(model: &facts::SnapshotModel, deps: &DependenciesOut) -> Option<String> {
+    fn incomplete(
+        &mut self,
+        model: &facts::SnapshotModel,
+        deps: &DependenciesOut,
+    ) -> Result<Option<String>, Fatal> {
+        Ok(match self.outdated()? {
+            true => Some(OUTDATED.into()),
+            false => Self::unmodelled(model, deps),
+        })
+    }
+
+    fn unmodelled(model: &facts::SnapshotModel, deps: &DependenciesOut) -> Option<String> {
         if !model.computed {
             return Some("the graph has no build-fact model to check completeness".into());
         }
@@ -1479,7 +1528,7 @@ impl Call<'_> {
         deps: &DependenciesOut,
         c: &Coordinate,
     ) -> Result<Option<V>, Fatal> {
-        if let Some(why) = Self::incomplete(model, deps) {
+        if let Some(why) = self.incomplete(model, deps)? {
             return Ok(Some(V::unv("model_incomplete", why)));
         }
         self.mention(t, last_segment(c))
@@ -2016,7 +2065,7 @@ impl Call<'_> {
             .ev([n.cite.clone()]));
         }
         let deps = self.dependencies(t, &vis, false)?;
-        if let Some(why) = Self::incomplete(&model, &deps) {
+        if let Some(why) = self.incomplete(&model, &deps)? {
             return Ok(V::unv("model_incomplete", why));
         }
         Ok(V::con(
