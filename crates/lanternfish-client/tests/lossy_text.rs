@@ -153,3 +153,71 @@ fn an_envelope_with_altered_text_is_noted_on_stderr() {
     assert!(!r.out().contains("a.md"), "{}", r.out());
     assert!(!r.err().contains(ALTERED), "{}", r.err());
 }
+
+/// On a pipe the first page is already printed when a later one fails: the
+/// notes on it are printed too, before the error, and the exit code stays.
+#[test]
+fn a_failure_on_a_later_page_keeps_the_notes_of_what_was_printed() {
+    use serde_json::json;
+    let mut first = altered_row("a");
+    first["cut_lines"] = json!(1);
+    let k = json!({"kind": "k_limit"});
+    let mut first = env(vec![first], false, Some(k), vec![], Some("c1"));
+    first["query_note"] = json!("QUERYNOTE");
+    let mut moved = env(vec![row("b")], true, None, vec![], None);
+    moved["generation"] = json!("v1:other");
+    let mut no_rows = env(vec![], true, None, vec![], None);
+    no_rows["results"] = json!("x");
+    let mut spans = row("b");
+    spans["spans"] = json!([[[2, 500]]]);
+    let error = |code: &str| json!({"error": {"code": code}});
+    let cases = [
+        (status(500, error("internal"), vec![]), 2, "internal"),
+        (status(401, json!({}), vec![]), 2, "401"),
+        (status(200, json!([]), vec![]), 2, "not a JSON object"),
+        (
+            status(409, error("snapshot_expired"), vec![]),
+            2,
+            "older state",
+        ),
+        (status(422, error("incomplete"), vec![]), 3, "exit 3"),
+        (ok(moved), 2, "two index states"),
+        (ok(no_rows), 2, "malformed answer"),
+        (
+            ok(env(vec![spans], true, None, vec![], None)),
+            2,
+            "malformed spans",
+        ),
+    ];
+    for (reply, code, why) in cases {
+        for args in [
+            &["hit"][..],
+            &["--json", "hit"],
+            &["--json=envelope", "hit"],
+        ] {
+            let (r, _, _) = run_script(vec![ok(first.clone()), reply.clone()], false, args);
+            let err = r.err();
+            assert_eq!(r.code, code, "{args:?} {why}: {err}");
+            assert!(r.out().contains('\u{FFFD}'), "{args:?} {why}: {}", r.out());
+            let at = |s: &str| {
+                assert_eq!(err.matches(s).count(), 1, "{args:?} {why}: {s:?} in {err}");
+                err.find(s).unwrap()
+            };
+            let end = at(why);
+            assert!(at(ALTERED) < end, "{args:?} {why}: {err}");
+            assert!(at("QUERYNOTE") < end, "{args:?} {why}: {err}");
+            if args[0] != "--json=envelope" {
+                assert!(at("1 lines shown were cut") < end, "{args:?} {why}: {err}");
+            }
+        }
+        if why == "older state" {
+            continue; // a terminal starts over (exit_codes.rs)
+        }
+        // A terminal holds its rows until the last page: nothing was
+        // printed, so nothing is noted.
+        let (r, _, _) = run_script(vec![ok(first.clone()), reply], true, &["hit"]);
+        assert_eq!(r.code, code, "{why}: {}", r.err());
+        assert_eq!(r.out(), "", "{why}");
+        assert!(!r.err().contains("note:"), "{why}: {}", r.err());
+    }
+}
