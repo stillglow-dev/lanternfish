@@ -51,7 +51,7 @@ use crate::web::url::{FileParams, SearchParams, TreeParams, decode_query};
 use crate::web::view::INTERNAL;
 use crate::web::view::{
     CountRow, Envelope, FileRow, MatchRow, OrderV, SearchRows, ToolErr, error_block, honesty,
-    short_ref, status_of,
+    lossy_note, short_ref, status_of,
 };
 use crate::web::{UiState, page, require_session, run_timed, timed};
 
@@ -1076,6 +1076,9 @@ fn matches(h: &mut Html, p: &SearchParams, rows: &[MatchRow], m: Option<&Matcher
                 .raw("</code></td></tr>");
         }
         h.raw("</tbody></table>");
+        if r.text_lossy {
+            lossy_note(h);
+        }
         if let Some(why) = &r.context_cut {
             h.raw("<p class=\"omitted\">Context stops here: this file and the files after it are shown without context lines, ")
                 .raw(match why.as_str() {

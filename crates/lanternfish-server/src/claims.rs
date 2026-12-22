@@ -753,13 +753,10 @@ pub fn call(
     let short = c.graph_shortfall()?;
     let whole = short.is_none();
     skipped.extend(short);
-    serde_json::to_value(Envelope::of(
-        &ctx,
-        reason.is_none() && whole,
-        reason,
-        skipped,
-        results,
-    ))
+    serde_json::to_value(Envelope {
+        query_note: a.claims.iter().find_map(crate::meta::query_note_in),
+        ..Envelope::of(&ctx, reason.is_none() && whole, reason, skipped, results)
+    })
     .map_err(|_| ToolError::internal())
 }
 

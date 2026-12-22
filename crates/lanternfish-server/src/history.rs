@@ -338,11 +338,19 @@ pub struct BlameRow {
     /// The file's path in that commit, when it differs (a rename).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub orig_path: Option<String>,
+    /// `orig_path` is not valid UTF-8, so it is not the path's own bytes;
+    /// absent otherwise.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub orig_path_lossy: bool,
     /// The line's text at the ref (the bytes `read_file` serves).
     pub text: String,
     /// The text was cut at the line-byte budget.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub cut: bool,
+    /// `text`, as shown, is not the file's own bytes
+    /// ([`lanternfish_core::is_lossy`]); absent otherwise.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub text_lossy: bool,
 }
 
 /// A blamed commit.
@@ -369,6 +377,10 @@ pub struct Previous {
     pub commit: String,
     /// The path there.
     pub path: String,
+    /// `path` is not valid UTF-8, so it is not the path's own bytes;
+    /// absent otherwise.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub path_lossy: bool,
 }
 
 /// A `blame` answer.
@@ -1264,14 +1276,18 @@ pub fn blame(
     let mut capped = false;
     for l in &bl.lines {
         let n = u64::from(l.final_line);
-        let raw = String::from_utf8_lossy(lines[(n - 1) as usize]);
-        let (text, was) = cut(&raw, b.line_bytes);
+        let raw = lines[(n - 1) as usize];
+        let (text, was) = cut(&String::from_utf8_lossy(raw), b.line_bytes);
         let orig_path = (l.orig_path != path.as_bytes()).then(|| lossy(&l.orig_path));
         let row = BlameRow {
             line: n,
             commit: l.commit.as_str().to_owned(),
             orig_line: u64::from(l.orig_line),
+            orig_path_lossy: orig_path
+                .as_deref()
+                .is_some_and(|t| lanternfish_core::is_lossy(&l.orig_path, t)),
             orig_path,
+            text_lossy: lanternfish_core::is_lossy(raw, &text),
             text,
             cut: was,
         };
@@ -1302,9 +1318,13 @@ pub fn blame(
                 committer: person(&c.committer, cfg.show_emails, b.line_bytes),
                 subject,
                 boundary: c.boundary,
-                previous: c.previous.as_ref().map(|(id, p)| Previous {
-                    commit: id.as_str().to_owned(),
-                    path: lossy(p),
+                previous: c.previous.as_ref().map(|(id, p)| {
+                    let path = lossy(p);
+                    Previous {
+                        commit: id.as_str().to_owned(),
+                        path_lossy: lanternfish_core::is_lossy(p, &path),
+                        path,
+                    }
                 }),
             },
         );
@@ -1647,6 +1667,18 @@ pub fn concise(tool: &str, r: &Value) -> String {
                     s(l, "text")
                 ));
             }
+            let lossy = r["lines"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|l| l["text_lossy"] == json!(true))
+                .count();
+            if lossy > 0 {
+                out.push(format!(
+                    "… in {lossy} of these lines, {}",
+                    crate::meta::LOSSY_NOTE
+                ));
+            }
         }
         LINE_HISTORY => {
             out.push(format!(
@@ -1731,6 +1763,9 @@ pub fn concise(tool: &str, r: &Value) -> String {
                             "… {} of these patch lines cut at the line byte budget",
                             n("cut_line_bytes")
                         ));
+                    }
+                    if c["text_lossy"] == json!(true) {
+                        out.push(format!("… in this patch, {}", crate::meta::LOSSY_NOTE));
                     }
                 } else if c.get("reason").is_some() {
                     out.push(format!("(no patch: {})", s(c, "reason")));

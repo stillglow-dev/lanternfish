@@ -629,7 +629,11 @@ pub fn where_else(
     a: &WhereArgs,
     cancel: CancelToken,
 ) -> Result<Envelope<WhereOut>, ToolError> {
-    where_else_metered(core, p, a, cancel, &mut Meter::default())
+    let mut env = where_else_metered(core, p, a, cancel, &mut Meter::default())?;
+    if let Target::Snippet(s) = &a.target {
+        env.query_note = crate::meta::query_note(s);
+    }
+    Ok(env)
 }
 
 /// [`where_else`], adding what it read to `m`.
