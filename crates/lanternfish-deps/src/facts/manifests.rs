@@ -23,7 +23,7 @@
 //! **Visibility.** As in [`super::indirect`]: only snapshots the caller
 //! sees are looked up, and only notes the file itself decides count.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -43,6 +43,8 @@ pub struct UnreadManifests {
     /// Every one, as `(repo, full ref, path)` in that order, with its
     /// ecosystem. All of them are the caller's to see.
     pub files: BTreeMap<(String, String, String), Ecosystem>,
+    /// What to say of a file beside its name ([`parents`]).
+    pub about: BTreeMap<(String, String, String), String>,
 }
 
 impl UnreadManifests {
@@ -181,12 +183,19 @@ pub fn unnamed(conn: &Connection, queries: &[Query<'_>], vis: &Visible) -> Resul
 /// A parent that only a hidden snapshot publishes counts like one that is
 /// nowhere: whether it is published is asked of the visible refs alone, and
 /// never read from how the row resolved.
+///
+/// With each POM comes the coordinate of its parent as the POM writes it,
+/// which the caller can read there.
 pub fn parents(conn: &Connection, queries: &[Query<'_>], vis: &Visible) -> Result<UnreadManifests> {
+    // By snapshot, which the scan below knows by its number.
+    let mut about: Vec<(i64, BTreeMap<String, String>)> = Vec::new();
+    // Many POMs have the same parent, and many repositories may publish it.
+    let mut known: HashMap<String, bool> = HashMap::new();
     // The parser notes the line of a `<parent>` that leaves the snapshot.
     // Its own children repeat the note, at a line of their own file that is
     // no such row.
     let mut rows = conn.prepare_cached(
-        "SELECT DISTINCT d.path, d.name FROM dependency d
+        "SELECT DISTINCT d.path, d.name, d.raw_name, d.constraint_raw FROM dependency d
            JOIN module m ON m.id = d.module_id
           WHERE d.snapshot_id = ?1 AND d.ecosystem = 'maven' AND d.scope = 'import'
             AND m.build_system = 'maven' AND d.res_kind != 'internal-resolved'
@@ -198,8 +207,9 @@ pub fn parents(conn: &Connection, queries: &[Query<'_>], vis: &Visible) -> Resul
         "SELECT s.repo_id, s.ref_name FROM publication p JOIN snapshot s ON s.id = p.snapshot_id
           WHERE p.ecosystem = 'maven' AND p.name = ?1",
     )?;
-    scan(conn, queries, vis, declares, |sid, queries| {
+    let mut found = scan(conn, queries, vis, declares, |sid, queries| {
         let mut out = BTreeSet::new();
+        let mut written = BTreeMap::new();
         let maven = Some(Ecosystem::Maven);
         if !queries
             .iter()
@@ -207,21 +217,57 @@ pub fn parents(conn: &Connection, queries: &[Query<'_>], vis: &Visible) -> Resul
         {
             return Ok(out);
         }
-        for r in rows.query_map(params![sid], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))? {
-            let (path, name) = r?;
-            let mut known = false;
-            for p in publishers.query_map(params![name], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })? {
-                let (repo, rf) = p?;
-                known |= vis.sees_ref(&repo, &rf);
-            }
-            if !known {
+        let text = |r: &rusqlite::Row<'_>, i| r.get::<_, Option<String>>(i);
+        for r in rows.query_map(params![sid], |r| {
+            Ok((r.get(0)?, r.get::<_, String>(1)?, text(r, 2)?, text(r, 3)?))
+        })? {
+            let (path, name, raw, version): (String, _, _, _) = r?;
+            let seen = match known.get(&name) {
+                Some(k) => *k,
+                None => {
+                    let mut seen = false;
+                    let mut at = publishers.query(params![name])?;
+                    while let Some(p) = at.next()? {
+                        crate::work::step(1);
+                        let (repo, rf): (String, String) = (p.get(0)?, p.get(1)?);
+                        if vis.sees_ref(&repo, &rf) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    known.insert(name.clone(), seen);
+                    seen
+                }
+            };
+            if !seen {
+                let mut parent = raw.unwrap_or(name);
+                if let Some(v) = version {
+                    parent.push(':');
+                    parent.push_str(&v);
+                }
+                written.insert(path.clone(), parent);
                 out.insert(path);
             }
         }
+        about.push((sid, written));
         Ok(out)
-    })
+    })?;
+    let mut snapshot =
+        conn.prepare_cached("SELECT repo_id, ref_name FROM snapshot WHERE id = ?1")?;
+    for (sid, paths) in about {
+        if paths.is_empty() {
+            continue;
+        }
+        let (repo, rf): (String, String) =
+            snapshot.query_row(params![sid], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        for (path, parent) in paths {
+            let key = (repo.clone(), rf.clone(), path);
+            if found.files.contains_key(&key) {
+                found.about.insert(key, parent);
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// The files of `(repo, ref_name)` with a declaration that has a row and no

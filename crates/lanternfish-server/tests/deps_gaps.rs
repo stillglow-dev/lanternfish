@@ -1670,6 +1670,65 @@ fn a_claim_over_an_older_graph_is_not_settled() {
     assert_eq!(verdict, "unverifiable", "{a}");
 }
 
+/// The parent is named as the POM writes it, with what settles the answer;
+/// and nothing tells a parent that a hidden repository has from one that is
+/// nowhere.
+#[test]
+fn a_parent_that_is_not_read_is_named() {
+    let dir = fixture_dir();
+    let child = |repo: &str, version: &str| {
+        let pom = format!(
+            "<project><parent><groupId>org.up</groupId><artifactId>up</artifactId><version>{version}</version><relativePath/></parent><artifactId>app</artifactId></project>"
+        );
+        repo_with(&dir, repo, &pom)
+    };
+    let up = "<project><groupId>org.up</groupId><artifactId>up</artifactId><version>1.0</version><packaging>pom</packaging></project>";
+    let long = "9".repeat(5000);
+    let with = build(
+        &dir,
+        vec![
+            child("w/app", "1.0"),
+            child("w/computed", "${up}\n"),
+            child("w/long", &long),
+            repo_with(&dir, "z/up", up),
+        ],
+    );
+    let bare = fixture_dir();
+    let without = build(&bare, {
+        let pom = "<project><parent><groupId>org.up</groupId><artifactId>up</artifactId><version>1.0</version><relativePath/></parent><artifactId>app</artifactId></project>";
+        vec![repo_with(&bare, "w/app", pom)]
+    });
+    let parent = |b: &Built, rules: &[&str], r: &str| {
+        let core = core_on(b, &b.graph, rules, Arm::Deps);
+        ask(&core, "lf_deps_dependencies", json!({"repo": r}))
+    };
+    let a = parent(&with, &["w/app"], "w/app");
+    let h = hint(&a, "parent_not_read").unwrap();
+    assert!(h.ends_with(": w/app@main:pom.xml (org.up:up:1.0)"), "{h}");
+    assert!(
+        h.contains("add the repository that publishes the parent"),
+        "{h}"
+    );
+    let bare_hint = hint(&parent(&without, &["w/app"], "w/app"), "parent_not_read");
+    assert_eq!(Some(h), bare_hint);
+    let h = hint(
+        &parent(&with, &["w/computed"], "w/computed"),
+        "parent_not_read",
+    )
+    .unwrap();
+    assert!(h.ends_with("(org.up:up:${up})"), "{h}");
+    let h = hint(&parent(&with, &["w/long"], "w/long"), "parent_not_read").unwrap();
+    assert!(h.ends_with("9...)") && h.len() < 1000, "{h}");
+    // Who sees the parent has nothing to settle.
+    let a = parent(&with, &["w/app", "z/up"], "w/app");
+    assert!(hint(&a, "parent_not_read").is_none(), "{a}");
+}
+
+/// A repository whose one file is a POM.
+fn repo_with(dir: &Path, id: &str, pom: &str) -> RepoEntry {
+    repo(dir, id, &[("pom.xml", pom)])
+}
+
 /// An older graph lacks notes that newer ones have, so no answer over it is
 /// complete.
 #[test]

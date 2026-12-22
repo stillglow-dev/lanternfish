@@ -752,8 +752,9 @@ fn parent_skip(
     Ok(files_skip(
         "parent_not_read",
         "POM(s)",
-        "have a parent that is not in the dependency graph; what they inherit from it has no row \
-         here, read the parent named in the files",
+        "have a parent that no repository you can see here publishes; what they inherit from it \
+         has no row. To settle it, add the repository that publishes the parent, named in \
+         brackets as the POM writes it, to the corpus and rebuild the graph",
         &u,
         scope,
     ))
@@ -879,6 +880,9 @@ pub(crate) fn dep_graph_outdated_skip() -> Skipped {
     )
 }
 
+/// Most characters of what is said of one file beside its name.
+const MAX_ABOUT_CHARS: usize = 200;
+
 /// Most bytes of file names in one entry; the first one is always named.
 const MAX_NAMED_BYTES: usize = 1 << 10;
 
@@ -902,15 +906,24 @@ fn files_skip(
         .collect();
     let mut named = String::new();
     let mut left = u.files.len();
-    for (r, n, p) in u.files.keys() {
-        // A path is repository content: it stays on its line.
-        let at: String = query::cite(r, n, p, None)
-            .chars()
+    // A path is repository content: it stays on its line.
+    let line = |s: &str| -> String {
+        s.chars()
             .flat_map(|c| match c.is_control() {
                 true => c.escape_default().collect::<Vec<_>>(),
                 false => vec![c],
             })
-            .collect();
+            .collect()
+    };
+    for key in u.files.keys() {
+        let (r, n, p) = key;
+        let mut at = line(&query::cite(r, n, p, None));
+        if let Some(about) = u.about.get(key) {
+            // So is a coordinate, and nothing says how long it is.
+            let short: String = about.chars().take(MAX_ABOUT_CHARS).collect();
+            let more = if short.len() < about.len() { "..." } else { "" };
+            at.push_str(&format!(" ({}{more})", line(&short)));
+        }
         if !named.is_empty() {
             if named.len() + at.len() > MAX_NAMED_BYTES {
                 break;
