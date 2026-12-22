@@ -343,14 +343,23 @@
       "total_repos": 5,
       "truncated": true
     },
-    "skipped": [],
+    "skipped": [
+      {
+        "count": 10,
+        "reason": "indirect_not_read",
+        "suggested": {
+          "hint": "indirect packages are missing for 10 module(s) in 7 repo(s) (npm 10): 10 with no lockfile that lists every package; a package with no row here may still be used there",
+          "param": "search_code"
+        }
+      }
+    ],
     "snapshot": "<snapshot 0>",
     "truncation_reason": {
       "hint": "raise limit (at most 200)",
       "kind": "k_limit"
     }
   },
-  "text": "npm:lib: publisher in-corpus h/lib 1.5.0; 6 edges in 5 repos\nh/app@main:package.json#L2 compile decl ^1.2.0 → ^1.2.0 range published unchecked (not_published) exposure not_published\ncomplete: false (k_limit: raise limit (at most 200))\nsnapshot: <snapshot 0>"
+  "text": "npm:lib: publisher in-corpus h/lib 1.5.0; 6 edges in 5 repos\nh/app@main:package.json#L2 compile decl ^1.2.0 → ^1.2.0 range published unchecked (not_published) exposure not_published\ncomplete: false (k_limit: raise limit (at most 200))\nskipped: indirect_not_read (10); search_code: indirect packages are missing for 10 module(s) in 7 repo(s) (npm 10): 10 with no lockfile that lists every package; a package with no row here may still be used there\nsnapshot: <snapshot 0>"
 }
 ### lf_deps_dependents {"coordinate":"npm:mid","response_format":"detailed"}
 {
@@ -945,7 +954,7 @@
 ### lf_deps_resolved_versions {"coordinate":"npm:lib"}
 {
   "ok": {
-    "complete": true,
+    "complete": false,
     "exact_topk": true,
     "generation": "v1:a345c67d2d680df92d644315cbc542c9",
     "index_lag_s": null,
@@ -1050,16 +1059,25 @@
       ],
       "versions_total": 2
     },
-    "skipped": [],
+    "skipped": [
+      {
+        "count": 7,
+        "reason": "indirect_not_read",
+        "suggested": {
+          "hint": "indirect packages are missing for 7 module(s) in 7 repo(s) (npm 7): 7 with no lockfile that lists every package; a package with no row here may still be used there",
+          "param": "search_code"
+        }
+      }
+    ],
     "snapshot": "<snapshot 0>",
     "truncation_reason": null
   },
-  "text": "npm:lib: 5 repos\nversions: ^1 range ×3, ^1.2.0 range ×2\nh/dup2@main:package.json compile ^1 range @ h/dup2@main:package.json#L1\nh/hid@main:package.json compile ^1 range @ h/hid@main:package.json#L1\nh/nodefault@main:package.json compile ^1 range @ h/nodefault@main:package.json#L1\nh/app@main:package.json compile ^1.2.0 range @ h/app@main:package.json#L2\nh/mid@main:package.json compile ^1.2.0 range @ h/mid@main:package.json#L1\nsnapshot: <snapshot 0>"
+  "text": "npm:lib: 5 repos\nversions: ^1 range ×3, ^1.2.0 range ×2\nh/dup2@main:package.json compile ^1 range @ h/dup2@main:package.json#L1\nh/hid@main:package.json compile ^1 range @ h/hid@main:package.json#L1\nh/nodefault@main:package.json compile ^1 range @ h/nodefault@main:package.json#L1\nh/app@main:package.json compile ^1.2.0 range @ h/app@main:package.json#L2\nh/mid@main:package.json compile ^1.2.0 range @ h/mid@main:package.json#L1\ncomplete: false\nskipped: indirect_not_read (7); search_code: indirect packages are missing for 7 module(s) in 7 repo(s) (npm 7): 7 with no lockfile that lists every package; a package with no row here may still be used there\nsnapshot: <snapshot 0>"
 }
 ### lf_deps_resolved_versions {"coordinate":"npm:lib","range":">=2","refs":["refs/heads/**"]}
 {
   "ok": {
-    "complete": true,
+    "complete": false,
     "exact_topk": true,
     "generation": "v1:a345c67d2d680df92d644315cbc542c9",
     "index_lag_s": null,
@@ -1192,16 +1210,25 @@
       ],
       "versions_total": 3
     },
-    "skipped": [],
+    "skipped": [
+      {
+        "count": 10,
+        "reason": "indirect_not_read",
+        "suggested": {
+          "hint": "indirect packages are missing for 10 module(s) in 7 repo(s) (npm 10): 10 with no lockfile that lists every package; a package with no row here may still be used there",
+          "param": "search_code"
+        }
+      }
+    ],
     "snapshot": "<snapshot 0>",
     "truncation_reason": null
   },
-  "text": "npm:lib outside >=2: rows inside 1, outside 5; repos inside 1, outside 5; not shown by default: other_bucket 1\nversions: ^1 range outside ×3, ^1.2.0 range outside ×2, ^9 range inside ×1\nh/dup2@main:package.json compile ^1 range @ h/dup2@main:package.json#L1\nh/hid@main:package.json compile ^1 range @ h/hid@main:package.json#L1\nh/nodefault@main:package.json compile ^1 range @ h/nodefault@main:package.json#L1\nh/app@main:package.json compile ^1.2.0 range @ h/app@main:package.json#L2\nh/mid@main:package.json compile ^1.2.0 range @ h/mid@main:package.json#L1\nsnapshot: <snapshot 0>"
+  "text": "npm:lib outside >=2: rows inside 1, outside 5; repos inside 1, outside 5; not shown by default: other_bucket 1\nversions: ^1 range outside ×3, ^1.2.0 range outside ×2, ^9 range inside ×1\nh/dup2@main:package.json compile ^1 range @ h/dup2@main:package.json#L1\nh/hid@main:package.json compile ^1 range @ h/hid@main:package.json#L1\nh/nodefault@main:package.json compile ^1 range @ h/nodefault@main:package.json#L1\nh/app@main:package.json compile ^1.2.0 range @ h/app@main:package.json#L2\nh/mid@main:package.json compile ^1.2.0 range @ h/mid@main:package.json#L1\ncomplete: false\nskipped: indirect_not_read (10); search_code: indirect packages are missing for 10 module(s) in 7 repo(s) (npm 10): 10 with no lockfile that lists every package; a package with no row here may still be used there\nsnapshot: <snapshot 0>"
 }
 ### lf_deps_resolved_versions {"coordinate":"npm:mid","group_by":"repo","response_format":"detailed"}
 {
   "ok": {
-    "complete": true,
+    "complete": false,
     "exact_topk": true,
     "generation": "v1:a345c67d2d680df92d644315cbc542c9",
     "index_lag_s": null,
@@ -1261,9 +1288,18 @@
       ],
       "versions_total": 1
     },
-    "skipped": [],
+    "skipped": [
+      {
+        "count": 7,
+        "reason": "indirect_not_read",
+        "suggested": {
+          "hint": "indirect packages are missing for 7 module(s) in 7 repo(s) (npm 7): 7 with no lockfile that lists every package; a package with no row here may still be used there",
+          "param": "search_code"
+        }
+      }
+    ],
     "snapshot": "<snapshot 0>",
     "truncation_reason": null
   },
-  "text": "{\n  \"complete\": true,\n  \"exact_topk\": true,\n  \"generation\": \"v1:a345c67d2d680df92d644315cbc542c9\",\n  \"index_lag_s\": null,\n  \"order\": \"canonical\",\n  \"perm_as_of\": \"2026-01-01T00:00:00Z\",\n  \"perm_source\": \"static\",\n  \"perm_staleness_s\": 0,\n  \"results\": {\n    \"computed\": true,\n    \"coordinate\": \"npm:mid\",\n    \"hidden\": {\n      \"filtered\": 0,\n      \"lock_only\": 0,\n      \"nonprimary\": 0,\n      \"other_bucket\": 0\n    },\n    \"results\": [\n      {\n        \"build\": {\n          \"cite\": \"h/app@main:package.json#L2\",\n          \"kind\": \"range\",\n          \"source\": \"declared\",\n          \"value\": \"^2\"\n        },\n        \"module\": \"package.json\",\n        \"ref\": \"refs/heads/main\",\n        \"repo\": \"h/app\",\n        \"role\": \"direct\",\n        \"scope\": \"compile\"\n      },\n      {\n        \"build\": {\n          \"cite\": \"h/hid@main:package.json#L1\",\n          \"kind\": \"range\",\n          \"source\": \"declared\",\n          \"value\": \"^2\"\n        },\n        \"module\": \"package.json\",\n        \"ref\": \"refs/heads/main\",\n        \"repo\": \"h/hid\",\n        \"role\": \"direct\",\n        \"scope\": \"compile\"\n      }\n    ],\n    \"total\": 2,\n    \"total_repos\": 2,\n    \"truncated\": false,\n    \"unresolved\": [],\n    \"unresolved_total\": 0,\n    \"versions\": [\n      {\n        \"kind\": \"range\",\n        \"repos\": 2,\n        \"rows\": 2,\n        \"value\": \"^2\"\n      }\n    ],\n    \"versions_total\": 1\n  },\n  \"skipped\": [],\n  \"snapshot\": \"<snapshot 0>\",\n  \"truncation_reason\": null\n}"
+  "text": "{\n  \"complete\": false,\n  \"exact_topk\": true,\n  \"generation\": \"v1:a345c67d2d680df92d644315cbc542c9\",\n  \"index_lag_s\": null,\n  \"order\": \"canonical\",\n  \"perm_as_of\": \"2026-01-01T00:00:00Z\",\n  \"perm_source\": \"static\",\n  \"perm_staleness_s\": 0,\n  \"results\": {\n    \"computed\": true,\n    \"coordinate\": \"npm:mid\",\n    \"hidden\": {\n      \"filtered\": 0,\n      \"lock_only\": 0,\n      \"nonprimary\": 0,\n      \"other_bucket\": 0\n    },\n    \"results\": [\n      {\n        \"build\": {\n          \"cite\": \"h/app@main:package.json#L2\",\n          \"kind\": \"range\",\n          \"source\": \"declared\",\n          \"value\": \"^2\"\n        },\n        \"module\": \"package.json\",\n        \"ref\": \"refs/heads/main\",\n        \"repo\": \"h/app\",\n        \"role\": \"direct\",\n        \"scope\": \"compile\"\n      },\n      {\n        \"build\": {\n          \"cite\": \"h/hid@main:package.json#L1\",\n          \"kind\": \"range\",\n          \"source\": \"declared\",\n          \"value\": \"^2\"\n        },\n        \"module\": \"package.json\",\n        \"ref\": \"refs/heads/main\",\n        \"repo\": \"h/hid\",\n        \"role\": \"direct\",\n        \"scope\": \"compile\"\n      }\n    ],\n    \"total\": 2,\n    \"total_repos\": 2,\n    \"truncated\": false,\n    \"unresolved\": [],\n    \"unresolved_total\": 0,\n    \"versions\": [\n      {\n        \"kind\": \"range\",\n        \"repos\": 2,\n        \"rows\": 2,\n        \"value\": \"^2\"\n      }\n    ],\n    \"versions_total\": 1\n  },\n  \"skipped\": [\n    {\n      \"count\": 7,\n      \"reason\": \"indirect_not_read\",\n      \"suggested\": {\n        \"hint\": \"indirect packages are missing for 7 module(s) in 7 repo(s) (npm 7): 7 with no lockfile that lists every package; a package with no row here may still be used there\",\n        \"param\": \"search_code\"\n      }\n    }\n  ],\n  \"snapshot\": \"<snapshot 0>\",\n  \"truncation_reason\": null\n}"
 }

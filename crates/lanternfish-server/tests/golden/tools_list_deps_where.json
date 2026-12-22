@@ -622,12 +622,12 @@
         "readOnlyHint": true,
         "title": "Package dependents"
       },
-      "description": "Which repos and modules depend on a package coordinate (on the refs the graph was built from; a visible ref not covered, or changed, is reported as a no_dep_graph shortfall), with declared and locked versions and a repo@ref:path#Lline citation per edge. Other repos first. hidden counts what the default filters left out. Edges are as declared in source build files; published_form says whether the published artifact keeps them; do not treat differs/unchecked edges as confirmed dependencies. resolved is the statically resolved build version (range: the build tool picks within it; unresolved: says why); version_range compares it. Default limit 50.\nExamples:\n{\"coordinate\": \"maven:com.example:widget\"}\n{\"coordinate\": \"npm:@acme/ui\", \"version_range\": \"<2.1.0\", \"include_transitive\": true}",
+      "description": "Which repos and modules depend on a package coordinate (on the refs the graph was built from; a visible ref not covered, or changed, is reported as a no_dep_graph shortfall), with declared and locked versions and a repo@ref:path#Lline citation per edge. Other repos first. hidden counts what the default filters left out. Edges are as declared in source build files; published_form says whether the published artifact keeps them; do not treat differs/unchecked edges as confirmed dependencies. resolved is the statically resolved build version (range: the build tool picks within it; unresolved: says why); version_range compares it. Indirect packages (pulled in by another package) are held only for Go (go 1.17+), uv, poetry and compiled requirements files, NuGet lockfiles and Gradle lockfiles, not for npm, yarn, pnpm, bun, Cargo or Maven, nor without a lockfile. When they are asked for and a module in scope lacks them, the answer is complete=false with indirect_not_read in skipped: no row is then not proof that a package is unused. Default limit 50.\nExamples:\n{\"coordinate\": \"maven:com.example:widget\"}\n{\"coordinate\": \"npm:@acme/ui\", \"version_range\": \"<2.1.0\", \"include_transitive\": true}",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
           "coordinate": {
-            "description": "package coordinate ecosystem:name, ecosystem one of maven, npm, go, cargo, pypi, nuget, bazel, git-submodule (e.g. maven:com.example:widget, npm:@acme/ui, go:example.com/acme/lib); a Go package path resolves to its module by prefix",
+            "description": "package coordinate ecosystem:name, ecosystem one of maven, npm, go, cargo, pypi, nuget, git-submodule (e.g. maven:com.example:widget, npm:@acme/ui, go:example.com/acme/lib); a Go package path resolves to its module by prefix",
             "type": "string"
           },
           "include_nonprimary": {
@@ -637,7 +637,7 @@
           },
           "include_transitive": {
             "default": false,
-            "description": "also count lockfile-only and Go // indirect pins",
+            "description": "also count the indirect packages the graph holds (see indirect_not_read)",
             "type": "boolean"
           },
           "limit": {
@@ -681,7 +681,7 @@
         "readOnlyHint": true,
         "title": "Repo dependencies"
       },
-      "description": "Everything a repo's modules depend on (on the refs the graph was built from; a visible ref not covered, or changed, is reported as a no_dep_graph shortfall), and how each edge resolved: cross-repo (to the corpus repo that publishes it), ambiguous, unresolved or external, with citations and parser diagnostics. Edges are as declared in source build files; published_form says whether the published artifact keeps them; do not treat differs/unchecked edges as confirmed dependencies. resolved is the statically resolved build version (range: the build tool picks within it; unresolved: says why). Default limit 50.\nExamples:\n{\"repo\": \"host/acme/api\"}\n{\"repo\": \"host/acme/api\", \"include_internal\": true, \"limit\": 100}",
+      "description": "Everything a repo's modules depend on (on the refs the graph was built from; a visible ref not covered, or changed, is reported as a no_dep_graph shortfall), and how each edge resolved: cross-repo (to the corpus repo that publishes it), ambiguous, unresolved or external, with citations and parser diagnostics. Edges are as declared in source build files; published_form says whether the published artifact keeps them; do not treat differs/unchecked edges as confirmed dependencies. resolved is the statically resolved build version (range: the build tool picks within it; unresolved: says why). Indirect packages (pulled in by another package) are held only for Go (go 1.17+), uv, poetry and compiled requirements files, NuGet lockfiles and Gradle lockfiles, not for npm, yarn, pnpm, bun, Cargo or Maven, nor without a lockfile. When they are asked for and a module in scope lacks them, the answer is complete=false with indirect_not_read in skipped: no row is then not proof that a package is unused. Default limit 50.\nExamples:\n{\"repo\": \"host/acme/api\"}\n{\"repo\": \"host/acme/api\", \"include_internal\": true, \"limit\": 100}",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -697,7 +697,7 @@
           },
           "include_transitive": {
             "default": false,
-            "description": "also count lockfile-only and Go // indirect pins",
+            "description": "also list the indirect packages the graph holds (see indirect_not_read)",
             "type": "boolean"
           },
           "limit": {
@@ -801,7 +801,7 @@
         "additionalProperties": false,
         "properties": {
           "coordinate": {
-            "description": "package coordinate ecosystem:name, ecosystem one of maven, npm, go, cargo, pypi, nuget, bazel, git-submodule (e.g. maven:com.example:widget, npm:@acme/ui, go:example.com/acme/lib); a Go package path resolves to its module by prefix",
+            "description": "package coordinate ecosystem:name, ecosystem one of maven, npm, go, cargo, pypi, nuget, git-submodule (e.g. maven:com.example:widget, npm:@acme/ui, go:example.com/acme/lib); a Go package path resolves to its module by prefix",
             "type": "string"
           },
           "response_format": {
@@ -860,7 +860,7 @@
           },
           "include_transitive": {
             "default": false,
-            "description": "also count lockfile-only and Go // indirect pins",
+            "description": "not supported: the walk follows declared edges only. true answers the same, with complete=false and indirect_not_counted in skipped",
             "type": "boolean"
           },
           "limit": {
@@ -910,17 +910,17 @@
         "readOnlyHint": true,
         "title": "Build facts"
       },
-      "description": "The version each module of a repo@ref actually builds with (lockfile beats declaration), what the declarations alone give, and the cited chain that supplies it (properties, parents, BOMs, catalogs, platforms, CPM, lockfiles), statically, without running the build. kind exact | range (the build tool picks within it) | unresolved (reason says why, e.g. external_bom g:a:V). Submodule pins map the gitlink commit to tags. Default limit 50.\nExamples:\n{\"repo\": \"host/acme/api\", \"coordinate\": \"maven:org.example:codec\"}\n{\"repo\": \"host/acme/api\", \"ref\": \"v3.2.0\", \"module\": \"svc/pom.xml\"}",
+      "description": "The version each module of a repo@ref actually builds with (lockfile beats declaration), what the declarations alone give, and the cited chain that supplies it (properties, parents, BOMs, catalogs, platforms, CPM, lockfiles), statically, without running the build. kind exact | range (the build tool picks within it) | unresolved (reason says why, e.g. external_bom g:a:V). Submodule pins map the gitlink commit to tags. Indirect packages (pulled in by another package) are held only for Go (go 1.17+), uv, poetry and compiled requirements files, NuGet lockfiles and Gradle lockfiles, not for npm, yarn, pnpm, bun, Cargo or Maven, nor without a lockfile. When they are asked for and a module in scope lacks them, the answer is complete=false with indirect_not_read in skipped: no row is then not proof that a package is unused. Default limit 50.\nExamples:\n{\"repo\": \"host/acme/api\", \"coordinate\": \"maven:org.example:codec\"}\n{\"repo\": \"host/acme/api\", \"ref\": \"v3.2.0\", \"module\": \"svc/pom.xml\"}",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
           "coordinate": {
-            "description": "package coordinate ecosystem:name, ecosystem one of maven, npm, go, cargo, pypi, nuget, bazel, git-submodule (e.g. maven:com.example:widget, npm:@acme/ui, go:example.com/acme/lib); a Go package path resolves to its module by prefix",
+            "description": "package coordinate ecosystem:name, ecosystem one of maven, npm, go, cargo, pypi, nuget, git-submodule (e.g. maven:com.example:widget, npm:@acme/ui, go:example.com/acme/lib); a Go package path resolves to its module by prefix",
             "type": "string"
           },
           "include_lock_only": {
             "default": false,
-            "description": "also list transitive lockfile entries",
+            "description": "also list the indirect packages the graph holds (see indirect_not_read)",
             "type": "boolean"
           },
           "include_nonprimary": {
@@ -981,12 +981,12 @@
         "readOnlyHint": true,
         "title": "Resolved versions"
       },
-      "description": "Which repos build a coordinate at which statically resolved version, across default branches (or refs). With range, rows are split into inside, outside and maybe (a range that straddles it, or not comparable); outside=true (default) returns outside plus maybe rows, never dropping maybe. Unresolved rows are listed with reasons and make the answer complete=false. Counts are per bucket. Default limit 50.\nExamples:\n{\"coordinate\": \"maven:org.example:codec\", \"range\": \"[1.16,)\"}\n{\"coordinate\": \"npm:lodash\", \"range\": \">=4.17.21\", \"group_by\": \"repo\"}",
+      "description": "Which repos build a coordinate at which statically resolved version, across default branches (or refs). With range, rows are split into inside, outside and maybe (a range that straddles it, or not comparable); outside=true (default) returns outside plus maybe rows, never dropping maybe. Unresolved rows are listed with reasons and make the answer complete=false. Counts are per bucket. Indirect packages (pulled in by another package) are held only for Go (go 1.17+), uv, poetry and compiled requirements files, NuGet lockfiles and Gradle lockfiles, not for npm, yarn, pnpm, bun, Cargo or Maven, nor without a lockfile. When they are asked for and a module in scope lacks them, the answer is complete=false with indirect_not_read in skipped: no row is then not proof that a package is unused. Default limit 50.\nExamples:\n{\"coordinate\": \"maven:org.example:codec\", \"range\": \"[1.16,)\"}\n{\"coordinate\": \"npm:lodash\", \"range\": \">=4.17.21\", \"group_by\": \"repo\"}",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
           "coordinate": {
-            "description": "package coordinate ecosystem:name, ecosystem one of maven, npm, go, cargo, pypi, nuget, bazel, git-submodule (e.g. maven:com.example:widget, npm:@acme/ui, go:example.com/acme/lib); a Go package path resolves to its module by prefix",
+            "description": "package coordinate ecosystem:name, ecosystem one of maven, npm, go, cargo, pypi, nuget, git-submodule (e.g. maven:com.example:widget, npm:@acme/ui, go:example.com/acme/lib); a Go package path resolves to its module by prefix",
             "type": "string"
           },
           "group_by": {
@@ -1000,7 +1000,7 @@
           },
           "include_lock_only": {
             "default": true,
-            "description": "count transitive lockfile entries",
+            "description": "also count the indirect packages the graph holds (see indirect_not_read)",
             "type": "boolean"
           },
           "include_nonprimary": {
@@ -1189,6 +1189,7 @@
                         },
                         "include_lock_only": {
                           "default": true,
+                          "description": "count indirect packages too. Where the graph does not hold them all (npm, Cargo, Maven, no lockfile), a claim about every version is then unverifiable; false checks direct dependencies only",
                           "type": "boolean"
                         },
                         "module": {
