@@ -157,13 +157,133 @@ fn a_source_that_changed_is_stale() {
     }
 }
 
+/// The state of a root, or of its member `app`, that declares its member `b`
+/// as `declared`. The lockfile has the text `locked` and `b` at 1.0.0;
+/// `b`'s own `package.json` now has the fields `b`.
+fn on_a_member(by_root: bool, locked: &str, declared: &str, b: &str) -> String {
+    let of = |spec: &str| format!(r#""dependencies":{{"b":"{spec}"}}"#);
+    let (root, app) = if by_root {
+        (declared, "*")
+    } else {
+        ("*", declared)
+    };
+    let (locked_root, locked_app) = if by_root {
+        (locked, "*")
+    } else {
+        ("*", locked)
+    };
+    let mut files = vec![
+        (
+            "package.json",
+            format!(r#"{{"workspaces":["p/*"],{}}}"#, of(root)),
+        ),
+        (
+            "p/app/package.json",
+            format!(r#"{{"name":"app",{}}}"#, of(app)),
+        ),
+        (
+            "package-lock.json",
+            v3(&[
+                &format!(r#""":{{"workspaces":["p/*"],{}}}"#, of(locked_root)),
+                &format!(r#""p/app":{{"version":"1.0.0",{}}}"#, of(locked_app)),
+                r#""p/b":{"version":"1.0.0"}"#,
+                r#""node_modules/app":{"resolved":"p/app","link":true}"#,
+                r#""node_modules/b":{"resolved":"p/b","link":true}"#,
+            ]),
+        ),
+    ];
+    if !b.is_empty() {
+        files.push(("p/b/package.json", format!("{{{b}}}")));
+    }
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+    join(&files).state(if by_root {
+        "package.json"
+    } else {
+        "p/app/package.json"
+    })
+}
+
+const B1: &str = r#""name":"b","version":"1.0.0""#;
+
 #[test]
-fn a_member_is_not_checked_against_a_range() {
-    let own = r#"{"dependencies":{"member":"^1.0.0"}}"#;
-    let moved = r#"{"dependencies":{"member":"^2.0.0"}}"#;
-    assert_eq!(state_v3(moved, own), "read");
+fn a_member_is_checked_against_its_own_manifest() {
+    let b2 = r#""name":"b","version":"2.0.0""#;
+    let pre = r#""name":"b","version":"2.0.0-rc.1""#;
+    for (locked, declared, b, state) in [
+        ("^1.0.0", "^1.0.0", B1, "read"),
+        ("^1.0.0", "*", B1, "read"),
+        ("^1.0.0", "1.x", B1, "read"),
+        ("^1.0.0", "^2.0.0", B1, STALE),
+        // A release that raises a member together with its users. The
+        // lockfile still has the old version.
+        ("^1.0.0", "^2.0.0", b2, "read"),
+        // One that forgets them: npm then takes `b` 1 from the registry.
+        ("^1.0.0", "^1.0.0", b2, STALE),
+        ("*", "*", b2, "read"),
+        ("^1.0.0", "^2.0.0", pre, STALE),
+        // Nothing has moved, whatever made npm take it.
+        ("^9.0.0", "^9.0.0", B1, "read"),
+        ("latest", "latest", B1, "read"),
+        ("latest", "latest", b2, "read"),
+        ("^1.0.0", "latest", B1, STALE),
+        // No version is stated.
+        ("^1.0.0", "*", r#""name":"b""#, "read"),
+        ("^1.0.0", "^1.1.0", r#""name":"b""#, NOT_COMPARED),
+    ] {
+        assert_eq!(
+            on_a_member(false, locked, declared, b),
+            state,
+            "{locked} to {declared} with {b}"
+        );
+    }
+}
+
+#[test]
+fn a_member_under_an_alias_is_compared_by_name() {
+    for (declared, state) in [
+        ("npm:b@^1.0.0", "read"),
+        ("npm:b@^2.0.0", STALE),
+        ("npm:lodash@^1.0.0", STALE),
+        ("npm:lodash@^4.0.0", STALE),
+    ] {
+        assert_eq!(
+            on_a_member(false, "^1.0.0", declared, B1),
+            state,
+            "{declared}"
+        );
+    }
+    // The name in its own manifest counts.
+    let renamed = r#""name":"c","version":"1.0.0""#;
+    assert_eq!(on_a_member(false, "^1.0.0", "^1.0.0", renamed), STALE);
+    assert_eq!(on_a_member(true, "^1.0.0", "^1.0.0", renamed), STALE);
+    let nameless = r#""version":"1.0.0""#;
+    assert_eq!(on_a_member(false, "^1.0.0", "1", nameless), "read");
+}
+
+#[test]
+fn the_root_takes_its_members_whatever_it_asks_for() {
+    for declared in ["^1.0.0", "^2.0.0", "latest", "npm:lodash@^4.0.0"] {
+        assert_eq!(
+            on_a_member(true, "^1.0.0", declared, B1),
+            "read",
+            "{declared}"
+        );
+    }
+}
+
+#[test]
+fn a_member_whose_manifest_is_not_there_is_not_compared() {
+    for by_root in [false, true] {
+        assert_eq!(on_a_member(by_root, "^1.0.0", "^1.0.0", ""), NOT_COMPARED);
+        assert_eq!(on_a_member(by_root, "^1.0.0", "^1.1.0", ""), NOT_COMPARED);
+    }
+}
+
+#[test]
+fn a_folder_asked_for_by_path_is_not_checked_against_a_range() {
     let path = r#"{"dependencies":{"member":"file:packages/member"}}"#;
     assert_eq!(state_v3(path, path), "read");
+    let moved = r#"{"dependencies":{"member":"^2.0.0"}}"#;
     assert_eq!(state_v3(moved, path), STALE);
 }
 
@@ -494,6 +614,8 @@ fn a_walk_that_was_stopped_compares_nothing() {
             let module = Manifest {
                 module: ModuleIdx(0),
                 dir: "",
+                name: None,
+                version: None,
                 in_full: true,
                 declared: declared.to_vec(),
             };

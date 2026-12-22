@@ -28,6 +28,8 @@ pub(crate) struct Manifest<'m> {
     pub(crate) module: ModuleIdx,
     /// Its folder, relative to that of the lockfile; `""` for the same.
     pub(crate) dir: &'m str,
+    pub(crate) name: Option<&'m str>,
+    pub(crate) version: Option<&'m str>,
     /// Whether the manifest was read in full.
     pub(crate) in_full: bool,
     pub(crate) declared: Vec<Declared<'m>>,
@@ -41,9 +43,11 @@ pub(crate) fn occurrence(
     caps: &LockCaps,
 ) -> LockOccurrence {
     let (graph, modules) = read_beside(&file.bytes, limits, caps, |graph, mut beside| {
+        let members = beside.as_deref().map(|b| members(manifests, b));
+        let members = members.unwrap_or_default();
         manifests
             .iter()
-            .map(|m| start(m, graph, beside.as_deref_mut(), caps))
+            .map(|m| start(m, graph, beside.as_deref_mut(), &members, caps))
             .collect()
     });
     let mut o = LockOccurrence::read(file.path.clone(), file.blob_oid.clone(), graph);
@@ -51,10 +55,26 @@ pub(crate) fn occurrence(
     o
 }
 
+/// The packages of this repository by their entry in the lockfile, as their
+/// own manifests are now.
+type Members<'m> = HashMap<u32, &'m Manifest<'m>>;
+
+fn members<'m>(manifests: &'m [Manifest<'m>], beside: &Beside<'_>) -> Members<'m> {
+    let entry = |m: &Manifest<'_>| match beside.places.slot(beside.places.find(m.dir)?) {
+        Slot::Entry(n) => Some(n),
+        _ => None,
+    };
+    manifests
+        .iter()
+        .filter_map(|m| Some((entry(m)?, m)))
+        .collect()
+}
+
 fn start(
     m: &Manifest<'_>,
     graph: &LockGraph,
     beside: Option<&mut Beside<'_>>,
+    members: &Members<'_>,
     caps: &LockCaps,
 ) -> LockModule {
     let mut out = LockModule {
@@ -66,7 +86,7 @@ fn start(
         if beside.written.is_some() {
             nested(m, graph, beside, caps, &mut out);
         } else {
-            listed(m, graph, beside, caps, &mut out);
+            listed(m, graph, beside, members, caps, &mut out);
         }
     }
     out
@@ -112,6 +132,7 @@ fn listed(
     m: &Manifest<'_>,
     graph: &LockGraph,
     beside: &mut Beside<'_>,
+    members: &Members<'_>,
     caps: &LockCaps,
     out: &mut LockModule,
 ) {
@@ -150,7 +171,7 @@ fn listed(
             continue;
         };
         let found = match beside.places.walk(folder, d.name, caps) {
-            Landing::At(Slot::Entry(n)) => graph.entries.get(n as usize),
+            Landing::At(Slot::Entry(n)) => graph.entries.get(n as usize).map(|e| (n, e)),
             Landing::At(_) | Landing::Nowhere => None,
             Landing::TooDeep | Landing::OutOfLookups => {
                 out.state = out.state.first(NOT_COMPARED);
@@ -158,9 +179,16 @@ fn listed(
             }
         };
         let state = match found {
+            // It was not asked for by its path, so the workspace has it.
+            Some((n, e))
+                if e.source == EntrySource::Local
+                    && !matches!(classify_spec(locked.trim()), Spec::Path(..)) =>
+            {
+                on_member(d, locked, e, members.get(&n).copied(), m.dir.is_empty())
+            }
             // The same text: whatever npm took for it then, it takes now.
             Some(_) if *locked == d.spec => StartsState::Read,
-            Some(e) => moved(d, locked, e),
+            Some((_, e)) => moved(d, e),
             // npm does not have to install a peer.
             None if d.kind == EdgeKind::Peer && *locked == d.spec => StartsState::Read,
             None => STALE,
@@ -171,7 +199,7 @@ fn listed(
 
 /// A declaration whose text is not the one the lockfile repeats. It agrees
 /// only if what is installed is what the new text asks for as well.
-fn moved(d: &Declared<'_>, locked: &str, e: &LockEntry) -> StartsState {
+fn moved(d: &Declared<'_>, e: &LockEntry) -> StartsState {
     let (name, range) = match classify_spec(d.spec.trim()) {
         Spec::Range(range) => (d.name, range),
         Spec::Alias(name, range) => (name, range),
@@ -179,18 +207,56 @@ fn moved(d: &Declared<'_>, locked: &str, e: &LockEntry) -> StartsState {
         _ => return STALE,
     };
     match e.source {
-        // A member of the workspace, unless it was asked for by its path:
-        // its version moves with the ranges.
-        EntrySource::Local if !matches!(classify_spec(locked.trim()), Spec::Path(..)) => {
-            StartsState::Read
-        }
-        EntrySource::Registry if same_name(name, e) => match in_range(range, e) {
+        EntrySource::Registry if same_name(name, e) => match in_range(range, &e.version) {
             // A tag: it says nothing of a version, and it is new.
             Fit::Tag | Fit::Outside => STALE,
             Fit::Inside => StartsState::Read,
             Fit::Unknown => NOT_COMPARED,
         },
         _ => STALE,
+    }
+}
+
+/// A declaration that leads to a member of the workspace. npm takes the
+/// member only if its version and name are what is asked for, and a package
+/// of the registry otherwise. That goes by the member's own manifest: a
+/// release raises a member and its users together, and the lockfile can
+/// still have the old version.
+fn on_member(
+    d: &Declared<'_>,
+    locked: &str,
+    e: &LockEntry,
+    member: Option<&Manifest<'_>>,
+    by_root: bool,
+) -> StartsState {
+    let Some(member) = member else {
+        return NOT_COMPARED;
+    };
+    // One without a name is found by the name of its folder.
+    let own_name = member.name.unwrap_or(d.name);
+    if own_name != d.name {
+        return STALE;
+    }
+    // The root has every member, whatever it declares under that name.
+    let same_text = locked == d.spec;
+    let same_version = member.version.unwrap_or_default() == e.version;
+    if by_root || (same_text && same_version) {
+        return StartsState::Read;
+    }
+    let (name, range) = match classify_spec(d.spec.trim()) {
+        Spec::Range(range) => (d.name, range),
+        Spec::Alias(name, range) => (name, range),
+        _ if same_text => return StartsState::Read,
+        _ => return STALE,
+    };
+    if name != own_name {
+        return STALE;
+    }
+    match in_range(range, member.version.unwrap_or_default()) {
+        Fit::Inside => StartsState::Read,
+        Fit::Tag if same_text => StartsState::Read,
+        Fit::Tag | Fit::Outside => STALE,
+        Fit::Unknown => NOT_COMPARED,
     }
 }
 
@@ -276,7 +342,7 @@ fn installed(d: &Declared<'_>, e: &LockEntry, version: &str, from: Option<&str>)
     if e.source != EntrySource::Registry || !same_name(name, e) {
         return STALE;
     }
-    match in_range(range, e) {
+    match in_range(range, &e.version) {
         Fit::Inside => StartsState::Read,
         Fit::Outside => STALE,
         // A version 1 file does not say which tag was asked for.
@@ -335,12 +401,12 @@ enum Fit {
     Unknown,
 }
 
-fn in_range(range: &str, e: &LockEntry) -> Fit {
+fn in_range(range: &str, version: &str) -> Fit {
     if matches!(range.trim(), "" | "*" | "x" | "X") {
         // Also a pre-release, if there is nothing else.
         return Fit::Inside;
     }
-    match satisfies(Ecosystem::Npm, range, &e.version) {
+    match satisfies(Ecosystem::Npm, range, version) {
         _ if !is_semver_range(range) => Fit::Tag,
         Some(true) => Fit::Inside,
         Some(false) => Fit::Outside,
