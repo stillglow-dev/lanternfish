@@ -2142,6 +2142,7 @@ mod cargo {
                     wants: join::Wants::Crate {
                         range: spec.version,
                         from: (!is_patched).then_some(from),
+                        named: matches!(from, join::From::Registry(join::Index::Named)),
                     },
                 });
             }

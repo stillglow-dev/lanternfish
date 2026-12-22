@@ -29,8 +29,9 @@ pub(crate) enum From<'m> {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Index<'m> {
     CratesIo,
-    /// Another one by its name. A lockfile has only addresses, so all that
-    /// can be said is that it is not crates.io.
+    /// Another one by its name. A lockfile has only addresses, and what the
+    /// name stands for is in the configuration of Cargo. So it does not agree
+    /// with crates.io, and whether it agrees with another one is not known.
     Named,
     /// The one with this address.
     At(&'m str),
@@ -44,6 +45,8 @@ pub(crate) enum Wants<'m> {
         /// `None` when `[patch]` or `[replace]` names the crate: it can then
         /// come from anywhere.
         from: Option<From<'m>>,
+        /// Whether it is asked for in a registry that is only named.
+        named: bool,
     },
     /// It has a field that is not what Cargo takes there.
     Unclear,
@@ -191,8 +194,8 @@ impl<'g> Lookup<'g> {
     /// Cargo merges the sections of a manifest, but lists a crate once per
     /// version. So a declaration agrees if one of them is what it asks for.
     fn compare(&mut self, own: u32, d: &Declared<'g>) -> StartsState {
-        let (range, from) = match d.wants {
-            Wants::Crate { range, from } => (range, from),
+        let (range, from, named) = match d.wants {
+            Wants::Crate { range, from, named } => (range, from, named),
             Wants::Unclear => return NOT_COMPARED,
             Wants::Nothing => return STALE,
         };
@@ -236,6 +239,8 @@ impl<'g> Lookup<'g> {
                 (Some(range), _) => self.ranges.satisfied(range, &e.version),
             };
             match fits {
+                // Whether that is the registry is not known.
+                Some(true) if named && e.source == EntrySource::Registry => state = NOT_COMPARED,
                 Some(true) => return StartsState::Read,
                 Some(false) => {}
                 None => state = NOT_COMPARED,

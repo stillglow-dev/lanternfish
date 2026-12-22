@@ -912,9 +912,11 @@ fn a_registry_that_plainly_differs_is_stale() {
         (named("crates-io"), corp, STALE),
         (named("corp"), &crates_io, STALE),
         (named("corp"), sparse, STALE),
-        // The file does not say what the name stands for.
-        (named("corp"), corp, "read"),
-        (named("corp"), corp_sparse, "read"),
+        // Neither file says what the name stands for.
+        (named("corp"), corp, NOT_COMPARED),
+        (named("corp"), corp_sparse, NOT_COMPARED),
+        // Whatever it is, the range has to fit.
+        (named("corp").replace("\"1\"", "\"2\""), corp, STALE),
         (at("https://corp.example/index"), corp, "read"),
         (at("https://corp.example/index/"), corp, "read"),
         (at("https://corp.example/other"), corp, STALE),
@@ -1116,6 +1118,7 @@ fn compared_under(ranges: &[&str], versions: &[&str], caps: &LockCaps) -> (Strin
         wants: Wants::Crate {
             range: Some(range),
             from: Some(From::Registry(Index::CratesIo)),
+            named: false,
         },
     });
     let module = Manifest {
@@ -1265,6 +1268,25 @@ fn a_patched_crate_can_come_from_anywhere() {
         // It still has to be the version asked for.
         assert_eq!(of("2"), STALE, "{patch}");
     }
+}
+
+/// A patch says where a crate can come from, not what the name of a registry
+/// stands for.
+#[test]
+fn a_patched_crate_of_a_named_registry_is_not_compared() {
+    let of = |source: &str, registry: &str| {
+        let a = format!("a 1.2.0{source}");
+        let text = lock(&[("app 0.1.0", &["a"]), (&a, &[])]);
+        let manifest = app(&format!(
+            "[dependencies]\na = {{ version = \"1\"{registry} }}\n\
+             [patch.crates-io]\na = {{ path = \"a\" }}"
+        ));
+        pair(&manifest, &text).state("Cargo.toml")
+    };
+    let corp = " registry+https://corp.example/index";
+    assert_eq!(of(corp, ", registry = \"mine\""), NOT_COMPARED);
+    assert_eq!(of("", ", registry = \"mine\""), "read");
+    assert_eq!(of(corp, ""), "read");
 }
 
 #[test]
@@ -1450,6 +1472,7 @@ fn without_edges_nothing_is_compared() {
                 wants: Wants::Crate {
                     range: Some("1"),
                     from: Some(From::Registry(Index::CratesIo)),
+                    named: false,
                 },
             }],
         };
