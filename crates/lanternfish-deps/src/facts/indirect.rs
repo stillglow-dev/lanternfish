@@ -91,7 +91,7 @@ enum Gap {
 
 /// The ecosystem of a file a parser reads, by its name; `None` for a file
 /// that names no package.
-fn ecosystem_of(path: &str) -> Option<Ecosystem> {
+pub(super) fn ecosystem_of(path: &str) -> Option<Ecosystem> {
     let b = basename(path);
     match b {
         "package.json" | "pnpm-workspace.yaml" => return Some(Ecosystem::Npm),
@@ -125,7 +125,7 @@ fn ecosystem_of(path: &str) -> Option<Ecosystem> {
 
 /// Whether a file of this name is a module of its own. The others belong
 /// to the module of their folder.
-fn is_module_file(path: &str) -> bool {
+pub(super) fn is_module_file(path: &str) -> bool {
     matches!(
         basename(path),
         "package.json" | "go.mod" | "Cargo.toml" | "pom.xml" | "build.gradle" | "build.gradle.kts"
@@ -133,7 +133,7 @@ fn is_module_file(path: &str) -> bool {
 }
 
 /// The folder of the module a file belongs to.
-fn home(eco: Ecosystem, path: &str) -> &str {
+pub(super) fn home(eco: Ecosystem, path: &str) -> &str {
     match eco {
         Ecosystem::Pypi => py_module_dir(path),
         _ => dirname(path),
@@ -142,7 +142,7 @@ fn home(eco: Ecosystem, path: &str) -> &str {
 
 /// Lockfile names per ecosystem whose presence says the entries exist in
 /// the source.
-fn is_lockfile(eco: Ecosystem, path: &str) -> bool {
+pub(super) fn is_lockfile(eco: Ecosystem, path: &str) -> bool {
     let b = basename(path);
     match eco {
         Ecosystem::Npm => matches!(
@@ -197,9 +197,9 @@ impl Module {
 /// The parser's notes of one snapshot that bear on whether a file was
 /// read.
 #[derive(Default)]
-struct Notes {
+pub(super) struct Notes {
     /// Files something was dropped from, unclaimed lockfiles included.
-    cut: BTreeSet<String>,
+    pub(super) cut: BTreeSet<String>,
     /// Files with an expression the parser does not evaluate.
     computed: HashSet<String>,
 }
@@ -218,10 +218,13 @@ struct FileRows {
     loose: i64,
 }
 
-/// The modules of `q` that `vis` sees whose indirect packages the graph
-/// does not hold in full.
-pub fn unread(conn: &Connection, q: &Query<'_>, vis: &Visible) -> Result<Unread> {
-    let refs: Vec<(String, String)> = match (q.refs, vis) {
+/// The `(repo, full ref)` pairs `q` covers, of those `vis` sees.
+pub(super) fn refs_of(
+    conn: &Connection,
+    q: &Query<'_>,
+    vis: &Visible,
+) -> Result<Vec<(String, String)>> {
+    Ok(match (q.refs, vis) {
         (Some(r), _) => r
             .iter()
             .filter(|(repo, name)| vis.sees_ref(repo, name))
@@ -232,7 +235,13 @@ pub fn unread(conn: &Connection, q: &Query<'_>, vis: &Visible) -> Result<Unread>
             .into_keys()
             .filter(|(repo, name)| vis.sees_ref(repo, name))
             .collect(),
-    };
+    })
+}
+
+/// The modules of `q` that `vis` sees whose indirect packages the graph
+/// does not hold in full.
+pub fn unread(conn: &Connection, q: &Query<'_>, vis: &Visible) -> Result<Unread> {
+    let refs = refs_of(conn, q, vis)?;
     let facts = super::store::has_build_facts(conn);
     let eco = q.ecosystem.map(Ecosystem::as_str);
     let mut out = Unread::default();
@@ -310,7 +319,7 @@ pub fn unread(conn: &Connection, q: &Query<'_>, vis: &Visible) -> Result<Unread>
 }
 
 /// Whether a caller's `module` names the folder `path`.
-fn is_folder(module: &str, path: &str) -> bool {
+pub(super) fn is_folder(module: &str, path: &str) -> bool {
     module == path || module.trim_end_matches('/') == path
 }
 
@@ -341,15 +350,19 @@ fn unclaimed<'n>(
 }
 
 /// What the parsers noted about the files of one snapshot. A new kind of
-/// note is one more code or message here.
-fn read_notes(conn: &Connection, snapshot: i64) -> Result<Notes> {
+/// note is one more code or message here. Left out: how far the properties
+/// and parents of a POM were followed, which the file alone does not
+/// decide.
+pub(super) fn read_notes(conn: &Connection, snapshot: i64) -> Result<Notes> {
     let mut n = Notes::default();
     let mut st = conn.prepare_cached(
         "SELECT DISTINCT path, code FROM diagnostic
           WHERE snapshot_id = ?1
             AND (code = 'unevaluated-expression'
                  OR (severity = 'warn' AND code IN ('size-cap', 'depth-cap', 'count-cap',
-                                                    'parse-error', 'not-utf8', 'missing-blob'))
+                                                    'parse-error', 'not-utf8', 'missing-blob')
+                     AND NOT (code = 'depth-cap' AND path LIKE '%pom.xml'
+                              AND message LIKE '%property expansion deeper than %'))
                  OR (code = 'parse-error' AND message IN (?2, ?3, ?4)))",
     )?;
     let [npm, cargo, gradle] = unclaimed_lock::ALL;

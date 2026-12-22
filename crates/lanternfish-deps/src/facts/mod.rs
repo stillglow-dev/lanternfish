@@ -20,6 +20,7 @@ pub mod eco;
 pub mod exposure;
 pub mod gradle;
 pub mod indirect;
+pub mod manifests;
 pub mod maven;
 pub mod pins;
 pub mod sample;
