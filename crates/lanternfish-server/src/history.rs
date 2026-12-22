@@ -1340,7 +1340,10 @@ fn line_history_digest(a: &LineHistoryArgs, show_emails: bool) -> [u8; 32] {
 
 /// `line_history`: the commits that changed lines `start_line..=end_line`
 /// of `path` at the ref (`log -L --no-renames`), each with the line ranges
-/// before and after; no patch text (N-L2). The file must be readable as
+/// before and after; no patch text (N-L2). Which commit changed a line is
+/// git's own line tracking (myers, no indent heuristic); blame uses the
+/// heuristic, so the two can differ where lines repeat. At merges every
+/// parent is followed. The file must be readable as
 /// `read_file` reads it at the ref, and a row's ranges are served only
 /// when every present side of the file in that commit is `Index` (H4).
 pub fn line_history(
@@ -1505,11 +1508,17 @@ fn serve_line_history(
         out.commits.push(view);
         served += 1;
     }
-    // R123 (audit F2, review M1 and M3): may `log -L` have missed commits
-    // at a merge? Checked once, after the first page's rows are built, and
-    // kept with the run for the later pages. A failed check (a deadline,
-    // say) keeps the rows: `None`, disclosed with no count.
-    let sides = stored_sides.unwrap_or_else(|| w.merge_sides(&st.tip, path.as_bytes()).ok());
+    // R123 (audit F2, review M1 and M3): may the walk have missed commits
+    // at a merge? The walker answers once, with the run (it walks every
+    // parent where `log -L` may have skipped one, and says `None` when
+    // that completed the answer); kept with the run for the later pages.
+    // A failed check (a deadline, say) keeps the rows: `None`, disclosed
+    // with no count.
+    let sides = match (stored_sides, fresh) {
+        (Some(s), _) => s,
+        (None, Some(walk)) => walk.merge_sides(),
+        (None, None) => return Err(ToolError::internal()),
+    };
     let more = served < total;
     if more && served > 0 {
         if let Some(walk) = fresh {
