@@ -753,14 +753,9 @@ pub fn call(
     let short = c.graph_shortfall()?;
     let whole = short.is_none();
     skipped.extend(short);
-    serde_json::to_value(Envelope::of(
-        &ctx,
-        reason.is_none() && whole,
-        reason,
-        skipped,
-        results,
-    ))
-    .map_err(|_| ToolError::internal())
+    let mut env = Envelope::of(&ctx, reason.is_none() && whole, reason, skipped, results);
+    env.query_note = a.claims.iter().find_map(crate::meta::query_note_in);
+    serde_json::to_value(env).map_err(|_| ToolError::internal())
 }
 
 /// Turn trailing claims into `cap` until the results fit. Returns whether

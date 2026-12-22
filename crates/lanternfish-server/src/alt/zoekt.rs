@@ -717,9 +717,13 @@ impl ZoektBackend {
                     continue;
                 }
                 let mut text = Vec::new();
+                let mut raw_lines = Vec::new();
                 for l in &lines {
                     match l.line.as_ref().map(LineText::bytes) {
-                        Some(Some(bytes)) => text.push((l.line_number, line_text(bytes))),
+                        Some(Some(bytes)) => {
+                            let n = l.line_number;
+                            text.push((n, line_text(n, bytes, &mut raw_lines)));
+                        }
                         // Missing or malformed base64: not a well-formed
                         // reply; never a row with a silently missing line.
                         Some(None) | None if L::KEEPS => {
@@ -733,6 +737,7 @@ impl ZoektBackend {
                     rf,
                     path: f.file_name.clone(),
                     lines: text,
+                    raw_lines,
                     match_count: lines.len() as u64,
                     score: 0,
                     // An alt backend reports no match spans (`search_code`
@@ -1244,12 +1249,12 @@ pub fn placeholder_may_match(size: Option<u64>, min_len: usize) -> bool {
 }
 
 /// A line's text: base64-decoded, the trailing `\n` dropped (`\r` kept,
-/// contracts §3), lossy UTF-8.
-fn line_text(mut bytes: Vec<u8>) -> String {
+/// contracts §3), lossy UTF-8 (`crate::core::line_text`).
+fn line_text(n: u64, mut bytes: Vec<u8>, raw_lines: &mut crate::core::RawLines) -> String {
     if bytes.last() == Some(&b'\n') {
         bytes.pop();
     }
-    String::from_utf8_lossy(&bytes).into_owned()
+    crate::core::line_text(n, &bytes, raw_lines)
 }
 
 /// Standard padded base64, as Go's `encoding/json` writes `[]byte`.
@@ -1610,7 +1615,7 @@ mod tests {
         assert_eq!(base64_decode("aGVsbG8K").unwrap(), b"hello\n");
         assert_eq!(base64_decode("YQ==").unwrap(), b"a");
         assert!(base64_decode("a$==").is_none());
-        assert_eq!(line_text(b"x\r\n".to_vec()), "x\r");
+        assert_eq!(line_text(1, b"x\r\n".to_vec(), &mut Vec::new()), "x\r");
         assert!(KeepLine(NOT_INDEXED_LINES_B64[2].into()).is_not_indexed());
     }
 

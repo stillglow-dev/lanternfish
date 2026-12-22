@@ -581,6 +581,8 @@ pub fn rules_digest() -> String {
 struct Hit {
     line: u64,
     text: String,
+    /// `text` is not the file's own bytes.
+    lossy: bool,
     pattern: usize,
 }
 
@@ -670,11 +672,13 @@ impl Sweep<'_> {
                 let key = (repo, rf, g.path.clone());
                 let better = files.get(&key).is_none_or(|h| *line < h.line);
                 if better {
+                    let shown = cut(text.trim_end_matches(['\r', '\n']), MAX_LINE_BYTES);
                     files.insert(
                         key,
                         Hit {
                             line: *line,
-                            text: cut(text.trim_end_matches(['\r', '\n']), MAX_LINE_BYTES),
+                            lossy: g.is_lossy(*line, &shown),
+                            text: shown,
                             pattern: pi,
                         },
                     );
@@ -877,6 +881,9 @@ struct Row {
     file_class: &'static str,
     first_evidence: String,
     line: String,
+    /// `line`, as shown, is not the file's own bytes; absent otherwise.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    text_lossy: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -931,6 +938,7 @@ fn section_b(
             file_class: p.class_of(path),
             first_evidence: cite(repo, rf, path, u32::try_from(hit.line).ok()),
             line: hit.text.clone(),
+            text_lossy: hit.lossy,
         };
         if repo_in_graph {
             known.push(row);

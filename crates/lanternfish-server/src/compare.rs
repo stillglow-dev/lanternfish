@@ -151,6 +151,10 @@ pub struct ChangeRow {
     /// Patch lines cut at the line byte budget.
     #[serde(skip_serializing_if = "is_zero")]
     pub cut_line_bytes: u64,
+    /// A line of `patch`, as shown, is not the file's own bytes
+    /// ([`lanternfish_core::is_lossy`]); absent otherwise.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub text_lossy: bool,
 }
 
 /// A `compare_revisions` page.
@@ -284,6 +288,7 @@ fn row_of(e: &DiffEntry, path: &str) -> ChangeRow {
         reason: None,
         cut_lines: 0,
         cut_line_bytes: 0,
+        text_lossy: false,
     }
 }
 
@@ -387,6 +392,7 @@ fn fill_patch(
     row.patch = Some(Some(p.text));
     row.cut_lines = p.cut_lines;
     row.cut_line_bytes = p.cut_line_bytes;
+    row.text_lossy = p.lossy;
     Ok(PatchFill::Done)
 }
 
@@ -602,6 +608,7 @@ pub(crate) fn page(
                 row.reason = Some("budget");
                 row.cut_lines = 0;
                 row.cut_line_bytes = 0;
+                row.text_lossy = false;
                 rb = row_bytes(&row);
             }
         }

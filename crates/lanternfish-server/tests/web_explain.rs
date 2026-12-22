@@ -342,6 +342,7 @@ fn every_read_field_is_shown_or_listed() {
         "skipped": [{"reason": "reasonA", "scope": {"repo": "srepoA", "ref": "srefA"},
                      "count": 203, "suggested": {"param": "paramA", "hint": "shintA"}}],
         "skipped_hint": "noteA",
+        "query_note": "noteQ",
         "results": {
             "syntax": "zoekt", "mode": "matches", "k": 204, "class": "interactive",
             "atoms": [{"pattern": "patA", "regex": true, "case_sensitive": false,

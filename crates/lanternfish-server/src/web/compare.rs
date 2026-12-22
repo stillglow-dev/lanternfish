@@ -8,8 +8,8 @@ use super::html::{self, AssetPaths, Html};
 use super::session::mask;
 use super::url::{CompareParams, decode_query};
 use super::view::{
-    INTERNAL, OrderV, PatchCut, ToolErr, honesty_panel_with_cuts, patch_cut_note, person_error,
-    person_error_as, plain, status_of,
+    INTERNAL, OrderV, PatchCut, ToolErr, honesty_panel_with_cuts, lossy_note, patch_cut_note,
+    person_error, person_error_as, plain, status_of,
 };
 use super::{UiState, page, require_session, run_timed, timed};
 use crate::core::looks_like_commit;
@@ -54,6 +54,8 @@ struct Change {
     cut_lines: u64,
     #[serde(default)]
     cut_line_bytes: u64,
+    #[serde(default)]
+    text_lossy: bool,
 }
 
 #[derive(Deserialize)]
@@ -129,6 +131,9 @@ fn file_details(h: &mut Html, row: &Change) {
         h.raw("<p>Patch unavailable (").text(reason).raw(").</p>");
     }
     patch_cut_note(h, &cut_of(row));
+    if row.text_lossy {
+        lossy_note(h);
+    }
 }
 
 /// What the tool cut from `row`'s patch: nothing unless a patch is shown.

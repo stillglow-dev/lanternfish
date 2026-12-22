@@ -343,6 +343,10 @@ pub struct BlameRow {
     /// The text was cut at the line-byte budget.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub cut: bool,
+    /// `text`, as shown, is not the file's own bytes
+    /// ([`lanternfish_core::is_lossy`]); absent otherwise.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub text_lossy: bool,
 }
 
 /// A blamed commit.
@@ -1264,14 +1268,15 @@ pub fn blame(
     let mut capped = false;
     for l in &bl.lines {
         let n = u64::from(l.final_line);
-        let raw = String::from_utf8_lossy(lines[(n - 1) as usize]);
-        let (text, was) = cut(&raw, b.line_bytes);
+        let raw = lines[(n - 1) as usize];
+        let (text, was) = cut(&String::from_utf8_lossy(raw), b.line_bytes);
         let orig_path = (l.orig_path != path.as_bytes()).then(|| lossy(&l.orig_path));
         let row = BlameRow {
             line: n,
             commit: l.commit.as_str().to_owned(),
             orig_line: u64::from(l.orig_line),
             orig_path,
+            text_lossy: lanternfish_core::is_lossy(raw, &text),
             text,
             cut: was,
         };
@@ -1647,6 +1652,18 @@ pub fn concise(tool: &str, r: &Value) -> String {
                     s(l, "text")
                 ));
             }
+            let lossy = r["lines"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|l| l["text_lossy"] == json!(true))
+                .count();
+            if lossy > 0 {
+                out.push(format!(
+                    "… in {lossy} of these lines, {}",
+                    crate::meta::LOSSY_NOTE
+                ));
+            }
         }
         LINE_HISTORY => {
             out.push(format!(
@@ -1731,6 +1748,9 @@ pub fn concise(tool: &str, r: &Value) -> String {
                             "… {} of these patch lines cut at the line byte budget",
                             n("cut_line_bytes")
                         ));
+                    }
+                    if c["text_lossy"] == json!(true) {
+                        out.push(format!("… in this patch, {}", crate::meta::LOSSY_NOTE));
                     }
                 } else if c.get("reason").is_some() {
                     out.push(format!("(no patch: {})", s(c, "reason")));
