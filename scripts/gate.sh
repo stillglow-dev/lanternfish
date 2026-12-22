@@ -127,6 +127,12 @@ FF_GRACE_S="${LF_GATE_FF_GRACE_S:-180}"
 LIST_S="${LF_GATE_LIST_S:-120}"
 SCRIPT_S="${LF_GATE_SCRIPT_S:-3600}"
 SCRIPT_JOBS="${LF_GATE_SCRIPT_JOBS:-}"
+for v in LF_GATE_SCRIPT_JOBS LF_GATE_SCRIPT_S; do
+  [[ -z "${!v:-}" || "${!v}" =~ ^[1-9][0-9]*$ ]] || {
+    echo "gate: $v is not a whole number of at least 1: ${!v}" >&2
+    exit 2
+  }
+done
 FORCE_FULL=0
 PLAN_ONLY=0
 STALE_OK=0

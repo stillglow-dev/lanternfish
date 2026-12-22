@@ -207,6 +207,12 @@ truth "a limit of two: never more than two at once, and two are" \
 all_ran "... and every file still ran, once"
 unset LF_GATE_SCRIPT_JOBS
 
+for v in 0 -1 2.5 two; do
+  LF_GATE_SCRIPT_JOBS=$v gate pass
+  truth "a limit of $v is refused, and nothing runs" \
+    "$([ "$rc" = 2 ] && grep -q "LF_GATE_SCRIPT_JOBS is not a whole number of at least 1: $v" <<<"$out" && [ ! -e "$REC/ran" ]; echo $?)" "$out"
+done
+
 # ---- one failure among them fails the gate
 gate fail
 truth "one file that fails, the others passing: GATE FAIL names the step" \
