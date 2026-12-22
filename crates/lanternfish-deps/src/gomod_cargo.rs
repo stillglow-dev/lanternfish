@@ -1251,6 +1251,23 @@ mod cargo {
                     provenance: f.at(line),
                 })
             } else {
+                if [
+                    "dependencies",
+                    "dev-dependencies",
+                    "build-dependencies",
+                    "target",
+                ]
+                .iter()
+                .any(|k| t.table(k).is_some())
+                {
+                    cx.diag(
+                        f,
+                        None,
+                        Severity::Warn,
+                        DiagCode::ParseError,
+                        "dependencies without a [package] or a [workspace]; not extracted",
+                    );
+                }
                 None
             };
             mans.push(Man {

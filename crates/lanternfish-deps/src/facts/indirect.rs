@@ -202,6 +202,8 @@ pub(super) struct Notes {
     pub(super) cut: BTreeSet<String>,
     /// Files with an expression the parser does not evaluate.
     computed: HashSet<String>,
+    /// Those of them that name a NuGet package by such an expression.
+    unnamed: HashSet<String>,
 }
 
 /// What one file of a module contributes.
@@ -356,7 +358,7 @@ fn unclaimed<'n>(
 pub(super) fn read_notes(conn: &Connection, snapshot: i64) -> Result<Notes> {
     let mut n = Notes::default();
     let mut st = conn.prepare_cached(
-        "SELECT DISTINCT path, code FROM diagnostic
+        "SELECT DISTINCT path, code, message LIKE 'package id % needs evaluation' FROM diagnostic
           WHERE snapshot_id = ?1
             AND (code = 'unevaluated-expression'
                  OR (severity = 'warn' AND code IN ('size-cap', 'depth-cap', 'count-cap',
@@ -367,11 +369,14 @@ pub(super) fn read_notes(conn: &Connection, snapshot: i64) -> Result<Notes> {
     )?;
     let [npm, undeclared, cargo, gradle] = unclaimed_lock::ALL;
     let rows = st.query_map(params![snapshot, npm, undeclared, cargo, gradle], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        Ok((r.get(0)?, r.get::<_, String>(1)?, r.get(2)?))
     })?;
     for r in rows {
-        let (path, code) = r?;
+        let (path, code, unnamed): (String, _, bool) = r?;
         if code == "unevaluated-expression" {
+            if unnamed {
+                n.unnamed.insert(path.clone());
+            }
             n.computed.insert(path);
         } else {
             n.cut.insert(path);
@@ -419,7 +424,9 @@ fn module_unread(
             Ecosystem::Pypi if !files.is_empty() => {
                 python_locked(conn, snapshot, m, mods, &files, notes)?
             }
-            Ecosystem::Nuget if !files.is_empty() => nuget_locked(conn, snapshot, m, mods, &files)?,
+            Ecosystem::Nuget if !files.is_empty() => {
+                nuget_locked(conn, snapshot, m, mods, &files, notes)?
+            }
             Ecosystem::Npm | Ecosystem::Cargo | Ecosystem::Bazel if any_row()? => false,
             // A `bun.lock` is known to be there, and not what it lists.
             Ecosystem::Npm => !computed && facts && !unparsed_lock(conn, m)?,
@@ -649,13 +656,14 @@ fn python_locked(
 
 /// `packages.lock.json` lists every package, when it lists the declared
 /// ones. So does `packages.config`, when no other file of the project
-/// names one.
+/// names one, a computed id included.
 fn nuget_locked(
     conn: &Connection,
     snapshot: i64,
     m: &Module,
     mods: &[Module],
     files: &BTreeMap<String, FileRows>,
+    notes: &Notes,
 ) -> Result<bool> {
     for (p, f) in files {
         if is_lockfile(m.ecosystem, p) && f.locked > 0 {
@@ -663,7 +671,10 @@ fn nuget_locked(
         }
     }
     let config = |p: &str| basename(p) == "packages.config";
-    Ok(files.keys().any(|p| config(p)) && files.iter().all(|(p, f)| f.packages == 0 || config(p)))
+    let unnamed = notes.unnamed.iter().any(|p| m.owns(p));
+    Ok(!unnamed
+        && files.keys().any(|p| config(p))
+        && files.iter().all(|(p, f)| f.packages == 0 || config(p)))
 }
 
 /// `go.mod` lists every module of the build from go 1.17 on. The graph
@@ -800,5 +811,28 @@ mod tests {
             }
         }
         assert_eq!(asked.len(), paths.len(), "{asked:?}");
+    }
+
+    /// Only a note the file itself decides says that it was not read.
+    #[test]
+    fn a_note_other_files_decide_does_not_cut_a_pom() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE diagnostic(snapshot_id INTEGER, path TEXT, code TEXT, severity TEXT,
+                                     message TEXT);
+             INSERT INTO diagnostic VALUES
+               (1, 'a/pom.xml', 'depth-cap', 'warn',
+                'parent chain or property expansion deeper than 64'),
+               (1, 'b/pom.xml', 'depth-cap', 'warn',
+                'version ${v}: property expansion deeper than 64'),
+               (1, 'c/pom.xml', 'depth-cap', 'warn', 'elements nested deeper than 64'),
+               (1, 'd/pom.xml', 'parse-error', 'warn', 'unexpected end of file');",
+        )
+        .unwrap();
+        let cut = read_notes(&conn, 1).unwrap().cut;
+        assert_eq!(
+            cut.into_iter().collect::<Vec<_>>(),
+            ["c/pom.xml", "d/pom.xml"]
+        );
     }
 }

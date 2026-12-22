@@ -734,6 +734,28 @@ const CASES: &[(&str, &str, Files, Want)] = &[
         ],
         Partial(1),
     ),
+    // Cargo refuses it; what it names is not known to belong to a crate.
+    (
+        "m/cargo-no-package",
+        "cargo:deep",
+        &[("Cargo.toml", "[dependencies]\nleft = \"1\"\n")],
+        Unclaimed(1),
+    ),
+    (
+        "m/nuget-computed-id",
+        "nuget:deep",
+        &[
+            (
+                "App.csproj",
+                "<Project>\n  <ItemGroup><PackageReference Include=\"$(Extra)\" Version=\"1.0.0\" /></ItemGroup>\n</Project>\n",
+            ),
+            ("packages.config", PACKAGES_CONFIG),
+        ],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
     // Ordinary projects with more than one file: no manifest is unread.
     (
         "h/uv",
@@ -1613,6 +1635,8 @@ cases! {
     a_broken_example_is_not_counted: "u/npm-example",
     a_keyword_mapping_in_setup_py_is_disclosed: "m/setup-kwargs",
     a_keyword_mapping_beside_compiled_requirements_is_disclosed: "m/setup-kwargs-compiled",
+    a_cargo_toml_without_a_package_is_disclosed: "m/cargo-no-package",
+    packages_config_beside_a_computed_package_id_is_disclosed: "m/nuget-computed-id",
     an_ordinary_uv_project_is_read_in_full: "h/uv",
     ordinary_compiled_requirements_are_read_in_full: "h/pip-layers",
     an_ordinary_go_module_is_read_in_full: "h/go",
@@ -1683,6 +1707,7 @@ fn broken_manifests(repo: &str) -> u64 {
         | "u/py-broken"
         | "u/py-line"
         | "u/catalog-broken"
+        | "m/cargo-no-package"
         | "p/cut"
         | "p/lock-and-unread"
         | "p/go-cut" => 1,
@@ -2097,7 +2122,7 @@ fn a_hidden_ref_that_is_asked_for_counts_as_absent() {
             assert_ne!(read(&full, &Visible::All), got, "{asked:?}");
         }
     }
-    assert_eq!(hidden, 13);
+    assert_eq!(hidden, 14);
 }
 
 /// A file that gave no module is asked about by its path or its folder.
@@ -2135,7 +2160,7 @@ fn frozen_arms_are_unchanged() {
     }
 }
 
-/// bob does not see eleven repositories with unread indirect packages, nor
+/// bob does not see twelve repositories with unread indirect packages, nor
 /// one branch of two repositories he does see.
 const BOB: &[&str] = &[
     "n/*",
@@ -2145,6 +2170,7 @@ const BOB: &[&str] = &[
     "s/*",
     "m/*",
     "h/*",
+    "!m/cargo-no-package",
     "!l/name-only-yarn",
     "!s/gitmodules-broken",
     "!u/npm-broken",
@@ -2165,6 +2191,7 @@ fn bob_sees(repo: &str, rf: &str) -> bool {
         "n/yarn"
             | "n/cargo-nolock"
             | "n/maven"
+            | "m/cargo-no-package"
             | "l/name-only-yarn"
             | "s/gitmodules-broken"
             | "u/npm-broken"
