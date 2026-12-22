@@ -710,6 +710,16 @@ const CASES: &[(&str, &str, Files, Want)] = &[
         ],
         Unclaimed(1),
     ),
+    // Broken on purpose, in a folder that is not the product's.
+    (
+        "u/npm-example",
+        "npm:deep",
+        &[
+            ("package.json", r#"{"name": "app", "version": "1.0.0"}"#),
+            ("examples/bad/package.json", "{\n"),
+        ],
+        Nothing,
+    ),
     // Requirements files that only look compiled.
     (
         "p/edited",
@@ -831,6 +841,16 @@ const CASES: &[(&str, &str, Files, Want)] = &[
             ("App/App.csproj", CSPROJ_REF),
             ("App/packages.lock.json", NUGET_LOCK),
             ("Lib/Lib.csproj", CSPROJ_OLD),
+        ],
+        Read,
+    ),
+    // A project outside the snapshot is no package the lockfile must list.
+    (
+        "p/nuget-project-elsewhere",
+        "nuget:deep",
+        &[
+            ("App/App.csproj", CSPROJ_REF),
+            ("App/packages.lock.json", NUGET_LOCK),
         ],
         Read,
     ),
@@ -1283,6 +1303,8 @@ cases! {
     a_uv_workspace_member_is_disclosed_and_its_root_is_not: "p/uv-workspace",
     a_nuget_lock_without_a_declared_package_is_disclosed: "p/nuget-uncovered",
     a_nuget_lock_covers_a_project_reference: "p/nuget-projects",
+    a_nuget_lock_covers_a_project_reference_elsewhere: "p/nuget-project-elsewhere",
+    a_broken_example_is_not_counted: "u/npm-example",
     packages_config_beside_a_package_reference_is_disclosed: "p/nuget-config-mixed",
     a_go_mod_with_an_unread_line_is_disclosed: "p/go-cut",
     a_locked_gradle_module_with_a_script_plugin_is_disclosed: "p/gradle-script-plugin",
@@ -1441,29 +1463,82 @@ fn a_graph_without_build_facts_fails_closed() {
     }
 }
 
-/// Two readers look at a Gradle script. A declaration only the build facts
-/// have, and that is not locked, is enough to say the lockfile is not whole.
+/// Two readers look at a Gradle script: the parser's rows and the build
+/// facts. A declaration only one of them has, and that is not locked, is
+/// enough to say the lockfile is not whole.
 #[test]
-fn a_gradle_declaration_only_the_build_facts_have_is_disclosed() {
+fn a_gradle_declaration_only_one_reader_has_is_disclosed() {
     let f = fixture();
-    let one = f.dir.join("one-reader.db");
-    std::fs::copy(&f.full.graph, &one).unwrap();
-    let conn = rusqlite::Connection::open(&one).unwrap();
-    let n = conn
-        .execute(
-            "DELETE FROM dependency WHERE name = 'org.ex:tool' AND snapshot_id =
-                (SELECT id FROM snapshot WHERE repo_id = 'n/gradle-part')",
-            [],
-        )
-        .unwrap();
-    assert_eq!(n, 1);
-    drop(conn);
-    let rules: &[&str] = &["n/gradle-part"];
-    let vis = RefSetVisibility::from_rules([("u", rules)], ManualClock::fixed().now()).unwrap();
-    let core = core_on(&f.full, &one, Arc::new(vis), Arm::Deps);
-    for (tool, args) in asking("n/gradle-part", "maven:org.ex:deep") {
-        assert_disclosed(&answer(&core, "u", tool, &args), 1, 0);
+    for (file, edit) in [
+        ("facts-only.db", "DELETE FROM dependency"),
+        ("rows-only.db", "UPDATE bf_fact SET notes = '[]'"),
+    ] {
+        let one = f.dir.join(file);
+        std::fs::copy(&f.full.graph, &one).unwrap();
+        let conn = rusqlite::Connection::open(&one).unwrap();
+        let sql = format!(
+            "{edit} WHERE name = 'org.ex:tool' AND snapshot_id =
+                (SELECT id FROM snapshot WHERE repo_id = 'n/gradle-part')"
+        );
+        assert_eq!(conn.execute(&sql, []).unwrap(), 1, "{file}");
+        drop(conn);
+        let rules: &[&str] = &["n/gradle-part"];
+        let vis = RefSetVisibility::from_rules([("u", rules)], ManualClock::fixed().now()).unwrap();
+        let core = core_on(&f.full, &one, Arc::new(vis), Arm::Deps);
+        for (tool, args) in asking("n/gradle-part", "maven:org.ex:deep") {
+            assert_disclosed(&answer(&core, "u", tool, &args), 1, 0);
+        }
     }
+}
+
+/// The count itself drops what the caller does not see, also when a tool
+/// names it: the tools pass visible refs only, and this does not rest on
+/// that. Hidden is what a graph without it gives.
+#[test]
+fn a_hidden_ref_that_is_asked_for_counts_as_absent() {
+    use lanternfish_deps::facts::indirect::{Query, Unread, unread};
+    use lanternfish_deps::query::Visible;
+    let f = fixture();
+    let absent = f.dir.join("absent.db");
+    build_graph(&restrict(&f.m, bob_sees), &absent);
+    let open = |p: &Path| rusqlite::Connection::open(p).unwrap();
+    let (full, absent) = (open(&f.full.graph), open(&absent));
+    let all: Vec<(String, String)> =
+        f.m.repos
+            .iter()
+            .flat_map(|r| r.refs.iter().map(|x| (r.repo_id.clone(), x.name.clone())))
+            .collect();
+    let vis = Visible::Refs(
+        all.iter()
+            .filter(|(r, n)| bob_sees(r, n))
+            .cloned()
+            .collect(),
+    );
+    let mut hidden = 0;
+    let singles = all.iter().map(|p| vec![p.clone()]);
+    for asked in singles.chain([all.clone()]) {
+        let refs = asked.iter().cloned().collect();
+        let q = Query {
+            refs: Some(&refs),
+            include_nonprimary: true,
+            ..Default::default()
+        };
+        let got = unread(&full, &q, &vis).unwrap();
+        assert_eq!(
+            got,
+            unread(&absent, &q, &Visible::All).unwrap(),
+            "{asked:?}"
+        );
+        if let [(r, n)] = asked.as_slice()
+            && !bob_sees(r, n)
+        {
+            hidden += 1;
+            assert_eq!(got, Unread::default(), "{asked:?}");
+            // It has something to hide.
+            assert_ne!(unread(&full, &q, &Visible::All).unwrap(), got, "{asked:?}");
+        }
+    }
+    assert_eq!(hidden, 10);
 }
 
 /// A file that gave no module is asked about by its path or its folder.
@@ -1480,6 +1555,14 @@ fn build_facts_counts_the_unclaimed_files_it_covers() {
     assert_complete(&ask("u/nuget-one-broken", "A/App.csproj"));
     assert_gap(&ask("u/kotlin-js", "kotlin-js-store"), Unclaimed(1).gap());
     assert_complete(&ask("u/kotlin-js", "build.gradle"));
+    // A broken example counts when it is asked about.
+    assert_gap(&ask("u/npm-example", "examples/bad"), Unclaimed(1).gap());
+    let core = restricted("u", &["u/npm-example"], Arm::Deps);
+    let a = json!({"repo": "u/npm-example", "include_nonprimary": true, "include_lock_only": true});
+    assert_gap(
+        &answer(&core, "u", "lf_deps_build_facts", &a),
+        Unclaimed(1).gap(),
+    );
 }
 
 /// The frozen deps arms answer as they always did.
