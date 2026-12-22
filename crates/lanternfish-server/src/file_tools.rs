@@ -134,6 +134,10 @@ pub struct FileWindow {
     pub next_offset: Option<u64>,
     /// Lines cut at the line byte budget.
     pub cut_lines: u64,
+    /// A text in `lines`, as shown, is not the file's own bytes
+    /// ([`lanternfish_core::is_lossy`]); absent otherwise.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub text_lossy: bool,
 }
 
 /// Run `read_file`.
@@ -184,19 +188,21 @@ pub fn read_file(
     let mut cut_lines = 0;
     let mut lines = Vec::new();
     let mut capped = false;
+    let mut text_lossy = false;
     let end = (offset - 1 + limit).min(total);
     for n in offset..=end {
         if n == 0 || n > total {
             break;
         }
-        let raw = String::from_utf8_lossy(window[(n - offset) as usize]);
-        let (text, was) = cut(&raw, b.line_bytes);
+        let raw = window[(n - offset) as usize];
+        let (text, was) = cut(&String::from_utf8_lossy(raw), b.line_bytes);
         used += text.len() + 16;
         if used > b.response_bytes {
             capped = true;
             break;
         }
         cut_lines += u64::from(was);
+        text_lossy |= lanternfish_core::is_lossy(raw, &text);
         lines.push((n, text));
     }
     let shown_end = offset - 1 + lines.len() as u64;
@@ -212,6 +218,7 @@ pub fn read_file(
         lines,
         next_offset,
         cut_lines,
+        text_lossy,
     };
     Ok(Envelope::of(
         &ctx,

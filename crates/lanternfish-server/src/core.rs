@@ -574,6 +574,10 @@ pub struct Group {
     /// Matching lines: number and text (lossy UTF-8; empty when the run
     /// asked for no text).
     pub lines: Vec<(u64, String)>,
+    /// The raw bytes of the lines whose text in `lines` is not the file's
+    /// own bytes ([`lanternfish_core::is_lossy`]), in line order; empty
+    /// for a file of valid UTF-8.
+    pub raw_lines: RawLines,
     /// Number of matching lines (equals `lines.len()`).
     pub match_count: u64,
     /// Where the matches fall in the texts of the first lines of `lines`
@@ -588,6 +592,36 @@ pub struct Group {
     /// or under ranked order the group's rank score (ranking design §3).
     /// Internal: never serialized (no score is ever returned, §4.6).
     pub score: u64,
+}
+
+/// Numbered raw lines ([`Group::raw_lines`]).
+pub type RawLines = Vec<(u64, Vec<u8>)>;
+
+impl Group {
+    /// The raw bytes of line `n` when its text is not the file's own.
+    pub(crate) fn raw_line(&self, n: u64) -> Option<&[u8]> {
+        let i = self.raw_lines.binary_search_by_key(&n, |(m, _)| *m).ok()?;
+        Some(&self.raw_lines[i].1)
+    }
+
+    /// Whether `shown`, the text of line `n` or its beginning, is not the
+    /// file's own bytes.
+    pub(crate) fn is_lossy(&self, n: u64, shown: &str) -> bool {
+        self.raw_line(n)
+            .is_some_and(|raw| lanternfish_core::is_lossy(raw, shown))
+    }
+}
+
+/// The text of line `n` (lossy UTF-8); its bytes go to `raw_lines` when
+/// the text is not them.
+pub(crate) fn line_text(n: u64, raw: &[u8], raw_lines: &mut RawLines) -> String {
+    match String::from_utf8_lossy(raw) {
+        std::borrow::Cow::Borrowed(t) => t.to_owned(),
+        std::borrow::Cow::Owned(t) => {
+            raw_lines.push((n, raw.to_vec()));
+            t
+        }
+    }
 }
 
 /// Per shown line, the `[start, end)` byte offsets of its matches in the
@@ -881,7 +915,8 @@ struct Marks<'a> {
 /// with `marks`, where its matchers' matches fall in the first
 /// `marks.lines` of them (see [`lossy_spans`]). A matcher that reports no
 /// spans although it said it does sets `broken` (an internal error for
-/// the run, never an answer without spans).
+/// the run, never an answer without spans). Also the raw bytes of the
+/// lines whose text is not them ([`Group::raw_lines`]).
 ///
 /// Matches whose raw start `s` is at or past the line budget `L` are not
 /// sought. The row shows the lossy text `t` cut at the largest character
@@ -915,20 +950,24 @@ fn line_texts(
     text: bool,
     marks: Option<&Marks<'_>>,
     broken: &std::cell::Cell<bool>,
-) -> (Vec<(u64, String)>, Option<LineSpans>) {
+) -> (Vec<(u64, String)>, RawLines, Option<LineSpans>) {
+    let mut raws = Vec::new();
     if !text {
-        return (Vec::new(), None);
+        return (Vec::new(), raws, None);
     }
-    let lossy = |r: &Range<usize>| String::from_utf8_lossy(&content[r.clone()]).into_owned();
     let Some(marks) = marks else {
-        return (lines.iter().map(|(n, r)| (*n, lossy(r))).collect(), None);
+        let out = lines
+            .iter()
+            .map(|(n, r)| (*n, line_text(*n, &content[r.clone()], &mut raws)))
+            .collect();
+        return (out, raws, None);
     };
     let mut out = Vec::with_capacity(lines.len());
     let mut spans = Vec::with_capacity(lines.len().min(marks.lines));
     let mut buf = Vec::new();
     for (i, (n, r)) in lines.iter().enumerate() {
         if i >= marks.lines {
-            out.push((*n, lossy(r)));
+            out.push((*n, line_text(*n, &content[r.clone()], &mut raws)));
             continue;
         }
         let raw = &content[r.clone()];
@@ -939,10 +978,13 @@ fn line_texts(
             }
         }
         let (t, s) = lossy_spans(raw, &buf);
+        if lanternfish_core::is_lossy(raw, &t) {
+            raws.push((*n, raw.to_vec()));
+        }
         out.push((*n, t));
         spans.push(s);
     }
-    (out, Some(spans))
+    (out, raws, Some(spans))
 }
 
 /// The refusal of `spans` where the engine cannot report them: the alt
@@ -2603,7 +2645,7 @@ impl Ctx {
                         + crate::rank::prior(w, path, default)
                         + def_term(path);
                     sel.offer(rinfo.repo, (std::cmp::Reverse(score), key), || {
-                        let (text, spans) = built
+                        let (text, raw_lines, spans) = built
                             .get_or_init(|| {
                                 line_texts(content, &lines, opts.line_text, marks.as_ref(), &broken)
                             })
@@ -2612,6 +2654,7 @@ impl Ctx {
                             rf,
                             path: path.to_string(),
                             lines: text,
+                            raw_lines,
                             match_count: lines.len() as u64,
                             score,
                             spans,
@@ -2633,7 +2676,7 @@ impl Ctx {
             }
             // A post-verify check's lines are not the atoms' (`run_spans`
             // never asks for spans with one).
-            let (text, spans) =
+            let (text, raw_lines, spans) =
                 line_texts(content, &lines, opts.line_text, marks.as_ref(), &broken);
             for &(key, o) in occs {
                 let rf = self
@@ -2646,6 +2689,7 @@ impl Ctx {
                         rf,
                         path: snap.path(o.path_id)?.to_string(),
                         lines: text.clone(),
+                        raw_lines: raw_lines.clone(),
                         match_count: lines.len() as u64,
                         score,
                         spans: spans.clone(),

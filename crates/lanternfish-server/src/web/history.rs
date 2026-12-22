@@ -832,6 +832,9 @@ fn blame_body(h: &mut Html, p: &BlameParams, e: &Envelope<BlameOut>, window: u64
         window,
         "<nav class=\"pager\" aria-label=\"Lines, top\">",
     );
+    if r.lines.iter().any(|l| l.text_lossy) {
+        crate::web::view::lossy_note(h);
+    }
     h.raw("<table class=\"code file\"><tbody>");
     let mut lx = Lexer::for_path(&r.path);
     let any_cut = r.lines.iter().any(|l| l.cut);

@@ -131,6 +131,14 @@ pub fn split_lines(content: &[u8]) -> impl Iterator<Item = (u64, &[u8])> {
         .map(|(i, l)| (i as u64 + 1, l))
 }
 
+/// Whether `shown`, the lossy UTF-8 text of `raw` or its beginning, is not
+/// `raw`'s own bytes: a byte that is not valid UTF-8 is shown as U+FFFD.
+/// False when `raw` holds that character itself, and when its first
+/// invalid byte lies past the end of `shown`.
+pub fn is_lossy(raw: &[u8], shown: &str) -> bool {
+    !raw.starts_with(shown.as_bytes())
+}
+
 /// A canonical, deduplicated set of hits (by identity). Keeps the first
 /// `line_text` seen for each key. Equality compares identities only.
 #[derive(Debug, Clone, Default)]

@@ -476,7 +476,13 @@ fn rows_table(h: &mut Html, rows: &[&NavRowV]) {
             .text(&role_words(row))
             .raw("</td><td><code>")
             .text_spans(text, &spans, "</mark>")
-            .raw("</code></td></tr>");
+            .raw("</code>");
+        if row.text_lossy {
+            h.raw("<span class=\"meta\">")
+                .raw(crate::meta::LOSSY_MARK)
+                .raw("</span>");
+        }
+        h.raw("</td></tr>");
     }
     h.raw("</tbody></table>");
 }

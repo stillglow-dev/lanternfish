@@ -151,6 +151,8 @@ pub struct Patch {
     pub cut_lines: u64,
     /// Patch lines whose text was cut at the line byte budget.
     pub cut_line_bytes: u64,
+    /// A line of `text` is not the file's own bytes ([`crate::is_lossy`]).
+    pub lossy: bool,
 }
 
 const NO_NEWLINE: &str = "\\ No newline at end of file";
@@ -200,6 +202,7 @@ pub fn unified(
     let mut out: Vec<String> = Vec::new();
     let mut total = 0usize;
     let mut cut_line_bytes = 0u64;
+    let mut any_lossy = false;
     let mut push = |out: &mut Vec<String>, total: &mut usize, prefix: char, l: &[u8]| {
         let (body, nl) = match l.strip_suffix(b"\n") {
             Some(x) => (x, true),
@@ -221,6 +224,7 @@ pub fn unified(
                 }
                 t.truncate(end);
             }
+            any_lossy |= crate::is_lossy(body, &t);
             out.push(format!("{prefix}{t}"));
         }
         if !nl {
@@ -288,6 +292,7 @@ pub fn unified(
         text,
         cut_lines,
         cut_line_bytes,
+        lossy: any_lossy,
     }
 }
 
@@ -323,6 +328,20 @@ mod tests {
         assert_eq!(cut.text.lines().collect::<Vec<_>>(), full_lines[..7]);
         assert_eq!(cut.cut_lines as usize, full_lines.len() - 7);
         assert_eq!(cut.cut_line_bytes, full.cut_line_bytes);
+    }
+
+    /// `lossy` is about the lines rendered, as rendered: not one past
+    /// `max_lines`, not a byte past the line cut, not a real U+FFFD.
+    #[test]
+    fn lossy_is_about_the_shown_text() {
+        let new = b"abc\xe9\nplain\n";
+        assert!(unified(b"", new, 3, 10, 100).lossy);
+        assert!(!unified(b"", new, 3, 10, 3).lossy);
+        assert!(!unified(b"", new, 3, 1, 100).lossy);
+        assert!(!unified(b"", "a \u{FFFD}\n".as_bytes(), 3, 10, 100).lossy);
+        // A real one before the invalid byte, and a cut sequence.
+        assert!(unified(b"", b"\xef\xbf\xbd\xe9\n", 3, 10, 100).lossy);
+        assert!(unified(b"", b"a\xef\xbf\n", 3, 10, 100).lossy);
     }
 
     /// Apply `ops` to `a`, checking every `Equal`.
