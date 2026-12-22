@@ -1196,12 +1196,60 @@ fn a_mount_in_the_place_of_the_directory_is_emptied() {
     }
     let fx = Fx::new();
     let volume = fx.root.join("volume");
-    std::fs::create_dir(&volume).unwrap();
+    std::fs::create_dir_all(volume.join("lost+found")).unwrap();
     std::fs::create_dir(fx.dir()).unwrap();
     common::bind(&volume, &fx.dir());
     fx.publish();
     assert!(matches!(fx.wake(&fx.host("")), Outcome::Built(_)));
     fx.leave();
     remove_unused_once(&fx.dir());
+    assert_eq!(fx.files(), ["lost+found"]);
+    std::fs::remove_dir(fx.dir().join("lost+found")).unwrap();
+    fx.leave();
+    remove_unused_once(&fx.dir());
     assert!(fx.files().is_empty());
+}
+
+/// Only what the program makes goes, by name: with a wrong `data_dir`,
+/// `deps/` may be somebody's.
+#[test]
+fn what_the_program_does_not_make_stays() {
+    let fx = Fx::new();
+    let theirs = || {
+        std::fs::create_dir_all(fx.dir().join("vendor/x")).unwrap();
+        for f in ["notes.txt", "graph-01.db", "vendor/x/y"] {
+            std::fs::write(fx.dir().join(f), "theirs").unwrap();
+        }
+    };
+    let names = ["graph-01.db", "notes.txt", "vendor"];
+    // Nothing of ours: nothing is made or changed there.
+    theirs();
+    std::fs::set_permissions(fx.dir(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    remove_unused_once(&fx.dir());
+    assert_eq!(fx.files(), names);
+    assert_eq!(mode_of(&fx.dir()), 0o555);
+    std::fs::set_permissions(fx.dir(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Beside ours, with the setting on and off.
+    fx.publish();
+    fx.leave();
+    assert!(matches!(fx.wake(&fx.host("")), Outcome::Built(_)));
+    assert_eq!(fx.files().len(), 3 + names.len(), "{:?}", fx.files());
+    fx.leave();
+    remove_unused_once(&fx.dir());
+    assert_eq!(fx.files(), names);
+    assert!(fx.dir().join("vendor/x/y").exists());
+}
+
+/// Modes that forbid this user to write do not keep what is left.
+#[test]
+fn a_directory_without_write_permission_goes() {
+    let fx = Fx::new();
+    std::fs::create_dir(fx.dir()).unwrap();
+    fx.leave();
+    for d in ["build/more", "build", ""] {
+        let mode = std::fs::Permissions::from_mode(0o500);
+        std::fs::set_permissions(fx.dir().join(d), mode).unwrap();
+    }
+    remove_unused_once(&fx.dir());
+    assert!(!fx.dir().exists());
 }

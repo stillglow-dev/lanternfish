@@ -510,6 +510,18 @@ fn restore_removes_the_dependency_graph() {
     assert!(ok, "{err}");
     assert!(std::fs::symlink_metadata(&deps).is_err());
 
+    // What is not the program's stays and is named, and that is no failure.
+    fill(&deps);
+    std::fs::write(deps.join("notes.txt"), "x").unwrap();
+    let (ok, err) = run("restore");
+    assert!(ok, "{err}");
+    assert!(
+        err.contains("deps_cleanup_failed") && err.contains("notes.txt"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read_dir(&deps).unwrap().count(), 1);
+    std::fs::remove_dir_all(&deps).unwrap();
+
     // A link: removed, and what it names stays.
     let elsewhere = dir.path().join("elsewhere");
     fill(&elsewhere);
@@ -519,18 +531,16 @@ fn restore_removes_the_dependency_graph() {
     assert!(std::fs::symlink_metadata(&deps).is_err());
     assert!(elsewhere.join("build/out").exists());
 
-    // It cannot be removed (a directory nobody may write): no restore.
+    // It cannot be removed (from a directory nobody may write): no restore.
     // Root may remove it all the same.
     if lanternfish_scm::secfile::Ids::current().euid != 0 {
         use std::os::unix::fs::PermissionsExt;
-        let mode = |m| {
-            std::fs::set_permissions(deps.join("build"), std::fs::Permissions::from_mode(m))
-                .unwrap()
-        };
+        let mode =
+            |m| std::fs::set_permissions(&w.data, std::fs::Permissions::from_mode(m)).unwrap();
         fill(&deps);
-        mode(0o500);
         let store = default_path(&w.data);
         let before = std::fs::read(&store).unwrap();
+        mode(0o500);
         let (ok, err) = run("restore");
         mode(0o700);
         assert!(!ok && err.contains("deps"), "{err}");

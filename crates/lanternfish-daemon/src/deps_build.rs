@@ -23,16 +23,18 @@
 //! only then the older graph goes. [`read_current`] takes anything it does
 //! not expect as "no graph".
 //!
-//! Every wake-up first removes what is neither the lock, nor `CURRENT`, nor
-//! the graph it names: what a killed build left must not hold the disk under
+//! Every wake-up first removes all of these but the lock, `CURRENT` and the
+//! graph it names: what a killed build left must not hold the disk under
 //! `index.disk_floor_gb`, which would stop the index role too. It does so
 //! under the lock only, so never beneath a builder that still writes: that
 //! one is reported at every try, and its files stay where they can be seen.
 //!
 //! `restore`, and the index role with the setting off ([`remove_unused`]),
-//! remove the whole directory: nothing reads it then, it is derived from
-//! source code, and the graph can always be built again. Nothing below a
-//! mount in it is removed.
+//! remove all of it: nothing reads it then, it is derived from source code,
+//! and the graph can always be built again.
+//!
+//! Whatever is removed is one of the names above. Anything else in the
+//! directory is somebody's and stays, as does everything below a mount.
 
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -281,6 +283,7 @@ fn remove_tree(p: &Path) -> Result<()> {
         && r.as_ref()
             .is_err_and(|e| e.kind() == ErrorKind::DirectoryNotEmpty)
     {
+        writable(p);
         let mut below = Ok(());
         for e in std::fs::read_dir(p).with_context(|| format!("listing {}", p.display()))? {
             below = below.and(remove_tree(&e?.path()));
@@ -298,6 +301,34 @@ fn remove_tree(p: &Path) -> Result<()> {
     }
 }
 
+/// Let this user list and change the directory `p`. A failure shows in what
+/// is done there next.
+fn writable(p: &Path) {
+    if let Ok(m) = std::fs::symlink_metadata(p) {
+        let mode = m.permissions().mode() | 0o700;
+        let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode));
+    }
+}
+
+/// The entries of `dir` that the program makes there, by name, less `keep`;
+/// and the names of all others.
+fn entries(dir: &Path, keep: &[&str]) -> Result<(Vec<PathBuf>, Vec<String>)> {
+    let list = || format!("listing {}", dir.display());
+    let (mut ours, mut others) = (Vec::new(), Vec::new());
+    for e in std::fs::read_dir(dir).with_context(list)? {
+        let name = e.with_context(list)?.file_name();
+        let name = name.to_string_lossy();
+        if !([LOCK_FILE, CURRENT_FILE, CURRENT_TMP, OUT_DIR].contains(&&*name)
+            || graph_number(&name).is_some())
+        {
+            others.push(name.into_owned());
+        } else if !keep.contains(&&*name) {
+            ours.push(dir.join(&*name));
+        }
+    }
+    Ok((ours, others))
+}
+
 /// What stays in `deps/` while the graph `cur` is in use.
 fn kept(cur: Option<&Current>) -> Vec<&str> {
     let mut keep = vec![LOCK_FILE];
@@ -305,33 +336,32 @@ fn kept(cur: Option<&Current>) -> Vec<&str> {
     keep
 }
 
-/// Remove everything in `dir` less `keep`; one error names all that could
-/// not be removed.
-fn clear(dir: &Path, keep: &[&str]) -> Result<()> {
-    let list = || format!("listing {}", dir.display());
-    let mut failed = Vec::new();
-    for e in std::fs::read_dir(dir).with_context(list)? {
-        let name = e.with_context(list)?.file_name();
-        if !keep.iter().any(|k| name == *k) {
-            failed.extend(
-                remove_tree(&dir.join(&name))
-                    .err()
-                    .map(|e| format!("{e:#}")),
-            );
-        }
+/// Remove what the program makes in `dir`, less `keep`; one error names all
+/// that could not be removed. Gives the names of what is not the program's.
+fn clear(dir: &Path, keep: &[&str]) -> Result<Vec<String>> {
+    let (ours, others) = entries(dir, keep)?;
+    if !ours.is_empty() {
+        writable(dir);
     }
+    let failed: Vec<String> = ours
+        .iter()
+        .filter_map(|p| remove_tree(p).err())
+        .map(|e| format!("{e:#}"))
+        .collect();
     ensure!(failed.is_empty(), "{}", failed.join("; "));
-    Ok(())
+    Ok(others)
 }
 
-/// Remove `dir` (`data_dir/deps`), whatever it is, durably. A mount point
-/// stays, empty.
+/// Remove `dir` (`data_dir/deps`) durably: a link in its place, or what the
+/// program makes in it and then the directory. What else is in it stays and
+/// is named in the log; a mount point stays, empty.
 pub(crate) fn remove_dir(dir: &Path) -> Result<()> {
     if std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
-        clear(dir, &[])?;
+        let others = clear(dir, &[])?;
+        log_others(dir, &others);
         sync(dir)?;
         match std::fs::remove_dir(dir) {
-            Err(e) if e.kind() == ErrorKind::ResourceBusy => {}
+            Err(e) if !others.is_empty() || e.kind() == ErrorKind::ResourceBusy => {}
             r => r.with_context(|| format!("removing {}", dir.display()))?,
         }
     } else {
@@ -342,7 +372,7 @@ pub(crate) fn remove_dir(dir: &Path) -> Result<()> {
 
 /// [`clear`] all but the lock and, of the graph in use, `CURRENT` and the
 /// graph.
-fn sweep(dir: &Path, cur: Option<&Current>) -> Result<()> {
+fn sweep(dir: &Path, cur: Option<&Current>) -> Result<Vec<String>> {
     clear(dir, &kept(cur))
 }
 
@@ -374,20 +404,24 @@ fn step(_what: &str, _p: &Path) {
 }
 
 /// The lock of a build, released when the file is closed. A second builder
-/// on the same directory is refused, never waited for.
-fn lock_build(dir: &Path) -> Result<File> {
+/// on the same directory is refused, never waited for. Without `create`,
+/// `None` when there is no lock file: then no builder runs.
+fn lock_build(dir: &Path, create: bool) -> Result<Option<File>> {
     let p = dir.join(LOCK_FILE);
-    let f = OpenOptions::new()
+    let f = match OpenOptions::new()
         .read(true)
         .write(true)
-        .create(true)
+        .create(create)
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&p)
-        .with_context(|| format!("opening {}", p.display()))?;
+    {
+        Err(e) if !create && e.kind() == ErrorKind::NotFound => return Ok(None),
+        r => r.with_context(|| format!("opening {}", p.display()))?,
+    };
     match f.try_lock() {
-        Ok(()) => Ok(f),
+        Ok(()) => Ok(Some(f)),
         Err(std::fs::TryLockError::WouldBlock) => {
             bail!("{} is held: another build is running", p.display())
         }
@@ -593,10 +627,11 @@ impl Host {
     ) -> Result<Outcome> {
         let dir = &self.deps_dir;
         private_dir(dir)?;
-        let lock_file = lock_build(dir)?;
+        let lock_file = lock_build(dir, true)?.context("no lock")?;
         let mut cur = read_current(dir);
-        sweep(dir, cur.as_ref())?;
+        let others = sweep(dir, cur.as_ref())?;
         if !self.checked.load(Ordering::SeqCst) {
+            log_others(dir, &others);
             if let Some(c) = &cur
                 && !self.intact(c, stop)?
             {
@@ -693,6 +728,18 @@ fn log_not_removed(e: &anyhow::Error) {
         "deps_cleanup_failed",
         &[("error", Value::from(format!("{e:#}")))],
     );
+}
+
+/// Names what in `dir` is not the program's.
+fn log_others(dir: &Path, names: &[String]) {
+    if !names.is_empty() {
+        let some = names[..names.len().min(5)].join(", ");
+        log_not_removed(&anyhow::anyhow!(
+            "{}: {} entries that lanternfish does not make stay: {some}",
+            dir.display(),
+            names.len()
+        ));
+    }
 }
 
 fn unix_s(t: SystemTime) -> Option<u64> {
@@ -849,16 +896,16 @@ pub fn run_loop(host: &Host, timing: &Timing, signal: &Signal, status: &Mutex<De
     }
 }
 
-/// With the setting off: remove `dir` (`data_dir/deps`) as a whole, tried
-/// again until it is gone or [`Signal::stop`].
+/// With the setting off: [`remove_dir`], tried again until nothing of the
+/// program is left or [`Signal::stop`].
 pub fn remove_unused(dir: &Path, timing: &Timing, signal: &Signal) {
     let mut failures = 0u32;
     let mut not_before = None;
     while signal.wait(not_before) {
         // A link in its place is removed, not locked through.
         let real = std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir());
-        let lock_file = real.then(|| lock_build(dir)).transpose();
-        let Err(e) = lock_file.and_then(|_held| remove_dir(dir)) else {
+        let held = real.then(|| lock_build(dir, false)).transpose();
+        let Err(e) = held.and_then(|_held| remove_dir(dir)) else {
             return;
         };
         log_not_removed(&e);
