@@ -711,6 +711,10 @@
             "minimum": 0,
             "type": "integer"
           },
+          "query_note": {
+            "description": "a note on the query as written: it holds U+FFFD, the character shown in place of a byte that is not valid UTF-8",
+            "type": "string"
+          },
           "rank": {
             "description": "ranked answers only",
             "type": "object"
