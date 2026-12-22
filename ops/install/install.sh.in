@@ -279,7 +279,8 @@ EOF
   # The rule for all of it: what this run is about to do is noted before
   # the act, and that it is over only after the act (and after what is to
   # be said of it), so that a signal in between finds it.
-  lf_tmp='' lf_stages='' lf_stage='' lf_new=''
+  # Each directory it makes has its own variable (see lf_mktemp).
+  lf_tmp='' lf_stage_c='' lf_stage_q='' lf_stage_b=''
   lf_phase=prepare lf_placed=''
   lf_btag='' lf_probe='' lf_in_build=0 lf_built=0 lf_iid='' lf_gone='' lf_after=''
   lf_base_before='' lf_pulling=0 lf_sig='' lf_bg_left=0
@@ -291,7 +292,10 @@ EOF
   # shell also writes there that a signal ended docker, and runs the trap
   # for PIPE before the one for TERM: an exit here would hide the TERM.
   trap 'lf_pipe=1' PIPE
-  lf_tmp=$(mktemp -d "${TMPDIR:-/tmp}/lanternfish-install.XXXXXXXX") ||
+  lf_tmpdir=${TMPDIR:-/tmp}
+  # (a path that begins with - would be read as an option)
+  case "$lf_tmpdir" in -*) lf_tmpdir=./$lf_tmpdir ;; esac
+  lf_tmp=$(lf_mktemp "$lf_tmpdir/lanternfish-install") ||
     lf_die "could not make a temporary directory"
   [ -d "$lf_tmp" ] && [ ! -L "$lf_tmp" ] || lf_die "temporary directory is not a directory: $lf_tmp"
   chmod 700 "$lf_tmp" || lf_die "chmod 700 $lf_tmp failed"
@@ -320,7 +324,7 @@ EOF
   if [ "$lf_need_client" = 1 ]; then
     lf_get "$lf_archive"
     lf_check_listing "$lf_tmp/$lf_archive" "$lf_top"
-    lf_extract "$lf_tmp/$lf_archive" "$lf_top" "$lf_tmp" client
+    lf_extract "$lf_tmp/$lf_archive" "$lf_top" "$lf_tmp/client" client
   fi
   if [ "$lf_try" = 1 ]; then
     lf_need_qs=1
@@ -332,13 +336,13 @@ EOF
     if [ "$lf_need_qs" = 1 ]; then
       lf_get "$lf_qarchive"
       lf_check_listing "$lf_tmp/$lf_qarchive" "$lf_qtop"
-      lf_extract "$lf_tmp/$lf_qarchive" "$lf_qtop" "$lf_tmp" quickstart
+      lf_extract "$lf_tmp/$lf_qarchive" "$lf_qtop" "$lf_tmp/quickstart" quickstart
     fi
     if [ "$lf_need_build" = 1 ]; then
       lf_get "$lf_sarchive"
       lf_check_listing "$lf_tmp/$lf_sarchive" "$lf_stop"
-      lf_extract "$lf_tmp/$lf_sarchive" "$lf_stop" "$lf_tmp" server
-      lf_sdir=$lf_stage/$lf_stop
+      lf_extract "$lf_tmp/$lf_sarchive" "$lf_stop" "$lf_tmp/server" server
+      lf_sdir=$lf_tmp/server/$lf_stop
     fi
   fi
   lf_say "every download is verified"
@@ -360,36 +364,40 @@ EOF
 
   # ---- install --------------------------------------------------------------
   lf_phase=install
+  mkdir -p "$lf_root" || lf_die "could not create $lf_root"
+  mkdir -p "$lf_bin_dir" || lf_die "could not create $lf_bin_dir"
+  lf_remove_stale "$lf_root/.staging"
+  lf_remove_stale "$lf_bin_dir/.lanternfish-install"
+  lf_stage_c=$(lf_mktemp "$lf_root/.staging.$$") || lf_die "could not make a staging directory in $lf_root"
+  lf_stage_b=$(lf_mktemp "$lf_bin_dir/.lanternfish-install.$$") || lf_die "could not make a staging directory in $lf_bin_dir"
   if [ "$lf_need_client" = 1 ]; then
-    mkdir -p "$lf_root" || lf_die "could not create $lf_root"
-    lf_remove_stale "$lf_root"
-    lf_extract "$lf_tmp/$lf_archive" "$lf_top" "$lf_root" client
+    lf_extract "$lf_tmp/$lf_archive" "$lf_top" "$lf_stage_c/new" client
     lf_intend client "$lf_dest"
-    mv "$lf_stage/$lf_top" "$lf_dest" || lf_die "could not move the release into $lf_dest"
+    mv "$lf_stage_c/new/$lf_top" "$lf_dest" || lf_die "could not move the release into $lf_dest"
     lf_say "installed     $lf_dest"
   else
     lf_say "the client $LF_VERSION is already installed in $lf_dest"
   fi
   if [ "$lf_need_links" = 1 ]; then
-    mkdir -p "$lf_bin_dir" || lf_die "could not create $lf_bin_dir"
     for lf_b in $lf_bins; do
       lf_place_link "$lf_dest/bin/$lf_b" "$lf_bin_dir/$lf_b"
     done
   fi
-  lf_put_current "$lf_root"
+  lf_put_current "$lf_root" "$lf_stage_c"
 
   if [ "$lf_try" = 1 ]; then
+    mkdir -p "$lf_qroot" || lf_die "could not create $lf_qroot"
+    lf_remove_stale "$lf_qroot/.staging"
+    lf_stage_q=$(lf_mktemp "$lf_qroot/.staging.$$") || lf_die "could not make a staging directory in $lf_qroot"
     if [ "$lf_need_qs" = 1 ]; then
-      mkdir -p "$lf_qroot" || lf_die "could not create $lf_qroot"
-      lf_remove_stale "$lf_qroot"
-      lf_extract "$lf_tmp/$lf_qarchive" "$lf_qtop" "$lf_qroot" quickstart
+      lf_extract "$lf_tmp/$lf_qarchive" "$lf_qtop" "$lf_stage_q/new" quickstart
       lf_intend quickstart "$lf_qdest"
-      mv "$lf_stage/$lf_qtop" "$lf_qdest" || lf_die "could not move the quick start into $lf_qdest"
+      mv "$lf_stage_q/new/$lf_qtop" "$lf_qdest" || lf_die "could not move the quick start into $lf_qdest"
       lf_say "installed     $lf_qdest"
     else
       lf_say "the quick start $LF_VERSION is already installed in $lf_qdest"
     fi
-    lf_put_current "$lf_qroot"
+    lf_put_current "$lf_qroot" "$lf_stage_q"
     lf_write_wrapper
   fi
 
@@ -1113,7 +1121,9 @@ lf_find_builder() {
     trap 'rm -rf "$lf_dk_bxcfg"; exit 130' INT
     trap 'rm -rf "$lf_dk_bxcfg"; exit 143' TERM
     trap 'rm -rf "$lf_dk_bxcfg"; exit 129' HUP
-    lf_dk_bxcfg=$(mktemp -d "${TMPDIR:-/tmp}/lanternfish-buildx.XXXXXXXX") ||
+    lf_tmpdir=${TMPDIR:-/tmp}
+    case "$lf_tmpdir" in -*) lf_tmpdir=./$lf_tmpdir ;; esac
+    lf_dk_bxcfg=$(lf_mktemp "$lf_tmpdir/lanternfish-buildx") ||
       lf_die "could not make a temporary directory; nothing was downloaded"
     lf_bdriver=$(lf_dk buildx inspect "$lf_ctxname" 2>/dev/null </dev/null | awk '$1 == "Driver:" { print $2; exit }') || lf_bdriver=''
     rm -rf "$lf_dk_bxcfg"
@@ -1411,26 +1421,27 @@ lf_check_listing() {
   lf_say "ok: archive listing ($(wc -l <"$lf_tmp/listing" | tr -d ' ') entries) is plain files under $2/"
 }
 
-# Extract archive $1 (top directory $2) into a new staging directory in
-# $3, check the tree (kind $4: client, quickstart or server) and set the
-# modes (the server archive's are set in the build context instead).
-# Sets lf_stage.
+# A new directory of this run's own, $1.<random>, noted by the assignment of
+# its path.
+lf_mktemp() { mktemp -d "$1.XXXXXXXX"; }
+
+# Extract archive $1 (top directory $2) into the new directory $3, check the
+# tree (kind $4: client, quickstart or server) and set the modes (the server
+# archive's are set in the build context instead).
 lf_extract() {
-  lf_stage=$(mktemp -d "$3/.staging.XXXXXXXX") || lf_die "could not make a staging directory in $3"
-  lf_stages="$lf_stages
-$lf_stage"
-  tar -xzf "$1" -C "$lf_stage" </dev/null || lf_die "extraction of $(basename "$1") failed"
-  [ -d "$lf_stage/$2" ] && [ ! -L "$lf_stage/$2" ] || lf_die "$(basename "$1") has no $2 directory"
-  lf_odd=$(find "$lf_stage" ! -type f ! -type d -print | sed -n '1p')
+  mkdir "$3" || lf_die "could not make the directory $3"
+  tar -xzf "$1" -C "$3" </dev/null || lf_die "extraction of $(basename "$1") failed"
+  [ -d "$3/$2" ] && [ ! -L "$3/$2" ] || lf_die "$(basename "$1") has no $2 directory"
+  lf_odd=$(find "$3" ! -type f ! -type d -print | sed -n '1p')
   [ -z "$lf_odd" ] || lf_die "$(basename "$1") holds a link or special file: $lf_odd"
   if [ "$4" = server ]; then
     # Only what the image build needs is checked and used: the Dockerfile
     # (stamped with this version, its commit and the pinned base) and the
     # files it copies.
     for lf_f in Dockerfile lanternfish-daemon lanternfish gitconfig LICENSE NOTICE THIRD-PARTY-LICENSES.md THIRD-PARTY-LICENSE-TEXTS.txt; do
-      [ -f "$lf_stage/$2/$lf_f" ] || lf_die "the server archive has no $lf_f; nothing installed"
+      [ -f "$3/$2/$lf_f" ] || lf_die "the server archive has no $lf_f; nothing installed"
     done
-    lf_df=$lf_stage/$2/Dockerfile
+    lf_df=$3/$2/Dockerfile
     [ "$(grep -cxF "ARG LF_VERSION=$LF_VERSION" "$lf_df")" = 1 ] && [ "$(grep -c '^ARG LF_VERSION=' "$lf_df")" = 1 ] ||
       lf_die "the server archive's Dockerfile is not stamped with version $LF_VERSION; nothing installed"
     # Instructions are case-insensitive and may be indented: every FROM and
@@ -1450,28 +1461,32 @@ $lf_stage"
     [ "$(grep -c '^ARG SOURCE_DATE_EPOCH=' "$lf_df")" = 1 ] || lf_die "the server archive's Dockerfile names no source date; nothing installed"
   elif [ "$4" = client ]; then
     for lf_b in $lf_bins; do
-      [ -f "$lf_stage/$2/bin/$lf_b" ] || lf_die "the client archive has no bin/$lf_b"
+      [ -f "$3/$2/bin/$lf_b" ] || lf_die "the client archive has no bin/$lf_b"
     done
-    chmod 755 "$lf_stage/$2" "$lf_stage/$2/bin" || lf_die "chmod failed"
+    chmod 755 "$3/$2" "$3/$2/bin" || lf_die "chmod failed"
     for lf_b in $lf_bins; do
-      chmod 755 "$lf_stage/$2/bin/$lf_b" || lf_die "chmod $lf_b failed"
+      chmod 755 "$3/$2/bin/$lf_b" || lf_die "chmod $lf_b failed"
     done
   else
     for lf_f in quickstart.sh compose.yaml; do
-      [ -f "$lf_stage/$2/$lf_f" ] || lf_die "the quick-start archive has no $lf_f"
+      [ -f "$3/$2/$lf_f" ] || lf_die "the quick-start archive has no $lf_f"
     done
-    [ "$(grep -c "^LF_VERSION_DEFAULT=\"$LF_VERSION\"\$" "$lf_stage/$2/quickstart.sh")" = 1 ] ||
+    [ "$(grep -c "^LF_VERSION_DEFAULT=\"$LF_VERSION\"\$" "$3/$2/quickstart.sh")" = 1 ] ||
       lf_die "quickstart.sh in the quick-start archive is not stamped with version $LF_VERSION; nothing installed"
-    chmod 755 "$lf_stage/$2" "$lf_stage/$2/quickstart.sh" || lf_die "chmod failed"
+    chmod 755 "$3/$2" "$3/$2/quickstart.sh" || lf_die "chmod failed"
   fi
 }
 
-# Staging directories an interrupted run left behind (ours by name).
+# Directories an interrupted run left behind ($1.*, ours by name), but not
+# those of a run still going: the name holds its process id.
 lf_remove_stale() {
-  for lf_s in "$1"/.staging.*; do
+  for lf_s in "$1".*; do
     [ -d "$lf_s" ] && [ ! -L "$lf_s" ] || continue
-    case "$lf_stages" in
-      *"$lf_s"*) continue ;;
+    lf_p=${lf_s#"$1".}
+    lf_p=${lf_p%%.*}
+    case "$lf_p" in
+      '' | *[!0-9]*) ;;
+      *) ! kill -0 "$lf_p" 2>/dev/null || continue ;;
     esac
     rm -rf "$lf_s" && lf_say "removed $lf_s (left by an interrupted run)"
   done
@@ -1702,31 +1717,21 @@ lf_cleanup() {
   lf_dk_cap=''
   # No docker from here: a further signal is ignored, by rm too.
   trap '' INT TERM HUP
-  rm -rf "$lf_tmp"
-  # (the temporary copy of a link, of current or of the wrapper)
-  [ -z "${lf_new:-}" ] || rm -f "$lf_new"
-  # (lf_stage: made, and perhaps not in lf_stages yet)
-  for lf_s in $lf_stages ${lf_stage:-}; do
-    rm -rf "$lf_s"
-  done
+  rm -rf "$lf_tmp" "$lf_stage_c" "$lf_stage_q" "$lf_stage_b"
 }
 
-# A link $2 -> $1, placed by one rename.
+# A link $2 -> $1, placed by one rename from this run's own directory.
 lf_place_link() {
-  lf_new=${2%/*}/.${2##*/}.lanternfish-new
-  rm -f "$lf_new"
-  ln -s "$1" "$lf_new" || lf_die "could not create a link in ${2%/*}"
+  ln -s "$1" "$lf_stage_b/${2##*/}" || lf_die "could not create a link in ${2%/*}"
   lf_intend link "$2"
-  mv -f "$lf_new" "$2" || lf_die "could not place the link $2"
+  mv -f "$lf_stage_b/${2##*/}" "$2" || lf_die "could not place the link $2"
   lf_say "linked        $2 -> $1"
 }
 
-# A plain file, not a link: mv onto a link to a directory would move
-# into that directory instead of replacing the link.
+# $1/current, made in $2. A plain file, not a link: mv onto a link to a
+# directory would move into that directory instead of replacing the link.
 lf_put_current() {
-  lf_new=$1/.current.new
-  rm -f "$lf_new"
-  printf '%s\n' "$LF_VERSION" >"$lf_new" && mv -f "$lf_new" "$1/current" ||
+  printf '%s\n' "$LF_VERSION" >"$2/current" && mv -f "$2/current" "$1/current" ||
     lf_die "could not record the current version in $1"
 }
 
@@ -1767,9 +1772,7 @@ lf_shq() {
 }
 
 lf_write_wrapper() {
-  lf_new=$lf_bin_dir/.lanternfish-quickstart.lanternfish-new
-  mkdir -p "$lf_bin_dir" || lf_die "could not create $lf_bin_dir"
-  rm -f "$lf_new"
+  lf_new=$lf_stage_b/lanternfish-quickstart
   {
     printf '#!/bin/sh\n'
     printf '%s\n' "$LF_WRAPPER_MARK"
@@ -2155,6 +2158,7 @@ LF_EOF
   elif [ -e "$lf_wrapper" ] || [ -L "$lf_wrapper" ]; then
     lf_say "left $lf_wrapper: this installer did not write it"
   fi
+  [ "$lf_dry_run" = 1 ] || lf_remove_stale "$lf_bin_dir/.lanternfish-install"
   lf_versions=''
   if [ -d "$lf_qroot" ] && [ ! -L "$lf_qroot" ]; then
     for lf_v in "$lf_qroot"/*; do

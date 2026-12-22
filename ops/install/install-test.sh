@@ -881,8 +881,8 @@ layer() {
     . "$1" || exit 9
     IFS="
 "
-    LF_VERSION=$2 lf_bins=lfrg lf_stages="" lf_tmp=$3
-    "$4" "$5" "$6" "$3" client
+    LF_VERSION=$2 lf_bins=lfrg lf_tmp=$3
+    "$4" "$5" "$6" "$3/new" client
     echo "layer passed"' lf-layer "$TMP/s/lib.sh" "$V" "$d" "$1" "$2" "$3" 2>&1 </dev/null)" && rc=0 || rc=$?
 }
 nothing() { # nothing under $H but what the test put there
@@ -1079,11 +1079,27 @@ suite_install() {
   check "[$SH] client uninstall" 0 "$rc" "$out" "removed $H/$SHARE/client"
   truth "[$SH] client uninstall: link and files gone" "$([ ! -e "$H/.local/bin/lfrg" ] && [ ! -L "$H/.local/bin/lfrg" ] && [ ! -e "$H/$SHARE/client" ]; echo $?)"
   # stale leftovers of an interrupted run do not block
-  newhome; mkdir -p "$H/$SHARE/client/.staging.old1/x" "$H/.local/bin"
-  ln -s /nonexistent "$H/.local/bin/.lfrg.lanternfish-new"
+  # (no process has the id 999999999)
+  newhome; mkdir -p "$H/$SHARE/client/.staging.old1/x" "$H/$SHARE/client/.staging.999999999.x" "$H/.local/bin/.lanternfish-install.999999999.x"
   inst good
   check "[$SH] leftovers of an interrupted run: install proceeds" 0 "$rc" "$out" "linked"
-  truth "[$SH] leftovers: the old staging directory is removed" "$([ ! -e "$H/$SHARE/client/.staging.old1" ]; echo $?)"
+  truth "[$SH] leftovers: the old staging directory is removed" "$([ -z "$(ls -d "$H/$SHARE/client"/.staging.* "$H/.local/bin"/.lanternfish-install.* 2>/dev/null)" ]; echo $?)"
+  mkdir -p "$H/.local/bin/.lanternfish-install.999999999.x"
+  inst good --uninstall
+  check "[$SH] leftovers: --uninstall removes the one beside the links too" 0 "$rc" "$(ls -A "$H/.local/bin")$out" "^lanternfish-install: removed $H/.local/bin/.lanternfish-install.999999999.x"
+  truth "[$SH] ... and leaves nothing there" "$([ -z "$(ls -A "$H/.local/bin")" ]; echo $?)"
+  # paths with a newline, a leading '-' or a '*': none is split, read as an
+  # option or expanded, and nothing but this run's own is removed
+  mkdir -p "$TMP/nl/keep/d" "$TMP/nl/keep"$'\n'"y" "$TMP/cwd/-t"; : >"$TMP/nl/keep/f"
+  for x in "$TMP/nl/keep"$'\n'"y" -t; do
+    for a in "" "--try $REPOS"; do
+      newhome; XENV=("TMPDIR=$x"); inst good $a; XENV=()
+      check "[$SH] TMPDIR ${x##*/} ($a): installs" 0 "$rc" "$out" "^lanternfish-install: done"
+      truth "[$SH] ... what the path's first line names is still there, and nothing of the installer's is" \
+        "$([ -f "$TMP/nl/keep/f" ] && [ -d "$TMP/nl/keep/d" ] && [ -z "$(cd "$TMP/cwd" && ls -A "./${x#/}" "$x/" 2>/dev/null | grep lanternfish)" ]; echo $?)"
+      mkdir -p "$TMP/nl/keep/d"; : >"$TMP/nl/keep/f"
+    done
+  done
   mkdir -p "$TMP/nl/r/.git" "$TMP/nl/r"$'\n'"/.git"; ln -sfn "$TMP/nl/r"$'\n' "$TMP/nl/link"
   newhome; inst good --try "$TMP/nl/link"
   check "[$SH] --try DIR, a link to a directory whose name ends in a newline: refused, not cut short" 1 "$rc" "$out" "holds a control character"
@@ -2268,38 +2284,76 @@ suite_signals() {
   pstruth "[$SH] ... and that process is left alone" "$(kill -0 "$o" 2>/dev/null; echo $?)"
   kill -KILL "$o" "$(cat "$(E)/cli")" "$(cat "$(E)/plugin")" 2>/dev/null || true
   wait "$o" 2>/dev/null || true
-  # a signal just after a temporary directory is made (the script sends it
-  # to itself there): the directory is removed
-  for x in 'lf_dk_bxcfg=$(mktemp' 'lf_tmp=$(mktemp' 'lf_stage=$(mktemp'; do
-    awk -v k="$x" 'function sg() { print (k ~ /stage/ ? "[ \"$3\" != \"$lf_root\" ] || " : "") "kill -TERM \"$$\"" }
-      { print } p { p = 0; sg() } index($0, k) { c++; if (/\|\|$/) p = 1; else sg() }
-      END { exit c != 1 }' "$TMP/s/good.sh" >"$TMP/s/tmpd.sh" && rc=0 || rc=$?
-    truth "[$SH] (the script that stops itself is made: $x)" "$rc"
+  # variant NAME KEY WHERE TEXT: NAME.sh is good.sh with the line TEXT before
+  # or after its one line that holds KEY (after a statement cut by || at the
+  # line's end: after the next line)
+  variant() {
+    KEY="$2" TEXT="$4" awk -v w="$3" 'BEGIN { k = ENVIRON["KEY"]; t = ENVIRON["TEXT"] }
+      { i = index($0, k); if (i && w == "before") print t; print }
+      p { p = 0; print t } i { c++; if (w == "after") { if (/\|\|$/) p = 1; else print t } }
+      END { exit c != 1 }' "$TMP/s/good.sh" >"$TMP/s/$1.sh" && rc=0 || rc=$?
+    truth "[$SH] (the script $1 is made: $2)" "$rc"
+  }
+  # HOLD: the script waits there (at.held) until at.go is there
+  local HOLD=": >\"$TMP/at.held\"; while [ ! -e \"$TMP/at.go\" ]; do sleep 0.1; done"
+  clean() { # nothing of the installer's own left: temporary, or beside what it installs
+    [ -z "$(ls -A "$TMP/t")" ] && [ -z "$(find "$H" -name '.staging.*' -o -name '.lanternfish-install.*' -o -name '*.lanternfish-new' -o -name '.current.new')" ]
+  }
+  # a signal just after a directory is made (the script sends it to itself
+  # there): the directory is removed
+  for x in 'lf_dk_bxcfg=$(lf_mktemp' 'lf_tmp=$(lf_mktemp' 'lf_stage_c=$(lf_mktemp' 'lf_stage_b=$(lf_mktemp' 'lf_stage_q=$(lf_mktemp'; do
+    variant tmpd "$x" after 'kill -TERM "$$"'
     bgi tmpd alone
     wait "$n" && rc=0 || rc=$?
-    truth "[$SH] TERM just after $x...: exit $rc (wanted 143), and the directory is removed" \
-      "$([ "$rc" = 143 ] && [ -z "$(ls -A "$TMP/t")" ] && [ -z "$(find "$H" -name '.staging.*')" ]; echo $?)"
+    truth "[$SH] TERM just after $x...: exit $rc (wanted 143), and the directory is removed" "$([ "$rc" = 143 ] && clean; echo $?)"
     rm -rf "$TMP/t"/lanternfish-*
   done
-  # the same just after a temporary copy of a link or of the wrapper is made
-  for x in 'ln -s "$1" "' '} >"$lf_new" ||'; do
-    awk -v k="$x" '{ print } index($0, k) { c++; print "kill -TERM \"$$\"" } END { exit c != 1 }' "$TMP/s/good.sh" >"$TMP/s/copy.sh" && rc=0 || rc=$?
-    truth "[$SH] (the script that stops itself is made: $x)" "$rc"
-    bgi copy alone
-    wait "$n" && rc=0 || rc=$?
-    truth "[$SH] TERM just after $x...: exit $rc (wanted 143), and the copy is removed" \
-      "$([ "$rc" = 143 ] && [ -d "$H/.local/bin" ] && [ -z "$(find "$H/.local" -name '.*.lanternfish-new')" ]; echo $?)"
+  # any signal just after a copy to be renamed into place is made (of a
+  # link, of the wrapper, of current): the copy is removed
+  for x in "TERM 143" "INT 130" "HUP 129"; do
+    read -r s w <<<"$x"
+    for k in 'ln -s "$1" "' '} >"$lf_new" ||' 'lf_put_current() {'; do
+      l="kill -$s \"\$\$\""
+      [ "$k" != 'lf_put_current() {' ] || l="mv() { kill -$s \"\$\$\"; command mv \"\$@\"; }"
+      variant copy "$k" after "$l"
+      bgi copy alone
+      wait "$n" && rc=0 || rc=$?
+      truth "[$SH] $s just after $k...: exit $rc (wanted $w), and the copy is removed" "$([ "$rc" = "$w" ] && [ -d "$H/.local/bin" ] && clean; echo $?)"
+    done
+    # one at each rm -rf at the end of the cleanup: the run was done, and the
+    # cleanup removes everything all the same
+    variant rmsig 'lf_cleanup() {' after "rm() { if [ \"\$1\" = -rf ]; then /bin/sh -c 'kill -$s \"\$\$\"; exec rm \"\$@\"' rm \"\$@\"; else command rm \"\$@\"; fi; }"
+    for k in rmsig; do
+      bgi "$k" alone
+      wait "$n" && rc=0 || rc=$?
+      truth "[$SH] $s in the cleanup ($k): exit $rc (wanted 0), nothing is left" "$([ "$rc" = 0 ] && clean; echo $?)"
+      rm -rf "$TMP/t"/lanternfish-*
+    done
   done
-  # a signal while the cleanup removes the directories (each rm -rf there
-  # sends one to itself first) does not stop that
-  awk '{ print } /^lf_cleanup\(\) \{$/ { c++
-    print "rm() { if [ \"$1\" = -rf ]; then /bin/sh -c \047kill -TERM \"$$\"; exec rm \"$@\"\047 rm \"$@\"; else command rm \"$@\"; fi; }" }
-    END { exit c != 1 }' "$TMP/s/good.sh" >"$TMP/s/rmsig.sh" && rc=0 || rc=$?
-  truth "[$SH] (the script whose last removals get a signal is made)" "$rc"
-  bgi rmsig alone
+  # two runs at a time in one home: neither removes what the other is
+  # making. The first is held as it puts current in place, or just before
+  # it puts the client in place; the second runs from start to end meanwhile
+  rm -f "$TMP/at.held" "$TMP/at.go"
+  variant two 'lf_put_current() {' after "mv() { $HOLD; command mv \"\$@\"; }"
+  bgi two alone
+  await test -e "$TMP/at.held" || true
+  inst good --bin-dir "$H/other"
+  check "[$SH] a second run while the first puts current in place: it ends well" 0 "$rc" "$out" "^lanternfish-install: done"
+  : >"$TMP/at.go"
   wait "$n" && rc=0 || rc=$?
-  truth "[$SH] TERM while the temporary directory is removed: it is removed all the same (exit $rc)" "$([ "$rc" = 0 ] && [ -z "$(ls -A "$TMP/t")" ]; echo $?)"
-  rm -rf "$TMP/t"/lanternfish-*
+  check "[$SH] ... and so does the first" 0 "$rc" "$(cat "$TMP/int.out")" "^lanternfish-install: done"
+  truth "[$SH] ... nothing is left" "$(clean; echo $?)"
+  rm -f "$TMP/at.held" "$TMP/at.go"
+  variant two 'lf_intend client "$lf_dest"' before "$HOLD"
+  bgi two alone
+  await test -e "$TMP/at.held" || true
+  inst good
+  check "[$SH] a second run while the first unpacks the client: it ends well" 0 "$rc" "$out" "^lanternfish-install: done"
+  truth "[$SH] ... and has left the first one's staging directory alone" "$(ls "$H/$SHARE/client"/.staging.*/* >/dev/null 2>&1; echo $?)"
+  sgn TERM
+  : >"$TMP/at.go"
+  wait "$n" && rc=0 || rc=$?
+  truth "[$SH] ... which the first removes itself (exit $rc, wanted 143)" "$([ "$rc" = 143 ] && clean; echo $?)"
   # --- the output is gone when the signal comes: the cleanup is done all
   # the same, and the exit status is the signal's. KIND SIG: pipe (its
   # reader has ended, as tee does at a Ctrl-C), full (a full disk; where
