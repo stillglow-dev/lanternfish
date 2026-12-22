@@ -4,8 +4,9 @@
 //! and with no lockfile the indirect set is not in the source at all. An
 //! answer that was asked to count indirect packages then says so: one
 //! `indirect_not_read` entry in `skipped[]` with `complete: false`, from
-//! `lf_deps_dependents` (`include_transitive`), `lf_deps_resolved_versions`
-//! and `lf_deps_build_facts` (`include_lock_only`).
+//! `lf_deps_dependents` and `lf_deps_dependencies` (`include_transitive`),
+//! `lf_deps_resolved_versions` and `lf_deps_build_facts`
+//! (`include_lock_only`).
 //!
 //! One small repository per case, so every rule is read alone, by a
 //! caller who sees that repository only. The hidden-equals-absent tests
@@ -1052,6 +1053,10 @@ fn hidden_repositories_and_refs_read_as_absent() {
     for (repo, c, ..) in CASES {
         calls.extend(asking(repo, c));
         calls.push((
+            "lf_deps_dependencies",
+            json!({"repo": repo, "include_transitive": true, "include_nonprimary": true}),
+        ));
+        calls.push((
             "lf_deps_build_facts",
             json!({"repo": repo, "include_lock_only": true, "include_nonprimary": true}),
         ));
@@ -1106,9 +1111,48 @@ fn the_tool_texts_say_what_is_not_covered() {
     };
     for n in [
         "lf_deps_dependents",
+        "lf_deps_dependencies",
         "lf_deps_build_facts",
         "lf_deps_resolved_versions",
     ] {
         assert!(text(n).contains("indirect_not_read"), "{n}");
     }
+}
+
+/// `lf_deps_dependencies` with `include_transitive` counts the modules of
+/// the repository it lists, whatever their ecosystem.
+#[test]
+fn dependencies_counts_the_modules_of_the_repo() {
+    for (repo, _, _, want) in CASES {
+        let rule = format!("{repo}@refs/heads/main");
+        let core = restricted("u", &[&rule], Arm::Deps);
+        let ask = |a: Value| answer(&core, "u", "lf_deps_dependencies", &a);
+        let a = ask(json!({"repo": repo, "include_transitive": true}));
+        eprintln!("{repo}: {a}");
+        match (*repo, *want) {
+            // Its Cargo module too.
+            ("n/multi", _) => assert_disclosed(&a, 3, 2),
+            (_, Read | Nothing) => assert_complete(&a),
+            (_, Unread { modules, locked }) => assert_disclosed(&a, modules, locked),
+        }
+        assert_complete(&ask(json!({"repo": repo})));
+        assert_complete(&ask(json!({"repo": repo, "include_transitive": false})));
+    }
+    // Every ref of the repository the caller sees, and no other repository.
+    let core = restricted("u", &["n/*"], Arm::Deps);
+    let a = answer(
+        &core,
+        "u",
+        "lf_deps_dependencies",
+        &json!({"repo": "n/npm", "include_transitive": true}),
+    );
+    assert_disclosed(&a, 3, 1);
+    let old = restricted("u", &["n/npm"], Arm::Deps1);
+    let a = answer(
+        &old,
+        "u",
+        "lf_deps_dependencies",
+        &json!({"repo": "n/npm", "include_transitive": true}),
+    );
+    assert_complete(&a);
 }

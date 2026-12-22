@@ -112,7 +112,7 @@ not_published are not inherited, and unknown is not settled (never read it \
 as absent). The graph is static: confirm with read_file or search_code when \
 it matters.";
 
-/// What the three tools that can list indirect packages say about the ones
+/// What the four tools that can list indirect packages say about the ones
 /// the graph does not hold ([`indirect_skip`]).
 const INDIRECT_TEXT: &str = "Indirect packages (pulled in by another package) are held only for \
 Go (go 1.17+), uv, poetry and compiled requirements files, NuGet lockfiles and Gradle lockfiles, \
@@ -236,13 +236,15 @@ pub fn definitions() -> Vec<Value> {
                  the published artifact keeps them; do not treat differs/unchecked edges as \
                  confirmed dependencies. resolved is the statically resolved build version \
                  (range: the build tool picks within it; unresolved: says why). \
-                 Default limit {DEFAULT_LIMIT}.\nExamples:\n\
+                 {INDIRECT_TEXT} Default limit {DEFAULT_LIMIT}.\nExamples:\n\
                  {{\"repo\": \"host/acme/api\"}}\n\
                  {{\"repo\": \"host/acme/api\", \"include_internal\": true, \"limit\": 100}}"
             ),
             with(
                 json!({
                     "repo": repo,
+                    "include_transitive": {"type": "boolean", "default": false,
+                        "description": "also list the indirect packages the graph holds (see indirect_not_read)"},
                     "include_internal": {"type": "boolean", "default": false,
                         "description": "also list same-repo edges"},
                 }),
@@ -1042,8 +1044,26 @@ pub(crate) fn graph(
             let id = ctx.repo_name(&repo).to_string();
             let vis = visible(ctx);
             from_graph = true;
-            let out =
-                db.with(|conn| query::dependencies(conn, &id, &f, &vis).map_err(graph_err(&id)))?;
+            let refs: HashSet<(String, String)> = ctx
+                .visible_refs(&repo)
+                .iter()
+                .map(|rf| (id.clone(), ctx.ref_name(rf).1.to_string()))
+                .collect();
+            let (out, short) = db.with(|conn| {
+                let out = query::dependencies(conn, &id, &f, &vis).map_err(graph_err(&id))?;
+                let q = indirect::Query {
+                    refs: Some(&refs),
+                    include_nonprimary: f.include_nonprimary,
+                    ..Default::default()
+                };
+                let short = match f.include_transitive {
+                    true => indirect_skip(core, conn, &q, &vis, None)?,
+                    false => None,
+                };
+                Ok((out, short))
+            })?;
+            incomplete |= short.is_some();
+            skipped.extend(short);
             let t = out.truncated;
             (to_value(&out)?, t, false, &["results"], owned)
         }
