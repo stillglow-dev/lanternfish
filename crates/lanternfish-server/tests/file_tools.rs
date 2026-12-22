@@ -2401,3 +2401,33 @@ fn a_wildcard_glob_counts_a_double_byte_path() {
     assert!(!repos("matched").contains(&"h/raw".to_string()), "{env}");
     assert!(repos("unknown").contains(&"h/raw".to_string()), "{env}");
 }
+
+/// `glob` cut by `k` and then by the response size names both.
+#[test]
+fn glob_names_the_k_cut_under_a_cap_cut() {
+    let f = fixture();
+    let c = |response_bytes| {
+        core(
+            &f.full.snap,
+            Arc::new(AllVisible::new(clock().now())),
+            Budgets {
+                response_bytes,
+                ..Budgets::default()
+            },
+        )
+    };
+    let a = json!({"pattern": "**", "refs": ["refs/**"], "k": 5});
+    let v = call(&c(400), "alice", "glob", &a);
+    let e = ok(&v);
+    assert!(e["results"].as_array().unwrap().len() < 5, "{v}");
+    assert_eq!(e["truncation_reason"]["kind"], "cap", "{v}");
+    assert_eq!(e["truncation_reason"]["also"], json!(["k_limit"]), "{v}");
+    // One cut: no `also`.
+    let v = call(&c(256 << 10), "alice", "glob", &a);
+    assert_eq!(ok(&v)["truncation_reason"]["kind"], "k_limit", "{v}");
+    assert!(ok(&v)["truncation_reason"].get("also").is_none(), "{v}");
+    let a = json!({"pattern": "**", "refs": ["refs/**"], "k": 10000});
+    let v = call(&c(400), "alice", "glob", &a);
+    assert_eq!(ok(&v)["truncation_reason"]["kind"], "cap", "{v}");
+    assert!(ok(&v)["truncation_reason"].get("also").is_none(), "{v}");
+}
