@@ -856,6 +856,10 @@ fn battery() -> Vec<(&'static str, Value)> {
         "maven:org.jetbrains.kotlin:kotlin-stdlib",
     ] {
         base.push(("lf_deps_dependents", json!({"coordinate": c})));
+        base.push((
+            "lf_deps_dependents",
+            json!({"coordinate": c, "include_transitive": true, "include_nonprimary": true}),
+        ));
         base.push(("lf_deps_resolve", json!({"coordinate": c})));
         base.push(("lf_deps_resolved_versions", json!({"coordinate": c})));
         base.push((

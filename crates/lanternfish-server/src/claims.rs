@@ -12,6 +12,12 @@
 //! version outside the range). Everything else is `unverifiable` with a
 //! code from [`REASON_CODES`]. Transitive `depends_on` and every `vendors`
 //! claim are never `contradicted`.
+//! A verdict that rests on there being no other row (every version is
+//! inside, none is, nothing declares it) is `unverifiable` /
+//! `model_incomplete` when the ref's indirect packages are not all in the
+//! graph, or a dependency file of it gave no module
+//! ([`indirect::unread`]); one that a found row settles stands. Not
+//! on the frozen deps arms.
 //!
 //! **Leaks (§1.2).** Every fact comes from a post-ACL entry point of one
 //! [`Ctx`]: [`Ctx::run`], [`Ctx::tree`], [`where_else`] pinned to the same
@@ -50,6 +56,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use lanternfish_deps::Coordinate;
 use lanternfish_deps::Scope as DepScope;
+use lanternfish_deps::facts::indirect;
 use lanternfish_deps::facts::serve as facts;
 use lanternfish_deps::query::{
     self, DependenciesOut, EdgeOut, Filters, IMPACT_DEFAULT_SCOPES, ImpactOut, Visible, cite,
@@ -229,7 +236,8 @@ pub fn definition() -> Value {
             "range": s("version range in the ecosystem's grammar"),
             "module": s("a module's manifest path or directory"),
             "quantifier": {"type": "string", "enum": ["all", "any"], "default": "all"},
-            "include_lock_only": {"type": "boolean", "default": true},
+            "include_lock_only": {"type": "boolean", "default": true,
+                "description": "count indirect packages too. Where the graph does not hold them all (npm, Cargo, Maven, no lockfile), a claim about every version is then unverifiable; false checks direct dependencies only"},
         },
         "required": ["coordinate", "range"],
         "additionalProperties": false,
@@ -484,6 +492,15 @@ fn budget_v() -> V {
     V::unv(
         "budget",
         "the call's verification budget ran out before this claim was settled",
+    )
+}
+
+/// The verdict of a claim that rests on no other row, over a ref whose
+/// indirect packages are not all in the graph.
+fn indirect_gap_v(at: &str) -> V {
+    V::unv(
+        "model_incomplete",
+        format!("the graph does not hold every indirect package of {at}; one may differ"),
     )
 }
 
@@ -1322,6 +1339,47 @@ impl Call<'_> {
         Ok((n > 0).then(|| crate::deps::no_dep_graph_skip(n)))
     }
 
+    /// Why a verdict on `eco` that rests on there being no other row is not
+    /// settled: dependency files of the claimed ref gave no module, or
+    /// (with `indirect`) it uses indirect packages the graph does not hold.
+    /// Its primary modules are asked about, or `module`. Always `None` on a
+    /// frozen deps arm.
+    fn indirect_gap(
+        &mut self,
+        t: &Tgt,
+        vis: &Visible,
+        eco: lanternfish_deps::Ecosystem,
+        module: Option<&str>,
+        indirect: bool,
+    ) -> Result<Option<V>, Fatal> {
+        if !self.coverage {
+            return Ok(None);
+        }
+        self.charge_graph(1);
+        let refs = HashSet::from([(t.id.clone(), t.ref_name.clone())]);
+        let q = indirect::Query {
+            ecosystem: Some(eco),
+            refs: Some(&refs),
+            module,
+            include_nonprimary: false,
+        };
+        let u = self.db()?.with(|conn| {
+            indirect::unread(conn, &q, vis)
+                .map_err(|_| crate::oplog::internal_at("claims.indirect", "deps_store"))
+        })?;
+        let at = short(&t.id, &t.ref_name);
+        Ok(if indirect && u.modules > 0 {
+            Some(indirect_gap_v(&at))
+        } else if u.unclaimed > 0 {
+            Some(V::unv(
+                "model_incomplete",
+                format!("a dependency file of {at} gave no module; what it names is not known"),
+            ))
+        } else {
+            None
+        })
+    }
+
     fn dependencies(
         &self,
         t: &Tgt,
@@ -1489,6 +1547,15 @@ impl Call<'_> {
         let mut held: Option<V> = None;
         if via != "transitive" && !direct.is_empty() {
             match direct_verdict(&direct, want, range.as_ref(), c.ecosystem, &at, &cs) {
+                // No row found is in the range, or has the exposure, but
+                // one that was not read may: a declaration in a file that
+                // gave no module, or (any route) an indirect copy.
+                DirectV::Done(v) if matches!(v.code, "fact_outside" | "exposure_mismatch") => {
+                    match self.indirect_gap(t, &vis, c.ecosystem, None, via == "any")? {
+                        Some(gap) => held = Some(gap.ev(v.evidence)),
+                        None => return Ok(v),
+                    }
+                }
                 DirectV::Done(v) => return Ok(v),
                 DirectV::Hold(v) => held = Some(v),
             }
@@ -1730,7 +1797,7 @@ impl Call<'_> {
                 m == want || m == w || w.is_empty() || m.starts_with(&format!("{w}/"))
             })
         };
-        let gap: Option<(&'static str, String)> = model
+        let mut gap: Option<(&'static str, String)> = model
             .module_reasons
             .iter()
             .filter(|m| in_module(&m.module))
@@ -1753,6 +1820,12 @@ impl Call<'_> {
                     )
                 }
             });
+        if gap.is_none() {
+            let module = ff.module.as_deref();
+            gap = self
+                .indirect_gap(t, &vis, c.ecosystem, module, ff.include_lock_only)?
+                .map(|v| (v.code, v.reason));
+        }
         let capped = gap.is_some();
         let gap_v = || {
             let (code, why) = gap.clone().unwrap_or_default();
@@ -2051,6 +2124,9 @@ impl Call<'_> {
         }
         if let Some(v) = self.complete_negative(t, &model, &deps, &dc)? {
             return Ok(v);
+        }
+        if let Some(v) = self.indirect_gap(t, &vis, dc.ecosystem, Some(&module), true)? {
+            return Ok(v.ev([publ.cite.clone()]));
         }
         Ok(V::con(
             "not_exposed",

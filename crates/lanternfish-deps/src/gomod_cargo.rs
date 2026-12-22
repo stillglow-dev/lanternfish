@@ -1551,7 +1551,7 @@ mod cargo {
                 None,
                 Severity::Info,
                 DiagCode::ParseError,
-                "no Cargo package or workspace at this lockfile's directory",
+                crate::model::unclaimed_lock::CARGO,
             );
             return;
         }

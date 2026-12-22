@@ -163,9 +163,11 @@ fn operator_guide_names_exist() {
                 .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
                 .collect();
             let name = format!("lf_{name}");
-            // The navigation tools share the prefix (guide §5 names them);
-            // they are the server's, not metrics.
-            if lanternfish_server::nav::NAV_TOOL_NAMES.contains(&name.as_str()) {
+            // The navigation and dependency tools share the prefix (guide §5
+            // names them); they are the server's, not metrics.
+            if lanternfish_server::nav::NAV_TOOL_NAMES.contains(&name.as_str())
+                || lanternfish_server::deps::DEPS_TOOL_NAMES.contains(&name.as_str())
+            {
                 continue;
             }
             assert!(defines(&src, &name), "metric {name} not in the daemon");
