@@ -596,7 +596,7 @@ fn a_member_leads_through_packages_below_the_root() {
     assert_eq!(through("r-y", y), "none");
     assert_eq!(through("r/y", &is_root), "none");
     // One that is no package can hide where it leads.
-    assert_eq!(through("r/in/y", "[dependencies]\nTO_X\n"), "r/Cargo.lock");
+    assert_eq!(through("r/in/y", "[profile.dev]\n"), "r/Cargo.lock");
 }
 
 /// Of `<dir>/Cargo.toml` in `members` Cargo makes nothing, if the folder has

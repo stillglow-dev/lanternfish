@@ -708,6 +708,15 @@ fn a_manifest_that_is_not_read_leaves_those_below_it_not_compared() {
         "refs/heads/d-gone",
         &[("Cargo.lock", lock), ("m/Cargo.toml", member)],
     );
+    // And here, where the one that is not read is beside the package.
+    repo.pin_entries(
+        "refs/heads/e-beside",
+        &[
+            ("120000", b"n/Cargo.toml", "other.toml"),
+            ("100644", b"Cargo.lock", lock),
+            ("100644", b"m/Cargo.toml", member),
+        ],
+    );
     let conn = build_with_real_readers(&repo, &opts());
     let of_m: Vec<String> = rows(
         &conn,
