@@ -960,3 +960,82 @@ fn a_glob_with_many_levels_names_members() {
     let manifest = format!("{folder}/package.json");
     assert_eq!(got.lockfile(&manifest), "package-lock.json");
 }
+
+/// The state of the root with these ranges of `a`, whose version is `locked`,
+/// under these caps. The lockfile has `other` as the text of each.
+fn state_under(version: u32, locked: &str, ranges: &[&str], caps: &LockCaps) -> StartsState {
+    let a = format!(r#"{{"version":"{locked}"}}"#);
+    let text = match version {
+        1 => format!(r#"{{"lockfileVersion":1,"dependencies":{{"a":{a}}}}}"#),
+        _ => format!(
+            r#"{{"lockfileVersion":3,"packages":{{"":{{"dependencies":{{"a":"other"}}}},"node_modules/a":{a}}}}}"#
+        ),
+    };
+    let file = SourceFile {
+        path: "package-lock.json".into(),
+        blob_oid: "b1".into(),
+        kind: crate::parser::FileKind::Lockfile,
+        bytes: text.into_bytes(),
+    };
+    let declared = |spec| Declared {
+        kind: EdgeKind::Normal,
+        name: "a",
+        spec,
+        optional_peer: false,
+    };
+    let module = Manifest {
+        module: ModuleIdx(0),
+        dir: "",
+        name: None,
+        version: None,
+        in_full: true,
+        in_force: true,
+        declared: ranges.iter().map(|r| declared(r)).collect(),
+    };
+    occurrence(&file, &[module], &Limits::DEFAULT, caps).modules[0].state
+}
+
+/// The comparisons of an npm lockfile are capped as well, in all and in
+/// proportion to its declarations and entries.
+#[test]
+fn the_comparisons_of_a_lockfile_are_capped() {
+    use crate::facts::locks::join::NOT_COMPARED;
+    let ranges = ["^1.0.0", "^1.1.0", "^1.2.0"];
+    for version in [1, 3] {
+        let of = |comparisons, candidates| {
+            let caps = LockCaps {
+                comparisons,
+                candidates,
+                ..LockCaps::DEFAULT
+            };
+            state_under(version, "1.2.0", &ranges, &caps)
+        };
+        assert_eq!(of(3, 64), StartsState::Read);
+        assert_eq!(of(2, 64), NOT_COMPARED);
+        assert_eq!(of(1000, 0), NOT_COMPARED);
+        // One for each declaration would do; there is one for each entry too.
+        assert_eq!(of(1000, 1), StartsState::Read);
+    }
+    // Two entries and one declaration.
+    let long = ["^1.0.0    ".repeat(16)];
+    let long: Vec<&str> = long.iter().map(String::as_str).collect();
+    let caps = |candidates| LockCaps {
+        candidates,
+        ..LockCaps::DEFAULT
+    };
+    assert_eq!(1 + (long[0].trim().len() + 5) / 64, 3);
+    let state = state_under(3, "1.2.0", &long, &caps(1));
+    assert_eq!(state, StartsState::Read);
+}
+
+/// A version that is none cannot be compared with a range.
+#[test]
+fn a_locked_version_that_is_none_is_not_compared() {
+    use crate::facts::locks::join::NOT_COMPARED;
+    for version in [1, 3] {
+        let of = |locked, range| state_under(version, locked, &[range], &LockCaps::DEFAULT);
+        assert_eq!(of("one", "^1"), NOT_COMPARED);
+        assert_eq!(of("1.0.0", "^1"), StartsState::Read);
+        assert_eq!(of("one", "*"), StartsState::Read);
+    }
+}

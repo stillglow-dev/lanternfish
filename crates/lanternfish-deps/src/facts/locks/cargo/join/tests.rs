@@ -529,6 +529,122 @@ fn a_package_whose_workspace_is_uncertain_is_listed_under_its_own_lockfile() {
     assert_eq!(listed(&files, &["v/x/Cargo.toml"]), [own]);
 }
 
+/// Where `x` is listed when the workspace in `r` has the member `p`, which
+/// leads to `y`, and `y` leads to `x`. `x` has a lockfile of its own. `y` is
+/// in this folder, with this text after its `[package]` table.
+fn through(y_dir: &str, y_manifest: &str) -> String {
+    let text = lock(&[("p 0.1.0", &["y"]), ("x 0.1.0", &[]), ("y 0.1.0", &["x"])]);
+    let package = |name: &str, to: &str| {
+        let to = match to {
+            "" => String::new(),
+            _ => format!("[dependencies]\n{to}\n"),
+        };
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n{to}")
+    };
+    let up = "../".repeat(y_dir.split('/').count());
+    let y = y_manifest.replace("TO_X", &format!("x = {{ path = \"{up}r/x\" }}"));
+    let got = join(&[
+        ("r/Cargo.toml", "[workspace]\nmembers = [\"p\"]\n"),
+        ("r/Cargo.lock", &text),
+        (
+            "r/p/Cargo.toml",
+            &package("p", &format!("y = {{ path = \"../../{y_dir}\" }}")),
+        ),
+        (&format!("{y_dir}/Cargo.toml"), &y),
+        ("r/in/Cargo.toml", "[workspace]\nmembers = [\"y\"]\n"),
+        ("r/x/Cargo.toml", &package("x", "")),
+    ]);
+    got.lockfile("r/x/Cargo.toml").to_string()
+}
+
+/// Cargo goes on from a member through a package below the root, whatever
+/// workspace that one finds for itself, but through none beside the root and
+/// through no other root.
+#[test]
+fn a_member_leads_through_packages_below_the_root() {
+    let y = "[package]\nname = \"y\"\nversion = \"0.1.0\"\n[dependencies]\nTO_X\n";
+    let is_root = format!("{y}[workspace]\n");
+    assert_eq!(through("r/y", y), "r/Cargo.lock");
+    assert_eq!(through("r/in/y", y), "r/Cargo.lock");
+    assert_eq!(through("out/y", y), "none");
+    // Its name starts like that of the root.
+    assert_eq!(through("r-y", y), "none");
+    assert_eq!(through("r/y", &is_root), "none");
+    // One that is no package can hide where it leads.
+    assert_eq!(through("r/in/y", "[dependencies]\nTO_X\n"), "r/Cargo.lock");
+}
+
+/// Of `<dir>/Cargo.toml` in `members` Cargo makes nothing, if the folder has
+/// a package. If it has none, we do not know what was meant.
+#[test]
+fn a_manifest_among_the_members_is_skipped() {
+    for (members, x) in [
+        ("\"m\"", "none"),
+        ("\"m\", \"m/Cargo.toml\"", "none"),
+        ("\"m\", \"in/y/Cargo.toml\"", "none"),
+        ("\"m\", \"gone/Cargo.toml\"", "Cargo.lock"),
+        ("\"m\", \"m/Cargo.lock\"", "Cargo.lock"),
+    ] {
+        let root = format!("[workspace]\nmembers = [{members}]\n");
+        let text = lock(&[("m 0.1.0", &[]), ("x 0.1.0", &[])]);
+        let got = join(&[
+            ("Cargo.toml", &root),
+            ("Cargo.lock", &text),
+            ("m/Cargo.toml", "[package]\nname = \"m\"\n"),
+            ("in/Cargo.toml", "[workspace]\nmembers = [\"y\"]\n"),
+            ("in/y/Cargo.toml", "[package]\nname = \"y\"\n"),
+            ("x/Cargo.toml", "[package]\nname = \"x\"\n"),
+        ]);
+        assert_eq!(got.lockfile("x/Cargo.toml"), x, "{members}");
+    }
+}
+
+/// What a package says of its workspace comes before what lies above it. It
+/// has to be a workspace.
+#[test]
+fn a_package_is_in_the_workspace_that_it_names() {
+    let text = lock(&[("p 0.1.0", &[])]);
+    let of = |to: &str| {
+        let p = format!("[package]\nname = \"p\"\nversion = \"0.1.0\"\nworkspace = \"{to}\"\n");
+        let got = join(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"in/p\"]\n"),
+            ("Cargo.lock", &text),
+            ("ws/Cargo.toml", "[workspace]\nmembers = [\"../in/p\"]\n"),
+            ("ws/Cargo.lock", &text),
+            ("lone/Cargo.toml", "[package]\nname = \"lone\"\n"),
+            ("lone/Cargo.lock", &text),
+            ("in/p/Cargo.toml", &p),
+        ]);
+        got.lockfile("in/p/Cargo.toml").to_string()
+    };
+    assert_eq!(of("../../ws"), "ws/Cargo.lock");
+    assert_eq!(of("../.."), "Cargo.lock");
+    assert_eq!(of("../../lone"), "none");
+    assert_eq!(of("../../gone"), "none");
+}
+
+/// A package that names a workspace which leaves it out is no member, and
+/// what it leads to is none by that.
+#[test]
+fn a_member_that_is_left_out_leads_nowhere() {
+    let text = lock(&[("p 0.1.0", &["x"]), ("x 0.1.0", &[])]);
+    let of = |exclude: &str| {
+        let root = format!("[workspace]\nmembers = [\"o\", \"p*\"]\nexclude = [\"{exclude}\"]\n");
+        let p = "[package]\nname = \"p\"\nversion = \"0.1.0\"\nworkspace = \"..\"\n\
+                 [dependencies]\nx = { path = \"../x\" }\n";
+        let got = join(&[
+            ("Cargo.toml", &root),
+            ("Cargo.lock", &text),
+            ("o/Cargo.toml", "[package]\nname = \"o\"\n"),
+            ("p/Cargo.toml", p),
+            ("x/Cargo.toml", "[package]\nname = \"x\"\n"),
+        ]);
+        ["p/Cargo.toml", "x/Cargo.toml"].map(|m| got.lockfile(m).to_string())
+    };
+    assert_eq!(of("other"), ["Cargo.lock", "Cargo.lock"]);
+    assert_eq!(of("p"), ["none", "none"]);
+}
+
 /// `exclude` of a folder below an exact member has no effect either.
 #[test]
 fn a_folder_below_an_exact_member_cannot_be_excluded() {
@@ -1178,6 +1294,30 @@ fn the_comparisons_of_a_lockfile_are_capped() {
     // One too few, and a declaration is said not to be compared.
     assert_eq!(under(999), (NOT_COMPARED.into(), 999, 70));
     assert_eq!(under(0), (NOT_COMPARED.into(), 0, 70));
+}
+
+/// The share of a lockfile grows with its declarations and its entries.
+#[test]
+fn the_share_of_a_lockfile_counts_declarations_and_entries() {
+    let compared = |ranges: &[&str], versions: &[&str]| {
+        let caps = LockCaps {
+            candidates: 4,
+            ..LockCaps::DEFAULT
+        };
+        compared_under(ranges, versions, &caps).1
+    };
+    let versions = ["1.0.0", "1.1.0", "1.2.0", "1.3.0"];
+    let ranges: Vec<String> = (0..40).map(|i| format!("=2.{i}.0")).collect();
+    let ranges: Vec<&str> = ranges.iter().map(String::as_str).collect();
+    // The module's own entry is one more. 4 for each of 40 + 5, of 160.
+    assert_eq!(compared(&ranges, &versions), 160);
+    let long: Vec<String> = (0..10)
+        .map(|i| [&format!(">=2.{i}.0")[..]; 16].join(",    "))
+        .collect();
+    let long: Vec<&str> = long.iter().map(String::as_str).collect();
+    let cost = 1 + (long[0].len() + 5) / 64;
+    let share = |declared: usize| 4 * (declared + 5) / cost;
+    assert_eq!(compared(&long, &versions), share(10));
 }
 
 /// Texts that are long, or name many pre-releases, use up more: a comparison

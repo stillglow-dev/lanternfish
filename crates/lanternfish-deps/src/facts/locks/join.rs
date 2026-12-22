@@ -338,3 +338,95 @@ pub(crate) fn not_parsed(
         .collect();
     o
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A place is an address and a length: neither the same text elsewhere
+    /// nor another one that starts there.
+    #[test]
+    fn a_place_is_not_its_text() {
+        let text = "aab";
+        assert_eq!(Place(&text[..1]), Place(&text[..1]));
+        assert_ne!(Place(&text[..1]), Place(&text[1..2]));
+        assert_ne!(Place(&text[..1]), Place(&text[..2]));
+    }
+
+    fn ranges(comparisons: usize, candidates: usize, size: usize) -> Ranges<'static> {
+        let caps = LockCaps {
+            comparisons,
+            candidates,
+            ..LockCaps::DEFAULT
+        };
+        Ranges::new(Ecosystem::Cargo, size, &caps)
+    }
+
+    const VERSIONS: [&str; 8] = [
+        "1.0.0", "1.1.0", "1.2.0", "1.3.0", "1.4.0", "1.5.0", "1.6.0", "1.7.0",
+    ];
+
+    /// How many of [`VERSIONS`] can be compared.
+    fn compared(comparisons: usize, candidates: usize, size: usize) -> usize {
+        let mut ranges = ranges(comparisons, candidates, size);
+        let known = |v: &&&'static str| ranges.satisfied("1", v).is_some();
+        VERSIONS.iter().filter(known).count()
+    }
+
+    #[test]
+    fn the_comparisons_are_capped_in_all_and_in_proportion() {
+        assert_eq!(compared(100, 100, 100), 8);
+        assert_eq!(compared(5, 100, 100), 5);
+        assert_eq!(compared(100, 3, 2), 6);
+        // For nothing at all as for one.
+        assert_eq!(compared(100, 3, 0), 3);
+    }
+
+    /// An answer belongs to one range and one version.
+    #[test]
+    fn each_range_has_its_own_answer_for_each_version() {
+        let mut all = ranges(100, 100, 100);
+        for _ in 0..2 {
+            assert_eq!(all.satisfied("=1.0.0", "1.0.0"), Some(true));
+            assert_eq!(all.satisfied("=1.0.0", "1.1.0"), Some(false));
+            assert_eq!(all.satisfied("=1.1.0", "1.0.0"), Some(false));
+            assert_eq!(all.satisfied("=1.1.0", "1.1.0"), Some(true));
+        }
+    }
+
+    /// A long text takes more of what is left, and once there is too little
+    /// for one there is nothing for a shorter one.
+    #[test]
+    fn a_long_text_counts_for_more_than_one() {
+        const LONG: &str = ">=1.0.0, >=1.0.0, >=1.0.0, >=1.0.0, >=1.0.0, >=1.0.0, >=1.0.0, \
+                            >=1.0.0, >=1.0.0, >=1.0.0, >=1.0.0, >=1.0.0, >=1.0.0, >=1.0.0, \
+                            >=1.0.0, >=1.0.0";
+        let cost = 1 + (LONG.len() + "1.0.0".len()) / 64;
+        assert_eq!(cost, 3);
+        let of = |left: usize| {
+            let mut all = ranges(left, 100, 100);
+            let long = all.satisfied(LONG, "1.0.0");
+            (long, all.satisfied("1", "1.0.0"))
+        };
+        assert_eq!(of(cost + 1), (Some(true), Some(true)));
+        assert_eq!(of(cost), (Some(true), None));
+        assert_eq!(of(cost - 1), (None, None));
+    }
+
+    /// The blanks around a text are no part of it, and take nothing.
+    #[test]
+    fn blanks_around_a_text_do_not_count() {
+        let (range, version) = (
+            " ".repeat(1000) + "1",
+            "1.0.0".to_string() + &" ".repeat(1000),
+        );
+        for (range, version) in [(&range[..], "1.0.0"), ("1", &version[..])] {
+            let caps = LockCaps {
+                comparisons: 1,
+                ..LockCaps::DEFAULT
+            };
+            let mut all = Ranges::new(Ecosystem::Cargo, 1, &caps);
+            assert_eq!(all.satisfied(range, version), Some(true));
+        }
+    }
+}
