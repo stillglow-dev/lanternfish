@@ -30,3 +30,11 @@ package(=lanternfish-daemon) & (
 '''
 test-group = 'serial'
 threads-required = 'num-test-threads'
+# Run first, before any other test starts. nextest starts tests in order
+# and a test that needs every thread waits, with every test behind it,
+# until all running tests have finished: placed among the daemon's other
+# tests, each of the group's tests left most threads idle while the
+# longest running test ended. At the start nothing is running, so the
+# group's tests follow one another with no wait, still with nothing
+# beside them.
+priority = 100
