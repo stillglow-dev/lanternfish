@@ -1563,18 +1563,67 @@ fn shape_merge_keeps_side(g: &Mini) -> LineCase {
     }
 }
 
-/// R123 review M1, case 2: a merge of a side that never touched `f`
+/// R123 review M1, case 2: a merge of a side that never touched the file
 /// reverts main's `m1`; `log -L` lists only `base`.
-fn shape_merge_reverts_main(g: &Mini) -> LineCase {
-    let base = g.commit(&g.tree(&[("f", b"a\nb\nc\n"), ("g", b"x\n")]), &[], 1);
-    let side = g.tree(&[("f", b"a\nb\nc\n"), ("g", b"y\n")]);
+fn shape_merge_reverts_main_at(g: &Mini, path: &'static str) -> LineCase {
+    let tree = |f: &[u8], other: &[u8]| g.tree(&[(path, f), ("zz", other)]);
+    let base = g.commit(&tree(b"a\nb\nc\n", b"x\n"), &[], 1);
+    let side = tree(b"a\nb\nc\n", b"y\n");
     let s1 = g.commit(&side, &[&base], 2);
-    let m1 = g.commit(&g.tree(&[("f", b"a\nB\nc\n"), ("g", b"x\n")]), &[&base], 3);
+    let m1 = g.commit(&tree(b"a\nB\nc\n", b"x\n"), &[&base], 3);
     let merge = g.commit(&side, &[&m1, &s1], 4);
     LineCase {
         ids: named(&[("base", &base), ("s1", &s1), ("m1", &m1), ("merge", &merge)]),
         tip: merge,
         tree: side,
+        path,
+        start: 2,
+        end: 2,
+    }
+}
+
+fn shape_merge_reverts_main(g: &Mini) -> LineCase {
+    shape_merge_reverts_main_at(g, "f")
+}
+
+/// The same under a path git prints with a trailing TAB in a patch's file
+/// headers (it has a space).
+fn shape_reverts_main_spaced(g: &Mini) -> LineCase {
+    shape_merge_reverts_main_at(g, "my f.txt")
+}
+
+/// The same under a path git also quotes (it has a non-ASCII letter).
+fn shape_reverts_main_quoted(g: &Mini) -> LineCase {
+    shape_merge_reverts_main_at(g, "\u{e9} f.txt")
+}
+
+/// The same reverting merge, here itself merged with an unrelated root
+/// that has no such file. Rewritten to the file's history, the outer merge
+/// has one parent, yet it is a merge; and an evil merge inside changes the
+/// line against both its parents, which are the same commit for the file.
+fn shape_absent_side(g: &Mini) -> LineCase {
+    let tree = |f: &[u8], other: &[u8]| g.tree(&[("f", f), ("zz", other)]);
+    let base = g.commit(&tree(b"a\nb\nc\n", b"0\n"), &[], 1);
+    let p1 = g.commit(&tree(b"a\nb\nc\n", b"1\n"), &[&base], 2);
+    let p2 = g.commit(&tree(b"a\nb\nc\n", b"2\n"), &[&base], 3);
+    let evil = g.commit(&tree(b"a\nE\nc\n", b"3\n"), &[&p1, &p2], 4);
+    let undo = tree(b"a\nb\nc\n", b"4\n");
+    let back = g.commit(&undo, &[&base, &evil], 5);
+    let other = g.commit(&g.tree(&[("zz", b"5\n")]), &[], 6);
+    let tree = tree(b"a\nT\nc\n", b"6\n");
+    let merge = g.commit(&tree, &[&back, &other], 7);
+    LineCase {
+        ids: named(&[
+            ("base", &base),
+            ("p1", &p1),
+            ("p2", &p2),
+            ("evil", &evil),
+            ("back", &back),
+            ("other", &other),
+            ("merge", &merge),
+        ]),
+        tip: merge,
+        tree,
         path: "f",
         start: 2,
         end: 2,
@@ -1651,9 +1700,11 @@ enum GenMode {
     Unique,
     /// Unique lines, plus octopus merges and a second, unrelated root.
     Shapes,
-    /// As `Shapes`, with about half the lines drawn from a small pool of
-    /// common ones (blank, braces, indented), so diffs have more than one
-    /// valid alignment (review M1).
+    /// As `Shapes`, with about 85% of the lines drawn from a small pool of
+    /// common ones (blank, braces, an indented return, `a`, `b`), so many
+    /// diffs have more than one valid alignment (review M1), and with
+    /// edits that repeat a block of lines just after itself: git can place
+    /// the added copy before or after the original.
     Dup,
 }
 
@@ -1683,10 +1734,10 @@ fn shape_generated(g: &Mini, seed: u64) -> LineCase {
         n: i64,
         ids: Vec<(String, String)>,
     }
-    const POOL: [&str; 7] = ["", "}", "{", "    return 0;", "    x", "b", "a"];
+    const POOL: [&str; 6] = ["", "}", "{", "    return 0;", "a", "b"];
     impl Gen<'_> {
         fn line(&mut self) -> String {
-            if self.mode == GenMode::Dup && self.rng.random_bool(0.5) {
+            if self.mode == GenMode::Dup && self.rng.random_bool(0.85) {
                 return POOL[self.rng.random_range(0..POOL.len())].to_owned();
             }
             self.fresh += 1;
@@ -1695,6 +1746,12 @@ fn shape_generated(g: &Mini, seed: u64) -> LineCase {
         fn edit(&mut self, f: &mut Vec<String>) {
             for _ in 0..self.rng.random_range(1..=2) {
                 let i = self.rng.random_range(0..f.len());
+                if self.mode == GenMode::Dup && self.rng.random_bool(0.4) {
+                    let j = f.len().min(i + self.rng.random_range(2..=3));
+                    let block = f[i..j].to_vec();
+                    f.splice(j..j, block);
+                    continue;
+                }
                 match self.rng.random_range(0..4) {
                     0 if f.len() > 3 => {
                         f.remove(i);
@@ -1862,13 +1919,18 @@ fn line_pages(core: &Core, args: &Value) -> LinePages {
 /// A named builder of a fixed line-history case.
 type CaseBuilder = (&'static str, fn(&Mini) -> LineCase);
 
-/// Every oracle case: R123's three shapes and two linear
-/// repeated-line cases (mode `None`), then the generated ones.
+/// Every oracle case: R123's three shapes, the last of them also under
+/// paths git decorates in patch headers, a merge with a side that lacks the
+/// file, and two linear repeated-line cases (mode `None`), then the generated
+/// ones.
 fn oracle_cases(mut each: impl FnMut(&str, Option<GenMode>, &Mini, &LineCase)) {
-    let fixed: [CaseBuilder; 5] = [
+    let fixed: [CaseBuilder; 8] = [
         ("side_same_change", shape_side_same_change),
         ("merge_keeps_side", shape_merge_keeps_side),
         ("merge_reverts_main", shape_merge_reverts_main),
+        ("reverts_main_spaced", shape_reverts_main_spaced),
+        ("reverts_main_quoted", shape_reverts_main_quoted),
+        ("absent_side", shape_absent_side),
         ("dup_lines_linear", shape_dup_lines_linear),
         ("repeated_line", shape_repeated_line),
     ];
@@ -2038,7 +2100,7 @@ fn line_history_oracle_agrees_with_git() {
     assert!(sum(3) >= 1, "no case where blame's alignment matters");
     let dup = varies.get("Dup").copied().unwrap_or(0);
     assert!(
-        dup >= 2,
+        dup >= 10,
         "only {dup} repeated-line cases with a heuristic-dependent diff"
     );
 }
@@ -2075,8 +2137,9 @@ fn line_history_oracle_aligns_as_line_log() {
 /// R156 against the product today: what `line_history` lists is never
 /// outside O5's answer; whatever it misses is disclosed on every page by a
 /// `merge_side_history` shortfall, whose count, when it has one, covers
-/// the missing commits, with `complete: false`; and with no such entry the
-/// answer equals O5's. Run with `--nocapture` to see the misses per case.
+/// the missing rows (commits and changed merges), with `complete: false`;
+/// and with no such entry the answer equals O5's. Run with `--nocapture`
+/// to see the misses per case.
 #[test]
 fn line_history_misses_only_what_it_discloses() {
     // Per kind: cases, cases with a miss, commits missed.
@@ -2092,7 +2155,17 @@ fn line_history_misses_only_what_it_discloses() {
             "{name}: line_history lists {:?} outside O5",
             names(sh, &extra)
         );
-        let missing: BTreeSet<_> = o.commits.difference(&got.commits).cloned().collect();
+        let extra: BTreeSet<_> = got.merges.difference(&o.merges_changed).cloned().collect();
+        assert!(
+            extra.is_empty(),
+            "{name}: line_history lists merges {:?} outside O5",
+            names(sh, &extra)
+        );
+        // A missed changed merge is a missed row too, and must be disclosed
+        // like a missed commit.
+        let want: BTreeSet<_> = o.commits.union(&o.merges_changed).cloned().collect();
+        let have: BTreeSet<_> = got.commits.union(&got.merges).cloned().collect();
+        let missing: BTreeSet<_> = want.difference(&have).cloned().collect();
         if !missing.is_empty() {
             t.add(mode, 1);
             for _ in &missing {
@@ -2121,8 +2194,8 @@ fn line_history_misses_only_what_it_discloses() {
             }
         }
     });
-    for (k, [n, cases, commits, _]) in &t.0 {
-        println!("{k}: {n} cases, {cases} miss {commits} commits");
+    for (k, [n, cases, rows, _]) in &t.0 {
+        println!("{k}: {n} cases, {cases} miss {rows} rows (commits and changed merges)");
     }
     let missing_cases: u32 = t.0.values().map(|v| v[1]).sum();
     assert!(
