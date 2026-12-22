@@ -705,6 +705,7 @@ pub fn glob(
     let absent = rows.is_empty();
     let mut env = Envelope::of(&ctx, complete, truncation, skipped, rows);
     env.absence(absent);
+    env.query_note = crate::meta::query_note(&a.pattern);
     Ok(env)
 }
 

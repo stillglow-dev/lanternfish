@@ -114,13 +114,14 @@ fn fixture(dir: tempfile::TempDir, m: Manifest) -> Fx {
 const PATCHED: &str = "patched.txt";
 const COORDINATE: &str = "maven:org.example:gadget";
 
-/// Three navigation rows whose symbol does not start where the raw line's
-/// offset falls in the shown text; the last holds the name twice within
-/// the offsets' uncertainty.
+/// Navigation rows whose symbol does not start where the raw line's offset
+/// falls in the shown text; the third holds the name twice within the
+/// offsets' uncertainty, the last a name that overlaps itself.
 const NAV: &[u8] = b"package p\n\n\
     /* \xe9\xe9\xe9 */ func Shifted() {}\n\
     /* \xef\xbf\xbd\xe9 */ func Mixed() {}\n\
-    /* \xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9 */ func Q(Q int) {}\n";
+    /* \xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9 */ func Q(Q int) {}\n\
+    \xe9\xe9x::x::x\xe9\xe9\n";
 
 /// A second corpus, all of it visible: `h/more`, and `h/moved`, whose one
 /// file had a path that is not UTF-8 before it was renamed.
@@ -641,4 +642,132 @@ fn blame_says_an_old_path_was_altered() {
     let url = format!("/blame?repo={}&path=new.txt", enc("h/moved"));
     let t = s.get(&url, Some(&cookie), &[]).text();
     assert!(t.contains("path not valid UTF-8"), "{t}");
+}
+
+/// A commit search and `list_commits` look for an author; a commit search
+/// also gets the note when another part of its query holds the character.
+#[test]
+fn an_author_with_the_replacement_character_gets_the_note() {
+    let c = core();
+    let zoekt = |q: &str| json!({"query": q, "syntax": "zoekt"});
+    let structured = |a: &str| json!({"query": "", "history": "commits", "author": a});
+    let list = |a: &str| json!({"repo": REPO, "author": a});
+    for (tool, bad, good) in [
+        (
+            "search_code",
+            zoekt("type:commit author:D\u{FFFD}"),
+            zoekt("type:commit author:D"),
+        ),
+        ("search_code", structured("D\u{FFFD}"), structured("D")),
+        (
+            "explain_query",
+            zoekt("type:commit author:D\u{FFFD}"),
+            zoekt("type:commit author:D"),
+        ),
+        ("list_commits", list("D\u{FFFD}"), list("D")),
+        (
+            "search_code",
+            zoekt("type:commit repo:\u{FFFD}"),
+            zoekt("type:commit repo:enc"),
+        ),
+    ] {
+        let (v, t) = call(&c, tool, bad);
+        assert_eq!(v["complete"], json!(true), "{v}");
+        assert!(v["query_note"].is_string(), "{v}");
+        assert!(t.contains("note: the query holds U+FFFD"), "{t}");
+        let (v, _) = call(&c, tool, good);
+        assert!(v.get("query_note").is_none(), "{v}");
+    }
+}
+
+/// The note of a commit search is a rule on the query: a caller who sees
+/// nothing, and one whose scope names a hidden repository, get the same.
+#[test]
+fn the_note_of_a_commit_search_does_not_depend_on_what_is_hidden() {
+    let args = |r: &str| {
+        json!({"query": "", "history": "commits", "author": "\u{FFFD}",
+               "scope": {"repos": [r]}})
+    };
+    let one = core_of(fx(), &["h/enc"], tools_on(), Budgets::default());
+    let none = core_of(fx(), &["h/none"], tools_on(), Budgets::default());
+    let note = |c: &Core, r: &str| call(c, "search_code", args(r)).0["query_note"].clone();
+    let want = note(&one, REPO);
+    assert!(want.is_string());
+    for r in ["h/hidden", "h/absent"] {
+        assert_eq!(note(&one, r), want, "{r}");
+        assert_eq!(note(&none, r), want, "{r}");
+    }
+}
+
+/// `glob` looks for text in paths, and a path copied from `blame` can be
+/// altered.
+#[test]
+fn a_path_pattern_with_the_replacement_character_gets_the_note() {
+    let c = core();
+    let (v, t) = call(&c, "glob", json!({"pattern": "caf\u{FFFD}.txt"}));
+    assert_eq!(v["results"], json!([]), "{v}");
+    assert!(v["query_note"].is_string(), "{v}");
+    assert!(t.contains("note: the query holds U+FFFD"), "{t}");
+    let (v, _) = call(&c, "glob", json!({"pattern": "caf.txt"}));
+    assert!(v.get("query_note").is_none(), "{v}");
+}
+
+/// The pages of the browse family show the note too, in the open: their
+/// panel is folded when the answer is complete.
+#[test]
+fn the_symbol_and_find_pages_show_the_note() {
+    let s = serve(core(), tokens(), None, |_| {});
+    let cookie = s.sign_in(ALICE);
+    for (path, noted) in [
+        (format!("/symbol?sym={}", enc("Lat\u{FFFD}")), true),
+        (
+            format!("/symbol?kind=references&sym={}", enc("Lat\u{FFFD}")),
+            true,
+        ),
+        ("/symbol?sym=Latin".to_string(), false),
+        (format!("/find?q={}", enc("caf\u{FFFD}")), true),
+        ("/find?q=plain".to_string(), false),
+    ] {
+        let r = s.get(&path, Some(&cookie), &[]);
+        let t = r.text();
+        assert_eq!(r.status, 200, "{path}: {t}");
+        let n = t.matches("the query holds U+FFFD").count();
+        assert_eq!(n, usize::from(noted), "{path}: {t}");
+        if noted {
+            let (head, _) = t.split_once("the query holds U+FFFD").unwrap();
+            let folded = head.matches("<details").count() - head.matches("</details>").count();
+            assert_eq!(folded, 0, "{path}: {t}");
+        }
+    }
+}
+
+/// `x::x` overlaps itself in `x::x::x`. Either place fits the second row's
+/// offset, so it has no mark; the first row's can only be the first.
+#[test]
+fn a_name_that_overlaps_itself_is_not_marked_in_the_wrong_place() {
+    let s = serve(more_core(Budgets::default()), tokens(), None, |_| {});
+    let cookie = s.sign_in(ALICE);
+    let url = format!("/symbol?sym={}&repo={}", enc("x::x"), enc("h/more"));
+    let t = s.get(&url, Some(&cookie), &[]).text();
+    assert_eq!(t.matches("<tr class=\"r\"").count(), 2, "{t}");
+    assert_eq!(t.matches("<mark>").count(), 1, "{t}");
+    assert!(t.contains("\u{FFFD}<mark>x::x</mark>::x\u{FFFD}"), "{t}");
+}
+
+/// The line is cut between the two `Q`s: the one still shown fits both
+/// rows' offsets, and nothing says which row it is, so neither is marked.
+#[test]
+fn a_name_in_a_cut_altered_line_is_not_marked() {
+    let budgets = Budgets {
+        line_bytes: 40,
+        ..Budgets::default()
+    };
+    let s = serve(more_core(budgets), tokens(), None, |_| {});
+    let cookie = s.sign_in(ALICE);
+    let url = format!("/symbol?sym=Q&repo={}", enc("h/more"));
+    let t = s.get(&url, Some(&cookie), &[]).text();
+    assert_eq!(t.matches("<tr class=\"r\"").count(), 2, "{t}");
+    assert!(t.contains("func Q"), "{t}");
+    assert!(!t.contains("Q int"), "{t}");
+    assert_eq!(t.matches("<mark>").count(), 0, "{t}");
 }
