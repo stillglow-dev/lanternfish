@@ -514,7 +514,7 @@ pub fn compile(a: &SearchCodeArgs) -> Result<Compiled, ToolError> {
 /// than the query names.
 pub fn compile_unscoped(a: &SearchCodeArgs) -> Result<Compiled, ToolError> {
     const DROP_REV: &str = "drop the rev: term; the refs come from this tool's own arguments";
-    let c = compile(a).map_err(|e| qs::rev_glob_refusal_with(e, DROP_REV))?;
+    let c = compile(a).map_err(|e| qs::rev_refusal_with(e, DROP_REV))?;
     if c.rev.is_some() {
         return Err(ToolError::new(ErrorCode::UnsupportedQuery)
             .detail("rev: is not supported in this query")

@@ -553,12 +553,12 @@ fn refusals() {
         (
             json!({"Q": "rev:main e"}),
             400,
-            "invalid_query: rev: is not supported on /api/search (use search_code with refs)",
+            "invalid_query: rev: is not supported on /api/search (drop the rev: term: ",
         ),
         (
             json!({"Q": "(rev:main or rev:heads/*) rev:!tags/* e"}),
             400,
-            "invalid_query: rev: is not supported on /api/search (use search_code with refs)",
+            "invalid_query: rev: is not supported on /api/search (drop the rev: term: ",
         ),
         (
             json!({"Q": "branch:main e"}),

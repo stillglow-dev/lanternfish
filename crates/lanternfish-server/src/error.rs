@@ -232,6 +232,10 @@ pub struct ToolError {
     /// other error).
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     pub incomplete: Option<Box<IncompleteBlock>>,
+    /// The query parser refused a `rev:` term ([`crate::qs::rev_refusal_with`]
+    /// reads this). Never on the wire.
+    #[serde(skip)]
+    pub rev_term: bool,
 }
 
 /// What an `incomplete` error (R92, design `r92-on-incomplete.md` §3)
@@ -263,6 +267,7 @@ impl ToolError {
             reason: None,
             retry_after_ms: None,
             incomplete: None,
+            rev_term: false,
         }
     }
 
