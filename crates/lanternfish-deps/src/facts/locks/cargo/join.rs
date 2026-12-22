@@ -251,13 +251,21 @@ fn start<'g>(m: &Manifest<'g>, lookup: Option<&mut Lookup<'g>>) -> LockModule {
         state: before_comparing(m.in_full, !m.declared.is_empty(), lookup.is_some()),
         starts: Vec::new(),
     };
-    if !m.in_force {
-        out.state = out.state.first(NOT_COMPARED);
-    }
     let Some(lookup) = lookup else {
         return out;
     };
-    match lookup.own(m) {
+    let own = lookup.own(m);
+    if !m.in_force {
+        // Another lockfile can be, so that this one lacks something, or has
+        // it, says nothing.
+        out.state = out.state.first(NOT_COMPARED);
+        out.starts.extend(own.map(|entry| LockStart {
+            entry,
+            kind: StartKind::Own,
+        }));
+        return out;
+    }
+    match own {
         Some(own) => {
             out.starts.push(LockStart {
                 entry: own,

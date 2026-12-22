@@ -334,6 +334,115 @@ fn members_and_exclude_are_compared_as_cargo_compares_them() {
     }
 }
 
+/// The state of `Cargo.toml` files under the lockfile that lists each, or
+/// `none`.
+fn listed(files: &[(&str, &str)], manifests: &[&str]) -> Vec<String> {
+    let got = join(files);
+    let of = |m: &&str| format!("{} {}", got.lockfile(m), got.state(m));
+    manifests.iter().map(of).collect()
+}
+
+/// A backslash separates folders on one system and not on another. Where the
+/// two lead to different workspaces, the package is listed under a lockfile
+/// that can be in force, and said not to be compared.
+#[test]
+fn a_package_is_listed_where_a_backslash_makes_its_workspace_uncertain() {
+    let x = "[package]\nname = \"x\"\nversion = \"0.1.0\"\n";
+    let text = lock(&[("app 0.1.0", &["x"]), ("x 0.1.0", &[])]);
+    let root = |lists: &str| {
+        app(&format!(
+            "[dependencies]\nx = {{ path = \"vendor/x\" }}\n[workspace]\n{lists}"
+        ))
+    };
+    let not_compared = format!("Cargo.lock {NOT_COMPARED}");
+    for (lists, x_is) in [
+        (r"exclude = ['vendor\x']", &not_compared[..]),
+        (r"exclude = ['.\']", &not_compared),
+        (r"exclude = ['vendor', 'other\x']", &not_compared),
+        // On one system it keeps the package from being left out.
+        (
+            "exclude = ['vendor']\nmembers = ['vendor\\x']",
+            &not_compared,
+        ),
+        ("members = ['.', 'vendor\\x']", "Cargo.lock read"),
+        ("exclude = ['vendor']", "none none"),
+    ] {
+        let files = [
+            ("Cargo.toml", &root(lists)[..]),
+            ("Cargo.lock", &text),
+            ("vendor/x/Cargo.toml", x),
+        ];
+        let got = listed(&files, &["Cargo.toml", "vendor/x/Cargo.toml"]);
+        assert_eq!(got, ["Cargo.lock read", x_is], "{lists}");
+    }
+
+    // The nearest one that can be in force and has a lockfile.
+    let ws = r"exclude = ['x\']";
+    let inner = format!("[workspace]\n{ws}\n");
+    let two = |inner_lock: bool, outer: &str| {
+        let mut files = vec![
+            ("Cargo.toml", outer),
+            ("Cargo.lock", &text[..]),
+            ("in/Cargo.toml", &inner),
+            ("in/x/Cargo.toml", x),
+        ];
+        files.extend(inner_lock.then_some(("in/Cargo.lock", &text[..])));
+        listed(&files, &["in/x/Cargo.toml"]).remove(0)
+    };
+    // What one workspace leaves uncertain, the next one does not settle.
+    let members = "[workspace]\nmembers = [\"in/x\"]\n";
+    assert_eq!(two(true, members), format!("Cargo.lock {NOT_COMPARED}"));
+    let leaves_out = "[workspace]\nexclude = [\"in\"]\n";
+    assert_eq!(
+        two(true, leaves_out),
+        format!("in/Cargo.lock {NOT_COMPARED}")
+    );
+    assert_eq!(two(false, leaves_out), "none none");
+}
+
+/// The same for what a package says itself, and for a workspace that leaves
+/// out its own root on one system only.
+#[test]
+fn a_backslash_can_make_a_named_or_an_own_workspace_uncertain() {
+    let text = lock(&[("x 0.1.0", &[])]);
+    let x = "[package]\nname = \"x\"\nversion = \"0.1.0\"\n";
+    let to_ws = format!("{x}workspace = \"..\"\n");
+    let not_compared = format!("Cargo.lock {NOT_COMPARED}");
+    for (exclude, want) in [(r"x\", &not_compared[..]), ("x", "none none")] {
+        let root = format!("[workspace]\nmembers = [\"other\"]\nexclude = ['{exclude}']\n");
+        let files = [
+            ("Cargo.toml", &root[..]),
+            ("Cargo.lock", &text),
+            ("x/Cargo.toml", &to_ws),
+            ("other/Cargo.toml", "[package]\nname = \"o\"\n"),
+        ];
+        assert_eq!(listed(&files, &["x/Cargo.toml"]), [want], "{exclude}");
+    }
+
+    for (lists, own_lock, state) in [
+        (r"exclude = ['.\']", true, NOT_COMPARED),
+        (r"exclude = ['.\']", false, NOT_COMPARED),
+        ("exclude = ['.']\nmembers = ['.\\']", true, NOT_COMPARED),
+        // On every system.
+        (r"exclude = ['Cargo.toml', 'y\']", true, "read"),
+    ] {
+        let own = format!("{x}[workspace]\n{lists}\n");
+        let mut files = vec![
+            ("Cargo.toml", "[workspace]\nmembers = [\"in\"]\n"),
+            ("Cargo.lock", &text[..]),
+            ("in/Cargo.toml", &own),
+        ];
+        files.extend(own_lock.then_some(("in/Cargo.lock", &text[..])));
+        let got = listed(&files, &["in/Cargo.toml"]).remove(0);
+        assert_eq!(got, format!("Cargo.lock {state}"), "{lists}, {own_lock}");
+        // Without another workspace above it is the root all the same.
+        if own_lock {
+            let got = listed(&files[2..], &["in/Cargo.toml"]);
+            assert_eq!(got, ["in/Cargo.lock read"], "{lists}");
+        }
+    }
+}
+
 /// `exclude` of a folder below an exact member has no effect either.
 #[test]
 fn a_folder_below_an_exact_member_cannot_be_excluded() {
