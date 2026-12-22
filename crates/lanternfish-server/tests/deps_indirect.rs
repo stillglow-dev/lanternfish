@@ -1056,6 +1056,11 @@ fn hidden_repositories_and_refs_read_as_absent() {
             "lf_deps_dependencies",
             json!({"repo": repo, "include_transitive": true, "include_nonprimary": true}),
         ));
+        let every = json!({"coordinate": c.replace("deep", "left"), "range": ">=1.0"});
+        calls.push((
+            "verify_claims",
+            json!({"claims": [{"repo": repo, "kind": "resolved_version_in_range", "subject": every}]}),
+        ));
         calls.push((
             "lf_deps_impact",
             json!({"repo": repo, "include_transitive": true}),
@@ -1199,4 +1204,117 @@ fn impact_says_that_indirect_rows_are_not_counted() {
         .as_str()
         .unwrap();
     assert!(text.contains("indirect_not_counted"), "{text}");
+}
+
+/// One claim of `verify_claims`: `(verdict, reason_code, reason)`.
+fn verdict(arm: Arm, repo: &str, kind: &str, subject: Value) -> (String, String, String) {
+    let rule = format!("{repo}@refs/heads/main");
+    let core = restricted("u", &[&rule], arm);
+    let args = json!({"claims": [{"repo": repo, "kind": kind, "subject": subject}]});
+    let a = answer(&core, "u", "verify_claims", &args);
+    let r = a["ok"]["results"][0].clone();
+    let s = |k: &str| r[k].as_str().unwrap_or_else(|| panic!("{a}")).to_string();
+    (s("verdict"), s("reason_code"), s("reason"))
+}
+
+fn assert_undecided(v: &(String, String, String)) {
+    assert_eq!(
+        (v.0.as_str(), v.1.as_str()),
+        ("unverifiable", "model_incomplete"),
+        "{v:?}"
+    );
+    assert!(v.2.contains("indirect"), "{v:?}");
+    assert!(v.2.len() <= 160, "{v:?}");
+}
+
+/// A claim about every version of a package is not settled, either way,
+/// when another version may sit among indirect packages that were not
+/// read. A row that settles it alone still does.
+#[test]
+fn a_claim_over_every_version_waits_for_indirect_packages() {
+    for (repo, c) in [("n/npm", "npm:left"), ("n/cargo", "cargo:left")] {
+        let ask = |arm, range: &str, q: &str, lock_only: bool| {
+            let s = json!({"coordinate": c, "range": range, "quantifier": q,
+                           "include_lock_only": lock_only});
+            verdict(arm, repo, "resolved_version_in_range", s)
+        };
+        assert_undecided(&ask(Arm::Deps, ">=1.0.0", "all", true));
+        assert_undecided(&ask(Arm::Deps, ">=2.0.0", "any", true));
+        assert_eq!(ask(Arm::Deps, ">=2.0.0", "all", true).1, "fact_outside");
+        assert_eq!(ask(Arm::Deps, ">=1.0.0", "any", true).1, "fact_inside");
+        // Direct dependencies only: read.
+        assert_eq!(ask(Arm::Deps, ">=1.0.0", "all", false).1, "fact_inside");
+        assert_eq!(ask(Arm::Deps, ">=2.0.0", "any", false).1, "fact_outside");
+        // Frozen.
+        assert_eq!(
+            ask(Arm::Deps1Verify, ">=1.0.0", "all", true).1,
+            "fact_inside"
+        );
+        assert_eq!(
+            ask(Arm::Deps1Verify, ">=2.0.0", "any", true).1,
+            "fact_outside"
+        );
+    }
+    for (repo, c) in [("n/go", "go:example.com/deep"), ("n/uv", "pypi:deep")] {
+        let s = |range: &str, q: &str| json!({"coordinate": c, "range": range, "quantifier": q});
+        let kind = "resolved_version_in_range";
+        assert_eq!(
+            verdict(Arm::Deps, repo, kind, s(">=4", "all")).1,
+            "fact_inside"
+        );
+        assert_eq!(
+            verdict(Arm::Deps, repo, kind, s(">=5", "any")).1,
+            "fact_outside"
+        );
+    }
+}
+
+/// `depends_on` at a version: the direct row is outside, an indirect one
+/// may be inside.
+#[test]
+fn a_depends_on_claim_waits_for_indirect_packages() {
+    for (repo, c) in [("n/npm", "npm:left"), ("n/cargo", "cargo:left")] {
+        let ask = |arm, range: &str, via: &str| {
+            let s = json!({"coordinate": format!("{c}@{range}"), "via": via});
+            verdict(arm, repo, "depends_on", s)
+        };
+        assert_undecided(&ask(Arm::Deps, ">=2.0.0", "any"));
+        assert_eq!(ask(Arm::Deps, ">=2.0.0", "direct").1, "fact_outside");
+        assert_eq!(ask(Arm::Deps, ">=1.0.0", "any").1, "edge");
+        assert_eq!(ask(Arm::Deps1Verify, ">=2.0.0", "any").1, "fact_outside");
+    }
+    let s = json!({"coordinate": "go:example.com/left@>=2", "via": "any"});
+    assert_eq!(
+        verdict(Arm::Deps, "n/go", "depends_on", s).1,
+        "fact_outside"
+    );
+    // Whether it is declared does not rest on indirect packages.
+    let s = json!({"coordinate": "npm:none", "via": "direct"});
+    assert_eq!(
+        verdict(Arm::Deps, "n/npm", "depends_on", s).1,
+        "no_edge_complete"
+    );
+}
+
+/// `exposes` with no declaring row: a consumer may still inherit the
+/// package through another one.
+#[test]
+fn an_exposes_claim_waits_for_indirect_packages() {
+    let ask = |arm, repo: &str, p: &str, d: &str| {
+        verdict(
+            arm,
+            repo,
+            "exposes",
+            json!({"publication": p, "dependency": d}),
+        )
+    };
+    assert_undecided(&ask(Arm::Deps, "n/npm", "npm:app", "npm:deep"));
+    assert_undecided(&ask(Arm::Deps, "n/cargo", "cargo:app", "cargo:deep"));
+    assert_eq!(
+        ask(Arm::Deps1Verify, "n/npm", "npm:app", "npm:deep").1,
+        "not_exposed"
+    );
+    let (p, d) = ("pypi:app", "pypi:none");
+    let v = ask(Arm::Deps, "n/uv", p, d);
+    assert_eq!(v.1, "not_exposed", "{v:?}");
 }

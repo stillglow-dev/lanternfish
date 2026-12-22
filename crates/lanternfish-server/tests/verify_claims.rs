@@ -1060,9 +1060,18 @@ fn verdicts_for_an_unrestricted_principal() {
         code(claim(
             "h/app",
             "resolved_version_in_range",
-            json!({"coordinate": "maven:org.s:starter", "range": "[1,2)"})
+            json!({"coordinate": "maven:org.s:starter", "range": "[1,2)", "include_lock_only": false})
         )),
         pair("supported", "fact_inside")
+    );
+    // Counting indirect packages, a POM does not say what they are.
+    assert_eq!(
+        code(claim(
+            "h/app",
+            "resolved_version_in_range",
+            json!({"coordinate": "maven:org.s:starter", "range": "[1,2)"})
+        )),
+        pair("unverifiable", "model_incomplete")
     );
     assert_eq!(
         code(claim(
@@ -1332,8 +1341,16 @@ fn in_range_over_rows_waits_for_an_unmodelled_module() {
     );
     // Asked about module a alone, b's gap does not matter.
     assert_eq!(
-        code(json!({"coordinate": lib, "range": "[1.0,2.0)", "module": "a/build.gradle.kts"})),
+        code(
+            json!({"coordinate": lib, "range": "[1.0,2.0)", "module": "a/build.gradle.kts",
+                    "include_lock_only": false})
+        ),
         pair("supported", "fact_inside")
+    );
+    // With no lockfile its indirect packages are not known.
+    assert_eq!(
+        code(json!({"coordinate": lib, "range": "[1.0,2.0)", "module": "a/build.gradle.kts"})),
+        pair("unverifiable", "model_incomplete")
     );
 }
 
