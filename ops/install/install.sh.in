@@ -1534,21 +1534,23 @@ lf_said_interrupted() {
 }
 
 # Before each docker in the background: no process id and no status yet,
-# and docker may start (lf_tmp/bg.go, see lf_stop_bg).
+# and docker may start (lf_tmp/bg.go, see lf_stop_bg). $1 is a text among
+# its arguments that tells its process from another (lf_bg_mark).
 lf_bg_ready() {
   rm -f "$lf_tmp/bg.pid" "$lf_tmp/bg.rc"
+  lf_bg_mark=$1
   printf 'go\n' >"$lf_tmp/bg.go" || lf_die "could not write in $lf_tmp. Nothing was installed and nothing was started"
 }
 
-# docker in the background, waited for: lf_dk_bg OUT ERR ARGS... (ERR
-# empty: with OUT) (a trap interrupts wait at once;
+# docker in the background, waited for: lf_dk_bg MARK OUT ERR ARGS... (MARK
+# as for lf_bg_ready; ERR empty: with OUT) (a trap interrupts wait at once;
 # a foreground command is waited for first). Its
 # process id goes to lf_tmp/bg.pid (see lf_stop_bg) and its exit status to
 # lf_tmp/bg.rc and lf_bg_rc; true when it is 0.
 lf_dk_bg() {
-  lf_bg_ready
-  lf_bgo=$1 lf_bge=$2
-  shift 2
+  lf_bg_ready "$1"
+  lf_bgo=$2 lf_bge=$3
+  shift 3
   (
     lf_dk_pid=$lf_tmp/bg.pid lf_dk_go=$lf_tmp/bg.go
     if [ -n "$lf_bge" ]; then
@@ -1591,14 +1593,8 @@ lf_stop_bg() {
   if [ -e "$lf_tmp/bg.rc" ]; then
     # docker ended and its status was noted. After a buildx build that did
     # not succeed, buildx may go on without docker (docker was killed, or a
-    # signal ended docker alone): it is found by the build's temporary
-    # name, random, among the arguments of all processes.
-    [ "$lf_bx" = 1 ] &&
-      [ "$(cat "$lf_tmp/bg.rc" 2>/dev/null)" != 0 ] || return 0
-    lf_ps=$(ps -A -ww -o args= 2>/dev/null) || lf_bg_left=1
-    case "$lf_ps" in
-      *"$lf_btag"*) lf_bg_left=1 ;;
-    esac
+    # signal ended docker alone).
+    [ "$lf_bx" = 0 ] || [ "$(cat "$lf_tmp/bg.rc" 2>/dev/null)" = 0 ] || lf_look_build
     return 0
   fi
   lf_p=$(sed -n '1p' "$lf_tmp/bg.pid")
@@ -1607,20 +1603,16 @@ lf_stop_bg() {
       lf_bg_left=1
       return 0 ;;
   esac
-  if ! kill -0 "$lf_p" 2>/dev/null; then
+  if ! kill -0 "$lf_p" 2>/dev/null || ! lf_is_bg "$lf_p"; then
     # docker ended without noting its status (a signal to the process
-    # group): buildx, its child, may go on, and can no longer be found
-    # (it lost docker as its parent). Its end is not known.
+    # group): buildx, its child, may go on, and can no longer be found as
+    # its child (it lost docker as its parent). Its end is not known.
     [ "$lf_bx" = 0 ] || lf_bg_left=1
     return 0
   fi
   # Its children, listed before docker is stopped (they lose it as their
   # parent when it ends).
   lf_ps=$(ps -A -o pid= -o ppid= 2>/dev/null | awk -v p="$lf_p" '$2 == p && $1 ~ /^[0-9]+$/ { print $1 }')
-  # None found during a buildx build: docker may have been ending already
-  # (kill -0 also finds a process that is just ending), and buildx, its
-  # child, may go on under another parent. Its end is not known.
-  [ -n "$lf_ps" ] || [ "$lf_bx" = 0 ] || lf_bg_left=1
   kill -TERM $lf_ps "$lf_p" 2>/dev/null || :
   lf_say "stopping docker (process $lf_p${lf_ps:+ and its child processes $(echo $lf_ps)}) and waiting for it to end, for 60 s at most (a second Ctrl-C stops waiting)" >&2
   lf_hurry=0 lf_w=0
@@ -1637,6 +1629,30 @@ lf_stop_bg() {
     lf_w=$((lf_w + 1))
   done
   [ -z "${lf_up:-}" ] || lf_bg_left=1
+  # What ended need not have been the build: docker may have been ending
+  # already, with no child or another one, and buildx have another parent.
+  [ "$lf_bx" = 0 ] || lf_look_build
+}
+
+# Whether the process $1 is the docker this run started, by its arguments:
+# once docker has ended, its id can be another process's. When ps does not
+# say, it is taken for docker.
+lf_is_bg() {
+  lf_ps=$(ps -ww -o args= -p "$1" 2>/dev/null) || return 0
+  case "$lf_ps" in
+    '' | *"$lf_bg_mark"*) return 0 ;;
+  esac
+  return 1
+}
+
+# Whether a process of the buildx build is still there, whatever its
+# parent: found by the build's temporary name, random, among the arguments
+# of all processes. lf_bg_left=1 when there is one, or when ps does not say.
+lf_look_build() {
+  lf_ps=$(ps -A -ww -o args= 2>/dev/null) && [ -n "$lf_ps" ] || lf_bg_left=1
+  case "$lf_ps" in
+    *"$lf_bg_mark"*) lf_bg_left=1 ;;
+  esac
 }
 
 lf_cleanup() {
@@ -1830,7 +1846,7 @@ lf_check_shared() {
     # A signal during the pull: docker is stopped and waited for, then the
     # message says whether the base is there (lf_said_interrupted).
     lf_pulling=1
-    if ! lf_dk_bg "$lf_tmp/pull.log" '' pull --platform "linux/$lf_engine_arch" "$LF_BASE_IMAGE"; then
+    if ! lf_dk_bg "$LF_BASE_IMAGE" "$lf_tmp/pull.log" '' pull --platform "linux/$lf_engine_arch" "$LF_BASE_IMAGE"; then
       lf_pulling=0
       tr '\r' '\n' <"$lf_tmp/pull.log" | tr -c '\n -~' '?' | sed '/^$/d' | cut -c1-300 >"$lf_tmp/pull.out"
       lf_why_failed "$lf_tmp/pull.out"
@@ -1845,7 +1861,7 @@ lf_check_shared() {
   # hold commas, and a double quote is doubled.
   lf_src=$(printf '%s' "$lf_repos" | sed 's/"/""/g')
   lf_probe=lf-try-check-$lf_r
-  lf_dk_bg "$lf_tmp/seen.engine" "$lf_tmp/seen.err" run --rm --pull never --network none --platform "linux/$lf_engine_arch" --name "$lf_probe" \
+  lf_dk_bg "$lf_probe" "$lf_tmp/seen.engine" "$lf_tmp/seen.err" run --rm --pull never --network none --platform "linux/$lf_engine_arch" --name "$lf_probe" \
     --user "$(id -u):$(id -g)" --read-only --entrypoint /bin/ls \
     --mount "type=bind,\"src=$lf_src\",dst=/lf-repos,readonly" "$lf_ck_img" -A1 /lf-repos
   lf_src=$lf_bg_rc
@@ -1909,7 +1925,7 @@ lf_build_image() {
   # script alone also stops the build, and the cleanup waits for its end
   # (lf_stop_bg). The pipeline runs in the background and is waited for: a
   # trap waits for a foreground command to end, but interrupts wait.
-  lf_bg_ready
+  lf_bg_ready "$lf_btag"
   (
     lf_dk_pid=$lf_tmp/bg.pid lf_dk_go=$lf_tmp/bg.go
     if [ "$lf_builder" = buildx ]; then
