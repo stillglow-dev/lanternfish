@@ -687,6 +687,18 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             time.sleep(0.05)
         self.fail(f"never reached the point ({name})")
 
+    def collected(self, p, limit=10):
+        """The end of a killed script. Something that was not killed with it
+        may still hold its output: that must not hang the test."""
+        import subprocess
+        try:
+            p.communicate(timeout=limit)
+        except subprocess.TimeoutExpired:
+            p.stdout.close()
+            p.stderr.close()
+            p.wait(timeout=limit)
+
+
     def interrupted(self, env, drive):
         """Runs the script in a process group of its own, calls drive(p),
         then requires that it ends, that nothing it started still holds its
@@ -716,7 +728,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                     kill(pid, signal.SIGKILL)
                 except (ProcessLookupError, PermissionError):
                     pass
-            p.communicate()
+            self.collected(p)
         self.assertNotEqual(p.returncode, 0, out + err)
         self.assertEqual(list(self.tmp.iterdir()), [], "left files in TMPDIR")
         self.assertFalse(self.tap_dir("lf-ci/local").exists(), "left the tap")
@@ -784,6 +796,18 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 self.assertEqual(self.interrupted({"FAKE_HANG": "test", "FAKE_SLOW": "uninstall"}, drive), rc)
                 calls = [c for c in self.made_calls() if re.match(r"^brew (untap|uninstall)", c)]
                 self.assertEqual(calls, ["brew uninstall --force lfrg", "brew untap lf-ci/local"])
+
+    def test_output_held_by_a_stray_process_does_not_hang_these_tests(self):
+        import os, signal, subprocess, time
+        p = subprocess.Popen([sys.executable, "-c", "import subprocess\n"
+                              "print(subprocess.Popen(['sleep', '60'], start_new_session=True).pid, flush=True)"],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        stray = int(p.stdout.readline())
+        self.addCleanup(os.kill, stray, signal.SIGKILL)
+        t0 = time.monotonic()
+        self.collected(p, limit=1)
+        self.assertLess(time.monotonic() - t0, 30)
+
 
     def test_a_child_that_ignores_term_is_killed_and_the_call_returns(self):
         import os, time
