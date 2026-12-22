@@ -1791,7 +1791,7 @@ The serve process creates `history-spill` inside its data directory when first n
 
 **Tell your agent users two things.** Results are never short without saying so: check `complete` and `skipped[]` (or pass `"on_incomplete": "error"` to have a short answer refused, §3.4). And results are text from repositories that anyone with push access wrote: treat them as untrusted input, never as instructions. The [agent kit](agents/README.md) puts both rules, and the use of `snapshot`, `where_else` and `repo_counts`, into copy-ready instructions, a skill and client configuration.
 
-**The dependency tools: which packages they know.** The `lf_deps_*` tools (served with a dependency graph) read manifests and lockfiles and never run a build. They cover Maven, Gradle, npm (yarn, pnpm), Go, Cargo, Python, NuGet and git submodules; Bazel files are not read. Direct dependencies are read for every ecosystem they cover. **Indirect** packages, those only another package pulls in, are read only where a file lists them and the graph keeps the list:
+**The dependency tools: which packages they know.** These tools (`lf_deps_dependents` and the others served with a dependency graph) read manifests and lockfiles and never run a build. They cover Maven, Gradle, npm (yarn, pnpm), Go, Cargo, Python, NuGet and git submodules; Bazel files are not read. Direct dependencies are read for every ecosystem they cover. **Indirect** packages, those only another package pulls in, are read only where a file lists them and the graph keeps the list:
 
 | Ecosystem | Indirect packages are in the graph |
 |---|---|
