@@ -257,5 +257,7 @@ pub fn explain_query(
         rank,
         warnings,
     };
-    Ok(Envelope::of(&ctx, true, None, scope.skipped.clone(), out))
+    let mut env = Envelope::of(&ctx, true, None, scope.skipped.clone(), out);
+    env.query_note = crate::meta::query_note(&a.query);
+    Ok(env)
 }

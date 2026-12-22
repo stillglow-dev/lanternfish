@@ -509,6 +509,7 @@ fn full_file(withheld: bool) -> Value {
         row["patch"] = json!("@@ -1 +1 @@\n-a\n+b\n");
         row["cut_lines"] = json!(105);
         row["cut_line_bytes"] = json!(106);
+        row["text_lossy"] = json!(true);
     }
     full_env(json!({
         "repo": "repoA", "base": base, "head": head, "change_count": 1, "changes": [row],

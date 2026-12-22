@@ -619,6 +619,8 @@ struct Ev {
     files: u64,
     lines: u64,
     first: Option<String>,
+    /// The text in `first` is not the file's own bytes.
+    first_lossy: bool,
     /// The run was cut on this ref: `files` and `lines` are lower bounds
     /// (membership is still true).
     inexact: bool,
@@ -658,6 +660,10 @@ struct TermOut {
     lines: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     first: Option<String>,
+    /// The line's text in `first`, as shown, is not the file's own bytes
+    /// ([`lanternfish_core::is_lossy`]); absent otherwise.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    text_lossy: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -684,6 +690,10 @@ struct RowOut {
     lines: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     first: Option<String>,
+    /// The line's text in `first`, as shown, is not the file's own bytes
+    /// ([`lanternfish_core::is_lossy`]); absent otherwise.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    text_lossy: bool,
 }
 
 /// A row of the answer: ref indices into U (one for `ref`/`file`, the
@@ -785,17 +795,23 @@ impl Sets<'_> {
             };
             if !matches!(cells[i], Cell::T(_)) {
                 let (repo, rf) = &self.names[i];
+                let mut first_lossy = false;
                 let first = g.lines.first().map(|(line, text)| {
-                    format!(
-                        "{}: {}",
-                        cite(repo, rf, &g.path, Some(*line)),
-                        cut(text.trim_end_matches(['\r', '\n']), MAX_FIRST_TEXT)
-                    )
+                    let text = text.trim_end_matches(['\r', '\n']);
+                    let shown = cut(text, MAX_FIRST_TEXT);
+                    // Without the mark `cut` ends a shortened text with.
+                    let kept = match shown.strip_suffix('…') {
+                        Some(k) if text.len() > MAX_FIRST_TEXT => k,
+                        _ => &shown,
+                    };
+                    first_lossy = g.is_lossy(*line, kept);
+                    format!("{}: {shown}", cite(repo, rf, &g.path, Some(*line)))
                 });
                 cells[i] = Cell::T(Ev {
                     files: 0,
                     lines: 0,
                     first,
+                    first_lossy,
                     inexact: inexact.contains(&g.rf),
                 });
             }
@@ -960,6 +976,7 @@ impl Sets<'_> {
                 let mut files = 0;
                 let mut lines = 0;
                 let mut first = None;
+                let mut text_lossy = false;
                 let mut inexact = false;
                 for &i in refs {
                     match &self.cells[slot][i] {
@@ -969,6 +986,7 @@ impl Sets<'_> {
                             inexact |= ev.inexact;
                             if first.is_none() {
                                 first.clone_from(&ev.first);
+                                text_lossy = ev.first_lossy;
                             }
                         }
                         Cell::U("budget") => inexact = true,
@@ -983,6 +1001,7 @@ impl Sets<'_> {
                     files: (counts && files > 0).then_some(files),
                     lines: (counts && content).then_some(lines),
                     first,
+                    text_lossy,
                 }
             }
             K::F => TermOut {
@@ -992,6 +1011,7 @@ impl Sets<'_> {
                 files: None,
                 lines: None,
                 first: None,
+                text_lossy: false,
             },
             K::U => TermOut {
                 holds: json!("unknown"),
@@ -1000,6 +1020,7 @@ impl Sets<'_> {
                 files: None,
                 lines: None,
                 first: None,
+                text_lossy: false,
             },
         }
     }
@@ -1416,6 +1437,7 @@ pub fn call(
             files: None,
             lines: None,
             first: None,
+            text_lossy: false,
         };
         if file_prog.is_some() {
             let t = s.term_out(0, &r.refs, a.counts);
@@ -1427,6 +1449,7 @@ pub fn call(
             row.files = t.files;
             row.lines = t.lines;
             row.first = t.first;
+            row.text_lossy = t.text_lossy;
         } else {
             let mut m = BTreeMap::new();
             for (k, t) in terms.iter().enumerate() {
@@ -1497,6 +1520,7 @@ pub fn call(
     let mut env = Envelope::of(&ctx, reason.is_none() && whole, reason, skipped, results);
     // R121: no matched row in the whole answer is an absence answer.
     env.absence(head.matched_total == 0);
+    env.query_note = args.get("terms").and_then(crate::meta::query_note_in);
     serde_json::to_value(env).map_err(|_| ToolError::internal())
 }
 
@@ -1662,7 +1686,7 @@ fn row_line(r: &Value) -> String {
                 line.push_str(&format!(" ({w})"));
             }
             if let Some(f) = t.get("first").and_then(Value::as_str) {
-                ev.push(format!("{name}: {}", strip(f)));
+                ev.push(format!("{name}: {}{}", strip(f), lossy_mark(t)));
             }
         }
     } else {
@@ -1679,13 +1703,22 @@ fn row_line(r: &Value) -> String {
             line.push_str(&format!("  ? ({w})"));
         }
         if let Some(f) = r.get("first").and_then(Value::as_str) {
-            ev.push(strip(f));
+            ev.push(format!("{}{}", strip(f), lossy_mark(r)));
         }
     }
     if !ev.is_empty() {
         line.push_str(&format!("  — {}", ev.join(" | ")));
     }
     line
+}
+
+/// What follows an evidence line whose text is not the file's own bytes.
+fn lossy_mark(v: &Value) -> &'static str {
+    if v["text_lossy"] == json!(true) {
+        crate::meta::LOSSY_MARK
+    } else {
+        ""
+    }
 }
 
 /// The concise text of `results`.

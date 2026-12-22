@@ -882,6 +882,8 @@ fn rows(v: &Value) -> &[Value] {
     v.as_array().map_or(&[], Vec::as_slice)
 }
 
+use crate::meta::LOSSY_NOTE;
+
 /// What a `cut_lines` note says.
 const LINE_CUT_NOTE: &str = "the line byte budget";
 
@@ -963,6 +965,12 @@ fn concise(tool: &str, env: &Value) -> String {
                             "{id}:{}: … {} of these lines cut at {LINE_CUT_NOTE}",
                             s(row, "path"),
                             n(row, "cut_lines")
+                        ));
+                    }
+                    if row["text_lossy"] == json!(true) {
+                        out.push(format!(
+                            "{id}:{}: … in these lines, {LOSSY_NOTE}",
+                            s(row, "path")
                         ));
                     }
                 } else if row.get("file_count").is_some() {
@@ -1048,6 +1056,9 @@ fn concise(tool: &str, env: &Value) -> String {
                     "… {} of these lines cut at {LINE_CUT_NOTE}",
                     n(r, "cut_lines")
                 ));
+            }
+            if r["text_lossy"] == json!(true) {
+                out.push(format!("… in these lines, {LOSSY_NOTE}"));
             }
             if let Some(next) = r.get("next_offset").and_then(Value::as_u64) {
                 out.push(format!("next_offset: {next}"));
@@ -1154,6 +1165,9 @@ fn concise(tool: &str, env: &Value) -> String {
                             n(row, "cut_line_bytes")
                         ));
                     }
+                    if row["text_lossy"] == json!(true) {
+                        out.push(format!("… in this patch, {LOSSY_NOTE}"));
+                    }
                 }
             }
         }
@@ -1248,6 +1262,9 @@ fn facts(env: &Value) -> String {
     }
     if let Some(h) = env.get("skipped_hint").and_then(Value::as_str) {
         out.push(format!("note: {h}"));
+    }
+    if let Some(q) = env.get("query_note").and_then(Value::as_str) {
+        out.push(format!("note: {q}"));
     }
     // R123 (absence audit A5, D37): inside the lag bound the answer stays
     // complete, so the lag is the only sign that the newest commits were

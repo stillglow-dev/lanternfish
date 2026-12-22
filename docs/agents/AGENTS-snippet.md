@@ -21,6 +21,9 @@ may read. Its tools are read-only.
   match in a file whose path is not UTF-8 (`non_utf8_path`), or no match
   under a ref glob when some refs have names that cannot be stored
   (`refs_unnameable`), makes the answer `complete: false`.
+- A row or file marked `text_lossy: true` shows bytes that are not valid UTF-8
+  as U+FFFD. Search compares bytes, so do not search for text copied across that
+  character: use the part before or after it.
 - If an answer has a `cursor`, pass it as `cursor` with the same arguments for
   the next page.
 - **Pin the index state.** Pass the `snapshot` from the first answer to every
