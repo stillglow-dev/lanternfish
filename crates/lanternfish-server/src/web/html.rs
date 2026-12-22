@@ -1,8 +1,8 @@
 //! The page writer (design `web-ui.md` §6.1) and the page frame.
 //!
 //! [`Html`] owns the output buffer and has four ways in:
-//! - [`Html::text`] escapes `& < > " '` and renders control and
-//!   bidirectional characters as marked placeholders;
+//! - [`Html::text`] escapes `& < > " '` and renders control,
+//!   bidirectional and two invisible characters as marked placeholders;
 //! - [`Html::attr`] writes ` name="value"` with the value escaped the same
 //!   way (placeholders as plain text: an attribute cannot hold markup);
 //! - [`Html::value`] is `attr` for values a form submits back: the
@@ -29,9 +29,14 @@ pub fn is_bidi(c: char) -> bool {
 }
 
 /// Is `c` shown as a placeholder: a C0 or C1 control other than tab, DEL,
-/// or a bidirectional control or mark?
+/// a bidirectional control or mark, or one of two invisible characters,
+/// U+200B (zero width space) and U+2060 (word joiner)? A name that holds
+/// one of these looks the same as the name without it.
+///
+/// Not marked: U+200C and U+200D, which Persian text and emoji need, and
+/// U+FEFF, which starts many files.
 pub fn is_placeholder(c: char) -> bool {
-    (c.is_control() && c != '\t') || is_bidi(c)
+    (c.is_control() && c != '\t') || is_bidi(c) || matches!(c, '\u{200B}' | '\u{2060}')
 }
 
 fn escape_char(out: &mut String, c: char) {
@@ -59,7 +64,7 @@ impl Html {
         self
     }
 
-    /// Untrusted text, escaped. Control and bidirectional characters become
+    /// Untrusted text, escaped. Characters [`is_placeholder`] names become
     /// `<span class="ph">U+XXXX</span>`, so content can neither reorder nor
     /// hide what a reader sees.
     pub fn text(&mut self, s: &str) -> &mut Self {
@@ -378,6 +383,35 @@ mod tests {
         let mut h = Html::new();
         h.attr("title", "\u{2066}\"x\n");
         assert_eq!(h.finish(), " title=\"U+2066&quot;xU+000A\"");
+    }
+
+    #[test]
+    fn placeholders_mark_two_invisible_characters() {
+        let mut h = Html::new();
+        h.text("lod\u{200B}ash\u{2060}");
+        assert_eq!(
+            h.finish(),
+            "lod<span class=\"ph\">U+200B</span>ash<span class=\"ph\">U+2060</span>"
+        );
+        let mut h = Html::new();
+        h.attr("title", "lod\u{200B}ash\u{2060}");
+        assert_eq!(h.finish(), " title=\"lodU+200BashU+2060\"");
+        let mut h = Html::new();
+        h.value("value", "lod\u{200B}ash\u{2060}");
+        assert_eq!(h.finish(), " value=\"lod&#x200B;ash&#x2060;\"");
+    }
+
+    /// Persian text and emoji need the joiners, and U+FEFF starts many
+    /// files: they are written as they are.
+    #[test]
+    fn joiners_and_the_byte_order_mark_are_not_marked() {
+        let s = "\u{FEFF}\u{0645}\u{06CC}\u{200C}\u{062E}\u{0648}\u{0627}\u{0647}\u{0645} \u{1F469}\u{200D}\u{1F4BB}";
+        let mut h = Html::new();
+        h.text(s);
+        assert_eq!(h.finish(), s);
+        let mut h = Html::new();
+        h.attr("title", s);
+        assert_eq!(h.finish(), format!(" title=\"{s}\""));
     }
 
     #[test]

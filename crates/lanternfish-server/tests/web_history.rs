@@ -17,6 +17,8 @@
 //! - **The honesty rule**: every field the pages read is shown, or listed
 //!   in `view::NOT_SHOWN`, or refused (`view::REFUSED`).
 
+#[path = "support/corpus.rs"]
+mod corpus;
 #[path = "support/golden.rs"]
 mod golden;
 #[path = "support/history_web.rs"]
@@ -35,7 +37,7 @@ use lanternfish_server::web::asset_paths;
 use lanternfish_server::web::commits::{Kind, render as render_commits};
 use lanternfish_server::web::history::{Outcome, render_blame, render_history};
 use lanternfish_server::web::search::Outcome as SearchOutcome;
-use lanternfish_server::web::url::{BlameParams, HistoryParams};
+use lanternfish_server::web::url::{BlameParams, HistoryParams, decode_query};
 use serde_json::{Value, json};
 use web::*;
 
@@ -996,6 +998,103 @@ fn hostile_history_renders_as_text() {
         assert!(t.contains("Mal&#39; onerror=&#39;x"), "{t}");
     }
     assert_eq!(pages, 12);
+}
+
+/// U+200B and U+2060 in a path and in a line are marked on the file,
+/// search, blame and tree pages, in text and in titles; links, form values
+/// and the tool call keep the real name, and highlights stay on the same
+/// characters. U+200C, U+200D and U+FEFF are written as they are.
+#[test]
+fn zero_width_space_and_word_joiner_are_marked_on_every_page() {
+    const DIR: &str = "s\u{2060}rc";
+    const PATH: &str = "s\u{2060}rc/lod\u{200B}ash.rs";
+    const KEPT: &str = "// a\u{200C}b\u{200D}c";
+    let marked = |s: &str| {
+        s.replace('\u{200B}', "<span class=\"ph\">U+200B</span>")
+            .replace('\u{2060}', "<span class=\"ph\">U+2060</span>")
+    };
+    let plain = |s: &str| {
+        s.replace('\u{200B}', "U+200B")
+            .replace('\u{2060}', "U+2060")
+    };
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let body = format!("\u{FEFF}{KEPT}\nlet a\u{200B}b = \"x\u{2060}y\"; needle();\n");
+    let m = corpus::make_corpus(
+        dir.path(),
+        "t",
+        vec![("fixtures/zw", "main", vec![("main", vec![(PATH, body)])])],
+    );
+    let snap = corpus::build_index(&m, &dir.path().join("idx"));
+    let s = serve(
+        history_core(&snap, true, true),
+        tokens(),
+        Some(PUBLIC),
+        |_| {},
+    );
+    let c = s.sign_in(ALICE);
+    let page = |u: &str| {
+        let r = s.get(u, Some(&c), &[]);
+        let t = r.text();
+        assert_eq!(r.status, 200, "{u}\n{t}");
+        for ch in ['\u{200B}', '\u{2060}'] {
+            assert!(!t.contains(ch), "{u}: a raw U+{:04X}\n{t}", ch as u32);
+        }
+        t
+    };
+    let q = format!("repo=fixtures%2Fzw&path={}", enc(PATH));
+    let file = page(&format!("/file?{q}"));
+    let blame = page(&format!("/blame?{q}"));
+    let search = page(&format!(
+        "/search?q={}",
+        enc("\"b = \" or needle or x\u{2060}y")
+    ));
+    let root = page("/tree?repo=fixtures%2Fzw");
+    let tree = page(&format!("/tree?repo=fixtures%2Fzw&path={}", enc(DIR)));
+
+    // The name: marked in text, on a link that carries the real one.
+    for (t, name) in [
+        (&file, "lod\u{200B}ash.rs"),
+        (&blame, "lod\u{200B}ash.rs"),
+        (&search, "lod\u{200B}ash.rs"),
+        (&root, DIR),
+        (&tree, "lod\u{200B}ash.rs"),
+    ] {
+        assert!(t.contains(&marked(name)), "{t}");
+        let real = urls(t).iter().any(|u| {
+            u.split_once('?')
+                .and_then(|(_, q)| decode_query(q).ok())
+                .is_some_and(|ps| ps.iter().any(|(k, v)| k == "path" && v.contains(name)))
+        });
+        assert!(real, "no link with the real name {name:?}\n{t}");
+    }
+    // A title (an attribute) holds the mark as plain text.
+    let scope = format!("title=\"fixtures/zw/{}/\"", plain(DIR));
+    assert!(tree.contains(&scope), "{tree}");
+    // A form submits the real name.
+    assert!(tree.contains("value=\"s&#x2060;rc\""), "{tree}");
+
+    // Highlighted code: the string's span holds the mark, and the line is
+    // complete on both pages that highlight.
+    let string = "<span class=\"t-s\">&quot;x<span class=\"ph\">U+2060</span>y&quot;</span>;";
+    for t in [&file, &blame] {
+        assert!(t.contains(string), "{t}");
+        assert!(t.contains(&marked("a\u{200B}b = ")), "{t}");
+        assert!(t.contains(KEPT) && t.contains('\u{FEFF}'), "{t}");
+    }
+    // Match spans before, on and after the characters.
+    for m in ["b = ", "x\u{2060}y", "needle"] {
+        assert!(
+            search.contains(&format!("<mark>{}</mark>", marked(m))),
+            "{m:?}\n{search}"
+        );
+    }
+
+    // The copied tool call decodes to the real path; the citation is marked
+    // and points to the permalink instead of a Copy button.
+    assert!(file.contains("s\\u2060rc/lod\\u200bash.rs"), "{file}");
+    assert!(file.contains("data-copy=\"call-json\""), "{file}");
+    assert!(file.contains("copy the permalink instead"), "{file}");
+    assert!(!file.contains("data-copy=\"cite\""), "{file}");
 }
 
 // -------------------------------------------------------- honesty rule
