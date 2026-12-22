@@ -315,6 +315,15 @@ all_script_tests() {
 
 # ---- what this commit needs (D58). Runs in the tree it is to judge.
 compute_plan() {
+  # The lists of test files below are split at spaces, and the shell expands
+  # them: another name could stand for a file that was not run.
+  local odd
+  odd="$(LC_ALL=C find eval ops scripts \( -name 'test_*.py' -o -name 'test-*.sh' -o -name '*-test.sh' \) \
+    -path '*[!A-Za-z0-9._/+-]*' 2>/dev/null)"
+  if [ -n "$odd" ]; then
+    echo "GATE FAIL $SHORT: the path of a script test file may hold only A-Z a-z 0-9 . _ / + -: $odd" >&2
+    exit 1
+  fi
   BASE="$(git merge-base "$BASE_BRANCH" "$SHA" 2>/dev/null || true)"
   WHY_FULL=""
   if [ "$FORCE_FULL" -eq 1 ]; then
@@ -1018,7 +1027,7 @@ failed = [files[i] for i in range(len(files)) if ended.get(i) != "exit 0"]
 say("--- %d files, %d at a time, %d s" % (len(files), jobs, time.monotonic() - began))
 if failed:
     say("--- failed: " + " ".join(failed))
-sys.exit(1 if failed else 0)
+sys.exit(1 if failed or not files else 0)
 PYSCRIPTS
 }
 
@@ -1047,7 +1056,8 @@ if [ -n "$TEST_ARGS" ]; then
     echo "  skip  test (clippy failed)"
   fi
 fi
-if [ -n "$SCRIPT_TESTS" ]; then
+# (A full gate that finds no such file fails: they are there.)
+if [ -n "$SCRIPT_TESTS" ] || [ "${TIER#full:}" != "$TIER" ]; then
   # shellcheck disable=SC2086
   step script-tests run_script_tests $SCRIPT_TESTS
 fi

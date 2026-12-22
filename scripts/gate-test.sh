@@ -231,6 +231,8 @@ cp "$(dirname "$GATE")/../rust-toolchain.toml" . 2>/dev/null || true
 mkdir -p scripts
 printf '#!/usr/bin/env bash\nexit 0\n' >scripts/check-no-local-paths.sh
 printf 'import sys\nsys.exit(0)\n' >scripts/third-party-licenses.py
+# A full gate that finds no script test file fails.
+printf '#!/usr/bin/env bash\nexit 0\n' >scripts/a-test.sh
 git add . && git commit -q -m base
 bash "$GATE" --status >/dev/null # makes the gate directory
 echo "$(date +%s) a full pass, for the test" >"$LF_GATE_DIR/last-full"

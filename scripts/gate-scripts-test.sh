@@ -293,6 +293,22 @@ all_ran "... and the others still ran"
 gone "... and nothing of it is left, deaf to TERM or in a process group of its own" 0
 unset LF_GATE_SCRIPT_S
 
+# ---- a name that the shell would split or expand
+git checkout -q -b names
+for f in "scripts/c-test.sh scripts/c-test.sh" "scripts/[c]-test.sh" "ops/a b/x-test.sh"; do
+  mkdir -p "$(dirname "$f")"
+  echo 'exit 1' >"$f"
+  git add . && git commit -q -m "$f"
+  gate pass
+  truth "a test file named '$f' is refused, and nothing runs" \
+    "$([ "$rc" = 1 ] && grep -qF "GATE FAIL $(git rev-parse --short HEAD): the path of a script test file" <<<"$out" && [ ! -e "$REC/ran" ]; echo $?)" "$out"
+  git reset -q --hard main
+done
+git rm -q -r eval ops scripts/*-test.sh && git commit -q -m none
+gate pass
+truth "a full gate that finds no script test file fails" "$([ "$rc" = 1 ] && grep -q "$FAILED_AS" <<<"$out"; echo $?)" "$out"
+git checkout -q main
+
 # ---- a gate stopped while they run
 start_stop() { # [MODE]: starts a gate whose files run until they are stopped
   MODE="${1:-stop}"

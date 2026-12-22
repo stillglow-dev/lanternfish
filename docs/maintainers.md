@@ -35,7 +35,9 @@ Five things make it faster:
   temporary directories, ports and stand-in programs of its own, and stops
   processes by their id, not by name. The log holds each file's output
   whole, in the listed order, and names the files that failed. A file that
-  still runs after an hour is stopped and fails the gate.
+  still runs after an hour is stopped and fails the gate. So does a full gate
+  that finds no such file, and a file whose path holds a space or any other
+  character than letters, digits and `. _ / + -`.
 - **A slow set**, four seeded fuzz and differential test programs, runs in
   every full gate and in a scoped gate only when the change touches what
   they exercise (the `SLOW` table in the script). The verdict line says
