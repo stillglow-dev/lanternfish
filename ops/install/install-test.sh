@@ -2092,12 +2092,16 @@ b"
     "interrupted (TERM): nothing was installed and nothing was started. This run pulled the Debian base image $BASEREF; it stays in Docker"
   truth "[$SH] ... the check's container is removed by its own name, nothing else" \
     "$([ -n "$ck" ] && grep -qx "rm -f $ck" "$TMP/docker.log" && [ "$(grep -c '^rm ' "$TMP/docker.log")" = 1 ] && nothing; echo $?)"
-  # a signal while the base is pulled: the pull is stopped and waited for,
-  # and the base, not there, is not named
+  # a signal while the base is pulled: the pull has ended when the script
+  # exits, and the base, not there, is not named. Docker may be gone before
+  # the script looks for it, and then "stopping docker" is not said: bash 5.2
+  # lets INT reach a background docker, sh and dash make it ignore INT. So
+  # the process is checked, not the message.
   sig_at FD_PULL_SLEEP=30 pulling INT
   o="$(cat "$TMP/int.out")"
-  check "[$SH] INT during the pull of the base: exit 130, the pull stopped and waited for" 130 "$rc" "$o" \
-    "stopping docker (process [0-9]*.*) and waiting for it to end"
+  pull="$(cat "$(E)/pulling" 2>/dev/null)" || pull=''
+  truth "[$SH] INT during the pull of the base: the pull has ended when the script exits" \
+    "$([ -n "$pull" ] && ! kill -0 "$pull" 2>/dev/null; echo $?)"
   check "[$SH] ... nothing was installed or started, and no base image is named (none came)" 130 "$rc" "$o" \
     "interrupted (INT): nothing was installed and nothing was started\$"
   truth "[$SH] ... nothing built, nothing installed, no base image" "$([ "$(builds)" = 0 ] && nothing && nobuilt && [ ! -e "$(E)/ids/$(hx "$BASEREF")" ]; echo $?)"
