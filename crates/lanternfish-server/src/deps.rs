@@ -181,8 +181,6 @@ pub fn definitions() -> Vec<Value> {
                       "description": "most entries returned"},
             "include_nonprimary": {"type": "boolean", "default": false,
                       "description": "also count fixture, example, vendored and build-logic modules"},
-            "include_transitive": {"type": "boolean", "default": false,
-                      "description": "also count lockfile-only and Go // indirect pins"},
             "snapshot": {"type": "string", "description": "snapshot token from an earlier response (pins the view)"},
             "response_format": {"type": "string", "enum": ["concise", "detailed"], "default": "concise",
                       "description": "text rendering: compact JSON of the results, or the full envelope"},
@@ -259,7 +257,14 @@ pub fn definitions() -> Vec<Value> {
              no_dep_graph shortfall), with how many other repos depend on each, and the modules that publish nothing \
              with why.\nExample: {\"repo\": \"host/acme/widget\"}"
                 .into(),
-            with(json!({"repo": repo}), &["repo"]),
+            with(
+                json!({
+                    "repo": repo,
+                    "include_transitive": {"type": "boolean", "default": false,
+                        "description": "not supported: the counts are of repos that declare the coordinate. true answers the same, with complete=false and indirect_not_counted in skipped"},
+                }),
+                &["repo"],
+            ),
         ),
         def(
             "lf_deps_resolve",
@@ -1085,6 +1090,20 @@ pub(crate) fn graph(
             from_graph = true;
             let out =
                 db.with(|conn| query::publishes(conn, &id, &f, &vis).map_err(graph_err(&id)))?;
+            // The counts leave out every indirect row, whatever the graph
+            // holds, so a call that asks for them is always told.
+            if f.include_transitive && !core.toolset().arm().is_frozen_deps() {
+                incomplete = true;
+                skipped.push(Skipped::new(
+                    "indirect_not_counted",
+                    SkipScope::default(),
+                    "include_transitive",
+                    "the counts are of repos that declare the coordinate: a repo that uses it only \
+                     through another package's lockfile entry is not counted; ask \
+                     lf_deps_dependents with include_transitive for the coordinate"
+                        .into(),
+                ));
+            }
             let t = out.truncated || out.non_publishing.len() < out.non_publishing_total;
             (
                 to_value(&out)?,

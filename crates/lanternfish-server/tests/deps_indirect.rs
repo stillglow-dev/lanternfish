@@ -1061,10 +1061,9 @@ fn hidden_repositories_and_refs_read_as_absent() {
             "verify_claims",
             json!({"claims": [{"repo": repo, "kind": "resolved_version_in_range", "subject": every}]}),
         ));
-        calls.push((
-            "lf_deps_impact",
-            json!({"repo": repo, "include_transitive": true}),
-        ));
+        for tool in ["lf_deps_impact", "lf_deps_publishes"] {
+            calls.push((tool, json!({"repo": repo, "include_transitive": true})));
+        }
         calls.push((
             "lf_deps_build_facts",
             json!({"repo": repo, "include_lock_only": true, "include_nonprimary": true}),
@@ -1329,4 +1328,45 @@ fn the_texts_do_not_claim_bazel() {
     let t = lanternfish_server::deps::DEPS_INSTRUCTIONS;
     assert!(t.contains("Bazel files are not read"), "{t}");
     assert_eq!(t.matches("Bazel").count(), 1, "{t}");
+}
+
+/// `lf_deps_publishes` counts the repositories that declare a coordinate,
+/// never those with an indirect row only: a call that asks for them is
+/// told so, and one that does not is unchanged.
+#[test]
+fn publishes_says_that_indirect_rows_are_not_counted() {
+    for repo in ["n/npm", "n/go", "n/npm-empty"] {
+        let core = restricted("u", &[repo], Arm::Deps);
+        let ask = |a: Value| answer(&core, "u", "lf_deps_publishes", &a);
+        let a = ask(json!({"repo": repo, "include_transitive": true}));
+        assert_eq!(a["ok"]["complete"], json!(false), "{a}");
+        let n = a["ok"]["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["reason"] == json!("indirect_not_counted"))
+            .count();
+        assert_eq!(n, 1, "{a}");
+        assert!(a["text"].as_str().unwrap().contains("indirect_not_counted"));
+        let plain = ask(json!({"repo": repo}));
+        assert_complete(&plain);
+        assert!(!plain.to_string().contains("indirect_not_counted"));
+        assert_eq!(a["ok"]["results"], plain["ok"]["results"]);
+        assert_eq!(
+            normalize(&[plain]),
+            normalize(&[ask(json!({"repo": repo, "include_transitive": false}))])
+        );
+        let old = restricted("u", &[repo], Arm::Deps1);
+        let args = json!({"repo": repo, "include_transitive": true});
+        assert_complete(&answer(&old, "u", "lf_deps_publishes", &args));
+    }
+    let defs = lanternfish_server::deps::definitions();
+    let d = defs
+        .iter()
+        .find(|d| d["name"] == json!("lf_deps_publishes"))
+        .unwrap();
+    let text = d["inputSchema"]["properties"]["include_transitive"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(text.contains("indirect_not_counted"), "{text}");
 }
