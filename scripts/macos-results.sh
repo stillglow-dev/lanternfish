@@ -53,12 +53,12 @@ list() { # path, name of the list, filter for an entry, fewest entries
   }
   sed '/^= /d' <<<"$lines"
 }
-jobs() { # run id, which attempts; every run has jobs, if only skipped ones
-  list "runs/$1/jobs?filter=$2&per_page=100" jobs "$filter" 1
+jobs() { # run id, which attempts, fewest jobs
+  list "runs/$1/jobs?filter=$2&per_page=100" jobs "$filter" "$3"
 }
 
 if [ "$mode" = summary ]; then
-  found="$(jobs "$GITHUB_RUN_ID" latest)"
+  found="$(jobs "$GITHUB_RUN_ID" latest 1)"
   no_mac=""
   for part in $parts; do
     says="$(awk -v p="$part" '$3 == p { print $2 }' <<<"$found")"
@@ -77,11 +77,19 @@ if [ "$mode" = summary ]; then
   exit 0
 fi
 
-ids="$(list "workflows/ci.yml/runs?branch=main&head_sha=$GITHUB_SHA&per_page=100" workflow_runs .id 0)"
+runs="$(list "workflows/ci.yml/runs?branch=main&head_sha=$GITHUB_SHA&per_page=100" workflow_runs '"\(.id) \(.status) \(.conclusion)"' 0)"
 found=""
-for id in $ids; do
-  found+="$(jobs "$id" all)"$'\n'
-done
+while read -r id status conclusion; do
+  [ -n "$id" ] || continue # no run at all
+  # A run has jobs, if only skipped ones, unless it still waits for another
+  # run or was cancelled while it did.
+  case "$status $conclusion" in
+    "completed cancelled") fewest=0 ;;
+    "completed "* | "null "*) fewest=1 ;;
+    *) fewest=0 ;;
+  esac
+  found+="$(jobs "$id" all "$fewest")"$'\n'
+done <<<"$runs"
 # The API gives the newest run first, and a run can end after a later one:
 # the time each job ended decides. All times are UTC in one format.
 found="$(sort <<<"$found")"

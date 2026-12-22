@@ -43,10 +43,20 @@ exec jq -r "$5" "$API/$f.json"
 STUB
 chmod 755 "$TMP/bin/gh"
 
-runs() { # ids of the runs on the commit, the newest first, as the API has them
+# The runs on the commit, the newest first, as the API has them: an id, and
+# after a colon its conclusion (success if none is given), or `queued`.
+runs() {
+  local i list=""
   rm -f "$TMP"/api/*.json
-  local IFS=,
-  echo "{\"total_count\":$#,\"workflow_runs\":[$(for i in "$@"; do printf '{"id":%s},' "$i"; done | sed 's/,$//')]}" >"$TMP/api/runs.json"
+  for i in "$@"; do
+    case "$i" in
+      *:queued) i="{\"id\":${i%:*},\"status\":\"queued\",\"conclusion\":null}" ;;
+      *:*) i="{\"id\":${i%:*},\"status\":\"completed\",\"conclusion\":\"${i#*:}\"}" ;;
+      *) i="{\"id\":$i,\"status\":\"completed\",\"conclusion\":\"success\"}" ;;
+    esac
+    list="$list${list:+,}$i"
+  done
+  echo "{\"total_count\":$#,\"workflow_runs\":[$list]}" >"$TMP/api/runs.json"
 }
 # A job: part, hour it ended, its conclusion, the conclusion of its step
 # `tests` (none: the job has no steps, as when no Mac came).
@@ -188,9 +198,33 @@ sed 's/"total_count":2/"total_count":3/' "$TMP/api/runs.json" >"$TMP/runs" && mv
 partial "a list with fewer runs than it counts"
 : >"$TMP/api/runs.json"
 partial "an empty list of runs"
-printf '%s\n' '{"total_count":2,"workflow_runs":[{"id":2}]}' '{"total_count":2,"workflow_runs":[{"id":1}]}' >"$TMP/api/runs.json"
+printf '%s\n' '{"total_count":2,"workflow_runs":[{"id":2,"status":"completed","conclusion":"success"}]}' \
+  '{"total_count":2,"workflow_runs":[{"id":1,"status":"completed","conclusion":"success"}]}' >"$TMP/api/runs.json"
 needed
 wants "the count is that of all pages together" 0 run=false .
+# A run that waited for another one, and was perhaps cancelled then, has no
+# jobs, and GitHub says so.
+no_jobs='{"total_count":0,"jobs":[]}'
+for how in cancelled queued; do
+  runs "2:$how" 1
+  jobs_of 1 "$(each pass 01)"
+  echo "$no_jobs" >"$TMP/api/2.json"
+  needed
+  wants "a $how run without jobs changes nothing" 0 run=false .
+  echo '{"total_count":1,"jobs":[]}' >"$TMP/api/2.json"
+  partial "a $how run with fewer jobs than it counts"
+  : >"$TMP/api/2.json"
+  partial "an empty answer for a $how run"
+done
+runs 2:failure 1
+jobs_of 1 "$(each pass 01)"
+echo "$no_jobs" >"$TMP/api/2.json"
+partial "a failed run without jobs"
+runs 2 1
+jobs_of 1 "$(each pass 01)"
+echo "$no_jobs" >"$TMP/api/2.json"
+sed 's/"status":"completed","conclusion":"success"/"x":0/' "$TMP/api/runs.json" >"$TMP/runs" && mv "$TMP/runs" "$TMP/api/runs.json"
+partial "a run without a status and without jobs"
 runs 1
 jobs_of 1 "$(each pass 01 crates)" "$(j crates 01 success cancelled)"
 needed
