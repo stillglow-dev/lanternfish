@@ -1615,3 +1615,118 @@ fn the_text_cap_never_cuts_the_follow_up_block() {
         }
     }
 }
+
+/// The graph's `limit`, the response cap, the follow-up and text sections
+/// and the sweep's budget can cut one answer together: each is named.
+#[test]
+fn deps_answers_name_every_cut() {
+    let f = fx();
+    let why = |arm, budgets, tool: &str, args: Value| {
+        let c = core_with(&f.full, Arc::new(AllVisible::new(t0())), arm, budgets);
+        let v = answer(&c, "alice", tool, &args);
+        assert_eq!(v["ok"]["complete"], json!(false), "{v}");
+        let t = &v["ok"]["truncation_reason"];
+        (
+            t["kind"].as_str().unwrap().to_string(),
+            t.get("also").cloned(),
+        )
+    };
+    let tiny = Budgets {
+        verify_bytes_batch: 1,
+        ..Budgets::default()
+    };
+    let bulk = |limit: u64, fmt: &str| json!({"coordinate": "npm:bulk-dep", "limit": limit, "response_format": fmt});
+    let widget = |limit: u64| json!({"coordinate": "maven:com.example:widget", "limit": limit});
+    let dep = "lf_deps_dependents";
+    let some = |v: Value| Some(v);
+    // The limit, then the response cap: of the graph alone, and of the
+    // graph next to the arm's own section.
+    for arm in [Arm::Deps1, Arm::Deps1Union, Arm::Deps1Followup] {
+        for fmt in ["concise", "detailed"] {
+            let (kind, also) = why(arm, Budgets::default(), dep, bulk(199, fmt));
+            if kind == "cap" {
+                assert_eq!(also, some(json!(["k_limit"])), "{arm:?} {fmt}");
+            } else {
+                assert_eq!((kind.as_str(), also), ("k_limit", None), "{arm:?} {fmt}");
+            }
+        }
+    }
+    let (kind, also) = why(
+        Arm::Deps1Union,
+        Budgets::default(),
+        dep,
+        bulk(199, "concise"),
+    );
+    assert_eq!((kind.as_str(), also), ("cap", some(json!(["k_limit"]))));
+    // The limit, and the text sweep's budget.
+    let (kind, also) = why(Arm::Deps1Union, tiny, dep, widget(1));
+    assert_eq!((kind.as_str(), also), ("k_limit", some(json!(["budget"]))));
+    // The sweep's budget, and the cap on the rows it found.
+    let many = json!({"coordinate": "maven:org.bulk:many"});
+    let both = (8..16).any(|i| {
+        let budgets = Budgets {
+            verify_bytes_batch: 1 << i,
+            ..Budgets::default()
+        };
+        why(Arm::Deps1Union, budgets, dep, many.clone())
+            == ("budget".to_string(), Some(json!(["cap"])))
+    });
+    assert!(both, "no budget cut both the sweep and its rows");
+    // One cut alone.
+    let (kind, also) = why(Arm::Deps1Union, Budgets::default(), dep, widget(1));
+    assert_eq!((kind.as_str(), also), ("k_limit", None));
+    let (kind, also) = why(Arm::Deps1Union, tiny, dep, widget(200));
+    assert_eq!((kind.as_str(), also), ("budget", None));
+}
+
+/// The cuts a served answer shows are the ones it names, wherever the
+/// response size fell: in the graph section, the text section, or the
+/// room the whole text had left.
+#[test]
+fn deps_cuts_shown_are_the_cuts_named() {
+    let f = fx();
+    let mut fitted = false;
+    for arm in [Arm::Deps1Union, Arm::Deps1Followup] {
+        let c = open(&f.full, arm);
+        for coordinate in ["npm:bulk-dep", "maven:org.bulk:many"] {
+            for fmt in ["concise", "detailed"] {
+                for limit in [1, 10, 20, 30, 40, 50, 60, 80, 100, 150, 190, 199, 200] {
+                    let args =
+                        json!({"coordinate": coordinate, "limit": limit, "response_format": fmt});
+                    let v = answer(&c, "alice", "lf_deps_dependents", &args);
+                    let (e, r) = (&v["ok"], &v["ok"]["results"]);
+                    let at = format!("{arm:?} {args}: {}", e["truncation_reason"]);
+                    let shown = r["results"].as_array().unwrap().len() as u64;
+                    let total = r["total"].as_u64().unwrap();
+                    let limited = total > limit;
+                    let mut want = BTreeSet::new();
+                    if limited {
+                        want.insert("k_limit");
+                    }
+                    if shown < total.min(limit) || r["text_candidates"]["truncated"] == json!(true)
+                    {
+                        want.insert("cap");
+                    }
+                    let t = &e["truncation_reason"];
+                    let named: BTreeSet<&str> = t["kind"]
+                        .as_str()
+                        .into_iter()
+                        .chain(
+                            t["also"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str),
+                        )
+                        .collect();
+                    assert_eq!(named, want, "{at}");
+                    fitted |= limited
+                        && t["hint"]
+                            .as_str()
+                            .is_some_and(|h| h.contains("graph rows were cut so"));
+                }
+            }
+        }
+    }
+    assert!(fitted, "no graph section was cut to fit an arm's own");
+}
