@@ -1134,19 +1134,18 @@ mod cargo {
         }
 
         /// Cargo: `exclude` (a path prefix) beats a glob in `members`, and an
-        /// exact `members` entry beats `exclude`.
+        /// exact `members` entry (a path prefix too) beats `exclude`.
         fn excludes(&self, rel: &str) -> bool {
-            if self.explicit.contains(rel) {
-                return false;
-            }
+            let mut excluded = false;
             let mut cur = rel;
             while !cur.is_empty() {
-                if self.exclude.contains(cur) {
-                    return true;
+                if self.explicit.contains(cur) {
+                    return false;
                 }
+                excluded |= self.exclude.contains(cur);
                 cur = dirname(cur);
             }
-            false
+            excluded
         }
     }
 

@@ -236,6 +236,38 @@ fn members_are_found_as_cargo_finds_them() {
     assert!(is_member(&cut, "x", &[("m", "m", "")]));
 }
 
+/// `exclude` does not count for what lies below an exact member, only for
+/// what lies below a glob.
+#[test]
+fn a_package_below_an_exact_member_is_not_excluded() {
+    for (members, lockfile) in [("m", "Cargo.lock"), ("m*", "none"), ("other", "none")] {
+        let got = join(&[
+            (
+                "Cargo.toml",
+                &format!("[workspace]\nmembers = [\"{members}\", \"n\"]\nexclude = [\"m\"]\n"),
+            ),
+            (
+                "n/Cargo.toml",
+                "[package]\nname = \"n\"\nversion = \"0.1.0\"\n\
+                 [dependencies]\nx = { path = \"../m/in\" }\n",
+            ),
+            (
+                "m/Cargo.toml",
+                "[package]\nname = \"m\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "m/in/Cargo.toml",
+                "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "Cargo.lock",
+                &lock(&[("m 0.1.0", &[]), ("n 0.1.0", &["x"]), ("x 0.1.0", &[])]),
+            ),
+        ]);
+        assert_eq!(got.lockfile("m/in/Cargo.toml"), lockfile, "{members}");
+    }
+}
+
 #[test]
 fn a_workspace_in_a_folder_has_its_own_members() {
     let package = |name: &str, rest: &str| {
