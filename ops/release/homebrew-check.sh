@@ -110,8 +110,8 @@ W="" TAPDIR="" INSTALLED=0 TAP_MADE=0 TAPNAME="" SRV_PID="" LIM_PID="" HELD="" S
 #   every brew runs in the background and is waited for, and its output goes
 #   to a file, not through $(...).
 # - cleanup first stops the background children (LIM_PID, SRV_PID), and sends
-#   TERM again until they are gone: a signal that comes while a child is being
-#   started can be lost. It does not ask `jobs`: after a trap in `wait`, bash
+#   USR1 again until they are gone. Not TERM: a caller may have it ignored, and
+#   so the children too. It does not ask `jobs`: after a trap in `wait`, bash
 #   can go on listing a child that is gone.
 # - from its first line cleanup ignores further signals, and so does the brew
 #   it runs: what was made is undone once, within the time limits. That brew
@@ -128,7 +128,7 @@ cleanup() { # EXIT-CODE
     # The helper needs a little over 5 s at most; KILL after 60 s is only so
     # that this ends whatever happens.
     n=0
-    while [[ "$n" -lt 600 ]] && kill -s TERM "$pid" 2>/dev/null; do
+    while [[ "$n" -lt 600 ]] && kill -s USR1 "$pid" 2>/dev/null; do
       n=$((n + 1)); sleep 0.1
     done
     if [[ "$n" == 600 ]]; then kill -s KILL "$pid" 2>/dev/null || :; fi
@@ -165,8 +165,9 @@ cat >"$W/tlimit.py" <<'PY'
 import os, signal, subprocess, sys, time
 secs = float(sys.argv[1])
 got = []
-# TERM is ignored on entry only in the script's cleanup, which must finish.
-cleaning = signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
+# TERM is ignored on entry in the script's cleanup, which must finish, or
+# because the caller ignores it. The script's own USR1 always counts.
+ignoring = signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
 
 # The handler only takes a note. It must not wait for the child itself: it
 # may have interrupted a wait that holds Popen's lock, and would then wait
@@ -174,10 +175,10 @@ cleaning = signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
 # the child has a session of its own, so if a signal ended this process
 # without them, nobody would stop the child.
 def on_signal(num, frame):
-    if not cleaning:
+    if num == signal.SIGUSR1 or not ignoring:
         got.append(num)
 
-for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGUSR1):
     signal.signal(s, on_signal)
 
 def signal_group(sig):
@@ -285,7 +286,8 @@ if [[ "$MODE" == local ]]; then
   { cat "$SYS_CA"; echo; cat "$W/ca/cert.pem"; } >"$W/ca/trust.pem" || die "cannot make the trust file"
   say "trust file: the roots of $SYS_CA and the throwaway certificate"
   cat >"$W/server.py" <<'PY'
-import functools, http.server, ssl, sys
+import functools, http.server, os, signal, ssl, sys
+signal.signal(signal.SIGUSR1, lambda *a: os._exit(0))  # bash reports a child that a signal ended
 root, cert, key, port, portfile = sys.argv[1:6]
 class H(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *a):

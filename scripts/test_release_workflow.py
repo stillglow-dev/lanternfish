@@ -504,6 +504,7 @@ open(a["--out"], "w").write("".join(
     def test_the_formula_points_at_the_local_server_only(self):
         r = self.local()
         self.assertEqual(r.returncode, 0, self.out(r))
+        self.assertNotIn("server.py", r.stderr)  # bash reports a child that a signal ended
         urls = re.findall(r"https://\S+/lanternfish-client-\S+", r.stdout)
         self.assertTrue(urls, r.stdout)
         for u in urls:
@@ -699,13 +700,24 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             p.stderr.close()
             p.wait(timeout=limit)
 
+    def gone(self, pid):
+        import os, time
+        for _ in range(100):  # the first process may take a moment to collect it
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            time.sleep(0.05)
+        return False
+
     def undo_calls(self):
         return [c for c in self.made_calls() if re.match(r"^(brew (untap|uninstall)|uninstalled)", c)]
 
-    def interrupted(self, env, drive, mode="local"):
+    def interrupted(self, env, drive, mode="local", ignored=None):
         """Runs the script in a process group of its own, calls drive(p),
-        then requires that it ends, that nothing it started still holds its
-        output, and that no tap, keg or temporary file is left."""
+        then requires that it ends, that nothing it started still runs or
+        holds its output, and that no tap, keg or temporary file is left.
+        ignored: a signal the caller ignores."""
         import os, shutil, signal, subprocess
         e = {"PATH": f"{self.trap}:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin", "HOME": str(self.d / "realhome"),
              "TMPDIR": str(self.tmp), "LF_BREW": str(self.brew), "LF_BREW_PREFIX": str(self.fake / "prefix"),
@@ -719,6 +731,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         cmd = ["bash", str(HB_SCRIPT), mode]
         if mode == "local":
             cmd += ["--release", str(self.rel), "--tap", str(self.tap), "--tap-commit", self.commit, "--version", self.V]
+        if ignored:
+            cmd = ["bash", "-c", f"trap '' {ignored}; exec \"$@\"", "sh"] + cmd
         p = subprocess.Popen(cmd, env=e, start_new_session=True,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
@@ -728,12 +742,14 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             self.fail("did not stop on the signal")
         finally:
             left = (self.fake / "hung").read_text().split() if (self.fake / "hung").exists() else []
+            alive = [x for x in left if not self.gone(int(x))]
             for kill, pid in [(os.killpg, p.pid)] + [(os.kill, int(x)) for x in left]:
                 try:
                     kill(pid, signal.SIGKILL)
                 except (ProcessLookupError, PermissionError):
                     pass
             self.collected(p)
+        self.assertEqual(alive, [], "still running after the end")
         self.assertNotEqual(p.returncode, 0, out + err)
         self.assertNotIn("still at", err, "said that the tap is left")
         self.assertEqual(list(self.tmp.iterdir()), [], "left files in TMPDIR")
@@ -831,6 +847,20 @@ exec {sys.executable} "$@"
                 self.assertIn(rc, (130, 143))
                 self.assertEqual(self.undo_calls(),
                                  ["brew uninstall --force lfrg", "uninstalled", "brew untap stillglow-dev/tap"])
+
+    def test_a_caller_that_ignores_term_does_not_slow_the_end(self):
+        import os, signal, time
+        for mode in ("local", "published"):
+            with self.subTest(mode=mode):
+                def drive(p):
+                    self.await_file("hanging")
+                    os.killpg(p.pid, signal.SIGTERM)  # ignored, so the run goes on
+                    time.sleep(0.5)
+                    self.assertEqual(self.undo_calls(), [])
+                    self.t0 = time.monotonic()
+                    os.kill(p.pid, signal.SIGINT)
+                self.assertEqual(self.interrupted({"FAKE_HANG": "test"}, drive, mode=mode, ignored="TERM"), 130)
+                self.assertLess(time.monotonic() - self.t0, 30)
 
     def test_output_held_by_a_stray_process_does_not_hang_these_tests(self):
         import os, signal, subprocess, time
