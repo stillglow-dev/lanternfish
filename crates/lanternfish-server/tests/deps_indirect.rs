@@ -900,6 +900,86 @@ const CASES: &[(&str, &str, Files, Want)] = &[
         ],
         Unclaimed(7),
     ),
+    // Dependencies only the build can name, and values that hold none.
+    (
+        "c/gradle",
+        "maven:org.ex:deep",
+        &[
+            ("settings.gradle", SETTINGS),
+            (
+                "build.gradle",
+                "plugins { id 'java' }\n\ndependencies {\n    implementation(System.getenv('LIB'))\n}\n",
+            ),
+        ],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
+    (
+        "c/setup-version",
+        "pypi:deep",
+        &[(
+            "setup.py",
+            "from setuptools import setup\nsetup(name=\"app\", version=open(\"v\").read(), install_requires=[\"left\"], extras_require={})\n",
+        )],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
+    (
+        "c/setup-cfg-file",
+        "pypi:deep",
+        &[
+            (
+                "setup.cfg",
+                "[metadata]\nname = app\nversion = attr: app.v\n\n[options]\ninstall_requires = file: requirements.txt\n",
+            ),
+            ("requirements.txt", COMPILED),
+        ],
+        Partial(1),
+    ),
+    (
+        "c/dynamic-file",
+        "pypi:deep",
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"app\"\ndynamic = [\"version\", \"dependencies\"]\n\n[tool.setuptools.dynamic]\ndependencies = { file = [\"requirements.txt\"] }\n",
+            ),
+            ("requirements.txt", "left==1.0.0\n"),
+        ],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
+    // The parent, which bob does not see, defines the property.
+    (
+        "c/pom-child",
+        "maven:org.ex:deep",
+        &[(
+            "pom.xml",
+            "<project>\n  <parent><groupId>org.ex</groupId><artifactId>up</artifactId><version>1.0</version><relativePath/></parent>\n  <artifactId>child</artifactId>\n  <dependencies>\n    <dependency><groupId>${left.group}</groupId><artifactId>left</artifactId><version>1.0</version></dependency>\n  </dependencies>\n</project>\n",
+        )],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
+    (
+        "c/pom-parent",
+        "maven:org.ex:deep",
+        &[(
+            "pom.xml",
+            "<project>\n  <groupId>org.ex</groupId>\n  <artifactId>up</artifactId>\n  <version>1.0</version>\n  <packaging>pom</packaging>\n  <properties><left.group>org.ex</left.group></properties>\n</project>\n",
+        )],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
     // Lockfiles whose packages no package.json here declares.
     (
         "l/workspace-gone",
@@ -1645,6 +1725,12 @@ cases! {
     an_ordinary_nuget_project_is_read_in_full: "h/nuget",
     an_ordinary_cargo_workspace_is_disclosed: "h/cargo",
     many_broken_manifests_are_all_counted: "u/cargo-many",
+    a_computed_gradle_dependency_is_disclosed: "c/gradle",
+    a_setup_py_with_a_computed_version_is_disclosed: "c/setup-version",
+    a_setup_cfg_that_reads_a_requirements_file_is_disclosed: "c/setup-cfg-file",
+    a_pyproject_that_reads_a_requirements_file_is_disclosed: "c/dynamic-file",
+    a_pom_with_a_property_of_its_parent_is_disclosed: "c/pom-child",
+    a_parent_pom_is_disclosed: "c/pom-parent",
     a_lockfile_of_a_missing_workspace_member_is_disclosed: "l/workspace-gone",
     a_lockfile_of_an_example_member_is_disclosed: "l/workspace-example",
     a_yarn_lock_beside_an_empty_package_is_disclosed: "l/name-only-yarn",
@@ -1718,13 +1804,38 @@ fn broken_manifests(repo: &str) -> u64 {
     }
 }
 
+/// The files of a case that leave a dependency for the build to name.
+fn computed_files(repo: &str) -> u64 {
+    match repo {
+        "n/setup-computed"
+        | "n/setup-build"
+        | "n/setup-compiled"
+        | "n/py-dynamic"
+        | "m/setup-kwargs"
+        | "m/setup-kwargs-compiled"
+        | "m/nuget-computed-id"
+        | "c/gradle"
+        | "c/pom-child" => 1,
+        _ => 0,
+    }
+}
+
 /// `a` says that `n` manifests were not read, once, and is not complete;
 /// with none it is complete.
 fn assert_manifests(a: &Value, n: u64) {
+    assert_direct(a, n, 0);
+}
+
+/// `a` says that `unread` manifests were not read and that `computed` files
+/// leave a dependency to the build, each once with the files, and is
+/// complete when there is neither.
+fn assert_direct(a: &Value, unread: u64, computed: u64) {
     assert!(entries(a).is_empty(), "{a}");
-    assert_eq!(a["ok"]["complete"], json!(n == 0), "{a}");
-    {
-        let (reason, noun) = ("manifest_not_read", "manifest(s)");
+    assert_eq!(a["ok"]["complete"], json!(unread + computed == 0), "{a}");
+    for (reason, noun, n) in [
+        ("manifest_not_read", "manifest(s)", unread),
+        ("computed_dependency", "file(s)", computed),
+    ] {
         let said: Vec<&Value> = a["ok"]["skipped"]
             .as_array()
             .into_iter()
@@ -1732,7 +1843,7 @@ fn assert_manifests(a: &Value, n: u64) {
             .filter(|s| s["reason"] == json!(reason))
             .collect();
         assert_eq!(said.len(), usize::from(n > 0), "{reason}: {a}");
-        let Some(said) = said.first() else { return };
+        let Some(said) = said.first() else { continue };
         assert_eq!(said["count"], json!(n), "{a}");
         let hint = said["suggested"]["hint"].as_str().unwrap();
         assert!(hint.starts_with(&format!("{n} {noun} (")), "{hint}");
@@ -1787,7 +1898,11 @@ fn a_direct_answer_says_which_manifests_were_not_read() {
             // A coordinate of another ecosystem has nothing to do with it.
             let other = *repo == "s/gitmodules-broken" && args.get("coordinate").is_some();
             let unread = if other { 0 } else { broken_manifests(repo) };
-            assert_manifests(&a, unread);
+            // What a repository publishes does not rest on what it uses; the
+            // number of its dependents does, when it publishes anything.
+            let results = &a["ok"]["results"]["results"];
+            let none = tool == "lf_deps_publishes" && results == &json!([]);
+            assert_direct(&a, unread, if none { 0 } else { computed_files(repo) });
         }
         let impact = answer(&core, "u", "lf_deps_impact", &json!({"repo": repo}));
         assert_complete(&impact);
@@ -2109,6 +2224,7 @@ fn a_hidden_ref_that_is_asked_for_counts_as_absent() {
             (
                 unread(conn, &q, vis).unwrap(),
                 manifests::unread(conn, &[q], vis).unwrap(),
+                manifests::computed(conn, &[q], vis).unwrap(),
             )
         };
         let got = read(&full, &vis);
@@ -2122,7 +2238,7 @@ fn a_hidden_ref_that_is_asked_for_counts_as_absent() {
             assert_ne!(read(&full, &Visible::All), got, "{asked:?}");
         }
     }
-    assert_eq!(hidden, 14);
+    assert_eq!(hidden, 15);
 }
 
 /// A file that gave no module is asked about by its path or its folder.
@@ -2160,7 +2276,7 @@ fn frozen_arms_are_unchanged() {
     }
 }
 
-/// bob does not see twelve repositories with unread indirect packages, nor
+/// bob does not see thirteen repositories with unread indirect packages, nor
 /// one branch of two repositories he does see.
 const BOB: &[&str] = &[
     "n/*",
@@ -2170,6 +2286,8 @@ const BOB: &[&str] = &[
     "s/*",
     "m/*",
     "h/*",
+    "c/*",
+    "!c/pom-parent",
     "!m/cargo-no-package",
     "!l/name-only-yarn",
     "!s/gitmodules-broken",
@@ -2192,6 +2310,7 @@ fn bob_sees(repo: &str, rf: &str) -> bool {
             | "n/cargo-nolock"
             | "n/maven"
             | "m/cargo-no-package"
+            | "c/pom-parent"
             | "l/name-only-yarn"
             | "s/gitmodules-broken"
             | "u/npm-broken"
@@ -2298,15 +2417,20 @@ fn hidden_repositories_and_refs_read_as_absent() {
     let direct = json!({"coordinate": "npm:left"});
     assert_manifests(&answer(&a, "bob", "lf_deps_dependents", &direct), 0);
     let nuget = json!({"coordinate": "nuget:left"});
-    assert_manifests(&answer(&a, "bob", "lf_deps_dependents", &nuget), 5);
+    assert_direct(&answer(&a, "bob", "lf_deps_dependents", &nuget), 5, 1);
     // A caller who sees everything counts them all.
     let all = restricted(
         "alice",
-        &["n/*", "u/*", "p/*", "l/*", "s/*", "m/*", "h/*"],
+        &["n/*", "u/*", "p/*", "l/*", "s/*", "m/*", "h/*", "c/*"],
         Arm::Deps,
     );
     assert_manifests(&answer(&all, "alice", "lf_deps_dependents", &direct), 2);
-    assert_manifests(&answer(&all, "alice", "lf_deps_dependents", &nuget), 6);
+    assert_direct(&answer(&all, "alice", "lf_deps_dependents", &nuget), 6, 1);
+    // The parent that defines a property is hidden from bob: the child reads
+    // the same for both.
+    let pom = json!({"repo": "c/pom-child"});
+    assert_direct(&answer(&a, "bob", "lf_deps_dependencies", &pom), 0, 1);
+    assert_direct(&answer(&all, "alice", "lf_deps_dependencies", &pom), 0, 1);
     let npm = answer(
         &all,
         "alice",
@@ -2358,7 +2482,7 @@ fn dependencies_counts_the_modules_of_the_repo() {
             json!({"repo": repo}),
             json!({"repo": repo, "include_transitive": false}),
         ] {
-            assert_manifests(&ask(plain), broken_manifests(repo));
+            assert_direct(&ask(plain), broken_manifests(repo), computed_files(repo));
         }
     }
     // Every ref of the repository the caller sees, and no other repository.

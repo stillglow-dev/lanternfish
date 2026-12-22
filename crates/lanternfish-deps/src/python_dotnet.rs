@@ -652,15 +652,24 @@ fn run_python(files: &[&SourceFile], out: &mut Out<'_>) {
         }
     }
 
+    let read: HashSet<&str> = drafts
+        .values()
+        .flat_map(|d| d.reqs.iter().map(|f| f.path.as_str()))
+        .collect();
     // Phase 1: read each module's manifests, create modules and publications.
     let mut dir_modules: HashMap<String, PyModuleInfo> = HashMap::new();
     let mut pending: Vec<(PyModuleInfo, Vec<FileDeps<'_>>)> = Vec::new();
     for (dir, d) in &drafts {
         let mut names: Vec<NameFact<'_>> = Vec::new();
         let mut decls: Vec<FileDeps<'_>> = Vec::new();
+        let mut fixed = Fixed::default();
         if let Some(f) = d.pyproject {
             if let Some(text) = text_of(f, out) {
-                let (project, poetry) = parse_pyproject(f, text, out);
+                fixed = Fixed::of(text, out.limits.max_nesting);
+                let (project, poetry) = {
+                    let setup = d.setup_py.is_some() || d.setup_cfg.is_some();
+                    parse_pyproject(f, text, setup, &read, out)
+                };
                 for (facts, conf) in [(project, Confidence::Exact), (poetry, Confidence::Exact)] {
                     if let Some((n, line)) = facts.name.clone() {
                         names.push(NameFact {
@@ -677,7 +686,7 @@ fn run_python(files: &[&SourceFile], out: &mut Out<'_>) {
         }
         if let Some(f) = d.setup_cfg {
             if let Some(text) = text_of(f, out) {
-                let facts = parse_setup_cfg(f, text, out);
+                let facts = parse_setup_cfg(f, text, &read, out);
                 if let Some((n, line)) = facts.name.clone() {
                     names.push(NameFact {
                         name: n,
@@ -692,7 +701,7 @@ fn run_python(files: &[&SourceFile], out: &mut Out<'_>) {
         }
         if let Some(f) = d.setup_py {
             if let Some(text) = text_of(f, out) {
-                let facts = parse_setup_py(f, text, names.is_empty(), out);
+                let facts = parse_setup_py(f, text, names.is_empty(), fixed, out);
                 if let Some((n, line)) = facts.name.clone() {
                     names.push(NameFact {
                         name: n,
@@ -1110,6 +1119,10 @@ fn emit_requirements(
                 line,
             } => {
                 let prov = f.at(Some(*line));
+                // A `-c` constraints file pins versions; it adds no deps.
+                if *constraint {
+                    continue;
+                }
                 let Some(path) = join_norm(dirname(&f.path), target) else {
                     out.info(
                         prov,
@@ -1118,10 +1131,6 @@ fn emit_requirements(
                     );
                     continue;
                 };
-                // A `-c` constraints file pins versions; it adds no deps.
-                if *constraint {
-                    continue;
-                }
                 let Some(inc) = by_path.get(path.as_str()) else {
                     out.info(
                         prov,
@@ -1427,11 +1436,108 @@ fn pep508_array(
     }
 }
 
+/// The note on a pyproject.toml that leaves its dependencies to the build.
+pub(crate) const DYNAMIC_DEPENDENCIES: &str =
+    "[project] dynamic names dependencies that the build computes";
+
+/// Whether `files`, named by the manifest `f`, are all requirements files
+/// of the same module that this parser reads, so they have rows.
+fn own_requirements<'v>(
+    f: &SourceFile,
+    files: impl IntoIterator<Item = &'v str>,
+    read: &HashSet<&str>,
+) -> bool {
+    let dir = dirname(&f.path);
+    let mut any = false;
+    files.into_iter().all(|p| {
+        any = true;
+        join_norm(dir, p.trim())
+            .is_some_and(|p| read.contains(p.as_str()) && py_module_dir(&p) == dir)
+    }) && any
+}
+
+impl Fixed {
+    fn of(pyproject: &str, max_nesting: usize) -> Fixed {
+        let (root, errs) = toml_lite::parse(pyproject, max_nesting);
+        if !errs.is_empty() || root.get("project").is_none() {
+            return Fixed::default();
+        }
+        let listed = match root.path(&["project", "dynamic"]) {
+            None => Some(Vec::new()),
+            // An entry that is no string could be anything.
+            Some(v) => v
+                .as_arr()
+                .and_then(|a| a.iter().map(|x| x.as_str()).collect::<Option<Vec<_>>>()),
+        };
+        let not = |k: &str| listed.as_ref().is_some_and(|l| !l.contains(&k));
+        Fixed {
+            dependencies: not("dependencies"),
+            extras: not("optional-dependencies"),
+        }
+    }
+}
+
+/// The line of a `[project] dynamic` that names dependencies no file read
+/// here lists. A setup.py or setup.cfg beside it (`setup`) says itself what
+/// it declares.
+fn dynamic_dependencies(
+    f: &SourceFile,
+    root: &toml_lite::Value,
+    setup: bool,
+    read: &HashSet<&str>,
+) -> Option<u32> {
+    let dynamic = root.path(&["project", "dynamic"])?;
+    let named = |k: &str| {
+        dynamic
+            .as_arr()
+            .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(k)))
+    };
+    let listed = |v: Option<&toml_lite::Value>| {
+        let Some(file) = v.and_then(|v| v.get("file")) else {
+            return false;
+        };
+        match file.as_arr() {
+            Some(a) => {
+                a.iter().all(|x| x.as_str().is_some())
+                    && own_requirements(f, a.iter().filter_map(|x| x.as_str()), read)
+            }
+            None => file
+                .as_str()
+                .is_some_and(|p| own_requirements(f, [p], read)),
+        }
+    };
+    let table = root.path(&["tool", "setuptools", "dynamic"]);
+    let open = |v: Option<&toml_lite::Value>| if v.is_none() { !setup } else { !listed(v) };
+    let deps = named("dependencies") && open(table.and_then(|t| t.get("dependencies")));
+    let extras = named("optional-dependencies")
+        && match table
+            .and_then(|t| t.get("optional-dependencies"))
+            .and_then(|v| v.as_table())
+        {
+            None => !setup,
+            Some(t) => t.iter().any(|(_, v)| !listed(Some(v))),
+        };
+    (deps || extras).then(|| dynamic.line())
+}
+
 /// `[project]`/`[dependency-groups]`/`[build-system]` facts, and
 /// `[tool.poetry]` facts, separately.
-fn parse_pyproject(f: &SourceFile, text: &str, out: &mut Out<'_>) -> (PyFacts, PyFacts) {
+fn parse_pyproject(
+    f: &SourceFile,
+    text: &str,
+    setup: bool,
+    read: &HashSet<&str>,
+    out: &mut Out<'_>,
+) -> (PyFacts, PyFacts) {
     let (root, errs) = toml_lite::parse(text, out.limits.max_nesting);
     report_toml_errors(out, f, &errs);
+    if let Some(line) = dynamic_dependencies(f, &root, setup, read) {
+        out.info(
+            f.at(Some(line)),
+            DiagCode::UnevaluatedExpression,
+            DYNAMIC_DEPENDENCIES,
+        );
+    }
     let mut pep = PyFacts::default();
     if let Some(project) = root.get("project") {
         if let Some(n) = project.get("name") {
@@ -1691,16 +1797,17 @@ fn ini_list(v: &str) -> Vec<(usize, &str)> {
     }
 }
 
-fn parse_setup_cfg(f: &SourceFile, text: &str, out: &mut Out<'_>) -> PyFacts {
+fn parse_setup_cfg(f: &SourceFile, text: &str, read: &HashSet<&str>, out: &mut Out<'_>) -> PyFacts {
     let mut facts = PyFacts::default();
     let sections = parse_ini(text);
     let add = |out: &mut Out<'_>, v: &str, line: u32, scope: Scope, deps: &mut Vec<RawDep>| {
-        if v.trim_start().starts_with("file:") {
-            out.info(
-                f.at(Some(line)),
-                DiagCode::UnevaluatedExpression,
-                "requirements loaded from a file: directive are not followed",
-            );
+        if let Some(files) = v.trim_start().strip_prefix("file:") {
+            let msg = if own_requirements(f, files.split(','), read) {
+                "requirements loaded from a file: directive; the file is read on its own"
+            } else {
+                "requirements loaded from a file: directive are not followed"
+            };
+            out.info(f.at(Some(line)), DiagCode::UnevaluatedExpression, msg);
             return;
         }
         for (off, item) in ini_list(v) {
@@ -1746,6 +1853,14 @@ fn parse_setup_cfg(f: &SourceFile, text: &str, out: &mut Out<'_>) -> PyFacts {
 }
 
 // --- setup.py: a Python tokenizer, read for literals only -----------------
+
+/// What a `[project]` table settles, so that a setup.py beside it cannot:
+/// setuptools refuses or ignores the argument unless `dynamic` names it.
+#[derive(Debug, Clone, Copy, Default)]
+struct Fixed {
+    dependencies: bool,
+    extras: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PyTok {
@@ -1899,9 +2014,128 @@ fn is_punct(toks: &[(PyTok, u32)], i: usize, c: u8) -> bool {
     matches!(toks.get(i), Some((PyTok::Punct(p), _)) if *p == c)
 }
 
-fn parse_setup_py(f: &SourceFile, text: &str, need_name: bool, out: &mut Out<'_>) -> PyFacts {
+/// The arguments of `setup(...)` that name packages.
+const SETUP_REQUIREMENTS: [&str; 4] = [
+    "install_requires",
+    "extras_require",
+    "tests_require",
+    "setup_requires",
+];
+
+/// Whether the expression that ends before `i` goes on: with an operator,
+/// a call, or `X if C else Y`. (`if C:` is the next statement.)
+fn continues(toks: &[(PyTok, u32)], i: usize) -> bool {
+    match toks.get(i) {
+        Some((PyTok::Punct(c), _)) => !matches!(c, b',' | b')' | b']' | b'}' | b'@' | b';'),
+        Some((PyTok::Ident(w), _)) if w == "or" || w == "and" => true,
+        Some((PyTok::Ident(w), _)) if w == "if" => toks[i + 1..]
+            .iter()
+            .find_map(|(t, _)| match t {
+                PyTok::Ident(w) if w == "else" => Some(true),
+                PyTok::Punct(b':') => Some(false),
+                _ => None,
+            })
+            .unwrap_or(true),
+        _ => false,
+    }
+}
+
+/// Whether the `{...}` or `dict(...)` at `i` has only literal keys, none of
+/// which names packages, and is the whole expression.
+fn plain_mapping(toks: &[(PyTok, u32)], i: usize) -> bool {
+    let call = matches!(toks.get(i), Some((PyTok::Ident(n), _)) if n == "dict");
+    let open = if call { i + 1 } else { i };
+    if !is_punct(toks, open, if call { b'(' } else { b'{' }) {
+        return false;
+    }
+    let mut depth = 0usize;
+    // The start of an entry, where its key is.
+    let mut entry = true;
+    for (j, (tok, _)) in toks.iter().enumerate().skip(open) {
+        match tok {
+            PyTok::Punct(b'(' | b'[' | b'{') if j == open || !(depth == 1 && entry) => depth += 1,
+            PyTok::Punct(b')' | b']' | b'}') => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return !continues(toks, j + 1);
+                }
+            }
+            PyTok::Punct(b',') if depth == 1 => entry = true,
+            _ if depth == 1 && entry => {
+                let key = match (tok, call) {
+                    (PyTok::Str { val, literal: true }, false) if is_punct(toks, j + 1, b':') => {
+                        val
+                    }
+                    (PyTok::Ident(k), true) if is_punct(toks, j + 1, b'=') => k,
+                    _ => return false,
+                };
+                if SETUP_REQUIREMENTS.contains(&key.as_str()) {
+                    return false;
+                }
+                entry = false;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether the mapping whose `setup(**...)` argument starts at `i` names no
+/// package for certain: a literal one, or a variable that the file only
+/// gives literal mappings and literal keys. Any other use of the variable
+/// could add a key.
+fn mapping_names_no_package(toks: &[(PyTok, u32)], i: usize) -> bool {
+    if plain_mapping(toks, i) {
+        return true;
+    }
+    let Some((PyTok::Ident(name), _)) = toks.get(i) else {
+        return false;
+    };
+    if !is_punct(toks, i + 1, b',') && !is_punct(toks, i + 1, b')') {
+        return false;
+    }
+    let mut given = false;
+    for (j, (tok, _)) in toks.iter().enumerate() {
+        if j == i || !matches!(tok, PyTok::Ident(n) if n == name) {
+            continue;
+        }
+        let assigned = is_punct(toks, j + 1, b'=') && !is_punct(toks, j + 2, b'=');
+        let key = match toks.get(j + 2) {
+            Some((PyTok::Str { val, literal: true }, _))
+                if is_punct(toks, j + 1, b'[') && is_punct(toks, j + 3, b']') =>
+            {
+                Some(val)
+            }
+            _ => None,
+        };
+        let dotted = j > 0 && is_punct(toks, j - 1, b'.');
+        match key {
+            _ if dotted => return false,
+            Some(k) if !SETUP_REQUIREMENTS.contains(&k.as_str()) => {}
+            None if assigned && plain_mapping(toks, j + 2) => given = true,
+            _ => return false,
+        }
+    }
+    given
+}
+
+fn parse_setup_py(
+    f: &SourceFile,
+    text: &str,
+    need_name: bool,
+    fixed: Fixed,
+    out: &mut Out<'_>,
+) -> PyFacts {
     let mut facts = PyFacts::default();
-    let toks = py_tokens(text, out.limits.max_facts_per_file.saturating_mul(10));
+    let max = out.limits.max_facts_per_file.saturating_mul(10);
+    let toks = py_tokens(text, max);
+    if toks.len() >= max {
+        out.warn(
+            f.at(None),
+            DiagCode::CountCap,
+            format!("more than {max} tokens in this file; the rest were not read"),
+        );
+    }
     let mut depth = 0usize;
     let mut setup_depth: Option<usize> = None;
     let mut saw_setup = false;
@@ -1932,7 +2166,9 @@ fn parse_setup_py(f: &SourceFile, text: &str, need_name: bool, out: &mut Out<'_>
                 if setup_depth.is_some_and(|d| depth == d + 1)
                     && is_punct(&toks, i + 1, b'*')
                     && i > 0
-                    && (is_punct(&toks, i - 1, b'(') || is_punct(&toks, i - 1, b',')) =>
+                    && (is_punct(&toks, i - 1, b'(') || is_punct(&toks, i - 1, b','))
+                    && !(fixed.dependencies && fixed.extras)
+                    && !mapping_names_no_package(&toks, i + 2) =>
             {
                 out.info(
                     f.at(Some(*line)),
@@ -1940,6 +2176,16 @@ fn parse_setup_py(f: &SourceFile, text: &str, need_name: bool, out: &mut Out<'_>
                     "setup(**...) is not extracted (setup.py is never evaluated)",
                 );
             }
+            // setuptools takes these from pyproject.toml.
+            PyTok::Ident(k)
+                if setup_depth.is_some_and(|d| depth == d + 1)
+                    && is_punct(&toks, i + 1, b'=')
+                    && !is_punct(&toks, i + 2, b'=')
+                    && ((k == "extras_require" && fixed.extras)
+                        || (k == "install_requires"
+                            && fixed.dependencies
+                            && !is_punct(&toks, i + 2, b'[')
+                            && !is_punct(&toks, i + 2, b'('))) => {}
             PyTok::Ident(k)
                 if setup_depth.is_some_and(|d| depth == d + 1)
                     && is_punct(&toks, i + 1, b'=')
@@ -1962,6 +2208,13 @@ fn parse_setup_py(f: &SourceFile, text: &str, need_name: bool, out: &mut Out<'_>
                     "install_requires" => {
                         setup_requires_list(&toks, i + 2, line, f, out, &mut facts.deps);
                     }
+                    // An empty list or table declares nothing.
+                    "extras_require" | "tests_require" | "setup_requires"
+                        if matches!(
+                            (toks.get(i + 2), toks.get(i + 3)),
+                            (Some((PyTok::Punct(b'['), _)), Some((PyTok::Punct(b']'), _)))
+                                | (Some((PyTok::Punct(b'{'), _)), Some((PyTok::Punct(b'}'), _)))
+                        ) && (is_punct(&toks, i + 4, b',') || is_punct(&toks, i + 4, b')')) => {}
                     "extras_require" | "tests_require" | "setup_requires" => out.info(
                         f.at(Some(line)),
                         DiagCode::UnevaluatedExpression,
@@ -2008,6 +2261,14 @@ fn setup_requires_list(
     i += 1;
     loop {
         if is_punct(toks, i, close) {
+            // `[...] + MORE`
+            if !is_punct(toks, i + 1, b',') && !is_punct(toks, i + 1, b')') {
+                out.info(
+                    f.at(Some(line)),
+                    DiagCode::UnevaluatedExpression,
+                    "install_requires is not a plain literal list",
+                );
+            }
             return;
         }
         let item_line = toks.get(i).map_or(line, |t| t.1);
@@ -5410,8 +5671,17 @@ fast =
             ("name='a', **kw", true),
             ("**kw", true),
             ("name='a',\n    **{'install_requires': ['x']}", true),
-            ("name='a', **dict(x=1),", true),
+            ("name='a', **dict(tests_require=1),", true),
             ("name='a', size=2**3", false),
+            (
+                "name='a', **{'zip_safe': False, 'x': {'install_requires': 1}}",
+                false,
+            ),
+            ("name='a', **dict(zip_safe=False)", false),
+            ("name='a', **{'zip_safe': False, **kw}", true),
+            ("name='a', **dict(more, zip_safe=False)", true),
+            ("name='a', **({'zip_safe': False} | kw)", true),
+            ("name='a', **{'zip_safe': False}.fromkeys(K)", true),
             ("name='a', options=dict(**kw)", false),
             ("name='a', packages=find_packages()", false),
         ] {
@@ -5422,6 +5692,70 @@ fast =
             });
             assert_eq!(noted, want, "{args}: {:?}", out.diagnostics);
         }
+    }
+
+    #[test]
+    fn a_mapping_that_names_no_package_is_told_from_one_that_may() {
+        let noted = |files: &[SourceFile]| {
+            run(files).diagnostics.iter().any(|d| {
+                d.message.starts_with("setup(**") || d.message.starts_with("install_requires")
+            })
+        };
+        let setup = |before: &str| {
+            file(
+                "setup.py",
+                &format!("from x import setup, load\n{before}\nsetup(name='a', **kw)\n"),
+            )
+        };
+        for (before, want) in [
+            ("kw = {}\nkw['long_description'] = open('r').read()", false),
+            (
+                "kw = {'cmdclass': {}}\nif X:\n    kw = dict(ext_modules=[Y(a=1)])",
+                false,
+            ),
+            ("", true),
+            ("kw = load()", true),
+            ("kw = {}\nkw['install_requires'] = ['x']", true),
+            ("kw = {}\nkw[KEY] = ['x']", true),
+            ("kw = {}\nkw.update(load())", true),
+            ("kw = {}\nload(kw)", true),
+            ("kw = {}\nkw |= load()", true),
+            ("kw = {'install_requires': ['x']}", true),
+            ("kw = {} if X else load()", true),
+            ("kw = {} \\\n    or load()", true),
+            ("kw = {}\n@deco\ndef f():\n    pass", false),
+            ("def f(kw):\n    pass\nkw = {}", true),
+        ] {
+            assert_eq!(noted(&[setup(before)]), want, "{before}");
+        }
+        // A [project] table settles what setup.py cannot override.
+        let project = |more: &str| {
+            file(
+                "pyproject.toml",
+                &format!("[project]\nname = 'a'\n{more}\n"),
+            )
+        };
+        let read = || file("setup.py", "setup(install_requires=read('r'))\n");
+        for (more, want) in [
+            ("dependencies = ['x']", false),
+            ("dynamic = ['version']", false),
+            ("dynamic = ['dependencies']", true),
+        ] {
+            assert_eq!(noted(&[project(more), read()]), want, "{more}");
+            assert_eq!(
+                noted(&[project(more), setup("kw = load()")]),
+                want,
+                "{more}"
+            );
+        }
+        assert!(noted(&[
+            project("dynamic = ['optional-dependencies']"),
+            setup("")
+        ]));
+        assert!(noted(&[
+            file("pyproject.toml", "[build-system]\nrequires = []\n"),
+            read()
+        ]));
     }
 
     #[test]

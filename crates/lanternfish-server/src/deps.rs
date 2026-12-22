@@ -703,6 +703,34 @@ fn manifest_skip(
     ))
 }
 
+/// The `computed_dependency` shortfall: the manifests `queries` cover that
+/// leave a dependency for the build to name ([`manifests::computed`]).
+/// `None` on the frozen deps arms, and for an answer asked for indirect
+/// packages: [`indirect_skip`] counts such a file unless a lockfile lists
+/// every package.
+fn computed_skip(
+    core: &Core,
+    conn: &Connection,
+    queries: &[indirect::Query<'_>],
+    vis: &Visible,
+    scope: Option<(&str, &str)>,
+    indirect: bool,
+) -> Result<Option<Skipped>, ToolError> {
+    if indirect || core.toolset().arm().is_frozen_deps() {
+        return Ok(None);
+    }
+    let u = manifests::computed(conn, queries, vis)
+        .map_err(|_| crate::oplog::internal_at("deps.computed", "deps_store"))?;
+    Ok(files_skip(
+        "computed_dependency",
+        "file(s)",
+        "declare dependencies that only the build can name, so these may have no row here; read \
+         the files",
+        &u,
+        scope,
+    ))
+}
+
 /// Most bytes of file names in one entry; the first one is always named.
 const MAX_NAMED_BYTES: usize = 1 << 10;
 
@@ -1149,7 +1177,9 @@ pub(crate) fn graph(
                     false => None,
                 };
                 let files = manifest_skip(core, conn, &[q], &vis, None, ask)?;
-                Ok((out, short.into_iter().chain(files).collect::<Vec<_>>()))
+                let computed = computed_skip(core, conn, &[q], &vis, None, ask)?;
+                let all = short.into_iter().chain(files).chain(computed);
+                Ok((out, all.collect::<Vec<_>>()))
             })?;
             incomplete |= !short.is_empty();
             skipped.extend(short);
@@ -1189,7 +1219,9 @@ pub(crate) fn graph(
                     false => None,
                 };
                 let files = manifest_skip(core, conn, &[q], &vis, None, ask)?;
-                Ok((out, short.into_iter().chain(files).collect::<Vec<_>>()))
+                let computed = computed_skip(core, conn, &[q], &vis, None, ask)?;
+                let all = short.into_iter().chain(files).chain(computed);
+                Ok((out, all.collect::<Vec<_>>()))
             })?;
             incomplete |= !short.is_empty();
             skipped.extend(short);
@@ -1235,9 +1267,12 @@ pub(crate) fn graph(
                     ..Default::default()
                 }));
                 let files = manifest_skip(core, conn, &queries, &vis, None, false)?;
-                Ok((out, files))
+                // What it publishes does not rest on what it depends on.
+                let others = queries.get(1..).unwrap_or_default();
+                let computed = computed_skip(core, conn, others, &vis, None, false)?;
+                Ok((out, files.into_iter().chain(computed).collect::<Vec<_>>()))
             })?;
-            incomplete |= files.is_some();
+            incomplete |= !files.is_empty();
             skipped.extend(files);
             // The counts leave out every indirect row, whatever the graph
             // holds, so a call that asks for them is always told.
@@ -1280,9 +1315,11 @@ pub(crate) fn graph(
                     ..Default::default()
                 };
                 let files = manifest_skip(core, conn, &[q], &vis, None, false)?;
-                Ok((out, files))
+                // How many repositories depend on it rests on these.
+                let computed = computed_skip(core, conn, &[q], &vis, None, false)?;
+                Ok((out, files.into_iter().chain(computed).collect::<Vec<_>>()))
             })?;
-            incomplete |= files.is_some();
+            incomplete |= !files.is_empty();
             skipped.extend(files);
             (
                 to_value(&out)?,
@@ -1394,7 +1431,9 @@ pub(crate) fn graph(
                     false => None,
                 };
                 let files = manifest_skip(core, conn, &[q], &vis, at, ask)?;
-                Ok((out, short.into_iter().chain(files).collect::<Vec<_>>()))
+                let computed = computed_skip(core, conn, &[q], &vis, at, ask)?;
+                let all = short.into_iter().chain(files).chain(computed);
+                Ok((out, all.collect::<Vec<_>>()))
             })?;
             incomplete |= !short.is_empty();
             skipped.extend(short);
@@ -1470,7 +1509,9 @@ pub(crate) fn graph(
                     false => None,
                 };
                 let files = manifest_skip(core, conn, &[q], &vis, None, ask)?;
-                Ok((out, short.into_iter().chain(files).collect::<Vec<_>>()))
+                let computed = computed_skip(core, conn, &[q], &vis, None, ask)?;
+                let all = short.into_iter().chain(files).chain(computed);
+                Ok((out, all.collect::<Vec<_>>()))
             })?;
             incomplete |= !short.is_empty();
             skipped.extend(short);

@@ -7,14 +7,19 @@
 //! declared". That holds for every answer, also for one that does not ask
 //! for indirect packages ([`super::indirect`] covers those that do).
 //!
-//! A lockfile declares nothing and is not counted. Neither is an
-//! expression that needs the build to run (`install_requires=read(...)`):
-//! the file was read, and the note is in `lf_deps_dependencies`.
+//! A lockfile declares nothing and is not counted.
+//!
+//! **Computed declarations.** A file that was read can still leave its
+//! dependencies to the build: `install_requires=read(...)`, a Gradle
+//! notation held in a variable, a POM property nothing defines. The parser
+//! notes it, or keeps a row whose name is not known, and [`computed`] finds
+//! those files. A value that names no package (`version=read(...)`, a
+//! computed version of a known package) is not one of them.
 //!
 //! **Visibility.** As in [`super::indirect`]: only snapshots the caller
 //! sees are looked up, and only notes the file itself decides count.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -24,7 +29,7 @@ use super::indirect::{
 };
 use crate::model::{Ecosystem, ModuleRole};
 use crate::parser::{basename, classify_role};
-use crate::python_dotnet::is_requirements;
+use crate::python_dotnet::{DYNAMIC_DEPENDENCIES, is_requirements};
 use crate::query::Visible;
 
 /// The manifests that were not read in full.
@@ -100,6 +105,93 @@ fn bears_on(module: &str, e: Ecosystem, path: &str) -> bool {
 /// The manifests that `vis` sees and any of `queries` covers which were
 /// not read in full.
 pub fn unread(conn: &Connection, queries: &[Query<'_>], vis: &Visible) -> Result<UnreadManifests> {
+    scan(conn, queries, vis, |sid, _| Ok(read_notes(conn, sid)?.cut))
+}
+
+/// The manifests that `vis` sees and any of `queries` covers which declare
+/// a dependency that only the build can name.
+pub fn computed(
+    conn: &Connection,
+    queries: &[Query<'_>],
+    vis: &Visible,
+) -> Result<UnreadManifests> {
+    let mut notes = conn.prepare_cached(
+        "SELECT DISTINCT path, message FROM diagnostic
+          WHERE snapshot_id = ?1 AND code = 'unevaluated-expression'",
+    )?;
+    // A Maven or Gradle declaration whose name is not known is a row with a
+    // reason. Only the parser gives one, except for a name no repository
+    // could have; a project of the same build is no package.
+    let mut rows = conn.prepare_cached(
+        "SELECT DISTINCT path FROM dependency
+          WHERE snapshot_id = ?1 AND res_kind = 'unresolved' AND ecosystem = 'maven'
+            AND source != 'locked' AND res_reason NOT LIKE 'malformed %'
+            AND res_reason NOT LIKE '%matches no project in this build'",
+    )?;
+    scan(conn, queries, vis, |sid, queries| {
+        let mut out = BTreeSet::new();
+        for r in notes.query_map(params![sid], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))? {
+            let (path, message) = r?;
+            if hides_dependency(&message) {
+                out.insert(path);
+            }
+        }
+        if queries
+            .iter()
+            .any(|q| q.ecosystem.is_none_or(|e| e == Ecosystem::Maven))
+        {
+            for r in rows.query_map(params![sid], |r| r.get(0))? {
+                out.insert(r?);
+            }
+        }
+        Ok(out)
+    })
+}
+
+/// Whether a parser's note on an expression it does not evaluate says that
+/// a dependency may have no row. The others are about a name, a version or
+/// a publication, or about a dependency that has its row.
+fn hides_dependency(message: &str) -> bool {
+    const STARTS: [&str; 9] = [
+        // Python: setup.py, setup.cfg, pyproject.toml, requirements files.
+        "setup(extras_require=...) ",
+        "setup(tests_require=...) ",
+        "setup(setup_requires=...) ",
+        "setup(**...) ",
+        "setup.py has no setup(...) call",
+        "install_requires ",
+        "included requirements file ",
+        "include \"",
+        "URL requirement with no #egg= name",
+    ];
+    const WHOLE: [&str; 3] = [
+        "non-string requirement entry",
+        DYNAMIC_DEPENDENCIES,
+        "requirements loaded from a file: directive are not followed",
+    ];
+    if WHOLE.contains(&message) || STARTS.iter().any(|s| message.starts_with(s)) {
+        return true;
+    }
+    // MSBuild: a computed package id, and an import that was not followed.
+    // The toolset's own files, which every older project imports, declare
+    // no package.
+    let m = message.strip_prefix("conditional ").unwrap_or(message);
+    if let Some(p) = m.strip_prefix("import \"") {
+        return !["$(MSBuild", "$(VSToolsPath", "$(VCTargetsPath"]
+            .iter()
+            .any(|t| p.starts_with(t));
+    }
+    m.starts_with("imported file ") || m.starts_with("package id ")
+}
+
+/// The manifests that `vis` sees and any of `queries` covers, of the paths
+/// `find` gives for a snapshot (and the queries that cover it).
+fn scan(
+    conn: &Connection,
+    queries: &[Query<'_>],
+    vis: &Visible,
+    mut find: impl FnMut(i64, &[&Query<'_>]) -> Result<BTreeSet<String>>,
+) -> Result<UnreadManifests> {
     let mut refs: BTreeMap<(String, String), Vec<&Query<'_>>> = BTreeMap::new();
     for q in queries {
         for r in refs_of(conn, q, vis)? {
@@ -116,7 +208,7 @@ pub fn unread(conn: &Connection, queries: &[Query<'_>], vis: &Visible) -> Result
         else {
             continue;
         };
-        for p in &read_notes(conn, sid)?.cut {
+        for p in &find(sid, queries)? {
             let Some(e) = declares(p) else { continue };
             let wanted = queries.iter().any(|q| {
                 q.ecosystem.is_none_or(|x| x == e)
@@ -159,6 +251,128 @@ mod tests {
             (".gitmodules", Ecosystem::GitSubmodule),
         ] {
             assert_eq!(declares(p), Some(e), "{p}");
+        }
+    }
+
+    /// The notes of the parsers themselves, so a reworded one is noticed.
+    #[test]
+    fn a_computed_declaration_is_told_from_a_computed_value() {
+        let hides = |path: &str, text: &str| -> bool {
+            let file = crate::parser::SourceFile {
+                path: path.into(),
+                blob_oid: "a".repeat(40),
+                bytes: text.as_bytes().to_vec(),
+                kind: crate::parser::FileKind::Manifest,
+            };
+            let snapshot = crate::model::SnapshotId {
+                repo_id: "h/r".into(),
+                ref_name: "refs/heads/main".into(),
+                commit: "c".repeat(40),
+            };
+            let input = crate::parser::ParseInput {
+                snapshot: &snapshot,
+                files: &[file],
+                gitlinks: &[],
+                superproject_url: "",
+                limits: &crate::parser::Limits::DEFAULT,
+            };
+            crate::default_parsers()
+                .iter()
+                .filter(|p| !p.detect(&[path]).is_empty())
+                .flat_map(|p| p.parse(&input).diagnostics)
+                .any(|d| hides_dependency(&d.message))
+        };
+        let setup = |args: &str| format!("from setuptools import setup\nsetup({args})\n");
+        let csproj = |body: &str| format!("<Project>{body}</Project>");
+        for (path, text, want) in [
+            (
+                "setup.py",
+                setup("name='a', install_requires=read('r')"),
+                true,
+            ),
+            (
+                "setup.py",
+                setup("name='a', install_requires=['x', Y]"),
+                true,
+            ),
+            (
+                "setup.py",
+                setup("name='a', install_requires=['x'] + Y"),
+                true,
+            ),
+            ("setup.py", setup("name='a', extras_require=EXTRAS"), true),
+            ("setup.py", setup("name='a', **kw"), true),
+            ("setup.py", "main()\n".into(), true),
+            ("setup.py", setup("name='a', version=read('v')"), false),
+            (
+                "setup.py",
+                setup("name=NAME, install_requires=['x']"),
+                false,
+            ),
+            (
+                "setup.py",
+                setup("name='a', extras_require={}, tests_require=[]"),
+                false,
+            ),
+            (
+                "setup.cfg",
+                "[options]\ninstall_requires = file: deps.txt\n".into(),
+                true,
+            ),
+            (
+                "setup.cfg",
+                "[metadata]\nversion = attr: a.v\n".into(),
+                false,
+            ),
+            (
+                "pyproject.toml",
+                "[project]\nname = 'a'\ndynamic = ['dependencies']\n".into(),
+                true,
+            ),
+            (
+                "pyproject.toml",
+                "[project]\nname = 'a'\ndynamic = ['version']\n".into(),
+                false,
+            ),
+            ("requirements.txt", "-r common.txt\n".into(), true),
+            ("requirements.txt", "-r ../common.txt\n".into(), true),
+            (
+                "requirements.txt",
+                "-c common.txt\n-c ../pins.txt\nx==1\n".into(),
+                false,
+            ),
+            (
+                "requirements.txt",
+                "x @ https://h.invalid/x.tar.gz\n".into(),
+                false,
+            ),
+            (
+                "a.csproj",
+                csproj("<ItemGroup><PackageReference Include=\"$(X)\" Version=\"1\"/></ItemGroup>"),
+                true,
+            ),
+            (
+                "a.csproj",
+                csproj("<ItemGroup><PackageReference Include=\"X\" Version=\"$(V)\"/></ItemGroup>"),
+                false,
+            ),
+            (
+                "a.csproj",
+                csproj("<Import Project=\"$(Root)/deps.props\"/>"),
+                true,
+            ),
+            (
+                "a.csproj",
+                csproj("<Import Project=\"eng/deps.proj\"/>"),
+                true,
+            ),
+            (
+                "a.csproj",
+                csproj("<Import Project=\"$(MSBuildToolsPath)\\Microsoft.CSharp.targets\"/>"),
+                false,
+            ),
+        ] {
+            assert_eq!(hides(path, &text), want, "{path}: {text}");
         }
     }
 

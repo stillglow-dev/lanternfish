@@ -163,6 +163,7 @@ CREATE INDEX dependency_coord ON dependency(ecosystem, name);
 CREATE INDEX dependency_module ON dependency(module_id);
 CREATE INDEX dependency_snapshot ON dependency(snapshot_id);
 CREATE INDEX dependency_res_repo ON dependency(res_repo_id);
+CREATE INDEX dependency_unresolved ON dependency(snapshot_id) WHERE res_kind = 'unresolved';
 CREATE INDEX publication_coord ON publication(ecosystem, name);
 CREATE INDEX publication_snapshot ON publication(snapshot_id);
 CREATE INDEX module_snapshot ON module(snapshot_id);
