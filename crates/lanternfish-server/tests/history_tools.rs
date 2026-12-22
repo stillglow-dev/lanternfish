@@ -28,6 +28,7 @@ use lanternfish_core::git::hardened_git;
 use lanternfish_core::git::history::SpawnHook;
 use lanternfish_core::{Engine, HashAlgo, Manifest, RefEntry, RepoEntry};
 use lanternfish_index::SpikeEngine;
+use lanternfish_oracle::history::ORange;
 use lanternfish_server::admission::{Budgets, CancelToken};
 use lanternfish_server::clock::{Clock, ManualClock};
 use lanternfish_server::core::{Core, CoreConfig};
@@ -1259,17 +1260,13 @@ fn line_history_withholds_ranges_of_unsearchable_sides() {
         .collect();
     assert_eq!(
         skips,
-        vec![
-            ("binary".to_owned(), 2),
-            ("file_too_large".to_owned(), 2),
-            // R123 (audit F2, review M1): the evil merge differs from its
-            // first parent, so `log -L` may leave main's chain there: an
-            // entry with no count (0 here), and a shortfall (review M2).
-            ("merge_side_history".to_owned(), 0),
-        ],
+        vec![("binary".to_owned(), 2), ("file_too_large".to_owned(), 2),],
         "{v}"
     );
-    assert_eq!(ok(&v)["complete"], json!(false), "{v}");
+    // The evil merge differs from its first parent, so `log -L` may leave
+    // main's chain there; the walk over every parent (R156) shows that it
+    // missed nothing.
+    assert_eq!(ok(&v)["complete"], json!(true), "{v}");
 }
 
 /// A bare repository of one file built with plumbing, for the R123
@@ -1399,83 +1396,65 @@ const SIDE_HINT: &str = "at a merge the line walk follows one parent; commits th
                          these lines on another parent may be missing; file_history lists \
                          every commit that changed the file";
 
-/// R123 (audit F2): at a merge, `log -L` follows only a parent whose
+/// The answer is complete: every page has no `merge_side_history`
+/// entry and says `complete: true`.
+fn assert_complete(v: &Value) {
+    assert!(side_entries(v).is_empty(), "{v}");
+    assert_eq!(ok(v)["complete"], json!(true), "{v}");
+}
+
+/// R123 (audit F2), R156: at a merge, `log -L` follows only a parent whose
 /// range is unchanged and no option makes it walk the others. Here `s1`
 /// (a side branch) and `m1` (main) make the same change to line 2, and
-/// the merge keeps it: git lists `m1` and `c1`, never `s1`. The answer
-/// must say so: a `merge_side_history` entry counts the file's changes
-/// off main's first-parent chain (the merge equals its first parent, so
-/// that count bounds what is missing); file_history lists `s1`. The
-/// entry is a shortfall (design decision on review M2): `complete: false`,
-/// and `on_incomplete: "error"` refuses the answer.
+/// the merge keeps it: git lists `m1` and `c1`, never `s1`. The walk over
+/// every parent adds `s1`, after git's rows, and the answer is complete.
 #[test]
-fn line_history_names_merge_side_changes_it_may_miss() {
+fn line_history_lists_a_side_change_log_l_skips() {
     let g = Mini::new();
     let sh = shape_side_same_change(&g);
-    let s1 = sh.id("s1");
     let core = core_on(&g.snap(&sh.tip, &sh.tree), small_vis(), true, None);
-    let args = sh.args();
-    let v = call(&core, "bob", "line_history", &args);
-    assert!(!line_ids(&v).contains(&s1), "git now follows s1: {v}");
-    let side = side_entries(&v);
-    assert_eq!(side.len(), 1, "{v}");
-    assert_eq!(side[0]["count"], json!(1), "{v}");
-    assert_eq!(side[0]["suggested"]["hint"], json!(SIDE_HINT), "{v}");
-    assert_eq!(ok(&v)["complete"], json!(false), "{v}");
-    let mut strict = args.clone();
+    let v = call(&core, "bob", "line_history", &sh.args());
+    let ids: Vec<String> = line_ids(&v).iter().map(|i| sh.name(i)).collect();
+    assert_eq!(ids, ["m1", "c1", "s1"], "{v}");
+    assert_complete(&v);
+    let mut strict = sh.args();
     strict["on_incomplete"] = json!("error");
     let e = call(&core, "bob", "line_history", &strict);
     assert!(
-        e.get("err").is_some(),
-        "error mode passed a short answer: {e}"
+        e.get("err").is_none(),
+        "error mode refused a full answer: {e}"
     );
-    assert!(e.to_string().contains("merge_side_history"), "{e}");
-    let f = call(
-        &core,
-        "bob",
-        "file_history",
-        &json!({"repo": "fixtures/small", "path": "f.txt"}),
-    );
-    assert!(f.to_string().contains(&s1), "{f}");
 }
 
-/// R123 review M1, case 1: the merge keeps the side's version, so
-/// `log -L` takes the second parent and skips main's `m1` and `m2`. The
-/// side count (1, `s1`, which git did list) would be low: the entry is
-/// there with no count.
+/// R123 review M1 case 1, R156: the merge keeps the side's version, so
+/// `log -L` takes the second parent and skips main's `m1` and `m2`; the
+/// walk over every parent lists them.
 #[test]
-fn line_history_discloses_first_parent_commits_a_merge_hides() {
+fn line_history_lists_first_parent_commits_a_merge_hides() {
     let g = Mini::new();
     let sh = shape_merge_keeps_side(&g);
-    let (m1, m2) = (sh.id("m1"), sh.id("m2"));
     let core = core_on(&g.snap(&sh.tip, &sh.tree), small_vis(), true, None);
     let v = call(&core, "bob", "line_history", &sh.args());
-    let ids = line_ids(&v);
-    assert!(
-        !ids.contains(&m1) && !ids.contains(&m2),
-        "git now follows main: {v}"
-    );
-    let e = side_entries(&v);
-    assert_eq!(e.len(), 1, "{v}");
-    assert_eq!(e[0]["count"], json!(null), "{v}");
-    assert_eq!(ok(&v)["complete"], json!(false), "{v}");
+    let ids: BTreeSet<String> = line_ids(&v).iter().map(|i| sh.name(i)).collect();
+    for want in ["m1", "m2", "s1", "base"] {
+        assert!(ids.contains(want), "{want} missing: {v}");
+    }
+    assert_complete(&v);
 }
 
-/// R123 review M1, case 2: a merge of a side that never touched `f`
-/// reverts main's `m1`. `log -L` lists only `base`, and no commit
-/// changed `f` off the first-parent chain: before, no entry at all.
+/// R123 review M1 case 2, R156: a merge of a side that never touched `f`
+/// reverts main's `m1`. `log -L` lists only `base`; the walk over every
+/// parent lists `m1` too, and the merge, changed against `m1`'s side but
+/// not against the other, is not a row.
 #[test]
-fn line_history_discloses_a_merge_that_reverts_a_change() {
+fn line_history_lists_a_change_a_merge_reverts() {
     let g = Mini::new();
     let sh = shape_merge_reverts_main(&g);
-    let m1 = sh.id("m1");
     let core = core_on(&g.snap(&sh.tip, &sh.tree), small_vis(), true, None);
     let v = call(&core, "bob", "line_history", &sh.args());
-    assert!(!line_ids(&v).contains(&m1), "git now follows m1: {v}");
-    let e = side_entries(&v);
-    assert_eq!(e.len(), 1, "{v}");
-    assert_eq!(e[0]["count"], json!(null), "{v}");
-    assert_eq!(ok(&v)["complete"], json!(false), "{v}");
+    let ids: Vec<String> = line_ids(&v).iter().map(|i| sh.name(i)).collect();
+    assert_eq!(ids, ["base", "m1"], "{v}");
+    assert_complete(&v);
 }
 
 // ------------------------------------------------ R156: line history oracle
@@ -1492,14 +1471,6 @@ struct LineCase {
 }
 
 impl LineCase {
-    fn id(&self, name: &str) -> String {
-        self.ids
-            .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, id)| id.clone())
-            .unwrap_or_else(|| panic!("no commit {name}"))
-    }
-
     fn args(&self) -> Value {
         json!({"repo": "fixtures/small", "path": self.path,
                "start_line": self.start, "end_line": self.end})
@@ -1563,18 +1534,67 @@ fn shape_merge_keeps_side(g: &Mini) -> LineCase {
     }
 }
 
-/// R123 review M1, case 2: a merge of a side that never touched `f`
+/// R123 review M1, case 2: a merge of a side that never touched the file
 /// reverts main's `m1`; `log -L` lists only `base`.
-fn shape_merge_reverts_main(g: &Mini) -> LineCase {
-    let base = g.commit(&g.tree(&[("f", b"a\nb\nc\n"), ("g", b"x\n")]), &[], 1);
-    let side = g.tree(&[("f", b"a\nb\nc\n"), ("g", b"y\n")]);
+fn shape_merge_reverts_main_at(g: &Mini, path: &'static str) -> LineCase {
+    let tree = |f: &[u8], other: &[u8]| g.tree(&[(path, f), ("zz", other)]);
+    let base = g.commit(&tree(b"a\nb\nc\n", b"x\n"), &[], 1);
+    let side = tree(b"a\nb\nc\n", b"y\n");
     let s1 = g.commit(&side, &[&base], 2);
-    let m1 = g.commit(&g.tree(&[("f", b"a\nB\nc\n"), ("g", b"x\n")]), &[&base], 3);
+    let m1 = g.commit(&tree(b"a\nB\nc\n", b"x\n"), &[&base], 3);
     let merge = g.commit(&side, &[&m1, &s1], 4);
     LineCase {
         ids: named(&[("base", &base), ("s1", &s1), ("m1", &m1), ("merge", &merge)]),
         tip: merge,
         tree: side,
+        path,
+        start: 2,
+        end: 2,
+    }
+}
+
+fn shape_merge_reverts_main(g: &Mini) -> LineCase {
+    shape_merge_reverts_main_at(g, "f")
+}
+
+/// The same under a path git prints with a trailing TAB in a patch's file
+/// headers (it has a space).
+fn shape_reverts_main_spaced(g: &Mini) -> LineCase {
+    shape_merge_reverts_main_at(g, "my f.txt")
+}
+
+/// The same under a path git also quotes (it has a non-ASCII letter).
+fn shape_reverts_main_quoted(g: &Mini) -> LineCase {
+    shape_merge_reverts_main_at(g, "\u{e9} f.txt")
+}
+
+/// The same reverting merge, here itself merged with an unrelated root
+/// that has no such file. Rewritten to the file's history, the outer merge
+/// has one parent, yet it is a merge; and an evil merge inside changes the
+/// line against both its parents, which are the same commit for the file.
+fn shape_absent_side(g: &Mini) -> LineCase {
+    let tree = |f: &[u8], other: &[u8]| g.tree(&[("f", f), ("zz", other)]);
+    let base = g.commit(&tree(b"a\nb\nc\n", b"0\n"), &[], 1);
+    let p1 = g.commit(&tree(b"a\nb\nc\n", b"1\n"), &[&base], 2);
+    let p2 = g.commit(&tree(b"a\nb\nc\n", b"2\n"), &[&base], 3);
+    let evil = g.commit(&tree(b"a\nE\nc\n", b"3\n"), &[&p1, &p2], 4);
+    let undo = tree(b"a\nb\nc\n", b"4\n");
+    let back = g.commit(&undo, &[&base, &evil], 5);
+    let other = g.commit(&g.tree(&[("zz", b"5\n")]), &[], 6);
+    let tree = tree(b"a\nT\nc\n", b"6\n");
+    let merge = g.commit(&tree, &[&back, &other], 7);
+    LineCase {
+        ids: named(&[
+            ("base", &base),
+            ("p1", &p1),
+            ("p2", &p2),
+            ("evil", &evil),
+            ("back", &back),
+            ("other", &other),
+            ("merge", &merge),
+        ]),
+        tip: merge,
+        tree,
         path: "f",
         start: 2,
         end: 2,
@@ -1605,6 +1625,44 @@ fn shape_dup_lines_linear(g: &Mini) -> LineCase {
     }
 }
 
+/// Two commits, no merge: `child` repeats line 2. With the indent
+/// heuristic git's patch shows the new line at 2, without it at 3, and the
+/// line walk tracks it at 3. When the two differed, `log -L` listed
+/// `child` with an empty patch for line 3.
+fn shape_repeated_line(g: &Mini) -> LineCase {
+    let root = g.commit(&g.tree(&[("f", b"\nb\n}\n")]), &[], 1);
+    let t = g.tree(&[("f", b"\nb\nb\n}\n")]);
+    let child = g.commit(&t, &[&root], 2);
+    LineCase {
+        ids: named(&[("root", &root), ("child", &child)]),
+        tip: child,
+        tree: t,
+        path: "f",
+        start: 3,
+        end: 3,
+    }
+}
+
+/// The patch `log -L` prints aligns as the walk behind it does, so a row
+/// always has its ranges: a repeated line once made the whole answer
+/// `history_unavailable`.
+#[test]
+fn line_history_answers_for_a_repeated_line() {
+    let g = Mini::new();
+    let sh = shape_repeated_line(&g);
+    let core = core_on(&g.snap(&sh.tip, &sh.tree), small_vis(), true, None);
+    let v = call(&core, "bob", "line_history", &sh.args());
+    let ids: Vec<String> = line_ids(&v).iter().map(|i| sh.name(i)).collect();
+    assert_eq!(ids, ["child"], "{v}");
+    let r = &ok(&v)["results"]["commits"][0]["ranges"][0];
+    assert_eq!(
+        (&r["new_start"], &r["new_len"]),
+        (&json!(3), &json!(1)),
+        "{v}"
+    );
+    assert_eq!(ok(&v)["complete"], json!(true), "{v}");
+}
+
 /// How a seed shapes its DAG ([`shape_generated`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum GenMode {
@@ -1613,9 +1671,11 @@ enum GenMode {
     Unique,
     /// Unique lines, plus octopus merges and a second, unrelated root.
     Shapes,
-    /// As `Shapes`, with about half the lines drawn from a small pool of
-    /// common ones (blank, braces, indented), so diffs have more than one
-    /// valid alignment (review M1).
+    /// As `Shapes`, with about 85% of the lines drawn from a small pool of
+    /// common ones (blank, braces, an indented return, `a`, `b`), so many
+    /// diffs have more than one valid alignment (review M1), and with
+    /// edits that repeat a block of lines just after itself: git can place
+    /// the added copy before or after the original.
     Dup,
 }
 
@@ -1645,10 +1705,10 @@ fn shape_generated(g: &Mini, seed: u64) -> LineCase {
         n: i64,
         ids: Vec<(String, String)>,
     }
-    const POOL: [&str; 7] = ["", "}", "{", "    return 0;", "    x", "b", "a"];
+    const POOL: [&str; 6] = ["", "}", "{", "    return 0;", "a", "b"];
     impl Gen<'_> {
         fn line(&mut self) -> String {
-            if self.mode == GenMode::Dup && self.rng.random_bool(0.5) {
+            if self.mode == GenMode::Dup && self.rng.random_bool(0.85) {
                 return POOL[self.rng.random_range(0..POOL.len())].to_owned();
             }
             self.fresh += 1;
@@ -1657,6 +1717,12 @@ fn shape_generated(g: &Mini, seed: u64) -> LineCase {
         fn edit(&mut self, f: &mut Vec<String>) {
             for _ in 0..self.rng.random_range(1..=2) {
                 let i = self.rng.random_range(0..f.len());
+                if self.mode == GenMode::Dup && self.rng.random_bool(0.4) {
+                    let j = f.len().min(i + self.rng.random_range(2..=3));
+                    let block = f[i..j].to_vec();
+                    f.splice(j..j, block);
+                    continue;
+                }
                 match self.rng.random_range(0..4) {
                     0 if f.len() > 3 => {
                         f.remove(i);
@@ -1783,12 +1849,19 @@ fn shape_generated(g: &Mini, seed: u64) -> LineCase {
 /// The seeds of the generated cases (see [`gen_mode`]).
 const ORACLE_SEEDS: std::ops::Range<u64> = 0..100;
 
+/// Seeds outside [`ORACLE_SEEDS`] that once showed a difference. 1084: two
+/// sides bring neighbouring lines of the range to one commit, `c2`, which
+/// only deletes the lines between them.
+const PINNED_SEEDS: [u64; 1] = [1084];
+
 /// What the product listed for a range, every page followed.
 struct LinePages {
     commits: BTreeSet<String>,
     merges: BTreeSet<String>,
     /// Each page's `merge_side_history` entries.
     side: Vec<Vec<Value>>,
+    /// How many `skipped` entries each page has.
+    skipped: Vec<usize>,
     /// Each page's `complete`.
     complete: Vec<bool>,
 }
@@ -1800,6 +1873,7 @@ fn line_pages(core: &Core, args: &Value) -> LinePages {
         commits: BTreeSet::new(),
         merges: BTreeSet::new(),
         side: Vec::new(),
+        skipped: Vec::new(),
         complete: Vec::new(),
     };
     loop {
@@ -1813,6 +1887,8 @@ fn line_pages(core: &Core, args: &Value) -> LinePages {
             }
         }
         out.side.push(side_entries(&v));
+        out.skipped
+            .push(ok(&v)["skipped"].as_array().unwrap().len());
         out.complete.push(ok(&v)["complete"] == json!(true));
         match ok(&v)["results"]["cursor"].as_str() {
             Some(c) => a["cursor"] = json!(c),
@@ -1824,21 +1900,27 @@ fn line_pages(core: &Core, args: &Value) -> LinePages {
 /// A named builder of a fixed line-history case.
 type CaseBuilder = (&'static str, fn(&Mini) -> LineCase);
 
-/// Every oracle case: R123's three shapes and review M1's linear
-/// repeated-line case (mode `None`), then the generated ones.
+/// Every oracle case: R123's three shapes, the last of them also under
+/// paths git decorates in patch headers, a merge with a side that lacks the
+/// file, and two linear repeated-line cases (mode `None`), then the generated
+/// ones.
 fn oracle_cases(mut each: impl FnMut(&str, Option<GenMode>, &Mini, &LineCase)) {
-    let fixed: [CaseBuilder; 4] = [
+    let fixed: [CaseBuilder; 8] = [
         ("side_same_change", shape_side_same_change),
         ("merge_keeps_side", shape_merge_keeps_side),
         ("merge_reverts_main", shape_merge_reverts_main),
+        ("reverts_main_spaced", shape_reverts_main_spaced),
+        ("reverts_main_quoted", shape_reverts_main_quoted),
+        ("absent_side", shape_absent_side),
         ("dup_lines_linear", shape_dup_lines_linear),
+        ("repeated_line", shape_repeated_line),
     ];
     for (name, build) in fixed {
         let g = Mini::new();
         let sh = build(&g);
         each(name, None, &g, &sh);
     }
-    for seed in ORACLE_SEEDS {
+    for seed in ORACLE_SEEDS.chain(PINNED_SEEDS) {
         let g = Mini::new();
         let sh = shape_generated(&g, seed);
         each(&format!("seed {seed}"), Some(gen_mode(seed)), &g, &sh);
@@ -1999,9 +2081,197 @@ fn line_history_oracle_agrees_with_git() {
     assert!(sum(3) >= 1, "no case where blame's alignment matters");
     let dup = varies.get("Dup").copied().unwrap_or(0);
     assert!(
-        dup >= 2,
+        dup >= 10,
         "only {dup} repeated-line cases with a heuristic-dependent diff"
     );
+}
+
+/// How O5 and O6 differ, or `None`. `between` is what O5 lists and O6 does
+/// not by construction (`line_history_between_sides`): O5 must list all of
+/// it, and nothing else that O6 lacks. A merge has no such exception.
+fn oracles_differ(
+    sh: &LineCase,
+    o5: &lanternfish_oracle::history::OLineHistory,
+    o6: &lanternfish_oracle::history::OLineHistory,
+    between: &BTreeSet<String>,
+) -> Option<String> {
+    let want: BTreeSet<String> = o6.commits.union(between).cloned().collect();
+    (o5.commits != want || o5.merges_changed != o6.merges_changed).then(|| {
+        format!(
+            "O5 {:?} {:?}, O6 {:?} {:?}, deletions between sides {:?}",
+            names(sh, &o5.commits),
+            names(sh, &o5.merges_changed),
+            names(sh, &o6.commits),
+            names(sh, &o6.merges_changed),
+            names(sh, between)
+        )
+    })
+}
+
+/// The exception of [`oracles_differ`] on the case that needs it, seed
+/// 1084: it is `c2` alone, whose diff has only deletions, and it hides no
+/// other difference. Any other commit added to O5, any commit taken from
+/// it (`c2` too), and any merge added is still a difference.
+#[test]
+fn line_history_oracles_differ_only_by_a_deletion_between_sides() {
+    let g = Mini::new();
+    let sh = shape_generated(&g, 1084);
+    let hx = lanternfish_oracle::history::HistoryOracle::new(&g.git_dir, HashAlgo::Sha1);
+    let (path, s, e) = (sh.path.as_bytes(), sh.start, sh.end);
+    let o5 = oracle_of(&g, &sh);
+    let o6 = hx
+        .line_history_paths(&sh.tip, path, s, e, 4096)
+        .unwrap()
+        .unwrap();
+    let between = hx.line_history_between_sides(&sh.tip, path, s, e).unwrap();
+    assert_eq!(names(&sh, &between), ["c2"]);
+    let c2 = between.first().unwrap();
+    assert!(!o6.commits.contains(c2));
+    let diff = g.piped(
+        &["diff-tree", "-p", "-U0", &format!("{c2}^"), c2, "--", "f"],
+        b"",
+    );
+    let hunks: Vec<_> = diff.lines().filter(|l| l.starts_with("@@")).collect();
+    assert!(!hunks.is_empty());
+    assert!(hunks.iter().all(|h| h.contains(",0 @@")), "{hunks:?}");
+
+    assert_eq!(oracles_differ(&sh, &o5, &o6, &between), None);
+    assert!(oracles_differ(&sh, &o5, &o6, &BTreeSet::new()).is_some());
+    let mut others = 0;
+    for (name, id) in &sh.ids {
+        let mut o = o5.clone();
+        if !o.commits.remove(id) {
+            o.commits.insert(id.clone());
+            others += 1;
+        }
+        assert!(oracles_differ(&sh, &o, &o6, &between).is_some(), "{name}");
+        let mut o = o5.clone();
+        if !o.merges_changed.remove(id) {
+            o.merges_changed.insert(id.clone());
+        }
+        assert!(oracles_differ(&sh, &o, &o6, &between).is_some(), "{name}");
+    }
+    assert!(others >= 3, "only {others} commits outside O5");
+}
+
+/// R156 stage 2: the two line-history oracles agree. O6 lets git map the
+/// range itself (plain `log -L` along every root path, each merge grafted
+/// to one parent), so it shares no line arithmetic with O5 or with the
+/// product's walk, which is O5's method in other data structures. Equal
+/// commits and changed merges on every case, but for the deletions between
+/// two sides that O5 lists by its union rule ([`oracles_differ`]); a case with too many paths for
+/// O6 is counted and must stay rare.
+#[test]
+fn line_history_oracles_agree() {
+    const MAX_PATHS: usize = 4096;
+    let (mut n, mut skipped, mut paths_wider) = (0u32, Vec::new(), 0u32);
+    let mut bad = Vec::new();
+    oracle_cases(|name, _, g, sh| {
+        let o5 = oracle_of(g, sh);
+        let hx = lanternfish_oracle::history::HistoryOracle::new(&g.git_dir, HashAlgo::Sha1);
+        let Some(o6) = hx
+            .line_history_paths(&sh.tip, sh.path.as_bytes(), sh.start, sh.end, MAX_PATHS)
+            .unwrap()
+        else {
+            skipped.push(name.to_owned());
+            return;
+        };
+        n += 1;
+        let between = hx
+            .line_history_between_sides(&sh.tip, sh.path.as_bytes(), sh.start, sh.end)
+            .unwrap();
+        if !between.is_empty() {
+            println!("{name}: deletions between sides {:?}", names(sh, &between));
+        }
+        if let Some(d) = oracles_differ(sh, &o5, &o6, &between) {
+            bad.push(format!("{name}: {d}"));
+        }
+        if !o5.merges_one_side.is_empty() {
+            paths_wider += 1;
+        }
+    });
+    println!(
+        "O5 == O6: {n} cases compared ({paths_wider} with a one-sided merge), {} skipped \
+         (over {MAX_PATHS} paths): {skipped:?}",
+        skipped.len()
+    );
+    assert!(bad.is_empty(), "{} differ:\n{}", bad.len(), bad.join("\n"));
+    assert!(skipped.len() <= 5, "O6 skipped {} cases", skipped.len());
+    assert!(
+        paths_wider >= 20,
+        "only {paths_wider} cases where O6 must leave git's rule"
+    );
+}
+
+/// R156: the full answer under the paging contract. A page that ends at
+/// the caller's `k` is `complete: false` with a cursor and is not a
+/// shortfall, so `on_incomplete: "error"`, which refuses every real one,
+/// must answer every page. On every case the pages of three rows, in
+/// order, are the rows of one large page; the large page and the last
+/// small one say `complete: true`; nothing is skipped; and the rows are
+/// exactly O5's.
+#[test]
+fn line_history_pages_equal_the_oracle() {
+    let (mut cases, mut paged, mut rows) = (0u32, 0u32, 0usize);
+    let mut bad = Vec::new();
+    oracle_cases(|name, _, g, sh| {
+        let o = oracle_of(g, sh);
+        let core = core_on(&g.snap(&sh.tip, &sh.tree), small_vis(), true, None);
+        let ask = |k: u32| {
+            let mut a = sh.args();
+            a["k"] = json!(k);
+            a["on_incomplete"] = json!("error");
+            let mut got: Vec<(String, bool)> = Vec::new();
+            let mut pages = 0u32;
+            loop {
+                let v = call(&core, "bob", "line_history", &a);
+                assert!(v.get("ok").is_some(), "{name}: page refused: {v}");
+                let r = ok(&v);
+                assert_eq!(r["skipped"], json!([]), "{name}: {v}");
+                for c in r["results"]["commits"].as_array().unwrap() {
+                    let id = c["commit"].as_str().unwrap().to_owned();
+                    got.push((id, c["reason"] == "merge"));
+                }
+                pages += 1;
+                let cursor = r["results"]["cursor"].as_str();
+                assert_eq!(r["complete"], json!(cursor.is_none()), "{name}: {v}");
+                match cursor {
+                    Some(c) => a["cursor"] = json!(c),
+                    None => return (got, pages),
+                }
+            }
+        };
+        let (all, one) = ask(50);
+        assert_eq!(one, 1, "{name}: the large page did not hold every row");
+        let (small, pages) = ask(3);
+        assert_eq!(small, all, "{name}: the pages differ from one answer");
+        let pick = |merge: bool| -> BTreeSet<String> {
+            let of = all.iter().filter(|(_, m)| *m == merge);
+            of.map(|(id, _)| id.clone()).collect()
+        };
+        let (commits, merges) = (pick(false), pick(true));
+        if commits.len() + merges.len() != all.len() {
+            bad.push(format!("{name}: a commit is listed twice"));
+        }
+        if commits != o.commits || merges != o.merges_changed {
+            bad.push(format!(
+                "{name}: listed {:?} {:?}, O5 {:?} {:?}",
+                names(sh, &commits),
+                names(sh, &merges),
+                names(sh, &o.commits),
+                names(sh, &o.merges_changed)
+            ));
+        }
+        cases += 1;
+        paged += u32::from(pages > 1);
+        rows += all.len();
+    });
+    println!(
+        "product == O5: {cases} cases, {paged} of several pages, {rows} rows, {} differ",
+        bad.len()
+    );
+    assert!(bad.is_empty(), "{} differ:\n{}", bad.len(), bad.join("\n"));
+    assert!(paged >= 20, "only {paged} cases of several pages");
 }
 
 /// R156 review M1: O5 aligns as `log -L` does. On the linear repeated-line
@@ -2033,18 +2303,27 @@ fn line_history_oracle_aligns_as_line_log() {
     assert_eq!(blame.into_iter().collect::<Vec<_>>(), ["child"]);
 }
 
-/// R156 against the product today: what `line_history` lists is never
+/// R156: when the walk over every parent fails (here git exits at once on
+/// its diff stream), the answer is `log -L`'s alone. What it lists is never
 /// outside O5's answer; whatever it misses is disclosed on every page by a
 /// `merge_side_history` shortfall, whose count, when it has one, covers
-/// the missing commits, with `complete: false`; and with no such entry the
-/// answer equals O5's. Run with `--nocapture` to see the misses per case.
+/// the missing rows (commits and changed merges), with `complete: false`;
+/// and with no such entry the answer equals O5's. Run with `--nocapture`
+/// to see the misses per case.
 #[test]
 fn line_history_misses_only_what_it_discloses() {
-    // Per kind: cases, cases with a miss, commits missed.
+    // Per kind: cases, cases with a miss, rows missed.
     let mut t = Tally::default();
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let git = fake_git(
+        dir.path(),
+        "no-walk",
+        "for a in \"$@\"; do case \"$a\" in --always) exit 1;; esac; done",
+    );
     oracle_cases(|name, mode, g, sh| {
         let o = oracle_of(g, sh);
-        let core = core_on(&g.snap(&sh.tip, &sh.tree), small_vis(), true, None);
+        let snap = g.snap(&sh.tip, &sh.tree);
+        let core = mini_core_with_git(&snap, git.clone(), Budgets::default());
         let got = line_pages(&core, &sh.args());
         t.add(mode, 0);
         let extra: BTreeSet<_> = got.commits.difference(&o.commits).cloned().collect();
@@ -2053,7 +2332,17 @@ fn line_history_misses_only_what_it_discloses() {
             "{name}: line_history lists {:?} outside O5",
             names(sh, &extra)
         );
-        let missing: BTreeSet<_> = o.commits.difference(&got.commits).cloned().collect();
+        let extra: BTreeSet<_> = got.merges.difference(&o.merges_changed).cloned().collect();
+        assert!(
+            extra.is_empty(),
+            "{name}: line_history lists merges {:?} outside O5",
+            names(sh, &extra)
+        );
+        // A missed changed merge is a missed row too, and must be disclosed
+        // like a missed commit.
+        let want: BTreeSet<_> = o.commits.union(&o.merges_changed).cloned().collect();
+        let have: BTreeSet<_> = got.commits.union(&got.merges).cloned().collect();
+        let missing: BTreeSet<_> = want.difference(&have).cloned().collect();
         if !missing.is_empty() {
             t.add(mode, 1);
             for _ in &missing {
@@ -2082,8 +2371,8 @@ fn line_history_misses_only_what_it_discloses() {
             }
         }
     });
-    for (k, [n, cases, commits, _]) in &t.0 {
-        println!("{k}: {n} cases, {cases} miss {commits} commits");
+    for (k, [n, cases, rows, _]) in &t.0 {
+        println!("{k}: {n} cases, {cases} miss {rows} rows (commits and changed merges)");
     }
     let missing_cases: u32 = t.0.values().map(|v| v[1]).sum();
     assert!(
@@ -2094,10 +2383,10 @@ fn line_history_misses_only_what_it_discloses() {
 
 /// R156: the full answer. On every case `line_history` lists exactly O5's
 /// non-merge commits and, as `reason: "merge"` rows, exactly the merges
-/// O5 finds changed against every parent; a finished walk says so on
-/// every page (no `merge_side_history` entry, `complete: true`).
+/// O5 finds changed against every parent. No page has a skipped entry. A
+/// page that carries a cursor says `complete: false` and the last page says
+/// `true`, as for every paged answer.
 #[test]
-#[ignore = "line history does not yet follow every parent at a merge"]
 fn line_history_equals_the_oracle() {
     let mut bad = Vec::new();
     oracle_cases(|name, _, g, sh| {
@@ -2125,9 +2414,15 @@ fn line_history_equals_the_oracle() {
                 diff(&o.merges_changed, &got.merges)
             ));
         }
-        if got.side.iter().any(|p| !p.is_empty()) || got.complete.iter().any(|c| !c) {
+        // `line_pages` asks until a page has no cursor: that is the last.
+        let last = got.complete.len() - 1;
+        let paged = got.complete.iter().enumerate();
+        if got.skipped.iter().any(|n| *n != 0) || paged.into_iter().any(|(i, c)| *c != (i == last))
+        {
             bad.push(format!(
-                "{name}: a page discloses a shortfall or is incomplete"
+                "{name}: a page has a skipped entry, or its `complete` is not as documented: \
+                 {:?} {:?}",
+                got.skipped, got.complete
             ));
         }
     });
@@ -2136,6 +2431,92 @@ fn line_history_equals_the_oracle() {
         "{} differences:\n{}",
         bad.len(),
         bad.join("\n")
+    );
+}
+
+/// A row's served ranges. A side with no lines starts at 0, as in O5.
+fn served_ranges(row: &Value) -> BTreeSet<ORange> {
+    let n = |r: &Value, k: &str| u32::try_from(r[k].as_u64().unwrap()).unwrap();
+    let of = |r: &Value| ORange {
+        old_start: if n(r, "old_len") == 0 {
+            0
+        } else {
+            n(r, "old_start")
+        },
+        old_len: n(r, "old_len"),
+        new_start: n(r, "new_start"),
+        new_len: n(r, "new_len"),
+    };
+    let ranges = row["ranges"].as_array();
+    ranges.into_iter().flatten().map(of).collect()
+}
+
+/// R156: the ranges of every listed commit, not only its id. Where a merge
+/// may hide a change they are exactly O5's, on both sides. Elsewhere the
+/// answer is `log -L`'s alone, and git prints the old side line by line, so
+/// only the commit's own side is compared. In every case each range that
+/// plain `log -L` prints along one path to a root (O6) lies inside a served
+/// one.
+#[test]
+fn line_history_ranges_equal_the_oracle() {
+    let (mut exact, mut on_paths, mut joined) = (0u32, 0u32, 0u32);
+    let mut bad = Vec::new();
+    oracle_cases(|name, _, g, sh| {
+        let o5 = oracle_of(g, sh);
+        let rec = Arc::new(Rec::default());
+        let snap = g.snap(&sh.tip, &sh.tree);
+        let core = core_on(&snap, small_vis(), true, Some(rec.clone()));
+        let mut a = sh.args();
+        a["k"] = json!(50);
+        let v = call(&core, "bob", "line_history", &a);
+        let walked = rec.take().iter().any(|(a, _)| is_full_walk(a));
+        let mut got = std::collections::BTreeMap::new();
+        for r in ok(&v)["results"]["commits"].as_array().unwrap() {
+            if r["reason"] == "merge" {
+                assert!(r["ranges"].is_null(), "{name}: {r}");
+            } else {
+                got.insert(r["commit"].as_str().unwrap().to_owned(), served_ranges(r));
+            }
+        }
+        let new_side = |m: &BTreeSet<ORange>| -> Vec<(u32, u32)> {
+            m.iter().map(|r| (r.new_start, r.new_len)).collect()
+        };
+        for (id, want) in &o5.ranges {
+            let have = got.remove(id).unwrap_or_default();
+            exact += u32::from(walked);
+            if new_side(&have) != new_side(want) || (walked && have != *want) {
+                bad.push(format!("{name}: {}: {have:?}, O5 {want:?}", sh.name(id)));
+            }
+            got.insert(id.clone(), have);
+        }
+        assert_eq!(got.len(), o5.ranges.len(), "{name}: rows O5 does not have");
+        let hx = lanternfish_oracle::history::HistoryOracle::new(&g.git_dir, HashAlgo::Sha1);
+        let o6 = hx
+            .line_history_paths(&sh.tip, sh.path.as_bytes(), sh.start, sh.end, 4096)
+            .unwrap();
+        for (id, paths) in o6.iter().flat_map(|o| &o.ranges) {
+            let have = got.get(id).cloned().unwrap_or_default();
+            joined += u32::from(new_side(paths) != new_side(&have));
+            for p in paths {
+                on_paths += 1;
+                let inside = |r: &ORange| {
+                    r.new_start <= p.new_start && p.new_start + p.new_len <= r.new_start + r.new_len
+                };
+                if !have.iter().any(inside) {
+                    bad.push(format!("{name}: {}: {have:?}, O6 {p:?}", sh.name(id)));
+                }
+            }
+        }
+    });
+    println!(
+        "{exact} commits with exactly O5's ranges, {on_paths} ranges of single paths inside \
+         them, {joined} commits where paths have different ranges"
+    );
+    assert!(bad.is_empty(), "{} differ:\n{}", bad.len(), bad.join("\n"));
+    assert!(exact >= 200, "only {exact} commits compared on both sides");
+    assert!(
+        joined >= 5,
+        "only {joined} commits with ranges of several paths"
     );
 }
 
@@ -2160,8 +2541,10 @@ fn is_side_check(args: &[OsString]) -> bool {
     args.iter().any(|a| a == "rev-list") && args.iter().any(|a| a == "--count" || a == "--merges")
 }
 
-/// R123 review M3: the merge-side check runs once, on the first page;
-/// later pages repeat its entry without running git again.
+/// R123 review M3: the merge-side check, and the walk over every parent
+/// it calls for, run once, on the first page; later pages are served from
+/// the retained run without running git again, and agree that the answer
+/// is complete.
 #[test]
 fn line_history_checks_merge_sides_once_per_run() {
     let g = Mini::new();
@@ -2176,18 +2559,124 @@ fn line_history_checks_merge_sides_once_per_run() {
         first_spawns.iter().any(|(a, _)| is_side_check(a)),
         "page 1 ran no check"
     );
-    let cursor = ok(&first)["results"]["cursor"].as_str().unwrap().to_owned();
+    assert!(
+        first_spawns.iter().any(|(a, _)| is_full_walk(a)),
+        "page 1 ran no walk over every parent"
+    );
+    let mut ids = line_ids(&first);
     let mut a = args.clone();
-    a["cursor"] = json!(cursor);
-    let second = call(&core, "bob", "line_history", &a);
-    let later: Vec<_> = rec
-        .take()
-        .into_iter()
-        .filter(|(a, _)| is_side_check(a))
-        .collect();
-    assert!(later.is_empty(), "page 2 ran the check again: {later:?}");
-    assert_eq!(side_entries(&second), side_entries(&first), "{second}");
-    assert_eq!(side_entries(&second).len(), 1, "{second}");
+    let mut page = first;
+    while let Some(c) = ok(&page)["results"]["cursor"].as_str() {
+        a["cursor"] = json!(c);
+        page = call(&core, "bob", "line_history", &a);
+        let later: Vec<_> = rec
+            .take()
+            .into_iter()
+            .filter(|(a, _)| is_side_check(a) || is_full_walk(a) || a.iter().any(|x| x == "log"))
+            .collect();
+        assert!(later.is_empty(), "a later page ran git again: {later:?}");
+        assert!(side_entries(&page).is_empty(), "{page}");
+        ids.extend(line_ids(&page));
+    }
+    // `m1`, which `log -L` skips, is among the rows.
+    assert_eq!(ids.len(), 6, "{ids:?}");
+}
+
+/// A core whose history commands run `git`.
+fn mini_core_with_git(
+    snap: &Arc<dyn IndexSnapshot>,
+    git: std::path::PathBuf,
+    budgets: Budgets,
+) -> Core {
+    Core::with_config(
+        Arc::new(StaticSource::new(snap.clone())),
+        small_vis(),
+        clock(),
+        CoreConfig {
+            toolset: Toolset::default().with_history(true).unwrap(),
+            budgets,
+            history: HistoryConfig {
+                git: Some(git),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+}
+
+/// Does a spawn belong to the walk over every parent?
+fn is_full_walk(args: &[OsString]) -> bool {
+    args.iter().any(|a| a == "--full-history") && args.iter().any(|a| a == "--topo-order")
+        || args.iter().any(|a| a == "--always")
+}
+
+/// R156: a walk over every parent that fails (here git hangs on its
+/// diff stream until the deadline) keeps `log -L`'s rows and discloses the
+/// shortfall with no count, as when the merge-side check fails: never a
+/// silent short answer.
+#[test]
+fn line_history_discloses_when_the_walk_over_every_parent_fails() {
+    let g = Mini::new();
+    let sh = shape_side_same_change(&g);
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let git = fake_git(
+        dir.path(),
+        "slow-walk",
+        "for a in \"$@\"; do case \"$a\" in --always) exec /bin/sleep 60;; esac; done",
+    );
+    let core = mini_core_with_git(
+        &g.snap(&sh.tip, &sh.tree),
+        git,
+        Budgets {
+            wall_batch: Some(std::time::Duration::from_secs(10)),
+            ..Budgets::default()
+        },
+    );
+    let v = call(&core, "bob", "line_history", &sh.args());
+    let ids: Vec<String> = line_ids(&v).iter().map(|i| sh.name(i)).collect();
+    assert_eq!(ids, ["m1", "c1"], "{v}");
+    let e = side_entries(&v);
+    assert_eq!(e.len(), 1, "{v}");
+    assert_eq!(e[0]["suggested"]["hint"], json!(SIDE_HINT), "{v}");
+    assert_eq!(ok(&v)["complete"], json!(false), "{v}");
+}
+
+/// R156, hidden equals absent: the walk over every parent starts from the
+/// visible tip alone. Hidden refs whose commits build on every commit of
+/// the visible history, change the same lines and merge its sides leave
+/// the answer and the git commands (arguments and input) as they are
+/// without them.
+#[test]
+fn line_history_walk_ignores_hidden_commits() {
+    let run = |hidden: bool| {
+        let g = Mini::new();
+        let sh = shape_merge_keeps_side(&g);
+        g.piped(&["update-ref", "refs/heads/main", &sh.tip], b"");
+        if hidden {
+            let t = g.tree(&[("f", b"a\nHIDDEN\nc\n")]);
+            let mut last = sh.tip.clone();
+            for (n, (_, id)) in sh.ids.iter().enumerate() {
+                last = g.commit(&t, &[id, &last], 10 + n as i64);
+                g.piped(&["update-ref", &format!("refs/heads/h{n}"), &last], b"");
+            }
+        }
+        let rec = Arc::new(Rec::default());
+        let core = core_on(
+            &g.snap(&sh.tip, &sh.tree),
+            small_vis(),
+            true,
+            Some(rec.clone()),
+        );
+        let v = call(&core, "bob", "line_history", &sh.args());
+        (
+            ok(&v)["results"].clone(),
+            ok(&v)["skipped"].clone(),
+            rec.take(),
+        )
+    };
+    let (absent, hidden) = (run(false), run(true));
+    assert!(absent.2.iter().any(|(a, _)| is_full_walk(a)), "no walk ran");
+    assert_eq!(absent, hidden);
 }
 
 /// R123 review M3: a merge-side check that fails (here git hangs on it

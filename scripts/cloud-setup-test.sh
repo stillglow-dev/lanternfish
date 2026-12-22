@@ -67,7 +67,7 @@ stub rustup <<'EOS'
 exit 0
 EOS
 stub cargo <<'EOS'
-exit 0
+echo "cargo $*" >>"$T/cargo.log"
 EOS
 stub cargo-nextest <<'EOS'
 exit 0
@@ -219,13 +219,39 @@ is "wrong commit: nothing from the clone runs" 0 "$(lines make.log)"
 is "wrong commit: nothing installed" no "$(there "$PREFIX")"
 lacks "wrong commit: names no git" "$out" "LANTERNFISH_GIT="
 
+# The stamp says the script made the directory, and at which commit a whole
+# install was; the git there says its version. Either one wrong: built again.
+made_git() { # made_git <stamp> <version>
+  reset
+  mkdir -p "$PREFIX/bin"
+  echo "$1" >"$PREFIX/.lanternfish-complete"
+  printf '#!/bin/sh\necho "git version %s"\n' "$2" >"$PREFIX/bin/git"
+  chmod +x "$PREFIX/bin/git"
+}
+made_git incomplete 2.56.1
+out="$(run)"
+is "unfinished install: installed again" yes "$(there "$PREFIX/libexec/helper")"
+lacks "unfinished install: no warning" "$out" WARNING
+made_git "$PIN" 2.40.0
+out="$(run)"
+is "another version there: installed again" yes "$(there "$PREFIX/libexec/helper")"
+lacks "another version there: no warning" "$out" WARNING
+
+# Without the stamp the directory is not the script's to delete.
 reset
-mkdir -p "$PREFIX/bin"
+mkdir -p "$PREFIX/bin" && echo keep >"$PREFIX/file"
 printf '#!/bin/sh\necho "git version 2.56.1"\n' >"$PREFIX/bin/git"
 chmod +x "$PREFIX/bin/git"
 out="$(run)"
-is "only bin/git there: installed again" yes "$(there "$PREFIX/libexec/helper")"
-lacks "only bin/git there: no warning" "$out" WARNING
+has "no stamp: warns" "$out" "WARNING: $PREFIX"
+is "no stamp: left alone" keep "$(cat "$PREFIX/file" 2>/dev/null)"
+is "no stamp: nothing built" 0 "$(lines make.log)"
+lacks "no stamp: names no git" "$out" "LANTERNFISH_GIT="
+
+reset
+mkdir -p "$PREFIX"
+out="$(run)"
+is "an empty directory there: installed" yes "$(there "$PREFIX/libexec/helper")"
 
 reset
 out="$(run FAIL_INSTALL=1)"
@@ -241,6 +267,9 @@ mkdir -p "$TMP/other" && echo keep >"$TMP/other/file"
 out="$(run LF_TEST_GIT_PREFIX="$TMP/other")"
 has "a prefix not made for this git: warns" "$out" "WARNING:"
 is "a prefix not made for this git: left alone" keep "$(cat "$TMP/other/file" 2>/dev/null)"
+echo "$PIN" >"$TMP/other/.lanternfish-complete"
+out="$(run LF_TEST_GIT_PREFIX="$TMP/other")"
+is "a stamped prefix of another name: left alone" keep "$(cat "$TMP/other/file" 2>/dev/null)"
 
 reset
 out="$(run FAIL_CLONE=1)"
@@ -279,6 +308,21 @@ out="$(run)"
 has "full run: exits 0" "$out" "exit 0"
 has "full run: ends in the test-user step" "$out" "runuser -u lanternfish-test -- cargo "
 lacks "full run: no warning" "$out" WARNING
+
+# Without cargo-nextest the setup installs the version the gate pins.
+reset
+pin="$(sed -n 's/^NEXTEST_PIN=//p' "$HERE/gate.sh")"
+cp "$HERE/gate.sh" "$TMP/repo/scripts/"
+mv "$TMP/bin/cargo-nextest" "$TMP/cargo-nextest.stub"
+no_nextest=""
+while IFS= read -r d; do
+  [ -x "$d/cargo-nextest" ] || no_nextest="$no_nextest:$d"
+done < <(printf '%s\n' "$PATH" | tr ':' '\n')
+out="$(run PATH="$TMP/bin$no_nextest")"
+mv "$TMP/cargo-nextest.stub" "$TMP/bin/cargo-nextest"
+has "no cargo-nextest: exits 0" "$out" "exit 0"
+is "no cargo-nextest: installs the gate's pinned version" \
+  "cargo install --locked cargo-nextest --version $pin" "$(grep -F 'cargo install' "$TMP/cargo.log")"
 
 [ "$FAILS" -eq 0 ] || { echo "cloud-setup-test: $FAILS failed"; exit 1; }
 echo "cloud-setup-test: all passed"

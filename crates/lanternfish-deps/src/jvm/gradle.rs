@@ -4384,7 +4384,7 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                 f.at(None),
                 Severity::Info,
                 DiagCode::ParseError,
-                "lockfile outside any Gradle project".into(),
+                crate::model::unclaimed_lock::GRADLE.into(),
             );
             continue;
         };

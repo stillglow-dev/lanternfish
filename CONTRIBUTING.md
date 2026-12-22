@@ -92,6 +92,11 @@ The full gate can run on Linux. The tests whose behaviour depends on macOS
 are in `scripts/macos-tests.sh`, which runs on a Mac and as the `macos` job
 of `.github/workflows/ci.yml`; `--plan` lists them and what is left out.
 
+A change lands on a review and the full gate, which may run on Linux. The
+macOS tests run daily on `main`, and before landing for a change to the
+client, the installer or code specific to macOS. Every release needs them to
+have passed on its exact commit.
+
 Add tests for what you change. A bug fix comes with a test that failed
 before the fix.
 
@@ -103,9 +108,9 @@ before the fix.
 3. Say in the description what you tested, and what you did not. Paste
    the end of your `cargo test --workspace` output.
 
-No CI runs on pull requests (the full gate and the macOS tests run weekly
-or by hand, and a push only runs a short hygiene check), so no checks will
-appear on your pull request. That is normal. A maintainer runs the gate on
+No CI runs on pull requests (on `main` the full gate runs weekly and the
+macOS tests daily, both can be started by hand, and a push only runs a short
+hygiene check), so no checks will appear on your pull request. That is normal. A maintainer runs the gate on
 your change before it is merged.
 
 Security problems are not reported in public issues: see
