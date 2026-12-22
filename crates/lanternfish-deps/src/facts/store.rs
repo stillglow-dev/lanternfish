@@ -132,6 +132,9 @@ CREATE TABLE bf_lockfile(
   UNIQUE(snapshot_id, path)
 );
 -- The lockfile in force for a module, and whether its starts are known.
+-- Come here from the caller's modules (snapshot, module, then module_id).
+-- No index leads from a lockfile to its modules, on purpose: that way round
+-- scans the whole table, and the time would tell of hidden repositories.
 CREATE TABLE bf_lock_module(
   module_id INTEGER PRIMARY KEY, lockfile_id INTEGER NOT NULL,
   roots_state TEXT NOT NULL, reason TEXT
