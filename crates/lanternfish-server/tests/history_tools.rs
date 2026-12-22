@@ -1605,6 +1605,44 @@ fn shape_dup_lines_linear(g: &Mini) -> LineCase {
     }
 }
 
+/// Two commits, no merge: `child` repeats line 2. With the indent
+/// heuristic git's patch shows the new line at 2, without it at 3, and the
+/// line walk tracks it at 3. When the two differed, `log -L` listed
+/// `child` with an empty patch for line 3.
+fn shape_repeated_line(g: &Mini) -> LineCase {
+    let root = g.commit(&g.tree(&[("f", b"\nb\n}\n")]), &[], 1);
+    let t = g.tree(&[("f", b"\nb\nb\n}\n")]);
+    let child = g.commit(&t, &[&root], 2);
+    LineCase {
+        ids: named(&[("root", &root), ("child", &child)]),
+        tip: child,
+        tree: t,
+        path: "f",
+        start: 3,
+        end: 3,
+    }
+}
+
+/// The patch `log -L` prints aligns as the walk behind it does, so a row
+/// always has its ranges: a repeated line once made the whole answer
+/// `history_unavailable`.
+#[test]
+fn line_history_answers_for_a_repeated_line() {
+    let g = Mini::new();
+    let sh = shape_repeated_line(&g);
+    let core = core_on(&g.snap(&sh.tip, &sh.tree), small_vis(), true, None);
+    let v = call(&core, "bob", "line_history", &sh.args());
+    let ids: Vec<String> = line_ids(&v).iter().map(|i| sh.name(i)).collect();
+    assert_eq!(ids, ["child"], "{v}");
+    let r = &ok(&v)["results"]["commits"][0]["ranges"][0];
+    assert_eq!(
+        (&r["new_start"], &r["new_len"]),
+        (&json!(3), &json!(1)),
+        "{v}"
+    );
+    assert_eq!(ok(&v)["complete"], json!(true), "{v}");
+}
+
 /// How a seed shapes its DAG ([`shape_generated`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum GenMode {
@@ -1824,14 +1862,15 @@ fn line_pages(core: &Core, args: &Value) -> LinePages {
 /// A named builder of a fixed line-history case.
 type CaseBuilder = (&'static str, fn(&Mini) -> LineCase);
 
-/// Every oracle case: R123's three shapes and review M1's linear
-/// repeated-line case (mode `None`), then the generated ones.
+/// Every oracle case: R123's three shapes and two linear
+/// repeated-line cases (mode `None`), then the generated ones.
 fn oracle_cases(mut each: impl FnMut(&str, Option<GenMode>, &Mini, &LineCase)) {
-    let fixed: [CaseBuilder; 4] = [
+    let fixed: [CaseBuilder; 5] = [
         ("side_same_change", shape_side_same_change),
         ("merge_keeps_side", shape_merge_keeps_side),
         ("merge_reverts_main", shape_merge_reverts_main),
         ("dup_lines_linear", shape_dup_lines_linear),
+        ("repeated_line", shape_repeated_line),
     ];
     for (name, build) in fixed {
         let g = Mini::new();

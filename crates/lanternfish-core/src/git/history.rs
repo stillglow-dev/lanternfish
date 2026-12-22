@@ -1678,7 +1678,13 @@ impl HistoryWalker {
         let mut l = format!("-L{s},{e}:").into_bytes();
         l.extend_from_slice(path);
         let mut a = vec![OsString::from("log"), OsString::from_vec(l)];
+        // The walk behind `log -L` always aligns with plain myers and no
+        // indent heuristic, but its patch follows the configuration. The
+        // patch must align as the walk does: where lines repeat, a commit
+        // the walk lists could otherwise show no hunk in the range.
         a.extend(args(&[
+            "--diff-algorithm=myers",
+            "--no-indent-heuristic",
             "--no-renames",
             "--no-notes",
             "--no-decorate",
