@@ -710,6 +710,30 @@ const CASES: &[(&str, &str, Files, Want)] = &[
         ],
         Unclaimed(1),
     ),
+    (
+        "m/setup-kwargs",
+        "pypi:deep",
+        &[(
+            "setup.py",
+            "from setuptools import setup\nkw = dict(install_requires=['left'])\nsetup(name=\"app\", version=\"1\", **kw)\n",
+        )],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
+    (
+        "m/setup-kwargs-compiled",
+        "pypi:deep",
+        &[
+            (
+                "setup.py",
+                "from setuptools import setup\nsetup(name=\"app\", **kw)\n",
+            ),
+            ("requirements.txt", COMPILED),
+        ],
+        Partial(1),
+    ),
     // Ordinary projects with more than one file: no manifest is unread.
     (
         "h/uv",
@@ -1587,6 +1611,8 @@ cases! {
     a_nuget_lock_covers_a_project_reference: "p/nuget-projects",
     a_nuget_lock_covers_a_project_reference_elsewhere: "p/nuget-project-elsewhere",
     a_broken_example_is_not_counted: "u/npm-example",
+    a_keyword_mapping_in_setup_py_is_disclosed: "m/setup-kwargs",
+    a_keyword_mapping_beside_compiled_requirements_is_disclosed: "m/setup-kwargs-compiled",
     an_ordinary_uv_project_is_read_in_full: "h/uv",
     ordinary_compiled_requirements_are_read_in_full: "h/pip-layers",
     an_ordinary_go_module_is_read_in_full: "h/go",
@@ -2117,6 +2143,7 @@ const BOB: &[&str] = &[
     "p/*",
     "l/*",
     "s/*",
+    "m/*",
     "h/*",
     "!l/name-only-yarn",
     "!s/gitmodules-broken",
@@ -2248,7 +2275,7 @@ fn hidden_repositories_and_refs_read_as_absent() {
     // A caller who sees everything counts them all.
     let all = restricted(
         "alice",
-        &["n/*", "u/*", "p/*", "l/*", "s/*", "h/*"],
+        &["n/*", "u/*", "p/*", "l/*", "s/*", "m/*", "h/*"],
         Arm::Deps,
     );
     assert_manifests(&answer(&all, "alice", "lf_deps_dependents", &direct), 2);

@@ -1926,6 +1926,20 @@ fn parse_setup_py(f: &SourceFile, text: &str, need_name: bool, out: &mut Out<'_>
                     setup_depth = None;
                 }
             }
+            // `setup(**kw)`: the mapping can hold any argument. (`2**3` has an
+            // operand before it.)
+            PyTok::Punct(b'*')
+                if setup_depth.is_some_and(|d| depth == d + 1)
+                    && is_punct(&toks, i + 1, b'*')
+                    && i > 0
+                    && (is_punct(&toks, i - 1, b'(') || is_punct(&toks, i - 1, b',')) =>
+            {
+                out.info(
+                    f.at(Some(*line)),
+                    DiagCode::UnevaluatedExpression,
+                    "setup(**...) is not extracted (setup.py is never evaluated)",
+                );
+            }
             PyTok::Ident(k)
                 if setup_depth.is_some_and(|d| depth == d + 1)
                     && is_punct(&toks, i + 1, b'=')
@@ -5388,6 +5402,26 @@ fast =
                 .line
         };
         assert_eq!((line("six"), line("attrs")), (Some(4), Some(7)));
+    }
+
+    #[test]
+    fn setup_py_keyword_mapping_is_noted() {
+        for (args, want) in [
+            ("name='a', **kw", true),
+            ("**kw", true),
+            ("name='a',\n    **{'install_requires': ['x']}", true),
+            ("name='a', **dict(x=1),", true),
+            ("name='a', size=2**3", false),
+            ("name='a', options=dict(**kw)", false),
+            ("name='a', packages=find_packages()", false),
+        ] {
+            let text = format!("from setuptools import setup\nsetup({args})\nother(**kw)\n");
+            let out = run(&[file("setup.py", &text)]);
+            let noted = out.diagnostics.iter().any(|d| {
+                d.code == DiagCode::UnevaluatedExpression && d.message.starts_with("setup(**")
+            });
+            assert_eq!(noted, want, "{args}: {:?}", out.diagnostics);
+        }
     }
 
     #[test]
