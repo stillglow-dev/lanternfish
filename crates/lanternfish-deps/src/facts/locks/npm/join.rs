@@ -385,12 +385,11 @@ fn same_repository(a: &str, b: &str) -> bool {
     }
 }
 
-/// A relative path without the parts that say nothing.
-fn plain_path(path: &str) -> Vec<&str> {
-    path.trim()
-        .split('/')
-        .filter(|p| !matches!(*p, "" | "."))
-        .collect()
+/// Whether a path is absolute, and its parts without those that say nothing.
+fn plain_path(path: &str) -> (bool, Vec<&str>) {
+    let path = path.trim();
+    let parts = path.split('/').filter(|p| !matches!(*p, "" | "."));
+    (path.starts_with('/'), parts.collect())
 }
 
 // ------------------------------------------------------------------ both

@@ -446,6 +446,10 @@ fn a_version_1_address_is_compared_with_the_one_locked() {
         ("../a", path.to_string(), "read"),
         ("file:.././a/", path.to_string(), "read"),
         ("file:../b", path.to_string(), STALE),
+        ("file:/v/a", r#""version":"file:/v/a""#.into(), "read"),
+        ("file:/v/a", r#""version":"file:v/a""#.into(), STALE),
+        ("file:v/a", r#""version":"file:/v/a""#.into(), STALE),
+        ("file:///v/a", r#""version":"file:/v/a""#.into(), "read"),
         ("file:../a", registry.to_string(), STALE),
         ("^1.0.0", path.to_string(), STALE),
         (
