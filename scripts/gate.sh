@@ -105,8 +105,8 @@ set -uo pipefail
 
 # Tests make temp directories with the caller's umask. Under 0002 (Ubuntu's
 # default) they are group-writable, and the product refuses secrets and git
-# there.
-umask 022
+# there. Only those two write bits are added: a stricter umask stays.
+umask g-w,o-w
 
 # Inside a git hook GIT_DIR and its relatives are set; the gate works on
 # the repository of its working directory and on its own worktree.

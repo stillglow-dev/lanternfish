@@ -98,13 +98,23 @@ assert_line 'GATE FAIL'
 assert_line 'nextest stopped before its summary (2 of 8 tests finished); doctests: 1 passed, 0 failed, 0 ignored'
 test "$(cat "$LF_GATE_DIR/test-umask")" = 0022 ||
   { echo "tests ran under umask $(cat "$LF_GATE_DIR/test-umask"), wanted 0022" >&2; exit 1; }
-echo 'ok   the tests run under umask 022, whatever the caller has'
+echo 'ok   a group-writable caller umask (0002) becomes 0022'
 echo 'ok   an interrupted nextest run reports its observed progress alongside doctests'
 
 SCENARIO=partial_listing
 run_gate || { cat "$tmp/out" >&2; exit 1; }
 assert_line 'not counted here: 1 program (tests not counted)'
 echo 'ok   a listing that exits successfully on TERM still has no count'
+
+# A stricter umask than 022 is the caller's choice: the gate keeps it.
+SCENARIO=complete
+umask 0077
+run_gate || { cat "$tmp/out" >&2; exit 1; }
+test "$(cat "$LF_GATE_DIR/test-umask")" = 0077 ||
+  { echo "tests ran under umask $(cat "$LF_GATE_DIR/test-umask"), wanted 0077" >&2; exit 1; }
+echo 'ok   a stricter caller umask is kept'
+umask 0002
+rm "$LF_GATE_DIR/listing-ready"
 
 SCENARIO=complete
 run_gate || { cat "$tmp/out" >&2; exit 1; }
