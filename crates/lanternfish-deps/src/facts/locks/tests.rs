@@ -595,6 +595,37 @@ fn a_start_that_repeats_is_one_start() {
     assert_eq!(locks[0].modules, [uses(0, StartsState::Read, &[1, 2])]);
 }
 
+/// A package can be a normal and a development dependency at once.
+#[test]
+fn starts_of_different_kinds_at_one_entry_all_stay() {
+    let start = |kind| LockStart { entry: 1, kind };
+    let all = [
+        start(StartKind::Own),
+        start(StartKind::Direct(EdgeKind::Normal)),
+        start(StartKind::Direct(EdgeKind::Dev)),
+    ];
+    let mut o = occurrence(graph(3, vec![]));
+    o.modules = vec![LockModule {
+        module: ModuleIdx(0),
+        state: StartsState::Read,
+        starts: all.to_vec(),
+    }];
+    assert_eq!(finished(vec![o])[0].modules[0].starts, all);
+}
+
+#[test]
+fn a_path_that_repeats_keeps_the_loose_rows_of_both() {
+    let row = |entry| LockLoose { entry, group: 0 };
+    let with = |rows: &[u32]| {
+        let mut o = occurrence(graph(3, vec![]));
+        o.loose = rows.iter().map(|e| row(*e)).collect();
+        o
+    };
+    let locks = finished(vec![with(&[2, 0]), with(&[1, 2])]);
+    assert_eq!(locks.len(), 1);
+    assert_eq!(locks[0].loose, [row(0), row(1), row(2)]);
+}
+
 #[test]
 fn a_module_that_repeats_in_one_lockfile_keeps_its_starts_and_its_doubts() {
     let mut o = occurrence(graph(3, vec![]));
