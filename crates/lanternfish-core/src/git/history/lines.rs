@@ -746,6 +746,38 @@ mod tests {
         assert!(diffs(&out("a/fg", "b/fg"), 1, "f").is_none());
     }
 
+    /// Repeated diamonds, each side of which shifts the lines differently,
+    /// double the live intervals. Past [`MAX_LIVE`] the walk fails; it does
+    /// not go on with fewer.
+    #[test]
+    fn live_intervals_are_capped() {
+        let run = |levels: u32| {
+            // Per level: a merge, its two parents, then the next merge.
+            let id = |i: u32| format!("{i:040x}");
+            let mut out = String::new();
+            for l in 0..levels {
+                let (m, a, b, next) = (3 * l, 3 * l + 1, 3 * l + 2, 3 * l + 3);
+                out += &format!("{} {} {}\n", id(m), id(a), id(b));
+                out += &format!("{} {}\n{} {}\n", id(a), id(next), id(b), id(next));
+            }
+            out += &format!("{}\n", id(3 * levels));
+            let g = Graph::parse(out.as_bytes()).unwrap();
+            // Edges per level: to `a`, to `b`, from `a`, from `b`.
+            walk(&g, 1, 1, |i| {
+                Some(if i % 4 == 1 {
+                    // The child lacks lines the parent has above the set.
+                    EdgeDiff::Hunks(vec![h(1, 2 << (i / 4), 0, 0)])
+                } else {
+                    EdgeDiff::Same
+                })
+            })
+        };
+        let rows = run(10).unwrap();
+        assert_eq!(rows.len(), 1, "the root alone adds the lines");
+        assert_eq!(rows[0].ranges.len(), 1 << 10);
+        assert!(run(23).is_none());
+    }
+
     #[test]
     fn a_change_of_type_is_unknown() {
         let out = format!(

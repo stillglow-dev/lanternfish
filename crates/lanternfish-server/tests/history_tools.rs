@@ -1470,14 +1470,6 @@ struct LineCase {
 }
 
 impl LineCase {
-    fn id(&self, name: &str) -> String {
-        self.ids
-            .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, id)| id.clone())
-            .unwrap_or_else(|| panic!("no commit {name}"))
-    }
-
     fn args(&self) -> Value {
         json!({"repo": "fixtures/small", "path": self.path,
                "start_line": self.start, "end_line": self.end})

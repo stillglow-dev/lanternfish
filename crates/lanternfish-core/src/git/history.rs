@@ -2807,6 +2807,226 @@ mod tests {
         }
     }
 
+    /// A bare mirror under `dir` holding `commits`, in order and marked from
+    /// 1: each commit's parents (marks) and the bytes of its file `f`.
+    /// Subjects are `c<mark>`. Returns the mirror and the commits' ids.
+    fn mirror_of(dir: &Path, commits: &[(&[usize], Vec<u8>)]) -> (PathBuf, Vec<Oid>) {
+        let git_dir = dir.join("r.git");
+        std::fs::create_dir(&git_dir).unwrap();
+        let git = |a: &[&str], input: &[u8]| {
+            let mut c = git_cmd_at(&git_binary(), &git_dir);
+            c.args(a).stdin(Stdio::piped()).stdout(Stdio::piped());
+            let mut c = c.spawn().unwrap();
+            c.stdin.take().unwrap().write_all(input).unwrap();
+            let o = c.wait_with_output().unwrap();
+            assert!(o.status.success(), "git {a:?}");
+            String::from_utf8(o.stdout).unwrap()
+        };
+        git(&["init", "-q", "--bare"], b"");
+        let mut s: Vec<u8> = Vec::new();
+        for (i, (parents, body)) in commits.iter().enumerate() {
+            let n = i + 1;
+            let subject = format!("c{n}");
+            // A branch per commit: one with no parents is a root.
+            s.extend_from_slice(
+                format!(
+                    "commit refs/heads/b{n}\nmark :{n}\ncommitter A <a@x> {} +0000\ndata {}\n{subject}\n",
+                    1_700_000_000 + n,
+                    subject.len()
+                )
+                .as_bytes(),
+            );
+            for (j, p) in parents.iter().enumerate() {
+                let word = if j == 0 { "from" } else { "merge" };
+                s.extend_from_slice(format!("{word} :{p}\n").as_bytes());
+            }
+            s.extend_from_slice(format!("M 100644 inline f\ndata {}\n", body.len()).as_bytes());
+            s.extend_from_slice(body);
+            s.push(b'\n');
+        }
+        git(&["fast-import", "--quiet"], &s);
+        let ids = (1..=commits.len())
+            .map(|n| Oid::parse(git(&["rev-parse", &format!("refs/heads/b{n}")], b"").trim()))
+            .collect::<Result<_, _>>()
+            .unwrap();
+        (git_dir, ids)
+    }
+
+    fn subjects(w: &LineWalk) -> Vec<String> {
+        w.first_page()
+            .iter()
+            .map(|r| r.meta.as_ref().unwrap().subject())
+            .collect()
+    }
+
+    /// 1 is the base, 2 a side that leaves line 2, 3 changes it, and 4
+    /// merges 2 into 3 with the line as the side has it: `log -L` lists `c1`
+    /// alone, the walk over every parent `c3` too. `line` makes the file.
+    fn reverting_merge(line: impl Fn(&str) -> Vec<u8>) -> Vec<(&'static [usize], Vec<u8>)> {
+        vec![
+            (&[], line("b")),
+            (&[1], line("b")),
+            (&[1], line("B")),
+            (&[3, 2], line("b")),
+        ]
+    }
+
+    /// A git that runs `script` when an argument is `flag`, with `$git` the
+    /// real one, and is the real one otherwise.
+    fn git_that(dir: &Path, flag: &str, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join("git-that");
+        let real = git_binary();
+        let real = real.display();
+        let text = format!(
+            "#!/bin/sh\ngit={real}\nfor a in \"$@\"; do if [ \"$a\" = {flag} ]; then\n{script}\n\
+             exit; fi; done\nexec \"$git\" \"$@\"\n"
+        );
+        std::fs::write(&p, text).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    /// Diffs past the output cap are asked for again, fewer at a time; one
+    /// that passes it alone fails the walk, and the shortfall stays
+    /// disclosed.
+    #[test]
+    fn walk_splits_large_diffs_and_discloses_one_too_large() {
+        struct Diffs(std::sync::atomic::AtomicUsize);
+        impl SpawnHook for Diffs {
+            fn before_spawn(&self, args: &[OsString], _: &[u8]) {
+                if args[0] == "diff-tree" {
+                    self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // Every commit rewrites 200 lines of 100 bytes below line 2: an
+        // edge's diff is about 40 KB, the file 20 KB.
+        let body = |line: &str, n: usize| {
+            let mut v = format!("a\n{line}\nc\n");
+            for i in 0..200 {
+                v.push_str(&format!("{n:050}{i:049}\n"));
+            }
+            v.into_bytes()
+        };
+        let parents: Vec<[usize; 1]> = (0..13).map(|i| [i]).collect();
+        let mut commits: Vec<(&[usize], Vec<u8>)> = vec![(&[], body("b", 1))];
+        for (i, p) in parents.iter().enumerate().skip(1) {
+            commits.push((p, body(if i < 6 { "b" } else { "B" }, i + 1)));
+        }
+        commits.push((&[1], body("b", 14)));
+        commits.push((&[13, 14], body("b", 15)));
+        let (git_dir, ids) = mirror_of(dir.path(), &commits);
+        let run = |cap: u64| {
+            let hook = Arc::new(Diffs(Default::default()));
+            let w = HistoryWalker::new(&git_dir, Limits::new(Duration::from_secs(60), cap))
+                .with_hook(hook.clone());
+            let walk = w.line_walk(&ids[14], b"f", 2, 2, 10).unwrap();
+            let n = hook.0.load(std::sync::atomic::Ordering::SeqCst);
+            (subjects(&walk), walk.merge_sides(), n)
+        };
+        let full = vec!["c1".to_owned(), "c7".to_owned()];
+        assert_eq!(run(1 << 26), (full.clone(), Some(MergeSides::None), 1));
+        let (rows, sides, spawns) = run(100_000);
+        assert_eq!((rows, sides), (full, Some(MergeSides::None)));
+        assert!(spawns > 5, "{spawns} diff-tree spawns");
+        let (rows, sides, _) = run(30_000);
+        assert_eq!(rows, ["c1"]);
+        assert_eq!(sides, Some(MergeSides::Unknown));
+    }
+
+    /// The deadline holds between two edges of one stream, not only at a
+    /// spawn: here it passes while the only diff stream is being asked for.
+    #[test]
+    fn walk_checks_the_deadline_at_every_edge() {
+        struct Late(Instant);
+        impl SpawnHook for Late {
+            fn before_spawn(&self, args: &[OsString], _: &[u8]) {
+                if args[0] == "diff-tree" {
+                    std::thread::sleep(self.0.saturating_duration_since(Instant::now()));
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = |l: &str| format!("a\n{l}\nc\n").into_bytes();
+        let (git_dir, ids) = mirror_of(dir.path(), &reverting_merge(file));
+        let limits = Limits::new(Duration::from_secs(3), 1 << 26);
+        let w = HistoryWalker::new(&git_dir, limits).with_hook(Arc::new(Late(limits.deadline)));
+        assert_eq!(
+            w.every_parent_walk(HashAlgo::Sha1, &ids[3], b"f", 2, 2),
+            Err(HistoryError::Deadline)
+        );
+    }
+
+    /// A walk that lacks a commit `log -L` lists is not trusted: `log -L`'s
+    /// rows stay and the shortfall is disclosed. Here git's graph stops at
+    /// the tip.
+    #[test]
+    fn walk_that_disagrees_with_log_l_is_disclosed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |l: &str| format!("a\n{l}\nc\n").into_bytes();
+        let (git_dir, ids) = mirror_of(dir.path(), &reverting_merge(file));
+        let git = git_that(dir.path(), "--parents", "cat");
+        let w = HistoryWalker::new(&git_dir, Limits::new(Duration::from_secs(60), 1 << 26))
+            .with_git_binary(&git);
+        // The walk alone answers, wrongly.
+        let alone = w
+            .every_parent_walk(HashAlgo::Sha1, &ids[3], b"f", 2, 2)
+            .unwrap();
+        assert_eq!(alone.len(), 1);
+        assert_eq!(alone[0].commit, ids[3]);
+        let walk = w.line_walk(&ids[3], b"f", 2, 2, 10).unwrap();
+        assert_eq!(subjects(&walk), ["c1"]);
+        assert_eq!(walk.merge_sides(), Some(MergeSides::Unknown));
+    }
+
+    /// Every commit the walk adds is proved an ancestor of the tip, as
+    /// `log -L`'s are. Here git's graph names a commit that is not one as a
+    /// parent of the base: it is never listed, and the shortfall is
+    /// disclosed.
+    #[test]
+    fn walk_lists_no_commit_outside_the_tip() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |l: &str| format!("a\n{l}\nc\n").into_bytes();
+        let mut commits = reverting_merge(file);
+        commits.push((&[], file("hidden")));
+        let (git_dir, ids) = mirror_of(dir.path(), &commits);
+        let hidden = ids[4].as_str();
+        let git = git_that(
+            dir.path(),
+            "--parents",
+            &format!("\"$git\" \"$@\" | sed '$s/$/ {hidden}/'; echo {hidden}"),
+        );
+        let w = HistoryWalker::new(&git_dir, Limits::new(Duration::from_secs(60), 1 << 26))
+            .with_git_binary(&git);
+        let alone = w
+            .every_parent_walk(HashAlgo::Sha1, &ids[3], b"f", 2, 2)
+            .unwrap();
+        assert!(alone.iter().any(|r| r.commit == ids[4]), "no teeth");
+        let walk = w.line_walk(&ids[3], b"f", 2, 2, 10).unwrap();
+        assert_eq!(subjects(&walk), ["c1"]);
+        assert_eq!(walk.merge_sides(), Some(MergeSides::Unknown));
+    }
+
+    /// The walk reads a file git calls binary as text, as `log -L`'s own
+    /// line tracking does, so its history is complete too. The contents
+    /// hold what the stream's framing uses: an id alone on a line, a header
+    /// and a hunk.
+    #[test]
+    fn walk_reads_binary_and_hostile_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |l: &str| {
+            format!("\0\n{l}\n{ID}\ndiff --git a/f b/f\n@@ -1 +1 @@\n--- a/f\n+++ b/g\n{l}")
+                .into_bytes()
+        };
+        let (git_dir, ids) = mirror_of(dir.path(), &reverting_merge(file));
+        let w = HistoryWalker::new(&git_dir, Limits::new(Duration::from_secs(60), 1 << 26));
+        let walk = w.line_walk(&ids[3], b"f", 2, 7, 10).unwrap();
+        assert_eq!(subjects(&walk), ["c1", "c3"]);
+        assert_eq!(walk.merge_sides(), Some(MergeSides::None));
+    }
+
     #[test]
     fn oid_is_full_lowercase_hex() {
         assert!(Oid::parse(ID).is_ok());
