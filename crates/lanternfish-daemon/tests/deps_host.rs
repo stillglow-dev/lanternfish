@@ -164,6 +164,15 @@ impl Fx {
         .unwrap()
     }
 
+    fn host_of(&self, builder: impl GraphBuilder + 'static) -> Host {
+        Host::with_free_space(
+            &config(&self.root, ""),
+            Box::new(builder),
+            Box::new(|_| Some(u64::MAX)),
+        )
+        .unwrap()
+    }
+
     fn wake(&self, h: &Host) -> Outcome {
         h.run_once(&self.status, &AtomicBool::new(false))
     }
@@ -204,7 +213,7 @@ fn a_published_generation_gives_a_current() {
     let fx = Fx::new();
     let h = fx.host("");
     assert_eq!(fx.wake(&h), Outcome::NoGeneration);
-    assert!(!fx.dir().exists());
+    assert_eq!(fx.files(), ["lock"]);
     fx.publish();
     let Outcome::Built(c) = fx.wake(&h) else {
         panic!("not built");
@@ -328,10 +337,10 @@ fn a_failed_build_leaves_the_graph_as_it_is() {
         assert_eq!(fx.status.lock().unwrap().builds_failed, failed);
     }
     assert_eq!(fx.status.lock().unwrap().builds_ok, 1);
-    // The next build works, above every number in the directory.
+    // The next build works, and what the last one put there is gone.
     *fx.mode.lock().unwrap() = Mode::Ok;
     assert!(matches!(fx.wake(&h), Outcome::Built(_)));
-    assert_eq!(fx.files(), ["CURRENT", "graph-78.db", "lock"]);
+    assert_eq!(fx.files(), ["CURRENT", "graph-2.db", "lock"]);
 }
 
 /// A stop during a build is no failure and publishes nothing.
@@ -353,12 +362,7 @@ fn a_build_that_is_stopped_publishes_nothing() {
     let fx = Fx::new();
     fx.publish();
     let stop = Arc::new(AtomicBool::new(false));
-    let h = Host::with_free_space(
-        &config(&fx.root, ""),
-        Box::new(Stops(stop.clone())),
-        Box::new(|_| Some(u64::MAX)),
-    )
-    .unwrap();
+    let h = fx.host_of(Stops(stop.clone()));
     assert_eq!(h.run_once(&fx.status, &stop), Outcome::Stopped);
     assert_eq!(fx.current(), None);
     let st = fx.status.lock().unwrap().clone();
@@ -613,12 +617,7 @@ fn the_loop_pauses_between_builds() {
     let fx = Fx::new();
     fx.publish();
     let (tx, starts) = mpsc::channel();
-    let h = Host::with_free_space(
-        &config(&fx.root, ""),
-        Box::new(Starts(tx)),
-        Box::new(|_| Some(u64::MAX)),
-    )
-    .unwrap();
+    let h = fx.host_of(Starts(tx));
     let pause = Duration::from_millis(300);
     let timing = Timing {
         backoff: |_| Duration::from_millis(300),
@@ -670,14 +669,207 @@ fn a_stop_ends_the_loop_wherever_it_is() {
     let fx = Fx::new();
     fx.publish();
     let (tx, started) = mpsc::channel();
-    let h = Host::with_free_space(
-        &config(&fx.root, ""),
-        Box::new(Waits(tx)),
-        Box::new(|_| Some(u64::MAX)),
-    )
-    .unwrap();
+    let h = fx.host_of(Waits(tx));
     let l = Loop::start(h, NO_PAUSE);
     started.recv_timeout(LONG).unwrap();
     l.stop();
     assert_eq!(l.status.lock().unwrap().builds_failed, 0);
+}
+
+fn mkfifo(p: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c` is a valid path that outlives the call.
+    #[allow(unsafe_code)]
+    let r = unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
+    assert_eq!(r, 0);
+}
+
+impl Fx {
+    /// What killed builds and a failed publish can leave behind.
+    fn leave(&self) {
+        let build = self.dir().join("build/more");
+        std::fs::create_dir_all(&build).unwrap();
+        for f in [
+            "build/out",
+            "build/more/x",
+            "graph-9.db",
+            "graph-18446744073709551615.db",
+            "CURRENT.tmp",
+        ] {
+            std::fs::write(self.dir().join(f), "left").unwrap();
+        }
+    }
+
+    /// A host with room on the disk only while nothing is left behind.
+    fn host_short_of_room(&self) -> Host {
+        let dir = self.dir();
+        Host::with_free_space(
+            &config(&self.root, ""),
+            self.builder("test-1"),
+            Box::new(move |_| {
+                let left = ["build", "graph-9.db", "CURRENT.tmp"];
+                Some(if left.iter().any(|f| dir.join(f).exists()) {
+                    0
+                } else {
+                    u64::MAX
+                })
+            }),
+        )
+        .unwrap()
+    }
+}
+
+/// What a killed build left goes at every wake-up, before the disk floor is
+/// checked, so that it cannot hold the disk under the floor for ever.
+#[test]
+fn what_a_killed_build_left_goes_first() {
+    let mut fx = Fx::new();
+    let h = fx.host_short_of_room();
+    // No generation yet.
+    fx.leave();
+    assert_eq!(fx.wake(&h), Outcome::NoGeneration);
+    assert_eq!(fx.files(), ["lock"]);
+    // A build is due.
+    fx.publish();
+    fx.leave();
+    assert!(matches!(fx.wake(&h), Outcome::Built(_)));
+    assert_eq!(fx.files(), ["CURRENT", "graph-1.db", "lock"]);
+    // None is due.
+    fx.leave();
+    assert_eq!(fx.wake(&h), Outcome::Unchanged);
+    assert_eq!(fx.files(), ["CURRENT", "graph-1.db", "lock"]);
+    // One is due, and there is no room even so.
+    fx.push("2.8");
+    fx.leave();
+    assert_eq!(fx.wake(&fx.host_with("", "test-1", 0)), Outcome::DiskFloor);
+    assert_eq!(fx.files(), ["CURRENT", "graph-1.db", "lock"]);
+    assert!(fx.current().is_some());
+}
+
+/// What stands in the place of `CURRENT` and is no regular file is removed,
+/// not followed, and no retry leaves one more graph.
+#[test]
+fn what_is_in_the_place_of_current_goes() {
+    let fx = Fx::new();
+    let h = fx.host("");
+    fx.publish();
+    let current = fx.dir().join(CURRENT_FILE);
+    let elsewhere = fx.root.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("x"), "x").unwrap();
+    let put: [(&str, &dyn Fn()); 3] = [
+        ("a directory", &|| {
+            std::fs::create_dir(&current).unwrap();
+            std::fs::write(current.join("x"), "x").unwrap();
+        }),
+        ("a link to a directory", &|| {
+            symlink(&elsewhere, &current).unwrap()
+        }),
+        ("a fifo", &|| mkfifo(&current)),
+    ];
+    for (what, put) in put {
+        std::fs::create_dir_all(fx.dir()).unwrap();
+        let _ = std::fs::remove_file(&current);
+        put();
+        assert_eq!(fx.current(), None, "{what}");
+        let out = fx.wake(&h);
+        assert!(matches!(out, Outcome::Built(_)), "{what}: {out:?}");
+        assert_eq!(fx.files().len(), 3, "{what}: {:?}", fx.files());
+        assert!(fx.current().is_some(), "{what}");
+    }
+    assert!(elsewhere.join("x").exists());
+
+    // It comes back during every build: `CURRENT` cannot be replaced.
+    struct Blocks(PathBuf);
+    impl GraphBuilder for Blocks {
+        fn format(&self) -> &str {
+            "test-2"
+        }
+        fn build(&self, input: &BuildInput<'_>) -> Result<PathBuf> {
+            let _ = std::fs::remove_file(&self.0);
+            std::fs::create_dir(&self.0)?;
+            let f = input.out_dir.join("out");
+            std::fs::write(&f, GRAPH)?;
+            Ok(f)
+        }
+    }
+    let blocked = fx.host_of(Blocks(current.clone()));
+    for _ in 0..3 {
+        assert!(matches!(fx.wake(&blocked), Outcome::Failed(_)));
+        let graphs = fx
+            .files()
+            .iter()
+            .filter(|f| f.starts_with("graph-"))
+            .count();
+        assert!(graphs <= 1, "{:?}", fx.files());
+    }
+    assert!(matches!(fx.wake(&h), Outcome::Built(_)));
+}
+
+/// The highest number there is does not stop the builds, as a file left
+/// over and as the graph in use.
+#[test]
+fn no_graph_number_blocks_the_builds() {
+    let mut fx = Fx::new();
+    let h = fx.host("");
+    fx.publish();
+    let last = "graph-18446744073709551615.db";
+    std::fs::create_dir(fx.dir()).unwrap();
+    std::fs::write(fx.dir().join(last), GRAPH).unwrap();
+    assert!(matches!(fx.wake(&h), Outcome::Built(_)));
+    let old = fx.current().unwrap().file;
+    std::fs::rename(fx.dir().join(&old), fx.dir().join(last)).unwrap();
+    let text = String::from_utf8(fx.current_bytes()).unwrap();
+    std::fs::write(fx.dir().join(CURRENT_FILE), text.replace(&old, last)).unwrap();
+    assert_eq!(fx.wake(&h), Outcome::Unchanged);
+    fx.push("2.8");
+    assert!(matches!(fx.wake(&h), Outcome::Built(_)));
+    assert_eq!(fx.files().len(), 3, "{:?}", fx.files());
+    assert!(fx.current().is_some());
+}
+
+/// Runs a step of the test, then writes [`GRAPH`].
+struct With<F>(F);
+
+impl<F: Fn(&BuildInput<'_>) + Send> GraphBuilder for With<F> {
+    fn format(&self) -> &str {
+        "test-1"
+    }
+    fn build(&self, input: &BuildInput<'_>) -> Result<PathBuf> {
+        (self.0)(input);
+        let f = input.out_dir.join("out");
+        std::fs::write(&f, GRAPH)?;
+        Ok(f)
+    }
+}
+
+/// What a builder started may outlive the daemon. While it holds a copy of
+/// the lock, its files stay in sight and every wake-up reports it; then
+/// they go.
+#[test]
+fn nothing_is_removed_beneath_a_builder_that_still_writes() {
+    let fx = Fx::new();
+    fx.publish();
+    let (tx, copies) = mpsc::channel();
+    let builder = With(move |i: &BuildInput<'_>| tx.send(i.lock.try_clone().unwrap()).unwrap());
+    let h = fx.host_of(builder);
+    assert!(matches!(fx.wake(&h), Outcome::Built(_)));
+    drop(h);
+    // The daemon is gone, what the builder started is not.
+    let copy = copies.recv().unwrap();
+    let left = fx.dir().join("build/out");
+    std::fs::create_dir(fx.dir().join("build")).unwrap();
+    std::fs::write(&left, "left").unwrap();
+    let h = fx.host("");
+    for _ in 0..2 {
+        let Outcome::Failed(e) = fx.wake(&h) else {
+            panic!("not reported");
+        };
+        assert!(e.contains("another build is running"), "{e}");
+        assert!(left.exists());
+    }
+    drop(copy);
+    assert_eq!(fx.wake(&h), Outcome::Unchanged);
+    assert!(!fx.dir().join("build").exists());
 }
