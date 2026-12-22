@@ -1096,3 +1096,34 @@ fn an_excluded_file_has_a_diagnostic_code_of_its_own() {
         "excluded-by-config"
     );
 }
+
+// ----------------------------------------------- helpers for the readers
+
+/// `name@version:line`, which tells two instances of one version apart.
+pub(super) fn entry_lines(g: &LockGraph) -> Vec<String> {
+    g.entries
+        .iter()
+        .map(|e| format!("{}@{}:{}", e.name, e.version, e.line.unwrap_or(0)))
+        .collect()
+}
+
+/// `parent > child kind`, in the order of the parents.
+pub(super) fn edge_lines(g: &LockGraph) -> Vec<String> {
+    let names = entry_lines(g);
+    let mut edges = g.edges.clone();
+    edges.sort_by_key(|e| (e.parent, e.child, e.kind));
+    edges
+        .iter()
+        .map(|e| {
+            format!(
+                "{} > {} {:?}",
+                names[e.parent as usize], names[e.child as usize], e.kind
+            )
+        })
+        .collect()
+}
+
+/// The reasons for entries and for edges.
+pub(super) fn reasons(g: &LockGraph) -> (Option<LockReason>, Option<LockReason>) {
+    (g.status().entries_reason(), g.status().edges_reason())
+}
