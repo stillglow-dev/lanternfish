@@ -21,7 +21,7 @@ the test files under `ops/` and `scripts/`, the local-path check and the licence
 everything, and `--status` shows who holds the gate. It stops with a
 reason, and never waits, when the disk is too full.
 
-Four things make it faster:
+Five things make it faster:
 
 - **Tests run in parallel** under
   [cargo-nextest](https://nexte.st), with the doctests under `cargo test
@@ -30,6 +30,12 @@ Four things make it faster:
   says so. A test that must not run beside others is named in
   `.config/nextest.toml`; a lock inside a test program does not hold
   across nextest's processes.
+- **The script test files run side by side**, half as many at once as the
+  run has CPUs (`LF_GATE_SCRIPT_JOBS` changes it). So a script test uses
+  temporary directories, ports and stand-in programs of its own, and stops
+  processes by their id, not by name. The log holds each file's output
+  whole, in the listed order, and names the files that failed. A file that
+  still runs after an hour is stopped and fails the gate.
 - **A slow set**, four seeded fuzz and differential test programs, runs in
   every full gate and in a scoped gate only when the change touches what
   they exercise (the `SLOW` table in the script). The verdict line says

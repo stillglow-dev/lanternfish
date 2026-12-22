@@ -98,6 +98,10 @@
 #                         the next run starts (default 180)
 #   LF_GATE_LIST_S        seconds the count of the deferred tests may take
 #                         after the run before it is stopped (default 120)
+#   LF_GATE_SCRIPT_JOBS   script test files run at once (default half the CPUs
+#                         this run may use, at least 2)
+#   LF_GATE_SCRIPT_S      seconds one script test file may take before it is
+#                         stopped and counts as failed (default 3600)
 #   LANTERNFISH_DATA      data directory (default $HOME/lanternfish-data)
 #   LANTERNFISH_MIN_FREE_GB  floor of the oracle and harness disk guard in
 #                         the tests, which run over the fixtures (default 2, D57)
@@ -121,6 +125,8 @@ BASE_BRANCH="${LF_GATE_BASE:-main}"
 FULL_EVERY_H="${LF_GATE_FULL_EVERY_H:-24}"
 FF_GRACE_S="${LF_GATE_FF_GRACE_S:-180}"
 LIST_S="${LF_GATE_LIST_S:-120}"
+SCRIPT_S="${LF_GATE_SCRIPT_S:-3600}"
+SCRIPT_JOBS="${LF_GATE_SCRIPT_JOBS:-0}"
 FORCE_FULL=0
 PLAN_ONLY=0
 STALE_OK=0
@@ -621,6 +627,7 @@ clean_tmp() {
 
 WATCH=""
 STEP_PID=""
+STEP_NAME=""
 # The watcher of the deferred-test listing, and the listing's file (R32).
 LIST_WATCH=""
 LISTED=""
@@ -667,8 +674,10 @@ cleanup() {
   [ -n "$LISTED" ] && rm -f "$LISTED" "$LISTED.timeout"
   [ -n "$WATCH" ] && kill "$WATCH" 2>/dev/null
   if [ -n "$STEP_PID" ]; then
-    # The step, and the test binary it was running.
-    pkill -TERM -P "$STEP_PID" 2>/dev/null
+    # The step, and the test binary it was running. The script tests'
+    # runner ends its files itself, and must see them alive to find what
+    # they started.
+    [ "$STEP_NAME" = script-tests ] || pkill -TERM -P "$STEP_PID" 2>/dev/null
     kill "$STEP_PID" 2>/dev/null
     wait "$STEP_PID" 2>/dev/null
   fi
@@ -817,11 +826,12 @@ step() {
   shift
   [ -e "$LOW" ] && return
   echo "== $name: $*" >>"$LOG"
+  STEP_NAME="$name"
   "$@" >>"$LOG" 2>&1 &
   STEP_PID=$!
   wait "$STEP_PID"
   local rc=$?
-  STEP_PID=""
+  STEP_PID="" STEP_NAME=""
   echo "== $name: exit $rc" >>"$LOG"
   if [ "$rc" -eq 0 ]; then
     echo "  ok    $name"
@@ -834,16 +844,152 @@ step() {
 
 compute_plan
 
+# The script test files, side by side: LF_GATE_SCRIPT_JOBS at a time, the
+# largest file first (the long ones are the large ones), each in a session
+# of its own and with its output in a file. The log gets every file's
+# output whole and in the listed order, and after it a line that says how
+# the file ended. The step fails when a file fails, is killed, or still runs
+# after LF_GATE_SCRIPT_S seconds. Told to stop, or left by its gate, the
+# runner ends every process of the files that run: TERM, so that they clean
+# up, and KILL ten seconds later.
 run_script_tests() {
-  local rc=0 f
-  for f in "$@"; do
-    echo "-- $f"
-    case "$f" in
-      *.py) python3 -I "$f" || rc=1 ;;
-      *) bash "$f" || rc=1 ;;
-    esac
-  done
-  return "$rc"
+  # exec: the step's process is the runner itself, so cleanup() waits for
+  # it, and with it for the files' processes, before the lock is given back.
+  exec python3 -I - "$SCRIPT_S" "$SCRIPT_JOBS" "$@" <<'PYSCRIPTS'
+import os, signal, subprocess, sys, tempfile, time
+
+limit, files = int(sys.argv[1]), sys.argv[3:]
+try:
+    cpus = len(os.sched_getaffinity(0))
+except AttributeError:  # macOS
+    cpus = os.cpu_count() or 1
+jobs = int(sys.argv[2]) or max(2, cpus // 2)
+gate = os.getppid()
+asked = []
+# (INT is ignored in a job a script starts with &: cleanup() sends TERM.)
+for s in (signal.SIGTERM, signal.SIGHUP):
+    signal.signal(s, lambda n, _: asked.append(n))
+
+
+def say(data):
+    data = data if isinstance(data, bytes) else data.encode() + b"\n"
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+
+
+def family(known, leaders):
+    # The live processes among the known ones, what descends from them, and
+    # the members of the leaders' process groups and, where ps gives its
+    # number (not on macOS), session.
+    ps = subprocess.run(["ps", "-ax", "-o", "pid=", "-o", "ppid=", "-o", "pgid=",
+                         "-o", "sess=", "-o", "stat="],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
+    rows = [l.split() for l in ps.stdout.splitlines()]
+    rows = [r for r in rows if len(r) == 5 and not r[4].startswith("Z")]
+    led = {str(p) for p in leaders}
+    found = {r[0] for r in rows if int(r[0]) in known or r[2] in led or r[3] in led}
+    while True:
+        more = {r[0] for r in rows if r[1] in found} - found
+        if not more:
+            return {int(p) for p in found}
+        found |= more
+
+
+def send(pid, sig):
+    try:
+        os.kill(pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def stop(procs):
+    # Only what runs at the start gets the TERM: what a file starts after it
+    # is its clean-up.
+    leaders = {p.pid for p in procs if p.poll() is None}
+    if not leaders:
+        return
+    ours = family(leaders, leaders) | leaders
+    for pid in ours:
+        send(pid, signal.SIGTERM)
+    began = time.monotonic()
+    while time.monotonic() - began < 15:
+        time.sleep(0.1)
+        waiting = [p for p in procs if p.poll() is None]
+        ours = family(ours, leaders)
+        if not ours and not waiting:
+            return
+        if time.monotonic() - began > 10:
+            for pid in ours | {p.pid for p in waiting}:
+                send(pid, signal.SIGKILL)
+
+
+def size(i):
+    try:
+        return os.path.getsize(files[i])
+    except OSError:
+        return 0
+
+
+began = time.monotonic()
+todo = sorted(range(len(files)), key=size, reverse=True)
+outs = [tempfile.TemporaryFile() for _ in files]
+ended = {}  # the file's number: how it ended, "" for exit 0
+took = {}
+running = {}
+shown = 0
+
+
+def show(last):
+    # The files that have ended, up to the first that has not.
+    global shown
+    while shown < len(files) and (last or shown in ended):
+        i = shown
+        say("-- " + files[i])
+        outs[i].seek(0)
+        text = outs[i].read()
+        say(text if not text or text.endswith(b"\n") else text + b"\n")
+        how = ended.get(i, "not run")
+        say("--- %s: %s (%d s)" % (files[i], how or "exit 0", took.get(i, 0)))
+        shown += 1
+
+
+try:
+    while len(ended) < len(files) and not asked and os.getppid() == gate:
+        while todo and len(running) < jobs:
+            i = todo.pop(0)
+            cmd = ["python3", "-I"] if files[i].endswith(".py") else ["bash"]
+            running[i] = subprocess.Popen(
+                cmd + [files[i]], stdin=subprocess.DEVNULL, stdout=outs[i],
+                stderr=subprocess.STDOUT, start_new_session=True)
+            took[i] = time.monotonic()
+        for i, p in list(running.items()):
+            rc = p.poll()
+            if rc is None and time.monotonic() - took[i] < limit:
+                continue
+            if rc is None:
+                ended[i] = "stopped: still running after %d s" % limit
+                stop([p])
+            elif rc < 0:
+                ended[i] = "killed by signal %d" % -rc
+            else:
+                ended[i] = "exit %d" % rc if rc else ""
+            took[i] = time.monotonic() - took[i]
+            del running[i]
+        show(False)
+        time.sleep(0.1)
+finally:
+    # Nothing runs here unless the runner was told to stop, or failed.
+    stop(list(running.values()))
+    for i in running:
+        ended[i] = "stopped with the gate"
+        took[i] = time.monotonic() - took[i]
+    show(True)
+failed = [files[i] for i in range(len(files)) if ended.get(i, "not run")]
+say("--- %d files, %d at a time, %d s" % (len(files), jobs, time.monotonic() - began))
+if failed:
+    say("--- failed: " + " ".join(failed))
+sys.exit(1 if failed else 0)
+PYSCRIPTS
 }
 
 CLIPPY_OK=1

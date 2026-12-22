@@ -18,10 +18,15 @@
 # The installer runs under every POSIX shell found here: /bin/sh, dash
 # and bash --posix, both as `sh install.sh ...` and piped
 # (`cat install.sh | sh -s -- ...`, as from curl). Every run gets a fresh
-# temporary HOME and a cleared environment (env -i).
+# temporary HOME and a cleared environment (env -i). Each shell is a run of
+# this script of its own (--shell), with its own fixtures, servers and
+# ports; without an argument the runs go side by side, and their output
+# follows one after another when each has ended.
 #
 # Needs python3, openssl, /usr/bin/curl and /usr/bin/ssh-keygen.
-# Usage: ops/install/install-test.sh [--quick]   (--quick: /bin/sh only)
+# Usage: ops/install/install-test.sh [--quick | --shell SHELL]
+#   --quick         /bin/sh only
+#   --shell SHELL   one of the shells above, as it is named in the output
 set -euo pipefail
 for v in $(compgen -e); do
   case "$v" in
@@ -34,8 +39,20 @@ export LC_ALL=C
 ROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
 TPL="$ROOT/ops/install/install.sh.in"
 FILL="$ROOT/scripts/release-installer.sh"
-QUICK=0
-[ "${1:-}" != --quick ] || QUICK=1
+SHELLS=()
+[ -x /bin/sh ] && SHELLS+=("/bin/sh")
+for d in /bin/dash /usr/bin/dash; do
+  if [ -x "$d" ]; then SHELLS+=("$d"); break; fi
+done
+[ -x /bin/bash ] && SHELLS+=("/bin/bash --posix")
+case "${1:-}" in
+  "") ;;
+  --quick) SHELLS=("/bin/sh") ;;
+  --shell)
+    for d in "${SHELLS[@]}"; do [ "$d" != "${2:-}" ] || { SHELLS=("$d"); d=""; break; }; done
+    [ -z "$d" ] || { echo "install-test.sh: not a shell to test here: ${2:-}" >&2; exit 2; } ;;
+  *) echo "usage: install-test.sh [--quick | --shell SHELL]" >&2; exit 2 ;;
+esac
 
 for t in python3 openssl; do
   command -v "$t" >/dev/null 2>&1 || { echo "install-test.sh: needs $t" >&2; exit 1; }
@@ -60,6 +77,33 @@ fi
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/install-test.XXXXXXXX")"
 [ -d "$TMP" ] || exit 1
 TMP="$(cd "$TMP" && pwd -P)"
+if [ "${#SHELLS[@]}" -gt 1 ]; then
+  # One run of this script for each shell. Every one of them must pass.
+  RUNS=()
+  stop_runs() {
+    local p
+    for p in ${RUNS[@]+"${RUNS[@]}"}; do kill -TERM "$p" 2>/dev/null || true; done
+    for p in ${RUNS[@]+"${RUNS[@]}"}; do wait "$p" 2>/dev/null || true; done
+    rm -rf "$TMP"
+  }
+  trap stop_runs EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM HUP
+  for n in "${!SHELLS[@]}"; do
+    "${DFL[@]}" bash "$ROOT/ops/install/install-test.sh" --shell "${SHELLS[$n]}" >"$TMP/$n.out" 2>&1 </dev/null &
+    RUNS+=("$!")
+  done
+  BAD=""
+  for n in "${!SHELLS[@]}"; do
+    wait "${RUNS[$n]}" && rc=0 || rc=$?
+    cat "$TMP/$n.out"
+    [ "$rc" = 0 ] || BAD="$BAD, ${SHELLS[$n]} (exit $rc)"
+  done
+  RUNS=()
+  if [ -n "$BAD" ]; then echo "install-test.sh: FAILED under ${BAD#, }"; exit 1; fi
+  echo "install-test.sh: passed under all ${#SHELLS[@]} shells"
+  exit 0
+fi
 SRV_PID="" PORT_PID=""
 cleanup() {
   # (KILL: the helpers keep nothing, and a suite started with TERM ignored
@@ -974,15 +1018,6 @@ rm -rf "$TMP/www/primaryonly"; cp -R "$TMP/www/backup" "$TMP/www/primaryonly"
 # ===========================================================================
 # The installer, under each shell
 # ===========================================================================
-SHELLS=()
-[ -x /bin/sh ] && SHELLS+=("/bin/sh")
-if [ "$QUICK" = 0 ]; then
-  for d in /bin/dash /usr/bin/dash; do
-    if [ -x "$d" ]; then SHELLS+=("$d"); break; fi
-  done
-  [ -x /bin/bash ] && SHELLS+=("/bin/bash --posix")
-fi
-
 suite() {
   local n f g s k l
   IPATH="$TPATH"
@@ -2252,10 +2287,19 @@ PORT_PID=$!
 for _ in $(seq 1 100); do [ -s "$TMP/busy.port" ] && break; sleep 0.1; done
 BUSY="$(cat "$TMP/busy.port")"
 [ -n "$BUSY" ] || { echo "install-test.sh: no busy port" >&2; exit 1; }
-# a port found free now (bound and released)
+# a port found free now (bound and released), below the ports a system gives
+# to whoever asks for any (from 32768 on Linux, 49152 on macOS): a test
+# server started meanwhile, here or in another run, does not get it
 FREE="$(python3 -I -c '
-import socket
-s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+import random, socket
+for port in random.sample(range(20000, 32000), 200):
+    s = socket.socket()
+    try:
+        s.bind(("127.0.0.1", port))
+    except OSError:
+        continue
+    print(port)
+    break')"
 [ -n "$FREE" ] && [ "$FREE" != "$BUSY" ] || { echo "install-test.sh: no free port" >&2; exit 1; }
 
 for SH in "${SHELLS[@]}"; do
