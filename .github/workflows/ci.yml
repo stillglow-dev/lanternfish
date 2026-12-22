@@ -64,6 +64,12 @@ jobs:
         run: cargo fetch --locked
       - name: tools the product defaults resolve (git >= 2.46, rg, ggrep under /opt/homebrew/bin)
         run: bash scripts/cloud-setup.sh
+      - name: no directory on the way to git that anyone may write
+        # The runner image has /opt at mode 777. The daemon refuses a git
+        # behind such a directory, as it should: anyone could replace it.
+        run: |
+          sudo chmod o-w /opt
+          stat -c '%A %U:%G %n' /opt /opt/homebrew /opt/homebrew/bin
       - name: git identity for the gate's worktree
         run: git config --global user.name ci && git config --global user.email ci@lanternfish.invalid
       - name: gate

@@ -176,17 +176,21 @@ new snap-before; echo 2 >"$T/snap-before/ps-fail-from"
 run_case snap-before lf-install
 expect_stopped snap-before "GUARD: could not list the Docker objects"
 # The changing calls of CALLS beyond the event stream the guard reads and
-# the cleanup's own compose down (quickstart.sh destroy).
+# the cleanup's own compose down (quickstart.sh destroy). On a host with an
+# IPv6 loopback that names compose.v6.yaml too.
+DOWN="compose -p lf-install --profile tools -f $HERE/compose.yaml"
 beyond_cleanup() {
   grep -E "$CHANGING" "$1" | grep -vE '^events --since [0-9]+ --format [^;&|]*$' |
-    grep -vxF "compose -p lf-install --profile tools -f $HERE/compose.yaml down --volumes --remove-orphans"
+    grep -vxF -e "$DOWN down --volumes --remove-orphans" \
+      -e "$DOWN -f $HERE/compose.v6.yaml down --volumes --remove-orphans"
 }
 for c in 'compose -p lf-install up -d' 'compose -p lf-install run --rm git' 'compose -p lf-install --profile tools -f /elsewhere/compose.yaml down --volumes --remove-orphans' \
-  "compose -p lf-install --profile tools -f $HERE/compose.yaml down --volumes --remove-orphans --rmi all" 'events x; rm -f c' 'volume rm v'; do
+  "$DOWN down --volumes --remove-orphans --rmi all" "$DOWN -f /elsewhere/compose.v6.yaml down --volumes --remove-orphans" \
+  "$DOWN -f $HERE/compose.v6.yaml down --volumes --remove-orphans --rmi all" 'events x; rm -f c' 'volume rm v'; do
   printf '%s\n' "$c" >"$T/sample"
   if beyond_cleanup "$T/sample" >/dev/null; then ok "beyond the cleanup: $c"; else bad "taken for the cleanup: $c"; fi
 done
-for c in "compose -p lf-install --profile tools -f $HERE/compose.yaml down --volumes --remove-orphans" \
+for c in "$DOWN down --volumes --remove-orphans" "$DOWN -f $HERE/compose.v6.yaml down --volumes --remove-orphans" \
   'events --since 1797438714 --format {{json .}} --filter type=container'; do
   printf '%s\n' "$c" >"$T/sample"
   if beyond_cleanup "$T/sample" >/dev/null; then bad "the cleanup taken for more: $c"; else ok "the cleanup: $c"; fi
