@@ -488,9 +488,12 @@ fn a_reader_that_stops_leaves_nothing_whatever_reason_it_gives() {
         let g = draft(2, vec![edge(1, 0)]).stopped(why, &LockCaps::DEFAULT);
         assert_eq!(g.status().entries_state(), LockState::NotRead, "{why:?}");
         assert!(g.entries.is_empty() && g.edges.is_empty(), "{why:?}");
-        if why.state() == LockState::NotRead {
-            assert_eq!(g.status().entries_reason(), Some(why));
-        }
+        let want = if why.state() == LockState::NotRead && !why.edges_only() {
+            why
+        } else {
+            LockReason::ParseError
+        };
+        assert_eq!(g.status().entries_reason(), Some(want));
     }
 }
 
