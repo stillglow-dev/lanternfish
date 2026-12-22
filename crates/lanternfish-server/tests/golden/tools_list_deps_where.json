@@ -752,7 +752,7 @@
           },
           "include_transitive": {
             "default": false,
-            "description": "also count lockfile-only and Go // indirect pins",
+            "description": "not supported: the counts are of repos that declare the coordinate. true answers the same, with complete=false and indirect_not_counted in skipped",
             "type": "boolean"
           },
           "limit": {
