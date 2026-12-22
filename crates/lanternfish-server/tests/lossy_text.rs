@@ -753,3 +753,21 @@ fn a_name_that_overlaps_itself_is_not_marked_in_the_wrong_place() {
     assert_eq!(t.matches("<mark>").count(), 1, "{t}");
     assert!(t.contains("\u{FFFD}<mark>x::x</mark>::x\u{FFFD}"), "{t}");
 }
+
+/// The line is cut between the two `Q`s: the one still shown fits both
+/// rows' offsets, and nothing says which row it is, so neither is marked.
+#[test]
+fn a_name_in_a_cut_altered_line_is_not_marked() {
+    let budgets = Budgets {
+        line_bytes: 40,
+        ..Budgets::default()
+    };
+    let s = serve(more_core(budgets), tokens(), None, |_| {});
+    let cookie = s.sign_in(ALICE);
+    let url = format!("/symbol?sym=Q&repo={}", enc("h/more"));
+    let t = s.get(&url, Some(&cookie), &[]).text();
+    assert_eq!(t.matches("<tr class=\"r\"").count(), 2, "{t}");
+    assert!(t.contains("func Q"), "{t}");
+    assert!(!t.contains("Q int"), "{t}");
+    assert_eq!(t.matches("<mark>").count(), 0, "{t}");
+}
