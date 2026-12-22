@@ -126,32 +126,55 @@ fn open_refuses_to_start_without_a_peer_check() {
     assert!(self_test(&Nobody).is_err());
 }
 
-/// The real lookup finds this test's own connections, both
-/// families, established.
-#[cfg(target_os = "macos")]
-#[test]
-fn open_peer_check_finds_its_own_connection() {
+/// The real lookup finds this test's own connection to `host`,
+/// established.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn finds_its_own_connection(host: &str) {
+    use lanternfish_client::open::peer::{NO_PID, system};
     use std::net::{TcpListener, TcpStream};
 
-    let look = lanternfish_client::open::peer::system().expect("macOS has a lookup");
-    let me = std::process::id() as i32;
-    for host in ["127.0.0.1:0", "[::1]:0"] {
-        let l = TcpListener::bind(host).unwrap();
-        let client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
-        let (server, from) = l.accept().unwrap();
-        assert_eq!(from, client.local_addr().unwrap());
-        assert_eq!(
-            look.lookup(server.local_addr().unwrap(), from),
-            Verdict::One(me),
-            "{host}"
-        );
-        // The listener's own end is not taken for the client's.
-        assert_eq!(
-            look.lookup(from, server.local_addr().unwrap()),
-            Verdict::One(me),
-            "{host}: reversed, it is this process's accepted socket"
-        );
-        drop(client);
-    }
+    let look = system().expect("this system has a lookup");
+    // Linux names the owner's account, not the process.
+    let me = if cfg!(target_os = "macos") {
+        std::process::id() as i32
+    } else {
+        NO_PID
+    };
+    let l = TcpListener::bind(host).unwrap();
+    let client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    let (server, from) = l.accept().unwrap();
+    assert_eq!(from, client.local_addr().unwrap());
+    assert_eq!(
+        look.lookup(server.local_addr().unwrap(), from),
+        Verdict::One(me),
+        "{host}"
+    );
+    // The listener's own end is not taken for the client's.
+    assert_eq!(
+        look.lookup(from, server.local_addr().unwrap()),
+        Verdict::One(me),
+        "{host}: reversed, it is this process's accepted socket"
+    );
+}
+
+/// IPv4, and the self-test, which looks up an IPv6 connection too where
+/// there is IPv6.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn open_peer_check_finds_its_own_connection() {
+    finds_its_own_connection("127.0.0.1:0");
+    let look = lanternfish_client::open::peer::system().expect("this system has a lookup");
     self_test(look.as_ref()).unwrap();
+}
+
+/// IPv6. macOS always has it; a Linux machine may not, and there the test
+/// is listed as ignored rather than passing without a check.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+#[cfg_attr(
+    target_os = "linux",
+    ignore = "needs IPv6 on the loopback interface; run with --ignored"
+)]
+fn open_peer_check_finds_its_own_ipv6_connection() {
+    finds_its_own_connection("[::1]:0");
 }
