@@ -15,13 +15,15 @@ mod corpus;
 #[path = "support/web.rs"]
 mod web;
 
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
 
 use corpus::make_corpus_bytes;
-use lanternfish_core::{Engine, Manifest};
+use lanternfish_core::{Engine, HashAlgo, Manifest, RefEntry, RepoEntry};
 use lanternfish_index::SpikeEngine;
 use lanternfish_index::nav::NavBuild;
-use lanternfish_server::admission::CancelToken;
+use lanternfish_server::admission::{Budgets, CancelToken};
 use lanternfish_server::clock::{Clock, ManualClock};
 use lanternfish_server::core::{Core, CoreConfig};
 use lanternfish_server::principal::Principal;
@@ -86,46 +88,152 @@ fn fx() -> &'static Fx {
                 ),
             ],
         );
-        let idx = dir.path().join("idx");
-        std::fs::create_dir_all(&idx).unwrap();
-        SpikeEngine::legacy_d2()
-            .with_nav(NavBuild::in_process())
-            .index(&m, &idx)
-            .unwrap();
-        let snap = SpikeSnapshot::open(&m, &idx, 1)
-            .unwrap()
-            .with_nav(NavBuild::in_process().scheme())
-            .unwrap();
-        Fx {
-            _dir: dir,
-            m,
-            snap: Arc::new(snap),
-        }
+        fixture(dir, m)
     })
 }
 
-fn core_on(toolset: Toolset) -> Core {
+/// `m`, indexed with navigation data under `dir`.
+fn fixture(dir: tempfile::TempDir, m: Manifest) -> Fx {
+    let idx = dir.path().join("idx");
+    std::fs::create_dir_all(&idx).unwrap();
+    SpikeEngine::legacy_d2()
+        .with_nav(NavBuild::in_process())
+        .index(&m, &idx)
+        .unwrap();
+    let snap = SpikeSnapshot::open(&m, &idx, 1)
+        .unwrap()
+        .with_nav(NavBuild::in_process().scheme())
+        .unwrap();
+    Fx {
+        _dir: dir,
+        m,
+        snap: Arc::new(snap),
+    }
+}
+
+const PATCHED: &str = "patched.txt";
+const COORDINATE: &str = "maven:org.example:gadget";
+
+/// Three navigation rows whose symbol does not start where the raw line's
+/// offset falls in the shown text; the last holds the name twice within
+/// the offsets' uncertainty.
+const NAV: &[u8] = b"package p\n\n\
+    /* \xe9\xe9\xe9 */ func Shifted() {}\n\
+    /* \xef\xbf\xbd\xe9 */ func Mixed() {}\n\
+    /* \xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9 */ func Q(Q int) {}\n";
+
+/// A second corpus, all of it visible: `h/more`, and `h/moved`, whose one
+/// file had a path that is not UTF-8 before it was renamed.
+fn more() -> &'static Fx {
+    static F: OnceLock<Fx> = OnceLock::new();
+    F.get_or_init(|| {
+        let dir = web::dirs::static_tempdir();
+        let root = dir.path().join("mirrors");
+        // The altered byte is past the first window of the file page.
+        let mut tail = "line\n".repeat(700).into_bytes();
+        tail.extend_from_slice(b"\xe9\n");
+        let mut patched = b"caf\xe9\n".to_vec();
+        patched.extend_from_slice("filler\n".repeat(400).as_bytes());
+        let pom = b"<project>\n<!-- caf\xe9 org.example:gadget -->\n</project>\n";
+        let mut m = make_corpus_bytes(
+            &root,
+            "more",
+            vec![(
+                "h/more",
+                "main",
+                vec![
+                    (
+                        "main",
+                        vec![
+                            ("nav.go", NAV.to_vec()),
+                            (PATCHED, patched),
+                            ("pom.xml", pom.to_vec()),
+                            ("tail.txt", tail.clone()),
+                        ],
+                    ),
+                    ("old", vec![("tail.txt", tail)]),
+                ],
+            )],
+        );
+        m.repos.push(moved(&root));
+        m.validate().unwrap();
+        fixture(dir, m)
+    })
+}
+
+/// `h/moved`: `caf\xe9.txt`, then renamed to `new.txt` with one line
+/// changed. Written by `git fast-import`: not every file system can hold
+/// the first name.
+fn moved(root: &Path) -> RepoEntry {
+    let mirror = root.join("moved.git");
+    corpus::git(root, &["init", "-q", "--bare", "moved.git"]);
+    let body = |second: &str| format!("one\n{second}\nthree\nfour\nfive\nsix\n");
+    let who = "committer t <t@example.test> 1767225600 +0000\ndata 1\nc\n";
+    let file = |name: &str, b: &str| format!("M 100644 inline {name}\ndata {}\n{b}\n", b.len());
+    let script = format!(
+        "commit refs/heads/main\nmark :1\n{who}{}\
+         commit refs/heads/main\nmark :2\n{who}from :1\nD \"caf\\351.txt\"\n{}done\n",
+        file("\"caf\\351.txt\"", &body("two")),
+        file("new.txt", &body("2")),
+    );
+    let path = root.join("moved.import");
+    std::fs::write(&path, script).unwrap();
+    let ok = Command::new("git")
+        .current_dir(&mirror)
+        .args(["fast-import", "--quiet", "--done"])
+        .stdin(Stdio::from(std::fs::File::open(&path).unwrap()))
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    corpus::git(&mirror, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    RepoEntry {
+        repo_id: "h/moved".into(),
+        host: "h".into(),
+        clone_url: "https://h.invalid/moved.git".into(),
+        hash_algo: HashAlgo::default(),
+        default_branch: "refs/heads/main".into(),
+        refs: vec![RefEntry {
+            commit: corpus::git(&mirror, &["rev-parse", "refs/heads/main"]),
+            root_tree: corpus::git(&mirror, &["rev-parse", "refs/heads/main^{tree}"]),
+            name: "refs/heads/main".into(),
+        }],
+        mirror_path: mirror,
+    }
+}
+
+fn core_of(f: &Fx, visible: &[&str], toolset: Toolset, budgets: Budgets) -> Core {
     let now = ManualClock::fixed().now();
-    let vis = RefSetVisibility::from_rules([("alice", &["h/enc"][..])], now).unwrap();
+    let vis = RefSetVisibility::from_rules([("alice", visible)], now).unwrap();
     Core::with_config(
-        Arc::new(StaticSource::new(fx().snap.clone())),
+        Arc::new(StaticSource::new(f.snap.clone())),
         Arc::new(vis),
         Arc::new(ManualClock::fixed()),
         CoreConfig {
             toolset,
+            budgets,
             ..Default::default()
         },
     )
 }
 
+fn core_on(toolset: Toolset) -> Core {
+    core_of(fx(), &["h/enc"], toolset, Budgets::default())
+}
+
+fn tools_on() -> Toolset {
+    Toolset::default()
+        .with_nav(true)
+        .unwrap()
+        .with_history(true)
+        .unwrap()
+}
+
 fn core() -> Core {
-    core_on(
-        Toolset::default()
-            .with_nav(true)
-            .unwrap()
-            .with_history(true)
-            .unwrap(),
-    )
+    core_on(tools_on())
+}
+
+fn more_core(budgets: Budgets) -> Core {
+    core_of(more(), &["h/*"], tools_on(), budgets)
 }
 
 /// The envelope and the concise text of a successful call.
@@ -404,4 +512,79 @@ fn the_pages_say_their_text_was_altered() {
     }
     let t = get(&format!("/search?q={}", enc("\u{FFFD}")));
     assert!(t.contains("the query holds U+FFFD"), "{t}");
+}
+
+/// The file page joins windows of 500 lines; the altered line is in the
+/// second.
+#[test]
+fn a_file_page_says_what_a_later_window_said() {
+    let s = serve(more_core(Budgets::default()), tokens(), None, |_| {});
+    let cookie = s.sign_in(ALICE);
+    let url = format!("/file?repo={}&path=tail.txt", enc("h/more"));
+    let t = s.get(&url, Some(&cookie), &[]).text();
+    assert_eq!(t.matches(WORDS).count(), 1, "{t}");
+}
+
+#[test]
+fn a_patch_left_out_is_not_marked() {
+    let args = json!({"repo": "h/more", "base": "old", "head": "main",
+                      "path_glob": PATCHED, "patch": true});
+    let (v, t) = call(
+        &more_core(Budgets::default()),
+        "compare_revisions",
+        args.clone(),
+    );
+    flagged(&v["results"]["changes"][0], &t);
+    let small = Budgets {
+        response_bytes: 1000,
+        ..Budgets::default()
+    };
+    let (v, t) = call(&more_core(small), "compare_revisions", args);
+    let row = &v["results"]["changes"][0];
+    assert_eq!(row["reason"], json!("budget"), "{v}");
+    assert_eq!(row["patch"], Value::Null, "{v}");
+    plain(&v, &t);
+}
+
+#[test]
+fn a_set_row_of_a_file_is_marked_and_a_cut_is_not_an_alteration() {
+    let graph = corpus::build_graph(&fx().m, &fx()._dir.path().join("sets.db"));
+    let db = lanternfish_server::deps::DepsDb::open(&graph).unwrap();
+    let c = core_on(Toolset::new(Arm::Full, Some(db)).unwrap());
+    let args = |q: &str, within: &str| json!({"terms": {"a": {"query": q}}, "expr": "a", "within": within});
+    let (v, t) = call(&c, "search_sets", args("LATINMARK", "file"));
+    flagged(&v["results"]["matched"][0], &t);
+    // The line's invalid byte lies past the cut: only the mark that ends
+    // the cut text is not the file's own.
+    for within in ["file", "ref"] {
+        let (v, t) = call(&c, "search_sets", args("CUTMARK", within));
+        assert!(v.to_string().contains('…'), "{v}");
+        plain(&v, &t);
+    }
+}
+
+#[test]
+fn an_explained_query_with_the_replacement_character_gets_the_note() {
+    let c = core();
+    let (v, t) = call(&c, "explain_query", json!({"query": "caf\u{FFFD}"}));
+    assert!(v["query_note"].is_string(), "{v}");
+    assert!(t.contains("note: the query holds U+FFFD"), "{t}");
+    let (v, _) = call(&c, "explain_query", json!({"query": "caf"}));
+    assert!(v.get("query_note").is_none(), "{v}");
+}
+
+#[test]
+fn a_line_of_the_dependency_text_sweep_says_it_was_altered() {
+    let graph = corpus::build_graph(&more().m, &more()._dir.path().join("union.db"));
+    let db = lanternfish_server::deps::DepsDb::open(&graph).unwrap();
+    let c = core_of(
+        more(),
+        &["h/*"],
+        Toolset::new(Arm::Deps1Union, Some(db)).unwrap(),
+        Budgets::default(),
+    );
+    let (v, t) = call(&c, "lf_deps_dependents", json!({"coordinate": COORDINATE}));
+    let rows = &v["results"]["text_candidates"]["rows"];
+    assert_eq!(rows.as_array().map(Vec::len), Some(1), "{v}");
+    flagged(&rows[0], &t);
 }
