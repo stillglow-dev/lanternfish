@@ -1548,28 +1548,54 @@ mod cargo {
             }
         }
 
-        for (f, t) in locks {
-            lockfile(cx, &mans, f, t);
+        // The manifests that the lockfile in each folder is in force for:
+        // those of its workspace, or the lone package.
+        let mut covered: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, m) in mans.iter().enumerate() {
+            let dir = m.root.map_or(m.dir, |r| mans[r].dir);
+            covered.entry(dir).or_default().push(i);
         }
-        join_locks(cx, &mans, &layout, files);
+        let declared = declared_scopes(&cx.out.dependencies);
+        for (f, t) in locks {
+            let of = covered.get(dirname(&f.path)).map_or(&[][..], Vec::as_slice);
+            lockfile(cx, &mans, of, &declared, f, t);
+        }
+        join_locks(cx, &mans, &layout, &covered, files);
     }
 
-    /// Whether the lockfile in `dir` is in force for manifest `i`: it is
-    /// that of its workspace, or of the lone package.
-    fn covers(mans: &[Man<'_>], dir: &str, i: usize) -> bool {
-        mans[i].root.map_or(mans[i].dir, |r| mans[r].dir) == dir
+    /// The scope of each crate that a module declares, the strongest one, to
+    /// give its locked rows the same.
+    fn declared_scopes(all: &[Dependency]) -> HashMap<(ModuleIdx, String), Scope> {
+        #[cfg(test)]
+        super::tests::DECLARATIONS_READ.with(|n| n.set(n.get() + all.len()));
+        let mut declared: HashMap<(ModuleIdx, String), Scope> = HashMap::new();
+        for d in all {
+            if d.coordinate.ecosystem == Ecosystem::Cargo && d.source != DepSource::Locked {
+                let k = (d.module, d.coordinate.name.clone());
+                let s = declared.entry(k).or_insert(d.scope);
+                if scope_rank(d.scope) < scope_rank(*s) {
+                    *s = d.scope;
+                }
+            }
+        }
+        declared
     }
 
     /// Fill [`ParseOutput::locks`]: every `Cargo.lock`, and under each the
     /// modules it is in force for.
-    fn join_locks(cx: &mut Cx<'_>, mans: &[Man<'_>], layout: &Layout<'_>, files: &[SourceFile]) {
+    fn join_locks(
+        cx: &mut Cx<'_>,
+        mans: &[Man<'_>],
+        layout: &Layout<'_>,
+        covered: &HashMap<&str, Vec<usize>>,
+        files: &[SourceFile],
+    ) {
         let cut = cut_files(&cx.out.diagnostics);
         let mut work = Work::new(globs::MAX_STEPS);
         for f in files.iter().filter(|f| basename(&f.path) == "Cargo.lock") {
             let dir = dirname(&f.path);
-            let mut covered: Vec<usize> = (0..mans.len())
-                .filter(|&i| covers(mans, dir, i) && mans[i].belongs != Belongs::Nowhere)
-                .collect();
+            let mut covered = covered.get(dir).cloned().unwrap_or_default();
+            covered.retain(|&i| mans[i].belongs != Belongs::Nowhere);
             // Cargo does not build a package that is below a workspace and
             // no member of it, so no lockfile is in force for one.
             let members = members(mans, layout, &covered, &cut, files, &mut work);
@@ -1969,8 +1995,14 @@ mod cargo {
     /// Locked rows for the direct dependencies of every package the lockfile
     /// covers: the workspace rooted at its directory, or the lone package
     /// there.
-    fn lockfile(cx: &mut Cx<'_>, mans: &[Man<'_>], f: &SourceFile, t: &Table) {
-        let dir = dirname(&f.path);
+    fn lockfile(
+        cx: &mut Cx<'_>,
+        mans: &[Man<'_>],
+        covered: &[usize],
+        declared: &HashMap<(ModuleIdx, String), Scope>,
+        f: &SourceFile,
+        t: &Table,
+    ) {
         let pkgs: Vec<LockPkg<'_>> = t
             .array("package")
             .unwrap_or_default()
@@ -2019,9 +2051,10 @@ mod cargo {
             })
             .unwrap_or_default()
         };
-        let covered: Vec<usize> = (0..mans.len())
+        let covered: Vec<usize> = covered
+            .iter()
+            .copied()
             .filter(|&i| mans[i].package.is_some() && mans[i].module.is_some())
-            .filter(|&i| covers(mans, dir, i))
             .collect();
         if covered.is_empty() {
             cx.diag(
@@ -2032,17 +2065,6 @@ mod cargo {
                 crate::model::unclaimed_lock::CARGO,
             );
             return;
-        }
-        // Declared scopes per (module, crate), to give locked rows the same scope.
-        let mut declared: HashMap<(ModuleIdx, String), Scope> = HashMap::new();
-        for d in &cx.out.dependencies {
-            if d.coordinate.ecosystem == Ecosystem::Cargo && d.source != DepSource::Locked {
-                let k = (d.module, d.coordinate.name.clone());
-                let s = declared.entry(k).or_insert(d.scope);
-                if scope_rank(d.scope) < scope_rank(*s) {
-                    *s = d.scope;
-                }
-            }
         }
         // Path packages of the snapshot by crate name, for internal links.
         let local: HashMap<String, ModuleIdx> = covered
@@ -2784,6 +2806,35 @@ mod tests {
     use super::*;
     use crate::model::{ModuleRole, SnapshotId};
     use crate::parser::Limits;
+
+    thread_local! {
+        /// How many declarations were gone through for their scopes.
+        pub(super) static DECLARATIONS_READ: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    /// The declarations of a snapshot are gone through once, however many
+    /// lockfiles it has.
+    #[test]
+    fn declarations_are_not_read_again_for_each_lockfile() {
+        let read = |lockfiles: usize| {
+            let mut files = Vec::new();
+            for i in 0..20 {
+                let text = "[package]\nname = \"x\"\nversion = \"0.1.0\"\n\
+                            [dependencies]\na = \"1\"\nb = \"1\"\n";
+                files.push(file(&format!("d{i}/Cargo.toml"), text));
+                if i < lockfiles {
+                    let text = "[[package]]\nname = \"x\"\nversion = \"0.1.0\"\n";
+                    files.push(file(&format!("d{i}/Cargo.lock"), text));
+                }
+            }
+            DECLARATIONS_READ.set(0);
+            assert_eq!(run(&files).locks.len(), lockfiles);
+            DECLARATIONS_READ.get()
+        };
+        assert_eq!(read(1), 40);
+        assert_eq!(read(20), 40);
+    }
 
     fn file(path: &str, text: &str) -> SourceFile {
         let kind = if path.ends_with(".lock") {
