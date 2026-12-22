@@ -588,3 +588,17 @@ fn a_line_of_the_dependency_text_sweep_says_it_was_altered() {
     assert_eq!(rows.as_array().map(Vec::len), Some(1), "{v}");
     flagged(&rows[0], &t);
 }
+
+#[test]
+fn a_symbol_with_the_replacement_character_gets_the_note() {
+    let c = more_core(Budgets::default());
+    for tool in ["lf_nav_definitions", "lf_nav_references"] {
+        let (v, t) = call(&c, tool, json!({"symbol": "Shif\u{FFFD}"}));
+        assert_eq!(v["results"]["results"], json!([]), "{v}");
+        assert_eq!(v["complete"], json!(true), "{v}");
+        assert!(v["query_note"].is_string(), "{v}");
+        assert!(t.contains("note: the query holds U+FFFD"), "{t}");
+        let (v, _) = call(&c, tool, json!({"symbol": "Shifted"}));
+        assert!(v.get("query_note").is_none(), "{v}");
+    }
+}

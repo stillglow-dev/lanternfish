@@ -1719,6 +1719,7 @@ pub fn call_with_stop(
     env.absence(absent);
     env.order = crate::meta::ORDER_NAV_ROLE;
     env.skipped_hint = hint;
+    env.query_note = crate::meta::query_note(&c.symbol);
     serde_json::to_value(&env).map_err(|_| ToolError::internal())
 }
 
