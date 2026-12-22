@@ -1300,12 +1300,13 @@ mod cargo {
             let mut lock_dir = mans[root.unwrap_or(i)].dir;
             if !in_doubt.is_empty() {
                 belongs = Belongs::Unclear;
-                let mut others = in_doubt.iter().map(|at| self.folders.path(*at));
-                if !self.locks.contains(lock_dir) {
-                    lock_dir = others
-                        .find(|dir| self.locks.contains(dir))
-                        .unwrap_or(lock_dir);
-                }
+                // It can also be in none, and have a lockfile of its own.
+                let others = in_doubt.iter().map(|at| self.folders.path(*at));
+                lock_dir = [lock_dir, mans[i].dir]
+                    .into_iter()
+                    .chain(others)
+                    .find(|dir| self.locks.contains(dir))
+                    .unwrap_or(lock_dir);
             }
             Found {
                 root,
@@ -1340,7 +1341,7 @@ mod cargo {
                 }
                 Pointer::Nowhere => (None, Belongs::Nowhere),
             };
-            if let (None, Some(root)) = (own, self.pointers[i]) {
+            if let Some(root) = self.pointers[i] {
                 return to(root, in_doubt);
             }
             if own.is_some_and(|set| set.own_unclear) {

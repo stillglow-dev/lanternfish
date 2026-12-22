@@ -513,6 +513,22 @@ fn below_a_manifest_that_was_not_read_nothing_is_compared() {
     }
 }
 
+/// It can have a lockfile of its own, and the workspace none.
+#[test]
+fn a_package_whose_workspace_is_uncertain_is_listed_under_its_own_lockfile() {
+    let text = lock(&[("x 0.1.0", &[])]);
+    let x = "[package]\nname = \"x\"\nversion = \"0.1.0\"\n";
+    // On one system it is a member, and on the other it is left out.
+    let root = "[workspace]\nmembers = ['v\\x\\']\nexclude = [\"v\"]\n";
+    let files = [
+        ("Cargo.toml", root),
+        ("v/x/Cargo.toml", x),
+        ("v/x/Cargo.lock", &text),
+    ];
+    let own = format!("v/x/Cargo.lock {NOT_COMPARED}");
+    assert_eq!(listed(&files, &["v/x/Cargo.toml"]), [own]);
+}
+
 /// `exclude` of a folder below an exact member has no effect either.
 #[test]
 fn a_folder_below_an_exact_member_cannot_be_excluded() {
