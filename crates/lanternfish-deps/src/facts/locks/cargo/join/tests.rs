@@ -529,6 +529,31 @@ fn a_package_whose_workspace_is_uncertain_is_listed_under_its_own_lockfile() {
     assert_eq!(listed(&files, &["v/x/Cargo.toml"]), [own]);
 }
 
+/// Also of a package that declares nothing, beside a lockfile that cannot be
+/// read, it is said that this may not be the one in force.
+#[test]
+fn a_package_in_doubt_is_not_read_without_a_lockfile_that_is() {
+    let x = "[package]\nname = \"x\"\n";
+    for (text, want) in [
+        ("version = 4\n", "not_read"),
+        (&lock(&[("x 0.0.0", &[])]), ""),
+    ] {
+        let files = [
+            ("Cargo.toml", "[package\n"),
+            ("Cargo.lock", text),
+            ("x/Cargo.toml", x),
+            (
+                "y/Cargo.toml",
+                "[package]\nname = \"y\"\n[dependencies]\na = \"1\"\n",
+            ),
+        ];
+        let got = join(&files);
+        assert_eq!(got.state("x/Cargo.toml"), NOT_COMPARED);
+        let y = if want.is_empty() { NOT_COMPARED } else { want };
+        assert_eq!(got.state("y/Cargo.toml"), y);
+    }
+}
+
 /// Where `x` is listed when the workspace in `r` has the member `p`, which
 /// leads to `y`, and `y` leads to `x`. `x` has a lockfile of its own. `y` is
 /// in this folder, with this text after its `[package]` table.
