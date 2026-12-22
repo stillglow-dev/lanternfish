@@ -303,6 +303,8 @@ pub fn definitions() -> Vec<Value> {
                 json!({
                     "repo": repo,
                     "max_depth": {"type": "integer", "minimum": 1, "maximum": MAX_DEPTH, "default": DEFAULT_DEPTH},
+                    "include_transitive": {"type": "boolean", "default": false,
+                        "description": "not supported: the walk follows declared edges only. true answers the same, with complete=false and indirect_not_counted in skipped"},
                     "include_test": {"type": "boolean", "default": false,
                         "description": "also follow test, dev and BOM-import edges"},
                     "include_build_plugin": {"type": "boolean", "default": false,
@@ -1143,6 +1145,20 @@ pub(crate) fn graph(
             let out = db.with(|conn| {
                 query::impact(conn, &id, &follow, depth, &f, &vis).map_err(graph_err(&id))
             })?;
+            // The walk never follows an indirect row, whatever the graph
+            // holds, so a call that asks for them is always told.
+            if f.include_transitive && !core.toolset().arm().is_frozen_deps() {
+                incomplete = true;
+                skipped.push(Skipped::new(
+                    "indirect_not_counted",
+                    SkipScope::default(),
+                    "include_transitive",
+                    "impact follows declared edges only: a repo that uses a package only through \
+                     another package's lockfile entry is not counted; ask lf_deps_dependents with \
+                     include_transitive for each coordinate the repo publishes"
+                        .into(),
+                ));
+            }
             let t = out.truncated || out.excluded_by_scope.len() < out.excluded_total;
             let d = out.depth_capped;
             (

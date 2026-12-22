@@ -1057,6 +1057,10 @@ fn hidden_repositories_and_refs_read_as_absent() {
             json!({"repo": repo, "include_transitive": true, "include_nonprimary": true}),
         ));
         calls.push((
+            "lf_deps_impact",
+            json!({"repo": repo, "include_transitive": true}),
+        ));
+        calls.push((
             "lf_deps_build_facts",
             json!({"repo": repo, "include_lock_only": true, "include_nonprimary": true}),
         ));
@@ -1155,4 +1159,44 @@ fn dependencies_counts_the_modules_of_the_repo() {
         &json!({"repo": "n/npm", "include_transitive": true}),
     );
     assert_complete(&a);
+}
+
+/// `lf_deps_impact` never counts indirect rows, for any ecosystem: a call
+/// that asks for them is told so, and one that does not is unchanged.
+#[test]
+fn impact_says_that_indirect_rows_are_not_counted() {
+    for repo in ["n/npm", "n/go", "n/npm-empty"] {
+        let core = restricted("u", &[repo], Arm::Deps);
+        let ask = |a: Value| answer(&core, "u", "lf_deps_impact", &a);
+        let a = ask(json!({"repo": repo, "include_transitive": true}));
+        assert_eq!(a["ok"]["complete"], json!(false), "{a}");
+        let e: Vec<&Value> = a["ok"]["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["reason"] == json!("indirect_not_counted"))
+            .collect();
+        assert_eq!(e.len(), 1, "{a}");
+        assert!(a["text"].as_str().unwrap().contains("indirect_not_counted"));
+        let plain = ask(json!({"repo": repo}));
+        assert_complete(&plain);
+        assert!(!plain.to_string().contains("indirect_not_counted"));
+        assert_eq!(a["ok"]["results"], plain["ok"]["results"]);
+        assert_eq!(
+            normalize(&[plain]),
+            normalize(&[ask(json!({"repo": repo, "include_transitive": false}))])
+        );
+        let old = restricted("u", &[repo], Arm::Deps1);
+        let args = json!({"repo": repo, "include_transitive": true});
+        assert_complete(&answer(&old, "u", "lf_deps_impact", &args));
+    }
+    let defs = lanternfish_server::deps::definitions();
+    let d = defs
+        .iter()
+        .find(|d| d["name"] == json!("lf_deps_impact"))
+        .unwrap();
+    let text = d["inputSchema"]["properties"]["include_transitive"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(text.contains("indirect_not_counted"), "{text}");
 }
