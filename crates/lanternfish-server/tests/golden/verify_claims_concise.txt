@@ -99,7 +99,7 @@ $ {"claims":[{"kind":"depends_on","repo":"h/hid","subject":{"coordinate":"maven:
 snapshot: <snapshot 0>
 
 $ {"claims":[{"kind":"resolved_version_in_range","repo":"h/app","subject":{"coordinate":"maven:org.s:starter","range":"[1,2)"}}]}
-[0] supported fact_inside resolved_version_in_range h/app@main — every build of maven:org.s:starter in h/app@main is inside [1,2) | h/app@main:pom.xml#L6
+[0] unverifiable model_incomplete resolved_version_in_range h/app@main — the graph does not hold every indirect package of h/app@main; one may differ
 snapshot: <snapshot 0>
 
 $ {"claims":[{"kind":"resolved_version_in_range","repo":"h/app","subject":{"coordinate":"maven:org.s:starter","range":"[2,)"}}]}

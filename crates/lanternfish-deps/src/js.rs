@@ -852,8 +852,7 @@ impl<'a> Extractor<'a> {
                         None,
                         Severity::Info,
                         DiagCode::ParseError,
-                        "lockfile has no package.json in its directory or workspace; its direct \
-                         dependencies are unknown, so no facts were taken from it",
+                        crate::model::unclaimed_lock::NPM,
                     );
                 }
             }
