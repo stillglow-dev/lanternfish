@@ -18,23 +18,37 @@ warn() { echo "cloud-setup: WARNING: $*" >&2; }
 # The user also gets a git of its own: the parsers of line history are written
 # against git 2.56.1's output, some tests use a cat-file format older releases
 # lack, and some need git grep's Perl regexes (PCRE2). The system git stays.
+# Tests with this git do not cover the older versions the project supports
+# (2.46 and later).
+# The user's commands start from an empty environment: root's holds tokens.
 # `cloud-setup.sh --test-user` does only this step.
 TEST_USER=lanternfish-test
 TEST_HOME=""
 TEST_GIT_VER=2.56.1
 TEST_GIT_COMMIT=03b41523c576f26ad34085378717a0c1b287470f # v2.56.1^{commit}
 TEST_GIT_PREFIX="${LF_TEST_GIT_PREFIX:-/usr/local/lib/lanternfish-test/git-$TEST_GIT_VER}"
-as_user() { runuser -u "$TEST_USER" -- env HOME="$TEST_HOME" "$@"; }
+# Where the tests look for rg and GNU grep.
+TOOL_DIR="${LF_TEST_TOOL_DIR:-/opt/homebrew/bin}"
+as_user() { env -i HOME="$TEST_HOME" PATH="$PATH" runuser -u "$TEST_USER" -- "$@"; }
 no_user() { warn "$*; no test user prepared, and tests of file ownership and permissions fail as root"; }
 give_file() { # give_file <source, read as root> <destination, written by the user>
   as_user sh -c 'mkdir -p "${1%/*}" && rm -f "$1" && cat >"$1" && chmod 755 "$1"' sh "$2" <"$1"
 }
 
 # Built from the tag over git's https protocol, and only if it is the pinned
-# commit. Root builds and owns it; the test user only runs it.
+# commit. Root builds and owns it; the test user only runs it. The stamp is
+# written last, so an interrupted or failed install is never taken for whole.
 build_test_git() {
-  local src make_args
-  [ "$("$TEST_GIT_PREFIX/bin/git" --version 2>/dev/null)" != "git version $TEST_GIT_VER" ] || return 0
+  local src make_args stamp="$TEST_GIT_PREFIX/.lanternfish-complete"
+  if [ "$(cat "$stamp" 2>/dev/null)" = "$TEST_GIT_COMMIT" ] \
+    && [ "$("$TEST_GIT_PREFIX/bin/git" --version 2>/dev/null)" = "git version $TEST_GIT_VER" ]; then
+    return 0
+  fi
+  # What is there is removed, so the directory must be one made for this git.
+  case "$TEST_GIT_PREFIX" in
+    */git-"$TEST_GIT_VER") rm -rf "$TEST_GIT_PREFIX" || return 1 ;;
+    *) warn "$TEST_GIT_PREFIX is not named git-$TEST_GIT_VER; left as it is"; return 1 ;;
+  esac
   src="$(mktemp -d)" || return 1
   make_args=(-C "$src/git" -j"$(nproc)" prefix="$TEST_GIT_PREFIX" USE_LIBPCRE2=YesPlease
     NO_RUST=1 NO_TCLTK=1 NO_PERL=1 NO_PYTHON=1 NO_GETTEXT=1)
@@ -43,11 +57,12 @@ build_test_git() {
     && { apt-get update -qq >&2 || true; } \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential libcurl4-openssl-dev \
       libssl-dev libexpat1-dev zlib1g-dev libpcre2-dev >&2 \
-    && (umask 022 && make "${make_args[@]}" all >"$src/make.log" 2>&1 && make "${make_args[@]}" install >>"$src/make.log" 2>&1); then
+    && (umask 022 && make "${make_args[@]}" all >"$src/make.log" 2>&1 && make "${make_args[@]}" install >>"$src/make.log" 2>&1 \
+      && echo "$TEST_GIT_COMMIT" >"$stamp"); then
     rm -rf "$src"
   else
     tail -n 20 "$src/make.log" >&2 2>/dev/null || true
-    rm -rf "$src"
+    rm -rf "$src" "$TEST_GIT_PREFIX"
     return 1
   fi
 }
@@ -59,6 +74,7 @@ prepare_test_user() {
     have "$t" || { no_user "$t not found"; return 0; }
   done
   if ! id -u "$TEST_USER" >/dev/null 2>&1; then
+    echo "cloud-setup: creating the user $TEST_USER to run the tests as (this is root)"
     useradd --create-home --shell /bin/bash "$TEST_USER" || { no_user "useradd $TEST_USER failed"; return 0; }
   fi
   uid="$(id -u "$TEST_USER")" && [ "$uid" != 0 ] || { no_user "$TEST_USER is missing or is root"; return 0; }
@@ -90,9 +106,15 @@ prepare_test_user() {
     as_user git config --global --add safe.directory "$checkout" || { no_user "git config failed for $TEST_USER"; return 0; }
   fi
 
-  local git_env=(-u LANTERNFISH_GIT) git_path=""
+  for t in rg ggrep; do
+    if ! as_user "$TOOL_DIR/$t" --version 2>/dev/null | grep -q "$([ "$t" = rg ] && echo ripgrep || echo 'GNU grep')"; then
+      warn "$TOOL_DIR/$t is missing or $TEST_USER cannot run it; tests that compare with it fail"
+    fi
+  done
+
+  local git_var="" git_path=""
   if build_test_git; then
-    git_env=(LANTERNFISH_GIT="$TEST_GIT_PREFIX/bin/git")
+    git_var="LANTERNFISH_GIT=$TEST_GIT_PREFIX/bin/git"
     git_path=":$TEST_GIT_PREFIX/bin"
   else
     warn "git $TEST_GIT_VER (commit $TEST_GIT_COMMIT) could not be fetched, verified or built; $TEST_USER gets the system git, and some history and search tests may fail"
@@ -105,14 +127,17 @@ prepare_test_user() {
     if as_user test -x "$dir" 2>/dev/null; then path="$path:$dir"; fi
   done < <(printf '%s\n' "$PATH" | tr ':' '\n')
 
-  local run=(env
-    -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u XDG_DATA_HOME
-    -u RUSTUP_TOOLCHAIN -u RUSTC -u RUSTC_WRAPPER
-    -u LANTERNFISH_RG -u LANTERNFISH_GREP "${git_env[@]}"
-    HOME="$TEST_HOME" PATH="$path" TMPDIR=/tmp
+  # All that the user's commands get: what the tests and cargo need.
+  local run=(env -i
+    HOME="$TEST_HOME" PATH="$path" TMPDIR=/tmp USER="$TEST_USER" LOGNAME="$TEST_USER"
     CARGO_HOME="$TEST_HOME/.cargo" RUSTUP_HOME="$TEST_HOME/.rustup"
     CARGO_TARGET_DIR="$TEST_HOME/target" LANTERNFISH_DATA="$TEST_HOME/lanternfish-data"
     CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0)
+  [ -z "$git_var" ] || run+=("$git_var")
+  for var in LANG LC_ALL LC_CTYPE TERM HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY \
+    http_proxy https_proxy all_proxy no_proxy; do
+    [ -z "${!var:-}" ] || run+=("$var=${!var}")
+  done
   # A proxy's CA bundle named under /root is closed to the user: give a copy.
   for var in SSL_CERT_FILE CARGO_HTTP_CAINFO GIT_SSL_CAINFO CURL_CA_BUNDLE; do
     src="${!var:-}"
@@ -124,14 +149,22 @@ prepare_test_user() {
     fi
   done
 
-  runuser -u "$TEST_USER" -- "${run[@]}" cargo fetch --locked >/dev/null \
+  run+=(runuser -u "$TEST_USER" --)
+
+  "${run[@]}" cargo fetch --locked >/dev/null \
     || warn "cargo fetch failed as $TEST_USER; the first build there needs the crates"
-  runuser -u "$TEST_USER" -- "${run[@]}" bash fixtures/make_fixtures.sh >/dev/null \
+  "${run[@]}" bash fixtures/make_fixtures.sh >/dev/null \
     || warn "fixtures/make_fixtures.sh failed as $TEST_USER; tests that read the fixtures fail"
 
   echo "cloud-setup: this is root. Run tests as $TEST_USER (replace the last part, from 'cargo', as needed):"
-  printf '  cd %q && runuser -u %q --' "$checkout" "$TEST_USER"
-  printf ' %q' "${run[@]}"
+  printf '  cd %q &&' "$checkout"
+  # A proxy's address may hold a password: named here, not printed.
+  for var in "${run[@]}"; do
+    case "$var" in
+      *_PROXY=*|*_proxy=*) printf ' %s="$%s"' "${var%%=*}" "${var%%=*}" ;;
+      *) printf ' %q' "$var" ;;
+    esac
+  done
   printf ' cargo nextest run -p lanternfish-scm --no-fail-fast\n'
 }
 
@@ -159,10 +192,10 @@ fi
 git_ok() { have git && [ "$(printf '%s\n2.46.0\n' "$(git --version | awk '{print $3}')" | sort -V | head -1)" = "2.46.0" ]; }
 # The tool's real path, never one under /opt/homebrew/bin (a link there to
 # itself would be a loop).
-real_tool() { PATH="$(printf '%s' "$PATH" | tr ':' '\n' | grep -vx '/opt/homebrew/bin' | paste -sd: -)" command -v "$1" 2>/dev/null || true; }
-link_tool() { # link_tool <name-under-/opt/homebrew/bin> <tool>
+real_tool() { PATH="$(printf '%s' "$PATH" | tr ':' '\n' | grep -vxF "$TOOL_DIR" | paste -sd: -)" command -v "$1" 2>/dev/null || true; }
+link_tool() { # link_tool <name-under-$TOOL_DIR> <tool>
   local t; t="$(real_tool "$2")"
-  if [ -n "$t" ]; then $SUDO ln -sf "$t" "/opt/homebrew/bin/$1"; else warn "$2 not found; /opt/homebrew/bin/$1 not linked"; fi
+  if [ -n "$t" ]; then $SUDO ln -sf "$t" "$TOOL_DIR/$1"; else warn "$2 not found; $TOOL_DIR/$1 not linked"; fi
 }
 
 if [ "$(uname -s)" = "Linux" ]; then
@@ -171,7 +204,7 @@ if [ "$(uname -s)" = "Linux" ]; then
   if [ -z "$(real_tool rg)" ] || ! grep --version 2>/dev/null | head -1 | grep -q 'GNU grep'; then
     { $SUDO apt-get update -qq && $SUDO apt-get install -y -qq ripgrep grep; } || warn "apt-get could not install ripgrep/grep"
   fi
-  $SUDO mkdir -p /opt/homebrew/bin || warn "cannot create /opt/homebrew/bin"
+  $SUDO mkdir -p "$TOOL_DIR" || warn "cannot create $TOOL_DIR"
   link_tool rg rg
   link_tool ggrep grep
 

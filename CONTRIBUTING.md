@@ -62,6 +62,11 @@ The threat model is in
 (it runs `sudo apt-get` and writes to `/opt/homebrew/bin`): do not run it
 on your own laptop. On macOS: `brew install git ripgrep grep`.
 
+Tests of file ownership and permissions fail as root. So on Linux as root the
+script also creates a user `lanternfish-test` and prints the command that runs
+tests as that user; `bash scripts/cloud-setup.sh --test-user` does only that
+step.
+
 ## The three checks
 
 Every change passes these before it is merged:
