@@ -7,6 +7,11 @@
 //! sockets can never match: a connection from another account is refused
 //! because nothing is found, not because something is recognised.
 //!
+//! On Linux the kernel is asked for the one socket with the connection's
+//! addresses and names the account that made it (the `linux` module). It
+//! does not name the process. `lfrg open` itself still refuses to run
+//! there: how it would start a browser is not decided.
+//!
 //! The scan produces records; [`find`] decides over them, so the rule can
 //! be tested on fixtures.
 
@@ -15,10 +20,14 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 /// TCP state `ESTABLISHED` (`TSI_S_ESTABLISHED`).
 pub const ESTABLISHED: i32 = 4;
 
+/// The process id of a socket whose owner's uid is known and whose process
+/// is not (Linux).
+pub const NO_PID: i32 = 0;
+
 /// One TCP socket held by a process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SockRec {
-    /// The process holding it.
+    /// The process holding it, or [`NO_PID`].
     pub pid: i32,
     /// The process's effective uid.
     pub uid: u32,
@@ -72,32 +81,93 @@ pub fn find(recs: &[SockRec], uid: u32, ours: SocketAddr, theirs: SocketAddr) ->
 pub trait PeerLookup: Send + Sync + std::fmt::Debug {
     /// The verdict for a connection accepted on `ours` from `theirs`.
     fn lookup(&self, ours: SocketAddr, theirs: SocketAddr) -> Verdict;
+
+    /// Does a verdict name the process? Else it is `One(NO_PID)`.
+    fn names_process(&self) -> bool {
+        true
+    }
 }
 
-/// The system's lookup, where there is one (macOS).
+/// The system's lookup, where there is one (macOS and Linux).
 pub fn system() -> Option<Box<dyn PeerLookup>> {
     #[cfg(target_os = "macos")]
     {
         Some(Box::new(macos::Libproc::new()))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        Some(Box::new(linux::SockDiag::new()))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         None
     }
 }
 
+/// What `/proc/net` shows of IPv6 (Linux).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProcNet {
+    /// `/proc/net/dev`, which every kernel with networking has, is there:
+    /// without it a missing file means only that `/proc` is not.
+    dev: bool,
+    /// Asking for `/proc/net/if_inet6`: there, or the error.
+    if_inet6: Result<(), std::io::ErrorKind>,
+}
+
+impl ProcNet {
+    fn read() -> ProcNet {
+        let there = |p: &str| std::fs::metadata(p).map(|_| ()).map_err(|e| e.kind());
+        ProcNet {
+            dev: there("/proc/net/dev").is_ok(),
+            if_inet6: there("/proc/net/if_inet6"),
+        }
+    }
+
+    /// The kernel has no IPv6, for any program: `if_inet6` is absent. An
+    /// answer that does not show that is taken as "it has".
+    fn without_ipv6(self) -> bool {
+        self.dev && self.if_inet6 == Err(std::io::ErrorKind::NotFound)
+    }
+}
+
+/// Does the kernel have no IPv6 at all (Linux)?
+#[cfg(target_os = "linux")]
+fn kernel_without_ipv6() -> bool {
+    ProcNet::read().without_ipv6()
+}
+
+/// Does this error from binding `::1` say that there is no IPv6 here, so
+/// that no other program can hold `[::1]` either? Any doubt is a no.
+pub(crate) fn no_ipv6(e: &std::io::Error) -> bool {
+    means_no_ipv6(cfg!(target_os = "linux"), e, ProcNet::read)
+}
+
+/// The decision of [`no_ipv6`]. `EADDRNOTAVAIL` says it: there is no such
+/// address. On Linux a kernel without IPv6 answers `EAFNOSUPPORT`, but so
+/// can a sandbox's filter, for this program alone; that error counts only
+/// when `net` shows that the kernel has none. Elsewhere it never counts.
+fn means_no_ipv6(linux: bool, e: &std::io::Error, net: impl FnOnce() -> ProcNet) -> bool {
+    e.kind() == std::io::ErrorKind::AddrNotAvailable
+        || (linux && e.raw_os_error() == Some(libc::EAFNOSUPPORT) && net().without_ipv6())
+}
+
 /// Make a loopback connection to a throwaway listener, per family, and
-/// require `look` to find its client end in this very process. IPv6 is
-/// skipped only when the system has no `::1`.
+/// require `look` to find its client end in this very process (of this
+/// user, where the lookup does not name processes). IPv6 is
+/// skipped only when the system has no `::1` ([`no_ipv6`]).
 pub fn self_test(look: &dyn PeerLookup) -> Result<(), String> {
-    let me = i32::try_from(std::process::id()).map_err(|_| "process id".to_string())?;
+    let me = if look.names_process() {
+        i32::try_from(std::process::id()).map_err(|_| "process id".to_string())?
+    } else {
+        NO_PID
+    };
     for ip in [
         IpAddr::V4(Ipv4Addr::LOCALHOST),
         IpAddr::V6(Ipv6Addr::LOCALHOST),
     ] {
         let l = match TcpListener::bind(SocketAddr::new(ip, 0)) {
             Ok(l) => l,
-            Err(e) if ip.is_ipv6() && e.kind() == std::io::ErrorKind::AddrNotAvailable => continue,
+            Err(e) if ip.is_ipv6() && no_ipv6(&e) => continue,
             Err(e) => return Err(format!("{ip}: {e}")),
         };
         let addr = l.local_addr().map_err(|e| e.to_string())?;
@@ -112,6 +182,9 @@ pub fn self_test(look: &dyn PeerLookup) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+mod linux;
 
 #[cfg(target_os = "macos")]
 mod macos {
@@ -365,5 +438,55 @@ mod macos {
             );
             assert_eq!(find(&recs, uid, ours, from), Verdict::None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ProcNet, means_no_ipv6};
+    use std::io::{Error, ErrorKind};
+
+    /// Every error, on Linux and elsewhere, with every answer of
+    /// `/proc/net`: `EADDRNOTAVAIL` always means "no IPv6 here", and
+    /// `EAFNOSUPPORT` only on a Linux whose `/proc/net` is there and has
+    /// no `if_inet6`.
+    #[test]
+    fn no_ipv6_needs_proof() {
+        let absent = Err(ErrorKind::NotFound);
+        let mut accepted = 0;
+        for linux in [true, false] {
+            for dev in [true, false] {
+                for if_inet6 in [
+                    absent,
+                    Ok(()),
+                    Err(ErrorKind::PermissionDenied),
+                    Err(ErrorKind::NotADirectory),
+                    Err(ErrorKind::Other),
+                ] {
+                    let net = ProcNet { dev, if_inet6 };
+                    for n in 1..200 {
+                        let got = means_no_ipv6(linux, &Error::from_raw_os_error(n), || net);
+                        let proof = linux && dev && if_inet6 == absent;
+                        let want = n == libc::EADDRNOTAVAIL || (n == libc::EAFNOSUPPORT && proof);
+                        assert_eq!(got, want, "linux {linux}, error {n}, {net:?}");
+                        accepted += usize::from(got && n == libc::EAFNOSUPPORT);
+                    }
+                    let e = Error::other("no error number");
+                    assert!(!means_no_ipv6(linux, &e, || net), "{net:?}");
+                }
+            }
+        }
+        assert_eq!(accepted, 1);
+    }
+
+    /// `/proc/net/if_inet6` is read as it is on this system.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_net_is_read() {
+        let net = ProcNet::read();
+        assert!(net.dev);
+        let there = std::fs::exists("/proc/net/if_inet6").unwrap();
+        assert_eq!(net.if_inet6.is_ok(), there);
+        assert_eq!(super::kernel_without_ipv6(), !there);
     }
 }

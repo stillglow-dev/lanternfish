@@ -62,6 +62,11 @@ The threat model is in
 (it runs `sudo apt-get` and writes to `/opt/homebrew/bin`): do not run it
 on your own laptop. On macOS: `brew install git ripgrep grep`.
 
+Tests of file ownership and permissions fail as root. So on Linux as root the
+script also creates a user `lanternfish-test` and prints the command that runs
+tests as that user; `bash scripts/cloud-setup.sh --test-user` does only that
+step.
+
 ## The three checks
 
 Every change passes these before it is merged:
@@ -83,6 +88,10 @@ crate. Run the whole set once before you send the change.
 maintainer's gate will run for it. The gate itself is described in
 [docs/maintainers.md](docs/maintainers.md).
 
+The full gate can run on Linux. The tests whose behaviour depends on macOS
+are in `scripts/macos-tests.sh`, which runs on a Mac and as the `macos` job
+of `.github/workflows/ci.yml`; `--plan` lists them and what is left out.
+
 Add tests for what you change. A bug fix comes with a test that failed
 before the fix.
 
@@ -94,10 +103,10 @@ before the fix.
 3. Say in the description what you tested, and what you did not. Paste
    the end of your `cargo test --workspace` output.
 
-No CI runs on pull requests (the full gate runs weekly or by hand, and a
-push only runs a short hygiene check), so no checks will appear on your
-pull request. That is normal. A maintainer runs the gate on your change
-before it is merged.
+No CI runs on pull requests (the full gate and the macOS tests run weekly
+or by hand, and a push only runs a short hygiene check), so no checks will
+appear on your pull request. That is normal. A maintainer runs the gate on
+your change before it is merged.
 
 Security problems are not reported in public issues: see
 [SECURITY.md](SECURITY.md).

@@ -779,6 +779,21 @@ fn verdicts_for_an_unrestricted_principal() {
             .contains("unsupported_query: rev: is not supported in this query"),
         "{r}"
     );
+    // A `rev:` glob without a namespace: the reason does not name a `rev:`
+    // that would be refused in turn.
+    let r = ask(claim(
+        "h/app",
+        "contains",
+        json!({"query": "rev:release-* RetryPolicy", "syntax": "zoekt"}),
+    ));
+    assert_eq!(r["reason_code"], json!("invalid_claim"), "{r}");
+    assert!(
+        r.to_string().contains(
+            "invalid_ref: rule: glob_needs_namespace (drop the rev: term; the refs come from \
+             this tool's own arguments)"
+        ),
+        "{r}"
+    );
     // R31, and R6's L3 and L4: a subject with a term of a migrated query is
     // refused as search_code refuses it, never searched as text. The
     // reason is one line of at most 160 bytes (`MAX_REASON_BYTES`) and

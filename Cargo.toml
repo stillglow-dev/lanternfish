@@ -130,6 +130,22 @@ collapsible_if = "allow"
 manual_is_multiple_of = "allow"
 chunks_exact_to_as_chunks = "allow"
 
+# Matching is most of the server tests' time, nearly all of it in these four
+# crates built without optimisation. Optimised, the leak tests take well under
+# half the time. Their debug assertions stay on, our own crates are built as
+# before, and `test` inherits this from `dev`; release builds do not.
+[profile.dev.package.aho-corasick]
+opt-level = 3
+
+[profile.dev.package.memchr]
+opt-level = 3
+
+[profile.dev.package.regex-automata]
+opt-level = 3
+
+[profile.dev.package.regex-syntax]
+opt-level = 3
+
 [profile.release]
 debug = 1
 

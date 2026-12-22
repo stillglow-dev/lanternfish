@@ -83,6 +83,23 @@ class EveryWorkflow(unittest.TestCase):
                     self.assertIn(label, RUNNERS, f"{p.name}: job {name}")
 
 
+class GateWorkflow(unittest.TestCase):
+    def test_fetches_every_platforms_crates_before_the_gate(self):
+        # The gate's licence check reads the whole dependency graph with
+        # `cargo metadata --offline`, which needs the crates of every
+        # platform; a build fetches only those of its own.
+        code = "\n".join(l for l in (WF / "ci.yml").read_text().splitlines()
+                         if not l.lstrip().startswith("#"))
+        gate = re.search(r"(?m)^\s+scripts/gate\.sh --full$", code)
+        self.assertTrue(gate, "ci.yml: no full gate")
+        steps = re.split(r"(?m)^      - ", code[:gate.start()])[1:]
+        fetch = [i for i, s in enumerate(steps) if re.search(r"(?m)^\s+run: cargo fetch --locked$", s)]
+        self.assertEqual(len(fetch), 1, "ci.yml: one `cargo fetch --locked` (no --target) before the gate")
+        self.assertNotRegex(steps[fetch[0]], r"(?m)^\s+(if|continue-on-error):")
+        cache = [i for i, s in enumerate(steps) if "Swatinem/rust-cache@" in s]
+        self.assertTrue(cache and cache[0] < fetch[0], "ci.yml: the cache is restored before the fetch")
+
+
 class ReleaseWorkflow(unittest.TestCase):
     def setUp(self):
         self.t = RELEASE.read_text()

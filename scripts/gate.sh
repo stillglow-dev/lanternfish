@@ -714,9 +714,17 @@ clean_tmp
 BASE_TIP="$(git rev-parse --verify --quiet "$BASE_BRANCH^{commit}" || echo "$BASE_TIP")"
 
 # ---- a pass that has not reached main yet (see the head of this file)
-mtime() { stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null || echo 0; }
+# When a file was last written, in seconds; fails when that cannot be read.
+# GNU's form first: BSD's stat refuses it and prints nothing, while GNU's
+# takes BSD's -f for a file system and prints a report before it fails.
+mtime() {
+  local t
+  t="$(stat -c %Y "$1" 2>/dev/null)" || t="$(stat -f %m "$1" 2>/dev/null)" || return 1
+  case "$t" in "" | *[!0-9]*) return 1 ;; esac
+  echo "$t"
+}
 pending_pass() { # prints the commit of a fresh pass still on its way to main
-  local f x age
+  local f x at now age
   # shellcheck disable=SC2012
   f="$(ls -t "$GATE_DIR/results" 2>/dev/null | head -1)"
   [ -n "$f" ] || return 1
@@ -724,7 +732,15 @@ pending_pass() { # prints the commit of a fresh pass still on its way to main
   case "$x" in *[!0-9a-f]*) return 1 ;; esac
   [ "${#x}" -eq 40 ] && [ "$x" != "$SHA" ] || return 1
   grep -q '^GATE PASS ' "$GATE_DIR/results/$f" || return 1
-  age=$(($(date +%s) - $(mtime "$GATE_DIR/results/$f")))
+  # A pass whose age cannot be told, for want of its time or of a clock,
+  # counts as made when this run began to look.
+  now="$(date +%s 2>/dev/null)"
+  case "$now" in "" | *[!0-9]*) now="" ;; esac
+  if [ -n "$now" ] && at="$(mtime "$GATE_DIR/results/$f")"; then
+    age=$((now - at))
+  else
+    age="$WAITED"
+  fi
   [ "$age" -ge 0 ] && [ "$age" -lt "$FF_GRACE_S" ] || return 1
   git cat-file -e "$x^{commit}" 2>/dev/null || return 1
   # On its way to main: it contains main's tip and is not on main.
@@ -733,10 +749,16 @@ pending_pass() { # prints the commit of a fresh pass still on its way to main
   git merge-base --is-ancestor "$x" "$SHA" && return 1
   echo "$x"
 }
+WAITED=0 # seconds slept, so that the wait ends whatever the clock says
 if [ "$STALE_OK" -eq 0 ] && PENDING="$(pending_pass)"; then
   echo "gate: $(git rev-parse --short "$PENDING") passed a moment ago and is not on $BASE_BRANCH yet; waiting up to $FF_GRACE_S s for its merge" >&2
-  while PENDING="$(pending_pass)"; do sleep 3; done
-  BASE_TIP="$(git rev-parse --verify --quiet "$BASE_BRANCH^{commit}" || echo "$BASE_TIP")"
+  while [ "$WAITED" -lt "$FF_GRACE_S" ] && PENDING="$(pending_pass)"; do
+    sleep 3
+    WAITED=$((WAITED + 3))
+    # Main's tip now, which ends the wait once the pass is merged or can no
+    # longer be; the last one known when it cannot be read.
+    BASE_TIP="$(git rev-parse --verify --quiet "$BASE_BRANCH^{commit}" || echo "$BASE_TIP")"
+  done
 fi
 
 if [ "$STALE_OK" -eq 0 ]; then

@@ -359,6 +359,11 @@ pub fn base64(bytes: &[u8]) -> String {
     out
 }
 
+/// The hint here of every refused `rev:` term: this endpoint takes none,
+/// so it never names one.
+const DROP_REV: &str = "drop the rev: term: /api/search always searches every visible, \
+     indexed branch and tag; to choose refs use search_code with refs";
+
 fn error_reply(e: &ToolError, log_args: Value) -> ApiReply {
     let mut msg = e.code.as_str().to_string();
     if let Some(d) = &e.detail {
@@ -473,7 +478,9 @@ pub fn api_search_with(
         },
     ) {
         Ok(p) => p,
-        Err(e) => return error_reply(&e, log_args),
+        Err(e) => {
+            return error_reply(&qs::rev_refusal_with(e, DROP_REV), log_args);
+        }
     };
     if parsed.select.is_some() {
         return error_reply(
@@ -489,7 +496,7 @@ pub fn api_search_with(
         return error_reply(
             &ToolError::new(ErrorCode::InvalidQuery)
                 .detail("rev: is not supported on /api/search")
-                .hint("use search_code with refs"),
+                .hint(DROP_REV),
             log_args,
         );
     }

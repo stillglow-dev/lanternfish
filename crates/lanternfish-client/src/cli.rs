@@ -182,7 +182,8 @@ pub struct Cli {
     /// repeatable. Default: every repository you may see.
     #[arg(long = "repo", value_name = "REPO", action = ArgAction::Append)]
     pub repo: Vec<String>,
-    /// Search these refs (a name or a glob, `!` excludes); repeatable.
+    /// Search these refs: a name, or a glob with its namespace, such as
+    /// refs/heads/release-* (a leading `!` excludes); repeatable.
     /// Default: each repository's default branch.
     #[arg(long = "refs", value_name = "REF", action = ArgAction::Append, allow_hyphen_values = true)]
     pub refs: Vec<String>,

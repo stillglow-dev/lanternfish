@@ -846,7 +846,7 @@ fn lex(s: &str, regex: bool, history: bool) -> Result<Vec<Tok>, ToolError> {
         if value.is_empty() {
             let e = invalid(format!("empty term `{raw}`"));
             return Err(if field == Some(Field::Rev) {
-                e.hint("give one ref or ref glob, e.g. rev:main or rev:heads/release/*")
+                of_rev(e.hint("give one ref or ref glob, e.g. rev:main or rev:heads/release/*"))
             } else {
                 e
             });
@@ -1196,12 +1196,35 @@ fn rev_group<'a>(a: &'a Ast, out: &mut Vec<&'a str>) -> bool {
     }
 }
 
+/// `e` marked as the refusal of a `rev:` term.
+fn of_rev(mut e: ToolError) -> ToolError {
+    e.rev_term = true;
+    e
+}
+
 fn rev_in_or(v: &str) -> ToolError {
-    unsupported(
+    of_rev(unsupported(
         format!("`rev:{v}` inside a group with other terms"),
         "make rev: a top-level AND term; for several refs write one OR group of rev: terms \
          and nothing else, e.g. `(rev:a or rev:b) foo`",
-    )
+    ))
+}
+
+/// [`canon::REF_GLOB_HINT`] in the syntax of the query string: the hint of
+/// a `rev:` glob without a namespace. Fixed text, like that one.
+pub const REV_GLOB_HINT: &str = "start the glob with its namespace (after the `!`, if any): \
+     `rev:refs/**` is every visible branch and tag, `rev:refs/heads/...` or `rev:refs/tags/...` \
+     is one kind, e.g. `rev:refs/heads/release-*`";
+
+/// `e` with `hint` in place of its own when it refuses a `rev:` term
+/// ([`ToolError::rev_term`]); any other error unchanged. For a caller that
+/// refuses every `rev:` term, where naming a `rev:` would lead to a second
+/// refusal.
+pub fn rev_refusal_with(mut e: ToolError, hint: &str) -> ToolError {
+    if e.rev_term {
+        e.hint = Some(hint.to_string());
+    }
+    e
 }
 
 /// Check one `rev:` value as the `refs` entry it is (D63 items 1 and 4).
@@ -1215,9 +1238,20 @@ fn rev_value(v: &str) -> Result<(), ToolError> {
         ));
     }
     if v.starts_with('*') {
+        // Dropping the `*` helps only where a namespace follows it and what
+        // is left is accepted (`refs/*` and `heads/` are not).
+        let rest = v.trim_start_matches('*');
+        let named = ["refs/", "heads/", "tags/"]
+            .iter()
+            .any(|ns| rest.starts_with(ns))
+            && rev_value(rest).is_ok();
         return Err(unsupported(
             shown(),
-            "drop the leading `*`; a glob is written with its namespace, e.g. rev:heads/x/*",
+            if named {
+                "drop the leading `*`; a glob is written with its namespace, e.g. rev:heads/x/*"
+            } else {
+                REV_GLOB_HINT
+            },
         ));
     }
     // Any `(`: an unquoted predicate with a space (`rev:at.time(2 years
@@ -1236,7 +1270,15 @@ fn rev_value(v: &str) -> Result<(), ToolError> {
     }
     // The same split as the `refs` parameter (`Ctx::scope_where`).
     if v.starts_with('!') || v.contains('*') {
-        canon::ref_glob(v)?;
+        canon::ref_glob(v).map_err(|e| {
+            let no_namespace = e.rule == canon::GLOB_NEEDS_NAMESPACE;
+            let e = ToolError::from(e);
+            if no_namespace {
+                e.hint(REV_GLOB_HINT)
+            } else {
+                e
+            }
+        })?;
     } else {
         canon::ref_arg(v)?;
     }
@@ -1381,7 +1423,7 @@ fn compile(
         let mut group = Vec::new();
         if rev_group(&c, &mut group) {
             for v in &group {
-                rev_value(v)?;
+                rev_value(v).map_err(of_rev)?;
             }
             if let [v] = group[..]
                 && matches!(c, Ast::Term(..))
@@ -1391,25 +1433,25 @@ fn compile(
                 continue;
             }
             if let Some(v) = group.iter().find(|v| v.starts_with('!')) {
-                return Err(unsupported(
+                return Err(of_rev(unsupported(
                     format!("`rev:{v}` inside an OR group"),
                     "put `rev:!glob` beside the group as its own top-level term, e.g. \
                      `(rev:a or rev:b) rev:!heads/wip/**`",
-                ));
+                )));
             }
             rev_groups += 1;
             if rev_groups > 1 {
-                return Err(unsupported(
+                return Err(of_rev(unsupported(
                     "two rev: terms side by side would mean a file on both refs",
                     "write `(rev:a or rev:b)`",
-                ));
+                )));
             }
             rev_pos.extend(group.iter().map(|v| v.to_string()));
             continue;
         }
         match &c {
             Ast::Not(x) if has_rev(x) => {
-                return Err(match x.as_ref() {
+                return Err(of_rev(match x.as_ref() {
                     Ast::Term(_, v) => unsupported(
                         format!("`-rev:{v}`"),
                         "write `rev:!x`; a negated value must be a glob with its namespace",
@@ -1419,7 +1461,7 @@ fn compile(
                         "exclude refs with `rev:!glob` as a top-level term, e.g. \
                          rev:!heads/wip/**",
                     ),
-                });
+                }));
             }
             x if has_rev(x) => {
                 return Err(rev_in_or(first_rev(x).unwrap_or_default()));

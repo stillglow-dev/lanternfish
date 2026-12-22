@@ -363,7 +363,28 @@ fn rev_refused() {
             "unsupported_query",
             "drop the leading `*`",
         ),
-        ("rev:* foo", "unsupported_query", "drop the leading `*`"),
+        (
+            "rev:*heads/x foo",
+            "unsupported_query",
+            "drop the leading `*`",
+        ),
+        (
+            "rev:*tags/x foo",
+            "unsupported_query",
+            "drop the leading `*`",
+        ),
+        (
+            "rev:**heads/x foo",
+            "unsupported_query",
+            "drop the leading `*`",
+        ),
+        // What is left would be refused too.
+        ("rev:*refs/* foo", "unsupported_query", REV_GLOB_HINT),
+        ("rev:*refs/ foo", "unsupported_query", REV_GLOB_HINT),
+        ("rev:*heads/ foo", "unsupported_query", REV_GLOB_HINT),
+        // Without a namespace after it, dropping the `*` would not help.
+        ("rev:* foo", "unsupported_query", REV_GLOB_HINT),
+        ("rev:*-rc foo", "unsupported_query", REV_GLOB_HINT),
         ("rev:*!refs/heads/x/* foo", "unsupported_query", "rev:!"),
         ("rev:a:b foo", "unsupported_query", "OR group"),
         ("rev:main:*refs/tags/* foo", "unsupported_query", "OR group"),
@@ -426,7 +447,13 @@ fn rev_refused() {
             } else {
                 crate::canon::ref_arg(v).map(|_| ()).unwrap_err()
             };
-            assert_eq!(ToolError::from(own).to_json(), e.to_json(), "{q:?}");
+            // But for the hint of a glob without a namespace, which is in
+            // each one's own syntax.
+            let mut own = ToolError::from(own);
+            if own.hint.as_deref() == Some(crate::canon::REF_GLOB_HINT) {
+                own.hint = Some(REV_GLOB_HINT.to_string());
+            }
+            assert_eq!(own.to_json(), e.to_json(), "{q:?}");
         }
     }
     // A repo regex with `@` in a character class is still a regex, and it
