@@ -1,0 +1,23 @@
+[root]
+name = "shop"
+version = "0.1.0"
+dependencies = [
+ "leaf 1.0.0 (registry+https://registry.example/index)",
+ "tool 0.3.0 (git+https://git.example/tool)",
+]
+
+[[package]]
+name = "leaf"
+version = "1.0.0"
+source = "registry+https://registry.example/index"
+
+[[package]]
+name = "tool"
+version = "0.3.0"
+source = "git+https://git.example/tool?branch=master#0123456789abcdef0123456789abcdef01234567"
+dependencies = [
+ "leaf 1.0.0 (registry+https://registry.example/index)",
+]
+
+[metadata]
+"checksum leaf 1.0.0 (registry+https://registry.example/index)" = "00"
