@@ -780,7 +780,7 @@ pub enum DiagCode {
     CountCap,
     /// The file is not valid for its format.
     ParseError,
-    /// The file is not UTF-8.
+    /// The file, or its path, is not UTF-8.
     NotUtf8,
     /// A construct needs evaluation (Groovy/Kotlin/Python/Starlark) and was skipped.
     UnevaluatedExpression,
@@ -793,6 +793,8 @@ pub enum DiagCode {
     /// A `.gitmodules` entry with no gitlink at its path, a gitlink with no
     /// `.gitmodules` entry, or an entry git would not use: no edge.
     UnpairedGitlink,
+    /// A manifest that is a symbolic link. Links are not followed.
+    Symlink,
 }
 
 /// Messages of the [`Severity::Info`] notes on a lockfile no manifest

@@ -696,8 +696,8 @@ fn manifest_skip(
     Ok(files_skip(
         "manifest_not_read",
         "manifest(s)",
-        "could not be read in full; what they declare may have no row here, search them with \
-         search_code",
+        "could not be read in full; what they declare may have no row here, read a link or an \
+         escaped path in a clone and search the others with search_code",
         &u,
         scope,
     ))

@@ -1,11 +1,12 @@
 //! Which manifests of an answer's scope were not read, or only in part.
 //!
 //! A direct dependency and a publication have a row only when the file
-//! that declares them was read. A file that does not parse, is not UTF-8,
-//! is over a cap or lost an entry leaves a parser note and no row, so an
-//! answer that covers it has to say so, or "no row" reads as "not
-//! declared". That holds for every answer, also for one that does not ask
-//! for indirect packages ([`super::indirect`] covers those that do).
+//! that declares them was read. A file that does not parse, is not UTF-8
+//! (its content or its path), is a link, is over a cap or lost an entry
+//! leaves a parser note and no row, so an answer that covers it has to say
+//! so, or "no row" reads as "not declared". That holds for every answer,
+//! also for one that does not ask for indirect packages
+//! ([`super::indirect`] covers those that do).
 //!
 //! A lockfile declares nothing and is not counted.
 //!

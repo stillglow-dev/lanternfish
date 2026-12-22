@@ -17,8 +17,9 @@
 mod fixture_dir;
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
 
 use fixture_dir::fixture_dir;
@@ -36,7 +37,11 @@ use lanternfish_server::toolset::{Arm, Toolset};
 use lanternfish_server::visibility::{AllVisible, RefSetVisibility, Visibility};
 use serde_json::{Value, json};
 
+/// `(path, content)`. [`BAD`] in either stands for a byte that is not
+/// UTF-8, and a content that starts with [`LINK`] is a symlink's target.
 type Files = &'static [(&'static str, &'static str)];
+const BAD: char = '\u{F8FF}';
+const LINK: &str = "link:";
 
 const NPM_PKG: &str = r#"{"name": "app", "version": "1.0.0", "dependencies": {"left": "^1.0.0"}}"#;
 const NPM_LOCK: &str = r#"{
@@ -278,6 +283,40 @@ struct Gap {
     none: u64,
     partial: u64,
     unclaimed: u64,
+}
+
+/// A repository whose only manifest is a link.
+macro_rules! link {
+    ($repo:literal, $c:literal, $file:literal) => {
+        (
+            $repo,
+            $c,
+            &[($file, concat!("link:../secret-target/", $file))],
+            Unclaimed(1),
+        )
+    };
+}
+/// A repository whose only manifest is in a folder whose name is not UTF-8.
+macro_rules! odd_path {
+    ($repo:literal, $c:literal, $file:literal, $text:expr) => {
+        (
+            $repo,
+            $c,
+            &[(concat!("a\u{F8FF}/", $file), $text)],
+            Unclaimed(1),
+        )
+    };
+}
+/// A repository whose only manifest has content that is not UTF-8.
+macro_rules! odd_bytes {
+    ($repo:literal, $c:literal, $file:literal, $text:literal) => {
+        (
+            $repo,
+            $c,
+            &[($file, concat!($text, "\u{F8FF}\n"))],
+            Unclaimed(1),
+        )
+    };
 }
 
 /// `(repo, coordinate of the indirect package, files, want)`.
@@ -1338,6 +1377,67 @@ const CASES: &[(&str, &str, Files, Want)] = &[
             locked: 0,
         },
     ),
+    link!("o/link-npm", "npm:deep", "package.json"),
+    link!("o/link-cargo", "cargo:deep", "Cargo.toml"),
+    link!("o/link-py", "pypi:deep", "pyproject.toml"),
+    link!("o/link-pom", "maven:org.ex:deep", "pom.xml"),
+    link!("o/link-csproj", "nuget:deep", "App.csproj"),
+    odd_path!("o/path-npm", "npm:deep", "package.json", NPM_PKG),
+    odd_path!("o/path-cargo", "cargo:deep", "Cargo.toml", CARGO_TOML),
+    odd_path!("o/path-py", "pypi:deep", "pyproject.toml", PYPROJECT),
+    odd_path!("o/path-pom", "maven:org.ex:deep", "pom.xml", POM),
+    odd_path!("o/path-csproj", "nuget:deep", "App.csproj", CSPROJ),
+    odd_bytes!(
+        "o/bytes-npm",
+        "npm:deep",
+        "package.json",
+        r#"{"name": "app", "dependencies": {"left": "^1.0.0"}}"#
+    ),
+    odd_bytes!(
+        "o/bytes-cargo",
+        "cargo:deep",
+        "Cargo.toml",
+        "[package]\nname = \"app\"\n\n[dependencies]\nleft = \"1\"\n# "
+    ),
+    // A folder with a Python manifest is a module, read or not.
+    (
+        "o/bytes-py",
+        "pypi:deep",
+        &[(
+            "pyproject.toml",
+            "[project]\nname = \"app\"\ndependencies = [\"left>=1\"]\n# \u{F8FF}\n",
+        )],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
+    odd_bytes!(
+        "o/bytes-pom",
+        "maven:org.ex:deep",
+        "pom.xml",
+        "<project><artifactId>app</artifactId></project>"
+    ),
+    odd_bytes!(
+        "o/bytes-csproj",
+        "nuget:deep",
+        "App.csproj",
+        "<Project><ItemGroup/></Project>"
+    ),
+    // Links and odd paths that are no manifest, or one in an example.
+    (
+        "o/healthy",
+        "npm:deep",
+        &[
+            ("package.json", r#"{"name": "app", "version": "1.0.0"}"#),
+            ("README.md", "link:docs/secret-target.md"),
+            ("docs/a\u{F8FF}.md", "text"),
+            ("notes.txt", "\u{F8FF}"),
+            ("examples/x/package.json", "link:../secret-target"),
+            ("examples/y\u{F8FF}/package.json", NPM_PKG),
+        ],
+        Nothing,
+    ),
 ];
 
 /// A second branch, only on `n/npm`: one more npm module.
@@ -1352,8 +1452,19 @@ const SIDE: Files = &[
 /// A second branch, only on `n/go-none`: a manifest that is not read.
 const SIDE_BROKEN: Files = &[("package.json", "{\n")];
 
+/// A second branch, only on `o/healthy`: a link, and a path that is not
+/// UTF-8.
+const SIDE_ODD: Files = &[
+    ("web/package.json", "link:../secret-target/package.json"),
+    ("a\u{F8FF}/package.json", NPM_PKG),
+];
+
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    git_with(dir, args, b"")
+}
+
+fn git_with(dir: &Path, args: &[&str], input: &[u8]) -> String {
+    let mut child = Command::new("git")
         .current_dir(dir)
         .args([
             "-c",
@@ -1378,14 +1489,31 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("HOME", dir)
-        .output()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let out = child.wait_with_output().unwrap();
     assert!(
         out.status.success(),
         "git {args:?}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// `s` with every [`BAD`] as the byte 0xff.
+fn raw(s: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (i, part) in s.split(BAD).enumerate() {
+        if i > 0 {
+            out.push(0xff);
+        }
+        out.extend_from_slice(part.as_bytes());
+    }
+    out
 }
 
 fn commit(work: &Path, branch: &str, files: Files) {
@@ -1400,12 +1528,26 @@ fn commit(work: &Path, branch: &str, files: Files) {
             }
         }
     }
+    // Not every file system takes a link or a name that is not UTF-8, so
+    // those go to git's index only.
+    let mut odd = Vec::new();
     for (path, body) in files {
+        let link = body.strip_prefix(LINK);
+        if link.is_some() || path.contains(BAD) {
+            let mode = if link.is_some() { "120000" } else { "100644" };
+            let text = raw(link.unwrap_or(body));
+            let oid = git_with(work, &["hash-object", "-w", "--stdin"], &text);
+            odd.extend_from_slice(format!("{mode} {oid}\t").as_bytes());
+            odd.extend(raw(path));
+            odd.push(0);
+            continue;
+        }
         let f = work.join(path);
         std::fs::create_dir_all(f.parent().unwrap()).unwrap();
-        std::fs::write(&f, body).unwrap();
+        std::fs::write(&f, raw(body)).unwrap();
     }
     git(work, &["add", "-A"]);
+    git_with(work, &["update-index", "-z", "--add", "--index-info"], &odd);
     git(work, &["commit", "-qm", branch]);
 }
 
@@ -1423,6 +1565,10 @@ fn make_corpus(root: &Path) -> Manifest {
         }
         if *id == "n/go-none" {
             commit(&mirror, "side", SIDE_BROKEN);
+            branches.push("side");
+        }
+        if *id == "o/healthy" {
+            commit(&mirror, "side", SIDE_ODD);
             branches.push("side");
         }
         commit(&mirror, "main", files);
@@ -1749,6 +1895,22 @@ cases! {
     a_gradle_lockfile_without_a_declared_package_is_disclosed: "p/gradle-classpath",
     a_package_locked_for_another_configuration_is_disclosed: "p/gradle-other-scope",
     npm_peer_dependencies_are_disclosed: "p/npm-peer",
+    a_package_json_that_is_a_link_is_disclosed: "o/link-npm",
+    a_cargo_toml_that_is_a_link_is_disclosed: "o/link-cargo",
+    a_pyproject_that_is_a_link_is_disclosed: "o/link-py",
+    a_pom_that_is_a_link_is_disclosed: "o/link-pom",
+    a_csproj_that_is_a_link_is_disclosed: "o/link-csproj",
+    a_package_json_at_a_path_that_is_not_utf8_is_disclosed: "o/path-npm",
+    a_cargo_toml_at_a_path_that_is_not_utf8_is_disclosed: "o/path-cargo",
+    a_pyproject_at_a_path_that_is_not_utf8_is_disclosed: "o/path-py",
+    a_pom_at_a_path_that_is_not_utf8_is_disclosed: "o/path-pom",
+    a_csproj_at_a_path_that_is_not_utf8_is_disclosed: "o/path-csproj",
+    a_package_json_that_is_not_utf8_is_disclosed: "o/bytes-npm",
+    a_cargo_toml_that_is_not_utf8_is_disclosed: "o/bytes-cargo",
+    a_pyproject_that_is_not_utf8_is_disclosed: "o/bytes-py",
+    a_pom_that_is_not_utf8_is_disclosed: "o/bytes-pom",
+    a_csproj_that_is_not_utf8_is_disclosed: "o/bytes-csproj",
+    links_and_odd_paths_of_other_files_miss_nothing: "o/healthy",
 }
 
 /// A call that does not ask for indirect packages is not marked
@@ -1800,6 +1962,8 @@ fn broken_manifests(repo: &str) -> u64 {
         "s/gitmodules-broken" => 1,
         "u/csproj-two-broken" => 2,
         "u/cargo-many" => 7,
+        "o/healthy" => 0,
+        r if r.starts_with("o/") => 1,
         _ => 0,
     }
 }
@@ -1964,6 +2128,39 @@ fn an_entry_names_the_files_that_were_not_read() {
         !a["text"].as_str().unwrap().contains("\nsnapshot: x"),
         "{a}"
     );
+}
+
+/// A link is named by its own path, never by where it leads, and a path that
+/// is not UTF-8 is named with that byte escaped. A module is asked about by
+/// the name the entry gives.
+#[test]
+fn a_link_and_an_odd_path_are_named_without_a_target() {
+    let core = restricted("u", &["o/*"], Arm::Deps);
+    let ask = |tool: &str, a: Value| answer(&core, "u", tool, &a);
+    let a = ask("lf_deps_dependents", json!({"coordinate": "npm:left"}));
+    assert_manifests(&a, 5);
+    let hint = a["ok"]["skipped"][0]["suggested"]["hint"].as_str().unwrap();
+    assert!(
+        hint.ends_with(
+            ": o/bytes-npm@main:package.json, o/healthy@side:a\\377/package.json, \
+             o/healthy@side:web/package.json, o/link-npm@main:package.json, \
+             o/path-npm@main:a\\377/package.json"
+        ),
+        "{hint}"
+    );
+    for (repo, c, ..) in CASES.iter().filter(|(r, ..)| r.starts_with("o/")) {
+        for (tool, args) in direct(repo, c).into_iter().chain(asking(repo, c)) {
+            let a = ask(tool, args).to_string();
+            assert!(!a.contains("secret-target"), "{a}");
+        }
+    }
+    for (module, n) in [("a\\377", 1), ("a\\377/package.json", 1), ("b", 0)] {
+        let args = json!({"repo": "o/path-npm", "module": module});
+        assert_manifests(&ask("lf_deps_build_facts", args), n);
+    }
+    let graph = std::fs::read(&fixture().full.graph).unwrap();
+    let target = b"secret-target";
+    assert!(!graph.windows(target.len()).any(|w| w == target));
 }
 
 /// Only the manifests the question covers count.
@@ -2238,7 +2435,7 @@ fn a_hidden_ref_that_is_asked_for_counts_as_absent() {
             assert_ne!(read(&full, &Visible::All), got, "{asked:?}");
         }
     }
-    assert_eq!(hidden, 15);
+    assert_eq!(hidden, 19);
 }
 
 /// A file that gave no module is asked about by its path or its folder.
@@ -2276,8 +2473,8 @@ fn frozen_arms_are_unchanged() {
     }
 }
 
-/// bob does not see thirteen repositories with unread indirect packages, nor
-/// one branch of two repositories he does see.
+/// bob does not see sixteen repositories with unread indirect packages, nor
+/// one branch of three repositories he does see.
 const BOB: &[&str] = &[
     "n/*",
     "u/*",
@@ -2287,6 +2484,11 @@ const BOB: &[&str] = &[
     "m/*",
     "h/*",
     "c/*",
+    "o/*",
+    "!o/link-npm",
+    "!o/path-npm",
+    "!o/bytes-npm",
+    "!o/healthy@refs/heads/side",
     "!c/pom-parent",
     "!m/cargo-no-package",
     "!l/name-only-yarn",
@@ -2319,7 +2521,10 @@ fn bob_sees(repo: &str, rf: &str) -> bool {
             | "u/nuget-one-broken"
             | "p/edited"
             | "p/uv-workspace"
-    ) && !(matches!(repo, "n/npm" | "n/go-none") && rf == "refs/heads/side")
+            | "o/link-npm"
+            | "o/path-npm"
+            | "o/bytes-npm"
+    ) && !(matches!(repo, "n/npm" | "n/go-none" | "o/healthy") && rf == "refs/heads/side")
 }
 
 fn normalize(answers: &[Value]) -> Vec<String> {
@@ -2417,15 +2622,17 @@ fn hidden_repositories_and_refs_read_as_absent() {
     let direct = json!({"coordinate": "npm:left"});
     assert_manifests(&answer(&a, "bob", "lf_deps_dependents", &direct), 0);
     let nuget = json!({"coordinate": "nuget:left"});
-    assert_direct(&answer(&a, "bob", "lf_deps_dependents", &nuget), 5, 1);
+    assert_direct(&answer(&a, "bob", "lf_deps_dependents", &nuget), 8, 1);
     // A caller who sees everything counts them all.
     let all = restricted(
         "alice",
-        &["n/*", "u/*", "p/*", "l/*", "s/*", "m/*", "h/*", "c/*"],
+        &[
+            "n/*", "u/*", "p/*", "l/*", "s/*", "m/*", "h/*", "c/*", "o/*",
+        ],
         Arm::Deps,
     );
-    assert_manifests(&answer(&all, "alice", "lf_deps_dependents", &direct), 2);
-    assert_direct(&answer(&all, "alice", "lf_deps_dependents", &nuget), 6, 1);
+    assert_manifests(&answer(&all, "alice", "lf_deps_dependents", &direct), 7);
+    assert_direct(&answer(&all, "alice", "lf_deps_dependents", &nuget), 9, 1);
     // The parent that defines a property is hidden from bob: the child reads
     // the same for both.
     let pom = json!({"repo": "c/pom-child"});
@@ -2437,7 +2644,7 @@ fn hidden_repositories_and_refs_read_as_absent() {
         "lf_deps_dependents",
         &json!({"coordinate": "npm:deep", "include_transitive": true}),
     );
-    assert_gap(&npm, g(13, 5, 5));
+    assert_gap(&npm, g(13, 5, 10));
 }
 
 /// The live texts say what is not covered.
