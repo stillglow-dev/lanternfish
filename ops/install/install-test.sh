@@ -2109,6 +2109,28 @@ b"
   sgn() { if [ "$bgto" = alone ]; then kill -"$1" "$n" 2>/dev/null || true; else kill -"$1" -- "-$n" 2>/dev/null || true; fi; }
   await() { local i; for i in $(seq 1 300); do "$@" && return 0; sleep 0.1; done; return 1; }
   notry() { ! ls "$(E)/tags" | grep -q -- '-try\.'; }
+  # The "late" script: what starts docker waits, while the file late is
+  # there, just before it notes docker's process id (late.at: it is there).
+  # The stand-in docker removes late at the cleanup's first image inspect.
+  for w in "buildx build" pull; do
+    awk -v f="$TMP/late" -v w="$w" '{ k = "/bin/sh -c \047"; i = index($0, k)
+      if (i && /lf-docker/) { i += length(k); $0 = substr($0, 1, i - 1) "case \"$1 $*\" in */bg.pid*\" " w " \"*) : >" f ".at; while [ -e " f " ]; do sleep 0.1; done ;; esac; " substr($0, i); c++ }
+      print } END { exit c != 1 }' "$TMP/s/good.sh" >"$TMP/s/late.sh" && rc=0 || rc=$?
+    truth "[$SH] (the late script is made: $w)" "$rc"
+    rm -f "$TMP/late.at"; : >"$TMP/late"
+    x=FD_BUILD_SLEEP=1; [ "$w" != pull ] || x=FD_PULL_SLEEP=1
+    bgi late alone FD_LATE="$TMP/late" "$x"
+    await test -e "$TMP/late.at" || true
+    : >"$(E)/sent"
+    sgn TERM
+    wait "$n" && rc=0 || rc=$?
+    check "[$SH] TERM just after docker $w is started, its process id not noted yet: exit 143, the message" 143 "$rc" "$(cat "$TMP/int.out")" \
+      "interrupted (TERM): nothing was installed and nothing was started"
+    rm -f "$TMP/late"
+    sleep 1.5
+    truth "[$SH] ... and docker $w did not run, then or later: nothing is left unsaid" \
+      "$([ -e "$TMP/late.at" ] && ! grep -q "^$w " "$TMP/docker.log" && notry && { [ "$w" = pull ] || nobuilt; }; echo $?)"
+  done
   # while the temporary name is removed, once the image has the release's name
   for to in alone group; do
     bgi good "$to" FD_HOLD=ask
