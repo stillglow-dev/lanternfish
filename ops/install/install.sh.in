@@ -282,6 +282,9 @@ EOF
   lf_stages=''
   lf_phase=prepare lf_placed=''
   # What the cleanup and a signal act on, empty until this run makes it.
+  # The rule for all of it: what this run is about to do is noted before
+  # the act, and that it is over only after the act (and after what is to
+  # be said of it), so that a signal in between finds it.
   lf_btag='' lf_probe='' lf_in_build=0 lf_built=0 lf_iid='' lf_gone='' lf_after=''
   lf_base_before='' lf_pulling=0 lf_sig='' lf_bg_left=0
   trap 'lf_cleanup' EXIT
@@ -425,11 +428,11 @@ lf_die() {
     [ -z "$lf_after" ] || lf_m="${lf_m%.}. $lf_after"
   elif [ "${lf_built:-0}" = 1 ]; then
     # The build succeeded, later a step failed: what the build left stays.
-    lf_built=0
     lf_stays
     [ -z "$lf_stays" ] || lf_m="${lf_m%.}. $lf_stays"
   fi
   printf 'lanternfish-install: error: %s\n' "$lf_m" >&2
+  lf_btag='' lf_in_build=0 lf_built=0
   exit 1
 }
 
@@ -733,11 +736,11 @@ lf_btag_state() {
 
 # Removes the temporary name once the image has another name (the
 # release's name, or one given meanwhile): docker then removes only the
-# name, never the image. Once (lf_btag is cleared). Adds to lf_gone what
-# could not be done.
+# name, never the image. Adds to lf_gone what could not be done. The
+# caller clears lf_btag once that is said: a signal before then has the
+# cleanup do it again, and say it.
 lf_drop_btag() {
   lf_bt=${lf_btag:-}
-  lf_btag=''
   [ -n "$lf_bt" ] || return 0
   if ! lf_btag_state "$lf_bt"; then
     lf_gone="${lf_gone:-} The build's temporary name $lf_bt may be left: docker could not say what it names ($lf_bt_err); docker image rm $lf_bt removes the name."
@@ -750,8 +753,8 @@ lf_drop_btag() {
   fi
 }
 
-# Removes what this run's build made, once (lf_btag is cleared), and says
-# in lf_gone what happened to it. The image under the temporary name is
+# Removes what this run's build made, and says in lf_gone what happened to
+# it; the caller clears lf_btag, as for lf_drop_btag. The image under the temporary name is
 # removed by that name when it is this build's (the engine did not hold
 # it before the build: lf_tmp/ids-before) and nothing else names it;
 # otherwise only the name goes, or, when the name is all an image held
@@ -762,13 +765,11 @@ lf_rm_built() {
   lf_bt=${lf_btag:-}
   [ -n "$lf_bt" ] || return 0
   if ! lf_btag_state "$lf_bt"; then
-    lf_btag=''
     lf_gone="The image built may be left, under the temporary name $lf_bt: docker could not say what that name names ($lf_bt_err); docker image ls shows it, docker image rm $lf_bt removes it."
     return 0
   fi
   lf_rb=$lf_bt_id
   if [ -z "$lf_rb" ]; then
-    lf_btag=''
     # The build had not ended when the script stopped (lf_stop_bg): it may
     # still load its image under that name.
     [ "${lf_bg_left:-0}" != 1 ] ||
@@ -781,7 +782,6 @@ lf_rm_built() {
       lf_drop_btag
       lf_gone="The image the build gave back ($lf_rb) was in this Docker engine before the build; it is left as it is.$lf_gone"
     else
-      lf_btag=''
       lf_gone="The image the build gave back ($lf_rb) was in this Docker engine before the build, with no name; it is left as it is, now named $lf_bt (docker image rm $lf_bt removes that name and the image)."
     fi
     return 0
@@ -792,7 +792,6 @@ lf_rm_built() {
     lf_gone="The image built ($lf_rb) is left as it is: something names it now.$lf_gone"
     return 0
   fi
-  lf_btag=''
   if ! lf_re=$(lf_dk image rm --no-prune "$lf_bt" 2>&1 >/dev/null </dev/null); then
     lf_gone="The image built ($lf_rb) could not be removed (docker image rm said: $(printf '%s' "$lf_re" | tr '\n' ' ' | lf_clean_lines)); remove it with: docker image rm $lf_bt."
     return 0
@@ -879,10 +878,10 @@ lf_base_state() {
 # happened to them and to what stays in Docker for a re-run, each with
 # the command that removes it: the Debian base image, when the build
 # pulled it (it is there now and was not before), and buildx's build cache.
+# The caller clears lf_btag and lf_in_build once lf_after is said.
 lf_after_build() {
-  lf_in_build=0
+  lf_gone=''
   if [ "${1:-}" = kept ]; then
-    lf_gone=''
     lf_drop_btag
   else
     lf_rm_built
@@ -1502,6 +1501,7 @@ lf_said_interrupted() {
     else
       lf_after_build
     fi
+    lf_btag='' lf_in_build=0
   elif [ "${lf_built:-0}" = 1 ]; then
     lf_built=0
     lf_stays
@@ -1957,15 +1957,16 @@ lf_build_image() {
   # it off an image that took it meanwhile.
   if lf_image_id "$lf_image_name" "Nothing was installed and nothing was started"; then
     if [ "$lf_fid" = "$lf_iid" ]; then
-      lf_in_build=0 lf_built=1 lf_gone=''
+      lf_gone=''
       lf_drop_btag
       lf_say "note: $lf_image_name already names the image built ($lf_iid)${lf_gone}"
+      lf_btag='' lf_in_build=0 lf_built=1
       return 0
     fi
     lf_image_facts "$lf_fid" && lf_known=$(lf_show_facts) || lf_known="its facts could not be read"
     lf_after_build
-    lf_built=1
     lf_say "note: an image named $lf_image_name appeared in this Docker engine during the build ($lf_fid: $lf_known); it is left as it is, and the quick start uses it. $lf_after"
+    lf_btag='' lf_in_build=0 lf_built=1
     return 0
   fi
   # Noted before the act: a signal from here checks whether the name took.
@@ -1976,10 +1977,11 @@ lf_build_image() {
   # and the tag is as short as two docker calls. Read the name back.
   lf_image_id "$lf_image_name" "Nothing was installed and nothing was started" && [ "$lf_fid" = "$lf_iid" ] ||
     lf_die "after docker tag, $lf_image_name does not name the image built (another image took the name at the same moment); that image is left as it is. Nothing was installed and nothing was started"
-  lf_in_build=0 lf_built=1 lf_gone=''
+  lf_gone=''
   lf_drop_btag
   lf_say "built         $lf_image_name ($lf_iid)"
   [ -z "$lf_gone" ] || lf_say "note:${lf_gone}"
+  lf_btag='' lf_in_build=0 lf_built=1
 }
 
 # The first match of the extended regular expression $1 in the build's

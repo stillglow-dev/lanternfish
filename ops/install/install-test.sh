@@ -430,9 +430,17 @@ gets() { grep -c "^GET /$1/" "$SRVLOG" || true; }
 # (FD_STATE/plugin holds the child's process id, FD_STATE/cli docker's).
 # FD_PLUGIN=detached: the same child, but docker is not its parent, and
 # lives until a TERM (FD_STATE/building: the build has printed its first
-# lines, and does not die of a closed pipe when their reader ends): what the installer finds when docker is ending just
-# as it looks (docker still answers, its child has another parent
-# already). FD_STEPS_FIRST=1 has the classic build make its steps first, then wait FD_BUILD_SLEEP.
+# lines, and does not die of a closed pipe when their reader ends): what
+# the installer finds when docker is ending just as it looks (docker still
+# answers, its child has another parent already). FD_OTHER=1 gives that
+# docker another child, which a TERM ends. FD_STEPS_FIRST=1 has the
+# classic build make its steps first, then wait FD_BUILD_SLEEP.
+# FD_HOLD=PLACE: the first call that comes to PLACE makes FD_STATE/held and
+# waits there for FD_STATE/release. The places: ask (the image under the
+# build's temporary name is asked for, with its number of names), rm and
+# rm-done (before and after an image is removed by that name).
+# FD_LATE=FILE: once FD_STATE/sent is there, an image inspect removes FILE
+# and gives what waits for that (see the "late" script) 3 s to run.
 # Every call is logged to FD_LOG.
 cat >"$TMP/fakebin/docker" <<'EOF'
 #!/bin/sh
@@ -466,6 +474,11 @@ idof() {
 fld() { cut -d'|' -f"$2" "$S/ids/$1"; }
 q() { [ -z "$1" ] || printf '"%s"' "$1"; }
 ntags() { n=0; for t in "$S"/tags/*; do [ -f "$t" ] && [ "$(cat "$t")" = "$1" ] && n=$((n + 1)); done; echo "$n"; }
+hold() {
+  [ "${FD_HOLD:-}" = "$1" ] && [ ! -e "$S/held" ] || return 0
+  : >"$S/held"; w=0
+  while [ ! -e "$S/release" ] && [ "$w" -lt 300 ]; do sleep 0.1; w=$((w + 1)); done
+}
 nosuch() { echo "Error response from daemon: No such image: $1" >&2; exit 1; }
 denied() { echo "permission denied while trying to connect to the docker API at unix:///var/run/docker.sock" >&2; exit 1; }
 case "$*" in
@@ -491,6 +504,11 @@ case "$*" in
   "image inspect "*)
     eval "last=\${$#}"
     fmt=''; [ "$3" != --format ] || fmt=$4
+    if [ -n "${FD_LATE:-}" ] && [ -e "$S/sent" ] && [ -e "$FD_LATE" ]; then
+      rm -f "$FD_LATE"; w=0
+      while [ ! -e "$S/building" ] && [ ! -e "$S/pulling" ] && [ "$w" -lt 30 ]; do sleep 0.1; w=$((w + 1)); done
+    fi
+    case "$fmt:$last" in '{{.Id}} {{len .RepoTags}}:'*-try.*) hold ask ;; esac
     [ "${FD_INSPECT_FAIL:-}" != all ] || denied
     case "$last" in sha256:* | *-try.*) ;; *) [ "${FD_INSPECT_FAIL:-}" != name-after-build ] || [ ! -e "$S/built" ] || denied ;; esac
     case "$last" in *-try.*) [ "${FD_INSPECT_FAIL:-}" != tmp-after-build ] || [ ! -e "$S/built" ] || denied ;; esac
@@ -527,6 +545,7 @@ case "$*" in
   "image rm "*)
     eval "last=\${$#}"
     i=$(idof "$last") || nosuch "$last"
+    case "$last" in *-try.*) hold rm ;; esac
     case "$last" in
       sha256:*) ;;
       *) if [ "$(ntags "sha256:$i")" -gt 1 ]; then rm -f "$(tagf "$last")"; echo "Untagged: $last"; exit 0; fi ;;
@@ -535,6 +554,7 @@ case "$*" in
     [ "$(ntags "sha256:$i")" -le 1 ] || { echo "Error response from daemon: conflict: unable to delete $i (must be forced) - image is referenced in multiple repositories" >&2; exit 1; }
     for t in "$S"/tags/*; do [ -f "$t" ] && [ "$(cat "$t")" = "sha256:$i" ] && { echo "Untagged: ${t##*/}"; rm -f "$t"; }; done
     rm -f "$S/ids/$i"; echo "Deleted: sha256:$i"
+    case "$last" in *-try.*) hold rm-done ;; esac
     if [ "$3" != --no-prune ]; then
       while [ -f "$S/parent/$i" ]; do
         pp=$(cat "$S/parent/$i"); rm -f "$S/parent/$i"
@@ -619,7 +639,9 @@ case "$*" in
       echo "$$" >"$S/cli"
       if [ "${FD_PLUGIN:-}" = detached ]; then
         (FD_IN_PLUGIN=1 "$0" "$@" &)
-        exec sleep 60
+        [ "${FD_OTHER:-0}" != 1 ] || { trap 'kill "$o"; exit 143' TERM; sleep 60 & o=$!; wait "$o"; }
+        # (waits with no child, and keeps its arguments, as docker does)
+        mkfifo "$S/never"; read -r _ <"$S/never"
       fi
       [ "${FD_PLUGIN:-}" = orphan ] || trap ':' TERM HUP
       FD_IN_PLUGIN=1 "$0" "$@" &
@@ -2067,6 +2089,49 @@ b"
   check "[$SH] ... then TERM: the temporary name and its removal named" 143 "$rc" "$(cat "$TMP/int.out")" \
     "may still load its image under the temporary name $TRYTAG: docker image ls shows it, docker image rm $TRYTAG removes it"
   kill -KILL "$(cat "$(E)/plugin")" 2>/dev/null || true
+  # --- a signal at a place where the installer has not noted yet what it
+  # started, or is still removing it: each state is held there, by a file
+  # bgi SCRIPT TO [FD_X=Y...]: starts the script's --try in the background
+  # (its process id in n); TO: alone, or group (a job of its own); sgn SIG
+  # sends to what TO says; await COND...: until it holds, 30 s at most
+  bgi() {
+    local s="$1"
+    bgto="$2"
+    shift 2
+    newhome; fdenv "$@"; : >"$TMP/docker.log"
+    [ "$bgto" = alone ] || set -m
+    (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
+      CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/$s.sh" --try "$REPOS" --port "$FREE" \
+      >"$TMP/int.out" 2>&1 </dev/null) &
+    n=$!
+    set +m
+  }
+  sgn() { if [ "$bgto" = alone ]; then kill -"$1" "$n" 2>/dev/null || true; else kill -"$1" -- "-$n" 2>/dev/null || true; fi; }
+  await() { local i; for i in $(seq 1 300); do "$@" && return 0; sleep 0.1; done; return 1; }
+  notry() { ! ls "$(E)/tags" | grep -q -- '-try\.'; }
+  # while the temporary name is removed, once the image has the release's name
+  for to in alone group; do
+    bgi good "$to" FD_HOLD=ask
+    await test -e "$(E)/held" || true
+    sgn TERM
+    : >"$(E)/release"
+    wait "$n" && rc=0 || rc=$?
+    check "[$SH] TERM ($to) while the build's temporary name is removed: exit 143, the image in place" 143 "$rc" "$(cat "$TMP/int.out")" \
+      "in place: the image lanternfish/daemon:$V (sha256:[0-9a-f]*), which a re-run uses"
+    truth "[$SH] ... the image keeps its name, and the temporary one is gone" "$([ -e "$(E)/held" ] && named && notry && rm_only_tmp; echo $?)"
+  done
+  # while the image built is removed: another one took the name meanwhile,
+  # or a check of the image failed
+  for x in FD_TAG_DURING_BUILD=1 FD_BAD_FACTS=user; do
+    bgi good group "$x" FD_HOLD=rm
+    await test -e "$(E)/held" || true
+    sgn TERM
+    : >"$(E)/release"
+    wait "$n" && rc=0 || rc=$?
+    check "[$SH] TERM while the image built is removed ($x): exit 143, and it says that it is removed" 143 "$rc" "$(cat "$TMP/int.out")" \
+      "interrupted (TERM): nothing was installed.*The image built (sha256:[0-9a-f]*) is removed"
+    truth "[$SH] ... and it is" "$([ -e "$(E)/held" ] && notry && [ ! -e "$(E)/ids/$(hx "$V $C linux/arm64")" ]; echo $?)"
+  done
   # a signal to the installer alone during the check of DIR, after the
   # pull (which left its status): the check's docker is stopped and waited for
   newhome; fdenv FD_RUN_SLEEP=30; : >"$TMP/docker.log"
