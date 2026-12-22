@@ -296,6 +296,7 @@ fn tool_error_fields(incomplete: bool) -> Vec<String> {
             skipped: Value::Array(Vec::new()),
             index_lag_s: Some(0),
         })),
+        rev_term: false,
     };
     let only_incomplete = ["complete", "truncation", "skipped", "index_lag_s"];
     match serde_json::to_value(&full) {

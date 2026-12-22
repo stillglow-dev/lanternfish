@@ -368,6 +368,20 @@ fn rev_refused() {
             "unsupported_query",
             "drop the leading `*`",
         ),
+        (
+            "rev:*tags/x foo",
+            "unsupported_query",
+            "drop the leading `*`",
+        ),
+        (
+            "rev:**heads/x foo",
+            "unsupported_query",
+            "drop the leading `*`",
+        ),
+        // What is left would be refused too.
+        ("rev:*refs/* foo", "unsupported_query", REV_GLOB_HINT),
+        ("rev:*refs/ foo", "unsupported_query", REV_GLOB_HINT),
+        ("rev:*heads/ foo", "unsupported_query", REV_GLOB_HINT),
         // Without a namespace after it, dropping the `*` would not help.
         ("rev:* foo", "unsupported_query", REV_GLOB_HINT),
         ("rev:*-rc foo", "unsupported_query", REV_GLOB_HINT),
