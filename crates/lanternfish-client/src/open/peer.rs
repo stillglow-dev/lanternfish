@@ -86,9 +86,16 @@ pub fn system() -> Option<Box<dyn PeerLookup>> {
     }
 }
 
+/// Does this error from binding `::1` say that there is no IPv6 here: no
+/// such address (`EADDRNOTAVAIL`), or no such address family in the kernel
+/// (`EAFNOSUPPORT`)? Any other error says nothing of the kind.
+pub(crate) fn no_ipv6(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::AddrNotAvailable || e.raw_os_error() == Some(libc::EAFNOSUPPORT)
+}
+
 /// Make a loopback connection to a throwaway listener, per family, and
 /// require `look` to find its client end in this very process. IPv6 is
-/// skipped only when the system has no `::1`.
+/// skipped only when the system has no `::1` or no IPv6 at all.
 pub fn self_test(look: &dyn PeerLookup) -> Result<(), String> {
     let me = i32::try_from(std::process::id()).map_err(|_| "process id".to_string())?;
     for ip in [
@@ -97,7 +104,7 @@ pub fn self_test(look: &dyn PeerLookup) -> Result<(), String> {
     ] {
         let l = match TcpListener::bind(SocketAddr::new(ip, 0)) {
             Ok(l) => l,
-            Err(e) if ip.is_ipv6() && e.kind() == std::io::ErrorKind::AddrNotAvailable => continue,
+            Err(e) if ip.is_ipv6() && no_ipv6(&e) => continue,
             Err(e) => return Err(format!("{ip}: {e}")),
         };
         let addr = l.local_addr().map_err(|e| e.to_string())?;
@@ -365,5 +372,24 @@ mod macos {
             );
             assert_eq!(find(&recs, uid, ours, from), Verdict::None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::no_ipv6;
+    use std::io::Error;
+
+    /// Exactly two errors mean "no IPv6 here"; every other one refuses.
+    #[test]
+    fn only_two_errors_mean_no_ipv6() {
+        for n in 1..200 {
+            assert_eq!(
+                no_ipv6(&Error::from_raw_os_error(n)),
+                n == libc::EADDRNOTAVAIL || n == libc::EAFNOSUPPORT,
+                "error {n}"
+            );
+        }
+        assert!(!no_ipv6(&Error::other("no error number")));
     }
 }

@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use super::peer::{PeerLookup, Verdict};
+use super::peer::{PeerLookup, Verdict, no_ipv6};
 use crate::transport::Reply;
 
 /// The browser cookie's name.
@@ -254,7 +254,8 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 impl Serve {
-    /// Bind `127.0.0.1:P` and `[::1]:P` for a port P the system picks
+    /// Bind `127.0.0.1:P` and, where there is IPv6, `[::1]:P`, for a port P
+    /// the system picks
     /// (without `SO_REUSEADDR` or `SO_REUSEPORT`), and make the name, the
     /// start code and the cookie.
     pub fn bind(opts: Options) -> Result<Serve, String> {
@@ -394,7 +395,7 @@ fn bind_both() -> Result<Vec<TcpListener>, String> {
         let port = v4.local_addr().map_err(|e| e.to_string())?.port();
         match listen(IpAddr::V6(Ipv6Addr::LOCALHOST), port) {
             Ok(v6) => return Ok(vec![v4, v6]),
-            Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => return Ok(vec![v4]),
+            Err(e) if no_ipv6(&e) => return Ok(vec![v4]),
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
                 last = e.to_string();
             }
