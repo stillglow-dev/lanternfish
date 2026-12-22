@@ -66,9 +66,10 @@ each() { # function, hour, part to leave out: that job for every part
   echo "$s"
 }
 jobs_of() { # run id, jobs; the gate's job is there too and says nothing
-  local id="$1" IFS=,
+  local id="$1" n IFS=,
   shift
-  echo "{\"jobs\":[{\"name\":\"gate\",\"status\":\"completed\",\"conclusion\":\"failure\",\"completed_at\":\"2026-01-02T23:00:00Z\",\"steps\":[{\"name\":\"tests\",\"conclusion\":\"failure\"}]}${*:+,$*}]}" >"$TMP/api/$id.json"
+  n="$(grep -o '"html_url"' <<<"$*" | wc -l | tr -d ' ')"
+  echo "{\"total_count\":$((n + 1)),\"jobs\":[{\"name\":\"gate\",\"status\":\"completed\",\"conclusion\":\"failure\",\"completed_at\":\"2026-01-02T23:00:00Z\",\"steps\":[{\"name\":\"tests\",\"conclusion\":\"failure\"}]}${*:+,$*}]}" >"$TMP/api/$id.json"
 }
 call() { # mode, attempts it should ask for: sets out, rc, answer and page
   : >"$TMP/output"
@@ -163,7 +164,37 @@ wants "a job that still runs is no result" 0 run=true 'not passed yet: crates$'
 runs 1
 needed
 wants "an API that does not answer is not a pass" 1 "" 'HTTP 502'
+jobs_of 1 "$(each fail 01)"
+rm "$TMP/api/runs.json"
+needed
+wants "... nor when it does not list the runs" 1 "" 'HTTP 502'
+# Run 1 passed, and what run 2 found is not all there.
+partial() { # name
+  needed
+  wants "$1 is an error" 1 "" '^::error::.*incomplete'
+}
+runs 2 1
+jobs_of 1 "$(each pass 01)"
+: >"$TMP/api/2.json"
+partial "an empty answer for a run's jobs"
+echo '{"total_count":1,"jobs":[]}' >"$TMP/api/2.json"
+partial "a run with fewer jobs than it counts"
+echo '{"total_count":0,"jobs":[]}' >"$TMP/api/2.json"
+partial "a run without jobs"
+echo '{"jobs":[]}' >"$TMP/api/2.json"
+partial "an answer without a count"
+jobs_of 2 "$(each pass 07)"
+sed 's/"total_count":2/"total_count":3/' "$TMP/api/runs.json" >"$TMP/runs" && mv "$TMP/runs" "$TMP/api/runs.json"
+partial "a list with fewer runs than it counts"
+: >"$TMP/api/runs.json"
+partial "an empty list of runs"
+printf '%s\n' '{"total_count":2,"workflow_runs":[{"id":2}]}' '{"total_count":2,"workflow_runs":[{"id":1}]}' >"$TMP/api/runs.json"
+needed
+wants "the count is that of all pages together" 0 run=false .
 runs 1
+jobs_of 1 "$(each pass 01 crates)" "$(j crates 01 success cancelled)"
+needed
+wants "a job that succeeded without its tests is no proof" 0 run=true 'not passed yet: crates$'
 jobs_of 1 "$(each pass 01 | sed 's/"completed_at":"[^"]*"/"completed_at":null/')"
 needed
 [ "$rc" != 0 ] && [ -z "$answer" ] && good=1 || good=0
@@ -182,6 +213,9 @@ wants "... failed" 0 "" '^macos (daemon): FAILED'
 wants "... broken before the tests" 0 "" '^macos (server): NOT RUN: the job broke'
 wants "... stopped" 0 "" '^macos (scripts): stopped during the tests'
 report "... and no word of a missing Mac" "$(grep -q 'No Mac' <<<"$out" || echo 1)" "$out"
+echo '{"total_count":5,"jobs":[]}' >"$TMP/api/1.json"
+summary
+wants "an incomplete answer is an error here too" 1 "" '^::error::.*incomplete'
 rm "$TMP/api/1.json"
 summary
 wants "an API that does not answer is an error here too" 1 "" 'HTTP 502'

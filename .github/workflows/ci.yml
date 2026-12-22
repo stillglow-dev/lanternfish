@@ -222,7 +222,8 @@ jobs:
         run: git config --global user.name ci && git config --global user.email ci@lanternfish.invalid
       - name: tests
         # Less than the job's limit: a step that runs out of time has failed,
-        # and a job that does is cancelled, which is no result.
+        # and a job that does is cancelled, which is no result. 75 is an
+        # estimate: set it from the times of the first complete run.
         timeout-minutes: 75
         run: |
           umask 022

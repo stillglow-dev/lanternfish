@@ -19,6 +19,9 @@
 #   no-mac        no steps: GitHub had no Mac, and nothing was tested
 #   not-reached   it broke before the step `tests`: nothing was tested
 # The last two leave the result of an earlier run as it is.
+#
+# An answer of the API that does not hold all it counts is an error in both
+# modes: what is missing could be a failure.
 set -euo pipefail
 export LC_ALL=C
 
@@ -30,8 +33,7 @@ parts="$(sed -n 's/^PARTS="\(.*\)"$/\1/p' "$(dirname "$0")/macos-tests.sh")"
 
 # A line for each macOS job that has ended: time, what it says, part, link.
 # shellcheck disable=SC2016
-filter='.jobs[]
-  | select((.name | startswith("macos (")) and .status == "completed")
+filter='select((.name | startswith("macos (")) and .status == "completed")
   | ([.steps[]? | select(.name == "tests") | .conclusion] | first) as $tests
   | (if (.steps // []) == [] then "no-mac"
      elif ([.steps[] | select(.name == "tests")] == []) or $tests == "skipped" then "not-reached"
@@ -39,8 +41,20 @@ filter='.jobs[]
      elif $tests == "success" and .conclusion == "success" then "passed"
      else "stopped" end) as $says
   | "\(.completed_at // error("a job that ended has no time")) \($says) \(.name | ltrimstr("macos (") | rtrimstr(")")) \(.html_url)"'
-jobs() { # run id, which attempts
-  gh api --paginate "$api/runs/$1/jobs?filter=$2&per_page=100" --jq "$filter"
+# Every page gives a line "= total_count, entries on this page" as well, and
+# the entries of all pages must add up to the count.
+list() { # path, name of the list, filter for an entry, fewest entries
+  local lines
+  lines="$(gh api --paginate "$api/$1" --jq "\"= \(.total_count) \(.$2 | length)\", (.$2[] | $3)")" || return 1
+  awk -v least="$4" '$1 == "=" { if (pages++ && $2 != total) bad = 1; total = $2; got += $3 }
+    END { exit !(pages && !bad && total == got "" && got >= least) }' <<<"$lines" || {
+    echo "::error::GitHub's answer is incomplete, so nothing is decided: $1" >&2
+    return 1
+  }
+  sed '/^= /d' <<<"$lines"
+}
+jobs() { # run id, which attempts; every run has jobs, if only skipped ones
+  list "runs/$1/jobs?filter=$2&per_page=100" jobs "$filter" 1
 }
 
 if [ "$mode" = summary ]; then
@@ -63,7 +77,7 @@ if [ "$mode" = summary ]; then
   exit 0
 fi
 
-ids="$(gh api --paginate "$api/workflows/ci.yml/runs?branch=main&head_sha=$GITHUB_SHA&per_page=100" --jq '.workflow_runs[].id')"
+ids="$(list "workflows/ci.yml/runs?branch=main&head_sha=$GITHUB_SHA&per_page=100" workflow_runs .id 0)"
 found=""
 for id in $ids; do
   found+="$(jobs "$id" all)"$'\n'
