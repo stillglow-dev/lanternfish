@@ -286,7 +286,7 @@ PY
   echo "== run: cargo nextest run$args -E '$filter'" >>"$log"
   # The output of a test that passed is kept, to see one that skipped itself.
   # shellcheck disable=SC2086
-  cargo nextest run $args --no-fail-fast --no-tests=fail --success-output immediate \
+  cargo nextest run $args --no-fail-fast --no-tests=fail --retries 0 --success-output immediate \
     -E "$filter" >>"$log" 2>&1
   rc=$?
   n="$(cat "$want")"
@@ -299,7 +299,7 @@ for r in sys.argv[3].splitlines():
         crate, binary, test = r.split()[:3]
         may.add((crate if binary == crate else crate + "::" + binary, test))
 # How the tests of this repository say so.
-SKIP = re.compile(r" *(skip|skipped|skipping) ?:|.*: .*\bskipped$|.* is not run:", re.I)
+SKIP = re.compile(r" *(skip|skipped|skipping) ?:|.*: .*\bskipped$|.*; skipping$|.* is not run:", re.I)
 bad, summary, last, started = [], None, None, False
 for line in open(sys.argv[1], errors="replace"):
     line = line.rstrip("\n")

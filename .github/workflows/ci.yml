@@ -72,7 +72,7 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
-          tool: cargo-nextest
+          tool: cargo-nextest@0.9.152 # NEXTEST_PIN in scripts/gate.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: crates of every platform, for the licence check
         # It reads the whole dependency graph offline; the build fetches only
@@ -133,7 +133,7 @@ jobs:
           rustup show active-toolchain || rustup toolchain install
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
-          tool: cargo-nextest
+          tool: cargo-nextest@0.9.152 # NEXTEST_PIN in scripts/gate.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.part }}

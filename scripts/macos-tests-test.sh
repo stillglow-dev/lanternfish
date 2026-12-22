@@ -131,6 +131,7 @@ if args[1] == "list":
     print(json.dumps({"rust-suites": suites}))
     sys.exit(0)
 assert args[1] == "run" and "--no-fail-fast" in args and "--no-tests=fail" in args, args
+assert args[args.index("--retries") + 1] == "0", args
 runs = [(i, t) for i, s in suites.items() for t, k in s["testcases"].items() if k["filter-match"]["status"] == "matches"]
 if scenario == "fewer":
     runs.pop()
@@ -142,6 +143,8 @@ for n, (i, t) in enumerate(runs, 1):
     print("%12s [   0.010s] (%d/%d) %s %s" % (word, n, len(runs), i, t))
     if (scenario == "skips" and n == 2) or [i, t] in [[r[0] if r[0] == r[1] else r[0] + "::" + r[1], r[2]] for r in may]:
         print("  stderr \u2500\u2500\u2500\n    skipped: no such thing here\n")
+    if scenario == "skipping" and n == 2:
+        print("  stderr \u2500\u2500\u2500\n    SOME_THING not set; skipping\n")
 if scenario != "no-summary":
     print("     Summary [   0.310s] %d tests run: %d passed%s, 0 skipped" % (len(runs), passed, ", 1 failed" if passed < len(runs) else ""))
 sys.exit(100 if passed < len(runs) else 0)
@@ -218,6 +221,8 @@ run no-summary crates
 check "a run without a summary fails" 1 "$rc" "$out" "printed no summary"
 run skips crates
 check "a test that skipped itself fails" 1 "$rc" "$out" "skipped itself: skipped: no such thing here"
+run skipping crates
+check "... in the other words tests use" 1 "$rc" "$out" "skipped itself: SOME_THING not set; skipping"
 run good crates
 check "... unless it may" 0 "$rc" "$out" "PASS"
 check "... and what is left out is not asked for" 0 "$rc" "$(cat "$TMP/calls")" "nextest run .*not (.*(package(=lanternfish-client) & binary(=out))"
