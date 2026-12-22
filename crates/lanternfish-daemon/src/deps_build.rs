@@ -1,0 +1,645 @@
+//! The background build of the dependency graph: when a build is due, one
+//! build at a time, and the files it leaves in `data_dir/deps/`.
+//!
+//! A build is due when there is no usable graph, or when the graph was
+//! built from other input ([`input_digest`]). An error or a panic in a
+//! builder is a failed build, which leaves the last graph as it is.
+//!
+//! What reads the repositories and writes the graph is a [`GraphBuilder`].
+//! This version of the program has none.
+//!
+//! # Files
+//!
+//! `data_dir/deps/` (mode 0700) holds:
+//! - `graph-<n>.db`, the graph; every build takes a higher number;
+//! - `CURRENT`, a JSON record of the graph in use ([`Current`]);
+//! - `lock`, held exclusively during a build;
+//! - `build/`, the builder's output directory, during a build only.
+//!
+//! The graph is synced and renamed into place first, then `CURRENT`, and
+//! only then the older graphs go. [`read_current`] takes anything it does
+//! not expect as "no graph". `restore` removes the whole directory: the
+//! graph can always be built again.
+
+use std::fs::{DirBuilder, File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail, ensure};
+use lanternfish_core::{Manifest, SkipRules};
+use lanternfish_index::snapshot;
+use lanternfish_server::release_refs::{NameRule, RefClass, classify};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::config::{Config, LogLevel};
+use crate::indexer::{FreeSpace, IndexerConfig, free_bytes, is_format_mismatch};
+use crate::log;
+
+/// The record of the graph in use.
+pub const CURRENT_FILE: &str = "CURRENT";
+/// `CURRENT` while it is written.
+const CURRENT_TMP: &str = "CURRENT.tmp";
+const LOCK_FILE: &str = "lock";
+const OUT_DIR: &str = "build";
+/// A larger `CURRENT` is not one of ours.
+const CURRENT_MAX_BYTES: u64 = 16 << 20;
+
+// ------------------------------------------------------------ the builder
+
+/// What bounds a build.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BuildLimits {
+    /// `deps.build_memory_mb`, in bytes: above it a build ends itself.
+    pub memory_bytes: u64,
+    /// `deps.release_files`: dependency files read in release branches,
+    /// per repository.
+    pub release_files: u64,
+    /// The configured content rules: what is not indexed is not read.
+    pub content: SkipRules,
+}
+
+/// The input of one build.
+#[derive(Debug)]
+pub struct BuildInput<'a> {
+    /// The manifest copy of the generation the build is for.
+    pub manifest: &'a Manifest,
+    /// An empty directory for the builder alone, removed after the build.
+    pub out_dir: &'a Path,
+    pub rule: &'a NameRule,
+    pub limits: &'a BuildLimits,
+    /// Set when the daemon stops: the builder returns soon after, with an
+    /// error. The daemon does not wait long for one that does not.
+    pub stop: &'a AtomicBool,
+}
+
+/// Reads the repositories of a manifest and writes a graph.
+pub trait GraphBuilder: Send {
+    /// Names the format of the finished file. A graph of another format is
+    /// not usable and is built again.
+    fn format(&self) -> &str;
+    /// Build into `out_dir` and return the finished file, a regular file
+    /// directly in it.
+    fn build(&self, input: &BuildInput<'_>) -> Result<PathBuf>;
+}
+
+// -------------------------------------------------------------- the files
+
+/// `CURRENT`: the graph in use and what it was built from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Current {
+    /// `graph-<n>.db`, in the same directory.
+    pub file: String,
+    /// Byte length of the graph.
+    pub len: u64,
+    /// BLAKE3 (hex) of the graph.
+    pub blake3: String,
+    /// A random id, new with every build.
+    pub id: String,
+    /// [`GraphBuilder::format`].
+    pub format: String,
+    /// [`NameRule::key`].
+    pub name_rule: String,
+    /// [`input_digest`].
+    pub input: String,
+}
+
+fn graph_name(n: u64) -> String {
+    format!("graph-{n}.db")
+}
+
+/// `<n>` of a name [`graph_name`] gives, and of no other name.
+fn graph_number(name: &str) -> Option<u64> {
+    let n = name
+        .strip_prefix("graph-")?
+        .strip_suffix(".db")?
+        .parse()
+        .ok()?;
+    (graph_name(n) == name).then_some(n)
+}
+
+fn is_hex(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The graph in use in `dir` (`data_dir/deps`), or `None`: `dir` is a real
+/// directory, `CURRENT` a regular file that parses, and it names a plain
+/// `graph-<n>.db` that is a regular file of the recorded length. Links are
+/// not followed. Everything else is "no graph", never an error. The hash is
+/// not checked here: whoever opens the graph does that.
+pub fn read_current(dir: &Path) -> Option<Current> {
+    if !std::fs::symlink_metadata(dir).ok()?.is_dir() {
+        return None;
+    }
+    // Not blocking, so that a FIFO in its place does not hold the reader.
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir.join(CURRENT_FILE))
+        .ok()?;
+    if !f.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = Vec::new();
+    f.take(CURRENT_MAX_BYTES + 1).read_to_end(&mut text).ok()?;
+    if text.len() as u64 > CURRENT_MAX_BYTES {
+        return None;
+    }
+    let c: Current = serde_json::from_slice(&text).ok()?;
+    graph_number(&c.file)?;
+    if !is_hex(&c.blake3, 64) || !is_hex(&c.input, 64) || !is_hex(&c.id, 32) {
+        return None;
+    }
+    let m = std::fs::symlink_metadata(dir.join(&c.file)).ok()?;
+    (m.is_file() && m.len() == c.len).then_some(c)
+}
+
+/// Digest of everything a graph depends on: per repository its id, mirror
+/// path and object format, the default and the release branches with their
+/// commits; and the content rules, the name rule and `release_files`. Any
+/// other branch or tag is not in it.
+pub fn input_digest(m: &Manifest, rule: &NameRule, limits: &BuildLimits) -> String {
+    let mut h = blake3::Hasher::new();
+    // Every field with its length, so that no two inputs read the same.
+    let mut feed = |b: &[u8]| {
+        h.update(&(b.len() as u64).to_le_bytes());
+        h.update(b);
+    };
+    feed(b"lanternfish-deps-input-1");
+    feed(limits.content.fingerprint().as_bytes());
+    feed(rule.key().as_bytes());
+    feed(&limits.release_files.to_le_bytes());
+    for r in &m.repos {
+        feed(b"repo");
+        feed(r.repo_id.as_bytes());
+        feed(r.mirror_path.as_os_str().as_encoded_bytes());
+        feed(r.hash_algo.as_str().as_bytes());
+        for f in &r.refs {
+            if let Some(class) = classify(&f.name, &r.default_branch, rule) {
+                feed(class.as_str().as_bytes());
+                feed(f.name.as_bytes());
+                feed(f.commit.as_bytes());
+            }
+        }
+    }
+    h.finalize().to_hex().to_string()
+}
+
+/// Default and release branches in `m`, for the log.
+fn count_refs(m: &Manifest, rule: &NameRule) -> (u64, u64) {
+    let (mut default, mut release) = (0, 0);
+    for r in &m.repos {
+        for f in &r.refs {
+            match classify(&f.name, &r.default_branch, rule) {
+                Some(RefClass::Default) => default += 1,
+                Some(RefClass::Release) => release += 1,
+                None => {}
+            }
+        }
+    }
+    (default, release)
+}
+
+/// Create `dir` for this user alone, or make an existing one so. A link or
+/// a file in its place is refused.
+fn private_dir(dir: &Path) -> Result<()> {
+    match DirBuilder::new().mode(0o700).create(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+            return Err(e).with_context(|| format!("creating {}", dir.display()));
+        }
+        _ => {}
+    }
+    let m = std::fs::symlink_metadata(dir).with_context(|| format!("reading {}", dir.display()))?;
+    ensure!(m.is_dir(), "{} is not a directory", dir.display());
+    if m.permissions().mode() & 0o7777 != 0o700 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("setting the mode of {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+/// Remove `p`, whatever it is; a link itself, never what it names. Nothing
+/// there is fine.
+pub(crate) fn remove_any(p: &Path) -> Result<()> {
+    let r = match std::fs::symlink_metadata(p) {
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(p),
+        Ok(_) => std::fs::remove_file(p),
+        Err(e) => Err(e),
+    };
+    match r {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("removing {}", p.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn sync_dir(dir: &Path) -> Result<()> {
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .with_context(|| format!("syncing {}", dir.display()))
+}
+
+/// The lock of a build, released when the file is closed. A second builder
+/// on the same directory is refused, never waited for.
+fn lock_build(dir: &Path) -> Result<File> {
+    let p = dir.join(LOCK_FILE);
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&p)
+        .with_context(|| format!("opening {}", p.display()))?;
+    match f.try_lock() {
+        Ok(()) => Ok(f),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            bail!("{} is held: another build is running", p.display())
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            Err(e).with_context(|| format!("locking {}", p.display()))
+        }
+    }
+}
+
+/// Every `graph-<n>.db` in `dir`.
+fn graph_files(dir: &Path) -> Result<Vec<u64>> {
+    let list = || format!("listing {}", dir.display());
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).with_context(list)? {
+        let name = e.with_context(list)?.file_name();
+        out.extend(name.to_str().and_then(graph_number));
+    }
+    Ok(out)
+}
+
+fn random_id() -> Result<String> {
+    use ring::rand::SecureRandom;
+    let mut b = [0u8; 16];
+    ring::rand::SystemRandom::new()
+        .fill(&mut b)
+        .map_err(|_| anyhow::anyhow!("the system random source failed"))?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+/// Put the finished file `built` (directly in `out`) in place as the
+/// graph of `dir`: the graph, then `CURRENT`, then the older graphs go.
+fn publish(
+    dir: &Path,
+    out: &Path,
+    built: &Path,
+    stop: &AtomicBool,
+    of: Current,
+) -> Result<Current> {
+    ensure!(
+        built.parent() == Some(out) && built.file_name().is_some(),
+        "the builder's file is not in its output directory"
+    );
+    let mut f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(built)
+        .context("opening the builder's file")?;
+    ensure!(
+        f.metadata()?.is_file(),
+        "the builder's file is not a regular file"
+    );
+    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    let mut hash = blake3::Hasher::new();
+    let mut len = 0u64;
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        ensure!(!stop.load(Ordering::SeqCst), "stopped");
+        let n = f.read(&mut buf).context("reading the builder's file")?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+        len += n as u64;
+    }
+    f.sync_all().context("syncing the graph")?;
+    drop(f);
+
+    // Above every number on disk, one a crash left without a `CURRENT`
+    // included.
+    let last = graph_files(dir)?.into_iter().max();
+    let n = last
+        .map_or(Some(1), |n| n.checked_add(1))
+        .context("no graph number is left")?;
+    let cur = Current {
+        file: graph_name(n),
+        len,
+        blake3: hash.finalize().to_hex().to_string(),
+        ..of
+    };
+    std::fs::rename(built, dir.join(&cur.file)).context("moving the graph into place")?;
+    sync_dir(dir)?;
+
+    let tmp = dir.join(CURRENT_TMP);
+    remove_any(&tmp)?;
+    let mut t = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .with_context(|| format!("creating {}", tmp.display()))?;
+    t.write_all(&serde_json::to_vec_pretty(&cur)?)
+        .and_then(|()| t.sync_all())
+        .with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, dir.join(CURRENT_FILE)).context("moving CURRENT into place")?;
+    // From here on the build has succeeded: what fails is only logged.
+    let tidy = sync_dir(dir).and_then(|()| {
+        for old in graph_files(dir)?.into_iter().filter(|o| *o != n) {
+            remove_any(&dir.join(graph_name(old)))?;
+        }
+        Ok(())
+    });
+    if let Err(e) = tidy {
+        log::event(
+            LogLevel::Warn,
+            "index",
+            "deps_cleanup_failed",
+            &[("error", Value::from(format!("{e:#}")))],
+        );
+    }
+    Ok(cur)
+}
+
+// -------------------------------------------------------------- one build
+
+/// The counters of the operator's `/metrics`: numbers only, no repository,
+/// branch or path.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DepsStatus {
+    pub builds_ok: u64,
+    pub builds_failed: u64,
+    /// Builds that were due and not started: too little free disk space.
+    pub builds_disk_floor: u64,
+    /// How long the last build took, failed or not.
+    pub last_build_s: Option<f64>,
+    /// When the graph in use was finished (Unix seconds).
+    pub last_success_unix_s: Option<u64>,
+    /// Length of the graph in use (0: no graph).
+    pub graph_bytes: u64,
+}
+
+/// What one wake-up did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    /// No generation is published yet.
+    NoGeneration,
+    /// The graph in use was built from this input.
+    Unchanged,
+    Built(Current),
+    /// The last graph stays.
+    Failed(String),
+    /// A build is due, and `index.disk_floor_gb` forbids it.
+    DiskFloor,
+    /// The daemon stops.
+    Stopped,
+}
+
+/// The builds of one `data_dir`.
+pub struct Host {
+    deps_dir: PathBuf,
+    index_dir: PathBuf,
+    rule: NameRule,
+    limits: BuildLimits,
+    disk_floor_bytes: u64,
+    free: Box<FreeSpace>,
+    builder: Box<dyn GraphBuilder>,
+}
+
+impl std::fmt::Debug for Host {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Host")
+            .field("deps_dir", &self.deps_dir)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Host {
+    pub fn new(cfg: &Config, builder: Box<dyn GraphBuilder>) -> Result<Host> {
+        Self::with_free_space(cfg, builder, Box::new(free_bytes))
+    }
+
+    /// [`Host::new`] with another measure of the free disk space.
+    pub fn with_free_space(
+        cfg: &Config,
+        builder: Box<dyn GraphBuilder>,
+        free: Box<FreeSpace>,
+    ) -> Result<Host> {
+        Ok(Host {
+            deps_dir: cfg.deps_dir(),
+            index_dir: cfg.index_dir(),
+            rule: cfg.deps.name_rule()?,
+            limits: BuildLimits {
+                memory_bytes: cfg.deps.build_memory_mb.saturating_mul(1 << 20),
+                release_files: cfg.deps.release_files,
+                content: cfg.content_rules()?,
+            },
+            disk_floor_bytes: IndexerConfig::from_config(cfg).disk_floor_bytes,
+            free,
+            builder,
+        })
+    }
+
+    /// The manifest copy of the published generation; `None` while there
+    /// is none, or none this version reads (the index role then publishes
+    /// a new one). Takes no lock, so that no index run finds one busy: a
+    /// copy that goes away under a newer generation is read again.
+    fn manifest(&self) -> Result<Option<Manifest>> {
+        let read = || -> Result<Option<Manifest>> {
+            let mut last = None;
+            loop {
+                let Some(rec) = snapshot::read_record(&self.index_dir)? else {
+                    return Ok(None);
+                };
+                match snapshot::read_manifest_copy(&self.index_dir, &rec) {
+                    Ok(m) => return Ok(m),
+                    Err(e) if last == Some(rec.generation) => return Err(e),
+                    Err(_) => last = Some(rec.generation),
+                }
+            }
+        };
+        match read() {
+            Err(e) if is_format_mismatch(&e) => Ok(None),
+            r => r.context("reading the published generation"),
+        }
+    }
+
+    /// One wake-up: build if a build is due. Never panics with the
+    /// builder.
+    pub fn run_once(&self, status: &Mutex<DepsStatus>, stop: &AtomicBool) -> Outcome {
+        let started = Instant::now();
+        let mut building = false;
+        let r = catch_unwind(AssertUnwindSafe(|| self.step(status, stop, &mut building)));
+        let out = match r {
+            Ok(Ok(o)) => o,
+            Ok(Err(_)) | Err(_) if stop.load(Ordering::SeqCst) => Outcome::Stopped,
+            Ok(Err(e)) => Outcome::Failed(format!("{e:#}")),
+            Err(_) => Outcome::Failed("the builder panicked".into()),
+        };
+        let took = started.elapsed();
+        let mut st = lock(status);
+        if building && out != Outcome::Stopped {
+            st.last_build_s = Some(took.as_secs_f64());
+        }
+        match &out {
+            Outcome::Built(c) => {
+                st.builds_ok += 1;
+                st.graph_bytes = c.len;
+                st.last_success_unix_s = unix_s(SystemTime::now());
+            }
+            Outcome::Failed(_) => st.builds_failed += 1,
+            Outcome::DiskFloor => st.builds_disk_floor += 1,
+            Outcome::NoGeneration | Outcome::Unchanged | Outcome::Stopped => {}
+        }
+        drop(st);
+        log_outcome(&out, took);
+        out
+    }
+
+    fn step(
+        &self,
+        status: &Mutex<DepsStatus>,
+        stop: &AtomicBool,
+        building: &mut bool,
+    ) -> Result<Outcome> {
+        let dir = &self.deps_dir;
+        let cur = read_current(dir);
+        {
+            let mut st = lock(status);
+            st.graph_bytes = cur.as_ref().map_or(0, |c| c.len);
+            // After a restart: when the graph found was finished.
+            if cur.is_some() && st.last_success_unix_s.is_none() {
+                st.last_success_unix_s = std::fs::symlink_metadata(dir.join(CURRENT_FILE))
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(unix_s);
+            }
+        }
+        let Some(manifest) = self.manifest()? else {
+            return Ok(Outcome::NoGeneration);
+        };
+        let input = input_digest(&manifest, &self.rule, &self.limits);
+        if cur.is_some_and(|c| c.input == input && c.format == self.builder.format()) {
+            return Ok(Outcome::Unchanged);
+        }
+        // As the index role: free space nobody can measure is too little.
+        let data_dir = dir.parent().context("deps/ has no parent")?;
+        if (self.free)(data_dir).is_none_or(|f| f < self.disk_floor_bytes) {
+            return Ok(Outcome::DiskFloor);
+        }
+        if stop.load(Ordering::SeqCst) {
+            return Ok(Outcome::Stopped);
+        }
+        private_dir(dir)?;
+        let _lock = lock_build(dir)?;
+        let out = dir.join(OUT_DIR);
+        remove_any(&out)?;
+        // Dropped before the lock, after a panic too.
+        let _clear = Clear(&out);
+        *building = true;
+        private_dir(&out)?;
+        let (default, release) = count_refs(&manifest, &self.rule);
+        log::event(
+            LogLevel::Info,
+            "index",
+            "deps_build_started",
+            &[
+                ("repos", Value::from(manifest.repos.len() as u64)),
+                ("default_branches", Value::from(default)),
+                ("release_branches", Value::from(release)),
+            ],
+        );
+        let built = self.builder.build(&BuildInput {
+            manifest: &manifest,
+            out_dir: &out,
+            rule: &self.rule,
+            limits: &self.limits,
+            stop,
+        })?;
+        let of = Current {
+            file: String::new(),
+            len: 0,
+            blake3: String::new(),
+            id: random_id()?,
+            format: self.builder.format().to_string(),
+            name_rule: self.rule.key(),
+            input,
+        };
+        publish(dir, &out, &built, stop, of).map(Outcome::Built)
+    }
+}
+
+/// Removes a builder's output directory when the build ends. What cannot be
+/// removed now, the next build removes.
+struct Clear<'a>(&'a Path);
+
+impl Drop for Clear<'_> {
+    fn drop(&mut self) {
+        let _ = remove_any(self.0);
+    }
+}
+
+fn unix_s(t: SystemTime) -> Option<u64> {
+    t.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn log_outcome(o: &Outcome, took: Duration) {
+    let ms = ("elapsed_ms", Value::from(took.as_millis() as u64));
+    match o {
+        Outcome::Built(c) => log::event(
+            LogLevel::Info,
+            "index",
+            "deps_built",
+            &[ms, ("bytes", Value::from(c.len))],
+        ),
+        Outcome::Failed(e) => log::event(
+            LogLevel::Error,
+            "index",
+            "deps_build_failed",
+            &[ms, ("error", Value::from(e.as_str()))],
+        ),
+        Outcome::DiskFloor => log::event(LogLevel::Error, "index", "deps_disk_floor", &[]),
+        Outcome::NoGeneration | Outcome::Unchanged | Outcome::Stopped => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_plain_graph_names_are_numbers() {
+        assert_eq!(graph_number("graph-1.db"), Some(1));
+        assert_eq!(graph_number(&graph_name(u64::MAX)), Some(u64::MAX));
+        for n in [
+            "graph-.db",
+            "graph-01.db",
+            "graph-+1.db",
+            "graph-1.db/",
+            "../graph-1.db",
+            "/graph-1.db",
+            "graph-1.db.tmp",
+            "graph-18446744073709551616.db",
+            "Graph-1.db",
+            "",
+        ] {
+            assert_eq!(graph_number(n), None, "{n}");
+        }
+    }
+}

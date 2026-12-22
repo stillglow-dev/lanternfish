@@ -1,0 +1,516 @@
+//! The background build of the dependency graph (`deps_build`): when a
+//! build is due, what it leaves in `data_dir/deps/`, and that nothing but a
+//! sound graph is ever taken for one. The builder here writes a small fixed
+//! file; the program has none.
+
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Result, bail};
+use lanternfish_core::{Engine, Manifest, RefEntry, fixtures};
+use lanternfish_daemon::config::Config;
+use lanternfish_daemon::deps_build::{
+    BuildInput, CURRENT_FILE, Current, DepsStatus, GraphBuilder, Host, Outcome, read_current,
+};
+use lanternfish_index::SpikeEngine;
+
+/// What the fixed builder writes.
+const GRAPH: &[u8] = b"a small fixed graph\n";
+
+/// How the fixed builder behaves.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Mode {
+    Ok,
+    Fail,
+    Panic,
+    /// Returns a link to the finished file.
+    Link,
+    /// Returns a file outside its output directory.
+    Outside,
+}
+
+/// Writes [`GRAPH`] and counts its builds.
+struct Fixed {
+    mode: Arc<Mutex<Mode>>,
+    builds: Arc<AtomicU64>,
+    format: &'static str,
+}
+
+impl GraphBuilder for Fixed {
+    fn format(&self) -> &str {
+        self.format
+    }
+
+    fn build(&self, input: &BuildInput<'_>) -> Result<PathBuf> {
+        self.builds.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(std::fs::read_dir(input.out_dir).unwrap().count(), 0);
+        let f = input.out_dir.join("out");
+        std::fs::write(&f, GRAPH).unwrap();
+        let mode = *self.mode.lock().unwrap();
+        match mode {
+            Mode::Ok => Ok(f),
+            Mode::Fail => bail!("this build fails"),
+            Mode::Panic => panic!("this build panics"),
+            Mode::Link => {
+                let l = input.out_dir.join("link");
+                symlink(&f, &l).unwrap();
+                Ok(l)
+            }
+            Mode::Outside => {
+                let o = input.out_dir.parent().unwrap().join("graph-77.db");
+                std::fs::rename(&f, &o).unwrap();
+                Ok(o)
+            }
+        }
+    }
+}
+
+struct Fx {
+    _tmp: tempfile::TempDir,
+    root: PathBuf,
+    manifest: Manifest,
+    mode: Arc<Mutex<Mode>>,
+    builds: Arc<AtomicU64>,
+    status: Mutex<DepsStatus>,
+}
+
+fn config(root: &Path, deps: &str) -> Config {
+    // Parsed only: `enabled = true` is refused by the program, and the host
+    // does not read it.
+    Config::parse(&format!(
+        r#"
+data_dir = "{}"
+[serve]
+listen = "127.0.0.1:0"
+[auth]
+mode = "static"
+static_tokens = "/nonexistent"
+[index]
+disk_floor_gb = 1
+[deps]
+{deps}
+"#,
+        root.join("data").display()
+    ))
+    .unwrap()
+}
+
+impl Fx {
+    /// The fixture repositories, nothing published yet.
+    fn new() -> Fx {
+        let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let root = tmp.path().to_path_buf();
+        let manifest = fixtures::build(&root.join("fixtures")).unwrap();
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        Fx {
+            _tmp: tmp,
+            root,
+            manifest,
+            mode: Arc::new(Mutex::new(Mode::Ok)),
+            builds: Arc::default(),
+            status: Mutex::default(),
+        }
+    }
+
+    /// Publish the manifest as the next generation.
+    fn publish(&self) {
+        SpikeEngine::legacy_d2()
+            .index(&self.manifest, &self.root.join("data/index"))
+            .unwrap();
+    }
+
+    /// "Push" to `branch` of the first repository: it points at another
+    /// commit of that repository than before, and a generation is published.
+    fn push(&mut self, branch: &str) {
+        let name = format!("refs/heads/{branch}");
+        let r = &mut self.manifest.repos[0];
+        let old = r.refs.iter().find(|f| f.name == name).cloned();
+        let to = r
+            .refs
+            .iter()
+            .find(|f| old.as_ref().is_none_or(|o| o.commit != f.commit))
+            .cloned()
+            .expect("another commit");
+        r.refs.retain(|f| f.name != name);
+        r.refs.push(RefEntry { name, ..to });
+        r.refs.sort_by(|a, b| a.name.cmp(&b.name));
+        self.publish();
+    }
+
+    fn builder(&self, format: &'static str) -> Box<Fixed> {
+        Box::new(Fixed {
+            mode: self.mode.clone(),
+            builds: self.builds.clone(),
+            format,
+        })
+    }
+
+    fn host(&self, deps: &str) -> Host {
+        self.host_with(deps, "test-1", u64::MAX)
+    }
+
+    fn host_with(&self, deps: &str, format: &'static str, free: u64) -> Host {
+        Host::with_free_space(
+            &config(&self.root, deps),
+            self.builder(format),
+            Box::new(move |_| Some(free)),
+        )
+        .unwrap()
+    }
+
+    fn wake(&self, h: &Host) -> Outcome {
+        h.run_once(&self.status, &AtomicBool::new(false))
+    }
+
+    fn dir(&self) -> PathBuf {
+        self.root.join("data/deps")
+    }
+
+    fn current(&self) -> Option<Current> {
+        read_current(&self.dir())
+    }
+
+    fn current_bytes(&self) -> Vec<u8> {
+        std::fs::read(self.dir().join(CURRENT_FILE)).unwrap()
+    }
+
+    fn builds(&self) -> u64 {
+        self.builds.load(Ordering::SeqCst)
+    }
+
+    /// The names in `deps/`.
+    fn files(&self) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(self.dir())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        v.sort();
+        v
+    }
+}
+
+fn mode_of(p: &Path) -> u32 {
+    std::fs::symlink_metadata(p).unwrap().permissions().mode() & 0o7777
+}
+
+#[test]
+fn a_published_generation_gives_a_current() {
+    let fx = Fx::new();
+    let h = fx.host("");
+    assert_eq!(fx.wake(&h), Outcome::NoGeneration);
+    assert!(!fx.dir().exists());
+    fx.publish();
+    let Outcome::Built(c) = fx.wake(&h) else {
+        panic!("not built");
+    };
+    assert_eq!(fx.current().as_ref(), Some(&c));
+    assert_eq!(c.file, "graph-1.db");
+    assert_eq!(c.len, GRAPH.len() as u64);
+    assert_eq!(c.blake3, blake3::hash(GRAPH).to_hex().to_string());
+    assert_eq!(
+        (c.format.as_str(), c.name_rule.as_str()),
+        ("test-1", "built-in-1")
+    );
+    assert_eq!(std::fs::read(fx.dir().join(&c.file)).unwrap(), GRAPH);
+    // Private, and nothing of the build is left.
+    assert_eq!(fx.files(), ["CURRENT", "graph-1.db", "lock"]);
+    assert_eq!(mode_of(&fx.dir()), 0o700);
+    for f in fx.files() {
+        assert_eq!(mode_of(&fx.dir().join(&f)), 0o600, "{f}");
+    }
+    let st = fx.status.lock().unwrap().clone();
+    assert_eq!(
+        (st.builds_ok, st.builds_failed, st.graph_bytes),
+        (1, 0, c.len)
+    );
+    assert!(st.last_build_s.is_some() && st.last_success_unix_s.is_some());
+
+    // A restart finds the graph and builds nothing.
+    let again = Fx {
+        status: Mutex::default(),
+        ..fx
+    };
+    assert_eq!(again.wake(&again.host("")), Outcome::Unchanged);
+    assert_eq!(again.builds(), 1);
+    let st = again.status.lock().unwrap().clone();
+    assert_eq!((st.builds_ok, st.graph_bytes), (0, c.len));
+    assert!(st.last_success_unix_s.is_some());
+}
+
+#[test]
+fn only_what_a_graph_depends_on_starts_a_build() {
+    let mut fx = Fx::new();
+    let h = fx.host("");
+    fx.publish();
+    assert!(matches!(fx.wake(&h), Outcome::Built(_)));
+    let first = fx.current().unwrap();
+    for _ in 0..2 {
+        fx.push("feature/x");
+        assert_eq!(fx.wake(&h), Outcome::Unchanged);
+    }
+    assert_eq!(fx.builds(), 1);
+    for n in 2..=3 {
+        fx.push("2.8");
+        assert!(matches!(fx.wake(&h), Outcome::Built(_)));
+        assert_eq!(fx.wake(&h), Outcome::Unchanged);
+        assert_eq!(fx.builds(), n);
+    }
+    let cur = fx.current().unwrap();
+    assert_ne!((&cur.id, &cur.input), (&first.id, &first.input));
+    // The older graphs are gone.
+    assert_eq!(fx.files(), ["CURRENT", "graph-3.db", "lock"]);
+
+    // Settings: each change is one build.
+    let mut n = 3;
+    for deps in [
+        "release_files = 7",
+        "release_files = 7\nrelease_names = []",
+        "release_files = 7\nrelease_names = [\"2.*\"]",
+    ] {
+        let h = fx.host(deps);
+        assert!(matches!(fx.wake(&h), Outcome::Built(_)), "{deps}");
+        assert_eq!(fx.wake(&h), Outcome::Unchanged, "{deps}");
+        n += 1;
+        assert_eq!(fx.builds(), n, "{deps}");
+    }
+    // The memory of a build changes no graph.
+    let last = "release_files = 7\nrelease_names = [\"2.*\"]";
+    let h = fx.host(&format!("{last}\nbuild_memory_mb = 600"));
+    assert_eq!(fx.wake(&h), Outcome::Unchanged);
+    // Another format is no usable graph.
+    let h = fx.host_with(last, "test-2", u64::MAX);
+    assert!(matches!(fx.wake(&h), Outcome::Built(_)));
+
+    // The default branch, a moved mirror, a repository that goes.
+    let def = fx.manifest.repos[0].default_branch.clone();
+    fx.push(def.strip_prefix("refs/heads/").unwrap());
+    assert!(matches!(fx.wake(&h), Outcome::Built(_)));
+    let moved = fx.root.join("fixtures-moved");
+    std::fs::rename(fx.root.join("fixtures"), &moved).unwrap();
+    for r in &mut fx.manifest.repos {
+        let rel = r
+            .mirror_path
+            .strip_prefix(fx.root.join("fixtures"))
+            .unwrap();
+        r.mirror_path = moved.join(rel);
+    }
+    fx.publish();
+    assert!(matches!(fx.wake(&h), Outcome::Built(_)));
+    fx.manifest.repos.pop();
+    fx.publish();
+    assert!(matches!(fx.wake(&h), Outcome::Built(_)));
+    assert_eq!(fx.wake(&h), Outcome::Unchanged);
+}
+
+#[test]
+fn a_failed_build_leaves_the_graph_as_it_is() {
+    let mut fx = Fx::new();
+    let h = fx.host("");
+    fx.publish();
+    assert!(matches!(fx.wake(&h), Outcome::Built(_)));
+    let before = fx.current_bytes();
+    fx.push("2.8");
+    let mut failed = 0;
+    for m in [Mode::Fail, Mode::Panic, Mode::Link, Mode::Outside] {
+        *fx.mode.lock().unwrap() = m;
+        let out = fx.wake(&h);
+        assert!(matches!(out, Outcome::Failed(_)), "{m:?}: {out:?}");
+        failed += 1;
+        assert_eq!(fx.current_bytes(), before, "{m:?}");
+        assert_eq!(std::fs::read(fx.dir().join("graph-1.db")).unwrap(), GRAPH);
+        assert!(!fx.dir().join("build").exists(), "{m:?}");
+        assert_eq!(fx.status.lock().unwrap().builds_failed, failed);
+    }
+    assert_eq!(fx.status.lock().unwrap().builds_ok, 1);
+    // The next build works, above every number in the directory.
+    *fx.mode.lock().unwrap() = Mode::Ok;
+    assert!(matches!(fx.wake(&h), Outcome::Built(_)));
+    assert_eq!(fx.files(), ["CURRENT", "graph-78.db", "lock"]);
+}
+
+/// A stop during a build is no failure and publishes nothing.
+#[test]
+fn a_build_that_is_stopped_publishes_nothing() {
+    struct Stops(Arc<AtomicBool>);
+    impl GraphBuilder for Stops {
+        fn format(&self) -> &str {
+            "test-1"
+        }
+        fn build(&self, input: &BuildInput<'_>) -> Result<PathBuf> {
+            self.0.store(true, Ordering::SeqCst);
+            assert!(input.stop.load(Ordering::SeqCst), "the same flag");
+            let f = input.out_dir.join("out");
+            std::fs::write(&f, GRAPH)?;
+            Ok(f)
+        }
+    }
+    let fx = Fx::new();
+    fx.publish();
+    let stop = Arc::new(AtomicBool::new(false));
+    let h = Host::with_free_space(
+        &config(&fx.root, ""),
+        Box::new(Stops(stop.clone())),
+        Box::new(|_| Some(u64::MAX)),
+    )
+    .unwrap();
+    assert_eq!(h.run_once(&fx.status, &stop), Outcome::Stopped);
+    assert_eq!(fx.current(), None);
+    let st = fx.status.lock().unwrap().clone();
+    assert_eq!((st.builds_ok, st.builds_failed), (0, 0));
+}
+
+#[test]
+fn no_build_under_the_disk_floor() {
+    let fx = Fx::new();
+    fx.publish();
+    let h = fx.host_with("", "test-1", (1 << 30) - 1);
+    assert_eq!(fx.wake(&h), Outcome::DiskFloor);
+    assert_eq!(fx.builds(), 0);
+    let st = fx.status.lock().unwrap().clone();
+    assert_eq!((st.builds_disk_floor, st.builds_failed), (1, 0));
+    assert!(matches!(
+        fx.wake(&fx.host_with("", "test-1", 1 << 30)),
+        Outcome::Built(_)
+    ));
+    // Nothing is due: the disk is not even asked for.
+    assert_eq!(fx.wake(&h), Outcome::Unchanged);
+}
+
+/// Anything but a sound `CURRENT` and graph is "no graph": it is built
+/// again, and nothing outside the directory is touched.
+#[test]
+fn what_is_not_a_sound_graph_is_no_graph() {
+    let fx = Fx::new();
+    let h = fx.host("");
+    fx.publish();
+    assert!(matches!(fx.wake(&h), Outcome::Built(_)));
+    let current = fx.dir().join(CURRENT_FILE);
+    let elsewhere = fx.root.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let edit = |f: &dyn Fn(&mut serde_json::Value)| {
+        let mut v = serde_json::from_slice(&std::fs::read(&current).unwrap()).unwrap();
+        f(&mut v);
+        std::fs::write(&current, v.to_string()).unwrap();
+    };
+    let graph = || fx.dir().join(fx.current().unwrap().file);
+    let cases: Vec<(&str, Box<dyn Fn() + '_>)> = vec![
+        (
+            "a cut graph",
+            Box::new(|| {
+                std::fs::write(graph(), &GRAPH[..5]).unwrap();
+            }),
+        ),
+        (
+            "no graph file",
+            Box::new(|| std::fs::remove_file(graph()).unwrap()),
+        ),
+        (
+            "a link in place of the graph",
+            Box::new(|| {
+                let g = graph();
+                std::fs::rename(&g, elsewhere.join("graph")).unwrap();
+                symlink(elsewhere.join("graph"), g).unwrap();
+            }),
+        ),
+        (
+            "a directory in place of the graph",
+            Box::new(|| {
+                let g = graph();
+                std::fs::remove_file(&g).unwrap();
+                std::fs::create_dir(g).unwrap();
+            }),
+        ),
+        (
+            "a cut CURRENT",
+            Box::new(|| {
+                let b = std::fs::read(&current).unwrap();
+                std::fs::write(&current, &b[..b.len() / 2]).unwrap();
+            }),
+        ),
+        (
+            "an empty CURRENT",
+            Box::new(|| std::fs::write(&current, "").unwrap()),
+        ),
+        (
+            "no CURRENT",
+            Box::new(|| std::fs::remove_file(&current).unwrap()),
+        ),
+        (
+            "a link in place of CURRENT",
+            Box::new(|| {
+                std::fs::rename(&current, elsewhere.join("CURRENT")).unwrap();
+                symlink(elsewhere.join("CURRENT"), &current).unwrap();
+            }),
+        ),
+        (
+            "a path in CURRENT",
+            Box::new(|| {
+                std::fs::write(elsewhere.join("graph-1.db"), GRAPH).unwrap();
+                edit(&|v| v["file"] = "../../elsewhere/graph-1.db".into());
+            }),
+        ),
+        (
+            "another name in CURRENT",
+            Box::new(|| {
+                std::fs::write(fx.dir().join("other.db"), GRAPH).unwrap();
+                edit(&|v| v["file"] = "other.db".into());
+            }),
+        ),
+        (
+            "another length",
+            Box::new(|| edit(&|v| v["len"] = 3.into())),
+        ),
+        (
+            "a bad hash",
+            Box::new(|| edit(&|v| v["blake3"] = "xyz".into())),
+        ),
+        (
+            "an unknown field",
+            Box::new(|| edit(&|v| v["more"] = 1.into())),
+        ),
+        (
+            "a link in place of deps/",
+            Box::new(|| {
+                std::fs::rename(fx.dir(), elsewhere.join("deps")).unwrap();
+                symlink(elsewhere.join("deps"), fx.dir()).unwrap();
+            }),
+        ),
+    ];
+    let n = cases.len();
+    for (i, (what, damage)) in cases.into_iter().enumerate() {
+        assert!(fx.current().is_some(), "{what}: sound before");
+        damage();
+        assert_eq!(fx.current(), None, "{what}");
+        let out = fx.wake(&h);
+        if i + 1 == n {
+            // A link to another directory is not written through.
+            assert!(matches!(out, Outcome::Failed(_)), "{what}: {out:?}");
+        } else {
+            assert!(matches!(out, Outcome::Built(_)), "{what}: {out:?}");
+        }
+    }
+    // What the links named is untouched.
+    assert_eq!(std::fs::read(elsewhere.join("graph")).unwrap(), GRAPH);
+    assert!(elsewhere.join("CURRENT").is_file());
+}
+
+/// A build holds the lock file; a second one is refused.
+#[test]
+fn one_build_at_a_time_per_directory() {
+    let mut fx = Fx::new();
+    let h = fx.host("");
+    fx.publish();
+    assert!(matches!(fx.wake(&h), Outcome::Built(_)));
+    let other = std::fs::File::open(fx.dir().join("lock")).unwrap();
+    other.try_lock().unwrap();
+    fx.push("2.8");
+    let Outcome::Failed(e) = fx.wake(&h) else {
+        panic!("built under another's lock");
+    };
+    assert!(e.contains("another build is running"), "{e}");
+    assert_eq!(fx.builds(), 1);
+    drop(other);
+    assert!(matches!(fx.wake(&h), Outcome::Built(_)));
+}
