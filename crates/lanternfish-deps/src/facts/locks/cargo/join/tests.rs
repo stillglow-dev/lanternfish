@@ -1,0 +1,549 @@
+//! Tests of the join of `Cargo.toml` files and `Cargo.lock`: one per rule.
+
+use super::*;
+use crate::facts::locks::tests::{Joined, join};
+
+const STALE: &str = "partial stale_lockfile";
+const NO_ENTRY: &str = "not_read stale_lockfile";
+const NOT_COMPARED: &str = "partial declaration_not_compared";
+
+const INDEX: &str = "registry+https://registry.example/index";
+
+/// `name version source`, and what it depends on.
+type Package<'p> = (&'p str, &'p [&'p str]);
+
+/// A version 4 file with these packages.
+fn lock(packages: &[Package<'_>]) -> String {
+    format!("version = 4\n{}", unversioned(packages))
+}
+
+fn unversioned(packages: &[Package<'_>]) -> String {
+    let mut out = String::new();
+    for (id, deps) in packages {
+        let mut id = id.splitn(3, ' ');
+        out += &format!(
+            "\n[[package]]\nname = \"{}\"\nversion = \"{}\"\n",
+            id.next().unwrap(),
+            id.next().unwrap()
+        );
+        if let Some(source) = id.next() {
+            out += &format!("source = \"{source}\"\n");
+        }
+        if !deps.is_empty() {
+            out += &format!("dependencies = {deps:?}\n");
+        }
+    }
+    out
+}
+
+/// A lone package `app` with this text after its `[package]` table.
+fn app(rest: &str) -> String {
+    format!("[package]\nname = \"app\"\nversion = \"0.1.0\"\n{rest}\n")
+}
+
+fn pair(manifest: &str, lock: &str) -> Joined {
+    join(&[("Cargo.toml", manifest), ("Cargo.lock", lock)])
+}
+
+/// The state of `app` with these dependencies, when the lockfile lists the
+/// packages of `locked` under it.
+fn state(dependencies: &str, locked: &[&str]) -> String {
+    let names: Vec<String> = locked
+        .iter()
+        .map(|p| p.splitn(3, ' ').take(2).collect::<Vec<_>>().join(" "))
+        .collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut packages: Vec<Package<'_>> = vec![("app 0.1.0", &names)];
+    packages.extend(locked.iter().map(|p| (*p, &[][..])));
+    pair(
+        &app(&format!("[dependencies]\n{dependencies}")),
+        &lock(&packages),
+    )
+    .state("Cargo.toml")
+}
+
+fn registry(package: &str) -> String {
+    format!("{package} {INDEX}")
+}
+
+#[test]
+fn a_healthy_workspace_is_read_and_starts_at_its_own_entries() {
+    let a = registry("a 1.2.0");
+    let build = registry("build_tool 0.3.1");
+    let got = join(&[
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/*\"]\n[workspace.dependencies]\n\
+             a = \"1\"\nlib = { path = \"crates/lib\", version = \"0.1\" }\n",
+        ),
+        (
+            "crates/app/Cargo.toml",
+            "[package]\nname = \"app\"\nversion.workspace = true\n[dependencies]\n\
+             a.workspace = true\nlib.workspace = true\n\
+             [target.'cfg(unix)'.build-dependencies]\nbuild_tool = \"0.3\"\n",
+        ),
+        (
+            "crates/lib/Cargo.toml",
+            "[package]\nname = \"lib\"\nversion = \"0.1.0\"\n[dev-dependencies]\n\
+             a = \"1.1\"\nlib = { path = \".\", features = [\"x\"] }\n",
+        ),
+        (
+            "Cargo.lock",
+            &lock(&[
+                (&a, &[]),
+                ("app 0.1.0", &["a", "build_tool", "lib"]),
+                (&build, &[]),
+                ("lib 0.1.0", &["a"]),
+            ]),
+        ),
+    ]);
+    for (manifest, starts) in [
+        ("Cargo.toml", vec![]),
+        ("crates/app/Cargo.toml", vec!["app@0.1.0 Own".to_string()]),
+        ("crates/lib/Cargo.toml", vec!["lib@0.1.0 Own".to_string()]),
+    ] {
+        assert_eq!(got.lockfile(manifest), "Cargo.lock");
+        assert_eq!(got.state(manifest), "read", "{manifest}");
+        assert_eq!(got.starts(manifest), starts);
+    }
+    assert_eq!(got.0.locks.len(), 1);
+}
+
+#[test]
+fn a_module_without_an_entry_is_not_read() {
+    let a = registry("a 1.2.0");
+    let entry = (&a[..], &[][..]);
+    let manifest = app("[dependencies]\na = \"1\"");
+    let without = lock(&[entry, ("other 0.1.0", &["a"])]);
+    let got = pair(&manifest, &without);
+    assert_eq!(got.state("Cargo.toml"), NO_ENTRY);
+    assert!(got.starts("Cargo.toml").is_empty());
+    // A package of a registry with the same name is not the module.
+    let published = lock(&[entry, (&registry("app 0.1.0"), &["a"])]);
+    assert_eq!(pair(&manifest, &published).state("Cargo.toml"), NO_ENTRY);
+    // One that declares nothing needs nothing.
+    assert_eq!(pair(&app(""), &without).state("Cargo.toml"), "read");
+    // Only its own version has moved: what it needs is all there.
+    let moved = lock(&[entry, ("app 0.0.9", &["a"])]);
+    let got = pair(&manifest, &moved);
+    assert_eq!(got.state("Cargo.toml"), "read");
+    assert_eq!(got.starts("Cargo.toml"), ["app@0.0.9 Own"]);
+}
+
+#[test]
+fn a_new_declaration_is_stale() {
+    let a = registry("a 1.2.0");
+    assert_eq!(state("a = \"1\"", &[&a]), "read");
+    assert_eq!(state("a = \"1\"\nb = \"1\"", &[&a]), STALE);
+    // In the file, but not under this module.
+    let b = registry("b 1.0.0");
+    let text = lock(&[("app 0.1.0", &["a"]), (&a, &["b"]), (&b, &[])]);
+    for section in [
+        "dependencies",
+        "dev-dependencies",
+        "build-dependencies",
+        "target.'cfg(windows)'.dependencies",
+    ] {
+        let manifest = app(&format!(
+            "[dependencies]\na = \"1\"\n[{section}]\nb = \"1\"\n"
+        ));
+        if section != "dependencies" {
+            assert_eq!(pair(&manifest, &text).state("Cargo.toml"), STALE);
+        }
+    }
+}
+
+#[test]
+fn a_range_that_moved_is_stale() {
+    let a = registry("a 1.2.0+build.5");
+    let pre = registry("a 2.0.0-rc.1");
+    for (range, package, want) in [
+        ("1.2", &a, "read"),
+        ("=1.2.0", &a, "read"),
+        ("*", &a, "read"),
+        (">=1, <2", &a, "read"),
+        ("1.3", &a, STALE),
+        ("2", &a, STALE),
+        ("0.1", &a, STALE),
+        ("1", &pre, STALE),
+        ("2", &pre, STALE),
+        ("2.0.0-rc.0", &pre, "read"),
+    ] {
+        let got = state(&format!("a = \"{range}\""), &[package]);
+        assert_eq!(got, want, "{range} for {package}");
+    }
+    assert_eq!(state("a = \"no range\"", &[&a]), NOT_COMPARED);
+}
+
+#[test]
+fn a_crate_used_at_two_versions_needs_both() {
+    let (one, two) = (registry("a 1.2.0"), registry("a 2.1.0"));
+    let deps =
+        |x: &str, y: &str| format!("a = \"{x}\"\na2 = {{ package = \"a\", version = \"{y}\" }}");
+    let locked = [&one[..], &two[..]];
+    assert_eq!(state(&deps("1", "2"), &locked), "read");
+    assert_eq!(state(&deps("1", "3"), &locked), STALE);
+    assert_eq!(state(&deps("0.9", "2"), &locked), STALE);
+}
+
+#[test]
+fn a_rename_goes_by_the_crates_own_name() {
+    let a = registry("real_name 1.2.0");
+    let direct = "x = { package = \"real-name\", version = \"1\" }";
+    assert_eq!(state(direct, &[&a]), "read");
+    let text = lock(&[("app 0.1.0", &["real_name"]), (&a, &[])]);
+    let inherited = |package: &str| {
+        let manifest = app(&format!(
+            "[workspace]\n[workspace.dependencies]\n\
+             x = {{ package = \"{package}\", version = \"1\" }}\n[dependencies]\nx.workspace = true"
+        ));
+        pair(&manifest, &text).state("Cargo.toml")
+    };
+    assert_eq!(inherited("real_name"), "read");
+    assert_eq!(inherited("x"), STALE);
+}
+
+#[test]
+fn a_source_that_changed_its_kind_is_stale() {
+    let registry = registry("a 1.2.0");
+    let git = "a 1.2.0 git+https://host.example/a#0123";
+    let path = "a 1.2.0";
+    for (spec, fits) in [
+        ("\"1\"", &registry[..]),
+        ("{ git = \"https://host.example/a\" }", git),
+        ("{ path = \"a\" }", path),
+        ("{ path = \"a\", version = \"9\" }", path),
+    ] {
+        for locked in [&registry[..], git, path] {
+            let want = if locked == fits { "read" } else { STALE };
+            let got = state(&format!("a = {spec}"), &[locked]);
+            assert_eq!(got, want, "{spec} with {locked}");
+        }
+    }
+}
+
+#[test]
+fn a_git_source_is_compared_as_cargo_does() {
+    for (spec, source, want) in [
+        (
+            "https://host.example/o/a",
+            "https://host.example/o/a",
+            "read",
+        ),
+        (
+            "https://host.example/o/a/",
+            "https://host.example/o/a",
+            "read",
+        ),
+        (
+            "https://host.example/o/a.git",
+            "https://host.example/o/a",
+            "read",
+        ),
+        (
+            "https://HOST.example/o/a",
+            "https://host.example/o/a",
+            "read",
+        ),
+        (
+            "https://host.example/O/a",
+            "https://host.example/o/a",
+            STALE,
+        ),
+        (
+            "https://host.example/o/b",
+            "https://host.example/o/a",
+            STALE,
+        ),
+        (
+            "ssh://git@host.example/o/a",
+            "https://host.example/o/a",
+            STALE,
+        ),
+        (
+            "https://host.example:1/o/a",
+            "https://host.example:2/o/a",
+            STALE,
+        ),
+        // GitHub does not tell upper from lower case.
+        (
+            "http://github.com/O/A.git",
+            "https://github.com/o/a",
+            "read",
+        ),
+        ("https://github.com/o/b", "https://github.com/o/a", STALE),
+    ] {
+        let got = state(
+            &format!("a = {{ git = \"{spec}\" }}"),
+            &[&format!("a 1.0.0 git+{source}#0123")],
+        );
+        assert_eq!(got, want, "{spec} with {source}");
+    }
+}
+
+#[test]
+fn a_branch_a_tag_or_a_commit_that_changed_is_stale() {
+    let url = "https://host.example/a";
+    let all = [
+        ("", ""),
+        (", branch = \"main\"", "?branch=main"),
+        (", branch = \"dev/x\"", "?branch=dev%2Fx"),
+        (", tag = \"main\"", "?tag=main"),
+        (", tag = \"v1\"", "?tag=v1"),
+        (", rev = \"0123\"", "?rev=0123"),
+    ];
+    for (spec, ours) in all {
+        for (_, theirs) in all {
+            let got = state(
+                &format!("a = {{ git = \"{url}\"{spec} }}"),
+                &[&format!("a 1.0.0 git+{url}{theirs}#0123456")],
+            );
+            let want = if ours == theirs { "read" } else { STALE };
+            assert_eq!(got, want, "{spec} with {theirs}");
+        }
+    }
+    // Before version 4 the name was written as it is.
+    let plain = format!("a 1.0.0 git+{url}?branch=dev/x#0123456");
+    let spec = format!("a = {{ git = \"{url}\", branch = \"dev/x\" }}");
+    assert_eq!(state(&spec, &[&plain]), "read");
+    // A range is checked as well.
+    let spec = format!("a = {{ git = \"{url}\", version = \"2\" }}");
+    assert_eq!(
+        state(&spec, &[&format!("a 1.0.0 git+{url}#0123456")]),
+        STALE
+    );
+}
+
+#[test]
+fn the_master_branch_equals_none_only_without_a_version_field() {
+    let url = "https://host.example/a";
+    for (spec, source) in [("", "?branch=master"), (", branch = \"master\"", "")] {
+        let manifest = app(&format!("[dependencies]\na = {{ git = \"{url}\"{spec} }}"));
+        let package = format!("a 1.0.0 git+{url}{source}#0123");
+        let packages: [Package<'_>; 2] = [("app 0.1.0", &["a"]), (&package, &[])];
+        let state = |text: &str| pair(&manifest, text).state("Cargo.toml");
+        assert_eq!(state(&unversioned(&packages)), "read", "{spec}");
+        assert_eq!(state(&lock(&packages)), STALE, "{spec}");
+    }
+}
+
+#[test]
+fn a_patched_crate_can_come_from_anywhere() {
+    let text = lock(&[("app 0.1.0", &["a"]), ("a 1.2.0", &[])]);
+    for (patch, want) in [
+        ("", STALE),
+        ("[patch.crates-io]\na = { path = \"a\" }", "read"),
+        (
+            "[patch.\"https://host.example/x\"]\ny = { package = \"a\", path = \"a\" }",
+            "read",
+        ),
+        ("[patch.crates-io]\nb = { path = \"a\" }", STALE),
+        ("[replace]\n\"a:1.2.0\" = { path = \"a\" }", "read"),
+        (
+            "[replace]\n\"https://host.example/index#a@1.2.0\" = { path = \"a\" }",
+            "read",
+        ),
+    ] {
+        let of = |range: &str| {
+            let manifest = app(&format!("[dependencies]\na = \"{range}\"\n{patch}"));
+            pair(&manifest, &text).state("Cargo.toml")
+        };
+        assert_eq!(of("1"), want, "{patch}");
+        // It still has to be the version asked for.
+        assert_eq!(of("2"), STALE, "{patch}");
+    }
+}
+
+#[test]
+fn the_crate_itself_for_its_tests_is_no_dependency() {
+    let text = lock(&[("app 0.1.0", &[])]);
+    let own = app("[dev-dependencies]\napp = { path = \".\", features = [\"x\"] }");
+    assert_eq!(pair(&own, &text).state("Cargo.toml"), "read");
+    let other = app("[dev-dependencies]\napp = { path = \"app\" }");
+    assert_eq!(pair(&other, &text).state("Cargo.toml"), STALE);
+    // Only for its tests.
+    let normal = app("[dependencies]\napp = { path = \".\" }");
+    assert_eq!(pair(&normal, &text).state("Cargo.toml"), STALE);
+    // An inherited path starts at the workspace.
+    let got = join(&[
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"app\"]\n[workspace.dependencies]\napp = { path = \"app\" }\n",
+        ),
+        (
+            "app/Cargo.toml",
+            &app("[dev-dependencies]\napp.workspace = true"),
+        ),
+        ("Cargo.lock", &text),
+    ]);
+    assert_eq!(got.state("app/Cargo.toml"), "read");
+}
+
+#[test]
+fn what_a_field_should_not_hold_is_not_compared() {
+    let a = registry("a 1.2.0");
+    for spec in [
+        "{ version = 1 }",
+        "{ version = \"1\", package = 7 }",
+        "{ version = \"1\", git = true }",
+        "{ version = \"1\", workspace = \"yes\" }",
+    ] {
+        assert_eq!(state(&format!("a = {spec}"), &[&a]), NOT_COMPARED, "{spec}");
+    }
+    // Also in what a member inherits.
+    let inherited = app(
+        "[workspace]\n[workspace.dependencies]\na = { version = 1 }\n\
+         [dependencies]\na.workspace = true",
+    );
+    let text = lock(&[("app 0.1.0", &["a"]), (&a, &[])]);
+    assert_eq!(pair(&inherited, &text).state("Cargo.toml"), NOT_COMPARED);
+}
+
+#[test]
+fn a_manifest_that_was_not_read_in_full_says_so_first() {
+    let a = registry("a 1.2.0");
+    let text = lock(&[("app 0.1.0", &["a"]), (&a, &[])]);
+    for rest in [
+        "[dependencies]\na = \"1\"\nb = 7",
+        "[dependencies]\na.workspace = true",
+        "dependencies = 7",
+        "target = 7",
+        "[target]\nx = 7",
+        "[target.x]\ndev-dependencies = \"a\"",
+    ] {
+        // Keys of the `[package]` table are not the manifest's.
+        let manifest = match rest.split_once(" = 7") {
+            Some((k @ ("dependencies" | "target"), _)) => format!("{k} = 7\n{}", app("")),
+            _ => app(rest),
+        };
+        assert_eq!(
+            pair(&manifest, &text).state("Cargo.toml"),
+            "partial manifest_not_read",
+            "{rest}"
+        );
+    }
+}
+
+#[test]
+fn a_lockfile_that_is_not_read_says_nothing_of_its_modules() {
+    let manifest = app("[dependencies]\na = \"1\"");
+    for text in ["version = 9\n", "[[package\n", ""] {
+        let got = pair(&manifest, text);
+        assert_eq!(got.state("Cargo.toml"), "not_read", "{text:?}");
+        assert_eq!(pair(&app(""), text).state("Cargo.toml"), "read");
+        assert_eq!(got.0.locks.len(), 1);
+    }
+}
+
+#[test]
+fn a_file_cut_after_a_line_is_noticed() {
+    // Whatever is cut off, either the module's own entry is gone, or one of
+    // its dependencies, or the file is not read in full.
+    let a = registry("a 1.2.0");
+    let b = registry("b 1.0.0");
+    let text = lock(&[(&a, &["b"]), ("app 0.1.0", &["a", "b"]), (&b, &[])]);
+    let manifest = app("[dependencies]\na = \"1\"\nb = \"1\"");
+    assert_eq!(pair(&manifest, &text).state("Cargo.toml"), "read");
+    let source_of_b = text.trim_end().rfind('\n').unwrap() + 1;
+    let mut cuts = 0;
+    for (at, _) in text.match_indices('\n') {
+        let cut = &text[..at + 1];
+        if cut.len() == text.len() {
+            continue;
+        }
+        cuts += 1;
+        let got = pair(&manifest, cut).state("Cargo.toml");
+        assert_ne!(got, "read", "{cut}");
+    }
+    assert!(cuts > 10 && source_of_b < text.len());
+}
+
+#[test]
+fn every_lockfile_has_an_occurrence() {
+    let a = registry("a 1.2.0");
+    let text = lock(&[("app 0.1.0", &["a"]), (&a, &[])]);
+    let manifest = app("[dependencies]\na = \"1\"");
+    let got = join(&[
+        ("orphan/Cargo.lock", &text),
+        ("alone/Cargo.toml", &manifest),
+        ("x/Cargo.toml", &manifest),
+        ("x/Cargo.lock", &text),
+    ]);
+    let paths: Vec<_> = got.0.locks.iter().map(|l| l.path.as_str()).collect();
+    assert_eq!(paths, ["orphan/Cargo.lock", "x/Cargo.lock"]);
+    assert_eq!(got.lockfile("alone/Cargo.toml"), "none");
+    assert_eq!(got.lockfile("x/Cargo.toml"), "x/Cargo.lock");
+    assert_eq!(got.state("x/Cargo.toml"), "read");
+}
+
+#[test]
+fn no_address_is_kept() {
+    let url = "https://user:secret@host.example/secret/a";
+    let manifest = app(&format!("[dependencies]\na = {{ git = \"{url}\" }}"));
+    let package = format!("a 1.0.0 git+{url}?rev=secret#0123");
+    let got = pair(&manifest, &lock(&[("app 0.1.0", &["a"]), (&package, &[])]));
+    assert_eq!(got.state("Cargo.toml"), STALE);
+    assert!(!format!("{:?}", got.0.locks).contains("secret"));
+}
+
+#[test]
+fn a_crate_at_too_many_versions_is_not_compared() {
+    let at = |n: usize| {
+        let all: Vec<String> = (0..n).map(|i| registry(&format!("a 1.0.{i}"))).collect();
+        let all: Vec<&str> = all.iter().map(String::as_str).collect();
+        state("a = \"=1.0.0\"", &all)
+    };
+    let cap = LockCaps::DEFAULT.candidates;
+    assert_eq!(at(cap), "read");
+    assert_eq!(at(cap + 1), NOT_COMPARED);
+}
+
+#[test]
+fn a_module_with_too_many_namesakes_has_no_entry() {
+    let at = |n: usize| {
+        let all: Vec<String> = (0..n).map(|i| format!("app 0.{}.0", i + 1)).collect();
+        let packages: Vec<Package<'_>> = all.iter().map(|p| (p.as_str(), &[][..])).collect();
+        let manifest = app("[build-dependencies]\napp2 = \"1\"");
+        pair(&manifest, &lock(&packages)).state("Cargo.toml")
+    };
+    let cap = LockCaps::DEFAULT.candidates;
+    // It is found, and lacks what the manifest declares.
+    assert_eq!(at(cap), STALE);
+    assert_eq!(at(cap + 1), NO_ENTRY);
+}
+
+#[test]
+fn without_edges_nothing_is_compared() {
+    let a = registry("a 1.2.0");
+    let file = SourceFile {
+        path: "Cargo.lock".into(),
+        blob_oid: "b1".into(),
+        kind: crate::parser::FileKind::Lockfile,
+        bytes: lock(&[("app 0.1.0", &["a"]), (&a, &[])]).into_bytes(),
+    };
+    let state = |edges| {
+        let caps = LockCaps {
+            edges,
+            ..LockCaps::DEFAULT
+        };
+        let module = Manifest {
+            module: ModuleIdx(0),
+            package: Some("app"),
+            version: Some("0.1.0".into()),
+            in_full: true,
+            declared: vec![Declared {
+                name: "a",
+                wants: Wants::Crate {
+                    range: Some("1"),
+                    from: Some(From::Registry),
+                },
+            }],
+        };
+        occurrence(&file, &[module], &Limits::DEFAULT, &caps).modules[0].state
+    };
+    assert_eq!(state(1), StartsState::Read);
+    assert_eq!(
+        state(0).reason().map(|r| r.as_str()),
+        Some("declaration_not_compared")
+    );
+}

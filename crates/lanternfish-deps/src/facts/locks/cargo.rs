@@ -6,6 +6,7 @@
 //! needed to tell the target from the others. The file does not say what
 //! kind of dependency an edge is, nor for which platform or feature.
 
+pub mod join;
 #[cfg(test)]
 mod tests;
 
@@ -13,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::{
     EdgeKind, EntrySource, LockCaps, LockDraft, LockEdge, LockEntry, LockFormat, LockGraph,
-    LockReason, flag,
+    LockReason, LockState, flag,
 };
 use crate::gomod_cargo::toml::{self, Table, Value};
 use crate::model::{Ecosystem, name_error, normalize_name};
@@ -25,23 +26,75 @@ const HEADERS: [&str; 4] = ["[[package]]", "[root]", "[metadata]", "[[patch.unus
 
 /// Read one lockfile. A version without a fixture in the tests is not read.
 pub fn read(bytes: &[u8], limits: &Limits, caps: &LockCaps) -> LockGraph {
+    read_beside(bytes, limits, caps, |_, _| ()).0
+}
+
+/// What the file states and a graph does not hold, because it is an address.
+/// It lives as long as the text and is never stored.
+struct Beside<'t> {
+    /// `source` of each entry as written.
+    sources: Vec<Option<&'t str>>,
+    /// Whether the file states its version. One that does not leaves out
+    /// the branch in a source when it is `master`.
+    versioned: bool,
+}
+
+/// Read one lockfile and hand the graph to `then`, with what lies beside it
+/// unless the entries are not read.
+fn read_beside<R>(
+    bytes: &[u8],
+    limits: &Limits,
+    caps: &LockCaps,
+    then: impl FnOnce(&LockGraph, Option<&Beside<'_>>) -> R,
+) -> (LockGraph, R) {
     let mut draft = LockDraft::new(LockFormat::Cargo, None);
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return draft.stopped(LockReason::NotUtf8, caps);
+    let top = tables(bytes, limits);
+    let read = match &top {
+        Ok(top) => read_tables(&mut draft, top, bytes.ends_with(b"\n"), caps),
+        Err(why) => Err(*why),
     };
-    if has_control_character(text) || !headers_are_known(text) {
-        return draft.stopped(LockReason::ParseError, caps);
+    match read {
+        Ok(beside) => {
+            let g = draft.read_to_end(caps);
+            let known = g.status().entries_state() != LockState::NotRead;
+            let r = then(&g, known.then_some(&beside));
+            (g, r)
+        }
+        Err(why) => {
+            let g = draft.stopped(why, caps);
+            let r = then(&g, None);
+            (g, r)
+        }
     }
-    let top = match toml::parse(text, limits.max_nesting) {
-        Ok(top) => top,
-        Err(e) if e.depth => return draft.stopped(LockReason::DepthCap, caps),
-        Err(_) => return draft.stopped(LockReason::ParseError, caps),
-    };
+}
+
+/// The file as tables, if it is one that Cargo can have written.
+fn tables(bytes: &[u8], limits: &Limits) -> Result<Table, LockReason> {
+    let text = std::str::from_utf8(bytes).map_err(|_| LockReason::NotUtf8)?;
+    if has_control_character(text) || !headers_are_known(text) {
+        return Err(LockReason::ParseError);
+    }
+    let top = toml::parse(text, limits.max_nesting).map_err(|e| {
+        if e.depth {
+            LockReason::DepthCap
+        } else {
+            LockReason::ParseError
+        }
+    })?;
     // Of a key given twice the TOML reader keeps the last. Cargo refuses
     // such a file, and what the first one said would be lost unseen.
     if assignments(text) != values(&top) {
-        return draft.stopped(LockReason::ParseError, caps);
+        return Err(LockReason::ParseError);
     }
+    Ok(top)
+}
+
+fn read_tables<'t>(
+    draft: &mut LockDraft,
+    top: &'t Table,
+    line_ended: bool,
+    caps: &LockCaps,
+) -> Result<Beside<'t>, LockReason> {
     // Files of versions 1 and 2 do not state one, and Cargo takes no file
     // that states 1 or 2.
     let versioned = match top.get("version") {
@@ -50,25 +103,23 @@ pub fn read(bytes: &[u8], limits: &Limits, caps: &LockCaps) -> LockGraph {
             // Any word can stand here, and only a number is a version.
             draft.format_version = v.bytes().all(|c| c.is_ascii_digit()).then(|| v.clone());
             if !matches!(v.as_str(), "3" | "4") {
-                return draft.stopped(LockReason::UnsupportedVersion, caps);
+                return Err(LockReason::UnsupportedVersion);
             }
             true
         }
-        Some(_) => return draft.stopped(LockReason::UnsupportedVersion, caps),
+        Some(_) => return Err(LockReason::UnsupportedVersion),
     };
     // Cargo ends the file with a line break. The format has no closing mark,
     // so a file cut at the end of a line can pass for a whole one; the join
     // notices when a module's own entry or its dependencies are gone.
-    if !text.ends_with('\n') {
+    if !line_ended {
         draft.skipped = 1;
         draft.losses.lose_entries(LockReason::LinesSkipped);
     }
-    match packages(&top) {
-        Some(tables) => read_packages(draft, &tables, versioned, caps),
-        None => draft.stopped(LockReason::ParseError, caps),
-    }
+    let tables = packages(top).ok_or(LockReason::ParseError)?;
+    let sources = read_packages(draft, &tables, versioned, caps)?;
+    Ok(Beside { sources, versioned })
 }
-
 /// Whether the text has a control character that TOML forbids: any but a tab
 /// and the two line breaks. The TOML reader lets them pass, and does not take
 /// a lone carriage return for the end of a comment, as an editor does.
@@ -319,22 +370,23 @@ fn entry(t: &Table, caps: &LockCaps) -> Option<LockEntry> {
     })
 }
 
-fn read_packages(
-    mut draft: LockDraft,
-    tables: &[&Table],
+/// Read the packages, and give the source of each entry.
+fn read_packages<'t>(
+    draft: &mut LockDraft,
+    tables: &[&'t Table],
     versioned: bool,
     caps: &LockCaps,
-) -> LockGraph {
+) -> Result<Vec<Option<&'t str>>, LockReason> {
     let mut index = Index::default();
     let mut twice: HashSet<(&str, &str, Option<&str>)> = HashSet::new();
     // The table of each entry.
-    let mut kept: Vec<&Table> = Vec::new();
+    let mut kept: Vec<&'t Table> = Vec::new();
     for t in tables {
         let made = entry(t, caps);
         let n = match made {
             Some(e) => {
                 if draft.entries.len() >= caps.entries {
-                    return draft.stopped(LockReason::EntryCap, caps);
+                    return Err(LockReason::EntryCap);
                 }
                 draft.entries.push(e);
                 kept.push(t);
@@ -353,7 +405,7 @@ fn read_packages(
             let source = t.str("source");
             if n.is_some() && !twice.insert((name, version, source)) {
                 // Cargo refuses the file.
-                return draft.stopped(LockReason::ParseError, caps);
+                return Err(LockReason::ParseError);
             }
             index
                 .by_name
@@ -447,5 +499,5 @@ fn read_packages(
         draft.dangling = dangling;
         draft.losses.lose_edges(LockReason::Dangling);
     }
-    draft.read_to_end(caps)
+    Ok(kept.iter().map(|t| t.str("source")).collect())
 }
