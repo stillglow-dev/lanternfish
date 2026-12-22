@@ -14,9 +14,9 @@
 //!   several candidates (per chain path, per declaration), and `needs`.
 //! - `bf_fact` carries `combine`, the declaring line and notes.
 //!
-//! `bf_lock_entry`, `bf_lockfile`, `bf_pin` and `bf_pin_ref` are created
-//! with the schema; later slices fill them (npm lock entries, submodule
-//! pins).
+//! `bf_pin` and `bf_pin_ref` are filled by [`super::pins`]. The lock tables
+//! (`bf_lock*`) hold the types of [`super::locks`]. Nothing fills them yet,
+//! so no graph says `bf_lock_version` and [`has_lock_facts`] is false.
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -85,16 +85,68 @@ CREATE TABLE bf_hop(
   blob_oid TEXT NOT NULL, note TEXT,
   PRIMARY KEY(fact_id, n, seq)
 );
+-- One parsed lockfile content. Holds nothing about who has it: every query
+-- starts from the caller's snapshots and comes here through
+-- bf_lockfile.lock_id, never from a blob, a name or an id.
+CREATE TABLE bf_lock(
+  id INTEGER PRIMARY KEY,
+  blob_oid TEXT NOT NULL,
+  format TEXT NOT NULL,             -- npm|yarn|pnpm|cargo
+  format_version TEXT,              -- as stated, at most 64 bytes
+  entries_state TEXT NOT NULL,      -- read|partial|not_read
+  edges_state TEXT NOT NULL,        -- read|partial|not_read, from the bytes alone
+  entries_reason TEXT,              -- each the first that applies (locks::LockReason)
+  edges_reason TEXT,
+  skipped INTEGER NOT NULL,         -- entries or lines skipped
+  dangling INTEGER NOT NULL,        -- stated edges with no target in the file; for yarn
+                                    -- classic, not those whose name has no entry
+  UNIQUE(blob_oid, format)
+);
+-- One installed instance. n: ordinal in file order.
 CREATE TABLE bf_lock_entry(
-  blob_oid TEXT NOT NULL, ecosystem TEXT NOT NULL, name TEXT NOT NULL, version TEXT NOT NULL,
-  scope TEXT, condition TEXT, line INTEGER,
-  PRIMARY KEY(blob_oid, ecosystem, name, version, condition)
-);
+  lock_id INTEGER NOT NULL, n INTEGER NOT NULL,
+  name TEXT NOT NULL,               -- normalised coordinate name; pnpm importer: its path
+  version TEXT NOT NULL,            -- '' when not stated
+  src INTEGER,                      -- NULL registry | 1 local | 2 git | 3 other
+  flags INTEGER,                    -- as stated: 1 dev, 2 optional, 4 peer, 8 tool,
+                                    -- 16 devOptional, 32 replaced; NULL: nothing stated
+  line INTEGER,
+  PRIMARY KEY(lock_id, n)
+) WITHOUT ROWID;
+CREATE TABLE bf_lock_edge(
+  lock_id INTEGER NOT NULL, child INTEGER NOT NULL, parent INTEGER NOT NULL,
+  kind INTEGER NOT NULL,            -- 0 normal, 1 optional, 2 peer, 3 dev, 4 not stated,
+                                    -- 6 optional peer; +8 one_of
+  PRIMARY KEY(lock_id, child, parent, kind)
+) WITHOUT ROWID;
+-- One occurrence: every recognised lockfile in the tree, read or not.
 CREATE TABLE bf_lockfile(
-  snapshot_id INTEGER NOT NULL, module_id INTEGER NOT NULL, path TEXT NOT NULL,
-  blob_oid TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL,
-  PRIMARY KEY(snapshot_id, path)
+  id INTEGER PRIMARY KEY,
+  snapshot_id INTEGER NOT NULL, path TEXT NOT NULL,
+  format TEXT NOT NULL, blob_oid TEXT NOT NULL,
+  lock_id INTEGER,                  -- NULL: not read in THIS snapshot
+  entries_state TEXT NOT NULL,      -- each the worse of bf_lock's and this snapshot's;
+  edges_state TEXT NOT NULL,        -- not_read when lock_id is NULL
+  entries_reason TEXT, edges_reason TEXT,
+  UNIQUE(snapshot_id, path)
 );
+-- The lockfile in force for a module, and whether its starts are known.
+CREATE TABLE bf_lock_module(
+  module_id INTEGER PRIMARY KEY, lockfile_id INTEGER NOT NULL,
+  roots_state TEXT NOT NULL, reason TEXT
+);
+CREATE TABLE bf_lock_root(
+  module_id INTEGER NOT NULL, entry INTEGER NOT NULL,
+  kind INTEGER NOT NULL,            -- 5: the module's own entry; else the edge kind of a
+                                    -- direct dependency
+  PRIMARY KEY(module_id, entry, kind)
+) WITHOUT ROWID;
+-- Yarn: entries whose parents may be exchanged, two or more per group.
+-- grp: ordinal of the loose name.
+CREATE TABLE bf_lock_loose(
+  lockfile_id INTEGER NOT NULL, entry INTEGER NOT NULL, grp INTEGER NOT NULL,
+  PRIMARY KEY(lockfile_id, entry, grp)
+) WITHOUT ROWID;
 CREATE TABLE bf_pin(
   dependency_id INTEGER PRIMARY KEY,
   target_repo_id TEXT, commit_id TEXT NOT NULL,
@@ -109,7 +161,8 @@ CREATE INDEX bf_fact_coord ON bf_fact(ecosystem, name);
 CREATE INDEX bf_fact_snapshot ON bf_fact(snapshot_id);
 CREATE INDEX bf_fact_module ON bf_fact(module_id);
 CREATE INDEX bf_fact_dependency ON bf_fact(dependency_id);
-CREATE INDEX bf_lock_entry_coord ON bf_lock_entry(ecosystem, name);
+CREATE INDEX bf_lock_entry_name ON bf_lock_entry(lock_id, name);
+CREATE INDEX bf_lock_loose_grp ON bf_lock_loose(lockfile_id, grp);
 CREATE INDEX bf_hop_repo ON bf_hop(repo_id, ref_name);
 "#;
 
@@ -655,4 +708,18 @@ pub fn has_build_facts(conn: &Connection) -> bool {
         |r| r.get::<_, String>(0),
     )
     .is_ok()
+}
+
+/// Whether a graph carries usable lock tables: `meta.bf_lock_version` has
+/// the value this version writes. Older graphs have empty tables with two
+/// of the same names, so neither a table nor an empty answer from one
+/// proves anything. When this is false, no lock table may be read and the
+/// lock data is `not_computed`.
+pub fn has_lock_facts(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT value FROM meta WHERE key = 'bf_lock_version'",
+        [],
+        |r| r.get::<_, String>(0),
+    )
+    .is_ok_and(|v| v == super::locks::LOCK_VERSION)
 }
