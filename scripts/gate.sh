@@ -637,15 +637,15 @@ STEP_PID=""
 LIST_WATCH=""
 LISTED=""
 # The watcher first, so that it cannot go on to stop anything; then its
-# sleep.
+# sleep. KILL: one that cleanup() started ignores TERM.
 stop_list_watch() {
   local sleeper
   [ -n "$LIST_WATCH" ] || return 0
   sleeper="$(pgrep -P "$LIST_WATCH" 2>/dev/null)"
-  kill "$LIST_WATCH" 2>/dev/null
+  kill -KILL "$LIST_WATCH" 2>/dev/null
   wait "$LIST_WATCH" 2>/dev/null
   # shellcheck disable=SC2086
-  [ -n "$sleeper" ] && kill $sleeper 2>/dev/null
+  [ -n "$sleeper" ] && kill -KILL $sleeper 2>/dev/null
   LIST_WATCH=""
 }
 # Send a signal only while the listing is still this gate's child.
@@ -668,6 +668,10 @@ start_list_watch() {
 # Set before the lock is asked for, so that a run stopped at any moment
 # gives the lock back. It gives back only a lock that is its own.
 cleanup() {
+  # A second signal does not cut this short: the lock is given back only when
+  # nothing of the step runs any more. (Ignored, not trapped: a trap that runs
+  # while bash reads a command substitution breaks it.)
+  trap '' INT TERM HUP
   if [ -n "$LISTED" ] && [ -n "$STEP_PID" ]; then
     # A gate interrupted during the listing starts the grace period now.
     stop_list_watch

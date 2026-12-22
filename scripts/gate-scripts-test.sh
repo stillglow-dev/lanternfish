@@ -329,10 +329,12 @@ stopped() { # SIGNAL, "-" for the whole group or "" for the gate alone, more sig
     "$([ ! -e "$LF_GATE_DIR/lock" ] && ! grep -q '^GATE ' "$TMP/out"; echo $?)" "$out"
 }
 stopped INT -
+stopped INT - "INT INT"
 stopped TERM -
 stopped TERM ""
 stopped HUP -
 stopped HUP ""
+stopped TERM "" "TERM HUP INT TERM"
 # What stops the gate can also stop the ps that lists what is to be stopped.
 STUBS="$TMP/slow" PKILL_LATE=0.2 stopped TERM -
 # With no list at all, the files get their TERM all the same.
