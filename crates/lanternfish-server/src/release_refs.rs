@@ -156,6 +156,14 @@ mod tests {
         NameRule::from_setting(Some(&names)).unwrap()
     }
 
+    /// The words are part of what a finished graph records: another word
+    /// builds every graph again.
+    #[test]
+    fn the_words_of_the_classes() {
+        assert_eq!(RefClass::Default.as_str(), "default");
+        assert_eq!(RefClass::Release.as_str(), "release");
+    }
+
     #[test]
     fn every_row_of_the_built_in_rule() {
         for b in [

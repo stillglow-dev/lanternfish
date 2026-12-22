@@ -4,6 +4,7 @@
 //! file; the program has none.
 
 mod common;
+mod log_sink;
 
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -226,6 +227,7 @@ fn mode_of(p: &Path) -> u32 {
 
 #[test]
 fn a_published_generation_gives_a_current() {
+    let _log = log_sink::shared();
     let fx = Fx::new();
     let h = fx.host("");
     assert_eq!(fx.wake(&h), Outcome::NoGeneration);
@@ -254,9 +256,16 @@ fn a_published_generation_gives_a_current() {
         (st.builds_ok, st.builds_failed, st.graph_bytes),
         (1, 0, c.len)
     );
-    assert!(st.last_build_s.is_some() && st.last_success_unix_s.is_some());
+    assert!(st.last_build_s.is_some());
+    let now = std::time::SystemTime::now();
+    let now = now.duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let finished = st.last_success_unix_s.unwrap();
+    assert!(finished <= now && now - finished < 600, "{finished}");
 
-    // A restart finds the graph and builds nothing.
+    // A restart finds the graph and builds nothing, and knows its age.
+    let at = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    let current = std::fs::File::open(fx.dir().join(CURRENT_FILE)).unwrap();
+    current.set_modified(at).unwrap();
     let again = Fx {
         status: Mutex::default(),
         ..fx
@@ -265,11 +274,13 @@ fn a_published_generation_gives_a_current() {
     assert_eq!(again.builds(), 1);
     let st = again.status.lock().unwrap().clone();
     assert_eq!((st.builds_ok, st.graph_bytes), (0, c.len));
-    assert!(st.last_success_unix_s.is_some());
+    assert_eq!(st.last_success_unix_s, Some(1_700_000_000));
+    assert_eq!(st.last_build_s, None);
 }
 
 #[test]
 fn only_what_a_graph_depends_on_starts_a_build() {
+    let _log = log_sink::shared();
     let mut fx = Fx::new();
     let h = fx.host("");
     fx.publish();
@@ -335,6 +346,7 @@ fn only_what_a_graph_depends_on_starts_a_build() {
 
 #[test]
 fn a_failed_build_leaves_the_graph_as_it_is() {
+    let _log = log_sink::shared();
     let mut fx = Fx::new();
     let h = fx.host("");
     fx.publish();
@@ -369,6 +381,7 @@ fn a_failed_build_leaves_the_graph_as_it_is() {
 /// A stop during a build is no failure and publishes nothing.
 #[test]
 fn a_build_that_is_stopped_publishes_nothing() {
+    let _log = log_sink::shared();
     struct Stops(Arc<AtomicBool>);
     impl GraphBuilder for Stops {
         fn format(&self) -> &str {
@@ -390,6 +403,7 @@ fn a_build_that_is_stopped_publishes_nothing() {
     assert_eq!(fx.current(), None);
     let st = fx.status.lock().unwrap().clone();
     assert_eq!((st.builds_ok, st.builds_failed), (0, 0));
+    assert_eq!(st.last_build_s, None);
     // With the stop already set, no builder starts.
     assert_eq!(fx.host("").run_once(&fx.status, &stop), Outcome::Stopped);
     assert_eq!(fx.builds(), 0);
@@ -406,6 +420,7 @@ fn a_build_that_is_stopped_publishes_nothing() {
 
 #[test]
 fn no_build_under_the_disk_floor() {
+    let _log = log_sink::shared();
     let fx = Fx::new();
     fx.publish();
     let h = fx.host_with("", "test-1", (1 << 30) - 1);
@@ -426,6 +441,7 @@ fn no_build_under_the_disk_floor() {
 /// again, and nothing outside the directory is touched.
 #[test]
 fn what_is_not_a_sound_graph_is_no_graph() {
+    let _log = log_sink::shared();
     let fx = Fx::new();
     let h = fx.host("");
     fx.publish();
@@ -540,6 +556,7 @@ fn what_is_not_a_sound_graph_is_no_graph() {
 /// A build holds the lock file; a second one is refused.
 #[test]
 fn one_build_at_a_time_per_directory() {
+    let _log = log_sink::shared();
     let mut fx = Fx::new();
     let h = fx.host("");
     fx.publish();
@@ -601,6 +618,7 @@ impl Loop {
 
 #[test]
 fn the_loop_wakes_at_start_and_after_a_generation() {
+    let _log = log_sink::shared();
     let mut fx = Fx::new();
     // At start, over a generation that is there.
     fx.publish();
@@ -619,6 +637,7 @@ fn the_loop_wakes_at_start_and_after_a_generation() {
 /// Without a new generation the loop sleeps.
 #[test]
 fn the_loop_looks_once_per_generation() {
+    let _log = log_sink::shared();
     /// Counts the looks: each compares or records the format.
     struct Looks(Arc<AtomicU64>);
     impl GraphBuilder for Looks {
@@ -644,6 +663,7 @@ fn the_loop_looks_once_per_generation() {
 /// that panics does not end the loop.
 #[test]
 fn the_loop_goes_on_after_failures() {
+    let _log = log_sink::shared();
     let fx = Fx::new();
     *fx.mode.lock().unwrap() = Mode::Panic;
     let l = Loop::start(fx.host(""), NO_PAUSE);
@@ -660,6 +680,7 @@ fn the_loop_goes_on_after_failures() {
 /// ended. (Only a lower bound is checked, so a slow machine is fine.)
 #[test]
 fn the_loop_pauses_between_builds() {
+    let _log = log_sink::shared();
     struct Starts(mpsc::Sender<Instant>);
     impl GraphBuilder for Starts {
         fn format(&self) -> &str {
@@ -690,6 +711,7 @@ fn the_loop_pauses_between_builds() {
 
 #[test]
 fn a_stop_ends_the_loop_wherever_it_is() {
+    let _log = log_sink::shared();
     // Waiting for a generation.
     let fx = Fx::new();
     Loop::start(fx.host(""), NO_PAUSE).stop();
@@ -780,6 +802,7 @@ impl Fx {
 /// checked, so that it cannot hold the disk under the floor for ever.
 #[test]
 fn what_a_killed_build_left_goes_first() {
+    let _log = log_sink::shared();
     let mut fx = Fx::new();
     let h = fx.host_short_of_room();
     // No generation yet.
@@ -807,6 +830,7 @@ fn what_a_killed_build_left_goes_first() {
 /// not followed, and no retry leaves one more graph.
 #[test]
 fn what_is_in_the_place_of_current_goes() {
+    let _log = log_sink::shared();
     let fx = Fx::new();
     let h = fx.host("");
     fx.publish();
@@ -867,6 +891,7 @@ fn what_is_in_the_place_of_current_goes() {
 /// over and as the graph in use.
 #[test]
 fn no_graph_number_blocks_the_builds() {
+    let _log = log_sink::shared();
     let mut fx = Fx::new();
     let h = fx.host("");
     fx.publish();
@@ -889,6 +914,7 @@ fn no_graph_number_blocks_the_builds() {
 /// first wake-up of a process, and built again when there is room.
 #[test]
 fn a_damaged_graph_is_found_at_start() {
+    let _log = log_sink::shared();
     let fx = Fx::new();
     let h = fx.host("");
     fx.publish();
@@ -939,6 +965,7 @@ impl<F: Fn(&BuildInput<'_>) + Send> GraphBuilder for With<F> {
 /// they go.
 #[test]
 fn nothing_is_removed_beneath_a_builder_that_still_writes() {
+    let _log = log_sink::shared();
     let fx = Fx::new();
     fx.publish();
     let (tx, copies) = mpsc::channel();
@@ -968,6 +995,7 @@ fn nothing_is_removed_beneath_a_builder_that_still_writes() {
 /// from: the next wake-up builds again.
 #[test]
 fn the_input_is_the_one_the_builder_was_given() {
+    let _log = log_sink::shared();
     let mut fx = Fx::new();
     fx.publish();
     let index = fx.root.join("data/index");
@@ -986,6 +1014,7 @@ fn the_input_is_the_one_the_builder_was_given() {
 
 #[test]
 fn free_space_nobody_can_measure_is_too_little() {
+    let _log = log_sink::shared();
     let fx = Fx::new();
     fx.publish();
     let h = Host::with_free_space(
@@ -1002,6 +1031,7 @@ fn free_space_nobody_can_measure_is_too_little() {
 /// publishes a new one, and the graph stays until then.
 #[test]
 fn an_index_of_another_format_is_no_generation() {
+    let _log = log_sink::shared();
     let fx = Fx::new();
     let h = fx.host("");
     fx.publish();
@@ -1018,8 +1048,14 @@ fn an_index_of_another_format_is_no_generation() {
         assert_eq!(fx.current_bytes(), before);
         std::fs::remove_dir_all(fx.root.join("data/index")).unwrap();
     }
-    // One that is damaged is a failure.
+    // One that is damaged is a failure, the manifest copy as well.
     fx.publish();
+    let manifests = fx.root.join("data/index/manifests");
+    for f in std::fs::read_dir(&manifests).unwrap() {
+        std::fs::write(f.unwrap().path(), "x").unwrap();
+    }
+    let out = fx.wake(&h);
+    assert!(matches!(out, Outcome::Failed(_)), "{out:?}");
     std::fs::write(fx.root.join("data/index/CURRENT"), "x").unwrap();
     let out = fx.wake(&h);
     assert!(matches!(out, Outcome::Failed(_)), "{out:?}");
@@ -1029,6 +1065,7 @@ fn an_index_of_another_format_is_no_generation() {
 /// lock is neither followed nor written through.
 #[test]
 fn the_directory_is_private_and_the_lock_no_link() {
+    let _log = log_sink::shared();
     let fx = Fx::new();
     let h = fx.host("");
     fx.publish();
@@ -1054,6 +1091,7 @@ fn the_directory_is_private_and_the_lock_no_link() {
 /// again.
 #[test]
 fn a_success_ends_a_row_of_failures() {
+    let _log = log_sink::shared();
     static ROW: Mutex<Vec<u32>> = Mutex::new(Vec::new());
     let mut fx = Fx::new();
     *fx.mode.lock().unwrap() = Mode::Fail;
@@ -1085,6 +1123,7 @@ fn a_success_ends_a_row_of_failures() {
 /// that still writes; a link in its place goes alone.
 #[test]
 fn with_the_setting_off_the_directory_goes() {
+    let _log = log_sink::shared();
     static TRIES: AtomicU64 = AtomicU64::new(0);
     let timing = Timing {
         backoff: |n| {
@@ -1151,6 +1190,7 @@ fn remove_unused_once(dir: &Path) {
 /// is reported.
 #[test]
 fn what_cannot_be_removed_keeps_nothing_else() {
+    let _log = log_sink::shared();
     if !common::may_mount("what_cannot_be_removed_keeps_nothing_else") {
         return;
     }
@@ -1194,6 +1234,7 @@ fn what_cannot_be_removed_keeps_nothing_else() {
 /// the mount stays.
 #[test]
 fn a_mount_in_the_place_of_the_directory_is_emptied() {
+    let _log = log_sink::shared();
     if !common::may_mount("a_mount_in_the_place_of_the_directory_is_emptied") {
         return;
     }
@@ -1217,6 +1258,7 @@ fn a_mount_in_the_place_of_the_directory_is_emptied() {
 /// `deps/` may be somebody's.
 #[test]
 fn what_the_program_does_not_make_stays() {
+    let _log = log_sink::shared();
     let fx = Fx::new();
     let theirs = || {
         std::fs::create_dir_all(fx.dir().join("vendor/x")).unwrap();
@@ -1246,6 +1288,7 @@ fn what_the_program_does_not_make_stays() {
 /// Modes that forbid this user to write do not keep what is left.
 #[test]
 fn a_directory_without_write_permission_goes() {
+    let _log = log_sink::shared();
     let fx = Fx::new();
     std::fs::create_dir(fx.dir()).unwrap();
     fx.leave();
@@ -1255,4 +1298,135 @@ fn a_directory_without_write_permission_goes() {
     }
     remove_unused_once(&fx.dir());
     assert!(!fx.dir().exists());
+}
+
+/// A manifest copy that goes while it is read, under a newer generation, is
+/// no failure: the newer one is read.
+#[test]
+fn a_generation_that_ends_while_it_is_read_is_read_again() {
+    let _log = log_sink::shared();
+    let fx = Fx::new();
+    fx.publish();
+    let manifests = fx.root.join("data/index/manifests");
+    let copy = std::fs::read_dir(&manifests).unwrap().next().unwrap();
+    let copy = copy.unwrap().path();
+    // A FIFO holds the reader until the newer generation is there.
+    std::fs::remove_file(&copy).unwrap();
+    mkfifo(&copy);
+    std::thread::scope(|s| {
+        let woken = s.spawn(|| fx.wake(&fx.host("")));
+        let mut held = std::fs::OpenOptions::new().write(true).open(&copy).unwrap();
+        fx.publish();
+        std::io::Write::write_all(&mut held, b"gone").unwrap();
+        drop(held);
+        let out = woken.join().unwrap();
+        assert!(matches!(out, Outcome::Built(_)), "{out:?}");
+    });
+}
+
+/// The disk floor forbids a build only while there is no room: the loop
+/// looks again without a new generation.
+#[test]
+fn the_loop_goes_on_after_the_disk_floor() {
+    let _log = log_sink::shared();
+    let fx = Fx::new();
+    fx.publish();
+    let free = Arc::new(AtomicU64::new(0));
+    let room = free.clone();
+    let h = Host::with_free_space(
+        &config(&fx.root, ""),
+        fx.builder("test-1"),
+        Box::new(move |_| Some(room.load(Ordering::SeqCst))),
+    );
+    let l = Loop::start(h.unwrap(), NO_PAUSE);
+    l.wait("no room", |s| s.builds_disk_floor >= 1);
+    free.store(u64::MAX, Ordering::SeqCst);
+    l.wait("a build", |s| s.builds_ok == 1);
+    l.stop();
+}
+
+/// The limits a builder gets, and the defaults of the settings.
+#[test]
+fn the_builder_gets_the_limits_of_the_config() {
+    let _log = log_sink::shared();
+    let fx = Fx::new();
+    fx.publish();
+    let (tx, limits) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let h = |deps: &str| {
+        let tx = tx.lock().unwrap().clone();
+        let see = With(move |i: &BuildInput<'_>| tx.send(i.limits.clone()).unwrap());
+        let free = Box::new(|_: &Path| Some(u64::MAX));
+        Host::with_free_space(&config(&fx.root, deps), Box::new(see), free).unwrap()
+    };
+    for (deps, memory, files) in [
+        ("", 1 << 30, 1000),
+        ("build_memory_mb = 600\nrelease_files = 7", 600 << 20, 7),
+    ] {
+        assert!(matches!(fx.wake(&h(deps)), Outcome::Built(_)), "{deps}");
+        let l = limits.try_recv().unwrap();
+        assert_eq!((l.memory_bytes, l.release_files), (memory, files), "{deps}");
+    }
+}
+
+/// The events an operator sees, with their numbers.
+#[test]
+fn the_log_says_what_happened() {
+    let _log = log_sink::alone();
+    use lanternfish_daemon::log;
+    let mut fx = Fx::new();
+    fx.push("2.8");
+    fx.push("2.9");
+    fx.push("2.10");
+    let count = |f: &dyn Fn(&str, &str) -> bool| -> u64 {
+        let refs = |r: &lanternfish_core::RepoEntry| {
+            let n = r.refs.iter().filter(|x| f(&x.name, &r.default_branch));
+            n.count() as u64
+        };
+        fx.manifest.repos.iter().map(refs).sum()
+    };
+    let default = count(&|name, default| name == default);
+    let release = count(&|name, default| {
+        use lanternfish_server::release_refs::{NameRule, RefClass, classify};
+        classify(name, default, &NameRule::BuiltIn) == Some(RefClass::Release)
+    });
+    assert!(release >= 2 && release != default, "{release} {default}");
+    let logged = |h: &Host| -> Vec<serde_json::Value> {
+        log::hold();
+        fx.wake(h);
+        let lines = log::take_held();
+        lines
+            .iter()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    };
+    let names = |l: &[serde_json::Value]| -> Vec<String> {
+        l.iter()
+            .map(|e| e["event"].as_str().unwrap().into())
+            .collect()
+    };
+    let full = fx.host_with("", "test-1", 0);
+    assert_eq!(names(&logged(&full)), ["deps_disk_floor"]);
+    let l = logged(&fx.host(""));
+    assert_eq!(names(&l), ["deps_build_started", "deps_built"]);
+    assert_eq!(l[0]["repos"], fx.manifest.repos.len() as u64);
+    assert_eq!(l[0]["default_branches"], default);
+    assert_eq!(l[0]["release_branches"], release);
+    assert_eq!(l[1]["bytes"], GRAPH.len() as u64);
+
+    let graph = fx.dir().join(fx.current().unwrap().file);
+    std::fs::write(graph, vec![b'x'; GRAPH.len()]).unwrap();
+    std::fs::write(fx.dir().join("notes.txt"), "theirs").unwrap();
+    *fx.mode.lock().unwrap() = Mode::Fail;
+    let h = fx.host("");
+    let l = logged(&h);
+    let failed = ["deps_build_started", "deps_build_failed"];
+    assert_eq!(
+        names(&l)[..2],
+        ["deps_cleanup_failed", "deps_graph_damaged"]
+    );
+    assert!(l[0]["error"].as_str().unwrap().contains("notes.txt"));
+    assert_eq!(names(&l)[2..], failed);
+    // Named once in a process.
+    assert_eq!(names(&logged(&h)), failed);
 }

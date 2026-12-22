@@ -1119,6 +1119,14 @@ mod tests {
         assert_eq!(input_digest(&m, &NameRule::BuiltIn, &limits), same);
     }
 
+    /// A sync reaches the system, which refuses it for a device.
+    #[test]
+    fn a_sync_is_a_sync() {
+        let tmp = tempfile::tempdir().unwrap();
+        sync(tmp.path()).unwrap();
+        assert!(sync(Path::new("/dev/null")).is_err());
+    }
+
     #[test]
     fn only_plain_graph_names_are_numbers() {
         assert_eq!(graph_number("graph-1.db"), Some(1));
