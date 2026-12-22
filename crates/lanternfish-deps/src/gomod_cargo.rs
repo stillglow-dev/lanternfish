@@ -1384,17 +1384,13 @@ mod cargo {
     }
 
     /// The package version, following `version.workspace = true`.
-    fn package_version(mans: &[Man<'_>], i: usize) -> Option<String> {
+    fn package_version<'t>(mans: &[Man<'t>], i: usize) -> Option<&'t str> {
         let pkg = mans[i].package?;
         match pkg.get("version")? {
-            Value::Str(s) => Some(s.clone()),
+            Value::Str(s) => Some(s),
             Value::Table(t) if t.bool("workspace") == Some(true) => {
                 let root = mans[i].root?;
-                mans[root]
-                    .workspace?
-                    .table("package")?
-                    .str("version")
-                    .map(str::to_string)
+                mans[root].workspace?.table("package")?.str("version")
             }
             _ => None,
         }
@@ -1516,7 +1512,7 @@ mod cargo {
                 cx.add_publication(Publication {
                     module: midx,
                     coordinate: Coordinate::new(Ecosystem::Cargo, name),
-                    version: package_version(&mans, i),
+                    version: package_version(&mans, i).map(str::to_string),
                     confidence: Confidence::Exact,
                     provenance: man.file.at(line),
                 });
@@ -1725,8 +1721,8 @@ mod cargo {
                     && (members != Members::NotSearched || mans[i].root == Some(i))
             };
             // They all have the same root manifest: the one beside the file.
-            let patched = covered.first().map_or_else(HashSet::new, |&i| {
-                patched(mans[mans[i].root.unwrap_or(i)].table)
+            let mut patched = covered.first().map_or_else(Patched::default, |&i| {
+                Patched::of(mans[mans[i].root.unwrap_or(i)].table)
             });
             let manifests: Vec<join::Manifest<'_>> = listed
                 .into_iter()
@@ -1738,7 +1734,7 @@ mod cargo {
                         version: package_version(mans, i),
                         in_full: !cut.contains(&m.file.path) && has_only_tables(m.table),
                         in_force: is_known(i),
-                        declared: declared(&mut ways, i, &patched, &mut work),
+                        declared: declared(&mut ways, i, &mut patched, &mut work),
                     })
                 })
                 .collect();
@@ -2059,11 +2055,11 @@ mod cargo {
     }
 
     /// What manifest `i` declares, with what it inherits from its workspace
-    /// filled in. `patched`: see [`patched`].
+    /// filled in.
     fn declared<'t>(
         ways: &mut Ways<'_, 't>,
         i: usize,
-        patched: &HashSet<String>,
+        patched: &mut Patched<'t>,
         work: &mut Work,
     ) -> Vec<join::Declared<'t>> {
         let mans = ways.mans;
@@ -2135,8 +2131,7 @@ mod cargo {
                         })
                     }
                 };
-                let is_patched =
-                    patched.contains(&crate::model::normalize_name(Ecosystem::Cargo, name));
+                let is_patched = patched.names(name);
                 out.push(join::Declared {
                     name,
                     wants: join::Wants::Crate {
@@ -2173,24 +2168,46 @@ mod cargo {
     }
 
     /// The crates that `[patch]` and `[replace]` of a root manifest name.
-    fn patched(root: &Table) -> HashSet<String> {
-        let mut out = HashSet::new();
-        let mut add = |name: &str| {
-            out.insert(crate::model::normalize_name(Ecosystem::Cargo, name));
-        };
-        for source in root.table("patch").map_or(&[][..], Table::entries) {
-            if let Value::Table(crates) = &source.value {
-                for e in crates.entries() {
-                    add(spec_of(&e.value).and_then(|s| s.package).unwrap_or(&e.key));
+    #[derive(Default)]
+    struct Patched<'t> {
+        names: HashSet<String>,
+        /// The answers for the names that were asked for: many declarations
+        /// can inherit one.
+        known: HashMap<Place<'t>, bool>,
+    }
+
+    impl<'t> Patched<'t> {
+        fn of(root: &Table) -> Self {
+            let mut names = HashSet::new();
+            let mut add = |name: &str| {
+                names.insert(crate::model::normalize_name(Ecosystem::Cargo, name));
+            };
+            for source in root.table("patch").map_or(&[][..], Table::entries) {
+                if let Value::Table(crates) = &source.value {
+                    for e in crates.entries() {
+                        add(spec_of(&e.value).and_then(|s| s.package).unwrap_or(&e.key));
+                    }
                 }
             }
+            // `name:version`, `name@version`, or either after `<source>#`.
+            for e in root.table("replace").map_or(&[][..], Table::entries) {
+                let id = e.key.rsplit('#').next().unwrap_or(&e.key);
+                add(id.split([':', '@']).next().unwrap_or(id));
+            }
+            Patched {
+                names,
+                known: HashMap::new(),
+            }
         }
-        // `name:version`, `name@version`, or either after `<source>#`.
-        for e in root.table("replace").map_or(&[][..], Table::entries) {
-            let id = e.key.rsplit('#').next().unwrap_or(&e.key);
-            add(id.split([':', '@']).next().unwrap_or(id));
+
+        fn names(&mut self, name: &'t str) -> bool {
+            let names = &self.names;
+            !names.is_empty()
+                && *self
+                    .known
+                    .entry(Place(name))
+                    .or_insert_with(|| names.contains(&join::compared_name(name)))
         }
-        out
     }
 
     fn scope_of(kind: Kind, optional: bool) -> Scope {
@@ -2319,7 +2336,7 @@ mod cargo {
             };
             let version = package_version(mans, i);
             let key = crate::model::normalize_name(Ecosystem::Cargo, name);
-            let me = lookup(&key, version.as_deref())
+            let me = lookup(&key, version)
                 .into_iter()
                 .find(|p| p.source.is_none())
                 .or_else(|| lookup(&key, None).into_iter().find(|p| p.source.is_none()));

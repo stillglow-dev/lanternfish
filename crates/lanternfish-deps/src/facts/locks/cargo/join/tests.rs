@@ -1010,6 +1010,8 @@ fn a_git_source_is_compared_as_cargo_does() {
 thread_local! {
     /// How often an address was put in the form in which it is compared.
     pub(super) static FORMS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How often a declared name was.
+    pub(crate) static NAMES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Forms made for `declarations` that inherit one address, each compared
@@ -1124,7 +1126,7 @@ fn compared_under(ranges: &[&str], versions: &[&str], caps: &LockCaps) -> (Strin
     let module = Manifest {
         module: ModuleIdx(0),
         package: Some("app"),
-        version: Some("0.1.0".into()),
+        version: Some("0.1.0"),
         in_full: true,
         in_force: true,
         declared: declared.collect(),
@@ -1287,6 +1289,30 @@ fn a_patched_crate_of_a_named_registry_is_not_compared() {
     assert_eq!(of(corp, ", registry = \"mine\""), NOT_COMPARED);
     assert_eq!(of("", ", registry = \"mine\""), "read");
     assert_eq!(of(corp, ""), "read");
+}
+
+/// A name that many declarations inherit is put in the form in which names
+/// are compared once.
+#[test]
+fn each_inherited_name_is_read_once() {
+    let of = |declarations: usize, patch: &str| {
+        let uses: String = (0..declarations)
+            .map(|i| format!("[target.t{i}.dependencies]\nx.workspace = true\n"))
+            .collect();
+        let manifest = app(&format!(
+            "[workspace.dependencies]\nx = {{ package = \"A_a\", version = \"1\" }}\n\
+             {uses}{patch}"
+        ));
+        let a = registry("A_a 1.0.0");
+        let text = lock(&[("app 0.1.0", &["A_a"]), (&a, &[])]);
+        NAMES_READ.set(0);
+        assert_eq!(pair(&manifest, &text).state("Cargo.toml"), "read");
+        NAMES_READ.get()
+    };
+    for (patch, times) in [("", 1), ("[patch.crates-io]\nb = { path = \"b\" }", 2)] {
+        assert_eq!(of(1, patch), times);
+        assert_eq!(of(50, patch), times);
+    }
 }
 
 #[test]
@@ -1464,7 +1490,7 @@ fn without_edges_nothing_is_compared() {
         let module = Manifest {
             module: ModuleIdx(0),
             package: Some("app"),
-            version: Some("0.1.0".into()),
+            version: Some("0.1.0"),
             in_full: true,
             in_force: true,
             declared: vec![Declared {

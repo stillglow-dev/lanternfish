@@ -69,7 +69,7 @@ pub(crate) struct Manifest<'m> {
     /// `None` for a workspace that is no package.
     pub(crate) package: Option<&'m str>,
     /// `None` when it is not stated.
-    pub(crate) version: Option<String>,
+    pub(crate) version: Option<&'m str>,
     /// Whether the manifest was read in full.
     pub(crate) in_full: bool,
     /// Whether it is sure that this lockfile is the one in force.
@@ -112,8 +112,12 @@ struct Lookup<'g> {
     /// with one name, so one of them is no member, and the lockfile does not
     /// say which.
     shared: HashSet<String>,
-    /// The children of each local entry, by name.
-    children: HashMap<(u32, &'g str), Vec<u32>>,
+    /// The names of the entries as numbers.
+    names: HashMap<&'g str, u32>,
+    /// Those of the declarations; `None` for one that no entry has.
+    declared: HashMap<Place<'g>, Option<u32>>,
+    /// The children of each local entry, by the number of their name.
+    children: HashMap<(u32, u32), Vec<u32>>,
 }
 
 impl<'g> Lookup<'g> {
@@ -135,13 +139,19 @@ impl<'g> Lookup<'g> {
                 local.entry(&e.name).or_default().push(n as u32);
             }
         }
-        let mut children: HashMap<(u32, &str), Vec<u32>> = HashMap::new();
+        let mut names: HashMap<&str, u32> = HashMap::new();
+        for e in &graph.entries {
+            let next = names.len() as u32;
+            names.entry(&e.name).or_insert(next);
+        }
+        let mut children: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
         for e in &graph.edges {
             let entry = |n: u32| graph.entries.get(n as usize);
             if let (Some(parent), Some(child)) = (entry(e.parent), entry(e.child)) {
-                if parent.source == EntrySource::Local {
-                    let of = children.entry((e.parent, child.name.as_str())).or_default();
-                    of.push(e.child);
+                if parent.source == EntrySource::Local
+                    && let Some(name) = names.get(child.name.as_str())
+                {
+                    children.entry((e.parent, *name)).or_default().push(e.child);
                 }
             }
         }
@@ -164,6 +174,8 @@ impl<'g> Lookup<'g> {
             sources,
             local,
             shared,
+            names,
+            declared: HashMap::new(),
             children,
         }
     }
@@ -182,7 +194,7 @@ impl<'g> Lookup<'g> {
         }
         let version = |n: &&u32| {
             let e = self.graph.entries.get(**n as usize);
-            e.is_some_and(|e| m.version.as_deref() == Some(e.version.as_str()))
+            e.is_some_and(|e| m.version == Some(e.version.as_str()))
         };
         match (all.iter().find(version), all.as_slice()) {
             (Some(n), _) => Some(*n),
@@ -202,9 +214,16 @@ impl<'g> Lookup<'g> {
         if self.graph.status().edges_state() == LockState::NotRead {
             return NOT_COMPARED;
         }
-        let name = normalize_name(Ecosystem::Cargo, d.name);
+        let name = match self.declared.get(&Place(d.name)) {
+            Some(known) => *known,
+            None => {
+                let name = self.names.get(compared_name(d.name).as_str()).copied();
+                self.declared.insert(Place(d.name), name);
+                name
+            }
+        };
         let mut state = STALE;
-        let listed = self.children.get(&(own, name.as_str()));
+        let listed = name.and_then(|name| self.children.get(&(own, name)));
         let listed = listed.map_or(&[][..], Vec::as_slice);
         if listed.len() > self.caps.candidates {
             return NOT_COMPARED;
@@ -248,6 +267,13 @@ impl<'g> Lookup<'g> {
         }
         state
     }
+}
+
+/// A declared name in the form in which names are compared.
+pub(crate) fn compared_name(name: &str) -> String {
+    #[cfg(test)]
+    tests::NAMES_READ.with(|n| n.set(n.get() + 1));
+    normalize_name(Ecosystem::Cargo, name)
 }
 
 fn start<'g>(m: &Manifest<'g>, lookup: Option<&mut Lookup<'g>>) -> LockModule {
