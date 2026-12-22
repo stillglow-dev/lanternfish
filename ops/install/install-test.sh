@@ -15,13 +15,18 @@
 # real one fails. The fake quick-start script records how it was run.
 # Nothing runs against a real Docker engine, the real HOME or the network.
 #
-# The installer runs under every POSIX shell found here: /bin/sh, dash
-# and bash --posix, both as `sh install.sh ...` and piped
+# The installer runs under every POSIX shell found here: /bin/sh, dash,
+# bash --posix and busybox sh, both as `sh install.sh ...` and piped
 # (`cat install.sh | sh -s -- ...`, as from curl). Every run gets a fresh
 # temporary HOME and a cleared environment (env -i).
 #
 # Needs python3, openssl, /usr/bin/curl and /usr/bin/ssh-keygen.
-# Usage: ops/install/install-test.sh [--quick]   (--quick: /bin/sh only)
+# Usage: ops/install/install-test.sh [--quick] [--shell SH] [--part PART]
+#   --quick      /bin/sh only
+#   --shell SH   this shell only ("/bin/busybox sh")
+#   --part PART  only this part of each shell's tests: install, signals (and
+#                an output that is gone) or rest; the parts and the shells
+#                can run at the same time
 set -euo pipefail
 for v in $(compgen -e); do
   case "$v" in
@@ -34,8 +39,18 @@ export LC_ALL=C
 ROOT="$(cd "$(dirname "$0")/../.." && pwd -P)"
 TPL="$ROOT/ops/install/install.sh.in"
 FILL="$ROOT/scripts/release-installer.sh"
-QUICK=0
-[ "${1:-}" != --quick ] || QUICK=1
+QUICK=0 ONLY='' PART=''
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --quick) QUICK=1 ;;
+    --shell) ONLY="${2:?--shell needs a shell}"; shift ;;
+    --part)
+      case "${2:-}" in install | signals | rest) PART="$2" ;; *) echo "install-test.sh: --part install, signals or rest" >&2; exit 2 ;; esac
+      shift ;;
+    *) echo "install-test.sh: unknown argument: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
 
 for t in python3 openssl; do
   command -v "$t" >/dev/null 2>&1 || { echo "install-test.sh: needs $t" >&2; exit 1; }
@@ -984,7 +999,7 @@ fprs="$(for k in primary backup; do /usr/bin/ssh-keygen -l -E sha256 -f "$K/$k.p
 truth "fill: the fingerprints are ssh-keygen's, in order ($fprs)" \
   "$(grep -qx "  LF_PUBKEY_FPRS='$fprs'" "$TMP/s/good.sh"; echo $?)"
 sed '$d' "$TMP/s/good.sh" >"$TMP/s/lib.sh"
-for s in /bin/sh /bin/dash /usr/bin/dash "/bin/bash --posix"; do
+for s in /bin/sh /bin/dash /usr/bin/dash "/bin/bash --posix" "/bin/busybox sh"; do
   [ -x "${s%% *}" ] || continue
   truth "the filled script parses under $s -n" "$($s -n "$TMP/s/good.sh" >/dev/null 2>&1; echo $?)"
 done
@@ -1034,9 +1049,11 @@ if [ "$QUICK" = 0 ]; then
     if [ -x "$d" ]; then SHELLS+=("$d"); break; fi
   done
   [ -x /bin/bash ] && SHELLS+=("/bin/bash --posix")
+  [ -x /bin/busybox ] && SHELLS+=("/bin/busybox sh")
 fi
+[ -z "$ONLY" ] || SHELLS=("$ONLY")
 
-suite() {
+suite_install() {
   local n f g s k l
   IPATH="$TPATH"
   XENV=()
@@ -1876,11 +1893,23 @@ b"
   check "[$SH] ~/.curlrc is ignored (an untrusted certificate stays refused)" 1 "$rc" "$out" "download failed"
   truth "[$SH] ~/.curlrc: nothing installed" "$([ ! -e "$H/.local" ]; echo $?)"
 
+}
+
+suite_signals() {
+  local n f g s k l
+  IPATH="$TPATH"
+  XENV=()
+  # A check that the installer knows what goes on needs a ps that lists the
+  # arguments of a process; busybox sh runs its own ps, which does not. (It
+  # then says what may be left, which the other checks hold it to.)
+  local psok=1
+  $SH -c 'ps -ww -o args= -p "$$"' >/dev/null 2>&1 || psok=0
+  pstruth() { if [ "$psok" = 1 ]; then truth "$@"; else echo "skip $1: this shell's ps does not say"; fi; }
   # --- interrupted, then resumed ----------------------------------------------------------
   newhome
   # The wait below is for this run's fetch of the server archive: an
   # earlier fetch in the log (the previous shell's resumed run) would send
-  # TERM during the checks before any download, where no trap is set yet.
+  # TERM during the checks before any download.
   : >"$SRVLOG.tmp"; grep -v "^GET /slow/" "$SRVLOG" >"$SRVLOG.tmp" || true; mv -f "$SRVLOG.tmp" "$SRVLOG"
   truth "[$SH] interrupted download: no earlier fetch of the server archive in the log" "$(! grep -q "^GET /slow/$SRV_ARM" "$SRVLOG"; echo $?)"
   set -m
@@ -1963,7 +1992,7 @@ b"
           "$(nobuilt && ! ls "$(E)/tags" | grep -q -- '-try\.' && ! named && nothing && [ -z "$(ls -A "$TMP/t")" ]; echo $?)"
         if [ "$bld:$to" = buildx:alone ]; then
           truth "[$SH] ... the build was stopped before it loaded anything: nothing to remove" "$(! grep -q '^image rm' "$TMP/docker.log"; echo $?)"
-          truth "[$SH] ... and nothing is said to be still building" "$(! grep -q 'had not ended\|may still load' "$TMP/int.out"; echo $?)"
+          pstruth "[$SH] ... and nothing is said to be still building" "$(! grep -q 'had not ended\|may still load' "$TMP/int.out"; echo $?)"
           sleep 3
           truth "[$SH] ... nor once the build's time is over (docker's child was stopped too)" "$(nobuilt && ! ls "$(E)/tags" | grep -q -- '-try\.'; echo $?)"
         fi
@@ -2198,7 +2227,7 @@ b"
   : >"$(E)/release"
   wait "$n" && rc=0 || rc=$?
   check "[$SH] TERM once the build ended well and its image is removed, no ps: exit 143" 143 "$rc" "$(cat "$TMP/int.out")" "interrupted (TERM)"
-  truth "[$SH] ... and nothing is said to be still building" "$([ -e "$(E)/held" ] && notry && ! grep -q 'had not ended\|may still load' "$TMP/int.out"; echo $?)"
+  pstruth "[$SH] ... and nothing is said to be still building" "$([ -e "$(E)/held" ] && notry && ! grep -q 'had not ended\|may still load' "$TMP/int.out"; echo $?)"
   # a build that failed and is gone, then a signal: no needless warning
   bgi good alone FD_BUILD_FAIL=other FD_HOLD=ask
   await test -e "$(E)/held" || true
@@ -2206,7 +2235,7 @@ b"
   : >"$(E)/release"
   wait "$n" && rc=0 || rc=$?
   check "[$SH] TERM after a failed build: exit 143" 143 "$rc" "$(cat "$TMP/int.out")" "interrupted (TERM): nothing was installed"
-  truth "[$SH] ... and nothing is said to be still building" "$([ -e "$(E)/held" ] && ! grep -q 'had not ended\|may still load' "$TMP/int.out"; echo $?)"
+  pstruth "[$SH] ... and nothing is said to be still building" "$([ -e "$(E)/held" ] && ! grep -q 'had not ended\|may still load' "$TMP/int.out"; echo $?)"
   # docker has another child, and the build has another parent
   bgi good alone FD_BUILD_SLEEP=30 FD_PLUGIN=detached FD_OTHER=1
   await test -e "$(E)/building" || true
@@ -2225,7 +2254,7 @@ b"
   sgn TERM
   wait "$n" && rc=0 || rc=$?
   check "[$SH] TERM, docker's process id is another process's by now: the temporary name named" 143 "$rc" "$(cat "$TMP/int.out")" "$STILL"
-  truth "[$SH] ... and that process is left alone" "$(kill -0 "$o" 2>/dev/null; echo $?)"
+  pstruth "[$SH] ... and that process is left alone" "$(kill -0 "$o" 2>/dev/null; echo $?)"
   kill -KILL "$o" "$(cat "$(E)/cli")" "$(cat "$(E)/plugin")" 2>/dev/null || true
   wait "$o" 2>/dev/null || true
   # a signal just after a temporary directory is made (the script sends it
@@ -2490,6 +2519,12 @@ b"
   truth "[$SH] ... no temporary directory left" "$([ -z "$(ls -A "$TMP/t")" ]; echo $?)"
   inst good --try "$REPOS"
   check "[$SH] after that, a re-run completes" 0 "$rc" "$out" "already installed"
+}
+
+suite_rest() {
+  local n f g s k l
+  IPATH="$TPATH"
+  XENV=()
   # the build's output: a carriage return is a line end, not a '?'; other control characters are
   newhome; fdenv FD_BUILD_CR=1; : >"$TMP/docker.log"
   XENV=(FD_BUILD_CR=1)
@@ -2557,7 +2592,9 @@ s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
 
 for SH in "${SHELLS[@]}"; do
   echo "== installer under $SH"
-  suite
+  for p in install signals rest; do
+    [ -n "$PART" ] && [ "$PART" != "$p" ] || "suite_$p"
+  done
 done
 
 echo "install-test.sh: $CHECKS checks, $FAILS failed (shells: ${SHELLS[*]})"
