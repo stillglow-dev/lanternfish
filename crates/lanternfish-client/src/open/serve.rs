@@ -255,9 +255,8 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 impl Serve {
     /// Bind `127.0.0.1:P` and, where there is IPv6, `[::1]:P`, for a port P
-    /// the system picks
-    /// (without `SO_REUSEADDR` or `SO_REUSEPORT`), and make the name, the
-    /// start code and the cookie.
+    /// the system picks (without `SO_REUSEADDR` or `SO_REUSEPORT`), and make
+    /// the name, the start code and the cookie.
     pub fn bind(opts: Options) -> Result<Serve, String> {
         let listeners = bind_both()?;
         let port = listeners[0].local_addr().map_err(|e| e.to_string())?.port();

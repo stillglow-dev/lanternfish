@@ -7,6 +7,11 @@
 //! sockets can never match: a connection from another account is refused
 //! because nothing is found, not because something is recognised.
 //!
+//! On Linux the kernel is asked for the one socket with the connection's
+//! addresses and names the account that made it (the `linux` module). It
+//! does not name the process. `lfrg open` itself still refuses to run
+//! there: how it would start a browser is not decided.
+//!
 //! The scan produces records; [`find`] decides over them, so the rule can
 //! be tested on fixtures.
 
@@ -15,10 +20,14 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 /// TCP state `ESTABLISHED` (`TSI_S_ESTABLISHED`).
 pub const ESTABLISHED: i32 = 4;
 
+/// The process id of a socket whose owner's uid is known and whose process
+/// is not (Linux).
+pub const NO_PID: i32 = 0;
+
 /// One TCP socket held by a process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SockRec {
-    /// The process holding it.
+    /// The process holding it, or [`NO_PID`].
     pub pid: i32,
     /// The process's effective uid.
     pub uid: u32,
@@ -72,15 +81,24 @@ pub fn find(recs: &[SockRec], uid: u32, ours: SocketAddr, theirs: SocketAddr) ->
 pub trait PeerLookup: Send + Sync + std::fmt::Debug {
     /// The verdict for a connection accepted on `ours` from `theirs`.
     fn lookup(&self, ours: SocketAddr, theirs: SocketAddr) -> Verdict;
+
+    /// Does a verdict name the process? Else it is `One(NO_PID)`.
+    fn names_process(&self) -> bool {
+        true
+    }
 }
 
-/// The system's lookup, where there is one (macOS).
+/// The system's lookup, where there is one (macOS and Linux).
 pub fn system() -> Option<Box<dyn PeerLookup>> {
     #[cfg(target_os = "macos")]
     {
         Some(Box::new(macos::Libproc::new()))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        Some(Box::new(linux::SockDiag::new()))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         None
     }
@@ -94,10 +112,15 @@ pub(crate) fn no_ipv6(e: &std::io::Error) -> bool {
 }
 
 /// Make a loopback connection to a throwaway listener, per family, and
-/// require `look` to find its client end in this very process. IPv6 is
+/// require `look` to find its client end in this very process (of this
+/// user, where the lookup does not name processes). IPv6 is
 /// skipped only when the system has no `::1` or no IPv6 at all.
 pub fn self_test(look: &dyn PeerLookup) -> Result<(), String> {
-    let me = i32::try_from(std::process::id()).map_err(|_| "process id".to_string())?;
+    let me = if look.names_process() {
+        i32::try_from(std::process::id()).map_err(|_| "process id".to_string())?
+    } else {
+        NO_PID
+    };
     for ip in [
         IpAddr::V4(Ipv4Addr::LOCALHOST),
         IpAddr::V6(Ipv6Addr::LOCALHOST),
@@ -119,6 +142,9 @@ pub fn self_test(look: &dyn PeerLookup) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[cfg(target_os = "linux")]
+mod linux;
 
 #[cfg(target_os = "macos")]
 mod macos {
