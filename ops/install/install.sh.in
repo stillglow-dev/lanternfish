@@ -1563,10 +1563,23 @@ lf_dk_bg() {
 # image after docker was told to stop); never to another process. The
 # wait ends when they have all ended, after 60 s, or at a second signal
 # to the script's process group (a second Ctrl-C). lf_bg_left=1 when they
-# had not ended.
+# had not ended, or when that is not known.
 lf_stop_bg() {
   lf_bg_left=0
-  [ -n "${lf_tmp:-}" ] && [ -s "$lf_tmp/bg.pid" ] && [ ! -e "$lf_tmp/bg.rc" ] || return 0
+  [ -n "${lf_tmp:-}" ] && [ -s "$lf_tmp/bg.pid" ] || return 0
+  if [ -e "$lf_tmp/bg.rc" ]; then
+    # docker ended and its status was noted. After a buildx build that did
+    # not succeed, buildx may go on without docker (docker was killed, or a
+    # signal ended docker alone): it is found by the build's temporary
+    # name, random, among the arguments of all processes.
+    [ "${lf_in_build:-0}" = 1 ] && [ "${lf_builder:-}" = buildx ] && [ -n "${lf_btag:-}" ] &&
+      [ "$(cat "$lf_tmp/bg.rc" 2>/dev/null)" != 0 ] || return 0
+    lf_ps=$(ps -A -ww -o args= 2>/dev/null) || lf_bg_left=1
+    case "$lf_ps" in
+      *"$lf_btag"*) lf_bg_left=1 ;;
+    esac
+    return 0
+  fi
   lf_p=$(sed -n '1p' "$lf_tmp/bg.pid")
   case "$lf_p" in
     '' | *[!0-9]*) return 0 ;;
@@ -1581,6 +1594,10 @@ lf_stop_bg() {
   # Its children, listed before docker is stopped (they lose it as their
   # parent when it ends).
   lf_ps=$(ps -A -o pid= -o ppid= 2>/dev/null | awk -v p="$lf_p" '$2 == p && $1 ~ /^[0-9]+$/ { print $1 }')
+  # None found during a buildx build: docker may have been ending already
+  # (kill -0 also finds a process that is just ending), and buildx, its
+  # child, may go on under another parent. Its end is not known.
+  [ -n "$lf_ps" ] || [ "${lf_in_build:-0}" != 1 ] || [ "${lf_builder:-}" != buildx ] || lf_bg_left=1
   kill -TERM $lf_ps "$lf_p" 2>/dev/null || :
   lf_say "stopping docker (process $lf_p${lf_ps:+ and its child processes $(echo $lf_ps)}) and waiting for it to end, for 60 s at most (a second Ctrl-C stops waiting)" >&2
   lf_hurry=0 lf_w=0

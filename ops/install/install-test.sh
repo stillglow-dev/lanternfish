@@ -427,8 +427,12 @@ gets() { grep -c "^GET /$1/" "$SRVLOG" || true; }
 # make its socket in TMPDIR): docker goes on waiting, and the child builds
 # and loads; a TERM to the child stops it. FD_PLUGIN=orphan: docker dies
 # of a TERM, and the child ignores it, builds and loads after docker died
-# (FD_STATE/plugin holds the child's process id). FD_STEPS_FIRST=1 has
-# the classic build make its steps first, then wait FD_BUILD_SLEEP.
+# (FD_STATE/plugin holds the child's process id, FD_STATE/cli docker's).
+# FD_PLUGIN=detached: the same child, but docker is not its parent, and
+# lives until a TERM (FD_STATE/building: the build has printed its first
+# lines, and does not die of a closed pipe when their reader ends): what the installer finds when docker is ending just
+# as it looks (docker still answers, its child has another parent
+# already). FD_STEPS_FIRST=1 has the classic build make its steps first, then wait FD_BUILD_SLEEP.
 # Every call is logged to FD_LOG.
 cat >"$TMP/fakebin/docker" <<'EOF'
 #!/bin/sh
@@ -612,6 +616,11 @@ case "$*" in
     ls -A1 "$src" ;;
   "buildx build "* | "build "*)
     if [ "$1" = buildx ] && [ -z "${FD_IN_PLUGIN:-}" ]; then
+      echo "$$" >"$S/cli"
+      if [ "${FD_PLUGIN:-}" = detached ]; then
+        (FD_IN_PLUGIN=1 "$0" "$@" &)
+        exec sleep 60
+      fi
       [ "${FD_PLUGIN:-}" = orphan ] || trap ':' TERM HUP
       FD_IN_PLUGIN=1 "$0" "$@" &
       k=$!
@@ -619,9 +628,10 @@ case "$*" in
       while kill -0 "$k" 2>/dev/null; do wait "$k" && r=0 || r=$?; done
       exit "$r"
     fi
-    if [ -n "${FD_IN_PLUGIN:-}" ] && [ "${FD_PLUGIN:-}" = orphan ]; then
-      trap '' TERM HUP INT
-      echo "$$" >"$S/plugin"
+    if [ -n "${FD_IN_PLUGIN:-}" ]; then
+      case "${FD_PLUGIN:-}" in
+        orphan | detached) trap '' TERM HUP INT; echo "$$" >"$S/plugin" ;;
+      esac
     fi
     bx=0; [ "$1" != buildx ] || bx=1
     iid='' plat='' ctx='' btag='' meta=''
@@ -650,6 +660,7 @@ case "$*" in
     # as BuildKit does: the step echoed, with the refusal text in it
     echo "#6 [2/5] RUN apt-get update  && apt-get install -y git ca-certificates tini  && git --version | awk '{ print \"lanternfish: git is missing or older than 2.46, the minimum of lanternfish-daemon (MIN_GIT)\" }'"
     [ -z "${FD_BUILD_CR:-}" ] || printf 'step one\r\nprogress 10%%\rprogress 50%%\n\033[1mbold\n'
+    : >"$S/building"
     [ -z "${FD_BUILD_SLEEP:-}" ] || [ "${FD_STEPS_FIRST:-0}" = 1 ] || sleep "$FD_BUILD_SLEEP"
     if [ "${FD_TAG_DURING_BUILD:-0}" = 1 ]; then
       o=$(hexof other); echo "linux|arm64|10001:10001|0.2.0|other|1765000000|2025-12-06T05:46:40Z|$LABELS" >"$S/ids/$o"
@@ -2007,14 +2018,55 @@ b"
     >"$TMP/int.out" 2>&1 </dev/null) &
   n=$!
   set +m
-  for _ in $(seq 1 150); do [ -s "$(E)/plugin" ] && break; sleep 0.1; done
-  sleep 0.3
+  for _ in $(seq 1 150); do [ -e "$(E)/building" ] && break; sleep 0.1; done
+  # (the installer is held until docker is gone: on a busy machine it can
+  # look first, and would then find the child and wait for it)
+  cli="$(cat "$(E)/cli")"
+  kill -STOP "$n"
   kill -TERM -- "-$n" 2>/dev/null || true
+  for _ in $(seq 1 150); do kill -0 "$cli" 2>/dev/null || break; sleep 0.1; done
+  truth "[$SH] TERM to the group, buildx's child outlives docker: docker is gone before the installer looks" "$(! kill -0 "$cli" 2>/dev/null; echo $?)"
+  kill -CONT "$n"
   wait "$n" && rc=0 || rc=$?
   check "[$SH] TERM to the group, buildx's child outlives docker: the temporary name and its removal named" 143 "$rc" "$(cat "$TMP/int.out")" \
     "may still load its image under the temporary name $TRYTAG: docker image ls shows it, docker image rm $TRYTAG removes it"
   for _ in $(seq 1 100); do ls "$(E)/tags" | grep -q -- '-try\.' && break; sleep 0.1; done
   truth "[$SH] ... (and it did load: the message was true)" "$(ls "$(E)/tags" | grep -q -- '-try\.'; echo $?)"
+  # docker still answers when the installer looks, but its child is not
+  # found (docker was ending, and the child has another parent already):
+  # the end of the build is not known, and the temporary name is named
+  newhome; fdenv FD_BUILD_SLEEP=30 FD_PLUGIN=detached; : >"$TMP/docker.log"
+  (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
+    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/good.sh" --try "$REPOS" --port "$FREE" \
+    >"$TMP/int.out" 2>&1 </dev/null) &
+  n=$!
+  for _ in $(seq 1 150); do [ -e "$(E)/building" ] && break; sleep 0.1; done
+  kill -TERM "$n" 2>/dev/null || true
+  wait "$n" && rc=0 || rc=$?
+  o="$(cat "$TMP/int.out")"
+  truth "[$SH] TERM, docker there but its child not found: docker is stopped, no child named, and the build goes on" \
+    "$(grep -q 'stopping docker (process [0-9]*) and waiting' <<<"$o" && kill -0 "$(cat "$(E)/plugin")" 2>/dev/null; echo $?)"
+  check "[$SH] ... the temporary name and its removal named" 143 "$rc" "$o" \
+    "may still load its image under the temporary name $TRYTAG: docker image ls shows it, docker image rm $TRYTAG removes it"
+  kill -KILL "$(cat "$(E)/plugin")" 2>/dev/null || true
+  # docker is killed and its status noted, its child goes on (the script
+  # still waits: the child holds the pipe of the build's output), then a
+  # signal: docker's end is not the build's, and the temporary name is named
+  newhome; fdenv FD_BUILD_SLEEP=30 FD_PLUGIN=orphan; : >"$TMP/docker.log"
+  (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
+    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/good.sh" --try "$REPOS" --port "$FREE" \
+    >"$TMP/int.out" 2>&1 </dev/null) &
+  n=$!
+  for _ in $(seq 1 150); do [ -e "$(E)/building" ] && break; sleep 0.1; done
+  kill -KILL "$(cat "$(E)/cli")" 2>/dev/null || true
+  for _ in $(seq 1 150); do grep -qs . "$TMP/t"/lanternfish-install.*/bg.rc && break; sleep 0.1; done
+  truth "[$SH] docker killed during the build, its child goes on: docker's status is noted, and the installer still waits" \
+    "$(grep -qs . "$TMP/t"/lanternfish-install.*/bg.rc && kill -0 "$n" 2>/dev/null && kill -0 "$(cat "$(E)/plugin")" 2>/dev/null; echo $?)"
+  kill -TERM "$n" 2>/dev/null || true
+  wait "$n" && rc=0 || rc=$?
+  check "[$SH] ... then TERM: the temporary name and its removal named" 143 "$rc" "$(cat "$TMP/int.out")" \
+    "may still load its image under the temporary name $TRYTAG: docker image ls shows it, docker image rm $TRYTAG removes it"
+  kill -KILL "$(cat "$(E)/plugin")" 2>/dev/null || true
   # a signal to the installer alone during the check of DIR, after the
   # pull (which left its status): the check's docker is stopped and waited for
   newhome; fdenv FD_RUN_SLEEP=30; : >"$TMP/docker.log"
