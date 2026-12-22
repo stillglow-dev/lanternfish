@@ -31,10 +31,11 @@
 //!
 //! `restore`, and the index role with the setting off ([`remove_unused`]),
 //! remove the whole directory: nothing reads it then, it is derived from
-//! source code, and the graph can always be built again.
+//! source code, and the graph can always be built again. Nothing below a
+//! mount in it is removed.
 
 use std::fs::{DirBuilder, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -252,7 +253,7 @@ fn count_refs(m: &Manifest, rule: &NameRule) -> (u64, u64) {
 /// a file in its place is refused.
 fn private_dir(dir: &Path) -> Result<()> {
     match DirBuilder::new().mode(0o700).create(dir) {
-        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+        Err(e) if e.kind() != ErrorKind::AlreadyExists => {
             return Err(e).with_context(|| format!("creating {}", dir.display()));
         }
         _ => {}
@@ -266,42 +267,83 @@ fn private_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Remove `p`, whatever it is; a link itself, never what it names. Nothing
-/// there is fine.
-fn remove_any(p: &Path) -> Result<()> {
-    let r = match std::fs::symlink_metadata(p) {
-        Ok(m) if m.is_dir() => std::fs::remove_dir_all(p),
-        Ok(_) => std::fs::remove_file(p),
-        Err(e) => Err(e),
+/// Remove `p`, whatever it is; a link itself, never what it names, and
+/// nothing below a mount point. Goes on past what cannot be removed and
+/// gives the first error. Nothing there is fine.
+fn remove_tree(p: &Path) -> Result<()> {
+    let is_dir = std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    let remove = || match is_dir {
+        true => std::fs::remove_dir(p),
+        false => std::fs::remove_file(p),
     };
-    match r {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            Err(e).with_context(|| format!("removing {}", p.display()))
+    let mut r = remove();
+    if is_dir
+        && r.as_ref()
+            .is_err_and(|e| e.kind() == ErrorKind::DirectoryNotEmpty)
+    {
+        let mut below = Ok(());
+        for e in std::fs::read_dir(p).with_context(|| format!("listing {}", p.display()))? {
+            below = below.and(remove_tree(&e?.path()));
         }
-        _ => Ok(()),
+        below?;
+        r = remove();
+    }
+    match r {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        // The kernel says so of a mount point before it looks into it.
+        Err(e) if e.kind() == ErrorKind::ResourceBusy => {
+            Err(e).with_context(|| format!("{} is a mount point: unmount it", p.display()))
+        }
+        r => r.with_context(|| format!("removing {}", p.display())),
     }
 }
 
-/// Remove `dir` (`data_dir/deps`), whatever it is, durably.
-pub(crate) fn remove_dir(dir: &Path) -> Result<()> {
-    remove_any(dir)?;
-    sync(dir.parent().context("deps/ has no parent")?)
+/// What stays in `deps/` while the graph `cur` is in use.
+fn kept(cur: Option<&Current>) -> Vec<&str> {
+    let mut keep = vec![LOCK_FILE];
+    keep.extend(cur.iter().flat_map(|c| [CURRENT_FILE, c.file.as_str()]));
+    keep
 }
 
-/// Remove everything in `dir` but the lock and, of the graph in use,
-/// `CURRENT` and the graph. One error names all that could not be removed.
-fn sweep(dir: &Path, cur: Option<&Current>) -> Result<()> {
+/// Remove everything in `dir` less `keep`; one error names all that could
+/// not be removed.
+fn clear(dir: &Path, keep: &[&str]) -> Result<()> {
     let list = || format!("listing {}", dir.display());
     let mut failed = Vec::new();
     for e in std::fs::read_dir(dir).with_context(list)? {
         let name = e.with_context(list)?.file_name();
-        let used = cur.is_some_and(|c| name == CURRENT_FILE || name == c.file.as_str());
-        if !used && name != LOCK_FILE {
-            failed.extend(remove_any(&dir.join(&name)).err().map(|e| format!("{e:#}")));
+        if !keep.iter().any(|k| name == *k) {
+            failed.extend(
+                remove_tree(&dir.join(&name))
+                    .err()
+                    .map(|e| format!("{e:#}")),
+            );
         }
     }
     ensure!(failed.is_empty(), "{}", failed.join("; "));
     Ok(())
+}
+
+/// Remove `dir` (`data_dir/deps`), whatever it is, durably. A mount point
+/// stays, empty.
+pub(crate) fn remove_dir(dir: &Path) -> Result<()> {
+    if std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+        clear(dir, &[])?;
+        sync(dir)?;
+        match std::fs::remove_dir(dir) {
+            Err(e) if e.kind() == ErrorKind::ResourceBusy => {}
+            r => r.with_context(|| format!("removing {}", dir.display()))?,
+        }
+    } else {
+        remove_tree(dir)?;
+    }
+    sync(dir.parent().context("deps/ has no parent")?)
+}
+
+/// [`clear`] all but the lock and, of the graph in use, `CURRENT` and the
+/// graph.
+fn sweep(dir: &Path, cur: Option<&Current>) -> Result<()> {
+    clear(dir, &kept(cur))
 }
 
 /// Sync a file or a directory.
@@ -889,7 +931,8 @@ mod tests {
         );
         assert_eq!(read_current(&dir).unwrap().len, 1);
         // `restore` changes the store only after this.
-        assert_eq!(steps(|| remove_dir(&dir).unwrap()), [sync_of(tmp.path())]);
+        let done = steps(|| remove_dir(&dir).unwrap());
+        assert_eq!(done, ["sync deps".to_string(), sync_of(tmp.path())]);
         assert!(!dir.exists());
     }
 

@@ -1132,6 +1132,22 @@ fn with_the_setting_off_the_directory_goes() {
     assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 1);
 }
 
+/// Ends when `deps/` is empty of what the program makes, whatever stays.
+fn remove_unused_once(dir: &Path) {
+    let (tx, done) = mpsc::channel();
+    let dir = dir.to_path_buf();
+    let timing = Timing {
+        backoff: |_| Duration::from_millis(100),
+        ..NO_PAUSE
+    };
+    std::thread::spawn(move || {
+        remove_unused(&dir, &timing, &Signal::default());
+        let _ = tx.send(());
+    });
+    done.recv_timeout(Duration::from_secs(10))
+        .expect("the removal ends");
+}
+
 /// One entry that cannot be removed keeps no other: the rest goes, then it
 /// is reported.
 #[test]
@@ -1156,10 +1172,36 @@ fn what_cannot_be_removed_keeps_nothing_else() {
         let Outcome::Failed(e) = fx.wake(&fx.host("")) else {
             panic!("{stuck}: not reported");
         };
-        assert!(e.contains(stuck), "{e}");
+        assert!(e.contains(stuck) && e.contains("unmount"), "{e}");
         assert_eq!(fx.files(), [stuck, "lock"], "{e}");
+        assert!(elsewhere.join("x").exists(), "{stuck}");
         let st = std::process::Command::new("umount").arg(&p).status();
         assert!(st.unwrap().success());
         std::fs::remove_dir(&p).unwrap();
     }
+    // Deeper down too.
+    fx.leave();
+    common::bind(&elsewhere, &fx.dir().join("build/more"));
+    assert!(matches!(fx.wake(&fx.host("")), Outcome::Failed(_)));
+    assert!(!fx.dir().join("build/out").exists());
+    assert!(elsewhere.join("x").exists());
+}
+
+/// With `deps/` a mount of its own, what the program made there goes and
+/// the mount stays.
+#[test]
+fn a_mount_in_the_place_of_the_directory_is_emptied() {
+    if !common::may_mount("a_mount_in_the_place_of_the_directory_is_emptied") {
+        return;
+    }
+    let fx = Fx::new();
+    let volume = fx.root.join("volume");
+    std::fs::create_dir(&volume).unwrap();
+    std::fs::create_dir(fx.dir()).unwrap();
+    common::bind(&volume, &fx.dir());
+    fx.publish();
+    assert!(matches!(fx.wake(&fx.host("")), Outcome::Built(_)));
+    fx.leave();
+    remove_unused_once(&fx.dir());
+    assert!(fx.files().is_empty());
 }
