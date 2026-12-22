@@ -961,6 +961,8 @@ impl<'a> Extractor<'a> {
                                 .strip_prefix(*dir)
                                 .unwrap_or(&p.dir)
                                 .trim_start_matches('/'),
+                            name: p.name.as_deref(),
+                            version: p.version.as_deref(),
                             in_full: in_full(p),
                             declared: p.deps.iter().map(declared).collect(),
                         })
