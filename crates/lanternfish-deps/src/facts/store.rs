@@ -15,12 +15,16 @@
 //! - `bf_fact` carries `combine`, the declaring line and notes.
 //!
 //! `bf_pin` and `bf_pin_ref` are filled by [`super::pins`]. The lock tables
-//! (`bf_lock*`) hold the types of [`super::locks`]. Nothing fills them yet,
-//! so no graph says `bf_lock_version` and [`has_lock_facts`] is false.
+//! (`bf_lock*`) hold the types of [`super::locks`]: the content of a
+//! lockfile once per build ([`LockSink`]), which snapshot has it and where
+//! its modules start with that snapshot's other rows.
+
+use std::collections::HashMap;
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 
+use super::locks::{FinishedLocks, LockContent, LockFormat, LockGraph};
 use super::{
     Candidate, CheckKind, Cite, Combine, Fact, Hop, ModuleFacts, Publisher, Role, Slot, Source,
     SourceKind, ValueKind,
@@ -597,6 +601,213 @@ pub fn read_fact(conn: &Connection, fact_id: i64) -> Result<Option<Fact>> {
         candidates,
         notes: parse(&notes)?,
     }))
+}
+
+/// The lockfile contents a build has stored so far, by blob and format.
+#[derive(Debug, Default)]
+pub struct LockStore {
+    known: HashMap<(String, LockFormat), StoredLock>,
+}
+
+/// One stored content: see [`LockContent::Stored`].
+#[derive(Debug, Clone, Copy)]
+struct StoredLock {
+    lock_id: i64,
+    edges: u64,
+    digest: [u8; 32],
+}
+
+/// Takes the graphs of a build and stores each content once, so that none
+/// has to stay in memory: a corpus and an [`crate::ExtractCache`] then hold
+/// only ids. Made by [`crate::store::GraphWriter::locks`].
+#[derive(Debug)]
+pub struct LockSink<'a> {
+    conn: &'a Connection,
+    store: &'a mut LockStore,
+}
+
+fn count(n: u64) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+impl<'a> LockSink<'a> {
+    pub(crate) fn new(conn: &'a Connection, store: &'a mut LockStore) -> Self {
+        LockSink { conn, store }
+    }
+
+    /// Store a graph, unless this build has already stored the blob's.
+    ///
+    /// The bytes alone decide a graph. If two graphs of one blob differ, a
+    /// reader took something from elsewhere, and whichever came first would
+    /// speak for the other's repository: that is an error, never a choice.
+    pub fn store(&mut self, blob_oid: &str, g: &LockGraph) -> Result<LockContent> {
+        let digest = g.digest();
+        let key = (blob_oid.to_string(), g.format);
+        let stored = match self.store.known.get(&key) {
+            Some(s) => {
+                anyhow::ensure!(
+                    s.digest == digest,
+                    "two readings of lockfile blob {blob_oid} differ"
+                );
+                *s
+            }
+            None => {
+                let s = StoredLock {
+                    lock_id: insert_graph(self.conn, blob_oid, g)?,
+                    edges: g.edges.len() as u64,
+                    digest,
+                };
+                self.store.known.insert(key, s);
+                s
+            }
+        };
+        Ok(LockContent::Stored {
+            lock_id: stored.lock_id,
+            edges: stored.edges,
+            digest: stored.digest,
+        })
+    }
+}
+
+fn insert_graph(conn: &Connection, blob_oid: &str, g: &LockGraph) -> Result<i64> {
+    let st = g.status();
+    conn.prepare_cached(
+        "INSERT INTO bf_lock(blob_oid, format, format_version, entries_state, edges_state,
+           entries_reason, edges_reason, skipped, dangling)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+    )?
+    .execute(params![
+        blob_oid,
+        g.format.as_str(),
+        g.format_version,
+        st.entries_state().as_str(),
+        st.edges_state().as_str(),
+        st.entries_reason().map(|r| r.as_str()),
+        st.edges_reason().map(|r| r.as_str()),
+        count(g.skipped),
+        count(g.dangling)
+    ])?;
+    let id = conn.last_insert_rowid();
+    let mut entry = conn.prepare_cached(
+        "INSERT INTO bf_lock_entry(lock_id, n, name, version, src, flags, line)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?;
+    for (n, e) in g.entries.iter().enumerate() {
+        entry.execute(params![
+            id,
+            n as i64,
+            e.name,
+            e.version,
+            e.source.code(),
+            e.flags,
+            e.line
+        ])?;
+    }
+    let mut edge = conn.prepare_cached(
+        "INSERT INTO bf_lock_edge(lock_id, child, parent, kind) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for e in &g.edges {
+        edge.execute(params![id, e.child, e.parent, e.kind_code()])?;
+    }
+    Ok(id)
+}
+
+/// Write the lockfiles of one snapshot. `module_ids` are the graph's ids of
+/// the snapshot's modules, by position.
+pub fn write_locks(
+    sink: &mut LockSink<'_>,
+    snapshot_id: i64,
+    module_ids: &[i64],
+    locks: &FinishedLocks,
+) -> Result<()> {
+    let conn = sink.conn;
+    for l in locks.as_slice() {
+        let content = match &l.content {
+            LockContent::Graph(g) => sink.store(&l.blob_oid, g)?,
+            other => other.clone(),
+        };
+        let lock_id = match content {
+            LockContent::Stored { lock_id, .. } => {
+                // The id was given out during extraction. In another
+                // database it would name another repository's lockfile.
+                let ours = conn
+                    .prepare_cached(
+                        "SELECT 1 FROM bf_lock WHERE id = ?1 AND blob_oid = ?2 AND format = ?3",
+                    )?
+                    .exists(params![lock_id, l.blob_oid, l.format.as_str()])?;
+                anyhow::ensure!(ours, "a lockfile's content is not in this database");
+                Some(lock_id)
+            }
+            LockContent::Graph(_) | LockContent::NotRead => None,
+        };
+        conn.prepare_cached(
+            "INSERT INTO bf_lockfile(snapshot_id, path, format, blob_oid, lock_id, entries_state,
+               edges_state, entries_reason, edges_reason)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )?
+        .execute(params![
+            snapshot_id,
+            l.path,
+            l.format.as_str(),
+            l.blob_oid,
+            lock_id,
+            l.status.entries_state().as_str(),
+            l.status.edges_state().as_str(),
+            l.status.entries_reason().map(|r| r.as_str()),
+            l.status.edges_reason().map(|r| r.as_str())
+        ])?;
+        let lockfile_id = conn.last_insert_rowid();
+        let mut loose = conn.prepare_cached(
+            "INSERT INTO bf_lock_loose(lockfile_id, entry, grp) VALUES (?1, ?2, ?3)",
+        )?;
+        for r in &l.loose {
+            loose.execute(params![lockfile_id, r.entry, r.group])?;
+        }
+        let mut module = conn.prepare_cached(
+            "INSERT INTO bf_lock_module(module_id, lockfile_id, roots_state, reason)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        let mut root = conn.prepare_cached(
+            "INSERT INTO bf_lock_root(module_id, entry, kind) VALUES (?1, ?2, ?3)",
+        )?;
+        for m in &l.modules {
+            // A module without a row counts as one whose lockfile is not
+            // read, so leaving one out hides nothing.
+            let Some(&mid) = module_ids.get(m.module.0 as usize) else {
+                continue;
+            };
+            module.execute(params![
+                mid,
+                lockfile_id,
+                m.state.state().as_str(),
+                m.state.reason().map(|r| r.as_str())
+            ])?;
+            for s in &m.starts {
+                root.execute(params![mid, s.entry, s.kind.code()])?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Delete the contents that no snapshot reads: extraction stores a graph
+/// before the snapshot's edge budget decides whether it is kept.
+pub fn drop_unused_locks(conn: &Connection) -> Result<()> {
+    for (table, id) in [
+        ("bf_lock_edge", "lock_id"),
+        ("bf_lock_entry", "lock_id"),
+        ("bf_lock", "id"),
+    ] {
+        conn.execute(
+            &format!(
+                "DELETE FROM {table} WHERE {id} IN (
+                   SELECT id FROM bf_lock WHERE id NOT IN (
+                     SELECT lock_id FROM bf_lockfile WHERE lock_id IS NOT NULL))"
+            ),
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 /// Counts of the build-fact pass, for the build report.

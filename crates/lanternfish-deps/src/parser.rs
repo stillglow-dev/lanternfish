@@ -8,9 +8,12 @@
 //! split is the security boundary: hostile repo content only ever reaches
 //! bounded, panic-free parsing code.
 
-use lanternfish_core::{EntryMode, TreeEntry};
+use std::collections::{HashMap, HashSet};
+
+use lanternfish_core::{EntryMode, GlobListError, SkipReason, SkipRules, TreeEntry, Verdict};
 use serde::{Deserialize, Serialize};
 
+use crate::facts::locks::{LockFormat, LockOccurrence, LockReason};
 use crate::model::{
     Dependency, DiagCode, Diagnostic, Ecosystem, Module, ModuleRole, Provenance, Publication,
     Severity, SnapshotId,
@@ -321,15 +324,120 @@ pub struct Selected {
     pub kind: FileKind,
 }
 
-/// Run every parser's `detect` over a tree listing and apply the size and
-/// count caps, without reading anything. Oversized and over-count files
-/// become diagnostics. Symlinks, gitlinks and non-UTF-8 paths are never
-/// offered to parsers.
+/// The `never_index_content` globs of the index the graph belongs to. A
+/// lockfile that matches is not read: a search does not show its content,
+/// and its entries would. Manifests are read all the same.
+#[derive(Debug, Clone)]
+pub struct NeverIndexContent(SkipRules);
+
+impl Default for NeverIndexContent {
+    fn default() -> Self {
+        NeverIndexContent(SkipRules::LEGACY_D2)
+    }
+}
+
+impl NeverIndexContent {
+    /// Compile the globs as the index does, so that both exclude the same
+    /// paths.
+    pub fn new(globs: Vec<String>) -> Result<Self, GlobListError> {
+        SkipRules::LEGACY_D2
+            .with_globs(Vec::new(), globs)
+            .map(NeverIndexContent)
+    }
+
+    /// The globs as written.
+    pub fn globs(&self) -> Vec<String> {
+        self.0.spec().never_index_content
+    }
+
+    /// Whether the index leaves out the content at `path`.
+    pub fn matches(&self, path: &str) -> bool {
+        self.0.path_cap(EntryMode::Regular, path.as_bytes())
+            == Err(Verdict::PathOnly(SkipReason::Excluded))
+    }
+
+    /// The note on a lockfile that is left out. It does not name the glob,
+    /// which may name a private project.
+    pub(crate) fn note(path: &str, blob_oid: &str) -> Diagnostic {
+        Diagnostic {
+            provenance: Provenance {
+                path: path.to_string(),
+                line: None,
+                blob_oid: blob_oid.to_string(),
+            },
+            severity: Severity::Warn,
+            code: DiagCode::ExcludedByConfig,
+            message: "the configuration excludes this lockfile's content; not read".into(),
+        }
+    }
+}
+
+/// The format of an npm or Cargo lockfile, by its name, and why it is not
+/// read when no reader takes it. `None`: not such a lockfile.
+pub fn lock_format(path: &str) -> Option<(LockFormat, LockReason)> {
+    let format = match basename(path) {
+        "package-lock.json" | "npm-shrinkwrap.json" => LockFormat::Npm,
+        "yarn.lock" => LockFormat::Yarn,
+        "pnpm-lock.yaml" => LockFormat::Pnpm,
+        "Cargo.lock" => LockFormat::Cargo,
+        "bun.lock" | "bun.lockb" => LockFormat::Bun,
+        b => {
+            let branch = b.strip_prefix("pnpm-lock.")?.strip_suffix(".yaml")?;
+            return (!branch.is_empty()).then_some((LockFormat::Pnpm, LockReason::BranchLockfile));
+        }
+    };
+    Some((format, LockReason::FormatNotParsed))
+}
+
+/// The occurrence of a lockfile that is not read here; `None` when the file
+/// is not an npm or Cargo lockfile.
+pub(crate) fn unread_lock(path: &str, blob_oid: &str, why: LockReason) -> Option<LockOccurrence> {
+    let (format, _) = lock_format(path)?;
+    Some(LockOccurrence::unread(
+        path.to_string(),
+        blob_oid.to_string(),
+        format,
+        why,
+    ))
+}
+
+/// What [`select_files`] decided.
+#[derive(Debug, Clone, Default)]
+pub struct Selection {
+    /// The files to read, in parser then tree order.
+    pub selected: Vec<Selected>,
+    /// The files that were asked for and are not read.
+    pub diagnostics: Vec<Diagnostic>,
+    /// The npm and Cargo lockfiles that no parser will be given.
+    pub locks: Vec<LockOccurrence>,
+}
+
+impl Selection {
+    fn skip(&mut self, sel: &Selected, code: DiagCode, message: String, why: LockReason) {
+        self.diagnostics.push(Diagnostic {
+            provenance: Provenance {
+                path: sel.path.clone(),
+                line: None,
+                blob_oid: sel.blob_oid.clone(),
+            },
+            severity: Severity::Warn,
+            code,
+            message,
+        });
+        self.locks.extend(unread_lock(&sel.path, &sel.blob_oid, why));
+    }
+}
+
+/// Run every parser's `detect` over a tree listing, leave out the lockfiles
+/// that `never` matches and apply the size and count caps, without reading
+/// anything. What is left out becomes a diagnostic. Symlinks, gitlinks and
+/// non-UTF-8 paths are never offered to parsers.
 pub fn select_files(
     entries: &[TreeEntry],
     parsers: &[&dyn EcosystemParser],
     limits: &Limits,
-) -> (Vec<Selected>, Vec<Diagnostic>) {
+    never: &NeverIndexContent,
+) -> Selection {
     let files: Vec<&TreeEntry> = entries
         .iter()
         .filter(|e| {
@@ -340,47 +448,64 @@ pub fn select_files(
         })
         .collect();
     let paths: Vec<&str> = files.iter().filter_map(|e| e.path_str()).collect();
-    let by_path: std::collections::HashMap<&str, &TreeEntry> = files
+    let by_path: HashMap<&str, &TreeEntry> = files
         .iter()
         .filter_map(|e| Some((e.path_str()?, *e)))
         .collect();
 
     // Every request that names a selectable file, in parser then tree order.
-    let mut diags = Vec::new();
+    let mut out = Selection::default();
     let mut cands: Vec<(Selected, u64)> = Vec::new();
+    let mut requested: HashSet<&str> = HashSet::new();
     for (pi, parser) in parsers.iter().enumerate() {
         for req in parser.detect(&paths) {
-            let Some(entry) = by_path.get(req.path.as_str()) else {
+            let Some((path, entry)) = by_path.get_key_value(req.path.as_str()) else {
                 continue;
             };
+            requested.insert(path);
             let size = entry.size.unwrap_or(0);
-            if size > limits.cap(req.kind) {
-                diags.push(Diagnostic {
-                    provenance: Provenance {
-                        path: req.path.clone(),
-                        line: None,
-                        blob_oid: entry.oid.clone(),
-                    },
-                    severity: Severity::Warn,
-                    code: DiagCode::SizeCap,
-                    message: format!(
-                        "{size} bytes exceeds the {:?} cap of {}",
-                        req.kind,
-                        limits.cap(req.kind)
-                    ),
-                });
+            let sel = Selected {
+                parser: pi,
+                path: req.path,
+                blob_oid: entry.oid.clone(),
+                kind: req.kind,
+            };
+            if sel.kind == FileKind::Lockfile && never.matches(&sel.path) {
+                out.diagnostics
+                    .push(NeverIndexContent::note(&sel.path, &sel.blob_oid));
+                out.locks.extend(unread_lock(
+                    &sel.path,
+                    &sel.blob_oid,
+                    LockReason::ExcludedByConfig,
+                ));
                 continue;
             }
-            cands.push((
-                Selected {
-                    parser: pi,
-                    path: req.path,
-                    blob_oid: entry.oid.clone(),
-                    kind: req.kind,
-                },
-                size,
-            ));
+            if size > limits.cap(sel.kind) {
+                let message = format!(
+                    "{size} bytes exceeds the {:?} cap of {}",
+                    sel.kind,
+                    limits.cap(sel.kind)
+                );
+                out.skip(&sel, DiagCode::SizeCap, message, LockReason::SizeCap);
+                continue;
+            }
+            cands.push((sel, size));
         }
+    }
+    // Lockfiles that no parser asks for: known by name only, never read.
+    for e in &files {
+        let Some(path) = e.path_str().filter(|p| !requested.contains(p)) else {
+            continue;
+        };
+        let Some((_, why)) = lock_format(path) else {
+            continue;
+        };
+        let why = if never.matches(path) {
+            LockReason::ExcludedByConfig
+        } else {
+            why
+        };
+        out.locks.extend(unread_lock(path, &e.oid, why));
     }
 
     // Admit manifests before lockfiles, so a pile of large lockfiles cannot
@@ -394,35 +519,22 @@ pub fn select_files(
             if sel.kind != kind {
                 continue;
             }
-            let prov = || Provenance {
-                path: sel.path.clone(),
-                line: None,
-                blob_oid: sel.blob_oid.clone(),
-            };
             if count >= limits.max_files_per_snapshot {
-                diags.push(Diagnostic {
-                    provenance: prov(),
-                    severity: Severity::Warn,
-                    code: DiagCode::CountCap,
-                    message: format!(
-                        "more than {} dependency files in this snapshot",
-                        limits.max_files_per_snapshot
-                    ),
-                });
+                let message = format!(
+                    "more than {} dependency files in this snapshot",
+                    limits.max_files_per_snapshot
+                );
+                out.skip(sel, DiagCode::CountCap, message, LockReason::SnapshotBudget);
                 continue;
             }
             match bytes.checked_add(*size) {
                 Some(b) if b <= limits.max_snapshot_bytes => bytes = b,
                 _ => {
-                    diags.push(Diagnostic {
-                        provenance: prov(),
-                        severity: Severity::Warn,
-                        code: DiagCode::SizeCap,
-                        message: format!(
-                            "{size} bytes would take this snapshot past its {} byte budget",
-                            limits.max_snapshot_bytes
-                        ),
-                    });
+                    let message = format!(
+                        "{size} bytes would take this snapshot past its {} byte budget",
+                        limits.max_snapshot_bytes
+                    );
+                    out.skip(sel, DiagCode::SizeCap, message, LockReason::SnapshotBudget);
                     continue;
                 }
             }
@@ -432,12 +544,12 @@ pub fn select_files(
             }
         }
     }
-    let selected = cands
+    out.selected = cands
         .into_iter()
         .zip(admit)
         .filter_map(|((sel, _), ok)| ok.then_some(sel))
         .collect();
-    (selected, diags)
+    out
 }
 
 /// A detect helper: request every path whose basename satisfies `pick`.
@@ -541,6 +653,15 @@ mod tests {
         }
     }
 
+    fn select(
+        entries: &[TreeEntry],
+        parsers: &[&dyn EcosystemParser],
+        limits: &Limits,
+    ) -> (Vec<Selected>, Vec<Diagnostic>) {
+        let s = select_files(entries, parsers, limits, &NeverIndexContent::default());
+        (s.selected, s.diagnostics)
+    }
+
     #[test]
     fn select_applies_caps_and_skips_links() {
         let entries = vec![
@@ -557,7 +678,7 @@ mod tests {
         ];
         let parser = crate::gomod_cargo::GoCargoParser;
         let parsers: [&dyn EcosystemParser; 1] = [&parser];
-        let (sel, diags) = select_files(&entries, &parsers, &Limits::DEFAULT);
+        let (sel, diags) = select(&entries, &parsers, &Limits::DEFAULT);
         let paths: Vec<_> = sel.iter().map(|s| s.path.as_str()).collect();
         assert_eq!(paths, ["go.mod", "Cargo.lock"]);
         assert_eq!(diags.len(), 1);
@@ -571,7 +692,7 @@ mod tests {
             size: None,
             path: b"third_party/googletest".to_vec(),
         });
-        let (sel2, _) = select_files(&with_link, &parsers, &Limits::DEFAULT);
+        let (sel2, _) = select(&with_link, &parsers, &Limits::DEFAULT);
         assert_eq!(sel2.len(), sel.len());
         assert_eq!(
             gitlinks(&with_link),
@@ -585,7 +706,7 @@ mod tests {
             max_files_per_snapshot: 1,
             ..Limits::DEFAULT
         };
-        let (sel, diags) = select_files(&entries, &parsers, &tight);
+        let (sel, diags) = select(&entries, &parsers, &tight);
         assert_eq!(sel.len(), 1);
         assert!(diags.iter().any(|d| d.code == DiagCode::CountCap));
     }
@@ -615,7 +736,7 @@ mod tests {
             max_snapshot_bytes: 30 * 1024 * 1024,
             ..Limits::DEFAULT
         };
-        let (sel, diags) = select_files(&entries, &parsers, &limits);
+        let (sel, diags) = select(&entries, &parsers, &limits);
         let total: u64 = sel
             .iter()
             .map(|s| {

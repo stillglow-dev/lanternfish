@@ -7,12 +7,14 @@
 //! source): the same name can appear under two scopes or two versions); the
 //! query layer folds them.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, params};
 
 use crate::Corpus;
+use crate::facts::locks::{LockCaps, finish_occurrences};
+use crate::facts::store::{LockSink, LockStore, drop_unused_locks, write_locks};
 use crate::model::Resolution;
 use crate::resolve::{Resolved, Via};
 
@@ -30,6 +32,11 @@ pub const SCHEMA_VERSION_V2: &str = "2";
 /// the next. A graph without build facts reads every build-fact field as
 /// `not_computed` ([`crate::facts::store::has_build_facts`]).
 pub const READABLE_SCHEMA_VERSIONS: &[&str] = &["2", "3", "4"];
+
+/// `meta` key of the `never_index_content` globs the lockfiles were left out
+/// by, a JSON list as written (`[]`: none). A graph without the key does not
+/// say. The globs may name private projects: never output them.
+pub const META_NEVER_INDEX_CONTENT: &str = "never_index_content";
 
 const SCHEMA: &str = r#"
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -231,21 +238,74 @@ pub fn write_with(
     meta: &[(&str, String)],
     pins: Option<&crate::facts::pins::Pins>,
 ) -> Result<()> {
-    let tmp = path.with_extension("db.tmp");
-    if tmp.exists() {
-        std::fs::remove_file(&tmp).with_context(|| format!("remove {}", tmp.display()))?;
-    }
-    {
-        let mut conn =
-            Connection::open(&tmp).with_context(|| format!("create {}", tmp.display()))?;
-        write_conn(&mut conn, corpus, resolved, meta)?;
-        if let Some(p) = pins {
-            crate::facts::pins::write(&conn, p).context("write submodule pins")?;
+    GraphWriter::create(path)?.finish(corpus, resolved, meta, pins)
+}
+
+/// A graph database being built. It is open before extraction starts, so
+/// that lockfile graphs go straight into it ([`GraphWriter::locks`], for
+/// [`crate::extract_corpus_into`]) and never pile up in memory.
+#[derive(Debug)]
+pub struct GraphWriter {
+    conn: Connection,
+    locks: LockStore,
+    /// The temporary file and the name it gets; `None` for a scratch
+    /// database.
+    files: Option<(PathBuf, PathBuf)>,
+}
+
+impl GraphWriter {
+    /// Start a database that [`GraphWriter::finish`] moves to `path`.
+    pub fn create(path: &Path) -> Result<Self> {
+        let tmp = path.with_extension("db.tmp");
+        if tmp.exists() {
+            std::fs::remove_file(&tmp).with_context(|| format!("remove {}", tmp.display()))?;
         }
+        let conn = Connection::open(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+        Self::start(conn, Some((tmp, path.to_path_buf())))
     }
-    std::fs::rename(&tmp, path)
-        .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
-    Ok(())
+
+    /// A database that is thrown away, for a caller that needs a corpus and
+    /// no graph. SQLite keeps it in a temporary file of its own.
+    pub fn scratch() -> Result<Self> {
+        Self::start(Connection::open("").context("open a scratch database")?, None)
+    }
+
+    fn start(conn: Connection, files: Option<(PathBuf, PathBuf)>) -> Result<Self> {
+        create_schema(&conn)?;
+        conn.execute_batch("BEGIN")?;
+        Ok(GraphWriter {
+            conn,
+            locks: LockStore::default(),
+            files,
+        })
+    }
+
+    /// Where extraction puts lockfile graphs. A corpus extracted into one
+    /// writer can only be finished by the same one.
+    pub fn locks(&mut self) -> LockSink<'_> {
+        LockSink::new(&self.conn, &mut self.locks)
+    }
+
+    /// Write everything else and move the file into place.
+    pub fn finish(
+        mut self,
+        corpus: &Corpus,
+        resolved: &Resolved,
+        meta: &[(&str, String)],
+        pins: Option<&crate::facts::pins::Pins>,
+    ) -> Result<()> {
+        write_rows(&self.conn, &mut self.locks, corpus, resolved, meta)?;
+        self.conn.execute_batch("COMMIT; ANALYZE;")?;
+        if let Some(p) = pins {
+            crate::facts::pins::write(&self.conn, p).context("write submodule pins")?;
+        }
+        drop(self.conn);
+        if let Some((tmp, path)) = self.files {
+            std::fs::rename(&tmp, &path)
+                .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
+        }
+        Ok(())
+    }
 }
 
 /// Write a resolved corpus into an empty connection.
@@ -255,11 +315,30 @@ pub fn write_conn(
     resolved: &Resolved,
     meta: &[(&str, String)],
 ) -> Result<()> {
+    create_schema(conn)?;
+    let tx = conn.transaction()?;
+    write_rows(&tx, &mut LockStore::default(), corpus, resolved, meta)?;
+    tx.commit()?;
+    conn.execute_batch("ANALYZE;")?;
+    Ok(())
+}
+
+fn create_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;")?;
     conn.execute_batch(SCHEMA).context("create schema")?;
     conn.execute_batch(crate::facts::store::BF_SCHEMA)
         .context("create build-fact schema")?;
-    let tx = conn.transaction()?;
+    Ok(())
+}
+
+/// Every row of the graph, in the caller's transaction.
+fn write_rows(
+    tx: &Connection,
+    locks: &mut LockStore,
+    corpus: &Corpus,
+    resolved: &Resolved,
+    meta: &[(&str, String)],
+) -> Result<()> {
     {
         let mut ins_meta = tx.prepare("INSERT INTO meta(key, value) VALUES (?1, ?2)")?;
         ins_meta.execute(params!["schema_version", SCHEMA_VERSION])?;
@@ -267,6 +346,7 @@ pub fn write_conn(
             "bf_resolver_version",
             crate::facts::RESOLVER_VERSION
         ])?;
+        ins_meta.execute(params!["bf_lock_version", crate::facts::locks::LOCK_VERSION])?;
         for (k, v) in meta {
             ins_meta.execute(params![k, v])?;
         }
@@ -550,11 +630,15 @@ pub fn write_conn(
             }
         }
         // Build facts (design build-facts §5, §7 phase 2).
-        crate::facts::store::write_corpus(&tx, corpus, &snap_ids, &module_ids, &dep_ids)
+        crate::facts::store::write_corpus(tx, corpus, &snap_ids, &module_ids, &dep_ids)
             .context("write build facts")?;
+        let mut sink = LockSink::new(tx, locks);
+        for ((s, sid), ids) in corpus.snapshots.iter().zip(&snap_ids).zip(&module_ids) {
+            let finished = finish_occurrences(s.output.locks.clone(), &LockCaps::DEFAULT);
+            write_locks(&mut sink, *sid, ids, &finished).context("write lockfiles")?;
+        }
+        drop_unused_locks(tx).context("drop unused lockfiles")?;
     }
-    tx.commit()?;
-    conn.execute_batch("ANALYZE;")?;
     Ok(())
 }
 
