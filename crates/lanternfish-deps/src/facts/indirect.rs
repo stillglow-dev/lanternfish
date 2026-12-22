@@ -37,7 +37,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::model::{Ecosystem, ModuleRole, normalize_name, unclaimed_lock};
+use crate::jvm::gradle::is_build_logic_source;
+use crate::model::{Ecosystem, ModuleRole, normalize_name, not_in_full, unclaimed_lock};
 use crate::parser::{basename, classify_role, dirname};
 use crate::python_dotnet::{is_dotnet_file, is_msbuild_project, is_requirements, py_module_dir};
 use crate::query::{self, Visible};
@@ -91,7 +92,7 @@ enum Gap {
 
 /// The ecosystem of a file a parser reads, by its name; `None` for a file
 /// that names no package.
-fn ecosystem_of(path: &str) -> Option<Ecosystem> {
+pub(super) fn ecosystem_of(path: &str) -> Option<Ecosystem> {
     let b = basename(path);
     match b {
         "package.json" | "pnpm-workspace.yaml" => return Some(Ecosystem::Npm),
@@ -109,7 +110,9 @@ fn ecosystem_of(path: &str) -> Option<Ecosystem> {
     {
         return Some(e);
     }
-    if is_dotnet_file(path) {
+    if is_build_logic_source(path) {
+        Some(Ecosystem::Maven)
+    } else if is_dotnet_file(path) {
         Some(Ecosystem::Nuget)
     } else if is_requirements(path) {
         Some(Ecosystem::Pypi)
@@ -125,7 +128,7 @@ fn ecosystem_of(path: &str) -> Option<Ecosystem> {
 
 /// Whether a file of this name is a module of its own. The others belong
 /// to the module of their folder.
-fn is_module_file(path: &str) -> bool {
+pub(super) fn is_module_file(path: &str) -> bool {
     matches!(
         basename(path),
         "package.json" | "go.mod" | "Cargo.toml" | "pom.xml" | "build.gradle" | "build.gradle.kts"
@@ -133,7 +136,7 @@ fn is_module_file(path: &str) -> bool {
 }
 
 /// The folder of the module a file belongs to.
-fn home(eco: Ecosystem, path: &str) -> &str {
+pub(super) fn home(eco: Ecosystem, path: &str) -> &str {
     match eco {
         Ecosystem::Pypi => py_module_dir(path),
         _ => dirname(path),
@@ -142,7 +145,7 @@ fn home(eco: Ecosystem, path: &str) -> &str {
 
 /// Lockfile names per ecosystem whose presence says the entries exist in
 /// the source.
-fn is_lockfile(eco: Ecosystem, path: &str) -> bool {
+pub(super) fn is_lockfile(eco: Ecosystem, path: &str) -> bool {
     let b = basename(path);
     match eco {
         Ecosystem::Npm => matches!(
@@ -197,11 +200,17 @@ impl Module {
 /// The parser's notes of one snapshot that bear on whether a file was
 /// read.
 #[derive(Default)]
-struct Notes {
+pub(super) struct Notes {
     /// Files something was dropped from, unclaimed lockfiles included.
-    cut: BTreeSet<String>,
+    pub(super) cut: BTreeSet<String>,
     /// Files with an expression the parser does not evaluate.
     computed: HashSet<String>,
+    /// Those of them that name a NuGet package by such an expression.
+    unnamed: HashSet<String>,
+    /// Files that may declare a dependency elsewhere or by code
+    /// ([`not_in_full`]). A lockfile does not settle what they add: it can be
+    /// for another configuration, or older.
+    pub(super) open: BTreeSet<String>,
 }
 
 /// What one file of a module contributes.
@@ -218,10 +227,13 @@ struct FileRows {
     loose: i64,
 }
 
-/// The modules of `q` that `vis` sees whose indirect packages the graph
-/// does not hold in full.
-pub fn unread(conn: &Connection, q: &Query<'_>, vis: &Visible) -> Result<Unread> {
-    let refs: Vec<(String, String)> = match (q.refs, vis) {
+/// The `(repo, full ref)` pairs `q` covers, of those `vis` sees.
+pub(super) fn refs_of(
+    conn: &Connection,
+    q: &Query<'_>,
+    vis: &Visible,
+) -> Result<Vec<(String, String)>> {
+    Ok(match (q.refs, vis) {
         (Some(r), _) => r
             .iter()
             .filter(|(repo, name)| vis.sees_ref(repo, name))
@@ -232,7 +244,13 @@ pub fn unread(conn: &Connection, q: &Query<'_>, vis: &Visible) -> Result<Unread>
             .into_keys()
             .filter(|(repo, name)| vis.sees_ref(repo, name))
             .collect(),
-    };
+    })
+}
+
+/// The modules of `q` that `vis` sees whose indirect packages the graph
+/// does not hold in full.
+pub fn unread(conn: &Connection, q: &Query<'_>, vis: &Visible) -> Result<Unread> {
+    let refs = refs_of(conn, q, vis)?;
     let facts = super::store::has_build_facts(conn);
     let eco = q.ecosystem.map(Ecosystem::as_str);
     let mut out = Unread::default();
@@ -310,7 +328,7 @@ pub fn unread(conn: &Connection, q: &Query<'_>, vis: &Visible) -> Result<Unread>
 }
 
 /// Whether a caller's `module` names the folder `path`.
-fn is_folder(module: &str, path: &str) -> bool {
+pub(super) fn is_folder(module: &str, path: &str) -> bool {
     module == path || module.trim_end_matches('/') == path
 }
 
@@ -323,7 +341,7 @@ fn unclaimed<'n>(
     notes: &'n Notes,
 ) -> BTreeMap<(Ecosystem, &'n str), u64> {
     let mut manifests: BTreeMap<(Ecosystem, &str), u64> = BTreeMap::new();
-    for p in &notes.cut {
+    for p in notes.cut.union(&notes.open) {
         let Some(e) = ecosystem_of(p) else { continue };
         let folder = home(e, p);
         let wanted = match q.module {
@@ -341,24 +359,49 @@ fn unclaimed<'n>(
 }
 
 /// What the parsers noted about the files of one snapshot. A new kind of
-/// note is one more code or message here.
-fn read_notes(conn: &Connection, snapshot: i64) -> Result<Notes> {
+/// note is one more code or message here. Left out: how far the properties
+/// and parents of a POM were followed, which the file alone does not
+/// decide.
+pub(super) fn read_notes(conn: &Connection, snapshot: i64) -> Result<Notes> {
     let mut n = Notes::default();
     let mut st = conn.prepare_cached(
-        "SELECT DISTINCT path, code FROM diagnostic
+        "SELECT DISTINCT path, code, message LIKE 'package id % needs evaluation',
+                substr(message, 1, length(?6)) = ?6 FROM diagnostic
           WHERE snapshot_id = ?1
             AND (code = 'unevaluated-expression'
                  OR (severity = 'warn' AND code IN ('size-cap', 'depth-cap', 'count-cap',
-                                                    'parse-error', 'not-utf8', 'missing-blob'))
-                 OR (code = 'parse-error' AND message IN (?2, ?3, ?4)))",
+                                                    'parse-error', 'not-utf8', 'missing-blob',
+                                                    'symlink')
+                     AND NOT (code = 'depth-cap' AND path LIKE '%pom.xml'
+                              AND message LIKE '%property expansion deeper than %'))
+                 OR (code = 'parse-error' AND message IN (?2, ?3, ?4, ?5)))",
     )?;
-    let [npm, cargo, gradle] = unclaimed_lock::ALL;
-    let rows = st.query_map(params![snapshot, npm, cargo, gradle], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    let [npm, undeclared, cargo, gradle] = unclaimed_lock::ALL;
+    let args = params![
+        snapshot,
+        npm,
+        undeclared,
+        cargo,
+        gradle,
+        not_in_full::PREFIX
+    ];
+    let rows = st.query_map(args, |r| {
+        Ok((
+            r.get(0)?,
+            r.get::<_, String>(1)?,
+            r.get(2)?,
+            r.get::<_, bool>(3)?,
+        ))
     })?;
     for r in rows {
-        let (path, code) = r?;
+        let (path, code, unnamed, open): (String, _, bool, _) = r?;
+        if open {
+            n.open.insert(path.clone());
+        }
         if code == "unevaluated-expression" {
+            if unnamed {
+                n.unnamed.insert(path.clone());
+            }
             n.computed.insert(path);
         } else {
             n.cut.insert(path);
@@ -377,7 +420,7 @@ fn module_unread(
     notes: &Notes,
     facts: bool,
 ) -> Result<Option<Gap>> {
-    let cut = notes.cut.iter().any(|p| m.owns(p));
+    let cut = notes.cut.union(&notes.open).any(|p| m.owns(p));
     let computed = notes.computed.iter().any(|p| m.owns(p));
     let any_row = || -> Result<bool> {
         Ok(conn
@@ -406,14 +449,27 @@ fn module_unread(
             Ecosystem::Pypi if !files.is_empty() => {
                 python_locked(conn, snapshot, m, mods, &files, notes)?
             }
-            Ecosystem::Nuget if !files.is_empty() => nuget_locked(conn, snapshot, m, mods, &files)?,
+            Ecosystem::Nuget if !files.is_empty() => {
+                nuget_locked(conn, snapshot, m, mods, &files, notes)?
+            }
             Ecosystem::Npm | Ecosystem::Cargo | Ecosystem::Bazel if any_row()? => false,
+            // A `bun.lock` is known to be there, and not what it lists.
+            Ecosystem::Npm => !computed && facts && !unparsed_lock(conn, m)?,
             _ => !computed,
         };
     if whole {
         return Ok(None);
     }
     Ok(Some(gap_of(conn, m, mods, &files, notes, facts)?))
+}
+
+/// Whether `m` has a lockfile no parser reads.
+fn unparsed_lock(conn: &Connection, m: &Module) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT 1 FROM bf_module WHERE module_id = ?1 AND reasons LIKE '%\"lock_unparsed %'",
+        )?
+        .exists(params![m.id])?)
 }
 
 /// Why `m`, which is not read in full, is not.
@@ -625,13 +681,14 @@ fn python_locked(
 
 /// `packages.lock.json` lists every package, when it lists the declared
 /// ones. So does `packages.config`, when no other file of the project
-/// names one.
+/// names one, a computed id included.
 fn nuget_locked(
     conn: &Connection,
     snapshot: i64,
     m: &Module,
     mods: &[Module],
     files: &BTreeMap<String, FileRows>,
+    notes: &Notes,
 ) -> Result<bool> {
     for (p, f) in files {
         if is_lockfile(m.ecosystem, p) && f.locked > 0 {
@@ -639,7 +696,10 @@ fn nuget_locked(
         }
     }
     let config = |p: &str| basename(p) == "packages.config";
-    Ok(files.keys().any(|p| config(p)) && files.iter().all(|(p, f)| f.packages == 0 || config(p)))
+    let unnamed = notes.unnamed.iter().any(|p| m.owns(p));
+    Ok(!unnamed
+        && files.keys().any(|p| config(p))
+        && files.iter().all(|(p, f)| f.packages == 0 || config(p)))
 }
 
 /// `go.mod` lists every module of the build from go 1.17 on. The graph
@@ -748,6 +808,8 @@ mod tests {
             "build.gradle",
             "settings.gradle.kts",
             "buildSrc/src/main/kotlin/Versions.kt",
+            "build-logic/x/src/main/java/org/ex/P.java",
+            "buildSrc/src/main/groovy/P.groovy",
             "pyproject.toml",
             "setup.cfg",
             "setup.py",
@@ -758,6 +820,7 @@ mod tests {
             "App.csproj",
             "App.fsproj",
             "App.vbproj",
+            "Shared.projitems",
             "Directory.Build.props",
             "Directory.Build.targets",
             "packages.config",
@@ -776,5 +839,28 @@ mod tests {
             }
         }
         assert_eq!(asked.len(), paths.len(), "{asked:?}");
+    }
+
+    /// Only a note the file itself decides says that it was not read.
+    #[test]
+    fn a_note_other_files_decide_does_not_cut_a_pom() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE diagnostic(snapshot_id INTEGER, path TEXT, code TEXT, severity TEXT,
+                                     message TEXT);
+             INSERT INTO diagnostic VALUES
+               (1, 'a/pom.xml', 'depth-cap', 'warn',
+                'parent chain or property expansion deeper than 64'),
+               (1, 'b/pom.xml', 'depth-cap', 'warn',
+                'version ${v}: property expansion deeper than 64'),
+               (1, 'c/pom.xml', 'depth-cap', 'warn', 'elements nested deeper than 64'),
+               (1, 'd/pom.xml', 'parse-error', 'warn', 'unexpected end of file');",
+        )
+        .unwrap();
+        let cut = read_notes(&conn, 1).unwrap().cut;
+        assert_eq!(
+            cut.into_iter().collect::<Vec<_>>(),
+            ["c/pom.xml", "d/pom.xml"]
+        );
     }
 }

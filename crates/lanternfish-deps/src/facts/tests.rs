@@ -1762,6 +1762,7 @@ fn graph_write_carries_build_facts_joined_to_modules_and_dependencies() {
             snapshot: &sid,
             files: &fl,
             gitlinks: &[],
+            symlinks: &[],
             superproject_url: "",
             limits: &Limits::DEFAULT,
         });

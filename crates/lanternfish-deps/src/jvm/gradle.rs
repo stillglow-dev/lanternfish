@@ -22,7 +22,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use super::{Out, at, dep, join, maven_coord, toml, version_constraint};
+use super::{Out, at, dep, gradle_reach, join, maven_coord, toml, version_constraint};
 use crate::model::{
     BuildSystem, Confidence, Constraint, Coordinate, DepSource, DiagCode, Ecosystem, Module,
     ModuleIdx, ModuleRole, Provenance, Publication, Published, Resolution, Scope, Severity,
@@ -388,6 +388,11 @@ pub(crate) fn call_args(toks: &[Tok], m: &[usize], i: usize) -> Option<(Vec<Vec<
     Some((split_commas(inner), end))
 }
 
+/// The arguments of the command form of a call, which start at `i`.
+pub(super) fn command<'t>(toks: &'t [Tok], m: &[usize], i: usize) -> &'t [Tok] {
+    toks.get(i..logical_end(toks, m, i, true)).unwrap_or(&[])
+}
+
 // ---------------------------------------------------------------- scan
 
 /// A value assigned in a script.
@@ -528,6 +533,9 @@ struct Facts {
     helper_calls: Vec<HelperCall>,
     /// `(line, message)` for constructs that need evaluation.
     notes: Vec<(u32, String)>,
+    /// The first line in a `dependencies` block that is not a declaration
+    /// and may add one: a helper, a call on another object.
+    opaque: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -1096,6 +1104,35 @@ impl Scanner<'_> {
             let test_set = inner.is_some_and(|b| b.test_set);
             return self.dep_statement(i, buildscript, test_set, spread_of(blocks));
         }
+        // The Spring plugin's `dependencyManagement { imports { mavenBom x } }`
+        // is `platform(x)`.
+        if inner_name == "imports"
+            && any("dependencyManagement")
+            && self.tok(i).is_some_and(|t| t.is_id("mavenBom"))
+        {
+            let line = self.tok(i)?.line;
+            let (args, end) = call_args(self.toks, &self.m, i)?;
+            let word = |kind, text: &str| Tok {
+                kind,
+                text: text.into(),
+                line,
+                interp: false,
+            };
+            for a in args {
+                let mut arg = vec![word(Kind::Ident, "platform"), word(Kind::Punct, "(")];
+                arg.extend(a);
+                arg.push(word(Kind::Punct, ")"));
+                self.f.deps.push(RawGradleDep {
+                    config: "implementation".into(),
+                    args: vec![arg],
+                    line,
+                    buildscript: false,
+                    test_set: false,
+                    spread: spread_of(blocks),
+                });
+            }
+            return Some(end);
+        }
         // Strip `project.` qualifiers.
         let mut h = i;
         while self.tok(h).is_some_and(|t| t.is_id("project"))
@@ -1394,6 +1431,63 @@ impl Scanner<'_> {
         Some(end)
     }
 
+    /// Whether the statement at `i` of a `dependencies` block may add a
+    /// dependency although it is none of the declarations read there.
+    fn unread_statement(&self, i: usize) -> bool {
+        // What does not add one, or has its own block that is read.
+        const PLAIN: &[&str] = &[
+            "artifactTypes",
+            "attributesSchema",
+            "components",
+            "constraints",
+            "ext",
+            "extra",
+            "logger",
+            "modules",
+        ];
+        let p = |k: usize, c: char| self.tok(k).is_some_and(|t| t.is_p(c));
+        let Some(t) = self.tok(i) else { return false };
+        // Groovy: `"$configuration" "g:a:v"`.
+        if t.kind == Kind::Str {
+            return self
+                .tok(i + 1)
+                .is_some_and(|n| n.line == t.line && matches!(n.kind, Kind::Str | Kind::Ident));
+        }
+        if t.kind != Kind::Ident || PLAIN.contains(&t.text.as_str()) {
+            return false;
+        }
+        // `if (x) implementation(...)`: no block of its own.
+        if t.is_id("if") && p(i + 1, '(') {
+            let close = self.m.get(i + 1).copied().filter(|&c| c != NO_MATCH);
+            return close.is_none_or(|c| {
+                self.tok(c + 1)
+                    .is_some_and(|n| n.line == t.line && !n.is_p('{'))
+            });
+        }
+        if t.is_id("else") {
+            return self
+                .tok(i + 1)
+                .is_some_and(|n| n.line == t.line && !n.is_p('{') && !n.is_id("if"));
+        }
+        if NOT_CONFIGS.contains(&t.text.as_str()) {
+            return false;
+        }
+        // `common()`.
+        if p(i + 1, '(') && p(i + 2, ')') {
+            return !p(i + 3, '.');
+        }
+        // `libraries.common(this)`, but not `libraries.each { ... }`.
+        let mut k = i;
+        while p(k + 1, '.') && self.tok(k + 2).is_some_and(|n| n.kind == Kind::Ident) {
+            k += 2;
+        }
+        let called = p(k + 1, '(')
+            || self.tok(k + 1).zip(self.tok(k)).is_some_and(|(n, c)| {
+                n.line == c.line && matches!(n.kind, Kind::Str | Kind::Ident)
+            });
+        k > i && called && self.tok(k).is_some_and(|c| !is_transparent(&c.text))
+    }
+
     fn dep_statement(
         &mut self,
         i: usize,
@@ -1402,6 +1496,9 @@ impl Scanner<'_> {
         spread: Option<Spread>,
     ) -> Option<usize> {
         let t = self.tok(i)?.clone();
+        if self.f.opaque.is_none() && self.unread_statement(i) {
+            self.f.opaque = Some(t.line);
+        }
         let (config, args, end) = match t.kind {
             Kind::Ident
                 if (t.text == "add" || t.text == "addProvider")
@@ -1880,6 +1977,39 @@ pub(crate) fn is_build_logic_kotlin(path: &str) -> bool {
         || path
             .split('/')
             .any(|s| matches!(s, "buildSrc" | "build-logic" | "build-settings-logic"))
+}
+
+/// A source of the build logic: a Kotlin one ([`is_build_logic_kotlin`]), or
+/// a Java or Groovy one in the same places. A plugin class or a helper in it
+/// can add dependencies.
+pub(crate) fn is_build_logic_source(path: &str) -> bool {
+    if is_build_logic_kotlin(path) {
+        return true;
+    }
+    let ext = [".kt", ".java", ".groovy"];
+    ext.iter().any(|x| path.ends_with(x))
+        && format!("/{path}").contains("/src/main/")
+        && (path.starts_with("gradle/") || logic_dir(path).is_some())
+}
+
+/// The folder of the build logic that `path` is in, by its name.
+fn logic_dir(path: &str) -> Option<&str> {
+    let mut end = 0;
+    for s in path.split('/') {
+        end += s.len();
+        if matches!(
+            s,
+            "buildSrc"
+                | "build-logic"
+                | "build-settings-logic"
+                | "build-conventions"
+                | "build-plugins"
+        ) {
+            return path.get(..end);
+        }
+        end += 1;
+    }
+    None
 }
 
 /// Identifiers (whole words) of an expression's text.
@@ -3797,6 +3927,203 @@ pub(crate) fn lock_scope(confs: &str, buildscript: bool) -> Scope {
 
 // ---------------------------------------------------------------- extract
 
+/// A source file of the build logic.
+struct LogicSource {
+    /// The folder of its project.
+    dir: String,
+    /// The names it defines, when it may add dependencies.
+    defines: Option<Vec<String>>,
+}
+
+/// Whether what `script` applies may declare a dependency: a script that
+/// was not read, or one that declares, adds, or applies such a script.
+fn applied_declares(
+    g: &Gradle<'_>,
+    reach: &HashMap<&str, gradle_reach::Reach>,
+    script: &str,
+    seen: &mut HashSet<String>,
+) -> Option<u32> {
+    use gradle_reach::Target;
+    let dir = dirname(script);
+    let root = g.build_root(dir);
+    let hides = |t: &Target, seen: &mut HashSet<String>| -> bool {
+        let places = match t {
+            Target::Near(p) => vec![join(dir, p), join(&root, p)],
+            Target::Root(p) => vec![join(&root, p)],
+            Target::Unknown => return true,
+        };
+        let Some((path, r)) = places
+            .iter()
+            .flatten()
+            .find_map(|p| reach.get_key_value(p.as_str()))
+        else {
+            return true;
+        };
+        if !seen.insert((*path).to_string()) {
+            return false;
+        }
+        let rows = g
+            .scripts
+            .iter()
+            .find(|s| s.file.path == *path)
+            .is_some_and(|s| {
+                !s.facts.deps.is_empty() || !s.facts.plugins.is_empty() || s.facts.opaque.is_some()
+            });
+        rows || r.adds.is_some()
+            || seen.len() > MAX_APPLIED
+            || applied_declares(g, reach, path, seen).is_some()
+    };
+    reach
+        .get(script)?
+        .applies
+        .iter()
+        .find(|(_, t)| hides(t, seen))
+        .map(|(line, _)| *line)
+}
+
+/// Most scripts followed through `apply from:` from one script.
+const MAX_APPLIED: usize = 256;
+
+/// Note every settings and build script that may add a dependency which has
+/// no row (see [`gradle_reach`]).
+fn note_unread(
+    g: &Gradle<'_>,
+    reach: &HashMap<&str, gradle_reach::Reach>,
+    logic: &[LogicSource],
+    symlinks: &[String],
+    out: &mut Out<'_>,
+) {
+    let symlinks: HashSet<&str> = symlinks.iter().map(String::as_str).collect();
+    use crate::model::not_in_full;
+    // A script's own code, or what it applies.
+    let own = |s: usize| -> Option<(u32, &'static str)> {
+        let sc = g.scripts.get(s)?;
+        let path = sc.file.path.as_str();
+        let adds = reach.get(path).and_then(|r| r.adds).or(sc.facts.opaque);
+        adds.map(|l| (l, not_in_full::CODE)).or_else(|| {
+            applied_declares(g, reach, path, &mut HashSet::new()).map(|l| (l, not_in_full::APPLIED))
+        })
+    };
+    let mut note = |s: usize, line: Option<u32>, msg: &str| {
+        if let Some(sc) = g.scripts.get(s) {
+            out.diag(
+                sc.file.at(line),
+                Severity::Info,
+                DiagCode::UnevaluatedExpression,
+                msg.into(),
+            );
+        }
+    };
+    for (root, &s) in &g.settings {
+        if let Some((line, msg)) = own(s) {
+            note(s, Some(line), msg);
+        }
+        // `include(":a")`, where `a` is a link.
+        let linked = g.settings_facts(root).and_then(|f| {
+            f.includes.iter().find(|(path, _)| {
+                let moved = f.project_dirs.iter().find(|(p, _)| p == path);
+                let dir = moved.map_or_else(
+                    || path.trim_start_matches(':').replace(':', "/"),
+                    |(_, d)| d.clone(),
+                );
+                join(root, &dir).is_some_and(|d| symlinks.contains(d.as_str()))
+            })
+        });
+        if let Some((_, line)) = linked {
+            note(s, Some(*line), not_in_full::LINK);
+        }
+    }
+    // Included builds that make plugins and whose sources are not read,
+    // because their folder does not have one of the usual names.
+    let mut unread: Vec<String> = Vec::new();
+    for inc in &g.included {
+        let plugins = g.projects.iter().any(|p| {
+            under(&p.dir, inc)
+                && g.scripts.get(p.script).is_some_and(|s| {
+                    s.facts.applied.iter().any(|a| {
+                        matches!(
+                            a.trim_matches('`').trim_start_matches("org.gradle."),
+                            "java-gradle-plugin" | "groovy-gradle-plugin" | "kotlin-dsl"
+                        )
+                    })
+                })
+        });
+        if plugins && logic_dir(inc).is_none() && !logic.iter().any(|l| under(&l.dir, inc)) {
+            unread.push(inc.clone());
+        }
+    }
+    let mut names: HashMap<&str, HashSet<String>> = HashMap::new();
+    for l in logic {
+        if let Some(d) = &l.defines {
+            names
+                .entry(l.dir.as_str())
+                .or_default()
+                .extend(d.iter().cloned());
+        }
+    }
+    // Plugins that some script gives a version come from outside.
+    let versioned: HashSet<&str> = g
+        .scripts
+        .iter()
+        .flat_map(|s| &s.facts.plugins)
+        .filter(|u| u.version.is_some())
+        .filter_map(|u| u.id.as_deref())
+        .collect();
+    // By build root: the names of its build logic that may add dependencies,
+    // and whether it includes one that was not read.
+    let mut usable: HashMap<&str, (HashSet<String>, bool)> = HashMap::new();
+    for p in &g.projects {
+        if let Some((line, msg)) = own(p.script) {
+            note(p.script, Some(line), msg);
+            continue;
+        }
+        let conventions = g.conventions_of(p.script);
+        if conventions.iter().any(|&c| own(c).is_some()) {
+            note(p.script, None, not_in_full::CODE);
+            continue;
+        }
+        // The build logic does not use itself.
+        if logic_dir(&p.dir).is_some() || logic.iter().any(|l| under(&p.dir, &l.dir)) {
+            continue;
+        }
+        let (mine, hidden) = usable.entry(p.root.as_str()).or_insert_with(|| {
+            let includes: Vec<String> = g
+                .settings_facts(&p.root)
+                .into_iter()
+                .flat_map(|f| &f.include_builds)
+                .filter_map(|b| join(&p.root, b))
+                .collect();
+            let serves = |dir: &str| under(dir, &p.root) || includes.iter().any(|i| under(dir, i));
+            let mine = names
+                .iter()
+                .filter(|(d, _)| serves(d))
+                .flat_map(|(_, n)| n.iter().cloned())
+                .collect();
+            (mine, unread.iter().any(|d| includes.contains(d)))
+        });
+        if (mine.is_empty() && !*hidden) || unread.iter().any(|d| under(&p.dir, d)) {
+            continue;
+        }
+        let scripts = || {
+            std::iter::once(p.script)
+                .chain(conventions.iter().copied())
+                .filter_map(|s| g.scripts.get(s))
+        };
+        let plugin = scripts().flat_map(|s| &s.facts.applied).any(|id| {
+            !gradle_reach::is_core_plugin(id)
+                && !g.conventions.contains_key(id)
+                && !versioned.contains(id.as_str())
+        });
+        let mentions = scripts().any(|s| {
+            let kotlin = s.file.path.ends_with(".kts");
+            gradle_reach::mentions(s.text, kotlin, g.limits.max_nesting, mine)
+        });
+        if plugin || mentions {
+            note(p.script, None, not_in_full::CODE);
+        }
+    }
+}
+
 pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out: &mut Out<'_>) {
     let limits = input.limits;
     let mut g = Gradle {
@@ -3824,6 +4151,8 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
     };
     let mut build_scripts = Vec::new();
     let mut lockfiles = Vec::new();
+    let mut logic: Vec<LogicSource> = Vec::new();
+    let mut reach: HashMap<&str, gradle_reach::Reach> = HashMap::new();
     for (f, text) in files {
         let b = basename(&f.path);
         if b == "gradle.properties" {
@@ -3842,6 +4171,20 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
         if b.ends_with(".lockfile") {
             lockfiles.push((*f, *text));
             continue;
+        }
+        if is_build_logic_source(&f.path) {
+            let kotlin = b.ends_with(".kt");
+            let max = limits.max_nesting;
+            logic.push(LogicSource {
+                dir: f.path.split("/src/main/").next().unwrap_or("").to_string(),
+                defines: match gradle_reach::of_source(text, kotlin, max) {
+                    true => Some(gradle_reach::defines(text, kotlin, max)),
+                    false => None,
+                },
+            });
+            if !kotlin {
+                continue;
+            }
         }
         if b.ends_with(".kt") {
             for (k, r) in scan_name_rules(text, limits.max_nesting) {
@@ -3867,10 +4210,16 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
             }
             continue;
         }
-        let Some(kind) = script_kind(&f.path) else {
+        let kind = script_kind(&f.path);
+        let kotlin = b.ends_with(".kts");
+        let settings = matches!(kind, None | Some(ScriptKind::Settings));
+        reach.insert(
+            f.path.as_str(),
+            gradle_reach::of_script(text, kotlin, settings, limits.max_nesting),
+        );
+        let Some(kind) = kind else {
             continue;
         };
-        let kotlin = b.ends_with(".kts");
         let facts = scan(
             text,
             kotlin,
@@ -3990,6 +4339,7 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
     }
 
     g.index_projects();
+    note_unread(&g, &reach, &logic, input.symlinks, out);
 
     // Modules.
     for i in 0..g.projects.len() {

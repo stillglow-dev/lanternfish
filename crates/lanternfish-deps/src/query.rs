@@ -3278,6 +3278,7 @@ mod tests {
                 snapshot: &snapshot,
                 files: &files,
                 gitlinks: &gitlinks,
+                symlinks: &[],
                 superproject_url: url,
                 limits: &Limits::DEFAULT,
             });

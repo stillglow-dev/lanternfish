@@ -170,8 +170,10 @@ pub struct PomModel {
     pub deps: Vec<RawDep>,
     /// `<build><plugins>` (profiles included).
     pub plugins: Vec<RawDep>,
-    /// `<build><plugins><plugin><dependencies>`: the plugins' own classpath
-    /// (profiles included).
+    /// What the build itself runs with, profiles included: the
+    /// `<dependencies>` of a plugin, the annotation processors it is
+    /// configured with (both in `<pluginManagement>` too), and
+    /// `<build><extensions>`.
     pub plugin_deps: Vec<RawDep>,
     /// `<reporting><plugins>` (profiles included). Kept apart from
     /// `plugins`, which also feeds publication detection.
@@ -286,6 +288,38 @@ fn artifact_line(e: &xml::Element) -> u32 {
     e.child("artifactId").map_or(e.line, |a| a.line)
 }
 
+/// The elements of `<project>` or `<profile>` that name what the build runs
+/// with: the `<dependencies>` of a plugin, the annotation processors that the
+/// compiler plugin is configured with, both in `<pluginManagement>` too, and
+/// the `<build><extensions>`. None has a default group or takes a version
+/// from `dependencyManagement`.
+pub(crate) fn build_classpath(section: &xml::Element) -> Vec<&xml::Element> {
+    let mut out: Vec<&xml::Element> = Vec::new();
+    for at in [
+        &["build", "plugins"][..],
+        &["build", "pluginManagement", "plugins"],
+    ] {
+        let plugins = section.path(at).into_iter();
+        for p in plugins.flat_map(|ps| ps.children_named("plugin")) {
+            if let Some(ds) = p.child("dependencies") {
+                out.extend(ds.children_named("dependency"));
+            }
+            let executions = p.child("executions").into_iter();
+            let executions = executions.flat_map(|x| x.children_named("execution"));
+            for c in std::iter::once(p)
+                .chain(executions)
+                .filter_map(|x| x.path(&["configuration", "annotationProcessorPaths"]))
+            {
+                out.extend(&c.children);
+            }
+        }
+    }
+    if let Some(xs) = section.path(&["build", "extensions"]) {
+        out.extend(xs.children_named("extension"));
+    }
+    out
+}
+
 /// Collect deps / managed / plugins / modules from `<project>` or `<profile>`.
 fn collect_section(e: &xml::Element, m: &mut PomModel, in_profile: bool) {
     if let Some(ds) = e.child("dependencies") {
@@ -320,14 +354,10 @@ fn collect_section(e: &xml::Element, m: &mut PomModel, in_profile: bool) {
     if let Some(ps) = e.path(&["build", "plugins"]) {
         for p in ps.children_named("plugin") {
             m.plugins.push(raw_dep(p, Some("org.apache.maven.plugins")));
-            // A plugin's dependencies have no default group and take no
-            // version from `dependencyManagement` (Maven applies neither).
-            if let Some(ds) = p.child("dependencies") {
-                m.plugin_deps
-                    .extend(ds.children_named("dependency").map(|d| raw_dep(d, None)));
-            }
         }
     }
+    m.plugin_deps
+        .extend(build_classpath(e).into_iter().map(|d| raw_dep(d, None)));
     // Report plugins have no `<dependencies>` of their own.
     if let Some(ps) = e.path(&["reporting", "plugins"]) {
         m.report_plugins.extend(
@@ -1209,6 +1239,25 @@ pub(crate) fn extract(
             if let Some(&c) = target.as_deref().and_then(|t| ctx.by_path.get(t)) {
                 aggregator.entry(c).or_insert(i);
             }
+        }
+    }
+    let paths: HashSet<&str> = files.iter().map(|(f, _)| f.path.as_str()).collect();
+    for (p, f) in poms.iter().zip(&sources) {
+        // A `<module>` with no POM at its place, or with one of another name.
+        let gone = p.modules.iter().find(|(m, _)| {
+            let pom = match m.ends_with(".xml") {
+                true => join(dirname(&p.path), m),
+                false => join(dirname(&p.path), &format!("{m}/pom.xml")),
+            };
+            pom.is_none_or(|t| !paths.contains(t.as_str()))
+        });
+        if let Some((_, line)) = gone {
+            out.diag(
+                at(f, *line),
+                Severity::Info,
+                DiagCode::UnevaluatedExpression,
+                crate::model::not_in_full::MEMBER.into(),
+            );
         }
     }
     for i in 0..poms.len() {

@@ -154,6 +154,7 @@ pub(crate) fn snapshot_from_files(snapshot: &SnapshotId, spec: &[(&str, &str)]) 
             snapshot,
             files: &files,
             gitlinks: &[],
+            symlinks: &[],
             superproject_url: "https://example.test/x.git",
             limits: &limits,
         });
@@ -252,6 +253,7 @@ pub fn extract_snapshot(
         .with_context(|| format!("ls-tree {} {}", repo.repo_id, rf.root_tree))?;
     let (selected, mut diagnostics) = select_files(&entries, parsers, limits);
     let links = parser::gitlinks(&entries);
+    let symlinks = parser::symlinks(&entries);
 
     let mut per_parser: Vec<Vec<SourceFile>> = vec![Vec::new(); parsers.len()];
     let mut bytes_read = 0u64;
@@ -328,6 +330,7 @@ pub fn extract_snapshot(
             snapshot: &snapshot,
             files: &files,
             gitlinks: &links,
+            symlinks: &symlinks,
             superproject_url: &repo.clone_url,
             limits,
         });
@@ -383,7 +386,7 @@ pub struct ExtractStats {
 
 /// Caches for extracting many refs of the same repos: a parser group's
 /// output is reused whenever the same repo hands it the same files (same
-/// paths, blobs and size classes) and the same gitlinks. Parsers read
+/// paths, blobs and size classes), the same gitlinks and the same symlinks. Parsers read
 /// several files together (Maven parents, Gradle catalogs, workspaces), so
 /// the unit of reuse is the group's whole input, not a single blob; within
 /// it each blob is read at most once.
@@ -408,6 +411,7 @@ fn group_key(
     group: ParserGroup,
     files: &[&parser::Selected],
     links: &[Gitlink],
+    symlinks: &[String],
 ) -> String {
     let mut k = format!("{repo}\0{group:?}");
     for f in files {
@@ -428,6 +432,11 @@ fn group_key(
         k.push_str(&l.path);
         k.push('\x01');
         k.push_str(&l.commit);
+    }
+    k.push_str("\0symlinks");
+    for l in symlinks {
+        k.push('\0');
+        k.push_str(l);
     }
     k
 }
@@ -458,6 +467,7 @@ pub fn extract_snapshot_cached(
         .with_context(|| format!("ls-tree {} {}", repo.repo_id, rf.root_tree))?;
     let (selected, mut diagnostics) = select_files(&entries, parsers, limits);
     let links = parser::gitlinks(&entries);
+    let symlinks = parser::symlinks(&entries);
     let size_of: HashMap<&str, u64> = entries
         .iter()
         .filter_map(|e| Some((e.path_str()?, e.size.unwrap_or(0))))
@@ -509,7 +519,7 @@ pub fn extract_snapshot_cached(
         let files = &kept[pi];
         files_read.insert(parser.group(), files.len());
         cache.stats.naive_group_parses += 1;
-        let key = group_key(&repo.repo_id, parser.group(), files, &links);
+        let key = group_key(&repo.repo_id, parser.group(), files, &links, &symlinks);
         let jvm = parser.group() == ParserGroup::Jvm;
         let fkey = jvm.then(|| {
             let mut k = key.clone();
@@ -614,6 +624,7 @@ pub fn extract_snapshot_cached(
             snapshot: &snapshot,
             files: &sources,
             gitlinks: &links,
+            symlinks: &symlinks,
             superproject_url: &repo.clone_url,
             limits,
         });

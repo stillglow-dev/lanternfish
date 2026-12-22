@@ -780,7 +780,7 @@ pub enum DiagCode {
     CountCap,
     /// The file is not valid for its format.
     ParseError,
-    /// The file is not UTF-8.
+    /// The file, or its path, is not UTF-8.
     NotUtf8,
     /// A construct needs evaluation (Groovy/Kotlin/Python/Starlark) and was skipped.
     UnevaluatedExpression,
@@ -793,22 +793,52 @@ pub enum DiagCode {
     /// A `.gitmodules` entry with no gitlink at its path, a gitlink with no
     /// `.gitmodules` entry, or an entry git would not use: no edge.
     UnpairedGitlink,
+    /// A manifest that is a symbolic link. Links are not followed.
+    Symlink,
 }
 
 /// Messages of the [`Severity::Info`] notes on a lockfile no manifest
-/// claims: no module and no fact comes from it. [`crate::facts::indirect`]
+/// claims, or whose packages none declares: no fact comes from it. [`crate::facts::indirect`]
 /// looks for exactly these, so a parser that skips such a file uses one of
 /// them.
 pub mod unclaimed_lock {
     /// npm, yarn, pnpm (e.g. Kotlin/JS `kotlin-js-store/yarn.lock`).
     pub const NPM: &str = "lockfile has no package.json in its directory or workspace; its direct \
                            dependencies are unknown, so no facts were taken from it";
+    /// npm, yarn, pnpm: a `package.json` claims it, and none declares a
+    /// dependency.
+    pub const NPM_UNDECLARED: &str = "lockfile lists packages, but no package.json read with it \
+                                      declares a dependency; no facts were taken from it";
     /// `Cargo.lock`.
     pub const CARGO: &str = "no Cargo package or workspace at this lockfile's directory";
     /// `gradle.lockfile`.
     pub const GRADLE: &str = "lockfile outside any Gradle project";
     /// Every one of them.
-    pub const ALL: [&str; 3] = [NPM, CARGO, GRADLE];
+    pub const ALL: [&str; 4] = [NPM, NPM_UNDECLARED, CARGO, GRADLE];
+}
+
+/// Messages of the [`DiagCode::UnevaluatedExpression`] notes on a manifest
+/// that may declare a dependency which has no row, because the declaration
+/// is made elsewhere or by code. [`crate::facts::manifests`] looks for
+/// [`PREFIX`](not_in_full::PREFIX). The texts are fixed: they carry nothing
+/// of the file.
+pub mod not_in_full {
+    /// How each of them starts.
+    pub const PREFIX: &str = "not read in full: ";
+    /// Gradle: `dependencies.add(...)`, a helper, a plugin class.
+    pub const CODE: &str = "not read in full: code of the build may add dependencies";
+    /// Gradle: `apply from:`.
+    pub const APPLIED: &str =
+        "not read in full: it applies a script that declares dependencies or was not read";
+    /// MSBuild: an import of a file this reader does not look at.
+    pub const IMPORT: &str = "not read in full: it imports a file that is not read";
+    /// A workspace member or a Maven module without a manifest at its place.
+    pub const MEMBER: &str = "not read in full: it names a member that is not in this snapshot";
+    /// A workspace member that is a symbolic link.
+    pub const LINK: &str = "not read in full: a member is a symbolic link; not followed";
+    /// A lockfile that records a workspace member the tree does not have.
+    pub const LOCKED_MEMBER: &str =
+        "not read in full: it records a member that is not in this snapshot";
 }
 
 /// A note about a file the graph could not fully understand.

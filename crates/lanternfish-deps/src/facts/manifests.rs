@@ -1,0 +1,590 @@
+//! Which manifests of an answer's scope were not read, or only in part.
+//!
+//! A direct dependency and a publication have a row only when the file
+//! that declares them was read. A file that does not parse, is not UTF-8
+//! (its content or its path), is a link, is over a cap or lost an entry
+//! leaves a parser note and no row, so an answer that covers it has to say
+//! so, or "no row" reads as "not declared". That holds for every answer,
+//! also for one that does not ask for indirect packages
+//! ([`super::indirect`] covers those that do).
+//!
+//! A lockfile declares nothing and is not counted.
+//!
+//! **Computed declarations.** A file that was read can still leave its
+//! dependencies to the build: `install_requires=read(...)`, a Gradle
+//! notation held in a variable, a POM property nothing defines. The parser
+//! notes it, or keeps a row whose name is not known, and [`computed`] finds
+//! those files. So does a script that applies another one or adds a
+//! dependency by code, and a file that imports one which was not read or
+//! names a member that is not in the snapshot
+//! ([`not_in_full`](crate::model::not_in_full)). A value that names no package (`version=read(...)`, a
+//! computed version of a known package) is not one of them.
+//!
+//! **Visibility.** As in [`super::indirect`]: only snapshots the caller
+//! sees are looked up, and only notes the file itself decides count.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use anyhow::Result;
+use rusqlite::{Connection, OptionalExtension, params};
+
+use super::Role;
+use super::indirect::{
+    Query, ecosystem_of, home, is_folder, is_lockfile, is_module_file, read_notes, refs_of,
+};
+use crate::model::{Coordinate, Ecosystem, ModuleRole, not_in_full};
+use crate::parser::{basename, classify_role};
+use crate::python_dotnet::{DYNAMIC_DEPENDENCIES, NO_PYTHON_NAME, NO_SETUP_CALL, is_requirements};
+use crate::query::Visible;
+
+/// The manifests that were not read in full.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UnreadManifests {
+    /// Every one, as `(repo, full ref, path)` in that order, with its
+    /// ecosystem. All of them are the caller's to see.
+    pub files: BTreeMap<(String, String, String), Ecosystem>,
+}
+
+impl UnreadManifests {
+    /// Files per ecosystem name.
+    pub fn by_ecosystem(&self) -> BTreeMap<&'static str, u64> {
+        let mut n = BTreeMap::new();
+        for e in self.files.values() {
+            *n.entry(e.as_str()).or_default() += 1;
+        }
+        n
+    }
+}
+
+/// The ecosystem whose packages the file `path` can declare; `None` for a
+/// lockfile and for a file no parser reads.
+fn declares(path: &str) -> Option<Ecosystem> {
+    if basename(path) == ".gitmodules" {
+        return Some(Ecosystem::GitSubmodule);
+    }
+    let e = ecosystem_of(path)?;
+    let lock = is_lockfile(e, path)
+        || matches!(
+            basename(path),
+            "gradle.lockfile" | "buildscript-gradle.lockfile"
+        );
+    (!lock).then_some(e)
+}
+
+/// The ecosystem of a file with a note that it is not read in full: a
+/// lockfile too, when it records a member that the tree does not have.
+fn may_declare(path: &str) -> Option<Ecosystem> {
+    declares(path).or_else(|| ecosystem_of(path))
+}
+
+/// Whether the module a caller names as `module` (a manifest path or a
+/// folder) can take declarations from the file `path`: its own files, and
+/// those of other folders that its build can read too.
+fn bears_on(module: &str, e: Ecosystem, path: &str) -> bool {
+    let at = home(e, path);
+    if module == path || is_folder(module, at) {
+        return true;
+    }
+    let named = declares(module).is_some();
+    let folder = match named {
+        true => home(e, module),
+        false => module.trim_end_matches('/'),
+    };
+    let shared = !is_module_file(path);
+    if folder == at {
+        // Another module's manifest in the same folder is not this one's.
+        return shared || !named;
+    }
+    let above = at.is_empty() || folder.starts_with(&format!("{at}/"));
+    // A script, a catalog, a props file or a requirements file can be
+    // included from any folder; one made for a test or an example is not.
+    let included = shared
+        && matches!(
+            classify_role(path),
+            ModuleRole::Primary | ModuleRole::BuildLogic
+        );
+    match e {
+        // A parent, the root script or a workspace adds to its members.
+        Ecosystem::Maven => above || included,
+        Ecosystem::Cargo => above,
+        Ecosystem::Nuget => included,
+        Ecosystem::Pypi => included && is_requirements(path),
+        _ => above && shared,
+    }
+}
+
+/// The manifests that `vis` sees and any of `queries` covers which were
+/// not read in full.
+pub fn unread(conn: &Connection, queries: &[Query<'_>], vis: &Visible) -> Result<UnreadManifests> {
+    scan(conn, queries, vis, declares, |sid, _| {
+        Ok(read_notes(conn, sid)?.cut)
+    })
+}
+
+/// The manifests that `vis` sees and any of `queries` covers which declare
+/// a dependency that only the build can name, or may declare one in a place
+/// that was not read.
+pub fn computed(
+    conn: &Connection,
+    queries: &[Query<'_>],
+    vis: &Visible,
+) -> Result<UnreadManifests> {
+    let mut notes = conn.prepare_cached(
+        "SELECT DISTINCT path, message FROM diagnostic
+          WHERE snapshot_id = ?1 AND code = 'unevaluated-expression'",
+    )?;
+    // A Maven or Gradle declaration whose name is not known is a row with a
+    // reason. Only the parser gives one, except for a name no repository
+    // could have; a project of the same build is no package.
+    let mut rows = conn.prepare_cached(
+        "SELECT DISTINCT path FROM dependency
+          WHERE snapshot_id = ?1 AND res_kind = 'unresolved' AND ecosystem = 'maven'
+            AND source != 'locked' AND res_reason NOT LIKE 'malformed %'
+            AND res_reason NOT LIKE '%matches no project in this build'",
+    )?;
+    scan(conn, queries, vis, may_declare, |sid, queries| {
+        let mut out = BTreeSet::new();
+        for r in notes.query_map(params![sid], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))? {
+            let (path, message) = r?;
+            if hides_dependency(&message) {
+                out.insert(path);
+            }
+        }
+        if queries
+            .iter()
+            .any(|q| q.ecosystem.is_none_or(|e| e == Ecosystem::Maven))
+        {
+            for r in rows.query_map(params![sid], |r| r.get(0))? {
+                out.insert(r?);
+            }
+        }
+        Ok(out)
+    })
+}
+
+/// The manifests that `vis` sees and any of `queries` covers whose project
+/// has a name that only the build knows: what it publishes has no row.
+pub fn unnamed(conn: &Connection, queries: &[Query<'_>], vis: &Visible) -> Result<UnreadManifests> {
+    let mut st = conn.prepare_cached(
+        "SELECT path FROM diagnostic WHERE snapshot_id = ?1 AND message IN (?2, ?3)",
+    )?;
+    scan(conn, queries, vis, declares, |sid, _| {
+        Ok(st
+            .query_map(params![sid, NO_PYTHON_NAME, NO_SETUP_CALL], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    })
+}
+
+/// The POMs that `vis` sees and any of `queries` covers whose `<parent>` is
+/// in no snapshot `vis` sees: the dependencies it hands down have no row.
+///
+/// A parent that only a hidden snapshot publishes counts like one that is
+/// nowhere: whether it is published is asked of the visible refs alone, and
+/// never read from how the row resolved.
+pub fn parents(conn: &Connection, queries: &[Query<'_>], vis: &Visible) -> Result<UnreadManifests> {
+    // The parser notes the line of a `<parent>` that leaves the snapshot.
+    // Its own children repeat the note, at a line of their own file that is
+    // no such row.
+    let mut rows = conn.prepare_cached(
+        "SELECT DISTINCT d.path, d.name FROM dependency d
+           JOIN module m ON m.id = d.module_id
+          WHERE d.snapshot_id = ?1 AND d.ecosystem = 'maven' AND d.scope = 'import'
+            AND m.build_system = 'maven' AND d.res_kind != 'internal-resolved'
+            AND EXISTS (SELECT 1 FROM diagnostic g
+                         WHERE g.snapshot_id = d.snapshot_id AND g.code = 'external-parent'
+                           AND g.path = d.path AND g.line = d.line)",
+    )?;
+    let mut publishers = conn.prepare_cached(
+        "SELECT s.repo_id, s.ref_name FROM publication p JOIN snapshot s ON s.id = p.snapshot_id
+          WHERE p.ecosystem = 'maven' AND p.name = ?1",
+    )?;
+    scan(conn, queries, vis, declares, |sid, queries| {
+        let mut out = BTreeSet::new();
+        let maven = Some(Ecosystem::Maven);
+        if !queries
+            .iter()
+            .any(|q| q.ecosystem.is_none() || q.ecosystem == maven)
+        {
+            return Ok(out);
+        }
+        for r in rows.query_map(params![sid], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))? {
+            let (path, name) = r?;
+            let mut known = false;
+            for p in publishers.query_map(params![name], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })? {
+                let (repo, rf) = p?;
+                known |= vis.sees_ref(&repo, &rf);
+            }
+            if !known {
+                out.insert(path);
+            }
+        }
+        Ok(out)
+    })
+}
+
+/// The files of `(repo, ref_name)` with a declaration that has a row and no
+/// build fact, of the modules `q` covers and, with one, of `coordinate`.
+///
+/// Left out: a project of the same repository, a row without a usable name
+/// ([`computed`] has it) and, unless `coordinate` is that package, what is
+/// no part of a module's classpath: the parent and the imported BOMs of a
+/// POM, and the marker of a Gradle plugin.
+///
+/// Only facts that the snapshot's own files declare are looked at. Another
+/// fact for the same package can come from a publisher the caller does not
+/// see.
+pub fn without_fact(
+    conn: &Connection,
+    (repo, ref_name): (&str, &str),
+    q: &Query<'_>,
+    coordinate: Option<&Coordinate>,
+    vis: &Visible,
+) -> Result<UnreadManifests> {
+    let mut out = UnreadManifests::default();
+    if !vis.sees_ref(repo, ref_name) || !super::store::has_build_facts(conn) {
+        return Ok(out);
+    }
+    let mut st = conn.prepare_cached(
+        "SELECT DISTINCT d.path, d.ecosystem, m.manifest_path, m.path, m.role FROM dependency d
+           JOIN module m ON m.id = d.module_id
+           JOIN snapshot s ON s.id = d.snapshot_id
+          WHERE s.repo_id = ?1 AND s.ref_name = ?2
+            AND (?3 IS NULL OR d.ecosystem = ?3) AND (?4 IS NULL OR d.name = ?4)
+            AND d.ecosystem != 'git-submodule' AND d.source NOT IN ('locked', 'indirect')
+            AND d.res_kind NOT IN ('internal-resolved', 'unresolved')
+            AND (?4 IS NOT NULL
+                 OR NOT (d.ecosystem = 'maven'
+                         AND ((d.scope = 'import' AND m.build_system = 'maven')
+                              OR d.name LIKE '%.gradle.plugin')))
+            AND NOT EXISTS (SELECT 1 FROM bf_fact f
+                             WHERE f.module_id = d.module_id AND f.ecosystem = d.ecosystem
+                               AND f.name = d.name AND f.role = ?5
+                               AND f.decl_repo = ?1 AND f.decl_ref = ?2)",
+    )?;
+    let args = params![
+        repo,
+        ref_name,
+        q.ecosystem.map(Ecosystem::as_str),
+        coordinate.map(|c| c.name.as_str()),
+        Role::Direct.as_str(),
+    ];
+    let rows = st.query_map(args, |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+        ))
+    })?;
+    for r in rows {
+        let (path, eco, manifest, folder, role) = r?;
+        let wanted = match q.module {
+            Some(w) => w == manifest || is_folder(w, &folder),
+            None => q.include_nonprimary || role == "primary",
+        };
+        if let (true, Ok(e)) = (wanted, eco.parse()) {
+            out.files
+                .insert((repo.to_string(), ref_name.to_string(), path), e);
+        }
+    }
+    Ok(out)
+}
+
+/// The MSBuild properties that lead to the toolset's own files. Any other
+/// `$(MSBuild...)`, such as `$(MSBuildThisFileDirectory)`, can lead to a file
+/// of the project.
+const TOOLSET: [&str; 5] = [
+    "$(msbuildtoolspath",
+    "$(msbuildbinpath",
+    "$(msbuildextensionspath",
+    "$(vstoolspath",
+    "$(vctargetspath",
+];
+
+/// Whether a parser's note on an expression it does not evaluate says that
+/// a dependency may have no row. The others are about a name, a version or
+/// a publication, or about a dependency that has its row.
+fn hides_dependency(message: &str) -> bool {
+    const STARTS: [&str; 9] = [
+        // Python: setup.py, setup.cfg, pyproject.toml, requirements files.
+        "setup(extras_require=...) ",
+        "setup(tests_require=...) ",
+        "setup(setup_requires=...) ",
+        "setup(**...) ",
+        "setup.py has no setup(...) call",
+        "install_requires ",
+        "included requirements file ",
+        "include \"",
+        "URL requirement with no #egg= name",
+    ];
+    const WHOLE: [&str; 3] = [
+        "non-string requirement entry",
+        DYNAMIC_DEPENDENCIES,
+        "requirements loaded from a file: directive are not followed",
+    ];
+    if message.starts_with(not_in_full::PREFIX) {
+        return true;
+    }
+    // go.work: a member that is not in the snapshot.
+    if message.starts_with("use ") {
+        return true;
+    }
+    if WHOLE.contains(&message) || STARTS.iter().any(|s| message.starts_with(s)) {
+        return true;
+    }
+    // MSBuild: a computed package id, and an import that was not followed.
+    // The toolset's own files, which every older project imports, declare
+    // no package.
+    let m = message.strip_prefix("conditional ").unwrap_or(message);
+    if let Some(p) = m.strip_prefix("import \"") {
+        let p = p.to_ascii_lowercase();
+        return !TOOLSET.iter().any(|t| p.starts_with(t));
+    }
+    m.starts_with("imported file ") || m.starts_with("package id ")
+}
+
+/// The manifests that `vis` sees and any of `queries` covers, of the paths
+/// `find` gives for a snapshot (and the queries that cover it).
+fn scan(
+    conn: &Connection,
+    queries: &[Query<'_>],
+    vis: &Visible,
+    ecosystem: fn(&str) -> Option<Ecosystem>,
+    mut find: impl FnMut(i64, &[&Query<'_>]) -> Result<BTreeSet<String>>,
+) -> Result<UnreadManifests> {
+    let mut refs: BTreeMap<(String, String), Vec<&Query<'_>>> = BTreeMap::new();
+    for q in queries {
+        for r in refs_of(conn, q, vis)? {
+            refs.entry(r).or_default().push(q);
+        }
+    }
+    let mut out = UnreadManifests::default();
+    let mut snap =
+        conn.prepare_cached("SELECT id FROM snapshot WHERE repo_id = ?1 AND ref_name = ?2")?;
+    for ((repo, name), queries) in &refs {
+        let Some(sid) = snap
+            .query_row(params![repo, name], |r| r.get::<_, i64>(0))
+            .optional()?
+        else {
+            continue;
+        };
+        for p in &find(sid, queries)? {
+            let Some(e) = ecosystem(p) else { continue };
+            let wanted = queries.iter().any(|q| {
+                q.ecosystem.is_none_or(|x| x == e)
+                    && match q.module {
+                        Some(m) => bears_on(m, e, p),
+                        None => q.include_nonprimary || classify_role(p) == ModuleRole::Primary,
+                    }
+            });
+            if wanted {
+                out.files.insert((repo.clone(), name.clone(), p.clone()), e);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lockfile_declares_nothing() {
+        for p in [
+            "package-lock.json",
+            "a/yarn.lock",
+            "Cargo.lock",
+            "uv.lock",
+            "gradle.lockfile",
+            "buildscript-gradle.lockfile",
+            "packages.lock.json",
+            "README.md",
+        ] {
+            assert_eq!(declares(p), None, "{p}");
+        }
+        for (p, e) in [
+            ("package.json", Ecosystem::Npm),
+            ("packages.config", Ecosystem::Nuget),
+            ("requirements.txt", Ecosystem::Pypi),
+            ("gradle/libs.versions.toml", Ecosystem::Maven),
+            (".gitmodules", Ecosystem::GitSubmodule),
+        ] {
+            assert_eq!(declares(p), Some(e), "{p}");
+        }
+    }
+
+    /// The notes of the parsers themselves, so a reworded one is noticed.
+    #[test]
+    fn a_computed_declaration_is_told_from_a_computed_value() {
+        let hides = |path: &str, text: &str| -> bool {
+            let file = crate::parser::SourceFile {
+                path: path.into(),
+                blob_oid: "a".repeat(40),
+                bytes: text.as_bytes().to_vec(),
+                kind: crate::parser::FileKind::Manifest,
+            };
+            let snapshot = crate::model::SnapshotId {
+                repo_id: "h/r".into(),
+                ref_name: "refs/heads/main".into(),
+                commit: "c".repeat(40),
+            };
+            let input = crate::parser::ParseInput {
+                snapshot: &snapshot,
+                files: &[file],
+                gitlinks: &[],
+                symlinks: &[],
+                superproject_url: "",
+                limits: &crate::parser::Limits::DEFAULT,
+            };
+            crate::default_parsers()
+                .iter()
+                .filter(|p| !p.detect(&[path]).is_empty())
+                .flat_map(|p| p.parse(&input).diagnostics)
+                .any(|d| hides_dependency(&d.message))
+        };
+        let setup = |args: &str| format!("from setuptools import setup\nsetup({args})\n");
+        let csproj = |body: &str| format!("<Project>{body}</Project>");
+        for (path, text, want) in [
+            (
+                "setup.py",
+                setup("name='a', install_requires=read('r')"),
+                true,
+            ),
+            (
+                "setup.py",
+                setup("name='a', install_requires=['x', Y]"),
+                true,
+            ),
+            (
+                "setup.py",
+                setup("name='a', install_requires=['x'] + Y"),
+                true,
+            ),
+            ("setup.py", setup("name='a', extras_require=EXTRAS"), true),
+            ("setup.py", setup("name='a', **kw"), true),
+            ("setup.py", "main()\n".into(), true),
+            ("setup.py", setup("name='a', version=read('v')"), false),
+            (
+                "setup.py",
+                setup("name=NAME, install_requires=['x']"),
+                false,
+            ),
+            (
+                "setup.py",
+                setup("name='a', extras_require={}, tests_require=[]"),
+                false,
+            ),
+            (
+                "setup.cfg",
+                "[options]\ninstall_requires = file: deps.txt\n".into(),
+                true,
+            ),
+            (
+                "setup.cfg",
+                "[metadata]\nversion = attr: a.v\n".into(),
+                false,
+            ),
+            (
+                "pyproject.toml",
+                "[project]\nname = 'a'\ndynamic = ['dependencies']\n".into(),
+                true,
+            ),
+            (
+                "pyproject.toml",
+                "[project]\nname = 'a'\ndynamic = ['version']\n".into(),
+                false,
+            ),
+            ("requirements.txt", "-r common.txt\n".into(), true),
+            ("requirements.txt", "-r ../common.txt\n".into(), true),
+            (
+                "requirements.txt",
+                "-c common.txt\n-c ../pins.txt\nx==1\n".into(),
+                false,
+            ),
+            (
+                "requirements.txt",
+                "x @ https://h.invalid/x.tar.gz\n".into(),
+                false,
+            ),
+            (
+                "a.csproj",
+                csproj("<ItemGroup><PackageReference Include=\"$(X)\" Version=\"1\"/></ItemGroup>"),
+                true,
+            ),
+            (
+                "a.csproj",
+                csproj("<ItemGroup><PackageReference Include=\"X\" Version=\"$(V)\"/></ItemGroup>"),
+                false,
+            ),
+            (
+                "a.csproj",
+                csproj("<Import Project=\"$(Root)/deps.props\"/>"),
+                true,
+            ),
+            (
+                "a.csproj",
+                csproj(
+                    "<Import Project=\"$(MSBuildThisFileDirectory)eng/$(Configuration).props\"/>",
+                ),
+                true,
+            ),
+            (
+                "a.csproj",
+                csproj("<Import Project=\"$(MSBUILDTOOLSPATH)/Microsoft.CSharp.targets\"/>"),
+                false,
+            ),
+            ("go.work", "go 1.21\nuse ./gone\n".into(), true),
+            ("build.gradle", "apply from: 'gone.gradle'\n".into(), true),
+            (
+                "build.gradle",
+                "dependencies {\n    implementation 'g:a:1'\n}\n".into(),
+                false,
+            ),
+            (
+                "a.csproj",
+                csproj("<Import Project=\"eng/deps.proj\"/>"),
+                true,
+            ),
+            (
+                "a.csproj",
+                csproj("<Import Project=\"$(MSBuildToolsPath)\\Microsoft.CSharp.targets\"/>"),
+                false,
+            ),
+        ] {
+            assert_eq!(hides(path, &text), want, "{path}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_named_module_is_told_of_its_own_files_and_those_above() {
+        use Ecosystem::*;
+        for (module, e, path, want) in [
+            ("svc", Npm, "svc/package.json", true),
+            ("svc/", Npm, "svc/package.json", true),
+            ("svc/package.json", Npm, "svc/package.json", true),
+            ("svc/package.json", Npm, "package.json", false),
+            ("svc/package.json", Npm, "pnpm-workspace.yaml", true),
+            ("svc/package.json", Npm, "other/package.json", false),
+            ("svc/pom.xml", Maven, "pom.xml", true),
+            ("svc/build.gradle", Maven, "gradle/libs.versions.toml", true),
+            ("svc/pom.xml", Maven, "svc2/pom.xml", false),
+            ("svc/Cargo.toml", Cargo, "Cargo.toml", true),
+            ("src/App.csproj", Nuget, "Directory.Build.props", true),
+            ("src/App.csproj", Nuget, "src/Other.csproj", false),
+            ("src/App.csproj", Nuget, "src/packages.config", true),
+            ("src", Nuget, "src/Other.csproj", true),
+            ("svc/go.mod", Go, "go.work", true),
+            ("src/App.csproj", Nuget, "eng/Versions.props", true),
+            ("src/App.csproj", Nuget, "tests/bad/Versions.props", false),
+            ("svc/pyproject.toml", Pypi, "requirements.txt", true),
+            ("svc/pyproject.toml", Pypi, "pyproject.toml", false),
+            ("pyproject.toml", Pypi, "requirements.txt", true),
+        ] {
+            assert_eq!(bears_on(module, e, path), want, "{module} {path}");
+        }
+    }
+}

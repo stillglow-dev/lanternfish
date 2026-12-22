@@ -64,6 +64,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use crate::model::{
     BuildSystem, Confidence, Constraint, Coordinate, DepSource, Dependency, DiagCode, Diagnostic,
     Ecosystem, Module, ModuleIdx, ModuleRole, Provenance, Publication, Resolution, Scope, Severity,
+    not_in_full,
 };
 use crate::parser::{
     EcosystemParser, FileKind, FileRequest, Limits, ParseInput, ParseOutput, ParserGroup,
@@ -94,6 +95,7 @@ pub(crate) fn is_dotnet_file(path: &str) -> bool {
     is_msbuild_project(path)
         || b.ends_with(".props")
         || b.ends_with(".targets")
+        || b.ends_with(".projitems")
         || b == "packages.config"
         || b == "packages.lock.json"
 }
@@ -118,8 +120,14 @@ impl EcosystemParser for PythonDotnetParser {
                     }
                     "poetry.lock" | "uv.lock" | "packages.lock.json" => FileKind::Lockfile,
                     // Directory.Build.props, Directory.Packages.props,
-                    // Directory.Build.targets and anything they import.
-                    b if b.ends_with(".props") || b.ends_with(".targets") => FileKind::Manifest,
+                    // Directory.Build.targets and anything they import, and
+                    // the items of a shared project.
+                    b if [".props", ".targets", ".projitems"]
+                        .iter()
+                        .any(|x| b.ends_with(x)) =>
+                    {
+                        FileKind::Manifest
+                    }
                     _ if is_msbuild_project(p) => FileKind::Manifest,
                     _ if is_requirements(p) => FileKind::Manifest,
                     _ => return None,
@@ -157,7 +165,7 @@ impl EcosystemParser for PythonDotnetParser {
                 py.push(f);
             }
         }
-        run_python(&py, &mut out);
+        run_python(&py, input.symlinks, &mut out);
         run_dotnet(&net, &mut out);
         let mut o = out.o;
         crate::published::annotate(input, &mut o);
@@ -636,7 +644,7 @@ struct PyModuleInfo {
     name: Option<String>,
 }
 
-fn run_python(files: &[&SourceFile], out: &mut Out<'_>) {
+fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
     let mut drafts: BTreeMap<String, PyDraft<'_>> = BTreeMap::new();
     for f in files {
         let d = drafts
@@ -652,15 +660,25 @@ fn run_python(files: &[&SourceFile], out: &mut Out<'_>) {
         }
     }
 
+    let read: HashSet<&str> = drafts
+        .values()
+        .flat_map(|d| d.reqs.iter().map(|f| f.path.as_str()))
+        .collect();
     // Phase 1: read each module's manifests, create modules and publications.
     let mut dir_modules: HashMap<String, PyModuleInfo> = HashMap::new();
     let mut pending: Vec<(PyModuleInfo, Vec<FileDeps<'_>>)> = Vec::new();
     for (dir, d) in &drafts {
         let mut names: Vec<NameFact<'_>> = Vec::new();
         let mut decls: Vec<FileDeps<'_>> = Vec::new();
+        let mut fixed = Fixed::default();
         if let Some(f) = d.pyproject {
             if let Some(text) = text_of(f, out) {
-                let (project, poetry) = parse_pyproject(f, text, out);
+                fixed = Fixed::of(text, out.limits.max_nesting);
+                note_uv_members(f, text, files, symlinks, out);
+                let (project, poetry) = {
+                    let setup = setup_declares(text, d, out.limits);
+                    parse_pyproject(f, text, setup, &read, out)
+                };
                 for (facts, conf) in [(project, Confidence::Exact), (poetry, Confidence::Exact)] {
                     if let Some((n, line)) = facts.name.clone() {
                         names.push(NameFact {
@@ -677,7 +695,7 @@ fn run_python(files: &[&SourceFile], out: &mut Out<'_>) {
         }
         if let Some(f) = d.setup_cfg {
             if let Some(text) = text_of(f, out) {
-                let facts = parse_setup_cfg(f, text, out);
+                let facts = parse_setup_cfg(f, text, &read, out);
                 if let Some((n, line)) = facts.name.clone() {
                     names.push(NameFact {
                         name: n,
@@ -692,7 +710,7 @@ fn run_python(files: &[&SourceFile], out: &mut Out<'_>) {
         }
         if let Some(f) = d.setup_py {
             if let Some(text) = text_of(f, out) {
-                let facts = parse_setup_py(f, text, names.is_empty(), out);
+                let facts = parse_setup_py(f, text, names.is_empty(), fixed, out);
                 if let Some((n, line)) = facts.name.clone() {
                     names.push(NameFact {
                         name: n,
@@ -831,6 +849,83 @@ fn run_python(files: &[&SourceFile], out: &mut Out<'_>) {
             emit_lock(out, f, info, &pkgs, &declared);
         }
     }
+}
+
+/// Whether a setup.py or setup.cfg says what a `dynamic` pyproject.toml
+/// leaves out: setuptools builds the project, or one of the two names a
+/// requirement. A setup.cfg that only configures a linter does not.
+fn setup_declares(pyproject: &str, d: &PyDraft<'_>, limits: &Limits) -> bool {
+    let (root, _) = toml_lite::parse(pyproject, limits.max_nesting);
+    let backend = root.path(&["build-system", "build-backend"]);
+    let setuptools =
+        backend.is_none_or(|b| b.as_str().is_some_and(|b| b.starts_with("setuptools")));
+    let text = |f: Option<&SourceFile>| -> Option<String> {
+        Some(std::str::from_utf8(&f?.bytes).ok()?.to_string())
+    };
+    let py = text(d.setup_py);
+    let cfg = text(d.setup_cfg);
+    if setuptools {
+        return d.setup_py.is_some() || d.setup_cfg.is_some();
+    }
+    let max = limits.max_facts_per_file.saturating_mul(10);
+    py.is_some_and(|t| {
+        py_tokens(&t, max)
+            .iter()
+            .any(|(k, _)| matches!(k, PyTok::Ident(n) if SETUP_REQUIREMENTS.contains(&n.as_str())))
+    }) || cfg.is_some_and(|t| {
+        parse_ini(&t).iter().any(|(sec, entries)| {
+            sec == "options.extras_require"
+                || (sec == "options"
+                    && entries
+                        .iter()
+                        .any(|(k, ..)| SETUP_REQUIREMENTS.contains(&k.as_str())))
+        })
+    })
+}
+
+/// Note the members of a uv workspace that have no pyproject.toml here: not
+/// in the tree, or a symbolic link.
+fn note_uv_members(
+    f: &SourceFile,
+    text: &str,
+    files: &[&SourceFile],
+    symlinks: &[String],
+    out: &mut Out<'_>,
+) {
+    let (root, _) = toml_lite::parse(text, out.limits.max_nesting);
+    let Some(members) = root.path(&["tool", "uv", "workspace", "members"]) else {
+        return;
+    };
+    let dir = dirname(&f.path);
+    let globs: Vec<&str> = members
+        .as_arr()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.as_str())
+        .map(|m| m.trim_start_matches("./").trim_end_matches('/'))
+        .collect();
+    let linked = symlinks.iter().any(|l| {
+        let rel = match dir {
+            "" => Some(l.as_str()),
+            d => l.strip_prefix(d).and_then(|r| r.strip_prefix('/')),
+        };
+        rel.is_some_and(|r| crate::js::globs_match(&globs, r))
+    });
+    let gone = globs.iter().any(|g| {
+        !g.contains(['*', '?', '['])
+            && join_norm(dir, &format!("{g}/pyproject.toml"))
+                .is_none_or(|p| !files.iter().any(|f| f.path == p))
+    });
+    let msg = match (linked, gone) {
+        (true, _) => not_in_full::LINK,
+        (_, true) => not_in_full::MEMBER,
+        _ => return,
+    };
+    out.info(
+        f.at(Some(members.line())),
+        DiagCode::UnevaluatedExpression,
+        msg,
+    );
 }
 
 /// Whether requirements file `f` installs its own module by local path.
@@ -1110,6 +1205,10 @@ fn emit_requirements(
                 line,
             } => {
                 let prov = f.at(Some(*line));
+                // A `-c` constraints file pins versions; it adds no deps.
+                if *constraint {
+                    continue;
+                }
                 let Some(path) = join_norm(dirname(&f.path), target) else {
                     out.info(
                         prov,
@@ -1118,10 +1217,6 @@ fn emit_requirements(
                     );
                     continue;
                 };
-                // A `-c` constraints file pins versions; it adds no deps.
-                if *constraint {
-                    continue;
-                }
                 let Some(inc) = by_path.get(path.as_str()) else {
                     out.info(
                         prov,
@@ -1427,11 +1522,116 @@ fn pep508_array(
     }
 }
 
+/// The note on a project that only its setup.py names, with an expression.
+pub(crate) const NO_PYTHON_NAME: &str =
+    "setup.py has no literal name=; the project name is unknown";
+
+/// The note on a setup.py whose `setup(...)` call was not found.
+pub(crate) const NO_SETUP_CALL: &str =
+    "setup.py has no setup(...) call that can be read statically";
+
+/// The note on a pyproject.toml that leaves its dependencies to the build.
+pub(crate) const DYNAMIC_DEPENDENCIES: &str =
+    "[project] dynamic names dependencies that the build computes";
+
+/// Whether `files`, named by the manifest `f`, are all requirements files
+/// of the same module that this parser reads, so they have rows.
+fn own_requirements<'v>(
+    f: &SourceFile,
+    files: impl IntoIterator<Item = &'v str>,
+    read: &HashSet<&str>,
+) -> bool {
+    let dir = dirname(&f.path);
+    let mut any = false;
+    files.into_iter().all(|p| {
+        any = true;
+        join_norm(dir, p.trim())
+            .is_some_and(|p| read.contains(p.as_str()) && py_module_dir(&p) == dir)
+    }) && any
+}
+
+impl Fixed {
+    fn of(pyproject: &str, max_nesting: usize) -> Fixed {
+        let (root, errs) = toml_lite::parse(pyproject, max_nesting);
+        if !errs.is_empty() || root.get("project").is_none() {
+            return Fixed::default();
+        }
+        let listed = match root.path(&["project", "dynamic"]) {
+            None => Some(Vec::new()),
+            // An entry that is no string could be anything.
+            Some(v) => v
+                .as_arr()
+                .and_then(|a| a.iter().map(|x| x.as_str()).collect::<Option<Vec<_>>>()),
+        };
+        let not = |k: &str| listed.as_ref().is_some_and(|l| !l.contains(&k));
+        Fixed {
+            dependencies: not("dependencies"),
+            extras: not("optional-dependencies"),
+        }
+    }
+}
+
+/// The line of a `[project] dynamic` that names dependencies no file read
+/// here lists. A setup.py or setup.cfg beside it (`setup`) says itself what
+/// it declares.
+fn dynamic_dependencies(
+    f: &SourceFile,
+    root: &toml_lite::Value,
+    setup: bool,
+    read: &HashSet<&str>,
+) -> Option<u32> {
+    let dynamic = root.path(&["project", "dynamic"])?;
+    let named = |k: &str| {
+        dynamic
+            .as_arr()
+            .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(k)))
+    };
+    let listed = |v: Option<&toml_lite::Value>| {
+        let Some(file) = v.and_then(|v| v.get("file")) else {
+            return false;
+        };
+        match file.as_arr() {
+            Some(a) => {
+                a.iter().all(|x| x.as_str().is_some())
+                    && own_requirements(f, a.iter().filter_map(|x| x.as_str()), read)
+            }
+            None => file
+                .as_str()
+                .is_some_and(|p| own_requirements(f, [p], read)),
+        }
+    };
+    let table = root.path(&["tool", "setuptools", "dynamic"]);
+    let open = |v: Option<&toml_lite::Value>| if v.is_none() { !setup } else { !listed(v) };
+    let deps = named("dependencies") && open(table.and_then(|t| t.get("dependencies")));
+    let extras = named("optional-dependencies")
+        && match table
+            .and_then(|t| t.get("optional-dependencies"))
+            .and_then(|v| v.as_table())
+        {
+            None => !setup,
+            Some(t) => t.iter().any(|(_, v)| !listed(Some(v))),
+        };
+    (deps || extras).then(|| dynamic.line())
+}
+
 /// `[project]`/`[dependency-groups]`/`[build-system]` facts, and
 /// `[tool.poetry]` facts, separately.
-fn parse_pyproject(f: &SourceFile, text: &str, out: &mut Out<'_>) -> (PyFacts, PyFacts) {
+fn parse_pyproject(
+    f: &SourceFile,
+    text: &str,
+    setup: bool,
+    read: &HashSet<&str>,
+    out: &mut Out<'_>,
+) -> (PyFacts, PyFacts) {
     let (root, errs) = toml_lite::parse(text, out.limits.max_nesting);
     report_toml_errors(out, f, &errs);
+    if let Some(line) = dynamic_dependencies(f, &root, setup, read) {
+        out.info(
+            f.at(Some(line)),
+            DiagCode::UnevaluatedExpression,
+            DYNAMIC_DEPENDENCIES,
+        );
+    }
     let mut pep = PyFacts::default();
     if let Some(project) = root.get("project") {
         if let Some(n) = project.get("name") {
@@ -1484,6 +1684,27 @@ fn parse_pyproject(f: &SourceFile, text: &str, out: &mut Out<'_>) -> (PyFacts, P
         Scope::Dev,
         &mut pep.deps,
     );
+
+    // Flit before `[project]` tables.
+    if let Some(flit) = root.path(&["tool", "flit", "metadata"]) {
+        if pep.name.is_none() {
+            pep.name = flit
+                .get("dist-name")
+                .or_else(|| flit.get("module"))
+                .and_then(|n| Some((n.as_str()?.to_string(), Some(n.line()))));
+        }
+        for (key, scope) in [("requires", Scope::Compile), ("dev-requires", Scope::Dev)] {
+            pep508_array(out, f, flit.get(key), scope, &mut pep.deps);
+        }
+        for (_, arr) in flit
+            .get("requires-extra")
+            .and_then(|v| v.as_table())
+            .into_iter()
+            .flatten()
+        {
+            pep508_array(out, f, Some(arr), Scope::Optional, &mut pep.deps);
+        }
+    }
 
     let mut poetry = PyFacts::default();
     if let Some(tp) = root.path(&["tool", "poetry"]) {
@@ -1675,32 +1896,53 @@ fn parse_ini(text: &str) -> Vec<IniSection> {
     sections
 }
 
-/// setuptools' list syntax: one item per line, or comma-separated on one line.
+/// setuptools' list syntax for requirements: one per line, or on one line
+/// with `;` between them. A `,` there is part of a version range; only a
+/// piece that is no requirement as it stands is split at it.
 fn ini_list(v: &str) -> Vec<(usize, &str)> {
     if v.contains('\n') {
-        v.split('\n')
+        return v
+            .split('\n')
             .enumerate()
             .map(|(i, s)| (i, s.trim()))
             .filter(|(_, s)| !s.is_empty() && !s.starts_with('#'))
-            .collect()
-    } else {
-        v.split(',')
-            .map(|s| (0, s.trim()))
-            .filter(|(_, s)| !s.is_empty())
-            .collect()
+            .collect();
     }
+    let mut items = Vec::new();
+    let mut rest = v;
+    while !rest.is_empty() {
+        // The piece up to the next `;`, and past it when a marker follows:
+        // only a marker has quotes.
+        let mut end = rest.find(';').unwrap_or(rest.len());
+        if let Some(after) = rest.get(end + 1..) {
+            let next = after.find(';').unwrap_or(after.len());
+            if after[..next].contains(['\'', '"']) {
+                end += 1 + next;
+            }
+        }
+        let piece = rest[..end].trim();
+        if parse_pep508(piece).is_some() {
+            items.push((0, piece));
+        } else {
+            let parts = piece.split(',').map(str::trim).filter(|s| !s.is_empty());
+            items.extend(parts.map(|s| (0, s)));
+        }
+        rest = rest.get(end + 1..).unwrap_or("");
+    }
+    items
 }
 
-fn parse_setup_cfg(f: &SourceFile, text: &str, out: &mut Out<'_>) -> PyFacts {
+fn parse_setup_cfg(f: &SourceFile, text: &str, read: &HashSet<&str>, out: &mut Out<'_>) -> PyFacts {
     let mut facts = PyFacts::default();
     let sections = parse_ini(text);
     let add = |out: &mut Out<'_>, v: &str, line: u32, scope: Scope, deps: &mut Vec<RawDep>| {
-        if v.trim_start().starts_with("file:") {
-            out.info(
-                f.at(Some(line)),
-                DiagCode::UnevaluatedExpression,
-                "requirements loaded from a file: directive are not followed",
-            );
+        if let Some(files) = v.trim_start().strip_prefix("file:") {
+            let msg = if own_requirements(f, files.split(','), read) {
+                "requirements loaded from a file: directive; the file is read on its own"
+            } else {
+                "requirements loaded from a file: directive are not followed"
+            };
+            out.info(f.at(Some(line)), DiagCode::UnevaluatedExpression, msg);
             return;
         }
         for (off, item) in ini_list(v) {
@@ -1746,6 +1988,14 @@ fn parse_setup_cfg(f: &SourceFile, text: &str, out: &mut Out<'_>) -> PyFacts {
 }
 
 // --- setup.py: a Python tokenizer, read for literals only -----------------
+
+/// What a `[project]` table settles, so that a setup.py beside it cannot:
+/// setuptools refuses or ignores the argument unless `dynamic` names it.
+#[derive(Debug, Clone, Copy, Default)]
+struct Fixed {
+    dependencies: bool,
+    extras: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PyTok {
@@ -1899,9 +2149,128 @@ fn is_punct(toks: &[(PyTok, u32)], i: usize, c: u8) -> bool {
     matches!(toks.get(i), Some((PyTok::Punct(p), _)) if *p == c)
 }
 
-fn parse_setup_py(f: &SourceFile, text: &str, need_name: bool, out: &mut Out<'_>) -> PyFacts {
+/// The arguments of `setup(...)` that name packages.
+const SETUP_REQUIREMENTS: [&str; 4] = [
+    "install_requires",
+    "extras_require",
+    "tests_require",
+    "setup_requires",
+];
+
+/// Whether the expression that ends before `i` goes on: with an operator,
+/// a call, or `X if C else Y`. (`if C:` is the next statement.)
+fn continues(toks: &[(PyTok, u32)], i: usize) -> bool {
+    match toks.get(i) {
+        Some((PyTok::Punct(c), _)) => !matches!(c, b',' | b')' | b']' | b'}' | b'@' | b';'),
+        Some((PyTok::Ident(w), _)) if w == "or" || w == "and" => true,
+        Some((PyTok::Ident(w), _)) if w == "if" => toks[i + 1..]
+            .iter()
+            .find_map(|(t, _)| match t {
+                PyTok::Ident(w) if w == "else" => Some(true),
+                PyTok::Punct(b':') => Some(false),
+                _ => None,
+            })
+            .unwrap_or(true),
+        _ => false,
+    }
+}
+
+/// Whether the `{...}` or `dict(...)` at `i` has only literal keys, none of
+/// which names packages, and is the whole expression.
+fn plain_mapping(toks: &[(PyTok, u32)], i: usize) -> bool {
+    let call = matches!(toks.get(i), Some((PyTok::Ident(n), _)) if n == "dict");
+    let open = if call { i + 1 } else { i };
+    if !is_punct(toks, open, if call { b'(' } else { b'{' }) {
+        return false;
+    }
+    let mut depth = 0usize;
+    // The start of an entry, where its key is.
+    let mut entry = true;
+    for (j, (tok, _)) in toks.iter().enumerate().skip(open) {
+        match tok {
+            PyTok::Punct(b'(' | b'[' | b'{') if j == open || !(depth == 1 && entry) => depth += 1,
+            PyTok::Punct(b')' | b']' | b'}') => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return !continues(toks, j + 1);
+                }
+            }
+            PyTok::Punct(b',') if depth == 1 => entry = true,
+            _ if depth == 1 && entry => {
+                let key = match (tok, call) {
+                    (PyTok::Str { val, literal: true }, false) if is_punct(toks, j + 1, b':') => {
+                        val
+                    }
+                    (PyTok::Ident(k), true) if is_punct(toks, j + 1, b'=') => k,
+                    _ => return false,
+                };
+                if SETUP_REQUIREMENTS.contains(&key.as_str()) {
+                    return false;
+                }
+                entry = false;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether the mapping whose `setup(**...)` argument starts at `i` names no
+/// package for certain: a literal one, or a variable that the file only
+/// gives literal mappings and literal keys. Any other use of the variable
+/// could add a key.
+fn mapping_names_no_package(toks: &[(PyTok, u32)], i: usize) -> bool {
+    if plain_mapping(toks, i) {
+        return true;
+    }
+    let Some((PyTok::Ident(name), _)) = toks.get(i) else {
+        return false;
+    };
+    if !is_punct(toks, i + 1, b',') && !is_punct(toks, i + 1, b')') {
+        return false;
+    }
+    let mut given = false;
+    for (j, (tok, _)) in toks.iter().enumerate() {
+        if j == i || !matches!(tok, PyTok::Ident(n) if n == name) {
+            continue;
+        }
+        let assigned = is_punct(toks, j + 1, b'=') && !is_punct(toks, j + 2, b'=');
+        let key = match toks.get(j + 2) {
+            Some((PyTok::Str { val, literal: true }, _))
+                if is_punct(toks, j + 1, b'[') && is_punct(toks, j + 3, b']') =>
+            {
+                Some(val)
+            }
+            _ => None,
+        };
+        let dotted = j > 0 && is_punct(toks, j - 1, b'.');
+        match key {
+            _ if dotted => return false,
+            Some(k) if !SETUP_REQUIREMENTS.contains(&k.as_str()) => {}
+            None if assigned && plain_mapping(toks, j + 2) => given = true,
+            _ => return false,
+        }
+    }
+    given
+}
+
+fn parse_setup_py(
+    f: &SourceFile,
+    text: &str,
+    need_name: bool,
+    fixed: Fixed,
+    out: &mut Out<'_>,
+) -> PyFacts {
     let mut facts = PyFacts::default();
-    let toks = py_tokens(text, out.limits.max_facts_per_file.saturating_mul(10));
+    let max = out.limits.max_facts_per_file.saturating_mul(10);
+    let toks = py_tokens(text, max);
+    if toks.len() >= max {
+        out.warn(
+            f.at(None),
+            DiagCode::CountCap,
+            format!("more than {max} tokens in this file; the rest were not read"),
+        );
+    }
     let mut depth = 0usize;
     let mut setup_depth: Option<usize> = None;
     let mut saw_setup = false;
@@ -1926,6 +2295,32 @@ fn parse_setup_py(f: &SourceFile, text: &str, need_name: bool, out: &mut Out<'_>
                     setup_depth = None;
                 }
             }
+            // `setup(**kw)`: the mapping can hold any argument. (`2**3` has an
+            // operand before it.)
+            PyTok::Punct(b'*')
+                if setup_depth.is_some_and(|d| depth == d + 1)
+                    && is_punct(&toks, i + 1, b'*')
+                    && i > 0
+                    && (is_punct(&toks, i - 1, b'(') || is_punct(&toks, i - 1, b','))
+                    && !(fixed.dependencies && fixed.extras)
+                    && !mapping_names_no_package(&toks, i + 2) =>
+            {
+                out.info(
+                    f.at(Some(*line)),
+                    DiagCode::UnevaluatedExpression,
+                    "setup(**...) is not extracted (setup.py is never evaluated)",
+                );
+            }
+            // setuptools takes these from pyproject.toml.
+            PyTok::Ident(k)
+                if setup_depth.is_some_and(|d| depth == d + 1)
+                    && is_punct(&toks, i + 1, b'=')
+                    && !is_punct(&toks, i + 2, b'=')
+                    && ((k == "extras_require" && fixed.extras)
+                        || (k == "install_requires"
+                            && fixed.dependencies
+                            && !is_punct(&toks, i + 2, b'[')
+                            && !is_punct(&toks, i + 2, b'('))) => {}
             PyTok::Ident(k)
                 if setup_depth.is_some_and(|d| depth == d + 1)
                     && is_punct(&toks, i + 1, b'=')
@@ -1948,6 +2343,13 @@ fn parse_setup_py(f: &SourceFile, text: &str, need_name: bool, out: &mut Out<'_>
                     "install_requires" => {
                         setup_requires_list(&toks, i + 2, line, f, out, &mut facts.deps);
                     }
+                    // An empty list or table declares nothing.
+                    "extras_require" | "tests_require" | "setup_requires"
+                        if matches!(
+                            (toks.get(i + 2), toks.get(i + 3)),
+                            (Some((PyTok::Punct(b'['), _)), Some((PyTok::Punct(b']'), _)))
+                                | (Some((PyTok::Punct(b'{'), _)), Some((PyTok::Punct(b'}'), _)))
+                        ) && (is_punct(&toks, i + 4, b',') || is_punct(&toks, i + 4, b')')) => {}
                     "extras_require" | "tests_require" | "setup_requires" => out.info(
                         f.at(Some(line)),
                         DiagCode::UnevaluatedExpression,
@@ -1962,9 +2364,9 @@ fn parse_setup_py(f: &SourceFile, text: &str, need_name: bool, out: &mut Out<'_>
     }
     if need_name && facts.name.is_none() {
         let msg = if saw_setup {
-            "setup.py has no literal name=; the project name is unknown"
+            NO_PYTHON_NAME
         } else {
-            "setup.py has no setup(...) call that can be read statically"
+            NO_SETUP_CALL
         };
         out.info(f.at(None), DiagCode::UnevaluatedExpression, msg);
     }
@@ -1994,6 +2396,14 @@ fn setup_requires_list(
     i += 1;
     loop {
         if is_punct(toks, i, close) {
+            // `[...] + MORE`
+            if !is_punct(toks, i + 1, b',') && !is_punct(toks, i + 1, b')') {
+                out.info(
+                    f.at(Some(line)),
+                    DiagCode::UnevaluatedExpression,
+                    "install_requires is not a plain literal list",
+                );
+            }
             return;
         }
         let item_line = toks.get(i).map_or(line, |t| t.1);
@@ -2216,6 +2626,9 @@ fn emit_lock(
 // NuGet / MSBuild
 // ---------------------------------------------------------------------------
 
+/// How the note on an import ends whose file was not among those read.
+const NOT_READ: &str = " was not read";
+
 /// A property value and where it was set.
 #[derive(Debug, Clone)]
 struct Prop<'f> {
@@ -2241,6 +2654,8 @@ struct Item<'f> {
     assets: crate::nuget_published::AssetMeta,
     file: &'f SourceFile,
     line: u32,
+    /// Its place among all items, for a later `Remove`.
+    seq: usize,
     /// Raw `Condition`s of the item and its `ItemGroup`, evaluated against
     /// the final property table (MSBuild evaluates every property before
     /// any item).
@@ -2297,13 +2712,29 @@ impl NetCx<'_> {
     }
 }
 
+/// A conditional `Remove`, decided once every property is known.
+#[derive(Debug)]
+struct Removal {
+    /// The item's element name.
+    kind: String,
+    id: String,
+    /// It takes away the items before this one.
+    seq: usize,
+    conds: Vec<String>,
+}
+
 /// A project's evaluation state.
 #[derive(Debug, Default)]
 struct Eval<'f> {
+    /// Items and conditional removals seen so far.
+    seq: usize,
+    removals: Vec<Removal>,
     props: HashMap<String, Prop<'f>>,
     package_refs: Vec<Item<'f>>,
     project_refs: Vec<Item<'f>>,
     global_refs: Vec<Item<'f>>,
+    /// `PackageDownload` items, and project SDKs that are packages.
+    tools: Vec<Item<'f>>,
     /// Lowercased id -> central `PackageVersion`.
     package_versions: HashMap<String, Item<'f>>,
     visited: HashSet<String>,
@@ -2598,9 +3029,28 @@ impl<'f> Eval<'f> {
                 .iter()
                 .any(|c| msbuild_cond::eval(c, &lookup) == Some(false))
         };
-        self.package_refs.retain(keep);
-        self.project_refs.retain(keep);
-        self.global_refs.retain(keep);
+        // A conditional `Remove` takes an item away only when its condition
+        // is true for certain: another configuration may use the package.
+        let removed: Vec<&Removal> = self
+            .removals
+            .iter()
+            .filter(|r| {
+                r.conds
+                    .iter()
+                    .all(|c| msbuild_cond::eval(c, &lookup) == Some(true))
+            })
+            .collect();
+        let stays = |kind: &str, it: &Item<'_>| {
+            keep(it)
+                && !removed.iter().any(|r| {
+                    r.kind == kind && r.seq > it.seq && r.id.eq_ignore_ascii_case(&it.include)
+                })
+        };
+        self.package_refs.retain(|i| stays("packagereference", i));
+        self.project_refs.retain(|i| stays("projectreference", i));
+        self.global_refs
+            .retain(|i| stays("globalpackagereference", i));
+        self.tools.retain(|i| stays("packagedownload", i));
     }
 
     /// The conjunction of `conds` against the current properties.
@@ -2654,6 +3104,9 @@ impl<'f> Eval<'f> {
             return;
         }
         let Some(root) = doc.root() else { return };
+        for s in root.attr("sdk").unwrap_or("").split(';') {
+            self.sdk(f, root, s, None, &[]);
+        }
         let saved = self.props.get("msbuildthisfiledirectory").cloned();
         self.set_builtin("msbuildthisfiledirectory", format!("/{}/", dirname(path)));
         self.walk(cx, f, doc, root, false, depth, out);
@@ -2725,11 +3178,17 @@ impl<'f> Eval<'f> {
                 "itemgroup" => {
                     let group_cond = child.attr("condition");
                     for it in doc.children(child) {
-                        self.item(f, doc, it, group_cond);
+                        self.item(f, doc, it, group_cond, cond);
                     }
                 }
+                "sdk" => {
+                    let name = child.attr("name").unwrap_or("");
+                    self.sdk(f, child, name, child.attr("version"), &[]);
+                }
                 "import" => {
-                    if child.attr("sdk").is_some() {
+                    if let Some(s) = child.attr("sdk") {
+                        let conds: Vec<&str> = child.attr("condition").into_iter().collect();
+                        self.sdk(f, child, s, child.attr("version"), &conds);
                         continue;
                     }
                     let Some(proj) = child.attr("project") else {
@@ -2743,8 +3202,21 @@ impl<'f> Eval<'f> {
                         // condition, e.g. `Condition="$(X) != ''"` or
                         // `Exists(...)`: a missing file is expected, but a
                         // path that needs evaluation is reported.
+                        // So is one of a kind this reader does not look at,
+                        // which may well be there.
                         Err(msg) if c_cond => {
-                            if msg.contains("needs evaluation") {
+                            let kind = [".props", ".targets", ".projitems"];
+                            let read = |p: &str| {
+                                let p = p.to_ascii_lowercase();
+                                kind.iter().any(|x| p.ends_with(x)) || is_msbuild_project(&p)
+                            };
+                            if msg.ends_with(NOT_READ) && !read(&interp(proj, &self.props).0) {
+                                out.info(
+                                    f.at(Some(child.line)),
+                                    DiagCode::UnevaluatedExpression,
+                                    not_in_full::IMPORT,
+                                );
+                            } else if msg.contains("needs evaluation") {
                                 out.info(
                                     f.at(Some(child.line)),
                                     DiagCode::UnevaluatedExpression,
@@ -2760,9 +3232,48 @@ impl<'f> Eval<'f> {
                 "choose" | "when" | "otherwise" => {
                     self.walk(cx, f, doc, child, true, depth, out);
                 }
+                "importgroup" => self.walk(cx, f, doc, child, c_cond, depth, out),
                 _ => {}
             }
         }
+    }
+
+    /// Keep the project SDK `raw` (`Name` or `Name/1.0.0`) when it is a
+    /// package. Without a version, one of the names below comes with the
+    /// toolset; for any other, `global.json` has it.
+    fn sdk(
+        &mut self,
+        f: &'f SourceFile,
+        at: &xml_lite::Elem,
+        raw: &str,
+        version: Option<&str>,
+        conds: &[&str],
+    ) {
+        let (name, inline) = match raw.trim().split_once('/') {
+            Some((n, v)) => (n.trim(), Some(v.trim())),
+            None => (raw.trim(), None),
+        };
+        let version = inline.or(version);
+        let shipped = name
+            .get(..17)
+            .is_some_and(|p| p.eq_ignore_ascii_case("Microsoft.NET.Sdk"));
+        if name.is_empty() || (shipped && version.is_none()) {
+            return;
+        }
+        self.seq += 1;
+        self.tools.push(Item {
+            include: interp(name, &self.props).0,
+            version: version.map(|v| interp(v, &self.props).0),
+            version_override: None,
+            private_all: true,
+            analyzer: false,
+            assets: Default::default(),
+            file: f,
+            line: at.line,
+            seq: self.seq,
+            conds: conds.iter().map(|c| (*c).to_string()).collect(),
+            alts: Vec::new(),
+        });
     }
 
     /// `Ok(None)`: nothing to import (e.g. no file above). `Err`: the path
@@ -2800,7 +3311,7 @@ impl<'f> Eval<'f> {
         };
         match cx.lookup(&p) {
             Some(p) => Ok(Some(p.to_string())),
-            None => Err(format!("imported file {p:?} was not read")),
+            None => Err(format!("imported file {p:?}{NOT_READ}")),
         }
     }
 
@@ -2810,8 +3321,10 @@ impl<'f> Eval<'f> {
         doc: &xml_lite::Doc,
         it: &xml_lite::Elem,
         group_cond: Option<&str>,
+        chosen: bool,
     ) {
         let kind = it.name.as_str();
+        self.seq += 1;
         if kind == "prunepackagereference" {
             match it.attr("include").map(|s| interp(s, &self.props)) {
                 Some((v, true)) if !v.contains("%(") && !v.contains("@(") => self
@@ -2823,7 +3336,11 @@ impl<'f> Eval<'f> {
         }
         if !matches!(
             kind,
-            "packagereference" | "projectreference" | "packageversion" | "globalpackagereference"
+            "packagereference"
+                | "projectreference"
+                | "packageversion"
+                | "globalpackagereference"
+                | "packagedownload"
         ) {
             return;
         }
@@ -2848,9 +3365,33 @@ impl<'f> Eval<'f> {
                 .collect()
         };
         if let Some(rm) = it.attr("remove") {
+            let mut conds: Vec<String> = group_cond
+                .into_iter()
+                .chain(it.attr("condition"))
+                .map(str::to_string)
+                .collect();
+            // Which branch of a `<Choose>` applies is not decided: an empty
+            // condition is neither true nor false.
+            conds.extend(chosen.then(String::new));
             for id in ids(&ip(rm)) {
+                if !conds.is_empty() {
+                    self.removals.push(Removal {
+                        kind: kind.to_string(),
+                        id,
+                        seq: self.seq,
+                        conds: conds.clone(),
+                    });
+                    continue;
+                }
                 let list = match kind {
+                    // A central version: the reference to it stays.
+                    "packageversion" => {
+                        self.package_versions.remove(&id.to_ascii_lowercase());
+                        continue;
+                    }
                     "projectreference" => &mut self.project_refs,
+                    "globalpackagereference" => &mut self.global_refs,
+                    "packagedownload" => &mut self.tools,
                     _ => &mut self.package_refs,
                 };
                 list.retain(|x| !x.include.eq_ignore_ascii_case(&id));
@@ -2912,6 +3453,7 @@ impl<'f> Eval<'f> {
                 analyzer,
                 assets: assets.clone(),
                 file: f,
+                seq: self.seq,
                 // The `Include="..."` line, which names the reference.
                 line: it.attr_line("include").unwrap_or(it.line),
                 conds: group_cond
@@ -2925,6 +3467,7 @@ impl<'f> Eval<'f> {
                 "packagereference" => self.package_refs.push(item),
                 "projectreference" => self.project_refs.push(item),
                 "globalpackagereference" => self.global_refs.push(item),
+                "packagedownload" => self.tools.push(item),
                 _ => {
                     let key = item.include.to_ascii_lowercase();
                     match self.package_versions.get_mut(&key) {
@@ -3408,13 +3951,28 @@ fn emit_project_deps(
             crate::model::Published::unchecked(why::NOT_COMPUTED, Vec::new())
         }
     };
-    for r in &ev.package_refs {
+    // A property that is not known, or the names of other items.
+    let computed = |out: &mut Out<'_>, r: &Item<'_>| {
+        if r.include.contains("@(") || r.include.contains("%(") {
+            out.info(
+                r.prov(),
+                DiagCode::UnevaluatedExpression,
+                "package id \"@(...)\" needs evaluation",
+            );
+            return true;
+        }
         if r.include.contains("$(") {
             out.info(
                 r.prov(),
                 DiagCode::UnevaluatedExpression,
                 format!("package id {:?} needs evaluation", r.include),
             );
+            return true;
+        }
+        false
+    };
+    for r in &ev.package_refs {
+        if computed(out, r) {
             continue;
         }
         let explicit = r.version_override.as_ref().or(r.version.as_ref());
@@ -3478,7 +4036,15 @@ fn emit_project_deps(
             provenance: r.prov(),
         });
     }
-    for r in &ev.global_refs {
+    let globals = ev
+        .global_refs
+        .iter()
+        .map(|r| (r, DepSource::CentralPackage));
+    let tools = ev.tools.iter().map(|r| (r, DepSource::Declared));
+    for (r, source) in globals.chain(tools) {
+        if computed(out, r) {
+            continue;
+        }
         out.dep(Dependency {
             published: None,
             module: idx,
@@ -3490,7 +4056,7 @@ fn emit_project_deps(
                 .map(|v| constraint(v, nuget_range_ok(v))),
             locked_version: None,
             scope: Scope::Build,
-            source: DepSource::CentralPackage,
+            source,
             target: Resolution::Pending,
             provenance: r.prov(),
         });
@@ -4841,6 +5407,7 @@ mod tests {
             snapshot: &s,
             files,
             gitlinks: &[],
+            symlinks: &[],
             superproject_url: "",
             limits,
         })
@@ -5388,6 +5955,132 @@ fast =
                 .line
         };
         assert_eq!((line("six"), line("attrs")), (Some(4), Some(7)));
+    }
+
+    #[test]
+    fn setup_py_keyword_mapping_is_noted() {
+        for (args, want) in [
+            ("name='a', **kw", true),
+            ("**kw", true),
+            ("name='a',\n    **{'install_requires': ['x']}", true),
+            ("name='a', **dict(tests_require=1),", true),
+            ("name='a', size=2**3", false),
+            (
+                "name='a', **{'zip_safe': False, 'x': {'install_requires': 1}}",
+                false,
+            ),
+            ("name='a', **dict(zip_safe=False)", false),
+            ("name='a', **{'zip_safe': False, **kw}", true),
+            ("name='a', **dict(more, zip_safe=False)", true),
+            ("name='a', **({'zip_safe': False} | kw)", true),
+            ("name='a', **{'zip_safe': False}.fromkeys(K)", true),
+            ("name='a', options=dict(**kw)", false),
+            ("name='a', packages=find_packages()", false),
+        ] {
+            let text = format!("from setuptools import setup\nsetup({args})\nother(**kw)\n");
+            let out = run(&[file("setup.py", &text)]);
+            let noted = out.diagnostics.iter().any(|d| {
+                d.code == DiagCode::UnevaluatedExpression && d.message.starts_with("setup(**")
+            });
+            assert_eq!(noted, want, "{args}: {:?}", out.diagnostics);
+        }
+    }
+
+    #[test]
+    fn a_setup_cfg_requirement_on_one_line_keeps_its_range() {
+        for (line, want) in [
+            (
+                "crt = left[x]>=1.21.0,<2.0a0",
+                vec![("left", ">=1.21.0,<2.0a0")],
+            ),
+            (
+                "crt = left>=1,<2; right==3",
+                vec![("left", ">=1,<2"), ("right", "==3")],
+            ),
+            (
+                "crt = left>=1; python_version < '3.9'",
+                vec![("left", ">=1")],
+            ),
+        ] {
+            let text = format!("[metadata]\nname = a\n\n[options.extras_require]\n{line}\n");
+            let o = run(&[file("setup.cfg", &text)]);
+            assert!(o.diagnostics.is_empty(), "{line}: {:?}", o.diagnostics);
+            let got: Vec<(&str, &str)> = o
+                .dependencies
+                .iter()
+                .map(|d| {
+                    (
+                        d.coordinate.name.as_str(),
+                        d.constraint.as_ref().unwrap().raw.as_str(),
+                    )
+                })
+                .collect();
+            assert_eq!(got, want, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_mapping_that_names_no_package_is_told_from_one_that_may() {
+        let noted = |files: &[SourceFile]| {
+            run(files).diagnostics.iter().any(|d| {
+                d.message.starts_with("setup(**") || d.message.starts_with("install_requires")
+            })
+        };
+        let setup = |before: &str| {
+            file(
+                "setup.py",
+                &format!("from x import setup, load\n{before}\nsetup(name='a', **kw)\n"),
+            )
+        };
+        for (before, want) in [
+            ("kw = {}\nkw['long_description'] = open('r').read()", false),
+            (
+                "kw = {'cmdclass': {}}\nif X:\n    kw = dict(ext_modules=[Y(a=1)])",
+                false,
+            ),
+            ("", true),
+            ("kw = load()", true),
+            ("kw = {}\nkw['install_requires'] = ['x']", true),
+            ("kw = {}\nkw[KEY] = ['x']", true),
+            ("kw = {}\nkw.update(load())", true),
+            ("kw = {}\nload(kw)", true),
+            ("kw = {}\nkw |= load()", true),
+            ("kw = {'install_requires': ['x']}", true),
+            ("kw = {} if X else load()", true),
+            ("kw = {} \\\n    or load()", true),
+            ("kw = {}\n@deco\ndef f():\n    pass", false),
+            ("def f(kw):\n    pass\nkw = {}", true),
+        ] {
+            assert_eq!(noted(&[setup(before)]), want, "{before}");
+        }
+        // A [project] table settles what setup.py cannot override.
+        let project = |more: &str| {
+            file(
+                "pyproject.toml",
+                &format!("[project]\nname = 'a'\n{more}\n"),
+            )
+        };
+        let read = || file("setup.py", "setup(install_requires=read('r'))\n");
+        for (more, want) in [
+            ("dependencies = ['x']", false),
+            ("dynamic = ['version']", false),
+            ("dynamic = ['dependencies']", true),
+        ] {
+            assert_eq!(noted(&[project(more), read()]), want, "{more}");
+            assert_eq!(
+                noted(&[project(more), setup("kw = load()")]),
+                want,
+                "{more}"
+            );
+        }
+        assert!(noted(&[
+            project("dynamic = ['optional-dependencies']"),
+            setup("")
+        ]));
+        assert!(noted(&[
+            file("pyproject.toml", "[build-system]\nrequires = []\n"),
+            read()
+        ]));
     }
 
     #[test]
