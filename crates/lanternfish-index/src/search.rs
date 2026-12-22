@@ -119,6 +119,16 @@ pub fn without_newline(hir: &Hir) -> Hir {
     }
 }
 
+/// The engine configuration of [`Verifier`]'s buffer regex.
+fn buffer_config() -> meta::Config {
+    meta::Config::new()
+        .utf8_empty(false)
+        .backtrack(false)
+        .which_captures(WhichCaptures::Implicit)
+        .nfa_size_limit(Some(VERIFIER_SIZE_LIMIT))
+        .hybrid_cache_capacity(VERIFIER_DFA_SIZE_LIMIT)
+}
+
 impl Verifier {
     /// Compile the verifier for a validated query.
     pub fn new(query: &Query) -> Result<Self> {
@@ -132,15 +142,9 @@ impl Verifier {
         let buffer = if has_text_anchors(&hir) {
             None
         } else {
-            let config = meta::Config::new()
-                .utf8_empty(false)
-                .backtrack(false)
-                .which_captures(WhichCaptures::Implicit)
-                .nfa_size_limit(Some(VERIFIER_SIZE_LIMIT))
-                .hybrid_cache_capacity(VERIFIER_DFA_SIZE_LIMIT);
             Some(
                 meta::Builder::new()
-                    .configure(config)
+                    .configure(buffer_config())
                     .build_from_hir(&without_newline(&hir))
                     .with_context(|| format!("compiling {eff:?} (buffer form)"))?,
             )
@@ -1578,5 +1582,103 @@ mod tests {
             );
         }
         eprintln!("outcomes (rep 0): {outcomes:?}");
+    }
+}
+
+#[cfg(test)]
+mod buffer_engine {
+    //! The engine the buffer regex falls back to when its lazy DFA gives up.
+
+    use lanternfish_core::{Filters, Query, QueryClass};
+    use regex_automata::{Input, meta};
+
+    use super::{Verifier, WINDOW_BYTES, buffer_config, multi_line_hir, without_newline};
+
+    /// `n` pseudo-random `a`/`b` bytes.
+    fn random_ab(seed: &mut u64, n: usize) -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                *seed ^= *seed << 13;
+                *seed ^= *seed >> 7;
+                *seed ^= *seed << 17;
+                if seed.is_multiple_of(2) { b'a' } else { b'b' }
+            })
+            .collect()
+    }
+
+    /// Searches `content` as the verifier does, window by window and
+    /// restarting at each line, until the lazy DFA has given up. Then
+    /// returns how many more bytes of cache a search holds when the window
+    /// has 20,000 bytes left than when it has 1,000. Both searches read the
+    /// same first line, which the DFA has not seen, so both fall back.
+    fn cache_growth_with_window(re: &meta::Regex, content: &[u8], new_line: &[u8]) -> usize {
+        let mut cache = re.create_cache();
+        for window in content.chunks(WINDOW_BYTES) {
+            let mut pos = 0;
+            while pos < window.len() {
+                re.search_with(&mut cache, &Input::new(window).span(pos..window.len()));
+                pos = memchr::memchr(b'\n', &window[pos..]).map_or(window.len(), |i| pos + i + 1);
+            }
+        }
+        let mut held = |len: usize| {
+            let mut rest = new_line.to_vec();
+            rest.push(b'\n');
+            rest.resize(len, b'a');
+            re.search_with(&mut cache, &Input::new(&rest));
+            cache.memory_usage()
+        };
+        let short = held(1_000);
+        held(20_000).saturating_sub(short)
+    }
+
+    /// The buffer regex must not fall back to the bounded backtracker. That
+    /// engine clears a visited set of NFA states times the rest of the
+    /// window on every search, so many short matching lines in one window
+    /// cost the square of their number. The set is part of the search
+    /// cache, so its size shows which engine ran, without a clock.
+    ///
+    /// The lazy DFA gives up once its cache has been cleared three times
+    /// and is full again after fewer than 10 searched bytes per state. 1 MB
+    /// of random 30-byte lines gets there with these patterns. The same
+    /// regex with the backtracker on is the control: if it shows no growth,
+    /// the content no longer reaches the fallback and the test proves
+    /// nothing.
+    #[test]
+    fn the_fallback_does_not_depend_on_the_rest_of_the_window() {
+        let mut seed = 0x1234_5678u64;
+        let mut content = Vec::new();
+        while content.len() < 1_000_000 {
+            content.extend(random_ab(&mut seed, 30));
+            content.push(b'\n');
+        }
+        let new_line = random_ab(&mut seed, 200);
+        for pattern in [r"[ab]*a[ab]{20}c|b", r"[^x]*a[^x]{40}c|b"] {
+            let q = Query {
+                id: "v".into(),
+                class: QueryClass::C7,
+                pattern: pattern.into(),
+                is_regex: true,
+                case_sensitive: true,
+                filters: Filters::default(),
+                k: None,
+            };
+            let with_backtracker = meta::Builder::new()
+                .configure(buffer_config().backtrack(true))
+                .build_from_hir(&without_newline(&multi_line_hir(&q).unwrap()))
+                .unwrap();
+            let control = cache_growth_with_window(&with_backtracker, &content, &new_line);
+            assert!(
+                control > 16 << 10,
+                "{pattern}: the control grew by {control} bytes: the lazy DFA did not give up"
+            );
+            let product = Verifier::new(&q).unwrap().buffer.unwrap();
+            let growth = cache_growth_with_window(&product, &content, &new_line);
+            eprintln!("{pattern}: product {growth} bytes, control {control} bytes");
+            assert!(
+                growth < 1 << 10,
+                "{pattern}: a search held {growth} more bytes with more of the window left \
+                 (the bounded backtracker: {control})"
+            );
+        }
     }
 }

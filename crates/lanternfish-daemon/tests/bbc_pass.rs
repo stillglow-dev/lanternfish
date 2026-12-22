@@ -598,6 +598,19 @@ impl Fx {
             .as_of
     }
 
+    /// Dates every current repo snapshot back by `by`, beside the store.
+    fn date_back(&self, by: Duration) {
+        let n = rusqlite::Connection::open(&self.store_path)
+            .unwrap()
+            .execute(
+                "UPDATE perm_snapshot SET as_of = as_of - ?1 \
+                 WHERE scope_kind = 'repo' AND current = 1",
+                [by.as_millis() as i64],
+            )
+            .unwrap();
+        assert!(n > 0, "no snapshot to date back");
+    }
+
     /// Repo names alice may read at `now`.
     fn readable_at(&self, now: UnixMillis) -> Vec<String> {
         let facts = self.store.perm_facts(&PrincipalId("alice".into())).unwrap();
@@ -1452,16 +1465,23 @@ fn a_suspect_repository_ages_out_at_max_staleness_from_joining() {
 /// (d) review LOW-c, the negative step of L7: a suspect repo ages from
 /// when it joined, not from its snapshot's `as_of`. Here the snapshot is
 /// already past `max_staleness` when the revocation is seen, and the keys
-/// are still pending one round after they joined. Mutation: "age from the
-/// snapshot's `as_of`" (red: the keys are dropped at once).
+/// are still pending one round after they joined. The snapshots are dated
+/// back in the store and the host's bound stays at hours: with a bound of
+/// a second, the pass's own bound (its start plus half of that) released
+/// the keys whenever three rounds took over 500 ms. Mutation: "age from
+/// the snapshot's `as_of`" (red: the keys are dropped at once).
 #[test]
 fn a_suspect_repository_does_not_age_from_its_snapshot() {
     let _log = log_sink::shared();
     let mut f = Fx::new(wide_stand(4));
     f.setup();
     let a0 = f.repo(0, 0);
-    f.bbc().max_staleness = Duration::from_secs(1);
-    std::thread::sleep(Duration::from_millis(1100));
+    let max = f.bbc().max_staleness;
+    f.date_back(2 * max);
+    assert!(
+        UnixMillis::now().since(f.as_of(&a0)) > max,
+        "past the bound"
+    );
     revoke(&mut f, 3);
     f.round(Some(MASS_BUDGET)); // bulk stopped
     f.round(Some(MASS_BUDGET)); // acme0..2: suspect, keys pending
@@ -1469,7 +1489,7 @@ fn a_suspect_repository_does_not_age_from_its_snapshot() {
     f.round(Some(MASS_BUDGET)); // one agreeing re-read, within the bound
     assert!(
         !f.store.deny_pending(&key(&a0)).unwrap().is_empty(),
-        "joined under a second ago: still pending"
+        "joined a round ago: still pending"
     );
 }
 
@@ -2192,9 +2212,9 @@ fn a_running_pass_over_the_bound_warns_once() {
 /// L 900 s) exceeds `max_staleness`, `bbc_sweep_pass_over_staleness` is
 /// logged after the pass and at start, `lf_bbc_sweep_over_budget` reads 1,
 /// the stale repositories are refused (fail closed), and `max_staleness`
-/// is unchanged. A pass here takes under a second, so D is 0; one case
-/// has D + I + W within the bound but D + I + W + L beyond it, and still
-/// warns. Mutation: "warn from D + I + W".
+/// is unchanged. D is 0 for a pass under a second, and on a slow machine
+/// at most the seconds the round took; one case has D + I + W within the
+/// bound but D + I + W + L beyond it, and still warns. Mutation: "warn from D + I + W".
 #[test]
 fn a_pass_over_the_bound_refuses_the_oldest_and_warns() {
     let _log = log_sink::alone();
@@ -2208,17 +2228,23 @@ fn a_pass_over_the_bound_refuses_the_oldest_and_warns() {
         let first = f.last_sweep().unwrap();
         std::thread::sleep(Duration::from_millis(5));
         lanternfish_daemon::log::hold();
+        let before = UnixMillis::now();
         f.round(None);
+        let took = UnixMillis::now().since(before).as_secs();
         assert!(f.last_sweep() > Some(first), "{case}: a pass finished");
         let ev = events("bbc_sweep_pass_over_staleness");
         let bound = interval.as_secs() + 1_500;
         if over {
             assert_eq!(ev.len(), 1, "{case}: {ev:?}");
             assert_eq!(ev[0]["level"], "warn", "{case}");
-            assert_eq!(ev[0]["bound_s"], bound, "{case}");
+            let said = ev[0]["bound_s"].as_u64().unwrap();
+            assert!(
+                (bound..=bound + took).contains(&said),
+                "{case}: {said} is not {bound} plus at most {took}"
+            );
             assert_eq!(ev[0]["max_staleness_s"], max.as_secs(), "{case}");
             assert_eq!(ev[0]["checked"], "pass", "{case}");
-            assert_eq!(f.over_budget(), Some(bound), "{case}: the gauge");
+            assert_eq!(f.over_budget(), Some(said), "{case}: the gauge");
         } else {
             assert!(ev.is_empty(), "{case}: {ev:?}");
             assert_eq!(f.over_budget(), None, "{case}: the gauge");

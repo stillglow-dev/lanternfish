@@ -30,7 +30,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use common::{exhaustive, query, ref_at, repo_entry, synth_repo};
+use common::{exhaustive, query, ref_at, repo_entry, synth_repo, wait_for_writer_lock};
 use lanternfish_core::{Engine, HitKey, Manifest, Query};
 use lanternfish_index::locks::read_current_pinned;
 use lanternfish_index::nav::{NavBuild, NavView};
@@ -410,6 +410,7 @@ fn kill_at(fx: &Fx, verb: Verb, nav: bool, dir: &Path, k: usize, what: &str) {
         out.status,
         String::from_utf8_lossy(&out.stderr)
     );
+    wait_for_writer_lock(dir);
 }
 
 /// The whole matrix of one (verb, nav, pin) case; returns the points.
