@@ -6,6 +6,7 @@ These files teach an agent how to use a lanternfish server well. Copy them into 
 |---|---|---|
 | [`AGENTS-snippet.md`](AGENTS-snippet.md) | A short block of instructions | Paste it into your repository's `AGENTS.md` or `CLAUDE.md`, or your agent's system prompt |
 | [`skills/lanternfish-search/SKILL.md`](skills/lanternfish-search/SKILL.md) | The same rules as a skill, with worked calls | `.claude/skills/lanternfish-search/SKILL.md` in a project, or your user skills directory |
+| [`skills/lanternfish-fix-coverage/SKILL.md`](skills/lanternfish-fix-coverage/SKILL.md) | A recipe: which branches and tags still have the code that a fix replaced. It finds gaps and certifies nothing | `.claude/skills/lanternfish-fix-coverage/SKILL.md`, beside the other skill |
 | [`mcp-clients.md`](mcp-clients.md) | How to connect a client to the server's `/mcp` endpoint | Your MCP client's configuration |
 
 ## What the kit tells an agent
