@@ -602,3 +602,23 @@ fn a_symbol_with_the_replacement_character_gets_the_note() {
         assert!(v.get("query_note").is_none(), "{v}");
     }
 }
+
+/// `col_start` and `col_end` are offsets in the raw line; the page marks
+/// the name in the text it shows, or nothing when it cannot tell which:
+/// the second `Q` could be either.
+#[test]
+fn the_symbol_page_marks_the_symbol_after_an_altered_byte() {
+    let s = serve(more_core(Budgets::default()), tokens(), None, |_| {});
+    let cookie = s.sign_in(ALICE);
+    for (sym, rows, marked) in [
+        ("Shifted", 1, "func <mark>Shifted</mark>() {}"),
+        ("Mixed", 1, "func <mark>Mixed</mark>() {}"),
+        ("Q", 2, "func <mark>Q</mark>(Q int) {}"),
+    ] {
+        let url = format!("/symbol?sym={sym}&repo={}", enc("h/more"));
+        let t = s.get(&url, Some(&cookie), &[]).text();
+        assert_eq!(t.matches("<tr class=\"r\"").count(), rows, "{t}");
+        assert_eq!(t.matches("<mark>").count(), 1, "{sym}: {t}");
+        assert!(t.contains(marked), "{sym}: {t}");
+    }
+}

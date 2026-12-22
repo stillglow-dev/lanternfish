@@ -226,6 +226,7 @@ fn occurrences(h: &mut Html, n: u64) {
 fn body(h: &mut Html, p: &SymbolParams, e: &Envelope<NavOut>) {
     let r = &e.results;
     let c = &r.counts;
+    let sym = p.sym.as_deref().unwrap_or("");
     // Selected rows on earlier pages (a page reached by "Next page").
     let before = c.before.unwrap_or(0);
     let shown = format!(
@@ -325,17 +326,17 @@ fn body(h: &mut Html, p: &SymbolParams, e: &Envelope<NavOut>) {
                     "\u{201d}; a definition the parser does not recognise would be among them.</p>",
                 );
         } else {
-            rows_table(h, &defs);
+            rows_table(h, &defs, sym);
         }
-        part(h, other_head, &others, defs.is_empty());
+        part(h, other_head, &others, sym, defs.is_empty());
     } else {
         h.raw("<h2 class=\"navh\">").raw(other_head).raw("</h2>");
         if others.is_empty() {
             h.raw("<p class=\"empty\">None shown: every occurrence shown is a syntactic definition.</p>");
         } else {
-            rows_table(h, &others);
+            rows_table(h, &others, sym);
         }
-        part(h, def_head, &defs, false);
+        part(h, def_head, &defs, sym, false);
     }
     pages(h, p, before, c.returned, c.selected, r.cursor.as_deref());
 }
@@ -397,7 +398,7 @@ fn pages(
 
 /// A collapsed part of the page with its rows (`open` when the page has
 /// nothing above it).
-fn part(h: &mut Html, head: &str, rows: &[&NavRowV], open: bool) {
+fn part(h: &mut Html, head: &str, rows: &[&NavRowV], sym: &str, open: bool) {
     if rows.is_empty() {
         return;
     }
@@ -410,12 +411,33 @@ fn part(h: &mut Html, head: &str, rows: &[&NavRowV], open: bool) {
     .raw(": ")
     .num(rows.len() as u64)
     .raw(" shown</summary>");
-    rows_table(h, rows);
+    rows_table(h, rows, sym);
     h.raw("</details>");
 }
 
+/// Where `sym` is in `text`, the shown line of `row`. The row's offsets
+/// are the raw line's. In an altered text each U+FFFD (3 bytes) stands for
+/// 1 to 3 raw bytes, so the name lies at the raw offset or up to 2 bytes
+/// later per U+FFFD before it. `None` (no mark) when several places fit,
+/// or when the line was cut and the place may lie past the cut.
+fn symbol_span(row: &NavRowV, text: &str, sym: &str) -> Option<(usize, usize)> {
+    let (a, b) = (row.col_start as usize, row.col_end as usize);
+    if !row.text_lossy {
+        return (a < b && text.get(a..b).is_some()).then_some((a, b));
+    }
+    if row.line_cut || sym.is_empty() {
+        return None;
+    }
+    let mut fits = text.match_indices(sym).map(|(at, _)| at).filter(|&at| {
+        let altered = text[..at].matches(char::REPLACEMENT_CHARACTER).count();
+        (a..=a + 2 * altered).contains(&at)
+    });
+    let at = fits.next()?;
+    fits.next().is_none().then_some((at, at + sym.len()))
+}
+
 /// Rows grouped by file, in path and line order.
-fn rows_table(h: &mut Html, rows: &[&NavRowV]) {
+fn rows_table(h: &mut Html, rows: &[&NavRowV], sym: &str) {
     let mut rows = rows.to_vec();
     rows.sort_by(|x, y| {
         (&x.repo, &x.ref_name, &x.path, x.line, x.col_start).cmp(&(
@@ -459,13 +481,10 @@ fn rows_table(h: &mut Html, rows: &[&NavRowV]) {
             last = Some(key);
         }
         let text = crate::web::file::crlf(&row.line_text);
-        let (a, b) = (row.col_start as usize, row.col_end as usize);
-        let spans: Vec<(usize, usize, &'static str)> =
-            if a < b && b <= text.len() && text.is_char_boundary(a) && text.is_char_boundary(b) {
-                vec![(a, b, "<mark>")]
-            } else {
-                Vec::new()
-            };
+        let spans: Vec<(usize, usize, &'static str)> = symbol_span(row, text, sym)
+            .map(|(a, b)| (a, b, "<mark>"))
+            .into_iter()
+            .collect();
         let link = format!("{}#L{}", pinned(Some(row.line)).url(), row.line);
         // `tr.r`: j/k move between rows, o/Enter open the line (app.js).
         h.raw("<tr class=\"r\" tabindex=\"-1\"><th scope=\"row\"><a")
