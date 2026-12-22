@@ -35,15 +35,15 @@
 //! at most [`MAX_RESULT_BYTES`]. Past a cap, trailing entries are dropped
 //! from both and the envelope says `complete: false` (`cap`).
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use lanternfish_deps::Scope as DepScope;
-use lanternfish_deps::facts::indirect;
 use lanternfish_deps::facts::serve as facts;
+use lanternfish_deps::facts::{indirect, manifests};
 use lanternfish_deps::query::{self, Filters, IMPACT_DEFAULT_SCOPES, Visible, parse_coordinate};
 use lanternfish_deps::version::parse_range;
+use lanternfish_deps::{Ecosystem, Scope as DepScope};
 use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -661,6 +661,137 @@ fn indirect_skip(
     Ok(Some(sk))
 }
 
+/// The `manifest_not_read` shortfall: the manifests `queries` cover that
+/// were not read in full ([`manifests::unread`]), so a direct dependency
+/// or a publication may have no row. With `indirect` the answer was asked
+/// for indirect packages too, and [`indirect_skip`] already counts these
+/// files; only `.gitmodules`, which it leaves out, is looked at then.
+/// One entry, however many files; `None` on the frozen deps arms.
+fn manifest_skip(
+    core: &Core,
+    conn: &Connection,
+    queries: &[indirect::Query<'_>],
+    vis: &Visible,
+    scope: Option<(&str, &str)>,
+    indirect: bool,
+) -> Result<Option<Skipped>, ToolError> {
+    if core.toolset().arm().is_frozen_deps() {
+        return Ok(None);
+    }
+    let submodule = Ecosystem::GitSubmodule;
+    let queries: Vec<indirect::Query<'_>> = queries
+        .iter()
+        .filter(|q| !indirect || q.ecosystem.is_none_or(|e| e == submodule))
+        .map(|q| indirect::Query {
+            ecosystem: if indirect {
+                Some(submodule)
+            } else {
+                q.ecosystem
+            },
+            ..*q
+        })
+        .collect();
+    let u = manifests::unread(conn, &queries, vis)
+        .map_err(|_| crate::oplog::internal_at("deps.manifests", "deps_store"))?;
+    Ok(files_skip(
+        "manifest_not_read",
+        "manifest(s)",
+        "could not be read in full; what they declare may have no row here, read a link or an \
+         escaped path in a clone and search the others with search_code",
+        &u,
+        scope,
+    ))
+}
+
+/// The `computed_dependency` shortfall: the manifests `queries` cover that
+/// leave a dependency for the build to name ([`manifests::computed`]).
+/// `None` on the frozen deps arms, and for an answer asked for indirect
+/// packages: [`indirect_skip`] counts such a file unless a lockfile lists
+/// every package.
+fn computed_skip(
+    core: &Core,
+    conn: &Connection,
+    queries: &[indirect::Query<'_>],
+    vis: &Visible,
+    scope: Option<(&str, &str)>,
+    indirect: bool,
+) -> Result<Option<Skipped>, ToolError> {
+    if indirect || core.toolset().arm().is_frozen_deps() {
+        return Ok(None);
+    }
+    let u = manifests::computed(conn, queries, vis)
+        .map_err(|_| crate::oplog::internal_at("deps.computed", "deps_store"))?;
+    Ok(files_skip(
+        "computed_dependency",
+        "file(s)",
+        "declare dependencies that only the build can name, so these may have no row here; read \
+         the files",
+        &u,
+        scope,
+    ))
+}
+
+/// Most bytes of file names in one entry; the first one is always named.
+const MAX_NAMED_BYTES: usize = 1 << 10;
+
+/// One `skipped[]` entry over `u.files`: how many, of which ecosystems, and
+/// the first of them by repo, ref and path. With no `scope` it has the one
+/// of the files, when they share it. `None` for no file.
+fn files_skip(
+    reason: &'static str,
+    noun: &str,
+    why: &str,
+    u: &manifests::UnreadManifests,
+    scope: Option<(&str, &str)>,
+) -> Option<Skipped> {
+    let ((repo, rf, _), _) = u.files.first_key_value()?;
+    let one = u.files.keys().all(|(r, n, _)| (r, n) == (repo, rf));
+    let scope = scope.or(one.then_some((repo.as_str(), rf.as_str())));
+    let per: Vec<String> = u
+        .by_ecosystem()
+        .iter()
+        .map(|(e, n)| format!("{e} {n}"))
+        .collect();
+    let mut named = String::new();
+    let mut left = u.files.len();
+    for (r, n, p) in u.files.keys() {
+        // A path is repository content: it stays on its line.
+        let at: String = query::cite(r, n, p, None)
+            .chars()
+            .flat_map(|c| match c.is_control() {
+                true => c.escape_default().collect::<Vec<_>>(),
+                false => vec![c],
+            })
+            .collect();
+        if !named.is_empty() {
+            if named.len() + at.len() > MAX_NAMED_BYTES {
+                break;
+            }
+            named.push_str(", ");
+        }
+        named.push_str(&at);
+        left -= 1;
+    }
+    if left > 0 {
+        named.push_str(&format!(" and {left} more"));
+    }
+    let mut sk = Skipped::new(
+        reason,
+        SkipScope {
+            repo: scope.map(|s| s.0.to_string()),
+            ref_name: scope.map(|s| s.1.to_string()),
+        },
+        "search_code",
+        format!(
+            "{} {noun} ({}) {why}: {named}",
+            u.files.len(),
+            per.join(", ")
+        ),
+    );
+    sk.count = Some(u.files.len() as u64);
+    Some(sk)
+}
+
 fn parse<T: serde::de::DeserializeOwned>(args: &Value) -> Result<T, ToolError> {
     let v = match args {
         Value::Null => json!({}),
@@ -1040,13 +1171,17 @@ pub(crate) fn graph(
                     include_nonprimary: f.include_nonprimary,
                     ..Default::default()
                 };
-                let short = match f.include_transitive {
+                let ask = f.include_transitive;
+                let short = match ask {
                     true => indirect_skip(core, conn, &q, &vis, None)?,
                     false => None,
                 };
-                Ok((out, short))
+                let files = manifest_skip(core, conn, &[q], &vis, None, ask)?;
+                let computed = computed_skip(core, conn, &[q], &vis, None, ask)?;
+                let all = short.into_iter().chain(files).chain(computed);
+                Ok((out, all.collect::<Vec<_>>()))
             })?;
-            incomplete |= short.is_some();
+            incomplete |= !short.is_empty();
             skipped.extend(short);
             let t = out.truncated;
             (to_value(&out)?, t, false, &["results"], owned)
@@ -1078,13 +1213,17 @@ pub(crate) fn graph(
                     include_nonprimary: f.include_nonprimary,
                     ..Default::default()
                 };
-                let short = match f.include_transitive {
+                let ask = f.include_transitive;
+                let short = match ask {
                     true => indirect_skip(core, conn, &q, &vis, None)?,
                     false => None,
                 };
-                Ok((out, short))
+                let files = manifest_skip(core, conn, &[q], &vis, None, ask)?;
+                let computed = computed_skip(core, conn, &[q], &vis, None, ask)?;
+                let all = short.into_iter().chain(files).chain(computed);
+                Ok((out, all.collect::<Vec<_>>()))
             })?;
-            incomplete |= short.is_some();
+            incomplete |= !short.is_empty();
             skipped.extend(short);
             let t = out.truncated;
             (to_value(&out)?, t, false, &["results"], owned)
@@ -1103,8 +1242,38 @@ pub(crate) fn graph(
             let id = ctx.repo_name(&repo).to_string();
             let vis = visible(ctx);
             from_graph = true;
-            let out =
-                db.with(|conn| query::publishes(conn, &id, &f, &vis).map_err(graph_err(&id)))?;
+            let refs: HashSet<(String, String)> = ctx
+                .visible_refs(&repo)
+                .iter()
+                .map(|rf| (id.clone(), ctx.ref_name(rf).1.to_string()))
+                .collect();
+            let (out, files) = db.with(|conn| {
+                let out = query::publishes(conn, &id, &f, &vis).map_err(graph_err(&id))?;
+                // Its own manifests say what it publishes; those of every
+                // repo in the same ecosystems, who depends on it.
+                let mut queries = vec![indirect::Query {
+                    refs: Some(&refs),
+                    include_nonprimary: f.include_nonprimary,
+                    ..Default::default()
+                }];
+                let ecosystems: BTreeSet<Ecosystem> = out
+                    .results
+                    .iter()
+                    .filter_map(|p| p.coordinate.split_once(':')?.0.parse().ok())
+                    .collect();
+                queries.extend(ecosystems.into_iter().map(|e| indirect::Query {
+                    ecosystem: Some(e),
+                    include_nonprimary: f.include_nonprimary,
+                    ..Default::default()
+                }));
+                let files = manifest_skip(core, conn, &queries, &vis, None, false)?;
+                // What it publishes does not rest on what it depends on.
+                let others = queries.get(1..).unwrap_or_default();
+                let computed = computed_skip(core, conn, others, &vis, None, false)?;
+                Ok((out, files.into_iter().chain(computed).collect::<Vec<_>>()))
+            })?;
+            incomplete |= !files.is_empty();
+            skipped.extend(files);
             // The counts leave out every indirect row, whatever the graph
             // holds, so a call that asks for them is always told.
             if f.include_transitive && !core.toolset().arm().is_frozen_deps() {
@@ -1137,10 +1306,21 @@ pub(crate) fn graph(
                 .ok_or_else(|| crate::oplog::internal_at("deps.snapshot", "invariant"))?;
             let vis = visible(ctx);
             from_graph = true;
-            let out = db.with(|conn| {
-                query::resolve(conn, &c, &vis)
-                    .map_err(|_| crate::oplog::internal_at("deps.resolve", "deps_store"))
+            let (out, files) = db.with(|conn| {
+                let out = query::resolve(conn, &c, &vis)
+                    .map_err(|_| crate::oplog::internal_at("deps.resolve", "deps_store"))?;
+                // A publisher whose manifest was not read is not found.
+                let q = indirect::Query {
+                    ecosystem: Some(c.ecosystem),
+                    ..Default::default()
+                };
+                let files = manifest_skip(core, conn, &[q], &vis, None, false)?;
+                // How many repositories depend on it rests on these.
+                let computed = computed_skip(core, conn, &[q], &vis, None, false)?;
+                Ok((out, files.into_iter().chain(computed).collect::<Vec<_>>()))
             })?;
+            incomplete |= !files.is_empty();
+            skipped.extend(files);
             (
                 to_value(&out)?,
                 false,
@@ -1244,13 +1424,18 @@ pub(crate) fn graph(
                     module: ff.module.as_deref(),
                     include_nonprimary: ff.include_nonprimary,
                 };
-                let short = match ff.include_lock_only {
-                    true => indirect_skip(core, conn, &q, &vis, Some((&id, &ref_name)))?,
+                let ask = ff.include_lock_only;
+                let at = Some((id.as_str(), ref_name.as_str()));
+                let short = match ask {
+                    true => indirect_skip(core, conn, &q, &vis, at)?,
                     false => None,
                 };
-                Ok((out, short))
+                let files = manifest_skip(core, conn, &[q], &vis, at, ask)?;
+                let computed = computed_skip(core, conn, &[q], &vis, at, ask)?;
+                let all = short.into_iter().chain(files).chain(computed);
+                Ok((out, all.collect::<Vec<_>>()))
             })?;
-            incomplete |= short.is_some();
+            incomplete |= !short.is_empty();
             skipped.extend(short);
             let t = out.truncated;
             (to_value(&out)?, t, false, &["results", "pins"], owned)
@@ -1318,13 +1503,17 @@ pub(crate) fn graph(
                     module: None,
                     include_nonprimary: rf.include_nonprimary,
                 };
-                let short = match rf.include_lock_only {
+                let ask = rf.include_lock_only;
+                let short = match ask {
                     true => indirect_skip(core, conn, &q, &vis, None)?,
                     false => None,
                 };
-                Ok((out, short))
+                let files = manifest_skip(core, conn, &[q], &vis, None, ask)?;
+                let computed = computed_skip(core, conn, &[q], &vis, None, ask)?;
+                let all = short.into_iter().chain(files).chain(computed);
+                Ok((out, all.collect::<Vec<_>>()))
             })?;
-            incomplete |= short.is_some();
+            incomplete |= !short.is_empty();
             skipped.extend(short);
             if out.unresolved_total > 0 {
                 incomplete = true;
