@@ -492,7 +492,12 @@ fn history_walks_start_at_visible_tips() {
         }
         for i in &stdin_ids {
             let i = i.strip_prefix('^').unwrap_or(i);
-            assert!(i.len() == 40 && i.bytes().all(|b| b.is_ascii_hexdigit()));
+            // Full ids only: one a line, or for `diff-tree` a pair.
+            let ids: Vec<&str> = i.split(' ').collect();
+            assert!(ids.len() == 1 || (sub == "diff-tree" && ids.len() == 2));
+            for i in ids {
+                assert!(i.len() == 40 && i.bytes().all(|b| b.is_ascii_hexdigit()));
+            }
         }
     }
 }

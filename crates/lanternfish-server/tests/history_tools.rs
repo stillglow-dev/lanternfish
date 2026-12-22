@@ -2131,6 +2131,77 @@ fn line_history_oracles_agree() {
     );
 }
 
+/// R156: the full answer under the paging contract. A page that ends at
+/// the caller's `k` is `complete: false` with a cursor and is not a
+/// shortfall, so `on_incomplete: "error"`, which refuses every real one,
+/// must answer every page. On every case the pages of three rows, in
+/// order, are the rows of one large page; the large page and the last
+/// small one say `complete: true`; nothing is skipped; and the rows are
+/// exactly O5's.
+#[test]
+fn line_history_pages_equal_the_oracle() {
+    let (mut cases, mut paged, mut rows) = (0u32, 0u32, 0usize);
+    let mut bad = Vec::new();
+    oracle_cases(|name, _, g, sh| {
+        let o = oracle_of(g, sh);
+        let core = core_on(&g.snap(&sh.tip, &sh.tree), small_vis(), true, None);
+        let ask = |k: u32| {
+            let mut a = sh.args();
+            a["k"] = json!(k);
+            a["on_incomplete"] = json!("error");
+            let mut got: Vec<(String, bool)> = Vec::new();
+            let mut pages = 0u32;
+            loop {
+                let v = call(&core, "bob", "line_history", &a);
+                assert!(v.get("ok").is_some(), "{name}: page refused: {v}");
+                let r = ok(&v);
+                assert_eq!(r["skipped"], json!([]), "{name}: {v}");
+                for c in r["results"]["commits"].as_array().unwrap() {
+                    let id = c["commit"].as_str().unwrap().to_owned();
+                    got.push((id, c["reason"] == "merge"));
+                }
+                pages += 1;
+                let cursor = r["results"]["cursor"].as_str();
+                assert_eq!(r["complete"], json!(cursor.is_none()), "{name}: {v}");
+                match cursor {
+                    Some(c) => a["cursor"] = json!(c),
+                    None => return (got, pages),
+                }
+            }
+        };
+        let (all, one) = ask(50);
+        assert_eq!(one, 1, "{name}: the large page did not hold every row");
+        let (small, pages) = ask(3);
+        assert_eq!(small, all, "{name}: the pages differ from one answer");
+        let pick = |merge: bool| -> BTreeSet<String> {
+            let of = all.iter().filter(|(_, m)| *m == merge);
+            of.map(|(id, _)| id.clone()).collect()
+        };
+        let (commits, merges) = (pick(false), pick(true));
+        if commits.len() + merges.len() != all.len() {
+            bad.push(format!("{name}: a commit is listed twice"));
+        }
+        if commits != o.commits || merges != o.merges_changed {
+            bad.push(format!(
+                "{name}: listed {:?} {:?}, O5 {:?} {:?}",
+                names(sh, &commits),
+                names(sh, &merges),
+                names(sh, &o.commits),
+                names(sh, &o.merges_changed)
+            ));
+        }
+        cases += 1;
+        paged += u32::from(pages > 1);
+        rows += all.len();
+    });
+    println!(
+        "product == O5: {cases} cases, {paged} of several pages, {rows} rows, {} differ",
+        bad.len()
+    );
+    assert!(bad.is_empty(), "{} differ:\n{}", bad.len(), bad.join("\n"));
+    assert!(paged >= 20, "only {paged} cases of several pages");
+}
+
 /// R156 review M1: O5 aligns as `log -L` does. On the linear repeated-line
 /// case it lists `root` (the inserted lines align at 6-7), as `log -L`
 /// does, while the product's blame, with the indent heuristic, names
