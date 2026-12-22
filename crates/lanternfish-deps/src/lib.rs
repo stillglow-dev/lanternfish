@@ -87,14 +87,25 @@ pub struct SnapshotResult {
 }
 
 /// What an extraction is told beside the manifest.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct ExtractOptions {
     /// Caps on files.
     pub limits: Limits,
-    /// Caps on lockfile graphs.
-    pub lock_caps: LockCaps,
+    /// Most lockfile edges per snapshot ([`LockCaps::snapshot_edges`]). The
+    /// other caps on lockfiles are fixed.
+    pub snapshot_edges: usize,
     /// Lockfiles that must not be read.
     pub never_index_content: NeverIndexContent,
+}
+
+impl Default for ExtractOptions {
+    fn default() -> Self {
+        ExtractOptions {
+            limits: Limits::DEFAULT,
+            snapshot_edges: LockCaps::DEFAULT.snapshot_edges,
+            never_index_content: NeverIndexContent::default(),
+        }
+    }
 }
 
 impl ExtractOptions {
@@ -444,7 +455,7 @@ fn extract_fresh(
     let (eco_extras, excluded) =
         facts::eco::extra_paths(&entries, limits, &opts.never_index_content);
     diagnostics.extend(excluded);
-    let mut edges_left = opts.lock_caps.snapshot_edges as u64;
+    let mut edges_left = opts.snapshot_edges as u64;
 
     let mut output = ParseOutput {
         diagnostics,
@@ -668,7 +679,7 @@ fn extract_cached(
     let mut files_read = BTreeMap::new();
     let mut reader = None;
     let extras = facts::extra_paths(&entries, limits);
-    let mut edges_left = opts.lock_caps.snapshot_edges as u64;
+    let mut edges_left = opts.snapshot_edges as u64;
     let mut facts: Option<facts::FactsInput> = None;
     let mut eco = facts::eco::EcoInput::default();
     for (pi, parser) in parsers.iter().enumerate() {
