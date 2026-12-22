@@ -692,10 +692,7 @@ fn a_graph_is_stored_as_the_reader_gave_it() {
 
 fn edges_cap(n: usize) -> ExtractOptions {
     ExtractOptions {
-        lock_caps: LockCaps {
-            snapshot_edges: n,
-            ..LockCaps::DEFAULT
-        },
+        snapshot_edges: n,
         ..opts()
     }
 }
