@@ -47,6 +47,43 @@ fn state_v1(manifest: &str, dependency: &str) -> String {
     pair(manifest, &v1(&[dependency])).state("package.json")
 }
 
+/// Many packages can ask for one member. Its version, which can be a long
+/// text, is parsed once, and compared once with each range.
+#[test]
+fn a_member_is_compared_once_with_each_range() {
+    use crate::facts::locks::join::COMPARED;
+    let mut files = vec![
+        (
+            "package.json".to_string(),
+            r#"{"workspaces":["p/*"]}"#.to_string(),
+        ),
+        (
+            "p/m/package.json".to_string(),
+            r#"{"name":"m","version":"1.5.0"}"#.to_string(),
+        ),
+    ];
+    let mut packages = vec![
+        r#""":{}"#.to_string(),
+        r#""node_modules/m":{"resolved":"p/m","link":true}"#.to_string(),
+        r#""p/m":{"version":"1.4.0"}"#.to_string(),
+    ];
+    for i in 0..40 {
+        let own = format!(r#"{{"dependencies":{{"m":"^1.{}"}}}}"#, i % 2);
+        packages.push(format!(r#""p/x{i}":{own}"#));
+        files.push((format!("p/x{i}/package.json"), own));
+    }
+    let packages: Vec<&str> = packages.iter().map(String::as_str).collect();
+    files.push(("package-lock.json".to_string(), v3(&packages)));
+    let files: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    COMPARED.set(0);
+    let got = join(&files);
+    assert_eq!(COMPARED.get(), 2);
+    assert_eq!(got.state("p/x7/package.json"), "read");
+}
+
 // ------------------------------------------------------ versions 2 and 3
 
 #[test]

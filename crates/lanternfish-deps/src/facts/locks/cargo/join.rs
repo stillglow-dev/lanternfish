@@ -1,7 +1,7 @@
 //! Which entry of a `Cargo.lock` each module of a snapshot starts from, and
 //! whether its `Cargo.toml` still agrees with it.
 
-use super::super::join::{NOT_COMPARED, STALE, before_comparing, satisfies};
+use super::super::join::{NOT_COMPARED, Place, Ranges, STALE, before_comparing};
 use super::super::{LockModule, LockOccurrence, LockStart, StartKind, StartsState};
 use super::*;
 use crate::model::ModuleIdx;
@@ -96,6 +96,7 @@ struct Lookup<'g> {
     graph: &'g LockGraph,
     caps: &'g LockCaps,
     texts: Texts<'g>,
+    ranges: Ranges<'g>,
     crates_io: [u32; 2],
     versioned: bool,
     /// Where each entry comes from; `None` for a package of this repository.
@@ -139,6 +140,8 @@ impl<'g> Lookup<'g> {
                 }
             }
         }
+        let declared: usize = manifests.iter().map(|m| m.declared.len()).sum();
+        let size = declared + graph.entries.len();
         let mut texts = Texts::default();
         let crates_io = CRATES_IO.map(|url| texts.number(url, Form::Index));
         let sources = beside
@@ -150,6 +153,7 @@ impl<'g> Lookup<'g> {
             graph,
             caps,
             texts,
+            ranges: Ranges::new(Ecosystem::Cargo, size, caps),
             crates_io,
             versioned: beside.versioned,
             sources,
@@ -221,7 +225,7 @@ impl<'g> Lookup<'g> {
             }
             let fits = match (range, from) {
                 (None, _) | (_, Some(Asked::Path)) => Some(true),
-                (Some(range), _) => satisfies(Ecosystem::Cargo, range, &e.version),
+                (Some(range), _) => self.ranges.satisfied(range, &e.version),
             };
             match fits {
                 Some(true) => return StartsState::Read,
@@ -277,24 +281,6 @@ enum Form {
     AsWritten,
     /// As it stands in an address.
     Escaped,
-}
-
-/// A text by where it lies, so that a known one is not read again.
-#[derive(Debug, Clone, Copy)]
-struct Place<'t>(&'t str);
-
-impl PartialEq for Place<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self.0, other.0)
-    }
-}
-
-impl Eq for Place<'_> {}
-
-impl std::hash::Hash for Place<'_> {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        std::ptr::hash(self.0, state);
-    }
 }
 
 impl<'t> Texts<'t> {

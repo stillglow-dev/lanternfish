@@ -1,7 +1,7 @@
 //! Which entries of a `package-lock.json` the modules of a snapshot start
 //! from, and whether each `package.json` still agrees with it.
 
-use super::super::join::{NOT_COMPARED, STALE, before_comparing, satisfies};
+use super::super::join::{NOT_COMPARED, Ranges, STALE, before_comparing};
 use super::super::{LockModule, LockOccurrence, LockStart, StartKind, StartsState};
 use super::*;
 use crate::js::{Spec, classify_spec, is_semver_range};
@@ -47,9 +47,15 @@ pub(crate) fn occurrence(
     let (graph, modules) = read_beside(&file.bytes, limits, caps, |graph, mut beside| {
         let members = beside.as_deref().map(|b| members(manifests, b));
         let members = members.unwrap_or_default();
+        let declared: usize = manifests.iter().map(|m| m.declared.len()).sum();
+        let size = declared + graph.entries.len();
+        let mut ranges = Ranges::new(Ecosystem::Npm, size, caps);
         manifests
             .iter()
-            .map(|m| start(m, graph, beside.as_deref_mut(), &members, caps))
+            .map(|m| {
+                let beside = beside.as_deref_mut();
+                start(m, graph, beside, &members, &mut ranges, caps)
+            })
             .collect()
     });
     let mut o = LockOccurrence::read(file.path.clone(), file.blob_oid.clone(), graph);
@@ -72,11 +78,12 @@ fn members<'m>(manifests: &'m [Manifest<'m>], beside: &Beside<'_>) -> Members<'m
         .collect()
 }
 
-fn start(
-    m: &Manifest<'_>,
-    graph: &LockGraph,
+fn start<'t>(
+    m: &Manifest<'t>,
+    graph: &'t LockGraph,
     beside: Option<&mut Beside<'_>>,
-    members: &Members<'_>,
+    members: &Members<'t>,
+    ranges: &mut Ranges<'t>,
     caps: &LockCaps,
 ) -> LockModule {
     let mut out = LockModule {
@@ -86,9 +93,9 @@ fn start(
     };
     if let Some(beside) = beside {
         if beside.written.is_some() {
-            nested(m, graph, beside, caps, &mut out);
+            nested(m, graph, beside, ranges, caps, &mut out);
         } else {
-            listed(m, graph, beside, members, caps, &mut out);
+            listed(m, graph, beside, members, ranges, caps, &mut out);
         }
     }
     out
@@ -130,11 +137,12 @@ impl<'m> Decided<'m> {
 // ------------------------------------------------------ versions 2 and 3
 
 /// The module has an entry, which repeats the sections of its manifest.
-fn listed(
-    m: &Manifest<'_>,
-    graph: &LockGraph,
+fn listed<'t>(
+    m: &Manifest<'t>,
+    graph: &'t LockGraph,
     beside: &mut Beside<'_>,
-    members: &Members<'_>,
+    members: &Members<'t>,
+    ranges: &mut Ranges<'t>,
     caps: &LockCaps,
     out: &mut LockModule,
 ) {
@@ -193,11 +201,12 @@ fn listed(
                 if e.source == EntrySource::Local
                     && !matches!(classify_spec(locked.trim()), Spec::Path(..)) =>
             {
-                on_member(d, locked, e, members.get(&n).copied(), m.dir.is_empty())
+                let member = members.get(&n).copied();
+                on_member(d, locked, e, member, m.dir.is_empty(), ranges)
             }
             // The same text: whatever npm took for it then, it takes now.
             Some(_) if *locked == d.spec => StartsState::Read,
-            Some((_, e)) => moved(d, e),
+            Some((_, e)) => moved(d, e, ranges),
             // npm may have been told not to install peers. But one that was
             // left out as optional and no longer is one was not.
             None if d.kind == EdgeKind::Peer
@@ -214,7 +223,7 @@ fn listed(
 
 /// A declaration whose text is not the one the lockfile repeats. It agrees
 /// only if what is installed is what the new text asks for as well.
-fn moved(d: &Declared<'_>, e: &LockEntry) -> StartsState {
+fn moved<'t>(d: &Declared<'t>, e: &'t LockEntry, ranges: &mut Ranges<'t>) -> StartsState {
     let (name, range) = match classify_spec(d.spec.trim()) {
         Spec::Range(range) => (d.name, range),
         Spec::Alias(name, range) => (name, range),
@@ -222,7 +231,7 @@ fn moved(d: &Declared<'_>, e: &LockEntry) -> StartsState {
         _ => return STALE,
     };
     match e.source {
-        EntrySource::Registry if same_name(name, e) => match in_range(range, &e.version) {
+        EntrySource::Registry if same_name(name, e) => match in_range(ranges, range, &e.version) {
             // A tag: it says nothing of a version, and it is new.
             Fit::Tag | Fit::Outside => STALE,
             Fit::Inside => StartsState::Read,
@@ -237,12 +246,13 @@ fn moved(d: &Declared<'_>, e: &LockEntry) -> StartsState {
 /// of the registry otherwise. That goes by the member's own manifest: a
 /// release raises a member and its users together, and the lockfile can
 /// still have the old version.
-fn on_member(
-    d: &Declared<'_>,
+fn on_member<'t>(
+    d: &Declared<'t>,
     locked: &str,
     e: &LockEntry,
-    member: Option<&Manifest<'_>>,
+    member: Option<&Manifest<'t>>,
     by_root: bool,
+    ranges: &mut Ranges<'t>,
 ) -> StartsState {
     let Some(member) = member else {
         return NOT_COMPARED;
@@ -267,7 +277,7 @@ fn on_member(
     if name != own_name {
         return STALE;
     }
-    match in_range(range, member.version.unwrap_or_default()) {
+    match in_range(ranges, range, member.version.unwrap_or_default()) {
         Fit::Inside => StartsState::Read,
         Fit::Tag if same_text => StartsState::Read,
         Fit::Tag | Fit::Outside => STALE,
@@ -279,10 +289,11 @@ fn on_member(
 
 /// The file does not list what the project needs. Each declaration has to
 /// be found among the packages at the top, and be what is installed there.
-fn nested(
-    m: &Manifest<'_>,
-    graph: &LockGraph,
+fn nested<'t>(
+    m: &Manifest<'t>,
+    graph: &'t LockGraph,
     beside: &mut Beside<'_>,
+    ranges: &mut Ranges<'t>,
     caps: &LockCaps,
     out: &mut LockModule,
 ) {
@@ -315,7 +326,7 @@ fn nested(
         });
         let written = beside.written.as_ref().and_then(|w| w.get(n as usize));
         let state = match (graph.entries.get(n as usize), written) {
-            (Some(e), Some((version, from))) => installed(d, e, version, *from),
+            (Some(e), Some((version, from))) => installed(d, e, version, *from, ranges),
             _ => NOT_COMPARED,
         };
         out.state = out.state.first(state);
@@ -324,7 +335,13 @@ fn nested(
 
 /// Whether a version 1 entry, with its `version` and `from`, is what a
 /// declaration asks for.
-fn installed(d: &Declared<'_>, e: &LockEntry, version: &str, from: Option<&str>) -> StartsState {
+fn installed<'t>(
+    d: &Declared<'t>,
+    e: &'t LockEntry,
+    version: &str,
+    from: Option<&str>,
+    ranges: &mut Ranges<'t>,
+) -> StartsState {
     let agrees = |yes: bool| if yes { StartsState::Read } else { STALE };
     let spec = d.spec.trim();
     let (name, range) = match classify_spec(spec) {
@@ -357,7 +374,7 @@ fn installed(d: &Declared<'_>, e: &LockEntry, version: &str, from: Option<&str>)
     if e.source != EntrySource::Registry || !same_name(name, e) {
         return STALE;
     }
-    match in_range(range, &e.version) {
+    match in_range(ranges, range, &e.version) {
         Fit::Inside => StartsState::Read,
         Fit::Outside => STALE,
         // A version 1 file does not say which tag was asked for.
@@ -415,12 +432,12 @@ enum Fit {
     Unknown,
 }
 
-fn in_range(range: &str, version: &str) -> Fit {
+fn in_range<'t>(ranges: &mut Ranges<'t>, range: &'t str, version: &'t str) -> Fit {
     if matches!(range.trim(), "" | "*" | "x" | "X") {
         // Also a pre-release, if there is nothing else.
         return Fit::Inside;
     }
-    match satisfies(Ecosystem::Npm, range, version) {
+    match ranges.satisfied(range, version) {
         _ if !is_semver_range(range) => Fit::Tag,
         Some(true) => Fit::Inside,
         Some(false) => Fit::Outside,

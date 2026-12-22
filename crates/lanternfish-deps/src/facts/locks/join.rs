@@ -11,12 +11,14 @@
 //! state, a reason and entry numbers.
 
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use super::{LockFormat, LockModule, LockOccurrence, LockReason, StartsReason, StartsState};
+use super::{
+    LockCaps, LockFormat, LockModule, LockOccurrence, LockReason, StartsReason, StartsState,
+};
 use crate::model::{DiagCode, Diagnostic, Ecosystem, ModuleIdx, Severity};
 use crate::parser::SourceFile;
-use crate::version::{Version, parse_range};
+use crate::version::{Range, Version, parse_range};
 
 /// Something is declared that the lockfile does not have so.
 pub(super) const STALE: StartsState = StartsState::Partial(StartsReason::StaleLockfile);
@@ -47,52 +49,233 @@ pub(crate) fn cut_files(notes: &[Diagnostic]) -> HashSet<String> {
         .collect()
 }
 
-/// Whether a version satisfies a range, in the grammar of npm or Cargo.
-/// `None`: the text is no range that we understand, or no version, or the
-/// order of two pre-releases is in doubt.
-pub(super) fn satisfies(ecosystem: Ecosystem, range: &str, version: &str) -> Option<bool> {
-    let v = Version::parse(version)?;
-    let whole = parse_range(ecosystem, range)?;
-    let number = version.split('+').next().unwrap_or(version);
-    let Some((core, tag)) = number.split_once('-') else {
-        return Some(whole.contains(&v));
+/// A text by where it lies, so that a known one is not read again, however
+/// many declarations inherit it.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Place<'t>(pub(super) &'t str);
+
+impl PartialEq for Place<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.0, other.0)
+    }
+}
+
+impl Eq for Place<'_> {}
+
+impl std::hash::Hash for Place<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::ptr::hash(self.0, state);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often a version was compared with a range.
+    pub(super) static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How often a range or a version was parsed.
+    pub(super) static PARSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Texts that are parsed once each, as numbers.
+#[derive(Debug)]
+struct Parsed<'t, T> {
+    places: HashMap<Place<'t>, u32>,
+    texts: HashMap<&'t str, u32>,
+    all: Vec<Option<T>>,
+}
+
+impl<'t, T> Parsed<'t, T> {
+    fn new() -> Self {
+        Parsed {
+            places: HashMap::new(),
+            texts: HashMap::new(),
+            all: Vec::new(),
+        }
+    }
+
+    fn number(&mut self, text: &'t str, parse: impl FnOnce(&'t str) -> Option<T>) -> u32 {
+        if let Some(n) = self.places.get(&Place(text)) {
+            return *n;
+        }
+        let next = self.all.len() as u32;
+        let n = *self.texts.entry(text).or_insert(next);
+        if n == next {
+            #[cfg(test)]
+            PARSED.with(|n| n.set(n.get() + 1));
+            self.all.push(parse(text));
+        }
+        self.places.insert(Place(text), n);
+        n
+    }
+
+    fn get(&self, n: u32) -> Option<&T> {
+        self.all.get(n as usize)?.as_ref()
+    }
+}
+
+#[derive(Debug)]
+struct RangeText<'t> {
+    text: &'t str,
+    whole: Range,
+    /// The alternatives that can name a pre-release.
+    alternatives: Vec<Alternative<'t>>,
+}
+
+#[derive(Debug)]
+struct Alternative<'t> {
+    text: &'t str,
+    range: Option<Range>,
+}
+
+#[derive(Debug)]
+struct VersionText<'t> {
+    text: &'t str,
+    version: Version,
+    /// `1.0.0` and `rc.1` of `1.0.0-rc.1`.
+    prerelease: Option<(&'t str, &'t str)>,
+}
+
+fn range_text(ecosystem: Ecosystem, text: &str) -> Option<RangeText<'_>> {
+    let whole = parse_range(ecosystem, text)?;
+    // A text that is a range is not long, but for blanks around it.
+    let text = text.trim();
+    let alternatives = text
+        .split("||")
+        .filter(|a| a.contains('-'))
+        .map(|a| Alternative {
+            text: a,
+            range: parse_range(ecosystem, a),
+        })
+        .collect();
+    Some(RangeText {
+        text,
+        whole,
+        alternatives,
+    })
+}
+
+fn version_text(text: &str) -> Option<VersionText<'_>> {
+    let version = Version::parse(text)?;
+    Some(VersionText {
+        text: text.trim(),
+        version,
+        prerelease: text.split('+').next().unwrap_or(text).split_once('-'),
+    })
+}
+
+/// Whether versions satisfy ranges, for one lockfile and the manifests it is
+/// in force for. All of them are text that anyone can have written: each is
+/// parsed once and each pair is compared once, and the work is capped.
+#[derive(Debug)]
+pub(super) struct Ranges<'t> {
+    ecosystem: Ecosystem,
+    ranges: Parsed<'t, RangeText<'t>>,
+    versions: Parsed<'t, VersionText<'t>>,
+    answers: HashMap<(u32, u32), Option<bool>>,
+    left: usize,
+}
+
+impl<'t> Ranges<'t> {
+    /// `size`: how many declarations and entries there are.
+    pub(super) fn new(ecosystem: Ecosystem, size: usize, caps: &LockCaps) -> Self {
+        Ranges {
+            ecosystem,
+            ranges: Parsed::new(),
+            versions: Parsed::new(),
+            answers: HashMap::new(),
+            // In proportion to what was read, so that many small lockfiles
+            // cannot do what one large one cannot.
+            left: caps
+                .comparisons
+                .min(caps.candidates.saturating_mul(size.max(1))),
+        }
+    }
+
+    /// Whether a version satisfies a range, in the grammar of npm or Cargo.
+    /// `None`: the text is no range that we understand, or no version, or the
+    /// order of two pre-releases is in doubt, or the comparisons are used up.
+    pub(super) fn satisfied(&mut self, range: &'t str, version: &'t str) -> Option<bool> {
+        let ecosystem = self.ecosystem;
+        let r = self.ranges.number(range, |t| range_text(ecosystem, t));
+        let v = self.versions.number(version, version_text);
+        if let Some(known) = self.answers.get(&(r, v)) {
+            return *known;
+        }
+        let (range, version) = (self.ranges.get(r)?, self.versions.get(v)?);
+        match compare(range, version, &mut self.left) {
+            Ok(answer) => {
+                self.answers.insert((r, v), answer);
+                answer
+            }
+            Err(UsedUp) => {
+                self.left = 0;
+                None
+            }
+        }
+    }
+}
+
+/// [`LockCaps::comparisons`] is reached.
+struct UsedUp;
+
+fn compare(
+    range: &RangeText<'_>,
+    version: &VersionText<'_>,
+    left: &mut usize,
+) -> Result<Option<bool>, UsedUp> {
+    // A long text counts for more than one.
+    let mut spend = |work: usize| {
+        *left = left.checked_sub(work).ok_or(UsedUp)?;
+        Ok(())
+    };
+    spend(1 + (range.text.len() + version.text.len()) / 64)?;
+    #[cfg(test)]
+    COMPARED.with(|n| n.set(n.get() + 1));
+    let v = &version.version;
+    let Some((core, tag)) = version.prerelease else {
+        return Ok(Some(range.whole.contains(v)));
     };
     // A pre-release satisfies only an alternative that names a pre-release
     // of the same version: `2.0.0-rc.1` is below 2 and still not in `^1`.
     let mut in_doubt = false;
-    for alternative in range.split("||") {
-        let named = prereleases_of(core, alternative);
-        if named.is_empty() {
-            continue;
-        }
+    for alternative in &range.alternatives {
+        let mut named = false;
         // [`Version`] serves every ecosystem and takes `rc10` for more than
         // `rc2`. In npm and Cargo that is text, and less.
-        let orders_agree = named.iter().all(|other| {
-            Version::parse(&format!("{core}-{other}"))
-                .is_some_and(|o| v.cmp(&o) == prerelease_order(tag, other))
-        });
+        let mut orders_agree = true;
+        for (at, _) in alternative.text.match_indices('-') {
+            // Not the end of a longer number.
+            let same_core = alternative.text[..at]
+                .strip_suffix(core)
+                .is_some_and(|b| !b.ends_with(|c: char| c.is_ascii_digit() || c == '.'));
+            if !same_core {
+                continue;
+            }
+            let other = &alternative.text[at + 1..];
+            let end = other.find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '-'));
+            let other = &other[..end.unwrap_or(other.len())];
+            named = true;
+            spend(1 + (tag.len() + other.len()) / 16)?;
+            orders_agree = Version::parse(&format!("{core}-{other}"))
+                .is_some_and(|o| v.cmp(&o) == prerelease_order(tag, other));
+            if !orders_agree {
+                break;
+            }
+        }
+        if !named {
+            continue;
+        }
         if !orders_agree {
             in_doubt = true;
-        } else if parse_range(ecosystem, alternative)?.contains(&v) {
-            return Some(true);
+            continue;
+        }
+        match &alternative.range {
+            None => return Ok(None),
+            Some(r) if r.contains(v) => return Ok(Some(true)),
+            Some(_) => {}
         }
     }
-    (!in_doubt).then_some(false)
-}
-
-/// The pre-releases of version `core` that a text names: `rc.1` for
-/// `1.0.0-rc.1`.
-fn prereleases_of<'r>(core: &str, text: &'r str) -> Vec<&'r str> {
-    let start = format!("{core}-");
-    text.match_indices(&start)
-        // Not the end of a longer number.
-        .filter(|(at, _)| !text[..*at].ends_with(|c: char| c.is_ascii_digit() || c == '.'))
-        .map(|(at, _)| {
-            let tag = &text[at + start.len()..];
-            let end = tag.find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '-'));
-            &tag[..end.unwrap_or(tag.len())]
-        })
-        .collect()
+    Ok((!in_doubt).then_some(false))
 }
 
 /// The order of two pre-releases of one version (SemVer 2.0, section 11).

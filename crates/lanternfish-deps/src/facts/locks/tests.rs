@@ -442,6 +442,7 @@ fn the_caps_are_those_of_the_design() {
             candidates: 64,
             walk_levels: 128,
             walk_lookups: 20_000_000,
+            comparisons: 1_000_000,
         }
     );
 }

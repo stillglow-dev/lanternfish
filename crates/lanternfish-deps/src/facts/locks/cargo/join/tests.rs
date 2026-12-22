@@ -601,6 +601,129 @@ fn each_declared_address_is_compared_once() {
     }
 }
 
+/// The manifest of `app` with a declaration of `a` for each of these ranges,
+/// inherited ones if there is only one range, and a lockfile with `entries`
+/// versions of `a`. Nothing fits.
+fn many_ranges(declarations: usize, all_different: bool, entries: usize) -> (String, String) {
+    let mut manifest = app("[workspace.dependencies]\na = \"=2.0.0-rc.0, <3\"\n");
+    for i in 0..declarations {
+        manifest += &format!("[target.'cfg(x{i})'.dependencies]\n");
+        manifest += &match all_different {
+            true => format!("a = \"=2.0.0-rc.{}, <3\"\n", 1000 + i),
+            false => "a.workspace = true\n".to_string(),
+        };
+    }
+    let ids: Vec<String> = (0..entries)
+        .map(|i| registry(&format!("a 2.0.0-rc.{}", i + 1)))
+        .collect();
+    let names: Vec<String> = (0..entries)
+        .map(|i| format!("a 2.0.0-rc.{}", i + 1))
+        .collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut packages: Vec<Package<'_>> = vec![("app 0.1.0", &names)];
+    packages.extend(ids.iter().map(|id| (id.as_str(), &[][..])));
+    (manifest, lock(&packages))
+}
+
+#[test]
+fn a_range_is_compared_once_with_each_version() {
+    use crate::facts::locks::join::COMPARED;
+    let compared = |declarations, all_different, entries| {
+        let (manifest, lock) = many_ranges(declarations, all_different, entries);
+        COMPARED.set(0);
+        assert_eq!(pair(&manifest, &lock).state("Cargo.toml"), STALE);
+        COMPARED.get()
+    };
+    assert_eq!(compared(1, false, 30), 30);
+    assert_eq!(compared(40, false, 30), 30);
+    // Another range is another question.
+    assert_eq!(compared(40, true, 30), 40 * 30);
+}
+
+/// The state of a package with these ranges of `a`, compared with entries of
+/// these versions under these caps, and how many comparisons and parsed texts
+/// that took.
+fn compared_under(ranges: &[&str], versions: &[&str], caps: &LockCaps) -> (String, usize, usize) {
+    use crate::facts::locks::join::{COMPARED, PARSED};
+    let ids: Vec<String> = versions
+        .iter()
+        .map(|v| registry(&format!("a {v}")))
+        .collect();
+    let names: Vec<String> = versions.iter().map(|v| format!("a {v}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut packages: Vec<Package<'_>> = vec![("app 0.1.0", &names)];
+    packages.extend(ids.iter().map(|id| (id.as_str(), &[][..])));
+    let file = SourceFile {
+        path: "Cargo.lock".into(),
+        blob_oid: "b1".into(),
+        kind: crate::parser::FileKind::Lockfile,
+        bytes: lock(&packages).into_bytes(),
+    };
+    let declared = ranges.iter().map(|range| Declared {
+        name: "a",
+        wants: Wants::Crate {
+            range: Some(range),
+            from: Some(From::Registry(Index::CratesIo)),
+        },
+    });
+    let module = Manifest {
+        module: ModuleIdx(0),
+        package: Some("app"),
+        version: Some("0.1.0".into()),
+        in_full: true,
+        declared: declared.collect(),
+    };
+    COMPARED.set(0);
+    PARSED.set(0);
+    let got = occurrence(&file, &[module], &Limits::DEFAULT, caps);
+    let state = got.modules[0].state;
+    let state = [
+        Some(state.state().as_str()),
+        state.reason().map(|r| r.as_str()),
+    ];
+    let state: Vec<&str> = state.into_iter().flatten().collect();
+    (state.join(" "), COMPARED.get(), PARSED.get())
+}
+
+#[test]
+fn the_comparisons_of_a_lockfile_are_capped() {
+    let versions: Vec<String> = (10..30).map(|i| format!("1.{i}.0")).collect();
+    let versions: Vec<&str> = versions.iter().map(String::as_str).collect();
+    // Each of them takes the last entry.
+    let ranges: Vec<String> = (0..50).map(|i| format!("^1.29, <{}", i + 2)).collect();
+    let ranges: Vec<&str> = ranges.iter().map(String::as_str).collect();
+    let under = |comparisons| {
+        let caps = LockCaps {
+            comparisons,
+            ..LockCaps::DEFAULT
+        };
+        compared_under(&ranges, &versions, &caps)
+    };
+    // Each text is parsed once, though there are 1,000 pairs.
+    assert_eq!(under(1000), ("read".into(), 1000, 70));
+    // One too few, and a declaration is said not to be compared.
+    assert_eq!(under(999), (NOT_COMPARED.into(), 999, 70));
+    assert_eq!(under(0), (NOT_COMPARED.into(), 0, 70));
+}
+
+/// Texts that are long, or name many pre-releases, use up more: a comparison
+/// of them takes longer. And a small lockfile has a small share.
+#[test]
+fn a_comparison_that_takes_longer_counts_for_more() {
+    // Each `1-` in it names a pre-release of version 1.
+    let nested = |i: usize| format!("^1-{}{i}", "1-".repeat(120));
+    let ranges: Vec<String> = (1000..1200).map(nested).collect();
+    let ranges: Vec<&str> = ranges.iter().map(String::as_str).collect();
+    let versions: Vec<String> = (0..60)
+        .map(|i| format!("1-{}{i}", "1-".repeat(100)))
+        .collect();
+    let versions: Vec<&str> = versions.iter().map(String::as_str).collect();
+    let (state, compared, _) = compared_under(&ranges, &versions, &LockCaps::DEFAULT);
+    assert_ne!(state, "read");
+    // Of 12,000 pairs.
+    assert!((1..500).contains(&compared), "{compared}");
+}
+
 #[test]
 fn a_branch_a_tag_or_a_commit_that_changed_is_stale() {
     let url = "https://host.example/a";
@@ -851,7 +974,7 @@ fn without_edges_nothing_is_compared() {
             package: Some("app"),
             version: Some("0.1.0".into()),
             in_full: true,
-            declared: vec![Declared {
+                declared: vec![Declared {
                 name: "a",
                 wants: Wants::Crate {
                     range: Some("1"),

@@ -78,6 +78,12 @@ pub struct LockCaps {
     /// Lookups in all npm path walks of one lockfile. More: no edges
     /// ([`LockReason::EdgeCap`]).
     pub walk_lookups: usize,
+    /// Comparisons of a declared range with a locked version, for all
+    /// modules of one lockfile. A long text counts for several. There are
+    /// also no more than `candidates` for each declaration and entry. More:
+    /// the declaration is not compared
+    /// ([`StartsReason::DeclarationNotCompared`]).
+    pub comparisons: usize,
 }
 
 impl LockCaps {
@@ -94,6 +100,7 @@ impl LockCaps {
         candidates: 64,
         walk_levels: 128,
         walk_lookups: 20_000_000,
+        comparisons: 1_000_000,
     };
 }
 
