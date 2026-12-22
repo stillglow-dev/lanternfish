@@ -575,6 +575,45 @@ fn a_lockfile_of_a_tool_that_is_not_used_is_not_in_force() {
 }
 
 #[test]
+fn the_lockfile_of_the_projects_own_tool_is_in_force() {
+    let npm = v3(&[
+        r#""":{"dependencies":{"a":"1"}}"#,
+        r#""node_modules/a":{"version":"1.2.0"}"#,
+    ]);
+    for (tool, lockfile) in [
+        (r#""packageManager":"npm@11.0.0","#, "package-lock.json"),
+        ("", "package-lock.json"),
+        (r#""packageManager":"yarn@4.1.0","#, "yarn.lock"),
+        (r#""packageManager":"pnpm@10.0.0","#, "pnpm-lock.yaml"),
+    ] {
+        let manifest = format!(r#"{{{tool}"dependencies":{{"a":"1"}}}}"#);
+        let got = join(&[
+            ("package.json", &manifest),
+            ("package-lock.json", &npm),
+            ("yarn.lock", "a@1:\n  version \"1.2.0\"\n"),
+            ("pnpm-lock.yaml", "lockfileVersion: '9.0'\n"),
+        ]);
+        assert_eq!(got.lockfile("package.json"), lockfile, "{tool}");
+    }
+}
+
+#[test]
+fn a_member_has_its_own_lockfile_if_the_root_has_none() {
+    let got = join(&[
+        ("package.json", r#"{"workspaces":["p/*"]}"#),
+        ("p/x/package.json", r#"{"dependencies":{"a":"1"}}"#),
+        (
+            "p/x/package-lock.json",
+            &v1(&[r#""a":{"version":"1.2.0"}"#]),
+        ),
+        ("p/y/package.json", r#"{"dependencies":{"a":"1"}}"#),
+    ]);
+    assert_eq!(got.lockfile("p/x/package.json"), "p/x/package-lock.json");
+    assert_eq!(got.state("p/x/package.json"), "read");
+    assert_eq!(got.lockfile("p/y/package.json"), "none");
+}
+
+#[test]
 fn a_lockfile_that_cannot_be_read_stays_in_force() {
     let got = join(&[
         ("package.json", r#"{"workspaces":["p"]}"#),
