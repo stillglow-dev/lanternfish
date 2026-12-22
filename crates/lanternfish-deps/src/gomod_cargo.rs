@@ -998,6 +998,7 @@ mod cargo {
     use crate::facts::locks::LockCaps;
     use crate::facts::locks::cargo::join;
     use crate::facts::locks::join::cut_files;
+    use crate::globs::{self, Glob, UsedUp, Work};
 
     #[derive(Debug)]
     struct Man<'f> {
@@ -1530,6 +1531,7 @@ mod cargo {
         files: &[SourceFile],
     ) {
         let cut = cut_files(&cx.out.diagnostics);
+        let mut work = Work::new(globs::MAX_STEPS);
         for f in files.iter().filter(|f| basename(&f.path) == "Cargo.lock") {
             let dir = dirname(&f.path);
             let mut covered: Vec<usize> = (0..mans.len())
@@ -1537,9 +1539,15 @@ mod cargo {
                 .collect();
             // Cargo does not build a package that is below a workspace and
             // no member of it, so no lockfile is in force for one.
-            if let Some(members) = members(mans, sets, &covered, &cut, files) {
+            let members = members(mans, sets, &covered, &cut, files, &mut work);
+            if let Members::Found(members) = &members {
                 covered.retain(|i| members.contains(i));
             }
+            // The root is one, whoever else is.
+            let is_known = |i: usize| {
+                mans[i].belongs == Belongs::Known
+                    && (members != Members::NotSearched || mans[i].root == Some(i))
+            };
             // They all have the same root manifest: the one beside the file.
             let patched = covered.first().map_or_else(HashSet::new, |&i| {
                 patched(mans[mans[i].root.unwrap_or(i)].table)
@@ -1553,7 +1561,7 @@ mod cargo {
                         package: m.name,
                         version: package_version(mans, i),
                         in_full: !cut.contains(&m.file.path) && has_only_tables(m.table),
-                        in_force: m.belongs == Belongs::Known,
+                        in_force: is_known(i),
                         declared: declared(mans, i, &patched),
                     })
                 })
@@ -1568,22 +1576,52 @@ mod cargo {
     const MAX_MEMBER_GLOBS: usize = 256;
     const MAX_MEMBER_GLOB: usize = 256;
 
+    /// The members of a workspace.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Members {
+        Found(HashSet<usize>),
+        /// A manifest that is not there or not read in full, or a glob that
+        /// we do not read, can lead to more than we find.
+        Unknown,
+        /// Finding them takes more globs or steps than there may be.
+        NotSearched,
+    }
+
     /// The members of the workspace that the manifests `covered` lie in, as
     /// Cargo finds them: the root, what `members` names, and every path
     /// dependency of a member that lies below the root and is not excluded.
-    /// `None` when that cannot be told.
     fn members(
         mans: &[Man<'_>],
         sets: &[Option<WsSets>],
         covered: &[usize],
         cut: &HashSet<String>,
         files: &[SourceFile],
-    ) -> Option<HashSet<usize>> {
+        work: &mut Work,
+    ) -> Members {
+        match find_members(mans, sets, covered, cut, files, work) {
+            Ok(Some(found)) => Members::Found(found),
+            Ok(None) => Members::Unknown,
+            Err(UsedUp) => Members::NotSearched,
+        }
+    }
+
+    /// See [`members`]; `None` for [`Members::Unknown`].
+    fn find_members(
+        mans: &[Man<'_>],
+        sets: &[Option<WsSets>],
+        covered: &[usize],
+        cut: &HashSet<String>,
+        files: &[SourceFile],
+        work: &mut Work,
+    ) -> Result<Option<HashSet<usize>>, UsedUp> {
         let Some(root) = covered.first().and_then(|&i| mans[i].root) else {
             // Packages without a workspace.
-            return Some(covered.iter().copied().collect());
+            return Ok(Some(covered.iter().copied().collect()));
         };
-        let (base, ws, set) = (mans[root].dir, mans[root].workspace?, sets[root].as_ref()?);
+        let (base, Some(ws), Some(set)) = (mans[root].dir, mans[root].workspace, &sets[root])
+        else {
+            return Ok(None);
+        };
         let by_dir: HashMap<&str, usize> = covered.iter().map(|&i| (mans[i].dir, i)).collect();
         // Read, but in another workspace or in none.
         let elsewhere: HashMap<&str, usize> = mans
@@ -1612,13 +1650,20 @@ mod cargo {
             None => {}
             Some(Value::Array(all)) => {
                 for m in all {
-                    let Value::Str(m) = m else { return None };
+                    let Value::Str(m) = m else {
+                        return Ok(None);
+                    };
                     if m.contains('[') {
-                        return None;
+                        return Ok(None);
                     } else if m.contains(['*', '?']) {
-                        globs.push(join_rel("", m)?);
+                        let Some(glob) = join_rel("", m) else {
+                            return Ok(None);
+                        };
+                        globs.push(glob);
                     } else {
-                        let dir = join_rel(base, m)?;
+                        let Some(dir) = join_rel(base, m) else {
+                            return Ok(None);
+                        };
                         match by_dir.get(dir.as_str()) {
                             Some(&i) => next.push(i),
                             None if elsewhere.contains_key(dir.as_str()) => {
@@ -1628,26 +1673,41 @@ mod cargo {
                             None if basename(&dir) == "Cargo.toml"
                                 && (by_dir.contains_key(dirname(&dir))
                                     || elsewhere.contains_key(dirname(&dir))) => {}
-                            None => return None,
+                            None => return Ok(None),
                         }
                     }
                 }
             }
-            Some(_) => return None,
+            Some(_) => return Ok(None),
         }
         if globs.len() > MAX_MEMBER_GLOBS || globs.iter().any(|g| g.len() > MAX_MEMBER_GLOB) {
-            return None;
+            return Err(UsedUp);
         }
+        let globs: Vec<Glob<'_>> = globs.iter().map(|g| Glob::new(g)).collect();
         if !globs.is_empty() {
-            let named = |dir: &str| {
-                below(dir).is_some_and(|rel| globs.iter().any(|g| crate::js::glob_match(g, &rel)))
+            let mut named = |dir: &str| {
+                let Some(rel) = below(dir) else {
+                    return Ok(false);
+                };
+                let rel = globs::parts(&rel);
+                for g in &globs {
+                    if g.names(&rel, work)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
             };
-            next.extend(covered.iter().filter(|&&i| named(mans[i].dir)));
+            for &i in covered {
+                if named(mans[i].dir)? {
+                    next.push(i);
+                }
+            }
             // A manifest that is there and could not be read.
             let unread = |dir: &str| !by_dir.contains_key(dir) && !elsewhere.contains_key(dir);
-            let mut manifests = files.iter().filter(|f| basename(&f.path) == "Cargo.toml");
-            if manifests.any(|f| unread(dirname(&f.path)) && named(dirname(&f.path))) {
-                return None;
+            for f in files.iter().filter(|f| basename(&f.path) == "Cargo.toml") {
+                if unread(dirname(&f.path)) && named(dirname(&f.path))? {
+                    return Ok(None);
+                }
             }
         }
 
@@ -1662,7 +1722,7 @@ mod cargo {
                 continue;
             }
             if cut.contains(&man.file.path) || !has_only_tables(man.table) {
-                return None;
+                return Ok(None);
             }
             for (_, deps) in dep_tables(man.table) {
                 for e in deps.entries() {
@@ -1682,13 +1742,15 @@ mod cargo {
                         None if elsewhere.contains_key(dir.as_str()) => {
                             next.extend(through(&dir));
                         }
-                        None if below(&dir).is_some_and(|rel| !set.excludes(&rel)) => return None,
+                        None if below(&dir).is_some_and(|rel| !set.excludes(&rel)) => {
+                            return Ok(None);
+                        }
                         None => {}
                     }
                 }
             }
         }
-        Some(found)
+        Ok(Some(found))
     }
 
     /// Whether whatever should hold dependencies is a table. Nothing else

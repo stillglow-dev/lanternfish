@@ -445,6 +445,45 @@ fn the_globs_of_members_are_capped() {
     assert_eq!(lockfile(&long(257)), "Cargo.lock");
 }
 
+/// Past a cap on the globs, or on the steps of the search, it is said that
+/// the packages are not compared. The root is a member all the same.
+#[test]
+fn a_search_for_members_that_takes_too_long_is_said() {
+    use crate::globs::{MAX_STEPS, STEPS};
+    let states = |globs: &[String], dir: &str, others: usize| {
+        let root = app(&format!("[workspace]\nmembers = {globs:?}\n"));
+        let others: Vec<String> = (0..others).map(|i| format!("{dir}{i}")).collect();
+        let mut packages = vec![(dir, "member", NEEDS_A)];
+        packages.extend(others.iter().map(|d| (d.as_str(), "other", "")));
+        STEPS.set(0);
+        let got = workspace(&root, &packages);
+        let member = got.state(&format!("{dir}/Cargo.toml"));
+        (member, got.state("Cargo.toml"), STEPS.get())
+    };
+    let many = |n: usize| (0..n).map(|i| format!("c{i}/*")).collect::<Vec<_>>();
+    let not_compared = |s: (String, String, usize)| (s.0 == NOT_COMPARED, s.1 == "read");
+    assert_eq!(states(&many(256), "x", 0).0, "none");
+    assert_eq!(not_compared(states(&many(257), "x", 0)), (true, true));
+
+    let (glob, dir) = ("**/".to_string() + &"a/".repeat(30), "a/".repeat(60) + "p");
+    let deep = |n: usize| (0..n).map(|i| format!("{glob}z{i}")).collect::<Vec<_>>();
+    let few = states(&deep(4), &dir, 9);
+    assert_eq!(few.0, "none");
+    assert!(few.2 < 4 * 10 * 4000, "{}", few.2);
+    let all = states(&deep(256), &dir, 100);
+    assert!(all.2 < MAX_STEPS + 1000, "{}", all.2);
+    assert_eq!(not_compared(all), (true, true));
+}
+
+/// A glob counts however many folders it has.
+#[test]
+fn a_glob_with_many_levels_names_members() {
+    let root = format!("[workspace]\nmembers = [\"{}*\"]\n", "*/".repeat(99));
+    let dir = ["a"; 100].join("/");
+    let got = workspace(&root, &[(&dir, "member", NEEDS_A)]);
+    assert_eq!(got.state(&format!("{dir}/Cargo.toml")), "read");
+}
+
 #[test]
 fn a_workspace_in_a_folder_has_its_own_members() {
     let package = |name: &str, rest: &str| {

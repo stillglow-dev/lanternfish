@@ -21,7 +21,9 @@
 
 pub mod audit;
 pub mod facts;
+mod folders;
 pub mod gitlink;
+mod globs;
 pub mod gomod_cargo;
 pub mod js;
 pub mod jvm;

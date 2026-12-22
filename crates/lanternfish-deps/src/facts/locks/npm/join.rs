@@ -34,6 +34,8 @@ pub(crate) struct Manifest<'m> {
     pub(crate) version: Option<&'m str>,
     /// Whether the manifest was read in full.
     pub(crate) in_full: bool,
+    /// Whether it is sure that this lockfile is the one in force.
+    pub(crate) in_force: bool,
     pub(crate) declared: Vec<Declared<'m>>,
 }
 
@@ -91,6 +93,10 @@ fn start<'t>(
         state: before_comparing(m.in_full, !m.declared.is_empty(), beside.is_some()),
         starts: Vec::new(),
     };
+    if !m.in_force {
+        out.state = out.state.first(NOT_COMPARED);
+        return out;
+    }
     if let Some(beside) = beside {
         if beside.written.is_some() {
             nested(m, graph, beside, ranges, caps, &mut out);

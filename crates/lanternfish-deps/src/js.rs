@@ -32,13 +32,15 @@
 //! plain scalars, comments, several documents) is parsed by a small bounded
 //! reader in [`yaml`]. Nothing is evaluated and no input can panic.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::Value;
 
 use crate::facts::locks::join::{cut_files, not_parsed};
 use crate::facts::locks::npm::join as npm_join;
 use crate::facts::locks::{EdgeKind, LockCaps, LockFormat};
+use crate::folders::{Folders, from_folder};
+use crate::globs::{self, Selection, UsedUp, Work};
 use crate::model::{
     BuildSystem, Confidence, Constraint, Coordinate, DepSource, Dependency, DiagCode, Diagnostic,
     Ecosystem, Module, ModuleIdx, ModuleRole, Publication, Resolution, Scope, Severity,
@@ -319,7 +321,7 @@ impl<'a> Extractor<'a> {
             }
         }
 
-        self.link(&pkgs, &workspaces, &locks);
+        self.link(&pkgs, &workspaces, &locks, globs::MAX_STEPS);
         self.out
     }
 
@@ -690,46 +692,26 @@ impl<'a> Extractor<'a> {
         pkgs: &[Pkg],
         workspaces: &BTreeMap<String, PnpmWorkspace>,
         locks: &BTreeMap<String, Vec<Lock>>,
+        steps: usize,
     ) {
-        // Workspace roots: directory → globs.
-        let mut roots: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        for p in pkgs {
-            if let Some(g) = &p.workspaces {
-                roots
-                    .entry(p.dir.as_str())
-                    .or_default()
-                    .extend(g.iter().map(String::as_str));
-            }
-        }
-        for (dir, ws) in workspaces {
-            roots
-                .entry(dir.as_str())
-                .or_default()
-                .extend(ws.globs.iter().map(String::as_str));
-        }
         let by_dir: HashMap<&str, usize> = pkgs
             .iter()
             .enumerate()
             .map(|(i, p)| (p.dir.as_str(), i))
             .collect();
 
-        // pnpm reads only `pnpm-workspace.yaml`: inside a pnpm workspace a
-        // member's own `package.json` `workspaces` field does not make it a
-        // nested root, so pnpm membership wins over it.
-        let pnpm_roots: BTreeMap<&str, Vec<&str>> = workspaces
-            .iter()
-            .map(|(dir, ws)| (dir.as_str(), ws.globs.iter().map(String::as_str).collect()))
-            .collect();
-
         // Each module's workspace root directory and parent module.
+        let mut searched = Workspaces::new(pkgs, workspaces, steps);
+        let found: Vec<Workspace<'_>> = pkgs.iter().map(|p| searched.of(&p.dir)).collect();
         let ws_root: Vec<&str> = pkgs
             .iter()
-            .map(|p| {
-                member_of(&p.dir, &pnpm_roots)
-                    .or_else(|| member_of(&p.dir, &roots))
-                    .unwrap_or(p.dir.as_str())
+            .zip(&found)
+            .map(|(p, of)| match of {
+                Workspace::Member(root) => root,
+                Workspace::None | Workspace::Unknown(_) => p.dir.as_str(),
             })
             .collect();
+        self.note_unknown(pkgs, &by_dir, workspaces, &found);
 
         let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, p) in pkgs.iter().enumerate() {
@@ -910,7 +892,38 @@ impl<'a> Extractor<'a> {
             }
         }
 
-        self.join_locks(pkgs, &ws_root);
+        self.join_locks(pkgs, &ws_root, &searched, &found);
+    }
+
+    /// Say at a workspace that its globs were not compared with every
+    /// package below it.
+    fn note_unknown(
+        &mut self,
+        pkgs: &[Pkg],
+        by_dir: &HashMap<&str, usize>,
+        pnpm: &BTreeMap<String, PnpmWorkspace>,
+        found: &[Workspace<'_>],
+    ) {
+        let mut said: BTreeSet<&str> = BTreeSet::new();
+        for of in found {
+            if let Workspace::Unknown(folder) = of {
+                said.insert(folder);
+            }
+        }
+        for folder in said {
+            let own = by_dir.get(folder).and_then(|&i| pkgs.get(i));
+            let files = [own.map(|p| p.file), pnpm.get(folder).map(|ws| ws.file)];
+            for file in files.into_iter().flatten() {
+                self.diag(
+                    file,
+                    None,
+                    Severity::Warn,
+                    DiagCode::CountCap,
+                    "too many workspace globs and packages to compare them all; \
+                     which packages are members is not known",
+                );
+            }
+        }
     }
 
     /// Fill [`ParseOutput::locks`]: every lockfile, and under each the
@@ -919,7 +932,13 @@ impl<'a> Extractor<'a> {
     /// The lockfile in force is the one [`choose_lock`] takes, but here a
     /// file that could not be read counts too. The tool uses it all the
     /// same, so another lockfile must not answer in its place.
-    fn join_locks(&mut self, pkgs: &[Pkg], ws_root: &[&str]) {
+    fn join_locks(
+        &mut self,
+        pkgs: &[Pkg],
+        ws_root: &[&str],
+        searched: &Workspaces<'_>,
+        found: &[Workspace<'_>],
+    ) {
         let files: &'a [SourceFile] = self.input.files;
         // Folder -> its lockfiles: file, tool, whether a shrinkwrap.
         let mut given: BTreeMap<&str, Vec<(usize, BuildSystem, bool)>> = BTreeMap::new();
@@ -951,7 +970,12 @@ impl<'a> Extractor<'a> {
                 continue;
             }
             let root = ws_root.get(i).copied().unwrap_or(&p.dir);
-            let lock = [root, p.dir.as_str()].into_iter().find_map(|d| {
+            // Where the workspace is not known, any one above can be it. The
+            // nearest lockfile then says that the package is not compared.
+            let unknown = matches!(found.get(i), Some(Workspace::Unknown(_)));
+            let above = searched.above(&p.dir).filter(|_| unknown);
+            let folders = [root, p.dir.as_str()].into_iter().chain(above);
+            let lock = folders.into_iter().find_map(|d| {
                 // The root's tool installs its members too. A member that
                 // names one of its own does not use npm's file beside it.
                 let no_npm = not_npm.contains(root) || not_npm.contains(d);
@@ -995,6 +1019,7 @@ impl<'a> Extractor<'a> {
                             name: p.name.as_deref(),
                             version: p.version.as_deref(),
                             in_full: in_full(p),
+                            in_force: !matches!(found.get(i), Some(Workspace::Unknown(_))),
                             declared: p.deps.iter().map(|d| declared(p, d)).collect(),
                         })
                         .collect();
@@ -1192,30 +1217,111 @@ fn pnpm_version(raw: &str, v5: bool) -> String {
     }
 }
 
-/// The workspace root directory that claims `dir` as a member: the nearest
-/// ancestor root (not `dir` itself) whose globs match.
-fn member_of<'r>(dir: &str, roots: &BTreeMap<&'r str, Vec<&str>>) -> Option<&'r str> {
-    let mut best: Option<&'r str> = None;
-    for (&root, globs) in roots {
-        if root == dir {
-            continue;
-        }
-        let rel = if root.is_empty() {
-            dir
-        } else {
-            match dir.strip_prefix(root).and_then(|r| r.strip_prefix('/')) {
-                Some(r) => r,
-                None => continue,
+/// The workspaces of a snapshot: folders with globs that name their members.
+struct Workspaces<'p> {
+    /// The folders of all packages and all workspaces.
+    folders: Folders<'p>,
+    /// How many parts the path of each has.
+    depths: Vec<usize>,
+    /// The globs of each folder: those of its `pnpm-workspace.yaml`, and
+    /// those of both files.
+    globs: Vec<[Option<Selection<'p>>; 2]>,
+    work: Work,
+}
+
+/// The workspace of a package.
+#[derive(Debug, Clone, Copy)]
+enum Workspace<'p> {
+    /// The package is a member of the one in this folder.
+    Member(&'p str),
+    None,
+    /// The search took too many steps. It ended at this folder.
+    Unknown(&'p str),
+}
+
+impl<'p> Workspaces<'p> {
+    fn new(pkgs: &'p [Pkg], pnpm: &'p BTreeMap<String, PnpmWorkspace>, steps: usize) -> Self {
+        let dirs = pkgs.iter().map(|p| p.dir.as_str());
+        let folders = Folders::new(dirs.chain(pnpm.keys().map(String::as_str)));
+        let mut texts: Vec<[Option<Vec<&str>>; 2]> = vec![[None, None]; folders.len()];
+        for p in pkgs {
+            if let (Some(at), Some(globs)) = (folders.find(&p.dir), &p.workspaces) {
+                let both = texts[at][1].get_or_insert_default();
+                both.extend(globs.iter().map(String::as_str));
             }
-        };
-        if rel.split('/').any(|s| s == "node_modules") {
-            continue;
         }
-        if globs_match(globs, rel) && best.is_none_or(|b| root.len() > b.len()) {
-            best = Some(root);
+        for (dir, ws) in pnpm {
+            if let Some(at) = folders.find(dir) {
+                for of in &mut texts[at] {
+                    let all = of.get_or_insert_default();
+                    all.extend(ws.globs.iter().map(String::as_str));
+                }
+            }
+        }
+        let depth = |at| globs::parts(folders.path(at)).len();
+        Workspaces {
+            depths: (0..folders.len()).map(depth).collect(),
+            folders,
+            globs: texts
+                .into_iter()
+                .map(|both| both.map(|t| t.map(Selection::new)))
+                .collect(),
+            work: Work::new(steps),
         }
     }
-    best
+
+    /// pnpm reads only `pnpm-workspace.yaml`: inside a pnpm workspace a
+    /// member's own `package.json` `workspaces` field does not make it a
+    /// nested root, so pnpm membership wins over it.
+    fn of(&mut self, dir: &str) -> Workspace<'p> {
+        let Some(at) = self.folders.find(dir) else {
+            return Workspace::None;
+        };
+        let path = globs::parts(dir);
+        for which in [0, 1] {
+            match self.search(at, &path, which) {
+                Workspace::None => {}
+                found => return found,
+            }
+        }
+        Workspace::None
+    }
+
+    /// The folders of the workspaces above a package, the nearest first.
+    fn above(&self, dir: &str) -> impl Iterator<Item = &'p str> {
+        let up = |at: &usize| self.folders.above(*at);
+        std::iter::successors(self.folders.find(dir).and_then(|at| up(&at)), up)
+            .filter(|at| self.globs[*at].iter().any(Option::is_some))
+            .map(|at| self.folders.path(at))
+    }
+
+    /// The nearest workspace above whose globs name the package.
+    fn search(&mut self, at: usize, path: &[&str], which: usize) -> Workspace<'p> {
+        // What is installed is no member of a workspace above it.
+        let installed = path.iter().rposition(|p| *p == "node_modules");
+        let mut next = self.folders.above(at);
+        while let Some(root) = next {
+            next = self.folders.above(root);
+            let folder = self.folders.path(root);
+            if self.work.spend(1).is_err() {
+                return Workspace::Unknown(folder);
+            }
+            let Some(globs) = &self.globs[root][which] else {
+                continue;
+            };
+            let depth = self.depths[root];
+            if installed.is_some_and(|i| i >= depth) {
+                return Workspace::None;
+            }
+            let rel = from_folder(folder, self.folders.path(at));
+            match globs.selects(rel, &path[depth..], &mut self.work) {
+                Ok(true) => return Workspace::Member(folder),
+                Ok(false) => {}
+                Err(UsedUp) => return Workspace::Unknown(folder),
+            }
+        }
+        Workspace::None
+    }
 }
 
 /// The build system of a workspace rooted at `root_dir`.
@@ -1539,97 +1645,6 @@ fn is_partial(v: &str) -> bool {
             pre.is_none_or(ident_ok) && build.is_none_or(ident_ok)
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// Workspace globs
-// ---------------------------------------------------------------------------
-
-/// Whether a member directory (relative to the root) is selected by a list
-/// of workspace globs, with `!` negations applied in order.
-fn globs_match(globs: &[&str], rel: &str) -> bool {
-    let mut hit = false;
-    for g in globs {
-        let g = g.trim();
-        match g.strip_prefix('!') {
-            Some(neg) if hit => {
-                if glob_match(neg, rel) {
-                    hit = false;
-                }
-            }
-            Some(_) => {}
-            None if !hit => hit = glob_match(g, rel),
-            None => {}
-        }
-    }
-    hit
-}
-
-/// Segment-wise glob match of `pattern` against a relative directory: `**`
-/// matches any number of segments, `*` and `?` work within one segment.
-/// Dynamic programming over segments, so hostile patterns stay polynomial.
-pub(crate) fn glob_match(pattern: &str, rel: &str) -> bool {
-    let mut p = pattern.trim();
-    while let Some(r) = p.strip_prefix("./") {
-        p = r;
-    }
-    let p = p.strip_suffix("/package.json").unwrap_or(p);
-    let p = p.trim_end_matches('/');
-    if p.is_empty() || p == "." || p.len() > 1024 {
-        return false;
-    }
-    let ps: Vec<&str> = p
-        .split('/')
-        .filter(|s| !s.is_empty() && *s != ".")
-        .collect();
-    let ss: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
-    if ps.len() > 64 || ss.is_empty() {
-        return false;
-    }
-    // dp[j] = ps[i..] matches ss[j..], computed for i from the end.
-    let mut dp = vec![false; ss.len() + 1];
-    dp[ss.len()] = true;
-    for pi in (0..ps.len()).rev() {
-        let mut next = vec![false; ss.len() + 1];
-        for sj in (0..=ss.len()).rev() {
-            next[sj] = if ps[pi] == "**" {
-                dp[sj] || (sj < ss.len() && next[sj + 1])
-            } else {
-                sj < ss.len() && segment_match(ps[pi], ss[sj]) && dp[sj + 1]
-            };
-        }
-        dp = next;
-    }
-    dp[0]
-}
-
-/// `*` / `?` wildcard match within one path segment (greedy with
-/// backtracking to the last star: linear in practice, quadratic at worst).
-fn segment_match(p: &str, s: &str) -> bool {
-    let (p, s): (Vec<char>, Vec<char>) = (p.chars().collect(), s.chars().collect());
-    let (mut pi, mut si) = (0usize, 0usize);
-    let mut star: Option<(usize, usize)> = None;
-    while si < s.len() {
-        match p.get(pi) {
-            Some('*') => {
-                star = Some((pi, si));
-                pi += 1;
-            }
-            Some(&c) if c == '?' || c == s[si] => {
-                pi += 1;
-                si += 1;
-            }
-            _ => match star {
-                Some((sp, ss)) => {
-                    pi = sp + 1;
-                    si = ss + 1;
-                    star = Some((sp, ss + 1));
-                }
-                None => return false,
-            },
-        }
-    }
-    p[pi..].iter().all(|&c| c == '*')
 }
 
 // ---------------------------------------------------------------------------
@@ -3133,30 +3148,6 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
             classify_spec("git://github.com/a/b.git#semver:^1"),
             Spec::Git("github.com/a/b".into())
         );
-    }
-
-    #[test]
-    fn globs() {
-        assert!(glob_match("packages/*", "packages/a"));
-        assert!(!glob_match("packages/*", "packages/a/b"));
-        assert!(!glob_match("packages/*", "packages"));
-        assert!(glob_match("./packages/*/", "packages/a"));
-        assert!(glob_match("packages/**", "packages/a/b"));
-        assert!(glob_match("**/x", "a/b/x"));
-        assert!(glob_match("**/x", "x"));
-        assert!(glob_match("mantine-ui", "mantine-ui"));
-        assert!(glob_match("pkg-?", "pkg-a"));
-        assert!(glob_match("a*c*", "abcde"));
-        assert!(!glob_match("a*c", "abcd"));
-        assert!(!glob_match(".", "anything"));
-        assert!(globs_match(&["packages/*", "!packages/skip"], "packages/a"));
-        assert!(!globs_match(
-            &["packages/*", "!packages/skip"],
-            "packages/skip"
-        ));
-        assert!(!globs_match(&["!packages/skip"], "packages/a"));
-        let hostile = "*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b";
-        assert!(!segment_match(hostile, &"a".repeat(200)));
     }
 
     #[test]

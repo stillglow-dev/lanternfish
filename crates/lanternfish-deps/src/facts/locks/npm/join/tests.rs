@@ -851,6 +851,7 @@ fn a_walk_that_was_stopped_compares_nothing() {
                 name: None,
                 version: None,
                 in_full: true,
+                in_force: true,
                 declared: declared.to_vec(),
             };
             occurrence(&file, &[module], &Limits::DEFAULT, &caps).modules[0].state
@@ -861,4 +862,101 @@ fn a_walk_that_was_stopped_compares_nothing() {
             Some("declaration_not_compared")
         );
     }
+}
+
+/// A workspace with these globs, and packages in these folders, each with a
+/// lockfile of its own.
+fn members(globs: &[String], folders: &[String]) -> Joined {
+    let root = format!(r#"{{"name":"root","workspaces":{globs:?}}}"#);
+    let mut files = vec![
+        ("package.json".to_string(), root),
+        ("package-lock.json".to_string(), v3(&[r#""":{}"#])),
+    ];
+    for f in folders {
+        files.push((format!("{f}/package.json"), r#"{"name":"x"}"#.into()));
+        files.push((format!("{f}/package-lock.json"), v3(&[r#""":{}"#])));
+    }
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (&p[..], &t[..])).collect();
+    join(&files)
+}
+
+/// Globs of 31 levels, each to be tried at every one of the 60 levels of the
+/// packages. None names one.
+fn deep_globs(globs: usize, packages: usize) -> (Vec<String>, Vec<String>) {
+    let (glob, folder) = ("**/".to_string() + &"a/".repeat(30), "a/".repeat(60));
+    let globs = (0..globs).map(|i| format!("{glob}z{i}")).collect();
+    let folders = (0..packages).map(|i| format!("{folder}p{i}")).collect();
+    (globs, folders)
+}
+
+/// The search for the members of a workspace takes a counted number of
+/// steps. When they are used up, which lockfile is in force is not known.
+#[test]
+fn a_search_for_members_that_takes_too_long_is_said() {
+    use crate::globs::{MAX_STEPS, STEPS};
+    let state_of_last = |globs, packages| {
+        let (globs, folders) = deep_globs(globs, packages);
+        STEPS.set(0);
+        let got = members(&globs, &folders);
+        let last = format!("{}/package.json", folders.last().unwrap());
+        (got.state(&last), STEPS.get(), got)
+    };
+    let (state, steps, got) = state_of_last(4, 10);
+    assert_eq!(state, "read");
+    assert!(steps < 4 * 10 * 4000, "{steps}");
+    assert!(got.0.diagnostics.is_empty());
+    let (state, steps, got) = state_of_last(256, 100);
+    assert_eq!(state, NOT_COMPARED);
+    // Each search that is refused is one more step.
+    assert!(steps < MAX_STEPS + 1000, "{steps}");
+    let said = &got.0.diagnostics;
+    assert_eq!(said.len(), 1);
+    assert_eq!(said[0].provenance.path, "package.json");
+    assert_eq!(got.state("package.json"), "partial manifest_not_read");
+}
+
+/// A package that has no lockfile of its own is listed under the one above
+/// that can be in force for it.
+#[test]
+fn a_package_whose_workspace_is_not_known_is_listed_above() {
+    let (globs, folders) = deep_globs(256, 100);
+    let root = format!(r#"{{"workspaces":{globs:?}}}"#);
+    let mut files = vec![
+        ("package.json".to_string(), root),
+        ("package-lock.json".to_string(), v3(&[r#""":{}"#])),
+    ];
+    let package = |f: &String| (format!("{f}/package.json"), r#"{"name":"x"}"#.into());
+    files.extend(folders.iter().map(package));
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (&p[..], &t[..])).collect();
+    let got = join(&files);
+    let last = format!("{}/package.json", folders.last().unwrap());
+    assert_eq!(got.lockfile(&last), "package-lock.json");
+    assert_eq!(got.state(&last), NOT_COMPARED);
+}
+
+/// Workspaces in each other: each package is compared with those above it,
+/// and the length of its path does not count again for each.
+#[test]
+fn workspaces_in_each_other_take_one_step_each() {
+    let steps = |n: usize| {
+        let files: Vec<(String, &str)> = (0..n)
+            .map(|i| ("a/".repeat(i) + "package.json", r#"{"workspaces":["z"]}"#))
+            .collect();
+        let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (&p[..], *t)).collect();
+        crate::globs::STEPS.set(0);
+        join(&files);
+        crate::globs::STEPS.get()
+    };
+    // One for each file that can name members, and one more for the parent,
+    // from which the path is as long as the glob.
+    assert_eq!(steps(100), 2 * (100 * 99 / 2) + 99);
+}
+
+/// A glob counts however many folders it has.
+#[test]
+fn a_glob_with_many_levels_names_members() {
+    let folder = ["a"; 100].join("/");
+    let got = members(&["a/*/".repeat(50)], std::slice::from_ref(&folder));
+    let manifest = format!("{folder}/package.json");
+    assert_eq!(got.lockfile(&manifest), "package-lock.json");
 }
