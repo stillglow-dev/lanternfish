@@ -815,6 +815,33 @@ mod tests {
         assert!(run(23).is_none());
     }
 
+    /// [`MAX_LIVE`] on its own. The last commit is a merge of two parents
+    /// without the file: it ends every interval and its row has no ranges,
+    /// so [`MAX_KEPT`] never counts one.
+    #[test]
+    fn live_intervals_are_capped_when_no_row_keeps_them() {
+        let run = |levels: u32| {
+            let (a, b) = ("e".repeat(40), "f".repeat(40));
+            let graph = diamonds(levels, 1);
+            let graph = format!("{} {a} {b}\n{a}\n{b}\n", graph.trim_end());
+            let g = Graph::parse(graph.as_bytes()).unwrap();
+            walk(&g, 1, 1, |i| {
+                Some(match u32::try_from(i).unwrap() {
+                    i if i >= 4 * levels => EdgeDiff::Added,
+                    i if i % 4 == 1 => EdgeDiff::Hunks(vec![h(1, 2 << (i / 4), 0, 0)]),
+                    _ => EdgeDiff::Same,
+                })
+            })
+        };
+        // Exactly the cap, then twice it.
+        let levels = MAX_LIVE.ilog2();
+        assert_eq!(1 << levels, MAX_LIVE);
+        let rows = run(levels).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].ranges.is_empty());
+        assert!(run(levels + 1).is_none());
+    }
+
     /// The ranges the rows keep are capped too. Ten diamonds make 1024 live
     /// intervals, far below [`MAX_LIVE`], and each commit below them changes
     /// every one: a row of 1024 ranges per commit.

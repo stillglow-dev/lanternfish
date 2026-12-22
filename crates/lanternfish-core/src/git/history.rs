@@ -3108,6 +3108,47 @@ mod tests {
         assert_ne!(walk.merge_sides(), Some(MergeSides::None));
     }
 
+    /// An error after the walk itself has succeeded leaves `log -L`'s rows
+    /// as they were, ranges included. The history is that of
+    /// `walk_gives_its_ranges_to_the_rows_of_log_l`, so the walk has another
+    /// range for `c2`. Here the ancestry proof fails, then the reading of
+    /// the added commit.
+    #[test]
+    fn a_failed_walk_changes_no_row_of_log_l() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = |l: &str| l.bytes().flat_map(|b| [b, b'\n']).collect::<Vec<u8>>();
+        let commits: [(&[usize], Vec<u8>); 5] = [
+            (&[], f("abcdef")),
+            (&[1], f("aBcdEf")),
+            (&[2], f("aJf")),
+            (&[2], f("aJcdEf")),
+            (&[4, 3], f("aJcdEf")),
+        ];
+        let (git_dir, ids) = mirror_of(dir.path(), &commits);
+        let new = || HistoryWalker::new(&git_dir, Limits::new(Duration::from_secs(60), 1 << 26));
+        // `log -L`'s rows: its page when the walk's diffs fail.
+        let git = git_that(dir.path(), "--always", "exit 1");
+        let w = new().with_git_binary(&git);
+        let before = w.line_walk(&ids[4], b"f", 2, 2, 10).unwrap().rows;
+        assert_eq!(before.len(), 3);
+        let add = |w: &HistoryWalker, rows: &mut Vec<LineHistoryRow>| {
+            w.add_every_parent(HashAlgo::Sha1, &ids[4], b"f", (2, 2), rows, 10)
+        };
+        let mut rows = before.clone();
+        assert_eq!(add(&new(), &mut rows), Ok(1));
+        assert_ne!(
+            rows[..3],
+            before[..],
+            "no teeth: the walk has the same ranges"
+        );
+        for flag in ["--batch-check", "--batch"] {
+            let git = git_that(dir.path(), flag, "exit 1");
+            let mut rows = before.clone();
+            assert!(add(&new().with_git_binary(&git), &mut rows).is_err());
+            assert_eq!(rows, before, "{flag}");
+        }
+    }
+
     /// The walk has a time limit of its own. Past it the answer is
     /// `log -L`'s rows and a disclosed shortfall, long before the request's
     /// deadline. The limit never goes past that deadline.

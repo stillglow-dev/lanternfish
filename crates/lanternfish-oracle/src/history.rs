@@ -698,23 +698,7 @@ impl HistoryOracle {
         if start == 0 || end < start {
             bail!("bad range {start}..={end}");
         }
-        let out = self.git(
-            &[],
-            os(&[
-                "rev-list",
-                "--topo-order",
-                "--parents",
-                "--stdin",
-                "--end-of-options",
-            ]),
-            Some(&stdin_ids(&[tip], self.algo)?),
-        )?;
-        let mut order = Vec::new();
-        for line in String::from_utf8(out)?.lines() {
-            let mut f = line.split(' ').map(str::to_owned);
-            let id = f.next().ok_or_else(|| anyhow!("empty rev-list line"))?;
-            order.push((id, f.collect::<Vec<_>>()));
-        }
+        let order = self.children_first(tip)?;
         let mut sets: std::collections::HashMap<String, BTreeSet<u32>> = Default::default();
         sets.insert(tip.to_owned(), (start..=end).collect());
         let mut res = OLineHistory::default();
@@ -763,6 +747,79 @@ impl HistoryOracle {
                 }
                 _ => {
                     res.merges_one_side.insert(id.clone());
+                }
+            }
+        }
+        Ok(res)
+    }
+
+    /// Every commit of `tip`'s history with its parents, children first.
+    fn children_first(&self, tip: &str) -> Result<Vec<(String, Vec<String>)>> {
+        let out = self.git(
+            &[],
+            os(&[
+                "rev-list",
+                "--topo-order",
+                "--parents",
+                "--stdin",
+                "--end-of-options",
+            ]),
+            Some(&stdin_ids(&[tip], self.algo)?),
+        )?;
+        let mut order = Vec::new();
+        for line in String::from_utf8(out)?.lines() {
+            let mut f = line.split(' ').map(str::to_owned);
+            let id = f.next().ok_or_else(|| anyhow!("empty rev-list line"))?;
+            order.push((id, f.collect::<Vec<_>>()));
+        }
+        Ok(order)
+    }
+
+    /// The one kind of commit O5 lists and O6 does not, by construction:
+    /// two sides bring neighbouring lines of the range to a commit that
+    /// only deleted what stood between them. O5 carries the union of the
+    /// sides, which holds both lines, so the deletion touches it; on each
+    /// path alone one of the two is missing. This walk carries the line set
+    /// of every single path apart, and returns the commits with one parent
+    /// whose diff touches the union of those sets and none of them. A hunk
+    /// with lines of its own that touches a union touches one of its sets,
+    /// so only pure deletions can qualify. A commit that is reached only
+    /// through the lines such a deletion removed is not returned: no path's
+    /// set has them. There are at most as many sets as paths, so ask only
+    /// where [`Self::line_history_paths`] answers.
+    pub fn line_history_between_sides(
+        &self,
+        tip: &str,
+        path: &[u8],
+        start: u32,
+        end: u32,
+    ) -> Result<BTreeSet<String>> {
+        if start == 0 || end < start {
+            bail!("bad range {start}..={end}");
+        }
+        type Sets = BTreeSet<BTreeSet<u32>>;
+        let mut sets: std::collections::HashMap<String, Sets> = Default::default();
+        sets.insert(tip.to_owned(), Sets::from([(start..=end).collect()]));
+        let mut res = BTreeSet::new();
+        for (id, parents) in self.children_first(tip)? {
+            let Some(alone) = sets.remove(&id) else {
+                continue;
+            };
+            for p in &parents {
+                let Some(hunks) = self.hunks(p, &id, path)? else {
+                    continue;
+                };
+                let mut touched = false;
+                for set in &alone {
+                    let (t, mapped) = map_lines(set, &hunks);
+                    touched |= t;
+                    if !mapped.is_empty() {
+                        sets.entry(p.clone()).or_default().insert(mapped);
+                    }
+                }
+                let union: BTreeSet<u32> = alone.iter().flatten().copied().collect();
+                if parents.len() == 1 && !touched && map_lines(&union, &hunks).0 {
+                    res.insert(id.clone());
                 }
             }
         }
@@ -854,7 +911,7 @@ impl HistoryOracle {
     /// ranges, while each path here carries its own. A pure deletion that
     /// falls between two lines of the range touches it only when both lines
     /// are in one set, so it can touch the union and no single path's
-    /// range. `None` when there are more than `max_paths` paths.
+    /// range ([`Self::line_history_between_sides`]). `None` when there are more than `max_paths` paths.
     pub fn line_history_paths(
         &self,
         tip: &str,

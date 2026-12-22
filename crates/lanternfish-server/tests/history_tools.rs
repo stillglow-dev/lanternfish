@@ -1849,6 +1849,11 @@ fn shape_generated(g: &Mini, seed: u64) -> LineCase {
 /// The seeds of the generated cases (see [`gen_mode`]).
 const ORACLE_SEEDS: std::ops::Range<u64> = 0..100;
 
+/// Seeds outside [`ORACLE_SEEDS`] that once showed a difference. 1084: two
+/// sides bring neighbouring lines of the range to one commit, `c2`, which
+/// only deletes the lines between them.
+const PINNED_SEEDS: [u64; 1] = [1084];
+
 /// What the product listed for a range, every page followed.
 struct LinePages {
     commits: BTreeSet<String>,
@@ -1915,7 +1920,7 @@ fn oracle_cases(mut each: impl FnMut(&str, Option<GenMode>, &Mini, &LineCase)) {
         let sh = build(&g);
         each(name, None, &g, &sh);
     }
-    for seed in ORACLE_SEEDS {
+    for seed in ORACLE_SEEDS.chain(PINNED_SEEDS) {
         let g = Mini::new();
         let sh = shape_generated(&g, seed);
         each(&format!("seed {seed}"), Some(gen_mode(seed)), &g, &sh);
@@ -2081,11 +2086,80 @@ fn line_history_oracle_agrees_with_git() {
     );
 }
 
+/// How O5 and O6 differ, or `None`. `between` is what O5 lists and O6 does
+/// not by construction (`line_history_between_sides`): O5 must list all of
+/// it, and nothing else that O6 lacks. A merge has no such exception.
+fn oracles_differ(
+    sh: &LineCase,
+    o5: &lanternfish_oracle::history::OLineHistory,
+    o6: &lanternfish_oracle::history::OLineHistory,
+    between: &BTreeSet<String>,
+) -> Option<String> {
+    let want: BTreeSet<String> = o6.commits.union(between).cloned().collect();
+    (o5.commits != want || o5.merges_changed != o6.merges_changed).then(|| {
+        format!(
+            "O5 {:?} {:?}, O6 {:?} {:?}, deletions between sides {:?}",
+            names(sh, &o5.commits),
+            names(sh, &o5.merges_changed),
+            names(sh, &o6.commits),
+            names(sh, &o6.merges_changed),
+            names(sh, between)
+        )
+    })
+}
+
+/// The exception of [`oracles_differ`] on the case that needs it, seed
+/// 1084: it is `c2` alone, whose diff has only deletions, and it hides no
+/// other difference. Any other commit added to O5, any commit taken from
+/// it (`c2` too), and any merge added is still a difference.
+#[test]
+fn line_history_oracles_differ_only_by_a_deletion_between_sides() {
+    let g = Mini::new();
+    let sh = shape_generated(&g, 1084);
+    let hx = lanternfish_oracle::history::HistoryOracle::new(&g.git_dir, HashAlgo::Sha1);
+    let (path, s, e) = (sh.path.as_bytes(), sh.start, sh.end);
+    let o5 = oracle_of(&g, &sh);
+    let o6 = hx
+        .line_history_paths(&sh.tip, path, s, e, 4096)
+        .unwrap()
+        .unwrap();
+    let between = hx.line_history_between_sides(&sh.tip, path, s, e).unwrap();
+    assert_eq!(names(&sh, &between), ["c2"]);
+    let c2 = between.first().unwrap();
+    assert!(!o6.commits.contains(c2));
+    let diff = g.piped(
+        &["diff-tree", "-p", "-U0", &format!("{c2}^"), c2, "--", "f"],
+        b"",
+    );
+    let hunks: Vec<_> = diff.lines().filter(|l| l.starts_with("@@")).collect();
+    assert!(!hunks.is_empty());
+    assert!(hunks.iter().all(|h| h.contains(",0 @@")), "{hunks:?}");
+
+    assert_eq!(oracles_differ(&sh, &o5, &o6, &between), None);
+    assert!(oracles_differ(&sh, &o5, &o6, &BTreeSet::new()).is_some());
+    let mut others = 0;
+    for (name, id) in &sh.ids {
+        let mut o = o5.clone();
+        if !o.commits.remove(id) {
+            o.commits.insert(id.clone());
+            others += 1;
+        }
+        assert!(oracles_differ(&sh, &o, &o6, &between).is_some(), "{name}");
+        let mut o = o5.clone();
+        if !o.merges_changed.remove(id) {
+            o.merges_changed.insert(id.clone());
+        }
+        assert!(oracles_differ(&sh, &o, &o6, &between).is_some(), "{name}");
+    }
+    assert!(others >= 3, "only {others} commits outside O5");
+}
+
 /// R156 stage 2: the two line-history oracles agree. O6 lets git map the
 /// range itself (plain `log -L` along every root path, each merge grafted
 /// to one parent), so it shares no line arithmetic with O5 or with the
 /// product's walk, which is O5's method in other data structures. Equal
-/// commits and changed merges on every case; a case with too many paths for
+/// commits and changed merges on every case, but for the deletions between
+/// two sides that O5 lists by its union rule ([`oracles_differ`]); a case with too many paths for
 /// O6 is counted and must stay rare.
 #[test]
 fn line_history_oracles_agree() {
@@ -2103,14 +2177,14 @@ fn line_history_oracles_agree() {
             return;
         };
         n += 1;
-        if o6.commits != o5.commits || o6.merges_changed != o5.merges_changed {
-            bad.push(format!(
-                "{name}: O5 {:?} {:?}, O6 {:?} {:?}",
-                names(sh, &o5.commits),
-                names(sh, &o5.merges_changed),
-                names(sh, &o6.commits),
-                names(sh, &o6.merges_changed)
-            ));
+        let between = hx
+            .line_history_between_sides(&sh.tip, sh.path.as_bytes(), sh.start, sh.end)
+            .unwrap();
+        if !between.is_empty() {
+            println!("{name}: deletions between sides {:?}", names(sh, &between));
+        }
+        if let Some(d) = oracles_differ(sh, &o5, &o6, &between) {
+            bad.push(format!("{name}: {d}"));
         }
         if !o5.merges_one_side.is_empty() {
             paths_wider += 1;
