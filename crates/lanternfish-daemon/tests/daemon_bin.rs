@@ -1093,6 +1093,84 @@ fn deps_builds_fail_alone() {
     assert!(status.success(), "{status:?}");
 }
 
+/// `check-config` runs before every `run`: a disk that is under the floor
+/// only for what `run` removes at its start is not refused, and nothing is
+/// changed.
+#[test]
+fn check_config_counts_what_run_removes_as_free() {
+    const MIB: u64 = 1 << 20;
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let config = |deps: &str| {
+        let c = deps_config(dir.path(), "", deps);
+        let text = std::fs::read_to_string(&c).unwrap();
+        std::fs::write(&c, text.replace("disk_floor_gb = 0", "disk_floor_gb = 1")).unwrap();
+        c
+    };
+    let c = config("");
+    let deps = dir.path().join("data/deps");
+    std::fs::create_dir_all(dir.path().join("data/index")).unwrap();
+    std::fs::create_dir_all(deps.join("build")).unwrap();
+    common::private_data_dir(&c);
+    let write =
+        |f: &str, mib: u64| std::fs::write(deps.join(f), vec![1u8; (mib * MIB) as usize]).unwrap();
+    let check = |c: &Path, short_mib: u64| {
+        let out = Command::new(bin())
+            .args(["check-config", "--config"])
+            .arg(c)
+            .env("LANTERNFISH_TEST_DEPS", "1")
+            .env(
+                "LANTERNFISH_TEST_FREE_BYTES",
+                ((1 << 30) - short_mib * MIB).to_string(),
+            )
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        let ok = out.status.success();
+        assert!(ok || err.contains("below index.disk_floor_gb"), "{err}");
+        (ok, err)
+    };
+    assert!(!check(&c, 1).0, "nothing to remove");
+    write("build/out", 8);
+    let (ok, err) = check(&c, 7);
+    assert!(ok, "{err}");
+    let said = ["deps", "8 MiB", "`run` removes", "disk_floor_gb"];
+    assert!(said.iter().all(|s| err.contains(s)), "{err}");
+    assert!(!check(&c, 9).0, "not enough");
+    // Read only, down to the lock file that is not there.
+    assert_eq!(std::fs::read_dir(&deps).unwrap().count(), 1);
+    assert_eq!(
+        std::fs::read(deps.join("build/out")).unwrap().len(),
+        8 << 20
+    );
+
+    // What `run` leaves is not counted: a file with a second name, what is
+    // not the program's, all of it while a builder still writes.
+    std::fs::hard_link(deps.join("build/out"), dir.path().join("second")).unwrap();
+    assert!(!check(&c, 1).0, "a second name");
+    std::fs::remove_file(dir.path().join("second")).unwrap();
+    std::fs::rename(deps.join("build"), deps.join("theirs")).unwrap();
+    assert!(!check(&c, 1).0, "not the program's");
+    std::fs::rename(deps.join("theirs"), deps.join("build")).unwrap();
+    std::fs::write(deps.join("lock"), "").unwrap();
+    let held = std::fs::File::open(deps.join("lock")).unwrap();
+    held.try_lock().unwrap();
+    assert!(!check(&c, 1).0, "a builder writes");
+    drop(held);
+    assert!(check(&c, 1).0);
+
+    // With the setting on, the graph in use stays.
+    write("graph-1.db", 8);
+    let current = json!({
+        "file": "graph-1.db", "len": 8 * MIB, "blake3": "0".repeat(64), "id": "0".repeat(32),
+        "format": "f", "name_rule": "r", "input": "0".repeat(64),
+    });
+    std::fs::write(deps.join("CURRENT"), current.to_string()).unwrap();
+    assert!(check(&c, 12).0, "the setting off");
+    let on = config("[deps]\nenabled = true");
+    assert!(!check(&on, 12).0, "the setting on");
+    assert!(check(&on, 7).0);
+}
+
 /// With `[deps]` off, the index role removes the graph and what a killed
 /// build left, and nothing else differs. A process without the index role
 /// builds nothing and leaves `deps/` alone.

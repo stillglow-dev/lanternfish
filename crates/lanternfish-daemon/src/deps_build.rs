@@ -38,7 +38,8 @@
 
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,6 +49,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail, ensure};
 use lanternfish_core::{Manifest, SkipRules};
 use lanternfish_index::snapshot;
+use lanternfish_scm::secfile::Ids;
 use lanternfish_server::release_refs::{NameRule, RefClass, classify};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -374,6 +376,55 @@ pub(crate) fn remove_dir(dir: &Path) -> Result<()> {
 /// graph.
 fn sweep(dir: &Path, cur: Option<&Current>) -> Result<Vec<String>> {
     clear(dir, &kept(cur))
+}
+
+/// The bytes that the next `run` of the index role frees on the file system
+/// of `index_dir` at its start, by removing what is left in `deps/`. Only
+/// what is sure to go is counted; nothing is changed.
+pub fn bytes_run_removes(cfg: &Config) -> Result<u64> {
+    let (dir, euid) = (cfg.deps_dir(), Ids::current().euid);
+    let meta = std::fs::symlink_metadata(&dir)?;
+    let index = std::fs::metadata(cfg.index_dir())?;
+    if !meta.is_dir() || meta.uid() != euid || meta.dev() != index.dev() {
+        return Ok(0);
+    }
+    // Refused while a builder writes: nothing goes beneath it.
+    let _held = lock_build(&dir, false)?;
+    let cur = read_current(&dir);
+    let keep = match cfg.deps.enabled {
+        true => kept(cur.as_ref()),
+        false => vec![],
+    };
+    let mount = mount_id(&dir)?;
+    let ours = entries(&dir, &keep)?.0;
+    let bytes = ours.iter().map(|p| tree_bytes(p, euid, &mount));
+    Ok(bytes.map(|b| b.unwrap_or(0)).sum())
+}
+
+/// The bytes that go with `p`: of files with one name, in directories this
+/// user owns and on the same mount.
+fn tree_bytes(p: &Path, euid: u32, mount: &str) -> Result<u64> {
+    let m = std::fs::symlink_metadata(p)?;
+    if m.is_file() && m.nlink() == 1 {
+        return Ok(m.blocks() * 512);
+    }
+    let mut sum = 0;
+    if m.is_dir() && m.uid() == euid && mount_id(p)? == mount {
+        for e in std::fs::read_dir(p)? {
+            sum += tree_bytes(&e?.path(), euid, mount).unwrap_or(0);
+        }
+    }
+    Ok(sum)
+}
+
+/// What tells the mount of the directory `p` from others: its file system
+/// and, on Linux, the mount itself (one file system may be mounted twice).
+fn mount_id(p: &Path) -> Result<String> {
+    let f = File::open(p)?;
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", f.as_raw_fd()));
+    let info = info.unwrap_or_default();
+    let id = info.lines().find(|l| l.starts_with("mnt_id:"));
+    Ok(format!("{} {id:?}", f.metadata()?.dev()))
 }
 
 /// Sync a file or a directory.

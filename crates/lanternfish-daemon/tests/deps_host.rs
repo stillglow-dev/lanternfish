@@ -16,7 +16,7 @@ use lanternfish_core::{Engine, Manifest, RefEntry, fixtures};
 use lanternfish_daemon::config::Config;
 use lanternfish_daemon::deps_build::{
     BuildInput, CURRENT_FILE, Current, DepsStatus, GraphBuilder, Host, Outcome, Signal, Timing,
-    read_current, remove_unused, run_loop,
+    bytes_run_removes, read_current, remove_unused, run_loop,
 };
 use lanternfish_index::SpikeEngine;
 use lanternfish_index::refusal::{Artifact, RebuildReason};
@@ -1179,9 +1179,13 @@ fn what_cannot_be_removed_keeps_nothing_else() {
         assert!(st.unwrap().success());
         std::fs::remove_dir(&p).unwrap();
     }
-    // Deeper down too.
+    // Deeper down too. `check-config` does not count what is below a mount.
     fx.leave();
+    std::fs::write(elsewhere.join("x"), vec![1; 1 << 20]).unwrap();
+    std::fs::write(fx.dir().join("build/out"), vec![1; 2 << 20]).unwrap();
     common::bind(&elsewhere, &fx.dir().join("build/more"));
+    let bytes = bytes_run_removes(&config(&fx.root, "")).unwrap();
+    assert!((2 << 20..3 << 20).contains(&bytes), "{bytes}");
     assert!(matches!(fx.wake(&fx.host("")), Outcome::Failed(_)));
     assert!(!fx.dir().join("build/out").exists());
     assert!(elsewhere.join("x").exists());
