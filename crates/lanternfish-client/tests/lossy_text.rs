@@ -105,3 +105,51 @@ fn only_printed_text_is_noted() {
         );
     }
 }
+
+/// One page with one row of altered text, as the server marks it.
+fn altered_row(path: &str) -> serde_json::Value {
+    let mut r = row(path);
+    r["lines"] = serde_json::json!([[1, "x hit \u{FFFD}"]]);
+    r["text_lossy"] = serde_json::json!(true);
+    r
+}
+
+const ALTERED: &str = "bytes that are not valid UTF-8";
+
+/// `--json=envelope` prints whole pages: a marked row that is printed is
+/// noted on stderr, and stdout is the server's JSON, byte for byte.
+#[test]
+fn an_envelope_with_altered_text_is_noted_on_stderr() {
+    let mut context = altered_row("ctx");
+    context["lines"] = serde_json::json!([[1, "x hit"]]);
+    context["context"] = serde_json::json!([[2, "\u{FFFD}"]]);
+    let mut real = altered_row("real");
+    real.as_object_mut().unwrap().remove("text_lossy");
+    for (rows, args, noted) in [
+        (vec![altered_row("a")], &["hit"][..], true),
+        (vec![context], &["hit"], true),
+        // The character is the file's own.
+        (vec![real], &["hit"], false),
+        (vec![row("plain")], &["hit"], false),
+    ] {
+        let page = env(rows, true, None, vec![], None);
+        let args = [&["--json=envelope"], args].concat();
+        let (r, _, _) = run_script(vec![ok(page.clone())], false, &args);
+        assert_eq!(r.code, 0, "{}", r.err());
+        assert_eq!(r.out(), format!("{page}\n"));
+        let n = r.err().matches(ALTERED).count();
+        assert_eq!(n, usize::from(noted), "{page}: {}", r.err());
+    }
+    // A row the client's own filter left out is not printed.
+    let page = env(
+        vec![altered_row("a.md"), row("b.rs")],
+        true,
+        None,
+        vec![],
+        None,
+    );
+    let args = ["--json=envelope", "-g", "!*.md", "hit"];
+    let (r, _, _) = run_script(vec![ok(page)], false, &args);
+    assert!(!r.out().contains("a.md"), "{}", r.out());
+    assert!(!r.err().contains(ALTERED), "{}", r.err());
+}

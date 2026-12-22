@@ -121,9 +121,11 @@ impl Printer {
         }
     }
 
-    /// Print one page: `rows` are the page's rows the filters kept.
+    /// Print one page: `rows` are the page's rows the filters kept (an
+    /// envelope's `results` are exactly these).
     pub fn page(&mut self, page: &Value, rows: &[&Value], w: &mut Vec<u8>) {
         if self.s.json == Some(JsonForm::Envelope) {
+            self.text_lossy |= rows.iter().any(|r| altered_text(r));
             let _ = writeln!(w, "{}", jsonw::to_string(page));
             return;
         }
@@ -430,6 +432,18 @@ impl Printer {
         }
         n
     }
+}
+
+/// Whether a row the server marked `text_lossy` holds U+FFFD in any line it
+/// carries, matching or context.
+fn altered_text(row: &Value) -> bool {
+    row["text_lossy"] == true
+        && ["lines", "context"]
+            .iter()
+            .filter_map(|k| row[*k].as_array())
+            .flatten()
+            .filter_map(|l| l[1].as_str())
+            .any(|t| t.contains(char::REPLACEMENT_CHARACTER))
 }
 
 fn stats(searches: u64, with_match: u64, lines: u64, matches: u64) -> Value {
