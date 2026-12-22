@@ -1,4 +1,5 @@
-# Two jobs, chosen by input and independent of each other:
+# Two jobs that test, chosen by schedule or input and independent of each
+# other:
 #   gate   the merge gate on GitHub's amd64 Linux runners (2026-12-11). It
 #          runs the same scripts/gate.sh as the local gate, so a pass here is
 #          the same verdict on a second machine and a second architecture.
@@ -8,8 +9,23 @@
 #          off by default.
 #
 # One full gate takes about 83 minutes, so nothing here runs on push or
-# pull_request. Triggers: a weekly schedule (Sunday 06:17 UTC), which runs
-# both, and manual runs (Actions tab, or):
+# pull_request. Triggers: two schedules, and manual runs.
+#   Sunday 06:17 UTC   the gate.
+#   every day, 01:43, 07:43, 13:43 and 19:43 UTC
+#                      the macOS tests, on main. GitHub often has no Mac
+#                      free, and then cancels a job that has not run a step,
+#                      so they are tried several times a day. A short Linux
+#                      job, macos-needed, first asks the API what earlier
+#                      runs found on this commit of main:
+#                        every part passed   no Mac is asked for
+#                        a test failed       macos-needed fails, so the run
+#                                            is red; no Mac is asked for
+#                        else                all parts run
+#                      A failure stays until main moves or a manual run of
+#                      the same commit passes every part.
+# A macOS job without steps got no Mac: nothing was tested. A failed test is
+# a red step `tests`.
+# Manual runs (Actions tab, or):
 #   gh workflow run ci.yml --ref <branch>                            the gate
 #   gh workflow run ci.yml --ref <branch> -f macos=true              both
 #   gh workflow run ci.yml --ref <branch> -f full=false -f macos=true  macOS
@@ -21,6 +37,7 @@ name: gate (amd64)
 on:
   schedule:
     - cron: "17 6 * * 0"
+    - cron: "43 1,7,13,19 * * *"
   workflow_dispatch:
     inputs:
       full:
@@ -36,14 +53,16 @@ permissions:
   contents: read
 
 concurrency:
-  # A second run of the same choice replaces the first. A run of the gate
-  # and a run of the macOS tests do not stop each other.
-  group: gate-${{ github.ref }}-full-${{ inputs.full }}-macos-${{ inputs.macos }}
-  cancel-in-progress: true
+  # A second manual run of the same choice replaces the first. A run of the
+  # gate and a run of the macOS tests do not stop each other. A scheduled run
+  # is not stopped: the next one of its schedule waits, and then sees what it
+  # found.
+  group: gate-${{ github.ref }}-full-${{ inputs.full }}-macos-${{ inputs.macos }}-${{ github.event.schedule }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 jobs:
   gate:
-    if: ${{ github.event_name == 'schedule' || inputs.full }}
+    if: ${{ (github.event_name == 'schedule' && github.event.schedule == '17 6 * * 0') || inputs.full }}
     runs-on: ubuntu-latest
     timeout-minutes: 110
     env:
@@ -103,8 +122,53 @@ jobs:
           retention-days: 3
           if-no-files-found: warn
 
+  # Whether a daily run needs the Macs. A job of a matrix part counts as
+  # passed when it succeeded, and as failed when its step `tests` failed; one
+  # that got no Mac, or broke before that step, says nothing.
+  macos-needed:
+    if: ${{ github.event_name == 'schedule' && github.event.schedule != '17 6 * * 0' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      run: ${{ steps.ask.outputs.run }}
+    steps:
+      - name: did the macOS tests pass or fail on this commit of main already?
+        id: ask
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          api="repos/$GITHUB_REPOSITORY/actions"
+          ids="$(gh api --paginate "$api/workflows/ci.yml/runs?branch=main&head_sha=$GITHUB_SHA&per_page=100" --jq '.workflow_runs[].id')"
+          found=""
+          for id in $ids; do
+            found+="$(gh api --paginate "$api/runs/$id/jobs?filter=all&per_page=100" --jq '.jobs[]
+              | select(.name | startswith("macos ("))
+              | if .conclusion == "success" then "passed \(.name)"
+                elif any(.steps[]?; .name == "tests" and .conclusion == "failure") then "failed \(.name) \(.html_url)"
+                else empty end')"$'\n'
+          done
+          missing=""
+          for part in crates daemon server scripts; do
+            grep -qxF "passed macos ($part)" <<<"$found" || missing+=" $part"
+          done
+          if [ -z "$missing" ]; then
+            echo "every part passed on $GITHUB_SHA already"
+            echo "run=false" >>"$GITHUB_OUTPUT"
+          elif grep '^failed ' <<<"$found"; then
+            echo "::error::the macOS tests failed on $GITHUB_SHA in an earlier run; no new try"
+            exit 1
+          else
+            echo "not passed yet:$missing"
+            echo "run=true" >>"$GITHUB_OUTPUT"
+          fi
+
   macos:
-    if: ${{ github.event_name == 'schedule' || inputs.macos }}
+    needs: macos-needed
+    # !cancelled(): a manual run skips macos-needed and still runs this.
+    if: ${{ !cancelled() && ((github.event_name == 'schedule' && needs.macos-needed.outputs.run == 'true') || inputs.macos) }}
     strategy:
       fail-fast: false
       matrix:

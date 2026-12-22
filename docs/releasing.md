@@ -10,6 +10,7 @@ What a release holds, and how users check it, is in the operator guide (§1.1, "
 |---|---|---|---|
 | 0 | The release key is in `ops/release/allowed_signers` (once, and when it changes) | a commit | yes |
 | 1 | Set the version in `Cargo.toml` (`[workspace.package]`), commit, land on `main` | a commit | yes |
+| 1a | The macOS tests have passed on that commit | GitHub Actions or a Mac | yes (nothing checks it for you) |
 | 2 | Run the release workflow on that commit | GitHub Actions | started by hand, then automatic |
 | 3 | Download its artifact | your machine | yes |
 | 4 | `scripts/release-finish.sh`: verify, sign, fill and sign the installer, write the formula | your machine, with the key | yes (the key never leaves your machine) |
@@ -29,6 +30,17 @@ release@lanternfish.io namespaces="lanternfish-release,lanternfish-installer" ss
 ### 1. The version
 
 The tag is `v<version>`; the installer and the formula download from `https://github.com/stillglow-dev/lanternfish/releases/download/v<version>/`. The release commit must hold the key of step 0: `install.sh` embeds the keys of the release commit's `allowed_signers`.
+
+### 1a. The macOS tests
+
+Every release needs the macOS tests (`scripts/macos-tests.sh`) to have passed on its exact commit. No script and no job of the release workflow checks this, so check it before step 2. `ci.yml` tries them daily on `main`. To run them now, while `main` is at the release commit:
+
+```bash
+gh workflow run ci.yml --ref main -f full=false -f macos=true
+gh run list --workflow ci.yml --commit <release commit>
+```
+
+A green run alone is not the proof: a run of the gate skips the macOS jobs, and a daily run also skips them once they have passed. What counts is each of the four jobs `macos (<part>)` having succeeded on that commit, in one run or in several (`gh run view <run id>` lists them). A macOS job without steps got no Mac and tested nothing. When none comes, run `scripts/macos-tests.sh` on an Apple silicon Mac, from a clean checkout of the commit.
 
 ### 2. The workflow
 

@@ -4,8 +4,9 @@
 # script runs in a throwaway repository, with stand-ins for uname, cargo and
 # the Homebrew tools; the copy differs only in Homebrew's prefix and in one
 # more row in each of its two tables. The last
-# checks read the real tree: the names in the script and the job in
-# .github/workflows/ci.yml.
+# checks read the real tree: the names in the script, and when and how
+# .github/workflows/ci.yml runs it, its question to the API included (jq is
+# needed for that).
 set -uo pipefail
 export LC_ALL=C
 
@@ -274,6 +275,117 @@ else
 fi
 parts="$(sed -n 's/^PARTS="\(.*\)"$/\1/p' "$SCRIPT" | sed 's/ /, /g')"
 check "ci.yml runs every part" 0 0 "$(cat "$ROOT/.github/workflows/ci.yml")" "^        part: \[$parts\]\$"
+
+# ---- when ci.yml runs them
+CI="$ROOT/.github/workflows/ci.yml"
+job() { awk -v want="  $1:" '/^  [A-Za-z0-9_-]+:$/ { in_job = ($0 == want) } /^[^ #]/ { in_job = 0 } in_job' "$CI"; }
+weekly="17 6 * * 0"
+daily="43 1,7,13,19 * * *"
+check "the gate stays weekly, the macOS tests are tried several times a day" 0 0 \
+  "$(sed -n 's/^    - cron: "\(.*\)"$/\1/p' "$CI" | tr '\n' '|')" "^17 6 \* \* 0|43 1,7,13,19 \* \* \*|\$"
+gate_job="$(job gate)"
+needed="$(job macos-needed)"
+macos="$(job macos)"
+check "... the gate on the weekly one only" 0 0 "$gate_job" \
+  "^    if: \${{ (github.event_name == 'schedule' && github.event.schedule == '$(sed 's/\*/\\*/g' <<<"$weekly")') || inputs.full }}\$"
+check "... the question on the daily ones only" 0 0 "$needed" \
+  "^    if: \${{ github.event_name == 'schedule' && github.event.schedule != '$(sed 's/\*/\\*/g' <<<"$weekly")' }}\$"
+check "... and the Macs after it, or by hand" 0 0 "$macos" \
+  "^    if: \${{ !cancelled() && ((github.event_name == 'schedule' && needs.macos-needed.outputs.run == 'true') || inputs.macos) }}\$"
+check "... which waits for it" 0 0 "$macos" '^    needs: macos-needed$'
+check "the step the question reads is the tests" 0 0 "$macos" '^      - name: tests$'
+check "actions: read is all the question may do" 0 0 \
+  "$(sed -n '/^    permissions:$/,/^    [a-z-]*:$/p' <<<"$needed" | sed '1d;$d')" '^      actions: read$'
+check "... and no other job or the workflow has it" 0 0 "$(grep -c '^ *actions:' "$CI")" '^1$'
+check "a scheduled run is not stopped by a later one" 0 0 "$(cat "$CI")" \
+  "^  cancel-in-progress: \${{ github.event_name != 'schedule' }}\$"
+check "... and the weekly and the daily ones do not wait for each other" 0 0 "$(cat "$CI")" \
+  '^  group: .*-\${{ github.event.schedule }}$'
+
+# ---- the question itself, against a stand-in gh that answers from files and
+# applies the step's own --jq filter.
+ask="$(awk '/^        run: \|$/ { on = 1; next } on && /^          / { print substr($0, 11); next } on && !/^$/ { exit }' <<<"$needed")"
+check "the step's script is found" 0 0 "$ask" 'gh api'
+mkdir -p "$TMP/gh" "$TMP/api"
+cat >"$TMP/gh/gh" <<'STUB'
+#!/bin/bash
+[ "$1 $2 $4" = "api --paginate --jq" ] || { echo "gh: unexpected: $*" >&2; exit 64; }
+case "$3" in
+  "repos/o/r/actions/workflows/ci.yml/runs?branch=main&head_sha=abc123&per_page=100") f=runs ;;
+  "repos/o/r/actions/runs/"*"/jobs?filter=all&per_page=100") f="${3#repos/o/r/actions/runs/}"; f="${f%%/*}" ;;
+  *) echo "gh: unexpected: $3" >&2; exit 64 ;;
+esac
+[ -f "$API/$f.json" ] || { echo "gh: HTTP 502" >&2; exit 1; }
+exec jq -r "$5" "$API/$f.json"
+STUB
+chmod 755 "$TMP/gh/gh"
+runs() { # ids of the runs on the commit; no jobs yet
+  rm -f "$TMP"/api/*.json
+  local IFS=,
+  echo "{\"workflow_runs\":[$(for i in $*; do printf '{"id":%s},' "$i"; done | sed 's/,$//')]}" >"$TMP/api/runs.json"
+}
+# A job as the API gives it: part, the job's conclusion, the conclusion of its
+# tests step (none: no Mac came, and the job has no steps).
+j() {
+  local steps=""
+  [ -z "${3:-}" ] || steps="{\"name\":\"runner facts\",\"conclusion\":\"success\"},{\"name\":\"tests\",\"conclusion\":\"$3\"}"
+  printf '{"name":"macos (%s)","conclusion":"%s","html_url":"https://example.invalid/%s","steps":[%s]}' "$1" "$2" "$1" "$steps"
+}
+jobs_of() { # run id, jobs
+  local id="$1" IFS=,
+  shift
+  echo "{\"jobs\":[{\"name\":\"gate\",\"conclusion\":\"failure\",\"steps\":[{\"name\":\"tests\",\"conclusion\":\"failure\"}]}${*:+,$*}]}" >"$TMP/api/$id.json"
+}
+asked() { # sets out, rc and answer
+  : >"$TMP/output"
+  out="$(PATH="$TMP/gh:$PATH" API="$TMP/api" GITHUB_REPOSITORY=o/r GITHUB_SHA=abc123 GITHUB_OUTPUT="$TMP/output" \
+    /bin/bash --noprofile --norc -eo pipefail -c "$ask" 2>&1)"
+  rc=$?
+  answer="$(cat "$TMP/output")"
+}
+passed() { j "$1" success success; }
+all=""
+for p in $(sed -n 's/^PARTS="\(.*\)"$/\1/p' "$SCRIPT"); do all="$all${all:+,}$(passed "$p")"; done
+
+runs
+asked
+check "no earlier run: the Macs are asked for" 0 "$rc" "$answer" '^run=true$'
+runs 1
+jobs_of 1 "$all"
+asked
+check "every part passed: they are not" 0 "$rc" "$answer" '^run=false$'
+runs 1 2
+jobs_of 1 "$(passed crates)" "$(passed daemon)" "$(j server cancelled)" "$(j scripts cancelled)"
+jobs_of 2 "$(j crates cancelled)" "$(j daemon cancelled)" "$(passed server)" "$(passed scripts)"
+asked
+check "... also when the parts passed in different runs" 0 "$rc" "$answer" '^run=false$'
+for missing in crates daemon server scripts; do
+  runs 1
+  jobs_of 1 "$(sed "s/macos ($missing)/macos (other)/" <<<"$all")"
+  asked
+  check "without $missing they are asked for" 0 "$rc" "$answer" '^run=true$'
+done
+runs 1
+jobs_of 1 "$(j crates cancelled)" "$(j daemon cancelled)" "$(j server cancelled)" "$(j scripts cancelled)"
+asked
+check "no Mac came: asked again" 0 "$rc" "$answer" '^run=true$'
+jobs_of 1 '{"name":"macos (crates)","conclusion":"failure","steps":[{"name":"brew","conclusion":"failure"},{"name":"tests","conclusion":"skipped"}]}'
+asked
+check "a Mac that never reached the tests: asked again" 0 "$rc" "$answer" '^run=true$'
+jobs_of 1 "$(passed crates)" "$(j daemon failure failure)"
+asked
+check "a test failed: the question fails" 1 "$rc" "$out" '::error::.*failed'
+check "... and names the job" 1 "$rc" "$out" 'macos (daemon) https://example.invalid/daemon'
+lacks "... without asking for Macs" "$answer" 'run=true'
+runs 1 2
+jobs_of 1 "$(j daemon failure failure)"
+jobs_of 2 "$all"
+asked
+check "a part that failed and then passed has passed" 0 "$rc" "$answer" '^run=false$'
+runs 1
+asked
+check "an API that does not answer is not a pass" 1 "$rc" "$out" 'HTTP 502'
+lacks "... and gives no answer" "$answer" 'run='
 
 if [ "$FAILS" -ne 0 ]; then
   echo "$FAILS check(s) failed"
