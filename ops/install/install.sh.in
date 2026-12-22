@@ -287,6 +287,10 @@ EOF
   trap 'lf_interrupted INT 130' INT
   trap 'lf_interrupted TERM 143' TERM
   trap 'lf_interrupted HUP 129' HUP
+  # The reader of the output has ended: only noted here (see lf_closed). A
+  # shell also writes there that a signal ended docker, and runs the trap
+  # for PIPE before the one for TERM: an exit here would hide the TERM.
+  trap 'lf_pipe=1' PIPE
   lf_tmp=$(mktemp -d "${TMPDIR:-/tmp}/lanternfish-install.XXXXXXXX") ||
     lf_die "could not make a temporary directory"
   [ -d "$lf_tmp" ] && [ ! -L "$lf_tmp" ] || lf_die "temporary directory is not a directory: $lf_tmp"
@@ -418,7 +422,10 @@ lanternfish-quickstart"
   fi
 }
 
-lf_say() { printf 'lanternfish-install: %s\n' "$*"; }
+lf_say() { printf 'lanternfish-install: %s\n' "$*"; lf_closed; }
+# After a message: when it could not be written because the reader of the
+# output has ended (install.sh | head), the script stops, and cleans up.
+lf_closed() { [ "${lf_pipe:-0}" = 0 ] || lf_interrupted PIPE 141; }
 lf_die() {
   lf_m="$*"
   # A failure once the image build has started: what it built is removed
@@ -432,6 +439,7 @@ lf_die() {
     [ -z "$lf_stays" ] || lf_m="${lf_m%.}. $lf_stays"
   fi
   printf 'lanternfish-install: error: %s\n' "$lf_m" >&2
+  lf_closed
   lf_btag='' lf_in_build=0 lf_built=0
   exit 1
 }
@@ -1481,8 +1489,8 @@ lf_in_place() {
   done | awk 'NR > 1 { printf "; " } { printf "%s", $0 }'
 }
 
-# A signal (name, exit status: 130 INT, 143 TERM, 129 HUP): noted, and
-# the script exits; the cleanup (the EXIT trap) stops what docker runs for
+# A signal (name, exit status: 130 INT, 143 TERM, 129 HUP, 141 PIPE): noted,
+# and the script exits; the cleanup (the EXIT trap) stops what docker runs for
 # it, waits for that to end, and says what is in place at this point, and
 # only that. In the EXIT trap, not here: bash runs no trap for a signal
 # while that signal's own trap runs, and a second signal must be able to
@@ -1661,6 +1669,10 @@ lf_cleanup() {
   # ignored by every docker call below too. Those calls end within
   # lf_dk_cap seconds (see lf_dk), or at a signal to the process group.
   trap 'lf_hurry=1' INT TERM HUP
+  # The output may be gone (a Ctrl-C also ends the tee it goes to): a
+  # message that cannot be written is lost, and the cleanup goes on.
+  trap ':' PIPE
+  lf_pipe=0
   [ -z "${lf_tmp:-}" ] || [ ! -d "$lf_tmp" ] || lf_dk_cap=20
   lf_stop_bg
   # The check of the folder (lf_check_shared), stopped by a signal: its
@@ -2054,6 +2066,7 @@ lf_run_up() {
     lf_stays=''
     [ "${lf_built:-0}" != 1 ] || lf_stays
     printf 'lanternfish-install: error: the quick start did not start (exit %s; its message is above). Everything is installed: fix what it says, then run: lanternfish-quickstart %s (or this installer again)%s\n' "$lf_rc" "$lf_up_args" "${lf_stays:+. $lf_stays}" >&2
+    lf_closed
     exit "$lf_rc"
   fi
 }

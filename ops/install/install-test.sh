@@ -787,6 +787,26 @@ fill() { # SCENARIO VERSION [more fill args]: writes $TMP/s/SCENARIO.sh
 REPOS="$TMP/repos"
 mkdir -p "$REPOS/demo/.git"
 
+# pty.py FILE CMD...: CMD in a terminal of its own, which is closed once
+# FILE is there; its output until then, and its exit status
+cat >"$TMP/pty.py" <<'EOF'
+import os, pty, select, signal, sys
+pid, fd = pty.fork()
+if pid == 0:
+    for s in ("SIGPIPE", "SIGXFSZ"):
+        signal.signal(getattr(signal, s), signal.SIG_DFL)
+    os.execvp(sys.argv[2], sys.argv[2:])
+while not os.path.exists(sys.argv[1]):
+    if select.select([fd], [], [], 0.05)[0]:
+        try:
+            os.write(1, os.read(fd, 65536))
+        except OSError:
+            break
+os.close(fd)
+st = os.waitpid(pid, 0)[1]
+sys.exit(128 + os.WTERMSIG(st) if os.WIFSIGNALED(st) else os.WEXITSTATUS(st))
+EOF
+
 out="" rc=0 H=""
 HN=0
 XENV=()
@@ -2095,15 +2115,17 @@ b"
   # bgi SCRIPT TO [FD_X=Y...]: starts the script's --try in the background
   # (its process id in n); TO: alone, or group (a job of its own); sgn SIG
   # sends to what TO says; await COND...: until it holds, 30 s at most
+  # (outf: where its output goes; via: a command it is run through)
+  local outf="$TMP/int.out" via=()
   bgi() {
     local s="$1"
     bgto="$2"
     shift 2
     newhome; fdenv "$@"; : >"$TMP/docker.log"
     [ "$bgto" = alone ] || set -m
-    (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
+    (cd "$TMP/cwd" && exec "${DFL[@]}" ${via[@]+"${via[@]}"} env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
       CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/$s.sh" --try "$REPOS" --port "$FREE" \
-      >"$TMP/int.out" 2>&1 </dev/null) &
+      >"$outf" 2>&1 </dev/null) &
     n=$!
     set +m
   }
@@ -2219,6 +2241,58 @@ b"
       "$([ "$rc" = 143 ] && [ -z "$(ls -A "$TMP/t")" ] && [ -z "$(find "$H" -name '.staging.*')" ]; echo $?)"
     rm -rf "$TMP/t"/lanternfish-*
   done
+  # --- the output is gone when the signal comes: the cleanup is done all
+  # the same, and the exit status is the signal's. KIND SIG: pipe (its
+  # reader has ended, as tee does at a Ctrl-C), full (a full disk; where
+  # there is a /dev/full), tty (the terminal is closed, which sends the HUP)
+  [ -p "$TMP/fifo" ] || mkfifo "$TMP/fifo"
+  gone_start() { # KIND FD_X=Y...: starts it with that output
+    local kind="$1"
+    shift
+    rm -f "$TMP/int.out" "$TMP/hangup"
+    outf="$TMP/int.out" via=()
+    case "$kind" in
+      pipe) cat "$TMP/fifo" >"$TMP/int.out" & r=$!; outf="$TMP/fifo" ;;
+      full) outf=/dev/full ;;
+      tty) via=(python3 -I "$TMP/pty.py" "$TMP/hangup") ;;
+    esac
+    bgi good group "$@"
+  }
+  noreader() { kill -KILL "$r" 2>/dev/null || true; wait "$r" 2>/dev/null || true; }
+  local r
+  for x in "pipe INT 130" "pipe TERM 143" "pipe HUP 129" "full TERM 143" "tty HUP 129"; do
+    read -r k s w <<<"$x"
+    [ "$k" != full ] || [ -c /dev/full ] || { echo "skip [$SH] $k: no /dev/full here"; continue; }
+    for g in building:FD_BUILD_SLEEP=30 running:FD_RUN_SLEEP=30 held:FD_HOLD=ask; do
+      gone_start "$k" "${g#*:}"
+      await test -e "$(E)/${g%%:*}" || true
+      sleep 0.3
+      case "$k" in
+        pipe) noreader; sgn "$s" ;;
+        full) sgn "$s" ;;
+        tty) : >"$TMP/hangup"; sleep 0.5 ;;
+      esac
+      : >"$(E)/release"
+      wait "$n" && rc=0 || rc=$?
+      truth "[$SH] output gone ($k), $s, ${g%%:*}: exit $rc (wanted $w)" "$([ -e "$(E)/${g%%:*}" ] && [ "$rc" = "$w" ]; echo $?)"
+      truth "[$SH] ... no temporary directory left, no image under the temporary name, no container, nothing installed" \
+        "$([ -z "$(ls -A "$TMP/t")" ] && notry && nothing && { [ "${g%%:*}" = held ] || nobuilt; } && { [ "${g%%:*}" != running ] || grep -q '^rm -f lf-try-check-' "$TMP/docker.log"; }; echo $?)"
+      truth "[$SH] ... and the output was gone (no last message)" "$(! grep -qs interrupted "$TMP/int.out"; echo $?)"
+      [ ! -e "$(E)/plugin" ] || kill -KILL "$(cat "$(E)/plugin")" 2>/dev/null || true
+      rm -rf "$TMP/t"/lanternfish-*
+    done
+  done
+  # no signal, the reader of the output ends (install.sh | head): it ends at
+  # its next message, as any program does, and leaves nothing half done
+  gone_start pipe FD_HOLD=ask
+  await test -e "$(E)/held" || true
+  noreader
+  : >"$(E)/release"
+  wait "$n" && rc=0 || rc=$?
+  truth "[$SH] the reader of the output ends, no signal: exit $rc (wanted 141), no temporary directory or name left" \
+    "$([ -e "$(E)/held" ] && [ "$rc" = 141 ] && [ -z "$(ls -A "$TMP/t")" ] && notry && nothing; echo $?)"
+  rm -rf "$TMP/t"/lanternfish-*
+  outf="$TMP/int.out" via=()
   # a signal to the installer alone during the check of DIR, after the
   # pull (which left its status): the check's docker is stopped and waited for
   newhome; fdenv FD_RUN_SLEEP=30; : >"$TMP/docker.log"
