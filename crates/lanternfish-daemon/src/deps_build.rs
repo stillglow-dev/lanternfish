@@ -1,9 +1,12 @@
 //! The background build of the dependency graph: when a build is due, one
 //! build at a time, and the files it leaves in `data_dir/deps/`.
 //!
-//! A build is due when there is no usable graph, or when the graph was
-//! built from other input ([`input_digest`]). An error or a panic in a
-//! builder is a failed build, which leaves the last graph as it is.
+//! The index role's process runs [`run_loop`] on a thread of its own when
+//! `[deps] enabled` is on. It wakes at start and after each published
+//! generation ([`Signal::published`]) and builds when there is no usable
+//! graph, or when the graph was built from other input ([`input_digest`]).
+//! Nothing waits for it and nothing fails with it: an error or a panic in
+//! a builder is a failed build, which leaves the last graph as it is.
 //!
 //! What reads the repositories and writes the graph is a [`GraphBuilder`].
 //! This version of the program has none.
@@ -27,7 +30,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -38,7 +41,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::{Config, LogLevel};
-use crate::indexer::{FreeSpace, IndexerConfig, free_bytes, is_format_mismatch};
+use crate::indexer::{FreeSpace, IndexerConfig, backoff, free_bytes, is_format_mismatch};
 use crate::log;
 
 /// The record of the graph in use.
@@ -619,9 +622,152 @@ fn log_outcome(o: &Outcome, took: Duration) {
     }
 }
 
+// --------------------------------------------------------------- the loop
+
+/// How long the loop waits between builds.
+#[derive(Debug, Clone, Copy)]
+pub struct Timing {
+    /// The shortest pause after a finished build.
+    pub min_pause: Duration,
+    /// The pause after a build is at least this many times its length.
+    pub length_factor: u32,
+    /// The shortest pause after the n-th failure in a row (a build the
+    /// disk floor forbids counts as one).
+    pub backoff: fn(u32) -> Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Timing {
+            min_pause: Duration::from_secs(60),
+            length_factor: 2,
+            backoff,
+        }
+    }
+}
+
+impl Timing {
+    /// The pause after a build that took `length` and ended, with it, a
+    /// row of `failures` failures (0: it succeeded).
+    pub fn pause(&self, length: Duration, failures: u32) -> Duration {
+        let least = match failures {
+            0 => self.min_pause,
+            n => (self.backoff)(n),
+        };
+        length.saturating_mul(self.length_factor).max(least)
+    }
+}
+
+/// Wakes the loop and stops it.
+#[derive(Debug)]
+pub struct Signal {
+    /// Something may have changed since the loop last looked.
+    due: Mutex<bool>,
+    cv: Condvar,
+    stop: AtomicBool,
+}
+
+impl Default for Signal {
+    /// Due at once: the loop looks at start.
+    fn default() -> Self {
+        Signal {
+            due: Mutex::new(true),
+            cv: Condvar::new(),
+            stop: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Signal {
+    /// A generation is published. Returns at once.
+    pub fn published(&self) {
+        *lock(&self.due) = true;
+        self.cv.notify_all();
+    }
+
+    /// End the loop, and the build it runs.
+    pub fn stop(&self) {
+        // Under the lock, so that a loop about to wait does not miss it.
+        let _due = lock(&self.due);
+        self.stop.store(true, Ordering::SeqCst);
+        self.cv.notify_all();
+    }
+
+    /// Block until something is due and `not_before` has passed (`true`),
+    /// or the loop must end (`false`). Takes the mark.
+    fn wait(&self, not_before: Option<Instant>) -> bool {
+        let mut due = lock(&self.due);
+        loop {
+            if self.stop.load(Ordering::SeqCst) {
+                return false;
+            }
+            let left = not_before.map_or(Duration::ZERO, |t| {
+                t.saturating_duration_since(Instant::now())
+            });
+            if !*due {
+                due = self.cv.wait(due).unwrap_or_else(PoisonError::into_inner);
+            } else if left.is_zero() {
+                *due = false;
+                return true;
+            } else {
+                due = self
+                    .cv
+                    .wait_timeout(due, left)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+        }
+    }
+}
+
+/// Build whenever a build is due, one at a time, until [`Signal::stop`].
+pub fn run_loop(host: &Host, timing: &Timing, signal: &Signal, status: &Mutex<DepsStatus>) {
+    let mut failures = 0u32;
+    let mut not_before = None;
+    while signal.wait(not_before) {
+        let started = Instant::now();
+        let out = host.run_once(status, &signal.stop);
+        match out {
+            Outcome::NoGeneration | Outcome::Unchanged => {
+                failures = 0;
+                continue;
+            }
+            Outcome::Stopped => return,
+            Outcome::Built(_) => failures = 0,
+            Outcome::Failed(_) | Outcome::DiskFloor => {
+                failures = failures.saturating_add(1);
+                // Tried again without a new generation.
+                signal.published();
+            }
+        }
+        let now = Instant::now();
+        // A pause too long to add ends with the process.
+        not_before = Some(
+            now.checked_add(timing.pause(now - started, failures))
+                .unwrap_or(now + Duration::from_secs(365 * 86_400)),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pause_after_a_build() {
+        let t = Timing::default();
+        let s = Duration::from_secs;
+        assert_eq!(t.pause(s(1), 0), s(60));
+        assert_eq!(t.pause(s(30), 0), s(60));
+        assert_eq!(t.pause(s(300), 0), s(600));
+        // After a failure: the index role's backoff, and never less than
+        // twice the length of the build that failed.
+        assert_eq!(t.pause(s(1), 1), s(5));
+        assert_eq!(t.pause(s(1), 3), s(20));
+        assert_eq!(t.pause(s(1), 99), backoff(99));
+        assert_eq!(t.pause(s(300), 1), s(600));
+        assert_eq!(t.pause(Duration::MAX, 0), Duration::MAX);
+    }
 
     #[test]
     fn only_plain_graph_names_are_numbers() {

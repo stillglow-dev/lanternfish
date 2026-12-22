@@ -3,16 +3,20 @@
 //! sound graph is ever taken for one. The builder here writes a small fixed
 //! file; the program has none.
 
+mod common;
+
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use lanternfish_core::{Engine, Manifest, RefEntry, fixtures};
 use lanternfish_daemon::config::Config;
 use lanternfish_daemon::deps_build::{
-    BuildInput, CURRENT_FILE, Current, DepsStatus, GraphBuilder, Host, Outcome, read_current,
+    BuildInput, CURRENT_FILE, Current, DepsStatus, GraphBuilder, Host, Outcome, Signal, Timing,
+    read_current, run_loop,
 };
 use lanternfish_index::SpikeEngine;
 
@@ -513,4 +517,166 @@ fn one_build_at_a_time_per_directory() {
     assert_eq!(fx.builds(), 1);
     drop(other);
     assert!(matches!(fx.wake(&h), Outcome::Built(_)));
+}
+
+/// Longer than any step of the loop takes; a test only waits this long
+/// when it fails.
+const LONG: Duration = Duration::from_secs(60);
+
+const NO_PAUSE: Timing = Timing {
+    min_pause: Duration::ZERO,
+    length_factor: 0,
+    backoff: |_| Duration::ZERO,
+};
+
+/// The loop on a thread, as the program runs it.
+struct Loop {
+    signal: Arc<Signal>,
+    status: Arc<Mutex<DepsStatus>>,
+    ended: mpsc::Receiver<()>,
+}
+
+impl Loop {
+    fn start(host: Host, timing: Timing) -> Loop {
+        let (signal, status) = (Arc::new(Signal::default()), Arc::default());
+        let (tx, ended) = mpsc::channel();
+        let (s, st) = (Arc::clone(&signal), Arc::clone(&status));
+        std::thread::spawn(move || {
+            run_loop(&host, &timing, &s, &st);
+            let _ = tx.send(());
+        });
+        Loop {
+            signal,
+            status,
+            ended,
+        }
+    }
+
+    fn wait(&self, what: &str, f: impl Fn(&DepsStatus) -> bool) {
+        common::eventually(LONG, what, || f(&self.status.lock().unwrap()).then_some(()));
+    }
+
+    fn stop(&self) {
+        self.signal.stop();
+        self.ended.recv_timeout(LONG).expect("the loop ends");
+    }
+}
+
+#[test]
+fn the_loop_wakes_at_start_and_after_a_generation() {
+    let mut fx = Fx::new();
+    // At start, over a generation that is there.
+    fx.publish();
+    let l = Loop::start(fx.host(""), NO_PAUSE);
+    l.wait("a build at start", |s| s.builds_ok == 1);
+    fx.push("feature/x");
+    l.signal.published();
+    fx.push("2.8");
+    l.signal.published();
+    l.wait("a build after a push to 2.8", |s| s.builds_ok == 2);
+    l.stop();
+    assert_eq!(fx.builds(), 2);
+    assert_eq!(fx.current().unwrap().file, "graph-2.db");
+}
+
+/// A failed build is tried again without a new generation, and a builder
+/// that panics does not end the loop.
+#[test]
+fn the_loop_goes_on_after_failures() {
+    let fx = Fx::new();
+    *fx.mode.lock().unwrap() = Mode::Panic;
+    let l = Loop::start(fx.host(""), NO_PAUSE);
+    fx.publish();
+    l.signal.published();
+    l.wait("failed builds", |s| s.builds_failed >= 3);
+    *fx.mode.lock().unwrap() = Mode::Ok;
+    l.wait("a build", |s| s.builds_ok == 1);
+    l.stop();
+    assert!(fx.current().is_some());
+}
+
+/// The next build starts no earlier than the pause after the last one
+/// ended. (Only a lower bound is checked, so a slow machine is fine.)
+#[test]
+fn the_loop_pauses_between_builds() {
+    struct Starts(mpsc::Sender<Instant>);
+    impl GraphBuilder for Starts {
+        fn format(&self) -> &str {
+            "test-1"
+        }
+        fn build(&self, _: &BuildInput<'_>) -> Result<PathBuf> {
+            self.0.send(Instant::now()).unwrap();
+            bail!("this build fails")
+        }
+    }
+    let fx = Fx::new();
+    fx.publish();
+    let (tx, starts) = mpsc::channel();
+    let h = Host::with_free_space(
+        &config(&fx.root, ""),
+        Box::new(Starts(tx)),
+        Box::new(|_| Some(u64::MAX)),
+    )
+    .unwrap();
+    let pause = Duration::from_millis(300);
+    let timing = Timing {
+        backoff: |_| Duration::from_millis(300),
+        ..NO_PAUSE
+    };
+    let l = Loop::start(h, timing);
+    let first = starts.recv_timeout(LONG).unwrap();
+    // New generations do not shorten it.
+    l.signal.published();
+    let second = starts.recv_timeout(LONG).unwrap();
+    assert!(second - first >= pause, "{:?}", second - first);
+    l.stop();
+}
+
+#[test]
+fn a_stop_ends_the_loop_wherever_it_is() {
+    // Waiting for a generation.
+    let fx = Fx::new();
+    Loop::start(fx.host(""), NO_PAUSE).stop();
+
+    // In the pause after a build, with another one due.
+    let mut fx = Fx::new();
+    fx.publish();
+    let hour = Timing {
+        min_pause: Duration::from_secs(3600),
+        ..NO_PAUSE
+    };
+    let l = Loop::start(fx.host(""), hour);
+    l.wait("a build", |s| s.builds_ok == 1);
+    fx.push("2.8");
+    l.signal.published();
+    l.stop();
+    assert_eq!(fx.builds(), 1);
+
+    // During a build: the builder sees the flag.
+    struct Waits(mpsc::Sender<()>);
+    impl GraphBuilder for Waits {
+        fn format(&self) -> &str {
+            "test-1"
+        }
+        fn build(&self, input: &BuildInput<'_>) -> Result<PathBuf> {
+            self.0.send(()).unwrap();
+            while !input.stop.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            bail!("stopped")
+        }
+    }
+    let fx = Fx::new();
+    fx.publish();
+    let (tx, started) = mpsc::channel();
+    let h = Host::with_free_space(
+        &config(&fx.root, ""),
+        Box::new(Waits(tx)),
+        Box::new(|_| Some(u64::MAX)),
+    )
+    .unwrap();
+    let l = Loop::start(h, NO_PAUSE);
+    started.recv_timeout(LONG).unwrap();
+    l.stop();
+    assert_eq!(l.status.lock().unwrap().builds_failed, 0);
 }

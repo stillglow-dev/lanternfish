@@ -6,7 +6,9 @@
 //!   are refused, never skipped), outbox drained into the [`Wake`] sinks;
 //! - `index`: one thread running the [`Indexer`] on wake-ups, debounce,
 //!   max delay and the resync backstop; after each publish it refreshes the
-//!   in-process server at once;
+//!   in-process server at once. With `[deps] enabled`, a thread beside it
+//!   builds the dependency graph ([`crate::deps_build`]); it is no role:
+//!   its failures end nothing;
 //! - `serve`: the server router with static tokens and
 //!   [`SyncedVisibility`], plus the `CURRENT` watcher (the only refresh
 //!   path when `index` runs in another process).
@@ -48,6 +50,7 @@ use lanternfish_server::toolset::{Arm, Toolset};
 use serde_json::Value;
 
 use crate::config::{AuthMode, Config, FormatMismatch, ListenerKind, LogLevel, Role, Transport};
+use crate::deps_build;
 use crate::identity::{self, NoResolver};
 use crate::indexer::{
     Indexer, IndexerConfig, RunKind, RunOutcome, Wake, backoff, is_format_mismatch,
@@ -1241,22 +1244,27 @@ pub fn run(cfg: Config) -> Result<()> {
         }
     }
 
+    let deps = (has(Role::Index) && cfg.deps.enabled)
+        .then(|| DepsThread::start(&cfg))
+        .transpose()?;
+    let deps_signal = deps.as_ref().map(|d| d.signal.clone());
     let index_state = has(Role::Index).then(|| Arc::new(Mutex::new(IndexState::default())));
     if let Some(state) = &index_state {
-        let (cfg, wake, serving, state, gate, startup) = (
+        let (cfg, wake, serving, state, gate, startup, deps) = (
             cfg.clone(),
             wake.clone(),
             serving.clone(),
             state.clone(),
             gate.clone(),
             startup.clone(),
+            deps_signal.clone(),
         );
         spawn_role("index".into(), died_tx.clone(), move || {
             if !gate.wait(&wake) {
                 return Ok(());
             }
             log::event(LogLevel::Info, "index", "first_round_done", &[]);
-            index_loop(&cfg, &wake, &serving, &state, &startup)
+            index_loop(&cfg, &wake, &serving, &state, &startup, deps.as_deref())
         });
     }
 
@@ -1328,6 +1336,7 @@ pub fn run(cfg: Config) -> Result<()> {
         static_refused,
         enroll_refused,
         not_ready.unwrap_or_default(),
+        deps_signal,
     ));
 
     // Shutdown: every loop finishes its current step; nothing relies on
@@ -1335,6 +1344,7 @@ pub fn run(cfg: Config) -> Result<()> {
     stop.store(true, Ordering::SeqCst);
     wake.stop();
     gate.release();
+    let stopping = Instant::now();
     // R112 review M1: each sync loop saves its budget as it exits; give
     // them a bounded time to, so a stop forgets no call it metered.
     if !syncing.wait_idle(SYNC_STOP_WAIT) {
@@ -1345,9 +1355,70 @@ pub fn run(cfg: Config) -> Result<()> {
             &[("waited_s", Value::from(SYNC_STOP_WAIT.as_secs()))],
         );
     }
+    // The build has been told to stop when the shutdown began. It shares
+    // the bound above, and a build that does not end is left behind:
+    // nothing it has not finished is ever read.
+    if let Some(d) = &deps {
+        d.signal.stop();
+        if !d
+            .running
+            .wait_idle(SYNC_STOP_WAIT.saturating_sub(stopping.elapsed()))
+        {
+            log::event(LogLevel::Warn, "index", "deps_stop_timeout", &[]);
+        }
+    }
     drop(rt);
     let _ = died_watch;
     result
+}
+
+/// This version has no builder of dependency graphs: every build fails.
+/// `[deps] enabled = true` is refused before it could run.
+struct NoBuilder;
+
+impl deps_build::GraphBuilder for NoBuilder {
+    fn format(&self) -> &str {
+        "none"
+    }
+    fn build(&self, _: &deps_build::BuildInput<'_>) -> Result<PathBuf> {
+        bail!("no builder in this version")
+    }
+}
+
+/// The thread that builds the dependency graph. Not a role thread
+/// ([`spawn_role`]): the daemon goes on without it.
+struct DepsThread {
+    signal: Arc<deps_build::Signal>,
+    status: Arc<Mutex<deps_build::DepsStatus>>,
+    running: Arc<Running>,
+}
+
+impl DepsThread {
+    /// An error only for settings `check-config` refuses.
+    fn start(cfg: &Config) -> Result<DepsThread> {
+        let host = deps_build::Host::new(cfg, Box::new(NoBuilder))?;
+        let t = DepsThread {
+            signal: Arc::default(),
+            status: Arc::default(),
+            running: Arc::default(),
+        };
+        let (signal, status, guard) = (t.signal.clone(), t.status.clone(), t.running.enter());
+        let spawned = std::thread::Builder::new()
+            .name("deps".into())
+            .spawn(move || {
+                let _running = guard;
+                deps_build::run_loop(&host, &deps_build::Timing::default(), &signal, &status);
+            });
+        if let Err(e) = spawned {
+            log::event(
+                LogLevel::Error,
+                "index",
+                "deps_thread_failed",
+                &[("error", Value::from(e.to_string()))],
+            );
+        }
+        Ok(t)
+    }
 }
 
 /// The enrolled side of a reconcile (R124): supersessions and bad rows,
@@ -1445,6 +1516,7 @@ fn index_loop(
     serving: &OnceLock<Serving>,
     state: &Mutex<IndexState>,
     startup: &FirstRound,
+    deps: Option<&deps_build::Signal>,
 ) -> Result<()> {
     index_loop_with(
         cfg,
@@ -1453,6 +1525,7 @@ fn index_loop(
         serving,
         state,
         startup,
+        deps,
     )
 }
 
@@ -1469,6 +1542,7 @@ pub fn index_loop_detached(cfg: &Config, icfg: IndexerConfig, wake: &Wake) -> Re
         &OnceLock::new(),
         &Mutex::new(IndexState::default()),
         &FirstRound::new(0),
+        None,
     )
 }
 
@@ -1479,6 +1553,7 @@ fn index_loop_with(
     serving: &OnceLock<Serving>,
     state: &Mutex<IndexState>,
     startup: &FirstRound,
+    deps: Option<&deps_build::Signal>,
 ) -> Result<()> {
     let mut reported = false;
     let store = Store::open(&cfg.store_path())
@@ -1701,6 +1776,10 @@ fn index_loop_with(
                 // Serve the new generation at once (in-process).
                 if let Some(s) = serving.get() {
                     log_refresh(s.core.refresh(s.current.as_ref()), &s.current);
+                }
+                // Only sets a mark: the index role never waits for a build.
+                if let Some(d) = deps {
+                    d.published();
                 }
             }
             Ok(RunOutcome::NavInfra { error }) => {
@@ -2445,6 +2524,7 @@ async fn serve_main(
     static_refused: Arc<AtomicU64>,
     enroll_refused: Arc<crate::enroll::EnrollCounters>,
     not_ready: Arc<Mutex<Option<&'static str>>>,
+    deps: Option<Arc<deps_build::Signal>>,
 ) -> Result<()> {
     // TLS material is read once, here (rotation needs a restart).
     let tls = match &cfg.serve.tls {
@@ -2511,13 +2591,18 @@ async fn serve_main(
     });
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let shutdown = async move {
-        tokio::select! {
+        let r = tokio::select! {
             _ = tokio::signal::ctrl_c() => Ok(()),
             _ = term.recv() => Ok(()),
             // A closed channel (no role threads in this process) is not
             // an end: the branch is then disabled.
             Ok(why) = &mut fatal => Err(anyhow::anyhow!("a role thread ended: {why}")),
+        };
+        // A graph build ends while the listeners finish.
+        if let Some(d) = deps {
+            d.stop();
         }
+        r
     };
     tokio::pin!(shutdown);
 
