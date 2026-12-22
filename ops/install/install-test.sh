@@ -2206,6 +2206,19 @@ b"
   truth "[$SH] ... and that process is left alone" "$(kill -0 "$o" 2>/dev/null; echo $?)"
   kill -KILL "$o" "$(cat "$(E)/cli")" "$(cat "$(E)/plugin")" 2>/dev/null || true
   wait "$o" 2>/dev/null || true
+  # a signal just after a temporary directory is made (the script sends it
+  # to itself there): the directory is removed
+  for x in 'lf_dk_bxcfg=$(mktemp' 'lf_tmp=$(mktemp' 'lf_stage=$(mktemp'; do
+    awk -v k="$x" 'function sg() { print (k ~ /stage/ ? "[ \"$3\" != \"$lf_root\" ] || " : "") "kill -TERM \"$$\"" }
+      { print } p { p = 0; sg() } index($0, k) { c++; if (/\|\|$/) p = 1; else sg() }
+      END { exit c != 1 }' "$TMP/s/good.sh" >"$TMP/s/tmpd.sh" && rc=0 || rc=$?
+    truth "[$SH] (the script that stops itself is made: $x)" "$rc"
+    bgi tmpd alone
+    wait "$n" && rc=0 || rc=$?
+    truth "[$SH] TERM just after $x...: exit $rc (wanted 143), and the directory is removed" \
+      "$([ "$rc" = 143 ] && [ -z "$(ls -A "$TMP/t")" ] && [ -z "$(find "$H" -name '.staging.*')" ]; echo $?)"
+    rm -rf "$TMP/t"/lanternfish-*
+  done
   # a signal to the installer alone during the check of DIR, after the
   # pull (which left its status): the check's docker is stopped and waited for
   newhome; fdenv FD_RUN_SLEEP=30; : >"$TMP/docker.log"

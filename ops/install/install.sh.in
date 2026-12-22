@@ -275,22 +275,22 @@ EOF
     return 0
   fi
 
-  lf_tmp=$(mktemp -d "${TMPDIR:-/tmp}/lanternfish-install.XXXXXXXX") ||
-    lf_die "could not make a temporary directory"
-  [ -d "$lf_tmp" ] && [ ! -L "$lf_tmp" ] || lf_die "temporary directory is not a directory: $lf_tmp"
-  chmod 700 "$lf_tmp" || lf_die "chmod 700 $lf_tmp failed"
-  lf_stages=''
-  lf_phase=prepare lf_placed=''
   # What the cleanup and a signal act on, empty until this run makes it.
   # The rule for all of it: what this run is about to do is noted before
   # the act, and that it is over only after the act (and after what is to
   # be said of it), so that a signal in between finds it.
+  lf_tmp='' lf_stages='' lf_stage=''
+  lf_phase=prepare lf_placed=''
   lf_btag='' lf_probe='' lf_in_build=0 lf_built=0 lf_iid='' lf_gone='' lf_after=''
   lf_base_before='' lf_pulling=0 lf_sig='' lf_bg_left=0
   trap 'lf_cleanup' EXIT
   trap 'lf_interrupted INT 130' INT
   trap 'lf_interrupted TERM 143' TERM
   trap 'lf_interrupted HUP 129' HUP
+  lf_tmp=$(mktemp -d "${TMPDIR:-/tmp}/lanternfish-install.XXXXXXXX") ||
+    lf_die "could not make a temporary directory"
+  [ -d "$lf_tmp" ] && [ ! -L "$lf_tmp" ] || lf_die "temporary directory is not a directory: $lf_tmp"
+  chmod 700 "$lf_tmp" || lf_die "chmod 700 $lf_tmp failed"
   # Absolute (a relative TMPDIR would put a relative entry on the quick
   # start's PATH), and with --try free of ':', which would split it.
   lf_abs=$(cd -P "$lf_tmp" 2>/dev/null && pwd -P) || lf_die "cannot enter the temporary directory $lf_tmp"
@@ -1096,11 +1096,12 @@ lf_find_builder() {
     esac
     # buildx inspect writes buildx's state: into a temporary directory,
     # removed at once (also when a signal stops the script here).
-    lf_dk_bxcfg=$(mktemp -d "${TMPDIR:-/tmp}/lanternfish-buildx.XXXXXXXX") ||
-      lf_die "could not make a temporary directory; nothing was downloaded"
+    lf_dk_bxcfg=''
     trap 'rm -rf "$lf_dk_bxcfg"; exit 130' INT
     trap 'rm -rf "$lf_dk_bxcfg"; exit 143' TERM
     trap 'rm -rf "$lf_dk_bxcfg"; exit 129' HUP
+    lf_dk_bxcfg=$(mktemp -d "${TMPDIR:-/tmp}/lanternfish-buildx.XXXXXXXX") ||
+      lf_die "could not make a temporary directory; nothing was downloaded"
     lf_bdriver=$(lf_dk buildx inspect "$lf_ctxname" 2>/dev/null </dev/null | awk '$1 == "Driver:" { print $2; exit }') || lf_bdriver=''
     rm -rf "$lf_dk_bxcfg"
     lf_dk_bxcfg=''
@@ -1679,7 +1680,8 @@ lf_cleanup() {
   fi
   lf_dk_cap=''
   rm -rf "$lf_tmp"
-  for lf_s in $lf_stages; do
+  # (lf_stage: made, and perhaps not in lf_stages yet)
+  for lf_s in $lf_stages ${lf_stage:-}; do
     rm -rf "$lf_s"
   done
 }
