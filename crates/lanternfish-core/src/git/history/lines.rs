@@ -15,14 +15,23 @@
 //! side; the rest of the set moves by the hunks before it. A commit reached
 //! from several children takes the union of their sets.
 //!
+//! A union can hold two neighbouring lines that no single side holds
+//! together. Every changed or added line in it was still followed along some
+//! side, but a pure deletion between those two lines then counts, and the
+//! lines it removed are followed too, though no single side would list it.
+//! This is kept: `log -L` does the same at a commit it reaches from several
+//! children, so leaving it out would list less than git does, and the row's
+//! ranges show what was removed between the two lines.
+//!
 //! The diff is aligned as `log -L` aligns its own (plain myers, no indent
 //! heuristic, whatever the configuration), so where `log -L` follows the
 //! only path it agrees with this walk.
 //!
 //! The history is untrusted input: every step over an edge is one linear
 //! sweep over its hunks and the set, the live sets together are capped
-//! ([`MAX_LIVE`]), and anything that does not read as expected fails the
-//! whole walk, which the caller discloses.
+//! ([`MAX_LIVE`]), the ranges of all rows together too ([`MAX_KEPT`]), and
+//! anything that does not read as expected fails the whole walk, which the
+//! caller discloses.
 
 use std::collections::HashMap;
 
@@ -30,6 +39,14 @@ use super::{LineRange, Oid, unquote_c};
 
 /// Most intervals the live sets of one walk may hold together.
 pub(crate) const MAX_LIVE: usize = 1 << 22;
+
+/// Most line ranges the rows of one walk may hold together (16 MiB of
+/// them). A real row has one range, or a few where sides moved the lines
+/// apart: over every file of this repository's 304 commits no row has more
+/// than one and no walk more than 78. The cap leaves room for 10,000 rows
+/// of 100 ranges each. Without it, a repository made to split the range
+/// pays for it again in every row: 40 commits below 21 merges took 1.4 GB.
+pub(crate) const MAX_KEPT: usize = 1 << 20;
 
 /// A half-open, 0-based line interval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +95,8 @@ impl RangeSet {
                 j += 1;
             }
         }
+        // A set that shrank must not hold room [`MAX_LIVE`] does not count.
+        out.0.shrink_to_fit();
         out
     }
 }
@@ -313,7 +332,8 @@ pub(crate) struct WalkRow {
 /// order, each at most once, and only when the child's set is not empty.
 /// Rows in the graph's order: commits whose diff touched the set against
 /// every parent they have (or that have none). `None` when a diff is, or
-/// is [`EdgeDiff::Unknown`], or the live sets pass [`MAX_LIVE`].
+/// is [`EdgeDiff::Unknown`], the live sets pass [`MAX_LIVE`], or the rows'
+/// ranges pass [`MAX_KEPT`].
 pub(crate) fn walk(
     g: &Graph,
     start: u32,
@@ -325,6 +345,7 @@ pub(crate) fn walk(
     let mut live = first.0.len();
     sets.insert(0, first);
     let mut rows = Vec::new();
+    let mut kept = 0usize;
     for (n, id) in g.ids.iter().enumerate() {
         if sets.is_empty() {
             // No range is live: nothing older can touch it.
@@ -372,6 +393,10 @@ pub(crate) fn walk(
             }
         }
         if changed == parents {
+            kept += ranges.len();
+            if kept > MAX_KEPT {
+                return None;
+            }
             rows.push(WalkRow {
                 commit: id.clone(),
                 ranges,
@@ -555,6 +580,11 @@ mod tests {
         assert_eq!(m(&[(0, 2), (4, 6)], &[(2, 3)]), set(&[(0, 3), (4, 6)]));
         assert_eq!(m(&[(0, 3)], &[(1, 2), (3, 5)]).0, [Iv { s: 0, e: 5 }]);
         assert!(set(&[(2, 2)]).is_empty());
+        // One interval left of many holds no room for the others.
+        let many: Vec<(u32, u32)> = (0..1000).map(|i| (2 * i, 2 * i + 1)).collect();
+        let one = m(&[(0, 2000)], &many);
+        assert_eq!(one, set(&[(0, 2000)]));
+        assert!(one.0.capacity() < 100, "{}", one.0.capacity());
     }
 
     #[test]
@@ -746,22 +776,29 @@ mod tests {
         assert!(diffs(&out("a/fg", "b/fg"), 1, "f").is_none());
     }
 
+    /// The graph of `levels` diamonds (a merge, its two parents, then the
+    /// next merge) above a line of `n` commits, the last of them the root.
+    fn diamonds(levels: u32, n: u32) -> String {
+        let id = |i: u32| format!("{i:040x}");
+        let mut out = String::new();
+        for l in 0..levels {
+            let (m, a, b, next) = (3 * l, 3 * l + 1, 3 * l + 2, 3 * l + 3);
+            out += &format!("{} {} {}\n", id(m), id(a), id(b));
+            out += &format!("{} {}\n{} {}\n", id(a), id(next), id(b), id(next));
+        }
+        for i in 3 * levels..3 * levels + n - 1 {
+            out += &format!("{} {}\n", id(i), id(i + 1));
+        }
+        out + &format!("{}\n", id(3 * levels + n - 1))
+    }
+
     /// Repeated diamonds, each side of which shifts the lines differently,
     /// double the live intervals. Past [`MAX_LIVE`] the walk fails; it does
     /// not go on with fewer.
     #[test]
     fn live_intervals_are_capped() {
         let run = |levels: u32| {
-            // Per level: a merge, its two parents, then the next merge.
-            let id = |i: u32| format!("{i:040x}");
-            let mut out = String::new();
-            for l in 0..levels {
-                let (m, a, b, next) = (3 * l, 3 * l + 1, 3 * l + 2, 3 * l + 3);
-                out += &format!("{} {} {}\n", id(m), id(a), id(b));
-                out += &format!("{} {}\n{} {}\n", id(a), id(next), id(b), id(next));
-            }
-            out += &format!("{}\n", id(3 * levels));
-            let g = Graph::parse(out.as_bytes()).unwrap();
+            let g = Graph::parse(diamonds(levels, 1).as_bytes()).unwrap();
             // Edges per level: to `a`, to `b`, from `a`, from `b`.
             walk(&g, 1, 1, |i| {
                 Some(if i % 4 == 1 {
@@ -776,6 +813,33 @@ mod tests {
         assert_eq!(rows.len(), 1, "the root alone adds the lines");
         assert_eq!(rows[0].ranges.len(), 1 << 10);
         assert!(run(23).is_none());
+    }
+
+    /// The ranges the rows keep are capped too. Ten diamonds make 1024 live
+    /// intervals, far below [`MAX_LIVE`], and each commit below them changes
+    /// every one: a row of 1024 ranges per commit.
+    #[test]
+    fn kept_ranges_are_capped() {
+        const LEVELS: u32 = 10;
+        const PER_ROW: u32 = 1 << LEVELS;
+        let every: Vec<Hunk> = (0..PER_ROW)
+            .map(|k| h(2 * k + 1, 1, 2 * k + 1, 1))
+            .collect();
+        // `n` commits below the diamonds, the last of them the root.
+        let run = |n: u32| {
+            let g = Graph::parse(diamonds(LEVELS, n).as_bytes()).unwrap();
+            walk(&g, 1, 1, |i| {
+                Some(match u32::try_from(i).unwrap() {
+                    i if i >= 4 * LEVELS => EdgeDiff::Hunks(every.clone()),
+                    i if i % 4 == 1 => EdgeDiff::Hunks(vec![h(1, 2 << (i / 4), 0, 0)]),
+                    _ => EdgeDiff::Same,
+                })
+            })
+        };
+        let fit = u32::try_from(MAX_KEPT).unwrap() / PER_ROW;
+        let rows = run(fit).unwrap();
+        assert_eq!(rows.iter().map(|r| r.ranges.len()).sum::<usize>(), MAX_KEPT);
+        assert!(run(fit + 1).is_none());
     }
 
     #[test]

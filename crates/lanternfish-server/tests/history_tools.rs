@@ -28,6 +28,7 @@ use lanternfish_core::git::hardened_git;
 use lanternfish_core::git::history::SpawnHook;
 use lanternfish_core::{Engine, HashAlgo, Manifest, RefEntry, RepoEntry};
 use lanternfish_index::SpikeEngine;
+use lanternfish_oracle::history::ORange;
 use lanternfish_server::admission::{Budgets, CancelToken};
 use lanternfish_server::clock::{Clock, ManualClock};
 use lanternfish_server::core::{Core, CoreConfig};
@@ -1854,6 +1855,8 @@ struct LinePages {
     merges: BTreeSet<String>,
     /// Each page's `merge_side_history` entries.
     side: Vec<Vec<Value>>,
+    /// How many `skipped` entries each page has.
+    skipped: Vec<usize>,
     /// Each page's `complete`.
     complete: Vec<bool>,
 }
@@ -1865,6 +1868,7 @@ fn line_pages(core: &Core, args: &Value) -> LinePages {
         commits: BTreeSet::new(),
         merges: BTreeSet::new(),
         side: Vec::new(),
+        skipped: Vec::new(),
         complete: Vec::new(),
     };
     loop {
@@ -1878,6 +1882,8 @@ fn line_pages(core: &Core, args: &Value) -> LinePages {
             }
         }
         out.side.push(side_entries(&v));
+        out.skipped
+            .push(ok(&v)["skipped"].as_array().unwrap().len());
         out.complete.push(ok(&v)["complete"] == json!(true));
         match ok(&v)["results"]["cursor"].as_str() {
             Some(c) => a["cursor"] = json!(c),
@@ -2303,8 +2309,9 @@ fn line_history_misses_only_what_it_discloses() {
 
 /// R156: the full answer. On every case `line_history` lists exactly O5's
 /// non-merge commits and, as `reason: "merge"` rows, exactly the merges
-/// O5 finds changed against every parent; a finished walk says so on
-/// every page (no `merge_side_history` entry, `complete: true`).
+/// O5 finds changed against every parent. No page has a skipped entry. A
+/// page that carries a cursor says `complete: false` and the last page says
+/// `true`, as for every paged answer.
 #[test]
 fn line_history_equals_the_oracle() {
     let mut bad = Vec::new();
@@ -2333,9 +2340,15 @@ fn line_history_equals_the_oracle() {
                 diff(&o.merges_changed, &got.merges)
             ));
         }
-        if got.side.iter().any(|p| !p.is_empty()) || got.complete.iter().any(|c| !c) {
+        // `line_pages` asks until a page has no cursor: that is the last.
+        let last = got.complete.len() - 1;
+        let paged = got.complete.iter().enumerate();
+        if got.skipped.iter().any(|n| *n != 0) || paged.into_iter().any(|(i, c)| *c != (i == last))
+        {
             bad.push(format!(
-                "{name}: a page discloses a shortfall or is incomplete"
+                "{name}: a page has a skipped entry, or its `complete` is not as documented: \
+                 {:?} {:?}",
+                got.skipped, got.complete
             ));
         }
     });
@@ -2344,6 +2357,92 @@ fn line_history_equals_the_oracle() {
         "{} differences:\n{}",
         bad.len(),
         bad.join("\n")
+    );
+}
+
+/// A row's served ranges. A side with no lines starts at 0, as in O5.
+fn served_ranges(row: &Value) -> BTreeSet<ORange> {
+    let n = |r: &Value, k: &str| u32::try_from(r[k].as_u64().unwrap()).unwrap();
+    let of = |r: &Value| ORange {
+        old_start: if n(r, "old_len") == 0 {
+            0
+        } else {
+            n(r, "old_start")
+        },
+        old_len: n(r, "old_len"),
+        new_start: n(r, "new_start"),
+        new_len: n(r, "new_len"),
+    };
+    let ranges = row["ranges"].as_array();
+    ranges.into_iter().flatten().map(of).collect()
+}
+
+/// R156: the ranges of every listed commit, not only its id. Where a merge
+/// may hide a change they are exactly O5's, on both sides. Elsewhere the
+/// answer is `log -L`'s alone, and git prints the old side line by line, so
+/// only the commit's own side is compared. In every case each range that
+/// plain `log -L` prints along one path to a root (O6) lies inside a served
+/// one.
+#[test]
+fn line_history_ranges_equal_the_oracle() {
+    let (mut exact, mut on_paths, mut joined) = (0u32, 0u32, 0u32);
+    let mut bad = Vec::new();
+    oracle_cases(|name, _, g, sh| {
+        let o5 = oracle_of(g, sh);
+        let rec = Arc::new(Rec::default());
+        let snap = g.snap(&sh.tip, &sh.tree);
+        let core = core_on(&snap, small_vis(), true, Some(rec.clone()));
+        let mut a = sh.args();
+        a["k"] = json!(50);
+        let v = call(&core, "bob", "line_history", &a);
+        let walked = rec.take().iter().any(|(a, _)| is_full_walk(a));
+        let mut got = std::collections::BTreeMap::new();
+        for r in ok(&v)["results"]["commits"].as_array().unwrap() {
+            if r["reason"] == "merge" {
+                assert!(r["ranges"].is_null(), "{name}: {r}");
+            } else {
+                got.insert(r["commit"].as_str().unwrap().to_owned(), served_ranges(r));
+            }
+        }
+        let new_side = |m: &BTreeSet<ORange>| -> Vec<(u32, u32)> {
+            m.iter().map(|r| (r.new_start, r.new_len)).collect()
+        };
+        for (id, want) in &o5.ranges {
+            let have = got.remove(id).unwrap_or_default();
+            exact += u32::from(walked);
+            if new_side(&have) != new_side(want) || (walked && have != *want) {
+                bad.push(format!("{name}: {}: {have:?}, O5 {want:?}", sh.name(id)));
+            }
+            got.insert(id.clone(), have);
+        }
+        assert_eq!(got.len(), o5.ranges.len(), "{name}: rows O5 does not have");
+        let hx = lanternfish_oracle::history::HistoryOracle::new(&g.git_dir, HashAlgo::Sha1);
+        let o6 = hx
+            .line_history_paths(&sh.tip, sh.path.as_bytes(), sh.start, sh.end, 4096)
+            .unwrap();
+        for (id, paths) in o6.iter().flat_map(|o| &o.ranges) {
+            let have = got.get(id).cloned().unwrap_or_default();
+            joined += u32::from(new_side(paths) != new_side(&have));
+            for p in paths {
+                on_paths += 1;
+                let inside = |r: &ORange| {
+                    r.new_start <= p.new_start && p.new_start + p.new_len <= r.new_start + r.new_len
+                };
+                if !have.iter().any(inside) {
+                    bad.push(format!("{name}: {}: {have:?}, O6 {p:?}", sh.name(id)));
+                }
+            }
+        }
+    });
+    println!(
+        "{exact} commits with exactly O5's ranges, {on_paths} ranges of single paths inside \
+         them, {joined} commits where paths have different ranges"
+    );
+    assert!(bad.is_empty(), "{} differ:\n{}", bad.len(), bad.join("\n"));
+    assert!(exact >= 200, "only {exact} commits compared on both sides");
+    assert!(
+        joined >= 5,
+        "only {joined} commits with ranges of several paths"
     );
 }
 

@@ -1033,6 +1033,8 @@ pub struct HistoryWalker {
     algo: Mutex<Option<HashAlgo>>,
     /// This walker's number: [`Reachable`] sets are bound to it (L-a).
     id: u64,
+    /// [`EVERY_PARENT_LIMIT`]; a test sets a shorter one.
+    every_parent_limit: Duration,
 }
 
 impl fmt::Debug for HistoryWalker {
@@ -1058,6 +1060,7 @@ impl HistoryWalker {
             diag: None,
             algo: Mutex::new(None),
             id: NEXT_WALKER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            every_parent_limit: EVERY_PARENT_LIMIT,
         }
     }
 
@@ -1066,6 +1069,24 @@ impl HistoryWalker {
     pub fn with_git_binary(mut self, git: impl Into<PathBuf>) -> HistoryWalker {
         self.git = git.into();
         self
+    }
+
+    /// This walker with a deadline at most `limit` from now.
+    fn within(&self, limit: Duration) -> HistoryWalker {
+        let algo = *self.algo.lock().unwrap_or_else(|p| p.into_inner());
+        HistoryWalker {
+            git: self.git.clone(),
+            git_dir: self.git_dir.clone(),
+            limits: Limits {
+                deadline: self.limits.deadline.min(Instant::now() + limit),
+                ..self.limits
+            },
+            hook: self.hook.clone(),
+            diag: self.diag.clone(),
+            algo: Mutex::new(algo),
+            id: self.id,
+            every_parent_limit: self.every_parent_limit,
+        }
     }
 
     /// Install a [`SpawnHook`].
@@ -1684,7 +1705,8 @@ impl HistoryWalker {
 
     /// Walk the range once and retain its verified origin for paging:
     /// `log -L`'s rows in its order, then, where a merge may have hidden a
-    /// change, the rows a walk over every parent adds.
+    /// change, the rows a walk over every parent adds. Where that walk ran,
+    /// every row has its ranges.
     pub fn line_walk(
         &self,
         tip: &Oid,
@@ -1738,18 +1760,18 @@ impl HistoryWalker {
             }
         }
         // `log -L` follows one parent at a merge unchanged against it. When
-        // a merge may have hidden a change, walk every parent and add what
-        // `log -L` skipped, after its own rows and in the walk's order. This
-        // runs after `log -L`'s page is ready: a walk that fails (a
-        // deadline, the output cap) or disagrees with `log -L` keeps those
-        // rows and the shortfall, disclosed, never a silent short answer.
+        // a merge may have hidden a change, walk every parent, give each row
+        // the walk's ranges and add what `log -L` skipped, after its own
+        // rows and in the walk's order. This runs after `log -L`'s page is
+        // ready: a walk that fails (its time limit, a cap) or disagrees with
+        // `log -L` keeps those rows and the shortfall, disclosed, never a
+        // silent short answer.
         let mut sides = self.merge_sides(tip, path).ok();
         if matches!(sides, Some(MergeSides::AtMost(_) | MergeSides::Unknown)) {
             let room = page_size.saturating_sub(page_len);
-            match self.rows_log_l_skipped(algo, tip, path, (s, e), &rows, room) {
-                Ok(more) => {
-                    page_len += more.len().min(room);
-                    rows.extend(more);
+            match self.add_every_parent(algo, tip, path, (s, e), &mut rows, room) {
+                Ok(added) => {
+                    page_len += added.min(room);
                     sides = Some(MergeSides::None);
                 }
                 Err(e) => self.log(|| format!("history: line walk over every parent: {e}")),
@@ -1764,49 +1786,76 @@ impl HistoryWalker {
         })
     }
 
-    /// The rows `log -L` skipped (`have` is its answer), from
-    /// [`Self::every_parent_walk`], each proved an ancestor of `tip`, the
-    /// first `room` with their metadata. [`HistoryError::Unavailable`] when
-    /// `log -L` listed a commit the walk did not (they disagree, so neither
-    /// is trusted to be complete) or when the proof fails.
-    fn rows_log_l_skipped(
+    /// Complete `rows`, `log -L`'s answer, from [`Self::every_parent_walk`],
+    /// within [`EVERY_PARENT_LIMIT`]. Its rows keep their order and take the
+    /// walk's ranges: `log -L` has only those of the sides it followed. The
+    /// commits it skipped come after them, each proved an ancestor of `tip`,
+    /// the first `room` with their metadata. Returns how many were added.
+    /// [`HistoryError::Unavailable`] when `log -L` listed a commit the walk
+    /// did not (they disagree, so neither is trusted to be complete) or when
+    /// the proof fails. On an error `rows` is as it was.
+    fn add_every_parent(
         &self,
         algo: HashAlgo,
         tip: &Oid,
         path: &[u8],
         (s, e): (u32, u32),
-        have: &[LineHistoryRow],
+        rows: &mut Vec<LineHistoryRow>,
         room: usize,
-    ) -> HResult<Vec<LineHistoryRow>> {
-        use std::collections::HashSet;
-        let all = self.every_parent_walk(algo, tip, path, s, e)?;
-        let found: HashSet<&Oid> = all.iter().map(|r| &r.commit).collect();
-        if !have.iter().all(|r| found.contains(&r.commit)) {
+    ) -> HResult<usize> {
+        use std::collections::HashMap;
+        let w = self.within(self.every_parent_limit);
+        let mut all = w.every_parent_walk(algo, tip, path, s, e)?;
+        let at: HashMap<Oid, usize> = all
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.commit.clone(), i))
+            .collect();
+        let Some(found) = rows
+            .iter()
+            .map(|r| at.get(&r.commit).copied())
+            .collect::<Option<Vec<usize>>>()
+        else {
             self.log(|| "history: the walk over every parent disagrees with log -L".to_owned());
             return Err(HistoryError::Unavailable);
+        };
+        drop(at);
+        let mut listed = vec![false; all.len()];
+        let mut ranges = Vec::with_capacity(found.len());
+        for i in found {
+            listed[i] = true;
+            ranges.push(std::mem::take(&mut all[i].ranges));
         }
-        let listed: HashSet<&Oid> = have.iter().map(|r| &r.commit).collect();
         let mut more: Vec<LineHistoryRow> = all
             .into_iter()
-            .filter(|r| !listed.contains(&r.commit))
-            .map(|r| LineHistoryRow {
+            .zip(listed)
+            .filter(|(_, listed)| !listed)
+            .map(|(r, _)| LineHistoryRow {
                 commit: r.commit,
                 ranges: r.ranges,
                 binary_patch: false,
                 meta: None,
             })
             .collect();
-        if !self.ancestry_ok(algo, tip, more.iter().map(|r| &r.commit))? {
+        if !w.ancestry_ok(algo, tip, more.iter().map(|r| &r.commit))? {
             return Err(HistoryError::Unavailable);
         }
         let ids: Vec<Oid> = more.iter().take(room).map(|r| r.commit.clone()).collect();
         if !ids.is_empty() {
-            let metas = self.read_commits(algo, &ids)?;
+            let metas = w.read_commits(algo, &ids)?;
             for (row, (_, meta)) in more.iter_mut().zip(metas) {
                 row.meta = meta;
             }
         }
-        Ok(more)
+        for (row, ranges) in rows.iter_mut().zip(ranges) {
+            // A merge or a binary summary has no ranges, and keeps none.
+            if !row.ranges.is_empty() {
+                row.ranges = ranges;
+            }
+        }
+        let added = more.len();
+        rows.extend(more);
+        Ok(added)
     }
 
     /// Line history over every parent ([`lines`]): the file's history graph
@@ -2436,6 +2485,12 @@ fn parse_line_log(out: &[u8]) -> Option<Vec<LineHistoryRow>> {
 const EDGE_CHUNK: usize = 512;
 const EDGE_CHUNK_FIRST: usize = 64;
 
+/// The longest the walk over every parent may run. The request's deadline
+/// is up to 100 s (the batch class), and `log -L`'s page is ready before
+/// this walk starts: a history made to be slow must not hold that page back
+/// for the rest of it.
+const EVERY_PARENT_LIMIT: Duration = Duration::from_secs(20);
+
 /// `a[,b] +c[,d] @@...` (after `@@ -`). Only the part before the first
 /// ` @@` is read, and it must be ASCII ranges (no NUL); the rest of the
 /// line is the function-context text, file content, and is never parsed
@@ -2979,6 +3034,101 @@ mod tests {
         let walk = w.line_walk(&ids[3], b"f", 2, 2, 10).unwrap();
         assert_eq!(subjects(&walk), ["c1"]);
         assert_eq!(walk.merge_sides(), Some(MergeSides::Unknown));
+    }
+
+    /// A commit that `log -L` lists has the ranges of every side. 2 changed
+    /// lines 2 and 5; the side 3 joins lines 2-5, and the merge 5 keeps main
+    /// (4). `log -L` follows main alone, so for 2 it gives line 2 only. The
+    /// rows keep `log -L`'s order, and the row the walk adds has its ranges.
+    #[test]
+    fn walk_gives_its_ranges_to_the_rows_of_log_l() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = |l: &str| l.bytes().flat_map(|b| [b, b'\n']).collect::<Vec<u8>>();
+        let commits: [(&[usize], Vec<u8>); 5] = [
+            (&[], f("abcdef")),
+            (&[1], f("aBcdEf")),
+            (&[2], f("aJf")),
+            (&[2], f("aJcdEf")),
+            (&[4, 3], f("aJcdEf")),
+        ];
+        let (git_dir, ids) = mirror_of(dir.path(), &commits);
+        let got = {
+            let w = HistoryWalker::new(&git_dir, Limits::new(Duration::from_secs(60), 1 << 26));
+            let walk = w.line_walk(&ids[4], b"f", 2, 2, 10).unwrap();
+            assert_eq!(walk.merge_sides(), Some(MergeSides::None));
+            let ranges = |r: &LineHistoryRow| -> Vec<_> {
+                let of = |r: &LineRange| (r.old_start, r.old_len, r.new_start, r.new_len);
+                r.ranges.iter().map(of).collect()
+            };
+            let rows = walk.first_page().iter().map(ranges);
+            subjects(&walk).into_iter().zip(rows).collect::<Vec<_>>()
+        };
+        let row = |s: &str, r: (u32, u32, u32, u32)| (s.to_owned(), vec![r]);
+        assert_eq!(
+            got,
+            [
+                row("c4", (2, 1, 2, 1)),
+                row("c2", (2, 4, 2, 4)),
+                row("c1", (0, 0, 2, 4)),
+                row("c3", (2, 4, 2, 1)),
+            ]
+        );
+    }
+
+    /// Where two sides hold neighbouring lines of one commit, a deletion
+    /// between them counts, though no single side has both lines. `log -L`
+    /// lists it too: the merge 6 differs from both parents, so git follows
+    /// 4 (which has `p`) and 5 (`q`) to 3, which deleted the line between
+    /// them, and to 2, which added it.
+    #[test]
+    fn a_deletion_between_the_lines_of_two_sides_is_listed_as_git_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let commits: [(&[usize], Vec<u8>); 6] = [
+            (&[], b"p\nq\n".to_vec()),
+            (&[1], b"p\nd\nq\n".to_vec()),
+            (&[2], b"p\nq\n".to_vec()),
+            (&[3], b"p\n".to_vec()),
+            (&[3], b"q\n".to_vec()),
+            (&[4, 5], b"p\nq\n".to_vec()),
+        ];
+        let (git_dir, ids) = mirror_of(dir.path(), &commits);
+        let w = || HistoryWalker::new(&git_dir, Limits::new(Duration::from_secs(60), 1 << 26));
+        let walk = w().line_walk(&ids[5], b"f", 1, 2, 10).unwrap();
+        assert_eq!(subjects(&walk), ["c6", "c3", "c2", "c1"]);
+        assert_eq!(walk.merge_sides(), Some(MergeSides::None));
+        // The row shows it: three lines became two.
+        let r = walk.first_page()[1].ranges[0];
+        assert_eq!((r.old_start, r.old_len), (1, 3));
+        assert_eq!((r.new_start, r.new_len), (1, 2));
+        // `log -L` alone.
+        let git = git_that(dir.path(), "--always", "exit 1");
+        let walk = w().with_git_binary(&git);
+        let walk = walk.line_walk(&ids[5], b"f", 1, 2, 10).unwrap();
+        assert_eq!(subjects(&walk), ["c6", "c3", "c2", "c1"]);
+        assert_ne!(walk.merge_sides(), Some(MergeSides::None));
+    }
+
+    /// The walk has a time limit of its own. Past it the answer is
+    /// `log -L`'s rows and a disclosed shortfall, long before the request's
+    /// deadline. The limit never goes past that deadline.
+    #[test]
+    fn walk_over_every_parent_has_its_own_time_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |l: &str| format!("a\n{l}\nc\n").into_bytes();
+        let (git_dir, ids) = mirror_of(dir.path(), &reverting_merge(file));
+        let git = git_that(dir.path(), "--always", "exec /bin/sleep 300");
+        let limits = Limits::new(Duration::from_secs(120), 1 << 26);
+        let mut w = HistoryWalker::new(&git_dir, limits).with_git_binary(&git);
+        assert_eq!(w.every_parent_limit, EVERY_PARENT_LIMIT);
+        w.every_parent_limit = Duration::from_millis(500);
+        let t = Instant::now();
+        let walk = w.line_walk(&ids[3], b"f", 2, 2, 10).unwrap();
+        assert!(t.elapsed() < Duration::from_secs(60), "{:?}", t.elapsed());
+        assert_eq!(subjects(&walk), ["c1"]);
+        assert_eq!(walk.merge_sides(), Some(MergeSides::Unknown));
+        let left = w.within(Duration::from_secs(3600)).limits.deadline;
+        assert_eq!(left, limits.deadline);
+        assert!(w.within(Duration::ZERO).limits.deadline <= Instant::now());
     }
 
     /// Every commit the walk adds is proved an ancestor of the tip, as

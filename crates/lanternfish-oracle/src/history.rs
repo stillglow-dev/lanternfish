@@ -21,7 +21,7 @@
 //! starts from ids on standard input (H1). The oracle has no deadline or
 //! byte cap: it is test-side.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::Write;
 use std::os::unix::ffi::OsStringExt;
@@ -605,7 +605,26 @@ pub struct OLineHistory {
     /// `log -L` follows only one such parent there and drops the others,
     /// so these are where it can lose commits.
     pub merges_one_side: BTreeSet<String>,
+    /// The line ranges of each commit in `commits`.
+    pub ranges: BTreeMap<String, BTreeSet<ORange>>,
 }
+
+/// A range of lines that a commit changed: where it was in the parent and
+/// where it is in the commit. A side with no lines starts at 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ORange {
+    /// First line in the parent.
+    pub old_start: u32,
+    /// Lines in the parent.
+    pub old_len: u32,
+    /// First line in the commit.
+    pub new_start: u32,
+    /// Lines in the commit.
+    pub new_len: u32,
+}
+
+/// One entry of a `log -L`: the commit, whether it is a merge, its ranges.
+type LineLogRow = (String, bool, Vec<ORange>);
 
 /// The diff options `log -L` uses, whatever the configuration: git's
 /// line-log runs its own diff with every option at its default, so it
@@ -637,7 +656,9 @@ impl HistoryOracle {
     /// a hunk that touches the set brings in its whole old side, and a pure
     /// deletion touches it when it falls between two lines of the set.
     /// Every parent of a merge is followed; a commit reached from several
-    /// children takes the union. It never reads the walker's code or
+    /// children takes the union. A commit's ranges are the runs of
+    /// consecutive lines in its set that a hunk touches, each with the lines
+    /// it maps to in the parent. It never reads the walker's code or
     /// `log -L`, only plain diffs, so it is independent of the product;
     /// its agreement with `log -L` where `log -L` cannot lose a parent is
     /// the calibration test.
@@ -704,12 +725,20 @@ impl HistoryOracle {
             }
             if parents.is_empty() {
                 res.commits.insert(id.clone());
+                res.ranges.insert(id.clone(), run_ranges(&set, None)?);
                 continue;
             }
             let mut touched_by = 0;
             let mut per_parent = Vec::new();
             for p in parents {
-                let (touched, mapped) = match self.hunks(p, id, path)? {
+                let hunks = self.hunks(p, id, path)?;
+                if parents.len() == 1 {
+                    let ranges = run_ranges(&set, hunks.as_deref())?;
+                    if !ranges.is_empty() {
+                        res.ranges.insert(id.clone(), ranges);
+                    }
+                }
+                let (touched, mapped) = match hunks {
                     None => (true, BTreeSet::new()),
                     Some(hunks) => map_lines(&set, &hunks),
                 };
@@ -755,7 +784,8 @@ impl HistoryOracle {
         start: u32,
         end: u32,
     ) -> Result<Vec<(String, bool)>> {
-        self.line_log_grafted(None, tip, path, start, end)
+        let rows = self.line_log_grafted(None, tip, path, start, end)?;
+        Ok(rows.into_iter().map(|(id, m, _)| (id, m)).collect())
     }
 
     fn line_log_grafted(
@@ -765,11 +795,13 @@ impl HistoryOracle {
         path: &[u8],
         start: u32,
         end: u32,
-    ) -> Result<Vec<(String, bool)>> {
+    ) -> Result<Vec<LineLogRow>> {
         let mut l = format!("-L{start},{end}:").into_bytes();
         l.extend_from_slice(path);
         let mut a = os(&["log"]);
         a.push(OsString::from_vec(l));
+        // The walk aligns this way by itself; the patch must be told to.
+        a.extend(os(LINE_LOG_DIFF));
         a.extend(os(&[
             "--no-renames",
             "--no-notes",
@@ -782,13 +814,23 @@ impl HistoryOracle {
             "--end-of-options",
         ]));
         let out = self.git_grafted(graft, &[], a, Some(&stdin_ids(&[tip], self.algo)?))?;
-        let mut res = Vec::new();
+        let mut res: Vec<LineLogRow> = Vec::new();
         for line in out.split(|&b| b == b'\n') {
-            if let Some(h) = line.strip_prefix(b"\0") {
+            if line.starts_with(b"@@ -") {
+                // Content lines have a prefix, so this is a header.
+                let h = parse_hunk(line)?;
+                let row = res.last_mut().context("hunk before a commit")?;
+                row.2.push(ORange {
+                    old_start: if h.old_len == 0 { 0 } else { h.old_start },
+                    old_len: h.old_len,
+                    new_start: h.new_start,
+                    new_len: h.new_len,
+                });
+            } else if let Some(h) = line.strip_prefix(b"\0") {
                 let h = std::str::from_utf8(h)?;
                 let mut f = h.split(' ').filter(|s| !s.is_empty());
                 let id = f.next().context("log -L header")?.to_owned();
-                res.push((id, f.count() > 1));
+                res.push((id, f.count() > 1, Vec::new()));
             }
         }
         Ok(res)
@@ -804,7 +846,8 @@ impl HistoryOracle {
     /// edge itself. A commit is in the answer when some path lists it; a
     /// merge is changed when, for each of its real parents, a path through
     /// that parent lists it (its range differs from that parent's).
-    /// `merges_one_side` is left empty.
+    /// `merges_one_side` is left empty. A commit's ranges are those git
+    /// prints on each path, so ranges of two paths can overlap.
     ///
     /// It differs from O5 by construction in one corner: O5 (as `log -L`
     /// at a commit reached from several children) carries the union of the
@@ -878,12 +921,13 @@ impl HistoryOracle {
                 std::fs::write(&graft, g)?;
                 let choice: std::collections::HashMap<&str, &str> =
                     p.iter().map(|(m, c)| (m.as_str(), c.as_str())).collect();
-                for (id, _) in self.line_log_grafted(Some(&graft), tip, path, start, end)? {
+                for (id, _, ranges) in self.line_log_grafted(Some(&graft), tip, path, start, end)? {
                     match choice.get(id.as_str()) {
                         Some(c) => {
                             touched.insert((id.clone(), (*c).to_owned()));
                         }
                         None => {
+                            res.ranges.entry(id.clone()).or_default().extend(ranges);
                             res.commits.insert(id);
                         }
                     }
@@ -933,28 +977,73 @@ impl HistoryOracle {
             if line.starts_with(b"Binary files ") {
                 bail!("binary diff in a line-history fixture");
             }
-            let Some(h) = line.strip_prefix(b"@@ -") else {
-                continue;
-            };
-            let h = std::str::from_utf8(h)?;
-            let (old, rest) = h.split_once(" +").context("hunk header")?;
-            let new = rest.split(' ').next().context("hunk header")?;
-            let pair = |s: &str| -> Result<(u32, u32)> {
-                Ok(match s.split_once(',') {
-                    Some((a, b)) => (a.parse()?, b.parse()?),
-                    None => (s.parse()?, 1),
-                })
-            };
-            let ((old_start, old_len), (new_start, new_len)) = (pair(old)?, pair(new)?);
-            hunks.push(Hunk {
-                old_start,
-                old_len,
-                new_start,
-                new_len,
-            });
+            if line.starts_with(b"@@ -") {
+                hunks.push(parse_hunk(line)?);
+            }
         }
         Ok(Some(hunks))
     }
+}
+
+/// A `@@ -a[,b] +c[,d] @@` line.
+fn parse_hunk(line: &[u8]) -> Result<Hunk> {
+    let h = line.strip_prefix(b"@@ -").context("hunk header")?;
+    let end = h.windows(3).position(|w| w == b" @@");
+    let h = std::str::from_utf8(&h[..end.context("hunk header")?])?;
+    let (old, new) = h.split_once(" +").context("hunk header")?;
+    let pair = |s: &str| -> Result<(u32, u32)> {
+        Ok(match s.split_once(',') {
+            Some((a, b)) => (a.parse()?, b.parse()?),
+            None => (s.parse()?, 1),
+        })
+    };
+    let ((old_start, old_len), (new_start, new_len)) = (pair(old)?, pair(new)?);
+    Ok(Hunk {
+        old_start,
+        old_len,
+        new_start,
+        new_len,
+    })
+}
+
+/// The runs of consecutive lines in `set` that a hunk touches, each with
+/// the lines it maps to. Without hunks (a root, or a parent that lacks the
+/// file) every run is new.
+fn run_ranges(set: &BTreeSet<u32>, hunks: Option<&[Hunk]>) -> Result<BTreeSet<ORange>> {
+    let mut runs: Vec<BTreeSet<u32>> = Vec::new();
+    for &n in set {
+        match runs.last_mut().filter(|r| r.last() == Some(&(n - 1))) {
+            Some(r) => drop(r.insert(n)),
+            None => runs.push(BTreeSet::from([n])),
+        }
+    }
+    let mut out = BTreeSet::new();
+    for run in runs {
+        let (touched, old) = match hunks {
+            None => (true, BTreeSet::new()),
+            Some(h) => map_lines(&run, h),
+        };
+        if !touched {
+            continue;
+        }
+        let span = |s: &BTreeSet<u32>| -> Result<(u32, u32)> {
+            let (Some(a), Some(b)) = (s.first(), s.last()) else {
+                return Ok((0, 0));
+            };
+            if (b - a + 1) as usize != s.len() {
+                bail!("a run of lines maps to more than one run");
+            }
+            Ok((*a, b - a + 1))
+        };
+        let ((old_start, old_len), (new_start, new_len)) = (span(&old)?, span(&run)?);
+        out.insert(ORange {
+            old_start,
+            old_len,
+            new_start,
+            new_len,
+        });
+    }
+    Ok(out)
 }
 
 /// Map a set of lines of the new side back through `-U0` hunks: whether a
