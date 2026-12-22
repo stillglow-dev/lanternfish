@@ -2,10 +2,10 @@
 //! snapshot are read, what is said of the others, and that a content is
 //! stored once although every snapshot answers for itself.
 //!
-//! The reader is a stub: [`Stub`] turns a small JSON text into a graph. It
-//! runs beside the real npm parser, so the rows that existed before the lock
-//! tables are there as well. No network; git runs only through
-//! `lanternfish_core::git`.
+//! In most tests the reader is a stub: [`Stub`] turns a small JSON text into
+//! a graph. It runs beside the real npm parser, so the rows that existed
+//! before the lock tables are there as well. The tests that say so use the
+//! real readers. No network; git runs only through `lanternfish_core::git`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -78,6 +78,8 @@ impl EcosystemParser for Stub {
         } else {
             (JsParser.parse(input), "package-lock.json", LockFormat::Npm)
         };
+        // The stub answers for the lockfiles, not the real reader.
+        out.locks.clear();
         for f in input.files {
             let Some(dir) = f.path.strip_suffix(name) else {
                 continue;
@@ -660,27 +662,186 @@ fn a_lockfile_whose_blob_is_gone_is_disclosed() {
     );
 }
 
-/// The parsers of today have no reader yet: no lockfile passes for read.
+/// The real parsers, as every build uses them.
+fn build_with_real_readers(repo: &Repo, opts: &ExtractOptions) -> Connection {
+    let owned = default_parsers();
+    let parsers: Vec<&dyn EcosystemParser> = owned.iter().map(|p| p.as_ref()).collect();
+    repo.build(&parsers, opts)
+}
+
+/// Manifest, lockfile, state and reason of every module with a lockfile.
+fn modules(conn: &Connection) -> Vec<String> {
+    rows(
+        conn,
+        "SELECT m.manifest_path, f.path, l.roots_state, l.reason
+           FROM bf_lock_module l JOIN module m ON m.id = l.module_id
+           JOIN bf_lockfile f ON f.id = l.lockfile_id
+          ORDER BY m.manifest_path",
+    )
+}
+
+/// The real parsers: a lockfile without a reader does not pass for read, and
+/// one beside it that has a reader is.
 #[test]
-fn without_a_reader_no_lockfile_is_read() {
+fn a_lockfile_without_a_reader_is_not_read() {
     let mut repo = Repo::new("noreader");
     repo.pin(
         "refs/heads/main",
-        &[("package.json", PKG), ("package-lock.json", LOCK)],
+        &[
+            ("npm/package.json", PKG),
+            ("npm/package-lock.json", LOCK),
+            ("pnpm/package.json", PKG),
+            ("pnpm/pnpm-lock.yaml", "lockfileVersion: '9.0'\n"),
+            ("yarn/package.json", PKG),
+            ("yarn/yarn.lock", "# yarn lockfile v1\n"),
+        ],
     );
-    let owned = default_parsers();
-    let parsers: Vec<&dyn EcosystemParser> = owned.iter().map(|p| p.as_ref()).collect();
-    // Goes with the readers: then a file that they do read is `read`.
-    let conn = repo.build(&parsers, &opts());
+    let conn = build_with_real_readers(&repo, &opts());
     assert_eq!(
         occurrences(&conn),
         [
-            "refs/heads/main package-lock.json 0 not_read format_not_parsed not_read \
-          format_not_parsed"
+            "refs/heads/main npm/package-lock.json 1 read - read -",
+            "refs/heads/main pnpm/pnpm-lock.yaml 0 not_read format_not_parsed not_read \
+             format_not_parsed",
+            "refs/heads/main yarn/yarn.lock 0 not_read format_not_parsed not_read \
+             format_not_parsed",
         ]
     );
-    assert_eq!(n(&conn, "bf_lock"), 0);
+    assert_eq!(n(&conn, "bf_lock"), 1);
     assert!(has_lock_facts(&conn));
+}
+
+/// What npm writes for [`PKG`], with an address that holds a credential.
+const REAL_NPM: &str = r#"{
+  "name": "app",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {"name": "app", "dependencies": {"left-pad": "^1.0.0"}},
+    "node_modules/left-pad": {
+      "version": "1.3.0",
+      "resolved": "https://user:planted-secret@npm.example.test/left-pad.tgz",
+      "dependencies": {"only-indirect": "^2.0.0"}
+    },
+    "node_modules/only-indirect": {"version": "2.0.0", "dev": true}
+  }
+}
+"#;
+
+/// The real readers' graphs and joins, npm and Cargo in one snapshot, row by
+/// row.
+#[test]
+fn what_the_real_readers_read_is_stored() {
+    let mut repo = Repo::new("realreaders");
+    repo.pin(
+        "refs/heads/main",
+        &[
+            ("web/package.json", PKG),
+            ("web/package-lock.json", REAL_NPM),
+            (
+                "Cargo.toml",
+                "[package]\nname = \"tool\"\nversion = \"0.1.0\"\n[dependencies]\na = \"1\"\n",
+            ),
+            (
+                "Cargo.lock",
+                "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"1.2.0\"\n\
+                 source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+                 dependencies = [\n \"b\",\n]\n\n\
+                 [[package]]\nname = \"b\"\nversion = \"3.0.0\"\n\
+                 source = \"git+https://user:planted-secret@host.example.test/b#0123\"\n\n\
+                 [[package]]\nname = \"tool\"\nversion = \"0.1.0\"\n\
+                 dependencies = [\n \"a\",\n]\n",
+            ),
+        ],
+    );
+    let conn = build_with_real_readers(&repo, &opts());
+    assert_eq!(
+        occurrences(&conn),
+        [
+            "refs/heads/main Cargo.lock 1 read - read -",
+            "refs/heads/main web/package-lock.json 1 read - read -",
+        ]
+    );
+    let entry = "l.format, e.n, e.name, e.version, e.src";
+    assert_eq!(
+        rows(
+            &conn,
+            &format!(
+                "SELECT {entry} FROM bf_lock_entry e JOIN bf_lock l ON l.id = e.lock_id
+                  ORDER BY l.format, e.n"
+            )
+        ),
+        [
+            "cargo 0 a 1.2.0 -",
+            "cargo 1 b 3.0.0 2",
+            "cargo 2 tool 0.1.0 1",
+            "npm 0 app  1",
+            "npm 1 left-pad 1.3.0 -",
+            "npm 2 only-indirect 2.0.0 -",
+        ]
+    );
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT l.format, e.child, e.parent, e.kind FROM bf_lock_edge e
+               JOIN bf_lock l ON l.id = e.lock_id ORDER BY l.format, e.child"
+        ),
+        ["cargo 0 2 4", "cargo 1 0 4", "npm 1 0 0", "npm 2 1 0"]
+    );
+    assert_eq!(
+        modules(&conn),
+        [
+            "Cargo.toml Cargo.lock read -",
+            "web/package.json web/package-lock.json read -",
+        ]
+    );
+    // Each starts at its own entry.
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT m.manifest_path, r.entry, r.kind FROM bf_lock_root r
+               JOIN module m ON m.id = r.module_id ORDER BY m.manifest_path"
+        ),
+        ["Cargo.toml 2 5", "web/package.json 0 5"]
+    );
+    drop(conn);
+    let db = std::fs::read(repo.root.join("g.db")).unwrap();
+    let secret = b"planted-secret";
+    assert!(!db.windows(secret.len()).any(|w| w == secret));
+}
+
+/// The real reader: a content is stored once under both of npm's file names,
+/// and each module is judged by its own manifest.
+#[test]
+fn one_content_under_two_names_beside_different_manifests() {
+    let more = r#"{"name": "app", "dependencies": {"left-pad": "^1.0.0", "added": "^1.0.0"}}"#;
+    let mut repo = Repo::new("twonames");
+    repo.pin(
+        "refs/heads/main",
+        &[
+            ("a/package.json", PKG),
+            ("a/package-lock.json", REAL_NPM),
+            ("b/package.json", more),
+            ("b/npm-shrinkwrap.json", REAL_NPM),
+        ],
+    );
+    let conn = build_with_real_readers(&repo, &opts());
+    assert_eq!(n(&conn, "bf_lock"), 1);
+    assert_eq!(n(&conn, "bf_lock_entry"), 3);
+    assert_eq!(
+        occurrences(&conn),
+        [
+            "refs/heads/main a/package-lock.json 1 read - read -",
+            "refs/heads/main b/npm-shrinkwrap.json 1 read - read -",
+        ]
+    );
+    assert_eq!(
+        modules(&conn),
+        [
+            "a/package.json a/package-lock.json read -",
+            "b/package.json b/npm-shrinkwrap.json partial stale_lockfile",
+        ]
+    );
 }
 
 #[test]
@@ -1028,12 +1189,12 @@ fn the_build_command_excludes_and_records_the_globs() {
         cmd.output().unwrap()
     };
     let recorded = "SELECT value FROM meta WHERE key = 'never_index_content'";
-    for (globs, want, reason) in [
-        (&[][..], "[]", "format_not_parsed"),
+    for (globs, want, read) in [
+        (&[][..], "[]", "read -"),
         (
             &["x/**", "*.json"][..],
             r#"["x/**","*.json"]"#,
-            "excluded_by_config",
+            "not_read excluded_by_config",
         ),
     ] {
         let o = build(globs);
@@ -1041,8 +1202,11 @@ fn the_build_command_excludes_and_records_the_globs() {
         let conn = open_read_only(&out).unwrap();
         assert_eq!(rows(&conn, recorded), [want]);
         assert_eq!(
-            rows(&conn, "SELECT entries_reason FROM bf_lockfile"),
-            [reason]
+            rows(
+                &conn,
+                "SELECT entries_state, entries_reason FROM bf_lockfile"
+            ),
+            [read]
         );
     }
     assert!(!build(&["src/{a"]).status.success(), "an invalid glob");
