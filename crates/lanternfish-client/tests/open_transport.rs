@@ -280,8 +280,24 @@ fn open_mode_says_when_nothing_listens() {
     assert_eq!(got.err(), Some(FramedError::Refused));
 }
 
+/// Is `req` a whole request: its head, and the body its `Content-Length`
+/// (none: no body) says?
+fn whole(req: &[u8]) -> bool {
+    let Some(head) = req.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let body: usize = String::from_utf8_lossy(&req[..head])
+        .lines()
+        .filter_map(|l| l.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .map_or(0, |(_, v)| v.trim().parse().unwrap());
+    req.len() >= head + 4 + body
+}
+
 /// A plain HTTP server on 127.0.0.1 that answers every request with a 303
 /// to `target`.
+/// It reads each request to its end first: closing with some of it unread
+/// resets the connection, and the client may then lose the answer.
 fn redirector(target: &str) -> String {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
@@ -290,8 +306,13 @@ fn redirector(target: &str) -> String {
         use std::io::{Read, Write};
         for s in l.incoming() {
             let Ok(mut s) = s else { continue };
-            let mut buf = [0u8; 8192];
-            let _ = s.read(&mut buf);
+            let (mut req, mut buf) = (Vec::new(), [0u8; 8192]);
+            while !whole(&req) {
+                match s.read(&mut buf) {
+                    Ok(n) if n > 0 => req.extend_from_slice(&buf[..n]),
+                    _ => break,
+                }
+            }
             let _ = write!(
                 s,
                 "HTTP/1.1 303 See Other\r\nlocation: {target}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
