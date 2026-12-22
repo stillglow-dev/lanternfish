@@ -126,6 +126,8 @@ struct Pkg {
     version: Option<String>,
     private: bool,
     package_manager: Option<String>,
+    /// The tools that `devEngines.packageManager` allows.
+    dev_engines: Vec<String>,
     /// `workspaces` globs, if the field is present.
     workspaces: Option<Vec<String>>,
     /// The names that `peerDependenciesMeta` marks as optional.
@@ -457,6 +459,17 @@ impl<'a> Extractor<'a> {
             .filter(|(_, meta)| meta.get("optional").and_then(Value::as_bool) == Some(true))
             .map(|(name, _)| name.clone())
             .collect();
+        // One tool or a list of them, each with its `name`.
+        let dev_engines = match v.get("devEngines").and_then(|e| e.get("packageManager")) {
+            Some(Value::Array(all)) => all.as_slice(),
+            Some(one) => std::slice::from_ref(one),
+            None => &[],
+        };
+        let dev_engines = dev_engines
+            .iter()
+            .filter_map(|tool| tool.get("name")?.as_str())
+            .map(str::to_string)
+            .collect();
         Some(Pkg {
             file: i,
             dir,
@@ -465,6 +478,7 @@ impl<'a> Extractor<'a> {
             version: str_field("version"),
             private,
             package_manager: str_field("packageManager"),
+            dev_engines,
             workspaces,
             optional_peers,
             deps,
@@ -923,17 +937,7 @@ impl<'a> Extractor<'a> {
         if given.is_empty() {
             return;
         }
-        // Folder -> whether its `packageManager` names a tool that does not
-        // install from the lockfiles of npm.
-        let not_npm: HashSet<&str> = pkgs
-            .iter()
-            .filter(|p| {
-                let tool = p.package_manager.as_deref().map(str::trim);
-                let tool = tool.and_then(|t| t.split('@').next());
-                tool.is_some_and(|t| !matches!(t, "" | "npm"))
-            })
-            .map(|p| p.dir.as_str())
-            .collect();
+        let not_npm = other_tool_folders(pkgs, files);
         let mut in_force: HashMap<usize, Vec<usize>> = HashMap::new();
         for (i, p) in pkgs.iter().enumerate() {
             let bs = self
@@ -947,8 +951,10 @@ impl<'a> Extractor<'a> {
                 continue;
             }
             let root = ws_root.get(i).copied().unwrap_or(&p.dir);
-            let no_npm = not_npm.contains(root);
             let lock = [root, p.dir.as_str()].into_iter().find_map(|d| {
+                // The root's tool installs its members too. A member that
+                // names one of its own does not use npm's file beside it.
+                let no_npm = not_npm.contains(root) || not_npm.contains(d);
                 given
                     .get(d)?
                     .iter()
@@ -1243,6 +1249,34 @@ fn build_system(
         .get(root_dir)
         .and_then(|ls| ls.iter().min_by_key(|l| l.rank(BuildSystem::Npm)))
         .map_or(BuildSystem::Npm, Lock::build_system)
+}
+
+/// The folders whose own files say that they are installed with another tool
+/// than npm. The first that says anything decides: `packageManager`,
+/// `devEngines`, then a `pnpm-workspace.yaml`.
+fn other_tool_folders<'p>(pkgs: &'p [Pkg], files: &'p [SourceFile]) -> HashSet<&'p str> {
+    let mut other: HashSet<&str> = files
+        .iter()
+        .filter(|f| basename(&f.path) == "pnpm-workspace.yaml")
+        .map(|f| dirname(&f.path))
+        .collect();
+    for p in pkgs {
+        let named = p.package_manager.as_deref().map(str::trim);
+        let named = named
+            .and_then(|t| t.split('@').next())
+            .filter(|t| !t.is_empty());
+        let uses_npm = match named {
+            Some(tool) => tool == "npm",
+            None if p.dev_engines.is_empty() => continue,
+            None => p.dev_engines.iter().any(|t| t == "npm"),
+        };
+        if uses_npm {
+            other.remove(p.dir.as_str());
+        } else {
+            other.insert(&p.dir);
+        }
+    }
+    other
 }
 
 /// The lockfile that pins a module: its workspace root's, else its own.

@@ -603,6 +603,102 @@ fn a_lockfile_of_a_tool_that_is_not_used_is_not_in_force() {
     assert_eq!(got.lockfile("p/package.json"), "none");
 }
 
+/// npm's lockfile is in force only if no file of the project names another
+/// tool. The first of `packageManager`, `devEngines` and
+/// `pnpm-workspace.yaml` that says anything decides.
+#[test]
+fn a_tool_can_be_named_in_other_places() {
+    let npm = v3(&[
+        r#""":{"dependencies":{"a":"1"}}"#,
+        r#""node_modules/a":{"version":"1.2.0"}"#,
+    ]);
+    let pnpm = r#""devEngines":{"packageManager":{"name":"pnpm","version":"10"}},"#;
+    let either = r#""devEngines":{"packageManager":[{"name":"pnpm"},{"name":"npm"}]},"#;
+    let neither = r#""devEngines":{"packageManager":[{"name":"pnpm"},{"name":"yarn"}]},"#;
+    let runtime = r#""devEngines":{"runtime":{"name":"node"}},"#;
+    let odd = r#""devEngines":{"packageManager":["pnpm",{"name":7}]},"#;
+    let manager = r#""packageManager":"npm@11.0.0","#;
+    let both = format!("{manager}{pnpm}");
+    for (fields, workspace_file, in_force) in [
+        ("", false, true),
+        ("", true, false),
+        (pnpm, false, false),
+        (either, false, true),
+        (either, true, true),
+        (neither, false, false),
+        (runtime, false, true),
+        (runtime, true, false),
+        (odd, false, true),
+        (manager, true, true),
+        (&both, false, true),
+    ] {
+        let manifest = format!(r#"{{{fields}"dependencies":{{"a":"1"}}}}"#);
+        let mut files = vec![("package.json", &manifest[..]), ("package-lock.json", &npm)];
+        if workspace_file {
+            files.push(("pnpm-workspace.yaml", "packages:\n  - p/*\n"));
+        }
+        let got = join(&files);
+        let want = if in_force {
+            ("package-lock.json", "read")
+        } else {
+            ("none", "none")
+        };
+        let state = got.state("package.json");
+        assert_eq!(
+            (got.lockfile("package.json"), &state[..]),
+            want,
+            "{fields} {workspace_file}"
+        );
+    }
+}
+
+#[test]
+fn a_member_can_name_its_own_tool() {
+    let npm = v1(&[r#""a":{"version":"1.2.0"}"#]);
+    let member = |fields: &str| format!(r#"{{{fields}"dependencies":{{"a":"1"}}}}"#);
+    let yarn = member(r#""packageManager":"yarn@4.1.0","#);
+    let pnpm = member(r#""devEngines":{"packageManager":{"name":"pnpm"}},"#);
+    for (root, manifest, in_force) in [
+        ("", member(""), true),
+        ("", yarn.clone(), false),
+        ("", pnpm, false),
+        (r#""packageManager":"npm@11.0.0","#, yarn.clone(), false),
+        // The root's tool installs its members too.
+        (
+            r#""packageManager":"yarn@4.1.0","#,
+            member(r#""packageManager":"npm@11.0.0","#),
+            false,
+        ),
+    ] {
+        let got = join(&[
+            ("package.json", &format!(r#"{{{root}"workspaces":["p"]}}"#)),
+            ("p/package.json", &manifest),
+            ("p/package-lock.json", &npm),
+        ]);
+        let want = if in_force {
+            "p/package-lock.json"
+        } else {
+            "none"
+        };
+        assert_eq!(got.lockfile("p/package.json"), want, "{root} {manifest}");
+    }
+    // The lockfile of the root is the root's to judge.
+    let got = join(&[
+        ("package.json", r#"{"workspaces":["p"]}"#),
+        (
+            "package-lock.json",
+            &v3(&[
+                r#""":{"workspaces":["p"]}"#,
+                r#""node_modules/a":{"version":"1.2.0"}"#,
+                r#""p":{"dependencies":{"a":"1"}}"#,
+            ]),
+        ),
+        ("p/package.json", &yarn),
+    ]);
+    assert_eq!(got.lockfile("p/package.json"), "package-lock.json");
+    assert_eq!(got.state("p/package.json"), "read");
+}
+
 #[test]
 fn the_lockfile_of_the_projects_own_tool_is_in_force() {
     let npm = v3(&[
