@@ -324,6 +324,19 @@ fn a_snippet_with_the_replacement_character_gets_the_note() {
     assert!(t.contains("note: the query holds U+FFFD"), "{t}");
 }
 
+#[test]
+fn a_claim_with_the_replacement_character_gets_the_note() {
+    let claim =
+        |q: &str| json!({"claims": [{"kind": "contains", "repo": REPO, "subject": {"query": q}}]});
+    let graph = corpus::build_graph(&fx().m, &fx()._dir.path().join("claims.db"));
+    let db = lanternfish_server::deps::DepsDb::open(&graph).unwrap();
+    let c = core_on(Toolset::new(Arm::Full, Some(db)).unwrap());
+    let (v, _) = call(&c, "verify_claims", claim("caf\u{FFFD} LATINMARK"));
+    assert!(v["query_note"].is_string(), "{v}");
+    let (v, _) = call(&c, "verify_claims", claim("LATINMARK"));
+    assert!(v.get("query_note").is_none(), "{v}");
+}
+
 /// The Zoekt form carries base64, so it gives the file's own bytes, as
 /// Zoekt does: nothing is altered and nothing needs saying.
 #[test]
