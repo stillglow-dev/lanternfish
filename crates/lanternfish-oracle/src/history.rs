@@ -1,4 +1,5 @@
-//! The history oracles O1 to O4 (`design/history.md` §3.1, §3.2).
+//! The history oracles O1 to O6 (`design/history.md` §3.1, §3.2; O5 and
+//! O6 are line history over every parent).
 //!
 //! Each is built from plain git reads and the shared definitions only, and
 //! independently of how the walker (`lanternfish_core::git::history`)
@@ -12,13 +13,15 @@
 //! | O2 | `log -G` | (a cross-check of O1, not an oracle) |
 //! | O3 file history | `log --full-history --no-merges --no-renames` with `core.commitGraph=false` | enumeration and a pathspec-limited `diff-tree` stream |
 //! | O4 blame | `blame --line-porcelain` | `blame --porcelain` |
+//! | O5 line history | `rev-list --topo-order --parents`, one `diff-tree -U0` per edge, line sets | `log -L`, then (where a merge may hide a change) interval sets over a `diff-tree --stdin` stream |
+//! | O6 line history | plain `log -L` along each root path, merges grafted to one parent: git maps every range | as O5 |
 //!
 //! Every command carries H9's fixed configuration through
 //! [`lanternfish_core::git::history::history_command`], and every walk
 //! starts from ids on standard input (H1). The oracle has no deadline or
 //! byte cap: it is test-side.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::Write;
 use std::os::unix::ffi::OsStringExt;
@@ -189,7 +192,23 @@ impl HistoryOracle {
     }
 
     fn git(&self, pre: &[&str], args: Vec<OsString>, stdin: Option<&[u8]>) -> Result<Vec<u8>> {
+        self.git_grafted(None, pre, args, stdin)
+    }
+
+    /// [`Self::git`], with `GIT_GRAFT_FILE` pointing at `graft` instead of
+    /// the hardened path that cannot exist (O6 only).
+    fn git_grafted(
+        &self,
+        graft: Option<&Path>,
+        pre: &[&str],
+        args: Vec<OsString>,
+        stdin: Option<&[u8]>,
+    ) -> Result<Vec<u8>> {
         let mut cmd = history_command(&git_binary(), &self.git_dir, self.algo);
+        if let Some(g) = graft {
+            cmd.env("GIT_GRAFT_FILE", g);
+            cmd.arg("-c").arg("advice.graftFileDeprecated=false");
+        }
         for c in pre {
             cmd.arg("-c").arg(c);
         }
@@ -586,7 +605,26 @@ pub struct OLineHistory {
     /// `log -L` follows only one such parent there and drops the others,
     /// so these are where it can lose commits.
     pub merges_one_side: BTreeSet<String>,
+    /// The line ranges of each commit in `commits`.
+    pub ranges: BTreeMap<String, BTreeSet<ORange>>,
 }
+
+/// A range of lines that a commit changed: where it was in the parent and
+/// where it is in the commit. A side with no lines starts at 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ORange {
+    /// First line in the parent.
+    pub old_start: u32,
+    /// Lines in the parent.
+    pub old_len: u32,
+    /// First line in the commit.
+    pub new_start: u32,
+    /// Lines in the commit.
+    pub new_len: u32,
+}
+
+/// One entry of a `log -L`: the commit, whether it is a merge, its ranges.
+type LineLogRow = (String, bool, Vec<ORange>);
 
 /// The diff options `log -L` uses, whatever the configuration: git's
 /// line-log runs its own diff with every option at its default, so it
@@ -618,7 +656,9 @@ impl HistoryOracle {
     /// a hunk that touches the set brings in its whole old side, and a pure
     /// deletion touches it when it falls between two lines of the set.
     /// Every parent of a merge is followed; a commit reached from several
-    /// children takes the union. It never reads the walker's code or
+    /// children takes the union. A commit's ranges are the runs of
+    /// consecutive lines in its set that a hunk touches, each with the lines
+    /// it maps to in the parent. It never reads the walker's code or
     /// `log -L`, only plain diffs, so it is independent of the product;
     /// its agreement with `log -L` where `log -L` cannot lose a parent is
     /// the calibration test.
@@ -658,23 +698,7 @@ impl HistoryOracle {
         if start == 0 || end < start {
             bail!("bad range {start}..={end}");
         }
-        let out = self.git(
-            &[],
-            os(&[
-                "rev-list",
-                "--topo-order",
-                "--parents",
-                "--stdin",
-                "--end-of-options",
-            ]),
-            Some(&stdin_ids(&[tip], self.algo)?),
-        )?;
-        let mut order = Vec::new();
-        for line in String::from_utf8(out)?.lines() {
-            let mut f = line.split(' ').map(str::to_owned);
-            let id = f.next().ok_or_else(|| anyhow!("empty rev-list line"))?;
-            order.push((id, f.collect::<Vec<_>>()));
-        }
+        let order = self.children_first(tip)?;
         let mut sets: std::collections::HashMap<String, BTreeSet<u32>> = Default::default();
         sets.insert(tip.to_owned(), (start..=end).collect());
         let mut res = OLineHistory::default();
@@ -685,12 +709,20 @@ impl HistoryOracle {
             }
             if parents.is_empty() {
                 res.commits.insert(id.clone());
+                res.ranges.insert(id.clone(), run_ranges(&set, None)?);
                 continue;
             }
             let mut touched_by = 0;
             let mut per_parent = Vec::new();
             for p in parents {
-                let (touched, mapped) = match self.hunks(p, id, path)? {
+                let hunks = self.hunks(p, id, path)?;
+                if parents.len() == 1 {
+                    let ranges = run_ranges(&set, hunks.as_deref())?;
+                    if !ranges.is_empty() {
+                        res.ranges.insert(id.clone(), ranges);
+                    }
+                }
+                let (touched, mapped) = match hunks {
                     None => (true, BTreeSet::new()),
                     Some(hunks) => map_lines(&set, &hunks),
                 };
@@ -721,6 +753,79 @@ impl HistoryOracle {
         Ok(res)
     }
 
+    /// Every commit of `tip`'s history with its parents, children first.
+    fn children_first(&self, tip: &str) -> Result<Vec<(String, Vec<String>)>> {
+        let out = self.git(
+            &[],
+            os(&[
+                "rev-list",
+                "--topo-order",
+                "--parents",
+                "--stdin",
+                "--end-of-options",
+            ]),
+            Some(&stdin_ids(&[tip], self.algo)?),
+        )?;
+        let mut order = Vec::new();
+        for line in String::from_utf8(out)?.lines() {
+            let mut f = line.split(' ').map(str::to_owned);
+            let id = f.next().ok_or_else(|| anyhow!("empty rev-list line"))?;
+            order.push((id, f.collect::<Vec<_>>()));
+        }
+        Ok(order)
+    }
+
+    /// The one kind of commit O5 lists and O6 does not, by construction:
+    /// two sides bring neighbouring lines of the range to a commit that
+    /// only deleted what stood between them. O5 carries the union of the
+    /// sides, which holds both lines, so the deletion touches it; on each
+    /// path alone one of the two is missing. This walk carries the line set
+    /// of every single path apart, and returns the commits with one parent
+    /// whose diff touches the union of those sets and none of them. A hunk
+    /// with lines of its own that touches a union touches one of its sets,
+    /// so only pure deletions can qualify. A commit that is reached only
+    /// through the lines such a deletion removed is not returned: no path's
+    /// set has them. There are at most as many sets as paths, so ask only
+    /// where [`Self::line_history_paths`] answers.
+    pub fn line_history_between_sides(
+        &self,
+        tip: &str,
+        path: &[u8],
+        start: u32,
+        end: u32,
+    ) -> Result<BTreeSet<String>> {
+        if start == 0 || end < start {
+            bail!("bad range {start}..={end}");
+        }
+        type Sets = BTreeSet<BTreeSet<u32>>;
+        let mut sets: std::collections::HashMap<String, Sets> = Default::default();
+        sets.insert(tip.to_owned(), Sets::from([(start..=end).collect()]));
+        let mut res = BTreeSet::new();
+        for (id, parents) in self.children_first(tip)? {
+            let Some(alone) = sets.remove(&id) else {
+                continue;
+            };
+            for p in &parents {
+                let Some(hunks) = self.hunks(p, &id, path)? else {
+                    continue;
+                };
+                let mut touched = false;
+                for set in &alone {
+                    let (t, mapped) = map_lines(set, &hunks);
+                    touched |= t;
+                    if !mapped.is_empty() {
+                        sets.entry(p.clone()).or_default().insert(mapped);
+                    }
+                }
+                let union: BTreeSet<u32> = alone.iter().flatten().copied().collect();
+                if parents.len() == 1 && !touched && map_lines(&union, &hunks).0 {
+                    res.insert(id.clone());
+                }
+            }
+        }
+        Ok(res)
+    }
+
     /// A cross-check of O5, not an oracle (as O2 is of O1): plain
     /// `log -L<start>,<end>:<path> --no-renames` from `tip`, as (commit,
     /// is a merge) in git's order. Its commits and merges are within O5's,
@@ -736,10 +841,24 @@ impl HistoryOracle {
         start: u32,
         end: u32,
     ) -> Result<Vec<(String, bool)>> {
+        let rows = self.line_log_grafted(None, tip, path, start, end)?;
+        Ok(rows.into_iter().map(|(id, m, _)| (id, m)).collect())
+    }
+
+    fn line_log_grafted(
+        &self,
+        graft: Option<&Path>,
+        tip: &str,
+        path: &[u8],
+        start: u32,
+        end: u32,
+    ) -> Result<Vec<LineLogRow>> {
         let mut l = format!("-L{start},{end}:").into_bytes();
         l.extend_from_slice(path);
         let mut a = os(&["log"]);
         a.push(OsString::from_vec(l));
+        // The walk aligns this way by itself; the patch must be told to.
+        a.extend(os(LINE_LOG_DIFF));
         a.extend(os(&[
             "--no-renames",
             "--no-notes",
@@ -751,17 +870,136 @@ impl HistoryOracle {
             "--stdin",
             "--end-of-options",
         ]));
-        let out = self.git(&[], a, Some(&stdin_ids(&[tip], self.algo)?))?;
-        let mut res = Vec::new();
+        let out = self.git_grafted(graft, &[], a, Some(&stdin_ids(&[tip], self.algo)?))?;
+        let mut res: Vec<LineLogRow> = Vec::new();
         for line in out.split(|&b| b == b'\n') {
-            if let Some(h) = line.strip_prefix(b"\0") {
+            if line.starts_with(b"@@ -") {
+                // Content lines have a prefix, so this is a header.
+                let h = parse_hunk(line)?;
+                let row = res.last_mut().context("hunk before a commit")?;
+                row.2.push(ORange {
+                    old_start: if h.old_len == 0 { 0 } else { h.old_start },
+                    old_len: h.old_len,
+                    new_start: h.new_start,
+                    new_len: h.new_len,
+                });
+            } else if let Some(h) = line.strip_prefix(b"\0") {
                 let h = std::str::from_utf8(h)?;
                 let mut f = h.split(' ').filter(|s| !s.is_empty());
                 let id = f.next().context("log -L header")?.to_owned();
-                res.push((id, f.count() > 1));
+                res.push((id, f.count() > 1, Vec::new()));
             }
         }
         Ok(res)
+    }
+
+    /// O6, line history over every parent by git's own range mapping
+    /// (backlog R156 stage 2): an oracle that shares no line arithmetic
+    /// with O5 or the product. It lists every path from `tip` to a root
+    /// (a choice of one parent at each merge), and for each runs plain
+    /// `log -L` with a graft file that leaves each merge on the path only
+    /// its chosen parent. The history git then walks has no merge, so git's
+    /// merge rule cannot drop a side, and git maps the range across every
+    /// edge itself. A commit is in the answer when some path lists it; a
+    /// merge is changed when, for each of its real parents, a path through
+    /// that parent lists it (its range differs from that parent's).
+    /// `merges_one_side` is left empty. A commit's ranges are those git
+    /// prints on each path, so ranges of two paths can overlap.
+    ///
+    /// It differs from O5 by construction in one corner: O5 (as `log -L`
+    /// at a commit reached from several children) carries the union of the
+    /// ranges, while each path here carries its own. A pure deletion that
+    /// falls between two lines of the range touches it only when both lines
+    /// are in one set, so it can touch the union and no single path's
+    /// range ([`Self::line_history_between_sides`]). `None` when there are more than `max_paths` paths.
+    pub fn line_history_paths(
+        &self,
+        tip: &str,
+        path: &[u8],
+        start: u32,
+        end: u32,
+        max_paths: usize,
+    ) -> Result<Option<OLineHistory>> {
+        if start == 0 || end < start {
+            bail!("bad range {start}..={end}");
+        }
+        let out = self.git(
+            &[],
+            os(&["rev-list", "--parents", "--stdin", "--end-of-options"]),
+            Some(&stdin_ids(&[tip], self.algo)?),
+        )?;
+        let mut parents: std::collections::HashMap<String, Vec<String>> = Default::default();
+        for line in String::from_utf8(out)?.lines() {
+            let mut f = line.split(' ').map(str::to_owned);
+            let id = f.next().ok_or_else(|| anyhow!("empty rev-list line"))?;
+            parents.insert(id, f.collect());
+        }
+        // Every path from the tip, as its (merge, chosen parent) choices.
+        let mut paths: Vec<Vec<(String, String)>> = Vec::new();
+        let mut stack: Vec<(String, Vec<(String, String)>)> = vec![(tip.to_owned(), Vec::new())];
+        while let Some((mut at, mut chosen)) = stack.pop() {
+            loop {
+                let ps = parents
+                    .get(&at)
+                    .ok_or_else(|| anyhow!("commit outside the walk"))?;
+                match ps.len() {
+                    0 => break,
+                    1 => at = ps[0].clone(),
+                    _ => {
+                        for p in &ps[1..] {
+                            let mut c = chosen.clone();
+                            c.push((at.clone(), p.clone()));
+                            stack.push((p.clone(), c));
+                        }
+                        chosen.push((at.clone(), ps[0].clone()));
+                        at = ps[0].clone();
+                    }
+                }
+            }
+            paths.push(chosen);
+            if paths.len() > max_paths {
+                return Ok(None);
+            }
+        }
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let graft = std::env::temp_dir().join(format!(
+            "lanternfish-o6-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let mut res = OLineHistory::default();
+        let mut touched: BTreeSet<(String, String)> = BTreeSet::new();
+        let run = (|| -> Result<()> {
+            for p in &paths {
+                let mut g = String::new();
+                for (m, c) in p {
+                    g.push_str(&format!("{m} {c}\n"));
+                }
+                std::fs::write(&graft, g)?;
+                let choice: std::collections::HashMap<&str, &str> =
+                    p.iter().map(|(m, c)| (m.as_str(), c.as_str())).collect();
+                for (id, _, ranges) in self.line_log_grafted(Some(&graft), tip, path, start, end)? {
+                    match choice.get(id.as_str()) {
+                        Some(c) => {
+                            touched.insert((id.clone(), (*c).to_owned()));
+                        }
+                        None => {
+                            res.ranges.entry(id.clone()).or_default().extend(ranges);
+                            res.commits.insert(id);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
+        let _ = std::fs::remove_file(&graft);
+        run?;
+        for (m, ps) in &parents {
+            if ps.len() > 1 && ps.iter().all(|p| touched.contains(&(m.clone(), p.clone()))) {
+                res.merges_changed.insert(m.clone());
+            }
+        }
+        Ok(Some(res))
     }
 
     /// The `-U0` hunks of `path` from `parent` to `child`, aligned as
@@ -796,28 +1034,73 @@ impl HistoryOracle {
             if line.starts_with(b"Binary files ") {
                 bail!("binary diff in a line-history fixture");
             }
-            let Some(h) = line.strip_prefix(b"@@ -") else {
-                continue;
-            };
-            let h = std::str::from_utf8(h)?;
-            let (old, rest) = h.split_once(" +").context("hunk header")?;
-            let new = rest.split(' ').next().context("hunk header")?;
-            let pair = |s: &str| -> Result<(u32, u32)> {
-                Ok(match s.split_once(',') {
-                    Some((a, b)) => (a.parse()?, b.parse()?),
-                    None => (s.parse()?, 1),
-                })
-            };
-            let ((old_start, old_len), (new_start, new_len)) = (pair(old)?, pair(new)?);
-            hunks.push(Hunk {
-                old_start,
-                old_len,
-                new_start,
-                new_len,
-            });
+            if line.starts_with(b"@@ -") {
+                hunks.push(parse_hunk(line)?);
+            }
         }
         Ok(Some(hunks))
     }
+}
+
+/// A `@@ -a[,b] +c[,d] @@` line.
+fn parse_hunk(line: &[u8]) -> Result<Hunk> {
+    let h = line.strip_prefix(b"@@ -").context("hunk header")?;
+    let end = h.windows(3).position(|w| w == b" @@");
+    let h = std::str::from_utf8(&h[..end.context("hunk header")?])?;
+    let (old, new) = h.split_once(" +").context("hunk header")?;
+    let pair = |s: &str| -> Result<(u32, u32)> {
+        Ok(match s.split_once(',') {
+            Some((a, b)) => (a.parse()?, b.parse()?),
+            None => (s.parse()?, 1),
+        })
+    };
+    let ((old_start, old_len), (new_start, new_len)) = (pair(old)?, pair(new)?);
+    Ok(Hunk {
+        old_start,
+        old_len,
+        new_start,
+        new_len,
+    })
+}
+
+/// The runs of consecutive lines in `set` that a hunk touches, each with
+/// the lines it maps to. Without hunks (a root, or a parent that lacks the
+/// file) every run is new.
+fn run_ranges(set: &BTreeSet<u32>, hunks: Option<&[Hunk]>) -> Result<BTreeSet<ORange>> {
+    let mut runs: Vec<BTreeSet<u32>> = Vec::new();
+    for &n in set {
+        match runs.last_mut().filter(|r| r.last() == Some(&(n - 1))) {
+            Some(r) => drop(r.insert(n)),
+            None => runs.push(BTreeSet::from([n])),
+        }
+    }
+    let mut out = BTreeSet::new();
+    for run in runs {
+        let (touched, old) = match hunks {
+            None => (true, BTreeSet::new()),
+            Some(h) => map_lines(&run, h),
+        };
+        if !touched {
+            continue;
+        }
+        let span = |s: &BTreeSet<u32>| -> Result<(u32, u32)> {
+            let (Some(a), Some(b)) = (s.first(), s.last()) else {
+                return Ok((0, 0));
+            };
+            if (b - a + 1) as usize != s.len() {
+                bail!("a run of lines maps to more than one run");
+            }
+            Ok((*a, b - a + 1))
+        };
+        let ((old_start, old_len), (new_start, new_len)) = (span(&old)?, span(&run)?);
+        out.insert(ORange {
+            old_start,
+            old_len,
+            new_start,
+            new_len,
+        });
+    }
+    Ok(out)
 }
 
 /// Map a set of lines of the new side back through `-U0` hunks: whether a

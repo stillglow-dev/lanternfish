@@ -37,7 +37,9 @@ give_file() { # give_file <source, read as root> <destination, written by the us
 
 # Built from the tag over git's https protocol, and only if it is the pinned
 # commit. Root builds and owns it; the test user only runs it. The stamp is
-# written last, so an interrupted or failed install is never taken for whole.
+# written first, to mark the directory as made here, and gets the commit last,
+# so an interrupted or failed install is never taken for whole. A directory
+# that holds something and no stamp is never removed.
 build_test_git() {
   local src make_args stamp="$TEST_GIT_PREFIX/.lanternfish-complete"
   if [ "$(cat "$stamp" 2>/dev/null)" = "$TEST_GIT_COMMIT" ] \
@@ -46,9 +48,16 @@ build_test_git() {
   fi
   # What is there is removed, so the directory must be one made for this git.
   case "$TEST_GIT_PREFIX" in
-    */git-"$TEST_GIT_VER") rm -rf "$TEST_GIT_PREFIX" || return 1 ;;
+    */git-"$TEST_GIT_VER") ;;
     *) warn "$TEST_GIT_PREFIX is not named git-$TEST_GIT_VER; left as it is"; return 1 ;;
   esac
+  if [ -e "$TEST_GIT_PREFIX" ] && [ ! -f "$stamp" ] \
+    && ! { [ -d "$TEST_GIT_PREFIX" ] && [ -z "$(ls -A "$TEST_GIT_PREFIX")" ]; }; then
+    warn "$TEST_GIT_PREFIX has no stamp of this script; left as it is (remove it to have git built there)"
+    return 1
+  fi
+  rm -rf "$TEST_GIT_PREFIX" || return 1
+  (umask 022 && mkdir -p "$TEST_GIT_PREFIX" && echo incomplete >"$stamp") || return 1
   src="$(mktemp -d)" || return 1
   make_args=(-C "$src/git" -j"$(nproc)" prefix="$TEST_GIT_PREFIX" USE_LIBPCRE2=YesPlease
     NO_RUST=1 NO_TCLTK=1 NO_PERL=1 NO_PYTHON=1 NO_GETTEXT=1)
@@ -181,7 +190,8 @@ fi
 rustup show active-toolchain >/dev/null 2>&1 || rustup toolchain install   # reads rust-toolchain.toml (1.100.1, rustfmt, clippy)
 
 if ! have cargo-nextest; then
-  cargo install --locked cargo-nextest
+  # The version the gate pins, read from where it pins it.
+  cargo install --locked cargo-nextest --version "$(sed -n 's/^NEXTEST_PIN=//p' scripts/gate.sh)"
 fi
 
 # --- Linux-only tools -------------------------------------------------------
