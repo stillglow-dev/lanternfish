@@ -1,0 +1,614 @@
+//! Tests of the shared lock types, their place in `ParseOutput`, and the
+//! schema.
+
+use rusqlite::Connection;
+
+use super::*;
+use crate::model::{BuildSystem, DiagCode, Module, ModuleRole, Provenance};
+use crate::parser::ParseOutput;
+
+fn entry(name: &str) -> LockEntry {
+    LockEntry {
+        name: name.to_string(),
+        version: "1.0.0".to_string(),
+        ..LockEntry::default()
+    }
+}
+
+fn edge(child: u32, parent: u32) -> LockEdge {
+    LockEdge {
+        child,
+        parent,
+        kind: EdgeKind::Normal,
+        one_of: false,
+    }
+}
+
+fn graph(entries: usize, edges: Vec<LockEdge>) -> LockGraph {
+    let mut g = LockGraph::new(LockFormat::Npm, Some("3".to_string()));
+    g.entries = (0..entries).map(|i| entry(&format!("p{i}"))).collect();
+    g.edges = edges;
+    g
+}
+
+fn occurrence(g: LockGraph) -> LockOccurrence {
+    LockOccurrence::read("package-lock.json".into(), "b1".into(), g)
+}
+
+fn small() -> LockCaps {
+    LockCaps {
+        entries: 3,
+        edges: 2,
+        loose: 2,
+        format_version_bytes: 4,
+        ..LockCaps::DEFAULT
+    }
+}
+
+// ------------------------------------------------- `ParseOutput::extend`
+
+fn output(dir: &str, modules: usize, uses: &[u32]) -> ParseOutput {
+    let provenance = Provenance {
+        path: format!("{dir}/package.json"),
+        line: Some(1),
+        blob_oid: "b0".into(),
+    };
+    let mut lock = occurrence(graph(3, vec![edge(1, 0), edge(2, 1)]));
+    lock.path = format!("{dir}/package-lock.json");
+    lock.loose = vec![
+        LockLoose { entry: 1, group: 0 },
+        LockLoose { entry: 2, group: 0 },
+    ];
+    lock.modules = uses
+        .iter()
+        .map(|m| LockModule {
+            module: ModuleIdx(*m),
+            state: StartsState::Read,
+            starts: vec![LockStart {
+                entry: 1,
+                kind: StartKind::Own,
+            }],
+        })
+        .collect();
+    ParseOutput {
+        modules: (0..modules)
+            .map(|i| Module {
+                ecosystem: Ecosystem::Npm,
+                build_system: BuildSystem::Npm,
+                path: format!("{dir}/{i}"),
+                manifest_path: format!("{dir}/{i}/package.json"),
+                name: None,
+                role: ModuleRole::Primary,
+                parent: None,
+                provenance: provenance.clone(),
+            })
+            .collect(),
+        locks: vec![lock],
+        ..ParseOutput::default()
+    }
+}
+
+#[test]
+fn extend_moves_the_modules_of_a_lockfile_and_nothing_else() {
+    let mut out = output("a", 3, &[0, 2]);
+    out.extend(output("b", 2, &[0, 1]));
+    out.extend(output("c", 1, &[0]));
+
+    let used: Vec<(&str, Vec<&str>)> = out
+        .locks
+        .iter()
+        .map(|l| {
+            let mods = l
+                .modules
+                .iter()
+                .map(|m| out.modules[m.module.0 as usize].path.as_str())
+                .collect();
+            (l.path.as_str(), mods)
+        })
+        .collect();
+    assert_eq!(
+        used,
+        [
+            ("a/package-lock.json", vec!["a/0", "a/2"]),
+            ("b/package-lock.json", vec!["b/0", "b/1"]),
+            ("c/package-lock.json", vec!["c/0"]),
+        ]
+    );
+    // Ordinals of entries belong to the lockfile.
+    let first = &out.locks[0];
+    for l in &out.locks[1..] {
+        assert_eq!(l.content, first.content);
+        assert_eq!(l.loose, first.loose);
+        assert!(l.modules.iter().all(|m| m.starts[0].entry == 1));
+    }
+}
+
+// ------------------------------------------------------ states, reasons
+
+#[test]
+fn states_and_reasons_round_trip() {
+    for s in LockState::ALL {
+        assert_eq!(LockState::from_name(s.as_str()), Some(s));
+    }
+    for r in LockReason::ALL {
+        assert_eq!(LockReason::from_name(r.as_str()), Some(r));
+    }
+    for r in StartsReason::ALL {
+        assert_eq!(StartsReason::from_name(r.as_str()), Some(r));
+    }
+    for f in LockFormat::ALL {
+        assert_eq!(LockFormat::from_name(f.as_str()), Some(f));
+    }
+    assert_eq!(LockState::from_name("Read"), None);
+    assert_eq!(LockReason::from_name("stale_lockfile"), None);
+    assert_eq!(StartsReason::from_name("dangling"), None);
+    assert_eq!(LockFormat::from_name(""), None);
+}
+
+#[test]
+fn reasons_are_in_order_and_the_first_decides_the_state() {
+    assert!(LockReason::ALL.windows(2).all(|w| w[0] < w[1]));
+    // No reason that loses a part comes before one that loses the whole.
+    assert!(
+        LockReason::ALL
+            .windows(2)
+            .all(|w| w[0].state() >= w[1].state())
+    );
+    assert!(LockReason::ALL.iter().all(|r| r.state() != LockState::Read));
+}
+
+#[test]
+fn every_status_round_trips_and_edges_are_never_better_than_entries() {
+    for a in LockReason::ALL {
+        for b in LockReason::ALL {
+            let mut s = LockStatus::default();
+            s.lose_edges(b);
+            assert_eq!(s.entries_state(), LockState::Read);
+            assert_eq!(s.edges_reason(), Some(b));
+            s.lose_entries(a);
+            assert_eq!(s.entries_reason(), Some(a));
+            assert_eq!(s.edges_reason(), Some(a.min(b)));
+            assert!(s.edges_state() >= s.entries_state());
+            assert_eq!(
+                LockStatus::from_columns(
+                    s.entries_state().as_str(),
+                    s.entries_reason().map(LockReason::as_str),
+                    s.edges_state().as_str(),
+                    s.edges_reason().map(LockReason::as_str),
+                ),
+                Some(s)
+            );
+        }
+    }
+    let read = LockStatus::default();
+    assert_eq!(
+        LockStatus::from_columns("read", None, "read", None),
+        Some(read)
+    );
+}
+
+#[test]
+fn a_stored_status_that_does_not_add_up_is_refused() {
+    for (es, er, gs, gr) in [
+        ("read", Some("dangling"), "partial", Some("dangling")),
+        ("partial", None, "partial", Some("dangling")),
+        ("not_read", None, "not_read", None),
+        // Edges that claim more than their entries.
+        ("not_read", Some("size_cap"), "read", None),
+        ("partial", Some("dangling"), "partial", Some("overrides")),
+        ("read", None, "partial", Some("from_the_future")),
+        ("", None, "read", None),
+    ] {
+        assert_eq!(
+            LockStatus::from_columns(es, er, gs, gr),
+            None,
+            "{es} {er:?} {gs} {gr:?}"
+        );
+    }
+}
+
+#[test]
+fn an_occurrence_is_the_worse_of_the_bytes_and_its_snapshot() {
+    let mut bytes = LockStatus::default();
+    bytes.lose_edges(LockReason::ExtensionsNotStated);
+    let mut here = LockStatus::default();
+    here.lose_entries(LockReason::Dangling);
+    for s in [bytes.worse(here), here.worse(bytes)] {
+        assert_eq!(s.entries_reason(), Some(LockReason::Dangling));
+        assert_eq!(s.edges_reason(), Some(LockReason::Dangling));
+    }
+    assert_eq!(bytes.worse(LockStatus::default()), bytes);
+}
+
+#[test]
+fn starts_round_trip_and_impossible_pairs_are_refused() {
+    let all = [
+        StartsState::Read,
+        StartsState::Partial(StartsReason::ManifestNotRead),
+        StartsState::Partial(StartsReason::StaleLockfile),
+        StartsState::Partial(StartsReason::DeclarationNotCompared),
+        StartsState::NoOwnEntry,
+        StartsState::LockfileNotRead,
+    ];
+    for s in all {
+        assert_eq!(
+            StartsState::from_columns(s.state().as_str(), s.reason().map(StartsReason::as_str)),
+            Some(s)
+        );
+    }
+    for (state, reason) in [
+        ("read", Some("stale_lockfile")),
+        ("partial", None),
+        ("not_read", Some("manifest_not_read")),
+        ("partial", Some("size_cap")),
+        ("unknown", None),
+    ] {
+        assert_eq!(StartsState::from_columns(state, reason), None);
+    }
+}
+
+#[test]
+fn stored_numbers_round_trip_and_do_not_collide() {
+    for s in EntrySource::ALL {
+        assert_eq!(EntrySource::from_code(s.code()), Some(s));
+    }
+    assert_eq!(EntrySource::from_code(Some(0)), None);
+
+    let mut edges = Vec::new();
+    for kind in EdgeKind::ALL {
+        for one_of in [false, true] {
+            let e = LockEdge {
+                child: 0,
+                parent: 0,
+                kind,
+                one_of,
+            };
+            assert_eq!(
+                LockEdge::from_kind_code(e.kind_code()),
+                Some((kind, one_of))
+            );
+            edges.push(e.kind_code());
+        }
+        let start = StartKind::Direct(kind);
+        assert_ne!(start.code(), StartKind::Own.code());
+        assert_eq!(StartKind::from_code(start.code()), Some(start));
+    }
+    edges.sort_unstable();
+    assert_eq!(edges, [0, 1, 2, 3, 4, 6, 8, 9, 10, 11, 12, 14]);
+    assert_eq!(
+        StartKind::from_code(StartKind::Own.code()),
+        Some(StartKind::Own)
+    );
+    for bad in [-1, 5, 7, 13, 15, 16] {
+        assert_eq!(LockEdge::from_kind_code(bad), None, "{bad}");
+    }
+    assert_eq!(StartKind::from_code(8), None);
+}
+
+// --------------------------------------------------------------- caps
+
+#[test]
+fn a_graph_at_its_caps_is_kept_and_its_edges_are_sorted() {
+    let g = graph(3, vec![edge(2, 1), edge(1, 0), edge(2, 1)]).finish(&small());
+    assert_eq!(g.status, LockStatus::default());
+    assert_eq!(g.entries.len(), 3);
+    assert_eq!(g.edges, [edge(1, 0), edge(2, 1)]);
+}
+
+#[test]
+fn a_cap_drops_the_whole_layer() {
+    let g = graph(4, vec![edge(1, 0)]).finish(&small());
+    assert_eq!(g.status.entries_reason(), Some(LockReason::EntryCap));
+    assert_eq!(g.status.edges_reason(), Some(LockReason::EntryCap));
+    assert!(g.entries.is_empty() && g.edges.is_empty());
+    assert_eq!(g.dangling, 0);
+
+    let g = graph(3, vec![edge(1, 0), edge(2, 0), edge(2, 1)]).finish(&small());
+    assert_eq!(g.status.entries_state(), LockState::Read);
+    assert_eq!(g.status.edges_reason(), Some(LockReason::EdgeCap));
+    assert_eq!(g.entries.len(), 3);
+    assert!(g.edges.is_empty());
+}
+
+#[test]
+fn a_long_format_version_is_unsupported_and_not_kept() {
+    let mut g = graph(1, vec![]);
+    g.format_version = Some("12345".to_string());
+    let g = g.finish(&small());
+    assert_eq!(g.format_version, None);
+    assert_eq!(
+        g.status.entries_reason(),
+        Some(LockReason::UnsupportedVersion)
+    );
+    assert!(g.entries.is_empty());
+}
+
+#[test]
+fn what_the_status_says_is_not_read_is_not_kept() {
+    let mut g = graph(2, vec![edge(1, 0)]);
+    g.status.lose_edges(LockReason::EdgesNotStated);
+    let g = g.finish(&small());
+    assert_eq!(g.entries.len(), 2);
+    assert!(g.edges.is_empty());
+
+    let mut g = graph(2, vec![edge(1, 0)]);
+    g.status.lose_entries(LockReason::ParseError);
+    let g = g.finish(&small());
+    assert!(g.entries.is_empty() && g.edges.is_empty());
+}
+
+#[test]
+fn an_edge_to_an_entry_that_does_not_exist_is_dangling() {
+    let g = graph(2, vec![edge(1, 0), edge(2, 0)]).finish(&small());
+    assert_eq!(g.edges, [edge(1, 0)]);
+    assert_eq!(g.dangling, 1);
+    assert_eq!(g.status.entries_state(), LockState::Read);
+    assert_eq!(g.status.edges_reason(), Some(LockReason::Dangling));
+}
+
+#[test]
+fn loose_rows_past_the_cap_lose_the_edges_of_that_occurrence_only() {
+    let row = |entry| LockLoose { entry, group: 0 };
+    let mut o = occurrence(graph(3, vec![edge(1, 0)]));
+    o.loose = vec![row(2), row(1), row(2)];
+    o.finish_loose(&small());
+    assert_eq!(o.loose, [row(1), row(2)]);
+    assert_eq!(o.status, LockStatus::default());
+
+    o.loose = vec![row(0), row(1), row(2)];
+    o.finish_loose(&small());
+    assert!(o.loose.is_empty());
+    assert_eq!(o.status.entries_state(), LockState::Read);
+    assert_eq!(o.status.edges_reason(), Some(LockReason::LooseCap));
+    let LockContent::Graph(g) = &o.content else {
+        panic!("content is kept");
+    };
+    assert_eq!(g.status, LockStatus::default());
+}
+
+#[test]
+fn dropped_content_leaves_nothing_that_points_into_it() {
+    let mut o = output("a", 3, &[0, 1, 2]).locks.remove(0);
+    o.modules[1].state = StartsState::Partial(StartsReason::ManifestNotRead);
+    o.modules[2].state = StartsState::NoOwnEntry;
+    o.drop_content(LockReason::SnapshotBudget);
+    assert_eq!(o.content, LockContent::NotRead);
+    assert_eq!(o.status.entries_reason(), Some(LockReason::SnapshotBudget));
+    assert_eq!(o.status.edges_state(), LockState::NotRead);
+    assert!(o.loose.is_empty());
+    assert!(o.modules.iter().all(|m| m.starts.is_empty()));
+    let states: Vec<StartsState> = o.modules.iter().map(|m| m.state).collect();
+    assert_eq!(
+        states,
+        [
+            StartsState::LockfileNotRead,
+            StartsState::Partial(StartsReason::ManifestNotRead),
+            StartsState::LockfileNotRead,
+        ]
+    );
+}
+
+#[test]
+fn a_digest_tells_graphs_apart() {
+    let base = graph(2, vec![edge(1, 0)]);
+    assert_eq!(base.digest(), base.clone().digest());
+    let mut seen = vec![base.digest()];
+    let mut differs = |change: &dyn Fn(&mut LockGraph)| {
+        let mut g = base.clone();
+        change(&mut g);
+        assert_ne!(g, base);
+        assert!(!seen.contains(&g.digest()), "{g:?}");
+        seen.push(g.digest());
+    };
+    differs(&|g| g.format = LockFormat::Yarn);
+    differs(&|g| g.format_version = None);
+    differs(&|g| g.format_version = Some(String::new()));
+    differs(&|g| g.status.lose_edges(LockReason::Dangling));
+    differs(&|g| g.status.lose_entries(LockReason::Dangling));
+    differs(&|g| g.skipped = 1);
+    differs(&|g| g.dangling = 1);
+    differs(&|g| g.entries[0].name = "p01".into());
+    // The same letters, split differently between name and version.
+    differs(&|g| {
+        g.entries[0].name = "p".into();
+        g.entries[0].version = "01.0.0".into();
+    });
+    differs(&|g| g.entries[0].source = EntrySource::Local);
+    differs(&|g| g.entries[0].flags = Some(0));
+    differs(&|g| g.entries[0].flags = Some(flag::DEV));
+    differs(&|g| g.entries[0].line = Some(0));
+    differs(&|g| g.edges[0].one_of = true);
+    differs(&|g| g.edges[0] = edge(0, 1));
+}
+
+// ------------------------------------------------------------- schema
+
+/// The two tables as graphs had them before the lock tables were filled.
+const OLD_TABLES: &str = "
+CREATE TABLE bf_lock_entry(
+  blob_oid TEXT NOT NULL, ecosystem TEXT NOT NULL, name TEXT NOT NULL, version TEXT NOT NULL,
+  scope TEXT, condition TEXT, line INTEGER,
+  PRIMARY KEY(blob_oid, ecosystem, name, version, condition)
+);
+CREATE TABLE bf_lockfile(
+  snapshot_id INTEGER NOT NULL, module_id INTEGER NOT NULL, path TEXT NOT NULL,
+  blob_oid TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL,
+  PRIMARY KEY(snapshot_id, path)
+);";
+
+fn columns(conn: &Connection, table: &str) -> Vec<String> {
+    conn.prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
+        .and_then(|mut s| s.query_map([table], |r| r.get(0))?.collect())
+        .expect("columns")
+}
+
+fn empty_graph(path: &std::path::Path) {
+    let mut corpus = crate::Corpus::default();
+    let resolved = crate::resolve::resolve(&mut corpus);
+    crate::store::write(path, &corpus, &resolved, &[]).expect("write");
+}
+
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let p = std::env::temp_dir().join(format!("lf-locks-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&p).expect("create");
+        TempDir(p)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn a_graph_has_the_lock_tables_and_they_are_empty() {
+    let dir = TempDir::new("schema");
+    let db = dir.0.join("g.db");
+    empty_graph(&db);
+    let conn = crate::store::open_read_only(&db).expect("open");
+    for (table, want) in [
+        (
+            "bf_lock",
+            "id blob_oid format format_version entries_state edges_state entries_reason \
+             edges_reason skipped dangling",
+        ),
+        ("bf_lock_entry", "lock_id n name version src flags line"),
+        ("bf_lock_edge", "lock_id child parent kind"),
+        (
+            "bf_lockfile",
+            "id snapshot_id path format blob_oid lock_id entries_state edges_state \
+             entries_reason edges_reason",
+        ),
+        ("bf_lock_module", "module_id lockfile_id roots_state reason"),
+        ("bf_lock_root", "module_id entry kind"),
+        ("bf_lock_loose", "lockfile_id entry grp"),
+    ] {
+        assert_eq!(columns(&conn, table).join(" "), want, "{table}");
+        let n: i64 = conn
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            .expect("count");
+        assert_eq!(n, 0, "{table}");
+    }
+    // Nothing fills the tables yet, so the graph must not say that they
+    // answer anything.
+    assert!(!crate::facts::store::has_lock_facts(&conn));
+}
+
+/// A lookup by name alone would do work in proportion to lockfiles the
+/// caller cannot see, so no index may offer one.
+#[test]
+fn every_index_on_shared_rows_starts_with_the_lockfile() {
+    let conn = Connection::open_in_memory().expect("db");
+    conn.execute_batch(crate::facts::store::BF_SCHEMA)
+        .expect("schema");
+    let first: Vec<(String, String)> = conn
+        .prepare(
+            "SELECT t.name, c.name FROM sqlite_master t, pragma_index_list(t.name) i,
+                    pragma_index_info(i.name) c
+              WHERE t.type = 'table' AND t.name IN ('bf_lock_entry', 'bf_lock_edge')
+                AND c.seqno = 0 ORDER BY 1, 2",
+        )
+        .and_then(|mut s| s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
+        .expect("indexes");
+    let want: Vec<(String, String)> = ["bf_lock_edge", "bf_lock_entry", "bf_lock_entry"]
+        .iter()
+        .map(|t| (t.to_string(), "lock_id".to_string()))
+        .collect();
+    assert_eq!(first, want);
+}
+
+#[test]
+fn the_schema_refuses_a_second_row_for_the_same_thing() {
+    let conn = Connection::open_in_memory().expect("db");
+    conn.execute_batch(crate::facts::store::BF_SCHEMA)
+        .expect("schema");
+    for insert in [
+        "INSERT INTO bf_lock(blob_oid, format, entries_state, edges_state, skipped, dangling)
+         VALUES ('b1', 'npm', 'read', 'read', 0, 0)",
+        "INSERT INTO bf_lock_entry(lock_id, n, name, version) VALUES (1, 0, 'a', '1')",
+        "INSERT INTO bf_lock_edge(lock_id, child, parent, kind) VALUES (1, 0, 0, 0)",
+        "INSERT INTO bf_lockfile(snapshot_id, path, format, blob_oid, entries_state, edges_state)
+         VALUES (1, 'package-lock.json', 'npm', 'b1', 'not_read', 'not_read')",
+        "INSERT INTO bf_lock_module(module_id, lockfile_id, roots_state) VALUES (1, 1, 'read')",
+        "INSERT INTO bf_lock_root(module_id, entry, kind) VALUES (1, 0, 5)",
+        "INSERT INTO bf_lock_loose(lockfile_id, entry, grp) VALUES (1, 0, 0)",
+    ] {
+        conn.execute(insert, []).expect(insert);
+        assert!(
+            conn.execute(insert, []).is_err(),
+            "accepted twice: {insert}"
+        );
+    }
+    // The same bytes under another file name are another content.
+    conn.execute(
+        "INSERT INTO bf_lock(blob_oid, format, entries_state, edges_state, skipped, dangling)
+         VALUES ('b1', 'yarn', 'read', 'read', 0, 0)",
+        [],
+    )
+    .expect("another format");
+}
+
+#[test]
+fn an_older_graph_opens_without_lock_facts_and_a_build_replaces_it() {
+    let dir = TempDir::new("older");
+    let db = dir.0.join("g.db");
+    {
+        let conn = Connection::open(&db).expect("create");
+        conn.execute_batch(&format!(
+            "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO meta VALUES ('schema_version', '4'), ('bf_resolver_version', '5');
+             {OLD_TABLES}"
+        ))
+        .expect("old graph");
+    }
+    {
+        let conn = crate::store::open_read_only(&db).expect("still opens");
+        assert!(crate::facts::store::has_build_facts(&conn));
+        assert!(!crate::facts::store::has_lock_facts(&conn));
+        assert!(columns(&conn, "bf_lock").is_empty());
+    }
+    empty_graph(&db);
+    let conn = crate::store::open_read_only(&db).expect("open");
+    assert!(!columns(&conn, "bf_lock").is_empty());
+    assert_eq!(columns(&conn, "bf_lock_entry")[0], "lock_id");
+}
+
+#[test]
+fn only_the_value_this_version_writes_means_lock_facts() {
+    let conn = Connection::open_in_memory().expect("db");
+    assert!(!crate::facts::store::has_lock_facts(&conn));
+    conn.execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+        .expect("meta");
+    assert!(!crate::facts::store::has_lock_facts(&conn));
+    for (value, want) in [
+        ("0", false),
+        ("2", false),
+        ("", false),
+        (LOCK_VERSION, true),
+    ] {
+        conn.execute(
+            "INSERT OR REPLACE INTO meta VALUES ('bf_lock_version', ?1)",
+            [value],
+        )
+        .expect("set");
+        assert_eq!(
+            crate::facts::store::has_lock_facts(&conn),
+            want,
+            "{value:?}"
+        );
+    }
+}
+
+// --------------------------------------------------------- diagnostic
+
+#[test]
+fn an_excluded_file_has_a_diagnostic_code_of_its_own() {
+    assert_eq!(
+        crate::store::kebab(&DiagCode::ExcludedByConfig),
+        "excluded-by-config"
+    );
+}
