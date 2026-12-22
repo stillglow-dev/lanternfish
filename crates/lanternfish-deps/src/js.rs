@@ -940,8 +940,7 @@ impl<'a> Extractor<'a> {
         found: &[Workspace<'_>],
     ) {
         let files: &'a [SourceFile] = self.input.files;
-        // Folder -> its lockfiles: file, tool, whether a shrinkwrap.
-        let mut given: BTreeMap<&str, Vec<(usize, BuildSystem, bool)>> = BTreeMap::new();
+        let mut given: BTreeMap<&str, Vec<Given>> = BTreeMap::new();
         for (i, f) in files.iter().enumerate() {
             let (tool, shrinkwrap) = match basename(&f.path) {
                 "package-lock.json" => (BuildSystem::Npm, false),
@@ -957,6 +956,14 @@ impl<'a> Extractor<'a> {
             return;
         }
         let not_npm = other_tool_folders(pkgs, files);
+        // By the place of their folder, and whether that uses another tool.
+        let given_at: HashMap<usize, (&Vec<Given>, bool)> = given
+            .iter()
+            .filter_map(|(dir, locks)| {
+                let at = searched.folders.find(dir)?;
+                Some((at, (locks, not_npm.contains(dir))))
+            })
+            .collect();
         let mut in_force: HashMap<usize, Vec<usize>> = HashMap::new();
         for (i, p) in pkgs.iter().enumerate() {
             let bs = self
@@ -970,23 +977,29 @@ impl<'a> Extractor<'a> {
                 continue;
             }
             let root = ws_root.get(i).copied().unwrap_or(&p.dir);
+            // The root's tool installs its members too. A member that names
+            // one of its own does not use npm's file beside it.
+            let root_other = not_npm.contains(root);
+            let pick = |locks: &Vec<Given>, other: bool| {
+                locks
+                    .iter()
+                    .filter(|(_, tool, _)| !((root_other || other) && *tool == BuildSystem::Npm))
+                    .min_by_key(|(_, tool, shrinkwrap)| lock_rank(*tool, *shrinkwrap, bs))
+                    .map(|(file, ..)| *file)
+            };
+            let mut lock = [root, p.dir.as_str()]
+                .into_iter()
+                .find_map(|d| pick(given.get(d)?, not_npm.contains(d)));
             // Where the workspace is not known, any one above can be it. The
             // nearest lockfile then says that the package is not compared.
-            let unknown = matches!(found.get(i), Some(Workspace::Unknown(_)));
-            let above = searched.above(&p.dir).filter(|_| unknown);
-            let folders = [root, p.dir.as_str()].into_iter().chain(above);
-            let lock = folders.into_iter().find_map(|d| {
-                // The root's tool installs its members too. A member that
-                // names one of its own does not use npm's file beside it.
-                let no_npm = not_npm.contains(root) || not_npm.contains(d);
-                given
-                    .get(d)?
-                    .iter()
-                    .filter(|(_, tool, _)| !(no_npm && *tool == BuildSystem::Npm))
-                    .min_by_key(|(_, tool, shrinkwrap)| lock_rank(*tool, *shrinkwrap, bs))
-            });
-            if let Some((file, ..)) = lock {
-                in_force.entry(*file).or_default().push(i);
+            if lock.is_none() && matches!(found.get(i), Some(Workspace::Unknown(_))) {
+                lock = searched.above(&p.dir).find_map(|at| {
+                    let (locks, other) = given_at.get(&at)?;
+                    pick(locks, *other)
+                });
+            }
+            if let Some(file) = lock {
+                in_force.entry(file).or_default().push(i);
             }
         }
 
@@ -1229,6 +1242,9 @@ struct Workspaces<'p> {
     work: Work,
 }
 
+/// A lockfile of a folder: the file, its tool, and whether it is a shrinkwrap.
+type Given = (usize, BuildSystem, bool);
+
 /// The workspace of a package.
 #[derive(Debug, Clone, Copy)]
 enum Workspace<'p> {
@@ -1287,12 +1303,11 @@ impl<'p> Workspaces<'p> {
         Workspace::None
     }
 
-    /// The folders of the workspaces above a package, the nearest first.
-    fn above(&self, dir: &str) -> impl Iterator<Item = &'p str> {
+    /// The places of the workspaces above a package, the nearest first.
+    fn above(&self, dir: &str) -> impl Iterator<Item = usize> {
         let up = |at: &usize| self.folders.above(*at);
         std::iter::successors(self.folders.find(dir).and_then(|at| up(&at)), up)
             .filter(|at| self.globs[*at].iter().any(Option::is_some))
-            .map(|at| self.folders.path(at))
     }
 
     /// The nearest workspace above whose globs name the package.

@@ -1229,8 +1229,8 @@ mod cargo {
         sets: Vec<Option<WsSets>>,
         /// Where `package.workspace` of each manifest leads, if it has one.
         pointers: Vec<Option<Pointer>>,
-        /// The folders that have a lockfile.
-        locks: HashSet<&'f str>,
+        /// Whether each folder has a lockfile.
+        has_lock: Vec<bool>,
     }
 
     /// The workspace of a manifest, as [`Man`] has it.
@@ -1259,6 +1259,12 @@ mod cargo {
                 .zip(&folder_of)
                 .map(|(m, at)| Some(WsSets::of(m.workspace?, &folders, *at)))
                 .collect();
+            let mut has_lock = vec![false; folders.len()];
+            for f in files.iter().filter(|f| basename(&f.path) == "Cargo.lock") {
+                if let Some(at) = folders.find(dirname(&f.path)) {
+                    has_lock[at] = true;
+                }
+            }
             let by_dir: HashMap<&str, usize> =
                 mans.iter().enumerate().map(|(i, m)| (m.dir, i)).collect();
             let pointer = |m: &Man<'_>| {
@@ -1279,11 +1285,7 @@ mod cargo {
                     .collect(),
                 by_dir,
                 sets,
-                locks: files
-                    .iter()
-                    .filter(|f| basename(&f.path) == "Cargo.lock")
-                    .map(|f| dirname(&f.path))
-                    .collect(),
+                has_lock,
                 man_in,
                 folder_of,
                 folders,
@@ -1297,21 +1299,20 @@ mod cargo {
             // not be read. The nearest first.
             let mut in_doubt: Vec<usize> = Vec::new();
             let (root, mut belongs) = self.find_root(mans, i, &mut in_doubt);
-            let mut lock_dir = mans[root.unwrap_or(i)].dir;
+            let mut place = self.folder_of[root.unwrap_or(i)];
             if !in_doubt.is_empty() {
                 belongs = Belongs::Unclear;
                 // It can also be in none, and have a lockfile of its own.
-                let others = in_doubt.iter().map(|at| self.folders.path(*at));
-                lock_dir = [lock_dir, mans[i].dir]
+                place = [place, self.folder_of[i]]
                     .into_iter()
-                    .chain(others)
-                    .find(|dir| self.locks.contains(dir))
-                    .unwrap_or(lock_dir);
+                    .chain(in_doubt)
+                    .find(|at| self.has_lock[*at])
+                    .unwrap_or(place);
             }
             Found {
                 root,
                 belongs,
-                lock_dir,
+                lock_dir: self.folders.path(place),
             }
         }
 
