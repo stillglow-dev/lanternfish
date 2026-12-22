@@ -414,6 +414,14 @@ fn a_cut_file_reads_only_when_cut_after_a_line() {
 }
 
 #[test]
+fn a_cut_that_loses_a_package_something_refers_to_is_partial() {
+    let at = V3.find("[[package]]\nname = \"twin_set\"").unwrap();
+    let g = read_text(&V3[..at]);
+    assert_eq!((g.entries.len(), g.dangling), (3, 1));
+    assert_eq!(reasons(&g), both(LockReason::Dangling));
+}
+
+#[test]
 fn a_header_that_cargo_does_not_write_is_not_read() {
     for header in [
         format!("[{}]", "a".repeat(1_000)),

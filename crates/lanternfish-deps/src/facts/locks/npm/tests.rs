@@ -451,7 +451,8 @@ fn a_missing_or_wrong_list_is_not_read() {
         r#"{"lockfileVersion":2,"dependencies":{"a":{"version":"1.0.0"}}}"#,
         r#"{"lockfileVersion":3,"packages":[]}"#,
         r#"{"lockfileVersion":3,"packages":null}"#,
-        r#"{"lockfileVersion":1,"requires":true}"#,
+        r#"{"lockfileVersion":1,"requires":true,"dependencies":null}"#,
+        r#"{"lockfileVersion":1,"packages":{}}"#,
         r#"{"lockfileVersion":1,"requires":true,"dependencies":[]}"#,
         r#"{"lockfileVersion":1,"requires":true,"dependencies":{},"packages":{}}"#,
         r#"[]"#,
@@ -459,6 +460,18 @@ fn a_missing_or_wrong_list_is_not_read() {
     ] {
         let g = read_text(text);
         assert_eq!(reasons(&g), both(LockReason::ParseError), "{text}");
+    }
+}
+
+#[test]
+fn a_version_1_file_without_dependencies_is_read_and_empty() {
+    // npm writes this for a project that depends on nothing.
+    for text in [
+        r#"{"name":"shop","version":"1.0.0","lockfileVersion":1}"#,
+        r#"{"lockfileVersion":1,"requires":true}"#,
+    ] {
+        let g = read_text(text);
+        assert_eq!((g.entries.len(), reasons(&g)), (0, READ), "{text}");
     }
 }
 
