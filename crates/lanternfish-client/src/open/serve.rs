@@ -1340,4 +1340,50 @@ mod tests {
             }
         }
     }
+
+    /// Connected means to that very peer and not reset. A client that has
+    /// only ended its sending side still waits for its answer.
+    #[test]
+    fn only_a_standing_connection_is_still_connected() {
+        for l in bind_both().unwrap() {
+            let mut a = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            let (s, theirs) = l.accept().unwrap();
+            assert!(still_connected(&s, theirs), "{l:?}");
+            let mut other = theirs;
+            other.set_port(theirs.port() ^ 1);
+            assert!(!still_connected(&s, other), "{l:?}: another port");
+
+            a.write_all(b"x").unwrap();
+            a.shutdown(Shutdown::Write).unwrap();
+            let mut got = Vec::new();
+            (&s).read_to_end(&mut got).unwrap();
+            assert_eq!(got, b"x");
+            assert!(still_connected(&s, theirs), "{l:?}: half closed");
+
+            let a = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            let (s, theirs) = l.accept().unwrap();
+            let now = libc::linger {
+                l_onoff: 1,
+                l_linger: 0,
+            };
+            // SAFETY: `now` is valid for reads of the size passed.
+            #[allow(unsafe_code)]
+            let rc = unsafe {
+                libc::setsockopt(
+                    a.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_LINGER,
+                    (&now as *const libc::linger).cast(),
+                    std::mem::size_of::<libc::linger>() as libc::socklen_t,
+                )
+            };
+            assert_eq!(rc, 0);
+            drop(a); // resets
+            let until = Instant::now() + Duration::from_secs(5);
+            while still_connected(&s, theirs) {
+                assert!(Instant::now() < until, "{l:?}: reset, still connected");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
 }

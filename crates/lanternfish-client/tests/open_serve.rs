@@ -1306,6 +1306,10 @@ fn resetting_client(from: u16, to: u16) -> std::io::Result<TcpStream> {
 /// then connects from the same port, and only then does the first
 /// connection's lookup run. It finds the second client, which is the
 /// user's: what the first one sent must not be read for it.
+///
+/// macOS also refuses to set a timeout on a connection that was reset, and
+/// the request is then not read either, so there this passes without the
+/// check after the lookup; a unit test in `serve.rs` covers that check.
 fn a_replaced_client_is_refused(first: impl FnOnce(u16) -> TcpStream) {
     let (tx, called) = std::sync::mpsc::channel();
     let (open_gate, gate) = std::sync::mpsc::channel();
