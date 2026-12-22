@@ -329,6 +329,11 @@ fn a_range_that_moved_is_stale() {
         ("1", &pre, STALE),
         ("2", &pre, STALE),
         ("2.0.0-rc.0", &pre, "read"),
+        // The two orders of pre-releases disagree: as text, `rc2` is above
+        // `rc10`.
+        ("1.0.0-rc2", &registry("a 1.0.0-rc10"), NOT_COMPARED),
+        ("1.0.0-rc2", &registry("a 1.0.0-rc3"), "read"),
+        ("1.0.0-rc.2", &registry("a 1.0.0-rc.10"), "read"),
     ] {
         let got = state(&format!("a = \"{range}\""), &[package]);
         assert_eq!(got, want, "{range} for {package}");
