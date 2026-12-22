@@ -181,7 +181,8 @@ fn digest(f: &mut File, stop: &AtomicBool) -> Result<(u64, String)> {
 /// directory, `CURRENT` a regular file that parses, and it names a plain
 /// `graph-<n>.db` that is a regular file of the recorded length. Links are
 /// not followed. Everything else is "no graph", never an error. The hash is
-/// not checked here: whoever opens the graph does that.
+/// not checked here: whoever opens the graph does that, and the builds once
+/// at start.
 pub fn read_current(dir: &Path) -> Option<Current> {
     if !std::fs::symlink_metadata(dir).ok()?.is_dir() {
         return None;
@@ -418,6 +419,8 @@ pub struct Host {
     disk_floor_bytes: u64,
     free: Box<FreeSpace>,
     builder: Box<dyn GraphBuilder>,
+    /// The graph found at start has been read and compared with its hash.
+    checked: AtomicBool,
 }
 
 impl std::fmt::Debug for Host {
@@ -451,6 +454,7 @@ impl Host {
             disk_floor_bytes: IndexerConfig::from_config(cfg).disk_floor_bytes,
             free,
             builder,
+            checked: AtomicBool::new(false),
         })
     }
 
@@ -510,6 +514,17 @@ impl Host {
         out
     }
 
+    /// Whether the graph in use has the recorded content. An error only
+    /// for a stop.
+    fn intact(&self, c: &Current, stop: &AtomicBool) -> Result<bool> {
+        let read =
+            open_regular(&self.deps_dir.join(&c.file)).and_then(|mut f| digest(&mut f, stop));
+        match read {
+            Err(e) if stop.load(Ordering::SeqCst) => Err(e),
+            r => Ok(r.is_ok_and(|(_, hash)| hash == c.blake3)),
+        }
+    }
+
     fn step(
         &self,
         status: &Mutex<DepsStatus>,
@@ -519,8 +534,18 @@ impl Host {
         let dir = &self.deps_dir;
         private_dir(dir)?;
         let lock_file = lock_build(dir)?;
-        let cur = read_current(dir);
+        let mut cur = read_current(dir);
         sweep(dir, cur.as_ref())?;
+        if !self.checked.load(Ordering::SeqCst) {
+            if let Some(c) = &cur
+                && !self.intact(c, stop)?
+            {
+                log::event(LogLevel::Error, "index", "deps_graph_damaged", &[]);
+                sweep(dir, None)?;
+                cur = None;
+            }
+            self.checked.store(true, Ordering::SeqCst);
+        }
         {
             let mut st = lock(status);
             st.graph_bytes = cur.as_ref().map_or(0, |c| c.len);

@@ -829,6 +829,33 @@ fn no_graph_number_blocks_the_builds() {
     assert!(fx.current().is_some());
 }
 
+/// A graph of the right length with other content is found once, at the
+/// first wake-up of a process, and built again when there is room.
+#[test]
+fn a_damaged_graph_is_found_at_start() {
+    let fx = Fx::new();
+    let h = fx.host("");
+    fx.publish();
+    assert!(matches!(fx.wake(&h), Outcome::Built(_)));
+    let graph = || fx.dir().join(fx.current().unwrap().file);
+    std::fs::write(graph(), vec![b'x'; GRAPH.len()]).unwrap();
+    // Not read again in the same process.
+    assert_eq!(fx.wake(&h), Outcome::Unchanged);
+    // The next one finds it, and it is gone for good without room too.
+    let full = fx.host_with("", "test-1", 0);
+    assert_eq!(fx.wake(&full), Outcome::DiskFloor);
+    assert_eq!(fx.wake(&full), Outcome::DiskFloor);
+    assert_eq!(fx.current(), None);
+    assert_eq!(fx.status.lock().unwrap().graph_bytes, 0);
+    assert!(matches!(fx.wake(&fx.host("")), Outcome::Built(_)));
+    assert_eq!(std::fs::read(graph()).unwrap(), GRAPH);
+    // A stop while it is read says nothing about the graph.
+    let before = fx.current_bytes();
+    let out = fx.host("").run_once(&fx.status, &AtomicBool::new(true));
+    assert_eq!(out, Outcome::Stopped);
+    assert_eq!(fx.current_bytes(), before);
+}
+
 /// Runs a step of the test, then writes [`GRAPH`].
 struct With<F>(F);
 
