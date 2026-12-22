@@ -17,11 +17,13 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use lanternfish_core::lease::{Lease, LeaseError};
-use lanternfish_corpus::mirror::{Caps, FetchArea, GraphArea, MirrorOptions, RefFetchOutcome};
+use lanternfish_corpus::mirror::{
+    Caps, FetchArea, FetchLocks, GitEnd, GraphArea, MirrorOptions, RefFetchOutcome,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::HostError;
@@ -45,7 +47,22 @@ pub struct MirrorHandle {
 /// The exclusive hold on a mirror for one reconcile (design §6.5 step 1).
 #[derive(Debug)]
 pub struct MirrorLock {
-    _lease: Option<Lease>,
+    _lease: Option<Arc<HeldLease>>,
+}
+
+/// A mirror's lease, and the `(dev, ino)` its lock file had when taken.
+#[derive(Debug)]
+struct HeldLease {
+    lease: Lease,
+    id: (u64, u64),
+}
+
+impl HeldLease {
+    /// The lock file is still the one we locked. Once it is removed or
+    /// replaced, another process can take the lease on the new file.
+    fn holds(&self) -> bool {
+        file_id(self.lease.lock_file()).is_ok_and(|id| id == self.id)
+    }
 }
 
 impl MirrorLock {
@@ -134,6 +151,9 @@ pub struct FetcherConfig {
     /// Lock files younger than this are treated as a live writer (an
     /// orphaned git from a killed run); older ones are removed.
     pub stale_lock_age: Duration,
+    /// How long a git we killed may take to end with its whole process
+    /// group. Past it nothing it left is removed before `stale_lock_age`.
+    pub kill_wait: Duration,
     /// Watchdog poll interval.
     pub poll_interval: Duration,
     /// Fetch-time object checks (TM-G8): on by default.
@@ -207,6 +227,7 @@ impl FetcherConfig {
             commit_graph_v2: false,
             max_mirror_bytes: DEFAULT_MAX_MIRROR_BYTES,
             stale_lock_age: Duration::from_secs(120),
+            kill_wait: lanternfish_corpus::mirror::KILL_WAIT,
             poll_interval: Duration::from_millis(50),
             fsck: crate::fsck::FsckPolicy::default(),
             on_ref_format_failure: None,
@@ -225,6 +246,10 @@ type Probes = Arc<Mutex<BTreeMap<PathBuf, ((u64, u64), bool)>>>;
 /// directory's `(dev, ino)` then: checked once, not on every reconcile, and
 /// again when the directory is replaced or moved.
 type Lossless = Arc<Mutex<BTreeMap<PathBuf, (u64, u64)>>>;
+
+/// The leases [`RefFetcher::lock`] handed out and that are still held, by
+/// mirror directory.
+type Leases = Arc<Mutex<BTreeMap<PathBuf, Weak<HeldLease>>>>;
 
 /// The mirror byte ceiling (50 GiB). No setting raises it: the policy's
 /// `budget.max_mirror_bytes` can only lower it ([`mirror_cap`]).
@@ -297,6 +322,8 @@ pub struct HardenedFetcher {
     probes: Probes,
     /// R53: see [`Lossless`].
     lossless: Lossless,
+    /// See [`Leases`].
+    leases: Leases,
     /// Test seam: forced outcomes for the R53 paths.
     #[cfg(test)]
     pub(crate) faults: Faults,
@@ -409,6 +436,38 @@ fn dir_id(dir: &Path) -> std::io::Result<(u64, u64)> {
     use std::os::unix::fs::MetadataExt;
     let md = std::fs::metadata(dir)?;
     Ok((md.dev(), md.ino()))
+}
+
+/// The `(dev, ino)` of `path` itself (a link is not followed).
+fn file_id(path: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let md = std::fs::symlink_metadata(path)?;
+    Ok((md.dev(), md.ino()))
+}
+
+/// Whether a `git fetch` had come to its refs, from its trace2 events: it
+/// opens the region `consume_refs` after the objects are in and before it
+/// locks the first ref. `false` when the trace cannot be read or does not
+/// say: a ref lock is then not known to be that fetch's.
+fn came_to_refs(trace: &Path) -> bool {
+    use std::io::BufRead;
+    #[derive(Deserialize)]
+    struct Event<'a> {
+        event: &'a str,
+        label: Option<std::borrow::Cow<'a, str>>,
+    }
+    const MAX_TRACE_BYTES: u64 = 16 << 20;
+    let Ok(file) = std::fs::File::open(trace) else {
+        return false;
+    };
+    std::io::BufReader::new(std::io::Read::take(file, MAX_TRACE_BYTES))
+        .split(b'\n')
+        .map_while(Result::ok)
+        .any(|line| {
+            serde_json::from_slice::<Event<'_>>(&line).is_ok_and(|e| {
+                e.event == "region_enter" && e.label.as_deref() == Some("consume_refs")
+            })
+        })
 }
 
 /// Copy (hard link where possible) every file under `from` to `to`.
@@ -658,6 +717,7 @@ impl HardenedFetcher {
             graph_writes: Arc::default(),
             probes: Arc::default(),
             lossless: Arc::default(),
+            leases: Arc::default(),
             #[cfg(test)]
             faults: Faults::default(),
         }
@@ -842,6 +902,16 @@ impl HardenedFetcher {
         }
     }
 
+    /// Whether we hold the lease on the mirror at `dir`. The lease cannot
+    /// be released while the returned value lives.
+    fn held_lease(&self, dir: &Path) -> Option<Arc<HeldLease>> {
+        let leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+        leases
+            .get(dir)
+            .and_then(Weak::upgrade)
+            .filter(|l| l.holds())
+    }
+
     fn mirror_options(&self, repo_path: Option<&str>) -> MirrorOptions {
         let mut o = MirrorOptions::new(&self.cfg.git.scratch, &self.cfg.git.scratch);
         o.extra_config = self.cfg.git.extra_config.clone();
@@ -859,6 +929,7 @@ impl HardenedFetcher {
                 .push(format!("http.sslCAInfo={}", ca.to_string_lossy()));
         }
         o.poll_interval = self.cfg.poll_interval;
+        o.kill_wait = self.cfg.kill_wait;
         o.stall_timeout = Some(self.cfg.git.fetch_stall);
         o.deadline = Some(self.cfg.git.fetch_deadline);
         o
@@ -934,19 +1005,39 @@ impl HardenedFetcher {
                 .saturating_add(lanternfish_corpus::mirror::commit_graph_bytes(&m.dir)),
             ..caps
         };
+        // Event output only: never packet tracing (it would log
+        // credentials). It tells how far a killed fetch had come.
+        let trace = self
+            .cfg
+            .git
+            .scratch_file("fetch-trace")
+            .map_err(|e| io("scratch", e))?;
+        let mut env = cred.env(url);
+        env.push((
+            "GIT_TRACE2_EVENT".into(),
+            trace.to_string_lossy().into_owned(),
+        ));
+        let locks = FetchLocks::before(&m.dir, refs);
         let res = lanternfish_corpus::mirror::fetch_refs(
-            &m.dir,
-            url,
-            &specs,
-            fetch_caps,
-            &options,
-            &cred.env(url),
-            &log,
+            &m.dir, url, &specs, fetch_caps, &options, &env, &log,
         );
         let _ = std::fs::remove_file(&log);
-        // `Ok`: git exited or was killed (whole process group) and waited
-        // for. An `Err` may leave it running (a failed `try_wait`).
-        let git_gone = res.is_ok();
+        // `Exited` and `Killed`: nothing of this fetch writes any more. An
+        // `Err` may leave it running (a failed `try_wait`).
+        let (res, end) = match res {
+            Ok((outcome, end)) => (Ok(outcome), end),
+            Err(e) => (Err(e), GitEnd::KilledNotEnded),
+        };
+        // A fetch we killed at its refs left its ref locks: removed at once,
+        // while the lease is held, or the next run would take them for a
+        // live writer's. A git that exits by itself removes its own.
+        if end == GitEnd::Killed
+            && came_to_refs(&trace)
+            && let Some(_lease) = self.held_lease(&m.dir)
+        {
+            locks.remove_new();
+        }
+        let _ = std::fs::remove_file(&trace);
         let unfinished = match res {
             // The watchdog polls, so a transfer that finishes between two
             // polls can end over the cap unseen: check once more.
@@ -979,8 +1070,13 @@ impl HardenedFetcher {
                 let failure = match self.cfg.git.scratch_file("graph-log") {
                     Err(e) => Some(("write", format!("scratch: {e}"))),
                     Ok(glog) => {
-                        let graph = lanternfish_corpus::mirror::write_commit_graph(
-                            &m.dir, caps, &options, left, &glog,
+                        let graph = lanternfish_corpus::mirror::write_commit_graph_leased(
+                            &m.dir,
+                            caps,
+                            &options,
+                            left,
+                            &glog,
+                            &|| self.held_lease(&m.dir).is_some(),
                         );
                         let _ = std::fs::remove_file(&glog);
                         match graph {
@@ -1041,8 +1137,12 @@ impl HardenedFetcher {
         // this fetch's: removed at once, while the lease is held, so a retry
         // neither counts nor waits for them. Only after the outcome is
         // decided: the over-cap guard above counts this fetch's own pack.
-        // After an `Err` the next fetch removes them once stale.
-        if temp_clean && git_gone {
+        // Where a member of git's group may still write (or after an `Err`),
+        // or the lease is lost, the next fetch removes them once stale.
+        if temp_clean
+            && end != GitEnd::KilledNotEnded
+            && let Some(_lease) = self.held_lease(&m.dir)
+        {
             let _ = lanternfish_corpus::mirror::clean_fetch_temp_files(&m.dir, Duration::ZERO);
         }
         unfinished
@@ -1170,6 +1270,12 @@ impl RefFetcher for HardenedFetcher {
             remove_if_present(std::fs::remove_file(&f))
                 .map_err(|e| io("removing stale lock", e))?;
         }
+        let id = file_id(lease.lock_file()).map_err(|e| io("mirror lease", e))?;
+        let lease = Arc::new(HeldLease { lease, id });
+        let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
+        leases.retain(|_, l| l.strong_count() > 0);
+        leases.insert(m.dir.clone(), Arc::downgrade(&lease));
+        drop(leases);
         Ok(MirrorLock {
             _lease: Some(lease),
         })
@@ -2706,3 +2812,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "fetch_kill_tests.rs"]
+pub(crate) mod kill_tests;
