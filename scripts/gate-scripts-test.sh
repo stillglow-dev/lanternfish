@@ -351,8 +351,26 @@ group="$GATE_PID"
 kill -KILL "$GATE_PID"
 wait_gate 30
 gone "the gate is killed: its files are stopped all the same" 20
+kill -KILL -- "-$group" 2>/dev/null
+rm -rf "$LF_GATE_DIR/lock"
+# Killed before the runner of the files has looked who its parent is.
+MODE=pass
+rm -rf "$REC"
+mkdir "$REC"
+set -m
+RUNNER_LATE=2 bash "$TMP/runner" "$GATE" >"$TMP/out" 2>&1 &
+GATE_PID=$!
+set +m
+for _ in $(seq 1 200); do [ ! -e "$REC/runner.starts" ] || break; sleep 0.1; done
+group="$GATE_PID"
+kill -KILL "$GATE_PID"
+wait_gate 30
+sleep 4
+truth "the gate is killed before the runner is there: no file is started" \
+  "$([ -e "$REC/runner.starts" ] && [ ! -e "$REC/ran" ]; echo $?)" "$(cat "$REC/ran" 2>&1)"
 # (What a killed gate cannot stop itself: its watcher of the disk.)
 kill -KILL -- "-$group" 2>/dev/null
+rm -rf "$LF_GATE_DIR/lock"
 
 # ---- a gate that ignores HUP, as under nohup, goes on after one
 START=(python3 -I -c 'import os, signal, sys

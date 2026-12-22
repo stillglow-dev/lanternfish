@@ -858,16 +858,17 @@ compute_plan
 run_script_tests() {
   # exec: the step's process is the runner itself, so cleanup() waits for
   # it, and with it for the files' processes, before the lock is given back.
-  exec python3 -I - "$SCRIPT_S" "$SCRIPT_JOBS" "$@" <<'PYSCRIPTS'
+  exec python3 -I - "$$" "$SCRIPT_S" "$SCRIPT_JOBS" "$@" <<'PYSCRIPTS'
 import os, signal, subprocess, sys, tempfile, time
 
-limit, files = int(sys.argv[1]), sys.argv[3:]
+# The gate's id comes from the gate: one killed before this line is not the
+# parent any more.
+gate, limit, files = int(sys.argv[1]), int(sys.argv[2]), sys.argv[4:]
 try:
     cpus = len(os.sched_getaffinity(0))
 except AttributeError:  # macOS
     cpus = os.cpu_count() or 1
-jobs = int(sys.argv[2] or max(2, cpus // 2))
-gate = os.getppid()
+jobs = int(sys.argv[3] or max(2, cpus // 2))
 asked = []
 # What the gate was started to ignore, as HUP under nohup, stays ignored; not
 # TERM, which cleanup() sends.
