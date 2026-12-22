@@ -20,6 +20,8 @@ pub(crate) struct Declared<'m> {
     pub(crate) name: &'m str,
     /// The range or address as written.
     pub(crate) spec: &'m str,
+    /// Whether it is a peer that is marked as optional.
+    pub(crate) optional_peer: bool,
 }
 
 /// A module that a lockfile is in force for.
@@ -161,6 +163,13 @@ fn listed(
             sections.insert(kind, texts.collect());
         }
     }
+    let was_optional = |name: &str| match fields.get("peerDependenciesMeta") {
+        Some(Value::Object(metas)) => match metas.get(name) {
+            Some(Value::Object(meta)) => truth(meta, "optional") == Some(true),
+            _ => false,
+        },
+        _ => false,
+    };
     let decided = Decided::of(m);
     for d in &m.declared {
         if decided.elsewhere(d) {
@@ -189,8 +198,14 @@ fn listed(
             // The same text: whatever npm took for it then, it takes now.
             Some(_) if *locked == d.spec => StartsState::Read,
             Some((_, e)) => moved(d, e),
-            // npm does not have to install a peer.
-            None if d.kind == EdgeKind::Peer && *locked == d.spec => StartsState::Read,
+            // npm may have been told not to install peers. But one that was
+            // left out as optional and no longer is one was not.
+            None if d.kind == EdgeKind::Peer
+                && *locked == d.spec
+                && (d.optional_peer || !was_optional(d.name)) =>
+            {
+                StartsState::Read
+            }
             None => STALE,
         };
         out.state = out.state.first(state);

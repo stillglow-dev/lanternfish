@@ -102,7 +102,7 @@ struct Decl {
 }
 
 /// A declaration as the join with a lockfile takes it.
-fn declared(d: &Decl) -> npm_join::Declared<'_> {
+fn declared<'p>(p: &'p Pkg, d: &'p Decl) -> npm_join::Declared<'p> {
     npm_join::Declared {
         kind: match d.scope {
             Scope::Dev => EdgeKind::Dev,
@@ -112,6 +112,7 @@ fn declared(d: &Decl) -> npm_join::Declared<'_> {
         },
         name: &d.raw_name,
         spec: &d.spec,
+        optional_peer: d.scope == Scope::Peer && p.optional_peers.contains(&d.raw_name),
     }
 }
 
@@ -127,6 +128,8 @@ struct Pkg {
     package_manager: Option<String>,
     /// `workspaces` globs, if the field is present.
     workspaces: Option<Vec<String>>,
+    /// The names that `peerDependenciesMeta` marks as optional.
+    optional_peers: HashSet<String>,
     deps: Vec<Decl>,
 }
 
@@ -446,6 +449,14 @@ impl<'a> Extractor<'a> {
                 ),
             }
         }
+        let optional_peers = v
+            .get("peerDependenciesMeta")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter(|(_, meta)| meta.get("optional").and_then(Value::as_bool) == Some(true))
+            .map(|(name, _)| name.clone())
+            .collect();
         Some(Pkg {
             file: i,
             dir,
@@ -455,6 +466,7 @@ impl<'a> Extractor<'a> {
             private,
             package_manager: str_field("packageManager"),
             workspaces,
+            optional_peers,
             deps,
         })
     }
@@ -977,7 +989,7 @@ impl<'a> Extractor<'a> {
                             name: p.name.as_deref(),
                             version: p.version.as_deref(),
                             in_full: in_full(p),
-                            declared: p.deps.iter().map(declared).collect(),
+                            declared: p.deps.iter().map(|d| declared(p, d)).collect(),
                         })
                         .collect();
                     npm_join::occurrence(src, &manifests, self.input.limits, &LockCaps::DEFAULT)
