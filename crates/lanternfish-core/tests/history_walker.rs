@@ -416,7 +416,10 @@ fn history_walks_start_at_visible_tips() {
             .map(str::to_owned)
             .collect();
         match sub {
-            "rev-list" if args.iter().any(|a| a == "--max-count=1") => {
+            "rev-list"
+                if args.iter().any(|a| a == "--max-count=1")
+                    && !args.iter().any(|a| a == "--merges") =>
+            {
                 // L-d's ancestry check: the ids just type-checked (from the
                 // walk's own answer) as positives, one visible tip negated.
                 let (neg, pos): (Vec<&String>, Vec<&String>) =
@@ -432,7 +435,14 @@ fn history_walks_start_at_visible_tips() {
                 assert!(stdin_ids.iter().all(|i| tips.contains(i)), "{args:?}");
             }
             "diff-tree" => {
-                assert!(stdin_ids.iter().all(|i| reachable.contains(i)), "{args:?}");
+                // One commit a line, or a commit and its parent.
+                assert!(
+                    stdin_ids
+                        .iter()
+                        .flat_map(|l| l.split(' '))
+                        .all(|i| reachable.iter().any(|r| r == i)),
+                    "{args:?}"
+                );
             }
             "cat-file" if args[1] == "--batch" => {
                 // Commits from the walk, or a blob in a visible tip's tree
@@ -1731,6 +1741,65 @@ fn history_bench_bounded_checks() {
     });
 }
 
+/// What the walk over every parent adds to `log -L`, on the same mirror,
+/// path and tip as [`history_bench_bounded_checks`] and the lines
+/// `LF_HISTORY_BENCH_LINES` (`<start>,<end>`). Prints each git command's
+/// time, from its spawn to the next one's (so with what the walker does on
+/// its output), added up per kind.
+#[test]
+#[ignore = "measurement on a local mirror; run by hand"]
+fn history_bench_line_walk() {
+    #[derive(Default)]
+    struct Clock(Mutex<Vec<(&'static str, Instant)>>);
+    impl SpawnHook for Clock {
+        fn before_spawn(&self, args: &[OsString], _: &[u8]) {
+            let a = args_to_strings(args);
+            let has = |f: &str| a.iter().any(|x| x == f);
+            let kind = match a[0].as_str() {
+                "log" => "log -L",
+                "diff-tree" => "walk: diff-tree",
+                "rev-list" if has("--parents") => "walk: rev-list",
+                "rev-list" if has("--merges") || has("--count") => "merge-side check",
+                _ => "other",
+            };
+            self.0.lock().unwrap().push((kind, Instant::now()));
+        }
+    }
+    let var = |k: &str| std::env::var(format!("LF_HISTORY_BENCH_{k}")).ok();
+    let (Some(dir), Some(path), Some(tip), Some(lines)) =
+        (var("MIRROR"), var("PATH"), var("TIP"), var("LINES"))
+    else {
+        eprintln!("set LF_HISTORY_BENCH_MIRROR, _PATH, _TIP and _LINES");
+        return;
+    };
+    let (s, e) = lines.split_once(',').unwrap();
+    let clock = Arc::new(Clock::default());
+    let w = HistoryWalker::new(&dir, Limits::new(Duration::from_secs(600), 64 << 20))
+        .with_hook(clock.clone());
+    let walk = w
+        .line_walk(
+            &oid(&tip),
+            path.as_bytes(),
+            s.parse().unwrap(),
+            e.parse().unwrap(),
+            50,
+        )
+        .unwrap();
+    let end = Instant::now();
+    let spawns = clock.0.lock().unwrap();
+    let mut by: std::collections::BTreeMap<&str, (u32, Duration)> = Default::default();
+    for (i, (kind, at)) in spawns.iter().enumerate() {
+        let next = spawns.get(i + 1).map_or(end, |n| n.1);
+        let k = by.entry(kind).or_default();
+        k.0 += 1;
+        k.1 += next - *at;
+    }
+    eprintln!("{} rows, sides {:?}", walk.len(), walk.merge_sides());
+    for (kind, (n, t)) in by {
+        eprintln!("{kind}: {n} spawns, {t:?}");
+    }
+}
+
 #[test]
 fn spilled_history_validates_records_and_mirror_before_metadata() {
     use lanternfish_core::git::history::spill::{SpilledRun, spill_bytes};
@@ -1917,7 +1986,12 @@ fn merge_sides_counts_an_evil_merge_off_the_first_parent_chain() {
     g(&["clone", "-q", "--bare", ".", bare.to_str().unwrap()]);
     let walker = HistoryWalker::new(&bare, limits());
     let lh = walker.line_history(&oid(&tip), b"f", 2, 2).unwrap();
-    assert_eq!(lh.len(), 2, "log -L lists m1 and the base only");
+    // `log -L`'s two rows, m1 and the base, then the two it skipped.
+    let subjects: Vec<String> = lh
+        .iter()
+        .map(|r| r.meta.as_ref().unwrap().subject())
+        .collect();
+    assert_eq!(subjects, ["m1", "base", "e", "s1"]);
     let sides = walker.merge_sides(&oid(&tip), b"f").unwrap();
-    assert_eq!(sides, MergeSides::AtMost(2), "s1 and e are both missing");
+    assert_eq!(sides, MergeSides::AtMost(2), "log -L skips s1 and e");
 }

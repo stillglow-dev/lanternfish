@@ -1259,17 +1259,13 @@ fn line_history_withholds_ranges_of_unsearchable_sides() {
         .collect();
     assert_eq!(
         skips,
-        vec![
-            ("binary".to_owned(), 2),
-            ("file_too_large".to_owned(), 2),
-            // R123 (audit F2, review M1): the evil merge differs from its
-            // first parent, so `log -L` may leave main's chain there: an
-            // entry with no count (0 here), and a shortfall (review M2).
-            ("merge_side_history".to_owned(), 0),
-        ],
+        vec![("binary".to_owned(), 2), ("file_too_large".to_owned(), 2),],
         "{v}"
     );
-    assert_eq!(ok(&v)["complete"], json!(false), "{v}");
+    // The evil merge differs from its first parent, so `log -L` may leave
+    // main's chain there; the walk over every parent (R156) shows that it
+    // missed nothing.
+    assert_eq!(ok(&v)["complete"], json!(true), "{v}");
 }
 
 /// A bare repository of one file built with plumbing, for the R123
@@ -1399,83 +1395,65 @@ const SIDE_HINT: &str = "at a merge the line walk follows one parent; commits th
                          these lines on another parent may be missing; file_history lists \
                          every commit that changed the file";
 
-/// R123 (audit F2): at a merge, `log -L` follows only a parent whose
+/// The answer is complete: every page has no `merge_side_history`
+/// entry and says `complete: true`.
+fn assert_complete(v: &Value) {
+    assert!(side_entries(v).is_empty(), "{v}");
+    assert_eq!(ok(v)["complete"], json!(true), "{v}");
+}
+
+/// R123 (audit F2), R156: at a merge, `log -L` follows only a parent whose
 /// range is unchanged and no option makes it walk the others. Here `s1`
 /// (a side branch) and `m1` (main) make the same change to line 2, and
-/// the merge keeps it: git lists `m1` and `c1`, never `s1`. The answer
-/// must say so: a `merge_side_history` entry counts the file's changes
-/// off main's first-parent chain (the merge equals its first parent, so
-/// that count bounds what is missing); file_history lists `s1`. The
-/// entry is a shortfall (design decision on review M2): `complete: false`,
-/// and `on_incomplete: "error"` refuses the answer.
+/// the merge keeps it: git lists `m1` and `c1`, never `s1`. The walk over
+/// every parent adds `s1`, after git's rows, and the answer is complete.
 #[test]
-fn line_history_names_merge_side_changes_it_may_miss() {
+fn line_history_lists_a_side_change_log_l_skips() {
     let g = Mini::new();
     let sh = shape_side_same_change(&g);
-    let s1 = sh.id("s1");
     let core = core_on(&g.snap(&sh.tip, &sh.tree), small_vis(), true, None);
-    let args = sh.args();
-    let v = call(&core, "bob", "line_history", &args);
-    assert!(!line_ids(&v).contains(&s1), "git now follows s1: {v}");
-    let side = side_entries(&v);
-    assert_eq!(side.len(), 1, "{v}");
-    assert_eq!(side[0]["count"], json!(1), "{v}");
-    assert_eq!(side[0]["suggested"]["hint"], json!(SIDE_HINT), "{v}");
-    assert_eq!(ok(&v)["complete"], json!(false), "{v}");
-    let mut strict = args.clone();
+    let v = call(&core, "bob", "line_history", &sh.args());
+    let ids: Vec<String> = line_ids(&v).iter().map(|i| sh.name(i)).collect();
+    assert_eq!(ids, ["m1", "c1", "s1"], "{v}");
+    assert_complete(&v);
+    let mut strict = sh.args();
     strict["on_incomplete"] = json!("error");
     let e = call(&core, "bob", "line_history", &strict);
     assert!(
-        e.get("err").is_some(),
-        "error mode passed a short answer: {e}"
+        e.get("err").is_none(),
+        "error mode refused a full answer: {e}"
     );
-    assert!(e.to_string().contains("merge_side_history"), "{e}");
-    let f = call(
-        &core,
-        "bob",
-        "file_history",
-        &json!({"repo": "fixtures/small", "path": "f.txt"}),
-    );
-    assert!(f.to_string().contains(&s1), "{f}");
 }
 
-/// R123 review M1, case 1: the merge keeps the side's version, so
-/// `log -L` takes the second parent and skips main's `m1` and `m2`. The
-/// side count (1, `s1`, which git did list) would be low: the entry is
-/// there with no count.
+/// R123 review M1 case 1, R156: the merge keeps the side's version, so
+/// `log -L` takes the second parent and skips main's `m1` and `m2`; the
+/// walk over every parent lists them.
 #[test]
-fn line_history_discloses_first_parent_commits_a_merge_hides() {
+fn line_history_lists_first_parent_commits_a_merge_hides() {
     let g = Mini::new();
     let sh = shape_merge_keeps_side(&g);
-    let (m1, m2) = (sh.id("m1"), sh.id("m2"));
     let core = core_on(&g.snap(&sh.tip, &sh.tree), small_vis(), true, None);
     let v = call(&core, "bob", "line_history", &sh.args());
-    let ids = line_ids(&v);
-    assert!(
-        !ids.contains(&m1) && !ids.contains(&m2),
-        "git now follows main: {v}"
-    );
-    let e = side_entries(&v);
-    assert_eq!(e.len(), 1, "{v}");
-    assert_eq!(e[0]["count"], json!(null), "{v}");
-    assert_eq!(ok(&v)["complete"], json!(false), "{v}");
+    let ids: BTreeSet<String> = line_ids(&v).iter().map(|i| sh.name(i)).collect();
+    for want in ["m1", "m2", "s1", "base"] {
+        assert!(ids.contains(want), "{want} missing: {v}");
+    }
+    assert_complete(&v);
 }
 
-/// R123 review M1, case 2: a merge of a side that never touched `f`
-/// reverts main's `m1`. `log -L` lists only `base`, and no commit
-/// changed `f` off the first-parent chain: before, no entry at all.
+/// R123 review M1 case 2, R156: a merge of a side that never touched `f`
+/// reverts main's `m1`. `log -L` lists only `base`; the walk over every
+/// parent lists `m1` too, and the merge, changed against `m1`'s side but
+/// not against the other, is not a row.
 #[test]
-fn line_history_discloses_a_merge_that_reverts_a_change() {
+fn line_history_lists_a_change_a_merge_reverts() {
     let g = Mini::new();
     let sh = shape_merge_reverts_main(&g);
-    let m1 = sh.id("m1");
     let core = core_on(&g.snap(&sh.tip, &sh.tree), small_vis(), true, None);
     let v = call(&core, "bob", "line_history", &sh.args());
-    assert!(!line_ids(&v).contains(&m1), "git now follows m1: {v}");
-    let e = side_entries(&v);
-    assert_eq!(e.len(), 1, "{v}");
-    assert_eq!(e[0]["count"], json!(null), "{v}");
-    assert_eq!(ok(&v)["complete"], json!(false), "{v}");
+    let ids: Vec<String> = line_ids(&v).iter().map(|i| sh.name(i)).collect();
+    assert_eq!(ids, ["base", "m1"], "{v}");
+    assert_complete(&v);
 }
 
 // ------------------------------------------------ R156: line history oracle
@@ -2182,7 +2160,8 @@ fn line_history_oracle_aligns_as_line_log() {
     assert_eq!(blame.into_iter().collect::<Vec<_>>(), ["child"]);
 }
 
-/// R156 against the product today: what `line_history` lists is never
+/// R156: when the walk over every parent fails (here git exits at once on
+/// its diff stream), the answer is `log -L`'s alone. What it lists is never
 /// outside O5's answer; whatever it misses is disclosed on every page by a
 /// `merge_side_history` shortfall, whose count, when it has one, covers
 /// the missing rows (commits and changed merges), with `complete: false`;
@@ -2190,11 +2169,18 @@ fn line_history_oracle_aligns_as_line_log() {
 /// to see the misses per case.
 #[test]
 fn line_history_misses_only_what_it_discloses() {
-    // Per kind: cases, cases with a miss, commits missed.
+    // Per kind: cases, cases with a miss, rows missed.
     let mut t = Tally::default();
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let git = fake_git(
+        dir.path(),
+        "no-walk",
+        "for a in \"$@\"; do case \"$a\" in --always) exit 1;; esac; done",
+    );
     oracle_cases(|name, mode, g, sh| {
         let o = oracle_of(g, sh);
-        let core = core_on(&g.snap(&sh.tip, &sh.tree), small_vis(), true, None);
+        let snap = g.snap(&sh.tip, &sh.tree);
+        let core = mini_core_with_git(&snap, git.clone(), Budgets::default());
         let got = line_pages(&core, &sh.args());
         t.add(mode, 0);
         let extra: BTreeSet<_> = got.commits.difference(&o.commits).cloned().collect();
@@ -2257,7 +2243,6 @@ fn line_history_misses_only_what_it_discloses() {
 /// O5 finds changed against every parent; a finished walk says so on
 /// every page (no `merge_side_history` entry, `complete: true`).
 #[test]
-#[ignore = "line history does not yet follow every parent at a merge"]
 fn line_history_equals_the_oracle() {
     let mut bad = Vec::new();
     oracle_cases(|name, _, g, sh| {
@@ -2320,8 +2305,10 @@ fn is_side_check(args: &[OsString]) -> bool {
     args.iter().any(|a| a == "rev-list") && args.iter().any(|a| a == "--count" || a == "--merges")
 }
 
-/// R123 review M3: the merge-side check runs once, on the first page;
-/// later pages repeat its entry without running git again.
+/// R123 review M3: the merge-side check, and the walk over every parent
+/// it calls for, run once, on the first page; later pages are served from
+/// the retained run without running git again, and agree that the answer
+/// is complete.
 #[test]
 fn line_history_checks_merge_sides_once_per_run() {
     let g = Mini::new();
@@ -2336,18 +2323,124 @@ fn line_history_checks_merge_sides_once_per_run() {
         first_spawns.iter().any(|(a, _)| is_side_check(a)),
         "page 1 ran no check"
     );
-    let cursor = ok(&first)["results"]["cursor"].as_str().unwrap().to_owned();
+    assert!(
+        first_spawns.iter().any(|(a, _)| is_full_walk(a)),
+        "page 1 ran no walk over every parent"
+    );
+    let mut ids = line_ids(&first);
     let mut a = args.clone();
-    a["cursor"] = json!(cursor);
-    let second = call(&core, "bob", "line_history", &a);
-    let later: Vec<_> = rec
-        .take()
-        .into_iter()
-        .filter(|(a, _)| is_side_check(a))
-        .collect();
-    assert!(later.is_empty(), "page 2 ran the check again: {later:?}");
-    assert_eq!(side_entries(&second), side_entries(&first), "{second}");
-    assert_eq!(side_entries(&second).len(), 1, "{second}");
+    let mut page = first;
+    while let Some(c) = ok(&page)["results"]["cursor"].as_str() {
+        a["cursor"] = json!(c);
+        page = call(&core, "bob", "line_history", &a);
+        let later: Vec<_> = rec
+            .take()
+            .into_iter()
+            .filter(|(a, _)| is_side_check(a) || is_full_walk(a) || a.iter().any(|x| x == "log"))
+            .collect();
+        assert!(later.is_empty(), "a later page ran git again: {later:?}");
+        assert!(side_entries(&page).is_empty(), "{page}");
+        ids.extend(line_ids(&page));
+    }
+    // `m1`, which `log -L` skips, is among the rows.
+    assert_eq!(ids.len(), 6, "{ids:?}");
+}
+
+/// A core whose history commands run `git`.
+fn mini_core_with_git(
+    snap: &Arc<dyn IndexSnapshot>,
+    git: std::path::PathBuf,
+    budgets: Budgets,
+) -> Core {
+    Core::with_config(
+        Arc::new(StaticSource::new(snap.clone())),
+        small_vis(),
+        clock(),
+        CoreConfig {
+            toolset: Toolset::default().with_history(true).unwrap(),
+            budgets,
+            history: HistoryConfig {
+                git: Some(git),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+}
+
+/// Does a spawn belong to the walk over every parent?
+fn is_full_walk(args: &[OsString]) -> bool {
+    args.iter().any(|a| a == "--full-history") && args.iter().any(|a| a == "--topo-order")
+        || args.iter().any(|a| a == "--always")
+}
+
+/// R156: a walk over every parent that fails (here git hangs on its
+/// diff stream until the deadline) keeps `log -L`'s rows and discloses the
+/// shortfall with no count, as when the merge-side check fails: never a
+/// silent short answer.
+#[test]
+fn line_history_discloses_when_the_walk_over_every_parent_fails() {
+    let g = Mini::new();
+    let sh = shape_side_same_change(&g);
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let git = fake_git(
+        dir.path(),
+        "slow-walk",
+        "for a in \"$@\"; do case \"$a\" in --always) exec /bin/sleep 60;; esac; done",
+    );
+    let core = mini_core_with_git(
+        &g.snap(&sh.tip, &sh.tree),
+        git,
+        Budgets {
+            wall_batch: Some(std::time::Duration::from_secs(10)),
+            ..Budgets::default()
+        },
+    );
+    let v = call(&core, "bob", "line_history", &sh.args());
+    let ids: Vec<String> = line_ids(&v).iter().map(|i| sh.name(i)).collect();
+    assert_eq!(ids, ["m1", "c1"], "{v}");
+    let e = side_entries(&v);
+    assert_eq!(e.len(), 1, "{v}");
+    assert_eq!(e[0]["suggested"]["hint"], json!(SIDE_HINT), "{v}");
+    assert_eq!(ok(&v)["complete"], json!(false), "{v}");
+}
+
+/// R156, hidden equals absent: the walk over every parent starts from the
+/// visible tip alone. Hidden refs whose commits build on every commit of
+/// the visible history, change the same lines and merge its sides leave
+/// the answer and the git commands (arguments and input) as they are
+/// without them.
+#[test]
+fn line_history_walk_ignores_hidden_commits() {
+    let run = |hidden: bool| {
+        let g = Mini::new();
+        let sh = shape_merge_keeps_side(&g);
+        g.piped(&["update-ref", "refs/heads/main", &sh.tip], b"");
+        if hidden {
+            let t = g.tree(&[("f", b"a\nHIDDEN\nc\n")]);
+            let mut last = sh.tip.clone();
+            for (n, (_, id)) in sh.ids.iter().enumerate() {
+                last = g.commit(&t, &[id, &last], 10 + n as i64);
+                g.piped(&["update-ref", &format!("refs/heads/h{n}"), &last], b"");
+            }
+        }
+        let rec = Arc::new(Rec::default());
+        let core = core_on(
+            &g.snap(&sh.tip, &sh.tree),
+            small_vis(),
+            true,
+            Some(rec.clone()),
+        );
+        let v = call(&core, "bob", "line_history", &sh.args());
+        (
+            ok(&v)["results"].clone(),
+            ok(&v)["skipped"].clone(),
+            rec.take(),
+        )
+    };
+    let (absent, hidden) = (run(false), run(true));
+    assert!(absent.2.iter().any(|(a, _)| is_full_walk(a)), "no walk ran");
+    assert_eq!(absent, hidden);
 }
 
 /// R123 review M3: a merge-side check that fails (here git hangs on it
