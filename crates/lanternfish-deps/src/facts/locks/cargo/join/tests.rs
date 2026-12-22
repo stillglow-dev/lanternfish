@@ -428,6 +428,29 @@ fn the_search_for_a_workspace_goes_on_above() {
     assert_eq!(below("../../gone"), ["none", "none"]);
 }
 
+/// Workspaces in each other, all of which leave out what lies in them: each
+/// is compared once with each one above it, however long the paths and the
+/// lists are.
+#[test]
+fn workspaces_in_each_other_take_one_step_each() {
+    use crate::globs::STEPS;
+    let steps = |n: usize, folder: &str, exclude: &str| {
+        let text = format!("[workspace]\nexclude = [{exclude}]\n");
+        let files: Vec<(String, &str)> = (0..n)
+            .map(|i| (folder.repeat(i) + "Cargo.toml", &text[..]))
+            .collect();
+        let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (&p[..], *t)).collect();
+        STEPS.set(0);
+        let got = join(&files);
+        assert!(got.0.modules.iter().all(|m| m.parent.is_none()));
+        STEPS.get()
+    };
+    assert_eq!(steps(100, "a/", "\".\""), 100 * 99 / 2);
+    assert_eq!(steps(100, "a/b/c/", "\".\""), 100 * 99 / 2);
+    let many = "\"a/b\", \"a/b/c/a\", \"x\", \"y\", \".\"";
+    assert_eq!(steps(100, "a/b/c/", many), 100 * 99 / 2);
+}
+
 /// With too many globs in `members`, or one that is too long, we do not know
 /// who the members are.
 #[test]
