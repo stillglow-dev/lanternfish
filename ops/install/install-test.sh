@@ -78,7 +78,8 @@ TMP="$(mktemp -d "${TMPDIR:-/tmp}/install-test.XXXXXXXX")"
 [ -d "$TMP" ] || exit 1
 TMP="$(cd "$TMP" && pwd -P)"
 if [ "${#SHELLS[@]}" -gt 1 ]; then
-  # One run of this script for each shell. Every one of them must pass.
+  # One run of this script for each shell. Every one of them must end with 0
+  # and have reached its last line, which says that none of its checks failed.
   RUNS=()
   stop_runs() {
     local p
@@ -97,7 +98,8 @@ if [ "${#SHELLS[@]}" -gt 1 ]; then
   for n in "${!SHELLS[@]}"; do
     wait "${RUNS[$n]}" && rc=0 || rc=$?
     cat "$TMP/$n.out"
-    [ "$rc" = 0 ] || BAD="$BAD, ${SHELLS[$n]} (exit $rc)"
+    [ "$rc" = 0 ] && grep -q "^install-test.sh: [1-9][0-9]* checks, 0 failed (shells: ${SHELLS[$n]})\$" "$TMP/$n.out" ||
+      BAD="$BAD, ${SHELLS[$n]} (exit $rc)"
   done
   RUNS=()
   if [ -n "$BAD" ]; then echo "install-test.sh: FAILED under ${BAD#, }"; exit 1; fi

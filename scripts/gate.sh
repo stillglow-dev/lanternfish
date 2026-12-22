@@ -126,7 +126,7 @@ FULL_EVERY_H="${LF_GATE_FULL_EVERY_H:-24}"
 FF_GRACE_S="${LF_GATE_FF_GRACE_S:-180}"
 LIST_S="${LF_GATE_LIST_S:-120}"
 SCRIPT_S="${LF_GATE_SCRIPT_S:-3600}"
-SCRIPT_JOBS="${LF_GATE_SCRIPT_JOBS:-0}"
+SCRIPT_JOBS="${LF_GATE_SCRIPT_JOBS:-}"
 FORCE_FULL=0
 PLAN_ONLY=0
 STALE_OK=0
@@ -627,7 +627,6 @@ clean_tmp() {
 
 WATCH=""
 STEP_PID=""
-STEP_NAME=""
 # The watcher of the deferred-test listing, and the listing's file (R32).
 LIST_WATCH=""
 LISTED=""
@@ -674,10 +673,8 @@ cleanup() {
   [ -n "$LISTED" ] && rm -f "$LISTED" "$LISTED.timeout"
   [ -n "$WATCH" ] && kill "$WATCH" 2>/dev/null
   if [ -n "$STEP_PID" ]; then
-    # The step, and the test binary it was running. The script tests'
-    # runner ends its files itself, and must see them alive to find what
-    # they started.
-    [ "$STEP_NAME" = script-tests ] || pkill -TERM -P "$STEP_PID" 2>/dev/null
+    # The step, and the test binary it was running.
+    pkill -TERM -P "$STEP_PID" 2>/dev/null
     kill "$STEP_PID" 2>/dev/null
     wait "$STEP_PID" 2>/dev/null
   fi
@@ -826,12 +823,11 @@ step() {
   shift
   [ -e "$LOW" ] && return
   echo "== $name: $*" >>"$LOG"
-  STEP_NAME="$name"
   "$@" >>"$LOG" 2>&1 &
   STEP_PID=$!
   wait "$STEP_PID"
   local rc=$?
-  STEP_PID="" STEP_NAME=""
+  STEP_PID=""
   echo "== $name: exit $rc" >>"$LOG"
   if [ "$rc" -eq 0 ]; then
     echo "  ok    $name"
@@ -848,10 +844,11 @@ compute_plan
 # largest file first (the long ones are the large ones), each in a session
 # of its own and with its output in a file. The log gets every file's
 # output whole and in the listed order, and after it a line that says how
-# the file ended. The step fails when a file fails, is killed, or still runs
-# after LF_GATE_SCRIPT_S seconds. Told to stop, or left by its gate, the
-# runner ends every process of the files that run: TERM, so that they clean
-# up, and KILL ten seconds later.
+# the file ended. A file passes only when the shell that ran it wrote down
+# exit code 0; anything else fails the step: another code, none (the shell
+# was killed), or a file that still runs after LF_GATE_SCRIPT_S seconds.
+# Told to stop, or left by its gate, the runner ends every process of the
+# files that run: TERM, so that they clean up, and KILL ten seconds later.
 run_script_tests() {
   # exec: the step's process is the runner itself, so cleanup() waits for
   # it, and with it for the files' processes, before the lock is given back.
@@ -863,12 +860,15 @@ try:
     cpus = len(os.sched_getaffinity(0))
 except AttributeError:  # macOS
     cpus = os.cpu_count() or 1
-jobs = int(sys.argv[2]) or max(2, cpus // 2)
+jobs = int(sys.argv[2] or max(2, cpus // 2))
 gate = os.getppid()
 asked = []
 # (INT is ignored in a job a script starts with &: cleanup() sends TERM.)
-for s in (signal.SIGTERM, signal.SIGHUP):
+for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
     signal.signal(s, lambda n, _: asked.append(n))
+# Ignored by whoever started the gate, it would be ignored in the files too,
+# and hide the exit codes of what they start.
+signal.signal(signal.SIGCHLD, signal.SIG_DFL)
 
 
 def say(data):
@@ -903,12 +903,12 @@ def send(pid, sig):
 
 
 def stop(procs):
-    # Only what runs at the start gets the TERM: what a file starts after it
-    # is its clean-up.
-    leaders = {p.pid for p in procs if p.poll() is None}
-    if not leaders:
+    if not procs:
         return
-    ours = family(leaders, leaders) | leaders
+    # A file's shell can be dead already: its session shows what is left. Only
+    # what runs now gets the TERM: what a file starts after it is its clean-up.
+    leaders = {p.pid for p in procs}
+    ours = family(leaders, leaders)
     for pid in ours:
         send(pid, signal.SIGTERM)
     began = time.monotonic()
@@ -933,7 +933,8 @@ def size(i):
 began = time.monotonic()
 todo = sorted(range(len(files)), key=size, reverse=True)
 outs = [tempfile.TemporaryFile() for _ in files]
-ended = {}  # the file's number: how it ended, "" for exit 0
+codes = [tempfile.TemporaryFile() for _ in files]  # written by the file's shell
+ended = {}  # the file's number: how it ended
 took = {}
 running = {}
 shown = 0
@@ -948,8 +949,7 @@ def show(last):
         outs[i].seek(0)
         text = outs[i].read()
         say(text if not text or text.endswith(b"\n") else text + b"\n")
-        how = ended.get(i, "not run")
-        say("--- %s: %s (%d s)" % (files[i], how or "exit 0", took.get(i, 0)))
+        say("--- %s: %s (%d s)" % (files[i], ended.get(i, "not run"), took.get(i, 0)))
         shown += 1
 
 
@@ -959,20 +959,22 @@ try:
             i = todo.pop(0)
             cmd = ["python3", "-I"] if files[i].endswith(".py") else ["bash"]
             running[i] = subprocess.Popen(
-                cmd + [files[i]], stdin=subprocess.DEVNULL, stdout=outs[i],
-                stderr=subprocess.STDOUT, start_new_session=True)
+                ["bash", "-c", '"$@" >&2; echo "$?"', "gate.sh"] + cmd + [files[i]],
+                stdin=subprocess.DEVNULL, stdout=codes[i], stderr=outs[i],
+                start_new_session=True)
             took[i] = time.monotonic()
         for i, p in list(running.items()):
-            rc = p.poll()
-            if rc is None and time.monotonic() - took[i] < limit:
-                continue
-            if rc is None:
+            if p.poll() is None:
+                if time.monotonic() - took[i] < limit:
+                    continue
                 ended[i] = "stopped: still running after %d s" % limit
                 stop([p])
-            elif rc < 0:
-                ended[i] = "killed by signal %d" % -rc
             else:
-                ended[i] = "exit %d" % rc if rc else ""
+                codes[i].seek(0)
+                code = codes[i].read().decode()
+                ended[i] = "exit " + code.strip() if code else "no exit code"
+                if not code:
+                    stop([p])
             took[i] = time.monotonic() - took[i]
             del running[i]
         show(False)
@@ -984,7 +986,7 @@ finally:
         ended[i] = "stopped with the gate"
         took[i] = time.monotonic() - took[i]
     show(True)
-failed = [files[i] for i in range(len(files)) if ended.get(i, "not run")]
+failed = [files[i] for i in range(len(files)) if ended.get(i) != "exit 0"]
 say("--- %d files, %d at a time, %d s" % (len(files), jobs, time.monotonic() - began))
 if failed:
     say("--- failed: " + " ".join(failed))
