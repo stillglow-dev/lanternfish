@@ -1,0 +1,644 @@
+//! Shown text that is not the file's own bytes says so. Search compares
+//! bytes, but an answer is text: a byte that is not valid UTF-8 is shown
+//! as U+FFFD, so a line copied from such an answer finds nothing.
+//!
+//! - Every tool that shows file text marks the row or the file with
+//!   `text_lossy: true`, and its concise text says it in words.
+//! - The mark means the text *shown*: absent when the bad byte lies past
+//!   the line cut, and for a file that really holds the character U+FFFD.
+//! - A query that holds U+FFFD is answered as written (`complete: true`),
+//!   with `query_note`.
+//! - Two callers who differ only in what is hidden get the same answers.
+
+#[path = "support/corpus.rs"]
+mod corpus;
+#[path = "support/web.rs"]
+mod web;
+
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, OnceLock};
+
+use corpus::make_corpus_bytes;
+use lanternfish_core::{Engine, HashAlgo, Manifest, RefEntry, RepoEntry};
+use lanternfish_index::SpikeEngine;
+use lanternfish_index::nav::NavBuild;
+use lanternfish_server::admission::{Budgets, CancelToken};
+use lanternfish_server::clock::{Clock, ManualClock};
+use lanternfish_server::core::{Core, CoreConfig};
+use lanternfish_server::principal::Principal;
+use lanternfish_server::snapshot::{IndexSnapshot, SpikeSnapshot, StaticSource};
+use lanternfish_server::toolset::{Arm, Toolset};
+use lanternfish_server::visibility::RefSetVisibility;
+use lanternfish_server::{tools, zoekt_api};
+use serde_json::{Value, json};
+use web::{ALICE, enc, serve, tokens};
+
+const REPO: &str = "h/enc";
+/// What every concise text and page says about an altered text.
+const WORDS: &str = "not valid UTF-8";
+
+const LATIN: &[u8] = b"package p\n\n// caf\xe9 LATINMARK\nfunc Latin() {} // \xe9\n";
+/// Holds the character U+FFFD itself.
+const REAL: &str = "real \u{FFFD} REALMARK\n";
+
+fn files(new: bool) -> Vec<(&'static str, Vec<u8>)> {
+    let mut long = b"CUTMARK ".to_vec();
+    long.extend(std::iter::repeat_n(b'x', 2000));
+    long.extend_from_slice(b"\xe9\n");
+    let mut v = vec![
+        ("ctx.txt", b"caf\xe9\nCTXMARK\nplain\n".to_vec()),
+        ("cut.txt", long),
+        ("plain.txt", b"plain PLAINMARK\n".to_vec()),
+        ("README.md", b"r\xe9sum\xe9\n".to_vec()),
+    ];
+    if new {
+        v.push(("latin.go", LATIN.to_vec()));
+        v.push(("real.txt", REAL.as_bytes().to_vec()));
+    }
+    v
+}
+
+struct Fx {
+    _dir: tempfile::TempDir,
+    m: Manifest,
+    snap: Arc<dyn IndexSnapshot>,
+}
+
+fn fx() -> &'static Fx {
+    static F: OnceLock<Fx> = OnceLock::new();
+    F.get_or_init(|| {
+        let dir = web::dirs::static_tempdir();
+        let m = make_corpus_bytes(
+            &dir.path().join("mirrors"),
+            "enc",
+            vec![
+                (
+                    REPO,
+                    "main",
+                    vec![("main", files(true)), ("old", files(false))],
+                ),
+                (
+                    "h/hidden",
+                    "main",
+                    vec![(
+                        "main",
+                        vec![("h.txt", b"HIDDENMARK \xe9 LATINMARK\n".to_vec())],
+                    )],
+                ),
+            ],
+        );
+        fixture(dir, m)
+    })
+}
+
+/// `m`, indexed with navigation data under `dir`.
+fn fixture(dir: tempfile::TempDir, m: Manifest) -> Fx {
+    let idx = dir.path().join("idx");
+    std::fs::create_dir_all(&idx).unwrap();
+    SpikeEngine::legacy_d2()
+        .with_nav(NavBuild::in_process())
+        .index(&m, &idx)
+        .unwrap();
+    let snap = SpikeSnapshot::open(&m, &idx, 1)
+        .unwrap()
+        .with_nav(NavBuild::in_process().scheme())
+        .unwrap();
+    Fx {
+        _dir: dir,
+        m,
+        snap: Arc::new(snap),
+    }
+}
+
+const PATCHED: &str = "patched.txt";
+const COORDINATE: &str = "maven:org.example:gadget";
+
+/// Three navigation rows whose symbol does not start where the raw line's
+/// offset falls in the shown text; the last holds the name twice within
+/// the offsets' uncertainty.
+const NAV: &[u8] = b"package p\n\n\
+    /* \xe9\xe9\xe9 */ func Shifted() {}\n\
+    /* \xef\xbf\xbd\xe9 */ func Mixed() {}\n\
+    /* \xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9 */ func Q(Q int) {}\n";
+
+/// A second corpus, all of it visible: `h/more`, and `h/moved`, whose one
+/// file had a path that is not UTF-8 before it was renamed.
+fn more() -> &'static Fx {
+    static F: OnceLock<Fx> = OnceLock::new();
+    F.get_or_init(|| {
+        let dir = web::dirs::static_tempdir();
+        let root = dir.path().join("mirrors");
+        // The altered byte is past the first window of the file page.
+        let mut tail = "line\n".repeat(700).into_bytes();
+        tail.extend_from_slice(b"\xe9\n");
+        let mut patched = b"caf\xe9\n".to_vec();
+        patched.extend_from_slice("filler\n".repeat(400).as_bytes());
+        let pom = b"<project>\n<!-- caf\xe9 org.example:gadget -->\n</project>\n";
+        let mut m = make_corpus_bytes(
+            &root,
+            "more",
+            vec![(
+                "h/more",
+                "main",
+                vec![
+                    (
+                        "main",
+                        vec![
+                            ("nav.go", NAV.to_vec()),
+                            (PATCHED, patched),
+                            ("pom.xml", pom.to_vec()),
+                            ("tail.txt", tail.clone()),
+                        ],
+                    ),
+                    ("old", vec![("tail.txt", tail)]),
+                ],
+            )],
+        );
+        m.repos.push(moved(&root));
+        m.validate().unwrap();
+        fixture(dir, m)
+    })
+}
+
+/// `h/moved`: `caf\xe9.txt`, then renamed to `new.txt` with one line
+/// changed. Written by `git fast-import`: not every file system can hold
+/// the first name.
+fn moved(root: &Path) -> RepoEntry {
+    let mirror = root.join("moved.git");
+    corpus::git(root, &["init", "-q", "--bare", "moved.git"]);
+    let body = |second: &str| format!("one\n{second}\nthree\nfour\nfive\nsix\n");
+    let who = "committer t <t@example.test> 1767225600 +0000\ndata 1\nc\n";
+    let file = |name: &str, b: &str| format!("M 100644 inline {name}\ndata {}\n{b}\n", b.len());
+    let script = format!(
+        "commit refs/heads/main\nmark :1\n{who}{}\
+         commit refs/heads/main\nmark :2\n{who}from :1\nD \"caf\\351.txt\"\n{}done\n",
+        file("\"caf\\351.txt\"", &body("two")),
+        file("new.txt", &body("2")),
+    );
+    let path = root.join("moved.import");
+    std::fs::write(&path, script).unwrap();
+    let ok = Command::new("git")
+        .current_dir(&mirror)
+        .args(["fast-import", "--quiet", "--done"])
+        .stdin(Stdio::from(std::fs::File::open(&path).unwrap()))
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    corpus::git(&mirror, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    RepoEntry {
+        repo_id: "h/moved".into(),
+        host: "h".into(),
+        clone_url: "https://h.invalid/moved.git".into(),
+        hash_algo: HashAlgo::default(),
+        default_branch: "refs/heads/main".into(),
+        refs: vec![RefEntry {
+            commit: corpus::git(&mirror, &["rev-parse", "refs/heads/main"]),
+            root_tree: corpus::git(&mirror, &["rev-parse", "refs/heads/main^{tree}"]),
+            name: "refs/heads/main".into(),
+        }],
+        mirror_path: mirror,
+    }
+}
+
+fn core_of(f: &Fx, visible: &[&str], toolset: Toolset, budgets: Budgets) -> Core {
+    let now = ManualClock::fixed().now();
+    let vis = RefSetVisibility::from_rules([("alice", visible)], now).unwrap();
+    Core::with_config(
+        Arc::new(StaticSource::new(f.snap.clone())),
+        Arc::new(vis),
+        Arc::new(ManualClock::fixed()),
+        CoreConfig {
+            toolset,
+            budgets,
+            ..Default::default()
+        },
+    )
+}
+
+fn core_on(toolset: Toolset) -> Core {
+    core_of(fx(), &["h/enc"], toolset, Budgets::default())
+}
+
+fn tools_on() -> Toolset {
+    Toolset::default()
+        .with_nav(true)
+        .unwrap()
+        .with_history(true)
+        .unwrap()
+}
+
+fn core() -> Core {
+    core_on(tools_on())
+}
+
+fn more_core(budgets: Budgets) -> Core {
+    core_of(more(), &["h/*"], tools_on(), budgets)
+}
+
+/// The envelope and the concise text of a successful call.
+fn call(core: &Core, tool: &str, args: Value) -> (Value, String) {
+    let o = tools::call(
+        core,
+        &Principal::user("alice"),
+        tool,
+        &args,
+        CancelToken::new(),
+    )
+    .unwrap_or_else(|e| panic!("{tool} {args}: {}", tools::error_text(&e)));
+    (o.structured, o.text)
+}
+
+#[track_caller]
+fn flagged(at: &Value, text: &str) {
+    assert_eq!(at["text_lossy"], json!(true), "{at}");
+    assert_eq!(text.matches(WORDS).count(), 1, "{text}");
+}
+
+#[track_caller]
+fn plain(v: &Value, text: &str) {
+    assert!(!v.to_string().contains("text_lossy"), "{v}");
+    assert!(!text.contains(WORDS), "{text}");
+}
+
+#[test]
+fn a_search_row_says_its_text_was_altered() {
+    let c = core();
+    let (v, t) = call(&c, "search_code", json!({"query": "LATINMARK"}));
+    assert_eq!(v["results"].as_array().unwrap().len(), 1, "{v}");
+    let row = &v["results"][0];
+    assert_eq!(row["lines"][0][1], json!("// caf\u{FFFD} LATINMARK"));
+    flagged(row, &t);
+    // Ranked order builds its rows on another path.
+    let (v, t) = call(
+        &c,
+        "search_code",
+        json!({"query": "LATINMARK", "order": "rank"}),
+    );
+    flagged(&v["results"][0], &t);
+    // The copied line finds nothing, and the answer says why that may be.
+    let (v, t) = call(
+        &c,
+        "search_code",
+        json!({"query": "// caf\u{FFFD} LATINMARK", "syntax": "pattern"}),
+    );
+    assert_eq!(v["results"], json!([]));
+    assert_eq!(v["complete"], json!(true));
+    assert!(
+        v["query_note"]
+            .as_str()
+            .is_some_and(|n| n.contains("U+FFFD")),
+        "{v}"
+    );
+    assert!(t.contains("note: the query holds U+FFFD"), "{t}");
+}
+
+#[test]
+fn an_altered_context_line_marks_the_row() {
+    let c = core();
+    let (v, t) = call(&c, "search_code", json!({"query": "CTXMARK"}));
+    plain(&v, &t);
+    let (v, t) = call(&c, "search_code", json!({"query": "CTXMARK", "context": 1}));
+    flagged(&v["results"][0], &t);
+}
+
+#[test]
+fn only_a_replaced_byte_that_is_shown_is_marked() {
+    let c = core();
+    for q in ["PLAINMARK", "REALMARK", "CUTMARK"] {
+        let (v, t) = call(&c, "search_code", json!({"query": q}));
+        assert_eq!(v["results"].as_array().unwrap().len(), 1, "{q}: {v}");
+        plain(&v, &t);
+        assert!(v.get("query_note").is_none(), "{v}");
+    }
+    for p in ["plain.txt", "real.txt", "cut.txt"] {
+        let (v, t) = call(&c, "read_file", json!({"repo": REPO, "path": p}));
+        plain(&v, &t);
+    }
+    // A search for the character itself finds the file that holds it.
+    let (v, _) = call(
+        &c,
+        "search_code",
+        json!({"query": "\u{FFFD} REALMARK", "syntax": "pattern"}),
+    );
+    assert_eq!(v["results"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v["complete"], json!(true));
+    assert!(v["query_note"].is_string(), "{v}");
+}
+
+#[test]
+fn a_read_file_window_says_its_text_was_altered() {
+    let c = core();
+    let (v, t) = call(&c, "read_file", json!({"repo": REPO, "path": "latin.go"}));
+    flagged(&v["results"], &t);
+    // The window shown, not the file.
+    let (v, t) = call(
+        &c,
+        "read_file",
+        json!({"repo": REPO, "path": "latin.go", "limit": 2}),
+    );
+    plain(&v, &t);
+}
+
+#[test]
+fn a_patch_says_its_text_was_altered() {
+    let c = core();
+    let (v, t) = call(
+        &c,
+        "compare_revisions",
+        json!({"repo": REPO, "base": "old", "head": "main", "patch": true}),
+    );
+    let rows = v["results"]["changes"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{v}");
+    assert_eq!(rows[0]["path"], json!("latin.go"));
+    flagged(&rows[0], &t);
+    assert!(rows[1].get("text_lossy").is_none(), "{v}");
+    let (v, t) = call(
+        &c,
+        "compare_revisions",
+        json!({"repo": REPO, "base": "old", "head": "main"}),
+    );
+    plain(&v, &t);
+}
+
+fn main_commit() -> String {
+    let r = fx().m.repos.iter().find(|r| r.repo_id == REPO).unwrap();
+    let rf = r.refs.iter().find(|r| r.name == "refs/heads/main").unwrap();
+    rf.commit.clone()
+}
+
+#[test]
+fn history_tools_say_their_text_was_altered() {
+    let c = core();
+    let (v, t) = call(
+        &c,
+        "read_commit",
+        json!({"repo": REPO, "commit": main_commit(), "patch": true}),
+    );
+    let lossy: Vec<&str> = v["results"]["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["text_lossy"] == json!(true))
+        .map(|r| r["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(lossy, ["README.md", "ctx.txt", "latin.go"], "{v}");
+    assert_eq!(t.matches(WORDS).count(), 3, "{t}");
+    let (v, t) = call(&c, "blame", json!({"repo": REPO, "path": "latin.go"}));
+    let lossy: Vec<u64> = v["results"]["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["text_lossy"] == json!(true))
+        .map(|r| r["line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(lossy, [3, 4], "{v}");
+    assert_eq!(t.matches(WORDS).count(), 1, "{t}");
+    let (v, t) = call(&c, "blame", json!({"repo": REPO, "path": "real.txt"}));
+    plain(&v, &t);
+}
+
+#[test]
+fn a_nav_row_says_its_text_was_altered() {
+    let c = core();
+    let (v, t) = call(&c, "lf_nav_definitions", json!({"symbol": "Latin"}));
+    flagged(&v["results"]["results"][0], &t);
+}
+
+#[test]
+fn a_set_evidence_line_says_its_text_was_altered() {
+    let graph = corpus::build_graph(&fx().m, &fx()._dir.path().join("lossy.db"));
+    let db = lanternfish_server::deps::DepsDb::open(&graph).unwrap();
+    let c = core_on(Toolset::new(Arm::Full, Some(db)).unwrap());
+    let args = |q: &str| json!({"terms": {"a": {"query": q}}, "expr": "a"});
+    let (v, t) = call(&c, "search_sets", args("LATINMARK"));
+    flagged(&v["results"]["matched"][0]["terms"]["a"], &t);
+    let (v, t) = call(&c, "search_sets", args("REALMARK"));
+    plain(&v, &t);
+    let (v, _) = call(&c, "search_sets", args("\u{FFFD}"));
+    assert!(v["query_note"].is_string(), "{v}");
+}
+
+#[test]
+fn a_snippet_with_the_replacement_character_gets_the_note() {
+    let c = core();
+    let (v, t) = call(
+        &c,
+        "where_else",
+        json!({"target": {"snippet": "// caf\u{FFFD} LATINMARK"}}),
+    );
+    assert_eq!(v["complete"], json!(true), "{v}");
+    assert!(v["query_note"].is_string(), "{v}");
+    assert!(t.contains("note: the query holds U+FFFD"), "{t}");
+}
+
+#[test]
+fn a_claim_with_the_replacement_character_gets_the_note() {
+    let claim =
+        |q: &str| json!({"claims": [{"kind": "contains", "repo": REPO, "subject": {"query": q}}]});
+    let graph = corpus::build_graph(&fx().m, &fx()._dir.path().join("claims.db"));
+    let db = lanternfish_server::deps::DepsDb::open(&graph).unwrap();
+    let c = core_on(Toolset::new(Arm::Full, Some(db)).unwrap());
+    let (v, _) = call(&c, "verify_claims", claim("caf\u{FFFD} LATINMARK"));
+    assert!(v["query_note"].is_string(), "{v}");
+    let (v, _) = call(&c, "verify_claims", claim("LATINMARK"));
+    assert!(v.get("query_note").is_none(), "{v}");
+}
+
+/// The Zoekt form carries base64, so it gives the file's own bytes, as
+/// Zoekt does: nothing is altered and nothing needs saying.
+#[test]
+fn api_search_gives_the_files_own_bytes() {
+    let body = json!({"Q": "LATINMARK", "Opts": {"NumContextLines": 1}});
+    let r = zoekt_api::api_search(
+        &core(),
+        &Principal::user("alice"),
+        body.to_string().as_bytes(),
+        CancelToken::new(),
+    );
+    let v: Value = serde_json::from_slice(&r.body).unwrap();
+    let l = &v["Result"]["Files"][0]["LineMatches"][0];
+    let b64 = |b: &[u8]| json!(zoekt_api::base64(b));
+    assert_eq!(l["Line"], b64(b"// caf\xe9 LATINMARK\n"), "{v}");
+    assert_eq!(l["After"], b64(b"func Latin() {} // \xe9\n"), "{v}");
+}
+
+/// The hidden repo holds a match on an altered line; the answers do not
+/// change by a byte when it does not match at all.
+#[test]
+fn nothing_is_said_of_hidden_text() {
+    let c = core();
+    let (v, t) = call(&c, "search_code", json!({"query": "HIDDENMARK"}));
+    let (w, u) = call(&c, "search_code", json!({"query": "ABSENTMARK"}));
+    plain(&v, &t);
+    let strip = |mut v: Value| {
+        v["snapshot"] = json!("");
+        v
+    };
+    assert_eq!(strip(v), strip(w));
+    let head = |t: &str| t.split("snapshot: ").next().unwrap().to_string();
+    assert_eq!(head(&t), head(&u));
+}
+
+#[test]
+fn the_pages_say_their_text_was_altered() {
+    let s = serve(core(), tokens(), None, |_| {});
+    let cookie = s.sign_in(ALICE);
+    let commit = main_commit();
+    let get = |path: &str| {
+        let r = s.get(path, Some(&cookie), &[]);
+        assert_eq!(r.status, 200, "{path}: {}", r.text());
+        r.text()
+    };
+    let repo = enc(REPO);
+    for (path, n) in [
+        ("/search?q=LATINMARK".to_string(), 1),
+        (format!("/file?repo={repo}&path=latin.go"), 1),
+        (format!("/tree?repo={repo}"), 1),
+        (
+            format!("/compare?repo={repo}&base=old&head=main&path=latin.go"),
+            1,
+        ),
+        (format!("/commit?repo={repo}&commit={commit}&patch=true"), 3),
+        (format!("/blame?repo={repo}&path=latin.go"), 1),
+        (format!("/symbol?sym=Latin&repo={repo}"), 1),
+        ("/search?q=PLAINMARK".to_string(), 0),
+        ("/search?q=REALMARK".to_string(), 0),
+        (format!("/file?repo={repo}&path=real.txt"), 0),
+        (format!("/blame?repo={repo}&path=real.txt"), 0),
+    ] {
+        let t = get(&path);
+        assert_eq!(t.matches(WORDS).count(), n, "{path}: {t}");
+    }
+    let t = get(&format!("/search?q={}", enc("\u{FFFD}")));
+    assert!(t.contains("the query holds U+FFFD"), "{t}");
+}
+
+/// The file page joins windows of 500 lines; the altered line is in the
+/// second.
+#[test]
+fn a_file_page_says_what_a_later_window_said() {
+    let s = serve(more_core(Budgets::default()), tokens(), None, |_| {});
+    let cookie = s.sign_in(ALICE);
+    let url = format!("/file?repo={}&path=tail.txt", enc("h/more"));
+    let t = s.get(&url, Some(&cookie), &[]).text();
+    assert_eq!(t.matches(WORDS).count(), 1, "{t}");
+}
+
+#[test]
+fn a_patch_left_out_is_not_marked() {
+    let args = json!({"repo": "h/more", "base": "old", "head": "main",
+                      "path_glob": PATCHED, "patch": true});
+    let (v, t) = call(
+        &more_core(Budgets::default()),
+        "compare_revisions",
+        args.clone(),
+    );
+    flagged(&v["results"]["changes"][0], &t);
+    let small = Budgets {
+        response_bytes: 1000,
+        ..Budgets::default()
+    };
+    let (v, t) = call(&more_core(small), "compare_revisions", args);
+    let row = &v["results"]["changes"][0];
+    assert_eq!(row["reason"], json!("budget"), "{v}");
+    assert_eq!(row["patch"], Value::Null, "{v}");
+    plain(&v, &t);
+}
+
+#[test]
+fn a_set_row_of_a_file_is_marked_and_a_cut_is_not_an_alteration() {
+    let graph = corpus::build_graph(&fx().m, &fx()._dir.path().join("sets.db"));
+    let db = lanternfish_server::deps::DepsDb::open(&graph).unwrap();
+    let c = core_on(Toolset::new(Arm::Full, Some(db)).unwrap());
+    let args = |q: &str, within: &str| json!({"terms": {"a": {"query": q}}, "expr": "a", "within": within});
+    let (v, t) = call(&c, "search_sets", args("LATINMARK", "file"));
+    flagged(&v["results"]["matched"][0], &t);
+    // The line's invalid byte lies past the cut: only the mark that ends
+    // the cut text is not the file's own.
+    for within in ["file", "ref"] {
+        let (v, t) = call(&c, "search_sets", args("CUTMARK", within));
+        assert!(v.to_string().contains('…'), "{v}");
+        plain(&v, &t);
+    }
+}
+
+#[test]
+fn an_explained_query_with_the_replacement_character_gets_the_note() {
+    let c = core();
+    let (v, t) = call(&c, "explain_query", json!({"query": "caf\u{FFFD}"}));
+    assert!(v["query_note"].is_string(), "{v}");
+    assert!(t.contains("note: the query holds U+FFFD"), "{t}");
+    let (v, _) = call(&c, "explain_query", json!({"query": "caf"}));
+    assert!(v.get("query_note").is_none(), "{v}");
+}
+
+#[test]
+fn a_line_of_the_dependency_text_sweep_says_it_was_altered() {
+    let graph = corpus::build_graph(&more().m, &more()._dir.path().join("union.db"));
+    let db = lanternfish_server::deps::DepsDb::open(&graph).unwrap();
+    let c = core_of(
+        more(),
+        &["h/*"],
+        Toolset::new(Arm::Deps1Union, Some(db)).unwrap(),
+        Budgets::default(),
+    );
+    let (v, t) = call(&c, "lf_deps_dependents", json!({"coordinate": COORDINATE}));
+    let rows = &v["results"]["text_candidates"]["rows"];
+    assert_eq!(rows.as_array().map(Vec::len), Some(1), "{v}");
+    flagged(&rows[0], &t);
+}
+
+#[test]
+fn a_symbol_with_the_replacement_character_gets_the_note() {
+    let c = more_core(Budgets::default());
+    for tool in ["lf_nav_definitions", "lf_nav_references"] {
+        let (v, t) = call(&c, tool, json!({"symbol": "Shif\u{FFFD}"}));
+        assert_eq!(v["results"]["results"], json!([]), "{v}");
+        assert_eq!(v["complete"], json!(true), "{v}");
+        assert!(v["query_note"].is_string(), "{v}");
+        assert!(t.contains("note: the query holds U+FFFD"), "{t}");
+        let (v, _) = call(&c, tool, json!({"symbol": "Shifted"}));
+        assert!(v.get("query_note").is_none(), "{v}");
+    }
+}
+
+/// `col_start` and `col_end` are offsets in the raw line; the page marks
+/// the name in the text it shows, or nothing when it cannot tell which:
+/// the second `Q` could be either.
+#[test]
+fn the_symbol_page_marks_the_symbol_after_an_altered_byte() {
+    let s = serve(more_core(Budgets::default()), tokens(), None, |_| {});
+    let cookie = s.sign_in(ALICE);
+    for (sym, rows, marked) in [
+        ("Shifted", 1, "func <mark>Shifted</mark>() {}"),
+        ("Mixed", 1, "func <mark>Mixed</mark>() {}"),
+        ("Q", 2, "func <mark>Q</mark>(Q int) {}"),
+    ] {
+        let url = format!("/symbol?sym={sym}&repo={}", enc("h/more"));
+        let t = s.get(&url, Some(&cookie), &[]).text();
+        assert_eq!(t.matches("<tr class=\"r\"").count(), rows, "{t}");
+        assert_eq!(t.matches("<mark>").count(), 1, "{sym}: {t}");
+        assert!(t.contains(marked), "{sym}: {t}");
+    }
+}
+
+#[test]
+fn blame_says_an_old_path_was_altered() {
+    let c = more_core(Budgets::default());
+    let (v, _) = call(&c, "blame", json!({"repo": "h/moved", "path": "new.txt"}));
+    let lines = v["results"]["lines"].as_array().unwrap();
+    assert_eq!(lines[0]["orig_path"], json!("caf\u{FFFD}.txt"), "{v}");
+    assert_eq!(lines[0]["orig_path_lossy"], json!(true), "{v}");
+    assert!(lines[1].get("orig_path").is_none(), "{v}");
+    assert!(lines[1].get("orig_path_lossy").is_none(), "{v}");
+    let commit = lines[1]["commit"].as_str().unwrap();
+    let previous = &v["results"]["commits"][commit]["previous"];
+    assert_eq!(previous["path"], json!("caf\u{FFFD}.txt"), "{v}");
+    assert_eq!(previous["path_lossy"], json!(true), "{v}");
+    let s = serve(c, tokens(), None, |_| {});
+    let cookie = s.sign_in(ALICE);
+    let url = format!("/blame?repo={}&path=new.txt", enc("h/moved"));
+    let t = s.get(&url, Some(&cookie), &[]).text();
+    assert!(t.contains("path not valid UTF-8"), "{t}");
+}

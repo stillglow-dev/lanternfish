@@ -454,6 +454,38 @@ pub const ORDER_HISTORY: &str = "history";
 /// (pinned by `openapi::tests::the_order_enum_is_every_order_the_server_emits`).
 pub const ORDERS: [&str; 4] = [ORDER_CANONICAL, ORDER_RANK, ORDER_NAV_ROLE, ORDER_HISTORY];
 
+/// What a concise text says of a row or file with `text_lossy`: search
+/// compares bytes, so the text as shown is not what the file holds.
+pub const LOSSY_NOTE: &str = "bytes that are not valid UTF-8 are shown as U+FFFD; a search for the \
+     copied text does not find them";
+
+/// [`LOSSY_NOTE`] where every row has a line of its own.
+pub const LOSSY_MARK: &str = " (bytes not valid UTF-8 are shown as U+FFFD)";
+
+/// `query_note` of a query that holds U+FFFD.
+const QUERY_NOTE: &str = "the query holds U+FFFD, the character that stands in shown text for a \
+     byte that is not valid UTF-8; this search was for the character itself. For copied text, \
+     search for the part before or after it";
+
+/// The `query_note` of an answer to a query that is, or holds, `text`. The
+/// answer is still complete: every file that holds the character itself
+/// was searched for, which is what the query asks.
+pub fn query_note(text: &str) -> Option<&'static str> {
+    text.contains(char::REPLACEMENT_CHARACTER)
+        .then_some(QUERY_NOTE)
+}
+
+/// [`query_note`] of every string value in `v`.
+pub fn query_note_in(v: &serde_json::Value) -> Option<&'static str> {
+    use serde_json::Value;
+    match v {
+        Value::String(s) => query_note(s),
+        Value::Array(a) => a.iter().find_map(query_note_in),
+        Value::Object(o) => o.values().find_map(query_note_in),
+        _ => None,
+    }
+}
+
 /// The envelope every tool response carries (design §7.1).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Envelope<T: Serialize> {
@@ -498,6 +530,10 @@ pub struct Envelope<T: Serialize> {
     /// request, never on what exists.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped_hint: Option<String>,
+    /// A note on the query as written ([`query_note`]). A rule on the
+    /// request, never on what exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub query_note: Option<&'static str>,
     /// `search_code` only (its `results` is an array): rows of the same
     /// answer on the earlier pages, present on a page reached with a
     /// cursor. Absent everywhere else, so every other answer is
@@ -576,6 +612,7 @@ impl<T: Serialize> Envelope<T> {
             perm_source: ctx.view().perm_source(),
             skipped: finish_skipped(skipped),
             skipped_hint: None,
+            query_note: None,
             before: None,
             cursor: None,
             results,

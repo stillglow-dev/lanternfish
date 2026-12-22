@@ -604,6 +604,7 @@ impl RgBackend {
                 continue;
             }
             let mut text = Vec::new();
+            let mut raw_lines = Vec::new();
             if line_text {
                 let content = std::fs::read(dir.root.join(path)).map_err(|e| {
                     eprintln!("rg backend: reading {path:?}: {e}");
@@ -612,7 +613,7 @@ impl RgBackend {
                 let mut want = lines.iter().copied().peekable();
                 for (n, l) in lanternfish_core::split_lines(&content) {
                     if want.peek() == Some(&n) {
-                        text.push((n, String::from_utf8_lossy(l).into_owned()));
+                        text.push((n, crate::core::line_text(n, l, &mut raw_lines)));
                         want.next();
                     }
                 }
@@ -626,6 +627,7 @@ impl RgBackend {
                 rf: h,
                 path: path.to_string(),
                 lines: text,
+                raw_lines,
                 match_count: lines.len() as u64,
                 score: 0,
                 // An alt backend reports no match spans (`search_code`

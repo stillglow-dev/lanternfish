@@ -120,6 +120,9 @@ pub struct Envelope<T> {
     /// A note on what `skipped[]` does not list.
     #[serde(default)]
     pub skipped_hint: Option<String>,
+    /// A note on the query as written.
+    #[serde(default)]
+    pub query_note: Option<String>,
     /// `search_code`: rows on the earlier pages (a page reached with a
     /// cursor).
     #[serde(default)]
@@ -621,7 +624,7 @@ pub const REFUSED: &[(&str, &str, &str)] = &[
 ];
 
 /// The envelope keys [`Envelope`] knows, for the key-set test.
-pub const ENVELOPE_KEYS: [&str; 19] = [
+pub const ENVELOPE_KEYS: [&str; 20] = [
     "complete",
     "truncation_reason",
     "exact_topk",
@@ -636,6 +639,7 @@ pub const ENVELOPE_KEYS: [&str; 19] = [
     "perm_source",
     "skipped",
     "skipped_hint",
+    "query_note",
     "before",
     "cursor",
     "history",
@@ -749,6 +753,9 @@ pub struct MatchRow {
     /// A ranked row's path category on the default arm; not shown.
     #[serde(default)]
     pub category: Option<CategoryV>,
+    /// A shown text is not the file's own bytes ([`lossy_note`]).
+    #[serde(default)]
+    pub text_lossy: bool,
 }
 
 /// A mirror of `rank::Category` (that type is `Serialize` only): an
@@ -820,6 +827,9 @@ pub struct NavRowV {
     /// The line was cut.
     #[serde(default)]
     pub line_cut: bool,
+    /// A shown text is not the file's own bytes ([`lossy_note`]).
+    #[serde(default)]
+    pub text_lossy: bool,
     /// `syntactic` or `search`.
     pub tier: String,
     /// The role.
@@ -1015,6 +1025,9 @@ pub struct FileWindow {
     pub next_offset: Option<u64>,
     /// Lines cut at the line budget.
     pub cut_lines: u64,
+    /// A shown text is not the file's own bytes ([`lossy_note`]).
+    #[serde(default)]
+    pub text_lossy: bool,
 }
 
 /// One `list_refs` row.
@@ -1425,11 +1438,17 @@ pub struct BlameRowV {
     /// The path in that commit, when it differs.
     #[serde(default)]
     pub orig_path: Option<String>,
+    /// `orig_path` is not the path's own bytes.
+    #[serde(default)]
+    pub orig_path_lossy: bool,
     /// The line's text at the ref.
     pub text: String,
     /// The text was cut.
     #[serde(default)]
     pub cut: bool,
+    /// A shown text is not the file's own bytes ([`lossy_note`]).
+    #[serde(default)]
+    pub text_lossy: bool,
 }
 
 /// `previous` of a blamed commit.
@@ -1440,6 +1459,9 @@ pub struct PreviousV {
     pub commit: String,
     /// The path there.
     pub path: String,
+    /// `path` is not the path's own bytes.
+    #[serde(default)]
+    pub path_lossy: bool,
 }
 
 /// A blamed commit.
@@ -1639,6 +1661,13 @@ pub fn patch_cut_note(h: &mut Html, c: &PatchCut<'_>) {
     }
 }
 
+/// The note by a file's text that is not its own bytes (`text_lossy`).
+pub fn lossy_note(h: &mut Html) {
+    h.raw("<p class=\"cut\">In this text, ")
+        .raw(crate::meta::LOSSY_NOTE)
+        .raw(".</p>");
+}
+
 /// [`honesty_panel`] over an answer whose shown patches may have been
 /// shortened: a complete answer with any shortened patch is "Incomplete:
 /// patch shortened", never "Complete", and every shortened file is named
@@ -1683,7 +1712,7 @@ pub fn honesty_panel_with_cuts<T>(
     }
     panel_meta(h, e, order);
     skipped_table(h, "Skipped", &e.skipped);
-    if let Some(n) = &e.skipped_hint {
+    for n in [&e.skipped_hint, &e.query_note].into_iter().flatten() {
         h.raw("<p class=\"meta note\">").text(n).raw("</p>");
     }
     h.raw("</section>");

@@ -700,7 +700,7 @@ fn components(toolset: &Toolset) -> Value {
         }
         responses[format!("ToolError{status}")] = r;
     }
-    json!({
+    let mut doc = json!({
         "securitySchemes": {"bearer": {
             "type": "http",
             "scheme": "bearer",
@@ -841,7 +841,16 @@ fn components(toolset: &Toolset) -> Value {
                 },
             },
         },
-    })
+    });
+    // A frozen arm's document never changes (D44 item 2).
+    if !toolset.arm().is_frozen() {
+        doc["schemas"]["ToolAnswer"]["properties"]["query_note"] = json!({
+            "type": "string",
+            "description": "a note on the query as written: it holds U+FFFD, the character \
+                shown in place of a byte that is not valid UTF-8",
+        });
+    }
+    doc
 }
 
 #[cfg(test)]
