@@ -2250,6 +2250,16 @@ b"
     truth "[$SH] TERM just after $x...: exit $rc (wanted 143), and the copy is removed" \
       "$([ "$rc" = 143 ] && [ -d "$H/.local/bin" ] && [ -z "$(find "$H/.local" -name '.*.lanternfish-new')" ]; echo $?)"
   done
+  # a signal while the cleanup removes the directories (each rm -rf there
+  # sends one to itself first) does not stop that
+  awk '{ print } /^lf_cleanup\(\) \{$/ { c++
+    print "rm() { if [ \"$1\" = -rf ]; then /bin/sh -c \047kill -TERM \"$$\"; exec rm \"$@\"\047 rm \"$@\"; else command rm \"$@\"; fi; }" }
+    END { exit c != 1 }' "$TMP/s/good.sh" >"$TMP/s/rmsig.sh" && rc=0 || rc=$?
+  truth "[$SH] (the script whose last removals get a signal is made)" "$rc"
+  bgi rmsig alone
+  wait "$n" && rc=0 || rc=$?
+  truth "[$SH] TERM while the temporary directory is removed: it is removed all the same (exit $rc)" "$([ "$rc" = 0 ] && [ -z "$(ls -A "$TMP/t")" ]; echo $?)"
+  rm -rf "$TMP/t"/lanternfish-*
   # --- the output is gone when the signal comes: the cleanup is done all
   # the same, and the exit status is the signal's. KIND SIG: pipe (its
   # reader has ended, as tee does at a Ctrl-C), full (a full disk; where

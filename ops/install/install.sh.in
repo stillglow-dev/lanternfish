@@ -1691,6 +1691,8 @@ lf_cleanup() {
     printf 'lanternfish-install: docker did not answer within %s s during the cleanup, or a signal stopped it, so the cleanup ended early: what is said above to be removed or left may not be so; docker image ls --all and docker ps --all show what is in Docker\n' "$lf_dk_cap" >&2
   fi
   lf_dk_cap=''
+  # No docker from here: a further signal is ignored, by rm too.
+  trap '' INT TERM HUP
   rm -rf "$lf_tmp"
   # (the temporary copy of a link, of current or of the wrapper)
   [ -z "${lf_new:-}" ] || rm -f "$lf_new"
