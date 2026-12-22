@@ -894,6 +894,9 @@ check "held: a port another container publishes on [::1] is named as held" $? "$
 # A listener of another program on the port, seen before anything runs.
 free_port() { python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
 hold() { # hold FAMILY ADDR PORT: a listener until the test kills it; prints its pid
+  # Emptied here, not only by the job below: the wait must not read the
+  # "ready" of the listener before.
+  : >"$T/hold.out"
   python3 -c '
 import socket, sys, time
 s = socket.socket(socket.AF_INET6 if sys.argv[1] == "6" else socket.AF_INET)
