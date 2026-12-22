@@ -5,8 +5,8 @@
 # the Homebrew tools; the copy differs only in Homebrew's prefix and in one
 # more row in each of its two tables. The last
 # checks read the real tree: the names in the script, and when and how
-# .github/workflows/ci.yml runs it, its question to the API included (jq is
-# needed for that).
+# .github/workflows/ci.yml runs it. What ci.yml asks the API is tested in
+# macos-results-test.sh.
 set -uo pipefail
 export LC_ALL=C
 
@@ -294,98 +294,29 @@ check "... and the Macs after it, or by hand" 0 0 "$macos" \
   "^    if: \${{ !cancelled() && ((github.event_name == 'schedule' && needs.macos-needed.outputs.run == 'true') || inputs.macos) }}\$"
 check "... which waits for it" 0 0 "$macos" '^    needs: macos-needed$'
 check "the step the question reads is the tests" 0 0 "$macos" '^      - name: tests$'
-check "actions: read is all the question may do" 0 0 \
-  "$(sed -n '/^    permissions:$/,/^    [a-z-]*:$/p' <<<"$needed" | sed '1d;$d')" '^      actions: read$'
-check "... and no other job or the workflow has it" 0 0 "$(grep -c '^ *actions:' "$CI")" '^1$'
+summary="$(job macos-summary)"
+for j in "$needed" "$summary"; do
+  check "$(sed -n '1s/[ :]//gp' <<<"$j") may read, and nothing else" 0 0 \
+    "$(sed -n '/^    permissions:$/,/^    [a-z-]*:$/p' <<<"$j" | sed '1d;$d' | tr '\n' '|')" '^      actions: read|      contents: read|$'
+done
+check "... and no job may write" 0 0 "$(grep -c '^ *[a-z-]*: write' "$CI")" '^0$'
+# If one of these three lines were wrong, the answer would be empty, no Mac
+# would be asked for, and every daily run would be green.
+check "the answer comes from the script" 0 0 "$needed" '^        run: scripts/macos-results.sh needed$'
+check "... in the step the output names" 0 0 "$needed" '^        id: ask$'
+check "... as the output the Macs wait for" 0 0 "$needed" '^      run: \${{ steps.ask.outputs.run }}$'
+check "a failed step fails its job" 0 0 "$(grep -c 'continue-on-error' "$CI")" '^0$'
+check "a part that fails does not stop the others" 0 0 "$macos" '^      fail-fast: false$'
+check "a hung test script fails the step, before the job's own limit" 0 0 \
+  "$(grep -n 'timeout-minutes' <<<"$macos" | sed 's/^[0-9]*://' | tr '\n' '|')" '^    timeout-minutes: 90|        timeout-minutes: 75|$'
+check "after the Macs, whatever happened, a job says what came of them" 0 0 "$summary" \
+  "^    if: \${{ always() && needs.macos.result != 'skipped' }}\$"
+check "... it waits for them" 0 0 "$summary" '^    needs: macos$'
+check "... and asks the same script" 0 0 "$summary" '^        run: scripts/macos-results.sh summary$'
 check "a scheduled run is not stopped by a later one" 0 0 "$(cat "$CI")" \
   "^  cancel-in-progress: \${{ github.event_name != 'schedule' }}\$"
 check "... and the weekly and the daily ones do not wait for each other" 0 0 "$(cat "$CI")" \
   '^  group: .*-\${{ github.event.schedule }}$'
-
-# ---- the question itself, against a stand-in gh that answers from files and
-# applies the step's own --jq filter.
-ask="$(awk '/^        run: \|$/ { on = 1; next } on && /^          / { print substr($0, 11); next } on && !/^$/ { exit }' <<<"$needed")"
-check "the step's script is found" 0 0 "$ask" 'gh api'
-mkdir -p "$TMP/gh" "$TMP/api"
-cat >"$TMP/gh/gh" <<'STUB'
-#!/bin/bash
-[ "$1 $2 $4" = "api --paginate --jq" ] || { echo "gh: unexpected: $*" >&2; exit 64; }
-case "$3" in
-  "repos/o/r/actions/workflows/ci.yml/runs?branch=main&head_sha=abc123&per_page=100") f=runs ;;
-  "repos/o/r/actions/runs/"*"/jobs?filter=all&per_page=100") f="${3#repos/o/r/actions/runs/}"; f="${f%%/*}" ;;
-  *) echo "gh: unexpected: $3" >&2; exit 64 ;;
-esac
-[ -f "$API/$f.json" ] || { echo "gh: HTTP 502" >&2; exit 1; }
-exec jq -r "$5" "$API/$f.json"
-STUB
-chmod 755 "$TMP/gh/gh"
-runs() { # ids of the runs on the commit; no jobs yet
-  rm -f "$TMP"/api/*.json
-  local IFS=,
-  echo "{\"workflow_runs\":[$(for i in $*; do printf '{"id":%s},' "$i"; done | sed 's/,$//')]}" >"$TMP/api/runs.json"
-}
-# A job as the API gives it: part, the job's conclusion, the conclusion of its
-# tests step (none: no Mac came, and the job has no steps).
-j() {
-  local steps=""
-  [ -z "${3:-}" ] || steps="{\"name\":\"runner facts\",\"conclusion\":\"success\"},{\"name\":\"tests\",\"conclusion\":\"$3\"}"
-  printf '{"name":"macos (%s)","conclusion":"%s","html_url":"https://example.invalid/%s","steps":[%s]}' "$1" "$2" "$1" "$steps"
-}
-jobs_of() { # run id, jobs
-  local id="$1" IFS=,
-  shift
-  echo "{\"jobs\":[{\"name\":\"gate\",\"conclusion\":\"failure\",\"steps\":[{\"name\":\"tests\",\"conclusion\":\"failure\"}]}${*:+,$*}]}" >"$TMP/api/$id.json"
-}
-asked() { # sets out, rc and answer
-  : >"$TMP/output"
-  out="$(PATH="$TMP/gh:$PATH" API="$TMP/api" GITHUB_REPOSITORY=o/r GITHUB_SHA=abc123 GITHUB_OUTPUT="$TMP/output" \
-    /bin/bash --noprofile --norc -eo pipefail -c "$ask" 2>&1)"
-  rc=$?
-  answer="$(cat "$TMP/output")"
-}
-passed() { j "$1" success success; }
-all=""
-for p in $(sed -n 's/^PARTS="\(.*\)"$/\1/p' "$SCRIPT"); do all="$all${all:+,}$(passed "$p")"; done
-
-runs
-asked
-check "no earlier run: the Macs are asked for" 0 "$rc" "$answer" '^run=true$'
-runs 1
-jobs_of 1 "$all"
-asked
-check "every part passed: they are not" 0 "$rc" "$answer" '^run=false$'
-runs 1 2
-jobs_of 1 "$(passed crates)" "$(passed daemon)" "$(j server cancelled)" "$(j scripts cancelled)"
-jobs_of 2 "$(j crates cancelled)" "$(j daemon cancelled)" "$(passed server)" "$(passed scripts)"
-asked
-check "... also when the parts passed in different runs" 0 "$rc" "$answer" '^run=false$'
-for missing in crates daemon server scripts; do
-  runs 1
-  jobs_of 1 "$(sed "s/macos ($missing)/macos (other)/" <<<"$all")"
-  asked
-  check "without $missing they are asked for" 0 "$rc" "$answer" '^run=true$'
-done
-runs 1
-jobs_of 1 "$(j crates cancelled)" "$(j daemon cancelled)" "$(j server cancelled)" "$(j scripts cancelled)"
-asked
-check "no Mac came: asked again" 0 "$rc" "$answer" '^run=true$'
-jobs_of 1 '{"name":"macos (crates)","conclusion":"failure","steps":[{"name":"brew","conclusion":"failure"},{"name":"tests","conclusion":"skipped"}]}'
-asked
-check "a Mac that never reached the tests: asked again" 0 "$rc" "$answer" '^run=true$'
-jobs_of 1 "$(passed crates)" "$(j daemon failure failure)"
-asked
-check "a test failed: the question fails" 1 "$rc" "$out" '::error::.*failed'
-check "... and names the job" 1 "$rc" "$out" 'macos (daemon) https://example.invalid/daemon'
-lacks "... without asking for Macs" "$answer" 'run=true'
-runs 1 2
-jobs_of 1 "$(j daemon failure failure)"
-jobs_of 2 "$all"
-asked
-check "a part that failed and then passed has passed" 0 "$rc" "$answer" '^run=false$'
-runs 1
-asked
-check "an API that does not answer is not a pass" 1 "$rc" "$out" 'HTTP 502'
-lacks "... and gives no answer" "$answer" 'run='
 
 if [ "$FAILS" -ne 0 ]; then
   echo "$FAILS check(s) failed"

@@ -16,15 +16,26 @@
 #                      free, and then cancels a job that has not run a step,
 #                      so they are tried several times a day. A short Linux
 #                      job, macos-needed, first asks the API what earlier
-#                      runs found on this commit of main:
-#                        every part passed   no Mac is asked for
-#                        a test failed       macos-needed fails, so the run
+#                      runs found on this commit of main. The newest result
+#                      of each part counts:
+#                        a part failed       macos-needed fails, so the run
 #                                            is red; no Mac is asked for
+#                        every part passed   no Mac is asked for
 #                        else                all parts run
 #                      A failure stays until main moves or a manual run of
 #                      the same commit passes every part.
-# A macOS job without steps got no Mac: nothing was tested. A failed test is
-# a red step `tests`.
+#                      GitHub may drop a scheduled run when it is busy, and
+#                      stops the schedules of a public repository after 60
+#                      days without activity. Then there is no run and
+#                      nothing is red: look at the date of the last one.
+# What a job `macos (<part>)` found is in its steps, not in its colour or the
+# run's:
+#   no steps                  no Mac came; nothing was tested. The job
+#                             macos-summary then puts the warning "No Mac
+#                             came" on the run.
+#   step `tests` failed       a test failed, or hung for 75 minutes
+#   step `tests` cancelled    stopped by hand or by the job's own limit; a
+#                             Mac was there, and the tests have no result
 # Manual runs (Actions tab, or):
 #   gh workflow run ci.yml --ref <branch>                            the gate
 #   gh workflow run ci.yml --ref <branch> -f macos=true              both
@@ -122,48 +133,25 @@ jobs:
           retention-days: 3
           if-no-files-found: warn
 
-  # Whether a daily run needs the Macs. A job of a matrix part counts as
-  # passed when it succeeded, and as failed when its step `tests` failed; one
-  # that got no Mac, or broke before that step, says nothing.
+  # Whether a daily run needs the Macs; scripts/macos-results.sh has the rules.
   macos-needed:
     if: ${{ github.event_name == 'schedule' && github.event.schedule != '17 6 * * 0' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       actions: read
+      contents: read
     outputs:
       run: ${{ steps.ask.outputs.run }}
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: did the macOS tests pass or fail on this commit of main already?
         id: ask
         env:
           GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          api="repos/$GITHUB_REPOSITORY/actions"
-          ids="$(gh api --paginate "$api/workflows/ci.yml/runs?branch=main&head_sha=$GITHUB_SHA&per_page=100" --jq '.workflow_runs[].id')"
-          found=""
-          for id in $ids; do
-            found+="$(gh api --paginate "$api/runs/$id/jobs?filter=all&per_page=100" --jq '.jobs[]
-              | select(.name | startswith("macos ("))
-              | if .conclusion == "success" then "passed \(.name)"
-                elif any(.steps[]?; .name == "tests" and .conclusion == "failure") then "failed \(.name) \(.html_url)"
-                else empty end')"$'\n'
-          done
-          missing=""
-          for part in crates daemon server scripts; do
-            grep -qxF "passed macos ($part)" <<<"$found" || missing+=" $part"
-          done
-          if [ -z "$missing" ]; then
-            echo "every part passed on $GITHUB_SHA already"
-            echo "run=false" >>"$GITHUB_OUTPUT"
-          elif grep '^failed ' <<<"$found"; then
-            echo "::error::the macOS tests failed on $GITHUB_SHA in an earlier run; no new try"
-            exit 1
-          else
-            echo "not passed yet:$missing"
-            echo "run=true" >>"$GITHUB_OUTPUT"
-          fi
+        run: scripts/macos-results.sh needed
 
   macos:
     needs: macos-needed
@@ -233,6 +221,9 @@ jobs:
       - name: git identity for tests that commit
         run: git config --global user.name ci && git config --global user.email ci@lanternfish.invalid
       - name: tests
+        # Less than the job's limit: a step that runs out of time has failed,
+        # and a job that does is cancelled, which is no result.
+        timeout-minutes: 75
         run: |
           umask 022
           export LANTERNFISH_DATA="$RUNNER_TEMP/data" LF_MACOS_TESTS_LOGS="$RUNNER_TEMP/macos-tests"
@@ -245,3 +236,22 @@ jobs:
           path: ${{ runner.temp }}/macos-tests/
           retention-days: 3
           if-no-files-found: warn
+
+  # Says in words what each part found, and warns when no Mac came. The jobs
+  # above already make the run red when a test failed; this one never does.
+  macos-summary:
+    needs: macos
+    if: ${{ always() && needs.macos.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: what came of the macOS tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/macos-results.sh summary

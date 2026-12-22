@@ -33,14 +33,15 @@ The tag is `v<version>`; the installer and the formula download from `https://gi
 
 ### 1a. The macOS tests
 
-Every release needs the macOS tests (`scripts/macos-tests.sh`) to have passed on its exact commit. No script and no job of the release workflow checks this, so check it before step 2. `ci.yml` tries them daily on `main`. To run them now, while `main` is at the release commit:
+Every release needs the macOS tests (`scripts/macos-tests.sh`) to have passed on its exact commit. No script and no job of the release workflow checks this, so check it before step 2. `ci.yml` tries them daily on `main`. To run them now, start them on a branch at the release commit, since `main` may have moved on (`--ref main` does while it has not):
 
 ```bash
-gh workflow run ci.yml --ref main -f full=false -f macos=true
+git push origin <release commit>:refs/heads/<branch>
+gh workflow run ci.yml --ref <branch> -f full=false -f macos=true
 gh run list --workflow ci.yml --commit <release commit>
 ```
 
-A green run alone is not the proof: a run of the gate skips the macOS jobs, and a daily run also skips them once they have passed. What counts is each of the four jobs `macos (<part>)` having succeeded on that commit, in one run or in several (`gh run view <run id>` lists them). A macOS job without steps got no Mac and tested nothing. When none comes, run `scripts/macos-tests.sh` on an Apple silicon Mac, from a clean checkout of the commit.
+A green run alone is not the proof: a run of the gate skips the macOS jobs, and a daily run also skips them once they have passed. What counts is each of the four jobs `macos (<part>)` having succeeded on that commit, in one run or in several, with no later run on that commit in which the part failed or was stopped during its tests (`gh run view <run id>` lists the jobs). A macOS job without steps got no Mac and tested nothing; the run then carries the warning "No Mac came". When none comes, run `scripts/macos-tests.sh` on an Apple silicon Mac, from a clean checkout of the commit.
 
 ### 2. The workflow
 
