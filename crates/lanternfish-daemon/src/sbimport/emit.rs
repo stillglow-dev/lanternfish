@@ -863,9 +863,13 @@ mod tests {
                 FAIL_AT.with(|n| n.set(k));
                 let r = write_out(&plan, &paths, &InputInfo::new(&out, input));
                 FAIL_AT.with(|n| n.set(0));
-                if r.is_ok() {
-                    break;
-                }
+                let Err(e) = r else { break };
+                // Far more than the files written: past them the seam no
+                // longer fires, so a run that still fails would fail for ever.
+                assert!(
+                    k < 100,
+                    "no run got through after {k} injected failure points; last error: {e:#}"
+                );
                 failed += 1;
                 if existing {
                     assert_eq!(fs::read_dir(&out).unwrap().count(), 0, "{k}");

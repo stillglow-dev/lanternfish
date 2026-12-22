@@ -76,20 +76,20 @@ pub struct PythonDotnetParser;
 
 /// `requirements*.txt` at any level, or any `.txt`/`.in` inside a
 /// `requirements/` directory.
-fn is_requirements(path: &str) -> bool {
+pub(crate) fn is_requirements(path: &str) -> bool {
     let b = basename(path);
     (b.starts_with("requirements") && b.ends_with(".txt"))
         || (path.contains("requirements/") && (b.ends_with(".txt") || b.ends_with(".in")))
 }
 
 /// `*.csproj`, `*.fsproj`, `*.vbproj`.
-fn is_msbuild_project(path: &str) -> bool {
+pub(crate) fn is_msbuild_project(path: &str) -> bool {
     let b = basename(path);
     b.ends_with(".csproj") || b.ends_with(".fsproj") || b.ends_with(".vbproj")
 }
 
 /// Every file the NuGet half reads.
-fn is_dotnet_file(path: &str) -> bool {
+pub(crate) fn is_dotnet_file(path: &str) -> bool {
     let b = basename(path);
     is_msbuild_project(path)
         || b.ends_with(".props")
@@ -581,7 +581,7 @@ fn requirements_scope(path: &str) -> Scope {
 }
 
 /// The directory whose module a Python file belongs to.
-fn py_module_dir(path: &str) -> &str {
+pub(crate) fn py_module_dir(path: &str) -> &str {
     let d = dirname(path);
     if is_requirements(path) && basename(d) == "requirements" {
         dirname(d)
@@ -1017,6 +1017,8 @@ fn exact_pin(spec: &str) -> Option<String> {
 struct Compiled {
     /// A pip-compile / uv header, or `# via` annotations.
     annotated: bool,
+    /// The header: the file is the output of a compile.
+    header: bool,
 }
 
 /// `# via` annotation text of a comment line, if it is one.
@@ -1067,6 +1069,7 @@ fn detect_compiled(lines: &[&str]) -> Compiled {
     });
     Compiled {
         annotated: header || lines.iter().any(|l| via_text(l).is_some()),
+        header,
     }
 }
 
@@ -1158,6 +1161,9 @@ fn emit_requirements(
 /// `pkg (pyproject.toml)`) is a transitive pin; in a hand-written freeze
 /// file, requirements under a `# dependencies` header that follows a
 /// `# primary` header are pins.
+///
+/// Pins taken from comments alone, without a header or a `# via` on every
+/// entry, do not say that the file lists every package: that is noted.
 fn parse_requirements(f: &SourceFile, text: &str, out: &mut Out<'_>) -> Vec<ReqEntry> {
     let scope = requirements_scope(&f.path);
     let mut entries = Vec::new();
@@ -1168,6 +1174,11 @@ fn parse_requirements(f: &SourceFile, text: &str, out: &mut Out<'_>) -> Vec<ReqE
     // Index into `entries` of the requirement the next `# via` lines annotate.
     let mut via_owner: Option<usize> = None;
     let mut via_direct = false;
+    // Whether that requirement has a `# via`, its line, and the line of the
+    // first one without.
+    let mut has_via = false;
+    let mut owner_line: Option<u32> = None;
+    let mut bare: Option<u32> = None;
     let mut seen_primary = false;
     let mut in_pin_section = false;
     let settle = |entries: &mut Vec<ReqEntry>, owner: Option<usize>, direct: bool| {
@@ -1181,6 +1192,7 @@ fn parse_requirements(f: &SourceFile, text: &str, out: &mut Out<'_>) -> Vec<ReqE
             start_line = lineno;
             if compiled.annotated && via_owner.is_some() {
                 if let Some(v) = via_text(raw) {
+                    has_via = true;
                     via_direct |= via_is_direct(v);
                     continue;
                 }
@@ -1216,21 +1228,36 @@ fn parse_requirements(f: &SourceFile, text: &str, out: &mut Out<'_>) -> Vec<ReqE
                     // Settled when its `# via` block ends; unannotated
                     // entries of a compiled file are pins.
                     settle(&mut entries, via_owner, via_direct);
+                    if !has_via {
+                        bare = bare.or(owner_line);
+                    }
                     d.pin = true;
                     via_owner = Some(entries.len());
+                    owner_line = Some(start_line);
                     // Older pip-compile writes `pkg==1.0  # via x` inline.
-                    via_direct = line
-                        .find(" # via ")
-                        .or_else(|| line.find("\t# via "))
-                        .is_some_and(|k| via_is_direct(&line[k + 7..]));
+                    let inline = line.find(" # via ").or_else(|| line.find("\t# via "));
+                    has_via = inline.is_some();
+                    via_direct = inline.is_some_and(|k| via_is_direct(&line[k + 7..]));
                 } else if in_pin_section {
                     d.pin = true;
+                    bare = bare.or(Some(start_line));
                 }
             }
             entries.push(e);
         }
     }
     settle(&mut entries, via_owner, via_direct);
+    if !has_via {
+        bare = bare.or(owner_line);
+    }
+    if let (Some(line), false) = (bare, compiled.header) {
+        out.info(
+            f.at(Some(line)),
+            DiagCode::UnevaluatedExpression,
+            "pins read from comments, but there is no compile header and not every requirement \
+             has a `# via`: the file may not list every package",
+        );
+    }
     entries
 }
 
@@ -4911,6 +4938,26 @@ mod tests {
         one(&o, Ecosystem::Pypi, "sphinx", DepSource::Declared);
         let r = one(&o, Ecosystem::Pypi, "requests", DepSource::Locked);
         assert_eq!(r.locked_version.as_deref(), Some("2.32.3"));
+
+        // Neither a header nor a `# via` on every requirement: noted, once.
+        let notes = |text: &str| -> Vec<Option<u32>> {
+            run(&[file("requirements.txt", text)])
+                .diagnostics
+                .iter()
+                .filter(|d| d.message.contains("may not list every package"))
+                .map(|d| d.provenance.line)
+                .collect()
+        };
+        assert_eq!(notes(compiled), []);
+        assert_eq!(
+            notes("a==1  # via b\nb==1\n    # via\n    #   -r x.in\n"),
+            []
+        );
+        assert_eq!(notes("a==1\n    # via b\nb==1\nc==1\n"), [Some(3)]);
+        assert_eq!(notes("a==1\nb==1\n    # via a\n"), [Some(1)]);
+        assert_eq!(notes("# via our mirror\na==1\n"), [Some(2)]);
+        assert_eq!(notes("# direct\na>=1\n# dependencies\nb==1\n"), [Some(4)]);
+        assert_eq!(notes("a==1\nb==1\n"), []);
 
         // A small hand-pinned file stays declared.
         let o = run(&[file(

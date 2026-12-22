@@ -372,6 +372,8 @@ If the worker pool cannot start (the executable cannot be spawned, or no worker 
 
 Read by: serve (the `file_history`, `blame`, `line_history`, `list_commits` and `read_commit` tools). Off by default. Served on the default arm only: `enabled = true` with any other `serve.arm` fails `check-config`. The tools walk the bare mirrors read-only, starting only from the pinned commits of refs the caller can see; no lock is taken and nothing is written.
 
+`line_history` follows every parent of a merge. It may list a commit that only deletes lines next to or inside the requested range, and the commits that wrote the deleted lines. This happens where merged branches each carry a different part of the range. `git log -L` along any one of those branches would not list these commits.
+
 When the web UI serves history, **Commits** on a repository tree opens the commit list for that ref. Filter by author, date or changed path. Select a commit to see its message, parents and changed files. **Show patches** requests the diff against its first parent, or against the empty tree for a root commit. If a page reaches a budget, the completeness panel gives the reason and a continuation link appears when one is available.
 
 The table lists the supported settings for the history tools.

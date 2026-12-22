@@ -589,7 +589,8 @@ fn capped_skips(rows: &[(String, String, String)]) -> Vec<Skipped> {
 
 /// The `indirect_not_read` shortfall of an answer that was asked to count
 /// indirect packages: the modules it covers whose indirect packages the
-/// graph does not hold in full ([`indirect::unread`]). One entry however
+/// graph does not hold in full, and the dependency files that gave no
+/// module ([`indirect::unread`]). One entry however
 /// many modules, so it never crowds out the others. `scope` is the
 /// `(repo, ref)` of a tool that answers for one. `None` when nothing is
 /// missing, and on the frozen deps arms, whose answers stay as they were.
@@ -620,10 +621,24 @@ fn indirect_skip(
             u.locked
         ));
     }
-    if u.modules > u.locked {
+    let none = u.modules - u.locked - u.partial - u.unclaimed;
+    if none > 0 {
+        why.push(format!("{none} with no lockfile that lists every package"));
+    }
+    if u.partial > 0 {
         why.push(format!(
-            "{} with no lockfile that lists every package",
-            u.modules - u.locked
+            "{} with a lockfile or compiled file that may not list every package",
+            u.partial
+        ));
+    }
+    // What such a file declares is not in the graph either.
+    let mut what = "module(s)";
+    if u.unclaimed > 0 {
+        what = "module(s) or unclaimed dependency file(s)";
+        why.push(format!(
+            "{} dependency file(s) that gave no module (a lockfile without its manifest, or a \
+             file that could not be read; search with search_code)",
+            u.unclaimed
         ));
     }
     let mut sk = Skipped::new(
@@ -634,7 +649,7 @@ fn indirect_skip(
         },
         "search_code",
         format!(
-            "indirect packages are missing for {} module(s) in {} repo(s) ({}): {}; a package \
+            "indirect packages are missing for {} {what} in {} repo(s) ({}): {}; a package \
              with no row here may still be used there",
             u.modules,
             u.repos,

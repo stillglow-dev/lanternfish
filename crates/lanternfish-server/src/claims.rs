@@ -15,7 +15,8 @@
 //! A verdict that rests on there being no other row (every version is
 //! inside, none is, nothing declares it) is `unverifiable` /
 //! `model_incomplete` when the ref's indirect packages are not all in the
-//! graph ([`indirect::unread`]); one that a found row settles stands. Not
+//! graph, or a dependency file of it gave no module
+//! ([`indirect::unread`]); one that a found row settles stands. Not
 //! on the frozen deps arms.
 //!
 //! **Leaks (§1.2).** Every fact comes from a post-ACL entry point of one
@@ -1338,9 +1339,10 @@ impl Call<'_> {
         Ok((n > 0).then(|| crate::deps::no_dep_graph_skip(n)))
     }
 
-    /// Whether the claimed ref uses indirect packages of `eco` the graph
-    /// does not hold, in its primary modules or in `module`: a verdict
-    /// that rests on no other row is then not settled. Always false on a
+    /// Why a verdict on `eco` that rests on there being no other row is not
+    /// settled: dependency files of the claimed ref gave no module, or
+    /// (with `indirect`) it uses indirect packages the graph does not hold.
+    /// Its primary modules are asked about, or `module`. Always `None` on a
     /// frozen deps arm.
     fn indirect_gap(
         &mut self,
@@ -1348,9 +1350,10 @@ impl Call<'_> {
         vis: &Visible,
         eco: lanternfish_deps::Ecosystem,
         module: Option<&str>,
-    ) -> Result<bool, Fatal> {
+        indirect: bool,
+    ) -> Result<Option<V>, Fatal> {
         if !self.coverage {
-            return Ok(false);
+            return Ok(None);
         }
         self.charge_graph(1);
         let refs = HashSet::from([(t.id.clone(), t.ref_name.clone())]);
@@ -1364,7 +1367,17 @@ impl Call<'_> {
             indirect::unread(conn, &q, vis)
                 .map_err(|_| crate::oplog::internal_at("claims.indirect", "deps_store"))
         })?;
-        Ok(u.modules > 0)
+        let at = short(&t.id, &t.ref_name);
+        Ok(if indirect && u.modules > 0 {
+            Some(indirect_gap_v(&at))
+        } else if u.unclaimed > 0 {
+            Some(V::unv(
+                "model_incomplete",
+                format!("a dependency file of {at} gave no module; what it names is not known"),
+            ))
+        } else {
+            None
+        })
     }
 
     fn dependencies(
@@ -1534,14 +1547,14 @@ impl Call<'_> {
         let mut held: Option<V> = None;
         if via != "transitive" && !direct.is_empty() {
             match direct_verdict(&direct, want, range.as_ref(), c.ecosystem, &at, &cs) {
-                // The rows found are all outside, but an indirect copy
-                // at another version may not have been read.
-                DirectV::Done(v)
-                    if via == "any"
-                        && v.code == "fact_outside"
-                        && self.indirect_gap(t, &vis, c.ecosystem, None)? =>
-                {
-                    held = Some(indirect_gap_v(&at).ev(v.evidence));
+                // No row found is in the range, or has the exposure, but
+                // one that was not read may: a declaration in a file that
+                // gave no module, or (any route) an indirect copy.
+                DirectV::Done(v) if matches!(v.code, "fact_outside" | "exposure_mismatch") => {
+                    match self.indirect_gap(t, &vis, c.ecosystem, None, via == "any")? {
+                        Some(gap) => held = Some(gap.ev(v.evidence)),
+                        None => return Ok(v),
+                    }
                 }
                 DirectV::Done(v) => return Ok(v),
                 DirectV::Hold(v) => held = Some(v),
@@ -1807,11 +1820,11 @@ impl Call<'_> {
                     )
                 }
             });
-        if gap.is_none()
-            && ff.include_lock_only
-            && self.indirect_gap(t, &vis, c.ecosystem, ff.module.as_deref())?
-        {
-            gap = Some(("model_incomplete", indirect_gap_v(&at).reason));
+        if gap.is_none() {
+            let module = ff.module.as_deref();
+            gap = self
+                .indirect_gap(t, &vis, c.ecosystem, module, ff.include_lock_only)?
+                .map(|v| (v.code, v.reason));
         }
         let capped = gap.is_some();
         let gap_v = || {
@@ -2112,8 +2125,8 @@ impl Call<'_> {
         if let Some(v) = self.complete_negative(t, &model, &deps, &dc)? {
             return Ok(v);
         }
-        if self.indirect_gap(t, &vis, dc.ecosystem, Some(&module))? {
-            return Ok(indirect_gap_v(&at).ev([publ.cite.clone()]));
+        if let Some(v) = self.indirect_gap(t, &vis, dc.ecosystem, Some(&module), true)? {
+            return Ok(v.ev([publ.cite.clone()]));
         }
         Ok(V::con(
             "not_exposed",

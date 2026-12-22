@@ -42,6 +42,7 @@
 //! [`HistoryWalker::usable`] answers p5-server §4.3(b) with one
 //! `merge-base` per tip. Object existence is never asked on its own.
 
+mod lines;
 pub mod spill;
 
 use std::collections::BTreeMap;
@@ -133,8 +134,9 @@ pub fn history_command(git: &Path, git_dir: &Path, algo: HashAlgo) -> Command {
 /// The probe's config listing (L-c): every key git reads, names only.
 const CONFIG_PROBE: &[&str] = &["config", "--list", "--name-only", "-z"];
 
-/// Whether [`HistoryWalker::line_history`] may be short at merges (R123, audit
-/// F2): see [`HistoryWalker::merge_sides`].
+/// Whether `log -L` may be short at merges (R123, audit F2): see
+/// [`HistoryWalker::merge_sides`], and [`LineWalk::merge_sides`] for whether
+/// a finished line walk still is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MergeSides {
     /// No merge can have hidden a commit that changed the file.
@@ -698,7 +700,8 @@ pub struct LineHistoryRow {
     pub meta: Option<CommitMeta>,
 }
 
-/// A single line walk in Git's line-history order. Its private origin binds
+/// A single line walk: `log -L`'s rows in its order, then the rows it
+/// skipped at merges, children before parents. Its private origin binds
 /// saved coordinates to the mirror in which ancestry was checked.
 #[derive(Debug)]
 pub struct LineWalk {
@@ -706,15 +709,25 @@ pub struct LineWalk {
     page_len: usize,
     mirror: Option<MirrorId>,
     walker: u64,
+    sides: Option<MergeSides>,
 }
 
 impl LineWalk {
+    /// Whether rows may be missing at merges: [`MergeSides::None`] when
+    /// the answer is complete (no merge could hide a change, or the walk
+    /// over every parent ran and added what `log -L` skipped); otherwise
+    /// what [`HistoryWalker::merge_sides`] found, and `None` when that
+    /// check itself failed (a deadline, say), disclosed with no count.
+    pub fn merge_sides(&self) -> Option<MergeSides> {
+        self.sides
+    }
+
     /// The initial page with its commit metadata read from the mirror.
     pub fn first_page(&self) -> &[LineHistoryRow] {
         &self.rows[..self.page_len]
     }
 
-    /// Total number of verified commits in Git's line-history order.
+    /// Total number of verified commits.
     pub fn len(&self) -> usize {
         self.rows.len()
     }
@@ -943,7 +956,9 @@ pub fn check_history_args(args: &[OsString]) -> HResult<()> {
 /// Every standard-input line must be a bare full hex id (H1): git reads
 /// pseudo-options such as `--all` from `--stdin`. For `rev-list` alone a
 /// line may also be `^` and a full hex id (the tip of the bounded ancestry
-/// check, L-d), and at least one line must be a positive id. A negative id
+/// check, L-d); for `diff-tree` alone, two full hex ids and one space
+/// between them (a commit and the parent to diff it against, both from a
+/// walk of the tip). At least one line must be a positive id. A negative id
 /// only takes commits out of a walk's output, never adds any.
 fn check_stdin(sub: &str, stdin: &[u8]) -> HResult<()> {
     if stdin.is_empty() || stdin.last() != Some(&b'\n') {
@@ -951,7 +966,12 @@ fn check_stdin(sub: &str, stdin: &[u8]) -> HResult<()> {
     }
     let mut positive = false;
     for line in stdin[..stdin.len() - 1].split(|&b| b == b'\n') {
-        if is_full_hex(line) {
+        let pair = || {
+            line.iter()
+                .position(|&b| b == b' ')
+                .is_some_and(|i| is_full_hex(&line[..i]) && is_full_hex(&line[i + 1..]))
+        };
+        if is_full_hex(line) || (sub == "diff-tree" && pair()) {
             positive = true;
         } else if !(sub == "rev-list" && line.strip_prefix(b"^").is_some_and(is_full_hex)) {
             return Err(HistoryError::Refused);
@@ -1013,6 +1033,8 @@ pub struct HistoryWalker {
     algo: Mutex<Option<HashAlgo>>,
     /// This walker's number: [`Reachable`] sets are bound to it (L-a).
     id: u64,
+    /// [`EVERY_PARENT_LIMIT`]; a test sets a shorter one.
+    every_parent_limit: Duration,
 }
 
 impl fmt::Debug for HistoryWalker {
@@ -1038,6 +1060,7 @@ impl HistoryWalker {
             diag: None,
             algo: Mutex::new(None),
             id: NEXT_WALKER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            every_parent_limit: EVERY_PARENT_LIMIT,
         }
     }
 
@@ -1046,6 +1069,24 @@ impl HistoryWalker {
     pub fn with_git_binary(mut self, git: impl Into<PathBuf>) -> HistoryWalker {
         self.git = git.into();
         self
+    }
+
+    /// This walker with a deadline at most `limit` from now.
+    fn within(&self, limit: Duration) -> HistoryWalker {
+        let algo = *self.algo.lock().unwrap_or_else(|p| p.into_inner());
+        HistoryWalker {
+            git: self.git.clone(),
+            git_dir: self.git_dir.clone(),
+            limits: Limits {
+                deadline: self.limits.deadline.min(Instant::now() + limit),
+                ..self.limits
+            },
+            hook: self.hook.clone(),
+            diag: self.diag.clone(),
+            algo: Mutex::new(algo),
+            id: self.id,
+            every_parent_limit: self.every_parent_limit,
+        }
     }
 
     /// Install a [`SpawnHook`].
@@ -1584,9 +1625,13 @@ impl HistoryWalker {
         })
     }
 
-    /// Line history (`log -L<start>,<end>:<path> --no-renames`) from `tip`:
+    /// Line history from `tip`: `log -L<start>,<end>:<path> --no-renames`,
+    /// then the commits it skipped at merges ([`Self::line_walk`]):
     /// the commits that changed those lines and, for each, the hunk ranges
-    /// before and after. No patch text is kept (N-L2), and renames are not
+    /// before and after. "Changed" is git's own line tracking: plain myers
+    /// diffs with no indent heuristic. Blame uses the heuristic, so where
+    /// lines repeat the two can name different commits for the same line.
+    /// No patch text is kept (N-L2), and renames are not
     /// followed (I-H3), so no range comes from another path. A record
     /// header counts only at a line start and only when the `diff --git`
     /// header follows it (file content is always prefixed, so it cannot
@@ -1603,8 +1648,9 @@ impl HistoryWalker {
         Ok(self.line_walk(tip, path, start, end, usize::MAX)?.rows)
     }
 
-    /// R123 (audit F2, review M1): may [`Self::line_history`] from `tip`
-    /// miss commits that changed `path`? At a merge, `log -L` follows only
+    /// R123 (audit F2, review M1): may `log -L` from `tip` miss commits
+    /// that changed `path`? When it may, [`Self::line_walk`] also walks
+    /// every parent. At a merge, `log -L` follows only
     /// one parent whose range is unchanged, and no option makes it walk
     /// the others. Two shapes lose rows:
     /// - commits off `tip`'s first-parent chain changed the file (`side`:
@@ -1657,7 +1703,10 @@ impl HistoryWalker {
         })
     }
 
-    /// Walk the range once and retain its verified origin for paging.
+    /// Walk the range once and retain its verified origin for paging:
+    /// `log -L`'s rows in its order, then, where a merge may have hidden a
+    /// change, the rows a walk over every parent adds. Where that walk ran,
+    /// every row has its ranges.
     pub fn line_walk(
         &self,
         tip: &Oid,
@@ -1678,7 +1727,13 @@ impl HistoryWalker {
         let mut l = format!("-L{s},{e}:").into_bytes();
         l.extend_from_slice(path);
         let mut a = vec![OsString::from("log"), OsString::from_vec(l)];
+        // The walk behind `log -L` always aligns with plain myers and no
+        // indent heuristic, but its patch follows the configuration. The
+        // patch must align as the walk does: where lines repeat, a commit
+        // the walk lists could otherwise show no hunk in the range.
         a.extend(args(&[
+            "--diff-algorithm=myers",
+            "--no-indent-heuristic",
             "--no-renames",
             "--no-notes",
             "--no-decorate",
@@ -1696,7 +1751,7 @@ impl HistoryWalker {
         }
         // The ancestry proof covers every row. Only this page needs its
         // raw commit objects, which can be much larger than the coordinates.
-        let page_len = rows.len().min(page_size);
+        let mut page_len = rows.len().min(page_size);
         let ids: Vec<Oid> = rows[..page_len].iter().map(|r| r.commit.clone()).collect();
         if !ids.is_empty() {
             let metas = self.read_commits(algo, &ids)?;
@@ -1704,12 +1759,213 @@ impl HistoryWalker {
                 row.meta = meta;
             }
         }
+        // `log -L` follows one parent at a merge unchanged against it. When
+        // a merge may have hidden a change, walk every parent, give each row
+        // the walk's ranges and add what `log -L` skipped, after its own
+        // rows and in the walk's order. This runs after `log -L`'s page is
+        // ready: a walk that fails (its time limit, a cap) or disagrees with
+        // `log -L` keeps those rows and the shortfall, disclosed, never a
+        // silent short answer.
+        let mut sides = self.merge_sides(tip, path).ok();
+        if matches!(sides, Some(MergeSides::AtMost(_) | MergeSides::Unknown)) {
+            let room = page_size.saturating_sub(page_len);
+            match self.add_every_parent(algo, tip, path, (s, e), &mut rows, room) {
+                Ok(added) => {
+                    page_len += added.min(room);
+                    sides = Some(MergeSides::None);
+                }
+                Err(e) => self.log(|| format!("history: line walk over every parent: {e}")),
+            }
+        }
         Ok(LineWalk {
             rows,
             page_len,
             mirror,
             walker: self.id,
+            sides,
         })
+    }
+
+    /// Complete `rows`, `log -L`'s answer, from [`Self::every_parent_walk`],
+    /// within [`EVERY_PARENT_LIMIT`]. Its rows keep their order and take the
+    /// walk's ranges: `log -L` has only those of the sides it followed. The
+    /// commits it skipped come after them, each proved an ancestor of `tip`,
+    /// the first `room` with their metadata. Returns how many were added.
+    /// [`HistoryError::Unavailable`] when `log -L` listed a commit the walk
+    /// did not (they disagree, so neither is trusted to be complete) or when
+    /// the proof fails. On an error `rows` is as it was.
+    fn add_every_parent(
+        &self,
+        algo: HashAlgo,
+        tip: &Oid,
+        path: &[u8],
+        (s, e): (u32, u32),
+        rows: &mut Vec<LineHistoryRow>,
+        room: usize,
+    ) -> HResult<usize> {
+        use std::collections::HashMap;
+        let w = self.within(self.every_parent_limit);
+        let mut all = w.every_parent_walk(algo, tip, path, s, e)?;
+        let at: HashMap<Oid, usize> = all
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.commit.clone(), i))
+            .collect();
+        let Some(found) = rows
+            .iter()
+            .map(|r| at.get(&r.commit).copied())
+            .collect::<Option<Vec<usize>>>()
+        else {
+            self.log(|| "history: the walk over every parent disagrees with log -L".to_owned());
+            return Err(HistoryError::Unavailable);
+        };
+        drop(at);
+        let mut listed = vec![false; all.len()];
+        let mut ranges = Vec::with_capacity(found.len());
+        for i in found {
+            listed[i] = true;
+            ranges.push(std::mem::take(&mut all[i].ranges));
+        }
+        let mut more: Vec<LineHistoryRow> = all
+            .into_iter()
+            .zip(listed)
+            .filter(|(_, listed)| !listed)
+            .map(|(r, _)| LineHistoryRow {
+                commit: r.commit,
+                ranges: r.ranges,
+                binary_patch: false,
+                meta: None,
+            })
+            .collect();
+        if !w.ancestry_ok(algo, tip, more.iter().map(|r| &r.commit))? {
+            return Err(HistoryError::Unavailable);
+        }
+        let ids: Vec<Oid> = more.iter().take(room).map(|r| r.commit.clone()).collect();
+        if !ids.is_empty() {
+            let metas = w.read_commits(algo, &ids)?;
+            for (row, (_, meta)) in more.iter_mut().zip(metas) {
+                row.meta = meta;
+            }
+        }
+        for (row, ranges) in rows.iter_mut().zip(ranges) {
+            // A merge or a binary summary has no ranges, and keeps none.
+            if !row.ranges.is_empty() {
+                row.ranges = ranges;
+            }
+        }
+        let added = more.len();
+        rows.extend(more);
+        Ok(added)
+    }
+
+    /// Line history over every parent ([`lines`]): the file's history graph
+    /// from one `rev-list --topo-order --full-history --parents -- <path>`,
+    /// and the `-U0` hunks of its edges from `diff-tree --stdin` streams fed
+    /// `child parent` pairs, asked only while some range is still live and
+    /// kept one stream at a time. Diffs align as `log -L` aligns its own
+    /// (myers, no indent heuristic) and are read as text, as `log -L` reads
+    /// them; only hunk headers are kept (N-L2). The deadline is checked at
+    /// every edge.
+    fn every_parent_walk(
+        &self,
+        algo: HashAlgo,
+        tip: &Oid,
+        path: &[u8],
+        start: u32,
+        end: u32,
+    ) -> HResult<Vec<lines::WalkRow>> {
+        let mut a = args(&[
+            "rev-list",
+            "--topo-order",
+            "--full-history",
+            "--parents",
+            "--stdin",
+            "--end-of-options",
+            "--",
+        ]);
+        a.push(OsString::from_vec(path.to_vec()));
+        let out = self.run(algo, a, Some(ids_stdin([tip])))?;
+        // The first commit listed stands for the tip. A tip that is not
+        // listed did not change the file and is not a merge (merges always
+        // are), so its lines are the same at its nearest listed ancestor.
+        let g = lines::Graph::parse(&out).ok_or(HistoryError::Unavailable)?;
+        drop(out);
+        let mut err = HistoryError::Unavailable;
+        let mut size = EDGE_CHUNK_FIRST;
+        // The edges read last: the first one's index, and their diffs.
+        let mut first = 0usize;
+        let mut read: Vec<lines::EdgeDiff> = Vec::new();
+        let rows = lines::walk(&g, start, end, |i| {
+            if Instant::now() >= self.limits.deadline {
+                err = HistoryError::Deadline;
+                return None;
+            }
+            if i >= first + read.len() {
+                loop {
+                    let n = size.min(g.edges() - i);
+                    match self.edge_diffs(algo, &g, i..i + n, path) {
+                        Ok(d) => {
+                            read = d;
+                            break;
+                        }
+                        // Large diffs: fewer at a time.
+                        Err(HistoryError::OutputCap) if n > 1 => size = n / 2,
+                        Err(e) => {
+                            err = e;
+                            return None;
+                        }
+                    }
+                }
+                first = i;
+                size = (size * 2).min(EDGE_CHUNK);
+            }
+            // Each edge is asked for once.
+            let d = read.get_mut(i.checked_sub(first)?)?;
+            Some(std::mem::replace(d, lines::EdgeDiff::Unknown))
+        });
+        rows.ok_or(err)
+    }
+
+    /// The diff of `path` across each of `g`'s `edges`, in order: one
+    /// `diff-tree --stdin --always` (one header per input line, so the
+    /// stream frames by edge), with `-U0` hunks as `log -L` aligns them.
+    fn edge_diffs(
+        &self,
+        algo: HashAlgo,
+        g: &lines::Graph,
+        edges: std::ops::Range<usize>,
+        path: &[u8],
+    ) -> HResult<Vec<lines::EdgeDiff>> {
+        let mut stdin = Vec::new();
+        for i in edges.clone() {
+            let (c, p) = g.edge(i);
+            stdin.extend_from_slice(c.as_str().as_bytes());
+            stdin.push(b' ');
+            stdin.extend_from_slice(p.as_str().as_bytes());
+            stdin.push(b'\n');
+        }
+        let mut a = args(&[
+            "diff-tree",
+            "-p",
+            "-U0",
+            "--text",
+            "--diff-algorithm=myers",
+            "--no-indent-heuristic",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--always",
+            "--stdin",
+            "--end-of-options",
+            "--",
+        ]);
+        a.push(OsString::from_vec(path.to_vec()));
+        let out = self.run(algo, a, Some(stdin))?;
+        lines::parse_edge_diffs(&out, edges.map(|i| g.edge(i).0), path)
+            .ok_or(HistoryError::Unavailable)
     }
 
     /// Whether every one of `ids` is `tip` or an ancestor of it (L-d): the
@@ -2161,10 +2417,21 @@ fn parse_line_log(out: &[u8]) -> Option<Vec<LineHistoryRow>> {
                 Some(n) if n.first() == Some(&0) => false,
                 Some([]) => {
                     lines.next();
-                    match lines.next() {
+                    match lines.peek() {
                         None => false,
-                        Some(d) if d.starts_with(b"diff --git ") => true,
-                        Some(_) => return None,
+                        // A merge, from a git that ends its bare header
+                        // with a blank line (2.47.1 does, 2.56.1 does
+                        // not); the next header is read on its own turn.
+                        Some(n) if n.first() == Some(&0) => false,
+                        Some(d) => {
+                            let patch = d.starts_with(b"diff --git ");
+                            let end = d.is_empty();
+                            lines.next();
+                            if !patch && !(end && lines.peek().is_none()) {
+                                return None;
+                            }
+                            patch
+                        }
                     }
                 }
                 Some(_) => return None,
@@ -2211,6 +2478,18 @@ fn parse_line_log(out: &[u8]) -> Option<Vec<LineHistoryRow>> {
     }
     Some(rows)
 }
+
+/// Most edges asked of one `diff-tree --stdin` spawn by the walk over every
+/// parent, and how many the first asks for (each spawn doubles it): most
+/// ranges die after few edges.
+const EDGE_CHUNK: usize = 512;
+const EDGE_CHUNK_FIRST: usize = 64;
+
+/// The longest the walk over every parent may run. The request's deadline
+/// is up to 100 s (the batch class), and `log -L`'s page is ready before
+/// this walk starts: a history made to be slow must not hold that page back
+/// for the rest of it.
+const EVERY_PARENT_LIMIT: Duration = Duration::from_secs(20);
 
 /// `a[,b] +c[,d] @@...` (after `@@ -`). Only the part before the first
 /// ` @@` is read, and it must be ASCII ranges (no NUL); the rest of the
@@ -2386,6 +2665,7 @@ mod tests {
         assert!(check_stdin("rev-list", format!("{ID}\n").as_bytes()).is_ok());
         // L-d: `^<id>` on rev-list's stdin only, and never alone.
         assert!(check_stdin("rev-list", format!("{ID}\n^{ID}\n").as_bytes()).is_ok());
+        assert!(check_stdin("diff-tree", format!("{ID} {ID}\n{ID}\n").as_bytes()).is_ok());
         for (sub, bad) in [
             ("log", format!("{ID}\n^{ID}\n")),
             ("diff-tree", format!("{ID}\n^{ID}\n")),
@@ -2395,6 +2675,17 @@ mod tests {
             ("rev-list", format!("{ID}\n^^{ID}\n")),
             ("rev-list", format!("{ID}\n^HEAD\n")),
             ("rev-list", format!("{ID}\n--not\n")),
+            // A commit and a parent: diff-tree only, exactly two full ids.
+            ("log", format!("{ID} {ID}\n")),
+            ("rev-list", format!("{ID} {ID}\n")),
+            ("cat-file", format!("{ID} {ID}\n")),
+            ("diff-tree", format!("{ID}  {ID}\n")),
+            ("diff-tree", format!("{ID} {ID} {ID}\n")),
+            ("diff-tree", format!("{ID} {}\n", &ID[..12])),
+            ("diff-tree", format!("{ID} --all\n")),
+            ("diff-tree", format!("{ID} \n")),
+            ("diff-tree", format!(" {ID}\n")),
+            ("diff-tree", format!("{ID}\t{ID}\n")),
         ] {
             assert_eq!(
                 check_stdin(sub, bad.as_bytes()),
@@ -2416,6 +2707,515 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    /// On a history without merges `log -L` is complete, so the walk over
+    /// every parent must list the same commits in the same order with the
+    /// same ranges: its rows are read next to `log -L`'s. Lines repeat, so
+    /// the alignment matters too. The old side is compared by count only:
+    /// git 2.56.1 prints it line by line, so it can leave out part of a
+    /// replaced block that it tracks into the parent, or add lines deleted
+    /// just outside the range's edge. The walk gives what is tracked.
+    #[test]
+    fn walk_lists_what_log_l_lists_without_merges() {
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x % n as u64) as usize
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (mut rows, mut same) = (0, 0);
+        for repo in 0..8 {
+            let git_dir = dir.path().join(format!("{repo}.git"));
+            let git = |a: &[&str], input: &[u8]| {
+                let mut c = git_cmd_at(&git_binary(), &git_dir);
+                c.args(a).stdin(Stdio::piped()).stdout(Stdio::piped());
+                let mut c = c.spawn().unwrap();
+                c.stdin.take().unwrap().write_all(input).unwrap();
+                let o = c.wait_with_output().unwrap();
+                assert!(o.status.success(), "git {a:?}");
+                String::from_utf8(o.stdout).unwrap().trim().to_owned()
+            };
+            std::fs::create_dir(&git_dir).unwrap();
+            git(&["init", "-q", "--bare"], b"");
+            const POOL: [&str; 6] = ["", "}", "{", "    return 0;", "a", "b"];
+            let path = "my f.c";
+            let mut f: Vec<String> = (0..30).map(|i| format!("l{i}")).collect();
+            let mut stream = String::new();
+            for n in 0..40 {
+                for _ in 0..1 + rnd(3) {
+                    let i = rnd(f.len());
+                    let line = match rnd(3) {
+                        0 => format!("t{n}"),
+                        _ => POOL[rnd(POOL.len())].to_owned(),
+                    };
+                    match rnd(4) {
+                        0 if f.len() > 12 => drop(f.drain(i..(i + 1 + rnd(3)).min(f.len()))),
+                        1 => f.insert(i, line),
+                        2 => {
+                            let j = (i + 2).min(f.len());
+                            let block = f[i..j].to_vec();
+                            f.splice(j..j, block);
+                        }
+                        _ => f[i] = line,
+                    }
+                }
+                let body: String = f.iter().map(|l| format!("{l}\n")).collect();
+                stream.push_str(&format!(
+                    "commit refs/heads/m\ncommitter A <a@x> {} +0000\ndata 1\nc\n\
+                     M 100644 inline \"{path}\"\ndata {}\n{body}\n",
+                    1_700_000_000 + n,
+                    body.len()
+                ));
+            }
+            git(&["fast-import", "--quiet"], stream.as_bytes());
+            let tip = Oid::parse(&git(&["rev-parse", "refs/heads/m"], b"")).unwrap();
+            let w = HistoryWalker::new(&git_dir, Limits::new(Duration::from_secs(120), 1 << 26));
+            for _ in 0..12 {
+                let s = 1 + rnd(f.len());
+                let e = (s + rnd(12)).min(f.len());
+                let (s, e) = (s as u32, e as u32);
+                let log = w.line_history(&tip, path.as_bytes(), s, e).unwrap();
+                let walk = w
+                    .every_parent_walk(HashAlgo::Sha1, &tip, path.as_bytes(), s, e)
+                    .unwrap();
+                let at = format!("repo {repo}, lines {s}-{e}");
+                assert_eq!(walk.len(), log.len(), "{at}");
+                for (w, l) in walk.iter().zip(&log) {
+                    assert_eq!(w.commit, l.commit, "{at}");
+                    assert_eq!(w.ranges.len(), l.ranges.len(), "{at}: {w:?} {l:?}");
+                    for (w, l) in w.ranges.iter().zip(&l.ranges) {
+                        let new = |r: &LineRange| (r.new_start, r.new_len);
+                        assert_eq!(new(w), new(l), "{at}");
+                        same += usize::from(w == l);
+                        rows += 1;
+                    }
+                }
+            }
+        }
+        println!("{rows} ranges compared, {same} the same on both sides");
+        assert!(rows > 500, "only {rows} ranges compared");
+        assert!(same * 10 >= rows * 7, "only {same} of {rows} the same");
+    }
+
+    /// The walk over every parent reads the file's name back from the
+    /// patch's headers, where git ends a name that has a space with a TAB
+    /// and quotes a name that has a TAB, a quote, a backslash or a byte
+    /// outside ASCII. A name it misread would look like an unchanged file.
+    /// Here a merge reverts `m1`, which only that walk finds.
+    #[test]
+    fn walk_reads_every_kind_of_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: [&[u8]; 9] = [
+            b"plain",
+            b"a space",
+            b"a\ttab",
+            b"a space\tand tab",
+            b"a \"quote\"",
+            b"back\\slash",
+            "\u{e9}t\u{e9} d".as_bytes(),
+            b"not \xff utf-8",
+            b"dir b/a space",
+        ];
+        for (n, path) in paths.iter().enumerate() {
+            let git_dir = dir.path().join(format!("{n}.git"));
+            std::fs::create_dir(&git_dir).unwrap();
+            let git = |a: &[&str], input: &[u8]| {
+                let mut c = git_cmd_at(&git_binary(), &git_dir);
+                c.args(a).stdin(Stdio::piped()).stdout(Stdio::piped());
+                let mut c = c.spawn().unwrap();
+                c.stdin.take().unwrap().write_all(input).unwrap();
+                let o = c.wait_with_output().unwrap();
+                assert!(o.status.success(), "git {a:?}");
+                String::from_utf8(o.stdout).unwrap().trim().to_owned()
+            };
+            git(&["init", "-q", "--bare"], b"");
+            // Every byte as an octal escape.
+            let name: String = path.iter().map(|b| format!("\\{b:03o}")).collect();
+            let commit = |mark: u32, parents: &str, line: &str| {
+                format!(
+                    "commit refs/heads/m\nmark :{mark}\ncommitter A <a@x> {} +0000\n\
+                     data 2\nc{mark}\n{parents}M 100644 inline \"{name}\"\ndata 6\na\n{line}\nc\n\n",
+                    1_700_000_000 + mark
+                )
+            };
+            // 1 is the base, 2 a side that leaves the line, 3 (m1) changes
+            // it, and 4 merges 2 into 3 with the line as the side has it.
+            let stream = commit(1, "", "b")
+                + &commit(2, "from :1\n", "b")
+                + &commit(3, "from :1\n", "B")
+                + &commit(4, "from :3\nmerge :2\n", "b");
+            git(&["fast-import", "--quiet"], stream.as_bytes());
+            let tip = Oid::parse(&git(&["rev-parse", "refs/heads/m"], b"")).unwrap();
+            let w = HistoryWalker::new(&git_dir, Limits::new(Duration::from_secs(60), 1 << 26));
+            let walk = w.line_walk(&tip, path, 2, 2, 10).unwrap();
+            let got: Vec<String> = walk
+                .first_page()
+                .iter()
+                .map(|r| r.meta.as_ref().unwrap().subject())
+                .collect();
+            let at = String::from_utf8_lossy(path);
+            assert_eq!(got, ["c1", "c3"], "{at}");
+            assert_eq!(walk.merge_sides(), Some(MergeSides::None), "{at}");
+        }
+    }
+
+    /// A bare mirror under `dir` holding `commits`, in order and marked from
+    /// 1: each commit's parents (marks) and the bytes of its file `f`.
+    /// Subjects are `c<mark>`. Returns the mirror and the commits' ids.
+    fn mirror_of(dir: &Path, commits: &[(&[usize], Vec<u8>)]) -> (PathBuf, Vec<Oid>) {
+        let git_dir = dir.join("r.git");
+        std::fs::create_dir(&git_dir).unwrap();
+        let git = |a: &[&str], input: &[u8]| {
+            let mut c = git_cmd_at(&git_binary(), &git_dir);
+            c.args(a).stdin(Stdio::piped()).stdout(Stdio::piped());
+            let mut c = c.spawn().unwrap();
+            c.stdin.take().unwrap().write_all(input).unwrap();
+            let o = c.wait_with_output().unwrap();
+            assert!(o.status.success(), "git {a:?}");
+            String::from_utf8(o.stdout).unwrap()
+        };
+        git(&["init", "-q", "--bare"], b"");
+        let mut s: Vec<u8> = Vec::new();
+        for (i, (parents, body)) in commits.iter().enumerate() {
+            let n = i + 1;
+            let subject = format!("c{n}");
+            // A branch per commit: one with no parents is a root.
+            s.extend_from_slice(
+                format!(
+                    "commit refs/heads/b{n}\nmark :{n}\ncommitter A <a@x> {} +0000\ndata {}\n{subject}\n",
+                    1_700_000_000 + n,
+                    subject.len()
+                )
+                .as_bytes(),
+            );
+            for (j, p) in parents.iter().enumerate() {
+                let word = if j == 0 { "from" } else { "merge" };
+                s.extend_from_slice(format!("{word} :{p}\n").as_bytes());
+            }
+            s.extend_from_slice(format!("M 100644 inline f\ndata {}\n", body.len()).as_bytes());
+            s.extend_from_slice(body);
+            s.push(b'\n');
+        }
+        git(&["fast-import", "--quiet"], &s);
+        let ids = (1..=commits.len())
+            .map(|n| Oid::parse(git(&["rev-parse", &format!("refs/heads/b{n}")], b"").trim()))
+            .collect::<Result<_, _>>()
+            .unwrap();
+        (git_dir, ids)
+    }
+
+    fn subjects(w: &LineWalk) -> Vec<String> {
+        w.first_page()
+            .iter()
+            .map(|r| r.meta.as_ref().unwrap().subject())
+            .collect()
+    }
+
+    /// 1 is the base, 2 a side that leaves line 2, 3 changes it, and 4
+    /// merges 2 into 3 with the line as the side has it: `log -L` lists `c1`
+    /// alone, the walk over every parent `c3` too. `line` makes the file.
+    fn reverting_merge(line: impl Fn(&str) -> Vec<u8>) -> Vec<(&'static [usize], Vec<u8>)> {
+        vec![
+            (&[], line("b")),
+            (&[1], line("b")),
+            (&[1], line("B")),
+            (&[3, 2], line("b")),
+        ]
+    }
+
+    /// A git that runs `script` when an argument is `flag`, with `$git` the
+    /// real one, and is the real one otherwise.
+    fn git_that(dir: &Path, flag: &str, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join("git-that");
+        let real = git_binary();
+        let real = real.display();
+        let text = format!(
+            "#!/bin/sh\ngit={real}\nfor a in \"$@\"; do if [ \"$a\" = {flag} ]; then\n{script}\n\
+             exit; fi; done\nexec \"$git\" \"$@\"\n"
+        );
+        std::fs::write(&p, text).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    /// Diffs past the output cap are asked for again, fewer at a time; one
+    /// that passes it alone fails the walk, and the shortfall stays
+    /// disclosed.
+    #[test]
+    fn walk_splits_large_diffs_and_discloses_one_too_large() {
+        struct Diffs(std::sync::atomic::AtomicUsize);
+        impl SpawnHook for Diffs {
+            fn before_spawn(&self, args: &[OsString], _: &[u8]) {
+                if args[0] == "diff-tree" {
+                    self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // Every commit rewrites 200 lines of 100 bytes below line 2: an
+        // edge's diff is about 40 KB, the file 20 KB.
+        let body = |line: &str, n: usize| {
+            let mut v = format!("a\n{line}\nc\n");
+            for i in 0..200 {
+                v.push_str(&format!("{n:050}{i:049}\n"));
+            }
+            v.into_bytes()
+        };
+        let parents: Vec<[usize; 1]> = (0..13).map(|i| [i]).collect();
+        let mut commits: Vec<(&[usize], Vec<u8>)> = vec![(&[], body("b", 1))];
+        for (i, p) in parents.iter().enumerate().skip(1) {
+            commits.push((p, body(if i < 6 { "b" } else { "B" }, i + 1)));
+        }
+        commits.push((&[1], body("b", 14)));
+        commits.push((&[13, 14], body("b", 15)));
+        let (git_dir, ids) = mirror_of(dir.path(), &commits);
+        let run = |cap: u64| {
+            let hook = Arc::new(Diffs(Default::default()));
+            let w = HistoryWalker::new(&git_dir, Limits::new(Duration::from_secs(60), cap))
+                .with_hook(hook.clone());
+            let walk = w.line_walk(&ids[14], b"f", 2, 2, 10).unwrap();
+            let n = hook.0.load(std::sync::atomic::Ordering::SeqCst);
+            (subjects(&walk), walk.merge_sides(), n)
+        };
+        let full = vec!["c1".to_owned(), "c7".to_owned()];
+        assert_eq!(run(1 << 26), (full.clone(), Some(MergeSides::None), 1));
+        let (rows, sides, spawns) = run(100_000);
+        assert_eq!((rows, sides), (full, Some(MergeSides::None)));
+        assert!(spawns > 5, "{spawns} diff-tree spawns");
+        let (rows, sides, _) = run(30_000);
+        assert_eq!(rows, ["c1"]);
+        assert_eq!(sides, Some(MergeSides::Unknown));
+    }
+
+    /// The deadline holds between two edges of one stream, not only at a
+    /// spawn: here it passes while the only diff stream is being asked for.
+    #[test]
+    fn walk_checks_the_deadline_at_every_edge() {
+        struct Late(Instant);
+        impl SpawnHook for Late {
+            fn before_spawn(&self, args: &[OsString], _: &[u8]) {
+                if args[0] == "diff-tree" {
+                    std::thread::sleep(self.0.saturating_duration_since(Instant::now()));
+                }
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = |l: &str| format!("a\n{l}\nc\n").into_bytes();
+        let (git_dir, ids) = mirror_of(dir.path(), &reverting_merge(file));
+        let limits = Limits::new(Duration::from_secs(3), 1 << 26);
+        let w = HistoryWalker::new(&git_dir, limits).with_hook(Arc::new(Late(limits.deadline)));
+        assert_eq!(
+            w.every_parent_walk(HashAlgo::Sha1, &ids[3], b"f", 2, 2),
+            Err(HistoryError::Deadline)
+        );
+    }
+
+    /// A walk that lacks a commit `log -L` lists is not trusted: `log -L`'s
+    /// rows stay and the shortfall is disclosed. Here git's graph stops at
+    /// the tip.
+    #[test]
+    fn walk_that_disagrees_with_log_l_is_disclosed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |l: &str| format!("a\n{l}\nc\n").into_bytes();
+        let (git_dir, ids) = mirror_of(dir.path(), &reverting_merge(file));
+        let git = git_that(dir.path(), "--parents", "cat");
+        let w = HistoryWalker::new(&git_dir, Limits::new(Duration::from_secs(60), 1 << 26))
+            .with_git_binary(&git);
+        // The walk alone answers, wrongly.
+        let alone = w
+            .every_parent_walk(HashAlgo::Sha1, &ids[3], b"f", 2, 2)
+            .unwrap();
+        assert_eq!(alone.len(), 1);
+        assert_eq!(alone[0].commit, ids[3]);
+        let walk = w.line_walk(&ids[3], b"f", 2, 2, 10).unwrap();
+        assert_eq!(subjects(&walk), ["c1"]);
+        assert_eq!(walk.merge_sides(), Some(MergeSides::Unknown));
+    }
+
+    /// A commit that `log -L` lists has the ranges of every side. 2 changed
+    /// lines 2 and 5; the side 3 joins lines 2-5, and the merge 5 keeps main
+    /// (4). `log -L` follows main alone, so for 2 it gives line 2 only. The
+    /// rows keep `log -L`'s order, and the row the walk adds has its ranges.
+    #[test]
+    fn walk_gives_its_ranges_to_the_rows_of_log_l() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = |l: &str| l.bytes().flat_map(|b| [b, b'\n']).collect::<Vec<u8>>();
+        let commits: [(&[usize], Vec<u8>); 5] = [
+            (&[], f("abcdef")),
+            (&[1], f("aBcdEf")),
+            (&[2], f("aJf")),
+            (&[2], f("aJcdEf")),
+            (&[4, 3], f("aJcdEf")),
+        ];
+        let (git_dir, ids) = mirror_of(dir.path(), &commits);
+        let got = {
+            let w = HistoryWalker::new(&git_dir, Limits::new(Duration::from_secs(60), 1 << 26));
+            let walk = w.line_walk(&ids[4], b"f", 2, 2, 10).unwrap();
+            assert_eq!(walk.merge_sides(), Some(MergeSides::None));
+            let ranges = |r: &LineHistoryRow| -> Vec<_> {
+                let of = |r: &LineRange| (r.old_start, r.old_len, r.new_start, r.new_len);
+                r.ranges.iter().map(of).collect()
+            };
+            let rows = walk.first_page().iter().map(ranges);
+            subjects(&walk).into_iter().zip(rows).collect::<Vec<_>>()
+        };
+        let row = |s: &str, r: (u32, u32, u32, u32)| (s.to_owned(), vec![r]);
+        assert_eq!(
+            got,
+            [
+                row("c4", (2, 1, 2, 1)),
+                row("c2", (2, 4, 2, 4)),
+                row("c1", (0, 0, 2, 4)),
+                row("c3", (2, 4, 2, 1)),
+            ]
+        );
+    }
+
+    /// Where two sides hold neighbouring lines of one commit, a deletion
+    /// between them counts, though no single side has both lines. `log -L`
+    /// lists it too: the merge 6 differs from both parents, so git follows
+    /// 4 (which has `p`) and 5 (`q`) to 3, which deleted the line between
+    /// them, and to 2, which added it.
+    #[test]
+    fn a_deletion_between_the_lines_of_two_sides_is_listed_as_git_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let commits: [(&[usize], Vec<u8>); 6] = [
+            (&[], b"p\nq\n".to_vec()),
+            (&[1], b"p\nd\nq\n".to_vec()),
+            (&[2], b"p\nq\n".to_vec()),
+            (&[3], b"p\n".to_vec()),
+            (&[3], b"q\n".to_vec()),
+            (&[4, 5], b"p\nq\n".to_vec()),
+        ];
+        let (git_dir, ids) = mirror_of(dir.path(), &commits);
+        let w = || HistoryWalker::new(&git_dir, Limits::new(Duration::from_secs(60), 1 << 26));
+        let walk = w().line_walk(&ids[5], b"f", 1, 2, 10).unwrap();
+        assert_eq!(subjects(&walk), ["c6", "c3", "c2", "c1"]);
+        assert_eq!(walk.merge_sides(), Some(MergeSides::None));
+        // The row shows it: three lines became two.
+        let r = walk.first_page()[1].ranges[0];
+        assert_eq!((r.old_start, r.old_len), (1, 3));
+        assert_eq!((r.new_start, r.new_len), (1, 2));
+        // `log -L` alone.
+        let git = git_that(dir.path(), "--always", "exit 1");
+        let walk = w().with_git_binary(&git);
+        let walk = walk.line_walk(&ids[5], b"f", 1, 2, 10).unwrap();
+        assert_eq!(subjects(&walk), ["c6", "c3", "c2", "c1"]);
+        assert_ne!(walk.merge_sides(), Some(MergeSides::None));
+    }
+
+    /// An error after the walk itself has succeeded leaves `log -L`'s rows
+    /// as they were, ranges included. The history is that of
+    /// `walk_gives_its_ranges_to_the_rows_of_log_l`, so the walk has another
+    /// range for `c2`. Here the ancestry proof fails, then the reading of
+    /// the added commit.
+    #[test]
+    fn a_failed_walk_changes_no_row_of_log_l() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = |l: &str| l.bytes().flat_map(|b| [b, b'\n']).collect::<Vec<u8>>();
+        let commits: [(&[usize], Vec<u8>); 5] = [
+            (&[], f("abcdef")),
+            (&[1], f("aBcdEf")),
+            (&[2], f("aJf")),
+            (&[2], f("aJcdEf")),
+            (&[4, 3], f("aJcdEf")),
+        ];
+        let (git_dir, ids) = mirror_of(dir.path(), &commits);
+        let new = || HistoryWalker::new(&git_dir, Limits::new(Duration::from_secs(60), 1 << 26));
+        // `log -L`'s rows: its page when the walk's diffs fail.
+        let git = git_that(dir.path(), "--always", "exit 1");
+        let w = new().with_git_binary(&git);
+        let before = w.line_walk(&ids[4], b"f", 2, 2, 10).unwrap().rows;
+        assert_eq!(before.len(), 3);
+        let add = |w: &HistoryWalker, rows: &mut Vec<LineHistoryRow>| {
+            w.add_every_parent(HashAlgo::Sha1, &ids[4], b"f", (2, 2), rows, 10)
+        };
+        let mut rows = before.clone();
+        assert_eq!(add(&new(), &mut rows), Ok(1));
+        assert_ne!(
+            rows[..3],
+            before[..],
+            "no teeth: the walk has the same ranges"
+        );
+        for flag in ["--batch-check", "--batch"] {
+            let git = git_that(dir.path(), flag, "exit 1");
+            let mut rows = before.clone();
+            assert!(add(&new().with_git_binary(&git), &mut rows).is_err());
+            assert_eq!(rows, before, "{flag}");
+        }
+    }
+
+    /// The walk has a time limit of its own. Past it the answer is
+    /// `log -L`'s rows and a disclosed shortfall, long before the request's
+    /// deadline. The limit never goes past that deadline.
+    #[test]
+    fn walk_over_every_parent_has_its_own_time_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |l: &str| format!("a\n{l}\nc\n").into_bytes();
+        let (git_dir, ids) = mirror_of(dir.path(), &reverting_merge(file));
+        let git = git_that(dir.path(), "--always", "exec /bin/sleep 300");
+        let limits = Limits::new(Duration::from_secs(120), 1 << 26);
+        let mut w = HistoryWalker::new(&git_dir, limits).with_git_binary(&git);
+        assert_eq!(w.every_parent_limit, EVERY_PARENT_LIMIT);
+        w.every_parent_limit = Duration::from_millis(500);
+        let t = Instant::now();
+        let walk = w.line_walk(&ids[3], b"f", 2, 2, 10).unwrap();
+        assert!(t.elapsed() < Duration::from_secs(60), "{:?}", t.elapsed());
+        assert_eq!(subjects(&walk), ["c1"]);
+        assert_eq!(walk.merge_sides(), Some(MergeSides::Unknown));
+        let left = w.within(Duration::from_secs(3600)).limits.deadline;
+        assert_eq!(left, limits.deadline);
+        assert!(w.within(Duration::ZERO).limits.deadline <= Instant::now());
+    }
+
+    /// Every commit the walk adds is proved an ancestor of the tip, as
+    /// `log -L`'s are. Here git's graph names a commit that is not one as a
+    /// parent of the base: it is never listed, and the shortfall is
+    /// disclosed.
+    #[test]
+    fn walk_lists_no_commit_outside_the_tip() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |l: &str| format!("a\n{l}\nc\n").into_bytes();
+        let mut commits = reverting_merge(file);
+        commits.push((&[], file("hidden")));
+        let (git_dir, ids) = mirror_of(dir.path(), &commits);
+        let hidden = ids[4].as_str();
+        let git = git_that(
+            dir.path(),
+            "--parents",
+            &format!("\"$git\" \"$@\" | sed '$s/$/ {hidden}/'; echo {hidden}"),
+        );
+        let w = HistoryWalker::new(&git_dir, Limits::new(Duration::from_secs(60), 1 << 26))
+            .with_git_binary(&git);
+        let alone = w
+            .every_parent_walk(HashAlgo::Sha1, &ids[3], b"f", 2, 2)
+            .unwrap();
+        assert!(alone.iter().any(|r| r.commit == ids[4]), "no teeth");
+        let walk = w.line_walk(&ids[3], b"f", 2, 2, 10).unwrap();
+        assert_eq!(subjects(&walk), ["c1"]);
+        assert_eq!(walk.merge_sides(), Some(MergeSides::Unknown));
+    }
+
+    /// The walk reads a file git calls binary as text, as `log -L`'s own
+    /// line tracking does, so its history is complete too. The contents
+    /// hold what the stream's framing uses: an id alone on a line, a header
+    /// and a hunk.
+    #[test]
+    fn walk_reads_binary_and_hostile_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |l: &str| {
+            format!("\0\n{l}\n{ID}\ndiff --git a/f b/f\n@@ -1 +1 @@\n--- a/f\n+++ b/g\n{l}")
+                .into_bytes()
+        };
+        let (git_dir, ids) = mirror_of(dir.path(), &reverting_merge(file));
+        let w = HistoryWalker::new(&git_dir, Limits::new(Duration::from_secs(60), 1 << 26));
+        let walk = w.line_walk(&ids[3], b"f", 2, 7, 10).unwrap();
+        assert_eq!(subjects(&walk), ["c1", "c3"]);
+        assert_eq!(walk.merge_sides(), Some(MergeSides::None));
     }
 
     #[test]
@@ -2619,6 +3419,20 @@ encoding ISO-8859-1\ngpgsig -----BEGIN-----\n line\n -----END-----\n\nsubject\n\
             parse_line_log(format!("\0{m}\n@@ -1 +1 @@\n").as_bytes()),
             None
         );
+        // An older git (2.47.1, say) ends a merge's bare header
+        // with a blank line: in the middle, twice in a row, and last. Only
+        // a header or the end may follow it.
+        let out = format!(
+            "\0{m}\n\n\0{m}\n\n{}\0{m}\n\n",
+            rec("@@ -1 +1 @@\n-a\n+b\n")
+        );
+        let rows = parse_line_log(out.as_bytes()).unwrap();
+        let ranges: Vec<usize> = rows.iter().map(|r| r.ranges.len()).collect();
+        assert_eq!(ranges, [0, 0, 1, 0]);
+        for bad in ["\n", "stray\n", "@@ -1 +1 @@\n", "\0junk\n"] {
+            let out = format!("\0{m}\n\n{bad}\0{m}\n");
+            assert_eq!(parse_line_log(out.as_bytes()), None, "{bad:?}");
+        }
         // A binary summary closes its own record. An incomplete patch
         // still fails, and a binary summary cannot also have line ranges.
         let bin = rec("Binary files a/f and b/f differ\n");
