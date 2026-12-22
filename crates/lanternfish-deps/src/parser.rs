@@ -672,6 +672,15 @@ mod tests {
         );
         assert!(diags.iter().all(|d| d.severity == Severity::Warn));
 
+        // A submodule is no file, whatever it is called.
+        let odd = TreeEntry {
+            path: b"\xff/go.mod".to_vec(),
+            ..entry(EntryMode::Gitlink, "", 0)
+        };
+        let named = [entry(EntryMode::Gitlink, "vendor/go.mod", 0), odd];
+        let (none, notes) = select_files(&named, &parsers, &Limits::DEFAULT);
+        assert!(none.is_empty() && notes.is_empty(), "{notes:?}");
+
         let mut with_link = entries.clone();
         with_link.push(TreeEntry {
             mode: EntryMode::Gitlink,

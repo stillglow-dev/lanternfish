@@ -1529,6 +1529,163 @@ fn build_facts_say_which_declarations_have_no_fact() {
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
 
+/// A fact is one of the module that declares: another module's for the same
+/// package does not stand for it. And a question about one module, by its
+/// folder or its file, names the files of that module.
+#[test]
+fn a_missing_fact_is_said_for_its_own_module() {
+    let dir = fixture_dir();
+    let read = "plugins { id 'java' }\ndependencies {\n    implementation 'org.ex:left:1.0'\n}\n";
+    let added =
+        "plugins { id 'java' }\ndependencies {\n    add('implementation', 'org.ex:left:1.0')\n}\n";
+    let settings = "rootProject.name = 'app'\ninclude 'a', 'b', 'c'\n";
+    let b = build(
+        &dir,
+        vec![repo(
+            &dir,
+            "s/app",
+            &[
+                ("settings.gradle", settings),
+                ("a/build.gradle", read),
+                ("b/build.gradle", added),
+                ("c/build.gradle", added),
+            ],
+        )],
+    );
+    let core = core_on(&b, &b.graph, &["s/app"], Arm::Deps);
+    let named = |module: Option<&str>, c: Option<&str>| -> Vec<char> {
+        let mut args = json!({"repo": "s/app"});
+        if let Some(m) = module {
+            args["module"] = json!(m);
+        }
+        if let Some(c) = c {
+            args["coordinate"] = json!(c);
+        }
+        let h = hint(
+            &ask(&core, "lf_deps_build_facts", args),
+            "build_fact_missing",
+        );
+        let h = h.unwrap_or_default();
+        ['a', 'b', 'c']
+            .into_iter()
+            .filter(|m| h.contains(&format!("s/app@main:{m}/build.gradle")))
+            .collect()
+    };
+    for c in [None, Some(LEFT)] {
+        assert_eq!(named(None, c), ['b', 'c']);
+        assert_eq!(named(Some("a"), c), []);
+        assert_eq!(named(Some("b"), c), ['b']);
+        assert_eq!(named(Some("b/"), c), ['b']);
+        assert_eq!(named(Some("b/build.gradle"), c), ['b']);
+        assert_eq!(named(Some("a/build.gradle"), c), []);
+    }
+}
+
+/// What the build of a parent runs with is the parent's: a module that
+/// inherits from it does not list it as its own.
+#[test]
+fn a_build_extension_of_the_parent_is_not_listed_for_its_modules() {
+    let dir = fixture_dir();
+    let root = "<project><groupId>org.ex</groupId><artifactId>up</artifactId><version>1</version><packaging>pom</packaging><modules><module>a</module></modules><build><extensions><extension><groupId>org.ex</groupId><artifactId>left</artifactId><version>1.0</version></extension></extensions></build></project>";
+    let child = "<project><parent><groupId>org.ex</groupId><artifactId>up</artifactId><version>1</version></parent><artifactId>a</artifactId></project>";
+    let files = [("pom.xml", root), ("a/pom.xml", child)];
+    let b = build(&dir, vec![repo(&dir, "t/pom", &files)]);
+    let core = core_on(&b, &b.graph, &["t/pom"], Arm::Deps);
+    let args = json!({"repo": "t/pom", "coordinate": LEFT, "include_nonprimary": true});
+    let a = ask(&core, "lf_deps_build_facts", args);
+    let rows = a["ok"]["results"]["results"].as_array().unwrap();
+    let of: Vec<&str> = rows.iter().filter_map(|r| r["module"].as_str()).collect();
+    assert_eq!(of, ["pom.xml"], "{a}");
+}
+
+/// A lockfile lists what the build used when it was written. Code that may
+/// add a dependency makes the answer about indirect packages incomplete all
+/// the same.
+#[test]
+fn a_lockfile_does_not_settle_what_code_adds() {
+    let dir = fixture_dir();
+    let locked = "plugins { id 'java' }\ndependencyLocking { lockAllConfigurations() }\ndependencies {\n    implementation 'org.ex:left:1.0'\n}\n";
+    let adds = format!("{locked}project.dependencies.add('implementation', name)\n");
+    let lock = "org.ex:left:1.0=compileClasspath,runtimeClasspath\nempty=\n";
+    let make = |id: &str, script: &str| {
+        let files = [
+            SETTINGS,
+            ("build.gradle", script),
+            ("gradle.lockfile", lock),
+        ];
+        repo(&dir, id, &files)
+    };
+    let b = build(&dir, vec![make("t/adds", &adds), make("t/plain", locked)]);
+    for (r, want) in [("t/plain", vec![]), ("t/adds", vec!["indirect_not_read"])] {
+        let core = core_on(&b, &b.graph, &[r], Arm::Deps);
+        let args = json!({"repo": r, "include_transitive": true});
+        assert_eq!(
+            reasons(&ask(&core, "lf_deps_dependencies", args)),
+            want,
+            "{r}"
+        );
+    }
+}
+
+/// Only a fact that the repository itself declares stands for a declaration:
+/// one from another repository may be from one that the caller cannot see.
+#[test]
+fn a_fact_from_another_repository_does_not_stand_for_a_declaration() {
+    let f = fixture();
+    let moved = fixture_dir().join("moved.db");
+    std::fs::copy(&f.graph, &moved).unwrap();
+    let conn = rusqlite::Connection::open(&moved).unwrap();
+    let n = conn
+        .execute(
+            "UPDATE bf_fact SET decl_repo = 'z/hidden' WHERE decl_repo = 'k/healthy'",
+            [],
+        )
+        .unwrap();
+    assert!(n > 0);
+    drop(conn);
+    for (graph, want) in [(&f.graph, false), (&moved, true)] {
+        let core = core_on(f, graph, &["k/healthy"], Arm::Deps);
+        let a = ask(&core, "lf_deps_build_facts", json!({"repo": "k/healthy"}));
+        assert_eq!(hint(&a, "build_fact_missing").is_some(), want, "{a}");
+        assert!(
+            !hint(&a, "build_fact_missing")
+                .unwrap_or_default()
+                .contains("hidden")
+        );
+    }
+}
+
+/// `publisher_not_read` is about packages that read `external`: one whose
+/// publisher is known does not raise it.
+#[test]
+fn an_unread_publisher_matters_for_external_packages_only() {
+    let dir = fixture_dir();
+    let user = |dep: &str| format!(r#"{{"name": "user", "dependencies": {{"{dep}": "^1.0.0"}}}}"#);
+    let (inside, outside) = (user("inside"), user("outside"));
+    let b = build(
+        &dir,
+        vec![
+            repo(&dir, "y/broken", &[("package.json", "{\n")]),
+            repo(
+                &dir,
+                "y/pub",
+                &[("package.json", r#"{"name": "inside", "version": "1.0.0"}"#)],
+            ),
+            repo(&dir, "y/uses-inside", &[("package.json", &inside)]),
+            repo(&dir, "y/uses-outside", &[("package.json", &outside)]),
+            repo(&dir, "x/broken", &[("pyproject.toml", "[project\n")]),
+        ],
+    );
+    let uses = |rules: &[&str], r: &str| {
+        let core = core_on(&b, &b.graph, rules, Arm::Deps);
+        reasons(&ask(&core, "lf_deps_dependencies", json!({"repo": r})))
+    };
+    assert!(uses(&["y/*"], "y/uses-inside").is_empty());
+    assert_eq!(uses(&["y/*"], "y/uses-outside"), ["publisher_not_read"]);
+    // Another ecosystem has none of its packages.
+    assert!(uses(&["x/*", "y/uses-outside"], "y/uses-outside").is_empty());
+}
+
 /// A name only the build knows hides who publishes a package.
 #[test]
 fn a_computed_project_name_is_disclosed_where_a_publisher_is_asked_for() {
@@ -1727,6 +1884,48 @@ fn a_parent_that_is_not_read_is_named() {
 /// A repository whose one file is a POM.
 fn repo_with(dir: &Path, id: &str, pom: &str) -> RepoEntry {
     repo(dir, id, &[("pom.xml", pom)])
+}
+
+/// Over every layout here: a caller gets the same bytes whether or not the
+/// graph and the index hold repositories the caller cannot see.
+#[test]
+fn a_hidden_repository_changes_no_byte() {
+    let f = fixture();
+    let shards = 8usize;
+    let cases: Vec<_> = CASES.iter().chain(FACTS).collect();
+    let part = cases.len().div_ceil(shards);
+    std::thread::scope(|s| {
+        for mine in cases.chunks(part) {
+            s.spawn(move || {
+                let dir = fixture_dir();
+                let made = mine.iter().map(|(id, _, files, _)| repo(&dir, id, files));
+                let alone = build(&dir, made.collect());
+                let seen: Vec<&str> = mine.iter().map(|(id, ..)| *id).collect();
+                let all = core_on(f, &f.graph, &seen, Arm::Full);
+                let few = core_on(&alone, &alone.graph, &seen, Arm::Full);
+                for (repo, c, ..) in mine {
+                    let claim = json!({"kind": "depends_on", "repo": repo, "subject": {"coordinate": c}});
+                    let more = [
+                        ("lf_deps_impact", json!({"repo": repo})),
+                        (
+                            "lf_deps_dependents",
+                            json!({"coordinate": c, "include_transitive": true, "include_nonprimary": true}),
+                        ),
+                        ("verify_claims", json!({"claims": [claim]})),
+                    ];
+                    for (tool, args) in direct(repo, c).into_iter().chain(more) {
+                        let [x, y] = [&all, &few].map(|core| {
+                            let a = ask(core, tool, args.clone());
+                            // The token of the snapshot names the build.
+                            let token = a["ok"]["snapshot"].as_str().unwrap();
+                            a.to_string().replace(token, "<snapshot>")
+                        });
+                        assert_eq!(x, y, "{repo} {tool}");
+                    }
+                }
+            });
+        }
+    });
 }
 
 /// An older graph lacks notes that newer ones have, so no answer over it is
