@@ -15,13 +15,41 @@ warn() { echo "cloud-setup: WARNING: $*" >&2; }
 # prints the command that runs tests as that user. The checkout stays root's;
 # the user only reads it. Everything in the user's HOME is written by the user,
 # so root never follows a link that a test run left there.
+# The user also gets a git of its own: the parsers of line history are written
+# against git 2.56.1's output, some tests use a cat-file format older releases
+# lack, and some need git grep's Perl regexes (PCRE2). The system git stays.
 # `cloud-setup.sh --test-user` does only this step.
 TEST_USER=lanternfish-test
 TEST_HOME=""
+TEST_GIT_VER=2.56.1
+TEST_GIT_COMMIT=03b41523c576f26ad34085378717a0c1b287470f # v2.56.1^{commit}
+TEST_GIT_PREFIX="${LF_TEST_GIT_PREFIX:-/usr/local/lib/lanternfish-test/git-$TEST_GIT_VER}"
 as_user() { runuser -u "$TEST_USER" -- env HOME="$TEST_HOME" "$@"; }
 no_user() { warn "$*; no test user prepared, and tests of file ownership and permissions fail as root"; }
 give_file() { # give_file <source, read as root> <destination, written by the user>
   as_user sh -c 'mkdir -p "${1%/*}" && rm -f "$1" && cat >"$1" && chmod 755 "$1"' sh "$2" <"$1"
+}
+
+# Built from the tag over git's https protocol, and only if it is the pinned
+# commit. Root builds and owns it; the test user only runs it.
+build_test_git() {
+  local src make_args
+  [ "$("$TEST_GIT_PREFIX/bin/git" --version 2>/dev/null)" != "git version $TEST_GIT_VER" ] || return 0
+  src="$(mktemp -d)" || return 1
+  make_args=(-C "$src/git" -j"$(nproc)" prefix="$TEST_GIT_PREFIX" USE_LIBPCRE2=YesPlease
+    NO_RUST=1 NO_TCLTK=1 NO_PERL=1 NO_PYTHON=1 NO_GETTEXT=1)
+  if git clone -q -c advice.detachedHead=false --depth 1 --branch "v$TEST_GIT_VER" https://github.com/git/git "$src/git" \
+    && [ "$(git -C "$src/git" rev-parse "v$TEST_GIT_VER^{commit}")" = "$TEST_GIT_COMMIT" ] \
+    && { apt-get update -qq >&2 || true; } \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential libcurl4-openssl-dev \
+      libssl-dev libexpat1-dev zlib1g-dev libpcre2-dev >&2 \
+    && (umask 022 && make "${make_args[@]}" all >"$src/make.log" 2>&1 && make "${make_args[@]}" install >>"$src/make.log" 2>&1); then
+    rm -rf "$src"
+  else
+    tail -n 20 "$src/make.log" >&2 2>/dev/null || true
+    rm -rf "$src"
+    return 1
+  fi
 }
 
 prepare_test_user() {
@@ -62,8 +90,16 @@ prepare_test_user() {
     as_user git config --global --add safe.directory "$checkout" || { no_user "git config failed for $TEST_USER"; return 0; }
   fi
 
+  local git_env=(-u LANTERNFISH_GIT) git_path=""
+  if build_test_git; then
+    git_env=(LANTERNFISH_GIT="$TEST_GIT_PREFIX/bin/git")
+    git_path=":$TEST_GIT_PREFIX/bin"
+  else
+    warn "git $TEST_GIT_VER (commit $TEST_GIT_COMMIT) could not be fetched, verified or built; $TEST_USER gets the system git, and some history and search tests may fail"
+  fi
+
   # root's PATH, less the directories the user cannot enter.
-  path="$TEST_HOME/.cargo/bin"
+  path="$TEST_HOME/.cargo/bin$git_path"
   while IFS= read -r dir; do
     case "$dir" in ''|"$HOME"|"$HOME"/*) continue ;; esac
     if as_user test -x "$dir" 2>/dev/null; then path="$path:$dir"; fi
@@ -72,7 +108,7 @@ prepare_test_user() {
   local run=(env
     -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u XDG_DATA_HOME
     -u RUSTUP_TOOLCHAIN -u RUSTC -u RUSTC_WRAPPER
-    -u LANTERNFISH_GIT -u LANTERNFISH_RG -u LANTERNFISH_GREP
+    -u LANTERNFISH_RG -u LANTERNFISH_GREP "${git_env[@]}"
     HOME="$TEST_HOME" PATH="$path" TMPDIR=/tmp
     CARGO_HOME="$TEST_HOME/.cargo" RUSTUP_HOME="$TEST_HOME/.rustup"
     CARGO_TARGET_DIR="$TEST_HOME/target" LANTERNFISH_DATA="$TEST_HOME/lanternfish-data"

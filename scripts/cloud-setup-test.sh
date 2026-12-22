@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tests of the test-user step of scripts/cloud-setup.sh (--test-user). No root,
-# network or real account is needed: uname, id, useradd, getent, runuser and the
-# Rust tools are stand-ins, and it all runs in a throwaway directory.
+# network or real account is needed: uname, id, useradd, getent, runuser, the
+# Rust tools and the user's git are stand-ins, and it all runs in a throwaway
+# directory.
 set -uo pipefail
 
 # Under a git hook GIT_DIR is set.
@@ -54,6 +55,15 @@ EOS
 stub cargo-nextest <<'EOS'
 exit 0
 EOS
+mkdir -p "$TMP/git/bin"
+printf '#!/bin/sh\necho "git version 2.56.1"\n' >"$TMP/git/bin/git"
+chmod +x "$TMP/git/bin/git"
+# No clone leaves this machine: the build of the user's git fails here.
+export REAL_GIT="$(command -v git)"
+stub git <<'EOS'
+[ "${1:-}" != clone ] || exit 1
+exec "$REAL_GIT" "$@"
+EOS
 cp "$HERE/cloud-setup.sh" "$TMP/repo/scripts/"
 echo '[workspace]' >"$TMP/repo/Cargo.toml"
 echo 'echo made >>"$T/fixtures.log"' >"$TMP/repo/fixtures/make_fixtures.sh"
@@ -61,7 +71,7 @@ git -C "$TMP/repo" init -q
 
 run() { # run [VAR=value ...]: the step's output, then its exit code
   (cd "$TMP/repo" && env -u SSL_CERT_FILE -u CARGO_HTTP_CAINFO -u GIT_SSL_CAINFO -u CURL_CA_BUNDLE \
-    T="$TMP" PATH="$TMP/bin:$PATH" GIT_CONFIG_NOSYSTEM=1 "$@" \
+    T="$TMP" PATH="$TMP/bin:$PATH" GIT_CONFIG_NOSYSTEM=1 LF_TEST_GIT_PREFIX="$TMP/git" "$@" \
     bash scripts/cloud-setup.sh --test-user 2>&1; echo "exit $?")
 }
 reset() { rm -rf "$TMP/home" "$TMP/made" "$TMP"/*.log; }
@@ -94,6 +104,7 @@ for v in CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=
   has "root: command sets $v" "$out" "$v"
 done
 lacks "root: no warning" "$out" WARNING
+has "root: command names the user's git" "$out" "LANTERNFISH_GIT=$TMP/git/bin/git"
 is "root: toolchain copied" "rustc 1.0.0-test" "$("$TMP/home/.rustup/toolchains/1.0.0-test/bin/rustc" 2>&1)"
 is "root: fixtures made" 1 "$(lines fixtures.log)"
 out="$(run)"
@@ -106,6 +117,12 @@ reset
 printf 'ca\n' >"$TMP/ca.pem"
 out="$(run SSL_CERT_FILE="$TMP/ca.pem")"
 has "CA bundle: the user's copy is named" "$out" "SSL_CERT_FILE=$TMP/home/.config/lanternfish-test/SSL_CERT_FILE.crt"
+
+reset
+out="$(run LF_TEST_GIT_PREFIX="$TMP/nogit")"
+has "no git build: warns" "$out" "could not be fetched, verified or built"
+has "no git build: still prints the command" "$out" "runuser -u"
+lacks "no git build: names no git" "$out" "LANTERNFISH_GIT="
 
 for case in FAIL_USERADD=1 FAIL_READ=1; do
   reset
