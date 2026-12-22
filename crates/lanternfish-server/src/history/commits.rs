@@ -826,13 +826,10 @@ pub fn read_commit(
     let mut truncation_reason = env.truncation_reason;
     if message_cut {
         results["message_cut"] = json!(true);
-        if truncation_reason.is_none() {
-            truncation_reason = Some(TruncationReason {
-                kind: Truncation::Cap,
-                hint: Some(MESSAGE_CUT_HINT.to_owned()),
-                also: Vec::new(),
-            });
-        }
+        truncation_reason = Some(match truncation_reason {
+            Some(t) => t.and(Truncation::Cap, true),
+            None => TruncationReason::new(Truncation::Cap, MESSAGE_CUT_HINT),
+        });
     }
     if let Some(cur) = c.cursor {
         results["cursor"] = json!(cur);

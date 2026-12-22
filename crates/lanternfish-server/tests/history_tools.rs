@@ -3689,7 +3689,7 @@ fn read_commit_cut_message_and_identity_are_marked() {
     let blob = git(&["hash-object", "-w", "--stdin"], Some(b"one\n"), &[]);
     let tree = git(
         &["mktree"],
-        Some(format!("100644 blob {blob}\tf.txt\n").as_bytes()),
+        Some(format!("100644 blob {blob}\ta.txt\n100644 blob {blob}\tf.txt\n").as_bytes()),
         &[],
     );
     let long_name = "N".repeat(600);
@@ -3744,10 +3744,21 @@ fn read_commit_cut_message_and_identity_are_marked() {
     assert!(r["message"].as_str().unwrap().len() <= 64 << 10);
     assert_eq!(o["complete"], json!(false), "{v:.400}");
     assert_eq!(o["truncation_reason"]["kind"], json!("cap"));
+    assert!(o["truncation_reason"].get("also").is_none(), "{v:.400}");
     assert_eq!(
         o["truncation_reason"]["hint"],
         json!(lanternfish_server::history::MESSAGE_CUT_HINT)
     );
+    // A page that `k` ended says that the message was cut too.
+    let paged = call(
+        &core,
+        "bob",
+        "read_commit",
+        &json!({"repo": "fixtures/long", "commit": commit, "k": 1}),
+    );
+    let t = &ok(&paged)["truncation_reason"];
+    assert_eq!(t["kind"], json!("k_limit"), "{paged:.400}");
+    assert_eq!(t["also"], json!(["cap"]), "{paged:.400}");
     assert_eq!(r["author"]["cut"], json!(true));
     assert!(r["author"]["name"].as_str().unwrap().len() < long_name.len());
     assert!(r["committer"].get("cut").is_none());
@@ -4555,6 +4566,10 @@ fn two_repos() -> TwoRepos {
 
 impl TwoRepos {
     fn core(&self, wall: std::time::Duration) -> Core {
+        self.core_of(wall, Budgets::default().response_bytes)
+    }
+
+    fn core_of(&self, wall: std::time::Duration, response_bytes: usize) -> Core {
         Core::with_config(
             Arc::new(StaticSource::new(self.snap.clone())),
             Arc::new(rules()),
@@ -4564,6 +4579,7 @@ impl TwoRepos {
                 budgets: Budgets {
                     wall_batch: Some(wall),
                     wall_interactive: Some(wall),
+                    response_bytes,
                     ..Budgets::default()
                 },
                 history: HistoryConfig {
@@ -5491,5 +5507,34 @@ fn compare_and_contains_ignore_grafts_and_replace_refs() {
             assert_eq!(g, w, "{v:?} {t} {a}");
         }
         assert_eq!(shape(&rec.take()), want_spawns, "{v:?}: spawn sequences");
+    }
+}
+
+/// A commit-search page that is short for a budget (a repository whose
+/// enumeration outlasted a page) and ends on `k`, or on the response size,
+/// names both cuts.
+#[test]
+fn a_budget_commit_search_page_names_what_ended_it() {
+    let t = two_repos();
+    t.mark("enum-slow", true);
+    for (k, response_bytes, end) in [(1, 256 << 10, "k_limit"), (200, 2048, "cap")] {
+        let core = t.core_of(std::time::Duration::from_secs(8), response_bytes);
+        let q = json!({"query":"type:commit","syntax":"zoekt","k":k});
+        let first = search_page(&core, &q, CancelToken::new());
+        // Page two reports the copy, never to be retried: a budget cut of
+        // its own on every later page.
+        let rest = rest_of_chain(&core, &q, &first, k);
+        let (last, paged) = rest[1..].split_last().unwrap();
+        assert!(!paged.is_empty());
+        for p in paged {
+            let t = &ok(p)["truncation_reason"];
+            assert!(!rows_of(p).is_empty(), "{p}");
+            assert_eq!(t["kind"], "budget", "{p}");
+            assert_eq!(t["also"], json!([end]), "{p}");
+        }
+        // The last page's end is no cut.
+        let t = &ok(last)["truncation_reason"];
+        assert_eq!(t["kind"], "budget", "{last}");
+        assert!(t.get("also").is_none(), "{last}");
     }
 }
