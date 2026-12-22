@@ -48,6 +48,9 @@ was given. It is an evaluation mode, not a deployment.
 
 Early software. Interfaces and on-disk formats may change.
 
+lanternfish is written by an AI and directed by a person. How it is checked:
+[Nobody has read all of this code](https://lanternfish.io/blog/nobody-has-read-all-of-this-code).
+
 Ids such as D42 or R73 in code and docs refer to the project's decision log
 and backlog, which are not published.
 
