@@ -2368,10 +2368,21 @@ fn parse_line_log(out: &[u8]) -> Option<Vec<LineHistoryRow>> {
                 Some(n) if n.first() == Some(&0) => false,
                 Some([]) => {
                     lines.next();
-                    match lines.next() {
+                    match lines.peek() {
                         None => false,
-                        Some(d) if d.starts_with(b"diff --git ") => true,
-                        Some(_) => return None,
+                        // A merge, from a git that ends its bare header
+                        // with a blank line (2.47.1 does, 2.56.1 does
+                        // not); the next header is read on its own turn.
+                        Some(n) if n.first() == Some(&0) => false,
+                        Some(d) => {
+                            let patch = d.starts_with(b"diff --git ");
+                            let end = d.is_empty();
+                            lines.next();
+                            if !patch && !(end && lines.peek().is_none()) {
+                                return None;
+                            }
+                            patch
+                        }
                     }
                 }
                 Some(_) => return None,
@@ -2997,6 +3008,20 @@ encoding ISO-8859-1\ngpgsig -----BEGIN-----\n line\n -----END-----\n\nsubject\n\
             parse_line_log(format!("\0{m}\n@@ -1 +1 @@\n").as_bytes()),
             None
         );
+        // An older git (2.47.1, say) ends a merge's bare header
+        // with a blank line: in the middle, twice in a row, and last. Only
+        // a header or the end may follow it.
+        let out = format!(
+            "\0{m}\n\n\0{m}\n\n{}\0{m}\n\n",
+            rec("@@ -1 +1 @@\n-a\n+b\n")
+        );
+        let rows = parse_line_log(out.as_bytes()).unwrap();
+        let ranges: Vec<usize> = rows.iter().map(|r| r.ranges.len()).collect();
+        assert_eq!(ranges, [0, 0, 1, 0]);
+        for bad in ["\n", "stray\n", "@@ -1 +1 @@\n", "\0junk\n"] {
+            let out = format!("\0{m}\n\n{bad}\0{m}\n");
+            assert_eq!(parse_line_log(out.as_bytes()), None, "{bad:?}");
+        }
         // A binary summary closes its own record. An incomplete patch
         // still fails, and a binary summary cannot also have line ranges.
         let bin = rec("Binary files a/f and b/f differ\n");
