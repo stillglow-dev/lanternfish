@@ -214,6 +214,12 @@ impl<'g> Lookup<'g> {
             };
             let same_source = from.is_none_or(|from| match (from, source) {
                 (Asked::Path, _) => e.source == EntrySource::Local,
+                // The address of a folder is none of a registry.
+                (Asked::CratesIo | Asked::Named | Asked::Index(_), _)
+                    if e.source != EntrySource::Registry =>
+                {
+                    false
+                }
                 (Asked::CratesIo, Some(Source::Index(n))) => self.crates_io.contains(n),
                 (Asked::Named, Some(Source::Index(n))) => !self.crates_io.contains(n),
                 (Asked::Index(index), Some(Source::Index(n))) => index == *n,

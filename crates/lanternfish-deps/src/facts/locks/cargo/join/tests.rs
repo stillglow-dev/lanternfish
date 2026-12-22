@@ -926,6 +926,23 @@ fn the_master_branch_equals_none_only_without_a_version_field() {
     }
 }
 
+/// Cargo states no source for a package in a folder. A file that does is not
+/// a reason to take it for one of a registry.
+#[test]
+fn a_folder_is_no_registry() {
+    for spec in [
+        "{ version = \"1\", registry = \"mine\" }",
+        "{ version = \"1\", registry-index = \"file:///x\" }",
+        "\"1\"",
+    ] {
+        let got = state(&format!("a = {spec}"), &["a 1.0.0 path+file:///x"]);
+        assert_eq!(got, STALE, "{spec}");
+    }
+    let index = "{ version = \"1\", registry-index = \"path+file:///x\" }";
+    let got = state(&format!("a = {index}"), &["a 1.0.0 path+file:///x"]);
+    assert_eq!(got, STALE);
+}
+
 #[test]
 fn a_patched_crate_can_come_from_anywhere() {
     let text = lock(&[("app 0.1.0", &["a"]), ("a 1.2.0", &[])]);
