@@ -3,8 +3,8 @@
 //!
 //! Every connection goes through, in order:
 //! 1. the peer check: the other end must be a socket held by a process of
-//!    the user's own account ([`super::peer`]), or the connection is
-//!    closed before a byte is read;
+//!    the user's own account ([`super::peer`]), and the connection must
+//!    still stand after that check, or it is closed before a byte is read;
 //! 2. the protocol: a TLS ClientHello or an HTTP/2 preface is closed with
 //!    nothing written;
 //! 3. the request's bounds (16 KiB of head, 64 headers, HTTP/1.x, no
@@ -404,17 +404,26 @@ fn bind_both() -> Result<Vec<TcpListener>, String> {
     Err(last)
 }
 
-/// A listening socket on `ip:port` with no `SO_REUSEADDR`.
-#[cfg(target_os = "macos")]
+/// A listening socket on `ip:port` with neither `SO_REUSEADDR` nor
+/// `SO_REUSEPORT` (std's `bind` sets the first), so that from the bind on
+/// no other socket can be bound to the same address and port. A port still
+/// in use by an old connection is refused too; [`bind_both`] then takes
+/// another.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn listen(ip: IpAddr, port: u16) -> std::io::Result<TcpListener> {
     use std::os::fd::FromRawFd;
     let fam = match ip {
         IpAddr::V4(_) => libc::AF_INET,
         IpAddr::V6(_) => libc::AF_INET6,
     };
+    // Not passed on to the programs this one starts, as with std's `bind`.
+    #[cfg(target_os = "linux")]
+    let kind = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+    #[cfg(target_os = "macos")]
+    let kind = libc::SOCK_STREAM;
     // SAFETY: socket(2) with constant arguments; the result is checked.
     #[allow(unsafe_code)]
-    let fd = unsafe { libc::socket(fam, libc::SOCK_STREAM, 0) };
+    let fd = unsafe { libc::socket(fam, kind, 0) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -428,7 +437,10 @@ fn listen(ip: IpAddr, port: u16) -> std::io::Result<TcpListener> {
             // SAFETY: sockaddr_in is plain data, valid when all zero.
             #[allow(unsafe_code)]
             let mut sa: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-            sa.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+            #[cfg(target_os = "macos")]
+            {
+                sa.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+            }
             sa.sin_family = libc::AF_INET as libc::sa_family_t;
             sa.sin_port = port.to_be();
             sa.sin_addr.s_addr = u32::from_ne_bytes(a.octets());
@@ -446,7 +458,10 @@ fn listen(ip: IpAddr, port: u16) -> std::io::Result<TcpListener> {
             // SAFETY: sockaddr_in6 is plain data, valid when all zero.
             #[allow(unsafe_code)]
             let mut sa: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
-            sa.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
+            #[cfg(target_os = "macos")]
+            {
+                sa.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
+            }
             sa.sin6_family = libc::AF_INET6 as libc::sa_family_t;
             sa.sin6_port = port.to_be();
             sa.sin6_addr.s6_addr = a.octets();
@@ -473,8 +488,9 @@ fn listen(ip: IpAddr, port: u16) -> std::io::Result<TcpListener> {
     Ok(l)
 }
 
-/// Elsewhere `lfrg open` does not start; this keeps the crate building.
-#[cfg(not(target_os = "macos"))]
+/// Elsewhere `lfrg open` does not start; this keeps the crate building
+/// (std's `bind` may set `SO_REUSEADDR`).
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn listen(ip: IpAddr, port: u16) -> std::io::Result<TcpListener> {
     TcpListener::bind(SocketAddr::new(ip, port))
 }
@@ -1203,6 +1219,28 @@ fn closed_unused(_: &TcpStream) -> bool {
     false
 }
 
+/// Is `s` still connected to `theirs`, so that a lookup that has just
+/// answered for that address answered for the other end of `s`?
+///
+/// A lookup goes by addresses. A client can connect, send and reset, and
+/// another program can connect from the same port before the lookup runs:
+/// its verdict is then about that program, while `s` still holds the first
+/// one's bytes. But a connection's two addresses and ports belong to one
+/// connection at a time: as long as `s` is connected, a new connection
+/// from the same port cannot be established, since its packets reach `s`.
+/// So a second program can be found only once `s` is disconnected, and a
+/// disconnected socket never connects again. Connected after the lookup
+/// therefore means connected during it, however the two are timed. What is
+/// read afterwards comes from `s` alone, so a later change does no harm.
+///
+/// This holds on Linux and macOS alike. In both a reset takes the peer
+/// address away (`getpeername` fails: `ENOTCONN`, on macOS also `EINVAL`),
+/// and a client that only ended its sending side keeps it, so no live
+/// connection is refused here.
+fn still_connected(s: &TcpStream, theirs: SocketAddr) -> bool {
+    s.peer_addr().is_ok_and(|a| a == theirs)
+}
+
 /// One connection, start to end.
 fn connection(sh: &Shared, mut s: TcpStream) {
     let _ = s.set_nonblocking(false);
@@ -1217,6 +1255,11 @@ fn connection(sh: &Shared, mut s: TcpStream) {
             sh.refused_notice();
         }
         let _ = s.shutdown(Shutdown::Both);
+        return;
+    }
+    // The verdict must be about this connection. No warning: it is mostly
+    // a browser that gave up, and whose program it was is not known.
+    if !still_connected(&s, theirs) {
         return;
     }
     let _ = s.set_read_timeout(Some(READ_TIME));
@@ -1263,5 +1306,38 @@ fn connection(sh: &Shared, mut s: TcpStream) {
     }
     if sh.signed_out.load(Ordering::SeqCst) {
         sh.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    /// No other socket can be bound to the listener's port beside it.
+    #[test]
+    fn the_listeners_do_not_share_their_port() {
+        for l in bind_both().unwrap() {
+            for (name, opt) in [
+                ("SO_REUSEADDR", libc::SO_REUSEADDR),
+                ("SO_REUSEPORT", libc::SO_REUSEPORT),
+            ] {
+                let mut on: libc::c_int = -1;
+                let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                // SAFETY: `on` and `len` are valid for writes of the sizes
+                // passed.
+                #[allow(unsafe_code)]
+                let rc = unsafe {
+                    libc::getsockopt(
+                        l.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        opt,
+                        (&mut on as *mut libc::c_int).cast(),
+                        &mut len,
+                    )
+                };
+                assert_eq!((rc, on), (0, 0), "{name} on {l:?}");
+            }
+        }
     }
 }

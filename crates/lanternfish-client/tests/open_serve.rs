@@ -1186,22 +1186,22 @@ fn open_wrong_start_code_leaves_the_link_usable() {
     assert!(r.notices.lock().unwrap().is_empty());
 }
 
-/// A lookup that reports each call, then answers `verdict`.
+/// A lookup that reports each call, then answers what `then` finds.
 #[derive(Debug)]
 struct Reported {
-    verdict: Verdict,
+    then: Arc<dyn PeerLookup>,
     called: Mutex<std::sync::mpsc::Sender<()>>,
     /// Held until the test lets the lookup answer.
     gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
 
 impl PeerLookup for Reported {
-    fn lookup(&self, _: SocketAddr, _: SocketAddr) -> Verdict {
+    fn lookup(&self, ours: SocketAddr, theirs: SocketAddr) -> Verdict {
         let _ = self.called.lock().unwrap().send(());
         if let Some(g) = self.gate.lock().unwrap().as_ref() {
             let _ = g.recv_timeout(Duration::from_secs(10));
         }
-        self.verdict
+        self.then.lookup(ours, theirs)
     }
 }
 
@@ -1211,7 +1211,7 @@ impl PeerLookup for Reported {
 fn open_checks_the_peer_before_reading() {
     let (tx, called) = std::sync::mpsc::channel();
     let look = Arc::new(Reported {
-        verdict: Verdict::One(1),
+        then: Arc::new(Fixed(Verdict::One(1))),
         called: Mutex::new(tx),
         gate: Mutex::new(None),
     });
@@ -1238,7 +1238,7 @@ fn open_reports_only_refusals_of_open_connections() {
     let (tx, called) = std::sync::mpsc::channel();
     let (open_gate, gate) = std::sync::mpsc::channel();
     let look = Arc::new(Reported {
-        verdict: Verdict::None,
+        then: Arc::new(Fixed(Verdict::None)),
         called: Mutex::new(tx),
         gate: Mutex::new(Some(gate)),
     });
@@ -1269,7 +1269,7 @@ fn open_reports_a_refused_connection_that_sent_bytes() {
     let (tx, called) = std::sync::mpsc::channel();
     let (open_gate, gate) = std::sync::mpsc::channel();
     let look = Arc::new(Reported {
-        verdict: Verdict::None,
+        then: Arc::new(Fixed(Verdict::None)),
         called: Mutex::new(tx),
         gate: Mutex::new(Some(gate)),
     });
@@ -1285,6 +1285,86 @@ fn open_reports_a_refused_connection_that_sent_bytes() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(*r.notices.lock().unwrap(), vec![Notice::Refused]);
+}
+
+/// A client on 127.0.0.1 whose own port is `from` (0: any). Dropped, it
+/// resets the connection, so its port is free at once.
+fn resetting_client(from: u16, to: u16) -> std::io::Result<TcpStream> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        let s = tokio::net::TcpSocket::new_v4()?;
+        s.bind(SocketAddr::from(([127, 0, 0, 1], from)))?;
+        let s = s.connect(SocketAddr::from(([127, 0, 0, 1], to))).await?;
+        s.set_zero_linger()?;
+        s.into_std()
+    })
+}
+
+/// `first` connects and sends the start link, and resets; this process
+/// then connects from the same port, and only then does the first
+/// connection's lookup run. It finds the second client, which is the
+/// user's: what the first one sent must not be read for it.
+fn a_replaced_client_is_refused(first: impl FnOnce(u16) -> TcpStream) {
+    let (tx, called) = std::sync::mpsc::channel();
+    let (open_gate, gate) = std::sync::mpsc::channel();
+    let look = Arc::new(Reported {
+        then: lookup(),
+        called: Mutex::new(tx),
+        gate: Mutex::new(Some(gate)),
+    });
+    let r = run_with(look, |_| Ok(page(200, "x")));
+    let mut a = first(r.port);
+    let from = a.local_addr().unwrap();
+    called.recv_timeout(Duration::from_secs(5)).unwrap();
+    let target = start_target(&r);
+    write!(a, "GET {target} HTTP/1.1\r\nhost: {}\r\n\r\n", r.host()).unwrap();
+    drop(a);
+    std::thread::sleep(Duration::from_millis(200));
+    let b = resetting_client(from.port(), r.port).unwrap();
+    // The lookup that now runs answers for `b`.
+    let ours = SocketAddr::from(([127, 0, 0, 1], r.port));
+    assert!(matches!(lookup().lookup(ours, from), Verdict::One(_)));
+    drop(open_gate);
+    std::thread::sleep(Duration::from_millis(500));
+    // The start link was not used: it still works.
+    let a = parse(send(
+        &r,
+        format!("GET {target} HTTP/1.1\r\nhost: {}\r\n\r\n", r.host()).as_bytes(),
+    ));
+    assert_eq!(a.status, 303, "the first client's request was served");
+    drop(b);
+}
+
+#[test]
+fn open_refuses_a_client_replaced_before_the_lookup() {
+    a_replaced_client_is_refused(|to| resetting_client(0, to).unwrap());
+}
+
+/// The same with a first client of another account.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs root, to connect as another user; run with --ignored"]
+fn open_refuses_another_users_client_replaced_by_the_users() {
+    const OTHER: libc::uid_t = 54321;
+    a_replaced_client_is_refused(|to| {
+        // The system call, unlike the libc function, changes this one
+        // thread only; it ends with the closure.
+        let a = std::thread::spawn(move || {
+            // SAFETY: setresuid(2) takes three integers; -1 keeps an id.
+            #[allow(unsafe_code)]
+            let rc = unsafe { libc::syscall(libc::SYS_setresuid, -1, OTHER, -1) };
+            assert_eq!(rc, 0, "only root can connect as another user");
+            resetting_client(0, to).unwrap()
+        })
+        .join()
+        .unwrap();
+        // It is the other account's: the lookup refuses it.
+        let (ours, theirs) = (a.peer_addr().unwrap(), a.local_addr().unwrap());
+        assert_eq!(lookup().lookup(ours, theirs), Verdict::None);
+        a
+    });
 }
 
 /// After its answer a connection keeps reading what the client still
