@@ -48,6 +48,7 @@ impl Stop {
             &hook,
             format!(
                 "#!/bin/sh\nH='{}'\nM='{}'\n\
+                 [ \"$1\" = aborted ] && [ -e \"$H/aborted\" ] && . \"$H/aborted\"\n\
                  [ \"$1\" = prepared ] && [ -e \"$H/armed\" ] || exit 0\n\
                  mv \"$H/armed\" \"$H/run\"\n: >\"$H/reached\"\n. \"$H/run\"\nexec sleep 60\n",
                 dir.display(),
@@ -68,7 +69,9 @@ impl Stop {
     }
 
     /// The next ref transaction stops, after running `script` (`$M`: the
-    /// mirror, `$H`: a directory of the test, `$PPID`: git, the leader).
+    /// mirror, `$H`: a directory of the test, `$PPID`: git, the leader). A
+    /// script it writes to `$H/aborted` runs when git has given the
+    /// transaction up and let its locks go.
     pub(crate) fn arm(&self, script: &str) {
         let _ = std::fs::remove_file(self.dir.join("reached"));
         std::fs::write(self.dir.join("armed.new"), format!("{script}\n")).unwrap();
@@ -343,6 +346,22 @@ fn a_live_helper_of_a_git_killed_by_something_else_keeps_its_files() {
         x.stop.left(),
         ["objects/pack/tmp_pack_Hook01", "refs/heads/main.lock"]
     );
+}
+
+/// Git gives up by itself and lets its lock go; another process takes it
+/// before our cleanup. It stays, but the fetch's object files go.
+#[test]
+fn a_git_that_failed_by_itself_left_no_lock_of_its_own() {
+    let x = Fix::new();
+    x.r.advance(MAIN);
+    let _l = x.f.lock(&x.m).unwrap();
+    x.stop.arm(
+        r#": >"$M/objects/pack/tmp_pack_Hook01"
+        echo 'set -C; : >"$M/refs/heads/main.lock"' >"$H/aborted"; exit 1"#,
+    );
+    let e = x.fetch(&[MAIN]).unwrap_err();
+    assert!(x.stop.reached(), "{e}");
+    assert_eq!(x.stop.left(), ["refs/heads/main.lock"]);
 }
 
 /// A second process (the git of an earlier run that crashed) locks the very
