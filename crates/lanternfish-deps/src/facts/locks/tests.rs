@@ -540,9 +540,47 @@ fn uses(module: u32, state: StartsState, starts: &[u32]) -> LockModule {
     }
 }
 
-fn finished(mut locks: Vec<LockOccurrence>) -> Vec<LockOccurrence> {
-    finish_occurrences(&mut locks, &LockCaps::DEFAULT);
-    locks
+fn finished(locks: Vec<LockOccurrence>) -> Vec<LockOccurrence> {
+    finish_occurrences(locks, &LockCaps::DEFAULT)
+        .as_slice()
+        .to_vec()
+}
+
+#[test]
+fn loose_rows_of_a_snapshot_are_capped_in_path_order() {
+    let at = |path: &str, rows: u32| {
+        let mut o = occurrence(graph(3, vec![edge(1, 0)]));
+        o.path = path.into();
+        o.loose = (0..rows)
+            .map(|entry| LockLoose { entry, group: 0 })
+            .collect();
+        o
+    };
+    let caps = LockCaps {
+        loose: 3,
+        snapshot_loose: 4,
+        ..LockCaps::DEFAULT
+    };
+    let locks = finish_occurrences(vec![at("c", 2), at("b", 3), at("a", 2)], &caps);
+    let got: Vec<_> = locks
+        .as_slice()
+        .iter()
+        .map(|l| (l.path.as_str(), l.loose.len(), l.status.edges_reason()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("a", 2, None),
+            ("b", 0, Some(LockReason::LooseCap)),
+            ("c", 2, None),
+        ]
+    );
+    assert!(
+        locks
+            .as_slice()
+            .iter()
+            .all(|l| l.status.entries_state() == LockState::Read)
+    );
 }
 
 /// Two aliases of one package lead to the same entry.
@@ -661,7 +699,8 @@ fn finished_occurrences_can_all_be_inserted() {
     let conn = Connection::open_in_memory().expect("db");
     conn.execute_batch(crate::facts::store::BF_SCHEMA)
         .expect("schema");
-    for (id, l) in finished(vec![b, a.clone(), a]).iter().enumerate() {
+    let locks: FinishedLocks = finish_occurrences(vec![b, a.clone(), a], &LockCaps::DEFAULT);
+    for (id, l) in locks.as_slice().iter().enumerate() {
         let id = id as i64;
         conn.execute(
             "INSERT INTO bf_lockfile(id, snapshot_id, path, format, blob_oid, entries_state,
