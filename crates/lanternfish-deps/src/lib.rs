@@ -47,9 +47,12 @@ pub use model::{
     PublishedForm, PublishedHow, Resolution, Scope, Severity, SnapshotId, name_error,
 };
 pub use parser::{
-    EcosystemParser, FileKind, FileRequest, Gitlink, Limits, ParseInput, ParseOutput, ParserGroup,
-    SourceFile, classify_role, select_files,
+    EcosystemParser, FileKind, FileRequest, Gitlink, Limits, NeverIndexContent, ParseInput,
+    ParseOutput, ParserGroup, Selection, SourceFile, classify_role, select_files,
 };
+
+use facts::locks::{LockCaps, LockContent, LockReason};
+use facts::store::LockSink;
 
 /// One instance of every parser group, in a fixed order.
 pub fn default_parsers() -> Vec<Box<dyn EcosystemParser>> {
@@ -81,6 +84,87 @@ pub struct SnapshotResult {
     /// Build-fact input (design build-facts §7, phase 1.5), resolved
     /// corpus-wide when the graph is written.
     pub facts: facts::FactsInput,
+}
+
+/// What an extraction is told beside the manifest.
+#[derive(Debug, Clone, Default)]
+pub struct ExtractOptions {
+    /// Caps on files.
+    pub limits: Limits,
+    /// Caps on lockfile graphs.
+    pub lock_caps: LockCaps,
+    /// Lockfiles that must not be read.
+    pub never_index_content: NeverIndexContent,
+}
+
+impl ExtractOptions {
+    fn with_limits(limits: &Limits) -> Self {
+        ExtractOptions {
+            limits: *limits,
+            ..ExtractOptions::default()
+        }
+    }
+}
+
+/// Make the lockfiles in a parser group's output exactly those it was
+/// given: one that no reader took is not read, and an occurrence that names
+/// another file or blob does not count.
+fn own_locks(files: &[SourceFile], out: &mut ParseOutput) {
+    let mut given: HashMap<&str, (&SourceFile, facts::locks::LockFormat, LockReason)> = files
+        .iter()
+        .filter_map(|f| {
+            let (format, why) = parser::lock_format(&f.path)?;
+            Some((f.path.as_str(), (f, format, why)))
+        })
+        .collect();
+    out.locks.retain(|l| {
+        given
+            .get(l.path.as_str())
+            .is_some_and(|(f, format, _)| f.blob_oid == l.blob_oid && *format == l.format)
+    });
+    for l in &out.locks {
+        given.remove(l.path.as_str());
+    }
+    let mut unread: Vec<_> = given
+        .into_values()
+        .filter_map(|(f, _, why)| parser::unread_lock(&f.path, &f.blob_oid, why))
+        .collect();
+    unread.sort_by(|a, b| a.path.cmp(&b.path));
+    out.locks.extend(unread);
+}
+
+/// Move the graphs of a parser group's output into the database. Without a
+/// sink they stay in memory, which is fine for a small corpus.
+fn store_locks(out: &mut ParseOutput, sink: Option<&mut LockSink<'_>>) -> Result<()> {
+    let Some(sink) = sink else { return Ok(()) };
+    for l in &mut out.locks {
+        if let LockContent::Graph(g) = &l.content {
+            l.content = sink.store(&l.blob_oid, g)?;
+        }
+    }
+    Ok(())
+}
+
+/// Take a parser group's lockfiles out of what is left of the snapshot's
+/// edge budget, in path order. Each counts in full, whether or not its
+/// content was stored before: the budget must not depend on what other
+/// snapshots hold. One that does not fit is not read here and uses up
+/// nothing. `out` is this snapshot's own copy, never the cached one.
+fn charge_edges(out: &mut ParseOutput, left: &mut u64) {
+    let mut order: Vec<usize> = (0..out.locks.len()).collect();
+    order.sort_by(|a, b| out.locks[*a].path.cmp(&out.locks[*b].path));
+    for i in order {
+        let l = &mut out.locks[i];
+        let edges = match &l.content {
+            LockContent::NotRead => 0,
+            LockContent::Graph(g) => g.edges.len() as u64,
+            LockContent::Stored { edges, .. } => *edges,
+        };
+        match left.checked_sub(edges) {
+            Some(rest) => *left = rest,
+            None => l.drop_content(LockReason::SnapshotBudget),
+        }
+    }
 }
 
 /// Read the files only the facts pass wants ([`facts::extra_paths`]);
@@ -150,13 +234,14 @@ pub(crate) fn snapshot_from_files(snapshot: &SnapshotId, spec: &[(&str, &str)]) 
             .collect();
         files.sort_by(|a, b| a.path.cmp(&b.path));
         files_read.insert(parser.group(), files.len());
-        let out = parser.parse(&ParseInput {
+        let mut out = parser.parse(&ParseInput {
             snapshot,
             files: &files,
             gitlinks: &[],
             superproject_url: "https://example.test/x.git",
             limits: &limits,
         });
+        own_locks(&files, &mut out);
         if parser.group() == ParserGroup::Jvm {
             jvm_files.extend(files.iter().cloned());
         }
@@ -177,6 +262,13 @@ pub(crate) fn snapshot_from_files(snapshot: &SnapshotId, spec: &[(&str, &str)]) 
             eco.extend(eco_piece(&files, extras, &out));
         }
         output.extend(out);
+    }
+    for (p, t) in spec {
+        if let Some((_, why)) = parser::lock_format(p)
+            && !output.locks.iter().any(|l| l.path == *p)
+        {
+            output.locks.extend(parser::unread_lock(p, &oid(p, t), why));
+        }
     }
     let mut facts = facts_input(snapshot, &jvm_files, Vec::new(), &limits);
     let pairs: Vec<(String, String)> = spec
@@ -240,6 +332,23 @@ pub fn extract_snapshot(
     parsers: &[&dyn EcosystemParser],
     limits: &Limits,
 ) -> Result<SnapshotResult> {
+    extract_fresh(
+        repo,
+        rf,
+        parsers,
+        &ExtractOptions::with_limits(limits),
+        None,
+    )
+}
+
+fn extract_fresh(
+    repo: &RepoEntry,
+    rf: &RefEntry,
+    parsers: &[&dyn EcosystemParser],
+    opts: &ExtractOptions,
+    mut sink: Option<&mut LockSink<'_>>,
+) -> Result<SnapshotResult> {
+    let limits = &opts.limits;
     let snapshot = SnapshotId {
         repo_id: repo.repo_id.clone(),
         ref_name: rf.name.clone(),
@@ -250,7 +359,11 @@ pub fn extract_snapshot(
     let entries = git
         .ls_tree(&rf.root_tree)
         .with_context(|| format!("ls-tree {} {}", repo.repo_id, rf.root_tree))?;
-    let (selected, mut diagnostics) = select_files(&entries, parsers, limits);
+    let Selection {
+        selected,
+        mut diagnostics,
+        mut locks,
+    } = select_files(&entries, parsers, limits, &opts.never_index_content);
     let links = parser::gitlinks(&entries);
 
     let mut per_parser: Vec<Vec<SourceFile>> = vec![Vec::new(); parsers.len()];
@@ -266,6 +379,12 @@ pub fn extract_snapshot(
                         || bytes_read.saturating_add(bytes.len() as u64)
                             > limits.max_snapshot_bytes =>
                 {
+                    let why = if bytes.len() as u64 > limits.cap(sel.kind) {
+                        LockReason::SizeCap
+                    } else {
+                        LockReason::SnapshotBudget
+                    };
+                    locks.extend(parser::unread_lock(&sel.path, &sel.blob_oid, why));
                     diagnostics.push(Diagnostic {
                         provenance: Provenance {
                             path: sel.path,
@@ -293,16 +412,23 @@ pub fn extract_snapshot(
                         bytes,
                     })
                 }
-                None => diagnostics.push(Diagnostic {
-                    provenance: Provenance {
-                        path: sel.path,
-                        line: None,
-                        blob_oid: sel.blob_oid,
-                    },
-                    severity: Severity::Warn,
-                    code: DiagCode::MissingBlob,
-                    message: "blob listed in the tree is missing from the mirror".into(),
-                }),
+                None => {
+                    locks.extend(parser::unread_lock(
+                        &sel.path,
+                        &sel.blob_oid,
+                        LockReason::MissingBlob,
+                    ));
+                    diagnostics.push(Diagnostic {
+                        provenance: Provenance {
+                            path: sel.path,
+                            line: None,
+                            blob_oid: sel.blob_oid,
+                        },
+                        severity: Severity::Warn,
+                        code: DiagCode::MissingBlob,
+                        message: "blob listed in the tree is missing from the mirror".into(),
+                    });
+                }
             }
         }
     }
@@ -315,22 +441,28 @@ pub fn extract_snapshot(
         .collect();
     let extras = read_fact_extras(&git, &facts::extra_paths(&entries, limits), limits)?;
     let mut facts = facts_input(&snapshot, &jvm_files, extras, limits);
-    let eco_extras = facts::eco::extra_paths(&entries, limits);
+    let (eco_extras, excluded) =
+        facts::eco::extra_paths(&entries, limits, &opts.never_index_content);
+    diagnostics.extend(excluded);
+    let mut edges_left = opts.lock_caps.snapshot_edges as u64;
 
     let mut output = ParseOutput {
         diagnostics,
+        locks,
         ..ParseOutput::default()
     };
     let mut files_read = BTreeMap::new();
     for (parser, files) in parsers.iter().zip(per_parser) {
         files_read.insert(parser.group(), files.len());
-        let out = parser.parse(&ParseInput {
+        let mut out = parser.parse(&ParseInput {
             snapshot: &snapshot,
             files: &files,
             gitlinks: &links,
             superproject_url: &repo.clone_url,
             limits,
         });
+        own_locks(&files, &mut out);
+        store_locks(&mut out, sink.as_deref_mut())?;
         if eco_group(parser.group()) {
             let ex = if parser.group() == ParserGroup::GoCargo {
                 read_fact_extras(&git, &eco_extras, limits)?
@@ -339,6 +471,7 @@ pub fn extract_snapshot(
             };
             facts.eco.extend(eco_piece(&files, ex, &out));
         }
+        charge_edges(&mut out, &mut edges_left);
         output.extend(out);
     }
     facts.eco.unparsed = facts::eco::unparsed_locks(&entries);
@@ -445,6 +578,25 @@ pub fn extract_snapshot_cached(
     limits: &Limits,
     cache: &mut ExtractCache,
 ) -> Result<SnapshotResult> {
+    extract_cached(
+        repo,
+        rf,
+        parsers,
+        &ExtractOptions::with_limits(limits),
+        cache,
+        None,
+    )
+}
+
+fn extract_cached(
+    repo: &RepoEntry,
+    rf: &RefEntry,
+    parsers: &[&dyn EcosystemParser],
+    opts: &ExtractOptions,
+    cache: &mut ExtractCache,
+    mut sink: Option<&mut LockSink<'_>>,
+) -> Result<SnapshotResult> {
+    let limits = &opts.limits;
     cache.stats.snapshots += 1;
     let snapshot = SnapshotId {
         repo_id: repo.repo_id.clone(),
@@ -456,7 +608,14 @@ pub fn extract_snapshot_cached(
     let entries = git
         .ls_tree(&rf.root_tree)
         .with_context(|| format!("ls-tree {} {}", repo.repo_id, rf.root_tree))?;
-    let (selected, mut diagnostics) = select_files(&entries, parsers, limits);
+    let Selection {
+        selected,
+        mut diagnostics,
+        mut locks,
+    } = select_files(&entries, parsers, limits, &opts.never_index_content);
+    let (eco_extras, excluded) =
+        facts::eco::extra_paths(&entries, limits, &opts.never_index_content);
+    diagnostics.extend(excluded);
     let links = parser::gitlinks(&entries);
     let size_of: HashMap<&str, u64> = entries
         .iter()
@@ -473,6 +632,12 @@ pub fn extract_snapshot_cached(
         if size > limits.cap(sel.kind)
             || bytes_read.saturating_add(size) > limits.max_snapshot_bytes
         {
+            let why = if size > limits.cap(sel.kind) {
+                LockReason::SizeCap
+            } else {
+                LockReason::SnapshotBudget
+            };
+            locks.extend(parser::unread_lock(&sel.path, &sel.blob_oid, why));
             diagnostics.push(Diagnostic {
                 provenance: Provenance {
                     path: sel.path.clone(),
@@ -497,12 +662,13 @@ pub fn extract_snapshot_cached(
 
     let mut output = ParseOutput {
         diagnostics,
+        locks,
         ..ParseOutput::default()
     };
     let mut files_read = BTreeMap::new();
     let mut reader = None;
     let extras = facts::extra_paths(&entries, limits);
-    let eco_extras = facts::eco::extra_paths(&entries, limits);
+    let mut edges_left = opts.lock_caps.snapshot_edges as u64;
     let mut facts: Option<facts::FactsInput> = None;
     let mut eco = facts::eco::EcoInput::default();
     for (pi, parser) in parsers.iter().enumerate() {
@@ -551,7 +717,9 @@ pub fn extract_snapshot_cached(
         }
         let need_facts = jvm && facts.is_none();
         if let (Some(out), false, false) = (cache.parses.get(&key), need_facts, need_eco) {
-            output.extend(out.clone());
+            let mut out = out.clone();
+            charge_edges(&mut out, &mut edges_left);
+            output.extend(out);
             continue;
         }
         let mut sources = Vec::with_capacity(files.len());
@@ -574,7 +742,7 @@ pub fn extract_snapshot_cached(
                     });
                 }
                 // Missing, or not the listed size: the plain path decides.
-                _ => return extract_snapshot(repo, rf, parsers, limits),
+                _ => return extract_fresh(repo, rf, parsers, opts, sink),
             }
         }
         if let (true, Some(fk)) = (need_facts, fkey) {
@@ -595,7 +763,9 @@ pub fn extract_snapshot_cached(
                     cache.eco.insert(ek, piece.clone());
                     eco.extend(piece);
                 }
-                output.extend(out.clone());
+                let mut out = out.clone();
+                charge_edges(&mut out, &mut edges_left);
+                output.extend(out);
                 continue;
             }
         }
@@ -610,19 +780,23 @@ pub fn extract_snapshot_cached(
             }
         }
         // The cache key is per repo, so the superproject URL is fixed for it.
-        let out = parser.parse(&ParseInput {
+        let mut out = parser.parse(&ParseInput {
             snapshot: &snapshot,
             files: &sources,
             gitlinks: &links,
             superproject_url: &repo.clone_url,
             limits,
         });
+        own_locks(&sources, &mut out);
+        // Before the cache copies it: a graph must not be held per input.
+        store_locks(&mut out, sink.as_deref_mut())?;
         if let (true, Some(ek)) = (need_eco, ekey) {
             let piece = eco_piece(&sources, eco_ex, &out);
             cache.eco.insert(ek, piece.clone());
             eco.extend(piece);
         }
         cache.parses.insert(key, out.clone());
+        charge_edges(&mut out, &mut edges_left);
         output.extend(out);
     }
     let mut facts = facts.unwrap_or_else(|| facts::FactsInput::empty(&snapshot));
@@ -636,7 +810,7 @@ pub fn extract_snapshot_cached(
         facts,
     };
     if cache.verify_every > 0 && cache.stats.snapshots % cache.verify_every == 0 {
-        let fresh = extract_snapshot(repo, rf, parsers, limits)?;
+        let fresh = extract_fresh(repo, rf, parsers, opts, sink)?;
         anyhow::ensure!(
             fresh.output == result.output
                 && fresh.facts == result.facts
@@ -891,7 +1065,24 @@ pub fn extract_corpus_with(
     only: &[String],
     parsers: &[&dyn EcosystemParser],
     limits: &Limits,
+    all_refs: Option<&mut ExtractCache>,
+    progress: impl FnMut(&str),
+) -> Result<Corpus> {
+    let opts = ExtractOptions::with_limits(limits);
+    extract_corpus_into(manifest, only, parsers, &opts, all_refs, None, progress)
+}
+
+/// [`extract_corpus_with`], told more and with lockfile graphs handed to
+/// `locks` as they are read. The corpus then belongs to that
+/// [`store::GraphWriter`]. Without `locks` it holds every graph itself,
+/// once per snapshot: only for small corpora.
+pub fn extract_corpus_into(
+    manifest: &Manifest,
+    only: &[String],
+    parsers: &[&dyn EcosystemParser],
+    opts: &ExtractOptions,
     mut all_refs: Option<&mut ExtractCache>,
+    mut locks: Option<&mut LockSink<'_>>,
     mut progress: impl FnMut(&str),
 ) -> Result<Corpus> {
     let mut corpus = Corpus::default();
@@ -917,15 +1108,15 @@ pub fn extract_corpus_with(
         }
         corpus.repos.push(meta);
         match all_refs.as_deref_mut() {
-            None => corpus
-                .snapshots
-                .push(extract_snapshot(repo, rf, parsers, limits)?),
+            None => {
+                let s = extract_fresh(repo, rf, parsers, opts, locks.as_deref_mut())?;
+                corpus.snapshots.push(s);
+            }
             Some(cache) => {
                 let rest = repo.refs.iter().filter(|r| r.name != rf.name);
                 for r in std::iter::once(rf).chain(rest) {
-                    corpus
-                        .snapshots
-                        .push(extract_snapshot_cached(repo, r, parsers, limits, cache)?);
+                    let s = extract_cached(repo, r, parsers, opts, cache, locks.as_deref_mut())?;
+                    corpus.snapshots.push(s);
                 }
             }
         }

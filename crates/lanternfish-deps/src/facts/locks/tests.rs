@@ -951,9 +951,8 @@ fn a_graph_has_the_lock_tables_and_they_are_empty() {
             .expect("count");
         assert_eq!(n, 0, "{table}");
     }
-    // Nothing fills the tables yet, so the graph must not say that they
-    // answer anything.
-    assert!(!crate::facts::store::has_lock_facts(&conn));
+    // Empty because the corpus is: a build that fills them says so.
+    assert!(crate::facts::store::has_lock_facts(&conn));
 }
 
 /// A lookup by name alone would do work in proportion to lockfiles the
