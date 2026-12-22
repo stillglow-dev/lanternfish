@@ -3990,8 +3990,10 @@ fn note_unread(
     g: &Gradle<'_>,
     reach: &HashMap<&str, gradle_reach::Reach>,
     logic: &[LogicSource],
+    symlinks: &[String],
     out: &mut Out<'_>,
 ) {
+    let symlinks: HashSet<&str> = symlinks.iter().map(String::as_str).collect();
     use crate::model::not_in_full;
     // A script's own code, or what it applies.
     let own = |s: usize| -> Option<(u32, &'static str)> {
@@ -4012,9 +4014,23 @@ fn note_unread(
             );
         }
     };
-    for &s in g.settings.values() {
+    for (root, &s) in &g.settings {
         if let Some((line, msg)) = own(s) {
             note(s, Some(line), msg);
+        }
+        // `include(":a")`, where `a` is a link.
+        let linked = g.settings_facts(root).and_then(|f| {
+            f.includes.iter().find(|(path, _)| {
+                let moved = f.project_dirs.iter().find(|(p, _)| p == path);
+                let dir = moved.map_or_else(
+                    || path.trim_start_matches(':').replace(':', "/"),
+                    |(_, d)| d.clone(),
+                );
+                join(root, &dir).is_some_and(|d| symlinks.contains(d.as_str()))
+            })
+        });
+        if let Some((_, line)) = linked {
+            note(s, Some(*line), not_in_full::LINK);
         }
     }
     // Included builds that make plugins and whose sources are not read,
@@ -4053,6 +4069,9 @@ fn note_unread(
         .filter(|u| u.version.is_some())
         .filter_map(|u| u.id.as_deref())
         .collect();
+    // By build root: the names of its build logic that may add dependencies,
+    // and whether it includes one that was not read.
+    let mut usable: HashMap<&str, (HashSet<String>, bool)> = HashMap::new();
     for p in &g.projects {
         if let Some((line, msg)) = own(p.script) {
             note(p.script, Some(line), msg);
@@ -4063,28 +4082,26 @@ fn note_unread(
             note(p.script, None, not_in_full::CODE);
             continue;
         }
-        let includes: Vec<String> = g
-            .settings_facts(&p.root)
-            .map(|f| {
-                f.include_builds
-                    .iter()
-                    .filter_map(|b| join(&p.root, b))
-                    .collect()
-            })
-            .unwrap_or_default();
-        // The build logic that this project can use. It does not use itself.
-        let serves = |dir: &str| {
-            !under(&p.dir, logic_dir(dir).unwrap_or(dir))
-                && (under(dir, &p.root) || includes.iter().any(|i| under(dir, i)))
-        };
-        let mut mine: HashSet<String> = HashSet::new();
-        for (_, n) in names.iter().filter(|(d, _)| serves(d)) {
-            mine.extend(n.iter().cloned());
+        // The build logic does not use itself.
+        if logic_dir(&p.dir).is_some() || logic.iter().any(|l| under(&p.dir, &l.dir)) {
+            continue;
         }
-        let hidden = unread
-            .iter()
-            .any(|d| includes.contains(d) && !under(&p.dir, d));
-        if mine.is_empty() && !hidden {
+        let (mine, hidden) = usable.entry(p.root.as_str()).or_insert_with(|| {
+            let includes: Vec<String> = g
+                .settings_facts(&p.root)
+                .into_iter()
+                .flat_map(|f| &f.include_builds)
+                .filter_map(|b| join(&p.root, b))
+                .collect();
+            let serves = |dir: &str| under(dir, &p.root) || includes.iter().any(|i| under(dir, i));
+            let mine = names
+                .iter()
+                .filter(|(d, _)| serves(d))
+                .flat_map(|(_, n)| n.iter().cloned())
+                .collect();
+            (mine, unread.iter().any(|d| includes.contains(d)))
+        });
+        if (mine.is_empty() && !*hidden) || unread.iter().any(|d| under(&p.dir, d)) {
             continue;
         }
         let scripts = || {
@@ -4099,7 +4116,7 @@ fn note_unread(
         });
         let mentions = scripts().any(|s| {
             let kotlin = s.file.path.ends_with(".kts");
-            gradle_reach::mentions(s.text, kotlin, g.limits.max_nesting, &mine)
+            gradle_reach::mentions(s.text, kotlin, g.limits.max_nesting, mine)
         });
         if plugin || mentions {
             note(p.script, None, not_in_full::CODE);
@@ -4322,7 +4339,7 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
     }
 
     g.index_projects();
-    note_unread(&g, &reach, &logic, out);
+    note_unread(&g, &reach, &logic, input.symlinks, out);
 
     // Modules.
     for i in 0..g.projects.len() {

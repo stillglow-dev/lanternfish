@@ -25,6 +25,7 @@ pub(crate) mod xml;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+pub(crate) use maven::build_classpath;
 pub use maven::{ParentRef, PomIndex, PomModel, RawDep, parse_pom};
 
 use crate::model::{

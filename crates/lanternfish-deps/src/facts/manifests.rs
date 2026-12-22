@@ -28,12 +28,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 
+use super::Role;
 use super::indirect::{
     Query, ecosystem_of, home, is_folder, is_lockfile, is_module_file, read_notes, refs_of,
 };
-use crate::model::{Ecosystem, ModuleRole, not_in_full};
+use crate::model::{Coordinate, Ecosystem, ModuleRole, not_in_full};
 use crate::parser::{basename, classify_role};
-use crate::python_dotnet::{DYNAMIC_DEPENDENCIES, is_requirements};
+use crate::python_dotnet::{DYNAMIC_DEPENDENCIES, NO_PYTHON_NAME, NO_SETUP_CALL, is_requirements};
 use crate::query::Visible;
 
 /// The manifests that were not read in full.
@@ -159,6 +160,137 @@ pub fn computed(
         }
         Ok(out)
     })
+}
+
+/// The manifests that `vis` sees and any of `queries` covers whose project
+/// has a name that only the build knows: what it publishes has no row.
+pub fn unnamed(conn: &Connection, queries: &[Query<'_>], vis: &Visible) -> Result<UnreadManifests> {
+    let mut st = conn.prepare_cached(
+        "SELECT path FROM diagnostic WHERE snapshot_id = ?1 AND message IN (?2, ?3)",
+    )?;
+    scan(conn, queries, vis, declares, |sid, _| {
+        Ok(st
+            .query_map(params![sid, NO_PYTHON_NAME, NO_SETUP_CALL], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    })
+}
+
+/// The POMs that `vis` sees and any of `queries` covers whose `<parent>` is
+/// in no snapshot `vis` sees: the dependencies it hands down have no row.
+///
+/// A parent that only a hidden snapshot publishes counts like one that is
+/// nowhere: whether it is published is asked of the visible refs alone, and
+/// never read from how the row resolved.
+pub fn parents(conn: &Connection, queries: &[Query<'_>], vis: &Visible) -> Result<UnreadManifests> {
+    // The parser notes the line of a `<parent>` that leaves the snapshot.
+    // Its own children repeat the note, at a line of their own file that is
+    // no such row.
+    let mut rows = conn.prepare_cached(
+        "SELECT DISTINCT d.path, d.name FROM dependency d
+           JOIN module m ON m.id = d.module_id
+          WHERE d.snapshot_id = ?1 AND d.ecosystem = 'maven' AND d.scope = 'import'
+            AND m.build_system = 'maven' AND d.res_kind != 'internal-resolved'
+            AND EXISTS (SELECT 1 FROM diagnostic g
+                         WHERE g.snapshot_id = d.snapshot_id AND g.code = 'external-parent'
+                           AND g.path = d.path AND g.line = d.line)",
+    )?;
+    let mut publishers = conn.prepare_cached(
+        "SELECT s.repo_id, s.ref_name FROM publication p JOIN snapshot s ON s.id = p.snapshot_id
+          WHERE p.ecosystem = 'maven' AND p.name = ?1",
+    )?;
+    scan(conn, queries, vis, declares, |sid, queries| {
+        let mut out = BTreeSet::new();
+        let maven = Some(Ecosystem::Maven);
+        if !queries
+            .iter()
+            .any(|q| q.ecosystem.is_none() || q.ecosystem == maven)
+        {
+            return Ok(out);
+        }
+        for r in rows.query_map(params![sid], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))? {
+            let (path, name) = r?;
+            let mut known = false;
+            for p in publishers.query_map(params![name], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })? {
+                let (repo, rf) = p?;
+                known |= vis.sees_ref(&repo, &rf);
+            }
+            if !known {
+                out.insert(path);
+            }
+        }
+        Ok(out)
+    })
+}
+
+/// The files of `(repo, ref_name)` with a declaration that has a row and no
+/// build fact, of the modules `q` covers and, with one, of `coordinate`.
+///
+/// Left out: a project of the same repository, a row without a usable name
+/// ([`computed`] has it) and, unless `coordinate` is that package, what is
+/// no part of a module's classpath: the parent and the imported BOMs of a
+/// POM, and the marker of a Gradle plugin.
+///
+/// Only facts that the snapshot's own files declare are looked at. Another
+/// fact for the same package can come from a publisher the caller does not
+/// see.
+pub fn without_fact(
+    conn: &Connection,
+    (repo, ref_name): (&str, &str),
+    q: &Query<'_>,
+    coordinate: Option<&Coordinate>,
+    vis: &Visible,
+) -> Result<UnreadManifests> {
+    let mut out = UnreadManifests::default();
+    if !vis.sees_ref(repo, ref_name) || !super::store::has_build_facts(conn) {
+        return Ok(out);
+    }
+    let mut st = conn.prepare_cached(
+        "SELECT DISTINCT d.path, d.ecosystem, m.manifest_path, m.path, m.role FROM dependency d
+           JOIN module m ON m.id = d.module_id
+           JOIN snapshot s ON s.id = d.snapshot_id
+          WHERE s.repo_id = ?1 AND s.ref_name = ?2
+            AND (?3 IS NULL OR d.ecosystem = ?3) AND (?4 IS NULL OR d.name = ?4)
+            AND d.ecosystem != 'git-submodule' AND d.source NOT IN ('locked', 'indirect')
+            AND d.res_kind NOT IN ('internal-resolved', 'unresolved')
+            AND (?4 IS NOT NULL
+                 OR NOT (d.ecosystem = 'maven'
+                         AND ((d.scope = 'import' AND m.build_system = 'maven')
+                              OR d.name LIKE '%.gradle.plugin')))
+            AND NOT EXISTS (SELECT 1 FROM bf_fact f
+                             WHERE f.module_id = d.module_id AND f.ecosystem = d.ecosystem
+                               AND f.name = d.name AND f.role = ?5
+                               AND f.decl_repo = ?1 AND f.decl_ref = ?2)",
+    )?;
+    let args = params![
+        repo,
+        ref_name,
+        q.ecosystem.map(Ecosystem::as_str),
+        coordinate.map(|c| c.name.as_str()),
+        Role::Direct.as_str(),
+    ];
+    let rows = st.query_map(args, |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+        ))
+    })?;
+    for r in rows {
+        let (path, eco, manifest, folder, role) = r?;
+        let wanted = match q.module {
+            Some(w) => w == manifest || is_folder(w, &folder),
+            None => q.include_nonprimary || role == "primary",
+        };
+        if let (true, Ok(e)) = (wanted, eco.parse()) {
+            out.files
+                .insert((repo.to_string(), ref_name.to_string(), path), e);
+        }
+    }
+    Ok(out)
 }
 
 /// The MSBuild properties that lead to the toolset's own files. Any other
@@ -304,6 +436,7 @@ mod tests {
                 snapshot: &snapshot,
                 files: &[file],
                 gitlinks: &[],
+                symlinks: &[],
                 superproject_url: "",
                 limits: &crate::parser::Limits::DEFAULT,
             };

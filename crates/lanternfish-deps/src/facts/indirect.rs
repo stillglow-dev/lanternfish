@@ -820,6 +820,7 @@ mod tests {
             "App.csproj",
             "App.fsproj",
             "App.vbproj",
+            "Shared.projitems",
             "Directory.Build.props",
             "Directory.Build.targets",
             "packages.config",

@@ -1438,6 +1438,97 @@ const CASES: &[(&str, &str, Files, Want)] = &[
         ],
         Nothing,
     ),
+    // One of each kind of note that a file is not read in full. bob sees one
+    // of the two Gradle repositories, and none of the others.
+    (
+        "x/gradle-adds",
+        "maven:org.ex:deep",
+        &[
+            ("settings.gradle", SETTINGS),
+            (
+                "build.gradle",
+                "plugins { id 'java' }\nproject.dependencies.add('implementation', 'org.ex:left:1.0')\n",
+            ),
+        ],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
+    (
+        "x/gradle-applies",
+        "maven:org.ex:deep",
+        &[
+            ("settings.gradle", SETTINGS),
+            ("build.gradle", "apply from: 'gone.gradle'\n"),
+        ],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
+    (
+        "x/cargo-member",
+        "cargo:deep",
+        &[("Cargo.toml", "[workspace]\nmembers = [\"gone\"]\n")],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
+    (
+        "x/npm-link",
+        "npm:deep",
+        &[
+            (
+                "package.json",
+                r#"{"name": "app", "workspaces": ["packages/*"]}"#,
+            ),
+            ("packages/a", "link:../secret-target"),
+        ],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
+    // Its parent is in no repository.
+    (
+        "x/pom-outside",
+        "maven:org.ex:deep",
+        &[(
+            "pom.xml",
+            "<project>\n  <parent><groupId>org.gone</groupId><artifactId>up</artifactId><version>1.0</version><relativePath/></parent>\n  <artifactId>child</artifactId>\n  <modules><module>gone</module></modules>\n</project>\n",
+        )],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
+    // It may publish what others depend on.
+    (
+        "x/setup-name",
+        "pypi:deep",
+        &[(
+            "setup.py",
+            "from setuptools import setup\nsetup(name=NAME, install_requires=REQUIRES)\n",
+        )],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
+    (
+        "x/nuget-import",
+        "nuget:deep",
+        &[(
+            "App.csproj",
+            r#"<Project><Import Project="eng/deps.proj" Condition="Exists('eng/deps.proj')"/></Project>"#,
+        )],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
 ];
 
 /// A second branch, only on `n/npm`: one more npm module.
@@ -1911,6 +2002,13 @@ cases! {
     a_pom_that_is_not_utf8_is_disclosed: "o/bytes-pom",
     a_csproj_that_is_not_utf8_is_disclosed: "o/bytes-csproj",
     links_and_odd_paths_of_other_files_miss_nothing: "o/healthy",
+    a_gradle_script_that_adds_by_code_is_not_read: "x/gradle-adds",
+    a_gradle_script_that_applies_another_is_not_read: "x/gradle-applies",
+    a_cargo_workspace_without_its_member_is_not_read: "x/cargo-member",
+    an_npm_workspace_with_a_linked_member_is_not_read: "x/npm-link",
+    a_pom_without_its_module_is_not_read: "x/pom-outside",
+    a_setup_py_with_a_computed_name_is_not_read: "x/setup-name",
+    a_csproj_that_imports_an_unread_file_is_not_read: "x/nuget-import",
 }
 
 /// A call that does not ask for indirect packages is not marked
@@ -1980,7 +2078,10 @@ fn computed_files(repo: &str) -> u64 {
         | "m/nuget-computed-id"
         | "c/gradle"
         | "p/gradle-script-plugin"
+        | "u/cargo-virtual"
+        | "l/workspace-gone"
         | "c/pom-child" => 1,
+        r if r.starts_with("x/") => 1,
         _ => 0,
     }
 }
@@ -2067,6 +2168,11 @@ fn a_direct_answer_says_which_manifests_were_not_read() {
             // number of its dependents does, when it publishes anything.
             let results = &a["ok"]["results"]["results"];
             let none = tool == "lf_deps_publishes" && results == &json!([]);
+            if none && *repo == "x/setup-name" {
+                // It may publish a package under a name nobody knows.
+                assert!(a.to_string().contains("computed_name"), "{a}");
+                continue;
+            }
             assert_direct(&a, unread, if none { 0 } else { computed_files(repo) });
         }
         let impact = answer(&core, "u", "lf_deps_impact", &json!({"repo": repo}));
@@ -2170,14 +2276,15 @@ fn unread_manifests_count_in_the_scope_of_the_question() {
     let core = restricted("u", &["u/*", "n/go"], Arm::Deps);
     let ask = |tool: &str, a: Value| answer(&core, "u", tool, &a);
     // By ecosystem, over every visible repository.
-    for (c, n) in [
-        ("npm:left", 1),
-        ("cargo:left", 8),
-        ("nuget:left", 6),
-        ("go:x.y/z", 0),
+    for (c, n, computed) in [
+        ("npm:left", 1, 0),
+        ("cargo:left", 8, 1),
+        ("nuget:left", 6, 0),
+        ("go:x.y/z", 0, 0),
     ] {
-        assert_manifests(&ask("lf_deps_dependents", json!({"coordinate": c})), n);
-        assert_manifests(&ask("lf_deps_resolve", json!({"coordinate": c})), n);
+        for tool in ["lf_deps_dependents", "lf_deps_resolve"] {
+            assert_direct(&ask(tool, json!({"coordinate": c})), n, computed);
+        }
     }
     // Test and example folders, on request.
     let wide = json!({"coordinate": "npm:left", "include_nonprimary": true});
@@ -2349,9 +2456,12 @@ fn a_graph_without_build_facts_fails_closed() {
         let core = core_on(&f.full, &old, Arc::new(vis), Arm::Deps);
         for (tool, args) in asking(repo, c) {
             let a = answer(&core, "u", tool, &args);
+            // Whatever it holds, it has to be rebuilt.
+            assert_eq!(a["ok"]["complete"], json!(false), "{a}");
+            assert!(a["text"].as_str().unwrap().contains("dep_graph_outdated"));
             match want {
                 Some((m, l)) => assert_disclosed(&a, m, l),
-                None => assert_complete(&a),
+                None => assert!(entries(&a).is_empty(), "{a}"),
             }
         }
     }
@@ -2423,6 +2533,8 @@ fn a_hidden_ref_that_is_asked_for_counts_as_absent() {
                 unread(conn, &q, vis).unwrap(),
                 manifests::unread(conn, &[q], vis).unwrap(),
                 manifests::computed(conn, &[q], vis).unwrap(),
+                manifests::parents(conn, &[q], vis).unwrap(),
+                manifests::unnamed(conn, &[q], vis).unwrap(),
             )
         };
         let got = read(&full, &vis);
@@ -2436,7 +2548,7 @@ fn a_hidden_ref_that_is_asked_for_counts_as_absent() {
             assert_ne!(read(&full, &Visible::All), got, "{asked:?}");
         }
     }
-    assert_eq!(hidden, 19);
+    assert_eq!(hidden, 25);
 }
 
 /// A file that gave no module is asked about by its path or its folder.
@@ -2486,6 +2598,7 @@ const BOB: &[&str] = &[
     "h/*",
     "c/*",
     "o/*",
+    "x/gradle-adds",
     "!o/link-npm",
     "!o/path-npm",
     "!o/bytes-npm",
@@ -2507,6 +2620,9 @@ const BOB: &[&str] = &[
     "!n/go-none@refs/heads/side",
 ];
 fn bob_sees(repo: &str, rf: &str) -> bool {
+    if repo.starts_with("x/") {
+        return repo == "x/gradle-adds";
+    }
     !matches!(
         repo,
         "n/yarn"
@@ -2621,19 +2737,33 @@ fn hidden_repositories_and_refs_read_as_absent() {
     };
     assert_gap(&npm, g(11, 3, 3));
     let direct = json!({"coordinate": "npm:left"});
-    assert_manifests(&answer(&a, "bob", "lf_deps_dependents", &direct), 0);
+    assert_direct(&answer(&a, "bob", "lf_deps_dependents", &direct), 0, 1);
     let nuget = json!({"coordinate": "nuget:left"});
     assert_direct(&answer(&a, "bob", "lf_deps_dependents", &nuget), 8, 1);
     // A caller who sees everything counts them all.
     let all = restricted(
         "alice",
         &[
-            "n/*", "u/*", "p/*", "l/*", "s/*", "m/*", "h/*", "c/*", "o/*",
+            "n/*", "u/*", "p/*", "l/*", "s/*", "m/*", "h/*", "c/*", "o/*", "x/*",
         ],
         Arm::Deps,
     );
-    assert_manifests(&answer(&all, "alice", "lf_deps_dependents", &direct), 7);
-    assert_direct(&answer(&all, "alice", "lf_deps_dependents", &nuget), 9, 1);
+    assert_direct(&answer(&all, "alice", "lf_deps_dependents", &direct), 7, 2);
+    assert_direct(&answer(&all, "alice", "lf_deps_dependents", &nuget), 9, 2);
+    // Who may publish what an edge leads to, and which parent is known, are
+    // said over the visible repositories too.
+    let uses = json!({"repo": "n/pip-plain"});
+    let reason = |c: &Core, who: &str, args: &Value, r: &str| -> bool {
+        let a = answer(c, who, "lf_deps_dependencies", args);
+        let said = a["ok"]["skipped"].as_array().unwrap();
+        said.iter().any(|s| s["reason"] == json!(r))
+    };
+    assert!(reason(&all, "alice", &uses, "publisher_not_read"));
+    let python = answer(&a, "bob", "lf_deps_dependencies", &uses);
+    assert!(!python.to_string().contains("x/setup-name"), "{python}");
+    let child = json!({"repo": "c/pom-child"});
+    assert!(reason(&a, "bob", &child, "parent_not_read"));
+    assert!(!reason(&all, "alice", &child, "parent_not_read"));
     // The parent that defines a property is hidden from bob: the child reads
     // the same for both.
     let pom = json!({"repo": "c/pom-child"});
@@ -2645,7 +2775,7 @@ fn hidden_repositories_and_refs_read_as_absent() {
         "lf_deps_dependents",
         &json!({"coordinate": "npm:deep", "include_transitive": true}),
     );
-    assert_gap(&npm, g(13, 5, 10));
+    assert_gap(&npm, g(13, 6, 10));
 }
 
 /// The live texts say what is not covered.

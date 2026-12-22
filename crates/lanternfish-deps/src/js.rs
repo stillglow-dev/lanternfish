@@ -700,6 +700,7 @@ impl<'a> Extractor<'a> {
             .enumerate()
             .map(|(i, p)| (p.dir.as_str(), i))
             .collect();
+        self.note_members(pkgs, workspaces, locks);
 
         // pnpm reads only `pnpm-workspace.yaml`: inside a pnpm workspace a
         // member's own `package.json` `workspaces` field does not make it a
@@ -918,6 +919,83 @@ impl<'a> Extractor<'a> {
                     );
                 }
             }
+        }
+    }
+
+    /// Note the workspace members that have no `package.json` here: one that
+    /// is named and not in the tree, one that is a symbolic link, and one
+    /// that only a lockfile has.
+    fn note_members(
+        &mut self,
+        pkgs: &[Pkg],
+        workspaces: &BTreeMap<String, PnpmWorkspace>,
+        locks: &BTreeMap<String, Vec<Lock>>,
+    ) {
+        let files: HashSet<&str> = self.input.files.iter().map(|f| f.path.as_str()).collect();
+        let has = |dir: &str, member: &str| {
+            join_rel(dir, &format!("{member}/package.json"))
+                .is_some_and(|p| files.contains(p.as_str()))
+        };
+        let own = pkgs
+            .iter()
+            .filter_map(|p| Some((p.file, p.dir.as_str(), p.workspaces.as_ref()?)));
+        let pnpm = workspaces
+            .iter()
+            .map(|(dir, ws)| (ws.file, dir.as_str(), &ws.globs));
+        let mut notes: Vec<(usize, &str)> = Vec::new();
+        for (file, dir, globs) in own.chain(pnpm) {
+            let list: Vec<&str> = globs
+                .iter()
+                .map(|g| g.trim_start_matches("./").trim_end_matches('/'))
+                .collect();
+            let linked = self.input.symlinks.iter().any(|l| {
+                let rel = match dir {
+                    "" => Some(l.as_str()),
+                    d => l.strip_prefix(d).and_then(|r| r.strip_prefix('/')),
+                };
+                // A link inside a member is not a member.
+                let inside = l
+                    .match_indices('/')
+                    .filter_map(|(i, _)| l.get(..i))
+                    .any(|d| d != dir && has("", d));
+                !inside
+                    && !l.split('/').any(|s| s == "node_modules")
+                    && rel.is_some_and(|r| globs_match(&list, r))
+            });
+            let gone = list
+                .iter()
+                .any(|g| !g.is_empty() && !g.contains(['*', '?', '[', '{', '!']) && !has(dir, g));
+            if linked {
+                notes.push((file, crate::model::not_in_full::LINK));
+            } else if gone {
+                notes.push((file, crate::model::not_in_full::MEMBER));
+            }
+        }
+        for (dir, l) in locks
+            .iter()
+            .flat_map(|(d, ls)| ls.iter().map(move |l| (d, l)))
+        {
+            let gone = match l {
+                Lock::Npm { packages, .. } => packages.iter().any(|(k, l)| {
+                    !k.is_empty() && !l.link && !k.contains("node_modules") && !has(dir, k)
+                }),
+                Lock::Pnpm { importers, .. } => {
+                    importers.keys().any(|(i, ..)| i != "." && !has(dir, i))
+                }
+                Lock::Yarn { .. } => false,
+            };
+            if gone {
+                notes.push((l.file(), crate::model::not_in_full::LOCKED_MEMBER));
+            }
+        }
+        for (file, msg) in notes {
+            self.diag(
+                file,
+                None,
+                Severity::Info,
+                DiagCode::UnevaluatedExpression,
+                msg,
+            );
         }
     }
 
@@ -1429,7 +1507,7 @@ fn is_partial(v: &str) -> bool {
 
 /// Whether a member directory (relative to the root) is selected by a list
 /// of workspace globs, with `!` negations applied in order.
-fn globs_match(globs: &[&str], rel: &str) -> bool {
+pub(crate) fn globs_match(globs: &[&str], rel: &str) -> bool {
     let mut hit = false;
     for g in globs {
         let g = g.trim();
@@ -2261,6 +2339,7 @@ mod tests {
             snapshot: &snap,
             files,
             gitlinks: &[],
+            symlinks: &[],
             superproject_url: "",
             limits,
         })

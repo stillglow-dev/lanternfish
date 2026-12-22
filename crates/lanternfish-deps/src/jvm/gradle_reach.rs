@@ -177,6 +177,9 @@ fn target(expr: &[Tok]) -> Target {
     }
 }
 
+/// Most tokens looked at in the arguments of one `apply`.
+const MAX_ARGS: usize = 512;
+
 /// Every `apply from: x`, `apply(from = x)`, `apply(mapOf("from" to x))` and
 /// `apply { from(x) }`.
 fn applies(toks: &[Tok], m: &[usize]) -> Vec<(u32, Target)> {
@@ -202,10 +205,16 @@ fn applies(toks: &[Tok], m: &[usize]) -> Vec<(u32, Target)> {
             None
         };
         let args = args.unwrap_or(&[]);
+        let long = args.len() > MAX_ARGS;
+        let args = args.get(..args.len().min(MAX_ARGS)).unwrap_or(&[]);
         let Some(f) = args
             .iter()
             .position(|a| a.text == "from" && a.kind != Kind::Punct)
         else {
+            // Too long to look at in full: it can hold one.
+            if long {
+                out.push((t.line, Target::Unknown));
+            }
             continue;
         };
         let rest = args.get(f + 1..).unwrap_or(&[]);

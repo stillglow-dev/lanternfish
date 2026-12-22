@@ -127,6 +127,9 @@ pub struct Section {
     pub plugins: Vec<Entry>,
     /// `<build><pluginManagement><plugins>`.
     pub plugin_managed: Vec<Entry>,
+    /// What the build runs with beside its plugins: their own dependencies,
+    /// annotation processors, extensions, and the `<reporting>` plugins.
+    pub tools: Vec<Entry>,
     /// A profile that may be active without `-P`: its `<activation>` has
     /// `activeByDefault=true` or any condition (jdk, os, file, property).
     pub activation: bool,
@@ -139,6 +142,7 @@ impl Section {
             && self.deps.is_empty()
             && self.plugins.is_empty()
             && self.plugin_managed.is_empty()
+            && self.tools.is_empty()
     }
 }
 
@@ -248,6 +252,16 @@ fn section(e: &xml::Element) -> Section {
             .children_named("plugin")
             .map(|p| entry(p, Some("org.apache.maven.plugins")))
             .collect();
+    }
+    s.tools = crate::jvm::build_classpath(e)
+        .into_iter()
+        .map(|d| entry(d, None))
+        .collect();
+    if let Some(ps) = e.path(&["reporting", "plugins"]) {
+        s.tools.extend(
+            ps.children_named("plugin")
+                .map(|p| entry(p, Some("org.apache.maven.plugins"))),
+        );
     }
     s
 }
@@ -1631,7 +1645,16 @@ impl Builder<'_, '_> {
                         if !own_decl && (d == 0 || cond.is_some()) {
                             continue;
                         }
-                        for (plugin, list) in [(false, &sec.deps), (true, &sec.plugins)] {
+                        for (plugin, tool, list) in [
+                            (false, false, &sec.deps),
+                            (true, false, &sec.plugins),
+                            (true, true, &sec.tools),
+                        ] {
+                            // A parent's are its own: only what a module
+                            // declares itself is listed.
+                            if tool && !own_decl {
+                                continue;
+                            }
                             for e in list {
                                 let Some((name, name_ok)) =
                                     self.name_of(e, path, d, unit, extra, &own_l)
@@ -1644,7 +1667,7 @@ impl Builder<'_, '_> {
                                 let variant = if plugin { String::new() } else { e.variant() };
                                 let key = (plugin, name.clone(), variant.clone());
                                 if own_decl {
-                                    if cond.is_none() {
+                                    if cond.is_none() && !tool {
                                         declared.insert(key);
                                     }
                                 } else if !declared.insert(key) {

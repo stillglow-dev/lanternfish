@@ -681,6 +681,7 @@ mod tests {
             snapshot: &snap,
             files: &files,
             gitlinks,
+            symlinks: &[],
             superproject_url: base,
             limits: &Limits::DEFAULT,
         })

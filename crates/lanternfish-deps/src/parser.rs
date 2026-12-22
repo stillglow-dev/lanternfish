@@ -163,11 +163,35 @@ pub struct ParseInput<'a> {
     pub files: &'a [SourceFile],
     /// Every gitlink of the snapshot (for submodule edges).
     pub gitlinks: &'a [Gitlink],
+    /// The path of every symbolic link of the snapshot. Links are not
+    /// followed; a workspace member that is one is noted.
+    pub symlinks: &'a [String],
     /// The superproject's clone URL (the manifest's `clone_url`): the base
     /// that relative `.gitmodules` URLs (`../x.git`) resolve against.
     pub superproject_url: &'a str,
     /// Resource caps.
     pub limits: &'a Limits,
+}
+
+/// The symbolic links of a tree listing that can stand for a folder (UTF-8
+/// paths only). The listing does not say where one leads, so the common
+/// names of files are left out.
+pub fn symlinks(entries: &[TreeEntry]) -> Vec<String> {
+    const FILES: [&str; 9] = [
+        "js", "json", "lock", "md", "sh", "toml", "txt", "yaml", "yml",
+    ];
+    let file = |p: &str| {
+        let b = basename(p);
+        b.rsplit_once('.').is_some_and(|(_, x)| FILES.contains(&x))
+            || ["LICENSE", "README", "CHANGELOG", "NOTICE"].contains(&b)
+    };
+    entries
+        .iter()
+        .filter(|e| e.mode == EntryMode::Symlink)
+        .filter_map(|e| e.path_str())
+        .filter(|p| !file(p))
+        .map(str::to_string)
+        .collect()
 }
 
 /// The gitlink entries of a tree listing (UTF-8 paths only).

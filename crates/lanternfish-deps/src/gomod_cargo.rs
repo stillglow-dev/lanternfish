@@ -38,7 +38,7 @@ use std::collections::{HashMap, HashSet};
 use crate::model::{
     BuildSystem, Confidence, Constraint, Coordinate, DepSource, Dependency, DiagCode, Diagnostic,
     Ecosystem, Module, ModuleIdx, Provenance, Publication, Published, Resolution, Scope, Severity,
-    published_why as why,
+    not_in_full, published_why as why,
 };
 use crate::parser::{
     EcosystemParser, FileKind, FileRequest, ParseInput, ParseOutput, ParserGroup, SourceFile,
@@ -116,6 +116,9 @@ struct Cx<'a> {
     out: ParseOutput,
     facts: HashMap<String, usize>,
     capped: HashSet<String>,
+    /// Every file that was handed in, and every symbolic link.
+    files: HashSet<&'a str>,
+    symlinks: &'a [String],
 }
 
 impl<'a> Cx<'a> {
@@ -125,6 +128,8 @@ impl<'a> Cx<'a> {
             out: ParseOutput::default(),
             facts: HashMap::new(),
             capped: HashSet::new(),
+            files: input.files.iter().map(|f| f.path.as_str()).collect(),
+            symlinks: input.symlinks,
         }
     }
 
@@ -1297,6 +1302,45 @@ mod cargo {
             }
         }
 
+        // Members that have no manifest here: not in the tree, or a link.
+        for (man, set) in mans.iter().zip(&sets) {
+            let (Some(set), Some(ws)) = (set, man.workspace) else {
+                continue;
+            };
+            let globs = str_list(Some(ws), "members");
+            let globs: Vec<&str> = globs
+                .iter()
+                .map(|g| g.trim_start_matches("./").trim_end_matches('/'))
+                .collect();
+            let under = |p: &str| -> Option<String> {
+                match man.dir {
+                    "" => Some(p.to_string()),
+                    d => p.strip_prefix(d)?.strip_prefix('/').map(str::to_string),
+                }
+            };
+            let linked = cx.symlinks.iter().filter_map(|l| under(l)).any(|rel| {
+                !set.excludes(&rel)
+                    && (set.explicit.contains(&rel) || crate::js::globs_match(&globs, &rel))
+            });
+            let gone = set.explicit.iter().any(|m| {
+                join_rel(man.dir, &format!("{m}/Cargo.toml"))
+                    .is_none_or(|p| !cx.files.contains(p.as_str()))
+            });
+            let msg = match (linked, gone) {
+                (true, _) => not_in_full::LINK,
+                (_, true) => not_in_full::MEMBER,
+                _ => continue,
+            };
+            let line = ws.entry("members").map(|e| e.line);
+            cx.diag(
+                man.file,
+                line,
+                Severity::Info,
+                DiagCode::UnevaluatedExpression,
+                msg,
+            );
+        }
+
         // Publications and declared dependencies.
         for (i, man) in mans.iter().enumerate() {
             let (Some(midx), Some(pkg)) = (man.module, man.package) else {
@@ -2348,6 +2392,7 @@ mod tests {
             snapshot: &snap,
             files,
             gitlinks: &[],
+            symlinks: &[],
             superproject_url: "",
             limits,
         })

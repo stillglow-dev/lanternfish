@@ -52,8 +52,12 @@ use crate::version::Version;
 /// ones, and a candidate carries its own scope. 5 (agent-tools §5): a
 /// Gradle `kotlin("x")` is a fact (`>=V`, or the `coreLibrariesVersion` /
 /// Kotlin plugin default), and the Gradle and NuGet published-form rules
-/// change which rows are `confirmed` / `differs`.
-pub const RESOLVER_VERSION: &str = "5";
+/// change which rows are `confirmed` / `differs`. 6: the parsers note a
+/// manifest that may declare more than its rows (a script that is applied,
+/// code that adds a dependency, an import or a member that was not read),
+/// and read Maven extensions and annotation processors, `mavenBom`, project
+/// SDKs, `PackageDownload` and flit's metadata.
+pub const RESOLVER_VERSION: &str = "6";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;

@@ -35,6 +35,7 @@ fn run_with(parser: &dyn EcosystemParser, repo: &str, spec: &[(&str, &str)]) -> 
         snapshot: &s,
         files: &fs,
         gitlinks: &[],
+        symlinks: &[],
         superproject_url: "",
         limits: &Limits::DEFAULT,
     })
@@ -118,6 +119,7 @@ fn assert_robust(spec: &[(&str, &str)]) {
             snapshot: &sn,
             files: &fs,
             gitlinks: &[],
+            symlinks: &[],
             superproject_url: "",
             limits: &Limits::DEFAULT,
         });
@@ -1384,6 +1386,7 @@ fn caps_limit_facts_per_file() {
         snapshot: &s,
         files: &fs,
         gitlinks: &[],
+        symlinks: &[],
         superproject_url: "",
         limits: &limits,
     });
@@ -1459,6 +1462,7 @@ fn t0_report() {
             snapshot: s,
             files: fs,
             gitlinks: &[],
+            symlinks: &[],
             superproject_url: "",
             limits: &limits,
         });
@@ -3203,4 +3207,90 @@ fn gradle_published_form_near_misses_stay_unchecked() {
         why(&[("build.gradle.kts", &none)], "build.gradle.kts").as_deref(),
         Some("not_computed")
     );
+}
+
+/// Whether `script` of a project is noted as not read in full.
+fn noted(path: &str, script: &str, more: &[(&str, &str)]) -> bool {
+    let mut files = vec![(path, script)];
+    files.extend(more);
+    let files: Vec<SourceFile> = files
+        .iter()
+        .map(|(p, t)| SourceFile {
+            path: (*p).into(),
+            blob_oid: "a".repeat(40),
+            kind: crate::parser::FileKind::Manifest,
+            bytes: t.as_bytes().to_vec(),
+        })
+        .collect();
+    let snapshot = crate::model::SnapshotId {
+        repo_id: "h/r".into(),
+        ref_name: "refs/heads/main".into(),
+        commit: "c".repeat(40),
+    };
+    let out = JvmParser.parse(&ParseInput {
+        snapshot: &snapshot,
+        files: &files,
+        gitlinks: &[],
+        symlinks: &[],
+        superproject_url: "",
+        limits: &Limits::DEFAULT,
+    });
+    out.diagnostics.iter().any(|d| {
+        d.provenance.path == path && d.message.starts_with(crate::model::not_in_full::PREFIX)
+    })
+}
+
+/// In a `dependencies` block, what is no declaration and may add one is
+/// noted; every ordinary form is read.
+#[test]
+fn a_statement_that_is_no_declaration_is_noted() {
+    let block = |s: &str| format!("dependencies {{\n    {s}\n}}\n");
+    for s in [
+        "common()",
+        "if (x) implementation('g:a:1')",
+        "libraries.common(this)",
+        "\"$configuration\" 'g:a:1'",
+        "handler.implementation 'g:a:1'",
+    ] {
+        assert!(noted("build.gradle", &block(s), &[]), "{s}");
+    }
+    for s in [
+        "implementation 'g:a:1'",
+        "implementation('g:a:1') { exclude group: 'x' }",
+        "implementation 'g:a:1', 'g:b:1'",
+        "implementation(libs.a).because('x')",
+        "\"implementation\"('g:a:1')",
+        "implementation project(':a')",
+        "if (x) {\n        implementation('g:a:1')\n    } else {\n        api 'g:b:1'\n    }",
+        "['g:a:1'].each { implementation it }",
+        "constraints {\n        api 'g:a:1'\n    }",
+        "components.all(Rule)",
+        "add('api', 'g:a:1')",
+    ] {
+        assert!(!noted("build.gradle", &block(s), &[]), "{s}");
+    }
+}
+
+/// Build logic that may add a dependency counts for the scripts that can use
+/// it, and only for those.
+#[test]
+fn build_logic_counts_where_it_is_used() {
+    let adds = (
+        "buildSrc/src/main/kotlin/Extra.kt",
+        "class Extra : Plugin<Project> {\n    override fun apply(p: Project) { p.dependencies.add(\"api\", \"g:a:1\") }\n}\n",
+    );
+    let plain = (
+        "buildSrc/src/main/kotlin/V.kt",
+        "object V { const val a = \"1\" }\n",
+    );
+    for (script, logic, want) in [
+        ("plugins { id 'java' }\n", adds, false),
+        ("plugins { id 'java' }\napply plugin: Extra\n", adds, true),
+        ("plugins { id 'my-plugin' }\n", adds, true),
+        ("plugins { id 'org.ex.x' version '1' }\n", adds, false),
+        ("plugins { id 'org.ex.x' }\n", adds, true),
+        ("plugins { id 'org.ex.x' }\n", plain, false),
+    ] {
+        assert_eq!(noted("build.gradle", script, &[logic]), want, "{script}");
+    }
 }

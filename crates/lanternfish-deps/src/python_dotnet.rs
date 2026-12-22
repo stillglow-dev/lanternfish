@@ -64,6 +64,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use crate::model::{
     BuildSystem, Confidence, Constraint, Coordinate, DepSource, Dependency, DiagCode, Diagnostic,
     Ecosystem, Module, ModuleIdx, ModuleRole, Provenance, Publication, Resolution, Scope, Severity,
+    not_in_full,
 };
 use crate::parser::{
     EcosystemParser, FileKind, FileRequest, Limits, ParseInput, ParseOutput, ParserGroup,
@@ -94,6 +95,7 @@ pub(crate) fn is_dotnet_file(path: &str) -> bool {
     is_msbuild_project(path)
         || b.ends_with(".props")
         || b.ends_with(".targets")
+        || b.ends_with(".projitems")
         || b == "packages.config"
         || b == "packages.lock.json"
 }
@@ -118,8 +120,14 @@ impl EcosystemParser for PythonDotnetParser {
                     }
                     "poetry.lock" | "uv.lock" | "packages.lock.json" => FileKind::Lockfile,
                     // Directory.Build.props, Directory.Packages.props,
-                    // Directory.Build.targets and anything they import.
-                    b if b.ends_with(".props") || b.ends_with(".targets") => FileKind::Manifest,
+                    // Directory.Build.targets and anything they import, and
+                    // the items of a shared project.
+                    b if [".props", ".targets", ".projitems"]
+                        .iter()
+                        .any(|x| b.ends_with(x)) =>
+                    {
+                        FileKind::Manifest
+                    }
                     _ if is_msbuild_project(p) => FileKind::Manifest,
                     _ if is_requirements(p) => FileKind::Manifest,
                     _ => return None,
@@ -157,7 +165,7 @@ impl EcosystemParser for PythonDotnetParser {
                 py.push(f);
             }
         }
-        run_python(&py, &mut out);
+        run_python(&py, input.symlinks, &mut out);
         run_dotnet(&net, &mut out);
         let mut o = out.o;
         crate::published::annotate(input, &mut o);
@@ -636,7 +644,7 @@ struct PyModuleInfo {
     name: Option<String>,
 }
 
-fn run_python(files: &[&SourceFile], out: &mut Out<'_>) {
+fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
     let mut drafts: BTreeMap<String, PyDraft<'_>> = BTreeMap::new();
     for f in files {
         let d = drafts
@@ -666,8 +674,9 @@ fn run_python(files: &[&SourceFile], out: &mut Out<'_>) {
         if let Some(f) = d.pyproject {
             if let Some(text) = text_of(f, out) {
                 fixed = Fixed::of(text, out.limits.max_nesting);
+                note_uv_members(f, text, files, symlinks, out);
                 let (project, poetry) = {
-                    let setup = d.setup_py.is_some() || d.setup_cfg.is_some();
+                    let setup = setup_declares(text, d, out.limits);
                     parse_pyproject(f, text, setup, &read, out)
                 };
                 for (facts, conf) in [(project, Confidence::Exact), (poetry, Confidence::Exact)] {
@@ -840,6 +849,83 @@ fn run_python(files: &[&SourceFile], out: &mut Out<'_>) {
             emit_lock(out, f, info, &pkgs, &declared);
         }
     }
+}
+
+/// Whether a setup.py or setup.cfg says what a `dynamic` pyproject.toml
+/// leaves out: setuptools builds the project, or one of the two names a
+/// requirement. A setup.cfg that only configures a linter does not.
+fn setup_declares(pyproject: &str, d: &PyDraft<'_>, limits: &Limits) -> bool {
+    let (root, _) = toml_lite::parse(pyproject, limits.max_nesting);
+    let backend = root.path(&["build-system", "build-backend"]);
+    let setuptools =
+        backend.is_none_or(|b| b.as_str().is_some_and(|b| b.starts_with("setuptools")));
+    let text = |f: Option<&SourceFile>| -> Option<String> {
+        Some(std::str::from_utf8(&f?.bytes).ok()?.to_string())
+    };
+    let py = text(d.setup_py);
+    let cfg = text(d.setup_cfg);
+    if setuptools {
+        return d.setup_py.is_some() || d.setup_cfg.is_some();
+    }
+    let max = limits.max_facts_per_file.saturating_mul(10);
+    py.is_some_and(|t| {
+        py_tokens(&t, max)
+            .iter()
+            .any(|(k, _)| matches!(k, PyTok::Ident(n) if SETUP_REQUIREMENTS.contains(&n.as_str())))
+    }) || cfg.is_some_and(|t| {
+        parse_ini(&t).iter().any(|(sec, entries)| {
+            sec == "options.extras_require"
+                || (sec == "options"
+                    && entries
+                        .iter()
+                        .any(|(k, ..)| SETUP_REQUIREMENTS.contains(&k.as_str())))
+        })
+    })
+}
+
+/// Note the members of a uv workspace that have no pyproject.toml here: not
+/// in the tree, or a symbolic link.
+fn note_uv_members(
+    f: &SourceFile,
+    text: &str,
+    files: &[&SourceFile],
+    symlinks: &[String],
+    out: &mut Out<'_>,
+) {
+    let (root, _) = toml_lite::parse(text, out.limits.max_nesting);
+    let Some(members) = root.path(&["tool", "uv", "workspace", "members"]) else {
+        return;
+    };
+    let dir = dirname(&f.path);
+    let globs: Vec<&str> = members
+        .as_arr()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.as_str())
+        .map(|m| m.trim_start_matches("./").trim_end_matches('/'))
+        .collect();
+    let linked = symlinks.iter().any(|l| {
+        let rel = match dir {
+            "" => Some(l.as_str()),
+            d => l.strip_prefix(d).and_then(|r| r.strip_prefix('/')),
+        };
+        rel.is_some_and(|r| crate::js::globs_match(&globs, r))
+    });
+    let gone = globs.iter().any(|g| {
+        !g.contains(['*', '?', '['])
+            && join_norm(dir, &format!("{g}/pyproject.toml"))
+                .is_none_or(|p| !files.iter().any(|f| f.path == p))
+    });
+    let msg = match (linked, gone) {
+        (true, _) => not_in_full::LINK,
+        (_, true) => not_in_full::MEMBER,
+        _ => return,
+    };
+    out.info(
+        f.at(Some(members.line())),
+        DiagCode::UnevaluatedExpression,
+        msg,
+    );
 }
 
 /// Whether requirements file `f` installs its own module by local path.
@@ -1436,6 +1522,14 @@ fn pep508_array(
     }
 }
 
+/// The note on a project that only its setup.py names, with an expression.
+pub(crate) const NO_PYTHON_NAME: &str =
+    "setup.py has no literal name=; the project name is unknown";
+
+/// The note on a setup.py whose `setup(...)` call was not found.
+pub(crate) const NO_SETUP_CALL: &str =
+    "setup.py has no setup(...) call that can be read statically";
+
 /// The note on a pyproject.toml that leaves its dependencies to the build.
 pub(crate) const DYNAMIC_DEPENDENCIES: &str =
     "[project] dynamic names dependencies that the build computes";
@@ -1590,6 +1684,27 @@ fn parse_pyproject(
         Scope::Dev,
         &mut pep.deps,
     );
+
+    // Flit before `[project]` tables.
+    if let Some(flit) = root.path(&["tool", "flit", "metadata"]) {
+        if pep.name.is_none() {
+            pep.name = flit
+                .get("dist-name")
+                .or_else(|| flit.get("module"))
+                .and_then(|n| Some((n.as_str()?.to_string(), Some(n.line()))));
+        }
+        for (key, scope) in [("requires", Scope::Compile), ("dev-requires", Scope::Dev)] {
+            pep508_array(out, f, flit.get(key), scope, &mut pep.deps);
+        }
+        for (_, arr) in flit
+            .get("requires-extra")
+            .and_then(|v| v.as_table())
+            .into_iter()
+            .flatten()
+        {
+            pep508_array(out, f, Some(arr), Scope::Optional, &mut pep.deps);
+        }
+    }
 
     let mut poetry = PyFacts::default();
     if let Some(tp) = root.path(&["tool", "poetry"]) {
@@ -2249,9 +2364,9 @@ fn parse_setup_py(
     }
     if need_name && facts.name.is_none() {
         let msg = if saw_setup {
-            "setup.py has no literal name=; the project name is unknown"
+            NO_PYTHON_NAME
         } else {
-            "setup.py has no setup(...) call that can be read statically"
+            NO_SETUP_CALL
         };
         out.info(f.at(None), DiagCode::UnevaluatedExpression, msg);
     }
@@ -2511,6 +2626,9 @@ fn emit_lock(
 // NuGet / MSBuild
 // ---------------------------------------------------------------------------
 
+/// How the note on an import ends whose file was not among those read.
+const NOT_READ: &str = " was not read";
+
 /// A property value and where it was set.
 #[derive(Debug, Clone)]
 struct Prop<'f> {
@@ -2615,6 +2733,8 @@ struct Eval<'f> {
     package_refs: Vec<Item<'f>>,
     project_refs: Vec<Item<'f>>,
     global_refs: Vec<Item<'f>>,
+    /// `PackageDownload` items, and project SDKs that are packages.
+    tools: Vec<Item<'f>>,
     /// Lowercased id -> central `PackageVersion`.
     package_versions: HashMap<String, Item<'f>>,
     visited: HashSet<String>,
@@ -2930,6 +3050,7 @@ impl<'f> Eval<'f> {
         self.project_refs.retain(|i| stays("projectreference", i));
         self.global_refs
             .retain(|i| stays("globalpackagereference", i));
+        self.tools.retain(|i| stays("packagedownload", i));
     }
 
     /// The conjunction of `conds` against the current properties.
@@ -2983,6 +3104,9 @@ impl<'f> Eval<'f> {
             return;
         }
         let Some(root) = doc.root() else { return };
+        for s in root.attr("sdk").unwrap_or("").split(';') {
+            self.sdk(f, root, s, None, &[]);
+        }
         let saved = self.props.get("msbuildthisfiledirectory").cloned();
         self.set_builtin("msbuildthisfiledirectory", format!("/{}/", dirname(path)));
         self.walk(cx, f, doc, root, false, depth, out);
@@ -3057,8 +3181,14 @@ impl<'f> Eval<'f> {
                         self.item(f, doc, it, group_cond, cond);
                     }
                 }
+                "sdk" => {
+                    let name = child.attr("name").unwrap_or("");
+                    self.sdk(f, child, name, child.attr("version"), &[]);
+                }
                 "import" => {
-                    if child.attr("sdk").is_some() {
+                    if let Some(s) = child.attr("sdk") {
+                        let conds: Vec<&str> = child.attr("condition").into_iter().collect();
+                        self.sdk(f, child, s, child.attr("version"), &conds);
                         continue;
                     }
                     let Some(proj) = child.attr("project") else {
@@ -3072,8 +3202,21 @@ impl<'f> Eval<'f> {
                         // condition, e.g. `Condition="$(X) != ''"` or
                         // `Exists(...)`: a missing file is expected, but a
                         // path that needs evaluation is reported.
+                        // So is one of a kind this reader does not look at,
+                        // which may well be there.
                         Err(msg) if c_cond => {
-                            if msg.contains("needs evaluation") {
+                            let kind = [".props", ".targets", ".projitems"];
+                            let read = |p: &str| {
+                                let p = p.to_ascii_lowercase();
+                                kind.iter().any(|x| p.ends_with(x)) || is_msbuild_project(&p)
+                            };
+                            if msg.ends_with(NOT_READ) && !read(&interp(proj, &self.props).0) {
+                                out.info(
+                                    f.at(Some(child.line)),
+                                    DiagCode::UnevaluatedExpression,
+                                    not_in_full::IMPORT,
+                                );
+                            } else if msg.contains("needs evaluation") {
                                 out.info(
                                     f.at(Some(child.line)),
                                     DiagCode::UnevaluatedExpression,
@@ -3093,6 +3236,44 @@ impl<'f> Eval<'f> {
                 _ => {}
             }
         }
+    }
+
+    /// Keep the project SDK `raw` (`Name` or `Name/1.0.0`) when it is a
+    /// package. Without a version, one of the names below comes with the
+    /// toolset; for any other, `global.json` has it.
+    fn sdk(
+        &mut self,
+        f: &'f SourceFile,
+        at: &xml_lite::Elem,
+        raw: &str,
+        version: Option<&str>,
+        conds: &[&str],
+    ) {
+        let (name, inline) = match raw.trim().split_once('/') {
+            Some((n, v)) => (n.trim(), Some(v.trim())),
+            None => (raw.trim(), None),
+        };
+        let version = inline.or(version);
+        let shipped = name
+            .get(..17)
+            .is_some_and(|p| p.eq_ignore_ascii_case("Microsoft.NET.Sdk"));
+        if name.is_empty() || (shipped && version.is_none()) {
+            return;
+        }
+        self.seq += 1;
+        self.tools.push(Item {
+            include: interp(name, &self.props).0,
+            version: version.map(|v| interp(v, &self.props).0),
+            version_override: None,
+            private_all: true,
+            analyzer: false,
+            assets: Default::default(),
+            file: f,
+            line: at.line,
+            seq: self.seq,
+            conds: conds.iter().map(|c| (*c).to_string()).collect(),
+            alts: Vec::new(),
+        });
     }
 
     /// `Ok(None)`: nothing to import (e.g. no file above). `Err`: the path
@@ -3130,7 +3311,7 @@ impl<'f> Eval<'f> {
         };
         match cx.lookup(&p) {
             Some(p) => Ok(Some(p.to_string())),
-            None => Err(format!("imported file {p:?} was not read")),
+            None => Err(format!("imported file {p:?}{NOT_READ}")),
         }
     }
 
@@ -3155,7 +3336,11 @@ impl<'f> Eval<'f> {
         }
         if !matches!(
             kind,
-            "packagereference" | "projectreference" | "packageversion" | "globalpackagereference"
+            "packagereference"
+                | "projectreference"
+                | "packageversion"
+                | "globalpackagereference"
+                | "packagedownload"
         ) {
             return;
         }
@@ -3206,6 +3391,7 @@ impl<'f> Eval<'f> {
                     }
                     "projectreference" => &mut self.project_refs,
                     "globalpackagereference" => &mut self.global_refs,
+                    "packagedownload" => &mut self.tools,
                     _ => &mut self.package_refs,
                 };
                 list.retain(|x| !x.include.eq_ignore_ascii_case(&id));
@@ -3281,6 +3467,7 @@ impl<'f> Eval<'f> {
                 "packagereference" => self.package_refs.push(item),
                 "projectreference" => self.project_refs.push(item),
                 "globalpackagereference" => self.global_refs.push(item),
+                "packagedownload" => self.tools.push(item),
                 _ => {
                     let key = item.include.to_ascii_lowercase();
                     match self.package_versions.get_mut(&key) {
@@ -3764,13 +3951,28 @@ fn emit_project_deps(
             crate::model::Published::unchecked(why::NOT_COMPUTED, Vec::new())
         }
     };
-    for r in &ev.package_refs {
+    // A property that is not known, or the names of other items.
+    let computed = |out: &mut Out<'_>, r: &Item<'_>| {
+        if r.include.contains("@(") || r.include.contains("%(") {
+            out.info(
+                r.prov(),
+                DiagCode::UnevaluatedExpression,
+                "package id \"@(...)\" needs evaluation",
+            );
+            return true;
+        }
         if r.include.contains("$(") {
             out.info(
                 r.prov(),
                 DiagCode::UnevaluatedExpression,
                 format!("package id {:?} needs evaluation", r.include),
             );
+            return true;
+        }
+        false
+    };
+    for r in &ev.package_refs {
+        if computed(out, r) {
             continue;
         }
         let explicit = r.version_override.as_ref().or(r.version.as_ref());
@@ -3834,7 +4036,15 @@ fn emit_project_deps(
             provenance: r.prov(),
         });
     }
-    for r in &ev.global_refs {
+    let globals = ev
+        .global_refs
+        .iter()
+        .map(|r| (r, DepSource::CentralPackage));
+    let tools = ev.tools.iter().map(|r| (r, DepSource::Declared));
+    for (r, source) in globals.chain(tools) {
+        if computed(out, r) {
+            continue;
+        }
         out.dep(Dependency {
             published: None,
             module: idx,
@@ -3846,7 +4056,7 @@ fn emit_project_deps(
                 .map(|v| constraint(v, nuget_range_ok(v))),
             locked_version: None,
             scope: Scope::Build,
-            source: DepSource::CentralPackage,
+            source,
             target: Resolution::Pending,
             provenance: r.prov(),
         });
@@ -5197,6 +5407,7 @@ mod tests {
             snapshot: &s,
             files,
             gitlinks: &[],
+            symlinks: &[],
             superproject_url: "",
             limits,
         })

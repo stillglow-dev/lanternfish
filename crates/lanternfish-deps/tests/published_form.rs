@@ -70,6 +70,7 @@ fn graph(repos: &[RepoSpec<'_>]) -> Connection {
             snapshot: &s,
             files: &fs,
             gitlinks: &[],
+            symlinks: &[],
             superproject_url: "",
             limits: &limits,
         });
