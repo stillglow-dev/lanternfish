@@ -688,6 +688,44 @@ fn a_path_that_repeats_is_one_occurrence_and_the_worse_one() {
     assert_eq!(locks[0].status.entries_state(), LockState::NotRead);
 }
 
+/// The state of the lockfile that is dropped says nothing about the one that
+/// is kept, whose own row would then be asked for a reason it does not have.
+#[test]
+fn a_module_under_two_lockfiles_does_not_take_over_the_state_of_the_other() {
+    use StartsReason::{DeclarationNotCompared, ManifestNotRead, StaleLockfile};
+    use StartsState::{LockfileNotRead, NoOwnEntry, Partial, Read};
+    let doubt = Partial(DeclarationNotCompared);
+    for (kept, dropped, want, starts) in [
+        (Read, LockfileNotRead, doubt, 1),
+        (Read, NoOwnEntry, doubt, 1),
+        (
+            Partial(StaleLockfile),
+            LockfileNotRead,
+            Partial(StaleLockfile),
+            1,
+        ),
+        (LockfileNotRead, Read, LockfileNotRead, 0),
+        (NoOwnEntry, Read, NoOwnEntry, 0),
+        // The manifest is the same one for both.
+        (Read, Partial(ManifestNotRead), Partial(ManifestNotRead), 1),
+    ] {
+        let mut a = occurrence(graph(3, vec![]));
+        a.path = "a".into();
+        a.modules = vec![uses(0, kept, &[1])];
+        let mut b = a.clone();
+        b.path = "b".into();
+        b.modules = vec![uses(0, dropped, &[2])];
+        let locks = finished(vec![a, b]);
+        let m = &locks[0].modules[0];
+        assert_eq!(
+            (m.state, m.starts.len()),
+            (want, starts),
+            "{kept:?} {dropped:?}"
+        );
+        assert!(locks[1].modules.is_empty());
+    }
+}
+
 /// What `finish_occurrences` returns fits the keys of the tables.
 #[test]
 fn finished_occurrences_can_all_be_inserted() {

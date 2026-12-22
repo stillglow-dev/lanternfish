@@ -1285,8 +1285,15 @@ pub fn finish_occurrences(mut locks: Vec<LockOccurrence>, caps: &LockCaps) -> Fi
     }
     for ((i, n), state) in doubted {
         if let Some(m) = locks.get_mut(i).and_then(|l| l.modules.get_mut(n)) {
-            let two = StartsState::Partial(StartsReason::DeclarationNotCompared);
-            m.state = m.state.first(state).first(two);
+            // "Not read" is about the lockfile that is dropped, not about
+            // the one that is kept: of that only the choice is in doubt.
+            let other = match state {
+                StartsState::Partial(_) => state,
+                StartsState::Read | StartsState::NoOwnEntry | StartsState::LockfileNotRead => {
+                    StartsState::Partial(StartsReason::DeclarationNotCompared)
+                }
+            };
+            m.state = m.state.first(other);
         }
     }
     FinishedLocks(locks)
