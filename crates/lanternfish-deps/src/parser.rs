@@ -267,6 +267,17 @@ pub fn dirname(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(d, _)| d)
 }
 
+/// `dir` and every folder above it, up to the root (`""`).
+pub(crate) fn ups(dir: &str) -> impl Iterator<Item = &str> {
+    let mut next = Some(dir);
+    std::iter::from_fn(move || {
+        crate::work::step(1);
+        let d = next?;
+        next = (!d.is_empty()).then(|| dirname(d));
+        Some(d)
+    })
+}
+
 /// Classify a module's role from its manifest path (design §4.3). The first
 /// matching directory segment from the root wins.
 ///

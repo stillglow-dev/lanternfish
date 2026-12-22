@@ -3294,3 +3294,725 @@ fn build_logic_counts_where_it_is_used() {
         assert_eq!(noted("build.gradle", script, &[logic]), want, "{script}");
     }
 }
+
+/// The files of a build, as the parser gets them.
+fn parse_all(files: &[(String, String)], symlinks: &[String]) -> crate::parser::ParseOutput {
+    let files: Vec<SourceFile> = files
+        .iter()
+        .map(|(p, t)| SourceFile {
+            path: p.clone(),
+            blob_oid: "a".repeat(40),
+            kind: crate::parser::FileKind::Manifest,
+            bytes: t.as_bytes().to_vec(),
+        })
+        .collect();
+    let snapshot = crate::model::SnapshotId {
+        repo_id: "h/r".into(),
+        ref_name: "refs/heads/main".into(),
+        commit: "c".repeat(40),
+    };
+    JvmParser.parse(&ParseInput {
+        snapshot: &snapshot,
+        files: &files,
+        gitlinks: &[],
+        symlinks,
+        superproject_url: "",
+        limits: &Limits::DEFAULT,
+    })
+}
+
+/// The notes on files not read in full, as `path#line message`.
+fn open_notes(files: &[(&str, &str)]) -> Vec<String> {
+    let files: Vec<(String, String)> = files
+        .iter()
+        .map(|(p, t)| ((*p).to_string(), (*t).to_string()))
+        .collect();
+    let prefix = crate::model::not_in_full::PREFIX;
+    parse_all(&files, &[])
+        .diagnostics
+        .iter()
+        .filter_map(|d| {
+            let m = d.message.strip_prefix(prefix)?;
+            let line = d.provenance.line.map_or(String::new(), |l| format!("#{l}"));
+            Some(format!("{}{line} {m}", d.provenance.path))
+        })
+        .collect()
+}
+
+/// Twice the files of each kind, each with twice as much in it where one
+/// file can hold all: about twice the work of linking them.
+#[test]
+fn the_work_of_linking_a_build_grows_with_it() {
+    type Make = fn(usize) -> (Vec<(String, String)>, Vec<String>);
+    fn own<const N: usize>(f: [(&str, String); N]) -> Vec<(String, String)> {
+        f.into_iter().map(|(p, t)| (p.to_string(), t)).collect()
+    }
+    let shapes: [(&str, Make); 10] = [
+        ("a chain of applied scripts", |n| {
+            let link = |i: usize| {
+                (
+                    format!("g/s{i}.gradle"),
+                    format!("apply from: 's{}.gradle'\n", i + 1),
+                )
+            };
+            let mut f: Vec<_> = (0..n).map(link).collect();
+            f.push((format!("g/s{n}.gradle"), "x = 1\n".into()));
+            f.extend((0..n).map(|i| {
+                (
+                    format!("p{i}/build.gradle"),
+                    "apply from: '../g/s0.gradle'\n".into(),
+                )
+            }));
+            (f, vec![])
+        }),
+        ("scripts that apply every script", |n| {
+            let k = n / 40;
+            let every: String = (0..k)
+                .map(|i| format!("apply from: 's{i}.gradle'\n"))
+                .collect();
+            let f = (0..40).map(|i| (format!("g/a{i}.gradle"), every.clone()));
+            let mut f: Vec<_> = f.collect();
+            f.extend((0..k).map(|i| (format!("g/s{i}.gradle"), String::new())));
+            (f, vec![])
+        }),
+        ("classes that use each other", |n| {
+            let f = (0..n).map(|i| {
+                (
+                    format!("buildSrc/src/main/kotlin/C{i}.kt"),
+                    format!("class C{i} {{ val x = C{}() }}\n", (i + 1) % n),
+                )
+            });
+            let mut f: Vec<_> = f.collect();
+            f.extend((0..n).map(|i| (format!("p{i}/build.gradle"), format!("C{i}.go()\n"))));
+            (f, vec![])
+        }),
+        ("builds that include builds", |n| {
+            let mut f = Vec::new();
+            for i in 0..n {
+                f.push((
+                    format!("b{i}/settings.gradle"),
+                    format!("includeBuild('../b{}')\n", (i + 1) % n),
+                ));
+                f.push((
+                    format!("b{i}/build.gradle"),
+                    "plugins { id 'java-gradle-plugin' }\n".into(),
+                ));
+                f.push((
+                    format!("b{i}/build-logic/src/main/java/P{i}.java"),
+                    format!("class P{i} {{ void x() {{ p.getDependencies().add(y); }} }}\n"),
+                ));
+            }
+            (f, vec![])
+        }),
+        ("one settings script with every project", |n| {
+            let s: String = (0..n)
+                .map(|i| format!("include ':a{i}'\nproject(':a{i}').projectDir = file('d{i}')\n"))
+                .collect();
+            (own([("settings.gradle", s)]), vec!["elsewhere".into()])
+        }),
+        ("one catalog and one block with every plugin", |n| {
+            let cat: String = (0..n)
+                .map(|i| format!("a{i} = {{ id = \"x.a{i}\" }}\n"))
+                .collect();
+            let uses: String = (0..n)
+                .map(|i| format!("  alias(libs.plugins.a{i})\n"))
+                .collect();
+            (
+                own([
+                    ("gradle/libs.versions.toml", format!("[plugins]\n{cat}")),
+                    ("build.gradle", format!("plugins {{\n{uses}}}\n")),
+                ]),
+                vec![],
+            )
+        }),
+        ("every project gets every plugin from the root", |n| {
+            let uses: String = (0..n)
+                .map(|i| format!("  apply plugin: 'x.a{i}'\n"))
+                .collect();
+            let mut f = own([("build.gradle", format!("subprojects {{\n{uses}}}\n"))]);
+            f.extend((0..n).map(|i| (format!("p{i}/build.gradle"), String::new())));
+            (f, vec![])
+        }),
+        ("every project gets every script from the root", |n| {
+            let uses: String = (0..n)
+                .map(|i| format!("  apply plugin: 'c{i}'\n"))
+                .collect();
+            let mut f = own([("build.gradle", format!("subprojects {{\n{uses}}}\n"))]);
+            f.extend((0..n).map(|i| (format!("p{i}/build.gradle"), String::new())));
+            f.extend((0..n).map(|i| {
+                (
+                    format!("buildSrc/src/main/groovy/c{i}.gradle"),
+                    String::new(),
+                )
+            }));
+            (f, vec![])
+        }),
+        ("scripts of plugins that apply each other", |n| {
+            let every: String = (0..n / 8)
+                .map(|i| format!("apply plugin: 'c{i}'\n"))
+                .collect();
+            let mut f: Vec<_> = (0..8)
+                .map(|i| {
+                    (
+                        format!("buildSrc/src/main/groovy/c{i}.gradle"),
+                        every.clone(),
+                    )
+                })
+                .collect();
+            f.extend((0..n).map(|i| (format!("p{i}/build.gradle"), "apply plugin: 'c0'\n".into())));
+            (f, vec![])
+        }),
+        ("filters over every project", |n| {
+            let set: String = (0..n).map(|i| format!("\"p{i}\", ")).collect();
+            let mut f = own([(
+                "buildSrc/src/main/kotlin/S.kt",
+                format!("val skip = setOf({set}\"z\")\n"),
+            )]);
+            let one = "configure(subprojects.filter { !skip.contains(it.name) }) {\n  apply(plugin = \"c\")\n}\n";
+            f.extend(own([
+                ("build.gradle.kts", one.repeat(n)),
+                (
+                    "buildSrc/src/main/kotlin/c.gradle.kts",
+                    "dependencies { api(\"g:a:1\") }\n".into(),
+                ),
+            ]));
+            f.extend((0..n).map(|i| (format!("p{i}/build.gradle.kts"), String::new())));
+            (f, vec![])
+        }),
+    ];
+    for (what, make) in shapes {
+        let steps = |n: usize| {
+            let (files, links) = make(n);
+            crate::work::steps_of(|| {
+                parse_all(&files, &links);
+            })
+        };
+        let (one, two) = (steps(400), steps(800));
+        println!("{what}: {one} {two}");
+        assert!(one > 400 && two < one * 5 / 2, "{what}: {one} {two}");
+    }
+}
+
+/// A chain of scripts is followed to its end, however long it is, and a
+/// circle ends.
+#[test]
+fn a_chain_of_applied_scripts_is_followed_to_its_end() {
+    let chain = |n: usize, last: &str| {
+        let mut f = vec![(
+            "build.gradle".to_string(),
+            "apply from: 's0.gradle'\n".to_string(),
+        )];
+        for i in 0..n {
+            f.push((
+                format!("s{i}.gradle"),
+                format!("apply from: 's{}.gradle'\n", i + 1),
+            ));
+        }
+        f.push((format!("s{n}.gradle"), last.to_string()));
+        let f: Vec<(&str, &str)> = f.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
+        open_notes(&f)
+    };
+    let declares = "dependencies { api 'g:a:1' }\n";
+    let applied = "build.gradle#1 it applies a script that declares dependencies or was not read";
+    for n in [0, 1, 20, 2000] {
+        assert_eq!(chain(n, declares), [applied], "{n}");
+        assert!(chain(n, "x = 1\n").is_empty(), "{n}");
+        assert!(chain(n, "apply from: 's0.gradle'\n").is_empty(), "{n}");
+        assert_eq!(chain(n, "apply from: 'gone.gradle'\n"), [applied], "{n}");
+    }
+}
+
+/// A path is looked for beside the script and then at the root of the build.
+#[test]
+fn an_applied_script_is_found_beside_the_script_or_at_the_root() {
+    const EMPTY: &str = "x = 1\n";
+    const DECLARES: &str = "dependencies { api 'g:a:1' }\n";
+    let run = |from: &str, near: Option<&str>, root: Option<&str>| {
+        let script = format!("apply from: {from}\n");
+        let mut f = vec![
+            ("b/settings.gradle", ""),
+            ("b/svc/build.gradle", script.as_str()),
+        ];
+        f.extend(near.map(|t| ("b/svc/g/m.gradle", t)));
+        f.extend(root.map(|t| ("b/g/m.gradle", t)));
+        !open_notes(&f).is_empty()
+    };
+    let near = "'g/m.gradle'";
+    let root = "\"$rootDir/g/m.gradle\"";
+    for (from, a, b, want) in [
+        (near, Some(EMPTY), Some(DECLARES), false),
+        (near, Some(DECLARES), Some(EMPTY), true),
+        (near, None, Some(EMPTY), false),
+        (near, None, Some(DECLARES), true),
+        (near, None, None, true),
+        (root, Some(DECLARES), Some(EMPTY), false),
+        (root, Some(EMPTY), Some(DECLARES), true),
+        (root, Some(EMPTY), None, true),
+    ] {
+        assert_eq!(run(from, a, b), want, "{from} {a:?} {b:?}");
+    }
+}
+
+/// A convention script that adds a dependency by code counts for whoever
+/// applies it, also through another one, and not for the others.
+#[test]
+fn a_convention_script_that_adds_counts_for_its_users() {
+    let conv = |id: &str| format!("buildSrc/src/main/kotlin/{id}.gradle.kts");
+    let (adds, uses, plain) = (conv("adds"), conv("uses"), conv("plain"));
+    let run = |script: &str| {
+        open_notes(&[
+            ("build.gradle.kts", script),
+            (&adds, "dependencies.add(\"api\", \"g:a:1\")\n"),
+            (&uses, "plugins { id(\"adds\") }\n"),
+            (&plain, "dependencies { api(\"g:a:1\") }\n"),
+        ])
+    };
+    let note = |l: u32| format!("build.gradle.kts#{l} code of the build may add dependencies");
+    assert_eq!(run("plugins { id(\"adds\") }\n"), [note(1)]);
+    assert_eq!(run("\nplugins { id(\"uses\") }\n"), [note(2)]);
+    assert!(run("plugins { id(\"plain\") }\n").is_empty());
+    assert!(run("plugins { id(\"adds\") apply false }\n").is_empty());
+    assert!(run("plugins { adds apply false }\n").is_empty());
+    assert_eq!(run("plugins { adds }\n"), [note(1)]);
+}
+
+/// Which projects a plugin is for that is applied to more than one.
+#[test]
+fn a_plugin_for_other_projects_counts_for_these() {
+    let class = "class Adds { void apply(p) { p.dependencies.add('api', 'g:a:1') } }\n";
+    let run = |at: &str, script: &str| -> Vec<String> {
+        let mut f = vec![
+            ("settings.gradle", ""),
+            (
+                "buildSrc/src/main/groovy/my.rows.gradle",
+                "dependencies { api 'g:a:1' }\n",
+            ),
+            ("buildSrc/src/main/groovy/Adds.groovy", class),
+        ];
+        let all = [
+            "build.gradle",
+            "a/build.gradle",
+            "a/b/build.gradle",
+            "c/build.gradle",
+        ];
+        f.extend(all.iter().map(|p| (*p, if *p == at { script } else { "" })));
+        let mut noted: Vec<String> = open_notes(&f)
+            .iter()
+            .filter_map(|n| {
+                Some(
+                    n.split(['#', ' '])
+                        .next()?
+                        .trim_end_matches("build.gradle")
+                        .to_string(),
+                )
+            })
+            .collect();
+        noted.sort();
+        noted
+    };
+    let top = "build.gradle";
+    let a = "a/build.gradle";
+    for (at, script, want) in [
+        (top, "apply plugin: 'my.adds'", vec![""]),
+        (
+            top,
+            "allprojects { apply plugin: 'my.adds' }",
+            vec!["", "a/", "a/b/", "c/"],
+        ),
+        (
+            top,
+            "subprojects { apply plugin: 'my.adds' }",
+            vec!["", "a/", "a/b/", "c/"],
+        ),
+        (
+            top,
+            "subprojects.each { it.apply plugin: 'my.adds' }",
+            vec!["", "a/", "a/b/", "c/"],
+        ),
+        (
+            top,
+            "project(':a:b') { apply plugin: 'my.adds' }",
+            vec!["", "a/b/"],
+        ),
+        (
+            top,
+            "project(':a').pluginManager.apply('my.adds')",
+            vec!["", "a/"],
+        ),
+        (
+            top,
+            "configure(some) { apply plugin: 'my.adds' }",
+            vec!["", "a/", "a/b/", "c/"],
+        ),
+        (
+            top,
+            "configure(subprojects.filter { it.name != 'c' }) { apply plugin: 'my.adds' }",
+            vec!["", "a/", "a/b/"],
+        ),
+        (
+            a,
+            "subprojects { apply plugin: 'my.adds' }",
+            vec!["a/", "a/b/"],
+        ),
+        (
+            a,
+            "project(':c') { apply plugin: 'my.adds' }",
+            vec!["a/", "c/"],
+        ),
+        (a, "rootProject.apply plugin: 'my.adds'", vec!["", "a/"]),
+        // The rows of a convention script are read for its own project and
+        // for those that the root script names together.
+        (a, "apply plugin: 'my.rows'", vec![]),
+        (top, "subprojects { apply plugin: 'my.rows' }", vec![]),
+        (
+            a,
+            "subprojects { apply plugin: 'my.rows' }",
+            vec!["a/", "a/b/"],
+        ),
+        (
+            top,
+            "project(':c') { apply plugin: 'my.rows' }",
+            vec!["", "c/"],
+        ),
+        (
+            top,
+            "plugins.withId('java') { apply plugin: 'my.adds' }",
+            vec![""],
+        ),
+        (top, "apply plugin: 'java'", vec![]),
+    ] {
+        assert_eq!(run(at, script), want, "{at}: {script}");
+    }
+}
+
+/// More convention scripts than one project is read with are disclosed.
+#[test]
+fn convention_scripts_over_the_cap_are_disclosed() {
+    let run = |n: usize| {
+        let mut f: Vec<(String, String)> = (0..n)
+            .map(|i| {
+                (
+                    format!("buildSrc/src/main/kotlin/c{i}.gradle.kts"),
+                    String::new(),
+                )
+            })
+            .collect();
+        let uses: String = (0..n).map(|i| format!("  id 'c{i}'\n")).collect();
+        f.push(("build.gradle".into(), format!("plugins {{\n{uses}}}\n")));
+        let f: Vec<(&str, &str)> = f.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
+        open_notes(&f).len()
+    };
+    let max = super::gradle::MAX_CONVENTIONS;
+    assert_eq!((run(max), run(max + 1)), (0, 1));
+
+    // The same from the root script, for each of its projects.
+    let run = |n: usize| {
+        let mut f: Vec<(String, String)> = (0..n)
+            .map(|i| {
+                (
+                    format!("buildSrc/src/main/kotlin/c{i}.gradle.kts"),
+                    String::new(),
+                )
+            })
+            .collect();
+        let uses: String = (0..n)
+            .map(|i| format!("  apply plugin: 'c{i}'\n"))
+            .collect();
+        f.push(("build.gradle".into(), format!("subprojects {{\n{uses}}}\n")));
+        f.push(("a/build.gradle".into(), String::new()));
+        let f: Vec<(&str, &str)> = f.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
+        open_notes(&f)
+    };
+    assert!(run(max).is_empty());
+    assert_eq!(
+        run(max + 9),
+        ["a/build.gradle code of the build may add dependencies"]
+    );
+
+    // Few scripts, and many uses of each other.
+    let run = |k: usize| {
+        let every: String = (0..k).map(|i| format!("apply plugin: 'c{i}'\n")).collect();
+        let mut f: Vec<(String, String)> = (0..k)
+            .map(|i| {
+                (
+                    format!("buildSrc/src/main/groovy/c{i}.gradle"),
+                    every.clone(),
+                )
+            })
+            .collect();
+        f.push(("build.gradle".into(), "apply plugin: 'c0'\n".into()));
+        let f: Vec<(&str, &str)> = f.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
+        open_notes(&f).len()
+    };
+    let side = (1..).find(|k| k * k > super::gradle::MAX_FOLLOWED).unwrap();
+    assert_eq!((run(side - 1), run(side)), (0, 1));
+}
+
+/// A plugin of an included build whose sources are not read, because its
+/// folder has another name than usual: nothing says that it adds nothing.
+#[test]
+fn a_plugin_without_a_source_that_was_read_is_noted() {
+    const REGISTERED: &str = "plugins { id 'java-gradle-plugin' }\ngradlePlugin { plugins { x { id = 'my.x'; implementationClass = 'org.ex.X' } } }\n";
+    const ONLY: &str = "plugins { id 'java-gradle-plugin' }\n";
+    let run = |tooling: &str, settings: &str, script: &str, more: Option<(&str, &str)>| {
+        let settings = format!("includeBuild('tooling')\n{settings}");
+        let mut f = vec![
+            ("settings.gradle", settings.as_str()),
+            ("build.gradle", script),
+            ("tooling/settings.gradle", ""),
+            ("tooling/build.gradle", tooling),
+        ];
+        f.extend(more);
+        open_notes(&f)
+    };
+    let note = |f: &str| vec![format!("{f}#1 code of the build may add dependencies")];
+    let uses = "plugins { id 'my.x' }\n";
+    let versioned = "plugins { id 'my.x' version '1' }\n";
+    assert_eq!(run(REGISTERED, "", uses, None), note("build.gradle"));
+    assert_eq!(run(REGISTERED, "", versioned, None), note("build.gradle"));
+    assert!(run(REGISTERED, "", "plugins { id 'java' }\n", None).is_empty());
+    let in_settings = |t| run(t, "plugins { id 'my.x' }\n", "", None);
+    for tooling in [REGISTERED, ONLY] {
+        let noted = vec!["settings.gradle#2 code of the build may add dependencies".to_string()];
+        assert_eq!(in_settings(tooling), noted);
+    }
+    // Nor does anything say what a computed id is.
+    let computed = "apply plugin: name\n";
+    assert_eq!(run(ONLY, "", computed, None), note("build.gradle"));
+    assert!(run("", "", computed, None).is_empty());
+    // The class is read, and adds nothing.
+    let read = (
+        "buildSrc/src/main/java/org/ex/X.java",
+        "class X { void apply(Project p) {} }\n",
+    );
+    assert!(run(REGISTERED, "", uses, Some(read)).is_empty());
+}
+
+/// What a class does counts for the script that applies its plugin: that it
+/// applies a script, and a plugin by an alias. The build logic can take its
+/// catalog from another folder; a script of a project cannot.
+#[test]
+fn a_class_counts_for_what_it_applies() {
+    let run = |class: &str, script: &str| {
+        let catalog = "[plugins]\nmy-conv = { id = \"my.conv\" }\n";
+        !open_notes(&[
+            ("settings.gradle", "includeBuild('build-logic')\n"),
+            ("build.gradle", script),
+            ("catalogs/libs.versions.toml", catalog),
+            ("build-logic/settings.gradle", ""),
+            ("build-logic/src/main/kotlin/P.kt", class),
+            (
+                "build-logic/src/main/kotlin/my.conv.gradle.kts",
+                "dependencies { api(\"g:a:1\") }\n",
+            ),
+        ])
+        .is_empty()
+    };
+    let class =
+        |body: &str| format!("class P : Plugin<Project> {{ fun x(p: Project) {{ {body} }} }}\n");
+    let uses = "plugins { id 'my.p' }\n";
+    assert!(run(&class("p.apply(from = \"x.gradle\")"), uses));
+    assert!(run(
+        &class("p.pluginManager.apply(libs.plugins.my.conv.get().pluginId)"),
+        uses
+    ));
+    assert!(run(&class("p.pluginManager.apply(id)"), uses));
+    assert!(!run(&class("p.pluginManager.apply(\"java\")"), uses));
+    assert!(run(&class(""), "plugins { alias(libs.plugins.my.conv) }\n"));
+
+    // From outside, by an alias that only a catalog of another folder has.
+    let noted = open_notes(&[
+        ("build.gradle", "plugins { id 'my.a' }\n"),
+        (
+            "catalogs/libs.versions.toml",
+            "[plugins]\nx = \"org.ex.x:1.0\"\n",
+        ),
+        (
+            "buildSrc/src/main/kotlin/my.a.gradle.kts",
+            "plugins { alias(libs.plugins.x) }\n",
+        ),
+        (
+            "buildSrc/src/main/kotlin/my.b.gradle.kts",
+            "dependencies { api(\"g:a:1\") }\n",
+        ),
+    ]);
+    assert!(noted.is_empty(), "{noted:?}");
+}
+
+/// The `plugins` block also names the plugin as a dependency, so an id that
+/// is not known is noted there also when the repository has no plugin.
+#[test]
+fn an_unknown_id_in_the_plugins_block_is_noted() {
+    let run = |script: &str| open_notes(&[("build.gradle.kts", script)]).len();
+    assert_eq!(run("plugins { id(NAME) }\n"), 1);
+    assert_eq!(run("plugins { alias(libs.plugins.a) }\n"), 1);
+    assert_eq!(run("plugins { id(\"org.ex.a\") version \"1\" }\n"), 0);
+    assert_eq!(run("apply(plugin = NAME)\n"), 0);
+}
+
+/// A class that no script registers counts for the builds that have it, below
+/// them or by `includeBuild`, and for no other build of the repository.
+#[test]
+fn build_logic_counts_for_the_builds_that_include_it() {
+    let class = "class P : Plugin<Project> { fun x(p: Project) { p.dependencies.add(\"api\", \"g:a:1\") } }\n";
+    let uses = "plugins { id 'org.ex.a' }\n";
+    let noted = open_notes(&[
+        (
+            "app/settings.gradle",
+            "includeBuild('../shared/build-logic')\n",
+        ),
+        ("app/build.gradle", uses),
+        ("own/settings.gradle", ""),
+        ("own/build.gradle", uses),
+        ("own/buildSrc/src/main/kotlin/Q.kt", class),
+        ("other/settings.gradle", ""),
+        ("other/build.gradle", uses),
+        ("shared/build-logic/src/main/kotlin/P.kt", class),
+    ]);
+    let note = |b: &str| format!("{b}/build.gradle code of the build may add dependencies");
+    assert_eq!(noted, [note("app"), note("own")]);
+}
+
+/// What is registered with a class that adds nothing stays complete beside a
+/// class that adds and is registered under another id.
+#[test]
+fn a_registered_class_does_not_count_for_other_ids() {
+    let run = |script: &str| {
+        !open_notes(&[
+            ("build.gradle", script),
+            (
+                "buildSrc/build.gradle",
+                "gradlePlugin { plugins { x { id = 'my.x'; implementationClass = 'P' } } }\n",
+            ),
+            (
+                "buildSrc/src/main/kotlin/P.kt",
+                "class P : Plugin<Project> { fun x(p: Project) { p.dependencies.add(\"api\", \"g:a:1\") } }\n",
+            ),
+        ])
+        .is_empty()
+    };
+    assert!(run("plugins { id 'my.x' }\n"));
+    assert!(!run("plugins { id 'org.ex.outside' }\n"));
+}
+
+/// A script plugin of the build is no package, by an alias as by its id.
+#[test]
+fn a_script_plugin_of_the_build_is_no_dependency() {
+    let rows = |script: &str| -> Vec<String> {
+        let f = [
+            (
+                "gradle/libs.versions.toml",
+                "[plugins]\nmy-a = { id = \"my.a\" }\nx = { id = \"org.ex.x\", version = \"1\" }\n",
+            ),
+            ("build.gradle", script),
+            ("buildSrc/src/main/groovy/my.a.gradle", ""),
+        ];
+        let f: Vec<(String, String)> = f
+            .iter()
+            .map(|(p, t)| (p.to_string(), t.to_string()))
+            .collect();
+        let out = parse_all(&f, &[]);
+        out.dependencies
+            .iter()
+            .map(|d| d.coordinate.name.clone())
+            .collect()
+    };
+    assert!(rows("plugins { id 'my.a' }\n").is_empty());
+    assert!(rows("plugins { alias(libs.plugins.my.a) }\n").is_empty());
+    let marker = ["org.ex.x:org.ex.x.gradle.plugin"];
+    assert_eq!(rows("plugins { alias(libs.plugins.x) }\n"), marker);
+    assert_eq!(
+        rows("plugins { id(libs.plugins.x.get().pluginId) }\n"),
+        marker
+    );
+}
+
+/// A `<module>` without a POM at its place is noted, also one outside of the
+/// repository.
+#[test]
+fn a_maven_module_without_a_pom_is_noted() {
+    let pom = |body: &str| {
+        format!(
+            "<project><groupId>g</groupId><artifactId>a</artifactId><version>1</version>{body}</project>"
+        )
+    };
+    let run = |module: &str| {
+        let root = pom(&format!("<modules><module>{module}</module></modules>"));
+        open_notes(&[("pom.xml", &root), ("b/pom.xml", &pom(""))]).len()
+    };
+    for (module, want) in [
+        ("b", 0),
+        ("./b/", 0),
+        ("b/pom.xml", 0),
+        ("c", 1),
+        ("../b", 1),
+        ("${m}", 1),
+    ] {
+        assert_eq!(run(module), want, "{module}");
+    }
+}
+
+/// A build cannot apply the plugin that it makes itself: the one it applies
+/// is from outside.
+#[test]
+fn a_plugin_that_the_build_makes_is_not_the_one_it_applies() {
+    let run = |settings: &str| {
+        open_notes(&[
+            ("settings.gradle", settings),
+            ("build.gradle", "plugins { id 'my.x' version '1' }\n"),
+            (
+                "plugin/build.gradle",
+                "gradlePlugin { plugins { x { id = 'my.x'; implementationClass = 'org.ex.X' } } }\n",
+            ),
+        ])
+    };
+    assert!(run("include 'plugin'\n").is_empty());
+    assert_eq!(
+        run("includeBuild 'plugin'\n"),
+        ["build.gradle#1 code of the build may add dependencies"]
+    );
+}
+
+/// A catalog can have another name than its file, and a place of its own.
+#[test]
+fn a_catalog_that_settings_name_is_read() {
+    let run = |settings: &str| -> (Vec<String>, usize) {
+        let f = [
+            ("settings.gradle.kts", settings),
+            (
+                "gradle/pinned-libs.versions.toml",
+                "[libraries]\na = \"g:a:1\"\n[plugins]\nx = \"org.ex.x:1\"\n",
+            ),
+            (
+                "svc/build.gradle.kts",
+                "plugins { alias(pinned.plugins.x) }\ndependencies { api(pinned.a) }\n",
+            ),
+        ];
+        let f: Vec<(String, String)> = f
+            .iter()
+            .map(|(p, t)| (p.to_string(), t.to_string()))
+            .collect();
+        let out = parse_all(&f, &[]);
+        let rows = out.dependencies.iter().map(|d| d.coordinate.name.clone());
+        let mut rows: Vec<String> = rows.collect();
+        rows.sort();
+        let open = |d: &&Diagnostic| d.message.starts_with(crate::model::not_in_full::PREFIX);
+        (rows, out.diagnostics.iter().filter(open).count())
+    };
+    let named = |from: &str| {
+        run(&format!(
+            "dependencyResolutionManagement {{\n  versionCatalogs {{\n    create(\"pinned\") {{\n      from({from})\n    }}\n  }}\n}}\n"
+        ))
+    };
+    let rows = vec![
+        "g:a".to_string(),
+        "org.ex.x:org.ex.x.gradle.plugin".to_string(),
+    ];
+    assert_eq!(
+        named("files(\"gradle/pinned-libs.versions.toml\")"),
+        (rows, 0)
+    );
+    // One that is not in the repository.
+    assert_eq!(named("\"org.ex:catalog:1\"").1, 1);
+    assert_eq!(named("files(\"gradle/gone.versions.toml\")").1, 1);
+}

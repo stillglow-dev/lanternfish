@@ -830,6 +830,8 @@ pub mod not_in_full {
     /// Gradle: `apply from:`.
     pub const APPLIED: &str =
         "not read in full: it applies a script that declares dependencies or was not read";
+    /// Gradle: an alias that no catalog has, or a computed plugin id.
+    pub const PLUGIN: &str = "not read in full: it applies a plugin whose id is not known";
     /// MSBuild: an import of a file this reader does not look at.
     pub const IMPORT: &str = "not read in full: it imports a file that is not read";
     /// A workspace member or a Maven module without a manifest at its place.

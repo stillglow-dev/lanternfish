@@ -267,6 +267,11 @@ impl<'l> Out<'l> {
         false
     }
 
+    /// Whether a fact of the file `path` was dropped, as every later one is.
+    pub fn is_capped(&self, path: &str) -> bool {
+        self.capped.contains(path)
+    }
+
     pub fn module(&mut self, m: Module) -> Option<ModuleIdx> {
         if !self.admit(&m.provenance) {
             return None;

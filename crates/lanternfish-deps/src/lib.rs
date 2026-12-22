@@ -36,6 +36,7 @@ pub mod stats;
 pub mod store;
 pub mod version;
 
+mod work;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Context, Result};

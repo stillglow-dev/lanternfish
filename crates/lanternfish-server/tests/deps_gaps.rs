@@ -82,6 +82,29 @@ macro_rules! pom {
 }
 
 const BUILD: Want = Not("build.gradle");
+/// The build script of the project `svc`.
+const SVC: Want = Not("svc/build.gradle");
+
+/// A catalog with the plugin `my.left` as `my-left`.
+const CATALOG: (&str, &str) = (
+    "gradle/libs.versions.toml",
+    "[plugins]\nmy-left = { id = \"my.left\" }\n",
+);
+/// `my.left` as a script: its rows are read where it is applied.
+const LEFT_SCRIPT: (&str, &str) = (
+    "buildSrc/src/main/kotlin/my.left.gradle.kts",
+    "plugins { java }\ndependencies {\n    implementation(\"org.ex:left:1.0\")\n}\n",
+);
+/// `my.left` as a class: what it adds has no row.
+const LEFT_CLASS: (&str, &str) = (
+    "buildSrc/src/main/kotlin/LeftPlugin.kt",
+    "import org.gradle.api.*\n\nclass LeftPlugin : Plugin<Project> {\n    override fun apply(target: Project) {\n        target.dependencies.add(\"implementation\", \"org.ex:left:1.0\")\n    }\n}\n",
+);
+/// The build script that gives [`LEFT_CLASS`] its id.
+const LEFT_ID: (&str, &str) = (
+    "buildSrc/build.gradle.kts",
+    "plugins { `kotlin-dsl` }\ngradlePlugin {\n    plugins {\n        register(\"left\") {\n            id = libs.plugins.my.left.get().pluginId\n            implementationClass = \"LeftPlugin\"\n        }\n    }\n}\n",
+);
 
 const CASES: &[(&str, &str, Files, Want)] = &[
     // --- Gradle: a script that is applied.
@@ -322,6 +345,378 @@ const CASES: &[(&str, &str, Files, Want)] = &[
         (
             "buildSrc/src/main/kotlin/Versions.kt",
             "object Versions { const val left = \"1.0\" }\n"
+        )
+    ),
+    // A closure that is kept for later, and other forms of a declaration.
+    gradle!(
+        "b/kept-closure",
+        BUILD,
+        "plugins { id 'java' }\next.common = {\n    dependencies {\n        implementation 'org.ex:left:1.0'\n    }\n}\nproject.with(common)\n"
+    ),
+    gradle!(
+        "b/configuration-index",
+        Row,
+        "plugins { id 'java' }\ndependencies {\n    configurations[\"implementation\"](\"org.ex:left:1.0\")\n}\n"
+    ),
+    gradle!(
+        "b/configuration-named",
+        BUILD,
+        "plugins { id 'java' }\ndependencies {\n    configurations.named('implementation').get()('org.ex:left:1.0')\n}\n"
+    ),
+    (
+        "b/kept-platform",
+        LEFT,
+        &[
+            ("settings.gradle.kts", "rootProject.name = \"app\"\n"),
+            (
+                "build.gradle.kts",
+                "plugins { java }\ndependencies {\n    val bom = platform(\"org.ex:left:1.0\")\n    implementation(bom)\n}\n",
+            ),
+        ],
+        Row,
+    ),
+    gradle!(
+        "b/protoc",
+        Row,
+        "plugins { id 'java' }\nprotobuf {\n    protoc {\n        artifact = 'org.ex:left:1.0'\n    }\n}\n"
+    ),
+    gradle!(
+        "b/protoc-plugin",
+        Row,
+        "plugins { id 'java' }\nprotobuf {\n    plugins {\n        id('grpc') {\n            artifact = 'org.ex:left:1.0'\n        }\n    }\n}\n"
+    ),
+    // --- Gradle: every way to apply a plugin.
+    gradle!(
+        "c/alias-script",
+        Row,
+        "plugins { alias(libs.plugins.my.left) }\n",
+        CATALOG,
+        LEFT_SCRIPT
+    ),
+    gradle!(
+        "c/alias-class",
+        BUILD,
+        "plugins { alias(libs.plugins.my.left) }\n",
+        CATALOG,
+        LEFT_CLASS
+    ),
+    gradle!(
+        "c/alias-command",
+        BUILD,
+        "plugins { alias libs.plugins.my.left }\n",
+        CATALOG,
+        LEFT_CLASS
+    ),
+    gradle!(
+        "c/alias-registered",
+        BUILD,
+        "plugins { alias(libs.plugins.my.left) }\n",
+        (
+            "gradle/libs.versions.toml",
+            "[plugins]\nmy-left = { id = \"my.left\", version = \"1.0\" }\n"
+        ),
+        LEFT_CLASS,
+        LEFT_ID
+    ),
+    gradle!(
+        "c/alias-unspecified",
+        BUILD,
+        "plugins { alias(libs.plugins.my.left) }\n",
+        (
+            "gradle/libs.versions.toml",
+            "[plugins]\nmy-left = { id = \"my.left\", version = \"unspecified\" }\n"
+        ),
+        LEFT_CLASS
+    ),
+    // Nothing says what plugin this is.
+    gradle!(
+        "c/alias-unknown",
+        BUILD,
+        "plugins { alias(libs.plugins.my.right) }\n",
+        CATALOG
+    ),
+    gradle!(
+        "c/alias-no-catalog",
+        BUILD,
+        "plugins { alias(libs.plugins.my.left) }\n"
+    ),
+    gradle!(
+        "c/id-computed",
+        BUILD,
+        "plugins { id(\"my.${side}\") }\n",
+        LEFT_SCRIPT
+    ),
+    gradle!(
+        "c/id-of-alias",
+        Row,
+        "plugins { id(libs.plugins.my.left.get().pluginId) }\n",
+        CATALOG,
+        LEFT_SCRIPT
+    ),
+    gradle!("c/accessor", Row, "plugins { my.left }\n", LEFT_SCRIPT),
+    gradle!(
+        "c/kotlin",
+        Row,
+        "plugins { kotlin(\"left\") }\n",
+        (
+            "buildSrc/src/main/kotlin/org.jetbrains.kotlin.left.gradle.kts",
+            "dependencies {\n    implementation(\"org.ex:left:1.0\")\n}\n"
+        )
+    ),
+    gradle!(
+        "c/package",
+        Row,
+        "plugins { id 'org.ex.left' }\n",
+        (
+            "buildSrc/src/main/kotlin/org/ex/left.gradle.kts",
+            "package org.ex\n\nplugins { java }\ndependencies {\n    implementation(\"org.ex:left:1.0\")\n}\n"
+        )
+    ),
+    gradle!(
+        "c/apply-named",
+        Row,
+        "apply plugin: 'my.left'\n",
+        LEFT_SCRIPT
+    ),
+    gradle!(
+        "c/apply-alias",
+        Row,
+        "apply(plugin: libs.plugins.my.left.get().pluginId)\n",
+        CATALOG,
+        LEFT_SCRIPT
+    ),
+    gradle!(
+        "c/apply-closure",
+        Row,
+        "apply { plugin 'my.left' }\n",
+        LEFT_SCRIPT
+    ),
+    gradle!(
+        "c/apply-variable",
+        BUILD,
+        "def side = 'my.left'\napply plugin: side\n",
+        LEFT_SCRIPT
+    ),
+    gradle!(
+        "c/plugins-apply",
+        Row,
+        "plugins.apply('my.left')\n",
+        LEFT_SCRIPT
+    ),
+    gradle!(
+        "c/manager",
+        Row,
+        "pluginManager.apply('my.left')\n",
+        LEFT_SCRIPT
+    ),
+    gradle!(
+        "c/manager-class",
+        BUILD,
+        "project.getPluginManager().apply(\"my.left\")\n",
+        LEFT_CLASS
+    ),
+    gradle!(
+        "c/manager-block",
+        Row,
+        "with(pluginManager) {\n    apply(\"my.left\")\n}\n",
+        LEFT_SCRIPT
+    ),
+    gradle!(
+        "c/manager-find",
+        Row,
+        "pluginManager.apply(libs.findPlugin(\"my-left\").get().get().pluginId)\n",
+        CATALOG,
+        LEFT_SCRIPT
+    ),
+    // A plugin that applies another.
+    gradle!(
+        "c/nested-script",
+        Row,
+        "plugins { alias(libs.plugins.my.outer) }\n",
+        (
+            "gradle/libs.versions.toml",
+            "[plugins]\nmy-left = { id = \"my.left\" }\nmy-outer = { id = \"my.outer\" }\n"
+        ),
+        (
+            "buildSrc/src/main/kotlin/my.outer.gradle.kts",
+            "plugins { java }\npluginManager.apply(libs.plugins.my.left.get().pluginId)\n"
+        ),
+        LEFT_SCRIPT
+    ),
+    gradle!(
+        "c/nested-class",
+        BUILD,
+        "plugins { alias(libs.plugins.my.left) }\n",
+        CATALOG,
+        LEFT_ID,
+        (
+            "buildSrc/src/main/kotlin/LeftPlugin.kt",
+            "class LeftPlugin : Plugin<Project> {\n    override fun apply(target: Project) {\n        target.pluginManager.apply(\"my.inner\")\n    }\n}\n"
+        ),
+        (
+            "buildSrc/src/main/kotlin/my.inner.gradle.kts",
+            "dependencies {\n    implementation(\"org.ex:left:1.0\")\n}\n"
+        )
+    ),
+    gradle!(
+        "c/nested-helper",
+        BUILD,
+        "plugins { alias(libs.plugins.my.left) }\n",
+        CATALOG,
+        LEFT_ID,
+        (
+            "buildSrc/src/main/kotlin/LeftPlugin.kt",
+            "class LeftPlugin : Plugin<Project> {\n    override fun apply(target: Project) {\n        target.common()\n    }\n}\n"
+        ),
+        (
+            "buildSrc/src/main/kotlin/Common.kt",
+            "fun Project.common() {\n    dependencies { add(\"implementation\", \"org.ex:left:1.0\") }\n}\n"
+        )
+    ),
+    gradle!(
+        "c/applied-script",
+        BUILD,
+        "apply from: 'gradle/more.gradle'\n",
+        ("gradle/more.gradle", "apply plugin: 'my.left'\n"),
+        LEFT_SCRIPT
+    ),
+    // To other projects, and in settings.
+    (
+        "c/subprojects",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "rootProject.name = 'app'\ninclude 'svc'\n",
+            ),
+            (
+                "build.gradle",
+                "plugins { alias(libs.plugins.my.left) apply false }\nsubprojects {\n    apply plugin: 'my.left'\n}\n",
+            ),
+            ("svc/build.gradle", "\n"),
+            CATALOG,
+            LEFT_SCRIPT,
+        ],
+        Row,
+    ),
+    (
+        "c/subprojects-class",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "rootProject.name = 'app'\ninclude 'svc'\n",
+            ),
+            (
+                "build.gradle",
+                "allprojects {\n    pluginManager.apply(libs.plugins.my.left.get().pluginId)\n}\n",
+            ),
+            ("svc/build.gradle", "\n"),
+            CATALOG,
+            LEFT_CLASS,
+        ],
+        SVC,
+    ),
+    (
+        "c/one-project",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "rootProject.name = 'app'\ninclude 'svc'\n",
+            ),
+            (
+                "build.gradle",
+                "project(':svc') {\n    apply plugin: 'my.left'\n}\n",
+            ),
+            ("svc/build.gradle", "\n"),
+            LEFT_SCRIPT,
+        ],
+        SVC,
+    ),
+    (
+        "c/apply-false",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "rootProject.name = 'app'\ninclude 'svc'\n",
+            ),
+            (
+                "build.gradle",
+                "plugins { alias(libs.plugins.my.left) apply false }\n",
+            ),
+            (
+                "svc/build.gradle",
+                "plugins { alias(libs.plugins.my.left) }\n",
+            ),
+            CATALOG,
+            LEFT_CLASS,
+        ],
+        SVC,
+    ),
+    (
+        "c/settings-plugin",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "pluginManagement { includeBuild('build-logic') }\nplugins { id 'my.every' }\nrootProject.name = 'app'\n",
+            ),
+            ("build.gradle", JAVA),
+            (
+                "build-logic/src/main/kotlin/my.every.settings.gradle.kts",
+                "gradle.beforeProject {\n    dependencies.add(\"implementation\", \"org.ex:left:1.0\")\n}\n",
+            ),
+        ],
+        Not("settings.gradle"),
+    ),
+    (
+        "c/settings-class",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "pluginManagement { includeBuild('build-logic') }\nplugins { id 'my.left' }\nrootProject.name = 'app'\n",
+            ),
+            ("build.gradle", JAVA),
+            (
+                "build-logic/src/main/kotlin/LeftPlugin.kt",
+                "class LeftPlugin : Plugin<Settings> {\n    override fun apply(s: Settings) {\n        s.gradle.beforeProject { dependencies.add(\"implementation\", \"org.ex:left:1.0\") }\n    }\n}\n",
+            ),
+        ],
+        Not("settings.gradle"),
+    ),
+    (
+        "c/settings-every-project",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "rootProject.name = 'app'\ngradle.beforeProject {\n    apply plugin: 'my.left'\n}\n",
+            ),
+            ("build.gradle", JAVA),
+            LEFT_SCRIPT,
+        ],
+        Not("settings.gradle"),
+    ),
+    // Plugins that add nothing, beside one that does and is not applied.
+    gradle!(
+        "c/healthy",
+        Healthy,
+        "plugins {\n    alias(libs.plugins.my.plain)\n    alias(libs.plugins.outside)\n    alias(libs.plugins.my.left) apply false\n}\n",
+        (
+            "gradle/libs.versions.toml",
+            "[plugins]\nmy-left = { id = \"my.left\" }\nmy-plain = { id = \"my.plain\", version = \"unspecified\" }\noutside = { id = \"org.ex.outside\", version = \"1.0\" }\n"
+        ),
+        LEFT_CLASS,
+        (
+            "buildSrc/build.gradle.kts",
+            "plugins { `kotlin-dsl` }\ngradlePlugin {\n    plugins {\n        register(\"left\") {\n            id = \"my.left\"\n            implementationClass = \"LeftPlugin\"\n        }\n        register(\"plain\") {\n            id = libs.plugins.my.plain.get().pluginId\n            implementationClass = \"PlainPlugin\"\n        }\n    }\n}\n"
+        ),
+        (
+            "buildSrc/src/main/kotlin/PlainPlugin.kt",
+            "class PlainPlugin : Plugin<Project> {\n    override fun apply(target: Project) {\n        with(target.pluginManager) { apply(\"java-library\") }\n    }\n}\n"
         )
     ),
     // --- MSBuild.
@@ -879,6 +1274,11 @@ fn a_gradle_script_that_is_applied_is_not_taken_for_nothing() {
 #[test]
 fn code_that_adds_a_gradle_dependency_is_disclosed() {
     check("b/");
+}
+
+#[test]
+fn a_plugin_is_read_or_disclosed_however_it_is_applied() {
+    check("c/");
 }
 
 #[test]

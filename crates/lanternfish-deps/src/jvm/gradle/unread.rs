@@ -1,0 +1,904 @@
+//! Which scripts may add a dependency that has no row, over a whole build.
+//!
+//! [`gradle_reach`] says what one file does. Here the files are linked: a
+//! script applies scripts and plugins, a plugin is a script or a class of
+//! the build logic, and a class uses helpers, other plugins and scripts.
+//! What one of them adds counts for everything that uses it. The rows of a
+//! convention script are read for the projects that apply it; those of a
+//! script that is applied by path, by a class or by settings are not.
+//!
+//! Every link is looked at once ([`Links::settle`]), so the work grows with
+//! the size of the build and not with its square.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use super::{
+    Applied, Facts, Gradle, On, Out, ScriptKind, Spread, alias_key, basename, dirname,
+    gradle_reach, join, logic_dir, script_kind,
+};
+use crate::model::{DiagCode, Severity, not_in_full};
+use crate::parser::ups;
+use crate::work::step;
+use gradle_reach::{Named, Reach, Target};
+
+/// A source file of the build logic.
+pub(super) struct LogicSource {
+    /// The folder of its project.
+    pub(super) dir: String,
+    pub(super) of: gradle_reach::Source,
+}
+
+/// What the files of a build hold, beside [`Gradle`].
+#[derive(Default)]
+pub(super) struct Files<'a> {
+    /// By path: every script, also the settings plugins that [`Gradle`]
+    /// does not have.
+    pub(super) reach: HashMap<&'a str, Reach>,
+    /// What the settings plugins apply, by path.
+    pub(super) settings_plugins: Vec<(&'a str, Facts)>,
+    pub(super) logic: Vec<LogicSource>,
+    /// The plugins that build scripts register: the folder of the script,
+    /// the id and the name of the class.
+    pub(super) registered: Vec<(&'a str, Named, Option<String>)>,
+}
+
+/// Most convention plugins that one project is read with. A project with
+/// more is noted.
+pub(in crate::jvm) const MAX_CONVENTIONS: usize = 256;
+
+/// Most uses of one by another that are followed for one project. A project
+/// with more is noted.
+pub(in crate::jvm) const MAX_FOLLOWED: usize = 4096;
+
+/// Most filters of cross-project blocks that are compared with every
+/// project. A plugin behind a later one counts for all of them.
+const MAX_FILTERS: usize = 64;
+
+/// The folders of `dirs` and all above them. Each is looked at once.
+fn all_ups<'d>(dirs: impl Iterator<Item = &'d str>) -> HashSet<&'d str> {
+    let mut out = HashSet::new();
+    for d in dirs {
+        for u in ups(d) {
+            if !out.insert(u) {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// What a plugin is that something applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Plugin {
+    /// One of Gradle's own, or one with a version: it comes from outside.
+    Outside,
+    /// A script plugin of the build logic, by its index.
+    Script(usize),
+    /// One that a build script of this snapshot registers.
+    Registered(usize),
+    /// None of these: it may be a class of the build logic.
+    Unknown,
+    /// An alias that is in no catalog.
+    NoAlias,
+    /// Named by an expression.
+    Computed,
+}
+
+/// Finds what a [`Named`] plugin is.
+struct Plugins<'g> {
+    scripts: &'g HashMap<String, usize>,
+    /// Id by alias, over every catalog: for the build logic, whose catalogs
+    /// its settings can take from anywhere.
+    aliases: HashMap<&'g str, &'g str>,
+    /// Ids that something gives a version.
+    versioned: HashSet<&'g str>,
+    /// Ids that are registered, with their place in `Files::registered`.
+    registered: HashMap<String, usize>,
+}
+
+impl<'g> Plugins<'g> {
+    fn new(g: &'g Gradle<'_>, files: &Files<'_>) -> Self {
+        let mut p = Plugins {
+            scripts: &g.conventions,
+            aliases: HashMap::new(),
+            versioned: HashSet::new(),
+            registered: HashMap::new(),
+        };
+        // An included build can give its plugins the version "unspecified".
+        let pinned = |raw: &str| !raw.is_empty() && raw != "unspecified";
+        for c in &g.catalogs {
+            for (alias, pl) in &c.plugins {
+                step(1);
+                p.aliases.entry(alias).or_insert(&pl.id);
+                if pl.version.as_ref().is_some_and(|v| pinned(&v.raw)) {
+                    p.versioned.insert(&pl.id);
+                }
+            }
+        }
+        for f in g.scripts.iter().map(|s| &s.facts) {
+            p.versioned.extend(f.managed.iter().map(String::as_str));
+            let ids = f.plugins.iter().filter(|u| u.version.is_some());
+            p.versioned.extend(ids.filter_map(|u| u.id.as_deref()));
+        }
+        // Only a build that this one includes can make a plugin for it.
+        let included: HashSet<&str> = g.included.iter().map(String::as_str).collect();
+        for (i, (dir, named, _)) in files.registered.iter().enumerate() {
+            if logic_dir(dir).is_none() && !ups(dir).any(|d| included.contains(d)) {
+                continue;
+            }
+            if let Some(id) = p.id(g, dir, named, true) {
+                p.registered.entry(id.to_string()).or_insert(i);
+            }
+        }
+        p
+    }
+
+    /// The id that `named` stands for in a script of `dir`. `logic`: a file
+    /// of the build logic, which may use a catalog of another folder.
+    fn id<'n>(&self, g: &'n Gradle<'_>, dir: &str, named: &'n Named, logic: bool) -> Option<&'n str>
+    where
+        'g: 'n,
+    {
+        match named {
+            Named::Id(id) => Some(id),
+            Named::Alias(catalog, alias) => {
+                let key = alias_key(alias);
+                let name = catalog.as_deref().unwrap_or("libs");
+                let near = g.catalog_near(dir, name);
+                match near.and_then(|c| c.plugins.get(&key)) {
+                    Some(pl) => Some(&pl.id),
+                    None if logic => self.aliases.get(key.as_str()).copied(),
+                    None => None,
+                }
+            }
+            Named::Computed => None,
+        }
+    }
+
+    fn find(&self, g: &Gradle<'_>, dir: &str, named: &Named, logic: bool) -> Plugin {
+        let Some(id) = self.id(g, dir, named, logic) else {
+            return match named {
+                Named::Alias(..) => Plugin::NoAlias,
+                _ => Plugin::Computed,
+            };
+        };
+        if let Some(&s) = self.scripts.get(id) {
+            Plugin::Script(s)
+        } else if let Some(&r) = self.registered.get(id) {
+            Plugin::Registered(r)
+        } else if gradle_reach::is_core_plugin(id) || self.versioned.contains(id) {
+            Plugin::Outside
+        } else {
+            Plugin::Unknown
+        }
+    }
+}
+
+/// What is known of a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Is {
+    /// It may add a dependency that has no row.
+    Adds,
+    /// That, or it declares one: whoever does not read its rows misses it.
+    Declares,
+}
+
+/// Why a script is noted.
+type Why = (Option<u32>, &'static str);
+
+/// `from` uses something: when that thing `on`, then `from` is `gives`.
+struct Link {
+    from: usize,
+    on: Is,
+    gives: Is,
+    why: Why,
+}
+
+/// Every file and name of the build, and what uses what.
+#[derive(Default)]
+struct Links {
+    /// By the thing that is used.
+    used_by: Vec<Vec<Link>>,
+    adds: Vec<Option<Why>>,
+    declares: Vec<bool>,
+    todo: Vec<(usize, Is)>,
+}
+
+impl Links {
+    fn node(&mut self) -> usize {
+        self.used_by.push(Vec::new());
+        self.adds.push(None);
+        self.declares.push(false);
+        self.adds.len() - 1
+    }
+
+    fn link(&mut self, from: usize, to: usize, on: Is, gives: Is, why: Why) {
+        if let Some(l) = self.used_by.get_mut(to) {
+            l.push(Link {
+                from,
+                on,
+                gives,
+                why,
+            });
+        }
+    }
+
+    fn mark(&mut self, n: usize, is: Is, why: Why) {
+        if is == Is::Adds
+            && let Some(a @ None) = self.adds.get_mut(n)
+        {
+            *a = Some(why);
+            self.todo.push((n, Is::Adds));
+        }
+        if let Some(d @ false) = self.declares.get_mut(n) {
+            *d = true;
+            self.todo.push((n, Is::Declares));
+        }
+    }
+
+    /// Carry every mark along the links. A file gets each of its two marks
+    /// once, so a link is looked at twice at most.
+    fn settle(&mut self) {
+        while let Some((n, is)) = self.todo.pop() {
+            let links = self.used_by.get_mut(n).map(std::mem::take);
+            let links = links.unwrap_or_default();
+            for l in &links {
+                step(1);
+                if l.on == is {
+                    self.mark(l.from, l.gives, l.why);
+                }
+            }
+            if let Some(u) = self.used_by.get_mut(n) {
+                *u = links;
+            }
+        }
+    }
+
+    fn adds(&self, n: usize) -> Option<Why> {
+        self.adds.get(n).copied().flatten()
+    }
+}
+
+/// A plugin that the root script applies to other projects.
+struct FromRoot<'g> {
+    plugin: Plugin,
+    spread: &'g Spread,
+}
+
+/// What the build applies beyond the script it is written in.
+#[derive(Default)]
+struct Cross {
+    /// By build root: projects by path, and those below a path (with `true`).
+    projects: HashMap<String, HashSet<(String, bool)>>,
+}
+
+impl Gradle<'_> {
+    /// Fill [`super::Project::conventions`], and note every settings and
+    /// build script that may add a dependency which has no row.
+    pub(super) fn link(&mut self, files: &Files<'_>, symlinks: &[String], out: &mut Out<'_>) {
+        let found = self.find_unread(files, symlinks);
+        for (p, c) in self.projects.iter_mut().zip(found.conventions) {
+            p.conventions = c;
+        }
+        self.applied_scripts = found.applied_scripts;
+        for (s, line, msg) in found.notes {
+            if let Some(sc) = self.scripts.get(s) {
+                out.diag(
+                    sc.file.at(line),
+                    Severity::Info,
+                    DiagCode::UnevaluatedExpression,
+                    msg.into(),
+                );
+            }
+        }
+    }
+
+    fn find_unread(&self, files: &Files<'_>, symlinks: &[String]) -> Found {
+        let plugins = Plugins::new(self, files);
+        let mut links = Links::default();
+        let mut found = Found::default();
+
+        // One node per script, in the order of `self.scripts`; then the
+        // settings plugins, the sources and the names these define.
+        for _ in &self.scripts {
+            links.node();
+        }
+        let mut at: HashMap<&str, usize> = HashMap::new();
+        for (i, s) in self.scripts.iter().enumerate() {
+            at.insert(s.file.path.as_str(), i);
+        }
+        for (path, _) in &files.settings_plugins {
+            let n = links.node();
+            at.insert(path, n);
+        }
+        let settings_plugin: HashMap<&str, usize> = files
+            .settings_plugins
+            .iter()
+            .filter_map(|(path, _)| {
+                let b = basename(path);
+                let id = b
+                    .strip_suffix(".settings.gradle.kts")
+                    .or_else(|| b.strip_suffix(".settings.gradle"))?;
+                Some((id, *at.get(path)?))
+            })
+            .collect();
+        let sources: Vec<usize> = files.logic.iter().map(|_| links.node()).collect();
+        let mut names: HashMap<&str, usize> = HashMap::new();
+        let mut classes: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (l, &n) in files.logic.iter().zip(&sources) {
+            if l.of.adds || l.of.applies {
+                links.mark(n, Is::Adds, CODE);
+            }
+            for (k, name) in l.of.defines.iter().enumerate() {
+                step(1);
+                let node = *names.entry(name).or_insert_with(|| links.node());
+                links.link(node, n, Is::Adds, Is::Adds, CODE);
+                if k < l.of.classes {
+                    classes.entry(name).or_default().push(n);
+                }
+            }
+        }
+        // A registered plugin is its class. Nothing says what one adds whose
+        // class was not read: see `missing`.
+        let mut has_id: HashSet<&str> = HashSet::new();
+        let registered: Vec<Option<usize>> = files
+            .registered
+            .iter()
+            .map(|(_, _, class)| {
+                let class = class.as_deref()?;
+                let node = classes.contains_key(class).then(|| names.get(class))??;
+                has_id.insert(class);
+                Some(*node)
+            })
+            .collect();
+
+        // Anything local that a plugin named by an expression could be.
+        let local = links.node();
+        for &c in self.conventions.values() {
+            links.link(local, c, Is::Declares, Is::Adds, CODE);
+        }
+        // A class that no script registers: it can have any id.
+        let nameless = links.node();
+        for (l, &n) in files.logic.iter().zip(&sources) {
+            links.link(local, n, Is::Adds, Is::Adds, CODE);
+            let own = l.of.defines.get(..l.of.classes).unwrap_or(&[]);
+            if !own.is_empty() && !own.iter().any(|c| has_id.contains(c.as_str())) {
+                links.link(nameless, n, Is::Adds, Is::Adds, CODE);
+            }
+        }
+
+        let missing = links.node();
+        links.mark(missing, Is::Adds, CODE);
+        let scopes = Scopes::new(self, files);
+        // What an included build may hold whose sources are not read.
+        let foreign = links.node();
+        if !scopes.unread.is_empty() {
+            links.mark(local, Is::Adds, CODE);
+            links.mark(foreign, Is::Adds, CODE);
+        }
+
+        // What each file applies. `reads`: the rows of a convention script
+        // are read for whoever applies it here.
+        let use_plugin = |links: &mut Links, n: usize, plugin: Plugin, line, reads: bool| {
+            let why = (line, not_in_full::CODE);
+            let on = if reads { Is::Adds } else { Is::Declares };
+            match plugin {
+                Plugin::Outside => {}
+                Plugin::Script(s) => {
+                    links.link(n, s, on, Is::Adds, why);
+                    links.link(n, s, Is::Declares, Is::Declares, why);
+                }
+                Plugin::Registered(r) => match registered.get(r).copied().flatten() {
+                    Some(class) => links.link(n, class, Is::Adds, Is::Adds, why),
+                    None => links.link(n, missing, Is::Adds, Is::Adds, why),
+                },
+                // For the scripts of projects and conventions this rests
+                // on the build of the project: see below.
+                Plugin::Unknown if reads => {}
+                Plugin::Unknown => {
+                    links.link(n, nameless, Is::Adds, Is::Adds, why);
+                    links.link(n, foreign, Is::Adds, Is::Adds, why);
+                }
+                Plugin::NoAlias | Plugin::Computed => {
+                    links.link(n, local, Is::Adds, Is::Adds, why);
+                }
+            }
+        };
+        let mention = |links: &mut Links, n: usize, words: &HashSet<String>| {
+            let mut hit: Vec<&str> = words
+                .iter()
+                .filter(|w| {
+                    step(1);
+                    names.contains_key(w.as_str())
+                })
+                .map(String::as_str)
+                .collect();
+            // The first reason wins: always the same one.
+            hit.sort_unstable();
+            for w in hit {
+                if let Some(&name) = names.get(w) {
+                    links.link(n, name, Is::Adds, Is::Adds, CODE);
+                }
+            }
+        };
+
+        let own = self
+            .scripts
+            .iter()
+            .map(|s| (s.file.path.as_str(), &s.facts));
+        let extra = files.settings_plugins.iter().map(|(p, f)| (*p, f));
+        let mut unknown = vec![false; self.scripts.len()];
+        let mut script_uses: Vec<Vec<(usize, String)>> = vec![Vec::new(); self.scripts.len()];
+        let mut cross = Cross::default();
+        for (n, (path, facts)) in own.chain(extra).enumerate() {
+            let dir = dirname(path);
+            let kind = script_kind(path);
+            let settings = matches!(kind, None | Some(ScriptKind::Settings));
+            let convention = kind == Some(ScriptKind::Convention);
+            let is_root = self
+                .root_project(dir)
+                .is_some_and(|r| r.script == n && r.dir == r.root);
+            if let Some(r) = files.reach.get(path) {
+                if let Some(l) = r.adds.or(facts.opaque) {
+                    links.mark(n, Is::Adds, (Some(l), not_in_full::CODE));
+                }
+                self.link_scripts(&mut links, &at, path, n, r);
+                // A project uses the names of its own build: see below.
+                if kind != Some(ScriptKind::Build) {
+                    mention(&mut links, n, &r.words);
+                }
+            }
+            if !facts.deps.is_empty()
+                || (kind == Some(ScriptKind::ScriptPlugin) && !facts.plugins.is_empty())
+            {
+                links.mark(n, Is::Declares, CODE);
+            }
+            for u in &facts.uses {
+                step(1);
+                let plugin = match plugins.id(self, dir, &u.named, convention) {
+                    Some(id) if settings && settings_plugin.contains_key(id) => {
+                        if let Some(&s) = settings_plugin.get(id) {
+                            links.link(n, s, Is::Adds, Is::Adds, (Some(u.line), CODE.1));
+                        }
+                        continue;
+                    }
+                    _ => plugins.find(self, dir, &u.named, convention),
+                };
+                // A plugin block names the plugin as a dependency too.
+                let nowhere = match plugin {
+                    Plugin::NoAlias => !convention,
+                    Plugin::Computed => u.block && !convention,
+                    _ => false,
+                };
+                if nowhere {
+                    links.mark(n, Is::Adds, (Some(u.line), not_in_full::PLUGIN));
+                    continue;
+                }
+                let reads = !settings
+                    && match &u.on {
+                        On::Own => true,
+                        On::Spread(_) => is_root,
+                        On::Project(p) => p == ":" && is_root,
+                        On::Others => false,
+                    };
+                use_plugin(&mut links, n, plugin, Some(u.line), reads);
+                if let (Plugin::Unknown, Some(x)) = (plugin, unknown.get_mut(n)) {
+                    *x = true;
+                }
+                if let (Plugin::Script(s), Some(v)) = (plugin, script_uses.get_mut(n))
+                    && here(u)
+                    && let Some(id) = plugins.id(self, dir, &u.named, convention)
+                {
+                    v.push((s, id.to_string()));
+                }
+            }
+        }
+        for (l, &n) in files.logic.iter().zip(&sources) {
+            for u in &l.of.plugins {
+                let plugin = plugins.find(self, &l.dir, u, true);
+                use_plugin(&mut links, n, plugin, None, false);
+            }
+            mention(&mut links, n, &l.of.words);
+        }
+        links.settle();
+
+        // Settings scripts.
+        let linked: HashSet<&str> = symlinks.iter().map(String::as_str).collect();
+        for (root, &s) in &self.settings {
+            if let Some((line, msg)) = links.adds(s) {
+                found.notes.push((s, line, msg));
+            }
+            if let Some(line) = self.linked_project(root, &linked) {
+                found.notes.push((s, Some(line), not_in_full::LINK));
+            }
+        }
+
+        // What scripts apply to projects other than their own.
+        let brings = |plugin: Plugin| match plugin {
+            Plugin::Script(s) => links.declares.get(s).copied().unwrap_or(false),
+            Plugin::Registered(r) => {
+                let class = registered.get(r).copied().flatten().unwrap_or(missing);
+                links.adds(class).is_some()
+            }
+            Plugin::Unknown => links.adds(nameless).or(links.adds(foreign)).is_some(),
+            Plugin::NoAlias | Plugin::Computed => links.adds(local).is_some(),
+            Plugin::Outside => false,
+        };
+        let mut from_root: HashMap<&str, Vec<FromRoot<'_>>> = HashMap::new();
+        for p in &self.projects {
+            let Some(sc) = self.scripts.get(p.script) else {
+                continue;
+            };
+            let is_root = p.dir == p.root;
+            for u in &sc.facts.uses {
+                step(1);
+                let target = match &u.on {
+                    On::Own => continue,
+                    On::Spread(spread) if is_root => {
+                        let plugin = plugins.find(self, &p.dir, &u.named, false);
+                        if matches!(plugin, Plugin::Script(_)) || brings(plugin) {
+                            let list = from_root.entry(p.root.as_str()).or_default();
+                            list.push(FromRoot { plugin, spread });
+                        }
+                        continue;
+                    }
+                    On::Spread(_) => (p.path.clone(), true),
+                    On::Project(x) => (x.clone(), false),
+                    On::Others => (":".to_string(), true),
+                };
+                if brings(plugins.find(self, &p.dir, &u.named, false)) {
+                    cross
+                        .projects
+                        .entry(p.root.clone())
+                        .or_default()
+                        .insert(target);
+                }
+            }
+        }
+        for list in from_root.values_mut() {
+            distinct(list);
+        }
+
+        // Projects.
+        let logic_dirs: HashSet<&str> = files.logic.iter().map(|l| l.dir.as_str()).collect();
+        let opaque: HashSet<&str> = names
+            .iter()
+            .filter(|(_, n)| links.adds(**n).is_some())
+            .map(|(w, _)| *w)
+            .collect();
+        let served = scopes.served(
+            files
+                .logic
+                .iter()
+                .zip(&sources)
+                .filter(|(_, n)| links.adds(**n).is_some())
+                .map(|(l, _)| l.dir.as_str()),
+        );
+        // Builds that have a project beside their root project.
+        let with_others: HashSet<&str> = self
+            .projects
+            .iter()
+            .filter(|p| p.dir != p.root)
+            .map(|p| p.root.as_str())
+            .collect();
+        for p in &self.projects {
+            let own = script_uses.get(p.script).map(Vec::as_slice).unwrap_or(&[]);
+            let mut roots: Vec<usize> = own.iter().map(|(s, _)| *s).collect();
+            let mut note: Option<Why> = links.adds(p.script);
+            if p.dir != p.root {
+                for r in from_root.get(p.root.as_str()).into_iter().flatten() {
+                    step(1);
+                    if self.excluded(p, &r.spread.excl).is_some() {
+                        continue;
+                    }
+                    match r.plugin {
+                        Plugin::Script(s) => roots.push(s),
+                        _ => note = note.or(Some(CODE)),
+                    }
+                }
+            } else if from_root
+                .get(p.root.as_str())
+                .is_some_and(|l| l.iter().any(|r| !r.spread.with_self))
+                && !with_others.contains(p.root.as_str())
+            {
+                // `subprojects { ... }` of a build with one project here.
+                let l = from_root.get(p.root.as_str()).into_iter().flatten();
+                roots.extend(l.filter_map(|r| match r.plugin {
+                    Plugin::Script(s) => Some(s),
+                    _ => None,
+                }));
+            }
+            let (conventions, all) = closure(&roots, &script_uses, self.limits.max_indirection);
+            if !all || conventions.iter().any(|&c| links.adds(c).is_some()) {
+                note = note.or(Some(CODE));
+            }
+            if note.is_none() && cross.reaches(&p.root, &p.path) {
+                note = Some(CODE);
+            }
+            // The build logic does not use itself.
+            let logic = logic_dir(&p.dir).is_some()
+                || ups(&p.dir).any(|d| logic_dirs.contains(d) || scopes.unread.contains(d));
+            if note.is_none() && !logic {
+                let hidden = scopes.hidden.contains(p.root.as_str());
+                let serves = served.contains(p.root.as_str());
+                let mut scripts = std::iter::once(p.script).chain(conventions.iter().copied());
+                let any_id = hidden || (serves && links.adds(nameless).is_some());
+                let words = |s: usize| {
+                    let path = self.scripts.get(s).map(|s| s.file.path.as_str());
+                    path.and_then(|p| files.reach.get(p)).map(|r| &r.words)
+                };
+                let names = serves
+                    && words(p.script).is_some_and(|w| {
+                        w.iter().any(|w| {
+                            step(1);
+                            opaque.contains(w.as_str())
+                        })
+                    });
+                if names || (any_id && scripts.any(|s| unknown.get(s) == Some(&true))) {
+                    note = Some(CODE);
+                }
+            }
+            if let Some((line, msg)) = note {
+                found.notes.push((p.script, line, msg));
+            }
+            found.conventions.push(conventions);
+        }
+        found.applied_scripts = script_uses;
+        found
+    }
+
+    /// Link the scripts that `apply from:` of the script `n` names.
+    fn link_scripts(
+        &self,
+        links: &mut Links,
+        at: &HashMap<&str, usize>,
+        path: &str,
+        n: usize,
+        r: &Reach,
+    ) {
+        if r.applies.is_empty() {
+            return;
+        }
+        let dir = dirname(path);
+        let root = self.build_root(dir);
+        for (line, target) in &r.applies {
+            step(1);
+            let places = match target {
+                Target::Near(p) => vec![join(dir, p), join(&root, p)],
+                Target::Root(p) => vec![join(&root, p)],
+                Target::Unknown => Vec::new(),
+            };
+            let why = (Some(*line), not_in_full::APPLIED);
+            match places.iter().flatten().find_map(|p| at.get(p.as_str())) {
+                Some(&t) => links.link(n, t, Is::Declares, Is::Adds, why),
+                None => links.mark(n, Is::Adds, why),
+            }
+        }
+    }
+
+    /// The line of an `include(":a")` whose folder, or one above it, is a
+    /// symbolic link.
+    fn linked_project(&self, root: &str, symlinks: &HashSet<&str>) -> Option<u32> {
+        if symlinks.is_empty() {
+            return None;
+        }
+        let f = self.settings_facts(root)?;
+        let mut moved: HashMap<&str, &str> = HashMap::new();
+        for (path, dir) in &f.project_dirs {
+            step(1);
+            moved.entry(path).or_insert(dir);
+        }
+        f.includes
+            .iter()
+            .find(|(path, _)| {
+                step(1);
+                let dir = match moved.get(path.as_str()) {
+                    Some(d) => (*d).to_string(),
+                    None => path.trim_start_matches(':').replace(':', "/"),
+                };
+                join(root, &dir).is_some_and(|d| ups(&d).any(|d| symlinks.contains(d)))
+            })
+            .map(|(_, line)| *line)
+    }
+}
+
+const CODE: Why = (None, not_in_full::CODE);
+
+/// Whether the project of the script has the plugin itself.
+fn here(u: &Applied) -> bool {
+    match &u.on {
+        On::Own => true,
+        On::Spread(s) => s.with_self,
+        On::Project(p) => p == ":",
+        On::Others => false,
+    }
+}
+
+/// Leave out what is there already, and every filter after the first
+/// [`MAX_FILTERS`].
+fn distinct(list: &mut Vec<FromRoot<'_>>) {
+    static ALL: Spread = Spread {
+        with_self: false,
+        excl: Vec::new(),
+    };
+    let mut filters = 0usize;
+    let mut scripts = 0usize;
+    let mut seen: HashSet<String> = HashSet::new();
+    list.retain_mut(|r| {
+        step(1);
+        if !r.spread.excl.is_empty() {
+            filters += 1;
+            if filters <= MAX_FILTERS {
+                return true;
+            }
+            r.spread = &ALL;
+        }
+        // What is no script only says that something is missing.
+        let key = match r.plugin {
+            Plugin::Script(s) => format!("{s}"),
+            _ => String::new(),
+        };
+        // One more than a project is read with, so that it is noted.
+        let script = matches!(r.plugin, Plugin::Script(_));
+        let new = !(script && scripts > MAX_CONVENTIONS) && seen.insert(key);
+        scripts += usize::from(new && script);
+        new
+    });
+}
+
+/// The convention plugins that `roots` apply, themselves included, nearest
+/// first, and whether these are all.
+fn closure(roots: &[usize], uses: &[Vec<(usize, String)>], max_depth: usize) -> (Vec<usize>, bool) {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut open: Vec<(usize, usize)> = Vec::new();
+    let mut whole = true;
+    let visit = |c: usize, d: usize, out: &mut Vec<usize>, open: &mut Vec<(usize, usize)>| {
+        step(1);
+        if out.len() >= MAX_CONVENTIONS {
+            return false;
+        }
+        out.push(c);
+        open.push((c, d));
+        true
+    };
+    for &c in roots {
+        if seen.insert(c) {
+            whole &= visit(c, 1, &mut out, &mut open);
+        }
+    }
+    let mut followed = 0usize;
+    while let Some((s, d)) = open.pop() {
+        for (c, _) in uses.get(s).into_iter().flatten() {
+            step(1);
+            followed += 1;
+            if followed > MAX_FOLLOWED {
+                return (out, false);
+            }
+            if seen.contains(c) {
+                continue;
+            }
+            if d > max_depth || out.len() >= MAX_CONVENTIONS {
+                whole = false;
+                break;
+            }
+            seen.insert(*c);
+            whole &= visit(*c, d + 1, &mut out, &mut open);
+        }
+    }
+    (out, whole)
+}
+
+impl Cross {
+    /// Whether something is applied to the project `path` of the build.
+    fn reaches(&self, root: &str, path: &str) -> bool {
+        let Some(t) = self.projects.get(root) else {
+            return false;
+        };
+        if t.contains(&(path.to_string(), false)) {
+            return true;
+        }
+        let mut up = path;
+        loop {
+            step(1);
+            let at = if up.is_empty() { ":" } else { up };
+            if t.contains(&(at.to_string(), true)) {
+                return true;
+            }
+            match up.rsplit_once(':') {
+                Some((u, _)) => up = u,
+                None => return false,
+            }
+        }
+    }
+}
+
+/// Which build a source of the build logic serves.
+struct Scopes<'g> {
+    /// The folders that a settings script includes as a build, by root.
+    includes: Vec<(&'g str, Vec<String>)>,
+    /// Included builds that make plugins and whose sources are not read,
+    /// because their folder does not have one of the usual names.
+    unread: BTreeSet<String>,
+    /// The builds that include one of `unread`.
+    hidden: HashSet<&'g str>,
+}
+
+impl<'g> Scopes<'g> {
+    fn new(g: &'g Gradle<'_>, files: &Files<'_>) -> Self {
+        let makes = all_ups(g.projects.iter().filter_map(|p| {
+            let s = g.scripts.get(p.script)?;
+            let makes = s.facts.applied.iter().any(|a| {
+                step(1);
+                matches!(
+                    a.trim_matches('`').trim_start_matches("org.gradle."),
+                    "java-gradle-plugin" | "groovy-gradle-plugin" | "kotlin-dsl"
+                )
+            });
+            makes.then_some(p.dir.as_str())
+        }));
+        let read = all_ups(files.logic.iter().map(|l| l.dir.as_str()));
+        let unread: BTreeSet<String> = g
+            .included
+            .iter()
+            .filter(|i| {
+                step(1);
+                makes.contains(i.as_str()) && logic_dir(i).is_none() && !read.contains(i.as_str())
+            })
+            .cloned()
+            .collect();
+        let includes: Vec<(&str, Vec<String>)> = g
+            .settings
+            .keys()
+            .map(|root| {
+                let f = g.settings_facts(root).into_iter();
+                let dirs = f.flat_map(|f| &f.include_builds);
+                (root.as_str(), dirs.filter_map(|b| join(root, b)).collect())
+            })
+            .collect();
+        let hidden = includes
+            .iter()
+            .filter(|(_, dirs)| {
+                step(dirs.len());
+                dirs.iter().any(|d| unread.contains(d))
+            })
+            .map(|(root, _)| *root)
+            .collect();
+        Scopes {
+            includes,
+            unread,
+            hidden,
+        }
+    }
+
+    /// The builds that have a source in one of `dirs`: below them, or in a
+    /// build they include.
+    fn served(&self, dirs: impl Iterator<Item = &'g str>) -> HashSet<&'g str> {
+        let up = all_ups(dirs);
+        let mut out: HashSet<&str> = self
+            .includes
+            .iter()
+            .filter(|(root, dirs)| {
+                step(dirs.len());
+                up.contains(root) || dirs.iter().any(|d| up.contains(d.as_str()))
+            })
+            .map(|(root, _)| *root)
+            .collect();
+        // Without a settings script the root is the build.
+        if up.contains("") {
+            out.insert("");
+        }
+        out
+    }
+}
+
+/// What [`Gradle::find_unread`] found.
+#[derive(Default)]
+struct Found {
+    /// By project: the convention plugins whose rows are its rows.
+    conventions: Vec<Vec<usize>>,
+    /// By script: the convention plugins it applies itself, with their ids.
+    applied_scripts: Vec<Vec<(usize, String)>>,
+    /// `(script, line, message)`.
+    notes: Vec<(usize, Option<u32>, &'static str)>,
+}

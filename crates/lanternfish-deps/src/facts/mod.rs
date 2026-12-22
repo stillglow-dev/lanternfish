@@ -56,8 +56,11 @@ use crate::version::Version;
 /// manifest that may declare more than its rows (a script that is applied,
 /// code that adds a dependency, an import or a member that was not read),
 /// and read Maven extensions and annotation processors, `mavenBom`, project
-/// SDKs, `PackageDownload` and flit's metadata.
-pub const RESOLVER_VERSION: &str = "6";
+/// SDKs, `PackageDownload` and flit's metadata. 7: a Gradle plugin counts in
+/// whatever way it is applied, `tool` lines of a `go.mod` and `protoc`
+/// artifacts are read, and folders of workspace members that are links are
+/// noted.
+pub const RESOLVER_VERSION: &str = "7";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;
