@@ -866,6 +866,26 @@ const CASES: &[(&str, &str, Files, Want)] = &[
         )],
         Row,
     ),
+    // `go get -tool` marks the module of a tool as indirect.
+    (
+        "g/go-tool",
+        "go:example.com/left",
+        &[(
+            "go.mod",
+            "module example.com/app\n\ngo 1.24\n\ntool example.com/left/cmd/gen\n\nrequire example.com/left v1.0.0 // indirect\n",
+        )],
+        Row,
+    ),
+    // An empty one keeps its folder out of the module around it.
+    (
+        "g/go-empty",
+        "go:example.com/left",
+        &[
+            ("go.mod", "module example.com/app\n\ngo 1.21\n"),
+            ("wasm/go.mod", ""),
+        ],
+        Healthy,
+    ),
     // --- Members that are not in the tree.
     (
         "m/cargo",

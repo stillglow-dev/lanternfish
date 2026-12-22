@@ -332,6 +332,8 @@ fn join_rel(base_dir: &str, rel: &str) -> Option<String> {
 
 /// A line-oriented reader for `go.mod` and `go.work`.
 pub mod gomod {
+    use std::collections::HashMap;
+
     /// The directives that matter for the graph, from one file.
     #[derive(Debug, Default, Clone, PartialEq, Eq)]
     pub struct GoFile {
@@ -345,6 +347,8 @@ pub mod gomod {
         pub excludes: Vec<(String, String, u32)>,
         /// `use` lines (go.work): `(dir, line)`.
         pub uses: Vec<(String, u32)>,
+        /// `tool` lines: the package paths.
+        pub tools: Vec<String>,
         /// Malformed lines: `(line, message)`.
         pub errors: Vec<(u32, String)>,
     }
@@ -433,7 +437,36 @@ pub mod gomod {
             let last = u32::try_from(text.split('\n').count()).unwrap_or(u32::MAX);
             out.errors.push((last, "unterminated ( block".into()));
         }
+        declare_tools(&mut out);
         out
+    }
+
+    /// `go get -tool` marks the module of a tool `// indirect` although the
+    /// `tool` line declares it: such a requirement is a direct one. The
+    /// module of a package is the longest required path that it starts with.
+    fn declare_tools(out: &mut GoFile) {
+        if out.tools.is_empty() {
+            return;
+        }
+        let mut at: HashMap<&str, usize> = HashMap::new();
+        for (i, r) in out.requires.iter().enumerate() {
+            at.insert(r.path.as_str(), i);
+        }
+        let own = out.module.as_ref().map(|(m, _)| m.as_str());
+        let found: Vec<usize> = out
+            .tools
+            .iter()
+            .filter_map(|t| {
+                crate::parser::ups(t)
+                    .take_while(|p| Some(*p) != own)
+                    .find_map(|p| at.get(p).copied())
+            })
+            .collect();
+        for i in found {
+            if let Some(r) = out.requires.get_mut(i) {
+                r.indirect = false;
+            }
+        }
     }
 
     fn directive(out: &mut GoFile, verb: &str, args: &[String], comment: Option<&str>, line: u32) {
@@ -488,7 +521,11 @@ pub mod gomod {
                     line,
                 });
             }
-            // go, toolchain, godebug, retract, tool, ignore, and anything newer.
+            "tool" => match args {
+                [p] => out.tools.push(p.clone()),
+                _ => bad(out),
+            },
+            // go, toolchain, godebug, retract, ignore, and anything newer.
             _ => {}
         }
     }
@@ -698,7 +735,12 @@ mod go {
                 cx.diag(
                     f,
                     None,
-                    Severity::Warn,
+                    // An empty one only keeps a folder out of the module
+                    // around it.
+                    match *parsed == GoFile::default() {
+                        true => Severity::Info,
+                        false => Severity::Warn,
+                    },
                     DiagCode::ParseError,
                     "go.mod has no module directive",
                 );
@@ -3269,6 +3311,48 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         ] {
             assert!(!cargo_req_ok(bad), "{bad}");
         }
+    }
+
+    /// An empty go.mod declares nothing; one without its module line does.
+    #[test]
+    fn a_go_mod_without_a_module_is_not_read_unless_it_is_empty() {
+        for (text, want) in [
+            ("", Severity::Info),
+            ("\n// nothing\n", Severity::Info),
+            ("require ex.org/a v1.0.0\n", Severity::Warn),
+        ] {
+            let out = run(&[file("go.mod", text)]);
+            let notes = out
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == DiagCode::ParseError);
+            let notes: Vec<Severity> = notes.map(|d| d.severity).collect();
+            assert_eq!(notes, [want], "{text:?}");
+        }
+    }
+
+    /// The module of a tool is the longest required path above it; a tool of
+    /// the module itself has none.
+    #[test]
+    fn a_tool_makes_its_requirement_direct() {
+        let direct = |tools: &str| -> Vec<String> {
+            let req = ["ex.org", "ex.org/t", "ex.org/t/v2", "ex.org/tool"]
+                .map(|p| format!("require {p} v1.0.0 // indirect\n"))
+                .concat();
+            let g = gomod::parse(&format!("module ex.org/app\n{req}{tools}"));
+            assert!(g.errors.is_empty(), "{:?}", g.errors);
+            let direct = g.requires.iter().filter(|r| !r.indirect);
+            direct.map(|r| r.path.clone()).collect()
+        };
+        assert!(direct("").is_empty());
+        assert_eq!(direct("tool ex.org/t/cmd/x\n"), ["ex.org/t"]);
+        assert_eq!(direct("tool ex.org/t/v2/x\n"), ["ex.org/t/v2"]);
+        assert_eq!(
+            direct("tool (\n\tex.org/tool\n\tex.org/t\n)\n"),
+            ["ex.org/t", "ex.org/tool"]
+        );
+        assert!(direct("tool ex.org/app/cmd/x\n").is_empty());
+        assert_eq!(gomod::parse("tool a b\n").errors.len(), 1);
     }
 
     #[test]
