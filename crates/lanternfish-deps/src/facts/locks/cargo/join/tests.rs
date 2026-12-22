@@ -499,6 +499,54 @@ fn a_git_source_is_compared_as_cargo_does() {
     }
 }
 
+thread_local! {
+    /// How often an address was put in the form in which it is compared.
+    pub(super) static FORMS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Forms made for `declarations` that inherit one address, each compared
+/// with `entries` of that crate, none of which is the one asked for.
+fn forms_made(field: &str, source: &str, declarations: usize, entries: usize) -> usize {
+    let url = "https://host.example/o/a";
+    let targets: String = (0..declarations)
+        .map(|i| format!("[target.'cfg(x{i})'.dependencies]\na.workspace = true\n"))
+        .collect();
+    let manifest = app(&format!(
+        "[workspace.dependencies]\na = {{ version = \"9\", {field} = \"{url}\" }}\n{targets}"
+    ));
+    let ids: Vec<String> = (0..entries)
+        .map(|i| {
+            format!(
+                "a 1.{i}.0 {source}+{url}{}",
+                if source == "git" { "#0123" } else { "" }
+            )
+        })
+        .collect();
+    let names: Vec<String> = (0..entries).map(|i| format!("a 1.{i}.0")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut packages: Vec<Package<'_>> = vec![("app 0.1.0", &names)];
+    packages.extend(ids.iter().map(|id| (id.as_str(), &[][..])));
+    let lock = lock(&packages);
+    FORMS_MADE.set(0);
+    let got = pair(&manifest, &lock);
+    // The ranges differ, so every entry was looked at.
+    assert_eq!(got.state("Cargo.toml"), STALE);
+    FORMS_MADE.get()
+}
+
+#[test]
+fn each_declared_address_is_compared_once() {
+    for (field, source) in [("git", "git"), ("registry-index", "registry")] {
+        let one = forms_made(field, source, 1, 1);
+        assert!(one > 0);
+        // More declarations of the same address add nothing.
+        assert_eq!(forms_made(field, source, 40, 1), one, "{field}");
+        // More entries add one each, their own.
+        assert_eq!(forms_made(field, source, 1, 30), one + 29, "{field}");
+        assert_eq!(forms_made(field, source, 40, 30), one + 29, "{field}");
+    }
+}
+
 #[test]
 fn a_branch_a_tag_or_a_commit_that_changed_is_stale() {
     let url = "https://host.example/a";

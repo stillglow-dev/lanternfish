@@ -80,10 +80,10 @@ pub(crate) fn occurrence(
     caps: &LockCaps,
 ) -> LockOccurrence {
     let (graph, modules) = read_beside(&file.bytes, limits, caps, |graph, beside| {
-        let lookup = beside.map(|b| Lookup::new(graph, b, manifests, caps));
+        let mut lookup = beside.map(|b| Lookup::new(graph, b, manifests, caps));
         manifests
             .iter()
-            .map(|m| start(m, lookup.as_ref()))
+            .map(|m| start(m, lookup.as_mut()))
             .collect()
     });
     let mut o = LockOccurrence::read(file.path.clone(), file.blob_oid.clone(), graph);
@@ -94,8 +94,12 @@ pub(crate) fn occurrence(
 /// What of a lockfile the modules are looked up in.
 struct Lookup<'g> {
     graph: &'g LockGraph,
-    beside: &'g Beside<'g>,
     caps: &'g LockCaps,
+    texts: Texts<'g>,
+    crates_io: [u32; 2],
+    versioned: bool,
+    /// Where each entry comes from; `None` for a package of this repository.
+    sources: Vec<Option<Source<'g>>>,
     /// Local entries by name.
     local: HashMap<&'g str, Vec<u32>>,
     /// The names that more than one module has. Cargo refuses two members
@@ -135,10 +139,20 @@ impl<'g> Lookup<'g> {
                 }
             }
         }
+        let mut texts = Texts::default();
+        let crates_io = CRATES_IO.map(|url| texts.number(url, Form::Index));
+        let sources = beside
+            .sources
+            .iter()
+            .map(|s| Some(source(&mut texts, (*s)?, beside.versioned)))
+            .collect();
         Lookup {
             graph,
-            beside,
             caps,
+            texts,
+            crates_io,
+            versioned: beside.versioned,
+            sources,
             local,
             shared,
             children,
@@ -170,7 +184,7 @@ impl<'g> Lookup<'g> {
 
     /// Cargo merges the sections of a manifest, but lists a crate once per
     /// version. So a declaration agrees if one of them is what it asks for.
-    fn compare(&self, own: u32, d: &Declared<'_>) -> StartsState {
+    fn compare(&mut self, own: u32, d: &Declared<'g>) -> StartsState {
         let (range, from) = match d.wants {
             Wants::Crate { range, from } => (range, from),
             Wants::Unclear => return NOT_COMPARED,
@@ -186,27 +200,27 @@ impl<'g> Lookup<'g> {
         if listed.len() > self.caps.candidates {
             return NOT_COMPARED;
         }
+        let from = from.map(|from| asked(&mut self.texts, from, self.versioned));
         for n in listed {
             let n = *n as usize;
-            let (Some(e), Some(source)) = (self.graph.entries.get(n), self.beside.sources.get(n))
-            else {
+            let (Some(e), Some(source)) = (self.graph.entries.get(n), self.sources.get(n)) else {
                 continue;
             };
-            let same_source = from.is_none_or(|from| match from {
-                From::Registry(index) => {
-                    e.source == EntrySource::Registry
-                        && source.is_some_and(|s| same_index(index, s))
+            let same_source = from.is_none_or(|from| match (from, source) {
+                (Asked::Path, _) => e.source == EntrySource::Local,
+                (Asked::CratesIo, Some(Source::Index(n))) => self.crates_io.contains(n),
+                (Asked::Named, Some(Source::Index(n))) => !self.crates_io.contains(n),
+                (Asked::Index(index), Some(Source::Index(n))) => index == *n,
+                (Asked::Git(repository, at), Some(Source::Git(n, locked_at))) => {
+                    repository == *n && same_at(at, *locked_at)
                 }
-                From::Path => e.source == EntrySource::Local,
-                From::Git { url, at } => {
-                    source.is_some_and(|s| same_git(url, at, s, self.beside.versioned))
-                }
+                _ => false,
             });
             if !same_source {
                 continue;
             }
             let fits = match (range, from) {
-                (None, _) | (_, Some(From::Path)) => Some(true),
+                (None, _) | (_, Some(Asked::Path)) => Some(true),
                 (Some(range), _) => satisfies(Ecosystem::Cargo, range, &e.version),
             };
             match fits {
@@ -219,7 +233,7 @@ impl<'g> Lookup<'g> {
     }
 }
 
-fn start(m: &Manifest<'_>, lookup: Option<&Lookup<'_>>) -> LockModule {
+fn start<'g>(m: &Manifest<'g>, lookup: Option<&mut Lookup<'g>>) -> LockModule {
     let mut out = LockModule {
         module: m.module,
         state: before_comparing(m.in_full, !m.declared.is_empty(), lookup.is_some()),
@@ -244,17 +258,142 @@ fn start(m: &Manifest<'_>, lookup: Option<&Lookup<'_>>) -> LockModule {
     out
 }
 
-/// Whether `source` of an entry is this registry. Cargo writes the registry
-/// that was asked for, also when it is replaced by another one.
-fn same_index(index: Index<'_>, source: &str) -> bool {
-    // Only the older kind of address has a mark that is not part of it.
-    let plain = |s: &str| canonical_url(s.strip_prefix("registry+").unwrap_or(s));
-    let locked = plain(source);
-    let crates_io = CRATES_IO.iter().any(|url| plain(url) == locked);
-    match index {
-        Index::CratesIo => crates_io,
-        Index::Named => !crates_io,
-        Index::At(url) => plain(url) == locked,
+/// Texts as numbers: two are equal in the form that is compared if they have
+/// the same number. Each text is put in that form once, however many
+/// declarations inherit it and however many entries it is compared with.
+#[derive(Default)]
+struct Texts<'t> {
+    numbers: HashMap<String, u32>,
+    seen: HashMap<(Place<'t>, Form), u32>,
+}
+
+/// The form in which a text is compared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Form {
+    /// The address of a repository.
+    Repository,
+    /// That of a registry.
+    Index,
+    AsWritten,
+    /// As it stands in an address.
+    Escaped,
+}
+
+/// A text by where it lies, so that a known one is not read again.
+#[derive(Debug, Clone, Copy)]
+struct Place<'t>(&'t str);
+
+impl PartialEq for Place<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.0, other.0)
+    }
+}
+
+impl Eq for Place<'_> {}
+
+impl std::hash::Hash for Place<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::ptr::hash(self.0, state);
+    }
+}
+
+impl<'t> Texts<'t> {
+    fn number(&mut self, text: &'t str, form: Form) -> u32 {
+        if let Some(n) = self.seen.get(&(Place(text), form)) {
+            return *n;
+        }
+        let compared = match form {
+            Form::Repository => canonical_url(text),
+            // Only the older kind of address has a mark that is not part of
+            // it.
+            Form::Index => canonical_url(text.strip_prefix("registry+").unwrap_or(text)),
+            Form::AsWritten => text.to_string(),
+            Form::Escaped => form_encoded(text),
+        };
+        let next = self.numbers.len() as u32;
+        let n = *self.numbers.entry(compared).or_insert(next);
+        self.seen.insert((Place(text), form), n);
+        n
+    }
+}
+
+/// [`From`] with its texts as numbers.
+#[derive(Debug, Clone, Copy)]
+enum Asked {
+    CratesIo,
+    Named,
+    Index(u32),
+    Path,
+    /// The repository, and what is asked for in it.
+    Git(u32, Option<AskedAt>),
+}
+
+/// A branch, tag or commit that is asked for.
+#[derive(Debug, Clone, Copy)]
+struct AskedAt {
+    kind: &'static str,
+    /// Version 4 escapes the name as in a form, older ones do not.
+    written: u32,
+    escaped: u32,
+}
+
+fn asked<'t>(texts: &mut Texts<'t>, from: From<'t>, versioned: bool) -> Asked {
+    match from {
+        From::Registry(Index::CratesIo) => Asked::CratesIo,
+        From::Registry(Index::Named) => Asked::Named,
+        From::Registry(Index::At(url)) => Asked::Index(texts.number(url, Form::Index)),
+        From::Path => Asked::Path,
+        From::Git { url, at } => {
+            let at = at.filter(|at| !implied(*at, versioned));
+            let at = at.map(|(kind, name)| AskedAt {
+                kind,
+                written: texts.number(name, Form::AsWritten),
+                escaped: texts.number(name, Form::Escaped),
+            });
+            Asked::Git(texts.number(url, Form::Repository), at)
+        }
+    }
+}
+
+/// Where an entry comes from, with its texts as numbers.
+#[derive(Debug, Clone, Copy)]
+enum Source<'g> {
+    /// A registry. Cargo writes the one that was asked for, also when it is
+    /// replaced by another one.
+    Index(u32),
+    /// A repository, and the kind and name of the branch, tag or commit.
+    Git(u32, Option<(&'g str, u32)>),
+}
+
+fn source<'g>(texts: &mut Texts<'g>, source: &'g str, versioned: bool) -> Source<'g> {
+    let Some(git) = source.strip_prefix("git+") else {
+        return Source::Index(texts.number(source, Form::Index));
+    };
+    // After `#` comes the commit that it was then.
+    let git = git.split('#').next().unwrap_or(git);
+    let (url, query) = match git.split_once('?') {
+        Some((url, query)) => (url, Some(query)),
+        None => (git, None),
+    };
+    let at = query
+        .map(|q| q.split_once('=').unwrap_or((q, "")))
+        .filter(|at| !implied(*at, versioned))
+        .map(|(kind, name)| (kind, texts.number(name, Form::AsWritten)));
+    Source::Git(texts.number(url, Form::Repository), at)
+}
+
+/// Whether naming this branch says as much as naming none.
+fn implied(at: (&str, &str), versioned: bool) -> bool {
+    !versioned && at == ("branch", "master")
+}
+
+fn same_at(asked: Option<AskedAt>, locked: Option<(&str, u32)>) -> bool {
+    match (asked, locked) {
+        (None, None) => true,
+        (Some(asked), Some((kind, name))) => {
+            asked.kind == kind && (asked.written == name || asked.escaped == name)
+        }
+        _ => false,
     }
 }
 
@@ -262,34 +401,6 @@ const CRATES_IO: [&str; 2] = [
     "https://github.com/rust-lang/crates.io-index",
     "sparse+https://index.crates.io/",
 ];
-
-/// Whether `source` of an entry is this repository at this branch, tag or
-/// commit.
-fn same_git(url: &str, at: Option<(&str, &str)>, source: &str, versioned: bool) -> bool {
-    let Some(locked) = source.strip_prefix("git+") else {
-        return false;
-    };
-    // After `#` comes the commit that it was then.
-    let locked = locked.split('#').next().unwrap_or(locked);
-    let (locked_url, query) = match locked.split_once('?') {
-        Some((url, query)) => (url, Some(query)),
-        None => (locked, None),
-    };
-    let implied = |at: Option<(&str, &str)>| !versioned && at == Some(("branch", "master"));
-    let locked_at = query.map(|q| q.split_once('=').unwrap_or((q, "")));
-    let same_at = match (
-        at.filter(|_| !implied(at)),
-        locked_at.filter(|_| !implied(locked_at)),
-    ) {
-        (None, None) => true,
-        (Some((kind, name)), Some((locked_kind, locked))) => {
-            // Version 4 escapes the name as in a form, older ones do not.
-            kind == locked_kind && (name == locked || form_encoded(name) == locked)
-        }
-        _ => false,
-    };
-    same_at && canonical_url(url) == canonical_url(locked_url)
-}
 
 /// `application/x-www-form-urlencoded`, for one value.
 fn form_encoded(text: &str) -> String {
@@ -308,6 +419,8 @@ fn form_encoded(text: &str) -> String {
 /// The form in which Cargo compares repositories: without a last `/` and
 /// `.git`, and for GitHub in lower case and with `https`.
 fn canonical_url(url: &str) -> String {
+    #[cfg(test)]
+    tests::FORMS_MADE.with(|n| n.set(n.get() + 1));
     let url = url.trim();
     let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
