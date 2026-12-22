@@ -123,6 +123,17 @@ fn a_version_without_a_fixture_is_not_read() {
     assert_eq!(g.format_version, None);
 }
 
+#[test]
+fn a_version_that_is_no_number_is_not_kept() {
+    for word in ["ghp_abcdefSECRET", "3x", "-3", "3.0"] {
+        let g = read_text(&V3.replacen("version = 3", &format!("version = {word}"), 1));
+        assert_eq!(reasons(&g), both(LockReason::UnsupportedVersion), "{word}");
+        assert_eq!(g.format_version, None, "{word}");
+    }
+    let g = read_text(&V3.replacen("version = 3", "version = 5", 1));
+    assert_eq!(g.format_version.as_deref(), Some("5"));
+}
+
 // ------------------------------------------------------------- references
 
 /// The edges and the count of dangling ones of `shop`, which has this one
