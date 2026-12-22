@@ -424,7 +424,8 @@ impl Selection {
             code,
             message,
         });
-        self.locks.extend(unread_lock(&sel.path, &sel.blob_oid, why));
+        self.locks
+            .extend(unread_lock(&sel.path, &sel.blob_oid, why));
     }
 }
 

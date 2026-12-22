@@ -23,8 +23,8 @@ use lanternfish_deps::js::JsParser;
 use lanternfish_deps::parser::detect_by_basename;
 use lanternfish_deps::store::{GraphWriter, open_read_only};
 use lanternfish_deps::{
-    Corpus, Ecosystem, EcosystemParser, ExtractCache, ExtractOptions, FileKind, FileRequest, Limits,
-    ModuleIdx, NeverIndexContent, ParseInput, ParseOutput, ParserGroup, default_parsers,
+    Corpus, Ecosystem, EcosystemParser, ExtractCache, ExtractOptions, FileKind, FileRequest,
+    Limits, ModuleIdx, NeverIndexContent, ParseInput, ParseOutput, ParserGroup, default_parsers,
     extract_corpus_into, resolve, store,
 };
 use rusqlite::Connection;
@@ -60,9 +60,7 @@ impl EcosystemParser for Stub {
 
     fn detect(&self, paths: &[&str]) -> Vec<FileRequest> {
         if self.cargo {
-            detect_by_basename(paths, |b| {
-                (b == "Cargo.lock").then_some(FileKind::Lockfile)
-            })
+            detect_by_basename(paths, |b| (b == "Cargo.lock").then_some(FileKind::Lockfile))
         } else {
             JsParser.detect(paths)
         }
@@ -173,7 +171,8 @@ impl Repo {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let mut init = hardened_git();
-        init.args(["init", "-q", "--bare"]).arg(root.join("app.git"));
+        init.args(["init", "-q", "--bare"])
+            .arg(root.join("app.git"));
         assert!(init.status().unwrap().success());
         Repo {
             root,
@@ -324,7 +323,10 @@ fn never(globs: &[&str]) -> ExtractOptions {
 #[test]
 fn one_content_two_refs_and_one_of_them_has_no_room_for_it() {
     let bulky = format!("{PKG}{}", " ".repeat(2000));
-    for order in [["refs/heads/a", "refs/heads/b"], ["refs/heads/b", "refs/heads/a"]] {
+    for order in [
+        ["refs/heads/a", "refs/heads/b"],
+        ["refs/heads/b", "refs/heads/a"],
+    ] {
         let mut repo = Repo::new("budget");
         for r in order {
             let pkg = if r == "refs/heads/a" { PKG } else { &bulky };
@@ -425,7 +427,10 @@ fn exclusion_covers_every_ecosystem_and_no_manifest() {
         "refs/heads/main",
         &[
             ("Cargo.lock", "version = 4\n"),
-            ("Cargo.toml", "[package]\nname = \"c\"\nversion = \"1.0.0\"\n"),
+            (
+                "Cargo.toml",
+                "[package]\nname = \"c\"\nversion = \"1.0.0\"\n",
+            ),
             ("go.mod", "module example.test/m\n"),
             ("go.sum", "example.test/x v1.0.0 h1:x=\n"),
             ("gradle.lockfile", "empty=\n"),
@@ -516,7 +521,10 @@ fn every_lockfile_that_is_not_read_says_why() {
             "SELECT path, entries_reason FROM bf_lockfile
               WHERE path IN ('a/package-lock.json', 'd/package-lock.json') ORDER BY path"
         ),
-        ["a/package-lock.json -", "d/package-lock.json snapshot_budget"]
+        [
+            "a/package-lock.json -",
+            "d/package-lock.json snapshot_budget"
+        ]
     );
 }
 
@@ -534,8 +542,10 @@ fn without_a_reader_no_lockfile_is_read() {
     let conn = repo.build(&parsers, &opts());
     assert_eq!(
         occurrences(&conn),
-        ["refs/heads/main package-lock.json 0 not_read format_not_parsed not_read \
-          format_not_parsed"]
+        [
+            "refs/heads/main package-lock.json 0 not_read format_not_parsed not_read \
+          format_not_parsed"
+        ]
     );
     assert_eq!(n(&conn, "bf_lock"), 0);
     assert!(has_lock_facts(&conn));
@@ -648,7 +658,11 @@ fn the_edge_budget_is_per_snapshot_and_counts_stored_content() {
         ]
     );
     let conn = repo.build(&[&Stub::default()], &edges_cap(6));
-    assert!(occurrences(&conn).iter().all(|o| o.ends_with("1 read - read -")));
+    assert!(
+        occurrences(&conn)
+            .iter()
+            .all(|o| o.ends_with("1 read - read -"))
+    );
     // Nobody reads it: then the file holds none of it either.
     let conn = repo.build(&[&Stub::default()], &edges_cap(2));
     assert!(occurrences(&conn).iter().all(|o| o.ends_with(gone)));
@@ -706,7 +720,10 @@ fn the_cap_on_loose_rows_of_a_snapshot_is_disclosed() {
     let conn = repo.build(&[&Stub::default()], &opts());
     assert_eq!(n(&conn, "bf_lock_loose"), 50_000);
     let o = occurrences(&conn);
-    assert!(o[..5].iter().all(|o| o.ends_with("1 read - read -")), "{o:?}");
+    assert!(
+        o[..5].iter().all(|o| o.ends_with("1 read - read -")),
+        "{o:?}"
+    );
     assert_eq!(
         o[5],
         "refs/heads/main p5/package-lock.json 1 read - not_read loose_cap"
@@ -749,7 +766,10 @@ fn an_id_from_another_database_is_refused() {
     let resolved = resolve::resolve(&mut corpus);
     let mut conn = Connection::open_in_memory().unwrap();
     let err = store::write_conn(&mut conn, &corpus, &resolved, &[]).unwrap_err();
-    assert!(format!("{err:#}").contains("not in this database"), "{err:#}");
+    assert!(
+        format!("{err:#}").contains("not in this database"),
+        "{err:#}"
+    );
 }
 
 /// Two readings of one blob that differ mean that a reader looked at more
@@ -781,8 +801,10 @@ fn an_occurrence_with_another_blob_does_not_count() {
     let conn = repo.build(&[&stub], &opts());
     assert_eq!(
         occurrences(&conn),
-        ["refs/heads/main package-lock.json 0 not_read format_not_parsed not_read \
-          format_not_parsed"]
+        [
+            "refs/heads/main package-lock.json 0 not_read format_not_parsed not_read \
+          format_not_parsed"
+        ]
     );
 }
 
