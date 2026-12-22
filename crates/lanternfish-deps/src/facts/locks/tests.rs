@@ -1192,3 +1192,74 @@ fn an_excluded_lockfile_that_no_module_has_is_not_passed_over() {
     let got = unread_with(&[], Some("package-lock.json"));
     assert_eq!((got.modules, got.unclaimed), (1, 1));
 }
+
+// -------------------------------------------------- helpers for the joins
+
+/// The lockfiles of a snapshot with these files, as the parsers fill them.
+pub(super) struct Joined(pub(super) crate::ParseOutput);
+
+pub(super) fn join(files: &[(&str, &str)]) -> Joined {
+    let id = crate::SnapshotId {
+        repo_id: "acme/app".into(),
+        ref_name: "refs/heads/main".into(),
+        commit: "c1".into(),
+    };
+    Joined(crate::snapshot_from_files(&id, files).output)
+}
+
+impl Joined {
+    /// The lockfile in force for the module with this manifest, and what is
+    /// known of its starts there.
+    fn module(&self, manifest: &str) -> Option<(&LockOccurrence, &LockModule)> {
+        let i = self
+            .0
+            .modules
+            .iter()
+            .position(|m| m.manifest_path == manifest);
+        let i = ModuleIdx(i.expect("a module") as u32);
+        let mut all = self.0.locks.iter().flat_map(|l| {
+            l.modules
+                .iter()
+                .filter(move |m| m.module == i)
+                .map(move |m| (l, m))
+        });
+        let found = all.next();
+        assert!(all.next().is_none(), "{manifest} is under two lockfiles");
+        found
+    }
+
+    pub(super) fn lockfile(&self, manifest: &str) -> &str {
+        self.module(manifest).map_or("none", |(l, _)| &l.path)
+    }
+
+    /// `state`, or `state reason`.
+    pub(super) fn state(&self, manifest: &str) -> String {
+        let Some((_, m)) = self.module(manifest) else {
+            return "none".into();
+        };
+        match m.state.reason() {
+            None => m.state.state().as_str().into(),
+            Some(r) => format!("{} {}", m.state.state().as_str(), r.as_str()),
+        }
+    }
+
+    /// `name@version kind` of each start.
+    pub(super) fn starts(&self, manifest: &str) -> Vec<String> {
+        let Some((l, m)) = self.module(manifest) else {
+            return Vec::new();
+        };
+        let LockContent::Graph(g) = &l.content else {
+            return Vec::new();
+        };
+        let mut out: Vec<String> = m
+            .starts
+            .iter()
+            .map(|s| {
+                let e = &g.entries[s.entry as usize];
+                format!("{}@{} {:?}", e.name, e.version, s.kind)
+            })
+            .collect();
+        out.sort();
+        out
+    }
+}

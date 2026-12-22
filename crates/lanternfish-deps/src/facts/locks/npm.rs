@@ -8,21 +8,22 @@
 //! folder above.
 //!
 //! Version 1 has no entry for the project itself, so it does not state what
-//! the project depends on directly.
+//! the project depends on directly. [`join`] finds that out.
 
+pub mod join;
 mod json;
 mod places;
 
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use self::json::{Member, Object, Stop, Value};
+use self::json::{Document, Member, Object, Stop, Value};
 use self::places::{Folder, Landing, Places, ROOT, Slot};
 use super::{
     EdgeKind, EntrySource, LockCaps, LockDraft, LockEdge, LockEntry, LockFormat, LockGraph,
-    LockReason, flag,
+    LockReason, LockState, flag,
 };
 use crate::model::{Ecosystem, name_error, normalize_name};
 use crate::parser::Limits;
@@ -40,21 +41,69 @@ pub fn read(bytes: &[u8], limits: &Limits, caps: &LockCaps) -> LockGraph {
 
 /// The graph, and the lookups that its path walks took.
 fn read_counted(bytes: &[u8], limits: &Limits, caps: &LockCaps) -> (LockGraph, usize) {
+    read_beside(bytes, limits, caps, |_, beside| {
+        beside.map_or(0, |b| b.places.lookups)
+    })
+}
+
+/// What the file states and a graph does not hold, because it names folders
+/// or addresses. It lives as long as the text and is never stored.
+struct Beside<'t> {
+    /// Which folder has which entry.
+    places: Places<'t>,
+    /// The fields of every entry that is not in a `node_modules`: the
+    /// packages of this repository (versions 2 and 3).
+    own: HashMap<Folder, &'t Object<'t>>,
+    /// For version 1, `version` and `from` of each entry as written.
+    /// `None` for the later versions.
+    written: Option<Vec<(&'t str, Option<&'t str>)>>,
+}
+
+/// Read one lockfile and hand the graph to `then`, with what lies beside it
+/// unless the entries are not read.
+fn read_beside<R>(
+    bytes: &[u8],
+    limits: &Limits,
+    caps: &LockCaps,
+    then: impl FnOnce(&LockGraph, Option<&mut Beside<'_>>) -> R,
+) -> (LockGraph, R) {
     let mut draft = LockDraft::new(LockFormat::Npm, None);
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return (draft.stopped(LockReason::NotUtf8, caps), 0);
+    let doc = match std::str::from_utf8(bytes).map(|t| json::parse(t, limits.max_nesting)) {
+        Ok(Ok(doc)) => Ok(doc),
+        Ok(Err(Stop::Depth)) => Err(LockReason::DepthCap),
+        Ok(Err(Stop::Syntax)) => Err(LockReason::ParseError),
+        Err(_) => Err(LockReason::NotUtf8),
     };
-    let doc = match json::parse(text, limits.max_nesting) {
-        Ok(doc) => doc,
-        Err(Stop::Depth) => return (draft.stopped(LockReason::DepthCap, caps), 0),
-        Err(Stop::Syntax) => return (draft.stopped(LockReason::ParseError, caps), 0),
+    let read = match &doc {
+        Ok(doc) => read_document(&mut draft, doc, caps),
+        Err(why) => Err(*why),
     };
+    match read {
+        Ok(mut beside) => {
+            let g = draft.read_to_end(caps);
+            let known = g.status().entries_state() != LockState::NotRead;
+            let r = then(&g, known.then_some(&mut beside));
+            (g, r)
+        }
+        Err(why) => {
+            let g = draft.stopped(why, caps);
+            let r = then(&g, None);
+            (g, r)
+        }
+    }
+}
+
+fn read_document<'t>(
+    draft: &mut LockDraft,
+    doc: &'t Document<'t>,
+    caps: &LockCaps,
+) -> Result<Beside<'t>, LockReason> {
     let Value::Object(top) = &doc.value else {
-        return (draft.stopped(LockReason::ParseError, caps), 0);
+        return Err(LockReason::ParseError);
     };
     let version = match top.get("lockfileVersion") {
         Some(Value::Number(n)) => *n,
-        _ => return (draft.stopped(LockReason::UnsupportedVersion, caps), 0),
+        _ => return Err(LockReason::UnsupportedVersion),
     };
     draft.format_version = Some(version.to_string());
     if doc.repeated > 0 {
@@ -64,30 +113,31 @@ fn read_counted(bytes: &[u8], limits: &Limits, caps: &LockCaps) -> (LockGraph, u
     let mut reader = Reader {
         caps,
         draft,
-        places: Places::new(),
+        beside: Beside {
+            places: Places::new(),
+            own: HashMap::new(),
+            written: (version == "1").then(Vec::new),
+        },
         resolved: Vec::new(),
         stated: Vec::new(),
     };
-    let done = match (version, top.get("packages"), top.get("dependencies")) {
-        ("2" | "3", Some(Value::Object(packages)), _) => reader.packages(packages),
+    match (version, top.get("packages"), top.get("dependencies")) {
+        ("2" | "3", Some(Value::Object(packages)), _) => reader.packages(packages)?,
         ("1", None, Some(Value::Object(dependencies))) => {
             // npm calls a file without it "ancient": it does not say what
             // the packages need.
             if !matches!(top.get("requires"), Some(Value::Bool(true))) {
                 reader.draft.losses.lose_edges(LockReason::EdgesNotStated);
             }
-            reader.nested(dependencies, ROOT)
+            reader.nested(dependencies, ROOT)?;
         }
         // npm leaves the list out for a project that depends on nothing.
-        ("1", None, None) => Ok(()),
-        ("1" | "2" | "3", ..) => Err(LockReason::ParseError),
-        _ => Err(LockReason::UnsupportedVersion),
-    };
-    if let Err(why) = done {
-        return (reader.draft.stopped(why, caps), 0);
+        ("1", None, None) => {}
+        ("1" | "2" | "3", ..) => return Err(LockReason::ParseError),
+        _ => return Err(LockReason::UnsupportedVersion),
     }
     reader.edges();
-    (reader.draft.read_to_end(caps), reader.places.lookups)
+    Ok(reader.beside)
 }
 
 /// A dependency as an entry states it.
@@ -115,8 +165,8 @@ enum Package<'t> {
 
 struct Reader<'t, 'c> {
     caps: &'c LockCaps,
-    draft: LockDraft,
-    places: Places<'t>,
+    draft: &'c mut LockDraft,
+    beside: Beside<'t>,
     /// `resolved` of each entry, without its `#...`.
     resolved: Vec<Option<&'t str>>,
     stated: Vec<Stated<'t>>,
@@ -227,7 +277,7 @@ impl<'t> Reader<'t, '_> {
         let n = self.draft.entries.len() as u32;
         self.draft.entries.push(entry);
         self.resolved.push(resolved.map(without_fragment));
-        self.places.set(folder, Slot::Entry(n));
+        self.beside.places.set(folder, Slot::Entry(n));
         Ok(n)
     }
 
@@ -242,7 +292,7 @@ impl<'t> Reader<'t, '_> {
         let mut links: Vec<(Folder, &str)> = Vec::new();
         for m in members {
             let place = if m.key.len() <= self.caps.key_bytes + BELOW_KEY {
-                self.places.add(&m.key)
+                self.beside.places.add(&m.key)
             } else {
                 None
             };
@@ -257,16 +307,19 @@ impl<'t> Reader<'t, '_> {
             };
             match package {
                 None => {
-                    self.places.set(folder, Slot::Skipped);
+                    self.beside.places.set(folder, Slot::Skipped);
                     self.skip_entry();
                 }
                 Some(Package::Link { to }) => {
-                    self.places.set(folder, Slot::BrokenLink);
+                    self.beside.places.set(folder, Slot::BrokenLink);
                     links.push((folder, to));
                 }
                 Some(Package::Entry { entry, resolved }) => {
                     let n = self.push(folder, entry, resolved)?;
                     if let Value::Object(fields) = &m.value {
+                        if name.is_none() {
+                            self.beside.own.insert(folder, fields);
+                        }
                         self.sections(n, folder, fields, name.is_none());
                     }
                 }
@@ -277,7 +330,11 @@ impl<'t> Reader<'t, '_> {
         let found: Vec<(Folder, Slot)> = links
             .into_iter()
             .map(|(folder, to)| {
-                let slot = self.places.find(to).map(|f| self.places.slot(f));
+                let slot = self
+                    .beside
+                    .places
+                    .find(to)
+                    .map(|f| self.beside.places.slot(f));
                 match slot {
                     Some(s @ (Slot::Entry(_) | Slot::Skipped)) => (folder, s),
                     _ => (folder, Slot::BrokenLink),
@@ -290,7 +347,7 @@ impl<'t> Reader<'t, '_> {
                 // to a workspace member that no other one uses.
                 self.draft.losses.lose_entries(LockReason::Dangling);
             }
-            self.places.set(folder, slot);
+            self.beside.places.set(folder, slot);
         }
         Ok(())
     }
@@ -424,9 +481,9 @@ impl<'t> Reader<'t, '_> {
     /// nested, which [`json::parse`] has bounded.
     fn nested(&mut self, dependencies: &'t Object<'t>, within: Folder) -> Result<(), LockReason> {
         for m in &dependencies.members {
-            let folder = self.places.add_package(within, &m.key);
+            let folder = self.beside.places.add_package(within, &m.key);
             let Value::Object(o) = &m.value else {
-                self.places.set(folder, Slot::Skipped);
+                self.beside.places.set(folder, Slot::Skipped);
                 self.skip_entry();
                 continue;
             };
@@ -437,11 +494,16 @@ impl<'t> Reader<'t, '_> {
             };
             match entry {
                 None => {
-                    self.places.set(folder, Slot::Skipped);
+                    self.beside.places.set(folder, Slot::Skipped);
                     self.skip_entry();
                 }
                 Some(entry) => {
                     let n = self.push(folder, entry, None)?;
+                    if let Some(written) = &mut self.beside.written {
+                        // An entry has a version that is text.
+                        let version = text(o, "version").flatten().unwrap_or("");
+                        written.push((version, text(o, "from").flatten()));
+                    }
                     self.section(n, folder, o.get("requires"), |_| Some(EdgeKind::NotStated));
                 }
             }
@@ -495,7 +557,7 @@ impl<'t> Reader<'t, '_> {
 
     /// Find the target of every stated dependency.
     fn edges(&mut self) {
-        self.places.finish();
+        self.beside.places.finish();
         let names: HashSet<String> = self.draft.entries.iter().map(|e| e.name.clone()).collect();
         let mut over_cap = false;
         for s in std::mem::take(&mut self.stated) {
@@ -504,7 +566,7 @@ impl<'t> Reader<'t, '_> {
                 // missing from the entries too, and shows without a walk.
                 Landing::Nowhere
             } else {
-                self.places.walk(s.from, s.name, self.caps)
+                self.beside.places.walk(s.from, s.name, self.caps)
             };
             match landing {
                 Landing::At(Slot::Entry(child)) => {
