@@ -19,6 +19,8 @@ use lanternfish_daemon::deps_build::{
     read_current, remove_unused, run_loop,
 };
 use lanternfish_index::SpikeEngine;
+use lanternfish_index::refusal::{Artifact, RebuildReason};
+use lanternfish_index::tamper;
 
 /// What the fixed builder writes.
 const GRAPH: &[u8] = b"a small fixed graph\n";
@@ -33,6 +35,9 @@ enum Mode {
     Link,
     /// Returns a file outside its output directory.
     Outside,
+    /// Return no regular file.
+    Dir,
+    Fifo,
 }
 
 /// Writes [`GRAPH`] and counts its builds.
@@ -50,6 +55,7 @@ impl GraphBuilder for Fixed {
     fn build(&self, input: &BuildInput<'_>) -> Result<PathBuf> {
         self.builds.fetch_add(1, Ordering::SeqCst);
         assert_eq!(std::fs::read_dir(input.out_dir).unwrap().count(), 0);
+        assert_eq!(mode_of(input.out_dir), 0o700);
         let f = input.out_dir.join("out");
         std::fs::write(&f, GRAPH).unwrap();
         let mode = *self.mode.lock().unwrap();
@@ -61,6 +67,16 @@ impl GraphBuilder for Fixed {
                 let l = input.out_dir.join("link");
                 symlink(&f, &l).unwrap();
                 Ok(l)
+            }
+            Mode::Dir => {
+                std::fs::remove_file(&f).unwrap();
+                std::fs::create_dir(&f).unwrap();
+                Ok(f)
+            }
+            Mode::Fifo => {
+                std::fs::remove_file(&f).unwrap();
+                mkfifo(&f);
+                Ok(f)
             }
             Mode::Outside => {
                 let o = input.out_dir.parent().unwrap().join("graph-77.db");
@@ -326,7 +342,14 @@ fn a_failed_build_leaves_the_graph_as_it_is() {
     let before = fx.current_bytes();
     fx.push("2.8");
     let mut failed = 0;
-    for m in [Mode::Fail, Mode::Panic, Mode::Link, Mode::Outside] {
+    for m in [
+        Mode::Fail,
+        Mode::Panic,
+        Mode::Link,
+        Mode::Dir,
+        Mode::Fifo,
+        Mode::Outside,
+    ] {
         *fx.mode.lock().unwrap() = m;
         let out = fx.wake(&h);
         assert!(matches!(out, Outcome::Failed(_)), "{m:?}: {out:?}");
@@ -367,6 +390,18 @@ fn a_build_that_is_stopped_publishes_nothing() {
     assert_eq!(fx.current(), None);
     let st = fx.status.lock().unwrap().clone();
     assert_eq!((st.builds_ok, st.builds_failed), (0, 0));
+    // With the stop already set, no builder starts.
+    assert_eq!(fx.host("").run_once(&fx.status, &stop), Outcome::Stopped);
+    assert_eq!(fx.builds(), 0);
+    // Nor is a panic a failure then.
+    stop.store(false, Ordering::SeqCst);
+    let flag = stop.clone();
+    let h = fx.host_of(With(move |_: &BuildInput<'_>| {
+        flag.store(true, Ordering::SeqCst);
+        panic!("this build panics");
+    }));
+    assert_eq!(h.run_once(&fx.status, &stop), Outcome::Stopped);
+    assert_eq!(fx.status.lock().unwrap().builds_failed, 0);
 }
 
 #[test]
@@ -378,6 +413,7 @@ fn no_build_under_the_disk_floor() {
     assert_eq!(fx.builds(), 0);
     let st = fx.status.lock().unwrap().clone();
     assert_eq!((st.builds_disk_floor, st.builds_failed), (1, 0));
+    assert_eq!(st.last_build_s, None);
     assert!(matches!(
         fx.wake(&fx.host_with("", "test-1", 1 << 30)),
         Outcome::Built(_)
@@ -474,6 +510,10 @@ fn what_is_not_a_sound_graph_is_no_graph() {
         (
             "a bad hash",
             Box::new(|| edit(&|v| v["blake3"] = "xyz".into())),
+        ),
+        (
+            "a short hash",
+            Box::new(|| edit(&|v| v["blake3"] = "ab".into())),
         ),
         (
             "an unknown field",
@@ -582,6 +622,30 @@ fn the_loop_wakes_at_start_and_after_a_generation() {
     l.stop();
     assert_eq!(fx.builds(), 2);
     assert_eq!(fx.current().unwrap().file, "graph-2.db");
+}
+
+/// Without a new generation the loop sleeps.
+#[test]
+fn the_loop_looks_once_per_generation() {
+    /// Counts the looks: each compares or records the format.
+    struct Looks(Arc<AtomicU64>);
+    impl GraphBuilder for Looks {
+        fn format(&self) -> &str {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            "test-1"
+        }
+        fn build(&self, input: &BuildInput<'_>) -> Result<PathBuf> {
+            With(|_: &BuildInput<'_>| ()).build(input)
+        }
+    }
+    let fx = Fx::new();
+    fx.publish();
+    let looks = Arc::new(AtomicU64::new(0));
+    let l = Loop::start(fx.host_of(Looks(looks.clone())), NO_PAUSE);
+    l.wait("a build", |s| s.builds_ok == 1);
+    std::thread::sleep(Duration::from_millis(200));
+    l.stop();
+    assert_eq!(looks.load(Ordering::SeqCst), 1);
 }
 
 /// A failed build is tried again without a new generation, and a builder
@@ -901,14 +965,131 @@ fn nothing_is_removed_beneath_a_builder_that_still_writes() {
     assert!(!fx.dir().join("build").exists());
 }
 
+/// A generation published during a build is not what the graph was built
+/// from: the next wake-up builds again.
+#[test]
+fn the_input_is_the_one_the_builder_was_given() {
+    let mut fx = Fx::new();
+    fx.publish();
+    let index = fx.root.join("data/index");
+    fx.push("2.8");
+    let newer = Mutex::new(Some(fx.manifest.clone()));
+    fx.push("2.8");
+    let h = fx.host_of(With(move |_: &BuildInput<'_>| {
+        if let Some(m) = newer.lock().unwrap().take() {
+            SpikeEngine::legacy_d2().index(&m, &index).unwrap();
+        }
+    }));
+    assert!(matches!(fx.wake(&h), Outcome::Built(_)));
+    assert!(matches!(fx.wake(&h), Outcome::Built(_)));
+    assert_eq!(fx.wake(&h), Outcome::Unchanged);
+}
+
+#[test]
+fn free_space_nobody_can_measure_is_too_little() {
+    let fx = Fx::new();
+    fx.publish();
+    let h = Host::with_free_space(
+        &config(&fx.root, ""),
+        fx.builder("test-1"),
+        Box::new(|_| None),
+    )
+    .unwrap();
+    assert_eq!(fx.wake(&h), Outcome::DiskFloor);
+    assert_eq!(fx.builds(), 0);
+}
+
+/// An index another version wrote is no failure of a build: the index role
+/// publishes a new one, and the graph stays until then.
+#[test]
+fn an_index_of_another_format_is_no_generation() {
+    let fx = Fx::new();
+    let h = fx.host("");
+    fx.publish();
+    assert!(matches!(fx.wake(&h), Outcome::Built(_)));
+    let before = fx.current_bytes();
+    for reason in [
+        RebuildReason::SnapshotFormat,
+        RebuildReason::Decoding(Artifact::Current),
+        RebuildReason::Decoding(Artifact::ManifestCopy),
+    ] {
+        fx.publish();
+        tamper::future_release(&fx.root.join("data/index"), reason).unwrap();
+        assert_eq!(fx.wake(&h), Outcome::NoGeneration, "{reason:?}");
+        assert_eq!(fx.current_bytes(), before);
+        std::fs::remove_dir_all(fx.root.join("data/index")).unwrap();
+    }
+    // One that is damaged is a failure.
+    fx.publish();
+    std::fs::write(fx.root.join("data/index/CURRENT"), "x").unwrap();
+    let out = fx.wake(&h);
+    assert!(matches!(out, Outcome::Failed(_)), "{out:?}");
+}
+
+/// `deps/` is made private when it is not, and a link in the place of its
+/// lock is neither followed nor written through.
+#[test]
+fn the_directory_is_private_and_the_lock_no_link() {
+    let fx = Fx::new();
+    let h = fx.host("");
+    fx.publish();
+    std::fs::create_dir(fx.dir()).unwrap();
+    std::fs::set_permissions(fx.dir(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let lock = fx.dir().join("lock");
+    let elsewhere = fx.root.join("elsewhere");
+    symlink(&elsewhere, &lock).unwrap();
+    let out = fx.wake(&h);
+    assert!(matches!(out, Outcome::Failed(_)), "{out:?}");
+    assert!(!elsewhere.exists());
+    assert_eq!(mode_of(&fx.dir()), 0o700);
+    std::fs::remove_file(&lock).unwrap();
+    // A link in the place of the output directory goes, not what it names.
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("x"), "x").unwrap();
+    symlink(&elsewhere, fx.dir().join("build")).unwrap();
+    assert!(matches!(fx.wake(&h), Outcome::Built(_)));
+    assert!(elsewhere.join("x").exists());
+}
+
+/// The pause grows with failures in a row only: a success starts the count
+/// again.
+#[test]
+fn a_success_ends_a_row_of_failures() {
+    static ROW: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    let mut fx = Fx::new();
+    *fx.mode.lock().unwrap() = Mode::Fail;
+    fx.publish();
+    let timing = Timing {
+        backoff: |n| {
+            ROW.lock().unwrap().push(n);
+            Duration::ZERO
+        },
+        ..NO_PAUSE
+    };
+    let l = Loop::start(fx.host(""), timing);
+    l.wait("failures", |s| s.builds_failed >= 2);
+    *fx.mode.lock().unwrap() = Mode::Ok;
+    l.wait("a build", |s| s.builds_ok == 1);
+    *fx.mode.lock().unwrap() = Mode::Fail;
+    let before = l.status.lock().unwrap().builds_failed;
+    fx.push("2.8");
+    l.signal.published();
+    l.wait("more failures", |s| s.builds_failed >= before + 2);
+    l.stop();
+    let row = ROW.lock().unwrap();
+    let second = before as usize;
+    assert_eq!(row[..2], [1, 2], "{row:?}");
+    assert_eq!(row[second], 1, "{row:?}");
+}
+
 /// With the setting off `deps/` goes as a whole, but not beneath a builder
 /// that still writes; a link in its place goes alone.
 #[test]
 fn with_the_setting_off_the_directory_goes() {
     static TRIES: AtomicU64 = AtomicU64::new(0);
     let timing = Timing {
-        backoff: |_| {
-            TRIES.fetch_add(1, Ordering::SeqCst);
+        backoff: |n| {
+            TRIES.fetch_max(n.into(), Ordering::SeqCst);
             Duration::from_millis(1)
         },
         ..NO_PAUSE
@@ -935,8 +1116,9 @@ fn with_the_setting_off_the_directory_goes() {
     signal.stop();
     t.join().unwrap();
     assert!(fx.dir().join("build/out").exists() && fx.current().is_some());
+    TRIES.store(0, Ordering::SeqCst);
     let (_signal, t) = start();
-    tried(TRIES.load(Ordering::SeqCst) + 1);
+    tried(1);
     drop(held);
     t.join().unwrap();
     assert!(!fx.dir().exists());

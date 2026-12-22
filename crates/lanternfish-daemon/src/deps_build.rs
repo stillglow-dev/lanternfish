@@ -304,13 +304,29 @@ fn sweep(dir: &Path, cur: Option<&Current>) -> Result<()> {
 
 /// Sync a file or a directory.
 fn sync(p: &Path) -> Result<()> {
+    step("sync", p);
     File::open(p)
         .and_then(|f| f.sync_all())
         .with_context(|| format!("syncing {}", p.display()))
 }
 
 fn rename(from: &Path, to: &Path) -> Result<()> {
+    step("rename to", to);
     std::fs::rename(from, to).with_context(|| format!("moving {} into place", to.display()))
+}
+
+// The syncs and renames of a test's thread, in their order.
+#[cfg(test)]
+thread_local!(static STEPS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) });
+
+fn step(_what: &str, _p: &Path) {
+    #[cfg(test)]
+    STEPS.with_borrow_mut(|s| {
+        s.push(format!(
+            "{_what} {}",
+            _p.file_name().unwrap().to_str().unwrap()
+        ));
+    });
 }
 
 /// The lock of a build, released when the file is closed. A second builder
@@ -826,6 +842,148 @@ mod tests {
         assert_eq!(t.pause(s(1), 99), backoff(99));
         assert_eq!(t.pause(s(300), 1), s(600));
         assert_eq!(t.pause(Duration::MAX, 0), Duration::MAX);
+    }
+
+    fn current() -> Current {
+        Current {
+            file: "graph-1.db".into(),
+            len: 0,
+            blake3: "0".repeat(64),
+            id: "0".repeat(32),
+            format: "test-1".into(),
+            name_rule: "built-in-1".into(),
+            input: "0".repeat(64),
+        }
+    }
+
+    fn steps(f: impl FnOnce()) -> Vec<String> {
+        STEPS.take();
+        f();
+        STEPS.take()
+    }
+
+    /// The graph is durable under its name before `CURRENT` names it, and
+    /// `CURRENT` before anything older goes.
+    #[test]
+    fn a_graph_is_durable_before_current_names_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("deps");
+        let out = dir.join(OUT_DIR);
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("out"), "x").unwrap();
+        let done = steps(|| {
+            publish(&dir, &out.join("out"), &AtomicBool::new(false), current()).unwrap();
+        });
+        assert_eq!(
+            done,
+            [
+                "sync out",
+                "rename to graph-1.db",
+                "sync deps",
+                "sync CURRENT.tmp",
+                "rename to CURRENT",
+                "sync deps",
+            ]
+        );
+        assert_eq!(read_current(&dir).unwrap().len, 1);
+        // `restore` changes the store only after this.
+        assert_eq!(steps(|| remove_dir(&dir).unwrap()), [sync_of(tmp.path())]);
+        assert!(!dir.exists());
+    }
+
+    fn sync_of(p: &Path) -> String {
+        format!("sync {}", p.file_name().unwrap().to_str().unwrap())
+    }
+
+    /// `CURRENT` up to the size limit is read, and nothing beyond it. The
+    /// graph it names must be a regular file, whatever its length.
+    #[test]
+    fn current_has_a_size_limit_and_names_a_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let write = |c: &Current, len: usize| {
+            let mut text = serde_json::to_vec(c).unwrap();
+            text.resize(len.max(text.len()), b' ');
+            std::fs::write(dir.join(CURRENT_FILE), text).unwrap();
+        };
+        let mut c = current();
+        std::fs::write(dir.join(&c.file), "").unwrap();
+        write(&c, CURRENT_MAX_BYTES as usize);
+        assert_eq!(read_current(dir).as_ref(), Some(&c));
+        write(&c, CURRENT_MAX_BYTES as usize + 1);
+        assert_eq!(read_current(dir), None);
+
+        std::fs::remove_file(dir.join(&c.file)).unwrap();
+        std::fs::create_dir(dir.join(&c.file)).unwrap();
+        c.len = std::fs::symlink_metadata(dir.join(&c.file)).unwrap().len();
+        write(&c, 0);
+        assert_eq!(read_current(dir), None);
+    }
+
+    /// Every part of the input moves the digest, each by itself.
+    #[test]
+    fn the_input_digest_covers_every_part() {
+        use lanternfish_core::{HashAlgo, RefEntry, RepoEntry};
+        let refs = |names: &[(&str, &str)]| -> Vec<RefEntry> {
+            let entry = |(name, commit): &(&str, &str)| RefEntry {
+                name: format!("refs/heads/{name}"),
+                commit: commit.to_string(),
+                root_tree: "t".into(),
+            };
+            names.iter().map(entry).collect()
+        };
+        let m = Manifest {
+            format_version: 1,
+            tier: "test".into(),
+            repos: vec![RepoEntry {
+                repo_id: "h/ab".into(),
+                host: "h".into(),
+                clone_url: "u".into(),
+                mirror_path: "c/m".into(),
+                hash_algo: HashAlgo::Sha1,
+                default_branch: "refs/heads/release/1".into(),
+                refs: refs(&[("release/1", "1"), ("x", "2")]),
+            }],
+        };
+        let limits = BuildLimits {
+            memory_bytes: 1,
+            release_files: 1,
+            content: SkipRules::LEGACY_D2,
+        };
+        let same = input_digest(&m, &NameRule::BuiltIn, &limits);
+        let mut seen = vec![same.clone()];
+        let changes: [fn(&mut RepoEntry); 7] = [
+            |r| r.repo_id = "h/abc".into(),
+            // The same letters, cut in another place.
+            |r| (r.repo_id, r.mirror_path) = ("h/abc".into(), "/m".into()),
+            |r| r.mirror_path = "c/n".into(),
+            |r| r.hash_algo = HashAlgo::Sha256,
+            // The same branch at the same commit, now a release branch.
+            |r| r.default_branch = "refs/heads/gone".into(),
+            |r| r.refs[0].commit = "3".into(),
+            |r| r.refs[0].name = "refs/heads/release/2".into(),
+        ];
+        for change in changes {
+            let mut m = m.clone();
+            change(&mut m.repos[0]);
+            seen.push(input_digest(&m, &NameRule::BuiltIn, &limits));
+        }
+        let mut other = limits.clone();
+        other.content.max_file_size += 1;
+        seen.push(input_digest(&m, &NameRule::BuiltIn, &other));
+        let mut other = limits.clone();
+        other.release_files = 2;
+        seen.push(input_digest(&m, &NameRule::BuiltIn, &other));
+        seen.push(input_digest(&m, &NameRule::Globs(vec![]), &limits));
+        let distinct: std::collections::BTreeSet<_> = seen.iter().collect();
+        assert_eq!(distinct.len(), seen.len(), "{seen:?}");
+
+        // Not the memory, and no other branch.
+        let mut m = m;
+        m.repos[0].refs[1].commit = "4".into();
+        let mut limits = limits;
+        limits.memory_bytes = 2;
+        assert_eq!(input_digest(&m, &NameRule::BuiltIn, &limits), same);
     }
 
     #[test]
