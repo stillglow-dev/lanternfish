@@ -190,6 +190,7 @@ fn members_are_found_as_cargo_finds_them() {
         ("members = [\"c/x\"]\nexclude = [\"c\"]", "c/x", true),
         // We do not know whether these name it.
         ("members = [\"c/[a-z]\"]", "c/x", true),
+        ("members = [\"c/[a-z]*\"]", "c/x", true),
         ("members = [\"gone\"]", "c/x", true),
         ("members = [7]", "c/x", true),
         ("members = \"c/x\"", "c/x", true),
@@ -231,7 +232,8 @@ fn members_are_found_as_cargo_finds_them() {
     // So may a member that was not read in full.
     let cut = "[dependencies]\na = 7";
     assert!(is_member(&members, "x", &[("m", "m", cut)]));
-    assert!(is_member(&format!("{members}[target]\ny = 7"), "x", &[]));
+    let cut = format!("{members}[target]\ny = 7");
+    assert!(is_member(&cut, "x", &[("m", "m", "")]));
 }
 
 #[test]
