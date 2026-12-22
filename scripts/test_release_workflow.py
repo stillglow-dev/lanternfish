@@ -362,6 +362,7 @@ echo "lfrg %s"
   info) printf '{"formulae":[{"name":"lfrg","versions":{"stable":"%s"}}]}
 ' "${FAKE_STABLE:-$V}" ;;
   uninstall) hang uninstall; fail uninstall
+    if [[ "${FAKE_SLOW:-}" == uninstall ]]; then echo at > "$FAKE/at"; until [[ -e "$FAKE/go" ]]; do sleep 0.05; done; fi
     rm -f "$P/bin/lfrg" "$P/opt/lfrg"
     [[ "${FAKE_LEAK:-}" == cellar ]] || rm -rf "$P/Cellar/lfrg" ;;
   untap) hang untap; fail untap
@@ -544,6 +545,8 @@ open(a["--out"], "w").write("".join(
         code = "\n".join(l for l in HB_SCRIPT.read_text().splitlines() if not l.lstrip().startswith("#"))
         self.assertIsNone(re.search(r'"\$BREW" +[a-z-]', code), "a brew call without hb SECONDS")
         self.assertIsNone(re.search(r'\bhb +(?![0-9])', code.replace("hb() {", "")), "hb without seconds")
+        # bash puts a trap off until a $(...) ends
+        self.assertIsNone(re.search(r'\$\( *(hb|limited)\b', code), "a brew call in $(...)")
 
     # --- R161 review round: never touch what this run did not make -----------------
     def tap_dir(self, name):
@@ -640,6 +643,147 @@ open(a["--out"], "w").write("".join(
                 import shutil
                 shutil.rmtree(self.fake / "prefix", ignore_errors=True)
                 (self.fake / "prefix").mkdir()
+
+    # Stands in for python3 on PATH and stops the script's time-limit helper
+    # at one point of one brew call: writes the file `at`, waits for `go`.
+    #   started  the brew has just been started
+    #   waiting  the helper is inside a wait for the brew
+    STOPPING_PYTHON = r"""#!%s -I
+import os, runpy, subprocess, sys, time
+if not (len(sys.argv) > 2 and sys.argv[2].endswith("/tlimit.py") and os.environ["STOP_CALL"] in sys.argv):
+    os.execv(sys.executable, [sys.executable] + sys.argv[1:])
+sys.argv = sys.argv[2:]
+fake = os.environ["FAKE"]
+def stop():
+    open(fake + "/at", "w").close()
+    while not os.path.exists(fake + "/go"):
+        time.sleep(0.02)
+if os.environ["STOP_AT"] == "started":
+    init = subprocess.Popen.__init__
+    def stopping_init(self, *a, **k):
+        init(self, *a, **k)
+        stop()
+    subprocess.Popen.__init__ = stopping_init
+else:
+    waitpid, stopped = os.waitpid, []
+    def stopping_waitpid(pid, flags):
+        if not stopped:
+            stopped.append(1)
+            stop()
+        return waitpid(pid, flags)
+    os.waitpid = stopping_waitpid
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+    def shim(self, name, text):
+        (self.trap / name).write_text(text)
+        (self.trap / name).chmod(0o755)
+
+    def await_file(self, name):
+        import time
+        for _ in range(600):
+            if (self.fake / name).exists():
+                return
+            time.sleep(0.05)
+        self.fail(f"never reached the point ({name})")
+
+    def interrupted(self, env, drive):
+        """Runs the script in a process group of its own, calls drive(p),
+        then requires that it ends, that nothing it started still holds its
+        output, and that no tap, keg or temporary file is left."""
+        import os, shutil, signal, subprocess
+        e = {"PATH": f"{self.trap}:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin", "HOME": str(self.d / "realhome"),
+             "TMPDIR": str(self.tmp), "LF_BREW": str(self.brew), "LF_BREW_PREFIX": str(self.fake / "prefix"),
+             "FAKE": str(self.fake), "FAKE_V": self.V, "LANG": "C", "LF_BREW_THROWAWAY": "1", **env}
+        for f in ("at", "go", "hanging", "hung", "listn"):
+            (self.fake / f).unlink(missing_ok=True)
+        (self.fake / "calls").write_text("")
+        for d in (self.tmp, self.fake / "prefix"):  # nothing of an earlier subtest
+            shutil.rmtree(d)
+            d.mkdir()
+        p = subprocess.Popen(["bash", str(HB_SCRIPT), "local", "--release", str(self.rel), "--tap", str(self.tap),
+                              "--tap-commit", self.commit, "--version", self.V], env=e, start_new_session=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            drive(p)
+            out, err = p.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            self.fail("did not stop on the signal")
+        finally:
+            left = (self.fake / "hung").read_text().split() if (self.fake / "hung").exists() else []
+            for kill, pid in [(os.killpg, p.pid)] + [(os.kill, int(x)) for x in left]:
+                try:
+                    kill(pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            p.communicate()
+        self.assertNotEqual(p.returncode, 0, out + err)
+        self.assertEqual(list(self.tmp.iterdir()), [], "left files in TMPDIR")
+        self.assertFalse(self.tap_dir("lf-ci/local").exists(), "left the tap")
+        self.assertFalse((self.fake / "prefix" / "Cellar" / "lfrg").exists(), "left the keg")
+        return p.returncode
+
+    def signals(self):
+        import signal
+        return ((signal.SIGTERM, 143), (signal.SIGINT, 130), (signal.SIGHUP, 143))
+
+    def stopped_helper(self, at):
+        import os, time
+        self.shim("python3", self.STOPPING_PYTHON % sys.executable)
+        for call in ("list", "install"):
+            for sig, rc in self.signals():
+                with self.subTest(call=call, sig=sig):
+                    def drive(p):
+                        self.await_file("at")
+                        self.await_file("hanging")
+                        os.killpg(p.pid, sig)
+                        time.sleep(0.3)  # the helper takes the signal at this point
+                        (self.fake / "go").write_text("")
+                    self.assertEqual(self.interrupted({"FAKE_HANG": call, "STOP_CALL": call, "STOP_AT": at}, drive), rc)
+
+    def test_a_signal_right_after_a_brew_is_started_stops_that_brew(self):
+        # The brew has a session of its own: when the helper ended without
+        # stopping it, it ran on and held the output open.
+        self.stopped_helper("started")
+
+    def test_a_signal_while_the_helper_waits_does_not_lock_it(self):
+        self.stopped_helper("waiting")
+
+    def test_a_signal_to_the_script_alone_ends_it(self):
+        import os
+        for sig, rc in self.signals():
+            with self.subTest(sig=sig):
+                def drive(p):
+                    self.await_file("hanging")
+                    os.kill(p.pid, sig)
+                self.assertEqual(self.interrupted({"FAKE_HANG": "install"}, drive), rc)
+
+    def test_a_signal_as_a_directory_is_made_leaves_none(self):
+        # The real tool makes the directory, then the signal reaches the
+        # whole group before the script can note that it is there.
+        import shutil
+        for tool, want in (("mktemp", "-d"), ("mkdir", "/homebrew-local")):
+            real = shutil.which(tool, path="/usr/bin:/bin")
+            for sig, rc in self.signals():
+                with self.subTest(tool=tool, sig=sig):
+                    self.shim(tool, f'#!/bin/sh\n{real} "$@" || exit\ncase "$*" in *{want}*) kill -{int(sig)} 0; sleep 0.2 ;; esac\n')
+                    self.assertEqual(self.interrupted({}, lambda p: None), rc)
+            (self.trap / tool).unlink()
+
+    def test_a_second_signal_does_not_cut_the_cleanup_short(self):
+        import os, time
+        for sig, rc in self.signals():
+            with self.subTest(sig=sig):
+                def drive(p):
+                    self.await_file("hanging")
+                    os.killpg(p.pid, sig)
+                    self.await_file("at")
+                    os.killpg(p.pid, sig)
+                    time.sleep(0.3)
+                    (self.fake / "go").write_text("")
+                self.assertEqual(self.interrupted({"FAKE_HANG": "test", "FAKE_SLOW": "uninstall"}, drive), rc)
+                calls = [c for c in self.made_calls() if re.match(r"^brew (untap|uninstall)", c)]
+                self.assertEqual(calls, ["brew uninstall --force lfrg", "brew untap lf-ci/local"])
 
     def test_a_child_that_ignores_term_is_killed_and_the_call_returns(self):
         import os, time
