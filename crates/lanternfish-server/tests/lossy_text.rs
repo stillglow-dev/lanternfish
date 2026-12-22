@@ -114,13 +114,14 @@ fn fixture(dir: tempfile::TempDir, m: Manifest) -> Fx {
 const PATCHED: &str = "patched.txt";
 const COORDINATE: &str = "maven:org.example:gadget";
 
-/// Three navigation rows whose symbol does not start where the raw line's
-/// offset falls in the shown text; the last holds the name twice within
-/// the offsets' uncertainty.
+/// Navigation rows whose symbol does not start where the raw line's offset
+/// falls in the shown text; the third holds the name twice within the
+/// offsets' uncertainty, the last a name that overlaps itself.
 const NAV: &[u8] = b"package p\n\n\
     /* \xe9\xe9\xe9 */ func Shifted() {}\n\
     /* \xef\xbf\xbd\xe9 */ func Mixed() {}\n\
-    /* \xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9 */ func Q(Q int) {}\n";
+    /* \xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9 */ func Q(Q int) {}\n\
+    \xe9\xe9x::x::x\xe9\xe9\n";
 
 /// A second corpus, all of it visible: `h/more`, and `h/moved`, whose one
 /// file had a path that is not UTF-8 before it was renamed.
@@ -738,4 +739,17 @@ fn the_symbol_and_find_pages_show_the_note() {
             assert_eq!(folded, 0, "{path}: {t}");
         }
     }
+}
+
+/// `x::x` overlaps itself in `x::x::x`. Either place fits the second row's
+/// offset, so it has no mark; the first row's can only be the first.
+#[test]
+fn a_name_that_overlaps_itself_is_not_marked_in_the_wrong_place() {
+    let s = serve(more_core(Budgets::default()), tokens(), None, |_| {});
+    let cookie = s.sign_in(ALICE);
+    let url = format!("/symbol?sym={}&repo={}", enc("x::x"), enc("h/more"));
+    let t = s.get(&url, Some(&cookie), &[]).text();
+    assert_eq!(t.matches("<tr class=\"r\"").count(), 2, "{t}");
+    assert_eq!(t.matches("<mark>").count(), 1, "{t}");
+    assert!(t.contains("\u{FFFD}<mark>x::x</mark>::x\u{FFFD}"), "{t}");
 }
