@@ -1,10 +1,19 @@
-# The merge gate on GitHub's amd64 Linux runners (2026-12-11). It runs the
-# same scripts/gate.sh as the local gate, so a pass here is the same verdict
-# on a second machine and a second architecture.
+# Two jobs, chosen by input and independent of each other:
+#   gate   the merge gate on GitHub's amd64 Linux runners (2026-12-11). It
+#          runs the same scripts/gate.sh as the local gate, so a pass here is
+#          the same verdict on a second machine and a second architecture.
+#          Input `full`, on by default.
+#   macos  the tests whose behaviour depends on macOS (scripts/macos-tests.sh)
+#          on Apple silicon, each part on a runner of its own. Input `macos`,
+#          off by default.
 #
-# One full run takes about 83 minutes, so this job does NOT run on push or
-# pull_request. Triggers: a weekly schedule (Sunday 06:17 UTC) and manual
-# runs (Actions tab, or `gh workflow run ci.yml --ref <branch>`).
+# One full gate takes about 83 minutes, so nothing here runs on push or
+# pull_request. Triggers: a weekly schedule (Sunday 06:17 UTC), which runs
+# both, and manual runs (Actions tab, or):
+#   gh workflow run ci.yml --ref <branch>                            the gate
+#   gh workflow run ci.yml --ref <branch> -f macos=true              both
+#   gh workflow run ci.yml --ref <branch> -f full=false -f macos=true  macOS
+# With both inputs off nothing runs, and GitHub shows the jobs as skipped.
 #
 # Actions are pinned by commit SHA; the version is in the comment.
 name: gate (amd64)
@@ -18,16 +27,23 @@ on:
         description: Run the full gate
         type: boolean
         default: true
+      macos:
+        description: Run the tests that depend on macOS
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: gate-${{ github.ref }}
+  # A second run of the same choice replaces the first. A run of the gate
+  # and a run of the macOS tests do not stop each other.
+  group: gate-${{ github.ref }}-full-${{ inputs.full }}-macos-${{ inputs.macos }}
   cancel-in-progress: true
 
 jobs:
   gate:
+    if: ${{ github.event_name == 'schedule' || inputs.full }}
     runs-on: ubuntu-latest
     timeout-minutes: 110
     env:
@@ -76,20 +92,92 @@ jobs:
       - name: git identity for the gate's worktree
         run: git config --global user.name ci && git config --global user.email ci@lanternfish.invalid
       - name: gate
-        env:
-          EVENT: ${{ github.event_name }}
-          FULL: ${{ inputs.full }}
         run: |
-          if [ "$EVENT" = schedule ] || [ "$FULL" = true ]; then
-            scripts/gate.sh --full
-          else
-            scripts/gate.sh
-          fi
+          scripts/gate.sh --full
       - name: gate log
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: gate-log-${{ github.run_id }}
           path: /home/runner/lf-gate/logs/
+          retention-days: 3
+          if-no-files-found: warn
+
+  macos:
+    if: ${{ github.event_name == 'schedule' || inputs.macos }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # The parts of scripts/macos-tests.sh; scripts/macos-tests-test.sh
+        # checks that none is missing here.
+        part: [crates, daemon, server, scripts]
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: never
+      PART: ${{ matrix.part }}
+    defaults:
+      run:
+        # bash -eo pipefail
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: runner facts and toolchain (rust-toolchain.toml)
+        run: |
+          uname -m; sw_vers; sysctl -n hw.ncpu hw.memsize; df -h /
+          /bin/bash --version | sed -n 1p
+          rustup show active-toolchain || rustup toolchain install
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        with:
+          tool: cargo-nextest
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ matrix.part }}
+      - name: git >= 2.46, ripgrep and GNU grep under /opt/homebrew/bin
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_ANALYTICS: "1"
+        run: |
+          /opt/homebrew/bin/brew install git ripgrep grep
+          for t in git rg ggrep; do "/opt/homebrew/bin/$t" --version | sed -n 1p; done
+      - name: no directory on the way to git or to the tests that others may write
+        # The daemon refuses a git or a secret behind one, as it should, and
+        # tests put both under target/. Homebrew's own directories stay
+        # writable by the admin group, which the daemon allows on macOS.
+        run: |
+          umask 022
+          mkdir -p target
+          no_write() { # who, find's test for the same, path: up to /
+            local p="$3"
+            while [ "$p" != / ]; do
+              if [ -n "$(find "$p" -maxdepth 0 -perm "$2")" ]; then sudo chmod "$1-w" "$p"; fi
+              stat -f '%Sp %Su:%Sg %N' "$p"
+              [ -z "$(find "$p" -maxdepth 0 -perm "$2")" ]
+              p="$(dirname "$p")"
+            done
+          }
+          no_write o +0002 /opt/homebrew/bin
+          no_write o +0002 "$(dirname "$(readlink -f /opt/homebrew/bin/git)")"
+          no_write go +0022 "$GITHUB_WORKSPACE/target"
+          no_write go +0022 "$RUNNER_TEMP"
+          (umask 077 && mkdir -p "$RUNNER_TEMP/data" "$RUNNER_TEMP/macos-tests")
+      - name: git identity for tests that commit
+        run: git config --global user.name ci && git config --global user.email ci@lanternfish.invalid
+      - name: tests
+        run: |
+          umask 022
+          export LANTERNFISH_DATA="$RUNNER_TEMP/data" LF_MACOS_TESTS_LOGS="$RUNNER_TEMP/macos-tests"
+          scripts/macos-tests.sh "$PART"
+      - name: test log
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: macos-log-${{ matrix.part }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/macos-tests/
           retention-days: 3
           if-no-files-found: warn
