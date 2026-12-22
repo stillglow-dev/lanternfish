@@ -355,12 +355,14 @@ pub struct LockStatus {
     edges: Option<LockReason>,
 }
 
-/// `why` where nothing is kept: a reason that loses only a part would leave
-/// a state that says some of it is there.
+/// `why` where nothing is kept. A reason that loses only a part would leave
+/// a state that says some of it is there, and one that concerns only edges
+/// does not say why the entries are gone.
 fn whole(why: LockReason) -> LockReason {
-    match why.state() {
-        LockState::NotRead => why,
-        LockState::Read | LockState::Partial => LockReason::ParseError,
+    if why.state() == LockState::NotRead && !why.edges_only() {
+        why
+    } else {
+        LockReason::ParseError
     }
 }
 
@@ -653,7 +655,12 @@ impl LockDraft {
     }
 
     /// The reader gave up: nothing is kept. `why` is a reason that loses
-    /// everything; for any other the graph says [`LockReason::ParseError`].
+    /// the entries; for any other the graph says [`LockReason::ParseError`].
+    ///
+    /// Not for a reader that passed the edge cap: the entries stay. It gives
+    /// [`LockReason::EdgeCap`] to [`LockStatus::lose_edges`] on
+    /// [`LockDraft::losses`], reads the remaining entries and ends with
+    /// [`LockDraft::read_to_end`].
     pub fn stopped(mut self, why: LockReason, caps: &LockCaps) -> LockGraph {
         self.losses.lose_entries(whole(why));
         self.read_to_end(caps)
