@@ -1008,3 +1008,87 @@ fn deps_settings_are_checked() {
     let (ok, err) = deps_cli("check-config", &c, Some("1"));
     assert!(ok, "{err}");
 }
+
+/// `/readyz` with what differs between any two runs taken out: every age,
+/// lag and time.
+fn readyz_shape(ops: &str) -> (u16, Value) {
+    fn strip(v: &mut Value) {
+        match v {
+            Value::Object(m) => {
+                m.retain(|k, _| !k.ends_with("_s") && !k.ends_with("_ms"));
+                m.values_mut().for_each(strip);
+            }
+            Value::Array(a) => a.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    let (st, b) = request(ops, "GET", "/readyz", None, b"");
+    let mut v = serde_json::from_slice(&b).unwrap();
+    strip(&mut v);
+    (st, v)
+}
+
+/// With `[deps]` on (tests only), the daemon runs the build thread, whose
+/// builder always fails: `/metrics` counts it, `/readyz` and the rest of
+/// the daemon are as without it. With the setting off there is no trace.
+#[test]
+fn deps_builds_fail_alone() {
+    let run = |deps: &str| {
+        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let c = deps_config(dir.path(), "", deps);
+        let mut d = common::spawn(&c, &[("LANTERNFISH_TEST_DEPS", "1".into())]);
+        d.wait_query(Duration::from_secs(60));
+        let ops = d.wait_ops(Duration::from_secs(60));
+        (dir, d, ops)
+    };
+    let metrics = |ops: &str| {
+        let (st, b) = request(ops, "GET", "/metrics", None, b"");
+        assert_eq!(st, 200);
+        String::from_utf8(b).unwrap()
+    };
+    let (off_dir, off, off_ops) = run("");
+    let (on_dir, mut on, on_ops) = run("[deps]\nenabled = true");
+    const FAILED: &str = "lf_deps_builds_total{outcome=\"failed\"} ";
+    let m = common::eventually(Duration::from_secs(60), "a failed build", || {
+        let m = metrics(&on_ops);
+        m.lines()
+            .find_map(|l| l.strip_prefix(FAILED))
+            .is_some_and(|n| n != "0")
+            .then_some(m)
+    });
+    for l in [
+        "lf_deps_builds_total{outcome=\"ok\"} 0",
+        "lf_deps_builds_total{outcome=\"disk_floor\"} 0",
+        "lf_deps_graph_bytes 0",
+    ] {
+        assert!(m.lines().any(|x| x == l), "{l}: {m}");
+    }
+    assert!(m.contains("\nlf_deps_last_build_seconds "), "{m}");
+    // No build has succeeded, so there is no time of one.
+    assert!(
+        !m.contains("\nlf_deps_last_success_timestamp_seconds "),
+        "{m}"
+    );
+    assert!(
+        on.log
+            .lock()
+            .unwrap()
+            .contains("no builder in this version"),
+        "{}",
+        on.log.lock().unwrap()
+    );
+    assert!(!on_dir.path().join("data/deps/CURRENT").exists());
+
+    let (st, ready) = readyz_shape(&on_ops);
+    assert_eq!(st, 200, "{ready}");
+    assert_eq!((st, ready), readyz_shape(&off_ops));
+    assert!(!metrics(&off_ops).contains("lf_deps_"));
+    assert!(!off_dir.path().join("data/deps").exists());
+    drop(off);
+
+    common::send_sigterm(&on.child);
+    let status = common::eventually(Duration::from_secs(30), "exit after SIGTERM", || {
+        on.child.try_wait().unwrap()
+    });
+    assert!(status.success(), "{status:?}");
+}

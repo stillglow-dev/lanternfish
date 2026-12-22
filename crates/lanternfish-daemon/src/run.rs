@@ -128,6 +128,9 @@ struct Ops {
     /// The weight version the configured arm ranks with (`r2` on the
     /// default arm, `r1` on every other).
     rank_version: &'static str,
+    /// The graph builds of this process: with the index role and `[deps]
+    /// enabled` only.
+    deps: Option<Arc<Mutex<deps_build::DepsStatus>>>,
 }
 
 /// `max_staleness` per configured host, and the default for the rest
@@ -546,6 +549,11 @@ impl OpsSource for Ops {
                 )
             })
             .collect()
+    }
+
+    fn deps_status(&self) -> Option<deps_build::DepsStatus> {
+        let st = self.deps.as_ref()?;
+        Some(st.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
 
     fn bbc_status(&self) -> Vec<ops::BbcOps> {
@@ -1300,6 +1308,7 @@ pub fn run(cfg: Config) -> Result<()> {
                 .map_err(|e: String| anyhow::anyhow!(e))?,
         )
         .version,
+        deps: deps.as_ref().map(|d| d.status.clone()),
     });
     {
         let (path, st, stop) = (cfg.store_path(), Staleness::of(&cfg), stop.clone());
