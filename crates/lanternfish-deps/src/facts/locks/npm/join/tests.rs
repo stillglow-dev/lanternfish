@@ -328,6 +328,24 @@ fn a_declaration_that_leads_to_no_entry_is_stale() {
     );
 }
 
+#[test]
+fn a_peer_that_is_no_longer_optional_has_to_be_installed() {
+    let peer = |meta: &str| format!(r#"{{"peerDependencies":{{"gone":"^1.0.0"}}{meta}}}"#);
+    let optional = peer(r#","peerDependenciesMeta":{"gone":{"optional":true}}"#);
+    let not = peer(r#","peerDependenciesMeta":{"gone":{"optional":false}}"#);
+    let plain = peer("");
+    for (manifest, own, state) in [
+        (&optional, &optional, "read"),
+        (&plain, &optional, STALE),
+        (&not, &optional, STALE),
+        (&optional, &plain, "read"),
+        // npm was told not to install peers.
+        (&plain, &plain, "read"),
+    ] {
+        assert_eq!(state_v3(manifest, own), state, "{own} to {manifest}");
+    }
+}
+
 // -------------------------------------------------------------- version 1
 
 #[test]
@@ -669,6 +687,7 @@ fn a_walk_that_was_stopped_compares_nothing() {
         kind: EdgeKind::Normal,
         name: "a",
         spec: "1",
+        optional_peer: false,
     }];
     for text in [lock, nested] {
         let state = |walk_lookups| {
