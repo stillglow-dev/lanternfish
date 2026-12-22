@@ -697,3 +697,16 @@ fn the_note_of_a_commit_search_does_not_depend_on_what_is_hidden() {
         assert_eq!(note(&none, r), want, "{r}");
     }
 }
+
+/// `glob` looks for text in paths, and a path copied from `blame` can be
+/// altered.
+#[test]
+fn a_path_pattern_with_the_replacement_character_gets_the_note() {
+    let c = core();
+    let (v, t) = call(&c, "glob", json!({"pattern": "caf\u{FFFD}.txt"}));
+    assert_eq!(v["results"], json!([]), "{v}");
+    assert!(v["query_note"].is_string(), "{v}");
+    assert!(t.contains("note: the query holds U+FFFD"), "{t}");
+    let (v, _) = call(&c, "glob", json!({"pattern": "caf.txt"}));
+    assert!(v.get("query_note").is_none(), "{v}");
+}
