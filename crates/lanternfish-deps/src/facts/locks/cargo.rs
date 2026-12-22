@@ -47,7 +47,8 @@ pub fn read(bytes: &[u8], limits: &Limits, caps: &LockCaps) -> LockGraph {
     let versioned = match top.get("version") {
         None => false,
         Some(Value::Scalar(v)) => {
-            draft.format_version = Some(v.clone());
+            // Any word can stand here, and only a number is a version.
+            draft.format_version = v.bytes().all(|c| c.is_ascii_digit()).then(|| v.clone());
             if !matches!(v.as_str(), "3" | "4") {
                 return draft.stopped(LockReason::UnsupportedVersion, caps);
             }
