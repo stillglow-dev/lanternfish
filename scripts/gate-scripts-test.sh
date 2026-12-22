@@ -292,9 +292,12 @@ stopped TERM ""
 
 # The gate alone is killed, and cannot tell the runner.
 start_stop
+group="$GATE_PID"
 kill -KILL "$GATE_PID"
 wait_gate 30
 gone "the gate is killed: its files are stopped all the same" 20
+# (What a killed gate cannot stop itself: its watcher of the disk.)
+kill -KILL -- "-$group" 2>/dev/null
 
 # ---- the shells of the installer's test: its own driver, with a toy in
 # place of the tests
