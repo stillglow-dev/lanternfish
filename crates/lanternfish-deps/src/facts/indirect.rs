@@ -363,10 +363,10 @@ pub(super) fn read_notes(conn: &Connection, snapshot: i64) -> Result<Notes> {
                                                     'parse-error', 'not-utf8', 'missing-blob')
                      AND NOT (code = 'depth-cap' AND path LIKE '%pom.xml'
                               AND message LIKE '%property expansion deeper than %'))
-                 OR (code = 'parse-error' AND message IN (?2, ?3, ?4)))",
+                 OR (code = 'parse-error' AND message IN (?2, ?3, ?4, ?5)))",
     )?;
-    let [npm, cargo, gradle] = unclaimed_lock::ALL;
-    let rows = st.query_map(params![snapshot, npm, cargo, gradle], |r| {
+    let [npm, undeclared, cargo, gradle] = unclaimed_lock::ALL;
+    let rows = st.query_map(params![snapshot, npm, undeclared, cargo, gradle], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
     })?;
     for r in rows {
@@ -421,12 +421,23 @@ fn module_unread(
             }
             Ecosystem::Nuget if !files.is_empty() => nuget_locked(conn, snapshot, m, mods, &files)?,
             Ecosystem::Npm | Ecosystem::Cargo | Ecosystem::Bazel if any_row()? => false,
+            // A `bun.lock` is known to be there, and not what it lists.
+            Ecosystem::Npm => !computed && facts && !unparsed_lock(conn, m)?,
             _ => !computed,
         };
     if whole {
         return Ok(None);
     }
     Ok(Some(gap_of(conn, m, mods, &files, notes, facts)?))
+}
+
+/// Whether `m` has a lockfile no parser reads.
+fn unparsed_lock(conn: &Connection, m: &Module) -> Result<bool> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT 1 FROM bf_module WHERE module_id = ?1 AND reasons LIKE '%\"lock_unparsed %'",
+        )?
+        .exists(params![m.id])?)
 }
 
 /// Why `m`, which is not read in full, is not.

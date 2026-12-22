@@ -141,11 +141,15 @@ enum Lock {
         shrinkwrap: bool,
         packages: HashMap<String, Locked>,
         v1: HashMap<String, Locked>,
+        /// Not one of the lockfile versions read here (1 to 3).
+        unknown: bool,
     },
     /// pnpm-lock: (importer, section, name) → entry, across every document.
     Pnpm {
         file: usize,
         importers: HashMap<(String, String, String), Locked>,
+        /// No document has a lockfile version read here (up to 9).
+        unknown: bool,
     },
     /// yarn.lock: descriptor (`name@range`) → entry.
     Yarn {
@@ -166,6 +170,29 @@ impl Lock {
             Lock::Npm { .. } => BuildSystem::Npm,
             Lock::Pnpm { .. } => BuildSystem::Pnpm,
             Lock::Yarn { .. } => BuildSystem::Yarn,
+        }
+    }
+
+    /// Whether it lists a package that is no member of the workspace, or
+    /// may: a version this parser does not know can hold them anywhere.
+    fn lists_packages(&self) -> bool {
+        match self {
+            Lock::Npm {
+                packages,
+                v1,
+                unknown,
+                ..
+            } => {
+                *unknown
+                    || packages
+                        .iter()
+                        .any(|(k, l)| k.contains("node_modules/") && !l.link)
+                    || v1.values().any(|l| !l.link)
+            }
+            Lock::Pnpm {
+                importers, unknown, ..
+            } => *unknown || importers.values().any(|l| !l.link),
+            Lock::Yarn { descriptors, .. } => descriptors.values().any(|l| !l.link),
         }
     }
 
@@ -532,6 +559,9 @@ impl<'a> Extractor<'a> {
             shrinkwrap,
             packages,
             v1,
+            unknown: v
+                .get("lockfileVersion")
+                .is_some_and(|n| !matches!(n.as_u64(), Some(1..=3))),
         })
     }
 
@@ -588,7 +618,17 @@ impl<'a> Extractor<'a> {
                 None => add(".", doc),
             }
         }
-        Lock::Pnpm { file: i, importers }
+        let known = |d: &yaml::Node| {
+            d.get("lockfileVersion")
+                .and_then(yaml::Node::as_str)
+                .and_then(|v| v.split('.').next()?.parse::<u32>().ok())
+                .is_some_and(|major| major <= 9)
+        };
+        Lock::Pnpm {
+            file: i,
+            importers,
+            unknown: !docs.iter().any(known),
+        }
     }
 
     fn read_yarn_lock(&mut self, i: usize, text: &str) -> Lock {
@@ -719,7 +759,10 @@ impl<'a> Extractor<'a> {
         }
 
         // Publications and dependencies.
-        let mut used_locks: HashSet<usize> = HashSet::new();
+        // Lockfiles in use, and whether a package.json that uses it declares
+        // anything. An example's declarations do not speak for the lockfile
+        // of the project around it.
+        let mut used_locks: BTreeMap<usize, (&Lock, bool)> = BTreeMap::new();
         for (i, p) in pkgs.iter().enumerate() {
             let midx = ModuleIdx(u32::try_from(i).unwrap_or(u32::MAX));
             let role = self
@@ -766,7 +809,12 @@ impl<'a> Extractor<'a> {
             };
             let lock = choose_lock(root_dir, &p.dir, bs, locks);
             if let Some((_, l)) = lock {
-                used_locks.insert(l.file());
+                let speaks = !p.deps.is_empty()
+                    && (role == ModuleRole::Primary
+                        || self
+                            .src(l.file())
+                            .is_some_and(|s| classify_role(&s.path) != ModuleRole::Primary));
+                used_locks.entry(l.file()).or_insert((l, false)).1 |= speaks;
             }
             let catalogs = workspaces.get(root_dir);
 
@@ -843,10 +891,24 @@ impl<'a> Extractor<'a> {
             }
         }
 
+        // Lockfiles of packages no package.json read here declares: a
+        // workspace member that is not in the tree, or an outdated file.
+        for (file, (l, declared)) in used_locks.iter() {
+            if !declared && l.lists_packages() {
+                self.diag(
+                    *file,
+                    None,
+                    Severity::Info,
+                    DiagCode::ParseError,
+                    crate::model::unclaimed_lock::NPM_UNDECLARED,
+                );
+            }
+        }
+
         // Lockfiles no package.json claims (e.g. Kotlin/JS `kotlin-js-store`).
         for ls in locks.values() {
             for l in ls {
-                if !used_locks.contains(&l.file()) {
+                if !used_locks.contains_key(&l.file()) {
                     self.diag(
                         l.file(),
                         None,
@@ -2786,6 +2848,92 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
             out.diagnostics[0].provenance.path,
             "kotlin-js-store/yarn.lock"
         );
+    }
+
+    #[test]
+    fn a_lockfile_of_undeclared_packages_is_noted() {
+        let noted = |files: &[(&str, &str)]| {
+            run(files)
+                .diagnostics
+                .iter()
+                .any(|d| d.message == crate::model::unclaimed_lock::NPM_UNDECLARED)
+        };
+        const NAMED: &str = r#"{"name": "app"}"#;
+        for (lock, text, want) in [
+            (
+                "package-lock.json",
+                r#"{"lockfileVersion": 3, "packages": {"": {"name": "app"}}}"#,
+                false,
+            ),
+            (
+                "package-lock.json",
+                r#"{"lockfileVersion": 3, "packages": {"": {}, "m": {}, "node_modules/m": {"link": true}}}"#,
+                false,
+            ),
+            (
+                "package-lock.json",
+                r#"{"lockfileVersion": 3, "packages": {"": {}, "node_modules/x": {"version": "1.0.0"}}}"#,
+                true,
+            ),
+            (
+                "package-lock.json",
+                r#"{"lockfileVersion": 1, "dependencies": {"x": {"version": "1.0.0"}}}"#,
+                true,
+            ),
+            ("package-lock.json", r#"{"lockfileVersion": 1}"#, false),
+            ("package-lock.json", r#"{"lockfileVersion": 4}"#, true),
+            ("yarn.lock", "# yarn lockfile v1\n\n\n", false),
+            (
+                "yarn.lock",
+                "__metadata:\n  version: 8\n\n\"app@workspace:.\":\n  version: 0.0.0-use.local\n  resolution: \"app@workspace:.\"\n",
+                false,
+            ),
+            ("yarn.lock", "x@^1:\n  version \"1.0.0\"\n", true),
+            (
+                "pnpm-lock.yaml",
+                "lockfileVersion: '9.0'\n\nimporters:\n\n  .: {}\n",
+                false,
+            ),
+            (
+                "pnpm-lock.yaml",
+                "lockfileVersion: 5.4\n\nspecifiers: {}\n",
+                false,
+            ),
+            (
+                "pnpm-lock.yaml",
+                "lockfileVersion: '6.0'\n\ndependencies:\n  x:\n    specifier: ^1\n    version: 1.0.0\n",
+                true,
+            ),
+            (
+                "pnpm-lock.yaml",
+                "lockfileVersion: '13.0'\n\nprojects: {}\n",
+                true,
+            ),
+        ] {
+            assert_eq!(
+                noted(&[("package.json", NAMED), (lock, text)]),
+                want,
+                "{text}"
+            );
+            // What a manifest declares is read as before.
+            let deps = r#"{"name": "app", "dependencies": {"x": "^1"}}"#;
+            assert!(!noted(&[("package.json", deps), (lock, text)]), "{text}");
+        }
+        let root = r#"{"name": "app", "workspaces": ["*/*"]}"#;
+        let member = r#"{"name": "m", "dependencies": {"x": "^1"}}"#;
+        let lock = "x@^1:\n  version \"1.0.0\"\n";
+        for (at, want) in [
+            ("packages/m/package.json", false),
+            ("examples/m/package.json", true),
+        ] {
+            let files = [("package.json", root), (at, member), ("yarn.lock", lock)];
+            assert_eq!(noted(&files), want, "{at}");
+        }
+        let own = [
+            ("examples/m/package.json", member),
+            ("examples/m/yarn.lock", lock),
+        ];
+        assert!(!noted(&own));
     }
 
     #[test]

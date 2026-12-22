@@ -854,6 +854,98 @@ const CASES: &[(&str, &str, Files, Want)] = &[
         ],
         Unclaimed(7),
     ),
+    // Lockfiles whose packages no package.json here declares.
+    (
+        "l/workspace-gone",
+        "npm:deep",
+        &[
+            ("package.json", r#"{"name": "r", "workspaces": ["sub/x"]}"#),
+            ("package-lock.json", NPM_LOCK),
+        ],
+        Unread {
+            modules: 1,
+            locked: 1,
+        },
+    ),
+    (
+        "l/workspace-example",
+        "npm:deep",
+        &[
+            (
+                "package.json",
+                r#"{"name": "r", "workspaces": ["examples/*"]}"#,
+            ),
+            ("examples/a/package.json", NPM_PKG),
+            ("package-lock.json", NPM_LOCK),
+        ],
+        Unread {
+            modules: 1,
+            locked: 1,
+        },
+    ),
+    (
+        "l/name-only-yarn",
+        "npm:deep",
+        &[
+            ("package.json", r#"{"name": "app"}"#),
+            ("yarn.lock", YARN_LOCK),
+        ],
+        Unread {
+            modules: 1,
+            locked: 1,
+        },
+    ),
+    (
+        "l/name-only-pnpm",
+        "npm:deep",
+        &[
+            ("package.json", r#"{"name": "app"}"#),
+            ("pnpm-lock.yaml", PNPM_LOCK),
+        ],
+        Unread {
+            modules: 1,
+            locked: 1,
+        },
+    ),
+    (
+        "l/name-only-bun",
+        "npm:deep",
+        &[("package.json", r#"{"name": "app"}"#), ("bun.lock", "{}\n")],
+        Unread {
+            modules: 1,
+            locked: 1,
+        },
+    ),
+    // The lockfile of a project without packages.
+    (
+        "l/npm-empty-lock",
+        "npm:deep",
+        &[
+            ("package.json", r#"{"name": "app", "version": "1.0.0"}"#),
+            (
+                "package-lock.json",
+                r#"{"name": "app", "lockfileVersion": 3, "packages": {"": {"name": "app", "version": "1.0.0"}}}"#,
+            ),
+        ],
+        Nothing,
+    ),
+    // The root declares nothing, its member does: one module is not read.
+    (
+        "l/workspace",
+        "npm:deep",
+        &[
+            (
+                "package.json",
+                r#"{"name": "r", "private": true, "workspaces": ["packages/*"]}"#,
+            ),
+            ("packages/a/package.json", NPM_PKG),
+            ("yarn.lock", YARN_LOCK),
+        ],
+        Unread {
+            modules: 1,
+            locked: 1,
+        },
+    ),
     (
         "s/gitmodules-broken",
         "npm:deep",
@@ -1503,6 +1595,13 @@ cases! {
     an_ordinary_nuget_project_is_read_in_full: "h/nuget",
     an_ordinary_cargo_workspace_is_disclosed: "h/cargo",
     many_broken_manifests_are_all_counted: "u/cargo-many",
+    a_lockfile_of_a_missing_workspace_member_is_disclosed: "l/workspace-gone",
+    a_lockfile_of_an_example_member_is_disclosed: "l/workspace-example",
+    a_yarn_lock_beside_an_empty_package_is_disclosed: "l/name-only-yarn",
+    a_pnpm_lock_beside_an_empty_package_is_disclosed: "l/name-only-pnpm",
+    a_bun_lock_beside_an_empty_package_is_disclosed: "l/name-only-bun",
+    a_lockfile_without_packages_misses_nothing: "l/npm-empty-lock",
+    a_workspace_root_is_not_counted_beside_its_members: "l/workspace",
     a_broken_gitmodules_has_no_indirect_packages: "s/gitmodules-broken",
     a_broken_pyproject_is_disclosed: "u/py-broken",
     a_requirements_file_with_an_unread_line_is_disclosed: "u/py-line",
@@ -1972,7 +2071,7 @@ fn a_hidden_ref_that_is_asked_for_counts_as_absent() {
             assert_ne!(read(&full, &Visible::All), got, "{asked:?}");
         }
     }
-    assert_eq!(hidden, 12);
+    assert_eq!(hidden, 13);
 }
 
 /// A file that gave no module is asked about by its path or its folder.
@@ -2010,14 +2109,16 @@ fn frozen_arms_are_unchanged() {
     }
 }
 
-/// bob does not see ten repositories with unread indirect packages, nor
+/// bob does not see eleven repositories with unread indirect packages, nor
 /// one branch of two repositories he does see.
 const BOB: &[&str] = &[
     "n/*",
     "u/*",
     "p/*",
+    "l/*",
     "s/*",
     "h/*",
+    "!l/name-only-yarn",
     "!s/gitmodules-broken",
     "!u/npm-broken",
     "!u/cargo-lone",
@@ -2037,6 +2138,7 @@ fn bob_sees(repo: &str, rf: &str) -> bool {
         "n/yarn"
             | "n/cargo-nolock"
             | "n/maven"
+            | "l/name-only-yarn"
             | "s/gitmodules-broken"
             | "u/npm-broken"
             | "u/cargo-lone"
@@ -2138,13 +2240,17 @@ fn hidden_repositories_and_refs_read_as_absent() {
         unclaimed,
         partial: 0,
     };
-    assert_gap(&npm, g(6, 3, 3));
+    assert_gap(&npm, g(11, 3, 3));
     let direct = json!({"coordinate": "npm:left"});
     assert_manifests(&answer(&a, "bob", "lf_deps_dependents", &direct), 0);
     let nuget = json!({"coordinate": "nuget:left"});
     assert_manifests(&answer(&a, "bob", "lf_deps_dependents", &nuget), 5);
     // A caller who sees everything counts them all.
-    let all = restricted("alice", &["n/*", "u/*", "p/*", "s/*", "h/*"], Arm::Deps);
+    let all = restricted(
+        "alice",
+        &["n/*", "u/*", "p/*", "l/*", "s/*", "h/*"],
+        Arm::Deps,
+    );
     assert_manifests(&answer(&all, "alice", "lf_deps_dependents", &direct), 2);
     assert_manifests(&answer(&all, "alice", "lf_deps_dependents", &nuget), 6);
     let npm = answer(
@@ -2153,7 +2259,7 @@ fn hidden_repositories_and_refs_read_as_absent() {
         "lf_deps_dependents",
         &json!({"coordinate": "npm:deep", "include_transitive": true}),
     );
-    assert_gap(&npm, g(7, 5, 5));
+    assert_gap(&npm, g(13, 5, 5));
 }
 
 /// The live texts say what is not covered.

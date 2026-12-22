@@ -796,19 +796,23 @@ pub enum DiagCode {
 }
 
 /// Messages of the [`Severity::Info`] notes on a lockfile no manifest
-/// claims: no module and no fact comes from it. [`crate::facts::indirect`]
+/// claims, or whose packages none declares: no fact comes from it. [`crate::facts::indirect`]
 /// looks for exactly these, so a parser that skips such a file uses one of
 /// them.
 pub mod unclaimed_lock {
     /// npm, yarn, pnpm (e.g. Kotlin/JS `kotlin-js-store/yarn.lock`).
     pub const NPM: &str = "lockfile has no package.json in its directory or workspace; its direct \
                            dependencies are unknown, so no facts were taken from it";
+    /// npm, yarn, pnpm: a `package.json` claims it, and none declares a
+    /// dependency.
+    pub const NPM_UNDECLARED: &str = "lockfile lists packages, but no package.json read with it \
+                                      declares a dependency; no facts were taken from it";
     /// `Cargo.lock`.
     pub const CARGO: &str = "no Cargo package or workspace at this lockfile's directory";
     /// `gradle.lockfile`.
     pub const GRADLE: &str = "lockfile outside any Gradle project";
     /// Every one of them.
-    pub const ALL: [&str; 3] = [NPM, CARGO, GRADLE];
+    pub const ALL: [&str; 4] = [NPM, NPM_UNDECLARED, CARGO, GRADLE];
 }
 
 /// A note about a file the graph could not fully understand.
