@@ -29,8 +29,9 @@
 //! under the lock only, so never beneath a builder that still writes: that
 //! one is reported at every try, and its files stay where they can be seen.
 //!
-//! `restore` removes the whole directory: the graph can always be built
-//! again.
+//! `restore`, and the index role with the setting off ([`remove_unused`]),
+//! remove the whole directory: nothing reads it then, it is derived from
+//! source code, and the graph can always be built again.
 
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{Read, Write};
@@ -266,7 +267,7 @@ fn private_dir(dir: &Path) -> Result<()> {
 
 /// Remove `p`, whatever it is; a link itself, never what it names. Nothing
 /// there is fine.
-pub(crate) fn remove_any(p: &Path) -> Result<()> {
+fn remove_any(p: &Path) -> Result<()> {
     let r = match std::fs::symlink_metadata(p) {
         Ok(m) if m.is_dir() => std::fs::remove_dir_all(p),
         Ok(_) => std::fs::remove_file(p),
@@ -278,6 +279,12 @@ pub(crate) fn remove_any(p: &Path) -> Result<()> {
         }
         _ => Ok(()),
     }
+}
+
+/// Remove `dir` (`data_dir/deps`), whatever it is, durably.
+pub(crate) fn remove_dir(dir: &Path) -> Result<()> {
+    remove_any(dir)?;
+    sync(dir.parent().context("deps/ has no parent")?)
 }
 
 /// Remove everything in `dir` but the lock and, of the graph in use,
@@ -754,6 +761,25 @@ pub fn run_loop(host: &Host, timing: &Timing, signal: &Signal, status: &Mutex<De
             now.checked_add(timing.pause(now - started, failures))
                 .unwrap_or(now + Duration::from_secs(365 * 86_400)),
         );
+    }
+}
+
+/// With the setting off: remove `dir` (`data_dir/deps`) as a whole, tried
+/// again until it is gone or [`Signal::stop`].
+pub fn remove_unused(dir: &Path, timing: &Timing, signal: &Signal) {
+    let mut failures = 0u32;
+    let mut not_before = None;
+    while signal.wait(not_before) {
+        // A link in its place is removed, not locked through.
+        let real = std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir());
+        let lock_file = real.then(|| lock_build(dir)).transpose();
+        let Err(e) = lock_file.and_then(|_held| remove_dir(dir)) else {
+            return;
+        };
+        log_not_removed(&e);
+        failures = failures.saturating_add(1);
+        signal.published();
+        not_before = Some(Instant::now() + (timing.backoff)(failures));
     }
 }
 

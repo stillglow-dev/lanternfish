@@ -8,7 +8,8 @@
 //!   max delay and the resync backstop; after each publish it refreshes the
 //!   in-process server at once. With `[deps] enabled`, a thread beside it
 //!   builds the dependency graph ([`crate::deps_build`]); it is no role:
-//!   its failures end nothing;
+//!   its failures end nothing. With the setting off again, that thread only
+//!   removes what is left in `data_dir/deps/`;
 //! - `serve`: the server router with static tokens and
 //!   [`SyncedVisibility`], plus the `CURRENT` watcher (the only refresh
 //!   path when `index` runs in another process).
@@ -1252,9 +1253,10 @@ pub fn run(cfg: Config) -> Result<()> {
         }
     }
 
-    let deps = (has(Role::Index) && cfg.deps.enabled)
-        .then(|| DepsThread::start(&cfg))
-        .transpose()?;
+    let deps = match has(Role::Index) {
+        true => DepsThread::start(&cfg)?,
+        false => None,
+    };
     let deps_signal = deps.as_ref().map(|d| d.signal.clone());
     let index_state = has(Role::Index).then(|| Arc::new(Mutex::new(IndexState::default())));
     if let Some(state) = &index_state {
@@ -1308,7 +1310,10 @@ pub fn run(cfg: Config) -> Result<()> {
                 .map_err(|e: String| anyhow::anyhow!(e))?,
         )
         .version,
-        deps: deps.as_ref().map(|d| d.status.clone()),
+        deps: deps
+            .as_ref()
+            .filter(|_| cfg.deps.enabled)
+            .map(|d| d.status.clone()),
     });
     {
         let (path, st, stop) = (cfg.store_path(), Staleness::of(&cfg), stop.clone());
@@ -1394,8 +1399,9 @@ impl deps_build::GraphBuilder for NoBuilder {
     }
 }
 
-/// The thread that builds the dependency graph. Not a role thread
-/// ([`spawn_role`]): the daemon goes on without it.
+/// The thread that builds the dependency graph or, with the setting off,
+/// removes what is left of one. Not a role thread ([`spawn_role`]): the
+/// daemon goes on without it.
 struct DepsThread {
     signal: Arc<deps_build::Signal>,
     status: Arc<Mutex<deps_build::DepsStatus>>,
@@ -1403,9 +1409,17 @@ struct DepsThread {
 }
 
 impl DepsThread {
-    /// An error only for settings `check-config` refuses.
-    fn start(cfg: &Config) -> Result<DepsThread> {
-        let host = deps_build::Host::new(cfg, Box::new(NoBuilder))?;
+    /// None when there is nothing to do: the setting is off and nothing is
+    /// left. An error only for settings `check-config` refuses.
+    fn start(cfg: &Config) -> Result<Option<DepsThread>> {
+        let dir = cfg.deps_dir();
+        if !cfg.deps.enabled && std::fs::symlink_metadata(&dir).is_err() {
+            return Ok(None);
+        }
+        let host = match cfg.deps.enabled {
+            true => Some(deps_build::Host::new(cfg, Box::new(NoBuilder))?),
+            false => None,
+        };
         let t = DepsThread {
             signal: Arc::default(),
             status: Arc::default(),
@@ -1416,7 +1430,11 @@ impl DepsThread {
             .name("deps".into())
             .spawn(move || {
                 let _running = guard;
-                deps_build::run_loop(&host, &deps_build::Timing::default(), &signal, &status);
+                let timing = deps_build::Timing::default();
+                match host {
+                    Some(h) => deps_build::run_loop(&h, &timing, &signal, &status),
+                    None => deps_build::remove_unused(&dir, &timing, &signal),
+                }
             });
         if let Err(e) = spawned {
             log::event(
@@ -1426,7 +1444,7 @@ impl DepsThread {
                 &[("error", Value::from(e.to_string()))],
             );
         }
-        Ok(t)
+        Ok(Some(t))
     }
 }
 

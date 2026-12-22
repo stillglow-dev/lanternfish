@@ -16,7 +16,7 @@ use lanternfish_core::{Engine, Manifest, RefEntry, fixtures};
 use lanternfish_daemon::config::Config;
 use lanternfish_daemon::deps_build::{
     BuildInput, CURRENT_FILE, Current, DepsStatus, GraphBuilder, Host, Outcome, Signal, Timing,
-    read_current, run_loop,
+    read_current, remove_unused, run_loop,
 };
 use lanternfish_index::SpikeEngine;
 
@@ -872,4 +872,53 @@ fn nothing_is_removed_beneath_a_builder_that_still_writes() {
     drop(copy);
     assert_eq!(fx.wake(&h), Outcome::Unchanged);
     assert!(!fx.dir().join("build").exists());
+}
+
+/// With the setting off `deps/` goes as a whole, but not beneath a builder
+/// that still writes; a link in its place goes alone.
+#[test]
+fn with_the_setting_off_the_directory_goes() {
+    static TRIES: AtomicU64 = AtomicU64::new(0);
+    let timing = Timing {
+        backoff: |_| {
+            TRIES.fetch_add(1, Ordering::SeqCst);
+            Duration::from_millis(1)
+        },
+        ..NO_PAUSE
+    };
+    let fx = Fx::new();
+    fx.publish();
+    assert!(matches!(fx.wake(&fx.host("")), Outcome::Built(_)));
+    fx.leave();
+    let held = std::fs::File::open(fx.dir().join("lock")).unwrap();
+    held.try_lock().unwrap();
+    let start = || {
+        let (signal, dir) = (Arc::new(Signal::default()), fx.dir());
+        let s = signal.clone();
+        let t = std::thread::spawn(move || remove_unused(&dir, &timing, &s));
+        (signal, t)
+    };
+    let tried = |n| {
+        common::eventually(LONG, "tries", || {
+            (TRIES.load(Ordering::SeqCst) >= n).then_some(())
+        });
+    };
+    let (signal, t) = start();
+    tried(2);
+    signal.stop();
+    t.join().unwrap();
+    assert!(fx.dir().join("build/out").exists() && fx.current().is_some());
+    let (_signal, t) = start();
+    tried(TRIES.load(Ordering::SeqCst) + 1);
+    drop(held);
+    t.join().unwrap();
+    assert!(!fx.dir().exists());
+
+    let elsewhere = fx.root.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("x"), "x").unwrap();
+    symlink(&elsewhere, fx.dir()).unwrap();
+    start().1.join().unwrap();
+    assert!(std::fs::symlink_metadata(fx.dir()).is_err());
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 1);
 }

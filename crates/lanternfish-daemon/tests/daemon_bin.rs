@@ -1092,3 +1092,57 @@ fn deps_builds_fail_alone() {
     });
     assert!(status.success(), "{status:?}");
 }
+
+/// With `[deps]` off, the index role removes the graph and what a killed
+/// build left, and nothing else differs. A process without the index role
+/// builds nothing and leaves `deps/` alone.
+#[test]
+fn deps_files_go_with_the_setting() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let c = deps_config(dir.path(), "", "");
+    let deps = dir.path().join("data/deps");
+    let fill = || {
+        std::fs::create_dir_all(deps.join("build")).unwrap();
+        for f in ["CURRENT", "graph-1.db", "lock", "build/out"] {
+            std::fs::write(deps.join(f), "x").unwrap();
+        }
+    };
+    fill();
+    common::private_data_dir(&c);
+    let run = |c: &Path| {
+        let mut d = common::spawn(c, &[("LANTERNFISH_TEST_DEPS", "1".into())]);
+        d.wait_query(Duration::from_secs(60));
+        let ops = d.wait_ops(Duration::from_secs(60));
+        (d, ops)
+    };
+    let metrics = |ops: &str| {
+        let (st, b) = request(ops, "GET", "/metrics", None, b"");
+        assert_eq!(st, 200);
+        String::from_utf8(b).unwrap()
+    };
+    let (d, ops) = run(&c);
+    common::eventually(Duration::from_secs(60), "deps/ is removed", || {
+        (!deps.exists()).then_some(())
+    });
+    assert!(!metrics(&ops).contains("lf_deps_"));
+    drop(d);
+
+    // Serve alone, over the generation the first process published, with
+    // the setting off and on.
+    fill();
+    for on in ["", "[deps]\nenabled = true"] {
+        let c = deps_config(dir.path(), "", on);
+        let text = std::fs::read_to_string(&c).unwrap();
+        std::fs::write(&c, text.replace("[\"index\", \"serve\"]", "[\"serve\"]")).unwrap();
+        let (mut d, ops) = run(&c);
+        assert!(!metrics(&ops).contains("lf_deps_"), "{on}");
+        common::send_sigterm(&d.child);
+        let status = common::eventually(Duration::from_secs(30), "exit after SIGTERM", || {
+            d.child.try_wait().unwrap()
+        });
+        assert!(status.success(), "{status:?}");
+        // The whole life of the process touched nothing.
+        assert!(deps.join("build/out").exists(), "{on}");
+        assert!(!d.log.lock().unwrap().contains("deps_"), "{on}");
+    }
+}

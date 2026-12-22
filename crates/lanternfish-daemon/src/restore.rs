@@ -256,9 +256,8 @@ pub fn restore(cfg: &Config, from: &Path) -> Result<Value> {
         }
         // A link in its place is removed, not followed. Durable before the
         // store changes, and a failure leaves the old store in place.
-        crate::deps_build::remove_any(&cfg.deps_dir())
+        crate::deps_build::remove_dir(&cfg.deps_dir())
             .context("removing the dependency graph of the old state")?;
-        sync_dir(&cfg.data_dir)?;
         // The old store's WAL must never meet the restored file.
         for ext in ["-wal", "-shm"] {
             remove_if_present(&PathBuf::from(format!("{}{ext}", dest.display())))?;
