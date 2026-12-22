@@ -911,6 +911,17 @@ impl<'a> Extractor<'a> {
         if given.is_empty() {
             return;
         }
+        // Folder -> whether its `packageManager` names a tool that does not
+        // install from the lockfiles of npm.
+        let not_npm: HashSet<&str> = pkgs
+            .iter()
+            .filter(|p| {
+                let tool = p.package_manager.as_deref().map(str::trim);
+                let tool = tool.and_then(|t| t.split('@').next());
+                tool.is_some_and(|t| !matches!(t, "" | "npm"))
+            })
+            .map(|p| p.dir.as_str())
+            .collect();
         let mut in_force: HashMap<usize, Vec<usize>> = HashMap::new();
         for (i, p) in pkgs.iter().enumerate() {
             let bs = self
@@ -924,10 +935,12 @@ impl<'a> Extractor<'a> {
                 continue;
             }
             let root = ws_root.get(i).copied().unwrap_or(&p.dir);
+            let no_npm = not_npm.contains(root);
             let lock = [root, p.dir.as_str()].into_iter().find_map(|d| {
                 given
                     .get(d)?
                     .iter()
+                    .filter(|(_, tool, _)| !(no_npm && *tool == BuildSystem::Npm))
                     .min_by_key(|(_, tool, shrinkwrap)| lock_rank(*tool, *shrinkwrap, bs))
             });
             if let Some((file, ..)) = lock {

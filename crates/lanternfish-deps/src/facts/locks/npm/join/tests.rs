@@ -543,6 +543,38 @@ fn every_lockfile_has_an_occurrence() {
 }
 
 #[test]
+fn a_lockfile_of_a_tool_that_is_not_used_is_not_in_force() {
+    let npm = v3(&[
+        r#""":{"dependencies":{"a":"1"}}"#,
+        r#""node_modules/a":{"version":"1.2.0"}"#,
+    ]);
+    for (tool, lockfile, state) in [
+        ("npm@11.0.0", "package-lock.json", "read"),
+        ("yarn@4.1.0", "none", "none"),
+        ("pnpm@10.0.0+sha512.0123", "none", "none"),
+        ("other@1.0.0", "none", "none"),
+        ("yarn", "none", "none"),
+    ] {
+        let manifest = format!(r#"{{"packageManager":"{tool}","dependencies":{{"a":"1"}}}}"#);
+        let got = pair(&manifest, &npm);
+        assert_eq!(got.lockfile("package.json"), lockfile, "{tool}");
+        assert_eq!(got.state("package.json"), state, "{tool}");
+        // It still has what it has.
+        assert_eq!(got.0.locks.len(), 1);
+    }
+    // The root's tool installs its members too.
+    let got = join(&[
+        (
+            "package.json",
+            r#"{"packageManager":"yarn@4.1.0","workspaces":["p"]}"#,
+        ),
+        ("package-lock.json", &npm),
+        ("p/package.json", r#"{"dependencies":{"a":"1"}}"#),
+    ]);
+    assert_eq!(got.lockfile("p/package.json"), "none");
+}
+
+#[test]
 fn a_lockfile_that_cannot_be_read_stays_in_force() {
     let got = join(&[
         ("package.json", r#"{"workspaces":["p"]}"#),
