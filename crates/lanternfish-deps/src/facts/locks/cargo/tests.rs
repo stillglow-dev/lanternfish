@@ -433,6 +433,36 @@ fn a_header_that_cargo_does_not_write_is_not_read() {
 }
 
 #[test]
+fn a_control_character_is_not_read() {
+    // TOML forbids them. A line break that our TOML reader does not see as
+    // one, in a comment, would hide the package after it.
+    let hidden = format!("{V3}# x\r[[package]]\rname = \"lost\"\rversion = \"1.0.0\"\n");
+    let g = read_text(&hidden);
+    assert_eq!(reasons(&g), both(LockReason::ParseError));
+    for c in ['\0', '\u{1}', '\u{b}', '\u{c}', '\u{1f}', '\u{7f}', '\r'] {
+        let g = read_text(&format!("{V3}# a{c}b\n"));
+        assert_eq!(reasons(&g), both(LockReason::ParseError), "{c:?}");
+    }
+    // Tabs and the line breaks of Windows are no such thing.
+    let g = read_text(&format!("{V3}# a\tb\n").replace('\n', "\r\n"));
+    assert_eq!((reasons(&g), g.entries.len()), (READ, 4));
+}
+
+#[test]
+fn a_table_that_cargo_does_not_have_is_not_read() {
+    for header in ["[[pakage]]", "[package]", "[[root]]", "[patch]", "[x.y]"] {
+        let g = read_text(&format!(
+            "{V3}\n{header}\nname = \"lost\"\nversion = \"1.0.0\"\n"
+        ));
+        assert_eq!(reasons(&g), both(LockReason::ParseError), "{header}");
+    }
+    for header in ["[metadata]", "[[patch.unused]]", "[[patch.unused]] # [x]"] {
+        let g = read_text(&format!("{V3}\n{header}\nname = \"x\"\n"));
+        assert_eq!((reasons(&g), g.entries.len()), (READ, 4), "{header}");
+    }
+}
+
+#[test]
 fn text_that_is_not_toml_is_not_read() {
     let conflict = V3.replace(
         "\n[[package]]\nname = \"shop\"",
