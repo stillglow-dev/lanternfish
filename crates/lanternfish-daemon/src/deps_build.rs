@@ -146,10 +146,6 @@ fn graph_number(name: &str) -> Option<u64> {
     (graph_name(n) == name).then_some(n)
 }
 
-fn is_hex(s: &str, len: usize) -> bool {
-    s.len() == len && s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 /// Open `p` to read if it is a regular file. A link is not followed, and a
 /// FIFO in its place does not hold the reader.
 fn open_regular(p: &Path) -> Result<File> {
@@ -200,9 +196,6 @@ pub fn read_current(dir: &Path) -> Option<Current> {
     }
     let c: Current = serde_json::from_slice(&text).ok()?;
     graph_number(&c.file)?;
-    if !is_hex(&c.blake3, 64) || !is_hex(&c.input, 64) || !is_hex(&c.id, 32) {
-        return None;
-    }
     let m = std::fs::symlink_metadata(dir.join(&c.file)).ok()?;
     (m.is_file() && m.len() == c.len).then_some(c)
 }
@@ -264,11 +257,8 @@ fn private_dir(dir: &Path) -> Result<()> {
     }
     let m = std::fs::symlink_metadata(dir).with_context(|| format!("reading {}", dir.display()))?;
     ensure!(m.is_dir(), "{} is not a directory", dir.display());
-    if m.permissions().mode() & 0o7777 != 0o700 {
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("setting the mode of {}", dir.display()))?;
-    }
-    Ok(())
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("setting the mode of {}", dir.display()))
 }
 
 /// Remove `p`, whatever it is; a link itself, never what it names, and
@@ -465,7 +455,7 @@ fn lock_build(dir: &Path, create: bool) -> Result<Option<File>> {
         .create(create)
         .truncate(false)
         .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&p)
     {
         Err(e) if !create && e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -695,8 +685,8 @@ impl Host {
         {
             let mut st = lock(status);
             st.graph_bytes = cur.as_ref().map_or(0, |c| c.len);
-            // After a restart: when the graph found was finished.
-            if cur.is_some() && st.last_success_unix_s.is_none() {
+            // When the graph in use was finished, after a restart too.
+            if cur.is_some() {
                 st.last_success_unix_s = std::fs::symlink_metadata(dir.join(CURRENT_FILE))
                     .and_then(|m| m.modified())
                     .ok()

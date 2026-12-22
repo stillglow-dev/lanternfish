@@ -508,14 +508,6 @@ fn what_is_not_a_sound_graph_is_no_graph() {
             Box::new(|| edit(&|v| v["len"] = 3.into())),
         ),
         (
-            "a bad hash",
-            Box::new(|| edit(&|v| v["blake3"] = "xyz".into())),
-        ),
-        (
-            "a short hash",
-            Box::new(|| edit(&|v| v["blake3"] = "ab".into())),
-        ),
-        (
             "an unknown field",
             Box::new(|| edit(&|v| v["more"] = 1.into())),
         ),
@@ -905,7 +897,14 @@ fn a_damaged_graph_is_found_at_start() {
     std::fs::write(graph(), vec![b'x'; GRAPH.len()]).unwrap();
     // Not read again in the same process.
     assert_eq!(fx.wake(&h), Outcome::Unchanged);
-    // The next one finds it, and it is gone for good without room too.
+    // The next one finds it, as it finds another hash in `CURRENT`.
+    std::fs::write(graph(), GRAPH).unwrap();
+    let text = String::from_utf8(fx.current_bytes()).unwrap();
+    let text = text.replace(&fx.current().unwrap().blake3, "xyz");
+    std::fs::write(fx.dir().join(CURRENT_FILE), text).unwrap();
+    assert!(matches!(fx.wake(&fx.host("")), Outcome::Built(_)));
+    std::fs::write(graph(), vec![b'x'; GRAPH.len()]).unwrap();
+    // It is gone for good without room too.
     let full = fx.host_with("", "test-1", 0);
     assert_eq!(fx.wake(&full), Outcome::DiskFloor);
     assert_eq!(fx.wake(&full), Outcome::DiskFloor);
