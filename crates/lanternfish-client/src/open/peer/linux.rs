@@ -12,7 +12,7 @@
 //! no other source (`/proc/net/tcp` is not read): where the kernel does
 //! not answer, nothing is known and nothing is served.
 
-use super::{ESTABLISHED, NO_PID, PeerLookup, SockRec, Verdict, find};
+use super::{ESTABLISHED, NO_PID, PeerLookup, SockRec, Verdict, find, kernel_without_ipv6};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -40,6 +40,8 @@ const WAIT: Duration = Duration::from_millis(500);
 #[derive(Debug)]
 pub struct SockDiag {
     uid: u32,
+    /// The uid that stands for accounts without one here, if it is known.
+    overflow: fn() -> Option<u32>,
 }
 
 impl SockDiag {
@@ -47,13 +49,17 @@ impl SockDiag {
         // SAFETY: getuid(2) takes no arguments and cannot fail.
         #[allow(unsafe_code)]
         let uid = unsafe { libc::getuid() };
-        SockDiag { uid }
+        SockDiag {
+            uid,
+            overflow: overflow_uid,
+        }
     }
 }
 
 impl PeerLookup for SockDiag {
     fn lookup(&self, ours: SocketAddr, theirs: SocketAddr) -> Verdict {
-        if stands_for_others(self.uid) {
+        // That uid does not tell one account from another.
+        if (self.overflow)().is_none_or(|o| o == self.uid) {
             return Verdict::None;
         }
         // The other end's own address is `theirs`.
@@ -68,13 +74,12 @@ impl PeerLookup for SockDiag {
     }
 }
 
-/// Is `uid` the one the kernel reports for accounts that have no uid in
-/// this user namespace? Then it does not tell one account from another.
-fn stands_for_others(uid: u32) -> bool {
+/// The uid the kernel reports for accounts that have no uid in this user
+/// namespace; `None` when it cannot be read.
+fn overflow_uid() -> Option<u32> {
     std::fs::read_to_string("/proc/sys/kernel/overflowuid")
         .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-        .is_none_or(|overflow| overflow == uid)
+        .and_then(|s| s.trim().parse().ok())
 }
 
 /// One reply, understood.
@@ -104,27 +109,37 @@ struct Found {
 /// `foreign`: one per family it can be in.
 fn answers(local: SocketAddr, foreign: SocketAddr) -> io::Result<Vec<Answer>> {
     let s = Netlink::open()?;
+    answers_from(
+        |seq, l, f| s.ask(seq, l, f),
+        kernel_without_ipv6,
+        local,
+        foreign,
+    )
+}
+
+/// [`answers`], each question put to `ask`; `no_v6` says that the kernel
+/// has no IPv6.
+fn answers_from(
+    mut ask: impl FnMut(u32, SocketAddr, SocketAddr) -> io::Result<Answer>,
+    no_v6: impl FnOnce() -> bool,
+    local: SocketAddr,
+    foreign: SocketAddr,
+) -> io::Result<Vec<Answer>> {
     let (l, f) = (plain(local), plain(foreign));
     match (l.ip(), f.ip()) {
         (IpAddr::V4(a), IpAddr::V4(b)) => {
-            let v4 = s.ask(1, l, f)?;
+            let v4 = ask(1, l, f)?;
             let mapped = |ip: Ipv4Addr, port| SocketAddr::new(ip.to_ipv6_mapped().into(), port);
-            let mut v6 = s.ask(2, mapped(a, l.port()), mapped(b, f.port()))?;
+            let mut v6 = ask(2, mapped(a, l.port()), mapped(b, f.port()))?;
             // A kernel built without IPv6 does not know the question.
-            if v6 == Answer::Refused(libc::EINVAL) && no_ipv6_sockets() {
+            if v6 == Answer::Refused(libc::EINVAL) && no_v6() {
                 v6 = Answer::Absent;
             }
             Ok(vec![v4, v6])
         }
-        (IpAddr::V6(_), IpAddr::V6(_)) => Ok(vec![s.ask(1, l, f)?]),
+        (IpAddr::V6(_), IpAddr::V6(_)) => Ok(vec![ask(1, l, f)?]),
         _ => Err(bad("two families")),
     }
-}
-
-/// Does this system refuse to make an IPv6 socket at all?
-fn no_ipv6_sockets() -> bool {
-    std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0))
-        .is_err_and(|e| e.raw_os_error() == Some(libc::EAFNOSUPPORT))
 }
 
 /// `a` with an IPv4-mapped IPv6 address written as the IPv4 address it is.
@@ -315,8 +330,8 @@ impl Netlink {
         Ok(s)
     }
 
-    /// Ask once, and take exactly one answer.
-    fn ask(&self, seq: u32, local: SocketAddr, foreign: SocketAddr) -> io::Result<Answer> {
+    /// Send the request number `seq`.
+    fn send(&self, seq: u32, local: SocketAddr, foreign: SocketAddr) -> io::Result<()> {
         let req = request(seq, local, foreign);
         let to = kernel();
         // SAFETY: `req` and `to` are valid for the sizes passed.
@@ -337,6 +352,12 @@ impl Netlink {
         if usize::try_from(sent) != Ok(req.len()) {
             return Err(bad("request cut short"));
         }
+        Ok(())
+    }
+
+    /// Ask once, and take exactly one answer.
+    fn ask(&self, seq: u32, local: SocketAddr, foreign: SocketAddr) -> io::Result<Answer> {
+        self.send(seq, local, foreign)?;
         let mut buf = [0u8; MAX_REPLY];
         let n = self.receive(&mut buf, 0)?;
         let answer = parse(&buf[..n], seq).ok_or_else(|| bad("reply not understood"))?;
@@ -669,32 +690,136 @@ mod tests {
     #[test]
     fn another_uid_is_refused() {
         let (_client, _server, ours, theirs) = connect(Ipv4Addr::LOCALHOST.into());
-        let uid = SockDiag::new().uid;
-        let other = SockDiag { uid: uid ^ 1 };
+        let me = SockDiag::new();
+        let other = SockDiag {
+            uid: me.uid ^ 1,
+            ..me
+        };
         assert_eq!(other.lookup(ours, theirs), Verdict::None);
     }
 
     #[test]
     fn the_uid_that_stands_for_unknown_accounts_is_refused() {
         let text = std::fs::read_to_string("/proc/sys/kernel/overflowuid").unwrap();
-        let overflow: u32 = text.trim().parse().unwrap();
-        assert!(stands_for_others(overflow));
-        assert!(!stands_for_others(overflow - 1));
+        assert_eq!(overflow_uid(), Some(text.trim().parse().unwrap()));
+        // This user's own connection, with this uid as that one.
+        let (_client, _server, ours, theirs) = connect(Ipv4Addr::LOCALHOST.into());
+        let uid = SockDiag::new().uid;
+        let with = |overflow| SockDiag { uid, overflow }.lookup(ours, theirs);
+        assert_eq!(with(|| Some(u32::MAX)), Verdict::One(NO_PID));
+        assert_eq!(with(|| Some(SockDiag::new().uid)), Verdict::None);
+        assert_eq!(with(|| None), Verdict::None, "it cannot be read");
+    }
+
+    /// An IPv4 connection is asked for in both families, and the second
+    /// answer counts. A refusal of the IPv6 question passes for "no such
+    /// socket" only as the answer of a kernel that has no IPv6.
+    #[test]
+    fn an_ipv4_connection_is_asked_for_in_both_families() {
+        let (ours, theirs) = (a("127.0.0.1:8000"), a("127.0.0.1:50000"));
+        let v4 = (1, theirs, ours);
+        let v6 = (
+            2,
+            a("[::ffff:127.0.0.1]:50000"),
+            a("[::ffff:127.0.0.1]:8000"),
+        );
+        let sock = Answer::Socket(found("127.0.0.1:50000", "127.0.0.1:8000"));
+        let refused = Answer::Refused;
+        for (second, no_v6, expected) in [
+            (Answer::Absent, false, Answer::Absent),
+            (sock, false, sock),
+            (refused(libc::EINVAL), true, Answer::Absent),
+            (refused(libc::EINVAL), false, refused(libc::EINVAL)),
+            (refused(libc::EPERM), true, refused(libc::EPERM)),
+        ] {
+            let mut asked = Vec::new();
+            let got = answers_from(
+                |seq, l, f| {
+                    asked.push((seq, l, f));
+                    Ok(if seq == 1 { sock } else { second })
+                },
+                || no_v6,
+                theirs,
+                ours,
+            );
+            assert_eq!(asked, [v4, v6]);
+            assert_eq!(got.unwrap(), [sock, expected], "{second:?}, {no_v6}");
+        }
+        // An IPv6 question that fails leaves no answer at all.
+        let fails = |seq, _, _| if seq == 1 { Ok(sock) } else { Err(bad("no")) };
+        assert!(answers_from(fails, || true, theirs, ours).is_err());
+        // An IPv6 connection is only ever an IPv6 socket's.
+        let (l, f) = (a("[::1]:50000"), a("[::1]:8000"));
+        let mut asked = Vec::new();
+        let ask = |seq, l, f| {
+            asked.push((seq, l, f));
+            Ok(Answer::Absent)
+        };
+        answers_from(ask, || false, l, f).unwrap();
+        assert_eq!(asked, [(1, l, f)]);
+    }
+
+    /// The kernel answers twice, here because it was asked twice: the
+    /// first answer is good, and still nothing is taken.
+    #[test]
+    fn a_second_reply_is_refused() {
+        let (_client, _server, ours, theirs) = connect(Ipv4Addr::LOCALHOST.into());
+        let s = Netlink::open().unwrap();
+        assert!(matches!(s.ask(SEQ, theirs, ours), Ok(Answer::Socket(_))));
+        s.send(SEQ, theirs, ours).unwrap();
+        let e = s.ask(SEQ, theirs, ours).unwrap_err();
+        assert_eq!(e.to_string(), "more than one reply");
+    }
+
+    /// The netlink socket is not passed on to a program started meanwhile,
+    /// and waits for an answer no longer than [`WAIT`].
+    #[test]
+    fn the_netlink_socket_is_closed_on_exec_and_does_not_wait_for_ever() {
+        let s = Netlink::open().unwrap();
+        // SAFETY: F_GETFD takes no argument.
+        #[allow(unsafe_code)]
+        let flags = unsafe { libc::fcntl(s.0.as_raw_fd(), libc::F_GETFD) };
+        assert_eq!(flags, libc::FD_CLOEXEC);
+        // The setting first: without it the read below would never end.
+        // SAFETY: timeval is plain data, valid when all zero.
+        #[allow(unsafe_code)]
+        let mut wait: libc::timeval = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::timeval>() as libc::socklen_t;
+        // SAFETY: `wait` and `len` are valid for writes of the sizes
+        // passed.
+        #[allow(unsafe_code)]
+        let rc = unsafe {
+            libc::getsockopt(
+                s.0.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVTIMEO,
+                (&mut wait as *mut libc::timeval).cast(),
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0);
+        // The kernel keeps it in its own ticks, rounded up.
+        let set = Duration::new(wait.tv_sec as u64, wait.tv_usec as u32 * 1000);
+        assert!(
+            set >= WAIT && set < WAIT + Duration::from_millis(50),
+            "{set:?}"
+        );
+        // Nothing was asked, so nothing comes.
+        let e = s.receive(&mut [0u8; 64], 0).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
     }
 
     /// A real client of another account, on a connection this process
-    /// accepted: refused for this user, found for that one.
+    /// accepted: refused for this user, found for that one, except when
+    /// that one's uid stands for unknown accounts.
     #[test]
+    #[ignore = "needs root, to start a client as another user; run with --ignored"]
     fn a_client_of_another_account_is_refused() {
         const OTHER: u32 = 54321;
         let me = SockDiag::new();
-        if me.uid != 0 {
-            eprintln!(
-                "SKIPPED a_client_of_another_account_is_refused: only root can start a client as another user"
-            );
-            return;
-        }
-        for uid in [0, OTHER] {
+        assert_eq!(me.uid, 0, "only root can start a client as another user");
+        let unknown = overflow_uid().unwrap();
+        for uid in [0, OTHER, unknown] {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = l.local_addr().unwrap().port();
             // It connects, then waits for the end of the connection.
@@ -710,27 +835,27 @@ mod tests {
             let (server, theirs) = accept(&l);
             let ours = server.local_addr().unwrap();
             let mine = me.lookup(ours, theirs);
-            let its = SockDiag { uid }.lookup(ours, theirs);
+            let its = SockDiag { uid, ..me }.lookup(ours, theirs);
             drop(server);
             child.wait().unwrap();
-            let expected = if uid == 0 {
-                Verdict::One(NO_PID)
-            } else {
-                Verdict::None
+            let found_if = |yes| {
+                if yes {
+                    Verdict::One(NO_PID)
+                } else {
+                    Verdict::None
+                }
             };
-            assert_eq!(mine, expected, "a client of uid {uid}");
-            assert_eq!(its, Verdict::One(NO_PID), "a client of uid {uid}");
+            assert_eq!(mine, found_if(uid == 0), "a client of uid {uid}");
+            assert_eq!(its, found_if(uid != unknown), "a client of uid {uid}");
         }
     }
 
-    /// IPv6, and an IPv6 socket that speaks IPv4, where there is IPv6.
+    /// IPv6, and an IPv6 socket that speaks IPv4. Where there is IPv6,
+    /// `self_test` looks up an IPv6 connection in every run
+    /// (`open_peer_check_finds_its_own_connection`).
     #[test]
+    #[ignore = "needs IPv6 on the loopback interface; run with --ignored"]
     fn ipv6_clients_are_found() {
-        if let Err(e) = TcpListener::bind("[::1]:0") {
-            assert!(super::super::no_ipv6(&e), "{e}");
-            eprintln!("SKIPPED ipv6_clients_are_found: no IPv6 on this system ({e})");
-            return;
-        }
         let look = SockDiag::new();
         let (_c, _s, ours, theirs) = connect(Ipv6Addr::LOCALHOST.into());
         assert_eq!(look.lookup(ours, theirs), Verdict::One(NO_PID));
