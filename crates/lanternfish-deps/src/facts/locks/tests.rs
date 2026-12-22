@@ -1096,3 +1096,68 @@ fn an_excluded_file_has_a_diagnostic_code_of_its_own() {
         "excluded-by-config"
     );
 }
+
+/// What `facts::indirect` says of a snapshot with these files, after a
+/// warning that `excluded` was not indexed.
+fn unread_with(files: &[(&str, &str)], excluded: Option<&str>) -> crate::facts::indirect::Unread {
+    let id = crate::SnapshotId {
+        repo_id: "acme/app".into(),
+        ref_name: "refs/heads/main".into(),
+        commit: "c1".into(),
+    };
+    let mut snapshot = crate::snapshot_from_files(&id, files);
+    if let Some(path) = excluded {
+        snapshot.output.diagnostics.push(crate::Diagnostic {
+            provenance: Provenance {
+                path: path.into(),
+                line: None,
+                blob_oid: "b1".into(),
+            },
+            severity: crate::model::Severity::Warn,
+            code: DiagCode::ExcludedByConfig,
+            message: "content not indexed".into(),
+        });
+    }
+    let mut corpus = crate::Corpus::default();
+    corpus.repos.push(crate::RepoMeta {
+        repo_id: id.repo_id.clone(),
+        clone_url: "https://example.test/app.git".into(),
+        ref_commits: vec![id.commit.clone()],
+        ref_names: vec![id.ref_name.clone()],
+        default_branch: id.ref_name.clone(),
+        history: Default::default(),
+    });
+    corpus.snapshots.push(snapshot);
+    let resolved = crate::resolve::resolve(&mut corpus);
+    let mut conn = Connection::open_in_memory().expect("db");
+    crate::store::write_conn(&mut conn, &corpus, &resolved, &[]).expect("write");
+    crate::facts::indirect::unread(
+        &conn,
+        &crate::facts::indirect::Query::default(),
+        &crate::query::Visible::All,
+    )
+    .expect("unread")
+}
+
+#[test]
+fn a_module_whose_lockfile_is_excluded_has_a_lockfile_that_is_not_read() {
+    let npm = r#"{"name": "app", "dependencies": {"left-pad": "^1.0.0"}}"#;
+    let cargo = "[package]\nname = \"app\"\nversion = \"1.0.0\"\n[dependencies]\nserde = \"1\"\n";
+    for (manifest, text, lock) in [
+        ("package.json", npm, "package-lock.json"),
+        ("web/package.json", npm, "web/yarn.lock"),
+        ("Cargo.toml", cargo, "Cargo.lock"),
+    ] {
+        let none = unread_with(&[(manifest, text)], None);
+        assert_eq!((none.modules, none.locked), (1, 0), "{lock}");
+        let got = unread_with(&[(manifest, text)], Some(lock));
+        assert_eq!((got.modules, got.locked), (1, 1), "{lock}");
+    }
+}
+
+#[test]
+fn an_excluded_lockfile_that_no_module_has_is_not_passed_over() {
+    assert_eq!(unread_with(&[], None).modules, 0);
+    let got = unread_with(&[], Some("package-lock.json"));
+    assert_eq!((got.modules, got.unclaimed), (1, 1));
+}
