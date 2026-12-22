@@ -75,6 +75,10 @@ pub struct ParseOutput {
     /// `Some(true)` literally true, `Some(false)` absent or literally
     /// false, `None` not a literal.
     pub dev_dependency: Vec<(crate::model::ModuleIdx, Option<bool>)>,
+    /// Lockfiles with their entries and edges, for the lock tables. They
+    /// add nothing to `dependencies`: the rows there come from the parsers
+    /// as before.
+    pub locks: Vec<crate::facts::locks::LockOccurrence>,
 }
 
 impl ParseOutput {
@@ -102,6 +106,10 @@ impl ParseOutput {
         self.diagnostics.extend(other.diagnostics);
         self.dev_dependency
             .extend(other.dev_dependency.into_iter().map(|(m, v)| (shift(m), v)));
+        self.locks.extend(other.locks.into_iter().map(|mut l| {
+            l.rebase(base);
+            l
+        }));
     }
 }
 
