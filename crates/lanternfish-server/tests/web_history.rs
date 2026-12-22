@@ -1097,6 +1097,48 @@ fn zero_width_space_and_word_joiner_are_marked_on_every_page() {
     assert!(!file.contains("data-copy=\"cite\""), "{file}");
 }
 
+/// The page title is text only: a browser shows markup inside `<title>` as
+/// it is written. A name with U+200B, U+202E, a control character and
+/// `</title><script>` is marked there as plain `U+XXXX` and stays escaped.
+#[test]
+fn page_titles_hold_marks_as_plain_text() {
+    const PATH: &str = "z\u{200B}w\u{202E}r\u{1}c</title><script>x.rs";
+    const TITLE: &str = "zU+200BwU+202ErU+0001c&lt;/title&gt;&lt;script&gt;x.rs";
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let m = corpus::make_corpus(
+        dir.path(),
+        "t",
+        vec![(
+            "fixtures/title",
+            "main",
+            vec![("main", vec![(PATH, "needle();\n".to_string())])],
+        )],
+    );
+    let snap = corpus::build_index(&m, &dir.path().join("idx"));
+    let s = serve(
+        history_core(&snap, true, true),
+        tokens(),
+        Some(PUBLIC),
+        |_| {},
+    );
+    let c = s.sign_in(ALICE);
+    let q = format!("repo=fixtures%2Ftitle&path={}", enc(PATH));
+    for u in [
+        format!("/file?{q}"),
+        format!("/blame?{q}"),
+        format!("/history?{q}"),
+        format!("/search?q={}", enc(PATH)),
+        format!("/find?q={}", enc(PATH)),
+    ] {
+        let t = s.get(&u, Some(&c), &[]).text();
+        let (_, rest) = t.split_once("<title>").expect("a title");
+        let (title, _) = rest.split_once("</title>").expect("a closed title");
+        assert!(title.contains(TITLE), "{u}: {title}");
+        assert!(!title.contains('<'), "{u}: {title}");
+        assert_inert(&t, &u);
+    }
+}
+
 // -------------------------------------------------------- honesty rule
 
 fn full_person(tag: &str) -> Value {

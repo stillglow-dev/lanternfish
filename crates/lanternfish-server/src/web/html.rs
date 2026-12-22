@@ -1,8 +1,10 @@
 //! The page writer (design `web-ui.md` §6.1) and the page frame.
 //!
-//! [`Html`] owns the output buffer and has four ways in:
+//! [`Html`] owns the output buffer and has five ways in:
 //! - [`Html::text`] escapes `& < > " '` and renders control,
 //!   bidirectional and two invisible characters as marked placeholders;
+//! - [`Html::plain`] is `text` for places that cannot hold markup, such as
+//!   `<title>`: escaped the same way, placeholders as plain `U+XXXX`;
 //! - [`Html::attr`] writes ` name="value"` with the value escaped the same
 //!   way (placeholders as plain text: an attribute cannot hold markup);
 //! - [`Html::value`] is `attr` for values a form submits back: the
@@ -120,19 +122,26 @@ impl Html {
         self
     }
 
-    /// ` name="value"`, the value escaped; placeholders as plain
-    /// `U+XXXX` text.
-    pub fn attr(&mut self, name: &'static str, value: &str) -> &mut Self {
-        self.buf.push(' ');
-        self.buf.push_str(name);
-        self.buf.push_str("=\"");
-        for c in value.chars() {
+    /// Untrusted text for a place that cannot hold markup (`<title>`, an
+    /// attribute value): escaped, placeholders as plain `U+XXXX`.
+    pub fn plain(&mut self, s: &str) -> &mut Self {
+        for c in s.chars() {
             if is_placeholder(c) {
                 let _ = write!(self.buf, "U+{:04X}", c as u32);
             } else {
                 escape_char(&mut self.buf, c);
             }
         }
+        self
+    }
+
+    /// ` name="value"`, the value escaped; placeholders as plain
+    /// `U+XXXX` text.
+    pub fn attr(&mut self, name: &'static str, value: &str) -> &mut Self {
+        self.buf.push(' ');
+        self.buf.push_str(name);
+        self.buf.push_str("=\"");
+        self.plain(value);
         self.buf.push('"');
         self
     }
@@ -170,7 +179,7 @@ impl Html {
 /// What the frame shows around a page body.
 #[derive(Debug, Default)]
 pub struct Frame<'a> {
-    /// The `<title>` (escaped).
+    /// The `<title>` (written with [`Html::plain`]).
     pub title: &'a str,
     /// The signed-in principal's display name and the masked CSRF token
     /// for the sign-out form; `None` when signed out.
@@ -257,7 +266,7 @@ pub fn open(h: &mut Html, f: &Frame<'_>, assets: &AssetPaths) {
         .raw("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
         .raw("<meta name=\"color-scheme\" content=\"light dark\">")
         .raw("<meta name=\"referrer\" content=\"same-origin\"><title>")
-        .text(f.title)
+        .plain(f.title)
         .raw(" · lanternfish</title><link rel=\"icon\" type=\"image/svg+xml\"")
         .attr("href", &assets.icon)
         .raw("><link rel=\"stylesheet\"")
