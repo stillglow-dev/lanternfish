@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use lanternfish_core::lease::{Lease, LeaseError};
 use lanternfish_corpus::mirror::{
-    Caps, FetchArea, FetchLocks, GitEnd, GraphArea, MirrorOptions, RefFetchOutcome,
+    Caps, FetchArea, GitEnd, GraphArea, MirrorOptions, RefFetchOutcome,
 };
 use serde::{Deserialize, Serialize};
 
@@ -468,6 +468,39 @@ fn came_to_refs(trace: &Path) -> bool {
                 e.event == "region_enter" && e.label.as_deref() == Some("consume_refs")
             })
         })
+}
+
+/// The lock files that a fetch of `refs` (valid names) may take in the mirror
+/// at `dir`, less those that are there already: `<ref>.lock`, `HEAD.lock`
+/// when HEAD names one of the refs, and the lock of a reftable stack. Never
+/// `packed-refs.lock` (only a deletion takes it) and never a reftable's
+/// `<table>.lock`: its compaction may be another process's.
+fn absent_locks(dir: &Path, refs: &[String]) -> Vec<PathBuf> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let head = std::fs::read_to_string(dir.join("HEAD")).unwrap_or_default();
+    let head = head.trim_end().strip_prefix("ref: ").unwrap_or_default();
+    refs.iter()
+        .map(String::as_str)
+        .chain(refs.iter().any(|r| r == head).then_some("HEAD"))
+        .chain(["reftable/tables.list"])
+        .map(|name| dir.join(format!("{name}.lock")))
+        .filter(|p| {
+            p.symlink_metadata()
+                .is_err_and(|e| matches!(e.kind(), NotFound | NotADirectory))
+        })
+        .collect()
+}
+
+/// Remove those of `locks` that are regular files now, reached from `dir`
+/// through no link. One that cannot be removed stays, for the age rule.
+fn remove_locks(dir: &Path, locks: &[PathBuf]) {
+    let real = |p: &Path| p.symlink_metadata().is_ok_and(|md| md.is_dir());
+    for lock in locks {
+        let mut parents = lock.ancestors().skip(1).take_while(|p| p.starts_with(dir));
+        if parents.all(real) && lock.symlink_metadata().is_ok_and(|md| md.is_file()) {
+            let _ = std::fs::remove_file(lock);
+        }
+    }
 }
 
 /// Copy (hard link where possible) every file under `from` to `to`.
@@ -1017,7 +1050,7 @@ impl HardenedFetcher {
             "GIT_TRACE2_EVENT".into(),
             trace.to_string_lossy().into_owned(),
         ));
-        let locks = FetchLocks::before(&m.dir, refs);
+        let locks = absent_locks(&m.dir, refs);
         let res = lanternfish_corpus::mirror::fetch_refs(
             &m.dir, url, &specs, fetch_caps, &options, &env, &log,
         );
@@ -1035,7 +1068,7 @@ impl HardenedFetcher {
             && came_to_refs(&trace)
             && let Some(_lease) = self.held_lease(&m.dir)
         {
-            locks.remove_new();
+            remove_locks(&m.dir, &locks);
         }
         let _ = std::fs::remove_file(&trace);
         let unfinished = match res {

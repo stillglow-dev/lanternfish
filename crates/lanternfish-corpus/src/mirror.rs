@@ -871,8 +871,7 @@ pub enum RefFetchOutcome {
 /// Used by `lanternfish-scm` so both lanes share one fetch path.
 ///
 /// Nothing a killed git leaves is removed here: the [`GitEnd`] says whether
-/// the caller, who holds the mirror's lease, may ([`FetchLocks`],
-/// [`clean_fetch_temp_files`]).
+/// the caller, who holds the mirror's lease, may.
 pub fn fetch_refs(
     dir: &Path,
     url: &str,
@@ -947,102 +946,6 @@ pub fn fetch_refs(
         Fetch::Failed(l) => RefFetchOutcome::Failed(l),
     };
     Ok((outcome, end))
-}
-
-/// The ref lock files a [`fetch_refs`] can leave in a mirror when it is
-/// killed, as they were before it started: `<ref>.lock` of each requested
-/// ref, `HEAD.lock` (git locks HEAD with the branch it names) and
-/// `packed-refs.lock`, or the locks of the reftable stack.
-///
-/// Only what was seen to be absent before the fetch is ever removed. That
-/// alone does not make a lock git's own: the caller also needs the mirror's
-/// lease, [`GitEnd::Killed`], and to know that git had come to its refs.
-#[derive(Debug)]
-pub struct FetchLocks {
-    dir: PathBuf,
-    /// Absent before the fetch.
-    absent: Vec<PathBuf>,
-    /// The locks in `reftable/` before the fetch. `None`: not known.
-    tables: Option<BTreeSet<std::ffi::OsString>>,
-}
-
-impl FetchLocks {
-    /// Look, before a fetch of `refs` into the mirror at `dir`.
-    pub fn before(dir: &Path, refs: &[String]) -> Self {
-        use std::io::ErrorKind::{NotADirectory, NotFound};
-        // Ref names are untrusted: one that could leave `refs/` has no
-        // lock here.
-        let plain = |r: &&String| {
-            r.starts_with("refs/")
-                && !r.contains('\0')
-                && r.split('/').all(|c| !matches!(c, "" | "." | ".."))
-        };
-        let absent = refs
-            .iter()
-            .filter(plain)
-            .map(String::as_str)
-            .chain(["HEAD", "packed-refs"])
-            .map(|name| dir.join(format!("{name}.lock")))
-            .filter(|p| {
-                p.symlink_metadata()
-                    .is_err_and(|e| matches!(e.kind(), NotFound | NotADirectory))
-            })
-            .collect();
-        FetchLocks {
-            dir: dir.to_owned(),
-            absent,
-            tables: table_locks(dir).ok(),
-        }
-    }
-
-    /// Remove the locks that are here now and were not before. Regular
-    /// files only, and nothing is followed through a link. A lock that
-    /// cannot be removed stays, for the age rule.
-    pub fn remove_new(&self) {
-        let mut new = self.absent.clone();
-        if let Some(before) = &self.tables
-            && let Ok(now) = table_locks(&self.dir)
-        {
-            let stack = self.dir.join("reftable");
-            new.extend(now.difference(before).map(|name| stack.join(name)));
-        }
-        for lock in new {
-            if real_parents(&self.dir, &lock)
-                && lock.symlink_metadata().is_ok_and(|md| md.is_file())
-            {
-                let _ = std::fs::remove_file(&lock);
-            }
-        }
-    }
-}
-
-/// The names of the lock files in the mirror's `reftable/`.
-fn table_locks(dir: &Path) -> std::io::Result<BTreeSet<std::ffi::OsString>> {
-    use std::io::ErrorKind;
-    let stack = dir.join("reftable");
-    match stack.symlink_metadata() {
-        Ok(md) if md.is_dir() => {}
-        Ok(_) => return Err(ErrorKind::NotADirectory.into()),
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(BTreeSet::new()),
-        Err(e) => return Err(e),
-    }
-    let mut out = BTreeSet::new();
-    for entry in std::fs::read_dir(stack)? {
-        let name = entry?.file_name();
-        if Path::new(&name).extension().is_some_and(|x| x == "lock") {
-            out.insert(name);
-        }
-    }
-    Ok(out)
-}
-
-/// Whether `dir` and every directory from it down to `path` is a real
-/// directory, not a link.
-fn real_parents(dir: &Path, path: &Path) -> bool {
-    path.ancestors()
-        .skip(1)
-        .take_while(|p| p.starts_with(dir))
-        .all(|p| p.symlink_metadata().is_ok_and(|md| md.is_dir()))
 }
 
 // The graph paths are created by Git inside a mirror this process owns.
@@ -1775,78 +1678,6 @@ mod tests {
         let own = unsafe { libc::getpgrp() };
         assert!(!only_dead_members(own));
         assert!(!only_dead_members(libc::pid_t::MAX));
-    }
-
-    /// Only locks that were absent before the fetch go, only regular files,
-    /// and never through a link or out of `refs/`.
-    #[test]
-    fn only_new_ref_locks_are_removed() {
-        use std::os::unix::fs::symlink;
-        let root = tempfile::tempdir().unwrap();
-        let dir = root.path().join("m");
-        let outside = root.path().join("outside");
-        for d in [&dir.join("refs/heads/a"), &dir.join("reftable"), &outside] {
-            std::fs::create_dir_all(d).unwrap();
-        }
-        symlink(&outside, dir.join("refs/heads/link")).unwrap();
-        let odd = "refs/heads/a/\u{202e}$(x);'\"&-\u{e9}";
-        let refs = [
-            "refs/heads/new",
-            "refs/heads/old",
-            "refs/heads/dir",
-            "refs/heads/to",
-            "refs/heads/link/x",
-            "refs/heads/../../escape",
-            "refs/../config",
-            "/refs/heads/abs",
-            odd,
-        ]
-        .map(str::to_owned);
-        let lock = |name: &str| dir.join(format!("{name}.lock"));
-        let write = |p: &Path| std::fs::write(p, b"x").unwrap();
-        write(&lock("refs/heads/old"));
-        write(&lock("packed-refs"));
-        write(&dir.join("reftable/old.ref.lock"));
-        let locks = FetchLocks::before(&dir, &refs);
-
-        let gone = [
-            lock("refs/heads/new"),
-            lock(odd),
-            lock("HEAD"),
-            dir.join("reftable/tables.list.lock"),
-        ];
-        let stay = [
-            lock("refs/heads/old"),
-            lock("packed-refs"),
-            dir.join("reftable/old.ref.lock"),
-            // Not a lock of this fetch.
-            lock("refs/heads/other"),
-            lock("config"),
-            dir.join("reftable/0x1.ref"),
-            outside.join("x.lock"),
-            root.path().join("escape.lock"),
-        ];
-        for p in gone.iter().chain(&stay) {
-            write(p);
-        }
-        std::fs::create_dir(lock("refs/heads/dir")).unwrap();
-        symlink(outside.join("x.lock"), lock("refs/heads/to")).unwrap();
-        locks.remove_new();
-        for p in &gone {
-            assert!(!p.exists(), "{}", p.display());
-        }
-        for p in &stay {
-            assert!(p.is_file(), "{}", p.display());
-        }
-        assert!(lock("refs/heads/dir").is_dir());
-        assert!(lock("refs/heads/to").is_symlink());
-
-        // `reftable/` itself a link: not entered.
-        std::fs::remove_dir_all(dir.join("reftable")).unwrap();
-        let locks = FetchLocks::before(&dir, &[]);
-        symlink(&outside, dir.join("reftable")).unwrap();
-        locks.remove_new();
-        assert!(outside.join("x.lock").is_file());
     }
 
     #[test]

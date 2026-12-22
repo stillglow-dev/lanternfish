@@ -244,11 +244,56 @@ fn locks_of_others_stay() {
     assert_eq!(x.stop.left().len(), 3);
 }
 
+/// Only locks that were absent before go, only regular files, and never
+/// through a link, be it a directory of refs or the reftable itself.
+#[test]
+fn only_new_locks_are_removed_and_no_link_is_followed() {
+    use super::{absent_locks, remove_locks};
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("m");
+    let outside = root.path().join("outside");
+    std::fs::create_dir_all(dir.join("refs/heads")).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    symlink(&outside, dir.join("refs/heads/link")).unwrap();
+    symlink(&outside, dir.join("reftable")).unwrap();
+    std::fs::write(dir.join("HEAD"), "ref: refs/heads/new\n").unwrap();
+    let write = |p: &Path| std::fs::write(p, "x").unwrap();
+    let old = dir.join("refs/heads/old.lock");
+    write(&old);
+    let names = ["new", "old", "dir", "to", "link/x"];
+    let locks = absent_locks(&dir, &names.map(|n| format!("refs/heads/{n}")));
+
+    let gone = [dir.join("refs/heads/new.lock"), dir.join("HEAD.lock")];
+    let stay = [outside.join("tables.list.lock"), outside.join("x.lock")];
+    gone.iter().chain(&stay).for_each(|p| write(p));
+    std::fs::create_dir(dir.join("refs/heads/dir.lock")).unwrap();
+    symlink(&stay[1], dir.join("refs/heads/to.lock")).unwrap();
+    remove_locks(&dir, &locks);
+    assert!(!gone.iter().any(|p| p.exists()));
+    assert!(stay.iter().chain([&old]).all(|p| p.is_file()));
+    assert!(dir.join("refs/heads/dir.lock").is_dir());
+    assert!(dir.join("refs/heads/to.lock").is_symlink());
+}
+
 fn fresh_lock(f: &HardenedFetcher, m: &MirrorHandle) -> String {
     match f.lock(m) {
         Err(HostError::Transient { detail }) => detail,
         other => panic!("{other:?}"),
     }
+}
+
+/// Another process takes a lock that this fetch never needs while git is
+/// stopped at its refs: `packed-refs` always, `HEAD` when it names a branch
+/// that is not fetched. Both stay.
+#[test]
+fn a_lock_this_fetch_cannot_have_taken_stays() {
+    const SIDE: &str = "refs/heads/side";
+    let x = Fix::new();
+    x.r.advance(SIDE);
+    let _l = x.f.lock(&x.m).unwrap();
+    x.killed_over_cap(&[SIDE], r#": >"$M/packed-refs.lock"; : >"$M/HEAD.lock""#);
+    assert_eq!(x.stop.left(), ["HEAD.lock", "packed-refs.lock"]);
 }
 
 /// A second process (the git of an earlier run that crashed) locks the very
