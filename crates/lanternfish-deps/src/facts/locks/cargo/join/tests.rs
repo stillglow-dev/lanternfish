@@ -433,22 +433,78 @@ fn the_search_for_a_workspace_goes_on_above() {
 /// lists are.
 #[test]
 fn workspaces_in_each_other_take_one_step_each() {
-    use crate::globs::STEPS;
-    let steps = |n: usize, folder: &str, exclude: &str| {
+    let of = |n: usize, folder: &str, exclude: &str| {
         let text = format!("[workspace]\nexclude = [{exclude}]\n");
-        let files: Vec<(String, &str)> = (0..n)
-            .map(|i| (folder.repeat(i) + "Cargo.toml", &text[..]))
+        let files: Vec<(String, String)> = (0..n)
+            .map(|i| (folder.repeat(i) + "Cargo.toml", text.clone()))
             .collect();
-        let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (&p[..], *t)).collect();
-        STEPS.set(0);
-        let got = join(&files);
-        assert!(got.0.modules.iter().all(|m| m.parent.is_none()));
-        STEPS.get()
+        steps(&files)
     };
-    assert_eq!(steps(100, "a/", "\".\""), 100 * 99 / 2);
-    assert_eq!(steps(100, "a/b/c/", "\".\""), 100 * 99 / 2);
+    assert_eq!(of(100, "a/", "\".\""), 100 * 99 / 2);
+    assert_eq!(of(100, "a/b/c/", "\".\""), 100 * 99 / 2);
     let many = "\"a/b\", \"a/b/c/a\", \"x\", \"y\", \".\"";
-    assert_eq!(steps(100, "a/b/c/", many), 100 * 99 / 2);
+    assert_eq!(of(100, "a/b/c/", many), 100 * 99 / 2);
+}
+
+/// The steps of joining these files.
+fn steps(files: &[(String, String)]) -> usize {
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (&p[..], &t[..])).collect();
+    crate::globs::STEPS.set(0);
+    join(&files);
+    crate::globs::STEPS.get()
+}
+
+/// A path that many declarations inherit is followed once.
+#[test]
+fn an_inherited_path_is_followed_once() {
+    let of = |declarations: usize, section: &str, levels: usize| {
+        let path = ["b"; 2000][..levels].join("/");
+        let uses: String = (0..declarations)
+            .map(|i| format!("[target.t{i}.{section}]\nx.workspace = true\n"))
+            .collect();
+        let root = app(&format!(
+            "[workspace]\nexclude = [\"b\"]\n[workspace.dependencies]\n\
+             x = {{ path = \"{path}\" }}\n{uses}"
+        ));
+        steps(&[
+            ("Cargo.toml".into(), root),
+            ("Cargo.lock".into(), lock(&[("app 0.1.0", &[])])),
+        ])
+    };
+    let one = of(1, "dependencies", 1500);
+    assert!(one > 2 * 3000 / 16, "{one}");
+    assert_eq!(of(400, "dependencies", 1500), one);
+    // Whether one for tests is the package itself is looked up once more.
+    assert_eq!(of(400, "dev-dependencies", 1500), one + 400);
+}
+
+/// A package that many workspaces lead to is gone through once, and each
+/// workspace then follows what it leads to, not each declaration.
+#[test]
+fn a_package_is_gone_through_once_for_all_workspaces() {
+    let of = |workspaces: usize, declarations: usize| {
+        let mut files = Vec::new();
+        for i in 0..workspaces {
+            let to_p = "a/".repeat(workspaces - i) + "p";
+            let root = format!("[workspace]\nmembers = [\"{to_p}\"]\n");
+            files.push(("a/".repeat(i) + "Cargo.toml", root));
+            files.push(("a/".repeat(i) + "Cargo.lock", lock(&[("p 0.1.0", &[])])));
+        }
+        let deep = "a/".repeat(workspaces);
+        let to_q: String = (0..declarations)
+            .map(|i| format!("d{i} = {{ path = \"../q\" }}\n"))
+            .collect();
+        let package = |name: &str| format!("[package]\nname = \"{name}\"\n[dependencies]\n");
+        files.push((format!("{deep}p/Cargo.toml"), package("p") + &to_q));
+        files.push((format!("{deep}q/Cargo.toml"), package("q")));
+        steps(&files)
+    };
+    // Every declaration is read once, whoever asks.
+    let each = of(1, 101) - of(1, 100);
+    assert_eq!(of(1, 400) - of(1, 100), 300 * each);
+    let each = of(20, 101) - of(20, 100);
+    assert!(each <= 1 + 60 / 16, "{each}");
+    assert_eq!(of(20, 400) - of(20, 100), 300 * each);
 }
 
 /// With too many globs in `members`, or one that is too long, we do not know

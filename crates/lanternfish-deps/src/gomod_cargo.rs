@@ -307,17 +307,22 @@ fn join_rel(base_dir: &str, rel: &str) -> Option<String> {
     if rel.starts_with('/') || rel.starts_with('\\') || rel.get(1..2) == Some(":") {
         return None;
     }
-    let mut segs: Vec<&str> = base_dir.split('/').filter(|s| !s.is_empty()).collect();
+    let mut out = String::with_capacity(base_dir.len() + rel.len() + 1);
+    out.push_str(base_dir);
     for seg in rel.split(['/', '\\']) {
         match seg {
             "" | "." => {}
-            ".." => {
-                segs.pop()?;
+            ".." if out.is_empty() => return None,
+            ".." => out.truncate(out.rfind('/').unwrap_or(0)),
+            s => {
+                if !out.is_empty() {
+                    out.push('/');
+                }
+                out.push_str(s);
             }
-            s => segs.push(s),
         }
     }
-    Some(segs.join("/"))
+    Some(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -994,11 +999,13 @@ pub fn cargo_req_ok(req: &str) -> bool {
 
 mod cargo {
     use super::toml::{Table, Value};
+    use std::rc::Rc;
+
     use super::*;
     use crate::facts::locks::LockCaps;
     use crate::facts::locks::cargo::join;
-    use crate::facts::locks::join::cut_files;
-    use crate::folders::{Folders, Spans, Starts};
+    use crate::facts::locks::join::{Place, cut_files};
+    use crate::folders::{Folders, Spans, Starts, from_folder, is_in};
     use crate::globs::{self, Glob, UsedUp, Work};
 
     #[derive(Debug)]
@@ -1183,10 +1190,15 @@ mod cargo {
 
     /// The manifests of a snapshot and how they lie to each other.
     struct Layout<'f> {
-        /// The folders that have a manifest.
+        /// The folders that have a manifest, read or not.
         folders: Folders<'f>,
-        /// The manifest in each folder.
-        man_in: Vec<usize>,
+        /// The manifest in each folder, if it was read.
+        man_in: Vec<Option<usize>>,
+        /// The places in `folders` that have no package and no workspace:
+        /// the manifest could not be read, or it has neither.
+        empty: Vec<usize>,
+        /// The manifests that were read, by folder.
+        by_dir: HashMap<&'f str, usize>,
         /// The folder of each manifest.
         folder_of: Vec<usize>,
         /// `members` and `exclude` of each manifest that is a workspace.
@@ -1197,30 +1209,35 @@ mod cargo {
     }
 
     impl<'f> Layout<'f> {
-        fn of(mans: &[Man<'f>]) -> Self {
-            let folders = Folders::new(mans.iter().map(|m| m.dir));
-            let mut man_in = vec![0; folders.len()];
+        fn of(mans: &[Man<'f>], files: &'f [SourceFile]) -> Self {
+            let manifests = files.iter().filter(|f| basename(&f.path) == "Cargo.toml");
+            let folders = Folders::new(manifests.map(|f| dirname(&f.path)));
+            let mut man_in = vec![None; folders.len()];
             let folder_of: Vec<usize> = mans
                 .iter()
                 .map(|m| folders.find(m.dir).unwrap_or_default())
                 .collect();
             for (i, at) in folder_of.iter().enumerate() {
-                man_in[*at] = i;
+                man_in[*at] = Some(i);
             }
             let sets = mans
                 .iter()
                 .zip(&folder_of)
                 .map(|(m, at)| Some(WsSets::of(m.workspace?, &folders, *at)))
                 .collect();
+            let by_dir: HashMap<&str, usize> =
+                mans.iter().enumerate().map(|(i, m)| (m.dir, i)).collect();
             let pointer = |m: &Man<'_>| {
                 let to = m.package?.str("workspace")?;
-                let root = join_rel(m.dir, to)
-                    .and_then(|dir| folders.find(&dir))
-                    .map(|at| man_in[at]);
+                let root = join_rel(m.dir, to).and_then(|dir| by_dir.get(dir.as_str()).copied());
                 Some(root.filter(|&r| mans[r].workspace.is_some()))
             };
             Layout {
                 pointers: mans.iter().map(pointer).collect(),
+                empty: (0..folders.len())
+                    .filter(|at| man_in[*at].is_none_or(|i| mans[i].module.is_none()))
+                    .collect(),
+                by_dir,
                 sets,
                 man_in,
                 folder_of,
@@ -1251,10 +1268,9 @@ mod cargo {
                 #[cfg(test)]
                 globs::STEPS.with(|n| n.set(n.get() + 1));
                 next = self.folders.above(above);
-                let r = self.man_in[above];
-                if mans[r].module.is_none() {
+                let Some(r) = self.man_in[above].filter(|&r| mans[r].module.is_some()) else {
                     continue;
-                }
+                };
                 if let Some(ws) = &self.sets[r] {
                     // The nearest ancestor workspace owns the package unless
                     // it excludes it; then the next one may. A package below
@@ -1373,7 +1389,7 @@ mod cargo {
             .filter(|(_, m)| m.module.is_some())
             .map(|(i, m)| (m.dir, i))
             .collect();
-        let layout = Layout::of(&mans);
+        let layout = Layout::of(&mans, files);
         for i in 0..mans.len() {
             (mans[i].root, mans[i].belongs) = layout.find_root(&mans, i);
             if let (Some(r), Some(child)) = (mans[i].root, mans[i].module) {
@@ -1591,6 +1607,7 @@ mod cargo {
         files: &[SourceFile],
     ) {
         let cut = cut_files(&cx.out.diagnostics);
+        let mut ways = Ways::new(mans, layout);
         let mut work = Work::new(globs::MAX_STEPS);
         for f in files.iter().filter(|f| basename(&f.path) == "Cargo.lock") {
             let dir = dirname(&f.path);
@@ -1598,7 +1615,7 @@ mod cargo {
             covered.retain(|&i| mans[i].belongs != Belongs::Nowhere);
             // Cargo does not build a package that is below a workspace and
             // no member of it, so no lockfile is in force for one.
-            let members = members(mans, layout, &covered, &cut, files, &mut work);
+            let members = members(&mut ways, &covered, &cut, &mut work);
             if let Members::Found(members) = &members {
                 covered.retain(|i| members.contains(i));
             }
@@ -1621,7 +1638,7 @@ mod cargo {
                         version: package_version(mans, i),
                         in_full: !cut.contains(&m.file.path) && has_only_tables(m.table),
                         in_force: is_known(i),
-                        declared: declared(mans, i, &patched),
+                        declared: declared(&mut ways, i, &patched, &mut work),
                     })
                 })
                 .collect();
@@ -1650,59 +1667,154 @@ mod cargo {
     /// Cargo finds them: the root, what `members` names, and every path
     /// dependency of a member that lies below the root and is not excluded.
     fn members(
-        mans: &[Man<'_>],
-        layout: &Layout<'_>,
+        ways: &mut Ways<'_, '_>,
         covered: &[usize],
         cut: &HashSet<String>,
-        files: &[SourceFile],
         work: &mut Work,
     ) -> Members {
-        match find_members(mans, layout, covered, cut, files, work) {
+        match find_members(ways, covered, cut, work) {
             Ok(Some(found)) => Members::Found(found),
             Ok(None) => Members::Unknown,
             Err(UsedUp) => Members::NotSearched,
         }
     }
 
+    /// Where a path dependency leads.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum Way<'t> {
+        /// To the folder of this manifest.
+        To(usize),
+        /// To a folder without one that was read: this path, from the folder
+        /// of this manifest.
+        Gone(usize, &'t str),
+    }
+
+    /// What the declarations of a manifest lead to, each thing once.
+    #[derive(Debug)]
+    struct Leads<'t> {
+        /// Whether all of its declarations were read.
+        in_full: bool,
+        ways: Vec<Way<'t>>,
+        /// The names of those that the workspace states.
+        inherited: Vec<&'t str>,
+    }
+
+    /// Where the path dependencies of a snapshot lead. A path is followed
+    /// once, however many declarations inherit it, and a manifest is gone
+    /// through once, however many workspaces lead to it.
+    struct Ways<'m, 't> {
+        mans: &'m [Man<'t>],
+        layout: &'m Layout<'t>,
+        leads: HashMap<usize, Rc<Leads<'t>>>,
+        /// Those that a workspace states, by the text of the path.
+        inherited: HashMap<(usize, Place<'t>), Option<Way<'t>>>,
+    }
+
+    impl<'m, 't> Ways<'m, 't> {
+        fn new(mans: &'m [Man<'t>], layout: &'m Layout<'t>) -> Self {
+            Ways {
+                mans,
+                layout,
+                leads: HashMap::new(),
+                inherited: HashMap::new(),
+            }
+        }
+
+        /// Where `path` leads from the folder of manifest `from`. `None`: out
+        /// of the repository, and so out of the workspace.
+        fn follow(
+            &self,
+            from: usize,
+            path: &'t str,
+            work: &mut Work,
+        ) -> Result<Option<Way<'t>>, UsedUp> {
+            let base = self.mans[from].dir;
+            work.spend(1 + (base.len() + path.len()) / 16)?;
+            let dir = join_rel(base, path);
+            Ok(dir.map(|dir| match self.layout.by_dir.get(dir.as_str()) {
+                Some(&i) => Way::To(i),
+                None => Way::Gone(from, path),
+            }))
+        }
+
+        /// The same for a path that the workspace `root` states.
+        fn follow_inherited(
+            &mut self,
+            root: usize,
+            path: &'t str,
+            work: &mut Work,
+        ) -> Result<Option<Way<'t>>, UsedUp> {
+            work.spend(1)?;
+            if let Some(known) = self.inherited.get(&(root, Place(path))) {
+                return Ok(*known);
+            }
+            let way = self.follow(root, path, work)?;
+            self.inherited.insert((root, Place(path)), way);
+            Ok(way)
+        }
+
+        fn leads(
+            &mut self,
+            i: usize,
+            cut: &HashSet<String>,
+            work: &mut Work,
+        ) -> Result<Rc<Leads<'t>>, UsedUp> {
+            if let Some(known) = self.leads.get(&i) {
+                return Ok(known.clone());
+            }
+            let man = &self.mans[i];
+            let mut leads = Leads {
+                in_full: !cut.contains(&man.file.path) && has_only_tables(man.table),
+                ways: Vec::new(),
+                inherited: Vec::new(),
+            };
+            let (mut ways, mut names) = (HashSet::new(), HashSet::new());
+            for (_, deps) in dep_tables(man.table) {
+                for e in deps.entries() {
+                    let Some(spec) = spec_of(&e.value) else {
+                        continue;
+                    };
+                    if spec.workspace {
+                        if names.insert(e.key.as_str()) {
+                            leads.inherited.push(&e.key);
+                        }
+                    } else if let Some(path) = spec.path {
+                        let way = self.follow(i, path, work)?;
+                        leads.ways.extend(way.filter(|w| ways.insert(*w)));
+                    }
+                }
+            }
+            let leads = Rc::new(leads);
+            self.leads.insert(i, leads.clone());
+            Ok(leads)
+        }
+    }
+
     /// See [`members`]; `None` for [`Members::Unknown`].
     fn find_members(
-        mans: &[Man<'_>],
-        layout: &Layout<'_>,
+        ways: &mut Ways<'_, '_>,
         covered: &[usize],
         cut: &HashSet<String>,
-        files: &[SourceFile],
         work: &mut Work,
     ) -> Result<Option<HashSet<usize>>, UsedUp> {
+        let (mans, layout) = (ways.mans, ways.layout);
+        let covered_set: HashSet<usize> = covered.iter().copied().collect();
         let Some(root) = covered.first().and_then(|&i| mans[i].root) else {
             // Packages without a workspace.
-            return Ok(Some(covered.iter().copied().collect()));
+            return Ok(Some(covered_set));
         };
         let (base, Some(ws), Some(set)) =
             (mans[root].dir, mans[root].workspace, &layout.sets[root])
         else {
             return Ok(None);
         };
-        let by_dir: HashMap<&str, usize> = covered.iter().map(|&i| (mans[i].dir, i)).collect();
-        // Read, but in another workspace or in none.
-        let elsewhere: HashMap<&str, usize> = mans
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| m.module.is_some() && !by_dir.contains_key(m.dir))
-            .map(|(i, m)| (m.dir, i))
-            .collect();
-        // A folder relative to the root, if it is below it.
-        let below = |dir: &str| -> Option<String> {
-            match base {
-                "" => Some(dir.to_string()),
-                _ => Some(dir.strip_prefix(base)?.strip_prefix('/')?.to_string()),
-            }
-        };
+        let below = layout.folders.below(layout.folder_of[root]);
+        // One that is read, but in another workspace or in none.
+        let is_elsewhere = |i: usize| !covered_set.contains(&i) && mans[i].module.is_some();
         // Cargo follows a package below the root also if it finds another
         // workspace for that package itself. It refuses a second root.
-        let through = |dir: &str| {
-            let i = elsewhere.get(dir).copied()?;
-            (below(dir).is_some() && mans[i].workspace.is_none()).then_some(i)
-        };
+        let is_through =
+            |i: usize| below.contains(&layout.folder_of[i]) && mans[i].workspace.is_none();
 
         let mut globs: Vec<String> = Vec::new();
         let mut next = vec![root];
@@ -1713,6 +1825,7 @@ mod cargo {
                     let Value::Str(m) = m else {
                         return Ok(None);
                     };
+                    work.spend(1 + (base.len() + m.len()) / 16)?;
                     if m.contains('[') {
                         return Ok(None);
                     } else if m.contains(['*', '?']) {
@@ -1720,21 +1833,19 @@ mod cargo {
                             return Ok(None);
                         };
                         globs.push(glob);
-                    } else {
-                        let Some(dir) = join_rel(base, m) else {
-                            return Ok(None);
-                        };
-                        match by_dir.get(dir.as_str()) {
-                            Some(&i) => next.push(i),
-                            None if elsewhere.contains_key(dir.as_str()) => {
-                                next.extend(through(&dir));
-                            }
-                            // A manifest is no folder, and Cargo skips it.
-                            None if basename(&dir) == "Cargo.toml"
-                                && (by_dir.contains_key(dirname(&dir))
-                                    || elsewhere.contains_key(dirname(&dir))) => {}
-                            None => return Ok(None),
-                        }
+                        continue;
+                    }
+                    let Some(dir) = join_rel(base, m) else {
+                        return Ok(None);
+                    };
+                    let is_there = |i: &usize| covered_set.contains(i) || is_elsewhere(*i);
+                    let man = |dir: &str| layout.by_dir.get(dir).copied().filter(is_there);
+                    match man(&dir) {
+                        Some(i) if covered_set.contains(&i) || is_through(i) => next.push(i),
+                        Some(_) => {}
+                        // A manifest is no folder, and Cargo skips it.
+                        None if basename(&dir) == "Cargo.toml" && man(dirname(&dir)).is_some() => {}
+                        None => return Ok(None),
                     }
                 }
             }
@@ -1743,13 +1854,10 @@ mod cargo {
         if globs.len() > MAX_MEMBER_GLOBS || globs.iter().any(|g| g.len() > MAX_MEMBER_GLOB) {
             return Err(UsedUp);
         }
-        let globs: Vec<Glob<'_>> = globs.iter().map(|g| Glob::new(g)).collect();
         if !globs.is_empty() {
-            let mut named = |dir: &str| {
-                let Some(rel) = below(dir) else {
-                    return Ok(false);
-                };
-                let rel = globs::parts(&rel);
+            let globs: Vec<Glob<'_>> = globs.iter().map(|g| Glob::new(g)).collect();
+            let mut named = |folder: usize| {
+                let rel = globs::parts(from_folder(base, layout.folders.path(folder)));
                 for g in &globs {
                     if g.names(&rel, work)? {
                         return Ok(true);
@@ -1758,14 +1866,19 @@ mod cargo {
                 Ok(false)
             };
             for &i in covered {
-                if named(mans[i].dir)? {
+                let folder = layout.folder_of[i];
+                if below.contains(&folder) && named(folder)? {
                     next.push(i);
                 }
             }
             // A manifest that is there and could not be read.
-            let unread = |dir: &str| !by_dir.contains_key(dir) && !elsewhere.contains_key(dir);
-            for f in files.iter().filter(|f| basename(&f.path) == "Cargo.toml") {
-                if unread(dirname(&f.path)) && named(dirname(&f.path))? {
+            let from = layout.empty.partition_point(|at| *at < below.start);
+            for &at in layout.empty[from..]
+                .iter()
+                .take_while(|at| **at < below.end)
+            {
+                let is_covered = layout.man_in[at].is_some_and(|i| covered_set.contains(&i));
+                if !is_covered && named(at)? {
                     return Ok(None);
                 }
             }
@@ -1774,38 +1887,45 @@ mod cargo {
         let inherited = ws.table("dependencies");
         let mut found = HashSet::new();
         while let Some(i) = next.pop() {
-            let man = &mans[i];
+            work.spend(1)?;
             // One that names this workspace itself can still be left out. The
             // root is a member then too, but what it asks for is not one.
             let excluded = set.excludes(layout.folder_of[i]);
             if (excluded && i != root) || !found.insert(i) || excluded {
                 continue;
             }
-            if cut.contains(&man.file.path) || !has_only_tables(man.table) {
+            let leads = ways.leads(i, cut, work)?;
+            if !leads.in_full {
                 return Ok(None);
             }
-            for (_, deps) in dep_tables(man.table) {
-                for e in deps.entries() {
-                    let own = spec_of(&e.value);
-                    let (spec, from) = if own.is_some_and(|s| s.workspace) {
-                        let value = inherited.and_then(|w| w.get(&e.key));
-                        (value.and_then(spec_of), base)
-                    } else {
-                        (own, man.dir)
-                    };
-                    // One outside the repository is outside the workspace.
-                    let Some(dir) = spec.and_then(|s| join_rel(from, s.path?)) else {
-                        continue;
-                    };
-                    match by_dir.get(dir.as_str()) {
-                        Some(&j) => next.push(j),
-                        None if elsewhere.contains_key(dir.as_str()) => {
-                            next.extend(through(&dir));
-                        }
-                        None if below(&dir).is_some_and(|rel| !set.excludes_path(&rel)) => {
+            let mut to = leads.ways.clone();
+            for name in &leads.inherited {
+                let spec = inherited.and_then(|w| w.get(name)).and_then(spec_of);
+                if let Some(path) = spec.and_then(|s| s.path) {
+                    to.extend(ways.follow_inherited(root, path, work)?);
+                }
+            }
+            for way in to {
+                work.spend(1)?;
+                match way {
+                    Way::To(j) if covered_set.contains(&j) => next.push(j),
+                    Way::To(j) if is_elsewhere(j) => next.extend(is_through(j).then_some(j)),
+                    Way::To(j) => {
+                        let folder = layout.folder_of[j];
+                        if below.contains(&folder) && !set.excludes(folder) {
                             return Ok(None);
                         }
-                        None => {}
+                    }
+                    Way::Gone(from, path) => {
+                        let from = mans[from].dir;
+                        work.spend((from.len() + path.len()) / 16)?;
+                        let dir = join_rel(from, path);
+                        let dir = dir
+                            .as_deref()
+                            .filter(|dir| is_in(base, dir) && *dir != base);
+                        if dir.is_some_and(|dir| !set.excludes_path(from_folder(base, dir))) {
+                            return Ok(None);
+                        }
                     }
                 }
             }
@@ -1841,10 +1961,12 @@ mod cargo {
     /// What manifest `i` declares, with what it inherits from its workspace
     /// filled in. `patched`: see [`patched`].
     fn declared<'t>(
-        mans: &[Man<'t>],
+        ways: &mut Ways<'_, 't>,
         i: usize,
         patched: &HashSet<String>,
+        work: &mut Work,
     ) -> Vec<join::Declared<'t>> {
+        let mans = ways.mans;
         let man = &mans[i];
         let root = man.root.map_or(man, |r| &mans[r]);
         let inherited = root.workspace.and_then(|w| w.table("dependencies"));
@@ -1852,9 +1974,9 @@ mod cargo {
         for (kind, deps) in dep_tables(man.table) {
             for e in deps.entries() {
                 let own = spec_of(&e.value);
-                let (value, base) = if own.is_some_and(|s| s.workspace) {
+                let (value, is_inherited) = if own.is_some_and(|s| s.workspace) {
                     match inherited.and_then(|w| w.get(&e.key)) {
-                        Some(v) => (v, root.dir),
+                        Some(v) => (v, true),
                         None => {
                             out.push(join::Declared {
                                 name: &e.key,
@@ -1864,7 +1986,7 @@ mod cargo {
                         }
                     }
                 } else {
-                    (&e.value, man.dir)
+                    (&e.value, false)
                 };
                 let clear = has_known_types(&e.value) && has_known_types(value);
                 let Some(spec) = spec_of(value).filter(|_| clear) else {
@@ -1874,11 +1996,24 @@ mod cargo {
                     });
                     continue;
                 };
-                let folder = spec.path.and_then(|p| join_rel(base, p));
-                if kind == Kind::Dev && folder.as_deref() == Some(man.dir) {
-                    // The crate itself, for its own tests. Cargo.lock has no
-                    // such edge.
-                    continue;
+                if let (Kind::Dev, Some(path)) = (kind, spec.path) {
+                    let way = match man.root {
+                        Some(root) if is_inherited => ways.follow_inherited(root, path, work),
+                        _ => ways.follow(i, path, work),
+                    };
+                    match way {
+                        // The crate itself, for its own tests. Cargo.lock has
+                        // no such edge.
+                        Ok(Some(Way::To(to))) if to == i => continue,
+                        Ok(_) => {}
+                        Err(UsedUp) => {
+                            out.push(join::Declared {
+                                name: &e.key,
+                                wants: join::Wants::Unclear,
+                            });
+                            continue;
+                        }
+                    }
                 }
                 let name = spec.package.unwrap_or(&e.key);
                 let at = [

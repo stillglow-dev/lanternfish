@@ -52,7 +52,7 @@ pub(crate) fn cut_files(notes: &[Diagnostic]) -> HashSet<String> {
 /// A text by where it lies, so that a known one is not read again, however
 /// many declarations inherit it.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Place<'t>(pub(super) &'t str);
+pub(crate) struct Place<'t>(pub(crate) &'t str);
 
 impl PartialEq for Place<'_> {
     fn eq(&self, other: &Self) -> bool {
