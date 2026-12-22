@@ -190,6 +190,24 @@ fn a_hidden_ref_answers_as_an_absent_one() {
     );
 }
 
+/// A `--refs` glob without a namespace is refused with what to send
+/// instead, alike over a hidden branch, a visible one and none.
+#[test]
+fn a_bare_ref_glob_says_what_to_send_and_nothing_of_what_exists() {
+    let want = "lfrg: invalid_ref: rule: glob_needs_namespace (start the glob with its \
+                namespace (after the `!`, if any): `refs/**` is every visible branch and tag, \
+                `refs/heads/...` or `refs/tags/...` is one kind, e.g. `refs/heads/release-*`)\n";
+    for glob in ["*", "feature-*", "mai*", "nosuchref-*", "!feature-x"] {
+        let a = same(&["--refs", glob, "Needle"], false);
+        assert_eq!((a.code, a.err().as_str()), (2, want), "{glob}");
+        assert!(a.out.is_empty(), "{glob}: {}", a.out());
+    }
+    for glob in ["refs/**", "refs/heads/*"] {
+        let a = same(&["--refs", glob, "Needle"], false);
+        assert_eq!(a.code, 0, "{glob}: {}", a.err());
+    }
+}
+
 #[test]
 fn searches_over_hidden_content_answer_as_over_absent_content() {
     for (args, code) in [

@@ -169,7 +169,7 @@ The navigation tools are listed in addition only when navigation is on (`--nav` 
 ## 6. What to expect
 
 - **Defaults.**
-  - With no `refs` (and no `rev:` term in a `syntax: "zoekt"` query), a search covers each repo's default branch. Pass `refs: ["refs/**"]` for every indexed ref.
+  - With no `refs` (and no `rev:` term in a `syntax: "zoekt"` query), a search covers each repo's default branch. Pass `refs: ["refs/**"]` for every indexed ref. A glob needs its namespace: `refs: ["*"]` is refused, with a hint that names `refs/**`.
   - `k` defaults to 50. `k: null` is exhaustive and runs in the batch class.
 - **Results are never short without saying so.** A budget, cap or `k` cut sets `complete: false` with a `truncation_reason`. Anything not searched is listed in `skipped[]`. Binary, oversized, LFS-pointer, symlink and submodule entries are listed by `glob` and `list_tree` with a reason, not dropped.
 - **Ordering is canonical** (`order: "canonical"`): repo, then ref, then path. There is no relevance ranking yet.

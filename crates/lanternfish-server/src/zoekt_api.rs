@@ -359,6 +359,11 @@ pub fn base64(bytes: &[u8]) -> String {
     out
 }
 
+/// The hint here of a `rev:` glob without a namespace: this endpoint
+/// refuses every `rev:` term, so it never names one.
+const REV_GLOB_HINT: &str = "drop the rev: term: /api/search always searches every visible, \
+     indexed branch and tag; to choose refs use search_code with refs";
+
 fn error_reply(e: &ToolError, log_args: Value) -> ApiReply {
     let mut msg = e.code.as_str().to_string();
     if let Some(d) = &e.detail {
@@ -473,7 +478,9 @@ pub fn api_search_with(
         },
     ) {
         Ok(p) => p,
-        Err(e) => return error_reply(&e, log_args),
+        Err(e) => {
+            return error_reply(&qs::rev_glob_refusal_with(e, REV_GLOB_HINT), log_args);
+        }
     };
     if parsed.select.is_some() {
         return error_reply(

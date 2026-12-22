@@ -1204,6 +1204,22 @@ fn rev_in_or(v: &str) -> ToolError {
     )
 }
 
+/// [`canon::REF_GLOB_HINT`] in the syntax of the query string: the hint of
+/// a `rev:` glob without a namespace. Fixed text, like that one.
+pub const REV_GLOB_HINT: &str = "start the glob with its namespace (after the `!`, if any): \
+     `rev:refs/**` is every visible branch and tag, `rev:refs/heads/...` or `rev:refs/tags/...` \
+     is one kind, e.g. `rev:refs/heads/release-*`";
+
+/// `e` with `hint` in place of [`REV_GLOB_HINT`]; any other error
+/// unchanged. For a caller that refuses every `rev:` term, where naming a
+/// `rev:` would lead to a second refusal.
+pub fn rev_glob_refusal_with(mut e: ToolError, hint: &str) -> ToolError {
+    if e.hint.as_deref() == Some(REV_GLOB_HINT) {
+        e.hint = Some(hint.to_string());
+    }
+    e
+}
+
 /// Check one `rev:` value as the `refs` entry it is (D63 items 1 and 4).
 fn rev_value(v: &str) -> Result<(), ToolError> {
     let shown = || format!("`rev:{v}`");
@@ -1215,9 +1231,18 @@ fn rev_value(v: &str) -> Result<(), ToolError> {
         ));
     }
     if v.starts_with('*') {
+        // Dropping the `*` helps only where a namespace follows it.
+        let rest = v.trim_start_matches('*');
+        let named = ["refs/", "heads/", "tags/"]
+            .iter()
+            .any(|ns| rest.starts_with(ns));
         return Err(unsupported(
             shown(),
-            "drop the leading `*`; a glob is written with its namespace, e.g. rev:heads/x/*",
+            if named {
+                "drop the leading `*`; a glob is written with its namespace, e.g. rev:heads/x/*"
+            } else {
+                REV_GLOB_HINT
+            },
         ));
     }
     // Any `(`: an unquoted predicate with a space (`rev:at.time(2 years
@@ -1236,7 +1261,15 @@ fn rev_value(v: &str) -> Result<(), ToolError> {
     }
     // The same split as the `refs` parameter (`Ctx::scope_where`).
     if v.starts_with('!') || v.contains('*') {
-        canon::ref_glob(v)?;
+        canon::ref_glob(v).map_err(|e| {
+            let no_namespace = e.rule == canon::GLOB_NEEDS_NAMESPACE;
+            let e = ToolError::from(e);
+            if no_namespace {
+                e.hint(REV_GLOB_HINT)
+            } else {
+                e
+            }
+        })?;
     } else {
         canon::ref_arg(v)?;
     }

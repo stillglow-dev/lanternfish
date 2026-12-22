@@ -41,6 +41,16 @@ pub use lanternfish_core::glob::{
     MAX_GLOB_ALTERNATIVES, MAX_GLOB_LEN, MAX_PATH_LEN, MAX_SEGMENT_LEN,
 };
 
+/// The rule of a ref glob without a namespace (`*`, `release-*`, `!main`).
+pub const GLOB_NEEDS_NAMESPACE: &str = "glob_needs_namespace";
+
+/// The hint of [`GLOB_NEEDS_NAMESPACE`] where the value is a `refs` entry.
+/// Fixed text: it neither repeats the caller's value nor depends on what
+/// exists. The query string has its own ([`crate::qs::REV_GLOB_HINT`]).
+pub const REF_GLOB_HINT: &str = "start the glob with its namespace (after the `!`, if any): \
+     `refs/**` is every visible branch and tag, `refs/heads/...` or `refs/tags/...` is one kind, \
+     e.g. `refs/heads/release-*`";
+
 /// A canonicalization failure: which rule, and the corrected spelling when
 /// there is exactly one. Built only from the caller's own input.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +84,7 @@ impl From<CanonError> for ToolError {
         let t = ToolError::new(e.code).detail(format!("rule: {}", e.rule));
         match e.suggestion {
             Some(s) => t.hint(format!("use `{s}`")),
+            None if e.rule == GLOB_NEEDS_NAMESPACE => t.hint(REF_GLOB_HINT),
             None => t,
         }
     }
@@ -297,7 +308,7 @@ pub fn ref_glob(s: &str) -> Result<RefGlob, CanonError> {
     } else if let Some(rest) = body.strip_prefix("tags/") {
         format!("refs/tags/{rest}")
     } else {
-        return bad("glob_needs_namespace");
+        return bad(GLOB_NEEDS_NAMESPACE);
     };
     if full != "refs/**" {
         match split_namespace(&full) {

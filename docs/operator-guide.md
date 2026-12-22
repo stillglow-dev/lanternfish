@@ -1724,7 +1724,8 @@ rev:!heads/wip/** Handler                         every ref you can read, branch
 ```
 
 - `rev:` takes the same names and globs as `refs`, not a regular expression as in Sourcebot: `rev:beta` means the branch or tag named `beta`. A name that no repository in scope has is listed in `skipped[]` as `unknown_ref`, and the answer is `complete: false`; it never matches part of another ref's name.
-- A glob is written with its namespace (`heads/...`, `tags/...` or `refs/...`). An exclusion is `rev:!glob`, never `-rev:`.
+- A glob is written with its namespace (`heads/...`, `tags/...` or `refs/...`): `rev:refs/**` is every visible branch and tag, `rev:refs/heads/release-*` the branches that start with `release-`. An exclusion is `rev:!glob`, never `-rev:`.
+- **A glob without a namespace is refused**, here and in every `refs` parameter: `*`, `release-*` and `!main` all answer `invalid_ref` (`rule: glob_needs_namespace`), except that a `rev:` value that starts with `*` answers `unsupported_query`. The hint names what to send, in the syntax of the call (`refs/**` in `refs`, in a web page's refs box and in `lfrg --refs`; `rev:refs/**` in a query). It is fixed text, the same whether or not such a ref exists. Where `rev:` is not taken at all (`/api/search`, a `search_sets` term, a `verify_claims` subject) it says to drop the term.
 - **`rev:!heads/wip/**` alone searches every visible ref except those, not the default branch minus them.** That is the rule of the `refs` parameter: a list of only `!` globs starts from every ref. To exclude from the branches only, name them first (`rev:heads/**`).
 - Without `rev:` and without `refs`, each repository's default branch is searched.
 - Use one or the other. A call with a `rev:` term and a `refs` parameter is refused (`invalid_argument`), even when they say the same thing.
