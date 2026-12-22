@@ -405,6 +405,13 @@ fn a_version_1_range_that_moved_is_stale() {
         ("2.0.0-rc.1", "^2.0.0-rc.0", "read"),
         ("2.0.0-rc.1", "*", "read"),
         ("1.2.0-rc.1", ">=1.0.0 <11.2.0-rc.0", STALE),
+        // One that another alternative names does not count.
+        ("2.0.0-rc.0", "^1 || ^2.0.0-rc.1", STALE),
+        ("2.0.0-rc.0", ">=1 || ^2.0.0-rc.1", STALE),
+        ("2.0.0-rc.2", "^1 || ^2.0.0-rc.1", "read"),
+        ("1.0.0-rc10", ">=1.0.0-rc2", NOT_COMPARED),
+        ("1.0.0-RC.1", ">=1.0.0-beta.1", NOT_COMPARED),
+        ("1.0.0-rc.1", ">=1.0.0-beta.2 <2", "read"),
         ("npm:real@1.2.0", "npm:real@^1.0.0", "read"),
         ("npm:real@1.2.0", "npm:real", "read"),
         ("npm:real@1.2.0", "npm:real@^2.0.0", STALE),

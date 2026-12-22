@@ -10,6 +10,7 @@
 //! They are compared here and go nowhere else: the result of a join is a
 //! state, a reason and entry numbers.
 
+use std::cmp::Ordering;
 use std::collections::HashSet;
 
 use super::{LockFormat, LockModule, LockOccurrence, LockReason, StartsReason, StartsState};
@@ -47,21 +48,76 @@ pub(crate) fn cut_files(notes: &[Diagnostic]) -> HashSet<String> {
 }
 
 /// Whether a version satisfies a range, in the grammar of npm or Cargo.
-/// `None`: the text is no range that we understand, or no version.
+/// `None`: the text is no range that we understand, or no version, or the
+/// order of two pre-releases is in doubt.
 pub(super) fn satisfies(ecosystem: Ecosystem, range: &str, version: &str) -> Option<bool> {
     let v = Version::parse(version)?;
-    let inside = parse_range(ecosystem, range)?.contains(&v);
-    // A pre-release satisfies only a range that names a pre-release of the
-    // same version: `2.0.0-rc.1` is below 2 and still not in `^1`.
+    let whole = parse_range(ecosystem, range)?;
     let number = version.split('+').next().unwrap_or(version);
-    let allowed = match number.split_once('-') {
-        Some((core, _)) => range
-            .match_indices(&format!("{core}-"))
-            // Not the end of a longer number.
-            .any(|(at, _)| !range[..at].ends_with(|c: char| c.is_ascii_digit() || c == '.')),
-        None => true,
+    let Some((core, tag)) = number.split_once('-') else {
+        return Some(whole.contains(&v));
     };
-    Some(inside && allowed)
+    // A pre-release satisfies only an alternative that names a pre-release
+    // of the same version: `2.0.0-rc.1` is below 2 and still not in `^1`.
+    let mut in_doubt = false;
+    for alternative in range.split("||") {
+        let named = prereleases_of(core, alternative);
+        if named.is_empty() {
+            continue;
+        }
+        // [`Version`] serves every ecosystem and takes `rc10` for more than
+        // `rc2`. In npm and Cargo that is text, and less.
+        let orders_agree = named.iter().all(|other| {
+            Version::parse(&format!("{core}-{other}"))
+                .is_some_and(|o| v.cmp(&o) == prerelease_order(tag, other))
+        });
+        if !orders_agree {
+            in_doubt = true;
+        } else if parse_range(ecosystem, alternative)?.contains(&v) {
+            return Some(true);
+        }
+    }
+    (!in_doubt).then_some(false)
+}
+
+/// The pre-releases of version `core` that a text names: `rc.1` for
+/// `1.0.0-rc.1`.
+fn prereleases_of<'r>(core: &str, text: &'r str) -> Vec<&'r str> {
+    let start = format!("{core}-");
+    text.match_indices(&start)
+        // Not the end of a longer number.
+        .filter(|(at, _)| !text[..*at].ends_with(|c: char| c.is_ascii_digit() || c == '.'))
+        .map(|(at, _)| {
+            let tag = &text[at + start.len()..];
+            let end = tag.find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '-'));
+            &tag[..end.unwrap_or(tag.len())]
+        })
+        .collect()
+}
+
+/// The order of two pre-releases of one version (SemVer 2.0, section 11).
+fn prerelease_order(a: &str, b: &str) -> Ordering {
+    let is_number = |s: &str| s.bytes().all(|c| c.is_ascii_digit());
+    let (mut a, mut b) = (a.split('.'), b.split('.'));
+    loop {
+        let order = match (a.next(), b.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => Ordering::Less,
+            (Some(_), None) => Ordering::Greater,
+            (Some(x), Some(y)) => match (is_number(x), is_number(y)) {
+                (true, true) => {
+                    let (x, y) = (x.trim_start_matches('0'), y.trim_start_matches('0'));
+                    x.len().cmp(&y.len()).then_with(|| x.cmp(y))
+                }
+                (true, false) => Ordering::Less,
+                (false, true) => Ordering::Greater,
+                (false, false) => x.cmp(y),
+            },
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
 }
 
 /// What a module's starts are known to be before its declarations are
