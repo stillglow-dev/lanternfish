@@ -1631,6 +1631,11 @@ pub(crate) fn execute(
         for n in printer.notes() {
             say(sys, &n);
         }
+        if !plan.quiet
+            && let Some(n) = last["query_note"].as_str()
+        {
+            say(sys, &esc.text(&format!("note: {n}")));
+        }
         // R114 stage B (design decision O-3): files left out for size or
         // by the operator's configuration get one note per ref, and a
         // generation without counts one note; neither changes the exit
