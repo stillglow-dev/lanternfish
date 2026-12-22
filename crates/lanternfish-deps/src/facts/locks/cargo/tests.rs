@@ -284,10 +284,11 @@ fn only_the_kind_of_a_source_is_kept() {
             &[],
         ),
         package("d", "1.0.0", "", &[]),
+        package("e", "1.0.0", "path+file:///secret/e", &[]),
     ]));
     let sources: Vec<_> = g.entries.iter().map(|e| e.source).collect();
     use EntrySource::{Git, Local, Registry};
-    assert_eq!(sources, [Registry, Registry, Git, Local]);
+    assert_eq!(sources, [Registry, Registry, Git, Local, Local]);
     assert!(!format!("{g:?}").contains("secret"));
     assert_eq!(reasons(&g), READ);
 }
@@ -351,6 +352,17 @@ fn an_edge_to_a_skipped_package_does_not_go_to_another_one() {
     let (edges, _, g) = refer("a", &[good, broken]);
     assert_eq!(edges.len(), 0);
     assert_eq!(reasons(&g), both(LockReason::LinesSkipped));
+}
+
+#[test]
+fn an_edge_to_the_only_package_of_a_name_leads_nowhere_if_that_was_skipped() {
+    let good = package("good", "1.0.0", INDEX, &[]);
+    let broken = package("a", "1.0.0", "unknown", &[]);
+    for reference in ["a", "a 1.0.0", "a 1.0.0 (unknown)"] {
+        let (edges, dangling, g) = refer(reference, &[good.clone(), broken.clone()]);
+        assert_eq!((edges.len(), dangling), (0, 0), "{reference}");
+        assert_eq!(reasons(&g), both(LockReason::LinesSkipped), "{reference}");
+    }
 }
 
 #[test]

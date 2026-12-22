@@ -2,8 +2,8 @@
 //! package finds another one.
 //!
 //! Keys are read once, into numbered folders and numbered names. A step of
-//! a walk then looks up a pair of numbers,
-//! and visits only folders that have packages installed in them.
+//! a walk then looks up a pair of numbers, and visits only folders that have
+//! packages installed in them.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
