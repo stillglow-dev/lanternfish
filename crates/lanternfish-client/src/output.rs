@@ -64,6 +64,7 @@ pub(crate) struct Printer {
     matches: u64,
     files_with_match: u64,
     cut_lines: u64,
+    text_lossy: bool,
     context_cut: Option<String>,
 }
 
@@ -76,6 +77,7 @@ impl Printer {
             matches: 0,
             files_with_match: 0,
             cut_lines: 0,
+            text_lossy: false,
             context_cut: None,
         }
     }
@@ -127,6 +129,7 @@ impl Printer {
         for row in rows {
             self.cut_lines += row["cut_lines"].as_u64().unwrap_or(0)
                 + row["context_cut_lines"].as_u64().unwrap_or(0);
+            self.text_lossy |= row["text_lossy"] == true;
             if let Some(c) = row["context_cut"].as_str() {
                 self.context_cut.get_or_insert_with(|| c.to_string());
             }
@@ -400,6 +403,13 @@ impl Printer {
                 "note: {} lines shown were cut at the server's line length limit",
                 self.cut_lines
             ));
+        }
+        if self.text_lossy {
+            n.push(
+                "note: some files shown hold bytes that are not valid UTF-8, shown as U+FFFD; \
+                 a search for the copied text does not find them"
+                    .to_string(),
+            );
         }
         if let Some(c) = &self.context_cut {
             let why = match c.as_str() {
