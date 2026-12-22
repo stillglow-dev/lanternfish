@@ -22,8 +22,8 @@ use super::{
     Candidate, CheckKind, Cite, Combine, Fact, Hop, ModuleFacts, Role, Slot, Source, SourceKind,
     ValueKind,
 };
-use crate::model::{DepSource, Dependency, Ecosystem, Module, Resolution, SnapshotId};
-use crate::parser::{FileKind, ParseOutput, SourceFile};
+use crate::model::{DepSource, Dependency, Diagnostic, Ecosystem, Module, Resolution, SnapshotId};
+use crate::parser::{FileKind, NeverIndexContent, ParseOutput, SourceFile};
 use crate::version::{Relation, Version, parse_range};
 
 /// The ecosystems this pass covers.
@@ -235,13 +235,16 @@ pub fn wants(path: &str) -> bool {
 }
 
 /// Files the facts pass reads that no parser selects: every `go.sum`
-/// (regular blobs within the lockfile cap, at most 256 per snapshot).
+/// (regular blobs within the lockfile cap, at most 256 per snapshot). One
+/// that `never` matches is left out, with a diagnostic.
 pub fn extra_paths(
     entries: &[lanternfish_core::TreeEntry],
     limits: &crate::parser::Limits,
-) -> Vec<(String, String)> {
+    never: &NeverIndexContent,
+) -> (Vec<(String, String)>, Vec<Diagnostic>) {
     use lanternfish_core::EntryMode;
-    entries
+    let mut excluded = Vec::new();
+    let paths = entries
         .iter()
         .filter(|e| matches!(e.mode, EntryMode::Regular | EntryMode::Executable))
         .filter(|e| {
@@ -253,8 +256,16 @@ pub fn extra_paths(
             (basename(p) == "go.sum" && !p.split('/').any(|s| s == "vendor"))
                 .then(|| (p.to_string(), e.oid.clone()))
         })
+        .filter(|(p, oid)| {
+            let out = never.matches(p);
+            if out {
+                excluded.push(NeverIndexContent::note(p, oid));
+            }
+            !out
+        })
         .take(256)
-        .collect()
+        .collect();
+    (paths, excluded)
 }
 
 /// Lockfiles present in the tree that are never parsed (presence only;
