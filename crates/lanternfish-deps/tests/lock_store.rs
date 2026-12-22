@@ -680,6 +680,53 @@ fn modules(conn: &Connection) -> Vec<String> {
     )
 }
 
+/// A `Cargo.toml` that no parser is given, because it is too large or a
+/// link, can be the workspace of the packages below it.
+#[test]
+fn a_manifest_that_is_not_read_leaves_those_below_it_not_compared() {
+    let member = "[package]\nname = \"m\"\nversion = \"0.1.0\"\n";
+    let lock = "version = 4\n\n[[package]]\nname = \"m\"\nversion = \"0.1.0\"\n";
+    let ws = "[workspace]\nmembers = [\"m\"]\n";
+    let large = format!("{ws}#{}\n", "x".repeat(256 * 1024));
+    let mut repo = Repo::new("unreadmanifest");
+    for (name, mode, root) in [
+        ("refs/heads/a-read", "100644", ws),
+        ("refs/heads/b-large", "100644", &large),
+        ("refs/heads/c-link", "120000", "other.toml"),
+    ] {
+        repo.pin_entries(
+            name,
+            &[
+                (mode, b"Cargo.toml", root),
+                ("100644", b"Cargo.lock", lock),
+                ("100644", b"m/Cargo.toml", member),
+            ],
+        );
+    }
+    // The same files are given to the parser as with the large one.
+    repo.pin(
+        "refs/heads/d-gone",
+        &[("Cargo.lock", lock), ("m/Cargo.toml", member)],
+    );
+    let conn = build_with_real_readers(&repo, &opts());
+    let of_m: Vec<String> = rows(
+        &conn,
+        "SELECT s.ref_name, f.path, l.roots_state, l.reason
+           FROM bf_lock_module l JOIN module m ON m.id = l.module_id
+           JOIN bf_lockfile f ON f.id = l.lockfile_id
+           JOIN snapshot s ON s.id = f.snapshot_id
+          WHERE m.manifest_path = 'm/Cargo.toml' ORDER BY s.ref_name",
+    );
+    assert_eq!(
+        of_m,
+        [
+            "refs/heads/a-read Cargo.lock read -",
+            "refs/heads/b-large Cargo.lock partial declaration_not_compared",
+            "refs/heads/c-link Cargo.lock partial declaration_not_compared",
+        ]
+    );
+}
+
 /// The real parsers: a lockfile without a reader does not pass for read, and
 /// one beside it that has a reader is.
 #[test]

@@ -443,6 +443,76 @@ fn a_backslash_can_make_a_named_or_an_own_workspace_uncertain() {
     }
 }
 
+/// Cargo can read a manifest that we cannot. If it is above a package, or
+/// where the package says that its workspace is, it can be its workspace. So
+/// a lockfile below it, and one beside it, can both be in force or not.
+#[test]
+fn below_a_manifest_that_was_not_read_nothing_is_compared() {
+    let member = "[package]\nname = \"member\"\nversion = \"0.1.0\"\n[dependencies]\na = \"1\"\n";
+    let named = member.replace("[dep", "workspace = \"../ws\"\n[dep");
+    let a = registry("a 1.2.0");
+    let text = lock(&[(&a, &[]), ("member 0.1.0", &["a"])]);
+    let deep = format!(
+        "[workspace]\nmembers = [\"m\"]\n[workspace.metadata]\nx = {}1{}\n",
+        "[".repeat(70),
+        "]".repeat(70)
+    );
+    let ws = "[workspace]\nmembers = [\"m\", \"in/m\"]\n";
+    let own = format!("m/Cargo.lock {NOT_COMPARED}");
+    let above = format!("Cargo.lock {NOT_COMPARED}");
+    type Files<'f> = &'f [(&'f str, &'f str)];
+    let cases: [(Files<'_>, &str, &str); 9] = [
+        (&[("m/Cargo.lock", &text)], "m", "m/Cargo.lock read"),
+        (&[("Cargo.toml", &deep), ("m/Cargo.lock", &text)], "m", &own),
+        (
+            &[("Cargo.toml", "[package\n"), ("m/Cargo.lock", &text)],
+            "m",
+            &own,
+        ),
+        // It has no lockfile of its own.
+        (&[("Cargo.toml", &deep), ("Cargo.lock", &text)], "m", &above),
+        (&[("Cargo.toml", &deep)], "m", "none none"),
+        // Between a package and the workspace above.
+        (
+            &[
+                ("Cargo.toml", ws),
+                ("Cargo.lock", &text),
+                ("in/Cargo.toml", &deep),
+            ],
+            "in/m",
+            &above,
+        ),
+        // Above the workspace, where Cargo does not look.
+        (
+            &[
+                ("Cargo.toml", &deep),
+                ("in/Cargo.toml", "[workspace]\nmembers = [\"m\"]\n"),
+                ("in/Cargo.lock", &text),
+            ],
+            "in/m",
+            "in/Cargo.lock read",
+        ),
+        // Beside it: that says nothing.
+        (
+            &[("n/Cargo.toml", &deep), ("m/Cargo.lock", &text)],
+            "m",
+            "m/Cargo.lock read",
+        ),
+        // What another package is said to be in.
+        (
+            &[("ws/Cargo.toml", &deep), ("ws/Cargo.lock", &text)],
+            "named",
+            "ws/Cargo.lock partial declaration_not_compared",
+        ),
+    ];
+    for (files, dir, want) in cases {
+        let manifest = format!("{dir}/Cargo.toml");
+        let mut files = files.to_vec();
+        files.push((&manifest, if dir == "named" { &named } else { member }));
+        assert_eq!(listed(&files, &[&manifest]), [want], "{files:?}");
+    }
+}
+
 /// `exclude` of a folder below an exact member has no effect either.
 #[test]
 fn a_folder_below_an_exact_member_cannot_be_excluded() {

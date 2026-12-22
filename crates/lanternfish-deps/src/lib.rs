@@ -41,7 +41,7 @@ pub mod version;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Context, Result};
-use lanternfish_core::{GitRepo, Manifest, RefEntry, RepoEntry};
+use lanternfish_core::{GitRepo, Manifest, RefEntry, RepoEntry, TreeEntry};
 
 pub use model::{
     BasisFact, BuildSystem, Confidence, Constraint, Coordinate, DepSource, Dependency, DiagCode,
@@ -144,6 +144,18 @@ fn own_locks(files: &[SourceFile], out: &mut ParseOutput) {
         .collect();
     unread.sort_by(|a, b| a.path.cmp(&b.path));
     out.locks.extend(unread);
+}
+
+/// See [`ParseInput::unread`].
+fn unread_of<'p>(
+    group: ParserGroup,
+    entries: &[TreeEntry],
+    given: impl IntoIterator<Item = &'p str>,
+) -> Vec<String> {
+    match group {
+        ParserGroup::GoCargo => parser::unread_manifests(entries, given),
+        _ => Vec::new(),
+    }
 }
 
 /// Move the graphs of a parser group's output into the database. Without a
@@ -250,6 +262,7 @@ pub(crate) fn snapshot_from_files(snapshot: &SnapshotId, spec: &[(&str, &str)]) 
         let mut out = parser.parse(&ParseInput {
             snapshot,
             files: &files,
+            unread: &[],
             gitlinks: &[],
             superproject_url: "https://example.test/x.git",
             limits: &limits,
@@ -467,9 +480,11 @@ fn extract_fresh(
     let mut files_read = BTreeMap::new();
     for (parser, files) in parsers.iter().zip(per_parser) {
         files_read.insert(parser.group(), files.len());
+        let unread = unread_of(parser.group(), &entries, files.iter().map(|f| &f.path[..]));
         let mut out = parser.parse(&ParseInput {
             snapshot: &snapshot,
             files: &files,
+            unread: &unread,
             gitlinks: &links,
             superproject_url: &repo.clone_url,
             limits,
@@ -553,6 +568,7 @@ fn group_key(
     repo: &str,
     group: ParserGroup,
     files: &[&parser::Selected],
+    unread: &[String],
     links: &[Gitlink],
 ) -> String {
     let mut k = format!("{repo}\0{group:?}");
@@ -567,6 +583,11 @@ fn group_key(
         } else {
             'm'
         });
+    }
+    k.push_str("\0unread");
+    for path in unread {
+        k.push('\0');
+        k.push_str(path);
     }
     k.push_str("\0links");
     for l in links {
@@ -688,7 +709,8 @@ fn extract_cached(
         let files = &kept[pi];
         files_read.insert(parser.group(), files.len());
         cache.stats.naive_group_parses += 1;
-        let key = group_key(&repo.repo_id, parser.group(), files, &links);
+        let unread = unread_of(parser.group(), &entries, files.iter().map(|f| &f.path[..]));
+        let key = group_key(&repo.repo_id, parser.group(), files, &unread, &links);
         let jvm = parser.group() == ParserGroup::Jvm;
         let fkey = jvm.then(|| {
             let mut k = key.clone();
@@ -796,6 +818,7 @@ fn extract_cached(
         let mut out = parser.parse(&ParseInput {
             snapshot: &snapshot,
             files: &sources,
+            unread: &unread,
             gitlinks: &links,
             superproject_url: &repo.clone_url,
             limits,

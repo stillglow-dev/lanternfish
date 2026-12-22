@@ -34,6 +34,7 @@ fn run_with(parser: &dyn EcosystemParser, repo: &str, spec: &[(&str, &str)]) -> 
     parser.parse(&ParseInput {
         snapshot: &s,
         files: &fs,
+        unread: &[],
         gitlinks: &[],
         superproject_url: "",
         limits: &Limits::DEFAULT,
@@ -117,6 +118,7 @@ fn assert_robust(spec: &[(&str, &str)]) {
         let out = JvmParser.parse(&ParseInput {
             snapshot: &sn,
             files: &fs,
+            unread: &[],
             gitlinks: &[],
             superproject_url: "",
             limits: &Limits::DEFAULT,
@@ -1383,6 +1385,7 @@ fn caps_limit_facts_per_file() {
     let out = JvmParser.parse(&ParseInput {
         snapshot: &s,
         files: &fs,
+        unread: &[],
         gitlinks: &[],
         superproject_url: "",
         limits: &limits,
@@ -1458,6 +1461,7 @@ fn t0_report() {
         let out = parser.parse(&ParseInput {
             snapshot: s,
             files: fs,
+            unread: &[],
             gitlinks: &[],
             superproject_url: "",
             limits: &limits,

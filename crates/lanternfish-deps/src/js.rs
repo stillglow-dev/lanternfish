@@ -2393,6 +2393,7 @@ mod tests {
         JsParser.parse(&ParseInput {
             snapshot: &snap,
             files,
+            unread: &[],
             gitlinks: &[],
             superproject_url: "",
             limits,

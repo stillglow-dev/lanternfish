@@ -172,6 +172,10 @@ pub struct ParseInput<'a> {
     pub snapshot: &'a SnapshotId,
     /// The group's requested files that passed the caps, in tree order.
     pub files: &'a [SourceFile],
+    /// The paths of manifests that are in the tree and not in `files`, where
+    /// one that is missing changes what the others mean
+    /// ([`unread_manifests`]).
+    pub unread: &'a [String],
     /// Every gitlink of the snapshot (for submodule edges).
     pub gitlinks: &'a [Gitlink],
     /// The superproject's clone URL (the manifest's `clone_url`): the base
@@ -179,6 +183,24 @@ pub struct ParseInput<'a> {
     pub superproject_url: &'a str,
     /// Resource caps.
     pub limits: &'a Limits,
+}
+
+/// The `Cargo.toml` files of a tree that are not among those given to a
+/// parser: too large, past a budget, not in the mirror, or a link. Cargo
+/// reads them all the same, and one can be the workspace of the packages
+/// below it.
+pub fn unread_manifests<'p>(
+    entries: &[TreeEntry],
+    given: impl IntoIterator<Item = &'p str>,
+) -> Vec<String> {
+    let given: HashSet<&str> = given.into_iter().collect();
+    entries
+        .iter()
+        .filter(|e| e.mode != EntryMode::Gitlink)
+        .filter_map(|e| e.path_str())
+        .filter(|p| basename(p) == "Cargo.toml" && !given.contains(p))
+        .map(str::to_string)
+        .collect()
 }
 
 /// The gitlink entries of a tree listing (UTF-8 paths only).

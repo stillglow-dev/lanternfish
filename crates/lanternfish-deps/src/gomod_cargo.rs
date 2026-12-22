@@ -98,7 +98,7 @@ impl EcosystemParser for GoCargoParser {
             }
         }
         go::assemble(&mut cx, &go_files);
-        cargo::assemble(&mut cx, &cargo_tomls, &cargo_locks, input.files);
+        cargo::assemble(&mut cx, &cargo_tomls, &cargo_locks, input);
         let mut out = cx.finish();
         crate::published::annotate(input, &mut out);
         out
@@ -1029,7 +1029,8 @@ mod cargo {
     enum Belongs {
         #[default]
         Known,
-        /// Cargo on another system can find another root, or none.
+        /// Cargo can find another root, or none: on another system, or
+        /// because it can read a manifest that we cannot.
         Unclear,
         /// It is said to be in a workspace that is not there. Cargo does not
         /// build it.
@@ -1201,6 +1202,16 @@ mod cargo {
         (!elsewhere && !parts.contains(&"..")).then(|| parts.join("/"))
     }
 
+    /// Where a package says that its workspace is.
+    #[derive(Debug, Clone, Copy)]
+    enum Pointer {
+        To(usize),
+        /// In this folder, whose manifest could not be read.
+        Unread(usize),
+        /// Where there is none.
+        Nowhere,
+    }
+
     /// The manifests of a snapshot and how they lie to each other.
     struct Layout<'f> {
         /// The folders that have a manifest, read or not.
@@ -1216,9 +1227,8 @@ mod cargo {
         folder_of: Vec<usize>,
         /// `members` and `exclude` of each manifest that is a workspace.
         sets: Vec<Option<WsSets>>,
-        /// Where `package.workspace` of each manifest leads, if it has one:
-        /// to a workspace, or to nothing.
-        pointers: Vec<Option<Option<usize>>>,
+        /// Where `package.workspace` of each manifest leads, if it has one.
+        pointers: Vec<Option<Pointer>>,
         /// The folders that have a lockfile.
         locks: HashSet<&'f str>,
     }
@@ -1231,9 +1241,11 @@ mod cargo {
     }
 
     impl<'f> Layout<'f> {
-        fn of(mans: &[Man<'f>], files: &'f [SourceFile]) -> Self {
-            let manifests = files.iter().filter(|f| basename(&f.path) == "Cargo.toml");
-            let folders = Folders::new(manifests.map(|f| dirname(&f.path)));
+        fn of(mans: &[Man<'f>], input: &ParseInput<'f>) -> Self {
+            let (files, unread) = (input.files, input.unread);
+            let paths = files.iter().map(|f| &f.path).chain(unread);
+            let manifests = paths.filter(|p| basename(p) == "Cargo.toml");
+            let folders = Folders::new(manifests.map(|p| dirname(p)));
             let mut man_in = vec![None; folders.len()];
             let folder_of: Vec<usize> = mans
                 .iter()
@@ -1251,8 +1263,14 @@ mod cargo {
                 mans.iter().enumerate().map(|(i, m)| (m.dir, i)).collect();
             let pointer = |m: &Man<'_>| {
                 let to = m.package?.str("workspace")?;
-                let root = join_rel(m.dir, to).and_then(|dir| by_dir.get(dir.as_str()).copied());
-                Some(root.filter(|&r| mans[r].workspace.is_some()))
+                let Some(dir) = join_rel(m.dir, to) else {
+                    return Some(Pointer::Nowhere);
+                };
+                Some(match (by_dir.get(dir.as_str()), folders.find(&dir)) {
+                    (Some(&r), _) if mans[r].workspace.is_some() => Pointer::To(r),
+                    (None, Some(folder)) => Pointer::Unread(folder),
+                    _ => Pointer::Nowhere,
+                })
             };
             Layout {
                 pointers: mans.iter().map(pointer).collect(),
@@ -1274,8 +1292,9 @@ mod cargo {
 
         /// The workspace that Cargo finds for manifest `i`.
         fn find(&self, mans: &[Man<'f>], i: usize) -> Found<'f> {
-            // The folders of the workspaces that it can be in on one system
-            // and not on another, the nearest first.
+            // The folders of the workspaces that it can be in, but that is
+            // not sure: it depends on the system, or the manifest there could
+            // not be read. The nearest first.
             let mut in_doubt: Vec<usize> = Vec::new();
             let (root, mut belongs) = self.find_root(mans, i, &mut in_doubt);
             let mut lock_dir = mans[root.unwrap_or(i)].dir;
@@ -1308,14 +1327,18 @@ mod cargo {
                 return (Some(i), Belongs::Known);
             }
             // `package.workspace` decides, also for the packages below.
-            let to = |root: Option<usize>, in_doubt: &mut Vec<usize>| match root {
-                Some(r) => {
+            let to = |pointer: Pointer, in_doubt: &mut Vec<usize>| match pointer {
+                Pointer::To(r) => {
                     if self.sets[r].as_ref().is_some_and(|ws| ws.unclear) {
                         in_doubt.push(self.folder_of[r]);
                     }
                     (Some(r), Belongs::Known)
                 }
-                None => (None, Belongs::Nowhere),
+                Pointer::Unread(folder) => {
+                    in_doubt.push(folder);
+                    (None, Belongs::Known)
+                }
+                Pointer::Nowhere => (None, Belongs::Nowhere),
             };
             if let (None, Some(root)) = (own, self.pointers[i]) {
                 return to(root, in_doubt);
@@ -1328,9 +1351,15 @@ mod cargo {
                 #[cfg(test)]
                 globs::STEPS.with(|n| n.set(n.get() + 1));
                 next = self.folders.above(above);
-                let Some(r) = self.man_in[above].filter(|&r| mans[r].module.is_some()) else {
+                let Some(r) = self.man_in[above] else {
+                    // It is there and could not be read. Cargo can find a
+                    // workspace in it that owns the package.
+                    in_doubt.push(above);
                     continue;
                 };
+                if mans[r].module.is_none() {
+                    continue;
+                }
                 if let Some(ws) = &self.sets[r] {
                     // The nearest ancestor workspace owns the package unless
                     // it excludes it; then the next one may. A package below
@@ -1397,7 +1426,7 @@ mod cargo {
         cx: &mut Cx<'_>,
         tomls: &[(&SourceFile, Table)],
         locks: &[(&SourceFile, Table)],
-        files: &[SourceFile],
+        input: &ParseInput<'_>,
     ) {
         let mut mans: Vec<Man<'_>> = Vec::with_capacity(tomls.len());
         for (f, t) in tomls {
@@ -1452,7 +1481,7 @@ mod cargo {
             .filter(|(_, m)| m.module.is_some())
             .map(|(i, m)| (m.dir, i))
             .collect();
-        let layout = Layout::of(&mans, files);
+        let layout = Layout::of(&mans, input);
         for i in 0..mans.len() {
             let found = layout.find(&mans, i);
             mans[i].root = found.root;
@@ -1642,7 +1671,7 @@ mod cargo {
             let of = covered.get(dirname(&f.path)).map_or(&[][..], Vec::as_slice);
             lockfile(cx, &mans, of, &declared, f, t);
         }
-        join_locks(cx, &mans, &layout, files);
+        join_locks(cx, &mans, &layout, input.files);
     }
 
     /// The scope of each crate that a module declares, the strongest one, to
@@ -3065,6 +3094,7 @@ mod tests {
         GoCargoParser.parse(&ParseInput {
             snapshot: &snap,
             files,
+            unread: &[],
             gitlinks: &[],
             superproject_url: "",
             limits,

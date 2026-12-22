@@ -1312,6 +1312,7 @@ fn a_manifest_with_too_many_facts_is_not_read_in_full() {
         let out = parser.parse(&ParseInput {
             snapshot: &snapshot,
             files: &files,
+            unread: &[],
             gitlinks: &[],
             superproject_url: "https://example.test/x.git",
             limits: &Limits {
