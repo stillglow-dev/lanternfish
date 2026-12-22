@@ -47,6 +47,7 @@ cargo() {
   case "$1 $2" in
     "nextest --version") echo 'cargo-nextest 0.9.152' ;;
     "nextest run")
+      umask >"$LF_GATE_DIR/test-umask"
       echo '    Starting 8 tests across 2 binaries'
       echo '        PASS [   0.010s] ( 1/8) toy first'
       if [ "$SCENARIO" = partial ]; then
@@ -87,10 +88,17 @@ assert_line() {
   fi
 }
 
+# Ubuntu's default: group-writable temp directories, which the product under
+# test refuses.
+umask 0002
+
 export SCENARIO=partial
 if run_gate; then echo 'interrupted test step passed' >&2; exit 1; fi
 assert_line 'GATE FAIL'
 assert_line 'nextest stopped before its summary (2 of 8 tests finished); doctests: 1 passed, 0 failed, 0 ignored'
+test "$(cat "$LF_GATE_DIR/test-umask")" = 0022 ||
+  { echo "tests ran under umask $(cat "$LF_GATE_DIR/test-umask"), wanted 0022" >&2; exit 1; }
+echo 'ok   the tests run under umask 022, whatever the caller has'
 echo 'ok   an interrupted nextest run reports its observed progress alongside doctests'
 
 SCENARIO=partial_listing
