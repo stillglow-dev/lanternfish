@@ -205,10 +205,13 @@ impl<'t> Reader<'t, '_> {
         self.draft.losses.lose_edges(LockReason::LinesSkipped);
     }
 
-    /// Whether a text can be a version. An address is none: it can hold
-    /// credentials.
+    /// Whether a text can be a version. An address or a path is none: it can
+    /// hold credentials.
     fn is_version(&self, v: &str) -> bool {
-        !v.is_empty() && v.len() <= self.caps.version_bytes && !v.contains([':', '/', '@'])
+        !v.is_empty()
+            && v.len() <= self.caps.version_bytes
+            && v.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'+'))
     }
 
     /// Add an entry and put it in its folder.

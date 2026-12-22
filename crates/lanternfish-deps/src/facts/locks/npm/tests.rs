@@ -527,6 +527,35 @@ fn a_broken_entry_is_skipped_and_said() {
 }
 
 #[test]
+fn text_that_is_no_version_is_not_kept() {
+    for version in [
+        "tok secret",
+        "..\\\\home\\\\secret",
+        "1.0\\u0000",
+        "1.0\\n",
+        "secret=1",
+        "1_0",
+    ] {
+        for text in [
+            v3(&[
+                r#""":{}"#,
+                &format!(r#""node_modules/a":{{"version":"{version}"}}"#),
+            ]),
+            v1(&[&format!(r#""a":{{"version":"{version}"}}"#)]),
+            v1(&[&format!(r#""a":{{"version":"npm:b@{version}"}}"#)]),
+        ] {
+            let g = read_text(&text);
+            assert_eq!(reasons(&g), both(LockReason::LinesSkipped), "{text}");
+            assert_eq!(g.skipped, 1, "{text}");
+        }
+    }
+    for version in ["1.0.0-beta.1+build.5", "0.0.0-2020-x", "1.0"] {
+        let g = read_text(&v1(&[&format!(r#""a":{{"version":"{version}"}}"#)]));
+        assert_eq!(entry_lines(&g), [format!("a@{version}:2")]);
+    }
+}
+
+#[test]
 fn an_edge_to_a_skipped_entry_does_not_go_to_another_one() {
     let key = format!("{}/x", "d".repeat(4096 - 2));
     let below = format!(r#""{key}/node_modules/a":{{"version":"2.0.0"}}"#);
