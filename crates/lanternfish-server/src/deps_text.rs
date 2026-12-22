@@ -657,7 +657,7 @@ pub fn union_text(tc: &Value) -> String {
     let shown = rows(&tc["rows"]);
     for r in shown {
         out.push(format!(
-            "{} {} [{}] {}",
+            "{} {} [{}] {}{}",
             if r["repo_in_graph"] == Value::Bool(true) {
                 "ALSO"
             } else {
@@ -665,7 +665,12 @@ pub fn union_text(tc: &Value) -> String {
             },
             s(r, "first_evidence"),
             s(r, "file_class"),
-            s(r, "line").trim()
+            s(r, "line").trim(),
+            if r["text_lossy"] == Value::Bool(true) {
+                crate::meta::LOSSY_MARK
+            } else {
+                ""
+            }
         ));
     }
     let total = n(tc, "total_files") as usize;

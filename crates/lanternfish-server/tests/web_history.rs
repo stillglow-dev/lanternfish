@@ -1240,7 +1240,7 @@ fn every_read_field_is_shown_or_listed() {
         json!({"repo": "repoA", "ref": "refs/heads/refA", "path": "pathA",
         "indexed_commit": "tipA", "total_lines": 111, "start_line": 3, "end_line": 3,
         "lines": [{"line": 3, "commit": "commitB", "orig_line": 112, "orig_path": "opathA",
-                   "text": "textA", "cut": true}],
+                   "text": "textA", "cut": true, "text_lossy": true}],
         "commits": {"commitB": bc}}),
     );
     let render_bl = |v: &Value| render_blame(&bp, Outcome::Ok(v), 500, &a, None);
@@ -1812,7 +1812,7 @@ fn full_commit() -> Value {
         "changes": [
             {"path": "pathA", "status": "modified", "kind": "file", "old_mode": "100644",
              "new_mode": "100755", "old_blob": hex('4'), "new_blob": hex('5'),
-             "patch": "@@ -1 +1 @@\n-a\n+b", "cut_lines": 108, "cut_line_bytes": 109},
+             "patch": "@@ -1 +1 @@\n-a\n+b", "cut_lines": 108, "cut_line_bytes": 109, "text_lossy": true},
             {"path": "pathB", "status": "added", "kind": "file", "new_mode": "100644",
              "new_blob": hex('6'), "reason": "binary"}],
         "cursor": "curA"}),
