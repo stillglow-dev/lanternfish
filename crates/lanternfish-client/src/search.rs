@@ -666,8 +666,8 @@ impl Plan {
 /// How one exchange ended.
 enum Got {
     Page(Value),
-    /// Already reported; exit with this code.
-    Exit(i32),
+    /// The exchange failed: what to say (display-safe), then exit 2.
+    Failed(String),
     /// `409 snapshot_expired`.
     Expired,
     /// `422 incomplete` (R92): the server's `[serve.tools] on_incomplete`
@@ -706,18 +706,14 @@ fn exchange(
         let r = match r {
             Ok(r) => r,
             Err(e) => {
-                say(sys, &esc.text(&format!("{server}: {e}")));
-                return Got::Exit(EXIT_ERROR);
+                return Got::Failed(esc.text(&format!("{server}: {e}")));
             }
         };
         match r.status {
             200 => {
                 return match serde_json::from_slice::<Value>(&r.body) {
                     Ok(v) if v.is_object() => Got::Page(v),
-                    _ => {
-                        say(sys, "the server's answer is not a JSON object");
-                        Got::Exit(EXIT_ERROR)
-                    }
+                    _ => Got::Failed("the server's answer is not a JSON object".into()),
                 };
             }
             401 => {
@@ -732,9 +728,7 @@ fn exchange(
                         continue;
                     }
                 }
-                let m = auth::refused_message(401, &auth.token, &auth.source);
-                say(sys, &m);
-                return Got::Exit(EXIT_ERROR);
+                return Got::Failed(auth::refused_message(401, &auth.token, &auth.source));
             }
             429 if retries < MAX_RETRIES => {
                 retries += 1;
@@ -764,21 +758,19 @@ fn exchange(
             return Got::Refused(v["error"].clone());
         }
         if code.is_empty() {
-            say(sys, &format!("HTTP {} from the server", r.status));
-        } else {
-            let mut m = code.to_string();
-            if let Some(d) = v["error"]["detail"].as_str() {
-                m.push_str(": ");
-                m.push_str(d);
-            }
-            if let Some(h) = v["error"]["hint"].as_str() {
-                m.push_str(" (");
-                m.push_str(h);
-                m.push(')');
-            }
-            say(sys, &esc.text(&m));
+            return Got::Failed(format!("HTTP {} from the server", r.status));
         }
-        return Got::Exit(EXIT_ERROR);
+        let mut m = code.to_string();
+        if let Some(d) = v["error"]["detail"].as_str() {
+            m.push_str(": ");
+            m.push_str(d);
+        }
+        if let Some(h) = v["error"]["hint"].as_str() {
+            m.push_str(" (");
+            m.push_str(h);
+            m.push(')');
+        }
+        return Got::Failed(esc.text(&m));
     }
 }
 
@@ -1225,6 +1217,20 @@ fn named_unsearched<'a>(requested: &BTreeSet<&'a str>, skipped: &[Value]) -> Vec
         .collect()
 }
 
+/// The notes on the pages `printer` printed, and on the query (`last`: the
+/// last page of leg A). `-q` prints nothing and says nothing.
+fn say_notes(sys: &mut dyn Sys, plan: &Plan, printer: &Printer, last: &Value) {
+    let esc = Escaper::for_stderr(sys.err_is_tty());
+    for n in printer.notes() {
+        say(sys, &n);
+    }
+    if !plan.quiet
+        && let Some(n) = last["query_note"].as_str()
+    {
+        say(sys, &esc.text(&format!("note: {n}")));
+    }
+}
+
 /// Run the plan.
 pub(crate) fn execute(
     sys: &mut dyn Sys,
@@ -1270,6 +1276,14 @@ pub(crate) fn execute(
         .flatten()
         .filter_map(Value::as_str)
         .collect();
+    // Before a failure on a later page: what is on stdout already (rows
+    // streamed to a pipe) still gets its notes. A terminal's rows were held
+    // and are not printed, so there is nothing to note.
+    let owed = |sys: &mut dyn Sys, printer: &Printer, last: &Value, streamed: bool| {
+        if streamed {
+            say_notes(sys, plan, printer, last);
+        }
+    };
     let mut restarted = false;
     'attempt: loop {
         let mut printer = plan.printer.clone();
@@ -1311,8 +1325,13 @@ pub(crate) fn execute(
                 }
                 let mut page = match exchange(sys, t, &url, &body, &mut auth, server) {
                     Got::Page(p) => p,
-                    Got::Exit(code) => return code,
+                    Got::Failed(m) => {
+                        owed(sys, &printer, &last, streamed);
+                        say(sys, &m);
+                        return EXIT_ERROR;
+                    }
                     Got::Refused(e) => {
+                        owed(sys, &printer, &last, streamed);
                         refused(sys, &e, plan.why);
                         return EXIT_INCOMPLETE;
                     }
@@ -1328,6 +1347,7 @@ pub(crate) fn execute(
                             restarted = true;
                             continue 'attempt;
                         }
+                        owed(sys, &printer, &last, streamed);
                         say(
                             sys,
                             "the index moved on while paging (snapshot_expired); output above is from an older state; run again",
@@ -1341,6 +1361,7 @@ pub(crate) fn execute(
                 match &first {
                     None => first = Some(state),
                     Some(f) if *f != state => {
+                        owed(sys, &printer, &last, streamed);
                         say(sys, "pages came from two index states; run again");
                         return EXIT_ERROR;
                     }
@@ -1350,6 +1371,7 @@ pub(crate) fn execute(
                     pin = page["snapshot"].as_str().map(|s| json!(s));
                 }
                 if !rows_ok(&page, plan.mode == Mode::RepoCounts) {
+                    owed(sys, &printer, &last, streamed);
                     say(
                         sys,
                         "the server sent a malformed answer (results missing or not rows); nothing more is printed",
@@ -1357,6 +1379,7 @@ pub(crate) fn execute(
                     return EXIT_ERROR;
                 }
                 if !spans_ok(&page) {
+                    owed(sys, &printer, &last, streamed);
                     say(
                         sys,
                         "the server sent malformed spans (outside their line); nothing more is printed",
@@ -1628,14 +1651,7 @@ pub(crate) fn execute(
                 );
             }
         }
-        for n in printer.notes() {
-            say(sys, &n);
-        }
-        if !plan.quiet
-            && let Some(n) = last["query_note"].as_str()
-        {
-            say(sys, &esc.text(&format!("note: {n}")));
-        }
+        say_notes(sys, plan, &printer, &last);
         // R114 stage B (design decision O-3): files left out for size or
         // by the operator's configuration get one note per ref, and a
         // generation without counts one note; neither changes the exit
