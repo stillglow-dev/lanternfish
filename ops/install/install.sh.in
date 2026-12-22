@@ -279,7 +279,7 @@ EOF
   # The rule for all of it: what this run is about to do is noted before
   # the act, and that it is over only after the act (and after what is to
   # be said of it), so that a signal in between finds it.
-  lf_tmp='' lf_stages='' lf_stage=''
+  lf_tmp='' lf_stages='' lf_stage='' lf_new=''
   lf_phase=prepare lf_placed=''
   lf_btag='' lf_probe='' lf_in_build=0 lf_built=0 lf_iid='' lf_gone='' lf_after=''
   lf_base_before='' lf_pulling=0 lf_sig='' lf_bg_left=0
@@ -1692,6 +1692,8 @@ lf_cleanup() {
   fi
   lf_dk_cap=''
   rm -rf "$lf_tmp"
+  # (the temporary copy of a link, of current or of the wrapper)
+  [ -z "${lf_new:-}" ] || rm -f "$lf_new"
   # (lf_stage: made, and perhaps not in lf_stages yet)
   for lf_s in $lf_stages ${lf_stage:-}; do
     rm -rf "$lf_s"
@@ -1700,18 +1702,20 @@ lf_cleanup() {
 
 # A link $2 -> $1, placed by one rename.
 lf_place_link() {
-  rm -f "${2%/*}/.${2##*/}.lanternfish-new"
-  ln -s "$1" "${2%/*}/.${2##*/}.lanternfish-new" || lf_die "could not create a link in ${2%/*}"
+  lf_new=${2%/*}/.${2##*/}.lanternfish-new
+  rm -f "$lf_new"
+  ln -s "$1" "$lf_new" || lf_die "could not create a link in ${2%/*}"
   lf_intend link "$2"
-  mv -f "${2%/*}/.${2##*/}.lanternfish-new" "$2" || lf_die "could not place the link $2"
+  mv -f "$lf_new" "$2" || lf_die "could not place the link $2"
   lf_say "linked        $2 -> $1"
 }
 
 # A plain file, not a link: mv onto a link to a directory would move
 # into that directory instead of replacing the link.
 lf_put_current() {
-  rm -f "$1/.current.new"
-  printf '%s\n' "$LF_VERSION" >"$1/.current.new" && mv -f "$1/.current.new" "$1/current" ||
+  lf_new=$1/.current.new
+  rm -f "$lf_new"
+  printf '%s\n' "$LF_VERSION" >"$lf_new" && mv -f "$lf_new" "$1/current" ||
     lf_die "could not record the current version in $1"
 }
 

@@ -2241,6 +2241,15 @@ b"
       "$([ "$rc" = 143 ] && [ -z "$(ls -A "$TMP/t")" ] && [ -z "$(find "$H" -name '.staging.*')" ]; echo $?)"
     rm -rf "$TMP/t"/lanternfish-*
   done
+  # the same just after a temporary copy of a link or of the wrapper is made
+  for x in 'ln -s "$1" "' '} >"$lf_new" ||'; do
+    awk -v k="$x" '{ print } index($0, k) { c++; print "kill -TERM \"$$\"" } END { exit c != 1 }' "$TMP/s/good.sh" >"$TMP/s/copy.sh" && rc=0 || rc=$?
+    truth "[$SH] (the script that stops itself is made: $x)" "$rc"
+    bgi copy alone
+    wait "$n" && rc=0 || rc=$?
+    truth "[$SH] TERM just after $x...: exit $rc (wanted 143), and the copy is removed" \
+      "$([ "$rc" = 143 ] && [ -d "$H/.local/bin" ] && [ -z "$(find "$H/.local" -name '.*.lanternfish-new')" ]; echo $?)"
+  done
   # --- the output is gone when the signal comes: the cleanup is done all
   # the same, and the exit status is the signal's. KIND SIG: pipe (its
   # reader has ended, as tee does at a Ctrl-C), full (a full disk; where
