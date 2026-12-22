@@ -970,3 +970,57 @@ fn the_build_command_excludes_and_records_the_globs() {
     }
     assert!(!build(&["src/{a"]).status.success(), "an invalid glob");
 }
+
+/// A build that fails takes its unfinished file with it. The graph that is
+/// served stays as it is.
+#[test]
+fn a_failed_build_leaves_the_served_graph_and_nothing_else() {
+    let mut repo = Repo::new("failed");
+    repo.pin("refs/heads/main", &[("package.json", PKG)]);
+    let mut broken = repo.manifest();
+    broken.repos[0].mirror_path = repo.root.join("missing.git");
+    let manifest = repo.root.join("m.json");
+    std::fs::write(&manifest, serde_json::to_vec(&broken).unwrap()).unwrap();
+    let dir = repo.root.join("out");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("g.db"), "served").unwrap();
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_lanternfish-deps"))
+        .args(["build", "--manifest"])
+        .arg(&manifest)
+        .arg("--out")
+        .arg(dir.join("g.db"))
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    let left: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["g.db"]);
+    assert_eq!(std::fs::read(dir.join("g.db")).unwrap(), b"served");
+}
+
+/// Two builds to one place: the second takes the name of the temporary file.
+/// The first must neither delete that file nor put it in service.
+#[test]
+fn a_build_leaves_the_unfinished_file_of_another_alone() {
+    let mut repo = Repo::new("twobuilds");
+    repo.pin("refs/heads/main", &[("package.json", PKG)]);
+    let path = repo.root.join("g.db");
+    let tmp = repo.root.join("g.db.tmp");
+    let failed = GraphWriter::create(&path).unwrap();
+    let mut late = GraphWriter::create(&path).unwrap();
+    let mut corpus = repo
+        .extract(&[&Stub::default()], &opts(), &mut late)
+        .unwrap();
+    let resolved = resolve::resolve(&mut corpus);
+    let last = GraphWriter::create(&path).unwrap();
+    drop(failed);
+    assert!(tmp.exists());
+    let err = late.finish(&corpus, &resolved, &[], None).unwrap_err();
+    assert!(format!("{err:#}").contains("another build"), "{err:#}");
+    assert!(tmp.exists());
+    assert!(!path.exists());
+    drop(last);
+    assert!(!tmp.exists());
+}

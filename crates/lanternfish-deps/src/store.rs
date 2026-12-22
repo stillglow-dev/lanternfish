@@ -7,6 +7,8 @@
 //! source): the same name can appear under two scopes or two versions); the
 //! query layer folds them.
 
+use std::fs::File;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -246,22 +248,85 @@ pub fn write_with(
 /// [`crate::extract_corpus_into`]) and never pile up in memory.
 #[derive(Debug)]
 pub struct GraphWriter {
+    // Closed before `file` goes, which may delete what it has open.
     conn: Connection,
     locks: LockStore,
-    /// The temporary file and the name it gets; `None` for a scratch
-    /// database.
-    files: Option<(PathBuf, PathBuf)>,
+    /// `None` for a scratch database.
+    file: Option<Unfinished>,
+}
+
+/// The temporary file of a [`GraphWriter`]. It is deleted when the writer
+/// goes without having finished.
+#[derive(Debug)]
+struct Unfinished {
+    /// Held open so that no other file can get its inode number.
+    made: File,
+    tmp: PathBuf,
+    path: PathBuf,
+}
+
+impl Unfinished {
+    fn create(path: &Path) -> Result<Self> {
+        let tmp = path.with_extension("db.tmp");
+        // What a build that was killed has left.
+        if let Err(e) = std::fs::remove_file(&tmp)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(e).with_context(|| format!("remove {}", tmp.display()));
+        }
+        let made = File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .open(&tmp)
+            .with_context(|| format!("create {}", tmp.display()))?;
+        Ok(Unfinished {
+            made,
+            tmp,
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// Whether the temporary name still means the file made here. Another
+    /// build to the same place takes the name for its own.
+    fn is_ours(&self) -> bool {
+        match (self.made.metadata(), std::fs::symlink_metadata(&self.tmp)) {
+            (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+            _ => false,
+        }
+    }
+
+    /// Move the file into place. After that the temporary name is free, and
+    /// dropping `self` deletes nothing.
+    fn publish(self) -> Result<()> {
+        let (tmp, path) = (&self.tmp, &self.path);
+        anyhow::ensure!(
+            self.is_ours(),
+            "another build has replaced {}; {} is unchanged",
+            tmp.display(),
+            path.display()
+        );
+        std::fs::rename(tmp, path)
+            .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if self.is_ours() {
+            let _ = std::fs::remove_file(&self.tmp);
+        }
+    }
 }
 
 impl GraphWriter {
-    /// Start a database that [`GraphWriter::finish`] moves to `path`.
+    /// Start a database that [`GraphWriter::finish`] moves to `path`. A
+    /// writer that is dropped before that deletes it.
     pub fn create(path: &Path) -> Result<Self> {
-        let tmp = path.with_extension("db.tmp");
-        if tmp.exists() {
-            std::fs::remove_file(&tmp).with_context(|| format!("remove {}", tmp.display()))?;
-        }
-        let conn = Connection::open(&tmp).with_context(|| format!("create {}", tmp.display()))?;
-        Self::start(conn, Some((tmp, path.to_path_buf())))
+        let file = Unfinished::create(path)?;
+        let conn =
+            Connection::open(&file.tmp).with_context(|| format!("open {}", file.tmp.display()))?;
+        Self::start(conn, Some(file))
     }
 
     /// A database that is thrown away, for a caller that needs a corpus and
@@ -273,13 +338,13 @@ impl GraphWriter {
         )
     }
 
-    fn start(conn: Connection, files: Option<(PathBuf, PathBuf)>) -> Result<Self> {
+    fn start(conn: Connection, file: Option<Unfinished>) -> Result<Self> {
         create_schema(&conn)?;
         conn.execute_batch("BEGIN")?;
         Ok(GraphWriter {
             conn,
             locks: LockStore::default(),
-            files,
+            file,
         })
     }
 
@@ -303,11 +368,7 @@ impl GraphWriter {
             crate::facts::pins::write(&self.conn, p).context("write submodule pins")?;
         }
         drop(self.conn);
-        if let Some((tmp, path)) = self.files {
-            std::fs::rename(&tmp, &path)
-                .with_context(|| format!("rename {} -> {}", tmp.display(), path.display()))?;
-        }
-        Ok(())
+        self.file.map_or(Ok(()), Unfinished::publish)
     }
 }
 
