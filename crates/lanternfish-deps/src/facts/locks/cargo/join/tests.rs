@@ -7,7 +7,7 @@ const STALE: &str = "partial stale_lockfile";
 const NO_ENTRY: &str = "not_read stale_lockfile";
 const NOT_COMPARED: &str = "partial declaration_not_compared";
 
-const INDEX: &str = "registry+https://registry.example/index";
+const INDEX: &str = "registry+https://github.com/rust-lang/crates.io-index";
 
 /// `name version source`, and what it depends on.
 type Package<'p> = (&'p str, &'p [&'p str]);
@@ -384,6 +384,56 @@ fn a_source_that_changed_its_kind_is_stale() {
 }
 
 #[test]
+fn a_registry_that_plainly_differs_is_stale() {
+    let crates_io = registry("a 1.2.0");
+    let sparse = "a 1.2.0 sparse+https://index.crates.io/";
+    let corp = "a 1.2.0 registry+https://corp.example/index";
+    let corp_sparse = "a 1.2.0 sparse+https://corp.example/index/";
+    let at = |url: &str| format!("{{ version = \"1\", registry-index = \"{url}\" }}");
+    let named = |name: &str| format!("{{ version = \"1\", registry = \"{name}\" }}");
+    for (spec, locked, want) in [
+        ("\"1\"".to_string(), &crates_io[..], "read"),
+        ("\"1\"".to_string(), sparse, "read"),
+        ("\"1\"".to_string(), corp, STALE),
+        (named("crates-io"), &crates_io, "read"),
+        (named("crates-io"), corp, STALE),
+        (named("corp"), &crates_io, STALE),
+        (named("corp"), sparse, STALE),
+        // The file does not say what the name stands for.
+        (named("corp"), corp, "read"),
+        (named("corp"), corp_sparse, "read"),
+        (at("https://corp.example/index"), corp, "read"),
+        (at("https://corp.example/index/"), corp, "read"),
+        (at("https://corp.example/other"), corp, STALE),
+        (at("https://corp.example/index"), corp_sparse, STALE),
+        (
+            at("sparse+https://corp.example/index/"),
+            corp_sparse,
+            "read",
+        ),
+        (at("https://corp.example/index"), &crates_io, STALE),
+        (
+            at("https://github.com/rust-lang/crates.io-index"),
+            &crates_io,
+            "read",
+        ),
+        (
+            "{ version = \"1\", registry = 7 }".into(),
+            &crates_io,
+            NOT_COMPARED,
+        ),
+        (
+            "{ version = \"1\", registry-index = 7 }".into(),
+            &crates_io,
+            NOT_COMPARED,
+        ),
+    ] {
+        let got = state(&format!("a = {spec}"), &[locked]);
+        assert_eq!(got, want, "{spec} with {locked}");
+    }
+}
+
+#[test]
 fn a_git_source_is_compared_as_cargo_does() {
     for (spec, source, want) in [
         (
@@ -696,7 +746,7 @@ fn without_edges_nothing_is_compared() {
                 name: "a",
                 wants: Wants::Crate {
                     range: Some("1"),
-                    from: Some(From::Registry),
+                    from: Some(From::Registry(Index::CratesIo)),
                 },
             }],
         };

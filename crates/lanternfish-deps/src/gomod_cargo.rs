@@ -1029,6 +1029,8 @@ mod cargo {
         tag: Option<&'t str>,
         rev: Option<&'t str>,
         package: Option<&'t str>,
+        registry: Option<&'t str>,
+        registry_index: Option<&'t str>,
         optional: bool,
         workspace: bool,
     }
@@ -1047,6 +1049,8 @@ mod cargo {
                 tag: t.str("tag"),
                 rev: t.str("rev"),
                 package: t.str("package"),
+                registry: t.str("registry"),
+                registry_index: t.str("registry-index"),
                 optional: t.bool("optional").unwrap_or(false),
                 workspace: t.bool("workspace").unwrap_or(false),
             }),
@@ -1690,7 +1694,13 @@ mod cargo {
                         url,
                         at: at.iter().find_map(|(k, v)| Some((*k, (*v)?))),
                     },
-                    (None, None) => join::From::Registry,
+                    (None, None) => {
+                        join::From::Registry(match (spec.registry_index, spec.registry) {
+                            (Some(url), _) => join::Index::At(url),
+                            (None, None | Some("crates-io")) => join::Index::CratesIo,
+                            (None, Some(_)) => join::Index::Named,
+                        })
+                    }
                 };
                 let is_patched =
                     patched.contains(&crate::model::normalize_name(Ecosystem::Cargo, name));
@@ -1712,9 +1722,19 @@ mod cargo {
         let Value::Table(t) = v else {
             return true;
         };
-        ["version", "path", "git", "branch", "tag", "rev", "package"]
-            .iter()
-            .all(|k| matches!(t.get(k), None | Some(Value::Str(_))))
+        [
+            "version",
+            "path",
+            "git",
+            "branch",
+            "tag",
+            "rev",
+            "package",
+            "registry",
+            "registry-index",
+        ]
+        .iter()
+        .all(|k| matches!(t.get(k), None | Some(Value::Str(_))))
             && matches!(t.get("workspace"), None | Some(Value::Bool(_)))
     }
 

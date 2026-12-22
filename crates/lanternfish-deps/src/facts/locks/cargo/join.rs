@@ -13,8 +13,8 @@ mod tests;
 /// Where a declaration takes a crate from.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum From<'m> {
-    /// A registry; which one, a lockfile does not name.
-    Registry,
+    /// A registry.
+    Registry(Index<'m>),
     /// A folder.
     Path,
     /// A git repository, and the branch, tag or commit in it:
@@ -23,6 +23,17 @@ pub(crate) enum From<'m> {
         url: &'m str,
         at: Option<(&'static str, &'m str)>,
     },
+}
+
+/// Which registry a declaration names.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Index<'m> {
+    CratesIo,
+    /// Another one by its name. A lockfile has only addresses, so all that
+    /// can be said is that it is not crates.io.
+    Named,
+    /// The one with this address.
+    At(&'m str),
 }
 
 /// What a declaration asks for.
@@ -182,7 +193,10 @@ impl<'g> Lookup<'g> {
                 continue;
             };
             let same_source = from.is_none_or(|from| match from {
-                From::Registry => e.source == EntrySource::Registry,
+                From::Registry(index) => {
+                    e.source == EntrySource::Registry
+                        && source.is_some_and(|s| same_index(index, s))
+                }
                 From::Path => e.source == EntrySource::Local,
                 From::Git { url, at } => {
                     source.is_some_and(|s| same_git(url, at, s, self.beside.versioned))
@@ -229,6 +243,25 @@ fn start(m: &Manifest<'_>, lookup: Option<&Lookup<'_>>) -> LockModule {
     }
     out
 }
+
+/// Whether `source` of an entry is this registry. Cargo writes the registry
+/// that was asked for, also when it is replaced by another one.
+fn same_index(index: Index<'_>, source: &str) -> bool {
+    // Only the older kind of address has a mark that is not part of it.
+    let plain = |s: &str| canonical_url(s.strip_prefix("registry+").unwrap_or(s));
+    let locked = plain(source);
+    let crates_io = CRATES_IO.iter().any(|url| plain(url) == locked);
+    match index {
+        Index::CratesIo => crates_io,
+        Index::Named => !crates_io,
+        Index::At(url) => plain(url) == locked,
+    }
+}
+
+const CRATES_IO: [&str; 2] = [
+    "https://github.com/rust-lang/crates.io-index",
+    "sparse+https://index.crates.io/",
+];
 
 /// Whether `source` of an entry is this repository at this branch, tag or
 /// commit.
