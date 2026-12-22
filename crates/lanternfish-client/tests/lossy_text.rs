@@ -33,6 +33,7 @@ fn mirror(root: &Path) -> RepoEntry {
     std::fs::create_dir_all(&work).unwrap();
     git(&work, &["init", "-q"]);
     std::fs::write(work.join("latin.txt"), b"caf\xe9 LATINMARK\n").unwrap();
+    std::fs::write(work.join("ctx.txt"), b"caf\xe9\nCTXMARK\nplain\n").unwrap();
     std::fs::write(work.join("plain.txt"), b"PLAINMARK\n").unwrap();
     git(&work, &["add", "-A"]);
     git(&work, &["commit", "-qm", "main"]);
@@ -77,4 +78,30 @@ fn altered_text_and_a_query_with_the_character_are_noted() {
     let r = lfrg(s, ALICE, false, &["-F", "caf\u{FFFD} LATINMARK"]);
     assert_eq!(r.code, 1, "{}", r.err());
     assert!(r.err().contains("the query holds U+FFFD"), "{}", r.err());
+}
+
+/// The server marks a row for all the lines it sent. The note is about the
+/// text printed: not a context line the options left out, nor the rest of a
+/// line under `-o`.
+#[test]
+fn only_printed_text_is_noted() {
+    let s = server();
+    for (args, noted) in [
+        (&["-A1", "CTXMARK"][..], false),
+        (&["-B1", "CTXMARK"], true),
+        (&["--json", "-A1", "CTXMARK"], false),
+        (&["--json", "-B1", "CTXMARK"], true),
+        (&["-o", "LATINMARK"], false),
+        (&["-o", "caf.+ LATINMARK"], true),
+    ] {
+        let r = lfrg(s, ALICE, false, args);
+        assert_eq!(r.code, 0, "{args:?}: {}", r.err());
+        assert_eq!(r.out().contains('\u{FFFD}'), noted, "{args:?}: {}", r.out());
+        assert_eq!(
+            r.err().contains("not valid UTF-8"),
+            noted,
+            "{args:?}: {}",
+            r.err()
+        );
+    }
 }
