@@ -1100,8 +1100,12 @@ fn zero_width_space_and_word_joiner_are_marked_on_every_page() {
 /// The page title is text only: a browser shows markup inside `<title>` as
 /// it is written. A name with U+200B, U+202E, a control character and
 /// `</title><script>` is marked there as plain `U+XXXX` and stays escaped.
+/// The commit page's title is the id a request names, whatever it holds.
 #[test]
 fn page_titles_hold_marks_as_plain_text() {
+    // A directory a tree page can show: no control character.
+    const DIR: &str = "z\u{200B}w\u{202E}<b>d";
+    const DIR_TITLE: &str = "zU+200BwU+202E&lt;b&gt;d";
     const PATH: &str = "z\u{200B}w\u{202E}r\u{1}c</title><script>x.rs";
     const TITLE: &str = "zU+200BwU+202ErU+0001c&lt;/title&gt;&lt;script&gt;x.rs";
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
@@ -1111,7 +1115,13 @@ fn page_titles_hold_marks_as_plain_text() {
         vec![(
             "fixtures/title",
             "main",
-            vec![("main", vec![(PATH, "needle();\n".to_string())])],
+            vec![(
+                "main",
+                vec![
+                    (PATH, "needle();\n".to_string()),
+                    ("z\u{200B}w\u{202E}<b>d/x.rs", "x\n".to_string()),
+                ],
+            )],
         )],
     );
     let snap = corpus::build_index(&m, &dir.path().join("idx"));
@@ -1129,11 +1139,27 @@ fn page_titles_hold_marks_as_plain_text() {
         format!("/history?{q}"),
         format!("/search?q={}", enc(PATH)),
         format!("/find?q={}", enc(PATH)),
+        format!("/tree?repo=fixtures%2Ftitle&path={}", enc(DIR)),
+        format!("/symbol?sym={}", enc(PATH)),
+        format!("/explain?q={}", enc(PATH)),
+        format!("/commit?repo=fixtures%2Ftitle&commit={}", enc(PATH)),
+        format!("/commits?{q}"),
     ] {
-        let t = s.get(&u, Some(&c), &[]).text();
+        let r = s.get(&u, Some(&c), &[]);
+        let t = r.text();
         let (_, rest) = t.split_once("<title>").expect("a title");
         let (title, _) = rest.split_once("</title>").expect("a closed title");
-        assert!(title.contains(TITLE), "{u}: {title}");
+        let route = u.split_once('?').unwrap().0;
+        match route {
+            "/commit" => assert_eq!(title, "Commit · lanternfish", "{u}"),
+            "/commits" => assert_eq!(title, "Commits · lanternfish", "{u}"),
+            "/tree" => {
+                assert_eq!(r.status, 200, "{u}: {t}");
+                let want = format!("fixtures/title/{DIR_TITLE} · lanternfish");
+                assert_eq!(title, want, "{u}");
+            }
+            _ => assert!(title.contains(TITLE), "{u}: {title}"),
+        }
         assert!(!title.contains('<'), "{u}: {title}");
         assert_inert(&t, &u);
     }
