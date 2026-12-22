@@ -71,6 +71,8 @@ fn read_beside<R>(
 /// The file as tables, if it is one that Cargo can have written.
 fn tables(bytes: &[u8], limits: &Limits) -> Result<Table, LockReason> {
     let text = std::str::from_utf8(bytes).map_err(|_| LockReason::NotUtf8)?;
+    // An editor can put a byte order mark at the start. It is not content.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     if has_control_character(text) || !headers_are_known(text) {
         return Err(LockReason::ParseError);
     }

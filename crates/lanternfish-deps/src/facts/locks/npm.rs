@@ -68,7 +68,9 @@ fn read_beside<R>(
     then: impl FnOnce(&LockGraph, Option<&mut Beside<'_>>) -> R,
 ) -> (LockGraph, R) {
     let mut draft = LockDraft::new(LockFormat::Npm, None);
-    let doc = match std::str::from_utf8(bytes).map(|t| json::parse(t, limits.max_nesting)) {
+    // An editor can put a byte order mark at the start. It is not content.
+    let text = std::str::from_utf8(bytes).map(|t| t.strip_prefix('\u{feff}').unwrap_or(t));
+    let doc = match text.map(|t| json::parse(t, limits.max_nesting)) {
         Ok(Ok(doc)) => Ok(doc),
         Ok(Err(Stop::Depth)) => Err(LockReason::DepthCap),
         Ok(Err(Stop::Syntax)) => Err(LockReason::ParseError),

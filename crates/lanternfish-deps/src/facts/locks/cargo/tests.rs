@@ -486,6 +486,16 @@ fn a_table_that_cargo_does_not_have_is_not_read() {
 }
 
 #[test]
+fn a_byte_order_mark_is_not_content() {
+    for text in [V1, V2, V3] {
+        assert_eq!(read_text(&format!("\u{feff}{text}")), read_text(text));
+    }
+    // One, at the start.
+    let g = read_text(&format!("\u{feff}\u{feff}{V3}"));
+    assert_eq!(reasons(&g), both(LockReason::ParseError));
+}
+
+#[test]
 fn text_that_is_not_toml_is_not_read() {
     let conflict = V3.replace(
         "\n[[package]]\nname = \"shop\"",

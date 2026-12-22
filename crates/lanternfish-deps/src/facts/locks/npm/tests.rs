@@ -630,6 +630,16 @@ fn a_repeated_key_is_partial_and_the_last_one_counts() {
 }
 
 #[test]
+fn a_byte_order_mark_is_not_content() {
+    for text in [V1, V2, V3] {
+        assert_eq!(read_text(&format!("\u{feff}{text}")), read_text(text));
+    }
+    // One, at the start.
+    let g = read_text(&format!("\u{feff}\u{feff}{V3}"));
+    assert_eq!(reasons(&g), both(LockReason::ParseError));
+}
+
+#[test]
 fn a_cut_file_is_never_read() {
     for text in [V1, V2, V3] {
         let whole = text.trim_end().len();
