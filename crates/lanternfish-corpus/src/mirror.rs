@@ -1483,16 +1483,18 @@ mod tests {
         );
     }
 
-    /// Runs `script` as [`Git::lead`] does a git, until it writes `$D/go`.
-    /// `$1` is a program for a helper outside the process group: it writes
-    /// `$D/out`, and `$D/late` when it ends after `$S` seconds.
-    fn led(dir: &Path, seconds: &str, script: &str) -> Git {
-        const OUTSIDE: &str = r#"use POSIX; POSIX::setsid(); my $d = $ENV{D};
-            open F, ">$d/pid"; print F $$; close F; rename "$d/pid", "$d/out";
-            sleep $ENV{S}; open F, ">$d/late";"#;
+    /// As [`Git::lead`] does a git, runs a shell that starts a helper outside
+    /// the process group. The helper writes `late` when it ends: after
+    /// `seconds`, or when `out` has gone with the test's directory.
+    fn led(dir: &Path, seconds: &str) -> Git {
+        const SCRIPT: &str = r#"perl -MPOSIX -e 'my $s = shift; POSIX::setsid();
+            open F, ">out"; close F; my $end = time + $s;
+            while (time < $end && -e "out") { select undef, undef, undef, 0.02 }
+            open F, ">late"' "$1" &
+            until [ -e out ]; do sleep 0.01; done; : >go; exec sleep 60"#;
         let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", script, "sh", OUTSIDE])
-            .envs([("D", dir.as_os_str()), ("S", seconds.as_ref())])
+        cmd.args(["-c", SCRIPT, "sh", seconds])
+            .current_dir(dir)
             .stdin(Stdio::null());
         let git = Git::lead(cmd).unwrap();
         while !dir.join("go").exists() {
@@ -1500,9 +1502,6 @@ mod tests {
         }
         git
     }
-
-    const WITH_OUTSIDE: &str = r#"perl -e "$1" & until [ -e "$D/out" ]; do sleep 0.01; done
-        : >"$D/go"; exec sleep 60"#;
 
     fn there(pid: u32) -> bool {
         // SAFETY: signal 0 sends nothing; no memory is touched.
@@ -1517,7 +1516,7 @@ mod tests {
     #[test]
     fn the_end_of_git_is_the_end_of_all_it_started() {
         let d = tempfile::tempdir().unwrap();
-        let git = led(d.path(), "1", WITH_OUTSIDE);
+        let git = led(d.path(), "2");
         let mut other = Command::new("sleep").arg("60").spawn().unwrap();
         let pid = git.child.id();
         assert_eq!(git.end(), GitEnd::Killed);
@@ -1531,13 +1530,10 @@ mod tests {
     #[test]
     fn a_live_helper_ends_the_wait_at_its_bound() {
         let d = tempfile::tempdir().unwrap();
-        let git = led(d.path(), "60", WITH_OUTSIDE);
+        let git = led(d.path(), "60");
         let pid = git.child.id();
         assert_eq!(git.end(), GitEnd::NotEnded);
         assert!(!there(pid), "git was not reaped");
-        let helper = std::fs::read_to_string(d.path().join("out")).unwrap();
-        let kill = Command::new("/bin/kill").args(["-9", &helper]).status();
-        assert!(kill.unwrap().success());
     }
 
     #[test]

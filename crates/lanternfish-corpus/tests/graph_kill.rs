@@ -10,15 +10,15 @@ use lanternfish_corpus::mirror::{Caps, MirrorOptions, RefFetchOutcome, write_com
 
 /// Takes the chain lock, then puts the mirror over the cap: the kill always
 /// finds the lock. In `outside.git` a helper with a session of its own lives
-/// on. In `exits.git` git fails by itself, and the lock is another's.
+/// on (until the test's directory goes). In `exits.git` git fails by itself, and the lock is another's.
 const FAKE: &str = r#"#!/bin/sh
 for a; do [ "$p" = --git-dir ] && d=$a; p=$a; done
 g=$d/objects/info/commit-graphs
 mkdir -p "$g"
 : >"$g/commit-graph-chain.lock"
 case $d in *exits.git) exit 1 ;; *outside.git)
-    perl -MPOSIX -e 'POSIX::setsid(); open F, ">$ARGV[0].new"; print F $$; close F;
-        rename "$ARGV[0].new", $ARGV[0]; exec "sleep", "60"' "$d/helper" &
+    perl -MPOSIX -e 'my $f = shift; POSIX::setsid(); open F, ">$f"; close F;
+        for (1..3000) { last unless -e $f; select undef, undef, undef, 0.02 }' "$d/helper" &
     until [ -e "$d/helper" ]; do sleep 0.01; done ;;
 esac
 head -c 100000 /dev/zero >"$g/tmp_graph_Ab12Cd"
@@ -65,9 +65,4 @@ fn a_killed_graph_write_is_cleaned_only_when_all_has_ended_under_the_lease() {
             assert_eq!(there, written && !cleaned, "{name}: {left}");
         }
     }
-    let helper = std::fs::read_to_string(root.path().join("outside.git/helper")).unwrap();
-    let kill = std::process::Command::new("/bin/kill")
-        .args(["-9", &helper])
-        .status();
-    assert!(kill.unwrap().success());
 }

@@ -34,10 +34,11 @@ impl Stop {
     pub(crate) const OVER_CAP: &str =
         r#"head -c 4194304 /dev/zero >"$M/objects/pack/tmp_idx_Hook01""#;
 
-    /// Starts a helper that a kill of git's process group does not reach:
-    /// it has a session of its own before the script goes on.
-    const OUTSIDE: &str = r#"perl -MPOSIX -e 'POSIX::setsid(); open F, ">$ARGV[0].new";
-        print F $$; close F; rename "$ARGV[0].new", $ARGV[0]; exec "sleep", "60"' "$H/outside" &
+    /// Starts a helper that a kill of git's process group does not reach: it
+    /// has a session of its own before the script goes on. It ends with the
+    /// test's directory, or after a minute.
+    const OUTSIDE: &str = r#"perl -MPOSIX -e 'my $f = shift; POSIX::setsid(); open F, ">$f"; close F;
+        for (1..3000) { last unless -e $f; select undef, undef, undef, 0.02 }' "$H/outside" &
         until [ -e "$H/outside" ]; do sleep 0.01; done"#;
 
     pub(crate) fn new(root: &Path, mirror: &Path) -> Self {
@@ -81,15 +82,6 @@ impl Stop {
     /// Git was stopped with its locks taken since the last [`Stop::arm`].
     pub(crate) fn reached(&self) -> bool {
         self.dir.join("reached").exists()
-    }
-
-    /// Ends the helper that [`Stop::OUTSIDE`] started.
-    fn end_outside(&self) {
-        let pid = std::fs::read_to_string(self.dir.join("outside")).unwrap();
-        let kill = std::process::Command::new("/bin/kill")
-            .args(["-9", pid.trim()])
-            .status();
-        assert!(kill.unwrap().success());
     }
 
     /// Lock and temporary object files in the mirror, by relative path.
@@ -340,7 +332,6 @@ fn a_live_helper_of_a_git_killed_by_something_else_keeps_its_files() {
     let _l = x.f.lock(&x.m).unwrap();
     x.stop.arm(&format!("{}\n{KILL_GIT}", Stop::OUTSIDE));
     let e = x.fetch(&[MAIN]).unwrap_err();
-    x.stop.end_outside();
     assert!(x.stop.reached(), "{e}");
     assert_eq!(
         x.stop.left(),
@@ -406,7 +397,6 @@ fn nothing_is_removed_while_something_git_started_lives() {
     x.r.advance(MAIN);
     let l = x.f.lock(&x.m).unwrap();
     x.killed_over_cap(&[MAIN], Stop::OUTSIDE);
-    x.stop.end_outside();
     assert_eq!(
         x.stop.left(),
         ["objects/pack/tmp_idx_Hook01", "refs/heads/main.lock"]
