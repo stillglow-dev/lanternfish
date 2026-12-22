@@ -273,6 +273,161 @@ fn a_package_below_an_exact_member_is_not_excluded() {
     }
 }
 
+/// The lockfile of `vendor/x`, which has one of its own, and that of the
+/// root, whose package needs `vendor/x`. The root manifest has these lists.
+fn vendored(members: &str, exclude: &str) -> [String; 2] {
+    let manifest = format!(
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\
+         [dependencies]\nx = {{ path = \"vendor/x\" }}\n\
+         [workspace]\nmembers = {members}\nexclude = {exclude}\n"
+    );
+    let text = lock(&[("app 0.1.0", &["x"]), ("m 0.1.0", &[]), ("x 0.1.0", &[])]);
+    let package = |name: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+    let got = join(&[
+        ("Cargo.toml", &manifest),
+        ("Cargo.lock", &text),
+        ("m/Cargo.toml", &package("m")),
+        ("vendor/x/Cargo.toml", &package("x")),
+        ("vendor/x/Cargo.lock", &text),
+    ]);
+    ["vendor/x/Cargo.toml", "Cargo.toml"].map(|m| match got.state(m).as_str() {
+        "none" => "none".to_string(),
+        "read" => got.lockfile(m).to_string(),
+        state => state.to_string(),
+    })
+}
+
+/// Cargo takes an entry of `members` or `exclude` for the start of a path,
+/// and compares it part by part as it is written. The expected values are
+/// those of `cargo metadata`.
+#[test]
+fn members_and_exclude_are_compared_as_cargo_compares_them() {
+    const ROOT: &str = "Cargo.lock";
+    const OWN: &str = "vendor/x/Cargo.lock";
+    for (members, exclude, x, root) in [
+        (r#"["m"]"#, r#"["vendor"]"#, OWN, ROOT),
+        // The root is the start of every path in it.
+        (r#"[".", "m"]"#, r#"["vendor"]"#, ROOT, ROOT),
+        (r#"["", "m"]"#, r#"["vendor"]"#, ROOT, ROOT),
+        (r#"["./"]"#, r#"["vendor/x"]"#, ROOT, ROOT),
+        (r#"["."]"#, r#"["."]"#, ROOT, ROOT),
+        // The root stays in its workspace, but what it asks for does not.
+        (r#"["m"]"#, r#"["."]"#, OWN, ROOT),
+        (r#"["m"]"#, r#"[""]"#, OWN, ROOT),
+        (r#"["m"]"#, r#"["/"]"#, OWN, ROOT),
+        (r#"["m"]"#, r#"["Cargo.toml"]"#, "none", ROOT),
+        // `..` is a part like any other.
+        (r#"["m"]"#, r#"["m/../vendor"]"#, ROOT, ROOT),
+        (r#"["m/../vendor/x"]"#, r#"["vendor"]"#, OWN, ROOT),
+        (r#"["vendor/x"]"#, r#"["vendor"]"#, ROOT, ROOT),
+        // So is a blank, and the manifest at the end.
+        (r#"["m"]"#, r#"[" vendor"]"#, ROOT, ROOT),
+        (r#"["m"]"#, r#"["vendor//x/."]"#, OWN, ROOT),
+        (r#"["m"]"#, r#"["vendor/x/Cargo.toml"]"#, OWN, ROOT),
+        (r#"["vendor/x/Cargo.toml"]"#, r#"["vendor"]"#, ROOT, ROOT),
+        (r#"["m"]"#, r#"["/vendor"]"#, ROOT, ROOT),
+        // That separates folders on one system and not on another.
+        (r#"["m"]"#, r#"['vendor\x']"#, NOT_COMPARED, ROOT),
+    ] {
+        let want = [x, root].map(str::to_string);
+        assert_eq!(vendored(members, exclude), want, "{members}, {exclude}");
+    }
+}
+
+/// `exclude` of a folder below an exact member has no effect either.
+#[test]
+fn a_folder_below_an_exact_member_cannot_be_excluded() {
+    for (members, want) in [
+        ("[\"vendor\"]", "Cargo.lock"),
+        ("[\"m\"]", "vendor/x/Cargo.lock"),
+    ] {
+        // `vendor` needs a manifest to be a member.
+        let got = join(&[
+            (
+                "Cargo.toml",
+                &format!("[workspace]\nmembers = {members}\nexclude = [\"vendor/x\"]\n"),
+            ),
+            ("m/Cargo.toml", "[package]\nname = \"m\"\n"),
+            (
+                "vendor/Cargo.toml",
+                "[package]\nname = \"v\"\n[dependencies]\nx = { path = \"x\" }\n",
+            ),
+            ("vendor/x/Cargo.toml", "[package]\nname = \"x\"\n"),
+            ("vendor/x/Cargo.lock", &lock(&[("x 0.0.0", &[])])),
+            ("Cargo.lock", &lock(&[("x 0.0.0", &[])])),
+        ]);
+        assert_eq!(got.lockfile("vendor/x/Cargo.toml"), want, "{members}");
+    }
+}
+
+/// A package that one workspace excludes can be in the next one above, and
+/// one below a package goes where that package says it belongs.
+#[test]
+fn the_search_for_a_workspace_goes_on_above() {
+    let package = |name: &str, rest: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n{rest}")
+    };
+    let text = lock(&[("p 0.1.0", &["x"]), ("x 0.1.0", &[])]);
+    let got = join(&[
+        ("Cargo.toml", "[workspace]\nmembers = [\"in/x\"]\n"),
+        ("Cargo.lock", &text),
+        ("in/Cargo.toml", "[workspace]\nexclude = [\"x\"]\n"),
+        ("in/x/Cargo.toml", &package("x", "")),
+        ("in/x/Cargo.lock", &text),
+    ]);
+    assert_eq!(got.lockfile("in/x/Cargo.toml"), "Cargo.lock");
+
+    // So is a workspace that excludes itself.
+    for (exclude, lockfile) in [("x", "in/Cargo.lock"), (".", "Cargo.lock")] {
+        let own = format!("[workspace]\nexclude = [\"{exclude}\"]\n");
+        let got = join(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"in\"]\n"),
+            ("Cargo.lock", &text),
+            ("in/Cargo.toml", &package("x", &own)),
+            ("in/Cargo.lock", &text),
+        ]);
+        assert_eq!(got.lockfile("in/Cargo.toml"), lockfile, "{exclude}");
+    }
+
+    // `y` is in another workspace, and still leads to `x`.
+    let got = join(&[
+        ("Cargo.toml", "[workspace]\nmembers = [\"p\"]\n"),
+        ("Cargo.lock", &text),
+        (
+            "p/Cargo.toml",
+            &package("p", "[dependencies]\ny = { path = \"../in/y\" }\n"),
+        ),
+        ("in/Cargo.toml", "[workspace]\nmembers = [\"y\"]\n"),
+        (
+            "in/y/Cargo.toml",
+            &package("y", "[dependencies]\nx = { path = \"../../x\" }\n"),
+        ),
+        ("x/Cargo.toml", &package("x", "")),
+        ("x/Cargo.lock", &text),
+    ]);
+    assert_eq!(got.lockfile("x/Cargo.toml"), "Cargo.lock");
+
+    let below = |to: &str| {
+        let needs_x = "[dependencies]\nx = { path = \"x\" }\n";
+        let got = join(&[
+            ("ws/Cargo.toml", "[workspace]\nmembers = [\"../p\"]\n"),
+            ("ws/Cargo.lock", &text),
+            (
+                "p/Cargo.toml",
+                &package("p", &format!("workspace = \"{to}\"\n{needs_x}")),
+            ),
+            ("p/x/Cargo.toml", &package("x", "")),
+            ("p/x/Cargo.lock", &text),
+            ("p/Cargo.lock", &text),
+        ]);
+        ["p/Cargo.toml", "p/x/Cargo.toml"].map(|m| got.lockfile(m).to_string())
+    };
+    assert_eq!(below("../ws"), ["ws/Cargo.lock", "ws/Cargo.lock"]);
+    // Cargo refuses both if there is no workspace.
+    assert_eq!(below("../gone"), ["none", "none"]);
+    assert_eq!(below("../../gone"), ["none", "none"]);
+}
+
 /// With too many globs in `members`, or one that is too long, we do not know
 /// who the members are.
 #[test]
@@ -671,6 +826,7 @@ fn compared_under(ranges: &[&str], versions: &[&str], caps: &LockCaps) -> (Strin
         package: Some("app"),
         version: Some("0.1.0".into()),
         in_full: true,
+        in_force: true,
         declared: declared.collect(),
     };
     COMPARED.set(0);
@@ -974,7 +1130,8 @@ fn without_edges_nothing_is_compared() {
             package: Some("app"),
             version: Some("0.1.0".into()),
             in_full: true,
-                declared: vec![Declared {
+            in_force: true,
+            declared: vec![Declared {
                 name: "a",
                 wants: Wants::Crate {
                     range: Some("1"),

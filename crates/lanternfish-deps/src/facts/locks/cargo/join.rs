@@ -69,6 +69,8 @@ pub(crate) struct Manifest<'m> {
     pub(crate) version: Option<String>,
     /// Whether the manifest was read in full.
     pub(crate) in_full: bool,
+    /// Whether it is sure that this lockfile is the one in force.
+    pub(crate) in_force: bool,
     pub(crate) declared: Vec<Declared<'m>>,
 }
 
@@ -243,6 +245,9 @@ fn start<'g>(m: &Manifest<'g>, lookup: Option<&mut Lookup<'g>>) -> LockModule {
         state: before_comparing(m.in_full, !m.declared.is_empty(), lookup.is_some()),
         starts: Vec::new(),
     };
+    if !m.in_force {
+        out.state = out.state.first(NOT_COMPARED);
+    }
     let Some(lookup) = lookup else {
         return out;
     };
