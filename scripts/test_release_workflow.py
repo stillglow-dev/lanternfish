@@ -364,7 +364,8 @@ echo "lfrg %s"
   uninstall) hang uninstall; fail uninstall
     if [[ "${FAKE_SLOW:-}" == uninstall ]]; then echo at > "$FAKE/at"; until [[ -e "$FAKE/go" ]]; do sleep 0.05; done; fi
     rm -f "$P/bin/lfrg" "$P/opt/lfrg"
-    [[ "${FAKE_LEAK:-}" == cellar ]] || rm -rf "$P/Cellar/lfrg" ;;
+    [[ "${FAKE_LEAK:-}" == cellar ]] || rm -rf "$P/Cellar/lfrg"
+    echo "uninstalled" >> "$FAKE/calls" ;;
   untap) hang untap; fail untap
     [[ "${FAKE_LEAK:-}" == tap ]] || rm -rf "$P/Homebrew/Library/Taps/$(dirname "$2")/homebrew-$(basename "$2")" ;;
   untrust) ;;
@@ -698,8 +699,10 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             p.stderr.close()
             p.wait(timeout=limit)
 
+    def undo_calls(self):
+        return [c for c in self.made_calls() if re.match(r"^(brew (untap|uninstall)|uninstalled)", c)]
 
-    def interrupted(self, env, drive):
+    def interrupted(self, env, drive, mode="local"):
         """Runs the script in a process group of its own, calls drive(p),
         then requires that it ends, that nothing it started still holds its
         output, and that no tap, keg or temporary file is left."""
@@ -713,8 +716,10 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         for d in (self.tmp, self.fake / "prefix"):  # nothing of an earlier subtest
             shutil.rmtree(d)
             d.mkdir()
-        p = subprocess.Popen(["bash", str(HB_SCRIPT), "local", "--release", str(self.rel), "--tap", str(self.tap),
-                              "--tap-commit", self.commit, "--version", self.V], env=e, start_new_session=True,
+        cmd = ["bash", str(HB_SCRIPT), mode]
+        if mode == "local":
+            cmd += ["--release", str(self.rel), "--tap", str(self.tap), "--tap-commit", self.commit, "--version", self.V]
+        p = subprocess.Popen(cmd, env=e, start_new_session=True,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             drive(p)
@@ -730,8 +735,10 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                     pass
             self.collected(p)
         self.assertNotEqual(p.returncode, 0, out + err)
+        self.assertNotIn("still at", err, "said that the tap is left")
         self.assertEqual(list(self.tmp.iterdir()), [], "left files in TMPDIR")
-        self.assertFalse(self.tap_dir("lf-ci/local").exists(), "left the tap")
+        for name in ("lf-ci/local", "stillglow-dev/tap"):
+            self.assertFalse(self.tap_dir(name).exists(), "left the tap")
         self.assertFalse((self.fake / "prefix" / "Cellar" / "lfrg").exists(), "left the keg")
         return p.returncode
 
@@ -794,8 +801,36 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                     time.sleep(0.3)
                     (self.fake / "go").write_text("")
                 self.assertEqual(self.interrupted({"FAKE_HANG": "test", "FAKE_SLOW": "uninstall"}, drive), rc)
-                calls = [c for c in self.made_calls() if re.match(r"^brew (untap|uninstall)", c)]
-                self.assertEqual(calls, ["brew uninstall --force lfrg", "brew untap lf-ci/local"])
+                self.assertEqual(self.undo_calls(), ["brew uninstall --force lfrg", "uninstalled", "brew untap lf-ci/local"])
+
+    def test_two_signals_at_once_undo_one_step_after_the_other(self):
+        # Both signals are pending when the cleanup starts: the script is
+        # stopped while they are sent, inside the python3 that reads the version.
+        import os, signal, time
+        self.shim("python3", f"""#!/bin/sh
+if [ "$2" = -c ]; then : >"$FAKE/reading"; until [ -e "$FAKE/read" ]; do sleep 0.02; done; fi
+exec {sys.executable} "$@"
+""")
+        for first, second in (("TERM", "HUP"), ("TERM", "INT"), ("INT", "HUP")):
+            with self.subTest(first=first, second=second):
+                for f in ("reading", "read"):
+                    (self.fake / f).unlink(missing_ok=True)
+                def drive(p):
+                    self.await_file("reading")
+                    os.kill(p.pid, signal.SIGSTOP)
+                    os.waitpid(p.pid, os.WUNTRACED)
+                    for s in (first, second):
+                        os.kill(p.pid, getattr(signal, "SIG" + s))
+                    os.kill(p.pid, signal.SIGCONT)
+                    (self.fake / "read").write_text("")
+                    self.await_file("at")  # the uninstall runs
+                    time.sleep(0.3)
+                    self.assertEqual(self.undo_calls(), ["brew uninstall --force lfrg"])
+                    (self.fake / "go").write_text("")
+                rc = self.interrupted({"FAKE_SLOW": "uninstall"}, drive, mode="published")
+                self.assertIn(rc, (130, 143))
+                self.assertEqual(self.undo_calls(),
+                                 ["brew uninstall --force lfrg", "uninstalled", "brew untap stillglow-dev/tap"])
 
     def test_output_held_by_a_stray_process_does_not_hang_these_tests(self):
         import os, signal, subprocess, time
@@ -807,7 +842,6 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         t0 = time.monotonic()
         self.collected(p, limit=1)
         self.assertLess(time.monotonic() - t0, 30)
-
 
     def test_a_child_that_ignores_term_is_killed_and_the_call_returns(self):
         import os, time

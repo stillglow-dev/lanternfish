@@ -114,7 +114,9 @@ W="" TAPDIR="" INSTALLED=0 TAP_MADE=0 TAPNAME="" SRV_PID="" LIM_PID="" HELD="" S
 #   started can be lost. It does not ask `jobs`: after a trap in `wait`, bash
 #   can go on listing a child that is gone.
 # - from its first line cleanup ignores further signals, and so does the brew
-#   it runs: what was made is undone once, within the time limits.
+#   it runs: what was made is undone once, within the time limits. That brew
+#   runs in the foreground: a signal still pending makes `wait` return at once,
+#   and the next step would run beside it.
 # - a directory or a background child is made and noted as ours with the
 #   signals held (hold, release).
 cleanup() { # EXIT-CODE
@@ -142,12 +144,10 @@ cleanup() { # EXIT-CODE
   exit "$rc"
 }
 hold() {
-  [[ "$STOPPING" == 0 ]] || return 0
   trap 'HELD=130' INT
   trap 'HELD=143' TERM HUP
 }
 release() {
-  [[ "$STOPPING" == 0 ]] || return 0
   trap 'cleanup 130' INT
   trap 'cleanup 143' TERM HUP
   if [[ -n "$HELD" ]]; then cleanup "$HELD"; fi
@@ -219,6 +219,8 @@ PY
 limited() {
   local s="${LF_BREW_TIMEOUT:-$1}" rc=0
   shift
+  # A plain `return` in a trap gives the status from before the trap.
+  if [[ "$STOPPING" == 1 ]]; then python3 -I "$W/tlimit.py" "$s" "$@"; return $?; fi
   hold
   python3 -I "$W/tlimit.py" "$s" "$@" &
   LIM_PID=$!
