@@ -661,7 +661,9 @@ impl Request {
         let page_end = TruncationReason {
             kind: Truncation::Budget,
             hint: Some("pass cursor to continue the history walk".into()),
-            also: Vec::new(),
+            // The longest `also` a page can carry: `k` or the cap ends it,
+            // never both.
+            also: vec![Truncation::KLimit],
         };
         let mut template =
             Envelope::of(ctx, false, Some(page_end), page_skips, Vec::<Value>::new());
@@ -681,6 +683,7 @@ impl Request {
         }
         let mut walked = enumeration_rows.div_ceil(10);
         let mut capped = false;
+        let mut k_cut = false;
         let mut unparsed = BTreeMap::<usize, u64>::new();
         let mut too_large = BTreeMap::<usize, u64>::new();
         // Runs whose history could not be read on their first encounter:
@@ -785,6 +788,7 @@ impl Request {
                 match metas.remove(&(i, key.id.clone())) {
                     Some(Some(m)) if self.filter.matches_author(&m, cfg.show_emails) => {
                         if rows.len() >= self.k {
+                            k_cut = true;
                             break 'page;
                         }
                         let row = serde_json::to_value(Row {
@@ -864,23 +868,22 @@ impl Request {
         } else {
             None
         };
-        let why = (more || budget).then(|| TruncationReason {
-            kind: if budget {
+        let why = (more || budget).then(|| {
+            let kind = if budget {
                 Truncation::Budget
             } else if capped {
                 Truncation::Cap
             } else {
                 Truncation::KLimit
-            },
-            hint: Some(
-                if more {
-                    "pass cursor to continue the history walk"
-                } else {
-                    BUDGET_HINT
-                }
-                .to_owned(),
-            ),
-            also: Vec::new(),
+            };
+            let hint = if more {
+                "pass cursor to continue the history walk"
+            } else {
+                BUDGET_HINT
+            };
+            TruncationReason::new(kind, hint)
+                .and(Truncation::KLimit, k_cut)
+                .and(Truncation::Cap, capped)
         });
         // A page that enumerated, retired and walked nothing would hand on
         // a cursor that restarts where it began: in error mode an agent

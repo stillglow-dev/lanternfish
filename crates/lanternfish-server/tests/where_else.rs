@@ -1073,3 +1073,140 @@ fn a_non_utf8_file_added_by_an_update_is_disclosed() {
         "{v}"
     );
 }
+
+// ------------------------------------------------- more than one cut
+
+/// Budgets that stop the snippet search part way, or let it finish.
+fn stops() -> Vec<Budgets> {
+    (0..12)
+        .map(|i| Budgets {
+            verify_bytes_batch: 60 << i,
+            ..Budgets::default()
+        })
+        .collect()
+}
+
+fn also(v: &Value) -> Vec<&str> {
+    v["truncation_reason"]["also"]
+        .as_array()
+        .map_or(Vec::new(), |a| {
+            assert!(!a.is_empty(), "absent, never empty: {v}");
+            a.iter().map(|x| x.as_str().unwrap()).collect()
+        })
+}
+
+/// A budget cut, then `k` or the response size: the second cut is named
+/// too, and only when it dropped a row.
+#[test]
+fn every_cut_is_named_next_to_a_budget_cut() {
+    let f = fixture();
+    let (mut with_k, mut with_cap, mut with_both, mut alone) = (0, 0, 0, 0);
+    for b in stops() {
+        for response_bytes in [200, 700, 256 << 10] {
+            let c = all_visible(
+                &f.full,
+                Budgets {
+                    response_bytes,
+                    ..b
+                },
+            );
+            for k in [1, 3, 1000] {
+                let v = call(
+                    &c,
+                    "alice",
+                    &json!({"target": {"snippet": "package main"}, "k": k}),
+                );
+                let found = v["results"]["occurrence_count"].as_u64().unwrap() as usize;
+                let shown = rows(&v).len();
+                let k_cut = found > k;
+                let cap_cut = shown < found.min(k);
+                let kind = v["truncation_reason"]["kind"].as_str();
+                let mut want = Vec::new();
+                if k_cut {
+                    want.push("k_limit");
+                }
+                if cap_cut {
+                    want.push("cap");
+                }
+                want.retain(|w| Some(*w) != kind);
+                assert_eq!(also(&v), want, "{v}");
+                if kind == Some("budget") {
+                    match (k_cut, cap_cut) {
+                        (true, true) => with_both += 1,
+                        (true, false) => with_k += 1,
+                        (false, true) => with_cap += 1,
+                        (false, false) => alone += 1,
+                    }
+                    assert_eq!(v["complete"], false);
+                }
+            }
+        }
+    }
+    assert!(
+        with_k > 0 && with_cap > 0 && with_both > 0 && alone > 0,
+        "{with_k} {with_cap} {with_both} {alone}"
+    );
+}
+
+/// `k` cut, then the response size: the first is still named, and the
+/// text says both.
+#[test]
+fn a_cap_cut_does_not_hide_the_k_cut() {
+    let f = fixture();
+    let c = all_visible(
+        &f.full,
+        Budgets {
+            response_bytes: 200,
+            ..Budgets::default()
+        },
+    );
+    let a = json!({"target": {"snippet": "package main"}, "k": 2});
+    let v = call(&c, "alice", &a);
+    assert!(rows(&v).len() < 2, "{v}");
+    assert_eq!(v["truncation_reason"]["kind"], "cap", "{v}");
+    assert_eq!(also(&v), ["k_limit"], "{v}");
+    let text = tools::call(
+        &c,
+        &Principal::user("alice"),
+        "where_else",
+        &a,
+        CancelToken::new(),
+    )
+    .unwrap()
+    .text;
+    assert!(text.contains("complete: false (cap + k_limit: "), "{text}");
+}
+
+/// Hidden equals absent with two cuts at once: bob, who cannot see
+/// `alpha-fork` and `alpha@feature-x`, gets byte for byte the answer of a
+/// server that does not have them, under a budget cut and a `k` cut, a
+/// `k` cut alone, and at the `k` where only hidden rows would be cut.
+#[test]
+fn two_cuts_at_once_say_nothing_of_a_hidden_ref() {
+    let f = fixture();
+    let (mut both, mut hidden_would_cut) = (0, 0);
+    for b in stops() {
+        for response_bytes in [700, 256 << 10] {
+            let b = Budgets {
+                response_bytes,
+                ..b
+            };
+            let (a, r) = (ref_sets(&f.full, b), all_visible(&f.bob, b));
+            let open = all_visible(&f.full, b);
+            for k in 1..=12 {
+                let x = json!({"target": {"snippet": "package main"}, "k": k});
+                let va = norm(call(&a, "bob", &x));
+                assert_eq!(va, norm(call(&r, "bob", &x)), "{b:?} {x}");
+                if va["truncation_reason"]["kind"] == "budget" && also(&va).contains(&"k_limit") {
+                    both += 1;
+                }
+                // The hidden rows are ones that would change the cuts.
+                let all = call(&open, "alice", &x);
+                hidden_would_cut +=
+                    usize::from(all["truncation_reason"] != va["truncation_reason"]);
+            }
+        }
+    }
+    assert!(both > 0, "no answer had both cuts");
+    assert!(hidden_would_cut > 0, "the hidden refs never mattered");
+}

@@ -1355,3 +1355,37 @@ fn restricted_oracle_bob() {
         assert_eq!(x, y);
     }
 }
+
+/// A page that ends on `k` or the caps and holds a patch the budget left
+/// out names both cuts; a page with one cut has no `also`.
+#[test]
+fn a_page_with_a_patch_left_out_names_the_budget_too() {
+    let a = json!({"repo": "fixtures/edge", "base": "main", "head": "next", "patch": true, "k": 1});
+    let c = ref_sets(Budgets {
+        verify_bytes_batch: 1,
+        ..Budgets::default()
+    });
+    let (mut both, mut one) = (0, 0);
+    for p in pages(&c, "alice", &a) {
+        let env = ok(&p);
+        let t = &env["truncation_reason"];
+        let short = skip_count(env, "budget") > 0;
+        if t["kind"] == "k_limit" {
+            assert_eq!(t.get("also"), short.then_some(&json!(["budget"])), "{env}");
+            if short {
+                both += 1;
+            } else {
+                one += 1;
+            }
+        } else {
+            assert!(t.get("also").is_none(), "{env}");
+        }
+    }
+    assert!(both > 0, "no page had both cuts");
+    let full = ref_sets(Budgets::default());
+    for p in pages(&full, "alice", &a) {
+        assert!(ok(&p)["truncation_reason"].get("also").is_none(), "{p}");
+        one += 1;
+    }
+    assert!(one > 0);
+}

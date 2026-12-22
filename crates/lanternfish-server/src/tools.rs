@@ -669,9 +669,8 @@ pub fn call_as(
                 cursor,
                 text_args: (!ui).then(|| args.clone()),
                 // The default arm's agent transports (`search_paging`
-                // without `ui`). TODO(web): the UI's `view::Truncation`
-                // refuses unknown fields, so its calls get neither `also`
-                // nor a budget page's cursor until the view shows them.
+                // without `ui`). TODO(web): the UI's calls get no budget
+                // page's cursor yet.
                 budget_cap: !ui,
             };
             let mut a = parse::<SearchCodeArgs>(&rest)?;
@@ -1228,7 +1227,7 @@ fn facts(env: &Value) -> String {
             if why.is_null() {
                 String::new()
             } else {
-                // `also` (search_code, P5§23.7): every cut that applied.
+                // `also`: every further cut that applied.
                 let also: String = rows(&why["also"])
                     .iter()
                     .filter_map(Value::as_str)

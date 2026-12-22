@@ -797,3 +797,43 @@ fn provenance_carries_the_nav_state_only_when_served_with_nav() {
     assert!(!bare.nav_available());
     assert_eq!(off.split(";nav=").next(), Some(bare.provenance()));
 }
+
+/// A nav answer the occurrence budget stopped and the row limit then cut
+/// names both cuts; cut by one of them it has no `also`.
+#[test]
+fn a_nav_budget_cut_does_not_hide_the_row_cut() {
+    let core = |nav_occurrences| {
+        Core::with_config(
+            Arc::new(StaticSource::new(fx().nav.clone())),
+            Arc::new(AllVisible::new(ManualClock::fixed().now())),
+            Arc::new(ManualClock::fixed()),
+            CoreConfig {
+                budgets: Budgets {
+                    nav_occurrences,
+                    ..Budgets::default()
+                },
+                toolset: Toolset::new(Arm::Default, None)
+                    .unwrap()
+                    .with_nav(true)
+                    .unwrap(),
+                ..Default::default()
+            },
+        )
+    };
+    let args = |limit| json!({"symbol": "parseConfig", "refs": ["refs/heads/*"], "limit": limit});
+    let why = |occ, limit| {
+        let v = call(&core(occ), "lf_nav_references", &args(limit));
+        assert!(v["ok"]["results"]["results"].as_array().is_some(), "{v}");
+        v["ok"]["truncation_reason"].clone()
+    };
+    let free = Budgets::default().nav_occurrences;
+    let both = why(1, 1);
+    assert_eq!(both["kind"], "budget", "{both}");
+    assert_eq!(both["also"], json!(["cap"]), "{both}");
+    let budget = why(1, 200);
+    assert_eq!(budget["kind"], "budget", "{budget}");
+    assert!(budget.get("also").is_none(), "{budget}");
+    let limit = why(free, 1);
+    assert_eq!(limit["kind"], "cap", "{limit}");
+    assert!(limit.get("also").is_none(), "{limit}");
+}

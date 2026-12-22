@@ -1492,15 +1492,14 @@ pub fn call(
     };
     let results = results_value(&head, &page, cursor.as_deref());
     let reason = if budget {
-        Some(TruncationReason {
-            also: Vec::new(),
-            kind: Truncation::Budget,
-            hint: Some(
+        Some(
+            TruncationReason::new(
+                Truncation::Budget,
                 "the call's verification or listing budget ran out: the budget rows are \
-                 under unknown; narrow scope.path or the terms, or split scope.repos"
-                    .into(),
-            ),
-        })
+                 under unknown; narrow scope.path or the terms, or split scope.repos",
+            )
+            .and(Truncation::Cap, cursor.is_some()),
+        )
     } else if cursor.is_some() {
         Some(TruncationReason {
             also: Vec::new(),

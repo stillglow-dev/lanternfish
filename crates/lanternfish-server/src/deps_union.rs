@@ -1164,18 +1164,15 @@ pub fn call(
     let build = |r: &Value, a_fit: bool, b_fit: bool| -> Result<Value, ToolError> {
         let mut r = r.clone();
         let a_cut = cut_by_union || a_fit;
+        let text_rows_cut = b_cut || b_fit;
         r["text_candidates"]["section_a_cut_by_union_cap"] = json!(a_cut && !cut_by_deps1);
         let mut reason = a_reason.clone();
-        if a_fit && reason.as_ref().is_none_or(|t| t.kind == Truncation::KLimit) {
-            reason = Some(TruncationReason {
-                also: Vec::new(),
-                kind: Truncation::Cap,
-                hint: Some(
-                    "response size cap: graph rows were cut so the text section fits; lower \
-                     limit or use response_format concise"
-                        .into(),
-                ),
-            });
+        if a_fit {
+            reason = Some(deps::fit_reason(
+                reason,
+                "response size cap: graph rows were cut so the text section fits; lower \
+                 limit or use response_format concise",
+            ));
         }
         if reason.is_none() {
             reason = if budget_cut {
@@ -1188,7 +1185,7 @@ pub fn call(
                             .into(),
                     ),
                 })
-            } else if b_cut || b_fit {
+            } else if text_rows_cut {
                 Some(TruncationReason {
                     also: Vec::new(),
                     kind: Truncation::Cap,
@@ -1202,6 +1199,11 @@ pub fn call(
                 None
             };
         }
+        // The text section's own cuts, next to the graph section's.
+        let reason = reason.map(|t| {
+            t.and(Truncation::Budget, budget_cut)
+                .and(Truncation::Cap, text_rows_cut)
+        });
         let complete = reason.is_none() && !incomplete;
         serde_json::to_value(Envelope::of(ctx, complete, reason, skipped.clone(), r))
             .map_err(|_| ToolError::internal())

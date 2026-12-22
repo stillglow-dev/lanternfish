@@ -227,11 +227,15 @@ pub fn check_page(env: &Value, cont: Option<&Continuation>) -> Result<(), ToolEr
     let cursor = env["cursor"].as_str().is_some_and(|c| !c.is_empty());
     let cont = cont.filter(|c| cursor && !c.repos.is_empty());
     let kind = env["truncation_reason"]["kind"].as_str();
-    let also = &env["truncation_reason"]["also"];
-    let also_empty = match also {
-        Value::Null => true,
-        Value::Array(a) => a.is_empty(),
-        _ => false,
+    // Every cut the envelope names: `kind`, then `also`. One that is not a
+    // string is a cut of no known name.
+    let cuts: Vec<&str> = match &env["truncation_reason"]["also"] {
+        Value::Null => kind.into_iter().collect(),
+        Value::Array(a) => kind
+            .into_iter()
+            .chain(a.iter().map(|c| c.as_str().unwrap_or("")))
+            .collect(),
+        _ => kind.into_iter().chain([""]).collect(),
     };
     let empty = Value::Array(Vec::new());
     let skipped = env.get("skipped").unwrap_or(&empty);
@@ -255,14 +259,14 @@ pub fn check_page(env: &Value, cont: Option<&Continuation>) -> Result<(), ToolEr
         .map(|r| if r.is_empty() { "incomplete" } else { r });
     // A page: the caller's own bound, or a response cut the caller can
     // continue from, or (R130) a history page's budget stop whose cursor
-    // continues its unwalked repositories; and no other cut.
-    let page = also_empty
-        && match kind {
-            Some(k) if PAGE_LIMITS.contains(&k) => true,
-            Some("cap") => has_continuation(env),
-            Some("budget") => cont.is_some(),
-            _ => false,
-        };
+    // continues its unwalked repositories. Every cut named must be one.
+    let boundary = |c: &str| match c {
+        "cap" => has_continuation(env),
+        "budget" => cont.is_some(),
+        c => PAGE_LIMITS.contains(&c),
+    };
+    let beyond = cuts.iter().copied().find(|c| !boundary(c));
+    let page = kind.is_some() && beyond.is_none();
     if first_shortfall.is_none() {
         match env.get("complete").and_then(Value::as_bool) {
             Some(true) => return Ok(()),
@@ -272,16 +276,7 @@ pub fn check_page(env: &Value, cont: Option<&Continuation>) -> Result<(), ToolEr
     }
     // Name the shortfall as D41's 422 does: the cut when it is not a
     // page, else the first shortfall entry.
-    let cut = if page {
-        None
-    } else if kind.is_some_and(|k| PAGE_LIMITS.contains(&k)) && !also_empty {
-        also.as_array()
-            .and_then(|a| a.first())
-            .and_then(Value::as_str)
-            .or(kind)
-    } else {
-        kind
-    };
+    let cut = beyond.map(|c| if c.is_empty() { "incomplete" } else { c });
     // An absence answer that only `refs_unnameable` made short (R121: the
     // server says `complete: false` for it) is named by that entry.
     let absence = reasons
@@ -625,6 +620,41 @@ mod tests {
         assert!(check(&v).is_err());
     }
 
+    /// Every named cut must be the caller's own bound or continued; the
+    /// refusal names the first that is not, `kind` first.
+    #[test]
+    fn every_named_cut_must_be_a_page_boundary() {
+        for (kind, also, cursor, want) in [
+            ("k_limit", json!(["repo_cap"]), false, None),
+            ("k_limit", json!(["cap"]), true, None),
+            ("k_limit", json!(["cap"]), false, Some("cap")),
+            ("cap", json!(["k_limit"]), true, None),
+            ("cap", json!(["k_limit"]), false, Some("cap")),
+            ("cap", json!(["budget"]), true, Some("budget")),
+            ("budget", json!(["k_limit", "cap"]), true, Some("budget")),
+            (
+                "k_limit",
+                json!(["repo_cap", "budget"]),
+                true,
+                Some("budget"),
+            ),
+        ] {
+            let mut v = env(false, Some(kind), &[]);
+            v["truncation_reason"]["also"] = also;
+            if cursor {
+                v["cursor"] = json!("lfc1.x");
+            }
+            match (check(&v), want) {
+                (Ok(()), None) => {}
+                (Err(e), Some(w)) => {
+                    let d = e.detail.as_deref().unwrap();
+                    assert!(d.starts_with(&format!("incomplete: {w};")), "{v}: {d}");
+                }
+                (r, _) => panic!("{v}: {r:?}"),
+            }
+        }
+    }
+
     fn cont(repos: &[&str], overflow_continued: bool) -> Continuation {
         Continuation {
             repos: repos.iter().map(|r| r.to_string()).collect(),
@@ -706,10 +736,19 @@ mod tests {
                 .starts_with("incomplete: history_unavailable;"),
             "{e}"
         );
-        // Another cut as well: refused.
-        let mut v = history_page("budget", both.clone(), Some("lfc1.x"));
-        v["truncation_reason"]["also"] = json!(["cap"]);
-        assert!(check_page(&v, Some(&c)).is_err());
+        // The page's own end next to it (`k`, or the cap the cursor
+        // continues) is a boundary too; any other cut is refused.
+        for (also, ok) in [
+            (json!(["k_limit"]), true),
+            (json!(["cap"]), true),
+            (json!(["k_limit", "other"]), false),
+            (json!([7]), false),
+            (json!("cap"), false),
+        ] {
+            let mut v = history_page("budget", both.clone(), Some("lfc1.x"));
+            v["truncation_reason"]["also"] = also;
+            assert_eq!(check_page(&v, Some(&c)).is_ok(), ok, "{v}");
+        }
         // An overflow passes only when the tool says it hides continuations.
         let v = history_page(
             "budget",

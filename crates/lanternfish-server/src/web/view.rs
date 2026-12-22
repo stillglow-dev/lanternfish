@@ -37,6 +37,9 @@ pub struct Truncation {
     /// The tool's next step.
     #[serde(default)]
     pub hint: Option<String>,
+    /// Every further cut that applied.
+    #[serde(default)]
+    pub also: Vec<String>,
 }
 
 /// A `skipped[]` scope.
@@ -1744,7 +1747,7 @@ pub fn part<'a, T>(label: &'static str, e: &'a Envelope<T>) -> Part<'a> {
 }
 
 /// Why an answer is incomplete, in a few words: `permissions stale`, else
-/// its truncation kind, else its first shortfall named in words (D37; an
+/// its truncation's every cut, else its first shortfall named in words (D37; an
 /// informational entry never heads an incomplete answer), else "see
 /// skipped entries".
 pub fn incomplete_label(p: &Part<'_>) -> String {
@@ -1752,7 +1755,11 @@ pub fn incomplete_label(p: &Part<'_>) -> String {
         return "permissions stale".into();
     }
     if let Some(t) = p.truncation {
-        return t.kind.clone();
+        return std::iter::once(&t.kind)
+            .chain(&t.also)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(" + ");
     }
     // An absence answer short only of refs that cannot be named (R121)
     // names that reason when no other shortfall heads it.
@@ -2152,6 +2159,24 @@ mod tests {
                 hint: "h".into(),
             },
         }
+    }
+
+    /// The label names every cut the envelope names.
+    #[test]
+    fn a_label_names_every_cut() {
+        let label = |v: serde_json::Value| {
+            let t: Truncation = serde_json::from_value(v).unwrap();
+            incomplete_label(&Part {
+                label: "",
+                complete: false,
+                truncation: Some(&t),
+                skipped: &[],
+            })
+        };
+        let one = serde_json::json!({"kind": "cap", "hint": "h"});
+        assert_eq!(label(one), "cap");
+        let two = serde_json::json!({"kind": "budget", "hint": "h", "also": ["k_limit", "cap"]});
+        assert_eq!(label(two), "budget + k_limit + cap");
     }
 
     /// R121 review LOW 1: an absence answer that is incomplete only because
