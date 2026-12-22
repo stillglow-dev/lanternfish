@@ -1781,20 +1781,40 @@ fn parse_ini(text: &str) -> Vec<IniSection> {
     sections
 }
 
-/// setuptools' list syntax: one item per line, or comma-separated on one line.
+/// setuptools' list syntax for requirements: one per line, or on one line
+/// with `;` between them. A `,` there is part of a version range; only a
+/// piece that is no requirement as it stands is split at it.
 fn ini_list(v: &str) -> Vec<(usize, &str)> {
     if v.contains('\n') {
-        v.split('\n')
+        return v
+            .split('\n')
             .enumerate()
             .map(|(i, s)| (i, s.trim()))
             .filter(|(_, s)| !s.is_empty() && !s.starts_with('#'))
-            .collect()
-    } else {
-        v.split(',')
-            .map(|s| (0, s.trim()))
-            .filter(|(_, s)| !s.is_empty())
-            .collect()
+            .collect();
     }
+    let mut items = Vec::new();
+    let mut rest = v;
+    while !rest.is_empty() {
+        // The piece up to the next `;`, and past it when a marker follows:
+        // only a marker has quotes.
+        let mut end = rest.find(';').unwrap_or(rest.len());
+        if let Some(after) = rest.get(end + 1..) {
+            let next = after.find(';').unwrap_or(after.len());
+            if after[..next].contains(['\'', '"']) {
+                end += 1 + next;
+            }
+        }
+        let piece = rest[..end].trim();
+        if parse_pep508(piece).is_some() {
+            items.push((0, piece));
+        } else {
+            let parts = piece.split(',').map(str::trim).filter(|s| !s.is_empty());
+            items.extend(parts.map(|s| (0, s)));
+        }
+        rest = rest.get(end + 1..).unwrap_or("");
+    }
+    items
 }
 
 fn parse_setup_cfg(f: &SourceFile, text: &str, read: &HashSet<&str>, out: &mut Out<'_>) -> PyFacts {
@@ -5691,6 +5711,39 @@ fast =
                 d.code == DiagCode::UnevaluatedExpression && d.message.starts_with("setup(**")
             });
             assert_eq!(noted, want, "{args}: {:?}", out.diagnostics);
+        }
+    }
+
+    #[test]
+    fn a_setup_cfg_requirement_on_one_line_keeps_its_range() {
+        for (line, want) in [
+            (
+                "crt = left[x]>=1.21.0,<2.0a0",
+                vec![("left", ">=1.21.0,<2.0a0")],
+            ),
+            (
+                "crt = left>=1,<2; right==3",
+                vec![("left", ">=1,<2"), ("right", "==3")],
+            ),
+            (
+                "crt = left>=1; python_version < '3.9'",
+                vec![("left", ">=1")],
+            ),
+        ] {
+            let text = format!("[metadata]\nname = a\n\n[options.extras_require]\n{line}\n");
+            let o = run(&[file("setup.cfg", &text)]);
+            assert!(o.diagnostics.is_empty(), "{line}: {:?}", o.diagnostics);
+            let got: Vec<(&str, &str)> = o
+                .dependencies
+                .iter()
+                .map(|d| {
+                    (
+                        d.coordinate.name.as_str(),
+                        d.constraint.as_ref().unwrap().raw.as_str(),
+                    )
+                })
+                .collect();
+            assert_eq!(got, want, "{line}");
         }
     }
 
