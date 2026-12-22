@@ -64,6 +64,8 @@ pub(crate) struct Printer {
     matches: u64,
     files_with_match: u64,
     cut_lines: u64,
+    /// Text printed from a row the server marked `text_lossy` holds U+FFFD.
+    text_lossy: bool,
     context_cut: Option<String>,
 }
 
@@ -76,6 +78,7 @@ impl Printer {
             matches: 0,
             files_with_match: 0,
             cut_lines: 0,
+            text_lossy: false,
             context_cut: None,
         }
     }
@@ -256,7 +259,12 @@ impl Printer {
         self.matched_lines += lines.len() as u64;
         self.matches += spans.iter().map(|s| s.len().max(1) as u64).sum::<u64>();
 
+        // The server marks a row for every line it sent; what is noted is
+        // the text printed here.
+        let marked = row["text_lossy"] == true;
+        let altered = |t: &str| marked && t.contains(char::REPLACEMENT_CHARACTER);
         if self.s.json == Some(JsonForm::Rg) {
+            self.text_lossy |= all.iter().any(|l| altered(&l.1));
             self.json_row(row, &all, w);
             return;
         }
@@ -303,9 +311,11 @@ impl Printer {
                     let col = (self.s.column || self.s.vimgrep).then_some(a + 1);
                     let body = if self.s.only_matching {
                         let piece = &text[a..b];
+                        self.text_lossy |= altered(piece);
                         let full = [(0, piece.len())];
                         self.s.esc.line(piece, &full, self.colors())
                     } else {
+                        self.text_lossy |= altered(text);
                         self.s.esc.line(text, &[(a, b)], self.colors())
                     };
                     let _ = writeln!(w, "{}{body}", lead(self, col));
@@ -313,6 +323,7 @@ impl Printer {
                 continue;
             }
             let col = (self.s.column && is_match).then(|| spans.first().map_or(1, |s| s.0 + 1));
+            self.text_lossy |= altered(text);
             let body = self.s.esc.line(text, &spans, self.colors());
             let _ = writeln!(w, "{}{body}", lead(self, col));
         }
@@ -400,6 +411,13 @@ impl Printer {
                 "note: {} lines shown were cut at the server's line length limit",
                 self.cut_lines
             ));
+        }
+        if self.text_lossy {
+            n.push(
+                "note: some files shown hold bytes that are not valid UTF-8, shown as U+FFFD; \
+                 a search for the copied text does not find them"
+                    .to_string(),
+            );
         }
         if let Some(c) = &self.context_cut {
             let why = match c.as_str() {
