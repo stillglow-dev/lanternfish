@@ -710,3 +710,32 @@ fn a_path_pattern_with_the_replacement_character_gets_the_note() {
     let (v, _) = call(&c, "glob", json!({"pattern": "caf.txt"}));
     assert!(v.get("query_note").is_none(), "{v}");
 }
+
+/// The pages of the browse family show the note too, in the open: their
+/// panel is folded when the answer is complete.
+#[test]
+fn the_symbol_and_find_pages_show_the_note() {
+    let s = serve(core(), tokens(), None, |_| {});
+    let cookie = s.sign_in(ALICE);
+    for (path, noted) in [
+        (format!("/symbol?sym={}", enc("Lat\u{FFFD}")), true),
+        (
+            format!("/symbol?kind=references&sym={}", enc("Lat\u{FFFD}")),
+            true,
+        ),
+        ("/symbol?sym=Latin".to_string(), false),
+        (format!("/find?q={}", enc("caf\u{FFFD}")), true),
+        ("/find?q=plain".to_string(), false),
+    ] {
+        let r = s.get(&path, Some(&cookie), &[]);
+        let t = r.text();
+        assert_eq!(r.status, 200, "{path}: {t}");
+        let n = t.matches("the query holds U+FFFD").count();
+        assert_eq!(n, usize::from(noted), "{path}: {t}");
+        if noted {
+            let (head, _) = t.split_once("the query holds U+FFFD").unwrap();
+            let folded = head.matches("<details").count() - head.matches("</details>").count();
+            assert_eq!(folded, 0, "{path}: {t}");
+        }
+    }
+}
