@@ -43,6 +43,9 @@ struct Stub {
     wrong_blob: bool,
     /// Be the Cargo group and read `Cargo.lock`, in the same JSON.
     cargo: bool,
+    /// Delete this file when asked which paths to read: after the tree was
+    /// listed and before a blob is read.
+    vanish: Option<PathBuf>,
 }
 
 impl EcosystemParser for Stub {
@@ -59,6 +62,9 @@ impl EcosystemParser for Stub {
     }
 
     fn detect(&self, paths: &[&str]) -> Vec<FileRequest> {
+        if let Some(object) = &self.vanish {
+            std::fs::remove_file(object).unwrap();
+        }
         if self.cargo {
             detect_by_basename(paths, |b| (b == "Cargo.lock").then_some(FileKind::Lockfile))
         } else {
@@ -614,6 +620,46 @@ fn a_link_and_a_path_that_is_not_utf8_are_disclosed() {
     );
 }
 
+/// A blob that is in the listing and gone when it is read.
+#[test]
+fn a_lockfile_whose_blob_is_gone_is_disclosed() {
+    let mut repo = Repo::new("gone");
+    repo.pin(
+        "refs/heads/main",
+        &[("package.json", PKG), ("package-lock.json", LOCK)],
+    );
+    let dir = repo.root.join("app.git");
+    let oid = git(&dir, &["hash-object", "--stdin"], LOCK.as_bytes());
+    let stub = Stub {
+        vanish: Some(dir.join("objects").join(&oid[..2]).join(&oid[2..])),
+        ..Stub::default()
+    };
+    let path = repo.root.join("g.db");
+    let mut w = GraphWriter::create(&path).unwrap();
+    // No cache: it would list the tree again, and git refuses to.
+    let mut corpus = extract_corpus_into(
+        &repo.manifest(),
+        &[],
+        &[&stub],
+        &opts(),
+        None,
+        Some(&mut w.locks()),
+        |_| {},
+    )
+    .unwrap();
+    let resolved = resolve::resolve(&mut corpus);
+    w.finish(&corpus, &resolved, &[], None).unwrap();
+    let conn = open_read_only(&path).unwrap();
+    assert_eq!(
+        occurrences(&conn),
+        ["refs/heads/main package-lock.json 0 not_read missing_blob not_read missing_blob"]
+    );
+    assert_eq!(
+        rows(&conn, "SELECT path, severity, code FROM diagnostic"),
+        ["package-lock.json warn missing-blob"]
+    );
+}
+
 /// The parsers of today have no reader yet: no lockfile passes for read.
 #[test]
 fn without_a_reader_no_lockfile_is_read() {
@@ -752,6 +798,37 @@ fn the_edge_budget_is_per_snapshot_and_counts_stored_content() {
     for t in ["bf_lock", "bf_lock_entry", "bf_lock_edge"] {
         assert_eq!(n(&conn, t), 0, "{t}");
     }
+}
+
+/// A lockfile that does not fit uses up nothing, so a smaller one after it
+/// is still read.
+#[test]
+fn a_smaller_lockfile_is_read_after_one_that_does_not_fit() {
+    let mut repo = Repo::new("overflow");
+    let all = "[[1, 0], [2, 1], [1, 2]]";
+    let two = LOCK.replace(all, "[[1, 0], [2, 1]]");
+    let one = LOCK.replace(all, "[[1, 0]]");
+    repo.pin(
+        "refs/heads/main",
+        &[
+            ("a/package-lock.json", &two),
+            ("b/package-lock.json", LOCK),
+            ("c/package-lock.json", &one),
+            ("d/package-lock.json", &one),
+        ],
+    );
+    let conn = repo.build(&[&Stub::default()], &edges_cap(3));
+    assert_eq!(
+        occurrences(&conn),
+        [
+            "refs/heads/main a/package-lock.json 1 read - read -",
+            "refs/heads/main b/package-lock.json 0 not_read snapshot_budget not_read \
+             snapshot_budget",
+            "refs/heads/main c/package-lock.json 1 read - read -",
+            "refs/heads/main d/package-lock.json 0 not_read snapshot_budget not_read \
+             snapshot_budget",
+        ]
+    );
 }
 
 /// Parser groups take from the budget in their order, not by path. What one
