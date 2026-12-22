@@ -21,11 +21,12 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use common::{exhaustive, query, ref_at, repo_entry, synth_repo};
+use common::{exhaustive, query, ref_at, repo_entry, synth_repo, wait_for_writer_lock};
 use lanternfish_core::{Engine, HitKey, Manifest, Query};
 use lanternfish_index::snapshot::{CURRENT_FILE, SEGMENTS_DIR, read_record};
 use lanternfish_index::update::{TEST_COUNT_FAULTS_ENV, TEST_CRASH_AT_ENV, TEST_PAUSE_ENV};
@@ -200,7 +201,11 @@ fn kill_9_during_update_leaves_old_or_new() {
     let run_once = |state: &mut String, t: &mut Tally, delay: Option<Duration>| {
         let (target_path, target_fp) = if *state == fa { (&pb, &fb) } else { (&pa, &fa) };
         let started = Instant::now();
-        let mut child = update_cmd(target_path, &dir, pause_ms).spawn().unwrap();
+        let log = tmp.path().join("update.stderr");
+        let mut child = update_cmd(target_path, &dir, pause_ms)
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap();
         let mut was_finished = match delay {
             Some(d) => {
                 std::thread::sleep(d);
@@ -218,7 +223,12 @@ fn kill_9_during_update_leaves_old_or_new() {
             was_finished = true;
             t.finished += 1;
         } else {
-            assert!(!was_finished, "update failed: {st}");
+            assert!(
+                !was_finished && st.signal() == Some(9),
+                "update failed: {st}: {}",
+                std::fs::read_to_string(&log).unwrap()
+            );
+            wait_for_writer_lock(&dir);
             t.killed += 1;
         }
         // Exactly the old or the new generation, and it verifies.
@@ -435,10 +445,13 @@ fn kill_9_during_compaction_leaves_old_or_new_and_keeps_pins() {
         if child.try_wait().unwrap().is_none() {
             child.kill().unwrap();
         }
-        let was_killed = !child.wait().unwrap().success();
+        let st = child.wait().unwrap();
+        let was_killed = st.signal() == Some(9);
         if was_killed {
+            wait_for_writer_lock(&dir);
             killed += 1;
         } else {
+            assert!(st.success(), "compaction failed: {st}");
             finished += 1;
         }
         let mut e = SpikeEngine::legacy_d2();
@@ -644,7 +657,6 @@ fn kill_9_at_every_compaction_fault_point() {
 /// Kills `lanternfish compact` at every fault point of a run from a fresh
 /// pre-state each time (see the test above); returns the point names.
 fn every_fault_point(fx: &CompactFixture, root: &Path, hold_pin: bool) -> Vec<String> {
-    use std::os::unix::process::ExitStatusExt;
     std::fs::create_dir_all(root).unwrap();
     let tmp_path = root;
     // Learn the fault points from one unkilled run.
@@ -699,6 +711,7 @@ fn every_fault_point(fx: &CompactFixture, root: &Path, hold_pin: bool) -> Vec<St
             Some(9),
             "point {k} ({name}): the run must die from SIGKILL there, not exit or fail ({st:?})"
         );
+        wait_for_writer_lock(dir);
         let mut e = SpikeEngine::legacy_d2();
         let snap = e.open_current(dir).unwrap();
         assert_eq!(snap.manifest_fingerprint(), fx.fb, "point {k} ({name})");

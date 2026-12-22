@@ -441,16 +441,20 @@ fn stop_is_consulted_per_window() {
     }
 }
 
-/// Review M1: many short matching lines in one window, with a pattern
-/// whose lazy DFA keeps growing (`[ab]*a[ab]{n}c` over random `a`/`b`
-/// lines) so it gives up and a fallback engine runs. The bounded
-/// backtracker clears a visited set sized to the rest of the window on
-/// every search, which made one window's cost grow with the square of its
-/// line count (64 KB took 42 times the 16 KB time instead of 4). The buffer
-/// regex now runs without it. `ScanWork` cannot see engine internals, so
-/// this compares times within one run: the best of 7 warm scans at 16 KB
-/// and at 64 KB, one window each. Linear is 4; the bound leaves room for
-/// noise on a loaded machine.
+/// Review M1: many short matching lines in one window, with patterns over
+/// random `a`/`b` lines chosen to make the lazy DFA grow
+/// (`[ab]*a[ab]{n}c`). The test guards against extra work per search that
+/// grows with the rest of the window, which makes one window's cost grow
+/// with the square of its line count. It does not catch the bounded
+/// backtracker, which once did that (64 KB took 42 times the 16 KB time
+/// instead of 4) and which the buffer regex is now built without: the test
+/// still passes with `backtrack(true)` switched back on. `ScanWork` cannot
+/// see engine internals, so this compares times within one run: the best
+/// warm scan at 16 KB and at 64 KB, one window each, taken in turns so that
+/// a slow spell on a loaded machine falls on both sizes. It takes 50 rounds,
+/// and up to 500 while the ratio is still over the bound. Noise only adds
+/// time, so more rounds bring each best closer to the real cost; a quadratic
+/// cost that dominates the time stays over the bound. Linear is 4.
 #[test]
 fn one_window_of_matching_lines_scales_linearly() {
     let mut seed = 0x1234_5678u64;
@@ -464,24 +468,28 @@ fn one_window_of_matching_lines_scales_linearly() {
         }
         c.push(b'\n');
     }
-    let best = |v: &Verifier, d: &[u8]| {
-        let mut out = Vec::new();
-        v.scan_with(d, &mut out, &|| false, WINDOW_BYTES);
-        (0..7)
-            .map(|_| {
-                out.clear();
-                let t = std::time::Instant::now();
-                v.scan_with(d, &mut out, &|| false, WINDOW_BYTES);
-                t.elapsed()
-            })
-            .min()
-            .unwrap()
+    let time = |v: &Verifier, d: &[u8], out: &mut Vec<LineMatch>| {
+        out.clear();
+        let t = std::time::Instant::now();
+        v.scan_with(d, out, &|| false, WINDOW_BYTES);
+        t.elapsed()
     };
     for p in [r"[ab]*a[ab]{20}c|b", r"[^x]*a[^x]{40}c|b"] {
         let v = Verifier::new(&query(p, true, true)).unwrap();
         let small = &c[..=c[..16_000].iter().rposition(|&b| b == b'\n').unwrap()];
-        let (ts, tl) = (best(&v, small), best(&v, &c));
-        let ratio = tl.as_secs_f64() / ts.as_secs_f64();
+        let mut out = Vec::new();
+        time(&v, small, &mut out);
+        time(&v, &c, &mut out);
+        let (mut ts, mut tl) = (std::time::Duration::MAX, std::time::Duration::MAX);
+        let mut ratio = f64::INFINITY;
+        for round in 1..=500 {
+            ts = ts.min(time(&v, small, &mut out));
+            tl = tl.min(time(&v, &c, &mut out));
+            ratio = tl.as_secs_f64() / ts.as_secs_f64();
+            if round >= 50 && ratio < 6.5 {
+                break;
+            }
+        }
         eprintln!("{p}: 16 KB {ts:?}, 64 KB {tl:?}, ratio {ratio:.1}");
         assert!(
             ratio < 6.5,
