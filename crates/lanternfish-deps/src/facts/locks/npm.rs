@@ -78,6 +78,8 @@ fn read_counted(bytes: &[u8], limits: &Limits, caps: &LockCaps) -> (LockGraph, u
             }
             reader.nested(dependencies, ROOT)
         }
+        // npm leaves the list out for a project that depends on nothing.
+        ("1", None, None) => Ok(()),
         ("1" | "2" | "3", ..) => Err(LockReason::ParseError),
         _ => Err(LockReason::UnsupportedVersion),
     };
