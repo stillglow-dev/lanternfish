@@ -280,9 +280,9 @@ check "ci.yml runs every part" 0 0 "$(cat "$ROOT/.github/workflows/ci.yml")" "^ 
 CI="$ROOT/.github/workflows/ci.yml"
 job() { awk -v want="  $1:" '/^  [A-Za-z0-9_-]+:$/ { in_job = ($0 == want) } /^[^ #]/ { in_job = 0 } in_job' "$CI"; }
 weekly="17 6 * * 0"
-daily="43 1,7,13,19 * * *"
+daily="13 3,5,9,21 * * *"
 check "the gate stays weekly, the macOS tests are tried several times a day" 0 0 \
-  "$(sed -n 's/^    - cron: "\(.*\)"$/\1/p' "$CI" | tr '\n' '|')" "^17 6 \* \* 0|43 1,7,13,19 \* \* \*|\$"
+  "$(sed -n 's/^    - cron: "\(.*\)"$/\1/p' "$CI" | tr '\n' '|')" "^17 6 \* \* 0|13 3,5,9,21 \* \* \*|\$"
 gate_job="$(job gate)"
 needed="$(job macos-needed)"
 macos="$(job macos)"

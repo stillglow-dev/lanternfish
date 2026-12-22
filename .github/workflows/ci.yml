@@ -11,13 +11,15 @@
 # One full gate takes about 83 minutes, so nothing here runs on push or
 # pull_request. Triggers: two schedules, and manual runs.
 #   Sunday 06:17 UTC   the gate.
-#   every day, 01:43, 07:43, 13:43 and 19:43 UTC
+#   every day, 03:13, 05:13, 09:13 and 21:13 UTC
 #                      the macOS tests, on main. GitHub often has no Mac
 #                      free, and then cancels a job that has not run a step,
-#                      so they are tried several times a day. A short Linux
-#                      job, macos-needed, first asks the API what earlier
-#                      runs found on this commit of main. The newest result
-#                      of each part counts:
+#                      so they are tried several times a day. Macs are
+#                      scarce: adjust the hours from experience, two hours
+#                      apart or more, so that one try is over before the
+#                      next. A short Linux job, macos-needed, first asks the
+#                      API what earlier runs found on this commit of main.
+#                      The newest result of each part counts:
 #                        a part failed       macos-needed fails, so the run
 #                                            is red; no Mac is asked for
 #                        every part passed   no Mac is asked for
@@ -48,7 +50,7 @@ name: gate (amd64)
 on:
   schedule:
     - cron: "17 6 * * 0"
-    - cron: "43 1,7,13,19 * * *"
+    - cron: "13 3,5,9,21 * * *"
   workflow_dispatch:
     inputs:
       full:
