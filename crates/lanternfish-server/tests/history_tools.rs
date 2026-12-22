@@ -2105,6 +2105,54 @@ fn line_history_oracle_agrees_with_git() {
     );
 }
 
+/// R156 stage 2: the two line-history oracles agree. O6 lets git map the
+/// range itself (plain `log -L` along every root path, each merge grafted
+/// to one parent), so it shares no line arithmetic with O5 or with the
+/// product's walk, which is O5's method in other data structures. Equal
+/// commits and changed merges on every case; a case with too many paths for
+/// O6 is counted and must stay rare.
+#[test]
+fn line_history_oracles_agree() {
+    const MAX_PATHS: usize = 4096;
+    let (mut n, mut skipped, mut paths_wider) = (0u32, Vec::new(), 0u32);
+    let mut bad = Vec::new();
+    oracle_cases(|name, _, g, sh| {
+        let o5 = oracle_of(g, sh);
+        let hx = lanternfish_oracle::history::HistoryOracle::new(&g.git_dir, HashAlgo::Sha1);
+        let Some(o6) = hx
+            .line_history_paths(&sh.tip, sh.path.as_bytes(), sh.start, sh.end, MAX_PATHS)
+            .unwrap()
+        else {
+            skipped.push(name.to_owned());
+            return;
+        };
+        n += 1;
+        if o6.commits != o5.commits || o6.merges_changed != o5.merges_changed {
+            bad.push(format!(
+                "{name}: O5 {:?} {:?}, O6 {:?} {:?}",
+                names(sh, &o5.commits),
+                names(sh, &o5.merges_changed),
+                names(sh, &o6.commits),
+                names(sh, &o6.merges_changed)
+            ));
+        }
+        if !o5.merges_one_side.is_empty() {
+            paths_wider += 1;
+        }
+    });
+    println!(
+        "O5 == O6: {n} cases compared ({paths_wider} with a one-sided merge), {} skipped \
+         (over {MAX_PATHS} paths): {skipped:?}",
+        skipped.len()
+    );
+    assert!(bad.is_empty(), "{} differ:\n{}", bad.len(), bad.join("\n"));
+    assert!(skipped.len() <= 5, "O6 skipped {} cases", skipped.len());
+    assert!(
+        paths_wider >= 20,
+        "only {paths_wider} cases where O6 must leave git's rule"
+    );
+}
+
 /// R156 review M1: O5 aligns as `log -L` does. On the linear repeated-line
 /// case it lists `root` (the inserted lines align at 6-7), as `log -L`
 /// does, while the product's blame, with the indent heuristic, names
