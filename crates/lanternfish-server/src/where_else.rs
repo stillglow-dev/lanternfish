@@ -892,7 +892,8 @@ fn envelope(
     k: usize,
 ) -> Envelope<WhereOut> {
     let occurrence_count = rows.len() as u64;
-    if rows.len() > k {
+    let k_cut = rows.len() > k;
+    if k_cut {
         rows.truncate(k);
         complete = false;
         truncation.get_or_insert(Truncation::KLimit);
@@ -907,7 +908,8 @@ fn envelope(
             break;
         }
     }
-    if keep < rows.len() {
+    let cap_cut = keep < rows.len();
+    if cap_cut {
         rows.truncate(keep);
         complete = false;
         if matches!(truncation, None | Some(Truncation::KLimit)) {
@@ -923,10 +925,10 @@ fn envelope(
     let mut env = Envelope::of(
         ctx,
         complete,
-        truncation.map(|kind| TruncationReason {
-            also: Vec::new(),
-            kind,
-            hint: hint.map(String::from),
+        truncation.map(|kind| {
+            TruncationReason::new(kind, hint.unwrap_or_default())
+                .and(Truncation::KLimit, k_cut)
+                .and(Truncation::Cap, cap_cut)
         }),
         skipped,
         WhereOut {
