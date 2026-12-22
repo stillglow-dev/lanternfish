@@ -113,6 +113,10 @@ if [ "$MODE" = stop ]; then
   echo $$ >"$REC/hung.pid"
   sleep 300
 fi
+if [ "$MODE" = hold ]; then
+  echo $$ >"$REC/hung.pid"
+  until [ -e "$REC/go" ]; do sleep 0.1; done
+fi
 printf 'b: no newline at the end'
 SH
 cat >scripts/c-test.sh <<'SH'
@@ -327,6 +331,8 @@ stopped() { # SIGNAL, "-" for the whole group or "" for the gate alone, more sig
 stopped INT -
 stopped TERM -
 stopped TERM ""
+stopped HUP -
+stopped HUP ""
 # What stops the gate can also stop the ps that lists what is to be stopped.
 STUBS="$TMP/slow" PKILL_LATE=0.2 stopped TERM -
 # With no list at all, the files get their TERM all the same.
@@ -347,6 +353,20 @@ wait_gate 30
 gone "the gate is killed: its files are stopped all the same" 20
 # (What a killed gate cannot stop itself: its watcher of the disk.)
 kill -KILL -- "-$group" 2>/dev/null
+
+# ---- a gate that ignores HUP, as under nohup, goes on after one
+START=(python3 -I -c 'import os, signal, sys
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+os.execvp(sys.argv[1], sys.argv[1:])')
+start_stop hold
+START=(env)
+kill -HUP -- "-$GATE_PID"
+sleep 0.5
+: >"$REC/go"
+wait_gate 90
+truth "HUP to the group of a gate that ignores it: it goes on, GATE PASS" \
+  "$([ "$rc" = 0 ] && grep -q '^GATE PASS ' <<<"$out"; echo $?)" "exit $rc, $out"
+all_ran "... and every file ran, once"
 
 # ---- the shells of the installer's test: its own driver, with a toy in
 # place of the tests

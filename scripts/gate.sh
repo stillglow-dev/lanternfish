@@ -691,7 +691,7 @@ cleanup() {
   HAVE_LOCK=0
 }
 trap cleanup EXIT
-trap 'exit 130' INT TERM
+trap 'exit 130' INT TERM HUP
 
 # ---- disk, before waiting for anything. What tests left behind is the
 # likeliest thing to be in the way: when the gate is free, it is cleared
@@ -869,9 +869,11 @@ except AttributeError:  # macOS
 jobs = int(sys.argv[2] or max(2, cpus // 2))
 gate = os.getppid()
 asked = []
-# (INT is ignored in a job a script starts with &: cleanup() sends TERM.)
-for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
-    signal.signal(s, lambda n, _: asked.append(n))
+# What the gate was started to ignore, as HUP under nohup, stays ignored; not
+# TERM, which cleanup() sends.
+for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
+    if s == signal.SIGTERM or signal.getsignal(s) != signal.SIG_IGN:
+        signal.signal(s, lambda n, _: asked.append(n))
 # Ignored by whoever started the gate, it would be ignored in the files too,
 # and hide the exit codes of what they start.
 signal.signal(signal.SIGCHLD, signal.SIG_DFL)
