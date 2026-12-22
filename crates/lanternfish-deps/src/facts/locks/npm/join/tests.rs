@@ -254,6 +254,14 @@ fn a_version_1_range_that_moved_is_stale() {
         ("1.2.0", "", "read"),
         ("1.2.0", "^2.0.0", STALE),
         ("1.2.0", "<1", STALE),
+        // An operator before a wildcard.
+        ("2.1.0", "<2.x", STALE),
+        ("1.5.0", ">1.x", STALE),
+        ("1.2.5", "<1.2.x", STALE),
+        ("1.0.0", ">*", STALE),
+        ("1.0.0", "<x", STALE),
+        ("2.5.0", ">=1.x", "read"),
+        ("1.9.0", "^1.2.x", "read"),
         // A pre-release is only in a range that names one.
         ("2.0.0-rc.1", "^1.0.0", STALE),
         ("2.0.0-rc.1", "^2.0.0-rc.0", "read"),
