@@ -430,7 +430,12 @@ impl<'t> Reader<'t, '_> {
                 self.skip_entry();
                 continue;
             };
-            match self.nested_entry(o, m) {
+            let entry = if m.key.len() <= self.caps.key_bytes {
+                self.nested_entry(o, m)
+            } else {
+                None
+            };
+            match entry {
                 None => {
                     self.places.set(folder, Slot::Skipped);
                     self.skip_entry();
