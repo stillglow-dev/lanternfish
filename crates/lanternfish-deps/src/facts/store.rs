@@ -99,7 +99,8 @@ CREATE TABLE bf_lock(
   edges_reason TEXT,
   skipped INTEGER NOT NULL,         -- entries or lines skipped
   dangling INTEGER NOT NULL,        -- stated edges with no target in the file; for yarn
-                                    -- classic, not those whose name has no entry
+                                    -- classic, not those whose key is missing: only the
+                                    -- occurrence can judge them
   UNIQUE(blob_oid, format)
 );
 -- One installed instance. n: ordinal in file order.

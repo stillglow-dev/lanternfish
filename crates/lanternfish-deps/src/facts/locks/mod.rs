@@ -600,7 +600,8 @@ pub struct LockGraph {
     /// Entries or lines skipped.
     pub skipped: u64,
     /// Stated edges with no target in the file. For yarn classic, not those
-    /// whose name has no entry: only the occurrence can judge them.
+    /// whose key is missing: the bytes cannot tell a missing package from
+    /// one the file leaves out, so such an edge is an [`OpenEdge`] instead.
     pub dangling: u64,
     /// Installed instances, in file order.
     pub entries: Vec<LockEntry>,
@@ -706,6 +707,50 @@ impl LockGraph {
             h.update(&e.kind_code().to_le_bytes());
         }
         *h.finalize().as_bytes()
+    }
+}
+
+/// An edge that yarn classic states and whose key the file does not have.
+///
+/// Classic leaves out a pattern that a workspace member satisfies, so the
+/// bytes alone cannot say whether a package is missing. The edge changes
+/// neither [`LockGraph::status`] nor [`LockGraph::dangling`] and has no
+/// `one_of` link: the graph is shared, and the members are not. Each
+/// occurrence judges it ([`LockOccurrence::judged`]).
+///
+/// It is never stored: the range can be a URL that holds credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenEdge {
+    /// Ordinal of the entry that states it.
+    pub parent: u32,
+    /// The name in the key, which can be an alias.
+    pub name: String,
+    /// The range as stated.
+    pub range: String,
+    /// Whether the file has an entry with another key of this name.
+    pub name_has_entry: bool,
+}
+
+/// What a reader returns: the graph, and beside it what only an occurrence
+/// can settle.
+///
+/// A reader hands over **every** open edge. One that it drops cannot be
+/// noticed later, and the lockfile would read as complete. They count
+/// towards [`LockCaps::edges`] while reading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockReading {
+    /// What the bytes state.
+    pub graph: LockGraph,
+    /// Edges the bytes cannot settle; empty except for yarn classic.
+    pub open: Vec<OpenEdge>,
+}
+
+impl From<LockGraph> for LockReading {
+    fn from(graph: LockGraph) -> Self {
+        LockReading {
+            graph,
+            open: Vec::new(),
+        }
     }
 }
 
@@ -903,12 +948,55 @@ pub struct LockOccurrence {
 
 impl LockOccurrence {
     /// A lockfile that was read; the status starts as the graph's own.
-    pub fn read(path: String, blob_oid: String, graph: LockGraph) -> Self {
+    ///
+    /// Open edges are not judged here. Each then counts as a package that
+    /// is missing, so entries and edges are at best partial
+    /// ([`LockReason::Dangling`]): a caller that forgets
+    /// [`LockOccurrence::judged`] never gets a lockfile that is read.
+    pub fn read(path: String, blob_oid: String, reading: impl Into<LockReading>) -> Self {
+        let LockReading { graph, open } = reading.into();
+        let mut status = graph.status;
+        if !open.is_empty() {
+            status.lose_entries(LockReason::Dangling);
+        }
+        Self::with_status(path, blob_oid, graph, status)
+    }
+
+    /// A lockfile that was read, with every open edge settled.
+    /// `is_member` says whether a member of the workspace at the lockfile's
+    /// directory has the edge's name and satisfies its range.
+    ///
+    /// | A member satisfies it | The name has entries | Result |
+    /// |---|---|---|
+    /// | yes | either | edges [`LockReason::MemberEdge`] |
+    /// | no | yes | edges [`LockReason::Overrides`] |
+    /// | no | no | entries and edges [`LockReason::Dangling`] |
+    pub fn judged(
+        path: String,
+        blob_oid: String,
+        reading: LockReading,
+        mut is_member: impl FnMut(&OpenEdge) -> bool,
+    ) -> Self {
+        let LockReading { graph, open } = reading;
+        let mut status = graph.status;
+        for e in &open {
+            if is_member(e) {
+                status.lose_edges(LockReason::MemberEdge);
+            } else if e.name_has_entry {
+                status.lose_edges(LockReason::Overrides);
+            } else {
+                status.lose_entries(LockReason::Dangling);
+            }
+        }
+        Self::with_status(path, blob_oid, graph, status)
+    }
+
+    fn with_status(path: String, blob_oid: String, graph: LockGraph, status: LockStatus) -> Self {
         LockOccurrence {
             path,
             blob_oid,
             format: graph.format,
-            status: graph.status,
+            status,
             content: LockContent::Graph(Box::new(graph)),
             loose: Vec::new(),
             modules: Vec::new(),

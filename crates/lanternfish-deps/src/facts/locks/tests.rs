@@ -220,6 +220,77 @@ fn an_occurrence_is_the_worse_of_the_bytes_and_its_snapshot() {
     assert_eq!(bytes.worse(LockStatus::default()), bytes);
 }
 
+fn open(name: &str, name_has_entry: bool) -> OpenEdge {
+    OpenEdge {
+        parent: 0,
+        name: name.into(),
+        range: "^1.0.0".into(),
+        name_has_entry,
+    }
+}
+
+fn classic(open: Vec<OpenEdge>) -> LockReading {
+    let mut graph = graph(2, vec![edge(1, 0)]);
+    graph.format = LockFormat::Yarn;
+    LockReading { graph, open }
+}
+
+fn judge(reading: LockReading, members: &[&str]) -> LockOccurrence {
+    LockOccurrence::judged("yarn.lock".into(), "b1".into(), reading, |e| {
+        members.contains(&e.name.as_str())
+    })
+}
+
+#[test]
+fn an_occurrence_judges_every_open_edge() {
+    use LockReason::{Dangling, MemberEdge, Overrides};
+    let (none, other) = (|| open("a", false), || open("b", true));
+    for (edges, members, entries_why, edges_why) in [
+        (vec![], vec![], None, None),
+        (vec![none()], vec!["a"], None, Some(MemberEdge)),
+        (vec![other()], vec!["b"], None, Some(MemberEdge)),
+        (vec![other()], vec![], None, Some(Overrides)),
+        (vec![none()], vec![], Some(Dangling), Some(Dangling)),
+        // Of several, the first reason in order of precedence.
+        (vec![none(), other()], vec!["a"], None, Some(Overrides)),
+        (
+            vec![other(), none()],
+            vec!["b"],
+            Some(Dangling),
+            Some(Dangling),
+        ),
+    ] {
+        let reading = classic(edges);
+        let o = judge(reading.clone(), &members);
+        let case = format!("{:?} {members:?}", reading.open);
+        assert_eq!(o.status.entries_reason(), entries_why, "{case}");
+        assert_eq!(o.status.edges_reason(), edges_why, "{case}");
+        // The graph is shared, so no member may show in it.
+        assert_eq!(o.content, LockContent::Graph(Box::new(reading.graph)));
+    }
+}
+
+#[test]
+fn judging_does_not_improve_what_the_bytes_lost() {
+    let mut reading = classic(vec![open("a", false)]);
+    reading.graph.status.lose_edges(LockReason::EdgeCap);
+    let o = judge(reading.clone(), &["a"]);
+    assert_eq!(o.status, reading.graph.status);
+    let o = judge(reading, &[]);
+    assert_eq!(o.status.entries_reason(), Some(LockReason::Dangling));
+    assert_eq!(o.status.edges_reason(), Some(LockReason::EdgeCap));
+}
+
+#[test]
+fn open_edges_that_nobody_judged_are_never_read() {
+    for name_has_entry in [false, true] {
+        let reading = classic(vec![open("a", name_has_entry)]);
+        let o = LockOccurrence::read("yarn.lock".into(), "b1".into(), reading);
+        assert_eq!(o.status.entries_reason(), Some(LockReason::Dangling));
+        assert_eq!(o.status.edges_reason(), Some(LockReason::Dangling));
+    }
+}
+
 #[test]
 fn starts_round_trip_and_impossible_pairs_are_refused() {
     let all = [
