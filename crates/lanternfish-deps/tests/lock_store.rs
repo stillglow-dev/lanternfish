@@ -20,9 +20,10 @@ use lanternfish_deps::facts::locks::{
 };
 use lanternfish_deps::facts::store::has_lock_facts;
 use lanternfish_deps::js::JsParser;
+use lanternfish_deps::parser::detect_by_basename;
 use lanternfish_deps::store::{GraphWriter, open_read_only};
 use lanternfish_deps::{
-    Corpus, Ecosystem, EcosystemParser, ExtractCache, ExtractOptions, FileRequest, Limits,
+    Corpus, Ecosystem, EcosystemParser, ExtractCache, ExtractOptions, FileKind, FileRequest, Limits,
     ModuleIdx, NeverIndexContent, ParseInput, ParseOutput, ParserGroup, default_parsers,
     extract_corpus_into, resolve, store,
 };
@@ -30,7 +31,7 @@ use rusqlite::Connection;
 
 const REPO: &str = "example.test/app";
 
-/// Reads `package-lock.json` only: `packages` are the entries, `edges` the
+/// Reads `package-lock.json`: `packages` are the entries, `edges` the
 /// `[child, parent]` pairs, `loose` a number of loose rows. The module in
 /// the lockfile's folder starts at entry 0.
 #[derive(Debug, Default)]
@@ -40,11 +41,17 @@ struct Stub {
     impure: Option<AtomicU32>,
     /// Report another blob than the one that was given.
     wrong_blob: bool,
+    /// Be the Cargo group and read `Cargo.lock`, in the same JSON.
+    cargo: bool,
 }
 
 impl EcosystemParser for Stub {
     fn group(&self) -> ParserGroup {
-        ParserGroup::Js
+        if self.cargo {
+            ParserGroup::GoCargo
+        } else {
+            ParserGroup::Js
+        }
     }
 
     fn ecosystems(&self) -> &'static [Ecosystem] {
@@ -52,17 +59,27 @@ impl EcosystemParser for Stub {
     }
 
     fn detect(&self, paths: &[&str]) -> Vec<FileRequest> {
-        JsParser.detect(paths)
+        if self.cargo {
+            detect_by_basename(paths, |b| {
+                (b == "Cargo.lock").then_some(FileKind::Lockfile)
+            })
+        } else {
+            JsParser.detect(paths)
+        }
     }
 
     fn parse(&self, input: &ParseInput<'_>) -> ParseOutput {
-        let mut out = JsParser.parse(input);
+        let (mut out, name, format) = if self.cargo {
+            (ParseOutput::default(), "Cargo.lock", LockFormat::Cargo)
+        } else {
+            (JsParser.parse(input), "package-lock.json", LockFormat::Npm)
+        };
         for f in input.files {
-            let Some(dir) = f.path.strip_suffix("package-lock.json") else {
+            let Some(dir) = f.path.strip_suffix(name) else {
                 continue;
             };
             let v: serde_json::Value = serde_json::from_slice(&f.bytes).unwrap();
-            let mut d = LockDraft::new(LockFormat::Npm, Some("3".into()));
+            let mut d = LockDraft::new(format, Some("3".into()));
             for (n, (key, p)) in v["packages"].as_object().unwrap().iter().enumerate() {
                 let mut name = key.rsplit("node_modules/").next().unwrap().to_string();
                 if let Some(c) = &self.impure {
@@ -638,6 +655,43 @@ fn the_edge_budget_is_per_snapshot_and_counts_stored_content() {
     for t in ["bf_lock", "bf_lock_entry", "bf_lock_edge"] {
         assert_eq!(n(&conn, t), 0, "{t}");
     }
+}
+
+/// Parser groups take from the budget in their order, not by path. What one
+/// snapshot has no room for is still there for the next one with the same
+/// files, whose copy comes from the cache.
+#[test]
+fn a_snapshot_without_room_takes_nothing_from_another() {
+    let mut repo = Repo::new("groups");
+    repo.pin(
+        "refs/heads/a",
+        &[("Cargo.lock", LOCK), ("package-lock.json", LOCK)],
+    );
+    repo.pin("refs/heads/b", &[("Cargo.lock", LOCK)]);
+    repo.pin(
+        "refs/heads/c",
+        &[("Cargo.lock", LOCK), ("package-lock.json", LOCK)],
+    );
+    let cargo = Stub {
+        cargo: true,
+        ..Stub::default()
+    };
+    let conn = repo.build(&[&Stub::default(), &cargo], &edges_cap(4));
+    assert_eq!(
+        occurrences(&conn),
+        [
+            "refs/heads/a Cargo.lock 0 not_read snapshot_budget not_read snapshot_budget",
+            "refs/heads/a package-lock.json 1 read - read -",
+            "refs/heads/b Cargo.lock 1 read - read -",
+            "refs/heads/c Cargo.lock 0 not_read snapshot_budget not_read snapshot_budget",
+            "refs/heads/c package-lock.json 1 read - read -",
+        ]
+    );
+    // The same bytes under another name are another content.
+    assert_eq!(
+        rows(&conn, "SELECT format FROM bf_lock ORDER BY 1"),
+        ["cargo", "npm"]
+    );
 }
 
 /// 50,000 loose rows fit in a snapshot: the sixth lockfile with 10,000 has
