@@ -113,6 +113,28 @@ if [ "$MODE" = stop ]; then
   echo $$ >"$REC/hung.pid"
   sleep 300
 fi
+if [ "$MODE" = kin ]; then
+  # Three processes, each found in one way only: by the session, by the
+  # process group (when ps gives no session), and, deaf to TERM in a session
+  # of its own, by its parent and then by having been known before.
+  (set -m; sleep 300 & echo $! >"$REC/session.pid")
+  (sleep 300 & echo $! >"$REC/group.pid")
+  python3 -I -c 'import os, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+os.setsid()
+open(sys.argv[1], "w").close()
+time.sleep(300)' "$REC/ready" &
+  echo $! >"$REC/child.pid"
+  until [ -e "$REC/ready" ]; do sleep 0.1; done
+  echo $$ >"$REC/hung.pid"
+  sleep 300
+fi
+if [ "$MODE" = between ]; then
+  # TERM for the runner once it has seen this file end, and before it starts
+  # the next.
+  runner="$(ps -o ppid= -p "$PPID")"
+  (while kill -0 "$PPID"; do sleep 0.01; done; kill -TERM $runner) >/dev/null 2>&1 &
+fi
 if [ "$MODE" = hold ]; then
   echo $$ >"$REC/hung.pid"
   until [ -e "$REC/go" ]; do sleep 0.1; done
@@ -160,7 +182,8 @@ shift
 source "$gate" --full HEAD
 MOCK
 PS="$(command -v ps)"
-mkdir "$TMP/slow" "$TMP/broken"
+mkdir "$TMP/slow" "$TMP/broken" "$TMP/nosess"
+printf '#!/bin/sh\n%s "$@" | awk "{ \\$4 = 0; print }"\n' "$PS" >"$TMP/nosess/ps" # as on macOS
 printf '#!/bin/sh\nsleep 0.3\nexec %s "$@"\n' "$PS" >"$TMP/slow/ps"
 printf '#!/bin/sh\nexit 1\n' >"$TMP/broken/ps"
 chmod +x "$TMP"/*/ps
@@ -244,6 +267,9 @@ for v in 0 -1 2.5 two; do
   LF_GATE_SCRIPT_JOBS=$v gate pass
   truth "a limit of $v is refused, and nothing runs" \
     "$([ "$rc" = 2 ] && grep -q "LF_GATE_SCRIPT_JOBS is not a whole number of at least 1: $v" <<<"$out" && [ ! -e "$REC/ran" ]; echo $?)" "$out"
+  LF_GATE_SCRIPT_S=$v gate pass
+  truth "... and so is a time limit of $v" \
+    "$([ "$rc" = 2 ] && grep -q "LF_GATE_SCRIPT_S is not a whole number of at least 1: $v" <<<"$out" && [ ! -e "$REC/ran" ]; echo $?)" "$out"
 done
 
 # ---- one failure among them fails the gate
@@ -291,7 +317,23 @@ truth "... the log says so, after what the file had written" \
   "$(sed -n '/^b: out$/,/^--- /p' <<<"$log" | grep '^--- ops/x/b-test.sh: stopped: still running after 2 s' >/dev/null; echo $?)" "$log"
 all_ran "... and the others still ran"
 gone "... and nothing of it is left, deaf to TERM or in a process group of its own" 0
+export LF_GATE_SCRIPT_S=4
+[ "$(uname)" = Linux ] || echo "skip a process found by its session alone: ps gives no session here"
+for stubs in "" "$TMP/nosess"; do
+  STUBS="$stubs" gate kin
+  # What cannot be found without a session.
+  if [ -n "$stubs" ] || [ "$(uname)" != Linux ]; then
+    kill -KILL "$(cat "$REC/session.pid")" 2>/dev/null
+    rm "$REC/session.pid"
+  fi
+  gone "... nor are processes whose parent is gone, or with a session of their own${stubs:+, when ps gives no session}" 0
+done
 unset LF_GATE_SCRIPT_S
+
+# ---- the runner itself is told to stop: what did not run to its end is no pass
+LF_GATE_SCRIPT_JOBS=1 gate between
+truth "the runner is stopped before the next file: GATE FAIL" "$([ "$rc" = 1 ] && grep -q "$FAILED_AS" <<<"$out"; echo $?)" "$out
+$log"
 
 # ---- a name that the shell would split or expand
 git checkout -q -b names
@@ -347,12 +389,15 @@ stopped() { # SIGNAL, "-" for the whole group or "" for the gate alone, more sig
 stopped INT -
 stopped INT - "INT INT"
 stopped TERM -
-stopped TERM ""
+LF_GATE_SCRIPT_JOBS=1 stopped TERM ""
+truth "... and no other file was started" "$([ "$(cat "$REC/ran")" = b ]; echo $?)" "$(cat "$REC/ran")"
 stopped HUP -
 stopped HUP ""
 stopped TERM "" "TERM HUP INT TERM"
 # What stops the gate can also stop the ps that lists what is to be stopped.
 STUBS="$TMP/slow" PKILL_LATE=0.2 stopped TERM -
+# ... and go on doing so, as a Ctrl-C held down does: ps is out of its reach.
+STUBS="$TMP/slow" stopped TERM - "TERM TERM TERM TERM TERM TERM TERM"
 # With no list at all, the files get their TERM all the same.
 STUBS="$TMP/broken" start_stop
 kill -TERM "$GATE_PID"
@@ -362,6 +407,25 @@ wait_gate 30
 truth "ps fails every time: the gate still stops, and the files could clean up" \
   "$([ "$rc" = 130 ] && ! kill -0 "$(cat "$REC/hung.pid")" 2>/dev/null && [ "$(ls -d "$REC"/own.* 2>/dev/null | wc -l)" -lt 9 ]; echo $?)" "exit $rc, $out"
 kill -KILL $(cat "$REC"/*.pid) 2>/dev/null
+
+# The runner alone is told, when only one file still runs.
+start_stop
+for _ in $(seq 1 200); do [ "$(wc -l <"$REC/ran")" -lt 5 ] || break; sleep 0.1; done
+sleep 1
+kill -TERM $(cat "$REC/runner")
+wait_gate 30
+read_log
+truth "the runner is stopped while one file runs: GATE FAIL, and the log says so" \
+  "$([ "$rc" = 1 ] && grep -q "$FAILED_AS" <<<"$out" && grep -q '^--- failed: ops/x/b-test.sh$' <<<"$log"; echo $?)" "$out
+$log"
+gone "... and nothing of it is left" 0
+
+# QUIT, which the gate's own shell ignores.
+start_stop
+kill -QUIT $(cat "$REC/runner")
+wait_gate 30
+truth "QUIT to the runner: GATE FAIL" "$([ "$rc" = 1 ] && grep -q "$FAILED_AS" <<<"$out"; echo $?)" "$out"
+gone "... and nothing of the files is left" 0
 
 # The gate alone is killed, and cannot tell the runner.
 start_stop
@@ -412,11 +476,16 @@ toy="$TMP/inst/ops/install/install-test.sh"
   sed '/^SRV_PID=/,$d' "$INSTALL_TEST"
   cat <<'SH'
 rm -rf "$TMP"
+echo "toy: under ${SHELLS[*]}"
 if [ "${SHELLS[0]}" = "/bin/bash --posix" ]; then
+  end() { echo "install-test.sh: $1 checks, $2 failed (shells: ${SHELLS[*]})"; exit "$3"; }
   case "$MODE" in
     fail) exit 3 ;;
     killed) kill -KILL $$ ;;
     unproven) exit 0 ;;
+    late) end 5 0 3 ;;
+    checks) end 5 2 0 ;;
+    nothing) end 0 0 0 ;;
   esac
 fi
 echo "install-test.sh: 5 checks, 0 failed (shells: ${SHELLS[*]})"
@@ -430,7 +499,10 @@ inst() { # MODE, what starts it: sets rc and out
 inst pass env
 truth "the installer's test: every shell passes" \
   "$([ "$rc" = 0 ] && grep -q '^install-test.sh: passed under all [23] shells$' <<<"$out"; echo $?)" "$out"
-for m in fail killed unproven; do
+truth "... and the output of each is shown" \
+  "$(grep -qx 'toy: under /bin/sh' <<<"$out" && grep -qx 'toy: under /bin/bash --posix' <<<"$out"; echo $?)" "$out"
+# (late: exit 3 after the last line; checks: "2 failed"; nothing: "0 checks")
+for m in fail killed unproven late checks nothing; do
   inst "$m" env
   truth "... one shell in the mode $m: it fails and names the shell" \
     "$([ "$rc" = 1 ] && grep -q '^install-test.sh: FAILED under /bin/bash --posix (' <<<"$out"; echo $?)" "$out"
