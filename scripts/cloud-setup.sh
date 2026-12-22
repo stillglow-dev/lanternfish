@@ -1,10 +1,108 @@
 #!/usr/bin/env bash
 # Tool setup for a fresh Linux box or CI runner (git >= 2.46, rg, GNU grep).
 # Idempotent: safe to run more than once.
+# On Linux as root it also prepares a user to run the tests (see below).
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
 have() { command -v "$1" >/dev/null 2>&1; }
+warn() { echo "cloud-setup: WARNING: $*" >&2; }
+
+# --- Running the tests on Linux as root ---------------------------------------
+# Tests of file ownership and permissions fail as root, which may open and
+# write anything. So on Linux as root the setup prepares an unprivileged user
+# with its own HOME, a copy of the pinned toolchain and its own target/, and
+# prints the command that runs tests as that user. The checkout stays root's;
+# the user only reads it. Everything in the user's HOME is written by the user,
+# so root never follows a link that a test run left there.
+# `cloud-setup.sh --test-user` does only this step.
+TEST_USER=lanternfish-test
+TEST_HOME=""
+as_user() { runuser -u "$TEST_USER" -- env HOME="$TEST_HOME" "$@"; }
+no_user() { warn "$*; no test user prepared, and tests of file ownership and permissions fail as root"; }
+give_file() { # give_file <source, read as root> <destination, written by the user>
+  as_user sh -c 'mkdir -p "${1%/*}" && rm -f "$1" && cat >"$1" && chmod 755 "$1"' sh "$2" <"$1"
+}
+
+prepare_test_user() {
+  [ "$(uname -s)" = "Linux" ] && [ "$(id -u)" -eq 0 ] || return 0
+  local t uid checkout sysroot dest var src path dir
+  for t in useradd runuser getent tar rustup rustc cargo-nextest; do
+    have "$t" || { no_user "$t not found"; return 0; }
+  done
+  if ! id -u "$TEST_USER" >/dev/null 2>&1; then
+    useradd --create-home --shell /bin/bash "$TEST_USER" || { no_user "useradd $TEST_USER failed"; return 0; }
+  fi
+  uid="$(id -u "$TEST_USER")" && [ "$uid" != 0 ] || { no_user "$TEST_USER is missing or is root"; return 0; }
+  TEST_HOME="$(getent passwd "$TEST_USER" | cut -d: -f6)"
+  [ -n "$TEST_HOME" ] && as_user test -w "$TEST_HOME" || { no_user "$TEST_USER cannot write its HOME '$TEST_HOME'"; return 0; }
+  checkout="$(pwd -P)"
+  as_user test -r "$checkout/Cargo.toml" \
+    || { no_user "$TEST_USER cannot read $checkout (clone it outside directories only root can enter)"; return 0; }
+
+  # The pinned toolchain (rustc here reads rust-toolchain.toml), rustup and
+  # cargo-nextest, copied: root's own are usually under /root, closed to others.
+  sysroot="$(rustc --print sysroot)" || { no_user "rustc --print sysroot failed"; return 0; }
+  dest="$TEST_HOME/.rustup/toolchains/${sysroot##*/}"
+  if [ "$(as_user "$dest/bin/rustc" -vV 2>/dev/null)" != "$("$sysroot/bin/rustc" -vV)" ]; then
+    as_user sh -c 'rm -rf "$1" "$1.partial" && mkdir -p "$1.partial"' sh "$dest" \
+      && tar -C "$sysroot" -cf - . | as_user tar -C "$dest.partial" -xf - \
+      && as_user mv "$dest.partial" "$dest" \
+      || { no_user "the toolchain $sysroot could not be copied"; return 0; }
+  fi
+  give_file "$(command -v rustup)" "$TEST_HOME/.cargo/bin/rustup" \
+    && give_file "$(command -v cargo-nextest)" "$TEST_HOME/.cargo/bin/cargo-nextest" \
+    || { no_user "rustup and cargo-nextest could not be copied"; return 0; }
+  for t in cargo rustc rustdoc rustfmt cargo-fmt cargo-clippy clippy-driver; do
+    as_user ln -sf rustup "$TEST_HOME/.cargo/bin/$t" || { no_user "cannot link $t"; return 0; }
+  done
+
+  # git refuses a repository another user owns unless it is named as safe.
+  if ! as_user git config --global --get-all safe.directory 2>/dev/null | grep -qxF "$checkout"; then
+    as_user git config --global --add safe.directory "$checkout" || { no_user "git config failed for $TEST_USER"; return 0; }
+  fi
+
+  # root's PATH, less the directories the user cannot enter.
+  path="$TEST_HOME/.cargo/bin"
+  while IFS= read -r dir; do
+    case "$dir" in ''|"$HOME"|"$HOME"/*) continue ;; esac
+    if as_user test -x "$dir" 2>/dev/null; then path="$path:$dir"; fi
+  done < <(printf '%s\n' "$PATH" | tr ':' '\n')
+
+  local run=(env
+    -u XDG_CONFIG_HOME -u XDG_CACHE_HOME -u XDG_DATA_HOME
+    -u RUSTUP_TOOLCHAIN -u RUSTC -u RUSTC_WRAPPER
+    -u LANTERNFISH_GIT -u LANTERNFISH_RG -u LANTERNFISH_GREP
+    HOME="$TEST_HOME" PATH="$path" TMPDIR=/tmp
+    CARGO_HOME="$TEST_HOME/.cargo" RUSTUP_HOME="$TEST_HOME/.rustup"
+    CARGO_TARGET_DIR="$TEST_HOME/target" LANTERNFISH_DATA="$TEST_HOME/lanternfish-data"
+    CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0)
+  # A proxy's CA bundle named under /root is closed to the user: give a copy.
+  for var in SSL_CERT_FILE CARGO_HTTP_CAINFO GIT_SSL_CAINFO CURL_CA_BUNDLE; do
+    src="${!var:-}"
+    [ -n "$src" ] || continue
+    if [ -f "$src" ] && give_file "$src" "$TEST_HOME/.config/lanternfish-test/$var.crt"; then
+      run+=("$var=$TEST_HOME/.config/lanternfish-test/$var.crt")
+    else
+      warn "$var=$src could not be copied for $TEST_USER; its downloads may fail"
+    fi
+  done
+
+  runuser -u "$TEST_USER" -- "${run[@]}" cargo fetch --locked >/dev/null \
+    || warn "cargo fetch failed as $TEST_USER; the first build there needs the crates"
+  runuser -u "$TEST_USER" -- "${run[@]}" bash fixtures/make_fixtures.sh >/dev/null \
+    || warn "fixtures/make_fixtures.sh failed as $TEST_USER; tests that read the fixtures fail"
+
+  echo "cloud-setup: this is root. Run tests as $TEST_USER (replace the last part, from 'cargo', as needed):"
+  printf '  cd %q && runuser -u %q --' "$checkout" "$TEST_USER"
+  printf ' %q' "${run[@]}"
+  printf ' cargo nextest run -p lanternfish-scm --no-fail-fast\n'
+}
+
+if [ "${1:-}" = "--test-user" ]; then
+  prepare_test_user
+  exit 0
+fi
 
 if ! have rustup; then
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
@@ -22,7 +120,6 @@ fi
 # (/opt/homebrew/bin/{git,rg,ggrep}). On Linux, install the tools and symlink
 # them there so the product defaults resolve unchanged. No-op on macOS. Every
 # step here only warns on failure: the rest of the setup is still useful.
-warn() { echo "cloud-setup: WARNING: $*" >&2; }
 git_ok() { have git && [ "$(printf '%s\n2.46.0\n' "$(git --version | awk '{print $3}')" | sort -V | head -1)" = "2.46.0" ]; }
 # The tool's real path, never one under /opt/homebrew/bin (a link there to
 # itself would be a loop).
@@ -95,3 +192,4 @@ done
 
 git fetch --no-tags origin main >/dev/null 2>&1 || true
 echo "cloud-setup: $(rustc --version), $(cargo nextest --version | head -1)"
+prepare_test_user
