@@ -401,6 +401,46 @@ pub(crate) fn unread_lock(path: &str, blob_oid: &str, why: LockReason) -> Option
     ))
 }
 
+/// The occurrence of a lockfile that is a link, or whose path is not UTF-8;
+/// `None` for every other entry. Only the entry itself is looked at: the
+/// target of a link is not read.
+///
+/// A path that is not UTF-8 is written as git quotes it
+/// (`"x\377/yarn.lock"`). No two paths are written alike, and none like a
+/// UTF-8 path of a lockfile, which does not end in a quote. The exclusion
+/// globs do not apply to it, here as in the index.
+fn odd_lock(e: &TreeEntry, never: &NeverIndexContent) -> Option<LockOccurrence> {
+    let link = e.mode == EntryMode::Symlink;
+    if e.mode == EntryMode::Gitlink || (!link && e.path_str().is_some()) {
+        return None;
+    }
+    let (format, _) = lock_format(&String::from_utf8_lossy(&e.path))?;
+    let why = if e.path_str().is_some_and(|p| never.matches(p)) {
+        LockReason::ExcludedByConfig
+    } else if link {
+        LockReason::Symlink
+    } else {
+        LockReason::NotUtf8
+    };
+    let path = e.path_str().map_or_else(|| quoted(&e.path), str::to_string);
+    Some(LockOccurrence::unread(path, e.oid.clone(), format, why))
+}
+
+/// `path` in git's quoted form, with every byte outside printable ASCII in
+/// octal.
+fn quoted(path: &[u8]) -> String {
+    let mut s = String::from("\"");
+    for &b in path {
+        match b {
+            b'"' | b'\\' => s.extend(['\\', char::from(b)]),
+            b' '..=b'~' => s.push(char::from(b)),
+            _ => s.push_str(&format!("\\{b:03o}")),
+        }
+    }
+    s.push('"');
+    s
+}
+
 /// What [`select_files`] decided.
 #[derive(Debug, Clone, Default)]
 pub struct Selection {
@@ -432,7 +472,8 @@ impl Selection {
 /// Run every parser's `detect` over a tree listing, leave out the lockfiles
 /// that `never` matches and apply the size and count caps, without reading
 /// anything. What is left out becomes a diagnostic. Symlinks, gitlinks and
-/// non-UTF-8 paths are never offered to parsers.
+/// non-UTF-8 paths are never offered to parsers; an npm or Cargo lockfile
+/// among the first and the last has its occurrence, and no diagnostic.
 pub fn select_files(
     entries: &[TreeEntry],
     parsers: &[&dyn EcosystemParser],
@@ -508,6 +549,8 @@ pub fn select_files(
         };
         out.locks.extend(unread_lock(path, &e.oid, why));
     }
+    out.locks
+        .extend(entries.iter().filter_map(|e| odd_lock(e, never)));
 
     // Admit manifests before lockfiles, so a pile of large lockfiles cannot
     // starve the small files that define modules, under the count cap and

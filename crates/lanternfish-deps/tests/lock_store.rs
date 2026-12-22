@@ -182,13 +182,24 @@ impl Repo {
 
     /// Pin a ref whose tree holds these files.
     fn pin(&mut self, name: &str, files: &[(&str, &str)]) {
+        let entries: Vec<_> = files
+            .iter()
+            .map(|(path, text)| ("100644", path.as_bytes(), *text))
+            .collect();
+        self.pin_entries(name, &entries);
+    }
+
+    /// [`Repo::pin`] with the mode of each entry and any bytes as its path.
+    fn pin_entries(&mut self, name: &str, files: &[(&str, &[u8], &str)]) {
         let dir = self.root.join("app.git");
         let index = self.root.join("index");
         let _ = std::fs::remove_file(&index);
-        let mut info = String::new();
-        for (path, text) in files {
+        let mut info = Vec::new();
+        for (mode, path, text) in files {
             let oid = git(&dir, &["hash-object", "-w", "--stdin"], text.as_bytes());
-            info.push_str(&format!("100644 {oid}\t{path}\n"));
+            info.extend_from_slice(format!("{mode} {oid}\t").as_bytes());
+            info.extend_from_slice(path);
+            info.push(b'\n');
         }
         let run = |args: &[&str], input: &[u8]| {
             let mut cmd = git_cmd(&dir);
@@ -202,7 +213,7 @@ impl Repo {
             assert!(out.status.success(), "git {args:?}");
             String::from_utf8(out.stdout).unwrap().trim().to_string()
         };
-        run(&["update-index", "--add", "--index-info"], info.as_bytes());
+        run(&["update-index", "--add", "--index-info"], &info);
         let tree = run(&["write-tree"], b"");
         let commit = git(&dir, &["commit-tree", &tree, "-m", name], b"");
         self.refs.push(RefEntry {
@@ -524,6 +535,81 @@ fn every_lockfile_that_is_not_read_says_why() {
         [
             "a/package-lock.json -",
             "d/package-lock.json snapshot_budget"
+        ]
+    );
+}
+
+/// A link is not followed, and a path that is not UTF-8 is not opened. Both
+/// have their row, which holds nothing of where the link leads.
+#[test]
+fn a_link_and_a_path_that_is_not_utf8_are_disclosed() {
+    let mut repo = Repo::new("odd");
+    repo.pin_entries(
+        "refs/heads/main",
+        &[
+            ("100644", b"package-lock.json", LOCK),
+            (
+                "120000",
+                b"npm-shrinkwrap.json",
+                "../elsewhere/secret-target",
+            ),
+            ("120000", b"web/package-lock.json", "../package-lock.json"),
+            ("120000", b"web/bun.lock", "secret-target"),
+            ("120000", b"web/README", "secret-target"),
+            ("120000", b"l\xff/yarn.lock", "secret-target"),
+            ("100644", b"x\xfe/package-lock.json", LOCK),
+            ("100644", b"x\xff/package-lock.json", LOCK),
+            ("100644", b"x\xff/README", ""),
+            ("100644", b"q\"\\\xff/Cargo.lock", ""),
+            ("100644", b"pnpm-lock.\xff.yaml", ""),
+        ],
+    );
+    let sql = "SELECT path, format, lock_id IS NOT NULL, entries_state, entries_reason,
+                      edges_state, edges_reason
+                 FROM bf_lockfile ORDER BY path";
+    let conn = repo.build(&[&Stub::default()], &opts());
+    assert_eq!(
+        rows(&conn, sql),
+        [
+            r#""l\377/yarn.lock" yarn 0 not_read symlink not_read symlink"#,
+            r#""pnpm-lock.\377.yaml" pnpm 0 not_read not_utf8 not_read not_utf8"#,
+            r#""q\"\\\377/Cargo.lock" cargo 0 not_read not_utf8 not_read not_utf8"#,
+            r#""x\376/package-lock.json" npm 0 not_read not_utf8 not_read not_utf8"#,
+            r#""x\377/package-lock.json" npm 0 not_read not_utf8 not_read not_utf8"#,
+            "npm-shrinkwrap.json npm 0 not_read symlink not_read symlink",
+            "package-lock.json npm 1 read - read -",
+            "web/bun.lock bun 0 not_read symlink not_read symlink",
+            "web/package-lock.json npm 0 not_read symlink not_read symlink",
+        ]
+    );
+    // The tools that answer today read the diagnostics. The only one is about
+    // the regular lockfile, which has no package.json beside it.
+    assert_eq!(
+        rows(&conn, "SELECT DISTINCT path FROM diagnostic"),
+        ["package-lock.json"]
+    );
+    drop(conn);
+    let db = std::fs::read(repo.root.join("g.db")).unwrap();
+    let target = b"secret-target";
+    assert!(!db.windows(target.len()).any(|w| w == target));
+
+    // An excluded link says so. No glob matches a path that is not UTF-8.
+    let conn = repo.build(&[&Stub::default()], &never(&["**"]));
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT path, entries_reason FROM bf_lockfile ORDER BY path"
+        ),
+        [
+            r#""l\377/yarn.lock" symlink"#,
+            r#""pnpm-lock.\377.yaml" not_utf8"#,
+            r#""q\"\\\377/Cargo.lock" not_utf8"#,
+            r#""x\376/package-lock.json" not_utf8"#,
+            r#""x\377/package-lock.json" not_utf8"#,
+            "npm-shrinkwrap.json excluded_by_config",
+            "package-lock.json excluded_by_config",
+            "web/bun.lock excluded_by_config",
+            "web/package-lock.json excluded_by_config",
         ]
     );
 }
