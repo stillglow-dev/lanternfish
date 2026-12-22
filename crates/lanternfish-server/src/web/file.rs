@@ -220,6 +220,7 @@ fn fold(page: &mut Envelope<FileWindow>, w: Envelope<FileWindow>) -> Result<(), 
     let r = w.results;
     page.results.lines.extend(r.lines);
     page.results.cut_lines += r.cut_lines;
+    page.results.text_lossy |= r.text_lossy;
     page.results.next_offset = r.next_offset;
     Ok(())
 }
@@ -1152,6 +1153,9 @@ fn file_body(
                 " lines cut at the line length budget"
             })
             .raw("</p>");
+    }
+    if w.text_lossy {
+        crate::web::view::lossy_note(h);
     }
     let (sa, sb) = v.sel.unwrap_or((0, 0));
     let muted = matches!(v.pin, Pin::Unavailable { .. });

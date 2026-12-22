@@ -7,7 +7,7 @@ use super::html::{self, AssetPaths, Html};
 use super::url::{decode_query, link};
 use super::view::{
     Envelope, OrderV, PatchCut, PersonV, ToolErr, honesty_panel, honesty_panel_with_cuts,
-    patch_cut_note, person_error, status_of,
+    lossy_note, patch_cut_note, person_error, status_of,
 };
 use super::{UiState, page, require_session, run_timed, timed};
 use crate::core::looks_like_commit;
@@ -170,6 +170,8 @@ struct Change {
     cut_lines: u64,
     #[serde(default)]
     cut_line_bytes: u64,
+    #[serde(default)]
+    text_lossy: bool,
 }
 
 /// What the tool cut from `c`'s patch: nothing unless a patch is shown.
@@ -457,6 +459,9 @@ fn detail(h: &mut Html, p: &Params<'_>, v: Value) -> Option<()> {
             h.raw("<p>Patch unavailable · ").text(reason).raw("</p>");
         }
         patch_cut_note(h, &cut_of(c));
+        if c.text_lossy {
+            lossy_note(h);
+        }
         h.raw("</article>");
     }
     more(h, p, r.cursor.as_deref());

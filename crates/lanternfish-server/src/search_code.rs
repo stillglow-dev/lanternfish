@@ -230,6 +230,11 @@ pub struct MatchRow {
     /// so no other line has one.)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spans: Option<crate::core::LineSpans>,
+    /// A text in `lines` or `context`, as shown, is not the file's own
+    /// bytes: a byte that is not valid UTF-8 is shown as U+FFFD. Absent
+    /// otherwise, also when the file holds that character itself.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub text_lossy: bool,
 }
 
 /// Most context lines per side.
@@ -1242,6 +1247,7 @@ fn answer(
     };
     let mut env = render(&ctx, &c, a, o, &opts.cancel, shown, fit);
     env.skipped_hint = hint;
+    env.query_note = crate::meta::query_note(&a.query);
     // R121: no row on this page nor before it is an absence answer.
     env.absence(env.results.is_empty() && before.unwrap_or(0) == 0);
     let Some(pg) = paging else {
@@ -1717,9 +1723,20 @@ struct ContextMemo {
     bytes: usize,
 }
 
+/// The context of one row ([`context_of`]).
+#[derive(Default)]
+struct ContextLines {
+    /// `[line, text]`.
+    lines: Vec<(u64, String)>,
+    /// How many texts were cut.
+    cut: u64,
+    /// A text is not the file's own bytes.
+    lossy: bool,
+}
+
 /// The context lines of a group (§16.2): every line within `n` of a
 /// `shown` matching line that is not a matching line of the group, from
-/// the group's own blob, cut at `line_bytes`; and how many were cut.
+/// the group's own blob, cut at `line_bytes`.
 /// `None` when the content cannot be read.
 fn context_of(
     ctx: &Ctx,
@@ -1728,9 +1745,9 @@ fn context_of(
     n: usize,
     line_bytes: usize,
     memo: &mut ContextMemo,
-) -> Option<(Vec<(u64, String)>, u64)> {
+) -> Option<ContextLines> {
     if shown.is_empty() {
-        return Some((Vec::new(), 0));
+        return Some(ContextLines::default());
     }
     let tree = ctx.tree(&g.rf).ok()?;
     let item = tree.get(&g.path)?;
@@ -1760,16 +1777,22 @@ fn context_of(
         }
     }
     let mut cut_n = 0;
+    let mut lossy = false;
     let lines = want
         .into_iter()
         .map(|x| {
-            let raw = String::from_utf8_lossy(all[(x - 1) as usize]);
-            let (t, was) = cut(&raw, line_bytes);
+            let raw = all[(x - 1) as usize];
+            let (t, was) = cut(&String::from_utf8_lossy(raw), line_bytes);
             cut_n += u64::from(was);
+            lossy |= lanternfish_core::is_lossy(raw, &t);
             (x, t)
         })
         .collect();
-    Some((lines, cut_n))
+    Some(ContextLines {
+        lines,
+        cut: cut_n,
+        lossy,
+    })
 }
 
 pub(crate) fn cut(s: &str, max: usize) -> (String, bool) {
@@ -1850,11 +1873,13 @@ pub fn render(
                 let (repo, rf) = ctx.ref_name(&g.rf);
                 let shown = a.lines_per_file.unwrap_or(usize::MAX).min(g.lines.len());
                 let mut cut_lines = 0;
+                let mut text_lossy = false;
                 let lines: Vec<(u64, String)> = g.lines[..shown]
                     .iter()
                     .map(|(n, t)| {
                         let (t, was) = cut(t, b.line_bytes);
                         cut_lines += u64::from(was);
+                        text_lossy |= g.is_lossy(*n, &t);
                         (*n, t)
                     })
                     .collect();
@@ -1880,6 +1905,7 @@ pub fn render(
                     context_cut: None,
                     category: category(&g.path),
                     spans,
+                    text_lossy,
                 };
                 if !fits(
                     serde_json::to_vec(&row).map_or(0, |v| v.len()),
@@ -1913,16 +1939,15 @@ pub fn render(
                         break;
                     }
                     let shown: Vec<u64> = row.lines.iter().map(|(l, _)| *l).collect();
-                    let Some((lines, cut_n)) =
-                        context_of(ctx, g, &shown, n, b.line_bytes, &mut memo)
-                    else {
+                    let Some(found) = context_of(ctx, g, &shown, n, b.line_bytes, &mut memo) else {
                         row.context_cut = Some(ContextCut::Unreadable);
                         break;
                     };
                     let before = serde_json::to_vec(&*row).map_or(0, |v| v.len());
                     let mut with = row.clone();
-                    with.context = lines;
-                    with.context_cut_lines = cut_n;
+                    with.context = found.lines;
+                    with.context_cut_lines = found.cut;
+                    with.text_lossy |= found.lossy;
                     let after = serde_json::to_vec(&with).map_or(0, |v| v.len());
                     let reserve = if i == last { 0 } else { flag };
                     if used + (after - before) + reserve + fit.reserve > b.response_bytes {
@@ -2060,6 +2085,7 @@ pub fn render(
         perm_source: ctx.view().perm_source(),
         skipped: finish_skipped(skipped),
         skipped_hint: None,
+        query_note: None,
         before: None,
         cursor: None,
         results,

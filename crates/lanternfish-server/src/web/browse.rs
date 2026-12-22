@@ -1048,6 +1048,9 @@ fn readme(
             if !w.complete {
                 h.raw("<p class=\"warn\" role=\"status\">This README may not be complete; see the panel above.</p>");
             }
+            if x.text_lossy {
+                crate::web::view::lossy_note(h);
+            }
             h.raw("<pre class=\"readme-text\">");
             for (_, t) in &x.lines {
                 h.text(t).raw("\n");
