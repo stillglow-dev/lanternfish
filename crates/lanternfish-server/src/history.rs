@@ -338,6 +338,10 @@ pub struct BlameRow {
     /// The file's path in that commit, when it differs (a rename).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub orig_path: Option<String>,
+    /// `orig_path` is not valid UTF-8, so it is not the path's own bytes;
+    /// absent otherwise.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub orig_path_lossy: bool,
     /// The line's text at the ref (the bytes `read_file` serves).
     pub text: String,
     /// The text was cut at the line-byte budget.
@@ -373,6 +377,10 @@ pub struct Previous {
     pub commit: String,
     /// The path there.
     pub path: String,
+    /// `path` is not valid UTF-8, so it is not the path's own bytes;
+    /// absent otherwise.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub path_lossy: bool,
 }
 
 /// A `blame` answer.
@@ -1275,6 +1283,9 @@ pub fn blame(
             line: n,
             commit: l.commit.as_str().to_owned(),
             orig_line: u64::from(l.orig_line),
+            orig_path_lossy: orig_path
+                .as_deref()
+                .is_some_and(|t| lanternfish_core::is_lossy(&l.orig_path, t)),
             orig_path,
             text_lossy: lanternfish_core::is_lossy(raw, &text),
             text,
@@ -1307,9 +1318,13 @@ pub fn blame(
                 committer: person(&c.committer, cfg.show_emails, b.line_bytes),
                 subject,
                 boundary: c.boundary,
-                previous: c.previous.as_ref().map(|(id, p)| Previous {
-                    commit: id.as_str().to_owned(),
-                    path: lossy(p),
+                previous: c.previous.as_ref().map(|(id, p)| {
+                    let path = lossy(p);
+                    Previous {
+                        commit: id.as_str().to_owned(),
+                        path_lossy: lanternfish_core::is_lossy(p, &path),
+                        path,
+                    }
                 }),
             },
         );

@@ -1438,6 +1438,9 @@ pub struct BlameRowV {
     /// The path in that commit, when it differs.
     #[serde(default)]
     pub orig_path: Option<String>,
+    /// `orig_path` is not the path's own bytes.
+    #[serde(default)]
+    pub orig_path_lossy: bool,
     /// The line's text at the ref.
     pub text: String,
     /// The text was cut.
@@ -1456,6 +1459,9 @@ pub struct PreviousV {
     pub commit: String,
     /// The path there.
     pub path: String,
+    /// `path` is not the path's own bytes.
+    #[serde(default)]
+    pub path_lossy: bool,
 }
 
 /// A blamed commit.

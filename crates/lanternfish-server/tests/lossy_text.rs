@@ -622,3 +622,23 @@ fn the_symbol_page_marks_the_symbol_after_an_altered_byte() {
         assert!(t.contains(marked), "{sym}: {t}");
     }
 }
+
+#[test]
+fn blame_says_an_old_path_was_altered() {
+    let c = more_core(Budgets::default());
+    let (v, _) = call(&c, "blame", json!({"repo": "h/moved", "path": "new.txt"}));
+    let lines = v["results"]["lines"].as_array().unwrap();
+    assert_eq!(lines[0]["orig_path"], json!("caf\u{FFFD}.txt"), "{v}");
+    assert_eq!(lines[0]["orig_path_lossy"], json!(true), "{v}");
+    assert!(lines[1].get("orig_path").is_none(), "{v}");
+    assert!(lines[1].get("orig_path_lossy").is_none(), "{v}");
+    let commit = lines[1]["commit"].as_str().unwrap();
+    let previous = &v["results"]["commits"][commit]["previous"];
+    assert_eq!(previous["path"], json!("caf\u{FFFD}.txt"), "{v}");
+    assert_eq!(previous["path_lossy"], json!(true), "{v}");
+    let s = serve(c, tokens(), None, |_| {});
+    let cookie = s.sign_in(ALICE);
+    let url = format!("/blame?repo={}&path=new.txt", enc("h/moved"));
+    let t = s.get(&url, Some(&cookie), &[]).text();
+    assert!(t.contains("path not valid UTF-8"), "{t}");
+}

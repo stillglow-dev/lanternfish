@@ -754,6 +754,9 @@ fn call_block(h: &mut Html, ask: &Ask) {
     }
 }
 
+/// After a path that is not valid UTF-8, as shown.
+const PATH_LOSSY: &str = " (path not valid UTF-8, shown with U+FFFD)";
+
 /// The window links of a Blame page: the previous `window` lines and the
 /// lines after this window.
 fn blame_pager(h: &mut Html, p: &BlameParams, r: &BlameOut, window: u64, open: &'static str) {
@@ -844,6 +847,9 @@ fn blame_body(h: &mut Html, p: &BlameParams, e: &Envelope<BlameOut>, window: u64
         if let Some(op) = &l.orig_path {
             title.push_str(" at ");
             title.push_str(op);
+            if l.orig_path_lossy {
+                title.push_str(PATH_LOSSY);
+            }
         }
         h.raw("<tr")
             .attr("id", &format!("L{}", l.line))
@@ -929,10 +935,16 @@ fn blame_body(h: &mut Html, p: &BlameParams, e: &Envelope<BlameOut>, window: u64
             h.raw(" at <span class=\"path\">")
                 .text(&pv.path)
                 .raw("</span>");
+            if pv.path_lossy {
+                h.raw(PATH_LOSSY);
+            }
             // The file's change in this commit, on the compare page (R89):
             // the path this commit gives it, against `previous`.
             let here = l.orig_path.as_deref().unwrap_or(&r.path);
-            if let Some(href) = compare_file_href(&r.repo, &pv.commit, &l.commit, here) {
+            // An altered path names no file: no link.
+            if !l.orig_path_lossy
+                && let Some(href) = compare_file_href(&r.repo, &pv.commit, &l.commit, here)
+            {
                 h.raw(" · <a").attr("href", &href).raw(">Compare</a>");
                 if pv.path != here {
                     h.raw(" <span class=\"meta\">(renamed in this commit: the comparison selects <span class=\"path\">")
