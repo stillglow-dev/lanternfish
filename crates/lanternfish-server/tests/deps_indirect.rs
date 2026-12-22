@@ -1979,6 +1979,7 @@ fn computed_files(repo: &str) -> u64 {
         | "m/setup-kwargs-compiled"
         | "m/nuget-computed-id"
         | "c/gradle"
+        | "p/gradle-script-plugin"
         | "c/pom-child" => 1,
         _ => 0,
     }

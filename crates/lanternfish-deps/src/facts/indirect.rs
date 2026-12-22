@@ -37,7 +37,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::model::{Ecosystem, ModuleRole, normalize_name, unclaimed_lock};
+use crate::jvm::gradle::is_build_logic_source;
+use crate::model::{Ecosystem, ModuleRole, normalize_name, not_in_full, unclaimed_lock};
 use crate::parser::{basename, classify_role, dirname};
 use crate::python_dotnet::{is_dotnet_file, is_msbuild_project, is_requirements, py_module_dir};
 use crate::query::{self, Visible};
@@ -109,7 +110,9 @@ pub(super) fn ecosystem_of(path: &str) -> Option<Ecosystem> {
     {
         return Some(e);
     }
-    if is_dotnet_file(path) {
+    if is_build_logic_source(path) {
+        Some(Ecosystem::Maven)
+    } else if is_dotnet_file(path) {
         Some(Ecosystem::Nuget)
     } else if is_requirements(path) {
         Some(Ecosystem::Pypi)
@@ -204,6 +207,10 @@ pub(super) struct Notes {
     computed: HashSet<String>,
     /// Those of them that name a NuGet package by such an expression.
     unnamed: HashSet<String>,
+    /// Files that may declare a dependency elsewhere or by code
+    /// ([`not_in_full`]). A lockfile does not settle what they add: it can be
+    /// for another configuration, or older.
+    pub(super) open: BTreeSet<String>,
 }
 
 /// What one file of a module contributes.
@@ -334,7 +341,7 @@ fn unclaimed<'n>(
     notes: &'n Notes,
 ) -> BTreeMap<(Ecosystem, &'n str), u64> {
     let mut manifests: BTreeMap<(Ecosystem, &str), u64> = BTreeMap::new();
-    for p in &notes.cut {
+    for p in notes.cut.union(&notes.open) {
         let Some(e) = ecosystem_of(p) else { continue };
         let folder = home(e, p);
         let wanted = match q.module {
@@ -358,7 +365,8 @@ fn unclaimed<'n>(
 pub(super) fn read_notes(conn: &Connection, snapshot: i64) -> Result<Notes> {
     let mut n = Notes::default();
     let mut st = conn.prepare_cached(
-        "SELECT DISTINCT path, code, message LIKE 'package id % needs evaluation' FROM diagnostic
+        "SELECT DISTINCT path, code, message LIKE 'package id % needs evaluation',
+                substr(message, 1, length(?6)) = ?6 FROM diagnostic
           WHERE snapshot_id = ?1
             AND (code = 'unevaluated-expression'
                  OR (severity = 'warn' AND code IN ('size-cap', 'depth-cap', 'count-cap',
@@ -369,11 +377,27 @@ pub(super) fn read_notes(conn: &Connection, snapshot: i64) -> Result<Notes> {
                  OR (code = 'parse-error' AND message IN (?2, ?3, ?4, ?5)))",
     )?;
     let [npm, undeclared, cargo, gradle] = unclaimed_lock::ALL;
-    let rows = st.query_map(params![snapshot, npm, undeclared, cargo, gradle], |r| {
-        Ok((r.get(0)?, r.get::<_, String>(1)?, r.get(2)?))
+    let args = params![
+        snapshot,
+        npm,
+        undeclared,
+        cargo,
+        gradle,
+        not_in_full::PREFIX
+    ];
+    let rows = st.query_map(args, |r| {
+        Ok((
+            r.get(0)?,
+            r.get::<_, String>(1)?,
+            r.get(2)?,
+            r.get::<_, bool>(3)?,
+        ))
     })?;
     for r in rows {
-        let (path, code, unnamed): (String, _, bool) = r?;
+        let (path, code, unnamed, open): (String, _, bool, _) = r?;
+        if open {
+            n.open.insert(path.clone());
+        }
         if code == "unevaluated-expression" {
             if unnamed {
                 n.unnamed.insert(path.clone());
@@ -396,7 +420,7 @@ fn module_unread(
     notes: &Notes,
     facts: bool,
 ) -> Result<Option<Gap>> {
-    let cut = notes.cut.iter().any(|p| m.owns(p));
+    let cut = notes.cut.union(&notes.open).any(|p| m.owns(p));
     let computed = notes.computed.iter().any(|p| m.owns(p));
     let any_row = || -> Result<bool> {
         Ok(conn
@@ -784,6 +808,8 @@ mod tests {
             "build.gradle",
             "settings.gradle.kts",
             "buildSrc/src/main/kotlin/Versions.kt",
+            "build-logic/x/src/main/java/org/ex/P.java",
+            "buildSrc/src/main/groovy/P.groovy",
             "pyproject.toml",
             "setup.cfg",
             "setup.py",

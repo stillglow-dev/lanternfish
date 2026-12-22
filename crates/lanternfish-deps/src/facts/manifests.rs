@@ -14,7 +14,10 @@
 //! dependencies to the build: `install_requires=read(...)`, a Gradle
 //! notation held in a variable, a POM property nothing defines. The parser
 //! notes it, or keeps a row whose name is not known, and [`computed`] finds
-//! those files. A value that names no package (`version=read(...)`, a
+//! those files. So does a script that applies another one or adds a
+//! dependency by code, and a file that imports one which was not read or
+//! names a member that is not in the snapshot
+//! ([`not_in_full`](crate::model::not_in_full)). A value that names no package (`version=read(...)`, a
 //! computed version of a known package) is not one of them.
 //!
 //! **Visibility.** As in [`super::indirect`]: only snapshots the caller
@@ -28,7 +31,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use super::indirect::{
     Query, ecosystem_of, home, is_folder, is_lockfile, is_module_file, read_notes, refs_of,
 };
-use crate::model::{Ecosystem, ModuleRole};
+use crate::model::{Ecosystem, ModuleRole, not_in_full};
 use crate::parser::{basename, classify_role};
 use crate::python_dotnet::{DYNAMIC_DEPENDENCIES, is_requirements};
 use crate::query::Visible;
@@ -65,6 +68,12 @@ fn declares(path: &str) -> Option<Ecosystem> {
             "gradle.lockfile" | "buildscript-gradle.lockfile"
         );
     (!lock).then_some(e)
+}
+
+/// The ecosystem of a file with a note that it is not read in full: a
+/// lockfile too, when it records a member that the tree does not have.
+fn may_declare(path: &str) -> Option<Ecosystem> {
+    declares(path).or_else(|| ecosystem_of(path))
 }
 
 /// Whether the module a caller names as `module` (a manifest path or a
@@ -106,11 +115,14 @@ fn bears_on(module: &str, e: Ecosystem, path: &str) -> bool {
 /// The manifests that `vis` sees and any of `queries` covers which were
 /// not read in full.
 pub fn unread(conn: &Connection, queries: &[Query<'_>], vis: &Visible) -> Result<UnreadManifests> {
-    scan(conn, queries, vis, |sid, _| Ok(read_notes(conn, sid)?.cut))
+    scan(conn, queries, vis, declares, |sid, _| {
+        Ok(read_notes(conn, sid)?.cut)
+    })
 }
 
 /// The manifests that `vis` sees and any of `queries` covers which declare
-/// a dependency that only the build can name.
+/// a dependency that only the build can name, or may declare one in a place
+/// that was not read.
 pub fn computed(
     conn: &Connection,
     queries: &[Query<'_>],
@@ -129,7 +141,7 @@ pub fn computed(
             AND source != 'locked' AND res_reason NOT LIKE 'malformed %'
             AND res_reason NOT LIKE '%matches no project in this build'",
     )?;
-    scan(conn, queries, vis, |sid, queries| {
+    scan(conn, queries, vis, may_declare, |sid, queries| {
         let mut out = BTreeSet::new();
         for r in notes.query_map(params![sid], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))? {
             let (path, message) = r?;
@@ -148,6 +160,17 @@ pub fn computed(
         Ok(out)
     })
 }
+
+/// The MSBuild properties that lead to the toolset's own files. Any other
+/// `$(MSBuild...)`, such as `$(MSBuildThisFileDirectory)`, can lead to a file
+/// of the project.
+const TOOLSET: [&str; 5] = [
+    "$(msbuildtoolspath",
+    "$(msbuildbinpath",
+    "$(msbuildextensionspath",
+    "$(vstoolspath",
+    "$(vctargetspath",
+];
 
 /// Whether a parser's note on an expression it does not evaluate says that
 /// a dependency may have no row. The others are about a name, a version or
@@ -170,6 +193,13 @@ fn hides_dependency(message: &str) -> bool {
         DYNAMIC_DEPENDENCIES,
         "requirements loaded from a file: directive are not followed",
     ];
+    if message.starts_with(not_in_full::PREFIX) {
+        return true;
+    }
+    // go.work: a member that is not in the snapshot.
+    if message.starts_with("use ") {
+        return true;
+    }
     if WHOLE.contains(&message) || STARTS.iter().any(|s| message.starts_with(s)) {
         return true;
     }
@@ -178,9 +208,8 @@ fn hides_dependency(message: &str) -> bool {
     // no package.
     let m = message.strip_prefix("conditional ").unwrap_or(message);
     if let Some(p) = m.strip_prefix("import \"") {
-        return !["$(MSBuild", "$(VSToolsPath", "$(VCTargetsPath"]
-            .iter()
-            .any(|t| p.starts_with(t));
+        let p = p.to_ascii_lowercase();
+        return !TOOLSET.iter().any(|t| p.starts_with(t));
     }
     m.starts_with("imported file ") || m.starts_with("package id ")
 }
@@ -191,6 +220,7 @@ fn scan(
     conn: &Connection,
     queries: &[Query<'_>],
     vis: &Visible,
+    ecosystem: fn(&str) -> Option<Ecosystem>,
     mut find: impl FnMut(i64, &[&Query<'_>]) -> Result<BTreeSet<String>>,
 ) -> Result<UnreadManifests> {
     let mut refs: BTreeMap<(String, String), Vec<&Query<'_>>> = BTreeMap::new();
@@ -210,7 +240,7 @@ fn scan(
             continue;
         };
         for p in &find(sid, queries)? {
-            let Some(e) = declares(p) else { continue };
+            let Some(e) = ecosystem(p) else { continue };
             let wanted = queries.iter().any(|q| {
                 q.ecosystem.is_none_or(|x| x == e)
                     && match q.module {
@@ -361,6 +391,25 @@ mod tests {
                 "a.csproj",
                 csproj("<Import Project=\"$(Root)/deps.props\"/>"),
                 true,
+            ),
+            (
+                "a.csproj",
+                csproj(
+                    "<Import Project=\"$(MSBuildThisFileDirectory)eng/$(Configuration).props\"/>",
+                ),
+                true,
+            ),
+            (
+                "a.csproj",
+                csproj("<Import Project=\"$(MSBUILDTOOLSPATH)/Microsoft.CSharp.targets\"/>"),
+                false,
+            ),
+            ("go.work", "go 1.21\nuse ./gone\n".into(), true),
+            ("build.gradle", "apply from: 'gone.gradle'\n".into(), true),
+            (
+                "build.gradle",
+                "dependencies {\n    implementation 'g:a:1'\n}\n".into(),
+                false,
             ),
             (
                 "a.csproj",

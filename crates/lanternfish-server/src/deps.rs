@@ -704,7 +704,8 @@ fn manifest_skip(
 }
 
 /// The `computed_dependency` shortfall: the manifests `queries` cover that
-/// leave a dependency for the build to name ([`manifests::computed`]).
+/// leave a dependency for the build to name or to add, or that point to a
+/// file or a member which was not read ([`manifests::computed`]).
 /// `None` on the frozen deps arms, and for an answer asked for indirect
 /// packages: [`indirect_skip`] counts such a file unless a lockfile lists
 /// every package.
@@ -724,8 +725,8 @@ fn computed_skip(
     Ok(files_skip(
         "computed_dependency",
         "file(s)",
-        "declare dependencies that only the build can name, so these may have no row here; read \
-         the files",
+        "may declare dependencies that are not read here (the build names or adds them, or they \
+         are in a file or a member that was not read), so these may have no row; read the files",
         &u,
         scope,
     ))

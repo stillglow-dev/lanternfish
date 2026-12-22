@@ -2536,6 +2536,8 @@ struct Item<'f> {
     assets: crate::nuget_published::AssetMeta,
     file: &'f SourceFile,
     line: u32,
+    /// Its place among all items, for a later `Remove`.
+    seq: usize,
     /// Raw `Condition`s of the item and its `ItemGroup`, evaluated against
     /// the final property table (MSBuild evaluates every property before
     /// any item).
@@ -2592,9 +2594,23 @@ impl NetCx<'_> {
     }
 }
 
+/// A conditional `Remove`, decided once every property is known.
+#[derive(Debug)]
+struct Removal {
+    /// The item's element name.
+    kind: String,
+    id: String,
+    /// It takes away the items before this one.
+    seq: usize,
+    conds: Vec<String>,
+}
+
 /// A project's evaluation state.
 #[derive(Debug, Default)]
 struct Eval<'f> {
+    /// Items and conditional removals seen so far.
+    seq: usize,
+    removals: Vec<Removal>,
     props: HashMap<String, Prop<'f>>,
     package_refs: Vec<Item<'f>>,
     project_refs: Vec<Item<'f>>,
@@ -2893,9 +2909,27 @@ impl<'f> Eval<'f> {
                 .iter()
                 .any(|c| msbuild_cond::eval(c, &lookup) == Some(false))
         };
-        self.package_refs.retain(keep);
-        self.project_refs.retain(keep);
-        self.global_refs.retain(keep);
+        // A conditional `Remove` takes an item away only when its condition
+        // is true for certain: another configuration may use the package.
+        let removed: Vec<&Removal> = self
+            .removals
+            .iter()
+            .filter(|r| {
+                r.conds
+                    .iter()
+                    .all(|c| msbuild_cond::eval(c, &lookup) == Some(true))
+            })
+            .collect();
+        let stays = |kind: &str, it: &Item<'_>| {
+            keep(it)
+                && !removed.iter().any(|r| {
+                    r.kind == kind && r.seq > it.seq && r.id.eq_ignore_ascii_case(&it.include)
+                })
+        };
+        self.package_refs.retain(|i| stays("packagereference", i));
+        self.project_refs.retain(|i| stays("projectreference", i));
+        self.global_refs
+            .retain(|i| stays("globalpackagereference", i));
     }
 
     /// The conjunction of `conds` against the current properties.
@@ -3020,7 +3054,7 @@ impl<'f> Eval<'f> {
                 "itemgroup" => {
                     let group_cond = child.attr("condition");
                     for it in doc.children(child) {
-                        self.item(f, doc, it, group_cond);
+                        self.item(f, doc, it, group_cond, cond);
                     }
                 }
                 "import" => {
@@ -3055,6 +3089,7 @@ impl<'f> Eval<'f> {
                 "choose" | "when" | "otherwise" => {
                     self.walk(cx, f, doc, child, true, depth, out);
                 }
+                "importgroup" => self.walk(cx, f, doc, child, c_cond, depth, out),
                 _ => {}
             }
         }
@@ -3105,8 +3140,10 @@ impl<'f> Eval<'f> {
         doc: &xml_lite::Doc,
         it: &xml_lite::Elem,
         group_cond: Option<&str>,
+        chosen: bool,
     ) {
         let kind = it.name.as_str();
+        self.seq += 1;
         if kind == "prunepackagereference" {
             match it.attr("include").map(|s| interp(s, &self.props)) {
                 Some((v, true)) if !v.contains("%(") && !v.contains("@(") => self
@@ -3143,9 +3180,32 @@ impl<'f> Eval<'f> {
                 .collect()
         };
         if let Some(rm) = it.attr("remove") {
+            let mut conds: Vec<String> = group_cond
+                .into_iter()
+                .chain(it.attr("condition"))
+                .map(str::to_string)
+                .collect();
+            // Which branch of a `<Choose>` applies is not decided: an empty
+            // condition is neither true nor false.
+            conds.extend(chosen.then(String::new));
             for id in ids(&ip(rm)) {
+                if !conds.is_empty() {
+                    self.removals.push(Removal {
+                        kind: kind.to_string(),
+                        id,
+                        seq: self.seq,
+                        conds: conds.clone(),
+                    });
+                    continue;
+                }
                 let list = match kind {
+                    // A central version: the reference to it stays.
+                    "packageversion" => {
+                        self.package_versions.remove(&id.to_ascii_lowercase());
+                        continue;
+                    }
                     "projectreference" => &mut self.project_refs,
+                    "globalpackagereference" => &mut self.global_refs,
                     _ => &mut self.package_refs,
                 };
                 list.retain(|x| !x.include.eq_ignore_ascii_case(&id));
@@ -3207,6 +3267,7 @@ impl<'f> Eval<'f> {
                 analyzer,
                 assets: assets.clone(),
                 file: f,
+                seq: self.seq,
                 // The `Include="..."` line, which names the reference.
                 line: it.attr_line("include").unwrap_or(it.line),
                 conds: group_cond

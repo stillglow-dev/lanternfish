@@ -17,6 +17,7 @@
 
 pub(crate) mod gradle;
 mod gradle_published;
+mod gradle_reach;
 mod maven;
 pub(crate) mod toml;
 pub(crate) mod xml;
@@ -68,10 +69,12 @@ fn detect_jvm(paths: &[&str]) -> Vec<FileRequest> {
     });
     // Build-logic Kotlin sources, for literal project-name tables such as
     // JUnit's `artifactGroup` (scanned, never compiled or evaluated).
+    // With its Java and Groovy sources they also say whether a plugin
+    // class or a helper adds dependencies.
     reqs.extend(
         paths
             .iter()
-            .filter(|p| gradle::is_build_logic_kotlin(p))
+            .filter(|p| gradle::is_build_logic_source(p))
             .map(|p| FileRequest {
                 path: (*p).to_string(),
                 kind: FileKind::Manifest,

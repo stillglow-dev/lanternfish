@@ -817,6 +817,30 @@ pub mod unclaimed_lock {
     pub const ALL: [&str; 4] = [NPM, NPM_UNDECLARED, CARGO, GRADLE];
 }
 
+/// Messages of the [`DiagCode::UnevaluatedExpression`] notes on a manifest
+/// that may declare a dependency which has no row, because the declaration
+/// is made elsewhere or by code. [`crate::facts::manifests`] looks for
+/// [`PREFIX`](not_in_full::PREFIX). The texts are fixed: they carry nothing
+/// of the file.
+pub mod not_in_full {
+    /// How each of them starts.
+    pub const PREFIX: &str = "not read in full: ";
+    /// Gradle: `dependencies.add(...)`, a helper, a plugin class.
+    pub const CODE: &str = "not read in full: code of the build may add dependencies";
+    /// Gradle: `apply from:`.
+    pub const APPLIED: &str =
+        "not read in full: it applies a script that declares dependencies or was not read";
+    /// MSBuild: an import of a file this reader does not look at.
+    pub const IMPORT: &str = "not read in full: it imports a file that is not read";
+    /// A workspace member or a Maven module without a manifest at its place.
+    pub const MEMBER: &str = "not read in full: it names a member that is not in this snapshot";
+    /// A workspace member that is a symbolic link.
+    pub const LINK: &str = "not read in full: a member is a symbolic link; not followed";
+    /// A lockfile that records a workspace member the tree does not have.
+    pub const LOCKED_MEMBER: &str =
+        "not read in full: it records a member that is not in this snapshot";
+}
+
 /// A note about a file the graph could not fully understand.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diagnostic {
