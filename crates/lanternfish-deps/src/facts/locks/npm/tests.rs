@@ -263,6 +263,15 @@ fn a_missing_target_is_dangling_and_a_missing_name_makes_the_entries_partial() {
             (1, edges_only(LockReason::Dangling))
         );
     }
+    // Names are compared as entries have them.
+    let g = read_text(&v3(&[
+        r#""":{"dependencies":{"Real":"*"}}"#,
+        r#""node_modules/y/node_modules/real":{"version":"1.0.0"}"#,
+    ]));
+    assert_eq!(
+        (g.dangling, reasons(&g)),
+        (1, edges_only(LockReason::Dangling))
+    );
     // The name that counts is the package's, not that of an alias.
     let g = read_text(&v3(&[
         r#""":{"dependencies":{"x":"npm:real@1"}}"#,
@@ -316,7 +325,8 @@ fn flags_are_kept_as_stated() {
 #[test]
 fn only_the_kind_of_a_source_is_kept() {
     let g = read_text(&v3(&[
-        r#""":{"dependencies":{"t":"https://u:secret@host.example/t.tgz","r":"https://host.example/other.tgz"}}"#,
+        r#""":{"dependencies":{"t":"https://u:secret@host.example/t.tgz","r":"https://host.example/other.tgz","w":"https://host.example/w.tgz#secret"}}"#,
+        r#""node_modules/w":{"version":"1.0.0","resolved":"https://host.example/w.tgz"}"#,
         r##""node_modules/t":{"version":"1.0.0","resolved":"https://u:secret@host.example/t.tgz#x"}"##,
         r#""node_modules/r":{"version":"1.0.0","resolved":"https://registry.example/r/-/r-1.0.0.tgz"}"#,
         r#""node_modules/g":{"version":"1.0.0","resolved":"git+ssh://git@host.example/g.git#secret"}"#,
@@ -332,7 +342,7 @@ fn only_the_kind_of_a_source_is_kept() {
     assert_eq!(
         sources,
         [
-            Local, Other, Registry, Git, Git, Local, Registry, Registry, Git
+            Local, Other, Other, Registry, Git, Git, Local, Registry, Registry, Git
         ]
     );
     assert!(!format!("{g:?}").contains("secret"));
