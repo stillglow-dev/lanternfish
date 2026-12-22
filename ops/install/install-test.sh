@@ -1084,6 +1084,17 @@ suite_install() {
   inst good
   check "[$SH] leftovers of an interrupted run: install proceeds" 0 "$rc" "$out" "linked"
   truth "[$SH] leftovers: the old staging directory is removed" "$([ ! -e "$H/$SHARE/client/.staging.old1" ]; echo $?)"
+  mkdir -p "$TMP/nl/r/.git" "$TMP/nl/r"$'\n'"/.git"; ln -sfn "$TMP/nl/r"$'\n' "$TMP/nl/link"
+  newhome; inst good --try "$TMP/nl/link"
+  check "[$SH] --try DIR, a link to a directory whose name ends in a newline: refused, not cut short" 1 "$rc" "$out" "holds a control character"
+  truth "[$SH] ... nothing written" "$(nothing; echo $?)"
+  newhome; inst good
+  mkdir -p "$H/$SHARE/quickstart"; XENV=("XDG_STATE_HOME=$H/a"$'\n'"b"); inst good --uninstall; XENV=()
+  check "[$SH] --uninstall, a newline in XDG_STATE_HOME: refused" 1 "$rc" "$out" "the path holds a newline. Nothing was changed"
+  truth "[$SH] ... nothing removed" "$([ -L "$H/.local/bin/lfrg" ] && [ -d "$H/$SHARE/client/$V" ]; echo $?)"
+  mkdir -p "$H/.local/state/lanternfish-quickstart/*"; : >"$H/.local/state/lanternfish-quickstart/*/args"
+  inst good --uninstall
+  check "[$SH] --uninstall, a quick start named '*' is set up: named as it is" 1 "$rc" "$out" "the quick start ? is still set up. Remove it first: LF_PROJECT=? lanternfish"
 
   # --- --try ----------------------------------------------------------------
   newhome; : >"$TMP/docker.log"; g="$(getf good "$SRV_ARM")"; ga="$(getf good "$SRV_AMD")"

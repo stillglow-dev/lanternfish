@@ -975,8 +975,13 @@ lf_try_preflight() {
   case "$lf_try_dir" in
     -*) lf_try_dir=./$lf_try_dir ;;
   esac
-  lf_repos=$(cd -P "$lf_try_dir" 2>/dev/null && pwd -P) && [ -n "$lf_repos" ] ||
+  # (the dot keeps a newline at the end of the path, for the check)
+  lf_repos=$(cd -P "$lf_try_dir" 2>/dev/null && pwd -P && echo .) ||
     lf_die "--try $lf_try_dir: cannot enter the directory. Nothing was downloaded"
+  lf_repos=${lf_repos%??}
+  case "$lf_repos" in
+    *[[:cntrl:]]*) lf_die "--try DIR: the path it leads to holds a control character; rename that directory. Nothing was downloaded" ;;
+  esac
   [ -r "$lf_repos" ] || lf_die "--try $lf_repos: cannot read the directory. Nothing was downloaded"
 
   lf_find_docker
@@ -1262,6 +1267,10 @@ lf_unknown() {
 # be examined (a file; a path, or a link's target, that is gone) holds no
 # quick start, and is passed over.
 lf_state_dirs() {
+  case "${XDG_STATE_HOME:-}${LF_STATE_DIR:-}" in
+    *"
+"*) lf_die "cannot check XDG_STATE_HOME or LF_STATE_DIR for a quick start that is set up: the path holds a newline. Nothing was changed" ;;
+  esac
   lf_sd=$HOME/.local/state/lanternfish-quickstart
   case "${XDG_STATE_HOME:-}" in
     /*) lf_sd="$lf_sd
@@ -2125,7 +2134,7 @@ ${lf_p##*/}"
 $lf_sd
 LF_EOF
     if [ -n "$lf_left" ]; then
-      for lf_p in $(printf '%s\n' "$lf_left" | sort -u); do
+      printf '%s\n' "$lf_left" | sed 1d | sort -u | while IFS= read -r lf_p; do
         if [ "$lf_p" = lanternfish-quickstart ]; then
           printf 'lanternfish-install: the quick start is still set up: its containers, index and sign-in token are in Docker. Remove it first: lanternfish-quickstart destroy --yes\n' >&2
         else
