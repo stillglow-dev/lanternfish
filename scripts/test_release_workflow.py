@@ -328,6 +328,7 @@ hang() { # STAGE: stop here (the sub-command named STAGE) until killed
     if [[ "${FAKE_LEADER_DIES:-}" == 1 ]]; then trap 'exit 0' TERM; echo started > "$FAKE/hanging"; wait; exit 0; fi
   else
     sleep 300 & echo $! >> "$FAKE/hung"
+    if [[ "${FAKE_TIDY:-}" == 1 ]]; then trap 'sleep 0.5; echo tidied > "$FAKE/tidied"; exit 1' TERM; fi
   fi
   echo $$ >> "$FAKE/hung"; echo started > "$FAKE/hanging"; wait
 }
@@ -532,7 +533,7 @@ open(a["--out"], "w").write("".join(
         import time
         t0 = time.time()
         r = self.local(env={"FAKE_HANG": "install", "LF_BREW_TIMEOUT": "3"})
-        self.assertNotEqual(r.returncode, 0, self.out(r))
+        self.assertEqual(r.returncode, 124, self.out(r))
         self.assertLess(time.time() - t0, 60)
         self.assertIn("TIMEOUT", r.stderr)
         # brew's child (the sleep) is killed with it
@@ -722,7 +723,7 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         e = {"PATH": f"{self.trap}:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin", "HOME": str(self.d / "realhome"),
              "TMPDIR": str(self.tmp), "LF_BREW": str(self.brew), "LF_BREW_PREFIX": str(self.fake / "prefix"),
              "FAKE": str(self.fake), "FAKE_V": self.V, "LANG": "C", "LF_BREW_THROWAWAY": "1", **env}
-        for f in ("at", "go", "hanging", "hung", "listn"):
+        for f in ("at", "go", "hanging", "hung", "listn", "tidied", "sent"):
             (self.fake / f).unlink(missing_ok=True)
         (self.fake / "calls").write_text("")
         for d in (self.tmp, self.fake / "prefix"):  # nothing of an earlier subtest
@@ -773,6 +774,10 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                         self.await_file("hanging")
                         os.killpg(p.pid, sig)
                         time.sleep(0.3)  # the helper takes the signal at this point
+                        # Nothing is undone while the helper and its brew are there.
+                        self.assertIsNone(p.poll())
+                        self.assertEqual(self.undo_calls(), [])
+                        self.assertNotEqual(list(self.tmp.iterdir()), [])
                         (self.fake / "go").write_text("")
                     self.assertEqual(self.interrupted({"FAKE_HANG": call, "STOP_CALL": call, "STOP_AT": at}, drive), rc)
 
@@ -861,6 +866,33 @@ exec {sys.executable} "$@"
                     os.kill(p.pid, signal.SIGINT)
                 self.assertEqual(self.interrupted({"FAKE_HANG": "test"}, drive, mode=mode, ignored="TERM"), 130)
                 self.assertLess(time.monotonic() - self.t0, 30)
+
+    def test_a_signal_as_a_child_is_started_stops_that_child(self):
+        # Before the script notes the child's id. BASH_ENV sets a DEBUG trap
+        # that waits until the child runs, then sends the signal to the script
+        # right before that command.
+        env = self.d / "bash_env"
+        env.write_text("""set -T
+trap '[[ "$BASH_COMMAND" != "$SIG_BEFORE" || "$*" != *"$SIG_ARG"* || -e "$FAKE/sent" ]] || {
+  eval "ready=$READY"; until [[ -s "$ready" ]]; do sleep 0.02; done; : >"$FAKE/sent"; kill -s "$SIG" $$; }' DEBUG
+""")
+        for before, arg, ready in (("LIM_PID=$!", "install", "$FAKE/hanging"), ("SRV_PID=$!", "", "$W/port")):
+            for sig, rc in self.signals():
+                with self.subTest(before=before, sig=sig):
+                    got = self.interrupted({"BASH_ENV": str(env), "SIG_BEFORE": before, "SIG_ARG": arg, "READY": ready,
+                                            "SIG": sig.name[3:], "FAKE_HANG": "install"}, lambda p: self.await_file("sent"))
+                    self.assertEqual(got, rc)
+
+    def test_a_brew_that_is_stopped_can_tidy_up_first(self):
+        import os, signal
+        def drive(p):
+            self.await_file("hanging")
+            if not limit:
+                os.killpg(p.pid, signal.SIGTERM)
+        for limit, rc in (({}, 143), ({"LF_BREW_TIMEOUT": "3"}, 124)):
+            with self.subTest(limit=limit):
+                self.assertEqual(self.interrupted({"FAKE_HANG": "install", "FAKE_TIDY": "1", **limit}, drive), rc)
+                self.assertTrue((self.fake / "tidied").exists(), "killed without a chance to tidy up")
 
     def test_output_held_by_a_stray_process_does_not_hang_these_tests(self):
         import os, signal, subprocess, time
