@@ -22,11 +22,20 @@ unset $(git rev-parse --local-env-vars 2>/dev/null)
 TMP="$(mktemp -d)" || exit 1
 [ -d "$TMP" ] || exit 1
 GATE_PID=""
+noted() { # the processes a toy noted that still run
+  local f p
+  for f in "$REC"/*.pid; do
+    # By their start too: the system gives the id of a dead one to another.
+    p="$(cat "$f" 2>/dev/null)"
+    [ -n "$p" ] && [ "$(ps -o lstart= -p "$p" 2>/dev/null)" = "$(cat "$f.start")" ] || continue
+    case "$(ps -o stat= -p "$p" 2>/dev/null)" in "" | Z*) ;; *) echo "$p" ;; esac
+  done
+}
 cleanup() {
   local p
   [ -z "$GATE_PID" ] || kill -KILL "$GATE_PID" 2>/dev/null
-  # What a toy left behind when a check fails: the processes it noted.
-  for p in $(cat "$TMP"/rec/*.pid 2>/dev/null); do kill -KILL "$p" 2>/dev/null; done
+  # What a toy left behind when a check fails.
+  for p in $(noted); do kill -KILL "$p" 2>/dev/null; done
   rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -45,6 +54,8 @@ export LF_GATE_WAIT_MIN=0 LF_GATE_FF_GRACE_S=0 LF_GATE_BASE=main
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid
 export GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
 export REC="$TMP/rec" MODE=pass
+PS="$(command -v ps)" # not a stand-in, which the toys would find first
+export PS
 
 git init -q -b main "$TMP/repo"
 cd "$TMP/repo" || exit 1
@@ -73,6 +84,11 @@ if os.environ["MODE"] == "meet":
 print("a: last line", file=sys.stderr)
 PY
 cat >ops/x/b-test.sh <<'SH'
+note() { # NAME PID
+  "$PS" -o lstart= -p "$2" >"$REC/$1.pid.start"
+  echo "$2" >"$REC/$1.pid"
+}
+export -f note
 echo b >>"$REC/ran"
 echo "b: out"
 [ "$MODE" != fail ] || { echo "b: this one fails"; exit 3; }
@@ -80,7 +96,8 @@ echo "b: out"
 # Ends with 0, but nothing is left to say so.
 if [ "$MODE" = unproven ]; then
   sleep 300 &
-  echo $! | tee "$REC/child.pid" >"$REC/hung.pid"
+  note child $!
+  note hung $!
   kill -KILL "$PPID"
   exit 0
 fi
@@ -89,9 +106,9 @@ if [ "$MODE" = hang ]; then
   trap '' TERM
   set -m
   sleep 300 &
-  echo $! >"$REC/child.pid"
+  note child $!
   set +m
-  echo $$ >"$REC/hung.pid"
+  note hung $$
   while :; do sleep 1; done
 fi
 if [ "$MODE" = stop ]; then
@@ -103,40 +120,40 @@ if [ "$MODE" = stop ]; then
   set -m
   bash -c 'trap ": >\"\$REC/told\"; exit" TERM
     sleep 300 &
-    echo $! >"$REC/sleep.pid"
+    note sleep $!
     wait' &
-  echo $! >"$REC/child.pid"
+  note child $!
   set +m
   until [ -s "$REC/sleep.pid" ] && [ "$(ls -d "$REC"/own.* | wc -l)" -eq 9 ]; do sleep 0.1; done
   sleep 0.3
-  ps -o ppid= -p "$PPID" >"$REC/runner"
-  echo $$ >"$REC/hung.pid"
+  "$PS" -o ppid= -p "$PPID" >"$REC/runner"
+  note hung $$
   sleep 300
 fi
 if [ "$MODE" = kin ]; then
   # Three processes, each found in one way only: by the session, by the
   # process group (when ps gives no session), and, deaf to TERM in a session
   # of its own, by its parent and then by having been known before.
-  (set -m; sleep 300 & echo $! >"$REC/session.pid")
-  (sleep 300 & echo $! >"$REC/group.pid")
+  (set -m; sleep 300 & note session $!)
+  (sleep 300 & note group $!)
   python3 -I -c 'import os, signal, sys, time
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 os.setsid()
 open(sys.argv[1], "w").close()
 time.sleep(300)' "$REC/ready" &
-  echo $! >"$REC/child.pid"
+  note child $!
   until [ -e "$REC/ready" ]; do sleep 0.1; done
-  echo $$ >"$REC/hung.pid"
+  note hung $$
   sleep 300
 fi
 if [ "$MODE" = between ]; then
   # TERM for the runner once it has seen this file end, and before it starts
   # the next.
-  runner="$(ps -o ppid= -p "$PPID")"
+  runner="$("$PS" -o ppid= -p "$PPID")"
   (while kill -0 "$PPID"; do sleep 0.01; done; kill -TERM $runner) >/dev/null 2>&1 &
 fi
 if [ "$MODE" = hold ]; then
-  echo $$ >"$REC/hung.pid"
+  note hung $$
   until [ -e "$REC/go" ]; do sleep 0.1; done
 fi
 printf 'b: no newline at the end'
@@ -181,7 +198,6 @@ gate="$1"
 shift
 source "$gate" --full HEAD
 MOCK
-PS="$(command -v ps)"
 mkdir "$TMP/slow" "$TMP/broken" "$TMP/nosess"
 printf '#!/bin/sh\n%s "$@" | awk "{ \\$4 = 0; print }"\n' "$PS" >"$TMP/nosess/ps" # as on macOS
 printf '#!/bin/sh\nsleep 0.3\nexec %s "$@"\n' "$PS" >"$TMP/slow/ps"
@@ -193,7 +209,7 @@ wait_gate() { # SECONDS: waits for the gate, so long at most; sets rc and out
   while kill -0 "$GATE_PID" 2>/dev/null; do
     if [ "$SECONDS" -ge "$end" ]; then
       echo "the gate did not end in $1 s" >>"$TMP/out"
-      kill -KILL "$GATE_PID" $(cat "$REC"/*.pid 2>/dev/null) 2>/dev/null
+      kill -KILL "$GATE_PID" $(noted) 2>/dev/null
       break
     fi
     sleep 0.1
@@ -219,12 +235,9 @@ all_ran() { # name: each of the five ran, once
   truth "$1" "$([ "$(LC_ALL=C sort "$REC/ran" | tr '\n' ' ')" = "a b c d e " ]; echo $?)" "$(cat "$REC/ran")"
 }
 gone() { # name, seconds it may take: no process a toy noted still runs
-  local p left end=$((SECONDS + $2))
+  local left end=$((SECONDS + $2))
   while :; do
-    left=""
-    for p in $(cat "$REC"/*.pid 2>/dev/null); do
-      case "$(ps -o stat= -p "$p" 2>/dev/null)" in "" | Z*) ;; *) left="$left $p" ;; esac
-    done
+    left="$(noted)"
     [ -n "$left" ] && [ "$SECONDS" -lt "$end" ] || break
     sleep 0.2
   done
@@ -323,7 +336,8 @@ for stubs in "" "$TMP/nosess"; do
   STUBS="$stubs" gate kin
   # What cannot be found without a session.
   if [ -n "$stubs" ] || [ "$(uname)" != Linux ]; then
-    kill -KILL "$(cat "$REC/session.pid")" 2>/dev/null
+    p="$(cat "$REC/session.pid")"
+    ! noted | grep -qx "$p" || kill -KILL "$p"
     rm "$REC/session.pid"
   fi
   gone "... nor are processes whose parent is gone, or with a session of their own${stubs:+, when ps gives no session}" 0
@@ -405,8 +419,8 @@ wait_gate 30
 # (They get it at the same moment: a child may still die first, and its shell
 # not clean up.)
 truth "ps fails every time: the gate still stops, and the files could clean up" \
-  "$([ "$rc" = 130 ] && ! kill -0 "$(cat "$REC/hung.pid")" 2>/dev/null && [ "$(ls -d "$REC"/own.* 2>/dev/null | wc -l)" -lt 9 ]; echo $?)" "exit $rc, $out"
-kill -KILL $(cat "$REC"/*.pid) 2>/dev/null
+  "$([ "$rc" = 130 ] && ! noted | grep -qx "$(cat "$REC/hung.pid")" && [ "$(ls -d "$REC"/own.* 2>/dev/null | wc -l)" -lt 9 ]; echo $?)" "exit $rc, $out"
+kill -KILL $(noted) 2>/dev/null
 
 # The runner alone is told, when only one file still runs.
 start_stop
