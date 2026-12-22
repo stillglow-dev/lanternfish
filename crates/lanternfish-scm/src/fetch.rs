@@ -151,9 +151,6 @@ pub struct FetcherConfig {
     /// Lock files younger than this are treated as a live writer (an
     /// orphaned git from a killed run); older ones are removed.
     pub stale_lock_age: Duration,
-    /// How long a git we killed may take to end with its whole process
-    /// group. Past it nothing it left is removed before `stale_lock_age`.
-    pub kill_wait: Duration,
     /// Watchdog poll interval.
     pub poll_interval: Duration,
     /// Fetch-time object checks (TM-G8): on by default.
@@ -227,7 +224,6 @@ impl FetcherConfig {
             commit_graph_v2: false,
             max_mirror_bytes: DEFAULT_MAX_MIRROR_BYTES,
             stale_lock_age: Duration::from_secs(120),
-            kill_wait: lanternfish_corpus::mirror::KILL_WAIT,
             poll_interval: Duration::from_millis(50),
             fsck: crate::fsck::FsckPolicy::default(),
             on_ref_format_failure: None,
@@ -962,7 +958,6 @@ impl HardenedFetcher {
                 .push(format!("http.sslCAInfo={}", ca.to_string_lossy()));
         }
         o.poll_interval = self.cfg.poll_interval;
-        o.kill_wait = self.cfg.kill_wait;
         o.stall_timeout = Some(self.cfg.git.fetch_stall);
         o.deadline = Some(self.cfg.git.fetch_deadline);
         o
@@ -1059,7 +1054,7 @@ impl HardenedFetcher {
         // `Err` may leave it running (a failed `try_wait`).
         let (res, end) = match res {
             Ok((outcome, end)) => (Ok(outcome), end),
-            Err(e) => (Err(e), GitEnd::KilledNotEnded),
+            Err(e) => (Err(e), GitEnd::NotEnded),
         };
         // A fetch we killed at its refs left its ref locks: removed at once,
         // while the lease is held, or the next run would take them for a
@@ -1170,10 +1165,10 @@ impl HardenedFetcher {
         // this fetch's: removed at once, while the lease is held, so a retry
         // neither counts nor waits for them. Only after the outcome is
         // decided: the over-cap guard above counts this fetch's own pack.
-        // Where a member of git's group may still write (or after an `Err`),
+        // Where something git started may still write (or after an `Err`),
         // or the lease is lost, the next fetch removes them once stale.
         if temp_clean
-            && end != GitEnd::KilledNotEnded
+            && end != GitEnd::NotEnded
             && let Some(_lease) = self.held_lease(&m.dir)
         {
             let _ = lanternfish_corpus::mirror::clean_fetch_temp_files(&m.dir, Duration::ZERO);

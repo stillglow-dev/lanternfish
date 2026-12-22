@@ -56,14 +56,12 @@ pub struct MirrorOptions {
     /// [`fetch_refs`] only: kill the fetch after this long in any case.
     /// `None`: no deadline.
     pub deadline: Option<Duration>,
-    /// How long a killed git's whole process group may take to end
-    /// ([`KILL_WAIT`]). Past it nothing is cleaned up.
-    pub kill_wait: Duration,
 }
 
-/// The default [`MirrorOptions::kill_wait`]. A SIGKILLed process ends in
-/// milliseconds unless it is in an uninterruptible sleep (a dead disk or
-/// network filesystem), which can last for ever.
+/// How long a killed git and all it started may take to end. Past it nothing
+/// is cleaned up. A SIGKILLed process ends in milliseconds unless it is in
+/// an uninterruptible sleep (a dead disk or network filesystem), which can
+/// last for ever.
 pub const KILL_WAIT: Duration = Duration::from_secs(5);
 
 impl MirrorOptions {
@@ -77,7 +75,6 @@ impl MirrorOptions {
             poll_interval: Duration::from_millis(500),
             stall_timeout: None,
             deadline: None,
-            kill_wait: KILL_WAIT,
         }
     }
 
@@ -635,8 +632,11 @@ fn fetch_with_watchdog(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log_file);
-    let child = cmd.spawn().context("spawning git fetch")?;
-    Ok(watch_fetch(child, dir, caps, opts, Some(log), Limits::default())?.0)
+    let git = Git {
+        child: cmd.spawn().context("spawning git fetch")?,
+        alive: None,
+    };
+    Ok(watch_fetch(git, dir, caps, opts, Some(log), Limits::default())?.0)
 }
 
 /// Wall-clock limits for [`watch_fetch`].
@@ -644,9 +644,6 @@ fn fetch_with_watchdog(
 struct Limits {
     stall: Option<Duration>,
     deadline: Option<Duration>,
-    /// The child leads its own process group; kill the whole group (git's
-    /// transport helpers too) on a limit.
-    group: bool,
 }
 
 /// How a git process we started came to its end.
@@ -654,151 +651,97 @@ struct Limits {
 pub enum GitEnd {
     /// It exited by itself.
     Exited,
-    /// We killed it, and every member of its process group has ended:
-    /// nothing it started can write any more.
+    /// We killed it, and all it started has ended too: nothing of it can
+    /// write any more.
     Killed,
-    /// We killed it, and a member of its group may still be there.
-    KilledNotEnded,
+    /// Something it started may still write.
+    NotEnded,
 }
 
-/// SIGKILL a child, and its process group when it leads one. Then wait up
-/// to `bound` until every member of the group has ended, not only the
-/// child: a helper that is still dying can finish creating a file. A zero
-/// `bound` does not wait and never answers [`GitEnd::Killed`].
-fn kill_child(child: std::process::Child, group: bool, bound: Duration) -> GitEnd {
-    kill_child_until(child, group, bound, &group_ended)
+/// A running git.
+struct Git {
+    child: std::process::Child,
+    /// It leads a process group, and it and all it started hold the write
+    /// end of this pipe: end of file means that every one of them has ended,
+    /// also one that left the group. The kernel closes a process's files only
+    /// when its last thread is past its last system call.
+    ///
+    /// No git helper closes what it inherits, except the fsmonitor daemon,
+    /// which is switched off. A daemonised `git maintenance` keeps the end
+    /// open: then the wait runs to its bound and nothing is removed.
+    alive: Option<std::io::PipeReader>,
 }
 
-/// [`kill_child`] with the look at the group given.
-fn kill_child_until(
-    mut child: std::process::Child,
-    group: bool,
-    bound: Duration,
-    ended: &dyn Fn(libc::pid_t) -> bool,
-) -> GitEnd {
-    // A pid of 0 or 1, or one outside pid_t, is never signalled.
-    let pgid = libc::pid_t::try_from(child.id())
-        .ok()
-        .filter(|pgid| group && *pgid > 1);
-    let Some(pgid) = pgid else {
-        let _ = child.kill();
-        let _ = child.wait();
-        // Its helpers are not in a group of their own: not known.
-        return GitEnd::KilledNotEnded;
-    };
-    // kill(2) on the group: no `kill` binary looked up on PATH (TM-G9).
-    // SAFETY: kill(2) takes plain integers and touches no memory.
-    #[allow(unsafe_code)]
-    let _ = unsafe { libc::kill(-pgid, libc::SIGKILL) };
-    let _ = child.kill();
-    let start = Instant::now();
-    let mut pause = Duration::from_millis(1);
-    let mut reaped = false;
-    while start.elapsed() < bound {
-        reaped = reaped || matches!(child.try_wait(), Ok(Some(_)));
-        if reaped && ended(pgid) {
-            return GitEnd::Killed;
-        }
-        std::thread::sleep(pause);
-        pause = (pause * 2).min(Duration::from_millis(20));
-    }
-    if !reaped {
-        // Reaped whenever it ends; the caller does not wait for that.
-        let _ = std::thread::Builder::new().spawn(move || child.wait());
-    }
-    GitEnd::KilledNotEnded
-}
-
-/// Whether every process in group `pgid` (> 1) has ended. The group's
-/// leader was our child and has been reaped.
-///
-/// A member that has ended stays in the group until its parent reaps it.
-/// With git gone that parent is init, which may be slow, or this process
-/// (pid 1 of a container): then it is reaped here. On Linux such a member
-/// is seen to have ended; elsewhere (macOS has no `/proc`) the group counts
-/// as ended once init has reaped it.
-fn group_ended(pgid: libc::pid_t) -> bool {
-    // SAFETY: signal 0 sends nothing; kill(2) takes plain integers and
-    // touches no memory.
-    #[allow(unsafe_code)]
-    let gone = || {
-        let r = unsafe { libc::kill(-pgid, 0) };
-        r != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-    };
-    // SAFETY: waitpid(2) permits a null status pointer. Only members of
-    // this group are reaped, and its one member that a `Child` stands for,
-    // the leader, has been reaped already.
-    #[allow(unsafe_code)]
-    let reap = || while unsafe { libc::waitpid(-pgid, std::ptr::null_mut(), libc::WNOHANG) } > 0 {};
-    if gone() {
-        return true;
-    }
-    reap();
-    if gone() {
-        return true;
-    }
-    let dead = only_dead_members(pgid);
-    if dead {
-        reap();
-    }
-    dead
-}
-
-/// Whether `/proc` shows members of group `pgid`, and each has ended and
-/// only waits to be reaped. `false` when it shows none or cannot be read.
-#[cfg(target_os = "linux")]
-fn only_dead_members(pgid: libc::pid_t) -> bool {
-    let Ok(procs) = std::fs::read_dir("/proc") else {
-        return false;
-    };
-    let mut seen = false;
-    for entry in procs.flatten() {
-        let pid = entry.file_name();
-        if !pid
-            .to_str()
-            .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
-        {
-            continue;
-        }
-        // Gone since the listing: reaped, so it had ended.
-        let Ok(stat) = std::fs::read(entry.path().join("stat")) else {
-            continue;
+impl Git {
+    /// Start `cmd` as the leader of a process group, with the pipe.
+    fn lead(mut cmd: Command) -> std::io::Result<Self> {
+        use std::os::{fd::AsRawFd, unix::process::CommandExt};
+        let (alive, held) = std::io::pipe()?;
+        cmd.process_group(0);
+        // Both ends are close-on-exec, so no other child of this process
+        // keeps one. (macOS sets that in a second step: a child started just
+        // between them delays end of file, which errs towards not removing.)
+        // The flag goes in the new process only, on its own copy.
+        let inherit = move || {
+            // SAFETY: fcntl(2) on an open descriptor touches no memory.
+            #[allow(unsafe_code)]
+            let r = unsafe { libc::fcntl(held.as_raw_fd(), libc::F_SETFD, 0) };
+            if r == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
         };
-        match stat_group(&stat) {
-            Some((group, _)) if group != pgid => {}
-            Some((_, true)) => seen = true,
-            _ => return false,
+        // SAFETY: between fork and exec only fcntl(2) and errno are used:
+        // async-signal-safe, with no allocation and no lock.
+        #[allow(unsafe_code)]
+        unsafe {
+            cmd.pre_exec(inherit);
         }
+        // Dropping `cmd` closes our own write end.
+        Ok(Git {
+            child: cmd.spawn()?,
+            alive: Some(alive),
+        })
     }
-    seen
-}
 
-#[cfg(not(target_os = "linux"))]
-fn only_dead_members(_pgid: libc::pid_t) -> bool {
-    false
-}
-
-/// The process group in a `/proc/<pid>/stat` line, and whether the process
-/// has ended with all its threads: a zombie whose other threads still die
-/// (index-pack has several) can finish a system call.
-#[cfg(target_os = "linux")]
-fn stat_group(stat: &[u8]) -> Option<(libc::pid_t, bool)> {
-    // The command name is in parentheses and may hold any byte.
-    let after = stat.iter().rposition(|b| *b == b')')? + 1;
-    let fields: Vec<&str> = std::str::from_utf8(&stat[after..])
-        .ok()?
-        .split_ascii_whitespace()
-        .collect();
-    let state = *fields.first()?;
-    let group = fields.get(2)?.parse().ok()?;
-    let threads: u32 = fields.get(17)?.parse().ok()?;
-    Some((group, matches!(state, "Z" | "X") && threads <= 1))
+    /// SIGKILL what is left of it: the whole group (git's transport helpers
+    /// too) when it leads one. Then wait up to [`KILL_WAIT`] until git and
+    /// all it started have ended: a helper that is still dying can finish
+    /// creating a file.
+    fn end(mut self) -> GitEnd {
+        let Some(mut alive) = self.alive else {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            return GitEnd::NotEnded;
+        };
+        // A pid of 0 or 1, or one outside pid_t, is never signalled.
+        if let Ok(pgid) = libc::pid_t::try_from(self.child.id())
+            && pgid > 1
+        {
+            // kill(2) on the group: no `kill` binary looked up on PATH (TM-G9).
+            // SAFETY: kill(2) takes plain integers and touches no memory.
+            #[allow(unsafe_code)]
+            let _ = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        // A thread: past the bound it still reaps git whenever that ends.
+        let wait = move || {
+            let reaped = self.child.wait();
+            let closed = std::io::copy(&mut alive, &mut std::io::sink());
+            let _ = tx.send(match (reaped, closed) {
+                (Ok(_), Ok(_)) => GitEnd::Killed,
+                _ => GitEnd::NotEnded,
+            });
+        };
+        let _ = std::thread::Builder::new().spawn(wait);
+        rx.recv_timeout(KILL_WAIT).unwrap_or(GitEnd::NotEnded)
+    }
 }
 
 /// Wait for a running fetch, killing it if the on-disk size exceeds the
 /// pack cap.
 fn watch_fetch(
-    mut child: std::process::Child,
+    mut git: Git,
     dir: &Path,
     caps: Caps,
     opts: &MirrorOptions,
@@ -810,7 +753,7 @@ fn watch_fetch(
     let mut last_size = dir_size(&objects);
     let mut last_growth = start;
     loop {
-        if let Some(status) = child.try_wait()? {
+        if let Some(status) = git.child.try_wait()? {
             if status.success() {
                 return Ok((Fetch::Done, GitEnd::Exited));
             }
@@ -827,24 +770,21 @@ fn watch_fetch(
         if let Some(d) = limits.deadline
             && start.elapsed() >= d
         {
-            let end = kill_child(child, limits.group, opts.kill_wait);
             let why = format!("fetch killed: still running after the {d:?} deadline");
-            return Ok((Fetch::Failed(why), end));
+            return Ok((Fetch::Failed(why), git.end()));
         }
         if let Some(st) = limits.stall
             && last_growth.elapsed() >= st
         {
-            let end = kill_child(child, limits.group, opts.kill_wait);
             let why = format!("fetch killed: no object data for {st:?}");
-            return Ok((Fetch::Failed(why), end));
+            return Ok((Fetch::Failed(why), git.end()));
         }
         if size > caps.max_pack_bytes {
-            let end = kill_child(child, limits.group, opts.kill_wait);
             let why = format!(
                 "object bytes exceeded cap {} during fetch (>= {size})",
                 caps.max_pack_bytes
             );
-            return Ok((Fetch::OverCap(why), end));
+            return Ok((Fetch::OverCap(why), git.end()));
         }
         std::thread::sleep(opts.poll_interval);
     }
@@ -913,33 +853,25 @@ pub fn fetch_refs(
     .stdin(Stdio::piped())
     .stdout(Stdio::null())
     .stderr(log_file);
-    let group = opts.stall_timeout.is_some() || opts.deadline.is_some();
-    if group {
-        // Its own process group, so a limit kill takes git's transport
-        // helpers too.
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    let mut child = cmd.spawn().context("spawning git fetch")?;
+    let mut git = Git::lead(cmd).context("spawning git fetch")?;
     {
         use std::io::Write;
-        let mut stdin = child.stdin.take().context("fetch stdin")?;
+        let mut stdin = git.child.stdin.take().context("fetch stdin")?;
         let mut body = refspecs.join("\n");
         body.push('\n');
         // git reads every refspec before it negotiates, so this cannot
         // deadlock against its (discarded) output.
         if let Err(e) = stdin.write_all(body.as_bytes()) {
             // It still waits for its refspecs: it has written nothing.
-            kill_child(child, group, opts.kill_wait);
+            git.end();
             return Err(e).context("writing refspecs to git fetch");
         }
     }
     let limits = Limits {
         stall: opts.stall_timeout,
         deadline: opts.deadline,
-        group,
     };
-    let (fetch, end) = watch_fetch(child, dir, caps, opts, Some(log), limits)?;
+    let (fetch, end) = watch_fetch(git, dir, caps, opts, Some(log), limits)?;
     let outcome = match fetch {
         Fetch::Done => RefFetchOutcome::Done,
         Fetch::OverCap(r) => RefFetchOutcome::OverCap(r),
@@ -1350,7 +1282,6 @@ pub fn write_commit_graph_leased(
     leased: &dyn Fn() -> bool,
 ) -> Result<RefFetchOutcome> {
     use std::io::Read;
-    use std::os::unix::process::CommandExt;
     if deadline.is_zero() {
         return Ok(RefFetchOutcome::Failed("fetch deadline elapsed".into()));
     }
@@ -1369,31 +1300,27 @@ pub fn write_commit_graph_leased(
     }
     let log_file =
         std::fs::File::create(log).with_context(|| format!("creating {}", log.display()))?;
-    let child = opts
-        .git(Some(dir))
-        .args([
-            "-c",
-            "commitGraph.changedPathsVersion=2",
-            "commit-graph",
-            "write",
-            "--reachable",
-            "--changed-paths",
-            split,
-            "--no-progress",
-        ])
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(log_file)
-        .process_group(0)
-        .spawn()
-        .context("spawning git commit-graph")?;
+    let mut cmd = opts.git(Some(dir));
+    cmd.args([
+        "-c",
+        "commitGraph.changedPathsVersion=2",
+        "commit-graph",
+        "write",
+        "--reachable",
+        "--changed-paths",
+        split,
+        "--no-progress",
+    ])
+    .env("GIT_NO_LAZY_FETCH", "1")
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(log_file);
+    let git = Git::lead(cmd).context("spawning git commit-graph")?;
     let limits = Limits {
         deadline: Some(remaining),
         stall: None,
-        group: true,
     };
-    let (fetch, end) = watch_fetch(child, dir, caps, opts, None, limits)?;
+    let (fetch, end) = watch_fetch(git, dir, caps, opts, None, limits)?;
     let outcome = match fetch {
         Fetch::Done => {
             return Ok(if v2_graph_layers(dir)? {
@@ -1411,7 +1338,7 @@ pub fn write_commit_graph_leased(
             RefFetchOutcome::Failed(format!("{reason} {text}"))
         }
     };
-    if end != GitEnd::KilledNotEnded && leased() {
+    if end != GitEnd::NotEnded && leased() {
         clean_commit_graph(dir, Duration::ZERO)?;
     }
     Ok(outcome)
@@ -1553,131 +1480,61 @@ mod tests {
         );
     }
 
-    /// `sleep` as the leader of a new group, and as one more member of it.
-    fn sleeping_group() -> (std::process::Child, std::process::Child) {
-        use std::os::unix::process::CommandExt;
-        let sleep = |group: i32| {
-            Command::new("sleep")
-                .arg("60")
-                .process_group(group)
-                .spawn()
-                .unwrap()
-        };
-        let leader = sleep(0);
-        let member = sleep(i32::try_from(leader.id()).unwrap());
-        (leader, member)
+    /// Runs `script` as [`Git::lead`] does a git, until it writes `$D/go`.
+    /// `$1` is a program for a helper outside the process group: it writes
+    /// `$D/out`, and `$D/late` when it ends after `$S` seconds.
+    fn led(dir: &Path, seconds: &str, script: &str) -> Git {
+        const OUTSIDE: &str = r#"use POSIX; POSIX::setsid(); my $d = $ENV{D};
+            open F, ">$d/pid"; print F $$; close F; rename "$d/pid", "$d/out";
+            sleep $ENV{S}; open F, ">$d/late";"#;
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", script, "sh", OUTSIDE])
+            .envs([("D", dir.as_os_str()), ("S", seconds.as_ref())])
+            .stdin(Stdio::null());
+        let git = Git::lead(cmd).unwrap();
+        while !dir.join("go").exists() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        git
     }
 
-    fn alive(pid: u32) -> bool {
-        let pid = libc::pid_t::try_from(pid).unwrap();
+    const WITH_OUTSIDE: &str = r#"perl -e "$1" & until [ -e "$D/out" ]; do sleep 0.01; done
+        : >"$D/go"; exec sleep 60"#;
+
+    fn there(pid: u32) -> bool {
         // SAFETY: signal 0 sends nothing; no memory is touched.
         #[allow(unsafe_code)]
-        let r = unsafe { libc::kill(pid, 0) };
+        let r = unsafe { libc::kill(libc::pid_t::try_from(pid).unwrap(), 0) };
         r == 0
     }
 
-    /// A group has ended with its last member, not with its leader.
+    /// Git has ended with the last process it started, also one that a kill
+    /// of the group did not reach. Our other children do not count: they do
+    /// not inherit the pipe.
     #[test]
-    fn a_group_ends_with_its_last_member() {
-        let (mut leader, mut member) = sleeping_group();
-        let pgid = libc::pid_t::try_from(leader.id()).unwrap();
-        leader.kill().unwrap();
-        leader.wait().unwrap();
-        for _ in 0..20 {
-            assert!(!group_ended(pgid));
-        }
-        member.kill().unwrap();
-        while !group_ended(pgid) {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+    fn the_end_of_git_is_the_end_of_all_it_started() {
+        let d = tempfile::tempdir().unwrap();
+        let git = led(d.path(), "1", WITH_OUTSIDE);
+        let mut other = Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = git.child.id();
+        assert_eq!(git.end(), GitEnd::Killed);
+        assert!(d.path().join("late").exists());
+        assert!(!there(pid), "git was not reaped");
+        other.kill().unwrap();
+        other.wait().unwrap();
     }
 
-    /// The whole group is killed and waited for. The members are our children
-    /// here, as orphans are where this process is pid 1: they are reaped.
+    /// One that lives on ends the wait at its bound, and git is reaped.
     #[test]
-    fn a_kill_waits_for_every_member_of_the_group() {
-        use std::os::unix::process::CommandExt;
-        let (leader, member) = sleeping_group();
-        let mut members = vec![member];
-        members.resize_with(5, || {
-            Command::new("sleep")
-                .arg("60")
-                .process_group(i32::try_from(leader.id()).unwrap())
-                .spawn()
-                .unwrap()
-        });
-        let pids: Vec<u32> = std::iter::once(&leader)
-            .chain(&members)
-            .map(std::process::Child::id)
-            .collect();
-        assert_eq!(
-            kill_child(leader, true, Duration::from_secs(30)),
-            GitEnd::Killed
-        );
-        assert!(!pids.into_iter().any(alive));
-    }
-
-    /// The look at the group is repeated until it has ended, and given up
-    /// at the bound.
-    #[test]
-    fn a_kill_waits_within_its_bound() {
-        let (leader, member) = sleeping_group();
-        let looks = std::cell::Cell::new(0);
-        let third = |_| {
-            looks.set(looks.get() + 1);
-            looks.get() == 3
-        };
-        let long = Duration::from_secs(30);
-        assert_eq!(kill_child_until(leader, true, long, &third), GitEnd::Killed);
-        assert_eq!(looks.get(), 3);
-        drop(member);
-
-        let (leader, member) = sleeping_group();
-        let start = Instant::now();
-        let bound = Duration::from_millis(200);
-        assert_eq!(
-            kill_child_until(leader, true, bound, &|_| false),
-            GitEnd::KilledNotEnded
-        );
-        assert!(start.elapsed() >= bound && start.elapsed() < Duration::from_secs(20));
-        drop(member);
-
-        // No group of its own, or no wait: never said to have ended.
-        let (leader, member) = sleeping_group();
-        assert_eq!(
-            kill_child_until(leader, true, Duration::ZERO, &|_| true),
-            GitEnd::KilledNotEnded
-        );
-        assert_eq!(
-            kill_child_until(member, false, long, &|_| true),
-            GitEnd::KilledNotEnded
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_member_has_ended_only_with_all_its_threads() {
-        let stat = |name: &str, state: &str, threads: u32| {
-            format!("7 ({name}) {state} 1 42 42 0 -1 4 0 0 0 0 0 0 0 0 20 0 {threads} 0 9\n")
-        };
-        for (name, state, threads, want) in [
-            ("git", "Z", 1, true),
-            ("git", "X", 0, true),
-            ("git", "Z", 2, false),
-            ("git", "D", 1, false),
-            ("git", "R", 1, false),
-            (") Z 1 9 (", "S", 1, false),
-        ] {
-            let line = stat(name, state, threads);
-            assert_eq!(stat_group(line.as_bytes()), Some((42, want)), "{line}");
-        }
-        assert_eq!(stat_group(b"7 (git) Z 1"), None);
-        // Our own group is not dead, and none is not "all dead".
-        // SAFETY: getpgrp(2) has no arguments and cannot fail.
-        #[allow(unsafe_code)]
-        let own = unsafe { libc::getpgrp() };
-        assert!(!only_dead_members(own));
-        assert!(!only_dead_members(libc::pid_t::MAX));
+    fn a_live_helper_ends_the_wait_at_its_bound() {
+        let d = tempfile::tempdir().unwrap();
+        let git = led(d.path(), "60", WITH_OUTSIDE);
+        let pid = git.child.id();
+        assert_eq!(git.end(), GitEnd::NotEnded);
+        assert!(!there(pid), "git was not reaped");
+        let helper = std::fs::read_to_string(d.path().join("out")).unwrap();
+        let kill = Command::new("/bin/kill").args(["-9", &helper]).status();
+        assert!(kill.unwrap().success());
     }
 
     #[test]

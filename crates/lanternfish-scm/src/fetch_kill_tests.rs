@@ -34,6 +34,12 @@ impl Stop {
     pub(crate) const OVER_CAP: &str =
         r#"head -c 4194304 /dev/zero >"$M/objects/pack/tmp_idx_Hook01""#;
 
+    /// Starts a helper that a kill of git's process group does not reach:
+    /// it has a session of its own before the script goes on.
+    const OUTSIDE: &str = r#"perl -MPOSIX -e 'POSIX::setsid(); open F, ">$ARGV[0].new";
+        print F $$; close F; rename "$ARGV[0].new", $ARGV[0]; exec "sleep", "60"' "$H/outside" &
+        until [ -e "$H/outside" ]; do sleep 0.01; done"#;
+
     pub(crate) fn new(root: &Path, mirror: &Path) -> Self {
         let dir = root.join("hooks");
         std::fs::create_dir_all(&dir).unwrap();
@@ -72,6 +78,15 @@ impl Stop {
     /// Git was stopped with its locks taken since the last [`Stop::arm`].
     pub(crate) fn reached(&self) -> bool {
         self.dir.join("reached").exists()
+    }
+
+    /// Ends the helper that [`Stop::OUTSIDE`] started.
+    fn end_outside(&self) {
+        let pid = std::fs::read_to_string(self.dir.join("outside")).unwrap();
+        let kill = std::process::Command::new("/bin/kill")
+            .args(["-9", pid.trim()])
+            .status();
+        assert!(kill.unwrap().success());
     }
 
     /// Lock and temporary object files in the mirror, by relative path.
@@ -330,20 +345,18 @@ fn a_second_process_keeps_its_lock_on_the_same_ref() {
     assert_eq!(x.stop.left(), ["refs/heads/main.lock"]);
 }
 
-/// A member of git's group that does not end within the bound may still
-/// write: nothing is removed, and the next run waits, as it always did.
+/// Something git started that does not end within the bound may still write:
+/// nothing is removed, and the next run waits, as it always did.
 #[test]
-fn nothing_is_removed_while_a_member_of_the_group_may_live() {
-    let mut x = Fix::new();
-    x.f.cfg.kill_wait = Duration::ZERO;
+fn nothing_is_removed_while_something_git_started_lives() {
+    let x = Fix::new();
     x.r.advance(MAIN);
     let l = x.f.lock(&x.m).unwrap();
-    x.killed_over_cap(&[MAIN], "");
-    let left = x.stop.left();
-    assert!(left.contains(&"refs/heads/main.lock".into()), "{left:?}");
-    assert!(
-        left.contains(&"objects/pack/tmp_idx_Hook01".into()),
-        "{left:?}"
+    x.killed_over_cap(&[MAIN], Stop::OUTSIDE);
+    x.stop.end_outside();
+    assert_eq!(
+        x.stop.left(),
+        ["objects/pack/tmp_idx_Hook01", "refs/heads/main.lock"]
     );
     drop(l);
     assert_eq!(fresh_lock(&x.f, &x.m), "mirror has a fresh lock file");
