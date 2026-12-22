@@ -19,9 +19,9 @@ use crate::gomod_cargo::toml::{self, Table, Value};
 use crate::model::{Ecosystem, name_error, normalize_name};
 use crate::parser::Limits;
 
-/// The longest table header that is taken for one of Cargo's. It writes
-/// four, all of them shorter; another one is not understood.
-const HEADER_BYTES: usize = 128;
+/// The table headers that Cargo writes. A file with another one is not
+/// understood: a misspelt `[[package]]` would hide a package.
+const HEADERS: [&str; 4] = ["[[package]]", "[root]", "[metadata]", "[[patch.unused]]"];
 
 /// Read one lockfile. A version without a fixture in the tests is not read.
 pub fn read(bytes: &[u8], limits: &Limits, caps: &LockCaps) -> LockGraph {
@@ -29,11 +29,7 @@ pub fn read(bytes: &[u8], limits: &Limits, caps: &LockCaps) -> LockGraph {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return draft.stopped(LockReason::NotUtf8, caps);
     };
-    if text
-        .lines()
-        .map(str::trim)
-        .any(|l| l.starts_with('[') && l.len() > HEADER_BYTES)
-    {
+    if has_control_character(text) || !headers_are_known(text) {
         return draft.stopped(LockReason::ParseError, caps);
     }
     let top = match toml::parse(text, limits.max_nesting) {
@@ -70,6 +66,26 @@ pub fn read(bytes: &[u8], limits: &Limits, caps: &LockCaps) -> LockGraph {
         Some(tables) => read_packages(draft, &tables, versioned, caps),
         None => draft.stopped(LockReason::ParseError, caps),
     }
+}
+
+/// Whether the text has a control character that TOML forbids: any but a tab
+/// and the two line breaks. The TOML reader lets them pass, and does not take
+/// a lone carriage return for the end of a comment, as an editor does.
+fn has_control_character(text: &str) -> bool {
+    let b = text.as_bytes();
+    b.iter().enumerate().any(|(i, c)| match c {
+        b'\t' | b'\n' => false,
+        b'\r' => b.get(i + 1) != Some(&b'\n'),
+        c => c.is_ascii_control(),
+    })
+}
+
+/// Whether every table header is one of [`HEADERS`].
+fn headers_are_known(text: &str) -> bool {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with('['))
+        .all(|l| HEADERS.contains(&l.split('#').next().unwrap_or(l).trim_end()))
 }
 
 /// How many times the text gives a key a value: `=` outside strings and
