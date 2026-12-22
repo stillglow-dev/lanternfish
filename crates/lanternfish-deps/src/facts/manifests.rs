@@ -117,7 +117,7 @@ fn bears_on(module: &str, e: Ecosystem, path: &str) -> bool {
 /// not read in full.
 pub fn unread(conn: &Connection, queries: &[Query<'_>], vis: &Visible) -> Result<UnreadManifests> {
     scan(conn, queries, vis, declares, |sid, _| {
-        Ok(read_notes(conn, sid)?.cut)
+        Ok(read_notes(conn, sid)?.cut.all)
     })
 }
 

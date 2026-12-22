@@ -25,6 +25,7 @@ pub mod gitlink;
 pub mod gomod_cargo;
 pub mod js;
 pub mod jvm;
+mod members;
 pub mod model;
 mod nuget_published;
 pub mod parser;
@@ -35,8 +36,8 @@ pub mod resolve;
 pub mod stats;
 pub mod store;
 pub mod version;
-
 mod work;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Context, Result};

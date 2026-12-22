@@ -836,6 +836,9 @@ pub mod not_in_full {
     pub const IMPORT: &str = "not read in full: it imports a file that is not read";
     /// A workspace member or a Maven module without a manifest at its place.
     pub const MEMBER: &str = "not read in full: it names a member that is not in this snapshot";
+    /// A workspace with more patterns than are compared, or with one that is
+    /// written in a way this reader does not know.
+    pub const MEMBERS: &str = "not read in full: it names members in a way that is not read";
     /// A workspace member that is a symbolic link.
     pub const LINK: &str = "not read in full: a member is a symbolic link; not followed";
     /// A lockfile that records a workspace member the tree does not have.

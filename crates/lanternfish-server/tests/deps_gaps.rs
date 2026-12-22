@@ -944,6 +944,31 @@ const CASES: &[(&str, &str, Files, Want)] = &[
         ],
         Not("pnpm-lock.yaml"),
     ),
+    (
+        "m/npm-braces",
+        "npm:left",
+        &[
+            (
+                "package.json",
+                r#"{"name": "app", "private": true, "workspaces": ["packages/{a,b}"]}"#,
+            ),
+            ("packages/b/package.json", r#"{"name": "b"}"#),
+        ],
+        Not("package.json"),
+    ),
+    (
+        "m/npm-braces-healthy",
+        "npm:left",
+        &[
+            (
+                "package.json",
+                r#"{"name": "app", "private": true, "workspaces": ["packages/{a,b}"]}"#,
+            ),
+            ("packages/a/package.json", r#"{"name": "a"}"#),
+            ("packages/b/package.json", r#"{"name": "b"}"#),
+        ],
+        Healthy,
+    ),
     // --- A folder that is a link.
     (
         "k/npm",
@@ -965,6 +990,81 @@ const CASES: &[(&str, &str, Files, Want)] = &[
             ("crates/a", "link:../secret-target"),
         ],
         Not("Cargo.toml"),
+    ),
+    // The folder of the members is the link.
+    (
+        "k/npm-packages",
+        "npm:left",
+        &[
+            (
+                "package.json",
+                r#"{"name": "app", "private": true, "workspaces": ["packages/*"]}"#,
+            ),
+            ("packages", "link:../secret-target"),
+        ],
+        Not("package.json"),
+    ),
+    (
+        "k/cargo-crates",
+        "cargo:left",
+        &[
+            ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+            ("crates", "link:../secret-target"),
+        ],
+        Not("Cargo.toml"),
+    ),
+    (
+        "k/cargo-excluded",
+        "cargo:left",
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/a\"]\n",
+            ),
+            ("crates/a", "link:../secret-target"),
+        ],
+        Healthy,
+    ),
+    (
+        "k/gradle-above",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "rootProject.name = 'app'\ninclude 'libs:a'\n",
+            ),
+            ("build.gradle", JAVA),
+            ("libs", "link:../secret-target"),
+        ],
+        Not("settings.gradle"),
+    ),
+    // `project(':a')` is at another place, and that is the link.
+    (
+        "k/gradle-moved",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "rootProject.name = 'app'\ninclude 'a'\nproject(':a').projectDir = file('libs/a')\n",
+            ),
+            ("build.gradle", JAVA),
+            ("libs/a", "link:../secret-target"),
+        ],
+        Not("settings.gradle"),
+    ),
+    (
+        "k/gradle-moved-away",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "rootProject.name = 'app'\ninclude 'a'\nproject(':a').projectDir = file('libs/a')\n",
+            ),
+            ("build.gradle", JAVA),
+            ("libs/a/build.gradle", JAVA),
+            ("a", "link:../secret-target"),
+        ],
+        Healthy,
     ),
     (
         "k/uv",

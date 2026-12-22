@@ -61,6 +61,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
+use crate::members::{Members, Workspace};
 use crate::model::{
     BuildSystem, Confidence, Constraint, Coordinate, DepSource, Dependency, DiagCode, Diagnostic,
     Ecosystem, Module, ModuleIdx, ModuleRole, Provenance, Publication, Resolution, Scope, Severity,
@@ -70,6 +71,7 @@ use crate::parser::{
     EcosystemParser, FileKind, FileRequest, Limits, ParseInput, ParseOutput, ParserGroup,
     SourceFile, basename, classify_role, dirname,
 };
+use crate::work::step;
 
 /// Python + NuGet extractor.
 #[derive(Debug, Default, Clone, Copy)]
@@ -667,6 +669,7 @@ fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
     // Phase 1: read each module's manifests, create modules and publications.
     let mut dir_modules: HashMap<String, PyModuleInfo> = HashMap::new();
     let mut pending: Vec<(PyModuleInfo, Vec<FileDeps<'_>>)> = Vec::new();
+    let mut uv: Vec<(&SourceFile, u32, Workspace<'_>)> = Vec::new();
     for (dir, d) in &drafts {
         let mut names: Vec<NameFact<'_>> = Vec::new();
         let mut decls: Vec<FileDeps<'_>> = Vec::new();
@@ -674,7 +677,7 @@ fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
         if let Some(f) = d.pyproject {
             if let Some(text) = text_of(f, out) {
                 fixed = Fixed::of(text, out.limits.max_nesting);
-                note_uv_members(f, text, files, symlinks, out);
+                uv.extend(uv_workspace(f, text, out.limits));
                 let (project, poetry) = {
                     let setup = setup_declares(text, d, out.limits);
                     parse_pyproject(f, text, setup, &read, out)
@@ -765,6 +768,8 @@ fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
         dir_modules.insert(dir.clone(), info.clone());
         pending.push((info, decls));
     }
+
+    note_uv_members(uv, files, symlinks, out);
 
     // Phase 2: declared dependencies (path deps resolve against phase 1).
     for (info, decls) in &pending {
@@ -883,49 +888,56 @@ fn setup_declares(pyproject: &str, d: &PyDraft<'_>, limits: &Limits) -> bool {
     })
 }
 
-/// Note the members of a uv workspace that have no pyproject.toml here: not
+/// The uv workspace that the pyproject.toml `f` is the root of, and the line
+/// of its members.
+fn uv_workspace<'f>(
+    f: &'f SourceFile,
+    text: &str,
+    limits: &Limits,
+) -> Option<(&'f SourceFile, u32, Workspace<'f>)> {
+    let (root, _) = toml_lite::parse(text, limits.max_nesting);
+    let table = root.path(&["tool", "uv", "workspace"])?;
+    let members = table.get("members")?;
+    let list = |v: Option<&toml_lite::Value>| -> Vec<String> {
+        let items = v.and_then(|v| v.as_arr()).into_iter().flatten();
+        items
+            .filter_map(|m| m.as_str())
+            .map(str::to_string)
+            .collect()
+    };
+    let mut entries = list(Some(members));
+    entries.extend(list(table.get("exclude")).iter().map(|e| format!("!{e}")));
+    let workspace = Workspace {
+        dir: dirname(&f.path),
+        members: Members::new(entries.iter().map(String::as_str), false),
+        exclude: HashSet::new(),
+    };
+    Some((f, members.line(), workspace))
+}
+
+/// Note the uv workspaces with a member that has no pyproject.toml here: not
 /// in the tree, or a symbolic link.
 fn note_uv_members(
-    f: &SourceFile,
-    text: &str,
+    found: Vec<(&SourceFile, u32, Workspace<'_>)>,
     files: &[&SourceFile],
     symlinks: &[String],
     out: &mut Out<'_>,
 ) {
-    let (root, _) = toml_lite::parse(text, out.limits.max_nesting);
-    let Some(members) = root.path(&["tool", "uv", "workspace", "members"]) else {
+    if found.is_empty() {
         return;
-    };
-    let dir = dirname(&f.path);
-    let globs: Vec<&str> = members
-        .as_arr()
-        .into_iter()
-        .flatten()
-        .filter_map(|m| m.as_str())
-        .map(|m| m.trim_start_matches("./").trim_end_matches('/'))
+    }
+    let have: HashSet<&str> = files
+        .iter()
+        .filter(|f| basename(&f.path) == "pyproject.toml")
+        .map(|f| dirname(&f.path))
         .collect();
-    let linked = symlinks.iter().any(|l| {
-        let rel = match dir {
-            "" => Some(l.as_str()),
-            d => l.strip_prefix(d).and_then(|r| r.strip_prefix('/')),
-        };
-        rel.is_some_and(|r| crate::js::globs_match(&globs, r))
-    });
-    let gone = globs.iter().any(|g| {
-        !g.contains(['*', '?', '['])
-            && join_norm(dir, &format!("{g}/pyproject.toml"))
-                .is_none_or(|p| !files.iter().any(|f| f.path == p))
-    });
-    let msg = match (linked, gone) {
-        (true, _) => not_in_full::LINK,
-        (_, true) => not_in_full::MEMBER,
-        _ => return,
-    };
-    out.info(
-        f.at(Some(members.line())),
-        DiagCode::UnevaluatedExpression,
-        msg,
-    );
+    let (roots, all): (Vec<_>, Vec<_>) = found.into_iter().map(|(f, l, w)| ((f, l), w)).unzip();
+    let notes = crate::members::notes(&all, symlinks, &have, false);
+    for ((f, line), note) in roots.into_iter().zip(notes) {
+        if let Some(msg) = note {
+            out.info(f.at(Some(line)), DiagCode::UnevaluatedExpression, msg);
+        }
+    }
 }
 
 /// Whether requirements file `f` installs its own module by local path.
@@ -2157,14 +2169,24 @@ const SETUP_REQUIREMENTS: [&str; 4] = [
     "setup_requires",
 ];
 
+/// Most tokens of `if C else Y` that are looked at for the `else`.
+const MAX_CONDITION: usize = 256;
+
+/// Most `**name` arguments of the `setup(...)` calls of a file whose variable
+/// is looked up. Any other may name a package.
+const MAX_MAPPINGS: usize = 16;
+
 /// Whether the expression that ends before `i` goes on: with an operator,
 /// a call, or `X if C else Y`. (`if C:` is the next statement.)
 fn continues(toks: &[(PyTok, u32)], i: usize) -> bool {
     match toks.get(i) {
         Some((PyTok::Punct(c), _)) => !matches!(c, b',' | b')' | b']' | b'}' | b'@' | b';'),
         Some((PyTok::Ident(w), _)) if w == "or" || w == "and" => true,
+        // One that is longer than any real one goes on, for all we know.
         Some((PyTok::Ident(w), _)) if w == "if" => toks[i + 1..]
             .iter()
+            .take(MAX_CONDITION)
+            .inspect(|_| step(1))
             .find_map(|(t, _)| match t {
                 PyTok::Ident(w) if w == "else" => Some(true),
                 PyTok::Punct(b':') => Some(false),
@@ -2219,7 +2241,7 @@ fn plain_mapping(toks: &[(PyTok, u32)], i: usize) -> bool {
 /// package for certain: a literal one, or a variable that the file only
 /// gives literal mappings and literal keys. Any other use of the variable
 /// could add a key.
-fn mapping_names_no_package(toks: &[(PyTok, u32)], i: usize) -> bool {
+fn mapping_names_no_package(toks: &[(PyTok, u32)], i: usize, looked_up: &mut usize) -> bool {
     if plain_mapping(toks, i) {
         return true;
     }
@@ -2229,8 +2251,13 @@ fn mapping_names_no_package(toks: &[(PyTok, u32)], i: usize) -> bool {
     if !is_punct(toks, i + 1, b',') && !is_punct(toks, i + 1, b')') {
         return false;
     }
+    if *looked_up >= MAX_MAPPINGS {
+        return false;
+    }
+    *looked_up += 1;
     let mut given = false;
     for (j, (tok, _)) in toks.iter().enumerate() {
+        step(1);
         if j == i || !matches!(tok, PyTok::Ident(n) if n == name) {
             continue;
         }
@@ -2271,6 +2298,7 @@ fn parse_setup_py(
             format!("more than {max} tokens in this file; the rest were not read"),
         );
     }
+    let mut looked_up = 0usize;
     let mut depth = 0usize;
     let mut setup_depth: Option<usize> = None;
     let mut saw_setup = false;
@@ -2303,7 +2331,7 @@ fn parse_setup_py(
                     && i > 0
                     && (is_punct(&toks, i - 1, b'(') || is_punct(&toks, i - 1, b','))
                     && !(fixed.dependencies && fixed.extras)
-                    && !mapping_names_no_package(&toks, i + 2) =>
+                    && !mapping_names_no_package(&toks, i + 2, &mut looked_up) =>
             {
                 out.info(
                     f.at(Some(*line)),
@@ -2712,12 +2740,12 @@ impl NetCx<'_> {
     }
 }
 
-/// A conditional `Remove`, decided once every property is known.
+/// A `Remove`, decided once every property is known.
 #[derive(Debug)]
 struct Removal {
     /// The item's element name.
     kind: String,
-    id: String,
+    ids: Vec<String>,
     /// It takes away the items before this one.
     seq: usize,
     conds: Vec<String>,
@@ -2726,7 +2754,7 @@ struct Removal {
 /// A project's evaluation state.
 #[derive(Debug, Default)]
 struct Eval<'f> {
-    /// Items and conditional removals seen so far.
+    /// Items and removals seen so far.
     seq: usize,
     removals: Vec<Removal>,
     props: HashMap<String, Prop<'f>>,
@@ -3029,22 +3057,30 @@ impl<'f> Eval<'f> {
                 .iter()
                 .any(|c| msbuild_cond::eval(c, &lookup) == Some(false))
         };
-        // A conditional `Remove` takes an item away only when its condition
-        // is true for certain: another configuration may use the package.
-        let removed: Vec<&Removal> = self
-            .removals
-            .iter()
-            .filter(|r| {
-                r.conds
-                    .iter()
-                    .all(|c| msbuild_cond::eval(c, &lookup) == Some(true))
-            })
-            .collect();
-        let stays = |kind: &str, it: &Item<'_>| {
+        // A `Remove` takes away the items before it; a conditional one only
+        // when its condition is true for certain: another configuration may use the package.
+        // By kind and id: the place of the last one.
+        let mut removed: HashMap<(&str, String), usize> = HashMap::new();
+        for r in &self.removals {
+            step(1);
+            let sure = |c: &String| msbuild_cond::eval(c, &lookup) == Some(true);
+            if !r.conds.iter().all(sure) {
+                continue;
+            }
+            for id in &r.ids {
+                step(1);
+                let last = removed
+                    .entry((r.kind.as_str(), id.to_ascii_lowercase()))
+                    .or_default();
+                *last = r.seq.max(*last);
+            }
+        }
+        let stays = |kind: &'static str, it: &Item<'_>| {
+            step(1);
             keep(it)
-                && !removed.iter().any(|r| {
-                    r.kind == kind && r.seq > it.seq && r.id.eq_ignore_ascii_case(&it.include)
-                })
+                && removed
+                    .get(&(kind, it.include.to_ascii_lowercase()))
+                    .is_none_or(|&last| last <= it.seq)
         };
         self.package_refs.retain(|i| stays("packagereference", i));
         self.project_refs.retain(|i| stays("projectreference", i));
@@ -3373,29 +3409,22 @@ impl<'f> Eval<'f> {
             // Which branch of a `<Choose>` applies is not decided: an empty
             // condition is neither true nor false.
             conds.extend(chosen.then(String::new));
-            for id in ids(&ip(rm)) {
-                if !conds.is_empty() {
-                    self.removals.push(Removal {
-                        kind: kind.to_string(),
-                        id,
-                        seq: self.seq,
-                        conds: conds.clone(),
-                    });
-                    continue;
-                }
-                let list = match kind {
-                    // A central version: the reference to it stays.
-                    "packageversion" => {
+            let ids = ids(&ip(rm));
+            // A central version: the reference to it stays.
+            if kind == "packageversion" {
+                if conds.is_empty() {
+                    for id in ids {
                         self.package_versions.remove(&id.to_ascii_lowercase());
-                        continue;
                     }
-                    "projectreference" => &mut self.project_refs,
-                    "globalpackagereference" => &mut self.global_refs,
-                    "packagedownload" => &mut self.tools,
-                    _ => &mut self.package_refs,
-                };
-                list.retain(|x| !x.include.eq_ignore_ascii_case(&id));
+                }
+                return;
             }
+            self.removals.push(Removal {
+                kind: kind.to_string(),
+                ids,
+                seq: self.seq,
+                conds,
+            });
             return;
         }
         if let Some(up) = it.attr("update") {
@@ -5986,6 +6015,162 @@ fast =
         }
     }
 
+    /// Twice the file is about twice the work, for the shapes that a loop in a
+    /// loop would make four times.
+    #[test]
+    fn the_work_grows_with_the_file() {
+        type Make = fn(usize) -> (&'static str, String);
+        let shapes: [Make; 5] = [
+            |n| {
+                let refs: String = (0..n)
+                    .map(|i| format!("<PackageReference Include=\"P{i}\" Version=\"1\"/>"))
+                    .collect();
+                let gone: String = (0..n)
+                    .map(|i| {
+                        format!("<PackageReference Remove=\"Q{i}\" Condition=\"'a' == 'a'\"/>")
+                    })
+                    .collect();
+                (
+                    "a.csproj",
+                    format!("<Project><ItemGroup>{refs}{gone}</ItemGroup></Project>"),
+                )
+            },
+            |n| {
+                let refs: String = (0..n)
+                    .map(|i| format!("<PackageReference Include=\"P{i}\" Version=\"1\"/>"))
+                    .collect();
+                let gone = (0..n).map(|i| format!("Q{i};")).collect::<String>();
+                (
+                    "a.csproj",
+                    format!(
+                        "<Project><ItemGroup>{refs}<PackageReference Remove=\"{gone}\"/></ItemGroup></Project>"
+                    ),
+                )
+            },
+            |n| ("setup.py", format!("setup({})\n", "**kw, ".repeat(n))),
+            |n| {
+                (
+                    "setup.py",
+                    format!("setup(**kw)\n{}", "kw = {} if ".repeat(n) + ":"),
+                )
+            },
+            |n| {
+                let uses: String = (0..n).map(|i| format!("\"m{i}\", ")).collect();
+                (
+                    "pyproject.toml",
+                    format!("[tool.uv.workspace]\nmembers = [{uses}]\n"),
+                )
+            },
+        ];
+        for (k, make) in shapes.iter().enumerate() {
+            let steps = |n: usize| {
+                let (path, text) = make(n);
+                crate::work::steps_of(|| {
+                    run(&[file(path, &text)]);
+                })
+            };
+            let (one, two) = (steps(1000), steps(2000));
+            println!("{k}: {one} {two}");
+            assert!(one > 0 && two < one * 5 / 2, "{k}: {one} {two}");
+        }
+    }
+
+    #[test]
+    fn a_uv_workspace_leaves_out_what_it_excludes() {
+        let noted = |exclude: &str, link: &str| {
+            let text = format!(
+                "[project]\nname = \"a\"\ndependencies = []\n\n[tool.uv.workspace]\nmembers = [\"libs/*\"]\nexclude = [{exclude}]\n"
+            );
+            let limits = Limits::DEFAULT;
+            let mut out = Out::new(&limits);
+            let f = file("pyproject.toml", &text);
+            run_python(&[&f], &[link.to_string()], &mut out);
+            let prefix = not_in_full::PREFIX;
+            out.o
+                .diagnostics
+                .iter()
+                .any(|d| d.message.starts_with(prefix))
+        };
+        assert!(noted("", "libs/x"));
+        assert!(noted("\"libs/y\"", "libs/x"));
+        assert!(!noted("\"libs/x\"", "libs/x"));
+        assert!(!noted("", "docs/x"));
+    }
+
+    /// `setup(**a, **b, ...)`: the variables over the cap may name a package.
+    #[test]
+    fn mappings_over_the_cap_are_noted() {
+        let noted = |n: usize| {
+            let set: String = (0..n)
+                .map(|i| format!("k{i} = {{'zip_safe': 1}}\n"))
+                .collect();
+            let args: String = (0..n).map(|i| format!("**k{i}, ")).collect();
+            let text = format!("{set}setup(name='a', {args})\n");
+            run(&[file("setup.py", &text)])
+                .diagnostics
+                .iter()
+                .any(|d| d.message.starts_with("setup(**"))
+        };
+        assert_eq!(
+            (noted(MAX_MAPPINGS), noted(MAX_MAPPINGS + 1)),
+            (false, true)
+        );
+    }
+
+    /// The SDKs of the toolset are no packages, unless one has a version.
+    /// `global.json` has the version of any other.
+    #[test]
+    fn a_project_sdk_is_a_package_unless_the_toolset_has_it() {
+        for (sdk, want) in [
+            ("Left", vec!["left"]),
+            ("Left/1.0.0", vec!["left"]),
+            ("Microsoft.NET.Sdk", vec![]),
+            ("Microsoft.NET.Sdk.Web", vec![]),
+            ("Microsoft.NET.Sdk/9.0.0", vec!["microsoft.net.sdk"]),
+            ("Microsoft.NET.Sdk;Left/1.0.0", vec!["left"]),
+            ("", vec![]),
+        ] {
+            let text = format!("<Project Sdk=\"{sdk}\"></Project>");
+            let out = run(&[file("a.csproj", &text)]);
+            let names = out.dependencies.iter().map(|d| d.coordinate.name.as_str());
+            assert_eq!(names.collect::<Vec<_>>(), want, "{sdk}");
+        }
+    }
+
+    /// A `Remove` takes away what is before it, and by its kind only.
+    #[test]
+    fn a_remove_takes_away_the_items_before_it() {
+        let left = |items: &str| {
+            let text = format!("<Project><ItemGroup>{items}</ItemGroup></Project>");
+            let out = run(&[file("a.csproj", &text)]);
+            let names = out.dependencies.iter().map(|d| d.coordinate.name.clone());
+            names.collect::<Vec<_>>().join(" ")
+        };
+        const A: &str = "<PackageReference Include=\"A\" Version=\"1\"/>";
+        const NO: &str = "<PackageReference Remove=\"a;B\"/>";
+        const NO_OTHER: &str = "<PackageDownload Remove=\"A\"/>";
+        const NO_FALSE: &str = "<PackageReference Remove=\"A\" Condition=\"'a' == 'b'\"/>";
+        const NO_TRUE: &str = "<PackageReference Remove=\"A\" Condition=\"'a' == 'a'\"/>";
+        const NO_VERSION: &str = "<PackageVersion Remove=\"A\"/>";
+        for (items, want) in [
+            (format!("{A}{NO}"), ""),
+            (format!("{NO}{A}"), "a"),
+            (format!("{A}{NO}{A}"), "a"),
+            (format!("{A}{NO_OTHER}"), "a"),
+            (format!("{A}{NO_FALSE}"), "a"),
+            (format!("{A}{NO_TRUE}"), ""),
+            (format!("{A}{NO_TRUE}{NO_FALSE}"), ""),
+            (format!("{A}{NO_VERSION}"), "a"),
+        ] {
+            assert_eq!(left(&items), want, "{items}");
+        }
+        // Which branch applies is not decided, so the package may be used.
+        let chosen = format!(
+            "{A}</ItemGroup><Choose><When Condition=\"'$(X)' == ''\"><ItemGroup>{NO}</ItemGroup></When></Choose><ItemGroup>"
+        );
+        assert_eq!(left(&chosen), "a");
+    }
+
     #[test]
     fn a_setup_cfg_requirement_on_one_line_keeps_its_range() {
         for (line, want) in [
@@ -6043,6 +6228,8 @@ fast =
             ("kw = {}\nkw['install_requires'] = ['x']", true),
             ("kw = {}\nkw[KEY] = ['x']", true),
             ("kw = {}\nkw.update(load())", true),
+            // Another object's.
+            ("self.kw = {}", true),
             ("kw = {}\nload(kw)", true),
             ("kw = {}\nkw |= load()", true),
             ("kw = {'install_requires': ['x']}", true),

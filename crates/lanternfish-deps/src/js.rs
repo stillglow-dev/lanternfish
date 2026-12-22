@@ -36,6 +36,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::Value;
 
+use crate::members::{Members, Workspace};
 use crate::model::{
     BuildSystem, Confidence, Constraint, Coordinate, DepSource, Dependency, DiagCode, Diagnostic,
     Ecosystem, Module, ModuleIdx, ModuleRole, Publication, Resolution, Scope, Severity,
@@ -931,10 +932,16 @@ impl<'a> Extractor<'a> {
         workspaces: &BTreeMap<String, PnpmWorkspace>,
         locks: &BTreeMap<String, Vec<Lock>>,
     ) {
-        let files: HashSet<&str> = self.input.files.iter().map(|f| f.path.as_str()).collect();
+        let have: HashSet<&str> = self
+            .input
+            .files
+            .iter()
+            .filter(|f| basename(&f.path) == "package.json")
+            .map(|f| dirname(&f.path))
+            .collect();
         let has = |dir: &str, member: &str| {
-            join_rel(dir, &format!("{member}/package.json"))
-                .is_some_and(|p| files.contains(p.as_str()))
+            crate::work::step(1);
+            join_rel(dir, member).is_some_and(|p| have.contains(p.as_str()))
         };
         let own = pkgs
             .iter()
@@ -942,35 +949,34 @@ impl<'a> Extractor<'a> {
         let pnpm = workspaces
             .iter()
             .map(|(dir, ws)| (ws.file, dir.as_str(), &ws.globs));
-        let mut notes: Vec<(usize, &str)> = Vec::new();
-        for (file, dir, globs) in own.chain(pnpm) {
-            let list: Vec<&str> = globs
-                .iter()
-                .map(|g| g.trim_start_matches("./").trim_end_matches('/'))
-                .collect();
-            let linked = self.input.symlinks.iter().any(|l| {
-                let rel = match dir {
-                    "" => Some(l.as_str()),
-                    d => l.strip_prefix(d).and_then(|r| r.strip_prefix('/')),
-                };
-                // A link inside a member is not a member.
-                let inside = l
-                    .match_indices('/')
-                    .filter_map(|(i, _)| l.get(..i))
-                    .any(|d| d != dir && has("", d));
-                !inside
-                    && !l.split('/').any(|s| s == "node_modules")
-                    && rel.is_some_and(|r| globs_match(&list, r))
-            });
-            let gone = list
-                .iter()
-                .any(|g| !g.is_empty() && !g.contains(['*', '?', '[', '{', '!']) && !has(dir, g));
-            if linked {
-                notes.push((file, crate::model::not_in_full::LINK));
-            } else if gone {
-                notes.push((file, crate::model::not_in_full::MEMBER));
-            }
-        }
+        let (files, all): (Vec<usize>, Vec<Workspace<'_>>) = own
+            .chain(pnpm)
+            .map(|(file, dir, globs)| {
+                let members = Members::new(globs.iter().map(String::as_str), true);
+                let exclude = HashSet::new();
+                (
+                    file,
+                    Workspace {
+                        dir,
+                        members,
+                        exclude,
+                    },
+                )
+            })
+            .unzip();
+        // An installed package is no member.
+        let links: Vec<String> = self
+            .input
+            .symlinks
+            .iter()
+            .filter(|l| !l.split('/').any(|s| s == "node_modules"))
+            .cloned()
+            .collect();
+        let mut notes: Vec<(usize, &str)> = files
+            .into_iter()
+            .zip(crate::members::notes(&all, &links, &have, true))
+            .filter_map(|(file, note)| Some((file, note?)))
+            .collect();
         for (dir, l) in locks
             .iter()
             .flat_map(|(d, ls)| ls.iter().map(move |l| (d, l)))
@@ -1507,7 +1513,7 @@ fn is_partial(v: &str) -> bool {
 
 /// Whether a member directory (relative to the root) is selected by a list
 /// of workspace globs, with `!` negations applied in order.
-pub(crate) fn globs_match(globs: &[&str], rel: &str) -> bool {
+fn globs_match(globs: &[&str], rel: &str) -> bool {
     let mut hit = false;
     for g in globs {
         let g = g.trim();
@@ -1528,7 +1534,7 @@ pub(crate) fn globs_match(globs: &[&str], rel: &str) -> bool {
 /// Segment-wise glob match of `pattern` against a relative directory: `**`
 /// matches any number of segments, `*` and `?` work within one segment.
 /// Dynamic programming over segments, so hostile patterns stay polynomial.
-fn glob_match(pattern: &str, rel: &str) -> bool {
+pub(crate) fn glob_match(pattern: &str, rel: &str) -> bool {
     let mut p = pattern.trim();
     while let Some(r) = p.strip_prefix("./") {
         p = r;
@@ -1546,6 +1552,7 @@ fn glob_match(pattern: &str, rel: &str) -> bool {
     if ps.len() > 64 || ss.is_empty() {
         return false;
     }
+    crate::work::step(ps.len() * ss.len());
     // dp[j] = ps[i..] matches ss[j..], computed for i from the end.
     let mut dp = vec![false; ss.len() + 1];
     dp[ss.len()] = true;
@@ -1561,6 +1568,21 @@ fn glob_match(pattern: &str, rel: &str) -> bool {
         dp = next;
     }
     dp[0]
+}
+
+/// Whether `pattern` can match something below the folder `rel`: its first
+/// segments match it, and it has more.
+pub(crate) fn glob_reaches(pattern: &str, rel: &str) -> bool {
+    let mut ps = pattern.split('/').filter(|s| !s.is_empty() && *s != ".");
+    for s in rel.split('/') {
+        crate::work::step(1);
+        match ps.next() {
+            Some("**") => return true,
+            Some(p) if segment_match(p, s) => {}
+            _ => return false,
+        }
+    }
+    ps.next().is_some()
 }
 
 /// `*` / `?` wildcard match within one path segment (greedy with

@@ -35,10 +35,11 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::members::{Members, Workspace};
 use crate::model::{
     BuildSystem, Confidence, Constraint, Coordinate, DepSource, Dependency, DiagCode, Diagnostic,
     Ecosystem, Module, ModuleIdx, Provenance, Publication, Published, Resolution, Scope, Severity,
-    not_in_full, published_why as why,
+    published_why as why,
 };
 use crate::parser::{
     EcosystemParser, FileKind, FileRequest, ParseInput, ParseOutput, ParserGroup, SourceFile,
@@ -1303,42 +1304,44 @@ mod cargo {
         }
 
         // Members that have no manifest here: not in the tree, or a link.
-        for (man, set) in mans.iter().zip(&sets) {
-            let (Some(set), Some(ws)) = (set, man.workspace) else {
-                continue;
-            };
-            let globs = str_list(Some(ws), "members");
-            let globs: Vec<&str> = globs
-                .iter()
-                .map(|g| g.trim_start_matches("./").trim_end_matches('/'))
-                .collect();
-            let under = |p: &str| -> Option<String> {
-                match man.dir {
-                    "" => Some(p.to_string()),
-                    d => p.strip_prefix(d)?.strip_prefix('/').map(str::to_string),
-                }
-            };
-            let linked = cx.symlinks.iter().filter_map(|l| under(l)).any(|rel| {
-                !set.excludes(&rel)
-                    && (set.explicit.contains(&rel) || crate::js::globs_match(&globs, &rel))
-            });
-            let gone = set.explicit.iter().any(|m| {
-                join_rel(man.dir, &format!("{m}/Cargo.toml"))
-                    .is_none_or(|p| !cx.files.contains(p.as_str()))
-            });
-            let msg = match (linked, gone) {
-                (true, _) => not_in_full::LINK,
-                (_, true) => not_in_full::MEMBER,
-                _ => continue,
-            };
-            let line = ws.entry("members").map(|e| e.line);
-            cx.diag(
-                man.file,
-                line,
-                Severity::Info,
-                DiagCode::UnevaluatedExpression,
-                msg,
-            );
+        let have: HashSet<&str> = cx
+            .files
+            .iter()
+            .filter(|p| basename(p) == "Cargo.toml")
+            .map(|p| dirname(p))
+            .collect();
+        let (roots, all): (Vec<_>, Vec<Workspace<'_>>) = mans
+            .iter()
+            .filter_map(|man| Some((man, man.workspace?)))
+            .map(|(man, ws)| {
+                let members = str_list(Some(ws), "members");
+                let exclude = str_list(Some(ws), "exclude");
+                let line = ws.entry("members").map(|e| e.line);
+                (
+                    (man.file, line),
+                    Workspace {
+                        dir: man.dir,
+                        members: Members::new(members.iter().map(String::as_str), false),
+                        exclude: exclude
+                            .iter()
+                            .filter_map(|e| join_rel("", e))
+                            .filter(|e| !e.is_empty())
+                            .collect(),
+                    },
+                )
+            })
+            .unzip();
+        let notes = crate::members::notes(&all, cx.symlinks, &have, false);
+        for ((file, line), note) in roots.into_iter().zip(notes) {
+            if let Some(msg) = note {
+                cx.diag(
+                    file,
+                    line,
+                    Severity::Info,
+                    DiagCode::UnevaluatedExpression,
+                    msg,
+                );
+            }
         }
 
         // Publications and declared dependencies.
