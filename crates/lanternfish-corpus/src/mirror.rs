@@ -56,7 +56,15 @@ pub struct MirrorOptions {
     /// [`fetch_refs`] only: kill the fetch after this long in any case.
     /// `None`: no deadline.
     pub deadline: Option<Duration>,
+    /// How long a killed git's whole process group may take to end
+    /// ([`KILL_WAIT`]). Past it nothing is cleaned up.
+    pub kill_wait: Duration,
 }
+
+/// The default [`MirrorOptions::kill_wait`]. A SIGKILLed process ends in
+/// milliseconds unless it is in an uninterruptible sleep (a dead disk or
+/// network filesystem), which can last for ever.
+pub const KILL_WAIT: Duration = Duration::from_secs(5);
 
 impl MirrorOptions {
     /// Options for a mirrors root, with logs under `log_dir`.
@@ -69,6 +77,7 @@ impl MirrorOptions {
             poll_interval: Duration::from_millis(500),
             stall_timeout: None,
             deadline: None,
+            kill_wait: KILL_WAIT,
         }
     }
 
@@ -607,6 +616,9 @@ enum Fetch {
 }
 
 /// Run the fetch, killing it if the on-disk size exceeds the pack cap.
+/// It stays in the caller's process group (Ctrl-C reaches it) and no lease
+/// is held here, so what a killed one leaves is not removed; its directory
+/// goes to quarantine and is never fetched into again.
 // TODO(R75): the offline corpus builder leaves killed fetches' tmp_pack_* the
 // same way; it is not on the sync path, so clean_fetch_temp_files is not run here.
 fn fetch_with_watchdog(
@@ -624,7 +636,7 @@ fn fetch_with_watchdog(
         .stdout(Stdio::null())
         .stderr(log_file);
     let child = cmd.spawn().context("spawning git fetch")?;
-    watch_fetch(child, dir, caps, opts, Some(log), Limits::default())
+    Ok(watch_fetch(child, dir, caps, opts, Some(log), Limits::default())?.0)
 }
 
 /// Wall-clock limits for [`watch_fetch`].
@@ -637,21 +649,150 @@ struct Limits {
     group: bool,
 }
 
-/// SIGKILL a child, and its process group when it leads one.
-fn kill_child(child: &mut std::process::Child, group: bool) {
-    if group {
-        // kill(2) on the group: no `kill` binary looked up on PATH (TM-G9).
-        // A pid of 0 or 1, or one outside pid_t, is never signalled.
-        if let Ok(pgid) = libc::pid_t::try_from(child.id())
-            && pgid > 1
+/// How a git process we started came to its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitEnd {
+    /// It exited by itself.
+    Exited,
+    /// We killed it, and every member of its process group has ended:
+    /// nothing it started can write any more.
+    Killed,
+    /// We killed it, and a member of its group may still be there.
+    KilledNotEnded,
+}
+
+/// SIGKILL a child, and its process group when it leads one. Then wait up
+/// to `bound` until every member of the group has ended, not only the
+/// child: a helper that is still dying can finish creating a file. A zero
+/// `bound` does not wait and never answers [`GitEnd::Killed`].
+fn kill_child(child: std::process::Child, group: bool, bound: Duration) -> GitEnd {
+    kill_child_until(child, group, bound, &group_ended)
+}
+
+/// [`kill_child`] with the look at the group given.
+fn kill_child_until(
+    mut child: std::process::Child,
+    group: bool,
+    bound: Duration,
+    ended: &dyn Fn(libc::pid_t) -> bool,
+) -> GitEnd {
+    // A pid of 0 or 1, or one outside pid_t, is never signalled.
+    let pgid = libc::pid_t::try_from(child.id())
+        .ok()
+        .filter(|pgid| group && *pgid > 1);
+    let Some(pgid) = pgid else {
+        let _ = child.kill();
+        let _ = child.wait();
+        // Its helpers are not in a group of their own: not known.
+        return GitEnd::KilledNotEnded;
+    };
+    // kill(2) on the group: no `kill` binary looked up on PATH (TM-G9).
+    // SAFETY: kill(2) takes plain integers and touches no memory.
+    #[allow(unsafe_code)]
+    let _ = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+    let _ = child.kill();
+    let start = Instant::now();
+    let mut pause = Duration::from_millis(1);
+    let mut reaped = false;
+    while start.elapsed() < bound {
+        reaped = reaped || matches!(child.try_wait(), Ok(Some(_)));
+        if reaped && ended(pgid) {
+            return GitEnd::Killed;
+        }
+        std::thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(20));
+    }
+    if !reaped {
+        // Reaped whenever it ends; the caller does not wait for that.
+        let _ = std::thread::Builder::new().spawn(move || child.wait());
+    }
+    GitEnd::KilledNotEnded
+}
+
+/// Whether every process in group `pgid` (> 1) has ended. The group's
+/// leader was our child and has been reaped.
+///
+/// A member that has ended stays in the group until its parent reaps it.
+/// With git gone that parent is init, which may be slow, or this process
+/// (pid 1 of a container): then it is reaped here. On Linux such a member
+/// is seen to have ended; elsewhere (macOS has no `/proc`) the group counts
+/// as ended once init has reaped it.
+fn group_ended(pgid: libc::pid_t) -> bool {
+    // SAFETY: signal 0 sends nothing; kill(2) takes plain integers and
+    // touches no memory.
+    #[allow(unsafe_code)]
+    let gone = || {
+        let r = unsafe { libc::kill(-pgid, 0) };
+        r != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    };
+    // SAFETY: waitpid(2) permits a null status pointer. Only members of
+    // this group are reaped, and its one member that a `Child` stands for,
+    // the leader, has been reaped already.
+    #[allow(unsafe_code)]
+    let reap = || while unsafe { libc::waitpid(-pgid, std::ptr::null_mut(), libc::WNOHANG) } > 0 {};
+    if gone() {
+        return true;
+    }
+    reap();
+    if gone() {
+        return true;
+    }
+    let dead = only_dead_members(pgid);
+    if dead {
+        reap();
+    }
+    dead
+}
+
+/// Whether `/proc` shows members of group `pgid`, and each has ended and
+/// only waits to be reaped. `false` when it shows none or cannot be read.
+#[cfg(target_os = "linux")]
+fn only_dead_members(pgid: libc::pid_t) -> bool {
+    let Ok(procs) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    let mut seen = false;
+    for entry in procs.flatten() {
+        let pid = entry.file_name();
+        if !pid
+            .to_str()
+            .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
         {
-            // SAFETY: kill(2) takes plain integers and touches no memory.
-            #[allow(unsafe_code)]
-            let _ = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+            continue;
+        }
+        // Gone since the listing: reaped, so it had ended.
+        let Ok(stat) = std::fs::read(entry.path().join("stat")) else {
+            continue;
+        };
+        match stat_group(&stat) {
+            Some((group, _)) if group != pgid => {}
+            Some((_, true)) => seen = true,
+            _ => return false,
         }
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    seen
+}
+
+#[cfg(not(target_os = "linux"))]
+fn only_dead_members(_pgid: libc::pid_t) -> bool {
+    false
+}
+
+/// The process group in a `/proc/<pid>/stat` line, and whether the process
+/// has ended with all its threads: a zombie whose other threads still die
+/// (index-pack has several) can finish a system call.
+#[cfg(target_os = "linux")]
+fn stat_group(stat: &[u8]) -> Option<(libc::pid_t, bool)> {
+    // The command name is in parentheses and may hold any byte.
+    let after = stat.iter().rposition(|b| *b == b')')? + 1;
+    let fields: Vec<&str> = std::str::from_utf8(&stat[after..])
+        .ok()?
+        .split_ascii_whitespace()
+        .collect();
+    let state = *fields.first()?;
+    let group = fields.get(2)?.parse().ok()?;
+    let threads: u32 = fields.get(17)?.parse().ok()?;
+    Some((group, matches!(state, "Z" | "X") && threads <= 1))
 }
 
 /// Wait for a running fetch, killing it if the on-disk size exceeds the
@@ -663,7 +804,7 @@ fn watch_fetch(
     opts: &MirrorOptions,
     log: Option<&Path>,
     limits: Limits,
-) -> Result<Fetch> {
+) -> Result<(Fetch, GitEnd)> {
     let objects = dir.join("objects");
     let start = std::time::Instant::now();
     let mut last_size = dir_size(&objects);
@@ -671,12 +812,12 @@ fn watch_fetch(
     loop {
         if let Some(status) = child.try_wait()? {
             if status.success() {
-                return Ok(Fetch::Done);
+                return Ok((Fetch::Done, GitEnd::Exited));
             }
             let text = log
                 .and_then(|p| std::fs::read_to_string(p).ok())
                 .unwrap_or_default();
-            return Ok(Fetch::Failed(format!("({status}) {text}")));
+            return Ok((Fetch::Failed(format!("({status}) {text}")), GitEnd::Exited));
         }
         let size = dir_size(&objects);
         if size != last_size {
@@ -686,25 +827,24 @@ fn watch_fetch(
         if let Some(d) = limits.deadline
             && start.elapsed() >= d
         {
-            kill_child(&mut child, limits.group);
-            return Ok(Fetch::Failed(format!(
-                "fetch killed: still running after the {d:?} deadline"
-            )));
+            let end = kill_child(child, limits.group, opts.kill_wait);
+            let why = format!("fetch killed: still running after the {d:?} deadline");
+            return Ok((Fetch::Failed(why), end));
         }
         if let Some(st) = limits.stall
             && last_growth.elapsed() >= st
         {
-            kill_child(&mut child, limits.group);
-            return Ok(Fetch::Failed(format!(
-                "fetch killed: no object data for {st:?}"
-            )));
+            let end = kill_child(child, limits.group, opts.kill_wait);
+            let why = format!("fetch killed: no object data for {st:?}");
+            return Ok((Fetch::Failed(why), end));
         }
         if size > caps.max_pack_bytes {
-            kill_child(&mut child, limits.group);
-            return Ok(Fetch::OverCap(format!(
+            let end = kill_child(child, limits.group, opts.kill_wait);
+            let why = format!(
                 "object bytes exceeded cap {} during fetch (>= {size})",
                 caps.max_pack_bytes
-            )));
+            );
+            return Ok((Fetch::OverCap(why), end));
         }
         std::thread::sleep(opts.poll_interval);
     }
@@ -729,6 +869,10 @@ pub enum RefFetchOutcome {
 /// pair. `env` is added after the environment is scrubbed (the sync layer
 /// passes `GIT_CONFIG_COUNT` credentials there, never in argv or a URL).
 /// Used by `lanternfish-scm` so both lanes share one fetch path.
+///
+/// Nothing a killed git leaves is removed here: the [`GitEnd`] says whether
+/// the caller, who holds the mirror's lease, may ([`FetchLocks`],
+/// [`clean_fetch_temp_files`]).
 pub fn fetch_refs(
     dir: &Path,
     url: &str,
@@ -737,7 +881,7 @@ pub fn fetch_refs(
     opts: &MirrorOptions,
     env: &[(String, String)],
     log: &Path,
-) -> Result<RefFetchOutcome> {
+) -> Result<(RefFetchOutcome, GitEnd)> {
     for r in refspecs {
         let explicit = r
             .strip_prefix('+')
@@ -786,7 +930,8 @@ pub fn fetch_refs(
         // git reads every refspec before it negotiates, so this cannot
         // deadlock against its (discarded) output.
         if let Err(e) = stdin.write_all(body.as_bytes()) {
-            kill_child(&mut child, group);
+            // It still waits for its refspecs: it has written nothing.
+            kill_child(child, group, opts.kill_wait);
             return Err(e).context("writing refspecs to git fetch");
         }
     }
@@ -795,13 +940,109 @@ pub fn fetch_refs(
         deadline: opts.deadline,
         group,
     };
-    Ok(
-        match watch_fetch(child, dir, caps, opts, Some(log), limits)? {
-            Fetch::Done => RefFetchOutcome::Done,
-            Fetch::OverCap(r) => RefFetchOutcome::OverCap(r),
-            Fetch::Failed(l) => RefFetchOutcome::Failed(l),
-        },
-    )
+    let (fetch, end) = watch_fetch(child, dir, caps, opts, Some(log), limits)?;
+    let outcome = match fetch {
+        Fetch::Done => RefFetchOutcome::Done,
+        Fetch::OverCap(r) => RefFetchOutcome::OverCap(r),
+        Fetch::Failed(l) => RefFetchOutcome::Failed(l),
+    };
+    Ok((outcome, end))
+}
+
+/// The ref lock files a [`fetch_refs`] can leave in a mirror when it is
+/// killed, as they were before it started: `<ref>.lock` of each requested
+/// ref, `HEAD.lock` (git locks HEAD with the branch it names) and
+/// `packed-refs.lock`, or the locks of the reftable stack.
+///
+/// Only what was seen to be absent before the fetch is ever removed. That
+/// alone does not make a lock git's own: the caller also needs the mirror's
+/// lease, [`GitEnd::Killed`], and to know that git had come to its refs.
+#[derive(Debug)]
+pub struct FetchLocks {
+    dir: PathBuf,
+    /// Absent before the fetch.
+    absent: Vec<PathBuf>,
+    /// The locks in `reftable/` before the fetch. `None`: not known.
+    tables: Option<BTreeSet<std::ffi::OsString>>,
+}
+
+impl FetchLocks {
+    /// Look, before a fetch of `refs` into the mirror at `dir`.
+    pub fn before(dir: &Path, refs: &[String]) -> Self {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        // Ref names are untrusted: one that could leave `refs/` has no
+        // lock here.
+        let plain = |r: &&String| {
+            r.starts_with("refs/")
+                && !r.contains('\0')
+                && r.split('/').all(|c| !matches!(c, "" | "." | ".."))
+        };
+        let absent = refs
+            .iter()
+            .filter(plain)
+            .map(String::as_str)
+            .chain(["HEAD", "packed-refs"])
+            .map(|name| dir.join(format!("{name}.lock")))
+            .filter(|p| {
+                p.symlink_metadata()
+                    .is_err_and(|e| matches!(e.kind(), NotFound | NotADirectory))
+            })
+            .collect();
+        FetchLocks {
+            dir: dir.to_owned(),
+            absent,
+            tables: table_locks(dir).ok(),
+        }
+    }
+
+    /// Remove the locks that are here now and were not before. Regular
+    /// files only, and nothing is followed through a link. A lock that
+    /// cannot be removed stays, for the age rule.
+    pub fn remove_new(&self) {
+        let mut new = self.absent.clone();
+        if let Some(before) = &self.tables
+            && let Ok(now) = table_locks(&self.dir)
+        {
+            let stack = self.dir.join("reftable");
+            new.extend(now.difference(before).map(|name| stack.join(name)));
+        }
+        for lock in new {
+            if real_parents(&self.dir, &lock)
+                && lock.symlink_metadata().is_ok_and(|md| md.is_file())
+            {
+                let _ = std::fs::remove_file(&lock);
+            }
+        }
+    }
+}
+
+/// The names of the lock files in the mirror's `reftable/`.
+fn table_locks(dir: &Path) -> std::io::Result<BTreeSet<std::ffi::OsString>> {
+    use std::io::ErrorKind;
+    let stack = dir.join("reftable");
+    match stack.symlink_metadata() {
+        Ok(md) if md.is_dir() => {}
+        Ok(_) => return Err(ErrorKind::NotADirectory.into()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(e) => return Err(e),
+    }
+    let mut out = BTreeSet::new();
+    for entry in std::fs::read_dir(stack)? {
+        let name = entry?.file_name();
+        if Path::new(&name).extension().is_some_and(|x| x == "lock") {
+            out.insert(name);
+        }
+    }
+    Ok(out)
+}
+
+/// Whether `dir` and every directory from it down to `path` is a real
+/// directory, not a link.
+fn real_parents(dir: &Path, path: &Path) -> bool {
+    path.ancestors()
+        .skip(1)
+        .take_while(|p| p.starts_with(dir))
+        .all(|p| p.symlink_metadata().is_ok_and(|md| md.is_dir()))
 }
 
 // The graph paths are created by Git inside a mirror this process owns.
@@ -1178,19 +1419,32 @@ pub fn remove_commit_graph(dir: &Path) -> Result<()> {
 /// Git's stderr kept from a failed graph write (bounded).
 const GRAPH_LOG_BYTES: u64 = 16 << 10;
 
-/// Write an incremental commit graph with v2 path Bloom filters in a locked
-/// sync mirror, after [`clean_commit_graph`]. Git's stderr goes to `log`.
-/// The object-byte watchdog also counts temporary graph layers. A local
-/// graph build can spend its whole deadline hashing paths without producing
-/// new bytes, so only the total deadline applies to this step. A write that
-/// is killed or fails has its leftovers removed before this returns (the
-/// child is dead: nothing else writes under the lease).
+/// [`write_commit_graph_leased`] for a mirror only the caller can reach.
 pub fn write_commit_graph(
     dir: &Path,
     caps: Caps,
     opts: &MirrorOptions,
     deadline: Duration,
     log: &Path,
+) -> Result<RefFetchOutcome> {
+    write_commit_graph_leased(dir, caps, opts, deadline, log, &|| true)
+}
+
+/// Write an incremental commit graph with v2 path Bloom filters in a locked
+/// sync mirror, after [`clean_commit_graph`]. Git's stderr goes to `log`.
+/// The object-byte watchdog also counts temporary graph layers. A local
+/// graph build can spend its whole deadline hashing paths without producing
+/// new bytes, so only the total deadline applies to this step. A write that
+/// is killed or fails has its leftovers removed before this returns (git
+/// and its group have ended: nothing else writes under the lease), unless a
+/// killed one has not ended or `leased` says the lease is lost.
+pub fn write_commit_graph_leased(
+    dir: &Path,
+    caps: Caps,
+    opts: &MirrorOptions,
+    deadline: Duration,
+    log: &Path,
+    leased: &dyn Fn() -> bool,
 ) -> Result<RefFetchOutcome> {
     use std::io::Read;
     use std::os::unix::process::CommandExt;
@@ -1236,7 +1490,8 @@ pub fn write_commit_graph(
         stall: None,
         group: true,
     };
-    let outcome = match watch_fetch(child, dir, caps, opts, None, limits)? {
+    let (fetch, end) = watch_fetch(child, dir, caps, opts, None, limits)?;
+    let outcome = match fetch {
         Fetch::Done => {
             return Ok(if v2_graph_layers(dir)? {
                 RefFetchOutcome::Done
@@ -1253,7 +1508,9 @@ pub fn write_commit_graph(
             RefFetchOutcome::Failed(format!("{reason} {text}"))
         }
     };
-    clean_commit_graph(dir, Duration::ZERO)?;
+    if end != GitEnd::KilledNotEnded && leased() {
+        clean_commit_graph(dir, Duration::ZERO)?;
+    }
     Ok(outcome)
 }
 
@@ -1391,6 +1648,205 @@ mod tests {
             clean_fetch_temp_files(&root.path().join("none"), Duration::ZERO).unwrap(),
             FetchArea::Ready
         );
+    }
+
+    /// `sleep` as the leader of a new group, and as one more member of it.
+    fn sleeping_group() -> (std::process::Child, std::process::Child) {
+        use std::os::unix::process::CommandExt;
+        let sleep = |group: i32| {
+            Command::new("sleep")
+                .arg("60")
+                .process_group(group)
+                .spawn()
+                .unwrap()
+        };
+        let leader = sleep(0);
+        let member = sleep(i32::try_from(leader.id()).unwrap());
+        (leader, member)
+    }
+
+    fn alive(pid: u32) -> bool {
+        let pid = libc::pid_t::try_from(pid).unwrap();
+        // SAFETY: signal 0 sends nothing; no memory is touched.
+        #[allow(unsafe_code)]
+        let r = unsafe { libc::kill(pid, 0) };
+        r == 0
+    }
+
+    /// A group has ended with its last member, not with its leader.
+    #[test]
+    fn a_group_ends_with_its_last_member() {
+        let (mut leader, mut member) = sleeping_group();
+        let pgid = libc::pid_t::try_from(leader.id()).unwrap();
+        leader.kill().unwrap();
+        leader.wait().unwrap();
+        for _ in 0..20 {
+            assert!(!group_ended(pgid));
+        }
+        member.kill().unwrap();
+        while !group_ended(pgid) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// The whole group is killed and waited for. The members are our children
+    /// here, as orphans are where this process is pid 1: they are reaped.
+    #[test]
+    fn a_kill_waits_for_every_member_of_the_group() {
+        use std::os::unix::process::CommandExt;
+        let (leader, member) = sleeping_group();
+        let mut members = vec![member];
+        members.resize_with(5, || {
+            Command::new("sleep")
+                .arg("60")
+                .process_group(i32::try_from(leader.id()).unwrap())
+                .spawn()
+                .unwrap()
+        });
+        let pids: Vec<u32> = std::iter::once(&leader)
+            .chain(&members)
+            .map(std::process::Child::id)
+            .collect();
+        assert_eq!(
+            kill_child(leader, true, Duration::from_secs(30)),
+            GitEnd::Killed
+        );
+        assert!(!pids.into_iter().any(alive));
+    }
+
+    /// The look at the group is repeated until it has ended, and given up
+    /// at the bound.
+    #[test]
+    fn a_kill_waits_within_its_bound() {
+        let (leader, member) = sleeping_group();
+        let looks = std::cell::Cell::new(0);
+        let third = |_| {
+            looks.set(looks.get() + 1);
+            looks.get() == 3
+        };
+        let long = Duration::from_secs(30);
+        assert_eq!(kill_child_until(leader, true, long, &third), GitEnd::Killed);
+        assert_eq!(looks.get(), 3);
+        drop(member);
+
+        let (leader, member) = sleeping_group();
+        let start = Instant::now();
+        let bound = Duration::from_millis(200);
+        assert_eq!(
+            kill_child_until(leader, true, bound, &|_| false),
+            GitEnd::KilledNotEnded
+        );
+        assert!(start.elapsed() >= bound && start.elapsed() < Duration::from_secs(20));
+        drop(member);
+
+        // No group of its own, or no wait: never said to have ended.
+        let (leader, member) = sleeping_group();
+        assert_eq!(
+            kill_child_until(leader, true, Duration::ZERO, &|_| true),
+            GitEnd::KilledNotEnded
+        );
+        assert_eq!(
+            kill_child_until(member, false, long, &|_| true),
+            GitEnd::KilledNotEnded
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_member_has_ended_only_with_all_its_threads() {
+        let stat = |name: &str, state: &str, threads: u32| {
+            format!("7 ({name}) {state} 1 42 42 0 -1 4 0 0 0 0 0 0 0 0 20 0 {threads} 0 9\n")
+        };
+        for (name, state, threads, want) in [
+            ("git", "Z", 1, true),
+            ("git", "X", 0, true),
+            ("git", "Z", 2, false),
+            ("git", "D", 1, false),
+            ("git", "R", 1, false),
+            (") Z 1 9 (", "S", 1, false),
+        ] {
+            let line = stat(name, state, threads);
+            assert_eq!(stat_group(line.as_bytes()), Some((42, want)), "{line}");
+        }
+        assert_eq!(stat_group(b"7 (git) Z 1"), None);
+        // Our own group is not dead, and none is not "all dead".
+        // SAFETY: getpgrp(2) has no arguments and cannot fail.
+        #[allow(unsafe_code)]
+        let own = unsafe { libc::getpgrp() };
+        assert!(!only_dead_members(own));
+        assert!(!only_dead_members(libc::pid_t::MAX));
+    }
+
+    /// Only locks that were absent before the fetch go, only regular files,
+    /// and never through a link or out of `refs/`.
+    #[test]
+    fn only_new_ref_locks_are_removed() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("m");
+        let outside = root.path().join("outside");
+        for d in [&dir.join("refs/heads/a"), &dir.join("reftable"), &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        symlink(&outside, dir.join("refs/heads/link")).unwrap();
+        let odd = "refs/heads/a/\u{202e}$(x);'\"&-\u{e9}";
+        let refs = [
+            "refs/heads/new",
+            "refs/heads/old",
+            "refs/heads/dir",
+            "refs/heads/to",
+            "refs/heads/link/x",
+            "refs/heads/../../escape",
+            "refs/../config",
+            "/refs/heads/abs",
+            odd,
+        ]
+        .map(str::to_owned);
+        let lock = |name: &str| dir.join(format!("{name}.lock"));
+        let write = |p: &Path| std::fs::write(p, b"x").unwrap();
+        write(&lock("refs/heads/old"));
+        write(&lock("packed-refs"));
+        write(&dir.join("reftable/old.ref.lock"));
+        let locks = FetchLocks::before(&dir, &refs);
+
+        let gone = [
+            lock("refs/heads/new"),
+            lock(odd),
+            lock("HEAD"),
+            dir.join("reftable/tables.list.lock"),
+        ];
+        let stay = [
+            lock("refs/heads/old"),
+            lock("packed-refs"),
+            dir.join("reftable/old.ref.lock"),
+            // Not a lock of this fetch.
+            lock("refs/heads/other"),
+            lock("config"),
+            dir.join("reftable/0x1.ref"),
+            outside.join("x.lock"),
+            root.path().join("escape.lock"),
+        ];
+        for p in gone.iter().chain(&stay) {
+            write(p);
+        }
+        std::fs::create_dir(lock("refs/heads/dir")).unwrap();
+        symlink(outside.join("x.lock"), lock("refs/heads/to")).unwrap();
+        locks.remove_new();
+        for p in &gone {
+            assert!(!p.exists(), "{}", p.display());
+        }
+        for p in &stay {
+            assert!(p.is_file(), "{}", p.display());
+        }
+        assert!(lock("refs/heads/dir").is_dir());
+        assert!(lock("refs/heads/to").is_symlink());
+
+        // `reftable/` itself a link: not entered.
+        std::fs::remove_dir_all(dir.join("reftable")).unwrap();
+        let locks = FetchLocks::before(&dir, &[]);
+        symlink(&outside, dir.join("reftable")).unwrap();
+        locks.remove_new();
+        assert!(outside.join("x.lock").is_file());
     }
 
     #[test]

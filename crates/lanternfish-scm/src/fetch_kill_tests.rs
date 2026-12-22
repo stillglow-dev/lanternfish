@@ -1,0 +1,396 @@
+//! What a git we killed leaves in a mirror, and what is done about it.
+//!
+//! No test here depends on the moment of a kill. Git is stopped with its
+//! ref locks taken and not yet renamed: the `reference-transaction` hook
+//! runs at exactly that point ("prepared"), and [`Stop`] installs one that
+//! sleeps there. The hook is a member of git's process group, as every
+//! helper is.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::error::HostError;
+use crate::fetch::{
+    FetchOutcome, FetcherConfig, HardenedFetcher, MirrorHandle, RefFetcher, mirror_dir,
+};
+use crate::gitx::GitCred;
+use crate::model::{HostId, HostRepoId, RepoKey};
+use crate::testgit::{Remote, opts};
+
+/// Over this, the mirror is over its cap; the fixture's objects are far
+/// below it, what [`Stop::OVER_CAP`] writes is far above.
+pub(crate) const CAP: u64 = 1 << 20;
+
+/// A hook that stops git with its ref locks taken, once per [`Stop::arm`].
+pub(crate) struct Stop {
+    dir: PathBuf,
+    mirror: PathBuf,
+}
+
+impl Stop {
+    /// Puts the mirror over [`CAP`], so the watchdog kills git only after
+    /// the hook was reached. The file is a temporary object file too.
+    pub(crate) const OVER_CAP: &str =
+        r#"head -c 4194304 /dev/zero >"$M/objects/pack/tmp_idx_Hook01""#;
+
+    pub(crate) fn new(root: &Path, mirror: &Path) -> Self {
+        let dir = root.join("hooks");
+        std::fs::create_dir_all(&dir).unwrap();
+        let hook = dir.join("reference-transaction");
+        std::fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\nH='{}'\nM='{}'\n\
+                 [ \"$1\" = prepared ] && [ -e \"$H/armed\" ] || exit 0\n\
+                 mv \"$H/armed\" \"$H/run\"\n: >\"$H/reached\"\n. \"$H/run\"\nexec sleep 60\n",
+                dir.display(),
+                mirror.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Self {
+            dir,
+            mirror: mirror.to_path_buf(),
+        }
+    }
+
+    /// The setting that installs the hook (the last `core.hooksPath` wins).
+    pub(crate) fn config(&self) -> String {
+        format!("core.hooksPath={}", self.dir.display())
+    }
+
+    /// The next ref transaction stops, after running `script` (`$M`: the
+    /// mirror, `$H`: a directory of the test, `$PPID`: git, the leader).
+    pub(crate) fn arm(&self, script: &str) {
+        let _ = std::fs::remove_file(self.dir.join("reached"));
+        std::fs::write(self.dir.join("armed.new"), format!("{script}\n")).unwrap();
+        std::fs::rename(self.dir.join("armed.new"), self.dir.join("armed")).unwrap();
+    }
+
+    /// Git was stopped with its locks taken since the last [`Stop::arm`].
+    pub(crate) fn reached(&self) -> bool {
+        self.dir.join("reached").exists()
+    }
+
+    /// Lock and temporary object files in the mirror, by relative path.
+    pub(crate) fn left(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut stack = vec![self.mirror.clone()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if e.file_type().unwrap().is_dir() {
+                    stack.push(e.path());
+                } else if name.ends_with(".lock") || name.starts_with("tmp_") {
+                    let p = e.path();
+                    let p = p.strip_prefix(&self.mirror).unwrap();
+                    out.push(p.to_string_lossy().into_owned());
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+}
+
+struct Fix {
+    d: tempfile::TempDir,
+    r: Remote,
+    f: HardenedFetcher,
+    m: MirrorHandle,
+    stop: Stop,
+}
+
+impl Fix {
+    /// A mirror, and a fetcher with the product's lock age (120 s).
+    fn new() -> Self {
+        let d = tempfile::tempdir().unwrap();
+        let r = Remote::init(&d.path().join("remote.git"));
+        let key = RepoKey::new(HostId::new("plain").unwrap(), HostRepoId::new("k").unwrap());
+        let root = d.path().join("mirrors");
+        let stop = Stop::new(d.path(), &mirror_dir(&root, &key));
+        let mut cfg = FetcherConfig::new(root, opts(&d.path().join("tmp")));
+        cfg.git.extra_config.push(stop.config());
+        cfg.poll_interval = Duration::from_millis(5);
+        let f = HardenedFetcher::new(cfg);
+        let m = f.ensure_mirror(&key).unwrap();
+        Self { d, r, f, m, stop }
+    }
+
+    fn fetch(&self, refs: &[&str]) -> Result<FetchOutcome, HostError> {
+        let refs: Vec<String> = refs.iter().map(|s| s.to_string()).collect();
+        self.f
+            .fetch_refs(&self.m, &self.r.url(), &refs, &GitCred::none(), CAP)
+    }
+
+    /// A run that is killed over the cap while git holds its ref locks.
+    fn killed_over_cap(&self, refs: &[&str], script: &str) {
+        self.stop.arm(&format!("{script}\n{}", Stop::OVER_CAP));
+        let got = self.fetch(refs).unwrap();
+        assert!(self.stop.reached());
+        assert!(
+            matches!(&got, FetchOutcome::OverCap(r) if r.contains("during fetch")),
+            "{got:?}"
+        );
+    }
+
+    /// Every scratch file is gone.
+    fn no_scratch_left(&self) {
+        let left: Vec<_> = std::fs::read_dir(self.d.path().join("tmp"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    /// The next run: takes the mirror and fetches `refs`.
+    fn next_run(&self, refs: &[&str]) {
+        let _l = self.f.lock(&self.m).unwrap();
+        assert_eq!(self.fetch(refs).unwrap(), FetchOutcome::Done);
+        let tips = self.f.local_tips(&self.m).unwrap();
+        for r in refs {
+            assert!(tips.contains_key(*r));
+        }
+    }
+}
+
+const MAIN: &str = "refs/heads/main";
+
+/// The fault: a fetch killed between taking a ref's lock and the rename
+/// left `<ref>.lock`, and the next run refused the mirror for 120 s.
+#[test]
+fn a_fetch_killed_with_its_ref_locks_leaves_nothing_behind() {
+    let x = Fix::new();
+    x.r.advance(MAIN);
+    let l = x.f.lock(&x.m).unwrap();
+    x.killed_over_cap(&[MAIN], "");
+    assert_eq!(x.stop.left(), Vec::<String>::new());
+    drop(l);
+    x.next_run(&[MAIN]);
+}
+
+/// The same at the stall limit and at the deadline.
+#[test]
+fn a_fetch_killed_at_the_stall_limit_or_the_deadline_leaves_nothing_behind() {
+    for stall in [true, false] {
+        let mut x = Fix::new();
+        x.r.advance(MAIN);
+        let limit = Duration::from_secs(5);
+        if stall {
+            x.f.cfg.git.fetch_stall = limit;
+        } else {
+            x.f.cfg.git.fetch_deadline = limit;
+        }
+        let l = x.f.lock(&x.m).unwrap();
+        x.stop.arm("");
+        let e = x.fetch(&[MAIN]).unwrap_err();
+        assert!(x.stop.reached(), "{e}");
+        let want = if stall { "no object data" } else { "deadline" };
+        assert!(
+            matches!(&e, HostError::Transient { detail }
+                if detail.starts_with("git fetch killed: ") && detail.contains(want)),
+            "{e}"
+        );
+        assert_eq!(x.stop.left(), Vec::<String>::new(), "stall {stall}");
+        drop(l);
+        x.next_run(&[MAIN]);
+    }
+}
+
+/// The same in a reftable mirror, where one lock covers the whole stack.
+#[test]
+fn a_killed_fetch_into_a_reftable_mirror_leaves_nothing_behind() {
+    let x = Fix::new();
+    x.r.advance(MAIN);
+    let mut mig = lanternfish_core::git::git_cmd(&x.m.dir);
+    mig.args(["refs", "migrate", "--ref-format=reftable"]);
+    assert!(mig.status().unwrap().success());
+    let l = x.f.lock(&x.m).unwrap();
+    x.killed_over_cap(
+        &[MAIN],
+        r#"[ -e "$M/reftable/tables.list.lock" ] || rm "$H/reached""#,
+    );
+    assert_eq!(x.stop.left(), Vec::<String>::new());
+    drop(l);
+    x.next_run(&[MAIN]);
+}
+
+/// Only this fetch's locks go: one that was there before stays, and so does
+/// one with another name that came during the fetch.
+#[test]
+fn locks_of_others_stay() {
+    const SIDE: &str = "refs/heads/side";
+    let x = Fix::new();
+    x.r.advance(SIDE);
+    let l = x.f.lock(&x.m).unwrap();
+    // HEAD names another branch, so this fetch does not need HEAD's lock.
+    std::fs::write(x.m.dir.join("HEAD.lock"), "").unwrap();
+    std::fs::create_dir_all(x.m.dir.join("refs/heads")).unwrap();
+    std::fs::write(x.m.dir.join("refs/heads/before.lock"), "").unwrap();
+    x.killed_over_cap(&[SIDE], r#": >"$M/refs/heads/secret-name.lock""#);
+    assert_eq!(
+        x.stop.left(),
+        [
+            "HEAD.lock",
+            "refs/heads/before.lock",
+            "refs/heads/secret-name.lock"
+        ]
+    );
+    drop(l);
+    // They are fresh and not ours: the age rule, with no name in its text.
+    assert_eq!(fresh_lock(&x.f, &x.m), "mirror has a fresh lock file");
+    assert_eq!(x.stop.left().len(), 3);
+}
+
+fn fresh_lock(f: &HardenedFetcher, m: &MirrorHandle) -> String {
+    match f.lock(m) {
+        Err(HostError::Transient { detail }) => detail,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A second process (the git of an earlier run that crashed) locks the very
+/// ref we ask for while our fetch still waits for the server. We kill ours,
+/// which never came to its refs: the lock is not its own, and stays.
+#[test]
+fn a_second_process_keeps_its_lock_on_the_same_ref() {
+    let mut x = Fix::new();
+    let srv = crate::testgit::StalledServer::start();
+    x.f.cfg.git.allow_git_protocol = true;
+    x.f.cfg.git.fetch_stall = Duration::from_secs(3);
+    let _l = x.f.lock(&x.m).unwrap();
+    let lock = x.m.dir.join("refs/heads/main.lock");
+    let trace = x.d.path().join("tmp");
+    let mut other = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            // Once our git runs (its trace is there): take the lock, hold it.
+            r#"until ls "$1" | grep -q fetch-trace; do sleep 0.01; done; : >"$2"; exec sleep 60"#,
+            "sh",
+        ])
+        .args([&trace, &lock])
+        .spawn()
+        .unwrap();
+    let e =
+        x.f.fetch_refs(&x.m, &srv.url(), &[MAIN.into()], &GitCred::none(), CAP)
+            .unwrap_err();
+    other.kill().unwrap();
+    other.wait().unwrap();
+    assert!(
+        matches!(&e, HostError::Transient { detail } if detail.contains("no object data")),
+        "{e}"
+    );
+    assert_eq!(x.stop.left(), ["refs/heads/main.lock"]);
+}
+
+/// A member of git's group that does not end within the bound may still
+/// write: nothing is removed, and the next run waits, as it always did.
+#[test]
+fn nothing_is_removed_while_a_member_of_the_group_may_live() {
+    let mut x = Fix::new();
+    x.f.cfg.kill_wait = Duration::ZERO;
+    x.r.advance(MAIN);
+    let l = x.f.lock(&x.m).unwrap();
+    x.killed_over_cap(&[MAIN], "");
+    let left = x.stop.left();
+    assert!(left.contains(&"refs/heads/main.lock".into()), "{left:?}");
+    assert!(
+        left.contains(&"objects/pack/tmp_idx_Hook01".into()),
+        "{left:?}"
+    );
+    drop(l);
+    assert_eq!(fresh_lock(&x.f, &x.m), "mirror has a fresh lock file");
+}
+
+/// Without the lease nothing is removed: never taken, released, or lost
+/// because its lock file was replaced during the fetch.
+#[test]
+fn nothing_is_removed_without_the_lease() {
+    for case in ["never", "released", "replaced"] {
+        let x = Fix::new();
+        x.r.advance(MAIN);
+        let lease = lanternfish_core::lease::lock_path(&x.m.dir);
+        let (_l, script) = match case {
+            "never" => (None, String::new()),
+            "released" => {
+                drop(x.f.lock(&x.m).unwrap());
+                (None, String::new())
+            }
+            _ => (
+                Some(x.f.lock(&x.m).unwrap()),
+                format!(r#": >"$H/new"; mv "$H/new" '{}'"#, lease.display()),
+            ),
+        };
+        x.killed_over_cap(&[MAIN], &script);
+        let left = x.stop.left();
+        for name in ["refs/heads/main.lock", "objects/pack/tmp_idx_Hook01"] {
+            assert!(left.contains(&name.into()), "{case}: {left:?}");
+        }
+    }
+}
+
+/// Ref names are the server's choice. Odd ones are cleaned like any other.
+#[test]
+fn locks_of_refs_with_odd_names_are_removed() {
+    let x = Fix::new();
+    let names = [
+        "refs/heads/$(touch x);'\"&|<>",
+        "refs/heads/-rf/--",
+        "refs/heads/\u{202e}\u{e9}\u{1f980}",
+        "refs/heads/%2e%2e%2f/a.lock.b",
+        "refs/tags/HEAD",
+    ];
+    // Valid names only: git and the fetcher must both take them.
+    let names: Vec<String> = names.iter().map(|n| n.replace(' ', "_")).collect();
+    let tip = x.r.commit(None);
+    for n in &names {
+        x.r.set(n, &tip);
+    }
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let l = x.f.lock(&x.m).unwrap();
+    // Git locked at least one of them.
+    x.killed_over_cap(
+        &refs,
+        r#"find "$M/refs" -name '*.lock' | grep -q . || rm "$H/reached""#,
+    );
+    assert_eq!(x.stop.left(), Vec::<String>::new());
+    drop(l);
+    x.next_run(&refs);
+}
+
+/// Only the event of git itself counts, not a text that quotes it.
+#[test]
+fn the_trace_says_whether_git_came_to_its_refs() {
+    let d = tempfile::tempdir().unwrap();
+    let p = d.path().join("trace");
+    assert!(!super::came_to_refs(&p));
+    for (text, want) in [
+        ("", false),
+        (r#"{"event":"region_enter","label":"fetch_refs"}"#, false),
+        (r#"{"event":"region_leave","label":"consume_refs"}"#, false),
+        (
+            r#"{"event":"start","argv":["\"event\":\"region_enter\",\"label\":\"consume_refs\""]}"#,
+            false,
+        ),
+        (r#"{"event":"region_enter","label":"consume_re"#, false),
+        (
+            "{\"event\":\"exec\"}\nnot json \u{e9}\n{\"event\":\"region_enter\",\"label\":\"consume_refs\"}\n{\"ev",
+            true,
+        ),
+    ] {
+        std::fs::write(&p, text).unwrap();
+        assert_eq!(super::came_to_refs(&p), want, "{text}");
+    }
+}
+
+/// No trace is left behind, and what is reported names no ref.
+#[test]
+fn a_killed_fetch_leaves_no_scratch_file() {
+    let x = Fix::new();
+    x.r.advance(MAIN);
+    let _l = x.f.lock(&x.m).unwrap();
+    x.killed_over_cap(&[MAIN], "");
+    x.no_scratch_left();
+}
