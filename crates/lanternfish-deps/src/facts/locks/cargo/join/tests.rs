@@ -218,6 +218,11 @@ fn members_are_found_as_cargo_finds_them() {
     let uses = "[dependencies]\nx.workspace = true";
     assert!(is_member(&inherited, "x", &[("m", "m", uses)]));
     assert!(!is_member(&inherited, "x", &[("m", "m", "")]));
+    // So a folder of that name beside the member's manifest is not meant.
+    let beside = [("m", "m", uses), ("m/x", "other", "")];
+    assert!(is_member(&inherited, "x", &beside));
+    let beside = [("m", "m", uses), ("x", "other", "")];
+    assert!(!is_member(&inherited, "m/x", &beside));
     // The root package is a member, so what it asks for is one too.
     let root = app("[workspace]\n[dependencies]\nx = { path = \"x\" }");
     assert!(is_member(&root, "x", &[]));
@@ -266,6 +271,23 @@ fn a_package_below_an_exact_member_is_not_excluded() {
         ]);
         assert_eq!(got.lockfile("m/in/Cargo.toml"), lockfile, "{members}");
     }
+}
+
+/// With too many globs in `members`, or one that is too long, we do not know
+/// who the members are.
+#[test]
+fn the_globs_of_members_are_capped() {
+    let lockfile = |globs: &[String]| {
+        let root = format!("[workspace]\nmembers = {globs:?}\n");
+        let got = workspace(&root, &[("x", "member", NEEDS_A)]);
+        got.lockfile("x/Cargo.toml").to_string()
+    };
+    let many = |n: usize| (0..n).map(|i| format!("c{i}/*")).collect::<Vec<_>>();
+    assert_eq!(lockfile(&many(256)), "none");
+    assert_eq!(lockfile(&many(257)), "Cargo.lock");
+    let long = |n: usize| [format!("{}*", "c".repeat(n - 1))];
+    assert_eq!(lockfile(&long(256)), "none");
+    assert_eq!(lockfile(&long(257)), "Cargo.lock");
 }
 
 #[test]
