@@ -399,7 +399,8 @@ fn what_is_not_a_sound_graph_is_no_graph() {
         std::fs::write(&current, v.to_string()).unwrap();
     };
     let graph = || fx.dir().join(fx.current().unwrap().file);
-    let cases: Vec<(&str, Box<dyn Fn() + '_>)> = vec![
+    type Damage<'a> = Box<dyn Fn() + 'a>;
+    let cases: Vec<(&str, Damage<'_>)> = vec![
         (
             "a cut graph",
             Box::new(|| {
