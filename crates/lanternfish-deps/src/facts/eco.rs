@@ -2883,6 +2883,29 @@ mod tests {
         assert_eq!(occurring(&text, names), want);
     }
 
+    /// A name that is too long for a table is found like any other, whether the
+    /// names are few enough for one table or are first looked for by their ends.
+    #[test]
+    fn a_name_that_is_too_long_for_a_table_is_found() {
+        let short = || (0..FEW_NAMES).map(|i| format!("n{i}-"));
+        let here = "x".repeat(TABLE_NODES / 2 + 1);
+        let absent = "x".repeat(TABLE_NODES / 2) + "y";
+        let text = format!("a n7-{here} b");
+        for (long, is_here) in [(&here, true), (&absent, false)] {
+            let names: HashSet<String> = short().chain([long.clone()]).collect();
+            assert!(names.len() > FEW_NAMES);
+            assert!(names.iter().map(String::len).sum::<usize>() <= TABLE_NODES);
+            let found = occurring(&text, names);
+            assert!(found.contains("n7-"));
+            assert_eq!(found.contains(long), is_here);
+            assert_eq!(found.len(), 1 + usize::from(is_here));
+        }
+        let names: HashSet<String> = short().chain([here.clone(), absent]).collect();
+        assert!(names.iter().map(String::len).sum::<usize>() > TABLE_NODES);
+        let want = HashSet::from(["n7-".to_string(), here]);
+        assert_eq!(occurring(&text, names), want);
+    }
+
     /// The evidence of a lockfile for one name that the project declares:
     /// whether it occurs, and whether it is listed.
     fn evidence(e: Ecosystem, path: &str, text: &str, name: &str) -> (bool, Option<bool>) {
