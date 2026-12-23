@@ -453,4 +453,44 @@ mod tests {
         }
         assert!(parse("<!DOCTYPE p [<!ENTITY a \"]>\n<p/>", 8, 100).is_err());
     }
+
+    /// The line of the first entity of an element, over all its text; and
+    /// what a declaration and a name can hold.
+    #[test]
+    fn each_part_of_the_reader_has_its_effect() {
+        for (src, want) in [
+            ("<a>\n&x;\n&y;</a>", Some(2)),
+            ("<a>\n&amp;\n&y;</a>", Some(3)),
+            ("<a>&x;<b/>\n&y;</a>", Some(1)),
+            ("<a>&amp;<b/>\n&y;</a>", Some(2)),
+            ("<a>&#65;&lt;& &;&x &#;</a>", None),
+            ("<a>&\u{e9}t\u{e9};</a>", Some(1)),
+        ] {
+            assert_eq!(parse(src, 8, 100).unwrap().entity, want, "{src}");
+        }
+        // Brackets in brackets of a declaration, and one too many.
+        for (subset, ok) in [
+            ("[ <![INCLUDE[ <!ELEMENT p ANY> ]]> ]", true),
+            ("[ <![INCLUDE[ > ]]> ]", true),
+            ("[ [ > ] > ]", true),
+            ("] >", false),
+            ("[ [ ] ", false),
+        ] {
+            let src = format!("<!DOCTYPE p {subset}>\n<p/>");
+            let root = parse(&src, 8, 100);
+            assert_eq!(root.is_ok_and(|r| r.line == 2), ok, "{subset}");
+        }
+        // Names are not only of ASCII, in tags and in references.
+        let root = parse(
+            "<\u{e9}l\u{e9}ment><\u{3b1}:\u{3b2}>x</\u{3b1}:\u{3b2}></\u{e9}l\u{e9}ment>",
+            8,
+            100,
+        )
+        .unwrap();
+        assert_eq!(root.name, "\u{e9}l\u{e9}ment");
+        assert_eq!(root.text_of("\u{3b2}"), Some("x"));
+        assert_eq!(entity_at("a&\u{e9};"), Some(1));
+        assert_eq!(entity_at("a&#65;&#xD800;"), Some(6));
+        assert_eq!(entity_at("a&#65;"), None);
+    }
 }

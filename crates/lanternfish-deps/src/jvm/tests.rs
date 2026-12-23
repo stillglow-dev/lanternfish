@@ -4818,7 +4818,7 @@ fn the_work_on_the_places_grows_with_the_script() {
         })
     };
     let nest = |a: &str, b: &str, n: usize| format!("{}{}", a.repeat(n), b.repeat(n));
-    let forms: [(&str, &dyn Fn(usize) -> String); 8] = [
+    let forms: [(&str, &dyn Fn(usize) -> String); 15] = [
         ("closures", &|n| nest("if (x) { ", "}", n)),
         ("arguments", &|n| nest("f(1, { ", "})", n)),
         ("projects", &|n| nest("rootProject.each { ", "}", n)),
@@ -4834,6 +4834,24 @@ fn the_work_on_the_places_grows_with_the_script() {
         }),
         ("names", &|n| {
             format!("dependencies {{ {} }}\n", "def a = b.c; ".repeat(n))
+        }),
+        ("values", &|n| "ext.a = 'b'\n".repeat(n)),
+        ("loops", &|n| "for (a in b) ".repeat(n)),
+        ("parameters", &|n| nest("a.each { b, c -> ", "}", n)),
+        ("bound", &|n| {
+            let each = "a.each { b ->\n api \"g:a:$b\"\n";
+            format!("dependencies {{ {} }}\n", nest(each, "}", n))
+        }),
+        ("reached", &|n| {
+            let one = "project(':a').configurations.a(";
+            format!("dependencies.add(b, c)\n{}\n", nest(one, ")", n))
+        }),
+        ("blocks", &|n| {
+            let one = "project(':a').configurations { ";
+            format!("dependencies.add(b, c)\n{}\n", nest(one, "}", n))
+        }),
+        ("signs", &|n| {
+            format!("dependencies {{ {} }}\n", "+a - b; ".repeat(n))
         }),
     ];
     for (what, make) in forms {

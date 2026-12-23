@@ -346,7 +346,6 @@ const CLASSES: &[&str] = &[
 /// What a call in a `dependencies` block can hang on that has no
 /// dependencies to add.
 const ROOTS: &[&str] = &[
-    "System",
     "artifactTypes",
     "attributesSchema",
     "components",
@@ -360,11 +359,9 @@ const ROOTS: &[&str] = &[
 
 /// Calls that name a package and do not add it.
 const NAMES: &[&str] = &[
-    "because",
     "belongsTo",
     "capability",
     "dependency",
-    "exclude",
     "force",
     "group",
     "include",
@@ -373,7 +370,6 @@ const NAMES: &[&str] = &[
     "prefer",
     "relocate",
     "replacedBy",
-    "require",
     "requireCapability",
     "strictly",
     "substitute",
@@ -392,7 +388,6 @@ pub(super) fn is_configuration(s: &str) -> bool {
         "classpath",
         "compile",
         "compileOnly",
-        "compileOnlyApi",
         "coreLibraryDesugaring",
         "developmentOnly",
         "implementation",
@@ -411,7 +406,6 @@ pub(super) fn is_configuration(s: &str) -> bool {
         "AnnotationProcessor",
         "Api",
         "CompileOnly",
-        "CompileOnlyApi",
         "Implementation",
         "RuntimeOnly",
     ];
@@ -436,8 +430,6 @@ struct Around {
     options: bool,
     /// In the head of an `if` or a loop.
     head: bool,
-    /// In a `configurations` block, with no block between.
-    configurations: bool,
     /// In a `versionCatalogs` block.
     catalogs: bool,
     /// Among the arguments of a call.
@@ -486,7 +478,7 @@ impl<'t> View<'t> {
             Kind::Str | Kind::Num => true,
             // `Type name = ...` declares a variable.
             Kind::Ident => {
-                !["in", "as", "is", "instanceof", "to", "by", "else"]
+                !["in", "as", "is", "instanceof", "else"]
                     .iter()
                     .any(|w| n.is_id(w))
                     && !(self.p(i + 2, '=') && !self.p(i + 3, '='))
@@ -512,7 +504,7 @@ impl<'t> View<'t> {
         for _ in 0..16 {
             let dot = k.checked_sub(1).filter(|&d| self.p(d, '.'))?;
             let mut at = dot.checked_sub(1)?;
-            if self.p(at, '?') || self.p(at, '!') {
+            while self.p(at, '?') || self.p(at, '!') {
                 at = at.checked_sub(1)?;
             }
             if self.p(at, ')') || self.p(at, ']') {
@@ -792,10 +784,7 @@ fn broken(v: &View<'_>) -> Option<u32> {
 
 /// What is known inside the bracket at `i`.
 fn around(v: &View<'_>, i: usize, out: Around, claim_end: usize) -> Around {
-    let mut now = Around {
-        configurations: false,
-        ..out
-    };
+    let mut now = out;
     // The word before it, also before its arguments.
     let mut at = i.checked_sub(1);
     if v.p(i, '{')
@@ -824,11 +813,11 @@ fn around(v: &View<'_>, i: usize, out: Around, claim_end: usize) -> Around {
             ..Around::default()
         };
     }
-    now.configurations = word == "configurations";
     now.catalogs |= word == "versionCatalogs";
     if out.deps {
-        // `implementation("x") { ... }`, `implementation 'x', { ... }`.
-        let options = claim_end > 0 && (i == claim_end || (i == claim_end + 1 && v.p(i - 1, ',')));
+        // `implementation("x") { ... }`. In `implementation 'x', { ... }` it is
+        // among the arguments, which are read.
+        let options = claim_end > 0 && i == claim_end;
         now.quiet |= DESCRIBES.contains(&word);
         now.options |= options;
     }
@@ -1003,7 +992,8 @@ fn infix(v: &View<'_>, i: usize) -> bool {
         && match n.kind {
             Kind::Ident => !known(n),
             Kind::Str | Kind::Num => true,
-            Kind::Punct => n.is_p('('),
+            // `a f (b)` reads as a call.
+            Kind::Punct => false,
         }
 }
 
@@ -1083,7 +1073,7 @@ fn bare(v: &View<'_>, i: usize, now: Around) -> bool {
     let last = toks.get(k).map_or(t.line, |n| n.line);
     let ends = toks
         .get(k + 1)
-        .is_none_or(|n| n.is_p('}') || n.is_p(';') || (n.line > last && !n.is_p('.')));
+        .is_none_or(|n| n.is_p('}') || n.is_p(';') || n.line > last);
     // The value of a closure: `map { it.name }`.
     ends && !(now.over && (k > i || t.is_id("it")))
 }
@@ -1163,7 +1153,7 @@ fn harmless(v: &View<'_>, i: usize, now: Around, own: &Own<'_>) -> bool {
     if let Some(r) = root {
         // `ext.more(this)` calls a closure that is kept there.
         let kept = ["ext", "extra"].contains(&r);
-        return ROOTS.contains(&r) && (!kept || ["get", "has", "set"].contains(&s));
+        return ROOTS.contains(&r) && (!kept || ["has", "set"].contains(&s));
     }
     false
 }
@@ -1227,7 +1217,7 @@ impl<'t> Own<'t> {
                 inside = i > 0 && v.id(i - 1, "configurations");
                 // `x = { ... }`.
                 let name = i.checked_sub(2).and_then(|k| v.toks.get(k));
-                if i > 1 && v.p(i - 1, '=') && !v.p(i - 2, '=') {
+                if i > 1 && v.p(i - 1, '=') {
                     own.functions.extend(name.map(|n| n.text.as_str()));
                 }
                 continue;

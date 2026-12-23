@@ -1927,6 +1927,84 @@ mod tests {
         }
     }
 
+    /// Each place that is looked into, by an entity in it alone.
+    #[test]
+    fn every_place_that_is_looked_into_has_its_effect() {
+        let plugin = |id: &str, more: &str| {
+            format!(
+                "<build><plugins><plugin><artifactId>{id}</artifactId>{more}</plugin></plugins></build>"
+            )
+        };
+        let shade = |more: &str| plugin("maven-shade-plugin", more);
+        let run = |more: &str| {
+            shade(&format!(
+                "<executions><execution>{more}</execution></executions>"
+            ))
+        };
+        let set = |more: &str| shade(&format!("<configuration>{more}</configuration>"));
+        let dep =
+            |more: &str| format!("<dependencies><dependency>{more}</dependency></dependencies>");
+        let profile = |more: &str| format!("<profiles><profile>{more}</profile></profiles>");
+        const B: &str = "<groupId>g</groupId><artifactId>b</artifactId>";
+        for body in [
+            // The runs of a plugin, and what these are set to.
+            run("<phase>&x;</phase>"),
+            run("<goals>&x;</goals>"),
+            run("<goals><goal>&x;</goal></goals>"),
+            run("<configuration>&x;</configuration>"),
+            set("<createDependencyReducedPom>&x;</createDependencyReducedPom>"),
+            set("<shadedArtifactAttached>&x;</shadedArtifactAttached>"),
+            set("<artifactSet><includes>&x;</includes></artifactSet>"),
+            set("<artifactSet><includes><include>&x;</include></includes></artifactSet>"),
+            set("<artifactSet><excludes>&x;</excludes></artifactSet>"),
+            set("<artifactSet><excludes><exclude>&x;</exclude></excludes></artifactSet>"),
+            plugin(
+                "flatten-maven-plugin",
+                "<configuration><flattenMode>&x;</flattenMode></configuration>",
+            ),
+            plugin(
+                "flatten-maven-plugin",
+                "<configuration><pomElements><dependencies>&x;</dependencies></pomElements></configuration>",
+            ),
+            plugin(
+                "flatten-maven-plugin",
+                "<configuration><pomElements>&x;</pomElements></configuration>",
+            ),
+            // Its name, which says whether these count.
+            plugin("&x;", ""),
+            plugin("p", "<groupId>&x;</groupId>"),
+            // The names of a dependency and of a parent.
+            dep("<groupId>&x;</groupId><artifactId>b</artifactId>"),
+            dep("<groupId>g</groupId><artifactId>&x;</artifactId>"),
+            dep(&format!("{B}<scope>&x;</scope>")),
+            dep(&format!("{B}<optional>&x;</optional>")),
+            "<parent><groupId>g</groupId><artifactId>&x;</artifactId></parent>".to_string(),
+            // The parts of a profile.
+            profile("<build>&x;</build>"),
+            profile("<dependencyManagement>&x;</dependencyManagement>"),
+            profile("<modules>&x;</modules>"),
+            profile("<properties>&x;</properties>"),
+            profile("<reporting>&x;</reporting>"),
+        ] {
+            assert_eq!(noted(&pom(&body)).first(), Some(&3), "{body}");
+        }
+        for body in [
+            plugin("p", "<configuration>&x;</configuration>"),
+            plugin("p", "<executions>&x;</executions>"),
+            run("<id>&x;</id>"),
+            set("<finalName>&x;</finalName>"),
+            set("<createSourcesJar>&x;</createSourcesJar>"),
+            dep(&format!("{B}<type>&x;</type>")),
+            profile("<id>&x;</id>"),
+        ] {
+            assert_eq!(noted(&pom(&body)), [0; 0], "{body}");
+        }
+        // The configuration of a plugin whose name is not known can be that
+        // of any: the note is on the name, and there is only that one.
+        let first = "<build><plugins><plugin>\n<configuration>&x;</configuration>\n<artifactId>&y;</artifactId></plugin></plugins></build>";
+        assert_eq!(noted(&pom(first)).first(), Some(&4));
+    }
+
     /// Text, a version and what no build reads a name from hold none; the
     /// five entities of XML and a character by its number are known.
     #[test]

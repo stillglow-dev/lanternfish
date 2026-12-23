@@ -25,32 +25,23 @@ use super::rule::{Own, View, is_keyword};
 use super::{Kind, Tok, stmt_start};
 use crate::work::step;
 
-/// Blocks that run their code for the same project.
+/// Blocks that run their code for the same project, beside those of
+/// [`is_control`].
 const SAME: &[&str] = &[
     "afterEvaluate",
     "also",
     "beforeEvaluate",
     "buildscript",
-    "catch",
-    "do",
     "each",
     "eachWithIndex",
-    "else",
-    "finally",
-    "for",
     "forEach",
     "forEachIndexed",
-    "if",
     "ifPresent",
     "let",
     "onEach",
     "projectsEvaluated",
     "repeat",
-    "switch",
     "times",
-    "try",
-    "when",
-    "while",
     "withId",
     "withPlugin",
 ];
@@ -67,8 +58,6 @@ const WITHIN: &[&str] = &["dependencyManagement", "kotlin", "sourceSets"];
 
 /// What a test suite has that adds nothing.
 const SUITE: &[&str] = &[
-    "all",
-    "configureEach",
     "dependencies",
     "description",
     "sources",
@@ -89,13 +78,12 @@ const SUITES: &[&str] = &[
 ];
 
 /// Methods of a configuration, and of the container of them, that add no
-/// dependency to one.
+/// dependency to one. Those that lead out of it are in [`PAST`].
 const CONFIGURATION: &[&str] = &[
     "add",
     "addAll",
     "all",
     "any",
-    "attributes",
     "collect",
     "configure",
     "configureEach",
@@ -108,7 +96,6 @@ const CONFIGURATION: &[&str] = &[
     "dependencyScope",
     "disableConsistentResolution",
     "each",
-    "exclude",
     "empty",
     "extendsFrom",
     "filter",
@@ -119,27 +106,19 @@ const CONFIGURATION: &[&str] = &[
     "forEach",
     "get",
     "getAt",
-    "getAttributes",
     "getByName",
-    "getIncoming",
-    "getOutgoing",
     "getName",
-    "getResolutionStrategy",
     "getting",
-    "incoming",
     "isCanBeConsumed",
     "isCanBeResolved",
     "map",
     "matching",
     "maybeCreate",
     "named",
-    "outgoing",
     "register",
     "registering",
     "remove",
-    "resolutionStrategy",
     "resolvable",
-    "resolve",
     "set",
     "setCanBeConsumed",
     "setCanBeDeclared",
@@ -185,7 +164,7 @@ const OVER_FILES: &[&str] = &[
 ];
 
 /// Functions of a script that give files or tasks.
-const FILES: &[&str] = &["file", "fileTree", "files", "tarTree", "tasks", "zipTree"];
+const FILES: &[&str] = &["file", "fileTree", "tarTree", "tasks", "zipTree"];
 
 /// Most links of one chain that are looked at.
 const MAX_CHAIN: usize = 24;
@@ -357,7 +336,7 @@ impl<'t> View<'t> {
                 }
                 Is::All if ["findByName", "getAt", "getByName"].contains(&word) => Is::Files,
                 Is::All if word == "named" => Is::Provider,
-                Is::All if !CONFIGURATION.contains(&word) && !self.p(k + 1, '(') => {
+                Is::All if !CONFIGURATION.contains(&word) => {
                     // An accessor of Kotlin gives the configuration later.
                     match self.kotlin {
                         true => Is::Provider,
@@ -382,7 +361,7 @@ impl<'t> View<'t> {
         self.back(start, 1).is_some_and(|b| {
             b.kind == Kind::Ident
                 && Some(b.line) == line
-                && !["else", "do", "return", "in", "by", "to", "try"]
+                && !["else", "do", "return", "in", "by", "to"]
                     .iter()
                     .any(|w| b.is_id(w))
         })
@@ -629,8 +608,7 @@ fn suite(v: &View<'_>, i: usize, of: In) -> bool {
         | "JvmTestSuitePlugin" => return true,
         "useJUnit" | "useTestNG" => {
             // A task has these too, with a closure at most.
-            let closure =
-                v.p(i + 1, '{') || (v.p(i + 1, '(') && (v.p(i + 2, ')') || v.p(i + 2, '{')));
+            let closure = v.p(i + 1, '(') && (v.p(i + 2, ')') || v.p(i + 2, '{'));
             let root = v.text(v.chain_start(i));
             return of == In::Suite || !closure && v.called(i) || root == "testing";
         }
@@ -683,7 +661,7 @@ fn configuration(v: &View<'_>, i: usize, of: In, own: &Own<'_>) -> bool {
         // The scanner reads `configurations["x"](...)` in its block.
         let index = v.p(i + 1, '[').then(|| v.pair(i + 1)).flatten();
         let mut dot = index.map_or(i, |c| c.max(i)) + 1;
-        while v.p(dot, '?') || v.p(dot, '!') {
+        while v.p(dot, '?') || v.p(dot, '!') || v.p(dot, '*') {
             dot += 1;
         }
         return v.p(dot, '.') && chain(v, dot + 1);
@@ -722,7 +700,13 @@ fn chain(v: &View<'_>, i: usize) -> bool {
         }
         k += 1;
         if v.p(k, '<') {
-            let close = (k..k + MAX_CHAIN).find(|&c| v.p(c, '>'));
+            let mut deep = 0usize;
+            let close = (k..k + MAX_CHAIN).find(|&c| {
+                step(1);
+                deep += usize::from(v.p(c, '<'));
+                deep -= usize::from(v.p(c, '>'));
+                deep == 0
+            });
             k = close.map_or(k, |c| c + 1);
         }
         while v.p(k, '(') || v.p(k, '[') || v.p(k, '{') {
@@ -782,6 +766,10 @@ pub(super) fn others(v: &View<'_>, claims: &[(usize, usize)], own: &Own<'_>) -> 
     let mut adds = Vec::with_capacity(v.toks.len() + 1);
     let mut n = 0usize;
     adds.push(n);
+    // And how many blocks are before it.
+    let mut blocks = Vec::with_capacity(v.toks.len() + 1);
+    let mut b = 0usize;
+    blocks.push(b);
     // Whether a name alone is one of the project of the script.
     let mut mine = true;
     let mut around: Vec<bool> = Vec::new();
@@ -798,6 +786,8 @@ pub(super) fn others(v: &View<'_>, claims: &[(usize, usize)], own: &Own<'_>) -> 
         let word = super::rule::is_handler(&t.text) || t.text == "testing";
         n += usize::from(suites.contains(&t.text.as_str()) || (word && !own()));
         adds.push(n);
+        b += usize::from(t.is_p('{'));
+        blocks.push(b);
     }
     let mut out = Others::default();
     let mut claim = claims.iter().peekable();
@@ -835,8 +825,7 @@ pub(super) fn others(v: &View<'_>, claims: &[(usize, usize)], own: &Own<'_>) -> 
         if v.p(after, '.') && OF_PROJECT.contains(&v.text(after + 1)) {
             // `project(":x").configurations.api.more(y)`.
             adding |= v.id(after + 1, "configurations")
-                && (chain(v, after + 1) || (after..to).any(|k| v.p(k, '{')));
-            step(to - after);
+                && (chain(v, after + 1) || blocks.get(to) > blocks.get(after));
             if !adding {
                 continue;
             }

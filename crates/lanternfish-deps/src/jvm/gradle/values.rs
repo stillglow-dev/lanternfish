@@ -36,10 +36,10 @@ pub(super) fn first_word(name: &str) -> &str {
 }
 
 /// Blocks whose code runs, for the project of the script.
-const RUNS: &[&str] = &["allprojects", "buildscript", "ext", "extra"];
+const RUNS: &[&str] = &["allprojects", "buildscript", "ext"];
 
-/// Blocks for other projects.
-const AWAY: &[&str] = &["allprojects", "configure", "project", "subprojects"];
+/// Blocks for other projects, beside those on one (see [`other_project`]).
+const AWAY: &[&str] = &["allprojects", "configure", "subprojects"];
 
 /// What a property that is set on it belongs to the project of the script.
 const OWN: &[&str] = &["buildscript", "delegate", "ext", "extra", "project", "this"];
@@ -300,9 +300,7 @@ fn assignment<'t>(v: &View<'t>, i: usize) -> Option<Set<'t>> {
         let start = of.map(|k| v.chain_start(k));
         let on = word.is_some_and(|w| ["ext", "extra"].contains(&w));
         let away = start.is_some_and(|s| other_project(v, s) || (on && !OWN.contains(&v.text(s))));
-        let of = word.filter(|w| {
-            !["ext", "extra", "project", "rootProject", "this"].contains(w) && !w.is_empty()
-        });
+        let of = word.filter(|w| !["ext", "extra"].contains(w));
         Some(Set {
             name: v.text(name),
             of,
