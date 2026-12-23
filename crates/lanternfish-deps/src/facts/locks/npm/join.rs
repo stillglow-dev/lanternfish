@@ -20,9 +20,11 @@
 //! | Declared | |
 //! |---|---|
 //! | `dependencies`, `devDependencies`, `optionalDependencies` | compared |
-//! | `peerDependencies` | compared; partial for version 1 if one is not installed: only some versions of npm do that |
+//! | `peerDependencies` | compared; partial if one is not installed: only some versions of npm do that, and it can be told not to |
 //! | `peerDependenciesMeta` | compared |
 //! | a peer, of any package, that is installed in a version it does not ask for | partial |
+//! | a peer, of any package, that has to be there and is not installed | partial; not seen in version 1, which does not state peers |
+//! | a package that nothing leads to, from any package of the repository | partial: it is not known who needs it. In version 1 it can be a peer |
 //! | a range, `npm:name@range` | compared with the version locked, if the text has changed |
 //! | a tag | compared by its text; partial for version 1, which does not repeat it |
 //! | a git or `https:` address | compared by its text |
@@ -38,17 +40,30 @@
 //! | `bundleDependencies`, `engines`, `os`, `cpu`, `devEngines` for the runtime | do not decide on what a lockfile holds |
 //! | `packageManager`, `devEngines.packageManager` | another tool than npm: this lockfile is not in force |
 //!
-//! `.npmrc` is not read. It can say how peers and folders are installed.
+//! `.npmrc` is not read. It can say how peers and folders are installed. A
+//! lockfile that was written with peers can be used with a `legacy-peer-deps`
+//! that was set since: npm then installs less than is listed. What is read is
+//! what the lockfile has, so there are packages too many and none too few.
 
-use super::super::join::{NOT_COMPARED, Ranges, STALE, before_comparing};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use super::super::join::{NOT_COMPARED, Place, Ranges, STALE, before_comparing};
 use super::super::{LockModule, LockOccurrence, LockStart, StartKind, StartsReason, StartsState};
 use super::*;
+use crate::globs::{UsedUp, Work};
 use crate::js::{Spec, classify_spec, is_semver_range};
 use crate::model::ModuleIdx;
 use crate::parser::{SourceFile, basename};
 
 #[cfg(test)]
 mod tests;
+
+/// A package needs a peer, and there is none.
+const NO_PEER: StartsState = StartsState::Partial(StartsReason::PeerNotInstalled);
+
+/// A package is there, and nothing leads to it.
+const NOT_REACHED: StartsState = StartsState::Partial(StartsReason::PackageNotReached);
 
 /// One declaration of a `package.json`.
 #[derive(Debug, Clone, Copy)]
@@ -90,12 +105,13 @@ pub(crate) struct Manifest<'m> {
 pub(crate) struct Override {
     /// The name asked for.
     pub(crate) name: String,
-    /// What it gives instead. `None`: that is not clear.
-    pub(crate) spec: Option<String>,
+    /// What it gives instead. `None`: that is not clear. Many rules can share
+    /// one text, and many can stand below one package.
+    pub(crate) spec: Option<Rc<str>>,
     /// Whether it is for all who ask for the name.
     pub(crate) for_all: bool,
     /// The name of the package below which it holds, if there is one.
-    pub(crate) below: Option<String>,
+    pub(crate) below: Option<Rc<str>>,
 }
 
 /// What else decides on what a lockfile holds.
@@ -104,6 +120,9 @@ pub(crate) struct Rest<'m> {
     pub(crate) overrides: &'m [Override],
     /// Whether the members of the workspace are known.
     pub(crate) members_known: bool,
+    /// The steps that all lockfiles of a snapshot share. Comparing the
+    /// overrides takes some.
+    pub(crate) work: &'m RefCell<Work>,
 }
 
 /// Read a lockfile and join it with the modules it is in force for. `other`
@@ -172,6 +191,7 @@ pub(crate) fn occurrence<'m>(
                 StartsState::NoOwnEntry | StartsState::Partial(StartsReason::StaleLockfile) => {
                     STALE
                 }
+                NO_PEER => NO_PEER,
                 _ => NOT_COMPARED,
             });
             state = state.first(join.place(i, i < manifests.len(), rest.members_known));
@@ -179,7 +199,9 @@ pub(crate) fn occurrence<'m>(
                 found.push(module);
             }
         }
-        state = state.first(join.edges(rest.overrides));
+        state = state.first(join.edges(rest));
+        let starts = found.iter().flat_map(|m| &m.starts);
+        state = state.first(join.reached(starts.map(|s| s.entry).collect()));
         for (out, m) in found.iter_mut().zip(manifests) {
             if !m.in_force {
                 out.state = before_comparing(m.package.in_full, false, true).first(NOT_COMPARED);
@@ -288,9 +310,98 @@ impl<'t, 'b> Join<'t, 'b> {
         }
     }
 
+    /// Whether each entry is one that a module leads to: `starts` are where
+    /// they start. One that none leads to is there for a reason that the
+    /// lockfile does not state, so whoever needs it lacks it. A folder that is
+    /// no module is reached by its path, or it is not compared.
+    fn reached(&self, starts: Vec<u32>) -> StartsState {
+        if self.graph.status().edges_state() == LockState::NotRead {
+            // The lockfile's own row says that nothing is known.
+            return StartsState::Read;
+        }
+        let mut needs: Vec<Vec<u32>> = vec![Vec::new(); self.graph.entries.len()];
+        for a in &self.beside.asked {
+            needs[a.parent as usize].push(a.child);
+        }
+        let mut next: Vec<u32> = starts;
+        let mut found = vec![false; needs.len()];
+        while let Some(n) = next.pop() {
+            if !std::mem::replace(&mut found[n as usize], true) {
+                next.append(&mut needs[n as usize]);
+            }
+        }
+        match found.iter().all(|f| *f) {
+            true => StartsState::Read,
+            false => NOT_REACHED,
+        }
+    }
+
+    /// The overrides by the name that they are for. Not one that stands below
+    /// a package that is not there: it says nothing.
+    fn rules(&self, rest: Rest<'t>) -> Result<Rules<'t>, UsedUp> {
+        let mut work = rest.work.borrow_mut();
+        let mut out = Rules {
+            by_name: HashMap::new(),
+            asked: HashSet::new(),
+        };
+        if rest.overrides.is_empty() {
+            return Ok(out);
+        }
+        let asked_for: HashSet<&str> = self.beside.asked.iter().map(|a| a.name).collect();
+        let mut there = asked_for.clone();
+        there.extend(self.members.values().filter_map(|p| p.name));
+        // Version 1 does not state what the project asks for.
+        let declared = self.packages.iter().flat_map(|p| &p.declared);
+        there.extend(declared.map(|d| d.name));
+        there.extend(self.graph.entries.iter().map(|e| e.name.as_str()));
+        // Many rules stand below one name, and many give one text. Each text
+        // is read once, and those that say the same are one rule.
+        let mut holds: HashMap<Place<'_>, bool> = HashMap::new();
+        let mut places: HashMap<Place<'_>, usize> = HashMap::new();
+        let mut texts: HashMap<&str, usize> = HashMap::new();
+        let mut seen: HashSet<(&str, Option<usize>, bool)> = HashSet::new();
+        for rule in rest.overrides {
+            work.spend(1)?;
+            if !asked_for.contains(rule.name.as_str()) {
+                continue;
+            }
+            if let Some(below) = rule.below.as_deref() {
+                let holds = match holds.get(&Place(below)) {
+                    Some(known) => *known,
+                    None => {
+                        work.spend(below.len() / 64)?;
+                        let is_there = there.contains(below);
+                        holds.insert(Place(below), is_there);
+                        is_there
+                    }
+                };
+                if !holds {
+                    continue;
+                }
+            }
+            let spec = match rule.spec.as_deref() {
+                None => None,
+                Some(text) => Some(match places.get(&Place(text)) {
+                    Some(known) => *known,
+                    None => {
+                        work.spend(text.len() / 64)?;
+                        let next = texts.len();
+                        let n = *texts.entry(text).or_insert(next);
+                        places.insert(Place(text), n);
+                        n
+                    }
+                }),
+            };
+            if seen.insert((&rule.name, spec, rule.for_all)) {
+                out.by_name.entry(&rule.name).or_default().push(rule);
+            }
+        }
+        Ok(out)
+    }
+
     /// What the dependencies of all entries say: of the packages that were
     /// not read, and of the overrides.
-    fn edges(&mut self, overrides: &'t [Override]) -> StartsState {
+    fn edges(&mut self, rest: Rest<'t>) -> StartsState {
         let mut state = StartsState::Read;
         let is_own = |n: u32| self.members.contains_key(&n);
         for (n, e) in self.graph.entries.iter().enumerate() {
@@ -299,19 +410,11 @@ impl<'t, 'b> Join<'t, 'b> {
                 state = NOT_COMPARED;
             }
         }
-        let mut by_name: HashMap<&str, Vec<&Override>> = HashMap::new();
-        let mut asked_for: HashSet<&str> = HashSet::new();
-        asked_for.extend(self.beside.asked.iter().map(|a| a.name));
-        for rule in overrides {
-            let holds = |name: &String| {
-                asked_for.contains(name.as_str())
-                    || self.members.values().any(|p| p.name == Some(name))
-            };
-            // Below a package that is not there it says nothing.
-            if rule.below.as_ref().is_none_or(holds) {
-                by_name.entry(&rule.name).or_default().push(rule);
-            }
+        // Of its own packages the manifests say it: see [`listed`].
+        if self.beside.without_peer.iter().any(|n| !is_own(*n)) {
+            state = state.first(NO_PEER);
         }
+        let mut rules = self.rules(rest);
         // Another dependency of the same name decides for a peer.
         let mut decided: HashSet<(u32, &str)> = HashSet::new();
         for a in &self.beside.asked {
@@ -335,25 +438,26 @@ impl<'t, 'b> Join<'t, 'b> {
                     state = state.first(NOT_COMPARED);
                 }
             }
-            let rules = by_name.get(a.name).map_or(&[][..], Vec::as_slice);
-            if rules.len() > self.caps.candidates {
+            let is_local = parent.source == EntrySource::Local;
+            let by_rules = rules.as_mut().map(|rules| {
+                let is_new = rules.asked.insert((a.name, a.child, is_local));
+                let of = rules.by_name.get(a.name).map_or(&[][..], Vec::as_slice);
+                if of.len() > self.caps.candidates {
+                    return Err(UsedUp);
+                }
+                if is_new {
+                    let mut work = rest.work.borrow_mut();
+                    for rule in of {
+                        work.spend(steps_of(rule))?;
+                        state = state.first(under(rule, a.name, child, is_local, &mut self.ranges));
+                    }
+                }
+                Ok(!of.is_empty())
+            });
+            let Ok(Ok(has_rules)) = by_rules else {
                 state = state.first(NOT_COMPARED);
                 continue;
-            }
-            for rule in rules {
-                let fit = match &rule.spec {
-                    // Another package in its place. npm does not always find
-                    // it again when it reads the lockfile.
-                    Some(spec) if spec.trim().starts_with("npm:") => Fit::Unknown,
-                    None => Fit::Unknown,
-                    Some(spec) => fit(a.name, spec, child, &mut self.ranges),
-                };
-                state = state.first(match fit {
-                    Fit::Inside => StartsState::Read,
-                    Fit::Outside if rule.for_all && parent.source != EntrySource::Local => STALE,
-                    _ => NOT_COMPARED,
-                });
-            }
+            };
             if a.bundled || child.source != EntrySource::Registry {
                 continue;
             }
@@ -366,7 +470,7 @@ impl<'t, 'b> Join<'t, 'b> {
                 // It can be told to leave peers alone.
                 EdgeKind::Peer | EdgeKind::OptionalPeer => NOT_COMPARED,
                 // An override that is gone put it there.
-                _ if rules.is_empty() => STALE,
+                _ if !has_rules => STALE,
                 // npm does not apply them again to the packages of the
                 // repository.
                 _ if parent.source == EntrySource::Local => NOT_COMPARED,
@@ -374,6 +478,43 @@ impl<'t, 'b> Join<'t, 'b> {
             });
         }
         state
+    }
+}
+
+/// The overrides that say something of what the lockfile holds.
+struct Rules<'t> {
+    /// By the name that is asked for, each once.
+    by_name: HashMap<&'t str, Vec<&'t Override>>,
+    /// What was held to its rules: the name, the entry it leads to, and
+    /// whether a package of the repository asks. Whoever else asks the same
+    /// gets the same answer.
+    asked: HashSet<(&'t str, u32, bool)>,
+}
+
+/// The steps for holding an entry to a rule: a long text takes more.
+fn steps_of(rule: &Override) -> usize {
+    1 + rule.spec.as_deref().map_or(0, str::len) / 64
+}
+
+/// What a rule says of an entry that was taken for a name.
+fn under<'t>(
+    rule: &'t Override,
+    name: &str,
+    child: &'t LockEntry,
+    is_local: bool,
+    ranges: &mut Ranges<'t>,
+) -> StartsState {
+    let fit = match rule.spec.as_deref() {
+        // Another package in its place. npm does not always find it again
+        // when it reads the lockfile.
+        Some(spec) if spec.trim().starts_with("npm:") => Fit::Unknown,
+        None => Fit::Unknown,
+        Some(spec) => fit(name, spec, child, ranges),
+    };
+    match fit {
+        Fit::Inside => StartsState::Read,
+        Fit::Outside if rule.for_all && !is_local => STALE,
+        _ => NOT_COMPARED,
     }
 }
 
@@ -529,16 +670,14 @@ fn listed<'t>(
             // The same text: whatever npm took for it then, it takes now.
             Some(_) if *locked == d.spec => StartsState::Read,
             Some((_, e)) => moved(d, e, ranges),
-            // npm installs nothing for a folder outside the project.
-            None if is_outside && *locked == d.spec => StartsState::Read,
+            None if d.optional_peer && *locked == d.spec => StartsState::Read,
             // npm may have been told not to install peers. But one that was
             // left out as optional and no longer is one was not.
-            None if d.kind == EdgeKind::Peer
-                && *locked == d.spec
-                && (d.optional_peer || !was_optional(d.name)) =>
-            {
-                StartsState::Read
+            None if d.kind == EdgeKind::Peer && *locked == d.spec && !was_optional(d.name) => {
+                NO_PEER
             }
+            // npm installs nothing for a folder outside the project.
+            None if is_outside && *locked == d.spec => StartsState::Read,
             None => STALE,
         };
         out.state = out.state.first(state);
@@ -623,7 +762,7 @@ fn nested<'t>(
 ) {
     let decided = Decided::of(m);
     for d in &m.declared {
-        if d.optional_peer || decided.elsewhere(d) {
+        if decided.elsewhere(d) {
             continue;
         }
         // The file is about the project in its folder and no other one.
@@ -635,9 +774,12 @@ fn nested<'t>(
         let n = match landing {
             Landing::At(Slot::Entry(n)) => n,
             Landing::At(_) | Landing::Nowhere => {
+                if d.optional_peer {
+                    continue;
+                }
                 out.state = out.state.first(match d.kind {
                     // npm of that time installs none, a later one does.
-                    EdgeKind::Peer => NOT_COMPARED,
+                    EdgeKind::Peer => NO_PEER,
                     _ => STALE,
                 });
                 continue;
@@ -647,16 +789,23 @@ fn nested<'t>(
                 continue;
             }
         };
-        out.starts.push(LockStart {
-            entry: n,
-            kind: StartKind::Direct(d.kind),
-        });
+        if !d.optional_peer {
+            out.starts.push(LockStart {
+                entry: n,
+                kind: StartKind::Direct(d.kind),
+            });
+        }
         let written = beside.written.as_ref().and_then(|w| w.get(n as usize));
         let state = match (graph.entries.get(n as usize), written) {
             (Some(e), Some((version, from))) => installed(d, e, version, *from, ranges),
             _ => NOT_COMPARED,
         };
-        out.state = out.state.first(state);
+        out.state = out.state.first(match state {
+            // Another package brought it in. npm looks for one that fits
+            // both, unless it is told to leave peers alone.
+            STALE if d.optional_peer => NOT_COMPARED,
+            state => state,
+        });
     }
 }
 

@@ -56,6 +56,10 @@ struct Beside<'t> {
     own: HashMap<Folder, Own<'t>>,
     /// Every dependency that has a target, with the text that asks for it.
     asked: Vec<Asked<'t>>,
+    /// The entries that state a peer which has to be there, and no folder has
+    /// it. A lockfile has none if npm was told to leave peers out. Version 1
+    /// does not state peers.
+    without_peer: HashSet<u32>,
     /// For version 1, `version` and `from` of each entry as written.
     /// `None` for the later versions.
     written: Option<Vec<(&'t str, Option<&'t str>)>>,
@@ -141,6 +145,7 @@ fn read_document<'t>(
             places: Places::new(),
             own: HashMap::new(),
             asked: Vec::new(),
+            without_peer: HashSet::new(),
             written: (version == "1").then(Vec::new),
         },
         resolved: Vec::new(),
@@ -608,7 +613,9 @@ impl<'t> Reader<'t, '_> {
         self.beside.places.finish();
         let names: HashSet<String> = self.draft.entries.iter().map(|e| e.name.clone()).collect();
         let mut over_cap = false;
-        for s in std::mem::take(&mut self.stated) {
+        let mut peers: Vec<(u32, &str)> = Vec::new();
+        let stated = std::mem::take(&mut self.stated);
+        for s in &stated {
             let landing = if over_cap {
                 // No edges any more, but a package that the file lacks is
                 // missing from the entries too, and shows without a walk.
@@ -647,6 +654,8 @@ impl<'t> Reader<'t, '_> {
             );
             if over_cap {
                 self.draft.losses.lose_edges(LockReason::EdgeCap);
+            } else if s.kind == EdgeKind::Peer && landing == Landing::Nowhere {
+                peers.push((s.parent, s.name));
             }
             if may_be_absent || !matches!(landing, Landing::Nowhere | Landing::OutOfLookups) {
                 continue;
@@ -659,6 +668,14 @@ impl<'t> Reader<'t, '_> {
                 self.draft.losses.lose_entries(LockReason::Dangling);
             }
         }
+        // Another dependency of the same name decides for a peer.
+        let mut peers: HashSet<(u32, &str)> = peers.into_iter().collect();
+        if !peers.is_empty() {
+            for s in stated.iter().filter(|s| s.kind != EdgeKind::Peer) {
+                peers.remove(&(s.parent, s.name));
+            }
+        }
+        self.beside.without_peer = peers.into_iter().map(|(parent, _)| parent).collect();
     }
 
     fn dangling(&mut self) {

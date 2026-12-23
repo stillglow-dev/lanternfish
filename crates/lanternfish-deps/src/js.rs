@@ -34,6 +34,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 use serde_json::Value;
 
@@ -487,7 +488,7 @@ impl<'a> Extractor<'a> {
             .collect();
         let mut overrides = Vec::new();
         if let Some(rules) = v.get("overrides") {
-            read_overrides(rules, None, &v, &mut overrides);
+            read_overrides(rules, None, &v, &mut HashMap::new(), &mut overrides);
         }
         Some(Pkg {
             overrides,
@@ -1106,6 +1107,7 @@ impl<'a> Extractor<'a> {
                     let rest = npm_join::Rest {
                         overrides: root.map_or(&[], |p| &p.overrides),
                         members_known: members_known && root.is_some(),
+                        work: &left,
                     };
                     let other = |rel: &str| {
                         let folder = join_rel(dir, rel)?;
@@ -1549,11 +1551,13 @@ fn choose_lock<'l>(
 }
 
 /// The rules of `overrides`, those within others included. `below`: the name
-/// that these stand under. Nested as deep as the file, which is capped.
-fn read_overrides(
-    rules: &Value,
-    below: Option<&str>,
-    manifest: &Value,
+/// that these stand under. `own`: what the project asks for itself, by name.
+/// Nested as deep as the file, which is capped.
+fn read_overrides<'v>(
+    rules: &'v Value,
+    below: Option<&Rc<str>>,
+    manifest: &'v Value,
+    own: &mut HashMap<&'v str, Option<Rc<str>>>,
     out: &mut Vec<npm_join::Override>,
 ) {
     let Value::Object(rules) = rules else {
@@ -1566,18 +1570,27 @@ fn read_overrides(
         let at = key.get(1..).and_then(|k| k.find('@')).map(|at| at + 1);
         let name = at.map_or(key.as_str(), |at| &key[..at]);
         // `$name` is what the project itself asks for under that name.
-        let spec = |v: &Value| match v {
+        let mut spec = |v: &'v Value| match v {
             Value::String(s) => match s.strip_prefix('$') {
-                None => Some(s.clone()),
-                Some(name) => SECTIONS
-                    .iter()
-                    .find_map(|(section, _)| manifest.get(section)?.get(name)?.as_str())
-                    .map(str::to_string),
+                None => Some(Rc::from(s.as_str())),
+                // The text can be long, and many can name it.
+                Some(name) => {
+                    let find = || {
+                        SECTIONS
+                            .iter()
+                            .find_map(|(section, _)| manifest.get(section)?.get(name)?.as_str())
+                            .map(Rc::from)
+                    };
+                    own.entry(name).or_insert_with(find).clone()
+                }
             },
             _ => None,
         };
         let (spec, says) = match value {
-            Value::Object(inner) => (inner.get(".").and_then(spec), inner.contains_key(".")),
+            Value::Object(inner) => {
+                let own = inner.get(".");
+                (own.and_then(&mut spec), own.is_some())
+            }
             other => (spec(other), true),
         };
         if says {
@@ -1585,10 +1598,12 @@ fn read_overrides(
                 name: name.to_string(),
                 spec,
                 for_all: below.is_none() && at.is_none(),
-                below: below.map(str::to_string),
+                below: below.cloned(),
             });
         }
-        read_overrides(value, Some(name), manifest, out);
+        if value.is_object() {
+            read_overrides(value, Some(&Rc::from(name)), manifest, own, out);
+        }
     }
 }
 
@@ -2832,6 +2847,49 @@ mod tests {
             dep(&out, "", "left-pad", DepSource::Declared).target,
             Resolution::Pending
         );
+    }
+
+    /// pnpm does not read `workspaces`: a member of its workspace stays one,
+    /// also below another member that has that field.
+    #[test]
+    fn a_pnpm_workspace_is_looked_for_first() {
+        let files = [
+            ("package.json", r#"{"name": "mono"}"#),
+            ("p/a/package.json", r#"{"name": "a", "workspaces": ["b"]}"#),
+            ("p/a/b/package.json", r#"{"name": "b"}"#),
+            ("pnpm-workspace.yaml", "packages:\n  - \"p/**\"\n"),
+        ];
+        let parent = |files: &[(&str, &str)]| {
+            let out = run(files);
+            let parent = module(&out, "p/a/b").1.parent;
+            parent.map(|m| out.modules[m.0 as usize].path.clone())
+        };
+        assert_eq!(parent(&files).as_deref(), Some(""));
+        assert_eq!(parent(&files[..3]).as_deref(), Some("p/a"));
+    }
+
+    /// The tool installs a workspace from its root, so a lockfile that a
+    /// member still has says nothing.
+    #[test]
+    fn the_lockfile_of_the_root_comes_before_one_of_a_member() {
+        let lock = |version: &str| {
+            format!(
+                r#"{{"lockfileVersion": 3, "packages": {{"": {{}},
+                    "node_modules/a": {{"version": "{version}"}}}}}}"#
+            )
+        };
+        let (root, own) = (lock("1.1.0"), lock("1.0.0"));
+        let out = run(&[
+            ("package.json", r#"{"name": "mono", "workspaces": ["m"]}"#),
+            ("package-lock.json", &root),
+            (
+                "m/package.json",
+                r#"{"name": "m", "dependencies": {"a": "^1.0.0"}}"#,
+            ),
+            ("m/package-lock.json", &own),
+        ]);
+        let locked = dep(&out, "m", "a", DepSource::Locked);
+        assert_eq!(locked.locked_version.as_deref(), Some("1.1.0"));
     }
 
     #[test]
