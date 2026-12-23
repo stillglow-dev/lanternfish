@@ -473,7 +473,12 @@ gets() { grep -c "^GET /$1/" "$SRVLOG" || true; }
 # make its socket in TMPDIR): docker goes on waiting, and the child builds
 # and loads; a TERM to the child stops it. FD_PLUGIN=orphan: docker dies
 # of a TERM, and the child ignores it, builds and loads after docker died
-# (FD_STATE/plugin holds the child's process id). FD_STEPS_FIRST=1 has
+# (FD_STATE/plugin holds the child's process id, FD_STATE/plugin.docker
+# docker's). FD_PLUGIN=lost: the same, but docker takes a second to die of
+# the TERM, and ps does not show the build as its child: what the installer
+# sees when docker dies just as it looks. FD_BUILD_WAIT=1 has the build make
+# FD_STATE/waiting, its output written, and wait until FD_STATE/go is there
+# (2 minutes at most). FD_STEPS_FIRST=1 has
 # the classic build make its steps first, then wait FD_BUILD_SLEEP.
 # Every call is logged to FD_LOG.
 cat >"$TMP/fakebin/docker" <<'EOF'
@@ -658,6 +663,11 @@ case "$*" in
     ls -A1 "$src" ;;
   "buildx build "* | "build "*)
     if [ "$1" = buildx ] && [ -z "${FD_IN_PLUGIN:-}" ]; then
+      if [ "${FD_PLUGIN:-}" = lost ]; then
+        trap 'sleep 1; exit 143' TERM
+        (FD_IN_PLUGIN=1 FD_DOCKER=$$ "$0" "$@" &)
+        while :; do sleep 1; done
+      fi
       [ "${FD_PLUGIN:-}" = orphan ] || trap ':' TERM HUP
       FD_IN_PLUGIN=1 "$0" "$@" &
       k=$!
@@ -665,8 +675,9 @@ case "$*" in
       while kill -0 "$k" 2>/dev/null; do wait "$k" && r=0 || r=$?; done
       exit "$r"
     fi
-    if [ -n "${FD_IN_PLUGIN:-}" ] && [ "${FD_PLUGIN:-}" = orphan ]; then
+    if [ -n "${FD_IN_PLUGIN:-}" ] && { [ "${FD_PLUGIN:-}" = orphan ] || [ "${FD_PLUGIN:-}" = lost ]; }; then
       trap '' TERM HUP INT
+      echo "${FD_DOCKER:-$PPID}" >"$S/plugin.docker"
       echo "$$" >"$S/plugin"
     fi
     bx=0; [ "$1" != buildx ] || bx=1
@@ -689,7 +700,7 @@ case "$*" in
       echo "bxcfg ${BUILDX_CONFIG-unset}"
       echo "env DOCKER_DEFAULT_PLATFORM=${DOCKER_DEFAULT_PLATFORM-unset} BUILDX_BUILDER=${BUILDX_BUILDER-unset} DOCKER_BUILDKIT=${DOCKER_BUILDKIT-unset}"
       echo "path $PATH"
-      echo "envnames $(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | grep -vxE 'PWD|OLDPWD|SHLVL|_|FD_IN_PLUGIN' | sort | tr '\n' ' ')"
+      echo "envnames $(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p' | grep -vxE 'PWD|OLDPWD|SHLVL|_|FD_IN_PLUGIN|FD_DOCKER' | sort | tr '\n' ' ')"
       ls -ln "$ctx" | awk 'NR > 1 { print "ctx " substr($1, 1, 10) " " $NF }' | sort
     } >"$S/build"
     echo "#1 [internal] load build definition from Dockerfile"
@@ -697,6 +708,9 @@ case "$*" in
     echo "#6 [2/5] RUN apt-get update  && apt-get install -y git ca-certificates tini  && git --version | awk '{ print \"lanternfish: git is missing or older than 2.46, the minimum of lanternfish-daemon (MIN_GIT)\" }'"
     [ -z "${FD_BUILD_CR:-}" ] || printf 'step one\r\nprogress 10%%\rprogress 50%%\n\033[1mbold\n'
     [ -z "${FD_BUILD_SLEEP:-}" ] || [ "${FD_STEPS_FIRST:-0}" = 1 ] || sleep "$FD_BUILD_SLEEP"
+    [ "${FD_BUILD_WAIT:-0}" != 1 ] || : >"$S/waiting"
+    i=0
+    while [ "${FD_BUILD_WAIT:-0}" = 1 ] && [ ! -e "$S/go" ] && [ "$i" -lt 1200 ]; do sleep 0.1; i=$((i + 1)); done
     if [ "${FD_TAG_DURING_BUILD:-0}" = 1 ]; then
       o=$(hexof other); echo "linux|arm64|10001:10001|0.2.0|other|1765000000|2025-12-06T05:46:40Z|$LABELS" >"$S/ids/$o"
       echo "sha256:$o" >"$(tagf "lanternfish/daemon:$(sed -n 's/^ARG LF_VERSION=//p' "$ctx/Dockerfile")")"
@@ -2036,22 +2050,53 @@ b"
   truth "[$SH] ... within seconds of the second INT (took $((SECONDS - t0)) s)" "$([ "$((SECONDS - t0))" -lt 10 ]; echo $?)"
   kill -KILL "$(cat "$(E)/plugin")" 2>/dev/null || true
   # docker dies with its process group during a buildx build, the child
-  # goes on unseen: its end is not known, and the temporary name is named
-  newhome; fdenv FD_BUILD_SLEEP=6 FD_PLUGIN=orphan; : >"$TMP/docker.log"
-  set -m
+  # goes on unseen: its end is not known, and the temporary name is named.
+  # The build loads its image only once the installer has ended. orphan:
+  # docker is gone before the installer looks for it (which is held until
+  # then); lost: docker is still there then, and dies while it looks.
+  for pl in orphan lost; do
+    newhome; fdenv FD_BUILD_WAIT=1 FD_PLUGIN="$pl"; : >"$TMP/docker.log"
+    set -m
+    (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
+      CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/good.sh" --try "$REPOS" --port "$FREE" \
+      >"$TMP/int.out" 2>&1 </dev/null) &
+    n=$!
+    set +m
+    for _ in $(seq 1 600); do [ -e "$(E)/waiting" ] && break; sleep 0.1; done
+    if [ "$pl" = orphan ]; then
+      kill -STOP "$n" 2>/dev/null || true
+      kill -TERM -- "-$n" 2>/dev/null || true
+      dk="$(cat "$(E)/plugin.docker" 2>/dev/null)" || dk=''
+      for _ in $(seq 1 600); do [ -n "$dk" ] && kill -0 "$dk" 2>/dev/null || break; sleep 0.1; done
+      kill -CONT "$n" 2>/dev/null || true
+    else
+      kill -TERM -- "-$n" 2>/dev/null || true
+    fi
+    wait "$n" && rc=0 || rc=$?
+    check "[$SH] TERM to the group, buildx's child outlives docker ($pl): the temporary name and its removal named" 143 "$rc" "$(cat "$TMP/int.out")" \
+      "may still load its image under the temporary name $TRYTAG: docker image ls shows it, docker image rm $TRYTAG removes it"
+    : >"$(E)/go"
+    for _ in $(seq 1 600); do ls "$(E)/tags" | grep -q -- '-try\.' && break; sleep 0.1; done
+    truth "[$SH] ... (and it did load: the message was true)" "$(ls "$(E)/tags" | grep -q -- '-try\.'; echo $?)"
+  done
+  # TERM to the installer alone just before the build's docker notes its
+  # process id: that docker must not start once the installer has looked for
+  # it, for nothing would stop it, and nobody would name its image. Two waits
+  # planted in a copy of the script hold both at that moment.
+  sed -e 's|if \[ -n "$1" \]; then echo "$$" >"$1"|if [ -n "$1" ]; then case " $* " in *" buildx build "*) : >"$HOME/starting"; while [ ! -e "$HOME/looked" ]; do sleep 0.1; done ;; esac; echo "$$" >"$1"|' \
+    -e 's|^  lf_stop_bg$|  lf_stop_bg; : >"$HOME/looked"; sleep 2|' "$TMP/s/good.sh" >"$TMP/s/early.sh"
+  truth "[$SH] the two waits are planted" "$([ "$(diff "$TMP/s/good.sh" "$TMP/s/early.sh" | grep -c '^>')" = 2 ]; echo $?)"
+  newhome; fdenv FD_PLUGIN=orphan; : >"$TMP/docker.log"
   (cd "$TMP/cwd" && exec "${DFL[@]}" env -i HOME="$H" PATH="$TPATH" TMPDIR="$TMP/t" LC_ALL=C \
-    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/good.sh" --try "$REPOS" --port "$FREE" \
+    CURL_CA_BUNDLE="$TMP/ca/cert.pem" FD_LOG="$TMP/docker.log" FD_STATE="$TMP/engine/$HN" $SH "$TMP/s/early.sh" --try "$REPOS" --port "$FREE" \
     >"$TMP/int.out" 2>&1 </dev/null) &
   n=$!
-  set +m
-  for _ in $(seq 1 150); do [ -s "$(E)/plugin" ] && break; sleep 0.1; done
-  sleep 0.3
-  kill -TERM -- "-$n" 2>/dev/null || true
+  for _ in $(seq 1 600); do [ -e "$H/starting" ] && break; sleep 0.1; done
+  kill -TERM "$n" 2>/dev/null || true
   wait "$n" && rc=0 || rc=$?
-  check "[$SH] TERM to the group, buildx's child outlives docker: the temporary name and its removal named" 143 "$rc" "$(cat "$TMP/int.out")" \
-    "may still load its image under the temporary name $TRYTAG: docker image ls shows it, docker image rm $TRYTAG removes it"
-  for _ in $(seq 1 100); do ls "$(E)/tags" | grep -q -- '-try\.' && break; sleep 0.1; done
-  truth "[$SH] ... (and it did load: the message was true)" "$(ls "$(E)/tags" | grep -q -- '-try\.'; echo $?)"
+  check "[$SH] TERM to the installer alone just before its build's docker starts: exit 143, and the message" 143 "$rc" "$(cat "$TMP/int.out")" \
+    "interrupted (TERM): nothing was installed and nothing was started"
+  truth "[$SH] ... that docker does not start any more, no image left" "$([ -e "$H/looked" ] && [ "$(builds)" = 0 ] && nobuilt; echo $?)"
   # a signal to the installer alone during the check of DIR, after the
   # pull (which left its status): the check's docker is stopped and waited for
   newhome; fdenv FD_RUN_SLEEP=30; : >"$TMP/docker.log"

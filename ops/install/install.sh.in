@@ -1563,24 +1563,28 @@ lf_dk_bg() {
 # image after docker was told to stop); never to another process. The
 # wait ends when they have all ended, after 60 s, or at a second signal
 # to the script's process group (a second Ctrl-C). lf_bg_left=1 when they
-# had not ended.
+# had not ended, or when that is not known (lf_bg_lost).
 lf_stop_bg() {
   lf_bg_left=0
-  [ -n "${lf_tmp:-}" ] && [ -s "$lf_tmp/bg.pid" ] && [ ! -e "$lf_tmp/bg.rc" ] || return 0
-  lf_p=$(sed -n '1p' "$lf_tmp/bg.pid")
+  [ -n "${lf_tmp:-}" ] && [ -d "$lf_tmp" ] || return 0
+  # docker starts only once its process id is noted: a directory in that
+  # place keeps one that has not started yet from starting.
+  ! mkdir "$lf_tmp/bg.pid" 2>/dev/null || return 0
+  lf_w=0
+  while [ ! -s "$lf_tmp/bg.pid" ] && [ "$lf_w" -lt 3 ]; do sleep 1; lf_w=$((lf_w + 1)); done
+  lf_p=$(sed -n '1p' "$lf_tmp/bg.pid" 2>/dev/null)
   case "$lf_p" in
-    '' | *[!0-9]*) return 0 ;;
+    '' | *[!0-9]*) lf_p='' ;;
   esac
-  if ! kill -0 "$lf_p" 2>/dev/null; then
-    # docker ended without noting its status (a signal to the process
-    # group): buildx, its child, may go on, and can no longer be found
-    # (it lost docker as its parent). Its end is not known.
-    [ "${lf_in_build:-0}" != 1 ] || [ "${lf_builder:-}" != buildx ] || lf_bg_left=1
+  if [ -z "$lf_p" ] || [ -e "$lf_tmp/bg.rc" ] || ! kill -0 "$lf_p" 2>/dev/null; then
+    lf_bg_lost
     return 0
   fi
   # Its children, listed before docker is stopped (they lose it as their
-  # parent when it ends).
-  lf_ps=$(ps -A -o pid= -o ppid= 2>/dev/null | awk -v p="$lf_p" '$2 == p && $1 ~ /^[0-9]+$/ { print $1 }')
+  # parent when it ends), and whether the build is one of them.
+  lf_pt=$(ps -A -ww -o pid= -o ppid= -o args= 2>/dev/null) || lf_pt=$(ps -A -o pid= -o ppid= -o args= 2>/dev/null)
+  lf_ps=$(printf '%s\n' "$lf_pt" | awk -v p="$lf_p" '$2 == p && $1 ~ /^[0-9]+$/ { print $1 }')
+  lf_seen=$(printf '%s\n' "$lf_pt" | awk -v p="$lf_p" '$2 == p && / buildx build / { print $1 }')
   kill -TERM $lf_ps "$lf_p" 2>/dev/null || :
   lf_say "stopping docker (process $lf_p${lf_ps:+ and its child processes $(echo $lf_ps)}) and waiting for it to end, for 60 s at most (a second Ctrl-C stops waiting)" >&2
   lf_hurry=0 lf_w=0
@@ -1597,6 +1601,18 @@ lf_stop_bg() {
     lf_w=$((lf_w + 1))
   done
   [ -z "${lf_up:-}" ] || lf_bg_left=1
+  # The build not seen: docker may have been dying already, its child lost.
+  [ -n "$lf_seen" ] || lf_bg_lost
+}
+
+# docker has ended. When a signal ended it (no status noted, as after a
+# signal to the process group, or one above 128), buildx, its child, may go
+# on, and can no longer be found (it lost docker as its parent): the
+# build's end is not known.
+lf_bg_lost() {
+  [ "${lf_in_build:-0}" = 1 ] && [ "${lf_builder:-}" = buildx ] || return 0
+  lf_brc=$(cat "$lf_tmp/bg.rc" 2>/dev/null) || lf_brc=''
+  [ "${lf_brc:-129}" -le 128 ] || lf_bg_left=1
 }
 
 lf_cleanup() {
