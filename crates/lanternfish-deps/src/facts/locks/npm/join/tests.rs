@@ -50,6 +50,7 @@ fn project(declared: Vec<Declared<'_>>) -> Manifest<'_> {
             in_full: true,
             bundles: false,
             declared,
+            only_bundled: Vec::new(),
         },
         in_force: true,
     }
@@ -1728,6 +1729,7 @@ fn a_member_counts_by_its_own_name() {
             in_full: true,
             bundles: false,
             declared: Vec::new(),
+            only_bundled: Vec::new(),
         };
         let mut ranges = Ranges::new(Ecosystem::Npm, 1, &LockCaps::DEFAULT);
         on_member(&asks, "^1.0.0", &entry, Some(&member), false, &mut ranges)
@@ -3423,4 +3425,290 @@ fn a_tag_in_a_version_1_file_is_held_to_where_a_package_is_from() {
     assert_eq!(of(r#""version":"1.0.0""#), NOT_COMPARED);
     let archive = r#""version":"https://host.example/b.tgz""#;
     assert_eq!(of(archive), V1_AGREES);
+}
+
+// ------------------------------- what the rows and the join both decide
+
+/// What the parser gives for these files, with these links in the tree.
+fn parsed(files: &[(&str, &str)], links: &[&str]) -> crate::parser::ParseOutput {
+    let id = crate::SnapshotId {
+        repo_id: "acme/app".into(),
+        ref_name: "refs/heads/main".into(),
+        commit: "c1".into(),
+    };
+    let files: Vec<SourceFile> = files
+        .iter()
+        .map(|(path, text)| SourceFile {
+            path: (*path).into(),
+            blob_oid: format!("b-{path}"),
+            kind: crate::parser::FileKind::Manifest,
+            bytes: text.as_bytes().to_vec(),
+        })
+        .collect();
+    let links: Vec<String> = links.iter().map(|l| (*l).to_string()).collect();
+    crate::EcosystemParser::parse(
+        &crate::js::JsParser,
+        &crate::ParseInput {
+            snapshot: &id,
+            files: &files,
+            unread: &[],
+            gitlinks: &[],
+            symlinks: &links,
+            superproject_url: "https://example.test/x.git",
+            limits: &Limits::DEFAULT,
+        },
+    )
+}
+
+/// npm 6 installs a package that only `bundleDependencies` names, and later
+/// versions, which write version 2 and 3, do not. It has a row either way.
+#[test]
+fn a_package_that_is_only_bundled_counts_for_version_1() {
+    let both = r#"{"dependencies":{"b":"1"},"bundleDependencies":["a"]}"#;
+    let alone = r#"{"bundleDependencies":["a"]}"#;
+    let (a, b) = (r#""a":{"version":"1.2.0"}"#, r#""b":{"version":"1.0.0"}"#);
+    let in_v3 = |own: &str| {
+        let own = format!(r#""":{own}"#);
+        v3(&[&own, r#""node_modules/b":{"version":"1.0.0"}"#])
+    };
+    assert_eq!(pair(both, &in_v3(both)).state("package.json"), "read");
+    let none = v3(&[&format!(r#""":{alone}"#)]);
+    assert_eq!(pair(alone, &none).state("package.json"), "read");
+    let overridden =
+        r#"{"dependencies":{"b":"1"},"bundleDependencies":["a"],"overrides":{"a":"1.1.0"}}"#;
+    assert_eq!(pair(overridden, &in_v3(both)).state("package.json"), "read");
+    assert_eq!(pair(both, &v1(&[a, b])).state("package.json"), V1_AGREES);
+    assert_eq!(pair(both, &v1(&[b])).state("package.json"), STALE);
+    assert_eq!(pair(alone, &v1(&[])).state("package.json"), STALE);
+    let rows = parsed(&[("package.json", both)], &[]).dependencies;
+    assert!(rows.iter().any(|d| d.coordinate.name == "a"));
+}
+
+/// The package that a specifier gives is the one of the row, and the one
+/// that the lockfile has to have.
+#[test]
+fn an_alias_is_the_same_package_in_the_row_and_in_the_lockfile() {
+    for (spec, name, state) in [
+        ("npm:real@^1.0.0", "real", "read"),
+        ("npm:real", "real", "read"),
+        ("npm:real@", "real", "read"),
+        (" npm:real@1.x ", "real", "read"),
+        ("npm:@s/other@1", "@s/other", STALE),
+        ("npm:other", "other", STALE),
+        // What npm refuses.
+        ("npm:^1.0.0", "x", STALE),
+        ("npm:real@npm:other@1", "x", STALE),
+        ("npm:real@github:o/r", "x", STALE),
+    ] {
+        let manifest = format!(r#"{{"dependencies":{{"x":"{spec}"}}}}"#);
+        for (lock, state) in [
+            (
+                v3(&[
+                    r#""":{"dependencies":{"x":"npm:real@1.2.0"}}"#,
+                    r#""node_modules/x":{"name":"real","version":"1.2.0"}"#,
+                ]),
+                state,
+            ),
+            (
+                v1(&[r#""x":{"version":"npm:real@1.2.0"}"#]),
+                match (state, name) {
+                    ("read", _) => V1_AGREES,
+                    (_, "x") => NOT_COMPARED,
+                    _ => STALE,
+                },
+            ),
+        ] {
+            let files = [
+                ("package.json", manifest.as_str()),
+                ("package-lock.json", lock.as_str()),
+            ];
+            assert_eq!(join(&files).state("package.json"), state, "{spec}");
+            let mut rows = parsed(&files, &[]).dependencies;
+            // A locked row has the name of the entry.
+            rows.retain(|d| d.locked_version.is_none());
+            assert!(!rows.is_empty(), "{spec}");
+            assert!(rows.iter().all(|d| d.coordinate.name == name), "{spec}");
+        }
+    }
+}
+
+/// An override that puts another package in the place of one is noted, and
+/// the join does not take the lockfile for read. One of a version does
+/// neither. Both sides read the key and `$name` alike.
+#[test]
+fn an_override_means_the_same_for_the_note_and_for_the_lockfile() {
+    let run = |rules: &str, name: &str| {
+        let root = format!(
+            r#"{{"dependencies":{{"b":"1","w":"^1.0.0","y":"npm:real@1"}},"overrides":{{{rules}}}}}"#
+        );
+        let lock = v3(&[
+            r#""":{"dependencies":{"b":"1","w":"^1.0.0","y":"npm:real@1"}}"#,
+            &format!(r#""node_modules/a":{{"name":"{name}","version":"1.2.0"}}"#),
+            r#""node_modules/b":{"version":"1.0.0","dependencies":{"a":"^1.0.0"}}"#,
+            r#""node_modules/w":{"version":"1.0.0"}"#,
+            r#""node_modules/y":{"name":"real","version":"1.2.0"}"#,
+        ]);
+        let files = [
+            ("package.json", root.as_str()),
+            ("package-lock.json", lock.as_str()),
+        ];
+        let notes = parsed(&files, &[]).diagnostics;
+        let elsewhere = crate::model::not_in_full::ELSEWHERE;
+        let noted = notes.iter().any(|d| d.message == elsewhere);
+        (noted, join(&files).state("package.json"))
+    };
+    let same = (false, "read".to_string());
+    let other = (true, NOT_COMPARED.to_string());
+    for rules in [
+        r#""a":"1.2.0""#,
+        r#""a":"^1.0.0""#,
+        r#""a":"$w""#,
+        r#""b":{"a":"1.2.0"}"#,
+        r#""a":{".":"1.2.0"}"#,
+        r#""a@1":"1.2.0""#,
+        r#""a@>=1":"1.2.0""#,
+        r#""a":"""#,
+    ] {
+        assert_eq!(run(rules, "a"), same, "{rules}");
+    }
+    for rules in [
+        r#""a":"npm:real@1.2.0""#,
+        r#""a":"npm:real""#,
+        r#""a":"$y""#,
+        r#""a":"$none""#,
+        r#""b":{"a":"npm:real@1"}"#,
+        r#""a":{".":"npm:real@1"}"#,
+        r#""a@>=1":"npm:real@1""#,
+        r#""a":"github:o/r""#,
+        r#""a":1"#,
+    ] {
+        assert_eq!(run(rules, "real"), other, "{rules}");
+    }
+}
+
+/// npm follows a link to a member. The package it leads to is not read as
+/// one, so what the lockfile should have of it is not known.
+#[test]
+fn a_member_that_is_a_link_leaves_the_lockfile_in_doubt() {
+    let run = |globs: &str, links: &[&str]| {
+        let root = format!(r#"{{"workspaces":[{globs}],"dependencies":{{"a":"1"}}}}"#);
+        let lock = v3(&[
+            r#""":{"dependencies":{"a":"1"}}"#,
+            r#""node_modules/a":{"version":"1.2.0"}"#,
+        ]);
+        let out = parsed(
+            &[("package.json", &root), ("package-lock.json", &lock)],
+            links,
+        );
+        assert_eq!(out.locks.len(), 1);
+        out.locks[0].modules[0].state
+    };
+    let read = StartsState::Read;
+    assert_eq!(run(r#""p/*""#, &[]), read);
+    assert_eq!(run(r#""p/*""#, &["docs/latest", "node_modules/x"]), read);
+    assert_eq!(run(r#""p/*""#, &["p/x"]), NOT_COMPARED_STATE);
+    assert_eq!(run(r#""p/x""#, &["p/x"]), NOT_COMPARED_STATE);
+    // Below a folder that is a link.
+    assert_eq!(run(r#""p/*""#, &["p"]), NOT_COMPARED_STATE);
+    assert_eq!(run(r#""p/x""#, &["p"]), NOT_COMPARED_STATE);
+    // Globs that are not compared with the link.
+    let many: Vec<String> = (0..70).map(|i| format!("\"q{i}/*\"")).collect();
+    assert_eq!(run(&many.join(","), &["p"]), NOT_COMPARED_STATE);
+    assert_eq!(run(&many.join(","), &[]), read);
+    // One that is not there at all is no member for npm.
+    assert_eq!(run(r#""p/x""#, &[]), read);
+}
+
+/// A name with `..` is the folder that it leads to, as for the note on a
+/// member that is missing.
+#[test]
+fn a_member_can_be_named_by_a_way_back() {
+    for globs in [r#""p/../x""#, r#""p/../x*""#, r#""./q/.././x/""#] {
+        let root = format!(r#"{{"workspaces":[{globs}]}}"#);
+        let x = r#"{"name":"x","dependencies":{"a":"1"}}"#;
+        let files = [("package.json", root.as_str()), ("x/package.json", x)];
+        let lock = v3(&[
+            &format!(r#""":{root}"#),
+            r#""x":{"dependencies":{"a":"1"}}"#,
+            r#""node_modules/x":{"resolved":"x","link":true}"#,
+            r#""node_modules/a":{"version":"1.2.0"}"#,
+        ]);
+        let all = [files[0], files[1], ("package-lock.json", &lock)];
+        assert_eq!(join(&all).state("x/package.json"), "read", "{globs}");
+        // A new member, which the lockfile does not have.
+        let old = v3(&[&format!(r#""":{root}"#)]);
+        let all = [files[0], files[1], ("package-lock.json", &old)];
+        assert_eq!(join(&all).state("x/package.json"), NO_ENTRY, "{globs}");
+        let notes = parsed(&all, &[]).diagnostics;
+        assert!(notes.is_empty(), "{globs}: {notes:?}");
+    }
+}
+
+/// `devEngines` can name another tool than the one of the lockfile. That
+/// lockfile is not in force then, and `npm:word`, which is a package for npm
+/// and can be a tag for yarn, is not certain.
+#[test]
+fn dev_engines_count_for_the_lockfile_and_for_an_alias() {
+    let run = |tools: &str| {
+        let root = format!(
+            r#"{{"devEngines":{{"packageManager":{tools}}},"dependencies":{{"x":"npm:real"}}}}"#
+        );
+        let lock = v3(&[
+            r#""":{"dependencies":{"x":"npm:real"}}"#,
+            r#""node_modules/x":{"name":"real","version":"1.2.0"}"#,
+        ]);
+        let files = [
+            ("package.json", root.as_str()),
+            ("package-lock.json", lock.as_str()),
+        ];
+        let notes = parsed(&files, &[]).diagnostics;
+        let entry = crate::model::not_in_full::ENTRY;
+        let noted = notes.iter().any(|d| d.message == entry);
+        (noted, join(&files).0.locks[0].modules.len())
+    };
+    assert_eq!(run(r#"{"name":"npm"}"#), (false, 1));
+    assert_eq!(run("[]"), (false, 1));
+    assert_eq!(run(r#"{"name":"yarn"}"#), (true, 0));
+    // It can be either.
+    assert_eq!(run(r#"[{"name":"yarn"},{"name":"npm"}]"#), (true, 1));
+}
+
+/// The locked row has the name and the version of the entry. That is another
+/// package than the one that is asked for if an override gave it, or if npm
+/// took an alias of the root for a member's dependency of that name.
+#[test]
+fn a_locked_row_has_the_name_of_the_entry() {
+    let run = |spec: &str, lock: &str| {
+        let root = format!(r#"{{"dependencies":{{"a":"{spec}"}}}}"#);
+        let files = [("package.json", root.as_str()), ("package-lock.json", lock)];
+        let rows = parsed(&files, &[]).dependencies;
+        let locked = rows.iter().filter(|d| d.locked_version.is_some());
+        let all: Vec<String> = locked
+            .map(|d| {
+                format!(
+                    "{} {}",
+                    d.coordinate.name,
+                    d.locked_version.as_ref().unwrap()
+                )
+            })
+            .collect();
+        assert_eq!(rows.len(), 1 + all.len());
+        all
+    };
+    let v3 = |entry: &str| {
+        v3(&[&format!(
+            r#""node_modules/a":{{{entry},"version":"1.2.0"}}"#
+        )])
+    };
+    let named = v3(r#""name":"real""#);
+    let plain = v3(r#""dev":true"#);
+    assert_eq!(run("^1.0.0", &named), ["real 1.2.0"]);
+    assert_eq!(run("npm:real@1", &named), ["real 1.2.0"]);
+    assert_eq!(run("npm:real@1", &plain), ["a 1.2.0"]);
+    assert_eq!(run("^1.0.0", &plain), ["a 1.2.0"]);
+    let old = v1(&[r#""a":{"version":"npm:@s/real@1.2.0"}"#]);
+    assert_eq!(run("npm:@s/real@1", &old), ["@s/real 1.2.0"]);
+    assert_eq!(run("^1.0.0", &old), ["@s/real 1.2.0"]);
+    let old = v1(&[r#""a":{"version":"1.2.0"}"#]);
+    assert_eq!(run("npm:real@1", &old), ["a 1.2.0"]);
 }

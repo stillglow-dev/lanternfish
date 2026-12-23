@@ -317,7 +317,7 @@ fn source_of(address: &str) -> EntrySource {
 }
 
 /// Name and version of `npm:<name>@<version>`, the target of an alias.
-fn alias(spec: &str) -> Option<(&str, &str)> {
+pub(crate) fn alias(spec: &str) -> Option<(&str, &str)> {
     let target = spec.strip_prefix("npm:")?;
     match target.rfind('@') {
         None | Some(0) => Some((target, "")),

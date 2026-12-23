@@ -22,7 +22,7 @@
 //!   `pnpm-workspace.yaml`, `.yarnrc.yml` or, for bun, the `package.json` of
 //!   the root. An entry that is an alias counts like one in `package.json`.
 //!   A bundled package that no section lists is a compile dependency on `*`,
-//!   as npm takes it. pnpm's `configDependencies` are build dependencies of
+//!   as npm up to version 6 takes it. pnpm's `configDependencies` are build dependencies of
 //!   the package beside `pnpm-workspace.yaml`.
 //! - **What is only noted**: overrides that put one package in the place of
 //!   another, package extensions of a package of this repository, yarn
@@ -127,6 +127,8 @@ struct Decl {
     raw_name: String,
     spec: String,
     line: Option<u32>,
+    /// Only `bundleDependencies` names it.
+    only_bundled: bool,
 }
 
 /// A declaration as the join with a lockfile takes it.
@@ -314,6 +316,9 @@ struct PnpmWorkspace {
 /// A locked entry: version (if any), whether it is a workspace link, line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Locked {
+    /// The package, if the entry says which one it is (npm). Without it, it
+    /// is the one that is declared.
+    name: Option<String>,
     version: Option<String>,
     link: bool,
     line: Option<u32>,
@@ -649,6 +654,7 @@ impl<'a> Extractor<'a> {
                             raw_name: raw_name.clone(),
                             spec,
                             line: lines.get(section, Some(raw_name)),
+                            only_bundled: false,
                         });
                     }
                 }
@@ -692,8 +698,8 @@ impl<'a> Extractor<'a> {
                 Value::Array(names) => !names.is_empty(),
                 _ => true,
             });
-        // npm takes a bundled package that is in no section as one more of the
-        // `dependencies`.
+        // npm up to version 6 takes a bundled package that is in no section as
+        // one more of the `dependencies`. Later versions do not install it.
         let bundled = ["bundleDependencies", "bundledDependencies"]
             .into_iter()
             .find(|k| v.get(k).is_some_and(|b| b.is_array()));
@@ -708,6 +714,7 @@ impl<'a> Extractor<'a> {
                         raw_name: name.to_string(),
                         spec: "*".into(),
                         line: lines.get(key, None),
+                        only_bundled: true,
                     });
                 }
             }
@@ -956,9 +963,12 @@ impl<'a> Extractor<'a> {
         let mut packages = HashMap::new();
         if let Some(Value::Object(m)) = v.get("packages") {
             for (key, entry) in m {
+                let folder = key.rsplit_once("node_modules/").map(|(_, name)| name);
+                let name = entry.get("name").and_then(Value::as_str).or(folder);
                 packages.insert(
                     key.clone(),
                     Locked {
+                        name: name.map(str::to_string),
                         version: entry
                             .get("version")
                             .and_then(Value::as_str)
@@ -974,9 +984,15 @@ impl<'a> Extractor<'a> {
             if let Some(Value::Object(m)) = v.get("dependencies") {
                 for (name, entry) in m {
                     let version = entry.get("version").and_then(Value::as_str);
+                    let alias = version.and_then(crate::facts::locks::npm::alias);
+                    let (package, version) = match alias {
+                        Some((package, version)) => (package, Some(version)),
+                        None => (name.as_str(), version),
+                    };
                     v1.insert(
                         name.clone(),
                         Locked {
+                            name: Some(package.to_string()),
                             link: version.is_some_and(|s| s.starts_with("file:")),
                             version: version.map(str::to_string),
                             line: lines.get("dependencies", Some(name)),
@@ -1031,6 +1047,7 @@ impl<'a> Extractor<'a> {
                         importers.insert(
                             (importer.to_string(), section.to_string(), name.clone()),
                             Locked {
+                                name: None,
                                 version: (!link).then(|| pnpm_version(raw, v5)),
                                 link,
                                 line: Some(entry.line),
@@ -1083,6 +1100,7 @@ impl<'a> Extractor<'a> {
                         descriptors.insert(
                             d.to_string(),
                             Locked {
+                                name: None,
                                 version: version.filter(|_| !link).map(str::to_string),
                                 link,
                                 line: Some(node.line),
@@ -1118,7 +1136,7 @@ impl<'a> Extractor<'a> {
             .enumerate()
             .map(|(i, p)| (p.dir.as_str(), i))
             .collect();
-        self.note_members(pkgs, workspaces, locks);
+        let linked = self.note_members(pkgs, workspaces, locks);
 
         // Each module's workspace root directory and parent module.
         let read: HashSet<usize> = pkgs.iter().map(|p| p.file).collect();
@@ -1215,7 +1233,17 @@ impl<'a> Extractor<'a> {
                     .iter()
                     .any(|l| matches!(l, Lock::Yarn { berry: true, .. })),
             };
+            // As [`other_tool_folders`] has it, `devEngines` can name another
+            // tool than the lockfile is from.
+            let other = root.is_some_and(|p| {
+                let engines = p.dev_engines.iter();
+                p.package_manager.is_none()
+                    && engines
+                        .into_iter()
+                        .any(|t| manager_named(&format!("{t}@")) != Some(of))
+            });
             let word = match of {
+                _ if other => Word::Unknown,
                 BuildSystem::Yarn if berry => Word::Tag,
                 _ if known || !locks.is_empty() => Word::Package,
                 _ => Word::Unknown,
@@ -1365,6 +1393,14 @@ impl<'a> Extractor<'a> {
                 }
                 let Some(version) = locked.version.clone() else {
                     continue;
+                };
+                // npm can have another package there than the one asked for:
+                // an override gives it, or an alias of the root has that name.
+                let name = locked.name.as_ref();
+                let there = name.map(|n| Coordinate::new(Ecosystem::Npm, n));
+                let (coordinate, target) = match there {
+                    Some(there) if there != coordinate => (there, Resolution::Pending),
+                    _ => (coordinate, target),
                 };
                 if self.admit(l.file()) {
                     if let Some(src) = self.src(l.file()) {
@@ -1539,7 +1575,7 @@ impl<'a> Extractor<'a> {
                     .map_or(of, Workspace::Unknown)
             })
             .collect();
-        self.join_locks(pkgs, &ws_root, &searched, &found);
+        self.join_locks(pkgs, &ws_root, &searched, &found, &linked);
     }
 
     /// Say at a workspace that its globs were not compared with every
@@ -1579,12 +1615,16 @@ impl<'a> Extractor<'a> {
     /// The lockfile in force is the one [`choose_lock`] takes, but here a
     /// file that could not be read counts too. The tool uses it all the
     /// same, so another lockfile must not answer in its place.
+    ///
+    /// `linked`: the workspaces that can have a link for a member. What the
+    /// lockfile should hold of that member is not known.
     fn join_locks(
         &mut self,
         pkgs: &[Pkg],
         ws_root: &[&str],
         searched: &Workspaces<'_>,
         found: &[Workspace<'_>],
+        linked: &HashSet<String>,
     ) {
         let files: &'a [SourceFile] = self.input.files;
         let mut given: BTreeMap<&str, Vec<Given>> = BTreeMap::new();
@@ -1663,13 +1703,18 @@ impl<'a> Extractor<'a> {
         let cut = cut_files(&self.out.diagnostics);
         let in_full = |p: &Pkg| files.get(p.file).is_some_and(|f| !cut.contains(&f.path));
         fn declare<'p>(p: &'p Pkg, dir: &str, in_full: bool) -> npm_join::Package<'p> {
+            let of = |only_bundled: bool| {
+                let deps = p.deps.iter().filter(|d| d.only_bundled == only_bundled);
+                deps.map(|d| declared(p, d)).collect()
+            };
             npm_join::Package {
                 dir: dir.to_string(),
                 name: p.name.as_deref(),
                 version: p.version.as_deref(),
                 in_full,
                 bundles: p.bundles,
-                declared: p.deps.iter().map(|d| declared(p, d)).collect(),
+                declared: of(false),
+                only_bundled: of(true),
             }
         }
         let package = |p, dir: &str| declare(p, dir, in_full(p));
@@ -1687,7 +1732,7 @@ impl<'a> Extractor<'a> {
                     _ => LockFormat::Npm,
                 };
                 let occurrence = if format == LockFormat::Npm {
-                    let mut members_known = !doubted.contains(dir);
+                    let mut members_known = !doubted.contains(dir) && !linked.contains(*dir);
                     let mut manifests: Vec<npm_join::Manifest<'_>> = Vec::new();
                     for (i, p) in of {
                         let in_force = !matches!(found.get(i), Some(Workspace::Unknown(_)));
@@ -1736,13 +1781,14 @@ impl<'a> Extractor<'a> {
 
     /// Note the workspace members that have no `package.json` here: one that
     /// is named and not in the tree, one that is a symbolic link, and one
-    /// that only a lockfile has.
+    /// that only a lockfile has. Returns the folders of the workspaces that
+    /// can have a link for a member.
     fn note_members(
         &mut self,
         pkgs: &[Pkg],
         workspaces: &BTreeMap<String, PnpmWorkspace>,
         locks: &BTreeMap<String, Vec<Lock>>,
-    ) {
+    ) -> HashSet<String> {
         let have: HashSet<&str> = self
             .input
             .files
@@ -1783,9 +1829,13 @@ impl<'a> Extractor<'a> {
             .filter(|l| !l.split('/').any(|s| s == "node_modules"))
             .cloned()
             .collect();
+        let found = members::notes(&all, &links, &have, true);
+        let linked = all.iter().zip(&found);
+        let linked = linked.filter(|(_, note)| members::may_be_linked(**note, &links));
+        let linked = linked.map(|(w, _)| w.dir.to_string()).collect();
         let mut notes: Vec<(usize, &str)> = files
             .into_iter()
-            .zip(members::notes(&all, &links, &have, true))
+            .zip(found)
             .filter_map(|(file, note)| Some((file, note?)))
             .collect();
         for (dir, l) in locks
@@ -1814,6 +1864,7 @@ impl<'a> Extractor<'a> {
                 msg,
             );
         }
+        linked
     }
 
     /// Coordinate name, resolution and declared constraint of one declaration;
@@ -2987,6 +3038,7 @@ mod yarn_v1 {
                     out.insert(
                         d.clone(),
                         Locked {
+                            name: None,
                             link: v.starts_with("0.0.0-use.local"),
                             version: Some(v.clone()),
                             line: Some(header_line),
