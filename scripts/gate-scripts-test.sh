@@ -397,6 +397,12 @@ env() {
   [ "${1:-} ${3:-}" != "python3 -c" ] || echo "${@:5:4}" >>"$REC/guards"
   builtin exec env "$@"
 }
+# On a machine under load a process lives on for a moment after its KILL.
+kill() {
+  if [ "$MODE" = slowkill ] && [ -s "$REC/sleeper.pid" ] && [ "$*" = "-KILL $(command cat "$REC/sleeper.pid")" ]; then
+    (command sleep 0.5; builtin kill "$@") >/dev/null 2>&1 &
+  else builtin kill "$@"; fi
+}
 # A signal while a step is being started.
 set() {
   [ "$MODE $*" != "early +m" ] || kill -TERM $$
@@ -971,6 +977,10 @@ $(grep -E '^(NEXTEST|RUST|CARGO)' "$REC/step.env")"
     "$(grep -q -e '--user-config-file none --profile default --ignore-default-filter --retries 0 ' "$REC/nextest"; echo $?)" "$(cat "$REC/nextest")"
   gate oldlow
   truth "a mark of low disk that an older gate left is not this run's" "$([ "$rc" = 0 ]; echo $?)" "$out"
+
+  gate slowkill
+  truth "the sleep of the disk's watcher takes a moment to die: the gate waits for that" \
+    "$([ "$rc" = 0 ] && [ -s "$REC/sleeper.pid" ] && [ -z "$(noted)" ]; echo $?)" "exit $rc, left: $(noted), $out"
 
   # ---- the start of a step
   gate nogo

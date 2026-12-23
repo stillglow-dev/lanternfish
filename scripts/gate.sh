@@ -720,13 +720,19 @@ ended() {
 # on to stop anything; then its sleep. KILL: TERM can be ignored, by the gate's
 # caller or by cleanup(), and then is in the watcher too.
 stop_watch() {
-  local sleeper
+  local sleeper n=0
   [ -n "$1" ] || return 0
   sleeper="$(pgrep -P "$1" 2>/dev/null)"
   kill -KILL "$1" 2>/dev/null
   ended "$1"
   # shellcheck disable=SC2086
   [ -z "$sleeper" ] || kill -KILL $sleeper 2>/dev/null
+  # It is not the gate's child: where nobody waits for it, it stays in the table
+  # of processes, so two seconds at most.
+  while [ -n "$sleeper" ] && [ "$n" -lt 40 ] && kill -0 $sleeper 2>/dev/null; do
+    n=$((n + 1))
+    sleep 0.05
+  done
 }
 
 # ---- the guard of a step: ends all that the step started, however deep.
