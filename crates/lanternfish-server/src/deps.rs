@@ -1425,18 +1425,6 @@ pub(crate) fn reason(
     (reason, capped)
 }
 
-/// Why an answer is short once graph rows were cut to make room for an
-/// experiment arm's own section: that cap (`hint`), unless `prior` is a cap
-/// already, naming the `limit` cut it follows.
-pub(crate) fn fit_reason(prior: Option<TruncationReason>, hint: &str) -> TruncationReason {
-    match prior {
-        Some(t) if t.kind != Truncation::KLimit => t,
-        prior => {
-            TruncationReason::new(Truncation::Cap, hint).and(Truncation::KLimit, prior.is_some())
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1486,19 +1474,6 @@ mod tests {
         assert_eq!(why(big(), false, false), Some((Cap, vec![])));
         assert_eq!(why(big(), false, true), Some((Cap, vec![])));
         assert_eq!(why(big(), true, false), Some((Cap, vec![KLimit])));
-    }
-
-    #[test]
-    fn a_fit_cut_names_the_limit_it_follows() {
-        use Truncation::{Cap, KLimit};
-        let fit = |prior: Option<TruncationReason>| {
-            let t = fit_reason(prior, "fit");
-            (t.kind, t.hint.unwrap(), t.also)
-        };
-        let prior = |kind| Some(TruncationReason::new(kind, "prior"));
-        assert_eq!(fit(None), (Cap, "fit".into(), vec![]));
-        assert_eq!(fit(prior(KLimit)), (Cap, "fit".into(), vec![KLimit]));
-        assert_eq!(fit(prior(Cap)), (Cap, "prior".into(), vec![]));
     }
 
     #[test]

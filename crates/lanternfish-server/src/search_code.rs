@@ -1240,7 +1240,6 @@ fn answer(
     let fit = PageFit {
         reserve: if fitted { CURSOR_RESERVE } else { 0 },
         min_one: fitted || budget_cap,
-        also: !core.toolset().arm().is_frozen(),
         both_cuts_hint: budget_cap,
         charge_kept: budget_cap,
         count_cap_hint,
@@ -1817,9 +1816,6 @@ pub struct PageFit {
     /// Keep the first row even over the budget, so paging always makes
     /// progress (the cut is still `cap`).
     pub min_one: bool,
-    /// Name every cut in `truncation_reason.also`: every arm that is not
-    /// frozen.
-    pub also: bool,
     /// The hint of a `budget` answer the caps cut names both (the default
     /// arm's agent transports, P5§23.7).
     pub both_cuts_hint: bool,
@@ -2056,16 +2052,16 @@ pub fn render(
         exact_topk: !cap_hit
             && !o.repo_capped
             && matches!(truncation, None | Some(Truncation::KLimit)),
-        truncation_reason: truncation.map(|kind| {
+        truncation_reason: ctx.reason_as_served(truncation.map(|kind| {
             TruncationReason {
                 also: Vec::new(),
                 kind,
                 hint,
             }
-            .and(Truncation::KLimit, fit.also && o.past_k)
-            .and(Truncation::Cap, fit.also && cap_hit)
-            .and(Truncation::RepoCap, fit.also && o.repo_capped)
-        }),
+            .and(Truncation::KLimit, o.past_k)
+            .and(Truncation::Cap, cap_hit)
+            .and(Truncation::RepoCap, o.repo_capped)
+        })),
         order: if rank.is_some() {
             ORDER_RANK
         } else {

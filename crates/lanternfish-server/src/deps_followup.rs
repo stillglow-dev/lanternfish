@@ -49,7 +49,7 @@ use crate::deps_union::{
     PYPI_OTHER, PYPI_REQ, VERSION_CARRIERS, bounded, esc, quote, short_or_generic,
 };
 use crate::error::ToolError;
-use crate::meta::Envelope;
+use crate::meta::{Envelope, Truncation, TruncationReason};
 use crate::principal::Principal;
 
 /// The tools the followup arm extends (the union arm's three).
@@ -572,10 +572,17 @@ pub fn call(
         let mut reason = reason.clone();
         if a_fit {
             r["follow_up"]["section_a_cut_by_followup_cap"] = json!(!cut_by_deps1);
-            reason = Some(deps::fit_reason(
-                reason,
-                "response size cap: graph rows were cut so the follow-up list fits; lower limit",
-            ));
+            if reason.as_ref().is_none_or(|t| t.kind == Truncation::KLimit) {
+                reason = Some(TruncationReason {
+                    also: Vec::new(),
+                    kind: Truncation::Cap,
+                    hint: Some(
+                        "response size cap: graph rows were cut so the follow-up list fits; \
+                         lower limit"
+                            .into(),
+                    ),
+                });
+            }
         }
         serde_json::to_value(Envelope::of(
             ctx,

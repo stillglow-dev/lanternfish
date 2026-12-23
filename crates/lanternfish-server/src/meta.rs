@@ -434,8 +434,9 @@ pub struct TruncationReason {
     ///
     /// Two exceptions. A `search_code` page that ends on the caps and has a
     /// cursor does not add that `k` would have ended it later: the cursor
-    /// reaches the rows after both. And `search_code` on a frozen
-    /// evaluation arm names `kind` alone, as when it was frozen.
+    /// reaches the rows after both. And a frozen evaluation arm names
+    /// `kind` alone, on every tool, as when it was frozen
+    /// ([`crate::core::Ctx::reason_as_served`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub also: Vec<Truncation>,
 }
@@ -628,7 +629,7 @@ impl<T: Serialize> Envelope<T> {
             exact_topk: truncation_reason
                 .as_ref()
                 .is_none_or(|t| t.kind == Truncation::KLimit),
-            truncation_reason,
+            truncation_reason: ctx.reason_as_served(truncation_reason),
             order: ORDER_CANONICAL,
             rank: None,
             budget_profile: ctx.budget_profile(),
