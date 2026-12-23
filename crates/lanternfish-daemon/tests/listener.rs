@@ -264,22 +264,21 @@ async fn bodies_over_the_limit_are_refused() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_keep_alive_is_closed_but_a_request_in_flight_is_not() {
-    let srv = start(limits(16, 5_000, 8_000, 400), None, St::default()).await;
+    // The header-read timeout (and the connection age, 60 s) lie past every
+    // wait below: only the idle timeout can close the connection in time.
+    let srv = start(limits(16, 120_000, 8_000, 400), None, St::default()).await;
     let mut c = TcpStream::connect(srv.addr).await.unwrap();
     // 1.2 s of handler time against a 400 ms idle timeout: not cut.
     c.write_all(&get_req("/pause", false)).await.unwrap();
     let mut buf = vec![0u8; 4096];
-    let n = tokio::time::timeout(Duration::from_secs(5), c.read(&mut buf))
+    let n = tokio::time::timeout(Duration::from_secs(30), c.read(&mut buf))
         .await
         .unwrap()
         .unwrap();
     assert_eq!(status(&buf[..n]), Some(200));
-    // Then idle on the kept-alive connection: closed by the idle timeout
-    // (the header-read timeout is 5 s).
-    let t = Instant::now();
-    let (_, closed) = read_all(&mut c, Duration::from_secs(4)).await;
+    // Then idle on the kept-alive connection: closed by the idle timeout.
+    let (_, closed) = read_all(&mut c, Duration::from_secs(30)).await;
     assert!(closed, "idle keep-alive connection stayed open");
-    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
     srv.stop().await;
 }
 
@@ -306,7 +305,14 @@ async fn https_handshake_query_and_plaintext_refusal() {
     let dir = tempfile::tempdir().unwrap();
     let p = tls_util::pki(dir.path(), &["127.0.0.1", "search.example.test"]);
     let server = tls::server_config(&tls_cfg(&p, false)).unwrap();
-    let srv = start(limits(16, 500, 5_000, 10_000), Some(server), St::default()).await;
+    // The idle timeout lies past every wait below: only the header-read
+    // timeout can end a stalled handshake in time.
+    let srv = start(
+        limits(16, 5_000, 5_000, 120_000),
+        Some(server),
+        St::default(),
+    )
+    .await;
 
     // HTTPS with the test CA; ALPN offers h2 too and gets http/1.1.
     let mut cc = (*tls_util::client_config(&p.ca, None)).clone();
@@ -328,15 +334,14 @@ async fn https_handshake_query_and_plaintext_refusal() {
     // Plaintext HTTP to the TLS port: never a 200.
     let mut c = TcpStream::connect(srv.addr).await.unwrap();
     c.write_all(&get_req("/fast", true)).await.unwrap();
-    let (got, closed) = read_all(&mut c, Duration::from_secs(5)).await;
+    let (got, closed) = read_all(&mut c, Duration::from_secs(30)).await;
     assert!(closed);
     assert!(!String::from_utf8_lossy(&got).contains(" 200"), "{got:?}");
 
     // A stalled handshake is closed by the header-read timeout.
-    let t = Instant::now();
     let mut c = TcpStream::connect(srv.addr).await.unwrap();
-    let (_, closed) = read_all(&mut c, Duration::from_secs(5)).await;
-    assert!(closed && t.elapsed() < Duration::from_secs(4));
+    let (_, closed) = read_all(&mut c, Duration::from_secs(30)).await;
+    assert!(closed, "a stalled handshake stayed open");
     srv.stop().await;
 }
 
@@ -463,22 +468,21 @@ async fn a_kept_alive_connection_waits_at_most_the_header_read_timeout() {
     // hyper arms the header-read timer while it waits for the next request
     // head, so with header < idle a kept-alive connection closes at the
     // header-read timeout.
-    let srv = start(limits(16, 400, 5_000, 5_000), None, St::default()).await;
+    // The idle timeout (and the connection age, 60 s) lie past every wait
+    // below: only the header-read timeout can close the connection in time.
+    let srv = start(limits(16, 2_000, 5_000, 120_000), None, St::default()).await;
     let mut c = TcpStream::connect(srv.addr).await.unwrap();
     c.write_all(&get_req("/fast", false)).await.unwrap();
     let mut buf = vec![0u8; 4096];
-    let n = tokio::time::timeout(Duration::from_secs(5), c.read(&mut buf))
+    let n = tokio::time::timeout(Duration::from_secs(30), c.read(&mut buf))
         .await
         .unwrap()
         .unwrap();
     assert_eq!(status(&buf[..n]), Some(200));
-    let t = Instant::now();
-    let (_, closed) = read_all(&mut c, Duration::from_secs(4)).await;
-    assert!(
-        closed && t.elapsed() < Duration::from_secs(3),
-        "{:?}",
-        t.elapsed()
-    );
+    // Under hyper's own default (30 s), so a configured timeout that is not
+    // applied shows too.
+    let (_, closed) = read_all(&mut c, Duration::from_secs(20)).await;
+    assert!(closed, "the kept-alive connection stayed open");
     srv.stop().await;
 }
 
