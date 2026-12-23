@@ -119,8 +119,12 @@ W="" TAPDIR="" INSTALLED=0 TAP_MADE=0 TAPNAME="" SRV_PID="" LIM_PID="" HELD="" S
 #   and the next step would run beside it.
 # - a directory or a background child is made and noted as ours with the
 #   signals held (hold, release).
+stays() { # WHAT BREW-ARGS: for cleanup, whose rc it sets
+  [[ "$rc" != 0 ]] || rc=1
+  echo "homebrew-check.sh: $1, and it is not removed by hand; remove it with: $BREW $2" >&2
+}
 cleanup() { # EXIT-CODE
-  trap '' INT TERM HUP
+  trap '' INT TERM HUP PIPE  # PIPE: nobody may be left to read what it says
   trap - EXIT
   STOPPING=1
   local rc="$1" pid n
@@ -133,12 +137,15 @@ cleanup() { # EXIT-CODE
     done
     if [[ "$n" == 600 ]]; then kill -s KILL "$pid" 2>/dev/null || :; fi
   done
-  if [[ "$INSTALLED" == 1 ]]; then hb 120 uninstall --force lfrg >/dev/null 2>&1 || :; fi
-  if [[ "$TAP_MADE" == 1 && -d "$TAPDIR" ]]; then
-    if ! hb 120 untap "$TAPNAME" >/dev/null 2>&1; then
-      echo "homebrew-check.sh: the tap $TAPNAME is still at $TAPDIR: brew would not untap it, and it is not removed by hand; remove it with brew" >&2
-      [[ "$rc" != 0 ]] || rc=1
+  if [[ "$INSTALLED" == 1 ]]; then
+    hb 120 uninstall --force lfrg >/dev/null 2>&1 || :
+    if [[ -e "$PREFIX/Cellar/lfrg" ]]; then
+      stays "lfrg is still at $PREFIX/Cellar/lfrg: brew would not uninstall it" "uninstall --force lfrg" || :
     fi
+  fi
+  if [[ "$TAP_MADE" == 1 && -d "$TAPDIR" ]]; then
+    hb 120 untap "$TAPNAME" >/dev/null 2>&1 ||
+      stays "the tap $TAPNAME is still at $TAPDIR: brew would not untap it" "untap $TAPNAME" || :
   fi
   [[ -z "$W" ]] || rm -rf "$W" || :
   exit "$rc"

@@ -869,6 +869,35 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         rc = self.interrupted({"FAKE_HANG": "install", "LF_BREW_TIMEOUT": "3"}, drive)
         self.assertEqual(rc, 124)
 
+    def test_a_cleanup_with_nobody_to_read_its_words_goes_on(self):
+        # The keg stays and is spoken of; the tap must go all the same.
+        def drive(p):
+            self.await_file("hanging")
+            p.stdout.close()
+            p.stderr.close()
+            p.terminate()
+        with self.assertRaisesRegex(AssertionError, "left the keg"):  # and nothing before it: no file, no tap
+            self.interrupted({"FAKE_HANG": "test", "FAKE_FAIL": "uninstall"}, drive)
+        self.assertEqual(self.undo_calls(), ["brew uninstall --force lfrg", "brew untap lf-ci/local"])
+
+    def test_a_keg_that_will_not_go_is_reported_with_the_command(self):
+        import shutil
+        for env in ({"FAKE_FAIL": "uninstall"}, {"FAKE_HANG": "uninstall", "LF_BREW_TIMEOUT": "3"}):
+            with self.subTest(env=env):
+                r = self.local(env=env)
+                self.assertNotEqual(r.returncode, 0, self.out(r))
+                keg = self.fake / "prefix" / "Cellar" / "lfrg"
+                self.assertTrue(keg.is_dir())
+                self.assertIn(f"lfrg is still at {keg}", r.stderr)
+                self.assertIn(f"{self.brew} uninstall --force lfrg", r.stderr)
+                self.assertFalse(self.tap_dir("lf-ci/local").exists(), "left the tap")
+                self.assertEqual(list(self.tmp.iterdir()), [], "left files in TMPDIR")
+                shutil.rmtree(self.fake / "prefix")
+                (self.fake / "prefix").mkdir()
+        # Nothing was installed: nothing is said to be left.
+        r = self.local(env={"FAKE_FAIL": "install"})
+        self.assertNotIn("still at", r.stderr)
+
     def test_these_tests_do_not_depend_on_the_callers_signals(self):
         import os, signal
         for s in (signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGHUP):
