@@ -51,6 +51,20 @@ impl Work {
     }
 }
 
+/// For a glob with something that [`Glob`] takes for a letter and npm does
+/// not (`{a,b}`, `[ab]`, `@(a|b)`, a backslash): the folder below which it can
+/// name others.
+pub(crate) fn not_read_below(text: &str) -> Option<String> {
+    let text = text.trim().trim_start_matches('!').trim();
+    if !text.contains(['{', '[', '(', '\\']) {
+        return None;
+    }
+    let plain = |p: &&str| !p.contains(['*', '?', '{', '[', '(', '\\']);
+    let parts = text.split('/').filter(|p| !matches!(*p, "" | "."));
+    let start: Vec<&str> = parts.take_while(plain).collect();
+    Some(start.join("/"))
+}
+
 /// The folders of a path.
 pub(crate) fn parts(path: &str) -> Vec<&str> {
     path.split('/').filter(|p| !p.is_empty()).collect()

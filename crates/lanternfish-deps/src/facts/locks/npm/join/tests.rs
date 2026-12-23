@@ -987,9 +987,10 @@ fn workspaces_in_each_other_take_one_step_each() {
         join(&files);
         crate::globs::STEPS.get()
     };
-    // One for each file that can name members, and one more for the parent,
-    // from which the path is as long as the glob.
-    assert_eq!(steps(100), 2 * (100 * 99 / 2) + 99);
+    // One for each file that can name members, one for what of it is not
+    // read, and one more for the parent, from which the path is as long as
+    // the glob.
+    assert_eq!(steps(100), 3 * (100 * 99 / 2) + 99);
 }
 
 /// A glob counts however many folders it has.
@@ -1303,3 +1304,147 @@ fn what_a_package_brings_along_is_not_held_to_a_range() {
     assert_eq!(old(""), STALE);
     assert_eq!(old(r#","bundled":true"#), "read");
 }
+
+// ----------------------------------------- a root that is not understood
+
+/// The state of the package in this folder, which has a lockfile left from
+/// when it was alone, below a root with this `package.json`.
+fn left_over(root: &str, dir: &str) -> String {
+    let lock = v3(&[
+        r#""":{"dependencies":{"a":"1"}}"#,
+        r#""node_modules/a":{"version":"1.2.0"}"#,
+    ]);
+    let (manifest, own) = (
+        format!("{dir}/package.json"),
+        format!("{dir}/package-lock.json"),
+    );
+    let got = join(&[
+        ("package.json", root),
+        (&manifest, r#"{"dependencies":{"a":"1"}}"#),
+        (&own, &lock),
+    ]);
+    format!("{} {}", got.lockfile(&manifest), got.state(&manifest))
+}
+
+#[test]
+fn below_a_root_that_is_not_understood_nothing_is_compared() {
+    let read = "p/a/package-lock.json read";
+    let doubt = format!("p/a/package-lock.json {NOT_COMPARED}");
+    for (root, want) in [
+        ("{", &doubt[..]),
+        (r#"{"workspaces":["p/{a,b}"]}"#, &doubt),
+        (r#"{"workspaces":["{p,q}/*"]}"#, &doubt),
+        (r#"{"workspaces":["p/[ab]"]}"#, &doubt),
+        (r#"{"workspaces":["p/@(a|b)"]}"#, &doubt),
+        (r#"{"workspaces":{"packages":["./p/{a,b}"]}}"#, &doubt),
+        (r#"{"workspaces":["!p/{a,b}"]}"#, &doubt),
+        (r#"{"workspaces":7}"#, &doubt),
+        (r#"{"workspaces":[7]}"#, &doubt),
+        (r#"{"workspaces":{"packages":7}}"#, &doubt),
+        // These cannot name it.
+        (r#"{"workspaces":["q/{a,b}"]}"#, read),
+        (r#"{"workspaces":["p/b/{a,b}"]}"#, read),
+        (r#"{"workspaces":["q/*"]}"#, read),
+        (r#"{"workspaces":{}}"#, read),
+        ("{}", read),
+    ] {
+        assert_eq!(left_over(root, "p/a"), want, "{root}");
+    }
+}
+
+/// What names it first, from the package upwards, is its workspace.
+#[test]
+fn above_the_workspace_nothing_leaves_a_member_open() {
+    let of = |outer: &str| {
+        let lock = v3(&[
+            r#""":{"workspaces":["p/*"]}"#,
+            r#""node_modules/a":{"version":"1.2.0"}"#,
+            r#""node_modules/x":{"resolved":"p/x","link":true}"#,
+            r#""p/x":{"dependencies":{"a":"1"}}"#,
+        ]);
+        let x = r#"{"name":"x","dependencies":{"a":"1"}}"#;
+        let outer = format!(r#"{{"workspaces":["{outer}"]}}"#);
+        let got = join(&[
+            ("package.json", &outer),
+            ("w/package.json", r#"{"workspaces":["p/*"]}"#),
+            ("w/package-lock.json", &lock),
+            ("w/p/x/package.json", x),
+        ]);
+        got.state("w/p/x/package.json")
+    };
+    assert_eq!(of("w/p/{x,y}"), "read");
+    // It can be a member itself.
+    assert_eq!(of("{v,w}"), NOT_COMPARED);
+}
+
+/// The lockfile of such a root lacks a member that it may have.
+#[test]
+fn a_root_with_a_glob_that_is_not_read_is_not_compared() {
+    let with = |glob: &str, has_own: bool| {
+        let manifest = format!(r#"{{"workspaces":["{glob}"],"dependencies":{{"a":"1"}}}}"#);
+        let lock = v3(&[
+            r#""":{"dependencies":{"a":"1"}}"#,
+            r#""node_modules/a":{"version":"1.2.0"}"#,
+        ]);
+        let mut files = vec![
+            ("package.json", &manifest[..]),
+            ("package-lock.json", &lock),
+            ("p/a/package.json", r#"{"dependencies":{"b":"1"}}"#),
+        ];
+        files.extend(has_own.then_some(("p/a/package-lock.json", &lock[..])));
+        let got = join(&files);
+        let of = |m: &str| format!("{} {}", got.lockfile(m), got.state(m));
+        [of("package.json"), of("p/a/package.json")]
+    };
+    let of = |glob: &str| with(glob, false);
+    // Also if that has a lockfile of its own.
+    let [root, _] = with("p/{a,b}", true);
+    assert_eq!(root, format!("package-lock.json {NOT_COMPARED}"));
+    let doubt = format!("package-lock.json {NOT_COMPARED}");
+    assert_eq!(of("p/{a,b}"), [doubt.clone(), doubt]);
+    let read = ["package-lock.json read".to_string(), "none none".into()];
+    assert_eq!(of("q/{a,b}"), read);
+}
+
+/// Also below a file that the parser is not given: too large, or a link.
+#[test]
+fn below_a_file_that_was_not_given_nothing_is_compared() {
+    use crate::parser::{EcosystemParser, FileKind, ParseInput};
+    let id = crate::SnapshotId {
+        repo_id: "acme/app".into(),
+        ref_name: "refs/heads/main".into(),
+        commit: "c1".into(),
+    };
+    let lock = v3(&[
+        r#""":{"dependencies":{"a":"1"}}"#,
+        r#""node_modules/a":{"version":"1.2.0"}"#,
+    ]);
+    let file = |path: &str, text: &str| SourceFile {
+        path: path.into(),
+        blob_oid: "b1".into(),
+        kind: FileKind::Manifest,
+        bytes: text.into(),
+    };
+    let files = [
+        file("p/package-lock.json", &lock),
+        file("p/package.json", r#"{"dependencies":{"a":"1"}}"#),
+    ];
+    for (unread, state) in [
+        ("package.json", NOT_COMPARED_STATE),
+        ("pnpm-workspace.yaml", NOT_COMPARED_STATE),
+        ("q/package.json", StartsState::Read),
+        ("p/x/package.json", StartsState::Read),
+    ] {
+        let out = crate::js::JsParser.parse(&ParseInput {
+            snapshot: &id,
+            files: &files,
+            unread: &[unread.to_string()],
+            gitlinks: &[],
+            superproject_url: "https://example.test/x.git",
+            limits: &Limits::DEFAULT,
+        });
+        assert_eq!(out.locks[0].modules[0].state, state, "{unread}");
+    }
+}
+
+const NOT_COMPARED_STATE: StartsState = super::NOT_COMPARED;

@@ -203,6 +203,7 @@ pub fn unread_manifests<'p>(
             ParserGroup::GoCargo => {
                 basename(p) == "Cargo.toml" || crate::gomod_cargo::is_cargo_config(p)
             }
+            ParserGroup::Js => matches!(basename(p), "package.json" | "pnpm-workspace.yaml"),
             _ => false,
         })
         .filter(|p| !given.contains(p))

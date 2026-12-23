@@ -40,7 +40,7 @@ use serde_json::Value;
 use crate::facts::locks::join::{cut_files, not_parsed};
 use crate::facts::locks::npm::join as npm_join;
 use crate::facts::locks::{EdgeKind, LockCaps, LockFormat};
-use crate::folders::{Folders, from_folder};
+use crate::folders::{Folders, Starts, from_folder};
 use crate::globs::{self, Selection, UsedUp, Work};
 use crate::model::{
     BuildSystem, Confidence, Constraint, Coordinate, DepSource, Dependency, DiagCode, Diagnostic,
@@ -133,6 +133,8 @@ struct Pkg {
     dev_engines: Vec<String>,
     /// `workspaces` globs, if the field is present.
     workspaces: Option<Vec<String>>,
+    /// Whether `workspaces` has something that is no glob.
+    workspaces_unclear: bool,
     /// The names that `peerDependenciesMeta` marks as optional.
     optional_peers: HashSet<String>,
     overrides: Vec<npm_join::Override>,
@@ -413,6 +415,15 @@ impl<'a> Extractor<'a> {
                 None
             }
         };
+        let is_list = |v: Option<&Value>| match v {
+            None => true,
+            Some(Value::Array(a)) => a.iter().all(Value::is_string),
+            Some(_) => false,
+        };
+        let workspaces_unclear = match v.get("workspaces") {
+            Some(Value::Object(o)) => !is_list(o.get("packages")),
+            other => !is_list(other),
+        };
         let mut deps = Vec::new();
         for (section, scope) in SECTIONS {
             match v.get(section) {
@@ -480,6 +491,7 @@ impl<'a> Extractor<'a> {
         }
         Some(Pkg {
             overrides,
+            workspaces_unclear,
             file: i,
             dir,
             name_line: name.as_ref().and_then(|_| lines.get("name", None)),
@@ -708,7 +720,23 @@ impl<'a> Extractor<'a> {
             .collect();
 
         // Each module's workspace root directory and parent module.
-        let mut searched = Workspaces::new(pkgs, workspaces, steps);
+        let read: HashSet<usize> = pkgs.iter().map(|p| p.file).collect();
+        let is_root = |p: &str| matches!(basename(p), "package.json" | "pnpm-workspace.yaml");
+        let files: &'a [SourceFile] = self.input.files;
+        let not_read = files
+            .iter()
+            .enumerate()
+            .filter(|(i, f)| match basename(&f.path) {
+                "package.json" => !read.contains(i),
+                "pnpm-workspace.yaml" => std::str::from_utf8(&f.bytes).is_err(),
+                _ => false,
+            });
+        let not_given = self.input.unread.iter().filter(|p| is_root(p));
+        let unread: Vec<&str> = not_read
+            .map(|(_, f)| dirname(&f.path))
+            .chain(not_given.map(|p| dirname(p)))
+            .collect();
+        let mut searched = Workspaces::new(pkgs, workspaces, &unread, steps);
         let found: Vec<Workspace<'_>> = pkgs.iter().map(|p| searched.of(&p.dir)).collect();
         let ws_root: Vec<&str> = pkgs
             .iter()
@@ -899,6 +927,21 @@ impl<'a> Extractor<'a> {
             }
         }
 
+        // For the lockfiles it counts as well what the search cannot see.
+        let found: Vec<Workspace<'_>> = found
+            .into_iter()
+            .zip(pkgs)
+            .map(|(of, p)| {
+                let root = match of {
+                    Workspace::Member(root) => Some(root),
+                    Workspace::None => None,
+                    Workspace::Unknown(_) => return of,
+                };
+                searched
+                    .in_doubt(&p.dir, root)
+                    .map_or(of, Workspace::Unknown)
+            })
+            .collect();
         self.join_locks(pkgs, &ws_root, &searched, &found);
     }
 
@@ -1282,6 +1325,10 @@ struct Workspaces<'p> {
     /// The globs of each folder: those of its `pnpm-workspace.yaml`, and
     /// those of both files.
     globs: Vec<[Option<Selection<'p>>; 2]>,
+    /// Of each folder, the folders below which a glob that is not read can
+    /// name a package. `""`: all of them, also if the file that would say it
+    /// was not read.
+    unclear: Vec<Starts>,
     work: Work,
 }
 
@@ -1299,8 +1346,14 @@ enum Workspace<'p> {
 }
 
 impl<'p> Workspaces<'p> {
-    fn new(pkgs: &'p [Pkg], pnpm: &'p BTreeMap<String, PnpmWorkspace>, steps: usize) -> Self {
+    fn new(
+        pkgs: &'p [Pkg],
+        pnpm: &'p BTreeMap<String, PnpmWorkspace>,
+        unread: &[&'p str],
+        steps: usize,
+    ) -> Self {
         let dirs = pkgs.iter().map(|p| p.dir.as_str());
+        let dirs = dirs.chain(unread.iter().copied());
         let folders = Folders::new(dirs.chain(pnpm.keys().map(String::as_str)));
         let mut texts: Vec<[Option<Vec<&str>>; 2]> = vec![[None, None]; folders.len()];
         for p in pkgs {
@@ -1317,10 +1370,26 @@ impl<'p> Workspaces<'p> {
                 }
             }
         }
+        let mut unclear: Vec<Vec<String>> = vec![Vec::new(); folders.len()];
+        let all = pkgs.iter().filter(|p| p.workspaces_unclear);
+        for dir in all.map(|p| p.dir.as_str()).chain(unread.iter().copied()) {
+            if let Some(at) = folders.find(dir) {
+                unclear[at].push(String::new());
+            }
+        }
+        for (of, texts) in unclear.iter_mut().zip(&texts) {
+            of.extend(
+                texts[1]
+                    .iter()
+                    .flatten()
+                    .filter_map(|t| globs::not_read_below(t)),
+            );
+        }
         let depth = |at| globs::parts(folders.path(at)).len();
         Workspaces {
             depths: (0..folders.len()).map(depth).collect(),
             folders,
+            unclear: unclear.into_iter().map(Starts::new).collect(),
             globs: texts
                 .into_iter()
                 .map(|both| both.map(|t| t.map(Selection::new)))
@@ -1346,11 +1415,32 @@ impl<'p> Workspaces<'p> {
         Workspace::None
     }
 
+    /// The nearest folder above a package that can be its workspace, and it
+    /// is not known whether it is. `root`: the one that names it, if there is
+    /// one. npm takes the first that does, from the package upwards.
+    fn in_doubt(&mut self, dir: &str, root: Option<&str>) -> Option<&'p str> {
+        let at = self.folders.find(dir)?;
+        let mut next = self.folders.above(at);
+        while let Some(above) = next {
+            next = self.folders.above(above);
+            let folder = self.folders.path(above);
+            let of = &self.unclear[above];
+            if self.work.spend(1).is_err() || of.has_start_of(from_folder(folder, dir)) {
+                return Some(folder);
+            }
+            if root == Some(folder) {
+                return None;
+            }
+        }
+        None
+    }
+
     /// The places of the workspaces above a package, the nearest first.
     fn above(&self, dir: &str) -> impl Iterator<Item = usize> {
         let up = |at: &usize| self.folders.above(*at);
-        std::iter::successors(self.folders.find(dir).and_then(|at| up(&at)), up)
-            .filter(|at| self.globs[*at].iter().any(Option::is_some))
+        std::iter::successors(self.folders.find(dir).and_then(|at| up(&at)), up).filter(|at| {
+            self.globs[*at].iter().any(Option::is_some) || !self.unclear[*at].is_empty()
+        })
     }
 
     /// The nearest workspace above whose globs name the package.

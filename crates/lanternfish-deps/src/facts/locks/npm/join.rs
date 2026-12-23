@@ -28,7 +28,8 @@
 //! | a git or `https:` address | compared by its text |
 //! | `file:` to a folder | compared, and its own `package.json`; partial if that was not read, and for version 1 |
 //! | `file:` to an archive, or a folder that was installed as a copy | partial: what it holds is not read |
-//! | `workspaces` | compared |
+//! | `workspaces` | compared; partial for a glob with `{`, `[`, `(` or a backslash that can name a package below |
+//! | a `package.json` above that was not read | partial: it can be the root |
 //! | `overrides` of the root | compared: whoever asks for the name has to get what the rule says; partial if that differs and the rule is for some of them only, if it gives another package or an address, or if it is against what a package of the repository asks for |
 //! | an override that was taken away | seen by a version that is not in the range asked for |
 //! | `overrides` of another package, `resolutions` | npm does not read them |
