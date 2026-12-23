@@ -2309,12 +2309,16 @@ fn unread_manifests_count_in_the_scope_of_the_question() {
     assert_manifests(&facts(json!({"module": "B/B.csproj"})), 1);
     assert_manifests(&facts(json!({"coordinate": "npm:left"})), 0);
     // A call that asks for indirect packages has them in its own entry.
-    let a = ask(
-        "lf_deps_dependents",
-        json!({"coordinate": "npm:left", "include_transitive": true}),
-    );
-    assert_eq!(entries(&a).len(), 1, "{a}");
-    assert!(!a.to_string().contains("manifest_not_read"), "{a}");
+    for (tool, args) in [
+        ("lf_deps_dependents", json!({"coordinate": "npm:left"})),
+        ("lf_deps_dependencies", json!({"repo": "u/npm-broken"})),
+    ] {
+        let mut args = args;
+        args["include_transitive"] = json!(true);
+        let a = ask(tool, args);
+        assert_eq!(entries(&a).len(), 1, "{a}");
+        assert!(!a.to_string().contains("manifest_not_read"), "{a}");
+    }
     // The frozen arms answer as they always did.
     let old = restricted("u", &["u/npm-broken"], Arm::Deps1);
     for (tool, args) in direct("u/npm-broken", "npm:left") {
@@ -2534,7 +2538,7 @@ fn a_hidden_ref_that_is_asked_for_counts_as_absent() {
                 manifests::unread(conn, &[q], vis).unwrap(),
                 manifests::computed(conn, &[q], vis).unwrap(),
                 manifests::parents(conn, &[q], vis).unwrap(),
-                manifests::unnamed(conn, &[q], vis).unwrap(),
+                manifests::unnamed(conn, &[q], None, vis).unwrap(),
             )
         };
         let got = read(&full, &vis);

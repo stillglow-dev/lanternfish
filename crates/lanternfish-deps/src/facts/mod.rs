@@ -60,8 +60,8 @@ use crate::version::Version;
 /// whatever way it is applied, `tool` lines of a `go.mod` and `protoc`
 /// artifacts are read, and folders of workspace members that are links are
 /// noted. 8: every form of a Gradle script that is not known to add nothing
-/// is noted, and so are a build file under another name and an included
-/// build that is not read.
+/// is noted, and so are a build file under another name, an included build
+/// that is not read and a project whose published name is computed.
 pub const RESOLVER_VERSION: &str = "8";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.

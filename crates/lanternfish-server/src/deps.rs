@@ -43,7 +43,7 @@ use lanternfish_deps::facts::serve as facts;
 use lanternfish_deps::facts::{indirect, manifests};
 use lanternfish_deps::query::{self, Filters, IMPACT_DEFAULT_SCOPES, Visible, parse_coordinate};
 use lanternfish_deps::version::parse_range;
-use lanternfish_deps::{Ecosystem, Scope as DepScope};
+use lanternfish_deps::{Coordinate, Ecosystem, Scope as DepScope};
 use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -867,7 +867,7 @@ pub(crate) fn dependents_gaps(
     let all: Vec<indirect::Query<'_>> = std::iter::once(own).chain(others.clone()).collect();
     let mut out: Vec<Skipped> = Vec::new();
     out.extend(unread_files(conn, &all, vis, None)?);
-    out.extend(name_files(conn, &[own], vis)?);
+    out.extend(name_files(conn, &[own], None, vis)?);
     out.extend(computed_files(conn, &others, vis, None)?);
     out.extend(parent_files(conn, &others, vis, None)?);
     out.extend(older_graph(conn));
@@ -884,31 +884,34 @@ fn ecosystems_of(published: &[query::PublicationOut]) -> BTreeSet<Ecosystem> {
 
 /// The `computed_name` shortfall: the projects `queries` cover whose name
 /// only the build knows ([`manifests::unnamed`]), so that what they publish
-/// has no row. `None` on the frozen deps arms.
+/// has no row, or a wrong one; with `asked`, those that may publish one of
+/// these packages. `None` on the frozen deps arms.
 fn name_skip(
     core: &Core,
     conn: &Connection,
     queries: &[indirect::Query<'_>],
+    asked: Option<&manifests::Names>,
     vis: &Visible,
 ) -> Result<Option<Skipped>, ToolError> {
     if core.toolset().arm().is_frozen_deps() {
         return Ok(None);
     }
-    name_files(conn, queries, vis)
+    name_files(conn, queries, asked, vis)
 }
 
 fn name_files(
     conn: &Connection,
     queries: &[indirect::Query<'_>],
+    asked: Option<&manifests::Names>,
     vis: &Visible,
 ) -> Result<Option<Skipped>, ToolError> {
-    let u = manifests::unnamed(conn, queries, vis)
+    let u = manifests::unnamed(conn, queries, asked, vis)
         .map_err(|_| crate::oplog::internal_at("deps.unnamed", "deps_store"))?;
     Ok(files_skip(
         "computed_name",
         "file(s)",
         "have a project name that only the build knows, so the package they publish has no row \
-         here; read the files",
+         here or one under another name; read the files",
         &u,
         None,
     ))
@@ -937,12 +940,17 @@ fn publisher_files(
     own: &[indirect::Query<'_>],
     vis: &Visible,
 ) -> Result<Option<Skipped>, ToolError> {
-    let ecosystems: BTreeSet<Ecosystem> = rows
+    let external: Vec<Coordinate> = rows
         .iter()
         .filter(|r| r.resolution.kind == "external")
-        .filter_map(|r| r.coordinate.split_once(':')?.0.parse().ok())
-        .filter(|e| *e != Ecosystem::GitSubmodule)
+        .filter_map(|r| {
+            let (e, name) = r.coordinate.split_once(':')?;
+            Some(Coordinate::new(e.parse().ok()?, name))
+        })
+        .filter(|c| c.ecosystem != Ecosystem::GitSubmodule)
         .collect();
+    let ecosystems: BTreeSet<Ecosystem> = external.iter().map(|c| c.ecosystem).collect();
+    let asked = manifests::Names::from_iter(&external);
     let queries: Vec<indirect::Query<'_>> = ecosystems
         .into_iter()
         .map(|e| indirect::Query {
@@ -955,7 +963,7 @@ fn publisher_files(
         let named = manifests::unread(conn, own, vis)?;
         u.files.retain(|k, _| !named.files.contains_key(k));
         u.files
-            .extend(manifests::unnamed(conn, &queries, vis)?.files);
+            .extend(manifests::unnamed(conn, &queries, Some(&asked), vis)?.files);
         Ok(u)
     };
     let u = find().map_err(|_| crate::oplog::internal_at("deps.publishers", "deps_store"))?;
@@ -1586,7 +1594,7 @@ pub(crate) fn graph(
                     let computed = computed_skip(core, conn, others, &vis, None, false)?;
                     let parents = parent_skip(core, conn, others, &vis, None, false)?;
                     let own = queries.get(..1).unwrap_or_default();
-                    let names = name_skip(core, conn, own, &vis)?;
+                    let names = name_skip(core, conn, own, None, &vis)?;
                     let all = files.into_iter().chain(names).chain(computed);
                     Ok((out, all.chain(parents).collect::<Vec<_>>()))
                 })?;
@@ -1636,7 +1644,8 @@ pub(crate) fn graph(
                 // How many repositories depend on it rests on these.
                 let computed = computed_skip(core, conn, &[q], &vis, None, false)?;
                 let parents = parent_skip(core, conn, &[q], &vis, None, false)?;
-                let names = name_skip(core, conn, &[q], &vis)?;
+                let asked = manifests::Names::from_iter([&c]);
+                let names = name_skip(core, conn, &[q], Some(&asked), &vis)?;
                 let all = files.into_iter().chain(names).chain(computed);
                 Ok((out, all.chain(parents).collect::<Vec<_>>()))
             })?;

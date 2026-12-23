@@ -35,6 +35,8 @@ use serde_json::{Value, json};
 /// link's target.
 type Files = &'static [(&'static str, &'static str)];
 const LINK: &str = "link:";
+/// The content of a submodule at a commit.
+const SUBMODULE: &str = "submodule:";
 
 /// What the direct answers over a case must be.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1388,6 +1390,11 @@ fn repo(root: &Path, id: &str, files: &[(&str, &str)]) -> RepoEntry {
     git(&dir, &["init", "-q"]);
     let mut index = String::new();
     for (path, body) in files {
+        if *body == SUBMODULE {
+            let commit = "c".repeat(40);
+            index.push_str(&format!("160000 {commit}\t{path}\0"));
+            continue;
+        }
         let link = body.strip_prefix(LINK);
         let mode = if link.is_some() { "120000" } else { "100644" };
         let text = link.unwrap_or(body).as_bytes();
@@ -1567,11 +1574,13 @@ fn check(group: &str) {
             }
             assert!(!a.to_string().contains("secret-target"), "{a}");
         }
-        // A call that asks for indirect packages does not hide it either.
+        // A call that asks for indirect packages does not hide it either,
+        // and has one entry for all of it.
         if matches!(want, Not(_) | Parent(_)) {
             let args = json!({"coordinate": c, "include_transitive": true});
-            if reasons(&ask(&core, "lf_deps_dependents", args)).is_empty() {
-                wrong.push(format!("{repo}: complete with include_transitive"));
+            let r = reasons(&ask(&core, "lf_deps_dependents", args));
+            if r != ["indirect_not_read"] {
+                wrong.push(format!("{repo}: {r:?} with include_transitive"));
             }
         }
     }
@@ -1773,6 +1782,69 @@ fn a_missing_fact_is_said_for_its_own_module() {
     }
 }
 
+/// A missing fact is one of the package that is asked for, declared by the
+/// module, and of a test's module only when these are asked for.
+#[test]
+fn a_missing_fact_is_said_for_what_is_asked() {
+    let dir = fixture_dir();
+    let adds = |c: &str| {
+        format!(
+            "plugins {{ id 'java' }}\ndependencies {{\n    add('implementation', '{c}:1.0')\n}}\n"
+        )
+    };
+    let (left, right) = (adds("org.ex:left"), adds("org.ex:right"));
+    let settings = "rootProject.name = 'app'\ninclude 'a', 'b', 'tests:c'\n";
+    let bom = "<project><groupId>org.ex</groupId><artifactId>b</artifactId><version>1</version><dependencyManagement><dependencies><dependency><groupId>org.ex</groupId><artifactId>bom</artifactId><version>1</version><type>pom</type><scope>import</scope></dependency></dependencies></dependencyManagement></project>";
+    let b = build(
+        &dir,
+        vec![
+            repo(
+                &dir,
+                "s/app",
+                &[
+                    ("settings.gradle", settings),
+                    ("a/build.gradle", &left),
+                    // What was locked is no declaration.
+                    (
+                        "a/gradle.lockfile",
+                        "org.ex:left:1.0=compileClasspath\nempty=\n",
+                    ),
+                    ("b/build.gradle", &right),
+                    ("tests/c/build.gradle", &left),
+                ],
+            ),
+            repo_with(&dir, "s/bom", bom),
+        ],
+    );
+    let core = core_on(&b, &b.graph, &["s/*"], Arm::Deps);
+    let named = |repo: &str, c: Option<&str>, wide: bool| -> Vec<String> {
+        let mut args = json!({"repo": repo, "include_nonprimary": wide});
+        if let Some(c) = c {
+            args["coordinate"] = json!(c);
+        }
+        let a = ask(&core, "lf_deps_build_facts", args);
+        let h = hint(&a, "build_fact_missing").unwrap_or_default();
+        let files = h.rsplit_once(": ").map_or("", |h| h.1).split(", ");
+        files
+            .map(str::to_string)
+            .filter(|f| !f.is_empty())
+            .collect()
+    };
+    let (a, b, c) = (
+        "s/app@main:a/build.gradle",
+        "s/app@main:b/build.gradle",
+        "s/app@main:tests/c/build.gradle",
+    );
+    assert_eq!(named("s/app", None, false), [a, b]);
+    assert_eq!(named("s/app", None, true), [a, b, c]);
+    assert_eq!(named("s/app", Some(LEFT), false), [a]);
+    assert_eq!(named("s/app", Some(LEFT), true), [a, c]);
+    // An imported BOM is on no classpath, and is looked up by its name.
+    assert!(named("s/bom", None, false).is_empty());
+    let bom = Some("maven:org.ex:bom");
+    assert_eq!(named("s/bom", bom, false), ["s/bom@main:pom.xml"]);
+}
+
 /// What the build of a parent runs with is the parent's: a module that
 /// inherits from it does not list it as its own.
 #[test]
@@ -1820,22 +1892,22 @@ fn a_lockfile_does_not_settle_what_code_adds() {
 }
 
 /// Only a fact that the repository itself declares stands for a declaration:
-/// one from another repository may be from one that the caller cannot see.
+/// one from another repository or ref may be from one that the caller cannot
+/// see.
 #[test]
 fn a_fact_from_another_repository_does_not_stand_for_a_declaration() {
     let f = fixture();
-    let moved = fixture_dir().join("moved.db");
-    std::fs::copy(&f.graph, &moved).unwrap();
-    let conn = rusqlite::Connection::open(&moved).unwrap();
-    let n = conn
-        .execute(
-            "UPDATE bf_fact SET decl_repo = 'z/hidden' WHERE decl_repo = 'k/healthy'",
-            [],
-        )
-        .unwrap();
-    assert!(n > 0);
-    drop(conn);
-    for (graph, want) in [(&f.graph, false), (&moved, true)] {
+    let dir = fixture_dir();
+    let moved = |to: &str| {
+        let graph = dir.join(to);
+        std::fs::copy(&f.graph, &graph).unwrap();
+        let conn = rusqlite::Connection::open(&graph).unwrap();
+        let sql = format!("UPDATE bf_fact SET {to} = 'z/hidden' WHERE decl_repo = 'k/healthy'");
+        assert!(conn.execute(&sql, []).unwrap() > 0);
+        graph
+    };
+    let (repo, rf) = (moved("decl_repo"), moved("decl_ref"));
+    for (graph, want) in [(&f.graph, false), (&repo, true), (&rf, true)] {
         let core = core_on(f, graph, &["k/healthy"], Arm::Deps);
         let a = ask(&core, "lf_deps_build_facts", json!({"repo": "k/healthy"}));
         assert_eq!(hint(&a, "build_fact_missing").is_some(), want, "{a}");
@@ -1874,6 +1946,10 @@ fn an_unread_publisher_matters_for_external_packages_only() {
     };
     assert!(uses(&["y/*"], "y/uses-inside").is_empty());
     assert_eq!(uses(&["y/*"], "y/uses-outside"), ["publisher_not_read"]);
+    let frozen = core_on(&b, &b.graph, &["y/*"], Arm::Deps1);
+    let args = json!({"repo": "y/uses-outside"});
+    let a = ask(&frozen, "lf_deps_dependencies", args);
+    assert!(reasons(&a).is_empty(), "{a}");
     // Another ecosystem has none of its packages.
     assert!(uses(&["x/*", "y/uses-outside"], "y/uses-outside").is_empty());
     // A file that the answer names already is not named twice.
@@ -1888,6 +1964,105 @@ fn an_unread_publisher_matters_for_external_packages_only() {
     let core = core_on(&own, &own.graph, &["y/both"], Arm::Deps);
     let a = ask(&core, "lf_deps_dependencies", json!({"repo": "y/both"}));
     assert_eq!(reasons(&a), ["manifest_not_read"], "{a}");
+}
+
+/// A submodule names its repository itself: no manifest publishes it.
+#[test]
+fn a_submodule_has_no_publisher_to_look_for() {
+    let dir = fixture_dir();
+    let healthy = "[submodule \"x\"]\n\tpath = x\n\turl = https://h.invalid/o/x.git\n";
+    let b = build(
+        &dir,
+        vec![
+            repo(&dir, "y/sub", &[(".gitmodules", healthy), ("x", SUBMODULE)]),
+            repo(&dir, "y/broken", &[(".gitmodules", "[submodule \"x\n")]),
+        ],
+    );
+    let core = core_on(&b, &b.graph, &["y/*"], Arm::Deps);
+    let a = ask(&core, "lf_deps_dependencies", json!({"repo": "y/sub"}));
+    let row = &a["ok"]["results"]["results"][0];
+    assert_eq!(row["resolution"]["kind"], json!("external"), "{a}");
+    assert!(reasons(&a).is_empty(), "{a}");
+    // Nor has it a build fact that could be missing.
+    let a = ask(&core, "lf_deps_build_facts", json!({"repo": "y/sub"}));
+    assert!(reasons(&a).is_empty(), "{a}");
+    let a = ask(&core, "lf_deps_dependencies", json!({"repo": "y/broken"}));
+    assert_eq!(reasons(&a), ["manifest_not_read"], "{a}");
+}
+
+/// Manifests of tests and examples count when the call asks for these, those
+/// of the repository and those of the others that may depend on it.
+#[test]
+fn manifests_of_tests_count_when_they_are_asked_for() {
+    let dir = fixture_dir();
+    let lib = r#"{"name": "lib", "version": "1.0.0"}"#;
+    let other = r#"{"name": "other", "version": "1.0.0"}"#;
+    let b = build(
+        &dir,
+        vec![
+            repo(&dir, "y/lib", &[("package.json", lib)]),
+            repo(
+                &dir,
+                "y/tests",
+                &[("package.json", other), ("tests/a/package.json", "{\n")],
+            ),
+            repo(
+                &dir,
+                "x/tests",
+                &[
+                    ("package.json", other),
+                    ("tests/a/pyproject.toml", "[project\n"),
+                ],
+            ),
+        ],
+    );
+    let said = |rules: &[&str], tool: &str, repo: &str, wide: bool| {
+        let core = core_on(&b, &b.graph, rules, Arm::Deps);
+        reasons(&ask(
+            &core,
+            tool,
+            json!({"repo": repo, "include_nonprimary": wide}),
+        ))
+    };
+    for (rules, tool, repo) in [
+        (&["y/tests"][..], "lf_deps_dependencies", "y/tests"),
+        // It publishes no Python package, so only its own files count here.
+        (&["x/tests"], "lf_deps_publishes", "x/tests"),
+        (&["y/*"], "lf_deps_publishes", "y/lib"),
+    ] {
+        assert!(said(rules, tool, repo, false).is_empty(), "{tool} {repo}");
+        let wide = said(rules, tool, repo, true);
+        assert_eq!(wide, ["manifest_not_read"], "{tool} {repo}");
+    }
+    assert!(said(&["y/*"], "lf_deps_dependencies", "y/lib", true).is_empty());
+}
+
+/// What a repository publishes does not rest on the names of others, nor on
+/// what a module that publishes nothing inherits.
+#[test]
+fn what_is_published_rests_on_its_own_files() {
+    let dir = fixture_dir();
+    let named = "[project]\nname = \"named\"\nversion = \"1\"\n";
+    let setup = "from setuptools import setup\nsetup(name=NAME)\n";
+    let orphan = "<project><parent><groupId>org.up</groupId><artifactId>up</artifactId><version>1</version><relativePath/></parent><artifactId>app</artifactId><properties><maven.deploy.skip>true</maven.deploy.skip></properties></project>";
+    let b = build(
+        &dir,
+        vec![
+            repo(&dir, "x/named", &[("pyproject.toml", named)]),
+            repo(&dir, "x/computed", &[("setup.py", setup)]),
+            repo(
+                &dir,
+                "x/orphan",
+                &[("pyproject.toml", named), ("pom.xml", orphan)],
+            ),
+        ],
+    );
+    let core = core_on(&b, &b.graph, &["x/*"], Arm::Deps);
+    for r in ["x/named", "x/orphan"] {
+        let a = ask(&core, "lf_deps_publishes", json!({"repo": r}));
+        assert_eq!(a["ok"]["results"]["total"], json!(1), "{a}");
+        assert!(reasons(&a).is_empty(), "{a}");
+    }
 }
 
 /// A path is repository content: a control character in it is written out.
@@ -2004,6 +2179,255 @@ fn a_computed_project_name_is_disclosed_where_a_publisher_is_asked_for() {
     assert!(reasons(&uses(&all, "y/alone")).is_empty());
 }
 
+/// Projects whose published name is computed, in every ecosystem that can
+/// have one: the file, a package that the project may publish, and one that
+/// it does not.
+const COMPUTED_NAMES: &[(&str, &str, Files, &str, &str)] = &[
+    (
+        "q/net-id",
+        "App.csproj",
+        &[(
+            "App.csproj",
+            "<Project><PropertyGroup><PackageId>Org.$(X).Lib</PackageId></PropertyGroup></Project>",
+        )],
+        "nuget:org.left.lib",
+        "nuget:org.left",
+    ),
+    (
+        "q/net-assembly",
+        "App.csproj",
+        &[(
+            "App.csproj",
+            "<Project><PropertyGroup><AssemblyName>$(X)</AssemblyName></PropertyGroup></Project>",
+        )],
+        "nuget:left",
+        "maven:org.ex:left",
+    ),
+    (
+        "q/net-condition",
+        "App.csproj",
+        &[(
+            "App.csproj",
+            "<Project><PropertyGroup><PackageId>A</PackageId><PackageId Condition=\"'$(Y)' == '1'\">Left</PackageId></PropertyGroup></Project>",
+        )],
+        "nuget:left",
+        "npm:left",
+    ),
+    (
+        "q/net-tests",
+        "App.Tests.csproj",
+        &[(
+            "App.Tests.csproj",
+            "<Project><PropertyGroup><PackageId>Org.$(X)</PackageId></PropertyGroup></Project>",
+        )],
+        "nuget:org.left",
+        "nuget:left",
+    ),
+    (
+        "q/pom-artifact",
+        "pom.xml",
+        &[(
+            "pom.xml",
+            "<project><groupId>org.ex</groupId><artifactId>lib-${x}</artifactId><version>1</version></project>",
+        )],
+        "maven:org.ex:lib-left",
+        "maven:org.ex:left",
+    ),
+    (
+        "q/pom-group",
+        "pom.xml",
+        &[(
+            "pom.xml",
+            "<project><groupId>${x}</groupId><artifactId>left</artifactId><version>1</version></project>",
+        )],
+        "maven:org.ex:left",
+        "maven:org.ex:right",
+    ),
+    (
+        "q/gradle-group",
+        "build.gradle",
+        &[
+            ("settings.gradle", "rootProject.name = 'left'\n"),
+            ("build.gradle", "plugins { id 'java' }\ngroup = named()\n"),
+        ],
+        "maven:org.ex:left",
+        "maven:org.ex:right",
+    ),
+    (
+        "q/gradle-fallback",
+        "svc/build.gradle",
+        &[
+            (
+                "settings.gradle",
+                "rootProject.name = 'app'\ninclude 'svc'\n",
+            ),
+            ("build.gradle", "group = 'org.ex'\n"),
+            (
+                "svc/build.gradle",
+                "plugins { id 'java' }\ngroup = named()\n",
+            ),
+        ],
+        "maven:org.other:svc",
+        "maven:org.other:app",
+    ),
+    (
+        "q/gradle-artifact",
+        "build.gradle",
+        &[
+            SETTINGS,
+            (
+                "build.gradle",
+                "plugins { id 'java' }\ngroup = 'org.ex'\narchivesBaseName = named()\n",
+            ),
+        ],
+        "maven:org.ex:left",
+        "maven:org.other:left",
+    ),
+    (
+        "q/gradle-other-name",
+        "build.gradle",
+        &[
+            SETTINGS,
+            (
+                "build.gradle",
+                "plugins { id 'java' }\ngroup = named()\narchivesBaseName = 'left'\n",
+            ),
+        ],
+        "maven:org.ex:left",
+        "maven:org.ex:app",
+    ),
+    (
+        "q/python",
+        "setup.py",
+        &[(
+            "setup.py",
+            "from setuptools import setup\nsetup(name=NAME)\n",
+        )],
+        "pypi:left",
+        "npm:left",
+    ),
+];
+
+/// Who asks for a package that a project with a computed name may publish is
+/// told of that project; who asks for one that it does not publish is not.
+#[test]
+fn a_computed_name_matters_where_it_may_be_the_one_asked_for() {
+    let dir = fixture_dir();
+    let made = COMPUTED_NAMES.iter();
+    let made = made.map(|(id, _, files, ..)| repo(&dir, id, files));
+    let b = build(&dir, made.collect());
+    let mut wrong = Vec::new();
+    for (id, file, _, may, not) in COMPUTED_NAMES {
+        let core = core_on(&b, &b.graph, &[id], Arm::Deps);
+        let resolve = |c: &str| ask(&core, "lf_deps_resolve", json!({"coordinate": c}));
+        let publishes = ask(&core, "lf_deps_publishes", json!({"repo": id}));
+        for a in [resolve(may), publishes] {
+            let named = hint(&a, "computed_name")
+                .is_some_and(|h| h.ends_with(&format!(": {id}@main:{file}")));
+            if reasons(&a) != ["computed_name"] || !named {
+                wrong.push(format!("{id} {may}: {:?}", reasons(&a)));
+            }
+        }
+        let r = reasons(&resolve(not));
+        if !r.is_empty() {
+            wrong.push(format!("{id} {not}: {r:?}"));
+        }
+        // The name says nothing of what the project uses.
+        if id.starts_with("q/net") {
+            let args = json!({"repo": id, "include_transitive": true});
+            let r = reasons(&ask(&core, "lf_deps_dependencies", args));
+            if !r.is_empty() {
+                wrong.push(format!("{id} uses: {r:?}"));
+            }
+        }
+        let frozen = core_on(&b, &b.graph, &[id], Arm::Deps1);
+        let a = ask(&frozen, "lf_deps_resolve", json!({"coordinate": may}));
+        assert!(!a.to_string().contains("computed_name"), "{a}");
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// A project that gives no group is listed as one that publishes nothing.
+/// It still may be the one that is asked for by its name.
+#[test]
+fn a_project_without_a_group_may_be_the_one_asked_for() {
+    let dir = fixture_dir();
+    let files = [
+        ("settings.gradle", "rootProject.name = 'left'\n"),
+        ("build.gradle", JAVA),
+    ];
+    let b = build(&dir, vec![repo(&dir, "q/groupless", &files)]);
+    let core = core_on(&b, &b.graph, &["q/groupless"], Arm::Deps);
+    let resolve = |c: &str| reasons(&ask(&core, "lf_deps_resolve", json!({"coordinate": c})));
+    assert_eq!(resolve(LEFT), ["computed_name"]);
+    assert!(resolve("maven:org.ex:right").is_empty());
+    let a = ask(&core, "lf_deps_publishes", json!({"repo": "q/groupless"}));
+    assert!(reasons(&a).is_empty(), "{a}");
+    let listed = a["ok"]["results"]["non_publishing"].to_string();
+    assert!(listed.contains("no static group"), "{a}");
+}
+
+/// A package that reads `external` may come from a project with a computed
+/// name, when that can be its name. A caller who cannot see the project gets
+/// the same bytes as over a graph without it.
+#[test]
+fn a_hidden_computed_name_changes_no_byte() {
+    let dir = fixture_dir();
+    let user = "<Project><ItemGroup><PackageReference Include=\"Org.Left.Lib\" Version=\"1.0.0\" /></ItemGroup></Project>";
+    let other = "<Project><ItemGroup><PackageReference Include=\"Other\" Version=\"1.0.0\" /></ItemGroup></Project>";
+    let pom = "<project><groupId>org.u</groupId><artifactId>u</artifactId><version>1</version><dependencies><dependency><groupId>org.ex</groupId><artifactId>left</artifactId><version>1</version></dependency><dependency><groupId>org.ex</groupId><artifactId>lib-left</artifactId><version>1</version></dependency></dependencies></project>";
+    let users = |dir: &Path| {
+        vec![
+            repo(dir, "u/net", &[("U.csproj", user)]),
+            repo(dir, "u/other", &[("U.csproj", other)]),
+            repo_with(dir, "u/pom", pom),
+        ]
+    };
+    let hidden = COMPUTED_NAMES
+        .iter()
+        .map(|(id, _, files, ..)| repo(&dir, id, files));
+    let with = build(&dir, users(&dir).into_iter().chain(hidden).collect());
+    let bare = fixture_dir();
+    let without = build(&bare, users(&bare));
+    let uses = |rules: &[&str], r: &str| {
+        let core = core_on(&with, &with.graph, rules, Arm::Deps);
+        ask(&core, "lf_deps_dependencies", json!({"repo": r}))
+    };
+    let a = uses(&["u/*", "q/net-id"], "u/net");
+    assert_eq!(reasons(&a), ["publisher_not_read"], "{a}");
+    let a = uses(&["u/*", "q/net-id"], "u/other");
+    assert!(reasons(&a).is_empty(), "{a}");
+    let a = uses(&["u/*", "q/pom-artifact", "q/pom-group"], "u/pom");
+    let h = hint(&a, "publisher_not_read").unwrap();
+    assert!(h.starts_with("2 manifest(s) (maven 2)"), "{h}");
+
+    let see = |b: &Built| core_on(b, &b.graph, &["u/*"], Arm::Full);
+    let (all, few) = (see(&with), see(&without));
+    let mut calls: Vec<(&str, Value)> = Vec::new();
+    for (id, _, _, may, not) in COMPUTED_NAMES {
+        calls.push(("lf_deps_publishes", json!({"repo": id})));
+        for c in [may, not] {
+            calls.push(("lf_deps_resolve", json!({"coordinate": c})));
+            calls.push(("lf_deps_dependents", json!({"coordinate": c})));
+        }
+    }
+    for r in ["u/net", "u/other", "u/pom"] {
+        calls.push(("lf_deps_publishes", json!({"repo": r})));
+        calls.push(("lf_deps_dependencies", json!({"repo": r})));
+    }
+    for (tool, args) in calls {
+        let [x, y] = [&all, &few].map(|core| {
+            let a = ask(core, tool, args.clone());
+            match a["ok"]["snapshot"].as_str() {
+                Some(token) => a.to_string().replace(token, "<snapshot>"),
+                None => a.to_string(),
+            }
+        });
+        assert_eq!(x, y, "{tool} {args}");
+        assert!(!x.contains("computed_name") && !x.contains("publisher_not_read"));
+    }
+}
+
 /// A copy of the graph as an earlier version of the parsers wrote it.
 fn older(f: &Built) -> PathBuf {
     let old = fixture_dir().join("older.db");
@@ -2093,6 +2517,119 @@ fn a_claim_over_an_older_graph_is_not_settled() {
     assert_eq!(verdict, "unverifiable", "{a}");
 }
 
+/// The arms whose answers are frozen have none of these entries.
+#[test]
+fn frozen_arms_have_no_new_entry() {
+    const NEW: &[&str] = &[
+        "manifest_not_read",
+        "computed_dependency",
+        "parent_not_read",
+        "inherited_not_listed",
+        "computed_name",
+        "publisher_not_read",
+        "build_fact_missing",
+        "dep_graph_outdated",
+    ];
+    let f = fixture();
+    for (repo, c, ..) in CASES.iter().chain(FACTS) {
+        let core = core_on(f, &f.graph, &[repo], Arm::Deps1);
+        for (tool, args) in direct(repo, c) {
+            let a = ask(&core, tool, args).to_string();
+            for new in NEW {
+                assert!(!a.contains(new), "{repo} {tool}: {a}");
+            }
+        }
+    }
+}
+
+/// A direct row outside the range does not settle "no version is in it"
+/// while a file may declare one more: one that was not read, one with a
+/// computed name, and a parent that hands dependencies down or is not known.
+#[test]
+fn a_claim_on_a_version_waits_for_a_file_that_may_declare_another() {
+    const LEFT_1: &str = "<dependencies><dependency><groupId>org.ex</groupId><artifactId>left</artifactId><version>1.0</version></dependency></dependencies>";
+    const COMPUTED: &str = "<dependencies><dependency><groupId>org.ex</groupId><artifactId>left</artifactId><version>1.0</version></dependency><dependency><groupId>org.ex</groupId><artifactId>${undef}</artifactId><version>1.0</version></dependency></dependencies>";
+    let dir = fixture_dir();
+    let pom = |parent: &str, name: &str, body: &str| {
+        let parent = match parent {
+            "" => "<groupId>org.up</groupId><version>1</version>".to_string(),
+            p => format!(
+                "<parent><groupId>org.up</groupId><artifactId>{p}</artifactId><version>1</version><relativePath/></parent>"
+            ),
+        };
+        format!("<project>{parent}<artifactId>{name}</artifactId>{body}</project>")
+    };
+    let (whole, computed) = (pom("", "whole", LEFT_1), pom("", "computed", COMPUTED));
+    let (child, plain) = (pom("hands", "child", LEFT_1), pom("bare", "plain", LEFT_1));
+    let app = "<Project><ItemGroup><PackageReference Include=\"Left\" Version=\"1.0.0\" /></ItemGroup></Project>";
+    let b = build(
+        &dir,
+        vec![
+            repo_with(&dir, "v/whole", &whole),
+            repo_with(&dir, "v/computed", &computed),
+            repo_with(&dir, "v/child", &child),
+            repo_with(&dir, "v/plain", &plain),
+            repo_with(&dir, "z/hands", &pom("", "hands", LEFT_1)),
+            repo_with(&dir, "z/bare", &pom("", "bare", "")),
+            repo(
+                &dir,
+                "v/test",
+                &[("pom.xml", &whole), ("tests/a/pom.xml", "<project>\n")],
+            ),
+            repo(
+                &dir,
+                "v/npm",
+                &[("pom.xml", &whole), ("package.json", "{\n")],
+            ),
+            repo(
+                &dir,
+                "v/props",
+                &[
+                    ("App.csproj", app),
+                    ("Directory.Build.props", "<Project>\n"),
+                ],
+            ),
+        ],
+    );
+    let claim = |arm, rules: &[&str], repo: &str, c: &str| {
+        let core = core_on(&b, &b.graph, rules, arm);
+        let subject = json!({"coordinate": format!("{c}@[9.0,)"), "via": "direct"});
+        let claim = json!({"kind": "depends_on", "repo": repo, "subject": subject});
+        let a = ask(&core, "verify_claims", json!({"claims": [claim]}));
+        let r = &a["ok"]["results"][0];
+        let of = |k: &str| r[k].as_str().unwrap_or_else(|| panic!("{a}")).to_string();
+        (of("reason_code"), of("reason"), r["evidence"].to_string())
+    };
+    for (repo, more, c, file) in [
+        ("v/whole", None, LEFT, None),
+        // What another repository has does not matter.
+        ("v/whole", Some("v/computed"), LEFT, None),
+        ("v/computed", None, LEFT, Some("pom.xml")),
+        ("v/child", None, LEFT, Some("pom.xml")),
+        ("v/child", Some("z/hands"), LEFT, Some("pom.xml")),
+        ("v/plain", None, LEFT, Some("pom.xml")),
+        ("v/plain", Some("z/bare"), LEFT, None),
+        ("v/test", None, LEFT, Some("tests/a/pom.xml")),
+        // Nor what an npm package declares.
+        ("v/npm", None, LEFT, None),
+        ("v/props", None, NET, Some("Directory.Build.props")),
+    ] {
+        let rules: Vec<&str> = std::iter::once(repo).chain(more).collect();
+        let (code, why, evidence) = claim(Arm::Full, &rules, repo, c);
+        match file {
+            None => assert_eq!(code, "fact_outside", "{rules:?}: {why}"),
+            Some(file) => {
+                let at = format!("{repo}@main:{file}");
+                assert_eq!(code, "model_incomplete", "{rules:?}: {why}");
+                assert!(why.contains("may declare more"), "{rules:?}: {why}");
+                assert!(evidence.contains(&at), "{rules:?}: {evidence}");
+            }
+        }
+        let (code, ..) = claim(Arm::Deps1Verify, &rules, repo, c);
+        assert_eq!(code, "fact_outside", "{rules:?}");
+    }
+}
+
 /// A POM names a package by a property that nothing defines: the package can
 /// be the claimed one.
 #[test]
@@ -2110,8 +2647,8 @@ fn a_claim_beside_an_undefined_name_is_not_contradicted() {
             repo_with(&dir, "v/defined", &pom("right")),
         ],
     );
-    let verdict = |repo: &str, rules: &[&str]| {
-        let core = core_on(&b, &b.graph, rules, Arm::Full);
+    let verdict = |arm, repo: &str, rules: &[&str]| {
+        let core = core_on(&b, &b.graph, rules, arm);
         let subject = json!({"coordinate": LEFT, "via": "direct"});
         let claim = json!({"kind": "depends_on", "repo": repo, "subject": subject});
         let a = ask(&core, "verify_claims", json!({"claims": [claim]}));
@@ -2121,12 +2658,14 @@ fn a_claim_beside_an_undefined_name_is_not_contradicted() {
             r["reason"].as_str().unwrap().to_string(),
         )
     };
-    let (v, why) = verdict("v/undefined", &["v/undefined"]);
+    let (v, why) = verdict(Arm::Full, "v/undefined", &["v/undefined"]);
     assert_eq!(v, "unverifiable", "{why}");
     assert!(why.contains("v/undefined@main:pom.xml"), "{why}");
+    let (_, frozen) = verdict(Arm::Deps1Verify, "v/undefined", &["v/undefined"]);
+    assert!(!frozen.contains("may declare more"), "{frozen}");
     // Another repository does not matter, seen or not.
     for rules in [&["v/defined"][..], &["v/*"]] {
-        let (v, why) = verdict("v/defined", rules);
+        let (v, why) = verdict(Arm::Full, "v/defined", rules);
         assert_eq!(v, "contradicted", "{why}");
     }
 }
@@ -2189,6 +2728,111 @@ fn inherited_dependencies_are_disclosed() {
     let (r, a) = said(&["w/grandchild", "z/between"], "w/grandchild");
     assert_eq!(r, ["parent_not_read"], "{a}");
     assert!(!a.to_string().contains("hands"), "{a}");
+}
+
+/// Only the POM that names a parent elsewhere is told of it: not a module
+/// below it, whose parent is in the repository, nor one that imports a BOM.
+#[test]
+fn a_parent_elsewhere_is_said_of_the_pom_that_names_it() {
+    let dir = fixture_dir();
+    let root = "<project><parent><groupId>org.up</groupId><artifactId>up</artifactId><version>1</version><relativePath/></parent><artifactId>root</artifactId><packaging>pom</packaging><modules><module>a</module></modules></project>";
+    let child = "<project><parent><groupId>org.up</groupId><artifactId>root</artifactId><version>1</version></parent><artifactId>a</artifactId></project>";
+    let bom = "<project><groupId>org.ex</groupId><artifactId>b</artifactId><version>1</version><dependencyManagement><dependencies><dependency><groupId>org.ex</groupId><artifactId>bom</artifactId><version>1</version><type>pom</type><scope>import</scope></dependency></dependencies></dependencyManagement></project>";
+    let files = [("pom.xml", root), ("a/pom.xml", child), ("b/pom.xml", bom)];
+    let b = build(&dir, vec![repo(&dir, "w/tree", &files)]);
+    let core = core_on(&b, &b.graph, &["w/tree"], Arm::Deps);
+    let a = ask(&core, "lf_deps_dependencies", json!({"repo": "w/tree"}));
+    assert_eq!(reasons(&a), ["parent_not_read"], "{a}");
+    let h = hint(&a, "parent_not_read").unwrap();
+    assert!(h.starts_with("1 POM(s)"), "{h}");
+    assert!(h.ends_with(": w/tree@main:pom.xml (org.up:up:1)"), "{h}");
+}
+
+/// Parents that name each other are followed once.
+#[test]
+fn a_circle_of_parents_ends() {
+    let dir = fixture_dir();
+    let pom = |name: &str, parent: &str| {
+        format!(
+            "<project><parent><groupId>org.up</groupId><artifactId>{parent}</artifactId><version>1</version><relativePath/></parent><artifactId>{name}</artifactId><packaging>pom</packaging></project>"
+        )
+    };
+    let b = build(
+        &dir,
+        vec![
+            repo_with(&dir, "w/one", &pom("one", "two")),
+            repo_with(&dir, "w/two", &pom("two", "one")),
+        ],
+    );
+    let core = core_on(&b, &b.graph, &["w/*"], Arm::Deps);
+    let a = ask(&core, "lf_deps_dependencies", json!({"repo": "w/one"}));
+    assert!(reasons(&a).is_empty(), "{a}");
+}
+
+/// The files with a missing fact are looked up for a ref the caller sees.
+#[test]
+fn a_missing_fact_of_a_hidden_ref_is_not_looked_up() {
+    use lanternfish_deps::facts::{indirect, manifests};
+    use lanternfish_deps::query::Visible;
+    let f = fixture();
+    let conn = rusqlite::Connection::open(&f.graph).unwrap();
+    let main = "refs/heads/main".to_string();
+    let found = |vis: &Visible| {
+        let q = indirect::Query::default();
+        let at = ("f/add", main.as_str());
+        manifests::without_fact(&conn, at, &q, None, vis).unwrap()
+    };
+    assert_eq!(found(&Visible::All).files.len(), 1);
+    let other = [("f/several".to_string(), main.clone())];
+    assert!(
+        found(&Visible::Refs(other.into_iter().collect()))
+            .files
+            .is_empty()
+    );
+}
+
+/// A name that is no package, and a project that the build does not have, hide
+/// no package. A computed one in a script that others apply is said of both.
+#[test]
+fn a_row_without_a_name_is_told_from_one_that_names_nothing() {
+    let dir = fixture_dir();
+    let java = "plugins { id 'java' }\ndependencies {\n    implementation ";
+    let malformed = format!("{java}'org.ex:le ft:1.0'\n}}\n");
+    let gone = format!("{java}project(':gone')\n}}\n");
+    let convention = format!("{java}\"org.ex:${{undef}}:1.0\"\n}}\n");
+    let script = "buildSrc/src/main/groovy/org.ex.java.gradle";
+    let b = build(
+        &dir,
+        vec![
+            repo(
+                &dir,
+                "k/malformed",
+                &[SETTINGS, ("build.gradle", &malformed)],
+            ),
+            repo(&dir, "k/gone", &[SETTINGS, ("build.gradle", &gone)]),
+            repo(
+                &dir,
+                "k/convention",
+                &[
+                    SETTINGS,
+                    ("build.gradle", "plugins { id 'org.ex.java' }\n"),
+                    (script, &convention),
+                ],
+            ),
+        ],
+    );
+    let ask_wide = |r: &str| {
+        let core = core_on(&b, &b.graph, &[r], Arm::Deps);
+        let args = json!({"repo": r, "include_nonprimary": true});
+        ask(&core, "lf_deps_dependencies", args)
+    };
+    for r in ["k/malformed", "k/gone"] {
+        let a = ask_wide(r);
+        assert!(hint(&a, "computed_dependency").is_none(), "{a}");
+    }
+    let h = hint(&ask_wide("k/convention"), "computed_dependency").unwrap();
+    assert!(h.contains("k/convention@main:build.gradle"), "{h}");
+    assert!(h.contains(&format!("k/convention@main:{script}")), "{h}");
 }
 
 /// The parent is named as the POM writes it, with what settles the answer;
