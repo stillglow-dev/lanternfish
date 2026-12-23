@@ -186,6 +186,8 @@ pub struct PomModel {
     /// A build extension: a plugin with `<extensions>` (other than a
     /// literal `false`) or a `<build><extensions>` entry, profiles included.
     pub extensions: bool,
+    /// Line of the first entity that may stand for a declaration.
+    pub entity: Option<u32>,
 }
 
 impl PomModel {
@@ -320,6 +322,85 @@ pub(crate) fn build_classpath(section: &xml::Element) -> Vec<&xml::Element> {
     out
 }
 
+/// The line of the first entity below `e` that may stand for a declaration,
+/// or for a part of one other than its version. Only the elements that a
+/// name is read from are looked into: an entity in a description, a version
+/// or a property is no declaration. (What a property gives is checked where
+/// a name uses it.)
+fn entity_line(e: &xml::Element) -> Option<u32> {
+    crate::work::step(1);
+    // An entity can only stand for whole elements, so it cannot reach out of
+    // the element it is in.
+    let inside: &[&str] = match e.name.as_str() {
+        "project" | "profile" => &[
+            "parent",
+            "dependencies",
+            "dependencyManagement",
+            "properties",
+            "build",
+            "reporting",
+            "modules",
+            "profiles",
+        ],
+        "dependencyManagement" => &["dependencies"],
+        "build" => &["plugins", "pluginManagement", "extensions"],
+        "pluginManagement" | "reporting" => &["plugins"],
+        "plugin" => {
+            // The configuration of these plugins names packages, or changes
+            // which ones are published.
+            const CONFIGURED: [&str; 3] = [
+                "maven-compiler-plugin",
+                "maven-shade-plugin",
+                "flatten-maven-plugin",
+            ];
+            let id = e.text_of("artifactId").unwrap_or("");
+            if CONFIGURED.contains(&id) || xml::entity_at(id).is_some() {
+                &[
+                    "groupId",
+                    "artifactId",
+                    "dependencies",
+                    "executions",
+                    "configuration",
+                ]
+            } else {
+                &["groupId", "artifactId", "dependencies"]
+            }
+        }
+        "properties" => &[],
+        "executions" => &["execution"],
+        "execution" => &["phase", "goals", "configuration"],
+        "configuration" => &[
+            "annotationProcessorPaths",
+            "createDependencyReducedPom",
+            "shadedArtifactAttached",
+            "artifactSet",
+            "pomElements",
+            "flattenMode",
+        ],
+        "dependencies"
+        | "plugins"
+        | "extensions"
+        | "modules"
+        | "profiles"
+        | "goals"
+        | "annotationProcessorPaths"
+        | "artifactSet"
+        | "includes"
+        | "excludes"
+        | "pomElements" => {
+            return e.entity.or_else(|| e.children.iter().find_map(entity_line));
+        }
+        // A dependency, a parent, an extension, a processor path, and text.
+        _ => &["groupId", "artifactId", "scope"],
+    };
+    e.entity.or_else(|| {
+        e.children
+            .iter()
+            .filter(|c| inside.contains(&c.name.as_str()))
+            .find_map(entity_line)
+    })
+}
+
 /// Collect deps / managed / plugins / modules from `<project>` or `<profile>`.
 fn collect_section(e: &xml::Element, m: &mut PomModel, in_profile: bool) {
     if let Some(ds) = e.child("dependencies") {
@@ -418,6 +499,7 @@ pub fn parse_pom(
         artifact: root.text_of("artifactId").map(str::to_string),
         version: root.text_of("version").map(str::to_string),
         packaging: root.text_of("packaging").map(str::to_string),
+        entity: entity_line(&root),
         ..PomModel::default()
     };
     if let Some(p) = root.child("parent") {
@@ -992,7 +1074,8 @@ fn pom_publish(chain: &Chain<'_>, publishes: bool) -> PomPublish {
     if chain.missing_parent.is_some() || chain.ambiguous_parent.is_some() {
         return fixed(why::EXTERNAL_PARENT);
     }
-    if chain.capped {
+    // An entity may stand for a plugin that rewrites the POM.
+    if chain.capped || chain.links.iter().any(|(_, p)| p.entity.is_some()) {
         return fixed(why::COMPUTED_CONFIG);
     }
     if !publishes {
@@ -1243,6 +1326,14 @@ pub(crate) fn extract(
     }
     let paths: HashSet<&str> = files.iter().map(|(f, _)| f.path.as_str()).collect();
     for (p, f) in poms.iter().zip(&sources) {
+        if let Some(line) = p.entity {
+            out.diag(
+                at(f, line),
+                Severity::Info,
+                DiagCode::UnevaluatedExpression,
+                crate::model::not_in_full::ENTITY.into(),
+            );
+        }
         // A `<module>` with no POM at its place, or with one of another name.
         let gone = p.modules.iter().find(|(m, _)| {
             let pom = match m.ends_with(".xml") {
@@ -1321,6 +1412,14 @@ pub(crate) fn extract(
                     Some(Some(m)) => Resolution::InternalResolved { module: *m },
                     _ => Resolution::Pending,
                 },
+                _ if [&pr.group, &pr.artifact]
+                    .iter()
+                    .any(|n| xml::entity_at(n).is_some()) =>
+                {
+                    Resolution::Unresolved {
+                        reason: "the name has an XML entity, which is not expanded".into(),
+                    }
+                }
                 _ => Resolution::Pending,
             };
             let constraint = pr.version.as_deref().map(|v| version_constraint(v).0);
@@ -1515,9 +1614,12 @@ pub(crate) fn extract(
                     format!("{raw_name}: property expansion deeper than {max}"),
                 );
             }
-            if !unresolved.is_empty() || g.capped || a.capped {
+            let entity = xml::entity_at(&g.value).or(xml::entity_at(&a.value));
+            if !unresolved.is_empty() || g.capped || a.capped || entity.is_some() {
                 let reason = if g.capped || a.capped {
                     "property expansion hit the depth cap".to_string()
+                } else if unresolved.is_empty() {
+                    "the name has an XML entity, which is not expanded".to_string()
                 } else {
                     format!(
                         "property {} undefined{ext_note}",
@@ -1661,5 +1763,188 @@ mod tests {
         );
         assert_eq!(m.modules, [("extra".to_string(), 7)]);
         assert!(parse_pom("pom.xml", "b", "<settings/>", &Limits::DEFAULT).is_err());
+    }
+
+    fn read(spec: &[(&str, &str)]) -> crate::parser::ParseOutput {
+        let files: Vec<SourceFile> = spec
+            .iter()
+            .map(|(p, t)| SourceFile {
+                path: (*p).into(),
+                blob_oid: "a".repeat(40),
+                kind: crate::parser::FileKind::Manifest,
+                bytes: t.as_bytes().to_vec(),
+            })
+            .collect();
+        let snapshot = SnapshotId {
+            repo_id: "h/r".into(),
+            ref_name: "refs/heads/main".into(),
+            commit: "c".repeat(40),
+        };
+        crate::parser::EcosystemParser::parse(
+            &super::super::JvmParser,
+            &ParseInput {
+                snapshot: &snapshot,
+                files: &files,
+                gitlinks: &[],
+                symlinks: &[],
+                superproject_url: "",
+                limits: &Limits::DEFAULT,
+            },
+        )
+    }
+
+    /// The lines with a note that the POM is not read in full.
+    fn noted(pom: &str) -> Vec<u32> {
+        read(&[("pom.xml", pom)])
+            .diagnostics
+            .iter()
+            .filter(|d| d.message.starts_with(crate::model::not_in_full::PREFIX))
+            .filter_map(|d| d.provenance.line)
+            .collect()
+    }
+
+    const DOCTYPE: &str = "<!DOCTYPE project [<!ENTITY x SYSTEM \"x.xml\">]>\n";
+
+    fn pom(body: &str) -> String {
+        format!(
+            "{DOCTYPE}<project><groupId>g</groupId><artifactId>a</artifactId><version>1</version>\n{body}\n</project>\n"
+        )
+    }
+
+    /// An entity is not expanded, so what it stands for is not known.
+    #[test]
+    fn an_entity_that_can_hold_a_declaration_is_noted() {
+        for body in [
+            "&x;",
+            "<dependencies>&x;</dependencies>",
+            "<dependencies>&a-name-that-is-longer-than-most;</dependencies>",
+            "<dependencies><dependency><groupId>g</groupId><artifactId>b</artifactId></dependency>&x;</dependencies>",
+            "<dependencies><dependency>&x;<groupId>g</groupId><artifactId>b</artifactId></dependency></dependencies>",
+            "<dependencyManagement>&x;</dependencyManagement>",
+            "<dependencyManagement><dependencies>&x;</dependencies></dependencyManagement>",
+            "<dependencyManagement><dependencies><dependency><groupId>g</groupId><artifactId>b</artifactId><scope>&x;</scope></dependency></dependencies></dependencyManagement>",
+            "<parent>&x;</parent>",
+            "<parent><groupId>&x;</groupId><artifactId>p</artifactId><version>1</version></parent>",
+            "<properties>&x;</properties>",
+            "<modules>&x;</modules>",
+            "<modules><module>&x;</module></modules>",
+            "<profiles>&x;</profiles>",
+            "<profiles><profile>&x;</profile></profiles>",
+            "<profiles><profile><dependencies>&x;</dependencies></profile></profiles>",
+            "<build>&x;</build>",
+            "<build><plugins>&x;</plugins></build>",
+            "<build><plugins><plugin>&x;</plugin></plugins></build>",
+            "<build><plugins><plugin><artifactId>p</artifactId><dependencies>&x;</dependencies></plugin></plugins></build>",
+            "<build><pluginManagement><plugins>&x;</plugins></pluginManagement></build>",
+            "<build><extensions>&x;</extensions></build>",
+            "<build><extensions><extension>&x;</extension></extensions></build>",
+            "<build><plugins><plugin><artifactId>maven-compiler-plugin</artifactId><configuration>&x;</configuration></plugin></plugins></build>",
+            "<build><plugins><plugin><artifactId>maven-compiler-plugin</artifactId><configuration><annotationProcessorPaths>&x;</annotationProcessorPaths></configuration></plugin></plugins></build>",
+            "<build><plugins><plugin><artifactId>maven-compiler-plugin</artifactId><executions>&x;</executions></plugin></plugins></build>",
+            "<build><plugins><plugin><artifactId>maven-shade-plugin</artifactId><executions><execution><configuration><artifactSet>&x;</artifactSet></configuration></execution></executions></plugin></plugins></build>",
+            "<reporting><plugins>&x;</plugins></reporting>",
+        ] {
+            let mut lines = noted(&pom(body));
+            lines.dedup();
+            assert_eq!(lines, [3], "{body}");
+        }
+    }
+
+    /// Text, a version and what no build reads a name from hold none; the
+    /// five entities of XML and a character by its number are known.
+    #[test]
+    fn an_entity_that_holds_no_declaration_is_not_noted() {
+        const DEP: &str =
+            "<dependencies><dependency><groupId>g</groupId><artifactId>b</artifactId>";
+        for body in [
+            "<name>R&eacute;sum&eacute;</name><description>a&nbsp;b &x;</description>",
+            "<organization><name>&copy; A</name></organization>",
+            "<developers><developer><name>&x;</name></developer></developers>",
+            "<licenses>&x;</licenses>",
+            "<properties><v>&x;</v></properties>",
+            "<dependencies><!-- &x; --><![CDATA[&x;]]>&amp;&lt;&gt;&quot;&apos;&#65;&#x42;& x;</dependencies>",
+            &format!("{DEP}<version>&x;</version></dependency></dependencies>"),
+            &format!("{DEP}<exclusions>&x;</exclusions></dependency></dependencies>"),
+            "<build><finalName>&x;</finalName></build>",
+            "<build><plugins><plugin><artifactId>p</artifactId><configuration>&x;</configuration></plugin></plugins></build>",
+        ] {
+            assert_eq!(noted(&pom(body)), [0; 0], "{body}");
+        }
+    }
+
+    /// A name with an entity in it, directly or by a property, is no name.
+    #[test]
+    fn a_name_with_an_entity_is_not_known() {
+        for (props, name) in [
+            ("", "<groupId>g</groupId><artifactId>&x;</artifactId>"),
+            ("", "<groupId>&x;.b</groupId><artifactId>b</artifactId>"),
+            (
+                "<n>&x;</n>",
+                "<groupId>g</groupId><artifactId>${n}</artifactId>",
+            ),
+        ] {
+            let out = read(&[(
+                "pom.xml",
+                &pom(&format!(
+                    "<properties>{props}</properties><dependencies><dependency>{name}</dependency></dependencies>"
+                )),
+            )]);
+            let [row] = out.dependencies.as_slice() else {
+                panic!("{name}: {:?}", out.dependencies);
+            };
+            assert!(
+                matches!(&row.target, Resolution::Unresolved { .. }),
+                "{name}: {:?}",
+                row.target
+            );
+        }
+    }
+
+    /// So is a parent, which is noted too.
+    #[test]
+    fn a_parent_with_an_entity_is_not_known() {
+        for (name, known) in [
+            ("<groupId>g</groupId><artifactId>p</artifactId>", true),
+            ("<groupId>&x;</groupId><artifactId>p</artifactId>", false),
+            ("<groupId>g</groupId><artifactId>&x;</artifactId>", false),
+        ] {
+            let parent = format!("<parent>{name}<version>&x;</version></parent>");
+            let out = read(&[("pom.xml", &pom(&parent))]);
+            let target = &out.dependencies[0].target;
+            let unresolved = matches!(target, Resolution::Unresolved { .. });
+            assert_eq!(unresolved, !known, "{name}: {target:?}");
+        }
+    }
+
+    /// Twice the POM is about twice the work.
+    #[test]
+    fn the_work_of_entities_grows_with_the_pom() {
+        for part in ["&amp;", "&amp", "<module>m&amp;</module>", "<!---->&", "&;"] {
+            let steps = |n: usize| {
+                let body = format!("<modules>{}</modules>", part.repeat(n));
+                crate::work::steps_of(|| {
+                    parse_pom("pom.xml", "b", &pom(&body), &Limits::DEFAULT).unwrap();
+                })
+            };
+            let (one, two) = (steps(1000), steps(2000));
+            assert!(one > 1000 && two < one * 5 / 2, "{part}: {one} {two}");
+        }
+    }
+
+    /// A shade or flatten plugin may be among what an entity stands for.
+    #[test]
+    fn a_pom_with_an_entity_has_no_settled_published_form() {
+        const DEP: &str = "<dependencies><dependency><groupId>g</groupId><artifactId>b</artifactId><version>1</version></dependency></dependencies>";
+        for (more, want) in [
+            ("", PublishedForm::Confirmed),
+            (
+                "<build><plugins>&x;</plugins></build>",
+                PublishedForm::Unchecked,
+            ),
+        ] {
+            let out = read(&[("pom.xml", &pom(&format!("{DEP}{more}")))]);
+            let form = out.dependencies[0].published.as_ref().map(|p| p.form);
+            assert_eq!(form, Some(want), "{more}");
+        }
     }
 }

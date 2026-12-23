@@ -1993,6 +1993,8 @@ impl Builder<'_, '_> {
             && ai.missing.is_empty()
             && !gi.capped
             && !ai.capped
+            && xml::entity_at(&gi.value).is_none()
+            && xml::entity_at(&ai.value).is_none()
             && gi
                 .consulted
                 .iter()
