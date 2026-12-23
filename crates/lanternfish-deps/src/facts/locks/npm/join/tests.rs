@@ -1957,6 +1957,32 @@ fn a_mark_in_a_version_1_file_belongs_to_the_package_above_it() {
     assert_eq!(of("", "", &format!(",{}", b(mark))), NOT_COMPARED);
 }
 
+/// If the project brings packages along npm leaves out marks in a version 1
+/// file: what is below them can have come with them.
+#[test]
+fn a_version_1_file_of_a_project_with_a_bundle_lacks_marks() {
+    let of = |own: &str| {
+        let manifest = format!(r#"{{"dependencies":{{"a":"1"}}{own}}}"#);
+        let b = r#""dependencies":{"b":{"version":"2.0.0"}}"#;
+        let a = format!(r#""a":{{"version":"1.0.0","requires":{{"b":"^1"}},{b}}}"#);
+        state_v1(&manifest, &a)
+    };
+    assert_eq!(of(""), STALE);
+    assert_eq!(of(r#","bundleDependencies":["a"]"#), NOT_COMPARED);
+}
+
+/// npm can be told to leave peers alone, and then one that is there for another
+/// reason stays.
+#[test]
+fn a_peer_in_a_version_1_file_is_not_out_of_date() {
+    let of = |section: &str| {
+        let manifest = format!(r#"{{"{section}":{{"a":"^2"}}}}"#);
+        state_v1(&manifest, r#""a":{"version":"1.0.0"}"#)
+    };
+    assert_eq!(of("dependencies"), STALE);
+    assert_eq!(of("peerDependencies"), NOT_COMPARED);
+}
+
 /// Of what came along with one package a copy can lie where that package had
 /// it, however deep who needs it is. What the project brings along has the
 /// same mark, and then it is not known whose a mark below it is.

@@ -482,8 +482,9 @@ impl<'t, 'b> Join<'t, 'b> {
             let last = decides.entry((a.parent, a.name)).or_default();
             *last = (*last).max(order(a.kind));
         }
-        // A package of the repository can have come to bring others along since
-        // the lockfile was written, and then their marks are not there.
+        // If a package of the repository brings others along the marks do not
+        // tell what came with whom: version 1 then leaves some out, and it can
+        // have come to do that since the lockfile was written.
         let bundles = self.packages.iter().any(|p| p.bundles);
         for a in &self.beside.asked {
             let is_peer = matches!(a.kind, EdgeKind::Peer | EdgeKind::OptionalPeer);
@@ -563,7 +564,7 @@ impl<'t, 'b> Join<'t, 'b> {
             state = state.first(match fit {
                 Fit::Inside | Fit::Tag => StartsState::Read,
                 // It can be told to leave peers alone.
-                Fit::Outside if !(is_peer || a.is_in_bundle) && of.is_empty() => STALE,
+                Fit::Outside if !(is_peer || bundles || a.is_in_bundle) && of.is_empty() => STALE,
                 Fit::Outside | Fit::Unknown => NOT_COMPARED,
             });
         }
@@ -976,7 +977,7 @@ fn nested<'t>(
         out.state = out.state.first(match state {
             // Another package brought it in. npm looks for one that fits
             // both, unless it is told to leave peers alone.
-            STALE if d.optional_peer => NOT_COMPARED,
+            STALE if d.kind == EdgeKind::Peer => NOT_COMPARED,
             state => state,
         });
     }
