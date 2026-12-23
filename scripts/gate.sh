@@ -645,6 +645,12 @@ STEP_PID=""
 # The watcher of the deferred-test listing, and the listing's file (R32).
 LIST_WATCH=""
 LISTED=""
+# Waits until a child has ended. Not `wait`: a signal that stops the gate and
+# the child at the same moment can make bash forget that it has reaped the
+# child, and then `wait` never returns.
+ended() {
+  while kill -0 "$1"; do sleep 0.05; done 2>/dev/null
+}
 # Ends a watcher (its process id): itself first, so that it cannot go on to
 # stop anything; then its sleep. KILL: TERM can be ignored, by the gate's
 # caller or by cleanup(), and then is in the watcher too.
@@ -653,7 +659,7 @@ stop_watch() {
   [ -n "$1" ] || return 0
   sleeper="$(pgrep -P "$1" 2>/dev/null)"
   kill -KILL "$1" 2>/dev/null
-  wait "$1" 2>/dev/null
+  ended "$1"
   # shellcheck disable=SC2086
   [ -z "$sleeper" ] || kill -KILL $sleeper 2>/dev/null
 }
@@ -685,7 +691,7 @@ cleanup() {
     # A gate interrupted during the listing starts the grace period now.
     stop_watch "$LIST_WATCH"
     start_list_watch 0
-    wait "$STEP_PID" 2>/dev/null
+    ended "$STEP_PID"
     STEP_PID=""
   fi
   stop_watch "$LIST_WATCH"
@@ -696,7 +702,7 @@ cleanup() {
     # The step, and the test binary it was running.
     pkill -TERM -P "$STEP_PID" 2>/dev/null
     kill "$STEP_PID" 2>/dev/null
-    wait "$STEP_PID" 2>/dev/null
+    ended "$STEP_PID"
   fi
   if [ "$(cat "$LOCK/pid" 2>/dev/null || true)" = "$$" ]; then
     clean_tmp
