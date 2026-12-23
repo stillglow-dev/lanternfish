@@ -118,11 +118,13 @@ echo '[workspace]' >"$TMP/repo/Cargo.toml"
 echo "echo made >>'$TMP/fixtures.log'" >"$TMP/repo/fixtures/make_fixtures.sh"
 git -C "$TMP/repo" init -q
 
+# HOME is one of its own, beside the stand-ins: the step leaves what lies below
+# HOME out of the user's PATH, and the caller's may be above $TMP, or unset.
 SCRIPT_ARGS=--test-user
 run() { # run [VAR=value ...]: the step's output, then its exit code
   (cd "$TMP/repo" && env -u SSL_CERT_FILE -u CARGO_HTTP_CAINFO -u GIT_SSL_CAINFO -u CURL_CA_BUNDLE \
     -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u NO_PROXY -u http_proxy -u https_proxy -u all_proxy -u no_proxy \
-    PATH="$TMP/bin:$PATH" GIT_CONFIG_NOSYSTEM=1 LF_TEST_GIT_PREFIX="$PREFIX" LF_TEST_TOOL_DIR="$TMP/tools" "$@" \
+    HOME="$TMP/roothome" PATH="$TMP/bin:$PATH" GIT_CONFIG_NOSYSTEM=1 LF_TEST_GIT_PREFIX="$PREFIX" LF_TEST_TOOL_DIR="$TMP/tools" "$@" \
     bash scripts/cloud-setup.sh $SCRIPT_ARGS 2>&1; echo "exit $?")
 }
 reset() {
