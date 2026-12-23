@@ -1331,3 +1331,37 @@ fn a_manifest_with_too_many_facts_is_not_read_in_full() {
         assert_eq!(state(parser, files, 2), cut);
     }
 }
+
+/// Layouts of packages that were generated, locked by the tool itself and
+/// then changed (`changed`), a small part of thousands. `moved` are the
+/// manifests whose set of packages is another one once the tool has brought
+/// the lockfile up to date (Cargo 1.100, npm 10.9). None of them may be read,
+/// and those that were read when this was written (`read`) stay so.
+#[test]
+fn generated_layouts_are_read_only_if_the_tool_agrees() {
+    #[derive(serde::Deserialize)]
+    struct Layout {
+        shape: String,
+        changed: String,
+        moved: Vec<String>,
+        read: Vec<String>,
+        files: std::collections::BTreeMap<String, String>,
+    }
+    for text in [
+        include_str!("fixtures/cargo-layouts.json"),
+        include_str!("fixtures/npm-layouts.json"),
+    ] {
+        let layouts: Vec<Layout> = serde_json::from_str(text).unwrap();
+        assert_eq!(layouts.len(), 36);
+        for (i, l) in layouts.iter().enumerate() {
+            let files: Vec<(&str, &str)> = l.files.iter().map(|(p, t)| (&p[..], &t[..])).collect();
+            let got = join(&files);
+            for manifest in l.moved.iter().chain(&l.read) {
+                let is_read = got.state(manifest) == "read";
+                let name = format!("{i}: {} {}, {manifest}", l.shape, l.changed);
+                assert_eq!(is_read, l.read.contains(manifest), "{name}");
+                assert!(!is_read || !l.moved.contains(manifest), "{name}");
+            }
+        }
+    }
+}
