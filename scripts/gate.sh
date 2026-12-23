@@ -645,17 +645,17 @@ STEP_PID=""
 # The watcher of the deferred-test listing, and the listing's file (R32).
 LIST_WATCH=""
 LISTED=""
-# The watcher first, so that it cannot go on to stop anything; then its
-# sleep. KILL: one that cleanup() started ignores TERM.
-stop_list_watch() {
+# Ends a watcher (its process id): itself first, so that it cannot go on to
+# stop anything; then its sleep. KILL: TERM can be ignored, by the gate's
+# caller or by cleanup(), and then is in the watcher too.
+stop_watch() {
   local sleeper
-  [ -n "$LIST_WATCH" ] || return 0
-  sleeper="$(pgrep -P "$LIST_WATCH" 2>/dev/null)"
-  kill -KILL "$LIST_WATCH" 2>/dev/null
-  wait "$LIST_WATCH" 2>/dev/null
+  [ -n "$1" ] || return 0
+  sleeper="$(pgrep -P "$1" 2>/dev/null)"
+  kill -KILL "$1" 2>/dev/null
+  wait "$1" 2>/dev/null
   # shellcheck disable=SC2086
-  [ -n "$sleeper" ] && kill -KILL $sleeper 2>/dev/null
-  LIST_WATCH=""
+  [ -z "$sleeper" ] || kill -KILL $sleeper 2>/dev/null
 }
 # Send a signal only while the listing is still this gate's child.
 signal_listing() {
@@ -683,14 +683,14 @@ cleanup() {
   trap '' INT TERM HUP
   if [ -n "$LISTED" ] && [ -n "$STEP_PID" ]; then
     # A gate interrupted during the listing starts the grace period now.
-    stop_list_watch
+    stop_watch "$LIST_WATCH"
     start_list_watch 0
     wait "$STEP_PID" 2>/dev/null
     STEP_PID=""
   fi
-  stop_list_watch
+  stop_watch "$LIST_WATCH"
   [ -n "$LISTED" ] && rm -f "$LISTED" "$LISTED.timeout"
-  [ -n "$WATCH" ] && kill "$WATCH" 2>/dev/null
+  stop_watch "$WATCH"
   if [ -n "$STEP_PID" ]; then
     # The step, and the test binary it was running.
     pkill -TERM -P "$STEP_PID" 2>/dev/null
@@ -1082,7 +1082,8 @@ if [ -n "$SLOW_SAY" ] && [ -n "$SLOW_FILTER" ] && [ -n "$TEST_ARGS" ] &&
     wait "$STEP_PID" 2>/dev/null
     lrc=$?
     STEP_PID=""
-    stop_list_watch
+    stop_watch "$LIST_WATCH"
+    LIST_WATCH=""
     [ "$lrc" -eq 0 ] || echo "== deferred: exit $lrc (stopped after $LIST_S s, or failed)" >>"$LOG"
     if [ -e "$LISTED.timeout" ]; then
       echo "== deferred: listing timed out after $LIST_S s" >>"$LOG"

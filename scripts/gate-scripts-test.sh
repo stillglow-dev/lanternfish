@@ -56,6 +56,11 @@ export GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
 export REC="$TMP/rec" MODE=pass
 PS="$(command -v ps)" # not a stand-in, which the toys would find first
 export PS
+note() { # NAME PID
+  "$PS" -o lstart= -p "$2" >"$REC/$1.pid.start"
+  echo "$2" >"$REC/$1.pid"
+}
+export -f note
 
 git init -q -b main "$TMP/repo"
 cd "$TMP/repo" || exit 1
@@ -84,11 +89,6 @@ if os.environ["MODE"] == "meet":
 print("a: last line", file=sys.stderr)
 PY
 cat >ops/x/b-test.sh <<'SH'
-note() { # NAME PID
-  "$PS" -o lstart= -p "$2" >"$REC/$1.pid.start"
-  echo "$2" >"$REC/$1.pid"
-}
-export -f note
 echo b >>"$REC/ran"
 echo "b: out"
 [ "$MODE" != fail ] || { echo "b: this one fails"; exit 3; }
@@ -194,6 +194,10 @@ pkill() {
   sleep "${PKILL_LATE:-0}"
   command pkill "$@"
 }
+# The watcher of the disk notes itself and its sleep.
+sleep() {
+  if [ "$1" = 20 ]; then bash -c 'note sleeper $$; note watcher $PPID; exec sleep 20'; else command sleep "$1"; fi
+}
 gate="$1"
 shift
 source "$gate" --full HEAD
@@ -267,6 +271,13 @@ truth "each file's output is whole, under its name, in the listed order" \
   "$([ "$(grep -v -e '^== ' -e '^--- ' <<<"$log")" = "$want" ]; echo $?)" "$log"
 truth "the record beside the pass lists the files as before" \
   "$(grep -qx 'scripts=eval/test_a.py ops/x/b-test.sh scripts/c-test.sh scripts/d-test.sh scripts/e-test.sh' "$LF_GATE_DIR/proof/$(git rev-parse HEAD)"; echo $?)"
+START=(python3 -I -c 'import os, signal, sys
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+os.execvp(sys.argv[1], sys.argv[1:])')
+gate pass
+truth "a gate that ignores TERM: when it has ended, so have its watcher of the disk and that one's sleep" \
+  "$([ "$rc" = 0 ] && [ -s "$REC/watcher.pid" ] && [ -z "$(noted)" ]; echo $?)" "exit $rc, left: $(noted), $out"
+START=(env)
 
 # ---- the limit
 export LF_GATE_SCRIPT_JOBS=2
@@ -446,6 +457,7 @@ start_stop
 group="$GATE_PID"
 kill -KILL "$GATE_PID"
 wait_gate 30
+kill -KILL $(cat "$REC/watcher.pid" "$REC/sleeper.pid") # a killed gate cannot
 gone "the gate is killed: its files are stopped all the same" 20
 kill -KILL -- "-$group" 2>/dev/null
 rm -rf "$LF_GATE_DIR/lock"
@@ -464,7 +476,6 @@ wait_gate 30
 sleep 4
 truth "the gate is killed before the runner is there: no file is started" \
   "$([ -e "$REC/runner.starts" ] && [ ! -e "$REC/ran" ]; echo $?)" "$(cat "$REC/ran" 2>&1)"
-# (What a killed gate cannot stop itself: its watcher of the disk.)
 kill -KILL -- "-$group" 2>/dev/null
 rm -rf "$LF_GATE_DIR/lock"
 
