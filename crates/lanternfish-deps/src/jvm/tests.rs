@@ -4474,6 +4474,11 @@ fn a_block_is_silent_only_on_what_is_understood() {
         "helper.get(x, this)",
         "x['a'] = libs.left",
         "println(dependency('g:a:1'))",
+        "def d = thing { y }",
+        "def d = thing(libs.left) { y }",
+        "apply more",
+        "def d = new Left(this)",
+        "def d = new Left(x, project)",
         "addsLeft; api 'g:a:1'",
         "x.addsLeft; api 'g:a:1'",
         "xs.findAll { addsLeft }",
@@ -4517,6 +4522,8 @@ fn a_block_is_silent_only_on_what_is_understood() {
         "def c = Foo::class",
         "for (x in y) { break }",
         "xs.findAll { it }",
+        "apply plugin: 'java'",
+        "def d = new Left(x.project)",
         "def x = 1\n    x\n        .toString()",
         "xs.each({ api it })",
         "xs.each() { api it }",
@@ -4802,6 +4809,44 @@ fn the_work_on_the_places_grows_with_the_script() {
     for (what, make) in forms {
         let (one, two) = (steps(&make(1000)), steps(&make(2000)));
         assert!(two <= one * 5 / 2, "{what}: {one} {two}");
+    }
+}
+
+/// A name that the script gives to a configuration is one wherever it is
+/// called; another name is not.
+#[test]
+fn a_configuration_of_the_script_is_known_by_its_name() {
+    let run = |file: &str, s: &str| noted(file, &format!("{s}\nx.left(libs.a)\n"), &[]);
+    for s in [
+        "configurations { left }",
+        "configurations { left; right }",
+        "configurations { left { transitive = false } }",
+        "configurations {\n    left\n    right\n}",
+        "configurations { create('left') }",
+        "configurations.create('left')",
+        "configurations.register('left') { }",
+    ] {
+        assert!(run("build.gradle", s), "{s}");
+    }
+    for s in [
+        "create('left')",
+        "x.create('left')",
+        "configurations { left.extendsFrom api }",
+        "configurations.named('left')",
+        "left",
+    ] {
+        assert!(!run("build.gradle", s), "{s}");
+    }
+    let s = "configurations { all { } }\nx.all(libs.a)\n";
+    assert!(!noted("build.gradle", s, &[]));
+    for s in [
+        "val left by configurations.creating",
+        "configurations { val left by creating }",
+    ] {
+        assert!(run("build.gradle.kts", s), "{s}");
+    }
+    for s in ["val left by lazy { x }", "configurations { left }"] {
+        assert!(!run("build.gradle.kts", s), "{s}");
     }
 }
 
