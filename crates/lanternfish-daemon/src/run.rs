@@ -826,6 +826,12 @@ type Died = mpsc::Sender<String>;
 /// current step and save their budgets (R112 review M1) **[T]**.
 pub const SYNC_STOP_WAIT: Duration = Duration::from_secs(10);
 
+/// What is left of [`SYNC_STOP_WAIT`] for the thread of the graph builds,
+/// `elapsed` after the stop began: it shares the bound of the sync threads.
+fn deps_stop_wait(elapsed: Duration) -> Duration {
+    SYNC_STOP_WAIT.saturating_sub(elapsed)
+}
+
 /// The sync threads still running (R112 review M1): a stop waits for them,
 /// so each one's final budget save lands before the process exits.
 #[derive(Debug, Default)]
@@ -894,6 +900,39 @@ mod running_tests {
         });
         assert!(r2.wait_idle(Duration::from_secs(10)));
         assert!(t.join().is_err());
+    }
+
+    /// A stop takes 10 s at most, and the thread of the graph builds gets
+    /// only what the sync threads left of them.
+    #[test]
+    fn a_stop_waits_ten_seconds_in_all() {
+        let s = Duration::from_secs;
+        assert_eq!(SYNC_STOP_WAIT, s(10));
+        for (elapsed, left) in [(0, 10), (4, 6), (10, 0), (11, 0)] {
+            assert_eq!(deps_stop_wait(s(elapsed)), s(left), "{elapsed}");
+        }
+    }
+
+    /// With the setting off there is a thread only when something of the
+    /// program's is left.
+    #[test]
+    fn no_deps_thread_without_need() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = Config::parse(&format!(
+            "data_dir = {:?}\nroles = [\"index\"]\n[serve]\nlisten = \"127.0.0.1:0\"\n\
+             [auth]\nmode = \"static\"\nstatic_tokens = \"/nonexistent\"\n",
+            tmp.path()
+        ))
+        .unwrap();
+        let deps = cfg.deps_dir();
+        assert!(DepsThread::start(&cfg).unwrap().is_none());
+        std::fs::create_dir(&deps).unwrap();
+        std::fs::write(deps.join("CURRENT"), "theirs").unwrap();
+        assert!(DepsThread::start(&cfg).unwrap().is_none());
+        std::fs::write(deps.join("lock"), deps_build::LOCK_MARK).unwrap();
+        let t = DepsThread::start(&cfg).unwrap().expect("a thread");
+        assert!(t.running.wait_idle(Duration::from_secs(60)));
+        assert!(!deps.exists());
     }
 }
 
@@ -1371,10 +1410,7 @@ pub fn run(cfg: Config) -> Result<()> {
     // behind: nothing it has not finished is ever read.
     if let Some(d) = &deps {
         d.signal.stop();
-        if !d
-            .running
-            .wait_idle(SYNC_STOP_WAIT.saturating_sub(stopping.elapsed()))
-        {
+        if !d.running.wait_idle(deps_stop_wait(stopping.elapsed())) {
             log::event(LogLevel::Warn, "index", "deps_stop_timeout", &[]);
         }
     }

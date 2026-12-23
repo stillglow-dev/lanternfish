@@ -1256,7 +1256,15 @@ fn a_mount_in_the_place_of_the_directory_is_emptied() {
     std::fs::create_dir(fx.dir()).unwrap();
     common::bind(&volume, &fx.dir());
     fx.publish();
+    // It is taken when it is empty, as any other directory.
+    let Outcome::Failed(e) = fx.wake(&fx.host("")) else {
+        panic!("taken over");
+    };
+    assert!(e.contains("lost+found"), "{e}");
+    assert_eq!(fx.files(), ["lost+found"]);
+    std::fs::remove_dir(fx.dir().join("lost+found")).unwrap();
     assert!(matches!(fx.wake(&fx.host("")), Outcome::Built(_)));
+    std::fs::create_dir(fx.dir().join("lost+found")).unwrap();
     fx.leave();
     remove_unused_once(&fx.dir());
     assert_eq!(fx.files(), ["lost+found"]);
@@ -1286,8 +1294,20 @@ fn what_the_program_does_not_make_stays() {
     assert_eq!(fx.files(), names);
     assert_eq!(mode_of(&fx.dir()), 0o555);
     std::fs::set_permissions(fx.dir(), std::fs::Permissions::from_mode(0o755)).unwrap();
-    // Beside ours, with the setting on and off.
+    // Nor with the setting on, at no try: no build, and it is said.
     fx.publish();
+    let h = fx.host("");
+    for _ in 0..2 {
+        let Outcome::Failed(e) = fx.wake(&h) else {
+            panic!("taken over");
+        };
+        let dir = fx.dir().display().to_string();
+        assert!(e.contains(&dir) && e.contains("correct data_dir"), "{e}");
+        assert_eq!(fx.files(), names);
+        assert_eq!(mode_of(&fx.dir()), 0o755);
+    }
+    assert_eq!(fx.builds(), 0);
+    // Beside ours, with the setting on and off.
     fx.leave();
     assert!(matches!(fx.wake(&fx.host("")), Outcome::Built(_)));
     assert_eq!(fx.files().len(), 3 + names.len(), "{:?}", fx.files());
@@ -1310,6 +1330,26 @@ fn a_directory_without_write_permission_goes() {
     }
     remove_unused_once(&fx.dir());
     assert!(!fx.dir().exists());
+}
+
+/// A build ends the last step of a removal too: no mark stays behind beside
+/// the directory.
+#[test]
+fn a_build_ends_an_interrupted_removal() {
+    let _log = log_sink::shared();
+    let fx = Fx::new();
+    fx.publish();
+    let gone = fx.root.join("data/deps.removed");
+    for left in [true, false] {
+        if left {
+            std::fs::create_dir(fx.dir()).unwrap();
+        } else {
+            std::fs::remove_dir_all(fx.dir()).unwrap();
+        }
+        std::fs::write(&gone, LOCK_MARK).unwrap();
+        assert!(matches!(fx.wake(&fx.host("")), Outcome::Built(_)));
+        assert!(!gone.exists());
+    }
 }
 
 /// A manifest copy that goes while it is read, under a newer generation, is

@@ -1317,6 +1317,37 @@ fn deps_of_somebody_else_stay() {
     }
 }
 
+/// With the setting on (tests only) it is not taken over either: the log
+/// says where it is and what to do, and the rest of the daemon goes on.
+#[test]
+fn deps_of_somebody_else_are_not_taken_over() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let c = deps_config(dir.path(), "", "[deps]\nenabled = true");
+    common::private_data_dir(&c);
+    let deps = dir.path().join("data/deps");
+    std::fs::create_dir_all(deps.join("phoenix")).unwrap();
+    std::fs::write(deps.join("phoenix/a.ex"), "theirs").unwrap();
+    std::fs::set_permissions(&deps, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let before = tree(&deps);
+    let mut d = common::spawn(&c, &[("LANTERNFISH_TEST_DEPS", "1".into())]);
+    d.wait_query(Duration::from_secs(60));
+    let said = common::eventually(Duration::from_secs(60), "the refusal", || {
+        let log = d.log.lock().unwrap();
+        let line = log.lines().find(|l| l.contains("deps_build_failed"));
+        line.map(str::to_string)
+    });
+    for part in [&deps.display().to_string(), "phoenix", "correct data_dir"] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    common::send_sigterm(&d.child);
+    let status = common::eventually(Duration::from_secs(30), "exit after SIGTERM", || {
+        d.child.try_wait().unwrap()
+    });
+    assert!(status.success(), "{status:?}");
+    assert_eq!(tree(&deps), before);
+}
+
 /// The process ends only when the thread of the graph builds has: what that
 /// thread does after the shutdown is still logged.
 #[test]
