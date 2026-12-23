@@ -4,7 +4,7 @@
 //! processing instructions and a DOCTYPE (skipped, internal subset
 //! included). Entities are never expanded beyond the five predefined ones
 //! and numeric character references, so there is no entity-expansion
-//! attack surface. Nesting is capped; nothing here panics on any input.
+//! attack surface; an element with any other one says so. Nesting is capped; nothing here panics on any input.
 
 /// One element: local name (namespace prefix dropped), 1-based line of its
 /// start tag, concatenated direct text, and child elements.
@@ -14,6 +14,9 @@ pub(crate) struct Element {
     pub line: u32,
     pub text: String,
     pub children: Vec<Element>,
+    /// Line of the first entity in the direct text that is not expanded. It
+    /// can stand for text or for child elements.
+    pub entity: Option<u32>,
 }
 
 impl Element {
@@ -114,6 +117,45 @@ fn local_name(qname: &str) -> &str {
     qname.rsplit(':').next().unwrap_or(qname)
 }
 
+/// Where the first entity reference `&name;` of `s` starts. A character by
+/// its number is none.
+pub(crate) fn entity_at(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        crate::work::step(1);
+        if b[i] != b'&' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while b.get(i).copied().is_some_and(is_name_byte) {
+            i += 1;
+        }
+        if i > start + 1 && b.get(i) == Some(&b';') {
+            return Some(start);
+        }
+    }
+    None
+}
+
+/// The line of the first entity of the text `raw`, which starts on `line`,
+/// that [`decode_entities`] keeps.
+fn unknown_entity(raw: &str, line: u32) -> Option<u32> {
+    let mut at = 0;
+    loop {
+        let rest = raw.get(at..)?;
+        let i = entity_at(rest)?;
+        let known = ["&lt;", "&gt;", "&amp;", "&quot;", "&apos;"];
+        if !known.iter().any(|k| rest[i..].starts_with(k)) {
+            let before = raw[..at + i].bytes().filter(|&c| c == b'\n').count();
+            return Some(line.saturating_add(u32::try_from(before).unwrap_or(u32::MAX)));
+        }
+        at += i + 1;
+    }
+}
+
 /// Decode the predefined entities and numeric references in `raw`.
 /// Unknown entities are kept verbatim.
 fn decode_entities(raw: &str, out: &mut String) {
@@ -172,7 +214,7 @@ pub(crate) fn parse(
     while let Some(ch) = c.peek() {
         if ch != b'<' {
             // Text run.
-            let start = c.i;
+            let (start, line) = (c.i, c.line);
             while c.peek().is_some_and(|x| x != b'<') {
                 c.bump();
             }
@@ -180,6 +222,7 @@ pub(crate) fn parse(
             if stack.len() > 1 {
                 if let Some(top) = stack.last_mut() {
                     decode_entities(raw, &mut top.text);
+                    top.entity = top.entity.or_else(|| unknown_entity(raw, line));
                 }
             } else if !raw.trim().is_empty() {
                 return Err(c.err("text outside the root element"));
@@ -209,8 +252,22 @@ pub(crate) fn parse(
             let mut bracket = 0usize;
             let mut closed = false;
             c.advance(2);
-            while let Some(x) = c.bump() {
+            while let Some(x) = c.peek() {
+                // A comment or an instruction can hold any character.
+                let end: &[u8] = match x {
+                    b'<' if c.starts_with(b"<!--") => b"-->",
+                    b'<' if c.starts_with(b"<?") => b"?>",
+                    b'"' => b"\"",
+                    b'\'' => b"'",
+                    _ => b"",
+                };
+                c.bump();
                 match x {
+                    _ if !end.is_empty() => {
+                        if !c.skip_past(end) {
+                            break;
+                        }
+                    }
                     b'[' => bracket += 1,
                     b']' => bracket = bracket.saturating_sub(1),
                     b'>' if bracket == 0 => {
@@ -372,5 +429,25 @@ mod tests {
                 let _ = parse(s, 8, 100);
             }
         }
+    }
+
+    /// A bracket between quotes, and a quote in a comment, are text.
+    #[test]
+    fn a_declaration_ends_where_it_ends() {
+        for subset in [
+            "<!ENTITY a \"[\">",
+            "<!ENTITY a ']>'>",
+            "<!-- it's ]> -->",
+            "<?a ' ]> ?>",
+        ] {
+            let src = format!("<!DOCTYPE p [{subset}]>\n<p>x<!-- ]> --></p>");
+            let root = parse(&src, 8, 100).unwrap_or_else(|e| panic!("{subset}: {e:?}"));
+            assert_eq!(
+                (root.name.as_str(), root.text.as_str()),
+                ("p", "x"),
+                "{subset}"
+            );
+        }
+        assert!(parse("<!DOCTYPE p [<!ENTITY a \"]>\n<p/>", 8, 100).is_err());
     }
 }

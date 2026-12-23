@@ -843,6 +843,13 @@ pub mod not_in_full {
     pub const MEMBERS: &str = "not read in full: it names members in a way that is not read";
     /// A workspace member that is a symbolic link.
     pub const LINK: &str = "not read in full: a member is a symbolic link; not followed";
+    /// Maven: an entity of the POM that may stand for a declaration.
+    pub const ENTITY: &str = "not read in full: it uses an XML entity, which is not expanded";
+    /// A section that is not read, or is written in a way that is not.
+    pub const SECTION: &str =
+        "not read in full: it declares dependencies in a place that is not read";
+    /// npm, yarn, pnpm: overrides and package extensions.
+    pub const ELSEWHERE: &str = "not read in full: it gives a package of others another dependency";
     /// A lockfile that records a workspace member the tree does not have.
     pub const LOCKED_MEMBER: &str =
         "not read in full: it records a member that is not in this snapshot";

@@ -1004,9 +1004,10 @@ fn bare(v: &View<'_>, i: usize, now: Around) -> bool {
         step(1);
         k += 2;
     }
+    let last = toks.get(k).map_or(t.line, |n| n.line);
     let ends = toks
         .get(k + 1)
-        .is_none_or(|n| n.is_p('}') || n.is_p(';') || (n.line > t.line && !n.is_p('.')));
+        .is_none_or(|n| n.is_p('}') || n.is_p(';') || (n.line > last && !n.is_p('.')));
     // The value of a closure: `map { it.name }`.
     ends && !(now.over && (k > i || t.is_id("it")))
 }

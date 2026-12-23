@@ -955,7 +955,7 @@ fn walk_override(
 
 /// The package an override selector targets: the last name of `a>b`
 /// (pnpm), `**/b` / `a/b` / `a/@s/b` (yarn), `b@1` (npm, pnpm).
-fn override_target(k: &str) -> &str {
+pub(crate) fn override_target(k: &str) -> &str {
     let tail = k.rsplit('>').next().unwrap_or(k);
     let tail = tail.trim_start_matches("**/");
     let segs: Vec<&str> = tail.split('/').collect();
