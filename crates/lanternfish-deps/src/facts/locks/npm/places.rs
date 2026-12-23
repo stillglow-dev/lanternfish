@@ -240,6 +240,13 @@ impl<'t> Places<'t> {
         p.is_package && p.up == Some(above)
     }
 
+    /// Where a walk goes on that passes over the package installed in this
+    /// folder. `None`: it is not installed, or there is nothing above.
+    pub(super) fn above_package(&self, folder: Folder) -> Option<Folder> {
+        let p = &self.places[folder as usize];
+        self.places[p.up.filter(|_| p.is_package)? as usize].up
+    }
+
     /// Call once every folder is there, before the first walk.
     pub(super) fn finish(&mut self) {
         // A folder is made after the one above it.

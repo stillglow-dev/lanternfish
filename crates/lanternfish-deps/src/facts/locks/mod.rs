@@ -955,7 +955,8 @@ pub enum StartsReason {
     /// does not have, or has in a form that is not read.
     PackageMissing,
     /// npm: a package needs a peer that is not installed. npm can have been
-    /// told to leave peers out, and installs it once it is not.
+    /// told to leave peers out, and installs it once it is not. Or an optional
+    /// peer is not there, and something else can bring it.
     PeerNotInstalled,
     /// npm: a package is installed that nothing in the lockfile leads to, so
     /// it is not known who needs it.

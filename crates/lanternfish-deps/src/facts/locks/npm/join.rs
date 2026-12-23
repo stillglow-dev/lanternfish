@@ -23,24 +23,28 @@
 //! | `peerDependencies` | compared; partial if one is not installed: only some versions of npm do that, and it can be told not to |
 //! | `peerDependenciesMeta` | compared |
 //! | a peer, of any package, that is installed in a version it does not ask for | partial |
+//! | an optional peer, of any package, with a copy of its own beside another version further up; a package that is there for optional peers alone; one that is marked as `extraneous` | partial for the modules that reach it: npm 11 takes some of them away that npm 10 keeps |
+//! | an optional peer, of any package, that is not installed, while another package needs one of that name that is not there either | partial for the modules that reach who states it: npm can add it once it finds one |
 //! | a peer, of any package, that has to be there and is not installed | partial. Version 1 does not state peers, so a module that reaches a package through it is partial at best |
 //! | a package that the lockfile lacks or that was skipped, and another one needs | partial for the modules that reach who needs it. npm leaves out what a folder outside the project needs |
 //! | an optional dependency, of any package, that has no entry | partial for the modules that reach who states it: npm lists one for every platform, and can lose it |
-//! | a version that is not what a package asks for | partial, but for what that package names in its `bundleDependencies` (version 1: what is marked right below it) and what is below a package with a lockfile of its own. What a package brings along has to be below it |
+//! | an optional dependency of a package of the repository that has no entry | partial: npm leaves it out if no version fits |
+//! | a version that is not what a package asks for | partial, and out of date if the project or a member needs it: npm keeps what an override left that is gone. But not for what that package names in its `bundleDependencies` (version 1: what is marked right below it) and what is below a package with a lockfile of its own. What a package brings along has to be below it |
 //! | a package that nothing leads to, from any package of the repository | partial: it is not known who needs it. In version 1 it can be a peer |
 //! | a range, `npm:name@range` | compared with the version locked, if the text has changed |
 //! | a tag | compared by its text; partial for version 1, which does not repeat it, and if it leads to a git repository or to a package of the repository |
 //! | a git or `https:` address | compared by its text, and with where the package that it leads to is from |
 //! | a package from an address, that another one asks for by a range | its version is compared; partial if it is not known, as in version 1 |
-//! | `file:` to a folder | compared, and its own `package.json`; partial if that was not read, and for version 1 |
+//! | `file:` to a folder | compared, and its own `package.json`; partial if that was not read or has changed, and for version 1 |
 //! | `file:` to an archive, or a folder that was installed as a copy | partial: what it holds is not read |
 //! | `workspaces` | compared; partial for a glob with `{`, `[`, `(` or a backslash that can name a package below |
 //! | a `package.json` above that was not read | partial: it can be the root |
-//! | `overrides` of the root | one rule for a name and for all who ask for it: compared, whoever asks has to get what it says |
+//! | `overrides` of the root | one rule for a name and for all who ask for it: compared, whoever asks has to get what it says, else partial |
+//! | an override for what a package of the repository asks for itself, or for a member, with another text | partial: npm refuses it for the project |
 //! | any other rule for a name: more than one, below a package, for a range of versions (`x@1`), or one that gives another package or an address | which one is in force for whom is not worked out: read only if what is installed is what each of them says and what is asked for as well, else partial |
 //! | an override with an empty text or `*`, or with rules for others only | gives nothing by itself, but takes a package out of a wider rule: counts as one of several |
 //! | an override for a package that another one brings along, or that a package of the repository asks for itself or names in its `bundleDependencies`, or for a peer | npm can pass over it: read only if it agrees with both, else partial |
-//! | an override that was taken away | seen by a version that is not in the range asked for |
+//! | an override that was taken away | seen by a version that is not in the range asked for: partial |
 //! | `overrides` of another package, `resolutions` | npm does not read them |
 //! | `name` | compared for members; a folder is found by its path |
 //! | `version` | compared where another package of the repository asks for it; partial if one of a registry does |
@@ -54,6 +58,7 @@
 //! what the lockfile has, so there are packages too many and none too few.
 
 use std::cell::RefCell;
+use std::collections::hash_map::Entry;
 use std::rc::Rc;
 
 use super::super::join::{
@@ -106,6 +111,13 @@ pub(crate) struct Package<'m> {
     /// Whether it has `bundleDependencies`.
     pub(crate) bundles: bool,
     pub(crate) declared: Vec<Declared<'m>>,
+}
+
+impl Package<'_> {
+    /// Its name. One without goes by that of its folder.
+    fn called(&self) -> &str {
+        self.name.unwrap_or_else(|| basename(&self.dir))
+    }
 }
 
 /// A module that a lockfile is in force for: the project in its folder or a
@@ -214,10 +226,14 @@ pub(crate) fn occurrence<'m>(
                 found.push(module);
                 continue;
             }
+            let is_folder = i >= manifests.len();
             state = state.first(match module.state {
                 // It says nothing of a package in another folder.
                 _ if !p.dir.is_empty() && join.beside.written.is_some() => NOT_COMPARED,
                 StartsState::Read => StartsState::Read,
+                // Whether npm goes by what is in such a folder now depends on
+                // more than the lockfile.
+                StartsState::Partial(StartsReason::StaleLockfile) if is_folder => NOT_COMPARED,
                 StartsState::NoOwnEntry | StartsState::Partial(StartsReason::StaleLockfile) => {
                     STALE
                 }
@@ -315,7 +331,7 @@ impl<'t, 'b> Join<'t, 'b> {
         if self.beside.written.is_some() || p.dir.is_empty() {
             return StartsState::Read;
         }
-        let name = p.name.unwrap_or_else(|| basename(&p.dir));
+        let name = p.called();
         let Some(n) = self.entries[i] else {
             // A new member, which can take the place of another package.
             return STALE;
@@ -374,7 +390,11 @@ impl<'t, 'b> Join<'t, 'b> {
         };
         let mut out = vec![of_all; n];
         for (gaps, state) in [
+            (&self.for_optional_peers(), NOT_COMPARED),
+            (&self.beside.extraneous, NOT_COMPARED),
+            (&self.beside.own_copy_of_peer, NOT_COMPARED),
             (&self.beside.gaps, MISSING),
+            (&self.beside.peer_can_come, NO_PEER),
             (&self.beside.without_optional, NO_OPTIONAL),
         ] {
             if gaps.is_empty() {
@@ -387,6 +407,86 @@ impl<'t, 'b> Join<'t, 'b> {
             }
         }
         out
+    }
+
+    /// The entries that are there for optional peers alone, or for what those
+    /// brought in. npm 11 takes some of them away that npm 10 keeps.
+    fn for_optional_peers(&self) -> HashSet<u32> {
+        let mut edges = self.graph.edges.iter();
+        if !edges.any(|e| e.kind == EdgeKind::OptionalPeer) {
+            return HashSet::new();
+        }
+        let edges = self.graph.edges.iter();
+        let edges = edges.filter(|e| e.kind != EdgeKind::OptionalPeer);
+        let edges = edges.map(|e| (e.child, e.parent));
+        let own = self.beside.own.keys();
+        let own = own.filter_map(|f| match self.beside.places.slot(*f) {
+            Slot::Entry(n) => Some(n),
+            _ => None,
+        });
+        let needed = leading_to(self.graph.entries.len(), edges, own);
+        let all = (0u32..).zip(needed);
+        all.filter(|(_, is)| !is).map(|(n, _)| n).collect()
+    }
+
+    /// Whether a rule is for something that a package of this repository asks
+    /// for itself, and has another text. npm refuses that for the project, and
+    /// does not always go by it for a member.
+    fn overrules(&self, rest: Rest<'t>) -> Result<bool, UsedUp> {
+        if rest.overrides.is_empty() {
+            return Ok(false);
+        }
+        let mut work = rest.work.borrow_mut();
+        // The text for each name; `None` if there is more than one.
+        let mut asked: HashMap<&str, Option<&str>> = HashMap::new();
+        for d in self.packages.iter().flat_map(|p| &p.declared) {
+            let text = asked.entry(d.name).or_insert(Some(d.spec));
+            *text = text.filter(|t| *t == d.spec);
+        }
+        // The project asks for its members too, by their folders.
+        let in_workspace = self.members.values().filter(|(_, is_in)| *is_in);
+        let members = in_workspace.filter(|(p, _)| !p.dir.is_empty());
+        asked.extend(members.map(|(p, _)| (p.called(), None)));
+        let own: HashSet<&str> = self.packages.iter().map(Package::called).collect();
+        // Many rules share one text or stand below one name: each is looked at
+        // once.
+        let mut same: HashMap<(&str, Place<'_>), bool> = HashMap::new();
+        let mut is_own: HashMap<Place<'_>, bool> = HashMap::new();
+        for rule in rest.overrides {
+            let Some(asked) = asked.get(rule.name.as_str()) else {
+                continue;
+            };
+            let is_same = match (&rule.gives, asked) {
+                (Gives::Nothing, _) => true,
+                (Gives::Text(text), Some(asked)) if text.len() == asked.len() => {
+                    match same.entry((&rule.name, Place(text))) {
+                        Entry::Occupied(known) => *known.get(),
+                        Entry::Vacant(new) => {
+                            work.spend(text.len() / 64)?;
+                            *new.insert(**text == **asked)
+                        }
+                    }
+                }
+                _ => false,
+            };
+            if is_same {
+                continue;
+            }
+            let Some(below) = rule.below.as_deref() else {
+                return Ok(true);
+            };
+            let is_own = match is_own.entry(Place(below)) {
+                Entry::Occupied(known) => *known.get(),
+                Entry::Vacant(new) => {
+                    work.spend(below.len() / 64)?;
+                    *new.insert(own.contains(below))
+                }
+            };
+            if is_own {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The overrides by the name that they are for. Not one that stands below
@@ -402,9 +502,8 @@ impl<'t, 'b> Join<'t, 'b> {
         }
         let asked_for: HashSet<&str> = self.beside.asked.iter().map(|a| a.name).collect();
         let mut there = asked_for.clone();
-        // One without a name goes by that of its folder.
         let own = self.members.values();
-        there.extend(own.map(|(p, _)| p.name.unwrap_or_else(|| basename(&p.dir))));
+        there.extend(own.map(|(p, _)| p.called()));
         // Version 1 does not state what the project asks for.
         let declared = self.packages.iter().flat_map(|p| &p.declared);
         there.extend(declared.map(|d| d.name));
@@ -473,6 +572,9 @@ impl<'t, 'b> Join<'t, 'b> {
         if self.beside.without_peer.iter().any(|n| !is_own(*n)) {
             state = state.first(NO_PEER);
         }
+        if !matches!(self.overrules(rest), Ok(false)) {
+            state = state.first(NOT_COMPARED);
+        }
         let mut rules = self.rules(rest);
         // The text of a rule is read once, however many it is held to.
         let mut texts: HashMap<Place<'t>, Text<'t>> = HashMap::new();
@@ -539,8 +641,9 @@ impl<'t, 'b> Join<'t, 'b> {
             if is_ruled {
                 state = state.first(match by_rules {
                     Fit::Inside => StartsState::Read,
-                    Fit::Outside => STALE,
-                    Fit::Tag | Fit::Unknown => NOT_COMPARED,
+                    // The lockfile does not say which overrides it was made
+                    // with, and npm does not hold it to all that are new.
+                    Fit::Outside | Fit::Tag | Fit::Unknown => NOT_COMPARED,
                 });
                 continue;
             }
@@ -559,12 +662,15 @@ impl<'t, 'b> Join<'t, 'b> {
                 Text::Other => is_from(a, child, &self.members, &mut self.ranges),
                 text => fit(a.name, &text, child, a.address, &mut self.ranges),
             };
-            // If it is not what is asked for, npm looks for what is when it
-            // reads the lockfile, but not always for what came along.
+            // Of what the project or a member needs, npm looks for one that
+            // fits when it reads the lockfile. For all others it depends: an
+            // override that is gone can have left it so, and npm keeps that.
+            let is_needed =
+                matches!(a.kind, EdgeKind::Normal | EdgeKind::Dev) && !(bundles || a.is_in_bundle);
+            let by_module = self.members.get(&a.parent).is_some_and(|(_, is_in)| *is_in);
             state = state.first(match fit {
                 Fit::Inside | Fit::Tag => StartsState::Read,
-                // It can be told to leave peers alone.
-                Fit::Outside if !(is_peer || bundles || a.is_in_bundle) && of.is_empty() => STALE,
+                Fit::Outside if is_needed && by_module && of.is_empty() => STALE,
                 Fit::Outside | Fit::Unknown => NOT_COMPARED,
             });
         }
@@ -845,6 +951,8 @@ fn listed<'t>(
             }
             // npm installs nothing for a folder outside the project.
             None if is_outside && *locked == d.spec => StartsState::Read,
+            // npm leaves it out if no version fits.
+            None if d.kind == EdgeKind::Optional => NOT_COMPARED,
             None => STALE,
         };
         out.state = out.state.first(state);
@@ -951,6 +1059,8 @@ fn nested<'t>(
                 out.state = out.state.first(match d.kind {
                     // npm of that time installs none, a later one does.
                     EdgeKind::Peer => NO_PEER,
+                    // It leaves one out if no version fits.
+                    EdgeKind::Optional => NOT_COMPARED,
                     _ => STALE,
                 });
                 continue;
@@ -978,6 +1088,8 @@ fn nested<'t>(
             // Another package brought it in. npm looks for one that fits
             // both, unless it is told to leave peers alone.
             STALE if d.kind == EdgeKind::Peer => NOT_COMPARED,
+            // The file does not say that it was asked for.
+            STALE if d.kind == EdgeKind::Optional => NOT_COMPARED,
             state => state,
         });
     }
