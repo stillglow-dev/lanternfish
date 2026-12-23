@@ -903,19 +903,21 @@ def family(known, leaders):
     # The live processes among the known ones, what descends from them, and
     # the members of the leaders' process groups and, where ps gives its
     # number (not on macOS), session; parents before their children. A ps
-    # that failed is not an empty list, and is asked again: what stops the
+    # that failed or did not start is not an empty list, and is asked again: what stops the
     # gate can stop it too, though not through the gate's process group. With
     # no list at all: the known ones and the leaders' groups (kill takes the
     # negative number of its leader for a group).
     for _ in range(5):
-        ps = subprocess.run(["ps", "-ax", "-o", "pid=", "-o", "ppid=", "-o", "pgid=",
-                             "-o", "sess=", "-o", "stat="], start_new_session=True,
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
-        if ps.returncode == 0:
+        try:
+            ps = subprocess.check_output(["ps", "-ax", "-o", "pid=", "-o", "ppid=", "-o", "pgid=",
+                                          "-o", "sess=", "-o", "stat="],
+                                         start_new_session=True, stdin=subprocess.DEVNULL)
             break
+        except (OSError, subprocess.CalledProcessError):
+            pass
     else:
         return list({*known, *(-p for p in leaders)})
-    rows = [l.split() for l in ps.stdout.decode().splitlines()]
+    rows = [l.split() for l in ps.decode().splitlines()]
     rows = [[int(n) for n in r[:3]] + r[3:] for r in rows if len(r) == 5 and r[4][0] != "Z"]
     parent = {r[0]: r[1] for r in rows}
     found = {r[0] for r in rows if r[0] in known or r[2] in leaders or r[3] in map(str, leaders)}

@@ -187,7 +187,7 @@ cargo() {
 exec() {
   : >"$REC/runner.starts"
   sleep "${RUNNER_LATE:-0}"
-  PATH="${STUBS:+$STUBS:}$PATH"
+  PATH="${ONLY:-${STUBS:+$STUBS:}$PATH}"
   builtin exec "$@"
 }
 pkill() {
@@ -202,11 +202,12 @@ gate="$1"
 shift
 source "$gate" --full HEAD
 MOCK
-mkdir "$TMP/slow" "$TMP/broken" "$TMP/nosess"
+mkdir "$TMP/slow" "$TMP/broken" "$TMP/nosess" "$TMP/nops"
 printf '#!/bin/sh\n%s "$@" | awk "{ \\$4 = 0; print }"\n' "$PS" >"$TMP/nosess/ps" # as on macOS
 printf '#!/bin/sh\nsleep 0.3\nexec %s "$@"\n' "$PS" >"$TMP/slow/ps"
 printf '#!/bin/sh\nexit 1\n' >"$TMP/broken/ps"
 chmod +x "$TMP"/*/ps
+for p in bash python3 mktemp sleep rm ls wc grep; do ln -s "$(command -v "$p")" "$TMP/nops/$p"; done
 START=(env) # what starts the gate
 wait_gate() { # SECONDS: waits for the gate, so long at most; sets rc and out
   local end=$((SECONDS + $1))
@@ -424,14 +425,16 @@ STUBS="$TMP/slow" PKILL_LATE=0.2 stopped TERM -
 # ... and go on doing so, as a Ctrl-C held down does: ps is out of its reach.
 STUBS="$TMP/slow" stopped TERM - "TERM TERM TERM TERM TERM TERM TERM"
 # With no list at all, the files get their TERM all the same.
-STUBS="$TMP/broken" start_stop
-kill -TERM "$GATE_PID"
-wait_gate 30
-# (They get it at the same moment: a child may still die first, and its shell
-# not clean up.)
-truth "ps fails every time: the gate still stops, and the files could clean up" \
-  "$([ "$rc" = 130 ] && ! noted | grep -qx "$(cat "$REC/hung.pid")" && [ "$(ls -d "$REC"/own.* 2>/dev/null | wc -l)" -lt 9 ]; echo $?)" "exit $rc, $out"
-kill -KILL $(noted) 2>/dev/null
+for only in "" "$TMP/nops"; do
+  STUBS="$TMP/broken" ONLY="$only" start_stop
+  kill -TERM "$GATE_PID"
+  wait_gate 30
+  # (They get it at the same moment: a child may still die first, and its shell
+  # not clean up.)
+  truth "ps $([ -z "$only" ] && echo "fails every time" || echo "cannot be started"): the gate still stops, and the files could clean up" \
+    "$([ "$rc" = 130 ] && ! noted | grep -qx "$(cat "$REC/hung.pid")" && [ "$(ls -d "$REC"/own.* 2>/dev/null | wc -l)" -lt 9 ]; echo $?)" "exit $rc, $out"
+  kill -KILL $(noted) 2>/dev/null
+done
 
 # The runner alone is told, when only one file still runs.
 start_stop
