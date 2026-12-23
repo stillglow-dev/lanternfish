@@ -32,13 +32,17 @@ noted() { # the processes a toy noted that still run
   done
 }
 cleanup() {
+  # A second signal does not cut this short, and what still ran would write in
+  # the directory.
+  trap '' INT TERM HUP
   local p
-  [ -z "$GATE_PID" ] || kill -KILL "$GATE_PID" 2>/dev/null
+  [ -z "$GATE_PID" ] || { kill -TERM "$GATE_PID"; wait "$GATE_PID"; } 2>/dev/null
   # What a toy left behind when a check fails.
   for p in $(noted); do kill -KILL "$p" 2>/dev/null; done
   rm -rf "$TMP"
 }
 trap cleanup EXIT
+trap 'exit 143' INT TERM HUP
 FAILS=0
 truth() { # name, condition result (0 = ok), what to show when it fails
   if [ "$2" = 0 ]; then echo "ok   $1"; else
