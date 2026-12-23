@@ -31,10 +31,10 @@ Five things make it faster:
   `.config/nextest.toml`; a lock inside a test program does not hold
   across nextest's processes.
 - **The script test files run side by side**, half as many at once as the
-  run has CPUs (`LF_GATE_SCRIPT_JOBS` changes it). So a script test uses
-  temporary directories, ports and stand-in programs of its own, and stops
-  processes by their id, not by name. The log holds each file's output
-  whole, in the listed order, and names the files that failed. A file that
+  run has CPUs, but at least two (`LF_GATE_SCRIPT_JOBS` changes it). So a
+  script test uses temporary directories, ports and stand-in programs of its
+  own, and stops processes by their id, not by name. The log holds each file's
+  output whole, in the listed order, and names the files that failed. A file that
   still runs after an hour is stopped and fails the gate. So does a full gate
   that finds no such file, and a file whose path holds a space or any other
   character than letters, digits and `. _ / + -`.
