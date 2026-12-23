@@ -1322,3 +1322,104 @@ fn a_build_leaves_the_unfinished_file_of_another_alone() {
     drop(last);
     assert!(!tmp.exists());
 }
+
+/// A lockfile or a manifest that was not read counts once, whatever kept it
+/// from being read: an answer about indirect packages has it in one place of
+/// its count, and one about direct ones names the manifest and no lockfile.
+#[test]
+fn a_file_that_is_not_read_counts_once() {
+    use lanternfish_deps::facts::{indirect, manifests};
+    const NONE: &str = r#"{"name":"app"}"#;
+    const PY: &str = "[project]\nname = \"p\"\ndependencies = [\"left\"]\n";
+    const UV: &str = "version = 1\n[[package]]\nname = \"left\"\nversion = \"1.0\"\n";
+    type Entry = (&'static str, &'static [u8], &'static str);
+    // The files, the globs, `modules unclaimed locked`, and the manifests.
+    type Case = (
+        &'static [Entry],
+        &'static [&'static str],
+        &'static str,
+        &'static [&'static str],
+    );
+    let cases: &[Case] = &[
+        (&[("100644", b"package.json", NONE)], &[], "0 0 0", &[]),
+        // A lockfile beside a manifest that declares nothing.
+        (
+            &[
+                ("100644", b"package.json", NONE),
+                ("100644", b"yarn.lock", ""),
+            ],
+            &["yarn.lock"],
+            "1 0 1",
+            &[],
+        ),
+        (
+            &[
+                ("100644", b"package.json", NONE),
+                ("120000", b"yarn.lock", "x"),
+            ],
+            &[],
+            "1 0 1",
+            &[],
+        ),
+        // One without a manifest: no parser, the build's own choice, a link,
+        // and a path that is not UTF-8.
+        (&[("100644", b"k/yarn.lock", "")], &["k/**"], "1 1 0", &[]),
+        (&[("120000", b"k/yarn.lock", "x")], &[], "1 1 0", &[]),
+        (&[("100644", b"k\xff/Cargo.lock", "")], &[], "1 1 0", &[]),
+        (&[("120000", b"test/yarn.lock", "x")], &[], "0 0 0", &[]),
+        // A manifest that is a link, alone and beside such a lockfile.
+        (
+            &[("120000", b"package.json", "x")],
+            &[],
+            "1 1 0",
+            &["package.json"],
+        ),
+        (
+            &[
+                ("120000", b"package.json", "x"),
+                ("120000", b"yarn.lock", "x"),
+            ],
+            &[],
+            "1 1 0",
+            &["package.json"],
+        ),
+        // The configuration keeps no manifest from being read.
+        (
+            &[("100644", b"package.json", NONE)],
+            &["package.json"],
+            "0 0 0",
+            &[],
+        ),
+        (
+            &[
+                ("100644", b"pyproject.toml", PY),
+                ("100644", b"uv.lock", UV),
+            ],
+            &[],
+            "0 0 0",
+            &[],
+        ),
+        (
+            &[
+                ("100644", b"pyproject.toml", PY),
+                ("100644", b"uv.lock", UV),
+            ],
+            &["uv.lock"],
+            "1 0 1",
+            &[],
+        ),
+    ];
+    for (i, (files, globs, count, named)) in cases.iter().enumerate() {
+        let mut repo = Repo::new(&format!("once-{i}"));
+        repo.pin_entries("refs/heads/main", files);
+        let conn = build_with_real_readers(&repo, &never(globs));
+        let q = indirect::Query::default();
+        let all = lanternfish_deps::query::Visible::All;
+        let u = indirect::unread(&conn, &q, &all).unwrap();
+        let got = format!("{} {} {}", u.modules, u.unclaimed, u.locked);
+        assert_eq!(got, *count, "case {i}");
+        let found = manifests::unread(&conn, &[q], &all).unwrap().files;
+        let found: Vec<&str> = found.keys().map(|(_, _, path)| path.as_str()).collect();
+        assert_eq!(found, *named, "case {i}");
+    }
+}

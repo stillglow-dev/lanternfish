@@ -467,6 +467,20 @@ pub(super) fn read_notes(conn: &Connection, snapshot: i64) -> Result<Notes> {
             n.cut.insert(path);
         }
     }
+    // An npm or Cargo lockfile that is a link, or whose path is not UTF-8,
+    // has no note: its own row says so.
+    if super::store::has_lock_facts(conn) {
+        let mut st = conn.prepare_cached(
+            "SELECT path FROM bf_lockfile
+              WHERE snapshot_id = ?1 AND entries_reason IN ('symlink', 'not_utf8')",
+        )?;
+        for path in st.query_map(params![snapshot], |r| r.get::<_, String>(0))? {
+            let path = path?;
+            // Such a path stands between quotes.
+            let bare = path.strip_prefix('"').and_then(|p| p.strip_suffix('"'));
+            n.cut.insert(bare.unwrap_or(&path).to_string());
+        }
+    }
     Ok(n)
 }
 
