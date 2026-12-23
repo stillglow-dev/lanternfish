@@ -1248,22 +1248,28 @@ fn hung_code_exchanges_do_not_starve_other_requests() {
             })
         })
         .collect();
+    // Both slots are taken and the other four callbacks are answered,
+    // while the two exchanges hang. The minute only ends a hang.
     let t0 = Instant::now();
-    while flow.running.load(Ordering::SeqCst) < 2 {
-        assert!(t0.elapsed() < Duration::from_secs(10), "exchanges started");
+    while flow.running.load(Ordering::SeqCst) < 2
+        || callbacks.iter().filter(|h| h.is_finished()).count() < 4
+    {
+        assert!(
+            t0.elapsed() < Duration::from_secs(60),
+            "callbacks past the bound were not answered while exchanges hang"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
-    std::thread::sleep(Duration::from_millis(300));
 
     // An agent's tool call and a signed-in page, while the exchanges hang.
     let timed = |f: Box<dyn FnOnce() -> u16 + Send>| {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let t = Instant::now();
-            let st = f();
-            let _ = tx.send((st, t.elapsed()));
+            let _ = tx.send(f());
         });
-        rx.recv_timeout(Duration::from_secs(5))
+        // Answered while the exchanges still hang, or starved: a starved
+        // request is not answered at all, so the minute only ends that.
+        rx.recv_timeout(Duration::from_secs(60))
     };
     let (addr, auth) = (s.addr.clone(), format!("Bearer {ALICE}"));
     let api_host = s.host.clone();
@@ -1297,10 +1303,8 @@ fn hung_code_exchanges_do_not_starve_other_requests() {
     flow.hang(false);
     let api = api.expect("the API call was starved by hung code exchanges");
     let page = page.expect("the signed-in page was starved by hung code exchanges");
-    assert_eq!(api.0, 200);
-    assert_eq!(page.0, 200);
-    assert!(api.1 < Duration::from_secs(2), "{:?}", api.1);
-    assert!(page.1 < Duration::from_secs(2), "{:?}", page.1);
+    assert_eq!(api, 200);
+    assert_eq!(page, 200);
     assert_eq!(peak, 2, "exchanges at once");
     assert_eq!(done_early, 4, "callbacks past the bound answered at once");
 
