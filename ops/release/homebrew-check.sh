@@ -119,6 +119,10 @@ W="" TAPDIR="" INSTALLED=0 TAP_MADE=0 TAPNAME="" SRV_PID="" LIM_PID="" HELD="" S
 #   and the next step would run beside it.
 # - a directory or a background child is made and noted as ours with the
 #   signals held (hold, release).
+# Not covered: bash 5.2 (not 3.2) can send INT to itself for ever when an INT
+# comes in the microseconds in which it starts to wait for a foreground
+# command, ignored or not (wait_for in its jobs.c). Seen only with an INT every
+# millisecond.
 stays() { # WHAT BREW-ARGS: for cleanup, whose rc it sets
   [[ "$rc" != 0 ]] || rc=1
   echo "homebrew-check.sh: $1, and it is not removed by hand; remove it with: $BREW $2" >&2
