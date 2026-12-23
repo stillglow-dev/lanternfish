@@ -12,7 +12,12 @@
 //! the patches of the root. The entry of such a package has to list what the
 //! package asks for, all of it and nothing else. Whatever is not proven gives
 //! `partial` with a reason. Only a module that declares nothing is read
-//! whatever the others say: it has nothing indirect.
+//! whatever the others say: it has nothing indirect. That holds for a new
+//! member too, which has no entry yet: Cargo refuses the lockfile with
+//! `--locked` until it has added one, but `read` says that the list of the
+//! module's packages is whole, and that is so of an empty one. The entry leads
+//! to nothing and nobody asks for it, so the state of the other modules does
+//! not change.
 //!
 //! A `Cargo.lock` does not say for which features it was made. If a manifest
 //! asks for others of a crate, that crate can need more packages, and nothing
@@ -435,7 +440,7 @@ impl<'g> Lookup<'g> {
         let mut claims: HashMap<u32, Claims> = HashMap::new();
         // The names of what cannot be compared. The rest still is.
         let mut open: HashSet<u32> = HashSet::new();
-        let mut all_open = !p.in_full || !p.known || covered.has_replace;
+        let mut all_open = !p.known;
         for d in &p.declared {
             let compared = self.compare(own, d);
             if has_moved && self.has_choice(d) {

@@ -2741,3 +2741,70 @@ fn a_feature_takes_a_step_for_each_declaration_it_turns_on() {
     let more = |declarations| of(11, declarations) - of(10, declarations);
     assert_eq!(more(50) - more(40), 10);
 }
+
+/// A new member that declares nothing has no entry yet, and Cargo refuses the
+/// lockfile with `--locked`. But it needs no package, and nobody needs it.
+#[test]
+fn a_new_member_without_dependencies_leaves_the_lockfile_whole() {
+    let of = |new: &str| {
+        let member = ("m", "member", NEEDS_A);
+        let other = ("o", "other", "");
+        let got = workspace(
+            "[workspace]\nmembers = [\"*\"]\n",
+            &[member, other, ("new", "new", new)],
+        );
+        assert_eq!(got.starts("new/Cargo.toml"), [""; 0]);
+        ["m", "o", "new"].map(|dir| got.state(&format!("{dir}/Cargo.toml")))
+    };
+    assert_eq!(of(""), [AGREES, "read", "read"]);
+    assert_eq!(of("[features]\nx = []"), [AGREES, "read", "read"]);
+    // With one it needs something, and can move what the others get.
+    assert_eq!(of(NEEDS_A), [STALE, "read", NO_ENTRY]);
+}
+
+/// What is listed and not asked for is only out of date if nothing in doubt can
+/// ask for it.
+#[test]
+fn a_package_in_doubt_does_not_make_its_entry_stale() {
+    let (a, b) = (registry("a 1.2.0"), registry("b 1.0.0"));
+    let locked = lock(&[(&a, &[]), ("app 0.1.0", &["a", "b"]), (&b, &[])]);
+    let of = |a: &str, rest: &str| {
+        let manifest = app(&format!(
+            "[dependencies]\na = {{ version = \"1\"{a} }}\n{rest}"
+        ));
+        pair(&manifest, &locked).state("Cargo.toml")
+    };
+    assert_eq!(of("", ""), STALE);
+    // Not a feature: Cargo can take the manifest for something else.
+    assert_eq!(of(", features = [7]", ""), NOT_COMPARED);
+    let replace = "[replace]\n\"c:1.0.0\" = { path = \"c\" }";
+    // What takes the place of a crate has its name, and that is not `b`.
+    assert_eq!(of("", replace), STALE);
+}
+
+/// The time for one manifest grows with its length, not with the square of it.
+#[test]
+fn a_manifest_with_many_dependencies_takes_linear_time() {
+    let of = |n: usize| {
+        let names: Vec<String> = (0..n).map(|i| format!("c{i}")).collect();
+        let deps: String = names.iter().map(|c| format!("{c} = \"1\"\n")).collect();
+        let manifest = app(&format!("[dependencies]\n{deps}"));
+        let ids: Vec<String> = names
+            .iter()
+            .map(|c| registry(&format!("{c} 1.0.0")))
+            .collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut packages: Vec<Package<'_>> = vec![("app 0.1.0", &names)];
+        packages.extend(ids.iter().map(|id| (id.as_str(), &[][..])));
+        let locked = lock(&packages);
+        let once = || {
+            let start = std::time::Instant::now();
+            assert_eq!(pair(&manifest, &locked).state("Cargo.toml"), AGREES);
+            start.elapsed()
+        };
+        // The faster one, so that a pause of the machine does not count.
+        once().min(once())
+    };
+    let (few, many) = (of(1000), of(8000));
+    assert!(many < 24 * few, "{few:?} and {many:?}");
+}
