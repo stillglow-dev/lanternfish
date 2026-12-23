@@ -64,8 +64,11 @@ use crate::version::Version;
 /// that is not read and a project whose published name is computed. 9: the
 /// catalogs of yarn and bun are read, an alias in a catalog and
 /// `workspace:other@range` are rows of the real package, and so are the
-/// requirements of a setup.cfg for pbr.
-pub const RESOLVER_VERSION: &str = "9";
+/// requirements of a setup.cfg for pbr. 10: an entry of a catalog, an override
+/// or an extension is only certain in a form that is understood completely,
+/// the overrides of a `pnpm-workspace.yaml` are read, and MSBuild conditions
+/// are decided for imports, properties and items alike.
+pub const RESOLVER_VERSION: &str = "10";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;
