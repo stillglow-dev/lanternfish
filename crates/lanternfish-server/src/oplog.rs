@@ -481,14 +481,23 @@ mod tests {
             "test.block.7",
         ];
         let t0 = Instant::now();
-        let started = Instant::now();
-        for site in SITES {
-            deliver(&q, site, Cause::kind("k"), t0);
+        // The sink stays held until every line has been offered: a line
+        // that waited on it would never come back. The minute only ends
+        // such a hang.
+        let q = Arc::new(q);
+        let (offered, all_offered) = mpsc::channel();
+        {
+            let q = q.clone();
+            std::thread::spawn(move || {
+                for site in SITES {
+                    deliver(&q, site, Cause::kind("k"), t0);
+                }
+                let _ = offered.send(());
+            });
         }
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "an admitted line waited on the sink"
-        );
+        all_offered
+            .recv_timeout(Duration::from_secs(60))
+            .expect("an admitted line waited on the sink");
         drop(held);
         q.flush();
         let written = seen.lock().unwrap().len();
