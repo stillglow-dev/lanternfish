@@ -28,18 +28,52 @@ fn pair(manifest: &str, lock: &str) -> Joined {
     join(&[("package.json", manifest), ("package-lock.json", lock)])
 }
 
+/// The project itself, with these declarations and nothing else.
+fn project(declared: Vec<Declared<'_>>) -> Manifest<'_> {
+    Manifest {
+        module: ModuleIdx(0),
+        package: Package {
+            dir: String::new(),
+            name: None,
+            version: None,
+            in_full: true,
+            declared,
+        },
+        in_force: true,
+    }
+}
+
+fn alone(file: &SourceFile, project: Manifest<'_>, caps: &LockCaps) -> LockOccurrence {
+    let rest = Rest {
+        overrides: &[],
+        members_known: true,
+    };
+    occurrence(file, &[project], rest, |_| None, &Limits::DEFAULT, caps)
+}
+
 /// The state of a `package.json` with these fields beside a version 3 file
 /// whose own entry has `own`, and which has `a` 1.2.0 installed.
 fn state_v3(manifest: &str, own: &str) -> String {
-    let lock = v3(&[
-        &format!(r#""":{own}"#),
+    let own_entry = format!(r#""":{own}"#);
+    let mut packages = vec![
+        &own_entry[..],
         r#""node_modules/a":{"version":"1.2.0"}"#,
         r#""node_modules/alias":{"name":"real","version":"1.2.0"}"#,
         r#""node_modules/git":{"version":"1.2.0","resolved":"git+ssh://git@host.example/o/git.git#0123"}"#,
-        r#""node_modules/member":{"resolved":"packages/member","link":true}"#,
-        r#""packages/member":{"version":"1.2.0"}"#,
-    ]);
-    pair(manifest, &lock).state("package.json")
+    ];
+    if own.contains("member") {
+        packages.push(r#""node_modules/member":{"resolved":"packages/member","link":true}"#);
+        packages.push(r#""packages/member":{"version":"1.2.0"}"#);
+    }
+    join(&[
+        ("package.json", manifest),
+        ("package-lock.json", &v3(&packages)),
+        (
+            "packages/member/package.json",
+            r#"{"name":"member","version":"1.2.0"}"#,
+        ),
+    ])
+    .state("package.json")
 }
 
 /// The same for a version 1 file with this one dependency.
@@ -130,7 +164,8 @@ fn a_module_without_an_entry_is_not_read() {
             ]),
         ),
     ]);
-    assert_eq!(got.state("package.json"), "read");
+    // The new one can move what the others get.
+    assert_eq!(got.state("package.json"), STALE);
     assert_eq!(got.state("packages/new/package.json"), NO_ENTRY);
     assert!(got.starts("packages/new/package.json").is_empty());
     // One that declares nothing needs nothing.
@@ -341,6 +376,9 @@ fn a_package_can_be_a_peer_and_a_dev_dependency() {
     // npm goes by the dev dependency then.
     let peer = r#"{"peerDependencies":{"a":">=9"},"devDependencies":{"a":"^1.2.0"}}"#;
     assert_eq!(state_v3(peer, both), "read");
+    assert_eq!(state_v3(peer, peer), "read");
+    let alone = r#"{"peerDependencies":{"a":">=9"}}"#;
+    assert_eq!(state_v3(alone, alone), NOT_COMPARED);
 }
 
 #[test]
@@ -381,6 +419,11 @@ fn a_peer_that_is_no_longer_optional_has_to_be_installed() {
     ] {
         assert_eq!(state_v3(manifest, own), state, "{own} to {manifest}");
     }
+    // One that is installed and now optional can be left out.
+    let [plain, optional] = [plain, optional].map(|m| m.replace("gone", "a"));
+    assert_eq!(state_v3(&plain, &optional), "read");
+    assert_eq!(state_v3(&optional, &optional), "read");
+    assert_eq!(state_v3(&optional, &plain), STALE);
 }
 
 // -------------------------------------------------------------- version 1
@@ -389,7 +432,7 @@ fn a_peer_that_is_no_longer_optional_has_to_be_installed() {
 fn a_version_1_file_starts_at_the_direct_dependencies() {
     let got = pair(
         r#"{"dependencies":{"left":"^1.0.0"},"devDependencies":{"lint":"~5.0.0"},
-            "optionalDependencies":{"twin":"2.x"},"peerDependencies":{"nowhere":"1"}}"#,
+            "optionalDependencies":{"twin":"2.x"}}"#,
         include_str!("../../fixtures/npm-v1.json"),
     );
     assert_eq!(got.state("package.json"), "read");
@@ -419,7 +462,11 @@ fn a_version_1_file_without_dependencies_goes_with_a_module_that_has_none() {
     let state = |manifest: &str| pair(manifest, lock).state("package.json");
     assert_eq!(state(r#"{"name":"x"}"#), "read");
     assert_eq!(state(r#"{"dependencies":{"a":"1"}}"#), STALE);
-    assert_eq!(state(r#"{"peerDependencies":{"a":"1"}}"#), "read");
+    // Some versions of npm install a peer, others do not.
+    assert_eq!(state(r#"{"peerDependencies":{"a":"1"}}"#), NOT_COMPARED);
+    let optional = r#"{"peerDependencies":{"a":"1"},
+        "peerDependenciesMeta":{"a":{"optional":true}}}"#;
+    assert_eq!(state(optional), "read");
 }
 
 #[test]
@@ -479,14 +526,15 @@ fn a_version_1_address_is_compared_with_the_one_locked() {
         ("https://host.example/b.tgz", url.to_string(), STALE),
         ("https://host.example/a.tgz", registry.to_string(), STALE),
         ("^1.0.0", url.to_string(), STALE),
-        ("file:../a", path.to_string(), "read"),
-        ("../a", path.to_string(), "read"),
-        ("file:.././a/", path.to_string(), "read"),
+        // The file does not repeat what the folder declares.
+        ("file:../a", path.to_string(), NOT_COMPARED),
+        ("../a", path.to_string(), NOT_COMPARED),
+        ("file:.././a/", path.to_string(), NOT_COMPARED),
         ("file:../b", path.to_string(), STALE),
-        ("file:/v/a", r#""version":"file:/v/a""#.into(), "read"),
+        ("file:/v/a", r#""version":"file:/v/a""#.into(), NOT_COMPARED),
         ("file:/v/a", r#""version":"file:v/a""#.into(), STALE),
         ("file:v/a", r#""version":"file:/v/a""#.into(), STALE),
-        ("file:///v/a", r#""version":"file:/v/a""#.into(), "read"),
+        ("file:///v/a", r#""version":"file:/v/a""#.into(), NOT_COMPARED),
         ("file:../a", registry.to_string(), STALE),
         ("^1.0.0", path.to_string(), STALE),
         (
@@ -548,7 +596,7 @@ fn a_version_1_file_says_nothing_of_a_module_in_another_folder() {
         ("p/x/package.json", r#"{"dependencies":{"a":"1"}}"#),
         ("package-lock.json", &v1(&[r#""a":{"version":"1.2.0"}"#])),
     ]);
-    assert_eq!(got.state("package.json"), "read");
+    assert_eq!(got.state("package.json"), NOT_COMPARED);
     assert_eq!(got.state("p/x/package.json"), STALE);
     assert!(got.starts("p/x/package.json").is_empty());
 }
@@ -845,16 +893,8 @@ fn a_walk_that_was_stopped_compares_nothing() {
                 kind: crate::parser::FileKind::Lockfile,
                 bytes: text.clone().into_bytes(),
             };
-            let module = Manifest {
-                module: ModuleIdx(0),
-                dir: "",
-                name: None,
-                version: None,
-                in_full: true,
-                in_force: true,
-                declared: declared.to_vec(),
-            };
-            occurrence(&file, &[module], &Limits::DEFAULT, &caps).modules[0].state
+            let project = project(declared.to_vec());
+            alone(&file, project, &caps).modules[0].state
         };
         assert_eq!(state(9), StartsState::Read, "{text}");
         assert_eq!(
@@ -983,16 +1023,8 @@ fn state_under(version: u32, locked: &str, ranges: &[&str], caps: &LockCaps) -> 
         spec,
         optional_peer: false,
     };
-    let module = Manifest {
-        module: ModuleIdx(0),
-        dir: "",
-        name: None,
-        version: None,
-        in_full: true,
-        in_force: true,
-        declared: ranges.iter().map(|r| declared(r)).collect(),
-    };
-    occurrence(&file, &[module], &Limits::DEFAULT, caps).modules[0].state
+    let project = project(ranges.iter().map(|r| declared(r)).collect());
+    alone(&file, project, caps).modules[0].state
 }
 
 /// The comparisons of an npm lockfile are capped as well, in all and in
@@ -1038,4 +1070,236 @@ fn a_locked_version_that_is_none_is_not_compared() {
         assert_eq!(of("1.0.0", "^1"), StartsState::Read);
         assert_eq!(of("one", "*"), StartsState::Read);
     }
+}
+
+// ------------------------------------------- what the other manifests say
+
+/// The project in `app`, which asks for the folder `lib` beside it, locked
+/// with these fields of `lib`. That has these fields now.
+fn beside(locked: &str, lib: &str) -> String {
+    let lock = v3(&[
+        r#""":{"dependencies":{"lib":"file:../lib"}}"#,
+        &format!(r#""../lib":{{{locked}}}"#),
+        r#""node_modules/lib":{"resolved":"../lib","link":true}"#,
+    ]);
+    let mut files = vec![
+        (
+            "app/package.json",
+            r#"{"dependencies":{"lib":"file:../lib"}}"#,
+        ),
+        ("app/package-lock.json", &lock[..]),
+    ];
+    files.extend((!lib.is_empty()).then_some(("lib/package.json", lib)));
+    join(&files).state("app/package.json")
+}
+
+#[test]
+fn a_folder_outside_the_project_has_to_agree() {
+    let a = r#""dependencies":{"a":"1"}"#;
+    assert_eq!(beside("", r#"{"name":"lib"}"#), "read");
+    assert_eq!(beside(a, &format!("{{{a}}}")), "read");
+    assert_eq!(beside("", &format!("{{{a}}}")), STALE);
+    assert_eq!(beside(a, r#"{"dependencies":{"a":"2"}}"#), STALE);
+    assert_eq!(beside(a, "{}"), STALE);
+    // It is found by its path, whatever its name.
+    assert_eq!(beside("", r#"{"name":"other"}"#), "read");
+    assert_eq!(beside("", ""), NOT_COMPARED);
+    assert_eq!(beside("", "{"), NOT_COMPARED);
+}
+
+/// The state of a project with the folders `one` and `two`. It asks for
+/// `one`, and that for `two`, which now has these fields.
+fn through(two: &str) -> String {
+    let lock = v3(&[
+        r#""":{"dependencies":{"one":"file:one"}}"#,
+        r#""node_modules/one":{"resolved":"one","link":true}"#,
+        r#""node_modules/two":{"resolved":"two","link":true}"#,
+        r#""one":{"dependencies":{"two":"file:../two"}}"#,
+        r#""two":{"dependencies":{"a":"1"}}"#,
+        r#""node_modules/a":{"version":"1.2.0"}"#,
+    ]);
+    join(&[
+        ("package.json", r#"{"dependencies":{"one":"file:one"}}"#),
+        ("package-lock.json", &lock),
+        (
+            "one/package.json",
+            r#"{"dependencies":{"two":"file:../two"}}"#,
+        ),
+        ("two/package.json", two),
+    ])
+    .state("package.json")
+}
+
+#[test]
+fn a_folder_that_another_one_leads_to_has_to_agree() {
+    assert_eq!(through(r#"{"dependencies":{"a":"1"}}"#), "read");
+    assert_eq!(through(r#"{"dependencies":{"a":"1","b":"1"}}"#), STALE);
+}
+
+#[test]
+fn an_archive_or_a_copy_of_a_folder_is_not_compared() {
+    for spec in ["file:a.tgz", "file:lib"] {
+        let own = format!(r#"{{"dependencies":{{"lib":"{spec}"}}}}"#);
+        let lock = v3(&[
+            &format!(r#""":{own}"#),
+            &format!(r#""node_modules/lib":{{"version":"1.0.0","resolved":"{spec}"}}"#),
+        ]);
+        assert_eq!(pair(&own, &lock).state("package.json"), NOT_COMPARED);
+    }
+}
+
+#[test]
+fn a_dependency_that_is_gone_is_stale() {
+    let own = r#"{"dependencies":{"a":"^1.0.0"},"devDependencies":{"git":"o/git"}}"#;
+    let own = own.replace("o/git", "git+ssh://git@host.example/o/git.git");
+    assert_eq!(state_v3(&own, &own), "read");
+    assert_eq!(state_v3(r#"{"dependencies":{"a":"^1.0.0"}}"#, &own), STALE);
+}
+
+/// A workspace with these members, each its fields now and as locked, and
+/// what else the lockfile has.
+fn members_now(root: &str, members: &[(&str, &str, &str)], more: &[&str]) -> Joined {
+    let mut packages = vec![format!(r#""":{root}"#)];
+    let mut files = vec![("package.json".to_string(), root.to_string())];
+    for (name, now, locked) in members {
+        files.push((format!("p/{name}/package.json"), format!("{{{now}}}")));
+        packages.push(format!(r#""p/{name}":{{{locked}}}"#));
+        packages.push(format!(
+            r#""node_modules/{name}":{{"resolved":"p/{name}","link":true}}"#
+        ));
+    }
+    packages.extend(more.iter().map(|m| m.to_string()));
+    let packages: Vec<&str> = packages.iter().map(String::as_str).collect();
+    files.push(("package-lock.json".into(), v3(&packages)));
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (&p[..], &t[..])).collect();
+    join(&files)
+}
+
+#[test]
+fn every_member_has_to_agree() {
+    const A: &str = r#""node_modules/a":{"version":"1.2.0"}"#;
+    let needs = r#""name":"x","dependencies":{"a":"1"}"#;
+    let of = |y: &str, y_locked: &str| {
+        let root = r#"{"workspaces":["p/*"]}"#;
+        let members = [("x", needs, needs), ("y", y, y_locked)];
+        members_now(root, &members, &[A]).state("p/x/package.json")
+    };
+    let y = r#""name":"y","dependencies":{"a":"1"}"#;
+    assert_eq!(of(y, r#""dependencies":{"a":"1"}"#), "read");
+    assert_eq!(of(y, ""), STALE);
+    assert_eq!(of(r#""name":"y","dependencies":{"a":7}"#, ""), NOT_COMPARED);
+    // Another one can take the place of a package.
+    assert_eq!(of(r#""name":"a""#, ""), STALE);
+    assert_eq!(of(r#""name":"y""#, ""), "read");
+    // One that is no member any more.
+    let left = r#"{"workspaces":["p/x"]}"#;
+    let members = [("x", needs, needs), ("y", r#""name":"y""#, "")];
+    let got = members_now(left, &members, &[A]);
+    assert_eq!(got.state("p/x/package.json"), STALE);
+}
+
+/// npm gives a package of a registry the member only if its version is what
+/// that asks for.
+#[test]
+fn a_member_that_a_registry_package_needs_keeps_its_version() {
+    let of = |version: &str| {
+        let root = r#"{"workspaces":["p/*"],"dependencies":{"a":"1"}}"#;
+        let now = format!(r#""name":"b","version":"{version}""#);
+        let a = r#""node_modules/a":{"version":"1.2.0","dependencies":{"b":"^1.0.0"}}"#;
+        members_now(root, &[("b", &now, r#""version":"1.0.0""#)], &[a]).state("package.json")
+    };
+    assert_eq!(of("1.0.0"), "read");
+    assert_eq!(of("2.0.0"), NOT_COMPARED);
+}
+
+// -------------------------------------------------------------- overrides
+
+/// The state of a project that asks for `a` 1, which asks for `b` ^1, with
+/// this `overrides` and this version of `b` in the lockfile.
+fn overridden(overrides: &str, b: &str) -> String {
+    let lock = v3(&[
+        r#""":{"dependencies":{"a":"1"}}"#,
+        r#""node_modules/a":{"version":"1.2.0","dependencies":{"b":"^1.0.0"}}"#,
+        &format!(r#""node_modules/b":{{"version":"{b}"}}"#),
+    ]);
+    let manifest = format!(r#"{{"dependencies":{{"a":"1"}},"overrides":{overrides}}}"#);
+    pair(&manifest, &lock).state("package.json")
+}
+
+#[test]
+fn an_override_has_to_be_in_the_lockfile() {
+    for (overrides, b, state) in [
+        ("{}", "1.1.0", "read"),
+        (r#"{"b":"1.1.0"}"#, "1.1.0", "read"),
+        (r#"{"b":"2.0.0"}"#, "2.0.0", "read"),
+        // It was added, changed, or taken away.
+        (r#"{"b":"1.0.0"}"#, "1.1.0", STALE),
+        (r#"{"b":"3.0.0"}"#, "2.0.0", STALE),
+        ("{}", "2.0.0", STALE),
+        (r#"{"c":"1.0.0"}"#, "1.1.0", "read"),
+        (r#"{"b":{".":"1.0.0"}}"#, "1.1.0", STALE),
+        (r#"{"b":{"c":"1.0.0"}}"#, "1.1.0", "read"),
+        // For some only.
+        (r#"{"a":{"b":"1.0.0"}}"#, "1.1.0", NOT_COMPARED),
+        (r#"{"a":{"b":"1.1.0"}}"#, "1.1.0", "read"),
+        (r#"{"gone":{"b":"1.0.0"}}"#, "1.1.0", "read"),
+        (r#"{"b@^1.0.0":"1.0.0"}"#, "1.1.0", NOT_COMPARED),
+        // Not a version.
+        (r#"{"b":"o/b"}"#, "1.1.0", NOT_COMPARED),
+        (r#"{"b":"npm:b@1.1.0"}"#, "1.1.0", NOT_COMPARED),
+        (r#"{"b":7}"#, "1.1.0", NOT_COMPARED),
+        // What the project asks for itself.
+        (r#"{"b":"$a"}"#, "1.1.0", "read"),
+        (r#"{"b":"$a"}"#, "2.0.0", STALE),
+        (r#"{"b":"$gone"}"#, "1.1.0", NOT_COMPARED),
+    ] {
+        assert_eq!(overridden(overrides, b), state, "{overrides} with {b}");
+    }
+}
+
+/// When it reads the lockfile npm holds a package of the repository to its
+/// own ranges, and the peers of all packages.
+#[test]
+fn an_override_against_a_member_or_a_peer_is_not_compared() {
+    let of = |parent: &str, b: &str| {
+        let own = r#"{"dependencies":{"b":"2.0.0"}}"#;
+        let own = if parent.contains("peer") {
+            r#"{"dependencies":{"a":"1"}}"#
+        } else {
+            own
+        };
+        let lock = v3(&[
+            &format!(r#""":{own}"#),
+            r#""node_modules/a":{"version":"1.2.0","peerDependencies":{"b":"^1.0.0"}}"#,
+            &format!(r#""node_modules/b":{{"version":"{b}"}}"#),
+        ]);
+        let manifest = own.replace("}}", r#"},"overrides":{"b":"1.x || 2.x || 3.x"}}"#);
+        pair(&manifest, &lock).state("package.json")
+    };
+    assert_eq!(of("peer", "1.0.0"), "read");
+    assert_eq!(of("peer", "2.0.0"), NOT_COMPARED);
+    assert_eq!(of("own", "3.0.0"), NOT_COMPARED);
+}
+
+/// A package that comes with its own dependencies is taken as it is.
+#[test]
+fn what_a_package_brings_along_is_not_held_to_a_range() {
+    let of = |mark: &str| {
+        let lock = v3(&[
+            r#""":{"dependencies":{"a":"1"}}"#,
+            r#""node_modules/a":{"version":"1.2.0","dependencies":{"b":"^1.0.0"}}"#,
+            &format!(r#""node_modules/a/node_modules/b":{{"version":"2.0.0"{mark}}}"#),
+        ]);
+        pair(r#"{"dependencies":{"a":"1"}}"#, &lock).state("package.json")
+    };
+    assert_eq!(of(""), STALE);
+    assert_eq!(of(r#","inBundle":false"#), STALE);
+    assert_eq!(of(r#","inBundle":true"#), "read");
+    let old = |mark: &str| {
+        let b = format!(r#""dependencies":{{"b":{{"version":"2.0.0"{mark}}}}}"#);
+        let a = format!(r#""a":{{"version":"1.2.0","requires":{{"b":"^1.0.0"}},{b}}}"#);
+        state_v1(r#"{"dependencies":{"a":"1"}}"#, &a)
+    };
+    assert_eq!(old(""), STALE);
+    assert_eq!(old(r#","bundled":true"#), "read");
 }

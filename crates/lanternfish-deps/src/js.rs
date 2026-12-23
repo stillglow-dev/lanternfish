@@ -32,6 +32,7 @@
 //! plain scalars, comments, several documents) is parsed by a small bounded
 //! reader in [`yaml`]. Nothing is evaluated and no input can panic.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::Value;
@@ -134,6 +135,7 @@ struct Pkg {
     workspaces: Option<Vec<String>>,
     /// The names that `peerDependenciesMeta` marks as optional.
     optional_peers: HashSet<String>,
+    overrides: Vec<npm_join::Override>,
     deps: Vec<Decl>,
 }
 
@@ -472,7 +474,12 @@ impl<'a> Extractor<'a> {
             .filter_map(|tool| tool.get("name")?.as_str())
             .map(str::to_string)
             .collect();
+        let mut overrides = Vec::new();
+        if let Some(rules) = v.get("overrides") {
+            read_overrides(rules, None, &v, &mut overrides);
+        }
         Some(Pkg {
+            overrides,
             file: i,
             dir,
             name_line: name.as_ref().and_then(|_| lines.get("name", None)),
@@ -964,6 +971,16 @@ impl<'a> Extractor<'a> {
                 Some((at, (locks, not_npm.contains(dir))))
             })
             .collect();
+        // The workspaces of which it is not known whether they name a package.
+        let doubted: HashSet<&str> = found
+            .iter()
+            .filter_map(|of| match of {
+                Workspace::Unknown(folder) => Some(*folder),
+                _ => None,
+            })
+            .collect();
+        let by_dir: HashMap<&str, &Pkg> = pkgs.iter().map(|p| (p.dir.as_str(), p)).collect();
+        let left = RefCell::new(Work::new(globs::MAX_STEPS));
         let mut in_force: HashMap<usize, Vec<usize>> = HashMap::new();
         for (i, p) in pkgs.iter().enumerate() {
             let bs = self
@@ -1005,6 +1022,16 @@ impl<'a> Extractor<'a> {
 
         let cut = cut_files(&self.out.diagnostics);
         let in_full = |p: &Pkg| files.get(p.file).is_some_and(|f| !cut.contains(&f.path));
+        fn declare<'p>(p: &'p Pkg, dir: &str, in_full: bool) -> npm_join::Package<'p> {
+            npm_join::Package {
+                dir: dir.to_string(),
+                name: p.name.as_deref(),
+                version: p.version.as_deref(),
+                in_full,
+                declared: p.deps.iter().map(|d| declared(p, d)).collect(),
+            }
+        }
+        let package = |p, dir: &str| declare(p, dir, in_full(p));
         let midx = |i: usize| ModuleIdx(u32::try_from(i).unwrap_or(u32::MAX));
         for (dir, locks) in &given {
             for (file, tool, _) in locks {
@@ -1019,24 +1046,40 @@ impl<'a> Extractor<'a> {
                     _ => LockFormat::Npm,
                 };
                 let occurrence = if format == LockFormat::Npm {
-                    let manifests: Vec<npm_join::Manifest<'_>> = of
-                        .map(|(i, p)| npm_join::Manifest {
+                    let mut members_known = !doubted.contains(dir);
+                    let mut manifests: Vec<npm_join::Manifest<'_>> = Vec::new();
+                    for (i, p) in of {
+                        let in_force = !matches!(found.get(i), Some(Workspace::Unknown(_)));
+                        members_known &= in_force;
+                        manifests.push(npm_join::Manifest {
                             module: midx(i),
                             // A lockfile in force is in the module's folder
                             // or in one above it.
-                            dir: p
-                                .dir
-                                .strip_prefix(*dir)
-                                .unwrap_or(&p.dir)
-                                .trim_start_matches('/'),
-                            name: p.name.as_deref(),
-                            version: p.version.as_deref(),
-                            in_full: in_full(p),
-                            in_force: !matches!(found.get(i), Some(Workspace::Unknown(_))),
-                            declared: p.deps.iter().map(|d| declared(p, d)).collect(),
-                        })
-                        .collect();
-                    npm_join::occurrence(src, &manifests, self.input.limits, &LockCaps::DEFAULT)
+                            package: package(p, from_folder(dir, &p.dir)),
+                            in_force,
+                        });
+                    }
+                    let root = by_dir.get(dir);
+                    let rest = npm_join::Rest {
+                        overrides: root.map_or(&[], |p| &p.overrides),
+                        members_known: members_known && root.is_some(),
+                    };
+                    let other = |rel: &str| {
+                        let folder = join_rel(dir, rel)?;
+                        let p = by_dir.get(folder.as_str())?;
+                        // Many lockfiles can lead to one package.
+                        let mut left = left.borrow_mut();
+                        left.spend(1 + 16 * p.deps.len()).ok()?;
+                        Some(package(p, rel))
+                    };
+                    npm_join::occurrence(
+                        src,
+                        &manifests,
+                        rest,
+                        other,
+                        self.input.limits,
+                        &LockCaps::DEFAULT,
+                    )
                 } else {
                     not_parsed(
                         src,
@@ -1413,6 +1456,50 @@ fn choose_lock<'l>(
             .and_then(|ls| ls.iter().min_by_key(|l| l.rank(bs)))
             .map(|l| (d, l))
     })
+}
+
+/// The rules of `overrides`, those within others included. `below`: the name
+/// that these stand under. Nested as deep as the file, which is capped.
+fn read_overrides(
+    rules: &Value,
+    below: Option<&str>,
+    manifest: &Value,
+    out: &mut Vec<npm_join::Override>,
+) {
+    let Value::Object(rules) = rules else {
+        return;
+    };
+    for (key, value) in rules {
+        if key == "." {
+            continue;
+        }
+        let at = key.get(1..).and_then(|k| k.find('@')).map(|at| at + 1);
+        let name = at.map_or(key.as_str(), |at| &key[..at]);
+        // `$name` is what the project itself asks for under that name.
+        let spec = |v: &Value| match v {
+            Value::String(s) => match s.strip_prefix('$') {
+                None => Some(s.clone()),
+                Some(name) => SECTIONS
+                    .iter()
+                    .find_map(|(section, _)| manifest.get(section)?.get(name)?.as_str())
+                    .map(str::to_string),
+            },
+            _ => None,
+        };
+        let (spec, says) = match value {
+            Value::Object(inner) => (inner.get(".").and_then(spec), inner.contains_key(".")),
+            other => (spec(other), true),
+        };
+        if says {
+            out.push(npm_join::Override {
+                name: name.to_string(),
+                spec,
+                for_all: below.is_none() && at.is_none(),
+                below: below.map(str::to_string),
+            });
+        }
+        read_overrides(value, Some(name), manifest, out);
+    }
 }
 
 /// The locked entry for a declared dependency of the module at `dir`.

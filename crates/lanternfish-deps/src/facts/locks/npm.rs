@@ -53,10 +53,32 @@ struct Beside<'t> {
     places: Places<'t>,
     /// The fields of every entry that is not in a `node_modules`: the
     /// packages of this repository (versions 2 and 3).
-    own: HashMap<Folder, &'t Object<'t>>,
+    own: HashMap<Folder, Own<'t>>,
+    /// Every dependency that has a target, with the text that asks for it.
+    asked: Vec<Asked<'t>>,
     /// For version 1, `version` and `from` of each entry as written.
     /// `None` for the later versions.
     written: Option<Vec<(&'t str, Option<&'t str>)>>,
+}
+
+/// The entry of a package of this repository.
+#[derive(Clone, Copy)]
+struct Own<'t> {
+    /// Its folder as the file writes it; `""` for the project itself.
+    key: &'t str,
+    fields: &'t Object<'t>,
+}
+
+/// An edge as the parent states it.
+struct Asked<'t> {
+    parent: u32,
+    child: u32,
+    /// The name asked for, which can be an alias.
+    name: &'t str,
+    spec: &'t str,
+    kind: EdgeKind,
+    /// A package brought the child along: npm takes it as it is.
+    bundled: bool,
 }
 
 /// Read one lockfile and hand the graph to `then`, with what lies beside it
@@ -118,9 +140,11 @@ fn read_document<'t>(
         beside: Beside {
             places: Places::new(),
             own: HashMap::new(),
+            asked: Vec::new(),
             written: (version == "1").then(Vec::new),
         },
         resolved: Vec::new(),
+        bundled: HashSet::new(),
         stated: Vec::new(),
     };
     match (version, top.get("packages"), top.get("dependencies")) {
@@ -171,6 +195,8 @@ struct Reader<'t, 'c> {
     beside: Beside<'t>,
     /// `resolved` of each entry, without its `#...`.
     resolved: Vec<Option<&'t str>>,
+    /// The entries that came with another package, or bring a lockfile.
+    bundled: HashSet<u32>,
     stated: Vec<Stated<'t>>,
 }
 
@@ -283,6 +309,23 @@ impl<'t> Reader<'t, '_> {
         Ok(n)
     }
 
+    fn note_bundled(&mut self, n: u32, fields: &Object<'_>) {
+        let is_set = |k| match fields.get(k) {
+            None | Some(Value::Bool(false)) => false,
+            Some(_) => true,
+        };
+        let marks = [
+            "inBundle",
+            "bundled",
+            "hasShrinkwrap",
+            "bundleDependencies",
+            "bundledDependencies",
+        ];
+        if marks.into_iter().any(is_set) {
+            self.bundled.insert(n);
+        }
+    }
+
     // -------------------------------------------------- versions 2 and 3
 
     fn packages(&mut self, packages: &'t Object<'t>) -> Result<(), LockReason> {
@@ -320,8 +363,10 @@ impl<'t> Reader<'t, '_> {
                     let n = self.push(folder, entry, resolved)?;
                     if let Value::Object(fields) = &m.value {
                         if name.is_none() {
-                            self.beside.own.insert(folder, fields);
+                            let key = &m.key;
+                            self.beside.own.insert(folder, Own { key, fields });
                         }
+                        self.note_bundled(n, fields);
                         self.sections(n, folder, fields, name.is_none());
                     }
                 }
@@ -501,6 +546,7 @@ impl<'t> Reader<'t, '_> {
                 }
                 Some(entry) => {
                     let n = self.push(folder, entry, None)?;
+                    self.note_bundled(n, o);
                     if let Some(written) = &mut self.beside.written {
                         // An entry has a version that is text.
                         let version = text(o, "version").flatten().unwrap_or("");
@@ -573,6 +619,14 @@ impl<'t> Reader<'t, '_> {
             match landing {
                 Landing::At(Slot::Entry(child)) => {
                     self.address(child, s.spec);
+                    self.beside.asked.push(Asked {
+                        parent: s.parent,
+                        child,
+                        name: s.name,
+                        spec: s.spec,
+                        kind: s.kind,
+                        bundled: self.bundled.contains(&s.parent) || self.bundled.contains(&child),
+                    });
                     self.draft.edges.push(LockEdge {
                         child,
                         parent: s.parent,
