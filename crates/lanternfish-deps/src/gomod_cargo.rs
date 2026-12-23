@@ -1629,7 +1629,12 @@ mod cargo {
             .filter_map(|man| Some((man, man.workspace?)))
             .map(|(man, ws)| {
                 let members = str_list(Some(ws), "members");
-                let exclude = str_list(Some(ws), "exclude");
+                let mut exclude = str_list(Some(ws), "exclude");
+                // As [`WsSets`] has it: such an entry is stronger, for all.
+                let is_all = |e: &String| as_start(e).is_some_and(|e| e.is_empty());
+                if members.iter().any(is_all) {
+                    exclude.clear();
+                }
                 let line = ws.entry("members").map(|e| e.line);
                 (
                     (man.file, line),
@@ -1639,16 +1644,18 @@ mod cargo {
                             members.iter().map(String::as_str),
                             false,
                         ),
-                        exclude: exclude
-                            .iter()
-                            .filter_map(|e| join_rel("", e))
-                            .filter(|e| !e.is_empty())
-                            .collect(),
+                        exclude: exclude.iter().filter_map(|e| as_start(e)).collect(),
                     },
                 )
             })
             .unzip();
         let notes = crate::members::notes(&all, cx.symlinks, &have, false);
+        let linked: HashSet<String> = all
+            .iter()
+            .zip(&notes)
+            .filter(|(_, note)| crate::members::may_be_linked(**note, cx.symlinks))
+            .map(|(w, _)| w.dir.to_string())
+            .collect();
         for ((file, line), note) in roots.into_iter().zip(notes) {
             if let Some(msg) = note {
                 cx.diag(
@@ -1838,7 +1845,7 @@ mod cargo {
             let of = covered.get(dirname(&f.path)).map_or(&[][..], Vec::as_slice);
             lockfile(cx, &mans, of, &declared, f, t);
         }
-        join_locks(cx, &mans, &layout, input);
+        join_locks(cx, &mans, &layout, &linked, input);
     }
 
     /// The scope of each crate that a module declares, the strongest one, to
@@ -1874,8 +1881,15 @@ mod cargo {
     }
 
     /// Fill [`ParseOutput::locks`]: every `Cargo.lock`, and under each the
-    /// modules it is in force for.
-    fn join_locks(cx: &mut Cx<'_>, mans: &[Man<'_>], layout: &Layout<'_>, input: &ParseInput<'_>) {
+    /// modules it is in force for. `linked`: the folders of the workspaces
+    /// that can have a link for a member.
+    fn join_locks(
+        cx: &mut Cx<'_>,
+        mans: &[Man<'_>],
+        layout: &Layout<'_>,
+        linked: &HashSet<String>,
+        input: &ParseInput<'_>,
+    ) {
         let files = input.files;
         let patched_from_outside = configured_patches(input);
         let mut listed: HashMap<&str, Vec<usize>> = HashMap::new();
@@ -1897,7 +1911,10 @@ mod cargo {
             let covered: Vec<usize> = listed.iter().copied().filter(is_here).collect();
             // Cargo does not build a package that is below a workspace and
             // no member of it, so no lockfile is in force for one.
-            let members = members(&mut ways, &covered, &cut, &mut work);
+            let members = match members(&mut ways, &covered, &cut, &mut work) {
+                Members::Found(_) if linked.contains(dir) => Members::Unknown,
+                found => found,
+            };
             if let Members::Found(members) = &members {
                 let is_unclear = |i: usize| mans[i].belongs == Belongs::Unclear;
                 listed.retain(|i| members.contains(i) || is_unclear(*i));

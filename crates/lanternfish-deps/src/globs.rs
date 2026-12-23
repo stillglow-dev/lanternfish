@@ -64,9 +64,25 @@ pub(crate) fn not_read_below(text: &str) -> Option<String> {
         return None;
     }
     let plain = |p: &&str| !p.contains(['*', '?', '{', '[', '(', '\\']);
-    let parts = text.split('/').filter(|p| !matches!(*p, "" | "."));
-    let start: Vec<&str> = parts.take_while(plain).collect();
+    let parts = way(text);
+    let start: Vec<&str> = parts.into_iter().take_while(plain).collect();
     Some(start.join("/"))
+}
+
+/// The parts of a glob, without those that say nothing. `..` takes back the
+/// one before it, as npm has it. One that leads out of the workspace stays,
+/// and no folder has that name.
+fn way(text: &str) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec::new();
+    for part in text.split('/').filter(|p| !matches!(*p, "" | ".")) {
+        match (part, out.last()) {
+            ("..", Some(last)) if *last != ".." => {
+                out.pop();
+            }
+            _ => out.push(part),
+        }
+    }
+    out
 }
 
 /// The folders of a path.
@@ -85,11 +101,7 @@ pub(crate) struct Glob<'g> {
 
 impl<'g> Glob<'g> {
     pub(crate) fn new(text: &'g str) -> Self {
-        let text = text.trim();
-        let parts: Vec<&str> = text
-            .split('/')
-            .filter(|p| !matches!(*p, "" | "."))
-            .collect();
+        let parts = way(text.trim());
         Glob {
             fixed: parts.iter().filter(|p| **p != "**").count(),
             parts,

@@ -2808,3 +2808,67 @@ fn a_manifest_with_many_dependencies_takes_linear_time() {
     let (few, many) = (of(1000), of(8000));
     assert!(many < 24 * few, "{few:?} and {many:?}");
 }
+
+/// Cargo follows a link to a member, unless `exclude` leaves it out. An entry
+/// of `members` without a wildcard is stronger than `exclude`, also for what
+/// lies below it: the note on a link goes by the same rule as the search for
+/// the workspace of a package.
+#[test]
+fn a_member_that_is_a_link_leaves_the_lockfile_in_doubt() {
+    let run = |members: &str, exclude: &str, links: &[&str]| {
+        let root = app(&format!(
+            "[dependencies]\na = \"1\"\n[workspace]\nmembers = [{members}]\nexclude = [{exclude}]"
+        ));
+        let a = registry("a 1.2.0");
+        let lock = lock(&[(&a, &[]), ("app 0.1.0", &["a"]), ("c 0.1.0", &[])]);
+        let file = |path: &str, text: &str| SourceFile {
+            path: path.into(),
+            blob_oid: "b1".into(),
+            kind: crate::parser::FileKind::Manifest,
+            bytes: text.into(),
+        };
+        let c = "[package]\nname = \"c\"\nversion = \"0.1.0\"\n";
+        let files = [
+            file("Cargo.toml", &root),
+            file("Cargo.lock", &lock),
+            file("c/Cargo.toml", c),
+        ];
+        let id = crate::SnapshotId {
+            repo_id: "acme/app".into(),
+            ref_name: "refs/heads/main".into(),
+            commit: "c1".into(),
+        };
+        let links: Vec<String> = links.iter().map(|l| (*l).to_string()).collect();
+        let out = crate::EcosystemParser::parse(
+            &crate::gomod_cargo::GoCargoParser,
+            &crate::ParseInput {
+                snapshot: &id,
+                files: &files,
+                unread: &[],
+                gitlinks: &[],
+                symlinks: &links,
+                superproject_url: "https://example.test/x.git",
+                limits: &Limits::DEFAULT,
+            },
+        );
+        let link = crate::model::not_in_full::LINK;
+        let noted = out.diagnostics.iter().any(|d| d.message == link);
+        let state = out.locks[0].modules[0].state;
+        (
+            noted,
+            state == StartsState::Partial(StartsReason::DeclarationNotCompared),
+        )
+    };
+    let (known, doubt) = ((false, false), (true, true));
+    assert_eq!(run(r#""c""#, "", &[]), known);
+    assert_eq!(run(r#""c", "c/*""#, "", &["d/x"]), known);
+    assert_eq!(run(r#""c", "c/*""#, "", &["c/x"]), doubt);
+    // `c` takes in what lies below it, whatever is left out.
+    assert_eq!(run(r#""c", "c/*""#, r#""c/x""#, &["c/x"]), doubt);
+    assert_eq!(run(r#""c", "d/*""#, r#""d/x""#, &["d/x"]), known);
+    assert_eq!(run(r#""c", "d/*""#, r#""d/y""#, &["d/x"]), doubt);
+    // Cargo compares the text, so this is the start of no path.
+    assert_eq!(run(r#""c", "d/*""#, r#""e/../d/x""#, &["d/x"]), doubt);
+    // And `.` is that of all.
+    assert_eq!(run(r#""c", "d/*""#, r#"".""#, &["d/x"]), known);
+}

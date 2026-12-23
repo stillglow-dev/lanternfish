@@ -138,15 +138,15 @@ fn alternatives(e: &str) -> Option<Vec<String>> {
 pub(crate) struct Workspace<'a> {
     pub(crate) dir: &'a str,
     pub(crate) members: Members,
-    /// Paths it leaves out with all below them, unless a name takes one in
-    /// (`exclude` of Cargo and uv).
+    /// Paths it leaves out with all below them (`""`: everything), unless a
+    /// name takes one in, itself or by a folder above it (`exclude` of Cargo).
     pub(crate) exclude: HashSet<String>,
 }
 
 impl Workspace<'_> {
     fn excludes(&self, rel: &str) -> bool {
         !self.exclude.is_empty()
-            && !self.members.names.contains_key(rel)
+            && !ups(rel).any(|d| self.members.names.contains_key(d))
             && ups(rel).any(|d| self.exclude.contains(d))
     }
 }
@@ -160,16 +160,25 @@ pub(crate) fn notes(
     have: &HashSet<&str>,
     nearest: bool,
 ) -> Vec<Option<&'static str>> {
+    let linked: HashSet<&str> = links.iter().map(String::as_str).collect();
     let mut out: Vec<Option<&'static str>> = workspaces
         .iter()
         .map(|w| {
+            let mut below_link = false;
             let gone = w.members.names.keys().any(|name| {
                 step(1);
                 let dir = crate::jvm::join(w.dir, name);
-                !dir.is_some_and(|d| have.contains(d.as_str()))
-                    && (w.members.patterns.iter().all(|(_, no, _)| !no) || w.members.takes(name))
+                let gone = !dir.as_deref().is_some_and(|d| have.contains(d))
+                    && (w.members.patterns.iter().all(|(_, no, _)| !no) || w.members.takes(name));
+                // One link is as good as many: the search ends there.
+                below_link = gone
+                    && !linked.is_empty()
+                    && dir.is_some_and(|d| ups(&d).take(MAX_ABOVE).any(|d| linked.contains(d)));
+                gone
             });
-            if gone {
+            if below_link {
+                Some(not_in_full::LINK)
+            } else if gone {
                 Some(not_in_full::MEMBER)
             } else {
                 w.members.unread.then_some(not_in_full::MEMBERS)
@@ -236,6 +245,17 @@ pub(crate) fn notes(
         }
     }
     out
+}
+
+/// Whether a member of the workspace with this note can be a link: what it
+/// declares is not known then.
+pub(crate) fn may_be_linked(note: Option<&str>, links: &[String]) -> bool {
+    match note {
+        Some(not_in_full::LINK) => true,
+        // Not compared with the links.
+        Some(not_in_full::MEMBERS) => !links.is_empty(),
+        _ => false,
+    }
 }
 
 /// Finds the nearest folder, at or above another, that has a workspace or a
