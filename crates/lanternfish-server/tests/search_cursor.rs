@@ -1026,10 +1026,7 @@ fn follow_budget(c: &Core, a: &Value, whole: &Value) -> (Vec<Value>, usize) {
         match e.get("cursor").and_then(Value::as_str) {
             Some(cur) => {
                 let also = &e["truncation_reason"]["also"];
-                assert!(
-                    also == &json!(["cap"]) || also == &json!(["k_limit", "cap"]),
-                    "{v}"
-                );
+                assert_eq!(also, &json!(["cap"]), "{v}");
                 let text = v["text"].as_str().unwrap();
                 assert!(text.contains("budget + "), "{text}");
                 args["cursor"] = json!(cur);
@@ -1581,10 +1578,11 @@ fn a_deadline_stop_after_rows_were_found_never_pages() {
 
 /// LOW (d): a first page whose budget-stopped run found more rows than
 /// `k`, and that the caps then cut, has a cursor whose chain walks past
-/// `k`: it says `k_limit` in `also`, before `cap`, whether the response
-/// cap or the text cap cut it. Its chain is the one-page answer's rows.
+/// `k`: `k` keeps no row from the caller, so `also` says `cap` alone,
+/// whether the response cap or the text cap cut it. Its chain is the
+/// one-page answer's rows.
 #[test]
-fn a_first_budget_page_cut_by_k_and_the_cap_says_both() {
+fn a_first_budget_page_that_the_cap_ends_before_k_says_the_cap() {
     for (response_bytes, k) in [(5_000usize, 2u64), (256 << 10, 4)] {
         let c = budget_core(Arm::Default, response_bytes, ProfileSetting::Strict);
         let roomy = budget_core(Arm::Default, 256 << 10, ProfileSetting::Strict);
@@ -1592,17 +1590,10 @@ fn a_first_budget_page_cut_by_k_and_the_cap_says_both() {
         let p1 = call(&c, "alice", &a);
         let e = ok(&p1);
         assert_eq!(e["truncation_reason"]["kind"], "budget", "{p1}");
-        assert_eq!(
-            e["truncation_reason"]["also"],
-            json!(["k_limit", "cap"]),
-            "{p1}"
-        );
+        assert_eq!(e["truncation_reason"]["also"], json!(["cap"]), "{p1}");
         assert!(e.get("cursor").is_some(), "{p1}");
         assert!(
-            p1["text"]
-                .as_str()
-                .unwrap()
-                .contains("budget + k_limit + cap"),
+            p1["text"].as_str().unwrap().contains("(budget + cap: "),
             "{}",
             p1["text"]
         );
@@ -1927,6 +1918,77 @@ fn d81_an_eval_byte_stop_pages_deterministically() {
         assert!(pages >= 3, "{a}: {pages}");
         let (again, _) = follow_budget(&c, &a, whole);
         assert_eq!(again, got, "{a}: a second walk differs");
+    }
+}
+
+/// An answer whose first page is cut by `k` or the caps and whose later
+/// pages, which run further, are cut by the byte budget: some of those by
+/// `k`, the caps or `per_repo_limit` too. Whatever cut a page, every page but
+/// the last has a cursor, names each cut, and the pages together are the
+/// rows of the answer without a page limit.
+#[test]
+fn later_pages_cut_by_the_budget_and_more_lose_no_row() {
+    // How many later pages said `budget` alone, and with which other cuts.
+    let mut later: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut turned = 0;
+    let roomy = budget_core(Arm::Default, 256 << 10, ProfileSetting::Strict);
+    for response_bytes in [5_000usize, 30_000, 256 << 10] {
+        let c = budget_core(Arm::Default, response_bytes, ProfileSetting::Strict);
+        for order in ["canonical", "rank"] {
+            for per_repo in [None, Some(3), Some(4)] {
+                // The `k` of the first page and that of each later one.
+                for (first, then) in [(1, 1), (1, 20), (2, 2), (2, 3), (3, 3), (20, 1), (20, 2)] {
+                    let mut a = json!({"query": "bulkterm", "k": first, "order": order});
+                    if let Some(n) = per_repo {
+                        a["per_repo_limit"] = json!(n);
+                    }
+                    let at = format!("{a} then {then} at {response_bytes}");
+                    let w = call(
+                        &roomy,
+                        "alice",
+                        &with(&a, json!({"mode": "files", "k": 20})),
+                    );
+                    let whole = ok(&w);
+                    let p1 = call(&c, "alice", &a);
+                    if ok(&p1).get("cursor").is_none() {
+                        // A first page that `k` alone cut under a budget
+                        // stop has none, on purpose (ranked order).
+                        let t = &ok(&p1)["truncation_reason"];
+                        assert_eq!((order, &t["kind"]), ("rank", &json!("budget")), "{at}");
+                        assert_eq!(t["also"][0], "k_limit", "{at}: {p1}");
+                        assert!(!t["also"].as_array().unwrap().contains(&json!("cap")));
+                        continue;
+                    }
+                    let first_kind = ok(&p1)["truncation_reason"]["kind"].clone();
+                    let mut got = rows(ok(&p1));
+                    let mut e = ok(&p1).clone();
+                    while let Some(cur) = e.get("cursor").cloned() {
+                        assert_eq!(e["complete"], json!(false), "{at}: {e}");
+                        let p = call(&c, "alice", &with(&a, json!({"cursor": cur, "k": then})));
+                        e = ok(&p).clone();
+                        let page = rows(&e);
+                        assert!(!page.is_empty(), "{at}: {e}");
+                        got.extend(page);
+                        assert!(got.len() <= rows(whole).len(), "{at}: a row twice");
+                        let t = &e["truncation_reason"];
+                        if t["kind"] == "budget" {
+                            turned += usize::from(first_kind != "budget");
+                            let also = also(&e).unwrap_or(&Value::Null).to_string();
+                            *later.entry(also).or_default() += 1;
+                        }
+                    }
+                    // No cursor: this was the last page.
+                    assert_eq!(names(&got), names(&rows(whole)), "{at}: {e}");
+                    let kind = |e: &Value| e["truncation_reason"]["kind"].clone();
+                    assert_eq!(kind(&e), kind(whole), "{at}: {e}");
+                    assert_eq!(also(&e), also(whole), "{at}: {e}");
+                }
+            }
+        }
+    }
+    assert!(turned > 0, "no chain met the budget after its first page");
+    for with in ["null", r#"["cap"]"#, r#"["k_limit"]"#, r#"["repo_cap"]"#] {
+        assert!(later.contains_key(with), "{with}: {later:?}");
     }
 }
 

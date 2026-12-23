@@ -1268,12 +1268,12 @@ fn answer(
             Truncation::RepoCap => false,
         })
     };
-    // A page that ends on the caps and has a cursor: the cursor reaches the
-    // rows after `k` too, so only the cut that ended the page is named.
-    // Clients read `also` on such a page as a cut the cursor does not cover.
+    // A page that ends on the caps and has a cursor, whatever its `kind`:
+    // the cursor reaches the rows after `k` too, so `k` kept none of them
+    // from the caller and is not named.
     if pageable(&env)
         && let Some(t) = env.truncation_reason.as_mut()
-        && t.kind == Truncation::Cap
+        && (t.kind == Truncation::Cap || t.also.contains(&Truncation::Cap))
     {
         t.also.retain(|c| *c != Truncation::KLimit);
     }
@@ -1324,24 +1324,22 @@ fn as_page(env: &SearchCodeResponse, n: usize) -> SearchCodeResponse {
         e.results.truncate(n);
         e.complete = false;
         e.exact_topk = false;
-        // A budget answer cut by the text cap too: both cuts applied (only a
-        // resumable one reaches here). Otherwise the cap ends the page, and
-        // its cursor reaches the rows after `k`.
+        // The cap ends the page, and its cursor reaches the rows after `k`:
+        // `k` is not named. A budget stays the first cut (only a resumable
+        // one reaches here).
         let cuts: Vec<Truncation> = e
             .truncation_reason
             .iter()
             .flat_map(|t| std::iter::once(t.kind).chain(t.also.iter().copied()))
             .collect();
         let has = |c| cuts.contains(&c);
-        let budget = has(Truncation::Budget);
-        let kind = if budget {
+        let kind = if has(Truncation::Budget) {
             Truncation::Budget
         } else {
             Truncation::Cap
         };
         e.truncation_reason = Some(
             TruncationReason::new(kind, cursor_hint(kind))
-                .and(Truncation::KLimit, budget && has(Truncation::KLimit))
                 .and(Truncation::Cap, true)
                 .and(Truncation::RepoCap, has(Truncation::RepoCap)),
         );
@@ -2140,6 +2138,95 @@ mod fit_tests {
         }
     }
 
+    /// A page that the text cap cuts names the caps, `per_repo_limit` and a
+    /// budget, and never `k`: its cursor reaches the rows after `k`. A page
+    /// that keeps every row keeps its names.
+    #[test]
+    fn a_page_the_text_cuts_names_every_cut_but_k() {
+        use Truncation::{Budget, Cap, KLimit, RepoCap};
+        type Names<'a> = (Truncation, &'a [Truncation]);
+        let base: &[(Names, Names)] = &[
+            ((KLimit, &[]), (Cap, &[])),
+            ((KLimit, &[RepoCap]), (Cap, &[RepoCap])),
+            ((RepoCap, &[]), (Cap, &[RepoCap])),
+            ((Cap, &[RepoCap]), (Cap, &[RepoCap])),
+            ((Budget, &[]), (Budget, &[Cap])),
+            ((Budget, &[KLimit]), (Budget, &[Cap])),
+            ((Budget, &[KLimit, RepoCap]), (Budget, &[Cap, RepoCap])),
+            ((Budget, &[Cap, RepoCap]), (Budget, &[Cap, RepoCap])),
+        ];
+        for &((kind, also), want) in base {
+            let env = page(kind, also, 0);
+            let cut = as_page(&env, 3);
+            assert_eq!(cut.results.len(), 3);
+            assert!(!cut.complete && cut.cursor.is_some());
+            let t = cut.truncation_reason.unwrap();
+            assert_eq!((t.kind, &t.also[..]), want, "{kind:?} {also:?}");
+            let t = as_page(&env, 700).truncation_reason.unwrap();
+            assert_eq!((t.kind, &t.also[..]), (kind, also), "every row is kept");
+        }
+    }
+
+    /// A page that fits the text with every row, but not with every name:
+    /// it keeps its rows and names what fits. `cap` is never left out: when
+    /// it does not fit, a row goes.
+    #[test]
+    fn a_page_that_fits_but_for_the_names_keeps_its_rows() {
+        use Truncation::{Budget, Cap, KLimit, RepoCap};
+        let args = serde_json::json!({"mode": "files"});
+        let base: &[(Truncation, &[Truncation])] = &[
+            (KLimit, &[RepoCap]),
+            (Cap, &[RepoCap]),
+            (Budget, &[Cap]),
+            (Budget, &[Cap, RepoCap]),
+        ];
+        let text = |e: &SearchCodeResponse| {
+            crate::tools::text_fits(NAME, &args, &serde_json::to_value(e).unwrap())
+        };
+        for &(kind, also) in base {
+            // The most rows that fit, then a longer first path.
+            let of = |rows, pad| {
+                let mut e = page(kind, also, pad);
+                e.results.truncate(rows);
+                e
+            };
+            let rows = (1..700)
+                .rev()
+                .find(|n| text(&as_page(&of(*n, 0), *n)))
+                .unwrap();
+            let (mut whole, mut short, mut cut) = (0, 0, 0);
+            for pad in 0..120 {
+                let mut e = of(rows, pad);
+                let all = text(&as_page(&e, rows));
+                fit_text(&mut e, &args, true);
+                let t = e.truncation_reason.clone().unwrap();
+                assert_eq!(
+                    t.kind,
+                    if e.results.len() < rows && kind != Budget {
+                        Cap
+                    } else {
+                        kind
+                    }
+                );
+                assert_eq!(t.also.contains(&Cap), also.contains(&Cap), "{kind:?} {pad}");
+                if e.results.len() < rows {
+                    assert!(!all, "{kind:?} {pad}: a row went that fits");
+                    cut += 1;
+                } else if all {
+                    assert_eq!(t.also, also, "{kind:?} {pad}");
+                    whole += 1;
+                } else {
+                    assert!(!t.also.contains(&RepoCap), "{kind:?} {pad}");
+                    let n = e.results.len();
+                    assert!(text(&as_page(&e, n)), "{kind:?} {pad}: it does not fit");
+                    short += 1;
+                }
+            }
+            assert!(whole > 0 && cut > 0, "{kind:?} {whole} {cut}");
+            assert_eq!(short > 0, also.contains(&RepoCap), "{kind:?} {also:?}");
+        }
+    }
+
     /// Naming a further cut never costs a page a row, at any size around
     /// the text cap: the name goes first, and `cap`, which a budget page's
     /// cursor rests on, never.
@@ -2151,7 +2238,7 @@ mod fit_tests {
             (KLimit, &[], &[RepoCap]),
             (Cap, &[], &[RepoCap]),
             (Budget, &[Cap], &[Cap, RepoCap]),
-            (Budget, &[KLimit, Cap], &[KLimit, Cap, RepoCap]),
+            (Budget, &[KLimit], &[KLimit, RepoCap]),
         ];
         for &(kind, was, now) in base {
             let (mut dropped, mut named) = (0, 0);
