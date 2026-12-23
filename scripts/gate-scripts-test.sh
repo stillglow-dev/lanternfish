@@ -79,6 +79,9 @@ with open(rec / "ran", "a") as f:
     f.write("a\n")
 print("a: first line", flush=True)
 print("%070000d" % 0, flush=True)
+if sys.stdin.read():
+    print("a: reads what the gate was given to read")
+    sys.exit(1)
 if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
     print("a: started with SIGCHLD ignored")
     sys.exit(1)
@@ -106,56 +109,43 @@ if [ "$MODE" = unproven ]; then
   kill -KILL "$PPID"
   exit 0
 fi
+if [ "$MODE" = leave ]; then # passes, but for a job deaf to TERM
+  (trap '' TERM; exec sleep 300) &
+  note child $!
+  note hung $!
+fi
 if [ "$MODE" = hang ]; then
-  # Deaf to TERM, and a child in a process group of its own.
+  # Deaf to TERM, and so is its child.
   trap '' TERM
-  set -m
   sleep 300 &
   note child $!
-  set +m
   note hung $$
   while :; do sleep 1; done
 fi
 if [ "$MODE" = stop ]; then
   # Its clean-up takes a second, as does that of the shells it starts. The
-  # child, in a process group of its own, notes the TERM it gets.
+  # child notes the TERM it gets.
   own='d="$(mktemp -d "$REC/own.XXXXXX")"; trap "sleep 1; rm -rf \"$d\"" EXIT'
   eval "$own"
   for n in 1 2 3 4 5 6 7 8; do bash -c "$own; sleep 300; :" & done
-  set -m
   bash -c 'trap ": >\"\$REC/told\"; exit" TERM
     sleep 300 &
     note sleep $!
     wait' &
   note child $!
-  set +m
   until [ -s "$REC/sleep.pid" ] && [ "$(ls -d "$REC"/own.* | wc -l)" -eq 9 ]; do sleep 0.1; done
   sleep 0.3
   "$PS" -o ppid= -p "$PPID" >"$REC/runner"
   note hung $$
   sleep 300
 fi
-if [ "$MODE" = kin ]; then
-  # Three processes, each found in one way only: by the session, by the
-  # process group (when ps gives no session), and, deaf to TERM in a session
-  # of its own, by its parent and then by having been known before.
-  (set -m; sleep 300 & note session $!)
-  (sleep 300 & note group $!)
-  python3 -I -c 'import os, signal, sys, time
-signal.signal(signal.SIGTERM, signal.SIG_IGN)
-os.setsid()
-open(sys.argv[1], "w").close()
-time.sleep(300)' "$REC/ready" &
-  note child $!
-  until [ -e "$REC/ready" ]; do sleep 0.1; done
-  note hung $$
-  sleep 300
-fi
 if [ "$MODE" = between ]; then
-  # TERM for the runner once it has seen this file end, and before it starts
-  # the next.
+  # TERM for the runner once this file has ended and others are to come, from
+  # a process group that does not end with the file.
   runner="$("$PS" -o ppid= -p "$PPID")"
+  set -m
   (while kill -0 "$PPID"; do sleep 0.01; done; kill -TERM $runner) >/dev/null 2>&1 &
+  set +m
 fi
 if [ "$MODE" = hold ]; then
   note hung $$
@@ -188,17 +178,10 @@ cargo() {
     "test --doc") echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured' ;;
   esac
 }
-# The gate's runner of the script tests: RUNNER_LATE seconds late, and with
-# the stand-ins in the directory STUBS before its other programs.
+# The gate's runner of the script tests.
 exec() {
   echo "$*" >"$REC/runner.starts"
-  sleep "${RUNNER_LATE:-0}"
-  PATH="${ONLY:-${STUBS:+$STUBS:}$PATH}"
   builtin exec "$@"
-}
-pkill() {
-  sleep "${PKILL_LATE:-0}"
-  command pkill "$@"
 }
 # In the mode "plan" the gate is told to stop while its plan is made.
 python3() {
@@ -218,21 +201,6 @@ gate="$1"
 shift
 source "$gate" --full HEAD
 MOCK
-mkdir "$TMP/slow" "$TMP/broken" "$TMP/nosess" "$TMP/reused" "$TMP/nops"
-printf '#!/bin/sh\n%s "$@" | awk "{ \\$4 = 0; print }"\n' "$PS" >"$TMP/nosess/ps" # as on macOS
-printf '#!/bin/sh\nsleep 0.3\nexec %s "$@"\n' "$PS" >"$TMP/slow/ps"
-printf '#!/bin/sh\nexit 1\n' >"$TMP/broken/ps"
-# From the second list on, the id of the toy's child is that of a stranger,
-# which started at another time.
-cat >"$TMP/reused/ps" <<'SH'
-#!/bin/sh
-id=0
-[ ! -e "$REC/listed" ] || id="$(cat "$REC/child.pid")"
-: >"$REC/listed"
-"$PS" "$@" | awk -v id="$id" '$1 == id { $2 = 1; $NF = 1999 } { print }'
-SH
-chmod +x "$TMP"/*/ps
-for p in bash python3 mktemp sleep rm ls wc grep; do ln -s "$(command -v "$p")" "$TMP/nops/$p"; done
 START=(env) # what starts the gate
 wait_gate() { # SECONDS: waits for the gate, so long at most; sets rc and out
   local end=$((SECONDS + $1))
@@ -253,7 +221,7 @@ gate() { # MODE: runs a full gate of the toys; sets rc, out and log
   MODE="$1"
   rm -rf "$REC"
   mkdir "$REC"
-  "${START[@]}" bash "$TMP/runner" "$GATE" >"$TMP/out" 2>&1 &
+  "${START[@]}" bash "$TMP/runner" "$GATE" >"$TMP/out" 2>&1 <<<"for the gate alone" &
   GATE_PID=$!
   wait_gate 90
   read_log
@@ -373,24 +341,12 @@ truth "a file that hangs is stopped at the limit and fails the gate" \
 truth "... the log says so, after what the file had written" \
   "$(sed -n '/^b: out$/,/^--- /p' <<<"$log" | grep '^--- ops/x/b-test.sh: stopped: still running after 2 s' >/dev/null; echo $?)" "$log"
 all_ran "... and the others still ran"
-gone "... and nothing of it is left, deaf to TERM or in a process group of its own" 0
-export LF_GATE_SCRIPT_S=4
-[ "$(uname)" = Linux ] || echo "skip a process found by its session alone: ps gives no session here"
-for stubs in "" "$TMP/nosess"; do
-  STUBS="$stubs" gate kin
-  # What cannot be found without a session.
-  if [ -n "$stubs" ] || [ "$(uname)" != Linux ]; then
-    p="$(cat "$REC/session.pid")"
-    ! noted | grep -qx "$p" || kill -KILL "$p"
-    rm "$REC/session.pid"
-  fi
-  gone "... nor are processes whose parent is gone, or with a session of their own${stubs:+, when ps gives no session}" 0
-done
-STUBS="$TMP/reused" gate kin
-truth "a process that got the id of a dead one of theirs is let be" \
-  "$([ "$(noted)" = "$(cat "$REC/child.pid")" ]; echo $?)" "$(noted)"
-kill -KILL $(noted)
+gone "... and nothing of it is left, though deaf to TERM" 0
 unset LF_GATE_SCRIPT_S
+
+gate leave
+truth "a file that passes and leaves a job running: GATE PASS" "$([ "$rc" = 0 ] && grep -q '^GATE PASS ' <<<"$out"; echo $?)" "$out"
+gone "... and the job is ended" 0
 
 # ---- the runner itself is told to stop: what did not run to its end is no pass
 LF_GATE_SCRIPT_JOBS=1 gate between
@@ -432,17 +388,17 @@ await() { # FILE: waits until it holds something
     sleep 0.1
   done
 }
-stopped() { # SIGNAL, "-" for the whole group or "" for the gate alone, more signals after it
+stopped() { # SIGNAL, "-" for the whole group or "" for the gate alone, more signals after it: the first at once
   local s began
   start_stop
   began=$SECONDS
   kill -"$1" -- "$2$GATE_PID"
   for s in ${3:-}; do
-    sleep 0.3
     kill -"$s" -- "$2$GATE_PID" 2>/dev/null
+    sleep 0.3
   done
   wait_gate 30
-  truth "$1${3:+ $3} to the gate${2:+ and its group} while the files run${STUBS:+, ps and pkill slow}: it stops, before the 15 s are over" \
+  truth "$1${3:+ $3} to the gate${2:+ and its group} while the files run: it stops, before the 15 s are over" \
     "$([ "$rc" = 130 ] && [ $((SECONDS - began)) -lt 15 ]; echo $?)" "exit $rc after $((SECONDS - began)) s, $out"
   gone "... and when it has ended, nothing of theirs is left" 0
   truth "... every shell of the file removed its own temporary directory" "$(! ls -d "$REC"/own.* >/dev/null 2>&1; echo $?)"
@@ -458,66 +414,25 @@ truth "... and no other file was started" "$([ "$(cat "$REC/ran")" = b ]; echo $
 stopped HUP -
 stopped HUP ""
 stopped TERM "" "TERM HUP INT TERM"
-# What stops the gate can also stop the ps that lists what is to be stopped.
-STUBS="$TMP/slow" PKILL_LATE=0.2 stopped TERM -
-# ... and go on doing so, as a Ctrl-C held down does: ps is out of its reach.
-STUBS="$TMP/slow" stopped TERM - "TERM TERM TERM TERM TERM TERM TERM"
-# With no list at all, the files get their TERM all the same.
-for only in "" "$TMP/nops"; do
-  STUBS="$TMP/broken" ONLY="$only" start_stop
-  kill -TERM "$GATE_PID"
-  wait_gate 30
-  # (They get it at the same moment: a child may still die first, and its shell
-  # not clean up.)
-  truth "ps $([ -z "$only" ] && echo "fails every time" || echo "cannot be started"): the gate still stops, and the files could clean up" \
-    "$([ "$rc" = 130 ] && ! noted | grep -qx "$(cat "$REC/hung.pid")" && [ "$(ls -d "$REC"/own.* 2>/dev/null | wc -l)" -lt 9 ]; echo $?)" "exit $rc, $out"
-  kill -KILL $(noted) 2>/dev/null
-done
 
 # The runner alone is told, when only one file still runs.
 start_stop
 for _ in $(seq 1 200); do [ "$(wc -l <"$REC/ran")" -lt 5 ] || break; sleep 0.1; done
 sleep 1
 kill -TERM $(cat "$REC/runner")
+began=$SECONDS
 wait_gate 30
 read_log
-truth "the runner is stopped while one file runs: GATE FAIL, and the log says so" \
-  "$([ "$rc" = 1 ] && grep -q "$FAILED_AS" <<<"$out" && grep -q '^--- failed: ops/x/b-test.sh$' <<<"$log"; echo $?)" "$out
+truth "the runner is stopped while one file runs: GATE FAIL without waiting for a KILL, and the log says so" \
+  "$([ "$rc" = 1 ] && [ $((SECONDS - began)) -lt 10 ] && grep -q "$FAILED_AS" <<<"$out" && grep -q '^--- failed: ops/x/b-test.sh$' <<<"$log"; echo $?)" "$out
 $log"
 gone "... and nothing of it is left" 0
 
-# QUIT, which the gate's own shell ignores.
+# KILL to the group: the gate cannot tell the runner, which is not in it.
 start_stop
-kill -QUIT $(cat "$REC/runner")
+kill -KILL -- "-$GATE_PID"
 wait_gate 30
-truth "QUIT to the runner: GATE FAIL" "$([ "$rc" = 1 ] && grep -q "$FAILED_AS" <<<"$out"; echo $?)" "$out"
-gone "... and nothing of the files is left" 0
-
-# The gate alone is killed, and cannot tell the runner.
-start_stop
-group="$GATE_PID"
-kill -KILL "$GATE_PID"
-wait_gate 30
-kill -KILL $(cat "$REC/watcher.pid" "$REC/sleeper.pid") # a killed gate cannot
-gone "the gate is killed: its files are stopped all the same" 20
-kill -KILL -- "-$group" 2>/dev/null
-rm -rf "$LF_GATE_DIR/lock"
-# Killed before the runner of the files has looked who its parent is.
-MODE=pass
-rm -rf "$REC"
-mkdir "$REC"
-set -m
-RUNNER_LATE=2 bash "$TMP/runner" "$GATE" >"$TMP/out" 2>&1 &
-GATE_PID=$!
-set +m
-for _ in $(seq 1 200); do [ ! -e "$REC/runner.starts" ] || break; sleep 0.1; done
-group="$GATE_PID"
-kill -KILL "$GATE_PID"
-wait_gate 30
-sleep 4
-truth "the gate is killed before the runner is there: no file is started" \
-  "$([ -e "$REC/runner.starts" ] && [ ! -e "$REC/ran" ]; echo $?)" "$(cat "$REC/ran" 2>&1)"
-kill -KILL -- "-$group" 2>/dev/null
+gone "KILL to the gate's group: its files are ended too" 2
 rm -rf "$LF_GATE_DIR/lock"
 
 gate plan

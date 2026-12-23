@@ -866,24 +866,25 @@ step() {
 
 compute_plan
 
-# The script test files, side by side: LF_GATE_SCRIPT_JOBS at a time, the
-# largest file first (the long ones are the large ones), each in a session
-# of its own and with its output in a file. The log gets every file's
-# output whole and in the listed order, and after it a line that says how
-# the file ended. A file passes only when the shell that ran it wrote down
-# exit code 0; anything else fails the step: another code, none (the shell
-# was killed), or a file that still runs after LF_GATE_SCRIPT_S seconds.
-# Told to stop, or left by its gate, the runner ends every process of the
-# files that run: TERM, so that they clean up, and KILL ten seconds later.
+# The script test files, side by side: LF_GATE_SCRIPT_JOBS at once, largest first.
+# A runner starts them, each in a process group of its own, waits for each for
+# LF_GATE_SCRIPT_S seconds at most, and prints their output in the listed order.
+# A file passes only when the shell that ran it wrote down exit code 0.
+# However a file ends, its group is ended: TERM, and KILL after ten seconds. A
+# signal reaches a whole group, so no process is ever looked up; one that leaves
+# the group is its file's to end. The runner has a group of its own too: TERM
+# from cleanup() makes it end the files' groups and then itself, and only then
+# is the lock given back. When the gate dies, as by KILL to its group, the
+# runner sees that its parent is gone and ends the files at once.
 run_script_tests() {
   # clean_tmp removes what a stopped file leaves there, with the lock still held.
   export TMPDIR="$CARGO_TARGET_DIR/tmp"
   mkdir -p "$TMPDIR"
-  # exec: the step's process is the runner itself, so cleanup() waits for
-  # it, and with it for the files' processes, before the lock is given back.
+  # exec: the step's process, which cleanup() waits for, is the runner itself.
   exec python3 -I - "$$" "$SCRIPT_S" "$SCRIPT_JOBS" "$@" <<'PYSCRIPTS'
 import os, signal, subprocess, sys, tempfile, time
 
+os.setpgid(0, 0)
 # The gate's id comes from the gate: one killed before this line is not the
 # parent any more.
 gate, limit, files = int(sys.argv[1]), int(sys.argv[2]), sys.argv[4:]
@@ -892,14 +893,10 @@ try:
 except AttributeError:  # macOS
     cpus = os.cpu_count() or 1
 jobs = int(sys.argv[3] or max(2, cpus // 2))
-asked = []
-# What the gate was started to ignore, as HUP under nohup, stays ignored; not
-# TERM, which cleanup() sends.
-for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
-    if s == signal.SIGTERM or signal.getsignal(s) != signal.SIG_IGN:
-        signal.signal(s, lambda n, _: asked.append(n))
-# Ignored by whoever started the gate, it would be ignored in the files too,
-# and hide the exit codes of what they start.
+told = []
+signal.signal(signal.SIGTERM, lambda *_: told.append(True))
+# Ignored by whoever started the gate, it would hide exit codes, here and in
+# the files.
 signal.signal(signal.SIGCHLD, signal.SIG_DFL)
 
 
@@ -909,60 +906,22 @@ def say(data):
     sys.stdout.buffer.flush()
 
 
-def family(known, leaders):
-    # The live processes, each with its start: the known ones (the same start:
-    # the id of a dead one is given to another), what descends from them, and
-    # the members of the leaders' process groups and, where ps gives its number
-    # (not on macOS), session; parents before their children. A ps that failed
-    # or did not start is not an empty list, and is asked again: what stops the
-    # gate can stop it too, though not through the gate's process group. None
-    # stands for no list at all.
-    for _ in range(5):
-        try:
-            ps = subprocess.check_output(["ps", "-ax", "-o", "pid=", "-o", "ppid=", "-o", "pgid=",
-                                          "-o", "sess=", "-o", "stat=", "-o", "lstart="],
-                                         start_new_session=True, stdin=subprocess.DEVNULL)
-            break
-        except (OSError, subprocess.CalledProcessError):
-            pass
-    else:
-        return None
-    rows = [l.split(None, 5) for l in ps.decode(errors="replace").splitlines()]
-    rows = [[*map(int, r[:3]), *r[3:]] for r in rows if len(r) == 6 and r[4][0] != "Z"]
-    parent = {r[0]: r[1] for r in rows}
-    start = {r[0]: r[5] for r in rows}
-    ours = {r[0] for r in rows
-            if known.get(r[0]) == r[5] or r[2] in leaders or r[3] in map(str, leaders)}
-    line = {}  # each process with those above it
-    for p in parent:
-        line[p], q = [], p
-        while q in parent and q not in line[p]:
-            line[p].append(q)
-            q = parent[q]
-    return {p: start[p] for p in sorted(line, key=lambda p: len(line[p])) if ours & set(line[p])}
+def reached(p, sig):  # sends sig (0: none) to p's group: is there any left?
+    p.poll()  # a dead leader that nobody waited for would count
+    try:
+        os.killpg(p.pid, sig)
+        return True
+    except OSError:  # none; macOS says EPERM when the last ones are dying
+        return False
 
 
 def stop(procs):
-    # A file's shell can be dead already: its session shows what is left. Only
-    # what runs now gets the TERM: what a file starts after it is its clean-up.
-    # A parent gets it before its children: one that saw its child die first
-    # would be in its clean-up already when its own TERM came, and be ended.
-    # With no list, the leaders' groups get the signal (for kill, a group is
-    # the negative number of its leader).
-    leaders = {p.pid for p in procs}
-    known, sig, began = {}, signal.SIGTERM, time.monotonic()
-    while leaders and time.monotonic() - began < 15:
-        live = family(known, leaders)
-        if live == {}:
-            break
-        known = live or known
-        for pid in (live or [-p for p in leaders]) if sig else ():
-            try:
-                os.kill(pid, sig)
-            except (ProcessLookupError, PermissionError):
-                pass
-        time.sleep(0.1)
-        sig = signal.SIGKILL if time.monotonic() - began > 10 else None
+    for sig, wait in (signal.SIGTERM, 10), (signal.SIGKILL, 5):
+        procs = [p for p in procs if reached(p, sig)]
+        end = time.monotonic() + wait
+        while procs and time.monotonic() < end and (sig == signal.SIGKILL or os.getppid() == gate):
+            time.sleep(0.02)
+            procs = [p for p in procs if reached(p, 0)]
 
 
 def size(i):
@@ -976,9 +935,7 @@ began = time.monotonic()
 todo = sorted(range(len(files)), key=size, reverse=True)
 outs = [tempfile.TemporaryFile() for _ in files]
 codes = [tempfile.TemporaryFile() for _ in files]  # written by the file's shell
-ended = {}  # the file's number: how it ended
-took = {}
-running = {}
+running, start, ended = {}, {}, {}  # by the file's number; ended: how, and after how long
 shown = 0
 
 
@@ -986,49 +943,46 @@ def show(last):
     # The files that have ended, up to the first that has not.
     global shown
     while shown < len(files) and (last or shown in ended):
-        i = shown
-        say("-- " + files[i])
-        outs[i].seek(0)
-        text = outs[i].read()
+        say("-- " + files[shown])
+        outs[shown].seek(0)
+        text = outs[shown].read()
         say(text if not text or text.endswith(b"\n") else text + b"\n")
-        say("--- %s: %s (%d s)" % (files[i], ended.get(i, "not run"), took.get(i, 0)))
+        say("--- %s: %s (%d s)" % (files[shown], *ended.get(shown, ("not run", 0))))
         shown += 1
 
 
 try:
-    while len(ended) < len(files) and not asked and os.getppid() == gate:
+    while len(ended) < len(files) and not told and os.getppid() == gate:
         while todo and len(running) < jobs:
             i = todo.pop(0)
             cmd = ["python3", "-I"] if files[i].endswith(".py") else ["bash"]
+            start[i] = time.monotonic()
             running[i] = subprocess.Popen(
                 ["bash", "-c", '"$@" >&2; echo "$?"', "gate.sh"] + cmd + [files[i]],
                 stdin=subprocess.DEVNULL, stdout=codes[i], stderr=outs[i],
                 start_new_session=True)
-            took[i] = time.monotonic()
+        time.sleep(0.05)
+        over = []
         for i, p in list(running.items()):
-            if p.poll() is None:
-                if time.monotonic() - took[i] < limit:
-                    continue
-                ended[i] = "stopped: still running after %d s" % limit
-                stop([p])
-            else:
+            took = time.monotonic() - start[i]
+            if p.poll() is not None:
                 codes[i].seek(0)
-                code = codes[i].read().decode()
-                ended[i] = "exit " + code.strip() if code else "no exit code"
-                if not code:
-                    stop([p])
-            took[i] = time.monotonic() - took[i]
-            del running[i]
+                code = codes[i].read().decode().strip()
+                ended[i] = ("exit " + code if code else "no exit code", took)
+            elif took >= limit:
+                ended[i] = ("stopped: still running after %d s" % limit, took)
+            else:
+                continue
+            over.append(running.pop(i))
+        stop(over)
         show(False)
-        time.sleep(0.1)
 finally:
     # Nothing runs here unless the runner was told to stop, or failed.
-    stop(list(running.values()))
+    stop(running.values())
     for i in running:
-        ended[i] = "stopped with the gate"
-        took[i] = time.monotonic() - took[i]
+        ended[i] = ("stopped with the gate", time.monotonic() - start[i])
     show(True)
-failed = [files[i] for i in range(len(files)) if ended.get(i) != "exit 0"]
+failed = [f for i, f in enumerate(files) if ended.get(i, ("",))[0] != "exit 0"]
 say("--- %d files, %d at a time, %d s" % (len(files), jobs, time.monotonic() - began))
 if failed:
     say("--- failed: " + " ".join(failed))
