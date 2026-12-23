@@ -641,10 +641,24 @@ fn check_skips(q: &Question, l: &Limits, e: &Value, whole: &[Value], free: &Valu
         "{at}\n{e}"
     );
     let own = budget_skips(e, free);
+    // A patch that does not fit the page is left out as `budget` too, with
+    // no work budget: one entry counts those rows.
+    let mut patches = 0;
+    if matches!(q.tool, "compare_revisions" | "read_commit") {
+        let rows = q.rows(e);
+        patches = rows.iter().filter(|r| r["reason"] == "budget").count() as u64;
+        let counted: u64 = skipped
+            .iter()
+            .filter(|s| s["reason"] == "budget")
+            .filter_map(|s| s["count"].as_u64())
+            .sum();
+        assert_eq!(counted, patches, "{at}\n{e}");
+    }
     if own.is_empty() {
         return;
     }
-    assert!(l.budget.is_some(), "no budget was set: {at}\n{e}");
+    let cut = l.budget.is_some() || patches > 0;
+    assert!(cut, "no budget was set: {at}\n{e}");
     assert!(names.contains("budget"), "{at}\n{e}");
     for s in own {
         if q.tool == "search_code" && !q.commits {
