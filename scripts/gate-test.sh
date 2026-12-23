@@ -881,6 +881,12 @@ out="$(
   bash "$PATHS" 2>&1
 )"
 check "the path check fails when git grep does" 1 $? "$out" "git grep failed"
+out="$(
+  git() { [ "$1" != grep ] || { echo "fatal: the reason" >&2; return 128; }; command git "$@"; }
+  export -f git
+  bash "$PATHS" 2>&1 >/dev/null
+)"
+check "... and shows on its error output what git said" 1 $? "$out" "^fatal: the reason$"
 for n in 1 2; do # it searches twice
   out="$(
     export N="$n" SEEN="$TMP/greps.$n"
