@@ -30,12 +30,13 @@
 //! | a package that the lockfile lacks or that was skipped, and another one needs | partial for the modules that reach who needs it. npm leaves out what a folder outside the project needs |
 //! | an optional dependency, of any package, that has no entry | partial for the modules that reach who states it: npm lists one for every platform, and can lose it |
 //! | an optional dependency of a package of the repository that has no entry | partial: npm leaves it out if no version fits |
-//! | a version that is not what a package asks for | partial, and out of date if the project or a member needs it: npm keeps what an override left that is gone. A copy in the folder of a member is out of date only if one further up does not fit either: npm can keep it otherwise, however often it locks. And not for what that package names in its `bundleDependencies` (version 1: what is marked right below it) and what is below a package with a lockfile of its own. What a package brings along has to be below it |
+//! | a version that is not what a package asks for | partial, and out of date if the project or a member needs it: npm keeps what an override left that is gone. A copy in the folder of a member is out of date only if one further up does not fit either: npm can keep it otherwise, however often it locks. The same for what that package names in its `bundleDependencies` and what is below a package with a lockfile of its own: `npm ls` calls it invalid, but for a peer in the folder of who asks for it. What a package brings along has to be below it |
 //! | a package that nothing leads to, from any package of the repository | partial: it is not known who needs it. In version 1 it can be a peer |
 //! | a range, `npm:name@range` | compared with the version locked, if the text has changed |
 //! | a tag | compared by its text; partial for version 1, which does not repeat it, and if it leads to a git repository or to a package of the repository |
 //! | a git or `https:` address | compared by its text, and with where the package that it leads to is from |
 //! | a package from an address, that another one asks for by a range | its version is compared; partial if it is not known, as in version 1 |
+//! | a folder that was a member or was asked for by its path, and is not any more | out of date, but partial if something still asks for its name, for then npm keeps it, or if it is marked as `extraneous`: npm 10 keeps that entry and npm 11 does not |
 //! | `file:` to a folder | compared, and its own `package.json`; partial if that was not read or has changed, and for version 1 |
 //! | `file:` to an archive, or a folder that was installed as a copy | partial: what it holds is not read |
 //! | `workspaces` | compared; partial for a glob with `{`, `[`, `(` or a backslash that can name a package below |
@@ -58,7 +59,7 @@
 //! that was set since: npm then installs less than is listed. What is read is
 //! what the lockfile has, so there are packages too many and none too few.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::hash_map::Entry;
 use std::rc::Rc;
 
@@ -211,6 +212,7 @@ pub(crate) fn occurrence<'m>(
             graph,
             members: members.collect(),
             linked: packages.iter().flat_map(paths).collect(),
+            needed: OnceCell::new(),
             entries,
             packages: &packages,
             beside,
@@ -300,6 +302,8 @@ struct Join<'t, 'b> {
     /// The folders that a declaration leads to by their path, relative to
     /// that of the lockfile.
     linked: HashSet<String>,
+    /// For each entry whether [`Join::is_needed`], once that was asked.
+    needed: OnceCell<Vec<bool>>,
     ranges: Ranges<'t>,
     caps: &'t LockCaps,
 }
@@ -338,8 +342,11 @@ impl<'t, 'b> Join<'t, 'b> {
             return STALE;
         };
         if !is_module && members_known && !self.linked.contains(&p.dir) {
-            // A member that is none any more.
-            return STALE;
+            // A folder that was a member or was asked for by its path, and is
+            // not any more. npm keeps it for whoever asks for its name, and npm
+            // 10 leaves one behind that nothing needs, with a mark.
+            let is_kept = self.beside.extraneous.contains(&n) || self.is_needed(n);
+            return if is_kept { NOT_COMPARED } else { STALE };
         }
         if !is_module {
             // A folder is found by its path, whatever its name.
@@ -357,6 +364,17 @@ impl<'t, 'b> Join<'t, 'b> {
         } else {
             STALE
         }
+    }
+
+    /// Whether the project or a member leads to an entry, by whatever kind of
+    /// dependency.
+    fn is_needed(&self, n: u32) -> bool {
+        let needed = self.needed.get_or_init(|| {
+            let edges = self.graph.edges.iter().map(|e| (e.child, e.parent));
+            let own = self.members.iter().filter(|(_, (_, is_in))| *is_in);
+            leading_to(self.graph.entries.len(), edges, own.map(|(n, _)| *n))
+        });
+        needed[n as usize]
     }
 
     /// Whether each entry is one that a module leads to: `starts` are where
@@ -602,12 +620,12 @@ impl<'t, 'b> Join<'t, 'b> {
             // another place. That can move what others get.
             let folder = |n: u32| self.beside.folders[n as usize];
             let is_in_its_own = is_peer
-                && !(a.as_it_is || is_own(a.parent))
+                && !is_own(a.parent)
                 && self
                     .beside
                     .places
                     .is_directly_in(folder(a.child), folder(a.parent));
-            if is_in_its_own {
+            if is_in_its_own && !a.as_it_is {
                 state = state.first(NOT_COMPARED);
             }
             let by_rules = rules.as_mut().map(|rules| {
@@ -662,11 +680,14 @@ impl<'t, 'b> Join<'t, 'b> {
             if by_rules != Fit::Inside {
                 state = state.first(NOT_COMPARED);
             }
-            // What the package brought is not held to what it asks for. And
-            // the root has every member, whatever it asks for; of the others
-            // the manifests say it: see [`on_member`].
+            // npm leaves what a package brought along as it is when it locks
+            // again, but `npm ls` calls a version invalid there too that is not
+            // what is asked for. Only of a peer in the folder of who asks for it
+            // npm does not look at the version. And the root has every member,
+            // whatever it asks for; of the others the manifests say it: see
+            // [`on_member`].
             let is_path = || matches!(classify_spec(a.spec.trim()), Spec::Path(..));
-            if a.as_it_is || (is_own(a.parent) && to.is_some() && !is_path()) {
+            if is_in_its_own || (is_own(a.parent) && to.is_some() && !is_path()) {
                 continue;
             }
             let text = Text::of(a.spec);

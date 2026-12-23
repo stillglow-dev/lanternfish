@@ -105,8 +105,9 @@ struct Asked<'t> {
     name: &'t str,
     spec: &'t str,
     kind: EdgeKind,
-    /// Whether npm takes the child as it is: the parent brought it along, or
-    /// a package above the child has a lockfile that decides.
+    /// Whether npm leaves the child as it is when it locks again: the parent
+    /// brought it along, or a package above the child has a lockfile that
+    /// decides.
     as_it_is: bool,
     /// Whether npm holds no override to the child: it came with a package,
     /// also one of this repository, or has a lockfile of its own.
@@ -425,25 +426,19 @@ impl<'t> Reader<'t, '_> {
     /// Whether the parent brings along what it asks for here. That goes by the
     /// name: next to that, a package has dependencies like any other. Versions
     /// 2 and 3 repeat the names that the package lists, and npm goes by those
-    /// alone. For version 1 it takes the marked entries right below one that is
-    /// not marked itself.
-    fn brings(&self, s: &Stated<'_>, child: u32) -> bool {
-        if self.beside.written.is_some() {
-            let folder = self.beside.folders[child as usize];
-            return self.in_bundle.contains(&child)
-                && !self.in_bundle.contains(&s.parent)
-                && self.beside.places.is_directly_in(folder, s.from);
-        }
+    /// alone. Version 1 has only the marks: see [`Asked::came_along`].
+    fn brings(&self, s: &Stated<'_>) -> bool {
         let names = self.bundles.get(&s.parent);
         names.is_some_and(|names| names.contains(s.name))
     }
 
-    /// Whether npm takes `child` for this dependency whatever its version is.
-    /// What came along and asks for something is not left out: npm adds what
-    /// does not fit.
+    /// Whether npm leaves `child` as it is when it locks again, whatever its
+    /// version is. `npm ls` holds it to what is asked for all the same. What
+    /// came along and asks for something is not left out: npm adds what does
+    /// not fit.
     fn is_taken_as_it_is(&self, s: &Stated<'_>, child: u32) -> bool {
         let folder = self.beside.folders[child as usize];
-        self.beside.places.is_locked_above(folder) || self.brings(s, child)
+        self.beside.places.is_locked_above(folder) || self.brings(s)
     }
 
     /// Whether the parent brings a copy along, and `child` is not that one but
@@ -452,7 +447,7 @@ impl<'t> Reader<'t, '_> {
     fn lacks_its_own(&self, s: &Stated<'_>, child: u32) -> bool {
         let folder = self.beside.folders[child as usize];
         let bundler = self.bundlers.get(&s.from);
-        self.brings(s, child)
+        self.brings(s)
             && !self.beside.places.is_directly_in(folder, s.from)
             && (bundler.is_none() || bundler != self.bundlers.get(&folder))
     }
