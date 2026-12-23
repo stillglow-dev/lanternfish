@@ -2867,6 +2867,16 @@ mod tests {
         assert_eq!(again(ON, &v("2", "")), (Some("1".into()), false));
         assert_eq!(again(ON, &v("1", "")), (Some("1".into()), true));
         assert_eq!(again("", &v("2", "")), (Some("1".into()), true));
+        // The one of the profile is what the profile says.
+        let gate = profile("p", &format!("{ON}{}", deps_of(&v("2", ""))));
+        let app = format!("{ME}{}{}", deps_of(&v("1", "")), profiles(&gate));
+        assert_eq!(versions(&app, &[])[1], (Some("2".into()), true));
+        // A plugin has the name of a dependency.
+        let plugin = format!(
+            "<build><plugins><plugin>{LEFT}<version>3</version></plugin></plugins></build>"
+        );
+        let app = format!("{app}{plugin}");
+        assert!(versions(&app, &[]).contains(&(Some("3".into()), true)));
         // Two versions on one line are two rows.
         let line = format!("{}{}", v("1", ""), v("2", "")).replace('\n', "");
         assert_eq!(versions(&format!("{ME}{}", deps_of(&line)), &[]).len(), 2);
@@ -2980,6 +2990,10 @@ mod tests {
         assert_eq!(of(&app(""), ""), 0);
         assert_eq!(of(&app(""), V1), 0);
         assert_eq!(of(&app(""), V2), 1);
+        // The last of two properties with one name counts.
+        let two = app("").replace(V1, "<properties><v>1</v><v>2</v></properties>");
+        assert_eq!(of(&two, V2), 0);
+        assert_eq!(of(&two, V1), 1);
         assert_eq!(of(&app(""), &gate(ON)), 1);
         assert_eq!(of(&app(""), &gate("")), 0);
         let plain = app("").replace("left_${v}", "left");
@@ -2993,6 +3007,24 @@ mod tests {
         let many = |n: usize| app("").replace(named, &named.repeat(n));
         assert_eq!(of(&many(MAX_RENAMED), ""), 0);
         assert_eq!(of(&many(MAX_RENAMED + 1), ""), 1);
+    }
+
+    /// A name that never ends has no usable row.
+    #[test]
+    fn a_name_that_is_too_deep_is_not_known() {
+        let run = |g: &str, a: &str| {
+            let pom = format!(
+                "<project>{ME}<properties><a>${{b}}</a><b>${{a}}</b></properties>{}</project>",
+                deps_of(&format!(
+                    "<dependency><groupId>{g}</groupId><artifactId>{a}</artifactId><version>1</version></dependency>"
+                ))
+            );
+            let out = read(&[("pom.xml", &pom)]);
+            matches!(out.dependencies[0].target, Resolution::Unresolved { .. })
+        };
+        assert!(!run("x", "left"));
+        assert!(run("${a}", "left"));
+        assert!(run("x", "${a}"));
     }
 
     /// What a module publishes under a value that can be another.
