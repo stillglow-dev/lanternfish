@@ -679,9 +679,8 @@ impl Request {
         let page_end = TruncationReason {
             kind: Truncation::Budget,
             hint: Some("pass cursor to continue the history walk".into()),
-            // The longest `also` a page can carry: `k` or the cap ends it,
-            // never both.
-            also: vec![Truncation::KLimit],
+            // Rows are chosen without it: see where the answer is finished.
+            also: Vec::new(),
         };
         let mut template =
             Envelope::of(ctx, false, Some(page_end), page_skips, Vec::<Value>::new());
@@ -937,6 +936,13 @@ impl Request {
                 .map(|(repo, (consumed, total))| coverage_entry(repo, consumed, total))
                 .collect(),
         );
+        // `also` never costs the page a row or its cursor: the page is
+        // judged without it, and it is put back if the finished answer has
+        // room.
+        let also = answer
+            .get_mut("truncation_reason")
+            .and_then(Value::as_object_mut)
+            .and_then(|t| t.remove("also"));
         let cursor_reserve = if more { CURSOR_RESERVE } else { 0 };
         if answer.to_string().len().saturating_add(cursor_reserve) > response_limit {
             // This terminal answer has no cursor. Release even a resumed
@@ -950,6 +956,13 @@ impl Request {
                 .into();
         } else {
             slot().take();
+        }
+        if let Some(also) = also {
+            let mut named = answer.clone();
+            named["truncation_reason"]["also"] = also;
+            if named.to_string().len() <= response_limit {
+                answer = named;
+            }
         }
         Ok((answer, continuation))
     }

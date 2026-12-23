@@ -5639,35 +5639,61 @@ fn a_budget_line_history_page_names_what_ended_it() {
     }
 }
 
-/// A commit-search page reserves room for the second cut it may name: at
-/// the size where its last row would fit only without that name, the row is
-/// left to the next page, and the page is never refused for its own size.
+/// Naming the second cut never costs a commit-search page a row or its
+/// cursor. The least size that serves the page is that of the page without
+/// `also`, with the cursor's reserve; from there up the row and the cursor
+/// are there, and `also` is there exactly when the finished page has room.
 #[test]
-fn a_budget_commit_search_page_keeps_room_for_its_second_cut() {
+fn a_second_cut_never_costs_a_commit_search_page_its_row_or_cursor() {
     const CURSOR_RESERVE: usize = 160;
     let t = two_repos();
     t.mark("enum-slow", true);
-    // Page three is the first with rows (page two reports the copy).
-    let third = |response_bytes: usize| {
-        let core = t.core_of(std::time::Duration::from_secs(8), response_bytes);
-        let mut q = json!({"query": "type:commit", "syntax": "zoekt", "k": 2});
-        for _ in 0..2 {
-            let p = search_page(&core, &q, CancelToken::new());
-            q["cursor"] = ok(&p)["cursor"].clone();
-            assert!(q["cursor"].is_string(), "{p}");
+    // U+FFFD in a query adds a `query_note` to every page.
+    let check = |query: &str| {
+        // Page three is the first with rows (page two reports the copy).
+        let third = |response_bytes: usize| {
+            let core = t.core_of(std::time::Duration::from_secs(8), response_bytes);
+            let mut q = json!({"query": query, "syntax": "zoekt", "k": 1});
+            for _ in 0..2 {
+                let p = search_page(&core, &q, CancelToken::new());
+                q["cursor"] = ok(&p)["cursor"].clone();
+                assert!(q["cursor"].is_string(), "{p}");
+            }
+            search_page(&core, &q, CancelToken::new())
+        };
+        let whole = third(256 << 10);
+        let mut e = ok(&whole).clone();
+        assert_eq!(rows_of(&whole).len(), 1, "{whole}");
+        assert_eq!(e["truncation_reason"]["also"], json!(["k_limit"]), "{e}");
+        assert_eq!(e.get("query_note").is_some(), query.contains('\u{fffd}'));
+        let named = e.to_string().len();
+        let also = e["truncation_reason"].as_object_mut().unwrap();
+        also.remove("also").unwrap();
+        e.as_object_mut().unwrap().remove("cursor").unwrap();
+        let least = e.to_string().len() + CURSOR_RESERVE;
+        // Each page waits out the slow copy twice: side by side.
+        let sizes = [least - 1, least, least + 9, least + 18, least + 19];
+        let pages: Vec<Value> = std::thread::scope(|s| {
+            let third = &third;
+            let runs: Vec<_> = sizes.iter().map(|n| s.spawn(move || third(*n))).collect();
+            runs.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        for (size, p) in sizes.into_iter().zip(&pages) {
+            let e = ok(p);
+            assert_eq!(e["complete"], false, "{size}: {p}");
+            let fits = size >= least;
+            assert_eq!(rows_of(p).len(), usize::from(fits), "{size}: {p}");
+            assert_eq!(e["cursor"].is_string(), fits, "{size}: {p}");
+            if fits {
+                assert!(e.to_string().len() <= size, "{size}: {p}");
+                assert_eq!(e["truncation_reason"]["kind"], "budget", "{size}: {p}");
+                let want = (named <= size).then(|| json!(["k_limit"]));
+                assert_eq!(e["truncation_reason"].get("also"), want.as_ref(), "{p}");
+            }
         }
-        search_page(&core, &q, CancelToken::new())
     };
-    let whole = third(256 << 10);
-    let mut e = ok(&whole).clone();
-    assert_eq!(rows_of(&whole).len(), 2, "{whole}");
-    assert_eq!(e["truncation_reason"]["also"], json!(["k_limit"]), "{e}");
-    e.as_object_mut().unwrap().remove("cursor").unwrap();
-    let cut = third(e.to_string().len() + CURSOR_RESERVE - 1);
-    assert_eq!(rows_of(&cut).len(), 1, "{cut}");
-    assert_eq!(
-        ok(&cut)["truncation_reason"]["also"],
-        json!(["cap"]),
-        "{cut}"
-    );
+    std::thread::scope(|s| {
+        s.spawn(|| check("type:commit"));
+        s.spawn(|| check("type:commit -repo:\u{fffd}"));
+    });
 }

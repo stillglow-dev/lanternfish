@@ -432,11 +432,13 @@ pub struct TruncationReason {
     /// whose rows `k` and the response caps then cut carries
     /// `["k_limit", "cap"]`. Absent when `kind` is the only cut.
     ///
-    /// Two exceptions. A `search_code` page that ends on the caps and has a
+    /// Three exceptions. A `search_code` page that ends on the caps and has a
     /// cursor does not add that `k` would have ended it later: the cursor
-    /// reaches the rows after both. And a frozen evaluation arm names
+    /// reaches the rows after both. A frozen evaluation arm names
     /// `kind` alone, on every tool, as when it was frozen
-    /// ([`crate::core::Ctx::reason_as_served`]).
+    /// ([`crate::core::Ctx::reason_as_served`]). And where the names would
+    /// cost a fitted page a row or its cursor, or the text its end, they
+    /// are left out.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub also: Vec<Truncation>,
 }
