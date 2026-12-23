@@ -15,8 +15,8 @@
 //!
 //! **Adds nothing**, in a `dependencies` block: the calls in [`OPTIONS`] in
 //! the closure of a declaration that was read, the blocks in [`DESCRIBES`],
-//! the functions in [`HARMLESS`] (not one of the script with such a name,
-//! nor one of an object that is given the project), those in [`OVER`] with a
+//! the functions in [`HARMLESS`] and those of a class in [`CLASSES`] (not one
+//! of the script with such a name, nor one that is given the project), those in [`OVER`] with a
 //! closure that is written there, the members in [`READS`] of a dependency
 //! handler, and reading a variable or a property for its value. This holds
 //! in the head of an `if` and in the value of an assignment too.
@@ -28,14 +28,15 @@
 //! 2. a call of, or a reference to, a configuration by a name that Gradle or
 //!    this script gives it ([`is_configuration`]);
 //! 3. in a `dependencies` block, any other call, an operator such as `<<`,
-//!    a reference to a function, an assignment to a property of something
-//!    else, and a statement that is only a name;
+//!    a reference to a function, a function between two values, a sign
+//!    before a statement, an assignment to a property of something else, and
+//!    a statement that is only a name;
 //! 4. a call by a computed name, `add` with two arguments, a configuration
 //!    made of dependencies, a script that is evaluated, code in a string
 //!    that does one of these;
 //! 5. a declaration that was read, when its name is also a function of this
 //!    script, or when the package it names hangs on a variable that has more
-//!    than one value ([`changing`]);
+//!    than one value ([`Values`]);
 //! 6. a script whose brackets or quotes do not pair, when it has
 //!    dependencies: what is in which block is not known then;
 //! 7. a block for a project that is not known, a test suite and a method of
@@ -49,7 +50,9 @@
 use std::collections::{HashMap, HashSet};
 
 pub(in crate::jvm) use super::places::Others;
-use super::{BROKEN, Kind, NO_MATCH, Tok, Val, idents_of, places, split_notation, stmt_start};
+pub(super) use super::values::Values;
+use super::values::{first_word, hangs_on};
+use super::{BROKEN, Kind, NO_MATCH, Tok, Val, idents_of, places, stmt_start};
 use crate::work::step;
 
 /// `[head, end)` of every declaration that has rows, in order.
@@ -62,6 +65,7 @@ pub(in crate::jvm) enum Of<'f> {
     Build {
         claims: &'f [(usize, usize)],
         vars: &'f HashMap<String, Val>,
+        values: &'f Values,
         /// Its variables are not those that its rows are made with.
         convention: bool,
     },
@@ -203,6 +207,7 @@ const KEYWORDS: &[&str] = &[
 const HARMLESS: &[&str] = &[
     "arrayOf",
     "because",
+    "canCompileOrRun",
     "capitalize",
     "check",
     "compareTo",
@@ -235,6 +240,7 @@ const HARMLESS: &[&str] = &[
     "gradleApi",
     "gradleProperty",
     "gradleTestKit",
+    "hasPlugin",
     "hasProperty",
     "isEmpty",
     "isNotEmpty",
@@ -321,11 +327,14 @@ const GIVES: &[&str] = &[
     "orElseGet",
 ];
 
-/// Classes whose functions make or read a value.
+/// Classes of Java, Gradle and Ant whose functions make or read a value,
+/// whatever their names are.
 const CLASSES: &[&str] = &[
     "Boolean",
     "File",
+    "GradleVersion",
     "Integer",
+    "JavaLanguageVersion",
     "JavaVersion",
     "Math",
     "OperatingSystem",
@@ -337,7 +346,6 @@ const CLASSES: &[&str] = &[
 /// What a call in a `dependencies` block can hang on that has no
 /// dependencies to add.
 const ROOTS: &[&str] = &[
-    "System",
     "artifactTypes",
     "attributesSchema",
     "components",
@@ -351,11 +359,9 @@ const ROOTS: &[&str] = &[
 
 /// Calls that name a package and do not add it.
 const NAMES: &[&str] = &[
-    "because",
     "belongsTo",
     "capability",
     "dependency",
-    "exclude",
     "force",
     "group",
     "include",
@@ -364,7 +370,6 @@ const NAMES: &[&str] = &[
     "prefer",
     "relocate",
     "replacedBy",
-    "require",
     "requireCapability",
     "strictly",
     "substitute",
@@ -376,14 +381,13 @@ const NAMES: &[&str] = &[
 /// Whether `s` is the name of a configuration that Gradle, or a plugin that
 /// many builds have, makes: one of a fixed list, or that of a source set or
 /// a variant (`testImplementation`, `commonMainApi`).
-fn is_configuration(s: &str) -> bool {
+pub(super) fn is_configuration(s: &str) -> bool {
     const WHOLE: &[&str] = &[
         "annotationProcessor",
         "api",
         "classpath",
         "compile",
         "compileOnly",
-        "compileOnlyApi",
         "coreLibraryDesugaring",
         "developmentOnly",
         "implementation",
@@ -402,7 +406,6 @@ fn is_configuration(s: &str) -> bool {
         "AnnotationProcessor",
         "Api",
         "CompileOnly",
-        "CompileOnlyApi",
         "Implementation",
         "RuntimeOnly",
     ];
@@ -427,8 +430,6 @@ struct Around {
     options: bool,
     /// In the head of an `if` or a loop.
     head: bool,
-    /// In a `configurations` block, with no block between.
-    configurations: bool,
     /// In a `versionCatalogs` block.
     catalogs: bool,
     /// Among the arguments of a call.
@@ -437,14 +438,14 @@ struct Around {
     over: bool,
 }
 
-pub(super) struct View<'t> {
-    pub(super) toks: &'t [Tok],
-    m: &'t [usize],
-    kotlin: bool,
+pub(in crate::jvm) struct View<'t> {
+    pub(in crate::jvm) toks: &'t [Tok],
+    pub(in crate::jvm) m: &'t [usize],
+    pub(in crate::jvm) kotlin: bool,
 }
 
 impl<'t> View<'t> {
-    pub(super) fn p(&self, k: usize, c: char) -> bool {
+    pub(in crate::jvm) fn p(&self, k: usize, c: char) -> bool {
         self.toks.get(k).is_some_and(|t| t.is_p(c))
     }
 
@@ -452,7 +453,7 @@ impl<'t> View<'t> {
         self.toks.get(k).is_some_and(|t| t.is_id(s))
     }
 
-    pub(super) fn back(&self, i: usize, n: usize) -> Option<&'t Tok> {
+    pub(in crate::jvm) fn back(&self, i: usize, n: usize) -> Option<&'t Tok> {
         i.checked_sub(n).and_then(|k| self.toks.get(k))
     }
 
@@ -477,7 +478,7 @@ impl<'t> View<'t> {
             Kind::Str | Kind::Num => true,
             // `Type name = ...` declares a variable.
             Kind::Ident => {
-                !["in", "as", "is", "instanceof", "to", "by", "else"]
+                !["in", "as", "is", "instanceof", "else"]
                     .iter()
                     .any(|w| n.is_id(w))
                     && !(self.p(i + 2, '=') && !self.p(i + 3, '='))
@@ -503,7 +504,7 @@ impl<'t> View<'t> {
         for _ in 0..16 {
             let dot = k.checked_sub(1).filter(|&d| self.p(d, '.'))?;
             let mut at = dot.checked_sub(1)?;
-            if self.p(at, '?') || self.p(at, '!') {
+            while self.p(at, '?') || self.p(at, '!') {
                 at = at.checked_sub(1)?;
             }
             if self.p(at, ')') || self.p(at, ']') {
@@ -516,6 +517,30 @@ impl<'t> View<'t> {
             k = at;
         }
         None
+    }
+
+    /// Whether the bracket at `c` closes the head of an `if` or a loop.
+    fn after_head(&self, c: usize) -> bool {
+        self.pair(c).is_some_and(|o| {
+            ["if", "for", "while", "when", "switch"]
+                .iter()
+                .any(|w| o > 0 && self.id(o - 1, w))
+        })
+    }
+
+    /// Whether a value ends right before `i`, on the same line.
+    pub(in crate::jvm) fn ends_value(&self, i: usize) -> bool {
+        let (Some(t), Some(b)) = (self.toks.get(i), self.back(i, 1)) else {
+            return false;
+        };
+        b.line == t.line
+            && match b.kind {
+                Kind::Ident => !is_keyword(&b.text) && !INFIX.contains(&b.text.as_str()),
+                Kind::Str | Kind::Num => true,
+                Kind::Punct => {
+                    b.is_p(']') || b.is_p('}') || (b.is_p(')') && !self.after_head(i - 1))
+                }
+            }
     }
 
     /// Whether a statement begins at `i`, also after the variables of a
@@ -581,12 +606,20 @@ fn unread_code(
     of: Of<'_>,
 ) -> Option<u32> {
     let toks = v.toks;
-    let changing = match of {
+    // A name that a row of this script must not be made with.
+    let (values, own_vars) = match of {
         Of::Build {
-            vars, convention, ..
-        } => changing(v, vars, convention),
-        _ => HashSet::new(),
+            vars,
+            values,
+            convention,
+            ..
+        } => {
+            let own = vars.keys().filter(|_| convention);
+            (Some(values), own.map(|k| first_word(k)).collect())
+        }
+        _ => (None, HashSet::new()),
     };
+    let changes = |w: &str| values.is_some_and(|c| c.changes(w)) || own_vars.contains(w);
     let mut claim = claims.iter().copied().peekable();
     let mut end = 0usize;
     let mut open: Vec<Around> = Vec::new();
@@ -612,7 +645,7 @@ fn unread_code(
         if let (Some((a, b)), Of::Build { .. }) = (head, of) {
             let name = toks.get(a).map_or("", |t| t.text.as_str());
             let args = toks.get(a..b).unwrap_or(&[]);
-            if own.functions.contains(name) || hangs_on(args, &changing) {
+            if own.functions.contains(name) || hangs_on(args, &changes) {
                 return Some(line);
             }
         }
@@ -622,15 +655,14 @@ fn unread_code(
                 let of_value = t.is_p('(')
                     && v.back(i, 1)
                         .is_some_and(|b| (b.is_p(')') || b.is_p(']')) && b.line == t.line);
-                if of_value && now.deps && !now.quiet && !now.head && !claimed {
-                    let head = i.checked_sub(1).and_then(|c| v.pair(c)).is_some_and(|o| {
-                        ["if", "for", "while", "when", "switch"]
-                            .iter()
-                            .any(|w| o > 0 && v.id(o - 1, w))
-                    });
-                    if !head {
-                        return Some(line);
-                    }
+                if of_value
+                    && now.deps
+                    && !now.quiet
+                    && !now.head
+                    && !claimed
+                    && !i.checked_sub(1).is_some_and(|c| v.after_head(c))
+                {
+                    return Some(line);
                 }
                 open.push(now);
                 now = around(v, i, now, end);
@@ -682,6 +714,9 @@ fn unread_code(
             return Some(line);
         }
         let in_block = now.deps && !now.quiet;
+        if in_block && t.kind == Kind::Ident && infix(v, i) {
+            return Some(line);
+        }
         if in_block && (t.interp && calls_unknown(text, own) || (!claimed && bare(v, i, now))) {
             return Some(line);
         }
@@ -749,10 +784,7 @@ fn broken(v: &View<'_>) -> Option<u32> {
 
 /// What is known inside the bracket at `i`.
 fn around(v: &View<'_>, i: usize, out: Around, claim_end: usize) -> Around {
-    let mut now = Around {
-        configurations: false,
-        ..out
-    };
+    let mut now = out;
     // The word before it, also before its arguments.
     let mut at = i.checked_sub(1);
     if v.p(i, '{')
@@ -781,11 +813,11 @@ fn around(v: &View<'_>, i: usize, out: Around, claim_end: usize) -> Around {
             ..Around::default()
         };
     }
-    now.configurations = word == "configurations";
     now.catalogs |= word == "versionCatalogs";
     if out.deps {
-        // `implementation("x") { ... }`, `implementation 'x', { ... }`.
-        let options = claim_end > 0 && (i == claim_end || (i == claim_end + 1 && v.p(i - 1, ',')));
+        // `implementation("x") { ... }`. In `implementation 'x', { ... }` it is
+        // among the arguments, which are read.
+        let options = claim_end > 0 && i == claim_end;
         now.quiet |= DESCRIBES.contains(&word);
         now.options |= options;
     }
@@ -793,7 +825,7 @@ fn around(v: &View<'_>, i: usize, out: Around, claim_end: usize) -> Around {
 }
 
 /// Whether the `=` at `i` gives a value, and does not compare.
-fn assigns(v: &View<'_>, i: usize) -> bool {
+pub(super) fn assigns(v: &View<'_>, i: usize) -> bool {
     !v.p(i + 1, '=')
         && !v
             .back(i, 1)
@@ -942,12 +974,46 @@ fn is_package(s: &str) -> bool {
         && parts.count() <= 2
 }
 
+/// Words that stand between two values in Kotlin and add nothing.
+const INFIX: &[&str] = &[
+    "and", "by", "downTo", "or", "shl", "shr", "step", "to", "until", "ushr", "xor",
+];
+
+/// Whether the word at `i` is a function between its two arguments, as
+/// Kotlin has them: `this shade libs.left`.
+fn infix(v: &View<'_>, i: usize) -> bool {
+    let known = |t: &Tok| is_keyword(&t.text) || INFIX.contains(&t.text.as_str());
+    let (Some(t), Some(n)) = (v.toks.get(i), v.toks.get(i + 1)) else {
+        return false;
+    };
+    v.kotlin
+        && !known(t)
+        && v.ends_value(i)
+        && match n.kind {
+            Kind::Ident => !known(n),
+            Kind::Str | Kind::Num => true,
+            // `a f (b)` reads as a call.
+            Kind::Punct => false,
+        }
+}
+
+/// Whether the sign at `i` is an operator with nothing before it, at the
+/// start of a statement: `+libs.left`. The value of a closure is one that
+/// is wanted.
+fn unary(v: &View<'_>, i: usize, now: Around) -> bool {
+    ['+', '-', '!'].iter().any(|&c| v.p(i, c))
+        && !now.over
+        && !v.p(i + 1, '>')
+        && (v.begins(i) || i > 0 && v.p(i - 1, ')') && v.after_head(i - 1))
+        && v.toks.get(i + 1).is_some_and(|n| n.kind != Kind::Num)
+}
+
 /// Whether the sign at `i` of a `dependencies` block is one of an ordinary
 /// expression. An operator, a reference to a function and an assignment to a
 /// property of something else run code that is not known.
 fn understood(v: &View<'_>, i: usize, now: Around, own: &Own<'_>) -> bool {
     let twice = |c| v.p(i, c) && v.p(i + 1, c);
-    if twice('<') {
+    if twice('<') || unary(v, i, now) {
         return false;
     }
     let class = |k: usize| {
@@ -1007,7 +1073,7 @@ fn bare(v: &View<'_>, i: usize, now: Around) -> bool {
     let last = toks.get(k).map_or(t.line, |n| n.line);
     let ends = toks
         .get(k + 1)
-        .is_none_or(|n| n.is_p('}') || n.is_p(';') || (n.line > last && !n.is_p('.')));
+        .is_none_or(|n| n.is_p('}') || n.is_p(';') || n.line > last);
     // The value of a closure: `map { it.name }`.
     ends && !(now.over && (k > i || t.is_id("it")))
 }
@@ -1073,17 +1139,21 @@ fn harmless(v: &View<'_>, i: usize, now: Around, own: &Own<'_>) -> bool {
                 !r.starts_with(char::is_uppercase) || CLASSES.contains(&r) || r.contains(':')
             });
     }
-    if OVER.contains(&s) && v.has_closure(i) {
+    // `apply plugin: x` and `apply from: x` have rules of their own.
+    let applies = s == "apply" && (v.id(i + 1, "plugin") || v.id(i + 1, "from"));
+    if applies || OVER.contains(&s) && v.has_closure(i) {
         return true;
     }
-    // `apply plugin: x` and `apply from: x` have rules of their own.
-    if s == "apply" && (v.id(i + 1, "plugin") || v.id(i + 1, "from")) {
+    // `Os.isFamily(x)`, `JavaVersion.current().isCompatibleWith(x)`.
+    let class = v.back(i, 2).filter(|_| !bare).map(|t| t.text.as_str());
+    let of_class = [root, class].iter().flatten().any(|c| CLASSES.contains(c));
+    if of_class && !OVER.contains(&s) && !given_whole(v, i) {
         return true;
     }
     if let Some(r) = root {
         // `ext.more(this)` calls a closure that is kept there.
         let kept = ["ext", "extra"].contains(&r);
-        return ROOTS.contains(&r) && (!kept || ["get", "has", "set"].contains(&s));
+        return ROOTS.contains(&r) && (!kept || ["has", "set"].contains(&s));
     }
     false
 }
@@ -1124,7 +1194,7 @@ fn given_whole(v: &View<'_>, i: usize) -> bool {
 pub(super) struct Own<'t> {
     /// Configurations: `configurations { x }`, `configurations.create("x")`,
     /// `val x by configurations.creating`.
-    configurations: HashSet<&'t str>,
+    pub(super) configurations: HashSet<&'t str>,
     /// Functions, and variables that hold a closure.
     pub(super) functions: HashSet<&'t str>,
     /// Variables: `def x =`, `val x`, `String x =`.
@@ -1147,7 +1217,7 @@ impl<'t> Own<'t> {
                 inside = i > 0 && v.id(i - 1, "configurations");
                 // `x = { ... }`.
                 let name = i.checked_sub(2).and_then(|k| v.toks.get(k));
-                if i > 1 && v.p(i - 1, '=') && !v.p(i - 2, '=') {
+                if i > 1 && v.p(i - 1, '=') {
                     own.functions.extend(name.map(|n| n.text.as_str()));
                 }
                 continue;
@@ -1210,142 +1280,4 @@ impl<'t> Own<'t> {
         }
         own
     }
-}
-
-/// The names whose value a row must not be made with: a parameter, the
-/// variable of a loop, and a variable that gets more than one value or one
-/// that the scanner did not see.
-fn changing<'t>(
-    v: &View<'t>,
-    vars: &'t HashMap<String, Val>,
-    convention: bool,
-) -> HashSet<&'t str> {
-    let mut out: HashSet<&str> = HashSet::from(["it"]);
-    if convention {
-        out.extend(vars.keys().filter_map(|k| k.split('.').next()));
-    }
-    // By name: the one literal that it is given.
-    let mut given: HashMap<&str, Option<&str>> = HashMap::new();
-    for (i, t) in v.toks.iter().enumerate() {
-        step(1);
-        if t.is_p('{') {
-            // `{ a, b -> ...`. The next bracket ends the look.
-            let part = |t: &&Tok| {
-                t.kind == Kind::Ident || [',', ':', '.', '?', '(', ')'].iter().any(|&c| t.is_p(c))
-            };
-            let names = v.toks.get(i + 1..).unwrap_or(&[]).iter().take_while(part);
-            let n = names.clone().count();
-            step(n);
-            if v.p(i + 1 + n, '-') && v.p(i + 2 + n, '>') {
-                out.extend(names.filter(|t| t.kind == Kind::Ident).map(|t| &*t.text));
-            }
-            continue;
-        }
-        // `for (x in ...)`, `def f(x)`, `def (x, y) = ...`, `T f(x) {`.
-        let params = t.is_p('(')
-            && v.back(i, 1).is_some_and(|b| {
-                ["for", "def", "val", "var", "catch"]
-                    .iter()
-                    .any(|w| b.is_id(w))
-                    || (b.kind == Kind::Ident
-                        && v.back(i, 2).is_some_and(|b| b.kind == Kind::Ident)
-                        && v.pair(i)
-                            .is_some_and(|c| v.p(c + 1, '{') || v.p(c + 1, '=')))
-            });
-        if params {
-            let names = v.toks.get(i + 1..).unwrap_or(&[]).iter();
-            let mut deep = 0usize;
-            let within = |t: &&Tok| {
-                deep += usize::from(t.is_p('('));
-                deep < 3 && !t.is_p(')') && !t.is_p('{') && !t.is_id("in")
-            };
-            for n in names.take_while(within) {
-                step(1);
-                if n.kind == Kind::Ident {
-                    out.insert(&n.text);
-                }
-            }
-            continue;
-        }
-        if !(t.is_p('=') && assigns(v, i)) {
-            continue;
-        }
-        // `x = `, `ext.x = `, `ext["x"] = `, `x += `, `x.y = `.
-        let mut at = i.checked_sub(1);
-        let adds = at.is_some_and(|k| ['+', '-', '*'].iter().any(|&c| v.p(k, c)));
-        if adds {
-            at = i.checked_sub(2);
-        }
-        let index = at.filter(|&k| v.p(k, ']')).and_then(|k| v.pair(k));
-        if index.is_some() {
-            at = at.and_then(|k| k.checked_sub(1));
-        }
-        let Some(name) = at.and_then(|k| v.toks.get(k)) else {
-            continue;
-        };
-        let of = match index {
-            Some(o) => o.checked_sub(1),
-            None => at
-                .filter(|&k| k > 1 && v.p(k - 1, '.'))
-                .and_then(|k| k.checked_sub(2)),
-        };
-        let of = of
-            .and_then(|k| v.toks.get(k))
-            .map(|t| t.text.as_str())
-            .filter(|s| !["ext", "extra", "project", "rootProject", "this"].contains(s));
-        out.extend(of);
-        let value = v.toks.get(i + 1).filter(|x| {
-            x.kind == Kind::Str
-                && v.toks
-                    .get(i + 2)
-                    .is_none_or(|n| n.line > x.line || n.is_p(';') || n.is_p('}'))
-        });
-        let value = value.map(|x| x.text.as_str());
-        let seen = given.insert(&name.text, value);
-        let other = seen.is_some_and(|s| s.is_none() || s != value);
-        if adds || other || of.is_some() || !vars.contains_key(&name.text) {
-            out.insert(&name.text);
-        }
-    }
-    out
-}
-
-/// Whether the package that the declaration `args` names hangs on one of
-/// `names`.
-fn hangs_on(args: &[Tok], names: &HashSet<&str>) -> bool {
-    let of = |k: usize| -> Option<&str> {
-        let sep = args.get(k.checked_sub(1)?)?;
-        (sep.is_p(':') || sep.is_p('='))
-            .then(|| args.get(k.checked_sub(2)?).map(|t| t.text.as_str()))?
-    };
-    args.iter().enumerate().any(|(k, t)| {
-        step(1);
-        match t.kind {
-            // `group: g, name: n`.
-            Kind::Ident => {
-                matches!(of(k), Some("group" | "name")) && names.contains(t.text.as_str())
-            }
-            Kind::Str if t.interp && t.text.contains('$') && of(k) != Some("version") => {
-                let parts = split_notation(&t.text);
-                parts
-                    .iter()
-                    .take(2)
-                    .any(|p| templates(p).any(|e| idents_of(e).any(|w| names.contains(w))))
-            }
-            _ => false,
-        }
-    })
-}
-
-/// The expressions of the templates in `s`: `a` of `$a`, `a.b` of `${a.b}`.
-fn templates(s: &str) -> impl Iterator<Item = &str> {
-    s.split('$')
-        .skip(1)
-        .map(|part| match part.strip_prefix('{') {
-            Some(p) => p.split_once('}').map_or(p, |(e, _)| e),
-            None => part
-                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-                .next()
-                .unwrap_or(""),
-        })
 }

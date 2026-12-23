@@ -3324,6 +3324,15 @@ pub(super) fn parse_all(
     })
 }
 
+/// The paths of the files that are noted as not read in full.
+pub(super) fn notes_of(files: &[(String, String)]) -> Vec<String> {
+    let out = parse_all(files, &[]);
+    let open =
+        |d: &&crate::model::Diagnostic| d.message.starts_with(crate::model::not_in_full::PREFIX);
+    let of = out.diagnostics.iter().filter(open);
+    of.map(|d| d.provenance.path.clone()).collect()
+}
+
 /// The notes on files not read in full, as `path#line message`.
 fn open_notes(files: &[(&str, &str)]) -> Vec<String> {
     let files: Vec<(String, String)> = files
@@ -4390,7 +4399,7 @@ fn code_that_may_add_a_dependency_is_noted() {
     assert_eq!(conv("dependencies { api 'g:a:1' }\n"), 0);
     assert_eq!(
         conv("rootProject.subprojects { dependencies { api 'g:a:1' } }\n"),
-        1
+        2
     );
     let case = "dependencies {\n    switch (x) { case 1: api('g:a:1') }\n}\n";
     assert_eq!(conv(case), 1);
@@ -4809,7 +4818,7 @@ fn the_work_on_the_places_grows_with_the_script() {
         })
     };
     let nest = |a: &str, b: &str, n: usize| format!("{}{}", a.repeat(n), b.repeat(n));
-    let forms: [(&str, &dyn Fn(usize) -> String); 8] = [
+    let forms: [(&str, &dyn Fn(usize) -> String); 15] = [
         ("closures", &|n| nest("if (x) { ", "}", n)),
         ("arguments", &|n| nest("f(1, { ", "})", n)),
         ("projects", &|n| nest("rootProject.each { ", "}", n)),
@@ -4825,6 +4834,24 @@ fn the_work_on_the_places_grows_with_the_script() {
         }),
         ("names", &|n| {
             format!("dependencies {{ {} }}\n", "def a = b.c; ".repeat(n))
+        }),
+        ("values", &|n| "ext.a = 'b'\n".repeat(n)),
+        ("loops", &|n| "for (a in b) ".repeat(n)),
+        ("parameters", &|n| nest("a.each { b, c -> ", "}", n)),
+        ("bound", &|n| {
+            let each = "a.each { b ->\n api \"g:a:$b\"\n";
+            format!("dependencies {{ {} }}\n", nest(each, "}", n))
+        }),
+        ("reached", &|n| {
+            let one = "project(':a').configurations.a(";
+            format!("dependencies.add(b, c)\n{}\n", nest(one, ")", n))
+        }),
+        ("blocks", &|n| {
+            let one = "project(':a').configurations { ";
+            format!("dependencies.add(b, c)\n{}\n", nest(one, "}", n))
+        }),
+        ("signs", &|n| {
+            format!("dependencies {{ {} }}\n", "+a - b; ".repeat(n))
         }),
     ];
     for (what, make) in forms {

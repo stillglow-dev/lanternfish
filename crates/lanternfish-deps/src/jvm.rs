@@ -25,8 +25,8 @@ pub(crate) mod xml;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-pub(crate) use maven::build_classpath;
 pub use maven::{ParentRef, PomIndex, PomModel, RawDep, parse_pom};
+pub(crate) use maven::{build_classpath, maven_scope};
 
 use crate::model::{
     Constraint, Coordinate, DepSource, Dependency, DiagCode, Diagnostic, Ecosystem, Module,
@@ -413,5 +413,7 @@ pub(crate) fn join(dir: &str, rel: &str) -> Option<String> {
 
 #[cfg(test)]
 mod forms;
+#[cfg(test)]
+mod rule_tests;
 #[cfg(test)]
 mod tests;

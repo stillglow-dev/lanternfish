@@ -11,6 +11,7 @@
 
 use std::collections::HashSet;
 
+pub(super) use super::gradle::rule::Others;
 use super::gradle::{Kind, NO_MATCH, Tok, lex, matching, rule, split_commas};
 use crate::work::step;
 
@@ -31,7 +32,7 @@ pub(super) struct Reach {
     /// The first line of code that may add a dependency.
     pub(super) adds: Option<u32>,
     /// The other projects that this can be for.
-    pub(super) others: rule::Others,
+    pub(super) others: Others,
     /// `apply from:`, with the line.
     pub(super) applies: Vec<(u32, Target)>,
     /// Every word of it.
@@ -493,13 +494,13 @@ pub(super) fn of_script(toks: &[Tok], m: &[usize], kotlin: bool, of: rule::Of<'_
         adds,
         others: match adds {
             Some(_) => rule::others(toks, m, kotlin, of),
-            None => rule::Others::default(),
+            None => Others::default(),
         },
         applies: applies(toks, m)
             .into_iter()
             .chain(applies_a_value(toks, m))
             .collect(),
-        words: words(toks),
+        words: words(toks, m, kotlin),
     }
 }
 
@@ -544,9 +545,59 @@ fn applies_a_value(toks: &[Tok], m: &[usize]) -> Vec<(u32, Target)> {
     out
 }
 
-fn words(toks: &[Tok]) -> HashSet<String> {
+/// Every word, and in Kotlin the functions that signs stand for.
+fn words(toks: &[Tok], m: &[usize], kotlin: bool) -> HashSet<String> {
     let idents = toks.iter().filter(|t| t.kind == Kind::Ident);
-    idents.map(|t| t.text.clone()).collect()
+    let mut out: HashSet<String> = idents.map(|t| t.text.clone()).collect();
+    if !kotlin {
+        return out;
+    }
+    let v = rule::View { toks, m, kotlin };
+    // Each name once: there are few.
+    let mut signs: HashSet<&str> = HashSet::new();
+    for i in 0..toks.len() {
+        step(1);
+        signs.extend(operators(&v, i));
+    }
+    out.extend(signs.into_iter().map(str::to_string));
+    out
+}
+
+/// The names of the functions that the sign or the word at `i` can call in
+/// Kotlin, when the build defines one as an `operator`.
+fn operators(v: &rule::View<'_>, i: usize) -> &'static [&'static str] {
+    let Some(t) = v.toks.get(i) else { return &[] };
+    let next = |c| v.p(i + 1, c);
+    let of = |two: &'static [&'static str], one: &'static [&'static str]| {
+        if v.ends_value(i) { two } else { one }
+    };
+    match (t.kind, t.text.as_str()) {
+        (Kind::Punct, "+") if next('=') => &["plusAssign", "plus"],
+        (Kind::Punct, "+") if next('+') => &["inc"],
+        (Kind::Punct, "+") => of(&["plus"], &["unaryPlus"]),
+        (Kind::Punct, "-") if next('>') => &[],
+        (Kind::Punct, "-") if next('=') => &["minusAssign", "minus"],
+        (Kind::Punct, "-") if next('-') => &["dec"],
+        (Kind::Punct, "-") => of(&["minus"], &["unaryMinus"]),
+        (Kind::Punct, "*") => &["times", "timesAssign"],
+        (Kind::Punct, "/") => &["div", "divAssign"],
+        (Kind::Punct, "%") => &["rem", "remAssign"],
+        (Kind::Punct, "!") if !next('=') => of(&[], &["not"]),
+        (Kind::Punct, "<" | ">") => &["compareTo"],
+        (Kind::Punct, ".") if next('.') => &["rangeTo", "rangeUntil"],
+        (Kind::Punct, "[") => of(&["get", "set"], &[]),
+        (Kind::Punct, "(") if v.back(i, 1).is_some_and(|b| b.is_id("val")) => &[
+            "component1",
+            "component2",
+            "component3",
+            "component4",
+            "component5",
+        ],
+        (Kind::Punct, "(") => of(&["invoke"], &[]),
+        (Kind::Ident, "in") => &["contains", "iterator"],
+        (Kind::Ident, "by") => &["getValue", "provideDelegate", "setValue"],
+        _ => &[],
+    }
 }
 
 /// A class or a helper of the build logic (Kotlin, Java or Groovy).
@@ -557,7 +608,7 @@ pub(super) struct Source {
     /// Whether it applies a script.
     pub(super) applies: bool,
     /// The names by which it can be used: its classes and objects, and the
-    /// functions outside of them.
+    /// functions and properties outside of them.
     pub(super) defines: Vec<String>,
     /// How many of `defines`, from the first, are classes.
     pub(super) classes: usize,
@@ -568,7 +619,7 @@ pub(super) struct Source {
 pub(super) fn of_source(src: &str, kotlin: bool, max_nesting: usize) -> Source {
     let toks = lex(src, kotlin, max_nesting);
     let m = matching(&toks);
-    let (mut defines, functions) = defines(&toks);
+    let (mut defines, functions) = defines(&toks, kotlin);
     let classes = defines.len();
     defines.extend(functions);
     let plugins = plugins(&toks, &m).into_iter().map(|(_, _, n)| n);
@@ -578,21 +629,30 @@ pub(super) fn of_source(src: &str, kotlin: bool, max_nesting: usize) -> Source {
         defines,
         classes,
         plugins: plugins.collect(),
-        words: words(&toks),
+        words: words(&toks, &m, kotlin),
     }
 }
 
-/// The classes and objects of a source file, and its functions outside of
-/// them.
-fn defines(toks: &[Tok]) -> (Vec<String>, Vec<String>) {
+/// The classes and objects of a source file, and its functions and Kotlin
+/// properties outside of them. A property that is only a literal has no code.
+fn defines(toks: &[Tok], kotlin: bool) -> (Vec<String>, Vec<String>) {
     let mut classes = Vec::new();
     let mut functions = Vec::new();
     let mut depth = 0usize;
+    // Around the parameters of a class or a function.
+    let mut round = 0usize;
     for (i, t) in toks.iter().enumerate() {
         if t.is_p('{') {
             depth += 1;
         } else if t.is_p('}') {
             depth = depth.saturating_sub(1);
+        }
+        round += usize::from(t.is_p('('));
+        round = round.saturating_sub(usize::from(t.is_p(')')));
+        let top = depth == 0 && round == 0;
+        if kotlin && top && (t.is_id("val") || t.is_id("var")) {
+            functions.extend(property(toks, i));
+            continue;
         }
         let class = ["class", "object", "interface"].iter().any(|w| t.is_id(w));
         let name = if class {
@@ -616,6 +676,47 @@ fn defines(toks: &[Tok]) -> (Vec<String>, Vec<String>) {
         }
     }
     (classes, functions)
+}
+
+/// Most tokens of the type and the name of a property that are looked at.
+const MAX_PROPERTY: usize = 64;
+
+/// The name of the Kotlin property that is declared at `i`:
+/// `val <T> List<T>.name: Type get() = ...`. `None` for a plain literal.
+fn property(toks: &[Tok], i: usize) -> Option<String> {
+    let mut name = None;
+    let mut angle = 0usize;
+    let mut k = i + 1;
+    while let Some(t) = toks.get(k).filter(|_| k < i + MAX_PROPERTY) {
+        step(1);
+        let ends = [':', '=', '{', ';'].iter().any(|&c| t.is_p(c)) || t.is_id("by");
+        if angle == 0 && (ends || (t.is_id("get") && name.is_some())) {
+            break;
+        }
+        angle += usize::from(t.is_p('<'));
+        angle = angle.saturating_sub(usize::from(t.is_p('>')));
+        if angle == 0 && t.kind == Kind::Ident {
+            name = Some(t.text.clone());
+        }
+        k += 1;
+    }
+    // `= "x"`, also behind a type of one word.
+    if toks.get(k).is_some_and(|t| t.is_p(':')) && toks.get(k + 2).is_some_and(|t| t.is_p('=')) {
+        k += 2;
+    }
+    let value = toks
+        .get(k + 1)
+        .filter(|_| toks.get(k).is_some_and(|t| t.is_p('=')));
+    let literal = value.is_some_and(|t| match t.kind {
+        Kind::Str => !t.text.contains("${"),
+        Kind::Num => true,
+        _ => false,
+    });
+    let alone = toks.get(k + 2).is_none_or(|n| {
+        let accessor = n.is_id("get") || n.is_id("set");
+        value.is_some_and(|t| n.line > t.line) && !accessor && !n.is_p('.')
+    });
+    name.filter(|_| !(literal && alone))
 }
 
 /// A plugin id that Gradle itself brings.

@@ -175,6 +175,7 @@ pub fn select(
     {
         groups.truncate(k);
         out.complete = false;
+        out.past_k = true;
         if out.truncation.is_none() {
             out.truncation = Some(Truncation::KLimit);
         }

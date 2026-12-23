@@ -25,31 +25,23 @@ use super::rule::{Own, View, is_keyword};
 use super::{Kind, Tok, stmt_start};
 use crate::work::step;
 
-/// Blocks that run their code for the same project.
+/// Blocks that run their code for the same project, beside those of
+/// [`is_control`].
 const SAME: &[&str] = &[
     "afterEvaluate",
     "also",
     "beforeEvaluate",
     "buildscript",
-    "catch",
-    "do",
     "each",
     "eachWithIndex",
-    "else",
-    "finally",
-    "for",
     "forEach",
     "forEachIndexed",
-    "if",
     "ifPresent",
     "let",
     "onEach",
+    "projectsEvaluated",
     "repeat",
-    "switch",
     "times",
-    "try",
-    "when",
-    "while",
     "withId",
     "withPlugin",
 ];
@@ -66,8 +58,6 @@ const WITHIN: &[&str] = &["dependencyManagement", "kotlin", "sourceSets"];
 
 /// What a test suite has that adds nothing.
 const SUITE: &[&str] = &[
-    "all",
-    "configureEach",
     "dependencies",
     "description",
     "sources",
@@ -88,13 +78,12 @@ const SUITES: &[&str] = &[
 ];
 
 /// Methods of a configuration, and of the container of them, that add no
-/// dependency to one.
+/// dependency to one. Those that lead out of it are in [`PAST`].
 const CONFIGURATION: &[&str] = &[
     "add",
     "addAll",
     "all",
     "any",
-    "attributes",
     "collect",
     "configure",
     "configureEach",
@@ -107,7 +96,6 @@ const CONFIGURATION: &[&str] = &[
     "dependencyScope",
     "disableConsistentResolution",
     "each",
-    "exclude",
     "empty",
     "extendsFrom",
     "filter",
@@ -118,27 +106,19 @@ const CONFIGURATION: &[&str] = &[
     "forEach",
     "get",
     "getAt",
-    "getAttributes",
     "getByName",
-    "getIncoming",
-    "getOutgoing",
     "getName",
-    "getResolutionStrategy",
     "getting",
-    "incoming",
     "isCanBeConsumed",
     "isCanBeResolved",
     "map",
     "matching",
     "maybeCreate",
     "named",
-    "outgoing",
     "register",
     "registering",
     "remove",
-    "resolutionStrategy",
     "resolvable",
-    "resolve",
     "set",
     "setCanBeConsumed",
     "setCanBeDeclared",
@@ -177,8 +157,14 @@ const PAST: &[&str] = &[
     "singleFile",
 ];
 
+/// What runs a closure over the files of a configuration.
+const OVER_FILES: &[&str] = &[
+    "any", "collect", "each", "every", "filter", "find", "findAll", "flatMap", "forEach", "map",
+    "none",
+];
+
 /// Functions of a script that give files or tasks.
-const FILES: &[&str] = &["file", "fileTree", "files", "tarTree", "tasks", "zipTree"];
+const FILES: &[&str] = &["file", "fileTree", "tarTree", "tasks", "zipTree"];
 
 /// Most links of one chain that are looked at.
 const MAX_CHAIN: usize = 24;
@@ -208,17 +194,17 @@ struct Place<'t> {
 }
 
 /// What stands before the bracket at `i`.
-struct Head {
+pub(super) struct Head {
     /// The place of the word that is called; `None` for no word.
-    word: Option<usize>,
+    pub(super) word: Option<usize>,
     /// The place of the first token of the chain that ends in it.
-    start: usize,
+    pub(super) start: usize,
 }
 
 impl<'t> View<'t> {
     /// The word that the bracket or closure at `i` is an argument of, also
     /// behind its other arguments and behind `<T>`.
-    fn head(&self, i: usize) -> Head {
+    pub(super) fn head(&self, i: usize) -> Head {
         let none = Head {
             word: None,
             start: i,
@@ -262,7 +248,7 @@ impl<'t> View<'t> {
     }
 
     /// The first token of the chain `a.b(c).d` that ends at `at`.
-    fn chain_start(&self, at: usize) -> usize {
+    pub(super) fn chain_start(&self, at: usize) -> usize {
         let mut k = at;
         for _ in 0..MAX_CHAIN {
             step(1);
@@ -288,7 +274,83 @@ impl<'t> View<'t> {
         k
     }
 
-    fn text(&self, i: usize) -> &'t str {
+    /// The arrow after the parameters of the closure at `i`, or `i` for a
+    /// closure without any.
+    fn params_end(&self, i: usize) -> usize {
+        let part = |t: &Tok| {
+            t.kind == Kind::Ident || [',', ':', '.', '?', '<', '>'].iter().any(|&c| t.is_p(c))
+        };
+        let names = self.toks.get(i + 1..).unwrap_or(&[]).iter();
+        let n = names.take(MAX_CHAIN).take_while(|t| part(t)).count();
+        step(n);
+        let arrow = n > 0 && self.p(i + 1 + n, '-') && self.p(i + 2 + n, '>');
+        if arrow { i + 1 + n } else { i }
+    }
+
+    /// Whether the word at `at` runs a closure over the files of one
+    /// configuration, in a chain from the word at `start`:
+    /// `configurations.x.collect { ... }`.
+    fn over_files(&self, start: usize, at: usize) -> bool {
+        #[derive(PartialEq)]
+        enum Is {
+            /// The container.
+            All,
+            Provider,
+            Files,
+        }
+        let mut k = start;
+        while self.id(k, "project") && self.p(k + 1, '.') {
+            k += 2;
+        }
+        if !self.id(k, "configurations") {
+            return false;
+        }
+        let mut is = Is::All;
+        for _ in 0..MAX_CHAIN {
+            step(1);
+            // What is behind the word at `k`.
+            let mut next = k + 1;
+            while ['(', '[', '{'].iter().any(|&c| self.p(next, c)) {
+                if is == Is::All && k + 1 == next && self.p(next, '[') {
+                    is = Is::Files;
+                }
+                match self.pair(next).filter(|&c| c > next) {
+                    Some(c) => next = c + 1,
+                    None => return false,
+                }
+            }
+            while self.p(next, '?') || self.p(next, '!') {
+                next += 1;
+            }
+            if !self.p(next, '.') {
+                return false;
+            }
+            k = next + 1;
+            let word = self.text(k);
+            is = match is {
+                Is::Files if OVER_FILES.contains(&word) => {
+                    if k == at {
+                        return true;
+                    }
+                    Is::Files
+                }
+                Is::All if ["findByName", "getAt", "getByName"].contains(&word) => Is::Files,
+                Is::All if word == "named" => Is::Provider,
+                Is::All if !CONFIGURATION.contains(&word) => {
+                    // An accessor of Kotlin gives the configuration later.
+                    match self.kotlin {
+                        true => Is::Provider,
+                        false => Is::Files,
+                    }
+                }
+                Is::Provider if word == "get" => Is::Files,
+                _ => return false,
+            };
+        }
+        false
+    }
+
+    pub(super) fn text(&self, i: usize) -> &'t str {
         self.toks.get(i).map_or("", |t| t.text.as_str())
     }
 
@@ -299,7 +361,7 @@ impl<'t> View<'t> {
         self.back(start, 1).is_some_and(|b| {
             b.kind == Kind::Ident
                 && Some(b.line) == line
-                && !["else", "do", "return", "in", "by", "to", "try"]
+                && !["else", "do", "return", "in", "by", "to"]
                     .iter()
                     .any(|w| b.is_id(w))
         })
@@ -344,6 +406,8 @@ pub(super) fn first_unread(v: &View<'_>, own: &Own<'_>, blocks: bool) -> Option<
     let mut line = 0u32;
     // In an `import`, up to the end of its line or a `;`.
     let mut import = false;
+    // The parameters of the last closure end here.
+    let mut params = 0usize;
     for (i, t) in v.toks.iter().enumerate() {
         step(1);
         if t.kind == Kind::Punct {
@@ -352,6 +416,7 @@ pub(super) fn first_unread(v: &View<'_>, own: &Own<'_>, blocks: bool) -> Option<
                 let outer = open.last().map(|o| o.1).filter(|&o| v.p(o, '('));
                 open.push((now, i));
                 if t.is_p('{') {
+                    params = v.params_end(i);
                     let argument = i > 0 && (v.p(i - 1, '(') || v.p(i - 1, ','));
                     let at = outer.filter(|_| argument).unwrap_or(i);
                     let Some(next) = enter(v, i, at, &now, own, blocks) else {
@@ -369,7 +434,7 @@ pub(super) fn first_unread(v: &View<'_>, own: &Own<'_>, blocks: bool) -> Option<
             line = t.line;
             import = t.is_id("import") || t.is_id("package");
         }
-        if t.kind != Kind::Ident || import {
+        if t.kind != Kind::Ident || import || i < params {
             continue;
         }
         if suite(v, i, now.of) || configuration(v, i, now.of, own) {
@@ -445,6 +510,7 @@ fn enter<'t>(
         }
         (_, In::Suite) => In::Suite,
         ("configurations", _) => In::Configurations,
+        _ if v.over_files(head.start, at) => In::Any,
         (w, In::Configurations | In::Configuration)
             if PAST.contains(&w)
                 || PAST.contains(&v.text(head.start))
@@ -542,8 +608,7 @@ fn suite(v: &View<'_>, i: usize, of: In) -> bool {
         | "JvmTestSuitePlugin" => return true,
         "useJUnit" | "useTestNG" => {
             // A task has these too, with a closure at most.
-            let closure =
-                v.p(i + 1, '{') || (v.p(i + 1, '(') && (v.p(i + 2, ')') || v.p(i + 2, '{')));
+            let closure = v.p(i + 1, '(') && (v.p(i + 2, ')') || v.p(i + 2, '{'));
             let root = v.text(v.chain_start(i));
             return of == In::Suite || !closure && v.called(i) || root == "testing";
         }
@@ -596,7 +661,7 @@ fn configuration(v: &View<'_>, i: usize, of: In, own: &Own<'_>) -> bool {
         // The scanner reads `configurations["x"](...)` in its block.
         let index = v.p(i + 1, '[').then(|| v.pair(i + 1)).flatten();
         let mut dot = index.map_or(i, |c| c.max(i)) + 1;
-        while v.p(dot, '?') || v.p(dot, '!') {
+        while v.p(dot, '?') || v.p(dot, '!') || v.p(dot, '*') {
             dot += 1;
         }
         return v.p(dot, '.') && chain(v, dot + 1);
@@ -635,7 +700,13 @@ fn chain(v: &View<'_>, i: usize) -> bool {
         }
         k += 1;
         if v.p(k, '<') {
-            let close = (k..k + MAX_CHAIN).find(|&c| v.p(c, '>'));
+            let mut deep = 0usize;
+            let close = (k..k + MAX_CHAIN).find(|&c| {
+                step(1);
+                deep += usize::from(v.p(c, '<'));
+                deep -= usize::from(v.p(c, '>'));
+                deep == 0
+            });
             k = close.map_or(k, |c| c + 1);
         }
         while v.p(k, '(') || v.p(k, '[') || v.p(k, '{') {
@@ -660,12 +731,14 @@ fn chain(v: &View<'_>, i: usize) -> bool {
 pub(in crate::jvm) struct Others {
     /// By path, as the script writes it.
     pub(in crate::jvm) paths: BTreeSet<String>,
+    /// Those below the project that has the script.
+    pub(in crate::jvm) below: bool,
     /// Any of the build.
     pub(in crate::jvm) any: bool,
 }
 
 /// What a script reads of another project, or has done there, that adds
-/// nothing to it.
+/// nothing to it. What follows one is looked at.
 const OF_PROJECT: &[&str] = &[
     "buildDir",
     "configurations",
@@ -689,14 +762,32 @@ const OF_PROJECT: &[&str] = &[
 /// The projects that the script has at hand outside of the declarations
 /// `claims`, in a way that may add to them.
 pub(super) fn others(v: &View<'_>, claims: &[(usize, usize)], own: &Own<'_>) -> Others {
-    // How many words before each place can add.
+    // How many words before each place can add to another project.
     let mut adds = Vec::with_capacity(v.toks.len() + 1);
     let mut n = 0usize;
     adds.push(n);
-    for t in v.toks {
+    // And how many blocks are before it.
+    let mut blocks = Vec::with_capacity(v.toks.len() + 1);
+    let mut b = 0usize;
+    blocks.push(b);
+    // Whether a name alone is one of the project of the script.
+    let mut mine = true;
+    let mut around: Vec<bool> = Vec::new();
+    for (i, t) in v.toks.iter().enumerate() {
         step(1);
-        n += usize::from(super::rule::is_handler(&t.text));
+        if t.is_p('{') {
+            around.push(mine);
+            mine &= keeps_project(v, i);
+        } else if t.is_p('}') {
+            mine = around.pop().unwrap_or(true);
+        }
+        let own = || mine && t.kind == Kind::Ident && of_script(v, i);
+        let suites = ["TestingExtension", "fromDependencyCollector"];
+        let word = super::rule::is_handler(&t.text) || t.text == "testing";
+        n += usize::from(suites.contains(&t.text.as_str()) || (word && !own()));
         adds.push(n);
+        b += usize::from(t.is_p('{'));
+        blocks.push(b);
     }
     let mut out = Others::default();
     let mut claim = claims.iter().peekable();
@@ -721,20 +812,28 @@ pub(super) fn others(v: &View<'_>, claims: &[(usize, usize)], own: &Own<'_>) -> 
         if call {
             after = v.pair(after).map_or(after, |c| c + 1);
         }
-        match t.text.as_str() {
-            "project" if call && after > i + 3 => {}
+        let by_path = match t.text.as_str() {
+            "project" | "evaluationDependsOn" if call && after > i + 3 => true,
             "allprojects" | "childProjects" | "findProject" | "getAllprojects"
             | "getChildProjects" | "getParent" | "getRootProject" | "getSubprojects" | "parent"
-            | "rootProject" | "subprojects" => {}
+            | "rootProject" | "subprojects" => false,
             _ => continue,
-        }
+        };
+        let to = chain_end(v, after);
+        // With the closure among its arguments.
+        let mut adding = words(to) > words(i + 1);
         if v.p(after, '.') && OF_PROJECT.contains(&v.text(after + 1)) {
-            continue;
+            // `project(":x").configurations.api.more(y)`.
+            adding |= v.id(after + 1, "configurations")
+                && (chain(v, after + 1) || blocks.get(to) > blocks.get(after));
+            if !adding {
+                continue;
+            }
         }
-        let path = v
-            .toks
-            .get(i + 2)
-            .filter(|s| call && s.kind == Kind::Str && after == i + 4 && !s.text.contains('$'));
+        let path = v.toks.get(i + 2).filter(|s| {
+            let alone = v.p(i + 3, ')') || v.p(i + 3, ',');
+            by_path && s.kind == Kind::Str && alone && !s.text.contains('$')
+        });
         // `project(":x")` as a notation or the end of a task's list.
         let ends = v.p(after, ')') || v.p(after, ',');
         // `f(rootProject)`, `with(project(path))`.
@@ -747,15 +846,62 @@ pub(super) fn others(v: &View<'_>, claims: &[(usize, usize)], own: &Own<'_>) -> 
                 closure || (v.p(o, '(') && (own.functions.contains(word) || word == "with"))
             });
         if let Some(s) = path {
-            if given || !ends {
+            // A statement of its own only has the project evaluated.
+            let alone = to == after && (v.begins(i) || notation(v, i, own));
+            if given || adding || !(ends || alone) {
                 out.paths.insert(s.text.clone());
             }
             continue;
         }
-        let to = chain_end(v, after);
-        out.any |= given || words(to) > words(after);
+        // `childProjects["x"]` and the like lead to the project as well.
+        if given || adding {
+            let own = of_script(v, i);
+            let below = ["allprojects", "childProjects", "subprojects"];
+            match own && below.contains(&t.text.as_str()) {
+                true => out.below = true,
+                false => out.any = true,
+            }
+        }
     }
     out
+}
+
+/// Whether the project at `i` is what a configuration takes in Groovy:
+/// `def d = api project(":x")`.
+fn notation(v: &View<'_>, i: usize, own: &Own<'_>) -> bool {
+    let line = v.toks.get(i).map(|t| t.line);
+    v.back(i, 1).is_some_and(|b| {
+        let config = own.configurations.contains(b.text.as_str());
+        b.kind == Kind::Ident
+            && Some(b.line) == line
+            && (config || super::rule::is_configuration(&b.text))
+            && !own.functions.contains(b.text.as_str())
+    })
+}
+
+/// Whether a name in the block at `i` is looked up in the same project as
+/// around it: the block of an `if`, and a closure that gets what it is for
+/// as its variable, as `each` gives it.
+fn keeps_project(v: &View<'_>, i: usize) -> bool {
+    const EACH: &[&str] = &[
+        "each",
+        "eachWithIndex",
+        "forEach",
+        "forEachIndexed",
+        "onEach",
+        // These get the plugin.
+        "withId",
+        "withPlugin",
+    ];
+    let word = v.head(i).word.map_or("", |w| v.text(w));
+    EACH.contains(&word) || is_control(word)
+}
+
+/// Whether the word at `i` is one of the project around it: `x`,
+/// `project.x`.
+fn of_script(v: &View<'_>, i: usize) -> bool {
+    let start = v.chain_start(i);
+    start == i || (v.id(start, "project") && start + 2 == i)
 }
 
 /// The end of the chain that goes on at `k`, with its closures.

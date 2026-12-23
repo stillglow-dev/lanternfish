@@ -49,7 +49,7 @@ use super::{
     MAX_SOURCES_TOTAL, MAX_WORLDS, ModuleFacts, PUBLISHER_CAP, Publisher, Role, Slot, Source,
     SourceKind, ValueKind,
 };
-use crate::jvm::{join, version_constraint, xml};
+use crate::jvm::{join, maven_scope, version_constraint, xml};
 use crate::model::{Ecosystem, Scope, SnapshotId};
 use crate::parser::{Limits, SourceFile, basename, dirname};
 
@@ -75,8 +75,8 @@ pub struct Entry {
     pub version: Option<String>,
     /// `scope`.
     pub scope: Option<String>,
-    /// `<optional>true</optional>`.
-    pub optional: bool,
+    /// `optional`.
+    pub optional: Option<String>,
     /// `type` (`None`: `jar`).
     pub kind: Option<String>,
     /// `classifier`.
@@ -213,7 +213,7 @@ fn entry(e: &xml::Element, default_group: Option<&str>) -> Entry {
         artifact: e.text_of("artifactId").map(str::to_string),
         version: e.text_of("version").map(str::to_string),
         scope: e.text_of("scope").map(str::to_string),
-        optional: e.text_of("optional") == Some("true"),
+        optional: e.text_of("optional").map(str::to_string),
         kind: e.text_of("type").map(str::to_string),
         classifier: e.text_of("classifier").map(str::to_string),
         line: e.child("artifactId").map_or(e.line, |a| a.line),
@@ -874,7 +874,11 @@ impl Builder<'_, '_> {
                     continue;
                 };
                 for (k, e) in p.main.managed.iter().enumerate() {
-                    if e.scope.as_deref().map(str::trim) != Some("import") {
+                    let Some(si) = e.scope.as_deref() else {
+                        continue;
+                    };
+                    let si = self.interp(si, path, d, start, &[]);
+                    if si.value.trim() != "import" {
                         continue;
                     }
                     let (Some(g), Some(a)) = (&e.group, &e.artifact) else {
@@ -888,6 +892,7 @@ impl Builder<'_, '_> {
                         .map(|v| self.interp(v, path, d, start, &[]))
                         .unwrap_or_default();
                     let mut need: BTreeSet<(u32, u32)> = BTreeSet::new();
+                    need.extend(si.consulted.iter().copied());
                     need.extend(gi.consulted.iter().copied());
                     need.extend(ai.consulted.iter().copied());
                     need.extend(vi.consulted.iter().copied());
@@ -1577,7 +1582,11 @@ impl Builder<'_, '_> {
                         let profs = if cond.is_none() { profs } else { &[] };
                         for (plugin, list) in [(false, &sec.managed), (true, &sec.plugin_managed)] {
                             for e in list {
-                                if e.scope.as_deref().map(str::trim) == Some("import") {
+                                let scope = match plugin {
+                                    true => Scope::BuildPlugin,
+                                    false => self.scope_of(e, path, d, unit, extra, &own_l),
+                                };
+                                if scope == Scope::Import {
                                     continue;
                                 }
                                 let Some((name, name_ok)) =
@@ -1605,11 +1614,6 @@ impl Builder<'_, '_> {
                                         profs,
                                     ),
                                     (None, true) => continue,
-                                };
-                                let scope = if plugin {
-                                    Scope::BuildPlugin
-                                } else {
-                                    maven_scope(e)
                                 };
                                 let variant = if plugin { String::new() } else { e.variant() };
                                 // Each entry's own scope: a hidden one's must
@@ -1698,14 +1702,14 @@ impl Builder<'_, '_> {
                                 if !variant.is_empty() {
                                     notes.push(variant.clone());
                                 }
+                                let scope = self.scope_of(e, path, d, unit, extra, &own_l);
                                 let mk = |condition: Option<String>, candidates: Vec<Candidate>| {
                                     Fact {
                                         ecosystem: Ecosystem::Maven,
                                         name: name.clone(),
-                                        scope: if plugin {
-                                            Scope::BuildPlugin
-                                        } else {
-                                            maven_scope(e)
+                                        scope: match plugin {
+                                            true => Scope::BuildPlugin,
+                                            false => scope,
                                         },
                                         condition,
                                         role: Role::Direct,
@@ -2006,6 +2010,30 @@ impl Builder<'_, '_> {
             Some((format!("{}:{}", g.trim(), a.trim()), false))
         }
     }
+
+    /// The scope of `e`, with the properties that name it. Like the name, one
+    /// that needs a publisher of another repository is not looked up, and
+    /// neither is one that is not known: the graph says that of the row.
+    fn scope_of(
+        &self,
+        e: &Entry,
+        path: &ChainPath,
+        d: usize,
+        unit: &Unit,
+        extra: &[(String, String, u32)],
+        own: &[(u32, u32)],
+    ) -> Scope {
+        let value = |s: &Option<String>| {
+            let s = s.as_deref()?;
+            if !s.contains("${") {
+                return Some(s.to_string());
+            }
+            let r = self.interp_in(s, path, d, unit, extra);
+            let known = r.missing.is_empty() && !r.capped;
+            (known && r.consulted.iter().all(|t| own.contains(t))).then_some(r.value)
+        };
+        maven_scope(value(&e.optional).as_deref(), value(&e.scope).as_deref())
+    }
 }
 
 /// `top` over `base`: a base candidate from a source (`rank`, `tie`) that
@@ -2067,18 +2095,5 @@ fn classify(v: &str) -> (Option<String>, ValueKind, Option<String>) {
             ValueKind::Unresolved,
             Some(format!("unevaluated_expression {r}")),
         ),
-    }
-}
-
-fn maven_scope(e: &Entry) -> Scope {
-    if e.optional {
-        return Scope::Optional;
-    }
-    match e.scope.as_deref().map(str::trim) {
-        Some("test") => Scope::Test,
-        Some("provided") | Some("system") => Scope::Provided,
-        Some("runtime") => Scope::Runtime,
-        Some("import") => Scope::Import,
-        _ => Scope::Compile,
     }
 }

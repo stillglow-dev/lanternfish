@@ -288,6 +288,15 @@ struct Cross {
     projects: HashMap<String, HashMap<(String, bool), Option<usize>>>,
 }
 
+/// The paths that `path` can stand for in the script of the project `at`:
+/// one without a colon in front is below the project.
+fn paths_of(path: &str, at: &str) -> impl Iterator<Item = String> {
+    let below = !path.starts_with(':') && at != ":";
+    let below = below.then(|| format!("{at}:{path}"));
+    let top = format!(":{}", path.trim_start_matches(':'));
+    std::iter::once(top).chain(below)
+}
+
 impl Gradle<'_> {
     /// Fill [`super::Project::conventions`], and note every settings and
     /// build script that may add a dependency which has no row.
@@ -297,6 +306,7 @@ impl Gradle<'_> {
             p.conventions = c;
         }
         self.applied_scripts = found.applied_scripts;
+        self.noted = found.notes.iter().map(|n| n.0).collect();
         for (s, line, msg) in found.notes {
             if let Some(sc) = self.scripts.get(s) {
                 out.diag(
@@ -457,6 +467,8 @@ impl Gradle<'_> {
         let extra = files.settings_plugins.iter().map(|(p, f)| (*p, f));
         let mut unknown = vec![false; self.scripts.len()];
         let mut script_uses: Vec<Vec<(usize, String)>> = vec![Vec::new(); self.scripts.len()];
+        // By script: the ones it uses, as a plugin or by path.
+        let mut applies: Vec<Vec<usize>> = vec![Vec::new(); self.scripts.len()];
         let mut cross = Cross::default();
         for (n, (path, facts)) in own.chain(extra).enumerate() {
             let dir = dirname(path);
@@ -470,7 +482,10 @@ impl Gradle<'_> {
                 if let Some(l) = r.adds {
                     links.mark(n, Is::Adds, (Some(l), not_in_full::CODE));
                 }
-                self.link_scripts(&mut links, &at, path, n, r);
+                let applied = self.link_scripts(&mut links, &at, path, n, r);
+                if let Some(uses) = applies.get_mut(n) {
+                    uses.extend(applied);
+                }
                 // A project uses the names of its own build: see below.
                 if kind != Some(ScriptKind::Build) {
                     mention(&mut links, n, &r.words);
@@ -524,6 +539,9 @@ impl Gradle<'_> {
                 {
                     *x = true;
                 }
+                if let (Plugin::Script(s), Some(uses)) = (plugin, applies.get_mut(n)) {
+                    uses.push(s);
+                }
                 if let (Plugin::Script(s), Some(v)) = (plugin, script_uses.get_mut(n))
                     && here(u)
                     && let Some(id) = plugins.id(self, dir, &u.named, convention)
@@ -575,18 +593,11 @@ impl Gradle<'_> {
             // What the code of the root script does, its note says for all.
             let reach = files.reach.get(sc.file.path.as_str());
             if let Some(o) = reach.map(|r| &r.others).filter(|_| !is_root) {
-                step(o.paths.len());
-                for path in &o.paths {
-                    let path = format!(":{}", path.trim_start_matches(':'));
-                    cross.add(&p.root, (path, false), None);
-                }
-                if o.any {
-                    cross.add(&p.root, (":".to_string(), true), None);
-                }
+                cross.reach(p, o);
             }
             for u in &sc.facts.uses {
                 step(1);
-                let target = match &u.on {
+                let targets = match &u.on {
                     On::Own => continue,
                     On::Spread(spread) if is_root => {
                         let plugin = plugins.find(self, &p.dir, &u.named, false);
@@ -596,30 +607,57 @@ impl Gradle<'_> {
                         }
                         continue;
                     }
-                    On::Spread(_) => (p.path.clone(), true),
-                    On::Project(x) => (x.clone(), false),
-                    On::Others => (":".to_string(), true),
+                    on => cross_targets(on, &p.path),
                 };
                 if brings(plugins.find(self, &p.dir, &u.named, false)) {
-                    cross.add(&p.root, target, None);
+                    for target in targets {
+                        cross.add(&p.root, target, None);
+                    }
                 }
             }
             // Its `dependencies` blocks for others: the rows are its own,
             // save those that the root script gives to all.
             for (on, given) in &sc.facts.elsewhere {
                 step(1);
-                let target = match on {
-                    On::Own => continue,
-                    _ if *given && is_root => continue,
-                    On::Spread(_) => (p.path.clone(), true),
-                    On::Project(x) => (x.clone(), false),
-                    On::Others => (":".to_string(), true),
-                };
-                cross.add(&p.root, target, Some(p.script));
+                if matches!(on, On::Own) || (*given && is_root) {
+                    continue;
+                }
+                for target in cross_targets(on, &p.path) {
+                    cross.add(&p.root, target, Some(p.script));
+                }
             }
         }
         for list in from_root.values_mut() {
             distinct(list);
+        }
+        // What the scripts that a project uses do to others.
+        let reaches = |s: usize| {
+            let path = self.scripts.get(s).map(|s| s.file.path.as_str());
+            let of = path.and_then(|p| files.reach.get(p)).map(|r| &r.others);
+            of.filter(|o| **o != gradle_reach::Others::default())
+        };
+        // Their blocks for others: the rows are those of who uses them.
+        let blocks = |s: usize| {
+            let facts = self.scripts.get(s).map(|s| &s.facts.elsewhere);
+            facts.into_iter().flatten().map(|(on, _)| on)
+        };
+        let own: HashSet<usize> = self.projects.iter().map(|p| p.script).collect();
+        let any = (0..self.scripts.len())
+            .any(|s| !own.contains(&s) && (reaches(s).is_some() || blocks(s).next().is_some()));
+        for p in self.projects.iter().filter(|_| any) {
+            let (used, all) = used_scripts(p.script, &applies);
+            for s in used {
+                if let Some(o) = reaches(s) {
+                    cross.reach(p, o);
+                }
+                for target in blocks(s).flat_map(|on| cross_targets(on, &p.path)) {
+                    step(1);
+                    cross.add(&p.root, target, None);
+                }
+            }
+            if !all {
+                cross.add(&p.root, (":".to_string(), true), None);
+            }
         }
 
         // Projects.
@@ -710,7 +748,8 @@ impl Gradle<'_> {
         found
     }
 
-    /// Link the scripts that `apply from:` of the script `n` names.
+    /// Link the scripts that `apply from:` of the script `n` names, and give
+    /// those that are there.
     fn link_scripts(
         &self,
         links: &mut Links,
@@ -718,9 +757,10 @@ impl Gradle<'_> {
         path: &str,
         n: usize,
         r: &Reach,
-    ) {
+    ) -> Vec<usize> {
+        let mut found = Vec::new();
         if r.applies.is_empty() {
-            return;
+            return found;
         }
         let dir = dirname(path);
         let root = self.build_root(dir);
@@ -733,10 +773,14 @@ impl Gradle<'_> {
             };
             let why = (Some(*line), not_in_full::APPLIED);
             match places.iter().flatten().find_map(|p| at.get(p.as_str())) {
-                Some(&t) => links.link(n, t, Is::Declares, Is::Adds, why),
+                Some(&t) => {
+                    links.link(n, t, Is::Declares, Is::Adds, why);
+                    found.push(t);
+                }
                 None => links.mark(n, Is::Adds, why),
             }
         }
+        found
     }
 
     /// The line of an `include(":a")` whose folder, or one above it, is a
@@ -766,6 +810,40 @@ impl Gradle<'_> {
 }
 
 const CODE: Why = (None, not_in_full::CODE);
+
+/// The projects that a block or a plugin `on` others in the script of the
+/// project `at` is for; with `true`, those below.
+fn cross_targets(on: &On, at: &str) -> Vec<(String, bool)> {
+    match on {
+        On::Own => Vec::new(),
+        On::Spread(_) => vec![(at.to_string(), true)],
+        On::Project(x) => paths_of(x, at).map(|p| (p, false)).collect(),
+        On::Others => vec![(":".to_string(), true)],
+    }
+}
+
+/// The scripts that `script` uses, in whatever way, and whether these are
+/// all.
+fn used_scripts(script: usize, applies: &[Vec<usize>]) -> (Vec<usize>, bool) {
+    let mut seen = HashSet::from([script]);
+    let mut open = vec![script];
+    let mut out = Vec::new();
+    let mut followed = 0usize;
+    while let Some(s) = open.pop() {
+        for &t in applies.get(s).into_iter().flatten() {
+            step(1);
+            followed += 1;
+            if followed > MAX_FOLLOWED {
+                return (out, false);
+            }
+            if seen.insert(t) {
+                out.push(t);
+                open.push(t);
+            }
+        }
+    }
+    (out, true)
+}
 
 /// Whether the project of the script has the plugin itself.
 fn here(u: &Applied) -> bool {
@@ -853,6 +931,20 @@ fn closure(roots: &[usize], uses: &[Vec<(usize, String)>], max_depth: usize) -> 
 }
 
 impl Cross {
+    /// Add what a script that `p` has does to the projects `o`.
+    fn reach(&mut self, p: &Project, o: &gradle_reach::Others) {
+        step(o.paths.len());
+        for path in o.paths.iter().flat_map(|s| paths_of(s, &p.path)) {
+            self.add(&p.root, (path, false), None);
+        }
+        if o.below {
+            self.add(&p.root, (p.path.clone(), true), None);
+        }
+        if o.any {
+            self.add(&p.root, (":".to_string(), true), None);
+        }
+    }
+
     fn add(&mut self, root: &str, target: (String, bool), by: Option<usize>) {
         let t = self.projects.entry(root.to_string()).or_default();
         let had = t.entry(target).or_insert(by);

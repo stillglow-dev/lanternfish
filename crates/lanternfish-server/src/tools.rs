@@ -669,9 +669,8 @@ pub fn call_as(
                 cursor,
                 text_args: (!ui).then(|| args.clone()),
                 // The default arm's agent transports (`search_paging`
-                // without `ui`). TODO(web): the UI's `view::Truncation`
-                // refuses unknown fields, so its calls get neither `also`
-                // nor a budget page's cursor until the view shows them.
+                // without `ui`). TODO(web): the UI's calls get no budget
+                // page's cursor yet.
                 budget_cap: !ui,
             };
             let mut a = parse::<SearchCodeArgs>(&rest)?;
@@ -792,14 +791,35 @@ fn refuse_incomplete(
 
 /// The text of `tool`'s answer `structured` (the envelope) for `args`'
 /// `response_format`, capped to [`MAX_TEXT_BYTES`].
+///
+/// Naming further cuts (`truncation_reason.also`) takes nothing else out of
+/// the text: when it does not fit with them, it is the text without them,
+/// and if that is cut too, its facts name them in the room the cut leaves.
 fn text_of(tool: &str, args: &Value, structured: &Value) -> String {
-    match format_of(args) {
-        Format::Detailed => cap_text(
-            serde_json::to_string_pretty(structured).unwrap_or_default(),
-            &facts(structured),
-            true,
-        ),
-        Format::Concise => cap_text(concise(tool, structured), &facts(structured), false),
+    let detailed = format_of(args) == Format::Detailed;
+    let text = |v: &Value| {
+        let body = if detailed {
+            serde_json::to_string_pretty(v).unwrap_or_default()
+        } else {
+            concise(tool, v)
+        };
+        cap_text(body, &facts(v), detailed)
+    };
+    if structured["truncation_reason"]["also"].is_null() || text_fits(tool, args, structured) {
+        return text(structured);
+    }
+    let mut plain = structured.clone();
+    if let Some(t) = plain["truncation_reason"].as_object_mut() {
+        t.remove("also");
+    }
+    let out = text(&plain);
+    if text_fits(tool, args, &plain) {
+        return out;
+    }
+    let (short, full) = (facts(&plain), facts(structured));
+    match out.strip_suffix(short.as_str()) {
+        Some(body) if body.len() + full.len() <= MAX_TEXT_BYTES => format!("{body}{full}"),
+        _ => out,
     }
 }
 
@@ -808,13 +828,16 @@ fn text_of(tool: &str, args: &Value, structured: &Value) -> String {
 /// nothing. The deps experiment arms shrink their sections until it does,
 /// so what they add always reaches the agent.
 pub(crate) fn text_fits(tool: &str, args: &Value, structured: &Value) -> bool {
-    let len = match format_of(args) {
+    text_len(tool, args, structured) <= MAX_TEXT_BYTES
+}
+
+fn text_len(tool: &str, args: &Value, structured: &Value) -> usize {
+    match format_of(args) {
         Format::Detailed => {
             serde_json::to_string_pretty(structured).map_or(usize::MAX, |t| t.len())
         }
         Format::Concise => concise(tool, structured).len() + 1 + facts(structured).len(),
-    };
-    len <= MAX_TEXT_BYTES
+    }
 }
 
 /// The text of an error result.
@@ -1228,7 +1251,7 @@ fn facts(env: &Value) -> String {
             if why.is_null() {
                 String::new()
             } else {
-                // `also` (search_code, P5§23.7): every cut that applied.
+                // `also`: every further cut that applied.
                 let also: String = rows(&why["also"])
                     .iter()
                     .filter_map(Value::as_str)
@@ -1369,5 +1392,52 @@ mod tests {
         let t = cap_text(body, &facts, false);
         assert!(t.len() <= MAX_TEXT_BYTES);
         assert!(t.ends_with("\nsnapshot: lfs1.t"), "lost snapshot");
+    }
+
+    /// Naming further cuts takes nothing from the text: at every size
+    /// around the cap it holds what the text without `also` holds.
+    #[test]
+    fn also_never_costs_the_text_a_row() {
+        let env = |pad: usize, also: bool| {
+            let mut rows: Vec<Value> = (0..250)
+                .map(|i| json!({"repo": "r", "ref": "m", "path": format!("{i:03}{}", "P".repeat(80))}))
+                .collect();
+            rows.push(json!({"repo": "r", "ref": "m", "path": format!("last{}", "P".repeat(pad))}));
+            let mut e = json!({"complete": false, "results": rows, "skipped": [],
+                "truncation_reason": {"kind": "cap", "hint": "h"}, "snapshot": "lfs1.t"});
+            if also {
+                e["truncation_reason"]["also"] = json!(["k_limit", "repo_cap"]);
+            }
+            e
+        };
+        for format in ["concise", "detailed"] {
+            let args = json!({"response_format": format});
+            let len = |pad| text_len("glob", &args, &env(pad, false));
+            let edge = MAX_TEXT_BYTES - len(0);
+            let (mut named, mut dropped, mut cut) = (0, 0, 0);
+            for pad in (edge - 60..edge + 60).step_by(4) {
+                assert_eq!(len(pad), len(0) + pad);
+                let without = text_of("glob", &args, &env(pad, false));
+                let text = text_of("glob", &args, &env(pad, true));
+                assert!(text.len() <= MAX_TEXT_BYTES, "{format} {pad}");
+                let is_cut = text.contains("text truncated");
+                assert_eq!(is_cut, without.contains("text truncated"), "{format} {pad}");
+                let p = |t: &str| t.matches('P').count();
+                assert!(p(&text) >= p(&without), "{format} {pad}");
+                if is_cut {
+                    cut += 1;
+                    assert!(text.contains("(cap + k_limit + repo_cap: h)"), "{format}");
+                } else if text == without {
+                    dropped += 1;
+                } else {
+                    named += 1;
+                    assert!(text.contains("k_limit") && text.contains("repo_cap"));
+                }
+            }
+            assert!(
+                named > 0 && dropped > 0 && cut > 0,
+                "{named} {dropped} {cut}"
+            );
+        }
     }
 }
