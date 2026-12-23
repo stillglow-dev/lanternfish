@@ -4490,8 +4490,8 @@ fn history_startup_removes_stranded_spill_names_from_the_private_directory() {
 /// `<dir>/<marker>` exists, `enum-broken` fails the copy's enumeration
 /// (`rev-list --timestamp`), `meta-broken` its metadata reads (`cat-file
 /// --batch`), `enum-slow` makes the copy's enumeration hang and
-/// `enum-slow-all` makes every enumeration create `<dir>/enum-started`,
-/// sleep 3 s, then run.
+/// `enum-slow-all` makes every enumeration create `<dir>/enum-started`
+/// and wait until the mark is gone before it runs.
 struct TwoRepos {
     dir: tempfile::TempDir,
     snap: Arc<dyn IndexSnapshot>,
@@ -4528,7 +4528,7 @@ fn two_repos() -> TwoRepos {
     let body = format!(
         "copy=; batch=; walk=; for a in \"$@\"; do case \"$a\" in \
          *copy-mirror*) copy=1;; --batch) batch=1;; --timestamp) walk=1;; esac; done\n\
-         if [ -n \"$walk\" ] && [ -e '{d}/enum-slow-all' ]; then : > '{d}/enum-started'; /bin/sleep 3; fi\n\
+         if [ -n \"$walk\" ] && [ -e '{d}/enum-slow-all' ]; then : > '{d}/enum-started'; while [ -e '{d}/enum-slow-all' ]; do /bin/sleep 0.05; done; fi\n\
          if [ -n \"$copy\" ]; then\n\
          if [ -n \"$walk\" ] && [ -e '{d}/enum-slow' ]; then exec /bin/sleep 120; fi\n\
          if [ -n \"$walk\" ] && [ -e '{d}/enum-broken' ]; then /bin/cat >/dev/null; exit 1; fi\n\
@@ -4879,7 +4879,9 @@ fn list_commits_walk_killed_at_its_wall_is_terminal() {
 fn list_commits_page_waiting_for_its_chain_honours_cancel() {
     use std::time::{Duration, Instant};
     let t = two_repos();
-    let core = t.core(Duration::from_secs(20));
+    // Long enough that the held walk is not cut off while the two pages
+    // below are refused.
+    let core = t.core(Duration::from_secs(60));
     let args = json!({"repo":REPO,"k":2});
     let first = tools::call(
         &core,
@@ -4897,7 +4899,8 @@ fn list_commits_page_waiting_for_its_chain_honours_cancel() {
     std::thread::scope(|s| {
         let holder = s.spawn(|| call(&core, "bob", "list_commits", &resume));
         // Wait until the holder's walk has started (it holds the slot from
-        // then until its 3 s enumeration ends), instead of guessing a delay.
+        // then until the test lets its enumeration go), instead of guessing
+        // a delay.
         let started = t.dir.path().join("enum-started");
         let give_up = Instant::now() + Duration::from_secs(30);
         while !started.exists() {
@@ -4906,7 +4909,6 @@ fn list_commits_page_waiting_for_its_chain_honours_cancel() {
         }
         let cancelled = CancelToken::new();
         cancelled.cancel();
-        let at = Instant::now();
         let e = tools::call(
             &core,
             &Principal::user("bob"),
@@ -4916,12 +4918,7 @@ fn list_commits_page_waiting_for_its_chain_honours_cancel() {
         )
         .expect_err("a cancelled page answers cancelled");
         assert_eq!(e.code, lanternfish_server::error::ErrorCode::Cancelled);
-        assert!(
-            at.elapsed() < Duration::from_millis(2000),
-            "{:?}",
-            at.elapsed()
-        );
-        let at = Instant::now();
+        assert!(!holder.is_finished(), "waited for the other page");
         let e = tools::call(
             &core,
             &Principal::user("bob"),
@@ -4931,17 +4928,16 @@ fn list_commits_page_waiting_for_its_chain_honours_cancel() {
         )
         .expect_err("a page whose deadline passes while waiting is refused");
         assert_eq!(e.code, lanternfish_server::error::ErrorCode::Overloaded);
-        assert!(
-            at.elapsed() < Duration::from_millis(2000),
-            "{:?}",
-            at.elapsed()
-        );
+        assert!(!holder.is_finished(), "waited for the other page");
+        // Both answers came with the holder's walk still held. A page that
+        // waited for it instead would have left the walk to be cut off at
+        // the wall, and the holder without its commits.
+        t.mark("enum-slow-all", false);
         let held = holder.join().unwrap();
         let env = ok(&held);
         assert_eq!(env["results"]["commits"].as_array().unwrap().len(), 2);
         assert!(env["results"]["cursor"].is_string(), "{held}");
     });
-    t.mark("enum-slow-all", false);
 }
 
 // ------------------------------------------- R130: on_incomplete paging
