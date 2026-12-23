@@ -1636,7 +1636,8 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             let failed = std::thread::spawn(move || {
-                refuse_listing().then(|| some_names(&dir).map_err(|e| e.raw_os_error()))
+                refuse(libc::SYS_getdents64, libc::EIO)
+                    .then(|| some_names(&dir).map_err(|e| e.raw_os_error()))
             });
             match failed.join().unwrap() {
                 Some(r) => assert_eq!(r, Err(Some(libc::EIO))),
@@ -1645,10 +1646,10 @@ mod tests {
         }
     }
 
-    /// From here on every `getdents64` of this thread fails with `EIO`;
-    /// `false` where the system does not allow that.
+    /// From here on every system call `call` of this thread fails with
+    /// `errno`; `false` where the system does not allow that.
     #[cfg(target_os = "linux")]
-    fn refuse_listing() -> bool {
+    fn refuse(call: libc::c_long, errno: c_int) -> bool {
         let op = |code: u32, jf, k| libc::sock_filter {
             code: code as u16,
             jt: 0,
@@ -1659,12 +1660,8 @@ mod tests {
         let mut filter = [
             // The number of the call is the first field.
             op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
-            op(
-                libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
-                1,
-                libc::SYS_getdents64 as u32,
-            ),
-            op(ret, 0, libc::SECCOMP_RET_ERRNO | libc::EIO as u32),
+            op(libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K, 1, call as u32),
+            op(ret, 0, libc::SECCOMP_RET_ERRNO | errno as u32),
             op(ret, 0, libc::SECCOMP_RET_ALLOW),
         ];
         let prog = libc::sock_fprog {
@@ -2386,5 +2383,89 @@ mod tests {
         ] {
             assert_eq!(graph_number(n), None, "{n}");
         }
+    }
+
+    // ---- what the review planted
+
+    /// A stop reaches the wait for the lock from a wake-up of the builds and
+    /// from the removal with the setting off.
+    #[test]
+    fn a_stop_reaches_every_wait_for_the_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = host_config(tmp.path());
+        let dir = cfg.deps_dir();
+        let _held = make(&dir).unwrap();
+        let signal = std::sync::Arc::new(Signal::default());
+        let waits_of = |f: &dyn Fn()| {
+            signal.stop.store(false, Ordering::SeqCst);
+            let (tx, waits) = std::sync::mpsc::channel();
+            let s = signal.clone();
+            ON_STEP.set(Some(Box::new(move |what| {
+                if what == "wait for lock" {
+                    tx.send(()).unwrap();
+                    s.stop();
+                }
+            })));
+            f();
+            ON_STEP.set(None);
+            waits.try_iter().count()
+        };
+        let host = Host::new(&cfg, Box::new(NoGraph)).unwrap();
+        let build = || {
+            let out = host.run_once(&Mutex::default(), &signal.stop);
+            assert_eq!(out, Outcome::Stopped);
+        };
+        assert_eq!(waits_of(&build), 1);
+        let removal = || remove_unused(&dir, &Timing::default(), &signal);
+        assert_eq!(waits_of(&removal), 1);
+    }
+
+    struct NoGraph;
+
+    impl GraphBuilder for NoGraph {
+        fn format(&self) -> &str {
+            "none"
+        }
+        fn build(&self, _: &BuildInput<'_>) -> Result<PathBuf> {
+            bail!("no builder")
+        }
+    }
+
+    fn host_config(data: &Path) -> Config {
+        Config::parse(&format!(
+            "data_dir = {data:?}\nroles = [\"index\"]\n[serve]\nlisten = \"127.0.0.1:0\"\n\
+             [auth]\nmode = \"static\"\nstatic_tokens = \"/nonexistent\"\n"
+        ))
+        .unwrap()
+    }
+
+    /// A directory that cannot be listed is not an empty one: neither
+    /// `lost+found` nor `deps/` itself.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_directory_that_cannot_be_listed_is_not_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, me) = (tmp.path().join("deps"), Ids::current().euid);
+        std::fs::create_dir_all(dir.join(LOST_FOUND)).unwrap();
+        assert!(is_lost_found(&dir, me));
+        let before = stamps(&dir);
+        let d = dir.clone();
+        let r = std::thread::spawn(move || {
+            refuse(libc::SYS_getdents64, libc::EIO)
+                .then(|| (is_lost_found(&d, me), make(&d).map(drop)))
+        });
+        let Some((lost, made)) = r.join().unwrap() else {
+            eprintln!("NOT CHECKED: this system has no seccomp filters");
+            return;
+        };
+        assert!(!lost, "an error is no empty directory");
+        let e = format!("{:#}", made.expect_err("not listed"));
+        assert!(e.contains("listing") && e.contains("os error 5"), "{e}");
+        assert_eq!(stamps(&dir), before);
+        // Nor when it cannot be opened, but for want of the right to.
+        let lost = std::thread::spawn(move || {
+            refuse(libc::SYS_openat, libc::EMFILE).then(|| is_lost_found(&dir, me))
+        });
+        assert_eq!(lost.join().unwrap(), Some(false));
     }
 }
