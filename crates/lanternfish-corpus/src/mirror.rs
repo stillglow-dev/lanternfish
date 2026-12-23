@@ -674,33 +674,42 @@ struct Git {
 }
 
 impl Git {
-    /// Start `cmd` as the leader of a process group, with the pipe.
-    fn lead(mut cmd: Command) -> std::io::Result<Self> {
-        use std::os::{fd::AsRawFd, unix::process::CommandExt};
+    /// Start `cmd`, a hardened git command, as the leader of a process
+    /// group, with the pipe. Its program, arguments and the environment set
+    /// on it count; its standard streams are the ones given here.
+    ///
+    /// `Command` can hand a child the three standard streams only, and git's
+    /// helpers get others. Setting up one more descriptor between fork and
+    /// exec (`pre_exec`) makes the standard library fork, which copies the
+    /// page tables of the whole daemon: 15 to 37 ms for each GB of its
+    /// memory, at every fetch. So a shell gets the pipe as its standard
+    /// output, makes it descriptor 3 and becomes git: the same process, in
+    /// the same group, for 0.7 ms whatever the daemon's size. It interprets
+    /// no argument. Both ends are close-on-exec in this process at all times,
+    /// so no other child gets one. (macOS sets that in a second step: a child
+    /// started just between them delays end of file, which errs towards not
+    /// removing.)
+    fn lead(cmd: &Command, stdin: Stdio, stderr: Stdio) -> std::io::Result<Self> {
+        use std::os::unix::process::CommandExt;
         let (alive, held) = std::io::pipe()?;
-        cmd.process_group(0);
-        // Both ends are close-on-exec, so no other child of this process
-        // keeps one. (macOS sets that in a second step: a child started just
-        // between them delays end of file, which errs towards not removing.)
-        // The flag goes in the new process only, on its own copy.
-        let inherit = move || {
-            // SAFETY: fcntl(2) on an open descriptor touches no memory.
-            #[allow(unsafe_code)]
-            let r = unsafe { libc::fcntl(held.as_raw_fd(), libc::F_SETFD, 0) };
-            if r == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        };
-        // SAFETY: between fork and exec only fcntl(2) and errno are used:
-        // async-signal-safe, with no allocation and no lock.
-        #[allow(unsafe_code)]
-        unsafe {
-            cmd.pre_exec(inherit);
+        let mut sh = Command::new("/bin/sh");
+        git::scrub_env(&mut sh);
+        for (k, v) in cmd.get_envs() {
+            match v {
+                Some(v) => sh.env(k, v),
+                None => sh.env_remove(k),
+            };
         }
-        // Dropping `cmd` closes our own write end.
+        sh.args(["-c", r#"exec "$@" 3>&1 >/dev/null"#, "sh"])
+            .arg(cmd.get_program())
+            .args(cmd.get_args())
+            .stdin(stdin)
+            .stdout(held)
+            .stderr(stderr)
+            .process_group(0);
+        // Dropping `sh` closes our own write end.
         Ok(Git {
-            child: cmd.spawn()?,
+            child: sh.spawn()?,
             alive: Some(alive),
         })
     }
@@ -764,6 +773,12 @@ fn watch_fetch(
         if let Some(status) = git.child.try_wait()? {
             if status.success() {
                 return Ok((Fetch::Done, GitEnd::Exited));
+            }
+            // Git never exits so: it is the shell of [`Git::lead`], which
+            // could not start it. Its text ("not found") is not git's.
+            if git.alive.is_some() && matches!(status.code(), Some(126 | 127)) {
+                let e = std::io::Error::from(std::io::ErrorKind::NotFound);
+                return Err(e).context("starting git");
             }
             let text = log
                 .and_then(|p| std::fs::read_to_string(p).ok())
@@ -857,11 +872,8 @@ pub fn fetch_refs(
         "--",
         url,
     ])
-    .envs(env.iter().map(|(k, v)| (k, v)))
-    .stdin(Stdio::piped())
-    .stdout(Stdio::null())
-    .stderr(log_file);
-    let mut git = Git::lead(cmd).context("spawning git fetch")?;
+    .envs(env.iter().map(|(k, v)| (k, v)));
+    let mut git = Git::lead(&cmd, Stdio::piped(), log_file.into()).context("spawning git fetch")?;
     {
         use std::io::Write;
         let mut stdin = git.child.stdin.take().context("fetch stdin")?;
@@ -1307,11 +1319,9 @@ pub fn write_commit_graph(
         split,
         "--no-progress",
     ])
-    .env("GIT_NO_LAZY_FETCH", "1")
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(log_file);
-    let git = Git::lead(cmd).context("spawning git commit-graph")?;
+    .env("GIT_NO_LAZY_FETCH", "1");
+    let git =
+        Git::lead(&cmd, Stdio::null(), log_file.into()).context("spawning git commit-graph")?;
     let limits = Limits {
         deadline: Some(remaining),
         stall: None,
@@ -1493,10 +1503,9 @@ mod tests {
             open F, ">late"' "$1" &
             until [ -e out ]; do sleep 0.01; done; : >go; exec sleep 60"#;
         let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", SCRIPT, "sh", seconds])
-            .current_dir(dir)
-            .stdin(Stdio::null());
-        let git = Git::lead(cmd).unwrap();
+        cmd.args(["-c", &format!("cd '{}'; {SCRIPT}", dir.display())])
+            .args(["sh", seconds]);
+        let git = Git::lead(&cmd, Stdio::null(), Stdio::null()).unwrap();
         while !dir.join("go").exists() {
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -1532,8 +1541,57 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let git = led(d.path(), "60");
         let pid = git.child.id();
-        assert_eq!(git.end(), GitEnd::NotEnded);
+        let ended = git.end();
+        assert_eq!(ended, GitEnd::NotEnded);
         assert!(!there(pid), "git was not reaped");
+    }
+
+    /// Children that another thread starts while git is started do not get
+    /// the pipe: git's end is not the end of theirs.
+    #[test]
+    fn a_child_started_at_the_same_moment_does_not_hold_the_pipe() {
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let mut others = std::thread::scope(|s| {
+            let start = || {
+                let mut all = Vec::new();
+                while !done.load(std::sync::atomic::Ordering::Relaxed) && all.len() < 2000 {
+                    all.push(Command::new("sleep").arg("60").spawn().unwrap());
+                }
+                all
+            };
+            let others = s.spawn(start);
+            let mut cmd = Command::new("sleep");
+            cmd.arg("60");
+            let slow = (0..50).find_map(|_| {
+                let git = Git::lead(&cmd, Stdio::null(), Stdio::null()).unwrap();
+                let start = Instant::now();
+                git.end();
+                Some(start.elapsed()).filter(|t| *t >= Duration::from_secs(1))
+            });
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            (others.join().unwrap(), slow)
+        });
+        for other in &mut others.0 {
+            other.kill().unwrap();
+            other.wait().unwrap();
+        }
+        assert_eq!(others.1, None);
+    }
+
+    /// A git that cannot be started is an error of its own, not a failed
+    /// fetch with the shell's text.
+    #[test]
+    fn a_git_that_is_not_there_is_an_error() {
+        let d = tempfile::tempdir().unwrap();
+        let cmd = Command::new(d.path().join("no-git"));
+        let git = Git::lead(&cmd, Stdio::null(), Stdio::null()).unwrap();
+        let opts = MirrorOptions::new(d.path(), d.path());
+        let caps = Caps {
+            max_pack_bytes: 1,
+            max_blobs: 1,
+        };
+        let e = watch_fetch(git, d.path(), caps, &opts, None, Limits::default()).unwrap_err();
+        assert_eq!(e.to_string(), "starting git");
     }
 
     #[test]
