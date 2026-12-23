@@ -2534,7 +2534,7 @@ fn a_hidden_ref_that_is_asked_for_counts_as_absent() {
                 manifests::unread(conn, &[q], vis).unwrap(),
                 manifests::computed(conn, &[q], vis).unwrap(),
                 manifests::parents(conn, &[q], vis).unwrap(),
-                manifests::unnamed(conn, &[q], vis).unwrap(),
+                manifests::unnamed(conn, &[q], None, vis).unwrap(),
             )
         };
         let got = read(&full, &vis);

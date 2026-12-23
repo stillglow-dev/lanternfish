@@ -2004,6 +2004,247 @@ fn a_computed_project_name_is_disclosed_where_a_publisher_is_asked_for() {
     assert!(reasons(&uses(&all, "y/alone")).is_empty());
 }
 
+/// Projects whose published name is computed, in every ecosystem that can
+/// have one: the file, a package that the project may publish, and one that
+/// it does not.
+const COMPUTED_NAMES: &[(&str, &str, Files, &str, &str)] = &[
+    (
+        "q/net-id",
+        "App.csproj",
+        &[(
+            "App.csproj",
+            "<Project><PropertyGroup><PackageId>Org.$(X).Lib</PackageId></PropertyGroup></Project>",
+        )],
+        "nuget:org.left.lib",
+        "nuget:org.left",
+    ),
+    (
+        "q/net-assembly",
+        "App.csproj",
+        &[(
+            "App.csproj",
+            "<Project><PropertyGroup><AssemblyName>$(X)</AssemblyName></PropertyGroup></Project>",
+        )],
+        "nuget:left",
+        "maven:org.ex:left",
+    ),
+    (
+        "q/net-condition",
+        "App.csproj",
+        &[(
+            "App.csproj",
+            "<Project><PropertyGroup><PackageId>A</PackageId><PackageId Condition=\"'$(Y)' == '1'\">Left</PackageId></PropertyGroup></Project>",
+        )],
+        "nuget:left",
+        "npm:left",
+    ),
+    (
+        "q/net-tests",
+        "App.Tests.csproj",
+        &[(
+            "App.Tests.csproj",
+            "<Project><PropertyGroup><PackageId>Org.$(X)</PackageId></PropertyGroup></Project>",
+        )],
+        "nuget:org.left",
+        "nuget:left",
+    ),
+    (
+        "q/pom-artifact",
+        "pom.xml",
+        &[(
+            "pom.xml",
+            "<project><groupId>org.ex</groupId><artifactId>lib-${x}</artifactId><version>1</version></project>",
+        )],
+        "maven:org.ex:lib-left",
+        "maven:org.ex:left",
+    ),
+    (
+        "q/pom-group",
+        "pom.xml",
+        &[(
+            "pom.xml",
+            "<project><groupId>${x}</groupId><artifactId>left</artifactId><version>1</version></project>",
+        )],
+        "maven:org.ex:left",
+        "maven:org.ex:right",
+    ),
+    (
+        "q/gradle-group",
+        "build.gradle",
+        &[
+            ("settings.gradle", "rootProject.name = 'left'\n"),
+            ("build.gradle", "plugins { id 'java' }\ngroup = named()\n"),
+        ],
+        "maven:org.ex:left",
+        "maven:org.ex:right",
+    ),
+    (
+        "q/gradle-fallback",
+        "svc/build.gradle",
+        &[
+            (
+                "settings.gradle",
+                "rootProject.name = 'app'\ninclude 'svc'\n",
+            ),
+            ("build.gradle", "group = 'org.ex'\n"),
+            (
+                "svc/build.gradle",
+                "plugins { id 'java' }\ngroup = named()\n",
+            ),
+        ],
+        "maven:org.other:svc",
+        "maven:org.other:app",
+    ),
+    (
+        "q/gradle-artifact",
+        "build.gradle",
+        &[
+            SETTINGS,
+            (
+                "build.gradle",
+                "plugins { id 'java' }\ngroup = 'org.ex'\narchivesBaseName = named()\n",
+            ),
+        ],
+        "maven:org.ex:left",
+        "maven:org.other:left",
+    ),
+    (
+        "q/gradle-other-name",
+        "build.gradle",
+        &[
+            SETTINGS,
+            (
+                "build.gradle",
+                "plugins { id 'java' }\ngroup = named()\narchivesBaseName = 'left'\n",
+            ),
+        ],
+        "maven:org.ex:left",
+        "maven:org.ex:app",
+    ),
+    (
+        "q/python",
+        "setup.py",
+        &[(
+            "setup.py",
+            "from setuptools import setup\nsetup(name=NAME)\n",
+        )],
+        "pypi:left",
+        "npm:left",
+    ),
+];
+
+/// Who asks for a package that a project with a computed name may publish is
+/// told of that project; who asks for one that it does not publish is not.
+#[test]
+fn a_computed_name_matters_where_it_may_be_the_one_asked_for() {
+    let dir = fixture_dir();
+    let made = COMPUTED_NAMES.iter();
+    let made = made.map(|(id, _, files, ..)| repo(&dir, id, files));
+    let b = build(&dir, made.collect());
+    let mut wrong = Vec::new();
+    for (id, file, _, may, not) in COMPUTED_NAMES {
+        let core = core_on(&b, &b.graph, &[id], Arm::Deps);
+        let resolve = |c: &str| ask(&core, "lf_deps_resolve", json!({"coordinate": c}));
+        let publishes = ask(&core, "lf_deps_publishes", json!({"repo": id}));
+        for a in [resolve(may), publishes] {
+            let named = hint(&a, "computed_name")
+                .is_some_and(|h| h.ends_with(&format!(": {id}@main:{file}")));
+            if reasons(&a) != ["computed_name"] || !named {
+                wrong.push(format!("{id} {may}: {:?}", reasons(&a)));
+            }
+        }
+        let r = reasons(&resolve(not));
+        if !r.is_empty() {
+            wrong.push(format!("{id} {not}: {r:?}"));
+        }
+        let frozen = core_on(&b, &b.graph, &[id], Arm::Deps1);
+        let a = ask(&frozen, "lf_deps_resolve", json!({"coordinate": may}));
+        assert!(!a.to_string().contains("computed_name"), "{a}");
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// A project that gives no group is listed as one that publishes nothing.
+/// It still may be the one that is asked for by its name.
+#[test]
+fn a_project_without_a_group_may_be_the_one_asked_for() {
+    let dir = fixture_dir();
+    let files = [
+        ("settings.gradle", "rootProject.name = 'left'\n"),
+        ("build.gradle", JAVA),
+    ];
+    let b = build(&dir, vec![repo(&dir, "q/groupless", &files)]);
+    let core = core_on(&b, &b.graph, &["q/groupless"], Arm::Deps);
+    let resolve = |c: &str| reasons(&ask(&core, "lf_deps_resolve", json!({"coordinate": c})));
+    assert_eq!(resolve(LEFT), ["computed_name"]);
+    assert!(resolve("maven:org.ex:right").is_empty());
+    let a = ask(&core, "lf_deps_publishes", json!({"repo": "q/groupless"}));
+    assert!(reasons(&a).is_empty(), "{a}");
+    let listed = a["ok"]["results"]["non_publishing"].to_string();
+    assert!(listed.contains("no static group"), "{a}");
+}
+
+/// A package that reads `external` may come from a project with a computed
+/// name, when that can be its name. A caller who cannot see the project gets
+/// the same bytes as over a graph without it.
+#[test]
+fn a_hidden_computed_name_changes_no_byte() {
+    let dir = fixture_dir();
+    let user = "<Project><ItemGroup><PackageReference Include=\"Org.Left.Lib\" Version=\"1.0.0\" /></ItemGroup></Project>";
+    let other = "<Project><ItemGroup><PackageReference Include=\"Other\" Version=\"1.0.0\" /></ItemGroup></Project>";
+    let pom = "<project><groupId>org.u</groupId><artifactId>u</artifactId><version>1</version><dependencies><dependency><groupId>org.ex</groupId><artifactId>left</artifactId><version>1</version></dependency><dependency><groupId>org.ex</groupId><artifactId>lib-left</artifactId><version>1</version></dependency></dependencies></project>";
+    let users = |dir: &Path| {
+        vec![
+            repo(dir, "u/net", &[("U.csproj", user)]),
+            repo(dir, "u/other", &[("U.csproj", other)]),
+            repo_with(dir, "u/pom", pom),
+        ]
+    };
+    let hidden = COMPUTED_NAMES
+        .iter()
+        .map(|(id, _, files, ..)| repo(&dir, id, files));
+    let with = build(&dir, users(&dir).into_iter().chain(hidden).collect());
+    let bare = fixture_dir();
+    let without = build(&bare, users(&bare));
+    let uses = |rules: &[&str], r: &str| {
+        let core = core_on(&with, &with.graph, rules, Arm::Deps);
+        ask(&core, "lf_deps_dependencies", json!({"repo": r}))
+    };
+    let a = uses(&["u/*", "q/net-id"], "u/net");
+    assert_eq!(reasons(&a), ["publisher_not_read"], "{a}");
+    let a = uses(&["u/*", "q/net-id"], "u/other");
+    assert!(reasons(&a).is_empty(), "{a}");
+    let a = uses(&["u/*", "q/pom-artifact", "q/pom-group"], "u/pom");
+    let h = hint(&a, "publisher_not_read").unwrap();
+    assert!(h.starts_with("2 manifest(s) (maven 2)"), "{h}");
+
+    let see = |b: &Built| core_on(b, &b.graph, &["u/*"], Arm::Full);
+    let (all, few) = (see(&with), see(&without));
+    let mut calls: Vec<(&str, Value)> = Vec::new();
+    for (id, _, _, may, not) in COMPUTED_NAMES {
+        calls.push(("lf_deps_publishes", json!({"repo": id})));
+        for c in [may, not] {
+            calls.push(("lf_deps_resolve", json!({"coordinate": c})));
+            calls.push(("lf_deps_dependents", json!({"coordinate": c})));
+        }
+    }
+    for r in ["u/net", "u/other", "u/pom"] {
+        calls.push(("lf_deps_publishes", json!({"repo": r})));
+        calls.push(("lf_deps_dependencies", json!({"repo": r})));
+    }
+    for (tool, args) in calls {
+        let [x, y] = [&all, &few].map(|core| {
+            let a = ask(core, tool, args.clone());
+            match a["ok"]["snapshot"].as_str() {
+                Some(token) => a.to_string().replace(token, "<snapshot>"),
+                None => a.to_string(),
+            }
+        });
+        assert_eq!(x, y, "{tool} {args}");
+        assert!(!x.contains("computed_name") && !x.contains("publisher_not_read"));
+    }
+}
+
 /// A copy of the graph as an earlier version of the parsers wrote it.
 fn older(f: &Built) -> PathBuf {
     let old = fixture_dir().join("older.db");

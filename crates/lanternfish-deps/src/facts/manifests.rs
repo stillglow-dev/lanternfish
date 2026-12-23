@@ -20,10 +20,15 @@
 //! ([`not_in_full`](crate::model::not_in_full)). A value that names no package (`version=read(...)`, a
 //! computed version of a known package) is not one of them.
 //!
+//! **Computed names.** A project whose published name is an expression has no
+//! publication, or one under a guess. The parser notes what is known of the
+//! name, and [`unnamed`] finds the projects that may publish a package.
+//!
 //! **Visibility.** As in [`super::indirect`]: only snapshots the caller
 //! sees are looked up, and only notes the file itself decides count.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Bound;
 
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -32,7 +37,7 @@ use super::Role;
 use super::indirect::{
     Query, ecosystem_of, home, is_folder, is_lockfile, is_module_file, read_notes, refs_of,
 };
-use crate::model::{Coordinate, Ecosystem, ModuleRole, not_in_full};
+use crate::model::{Coordinate, Ecosystem, ModuleRole, computed_name, normalize_name, not_in_full};
 use crate::parser::{basename, classify_role};
 use crate::python_dotnet::{DYNAMIC_DEPENDENCIES, NO_PYTHON_NAME, NO_SETUP_CALL, is_requirements};
 use crate::query::Visible;
@@ -169,16 +174,197 @@ pub fn computed(
 }
 
 /// The manifests that `vis` sees and any of `queries` covers whose project
-/// has a name that only the build knows: what it publishes has no row.
-pub fn unnamed(conn: &Connection, queries: &[Query<'_>], vis: &Visible) -> Result<UnreadManifests> {
-    let mut st = conn.prepare_cached(
-        "SELECT path FROM diagnostic WHERE snapshot_id = ?1 AND message IN (?2, ?3)",
+/// has a name that only the build knows: what it publishes has no row, or
+/// one under a name that is a guess. With `asked`, only those that may
+/// publish one of these packages.
+pub fn unnamed(
+    conn: &Connection,
+    queries: &[Query<'_>],
+    asked: Option<&Names>,
+    vis: &Visible,
+) -> Result<UnreadManifests> {
+    let mut notes = conn.prepare_cached(
+        "SELECT DISTINCT path, message FROM diagnostic
+          WHERE snapshot_id = ?1 AND code = 'unevaluated-expression'",
+    )?;
+    let mut modules = conn.prepare_cached(
+        "SELECT manifest_path, name FROM module
+          WHERE snapshot_id = ?1 AND build_system = 'gradle' AND name IS NOT NULL",
     )?;
     scan(conn, queries, vis, declares, |sid, _| {
-        Ok(st
-            .query_map(params![sid, NO_PYTHON_NAME, NO_SETUP_CALL], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?)
+        let mut out = BTreeSet::new();
+        let mut groupless: HashSet<String> = HashSet::new();
+        let mut named: HashSet<String> = HashSet::new();
+        for r in notes.query_map(params![sid], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))? {
+            crate::work::step(1);
+            let (path, message): (String, _) = r?;
+            let found = match (NameNote::of(&message), asked) {
+                (Some(NameNote::Name(n)), Some(a)) => {
+                    named.insert(path.clone());
+                    declares(&path).is_some_and(|e| a.may_have(e, &n))
+                }
+                (Some(NameNote::NoGroup), Some(_)) => {
+                    groupless.insert(path);
+                    continue;
+                }
+                (Some(NameNote::Name(_) | NameNote::Group), None) => true,
+                // Beside a computed group there is a note of another kind;
+                // and a project that gives no group is listed as one that
+                // publishes nothing.
+                (Some(NameNote::Group), Some(_)) | (Some(NameNote::NoGroup), None) => false,
+                (None, _) => false,
+            };
+            if found {
+                out.insert(path);
+            }
+        }
+        // The name in a note is the one its script gives.
+        groupless.retain(|p| !named.contains(p));
+        if let (Some(a), false) = (asked, groupless.is_empty()) {
+            for r in modules.query_map(params![sid], |r| Ok((r.get(0)?, r.get(1)?)))? {
+                crate::work::step(1);
+                let (path, name): (String, String) = r?;
+                let name = format!("{}:{name}", computed_name::ANY);
+                if groupless.contains(&path) && a.may_have(Ecosystem::Maven, &name) {
+                    out.insert(path);
+                }
+            }
+        }
+        Ok(out)
     })
+}
+
+/// What a parser's note says of the name a project publishes under.
+#[derive(Debug, PartialEq, Eq)]
+enum NameNote {
+    /// The name, with [`computed_name::ANY`] for what is not known.
+    Name(String),
+    /// Gradle: no group is given. The module has the rest of the name.
+    NoGroup,
+    /// Gradle: the group is computed.
+    Group,
+}
+
+impl NameNote {
+    fn of(message: &str) -> Option<NameNote> {
+        const ANY: &str = computed_name::ANY;
+        if message == NO_PYTHON_NAME || message == NO_SETUP_CALL {
+            return Some(NameNote::Name(ANY.into()));
+        }
+        if let Some(name) = message.strip_prefix(computed_name::PREFIX) {
+            return Some(NameNote::Name(name.into()));
+        }
+        if let Some(rest) = message.strip_prefix("publication coordinate ") {
+            let name = rest.split_once(" not determinable").map_or(ANY, |n| n.0);
+            return Some(NameNote::Name(pom_name(name)));
+        }
+        if message.starts_with("no static group for project ") {
+            return Some(NameNote::NoGroup);
+        }
+        if message.starts_with("group of ") {
+            let guess = message
+                .strip_suffix(" through a fallback group, which may be wrong")
+                .and_then(|m| m.rsplit_once(':'));
+            return Some(match guess {
+                Some((_, artifact)) => NameNote::Name(format!("{ANY}:{artifact}")),
+                None => NameNote::Group,
+            });
+        }
+        None
+    }
+}
+
+/// `group:artifact` of a POM with [`computed_name::ANY`] for a property or
+/// an entity that is not expanded, and for a part that is not given (`?`).
+fn pom_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(i) = rest.find(['$', '&', '?']) {
+        out.push_str(rest.get(..i).unwrap_or_default());
+        out.push_str(computed_name::ANY);
+        let tail = rest.get(i..).unwrap_or_default();
+        let end = match tail.as_bytes().first() {
+            Some(b'$') => tail.find('}'),
+            Some(b'&') => tail.find(';'),
+            _ => Some(0),
+        };
+        // One that does not end can be anything.
+        let Some(end) = end else {
+            return computed_name::ANY.into();
+        };
+        rest = tail.get(end + 1..).unwrap_or_default();
+    }
+    out + rest
+}
+
+/// The packages a caller asks about, kept so that a name of which only a
+/// part is known is looked up without a look at each of them.
+#[derive(Debug, Clone, Default)]
+pub struct Names(BTreeMap<Ecosystem, [Ends; 2]>);
+
+/// Names, and the same names backwards.
+#[derive(Debug, Clone, Default)]
+struct Ends {
+    names: BTreeSet<String>,
+    backwards: BTreeSet<String>,
+}
+
+impl Ends {
+    fn insert(&mut self, name: &str) {
+        self.names.insert(name.into());
+        self.backwards.insert(name.chars().rev().collect());
+    }
+
+    /// Whether one of them may be `name`. A name with an unknown part is
+    /// compared by its start and by its end, each with all of them.
+    fn may_have(&self, name: &str) -> bool {
+        let starts = |all: &BTreeSet<String>, with: &str| {
+            let mut from = all.range::<str, _>((Bound::Included(with), Bound::Unbounded));
+            from.next().is_some_and(|n| n.starts_with(with))
+        };
+        let (Some((start, _)), Some((_, end))) = (
+            name.split_once(computed_name::ANY),
+            name.rsplit_once(computed_name::ANY),
+        ) else {
+            return self.names.contains(name);
+        };
+        let end: String = end.chars().rev().collect();
+        starts(&self.names, start) && starts(&self.backwards, &end)
+    }
+}
+
+impl<'c> FromIterator<&'c Coordinate> for Names {
+    fn from_iter<I: IntoIterator<Item = &'c Coordinate>>(all: I) -> Self {
+        let mut out = Names::default();
+        for c in all {
+            let [group, rest] = out.0.entry(c.ecosystem).or_default();
+            let name = match (c.ecosystem, c.name.split_once(':')) {
+                (Ecosystem::Maven, Some((g, a))) => {
+                    group.insert(g);
+                    a
+                }
+                _ => &c.name,
+            };
+            rest.insert(name);
+        }
+        out
+    }
+}
+
+impl Names {
+    /// Whether one of them may be `name`, of which only a part is known.
+    fn may_have(&self, e: Ecosystem, name: &str) -> bool {
+        let Some([group, rest]) = self.0.get(&e) else {
+            return false;
+        };
+        if e != Ecosystem::Maven {
+            return rest.may_have(&normalize_name(e, name));
+        }
+        match name.split_once(':') {
+            Some((g, a)) => group.may_have(g.trim()) && rest.may_have(a.trim()),
+            None => true,
+        }
+    }
 }
 
 /// The POMs that `vis` sees and any of `queries` covers whose `<parent>` is
@@ -700,6 +886,154 @@ mod tests {
         ] {
             assert_eq!(hides(path, &text), want, "{path}: {text}");
         }
+    }
+
+    /// The notes of the parsers themselves, as above.
+    #[test]
+    fn a_note_on_a_name_keeps_what_is_known_of_it() {
+        let of = |files: &[(&str, &str)]| -> Vec<NameNote> {
+            let files: Vec<_> = files
+                .iter()
+                .map(|(path, text)| crate::parser::SourceFile {
+                    path: (*path).into(),
+                    blob_oid: "a".repeat(40),
+                    bytes: text.as_bytes().to_vec(),
+                    kind: crate::parser::FileKind::Manifest,
+                })
+                .collect();
+            let snapshot = crate::model::SnapshotId {
+                repo_id: "h/r".into(),
+                ref_name: "refs/heads/main".into(),
+                commit: "c".repeat(40),
+            };
+            let input = crate::parser::ParseInput {
+                snapshot: &snapshot,
+                files: &files,
+                gitlinks: &[],
+                symlinks: &[],
+                superproject_url: "",
+                limits: &crate::parser::Limits::DEFAULT,
+            };
+            let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+            crate::default_parsers()
+                .iter()
+                .filter(|p| !p.detect(&paths).is_empty())
+                .flat_map(|p| p.parse(&input).diagnostics)
+                .filter_map(|d| NameNote::of(&d.message))
+                .collect()
+        };
+        let name = |n: &str| NameNote::Name(n.into());
+        let net = |props: &str| {
+            let text = format!("<Project><PropertyGroup>{props}</PropertyGroup></Project>");
+            of(&[("App.csproj", text.as_str())])
+        };
+        let long = "x".repeat(600);
+        for (props, want) in [
+            ("<PackageId>A.$(X).B</PackageId>", vec![name("A.*.B")]),
+            ("<PackageId>$(X)-$(Y)</PackageId>", vec![name("*")]),
+            ("<PackageId>$(X</PackageId>", vec![name("*")]),
+            (
+                &format!("<PackageId>{long}$(X)</PackageId>"),
+                vec![name("*")],
+            ),
+            ("<X>a</X><PackageId>$(X)</PackageId>", vec![]),
+            ("<AssemblyName>$(X)</AssemblyName>", vec![name("*")]),
+            (
+                "<AssemblyName>$(X)</AssemblyName><PackageId>a</PackageId>",
+                vec![],
+            ),
+            ("<Version>$(X)</Version>", vec![]),
+            // Neither is a package.
+            (
+                "<PackageId>$(X)</PackageId><IsPackable>false</IsPackable>",
+                vec![],
+            ),
+            (
+                "<PackageId>$(X)</PackageId><OutputType>Exe</OutputType>",
+                vec![],
+            ),
+        ] {
+            assert_eq!(net(props), want, "{props}");
+        }
+        let text =
+            "<Project><PropertyGroup><AssemblyName>$(X)</AssemblyName></PropertyGroup></Project>";
+        assert_eq!(of(&[("App.Tests.csproj", text)]), []);
+        assert_eq!(of(&[("samples/App.csproj", text)]), []);
+
+        let pom = |g: &str, a: &str| {
+            let text = format!(
+                "<project>{g}<artifactId>{a}</artifactId><version>${{v}}</version></project>"
+            );
+            of(&[("pom.xml", text.as_str())])
+        };
+        let g = "<groupId>g.${x:y}.h</groupId>";
+        assert_eq!(pom(g, "a"), [name("g.*.h:a")]);
+        assert_eq!(pom("", "a${b}"), [name("*:a*")]);
+        assert_eq!(pom("<groupId>&g;</groupId>", "a"), [name("*:a")]);
+        assert_eq!(pom("<groupId>${g</groupId>", "a"), [name("*")]);
+        assert_eq!(pom("<groupId>g</groupId>", "a"), []);
+
+        let gradle = |script: &str| {
+            let settings = ("settings.gradle", "rootProject.name = 'app'\n");
+            of(&[settings, ("build.gradle", script)])
+        };
+        assert_eq!(gradle("group = 'g'\n"), []);
+        assert_eq!(gradle("plugins { id 'java' }\n"), [NameNote::NoGroup]);
+        assert_eq!(
+            gradle("group = named()\n"),
+            [NameNote::Group, NameNote::NoGroup]
+        );
+        assert_eq!(
+            gradle("group = 'g'\narchivesBaseName = named()\n"),
+            [name("g:*")]
+        );
+        assert_eq!(
+            gradle("archivesBaseName = 'a'\n"),
+            [name("*:a"), NameNote::NoGroup]
+        );
+        let fallback = of(&[
+            ("settings.gradle", "include 'svc'\n"),
+            ("build.gradle", "group = 'g'\n"),
+            ("svc/build.gradle", "group = named()\n"),
+        ]);
+        assert_eq!(fallback, [name("*:svc")]);
+
+        assert_eq!(
+            of(&[("setup.py", "from setuptools import setup\nsetup(name=N)\n")]),
+            [name("*")]
+        );
+        assert_eq!(of(&[("setup.py", "main()\n")]), [name("*")]);
+    }
+
+    #[test]
+    fn a_name_is_compared_by_what_is_known_of_it() {
+        let c = Coordinate::new;
+        let asked = [
+            c(Ecosystem::Maven, "org.ex:left-api"),
+            c(Ecosystem::Maven, "org.up:right"),
+            c(Ecosystem::Nuget, "Org.Left"),
+        ];
+        let names: Names = asked.iter().collect();
+        for (e, name, want) in [
+            (Ecosystem::Maven, "*", true),
+            (Ecosystem::Maven, "*:*", true),
+            (Ecosystem::Maven, "org.ex:*", true),
+            (Ecosystem::Maven, "org.*:left-*", true),
+            (Ecosystem::Maven, "org.ex:left", false),
+            (Ecosystem::Maven, "*:left", false),
+            (Ecosystem::Maven, "*:*-api", true),
+            (Ecosystem::Maven, "*:*-spi", false),
+            (Ecosystem::Maven, "*:api-*", false),
+            (Ecosystem::Maven, "com.*:right", false),
+            (Ecosystem::Maven, "org.up:right", true),
+            (Ecosystem::Nuget, "ORG.*", true),
+            (Ecosystem::Nuget, "org.left", true),
+            (Ecosystem::Nuget, "*.right", false),
+            (Ecosystem::Pypi, "*", false),
+        ] {
+            assert_eq!(names.may_have(e, name), want, "{e:?} {name}");
+        }
+        assert!(!Names::default().may_have(Ecosystem::Maven, "*"));
     }
 
     #[test]
