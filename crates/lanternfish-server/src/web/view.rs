@@ -2001,6 +2001,11 @@ pub fn browse_panel_as<T>(
         h.raw("<p class=\"meta note\">").text(n).raw("</p>");
     }
     h.raw("</details>");
+    // In the open: the panel is folded when the answer is complete, and the
+    // note is why a complete answer may be empty.
+    if let Some(n) = &main.query_note {
+        h.raw("<p class=\"meta note\">").text(n).raw("</p>");
+    }
 }
 
 /// The error block of an answer that could not be read at all.
