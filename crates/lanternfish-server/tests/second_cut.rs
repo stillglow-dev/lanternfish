@@ -1162,6 +1162,12 @@ fn a_frozen_arm_names_one_cut_on_every_tool() {
             assert!(f["also"].is_array(), "{arm} {q:?}: {f}");
             assert!(t.get("also").is_none(), "{arm} {q:?}: {t}");
             assert_eq!(t["kind"], f["kind"], "{arm} {q:?}");
+            if matches!(q.tool, "glob" | "where_else") {
+                // Its hint is the old one too: with one cut named, that a
+                // lower `k` may help is all it says.
+                let lower_k = |t: &Value| t["hint"].as_str().unwrap().contains("lower k");
+                assert!(lower_k(t) && !lower_k(f), "{arm} {q:?}: {t} {f}");
+            }
             assert_eq!(e["complete"], json!(false), "{arm} {q:?}");
             if let Some(cur) = cursor(&e) {
                 args["cursor"] = json!(cur);
