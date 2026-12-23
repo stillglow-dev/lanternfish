@@ -4,7 +4,7 @@
 //! snapshot first (`relativePath`, then `group:artifact`), then in an
 //! optional corpus-wide [`PomIndex`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{Out, at, dep, join, maven_coord, version_constraint, xml};
 use crate::model::{
@@ -13,6 +13,7 @@ use crate::model::{
     Resolution, Scope, Severity, SnapshotId, published_why as why,
 };
 use crate::parser::{Limits, ParseInput, SourceFile, basename, classify_role, dirname};
+use crate::work::step;
 
 /// Interpolated strings longer than this stop expanding (property bombs).
 const MAX_INTERP_LEN: usize = 64 * 1024;
@@ -30,12 +31,28 @@ pub struct RawDep {
     pub scope: Option<String>,
     /// `type`, verbatim.
     pub kind: Option<String>,
+    /// `classifier`, verbatim.
+    pub classifier: Option<String>,
     /// `optional`, verbatim.
     pub optional: Option<String>,
     /// Line of the element.
     pub line: u32,
     /// Declared inside a `<profile>`.
     pub in_profile: bool,
+    /// Which of [`PomModel::profiles`] that is.
+    pub profile: Option<usize>,
+}
+
+/// What a `<profile>` gives the rest of the model.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Profile {
+    /// `id`.
+    pub id: String,
+    /// It can be active without `-P`: its `<activation>` has
+    /// `activeByDefault=true` or any condition.
+    pub auto: bool,
+    /// `<properties>` in order.
+    pub properties: Vec<(String, String)>,
 }
 
 /// A build plugin that rewrites the published POM (§7.3 of
@@ -164,6 +181,8 @@ pub struct PomModel {
     pub parent: Option<ParentRef>,
     /// `<properties>` in order.
     pub properties: Vec<(String, String)>,
+    /// `<profiles>` in order.
+    pub profiles: Vec<Profile>,
     /// `<dependencyManagement><dependencies>` (profiles included).
     pub managed: Vec<RawDep>,
     /// `<dependencies>` (profiles included).
@@ -224,9 +243,11 @@ fn raw_dep(e: &xml::Element, default_group: Option<&str>) -> RawDep {
         version: e.text_of("version").map(str::to_string),
         scope: e.text_of("scope").map(str::to_string),
         kind: e.text_of("type").map(str::to_string),
+        classifier: e.text_of("classifier").map(str::to_string),
         optional: e.text_of("optional").map(str::to_string),
         line: artifact_line(e),
         in_profile: false,
+        profile: None,
     }
 }
 
@@ -402,13 +423,16 @@ fn entity_line(e: &xml::Element) -> Option<u32> {
 }
 
 /// Collect deps / managed / plugins / modules from `<project>` or `<profile>`.
-fn collect_section(e: &xml::Element, m: &mut PomModel, in_profile: bool) {
+fn collect_section(e: &xml::Element, m: &mut PomModel, profile: Option<usize>) {
+    let in_profile = profile.is_some();
+    let raw_dep = |e: &xml::Element, group: Option<&str>| RawDep {
+        in_profile,
+        profile,
+        ..raw_dep(e, group)
+    };
     if let Some(ds) = e.child("dependencies") {
         m.deps
-            .extend(ds.children_named("dependency").map(|d| RawDep {
-                in_profile,
-                ..raw_dep(d, None)
-            }));
+            .extend(ds.children_named("dependency").map(|d| raw_dep(d, None)));
     }
     if let Some(ps) = e.path(&["build", "plugins"]) {
         for p in ps.children_named("plugin") {
@@ -454,6 +478,14 @@ fn collect_section(e: &xml::Element, m: &mut PomModel, in_profile: bool) {
             }
         }
     }
+}
+
+/// Whether an `<activation>` can make its profile active without `-P`.
+pub(crate) fn can_be_active(activation: &xml::Element) -> bool {
+    activation
+        .children
+        .iter()
+        .any(|c| c.name != "activeByDefault" || c.text.trim().eq_ignore_ascii_case("true"))
 }
 
 /// Parse one POM. Errors come back as a ready diagnostic.
@@ -513,17 +545,23 @@ pub fn parse_pom(
             });
         }
     }
-    if let Some(props) = root.child("properties") {
-        m.properties = props
-            .children
-            .iter()
-            .map(|c| (c.name.clone(), c.text.trim().to_string()))
-            .collect();
-    }
-    collect_section(&root, &mut m, false);
+    let properties = |e: &xml::Element| -> Vec<(String, String)> {
+        let of = e.child("properties").into_iter().flat_map(|p| &p.children);
+        of.map(|c| (c.name.clone(), c.text.trim().to_string()))
+            .collect()
+    };
+    m.properties = properties(&root);
+    collect_section(&root, &mut m, None);
     if let Some(profiles) = root.child("profiles") {
         for p in profiles.children_named("profile") {
-            collect_section(p, &mut m, true);
+            let auto = p.child("activation").is_some_and(can_be_active);
+            let i = m.profiles.len();
+            m.profiles.push(Profile {
+                id: p.text_of("id").unwrap_or("").to_string(),
+                auto,
+                properties: properties(p),
+            });
+            collect_section(p, &mut m, Some(i));
         }
     }
     Ok(m)
@@ -541,6 +579,11 @@ pub(crate) struct Interp {
 
 /// Expand `${name}` references from `props`, at most `max_depth` rounds.
 pub(crate) fn interp(s: &str, props: &HashMap<String, String>, max_depth: usize) -> Interp {
+    interp_with(s, |name| props.get(name).map(String::as_str), max_depth)
+}
+
+/// [`interp`] with the value of each name from `get`.
+fn interp_with<'p>(s: &str, get: impl Fn(&str) -> Option<&'p str>, max_depth: usize) -> Interp {
     let mut cur = s.to_string();
     let mut unresolved: Vec<String> = Vec::new();
     for _ in 0..=max_depth {
@@ -563,7 +606,7 @@ pub(crate) fn interp(s: &str, props: &HashMap<String, String>, max_depth: usize)
                 break;
             };
             let name = after.get(..end).unwrap_or("");
-            match props.get(name) {
+            match get(name) {
                 Some(v) if next.len() + v.len() > MAX_INTERP_LEN => {
                     return Interp {
                         value: s.to_string(),
@@ -732,7 +775,20 @@ struct Chain<'a> {
     missing_parent: Option<ParentRef>,
     /// Several corpus repos publish the parent.
     ambiguous_parent: Option<(ParentRef, Vec<String>)>,
+    /// The first link that has another version than its child names: Maven
+    /// looks for that one elsewhere.
+    other: Option<usize>,
     capped: bool,
+}
+
+impl Chain<'_> {
+    /// Why what the link `i` gives is not certain.
+    fn doubt(&self, i: usize) -> Option<String> {
+        let other = self.other.is_some_and(|o| i >= o);
+        let link = self.links.get(i).filter(|_| other)?;
+        let name = link.1.artifact.as_deref().unwrap_or("?");
+        Some(format!("another version of the parent {name}"))
+    }
 }
 
 struct Ctx<'a> {
@@ -795,11 +851,28 @@ impl<'a> Ctx<'a> {
         }
     }
 
+    /// Whether `p` has the version that the reference `pr` names, as far as
+    /// both say it.
+    fn is_version(&self, p: &PomModel, pr: &ParentRef) -> bool {
+        let (Some(want), Some(has)) = (pr.version.as_deref(), p.version_or_parent()) else {
+            return true;
+        };
+        let props: HashMap<&str, &str> = p
+            .properties
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let of = |s: &str| interp_with(s, |n| props.get(n).copied(), self.limits.max_indirection);
+        let (want, has) = (of(want).value, of(has).value);
+        want == has || [&want, &has].iter().any(|v| v.contains(['$', '[', '(']))
+    }
+
     fn chain(&self, start: Loc<'a>, pom: &'a PomModel) -> Chain<'a> {
         let mut c = Chain {
             links: vec![(start, pom)],
             missing_parent: None,
             ambiguous_parent: None,
+            other: None,
             capped: false,
         };
         let mut seen: HashSet<*const PomModel> = HashSet::new();
@@ -815,6 +888,9 @@ impl<'a> Ctx<'a> {
                     if !seen.insert(p as *const PomModel) {
                         c.capped = true;
                         break;
+                    }
+                    if c.other.is_none() && !self.is_version(p, pr) {
+                        c.other = Some(c.links.len());
                     }
                     c.links.push((l, p));
                     loc = l;
@@ -840,14 +916,36 @@ enum Found2<'a> {
     None,
 }
 
+/// The key of an entry of `dependencyManagement`: group, artifact, and the
+/// type and classifier when it is no plain jar.
+type ManagedKey = (String, String, String);
+
+/// The version that `dependencyManagement` gives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Managed {
+    /// Raw when it is of this chain, expanded when it is of a BOM, which has
+    /// properties of its own.
+    version: String,
+    /// What can give it another version.
+    doubt: Option<String>,
+}
+
+/// An import of a BOM: group, artifact, version, and the profile it is in.
+type BomRef = (String, String, Option<String>, Option<String>);
+
+/// A dependency as it is written: group, artifact and variant.
+type Written<'p> = (&'p str, &'p str, String);
+
 /// Effective (inherited + interpolated) view of one POM.
 struct Effective {
     props: HashMap<String, String>,
+    /// The names in `props` that can have another value, and what gives them
+    /// one.
+    doubts: HashMap<String, String>,
     group: Option<String>,
     artifact: Option<String>,
     version: Option<String>,
-    /// `g:a` -> managed version (raw, then interpolated by the caller).
-    managed: HashMap<(String, String), String>,
+    managed: BTreeMap<ManagedKey, Managed>,
     /// Corpus repo the parent chain reached, if any.
     corpus_parent: Option<String>,
     capped: bool,
@@ -855,6 +953,117 @@ struct Effective {
 
 /// Most imported BOMs followed for one POM.
 const MAX_BOM_IMPORTS: usize = 256;
+
+/// Most dependencies of parents with a computed name that are looked at for
+/// one POM. One with more is noted.
+const MAX_RENAMED: usize = 64;
+
+/// What says that a profile gives a value.
+fn by_profile(p: &Profile) -> String {
+    format!("profile {:?}", p.id)
+}
+
+/// The properties of a chain, the child's first, with those that a profile
+/// which can be active may change. A profile stands above the POM it is in,
+/// and below a child of that. What the child gives settles a name.
+fn properties(chain: &Chain<'_>) -> (HashMap<String, String>, HashMap<String, String>) {
+    let mut props: HashMap<String, String> = HashMap::new();
+    let mut doubts: HashMap<String, String> = HashMap::new();
+    for (i, (_, p)) in chain.links.iter().enumerate().rev() {
+        let other = chain.doubt(i);
+        for (k, v) in &p.properties {
+            step(1);
+            match &other {
+                Some(by) => doubts.insert(k.clone(), by.clone()),
+                None => doubts.remove(k),
+            };
+            props.insert(k.clone(), v.clone());
+        }
+        for profile in p.profiles.iter().filter(|p| p.auto) {
+            for (k, v) in &profile.properties {
+                step(1);
+                if props.get(k) != Some(v) {
+                    doubts.insert(k.clone(), by_profile(profile));
+                }
+            }
+        }
+    }
+    (props, doubts)
+}
+
+impl Effective {
+    /// What the value of `s` hangs on that can have another one, for a
+    /// declaration in the profile `of` of the POM `me`.
+    fn doubt(&self, s: &str, me: &PomModel, of: Option<usize>) -> Option<String> {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut open = vec![s.to_string()];
+        while let Some(s) = open.pop() {
+            for part in s.split("${").skip(1) {
+                step(1);
+                let Some((name, _)) = part.split_once('}') else {
+                    continue;
+                };
+                if !seen.insert(name.to_string()) {
+                    continue;
+                }
+                let own = of_profile(me, of, name);
+                let by = match own {
+                    // The profile is active, and so can be another one.
+                    Some(v) => other_profile(me, of, name, v),
+                    None => self.doubts.get(name).cloned(),
+                };
+                if let Some(by) = by {
+                    return Some(format!("{name}, by {by}"));
+                }
+                let value = own.or(self.props.get(name).map(String::as_str));
+                open.extend(value.map(str::to_string));
+            }
+        }
+        None
+    }
+
+    /// Expand `s` as it is written in the profile `of` of the POM `me`.
+    fn expand(&self, s: &str, me: &PomModel, of: Option<usize>, max: usize) -> Interp {
+        let get = |name: &str| {
+            let own = of_profile(me, of, name);
+            own.or_else(|| self.props.get(name).map(String::as_str))
+        };
+        interp_with(s, get, max)
+    }
+}
+
+/// The property `name` of the profile `of` of `me`.
+fn of_profile<'p>(me: &'p PomModel, of: Option<usize>, name: &str) -> Option<&'p str> {
+    let p = me.profiles.get(of?)?;
+    step(p.properties.len());
+    let mut own = p.properties.iter().rev();
+    own.find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+}
+
+/// Another profile than `of` that can be active and gives `name` another
+/// value than `value`.
+fn other_profile(me: &PomModel, of: Option<usize>, name: &str, value: &str) -> Option<String> {
+    let others = me.profiles.iter().enumerate();
+    let mut others = others.filter(|(i, p)| Some(*i) != of && p.auto);
+    others
+        .find(|(_, p)| {
+            step(p.properties.len());
+            p.properties.iter().any(|(k, v)| k == name && v != value)
+        })
+        .map(|(_, p)| by_profile(p))
+}
+
+/// The part of the key of `d` beside its name; `expand` gives a text its
+/// properties.
+fn variant(d: &RawDep, mut expand: impl FnMut(&str) -> String) -> String {
+    let mut of = |s: &Option<String>| s.as_deref().map(|s| expand(s.trim())).unwrap_or_default();
+    let (kind, class) = (of(&d.kind), of(&d.classifier));
+    let kind = if kind.is_empty() { "jar" } else { &kind };
+    match (kind, class.as_str()) {
+        ("jar", "") => String::new(),
+        (k, c) => format!("{k}:{c}"),
+    }
+}
 
 fn effective<'a>(
     ctx: &Ctx<'a>,
@@ -865,39 +1074,40 @@ fn effective<'a>(
     let Some(&(_, me)) = chain.links.first() else {
         return Effective {
             props: HashMap::new(),
+            doubts: HashMap::new(),
             group: None,
             artifact: None,
             version: None,
-            managed: HashMap::new(),
+            managed: BTreeMap::new(),
             corpus_parent: None,
             capped: false,
         };
     };
-    let mut props: HashMap<String, String> = HashMap::new();
-    for (_, p) in chain.links.iter().rev() {
-        for (k, v) in &p.properties {
-            props.insert(k.clone(), v.clone());
-        }
-    }
+    let (mut props, mut doubts) = properties(chain);
     let group = me.group_or_parent().map(str::to_string);
     let version = me.version_or_parent().map(str::to_string);
     let artifact = me.artifact.clone();
-    let mut builtin = |k: &str, v: &Option<String>| {
-        if let Some(v) = v {
-            for prefix in ["project.", "pom.", ""] {
-                props.insert(format!("{prefix}{k}"), v.clone());
+    let mut set = |k: String, v: &str| {
+        doubts.remove(&k);
+        props.insert(k, v.to_string());
+    };
+    for (k, v) in [
+        ("groupId", &group),
+        ("artifactId", &artifact),
+        ("version", &version),
+        ("packaging", &me.packaging),
+    ] {
+        for prefix in ["project.", "pom.", ""] {
+            if let Some(v) = v {
+                set(format!("{prefix}{k}"), v);
             }
         }
-    };
-    builtin("groupId", &group);
-    builtin("artifactId", &artifact);
-    builtin("version", &version);
-    builtin("packaging", &me.packaging);
+    }
     if let Some(pr) = &me.parent {
-        props.insert("project.parent.groupId".into(), pr.group.clone());
-        props.insert("project.parent.artifactId".into(), pr.artifact.clone());
+        set("project.parent.groupId".into(), &pr.group);
+        set("project.parent.artifactId".into(), &pr.artifact);
         if let Some(v) = &pr.version {
-            props.insert("project.parent.version".into(), v.clone());
+            set("project.parent.version".into(), v);
         }
     }
     let max = ctx.limits.max_indirection;
@@ -912,29 +1122,71 @@ fn effective<'a>(
     let version = version.map(|v| ip(&v));
 
     // Managed versions: root of the chain first, so children override.
-    let mut managed: HashMap<(String, String), String> = HashMap::new();
-    let mut imports: Vec<(String, String, Option<String>)> = Vec::new();
-    for (_, p) in chain.links.iter().rev() {
+    let mut managed: BTreeMap<ManagedKey, Managed> = BTreeMap::new();
+    // Those that only a profile gives.
+    let mut gated: HashMap<ManagedKey, Managed> = HashMap::new();
+    let mut imports: Vec<Vec<BomRef>> = Vec::new();
+    for (i, (_, p)) in chain.links.iter().enumerate().rev() {
+        let mut own = Vec::new();
+        // The entries of the POM itself, to find one that is there twice.
+        let mut here: HashSet<ManagedKey> = HashSet::new();
         for d in &p.managed {
+            step(1);
             let (Some(g), Some(a)) = (&d.group, &d.artifact) else {
                 continue;
             };
             let (g, a) = (ip(g), ip(a));
+            let profile = d.profile.and_then(|i| p.profiles.get(i));
             if d.scope.as_deref().is_some_and(|s| ip(s).trim() == "import") {
-                imports.push((g, a, d.version.as_ref().map(|v| ip(v))));
-            } else if let Some(v) = &d.version {
-                managed.insert((g, a), v.clone());
+                let by = profile.map(by_profile);
+                own.push((g, a, d.version.as_ref().map(|v| ip(v)), by));
+                continue;
+            }
+            let Some(v) = &d.version else { continue };
+            let key = (g, a, variant(d, &mut ip));
+            let new = Managed {
+                version: v.clone(),
+                doubt: profile.map(by_profile).or_else(|| chain.doubt(i)),
+            };
+            match profile {
+                None => {
+                    gated.remove(&key);
+                    let twice = !here.insert(key.clone());
+                    match managed.get_mut(&key) {
+                        Some(m) if twice && m.version != new.version => {
+                            m.doubt = Some("a second entry".into());
+                        }
+                        _ => {
+                            managed.insert(key, new);
+                        }
+                    }
+                }
+                Some(profile) => match managed.get_mut(&key) {
+                    Some(m) if m.version != *v && profile.auto => m.doubt = new.doubt,
+                    Some(_) => {}
+                    None => {
+                        gated.insert(key, new);
+                    }
+                },
             }
         }
+        // The nearest first, each in its order.
+        imports.push(own);
     }
     // Imported BOMs contribute below direct entries.
+    // What comes before a BOM and is not here can manage the same.
+    // (A parent that is not here has a note of its own.)
+    let mut before = chain.other.and_then(|i| chain.doubt(i));
     if depth < max {
-        for (g, a, v) in imports {
+        for (g, a, v, by) in imports.into_iter().rev().flatten() {
             if visited.len() >= MAX_BOM_IMPORTS {
                 capped = true;
                 break;
             }
-            if !visited.insert((g.clone(), a.clone())) {
+            // One in a profile hides no later one of the same name.
+            if by.is_some() && visited.contains(&(g.clone(), a.clone()))
+                || by.is_none() && !visited.insert((g.clone(), a.clone()))
+            {
                 continue;
             }
             let bom = match ctx.local_by_ga(&g, &a) {
@@ -944,16 +1196,47 @@ fn effective<'a>(
                     _ => None,
                 },
             };
-            if let Some((l, p)) = bom {
-                let sub = effective(ctx, &ctx.chain(l, p), depth + 1, visited);
-                capped |= sub.capped;
-                for (k, v) in sub.managed {
-                    managed.entry(k).or_insert(v);
-                }
+            let Some((l, p)) = bom else {
+                before.get_or_insert_with(|| format!("the BOM {g}:{a}"));
+                continue;
+            };
+            let sub = effective(ctx, &ctx.chain(l, p), depth + 1, visited);
+            capped |= sub.capped;
+            // Another version of it is another BOM.
+            let other = v.is_none() || v != sub.version;
+            let other = other.then(|| format!("another version of {g}:{a}"));
+            let earlier = before.clone();
+            // Which has what this one does not.
+            if before.is_none() {
+                before = other.clone();
+            }
+            for (k, m) in &sub.managed {
+                step(1);
+                let r = interp(&m.version, &sub.props, max);
+                let new = Managed {
+                    doubt: by
+                        .clone()
+                        .or_else(|| m.doubt.clone())
+                        .or_else(|| sub.doubt(&m.version, p, None))
+                        .or_else(|| other.clone())
+                        .or_else(|| earlier.clone())
+                        .or_else(|| r.unresolved.first().cloned()),
+                    version: r.value,
+                };
+                managed.entry(k.clone()).or_insert(new);
             }
         }
     } else {
         capped = true;
+    }
+    for (k, m) in gated {
+        match managed.get_mut(&k) {
+            Some(own) if own.version != m.version => own.doubt = m.doubt,
+            Some(_) => {}
+            None => {
+                managed.insert(k, m);
+            }
+        }
     }
     let corpus_parent = chain.links.iter().find_map(|(l, _)| match l {
         Loc::Corpus(r, _) => Some(r.to_string()),
@@ -961,6 +1244,7 @@ fn effective<'a>(
     });
     Effective {
         props,
+        doubts,
         group,
         artifact,
         version,
@@ -1577,25 +1861,45 @@ pub(crate) fn extract(
                         |s: &Option<String>| s.as_deref().is_some_and(|s| !s.contains("${"));
                     let exact = literal(&p.group) && literal(&p.artifact);
                     let version = match eff.version.as_deref() {
-                        Some(v) if v.contains('&') || v.contains('$') => {
+                        Some(v)
+                            if v.contains('&')
+                                || v.contains('$')
+                                || p.version_or_parent()
+                                    .is_some_and(|v| eff.doubt(v, p, None).is_some()) =>
+                        {
                             out.diag(
                                 at(f, p.line),
                                 Severity::Warn,
                                 DiagCode::UnevaluatedExpression,
                                 format!(
-                                    "publication version {v:?} is an unexpanded reference; version unknown"
+                                    "publication version {v:?} is an unexpanded reference or can be another one; version unknown"
                                 ),
                             );
                             None
                         }
                         v => v.map(str::to_string),
                     };
+                    let name = [&p.group_or_parent(), &p.artifact.as_deref()];
+                    let doubt = name
+                        .iter()
+                        .any(|s| s.is_some_and(|s| eff.doubt(s, p, None).is_some()));
+                    if doubt {
+                        out.diag(
+                            at(f, p.line),
+                            Severity::Info,
+                            DiagCode::UnevaluatedExpression,
+                            crate::model::computed_name::note(&format!(
+                                "{0}:{0}",
+                                crate::model::computed_name::ANY
+                            )),
+                        );
+                    }
                     publishes = true;
                     out.publication(Publication {
                         module,
                         coordinate: maven_coord(g, a),
                         version,
-                        confidence: if exact {
+                        confidence: if exact && !doubt {
                             Confidence::Exact
                         } else {
                             Confidence::Inferred
@@ -1626,6 +1930,77 @@ pub(crate) fn extract(
         // Dependencies, imported BOMs, build and reporting plugins and the
         // build plugins' own dependencies (`build-plugin` scope: the build's
         // tooling, not the artifact's classpath).
+        // A dependency of a parent has another name here, when it is named
+        // with a property that this POM changes. The row of the parent has
+        // the parent's.
+        let mut named = chain.links.iter().skip(1).flat_map(|(_, q)| {
+            let computed = |s: &Option<String>| s.as_deref().is_some_and(|s| s.contains("${"));
+            let of = q.deps.iter();
+            of.filter(move |d| {
+                step(1);
+                let profile = d.profile.and_then(|i| q.profiles.get(i));
+                profile.is_none_or(|p| p.auto) && (computed(&d.group) || computed(&d.artifact))
+            })
+            .map(move |d| (q, d))
+        });
+        let renamed = named.by_ref().take(MAX_RENAMED).any(|(q, d)| {
+            let theirs = |n: &str| {
+                step(q.properties.len());
+                let mut own = q.properties.iter().rev();
+                own.find(|(k, _)| k == n).map(|(_, v)| v.as_str())
+            };
+            let name = |s: &Option<String>| {
+                let s = s.as_deref().unwrap_or("");
+                let other = interp_with(s, theirs, max);
+                let own = p
+                    .profiles
+                    .iter()
+                    .any(|x| x.auto && !x.properties.is_empty());
+                s.contains("${")
+                    && (other.value != eff.expand(s, p, None, max).value
+                        || (own && eff.doubt(s, p, None).is_some()))
+            };
+            name(&d.group) || name(&d.artifact)
+        });
+        if renamed || named.next().is_some() {
+            out.diag(
+                at(f, p.line),
+                Severity::Info,
+                DiagCode::UnevaluatedExpression,
+                crate::model::not_in_full::SECTION.into(),
+            );
+        }
+
+        // What this POM declares again, by the name as it is written, also
+        // in a profile, and what they manage for their own dependencies.
+        let mut redeclared: HashMap<Written<'_>, Vec<(String, String)>> = HashMap::new();
+        for d in &p.deps {
+            step(1);
+            let by = match d.profile.and_then(|i| p.profiles.get(i)) {
+                None => Some("a second declaration".to_string()),
+                Some(x) => x.auto.then(|| by_profile(x)),
+            };
+            if let (Some(g), Some(a), Some(by)) = (&d.group, &d.artifact, by) {
+                let all = redeclared
+                    .entry((g, a, variant(d, str::to_string)))
+                    .or_default();
+                // One other version than the first is enough.
+                let version = d.version.clone().unwrap_or_default();
+                if all.len() < 2 && all.iter().all(|(v, _)| *v != version) {
+                    all.push((version, by));
+                }
+            }
+        }
+        let mut gated: HashMap<(usize, ManagedKey), &String> = HashMap::new();
+        for d in &p.managed {
+            step(1);
+            if let (Some(i), Some(g), Some(a), Some(v)) =
+                (d.profile, &d.group, &d.artifact, &d.version)
+            {
+                let name = |s: &str| eff.expand(s, p, d.profile, max).value;
+                gated.insert((i, (name(g), name(a), variant(d, name))), v);
+            }
+        }
         let mut imports = Vec::new();
         for d in &p.managed {
             let (scope, doubt) = scope_of(d, &eff.props, max);
@@ -1663,9 +2038,25 @@ pub(crate) fn extract(
                 );
                 continue;
             };
-            let g = interp(rg, &eff.props, max);
-            let a = interp(ra, &eff.props, max);
+            let of = d.profile;
+            let g = eff.expand(rg, p, of, max);
+            let a = eff.expand(ra, p, of, max);
             let raw_name = format!("{rg}:{ra}");
+            // Another package, when what names it has another value.
+            if let Some(by) = eff.doubt(rg, p, of).or_else(|| eff.doubt(ra, p, of)) {
+                out.diag(
+                    at(f, d.line),
+                    Severity::Info,
+                    DiagCode::UnevaluatedExpression,
+                    format!("{raw_name}: its name can be another one: {by}"),
+                );
+                out.diag(
+                    at(f, d.line),
+                    Severity::Info,
+                    DiagCode::UnevaluatedExpression,
+                    crate::model::not_in_full::SECTION.into(),
+                );
+            }
             let (scope, doubt) = match plugin {
                 true => (Scope::BuildPlugin, None),
                 false => scope_of(d, &eff.props, max),
@@ -1707,8 +2098,9 @@ pub(crate) fn extract(
                     )
                 };
                 let constraint = d.version.as_deref().map(|v| {
-                    let mut c = version_constraint(&interp(v, &eff.props, max).value).0;
+                    let mut c = version_constraint(&eff.expand(v, p, of, max).value).0;
                     c.raw = v.to_string();
+                    c.parsed &= eff.doubt(v, p, of).is_none();
                     c
                 });
                 let mut row = dep(
@@ -1725,16 +2117,42 @@ pub(crate) fn extract(
                 out.dependency(row);
                 continue;
             }
+            // The same dependency again replaces this one.
+            let own = (rg.as_str(), ra.as_str(), variant(d, str::to_string));
+            let again = redeclared.get(&own).filter(|_| !plugin && of.is_none());
+            let written = d.version.as_deref().unwrap_or("");
+            let again = again.and_then(|all| all.iter().find(|(v, _)| v != written));
+            let mut doubt_of = again.map(|(_, by)| by.clone());
             let (version, source) = match &d.version {
                 Some(v) => (Some(v.clone()), DepSource::Declared),
-                None if !plugin => match eff.managed.get(&(g.value.clone(), a.value.clone())) {
-                    Some(v) => (Some(v.clone()), DepSource::BomManaged),
-                    None => (None, DepSource::Declared),
-                },
+                None if !plugin => {
+                    let kind = variant(d, |s| eff.expand(s, p, of, max).value);
+                    let unknown = kind.contains("${");
+                    let key = (g.value.clone(), a.value.clone(), kind);
+                    // The profile's own entry, then that of the chain.
+                    let own = of.and_then(|i| gated.get(&(i, key.clone())));
+                    match (own, eff.managed.get(&key)) {
+                        (Some(v), _) => (Some((*v).clone()), DepSource::BomManaged),
+                        (None, Some(m)) => {
+                            doubt_of = doubt_of.or_else(|| m.doubt.clone());
+                            (Some(m.version.clone()), DepSource::BomManaged)
+                        }
+                        // One with a type or classifier that is not known.
+                        (None, None) if unknown => {
+                            let (g, a, _) = key;
+                            let first = (g.clone(), a.clone(), String::new());
+                            let any = eff.managed.range(first..).next();
+                            let any = any.filter(|(k, _)| k.0 == g && k.1 == a);
+                            doubt_of = Some("its classifier".into());
+                            (any.map(|(_, m)| m.version.clone()), DepSource::BomManaged)
+                        }
+                        (None, None) => (None, DepSource::Declared),
+                    }
+                }
                 None => (None, DepSource::Declared),
             };
             let constraint = version.map(|v| {
-                let iv = interp(&v, &eff.props, max);
+                let iv = eff.expand(&v, p, of, max);
                 if iv.capped {
                     out.diag(
                         at(f, d.line),
@@ -1744,8 +2162,13 @@ pub(crate) fn extract(
                     );
                 }
                 let (mut c, reason) = version_constraint(&iv.value);
-                if let Some(reason) = reason {
+                if reason.is_some() {
                     c.raw = v.clone();
+                }
+                let by = doubt_of.or_else(|| eff.doubt(&v, p, of));
+                let other = by.map(|by| format!("version can be another one: {by}"));
+                if let Some(reason) = reason.or(other) {
+                    c.parsed = false;
                     out.diag(
                         at(f, d.line),
                         Severity::Info,
@@ -2196,5 +2619,400 @@ mod tests {
             let form = out.dependencies[0].published.as_ref().map(|p| p.form);
             assert_eq!(form, Some(want), "{more}");
         }
+    }
+
+    const LEFT: &str = "<groupId>x</groupId><artifactId>left</artifactId>";
+
+    fn dep_of(rest: &str) -> String {
+        format!("<dependency>{LEFT}{rest}</dependency>\n")
+    }
+
+    fn deps_of(all: &str) -> String {
+        format!("<dependencies>\n{all}</dependencies>\n")
+    }
+
+    fn manages(all: &str) -> String {
+        format!(
+            "<dependencyManagement>{}</dependencyManagement>\n",
+            deps_of(all)
+        )
+    }
+
+    const ON: &str = "<activation><jdk>[17,)</jdk></activation>";
+
+    fn profile(id: &str, body: &str) -> String {
+        format!("<profile><id>{id}</id>{body}</profile>\n")
+    }
+
+    fn profiles(all: &str) -> String {
+        format!("<profiles>{all}</profiles>\n")
+    }
+
+    /// The versions of `x:left` in the POM `app`, each with whether it is
+    /// certain. `more`: other files of the repository.
+    fn versions(app: &str, more: &[(&str, &str)]) -> Vec<(Option<String>, bool)> {
+        let app = format!("<project><modelVersion>4.0.0</modelVersion>{app}</project>");
+        let mut files = vec![("app/pom.xml", app.as_str())];
+        files.extend(more);
+        let out = read(&files);
+        let rows = out
+            .dependencies
+            .iter()
+            .filter(|d| d.provenance.path == "app/pom.xml" && d.coordinate.name == "x:left");
+        rows.map(|d| {
+            let c = d.constraint.as_ref();
+            (c.map(|c| c.raw.clone()), c.is_none_or(|c| c.parsed))
+        })
+        .collect()
+    }
+
+    fn one(v: &str, certain: bool) -> Vec<(Option<String>, bool)> {
+        vec![(Some(v.to_string()), certain)]
+    }
+
+    const ME: &str = "<groupId>g</groupId><artifactId>app</artifactId><version>1</version>\n";
+    const V1: &str = "<properties><v>1</v></properties>\n";
+    const V2: &str = "<properties><v>2</v></properties>\n";
+
+    /// A profile that can be active without `-P` can change what a version
+    /// is made with.
+    #[test]
+    fn a_version_that_a_profile_can_change_is_not_certain() {
+        let uses = deps_of(&dep_of("<version>${v}</version>"));
+        let run = |rest: &str| versions(&format!("{ME}{V1}{uses}{rest}"), &[]);
+        assert_eq!(run(""), one("1", true));
+        for on in [
+            ON,
+            "<activation><activeByDefault>true</activeByDefault></activation>",
+            "<activation><property><name>!x</name></property></activation>",
+        ] {
+            assert_eq!(
+                run(&profiles(&profile("p", &format!("{on}{V2}")))),
+                one("1", false)
+            );
+            // The same value, and another name.
+            assert_eq!(
+                run(&profiles(&profile("p", &format!("{on}{V1}")))),
+                one("1", true)
+            );
+            let other = format!("{on}<properties><w>2</w></properties>");
+            assert_eq!(run(&profiles(&profile("p", &other))), one("1", true));
+        }
+        for off in [
+            "",
+            "<activation><activeByDefault>false</activeByDefault></activation>",
+        ] {
+            assert_eq!(
+                run(&profiles(&profile("p", &format!("{off}{V2}")))),
+                one("1", true)
+            );
+        }
+        // Behind another property.
+        let app = format!(
+            "{ME}<properties><v>${{w}}</v><w>1</w></properties>{uses}{}",
+            profiles(&profile(
+                "p",
+                &format!("{ON}<properties><w>2</w></properties>")
+            ))
+        );
+        assert_eq!(versions(&app, &[]), one("1", false));
+        // The version of the project itself is no property.
+        let app = format!(
+            "{ME}{}{}",
+            deps_of(&dep_of("<version>${project.version}</version>")),
+            profiles(&profile(
+                "p",
+                &format!("{ON}<properties><version>2</version></properties>")
+            ))
+        );
+        assert_eq!(versions(&app, &[]), one("1", true));
+    }
+
+    /// A dependency of a profile has the properties of that profile.
+    #[test]
+    fn a_dependency_of_a_profile_has_its_values() {
+        let uses = deps_of(&dep_of("<version>${v}</version>"));
+        let run = |all: &str| versions(&format!("{ME}{V1}{}", profiles(all)), &[]);
+        let own = profile("p", &format!("{V2}{uses}"));
+        assert_eq!(run(&own), one("2", true));
+        assert_eq!(
+            run(&profile("p", &format!("{ON}{V2}{uses}"))),
+            one("2", true)
+        );
+        assert_eq!(run(&profile("p", &uses)), one("1", true));
+        // Another profile can be active with it.
+        let q = |v: &str| profile("q", &format!("{ON}<properties><v>{v}</v></properties>"));
+        assert_eq!(run(&format!("{own}{}", q("3"))), one("2", false));
+        assert_eq!(run(&format!("{own}{}", q("2"))), one("2", true));
+        assert_eq!(
+            run(&format!("{}{}", profile("p", &uses), q("3"))),
+            one("1", false)
+        );
+        // What it manages is for it alone.
+        let body = format!(
+            "{V2}{}{}",
+            manages(&dep_of("<version>${v}</version>")),
+            deps_of(&dep_of(""))
+        );
+        assert_eq!(run(&profile("p", &body)), one("2", true));
+    }
+
+    /// The parent's profiles stand below what the child itself has.
+    #[test]
+    fn a_profile_of_a_parent_counts_up_to_the_child() {
+        let parent = |rest: &str| {
+            format!(
+                "<project><groupId>g</groupId><artifactId>p</artifactId><version>1</version>\n{rest}</project>"
+            )
+        };
+        let me = "<parent><groupId>g</groupId><artifactId>p</artifactId><version>1</version></parent>\n<artifactId>app</artifactId>\n";
+        let uses = deps_of(&dep_of("<version>${v}</version>"));
+        let gate = profiles(&profile("p", &format!("{ON}{V2}")));
+        let p = parent(&format!("{V1}{gate}"));
+        let run = |app: &str, p: &str| versions(&format!("{me}{app}"), &[("pom.xml", p)]);
+        assert_eq!(run(&uses, &p), one("1", false));
+        assert_eq!(run(&uses, &parent(V1)), one("1", true));
+        let own = format!("<properties><v>3</v></properties>\n{uses}");
+        assert_eq!(run(&own, &p), one("3", true));
+        // A parent of another version is another POM.
+        let other = parent(V1).replace("<version>1</version>", "<version>7</version>");
+        assert_eq!(run(&uses, &other), one("1", false));
+        assert_eq!(run(&own, &other), one("3", true));
+        let managed = other.replace(V1, &manages(&dep_of("<version>1</version>")));
+        assert_eq!(run(&deps_of(&dep_of("")), &managed), one("1", false));
+        // The same version, behind a property.
+        let same = parent("<properties><v>1</v><r>1</r></properties>").replacen(
+            "<version>1</version>",
+            "<version>${r}</version>",
+            1,
+        );
+        assert_eq!(run(&uses, &same), one("1", true));
+    }
+
+    /// What manages a dependency: the nearest entry of its name, type and
+    /// classifier, then the BOMs in their order.
+    #[test]
+    fn a_managed_version_is_that_of_the_same_entry() {
+        let managed = |all: &str| {
+            let app = format!("{ME}{V1}{}{}", manages(all), deps_of(&dep_of("")));
+            versions(&app, &[])
+        };
+        let v = |v: &str, kind: &str| dep_of(&format!("<version>{v}</version>{kind}"));
+        const TEST: &str = "<type>test-jar</type>";
+        const CLASS: &str = "<classifier>c</classifier>";
+        assert_eq!(managed(&v("1", "")), one("1", true));
+        assert_eq!(managed(&v("1", "<type>jar</type>")), one("1", true));
+        assert_eq!(
+            managed(&format!("{}{}", v("1", ""), v("2", TEST))),
+            one("1", true)
+        );
+        assert_eq!(
+            managed(&format!("{}{}", v("1", ""), v("2", CLASS))),
+            one("1", true)
+        );
+        assert_eq!(managed(&v("2", TEST)), [(None, true)]);
+        assert_eq!(
+            managed(&format!("{}{}", v("1", ""), v("2", ""))),
+            one("1", false)
+        );
+        assert_eq!(
+            managed(&format!("{}{}", v("1", ""), v("1", ""))),
+            one("1", true)
+        );
+        // A classifier behind a property, and one that is not known.
+        let class = |c: &str| {
+            let one = dep_of(&format!("<version>1</version><classifier>{c}</classifier>"));
+            let app = format!(
+                "{ME}<properties><c>a</c></properties>{}{}",
+                manages(&one),
+                deps_of(&dep_of("<classifier>${c}</classifier>"))
+            );
+            versions(&app, &[])
+        };
+        assert_eq!(class("a"), one("1", true));
+        assert_eq!(class("${c}"), one("1", true));
+        assert_eq!(class("b"), [(None, true)]);
+        let app = format!(
+            "{ME}{}{}",
+            manages(&v("1", CLASS)),
+            deps_of(&dep_of("<classifier>${none}</classifier>"))
+        );
+        assert_eq!(versions(&app, &[]), one("1", false));
+        // An entry of a profile.
+        let run = |own: &str, gate: &str| {
+            let app = format!(
+                "{ME}{own}{}{}",
+                deps_of(&dep_of("")),
+                profiles(&profile("p", gate))
+            );
+            versions(&app, &[])
+        };
+        let gate = manages(&v("2", ""));
+        let on = format!("{ON}{gate}");
+        assert_eq!(run(&manages(&v("1", "")), &on), one("1", false));
+        assert_eq!(run(&manages(&v("1", "")), &gate), one("1", true));
+        assert_eq!(run(&manages(&v("2", "")), &on), one("2", true));
+        assert_eq!(run("", &on), one("2", false));
+        // A dependency that is there again.
+        let twice =
+            |a: &str, b: &str| versions(&format!("{ME}{}", deps_of(&format!("{a}{b}"))), &[]);
+        let sure = |rows: Vec<(Option<String>, bool)>| rows.iter().all(|r| r.1);
+        assert!(!sure(twice(&v("1", ""), &v("2", ""))));
+        assert!(sure(twice(&v("1", ""), &v("2", TEST))));
+        let again = |on: &str, b: &str| {
+            let gate = profile("p", &format!("{on}{}", deps_of(b)));
+            let app = format!("{ME}{}{}", deps_of(&v("1", "")), profiles(&gate));
+            versions(&app, &[])[0].clone()
+        };
+        assert_eq!(again(ON, &v("2", "")), (Some("1".into()), false));
+        assert_eq!(again(ON, &v("1", "")), (Some("1".into()), true));
+        assert_eq!(again("", &v("2", "")), (Some("1".into()), true));
+        // Two versions on one line are two rows.
+        let line = format!("{}{}", v("1", ""), v("2", "")).replace('\n', "");
+        assert_eq!(versions(&format!("{ME}{}", deps_of(&line)), &[]).len(), 2);
+    }
+
+    /// A BOM is read with its own properties, the nearest and first one
+    /// first, and one that is not here can hold anything.
+    #[test]
+    fn a_bom_has_its_own_properties_and_its_place() {
+        let bom = |name: &str, rest: &str| {
+            format!(
+                "<project><groupId>g</groupId><artifactId>{name}</artifactId><version>1</version>\n{rest}</project>"
+            )
+        };
+        let import = |name: &str, v: &str| {
+            format!(
+                "<dependency><groupId>g</groupId><artifactId>{name}</artifactId><version>{v}</version><type>pom</type><scope>import</scope></dependency>\n"
+            )
+        };
+        let entry = dep_of("<version>${v}</version>");
+        let one_bom = bom("a", &format!("{V1}{}", manages(&entry)));
+        let two = bom("b", &format!("{V2}{}", manages(&entry)));
+        let none = bom("b", "");
+        let all =
+            |app: &str, a: &str, b: &str| versions(app, &[("a/pom.xml", a), ("b/pom.xml", b)]);
+        let app = |imports: &str| {
+            let own = "<properties><v>9</v></properties>\n";
+            format!("{ME}{own}{}{}", manages(imports), deps_of(&dep_of("")))
+        };
+        let (a, b) = (import("a", "1"), import("b", "1"));
+        assert_eq!(all(&app(&a), &one_bom, &two), one("1", true));
+        assert_eq!(
+            all(&app(&format!("{a}{b}")), &one_bom, &two),
+            one("1", true)
+        );
+        assert_eq!(
+            all(&app(&format!("{b}{a}")), &one_bom, &two),
+            one("2", true)
+        );
+        assert_eq!(
+            all(&app(&format!("{b}{a}")), &one_bom, &none),
+            one("1", true)
+        );
+        // A property of the BOM that its profile can change, or that it
+        // does not have.
+        let gate = profiles(&profile("p", &format!("{ON}{V2}")));
+        let gated = one_bom.replace("</project>", &format!("{gate}</project>"));
+        assert_eq!(all(&app(&a), &gated, &two), one("1", false));
+        assert!(!all(&app(&a), &one_bom.replace(V1, ""), &two)[0].1);
+        // One that is not here, or not in this version, before it.
+        let gone = import("gone", "1");
+        assert_eq!(
+            all(&app(&format!("{gone}{a}")), &one_bom, &two),
+            one("1", false)
+        );
+        assert_eq!(
+            all(&app(&format!("{a}{gone}")), &one_bom, &two),
+            one("1", true)
+        );
+        assert_eq!(
+            all(&app(&import("a", "2")), &one_bom, &two),
+            one("1", false)
+        );
+        let later = format!("{}{a}", import("b", "2"));
+        assert_eq!(all(&app(&later), &one_bom, &none), one("1", false));
+        // One that only a profile imports.
+        let gate = profiles(&profile("p", &format!("{ON}{}", manages(&a))));
+        let own = format!("{ME}{}{gate}", deps_of(&dep_of("")));
+        assert_eq!(all(&own, &one_bom, &two), one("1", false));
+        // The child's comes before the parent's.
+        let parent = bom("p", &manages(&b));
+        let app = format!(
+            "<parent><groupId>g</groupId><artifactId>p</artifactId><version>1</version></parent>\n<artifactId>app</artifactId>\n{}{}",
+            manages(&a),
+            deps_of(&dep_of(""))
+        );
+        let more = [
+            ("pom.xml", parent.as_str()),
+            ("a/pom.xml", &one_bom),
+            ("b/pom.xml", &two),
+        ];
+        assert_eq!(versions(&app, &more), one("1", true));
+    }
+
+    /// A name that a profile can change, and one that a child does.
+    #[test]
+    fn a_name_that_can_be_another_is_noted() {
+        let notes = |files: &[(&str, &str)], path: &str| {
+            let out = read(files);
+            let of = out.diagnostics.iter().filter(|d| {
+                d.provenance.path == path && d.message == crate::model::not_in_full::SECTION
+            });
+            of.count()
+        };
+        let named = "<dependency><groupId>x</groupId><artifactId>left_${v}</artifactId><version>1</version></dependency>\n";
+        let app = |rest: &str| format!("<project>{ME}{V1}{}{rest}</project>", deps_of(named));
+        let gate = |on: &str| profiles(&profile("p", &format!("{on}{V2}")));
+        assert_eq!(notes(&[("pom.xml", &app(""))], "pom.xml"), 0);
+        assert_eq!(notes(&[("pom.xml", &app(&gate("")))], "pom.xml"), 0);
+        assert_eq!(notes(&[("pom.xml", &app(&gate(ON)))], "pom.xml"), 1);
+        // The dependency of a parent has the child's values.
+        let child = |rest: &str| {
+            format!(
+                "<project><parent><groupId>g</groupId><artifactId>app</artifactId><version>1</version></parent>\n<artifactId>c</artifactId>{rest}</project>"
+            )
+        };
+        let of = |parent: &str, rest: &str| {
+            let files = [("pom.xml", parent), ("c/pom.xml", &child(rest))];
+            notes(&files, "c/pom.xml")
+        };
+        assert_eq!(of(&app(""), ""), 0);
+        assert_eq!(of(&app(""), V1), 0);
+        assert_eq!(of(&app(""), V2), 1);
+        assert_eq!(of(&app(""), &gate(ON)), 1);
+        assert_eq!(of(&app(""), &gate("")), 0);
+        let plain = app("").replace("left_${v}", "left");
+        assert_eq!(of(&plain, V2), 0);
+        let in_profile = |on: &str| {
+            let gate = profiles(&profile("q", &format!("{on}{}", deps_of(named))));
+            format!("<project>{ME}{V1}{gate}</project>")
+        };
+        assert_eq!(of(&in_profile(ON), V2), 1);
+        assert_eq!(of(&in_profile(""), V2), 0);
+        let many = |n: usize| app("").replace(named, &named.repeat(n));
+        assert_eq!(of(&many(MAX_RENAMED), ""), 0);
+        assert_eq!(of(&many(MAX_RENAMED + 1), ""), 1);
+    }
+
+    /// What a module publishes under a value that can be another.
+    #[test]
+    fn a_publication_with_such_a_value_says_so() {
+        let run = |name: &str, version: &str| {
+            let gate = profiles(&profile("p", &format!("{ON}{V2}")));
+            let pom = format!(
+                "<project><groupId>g</groupId><artifactId>{name}</artifactId><version>{version}</version>\n{V1}{gate}</project>"
+            );
+            let out = read(&[("pom.xml", &pom)]);
+            let named = out
+                .diagnostics
+                .iter()
+                .any(|d| d.message.starts_with(crate::model::computed_name::PREFIX));
+            let p = out.publications[0].clone();
+            (p.coordinate.name, p.version, named)
+        };
+        assert_eq!(run("a", "1"), ("g:a".into(), Some("1".into()), false));
+        assert_eq!(run("a", "${v}"), ("g:a".into(), None, false));
+        assert_eq!(run("a_${v}", "1"), ("g:a_1".into(), Some("1".into()), true));
     }
 }

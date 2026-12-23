@@ -8,7 +8,7 @@
 //!   `external_property` (it may come from `-D` or `settings.xml`). Every
 //!   substitution is a `property` hop.
 //! - **Parent chain**: inside the snapshot first (`relativePath`, then a
-//!   unique `group:artifact`), then in the corpus at the **exact** parent
+//!   unique `group:artifact`), unless it has another version there, then in the corpus at the **exact** parent
 //!   version. Each link is a source.
 //! - **dependencyManagement**: the POM's own entries, then the parent chain
 //!   nearest first, then imported BOMs, each BOM recursively (its own
@@ -28,8 +28,12 @@
 //!   an ancestor's) adds a `profile:<id>` fact; when that profile may be
 //!   active without `-P` (`<activation>` with activeByDefault=true or any
 //!   condition) the default value is `unresolved(profile_dependent <id>)`.
-//!   Profiles of parents and BOMs are not applied; their sources carry the
-//!   note `profiles_ignored`.
+//!   The same holds for a value, a managed version and an inherited
+//!   dependency that such a profile of a parent or a BOM can change, and for
+//!   an entry that a profile declares again. What else the profiles of
+//!   parents and BOMs add is not applied; their sources carry the note
+//!   `profiles_ignored`. An entry that a section has twice, with two
+//!   versions, is `unresolved(declared_twice)`.
 //! - **Management key**: `groupId:artifactId` plus a non-default `type` /
 //!   `classifier` (a `test-jar` entry never manages the jar); such a managed
 //!   fact's condition names the variant (`type:test-jar`).
@@ -49,7 +53,7 @@ use super::{
     MAX_SOURCES_TOTAL, MAX_WORLDS, ModuleFacts, PUBLISHER_CAP, Publisher, Role, Slot, Source,
     SourceKind, ValueKind,
 };
-use crate::jvm::{join, maven_scope, version_constraint, xml};
+use crate::jvm::{can_be_active, join, maven_scope, version_constraint, xml};
 use crate::model::{Ecosystem, Scope, SnapshotId};
 use crate::parser::{Limits, SourceFile, basename, dirname};
 
@@ -86,6 +90,12 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// `groupId:artifactId` as they are written.
+    fn raw_name(&self) -> String {
+        let of = |s: &Option<String>| s.as_deref().map(str::trim).unwrap_or("").to_string();
+        format!("{}:{}", of(&self.group), of(&self.artifact))
+    }
+
     /// The non-default part of Maven's management key
     /// (`groupId:artifactId:type[:classifier]`): empty for a plain jar.
     fn variant(&self) -> String {
@@ -136,6 +146,16 @@ pub struct Section {
 }
 
 impl Section {
+    /// Its entries, by where they stand.
+    fn entries(&self) -> [(At, &Vec<Entry>); 4] {
+        [
+            (At::Managed, &self.managed),
+            (At::PluginManaged, &self.plugin_managed),
+            (At::Dependency, &self.deps),
+            (At::Plugin, &self.plugins),
+        ]
+    }
+
     fn is_empty(&self) -> bool {
         self.properties.is_empty()
             && self.managed.is_empty()
@@ -183,6 +203,87 @@ pub struct Pom {
     pub main: Section,
     /// `<profiles>`: id, line, section.
     pub profiles: Vec<(String, u32, Section)>,
+    /// What those that can be active without `-P` give.
+    auto: Auto,
+}
+
+/// What the profiles of a POM give that can be active without `-P`: the id of
+/// the profile and the value, as it is written.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Auto {
+    /// By property.
+    properties: HashMap<String, Vec<(String, String)>>,
+    /// By place (see [`At`]), name and variant of an entry.
+    entries: HashMap<EntryKey, Vec<(String, Option<String>)>>,
+    /// The entries that the main section has more than once, with other
+    /// versions.
+    twice: HashSet<EntryKey>,
+}
+
+/// The place, the name and the variant of an entry.
+type EntryKey = (At, String, String);
+
+/// Where an entry of a POM stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum At {
+    Managed,
+    PluginManaged,
+    Dependency,
+    Plugin,
+}
+
+impl Auto {
+    fn of(p: &Pom) -> Self {
+        let mut out = Auto::default();
+        let mut seen: HashMap<EntryKey, &Option<String>> = HashMap::new();
+        for (at, list) in p.main.entries() {
+            for e in list {
+                let key = (at, e.raw_name(), e.variant());
+                if *seen.entry(key.clone()).or_insert(&e.version) != &e.version {
+                    out.twice.insert(key);
+                }
+            }
+        }
+        for (id, _, s) in p.profiles.iter().filter(|(_, _, s)| s.activation) {
+            for (k, v, _) in &s.properties {
+                let all = out.properties.entry(k.clone()).or_default();
+                all.push((id.clone(), v.clone()));
+            }
+            for (at, list) in s.entries() {
+                for e in list {
+                    let all = out
+                        .entries
+                        .entry((at, e.raw_name(), e.variant()))
+                        .or_default();
+                    all.push((id.clone(), e.version.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// The profile that gives the property `name` another value than `v`.
+    fn property(&self, name: &str, v: &str) -> Option<&str> {
+        let all = self.properties.get(name)?;
+        all.iter().find(|(_, x)| x != v).map(|(id, _)| id.as_str())
+    }
+
+    /// Why the entry `e` of the main section is not the only one: a profile
+    /// has it with another version, or the section itself.
+    fn entry(&self, at: At, e: &Entry) -> Option<String> {
+        let key = (at, e.raw_name(), e.variant());
+        if self.twice.contains(&key) {
+            return Some("declared_twice".into());
+        }
+        self.profile_of(at, e)
+    }
+
+    /// The same for the profiles alone.
+    fn profile_of(&self, at: At, e: &Entry) -> Option<String> {
+        let mut all = self.entries.get(&(at, e.raw_name(), e.variant()))?.iter();
+        let other = all.find(|(_, v)| *v != e.version);
+        other.map(|(id, _)| by_profile(id))
+    }
 }
 
 impl Pom {
@@ -302,14 +403,11 @@ pub fn parse_pom(path: &str, blob_oid: &str, text: &str, limits: &Limits) -> Opt
         for pr in profiles.children_named("profile") {
             let id = pr.text_of("id").unwrap_or("").to_string();
             let mut sec = section(pr);
-            sec.activation = pr.child("activation").is_some_and(|a| {
-                a.children.iter().any(|c| {
-                    c.name != "activeByDefault" || c.text.trim().eq_ignore_ascii_case("true")
-                })
-            });
+            sec.activation = pr.child("activation").is_some_and(can_be_active);
             p.profiles.push((id, pr.line, sec));
         }
     }
+    p.auto = Auto::of(&p);
     Some(p)
 }
 
@@ -475,7 +573,9 @@ impl<'a> MavenCorpus<'a> {
             if let Some(t) = target {
                 if let Some(pi) = s.poms.iter().position(|q| q.path == t) {
                     let q = s.poms.get(pi)?;
-                    if self.raw_ga(q) == Some((pr.group.clone(), pr.artifact.clone())) {
+                    if self.raw_ga(q) == Some((pr.group.clone(), pr.artifact.clone()))
+                        && self.is_version(q, pr)
+                    {
                         return Some((r.0, pi));
                     }
                 }
@@ -486,13 +586,31 @@ impl<'a> MavenCorpus<'a> {
             .iter()
             .enumerate()
             .filter(|(i, q)| {
-                *i != r.1 && self.raw_ga(q) == Some((pr.group.clone(), pr.artifact.clone()))
+                *i != r.1
+                    && self.raw_ga(q) == Some((pr.group.clone(), pr.artifact.clone()))
+                    && self.is_version(q, pr)
             })
             .map(|(i, _)| i)
             .collect();
         match hits.as_slice() {
             [one] => Some((r.0, *one)),
             _ => None,
+        }
+    }
+
+    /// Whether `q` has the version that the reference `pr` names, as far as
+    /// both say it: Maven looks for another version elsewhere.
+    fn is_version(&self, q: &Pom, pr: &Parent) -> bool {
+        let props: HashMap<&str, &str> = q
+            .main
+            .properties
+            .iter()
+            .map(|(k, v, _)| (k.as_str(), v.as_str()))
+            .collect();
+        let of = |v: Option<&str>| simple_interp(v?, &props, self.limits.max_indirection);
+        match (of(pr.version.as_deref()), of(q.version_or_parent())) {
+            (Some(want), Some(has)) => want == has || want.contains(['[', '(']),
+            _ => true,
         }
     }
 
@@ -726,6 +844,8 @@ struct Interped {
     missing: Vec<String>,
     /// The lookup fell through into an unknown source (its seq).
     blocked: Option<u32>,
+    /// The profile of a POM that was looked at which can give another value.
+    dependent: Option<String>,
     capped: bool,
 }
 
@@ -1404,6 +1524,10 @@ impl Builder<'_, '_> {
                 Cite::new(&start_snap.snapshot, &me.path, Some(*line), &me.blob_oid),
                 format!("{name}={v}"),
             ));
+            // Another profile can be active too.
+            if out.dependent.is_none() {
+                out.dependent = me.auto.property(name, v).map(str::to_string);
+            }
             return Some(v.clone());
         }
         // The chain, child first.
@@ -1414,7 +1538,15 @@ impl Builder<'_, '_> {
             let Some(p) = self.c.pom(link.pom) else {
                 continue;
             };
-            if let Some((_, v, line)) = p.main.properties.iter().rev().find(|(k, _, _)| k == name) {
+            let own = p.main.properties.iter().rev().find(|(k, _, _)| k == name);
+            // A profile of this POM stands above the value that it has.
+            let value = own.map_or("", |(_, v, _)| v.as_str());
+            if out.dependent.is_none()
+                && let Some(id) = p.auto.property(name, value)
+            {
+                out.dependent = Some(id.to_string());
+            }
+            if let Some((_, v, line)) = own {
                 if let Some(c) = self.cite(link.pom, Some(*line)) {
                     out.hops
                         .push(Hop::noted("property", c, format!("{name}={v}")));
@@ -1480,6 +1612,8 @@ impl Builder<'_, '_> {
                         .join(", ")
                 )),
             )
+        } else if let Some(id) = &vi.dependent {
+            (None, ValueKind::Unresolved, Some(by_profile(id)))
         } else {
             classify(&vi.value)
         };
@@ -1578,8 +1712,65 @@ impl Builder<'_, '_> {
                     // of its own).
                     let profs: &[(String, Vec<Prop>, bool)] =
                         if unit.is_module { &mprofiles } else { &[] };
+                    // What only a profile manages, which can be active, comes
+                    // before the entries of a POM further up and of a BOM.
+                    let main: HashSet<EntryKey> = p
+                        .auto
+                        .entries
+                        .keys()
+                        .next()
+                        .into_iter()
+                        .flat_map(|_| {
+                            let own = p.main.managed.iter().map(|e| (At::Managed, e));
+                            let plugins = p.main.plugin_managed.iter();
+                            own.chain(plugins.map(|e| (At::PluginManaged, e)))
+                        })
+                        .map(|(at, e)| (at, e.raw_name(), e.variant()))
+                        .collect();
+                    for (id, _, sec) in p.profiles.iter().filter(|(_, _, s)| s.activation) {
+                        let own = sec.managed.iter().map(|e| (At::Managed, e));
+                        let plugins = sec.plugin_managed.iter();
+                        for (at, e) in own.chain(plugins.map(|e| (At::PluginManaged, e))) {
+                            let plugin = at == At::PluginManaged;
+                            if e.version.is_none()
+                                || main.contains(&(at, e.raw_name(), e.variant()))
+                            {
+                                continue;
+                            }
+                            let extra: &[Prop] = &sec.properties;
+                            let scope = match plugin {
+                                true => Scope::BuildPlugin,
+                                false => self.scope_of(e, path, d, unit, extra, &own_l),
+                            };
+                            let name = self.name_of(e, path, d, unit, extra, &own_l);
+                            let Some((name, true)) = name.filter(|_| scope != Scope::Import) else {
+                                continue;
+                            };
+                            let Some(cite) = self.cite(link.pom, Some(e.line)) else {
+                                continue;
+                            };
+                            let mut hops = unit.import_hops.clone();
+                            hops.extend(link.path_hops.iter().cloned());
+                            hops.push(Hop::new("managed_entry", cite));
+                            let mut cands = unresolved_name(rank, tie, hops);
+                            depends(&mut cands, &by_profile(id));
+                            for c in &mut cands {
+                                c.scope = Some(scope);
+                            }
+                            let variant = if plugin { String::new() } else { e.variant() };
+                            managed
+                                .entry((plugin, name, variant, None))
+                                .or_insert((scope, Vec::new()))
+                                .1
+                                .extend(cands);
+                        }
+                    }
                     for (cond, sec, extra) in sections {
                         let profs = if cond.is_none() { profs } else { &[] };
+                        // What a profile that can be active has in the place
+                        // of an entry of the main section.
+                        let gated =
+                            |at: At, e: &Entry| p.auto.entry(at, e).filter(|_| cond.is_none());
                         for (plugin, list) in [(false, &sec.managed), (true, &sec.plugin_managed)] {
                             for e in list {
                                 let scope = match plugin {
@@ -1615,10 +1806,18 @@ impl Builder<'_, '_> {
                                     ),
                                     (None, true) => continue,
                                 };
+                                let mut cands = cands;
+                                let at = if plugin {
+                                    At::PluginManaged
+                                } else {
+                                    At::Managed
+                                };
+                                if let Some(why) = gated(at, e).filter(|_| name_ok) {
+                                    depends(&mut cands, &why);
+                                }
                                 let variant = if plugin { String::new() } else { e.variant() };
                                 // Each entry's own scope: a hidden one's must
                                 // never become the fact's.
-                                let mut cands = cands;
                                 let mut overrides = overrides;
                                 for c in cands
                                     .iter_mut()
@@ -1692,6 +1891,22 @@ impl Builder<'_, '_> {
                                     ),
                                     (None, true) => (Vec::new(), Vec::new()),
                                 };
+                                let mut cands = cands;
+                                let kind = if plugin { At::Plugin } else { At::Dependency };
+                                // A profile nearer to the module replaces
+                                // what it inherits.
+                                let nearer = || {
+                                    let above = path.links.iter().take(d);
+                                    let mut above = above.filter_map(|l| self.c.pom(l.pom));
+                                    above.find_map(|q| q.auto.profile_of(kind, e))
+                                };
+                                let why = gated(kind, e).or_else(nearer);
+                                if let Some(why) = why.filter(|_| name_ok && !tool) {
+                                    if cands.is_empty() {
+                                        cands = unresolved_name(r0, t0, Vec::new());
+                                    }
+                                    depends(&mut cands, &why);
+                                }
                                 let mut notes = Vec::new();
                                 if plugin {
                                     notes.push("plugin".to_string());
@@ -1953,13 +2168,7 @@ impl Builder<'_, '_> {
             }
         }
         if let Some(id) = dependent {
-            for c in &mut base {
-                if c.reason.is_none() || c.value.is_some() {
-                    c.value = None;
-                    c.kind = ValueKind::Unresolved;
-                    c.reason = Some(format!("profile_dependent {id}"));
-                }
-            }
+            depends(&mut base, &by_profile(id));
         }
         (base, overrides)
     }
@@ -1997,6 +2206,9 @@ impl Builder<'_, '_> {
             && ai.missing.is_empty()
             && !gi.capped
             && !ai.capped
+            // The name that a profile can change is not known either.
+            && gi.dependent.is_none()
+            && ai.dependent.is_none()
             && xml::entity_at(&gi.value).is_none()
             && xml::entity_at(&ai.value).is_none()
             && gi
@@ -2058,6 +2270,9 @@ fn under_of(u: &[(u32, u32)]) -> Option<(u32, u32)> {
     u.iter().max_by_key(|(s, _)| *s).copied()
 }
 
+/// Why a coordinate that is not known has no value.
+const UNNAMED: &str = "coordinate_needs_evaluation";
+
 fn unresolved_name(rank: u32, tie: u32, hops: Vec<Hop>) -> Vec<Candidate> {
     [Slot::Build, Slot::Declared]
         .into_iter()
@@ -2068,12 +2283,30 @@ fn unresolved_name(rank: u32, tie: u32, hops: Vec<Hop>) -> Vec<Candidate> {
             value: None,
             kind: ValueKind::Unresolved,
             source: "declared".into(),
-            reason: Some("coordinate_needs_evaluation".into()),
+            reason: Some(UNNAMED.into()),
             hops: hops.clone(),
             needs: Vec::new(),
             scope: None,
         })
         .collect()
+}
+
+/// The reason of a value that the profile `id` can change.
+fn by_profile(id: &str) -> String {
+    format!("profile_dependent {id}")
+}
+
+/// Say of the candidates `cands` that they can have another value, for
+/// `reason`.
+fn depends(cands: &mut [Candidate], reason: &str) {
+    for c in cands {
+        let unnamed = c.reason.as_deref() == Some(UNNAMED);
+        if c.reason.is_none() || c.value.is_some() || unnamed {
+            c.value = None;
+            c.kind = ValueKind::Unresolved;
+            c.reason = Some(reason.to_string());
+        }
+    }
 }
 
 /// Kind of a fully expanded Maven version.

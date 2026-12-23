@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub use maven::{ParentRef, PomIndex, PomModel, RawDep, parse_pom};
-pub(crate) use maven::{build_classpath, maven_scope};
+pub(crate) use maven::{build_classpath, can_be_active, maven_scope};
 
 use crate::model::{
     Constraint, Coordinate, DepSource, Dependency, DiagCode, Diagnostic, Ecosystem, Module,
@@ -335,7 +335,15 @@ impl<'l> Out<'l> {
     /// `platform()` import and a plain dependency, or at several versions
     /// keeps a row (and its citation) each.
     pub fn finish(mut self) -> ParseOutput {
-        type Key = (ModuleIdx, Coordinate, DepSource, Scope, String, Option<u32>);
+        type Place = (String, Option<u32>);
+        type Key = (
+            ModuleIdx,
+            Coordinate,
+            DepSource,
+            Scope,
+            Option<String>,
+            Place,
+        );
         let mut seen: HashSet<Key> = HashSet::new();
         let deps = std::mem::take(&mut self.out.dependencies);
         self.out.dependencies = deps
@@ -346,8 +354,8 @@ impl<'l> Out<'l> {
                     d.coordinate.clone(),
                     d.source,
                     d.scope,
-                    d.provenance.path.clone(),
-                    d.provenance.line,
+                    d.constraint.as_ref().map(|c| c.raw.clone()),
+                    (d.provenance.path.clone(), d.provenance.line),
                 ))
             })
             .collect();
