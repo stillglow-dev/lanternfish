@@ -24,10 +24,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{Out, at, dep, gradle_reach, join, maven_coord, toml, version_constraint};
 
+mod given;
 mod places;
 pub(in crate::jvm) mod rule;
 mod unread;
 mod values;
+#[cfg(test)]
+pub(in crate::jvm) use given::MAX_GIVEN;
 #[cfg(test)]
 pub(in crate::jvm) use unread::{MAX_CONVENTIONS, MAX_FILTERS, MAX_FOLLOWED};
 
@@ -513,6 +516,45 @@ struct RawGradleDep {
     /// Declared inside `allprojects {}` / `subprojects {}` /
     /// `configure(<subprojects|allprojects>...) {}`.
     spread: Option<Spread>,
+    /// What a `version { ... }` in its closure says.
+    rich: Option<Rich>,
+}
+
+/// A `version { ... }` block of a declaration.
+#[derive(Debug, Clone)]
+enum Rich {
+    /// `strictly 'x'` or `require 'x'` alone.
+    Plain(String),
+    /// Anything else.
+    Other,
+}
+
+/// Most tokens of the closure of a declaration that are looked at.
+const MAX_OPTIONS: usize = 512;
+
+/// What the closure at `open` of a declaration says of its version.
+fn rich_of(toks: &[Tok], m: &[usize], open: usize) -> Option<Rich> {
+    let is = |k: usize, c| toks.get(k).is_some_and(|t: &Tok| t.is_p(c));
+    let close = m.get(open).copied().filter(|&c| c != NO_MATCH && c > open);
+    let close = close.filter(|_| is(open, '{'))?;
+    let end = close.min(open + MAX_OPTIONS);
+    let at = (open + 1..end).find(|&k| {
+        crate::work::step(1);
+        toks.get(k).is_some_and(|t| t.is_id("version")) && (is(k + 1, '{') || is(k + 1, '('))
+    });
+    let Some(at) = at else {
+        return (end < close).then_some(Rich::Other);
+    };
+    let inner = m.get(at + 1).and_then(|&c| toks.get(at + 2..c));
+    let word = |t: &Tok| t.is_id("strictly") || t.is_id("require");
+    let value = match inner.unwrap_or(&[]) {
+        [w, s] | [w, _, s, _] if word(w) && s.kind == Kind::Str => Some(s),
+        _ => None,
+    };
+    Some(match value.filter(|s| !s.text.contains('$')) {
+        Some(s) => Rich::Plain(s.text.clone()),
+        None => Rich::Other,
+    })
 }
 
 /// Which projects of the build a cross-project block configures.
@@ -674,6 +716,9 @@ struct Block {
     /// (capped), for conditional and filtered applications.
     head: Vec<Tok>,
 }
+
+/// Most tokens of the type of a variable.
+const MAX_TYPE: usize = 16;
 
 /// Most tokens of a notation that is kept by its name.
 const MAX_NOTATION: usize = 64;
@@ -1470,6 +1515,7 @@ impl Scanner<'_> {
                     at: i,
                     bound: Vec::new(),
                     spread: spread_of(blocks),
+                    rich: None,
                 });
             }
             return Some(end);
@@ -1497,6 +1543,7 @@ impl Scanner<'_> {
                 at: i,
                 bound: Vec::new(),
                 spread: spread_of(blocks),
+                rich: None,
             });
             return Some(end);
         }
@@ -1940,6 +1987,12 @@ impl Scanner<'_> {
                 *a = value;
             }
         }
+        // Behind the call, or its last argument.
+        let closure = (i..=end).find(|&k| {
+            crate::work::step(1);
+            self.tok(k).is_some_and(|t| t.is_p('{'))
+        });
+        let rich = closure.and_then(|k| rich_of(self.toks, self.m, k));
         // A closure alone names nothing.
         if args.iter().any(|a| a.first().is_some_and(|t| !t.is_p('{'))) {
             self.f.claims.push((i, end));
@@ -1959,6 +2012,7 @@ impl Scanner<'_> {
                 at: i,
                 bound: Vec::new(),
                 spread,
+                rich,
             });
         }
         Some(end)
@@ -1980,8 +2034,13 @@ impl Scanner<'_> {
             && next.kind == Kind::Ident
         {
             let mut k = h + 2;
+            // `: String`, `: Map<String, String>`.
             if self.tok(k).is_some_and(|t| t.is_p(':')) {
-                k += 2; // `: String`
+                let ends = |j: &usize| {
+                    let t = self.tok(*j);
+                    t.is_none_or(|t| t.is_p('=') || t.is_id("by") || t.is_p('{') || t.is_p('('))
+                };
+                k = (k..k + MAX_TYPE).find(ends).unwrap_or(k + 2);
             }
             if self.tok(k).is_some_and(|t| t.is_p('=')) {
                 let end = logical_end(self.toks, self.m, k + 1, true);
@@ -1993,13 +2052,50 @@ impl Scanner<'_> {
                 return Some(end);
             }
             if self.tok(k).is_some_and(|t| t.is_id("by")) {
-                // `val x by extra("...")`
                 let end = logical_end(self.toks, self.m, k + 1, true);
                 let rhs = self.toks.get(k + 1..end)?;
-                if let [e, o, s, c] = rhs {
-                    if e.is_id("extra") && o.is_p('(') && s.kind == Kind::Str && c.is_p(')') {
-                        self.f.locals.remove(&next.text);
-                        self.var(&next.text, std::slice::from_ref(s));
+                let block = |j: usize, c| self.tok(k + j).is_some_and(|t| t.is_p(c));
+                let name = &next.text;
+                match rhs {
+                    // `val x by extra("...")`, `by extra { "..." }`.
+                    [e, o, s, c]
+                        if e.is_id("extra")
+                            && o.is_p('(')
+                            && s.kind == Kind::Str
+                            && c.is_p(')') =>
+                    {
+                        self.f.locals.remove(name);
+                        self.var(name, std::slice::from_ref(s));
+                    }
+                    [e] if e.is_id("extra") && block(2, '{') => {
+                        let value = self.toks.get(k + 3..k + 4).unwrap_or(&[]);
+                        let one = block(4, '}') && value.iter().all(|t| t.kind == Kind::Str);
+                        self.f.locals.remove(name);
+                        self.var(name, if one { value } else { rhs });
+                    }
+                    [e, ..] if e.is_id("extra") && rhs.len() > 1 => {
+                        self.f.locals.remove(name);
+                        let text = Val::Computed(text_of(rhs));
+                        self.f.vars.insert(name.clone(), text);
+                    }
+                    // `val x: String by project`: the property of that name.
+                    _ => {
+                        let words: Vec<&str> = rhs.iter().map(|t| t.text.as_str()).collect();
+                        let of = match words.as_slice() {
+                            ["project"] => Some("project"),
+                            ["rootProject"] => Some("rootProject"),
+                            ["extra"] | ["project", ".", "extra"] => Some("ext"),
+                            ["rootProject", ".", "extra"] => Some("rootProject.ext"),
+                            _ => None,
+                        };
+                        let value = match of {
+                            Some(of) => Val::Ref(format!("{of}.{name}")),
+                            None => Val::Computed(text_of(rhs)),
+                        };
+                        if !self.f.vars.contains_key(name) {
+                            self.f.locals.insert(name.clone());
+                        }
+                        self.f.vars.insert(name.clone(), value);
                     }
                 }
                 return Some(end);
@@ -2186,8 +2282,10 @@ fn read(
 ) -> (Facts, gradle_reach::Reach) {
     let settings = matches!(kind, None | Some(ScriptKind::Settings));
     let mut facts = scan(toks, m, kotlin, settings, max_nesting);
-    if !settings {
-        let v = rule::View { toks, m, kotlin };
+    let v = rule::View { toks, m, kotlin };
+    if settings {
+        facts.values = rule::Values::of_others(&v, true);
+    } else {
         facts.values = rule::Values::of(&v, &facts.vars);
         facts.values.bind_all(&mut facts.deps);
     }
@@ -2836,12 +2934,10 @@ struct Gradle<'a> {
     /// have another one (see [`values`]).
     unsure: std::cell::RefCell<Option<String>>,
     /// The script of the declaration that is read, when it is not that of
-    /// the project, and the parameters around it.
-    from: std::cell::RefCell<(Option<usize>, Vec<String>)>,
-    /// The properties that a script sets in another project than its own.
-    away: HashSet<String>,
-    /// By name: the convention scripts that give a variable a value.
-    given: HashMap<String, HashSet<usize>>,
+    /// the project, the parameters around it, and its first token.
+    from: std::cell::RefCell<(Option<usize>, Vec<String>, Option<usize>)>,
+    /// What gives the names of variables their values.
+    places: given::Places,
     /// The scripts that are noted as not read in full.
     noted: HashSet<usize>,
     /// Project dir -> project.
@@ -2956,48 +3052,15 @@ impl<'a> Gradle<'a> {
         }
     }
 
-    /// What scripts give to others than those that use them by a name: a
-    /// property of another project, and those of convention scripts.
-    fn index_values(&mut self) {
-        // What the root script sets elsewhere is among its own values.
-        let roots: HashSet<usize> = self
-            .projects
-            .iter()
-            .filter(|p| p.dir == p.root)
-            .map(|p| p.script)
-            .collect();
-        for (i, s) in self.scripts.iter().enumerate() {
-            if !roots.contains(&i) {
-                self.away.extend(s.facts.values.away.iter().cloned());
-            }
-        }
-        let conventions: HashSet<usize> = self.conventions.values().copied().collect();
-        for c in conventions {
-            let vars = self.scripts.get(c).map(|s| &s.facts.vars);
-            for name in vars.into_iter().flat_map(|v| v.keys()) {
-                crate::work::step(1);
-                self.given.entry(name.clone()).or_default().insert(c);
-            }
-        }
-    }
-
-    /// Property files that apply to `dir` within build `root`, nearest first.
+    /// Property files that `dir` within build `root` has: its own, that of the
+    /// root, and those between, which a project below sees last.
     fn prop_chain(&self, dir: &str, root: &str) -> Vec<&HashMap<String, String>> {
-        let mut out = Vec::new();
-        let mut d = dir.to_string();
-        loop {
-            if let Some(p) = self.props.get(&d) {
-                out.push(p);
-            }
-            if d == root || d.is_empty() || out.len() > self.limits.max_indirection {
-                break;
-            }
-            d = dirname(&d).to_string();
-            if !under(&d, root) {
-                break;
-            }
-        }
-        out
+        let between = ups(dir).skip(1).take(self.limits.max_indirection);
+        let between = between.take_while(|d| *d != root && under(d, root));
+        let own = [dir, root].into_iter().take(1 + usize::from(dir != root));
+        own.chain(between)
+            .filter_map(|d| self.props.get(d))
+            .collect()
     }
 
     fn prop(&self, p: &Project, keys: &[&str], own_dir_only: bool) -> Option<String> {
@@ -3012,107 +3075,17 @@ impl<'a> Gradle<'a> {
             .filter(|v| !v.is_empty())
     }
 
-    /// Scripts whose variables are visible to `p`, nearest first. Each comes
-    /// with those that it applies: the last one of these to run wins.
-    fn var_scripts(&self, p: &Project) -> Vec<Vec<usize>> {
-        let with_applied = |s: usize| {
-            let mut v = vec![s];
-            if let Some(sc) = self.scripts.get(s) {
-                for from in &sc.facts.apply_from {
-                    if let Some(path) = join(dirname(&sc.file.path), from) {
-                        if let Some(&i) = self.script_plugins.get(&path) {
-                            v.push(i);
-                        }
-                    }
-                }
-            }
-            v
-        };
-        let mut v = vec![with_applied(p.script)];
-        if let Some(r) = self.root_project(&p.root) {
-            if r.script != p.script {
-                v.push(with_applied(r.script));
-            }
-        }
-        v
-    }
-
-    /// The value of the variable `name` for `p`: that of the nearest script,
-    /// or of a property. When the variable can have another one there,
-    /// [`Gradle::unsure`] names it.
-    fn lookup_var(&self, p: &Project, name: &str) -> Option<(String, bool)> {
-        let key = values::first_word(name);
-        let has = |set: &HashSet<String>| set.contains(key) || set.contains(name);
-        let facts = |s: usize| self.scripts.get(s).map(|s| &s.facts);
-        let declared = self.from.borrow();
-        let from = declared.0.unwrap_or(p.script);
-        let mut sure = !declared.1.iter().any(|b| b == key) && !has(&self.away);
-        let mut found: Option<&Val> = None;
-        // Scripts up to the first that gives a value whatever happens.
-        let mut open = true;
-        for group in self.var_scripts(p) {
-            for s in group {
-                let Some(f) = facts(s) else { continue };
-                sure &= !has(&f.values.many);
-                let Some(v) = f.vars.get(name) else { continue };
-                sure &= found.is_none_or(|w| w == v);
-                found = found.or(Some(v));
-                let local = s != from && f.locals.contains(name);
-                open &= local || has(&f.values.maybe);
-            }
-            if !open {
-                break;
-            }
-        }
-        // The script that declares, and what is applied to the project.
-        let declares = declared.0.map(|s| (s, true));
-        let given = self.given.get(name);
-        let applied = p.conventions.iter().filter(|_| given.is_some());
-        let applied = applied.filter(|c| given.is_some_and(|g| g.contains(c)));
-        let applied = applied.map(|&c| (c, false));
-        let mut others = Vec::new();
-        for (s, own) in declares.into_iter().chain(applied) {
-            crate::work::step(1);
-            let Some(f) = facts(s) else { continue };
-            let sees = own || !f.locals.contains(name);
-            if let Some(v) = f.vars.get(name).filter(|_| sees) {
-                sure &= !has(&f.values.many);
-                others.push(v);
-            }
-        }
-        sure &= found.is_none_or(|f| others.iter().all(|v| *v == f));
-        let property = || {
-            self.prop_chain(&p.dir, &p.root)
-                .iter()
-                .find_map(|m| m.get(name))
-        };
-        let is = |v: &Val, s: &str| matches!(v, Val::Lit { text, .. } if text == s);
-        let value = match found {
-            Some(v) => {
-                sure &= !open || property().is_none_or(|s| is(v, s));
-                match v {
-                    Val::Lit { text, interp } => (text.clone(), *interp),
-                    Val::Ref(r) => (format!("${{{r}}}"), true),
-                    Val::Computed(_) => return None,
-                }
-            }
-            None => {
-                let s = property()?;
-                sure &= others.iter().all(|v| is(v, s));
-                (s.clone(), false)
-            }
-        };
-        if !sure {
-            self.unsure.borrow_mut().get_or_insert(name.to_string());
-        }
-        Some(value)
-    }
-
     /// What `f` resolves, and the variable of it that can have another value.
     fn with_doubt<T>(&self, f: impl FnOnce() -> T) -> (T, Option<String>) {
         let before = self.unsure.take();
         let value = f();
         (value, self.unsure.replace(before))
+    }
+
+    /// Whether the code in `here` is Groovy.
+    fn is_groovy(&self, here: given::Here<'_>) -> bool {
+        let script = self.scripts.get(here.script());
+        script.is_some_and(|s| !s.file.path.ends_with(".kts"))
     }
 
     fn catalog(&self, p: &Project, name: &str) -> Option<&Catalog> {
@@ -3132,7 +3105,18 @@ impl<'a> Gradle<'a> {
 
     /// Expand `$x` / `${expr}` templates. Returns the text and the
     /// references that could not be expanded.
-    fn expand(&self, p: &Project, text: &str, interp: bool, depth: usize) -> (String, Vec<String>) {
+    fn expand(&self, p: &Project, text: &str, interp: bool) -> (String, Vec<String>) {
+        self.expand_at(self.here(p), text, interp, 0)
+    }
+
+    /// [`Gradle::expand`] in the place `here`.
+    fn expand_at(
+        &self,
+        here: given::Here<'_>,
+        text: &str,
+        interp: bool,
+        depth: usize,
+    ) -> (String, Vec<String>) {
         if depth == 0 {
             self.budget.set(EXPANSION_BUDGET);
             self.cap_hit.set(false);
@@ -3183,6 +3167,17 @@ impl<'a> Gradle<'a> {
                     i += 1;
                     continue;
                 }
+                // Groovy reads `$a.b` as `${a.b}`.
+                let starts = |c: &char| c.is_alphabetic() || *c == '_';
+                while self.is_groovy(here)
+                    && cs.get(j) == Some(&'.')
+                    && cs.get(j + 1).is_some_and(starts)
+                {
+                    j += 1;
+                    while cs.get(j).is_some_and(|c| c.is_alphanumeric() || *c == '_') {
+                        j += 1;
+                    }
+                }
                 (cs.get(i + 1..j).unwrap_or(&[]).iter().collect(), j)
             };
             let left = self.budget.get();
@@ -3192,7 +3187,7 @@ impl<'a> Gradle<'a> {
                 break;
             }
             self.budget.set(left - 1);
-            match self.resolve_expr(p, expr.trim(), depth) {
+            match self.resolve_expr(here, expr.trim(), depth) {
                 Some(v) if out.len() + v.len() > MAX_EXPANDED_LEN => {
                     bad.push(EXPANSION_CAP.to_string());
                     break;
@@ -3213,70 +3208,20 @@ impl<'a> Gradle<'a> {
         (out, bad)
     }
 
-    /// Statically resolve a template expression or identifier chain.
-    fn resolve_expr(&self, p: &Project, expr: &str, depth: usize) -> Option<String> {
-        if depth > self.limits.max_indirection {
-            return None;
-        }
-        let e = expr
-            .trim()
-            .trim_end_matches(".get()")
-            .trim_end_matches("!!")
-            .trim();
-        // `property("x")`, `extra["x"]`, `providers.gradleProperty("x")`, ...
-        if ["property", "Property", "extra", "ext", "properties"]
-            .iter()
-            .any(|k| e.contains(k))
-        {
-            if let Some(q) = e.find(['"', '\'']) {
-                let quote = e.get(q..q + 1).unwrap_or("\"");
-                let rest = e.get(q + 1..).unwrap_or("");
-                if let Some(end) = rest.find(quote) {
-                    let key = rest.get(..end).unwrap_or("");
-                    let (v, interp) = self.lookup_var(p, key)?;
-                    let (s, bad) = self.expand(p, &v, interp, depth + 1);
-                    return bad.is_empty().then_some(s);
-                }
-            }
-        }
-        if !e
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
-            || e.is_empty()
-        {
-            return None;
-        }
-        let mut chain = e;
-        for prefix in ["project.", "rootProject.", "ext.", "extra."] {
-            chain = chain.strip_prefix(prefix).unwrap_or(chain);
-        }
-        if let Some((cat, rest)) = chain.split_once('.') {
-            if let Some(alias) = rest.strip_prefix("versions.") {
-                if let Some(c) = self.catalog(p, cat) {
-                    return c
-                        .versions
-                        .get(&alias_key(alias))
-                        .filter(|v| v.reason.is_none())
-                        .map(|v| v.raw.clone());
-                }
-            }
-        }
-        // A bare name no script or property defines may be a top-level
-        // constant of build-logic Kotlin (`$coreModule`).
-        let (v, interp) = self.lookup_var(p, chain).or_else(|| {
-            (chain == e && !chain.contains('.'))
-                .then(|| self.top_consts.get(chain).cloned().flatten())
-                .flatten()
-                .map(|v| (v, false))
-        })?;
-        let (s, bad) = self.expand(p, &v, interp, depth + 1);
-        bad.is_empty().then_some(s)
+    /// [`Gradle::resolve_val`] of a value that the script `s` has.
+    fn resolve_val_of(&self, p: &Project, s: usize, v: &Val) -> Result<String, String> {
+        let before = self
+            .from
+            .replace(((s != p.script).then_some(s), Vec::new(), None));
+        let value = self.resolve_val(p, v);
+        self.from.replace(before);
+        value
     }
 
     fn resolve_val(&self, p: &Project, v: &Val) -> Result<String, String> {
         match v {
             Val::Lit { text, interp } => {
-                let (s, bad) = self.expand(p, text, *interp, 0);
+                let (s, bad) = self.expand(p, text, *interp);
                 if bad.is_empty() {
                     Ok(s)
                 } else {
@@ -3286,7 +3231,7 @@ impl<'a> Gradle<'a> {
             Val::Ref(r) => {
                 self.budget.set(EXPANSION_BUDGET);
                 self.cap_hit.set(false);
-                let v = self.resolve_expr(p, r, 0);
+                let v = self.resolve_expr(self.here(p), r, 0);
                 if self.cap_hit.get() {
                     return Err(format!("unresolved reference {r} ({EXPANSION_CAP})"));
                 }
@@ -3435,7 +3380,7 @@ impl<'a> Gradle<'a> {
                 let mut unsure = false;
                 if let Some(t) = path_tok {
                     let ((expanded, bad), doubt) =
-                        self.with_doubt(|| self.expand(p, &t.text, t.interp, 0));
+                        self.with_doubt(|| self.expand(p, &t.text, t.interp));
                     unsure = doubt.is_some();
                     if bad.is_empty() {
                         path = Some(expanded);
@@ -3487,7 +3432,7 @@ impl<'a> Gradle<'a> {
                     [m, rest @ ..] => {
                         let version = rest.first().map(|v| {
                             let ((s, bad), doubt) =
-                                self.with_doubt(|| self.expand(p, &v.text, v.interp, 0));
+                                self.with_doubt(|| self.expand(p, &v.text, v.interp));
                             let (c, reason) = version_constraint(&s);
                             let reason = reason.or(doubt.map(another_version));
                             Versioned {
@@ -3728,7 +3673,7 @@ impl<'a> Gradle<'a> {
         let mut exp: Vec<(String, Vec<String>)> = Vec::with_capacity(parts.len());
         let mut doubts = Vec::with_capacity(parts.len());
         for x in &parts {
-            let (e, doubt) = self.with_doubt(|| self.expand(p, x, s.interp, 0));
+            let (e, doubt) = self.with_doubt(|| self.expand(p, x, s.interp));
             exp.push(e);
             doubts.push(doubt);
         }
@@ -3862,17 +3807,12 @@ impl<'a> Gradle<'a> {
     /// Each says also when it can be another one.
     fn coordinate_of(&self, p: &Project) -> Coord {
         let mut notes = Vec::new();
-        let script = self.scripts.get(p.script);
-        let facts = script.map(|s| &s.facts);
         let root = self.root_project(&p.root);
-        let root_facts = root
-            .and_then(|r| self.scripts.get(r.script))
-            .map(|s| &s.facts);
         let conventions = &p.conventions;
 
-        let mut pick = |label: &str, cands: Vec<Option<&(Val, u32)>>| -> Option<String> {
-            for v in cands.into_iter().flatten() {
-                match self.resolve_val(p, &v.0) {
+        let mut pick = |label: &str, cands: Vec<Option<(usize, &(Val, u32))>>| -> Option<String> {
+            for (s, v) in cands.into_iter().flatten() {
+                match self.resolve_val_of(p, s, &v.0) {
                     Ok(s) if !s.is_empty() => return Some(s),
                     Ok(_) => {}
                     Err(e) => {
@@ -3887,45 +3827,39 @@ impl<'a> Gradle<'a> {
             }
             None
         };
-        let conv_group: Vec<Option<&(Val, u32)>> = conventions
-            .iter()
-            .filter_map(|&c| self.scripts.get(c))
-            .map(|s| s.facts.group.as_ref())
-            .collect();
-        let conv_version: Vec<Option<&(Val, u32)>> = conventions
-            .iter()
-            .filter_map(|&c| self.scripts.get(c))
-            .map(|s| s.facts.version.as_ref())
-            .collect();
+        type Slot = fn(&Facts) -> Option<&(Val, u32)>;
+        let of = |s: usize, slot: Slot| Some((s, slot(&self.scripts.get(s)?.facts)?));
+        let of_conventions = |slot: Slot| conventions.iter().map(move |&c| of(c, slot));
+        let at_root = root.map_or(usize::MAX, |r| r.script);
         let not_root = root.is_some_and(|r| r.script != p.script);
 
         let mut gc = vec![
-            facts.and_then(|f| f.pub_group.as_ref()),
-            facts.and_then(|f| f.group.as_ref()),
+            of(p.script, |f| f.pub_group.as_ref()),
+            of(p.script, |f| f.group.as_ref()),
         ];
-        gc.extend(conv_group);
-        gc.push(root_facts.and_then(|f| f.all_group.as_ref()));
+        gc.extend(of_conventions(|f| f.group.as_ref()));
+        gc.push(of(at_root, |f| f.all_group.as_ref()));
         let (mut group, mut of_group) = self.with_doubt(|| pick("group", gc));
         if group.is_none() {
             group = self.prop(p, &["GROUP", "group"], false);
         }
         if group.is_none() && not_root {
-            let of_root = vec![root_facts.and_then(|f| f.group.as_ref())];
+            let of_root = vec![of(at_root, |f| f.group.as_ref())];
             (group, of_group) = self.with_doubt(|| pick("group", of_root));
         }
 
         let mut vc = vec![
-            facts.and_then(|f| f.pub_version.as_ref()),
-            facts.and_then(|f| f.version.as_ref()),
+            of(p.script, |f| f.pub_version.as_ref()),
+            of(p.script, |f| f.version.as_ref()),
         ];
-        vc.extend(conv_version);
-        vc.push(root_facts.and_then(|f| f.all_version.as_ref()));
+        vc.extend(of_conventions(|f| f.version.as_ref()));
+        vc.push(of(at_root, |f| f.all_version.as_ref()));
         let (mut version, mut of_version) = self.with_doubt(|| pick("version", vc));
         if version.is_none() {
             version = self.prop(p, &["VERSION_NAME", "version"], false);
         }
         if version.is_none() && not_root {
-            let of_root = vec![root_facts.and_then(|f| f.version.as_ref())];
+            let of_root = vec![of(at_root, |f| f.version.as_ref())];
             (version, of_version) = self.with_doubt(|| pick("version", of_root));
         }
         if let Some(v) = of_version {
@@ -3989,7 +3923,19 @@ impl<'a> Gradle<'a> {
         let mut paths: Vec<Option<String>> = Vec::new();
         let mut filtered: Vec<String> = Vec::new();
         let mut app = false;
-        let mut scripts = self.var_scripts(p).concat();
+        let applied = |s: usize| {
+            let by = self.places.applies.get(s).into_iter().flatten();
+            std::iter::once(s).chain(by.copied())
+        };
+        let mut scripts: Vec<usize> = applied(p.script).collect();
+        let root = self.root_project(&p.root).filter(|r| r.script != p.script);
+        // Each project looks at these again. With more of them, one may
+        // publish it.
+        let of_root = root.into_iter().flat_map(|r| applied(r.script));
+        scripts.extend(of_root.take(unread::MAX_CONVENTIONS + 1));
+        if scripts.len() > unread::MAX_CONVENTIONS {
+            paths.push(None);
+        }
         scripts.retain(|&s| {
             self.root_project(&p.root)
                 .is_none_or(|r| r.script != s || r.script == p.script)
@@ -4595,9 +4541,8 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
         budget: std::cell::Cell::new(EXPANSION_BUDGET),
         cap_hit: std::cell::Cell::new(false),
         unsure: std::cell::RefCell::new(None),
-        from: std::cell::RefCell::new((None, Vec::new())),
-        away: HashSet::new(),
-        given: HashMap::new(),
+        from: std::cell::RefCell::new((None, Vec::new(), None)),
+        places: given::Places::default(),
         noted: HashSet::new(),
         root_of: HashMap::new(),
         by_path: HashMap::new(),
@@ -4821,7 +4766,14 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
     }
 
     g.index_projects();
-    g.index_values();
+    let logic = found.logic.iter().map(|l| {
+        let file = format!("{}/src", l.dir);
+        (g.serves(&file), l.of.values.clone())
+    });
+    let plugins = found.settings_plugins.iter();
+    let plugins = plugins.map(|(path, f)| (g.serves(path), f.values.clone()));
+    let logic: Vec<_> = logic.chain(plugins).collect();
+    g.index_values(&found.reach, logic.into_iter());
     g.link(&found, input.symlinks, out);
 
     // Modules.
@@ -5188,7 +5140,7 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                 continue;
             }
             let of_other = (k != p.script).then_some(k);
-            g.from.replace((of_other, d.bound.clone()));
+            g.from.replace((of_other, d.bound.clone(), Some(d.at)));
             let scope = config_scope(&d.config, d.buildscript, d.test_set);
             let mut ns: Vec<(Notation, Scope)> = Vec::new();
             let mut notes: Vec<(DiagCode, String)> = Vec::new();
@@ -5215,6 +5167,20 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                         continue;
                     }
                     g.interpret(p, a, scope, 0, &mut ns, &mut notes);
+                }
+            }
+            for (n, _) in &mut ns {
+                if let (Notation::Coord { version, .. }, Some(rich)) = (n, &d.rich) {
+                    *version = Some(match rich {
+                        Rich::Plain(v) => {
+                            let (c, reason) = version_constraint(v);
+                            Versioned { raw: c.raw, reason }
+                        }
+                        Rich::Other => Versioned {
+                            raw: version.take().map(|v| v.raw).unwrap_or_default(),
+                            reason: Some("version needs evaluation: version { ... }".into()),
+                        },
+                    });
                 }
             }
             if unsure.is_none() && ns.iter().any(|(n, _)| n.unsure()) {
@@ -5248,7 +5214,7 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                 emit(out, &g, module, &n, s, f, d.line, &published, &by_coord, v);
             }
         }
-        g.from.replace((None, Vec::new()));
+        g.from.replace((None, Vec::new(), None));
         // One note says it of the whole script.
         if let Some(at) = unsure.filter(|_| !g.noted.contains(&p.script)) {
             out.diag(

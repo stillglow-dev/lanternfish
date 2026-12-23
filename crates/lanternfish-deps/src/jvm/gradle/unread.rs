@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use super::given::target_of;
 use super::{
     Applied, Facts, Gradle, On, Out, Project, ScriptKind, Spread, alias_key, basename, dirname,
     gradle_reach, join, logic_dir, script_kind,
@@ -19,7 +20,7 @@ use super::{
 use crate::model::{DiagCode, Severity, not_in_full};
 use crate::parser::ups;
 use crate::work::step;
-use gradle_reach::{Named, Reach, Target};
+use gradle_reach::{Named, Reach};
 
 /// A source file of the build logic.
 pub(super) struct LogicSource {
@@ -348,20 +349,34 @@ impl Gradle<'_> {
                 Some((id, *at.get(path)?))
             })
             .collect();
+        // A source, and by source each thing that it defines: who uses one
+        // of these does not use the others.
         let sources: Vec<usize> = files.logic.iter().map(|_| links.node()).collect();
+        let parts: Vec<Vec<usize>> = files
+            .logic
+            .iter()
+            .map(|l| l.of.defines.iter().map(|_| links.node()).collect())
+            .collect();
         let mut names: HashMap<&str, usize> = HashMap::new();
-        let mut classes: HashMap<&str, Vec<usize>> = HashMap::new();
-        for (l, &n) in files.logic.iter().zip(&sources) {
-            if l.of.adds || l.of.applies {
-                links.mark(n, Is::Adds, CODE);
-            }
-            for (k, name) in l.of.defines.iter().enumerate() {
+        let mut classes: HashSet<&str> = HashSet::new();
+        for ((l, &n), parts) in files.logic.iter().zip(&sources).zip(&parts) {
+            for (d, &part) in l.of.defines.iter().zip(parts) {
                 step(1);
-                let node = *names.entry(name).or_insert_with(|| links.node());
-                links.link(node, n, Is::Adds, Is::Adds, CODE);
-                if k < l.of.classes {
-                    classes.entry(name).or_default().push(n);
+                links.link(n, part, Is::Adds, Is::Adds, CODE);
+                if d.adds || l.of.adds {
+                    links.mark(part, Is::Adds, CODE);
                 }
+                for name in d.name.iter().chain(&d.nested) {
+                    step(1);
+                    let node = *names.entry(name).or_insert_with(|| links.node());
+                    links.link(node, part, Is::Adds, Is::Adds, CODE);
+                    if d.class || d.name.as_ref() != Some(name) {
+                        classes.insert(name);
+                    }
+                }
+            }
+            if l.of.adds {
+                links.mark(n, Is::Adds, CODE);
             }
         }
         // A registered plugin is its class. Nothing says what one adds whose
@@ -369,7 +384,7 @@ impl Gradle<'_> {
         let class_of = |r: usize| files.registered.get(r)?.2.as_deref();
         let registered: Vec<Option<usize>> = (0..files.registered.len())
             .map(|r| {
-                let class = class_of(r).filter(|c| classes.contains_key(c))?;
+                let class = class_of(r).filter(|c| classes.contains(c))?;
                 names.get(class).copied()
             })
             .collect();
@@ -393,8 +408,10 @@ impl Gradle<'_> {
         let nameless = links.node();
         for (l, &n) in files.logic.iter().zip(&sources) {
             links.link(local, n, Is::Adds, Is::Adds, CODE);
-            let own = l.of.defines.get(..l.of.classes).unwrap_or(&[]);
-            if !own.is_empty() && !own.iter().any(|c| has_id.contains(c.as_str())) {
+            let own = l.of.defines.iter().filter(|d| d.class);
+            let own = own.flat_map(|d| d.name.iter().chain(&d.nested));
+            let mut own = own.map(String::as_str).peekable();
+            if own.peek().is_some() && !own.any(|c| has_id.contains(c)) {
                 links.link(nameless, n, Is::Adds, Is::Adds, CODE);
             }
         }
@@ -550,12 +567,14 @@ impl Gradle<'_> {
                 }
             }
         }
-        for (l, &n) in files.logic.iter().zip(&sources) {
-            for u in &l.of.plugins {
-                let plugin = plugins.find(self, &l.dir, u, true);
-                use_plugin(&mut links, n, plugin, None, false);
+        for (l, parts) in files.logic.iter().zip(&parts) {
+            for (d, &n) in l.of.defines.iter().zip(parts) {
+                for u in &d.plugins {
+                    let plugin = plugins.find(self, &l.dir, u, true);
+                    use_plugin(&mut links, n, plugin, None, false);
+                }
+                mention(&mut links, n, &d.words);
             }
-            mention(&mut links, n, &l.of.words);
         }
         links.settle();
 
@@ -766,14 +785,9 @@ impl Gradle<'_> {
         let root = self.build_root(dir);
         for (line, target) in &r.applies {
             step(1);
-            let places = match target {
-                Target::Near(p) => vec![join(dir, p), join(&root, p)],
-                Target::Root(p) => vec![join(&root, p)],
-                Target::Unknown => Vec::new(),
-            };
             let why = (Some(*line), not_in_full::APPLIED);
-            match places.iter().flatten().find_map(|p| at.get(p.as_str())) {
-                Some(&t) => {
+            match target_of(at, dir, &root, target) {
+                Some(t) => {
                     links.link(n, t, Is::Declares, Is::Adds, why);
                     found.push(t);
                 }

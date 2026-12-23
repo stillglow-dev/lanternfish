@@ -772,19 +772,22 @@ pub(super) fn others(v: &View<'_>, claims: &[(usize, usize)], own: &Own<'_>) -> 
     blocks.push(b);
     // Whether a name alone is one of the project of the script.
     let mut mine = true;
-    let mut around: Vec<bool> = Vec::new();
+    // In the XML of a POM, which has dependencies of its own.
+    let mut xml = false;
+    let mut around: Vec<(bool, bool)> = Vec::new();
     for (i, t) in v.toks.iter().enumerate() {
         step(1);
         if t.is_p('{') {
-            around.push(mine);
+            around.push((mine, xml));
             mine &= keeps_project(v, i);
+            xml |= v.head(i).word.is_some_and(|w| v.id(w, "withXml"));
         } else if t.is_p('}') {
-            mine = around.pop().unwrap_or(true);
+            (mine, xml) = around.pop().unwrap_or((true, false));
         }
         let own = || mine && t.kind == Kind::Ident && of_script(v, i);
         let suites = ["TestingExtension", "fromDependencyCollector"];
         let word = super::rule::is_handler(&t.text) || t.text == "testing";
-        n += usize::from(suites.contains(&t.text.as_str()) || (word && !own()));
+        n += usize::from(suites.contains(&t.text.as_str()) || (word && !xml && !own()));
         adds.push(n);
         b += usize::from(t.is_p('{'));
         blocks.push(b);
@@ -822,11 +825,14 @@ pub(super) fn others(v: &View<'_>, claims: &[(usize, usize)], own: &Own<'_>) -> 
         let to = chain_end(v, after);
         // With the closure among its arguments.
         let mut adding = words(to) > words(i + 1);
+        // What it leads to is a project or a configuration that has a name
+        // from here on, or is given to a function of the script.
+        let kept = n > 0 && leads(v, after, to) && kept(v, i, to, open.last().copied(), own);
         if v.p(after, '.') && OF_PROJECT.contains(&v.text(after + 1)) {
             // `project(":x").configurations.api.more(y)`.
             adding |= v.id(after + 1, "configurations")
                 && (chain(v, after + 1) || blocks.get(to) > blocks.get(after));
-            if !adding {
+            if !adding && !kept {
                 continue;
             }
         }
@@ -848,13 +854,13 @@ pub(super) fn others(v: &View<'_>, claims: &[(usize, usize)], own: &Own<'_>) -> 
         if let Some(s) = path {
             // A statement of its own only has the project evaluated.
             let alone = to == after && (v.begins(i) || notation(v, i, own));
-            if given || adding || !(ends || alone) {
+            if given || adding || kept || !(ends || alone) {
                 out.paths.insert(s.text.clone());
             }
             continue;
         }
         // `childProjects["x"]` and the like lead to the project as well.
-        if given || adding {
+        if given || adding || kept {
             let own = of_script(v, i);
             let below = ["allprojects", "childProjects", "subprojects"];
             match own && below.contains(&t.text.as_str()) {
@@ -864,6 +870,107 @@ pub(super) fn others(v: &View<'_>, claims: &[(usize, usize)], own: &Own<'_>) -> 
         }
     }
     out
+}
+
+/// What leads from a project, or several, to others.
+const LEADS: &[&str] = &[
+    "allprojects",
+    "childProjects",
+    "collect",
+    "filter",
+    "find",
+    "findAll",
+    "findProject",
+    "first",
+    "get",
+    "getAt",
+    "matching",
+    "parent",
+    "project",
+    "rootProject",
+    "subprojects",
+    "toList",
+    "values",
+];
+
+/// Whether the chain that goes on at `k` behind a project, up to `to`, is
+/// still a project, or one of its configurations.
+fn leads(v: &View<'_>, k: usize, to: usize) -> bool {
+    let mut k = k;
+    let mut configurations = false;
+    // After the accessor of a project: `childProjects.x`.
+    let mut any = ["childProjects", "getChildProjects"].contains(&v.text(k.saturating_sub(1)));
+    while k < to.min(v.toks.len()) {
+        step(1);
+        if ['(', '[', '{'].iter().any(|&c| v.p(k, c)) {
+            match v.pair(k).filter(|&c| c > k) {
+                Some(c) => k = c + 1,
+                None => return true,
+            }
+            continue;
+        }
+        let word = v.text(k);
+        let punct = v.toks.get(k).is_some_and(|t| t.kind == Kind::Punct);
+        k += 1;
+        if punct {
+            continue;
+        }
+        match configurations {
+            true if PAST.contains(&word) => return false,
+            true => {}
+            false if word == "configurations" => configurations = true,
+            false if any || LEADS.contains(&word) => any = word == "childProjects",
+            false => return false,
+        }
+    }
+    true
+}
+
+/// Whether the value of the chain that has its first word at `i` and ends at
+/// `to` is kept: in a variable, a list or a map, as what a function gives, or
+/// as what one of the script `own` is given. `open` is the bracket around it.
+fn kept(v: &View<'_>, i: usize, to: usize, open: Option<usize>, own: &Own<'_>) -> bool {
+    let start = v.chain_start(i);
+    // The first word of the chain says it.
+    if start != i && !(v.id(start, "project") && start + 2 == i) {
+        return false;
+    }
+    let block = open.filter(|&o| v.p(o, '{'));
+    let word = |o: usize| v.head(o).word.map_or("", |w| v.text(w));
+    let gives = |o: usize| {
+        let w = word(o);
+        ["lazy", "provider"].contains(&w) || own.functions.contains(w) || (o > 0 && v.p(o - 1, '='))
+    };
+    if v.p(to, '}') && block.is_some_and(gives) {
+        return true;
+    }
+    let Some(b) = v.back(start, 1) else {
+        return false;
+    };
+    if b.is_p('=') {
+        // `classpath = ...` of a task is no variable.
+        let name = start.checked_sub(2);
+        let member = start > 2 && v.p(start - 3, '.');
+        let extra = start > 3 && ["ext", "extra"].iter().any(|w| v.id(start - 4, w));
+        return name.is_some_and(|n| {
+            // `fun f() = `, `x["a"] = `, `val x: T = `.
+            v.toks.get(n).is_some_and(|t| t.kind == Kind::Punct)
+                || (start > 2 && (v.p(n - 1, ':') || v.p(n - 1, '>')))
+                || (own.variables.contains(v.text(n)) && !member)
+                || extra
+                || block.is_some_and(|o| word(o) == "ext")
+        });
+    }
+    let list = open.is_some_and(|o| v.p(o, '['));
+    let given = open.is_some_and(|o| {
+        let w = word(o);
+        v.p(o, '(') && (own.functions.contains(w) || ["listOf", "mapOf", "setOf"].contains(&w))
+    });
+    b.is_id("return")
+        || (b.is_p('+') || b.is_p('?') || (b.is_p('>') && start > 1 && v.p(start - 2, '-')))
+        || b.is_p('[')
+        || ((b.is_p(',') || b.is_p(':')) && list)
+        || ((b.is_p('(') || b.is_p(',') || b.is_id("to")) && given)
 }
 
 /// Whether the project at `i` is what a configuration takes in Groovy:
@@ -889,6 +996,8 @@ fn keeps_project(v: &View<'_>, i: usize) -> bool {
         "forEach",
         "forEachIndexed",
         "onEach",
+        // This gets the build.
+        "projectsEvaluated",
         // These get the plugin.
         "withId",
         "withPlugin",

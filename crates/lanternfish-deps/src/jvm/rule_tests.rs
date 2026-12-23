@@ -122,12 +122,6 @@ const UNCERTAIN: &[Build] = &[
 /// The same for a value that a convention script or the root script gives
 /// beside another source.
 const UNCERTAIN_BESIDE: &[Build] = &[
-    // A variable of the root script is not seen in another.
-    (
-        "def sv = '2.12'\n",
-        "",
-        &[("gradle.properties", "sv=2.13\n")],
-    ),
     (
         "",
         "plugins { id 'conv' }\n",
@@ -163,6 +157,12 @@ const CERTAIN: &[Build] = &[
     ("ext.sv='2.12'\n", "ext.sv='2.13'\n", &[]),
     ("", "ext.sv='2.13'\n", &[("gradle.properties", "sv=2.12\n")]),
     ("", "", &[("gradle.properties", "sv=2.13\n")]),
+    // A variable of the root script is not seen in another.
+    (
+        "def sv = '2.12'\n",
+        "",
+        &[("gradle.properties", "sv=2.13\n")],
+    ),
     (
         "ext.sv='2.13'\n",
         "",
@@ -1514,15 +1514,837 @@ fn every_word_on_other_projects_has_its_effect() {
             assert_eq!(set(&s), want || w == "project?", "{s}");
         }
     }
-    // Code that runs whatever happens, and code that need not.
+    // Code that runs whatever happens, and code that need not: in the
+    // script that uses the value, which has one from a property too.
+    let more = [("gradle.properties", "sv=2.12\n")];
     for (block, want) in [
-        ("allprojects { ext.sv = '2.13' }", true),
         ("buildscript { ext.sv = '2.13' }", true),
         ("ext { sv = '2.13' }", true),
         ("xs.each { ext.sv = '2.13' }", false),
         ("if (x) { }\next { sv = '2.13' }", true),
     ] {
-        let more = [("gradle.properties", "sv=2.12\n")];
-        assert_eq!(told(block, VERSION, &more).0[0].2, want, "{block}");
+        let svc = format!("{block}\n{VERSION}");
+        assert_eq!(told("", &svc, &more).0[0].2, want, "{block}");
+    }
+    let all = "allprojects { ext.sv = '2.13' }";
+    assert!(told(all, VERSION, &more).0[0].2, "{all}");
+}
+
+/// `(root script, svc script, more files, what svc has)`: the value that
+/// Gradle gives, and whether it is certain. Each was run with Gradle 8.14.
+type Case = (
+    &'static str,
+    &'static str,
+    &'static [(&'static str, &'static str)],
+    Option<&'static str>,
+    bool,
+);
+
+const ONE: &[(&str, &str)] = &[("gradle.properties", "sv=1\n")];
+
+/// The version of `org.ex:left` in the script `path`.
+fn version_in(root: &str, svc: &str, more: &[(&str, &str)], path: &str) -> (Option<String>, bool) {
+    let mut files = vec![
+        ("settings.gradle", "include 'svc', 'svc:in', 'other'\n"),
+        ("build.gradle", root),
+        ("svc/build.gradle", svc),
+        ("other/build.gradle", ""),
+    ];
+    for m in more {
+        files.retain(|f| f.0 != m.0);
+        files.push(*m);
+    }
+    let owned: Vec<(String, String)> = files
+        .iter()
+        .map(|(p, t)| ((*p).to_string(), (*t).to_string()))
+        .collect();
+    let out = parse_all(&owned, &[]);
+    let row = out
+        .dependencies
+        .iter()
+        .find(|d| d.provenance.path == path && d.coordinate.name == "org.ex:left");
+    let row = row.unwrap_or_else(|| panic!("no row in {path}: {files:?}"));
+    let c = row.constraint.as_ref().expect("a version");
+    (Some(c.raw.clone()), c.parsed)
+}
+
+fn run_cases(cases: &[Case]) {
+    for (root, svc, more, want, certain) in cases {
+        let (path, user) = match more.iter().find(|f| f.1.contains("org.ex:left")) {
+            Some(f) => (f.0, *svc),
+            None => ("svc/build.gradle", *svc),
+        };
+        let (v, sure) = version_in(root, user, more, path);
+        let of = format!("{root}---\n{svc}---\n{more:?}\n{v:?}");
+        assert_eq!(sure, *certain, "{of}");
+        if let Some(want) = want {
+            assert_eq!(v.as_deref(), Some(*want), "{of}");
+        }
+    }
+}
+
+/// The order that Gradle documents: the script, the project's own
+/// properties, those of the property files, then the parents'.
+#[test]
+fn a_value_comes_from_the_nearest_place() {
+    const V: &str = "dependencies { api \"org.ex:left:$sv\" }\n";
+    run_cases(&[
+        // A property of the root's file is one of every project.
+        ("ext.sv='3'\n", V, ONE, Some("1"), true),
+        ("ext.sv='3'\n", V, &[], Some("3"), true),
+        (
+            "ext.sv='3'\n",
+            V,
+            &[
+                ("gradle.properties", "sv=1\n"),
+                ("svc/gradle.properties", "sv=2\n"),
+            ],
+            Some("2"),
+            true,
+        ),
+        // The parent of a project is not only the root.
+        (
+            "ext.sv='1'\n",
+            "ext.sv='2'\n",
+            &[("svc/in/build.gradle", V)],
+            Some("2"),
+            true,
+        ),
+        (
+            "ext.sv='1'\n",
+            "",
+            &[("svc/in/build.gradle", V)],
+            Some("1"),
+            true,
+        ),
+        // The file of a parent is below that of the root.
+        (
+            "",
+            "",
+            &[
+                ("gradle.properties", "sv=1\n"),
+                ("svc/gradle.properties", "sv=2\n"),
+                ("svc/in/build.gradle", V),
+            ],
+            Some("1"),
+            true,
+        ),
+        // What the root gives all is there before.
+        ("subprojects { ext.sv='3' }\n", V, ONE, Some("3"), true),
+        ("subprojects { ext { sv='3' } }\n", V, ONE, Some("3"), true),
+        (
+            "subprojects { if (x) { ext.sv='3' } }\n",
+            V,
+            ONE,
+            None,
+            false,
+        ),
+        (
+            "if (x) { subprojects { ext.sv='3' } }\n",
+            V,
+            ONE,
+            None,
+            false,
+        ),
+        (
+            "subprojects { ext.sv='3' }\nsubprojects { ext.sv='4' }\n",
+            V,
+            ONE,
+            None,
+            false,
+        ),
+        // A value is not there before it is given.
+        (
+            "",
+            "dependencies { api \"org.ex:left:$sv\" }\next.sv='2'\n",
+            ONE,
+            None,
+            false,
+        ),
+        (
+            "ext.sv='1'\n",
+            "dependencies { api \"org.ex:left:$sv\" }\ndef sv='2'\n",
+            &[],
+            None,
+            false,
+        ),
+        (
+            "",
+            "buildscript { dependencies { classpath \"org.ex:left:$sv\" } }\next.sv='2'\n",
+            ONE,
+            None,
+            false,
+        ),
+        (
+            "",
+            "ext.sv='2'\ndependencies { api \"org.ex:left:$sv\" }\n",
+            ONE,
+            Some("2"),
+            true,
+        ),
+        // A value is made with those of its own place.
+        (
+            "ext.base='1'\next.sv=\"$base\"\n",
+            "ext.base='2'\ndependencies { api \"org.ex:left:$sv\" }\n",
+            &[],
+            Some("1"),
+            true,
+        ),
+        (
+            "def base='1'\next.sv=base\n",
+            "def base='2'\ndependencies { api \"org.ex:left:$sv\" }\n",
+            &[],
+            Some("1"),
+            true,
+        ),
+    ]);
+}
+
+/// Whose property a use names.
+#[test]
+fn a_use_says_whose_value_it_is() {
+    let both = |read: &str| {
+        let svc = format!("ext.sv='2'\ndependencies {{ api {read} }}\n");
+        version_in("ext.sv='1'\n", &svc, &[], "svc/build.gradle")
+    };
+    for (read, want) in [
+        ("\"org.ex:left:${rootProject.sv}\"", "1"),
+        ("\"org.ex:left:$rootProject.sv\"", "1"),
+        ("\"org.ex:left:${rootProject.ext.sv}\"", "1"),
+        ("\"org.ex:left:${rootProject.ext['sv']}\"", "1"),
+        ("\"org.ex:left:${rootProject.property('sv')}\"", "1"),
+        (
+            "\"org.ex:left:${rootProject.findProperty('sv') ?: '9'}\"",
+            "1",
+        ),
+        ("\"org.ex:left:${parent.sv}\"", "1"),
+        ("\"org.ex:left:${project.rootProject.sv}\"", "1"),
+        (
+            "group: 'org.ex', name: 'left', version: rootProject.sv",
+            "1",
+        ),
+        ("\"org.ex:left:$sv\"", "2"),
+        ("\"org.ex:left:${project.sv}\"", "2"),
+        ("\"org.ex:left:${this.sv}\"", "2"),
+        ("\"org.ex:left:${ext.sv}\"", "2"),
+        ("\"org.ex:left:${ext.get('sv')}\"", "2"),
+        ("\"org.ex:left:${properties['sv']}\"", "2"),
+        ("\"org.ex:left:${properties.sv}\"", "2"),
+        ("\"org.ex:left:${project(':svc').sv}\"", "2"),
+        ("\"org.ex:left:${project(':').sv}\"", "1"),
+        ("\"org.ex:left:${sv.toString()}\"", "2"),
+        ("\"org.ex:left:${sv as String}\"", "2"),
+    ] {
+        assert_eq!(both(read), (Some(want.to_string()), true), "{read}");
+    }
+    // An expression that is not one name is not evaluated.
+    for read in [
+        "\"org.ex:left:${property('sv').replace('2', '8')}\"",
+        "\"org.ex:left:${sv.trim()}\"",
+        "\"org.ex:left:${hasProperty('sv') ? '7' : sv}\"",
+        "\"org.ex:left:${findProperty('sv') ?: x ? '7' : '8'}\"",
+        "\"org.ex:left:${property('sv') + property('sv')}\"",
+        "\"org.ex:left:${System.getProperty('sv')}\"",
+        "\"org.ex:left:${providers.systemProperty('sv').get()}\"",
+        "\"org.ex:left:${gradle.ext.sv}\"",
+    ] {
+        assert!(!both(read).1, "{read}");
+    }
+    // A default counts when the value need not be there.
+    let read = "dependencies { api \"org.ex:left:${findProperty('sv') ?: '9'}\" }\n";
+    let of = |s: &str| version_in("", &format!("{s}{read}"), &[], "svc/build.gradle").1;
+    assert!(of("ext.sv='2'\n"));
+    assert!(!of("if (x) { ext.sv='2' }\n"));
+    // Only the files say what a property of Gradle is, and only the root's.
+    let read = "dependencies { api \"org.ex:left:${providers.gradleProperty('sv').get()}\" }\n";
+    let more = [ONE[0], ("svc/gradle.properties", "sv=2\n")];
+    let of = version_in(
+        "ext.sv='3'\n",
+        &format!("ext.sv='4'\n{read}"),
+        &more,
+        "svc/build.gradle",
+    );
+    assert_eq!(of, (Some("1".to_string()), true));
+    // A variable of the script is not a property.
+    let svc = "def sv='2'\ndependencies { api \"org.ex:left:${project.sv}\" }\n";
+    let of = version_in("ext.sv='1'\n", svc, &[], "svc/build.gradle");
+    assert_eq!(of, (Some("1".to_string()), true));
+    // What every project has of its own.
+    for (name, certain) in [("version", false), ("name", false), ("group", false)] {
+        let svc = format!("dependencies {{ api \"org.ex:left:${name}\" }}\n");
+        let root = format!("ext.{name}='1'\n");
+        assert_eq!(
+            version_in(&root, &svc, &[], "svc/build.gradle").1,
+            certain,
+            "{name}"
+        );
+    }
+    let file = [("gradle.properties", "version=1\n")];
+    let svc = "dependencies { api \"org.ex:left:$version\" }\n";
+    assert_eq!(
+        version_in("", svc, &file, "svc/build.gradle"),
+        (Some("1".into()), true)
+    );
+    let svc = format!("version='2'\n{svc}");
+    assert!(!version_in("", &svc, &file, "svc/build.gradle").1);
+}
+
+/// `sv` is 1 in a script and can be 2 by the line `@`.
+#[test]
+fn a_name_that_is_not_said_makes_every_name_uncertain() {
+    const V: &str = "dependencies { api \"org.ex:left:$sv\" }\n";
+    let own = |s: &str| {
+        let svc = format!("ext.sv='1'\n{s}\n{V}");
+        version_in("", &svc, &[], "svc/build.gradle").1
+    };
+    for s in [
+        "ext[k]='2'",
+        "ext[k] += '2'",
+        "ext.\"$k\"='2'",
+        "ext[\"s$k\"]='2'",
+        "ext.set(k, '2')",
+        "ext.setProperty(k, '2')",
+        "ext.putAll([sv:'2'])",
+        "ext { set(k, '2') }",
+        "setProperty(k, '2')",
+        "setProperty \"s$k\", '2'",
+        "project.setProperty(k, '2')",
+        "project[k]='2'",
+        "this[k]='2'",
+        "project.\"$k\"='2'",
+        "[sv:'2'].each { a, b -> ext[a]=b }",
+        "[sv:'2'].each { a, b -> project.ext.set(a, b) }",
+        "extensions.extraProperties.set(k, '2')",
+        "extensions.extraProperties[k]='2'",
+        "extensions.getByType(ExtraPropertiesExtension).set(k, '2')",
+        "extensions.add(k, '2')",
+        "f(ext)",
+        "def e = ext",
+        "def e = project.ext\ne.sv='2'",
+        "def e = extensions.getByType(ExtraPropertiesExtension)",
+        "project.getExt()",
+        "binding.setVariable(k, '2')",
+        "apply from: k",
+        "apply from: 'https://h.invalid/a.gradle'",
+        "apply from: 'none.gradle'",
+        // Those that say the name.
+        "ext.with { sv='2' }",
+        "configure(ext) { sv='2' }",
+        "extensions.extraProperties.set('sv', '2')",
+        "extensions.extraProperties['sv']='2'",
+        "extensions.getByType(ExtraPropertiesExtension).sv='2'",
+        "extensions.add('sv', '2')",
+        "project.getExt().sv='2'",
+        "it.sv='2'",
+        "sv='2'",
+        "project.sv='2'",
+        "this.sv='2'",
+        "ext.sv += '2'",
+    ] {
+        assert!(!own(s), "{s}");
+    }
+    for s in [
+        "ext['b']='2'",
+        "ext.\"b\"='2'",
+        "ext.set('b', '2')",
+        "ext { set('b', '2') }",
+        "setProperty('b', '2')",
+        "project['b']='2'",
+        "extensions.extraProperties.set('b', '2')",
+        "extensions.getByType(ExtraPropertiesExtension).set('b', '2')",
+        "extensions.add('b', x)",
+        "extensions.add(Left, 'b', x)",
+        "System.setProperty(k, '2')",
+        "props.setProperty(k, '2')",
+        "def y = ext[k]",
+        "def y = ext.b",
+        "if (ext[k] == '2') { }",
+        "if (ext.has(k)) { }",
+        "artifact { ext = 'jar' }",
+        "f(ext: 'jar')",
+        "with(ext) { b='2' }",
+        "def y = libs.a.ext.b",
+        "def ext = x\nf(ext)",
+        "x.set(k, '2')",
+    ] {
+        assert!(own(s), "{s}");
+    }
+    // By the script of a parent, of another project, of the settings, and of
+    // the build logic.
+    let from = |path: &str, s: &str| {
+        let text = format!("{s}\n");
+        let more = [("svc/build.gradle", V), (path, text.as_str())];
+        version_in("ext.sv='1'\n", "", &more, "svc/build.gradle").1
+    };
+    let logic = "buildSrc/src/main/groovy/P.groovy";
+    for (path, s) in [
+        ("build.gradle", "ext.sv='1'\next[k]='2'"),
+        ("build.gradle", "ext.sv='1'\nsubprojects { ext[k]='2' }"),
+        ("build.gradle", "ext.sv='1'\nsubprojects { apply from: k }"),
+        ("other/build.gradle", "rootProject.ext[k]='2'"),
+        ("other/build.gradle", "project(':svc').ext[k]='2'"),
+        ("other/build.gradle", "p.ext[k]='2'"),
+        ("other/build.gradle", "def r = rootProject\nr.sv='2'"),
+        (
+            "settings.gradle",
+            "include 'svc'\ngradle.beforeProject { it.ext.sv='2' }",
+        ),
+        (
+            "settings.gradle",
+            "include 'svc'\ngradle.beforeProject { ext { sv='2' } }",
+        ),
+        (
+            "settings.gradle",
+            "include 'svc'\ngradle.beforeProject { it.ext[k]='2' }",
+        ),
+        (
+            "settings.gradle",
+            "include 'svc'\ngradle.startParameter.projectProperties = [sv:'2']",
+        ),
+        (
+            "settings.gradle",
+            "include 'svc'\ngradle.startParameter.projectProperties.put('sv', '2')",
+        ),
+        (logic, "class P { void apply(Project p) { p.ext.sv='2' } }"),
+        (
+            logic,
+            "class P { void apply(Project p) { p.ext { sv='2' } } }",
+        ),
+        (logic, "class P { void apply(Project p) { p.ext[k]='2' } }"),
+        (
+            logic,
+            "class P { void apply(Project p) { p.setProperty(k, '2') } }",
+        ),
+        (
+            logic,
+            "class P { void apply(Project p) { p.extensions.extraProperties.set('sv', '2') } }",
+        ),
+    ] {
+        assert!(!from(path, s), "{path}: {s}");
+    }
+    for (path, s) in [
+        ("other/build.gradle", "ext[k]='2'"),
+        ("other/build.gradle", "ext.sv='2'"),
+        ("settings.gradle", "include 'svc'\next.sv='2'"),
+        (
+            "settings.gradle",
+            "include 'svc'\nif (gradle.startParameter.projectProperties.get('x')) { }",
+        ),
+        (
+            "settings.gradle",
+            "include 'svc'\ngradle.beforeProject { it.ext.b='2' }",
+        ),
+        (
+            logic,
+            "class P { void apply(Project p) { sv='2'; b[k]='2'; props.setProperty(k, '2') } }",
+        ),
+        (
+            logic,
+            "import org.gradle.api.plugins.ExtraPropertiesExtension\nclass P { }",
+        ),
+        (
+            logic,
+            "class P { void apply(DockerExtension ext) { f(ext) } }",
+        ),
+        (
+            logic,
+            "class P { void f(p) { ExtraPropertiesExtension ext = p.getExtensions().getExtraProperties(); ext.set('b', '2') } }",
+        ),
+    ] {
+        assert!(from(path, s), "{path}: {s}");
+    }
+}
+
+/// A map is what its script says as long as nothing else gets it.
+#[test]
+fn a_map_that_is_handed_on_can_change() {
+    let run = |root: &str, svc: &str| {
+        let svc = format!("{svc}\ndependencies {{ api \"org.ex:left:${{v.a}}\" }}\n");
+        version_in(root, &svc, &[], "svc/build.gradle")
+    };
+    let map = "ext.v = [a:'1']\n";
+    assert_eq!(run(map, ""), (Some("1".into()), true));
+    for s in [
+        "v.putAll([a:'2'])",
+        "v.put(k, '2')",
+        "v[k]='2'",
+        "v << [a:'2']",
+        "f(v)",
+        "f v",
+        "def w = v\nw.a='2'",
+        "rootProject.ext.v.putAll([a:'2'])",
+        "rootProject.v.a='2'",
+        "v.with { a='2' }",
+        "v?.remove('a')",
+        "return v",
+    ] {
+        assert!(!run(map, s).1, "svc: {s}");
+        assert!(!run(&format!("{map}{s}\n"), "").1, "root: {s}");
+    }
+    for s in [
+        "v.each { k, x -> y }",
+        "def w = v.b",
+        "def w = v['b']",
+        "for (e in v) { }",
+        "if (v.containsKey('b')) { }",
+        "f(v: 1)",
+        "x.v.putAll([a:'2'])",
+        "println \"${v.a}\"",
+    ] {
+        assert!(run(map, s).1, "svc: {s}");
+        assert!(run(&format!("{map}{s}\n"), "").1, "root: {s}");
+    }
+    // Through another name for it.
+    let of = run(map, "ext.v = rootProject.v");
+    assert_eq!(of, (Some("1".into()), true));
+    let index = "dependencies { api \"org.ex:left:${v['a']}\" }\n";
+    let of = version_in(map, index, &[], "svc/build.gradle");
+    assert_eq!(of, (Some("1".into()), true));
+}
+
+/// A script that is applied by a path sets the properties of its project.
+#[test]
+fn a_script_that_is_applied_gives_values() {
+    const V: &str = "dependencies { api \"org.ex:left:$sv\" }\n";
+    let run = |apply: &str, z: &str| {
+        let root = format!("ext.sv='1'\n{apply}\n");
+        let more = [("z.gradle", z), ("y.gradle", "ext.sv='2'\n")];
+        version_in(&root, V, &more, "svc/build.gradle").1
+    };
+    for apply in [
+        "apply from: 'z.gradle'",
+        "apply from: \"$rootDir/z.gradle\"",
+        "apply from: rootProject.file('z.gradle')",
+        "apply(from: \"${rootProject.projectDir}/z.gradle\")",
+        "if (x) { apply from: 'z.gradle' }",
+        "subprojects { apply from: \"$rootDir/z.gradle\" }",
+        "project(':svc').apply from: 'z.gradle'",
+    ] {
+        assert!(!run(apply, "ext.sv='2'\n"), "{apply}");
+        assert!(!run(apply, "ext[k]='2'\n"), "{apply}");
+        assert!(run(apply, "ext.sv='1'\n"), "{apply}");
+        assert!(run(apply, "ext.b='2'\n"), "{apply}");
+        // A variable of that script is its own.
+        assert!(run(apply, "def sv='2'\n"), "{apply}");
+        // One that it applies itself, and one that applies itself.
+        assert!(!run(apply, "apply from: 'y.gradle'\n"), "{apply}");
+        assert!(!run(apply, "apply from: 'z.gradle'\n"), "{apply}");
+    }
+    // It alone has the value.
+    let more = [("z.gradle", "ext.sv='2'\n")];
+    let of = version_in(
+        "apply from: \"$rootDir/z.gradle\"\n",
+        V,
+        &more,
+        "svc/build.gradle",
+    );
+    assert_eq!(of, (Some("2".into()), true));
+    // And a file has another: only one of them is there before.
+    let more = [more[0], ONE[0]];
+    let svc = format!("apply from: \"$rootDir/z.gradle\"\n{V}");
+    assert!(!version_in("", &svc, &more, "svc/build.gradle").1);
+    let maybe = format!("if (x) {{ apply from: \"$rootDir/z.gradle\" }}\n{V}");
+    assert!(!version_in("ext.sv='1'\n", &maybe, &more[..1], "svc/build.gradle").1);
+}
+
+/// What `evaluationDependsOn` turns around.
+#[test]
+fn a_project_that_is_evaluated_first_sees_less() {
+    let more = [(
+        "svc/in/build.gradle",
+        "dependencies { api \"org.ex:left:$sv\" }\n",
+    )];
+    for (s, certain) in [
+        ("ext.sv='2'\n", true),
+        ("evaluationDependsOn(':svc:in')\next.sv='2'\n", false),
+        ("evaluationDependsOnChildren()\next.sv='2'\n", false),
+    ] {
+        let of = version_in("ext.sv='1'\n", s, &more, "svc/in/build.gradle");
+        assert_eq!(of.1, certain, "{s}");
+    }
+}
+
+/// The delegates of Kotlin, and its names.
+#[test]
+fn a_kotlin_value_is_that_of_its_delegate() {
+    let run = |svc: &str| {
+        let files = [
+            ("settings.gradle.kts", "include(\"svc\")\n"),
+            ("build.gradle.kts", "extra[\"sv\"] = \"3\"\n"),
+            ("gradle.properties", "sv=1\nother=5\n"),
+            ("buildSrc/src/main/kotlin/V.kt", "const val named = \"7\"\n"),
+            ("svc/build.gradle.kts", svc),
+        ]
+        .map(|(p, t)| (p.to_string(), t.to_string()));
+        let out = parse_all(&files, &[]);
+        let row = out
+            .dependencies
+            .iter()
+            .find(|d| d.coordinate.name == "org.ex:left");
+        let c = row.unwrap().constraint.clone().unwrap();
+        c.parsed.then_some(c.raw)
+    };
+    let dep = |v: &str| format!("dependencies {{ api(\"org.ex:left:{v}\") }}\n");
+    for (s, v, want) in [
+        ("", "${project.property(\"sv\")}", Some("1")),
+        ("", "${rootProject.extra[\"sv\"]}", Some("3")),
+        ("", "${rootProject.extra.get(\"sv\") as String}", Some("3")),
+        ("extra[\"sv\"] = \"2\"\n", "${extra[\"sv\"]}", Some("2")),
+        ("extra[\"sv\"] = \"2\"\n", "${property(\"sv\")}", Some("2")),
+        (
+            "extra.set(\"sv\", \"2\")\n",
+            "${project.extra[\"sv\"]!!}",
+            Some("2"),
+        ),
+        ("val sv by extra(\"2\")\n", "$sv", Some("2")),
+        ("val sv: String by extra(\"2\")\n", "$sv", Some("2")),
+        ("val sv by extra { \"2\" }\n", "$sv", Some("2")),
+        ("val sv by extra { f() }\n", "$sv", None),
+        ("val sv by extra(f())\n", "$sv", None),
+        ("val sv: String by project\n", "$sv", Some("1")),
+        ("val sv: String? by project\n", "$sv", Some("1")),
+        ("val sv: String by rootProject.extra\n", "$sv", Some("3")),
+        ("val sv: String by rootProject\n", "$sv", Some("3")),
+        ("val sv: String by extra\n", "$sv", Some("1")),
+        ("val sv by lazy { \"2\" }\n", "$sv", None),
+        ("val sv: String by f\n", "$sv", None),
+        ("val sv: String = \"2\"\n", "$sv", Some("2")),
+        (
+            "val sv: CharSequence = \"2\"\nval b: List<String> = x\n",
+            "$sv",
+            Some("2"),
+        ),
+        ("extra[k] = \"2\"\n", "${property(\"sv\")}", None),
+        (
+            "extra.apply { set(\"sv\", \"2\") }\n",
+            "${property(\"sv\")}",
+            None,
+        ),
+        (
+            "extra.apply { set(k, \"2\") }\n",
+            "${property(\"sv\")}",
+            None,
+        ),
+        (
+            "with(extra) { set(\"sv\", \"2\") }\n",
+            "${property(\"sv\")}",
+            None,
+        ),
+        (
+            "mapOf(\"sv\" to \"2\").forEach { (a, b) -> extra[a] = b }\n",
+            "${extra[\"sv\"]}",
+            None,
+        ),
+        (
+            "val e = extra\ne[\"sv\"] = \"2\"\n",
+            "${extra[\"sv\"]}",
+            None,
+        ),
+        (
+            "val sv = \"2\"\nsetProperty(\"sv\", \"4\")\n",
+            "${property(\"sv\")}",
+            None,
+        ),
+        ("val sv = \"2\"\nsetProperty(\"sv\", \"4\")\n", "$sv", None),
+        // A property needs its call: a name alone is something else.
+        ("", "$other", None),
+        ("", "$named", Some("7")),
+        ("", "$sv", None),
+    ] {
+        let s = format!("{s}{}", dep(v));
+        assert_eq!(run(&s).as_deref(), want, "{s}");
+    }
+}
+
+/// A block that says more of the version.
+#[test]
+fn a_rich_version_is_read_or_said_not_to_be() {
+    let run = |s: &str| {
+        version_in(
+            "",
+            &format!("dependencies {{ {s} }}\n"),
+            &[],
+            "svc/build.gradle",
+        )
+    };
+    for (s, want) in [
+        (
+            "api('org.ex:left:1') { version { strictly '3' } }",
+            Some("3"),
+        ),
+        (
+            "api('org.ex:left:1') { version { require('3') } }",
+            Some("3"),
+        ),
+        ("api('org.ex:left') { version { strictly '3' } }", Some("3")),
+        (
+            "api 'org.ex:left:1', { version { strictly '3' } }",
+            Some("3"),
+        ),
+        ("api('org.ex:left:1') { exclude group: 'x' }", Some("1")),
+        ("api('org.ex:left:1') { version { strictly sv } }", None),
+        (
+            "api('org.ex:left:1') { version { strictly \"$sv\" } }",
+            None,
+        ),
+        ("api('org.ex:left:1') { version { prefer '3' } }", None),
+        (
+            "api('org.ex:left:1') { version { strictly '[1, 4['; prefer '3' } }",
+            None,
+        ),
+        ("api('org.ex:left:1') { version(f) }", None),
+    ] {
+        let (v, certain) = run(s);
+        assert_eq!(certain.then_some(v).flatten().as_deref(), want, "{s}");
+    }
+    let long = format!("api('org.ex:left:1') {{ {} }}", "a; ".repeat(400));
+    assert!(!run(&long).1);
+    let short = format!("api('org.ex:left:1') {{ {} }}", "a; ".repeat(100));
+    assert!(run(&short).1);
+}
+
+/// A project or a configuration that a script keeps can get anything.
+#[test]
+fn a_project_that_is_kept_is_noted() {
+    let adds = "c.dependencies.add(d)\n";
+    let reached = |s: &str| {
+        let s = format!("{s}\n{adds}");
+        svc_noted("", "", &[("other/build.gradle", s.as_str())])
+    };
+    for s in [
+        "def c = project(':svc').configurations.api",
+        "def c\nc = project(':svc').configurations.api",
+        "def c = project(':svc').configurations",
+        "def c = project(':svc').configurations['api']",
+        "def c = project(':svc').configurations.getByName('api')",
+        "ext.c = project(':svc').configurations.api",
+        "ext { c = project(':svc').configurations.api }",
+        "Object c = project(':svc').configurations.api",
+        "def c = [project(':svc').configurations.api]",
+        "def c = [a, project(':svc').configurations.api]",
+        "def c = [a: project(':svc').configurations.api]",
+        "def c = x ? project(':svc').configurations.api : y",
+        "def c() { project(':svc').configurations.api }",
+        "def c() { return project(':svc').configurations.api }",
+        "def c = { project(':svc').configurations.api }",
+        "def f(c) { y }\nf(project(':svc').configurations.api)",
+        "def f(a, c) { y }\nf(x, project(':svc').configurations.api)",
+        "def c = rootProject.childProjects.svc.configurations.api",
+        "def c = rootProject",
+        "def c = rootProject.subprojects.findAll { x }",
+        "def c = a + rootProject.subprojects",
+        "def c = project.rootProject.project(':svc').configurations.api",
+    ] {
+        assert!(reached(s), "{s}");
+    }
+    for s in [
+        "x(project(':svc').configurations.api)",
+        "classpath = project(':svc').configurations.api",
+        "x.classpath = project(':svc').configurations.api",
+        "def c = project(':svc').configurations.api.files",
+        "def c = project(':svc').version",
+        "def c = rootProject.sv",
+        "def c = rootProject.file('a')",
+        "def c = rootProject.ext.b",
+        "if (rootProject.x == y) { }",
+        "xs.each { project(':svc').configurations.api }",
+    ] {
+        assert!(!reached(s), "{s}");
+    }
+    // The XML of a POM has dependencies of its own.
+    let xml = "def c = rootProject.subprojects.findAll { x }\nconfigurations.api.more(d)\npom.withXml { asNode().dependencies.each { y } }\n";
+    assert!(!svc_noted("", "", &[("other/build.gradle", xml)]));
+}
+
+/// Who uses one thing of a source file does not use the others.
+#[test]
+fn a_source_counts_by_what_it_defines() {
+    let run = |source: &str, script: &str| with_logic(source, script);
+    let adds = "fun Project.more() { dependencies.add(\"api\", \"org.ex:left:1\") }\n";
+    let sets = "val Project.sourceSets get() = the<SourceSetContainer>()\n";
+    for source in [format!("{sets}{adds}"), format!("{adds}{sets}")] {
+        assert!(!run(&source, "sourceSets { }\n"), "{source}");
+        assert!(run(&source, "more()\n"), "{source}");
+    }
+    // One that uses the other, and code outside of all.
+    let uses = format!("{adds}fun Project.wrap() {{ more() }}\nfun Project.b() {{ }}\n");
+    assert!(run(&uses, "wrap()\n"));
+    assert!(!run(&uses, "b()\n"));
+    let before = format!("dependencies.add(\"api\", d)\n{sets}");
+    assert!(run(&before, "sourceSets { }\n"));
+    let applies = format!("fun Project.more() {{ apply(from = \"a.gradle\") }}\n{sets}");
+    assert!(run(&applies, "more()\n"));
+    assert!(!run(&applies, "sourceSets { }\n"));
+    // Brackets without a partner: nothing says what is whose.
+    let open = format!("{sets}fun Project.more() {{ dependencies.add(\"api\", d)\n");
+    assert!(run(&open, "sourceSets { }\n"));
+    // A class inside another.
+    let inner = "object A { object B { fun f(p: Project) { p.dependencies.add(\"api\", d) } } }\nobject C { }\n";
+    assert!(run(inner, "B.f(project)\n"));
+    assert!(!run(inner, "C.f(project)\n"));
+}
+
+/// The work of names over applied scripts grows with the build.
+#[test]
+fn the_work_of_applied_scripts_grows_with_the_build() {
+    use crate::work::steps_of;
+    let build = |n: usize, kind: &str| -> Vec<(String, String)> {
+        let all: String = (0..n)
+            .map(|i| format!("apply from: \"$rootDir/z{i}.gradle\"\n"))
+            .collect();
+        let settings = (0..n).map(|i| format!("include 'p{i}'\n")).collect();
+        let mut files = vec![("settings.gradle".to_string(), settings)];
+        let (root, each) = match kind {
+            "root" => (all, String::new()),
+            "each" => (
+                String::new(),
+                "apply from: \"$rootDir/all.gradle\"\n".into(),
+            ),
+            _ => ("apply from: 'z0.gradle'\n".into(), String::new()),
+        };
+        if kind == "each" {
+            let all: String = (0..n)
+                .map(|i| format!("apply from: 'z{i}.gradle'\n"))
+                .collect();
+            files.push(("all.gradle".into(), all));
+        }
+        files.push(("build.gradle".into(), root));
+        for i in 0..n {
+            let next = match kind {
+                "chain" if i + 1 < n => format!("apply from: 'z{}.gradle'\n", i + 1),
+                _ => String::new(),
+            };
+            files.push((format!("z{i}.gradle"), format!("{next}ext.v{i}='{i}'\n")));
+            let dep = format!("{each}dependencies {{ api \"org.ex:left:$v{i}\" }}\n");
+            files.push((format!("p{i}/build.gradle"), dep));
+        }
+        files
+    };
+    for kind in ["root", "each", "chain"] {
+        let steps = |n: usize| {
+            let files = build(n, kind);
+            let mut certain = 0;
+            let of = steps_of(|| {
+                let out = parse_all(&files, &[]);
+                let sure = out
+                    .dependencies
+                    .iter()
+                    .filter(|d| d.constraint.as_ref().is_some_and(|c| c.parsed));
+                certain = sure.count();
+            });
+            (of, certain)
+        };
+        let ((one, a), (two, b)) = (steps(300), steps(600));
+        if kind != "chain" {
+            assert!(two < one * 5 / 2, "{kind}: {one} {two}");
+            assert_eq!((a, b), (300, 600), "{kind}");
+        }
+        // Over the cap a value is there and not certain.
+        if kind == "chain" {
+            assert_eq!(a, 300);
+            let (many, c) = steps(900);
+            assert!(c < 900, "{c}");
+            assert!(many < 40 * super::gradle::MAX_GIVEN as u64, "{many}");
+        }
     }
 }

@@ -987,7 +987,9 @@ mod nested {
             ];
             let svc = [("svc/build.gradle", format!("{both}{}", uses(k)))];
             // The one that need not run in its own, and the other in the root.
-            let b = format!("{b}\n{}", uses(k));
+            // (`rootProject.ext.V` is only what the root has.)
+            let own = USES.len() - 2;
+            let b = format!("{b}\n{}", uses(k + usize::from(k % USES.len() == own)));
             let split = maybe.then(|| vec![("build.gradle", a), ("svc/build.gradle", b)]);
             [Some(root.to_vec()), Some(svc.to_vec()), split]
                 .into_iter()

@@ -603,15 +603,26 @@ fn operators(v: &rule::View<'_>, i: usize) -> &'static [&'static str] {
 /// A class or a helper of the build logic (Kotlin, Java or Groovy).
 #[derive(Debug, Clone, Default)]
 pub(super) struct Source {
-    /// Whether its code may add a dependency.
+    /// Its classes and objects, and the functions and properties outside of
+    /// them.
+    pub(super) defines: Vec<Definition>,
+    /// Whether code outside of these may add a dependency or applies a
+    /// script: it counts for each of them.
     pub(super) adds: bool,
-    /// Whether it applies a script.
-    pub(super) applies: bool,
-    /// The names by which it can be used: its classes and objects, and the
-    /// functions and properties outside of them.
-    pub(super) defines: Vec<String>,
-    /// How many of `defines`, from the first, are classes.
-    pub(super) classes: usize,
+    /// The properties that it sets in projects.
+    pub(super) values: rule::Values,
+}
+
+/// What a source file defines.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Definition {
+    /// The name by which it can be used; none for a plain literal.
+    pub(super) name: Option<String>,
+    pub(super) class: bool,
+    /// The classes inside of it, which have names of their own.
+    pub(super) nested: Vec<String>,
+    /// Whether its code may add a dependency, or applies a script.
+    pub(super) adds: bool,
     pub(super) plugins: Vec<Named>,
     pub(super) words: HashSet<String>,
 }
@@ -619,29 +630,74 @@ pub(super) struct Source {
 pub(super) fn of_source(src: &str, kotlin: bool, max_nesting: usize) -> Source {
     let toks = lex(src, kotlin, max_nesting);
     let m = matching(&toks);
-    let (mut defines, functions) = defines(&toks, kotlin);
-    let classes = defines.len();
-    defines.extend(functions);
-    let plugins = plugins(&toks, &m).into_iter().map(|(_, _, n)| n);
+    let starts = defines(&toks, kotlin);
+    let adds = |toks: &[Tok], m: &[usize]| {
+        rule::first_unread(toks, m, kotlin, rule::Of::Source).is_some()
+            || !applies(toks, m).is_empty()
+    };
+    // Each has the code up to the next one. A bracket or a quote without its
+    // partner can put the code of one into another.
+    let whole = rule::pairs(&toks, &m);
+    let ends = starts.iter().skip(1).map(|d| d.0).chain([toks.len()]);
+    let mut defines = Vec::new();
+    for ((start, class, name), end) in starts.iter().zip(ends) {
+        step(1);
+        let part = toks.get(*start..end).unwrap_or(&[]);
+        let m = matching(part);
+        let plugins = plugins(part, &m).into_iter().map(|(_, _, n)| n);
+        defines.push(Definition {
+            name: name.clone(),
+            class: *class,
+            nested: nested(part),
+            adds: adds(part, &m),
+            plugins: plugins.collect(),
+            words: words(part, &m, kotlin),
+        });
+    }
+    let first = starts.first().map_or(toks.len(), |d| d.0);
+    let before = toks.get(..first).unwrap_or(&[]);
     Source {
-        adds: rule::first_unread(&toks, &m, kotlin, rule::Of::Source).is_some(),
-        applies: !applies(&toks, &m).is_empty(),
+        adds: match whole {
+            true => adds(before, &matching(before)),
+            false => adds(&toks, &m),
+        },
         defines,
-        classes,
-        plugins: plugins.collect(),
-        words: words(&toks, &m, kotlin),
+        values: rule::Values::of_others(
+            &rule::View {
+                toks: &toks,
+                m: &m,
+                kotlin,
+            },
+            false,
+        ),
     }
 }
 
-/// The classes and objects of a source file, and its functions and Kotlin
-/// properties outside of them. A property that is only a literal has no code.
-fn defines(toks: &[Tok], kotlin: bool) -> (Vec<String>, Vec<String>) {
-    let mut classes = Vec::new();
-    let mut functions = Vec::new();
+/// The names of the classes inside the braces of `toks`.
+fn nested(toks: &[Tok]) -> Vec<String> {
+    let mut depth = 0usize;
+    let mut out = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        step(1);
+        depth += usize::from(t.is_p('{'));
+        depth = depth.saturating_sub(usize::from(t.is_p('}')));
+        let class = ["class", "object", "interface"].iter().any(|w| t.is_id(w));
+        let name = toks.get(i + 1).filter(|n| n.kind == Kind::Ident);
+        out.extend(name.filter(|_| class && depth > 0).map(|n| n.text.clone()));
+    }
+    out
+}
+
+/// Where the classes and objects of a source file, its functions and its
+/// Kotlin properties outside of them start, whether it is a class, and the
+/// name. A property that is only a literal has no code, and no name here.
+fn defines(toks: &[Tok], kotlin: bool) -> Vec<(usize, bool, Option<String>)> {
+    let mut out = Vec::new();
     let mut depth = 0usize;
     // Around the parameters of a class or a function.
     let mut round = 0usize;
     for (i, t) in toks.iter().enumerate() {
+        step(1);
         if t.is_p('{') {
             depth += 1;
         } else if t.is_p('}') {
@@ -649,15 +705,20 @@ fn defines(toks: &[Tok], kotlin: bool) -> (Vec<String>, Vec<String>) {
         }
         round += usize::from(t.is_p('('));
         round = round.saturating_sub(usize::from(t.is_p(')')));
-        let top = depth == 0 && round == 0;
-        if kotlin && top && (t.is_id("val") || t.is_id("var")) {
-            functions.extend(property(toks, i));
+        if depth > 0 || round > 0 {
+            continue;
+        }
+        if kotlin && (t.is_id("val") || t.is_id("var")) {
+            out.push((i, false, property(toks, i)));
             continue;
         }
         let class = ["class", "object", "interface"].iter().any(|w| t.is_id(w));
         let name = if class {
+            // `X::class`, `T.class` of an annotation.
+            let of = i.checked_sub(1).and_then(|k| toks.get(k));
             toks.get(i + 1)
-        } else if t.is_id("fun") && depth == 0 {
+                .filter(|_| !of.is_some_and(|b| b.is_p(':') || b.is_p('.')))
+        } else if t.is_id("fun") {
             // The last word before the parameters: `fun Project.name(`.
             toks.get(i + 1..)
                 .unwrap_or(&[])
@@ -669,13 +730,10 @@ fn defines(toks: &[Tok], kotlin: bool) -> (Vec<String>, Vec<String>) {
             None
         };
         if let Some(n) = name.filter(|n| n.kind == Kind::Ident) {
-            match class {
-                true => classes.push(n.text.clone()),
-                false => functions.push(n.text.clone()),
-            }
+            out.push((i, class, Some(n.text.clone())));
         }
     }
-    (classes, functions)
+    out
 }
 
 /// Most tokens of the type and the name of a property that are looked at.
@@ -899,14 +957,28 @@ mod tests {
         let block = "dependencies { classpath 'g:a:1' }";
         assert_eq!(reach_of(block, false, ScriptKind::Settings).adds, Some(1));
         assert!(of_source(block, true, 64).adds);
+        let of = of_source(
+            &format!("fun f() {{ {block} }}\nval p get() = 1\n"),
+            true,
+            64,
+        );
+        assert!(!of.adds && of.defines[0].adds && !of.defines[1].adds);
     }
 
     #[test]
     fn the_names_of_a_source_are_found() {
         let kotlin = "class P : Plugin<Project> { override fun apply(t: Project) {} }\nfun Project.addCommon() {}\n";
-        assert_eq!(of_source(kotlin, true, 64).defines, ["P", "addCommon"]);
+        let names = |src: &str, kotlin| -> Vec<String> {
+            let defines = of_source(src, kotlin, 64).defines.into_iter();
+            defines
+                .flat_map(|d| d.name.into_iter().chain(d.nested))
+                .collect()
+        };
+        assert_eq!(names(kotlin, true), ["P", "addCommon"]);
         let groovy = "class C { static void common(h) { return make(h) } }";
-        assert_eq!(of_source(groovy, false, 64).defines, ["C"]);
+        assert_eq!(names(groovy, false), ["C"]);
+        let inner = "class C { class D { } }\nfun f(x: Any) = x::class\nval S = \"a\"\n";
+        assert_eq!(names(inner, true), ["C", "D", "f"]);
     }
 
     /// What a file has is one line after the other here: twice the line is
@@ -937,7 +1009,7 @@ mod tests {
                     let toks = lex(&src, true, 64);
                     let m = matching(&toks);
                     let ids = registered(&toks, &m);
-                    assert!(reach.applies.len() + source.plugins.len() + ids.len() <= 8 * n);
+                    assert!(reach.applies.len() + source.defines.len() + ids.len() <= 8 * n);
                 });
                 (of, lex(&src, true, 64).len() as u64)
             };

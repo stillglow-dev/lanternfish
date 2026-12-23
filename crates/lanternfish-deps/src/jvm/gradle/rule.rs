@@ -50,7 +50,7 @@
 use std::collections::{HashMap, HashSet};
 
 pub(in crate::jvm) use super::places::Others;
-pub(super) use super::values::Values;
+pub(in crate::jvm) use super::values::Values;
 use super::values::{first_word, hangs_on};
 use super::{BROKEN, Kind, NO_MATCH, Tok, Val, idents_of, places, stmt_start};
 use crate::work::step;
@@ -760,6 +760,15 @@ pub(super) fn is_handler(s: &str) -> bool {
         || s.starts_with("DependencyHandler")
 }
 
+/// Whether every bracket and quote has its match.
+pub(in crate::jvm) fn pairs(toks: &[Tok], m: &[usize]) -> bool {
+    let bracket = |t: &Tok| ['(', ')', '[', ']', '{', '}'].iter().any(|&c| t.is_p(c));
+    toks.iter().zip(m).all(|(t, m)| {
+        step(1);
+        !(t.is_p(BROKEN) || (*m == NO_MATCH && bracket(t)))
+    })
+}
+
 /// The first bracket or quote that has no match, in a script that has
 /// dependencies.
 fn broken(v: &View<'_>) -> Option<u32> {
@@ -1237,6 +1246,11 @@ impl<'t> Own<'t> {
                     && !["return", "else", "in"].iter().any(|w| b.is_id(w))
             });
             if typed && (v.p(i + 1, '=') || v.p(i + 1, ':') || v.p(i + 1, ';')) {
+                own.variables.insert(&t.text);
+            }
+            // `def x` alone.
+            if v.back(i, 1).is_some_and(|b| b.is_id("def")) && next.is_none_or(|n| n.line > t.line)
+            {
                 own.variables.insert(&t.text);
             }
             if t.is_id("fun") || t.is_id("def") || t.is_id("void") {
