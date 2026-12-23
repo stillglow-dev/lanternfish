@@ -73,9 +73,10 @@ lanternfish-scm bbcloud_live live_workspace_contract needs a live Bitbucket Clou
 lanternfish-harness lanternfish-harness zoekt::tests::zoekt_index_refuses_a_refreshed_mirror needs the zoekt binaries
 '
 
-# What a script test may say it skipped, as a pattern of the whole line.
-# macOS gives its users the group staff, never one of their own.
-SCRIPT_MAY_SKIP='^skip \[.*\] the user.s own private group: '
+# What a script test may say it skipped, as an extended pattern of the whole
+# line. macOS gives its users the group staff, never one of their own, and it
+# has no /dev/full.
+SCRIPT_MAY_SKIP='^skip \[.*\] (the user.s own private group: |full: no /dev/full here$)'
 
 rows() { # table: its rows, without the empty ones
   printf '%s\n' "$1" | sed '/^ *$/d'
@@ -356,7 +357,7 @@ run_scripts() {
     cat "$one" >>"$log"
     echo "== $f: exit $rc" >>"$log"
     # unittest's own words for it are "OK (skipped=1)".
-    skipped="$(grep -E '^(skip |OK \(skipped=)' "$one" | grep -v "$SCRIPT_MAY_SKIP")"
+    skipped="$(grep -E '^(skip |OK \(skipped=)' "$one" | grep -vE "$SCRIPT_MAY_SKIP")"
     if [ "$rc" -eq 0 ] && [ -z "$skipped" ]; then
       echo "  ok    $f"
     elif [ "$rc" -eq 0 ]; then

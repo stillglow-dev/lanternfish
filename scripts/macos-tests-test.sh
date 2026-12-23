@@ -251,6 +251,9 @@ check "... in unittest's words too" 1 "$rc" "$out" "OK (skipped=2)"
 printf 'echo "skip [sh] the user'"'"'s own private group: not named after it"\n' >"$TMP/repo/ops/bad-test.sh"
 run good scripts
 check "... unless every Mac skips it" 0 "$rc" "$out" "ok    ops/bad-test.sh"
+printf 'echo "skip [sh] full: no /dev/full here"\n' >"$TMP/repo/ops/bad-test.sh"
+run good scripts
+check "... as a full disk: macOS has no /dev/full" 0 "$rc" "$out" "ok    ops/bad-test.sh"
 rm "$TMP/repo/ops/bad-test.sh" "$TMP/repo/ops/test_good.py" "$TMP/repo/scripts/good-test.sh"
 run good scripts
 check "no test file at all fails" 1 "$rc" "$out" "no test file was found"
