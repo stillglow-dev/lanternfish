@@ -1443,6 +1443,42 @@ fn the_log_says_what_happened() {
     assert_eq!(names(&l)[2..], failed);
     // Named once in a process.
     assert_eq!(names(&logged(&h)), failed);
+
+    // Several names, and how many when there are more than five.
+    for n in 1..=6 {
+        std::fs::write(fx.dir().join(format!("other-{n}")), "theirs").unwrap();
+    }
+    let l = logged(&fx.host(""));
+    let said = l[0]["error"].as_str().unwrap();
+    assert!(said.contains(" 7 entries "), "{said}");
+    let named = said.matches("other-").count() + said.matches("notes.txt").count();
+    assert_eq!(named, 5, "{said}");
+
+    // What cannot be removed at the end of a build.
+    let (dir, aside) = (fx.dir(), fx.root.join("aside"));
+    let h = fx.host_of(With(move |_: &BuildInput<'_>| {
+        std::fs::rename(&dir, &aside).unwrap();
+        panic!("this build panics");
+    }));
+    let l = logged(&h);
+    let at_end = [failed[0], "deps_cleanup_failed", failed[1]];
+    assert_eq!(names(&l)[1..], at_end);
+    assert!(l[2]["error"].as_str().unwrap().contains("listing"), "{l:?}");
+}
+
+/// The free space is that of `data_dir`, where the graph goes.
+#[test]
+fn the_free_space_is_measured_on_the_data_dir() {
+    let _log = log_sink::shared();
+    let fx = Fx::new();
+    fx.publish();
+    let data = fx.root.join("data");
+    let h = Host::with_free_space(
+        &config(&fx.root, ""),
+        fx.builder("test-1"),
+        Box::new(move |p| (p == data).then_some(u64::MAX)),
+    );
+    assert!(matches!(fx.wake(&h.unwrap()), Outcome::Built(_)));
 }
 
 /// `check-config` counts nothing that stays, or that is on another file

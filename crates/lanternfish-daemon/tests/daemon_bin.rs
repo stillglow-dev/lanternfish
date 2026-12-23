@@ -1316,3 +1316,65 @@ fn deps_of_somebody_else_stay() {
         assert!(!d.log.lock().unwrap().contains("deps_"), "{what}");
     }
 }
+
+/// The process ends only when the thread of the graph builds has: what that
+/// thread does after the shutdown is still logged.
+#[test]
+fn a_shutdown_waits_for_the_deps_thread() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let end = |d: &mut common::Daemon| {
+        let status = common::eventually(Duration::from_secs(30), "the end", || {
+            d.child.try_wait().unwrap()
+        });
+        assert!(status.success(), "{status:?}");
+    };
+    // A generation, without which no build is due.
+    let mut d = common::spawn(&deps_config(dir.path(), "", ""), &[]);
+    d.wait_query(Duration::from_secs(60));
+    common::eventually(Duration::from_secs(60), "a generation", || {
+        dir.path().join("data/index/CURRENT").exists().then_some(())
+    });
+    common::send_sigterm(&d.child);
+    end(&mut d);
+
+    // The thread asks for the free disk space, and a FIFO holds it there.
+    let fifo = dir.path().join("free");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let env = [
+        ("LANTERNFISH_TEST_DEPS", "1".to_string()),
+        (
+            "LANTERNFISH_TEST_FREE_BYTES_FILE",
+            fifo.display().to_string(),
+        ),
+    ];
+    let c = deps_config(dir.path(), "", "[deps]\nenabled = true");
+    let mut d = common::spawn(&c, &env);
+    d.wait_query(Duration::from_secs(60));
+    // Opens once somebody reads.
+    let mut held = common::eventually(Duration::from_secs(60), "a reader", || {
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).custom_flags(libc::O_NONBLOCK);
+        o.open(&fifo).ok()
+    });
+    common::send_sigterm(&d.child);
+    common::eventually(Duration::from_secs(60), "the shutdown", || {
+        let log = d.log.lock().unwrap();
+        log.contains("\"event\":\"shutdown\"").then_some(())
+    });
+    held.write_all(b"no number").expect("the thread still runs");
+    drop(held);
+    end(&mut d);
+    let what = "the thread's last event";
+    common::eventually(Duration::from_secs(10), what, || {
+        let log = d.log.lock().unwrap();
+        log.contains("deps_disk_floor").then_some(())
+    });
+    assert!(!d.log.lock().unwrap().contains("deps_stop_timeout"));
+}

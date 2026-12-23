@@ -1257,7 +1257,6 @@ pub fn run(cfg: Config) -> Result<()> {
         true => DepsThread::start(&cfg)?,
         false => None,
     };
-    let deps_signal = deps.as_ref().map(|d| d.signal.clone());
     let index_state = has(Role::Index).then(|| Arc::new(Mutex::new(IndexState::default())));
     if let Some(state) = &index_state {
         let (cfg, wake, serving, state, gate, startup, deps) = (
@@ -1267,7 +1266,7 @@ pub fn run(cfg: Config) -> Result<()> {
             state.clone(),
             gate.clone(),
             startup.clone(),
-            deps_signal.clone(),
+            deps.as_ref().map(|d| d.signal.clone()),
         );
         spawn_role("index".into(), died_tx.clone(), move || {
             if !gate.wait(&wake) {
@@ -1350,7 +1349,6 @@ pub fn run(cfg: Config) -> Result<()> {
         static_refused,
         enroll_refused,
         not_ready.unwrap_or_default(),
-        deps_signal,
     ));
 
     // Shutdown: every loop finishes its current step; nothing relies on
@@ -1369,9 +1367,8 @@ pub fn run(cfg: Config) -> Result<()> {
             &[("waited_s", Value::from(SYNC_STOP_WAIT.as_secs()))],
         );
     }
-    // The build has been told to stop when the shutdown began. It shares
-    // the bound above, and a build that does not end is left behind:
-    // nothing it has not finished is ever read.
+    // The build shares the bound above. One that does not end is left
+    // behind: nothing it has not finished is ever read.
     if let Some(d) = &deps {
         d.signal.stop();
         if !d
@@ -2551,7 +2548,6 @@ async fn serve_main(
     static_refused: Arc<AtomicU64>,
     enroll_refused: Arc<crate::enroll::EnrollCounters>,
     not_ready: Arc<Mutex<Option<&'static str>>>,
-    deps: Option<Arc<deps_build::Signal>>,
 ) -> Result<()> {
     // TLS material is read once, here (rotation needs a restart).
     let tls = match &cfg.serve.tls {
@@ -2618,18 +2614,13 @@ async fn serve_main(
     });
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let shutdown = async move {
-        let r = tokio::select! {
+        tokio::select! {
             _ = tokio::signal::ctrl_c() => Ok(()),
             _ = term.recv() => Ok(()),
             // A closed channel (no role threads in this process) is not
             // an end: the branch is then disabled.
             Ok(why) = &mut fatal => Err(anyhow::anyhow!("a role thread ended: {why}")),
-        };
-        // A graph build ends while the listeners finish.
-        if let Some(d) = deps {
-            d.stop();
         }
-        r
     };
     tokio::pin!(shutdown);
 
