@@ -393,7 +393,7 @@ pub(crate) fn list_commits_with_cancel(
         digest,
         cancel,
     };
-    serve_list_page(core, p, &ctx, &request, resume.as_ref()).inspect_err(|e| {
+    let mut env = serve_list_page(core, p, &ctx, &request, resume.as_ref()).inspect_err(|e| {
         // A cancelled page, and a page refused because another page of the
         // same chain holds it, leave the chain to the page that holds it.
         if e.code != ErrorCode::Cancelled && e.code != ErrorCode::Overloaded {
@@ -403,7 +403,9 @@ pub(crate) fn list_commits_with_cancel(
                 .unwrap_or_else(|e| e.into_inner())
                 .take();
         }
-    })
+    })?;
+    env.query_note = a.author.as_deref().and_then(crate::meta::query_note);
+    Ok(env)
 }
 
 struct ListPage<'a> {

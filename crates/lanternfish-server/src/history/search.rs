@@ -213,6 +213,16 @@ fn coverage_entry(repo: &str, walked: usize, total: Option<usize>) -> Value {
 }
 
 impl Request {
+    /// The note on the query as written, or on the `author` argument.
+    fn query_note(&self) -> Option<&'static str> {
+        crate::meta::query_note(&self.args.query).or_else(|| {
+            self.query
+                .author
+                .as_deref()
+                .and_then(crate::meta::query_note)
+        })
+    }
+
     fn digest(&self, show_emails: bool) -> [u8; 32] {
         let mut h = blake3::Hasher::new_derive_key("lanternfish-search-history-commits-v1");
         field(&mut h, self.args.query.as_bytes());
@@ -400,8 +410,13 @@ fn bind_search_roots(hasher: &mut blake3::Hasher, visible: &str, roots: &BTreeSe
     }
 }
 
-fn search_refusal(ctx: &Ctx, reason: spill::Refusal) -> Result<Value, ToolError> {
-    let env = spill_refusal(ctx, reason, Vec::<Value>::new());
+fn search_refusal(
+    ctx: &Ctx,
+    note: Option<&'static str>,
+    reason: spill::Refusal,
+) -> Result<Value, ToolError> {
+    let mut env = spill_refusal(ctx, reason, Vec::<Value>::new());
+    env.query_note = note;
     let mut answer = serde_json::to_value(env).map_err(|_| ToolError::internal())?;
     answer["meta"] = json!({"merges":"no diff"});
     answer["history"] = json!([]);
@@ -456,6 +471,7 @@ impl Request {
         resume: Option<Frontier>,
     ) -> Result<(Value, Continuation), ToolError> {
         let none = |v: Value| (v, Continuation::default());
+        let note = self.query_note();
         let cfg = core.history_config();
         let digest = self.digest(cfg.show_emails);
         let scope = ctx.scope_where(
@@ -482,6 +498,7 @@ impl Request {
                 }),
             );
             env.order = ORDER_HISTORY;
+            env.query_note = note;
             return serde_json::to_value(env)
                 .map(none)
                 .map_err(|_| ToolError::internal());
@@ -494,7 +511,7 @@ impl Request {
             minimum_coverage = minimum_coverage
                 .saturating_add(coverage_entry(repo, 0, Some(0)).to_string().len() + 1);
             if resume.is_none() && minimum_coverage > response_limit {
-                return search_refusal(ctx, spill::Refusal::ResponseBytes).map(none);
+                return search_refusal(ctx, note, spill::Refusal::ResponseBytes).map(none);
             }
             let handle = ctx.resolve_repo(repo)?;
             bind_search_roots(&mut tips, &tips_digest(ctx, &handle), &roots);
@@ -505,7 +522,7 @@ impl Request {
             return Err(expired(CHAIN_ENDED));
         }
         if minimum_coverage > response_limit {
-            return search_refusal(ctx, spill::Refusal::ResponseBytes).map(none);
+            return search_refusal(ctx, note, spill::Refusal::ResponseBytes).map(none);
         }
         let limits = Limits::new(timeout(ctx, true), cfg.max_output_bytes);
         cancel.start_clock_within(Some(
@@ -518,11 +535,12 @@ impl Request {
         if starts.is_empty() {
             let mut env = Envelope::of(ctx, skipped.is_empty(), None, skipped, Vec::<Value>::new());
             env.order = ORDER_HISTORY;
+            env.query_note = note;
             let mut answer = serde_json::to_value(env).map_err(|_| ToolError::internal())?;
             answer["meta"] = json!({"merges":"no diff"});
             answer["history"] = json!([]);
             if answer.to_string().len() > response_limit {
-                return search_refusal(ctx, spill::Refusal::ResponseBytes).map(none);
+                return search_refusal(ctx, note, spill::Refusal::ResponseBytes).map(none);
             }
             return Ok(none(answer));
         }
@@ -534,7 +552,7 @@ impl Request {
                     *slot() = Some(s.clone());
                     s
                 }
-                Err(e) => return search_refusal(ctx, e).map(none),
+                Err(e) => return search_refusal(ctx, note, e).map(none),
             }
         };
         let mut enumeration_rows = 0usize;
@@ -561,7 +579,7 @@ impl Request {
                         enumeration_rows = enumeration_rows.saturating_add(walk.len());
                         if let Err(e) = state.append(&walk, cfg) {
                             slot().take();
-                            return search_refusal(ctx, e).map(none);
+                            return search_refusal(ctx, note, e).map(none);
                         }
                     }
                     // This per-command limit cannot change on another page.
@@ -668,6 +686,7 @@ impl Request {
         let mut template =
             Envelope::of(ctx, false, Some(page_end), page_skips, Vec::<Value>::new());
         template.order = ORDER_HISTORY;
+        template.query_note = note;
         template.before = resume.as_ref().map(|r| r.rows);
         let mut header = serde_json::to_value(template).map_err(|_| ToolError::internal())?;
         header["meta"] = json!({"merges":"no diff"});
@@ -902,6 +921,7 @@ impl Request {
         let (mut env, uncapped) =
             Envelope::of_uncapped(ctx, why.is_none() && skipped.is_empty(), why, skipped, rows);
         env.order = ORDER_HISTORY;
+        env.query_note = note;
         let continuation = with_overflow(continuation, &uncapped, &env.skipped);
         env.before = resume.as_ref().map(|r| r.rows);
         // An ordinary k cut still has an exact top k. Any other shortfall
@@ -922,7 +942,7 @@ impl Request {
             // This terminal answer has no cursor. Release even a resumed
             // chain so the reader can immediately retry with a narrower scope.
             slot().take();
-            return search_refusal(ctx, spill::Refusal::ResponseBytes).map(none);
+            return search_refusal(ctx, note, spill::Refusal::ResponseBytes).map(none);
         }
         if let Some(record) = cursor_record {
             answer["cursor"] = core

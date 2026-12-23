@@ -712,6 +712,10 @@ pub fn glob(
     let absent = rows.is_empty();
     let mut env = Envelope::of(&ctx, complete, truncation, skipped, rows);
     env.absence(absent);
+    // A frozen set's answers stay as they were.
+    if !core.toolset().arm().is_frozen() {
+        env.query_note = crate::meta::query_note(&a.pattern);
+    }
     Ok(env)
 }
 
