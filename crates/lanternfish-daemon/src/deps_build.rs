@@ -469,13 +469,20 @@ fn is_at(dir: &File, name: &CStr, f: &File) -> std::io::Result<bool> {
     Ok(if_there(look_at(dir, name))?.is_some_and(|l| l.id == id))
 }
 
-/// Take away the second name of the lock that a kill at the end of
-/// [`take_or_make`] leaves. Any other file of that name stays.
-fn end_mark(held: &Held, dir: &Path) -> Result<()> {
+/// Take away [`MARK_TMP`] beside the lock if a kill in [`take_or_make`] left
+/// it: the second name of the lock, or the [`begun`] mark of a maker that came
+/// second. One whose maker still runs is locked, and stays; so does any other
+/// file of that name.
+fn end_mark(held: &Held, dir: &Path, euid: u32, stop: &AtomicBool) -> Result<()> {
     let tmp = dir.join(MARK_TMP);
-    let is_lock = is_at(&held.dir, MARK_TMP_AT, &held.lock);
-    if is_lock.with_context(|| format!("reading {}", tmp.display()))? {
+    let at = || format!("reading {}", tmp.display());
+    if is_at(&held.dir, MARK_TMP_AT, &held.lock).with_context(at)? {
         remove_tmp(&held.dir, &tmp, &held.lock)?;
+    } else if let Some(f) = begun(&held.dir, euid).with_context(at)?
+        && hold(&f, &tmp, &Wait::new(stop)).is_ok()
+        && is_begun(&f, euid).with_context(at)?
+    {
+        remove_tmp(&held.dir, &tmp, &f)?;
     }
     Ok(())
 }
@@ -506,7 +513,9 @@ fn remove_tmp(d: &File, tmp: &Path, f: &File) -> Result<bool> {
 /// count. Any other is refused, unchanged.
 ///
 /// The mark is locked before it gets the name `lock`, and never replaces a file
-/// of that name: of two makers at once, one is refused.
+/// of that name: of two makers at once, one is refused. Whichever is killed,
+/// and wherever: what stays is the lock, with or without a [`MARK_TMP`] that
+/// [`end_mark`] takes away, or that alone, or nothing.
 ///
 /// Everything is looked at and made through the one open directory, so what
 /// was checked is what is written to.
@@ -529,7 +538,7 @@ fn take_or_make(dir: &Path, euid: u32, stop: &AtomicBool) -> Result<Held> {
     if let Some(lock) = lock_marked(&d, dir, euid, stop)? {
         let held = Held { dir: d, lock };
         private(&held.dir, dir)?;
-        end_mark(&held, dir)?;
+        end_mark(&held, dir, euid, stop)?;
         return Ok(held);
     }
     let mut names = some_names(&d).with_context(|| format!("listing {}", dir.display()))?;
@@ -893,7 +902,7 @@ pub(crate) fn remove_dir(dir: &Path, stop: &AtomicBool) -> Result<()> {
         return Ok(());
     };
     private(&held.dir, dir)?;
-    end_mark(&held, dir)?;
+    end_mark(&held, dir, euid, stop)?;
     let others = clear(&held, dir, &[LOCK_FILE])?;
     log_others(dir, &others);
     // Only then may the mark go.
@@ -2872,7 +2881,7 @@ mod tests {
     /// without the mark is not touched.
     #[test]
     fn a_temporary_mark_that_changes_while_it_is_waited_for_stays() {
-        for locked in [false] {
+        for locked in [false, true] {
             for other_file in [false, true] {
                 let what = format!("beside the lock: {locked}, another file: {other_file}");
                 let tmp = tempfile::tempdir().unwrap();
@@ -2929,6 +2938,386 @@ mod tests {
         };
         assert!(opened(&ours).is_some());
         assert!(opened(&theirs).is_none());
+    }
+
+    // ---- two makers
+
+    /// What a maker that lost to another and was killed leaves beside the lock
+    /// goes with the next build, and with a removal; a file of others, or of a
+    /// maker that still runs, stays.
+    #[test]
+    fn a_begun_mark_beside_the_lock_goes() {
+        type Act = fn(&Path) -> Result<()>;
+        let acts: [Act; 2] = [|d| make(d).map(drop), |d| remove_dir(d)];
+        for (n, act) in acts.into_iter().enumerate() {
+            for len in [0, 5, LOCK_MARK.len()] {
+                let tmp = tempfile::tempdir().unwrap();
+                let dir = tmp.path().join("deps");
+                std::fs::create_dir(&dir).unwrap();
+                mark(&dir);
+                std::fs::write(dir.join(MARK_TMP), &LOCK_MARK[..len]).unwrap();
+                act(&dir).unwrap();
+                let left: &[&str] = if n == 0 { &[LOCK_FILE] } else { &[] };
+                assert_eq!(names(&dir), left, "{len}");
+                assert_eq!(dir.exists(), n == 0, "{len}");
+            }
+            for what in ["text", "a second name", "a link to the lock", "running"] {
+                let tmp = tempfile::tempdir().unwrap();
+                let dir = tmp.path().join("deps");
+                std::fs::create_dir(&dir).unwrap();
+                mark(&dir);
+                let p = dir.join(MARK_TMP);
+                std::fs::write(&p, if what == "text" { "theirs" } else { "" }).unwrap();
+                if what == "a second name" {
+                    std::fs::hard_link(&p, tmp.path().join("theirs")).unwrap();
+                }
+                if what == "a link to the lock" {
+                    std::fs::remove_file(&p).unwrap();
+                    std::os::unix::fs::symlink(LOCK_FILE, &p).unwrap();
+                }
+                let f = File::open(&p).unwrap();
+                if what == "running" {
+                    f.try_lock().unwrap();
+                }
+                let before = stamps(&p);
+                act(&dir).unwrap();
+                assert_eq!(stamps(&p), before, "{what}");
+            }
+        }
+    }
+
+    /// The wait for a maker that still runs ends with a stop, and nothing of
+    /// that maker goes.
+    #[test]
+    fn a_stop_ends_the_wait_for_another_maker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("deps");
+        std::fs::create_dir(&dir).unwrap();
+        mark(&dir);
+        let running = File::create(dir.join(MARK_TMP)).unwrap();
+        running.try_lock().unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let (s, (tx, waits)) = (stop.clone(), std::sync::mpsc::channel());
+        ON_STEP.set(Some(Box::new(move |what| {
+            if what == format!("wait for {MARK_TMP}") {
+                tx.send(()).unwrap();
+                s.store(true, Ordering::SeqCst);
+            }
+        })));
+        let made = take_or_make(&dir, Ids::current().euid, &stop);
+        ON_STEP.set(None);
+        made.unwrap();
+        assert_eq!(waits.try_iter().count(), 1);
+        assert!(dir.join(MARK_TMP).exists());
+    }
+
+    type Act = fn(&Path, &AtomicBool) -> Result<Option<Held>>;
+
+    /// As a wake-up of the host begins.
+    const MAKER: Act = |d, stop| {
+        end_removal(d)?;
+        take_or_make(d, Ids::current().euid, stop).map(Some)
+    };
+    const REMOVER: Act = |d, stop| super::remove_dir(d, stop).map(|()| None);
+
+    enum At {
+        Step(String),
+        /// `None`: killed.
+        End(Option<Result<Option<Held>, String>>),
+    }
+
+    /// A maker or a remover on a thread of its own that stands before each of
+    /// its steps until it is told to go on or to die.
+    struct Player {
+        go: std::sync::mpsc::Sender<bool>,
+        news: std::sync::mpsc::Receiver<At>,
+        stop: std::sync::Arc<AtomicBool>,
+        at: At,
+    }
+
+    #[derive(PartialEq, Clone, Copy)]
+    enum Came {
+        /// It took all the steps.
+        There,
+        /// It waits for a lock.
+        Waits,
+        Ended,
+    }
+
+    impl Player {
+        fn start(dir: &Path, act: Act) -> Player {
+            let (go, orders) = std::sync::mpsc::channel();
+            let (tx, news) = std::sync::mpsc::channel();
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let (d, s) = (dir.to_path_buf(), stop.clone());
+            std::thread::spawn(move || {
+                let steps = tx.clone();
+                ON_STEP.set(Some(Box::new(move |s| {
+                    steps.send(At::Step(s.into())).unwrap();
+                    if !orders.recv().unwrap_or(false) {
+                        // A kill: it closes the files and does nothing else.
+                        std::panic::resume_unwind(Box::new("killed"));
+                    }
+                })));
+                let r = catch_unwind(AssertUnwindSafe(|| act(&d, &s)));
+                let r = r.ok().map(|r| r.map_err(|e| format!("{e:#}")));
+                let _ = tx.send(At::End(r));
+            });
+            let mut p = Player {
+                go,
+                news,
+                stop,
+                at: At::End(None),
+            };
+            p.look();
+            p
+        }
+
+        fn look(&mut self) {
+            let news = self.news.recv_timeout(Duration::from_secs(60));
+            self.at = news.expect("a maker hangs");
+        }
+
+        fn go(&mut self, n: usize) -> Came {
+            for _ in 0..n {
+                if matches!(self.at, At::End(_)) {
+                    return Came::Ended;
+                }
+                self.go.send(true).unwrap();
+                self.look();
+                if matches!(&self.at, At::Step(s) if s.starts_with("wait for")) {
+                    return Came::Waits;
+                }
+            }
+            match self.at {
+                At::End(_) => Came::Ended,
+                At::Step(_) => Came::There,
+            }
+        }
+
+        /// Kill it where it stands; gives the step.
+        fn kill(&mut self) -> Option<String> {
+            let At::Step(s) = &self.at else {
+                return None;
+            };
+            let s = s.clone();
+            self.go.send(false).unwrap();
+            self.look();
+            assert!(matches!(self.at, At::End(None)));
+            Some(s)
+        }
+
+        /// To its end, without waiting for a lock much longer.
+        fn finish(&mut self) {
+            while self.go(1) != Came::Ended {
+                if matches!(&self.at, At::Step(s) if s.starts_with("wait for")) {
+                    self.stop.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+
+        fn held(&self) -> Option<&Held> {
+            match &self.at {
+                At::End(Some(Ok(h))) => h.as_ref(),
+                _ => None,
+            }
+        }
+
+        fn release(&mut self) {
+            if self.held().is_some() {
+                self.at = At::End(None);
+            }
+        }
+    }
+
+    /// Where a killed maker or remover stood, for both.
+    type Kills = std::collections::BTreeSet<(Option<String>, Option<String>)>;
+
+    /// A copy in `to` of the state that kills leave in `data`; which names are
+    /// one file is part of it.
+    fn copy_state(data: &Path, to: &Path) {
+        let ino = |p: &Path| std::fs::metadata(p).map(|m| m.ino()).ok();
+        for n in names(data) {
+            let (from, to) = (data.join(&n), to.join(&n));
+            if from.is_dir() {
+                std::fs::create_dir(&to).unwrap();
+                copy_state(&from, &to);
+            } else if n == MARK_TMP && ino(&from) == ino(&data.join(LOCK_FILE)) {
+                // `lock` may not be there yet: it is copied by either.
+                let lock = to.with_file_name(LOCK_FILE);
+                std::fs::write(&lock, std::fs::read(&from).unwrap()).unwrap();
+                std::fs::hard_link(&lock, &to).unwrap();
+            } else if !to.exists() {
+                std::fs::write(&to, std::fs::read(&from).unwrap()).unwrap();
+            }
+        }
+    }
+
+    /// All plays of `acts` from the state that `start` leaves: the first goes
+    /// `i` steps, the second `j`, the first `k` more and is killed there, then
+    /// the second `l` more and is killed there; each number up to the one with
+    /// which it ends by itself instead. One that waits for a lock lets the
+    /// other go on. After each play, the next build works at once, and so does
+    /// a removal. Gives the number of plays, the kills and the states left.
+    fn all_plays(
+        start: Start,
+        acts: [Act; 2],
+    ) -> (usize, Kills, std::collections::BTreeSet<Vec<String>>) {
+        let (mut plays, mut kills) = (0, Kills::new());
+        let mut states = std::collections::BTreeSet::new();
+        let mut t = [0usize; 4];
+        loop {
+            let tmp = tempfile::tempdir().unwrap();
+            let [data, copy] = ["data", "copy"].map(|n| tmp.path().join(n));
+            std::fs::create_dir(&data).unwrap();
+            std::fs::create_dir(&copy).unwrap();
+            let dir = data.join("deps");
+            start(&dir);
+            let mut a = Player::start(&dir, acts[0]);
+            // Which numbers can no longer grow.
+            let mut full = [a.go(t[0]) != Came::There, false, false, false];
+            let mut b = Player::start(&dir, acts[1]);
+            full[1] = b.go(t[1]) != Came::There;
+            let mut killed = (None, None);
+            match a.go(t[2]) {
+                Came::There => killed.0 = a.kill(),
+                // It keeps the lock in every other play.
+                Came::Ended if (t[0] + t[1] + t[3]) % 2 == 0 => a.release(),
+                Came::Ended | Came::Waits => {}
+            }
+            full[2] = killed.0.is_none();
+            if a.held().is_some() {
+                b.stop.store(true, Ordering::SeqCst);
+            }
+            match b.go(t[3]) {
+                Came::There => killed.1 = b.kill(),
+                Came::Ended => {}
+                // Its turn comes when the other is through.
+                Came::Waits => {
+                    a.finish();
+                    a.release();
+                    b.finish();
+                }
+            }
+            full[3] = killed.1.is_none();
+            if b.held().is_some() {
+                a.stop.store(true, Ordering::SeqCst);
+            }
+            a.finish();
+            let what = format!("{t:?} {killed:?}");
+            assert!(
+                a.held().is_none() || b.held().is_none(),
+                "{what}: both hold"
+            );
+            for h in [&a, &b].into_iter().filter_map(Player::held) {
+                assert!(is_at(&h.dir, c"lock", &h.lock).unwrap(), "{what}");
+                let text = std::fs::read(dir.join(LOCK_FILE)).unwrap();
+                assert_eq!(text, LOCK_MARK, "{what}");
+            }
+            a.release();
+            b.release();
+            let mut left = names(&dir);
+            left.extend(names(&data));
+            left.sort();
+            let what = format!("{what} left {left:?}");
+            copy_state(&data, &copy);
+            // By itself, at the first try.
+            let works = |data: &Path, next: Act| {
+                let dir = data.join("deps");
+                if let Err(e) = next(&dir, &GO_ON) {
+                    panic!("{what}: {e:#}");
+                }
+                (names(data), names(&dir))
+            };
+            let made = (vec!["deps".to_string()], vec![LOCK_FILE.to_string()]);
+            assert_eq!(works(&data, MAKER), made, "{what}");
+            let text = std::fs::read(dir.join(LOCK_FILE)).unwrap();
+            assert_eq!(text, LOCK_MARK, "{what}");
+            let was = is_left(&copy.join("deps"));
+            let (beside, inside) = works(&copy, REMOVER);
+            // Without the mark nothing in `deps/` is removed: there may be the
+            // start of one, which the next build takes.
+            assert!(!was || beside.is_empty() || inside == [MARK_TMP], "{what}");
+            assert_eq!(works(&copy, MAKER), made, "{what}");
+            states.insert(left);
+            kills.insert(killed);
+            plays += 1;
+            // The next four numbers.
+            let Some(n) = (0..4).rev().find(|n| !full[*n]) else {
+                return (plays, kills, states);
+            };
+            t[n] += 1;
+            t[n + 1..].fill(0);
+        }
+    }
+
+    type Start = fn(&Path);
+
+    /// The states a play starts from: what one that was killed before leaves.
+    const STARTS: [(&str, Start); 5] = [
+        ("nothing", |_| {}),
+        ("a begun mark", |d| {
+            std::fs::create_dir(d).unwrap();
+            std::fs::write(d.join(MARK_TMP), &LOCK_MARK[..7]).unwrap();
+        }),
+        ("two names", |d| {
+            std::fs::create_dir(d).unwrap();
+            mark(d);
+            std::fs::hard_link(d.join(LOCK_FILE), d.join(MARK_TMP)).unwrap();
+        }),
+        ("a mark of a loser", |d| {
+            std::fs::create_dir(d).unwrap();
+            mark(d);
+            std::fs::write(d.join(MARK_TMP), "").unwrap();
+        }),
+        ("a removal", |d| {
+            std::fs::create_dir(d).unwrap();
+            std::fs::write(removed_mark(d), LOCK_MARK).unwrap();
+        }),
+    ];
+
+    fn play(start: usize, acts: [Act; 2]) {
+        let (what, start) = STARTS[start];
+        let (plays, kills, states) = all_plays(start, acts);
+        let both = kills.iter().filter(|(a, b)| a.is_some() && b.is_some());
+        let both = both.count();
+        eprintln!(
+            "{what}: {plays} plays, {} pairs of kills, {both} of both, left {states:?}",
+            kills.len()
+        );
+        // A removal has nothing to do where there is nothing of the program.
+        let ends = acts[0] as usize == REMOVER as usize && start as usize != STARTS[2].1 as usize;
+        assert!(both > 4 || ends, "{what}: {kills:?}");
+    }
+
+    /// Two makers, or a maker and a removal of another process, each killed at
+    /// every step of every play: the next build goes on by itself. (A test for
+    /// each start, so that they run side by side.)
+    macro_rules! plays {
+        ($($name:ident: $start:literal, $acts:expr;)*) => {$(
+            #[test]
+            fn $name() {
+                play($start, $acts);
+            }
+        )*};
+    }
+
+    plays! {
+        two_killed_makers_from_nothing: 0, [MAKER, MAKER];
+        two_killed_makers_from_a_begun_mark: 1, [MAKER, MAKER];
+        two_killed_makers_from_two_names: 2, [MAKER, MAKER];
+        two_killed_makers_from_a_mark_of_a_loser: 3, [MAKER, MAKER];
+        two_killed_makers_from_a_removal: 4, [MAKER, MAKER];
+        a_killed_maker_and_a_killed_removal_from_nothing: 0, [MAKER, REMOVER];
+        a_killed_maker_and_a_killed_removal_from_a_begun_mark: 1, [MAKER, REMOVER];
+        a_killed_maker_and_a_killed_removal_from_two_names: 2, [MAKER, REMOVER];
+        a_killed_maker_and_a_killed_removal_from_a_mark_of_a_loser: 3, [MAKER, REMOVER];
+        a_killed_maker_and_a_killed_removal_from_a_removal: 4, [MAKER, REMOVER];
+        a_killed_removal_and_a_killed_maker_from_nothing: 0, [REMOVER, MAKER];
+        a_killed_removal_and_a_killed_maker_from_a_begun_mark: 1, [REMOVER, MAKER];
+        a_killed_removal_and_a_killed_maker_from_two_names: 2, [REMOVER, MAKER];
+        a_killed_removal_and_a_killed_maker_from_a_mark_of_a_loser: 3, [REMOVER, MAKER];
+        a_killed_removal_and_a_killed_maker_from_a_removal: 4, [REMOVER, MAKER];
     }
 
     // ---- what the review planted
