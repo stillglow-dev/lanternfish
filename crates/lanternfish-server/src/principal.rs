@@ -573,6 +573,9 @@ impl Authenticator for StaticTokens {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::pin;
+    use std::task::{Context, Poll, Waker};
+
     use super::*;
 
     #[test]
@@ -856,30 +859,33 @@ mod tests {
         })
     }
 
+    /// Poll `f` once: `Pending` says it is waiting for something, with no
+    /// clock involved.
+    fn poll_once<F: Future>(f: std::pin::Pin<&mut F>) -> Poll<F::Output> {
+        f.poll(&mut Context::from_waker(Waker::noop()))
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn waiting_authentication_retries_once_after_the_refetch() {
         use std::sync::atomic::Ordering::SeqCst;
         // A fetch ends meanwhile and brings the key: accepted.
         let a = rotating(true);
-        let a2 = a.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            a2.ready.store(true, SeqCst);
-            a2.tx.send_modify(|n| *n += 1);
-        });
-        let p = authenticate_header_waiting(a.as_ref(), Some("Bearer t")).await;
+        let mut call = pin!(authenticate_header_waiting(a.as_ref(), Some("Bearer t")));
+        assert!(poll_once(call.as_mut()).is_pending(), "did not wait");
+        assert_eq!(a.tries.load(SeqCst), 1);
+        a.ready.store(true, SeqCst);
+        a.tx.send_modify(|n| *n += 1);
+        let p = call.await;
         assert_eq!(p.unwrap().id.as_str(), "alice");
         assert_eq!(a.tries.load(SeqCst), 2);
 
         // Nothing pending: refused at once, one attempt.
         let a = rotating(false);
-        let t = std::time::Instant::now();
+        let call = pin!(authenticate_header_waiting(a.as_ref(), Some("Bearer t")));
         assert!(
-            authenticate_header_waiting(a.as_ref(), Some("Bearer t"))
-                .await
-                .is_err()
+            matches!(poll_once(call), Poll::Ready(Err(_))),
+            "waited with nothing pending"
         );
-        assert!(t.elapsed() < std::time::Duration::from_millis(200));
         assert_eq!(a.tries.load(SeqCst), 1);
 
         // A header of the wrong shape is never retried, whatever is pending.
@@ -899,17 +905,19 @@ mod tests {
         // Pending, but the fetch never ends: refused after the bound.
         let a = rotating(true);
         let t = std::time::Instant::now();
-        assert!(
-            authenticate_header_waiting(a.as_ref(), Some("Bearer t"))
-                .await
-                .is_err()
-        );
+        let mut call = pin!(authenticate_header_waiting(a.as_ref(), Some("Bearer t")));
+        assert!(poll_once(call.as_mut()).is_pending(), "did not wait");
+        // A second timer of the same runtime, set after the wait's own and
+        // one second longer: however late the machine runs them, the
+        // wait's ends first.
+        let cap = tokio::time::sleep(KEY_REFETCH_WAIT + std::time::Duration::from_secs(1));
+        tokio::select! {
+            biased;
+            r = &mut call => assert!(r.is_err()),
+            () = cap => panic!("still waiting a second past the bound"),
+        }
         let took = t.elapsed();
         assert!(took >= KEY_REFETCH_WAIT, "{took:?}");
-        assert!(
-            took < KEY_REFETCH_WAIT + std::time::Duration::from_secs(1),
-            "{took:?}"
-        );
         assert_eq!(a.tries.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
