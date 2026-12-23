@@ -34,8 +34,9 @@ use lanternfish_index::SpikeEngine;
 use lanternfish_server::admission::{Budgets, CancelToken};
 use lanternfish_server::clock::{Clock, ManualClock};
 use lanternfish_server::core::{Core, CoreConfig};
+use lanternfish_server::diff::{MirrorDiff, RevisionDiff, TreeDiff};
 use lanternfish_server::principal::Principal;
-use lanternfish_server::snapshot::{IndexSnapshot, SpikeSnapshot, StaticSource};
+use lanternfish_server::snapshot::{IndexSnapshot, RepoInfo, SpikeSnapshot, StaticSource};
 use lanternfish_server::tools;
 use lanternfish_server::trees::reason_name;
 use lanternfish_server::visibility::{AllVisible, RefSetVisibility, Visibility, VisibleView};
@@ -1388,4 +1389,64 @@ fn a_page_with_a_patch_left_out_names_the_budget_too() {
         one += 1;
     }
     assert!(one > 0);
+}
+
+/// The mirrors' diffs, each marked as cut at the entry limit.
+#[derive(Debug, Default)]
+struct CutDiff(MirrorDiff);
+
+impl RevisionDiff for CutDiff {
+    fn diff(&self, repo: &RepoInfo, base: &str, head: &str) -> anyhow::Result<Arc<TreeDiff>> {
+        Ok(Arc::new(TreeDiff {
+            entries: self.0.diff(repo, base, head)?.entries.clone(),
+            truncated: true,
+        }))
+    }
+
+    fn commit_tree(&self, repo: &RepoInfo, commit: &str) -> anyhow::Result<String> {
+        self.0.commit_tree(repo, commit)
+    }
+
+    fn blob_sizes(&self, repo: &RepoInfo, oids: &[&str]) -> anyhow::Result<Vec<Option<u64>>> {
+        self.0.blob_sizes(repo, oids)
+    }
+
+    fn read_blobs(&self, repo: &RepoInfo, oids: &[&str]) -> anyhow::Result<Vec<Option<Vec<u8>>>> {
+        self.0.read_blobs(repo, oids)
+    }
+}
+
+/// A diff cut at its entry limit is a budget cut of every page: one that
+/// ends on `k` or the caps names it too, with no patch left out.
+#[test]
+fn a_page_of_a_cut_diff_names_the_budget_too() {
+    let a = json!({"repo": "fixtures/edge", "base": "main", "head": "next"});
+    for (k, response_bytes, end) in [(3, 256 << 10, "k_limit"), (10_000, 900, "cap")] {
+        let c = Core::with_config(
+            Arc::new(StaticSource::new(fixture().full.clone())),
+            Arc::new(rules()),
+            clock(),
+            CoreConfig {
+                diff: Some(Arc::new(CutDiff::default())),
+                budgets: Budgets {
+                    response_bytes,
+                    ..Budgets::default()
+                },
+                ..Default::default()
+            },
+        );
+        let mut a = a.clone();
+        a["k"] = json!(k);
+        let all = pages(&c, "alice", &a);
+        let (last, paged) = all.split_last().unwrap();
+        assert!(!paged.is_empty(), "{last}");
+        for p in paged {
+            let t = &ok(p)["truncation_reason"];
+            assert_eq!(t["kind"], end, "{p}");
+            assert_eq!(t["also"], json!(["budget"]), "{p}");
+        }
+        let t = &ok(last)["truncation_reason"];
+        assert_eq!(t["kind"], "budget", "{last}");
+        assert!(t.get("also").is_none(), "{last}");
+    }
 }
