@@ -472,9 +472,8 @@ fn restore_cannot_regrant(hand_copy: bool) {
 }
 
 /// The dependency graph in `deps/` never outlives the state it was built
-/// from: `restore` removes it before it puts the store in place, removes a
-/// link there without following it, and fails, with the old store in
-/// place, when it cannot.
+/// from: `restore` removes it before it puts the store in place, and fails,
+/// with the old store in place, when it cannot.
 #[test]
 fn restore_removes_the_dependency_graph() {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
@@ -491,9 +490,10 @@ fn restore_removes_the_dependency_graph() {
     let deps = w.data.join("deps");
     let fill = |d: &Path| {
         std::fs::create_dir_all(d.join("build")).unwrap();
-        for f in ["CURRENT", "graph-1.db", "lock", "build/out"] {
+        for f in ["CURRENT", "graph-1.db", "build/out"] {
             std::fs::write(d.join(f), "x").unwrap();
         }
+        std::fs::write(d.join("lock"), lanternfish_daemon::deps_build::LOCK_MARK).unwrap();
     };
     fill(&deps);
     let (ok, err) = run("backup");
@@ -522,14 +522,14 @@ fn restore_removes_the_dependency_graph() {
     assert_eq!(std::fs::read_dir(&deps).unwrap().count(), 1);
     std::fs::remove_dir_all(&deps).unwrap();
 
-    // A link: removed, and what it names stays.
+    // A link is nothing the program made: it stays, and what it names too.
     let elsewhere = dir.path().join("elsewhere");
     fill(&elsewhere);
     std::os::unix::fs::symlink(&elsewhere, &deps).unwrap();
     let (ok, err) = run("restore");
     assert!(ok, "{err}");
-    assert!(std::fs::symlink_metadata(&deps).is_err());
-    assert!(elsewhere.join("build/out").exists());
+    assert!(deps.join("build/out").exists());
+    std::fs::remove_file(&deps).unwrap();
 
     // It cannot be removed (from a directory nobody may write): no restore.
     // Root may remove it all the same.

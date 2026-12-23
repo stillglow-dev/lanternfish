@@ -394,7 +394,7 @@ With `enabled = true` on a serve role, `check-config` and `run` also refuse an e
 
 ## `[deps]`
 
-Read by: index (builds the graph), serve (will serve it). The daemon is to build a dependency graph of the indexed repositories by itself, from their default and release branches. This version has no builder and serves nothing from a graph, so `check-config` and `run` refuse `enabled = true`. The other keys are checked now and have no effect yet. With `enabled = false` the index role removes `data_dir/deps/` at start when there is one: nothing reads it then, and it can always be built again.
+Read by: index (builds the graph), serve (will serve it). The daemon is to build a dependency graph of the indexed repositories by itself, from their default and release branches. This version has no builder and serves nothing from a graph, so `check-config` and `run` refuse `enabled = true`. The other keys are checked now and have no effect yet. With `enabled = false` the index role removes `data_dir/deps/` at start when a build of lanternfish made it (its file `lock` says so; any other `deps/` stays as it is): nothing reads it then, and it can always be built again.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|

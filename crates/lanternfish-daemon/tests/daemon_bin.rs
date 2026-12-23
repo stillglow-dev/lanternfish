@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lanternfish_core::{Engine, fixtures};
+use lanternfish_daemon::deps_build::LOCK_MARK;
 use lanternfish_index::SpikeEngine;
 use lanternfish_scm::caps::{HostCaps, HostKind};
 use lanternfish_scm::fetch::{MARKER, mirror_dir};
@@ -1110,6 +1111,7 @@ fn check_config_counts_what_run_removes_as_free() {
     let deps = dir.path().join("data/deps");
     std::fs::create_dir_all(dir.path().join("data/index")).unwrap();
     std::fs::create_dir_all(deps.join("build")).unwrap();
+    std::fs::write(deps.join("lock"), LOCK_MARK).unwrap();
     common::private_data_dir(&c);
     let write =
         |f: &str, mib: u64| std::fs::write(deps.join(f), vec![1u8; (mib * MIB) as usize]).unwrap();
@@ -1136,8 +1138,8 @@ fn check_config_counts_what_run_removes_as_free() {
     let said = ["deps", "8 MiB", "`run` removes", "disk_floor_gb"];
     assert!(said.iter().all(|s| err.contains(s)), "{err}");
     assert!(!check(&c, 9).0, "not enough");
-    // Read only, down to the lock file that is not there.
-    assert_eq!(std::fs::read_dir(&deps).unwrap().count(), 1);
+    // Read only.
+    assert_eq!(std::fs::read_dir(&deps).unwrap().count(), 2);
     assert_eq!(
         std::fs::read(deps.join("build/out")).unwrap().len(),
         8 << 20
@@ -1152,6 +1154,8 @@ fn check_config_counts_what_run_removes_as_free() {
     assert!(!check(&c, 1).0, "not the program's");
     std::fs::rename(deps.join("theirs"), deps.join("build")).unwrap();
     std::fs::write(deps.join("lock"), "").unwrap();
+    assert!(!check(&c, 1).0, "no mark");
+    std::fs::write(deps.join("lock"), LOCK_MARK).unwrap();
     let held = std::fs::File::open(deps.join("lock")).unwrap();
     held.try_lock().unwrap();
     assert!(!check(&c, 1).0, "a builder writes");
@@ -1181,9 +1185,10 @@ fn deps_files_go_with_the_setting() {
     let deps = dir.path().join("data/deps");
     let fill = || {
         std::fs::create_dir_all(deps.join("build")).unwrap();
-        for f in ["CURRENT", "graph-1.db", "lock", "build/out"] {
+        for f in ["CURRENT", "graph-1.db", "build/out"] {
             std::fs::write(deps.join(f), "x").unwrap();
         }
+        std::fs::write(deps.join("lock"), LOCK_MARK).unwrap();
     };
     fill();
     common::private_data_dir(&c);
@@ -1205,6 +1210,16 @@ fn deps_files_go_with_the_setting() {
     assert!(!metrics(&ops).contains("lf_deps_"));
     drop(d);
 
+    // A removal that ended just before its last step is finished.
+    let moved = deps.with_file_name("deps.removed");
+    std::fs::create_dir(&deps).unwrap();
+    std::fs::write(&moved, LOCK_MARK).unwrap();
+    let (d, _) = run(&c);
+    common::eventually(Duration::from_secs(60), "the last step", || {
+        (!deps.exists() && !moved.exists()).then_some(())
+    });
+    drop(d);
+
     // Serve alone, over the generation the first process published, with
     // the setting off and on.
     fill();
@@ -1222,5 +1237,82 @@ fn deps_files_go_with_the_setting() {
         // The whole life of the process touched nothing.
         assert!(deps.join("build/out").exists(), "{on}");
         assert!(!d.log.lock().unwrap().contains("deps_"), "{on}");
+    }
+}
+
+/// Every entry below `p` with its kind, mode, time and content.
+fn tree(p: &Path) -> Vec<String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let m = std::fs::symlink_metadata(p).unwrap();
+    let t = m.file_type();
+    let content = match () {
+        _ if t.is_file() => format!("{:?}", std::fs::read(p).unwrap()),
+        _ if t.is_symlink() => format!("{:?}", std::fs::read_link(p).unwrap()),
+        _ => format!("dir {} fifo {}", t.is_dir(), t.is_fifo()),
+    };
+    let time = (m.mtime(), m.mtime_nsec(), m.ino());
+    let mut v = vec![format!("{p:?} {:o} {time:?} {content}", m.mode())];
+    if t.is_dir() {
+        let mut names: Vec<_> = std::fs::read_dir(p)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        names.sort();
+        v.extend(names.iter().flat_map(|n| tree(n)));
+    }
+    v
+}
+
+/// With a wrong `data_dir` what is at `deps/` is somebody else's. With the
+/// setting off a start leaves it as it is, whatever its names, and says
+/// nothing about it.
+#[test]
+fn deps_of_somebody_else_stay() {
+    let full = |d: &Path, lock: &[u8]| {
+        std::fs::create_dir_all(d.join("build/more")).unwrap();
+        for f in ["CURRENT", "CURRENT.tmp", "graph-1.db", "build/more/x"] {
+            std::fs::write(d.join(f), "theirs").unwrap();
+        }
+        std::fs::write(d.join("lock"), lock).unwrap();
+    };
+    type Put<'a> = &'a dyn Fn(&Path);
+    let shapes: [(&str, Put<'_>); 6] = [
+        ("a plain file", &|d| std::fs::write(d, "theirs").unwrap()),
+        ("no lock", &|d| {
+            full(d, b"");
+            std::fs::remove_file(d.join("lock")).unwrap();
+        }),
+        ("an empty lock", &|d| full(d, b"")),
+        ("a lock of theirs", &|d| full(d, b"4711\n")),
+        ("a link", &|d| {
+            let theirs = d.with_file_name("theirs");
+            full(&theirs, b"");
+            std::os::unix::fs::symlink(theirs, d).unwrap();
+        }),
+        ("an empty directory", &|d| std::fs::create_dir(d).unwrap()),
+    ];
+    for (what, put) in shapes {
+        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let c = deps_config(dir.path(), "", "");
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let deps = data.join("deps");
+        put(&deps);
+        let look = || {
+            let theirs = data.join("theirs");
+            let t = theirs.exists().then(|| tree(&theirs));
+            (tree(&deps), t)
+        };
+        let before = look();
+        let mut d = common::spawn(&c, &[]);
+        d.wait_query(Duration::from_secs(60));
+        common::send_sigterm(&d.child);
+        let status = common::eventually(Duration::from_secs(30), "exit after SIGTERM", || {
+            d.child.try_wait().unwrap()
+        });
+        assert!(status.success(), "{what}: {status:?}");
+        assert!(deps.symlink_metadata().is_ok(), "{what} is gone");
+        assert_eq!(look(), before, "{what}");
+        assert!(!d.log.lock().unwrap().contains("deps_"), "{what}");
     }
 }

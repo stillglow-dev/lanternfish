@@ -1409,11 +1409,11 @@ struct DepsThread {
 }
 
 impl DepsThread {
-    /// None when there is nothing to do: the setting is off and nothing is
-    /// left. An error only for settings `check-config` refuses.
+    /// None when there is nothing to do: the setting is off and nothing of
+    /// the program's is left. An error only for settings `check-config` refuses.
     fn start(cfg: &Config) -> Result<Option<DepsThread>> {
         let dir = cfg.deps_dir();
-        if !cfg.deps.enabled && std::fs::symlink_metadata(&dir).is_err() {
+        if !cfg.deps.enabled && !deps_build::is_left(&dir) {
             return Ok(None);
         }
         let host = match cfg.deps.enabled {

@@ -160,7 +160,7 @@ fn sync_dir(dir: &Path) -> Result<()> {
         .with_context(|| format!("syncing {}", dir.display()))
 }
 
-pub(crate) fn remove_if_present(p: &Path) -> Result<()> {
+fn remove_if_present(p: &Path) -> Result<()> {
     match std::fs::remove_file(p) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -254,8 +254,9 @@ pub fn restore(cfg: &Config, from: &Path) -> Result<Value> {
         for ext in ["-wal", "-shm", "-journal"] {
             remove_if_present(&PathBuf::from(format!("{}{ext}", tmp.display())))?;
         }
-        // A link in its place is removed, not followed. Durable before the
-        // store changes, and a failure leaves the old store in place.
+        // Durable before the store changes, and a failure leaves the old
+        // store in place. What does not carry the program's mark stays: it is
+        // somebody else's, and never read as a graph.
         crate::deps_build::remove_dir(&cfg.deps_dir())
             .context("removing the dependency graph of the old state")?;
         // The old store's WAL must never meet the restored file.

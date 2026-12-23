@@ -16,8 +16,8 @@ use anyhow::{Result, bail};
 use lanternfish_core::{Engine, Manifest, RefEntry, fixtures};
 use lanternfish_daemon::config::Config;
 use lanternfish_daemon::deps_build::{
-    BuildInput, CURRENT_FILE, Current, DepsStatus, GraphBuilder, Host, Outcome, Signal, Timing,
-    bytes_run_removes, read_current, remove_unused, run_loop,
+    BuildInput, CURRENT_FILE, Current, DepsStatus, GraphBuilder, Host, LOCK_MARK, Outcome, Signal,
+    Timing, bytes_run_removes, read_current, remove_unused, run_loop,
 };
 use lanternfish_index::SpikeEngine;
 use lanternfish_index::refusal::{Artifact, RebuildReason};
@@ -761,6 +761,11 @@ fn mkfifo(p: &Path) {
 }
 
 impl Fx {
+    /// Mark `deps/` as the program's, as a build does first.
+    fn mark(&self) {
+        std::fs::write(self.dir().join("lock"), LOCK_MARK).unwrap();
+    }
+
     /// What killed builds and a failed publish can leave behind.
     fn leave(&self) {
         let build = self.dir().join("build/more");
@@ -774,6 +779,7 @@ impl Fx {
         ] {
             std::fs::write(self.dir().join(f), "left").unwrap();
         }
+        self.mark();
     }
 
     /// A host with room on the disk only while nothing is left behind.
@@ -847,6 +853,7 @@ fn what_is_in_the_place_of_current_goes() {
     ];
     for (what, put) in put {
         std::fs::create_dir_all(fx.dir()).unwrap();
+        fx.mark();
         let _ = std::fs::remove_file(&current);
         put();
         assert_eq!(fx.current(), None, "{what}");
@@ -894,6 +901,7 @@ fn no_graph_number_blocks_the_builds() {
     fx.publish();
     let last = "graph-18446744073709551615.db";
     std::fs::create_dir(fx.dir()).unwrap();
+    fx.mark();
     std::fs::write(fx.dir().join(last), GRAPH).unwrap();
     assert!(matches!(fx.wake(&h), Outcome::Built(_)));
     let old = fx.current().unwrap().file;
@@ -1074,13 +1082,16 @@ fn the_directory_is_private_and_the_lock_no_link() {
     let out = fx.wake(&h);
     assert!(matches!(out, Outcome::Failed(_)), "{out:?}");
     assert!(!elsewhere.exists());
-    assert_eq!(mode_of(&fx.dir()), 0o700);
+    // Without the program's mark it is not the program's to change.
+    assert_eq!(mode_of(&fx.dir()), 0o755);
     std::fs::remove_file(&lock).unwrap();
     // A link in the place of the output directory goes, not what it names.
     std::fs::create_dir(&elsewhere).unwrap();
     std::fs::write(elsewhere.join("x"), "x").unwrap();
     symlink(&elsewhere, fx.dir().join("build")).unwrap();
+    fx.mark();
     assert!(matches!(fx.wake(&h), Outcome::Built(_)));
+    assert_eq!(mode_of(&fx.dir()), 0o700);
     assert!(elsewhere.join("x").exists());
 }
 
@@ -1117,7 +1128,7 @@ fn a_success_ends_a_row_of_failures() {
 }
 
 /// With the setting off `deps/` goes as a whole, but not beneath a builder
-/// that still writes; a link in its place goes alone.
+/// that still writes; a link in its place stays.
 #[test]
 fn with_the_setting_off_the_directory_goes() {
     let _log = log_sink::shared();
@@ -1158,13 +1169,19 @@ fn with_the_setting_off_the_directory_goes() {
     t.join().unwrap();
     assert!(!fx.dir().exists());
 
+    // A link in its place is nothing the program made: neither it nor what
+    // it names is locked or changed.
     let elsewhere = fx.root.join("elsewhere");
     std::fs::create_dir(&elsewhere).unwrap();
-    std::fs::write(elsewhere.join("x"), "x").unwrap();
     symlink(&elsewhere, fx.dir()).unwrap();
+    fx.leave();
+    let n = fx.files().len();
+    let held = std::fs::File::open(elsewhere.join("lock")).unwrap();
+    held.try_lock().unwrap();
+    TRIES.store(0, Ordering::SeqCst);
     start().1.join().unwrap();
-    assert!(std::fs::symlink_metadata(fx.dir()).is_err());
-    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 1);
+    assert_eq!(TRIES.load(Ordering::SeqCst), 0);
+    assert_eq!(fx.files().len(), n);
 }
 
 /// Ends when `deps/` is empty of what the program makes, whatever stays.
