@@ -237,32 +237,53 @@ exec() {
   [ "$MODE" != fewer ] || builtin exec "${@:1:$#-1}" # the last file is lost
   builtin exec "$@"
 }
-# In the mode "unwritten" the disk is full: the file of the plan is made, but
-# neither the plan nor the full run that stands in for it gets into it.
-if [ "$MODE" = unwritten ]; then
-  printf() { case "$1" in "full: "*) return 1 ;; *) builtin printf "$@" ;; esac; }
-fi
-# The plan is the one program that the gate gives with -c. In the mode "plan"
-# the gate is told to stop while its plan is made.
+# The plan is made by the program that the gate gives with -c and that knows
+# WHY_FULL. In the mode "plan" the gate is told to stop while it is made. The
+# modes "bad_..." are a maker that is wrong: the plan has a seal that fits it.
+wrong() { # sed script for the plan's six lines
+  command python3 "${@:2}" | sed -n 1,6p | sed "$1" | command python3 -I -c 'import hashlib, sys
+t = sys.stdin.buffer.read()
+sys.stdout.buffer.write(t + hashlib.sha256(t).hexdigest().encode() + b"\n")'
+}
 python3() {
-  if [ "$2" = -c ]; then
+  if [ "$2" = -c ] && [[ "$3" = *WHY_FULL* ]]; then
     case "$MODE" in
-      unwritten) return 120 ;;
       empty) return 0 ;;
       short) command python3 "$@" | sed -n 1,3p; return ;;
-      tier) command python3 "$@" | sed '1s/^full/fuller/'; return ;;
-      lint) command python3 "$@" | sed '2s/.*//'; return ;;
-      crates) command python3 "$@" | sed '3s/.*//'; return ;;
-      files) command python3 "$@" | sed '4s/.*//'; return ;;
+      unsealed) command python3 "$@" | sed '$d'; return ;;
+      dropped) command python3 "$@" | sed '4s/ [^ ]*$//'; return ;;
+      doubled) command python3 "$@" | sed '4s/ \([^ ]*\)$/ \1 \1/'; return ;;
+      bad_tier) wrong '1s/^full/fuller/' "$@"; return ;;
+      bad_lint) wrong '2s/.*//' "$@"; return ;;
+      bad_crates) wrong '3s/.*//' "$@"; return ;;
+      bad_files) wrong '4s/.*//' "$@"; return ;;
     esac
+    if [ "$MODE" = plan ]; then
+      command python3 "$@"
+      : >"$REC/planned"
+      kill -TERM $$
+      return
+    fi
   fi
+  # No digest can be had, and the plan is empty.
+  [ "$MODE" != empty ] || [ "$2" != -c ] || return 0
   command python3 "$@"
-  local rc=$?
-  if [ "$MODE" = plan ]; then
-    : >"$REC/planned"
-    kill -TERM $$
-  fi
-  return "$rc"
+}
+# In the mode "altered" the list of the files is another after the plan is made.
+wait() {
+  [ "$MODE" != altered ] || SCRIPT_TESTS=scripts/c-test.sh
+  builtin wait "$@"
+}
+# A verdict that cannot be stored whole.
+mv() { case "$MODE $1" in "nomv "*/verdict.*) return 1 ;; esac; command mv "$@"; }
+printf() {
+  case "$MODE $2" in "halfverdict GATE PASS"*) builtin printf 'GATE PASS'; return 0 ;; esac
+  builtin printf "$@"
+}
+df() {
+  if [ "$MODE" = lowdisk ] && [ -e "$REC/full" ]; then
+    builtin printf 'x\nx 1 1 0 100%% /\n'
+  else command df "$@"; fi
 }
 # The watcher of the disk notes itself and its sleep.
 sleep() {
@@ -346,13 +367,18 @@ part_proof() {
     truth "a plan in the mode $1: GATE FAIL says why, and nothing runs" \
       "$([ "$rc" = 1 ] && grep -q "^GATE FAIL [0-9a-f]*: $2" <<<"$out" && ! grep -q '^GATE PASS' <<<"$out" && [ ! -e "$REC/ran" ]; echo $?)" "exit $rc, $out"
   }
-  no_plan unwritten "the plan could not be written"
-  no_plan empty "the plan is empty or cut short"
-  no_plan short "the plan is empty or cut short"
-  no_plan tier "the plan is of no known tier: fuller: "
-  no_plan lint "the plan does not say what to lint"
-  no_plan crates "the plan names no crate to test"
-  no_plan files "the plan is a full one and names no script test file"
+  # Altered on the way; gate-test.sh does the same to each line of a plan.
+  for m in empty short unsealed dropped doubled; do
+    no_plan "$m" "the plan is not the one that was made: its seal does not fit"
+  done
+  # Made wrong.
+  no_plan bad_tier "the plan is of no known tier: fuller: "
+  no_plan bad_lint "the plan does not say what to lint"
+  no_plan bad_crates "the plan names no crate to test"
+  no_plan bad_files "the plan is a full one and names no script test file"
+  gate altered
+  truth "a list of files that changes after the plan was made: no pass, or all of them ran" \
+    "$(! grep -q '^GATE PASS' <<<"$out" || [ "$(LC_ALL=C sort "$REC/ran" | tr '\n' ' ')" = "a b c d e " ]; echo $?)" "exit $rc, $out, $(cat "$REC/ran")"
 
   # ---- no pass without a good outcome of each step, and a step that ran nothing
   # has none

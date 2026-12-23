@@ -283,7 +283,7 @@ fi
 # The plan cannot be computed (here: a crate's manifest that cargo cannot
 # read): the full run that stands in runs the same script test files as a
 # planned full run (R32). On a branch of its own, so that no other run here
-# picks the files up; one name matches two patterns and is listed twice.
+# picks the files up; one name matches two patterns and is listed once.
 git checkout -q -b noplan main
 mkdir -p ops/x eval
 printf '#!/usr/bin/env bash\nexit 0\n' >scripts/a-test.sh
@@ -296,7 +296,7 @@ out="$(plan)"
 has "a plan that cannot be computed is a full run" "$out" "^gate: full: the plan could not be computed"
 full_files="$(bash "$GATE" --plan --full HEAD 2>&1 | grep '^  test files: ')"
 has "a planned full run lists the toy's test files" "$full_files" \
-  "^  test files: eval/test_y.py ops/x/pilot-test.sh scripts/a-test.sh scripts/test-b-test.sh scripts/test-b-test.sh$"
+  "^  test files: eval/test_y.py ops/x/pilot-test.sh scripts/a-test.sh scripts/test-b-test.sh$"
 if [ -n "$full_files" ] && [ "$(grep '^  test files: ' <<<"$out")" = "$full_files" ]; then
   echo "ok   and the run that stands in for it runs the same test files"
 else
@@ -339,38 +339,93 @@ out="$(
 )"
 check "a change that cannot be read for the Linux tier's advice: --plan fails" 1 $? "$out" "^GATE FAIL .*: the change could not be read"
 out="$(
-  printf() { case "$1" in ("full: "*) return 1 ;; (*) builtin printf "$@" ;; esac; }
+  find() { case "$*" in (*-mindepth*) return 1 ;; esac; command find "$@"; }
   python3() { return 120; }
-  export -f printf python3
+  export -f find python3
   plan
 )"
-check "a plan that cannot be written: --plan fails" 1 $? "$out" "^GATE FAIL .*: the plan could not be written"
-if ls "$LF_GATE_DIR"/plan.* >/dev/null 2>&1; then
-  echo "FAIL a plan that could not be written left its file behind"
-  FAILS=$((FAILS + 1))
-else echo "ok   and leaves no file of it"; fi
+check "no plan, and no list for the run that stands in for it: --plan fails" 1 $? "$out" "^GATE FAIL .*: the script test files could not be listed"
 out="$(env -u HOME bash "$GATE" --plan HEAD 2>&1)"
 check "HOME unset is refused with the reason, also with LF_GATE_DIR" 2 $? "$out" "^gate: HOME is not set; .*LF_GATE_DIR"
-# A plan that is whole and contradicts itself. PLAN_EDIT is a sed script.
-odd_plan() { # NAME, PLAN_EDIT, the reason, the gate's arguments
+# A plan that is altered between its making and its use, wherever: a crate, a
+# lane's test files and a slow program that is left out are all in this one.
+git checkout -q -b sealed main
+mkdir -p crates/lanternfish-extra/src
+sed 's/lanternfish-daemon/lanternfish-extra/' crates/lanternfish-daemon/Cargo.toml >crates/lanternfish-extra/Cargo.toml
+touch crates/lanternfish-extra/src/lib.rs
+echo "// s" >crates/lanternfish-daemon/src/s.rs
+echo 'exit 0' >scripts/b-test.sh
+git add . && git commit -q -m sealed
+out="$(plan)"
+check "a change to two crates and scripts/ is scoped to them" 0 $? "$out" "^gate: scoped: lanternfish-daemon, lanternfish-extra; scripts"
+has "... with both crates" "$out" "^  tests: -p lanternfish-daemon -p lanternfish-extra$"
+has "... and both test files" "$out" "^  test files: scripts/a-test.sh scripts/b-test.sh$"
+altered() { # what is altered, a sed script for the plan's lines, the gate's arguments
   out="$(
     export PLAN_EDIT="$2"
-    python3() { if [ "$2" = -c ]; then command python3 "$@" | sed "$PLAN_EDIT"; else command python3 "$@"; fi; }
+    python3() {
+      if [ "$2" != -c ] || [[ "$3" != *WHY_FULL* ]]; then command python3 "$@"; return; fi
+      command python3 "$@" >"$TMP/plan.made"
+      sed "$PLAN_EDIT" "$TMP/plan.made" | tee "$TMP/plan.read"
+    }
     export -f python3
-    bash "$GATE" --plan "${@:4}" 2>&1
+    export TMP
+    bash "$GATE" --plan "${@:3}" 2>&1
   )"
-  check "$1" 1 $? "$out" "^GATE FAIL .*: the plan contradicts itself: $3"
+  check "a plan with $1 is refused" 1 $? "$out" "^GATE FAIL .*: the plan is not the one that was made"
+  # (Or the check above has shown nothing.)
+  ! cmp -s "$TMP/plan.made" "$TMP/plan.read" || { echo "FAIL ... the plan was not altered"; FAILS=$((FAILS + 1)); }
 }
-odd_plan "a full plan without lint is refused" '2s/1/0/' "a full one with lint 0" --full HEAD
-odd_plan "a full plan of one crate is refused" '3s/.*/-p lanternfish-daemon/' "a full one with lint 1, tests -p lanternfish-daemon" --full HEAD
-odd_plan "a full plan that defers a program is refused" '6s/.*/fuzz_qs/' "a full one .*fuzz_qs" --full HEAD
-odd_plan "a scoped plan of a crate without lint is refused" '2s/1/0/' "a changed crate and no lint" HEAD
-git checkout -q -b scriptscope main
-echo '# more' >>scripts/a-test.sh
-git add . && git commit -q -m scriptscope
-out="$(plan)"
-check "a change to scripts/ is a plan with its test files" 0 $? "$out" "^  test files: scripts/a-test.sh$"
-odd_plan "... and refused when it names none" '4s/.*//' "scripts/ changed and none of its test files" HEAD
+altered "a test file dropped" '4s/ [^ ]*$//' HEAD
+altered "no test file" '4s/.*//' HEAD
+altered "a test file named twice" '4s/[^ ]*$/& &/' HEAD
+altered "a changed crate dropped" '3s/ -p lanternfish-extra//' HEAD
+altered "a crate for another" '3s/extra/server/' HEAD
+altered "another tier" '1s/scripts/docs/' HEAD
+altered "no lint" '2s/1/0/' HEAD
+altered "a line less" 4d HEAD
+altered "a line more" 4p HEAD
+altered "a line after its seal" '$p' HEAD
+altered "no seal" '$d' HEAD
+altered "another seal" '$s/^./x/' HEAD
+altered "a space more" '3s/$/ /' HEAD
+altered "two lines exchanged" '2{h;d;};3{G;}' HEAD
+altered "a program left out that must run" '6s/$/fuzz_qs/' HEAD
+altered "a filter that leaves out more" '5s/$/ | all()/' HEAD
+altered "a full tier and a test file dropped" '4s/ [^ ]*$//' --full HEAD
+altered "a full tier and one crate" '3s/.*/-p lanternfish-daemon/' --full HEAD
+altered "a full tier without lint" '2s/1/0/' --full HEAD
+if cargo nextest --version >/dev/null 2>&1; then
+  altered "no word of the program that is left out" '6s/.*//' HEAD
+  altered "no filter for it" '5s/.*//' HEAD
+fi
+# Each directory of tests, alone, together, and without tests; a document
+# whose name begins as a crate's does.
+git checkout -q -b dirs main
+mkdir -p eval ops/x docs
+echo 'import sys' >eval/test_e.py
+echo 'exit 0' >ops/x/o-test.sh
+git add . && git commit -q -m "tests in all three"
+dirs_base="$(git rev-parse HEAD)"
+scope() { # name, the pattern of the tier, the test files, the files that change
+  git checkout -q --detach "$dirs_base"
+  local f
+  for f in "${@:4}"; do echo '# more' >>"$f"; done
+  git add . && git commit -q -m "$1"
+  out="$(LF_GATE_BASE=dirs plan)"
+  check "$1" 0 $? "$out" "^gate: scoped: $2"
+  has "... its test files" "$out" "^  test files: $3$"
+}
+scope "a change to eval/" "eval;" eval/test_e.py eval/test_e.py
+scope "a change to ops/" "ops;" ops/x/o-test.sh ops/x/o-test.sh
+scope "a change to scripts/" "scripts;" scripts/a-test.sh scripts/a-test.sh
+scope "a change to all three" "eval; ops; scripts;" "eval/test_e.py ops/x/o-test.sh scripts/a-test.sh" \
+  scripts/note ops/note eval/note
+git checkout -q dirs && git rm -q ops/x/o-test.sh && mkdir -p ops && echo x >ops/x.txt && git add . && git commit -q -m "no tests in ops/"
+dirs_base="$(git rev-parse HEAD)"
+scope "a change to a directory without tests" "ops;" none ops/note
+scope "a document at the top named as a crate" "lanternfish-daemon.md;" none lanternfish-daemon.md
+has "... without lint" "$out" "^  lint: none$"
 git checkout -q readback
 bash "$GATE" --plan HEAD >&- 2>"$TMP/out"
 check "a plan that cannot be printed: --plan fails" 1 $? "$(cat "$TMP/out")" "the plan could not be printed"

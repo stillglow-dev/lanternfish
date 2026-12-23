@@ -311,8 +311,8 @@ docs_recheck() {
 }
 
 # Every script test file under eval/, ops/ and scripts/, listed as the
-# plan's script_tests() lists them (one search per pattern, sorted, not
-# deduplicated), for the full run that stands in when the plan fails (R32).
+# plan's script_tests() lists them (one search per pattern, sorted, each file
+# once), for the full run that stands in when the plan fails (R32).
 all_script_tests() {
   local d p
   for d in eval ops scripts; do
@@ -320,7 +320,7 @@ all_script_tests() {
     for p in 'test_*.py' 'test-*.sh' '*-test.sh'; do
       find "$d" -mindepth 1 -name "$p" || exit 1
     done
-  done | LC_ALL=C sort | paste -sd' ' -
+  done | LC_ALL=C sort -u | paste -sd' ' -
 }
 
 plan_fail() { # reason: no plan to go by, and so no pass
@@ -329,38 +329,19 @@ plan_fail() { # reason: no plan to go by, and so no pass
 }
 
 # ---- what this commit needs (D58). Runs in the tree it is to judge.
-# Fails when the plan could not be printed.
-compute_plan() {
-  # The lists of test files below are split at spaces, and the shell expands
-  # them: another name could stand for a file that was not run.
-  local odd d dirs="" files last lint whole=""
-  for d in eval ops scripts; do [ ! -d "$d" ] || dirs="$dirs $d"; done
-  if [ -n "$dirs" ]; then
-    # shellcheck disable=SC2086
-    odd="$(LC_ALL=C find $dirs \( -name 'test_*.py' -o -name 'test-*.sh' -o -name '*-test.sh' \) \
-      -path '*[!A-Za-z0-9._/+-]*')" || plan_fail "the script test files could not be listed"
-    [ -z "$odd" ] || plan_fail "the path of a script test file may hold only A-Z a-z 0-9 . _ / + -: $odd"
-  fi
-  BASE="$(git merge-base "$BASE_BRANCH" "$SHA" 2>/dev/null || true)"
-  WHY_FULL=""
-  last="$(cut -d' ' -f1 "$GATE_DIR/last-full" 2>/dev/null)"
-  if [ "$FORCE_FULL" -eq 1 ]; then
-    WHY_FULL="--full was given"
-  elif [ -z "$BASE" ]; then
-    WHY_FULL="no merge base with $BASE_BRANCH"
-  elif [ "$BASE" = "$SHA" ]; then
-    WHY_FULL="the commit is already on $BASE_BRANCH, so there is no change to scope by"
-  elif ! [[ "$last" =~ ^[1-9][0-9]*$ ]]; then # no file, or one cut short
-    WHY_FULL="no full pass is recorded on this machine"
-  elif [ $(($(date +%s) - last)) -ge $((FULL_EVERY_H * 3600)) ]; then
-    WHY_FULL="the last full pass is more than $FULL_EVERY_H hours old"
-  fi
-
-  PLAN="$GATE_DIR/plan.$$"
+# Prints the plan: six lines, and then their seal, the digest of the six. The
+# program that makes the plan makes the seal, and compute_plan() takes the
+# digest of what it goes by. A plan that lost or changed anything on the way
+# is so refused whatever it says, and no check of single lines is needed.
+seal_of() { # the plan's six lines
+  printf '%s\n' "$@" | python3 -I -c 'import hashlib, sys
+print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())'
+}
+make_plan() {
   if [ -n "$BASE" ] && [ "$BASE" != "$SHA" ]; then
     git diff --name-only --no-renames --ignore-submodules=none "$BASE" "$SHA"
   fi | WHY_FULL="$WHY_FULL" python3 -I -c '
-import json, os, subprocess, sys
+import hashlib, json, os, subprocess, sys
 from pathlib import Path
 
 files = [l.rstrip("\n") for l in sys.stdin if l.rstrip("\n")]
@@ -379,6 +360,22 @@ for f in files:
         why_full = f + " is outside the scoped rules"
 if not files and not why_full:
     why_full = "the commit changes no file"
+
+def script_tests(ds):
+    out = set()
+    for d in ds:
+        for pat in ("test_*.py", "test-*.sh", "*-test.sh"):
+            out.update(str(p) for p in Path(d).rglob(pat))
+    return sorted(out)
+
+def plan(tier, lint, tests, script_dirs, slow=()):
+    lines = [tier, lint, tests, " ".join(script_tests(script_dirs)),
+             " | ".join("(package(=%s) & binary(=%s))" % cb for cb in slow),
+             ", ".join(b for _, b in slow)]
+    text = "".join(l + "\n" for l in lines).encode(errors="surrogateescape")
+    seal = hashlib.sha256(text).hexdigest().encode()
+    sys.stdout.buffer.write(text + seal + b"\n")
+    sys.exit(0)
 
 # The slow set (D65): seeded fuzz and differential programs that a scoped
 # gate leaves to the full gate unless the change touches what they
@@ -443,20 +440,8 @@ def deferred(tests):
             out += [(crate, b) for b in bins]
     return out
 
-def script_tests(ds):
-    out = []
-    for d in ds:
-        for pat in ("test_*.py", "test-*.sh", "*-test.sh"):
-            out += [str(p) for p in Path(d).rglob(pat)]
-    return sorted(out)
-
 if why_full:
-    print("full: " + why_full)
-    print("1")
-    print("--workspace")
-    print(" ".join(script_tests(SCRIPT_DIRS)))
-    print("\n\nend")
-    sys.exit(0)
+    plan("full: " + why_full, "1", "--workspace", SCRIPT_DIRS)
 
 meta = json.loads(subprocess.run(
     ["cargo", "metadata", "--no-deps", "--format-version", "1"],
@@ -466,12 +451,8 @@ deps = {p["name"]: {d["name"] for d in p["dependencies"]} & members
         for p in meta["packages"]}
 unknown = crates - members
 if unknown:
-    print("full: " + ", ".join(sorted(unknown)) + " is not a workspace member")
-    print("1")
-    print("--workspace")
-    print(" ".join(script_tests(SCRIPT_DIRS)))
-    print("\n\nend")
-    sys.exit(0)
+    plan("full: " + ", ".join(sorted(unknown)) + " is not a workspace member",
+         "1", "--workspace", SCRIPT_DIRS)
 
 # Every crate that depends on a changed crate, directly or not.
 affected = set(crates)
@@ -510,34 +491,56 @@ what += sorted(dirs) + sorted(root_md)
 if readers:
     what.append("checked by the tests of " + ", ".join(sorted(readers)))
 tests = affected | readers
-slow = deferred(tests)
-print("scoped: " + "; ".join(what))
-print("1" if crates else "0")
-print("--workspace" if tests == members
-      else " ".join("-p " + t for t in sorted(tests)))
-print(" ".join(script_tests(sorted(dirs & set(SCRIPT_DIRS)))))
-print(" | ".join("(package(=%s) & binary(=%s))" % cb for cb in slow))
-print(", ".join(b for _, b in slow))
-print("end")
-  ' >"$PLAN" 2>>"$LOG" || {
-    files="$(all_script_tests)" &&
-      printf 'full: the plan could not be computed (see the log)\n1\n--workspace\n%s\n\n\nend\n' "$files" >"$PLAN"
-  } || {
-    rm -f "$PLAN"
-    plan_fail "the plan could not be written"
-  }
-  {
-    read -r TIER
-    read -r LINT
-    read -r TEST_ARGS
-    read -r SCRIPT_TESTS
-    read -r SLOW_FILTER
-    read -r SLOW_NAMES
-    read -r whole
-  } <"$PLAN"
-  rm -f "$PLAN"
-  # Its last line says that it is whole.
-  [ "$whole" = end ] || plan_fail "the plan is empty or cut short"
+plan("scoped: " + "; ".join(what), "1" if crates else "0",
+     "--workspace" if tests == members
+     else " ".join("-p " + t for t in sorted(tests)),
+     dirs & set(SCRIPT_DIRS), deferred(tests))
+  '
+}
+
+# Sets what the steps go by, from the sealed plan. Fails when the plan could
+# not be printed.
+compute_plan() {
+  # The lists of test files below are split at spaces, and the shell expands
+  # them: another name could stand for a file that was not run.
+  local odd d v dirs="" files last lint plan seal nl=$'\n'
+  for d in eval ops scripts; do [ ! -d "$d" ] || dirs="$dirs $d"; done
+  if [ -n "$dirs" ]; then
+    # shellcheck disable=SC2086
+    odd="$(LC_ALL=C find $dirs \( -name 'test_*.py' -o -name 'test-*.sh' -o -name '*-test.sh' \) \
+      -path '*[!A-Za-z0-9._/+-]*')" || plan_fail "the script test files could not be listed"
+    [ -z "$odd" ] || plan_fail "the path of a script test file may hold only A-Z a-z 0-9 . _ / + -: $odd"
+  fi
+  BASE="$(git merge-base "$BASE_BRANCH" "$SHA" 2>/dev/null || true)"
+  WHY_FULL=""
+  last="$(cut -d' ' -f1 "$GATE_DIR/last-full" 2>/dev/null)"
+  if [ "$FORCE_FULL" -eq 1 ]; then
+    WHY_FULL="--full was given"
+  elif [ -z "$BASE" ]; then
+    WHY_FULL="no merge base with $BASE_BRANCH"
+  elif [ "$BASE" = "$SHA" ]; then
+    WHY_FULL="the commit is already on $BASE_BRANCH, so there is no change to scope by"
+  elif ! [[ "$last" =~ ^[1-9][0-9]*$ ]]; then # no file, or one cut short
+    WHY_FULL="no full pass is recorded on this machine"
+  elif [ $(($(date +%s) - last)) -ge $((FULL_EVERY_H * 3600)) ]; then
+    WHY_FULL="the last full pass is more than $FULL_EVERY_H hours old"
+  fi
+
+  if plan="$(make_plan 2>>"$LOG")"; then
+    plan="$plan$nl"
+    for v in TIER LINT TEST_ARGS SCRIPT_TESTS SLOW_FILTER SLOW_NAMES seal; do
+      printf -v "$v" '%s' "${plan%%"$nl"*}"
+      plan="${plan#*"$nl"}"
+    done
+    [ -n "$seal" ] && [ -z "$plan" ] &&
+      [ "$(seal_of "$TIER" "$LINT" "$TEST_ARGS" "$SCRIPT_TESTS" "$SLOW_FILTER" "$SLOW_NAMES")" = "$seal" ] ||
+      plan_fail "the plan is not the one that was made: its seal does not fit"
+  else
+    files="$(all_script_tests)" || plan_fail "the script test files could not be listed"
+    TIER="full: the plan could not be computed (see the log)" LINT=1 TEST_ARGS=--workspace
+    SCRIPT_TESTS="$files" SLOW_FILTER="" SLOW_NAMES=""
+  fi
+  # The seal says nothing of a plan that was made wrong.
   case "$TIER" in
     "full: "?*) [ -n "$SCRIPT_TESTS" ] || plan_fail "the plan is a full one and names no script test file" ;;
     "scoped: "?*) ;;
@@ -545,15 +548,6 @@ print("end")
   esac
   case "$LINT" in 0 | 1) ;; *) plan_fail "the plan does not say what to lint: $LINT" ;; esac
   [ -n "$TEST_ARGS" ] || plan_fail "the plan names no crate to test"
-  # Whole, but altered: what it says and what it asks for do not agree.
-  odd="the plan contradicts itself:"
-  [[ "$TIER" != "full: "* || "$LINT $TEST_ARGS $SLOW_FILTER$SLOW_NAMES" = "1 --workspace " ]] ||
-    plan_fail "$odd a full one with lint $LINT, tests $TEST_ARGS${SLOW_NAMES:+, without $SLOW_NAMES}"
-  [[ "$LINT" = 1 || "$TIER" != "scoped: lanternfish-"* || "${TIER%%;*}" = *.md ]] || plan_fail "$odd a changed crate and no lint"
-  for d in eval ops scripts; do
-    [[ "$TIER;" != "scoped:"*" $d;"* || " $SCRIPT_TESTS" = *" $d/"* || " $(all_script_tests)" != *" $d/"* ]] ||
-      plan_fail "$odd $d/ changed and none of its test files"
-  done
   RUNNER="cargo test"
   NEXTEST_V="$(cargo nextest --version 2>/dev/null | sed -n 's/^cargo-nextest \([0-9.]*\).*/\1/p' | head -1)"
   [ -n "$NEXTEST_V" ] && RUNNER="nextest"
@@ -587,6 +581,8 @@ print("end")
   [ "$RUNNER" != nextest ] || DUE="$DUE doctest"
   [ -z "$SCRIPT_TESTS" ] || DUE="$DUE script-tests script-count"
   DUE="$DUE paths licences"
+  # Nothing after this changes what the steps go by.
+  readonly LINT TEST_ARGS SCRIPT_TESTS SLOW_FILTER SLOW_NAMES SLOW_SAY RUNNER RECHECK_OF DUE
   echo "== plan: $TIER | lint=$LINT | tests: $TEST_ARGS | files: ${SCRIPT_TESTS:-none}" >>"$LOG"
   printf 'gate: %s\n  lint: %s\n  runner: %s\n  tests: %s\n  test files: %s\n' \
     "$TIER" "$lint" "$RUNNER" "$TEST_ARGS" "${SCRIPT_TESTS:-none}"
