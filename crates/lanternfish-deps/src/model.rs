@@ -856,6 +856,8 @@ pub mod not_in_full {
     /// npm, yarn, pnpm: an override that puts another package in the place of
     /// one.
     pub const ELSEWHERE: &str = "not read in full: it gives a package of others another dependency";
+    /// pnpm: a `.pnpmfile.cjs`, or a setting that names such a file or a plugin.
+    pub const HOOKS: &str = "not read in full: a hook of pnpm may change its dependencies";
     /// A lockfile that records a workspace member the tree does not have.
     pub const LOCKED_MEMBER: &str =
         "not read in full: it records a member that is not in this snapshot";
