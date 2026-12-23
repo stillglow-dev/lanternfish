@@ -164,6 +164,7 @@ printf 'b: no newline at the end'
 SH
 cat >scripts/c-test.sh <<'SH'
 echo c >>"$REC/ran"
+mktemp -d >>"$REC/left" # and nobody removes it
 if [ "$MODE" = count ]; then
   # How many of c, d and e run at once, as each of them sees it.
   : >"$REC/in.$$"
@@ -285,6 +286,8 @@ truth "each file's output is whole, under its name, in the listed order" \
   "$([ "$(grep -v -e '^== ' -e '^--- ' <<<"$log")" = "$want" ]; echo $?)" "$log"
 truth "the record beside the pass lists the files as before" \
   "$(grep -qx 'scripts=eval/test_a.py ops/x/b-test.sh scripts/c-test.sh scripts/d-test.sh scripts/e-test.sh' "$LF_GATE_DIR/proof/$(git rev-parse HEAD)"; echo $?)"
+truth "a temporary directory that a file leaves is removed" \
+  "$([ "$(wc -l <"$REC/left")" -eq 3 ] && ! xargs ls -d <"$REC/left" >/dev/null 2>&1; echo $?)" "$(cat "$REC/left")"
 START=(python3 -I -c 'import os, signal, sys
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 os.execvp(sys.argv[1], sys.argv[1:])')

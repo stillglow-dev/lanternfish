@@ -869,6 +869,9 @@ compute_plan
 # Told to stop, or left by its gate, the runner ends every process of the
 # files that run: TERM, so that they clean up, and KILL ten seconds later.
 run_script_tests() {
+  # clean_tmp removes what a stopped file leaves there, with the lock still held.
+  export TMPDIR="$CARGO_TARGET_DIR/tmp"
+  mkdir -p "$TMPDIR"
   # exec: the step's process is the runner itself, so cleanup() waits for
   # it, and with it for the files' processes, before the lock is given back.
   exec python3 -I - "$$" "$SCRIPT_S" "$SCRIPT_JOBS" "$@" <<'PYSCRIPTS'
