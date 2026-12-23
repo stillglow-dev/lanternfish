@@ -137,12 +137,15 @@ pub fn computed(
     )?;
     // A Maven or Gradle declaration whose name is not known is a row with a
     // reason. Only the parser gives one, except for a name no repository
-    // could have; a project of the same build is no package.
+    // could have; a project of the same build is no package. The row can be
+    // written in another file than that of its module (a convention script):
+    // then the answer about the module lacks it too.
     let mut rows = conn.prepare_cached(
-        "SELECT DISTINCT path FROM dependency
-          WHERE snapshot_id = ?1 AND res_kind = 'unresolved' AND ecosystem = 'maven'
-            AND source != 'locked' AND res_reason NOT LIKE 'malformed %'
-            AND res_reason NOT LIKE '%matches no project in this build'",
+        "SELECT DISTINCT d.path, m.manifest_path FROM dependency d
+           JOIN module m ON m.id = d.module_id
+          WHERE d.snapshot_id = ?1 AND d.res_kind = 'unresolved' AND d.ecosystem = 'maven'
+            AND d.source != 'locked' AND d.res_reason NOT LIKE 'malformed %'
+            AND d.res_reason NOT LIKE '%matches no project in this build'",
     )?;
     scan(conn, queries, vis, may_declare, |sid, queries| {
         let mut out = BTreeSet::new();
@@ -156,8 +159,9 @@ pub fn computed(
             .iter()
             .any(|q| q.ecosystem.is_none_or(|e| e == Ecosystem::Maven))
         {
-            for r in rows.query_map(params![sid], |r| r.get(0))? {
-                out.insert(r?);
+            for r in rows.query_map(params![sid], |r| Ok((r.get(0)?, r.get(1)?)))? {
+                let (written, module): (String, String) = r?;
+                out.extend([written, module]);
             }
         }
         Ok(out)

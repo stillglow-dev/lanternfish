@@ -13,7 +13,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::{
-    Applied, Facts, Gradle, On, Out, ScriptKind, Spread, alias_key, basename, dirname,
+    Applied, Facts, Gradle, On, Out, Project, ScriptKind, Spread, alias_key, basename, dirname,
     gradle_reach, join, logic_dir, script_kind,
 };
 use crate::model::{DiagCode, Severity, not_in_full};
@@ -80,6 +80,8 @@ enum Plugin {
     Unknown,
     /// An alias that is in no catalog.
     NoAlias,
+    /// A class, whose name says which.
+    Class,
     /// Named by an expression.
     Computed,
 }
@@ -151,7 +153,7 @@ impl<'g> Plugins<'g> {
                     None => None,
                 }
             }
-            Named::Computed => None,
+            Named::Class(_) | Named::Computed => None,
         }
     }
 
@@ -159,6 +161,7 @@ impl<'g> Plugins<'g> {
         let Some(id) = self.id(g, dir, named, logic) else {
             return match named {
                 Named::Alias(..) => Plugin::NoAlias,
+                Named::Class(_) => Plugin::Class,
                 _ => Plugin::Computed,
             };
         };
@@ -265,11 +268,12 @@ struct FromRoot<'g> {
     spread: &'g Spread,
 }
 
-/// What the build applies beyond the script it is written in.
+/// The projects of a build that scripts of others add to. By build root, the
+/// projects by path and those below a path (with `true`), each with the
+/// script that does it; `None` when there are several.
 #[derive(Default)]
 struct Cross {
-    /// By build root: projects by path, and those below a path (with `true`).
-    projects: HashMap<String, HashSet<(String, bool)>>,
+    projects: HashMap<String, HashMap<(String, bool), Option<usize>>>,
 }
 
 impl Gradle<'_> {
@@ -383,7 +387,7 @@ impl Gradle<'_> {
             let why = (line, not_in_full::CODE);
             let on = if reads { Is::Adds } else { Is::Declares };
             match plugin {
-                Plugin::Outside => {}
+                Plugin::Outside | Plugin::Class => {}
                 Plugin::Script(s) => {
                     links.link(n, s, on, Is::Adds, why);
                     links.link(n, s, Is::Declares, Is::Declares, why);
@@ -439,7 +443,7 @@ impl Gradle<'_> {
                 .root_project(dir)
                 .is_some_and(|r| r.script == n && r.dir == r.root);
             if let Some(r) = files.reach.get(path) {
-                if let Some(l) = r.adds.or(facts.opaque) {
+                if let Some(l) = r.adds {
                     links.mark(n, Is::Adds, (Some(l), not_in_full::CODE));
                 }
                 self.link_scripts(&mut links, &at, path, n, r);
@@ -452,6 +456,11 @@ impl Gradle<'_> {
                 || (kind == Some(ScriptKind::ScriptPlugin) && !facts.plugins.is_empty())
             {
                 links.mark(n, Is::Declares, CODE);
+            }
+            // What a plugin does to other projects than its user's.
+            let others = facts.elsewhere.iter().any(|(on, _)| !matches!(on, On::Own));
+            if kind != Some(ScriptKind::Build) && others {
+                links.mark(n, Is::Adds, CODE);
             }
             for u in &facts.uses {
                 step(1);
@@ -522,7 +531,7 @@ impl Gradle<'_> {
             }
             Plugin::Unknown => links.adds(nameless).or(links.adds(foreign)).is_some(),
             Plugin::NoAlias | Plugin::Computed => links.adds(local).is_some(),
-            Plugin::Outside => false,
+            Plugin::Outside | Plugin::Class => false,
         };
         let mut from_root: HashMap<&str, Vec<FromRoot<'_>>> = HashMap::new();
         for p in &self.projects {
@@ -547,12 +556,21 @@ impl Gradle<'_> {
                     On::Others => (":".to_string(), true),
                 };
                 if brings(plugins.find(self, &p.dir, &u.named, false)) {
-                    cross
-                        .projects
-                        .entry(p.root.clone())
-                        .or_default()
-                        .insert(target);
+                    cross.add(&p.root, target, None);
                 }
+            }
+            // Its `dependencies` blocks for others: the rows are its own,
+            // save those that the root script gives to all.
+            for (on, given) in &sc.facts.elsewhere {
+                step(1);
+                let target = match on {
+                    On::Own => continue,
+                    _ if *given && is_root => continue,
+                    On::Spread(_) => (p.path.clone(), true),
+                    On::Project(x) => (x.clone(), false),
+                    On::Others => (":".to_string(), true),
+                };
+                cross.add(&p.root, target, Some(p.script));
             }
         }
         for list in from_root.values_mut() {
@@ -612,7 +630,7 @@ impl Gradle<'_> {
             if !all || conventions.iter().any(|&c| links.adds(c).is_some()) {
                 note = note.or(Some(CODE));
             }
-            if note.is_none() && cross.reaches(&p.root, &p.path) {
+            if note.is_none() && cross.reaches(p) {
                 note = Some(CODE);
             }
             // The build logic does not use itself.
@@ -790,19 +808,32 @@ fn closure(roots: &[usize], uses: &[Vec<(usize, String)>], max_depth: usize) -> 
 }
 
 impl Cross {
-    /// Whether something is applied to the project `path` of the build.
-    fn reaches(&self, root: &str, path: &str) -> bool {
-        let Some(t) = self.projects.get(root) else {
+    fn add(&mut self, root: &str, target: (String, bool), by: Option<usize>) {
+        let t = self.projects.entry(root.to_string()).or_default();
+        let had = t.entry(target).or_insert(by);
+        if *had != by {
+            *had = None;
+        }
+    }
+
+    /// Whether a script adds something to the project that is not in its
+    /// rows: any script for a plugin, another than its own for a block.
+    fn reaches(&self, p: &Project) -> bool {
+        let Some(t) = self.projects.get(&p.root) else {
             return false;
         };
-        if t.contains(&(path.to_string(), false)) {
+        let adds = |at: &str, below: bool| {
+            t.get(&(at.to_string(), below))
+                .is_some_and(|by| *by != Some(p.script))
+        };
+        if adds(&p.path, false) {
             return true;
         }
-        let mut up = path;
+        let mut up = p.path.as_str();
         loop {
             step(1);
             let at = if up.is_empty() { ":" } else { up };
-            if t.contains(&(at.to_string(), true)) {
+            if adds(at, true) {
                 return true;
             }
             match up.rsplit_once(':') {

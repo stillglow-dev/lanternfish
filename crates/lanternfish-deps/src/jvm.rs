@@ -231,6 +231,8 @@ pub(crate) struct Out<'l> {
     facts: HashMap<String, usize>,
     diags: HashMap<String, usize>,
     capped: HashSet<String>,
+    /// The notes, by path, that were kept over the cap.
+    kept: HashSet<(String, String)>,
 }
 
 impl<'l> Out<'l> {
@@ -241,6 +243,7 @@ impl<'l> Out<'l> {
             facts: HashMap::new(),
             diags: HashMap::new(),
             capped: HashSet::new(),
+            kept: HashSet::new(),
         }
     }
 
@@ -311,7 +314,11 @@ impl<'l> Out<'l> {
     ) {
         let n = self.diags.entry(provenance.path.clone()).or_insert(0);
         *n += 1;
-        if *n > self.limits.max_facts_per_file {
+        // A note that a declaration may be missing is kept, once each.
+        let open = || msg.starts_with(crate::model::not_in_full::PREFIX);
+        if *n > self.limits.max_facts_per_file
+            && !(open() && self.kept.insert((provenance.path.clone(), msg.clone())))
+        {
             return;
         }
         self.out.diagnostics.push(Diagnostic {
@@ -404,5 +411,7 @@ pub(crate) fn join(dir: &str, rel: &str) -> Option<String> {
     }
 }
 
+#[cfg(test)]
+mod forms;
 #[cfg(test)]
 mod tests;

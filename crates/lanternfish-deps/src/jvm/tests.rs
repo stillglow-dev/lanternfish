@@ -3296,7 +3296,10 @@ fn build_logic_counts_where_it_is_used() {
 }
 
 /// The files of a build, as the parser gets them.
-fn parse_all(files: &[(String, String)], symlinks: &[String]) -> crate::parser::ParseOutput {
+pub(super) fn parse_all(
+    files: &[(String, String)],
+    symlinks: &[String],
+) -> crate::parser::ParseOutput {
     let files: Vec<SourceFile> = files
         .iter()
         .map(|(p, t)| SourceFile {
