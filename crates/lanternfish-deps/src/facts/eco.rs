@@ -515,25 +515,44 @@ fn lock_evidence(
     }
 }
 
-/// Up to this many names are looked for one by one. For more of them the
-/// tables are as fast or faster.
+/// Up to this many names are looked for one by one. For more of them a table
+/// is as fast or faster.
 const FEW_NAMES: usize = 100;
 
 /// One table for the names of [`occurring`] has no more nodes than this and
-/// those of one name.
+/// those of one name, which is at most half as long.
 const TABLE_NODES: usize = 1 << 15;
 
-/// Which of these occur anywhere in a text. The time goes by the length of
-/// the text and that of the names, not by the product of the two: the names
-/// are put in tables and the text is gone through once for each.
+/// Which of these occur anywhere in a text. Names that fit in one table are
+/// looked for with that, and the text is gone through once. More of them are
+/// first looked for by a hash of one end: that goes through the text once or
+/// twice for each power of two among their lengths. Only names that have both
+/// ends in common with many others, in a text that has those often, can use up
+/// the steps for that. What is left then is put in tables, and the text is gone
+/// through once for each: the time goes by the product of the two lengths,
+/// divided by [`TABLE_NODES`]. Names that are longer than half of that are
+/// looked for one by one.
 fn occurring(text: &str, names: HashSet<String>) -> HashSet<String> {
     if names.len() <= FEW_NAMES {
         return names.into_iter().filter(|n| text.contains(n)).collect();
     }
     let mut found = HashSet::new();
+    let mut names: Vec<String> = names.into_iter().collect();
+    if names.iter().map(String::len).sum::<usize>() > TABLE_NODES {
+        for end in [End::Last, End::First] {
+            names = look_by_end(text.as_bytes(), names, end, &mut found);
+        }
+    }
     let mut some: Vec<String> = Vec::new();
     let mut nodes = 0;
     for name in names {
+        // A table for one or two names takes longer than to look for each.
+        if name.len() > TABLE_NODES / 2 {
+            if text.contains(&name) {
+                found.insert(name);
+            }
+            continue;
+        }
         nodes += name.len();
         some.push(name);
         if nodes >= TABLE_NODES {
@@ -543,6 +562,108 @@ fn occurring(text: &str, names: HashSet<String>) -> HashSet<String> {
     }
     look_for(text, some, &mut found);
     found
+}
+
+/// The end of a name that is looked for first.
+#[derive(Clone, Copy)]
+enum End {
+    First,
+    Last,
+}
+
+/// Look for names by a hash of so many bytes at one end as the greatest power
+/// of two that is in their length (Rabin and Karp). Returns those that it was
+/// too much work for.
+fn look_by_end(
+    text: &[u8],
+    names: Vec<String>,
+    end: End,
+    found: &mut HashSet<String>,
+) -> Vec<String> {
+    let mut by_size: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for name in names {
+        match name.len().checked_ilog2() {
+            Some(log) => by_size.entry(1 << log).or_default().push(name),
+            // The empty one is in every text.
+            None => {
+                found.insert(name);
+            }
+        }
+    }
+    let mut steps = text.len().saturating_mul(4);
+    let mut left = Vec::new();
+    for (size, names) in by_size {
+        if size <= text.len() {
+            left.extend(look_by_hash(text, names, (size, end), &mut steps, found));
+        }
+    }
+    left
+}
+
+/// The same for names of which `size` bytes at that end are hashed. The bytes
+/// are compared wherever the hash agrees, so it decides on the time alone.
+fn look_by_hash(
+    text: &[u8],
+    names: Vec<String>,
+    (size, end): (usize, End),
+    steps: &mut usize,
+    found: &mut HashSet<String>,
+) -> Vec<String> {
+    const BASE: u64 = 0x9e37_79b9_7f4a_7c15;
+    let add = |hash: u64, b: u8| hash.wrapping_mul(BASE).wrapping_add(u64::from(b));
+    let hash_of = |bytes: &[u8]| bytes.iter().fold(0, |hash, b| add(hash, *b));
+    let mut names: Vec<(u64, String)> = names
+        .into_iter()
+        .map(|name| {
+            let bytes = name.as_bytes();
+            let bytes = match end {
+                End::First => &bytes[..size],
+                End::Last => &bytes[bytes.len() - size..],
+            };
+            (hash_of(bytes), name)
+        })
+        .collect();
+    names.sort_unstable();
+    // Most places in the text are passed over by a look at one bit.
+    let log = (names.len() * 32).ilog2();
+    let bit_of = |hash: u64| (hash.wrapping_mul(BASE) >> (64 - log)) as usize;
+    let mut bits = vec![0u64; (1 << log) / 64 + 1];
+    for (hash, _) in &names {
+        bits[bit_of(*hash) / 64] |= 1 << (bit_of(*hash) % 64);
+    }
+    // What the byte that is `size` back counts for.
+    let gone = (0..size).fold(1u64, |power, _| power.wrapping_mul(BASE));
+    let mut hash = 0;
+    for (i, b) in text.iter().enumerate() {
+        hash = add(hash, *b);
+        if i >= size {
+            hash = hash.wrapping_sub(gone.wrapping_mul(u64::from(text[i - size])));
+        }
+        if i + 1 < size || bits[bit_of(hash) / 64] >> (bit_of(hash) % 64) & 1 == 0 {
+            continue;
+        }
+        let first = names.partition_point(|(h, _)| *h < hash);
+        *steps = steps.saturating_sub(1);
+        for (_, name) in names[first..].iter_mut().take_while(|(h, _)| *h == hash) {
+            *steps = steps.saturating_sub(1 + name.len() / 64);
+            let is_here = match end {
+                End::First => text[i + 1 - size..].starts_with(name.as_bytes()),
+                End::Last => text[..=i].ends_with(name.as_bytes()),
+            };
+            // An empty one is left in the place of a name that was found.
+            if is_here && !name.is_empty() {
+                found.insert(std::mem::take(name));
+            }
+            if *steps == 0 {
+                break;
+            }
+        }
+        if *steps == 0 {
+            let left = names.into_iter().map(|(_, name)| name);
+            return left.filter(|name| !name.is_empty()).collect();
+        }
+    }
+    Vec::new()
 }
 
 /// The same for the names of one table (Aho and Corasick). It says for each
@@ -2636,6 +2757,98 @@ mod tests {
         assert_eq!(occurring("", names), HashSet::from([String::new()]));
         let few = HashSet::from(["abd".to_string(), "q".to_string()]);
         assert_eq!(occurring(text, few), HashSet::from(["abd".to_string()]));
+    }
+
+    /// A byte that no name has is not taken for one that a name has.
+    #[test]
+    fn a_byte_that_no_name_has_ends_a_match() {
+        let of = |text: &str| {
+            let mut found = HashSet::new();
+            look_for(text, vec!["abc".to_string()], &mut found);
+            found.len()
+        };
+        assert_eq!(of("?bc"), 0);
+        assert_eq!(of("ab?"), 0);
+        assert_eq!(of("?abc?"), 1);
+    }
+
+    /// Texts and names of a few letters, so that names have ends in common and
+    /// lie in each other, and names of all lengths up to more than the text.
+    #[test]
+    fn names_that_pass_one_table_are_found_like_one() {
+        let mut state = 7u32;
+        let mut random = |below: usize| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as usize % below
+        };
+        for letters in [&["a", "b"][..], &["a", "b", "-", "\u{e9}", "c", "d"]] {
+            let text: Vec<&str> = (0..700).map(|_| letters[random(letters.len())]).collect();
+            let mut names = HashSet::from([String::new()]);
+            for i in 0..3000 {
+                let length = 1 + random([4, 12, 40, 300][i % 4]);
+                let from = random(text.len() - length);
+                let mut name = text[from..from + length].to_vec();
+                if i % 3 > 0 {
+                    name[random(length)] = letters[random(letters.len())];
+                }
+                names.insert(name.concat());
+            }
+            names.insert(text.concat());
+            names.insert(text.concat() + "a");
+            let text = text.concat();
+            assert!(names.iter().map(String::len).sum::<usize>() > 2 * TABLE_NODES);
+            let there = names.iter().filter(|n| text.contains(*n));
+            let there: HashSet<String> = there.cloned().collect();
+            let absent = names.len() - there.len();
+            assert!(
+                there.len() > 400 && absent > 400,
+                "{} {absent}",
+                there.len()
+            );
+            assert_eq!(occurring(&text, names.clone()), there);
+            for end in [End::First, End::Last] {
+                let mut found = HashSet::new();
+                let all = names.iter().cloned().collect();
+                let left = look_by_end(text.as_bytes(), all, end, &mut found);
+                assert!(left.iter().all(|name| !found.contains(name)));
+                found.extend(left.into_iter().filter(|name| text.contains(&**name)));
+                assert_eq!(found, there);
+            }
+        }
+    }
+
+    /// A name can be all of the text.
+    #[test]
+    fn a_name_as_long_as_the_text_is_found_by_its_end() {
+        for end in [End::First, End::Last] {
+            let mut found = HashSet::new();
+            let names = ["abcd", "abce", "abcda"].map(str::to_string).to_vec();
+            assert!(look_by_end(b"abcd", names, end, &mut found).is_empty());
+            assert_eq!(found, HashSet::from(["abcd".to_string()]));
+        }
+    }
+
+    /// Names that have both ends in common, and a text with nothing else, take
+    /// no more steps than there are. The tables find what is left.
+    #[test]
+    fn names_that_take_too_many_steps_are_found_too() {
+        let text = vec!["a".repeat(250); 8].join("b");
+        let names: HashSet<String> = (128..=400).map(|i| "a".repeat(i)).collect();
+        for end in [End::First, End::Last] {
+            let mut found = HashSet::new();
+            let all = names.iter().cloned().collect();
+            assert!(!look_by_end(text.as_bytes(), all, end, &mut found).is_empty());
+        }
+        let there = names.iter().filter(|n| n.len() <= 250).cloned().collect();
+        assert_eq!(occurring(&text, names), there);
+        // Names that are too long for a table.
+        let text = vec!["a".repeat(TABLE_NODES); 2].join("b");
+        let names = (0..120).map(|i| "a".repeat(TABLE_NODES - 60 + i));
+        let names: HashSet<String> = names.collect();
+        let there = names.iter().filter(|n| n.len() <= TABLE_NODES);
+        let there: HashSet<String> = there.cloned().collect();
+        assert_eq!(there.len(), 61);
+        assert_eq!(occurring(&text, names), there);
     }
 
     /// A yarn descriptor belongs to each declared name that ends before an `@`.
