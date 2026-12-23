@@ -886,10 +886,14 @@ mod tests {
         // Nothing pending: refused at once, one attempt.
         let a = rotating(false);
         let call = pin!(authenticate_header_waiting(a.as_ref(), Some("Bearer t")));
+        let ticks = Ticks::start();
         assert!(
             matches!(poll_once(call), Poll::Ready(Err(_))),
             "waited with nothing pending"
         );
+        // One poll shows a wait, but not a thread that is blocked in it.
+        let took = ticks.elapsed();
+        assert!(took < std::time::Duration::from_millis(200), "{took:?}");
         assert_eq!(a.tries.load(SeqCst), 1);
 
         // A header of the wrong shape is never retried, whatever is pending.
@@ -934,6 +938,14 @@ mod tests {
         assert!(
             blocked < std::time::Duration::from_millis(500),
             "blocked its thread: {blocked:?}"
+        );
+        // A task that blocks the runtime's workers holds up both timers
+        // alike, and the wait's still ends first. The ticks have a thread
+        // of their own and go on.
+        let counted = ticks.elapsed();
+        assert!(
+            counted < KEY_REFETCH_WAIT + std::time::Duration::from_secs(1),
+            "{counted:?}"
         );
         assert_eq!(a.tries.load(std::sync::atomic::Ordering::SeqCst), 1);
     }

@@ -12,7 +12,7 @@ mod web;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use answers::{Answers, assert_at_once};
 use lanternfish_server::clock::ManualClock;
@@ -1257,38 +1257,33 @@ fn hung_code_exchanges_do_not_starve_other_requests() {
             })
         })
         .collect();
-    // Both slots are taken and the other four callbacks are answered,
-    // while the two exchanges hang. The minute only ends a hang: that the
-    // four did not wait for a slot first is asserted below.
-    let t0 = Instant::now();
-    while flow.running.load(Ordering::SeqCst) < 2
-        || callbacks.iter().filter(|h| h.is_finished()).count() < 4
-    {
+    // Both slots are taken, and the other four callbacks have a moment to be
+    // answered while the two exchanges hang. All limits are counted in
+    // ticks, as the machine gives them to this process.
+    let ticks = Ticks::start();
+    while flow.running.load(Ordering::SeqCst) < 2 {
         assert!(
-            t0.elapsed() < Duration::from_secs(60),
-            "callbacks past the bound were not answered while exchanges hang"
+            ticks.elapsed() < Duration::from_secs(10),
+            "exchanges started"
         );
         std::thread::sleep(Duration::from_millis(5));
     }
-    // Every slot is still held, and each refusal was ready the first time
-    // its future was polled: it waited neither for a slot nor for a timer.
-    // Callbacks refused for want of a pending sign-in, made right after, are
-    // the measure for one that blocks its thread instead.
-    let refused = answers.take("/auth/callback", 400);
-    assert_eq!(refused.len(), 4);
-    for _ in 0..20 {
-        let r = s.get("/auth/callback?code=x&state=none", None, &[]);
-        assert_eq!(r.status, 400, "{}", r.text());
+    let done = || callbacks.iter().filter(|h| h.is_finished()).count();
+    let ticks = Ticks::start();
+    while done() < 4 && ticks.elapsed() < Duration::from_millis(300) {
+        std::thread::sleep(Duration::from_millis(5));
     }
-    assert_at_once(&refused, &answers.take("/auth/callback", 400));
 
     // An agent's tool call and a signed-in page, while the exchanges hang.
-    // Each many times over, and each answered within two seconds that the
-    // machine gave this process; a starved request is not answered at all.
-    let timed = |f: Box<dyn Fn() -> u16 + Send>| {
+    // Nothing else is asked of the server before the first ones: a refusal
+    // may return at once and leave a task that blocks the runtime, and a
+    // request that nobody times would hide that. Then each many times over;
+    // each is answered within two seconds, and a starved request is not
+    // answered at all.
+    let timed = |times: usize, f: Arc<dyn Fn() -> u16 + Send + Sync>| {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let all: Vec<u16> = (0..20)
+            let all: Vec<u16> = (0..times)
                 .map(|_| {
                     let t = Ticks::start();
                     let status = f();
@@ -1303,7 +1298,7 @@ fn hung_code_exchanges_do_not_starve_other_requests() {
     };
     let (addr, auth) = (s.addr.clone(), format!("Bearer {ALICE}"));
     let api_host = s.host.clone();
-    let api = timed(Box::new(move || {
+    let api_call = Arc::new(move || {
         raw(
             &addr,
             "POST",
@@ -1316,9 +1311,9 @@ fn hung_code_exchanges_do_not_starve_other_requests() {
             br#"{"query": "healthHandler", "refs": ["refs/**"]}"#,
         )
         .status
-    }));
+    });
     let (addr, host, cookie) = (s.addr.clone(), s.host.clone(), session.clone());
-    let page = timed(Box::new(move || {
+    let page_call = Arc::new(move || {
         raw(
             &addr,
             "GET",
@@ -1327,16 +1322,36 @@ fn hung_code_exchanges_do_not_starve_other_requests() {
             b"",
         )
         .status
-    }));
+    });
+    let first_api = timed(1, api_call.clone());
+    let first_page = timed(1, page_call.clone());
+    let done_early = done();
+    let api = timed(20, api_call);
+    let page = timed(20, page_call);
+
+    // Every slot is still held, and each refusal was ready the first time
+    // its future was polled: it waited neither for a slot nor for a timer.
+    // Callbacks refused for want of a pending sign-in are the measure for
+    // one that blocks its thread instead.
+    let refused = answers.take("/auth/callback", 400);
+    for _ in 0..20 {
+        let r = s.get("/auth/callback?code=x&state=none", None, &[]);
+        assert_eq!(r.status, 400, "{}", r.text());
+    }
+    let others = answers.take("/auth/callback", 400);
     let peak = flow.peak.load(Ordering::SeqCst);
-    let done_early = callbacks.iter().filter(|h| h.is_finished()).count();
     flow.hang(false);
+    let first_api = first_api.expect("the API call was starved or slowed by hung code exchanges");
+    let first_page = first_page.expect("the page was starved or slowed by hung code exchanges");
+    assert_eq!((first_api, first_page), (vec![200], vec![200]));
     let api = api.expect("the API calls were starved or slowed by hung code exchanges");
     let page = page.expect("the signed-in pages were starved or slowed by hung code exchanges");
     assert_eq!(api, [200; 20]);
     assert_eq!(page, [200; 20]);
     assert_eq!(peak, 2, "exchanges at once");
     assert_eq!(done_early, 4, "callbacks past the bound answered at once");
+    assert_eq!(refused.len(), 4);
+    assert_at_once(&refused, &others);
 
     let answers: Vec<Resp> = callbacks.into_iter().map(|h| h.join().unwrap()).collect();
     assert_eq!(answers.iter().filter(|r| r.status == 303).count(), 2);

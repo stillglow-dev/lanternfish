@@ -6,6 +6,8 @@
 
 #[path = "listener/mcp_timeout.rs"]
 mod mcp_timeout;
+#[path = "../../lanternfish-server/tests/support/ticks.rs"]
+mod ticks;
 mod tls_util;
 
 use std::net::SocketAddr;
@@ -20,6 +22,7 @@ use lanternfish_daemon::config::TlsConfig;
 use lanternfish_daemon::listen::{self, Limits, Listener};
 use lanternfish_daemon::tls;
 use rustls::pki_types::ServerName;
+use ticks::Ticks;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -42,7 +45,7 @@ async fn slow(State(st): State<St>) -> &'static str {
 }
 
 /// How long `/pause` takes to answer.
-const PAUSE: Duration = Duration::from_secs(4);
+const PAUSE: Duration = Duration::from_secs(3);
 
 async fn pause() -> &'static str {
     tokio::time::sleep(PAUSE).await;
@@ -127,26 +130,36 @@ async fn start_router(l: Limits, tls: Option<Arc<rustls::ServerConfig>>, app: Ro
     }
 }
 
-/// `d`, counted in short sleeps of the runtime that also runs the server:
-/// while the machine does not run it, the count stands still too. So a
-/// limit can be close to the timeout it checks, and a late one shows.
-async fn ticks(d: Duration) {
-    const TICK: Duration = Duration::from_millis(20);
-    for _ in 0..d.as_millis() / TICK.as_millis() {
-        tokio::time::sleep(TICK).await;
-    }
-}
-
-/// `f`, if it is done within `d` as [`ticks`] counts it.
+/// `f`, if it is done within `d` as [`Ticks`] counts it: while the machine
+/// does not run this process, the count stands still. So a limit can be
+/// close to the timeout it checks, and a late one shows.
+///
+/// The limit is kept by a thread and not by a timer of this runtime, which
+/// also runs the server. A server that blocks a worker can stop all timers;
+/// one set here would be late as well, or would start them again by waking
+/// another worker, and so hide the fault.
 async fn within<F: Future>(d: Duration, f: F) -> Option<F::Output> {
-    tokio::select! {
+    let ticks = Arc::new(Ticks::start());
+    let (past, is_past) = tokio::sync::oneshot::channel();
+    let count = ticks.clone();
+    std::thread::spawn(move || {
+        while count.elapsed() < d {
+            if past.is_closed() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = past.send(());
+    });
+    let r = tokio::select! {
         biased;
         r = f => Some(r),
-        () = ticks(d) => None,
-    }
+        _ = is_past => None,
+    };
+    r.filter(|_| ticks.elapsed() < d)
 }
 
-/// Read until EOF, error or `limit` (as [`ticks`] counts it);
+/// Read until EOF, error or `limit` (as [`Ticks`] counts it);
 /// `(bytes, closed)`.
 async fn read_all<S: AsyncRead + Unpin>(s: &mut S, limit: Duration) -> (Vec<u8>, bool) {
     let mut out = Vec::new();
@@ -161,8 +174,35 @@ async fn read_all<S: AsyncRead + Unpin>(s: &mut S, limit: Duration) -> (Vec<u8>,
     (out, closed)
 }
 
-/// How late after its timeout a close may come, as [`ticks`] counts it.
-const LATE: Duration = Duration::from_millis(2_500);
+/// Connect, send `req` and read until EOF or error, all within `limit` (as
+/// [`Ticks`] counts it); `(bytes, closed)`. Connecting is counted too: the
+/// runtime that a server may block also completes the client's connect.
+async fn exchange(addr: SocketAddr, req: &[u8], limit: Duration) -> (Vec<u8>, bool) {
+    let mut out = Vec::new();
+    let closed = within(limit, async {
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        c.write_all(req).await.unwrap();
+        let _ = c.read_to_end(&mut out).await;
+    })
+    .await
+    .is_some();
+    (out, closed)
+}
+
+/// Connect, send `req` and read the first bytes of the answer, all within
+/// `limit`; the connection stays open.
+async fn first_answer(addr: SocketAddr, req: &[u8], limit: Duration) -> (TcpStream, Vec<u8>) {
+    within(limit, async {
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        c.write_all(req).await.unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = c.read(&mut buf).await.unwrap();
+        buf.truncate(n);
+        (c, buf)
+    })
+    .await
+    .expect("no answer in time")
+}
 
 fn get_req(path: &str, close: bool) -> Vec<u8> {
     format!(
@@ -180,7 +220,9 @@ fn status(raw: &[u8]) -> Option<u16> {
 async fn roundtrip<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, req: &[u8]) -> Vec<u8> {
     s.write_all(req).await.unwrap();
     s.flush().await.unwrap();
-    read_all(s, Duration::from_secs(10)).await.0
+    let (got, closed) = read_all(s, Duration::from_secs(10)).await;
+    assert!(closed, "no whole answer in time: {got:?}");
+    got
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -292,23 +334,18 @@ async fn bodies_over_the_limit_are_refused() {
 async fn idle_keep_alive_is_closed_but_a_request_in_flight_is_not() {
     // The header-read timeout (and the connection age, 60 s) lie past every
     // wait below: only the idle timeout can close the connection in time.
-    // The wait for that ends soon after the idle timeout, so one that
-    // comes late shows as well as none at all.
-    const IDLE: Duration = Duration::from_secs(2);
+    // Each limit is on the whole wait, the timeout included: a long timeout
+    // with a margin after it would hide a runtime that stood still meanwhile.
+    const IDLE: Duration = Duration::from_millis(1_500);
     let l = limits(16, 120_000, 30_000, IDLE.as_millis() as u64);
     let srv = start(l, None, St::default()).await;
-    let mut c = TcpStream::connect(srv.addr).await.unwrap();
     // Twice the idle timeout in the handler: not cut.
-    const { assert!(PAUSE.as_secs() >= 2 * IDLE.as_secs()) };
-    c.write_all(&get_req("/pause", false)).await.unwrap();
-    let mut buf = vec![0u8; 4096];
-    let n = within(PAUSE + LATE, c.read(&mut buf))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(status(&buf[..n]), Some(200));
+    const { assert!(PAUSE.as_millis() >= 2 * IDLE.as_millis()) };
+    let (mut c, got) =
+        first_answer(srv.addr, &get_req("/pause", false), Duration::from_secs(5)).await;
+    assert_eq!(status(&got), Some(200));
     // Then idle on the kept-alive connection: closed by the idle timeout.
-    let (_, closed) = read_all(&mut c, IDLE + LATE).await;
+    let (_, closed) = read_all(&mut c, Duration::from_secs(3)).await;
     assert!(closed, "idle keep-alive connection stayed open");
     srv.stop().await;
 }
@@ -336,15 +373,9 @@ async fn https_handshake_query_and_plaintext_refusal() {
     let dir = tempfile::tempdir().unwrap();
     let p = tls_util::pki(dir.path(), &["127.0.0.1", "search.example.test"]);
     let server = tls::server_config(&tls_cfg(&p, false)).unwrap();
-    // The request and idle timeouts lie past every wait below: only the
-    // header-read timeout can end a stalled handshake in time.
-    const HEADER: Duration = Duration::from_secs(5);
-    let srv = start(
-        limits(16, HEADER.as_millis() as u64, 120_000, 120_000),
-        Some(server),
-        St::default(),
-    )
-    .await;
+    // Time enough for the handshakes on a busy machine.
+    let l = limits(16, 5_000, 120_000, 120_000);
+    let srv = start(l, Some(server.clone()), St::default()).await;
 
     // HTTPS with the test CA; ALPN offers h2 too and gets http/1.1.
     let mut cc = (*tls_util::client_config(&p.ca, None)).clone();
@@ -363,16 +394,23 @@ async fn https_handshake_query_and_plaintext_refusal() {
     let wrong = tls_util::client_config(&p.other_ca, None);
     assert!(tls_connect(srv.addr, wrong).await.is_err());
 
+    srv.stop().await;
+
+    // From here on a header-read timeout that the limits on the whole waits
+    // leave far behind, so that they show a stalled runtime too. The other
+    // timeouts lie past the waits: only this one can end them in time.
+    let l = limits(16, 1_500, 120_000, 120_000);
+    let srv = start(l, Some(server), St::default()).await;
+
     // Plaintext HTTP to the TLS port: never a 200.
-    let mut c = TcpStream::connect(srv.addr).await.unwrap();
-    c.write_all(&get_req("/fast", true)).await.unwrap();
-    let (got, closed) = read_all(&mut c, Duration::from_secs(4)).await;
+    let (got, closed) = exchange(srv.addr, &get_req("/fast", true), Duration::from_secs(4)).await;
     assert!(closed);
     assert!(!String::from_utf8_lossy(&got).contains(" 200"), "{got:?}");
 
-    // A stalled handshake is closed by the header-read timeout.
-    let mut c = TcpStream::connect(srv.addr).await.unwrap();
-    let (_, closed) = read_all(&mut c, HEADER + LATE).await;
+    // A stalled handshake is closed by the header-read timeout. It comes
+    // right after another connection, on the same server: on an idle one, a
+    // single blocked worker does not stop the timers.
+    let (_, closed) = exchange(srv.addr, b"", Duration::from_secs(4)).await;
     assert!(closed, "a stalled handshake stayed open");
     srv.stop().await;
 }
@@ -502,20 +540,15 @@ async fn a_kept_alive_connection_waits_at_most_the_header_read_timeout() {
     // header-read timeout.
     // The idle timeout (and the connection age, 60 s) lie past every wait
     // below: only the header-read timeout can close the connection in time.
-    const HEADER: Duration = Duration::from_secs(2);
+    const HEADER: Duration = Duration::from_millis(1_500);
     let l = limits(16, HEADER.as_millis() as u64, 5_000, 120_000);
     let srv = start(l, None, St::default()).await;
-    let mut c = TcpStream::connect(srv.addr).await.unwrap();
-    c.write_all(&get_req("/fast", false)).await.unwrap();
-    let mut buf = vec![0u8; 4096];
-    let n = within(Duration::from_secs(5), c.read(&mut buf))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(status(&buf[..n]), Some(200));
+    let (mut c, got) =
+        first_answer(srv.addr, &get_req("/fast", false), Duration::from_secs(3)).await;
+    assert_eq!(status(&got), Some(200));
     // Far under hyper's own default (30 s), so a configured timeout that is
     // not applied shows too.
-    let (_, closed) = read_all(&mut c, HEADER + LATE).await;
+    let (_, closed) = read_all(&mut c, Duration::from_secs(3)).await;
     assert!(closed, "the kept-alive connection stayed open");
     srv.stop().await;
 }

@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use answers::{Answers, assert_at_once};
+use answers::{Answers, assert_at_once, assert_none_blocked};
 use lanternfish_core::{Engine, fixtures};
 use lanternfish_daemon::config::Config;
 use lanternfish_daemon::oidc::jwks::{CacheConfig, DiscoveryCell, HttpFetch, JwksCache, JwksFetch};
@@ -1651,10 +1651,20 @@ fn a_failed_refetch_gives_the_same_refusal() {
     // The same token as an agent: 401, at once (the interval has not
     // passed, nothing is pending).
     h.answers.take("", 0);
-    assert_eq!(tool_call(&h.addr, &k2.token(&h.claims("alice"))), 401);
+    let token = k2.token(&h.claims("alice"));
+    // Each request is timed as a whole too, and there are three: the refused
+    // sign-in, or a refusal here, may leave a task that blocks the runtime,
+    // and that shows in the next request.
+    for _ in 0..3 {
+        let t = Ticks::start();
+        assert_eq!(tool_call(&h.addr, &token), 401);
+        let took = t.elapsed();
+        assert!(took < Duration::from_millis(500), "{took:?}");
+    }
     assert_eq!(h.watched.waits(), 1, "waited with nothing pending");
     let refused = h.answers.take("/v1/tools/search_code", 401);
-    assert!(!refused[0].waited, "waited for something else");
+    assert_eq!(refused.len(), 3);
+    assert_none_blocked(&refused);
     assert_eq!(h.fetch.calls(), before + 1);
 }
 
@@ -1686,7 +1696,7 @@ fn a_slow_refetch_is_waited_for_bounded_and_holds_no_exchange_slot() {
     let (c, q, _) = h.start("/search");
     let addr = h.addr.clone();
     let query = format!("code=c-slow&state={}", param(&q, "state"));
-    let t = Instant::now();
+    let (t, before) = (Instant::now(), Ticks::start());
     let slow = std::thread::spawn(move || {
         req(
             &addr,
@@ -1700,9 +1710,17 @@ fn a_slow_refetch_is_waited_for_bounded_and_holds_no_exchange_slot() {
         assert!(t.elapsed() < Duration::from_secs(30), "never waited");
         std::thread::sleep(Duration::from_millis(5));
     }
-    // The one exchange slot is free while the first callback waits.
+    let before = before.elapsed();
+    // The one exchange slot is free while the first callback waits, and
+    // the second sign-in is not held up: it is done while a wait would last.
+    let ticks = Ticks::start();
     let s = h.sign_in(&h.token("alice"));
     assert_alice(&h.search(&s));
+    let second = ticks.elapsed();
+    assert!(
+        second < KEY_REFETCH_WAIT + Duration::from_secs(1),
+        "{second:?}"
+    );
     assert!(!slow.is_finished(), "answered before its wait");
     let (t, ticks) = (Instant::now(), Ticks::start());
     h.watched.at_wait.store(false, Ordering::SeqCst);
@@ -1711,11 +1729,11 @@ fn a_slow_refetch_is_waited_for_bounded_and_holds_no_exchange_slot() {
     assert_eq!(r.status, 400, "{}", r.body);
     assert!(r.cookie(SESSION).is_none());
     // The answer came with the fetch still held: the wait ran out its own
-    // bound, and nothing much came after it.
+    // bound, and nothing much came before or after it.
     assert!(took >= KEY_REFETCH_WAIT, "{took:?}");
     assert!(
-        counted < KEY_REFETCH_WAIT + Duration::from_millis(1500),
-        "{counted:?}"
+        before + counted < KEY_REFETCH_WAIT + Duration::from_millis(1500),
+        "{before:?} before the wait, {counted:?} from its start"
     );
     assert_eq!(h.watched.again(), 0);
 }

@@ -6,12 +6,14 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::ticks::Ticks;
+use super::ticks::{TICK, Ticks};
 
-/// The most ticks one answer may take inside its polls: far above what an
-/// answer costs, and half of the shortest block to be caught, one second.
-/// The ticks stand still while the machine does not run this process.
-const MOST_BLOCKED: Duration = Duration::from_millis(500);
+/// The most ticks one answer may take inside its polls. An answer costs
+/// some milliseconds, so ten ticks are far above it; and they are under the
+/// shortest time that a test here allows an answer by the clock (0.3 s), so
+/// that no block past such a limit goes unseen. The ticks stand still while
+/// the machine does not run this process.
+const MOST_BLOCKED: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone)]
 pub struct Answer {
@@ -77,13 +79,12 @@ impl Answers {
     }
 }
 
-/// `answers` were given at once: none waited for anything, and none
-/// blocked its thread. For the second there is no event to see. So each
-/// one is held to [`MOST_BLOCKED`], and, for shorter blocks of them all,
-/// the median is measured against `others`, answers of the same router on
-/// the same machine: it is under all of theirs together.
-pub fn assert_at_once(answers: &[Answer], others: &[Answer]) {
-    assert!(!answers.is_empty() && others.len() >= 20);
+/// None of `answers` waited for anything, and none blocked its thread (or
+/// worked on it) for [`MOST_BLOCKED`]. A task that an answer leaves behind,
+/// and that blocks the runtime then, does not show here: for that, time the
+/// next request.
+pub fn assert_none_blocked(answers: &[Answer]) {
+    assert!(!answers.is_empty());
     let waited: Vec<&Answer> = answers.iter().filter(|a| a.waited).collect();
     assert!(waited.is_empty(), "waited before answering: {waited:?}");
     let blocked: Vec<&Answer> = answers
@@ -91,12 +92,22 @@ pub fn assert_at_once(answers: &[Answer], others: &[Answer]) {
         .filter(|a| a.blocked >= MOST_BLOCKED)
         .collect();
     assert!(blocked.is_empty(), "blocked their thread: {blocked:?}");
+}
+
+/// `answers` were given at once: [`assert_none_blocked`], and, for shorter
+/// blocks of them all, the median is measured against `others`, answers of
+/// the same router on the same machine: it is under all of theirs together,
+/// or under one tick, which is what an answer costs that has to wait for a
+/// processor once.
+pub fn assert_at_once(answers: &[Answer], others: &[Answer]) {
+    assert_none_blocked(answers);
+    assert!(others.len() >= 20);
     let mut busy: Vec<Duration> = answers.iter().map(|a| a.busy).collect();
     busy.sort();
     let median = busy[busy.len() / 2];
     let all: Duration = others.iter().map(|a| a.busy).sum();
     assert!(
-        median < all,
+        median < all.max(TICK),
         "blocked its thread: median {median:?}, {} others together {all:?}",
         others.len()
     );

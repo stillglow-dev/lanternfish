@@ -872,6 +872,7 @@ fn stop_during_a_throttle_pause_returns_promptly_and_keeps_grants() {
 
     let stop = AtomicBool::new(false);
     let state = rig.state.clone();
+    let whole = ticks::Ticks::start();
     let stopped_at = std::thread::scope(|sc| {
         let stopper = sc.spawn(|| {
             // Stop once the throttled call has been made, a little later so
@@ -897,6 +898,12 @@ fn stop_during_a_throttle_pause_returns_promptly_and_keeps_grants() {
     assert!(
         took < std::time::Duration::from_secs(2),
         "round ignored the stop flag for {took:?}"
+    );
+    // The whole round, so that time lost before the stop shows too.
+    let took = whole.elapsed();
+    assert!(
+        took < std::time::Duration::from_secs(3),
+        "the stopped round took {took:?}"
     );
     // One blocked call, then the pause; no second attempt after the stop.
     assert_eq!(rig.state.lock().unwrap().acl_calls, calls_before + 1);

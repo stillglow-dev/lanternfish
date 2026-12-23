@@ -4939,12 +4939,16 @@ fn list_commits_page_waiting_for_its_chain_honours_cancel() {
         // Wait until the holder's walk has started (it holds the slot from
         // then until the test lets its enumeration go), instead of guessing
         // a delay.
+        // The time the holder's own work may take, before and after the
+        // hold: its wall above is long only for the refusals' sake.
+        const OWN: Duration = Duration::from_secs(17);
         let started = t.dir.path().join("enum-started");
-        let give_up = Instant::now() + Duration::from_secs(30);
+        let ticks = ticks::Ticks::start();
         while !started.exists() {
-            assert!(Instant::now() < give_up, "the holder never started");
+            assert!(ticks.elapsed() < OWN, "the holder never started");
             std::thread::sleep(Duration::from_millis(10));
         }
+        let before = ticks.elapsed();
         // Each refusal many times over, so that one that comes late adds up:
         // together they take a small part of the limit, and half a second's
         // delay in each is past it. A single one has two seconds, counted
@@ -4983,8 +4987,11 @@ fn list_commits_page_waiting_for_its_chain_honours_cancel() {
         // All the answers came with the holder's walk still held. A page that
         // waited for it instead would have left the walk to be cut off at
         // the wall, and the holder without its commits.
+        let ticks = ticks::Ticks::start();
         t.mark("enum-slow-all", false);
         let held = holder.join().unwrap();
+        let own = before + ticks.elapsed();
+        assert!(own < OWN, "the holder itself took {own:?}");
         let env = ok(&held);
         assert_eq!(env["results"]["commits"].as_array().unwrap().len(), 2);
         assert!(env["results"]["cursor"].is_string(), "{held}");
