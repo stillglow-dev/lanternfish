@@ -54,6 +54,9 @@ git init -q -b main "$TMP/repo"
 cd "$TMP/repo" || exit 1
 commit() { echo "$1" >"$1.md" && git add "$1.md" && git commit -q -m "$1"; }
 commit one
+# A full gate that finds no script test file fails.
+mkdir scripts && echo 'exit 0' >scripts/a-test.sh
+git add . && git commit -q -m scripts
 git checkout -q -b lane
 commit lane
 LANE="$(git rev-parse HEAD)"
@@ -227,7 +230,8 @@ printf '[workspace]\nresolver = "2"\nmembers = ["crates/*"]\n' >Cargo.toml
 for c in lanternfish-server lanternfish-daemon; do
   mkdir -p "crates/$c/src/web"
   printf '[package]\nname = "%s"\nversion = "0.0.0"\nedition = "2021"\n' "$c" >"crates/$c/Cargo.toml"
-  printf '//! A toy crate.\n' >"crates/$c/src/lib.rs"
+  # With a test: a gate that ran none fails.
+  printf '//! A toy crate.\n#[test]\nfn t() {}\n' >"crates/$c/src/lib.rs"
 done
 # The real tree's toolchain pin, so that fmt and clippy are there.
 cp "$(dirname "$GATE")/../rust-toolchain.toml" . 2>/dev/null || true
@@ -304,6 +308,38 @@ fi
 bash "$GATE" HEAD >"$TMP/out" 2>&1
 log="$(sed -n 's/.*, log \(.*\.log\))$/\1/p' "$TMP/out" | tail -1)"
 has "the fallback full run runs the script test files" "$(cat "$log" 2>&1)" "^-- ops/x/pilot-test.sh$"
+git checkout -q main
+
+# ---- what is read back empty never means less work
+kept="$(cat "$LF_GATE_DIR/last-full")"
+git checkout -q -b readback main
+echo "// r" >crates/lanternfish-daemon/src/r.rs
+git add . && git commit -q -m readback
+for v in "" "soon a full pass"; do
+  echo "$v" >"$LF_GATE_DIR/last-full"
+  out="$(plan)"
+  check "a record of the last full pass that holds '$v' is none" 0 $? "$out" "^gate: full: no full pass is recorded on this machine"
+done
+echo "$kept" >"$LF_GATE_DIR/last-full"
+git checkout -q -b samefiles main
+git commit -q --allow-empty -m empty
+out="$(plan)"
+check "a commit that changes no file is a full run, not an empty one" 0 $? "$out" "^gate: full: the commit changes no file"
+git checkout -q readback
+out="$(
+  find() { command find "$@"; return 1; }
+  export -f find
+  plan
+)"
+check "script test files that cannot be listed: no plan" 1 $? "$out" "^GATE FAIL .*: the script test files could not be listed"
+out="$(
+  git() { case "$1 ${2:-} ${3:-} ${4:-}" in "diff --name-only --no-renames "[0-9a-f]*) return 128 ;; esac; command git "$@"; }
+  export -f git
+  plan
+)"
+check "a change that cannot be read for the Linux tier's advice: --plan fails" 1 $? "$out" "^GATE FAIL .*: the change could not be read"
+bash "$GATE" --plan HEAD >&- 2>"$TMP/out"
+check "a plan that cannot be printed: --plan fails" 1 $? "$(cat "$TMP/out")" "the plan could not be printed"
 git checkout -q main
 
 # The Linux tier is advised for sync code (R57), and only in --plan.
@@ -533,7 +569,7 @@ if cargo nextest --version >/dev/null 2>&1; then
   check "a scoped run that defers a slow program passes" 0 "$rc" "$out" \
     "^GATE PASS .*slow set deferred to full: sb_import_differential (1 program, 2 tests)\]"
   has "its count line says what was deferred apart from what was ignored" "$out" \
-    "^  tests: 1 passed, 0 failed, 1 ignored or left out; deferred to the full gate and not counted here: 2 tests (1 program)$"
+    "^  tests: 2 passed, 0 failed, 1 ignored or left out; deferred to the full gate and not counted here: 2 tests (1 program)$"
 
   # A listing that hangs is stopped after its bound, and changes nothing
   # but the words: the toy slow program sleeps 150 s when listed, longer
@@ -758,6 +794,20 @@ else
   FAILS=$((FAILS + 1))
 fi
 
+# The lock cannot be signed, as on a full disk (here: no file may hold a
+# byte): another gate would take it for stale after a minute.
+rm -rf "$LF_GATE_DIR/lock"
+out="$(python3 -I -c 'import os, resource, signal, sys
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+resource.setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+os.execvp(sys.argv[1], sys.argv[1:])' bash "$GATE" --stale-ok HEAD 2>&1)"
+check "a lock that cannot be signed: no gate runs" 74 $? "$out" "^GATE BLOCKED .*: disk: the lock could not be written"
+if [ ! -e "$LF_GATE_DIR/lock" ]; then echo "ok   and it is given back"; else
+  echo "FAIL a lock that could not be signed was left behind"
+  FAILS=$((FAILS + 1))
+fi
+rm -rf "$LF_GATE_DIR/lock"
+
 # A run stopped while it waits for the lock takes nothing with it, and a
 # run stopped just after taking the lock gives it back.
 sleep 300 &
@@ -786,6 +836,21 @@ if [ $(($(date +%s) - t0)) -le 2 ]; then echo "ok   and at once"; else
   echo "FAIL --status took more than two seconds"
   FAILS=$((FAILS + 1))
 fi
+
+# ---- the path check: a search that fails is not one that found nothing
+PATHS="$(dirname "$GATE")/check-no-local-paths.sh"
+out="$(bash "$PATHS" 2>&1)"
+check "the path check passes a clean tree" 0 $? "$out" "^check-no-local-paths: ok$"
+out="$(
+  git() { [ "$1" != grep ] || return 128; command git "$@"; }
+  export -f git
+  bash "$PATHS" 2>&1
+)"
+check "the path check fails when git grep does" 1 $? "$out" "git grep failed"
+printf '/%s/someone/x\n' Users >p.txt && git add p.txt
+out="$(bash "$PATHS" 2>&1)"
+check "the path check finds a path" 1 $? "$out" "^p.txt:1:"
+git rm -q -f p.txt
 
 # ---- the real tree: every program the script and the nextest config name
 # exists, so a rename fails here with its reason, not inside nextest.

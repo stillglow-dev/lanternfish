@@ -21,6 +21,11 @@ the test files under `ops/` and `scripts/`, the local-path check and the licence
 everything, and `--status` shows who holds the gate. It stops with a
 reason, and never waits, when the disk is too full.
 
+`GATE PASS` needs proof. The plan must be read back whole, and every step it
+demands must be on record as ended well, with the number of tests and of
+script test files that ran. A plan that cannot be written, listed or read,
+or a step that ran nothing, is `GATE FAIL` with the reason.
+
 Five things make it faster:
 
 - **Tests run in parallel** under

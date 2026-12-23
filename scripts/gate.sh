@@ -35,6 +35,10 @@
 # All steps run even when an earlier one fails, except that tests are
 # skipped when clippy fails.
 #
+# A pass needs proof: the plan was read back whole, and each step that it
+# demands ended well and is on record, with the number of tests and of script
+# test files that ran. What cannot be read never counts as nothing to do.
+#
 # Tests run in parallel under cargo-nextest (D65), with the groups of
 # .config/nextest.toml for the tests that must run alone, and the doctests
 # under cargo test --doc. Without cargo-nextest on PATH the gate runs
@@ -79,7 +83,8 @@
 #
 # Exit codes:
 #   0   every step passed
-#   1   a step failed (the summary names it)
+#   1   a step failed, or has no good outcome on record (the summary names
+#       it), or there is no whole plan to go by
 #   2   usage, or the commit or the base branch does not exist
 #   74  too little free disk, at the start or during the run
 #   75  another gate held the lock for longer than the wait
@@ -307,34 +312,43 @@ docs_recheck() {
 all_script_tests() {
   local d p
   for d in eval ops scripts; do
+    [ -d "$d" ] || continue
     for p in 'test_*.py' 'test-*.sh' '*-test.sh'; do
-      find "$d" -mindepth 1 -name "$p" 2>/dev/null
+      find "$d" -mindepth 1 -name "$p" || exit 1
     done
   done | LC_ALL=C sort | paste -sd' ' -
 }
 
+plan_fail() { # reason: no plan to go by, and so no pass
+  echo "GATE FAIL $SHORT: $1" >&2
+  exit 1
+}
+
 # ---- what this commit needs (D58). Runs in the tree it is to judge.
+# Fails when the plan could not be printed.
 compute_plan() {
   # The lists of test files below are split at spaces, and the shell expands
   # them: another name could stand for a file that was not run.
-  local odd
-  odd="$(LC_ALL=C find eval ops scripts \( -name 'test_*.py' -o -name 'test-*.sh' -o -name '*-test.sh' \) \
-    -path '*[!A-Za-z0-9._/+-]*' 2>/dev/null)"
-  if [ -n "$odd" ]; then
-    echo "GATE FAIL $SHORT: the path of a script test file may hold only A-Z a-z 0-9 . _ / + -: $odd" >&2
-    exit 1
+  local odd d dirs="" files last lint whole=""
+  for d in eval ops scripts; do [ ! -d "$d" ] || dirs="$dirs $d"; done
+  if [ -n "$dirs" ]; then
+    # shellcheck disable=SC2086
+    odd="$(LC_ALL=C find $dirs \( -name 'test_*.py' -o -name 'test-*.sh' -o -name '*-test.sh' \) \
+      -path '*[!A-Za-z0-9._/+-]*')" || plan_fail "the script test files could not be listed"
+    [ -z "$odd" ] || plan_fail "the path of a script test file may hold only A-Z a-z 0-9 . _ / + -: $odd"
   fi
   BASE="$(git merge-base "$BASE_BRANCH" "$SHA" 2>/dev/null || true)"
   WHY_FULL=""
+  last="$(cut -d' ' -f1 "$GATE_DIR/last-full" 2>/dev/null)"
   if [ "$FORCE_FULL" -eq 1 ]; then
     WHY_FULL="--full was given"
   elif [ -z "$BASE" ]; then
     WHY_FULL="no merge base with $BASE_BRANCH"
   elif [ "$BASE" = "$SHA" ]; then
     WHY_FULL="the commit is already on $BASE_BRANCH, so there is no change to scope by"
-  elif [ ! -f "$GATE_DIR/last-full" ]; then
+  elif ! [[ "$last" =~ ^[1-9][0-9]*$ ]]; then # no file, or one cut short
     WHY_FULL="no full pass is recorded on this machine"
-  elif [ $(($(date +%s) - $(cut -d' ' -f1 "$GATE_DIR/last-full"))) -ge $((FULL_EVERY_H * 3600)) ]; then
+  elif [ $(($(date +%s) - last)) -ge $((FULL_EVERY_H * 3600)) ]; then
     WHY_FULL="the last full pass is more than $FULL_EVERY_H hours old"
   fi
 
@@ -359,6 +373,8 @@ for f in files:
         root_md.add(f)
     elif not why_full:
         why_full = f + " is outside the scoped rules"
+if not files and not why_full:
+    why_full = "the commit changes no file"
 
 # The slow set (D65): seeded fuzz and differential programs that a scoped
 # gate leaves to the full gate unless the change touches what they
@@ -435,8 +451,7 @@ if why_full:
     print("1")
     print("--workspace")
     print(" ".join(script_tests(SCRIPT_DIRS)))
-    print()
-    print()
+    print("\n\nend")
     sys.exit(0)
 
 meta = json.loads(subprocess.run(
@@ -451,8 +466,7 @@ if unknown:
     print("1")
     print("--workspace")
     print(" ".join(script_tests(SCRIPT_DIRS)))
-    print()
-    print()
+    print("\n\nend")
     sys.exit(0)
 
 # Every crate that depends on a changed crate, directly or not.
@@ -500,8 +514,13 @@ print("--workspace" if tests == members
 print(" ".join(script_tests(sorted(dirs & set(SCRIPT_DIRS)))))
 print(" | ".join("(package(=%s) & binary(=%s))" % cb for cb in slow))
 print(", ".join(b for _, b in slow))
+print("end")
   ' >"$PLAN" 2>>"$LOG" || {
-    printf 'full: the plan could not be computed (see the log)\n1\n--workspace\n%s\n\n\n' "$(all_script_tests)" >"$PLAN"
+    files="$(all_script_tests)" &&
+      printf 'full: the plan could not be computed (see the log)\n1\n--workspace\n%s\n\n\nend\n' "$files" >"$PLAN"
+  } || {
+    rm -f "$PLAN"
+    plan_fail "the plan could not be written"
   }
   {
     read -r TIER
@@ -510,8 +529,18 @@ print(", ".join(b for _, b in slow))
     read -r SCRIPT_TESTS
     read -r SLOW_FILTER
     read -r SLOW_NAMES
+    read -r whole
   } <"$PLAN"
   rm -f "$PLAN"
+  # Its last line says that it is whole.
+  [ "$whole" = end ] || plan_fail "the plan is empty or cut short"
+  case "$TIER" in
+    "full: "?*) [ -n "$SCRIPT_TESTS" ] || plan_fail "the plan is a full one and names no script test file" ;;
+    "scoped: "?*) ;;
+    *) plan_fail "the plan is of no known tier: $TIER" ;;
+  esac
+  case "$LINT" in 0 | 1) ;; *) plan_fail "the plan does not say what to lint: $LINT" ;; esac
+  [ -n "$TEST_ARGS" ] || plan_fail "the plan names no crate to test"
   RUNNER="cargo test"
   NEXTEST_V="$(cargo nextest --version 2>/dev/null | sed -n 's/^cargo-nextest \([0-9.]*\).*/\1/p' | head -1)"
   [ -n "$NEXTEST_V" ] && RUNNER="nextest"
@@ -535,26 +564,30 @@ print(", ".join(b for _, b in slow))
   # What a later docs re-check may rely on: the plan before any note.
   PROOF_LINT="$LINT" PROOF_TESTS="$TEST_ARGS" PROOF_SCRIPTS="$SCRIPT_TESTS" PROOF_SLOW="$SLOW_NAMES"
   TIER="$TIER$NOTE"
-  echo "gate: $TIER"
+  # The steps of which each must end well: see step().
   case "$LINT" in
-    1) echo "  lint: fmt and clippy" ;;
-    fmt) echo "  lint: fmt" ;;
-    *) echo "  lint: none" ;;
+    1) lint="fmt and clippy" DUE="fmt clippy" ;;
+    fmt) lint=fmt DUE=fmt ;;
+    *) lint=none DUE="" ;;
   esac
-  echo "  runner: $RUNNER"
-    echo "  tests: ${TEST_ARGS:-none}"
-    echo "  test files: ${SCRIPT_TESTS:-none}"
-    echo "== plan: $TIER | lint=$LINT | tests: ${TEST_ARGS:-none} | files: ${SCRIPT_TESTS:-none}" >>"$LOG"
+  DUE="$DUE test test-count"
+  [ "$RUNNER" != nextest ] || DUE="$DUE doctest"
+  [ -z "$SCRIPT_TESTS" ] || DUE="$DUE script-tests script-count"
+  DUE="$DUE paths licences"
+  echo "== plan: $TIER | lint=$LINT | tests: $TEST_ARGS | files: ${SCRIPT_TESTS:-none}" >>"$LOG"
+  printf 'gate: %s\n  lint: %s\n  runner: %s\n  tests: %s\n  test files: %s\n' \
+    "$TIER" "$lint" "$RUNNER" "$TEST_ARGS" "${SCRIPT_TESTS:-none}"
 }
 
 if [ "$PLAN_ONLY" -eq 1 ]; then
   cd "$(git rev-parse --show-toplevel)" || exit 1
   LOG=/dev/null
-  compute_plan
+  compute_plan || plan_fail "the plan could not be printed"
   # Advice only, no verdict changes (R57): sync code also wants the Linux
   # tier (docs/maintainers.md, "The Linux tier").
   if [ -n "$BASE" ] && [ "$BASE" != "$SHA" ]; then
-    CHANGED="$(git diff --name-only --no-renames "$BASE" "$SHA" 2>/dev/null)"
+    CHANGED="$(git diff --name-only --no-renames "$BASE" "$SHA")" ||
+      plan_fail "the change could not be read"
     if grep -qE '^(crates/lanternfish-(scm|core)/|crates/lanternfish-daemon/src/(sync|engine|github|gitlab|ado|unquarantine|preflight|run|config|restore|visibility|perms)\.rs$|crates/lanternfish-daemon/tests/|ops/gate-linux/|ops/release/(builder\.digest|Dockerfile|gitconfig)$|Cargo\.lock$|rust-toolchain\.toml$|scripts/gate-linux\.sh$)' <<<"$CHANGED"; then
       echo "  linux tier advised: scripts/gate-linux.sh $SHORT"
     fi
@@ -565,7 +598,12 @@ fi
 # ---- the lock: a directory, with the holder's pid inside
 take_lock() {
   if mkdir "$LOCK" 2>/dev/null; then
-    echo $$ >"$LOCK/pid"
+    # An unsigned lock is stale to others after a minute.
+    if ! echo $$ >"$LOCK/pid"; then
+      rm -rf "$LOCK"
+      echo "GATE BLOCKED $SHORT: disk: the lock could not be written in $GATE_DIR" >&2
+      exit 74
+    fi
     echo "pid $$, commit $SHORT, from $(pwd), since $(date '+%Y-%m-%d %H:%M')" >"$LOCK/owner"
     HAVE_LOCK=1
     return 0
@@ -844,6 +882,7 @@ echo "gate: $SHORT, log $LOG"
 WATCH=$!
 
 FAILED=""
+GOOD="" # the steps that ended well; a pass needs all of DUE in it
 step() {
   local name="$1"
   shift
@@ -857,6 +896,7 @@ step() {
   echo "== $name: exit $rc" >>"$LOG"
   if [ "$rc" -eq 0 ]; then
     echo "  ok    $name"
+    GOOD="$GOOD $name"
   else
     echo "  FAIL  $name"
     FAILED="$FAILED $name"
@@ -1015,10 +1055,15 @@ if [ -n "$TEST_ARGS" ]; then
     echo "  skip  test (clippy failed)"
   fi
 fi
-# (A full gate that finds no such file fails: they are there.)
-if [ -n "$SCRIPT_TESTS" ] || [ "${TIER#full:}" != "$TIER" ]; then
+if [ -n "$SCRIPT_TESTS" ]; then
   # shellcheck disable=SC2086
   step script-tests run_script_tests $SCRIPT_TESTS
+  # The runner's last word: as many files as the plan names.
+  # shellcheck disable=SC2086
+  n="$(set -- $SCRIPT_TESTS && echo $#)"
+  if sed -n '/^== script-tests: /,$p' "$LOG" | grep "^--- $n files, " >/dev/null; then
+    GOOD="$GOOD script-count"
+  fi
 fi
 # The tests the slow set left out, counted for the count line and the
 # verdict (R32). A listing, after the run, of what was built for it; not a
@@ -1060,12 +1105,95 @@ fi
 step paths bash scripts/check-no-local-paths.sh
 step licences python3 -I scripts/third-party-licenses.py --check
 
+# Read only the runner steps. A script test can itself print a gate or
+# nextest summary. When nextest never prints its summary, its last
+# progress counter still tells us how many tests finished.
+# Succeeds when the test step says how many tests it ran, and that is not none.
+count_tests() {
+  python3 -I - "$LOG" "$SLOW_SAY" "$DEFERRED" <<'PYCOUNTS'
+import re, sys
+
+passed = failed = skipped = 0
+completed = 0
+ran = 0  # by the test step, without the doctests
+scheduled = None
+nextest = summary = cargo_result = False
+step = None
+doctests = False
+for line in open(sys.argv[1], errors="replace"):
+    if line.startswith("== "):
+        step = None
+        if line.startswith("== test: cargo nextest run "):
+            nextest = True
+            step = "nextest"
+        elif line.startswith(("== test: cargo test ", "== doctest: cargo test ")):
+            step = "cargo"
+            doctests = line.startswith("== doctest: ")
+        continue
+    if step == "cargo":
+        m = re.match(r"test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored", line)
+        if m:
+            cargo_result = True
+            passed += int(m[1])
+            failed += int(m[2])
+            skipped += int(m[3])
+            if not doctests:
+                ran += int(m[1]) + int(m[2])
+    if step != "nextest":
+        continue
+    if re.match(r"^ +Summary \[", line):
+        summary = True
+        for n, word in re.findall(r"(\d+) (passed|failed|timed out|exec failed|skipped)", line):
+            if word == "passed":
+                passed += int(n)
+                ran += int(n)
+            elif word == "skipped":
+                skipped += int(n)
+            else:
+                failed += int(n)
+    elif m := re.match(r"^ +Starting (\d+) tests? across ", line):
+        scheduled = int(m[1])
+    elif m := re.match(r"^ +[A-Z][A-Z0-9 +_-]* +\[[^\]]+\] +\( *(\d+)/(\d+)\) ", line):
+        completed = max(completed, int(m[1]))
+        scheduled = int(m[2])
+
+if nextest and not summary:
+    progress = f"{completed} of {scheduled} tests finished" if scheduled is not None else "test count unknown"
+    say = f"  tests: nextest stopped before its summary ({progress})"
+    if cargo_result:
+        say += f"; doctests: {passed} passed, {failed} failed, {skipped} ignored"
+elif summary or cargo_result:
+    say = f"  tests: {passed} passed, {failed} failed, {skipped} ignored or left out"
+else:
+    sys.exit(1)
+# What the slow set left to the full gate, when it left anything (R32).
+# nextest leaves a program out whole, and does not count its tests among
+# the skipped ones, so they are said apart.
+programs, tests = sys.argv[2], sys.argv[3]
+if programs and tests and tests != "tests not counted":
+    say += "; deferred to the full gate and not counted here: %s (%s)" % (tests, programs)
+elif programs:
+    say += "; deferred to the full gate and not counted here: %s (tests not counted)" % programs
+print(say)
+sys.exit(0 if ran and (summary or not nextest) else 1)
+PYCOUNTS
+}
+COUNTS="$(count_tests)" && GOOD="$GOOD test-count"
+
+MISSING=""
+for s in $DUE; do
+  case " $GOOD " in *" $s "*) ;; *) MISSING="$MISSING $s" ;; esac
+done
+
 if [ -e "$LOW" ]; then
   rm -f "$LOW"
   VERDICT="GATE BLOCKED $SHORT: disk: fell below $STOP_FREE_GB GB free during the run; stopped."
   RC=74
 elif [ -n "$FAILED" ]; then
   VERDICT="GATE FAIL $SHORT:$FAILED [$TIER]"
+  RC=1
+elif [ -n "$MISSING" ]; then
+  VERDICT="GATE FAIL $SHORT: no good outcome on record for$MISSING [$TIER]"
   RC=1
 else
   RC=0
@@ -1097,69 +1225,7 @@ else
   esac
 fi
 
-# Read only the runner steps. A script test can itself print a gate or
-# nextest summary. When nextest never prints its summary, its last
-# progress counter still tells us how many tests finished.
-python3 -I - "$LOG" "$SLOW_SAY" "$DEFERRED" <<'PYCOUNTS'
-import re, sys
-
-passed = failed = skipped = 0
-completed = 0
-scheduled = None
-nextest = summary = cargo_result = False
-step = None
-for line in open(sys.argv[1], errors="replace"):
-    if line.startswith("== "):
-        step = None
-        if line.startswith("== test: cargo nextest run "):
-            nextest = True
-            step = "nextest"
-        elif line.startswith(("== test: cargo test ", "== doctest: cargo test ")):
-            step = "cargo"
-        continue
-    if step == "cargo":
-        m = re.match(r"test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored", line)
-        if m:
-            cargo_result = True
-            passed += int(m[1])
-            failed += int(m[2])
-            skipped += int(m[3])
-    if step != "nextest":
-        continue
-    if re.match(r"^ +Summary \[", line):
-        summary = True
-        for n, word in re.findall(r"(\d+) (passed|failed|timed out|exec failed|skipped)", line):
-            if word == "passed":
-                passed += int(n)
-            elif word == "skipped":
-                skipped += int(n)
-            else:
-                failed += int(n)
-    elif m := re.match(r"^ +Starting (\d+) tests? across ", line):
-        scheduled = int(m[1])
-    elif m := re.match(r"^ +[A-Z][A-Z0-9 +_-]* +\[[^\]]+\] +\( *(\d+)/(\d+)\) ", line):
-        completed = max(completed, int(m[1]))
-        scheduled = int(m[2])
-
-if nextest and not summary:
-    progress = f"{completed} of {scheduled} tests finished" if scheduled is not None else "test count unknown"
-    say = f"  tests: nextest stopped before its summary ({progress})"
-    if cargo_result:
-        say += f"; doctests: {passed} passed, {failed} failed, {skipped} ignored"
-elif summary or cargo_result:
-    say = f"  tests: {passed} passed, {failed} failed, {skipped} ignored or left out"
-else:
-    sys.exit(0)
-# What the slow set left to the full gate, when it left anything (R32).
-# nextest leaves a program out whole, and does not count its tests among
-# the skipped ones, so they are said apart.
-programs, tests = sys.argv[2], sys.argv[3]
-if programs and tests and tests != "tests not counted":
-    say += "; deferred to the full gate and not counted here: %s (%s)" % (tests, programs)
-elif programs:
-    say += "; deferred to the full gate and not counted here: %s (tests not counted)" % programs
-print(say)
-PYCOUNTS
+[ -z "$COUNTS" ] || printf '%s\n' "$COUNTS"
 grep -E '^test .* FAILED$|^ +(FAIL|TIMEOUT|SIGABRT|SIGSEGV) \[' "$LOG" | sort -u | head -20 | sed 's/^ */  /'
 echo "$VERDICT ($(date '+%Y-%m-%d %H:%M'), log $LOG)" | tee "$GATE_DIR/results/$SHA"
 # The cache's size, for --status, measured after this run and apart from

@@ -86,6 +86,8 @@ if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
     print("a: started with SIGCHLD ignored")
     sys.exit(1)
 # In the mode "meet" it can only pass while the last file runs beside it.
+if os.environ["MODE"] == "late":
+    time.sleep(1)  # so that c starts a second after b
 if os.environ["MODE"] == "meet":
     end = time.monotonic() + 20
     while not (rec / "e.started").exists():
@@ -121,6 +123,11 @@ if [ "$MODE" = hang ]; then
   note child $!
   note hung $$
   while :; do sleep 1; done
+fi
+if [ "$MODE" = slow ] || [ "$MODE" = late ]; then
+  # Told to stop, it needs five seconds more ("slow"), or does not stop ("late").
+  trap ': >"$REC/told"; [ "$MODE" = late ] || { sleep 5; : >"$REC/tidied"; exit; }' TERM
+  while :; do sleep 0.1; done
 fi
 if [ "$MODE" = stop ]; then
   # Its clean-up takes a second, as does that of the shells it starts. The
@@ -164,6 +171,10 @@ if [ "$MODE" = count ]; then
   sleep 0.3
   rm "$REC/in.$$"
 fi
+if [ "$MODE" = late ]; then
+  # Ends well, but only while the runner is busy stopping b.
+  until [ -e "$REC/told" ]; do sleep 0.1; done
+fi
 echo "c: out"
 SH
 sed 's/c: out/d: out/; s/echo c >>/echo d >>/' scripts/c-test.sh >scripts/d-test.sh
@@ -173,18 +184,43 @@ git add . && git commit -q -m base
 cat >"$TMP/runner" <<'MOCK'
 cargo() {
   case "$1 $2" in
-    "nextest --version") echo 'cargo-nextest 0.9.152' ;;
-    "nextest run") echo '     Summary [   0.310s] 8 tests run: 8 passed' ;;
+    "nextest --version") [ "$MODE" = cargonone ] || echo 'cargo-nextest 0.9.152' ;;
+    "nextest run")
+      case "$MODE" in
+        none) echo '     Summary [   0.000s] 0 tests run: 0 passed' ;;
+        silent) ;;
+        *) echo '     Summary [   0.310s] 8 tests run: 8 passed' ;;
+      esac
+      ;;
+    "test --workspace") echo 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured' ;;
     "test --doc") echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured' ;;
   esac
 }
 # The gate's runner of the script tests.
 exec() {
   echo "$*" >"$REC/runner.starts"
+  [ "$MODE" != idle ] || builtin exec true # ends well and has run nothing
   builtin exec "$@"
 }
-# In the mode "plan" the gate is told to stop while its plan is made.
+# In the mode "unwritten" the disk is full: the file of the plan is made, but
+# neither the plan nor the full run that stands in for it gets into it.
+if [ "$MODE" = unwritten ]; then
+  printf() { case "$1" in "full: "*) return 1 ;; *) builtin printf "$@" ;; esac; }
+fi
+# The plan is the one program that the gate gives with -c. In the mode "plan"
+# the gate is told to stop while its plan is made.
 python3() {
+  if [ "$2" = -c ]; then
+    case "$MODE" in
+      unwritten) return 120 ;;
+      empty) return 0 ;;
+      short) command python3 "$@" | sed -n 1,3p; return ;;
+      tier) command python3 "$@" | sed '1s/^full/fuller/'; return ;;
+      lint) command python3 "$@" | sed '2s/.*//'; return ;;
+      crates) command python3 "$@" | sed '3s/.*//'; return ;;
+      files) command python3 "$@" | sed '4s/.*//'; return ;;
+    esac
+  fi
   command python3 "$@"
   local rc=$?
   if [ "$MODE" = plan ]; then
@@ -243,6 +279,33 @@ gone() { # name, seconds it may take: no process a toy noted still runs
 }
 FAILED_AS='^GATE FAIL [0-9a-f]*: script-tests \[full: --full was given\] ('
 
+# ---- no pass without a whole plan
+gate pass # makes the gate directory
+no_plan() { # MODE, the reason
+  gate "$1"
+  truth "a plan in the mode $1: GATE FAIL says why, and nothing runs" \
+    "$([ "$rc" = 1 ] && grep -q "^GATE FAIL [0-9a-f]*: $2" <<<"$out" && ! grep -q '^GATE PASS' <<<"$out" && [ ! -e "$REC/ran" ]; echo $?)" "exit $rc, $out"
+}
+no_plan unwritten "the plan could not be written"
+no_plan empty "the plan is empty or cut short"
+no_plan short "the plan is empty or cut short"
+no_plan tier "the plan is of no known tier: fuller: "
+no_plan lint "the plan does not say what to lint"
+no_plan crates "the plan names no crate to test"
+no_plan files "the plan is a full one and names no script test file"
+
+# ---- no pass without a good outcome of each step, and a step that ran nothing
+# has none
+no_outcome() { # MODE, what is missing
+  gate "$1"
+  truth "steps in the mode $1: GATE FAIL names $2" \
+    "$([ "$rc" = 1 ] && grep -q "^GATE FAIL [0-9a-f]*: no good outcome on record for $2 \[full: " <<<"$out" && ! grep -q '^GATE PASS' <<<"$out"; echo $?)" "exit $rc, $out"
+}
+no_outcome none test-count
+no_outcome silent test-count
+no_outcome cargonone test-count
+no_outcome idle script-count
+
 # ---- side by side, and read as if one after another
 gate meet
 truth "the first file can meet the last: they run side by side" \
@@ -270,6 +333,8 @@ truth "a file may take an hour" "$(grep -q '^python3 -I - [0-9]* 3600 ' "$REC/ru
 jobs="$(python3 -I -c 'import os
 print(max(2, (len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()) // 2))')"
 truth "half as many at once as there are CPUs, at least two" "$(grep -q "^--- 5 files, $jobs at a time, " <<<"$log"; echo $?)" "$log"
+took="$(sed -n 's/^--- 5 files, .* at a time, \([0-9]*\) s$/\1/p' <<<"$log")"
+truth "the runner does not wait for files that have ended" "$([ "${took:-99}" -lt 15 ]; echo $?)" "$log"
 truth "a temporary directory that a file leaves is removed" \
   "$([ "$(wc -l <"$REC/left")" -eq 3 ] && ! xargs ls -d <"$REC/left" >/dev/null 2>&1; echo $?)" "$(cat "$REC/left")"
 START=(python3 -I -c 'import os, signal, sys
@@ -342,6 +407,12 @@ truth "... the log says so, after what the file had written" \
   "$(sed -n '/^b: out$/,/^--- /p' <<<"$log" | grep '^--- ops/x/b-test.sh: stopped: still running after 2 s' >/dev/null; echo $?)" "$log"
 all_ran "... and the others still ran"
 gone "... and nothing of it is left, though deaf to TERM" 0
+gate slow
+truth "a file stopped at the limit has time to clean up" "$([ "$rc" = 1 ] && [ -e "$REC/tidied" ]; echo $?)" "$out
+$log"
+LF_GATE_SCRIPT_JOBS=2 LF_GATE_SCRIPT_S=4 gate late
+truth "a file that ended well while the runner stopped another: exit 0, though seen after the limit" \
+  "$(grep -q '^--- ops/x/b-test.sh: stopped: ' <<<"$log" && grep -q '^--- scripts/c-test.sh: exit 0 ' <<<"$log" && grep -q '^--- failed: ops/x/b-test.sh$' <<<"$log"; echo $?)" "$log"
 unset LF_GATE_SCRIPT_S
 
 gate leave
@@ -352,6 +423,8 @@ gone "... and the job is ended" 0
 LF_GATE_SCRIPT_JOBS=1 gate between
 truth "the runner is stopped before the next file: GATE FAIL" "$([ "$rc" = 1 ] && grep -q "$FAILED_AS" <<<"$out"; echo $?)" "$out
 $log"
+truth "... and the log says of each other file that it did not run" \
+  "$([ "$(grep -c '^--- [^ ]*: not run (0 s)$' <<<"$log")" -ge 3 ] && [ "$(grep -c '^-- ' <<<"$log")" -eq 5 ]; echo $?)" "$log"
 
 # ---- a name that the shell would split or expand
 git checkout -q -b names
@@ -366,7 +439,7 @@ for f in "scripts/c-test.sh scripts/c-test.sh" "scripts/[c]-test.sh" "ops/a b/x-
 done
 git rm -q -r eval ops scripts/*-test.sh && git commit -q -m none
 gate pass
-truth "a full gate that finds no script test file fails" "$([ "$rc" = 1 ] && grep -q "$FAILED_AS" <<<"$out"; echo $?)" "$out"
+truth "a full gate that finds no script test file fails" "$([ "$rc" = 1 ] && grep -q '^GATE FAIL [0-9a-f]*: the plan is a full one and names no script test file' <<<"$out"; echo $?)" "$out"
 git checkout -q main
 
 # ---- a gate stopped while they run
@@ -433,6 +506,11 @@ start_stop
 kill -KILL -- "-$GATE_PID"
 wait_gate 30
 gone "KILL to the gate's group: its files are ended too" 2
+rm -rf "$LF_GATE_DIR/lock"
+start_stop hang
+kill -KILL -- "-$GATE_PID"
+wait_gate 30
+gone "... at once, though deaf to TERM: not after the ten seconds" 5
 rm -rf "$LF_GATE_DIR/lock"
 
 gate plan

@@ -46,8 +46,12 @@ if [ -f "$allow" ]; then
   done < "$allow"
 fi
 
-hits="$( { git grep -I -n -i -E -e "$pat_ci" -- . "${excl[@]}" || true
-          git grep -I -n -E -e "$pat_cs" -- . "${excl[@]}" || true; } | sort -u -t: -k1,1 -k2,2n)"
+# git grep exits 1 when it finds nothing; more is a search that failed.
+hits="$( { { git grep -I -n -i -E -e "$pat_ci" -- . "${excl[@]}" || [ $? -eq 1 ]; } &&
+          { git grep -I -n -E -e "$pat_cs" -- . "${excl[@]}" || [ $? -eq 1 ]; }; } | sort -u -t: -k1,1 -k2,2n)" || {
+  echo "check-no-local-paths: git grep failed; nothing is known" >&2
+  exit 1
+}
 if [ -n "$hits" ]; then
   echo "$hits" | cut -c1-200
   echo "check-no-local-paths: local paths found above; use <repo>, <worktrees>, <data-dir> or \$HOME" >&2
