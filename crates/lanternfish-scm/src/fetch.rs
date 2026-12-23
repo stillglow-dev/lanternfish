@@ -466,8 +466,14 @@ fn lock_and_pid(dir: &Path, name: &str) -> [PathBuf; 2] {
 /// How far git had come does not: it leaves out a ref that another process
 /// has locked and goes on, 2.46 to 2.50 with a transaction for each ref, 2.52
 /// and later within one transaction (only 2.51 gives up). Without the file (a
-/// git before 2.54, a full disk, a kill between the two files) the lock stays
-/// and the next run waits until it is stale.
+/// git before 2.54, a full disk) the lock stays and the next run waits until
+/// it is stale.
+///
+/// So it does after a kill in one of three short moments, also with a new
+/// git: the lock is made and its pid file is not yet; the pid file is made and
+/// still empty; the pid file is removed and the lock not yet renamed. The
+/// files then look the same as another process's lock, so nothing can be
+/// decided here. On a busy machine this happens.
 ///
 /// What stays open: a process in another pid namespace can have the same
 /// number, if it too writes pid files and locked the same ref during this
