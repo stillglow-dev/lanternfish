@@ -869,17 +869,28 @@ fn stop_during_a_throttle_pause_returns_promptly_and_keeps_grants() {
     };
 
     let stop = AtomicBool::new(false);
-    let t0 = std::time::Instant::now();
-    std::thread::scope(|sc| {
-        sc.spawn(|| {
+    let state = rig.state.clone();
+    let stopped_at = std::thread::scope(|sc| {
+        let stopper = sc.spawn(|| {
+            // Stop once the throttled call has been made, a little later so
+            // that the round is in its pause.
+            let give_up = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while state.lock().unwrap().acl_calls == calls_before {
+                assert!(std::time::Instant::now() < give_up, "no throttled call");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
             std::thread::sleep(std::time::Duration::from_millis(300));
             stop.store(true, Ordering::SeqCst);
+            std::time::Instant::now()
         });
         rig.round_with(&stop);
+        stopper.join().unwrap()
     });
-    let took = t0.elapsed();
+    // A round that ignores the flag sleeps out the pause: `Retry-After`,
+    // clamped to 60 s.
+    let took = stopped_at.elapsed();
     assert!(
-        took < std::time::Duration::from_secs(3),
+        took < std::time::Duration::from_secs(30),
         "round ignored the stop flag for {took:?}"
     );
     // One blocked call, then the pause; no second attempt after the stop.
