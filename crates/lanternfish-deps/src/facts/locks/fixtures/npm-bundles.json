@@ -1,0 +1,196 @@
+[
+ {
+  "shape": "bundle opt",
+  "changed": "nothing",
+  "moved": [
+   "package.json"
+  ],
+  "read": [],
+  "files": {
+   "package.json": "{\"name\":\"root\",\"version\":\"1.0.0\",\"dependencies\":{\"e\":\"^1.1.0\",\"f\":\"^1.0.0\"}}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"dependencies\": {\"e\": \"^1.1.0\", \"f\": \"^1.0.0\"}}, \"node_modules/e\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/e/-/e-1.1.0.tgz\", \"dependencies\": {\"g\": \"^1.0.0\", \"j\": \">=1.0.0\"}}, \"node_modules/f\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/f/-/f-1.1.0.tgz\", \"optionalDependencies\": {\"i\": \"^1.0.0\"}}, \"node_modules/g\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/g/-/g-1.1.0.tgz\", \"bundleDependencies\": [\"h\"], \"dependencies\": {\"h\": \"^2.0.0\"}}, \"node_modules/g/node_modules/h\": {\"version\": \"2.0.0\", \"inBundle\": true, \"optionalDependencies\": {\"j\": \"1.0.0\"}}, \"node_modules/i\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/i/-/i-1.1.0.tgz\", \"optional\": true}, \"node_modules/j\": {\"version\": \"2.0.0\", \"resolved\": \"https://registry.example/j/-/j-2.0.0.tgz\"}}}"
+  }
+ },
+ {
+  "shape": "bundle opt shrink",
+  "changed": "nothing",
+  "moved": [
+   "package.json"
+  ],
+  "read": [],
+  "files": {
+   "package.json": "{\"name\":\"root\",\"version\":\"1.0.0\",\"dependencies\":{\"e\":\"~1.0.0\",\"f\":\"1.0.0\"},\"bundleDependencies\":[\"e\"]}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"bundleDependencies\": [\"e\"], \"dependencies\": {\"e\": \"~1.0.0\", \"f\": \"1.0.0\"}}, \"node_modules/e\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/e/-/e-1.0.0.tgz\", \"bundleDependencies\": [\"f\", \"g\", \"i\"], \"inBundle\": true, \"dependencies\": {\"f\": \"~1.0.0\", \"g\": \"*\", \"h\": \">=1.0.0\", \"i\": \"^1.0.0\", \"j\": \"^1.0.0\"}}, \"node_modules/e/node_modules/f\": {\"version\": \"1.0.0\", \"bundleDependencies\": [\"h\", \"i\"], \"inBundle\": true, \"dependencies\": {\"h\": \"*\", \"i\": \"~1.0.0\", \"j\": \"*\"}}, \"node_modules/e/node_modules/g\": {\"version\": \"2.0.0\", \"inBundle\": true}, \"node_modules/e/node_modules/h\": {\"version\": \"1.0.0\", \"inBundle\": true, \"dependencies\": {\"i\": \"^1.1.0\"}}, \"node_modules/e/node_modules/i\": {\"version\": \"1.0.0\", \"inBundle\": true}, \"node_modules/e/node_modules/j\": {\"version\": \"1.1.0\", \"inBundle\": true}, \"node_modules/f\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/f/-/f-1.0.0.tgz\", \"bundleDependencies\": [\"h\", \"i\"], \"dependencies\": {\"h\": \"*\", \"i\": \"~1.0.0\", \"j\": \"*\"}}, \"node_modules/f/node_modules/h\": {\"version\": \"1.0.0\", \"inBundle\": true, \"dependencies\": {\"i\": \"^1.1.0\"}}, \"node_modules/f/node_modules/i\": {\"version\": \"1.0.0\", \"inBundle\": true}, \"node_modules/f/node_modules/j\": {\"version\": \"1.0.0\"}}}"
+  }
+ },
+ {
+  "shape": "bundle",
+  "changed": "nothing",
+  "moved": [
+   "package.json"
+  ],
+  "read": [],
+  "files": {
+   "package.json": "{\"name\":\"root\",\"version\":\"1.0.0\",\"dependencies\":{\"a\":\">=1.0.0\",\"h\":\"^1.0.0\",\"j\":\"1.0.0\"}}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"dependencies\": {\"a\": \">=1.0.0\", \"h\": \"^1.0.0\", \"j\": \"1.0.0\"}}, \"node_modules/a\": {\"version\": \"2.0.0\", \"resolved\": \"https://registry.example/a/-/a-2.0.0.tgz\", \"dependencies\": {\"c\": \"^1.0.0\", \"e\": \"^2.0.0\", \"i\": \"^1.0.0\"}}, \"node_modules/c\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/c/-/c-1.1.0.tgz\", \"bundleDependencies\": [\"f\", \"j\"], \"dependencies\": {\"f\": \"^1.0.0\", \"h\": \">=1.0.0\", \"j\": \"^2.0.0\"}}, \"node_modules/c/node_modules/f\": {\"version\": \"1.0.0\", \"inBundle\": true, \"dependencies\": {\"h\": \"~1.0.0\", \"i\": \"1.0.0\"}}, \"node_modules/c/node_modules/h\": {\"version\": \"1.0.0\", \"inBundle\": true, \"dependencies\": {\"i\": \"^1.1.0\"}}, \"node_modules/c/node_modules/i\": {\"version\": \"1.0.0\", \"inBundle\": true}, \"node_modules/c/node_modules/j\": {\"version\": \"2.0.0\", \"inBundle\": true}, \"node_modules/e\": {\"version\": \"2.0.0\", \"resolved\": \"https://registry.example/e/-/e-2.0.0.tgz\", \"dependencies\": {\"h\": \"*\", \"i\": \"^1.1.0\"}}, \"node_modules/h\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/h/-/h-1.1.0.tgz\"}, \"node_modules/i\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/i/-/i-1.1.0.tgz\", \"bundleDependencies\": [\"j\"], \"dependencies\": {\"j\": \"^1.1.0\"}}, \"node_modules/i/node_modules/j\": {\"version\": \"1.1.0\", \"inBundle\": true}, \"node_modules/j\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/j/-/j-1.0.0.tgz\"}}}"
+  }
+ },
+ {
+  "shape": "bundle",
+  "changed": "nothing",
+  "moved": [
+   "package.json"
+  ],
+  "read": [],
+  "files": {
+   "package.json": "{\"name\":\"root\",\"version\":\"1.0.0\",\"dependencies\":{\"a\":\"^1.0.0\",\"f\":\"^1.1.0\",\"i\":\"~1.0.0\"}}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"dependencies\": {\"a\": \"^1.0.0\", \"f\": \"^1.1.0\", \"i\": \"~1.0.0\"}}, \"node_modules/a\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/a/-/a-1.1.0.tgz\", \"bundleDependencies\": [\"b\", \"e\", \"g\", \"j\"], \"dependencies\": {\"b\": \"1.0.0\", \"e\": \"1.0.0\", \"g\": \"^2.0.0\", \"j\": \">=1.0.0\"}}, \"node_modules/a/node_modules/b\": {\"version\": \"1.0.0\", \"bundleDependencies\": [\"e\", \"j\"], \"inBundle\": true, \"dependencies\": {\"e\": \"1.0.0\", \"f\": \">=1.0.0\", \"j\": \"^1.1.0\"}}, \"node_modules/a/node_modules/e\": {\"version\": \"1.0.0\", \"inBundle\": true, \"dependencies\": {\"h\": \"1.0.0\"}}, \"node_modules/a/node_modules/f\": {\"version\": \"1.0.0\", \"bundleDependencies\": [\"h\"], \"inBundle\": true, \"dependencies\": {\"h\": \"^1.1.0\"}}, \"node_modules/a/node_modules/f/node_modules/h\": {\"version\": \"1.1.0\", \"inBundle\": true, \"dependencies\": {\"j\": \"1.0.0\"}}, \"node_modules/a/node_modules/g\": {\"version\": \"2.0.0\", \"inBundle\": true}, \"node_modules/a/node_modules/h\": {\"version\": \"1.0.0\", \"inBundle\": true}, \"node_modules/a/node_modules/j\": {\"version\": \"1.1.0\", \"inBundle\": true}, \"node_modules/f\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/f/-/f-1.1.0.tgz\", \"dependencies\": {\"h\": \"^2.0.0\", \"j\": \"^1.0.0\"}}, \"node_modules/h\": {\"version\": \"2.0.0\", \"resolved\": \"https://registry.example/h/-/h-2.0.0.tgz\"}, \"node_modules/i\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/i/-/i-1.0.0.tgz\"}, \"node_modules/j\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/j/-/j-1.1.0.tgz\"}}}"
+  }
+ },
+ {
+  "shape": "bundle opt peer ws",
+  "changed": "nothing",
+  "moved": [
+   "p/x/package.json",
+   "package.json"
+  ],
+  "read": [],
+  "files": {
+   "p/x/package.json": "{\"name\":\"x\",\"version\":\"1.0.0\",\"dependencies\":{\"c\":\"^2.0.0\",\"j\":\">=1.0.0\"}}",
+   "package.json": "{\"name\":\"root\",\"version\":\"1.0.0\",\"dependencies\":{\"a\":\"^1.0.0\",\"b\":\"1.0.0\",\"i\":\"^1.0.0\",\"j\":\"^1.0.0\"},\"workspaces\":[\"p/*\"]}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"workspaces\": [\"p/*\"], \"dependencies\": {\"a\": \"^1.0.0\", \"b\": \"1.0.0\", \"i\": \"^1.0.0\", \"j\": \"^1.0.0\"}}, \"node_modules/a\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/a/-/a-1.1.0.tgz\", \"optionalDependencies\": {\"e\": \"^1.0.0\"}}, \"node_modules/b\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/b/-/b-1.0.0.tgz\", \"bundleDependencies\": [\"c\", \"e\", \"h\"], \"dependencies\": {\"c\": \"*\", \"e\": \"1.0.0\", \"g\": \"^1.0.0\", \"h\": \"1.0.0\"}}, \"node_modules/b/node_modules/c\": {\"version\": \"1.0.0\", \"bundleDependencies\": [\"f\"], \"inBundle\": true, \"dependencies\": {\"f\": \"^2.0.0\", \"g\": \"^2.0.0\"}, \"optionalDependencies\": {\"i\": \">=1.0.0\"}}, \"node_modules/b/node_modules/e\": {\"version\": \"1.0.0\", \"bundleDependencies\": [\"j\"], \"inBundle\": true, \"dependencies\": {\"j\": \"^2.0.0\"}}, \"node_modules/b/node_modules/f\": {\"version\": \"2.0.0\", \"inBundle\": true, \"dependencies\": {\"h\": \"^1.0.0\"}, \"optionalDependencies\": {\"i\": \"^1.0.0\"}, \"peerDependencies\": {\"g\": \"*\"}}, \"node_modules/b/node_modules/g\": {\"version\": \"1.0.0\", \"inBundle\": true}, \"node_modules/b/node_modules/h\": {\"version\": \"1.0.0\", \"inBundle\": true, \"peerDependencies\": {\"i\": \">=1.0.0\"}, \"peerDependenciesMeta\": {\"i\": {\"optional\": true}}}, \"node_modules/b/node_modules/i\": {\"version\": \"1.1.0\", \"inBundle\": true, \"optional\": true}, \"node_modules/b/node_modules/j\": {\"version\": \"2.0.0\", \"inBundle\": true}, \"node_modules/c\": {\"version\": \"2.0.0\", \"resolved\": \"https://registry.example/c/-/c-2.0.0.tgz\"}, \"node_modules/e\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/e/-/e-1.1.0.tgz\", \"bundleDependencies\": [\"g\"], \"optional\": true, \"dependencies\": {\"g\": \"*\", \"j\": \"*\"}, \"peerDependencies\": {\"i\": \"*\"}}, \"node_modules/e/node_modules/g\": {\"version\": \"1.1.0\", \"inBundle\": true, \"optional\": true, \"peerDependencies\": {\"j\": \"^1.0.0\"}, \"peerDependenciesMeta\": {\"j\": {\"optional\": true}}}, \"node_modules/i\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/i/-/i-1.1.0.tgz\"}, \"node_modules/j\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/j/-/j-1.1.0.tgz\"}, \"node_modules/x\": {\"resolved\": \"p/x\", \"link\": true}, \"p/x\": {\"version\": \"1.0.0\", \"dependencies\": {\"c\": \"^2.0.0\", \"j\": \">=1.0.0\"}}}}"
+  }
+ },
+ {
+  "shape": "bundle",
+  "changed": "nothing",
+  "moved": [
+   "package.json"
+  ],
+  "read": [],
+  "files": {
+   "package.json": "{\"name\":\"root\",\"version\":\"1.0.0\",\"dependencies\":{\"a\":\"^2.0.0\",\"b\":\"^1.1.0\",\"g\":\"^2.0.0\"},\"bundleDependencies\":[\"a\"]}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"bundleDependencies\": [\"a\"], \"dependencies\": {\"a\": \"^2.0.0\", \"b\": \"^1.1.0\", \"g\": \"^2.0.0\"}}, \"node_modules/a\": {\"version\": \"2.0.0\", \"resolved\": \"https://registry.example/a/-/a-2.0.0.tgz\", \"inBundle\": true, \"dependencies\": {\"b\": \"^1.1.0\", \"f\": \"1.0.0\", \"i\": \"^1.0.0\"}}, \"node_modules/b\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/b/-/b-1.1.0.tgz\", \"bundleDependencies\": [\"c\"], \"inBundle\": true, \"dependencies\": {\"c\": \"^1.1.0\", \"i\": \">=1.0.0\"}}, \"node_modules/b/node_modules/c\": {\"version\": \"1.1.0\", \"inBundle\": true, \"dependencies\": {\"e\": \">=1.0.0\", \"g\": \"1.0.0\", \"i\": \">=1.0.0\"}}, \"node_modules/b/node_modules/e\": {\"version\": \"2.0.0\", \"inBundle\": true, \"dependencies\": {\"i\": \"^2.0.0\", \"j\": \"1.0.0\"}}, \"node_modules/b/node_modules/g\": {\"version\": \"1.0.0\", \"inBundle\": true}, \"node_modules/b/node_modules/i\": {\"version\": \"1.0.0\", \"inBundle\": true}, \"node_modules/b/node_modules/j\": {\"version\": \"1.0.0\", \"inBundle\": true}, \"node_modules/f\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/f/-/f-1.0.0.tgz\", \"inBundle\": true, \"dependencies\": {\"j\": \"*\"}}, \"node_modules/g\": {\"version\": \"2.0.0\", \"resolved\": \"https://registry.example/g/-/g-2.0.0.tgz\"}, \"node_modules/i\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/i/-/i-1.1.0.tgz\", \"inBundle\": true}, \"node_modules/j\": {\"version\": \"2.0.0\", \"resolved\": \"https://registry.example/j/-/j-2.0.0.tgz\", \"inBundle\": true}}}"
+  }
+ },
+ {
+  "shape": "bundle",
+  "changed": "without node_modules/f/node_modules/j",
+  "moved": [
+   "package.json"
+  ],
+  "read": [],
+  "files": {
+   "package.json": "{\"name\":\"root\",\"version\":\"1.0.0\",\"dependencies\":{\"f\":\"1.0.0\",\"j\":\"^1.1.0\"}}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"dependencies\": {\"f\": \"1.0.0\", \"j\": \"^1.1.0\"}}, \"node_modules/f\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/f/-/f-1.0.0.tgz\", \"bundleDependencies\": [\"i\", \"j\"], \"dependencies\": {\"i\": \"^1.0.0\", \"j\": \"~1.0.0\"}}, \"node_modules/f/node_modules/i\": {\"version\": \"1.0.0\", \"inBundle\": true}, \"node_modules/j\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/j/-/j-1.1.0.tgz\"}}}"
+  }
+ },
+ {
+  "shape": "bundle",
+  "changed": "without node_modules/f/node_modules/j",
+  "moved": [
+   "package.json"
+  ],
+  "read": [],
+  "files": {
+   "package.json": "{\"name\":\"root\",\"version\":\"1.0.0\",\"dependencies\":{\"f\":\"^1.1.0\",\"g\":\"^1.0.0\"}}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"dependencies\": {\"f\": \"^1.1.0\", \"g\": \"^1.0.0\"}}, \"node_modules/f\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/f/-/f-1.1.0.tgz\", \"bundleDependencies\": [\"g\", \"i\", \"j\"], \"dependencies\": {\"g\": \"1.0.0\", \"i\": \"^1.0.0\", \"j\": \"^1.0.0\"}}, \"node_modules/f/node_modules/g\": {\"version\": \"1.0.0\", \"inBundle\": true, \"dependencies\": {\"h\": \"1.0.0\"}}, \"node_modules/f/node_modules/h\": {\"version\": \"1.0.0\", \"inBundle\": true}, \"node_modules/f/node_modules/i\": {\"version\": \"1.0.0\", \"inBundle\": true}, \"node_modules/g\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/g/-/g-1.1.0.tgz\", \"dependencies\": {\"j\": \">=1.0.0\"}}, \"node_modules/j\": {\"version\": \"2.0.0\", \"resolved\": \"https://registry.example/j/-/j-2.0.0.tgz\"}}}"
+  }
+ },
+ {
+  "shape": "bundle",
+  "changed": "without node_modules/g/node_modules/j",
+  "moved": [
+   "package.json"
+  ],
+  "read": [],
+  "files": {
+   "package.json": "{\"name\":\"root\",\"version\":\"1.0.0\",\"dependencies\":{\"g\":\"*\",\"h\":\"~1.0.0\",\"j\":\"^1.1.0\"},\"bundleDependencies\":[\"g\"]}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"bundleDependencies\": [\"g\"], \"dependencies\": {\"g\": \"*\", \"h\": \"~1.0.0\", \"j\": \"^1.1.0\"}}, \"node_modules/g\": {\"version\": \"2.0.0\", \"resolved\": \"https://registry.example/g/-/g-2.0.0.tgz\", \"inBundle\": true, \"dependencies\": {\"j\": \"1.0.0\"}}, \"node_modules/h\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/h/-/h-1.0.0.tgz\", \"dependencies\": {\"j\": \"~1.0.0\"}}, \"node_modules/h/node_modules/j\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/j/-/j-1.0.0.tgz\"}, \"node_modules/j\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/j/-/j-1.1.0.tgz\"}}}"
+  }
+ },
+ {
+  "shape": "bundle over",
+  "changed": "without node_modules/c/node_modules/g/node_modules/j",
+  "moved": [
+   "package.json"
+  ],
+  "read": [],
+  "files": {
+   "package.json": "{\"name\":\"root\",\"version\":\"1.0.0\",\"dependencies\":{\"c\":\"^2.0.0\",\"h\":\"*\"},\"overrides\":{\"j\":\"*\"}}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"dependencies\": {\"c\": \"^2.0.0\", \"h\": \"*\"}}, \"node_modules/c\": {\"version\": \"2.0.0\", \"resolved\": \"https://registry.example/c/-/c-2.0.0.tgz\", \"bundleDependencies\": [\"f\", \"g\"], \"dependencies\": {\"f\": \"1.0.0\", \"g\": \"1.0.0\", \"h\": \">=1.0.0\"}}, \"node_modules/c/node_modules/f\": {\"version\": \"1.0.0\", \"inBundle\": true, \"dependencies\": {\"i\": \"*\", \"j\": \"1.0.0\"}}, \"node_modules/c/node_modules/g\": {\"version\": \"1.0.0\", \"inBundle\": true, \"dependencies\": {\"j\": \"^2.0.0\"}}, \"node_modules/c/node_modules/i\": {\"version\": \"1.1.0\", \"inBundle\": true}, \"node_modules/c/node_modules/j\": {\"version\": \"1.0.0\", \"inBundle\": true}, \"node_modules/h\": {\"version\": \"2.0.0\", \"resolved\": \"https://registry.example/h/-/h-2.0.0.tgz\", \"dependencies\": {\"i\": \"^1.1.0\"}}, \"node_modules/i\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/i/-/i-1.1.0.tgz\"}}}"
+  }
+ },
+ {
+  "shape": "bundle over",
+  "changed": "without node_modules/c/node_modules/g/node_modules/j",
+  "moved": [
+   "package.json"
+  ],
+  "read": [],
+  "files": {
+   "package.json": "{\"name\":\"root\",\"version\":\"1.0.0\",\"dependencies\":{\"c\":\"^2.0.0\",\"h\":\"*\"},\"overrides\":{\"j\":\"*\"}}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"dependencies\": {\"c\": \"^2.0.0\", \"h\": \"*\"}}, \"node_modules/c\": {\"version\": \"2.0.0\", \"resolved\": \"https://registry.example/c/-/c-2.0.0.tgz\", \"bundleDependencies\": [\"f\", \"g\"], \"dependencies\": {\"f\": \"1.0.0\", \"g\": \"1.0.0\", \"h\": \">=1.0.0\"}}, \"node_modules/c/node_modules/f\": {\"version\": \"1.0.0\", \"inBundle\": true, \"dependencies\": {\"i\": \"*\", \"j\": \"1.0.0\"}}, \"node_modules/c/node_modules/g\": {\"version\": \"1.0.0\", \"inBundle\": true, \"dependencies\": {\"j\": \"^2.0.0\"}}, \"node_modules/c/node_modules/i\": {\"version\": \"1.1.0\", \"inBundle\": true}, \"node_modules/c/node_modules/j\": {\"version\": \"1.0.0\", \"inBundle\": true}, \"node_modules/h\": {\"version\": \"2.0.0\", \"resolved\": \"https://registry.example/h/-/h-2.0.0.tgz\", \"dependencies\": {\"i\": \"^1.1.0\"}}, \"node_modules/i\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/i/-/i-1.1.0.tgz\"}}}"
+  }
+ },
+ {
+  "shape": "bundle opt",
+  "changed": "nothing",
+  "moved": [],
+  "read": [
+   "package.json"
+  ],
+  "files": {
+   "package.json": "{\"name\":\"root\",\"version\":\"1.0.0\",\"dependencies\":{\"i\":\"^1.1.0\"},\"bundleDependencies\":[\"i\"]}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"bundleDependencies\": [\"i\"], \"dependencies\": {\"i\": \"^1.1.0\"}}, \"node_modules/i\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/i/-/i-1.1.0.tgz\", \"inBundle\": true}}}"
+  }
+ },
+ {
+  "shape": "bundle opt",
+  "changed": "nothing",
+  "moved": [],
+  "read": [
+   "package.json"
+  ],
+  "files": {
+   "package.json": "{\"name\":\"root\",\"version\":\"1.0.0\",\"dependencies\":{\"f\":\"1.0.0\",\"j\":\"~1.0.0\"},\"bundleDependencies\":[\"f\"]}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"bundleDependencies\": [\"f\"], \"dependencies\": {\"f\": \"1.0.0\", \"j\": \"~1.0.0\"}}, \"node_modules/f\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/f/-/f-1.0.0.tgz\", \"inBundle\": true}, \"node_modules/j\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/j/-/j-1.0.0.tgz\"}}}"
+  }
+ },
+ {
+  "shape": "bundle peer",
+  "changed": "nothing",
+  "moved": [],
+  "read": [
+   "package.json"
+  ],
+  "files": {
+   "package.json": "{\"name\":\"root\",\"version\":\"1.0.0\",\"dependencies\":{\"h\":\"^1.0.0\",\"i\":\"^1.1.0\"}}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"dependencies\": {\"h\": \"^1.0.0\", \"i\": \"^1.1.0\"}}, \"node_modules/h\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/h/-/h-1.1.0.tgz\"}, \"node_modules/i\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/i/-/i-1.1.0.tgz\", \"bundleDependencies\": [\"j\"], \"dependencies\": {\"j\": \"^2.0.0\"}}, \"node_modules/i/node_modules/j\": {\"version\": \"2.0.0\", \"inBundle\": true}}}"
+  }
+ },
+ {
+  "shape": "bundle",
+  "changed": "nothing",
+  "moved": [],
+  "read": [
+   "package.json"
+  ],
+  "files": {
+   "package.json": "{\"name\":\"root\",\"version\":\"1.0.0\",\"dependencies\":{\"f\":\"*\",\"j\":\"^1.0.0\"},\"bundleDependencies\":[\"f\"]}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"bundleDependencies\": [\"f\"], \"dependencies\": {\"f\": \"*\", \"j\": \"^1.0.0\"}}, \"node_modules/f\": {\"version\": \"2.0.0\", \"resolved\": \"https://registry.example/f/-/f-2.0.0.tgz\", \"bundleDependencies\": [\"h\"], \"inBundle\": true, \"dependencies\": {\"h\": \"^1.0.0\"}}, \"node_modules/f/node_modules/h\": {\"version\": \"1.1.0\", \"inBundle\": true}, \"node_modules/j\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/j/-/j-1.1.0.tgz\"}}}"
+  }
+ },
+ {
+  "shape": "bundle",
+  "changed": "nothing",
+  "moved": [],
+  "read": [
+   "package.json"
+  ],
+  "files": {
+   "package.json": "{\"name\":\"root\",\"version\":\"1.0.0\",\"dependencies\":{\"f\":\"1.0.0\",\"j\":\"^1.1.0\"}}",
+   "package-lock.json": "{\"name\": \"root\", \"version\": \"1.0.0\", \"lockfileVersion\": 3, \"requires\": true, \"packages\": {\"\": {\"name\": \"root\", \"version\": \"1.0.0\", \"dependencies\": {\"f\": \"1.0.0\", \"j\": \"^1.1.0\"}}, \"node_modules/f\": {\"version\": \"1.0.0\", \"resolved\": \"https://registry.example/f/-/f-1.0.0.tgz\", \"bundleDependencies\": [\"i\", \"j\"], \"dependencies\": {\"i\": \"^1.0.0\", \"j\": \"~1.0.0\"}}, \"node_modules/f/node_modules/i\": {\"version\": \"1.0.0\", \"inBundle\": true}, \"node_modules/f/node_modules/j\": {\"version\": \"1.0.0\", \"inBundle\": true}, \"node_modules/j\": {\"version\": \"1.1.0\", \"resolved\": \"https://registry.example/j/-/j-1.1.0.tgz\"}}}"
+  }
+ }
+]

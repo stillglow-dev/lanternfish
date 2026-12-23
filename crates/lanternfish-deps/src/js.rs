@@ -32,10 +32,17 @@
 //! plain scalars, comments, several documents) is parsed by a small bounded
 //! reader in [`yaml`]. Nothing is evaluated and no input can panic.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 use serde_json::Value;
 
+use crate::facts::locks::join::{cut_files, not_parsed};
+use crate::facts::locks::npm::join as npm_join;
+use crate::facts::locks::{EdgeKind, LockCaps, LockFormat};
+use crate::folders::{Folders, Starts, from_folder};
+use crate::globs::{self, Selection, UsedUp, Work};
 use crate::model::{
     BuildSystem, Confidence, Constraint, Coordinate, DepSource, Dependency, DiagCode, Diagnostic,
     Ecosystem, Module, ModuleIdx, ModuleRole, Publication, Resolution, Scope, Severity,
@@ -88,6 +95,14 @@ const SECTIONS: [(&str, Scope); 4] = [
     ("optionalDependencies", Scope::Optional),
 ];
 
+/// The sections in the order in which npm looks for a `$name` of `overrides`.
+const REFERRED: [&str; 4] = [
+    "devDependencies",
+    "optionalDependencies",
+    "dependencies",
+    "peerDependencies",
+];
+
 /// One declared dependency of a `package.json`.
 #[derive(Debug, Clone)]
 struct Decl {
@@ -96,6 +111,21 @@ struct Decl {
     raw_name: String,
     spec: String,
     line: Option<u32>,
+}
+
+/// A declaration as the join with a lockfile takes it.
+fn declared<'p>(p: &'p Pkg, d: &'p Decl) -> npm_join::Declared<'p> {
+    npm_join::Declared {
+        kind: match d.scope {
+            Scope::Dev => EdgeKind::Dev,
+            Scope::Peer => EdgeKind::Peer,
+            Scope::Optional => EdgeKind::Optional,
+            _ => EdgeKind::Normal,
+        },
+        name: &d.raw_name,
+        spec: &d.spec,
+        optional_peer: d.scope == Scope::Peer && p.optional_peers.contains(&d.raw_name),
+    }
 }
 
 /// One parsed `package.json`.
@@ -108,8 +138,17 @@ struct Pkg {
     version: Option<String>,
     private: bool,
     package_manager: Option<String>,
+    /// The tools that `devEngines.packageManager` allows.
+    dev_engines: Vec<String>,
     /// `workspaces` globs, if the field is present.
     workspaces: Option<Vec<String>>,
+    /// Whether `workspaces` has something that is no glob.
+    workspaces_unclear: bool,
+    /// The names that `peerDependenciesMeta` marks as optional.
+    optional_peers: HashSet<String>,
+    overrides: Vec<npm_join::Override>,
+    /// Whether it names packages that it brings along.
+    bundles: bool,
     deps: Vec<Decl>,
 }
 
@@ -171,17 +210,26 @@ impl Lock {
 
     /// Preference among lockfiles in one directory, for a build system.
     fn rank(&self, bs: BuildSystem) -> u8 {
-        let own = self.build_system() == bs;
-        let base = match self {
-            Lock::Pnpm { .. } => 1,
-            Lock::Yarn { .. } => 2,
+        let shrinkwrap = matches!(
+            self,
             Lock::Npm {
-                shrinkwrap: true, ..
-            } => 3,
-            Lock::Npm { .. } => 4,
-        };
-        if own { base } else { base + 10 }
+                shrinkwrap: true,
+                ..
+            }
+        );
+        lock_rank(self.build_system(), shrinkwrap, bs)
     }
+}
+
+/// See [`Lock::rank`]; `tool` is the one that wrote the lockfile.
+fn lock_rank(tool: BuildSystem, shrinkwrap: bool, bs: BuildSystem) -> u8 {
+    let base = match tool {
+        BuildSystem::Pnpm => 1,
+        BuildSystem::Yarn => 2,
+        _ if shrinkwrap => 3,
+        _ => 4,
+    };
+    if tool == bs { base } else { base + 10 }
 }
 
 // ---------------------------------------------------------------------------
@@ -288,7 +336,7 @@ impl<'a> Extractor<'a> {
             }
         }
 
-        self.link(&pkgs, &workspaces, &locks);
+        self.link(&pkgs, &workspaces, &locks, globs::MAX_STEPS);
         self.out
     }
 
@@ -378,6 +426,15 @@ impl<'a> Extractor<'a> {
                 None
             }
         };
+        let is_list = |v: Option<&Value>| match v {
+            None => true,
+            Some(Value::Array(a)) => a.iter().all(Value::is_string),
+            Some(_) => false,
+        };
+        let workspaces_unclear = match v.get("workspaces") {
+            Some(Value::Object(o)) => !is_list(o.get("packages")),
+            other => !is_list(other),
+        };
         let mut deps = Vec::new();
         for (section, scope) in SECTIONS {
             match v.get(section) {
@@ -420,7 +477,41 @@ impl<'a> Extractor<'a> {
                 ),
             }
         }
+        let optional_peers = v
+            .get("peerDependenciesMeta")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter(|(_, meta)| meta.get("optional").and_then(Value::as_bool) == Some(true))
+            .map(|(name, _)| name.clone())
+            .collect();
+        // One tool or a list of them, each with its `name`.
+        let dev_engines = match v.get("devEngines").and_then(|e| e.get("packageManager")) {
+            Some(Value::Array(all)) => all.as_slice(),
+            Some(one) => std::slice::from_ref(one),
+            None => &[],
+        };
+        let dev_engines = dev_engines
+            .iter()
+            .filter_map(|tool| tool.get("name")?.as_str())
+            .map(str::to_string)
+            .collect();
+        let mut overrides = Vec::new();
+        if let Some(rules) = v.get("overrides") {
+            read_overrides(rules, None, &v, &mut HashMap::new(), &mut overrides);
+        }
+        let bundles = ["bundleDependencies", "bundledDependencies"]
+            .iter()
+            .filter_map(|key| v.get(key))
+            .any(|names| match names {
+                Value::Null | Value::Bool(false) => false,
+                Value::Array(names) => !names.is_empty(),
+                _ => true,
+            });
         Some(Pkg {
+            overrides,
+            bundles,
+            workspaces_unclear,
             file: i,
             dir,
             name_line: name.as_ref().and_then(|_| lines.get("name", None)),
@@ -428,7 +519,9 @@ impl<'a> Extractor<'a> {
             version: str_field("version"),
             private,
             package_manager: str_field("packageManager"),
+            dev_engines,
             workspaces,
+            optional_peers,
             deps,
         })
     }
@@ -638,46 +731,42 @@ impl<'a> Extractor<'a> {
         pkgs: &[Pkg],
         workspaces: &BTreeMap<String, PnpmWorkspace>,
         locks: &BTreeMap<String, Vec<Lock>>,
+        steps: usize,
     ) {
-        // Workspace roots: directory → globs.
-        let mut roots: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        for p in pkgs {
-            if let Some(g) = &p.workspaces {
-                roots
-                    .entry(p.dir.as_str())
-                    .or_default()
-                    .extend(g.iter().map(String::as_str));
-            }
-        }
-        for (dir, ws) in workspaces {
-            roots
-                .entry(dir.as_str())
-                .or_default()
-                .extend(ws.globs.iter().map(String::as_str));
-        }
         let by_dir: HashMap<&str, usize> = pkgs
             .iter()
             .enumerate()
             .map(|(i, p)| (p.dir.as_str(), i))
             .collect();
 
-        // pnpm reads only `pnpm-workspace.yaml`: inside a pnpm workspace a
-        // member's own `package.json` `workspaces` field does not make it a
-        // nested root, so pnpm membership wins over it.
-        let pnpm_roots: BTreeMap<&str, Vec<&str>> = workspaces
-            .iter()
-            .map(|(dir, ws)| (dir.as_str(), ws.globs.iter().map(String::as_str).collect()))
-            .collect();
-
         // Each module's workspace root directory and parent module.
+        let read: HashSet<usize> = pkgs.iter().map(|p| p.file).collect();
+        let is_root = |p: &str| matches!(basename(p), "package.json" | "pnpm-workspace.yaml");
+        let files: &'a [SourceFile] = self.input.files;
+        let not_read = files
+            .iter()
+            .enumerate()
+            .filter(|(i, f)| match basename(&f.path) {
+                "package.json" => !read.contains(i),
+                "pnpm-workspace.yaml" => std::str::from_utf8(&f.bytes).is_err(),
+                _ => false,
+            });
+        let not_given = self.input.unread.iter().filter(|p| is_root(p));
+        let unread: Vec<&str> = not_read
+            .map(|(_, f)| dirname(&f.path))
+            .chain(not_given.map(|p| dirname(p)))
+            .collect();
+        let mut searched = Workspaces::new(pkgs, workspaces, &unread, steps);
+        let found: Vec<Workspace<'_>> = pkgs.iter().map(|p| searched.of(&p.dir)).collect();
         let ws_root: Vec<&str> = pkgs
             .iter()
-            .map(|p| {
-                member_of(&p.dir, &pnpm_roots)
-                    .or_else(|| member_of(&p.dir, &roots))
-                    .unwrap_or(p.dir.as_str())
+            .zip(&found)
+            .map(|(p, of)| match of {
+                Workspace::Member(root) => root,
+                Workspace::None | Workspace::Unknown(_) => p.dir.as_str(),
             })
             .collect();
+        self.note_unknown(pkgs, &by_dir, workspaces, &found);
 
         let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, p) in pkgs.iter().enumerate() {
@@ -855,6 +944,215 @@ impl<'a> Extractor<'a> {
                         crate::model::unclaimed_lock::NPM,
                     );
                 }
+            }
+        }
+
+        // For the lockfiles it counts as well what the search cannot see.
+        let found: Vec<Workspace<'_>> = found
+            .into_iter()
+            .zip(pkgs)
+            .map(|(of, p)| {
+                let root = match of {
+                    Workspace::Member(root) => Some(root),
+                    Workspace::None => None,
+                    Workspace::Unknown(_) => return of,
+                };
+                searched
+                    .in_doubt(&p.dir, root)
+                    .map_or(of, Workspace::Unknown)
+            })
+            .collect();
+        self.join_locks(pkgs, &ws_root, &searched, &found);
+    }
+
+    /// Say at a workspace that its globs were not compared with every
+    /// package below it.
+    fn note_unknown(
+        &mut self,
+        pkgs: &[Pkg],
+        by_dir: &HashMap<&str, usize>,
+        pnpm: &BTreeMap<String, PnpmWorkspace>,
+        found: &[Workspace<'_>],
+    ) {
+        let mut said: BTreeSet<&str> = BTreeSet::new();
+        for of in found {
+            if let Workspace::Unknown(folder) = of {
+                said.insert(folder);
+            }
+        }
+        for folder in said {
+            let own = by_dir.get(folder).and_then(|&i| pkgs.get(i));
+            let files = [own.map(|p| p.file), pnpm.get(folder).map(|ws| ws.file)];
+            for file in files.into_iter().flatten() {
+                self.diag(
+                    file,
+                    None,
+                    Severity::Warn,
+                    DiagCode::CountCap,
+                    "too many workspace globs and packages to compare them all; \
+                     which packages are members is not known",
+                );
+            }
+        }
+    }
+
+    /// Fill [`ParseOutput::locks`]: every lockfile, and under each the
+    /// modules it is in force for.
+    ///
+    /// The lockfile in force is the one [`choose_lock`] takes, but here a
+    /// file that could not be read counts too. The tool uses it all the
+    /// same, so another lockfile must not answer in its place.
+    fn join_locks(
+        &mut self,
+        pkgs: &[Pkg],
+        ws_root: &[&str],
+        searched: &Workspaces<'_>,
+        found: &[Workspace<'_>],
+    ) {
+        let files: &'a [SourceFile] = self.input.files;
+        let mut given: BTreeMap<&str, Vec<Given>> = BTreeMap::new();
+        for (i, f) in files.iter().enumerate() {
+            let (tool, shrinkwrap) = match basename(&f.path) {
+                "package-lock.json" => (BuildSystem::Npm, false),
+                "npm-shrinkwrap.json" => (BuildSystem::Npm, true),
+                "pnpm-lock.yaml" => (BuildSystem::Pnpm, false),
+                "yarn.lock" => (BuildSystem::Yarn, false),
+                _ => continue,
+            };
+            let dir = given.entry(dirname(&f.path)).or_default();
+            dir.push((i, tool, shrinkwrap));
+        }
+        if given.is_empty() {
+            return;
+        }
+        let not_npm = other_tool_folders(pkgs, files);
+        // By the place of their folder, and whether that uses another tool.
+        let given_at: HashMap<usize, (&Vec<Given>, bool)> = given
+            .iter()
+            .filter_map(|(dir, locks)| {
+                let at = searched.folders.find(dir)?;
+                Some((at, (locks, not_npm.contains(dir))))
+            })
+            .collect();
+        // The workspaces of which it is not known whether they name a package.
+        let doubted: HashSet<&str> = found
+            .iter()
+            .filter_map(|of| match of {
+                Workspace::Unknown(folder) => Some(*folder),
+                _ => None,
+            })
+            .collect();
+        let by_dir: HashMap<&str, &Pkg> = pkgs.iter().map(|p| (p.dir.as_str(), p)).collect();
+        let left = RefCell::new(Work::new(globs::MAX_STEPS));
+        let mut in_force: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (i, p) in pkgs.iter().enumerate() {
+            let bs = self
+                .out
+                .modules
+                .get(i)
+                .map_or(BuildSystem::Npm, |m| m.build_system);
+            if bs == BuildSystem::Bun {
+                // Its lockfile is not read, and one of another tool beside
+                // it does not say what bun installs.
+                continue;
+            }
+            let root = ws_root.get(i).copied().unwrap_or(&p.dir);
+            // The root's tool installs its members too. A member that names
+            // one of its own does not use npm's file beside it.
+            let root_other = not_npm.contains(root);
+            let pick = |locks: &Vec<Given>, other: bool| {
+                locks
+                    .iter()
+                    .filter(|(_, tool, _)| !((root_other || other) && *tool == BuildSystem::Npm))
+                    .min_by_key(|(_, tool, shrinkwrap)| lock_rank(*tool, *shrinkwrap, bs))
+                    .map(|(file, ..)| *file)
+            };
+            let mut lock = [root, p.dir.as_str()]
+                .into_iter()
+                .find_map(|d| pick(given.get(d)?, not_npm.contains(d)));
+            // Where the workspace is not known, any one above can be it. The
+            // nearest lockfile then says that the package is not compared.
+            if lock.is_none() && matches!(found.get(i), Some(Workspace::Unknown(_))) {
+                lock = searched.above(&p.dir).find_map(|at| {
+                    let (locks, other) = given_at.get(&at)?;
+                    pick(locks, *other)
+                });
+            }
+            if let Some(file) = lock {
+                in_force.entry(file).or_default().push(i);
+            }
+        }
+
+        let cut = cut_files(&self.out.diagnostics);
+        let in_full = |p: &Pkg| files.get(p.file).is_some_and(|f| !cut.contains(&f.path));
+        fn declare<'p>(p: &'p Pkg, dir: &str, in_full: bool) -> npm_join::Package<'p> {
+            npm_join::Package {
+                dir: dir.to_string(),
+                name: p.name.as_deref(),
+                version: p.version.as_deref(),
+                in_full,
+                bundles: p.bundles,
+                declared: p.deps.iter().map(|d| declared(p, d)).collect(),
+            }
+        }
+        let package = |p, dir: &str| declare(p, dir, in_full(p));
+        let midx = |i: usize| ModuleIdx(u32::try_from(i).unwrap_or(u32::MAX));
+        for (dir, locks) in &given {
+            for (file, tool, _) in locks {
+                let Some(src) = files.get(*file) else {
+                    continue;
+                };
+                let of = in_force.remove(file).unwrap_or_default();
+                let of = of.iter().filter_map(|i| Some((*i, pkgs.get(*i)?)));
+                let format = match tool {
+                    BuildSystem::Pnpm => LockFormat::Pnpm,
+                    BuildSystem::Yarn => LockFormat::Yarn,
+                    _ => LockFormat::Npm,
+                };
+                let occurrence = if format == LockFormat::Npm {
+                    let mut members_known = !doubted.contains(dir);
+                    let mut manifests: Vec<npm_join::Manifest<'_>> = Vec::new();
+                    for (i, p) in of {
+                        let in_force = !matches!(found.get(i), Some(Workspace::Unknown(_)));
+                        members_known &= in_force;
+                        manifests.push(npm_join::Manifest {
+                            module: midx(i),
+                            // A lockfile in force is in the module's folder
+                            // or in one above it.
+                            package: package(p, from_folder(dir, &p.dir)),
+                            in_force,
+                        });
+                    }
+                    let root = by_dir.get(dir);
+                    let rest = npm_join::Rest {
+                        overrides: root.map_or(&[], |p| &p.overrides),
+                        members_known: members_known && root.is_some(),
+                        work: &left,
+                    };
+                    let other = |rel: &str| {
+                        let folder = join_rel(dir, rel)?;
+                        let p = by_dir.get(folder.as_str())?;
+                        // Many lockfiles can lead to one package.
+                        let mut left = left.borrow_mut();
+                        left.spend(1 + 16 * p.deps.len()).ok()?;
+                        Some(package(p, rel))
+                    };
+                    npm_join::occurrence(
+                        src,
+                        &manifests,
+                        rest,
+                        other,
+                        self.input.limits,
+                        &LockCaps::DEFAULT,
+                    )
+                } else {
+                    not_parsed(
+                        src,
+                        format,
+                        of.map(|(i, p)| (midx(i), in_full(p), !p.deps.is_empty())),
+                    )
+                };
+                self.out.locks.push(occurrence);
             }
         }
     }
@@ -1040,30 +1338,160 @@ fn pnpm_version(raw: &str, v5: bool) -> String {
     }
 }
 
-/// The workspace root directory that claims `dir` as a member: the nearest
-/// ancestor root (not `dir` itself) whose globs match.
-fn member_of<'r>(dir: &str, roots: &BTreeMap<&'r str, Vec<&str>>) -> Option<&'r str> {
-    let mut best: Option<&'r str> = None;
-    for (&root, globs) in roots {
-        if root == dir {
-            continue;
-        }
-        let rel = if root.is_empty() {
-            dir
-        } else {
-            match dir.strip_prefix(root).and_then(|r| r.strip_prefix('/')) {
-                Some(r) => r,
-                None => continue,
+/// The workspaces of a snapshot: folders with globs that name their members.
+struct Workspaces<'p> {
+    /// The folders of all packages and all workspaces.
+    folders: Folders<'p>,
+    /// How many parts the path of each has.
+    depths: Vec<usize>,
+    /// The globs of each folder: those of its `pnpm-workspace.yaml`, and
+    /// those of both files.
+    globs: Vec<[Option<Selection<'p>>; 2]>,
+    /// Of each folder, the folders below which a glob that is not read can
+    /// name a package. `""`: all of them, also if the file that would say it
+    /// was not read.
+    unclear: Vec<Starts>,
+    work: Work,
+}
+
+/// A lockfile of a folder: the file, its tool, and whether it is a shrinkwrap.
+type Given = (usize, BuildSystem, bool);
+
+/// The workspace of a package.
+#[derive(Debug, Clone, Copy)]
+enum Workspace<'p> {
+    /// The package is a member of the one in this folder.
+    Member(&'p str),
+    None,
+    /// The search took too many steps. It ended at this folder.
+    Unknown(&'p str),
+}
+
+impl<'p> Workspaces<'p> {
+    fn new(
+        pkgs: &'p [Pkg],
+        pnpm: &'p BTreeMap<String, PnpmWorkspace>,
+        unread: &[&'p str],
+        steps: usize,
+    ) -> Self {
+        let dirs = pkgs.iter().map(|p| p.dir.as_str());
+        let dirs = dirs.chain(unread.iter().copied());
+        let folders = Folders::new(dirs.chain(pnpm.keys().map(String::as_str)));
+        let mut texts: Vec<[Option<Vec<&str>>; 2]> = vec![[None, None]; folders.len()];
+        for p in pkgs {
+            if let (Some(at), Some(globs)) = (folders.find(&p.dir), &p.workspaces) {
+                let both = texts[at][1].get_or_insert_default();
+                both.extend(globs.iter().map(String::as_str));
             }
-        };
-        if rel.split('/').any(|s| s == "node_modules") {
-            continue;
         }
-        if globs_match(globs, rel) && best.is_none_or(|b| root.len() > b.len()) {
-            best = Some(root);
+        for (dir, ws) in pnpm {
+            if let Some(at) = folders.find(dir) {
+                for of in &mut texts[at] {
+                    let all = of.get_or_insert_default();
+                    all.extend(ws.globs.iter().map(String::as_str));
+                }
+            }
+        }
+        let mut unclear: Vec<Vec<String>> = vec![Vec::new(); folders.len()];
+        let all = pkgs.iter().filter(|p| p.workspaces_unclear);
+        for dir in all.map(|p| p.dir.as_str()).chain(unread.iter().copied()) {
+            if let Some(at) = folders.find(dir) {
+                unclear[at].push(String::new());
+            }
+        }
+        for (of, texts) in unclear.iter_mut().zip(&texts) {
+            of.extend(
+                texts[1]
+                    .iter()
+                    .flatten()
+                    .filter_map(|t| globs::not_read_below(t)),
+            );
+        }
+        let depth = |at| globs::parts(folders.path(at)).len();
+        Workspaces {
+            depths: (0..folders.len()).map(depth).collect(),
+            folders,
+            unclear: unclear.into_iter().map(Starts::new).collect(),
+            globs: texts
+                .into_iter()
+                .map(|both| both.map(|t| t.map(Selection::new)))
+                .collect(),
+            work: Work::new(steps),
         }
     }
-    best
+
+    /// pnpm reads only `pnpm-workspace.yaml`: inside a pnpm workspace a
+    /// member's own `package.json` `workspaces` field does not make it a
+    /// nested root, so pnpm membership wins over it.
+    fn of(&mut self, dir: &str) -> Workspace<'p> {
+        let Some(at) = self.folders.find(dir) else {
+            return Workspace::None;
+        };
+        let path = globs::parts(dir);
+        for which in [0, 1] {
+            match self.search(at, &path, which) {
+                Workspace::None => {}
+                found => return found,
+            }
+        }
+        Workspace::None
+    }
+
+    /// The nearest folder above a package that can be its workspace, and it
+    /// is not known whether it is. `root`: the one that names it, if there is
+    /// one. npm takes the first that does, from the package upwards.
+    fn in_doubt(&mut self, dir: &str, root: Option<&str>) -> Option<&'p str> {
+        let at = self.folders.find(dir)?;
+        let mut next = self.folders.above(at);
+        while let Some(above) = next {
+            next = self.folders.above(above);
+            let folder = self.folders.path(above);
+            let of = &self.unclear[above];
+            if self.work.spend(1).is_err() || of.has_start_of(from_folder(folder, dir)) {
+                return Some(folder);
+            }
+            if root == Some(folder) {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// The places of the workspaces above a package, the nearest first.
+    fn above(&self, dir: &str) -> impl Iterator<Item = usize> {
+        let up = |at: &usize| self.folders.above(*at);
+        std::iter::successors(self.folders.find(dir).and_then(|at| up(&at)), up).filter(|at| {
+            self.globs[*at].iter().any(Option::is_some) || !self.unclear[*at].is_empty()
+        })
+    }
+
+    /// The nearest workspace above whose globs name the package.
+    fn search(&mut self, at: usize, path: &[&str], which: usize) -> Workspace<'p> {
+        // What is installed is no member of a workspace above it.
+        let installed = path.iter().rposition(|p| *p == "node_modules");
+        let mut next = self.folders.above(at);
+        while let Some(root) = next {
+            next = self.folders.above(root);
+            let folder = self.folders.path(root);
+            if self.work.spend(1).is_err() {
+                return Workspace::Unknown(folder);
+            }
+            let Some(globs) = &self.globs[root][which] else {
+                continue;
+            };
+            let depth = self.depths[root];
+            if installed.is_some_and(|i| i >= depth) {
+                return Workspace::None;
+            }
+            let rel = from_folder(folder, self.folders.path(at));
+            match globs.selects(rel, &path[depth..], &mut self.work) {
+                Ok(true) => return Workspace::Member(folder),
+                Ok(false) => {}
+                Err(UsedUp) => return Workspace::Unknown(folder),
+            }
+        }
+        Workspace::None
+    }
 }
 
 /// The build system of a workspace rooted at `root_dir`.
@@ -1099,6 +1527,34 @@ fn build_system(
         .map_or(BuildSystem::Npm, Lock::build_system)
 }
 
+/// The folders whose own files say that they are installed with another tool
+/// than npm. The first that says anything decides: `packageManager`,
+/// `devEngines`, then a `pnpm-workspace.yaml`.
+fn other_tool_folders<'p>(pkgs: &'p [Pkg], files: &'p [SourceFile]) -> HashSet<&'p str> {
+    let mut other: HashSet<&str> = files
+        .iter()
+        .filter(|f| basename(&f.path) == "pnpm-workspace.yaml")
+        .map(|f| dirname(&f.path))
+        .collect();
+    for p in pkgs {
+        let named = p.package_manager.as_deref().map(str::trim);
+        let named = named
+            .and_then(|t| t.split('@').next())
+            .filter(|t| !t.is_empty());
+        let uses_npm = match named {
+            Some(tool) => tool == "npm",
+            None if p.dev_engines.is_empty() => continue,
+            None => p.dev_engines.iter().any(|t| t == "npm"),
+        };
+        if uses_npm {
+            other.remove(p.dir.as_str());
+        } else {
+            other.insert(&p.dir);
+        }
+    }
+    other
+}
+
 /// The lockfile that pins a module: its workspace root's, else its own.
 fn choose_lock<'l>(
     root_dir: &'l str,
@@ -1112,6 +1568,70 @@ fn choose_lock<'l>(
             .and_then(|ls| ls.iter().min_by_key(|l| l.rank(bs)))
             .map(|l| (d, l))
     })
+}
+
+/// The rules of `overrides`, those within others included. `below`: the name
+/// that these stand under. `own`: what the project asks for itself, by name.
+/// One that gives nothing is kept: it takes a package out of a wider one.
+/// Nested as deep as the file, which is capped.
+fn read_overrides<'v>(
+    rules: &'v Value,
+    below: Option<&Rc<str>>,
+    manifest: &'v Value,
+    own: &mut HashMap<&'v str, Option<Rc<str>>>,
+    out: &mut Vec<npm_join::Override>,
+) {
+    let Value::Object(rules) = rules else {
+        return;
+    };
+    for (key, value) in rules {
+        if key == "." {
+            continue;
+        }
+        let at = key.get(1..).and_then(|k| k.find('@')).map(|at| at + 1);
+        let name = at.map_or(key.as_str(), |at| &key[..at]);
+        // `$name` is what the project itself asks for under that name. npm
+        // passes over a section that has an empty text there.
+        let mut gives = |v: &'v Value| match v {
+            // For npm these leave a dependency as it is. A `$name` that leads
+            // to one gives any version.
+            Value::String(s) if matches!(s.as_str(), "" | "*") => npm_join::Gives::Nothing,
+            Value::String(s) => match s.strip_prefix('$') {
+                None => npm_join::Gives::Text(Rc::from(s.as_str())),
+                // The text can be long, and many can name it.
+                Some(name) => {
+                    let find = || {
+                        REFERRED
+                            .iter()
+                            .filter_map(|section| manifest.get(section)?.get(name)?.as_str())
+                            .find(|text| !text.is_empty())
+                            .map(Rc::from)
+                    };
+                    let text = own.entry(name).or_insert_with(find).clone();
+                    text.map_or(npm_join::Gives::Unclear, npm_join::Gives::Text)
+                }
+            },
+            _ => npm_join::Gives::Unclear,
+        };
+        let gives = match value {
+            Value::Object(inner) => match inner.get(".") {
+                Some(own) => gives(own),
+                None if at.is_none() => npm_join::Gives::Nothing,
+                // npm takes the range of the key.
+                None => npm_join::Gives::Unclear,
+            },
+            other => gives(other),
+        };
+        out.push(npm_join::Override {
+            name: name.to_string(),
+            gives,
+            for_all: below.is_none() && at.is_none(),
+            below: below.cloned(),
+        });
+        if value.is_object() {
+            read_overrides(value, Some(&Rc::from(name)), manifest, own, out);
+        }
+    }
 }
 
 /// The locked entry for a declared dependency of the module at `dir`.
@@ -1187,7 +1707,7 @@ fn join_rel(dir: &str, path: &str) -> Option<String> {
 
 /// What kind of thing a `package.json` specifier names.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Spec<'a> {
+pub(crate) enum Spec<'a> {
     /// A semver range or dist-tag.
     Range(&'a str),
     /// `workspace:<range>`.
@@ -1206,7 +1726,7 @@ enum Spec<'a> {
     Other(&'a str),
 }
 
-fn classify_spec(spec: &str) -> Spec<'_> {
+pub(crate) fn classify_spec(spec: &str) -> Spec<'_> {
     if let Some(r) = spec.strip_prefix("workspace:") {
         return Spec::Workspace(r);
     }
@@ -1274,7 +1794,7 @@ fn classify_spec(spec: &str) -> Spec<'_> {
 
 /// Whether `s` is an npm semver range (node-semver grammar, accepting the
 /// common loose forms: a leading `v`, whitespace after an operator).
-fn is_semver_range(s: &str) -> bool {
+pub(crate) fn is_semver_range(s: &str) -> bool {
     let s = s.trim();
     if s.is_empty() {
         return true;
@@ -1359,97 +1879,6 @@ fn is_partial(v: &str) -> bool {
             pre.is_none_or(ident_ok) && build.is_none_or(ident_ok)
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// Workspace globs
-// ---------------------------------------------------------------------------
-
-/// Whether a member directory (relative to the root) is selected by a list
-/// of workspace globs, with `!` negations applied in order.
-fn globs_match(globs: &[&str], rel: &str) -> bool {
-    let mut hit = false;
-    for g in globs {
-        let g = g.trim();
-        match g.strip_prefix('!') {
-            Some(neg) if hit => {
-                if glob_match(neg, rel) {
-                    hit = false;
-                }
-            }
-            Some(_) => {}
-            None if !hit => hit = glob_match(g, rel),
-            None => {}
-        }
-    }
-    hit
-}
-
-/// Segment-wise glob match of `pattern` against a relative directory: `**`
-/// matches any number of segments, `*` and `?` work within one segment.
-/// Dynamic programming over segments, so hostile patterns stay polynomial.
-fn glob_match(pattern: &str, rel: &str) -> bool {
-    let mut p = pattern.trim();
-    while let Some(r) = p.strip_prefix("./") {
-        p = r;
-    }
-    let p = p.strip_suffix("/package.json").unwrap_or(p);
-    let p = p.trim_end_matches('/');
-    if p.is_empty() || p == "." || p.len() > 1024 {
-        return false;
-    }
-    let ps: Vec<&str> = p
-        .split('/')
-        .filter(|s| !s.is_empty() && *s != ".")
-        .collect();
-    let ss: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
-    if ps.len() > 64 || ss.is_empty() {
-        return false;
-    }
-    // dp[j] = ps[i..] matches ss[j..], computed for i from the end.
-    let mut dp = vec![false; ss.len() + 1];
-    dp[ss.len()] = true;
-    for pi in (0..ps.len()).rev() {
-        let mut next = vec![false; ss.len() + 1];
-        for sj in (0..=ss.len()).rev() {
-            next[sj] = if ps[pi] == "**" {
-                dp[sj] || (sj < ss.len() && next[sj + 1])
-            } else {
-                sj < ss.len() && segment_match(ps[pi], ss[sj]) && dp[sj + 1]
-            };
-        }
-        dp = next;
-    }
-    dp[0]
-}
-
-/// `*` / `?` wildcard match within one path segment (greedy with
-/// backtracking to the last star: linear in practice, quadratic at worst).
-fn segment_match(p: &str, s: &str) -> bool {
-    let (p, s): (Vec<char>, Vec<char>) = (p.chars().collect(), s.chars().collect());
-    let (mut pi, mut si) = (0usize, 0usize);
-    let mut star: Option<(usize, usize)> = None;
-    while si < s.len() {
-        match p.get(pi) {
-            Some('*') => {
-                star = Some((pi, si));
-                pi += 1;
-            }
-            Some(&c) if c == '?' || c == s[si] => {
-                pi += 1;
-                si += 1;
-            }
-            _ => match star {
-                Some((sp, ss)) => {
-                    pi = sp + 1;
-                    si = ss + 1;
-                    star = Some((sp, ss + 1));
-                }
-                None => return false,
-            },
-        }
-    }
-    p[pi..].iter().all(|&c| c == '*')
 }
 
 // ---------------------------------------------------------------------------
@@ -2198,6 +2627,7 @@ mod tests {
         JsParser.parse(&ParseInput {
             snapshot: &snap,
             files,
+            unread: &[],
             gitlinks: &[],
             superproject_url: "",
             limits,
@@ -2444,6 +2874,49 @@ mod tests {
             dep(&out, "", "left-pad", DepSource::Declared).target,
             Resolution::Pending
         );
+    }
+
+    /// pnpm does not read `workspaces`: a member of its workspace stays one,
+    /// also below another member that has that field.
+    #[test]
+    fn a_pnpm_workspace_is_looked_for_first() {
+        let files = [
+            ("package.json", r#"{"name": "mono"}"#),
+            ("p/a/package.json", r#"{"name": "a", "workspaces": ["b"]}"#),
+            ("p/a/b/package.json", r#"{"name": "b"}"#),
+            ("pnpm-workspace.yaml", "packages:\n  - \"p/**\"\n"),
+        ];
+        let parent = |files: &[(&str, &str)]| {
+            let out = run(files);
+            let parent = module(&out, "p/a/b").1.parent;
+            parent.map(|m| out.modules[m.0 as usize].path.clone())
+        };
+        assert_eq!(parent(&files).as_deref(), Some(""));
+        assert_eq!(parent(&files[..3]).as_deref(), Some("p/a"));
+    }
+
+    /// The tool installs a workspace from its root, so a lockfile that a
+    /// member still has says nothing.
+    #[test]
+    fn the_lockfile_of_the_root_comes_before_one_of_a_member() {
+        let lock = |version: &str| {
+            format!(
+                r#"{{"lockfileVersion": 3, "packages": {{"": {{}},
+                    "node_modules/a": {{"version": "{version}"}}}}}}"#
+            )
+        };
+        let (root, own) = (lock("1.1.0"), lock("1.0.0"));
+        let out = run(&[
+            ("package.json", r#"{"name": "mono", "workspaces": ["m"]}"#),
+            ("package-lock.json", &root),
+            (
+                "m/package.json",
+                r#"{"name": "m", "dependencies": {"a": "^1.0.0"}}"#,
+            ),
+            ("m/package-lock.json", &own),
+        ]);
+        let locked = dep(&out, "m", "a", DepSource::Locked);
+        assert_eq!(locked.locked_version.as_deref(), Some("1.1.0"));
     }
 
     #[test]
@@ -2953,30 +3426,6 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
             classify_spec("git://github.com/a/b.git#semver:^1"),
             Spec::Git("github.com/a/b".into())
         );
-    }
-
-    #[test]
-    fn globs() {
-        assert!(glob_match("packages/*", "packages/a"));
-        assert!(!glob_match("packages/*", "packages/a/b"));
-        assert!(!glob_match("packages/*", "packages"));
-        assert!(glob_match("./packages/*/", "packages/a"));
-        assert!(glob_match("packages/**", "packages/a/b"));
-        assert!(glob_match("**/x", "a/b/x"));
-        assert!(glob_match("**/x", "x"));
-        assert!(glob_match("mantine-ui", "mantine-ui"));
-        assert!(glob_match("pkg-?", "pkg-a"));
-        assert!(glob_match("a*c*", "abcde"));
-        assert!(!glob_match("a*c", "abcd"));
-        assert!(!glob_match(".", "anything"));
-        assert!(globs_match(&["packages/*", "!packages/skip"], "packages/a"));
-        assert!(!globs_match(
-            &["packages/*", "!packages/skip"],
-            "packages/skip"
-        ));
-        assert!(!globs_match(&["!packages/skip"], "packages/a"));
-        let hostile = "*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b";
-        assert!(!segment_match(hostile, &"a".repeat(200)));
     }
 
     #[test]

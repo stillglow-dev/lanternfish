@@ -793,6 +793,9 @@ pub enum DiagCode {
     /// A `.gitmodules` entry with no gitlink at its path, a gitlink with no
     /// `.gitmodules` entry, or an entry git would not use: no edge.
     UnpairedGitlink,
+    /// The build was told not to index this file's content, so it was not
+    /// read.
+    ExcludedByConfig,
 }
 
 /// Messages of the [`Severity::Info`] notes on a lockfile no manifest

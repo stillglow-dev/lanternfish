@@ -1,0 +1,526 @@
+[
+ {
+  "shape": "fuzz",
+  "changed": "adddep",
+  "moved": [
+   "fuzz/Cargo.toml"
+  ],
+  "read": [],
+  "files": {
+   "Cargo.toml": "[package]\nname = \"p0\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nb = { version = \"2\", optional = true }\n\n[target.\"cfg(windows)\".dependencies]\ng = { version = \"1\" }\n",
+   "fuzz/Cargo.toml": "[package]\nname = \"p1\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dev-dependencies]\ne = { version = \"1.0\" }\np0 = { path = \"..\", default-features = false }\n\n[workspace]\nmembers = []\n",
+   "fuzz/Cargo.lock": "version = 4\n\n[[package]]\nname = \"e\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"p0\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"p1\"\nversion = \"0.1.0\"\ndependencies = [\n \"e\",\n \"p0\",\n]\n"
+  }
+ },
+ {
+  "shape": "fuzz",
+  "changed": "feat",
+  "moved": [
+   "fuzz/Cargo.toml"
+  ],
+  "read": [],
+  "files": {
+   "Cargo.toml": "[package]\nname = \"p0\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+   "fuzz/Cargo.toml": "[package]\nname = \"p1\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[target.\"cfg(windows)\".dependencies]\nc = { version = \"1.0\", features = [\"extra\"] }\n\n[dev-dependencies]\nc = { version = \"1.0\" }\n\n[dependencies]\nb = { version = \"2\" }\np0 = { path = \"..\", version = \"0.1.0\" }\n\n[workspace]\nmembers = []\n",
+   "fuzz/Cargo.lock": "version = 4\n\n[[package]]\nname = \"b\"\nversion = \"2.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"f\",\n]\n\n[[package]]\nname = \"c\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"f\"\nversion = \"1.4.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"p0\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"p1\"\nversion = \"0.1.0\"\ndependencies = [\n \"b\",\n \"c\",\n \"p0\",\n]\n"
+  }
+ },
+ {
+  "shape": "fuzz",
+  "changed": "none",
+  "moved": [],
+  "read": [
+   "fuzz/Cargo.toml"
+  ],
+  "files": {
+   "Cargo.toml": "[package]\nname = \"p0\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\nmembers = []\nexclude = [\"fuzz\"]\n",
+   "fuzz/Cargo.toml": "[package]\nname = \"p1\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nb = { version = \"2\", optional = true }\n\n[build-dependencies]\nc = { version = \"1\", optional = true }\n\n[features]\nwithopt = [\"dep:b\"]\n\n[workspace]\nmembers = []\n",
+   "fuzz/Cargo.lock": "version = 4\n\n[[package]]\nname = \"b\"\nversion = \"2.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"f\",\n]\n\n[[package]]\nname = \"c\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"f\"\nversion = \"1.4.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"p1\"\nversion = \"0.1.0\"\ndependencies = [\n \"b\",\n \"c\",\n]\n"
+  }
+ },
+ {
+  "shape": "fuzz",
+  "changed": "none",
+  "moved": [],
+  "read": [
+   "fuzz/Cargo.toml"
+  ],
+  "files": {
+   "Cargo.toml": "[package]\nname = \"p0\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+   "fuzz/Cargo.toml": "[package]\nname = \"p1\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ngitlib = { git = \"https://host.example/gitlib\", optional = true }\n\n[dev-dependencies]\np0 = { path = \"..\", version = \"0.1.0\" }\n\n[features]\nwithopt = [\"dep:gitlib\"]\n\n[workspace]\nmembers = []\n\n[workspace.dependencies]\nf = { version = \"1.0\" }\nc = { version = \"*\" }\n",
+   "fuzz/Cargo.lock": "version = 4\n\n[[package]]\nname = \"e\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"gitlib\"\nversion = \"0.1.0\"\nsource = \"git+https://host.example/gitlib#982ffa350cc2906d173402388bdb1f3d4990ae56\"\ndependencies = [\n \"e\",\n]\n\n[[package]]\nname = \"p0\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"p1\"\nversion = \"0.1.0\"\ndependencies = [\n \"gitlib\",\n \"p0\",\n]\n"
+  }
+ },
+ {
+  "shape": "fuzz",
+  "changed": "optional",
+  "moved": [
+   "fuzz/Cargo.toml"
+  ],
+  "read": [],
+  "files": {
+   "Cargo.toml": "[package]\nname = \"p0\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ngitlib = { git = \"https://host.example/gitlib\", optional = true }\n\n[features]\nplain = []\n",
+   "forks/f/Cargo.toml": "[package]\nname = \"f\"\nversion = \"1.5.0\"\nedition = \"2021\"\n",
+   "fuzz/Cargo.toml": "[package]\nname = \"p-1\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\np0 = { path = \"..\" }\n\n[workspace]\nmembers = []\n\n[workspace.dependencies]\ng = { version = \"1.0\" }\nb = { version = \"=1.0.0\" }\n\n[patch.crates-io]\nf = { path = \"../forks/f\" }\n",
+   "fuzz/Cargo.lock": "version = 4\n\n[[package]]\nname = \"e\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"gitlib\"\nversion = \"0.1.0\"\nsource = \"git+https://host.example/gitlib#982ffa350cc2906d173402388bdb1f3d4990ae56\"\ndependencies = [\n \"e\",\n]\n\n[[package]]\nname = \"p-1\"\nversion = \"0.1.0\"\ndependencies = [\n \"p0\",\n]\n\n[[package]]\nname = \"p0\"\nversion = \"0.1.0\"\ndependencies = [\n \"gitlib\",\n]\n\n[[patch.unused]]\nname = \"f\"\nversion = \"1.5.0\"\n"
+  }
+ },
+ {
+  "shape": "fuzz",
+  "changed": "patchadd",
+  "moved": [
+   "fuzz/Cargo.toml"
+  ],
+  "read": [],
+  "files": {
+   "Cargo.toml": "[package]\nname = \"p0\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\nmembers = [\"lib*\"]\nexclude = [\"fuzz\"]\n\n[workspace.dependencies]\nb = { version = \"=1.0.0\" }\n",
+   "forks/b/Cargo.toml": "[package]\nname = \"b\"\nversion = \"1.5.0\"\nedition = \"2021\"\n\n[dependencies]\nc = { version = \"*\" }\n",
+   "lib0/Cargo.toml": "[package]\nname = \"p2\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dev-dependencies]\nb = { workspace = true }\n\n[dependencies]\nb = { workspace = true, optional = true }\n\n[features]\nwithopt = [\"b\"]\n",
+   "fuzz/Cargo.toml": "[package]\nname = \"p1\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[target.\"cfg(windows)\".dependencies]\na = { version = \"~1.2\" }\n\n[dependencies]\np2 = { path = \"../lib0\", version = \"0.1.0\" }\np0 = { path = \"..\" }\n\n[features]\nplain = []\n\n[workspace]\nmembers = []\n\n[workspace.dependencies]\nb = { version = \"1\" }\nal_d = { version = \"1\", package = \"d\" }\n\n[patch.crates-io]\nb = { path = \"../forks/b\" }\n",
+   "fuzz/Cargo.lock": "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"1.2.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"b\",\n]\n\n[[package]]\nname = \"b\"\nversion = \"1.5.0\"\n\n[[package]]\nname = \"p0\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"p1\"\nversion = \"0.1.0\"\ndependencies = [\n \"a\",\n \"p0\",\n \"p2\",\n]\n\n[[package]]\nname = \"p2\"\nversion = \"0.1.0\"\n"
+  }
+ },
+ {
+  "shape": "fuzz",
+  "changed": "patchrm",
+  "moved": [
+   "fuzz/Cargo.toml"
+  ],
+  "read": [],
+  "files": {
+   "Cargo.toml": "[package]\nname = \"p0\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nal_a = { version = \"1.2\", package = \"a\" }\ne = { version = \"*\" }\nb = { version = \"1\" }\n",
+   "forks/b/Cargo.toml": "[package]\nname = \"b\"\nversion = \"1.5.0\"\nedition = \"2021\"\n\n[dependencies]\ne = { version = \"1.0\" }\n",
+   "fuzz/Cargo.toml": "[package]\nname = \"p1\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[build-dependencies]\np0 = { path = \"..\" }\n\n[features]\nplain = []\n\n[workspace]\nmembers = []\n\n[workspace.dependencies]\nf = { version = \"1\" }\na = { version = \"2\" }\n",
+   "fuzz/Cargo.lock": "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"1.3.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"b\",\n \"c\",\n]\n\n[[package]]\nname = \"b\"\nversion = \"1.5.0\"\ndependencies = [\n \"e\",\n]\n\n[[package]]\nname = \"c\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"e\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"p0\"\nversion = \"0.1.0\"\ndependencies = [\n \"a\",\n \"b\",\n \"e\",\n]\n\n[[package]]\nname = \"p1\"\nversion = \"0.1.0\"\ndependencies = [\n \"p0\",\n]\n"
+  }
+ },
+ {
+  "shape": "fuzz",
+  "changed": "replace",
+  "moved": [
+   "fuzz/Cargo.toml"
+  ],
+  "read": [],
+  "files": {
+   "Cargo.toml": "[package]\nname = \"p0\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\nplain = []\n",
+   "forks/b/Cargo.toml": "[package]\nname = \"b\"\nversion = \"1.1.0\"\nedition = \"2021\"\n",
+   "fuzz/Cargo.toml": "[package]\nname = \"p1\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\na = { version = \"^1.0\", optional = true }\np0 = { path = \"..\" }\n\n[features]\nwithopt = [\"dep:a\"]\n\n[workspace]\nmembers = []\n\n[workspace.dependencies]\na = { version = \"~1.2\" }\nal_f = { version = \"0.2\", package = \"f\" }\n\n[replace]\n\"b:1.1.0\" = { path = \"../forks/b\" }\n",
+   "fuzz/Cargo.lock": "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"1.3.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"b\",\n \"c\",\n]\n\n[[package]]\nname = \"b\"\nversion = \"1.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"e\",\n]\n\n[[package]]\nname = \"c\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"e\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"p0\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"p1\"\nversion = \"0.1.0\"\ndependencies = [\n \"a\",\n \"p0\",\n]\n"
+  }
+ },
+ {
+  "shape": "fuzz",
+  "changed": "rmdep",
+  "moved": [
+   "fuzz/Cargo.toml"
+  ],
+  "read": [],
+  "files": {
+   "Cargo.toml": "[package]\nname = \"p0\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[build-dependencies]\ngitlib = { git = \"https://host.example/gitlib\", optional = true }\nb = { version = \"1.0\", optional = true }\n\n[dev-dependencies]\ne = { version = \"1.0\" }\n\n[features]\nwithopt = [\"dep:gitlib\"]\nplain = []\n",
+   "fuzz/Cargo.toml": "[package]\nname = \"p1\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n\n[features]\nwithopt = []\n\n[workspace]\nmembers = []\n\n[workspace.dependencies]\nf = { version = \"0.2\" }\na = { version = \"^1.0\" }\n",
+   "fuzz/Cargo.lock": "version = 4\n\n[[package]]\nname = \"b\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"p1\"\nversion = \"0.1.0\"\ndependencies = [\n \"b\",\n]\n"
+  }
+ },
+ {
+  "shape": "outside",
+  "changed": "harmless",
+  "moved": [],
+  "read": [
+   "w/Cargo.toml",
+   "w/p0/Cargo.toml"
+  ],
+  "files": {
+   "w/p0/Cargo.toml": "[package]\nname = \"p0\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dev-dependencies]\np2 = { path = \"../../ext/q1\", version = \"0.1.0\" }\n",
+   "w/Cargo.toml": "\n[workspace]\nmembers = [\"p*\"]\n\n[workspace.dependencies]\ne = { version = \"1\" }\nf = { version = \"0.2\" }\n",
+   "ext/q1/Cargo.toml": "[package]\nname = \"p2\"\nversion = \"0.1.0\"\nedition = \"2021\"\ndescription = \"x\"\nlicense = \"MIT\"\n\n[target.\"cfg(windows)\".dependencies]\nb = { workspace = true }\n\n[dependencies]\nb = { workspace = true }\n",
+   "ext/Cargo.toml": "\n[workspace]\nmembers = [\"q0\", \"q1\"]\n\n[workspace.dependencies]\nb = { version = \"1\" }\n",
+   "ext/q0/Cargo.toml": "[package]\nname = \"p-1\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\np2 = { path = \"../q1\" }\n\n[features]\nplain = []\n",
+   "w/Cargo.lock": "version = 4\n\n[[package]]\nname = \"b\"\nversion = \"1.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"e\",\n]\n\n[[package]]\nname = \"e\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"p0\"\nversion = \"0.1.0\"\ndependencies = [\n \"p2\",\n]\n\n[[package]]\nname = \"p2\"\nversion = \"0.1.0\"\ndependencies = [\n \"b\",\n]\n"
+  }
+ },
+ {
+  "shape": "outside",
+  "changed": "none",
+  "moved": [],
+  "read": [
+   "w/Cargo.toml",
+   "w/p0/Cargo.toml"
+  ],
+  "files": {
+   "ext/q1/Cargo.toml": "[package]\nname = \"p2\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+   "w/p0/Cargo.toml": "[package]\nname = \"p-0\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[target.\"cfg(windows)\".dependencies]\nb = { version = \"=1.0.0\" }\n\n[build-dependencies]\nc = { version = \"*\" }\n\n[dependencies]\np1 = { path = \"../../ext/q0\", default-features = false }\nb = { version = \"1.0\" }\n",
+   "ext/q0/Cargo.toml": "[package]\nname = \"p1\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dev-dependencies]\nmy-dash = { version = \"1.0\" }\n\n[dependencies]\nf = { version = \"1\", optional = true }\n\n[build-dependencies]\nf = { version = \"1.0\" }\n",
+   "w/Cargo.toml": "\n[workspace]\nmembers = [\"p*\"]\n",
+   "w/Cargo.lock": "version = 4\n\n[[package]]\nname = \"b\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"c\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"f\"\nversion = \"1.4.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"p-0\"\nversion = \"0.1.0\"\ndependencies = [\n \"b\",\n \"c\",\n \"p1\",\n]\n\n[[package]]\nname = \"p1\"\nversion = \"0.1.0\"\ndependencies = [\n \"f\",\n]\n"
+  }
+ },
+ {
+  "shape": "outside",
+  "changed": "rmdep",
+  "moved": [
+   "w/p0/Cargo.toml"
+  ],
+  "read": [
+   "w/Cargo.toml"
+  ],
+  "files": {
+   "w/Cargo.toml": "\n[workspace]\nmembers = [\"p*\"]\n\n[workspace.dependencies]\na = { version = \"=1.2.0\" }\n\n[patch.crates-io]\nf = { path = \"../forks/f\" }\n",
+   "forks/f/Cargo.toml": "[package]\nname = \"f\"\nversion = \"1.5.0\"\nedition = \"2021\"\n\n[dependencies]\nal_e = { version = \"*\", package = \"e\", optional = true }\n",
+   "ext/q1/Cargo.toml": "[package]\nname = \"p2\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ng = { version = \"1.0\" }\n\n[build-dependencies]\ng = { version = \"1.0\" }\n",
+   "w/p0/Cargo.toml": "[package]\nname = \"p0\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\np1 = { path = \"../../ext/q0\" }\n",
+   "ext/q0/Cargo.toml": "[package]\nname = \"p1\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n\n[features]\nplain = []\n",
+   "w/Cargo.lock": "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"2.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"d\",\n]\n\n[[package]]\nname = \"d\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"f\",\n]\n\n[[package]]\nname = \"f\"\nversion = \"1.5.0\"\n\n[[package]]\nname = \"p0\"\nversion = \"0.1.0\"\ndependencies = [\n \"p1\",\n]\n\n[[package]]\nname = \"p1\"\nversion = \"0.1.0\"\ndependencies = [\n \"a\",\n]\n"
+  }
+ },
+ {
+  "shape": "single",
+  "changed": "adddep",
+  "moved": [
+   "Cargo.toml"
+  ],
+  "read": [],
+  "files": {
+   "Cargo.toml": "[package]\nname = \"p0\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\np1 = { path = \"sub/p0\" }\n",
+   "sub/p0/Cargo.toml": "[package]\nname = \"p1\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[target.\"cfg(windows)\".dependencies]\nmy-dash = { version = \"1\" }\n",
+   "Cargo.lock": "version = 4\n\n[[package]]\nname = \"p0\"\nversion = \"0.1.0\"\ndependencies = [\n \"p1\",\n]\n\n[[package]]\nname = \"p1\"\nversion = \"0.1.0\"\n"
+  }
+ },
+ {
+  "shape": "single",
+  "changed": "default",
+  "moved": [
+   "Cargo.toml"
+  ],
+  "read": [],
+  "files": {
+   "Cargo.toml": "[package]\nname = \"p-0\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nc = { version = \"1.0\" }\nb = { version = \"1\" }\np-1 = { path = \"sub/p0\", version = \"0.1.0\" }\n",
+   "sub/p0/Cargo.toml": "[package]\nname = \"p-1\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dev-dependencies]\nc = { version = \"*\" }\n\n[dependencies]\nd = { version = \"1.0\", default-features = false }\n",
+   "Cargo.lock": "version = 4\n\n[[package]]\nname = \"b\"\nversion = \"1.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"e\",\n]\n\n[[package]]\nname = \"c\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"d\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"f\",\n]\n\n[[package]]\nname = \"e\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"f\"\nversion = \"1.4.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"p-0\"\nversion = \"0.1.0\"\ndependencies = [\n \"b\",\n \"c\",\n \"p-1\",\n]\n\n[[package]]\nname = \"p-1\"\nversion = \"0.1.0\"\ndependencies = [\n \"d\",\n]\n"
+  }
+ },
+ {
+  "shape": "single",
+  "changed": "feat",
+  "moved": [
+   "Cargo.toml"
+  ],
+  "read": [],
+  "files": {
+   "Cargo.toml": "[package]\nname = \"p0\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nc = { version = \"*\", features = [\"extra\"] }\np-1 = { path = \"sub/p0\" }\n\n[dev-dependencies]\nb = { version = \">=1, <3\" }\n\n[patch.crates-io]\ne = { path = \"forks/e\" }\n",
+   "sub/p0/Cargo.toml": "[package]\nname = \"p-1\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+   "forks/e/Cargo.toml": "[package]\nname = \"e\"\nversion = \"1.5.0\"\nedition = \"2021\"\n",
+   "Cargo.lock": "version = 4\n\n[[package]]\nname = \"b\"\nversion = \"2.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"f\",\n]\n\n[[package]]\nname = \"c\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"f\"\nversion = \"1.4.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"p-1\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"p0\"\nversion = \"0.1.0\"\ndependencies = [\n \"b\",\n \"c\",\n \"p-1\",\n]\n\n[[patch.unused]]\nname = \"e\"\nversion = \"1.5.0\"\n"
+  }
+ },
+ {
+  "shape": "single",
+  "changed": "forkver",
+  "moved": [
+   "Cargo.toml"
+  ],
+  "read": [],
+  "files": {
+   "Cargo.toml": "[package]\nname = \"p-0\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[target.\"cfg(windows)\".dependencies]\nal_b = { version = \"1\", package = \"b\", optional = true }\n\n[dependencies]\nf = { version = \"1.0\" }\n\n[features]\nwithopt = [\"al_b\"]\n\n[patch.crates-io]\nf = { path = \"forks/f\" }\n",
+   "forks/f/Cargo.toml": "[package]\nname = \"f\"\nversion = \"2.0.0\"\nedition = \"2021\"\n\n[dependencies]\nc = { version = \"*\", optional = true }\n",
+   "sub/p0/Cargo.toml": "[package]\nname = \"p1\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+   "Cargo.lock": "version = 4\n\n[[package]]\nname = \"b\"\nversion = \"1.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"e\",\n]\n\n[[package]]\nname = \"e\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"f\"\nversion = \"1.1.0\"\n\n[[package]]\nname = \"p-0\"\nversion = \"0.1.0\"\ndependencies = [\n \"b\",\n \"f\",\n]\n"
+  }
+ },
+ {
+  "shape": "single",
+  "changed": "harmless",
+  "moved": [],
+  "read": [
+   "Cargo.toml"
+  ],
+  "files": {
+   "Cargo.toml": "[package]\nname = \"p0\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[target.\"cfg(windows)\".dependencies]\nd = { version = \"*\" }\n\n[features]\nplain = []\n\n[patch.crates-io]\ne = { path = \"forks/e\" }\n",
+   "forks/e/Cargo.toml": "[package]\nname = \"e\"\nversion = \"1.5.0\"\nedition = \"2021\"\ndescription = \"x\"\nlicense = \"MIT\"\n\n[dependencies]\nc = { version = \"1\" }\n",
+   "Cargo.lock": "version = 4\n\n[[package]]\nname = \"d\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"f\",\n]\n\n[[package]]\nname = \"f\"\nversion = \"1.4.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"p0\"\nversion = \"0.1.0\"\ndependencies = [\n \"d\",\n]\n\n[[patch.unused]]\nname = \"e\"\nversion = \"1.5.0\"\n"
+  }
+ },
+ {
+  "shape": "single",
+  "changed": "major",
+  "moved": [
+   "Cargo.toml"
+  ],
+  "read": [],
+  "files": {
+   "Cargo.toml": "[package]\nname = \"p0\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nb = { version = \"1.0\" }\n\n[patch.crates-io]\ne = { path = \"forks/e\" }\n",
+   "forks/e/Cargo.toml": "[package]\nname = \"e\"\nversion = \"3.0.0\"\nedition = \"2021\"\n\n[dependencies]\na = { version = \"2\" }\n",
+   "Cargo.lock": "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"2.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"d\",\n]\n\n[[package]]\nname = \"b\"\nversion = \"1.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"e\",\n]\n\n[[package]]\nname = \"d\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"f\",\n]\n\n[[package]]\nname = \"e\"\nversion = \"1.5.0\"\ndependencies = [\n \"a\",\n]\n\n[[package]]\nname = \"f\"\nversion = \"1.4.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"p0\"\nversion = \"0.1.0\"\ndependencies = [\n \"b\",\n]\n"
+  }
+ },
+ {
+  "shape": "single",
+  "changed": "optional",
+  "moved": [
+   "Cargo.toml"
+  ],
+  "read": [],
+  "files": {
+   "Cargo.toml": "[package]\nname = \"p0\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dev-dependencies]\ng = { version = \"1\" }\n\n[patch.crates-io]\nb = { path = \"forks/b\" }\n",
+   "forks/b/Cargo.toml": "[package]\nname = \"b\"\nversion = \"2.0.0\"\nedition = \"2021\"\n\n[dependencies]\nd = { version = \"1\", optional = true }\n",
+   "Cargo.lock": "version = 4\n\n[[package]]\nname = \"b\"\nversion = \"2.0.0\"\ndependencies = [\n \"d\",\n]\n\n[[package]]\nname = \"c\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"e\",\n]\n\n[[package]]\nname = \"d\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"f\",\n]\n\n[[package]]\nname = \"e\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"f\"\nversion = \"1.4.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"g\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"b\",\n \"c\",\n]\n\n[[package]]\nname = \"p0\"\nversion = \"0.1.0\"\ndependencies = [\n \"g\",\n]\n"
+  }
+ },
+ {
+  "shape": "single",
+  "changed": "patchadd",
+  "moved": [
+   "Cargo.toml"
+  ],
+  "read": [],
+  "files": {
+   "Cargo.toml": "[package]\nname = \"p0\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dev-dependencies]\nb = { version = \">=1, <3\" }\n\n[dependencies]\np1 = { path = \"sub/p0\", features = [\"plain\"], optional = true }\n\n[patch.crates-io]\nb = { path = \"forks/b\" }\n",
+   "sub/p0/Cargo.toml": "[package]\nname = \"p1\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[build-dependencies]\nb = { version = \"1\" }\n\n[features]\nplain = []\n",
+   "forks/b/Cargo.toml": "[package]\nname = \"b\"\nversion = \"2.0.0\"\nedition = \"2021\"\n\n[dependencies]\ng = { version = \"1.0\" }\n",
+   "Cargo.lock": "version = 4\n\n[[package]]\nname = \"b\"\nversion = \"1.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"e\",\n]\n\n[[package]]\nname = \"b\"\nversion = \"2.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"f\",\n]\n\n[[package]]\nname = \"e\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"f\"\nversion = \"1.4.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"p0\"\nversion = \"0.1.0\"\ndependencies = [\n \"b 2.0.0\",\n \"p1\",\n]\n\n[[package]]\nname = \"p1\"\nversion = \"0.1.0\"\ndependencies = [\n \"b 1.1.0\",\n]\n"
+  }
+ },
+ {
+  "shape": "single",
+  "changed": "patchrm",
+  "moved": [
+   "Cargo.toml"
+  ],
+  "read": [],
+  "files": {
+   "Cargo.toml": "[package]\nname = \"p0\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ng = { version = \"1\" }\n",
+   "forks/e/Cargo.toml": "[package]\nname = \"e\"\nversion = \"1.1.0\"\nedition = \"2021\"\n\n[dependencies]\nb = { version = \">=1, <3\" }\n",
+   "sub/p0/Cargo.toml": "[package]\nname = \"p1\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\nplain = []\n",
+   "Cargo.lock": "version = 4\n\n[[package]]\nname = \"b\"\nversion = \"2.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"f\",\n]\n\n[[package]]\nname = \"c\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"e\",\n]\n\n[[package]]\nname = \"e\"\nversion = \"1.1.0\"\ndependencies = [\n \"b\",\n]\n\n[[package]]\nname = \"f\"\nversion = \"1.4.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"g\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"b\",\n \"c\",\n]\n\n[[package]]\nname = \"p0\"\nversion = \"0.1.0\"\ndependencies = [\n \"g\",\n]\n"
+  }
+ },
+ {
+  "shape": "single",
+  "changed": "replace",
+  "moved": [
+   "Cargo.toml"
+  ],
+  "read": [],
+  "files": {
+   "Cargo.toml": "[package]\nname = \"p0\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nb = { version = \"1.0\" }\n\n[replace]\n\"b:1.1.0\" = { path = \"forks/b\" }\n",
+   "forks/b/Cargo.toml": "[package]\nname = \"b\"\nversion = \"1.1.0\"\nedition = \"2021\"\n",
+   "Cargo.lock": "version = 4\n\n[[package]]\nname = \"b\"\nversion = \"1.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"e\",\n]\n\n[[package]]\nname = \"e\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"p0\"\nversion = \"0.1.0\"\ndependencies = [\n \"b\",\n]\n"
+  }
+ },
+ {
+  "shape": "single",
+  "changed": "req",
+  "moved": [],
+  "read": [
+   "Cargo.toml"
+  ],
+  "files": {
+   "Cargo.toml": "[package]\nname = \"p-0\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dev-dependencies]\np1 = { path = \"sub/p0\", features = [\"plain\"] }\n",
+   "sub/p0/Cargo.toml": "[package]\nname = \"p1\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nb = { version = \"*\" }\n\n[features]\nplain = []\n",
+   "Cargo.lock": "version = 4\n\n[[package]]\nname = \"b\"\nversion = \"2.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"f\",\n]\n\n[[package]]\nname = \"f\"\nversion = \"1.4.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"p-0\"\nversion = \"0.1.0\"\ndependencies = [\n \"p1\",\n]\n\n[[package]]\nname = \"p1\"\nversion = \"0.1.0\"\ndependencies = [\n \"b\",\n]\n"
+  }
+ },
+ {
+  "shape": "single",
+  "changed": "rmdep",
+  "moved": [
+   "Cargo.toml"
+  ],
+  "read": [],
+  "files": {
+   "Cargo.toml": "[package]\nname = \"p0\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n",
+   "sub/p0/Cargo.toml": "[package]\nname = \"p1\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+   "Cargo.lock": "version = 4\n\n[[package]]\nname = \"p0\"\nversion = \"0.1.0\"\ndependencies = [\n \"p1\",\n]\n\n[[package]]\nname = \"p1\"\nversion = \"0.1.0\"\n"
+  }
+ },
+ {
+  "shape": "ws",
+  "changed": "adddep",
+  "moved": [
+   "Cargo.toml",
+   "m/p0/Cargo.toml"
+  ],
+  "read": [],
+  "files": {
+   "Cargo.toml": "[package]\nname = \"p1\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[build-dependencies]\ne = { version = \"1\" }\n\n[features]\nplain = []\n\n[workspace]\nmembers = [\"m/*\"]\n\n[replace]\n\"b:1.1.0\" = { path = \"forks/b\" }\n",
+   "m/p0/Cargo.toml": "[package]\nname = \"p0\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\np1 = { path = \"../..\", features = [\"plain\"] }\n",
+   "forks/b/Cargo.toml": "[package]\nname = \"b\"\nversion = \"1.1.0\"\nedition = \"2021\"\n",
+   "Cargo.lock": "version = 4\n\n[[package]]\nname = \"p0\"\nversion = \"0.1.0\"\ndependencies = [\n \"p1\",\n]\n\n[[package]]\nname = \"p1\"\nversion = \"0.1.0\"\n"
+  }
+ },
+ {
+  "shape": "ws",
+  "changed": "default",
+  "moved": [
+   "m/p0/Cargo.toml"
+  ],
+  "read": [
+   "Cargo.toml"
+  ],
+  "files": {
+   "Cargo.toml": "\n[workspace]\nmembers = [\"m/*\"]\n\n[workspace.dependencies]\nb = { version = \">=1, <3\" }\nf = { version = \"1.0\" }\n",
+   "m/p0/Cargo.toml": "[package]\nname = \"p0\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nd = { version = \"1.0\", default-features = false }\n",
+   "Cargo.lock": "version = 4\n\n[[package]]\nname = \"d\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"f\",\n]\n\n[[package]]\nname = \"f\"\nversion = \"1.4.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"p0\"\nversion = \"0.1.0\"\ndependencies = [\n \"d\",\n]\n"
+  }
+ },
+ {
+  "shape": "ws",
+  "changed": "forkver",
+  "moved": [
+   "m/p0/Cargo.toml"
+  ],
+  "read": [
+   "Cargo.toml"
+  ],
+  "files": {
+   "Cargo.toml": "\n[workspace]\nmembers = [\"m/*\"]\n\n[patch.crates-io]\nf = { path = \"forks/f\" }\n",
+   "m/p0/Cargo.toml": "[package]\nname = \"p0\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nal_d = { version = \"*\", package = \"d\" }\n",
+   "forks/f/Cargo.toml": "[package]\nname = \"f\"\nversion = \"2.0.0\"\nedition = \"2021\"\n\n[dependencies]\nal_my_dash = { version = \"1.0\", package = \"my-dash\", optional = true }\n",
+   "Cargo.lock": "version = 4\n\n[[package]]\nname = \"d\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"f\",\n]\n\n[[package]]\nname = \"f\"\nversion = \"1.1.0\"\n\n[[package]]\nname = \"p0\"\nversion = \"0.1.0\"\ndependencies = [\n \"d\",\n]\n"
+  }
+ },
+ {
+  "shape": "ws",
+  "changed": "harmless",
+  "moved": [],
+  "read": [
+   "Cargo.toml",
+   "m/p0/Cargo.toml"
+  ],
+  "files": {
+   "Cargo.toml": "\n[workspace]\nmembers = [\"m/p0\"]\n",
+   "m/p0/Cargo.toml": "[package]\nname = \"p0\"\nversion = \"0.1.0\"\nedition = \"2021\"\ndescription = \"x\"\nlicense = \"MIT\"\n\n[target.\"cfg(windows)\".dependencies]\na = { version = \"*\" }\n",
+   "Cargo.lock": "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"2.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"d\",\n]\n\n[[package]]\nname = \"d\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"f\",\n]\n\n[[package]]\nname = \"f\"\nversion = \"1.4.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"p0\"\nversion = \"0.1.0\"\ndependencies = [\n \"a\",\n]\n"
+  }
+ },
+ {
+  "shape": "ws",
+  "changed": "harmless",
+  "moved": [
+   "m/p0/Cargo.toml"
+  ],
+  "read": [
+   "Cargo.toml"
+  ],
+  "files": {
+   "Cargo.toml": "\n[workspace]\nmembers = [\"m/*\"]\n\n[workspace.dependencies]\nb = { version = \">=1, <3\" }\n\n[patch.crates-io]\nb = { path = \"forks/b\" }\n",
+   "m/p0/Cargo.toml": "[package]\nname = \"p0\"\nversion = \"0.1.0\"\nedition = \"2021\"\ndescription = \"x\"\nlicense = \"MIT\"\n\n[dependencies]\nb = { workspace = true }\n\n[dev-dependencies]\nb = { version = \"1.0\" }\n",
+   "forks/b/Cargo.toml": "[package]\nname = \"b\"\nversion = \"2.0.0\"\nedition = \"2021\"\n",
+   "Cargo.lock": "version = 4\n\n[[package]]\nname = \"b\"\nversion = \"1.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"e\",\n]\n\n[[package]]\nname = \"b\"\nversion = \"2.0.0\"\n\n[[package]]\nname = \"e\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"p0\"\nversion = \"0.1.0\"\ndependencies = [\n \"b 1.1.0\",\n \"b 2.0.0\",\n]\n"
+  }
+ },
+ {
+  "shape": "ws",
+  "changed": "major",
+  "moved": [
+   "m/p0/Cargo.toml",
+   "m/p1/Cargo.toml"
+  ],
+  "read": [
+   "Cargo.toml"
+  ],
+  "files": {
+   "Cargo.toml": "\n[workspace]\nmembers = [\"m/*\"]\n\n[workspace.dependencies]\ng = { version = \"1\" }\nb = { version = \">=1, <3\" }\n\n[patch.crates-io]\ne = { path = \"forks/e\" }\n",
+   "m/p0/Cargo.toml": "[package]\nname = \"p0\"\nversion = \"3.0.0\"\nedition = \"2021\"\n\n[build-dependencies]\np1 = { path = \"../p1\", optional = true }\n\n[features]\nwithopt = [\"p1\"]\n",
+   "forks/e/Cargo.toml": "[package]\nname = \"e\"\nversion = \"1.5.0\"\nedition = \"2021\"\n",
+   "m/p1/Cargo.toml": "[package]\nname = \"p1\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[target.\"cfg(windows)\".dependencies]\nb = { version = \">=1, <3\" }\n\n[dependencies]\nb = { version = \"=1.0.0\" }\n",
+   "Cargo.lock": "version = 4\n\n[[package]]\nname = \"b\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"b\"\nversion = \"2.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"f\",\n]\n\n[[package]]\nname = \"f\"\nversion = \"1.4.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"p0\"\nversion = \"0.1.0\"\ndependencies = [\n \"p1\",\n]\n\n[[package]]\nname = \"p1\"\nversion = \"0.1.0\"\ndependencies = [\n \"b 1.0.0\",\n \"b 2.0.0\",\n]\n\n[[patch.unused]]\nname = \"e\"\nversion = \"1.5.0\"\n"
+  }
+ },
+ {
+  "shape": "ws",
+  "changed": "none",
+  "moved": [],
+  "read": [
+   "Cargo.toml",
+   "m/p0/Cargo.toml"
+  ],
+  "files": {
+   "Cargo.toml": "\n[workspace]\nmembers = [\"m/*\"]\n",
+   "m/p0/Cargo.toml": "[package]\nname = \"p0\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ngitlib = { git = \"https://host.example/gitlib\", tag = \"t1\", optional = true }\n\n[features]\nwithopt = [\"gitlib\"]\n",
+   "Cargo.lock": "version = 4\n\n[[package]]\nname = \"e\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"gitlib\"\nversion = \"0.1.0\"\nsource = \"git+https://host.example/gitlib?tag=t1#982ffa350cc2906d173402388bdb1f3d4990ae56\"\ndependencies = [\n \"e\",\n]\n\n[[package]]\nname = \"p0\"\nversion = \"0.1.0\"\ndependencies = [\n \"gitlib\",\n]\n"
+  }
+ },
+ {
+  "shape": "ws",
+  "changed": "patchadd",
+  "moved": [
+   "Cargo.toml",
+   "m/p0/Cargo.toml"
+  ],
+  "read": [],
+  "files": {
+   "Cargo.toml": "[package]\nname = \"p1\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dev-dependencies]\nb = { version = \"1\" }\n\n[workspace]\nmembers = [\"m/p0\"]\n\n[patch.crates-io]\nb = { git = \"https://host.example/forkb\" }\n",
+   "m/p0/Cargo.toml": "[package]\nname = \"p0\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\np1 = { path = \"../..\", optional = true }\n",
+   "Cargo.lock": "version = 4\n\n[[package]]\nname = \"b\"\nversion = \"1.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"e\",\n]\n\n[[package]]\nname = \"e\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"p0\"\nversion = \"0.1.0\"\ndependencies = [\n \"p1\",\n]\n\n[[package]]\nname = \"p1\"\nversion = \"0.1.0\"\ndependencies = [\n \"b\",\n]\n"
+  }
+ },
+ {
+  "shape": "ws",
+  "changed": "patchrm",
+  "moved": [
+   "m/p0/Cargo.toml"
+  ],
+  "read": [
+   "Cargo.toml",
+   "m/p1/Cargo.toml",
+   "m/p2/Cargo.toml"
+  ],
+  "files": {
+   "Cargo.toml": "\n[workspace]\nmembers = [\"m/p0\", \"m/p1\", \"m/p2\"]\n\n[workspace.dependencies]\nd = { version = \"*\" }\n",
+   "m/p1/Cargo.toml": "[package]\nname = \"p-1\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+   "m/p2/Cargo.toml": "[package]\nname = \"p2\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+   "m/p0/Cargo.toml": "[package]\nname = \"p0\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\na = { version = \"1\" }\np-1 = { path = \"../p1\" }\n",
+   "Cargo.lock": "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"1.3.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"b\",\n \"c\",\n]\n\n[[package]]\nname = \"b\"\nversion = \"1.1.0\"\nsource = \"git+https://host.example/forkb#d05d0f16cae8f0d67cd20f362b34c47d30e42246\"\ndependencies = [\n \"f\",\n]\n\n[[package]]\nname = \"c\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"f\"\nversion = \"1.4.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"p-1\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"p0\"\nversion = \"0.1.0\"\ndependencies = [\n \"a\",\n \"p-1\",\n]\n\n[[package]]\nname = \"p2\"\nversion = \"0.1.0\"\n"
+  }
+ },
+ {
+  "shape": "ws",
+  "changed": "replace",
+  "moved": [
+   "m/p0/Cargo.toml"
+  ],
+  "read": [
+   "Cargo.toml"
+  ],
+  "files": {
+   "forks/b/Cargo.toml": "[package]\nname = \"b\"\nversion = \"1.1.0\"\nedition = \"2021\"\n",
+   "Cargo.toml": "\n[workspace]\nmembers = [\"m/*\"]\n\n[workspace.dependencies]\na = { version = \"=1.2.0\" }\n\n[replace]\n\"b:1.1.0\" = { path = \"forks/b\" }\n",
+   "m/p0/Cargo.toml": "[package]\nname = \"p0\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dev-dependencies]\na = { workspace = true }\n\n[features]\nplain = []\n",
+   "Cargo.lock": "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"1.2.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"b\",\n]\n\n[[package]]\nname = \"b\"\nversion = \"1.1.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"e\",\n]\n\n[[package]]\nname = \"e\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"p0\"\nversion = \"0.1.0\"\ndependencies = [\n \"a\",\n]\n"
+  }
+ },
+ {
+  "shape": "ws",
+  "changed": "rmdep",
+  "moved": [
+   "m/p0/Cargo.toml"
+  ],
+  "read": [
+   "Cargo.toml"
+  ],
+  "files": {
+   "Cargo.toml": "\n[workspace]\nmembers = [\"m/*\"]\n\n[workspace.dependencies]\nf = { version = \"1\" }\n\n[patch.crates-io]\nf = { path = \"forks/f\" }\n",
+   "forks/f/Cargo.toml": "[package]\nname = \"f\"\nversion = \"2.0.0\"\nedition = \"2021\"\n",
+   "m/p0/Cargo.toml": "[package]\nname = \"p0\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n",
+   "Cargo.lock": "version = 4\n\n[[package]]\nname = \"c\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"p0\"\nversion = \"0.1.0\"\ndependencies = [\n \"c\",\n]\n\n[[patch.unused]]\nname = \"f\"\nversion = \"2.0.0\"\n"
+  }
+ },
+ {
+  "shape": "ws",
+  "changed": "ver",
+  "moved": [
+   "m/p0/Cargo.toml",
+   "m/p1/Cargo.toml"
+  ],
+  "read": [
+   "Cargo.toml"
+  ],
+  "files": {
+   "Cargo.toml": "\n[workspace]\nmembers = [\"m/*\"]\n\n[workspace.dependencies]\ng = { version = \"1\" }\nb = { version = \">=1, <3\" }\n\n[patch.crates-io]\ne = { path = \"forks/e\" }\n",
+   "m/p0/Cargo.toml": "[package]\nname = \"p0\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[build-dependencies]\np1 = { path = \"../p1\", optional = true }\n\n[features]\nwithopt = [\"p1\"]\n",
+   "forks/e/Cargo.toml": "[package]\nname = \"e\"\nversion = \"1.5.0\"\nedition = \"2021\"\n",
+   "m/p1/Cargo.toml": "[package]\nname = \"p1\"\nversion = \"0.1.1\"\nedition = \"2021\"\n\n[target.\"cfg(windows)\".dependencies]\nb = { version = \">=1, <3\" }\n\n[dependencies]\nb = { version = \"=1.0.0\" }\n",
+   "Cargo.lock": "version = 4\n\n[[package]]\nname = \"b\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"b\"\nversion = \"2.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"f\",\n]\n\n[[package]]\nname = \"f\"\nversion = \"1.4.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n\n[[package]]\nname = \"p0\"\nversion = \"0.1.0\"\ndependencies = [\n \"p1\",\n]\n\n[[package]]\nname = \"p1\"\nversion = \"0.1.0\"\ndependencies = [\n \"b 1.0.0\",\n \"b 2.0.0\",\n]\n\n[[patch.unused]]\nname = \"e\"\nversion = \"1.5.0\"\n"
+  }
+ }
+]
