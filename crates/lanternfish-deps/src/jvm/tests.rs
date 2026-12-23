@@ -4139,7 +4139,7 @@ fn a_declaration_behind_a_cap_is_noted() {
     let long = format!("dependencies {{\n    {long}\n}}\n");
     assert!(noted("build.gradle", &long, &[]));
     let deep = |n: usize| {
-        let (open, close) = ("x {\n".repeat(n), "}\n".repeat(n));
+        let (open, close) = ("if (x) {\n".repeat(n), "}\n".repeat(n));
         let s = format!("{open}dependencies {{\n    api 'g:a:1'\n}}\n{close}");
         read_for(&[("build.gradle", &s)], "")
     };
@@ -4294,7 +4294,7 @@ fn code_that_may_add_a_dependency_is_noted() {
         // A function of the script with the name of a declaration.
         "def lib(n) { other n }\ndependencies {\n    lib 'g:a:1'\n}\n",
         "ext.lib = { n -> other n }\ndependencies {\n    lib 'g:a:1'\n}\n",
-        // Brackets or quotes without a partner.
+        // Brackets or quotes that do not pair.
         "dependencies {\n    api 'g:a:1'\n}\n)\n",
         "dependencies {\n    api 'g:a:1\n}\n",
         "x(\ndependencies {\n    api 'g:a:1'\n}\n",
@@ -4335,7 +4335,6 @@ fn code_that_may_add_a_dependency_is_noted() {
         "tasks.register('x', JavaExec) { classpath(sourceSets.main.runtimeClasspath) }\n",
         "dependencies {\n    constraints { api('org.ex:left:1') { because 'x' } }\n}\n",
         "dependencies {\n    if (project.hasProperty('x')) {\n        api 'g:a:1'\n    }\n}\n",
-        "dependencies {\n    def v = compute('x')\n    api \"g:a:$v\"\n}\n",
         "def v = '1'\nv = '2'\ndependencies {\n    api \"g:a:$v\"\n}\n",
     ] {
         assert!(!noted("build.gradle", s, &[]), "{s}");
@@ -4418,4 +4417,265 @@ fn code_that_may_add_a_dependency_is_noted() {
         settings("project(':a').buildFileName = 'build.gradle.kts'\n"),
         0
     );
+}
+
+/// What a `dependencies` block does with a function, an operator or a
+/// property that is not known is noted, also where only a value is wanted.
+#[test]
+fn a_block_is_silent_only_on_what_is_understood() {
+    let block = |s: &str| format!("dependencies {{\n    {s}\n}}\n");
+    for s in [
+        "def d = shade(libs.left)",
+        "def v = compute('x')\n    api \"g:a:$v\"",
+        "ext.d = shade(libs.left)",
+        "if (shade(libs.left)) { }",
+        "api \"g:a:${shade(libs.left)}\"",
+        "conf << libs.left",
+        "helper.left = libs.left",
+        "left = libs.left",
+        "addsLeft",
+        "if (x) { } else addsLeft",
+        "xs.each(this.&shade)",
+        "Left.get(libs.left)",
+        "helper.get(delegate)",
+        "ext.shade(libs.left)",
+        "def f = files(shade(libs.left))",
+    ] {
+        assert!(noted("build.gradle", &block(s), &[]), "{s}");
+    }
+    // A function of the script with the name of a harmless one, one that a
+    // version comes from, and one that gets a package.
+    let own = |f: &str, s: &str| format!("def {f}(x) {{ more x }}\n{}", block(s));
+    assert!(noted(
+        "build.gradle",
+        &own("files", "files(libs.left)"),
+        &[]
+    ));
+    let version = own("ver", "api \"g:a:${ver('a')}\"");
+    assert!(!noted("build.gradle", &version, &[]));
+    let package = own("ver", "api \"g:a:${ver('g:b')}\"");
+    assert!(noted("build.gradle", &package, &[]));
+    for s in [
+        "def v = '1'\n    v = '2'\n    api \"g:a:$v\"",
+        "ext.v = '1'\n    ext['w'] = '2'",
+        "def (a, b) = ['1', '2']",
+        "def os = System.getProperty('os.name').toLowerCase()",
+        "def f = file('a.jar').exists()",
+        "if (JavaVersion.current() == JavaVersion.VERSION_1_8) { api 'g:a:1' }",
+        "api('g:a:1') { transitive = false; changing = true }",
+        "['a', 'b'].findAll { it.enabled }.each { api \"g:a:$it\" }",
+        "api(['a', 'b'].collect { it.name })",
+        "attributesSchema { attribute(Usage.USAGE_ATTRIBUTE) }",
+        "registerTransform(Unzip) { from.attribute(X, 'a') }",
+        "return",
+    ] {
+        assert!(!noted("build.gradle", &block(s), &[]), "{s}");
+    }
+    let kotlin = |s: &str| noted("build.gradle.kts", &block(s), &[]);
+    assert!(kotlin("val d = shade(libs.left)"));
+    assert!(kotlin("listOf(1).forEach(::shade)"));
+    assert!(!kotlin(
+        "attribute(Usage::class)\n".trim_start_matches("attribute")
+    ));
+    assert!(!kotlin("registerTransform(Unzip::class) { }"));
+}
+
+/// The jar of the Shadow plugin has a block of the same name, for filters.
+#[test]
+fn the_filter_of_a_fat_jar_is_no_declaration() {
+    for s in [
+        "shadowJar { dependencies { exclude(dependency('g:a:1')) } }\n",
+        "shadowJar {\n    dependencies {\n        include(dependency('g:a:.*'))\n        exclude(project(':b'))\n    }\n}\n",
+        "tasks.named('shadowJar') { dependencies { exclude(dependency('g:a')) } }\n",
+    ] {
+        assert!(!noted("build.gradle", s, &[]), "{s}");
+    }
+    let s = "shadowJar { dependencies { def x = dependency('g:a:1') } }\n";
+    assert!(noted("build.gradle", s, &[]));
+    let s = "dependencies { def x = dependency('g:a:1') }\n";
+    assert!(noted("build.gradle", s, &[]));
+}
+
+/// A test suite has its framework from Gradle: nothing names it, so the
+/// suite is noted. Reading a suite, or setting its tasks, is not.
+#[test]
+fn a_test_suite_with_a_framework_is_noted() {
+    let suite = |s: &str| format!("testing {{ suites {{ test {{ {s} }} }} }}\n");
+    for s in [
+        "useJUnitJupiter('5.10.0')",
+        "useJUnitJupiter()",
+        "useJUnit('4.13')",
+        "useJUnit()",
+        "useSpock()",
+        "useKotlinTest()",
+        "useTestNG('7')",
+        "more(libs.left)",
+        "dependencies { implementation.bundle(libs.bundles.x) }",
+    ] {
+        assert!(noted("build.gradle", &suite(s), &[]), "{s}");
+    }
+    for s in [
+        "dependencies { implementation 'g:a:1' }",
+        "targets { all { testTask.configure { useJUnitPlatform(); shouldRunAfter(x) } } }",
+        "targets.configureEach { testTask { maxHeapSize = '1g' } }",
+        "testType = 'x'",
+        "sources { java { srcDir('x') } }",
+    ] {
+        assert!(!noted("build.gradle", &suite(s), &[]), "{s}");
+    }
+    let rows = read_for(
+        &[(
+            "build.gradle",
+            &suite("dependencies { implementation 'g:a:1' }"),
+        )],
+        "",
+    );
+    assert_eq!(rows, (vec!["g:a".to_string()], false));
+    for s in [
+        "testClassesDirs = testing.suites.test.sources.output.classesDirs\n",
+        "val test = testing.suites.named<JvmTestSuite>(\"test\")\n",
+        "tasks.test { useJUnit() }\n",
+        "tasks.test { useTestNG { suites(\"a.xml\") } }\n",
+        "import org.gradle.testing.base.TestingExtension\n",
+        "tasks.test { useJUnitPlatform() }\n",
+    ] {
+        assert!(!noted("build.gradle.kts", s, &[]), "{s}");
+    }
+}
+
+/// A configuration takes dependencies by a method too; what only sets it up
+/// is not noted.
+#[test]
+fn a_method_of_a_configuration_that_is_not_known_is_noted() {
+    for s in [
+        "configurations.api.fromDependencyCollector(x)\n",
+        "configurations.api.more(libs.left)\n",
+        "configurations { api { more(libs.left) } }\n",
+        "configurations { api.more libs.left }\n",
+        "configurations.all { c -> c.more(libs.left) }\n",
+    ] {
+        assert!(noted("build.gradle", s, &[]), "{s}");
+    }
+    for s in [
+        "configurations { api.extendsFrom(compile); own; other { canBeResolved = false } }\n",
+        "configurations.all { exclude group: 'x'; resolutionStrategy { cacheChangingModulesFor 0, 'seconds' } }\n",
+        "configurations.all { resolutionStrategy.eachDependency { d -> d.useVersion('1') } }\n",
+        "configurations.api { outgoing.artifact(jar) { builtBy(x) } }\n",
+        "configurations.api.files.collect { it.name }.join(':')\n",
+        "configurations.set([project.configurations.api])\n",
+        "configurations.api { attributes { attribute(X, objects.named(Y, 'z')) } }\n",
+        "configurations.matching { it.name == 'x' }.all { it.extendsFrom(y) }\n",
+    ] {
+        assert!(!noted("build.gradle", s, &[]), "{s}");
+    }
+}
+
+/// The rows of a block go to the project that has it. In a function, in a
+/// closure that is kept or on a value that is not known, no project has.
+#[test]
+fn a_block_for_a_project_that_is_not_known_is_noted() {
+    for s in [
+        "def f(p) { p.dependencies { api 'g:a:1' } }; f(project(':svc'))\n",
+        "def f(p) {\n    p.dependencies {\n        api 'g:a:1'\n    }\n}\nf(project(':svc'))\n",
+        "def f = { dependencies { api 'g:a:1' } }\n",
+        "project(':svc').with { dependencies { api 'g:a:1' } }\n",
+        "project(':svc').plugins.withId('x') { dependencies { api 'g:a:1' } }\n",
+        "it.dependencies { api 'g:a:1' }\n",
+        "thing { dependencies { api 'g:a:1' } }\n",
+    ] {
+        assert!(noted("build.gradle", s, &[]), "{s}");
+    }
+    for s in [
+        "project.dependencies { api 'g:a:1' }\n",
+        "subprojects { p -> p.dependencies { api 'g:a:1' } }\n",
+        "subprojects { Project p -> p.dependencies { api 'g:a:1' } }\n",
+        "subprojects { it.dependencies { api 'g:a:1' } }\n",
+        "subprojects { afterEvaluate { dependencies { api 'g:a:1' } } }\n",
+        "project(':svc') { dependencies { api 'g:a:1' } }\n",
+        "project(':svc').dependencies { api 'g:a:1' }\n",
+        "plugins.withId('java') { dependencies { api 'g:a:1' } }\n",
+        "project.plugins.withId('java') { dependencies { api 'g:a:1' } }\n",
+        "buildscript { dependencies { classpath 'g:a:1' } }\n",
+        "kotlin { sourceSets { jvmMain.dependencies { api 'g:a:1' } } }\n",
+        "if (x) { project.with { dependencies { api 'g:a:1' } } }\n",
+    ] {
+        assert!(!noted("build.gradle", s, &[]), "{s}");
+    }
+    // The script of one project adds to another: that one is noted too, and
+    // a third one only when it can be any.
+    let at = |s: &str| -> Vec<String> {
+        let f = [
+            ("settings.gradle", "include 'a', 'svc', 'c'\n"),
+            ("build.gradle", ""),
+            ("a/build.gradle", s),
+            ("svc/build.gradle", ""),
+            ("c/build.gradle", ""),
+        ];
+        let notes = open_notes(&f).into_iter();
+        let mut at: Vec<String> = notes
+            .filter_map(|n| n.split(['/', ' ']).next().map(str::to_string))
+            .collect();
+        at.sort();
+        at
+    };
+    assert_eq!(
+        at("def f(p) { p.dependencies { api 'g:a:1' } }\nf(project(':svc'))\n"),
+        ["a", "svc"]
+    );
+    assert_eq!(
+        at("[project(':svc')].each { it.dependencies.add('api', x) }\n"),
+        ["a", "svc"]
+    );
+    let any = at("rootProject.subprojects { it.dependencies.add('api', x) }\n");
+    assert_eq!(any, ["a", "build.gradle", "c", "svc"]);
+    // Only read there.
+    let read = "dependencies.add('api', x)\ndependsOn(project(':svc').tasks.jar)\n";
+    assert_eq!(at(read), ["a"]);
+    assert_eq!(
+        at("dependencies.add('api', project(':svc'))\nparent.version\n"),
+        ["a"]
+    );
+}
+
+/// The work on the places of a script grows with it, however deep they are
+/// or however long one chain or line is.
+#[test]
+fn the_work_on_the_places_grows_with_the_script() {
+    let steps = |s: &str| {
+        crate::work::steps_of(|| {
+            std::hint::black_box(noted("a/build.gradle", s, &[]));
+        })
+    };
+    let nest = |a: &str, b: &str, n: usize| format!("{}{}", a.repeat(n), b.repeat(n));
+    let forms: [(&str, &dyn Fn(usize) -> String); 8] = [
+        ("closures", &|n| nest("if (x) { ", "}", n)),
+        ("arguments", &|n| nest("f(1, { ", "})", n)),
+        ("projects", &|n| nest("rootProject.each { ", "}", n)),
+        ("chain", &|n| {
+            format!("configurations{}\n", ".all { }.get()".repeat(n))
+        }),
+        ("types", &|n| format!("x{} {{ }}\n", "<a".repeat(n))),
+        ("suites", &|n| {
+            format!("testing {{ suites {{ {} }} }}\n", "test { } ".repeat(n))
+        }),
+        ("template", &|n| {
+            format!("dependencies {{ api \"${{{}}}\" }}\n", "get(".repeat(n))
+        }),
+        ("names", &|n| {
+            format!("dependencies {{ {} }}\n", "def a = b.c; ".repeat(n))
+        }),
+    ];
+    for (what, make) in forms {
+        let (one, two) = (steps(&make(1000)), steps(&make(2000)));
+        assert!(two <= one * 5 / 2, "{what}: {one} {two}");
+    }
+}
+
+/// An `import` ends at a `;`.
+#[test]
+fn code_after_an_import_on_its_line_is_read() {
+    let s = "import a.B; dependencies.add('api', 'g:a:1')\n";
+    assert!(noted("build.gradle", s, &[]));
+    let s = "import org.x.dependencies.DependencyHandler\nimport a.fromDependencyCollector\n";
+    assert!(!noted("build.gradle", s, &[]));
 }

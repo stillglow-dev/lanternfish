@@ -30,6 +30,8 @@ pub(super) enum Target {
 pub(super) struct Reach {
     /// The first line of code that may add a dependency.
     pub(super) adds: Option<u32>,
+    /// The other projects that this can be for.
+    pub(super) others: rule::Others,
     /// `apply from:`, with the line.
     pub(super) applies: Vec<(u32, Target)>,
     /// Every word of it.
@@ -486,8 +488,13 @@ pub(super) fn catalogs(toks: &[Tok], m: &[usize]) -> Vec<(String, String)> {
 
 /// What a script can add beside its rows.
 pub(super) fn of_script(toks: &[Tok], m: &[usize], kotlin: bool, of: rule::Of<'_>) -> Reach {
+    let adds = rule::first_unread(toks, m, kotlin, of);
     Reach {
-        adds: rule::first_unread(toks, m, kotlin, of),
+        adds,
+        others: match adds {
+            Some(_) => rule::others(toks, m, kotlin, of),
+            None => rule::Others::default(),
+        },
         applies: applies(toks, m)
             .into_iter()
             .chain(applies_a_value(toks, m))
