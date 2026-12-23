@@ -7,6 +7,11 @@
 //! `answers::parse`, `Plan::exit_code`, `Plan::host`, the policy strings),
 //! so the same file shows the defects there.
 
+#[path = "../../lanternfish-server/tests/support/ticks.rs"]
+mod ticks;
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -15,6 +20,43 @@ use lanternfish_daemon::sbimport::{self, Answers, Class, ErrorKind, Opts, Plan, 
 use lanternfish_scm::policy::Glob;
 
 const SECRETS: &str = "/etc/lanternfish/secrets";
+
+/// The system allocator, counting the allocations of each thread: the
+/// patterns a `plan()` builds are strings, so a refusal "before the work"
+/// is one with few of them, however fast the machine is.
+struct Counting;
+
+thread_local! {
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn count_allocation() {
+    // Not there any more while the thread ends.
+    let _ = ALLOCATIONS.try_with(|n| n.set(n.get() + 1));
+}
+
+// SAFETY: every call goes to `System` as it came; the count touches no
+// memory of the allocator's (a `const` thread-local without a destructor).
+#[allow(unsafe_code)]
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        count_allocation();
+        // SAFETY: the caller's contract, passed on.
+        unsafe { System.alloc(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        // SAFETY: `p` came from `System` with `l`.
+        unsafe { System.dealloc(p, l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
+        count_allocation();
+        // SAFETY: `p` came from `System` with `l`; `new` as the caller's.
+        unsafe { System.realloc(p, l, new) }
+    }
+}
+
+#[global_allocator]
+static COUNTING: Counting = Counting;
 
 fn run(input: &str, a: &Answers) -> Plan {
     sbimport::plan(input.as_bytes(), a, &Opts::new(SECRETS)).unwrap()
@@ -507,6 +549,38 @@ fn plan_within(input: String, limit: Duration) -> Result<Plan, sbimport::ImportE
         .unwrap_or_else(|_| panic!("plan() did not finish within {limit:?} ({:?})", t.elapsed()))
 }
 
+/// The refusal of an import of `orgs` × `excl` patterns, and that `plan`
+/// built none of them first: it allocates in proportion to the input's
+/// `orgs + excl` strings, a small part of the patterns' number. (One that
+/// went through them all without building any would show in the time.)
+fn refused_unbuilt(input: String, orgs: usize, excl: usize) -> sbimport::ImportError {
+    let (tx, rx) = mpsc::channel();
+    let t = ticks::Ticks::start();
+    std::thread::spawn(move || {
+        let mut a = Answers::default();
+        let c = a.conn("azuredevops", "ado");
+        c.accept_wider_listing = true;
+        let opts = Opts::new(SECRETS);
+        let before = ALLOCATIONS.get();
+        let p = sbimport::plan(input.as_bytes(), &a, &opts);
+        let _ = tx.send((p, ALLOCATIONS.get() - before));
+    });
+    let (p, allocations) = rx.recv_timeout(Duration::from_secs(60)).unwrap();
+    let took = t.elapsed();
+    eprintln!("plan() made {allocations} allocations in {took:?}");
+    let most = 40 * (orgs + excl);
+    assert!(most < orgs * excl / 4, "the limit tells nothing");
+    assert!(
+        allocations < most,
+        "{allocations} allocations before the refusal of {} patterns",
+        orgs * excl
+    );
+    // Far above the refusal's cost (some hundredths of a second), and in
+    // ticks, which a busy machine does not add to.
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    p.unwrap_err()
+}
+
 fn ado_input(orgs: usize, excl: usize) -> String {
     let abc = "{a,b,c,d,e,f,g,h}";
     let o: Vec<String> = (0..orgs).map(|i| format!("\"o{i}\"")).collect();
@@ -524,22 +598,24 @@ fn ado_input(orgs: usize, excl: usize) -> String {
 /// `{a..h}`, which the grammar now refuses, so comma braces here). On Azure
 /// DevOps a brace group is now one `*` (names may hold braces), so 700
 /// organizations make the estimate pass the bound: the import is refused
-/// with a bound error before any translation.
+/// with a bound error before any translation. The message tells that
+/// refusal ("would generate at least") from one made during or after it.
 #[test]
 fn defect_3_overall_cap_refuses_before_the_work() {
     let input = ado_input(700, 300);
-    let t = Instant::now();
-    let e = plan_within(input, Duration::from_secs(10)).unwrap_err();
-    eprintln!("plan() took {:?}", t.elapsed());
-    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    let e = refused_unbuilt(input, 700, 300);
     assert_eq!(e.kind(), ErrorKind::Bound);
+    assert!(e.to_string().contains("would generate at least"), "{e}");
     assert!(e.to_string().contains("policy patterns"), "{e}");
 }
 
 /// Every Azure DevOps exclusion applies to every organisation (`P<i>/x`):
 /// the estimate counts it once per organisation, and the work counts it
 /// again before each pattern's fan-out. 5,000 organisations × 2,000 such
-/// exclusions (10^7 globs) are refused quickly.
+/// exclusions (10^7 globs) are refused before any is built. Only the
+/// estimate says "would generate at least", and with the full product: the
+/// refusal after the work ("would generate more than") reads the same
+/// whether or not the work was cut short, so it does not count here.
 #[test]
 fn defect_3_literal_fan_out_is_counted_in_the_work() {
     let o: Vec<String> = (0..5_000).map(|i| format!("\"o{i}\"")).collect();
@@ -550,11 +626,13 @@ fn defect_3_literal_fan_out_is_counted_in_the_work() {
         o.join(", "),
         e.join(", ")
     );
-    let t = Instant::now();
-    let e = plan_within(input, Duration::from_secs(10)).unwrap_err();
-    eprintln!("plan() took {:?}", t.elapsed());
-    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    let e = refused_unbuilt(input, 5_000, 2_000);
     assert_eq!(e.kind(), ErrorKind::Bound, "{e}");
+    assert!(
+        e.to_string()
+            .contains("would generate at least 10000000 policy patterns"),
+        "{e}"
+    );
 }
 
 /// Wildcard patterns apply to every organisation too (the source's string

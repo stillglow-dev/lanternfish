@@ -423,6 +423,12 @@ struct Pacer<'a> {
 /// this often.
 const STOP_SLICE: Duration = Duration::from_millis(100);
 
+#[cfg(not(test))]
+use std::thread::sleep as pause;
+/// The unit tests count the slices on a clock of their own.
+#[cfg(test)]
+use tests::pause;
+
 impl Pacer<'_> {
     /// Wait `d` (clamped), in slices so `stop` is honoured promptly.
     /// `false` when stopped or when the round's whole allowance is spent;
@@ -438,7 +444,7 @@ impl Pacer<'_> {
                 return false;
             }
             let step = left.min(STOP_SLICE);
-            std::thread::sleep(step);
+            pause(step);
             self.waited += step;
             left -= step;
         }
@@ -866,7 +872,60 @@ pub fn is_ado_config(h: &HostConfig) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::sync::Arc;
+
     use super::*;
+
+    thread_local! {
+        /// What [`Pacer::wait`] has slept, on no real clock.
+        static SLEPT: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+        /// The flag to set once that much has been slept.
+        static STOP_AT: RefCell<Option<(Duration, Arc<AtomicBool>)>> =
+            const { RefCell::new(None) };
+    }
+
+    /// Stands in for the sleep of one slice. The stop comes while the
+    /// slice that reaches its time is being slept.
+    pub(super) fn pause(d: Duration) {
+        SLEPT.set(SLEPT.get() + d);
+        STOP_AT.with_borrow(|s| {
+            if let Some((at, stop)) = s
+                && SLEPT.get() >= *at
+            {
+                stop.store(true, Ordering::SeqCst);
+            }
+        });
+    }
+
+    /// A stop ends a wait within a tenth of a second of the wait's own
+    /// time, whenever it comes; without one the whole wait is slept.
+    #[test]
+    fn a_stop_ends_the_wait_within_a_tenth_of_a_second() {
+        let wait = |stop_ms: Option<u64>| {
+            let stop = Arc::new(AtomicBool::new(false));
+            SLEPT.set(Duration::ZERO);
+            STOP_AT.set(stop_ms.map(|ms| (Duration::from_millis(ms), stop.clone())));
+            let mut pacer = Pacer {
+                charged: 0,
+                waited: Duration::ZERO,
+                stop: &stop,
+            };
+            let done = pacer.wait(Duration::from_secs(60));
+            assert_eq!(pacer.waited, SLEPT.get());
+            (done, SLEPT.get())
+        };
+        for ms in [1, 100, 300, 1_250, 30_010, 59_890] {
+            let (done, slept) = wait(Some(ms));
+            assert!(!done, "stopped at {ms} ms");
+            let late = slept - Duration::from_millis(ms);
+            assert!(
+                late <= Duration::from_millis(100),
+                "slept {late:?} past a stop at {ms} ms"
+            );
+        }
+        assert_eq!(wait(None), (true, Duration::from_secs(60)));
+    }
 
     #[test]
     fn base_urls() {

@@ -287,6 +287,10 @@ pub fn internal_at(site: &'static str, kind: &'static str) -> crate::error::Tool
 }
 
 #[cfg(test)]
+#[path = "../tests/support/ticks.rs"]
+pub(crate) mod ticks;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -452,55 +456,59 @@ mod tests {
     }
 
     /// R67 L5: the admitting path never waits on the sink. With a sink
-    /// that blocks, offering more lines than the queue holds returns at
-    /// once each time; the ones the full queue refused are counted as
+    /// that blocks, many more lines than the queue holds are all offered
+    /// while it is held; the ones the full queue refused are counted as
     /// suppressed in the next line of their `(site, kind)`.
     #[test]
     fn the_admitting_path_never_blocks_on_the_sink() {
+        /// Nearly all of these meet a full queue, so a wait there, however
+        /// it is bounded, adds up: 0.2 ms a line is past [`LIMIT`], and so
+        /// is one wait of two seconds.
+        const LINES: usize = 10_000;
+        /// Far above what offering the lines takes, and counted as the
+        /// machine gives it to this process.
+        const LIMIT: Duration = Duration::from_secs(2);
         let gate = Arc::new(Mutex::new(()));
         let held = gate.lock().unwrap();
-        let seen = Arc::new(Mutex::new(Vec::<Line>::new()));
+        let seen = Arc::new(Mutex::new(Vec::<&'static str>::new()));
         let q = {
             let (gate, seen) = (gate.clone(), seen.clone());
-            Queue::start(
+            Arc::new(Queue::start(
                 2,
                 Arc::new(move |l: &Line| {
                     drop(gate.lock().unwrap());
-                    seen.lock().unwrap().push(l.clone());
+                    seen.lock().unwrap().push(l.site);
                 }),
-            )
+            ))
         };
-        const SITES: [&str; 8] = [
-            "test.block.0",
-            "test.block.1",
-            "test.block.2",
-            "test.block.3",
-            "test.block.4",
-            "test.block.5",
-            "test.block.6",
-            "test.block.7",
-        ];
+        // Each line has its own site, so that the bound admits them all.
+        let sites: Vec<&'static str> = (0..LINES)
+            .map(|i| &*format!("test.block.{i}").leak())
+            .collect();
         let t0 = Instant::now();
-        let started = Instant::now();
-        for site in SITES {
-            deliver(&q, site, Cause::kind("k"), t0);
+        // The sink stays held until every line has been offered.
+        let (offered, all_offered) = mpsc::channel();
+        let ticks = super::ticks::Ticks::start();
+        {
+            let (q, sites) = (q.clone(), sites.clone());
+            std::thread::spawn(move || {
+                for site in sites {
+                    deliver(&q, site, Cause::kind("k"), t0);
+                }
+                let _ = offered.send(());
+            });
         }
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "an admitted line waited on the sink"
-        );
+        while all_offered.recv_timeout(Duration::from_millis(5)).is_err() {
+            assert!(ticks.elapsed() < LIMIT, "admitted lines waited on the sink");
+        }
         drop(held);
         q.flush();
-        let written = seen.lock().unwrap().len();
+        let written: std::collections::HashSet<&str> =
+            seen.lock().unwrap().iter().copied().collect();
         // The thread holds one line in the sink and the queue two more;
         // the rest were refused.
-        assert!((1..=3).contains(&written), "{written}");
-        let refused: Vec<&str> = SITES
-            .into_iter()
-            .filter(|s| !seen.lock().unwrap().iter().any(|l| l.site == *s))
-            .collect();
-        assert_eq!(refused.len(), SITES.len() - written);
-        for site in refused {
+        assert!((1..=3).contains(&written.len()), "{written:?}");
+        for site in sites.into_iter().filter(|s| !written.contains(s)) {
             let l = admit(site, Cause::kind("k"), t0 + INTERVAL).unwrap();
             assert_eq!(l.suppressed, 1, "{site}");
         }

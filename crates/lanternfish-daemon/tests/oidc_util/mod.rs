@@ -122,6 +122,9 @@ pub struct FakeFetch {
     pub calls: AtomicUsize,
     /// Each fetch takes this long (a slow provider).
     pub delay: Mutex<Duration>,
+    /// A fetch does not answer while this is set (a provider the test
+    /// holds back).
+    pub hold: AtomicBool,
 }
 
 impl FakeFetch {
@@ -141,6 +144,9 @@ impl FakeFetch {
 impl JwksFetch for FakeFetch {
     fn fetch(&self) -> Result<Fetched, &'static str> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        while self.hold.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let d = *self.delay.lock().unwrap();
         if !d.is_zero() {
             std::thread::sleep(d);

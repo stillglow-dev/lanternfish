@@ -163,6 +163,18 @@ pub fn serve_rt(
     tweak: impl FnOnce(&mut HttpConfig),
     max_blocking: Option<usize>,
 ) -> Srv {
+    serve_wrapped(core, auth, public, tweak, max_blocking, |app| app)
+}
+
+/// [`serve_rt`] with the finished router passed through `wrap`.
+pub fn serve_wrapped(
+    core: Core,
+    auth: Arc<dyn Authenticator>,
+    public: Option<&str>,
+    tweak: impl FnOnce(&mut HttpConfig),
+    max_blocking: Option<usize>,
+    wrap: impl FnOnce(axum::Router) -> axum::Router,
+) -> Srv {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     l.set_nonblocking(true).unwrap();
     let addr = l.local_addr().unwrap().to_string();
@@ -177,7 +189,7 @@ pub fn serve_rt(
         ..HttpConfig::default()
     };
     tweak(&mut cfg);
-    let app = router(Arc::new(core), auth, &cfg);
+    let app = wrap(router(Arc::new(core), auth, &cfg));
     std::thread::spawn(move || {
         let mut b = tokio::runtime::Builder::new_multi_thread();
         b.worker_threads(2).enable_all();

@@ -2,19 +2,25 @@
 //! §5, §6.2, §6.3; test plan items 6–13 and 28–31), in process on
 //! `127.0.0.1:0` over the fixtures.
 
+#[path = "support/answers.rs"]
+mod answers;
+#[path = "support/ticks.rs"]
+mod ticks;
 #[path = "support/web.rs"]
 mod web;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
+use answers::{Answers, assert_at_once};
 use lanternfish_server::clock::ManualClock;
 use lanternfish_server::principal::{AuthError, Authenticator, Principal};
 use lanternfish_server::visibility::RefSetVisibility;
 use lanternfish_server::web::login::{AuthRequest, CodeFlow, LoginOutcome, TokenRequest};
 use lanternfish_server::web::{CSP, UiConfig};
+use ticks::Ticks;
 use web::*;
 
 fn alice_srv() -> Srv {
@@ -1118,6 +1124,8 @@ struct FakeFlow {
     bound_full: AtomicUsize,
     outcomes: Mutex<Vec<&'static str>>,
     authorize: Mutex<Vec<String>>,
+    /// The server's runtime, known from the first sign-in that ended.
+    runtime: OnceLock<tokio::runtime::Handle>,
 }
 
 impl FakeFlow {
@@ -1131,11 +1139,18 @@ impl FakeFlow {
             bound_full: AtomicUsize::new(0),
             outcomes: Mutex::new(Vec::new()),
             authorize: Mutex::new(Vec::new()),
+            runtime: OnceLock::new(),
         })
     }
     fn hang(&self, on: bool) {
         *self.closed.lock().unwrap() = on;
         self.cv.notify_all();
+    }
+    /// The tasks of the server's runtime that have not ended: one for each
+    /// open connection, and whatever a request left behind.
+    fn tasks(&self) -> usize {
+        let rt = self.runtime.get().expect("no sign-in has ended yet");
+        rt.metrics().num_alive_tasks()
     }
     fn count(&self, outcome: &str) -> usize {
         self.outcomes
@@ -1183,6 +1198,7 @@ impl CodeFlow for FakeFlow {
         })
     }
     fn observe(&self, outcome: LoginOutcome) {
+        self.runtime.get_or_init(tokio::runtime::Handle::current);
         self.outcomes.lock().unwrap().push(outcome.as_str());
     }
     fn exchange_bound_full(&self) {
@@ -1191,10 +1207,11 @@ impl CodeFlow for FakeFlow {
 }
 
 /// A UI in OIDC mode over `flow`, with `exchanges` concurrent code
-/// exchanges and a blocking pool of `blocking` threads.
-fn oidc_srv(flow: &Arc<FakeFlow>, exchanges: usize, blocking: usize) -> Srv {
+/// exchanges and a blocking pool of `blocking` threads; what each answer
+/// took is recorded in `answers`.
+fn oidc_srv(flow: &Arc<FakeFlow>, exchanges: usize, blocking: usize, answers: &Answers) -> Srv {
     let cf: Arc<dyn CodeFlow> = flow.clone();
-    serve_rt(
+    serve_wrapped(
         core(),
         tokens(),
         None,
@@ -1204,6 +1221,7 @@ fn oidc_srv(flow: &Arc<FakeFlow>, exchanges: usize, blocking: usize) -> Srv {
             ui.max_concurrent_exchanges = exchanges;
         },
         Some(blocking),
+        |app| answers.watch(app),
     )
 }
 
@@ -1225,7 +1243,8 @@ fn oidc_start(s: &Srv) -> (String, String) {
 fn hung_code_exchanges_do_not_starve_other_requests() {
     let flow = FakeFlow::new(ALICE);
     // 4 blocking threads, at most 2 of them for code exchanges.
-    let s = oidc_srv(&flow, 2, 4);
+    let answers = Answers::default();
+    let s = oidc_srv(&flow, 2, 4, &answers);
     let (c, st) = oidc_start(&s);
     let r = s.get(&format!("/auth/callback?code=x&state={st}"), Some(&c), &[]);
     assert_eq!(r.status, 303, "{}", r.text());
@@ -1248,26 +1267,50 @@ fn hung_code_exchanges_do_not_starve_other_requests() {
             })
         })
         .collect();
-    let t0 = Instant::now();
+    // Both slots are taken, and the other four callbacks have a moment to be
+    // answered while the two exchanges hang. All limits are counted in
+    // ticks, as the machine gives them to this process.
+    let ticks = Ticks::start();
     while flow.running.load(Ordering::SeqCst) < 2 {
-        assert!(t0.elapsed() < Duration::from_secs(10), "exchanges started");
+        assert!(
+            ticks.elapsed() < Duration::from_secs(10),
+            "exchanges started"
+        );
         std::thread::sleep(Duration::from_millis(5));
     }
-    std::thread::sleep(Duration::from_millis(300));
+    let done = || callbacks.iter().filter(|h| h.is_finished()).count();
+    let ticks = Ticks::start();
+    while done() < 4 && ticks.elapsed() < Duration::from_millis(300) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
 
     // An agent's tool call and a signed-in page, while the exchanges hang.
-    let timed = |f: Box<dyn FnOnce() -> u16 + Send>| {
+    // Each is answered within two seconds; a starved one is not answered at
+    // all.
+    type Call = Arc<dyn Fn() -> u16 + Send + Sync>;
+    let timed = |f: &Call| {
         let (tx, rx) = std::sync::mpsc::channel();
+        let f = f.clone();
+        let t = Ticks::start();
         std::thread::spawn(move || {
-            let t = Instant::now();
-            let st = f();
-            let _ = tx.send((st, t.elapsed()));
+            let _ = tx.send(f());
         });
-        rx.recv_timeout(Duration::from_secs(5))
+        loop {
+            let got = rx.recv_timeout(Duration::from_millis(5));
+            let took = t.elapsed();
+            if took >= Duration::from_secs(2) {
+                return Err(format!("not answered in time: {took:?}"));
+            }
+            match got {
+                Ok(status) => return Ok(status),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
     };
     let (addr, auth) = (s.addr.clone(), format!("Bearer {ALICE}"));
     let api_host = s.host.clone();
-    let api = timed(Box::new(move || {
+    let api_call: Call = Arc::new(move || {
         raw(
             &addr,
             "POST",
@@ -1280,9 +1323,9 @@ fn hung_code_exchanges_do_not_starve_other_requests() {
             br#"{"query": "healthHandler", "refs": ["refs/**"]}"#,
         )
         .status
-    }));
+    });
     let (addr, host, cookie) = (s.addr.clone(), s.host.clone(), session.clone());
-    let page = timed(Box::new(move || {
+    let page_call: Call = Arc::new(move || {
         raw(
             &addr,
             "GET",
@@ -1291,18 +1334,52 @@ fn hung_code_exchanges_do_not_starve_other_requests() {
             b"",
         )
         .status
-    }));
+    });
+    // Nothing else is asked of the server before the first ones: a refusal
+    // may return at once and leave a task that blocks the runtime, and a
+    // request that nobody times would hide that.
+    let mut calls = vec![timed(&api_call), timed(&page_call)];
+    let done_early = done();
+    // Such a task may also block later. So the calls go on until the runtime
+    // has no task but the connections of the two exchanges that hang, and
+    // for a second at least, for what is not a task of the runtime.
+    const HUNG: usize = 2;
+    let ticks = Ticks::start();
+    let mut tasks = flow.tasks();
+    while calls.iter().all(|c| *c == Ok(200))
+        && ticks.elapsed() < Duration::from_secs(20)
+        && (calls.len() < 40 || tasks > HUNG || ticks.elapsed() < Duration::from_secs(1))
+    {
+        calls.extend([timed(&api_call), timed(&page_call)]);
+        // The connection just answered has a moment to end its task.
+        std::thread::sleep(Duration::from_millis(5));
+        tasks = flow.tasks();
+    }
+
+    // Every slot is still held, and each refusal was ready the first time
+    // its future was polled: it waited neither for a slot nor for a timer.
+    // Callbacks refused for want of a pending sign-in are the measure for
+    // one that blocks its thread instead.
+    let refused = answers.take("/auth/callback", 400);
+    for _ in 0..20 {
+        let r = s.get("/auth/callback?code=x&state=none", None, &[]);
+        assert_eq!(r.status, 400, "{}", r.text());
+    }
+    let others = answers.take("/auth/callback", 400);
     let peak = flow.peak.load(Ordering::SeqCst);
-    let done_early = callbacks.iter().filter(|h| h.is_finished()).count();
     flow.hang(false);
-    let api = api.expect("the API call was starved by hung code exchanges");
-    let page = page.expect("the signed-in page was starved by hung code exchanges");
-    assert_eq!(api.0, 200);
-    assert_eq!(page.0, 200);
-    assert!(api.1 < Duration::from_secs(2), "{:?}", api.1);
-    assert!(page.1 < Duration::from_secs(2), "{:?}", page.1);
+    let bad = calls.iter().position(|c| *c != Ok(200));
+    assert!(
+        bad.is_none(),
+        "starved or slowed by hung code exchanges: call {bad:?}, {:?}",
+        calls.last()
+    );
+    assert!(calls.len() >= 40, "only {} calls", calls.len());
+    assert_eq!(tasks, HUNG, "tasks left, with two exchanges hanging");
     assert_eq!(peak, 2, "exchanges at once");
     assert_eq!(done_early, 4, "callbacks past the bound answered at once");
+    assert_eq!(refused.len(), 4);
+    assert_at_once(&refused, &others);
 
     let answers: Vec<Resp> = callbacks.into_iter().map(|h| h.join().unwrap()).collect();
     assert_eq!(answers.iter().filter(|r| r.status == 303).count(), 2);
@@ -1314,6 +1391,7 @@ fn hung_code_exchanges_do_not_starve_other_requests() {
             .all(|r| r.text().contains("Sign-in did not complete"))
     );
     assert_eq!(flow.count("exchange"), 4);
+    assert_eq!(flow.count("no_pending"), 20);
     assert_eq!(flow.bound_full.load(Ordering::SeqCst), 4, "told apart");
     assert_eq!(flow.count("ok"), 3);
     // The permits came back.
