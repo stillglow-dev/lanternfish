@@ -299,6 +299,8 @@ struct Look {
     id: (u64, u64),
     is_file: bool,
     uid: u32,
+    /// How many names it has.
+    names: u64,
     len: u64,
 }
 
@@ -308,6 +310,7 @@ impl From<std::fs::Metadata> for Look {
             id: (m.dev(), m.ino()),
             is_file: m.is_file(),
             uid: m.uid(),
+            names: m.nlink(),
             len: m.len(),
         }
     }
@@ -472,9 +475,29 @@ fn end_mark(held: &Held, dir: &Path) -> Result<()> {
     let tmp = dir.join(MARK_TMP);
     let is_lock = is_at(&held.dir, MARK_TMP_AT, &held.lock);
     if is_lock.with_context(|| format!("reading {}", tmp.display()))? {
-        remove_at(&held.dir, &tmp)?;
+        remove_tmp(&held.dir, &tmp, &held.lock)?;
     }
     Ok(())
+}
+
+/// Remove the name [`MARK_TMP`] in the open directory `d`, which is at `tmp`,
+/// if it still is the open file `f`; whether it was.
+///
+/// No call removes the name of an open file, so between the look and the
+/// removal another file could take the name, and would lose it. No lanternfish
+/// does that: a maker takes this name only when it is free, and gives it up or
+/// takes it from another only with the lock of the file, which the caller
+/// holds. Nobody but this user and root can: the caller has made the directory
+/// private. So it takes another program of this user that moves a file to
+/// just this name in just this moment.
+fn remove_tmp(d: &File, tmp: &Path, f: &File) -> Result<bool> {
+    let what = || format!("removing {}", tmp.display());
+    step("remove", tmp);
+    let is_there = is_at(d, MARK_TMP_AT, f).with_context(what)?;
+    if is_there {
+        unlink_at(d, MARK_TMP_AT, 0).with_context(what)?;
+    }
+    Ok(is_there)
 }
 
 /// [`take`] for a build. Without the mark, `dir` is taken only if there is
@@ -514,7 +537,9 @@ fn take_or_make(dir: &Path, euid: u32, stop: &AtomicBool) -> Result<Held> {
         names.retain(|n| n.to_bytes() != LOST_FOUND.as_bytes());
     }
     let begun = match &names[..] {
-        [n] if n.as_c_str() == MARK_TMP_AT => begun(&d, euid),
+        [n] if n.as_c_str() == MARK_TMP_AT => {
+            begun(&d, euid).with_context(|| format!("reading {}", dir.join(MARK_TMP).display()))?
+        }
         _ => None,
     };
     if let Some(n) = names.first().filter(|_| begun.is_none()) {
@@ -524,21 +549,25 @@ fn take_or_make(dir: &Path, euid: u32, stop: &AtomicBool) -> Result<Held> {
         )));
     }
     let tmp = dir.join(MARK_TMP);
-    // Held by a maker from its start to its end: what is free, a kill left.
     let wait = Wait::new(stop);
-    let own = |f: &File| {
-        hold(f, &tmp, &wait)?;
-        let there = is_at(&d, MARK_TMP_AT, f)?;
-        ensure!(there, "{} was replaced meanwhile", tmp.display());
+    let replaced = || format!("{} was replaced meanwhile", tmp.display());
+    let still = |f: &File| -> Result<()> {
+        ensure!(
+            is_at(&d, MARK_TMP_AT, f).with_context(replaced)?,
+            replaced()
+        );
         Ok(())
     };
+    // Held by a maker from its start to its end: what is free, a kill left.
     if let Some(f) = &begun {
-        own(f)?;
+        hold(f, &tmp, &wait)?;
+        // Its maker may have gone on until now.
+        ensure!(is_begun(f, euid).with_context(replaced)?, replaced());
+        still(f)?;
     }
     private(&d, dir)?;
-    if begun.is_some() {
-        step("remove", &tmp);
-        unlink_at(&d, MARK_TMP_AT, 0).with_context(|| format!("removing {}", tmp.display()))?;
+    if let Some(f) = &begun {
+        ensure!(remove_tmp(&d, &tmp, f)?, replaced());
     }
     step("create", &tmp);
     // A new file or none: whatever is there by now is not written to.
@@ -546,34 +575,52 @@ fn take_or_make(dir: &Path, euid: u32, stop: &AtomicBool) -> Result<Held> {
     let mut f =
         open_at(&d, MARK_TMP_AT, new).with_context(|| format!("creating {}", tmp.display()))?;
     step("lock", &tmp);
-    own(&f)?;
+    // Another maker may have taken it for one that a kill left.
+    // Then it has no name any more, which the look before the link finds.
+    hold(&f, &tmp, &wait)?;
     step("write", &tmp);
     f.write_all(LOCK_MARK)
         .with_context(|| format!("writing {}", tmp.display()))?;
     sync_open(&f, &tmp)?;
     let to = dir.join(LOCK_FILE);
     step("link to", &to);
+    still(&f)?;
+    // As in [`remove_tmp`], a file could take the name just now. It would get
+    // `lock` for a second name, which changes nothing in it, and is told from
+    // the mark by the look below. That name then stays: whose it is by now,
+    // nobody can prove.
+    step("link now", &to);
     let linked = link_at(&d, MARK_TMP_AT, c"lock");
-    step("remove", &tmp);
-    unlink_at(&d, MARK_TMP_AT, 0).with_context(|| format!("removing {}", tmp.display()))?;
-    linked.with_context(|| format!("moving {} into place", to.display()))?;
+    let placed = is_at(&d, c"lock", &f).with_context(|| format!("reading {}", to.display()))?;
+    // If it is another file by now, it stays.
+    remove_tmp(&d, &tmp, &f)?;
+    if !placed {
+        linked.with_context(|| format!("moving {} into place", to.display()))?;
+        bail!("{} is not the file that lanternfish made", to.display());
+    }
     sync_open(&d, dir)?;
     Ok(Held { dir: d, lock: f })
 }
 
-/// [`MARK_TMP`] in the open directory `dir`, if it is what a kill in
-/// [`take_or_make`] leaves: a file of this user, with no other name, that
-/// holds the start of the mark or nothing.
-fn begun(dir: &File, euid: u32) -> Option<File> {
-    let f = open_at(dir, MARK_TMP_AT, libc::O_RDWR | NO_ATIME).ok()?;
-    let max = LOCK_MARK.len() as u64;
-    let mut text = Vec::new();
-    let is_begun = f
-        .metadata()
-        .is_ok_and(|m| m.is_file() && m.uid() == euid && m.nlink() == 1 && m.len() <= max)
-        && (&f).take(max + 1).read_to_end(&mut text).is_ok()
-        && LOCK_MARK.starts_with(&text);
-    is_begun.then_some(f)
+/// [`MARK_TMP`] in the open directory `dir`, if it [`is_begun`]. Nothing else
+/// of that name is opened.
+fn begun(dir: &File, euid: u32) -> std::io::Result<Option<File>> {
+    let open = || open_at(dir, MARK_TMP_AT, libc::O_RDWR | NO_ATIME);
+    let f = open_if(look_at(dir, MARK_TMP_AT), |l| may_be_begun(l, euid), open)?;
+    Ok(match f {
+        Some(f) if is_begun(&f, euid)? => Some(f),
+        _ => None,
+    })
+}
+
+/// Whether `f` is what a kill in [`take_or_make`] leaves: a file of this user,
+/// with no other name, that holds the start of the mark or nothing.
+fn is_begun(f: &File, euid: u32) -> std::io::Result<bool> {
+    Ok(may_be_begun(&f.metadata()?.into(), euid) && LOCK_MARK.starts_with(&start_of(f)?))
+}
+
+fn may_be_begun(l: &Look, euid: u32) -> bool {
+    l.is_file && l.uid == euid && l.names == 1 && l.len <= LOCK_MARK.len() as u64
 }
 
 /// Whether `dir` holds an empty [`LOST_FOUND`] directory of the system's user
@@ -661,6 +708,7 @@ fn look_at(dir: &File, name: &CStr) -> std::io::Result<Look> {
         id: (st.st_dev as u64, st.st_ino as u64),
         is_file: st.st_mode & libc::S_IFMT == libc::S_IFREG,
         uid: st.st_uid,
+        names: st.st_nlink as u64,
         len: st.st_size as u64,
     })
 }
@@ -1718,7 +1766,7 @@ mod tests {
         for (uid, is) in [(euid, true), (euid + 1, false)] {
             let is_marked = marked(&d, uid, libc::O_RDONLY).unwrap();
             assert_eq!(is_marked.is_some(), is);
-            assert_eq!(begun(&d, uid).is_some(), is);
+            assert_eq!(begun(&d, uid).unwrap().is_some(), is);
             let moved = open_removed(&removed_mark(dir), uid).unwrap();
             assert_eq!(moved.is_some(), is);
         }
@@ -1865,7 +1913,7 @@ mod tests {
         let (before, after) = firsts.split_at(locked.unwrap());
         assert!(before.iter().all(|(_, first)| !first), "{firsts:?}");
         assert!(after.iter().all(|(_, first)| *first), "{firsts:?}");
-        assert_eq!((before.len(), after.len()), (3, 5));
+        assert_eq!((before.len(), after.len()), (3, 6));
     }
 
     /// A `lock` that somebody else makes in the meantime is not replaced.
@@ -1979,7 +2027,7 @@ mod tests {
         } {
             n += 1;
         }
-        assert_eq!((n, both), (8, 1));
+        assert_eq!((n, both), (9, 1));
     }
 
     /// `lock` is never there in part: it gets its name when the whole mark
@@ -2003,11 +2051,12 @@ mod tests {
         let n = seen.len();
         let sync_tmp = format!("sync {MARK_TMP}");
         let remove_tmp = format!("remove {MARK_TMP}");
-        assert_eq!(seen[n - 4], (sync_tmp, None, whole()));
-        assert_eq!(seen[n - 3], ("link to lock".into(), None, whole()));
+        assert_eq!(seen[n - 5], (sync_tmp, None, whole()));
+        assert_eq!(seen[n - 4], ("link to lock".into(), None, whole()));
+        assert_eq!(seen[n - 3], ("link now lock".into(), None, whole()));
         assert_eq!(seen[n - 2], (remove_tmp, whole(), whole()));
         assert_eq!(seen[n - 1], ("sync deps".into(), whole(), None));
-        assert!(seen[..n - 4].iter().all(|(_, lock, _)| lock.is_none()));
+        assert!(seen[..n - 5].iter().all(|(_, lock, _)| lock.is_none()));
     }
 
     /// The start of the mark, however long, is what a kill leaves while the
@@ -2700,6 +2749,186 @@ mod tests {
             }
         }
         assert!(short >= 4, "{short}");
+    }
+
+    // ---- the temporary name of the mark
+
+    /// A file of somebody else that takes the temporary name of the mark
+    /// after it was judged is neither removed nor linked, at none of the
+    /// places where the name is used.
+    #[test]
+    fn a_file_that_takes_the_temporary_name_stays() {
+        type Put = fn(&Path, &Path);
+        let puts: [(&str, Put); 5] = [
+            ("a file", |_, p| std::fs::write(p, "theirs").unwrap()),
+            ("the same text", |_, p| {
+                std::fs::write(p, LOCK_MARK).unwrap()
+            }),
+            ("a link", |t, p| std::os::unix::fs::symlink(t, p).unwrap()),
+            ("a hard link", |t, p| std::fs::hard_link(t, p).unwrap()),
+            ("a fifo", |_, p| mkfifo(p)),
+        ];
+        // The removal of what a kill left; the link; the removal after it.
+        for (at, begun, nth) in [
+            ("remove lanternfish-mark.tmp", true, 1),
+            ("link to lock", false, 1),
+            ("remove lanternfish-mark.tmp", false, 1),
+        ] {
+            for (what, put) in puts {
+                let what = format!("{what} at {at}, {begun}");
+                let tmp = tempfile::tempdir().unwrap();
+                let (dir, theirs) = (tmp.path().join("deps"), tmp.path().join("theirs"));
+                std::fs::write(&theirs, "theirs").unwrap();
+                std::fs::create_dir(&dir).unwrap();
+                let p = dir.join(MARK_TMP);
+                if begun {
+                    std::fs::write(&p, &LOCK_MARK[..5]).unwrap();
+                }
+                let (d, tx_at, t) = (dir.clone(), p.clone(), theirs.clone());
+                let (tx, seen) = std::sync::mpsc::channel();
+                let made = ends(&what, move || {
+                    let mut left = nth;
+                    ON_STEP.set(Some(Box::new(move |s| {
+                        if s == at && left > 0 {
+                            left -= 1;
+                            std::fs::rename(&tx_at, t.with_file_name("aside")).unwrap();
+                            put(&t, &tx_at);
+                            tx.send((stamps(&tx_at), stamps(&t))).unwrap();
+                        }
+                    })));
+                    let made = make(&d);
+                    ON_STEP.set(None);
+                    made
+                });
+                let (put, target) = seen.try_recv().expect("exchanged");
+                assert_eq!(stamps(&p), put, "{what}");
+                assert_eq!(stamps(&theirs), target, "{what}");
+                // Only a lock that has its name already is a success.
+                let linked = at.starts_with("remove") && !begun;
+                assert_eq!(made.is_ok(), linked, "{what}: {made:?}");
+                assert_eq!(dir.join(LOCK_FILE).exists(), linked, "{what}");
+            }
+        }
+    }
+
+    /// The moment between the last look and the link cannot be closed: a file
+    /// that takes the name just then gets a second name and nothing else, and
+    /// it is not taken for the mark, not even with its text.
+    #[test]
+    fn a_file_linked_by_mistake_is_not_the_lock() {
+        for text in [&b"theirs"[..], LOCK_MARK] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("deps");
+            let p = dir.join(MARK_TMP);
+            let (at, aside) = (p.clone(), tmp.path().join("aside"));
+            ON_STEP.set(Some(Box::new(move |s| {
+                if s == "link now lock" {
+                    std::fs::rename(&at, &aside).unwrap();
+                    std::fs::write(&at, text).unwrap();
+                }
+            })));
+            let made = make(&dir).map(drop);
+            ON_STEP.set(None);
+            let e = format!("{:#}", made.expect_err("not the program's"));
+            assert!(e.contains("deps/lock"), "{e}");
+            assert_eq!(std::fs::read(&p).unwrap(), text);
+            assert_eq!(std::fs::read(dir.join(LOCK_FILE)).unwrap(), text);
+        }
+    }
+
+    /// Looking at what has the temporary name opens nothing but a file: a
+    /// writer that waits for a reader of a FIFO goes on waiting.
+    #[test]
+    fn a_fifo_in_the_place_of_the_temporary_mark_is_not_opened() {
+        for locked in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("deps");
+            std::fs::create_dir(&dir).unwrap();
+            if locked {
+                mark(&dir);
+            }
+            let p = dir.join(MARK_TMP);
+            mkfifo(&p);
+            let (tx, opened) = std::sync::mpsc::channel();
+            let to = p.clone();
+            std::thread::spawn(move || {
+                let _w = File::options().write(true).open(to).unwrap();
+                tx.send(()).unwrap();
+            });
+            // Long enough for the writer to wait; if it is not, less is seen.
+            std::thread::sleep(Duration::from_millis(100));
+            let d = dir.clone();
+            assert_eq!(ends("a build", move || make(&d).is_ok()), locked);
+            let woken = opened.recv_timeout(Duration::from_millis(100));
+            assert!(woken.is_err(), "the FIFO was opened");
+            // The writer goes.
+            let _r = File::open(&p).unwrap();
+            opened.recv_timeout(Duration::from_secs(60)).unwrap();
+        }
+    }
+
+    /// What was judged before a wait is judged again after it: a file that
+    /// changed meanwhile, or another one under the name, stays, and a directory
+    /// without the mark is not touched.
+    #[test]
+    fn a_temporary_mark_that_changes_while_it_is_waited_for_stays() {
+        for locked in [false] {
+            for other_file in [false, true] {
+                let what = format!("beside the lock: {locked}, another file: {other_file}");
+                let tmp = tempfile::tempdir().unwrap();
+                let dir = tmp.path().join("deps");
+                std::fs::create_dir(&dir).unwrap();
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+                if locked {
+                    mark(&dir);
+                }
+                let p = dir.join(MARK_TMP);
+                std::fs::write(&p, "").unwrap();
+                let mut maker = Some(File::open(&p).unwrap());
+                maker.as_ref().unwrap().try_lock().unwrap();
+                let (at, aside) = (p.clone(), tmp.path().join("aside"));
+                ON_STEP.set(Some(Box::new(move |s| {
+                    if s == format!("wait for {MARK_TMP}") && maker.is_some() {
+                        if other_file {
+                            std::fs::rename(&at, &aside).unwrap();
+                        }
+                        std::fs::write(&at, "theirs").unwrap();
+                        maker = None;
+                    }
+                })));
+                let made = make(&dir).map(drop);
+                ON_STEP.set(None);
+                assert_eq!(made.is_ok(), locked, "{what}: {made:?}");
+                assert_eq!(std::fs::read(&p).unwrap(), b"theirs", "{what}");
+                let mode = std::fs::metadata(&dir).unwrap().mode() & 0o777;
+                assert_eq!(mode, if locked { 0o700 } else { 0o755 }, "{what}");
+            }
+        }
+    }
+
+    /// What takes a name after the look is opened without waiting for anybody.
+    #[test]
+    fn to_open_a_fifo_does_not_wait() {
+        let tmp = tempfile::tempdir().unwrap();
+        mkfifo(&tmp.path().join("fifo"));
+        let dir = open_dir(tmp.path()).unwrap();
+        let opened = ends("a FIFO", move || open_at(&dir, c"fifo", libc::O_RDONLY));
+        assert!(opened.is_ok());
+    }
+
+    /// What is opened is judged too, not only what was there before.
+    #[test]
+    fn a_file_that_comes_between_the_look_and_the_opening_is_judged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [ours, theirs] = ["ours", "theirs"].map(|n| tmp.path().join(n));
+        std::fs::write(&ours, "").unwrap();
+        std::fs::write(&theirs, "theirs").unwrap();
+        let opened = |then: &Path| {
+            let look = std::fs::symlink_metadata(&ours).map(Look::from);
+            open_if(look, |l| l.len == 0, || File::open(then)).unwrap()
+        };
+        assert!(opened(&ours).is_some());
+        assert!(opened(&theirs).is_none());
     }
 
     // ---- what the review planted
