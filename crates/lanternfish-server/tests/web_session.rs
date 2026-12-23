@@ -2,6 +2,10 @@
 //! §5, §6.2, §6.3; test plan items 6–13 and 28–31), in process on
 //! `127.0.0.1:0` over the fixtures.
 
+#[path = "support/answers.rs"]
+mod answers;
+#[path = "support/ticks.rs"]
+mod ticks;
 #[path = "support/web.rs"]
 mod web;
 
@@ -10,11 +14,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use answers::{Answers, assert_at_once};
 use lanternfish_server::clock::ManualClock;
 use lanternfish_server::principal::{AuthError, Authenticator, Principal};
 use lanternfish_server::visibility::RefSetVisibility;
 use lanternfish_server::web::login::{AuthRequest, CodeFlow, LoginOutcome, TokenRequest};
 use lanternfish_server::web::{CSP, UiConfig};
+use ticks::Ticks;
 use web::*;
 
 fn alice_srv() -> Srv {
@@ -1191,10 +1197,11 @@ impl CodeFlow for FakeFlow {
 }
 
 /// A UI in OIDC mode over `flow`, with `exchanges` concurrent code
-/// exchanges and a blocking pool of `blocking` threads.
-fn oidc_srv(flow: &Arc<FakeFlow>, exchanges: usize, blocking: usize) -> Srv {
+/// exchanges and a blocking pool of `blocking` threads; what each answer
+/// took is recorded in `answers`.
+fn oidc_srv(flow: &Arc<FakeFlow>, exchanges: usize, blocking: usize, answers: &Answers) -> Srv {
     let cf: Arc<dyn CodeFlow> = flow.clone();
-    serve_rt(
+    serve_wrapped(
         core(),
         tokens(),
         None,
@@ -1204,6 +1211,7 @@ fn oidc_srv(flow: &Arc<FakeFlow>, exchanges: usize, blocking: usize) -> Srv {
             ui.max_concurrent_exchanges = exchanges;
         },
         Some(blocking),
+        |app| answers.watch(app),
     )
 }
 
@@ -1225,7 +1233,8 @@ fn oidc_start(s: &Srv) -> (String, String) {
 fn hung_code_exchanges_do_not_starve_other_requests() {
     let flow = FakeFlow::new(ALICE);
     // 4 blocking threads, at most 2 of them for code exchanges.
-    let s = oidc_srv(&flow, 2, 4);
+    let answers = Answers::default();
+    let s = oidc_srv(&flow, 2, 4, &answers);
     let (c, st) = oidc_start(&s);
     let r = s.get(&format!("/auth/callback?code=x&state={st}"), Some(&c), &[]);
     assert_eq!(r.status, 303, "{}", r.text());
@@ -1249,7 +1258,8 @@ fn hung_code_exchanges_do_not_starve_other_requests() {
         })
         .collect();
     // Both slots are taken and the other four callbacks are answered,
-    // while the two exchanges hang. The minute only ends a hang.
+    // while the two exchanges hang. The minute only ends a hang: that the
+    // four did not wait for a slot first is asserted below.
     let t0 = Instant::now();
     while flow.running.load(Ordering::SeqCst) < 2
         || callbacks.iter().filter(|h| h.is_finished()).count() < 4
@@ -1260,15 +1270,33 @@ fn hung_code_exchanges_do_not_starve_other_requests() {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
+    // Every slot is still held, and each refusal was ready the first time
+    // its future was polled: it waited neither for a slot nor for a timer.
+    // Callbacks refused for want of a pending sign-in, made right after, are
+    // the measure for one that blocks its thread instead.
+    let refused = answers.take("/auth/callback", 400);
+    assert_eq!(refused.len(), 4);
+    for _ in 0..20 {
+        let r = s.get("/auth/callback?code=x&state=none", None, &[]);
+        assert_eq!(r.status, 400, "{}", r.text());
+    }
+    assert_at_once(&refused, &answers.take("/auth/callback", 400));
 
     // An agent's tool call and a signed-in page, while the exchanges hang.
-    // Each many times over: a starved request is not answered at all, and
-    // one that is only slowed adds up (1.5 s each is past the limit, which
-    // is far above what the twenty take together).
+    // Each many times over, and each answered within two seconds that the
+    // machine gave this process; a starved request is not answered at all.
     let timed = |f: Box<dyn Fn() -> u16 + Send>| {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let all: Vec<u16> = (0..20).map(|_| f()).collect();
+            let all: Vec<u16> = (0..20)
+                .map(|_| {
+                    let t = Ticks::start();
+                    let status = f();
+                    let took = t.elapsed();
+                    assert!(took < Duration::from_secs(2), "slowed: {took:?}");
+                    status
+                })
+                .collect();
             let _ = tx.send(all);
         });
         rx.recv_timeout(Duration::from_secs(30))
@@ -1320,6 +1348,7 @@ fn hung_code_exchanges_do_not_starve_other_requests() {
             .all(|r| r.text().contains("Sign-in did not complete"))
     );
     assert_eq!(flow.count("exchange"), 4);
+    assert_eq!(flow.count("no_pending"), 20);
     assert_eq!(flow.bound_full.load(Ordering::SeqCst), 4, "told apart");
     assert_eq!(flow.count("ok"), 3);
     // The permits came back.

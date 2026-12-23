@@ -127,19 +127,42 @@ async fn start_router(l: Limits, tls: Option<Arc<rustls::ServerConfig>>, app: Ro
     }
 }
 
-/// Read until EOF, error or `within`; `(bytes, closed)`.
-async fn read_all<S: AsyncRead + Unpin>(s: &mut S, within: Duration) -> (Vec<u8>, bool) {
-    let mut out = Vec::new();
-    let deadline = tokio::time::Instant::now() + within;
-    let mut buf = [0u8; 4096];
-    loop {
-        match tokio::time::timeout_at(deadline, s.read(&mut buf)).await {
-            Ok(Ok(0)) | Ok(Err(_)) => return (out, true),
-            Ok(Ok(n)) => out.extend_from_slice(&buf[..n]),
-            Err(_) => return (out, false),
-        }
+/// `d`, counted in short sleeps of the runtime that also runs the server:
+/// while the machine does not run it, the count stands still too. So a
+/// limit can be close to the timeout it checks, and a late one shows.
+async fn ticks(d: Duration) {
+    const TICK: Duration = Duration::from_millis(20);
+    for _ in 0..d.as_millis() / TICK.as_millis() {
+        tokio::time::sleep(TICK).await;
     }
 }
+
+/// `f`, if it is done within `d` as [`ticks`] counts it.
+async fn within<F: Future>(d: Duration, f: F) -> Option<F::Output> {
+    tokio::select! {
+        biased;
+        r = f => Some(r),
+        () = ticks(d) => None,
+    }
+}
+
+/// Read until EOF, error or `limit` (as [`ticks`] counts it);
+/// `(bytes, closed)`.
+async fn read_all<S: AsyncRead + Unpin>(s: &mut S, limit: Duration) -> (Vec<u8>, bool) {
+    let mut out = Vec::new();
+    let closed = within(limit, async {
+        let mut buf = [0u8; 4096];
+        while let Ok(n @ 1..) = s.read(&mut buf).await {
+            out.extend_from_slice(&buf[..n]);
+        }
+    })
+    .await
+    .is_some();
+    (out, closed)
+}
+
+/// How late after its timeout a close may come, as [`ticks`] counts it.
+const LATE: Duration = Duration::from_millis(2_500);
 
 fn get_req(path: &str, close: bool) -> Vec<u8> {
     format!(
@@ -269,8 +292,8 @@ async fn bodies_over_the_limit_are_refused() {
 async fn idle_keep_alive_is_closed_but_a_request_in_flight_is_not() {
     // The header-read timeout (and the connection age, 60 s) lie past every
     // wait below: only the idle timeout can close the connection in time.
-    // The wait for that is ten times the idle timeout, so one that is many
-    // times too long shows as well as none at all.
+    // The wait for that ends soon after the idle timeout, so one that
+    // comes late shows as well as none at all.
     const IDLE: Duration = Duration::from_secs(2);
     let l = limits(16, 120_000, 30_000, IDLE.as_millis() as u64);
     let srv = start(l, None, St::default()).await;
@@ -279,13 +302,13 @@ async fn idle_keep_alive_is_closed_but_a_request_in_flight_is_not() {
     const { assert!(PAUSE.as_secs() >= 2 * IDLE.as_secs()) };
     c.write_all(&get_req("/pause", false)).await.unwrap();
     let mut buf = vec![0u8; 4096];
-    let n = tokio::time::timeout(Duration::from_secs(30), c.read(&mut buf))
+    let n = within(PAUSE + LATE, c.read(&mut buf))
         .await
         .unwrap()
         .unwrap();
     assert_eq!(status(&buf[..n]), Some(200));
     // Then idle on the kept-alive connection: closed by the idle timeout.
-    let (_, closed) = read_all(&mut c, 10 * IDLE).await;
+    let (_, closed) = read_all(&mut c, IDLE + LATE).await;
     assert!(closed, "idle keep-alive connection stayed open");
     srv.stop().await;
 }
@@ -315,8 +338,9 @@ async fn https_handshake_query_and_plaintext_refusal() {
     let server = tls::server_config(&tls_cfg(&p, false)).unwrap();
     // The request and idle timeouts lie past every wait below: only the
     // header-read timeout can end a stalled handshake in time.
+    const HEADER: Duration = Duration::from_secs(5);
     let srv = start(
-        limits(16, 5_000, 120_000, 120_000),
+        limits(16, HEADER.as_millis() as u64, 120_000, 120_000),
         Some(server),
         St::default(),
     )
@@ -342,13 +366,13 @@ async fn https_handshake_query_and_plaintext_refusal() {
     // Plaintext HTTP to the TLS port: never a 200.
     let mut c = TcpStream::connect(srv.addr).await.unwrap();
     c.write_all(&get_req("/fast", true)).await.unwrap();
-    let (got, closed) = read_all(&mut c, Duration::from_secs(30)).await;
+    let (got, closed) = read_all(&mut c, Duration::from_secs(4)).await;
     assert!(closed);
     assert!(!String::from_utf8_lossy(&got).contains(" 200"), "{got:?}");
 
     // A stalled handshake is closed by the header-read timeout.
     let mut c = TcpStream::connect(srv.addr).await.unwrap();
-    let (_, closed) = read_all(&mut c, Duration::from_secs(30)).await;
+    let (_, closed) = read_all(&mut c, HEADER + LATE).await;
     assert!(closed, "a stalled handshake stayed open");
     srv.stop().await;
 }
@@ -478,18 +502,20 @@ async fn a_kept_alive_connection_waits_at_most_the_header_read_timeout() {
     // header-read timeout.
     // The idle timeout (and the connection age, 60 s) lie past every wait
     // below: only the header-read timeout can close the connection in time.
-    let srv = start(limits(16, 2_000, 5_000, 120_000), None, St::default()).await;
+    const HEADER: Duration = Duration::from_secs(2);
+    let l = limits(16, HEADER.as_millis() as u64, 5_000, 120_000);
+    let srv = start(l, None, St::default()).await;
     let mut c = TcpStream::connect(srv.addr).await.unwrap();
     c.write_all(&get_req("/fast", false)).await.unwrap();
     let mut buf = vec![0u8; 4096];
-    let n = tokio::time::timeout(Duration::from_secs(30), c.read(&mut buf))
+    let n = within(Duration::from_secs(5), c.read(&mut buf))
         .await
         .unwrap()
         .unwrap();
     assert_eq!(status(&buf[..n]), Some(200));
-    // Under hyper's own default (30 s), so a configured timeout that is not
-    // applied shows too.
-    let (_, closed) = read_all(&mut c, Duration::from_secs(20)).await;
+    // Far under hyper's own default (30 s), so a configured timeout that is
+    // not applied shows too.
+    let (_, closed) = read_all(&mut c, HEADER + LATE).await;
     assert!(closed, "the kept-alive connection stayed open");
     srv.stop().await;
 }

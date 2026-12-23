@@ -287,6 +287,10 @@ pub fn internal_at(site: &'static str, kind: &'static str) -> crate::error::Tool
 }
 
 #[cfg(test)]
+#[path = "../tests/support/ticks.rs"]
+mod ticks;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -458,10 +462,12 @@ mod tests {
     #[test]
     fn the_admitting_path_never_blocks_on_the_sink() {
         /// Nearly all of these meet a full queue, so a wait there, however
-        /// it is bounded, adds up: 3 ms a line is past [`LIMIT`].
+        /// it is bounded, adds up: 0.2 ms a line is past [`LIMIT`], and so
+        /// is one wait of two seconds.
         const LINES: usize = 10_000;
-        /// Far above what offering the lines takes (well under a second).
-        const LIMIT: Duration = Duration::from_secs(30);
+        /// Far above what offering the lines takes, and counted as the
+        /// machine gives it to this process.
+        const LIMIT: Duration = Duration::from_secs(2);
         let gate = Arc::new(Mutex::new(()));
         let held = gate.lock().unwrap();
         let seen = Arc::new(Mutex::new(Vec::<&'static str>::new()));
@@ -482,6 +488,7 @@ mod tests {
         let t0 = Instant::now();
         // The sink stays held until every line has been offered.
         let (offered, all_offered) = mpsc::channel();
+        let ticks = super::ticks::Ticks::start();
         {
             let (q, sites) = (q.clone(), sites.clone());
             std::thread::spawn(move || {
@@ -491,9 +498,9 @@ mod tests {
                 let _ = offered.send(());
             });
         }
-        all_offered
-            .recv_timeout(LIMIT)
-            .expect("admitted lines waited on the sink");
+        while all_offered.recv_timeout(Duration::from_millis(5)).is_err() {
+            assert!(ticks.elapsed() < LIMIT, "admitted lines waited on the sink");
+        }
         drop(held);
         q.flush();
         let written: std::collections::HashSet<&str> =

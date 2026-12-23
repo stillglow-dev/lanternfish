@@ -27,6 +27,8 @@ use lanternfish_scm::store::{RepoState, Store};
 
 mod enrolled_link;
 mod rename_stand;
+#[path = "../../lanternfish-server/tests/support/ticks.rs"]
+mod ticks;
 
 const P: &str = "00000000-0000-0000-0001-000000000001";
 const P2: &str = "00000000-0000-0000-0001-000000000002";
@@ -881,7 +883,7 @@ fn stop_during_a_throttle_pause_returns_promptly_and_keeps_grants() {
             }
             std::thread::sleep(std::time::Duration::from_millis(300));
             stop.store(true, Ordering::SeqCst);
-            std::time::Instant::now()
+            ticks::Ticks::start()
         });
         rig.round_with(&stop);
         stopper.join().unwrap()
@@ -889,10 +891,11 @@ fn stop_during_a_throttle_pause_returns_promptly_and_keeps_grants() {
     // A round that looks at the flag every 100 ms ends at once; one that
     // ignores it sleeps out the pause (`Retry-After`, clamped to 60 s), and
     // one that looks seldom sleeps on for most of its interval. The limit is
-    // fifty times the interval.
+    // twenty times the interval, counted as the machine gives it to this
+    // process; `ado.rs`'s own test pins the interval without a clock.
     let took = stopped_at.elapsed();
     assert!(
-        took < std::time::Duration::from_secs(5),
+        took < std::time::Duration::from_secs(2),
         "round ignored the stop flag for {took:?}"
     );
     // One blocked call, then the pause; no second attempt after the stop.

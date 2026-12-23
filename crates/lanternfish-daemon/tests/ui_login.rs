@@ -21,8 +21,12 @@
 //! - **34** `form-action` lists the authorization endpoint's origin only;
 //!   a signed-out GET form submission ends in a 303 to the provider.
 
+#[path = "../../lanternfish-server/tests/support/answers.rs"]
+mod answers;
 #[path = "../../lanternfish-server/tests/support/fixture_dir.rs"]
 mod fixture_dirs;
+#[path = "../../lanternfish-server/tests/support/ticks.rs"]
+mod ticks;
 
 mod common;
 mod oidc_util;
@@ -35,6 +39,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use answers::{Answers, assert_at_once};
 use lanternfish_core::{Engine, fixtures};
 use lanternfish_daemon::config::Config;
 use lanternfish_daemon::oidc::jwks::{CacheConfig, DiscoveryCell, HttpFetch, JwksCache, JwksFetch};
@@ -51,6 +56,7 @@ use lanternfish_server::web::login::s256;
 use lanternfish_server::web::url::{decode_query, encode_component};
 use oidc_util::{FakeFetch, RSA_A, RSA_B, Signer, TlsServer, jwks};
 use serde_json::{Value, json};
+use ticks::Ticks;
 
 const T0: u64 = 1_800_000_000;
 const PUBLIC: &str = "https://lf.example.test";
@@ -420,6 +426,7 @@ struct H {
     cache: Arc<JwksCache>,
     auth: Arc<OidcAuthenticator>,
     watched: Arc<Watched>,
+    answers: Answers,
     flow: Arc<CodeFlow>,
     addr: String,
     _dir: tempfile::TempDir,
@@ -598,7 +605,8 @@ fn harness_full(mode: Mode, exchanges: usize, extra: &str, scopes: &str) -> H {
         release: AtomicBool::new(false),
         at_wait: AtomicBool::new(false),
     });
-    let app = router(core(clock.clone()), watched.clone(), &http);
+    let answers = Answers::default();
+    let app = answers.watch(router(core(clock.clone()), watched.clone(), &http));
     let addr = serve(app);
     H {
         srv,
@@ -609,6 +617,7 @@ fn harness_full(mode: Mode, exchanges: usize, extra: &str, scopes: &str) -> H {
         cache,
         auth,
         watched,
+        answers,
         flow,
         addr,
         _dir: dir,
@@ -1536,7 +1545,10 @@ fn unknown_kids_cause_one_refetch_per_interval() {
                           "token_type": "Bearer"}));
     let (c, q, _) = h.start("/search");
     h.watched.hold_until_asked();
+    let t = Ticks::start();
     let r = h.callback(Some(&c), &format!("code=c-x&state={}", param(&q, "state")));
+    let took = t.elapsed();
+    assert!(took < KEY_REFETCH_WAIT + Duration::from_secs(1), "{took:?}");
     assert_eq!(r.status, 400, "{}", r.body);
     assert!(r.cookie(SESSION).is_none());
     assert_eq!(h.watched.waits(), 1, "waited for the refetch");
@@ -1546,6 +1558,8 @@ fn unknown_kids_cause_one_refetch_per_interval() {
 
     // A flood of random kids within the interval: no further fetch, and
     // each refusal is immediate (nothing pending to wait for).
+    h.answers.take("", 0);
+    let t = Ticks::start();
     let addr = h.addr.clone();
     let iss = h.iss.clone();
     let now = h.now();
@@ -1563,8 +1577,22 @@ fn unknown_kids_cause_one_refetch_per_interval() {
     for f in flood {
         assert_eq!(f.join().unwrap(), 401);
     }
-    // No refusal of the flood waited, so none could hold up the sign-in.
+    let valid = t.elapsed();
+    // No refusal of the flood waited, for the keys or for anything else, so
+    // none could hold up the sign-in. The measure for one that blocks its
+    // thread is the refusal of a known key's forged signature.
     assert_eq!(h.watched.waits(), 1, "a refusal of the flood waited");
+    let unknown = h.answers.take("/v1/tools/search_code", 401);
+    assert_eq!(unknown.len(), 40);
+    let forged = Signer::rsa(RSA_B, "k1").token(&h.claims("alice"));
+    for _ in 0..20 {
+        assert_eq!(tool_call(&h.addr, &forged), 401);
+    }
+    assert_at_once(&unknown, &h.answers.take("/v1/tools/search_code", 401));
+    assert!(
+        valid < Duration::from_secs(2),
+        "flood and sign-in: {valid:?}"
+    );
     assert_alice(&h.search(&s));
     assert_eq!(
         h.fetch.calls(),
@@ -1610,7 +1638,10 @@ fn a_failed_refetch_gives_the_same_refusal() {
                           "token_type": "Bearer"}));
     let (c, q, _) = h.start("/search");
     h.watched.hold_until_asked();
+    let t = Ticks::start();
     let r = h.callback(Some(&c), &format!("code=c-f&state={}", param(&q, "state")));
+    let took = t.elapsed();
+    assert!(took < KEY_REFETCH_WAIT, "{took:?}");
     assert_eq!(r.status, 400, "{}", r.body);
     assert!(r.cookie(SESSION).is_none());
     assert_eq!(h.watched.waits(), 1, "waited for the refetch");
@@ -1619,8 +1650,11 @@ fn a_failed_refetch_gives_the_same_refusal() {
     assert!(h.flow.counters.snapshot().contains(&("token_refused", 1)));
     // The same token as an agent: 401, at once (the interval has not
     // passed, nothing is pending).
+    h.answers.take("", 0);
     assert_eq!(tool_call(&h.addr, &k2.token(&h.claims("alice"))), 401);
     assert_eq!(h.watched.waits(), 1, "waited with nothing pending");
+    let refused = h.answers.take("/v1/tools/search_code", 401);
+    assert!(!refused[0].waited, "waited for something else");
     assert_eq!(h.fetch.calls(), before + 1);
 }
 
@@ -1670,16 +1704,19 @@ fn a_slow_refetch_is_waited_for_bounded_and_holds_no_exchange_slot() {
     let s = h.sign_in(&h.token("alice"));
     assert_alice(&h.search(&s));
     assert!(!slow.is_finished(), "answered before its wait");
-    let t = Instant::now();
+    let (t, ticks) = (Instant::now(), Ticks::start());
     h.watched.at_wait.store(false, Ordering::SeqCst);
     let r = slow.join().unwrap();
-    let took = t.elapsed();
+    let (took, counted) = (t.elapsed(), ticks.elapsed());
     assert_eq!(r.status, 400, "{}", r.body);
     assert!(r.cookie(SESSION).is_none());
     // The answer came with the fetch still held: the wait ran out its own
-    // bound. (A wait with no bound would fail `req`'s read timeout. The
-    // length of the bound is pinned by `principal.rs`'s own test.)
+    // bound, and nothing much came after it.
     assert!(took >= KEY_REFETCH_WAIT, "{took:?}");
+    assert!(
+        counted < KEY_REFETCH_WAIT + Duration::from_millis(1500),
+        "{counted:?}"
+    );
     assert_eq!(h.watched.again(), 0);
 }
 
