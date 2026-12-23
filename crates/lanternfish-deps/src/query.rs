@@ -3277,6 +3277,7 @@ mod tests {
             let output = GitlinkParser.parse(&ParseInput {
                 snapshot: &snapshot,
                 files: &files,
+                unread: &[],
                 gitlinks: &gitlinks,
                 superproject_url: url,
                 limits: &Limits::DEFAULT,

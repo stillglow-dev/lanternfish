@@ -836,6 +836,7 @@ mod tests {
             ],
             diagnostics: vec![],
             dev_dependency: vec![],
+            locks: vec![],
         };
         let lib_repo = ParseOutput {
             modules: vec![module(Ecosystem::Npm, "package.json", ModuleRole::Primary)],

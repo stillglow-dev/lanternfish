@@ -69,6 +69,7 @@ fn graph(repos: &[RepoSpec<'_>]) -> Connection {
         let output = parser.parse(&ParseInput {
             snapshot: &s,
             files: &fs,
+            unread: &[],
             gitlinks: &[],
             superproject_url: "",
             limits: &limits,
