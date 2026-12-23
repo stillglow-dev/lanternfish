@@ -887,3 +887,29 @@ fn cycles_are_legal() {
     ]));
     assert_eq!((g.edges.len(), reasons(&g)), (4, READ));
 }
+
+/// A lockfile that a package brings decides on the packages below it, and on
+/// no others: not on itself, and not on what a folder in it has installed.
+#[test]
+fn only_packages_below_a_lockfile_are_locked_by_it() {
+    let mut places = Places::new();
+    let mut at = |path| places.add(path).expect("a path").0;
+    let a = at("node_modules/a");
+    let below = [
+        "node_modules/a/node_modules/b",
+        "node_modules/a/node_modules/b/node_modules/c",
+    ]
+    .map(&mut at);
+    let others = [
+        "node_modules/a",
+        "node_modules/a/folder",
+        "node_modules/a/folder/node_modules/b",
+        "node_modules/b",
+        "folder",
+    ]
+    .map(&mut at);
+    places.set_locks_below(a);
+    places.finish();
+    assert_eq!(below.map(|f| places.is_locked_above(f)), [true; 2]);
+    assert_eq!(others.map(|f| places.is_locked_above(f)), [false; 5]);
+}

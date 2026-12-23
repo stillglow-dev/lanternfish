@@ -29,19 +29,23 @@
 //! | a version that is not what a package asks for | partial, but for what that package names in its `bundleDependencies` (version 1: what is marked right below it) and what is below a package with a lockfile of its own. What a package brings along has to be below it |
 //! | a package that nothing leads to, from any package of the repository | partial: it is not known who needs it. In version 1 it can be a peer |
 //! | a range, `npm:name@range` | compared with the version locked, if the text has changed |
-//! | a tag | compared by its text; partial for version 1, which does not repeat it |
-//! | a git or `https:` address | compared by its text |
+//! | a tag | compared by its text; partial for version 1, which does not repeat it, and if it leads to a git repository or to a package of the repository |
+//! | a git or `https:` address | compared by its text, and with where the package that it leads to is from |
+//! | a package from an address, that another one asks for by a range | its version is compared; partial if it is not known, as in version 1 |
 //! | `file:` to a folder | compared, and its own `package.json`; partial if that was not read, and for version 1 |
 //! | `file:` to an archive, or a folder that was installed as a copy | partial: what it holds is not read |
 //! | `workspaces` | compared; partial for a glob with `{`, `[`, `(` or a backslash that can name a package below |
 //! | a `package.json` above that was not read | partial: it can be the root |
-//! | `overrides` of the root | compared: whoever asks for the name has to get what the rule says; partial if that differs and the rule is for some of them only, if it gives another package or an address, or if it is against what a package of the repository asks for |
-//! | an override with an empty text or `*` | says nothing, as for npm |
+//! | `overrides` of the root | one rule for a name and for all who ask for it: compared, whoever asks has to get what it says |
+//! | any other rule for a name: more than one, below a package, for a range of versions (`x@1`), or one that gives another package or an address | which one is in force for whom is not worked out: read only if what is installed is what each of them says and what is asked for as well, else partial |
+//! | an override with an empty text or `*`, or with rules for others only | gives nothing by itself, but takes a package out of a wider rule: counts as one of several |
+//! | an override for a package that another one brings along, or that a package of the repository asks for itself or names in its `bundleDependencies`, or for a peer | npm can pass over it: read only if it agrees with both, else partial |
 //! | an override that was taken away | seen by a version that is not in the range asked for |
 //! | `overrides` of another package, `resolutions` | npm does not read them |
 //! | `name` | compared for members; a folder is found by its path |
 //! | `version` | compared where another package of the repository asks for it; partial if one of a registry does |
-//! | `bundleDependencies` of a package of the repository, `engines`, `os`, `cpu`, `devEngines` for the runtime | do not decide on what a lockfile holds |
+//! | `bundleDependencies` of a package of the repository | does not decide on what a lockfile holds, but for `overrides`: see there |
+//! | `engines`, `os`, `cpu`, `devEngines` for the runtime | do not decide on what a lockfile holds |
 //! | `packageManager`, `devEngines.packageManager` | another tool than npm: this lockfile is not in force |
 //!
 //! `.npmrc` is not read. It can say how peers and folders are installed. A
@@ -59,7 +63,7 @@ use super::super::{LockModule, LockOccurrence, LockStart, StartKind, StartsReaso
 use super::*;
 use crate::globs::{UsedUp, Work};
 use crate::js::{Spec, classify_spec, is_semver_range};
-use crate::model::ModuleIdx;
+use crate::model::{ModuleIdx, canonical_git_url};
 use crate::parser::{SourceFile, basename};
 
 #[cfg(test)]
@@ -99,6 +103,8 @@ pub(crate) struct Package<'m> {
     pub(crate) version: Option<&'m str>,
     /// Whether the manifest was read in full.
     pub(crate) in_full: bool,
+    /// Whether it has `bundleDependencies`.
+    pub(crate) bundles: bool,
     pub(crate) declared: Vec<Declared<'m>>,
 }
 
@@ -117,13 +123,22 @@ pub(crate) struct Manifest<'m> {
 pub(crate) struct Override {
     /// The name asked for.
     pub(crate) name: String,
-    /// What it gives instead. `None`: that is not clear. Many rules can share
-    /// one text, and many can stand below one package.
-    pub(crate) spec: Option<Rc<str>>,
+    pub(crate) gives: Gives,
     /// Whether it is for all who ask for the name.
     pub(crate) for_all: bool,
     /// The name of the package below which it holds, if there is one.
     pub(crate) below: Option<Rc<str>>,
+}
+
+/// What a rule gives instead of what is asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Gives {
+    /// Nothing else: what is asked for stays.
+    Nothing,
+    Unclear,
+    /// This range or address. Many rules can share one text, and many can
+    /// stand below one package.
+    Text(Rc<str>),
 }
 
 /// What else decides on what a lockfile holds.
@@ -176,9 +191,12 @@ pub(crate) fn occurrence<'m>(
                 })
                 .collect()
         };
+        let in_workspace = |i: usize| i < manifests.len();
+        let members = by_entry.enumerate();
+        let members = members.filter_map(|(i, (n, p))| Some(((*n)?, (p, in_workspace(i)))));
         let mut join = Join {
             graph,
-            members: by_entry.filter_map(|(n, p)| Some(((*n)?, p))).collect(),
+            members: members.collect(),
             linked: packages.iter().flat_map(paths).collect(),
             entries,
             packages: &packages,
@@ -270,8 +288,8 @@ struct Join<'t, 'b> {
 }
 
 /// The packages of this repository by their entry in the lockfile, as their
-/// own manifests are now.
-type Members<'m> = HashMap<u32, &'m Package<'m>>;
+/// own manifests are now, and whether each is the root or in its workspace.
+type Members<'m> = HashMap<u32, (&'m Package<'m>, bool)>;
 
 impl<'t, 'b> Join<'t, 'b> {
     /// What package `i` says by itself.
@@ -377,14 +395,16 @@ impl<'t, 'b> Join<'t, 'b> {
         let mut work = rest.work.borrow_mut();
         let mut out = Rules {
             by_name: HashMap::new(),
-            asked: HashSet::new(),
+            asked: HashMap::new(),
         };
         if rest.overrides.is_empty() {
             return Ok(out);
         }
         let asked_for: HashSet<&str> = self.beside.asked.iter().map(|a| a.name).collect();
         let mut there = asked_for.clone();
-        there.extend(self.members.values().filter_map(|p| p.name));
+        // One without a name goes by that of its folder.
+        let own = self.members.values();
+        there.extend(own.map(|(p, _)| p.name.unwrap_or_else(|| basename(&p.dir))));
         // Version 1 does not state what the project asks for.
         let declared = self.packages.iter().flat_map(|p| &p.declared);
         there.extend(declared.map(|d| d.name));
@@ -394,7 +414,7 @@ impl<'t, 'b> Join<'t, 'b> {
         let mut holds: HashMap<Place<'_>, bool> = HashMap::new();
         let mut places: HashMap<Place<'_>, usize> = HashMap::new();
         let mut texts: HashMap<&str, usize> = HashMap::new();
-        let mut seen: HashSet<(&str, Option<usize>, bool)> = HashSet::new();
+        let mut seen: HashSet<(&str, usize, bool)> = HashSet::new();
         for rule in rest.overrides {
             work.spend(1)?;
             if !asked_for.contains(rule.name.as_str()) {
@@ -414,23 +434,27 @@ impl<'t, 'b> Join<'t, 'b> {
                     continue;
                 }
             }
-            let spec = match rule.spec.as_deref() {
-                None => None,
-                Some(text) => Some(match places.get(&Place(text)) {
+            let gives = match &rule.gives {
+                Gives::Nothing => 0,
+                Gives::Unclear => 1,
+                Gives::Text(text) => match places.get(&Place(text)) {
                     Some(known) => *known,
                     None => {
                         work.spend(text.len() / 64)?;
-                        let next = texts.len();
+                        let next = 2 + texts.len();
                         let n = *texts.entry(text).or_insert(next);
                         places.insert(Place(text), n);
                         n
                     }
-                }),
+                },
             };
-            if seen.insert((&rule.name, spec, rule.for_all)) {
+            if seen.insert((&rule.name, gives, rule.for_all)) {
                 out.by_name.entry(&rule.name).or_default().push(rule);
             }
         }
+        // Where no rule gives anything there is none.
+        out.by_name
+            .retain(|_, all| all.iter().any(|r| r.gives != Gives::Nothing));
         Ok(out)
     }
 
@@ -452,112 +476,160 @@ impl<'t, 'b> Join<'t, 'b> {
         let mut rules = self.rules(rest);
         // The text of a rule is read once, however many it is held to.
         let mut texts: HashMap<Place<'t>, Text<'t>> = HashMap::new();
-        // Another dependency of the same name decides for a peer.
-        let mut decided: HashSet<(u32, &str)> = HashSet::new();
+        // Of several sections with one name the last one decides.
+        let mut decides: HashMap<(u32, &str), u8> = HashMap::new();
         for a in &self.beside.asked {
-            if !matches!(a.kind, EdgeKind::Peer | EdgeKind::OptionalPeer) {
-                decided.insert((a.parent, a.name));
-            }
+            let last = decides.entry((a.parent, a.name)).or_default();
+            *last = (*last).max(order(a.kind));
         }
+        // A package of the repository can have come to bring others along since
+        // the lockfile was written, and then their marks are not there.
+        let bundles = self.packages.iter().any(|p| p.bundles);
         for a in &self.beside.asked {
-            if matches!(a.kind, EdgeKind::Peer | EdgeKind::OptionalPeer)
-                && decided.contains(&(a.parent, a.name))
-            {
+            let is_peer = matches!(a.kind, EdgeKind::Peer | EdgeKind::OptionalPeer);
+            if decides.get(&(a.parent, a.name)) != Some(&order(a.kind)) {
                 continue;
             }
-            let entry = |n: u32| self.graph.entries.get(n as usize);
-            let (Some(child), Some(parent)) = (entry(a.child), entry(a.parent)) else {
-                continue;
-            };
-            if let (Some(p), false) = (self.members.get(&a.child), is_own(a.parent)) {
+            let child = &self.graph.entries[a.child as usize];
+            let to = self.members.get(&a.child);
+            if let (Some((p, _)), false) = (to, is_own(a.parent)) {
                 // It takes the member only if its version is what it asks for.
                 if p.version.unwrap_or_default() != child.version {
                     state = state.first(NOT_COMPARED);
                 }
             }
-            let is_local = parent.source == EntrySource::Local;
             let by_rules = rules.as_mut().map(|rules| {
-                let is_new = rules.asked.insert((a.name, a.child, is_local));
                 let of = rules.by_name.get(a.name).map_or(&[][..], Vec::as_slice);
                 if of.len() > self.caps.candidates {
                     return Err(UsedUp);
                 }
-                if is_new {
-                    let mut work = rest.work.borrow_mut();
-                    for rule in of {
-                        work.spend(steps_of(rule))?;
-                        let text = rule.spec.as_deref().map(|spec| {
-                            let known = texts.entry(Place(spec));
-                            &*known.or_insert_with(|| Text::of(spec))
-                        });
-                        let of = under(rule, text, a.name, child, is_local, &mut self.ranges);
-                        state = state.first(of);
-                    }
+                // Whoever else asks the same gets the same answer.
+                if let Some(known) = rules.asked.get(&(a.name, a.child)) {
+                    return Ok((of, *known));
                 }
-                Ok(!of.is_empty())
+                let mut work = rest.work.borrow_mut();
+                let mut found = Fit::Inside;
+                for rule in of {
+                    work.spend(steps_of(rule))?;
+                    let text = match &rule.gives {
+                        Gives::Nothing => continue,
+                        Gives::Unclear => None,
+                        Gives::Text(spec) => {
+                            let known = texts.entry(Place(spec));
+                            Some(&*known.or_insert_with(|| Text::of(spec)))
+                        }
+                    };
+                    found = match (found, under(text, a.name, child, &mut self.ranges)) {
+                        (Fit::Inside, fit) => fit,
+                        (found, _) => found,
+                    };
+                }
+                rules.asked.insert((a.name, a.child), found);
+                Ok((of, found))
             });
-            let Ok(Ok(has_rules)) = by_rules else {
+            let Ok(Ok((of, by_rules))) = by_rules else {
                 state = state.first(NOT_COMPARED);
                 continue;
             };
-            if a.as_it_is || child.source != EntrySource::Registry {
+            let by_local = self.graph.entries[a.parent as usize].source == EntrySource::Local;
+            // Only one rule can be in force, and it is.
+            let is_ruled = matches!(of, [rule] if rule.for_all)
+                && !(bundles || a.came_along || a.as_it_is || is_peer || by_local);
+            if is_ruled {
+                state = state.first(match by_rules {
+                    Fit::Inside => StartsState::Read,
+                    Fit::Outside => STALE,
+                    Fit::Tag | Fit::Unknown => NOT_COMPARED,
+                });
                 continue;
             }
-            let text = Text::of(a.spec);
-            if !matches!(fit(a.name, &text, child, &mut self.ranges), Fit::Outside) {
+            // Any of them can be, or none: then all have to agree.
+            if by_rules != Fit::Inside {
+                state = state.first(NOT_COMPARED);
+            }
+            // What the package brought is not held to what it asks for. And
+            // the root has every member, whatever it asks for; of the others
+            // the manifests say it: see [`on_member`].
+            let is_path = || matches!(classify_spec(a.spec.trim()), Spec::Path(..));
+            if a.as_it_is || (is_own(a.parent) && to.is_some() && !is_path()) {
                 continue;
             }
-            // It is not what is asked for, and when npm reads the lockfile it
-            // looks for what is.
-            state = state.first(match a.kind {
+            let fit = match Text::of(a.spec) {
+                Text::Other => is_from(a, child, &self.members, &mut self.ranges),
+                text => fit(a.name, &text, child, a.address, &mut self.ranges),
+            };
+            // If it is not what is asked for, npm looks for what is when it
+            // reads the lockfile, but not always for what came along.
+            state = state.first(match fit {
+                Fit::Inside | Fit::Tag => StartsState::Read,
                 // It can be told to leave peers alone.
-                EdgeKind::Peer | EdgeKind::OptionalPeer => NOT_COMPARED,
-                // An override that is gone put it there.
-                _ if !has_rules || a.came_along => STALE,
-                // npm does not apply them again to the packages of the
-                // repository.
-                _ if parent.source == EntrySource::Local => NOT_COMPARED,
-                _ => StartsState::Read,
+                Fit::Outside if !(is_peer || a.is_in_bundle) && of.is_empty() => STALE,
+                Fit::Outside | Fit::Unknown => NOT_COMPARED,
             });
         }
         state
     }
 }
 
+/// Whether an entry is from the address that is asked for.
+fn is_from<'t>(
+    a: &Asked<'t>,
+    child: &'t LockEntry,
+    members: &Members<'t>,
+    ranges: &mut Ranges<'t>,
+) -> Fit {
+    let agrees = match (classify_spec(a.spec.trim()), a.address) {
+        (Spec::Path(_, path), _) => {
+            let own = |n: u32| members.get(&n).map(|(p, _)| p.dir.as_str());
+            match (own(a.parent), own(a.child)) {
+                (Some(from), Some(to)) => led_to(from, path) == to,
+                _ => false,
+            }
+        }
+        (Spec::Url(url), Some(address)) if url == address => true,
+        (Spec::Git(_) | Spec::Url(_), Some(address)) => {
+            let range = a.spec.split_once("#semver:").map(|(_, range)| range);
+            child.source == EntrySource::Git
+                && is_repository_of(a.spec.trim(), address)
+                && range.is_none_or(|range| {
+                    matches!(in_range(ranges, range, &child.version), Fit::Inside)
+                })
+        }
+        _ => false,
+    };
+    if agrees { Fit::Inside } else { Fit::Unknown }
+}
+
 /// The overrides that say something of what the lockfile holds.
 struct Rules<'t> {
     /// By the name that is asked for, each once.
     by_name: HashMap<&'t str, Vec<&'t Override>>,
-    /// What was held to its rules: the name, the entry it leads to, and
-    /// whether a package of the repository asks. Whoever else asks the same
-    /// gets the same answer.
-    asked: HashSet<(&'t str, u32, bool)>,
+    /// How each entry that a name leads to lies to all rules for that name.
+    asked: HashMap<(&'t str, u32), Fit>,
 }
 
 /// The steps for holding an entry to a rule: a long text takes more.
 fn steps_of(rule: &Override) -> usize {
-    1 + rule.spec.as_deref().map_or(0, str::len) / 64
+    match &rule.gives {
+        Gives::Text(text) => 1 + text.len() / 64,
+        Gives::Nothing | Gives::Unclear => 1,
+    }
 }
 
-/// What a rule says of an entry that was taken for a name.
+/// How an entry that was taken for a name lies to what a rule gives.
 fn under<'t>(
-    rule: &Override,
     text: Option<&Text<'t>>,
     name: &str,
     child: &'t LockEntry,
-    is_local: bool,
     ranges: &mut Ranges<'t>,
-) -> StartsState {
-    let fit = match text {
-        // Another package in its place. npm does not always find it again
-        // when it reads the lockfile.
-        None | Some(Text::Alias(..)) => Fit::Unknown,
-        Some(text) => fit(name, text, child, ranges),
-    };
-    match fit {
-        Fit::Inside => StartsState::Read,
-        Fit::Outside if rule.for_all && !is_local => STALE,
-        _ => NOT_COMPARED,
+) -> Fit {
+    match text {
+        Some(text @ Text::Range(_)) if child.source == EntrySource::Registry => {
+            fit(name, text, child, None, ranges)
+        }
+        // Another package in its place, or an address. npm does not always
+        // find it again when it reads the lockfile.
+        _ => Fit::Unknown,
     }
 }
 
@@ -581,17 +653,32 @@ impl<'t> Text<'t> {
     }
 }
 
-/// How an entry lies to what is asked for, if that is a range.
-fn fit<'t>(name: &str, text: &Text<'t>, e: &'t LockEntry, ranges: &mut Ranges<'t>) -> Fit {
+/// How an entry lies to what is asked for, if that is a range. npm goes by the
+/// version, wherever the package is from.
+fn fit<'t>(
+    name: &str,
+    text: &Text<'t>,
+    e: &'t LockEntry,
+    address: Option<&str>,
+    ranges: &mut Ranges<'t>,
+) -> Fit {
     let (name, asks) = match text {
         Text::Range(asks) => (name, asks),
         Text::Alias(name, asks) => (*name, asks),
         Text::Other => return Fit::Unknown,
     };
-    match e.source {
-        EntrySource::Registry if same_name(name, e) => asks.fit(ranges, &e.version),
-        EntrySource::Registry => Fit::Outside,
-        _ => Fit::Unknown,
+    let fit = match asks {
+        Asks::Range(_) if e.version.is_empty() => Fit::Unknown,
+        // It has to have an address, and none of a repository or a folder.
+        Asks::Tag => match e.source {
+            EntrySource::Registry | EntrySource::Other if address.is_some() => Fit::Tag,
+            _ => Fit::Unknown,
+        },
+        _ => asks.fit(ranges, &e.version),
+    };
+    match (e.source, fit) {
+        (EntrySource::Registry, Fit::Inside | Fit::Tag) if !same_name(name, e) => Fit::Unknown,
+        (_, fit) => fit,
     }
 }
 
@@ -619,9 +706,22 @@ fn names<'m>(m: &Package<'m>, of: impl Fn(EdgeKind) -> bool) -> HashSet<&'m str>
         .collect()
 }
 
-/// Whether another declaration of the same name decides instead: npm takes
-/// an optional one before a normal one, and any other before a peer.
+/// The order in which npm reads the sections of a package. The last one that
+/// has a name decides.
+fn order(kind: EdgeKind) -> u8 {
+    match kind {
+        EdgeKind::Peer => 0,
+        EdgeKind::OptionalPeer => 1,
+        EdgeKind::Normal => 2,
+        EdgeKind::Optional => 3,
+        _ => 4,
+    }
+}
+
+/// Whether another declaration of the same name decides instead: see
+/// [`order`].
 struct Decided<'m> {
+    dev: HashSet<&'m str>,
     optional: HashSet<&'m str>,
     not_peer: HashSet<&'m str>,
 }
@@ -629,6 +729,7 @@ struct Decided<'m> {
 impl<'m> Decided<'m> {
     fn of(m: &Package<'m>) -> Self {
         Decided {
+            dev: names(m, |k| k == EdgeKind::Dev),
             optional: names(m, |k| k == EdgeKind::Optional),
             not_peer: names(m, |k| k != EdgeKind::Peer),
         }
@@ -636,7 +737,8 @@ impl<'m> Decided<'m> {
 
     fn elsewhere(&self, d: &Declared<'_>) -> bool {
         match d.kind {
-            EdgeKind::Normal => self.optional.contains(d.name),
+            EdgeKind::Normal => self.optional.contains(d.name) || self.dev.contains(d.name),
+            EdgeKind::Optional => self.dev.contains(d.name),
             EdgeKind::Peer => self.not_peer.contains(d.name),
             _ => false,
         }
@@ -727,8 +829,9 @@ fn listed<'t>(
                 if e.source == EntrySource::Local
                     && !matches!(classify_spec(locked.trim()), Spec::Path(..)) =>
             {
-                let member = members.get(&n).copied();
-                on_member(d, locked, e, member, m.dir.is_empty(), ranges)
+                let member = members.get(&n);
+                let by_root = m.dir.is_empty() && member.is_some_and(|(_, is_in)| *is_in);
+                on_member(d, locked, e, member.map(|(p, _)| *p), by_root, ranges)
             }
             // The same text: whatever npm took for it then, it takes now.
             Some(_) if *locked == d.spec => StartsState::Read,
@@ -791,22 +894,25 @@ fn on_member<'t>(
     // The root has every member, whatever it declares under that name.
     let same_text = locked == d.spec;
     let same_version = member.version.unwrap_or_default() == e.version;
-    if by_root || (same_text && same_version) {
+    if by_root {
         return StartsState::Read;
     }
+    // If nothing has moved npm wrote it so, for a peer for example.
+    let is_new = match same_text && same_version {
+        true => NOT_COMPARED,
+        false => STALE,
+    };
     let (name, range) = match classify_spec(d.spec.trim()) {
         Spec::Range(range) => (d.name, range),
         Spec::Alias(name, range) => (name, range),
-        _ if same_text => return StartsState::Read,
-        _ => return STALE,
+        _ => return is_new,
     };
     if name != own_name {
-        return STALE;
+        return is_new;
     }
     match in_range(ranges, range, member.version.unwrap_or_default()) {
         Fit::Inside => StartsState::Read,
-        Fit::Tag if same_text => StartsState::Read,
-        Fit::Tag | Fit::Outside => STALE,
+        Fit::Tag | Fit::Outside => is_new,
         Fit::Unknown => NOT_COMPARED,
     }
 }
@@ -825,16 +931,17 @@ fn nested<'t>(
 ) {
     let decided = Decided::of(m);
     for d in &m.declared {
-        if decided.elsewhere(d) {
+        // It is needed for both then, and only what it asks for is passed over.
+        let is_dev_too = d.kind != EdgeKind::Dev && decided.dev.contains(d.name);
+        if decided.elsewhere(d) && !is_dev_too {
             continue;
         }
         // The file is about the project in its folder and no other one.
-        let landing = if m.dir.is_empty() {
-            beside.places.walk(ROOT, d.name, caps)
-        } else {
-            Landing::Nowhere
-        };
-        let n = match landing {
+        if !m.dir.is_empty() {
+            out.state = out.state.first(NOT_COMPARED);
+            continue;
+        }
+        let n = match beside.places.walk(ROOT, d.name, caps) {
             Landing::At(Slot::Entry(n)) => n,
             Landing::At(_) | Landing::Nowhere => {
                 if d.optional_peer {
@@ -858,9 +965,12 @@ fn nested<'t>(
                 kind: StartKind::Direct(d.kind),
             });
         }
+        if is_dev_too {
+            continue;
+        }
         let written = beside.written.as_ref().and_then(|w| w.get(n as usize));
         let state = match (graph.entries.get(n as usize), written) {
-            (Some(e), Some((version, from))) => installed(d, e, version, *from, ranges),
+            (Some(e), Some(w)) => installed(d, e, w.version, w.from, ranges),
             _ => NOT_COMPARED,
         };
         out.state = out.state.first(match state {
@@ -910,6 +1020,11 @@ fn installed<'t>(
         // Not npm's.
         Spec::Workspace(_) | Spec::Catalog(_) | Spec::Other(_) => return NOT_COMPARED,
     };
+    if e.source == EntrySource::Local {
+        // The root has every member of its workspace, whatever it asks for,
+        // and the file does not say which folder is one.
+        return NOT_COMPARED;
+    }
     if e.source != EntrySource::Registry || !same_name(name, e) {
         return STALE;
     }
@@ -921,13 +1036,36 @@ fn installed<'t>(
     }
 }
 
-/// Whether two git addresses are the same one, with the same `#...`. npm
-/// writes `owner/name` out as `github:owner/name`, and adds a `.git`.
+/// Whether two git addresses are the same one, with the same `#...`.
 fn same_repository(a: &str, b: &str) -> bool {
+    let at = |s: &str| s.split_once('#').map(|(_, at)| at.to_string());
+    a == b || (at(a) == at(b) && in_same_place(a, b))
+}
+
+/// Whether what was fetched from `address` is from the repository that is
+/// asked for, and at the commit if one is named. npm takes any other branch
+/// or tag for the one that it was.
+fn is_repository_of(spec: &str, address: &str) -> bool {
+    let (place, at) = match spec.split_once('#') {
+        Some((place, at)) => (place, Some(at)),
+        // `https://github.com/owner/name/tree/branch`
+        None => match spec.split_once("/tree/") {
+            Some((place, at)) => (place, Some(at)),
+            None => (spec, None),
+        },
+    };
+    let is_commit = |at: &&str| at.len() >= 40 && at.bytes().all(|b| b.is_ascii_hexdigit());
+    let commit = address.split_once('#').map(|(_, at)| at);
+    in_same_place(place, address) && at.filter(is_commit).is_none_or(|at| Some(at) == commit)
+}
+
+/// Whether two git addresses lead to one repository, whatever follows a `#`.
+/// npm writes `owner/name` out as `github:owner/name`, and adds a `.git`.
+fn in_same_place(a: &str, b: &str) -> bool {
+    let (a, b) = (without_fragment(a), without_fragment(b));
     if a == b {
         return true;
     }
-    let at = |s: &str| s.split_once('#').map(|(_, at)| at.to_string());
     // The general form leaves out the port.
     let has_port = |s: &str| {
         let rest = s.split_once("://").map_or(s, |(_, r)| r);
@@ -935,10 +1073,12 @@ fn same_repository(a: &str, b: &str) -> bool {
         host.rsplit_once(':')
             .is_some_and(|(_, p)| !p.is_empty() && p.bytes().all(|c| c.is_ascii_digit()))
     };
-    match (classify_spec(a), classify_spec(b)) {
-        (Spec::Git(x), Spec::Git(y)) => x == y && at(a) == at(b) && !has_port(a) && !has_port(b),
-        _ => false,
-    }
+    let place = |s: &str| match classify_spec(s) {
+        Spec::Git(place) => Some(place),
+        Spec::Url(url) => Some(canonical_git_url(url)),
+        _ => None,
+    };
+    place(a).is_some() && place(a) == place(b) && !has_port(a) && !has_port(b)
 }
 
 /// Whether a path is absolute, and its parts without those that say nothing.
@@ -962,6 +1102,7 @@ fn same_name(name: &str, e: &LockEntry) -> bool {
 }
 
 /// How a locked version lies to a range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Fit {
     Inside,
     Outside,

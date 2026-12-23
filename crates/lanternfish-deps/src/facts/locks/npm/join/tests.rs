@@ -48,6 +48,7 @@ fn project(declared: Vec<Declared<'_>>) -> Manifest<'_> {
             name: None,
             version: None,
             in_full: true,
+            bundles: false,
             declared,
         },
         in_force: true,
@@ -315,10 +316,11 @@ fn a_member_is_checked_against_its_own_manifest() {
         ("^1.0.0", "^1.0.0", b2, STALE),
         ("*", "*", b2, "read"),
         ("^1.0.0", "^2.0.0", pre, STALE),
-        // Nothing has moved, whatever made npm take it.
-        ("^9.0.0", "^9.0.0", B1, "read"),
-        ("latest", "latest", B1, "read"),
-        ("latest", "latest", b2, "read"),
+        // npm takes none of these for what is asked for. A copy of its own
+        // can be gone from the lockfile, or it was told to leave a peer.
+        ("^9.0.0", "^9.0.0", B1, NOT_COMPARED),
+        ("latest", "latest", B1, NOT_COMPARED),
+        ("latest", "latest", b2, STALE),
         ("^1.0.0", "latest", B1, STALE),
         // No version is stated.
         ("^1.0.0", "*", r#""name":"b""#, "read"),
@@ -582,7 +584,8 @@ fn a_version_1_address_is_compared_with_the_one_locked() {
         ("file:v/a", r#""version":"file:/v/a""#.into(), STALE),
         ("file:///v/a", r#""version":"file:/v/a""#.into(), NOT_COMPARED),
         ("file:../a", registry.to_string(), STALE),
-        ("^1.0.0", path.to_string(), STALE),
+        // It can be a member of the workspace, which the root always has.
+        ("^1.0.0", path.to_string(), NOT_COMPARED),
         (
             "git+ssh://git@github.com/o/a.git#v1",
             format!(r#"{git},"from":"git+ssh://git@github.com/o/a.git#v1""#),
@@ -643,7 +646,8 @@ fn a_version_1_file_says_nothing_of_a_module_in_another_folder() {
         ("package-lock.json", &v1(&[r#""a":{"version":"1.2.0"}"#])),
     ]);
     assert_eq!(got.state("package.json"), NOT_COMPARED);
-    assert_eq!(got.state("p/x/package.json"), STALE);
+    // npm writes such a file if it is told to.
+    assert_eq!(got.state("p/x/package.json"), NOT_COMPARED);
     assert!(got.starts("p/x/package.json").is_empty());
 }
 
@@ -1051,7 +1055,7 @@ fn a_glob_with_many_levels_names_members() {
 /// The state of the root with these ranges of `a`, whose version is `locked`,
 /// under these caps. The lockfile has `other` as the text of each.
 fn state_under(version: u32, locked: &str, ranges: &[&str], caps: &LockCaps) -> StartsState {
-    let a = format!(r#"{{"version":"{locked}"}}"#);
+    let a = format!(r#"{{"version":"{locked}","resolved":"https://registry.example/a.tgz"}}"#);
     let text = match version {
         1 => format!(r#"{{"lockfileVersion":1,"requires":true,"dependencies":{{"a":{a}}}}}"#),
         _ => format!(
@@ -1318,6 +1322,135 @@ fn an_override_has_to_be_in_the_lockfile() {
     }
 }
 
+/// The state of a project that asks for `m` and `n`, which both ask for `x`
+/// ^1, with this `overrides`. The lockfile has only `x` 2.0.0, which a rule for
+/// all has put there.
+fn ruled(overrides: &str) -> String {
+    let own = r#""dependencies":{"m":"1","n":"1","l":"*"}"#;
+    let asks = r#""version":"1.0.0","dependencies":{"x":"^1"}"#;
+    let lock = v3(&[
+        &format!(r#""":{{{own}}}"#),
+        &format!(r#""node_modules/m":{{{asks}}}"#),
+        &format!(r#""node_modules/n":{{{asks}}}"#),
+        r#""node_modules/l":{"version":"1.0.0"}"#,
+        r#""node_modules/x":{"version":"2.0.0"}"#,
+    ]);
+    let manifest = format!(r#"{{{own},"overrides":{{{overrides}}}}}"#);
+    pair(&manifest, &lock).state("package.json")
+}
+
+/// A rule that gives nothing takes a package out of a wider one, and npm looks
+/// for another version there.
+#[test]
+fn a_rule_that_gives_nothing_counts_beside_another_one() {
+    assert_eq!(ruled(r#""x":"2.0.0""#), "read");
+    for exempt in [
+        r#""m":{"x":"*"}"#,
+        r#""m":{"x":""}"#,
+        r#""m@1":{"x":"*"}"#,
+        r#""x@1":"*""#,
+        r#""x@1":"""#,
+        r#""m":{".":"1","x":"*"}"#,
+        r#""m":{"x":{".":"*"}}"#,
+        r#""n":{"m":{"x":"*"}}"#,
+        // It says something of `y` alone, and npm takes `x` out as well.
+        r#""m":{"x":{"y":"1.0.0"}}"#,
+        // Here npm takes the range of the key.
+        r#""x@1":{"y":"1.0.0"}"#,
+    ] {
+        let state = ruled(&format!(r#""x":"2.0.0",{exempt}"#));
+        assert_eq!(state, NOT_COMPARED, "{exempt}");
+    }
+    // Below a package that is not there it says nothing.
+    assert_eq!(ruled(r#""x":"2.0.0","gone":{"x":"*"}"#), "read");
+    // It was the only one, and the wider one is gone.
+    assert_eq!(ruled(r#""x":"*""#), STALE);
+    assert_eq!(ruled(r#""m":{"x":"*"}"#), STALE);
+}
+
+/// A rule for some leaves the others with what they ask for.
+#[test]
+fn a_rule_for_some_does_not_account_for_the_others() {
+    for rule in [
+        r#""m":{"x":"2.0.0"}"#,
+        r#""x@3":"2.0.0""#,
+        // Any version, but only for `m`.
+        r#""m":{"x":"$l"}"#,
+    ] {
+        assert_eq!(ruled(rule), NOT_COMPARED, "{rule}");
+    }
+    // What `$l` leads to is any version, and that is no exemption.
+    assert_eq!(ruled(r#""x":"$l""#), "read");
+}
+
+/// The state of a project with this `overrides` and these fields, that asks for
+/// `a`, which has these fields and asks for `b` ^1, of which the lockfile has
+/// this version and fields.
+fn beside_a_bundle(overrides: &str, own: &str, a: &str, b: &str) -> String {
+    let asked = r#""dependencies":{"a":"1"}"#;
+    let lock = v3(&[
+        &format!(r#""":{{{asked}}}"#),
+        &format!(r#""node_modules/a":{{"version":"1.0.0","dependencies":{{"b":"^1"}}{a}}}"#),
+        &format!(r#""node_modules/a/node_modules/b":{{{b}}}"#),
+    ]);
+    let manifest = format!(r#"{{{asked}{own},"overrides":{{{overrides}}}}}"#);
+    pair(&manifest, &lock).state("package.json")
+}
+
+/// npm holds no override to what comes with a package, whether that is one of
+/// a registry or the project itself, so a fresh lockfile can differ from it.
+#[test]
+fn an_override_for_a_bundled_package_does_not_make_a_lockfile_stale() {
+    let one = r#""b":"1.0.0""#;
+    let two = r#""b":"2.0.0""#;
+    let (v1, v2) = (r#""version":"1.0.0""#, r#""version":"2.0.0""#);
+    let (list, mark) = (r#","bundleDependencies":["b"]"#, r#","inBundle":true"#);
+    let own = r#","bundleDependencies":["a"]"#;
+    assert_eq!(beside_a_bundle(two, "", "", v1), STALE);
+    assert_eq!(beside_a_bundle(two, "", "", v2), "read");
+    let marked = format!("{v1}{mark}");
+    assert_eq!(beside_a_bundle(two, "", list, &marked), NOT_COMPARED);
+    assert_eq!(beside_a_bundle(one, "", list, &marked), "read");
+    assert_eq!(beside_a_bundle(two, own, mark, &marked), NOT_COMPARED);
+    assert_eq!(beside_a_bundle(one, own, mark, &marked), "read");
+    // The project names it now, and did not when the lockfile was written.
+    for own in [
+        own,
+        r#","bundledDependencies":["a"]"#,
+        r#","bundleDependencies":true"#,
+    ] {
+        assert_eq!(beside_a_bundle(two, own, "", v2), NOT_COMPARED, "{own}");
+    }
+    for own in [
+        r#","bundleDependencies":[]"#,
+        r#","bundleDependencies":false"#,
+        r#","bundleDependencies":null"#,
+    ] {
+        assert_eq!(beside_a_bundle(two, own, "", v2), "read", "{own}");
+    }
+    // The same for a package that has a lockfile of its own, and for what is
+    // below one.
+    let locks = r#","hasShrinkwrap":true"#;
+    assert_eq!(
+        beside_a_bundle(two, "", "", &format!("{v2}{locks}")),
+        NOT_COMPARED
+    );
+    assert_eq!(beside_a_bundle(two, "", locks, v1), NOT_COMPARED);
+    assert_eq!(beside_a_bundle(two, "", locks, v2), "read");
+}
+
+/// A lockfile that a project has besides decides on nothing in this one.
+#[test]
+fn a_mark_at_the_project_itself_leaves_its_packages_compared() {
+    let lock = v3(&[
+        r#""":{"dependencies":{"a":"1"},"hasShrinkwrap":true}"#,
+        r#""node_modules/a":{"version":"1.0.0","dependencies":{"b":"^1"}}"#,
+        r#""node_modules/b":{"version":"2.0.0"}"#,
+    ]);
+    let got = pair(r#"{"dependencies":{"a":"1"}}"#, &lock);
+    assert_eq!(got.state("package.json"), STALE);
+}
+
 /// A rule can stand below a package of the repository, by its own name.
 #[test]
 fn an_override_below_a_member_counts() {
@@ -1344,6 +1477,218 @@ fn an_override_below_a_member_counts() {
     };
     assert_eq!(of("x"), NOT_COMPARED);
     assert_eq!(of("y"), "read");
+    // One without a name goes by that of its folder.
+    let of = |below: &str| {
+        let x = r#"{"dependencies":{"b":"1"}}"#;
+        let root = format!(r#"{{"workspaces":["p/*"],"overrides":{{"{below}":{{"b":"1.0.0"}}}}}}"#);
+        let lock = v3(&[
+            r#""":{"workspaces":["p/*"]}"#,
+            r#""node_modules/x":{"resolved":"p/x","link":true}"#,
+            &format!(r#""p/x":{x}"#),
+            r#""node_modules/b":{"version":"1.1.0"}"#,
+        ]);
+        join(&[
+            ("package.json", &root),
+            ("package-lock.json", &lock),
+            ("p/x/package.json", x),
+        ])
+        .state("p/x/package.json")
+    };
+    assert_eq!(of("x"), NOT_COMPARED);
+    assert_eq!(of("y"), "read");
+}
+
+// ----------------------------------------------- where a package comes from
+
+/// The state of a project that asks for `q` and for `x` by this address, where
+/// `q` asks for `x` with this text and the lockfile has one `x` for both.
+fn shared(address: &str, x: &str, asked: &str) -> String {
+    let own = format!(r#"{{"dependencies":{{"q":"1","x":"{address}"}}}}"#);
+    let lock = v3(&[
+        &format!(r#""":{own}"#),
+        &format!(r#""node_modules/q":{{"version":"1.0.0","dependencies":{{"x":"{asked}"}}}}"#),
+        &format!(r#""node_modules/x":{{{x}}}"#),
+    ]);
+    pair(&own, &lock).state("package.json")
+}
+
+/// A package from an address is held to the range of whoever finds it. The copy
+/// that fitted can be gone from the lockfile.
+#[test]
+fn a_package_from_an_address_is_held_to_a_range() {
+    let url = "https://host.example/x.tgz";
+    let git = "git+ssh://git@host.example/o/x.git";
+    for (address, resolved) in [(url, url.to_string()), (git, format!("{git}#0123"))] {
+        let of = |version: &str, asked| {
+            let x = format!(r#""resolved":"{resolved}"{version}"#);
+            shared(address, &x, asked)
+        };
+        let (one, three) = (r#","version":"1.0.0""#, r#","version":"3.1.0""#);
+        assert_eq!(of(three, "^3"), "read", "{address}");
+        assert_eq!(of(one, "^3"), STALE, "{address}");
+        assert_eq!(of(one, "*"), "read", "{address}");
+        assert_eq!(of(one, address), "read", "{address}");
+        assert_eq!(of(one, "https://host.example/other.tgz"), NOT_COMPARED);
+    }
+    let none = format!(r#""resolved":"{git}#0123""#);
+    assert_eq!(shared(git, &none, "^3"), NOT_COMPARED);
+    // Version 1 has the address in the place of the version.
+    let old = |asked: &str| {
+        let manifest = format!(r#"{{"dependencies":{{"q":"1","x":"{url}"}}}}"#);
+        let q = format!(r#""q":{{"version":"1.0.0","requires":{{"x":"{asked}"}}}}"#);
+        state_v1(&manifest, &format!(r#"{q},"x":{{"version":"{url}"}}"#))
+    };
+    assert_eq!(old("^3"), NOT_COMPARED);
+    assert_eq!(old("*"), V1_AGREES);
+    assert_eq!(old(url), V1_AGREES);
+    assert_eq!(old("https://host.example/other.tgz"), NOT_COMPARED);
+}
+
+/// The other way round: whoever asks for an address has to get what is there.
+#[test]
+fn an_address_is_held_to_where_a_package_is_from() {
+    let of = |spec: &str, x: &str| {
+        let own = format!(r#"{{"dependencies":{{"x":"{spec}"}}}}"#);
+        let lock = v3(&[
+            &format!(r#""":{own}"#),
+            &format!(r#""node_modules/x":{{"version":"1.0.0"{x}}}"#),
+        ]);
+        pair(&own, &lock).state("package.json")
+    };
+    let from = |address: &str| format!(r#","resolved":"{address}""#);
+    let commit = "0123456789012345678901234567890123456789";
+    let hub = from(&format!("git+ssh://git@github.com/o/x.git#{commit}"));
+    let registry = from("https://registry.example/x/-/x-1.0.0.tgz");
+    for spec in [
+        "o/x",
+        "github:o/x#main",
+        "git+https://github.com/o/x.git",
+        "https://github.com/o/x",
+        "https://github.com/o/x/tree/main",
+        "o/x#semver:^1",
+        &format!("o/x#{commit}"),
+    ] {
+        assert_eq!(of(spec, &hub), "read", "{spec}");
+        assert_eq!(of(spec, &registry), NOT_COMPARED, "{spec}");
+        assert_eq!(of(spec, ""), NOT_COMPARED, "{spec}");
+    }
+    for spec in [
+        "o/y",
+        "o/x#semver:^2",
+        &format!("o/x#{}", commit.replace('9', "8")),
+        "https://host.example/x.tgz",
+        // It leads to no package of a registry.
+        "latest",
+    ] {
+        assert_eq!(of(spec, &hub), NOT_COMPARED, "{spec}");
+    }
+    assert_eq!(of("latest", &registry), "read");
+    assert_eq!(of("latest", ""), NOT_COMPARED);
+}
+
+/// A folder that is asked for by its path has to be the one that is found.
+#[test]
+fn a_path_is_held_to_the_folder_that_it_leads_to() {
+    let of = |x: &str| {
+        let root = r#"{"dependencies":{"a":"file:a","x":"file:x"}}"#;
+        let a = format!(r#"{{"name":"a","version":"1.0.0","dependencies":{{"x":"{x}"}}}}"#);
+        let x = r#"{"name":"x","version":"1.0.0"}"#;
+        let lock = v3(&[
+            &format!(r#""":{root}"#),
+            &format!(r#""a":{a}"#),
+            &format!(r#""x":{x}"#),
+            &format!(r#""y":{x}"#),
+            r#""node_modules/a":{"resolved":"a","link":true}"#,
+            r#""node_modules/x":{"resolved":"x","link":true}"#,
+            r#""node_modules/z":{"resolved":"y","link":true}"#,
+        ]);
+        let root = root.replace("}}", r#","z":"file:y"}}"#);
+        let lock = lock.replacen("}}", r#","z":"file:y"}}"#, 1);
+        join(&[
+            ("package.json", &root),
+            ("package-lock.json", &lock),
+            ("a/package.json", &a),
+            ("x/package.json", x),
+            ("y/package.json", x),
+        ])
+        .state("package.json")
+    };
+    assert_eq!(of("file:../x"), "read");
+    assert_eq!(of("file:../y"), NOT_COMPARED);
+}
+
+/// A member has the place of its name, and one from a registry that asks for it
+/// has to fit.
+#[test]
+fn a_member_is_held_to_the_range_of_a_registry_package() {
+    let of = |range: &str| {
+        let root = r#"{"workspaces":["p/*"],"dependencies":{"q":"1"}}"#;
+        let b = r#"{"name":"b","version":"1.0.0"}"#;
+        let lock = v3(&[
+            &format!(r#""":{root}"#),
+            &format!(r#""node_modules/q":{{"version":"1.0.0","dependencies":{{"b":"{range}"}}}}"#),
+            r#""node_modules/b":{"resolved":"p/b","link":true}"#,
+            &format!(r#""p/b":{b}"#),
+        ]);
+        join(&[
+            ("package.json", root),
+            ("package-lock.json", &lock),
+            ("p/b/package.json", b),
+        ])
+        .state("package.json")
+    };
+    assert_eq!(of("^1"), "read");
+    assert_eq!(of("^3"), STALE);
+    assert_eq!(of("latest"), NOT_COMPARED);
+}
+
+/// npm goes by the version alone: a package that stands for another one under
+/// its name counts for whoever finds it there.
+#[test]
+fn a_package_under_an_alias_is_not_out_of_date() {
+    let of = |version: &str, asked: &str| {
+        let own = r#"{"dependencies":{"q":"1","x":"npm:real@1"}}"#;
+        let lock = v3(&[
+            &format!(r#""":{own}"#),
+            &format!(r#""node_modules/q":{{"version":"1.0.0","dependencies":{{"x":"{asked}"}}}}"#),
+            &format!(r#""node_modules/x":{{"name":"real","version":"{version}"}}"#),
+        ]);
+        pair(own, &lock).state("package.json")
+    };
+    assert_eq!(of("1.0.0", "npm:real@^1"), "read");
+    assert_eq!(of("1.0.0", "^1"), NOT_COMPARED);
+    assert_eq!(of("1.0.0", "^2"), STALE);
+}
+
+/// Of a name in several sections the last one that npm reads decides.
+#[test]
+fn a_name_in_several_sections_is_held_to_the_last_one() {
+    let of = |first: &str, second: &str| {
+        let own = format!(r#"{{"{first}":{{"a":"^1"}},"{second}":{{"a":"^3"}}}}"#);
+        let a = r#""node_modules/a":{"version":"3.0.0"}"#;
+        let new = pair(&own, &v3(&[&format!(r#""":{own}"#), a]));
+        let old = pair(&own, &v1(&[r#""a":{"version":"3.0.0"}"#]));
+        [new.state("package.json"), old.state("package.json")]
+    };
+    let all = [
+        "peerDependencies",
+        "dependencies",
+        "optionalDependencies",
+        "devDependencies",
+    ];
+    for (i, first) in all.iter().enumerate() {
+        for second in &all[i + 1..] {
+            assert_eq!(of(first, second), ["read", V1_AGREES], "{first} {second}");
+            for state in of(second, first) {
+                assert!(state == STALE, "{second} {first}: {state}");
+            }
+        }
+    }
+    // It is still needed for both.
+    let own = r#"{"dependencies":{"a":"^1"},"devDependencies":{"a":"^3"}}"#;
+    let got = pair(own, &v1(&[r#""a":{"version":"3.0.0"}"#]));
+    let starts = got.starts("package.json");
+    assert_eq!(starts.len(), 2, "{starts:?}");
 }
 
 /// A member that has another name now is not what is asked for.
@@ -1367,6 +1712,7 @@ fn a_member_counts_by_its_own_name() {
             name,
             version: Some("1.0.0"),
             in_full: true,
+            bundles: false,
             declared: Vec::new(),
         };
         let mut ranges = Ranges::new(Ecosystem::Npm, 1, &LockCaps::DEFAULT);
@@ -1409,8 +1755,10 @@ fn a_rule_counts_for_each_kind_of_who_asks() {
     // npm refuses it: the project itself asks for another one.
     assert_eq!(of(""), NOT_COMPARED);
     assert_eq!(of(r#","dependencies":{"b":"2"}"#), STALE);
+    // With two of them it is not worked out which one is in force.
     let twice = r#"{"a":{"b":"1.0.0"},"b":"1.0.0"}"#;
-    assert_eq!(overridden(twice, "1.1.0"), STALE);
+    assert_eq!(overridden(twice, "1.1.0"), NOT_COMPARED);
+    assert_eq!(overridden(twice, "1.0.0"), "read");
 }
 
 /// Version 1 does not state what the project asks for, and a rule can stand
@@ -1476,8 +1824,8 @@ fn what_a_package_brings_along_is_not_held_to_a_range() {
         ]);
         pair(r#"{"dependencies":{"a":"1"}}"#, &lock).state("package.json")
     };
-    assert_eq!(of(""), STALE);
-    assert_eq!(of(r#","bundleDependencies":[]"#), STALE);
+    assert_eq!(of(""), NOT_COMPARED);
+    assert_eq!(of(r#","bundleDependencies":[]"#), NOT_COMPARED);
     assert_eq!(of(r#","bundleDependencies":["b"]"#), "read");
     let old = |mark: &str| {
         let b = format!(r#""dependencies":{{"b":{{"version":"2.0.0"{mark}}}}}"#);
@@ -1524,7 +1872,8 @@ fn only_what_a_package_brings_along_is_taken_as_it_is() {
     assert_eq!(bundling(needs, &[&k("1.0.0"), &two]), STALE);
     let unnamed = needs.replace(&format!(",{list}"), "");
     assert_eq!(bundling(&unnamed, &[&k("1.0.0"), l]), "read");
-    assert_eq!(bundling(&unnamed, &[&k("2.0.0"), l]), STALE);
+    // npm does not always look for another one beside what is marked.
+    assert_eq!(bundling(&unnamed, &[&k("2.0.0"), l]), NOT_COMPARED);
     // npm goes by a list of names and by nothing else.
     for list in ["true", r#"{"l":"1"}"#, r#""l""#, r#"["l",7]"#] {
         let odd = needs.replace(r#"["k"]"#, list);
@@ -1588,8 +1937,51 @@ fn what_a_package_brings_along_is_in_its_folder() {
     assert_eq!(of(&[]), MISSING);
 }
 
-/// What came along asks for something itself, and npm adds what does not fit,
-/// also if that came along too.
+/// In version 1 a package brings along what is marked right below it, if it is
+/// not marked itself.
+#[test]
+fn a_mark_in_a_version_1_file_belongs_to_the_package_above_it() {
+    let own = r#"{"dependencies":{"a":"1"}}"#;
+    let b = |mark: &str| format!(r#""b":{{"version":"2.0.0"{mark}}}"#);
+    let mark = r#","bundled":true"#;
+    let of = |a: &str, inner: &str, beside: &str| {
+        let a = format!(
+            r#""a":{{"version":"1.0.0","requires":{{"b":"^1"}}{a},"dependencies":{{{inner}}}}}{beside}"#
+        );
+        state_v1(own, &a)
+    };
+    assert_eq!(of("", &b(mark), ""), V1_AGREES);
+    assert_eq!(of("", &b(""), ""), STALE);
+    assert_eq!(of(mark, &b(mark), ""), NOT_COMPARED);
+    // It is in the folder above.
+    assert_eq!(of("", "", &format!(",{}", b(mark))), NOT_COMPARED);
+}
+
+/// Of what came along with one package a copy can lie where that package had
+/// it, however deep who needs it is. What the project brings along has the
+/// same mark, and then it is not known whose a mark below it is.
+#[test]
+fn a_copy_is_looked_for_where_the_bundle_had_it() {
+    let list =
+        |name: &str| format!(r#""dependencies":{{"{name}":"1"}},"bundleDependencies":["{name}"]"#);
+    let mark = r#""version":"1.0.0","inBundle":true"#;
+    let k = format!(
+        r#""node_modules/a/node_modules/k":{{{mark},{}}}"#,
+        list("m")
+    );
+    let m = format!(
+        r#""node_modules/a/node_modules/k/node_modules/m":{{{mark},{}}}"#,
+        list("j")
+    );
+    let j = format!(r#""node_modules/a/node_modules/j":{{{mark}}}"#);
+    assert_eq!(bundling(&list("k"), &[&k, &m, &j]), "read");
+    // `a` came with the project.
+    let marked = format!(r#""inBundle":true,{}"#, list("k"));
+    assert_eq!(bundling(&marked, &[&k, &m, &j]), MISSING);
+}
+
+/// What came along asks for something itself, and npm can add what does not
+/// fit, also if that came along too.
 #[test]
 fn what_came_along_does_not_leave_out_what_it_needs() {
     let a = r#""dependencies":{"k":"^1.0.0"},"bundleDependencies":["k"]"#;
@@ -1598,8 +1990,8 @@ fn what_came_along_does_not_leave_out_what_it_needs() {
     let l =
         |v: &str| format!(r#""node_modules/a/node_modules/l":{{"version":"{v}","inBundle":true}}"#);
     assert_eq!(bundling(a, &[k, &l("1.0.0")]), "read");
-    assert_eq!(bundling(a, &[k, &l("2.0.0")]), STALE);
-    assert_eq!(bundling(a, &[k]), STALE);
+    assert_eq!(bundling(a, &[k, &l("2.0.0")]), NOT_COMPARED);
+    assert_eq!(bundling(a, &[k]), NOT_COMPARED);
     // One that it brings along by itself.
     let k = k.replace(
         r#""inBundle":true,"#,
@@ -1631,13 +2023,13 @@ fn what_a_project_would_bring_along_is_compared() {
     };
     for member in [false, true] {
         assert_eq!(of("1.0.0", member), "read", "{member}");
-        assert_eq!(of("2.0.0", member), STALE, "{member}");
+        assert_eq!(of("2.0.0", member), NOT_COMPARED, "{member}");
     }
     // What it asks for itself.
     let root = r#"{"workspaces":["p/*"]}"#;
     let a = r#""node_modules/a":{"version":"2.0.0","inBundle":true}"#;
     let got = members_now(root, &[("x", x, x)], &[a]);
-    assert_eq!(got.state("p/x/package.json"), STALE);
+    assert_eq!(got.state("p/x/package.json"), NOT_COMPARED);
 }
 
 /// A package can bring a lockfile, which decides on what is below it. What it
@@ -1669,7 +2061,7 @@ fn an_override_does_not_account_for_what_came_along() {
         pair(manifest, &lock).state("package.json")
     };
     assert_eq!(of(""), "read");
-    assert_eq!(of(r#","inBundle":true"#), STALE);
+    assert_eq!(of(r#","inBundle":true"#), NOT_COMPARED);
 }
 
 /// The state of a project that asks for `p0` to `p19`, each of which has its
@@ -1773,10 +2165,11 @@ fn the_text_of_an_override_is_read_once() {
         assert_eq!(copies(packages, &rules).0, "read");
         TEXTS_READ.get()
     };
-    // Each package asks for two texts of its own, and the rule is one more.
+    // The project asks for each package, and the rule is one more. What the
+    // packages ask for does not count beside it.
     for text in ["1.0.x", "x"] {
-        assert_eq!(of(10, text), 2 * 10 + 1, "{text}");
-        assert_eq!(of(50, text), 2 * 50 + 1, "{text}");
+        assert_eq!(of(10, text), 10 + 1, "{text}");
+        assert_eq!(of(50, text), 50 + 1, "{text}");
     }
 }
 

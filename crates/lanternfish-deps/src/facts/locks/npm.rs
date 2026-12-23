@@ -69,9 +69,17 @@ struct Beside<'t> {
     without_optional: HashSet<u32>,
     /// Whether something was skipped of which it is not known who needs it.
     lost: bool,
-    /// For version 1, `version` and `from` of each entry as written.
-    /// `None` for the later versions.
-    written: Option<Vec<(&'t str, Option<&'t str>)>>,
+    /// For version 1, what each entry has. `None` for the later versions.
+    written: Option<Vec<Written<'t>>>,
+    /// The folder of each entry.
+    folders: Vec<Folder>,
+}
+
+/// Fields of a version 1 entry as written.
+struct Written<'t> {
+    version: &'t str,
+    from: Option<&'t str>,
+    resolved: Option<&'t str>,
 }
 
 /// The entry of a package of this repository.
@@ -93,9 +101,14 @@ struct Asked<'t> {
     /// Whether npm takes the child as it is: the parent brought it along, or
     /// a package above the child has a lockfile that decides.
     as_it_is: bool,
-    /// Whether the child came with a package or its lockfile. npm holds no
-    /// override to it.
+    /// Whether npm holds no override to the child: it came with a package,
+    /// also one of this repository, or has a lockfile of its own.
     came_along: bool,
+    /// Whether the parent or the child came with a package.
+    is_in_bundle: bool,
+    /// The address that the child was fetched from. It can hold credentials,
+    /// so it is only compared.
+    address: Option<&'t str>,
 }
 
 /// Read one lockfile and hand the graph to `then`, with what lies beside it
@@ -164,9 +177,9 @@ fn read_document<'t>(
             without_optional: HashSet::new(),
             lost,
             written: (version == "1").then(Vec::new),
+            folders: Vec::new(),
         },
         resolved: Vec::new(),
-        folders: Vec::new(),
         in_bundle: HashSet::new(),
         bundlers: HashMap::new(),
         bundles: HashMap::new(),
@@ -219,10 +232,8 @@ struct Reader<'t, 'c> {
     caps: &'c LockCaps,
     draft: &'c mut LockDraft,
     beside: Beside<'t>,
-    /// `resolved` of each entry, without its `#...`.
+    /// `resolved` of each entry; of version 1 none.
     resolved: Vec<Option<&'t str>>,
-    /// The folder of each entry.
-    folders: Vec<Folder>,
     /// The entries that came with another package.
     in_bundle: HashSet<u32>,
     /// The package that brought along what is in a folder: the outermost one.
@@ -345,8 +356,8 @@ impl<'t> Reader<'t, '_> {
         }
         let n = self.draft.entries.len() as u32;
         self.draft.entries.push(entry);
-        self.resolved.push(resolved.map(without_fragment));
-        self.folders.push(folder);
+        self.resolved.push(resolved);
+        self.beside.folders.push(folder);
         self.beside.places.set(folder, Slot::Entry(n));
         Ok(n)
     }
@@ -359,11 +370,12 @@ impl<'t> Reader<'t, '_> {
         if is_set("inBundle") || is_set("bundled") {
             self.in_bundle.insert(n);
         }
-        if is_set("hasShrinkwrap") {
+        // A lockfile of a package of this repository decides on nothing here.
+        let is_own = self.beside.own.contains_key(&folder);
+        if is_set("hasShrinkwrap") && !is_own {
             self.locks_below.insert(n);
             self.beside.places.set_locks_below(folder);
         }
-        let is_own = self.beside.own.contains_key(&folder);
         if let (false, Some(Value::Texts(names))) = (is_own, fields.get("bundleDependencies")) {
             let names = names.iter().map(AsRef::as_ref);
             self.bundles.insert(n, names.collect());
@@ -400,11 +412,13 @@ impl<'t> Reader<'t, '_> {
     /// Whether the parent brings along what it asks for here. That goes by the
     /// name: next to that, a package has dependencies like any other. Versions
     /// 2 and 3 repeat the names that the package lists, and npm goes by those
-    /// alone. For version 1 it takes the marked entries right below.
+    /// alone. For version 1 it takes the marked entries right below one that is
+    /// not marked itself.
     fn brings(&self, s: &Stated<'_>, child: u32) -> bool {
         if self.beside.written.is_some() {
-            let folder = self.folders[child as usize];
-            return self.bundlers.get(&folder) == Some(&s.from)
+            let folder = self.beside.folders[child as usize];
+            return self.in_bundle.contains(&child)
+                && !self.in_bundle.contains(&s.parent)
                 && self.beside.places.is_directly_in(folder, s.from);
         }
         let names = self.bundles.get(&s.parent);
@@ -415,7 +429,7 @@ impl<'t> Reader<'t, '_> {
     /// What came along and asks for something is not left out: npm adds what
     /// does not fit.
     fn is_taken_as_it_is(&self, s: &Stated<'_>, child: u32) -> bool {
-        let folder = self.folders[child as usize];
+        let folder = self.beside.folders[child as usize];
         self.beside.places.is_locked_above(folder) || self.brings(s, child)
     }
 
@@ -423,19 +437,24 @@ impl<'t> Reader<'t, '_> {
     /// one further up. If the parent came along itself, its copy can lie where
     /// the package had it that brought both.
     fn lacks_its_own(&self, s: &Stated<'_>, child: u32) -> bool {
-        let folder = self.folders[child as usize];
+        let folder = self.beside.folders[child as usize];
         let bundler = self.bundlers.get(&s.from);
         self.brings(s, child)
             && !self.beside.places.is_directly_in(folder, s.from)
             && (bundler.is_none() || bundler != self.bundlers.get(&folder))
     }
 
-    /// Whether an entry came with a package, or with a lockfile of one.
-    fn came_along(&self, child: u32) -> bool {
-        let folder = self.folders[child as usize];
-        self.in_bundle.contains(&child)
-            || self.locks_below.contains(&child)
-            || self.beside.places.is_locked_above(folder)
+    /// The address of an entry. Version 1 has it in the place of the version,
+    /// but for a package of a registry.
+    fn address_of(&self, child: u32) -> Option<&'t str> {
+        let n = child as usize;
+        match &self.beside.written {
+            None => self.resolved[n],
+            Some(_) if self.draft.entries[n].source == EntrySource::Registry => {
+                self.beside.written.as_ref()?.get(n)?.resolved
+            }
+            Some(written) => Some(written.get(n)?.version),
+        }
     }
 
     // -------------------------------------------------- versions 2 and 3
@@ -662,8 +681,11 @@ impl<'t> Reader<'t, '_> {
                     self.note_bundled(n, folder, o);
                     if let Some(written) = &mut self.beside.written {
                         // An entry has a version that is text.
-                        let version = text(o, "version").flatten().unwrap_or("");
-                        written.push((version, text(o, "from").flatten()));
+                        written.push(Written {
+                            version: text(o, "version").flatten().unwrap_or(""),
+                            from: text(o, "from").flatten(),
+                            resolved: text(o, "resolved").flatten(),
+                        });
                     }
                     self.section(n, folder, o.get("requires"), |_| Some(EdgeKind::NotStated));
                 }
@@ -745,7 +767,11 @@ impl<'t> Reader<'t, '_> {
                         spec: s.spec,
                         kind: s.kind,
                         as_it_is: self.is_taken_as_it_is(s, child),
-                        came_along: self.came_along(child),
+                        came_along: self.in_bundle.contains(&child)
+                            || self.locks_below.contains(&child),
+                        is_in_bundle: self.in_bundle.contains(&child)
+                            || self.in_bundle.contains(&s.parent),
+                        address: self.address_of(child),
                     });
                     self.draft.edges.push(LockEdge {
                         child,
@@ -825,7 +851,7 @@ impl<'t> Reader<'t, '_> {
         let n = child as usize;
         if is_url
             && self.draft.entries[n].source == EntrySource::Registry
-            && self.resolved[n] == Some(without_fragment(spec))
+            && self.resolved[n].map(without_fragment) == Some(without_fragment(spec))
         {
             self.draft.entries[n].source = EntrySource::Other;
         }

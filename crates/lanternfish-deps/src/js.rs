@@ -147,6 +147,8 @@ struct Pkg {
     /// The names that `peerDependenciesMeta` marks as optional.
     optional_peers: HashSet<String>,
     overrides: Vec<npm_join::Override>,
+    /// Whether it names packages that it brings along.
+    bundles: bool,
     deps: Vec<Decl>,
 }
 
@@ -498,8 +500,17 @@ impl<'a> Extractor<'a> {
         if let Some(rules) = v.get("overrides") {
             read_overrides(rules, None, &v, &mut HashMap::new(), &mut overrides);
         }
+        let bundles = ["bundleDependencies", "bundledDependencies"]
+            .iter()
+            .filter_map(|key| v.get(key))
+            .any(|names| match names {
+                Value::Null | Value::Bool(false) => false,
+                Value::Array(names) => !names.is_empty(),
+                _ => true,
+            });
         Some(Pkg {
             overrides,
+            bundles,
             workspaces_unclear,
             file: i,
             dir,
@@ -1080,6 +1091,7 @@ impl<'a> Extractor<'a> {
                 name: p.name.as_deref(),
                 version: p.version.as_deref(),
                 in_full,
+                bundles: p.bundles,
                 declared: p.deps.iter().map(|d| declared(p, d)).collect(),
             }
         }
@@ -1558,14 +1570,9 @@ fn choose_lock<'l>(
     })
 }
 
-/// Whether an override is one: for npm an empty text and `*` leave a
-/// dependency as it is.
-fn says_something(rule: &Value) -> bool {
-    !matches!(rule, Value::String(s) if matches!(s.as_str(), "" | "*"))
-}
-
 /// The rules of `overrides`, those within others included. `below`: the name
 /// that these stand under. `own`: what the project asks for itself, by name.
+/// One that gives nothing is kept: it takes a package out of a wider one.
 /// Nested as deep as the file, which is capped.
 fn read_overrides<'v>(
     rules: &'v Value,
@@ -1585,9 +1592,12 @@ fn read_overrides<'v>(
         let name = at.map_or(key.as_str(), |at| &key[..at]);
         // `$name` is what the project itself asks for under that name. npm
         // passes over a section that has an empty text there.
-        let mut spec = |v: &'v Value| match v {
+        let mut gives = |v: &'v Value| match v {
+            // For npm these leave a dependency as it is. A `$name` that leads
+            // to one gives any version.
+            Value::String(s) if matches!(s.as_str(), "" | "*") => npm_join::Gives::Nothing,
             Value::String(s) => match s.strip_prefix('$') {
-                None => Some(Rc::from(s.as_str())),
+                None => npm_join::Gives::Text(Rc::from(s.as_str())),
                 // The text can be long, and many can name it.
                 Some(name) => {
                     let find = || {
@@ -1597,26 +1607,27 @@ fn read_overrides<'v>(
                             .find(|text| !text.is_empty())
                             .map(Rc::from)
                     };
-                    own.entry(name).or_insert_with(find).clone()
+                    let text = own.entry(name).or_insert_with(find).clone();
+                    text.map_or(npm_join::Gives::Unclear, npm_join::Gives::Text)
                 }
             },
-            _ => None,
+            _ => npm_join::Gives::Unclear,
         };
-        let (spec, says) = match value {
-            Value::Object(inner) => {
-                let own = inner.get(".");
-                (own.and_then(&mut spec), own.is_some_and(says_something))
-            }
-            other => (spec(other), says_something(other)),
+        let gives = match value {
+            Value::Object(inner) => match inner.get(".") {
+                Some(own) => gives(own),
+                None if at.is_none() => npm_join::Gives::Nothing,
+                // npm takes the range of the key.
+                None => npm_join::Gives::Unclear,
+            },
+            other => gives(other),
         };
-        if says {
-            out.push(npm_join::Override {
-                name: name.to_string(),
-                spec,
-                for_all: below.is_none() && at.is_none(),
-                below: below.cloned(),
-            });
-        }
+        out.push(npm_join::Override {
+            name: name.to_string(),
+            gives,
+            for_all: below.is_none() && at.is_none(),
+            below: below.cloned(),
+        });
         if value.is_object() {
             read_overrides(value, Some(&Rc::from(name)), manifest, own, out);
         }

@@ -1363,6 +1363,12 @@ fn a_manifest_with_too_many_facts_is_not_read_in_full() {
 /// In `npm-bundles.json` packages bring others along. npm wrote these
 /// lockfiles, and those with `nothing` changed too: it adds packages to some of
 /// them the next time.
+///
+/// In `npm-overrides.json` the first layouts are written by hand: an override
+/// was added, removed or changed, beside a wider one or a bundle, or a copy of a
+/// package from an address is gone. npm 10.9 and 11.21 locked them and brought
+/// them up to date. The rest was generated. If neither changes the lockfile
+/// (`kept`), it is not out of date.
 #[test]
 fn generated_layouts_are_read_only_if_the_tool_agrees() {
     #[derive(serde::Deserialize)]
@@ -1371,12 +1377,15 @@ fn generated_layouts_are_read_only_if_the_tool_agrees() {
         changed: String,
         moved: Vec<String>,
         read: Vec<String>,
+        #[serde(default)]
+        kept: bool,
         files: std::collections::BTreeMap<String, String>,
     }
     for (text, count) in [
         (include_str!("fixtures/cargo-layouts.json"), 36),
         (include_str!("fixtures/npm-layouts.json"), 36),
         (include_str!("fixtures/npm-bundles.json"), 16),
+        (include_str!("fixtures/npm-overrides.json"), 46),
     ] {
         let layouts: Vec<Layout> = serde_json::from_str(text).unwrap();
         assert_eq!(layouts.len(), count);
@@ -1387,6 +1396,11 @@ fn generated_layouts_are_read_only_if_the_tool_agrees() {
             for manifest in &l.moved {
                 assert_ne!(got.state(manifest), "read", "{name}, {manifest}");
             }
+            let manifests = l.files.keys().filter(|p| p.ends_with("package.json"));
+            for manifest in manifests.filter(|_| l.kept) {
+                let state = got.state(manifest);
+                assert!(!state.contains("stale"), "{name}, {manifest}: {state}");
+            }
             for manifest in &l.read {
                 let state = got.state(manifest);
                 // The tool left something out, and its own lockfile shows it.
@@ -1394,6 +1408,34 @@ fn generated_layouts_are_read_only_if_the_tool_agrees() {
                 let agrees = matches!(&state[..], "read" | "partial features_not_recorded");
                 assert!(agrees || is_short, "{name}, {manifest}: {state}");
             }
+        }
+    }
+}
+
+/// Of two states the one that comes first here is kept, whichever way round
+/// they are met.
+#[test]
+fn the_reasons_have_an_order() {
+    let reason = StartsState::Partial;
+    let order = [
+        reason(StartsReason::ManifestNotRead),
+        StartsState::LockfileNotRead,
+        StartsState::NoOwnEntry,
+        reason(StartsReason::StaleLockfile),
+        reason(StartsReason::DeclarationNotCompared),
+        reason(StartsReason::PackageMissing),
+        reason(StartsReason::PeerNotInstalled),
+        reason(StartsReason::PackageNotReached),
+        reason(StartsReason::OptionalNotRecorded),
+        reason(StartsReason::PeersNotRecorded),
+        reason(StartsReason::FeaturesNotRecorded),
+        StartsState::Read,
+    ];
+    assert_eq!(order.len(), StartsReason::ALL.len() + 3);
+    for (i, a) in order.iter().enumerate() {
+        for b in &order[i..] {
+            assert_eq!(a.first(*b), *a, "{a:?} and {b:?}");
+            assert_eq!(b.first(*a), *a, "{b:?} and {a:?}");
         }
     }
 }
