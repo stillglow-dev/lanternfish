@@ -514,9 +514,17 @@ all_ran "... and every file ran, once"
 mkdir -p "$TMP/inst/ops/install"
 toy="$TMP/inst/ops/install/install-test.sh"
 {
-  sed '/^SRV_PID=/,$d' "$INSTALL_TEST"
+  sed '/^FAILS=0 CHECKS=0$/,$d' "$INSTALL_TEST"
   cat <<'SH'
-rm -rf "$TMP"
+if [ "$MODE" = stop ]; then
+  set -m
+  (trap '' TERM; while :; do mkdir -p "$TMP/x/$RANDOM"; sleep 0.01; done) &
+  note "job$$" $!
+  set +m
+  rm() { sleep 1; command rm "$@"; } # later than the clean-up of the test above
+  note "run$$" $$
+  sleep 300
+fi
 echo "toy: under ${SHELLS[*]}"
 if [ "${SHELLS[0]}" = "/bin/bash --posix" ]; then
   end() { echo "install-test.sh: $1 checks, $2 failed (shells: ${SHELLS[*]})"; exit "$3"; }
@@ -553,5 +561,25 @@ for m in fail killed; do
   truth "... the same with SIGCHLD ignored, in the mode $m" \
     "$([ "$rc" = 1 ] && grep -q '^install-test.sh: FAILED under /bin/bash --posix (' <<<"$out"; echo $?)" "$out"
 done
+# Stopped twice while its runs clean up, which takes them a second each: they
+# finish, the job of each is stopped, though deaf to TERM and still writing,
+# and nothing is left.
+rm -rf "$REC"
+mkdir -p "$REC/tmp" "$TMP/slowrm"
+printf '#!/bin/sh\nsleep 1\nexec %s "$@"\n' "$(command -v rm)" >"$TMP/slowrm/rm"
+chmod +x "$TMP/slowrm/rm"
+set -m
+MODE=stop TMPDIR="$REC/tmp" PATH="$TMP/slowrm:$PATH" bash "$toy" >"$TMP/out" 2>&1 &
+GATE_PID=$!
+set +m
+until [ "$(ls "$REC"/*.pid 2>/dev/null | wc -l)" -ge 4 ] || ! kill -0 "$GATE_PID" 2>/dev/null; do sleep 0.1; done
+sleep 1
+kill -TERM -- "-$GATE_PID"
+sleep 0.5
+kill -TERM -- "-$GATE_PID" 2>/dev/null
+wait_gate 30
+truth "the installer's test stopped twice: nothing is left of its runs, no process and no directory" \
+  "$([ "$rc" = 143 ] && [ -z "$(noted)" ] && [ -z "$(ls "$REC/tmp")" ]; echo $?)" "exit $rc, $out
+$(noted; ls "$REC/tmp")"
 
 [ "$FAILS" -eq 0 ] || exit 1

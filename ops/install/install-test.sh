@@ -74,24 +74,36 @@ if [ "$(id -u)" = 0 ]; then
   exit 1
 fi
 
+# Stopped, a run ends what it started and waits for it before it removes its
+# directory: one that still ran would write there. A second signal must not cut
+# that short. KILL for its own jobs, which keep nothing (and may have been
+# started with TERM ignored); TERM for the runs below, which have jobs too.
+TMP="" STOP=KILL
+[ "${#SHELLS[@]}" -eq 1 ] || STOP=TERM
+cleanup() {
+  trap '' INT TERM HUP
+  local p
+  for p in $(jobs -pr); do
+    kill "-$STOP" -- "-$p" 2>/dev/null || kill "-$STOP" "$p" 2>/dev/null || true
+  done
+  wait 2>/dev/null || true
+  [ -n "$TMP" ] || return 0
+  chmod -R u+rwX "$TMP" 2>/dev/null || true
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/install-test.XXXXXXXX")"
 [ -d "$TMP" ] || exit 1
 TMP="$(cd "$TMP" && pwd -P)"
 if [ "${#SHELLS[@]}" -gt 1 ]; then
-  # One run of this script for each shell. Every one of them must end with 0
-  # and have reached its last line, which says that none of its checks failed.
+  # One run of this script for each shell, with its directory in this one's.
+  # Every one of them must end with 0 and have reached its last line, which
+  # says that none of its checks failed.
   RUNS=()
-  stop_runs() {
-    local p
-    for p in ${RUNS[@]+"${RUNS[@]}"}; do kill -TERM "$p" 2>/dev/null || true; done
-    for p in ${RUNS[@]+"${RUNS[@]}"}; do wait "$p" 2>/dev/null || true; done
-    rm -rf "$TMP"
-  }
-  trap stop_runs EXIT
-  trap 'exit 130' INT
-  trap 'exit 143' TERM HUP
   for n in "${!SHELLS[@]}"; do
-    "${DFL[@]}" bash "$ROOT/ops/install/install-test.sh" --shell "${SHELLS[$n]}" >"$TMP/$n.out" 2>&1 </dev/null &
+    TMPDIR="$TMP" "${DFL[@]}" bash "$ROOT/ops/install/install-test.sh" --shell "${SHELLS[$n]}" >"$TMP/$n.out" 2>&1 </dev/null &
     RUNS+=("$!")
   done
   BAD=""
@@ -101,21 +113,10 @@ if [ "${#SHELLS[@]}" -gt 1 ]; then
     [ "$rc" = 0 ] && grep -q "^install-test.sh: [1-9][0-9]* checks, 0 failed (shells: ${SHELLS[$n]})\$" "$TMP/$n.out" ||
       BAD="$BAD, ${SHELLS[$n]} (exit $rc)"
   done
-  RUNS=()
   if [ -n "$BAD" ]; then echo "install-test.sh: FAILED under ${BAD#, }"; exit 1; fi
   echo "install-test.sh: passed under all ${#SHELLS[@]} shells"
   exit 0
 fi
-SRV_PID="" PORT_PID=""
-cleanup() {
-  # (KILL: the helpers keep nothing, and a suite started with TERM ignored
-  # passes the ignore on to them)
-  [ -z "$SRV_PID" ] || { kill -KILL "$SRV_PID" 2>/dev/null; wait "$SRV_PID" 2>/dev/null; } || true
-  [ -z "$PORT_PID" ] || { kill -KILL "$PORT_PID" 2>/dev/null; wait "$PORT_PID" 2>/dev/null; } || true
-  chmod -R u+rwX "$TMP" 2>/dev/null || true
-  rm -rf "$TMP"
-}
-trap cleanup EXIT
 FAILS=0 CHECKS=0
 
 check() { # name, wanted exit, got exit, output, pattern the output must hold
@@ -385,7 +386,6 @@ EOF
 SRVLOG="$TMP/srv.log"
 : >"$SRVLOG"
 python3 -I "$TMP/srv.py" "$TMP/www" "$TMP/ca/cert.pem" "$TMP/ca/key.pem" "$SRVLOG" >"$TMP/srv.port" 2>"$TMP/srv.err" &
-SRV_PID=$!
 for _ in $(seq 1 100); do [ -s "$TMP/srv.port" ] && break; sleep 0.1; done
 PORT="$(cat "$TMP/srv.port")"
 [ -n "$PORT" ] || { echo "install-test.sh: the HTTPS server did not start" >&2; cat "$TMP/srv.err" >&2; exit 1; }
@@ -2285,7 +2285,6 @@ import socket, sys, time
 s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen(8)
 print(s.getsockname()[1], flush=True)
 time.sleep(3600)' >"$TMP/busy.port" &
-PORT_PID=$!
 for _ in $(seq 1 100); do [ -s "$TMP/busy.port" ] && break; sleep 0.1; done
 BUSY="$(cat "$TMP/busy.port")"
 [ -n "$BUSY" ] || { echo "install-test.sh: no busy port" >&2; exit 1; }
