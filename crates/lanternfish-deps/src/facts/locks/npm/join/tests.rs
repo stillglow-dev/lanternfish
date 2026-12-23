@@ -3316,6 +3316,107 @@ fn an_override_below_the_folder_of_a_member_is_not_compared() {
     assert_eq!(of("p/m/", "^2"), "read");
 }
 
+/// A text of the same length is another one all the same: npm refuses it.
+#[test]
+fn an_override_of_the_same_length_is_another_text() {
+    let own = r#""dependencies":{"a":"^1.0.0"}"#;
+    let a = r#""node_modules/a":{"version":"1.2.0"}"#;
+    let lock = v3(&[&format!(r#""":{{{own}}}"#), a]);
+    let of = |text: &str| {
+        let now = format!(r#"{{{own},"overrides":{{"a":"{text}"}}}}"#);
+        pair(&now, &lock).state("package.json")
+    };
+    assert_eq!(of("^1.0.0"), "read");
+    assert_eq!(of("^1.2.0"), NOT_COMPARED);
+}
+
+/// The project asks for its members by their names, but not for itself, and for
+/// a folder by the name that it gives it. npm keeps a lockfile that follows an
+/// override for a package that is called like one of the two.
+#[test]
+fn an_override_can_have_the_name_of_the_project_or_of_a_folder() {
+    let of = |root: &str, more: &[&str], text: &str| {
+        let mut packages = vec![
+            format!(r#""":{{{root}}}"#),
+            r#""node_modules/a":{"version":"1.0.0","dependencies":{"x":"^1.0.0"}}"#.into(),
+            r#""node_modules/x":{"version":"1.2.0"}"#.into(),
+        ];
+        packages.extend(more.iter().map(|m| m.to_string()));
+        let packages: Vec<&str> = packages.iter().map(String::as_str).collect();
+        let now = format!(r#"{{{root},"overrides":{{"x":"{text}"}}}}"#);
+        join(&[
+            ("package.json", &now),
+            ("package-lock.json", &v3(&packages)),
+            ("lib/package.json", r#"{"name":"x","version":"1.0.0"}"#),
+        ])
+        .state("package.json")
+    };
+    let project = r#""name":"x","dependencies":{"a":"1"}"#;
+    assert_eq!(of(project, &[], "^1.0.0"), "read");
+    assert_eq!(of(project, &[], "1.0.0"), NOT_COMPARED);
+    let folder = r#""name":"r","dependencies":{"a":"1","y":"file:lib"}"#;
+    let lib = [
+        r#""lib":{"name":"x","version":"1.0.0"}"#,
+        r#""node_modules/y":{"resolved":"lib","link":true}"#,
+    ];
+    assert_eq!(of(folder, &lib, "^1.0.0"), "read");
+    assert_eq!(of(folder, &lib, "1.0.0"), NOT_COMPARED);
+}
+
+/// Too few steps to compare an override with what the project declares are said
+/// also if nothing that is installed is asked for by that name.
+#[test]
+fn an_override_that_is_not_compared_for_want_of_steps_is_said() {
+    let long = vec!["^1.0.0"; 40].join(" || ");
+    let own = format!(
+        r#"{{"peerDependencies":{{"a":"{long}"}},"peerDependenciesMeta":{{"a":{{"optional":true}}}}}}"#
+    );
+    let file = SourceFile {
+        path: "package-lock.json".into(),
+        blob_oid: "b1".into(),
+        kind: crate::parser::FileKind::Lockfile,
+        bytes: v3(&[&format!(r#""":{own}"#)]).into_bytes(),
+    };
+    let rule = Override {
+        name: "a".into(),
+        gives: Gives::Text(Rc::from(&long[..])),
+        for_all: true,
+        below: None,
+    };
+    let of = |steps: usize| {
+        let declared = Declared {
+            kind: EdgeKind::Peer,
+            name: "a",
+            spec: &long,
+            optional_peer: true,
+        };
+        let work = RefCell::new(Work::new(steps));
+        let rest = Rest {
+            overrides: std::slice::from_ref(&rule),
+            members_known: true,
+            work: &work,
+        };
+        let project = [project(vec![declared])];
+        let caps = &LockCaps::DEFAULT;
+        occurrence(&file, &project, rest, |_| None, &Limits::DEFAULT, caps).modules[0].state
+    };
+    assert_eq!(of(100), StartsState::Read);
+    assert_eq!(of(1), super::NOT_COMPARED);
+}
+
+/// An optional dependency decides for a peer of the same name. So what is not
+/// there is that one, also if no other package lacks a peer.
+#[test]
+fn an_optional_dependency_decides_for_an_optional_peer_that_is_not_there() {
+    let own = r#"{"dependencies":{"a":"1"}}"#;
+    let a = r#""version":"1.0.0","optionalDependencies":{"b":"^9"},"peerDependencies":{"b":"^1"},"peerDependenciesMeta":{"b":{"optional":true}}"#;
+    let lock = v3(&[
+        &format!(r#""":{own}"#),
+        &format!(r#""node_modules/a":{{{a}}}"#),
+    ]);
+    assert_eq!(pair(own, &lock).state("package.json"), NO_OPTIONAL);
+}
+
 /// npm keeps a lockfile without an optional dependency of which no version
 /// fits.
 #[test]
@@ -3396,6 +3497,42 @@ fn a_copy_that_npm_keeps_below_a_member_is_not_out_of_date() {
     let git = r#""node_modules/a":{"resolved":"git+ssh://git@host.example/o/a.git#0123"}"#;
     let got = members_now(root, &[("m", m, m)], &[own, git]);
     assert_eq!(got.state("p/m/package.json"), NOT_COMPARED);
+}
+
+/// Only what the project or a member needs itself, and what does not come with
+/// a package, is out of date in a version that is not asked for.
+#[test]
+fn what_makes_a_version_out_of_date() {
+    let of = |section: &str, more: &str, mark: &str| {
+        let own = format!(r#""{section}":{{"a":"^1"}}"#);
+        let a = format!(r#""node_modules/a":{{"version":"2.0.0"{mark}}}"#);
+        let lock = v3(&[&format!(r#""":{{{own}}}"#), &a]);
+        pair(&format!("{{{own}{more}}}"), &lock).state("package.json")
+    };
+    assert_eq!(of("dependencies", "", ""), STALE);
+    assert_eq!(of("devDependencies", "", ""), STALE);
+    assert_eq!(of("optionalDependencies", "", ""), NOT_COMPARED);
+    assert_eq!(of("peerDependencies", "", ""), NOT_COMPARED);
+    let bundle = r#","bundleDependencies":["a"]"#;
+    assert_eq!(of("dependencies", bundle, ""), NOT_COMPARED);
+    // The project brought it along when the lockfile was written.
+    let mark = r#","inBundle":true"#;
+    assert_eq!(of("dependencies", "", mark), NOT_COMPARED);
+    // A folder that is no member.
+    let root = r#"{"dependencies":{"f":"file:f"}}"#;
+    let f = r#"{"name":"f","version":"1.0.0","dependencies":{"a":"^1"}}"#;
+    let lock = v3(&[
+        &format!(r#""":{root}"#),
+        &format!(r#""f":{f}"#),
+        r#""node_modules/f":{"resolved":"f","link":true}"#,
+        r#""node_modules/a":{"version":"2.0.0"}"#,
+    ]);
+    let got = join(&[
+        ("package.json", root),
+        ("package-lock.json", &lock),
+        ("f/package.json", f),
+    ]);
+    assert_eq!(got.state("package.json"), NOT_COMPARED);
 }
 
 /// A folder that is asked for by its path is not a member: whether npm goes by

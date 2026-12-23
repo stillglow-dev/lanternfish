@@ -433,9 +433,6 @@ impl<'t, 'b> Join<'t, 'b> {
     /// for itself, and has another text. npm refuses that for the project, and
     /// does not always go by it for a member.
     fn overrules(&self, rest: Rest<'t>) -> Result<bool, UsedUp> {
-        if rest.overrides.is_empty() {
-            return Ok(false);
-        }
         let mut work = rest.work.borrow_mut();
         // The text for each name; `None` if there is more than one.
         let mut asked: HashMap<&str, Option<&str>> = HashMap::new();
