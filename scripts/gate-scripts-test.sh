@@ -202,10 +202,19 @@ gate="$1"
 shift
 source "$gate" --full HEAD
 MOCK
-mkdir "$TMP/slow" "$TMP/broken" "$TMP/nosess" "$TMP/nops"
+mkdir "$TMP/slow" "$TMP/broken" "$TMP/nosess" "$TMP/reused" "$TMP/nops"
 printf '#!/bin/sh\n%s "$@" | awk "{ \\$4 = 0; print }"\n' "$PS" >"$TMP/nosess/ps" # as on macOS
 printf '#!/bin/sh\nsleep 0.3\nexec %s "$@"\n' "$PS" >"$TMP/slow/ps"
 printf '#!/bin/sh\nexit 1\n' >"$TMP/broken/ps"
+# From the second list on, the id of the toy's child is that of a stranger,
+# which started at another time.
+cat >"$TMP/reused/ps" <<'SH'
+#!/bin/sh
+id=0
+[ ! -e "$REC/listed" ] || id="$(cat "$REC/child.pid")"
+: >"$REC/listed"
+"$PS" "$@" | awk -v id="$id" '$1 == id { $2 = 1; $NF = 1999 } { print }'
+SH
 chmod +x "$TMP"/*/ps
 for p in bash python3 mktemp sleep rm ls wc grep; do ln -s "$(command -v "$p")" "$TMP/nops/$p"; done
 START=(env) # what starts the gate
@@ -354,6 +363,10 @@ for stubs in "" "$TMP/nosess"; do
   fi
   gone "... nor are processes whose parent is gone, or with a session of their own${stubs:+, when ps gives no session}" 0
 done
+STUBS="$TMP/reused" gate kin
+truth "a process that got the id of a dead one of theirs is let be" \
+  "$([ "$(noted)" = "$(cat "$REC/child.pid")" ]; echo $?)" "$(noted)"
+kill -KILL $(noted)
 unset LF_GATE_SCRIPT_S
 
 # ---- the runner itself is told to stop: what did not run to its end is no pass

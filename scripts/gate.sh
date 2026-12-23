@@ -900,66 +900,59 @@ def say(data):
 
 
 def family(known, leaders):
-    # The live processes among the known ones, what descends from them, and
-    # the members of the leaders' process groups and, where ps gives its
-    # number (not on macOS), session; parents before their children. A ps
-    # that failed or did not start is not an empty list, and is asked again: what stops the
-    # gate can stop it too, though not through the gate's process group. With
-    # no list at all: the known ones and the leaders' groups (kill takes the
-    # negative number of its leader for a group).
+    # The live processes, each with its start: the known ones (the same start:
+    # the id of a dead one is given to another), what descends from them, and
+    # the members of the leaders' process groups and, where ps gives its number
+    # (not on macOS), session; parents before their children. A ps that failed
+    # or did not start is not an empty list, and is asked again: what stops the
+    # gate can stop it too, though not through the gate's process group. None
+    # stands for no list at all.
     for _ in range(5):
         try:
             ps = subprocess.check_output(["ps", "-ax", "-o", "pid=", "-o", "ppid=", "-o", "pgid=",
-                                          "-o", "sess=", "-o", "stat="],
+                                          "-o", "sess=", "-o", "stat=", "-o", "lstart="],
                                          start_new_session=True, stdin=subprocess.DEVNULL)
             break
         except (OSError, subprocess.CalledProcessError):
             pass
     else:
-        return list({*known, *(-p for p in leaders)})
-    rows = [l.split() for l in ps.decode().splitlines()]
-    rows = [[int(n) for n in r[:3]] + r[3:] for r in rows if len(r) == 5 and r[4][0] != "Z"]
+        return None
+    rows = [l.split(None, 5) for l in ps.decode(errors="replace").splitlines()]
+    rows = [[*map(int, r[:3]), *r[3:]] for r in rows if len(r) == 6 and r[4][0] != "Z"]
     parent = {r[0]: r[1] for r in rows}
-    found = {r[0] for r in rows if r[0] in known or r[2] in leaders or r[3] in map(str, leaders)}
-    while True:
-        more = {p for p in parent if parent[p] in found} - found
-        if not more:
-            break
-        found |= more
-
-    def depth(p):
-        n = 0
-        while p in parent and n < 1000:
-            p, n = parent[p], n + 1
-        return n
-
-    return sorted(found, key=depth)
-
-
-def send(pids, sig):
-    for pid in pids:
-        try:
-            os.kill(pid, sig)
-        except (ProcessLookupError, PermissionError):
-            pass
+    start = {r[0]: r[5] for r in rows}
+    ours = {r[0] for r in rows
+            if known.get(r[0]) == r[5] or r[2] in leaders or r[3] in map(str, leaders)}
+    line = {}  # each process with those above it
+    for p in parent:
+        line[p], q = [], p
+        while q in parent and q not in line[p]:
+            line[p].append(q)
+            q = parent[q]
+    return {p: start[p] for p in sorted(line, key=lambda p: len(line[p])) if ours & set(line[p])}
 
 
 def stop(procs):
-    if not procs:
-        return
     # A file's shell can be dead already: its session shows what is left. Only
     # what runs now gets the TERM: what a file starts after it is its clean-up.
     # A parent gets it before its children: one that saw its child die first
     # would be in its clean-up already when its own TERM came, and be ended.
+    # With no list, the leaders' groups get the signal (for kill, a group is
+    # the negative number of its leader).
     leaders = {p.pid for p in procs}
-    ours = family(leaders, leaders)
-    send(ours, signal.SIGTERM)
-    began = time.monotonic()
-    while ours and time.monotonic() - began < 15:
+    known, sig, began = {}, signal.SIGTERM, time.monotonic()
+    while leaders and time.monotonic() - began < 15:
+        live = family(known, leaders)
+        if live == {}:
+            break
+        known = live or known
+        for pid in (live or [-p for p in leaders]) if sig else ():
+            try:
+                os.kill(pid, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
         time.sleep(0.1)
-        ours = family(ours, leaders)
-        if time.monotonic() - began > 10:
-            send(ours, signal.SIGKILL)
+        sig = signal.SIGKILL if time.monotonic() - began > 10 else None
 
 
 def size(i):
