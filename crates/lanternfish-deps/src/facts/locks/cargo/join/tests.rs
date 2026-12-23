@@ -2869,6 +2869,7 @@ fn a_member_that_is_a_link_leaves_the_lockfile_in_doubt() {
     assert_eq!(run(r#""c", "d/*""#, r#""d/y""#, &["d/x"]), doubt);
     // Cargo compares the text, so this is the start of no path.
     assert_eq!(run(r#""c", "d/*""#, r#""e/../d/x""#, &["d/x"]), doubt);
-    // And `.` is that of all.
+    // And `.` is that of all, in both lists.
+    assert_eq!(run(r#"".", "c", "d/*""#, r#""d/x""#, &["d/x"]), doubt);
     assert_eq!(run(r#""c", "d/*""#, r#"".""#, &["d/x"]), known);
 }

@@ -1423,3 +1423,58 @@ fn a_file_that_is_not_read_counts_once() {
         assert_eq!(found, *named, "case {i}");
     }
 }
+
+/// Two refs that differ by a link, or by a manifest that is not read, do not
+/// share what was parsed: both lists are part of the key of the cache.
+#[test]
+fn what_is_not_read_is_part_of_the_key_of_the_cache() {
+    const ROOT: &str = r#"{"name":"r","workspaces":["p/*"],"dependencies":{"a":"1"}}"#;
+    const OWN: &str = r#"{"lockfileVersion":3,"packages":{
+        "":{"name":"r","workspaces":["p/*"],"dependencies":{"a":"1"}},
+        "node_modules/a":{"version":"1.2.0"}}}"#;
+    let plain: Vec<(&str, &[u8], &str)> = vec![
+        ("100644", b"w/package.json", ROOT),
+        ("100644", b"w/package-lock.json", OWN),
+    ];
+    let with = |entry: (&'static str, &'static [u8], &'static str)| {
+        let mut all = plain.clone();
+        all.push(entry);
+        all
+    };
+    let mut repo = Repo::new("key");
+    repo.pin_entries("refs/heads/a", &plain);
+    repo.pin_entries("refs/heads/b", &with(("120000", b"w/p/x", "../../x")));
+    repo.pin_entries("refs/heads/c", &with(("120000", b"package.json", "x")));
+    let conn = build_with_real_readers(&repo, &opts());
+    let states = rows(
+        &conn,
+        "SELECT s.ref_name, b.roots_state, b.reason FROM bf_lock_module b
+           JOIN module m ON m.id = b.module_id JOIN snapshot s ON s.id = m.snapshot_id
+          ORDER BY s.ref_name",
+    );
+    assert_eq!(
+        states,
+        [
+            "refs/heads/a read -",
+            "refs/heads/b partial declaration_not_compared",
+            "refs/heads/c partial declaration_not_compared",
+        ]
+    );
+}
+
+/// A graph by either side of the merge, or by an older version, is outdated:
+/// its rows and notes lack what the other side reads.
+#[test]
+fn a_graph_of_an_older_resolver_is_outdated() {
+    use lanternfish_deps::facts::store::is_current;
+    let mut repo = Repo::new("older");
+    repo.pin("refs/heads/main", &[("package.json", PKG)]);
+    drop(build_with_real_readers(&repo, &opts()));
+    let conn = Connection::open(repo.root.join("g.db")).unwrap();
+    assert!(is_current(&conn));
+    for old in 5..=11 {
+        let sql = "UPDATE meta SET value = ?1 WHERE key = 'bf_resolver_version'";
+        assert_eq!(conn.execute(sql, [old.to_string()]).unwrap(), 1);
+        assert!(!is_current(&conn), "{old}");
+    }
+}
