@@ -1264,6 +1264,79 @@ const CASES: &[(&str, &str, Files, Want)] = &[
         ],
         Not("a/package.json"),
     ),
+    // --- A form that names no other package, or does and is told.
+    (
+        "n/range-after-npm",
+        "npm:left",
+        &[(
+            "package.json",
+            r#"{"name": "app", "dependencies": {"left": "npm:^1.0.0"}}"#,
+        )],
+        Row,
+    ),
+    (
+        "n/catalog-anchor",
+        "npm:left",
+        &[
+            ("package.json", ALIASED),
+            (
+                "pnpm-workspace.yaml",
+                "catalog:\n  other: &v npm:left@1.0.0\n",
+            ),
+        ],
+        Not("package.json"),
+    ),
+    (
+        "n/catalog-twice",
+        "npm:left",
+        &[
+            ("package.json", ALIASED),
+            (
+                ".yarnrc.yml",
+                "catalog:\n  other: npm:left@1.0.0\ncatalogs:\n  default:\n    other: 1.0.0\n",
+            ),
+        ],
+        Not("package.json"),
+    ),
+    (
+        "n/override-of-the-root",
+        "npm:left",
+        &[(
+            "package.json",
+            r#"{"name": "app", "dependencies": {"other": "npm:left@1"}, "overrides": {"up": "$other"}}"#,
+        )],
+        Not("package.json"),
+    ),
+    (
+        "n/override-with-a-range",
+        "npm:left",
+        &[(
+            "package.json",
+            r#"{"name": "app", "overrides": {"other": "npm:^1"}}"#,
+        )],
+        Healthy,
+    ),
+    (
+        "n/yarn-extension-of-a-member",
+        "npm:left",
+        &[
+            ("package.json", r#"{"name": "app"}"#),
+            (
+                ".yarnrc.yml",
+                "packageExtensions:\n  app@*:\n    dependencies:\n      left: '1'\n",
+            ),
+        ],
+        Not("package.json"),
+    ),
+    (
+        "n/pbr-tests",
+        "pypi:left",
+        &[(
+            "setup.cfg",
+            "[metadata]\nname = app\n[backwards_compat]\ntests_require =\n    left\n",
+        )],
+        Row,
+    ),
     (
         "n/pbr",
         "pypi:left",
