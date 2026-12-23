@@ -27,6 +27,37 @@ use crate::testgit::{Remote, opts};
 /// below it, what [`Stop::OVER_CAP`] writes is far above.
 pub(crate) const CAP: u64 = 1 << 20;
 
+/// What a git from 2.54 on has on disk for `refs/heads/main` in the three
+/// moments when its lock does not say whose it is, as scripts for
+/// [`Stop::arm`]: git is stopped with both files written, and they are put
+/// back to that moment.
+pub(crate) const MOMENTS_WITHOUT_PID: [(&str, &str); 3] = [
+    (
+        "the lock is made, its pid file is not",
+        r#": >"$M/refs/heads/main.lock"; rm -f "$M/refs/heads/main~pid.lock""#,
+    ),
+    (
+        "the pid file is made and still empty",
+        r#": >"$M/refs/heads/main.lock"; : >"$M/refs/heads/main~pid.lock""#,
+    ),
+    (
+        "the pid file is removed, the lock is not yet renamed",
+        r#"rm -f "$M/refs/heads/main~pid.lock""#,
+    ),
+];
+
+/// `name` is locked in `mirror` and nothing says by whom: there is no pid
+/// file, or an empty one. The only locks of its own that a fetch may leave
+/// when it is killed. One with any text in its pid file is not such a lock.
+pub(crate) fn locked_without_pid(mirror: &Path, name: &str) -> bool {
+    let [lock, by] = super::lock_and_pid(mirror, name);
+    lock.exists()
+        && match std::fs::read(by) {
+            Ok(text) => text.is_empty(),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        }
+}
+
 /// A hook that stops git with its ref locks taken, once per [`Stop::arm`].
 pub(crate) struct Stop {
     dir: PathBuf,
