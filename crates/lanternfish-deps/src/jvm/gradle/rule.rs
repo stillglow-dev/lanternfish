@@ -431,8 +431,6 @@ struct Around {
     configurations: bool,
     /// In a `versionCatalogs` block.
     catalogs: bool,
-    /// In the value of an assignment, and in no closure of it.
-    value: bool,
     /// Among the arguments of a call.
     argument: bool,
     /// In the closure of one of [`GIVES`].
@@ -618,9 +616,6 @@ fn unread_code(
                 return Some(line);
             }
         }
-        if now.value && stmt_start(toks, i) {
-            now.value = false;
-        }
         if t.kind == Kind::Punct {
             if t.is_p('{') || t.is_p('(') || t.is_p('[') {
                 // `x[0]("g:a:1")`, `(x)("g:a:1")`.
@@ -641,8 +636,6 @@ fn unread_code(
                 now = around(v, i, now, end);
             } else if t.is_p('}') || t.is_p(')') || t.is_p(']') {
                 now = open.pop().unwrap_or_default();
-            } else if t.is_p('=') && assigns(v, i) {
-                now.value = true;
             }
             if now.deps && !now.quiet && !claimed && !understood(v, i, now, own) {
                 return Some(line);
@@ -672,12 +665,12 @@ fn unread_code(
         if is_head {
             continue;
         }
-        let named = !t.interp || !text.contains('$');
-        if named && !now.quiet && (is_configuration(text) || own.configurations.contains(text)) {
+        if !now.quiet && (is_configuration(text) || own.configurations.contains(text)) {
             // `::implementation`, `this.&implementation`.
-            let refers = v
-                .back(i, 1)
-                .is_some_and(|b| b.is_p('&') || (b.is_p(':') && v.p(i.wrapping_sub(2), ':')));
+            let refers = v.back(i, 1).is_some_and(|b| {
+                (b.is_p('&') && v.p(i.wrapping_sub(2), '.'))
+                    || (b.is_p(':') && v.p(i.wrapping_sub(2), ':'))
+            });
             if t.kind == Kind::Ident && refers {
                 return Some(line);
             }
@@ -757,7 +750,6 @@ fn broken(v: &View<'_>) -> Option<u32> {
 /// What is known inside the bracket at `i`.
 fn around(v: &View<'_>, i: usize, out: Around, claim_end: usize) -> Around {
     let mut now = Around {
-        value: out.value && !v.p(i, '{'),
         configurations: false,
         ..out
     };
