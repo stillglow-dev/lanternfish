@@ -122,13 +122,9 @@ pub struct Current {
     pub len: u64,
     /// BLAKE3 (hex) of the graph.
     pub blake3: String,
-    /// A random id, new with every build.
-    pub id: String,
     /// [`GraphBuilder::format`].
     pub format: String,
-    /// [`NameRule::key`].
-    pub name_rule: String,
-    /// [`input_digest`].
+    /// [`input_digest`]: whether the graph is out of date.
     pub input: String,
 }
 
@@ -472,15 +468,6 @@ fn lock_build(dir: &Path, create: bool) -> Result<Option<File>> {
     }
 }
 
-fn random_id() -> Result<String> {
-    use ring::rand::SecureRandom;
-    let mut b = [0u8; 16];
-    ring::rand::SystemRandom::new()
-        .fill(&mut b)
-        .map_err(|_| anyhow::anyhow!("the system random source failed"))?;
-    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
-}
-
 /// Put the finished file `built` (directly in `dir`'s output directory) in
 /// place as the graph `of.file`: the graph, then `CURRENT`. The older graph
 /// goes with the next [`sweep`].
@@ -741,9 +728,7 @@ impl Host {
             file: graph_name(last.wrapping_add(1)),
             len: 0,
             blake3: String::new(),
-            id: random_id()?,
             format: self.builder.format().to_string(),
-            name_rule: self.rule.key(),
             input,
         };
         publish(dir, &built, stop, of).map(Outcome::Built)
@@ -981,9 +966,7 @@ mod tests {
             file: "graph-1.db".into(),
             len: 0,
             blake3: "0".repeat(64),
-            id: "0".repeat(32),
             format: "test-1".into(),
-            name_rule: "built-in-1".into(),
             input: "0".repeat(64),
         }
     }

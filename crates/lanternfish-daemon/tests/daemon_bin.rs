@@ -1161,8 +1161,8 @@ fn check_config_counts_what_run_removes_as_free() {
     // With the setting on, the graph in use stays.
     write("graph-1.db", 8);
     let current = json!({
-        "file": "graph-1.db", "len": 8 * MIB, "blake3": "0".repeat(64), "id": "0".repeat(32),
-        "format": "f", "name_rule": "r", "input": "0".repeat(64),
+        "file": "graph-1.db", "len": 8 * MIB, "blake3": "0".repeat(64),
+        "format": "f", "input": "0".repeat(64),
     });
     std::fs::write(deps.join("CURRENT"), current.to_string()).unwrap();
     assert!(check(&c, 12).0, "the setting off");

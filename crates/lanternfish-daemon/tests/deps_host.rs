@@ -240,10 +240,7 @@ fn a_published_generation_gives_a_current() {
     assert_eq!(c.file, "graph-1.db");
     assert_eq!(c.len, GRAPH.len() as u64);
     assert_eq!(c.blake3, blake3::hash(GRAPH).to_hex().to_string());
-    assert_eq!(
-        (c.format.as_str(), c.name_rule.as_str()),
-        ("test-1", "built-in-1")
-    );
+    assert_eq!(c.format, "test-1");
     assert_eq!(std::fs::read(fx.dir().join(&c.file)).unwrap(), GRAPH);
     // Private, and nothing of the build is left.
     assert_eq!(fx.files(), ["CURRENT", "graph-1.db", "lock"]);
@@ -298,7 +295,7 @@ fn only_what_a_graph_depends_on_starts_a_build() {
         assert_eq!(fx.builds(), n);
     }
     let cur = fx.current().unwrap();
-    assert_ne!((&cur.id, &cur.input), (&first.id, &first.input));
+    assert_ne!(cur.input, first.input);
     // The older graphs are gone.
     assert_eq!(fx.files(), ["CURRENT", "graph-3.db", "lock"]);
 
