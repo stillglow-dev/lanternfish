@@ -618,6 +618,10 @@ struct Facts {
     root_name_line: Option<u32>,
     includes: Vec<(String, u32)>,
     include_builds: Vec<String>,
+    /// How many `includeBuild` name a build in a way that was read.
+    included: usize,
+    /// An `includeBuild` that was not.
+    include_unread: bool,
     project_dirs: Vec<(String, String)>,
     /// `project(path).name = "x"`: (path, name, line).
     renames: Vec<(String, String, u32)>,
@@ -1110,6 +1114,44 @@ fn block_info(toks: &[Tok], m: &[usize], i: usize, pd: usize, blocks: &[Block]) 
     }
 }
 
+/// The folder that the argument of `includeBuild` names: a string, also in
+/// `file(...)`, `File(...)` or `rootDir.resolve(...)`.
+fn included_path(arg: &[Tok]) -> Option<String> {
+    let mut path = None;
+    for t in arg {
+        match t.kind {
+            Kind::Str if path.is_none() => path = Some(t.text.as_str()),
+            Kind::Ident
+                if [
+                    "File",
+                    "file",
+                    "new",
+                    "resolve",
+                    "rootDir",
+                    "rootProject",
+                    "projectDir",
+                    "settingsDir",
+                ]
+                .contains(&t.text.as_str()) => {}
+            Kind::Punct if ["(", ")", ".", ","].contains(&t.text.as_str()) => {}
+            _ => return None,
+        }
+    }
+    let path = path?;
+    let below = [
+        "$rootDir/",
+        "${rootDir}/",
+        "$settingsDir/",
+        "${settingsDir}/",
+        "${rootProject.projectDir}/",
+    ];
+    let path = below
+        .iter()
+        .find_map(|b| path.strip_prefix(b))
+        .unwrap_or(path);
+    (!path.contains('$') && !path.starts_with('/')).then(|| path.to_string())
+}
+
 fn stmt_start(toks: &[Tok], i: usize) -> bool {
     let Some(t) = toks.get(i) else {
         return false;
@@ -1291,6 +1333,10 @@ impl Scanner<'_> {
             }
             i += 1;
         }
+        if self.settings {
+            let named = self.toks.iter().filter(|t| t.is_id("includeBuild"));
+            self.f.include_unread = named.count() > self.f.included;
+        }
         // After the nesting cap.
         self.f.uses.extend(applied.map(|(_, line, named)| Applied {
             named,
@@ -1460,10 +1506,9 @@ impl Scanner<'_> {
         }
         if t.is_id("includeBuild") {
             let (args, end) = call_args(self.toks, self.m, i)?;
-            if let Some([s]) = args.first().map(Vec::as_slice) {
-                if s.kind == Kind::Str {
-                    self.f.include_builds.push(s.text.clone());
-                }
+            if let Some(path) = args.first().and_then(|a| included_path(a)) {
+                self.f.include_builds.push(path);
+                self.f.included += 1;
             }
             return Some(end);
         }

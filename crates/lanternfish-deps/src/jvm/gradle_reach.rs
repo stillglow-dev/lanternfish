@@ -267,19 +267,30 @@ pub(super) fn plugins(toks: &[Tok], m: &[usize]) -> Vec<(usize, u32, Named)> {
 }
 
 /// The plugins that a `gradlePlugin` block registers: how the id is named,
-/// and the simple name of the class, when it is a literal.
+/// and the simple name of the class, when it is a literal. A block that gives
+/// an id and no class can be a later change of one: its class is not known.
 pub(super) fn registered(toks: &[Tok], m: &[usize]) -> Vec<(Named, Option<String>)> {
     let mut out = Vec::new();
     // `(id, class)` of every open block.
     type Frame = (Option<Named>, Option<Option<String>>);
     let mut open: Vec<Frame> = Vec::new();
+    // How many blocks are open from the one of a person on.
+    let mut people = 0usize;
     for (i, t) in toks.iter().enumerate() {
         step(1);
         if t.is_p('{') {
+            // `developer { id = ... }` of a POM is a person.
+            let person = i.checked_sub(1).and_then(|k| toks.get(k));
+            people += usize::from(people > 0 || person.is_some_and(|p| p.is_id("developer")));
             open.push((None, None));
         } else if t.is_p('}') {
-            if let Some((id, Some(class))) = open.pop() {
-                out.push((id.unwrap_or(Named::Computed), class));
+            let of_person = people > 0;
+            people = people.saturating_sub(1);
+            match open.pop() {
+                _ if of_person => {}
+                Some((id, Some(class))) => out.push((id.unwrap_or(Named::Computed), class)),
+                Some((Some(id), None)) => out.push((id, None)),
+                _ => {}
             }
         }
         let class = t.is_id("implementationClass");
@@ -287,11 +298,11 @@ pub(super) fn registered(toks: &[Tok], m: &[usize]) -> Vec<(Named, Option<String
             continue;
         }
         let Some(next) = toks.get(i + 1) else { break };
-        let from = if next.is_p('=') || next.is_p('(') {
+        let from = if next.is_p('=') || (class && next.is_p('(')) {
             i + 2
         } else if next.is_p('.') && toks.get(i + 2).is_some_and(|s| s.is_id("set")) {
             i + 4
-        } else if next.kind == Kind::Str {
+        } else if class && next.kind == Kind::Str {
             i + 1
         } else {
             continue;
@@ -306,7 +317,10 @@ pub(super) fn registered(toks: &[Tok], m: &[usize]) -> Vec<(Named, Option<String
                 _ => None,
             });
         } else {
-            top.0 = Some(named(v).unwrap_or(Named::Computed));
+            top.0 = Some(match named(v) {
+                Some(Named::Class(_)) | None => Named::Computed,
+                Some(n) => n,
+            });
         }
     }
     out
