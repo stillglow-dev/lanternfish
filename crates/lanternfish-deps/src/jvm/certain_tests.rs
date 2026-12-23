@@ -724,6 +724,376 @@ fn a_kotlin_name_is_certain_when_one_place_gives_it() {
     }
 }
 
+const POM: &str = "pom.xml";
+
+fn pom(id: &str, body: &str) -> String {
+    format!(
+        "<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId><artifactId>{id}</artifactId><version>1</version>{body}</project>"
+    )
+}
+
+/// The POM `id` with the parent `g:r` of `version`.
+fn child(id: &str, version: &str, body: &str) -> String {
+    format!(
+        "<project><modelVersion>4.0.0</modelVersion><parent><groupId>g</groupId><artifactId>r</artifactId><version>{version}</version></parent><artifactId>{id}</artifactId>{body}</project>"
+    )
+}
+
+/// The dependency on [`LEFT`] with `more`, such as its version.
+fn left(more: &str) -> String {
+    format!(
+        "<dependency><groupId>org.ex</groupId><artifactId>left</artifactId>{more}</dependency>\n"
+    )
+}
+
+fn version(v: &str) -> String {
+    left(&format!("<version>{v}</version>"))
+}
+
+fn uses(all: &str) -> String {
+    format!("<dependencies>{all}</dependencies>")
+}
+
+fn manages(all: &str) -> String {
+    format!("<dependencyManagement>{}</dependencyManagement>", uses(all))
+}
+
+fn properties(all: &str) -> String {
+    format!("<properties>{all}</properties>")
+}
+
+fn profile(id: &str, body: &str) -> String {
+    format!("<profile><id>{id}</id>{body}</profile>")
+}
+
+const ON: &str = "<activation><activeByDefault>true</activeByDefault></activation>";
+const FILE: &str = "<activation><file><exists>pom.xml</exists></file></activation>";
+
+/// A POM that uses [`LEFT`] in the version `v` of its properties, which is 1
+/// and 7 in the profile `p`, with the `.mvn/maven.config` `config`.
+fn with_config(v: &str, config: &str) -> Files<'static> {
+    let own = properties("<va>1</va><vb>1</vb>") + &uses(&version(v));
+    let gated = profile("p", &properties("<va>7</va>"));
+    let body = format!("{own}<profiles>{gated}</profiles>");
+    vec![
+        (POM, pom("r", &body)),
+        (".mvn/maven.config", config.to_string()),
+    ]
+}
+
+/// Maven adds `.mvn/maven.config` to every command line.
+#[test]
+fn the_options_of_a_build_give_its_properties() {
+    for (config, want) in [
+        ("", Some("1")),
+        ("-T4\n-B\n", Some("1")),
+        ("-Dvb=2", Some("1")),
+        ("-Dva=2", Some("2")),
+        ("-Dvb=3\n-Dva=2\n", Some("2")),
+        ("-Dva=2\r\n", Some("2")),
+        ("-D\nva=2", Some("2")),
+        ("-D va=2", Some("2")),
+        ("-D=va=2", Some("2")),
+        ("--define\nva=2", Some("2")),
+        ("--define=va=2", Some("2")),
+        ("# x\n\n-Dva=2", Some("2")),
+        ("# -Dva=2", Some("1")),
+        ("\"-Dva=2\"", Some("2")),
+        ("-Dva", Some("true")),
+        ("-Dva=2\n-Dva=3", Some("3")),
+        // Maven 3.9 has one argument for each line, an older one several.
+        ("-Dva=2 -Dvb=3", None),
+        ("-Dvb=3 -Dva=2", None),
+        ("--define va=2", None),
+        ("-Dva =2", None),
+        // A settings file can give any property a value.
+        ("-s\nset.xml", None),
+        ("-sset.xml", None),
+        ("--settings=set.xml", None),
+        ("--settings\nset.xml", None),
+        ("-gs\nset.xml", None),
+        ("--global-settings=set.xml", None),
+        // A profile that is made active.
+        ("-Pp", None),
+        ("-P p", None),
+        ("-P\np", None),
+        ("-Pq,p", None),
+        ("-P+p", None),
+        ("-P?p", None),
+        ("--activate-profiles\np", None),
+        ("--activate-profiles=p", None),
+        ("-Pq", Some("1")),
+        ("-P!p", Some("1")),
+        ("-P-p", Some("1")),
+        ("-Pp\n-Dva=2", Some("2")),
+    ] {
+        let files = with_config("${va}", config);
+        assert_eq!(both(&files, POM).as_deref(), want, "{config:?}");
+    }
+    // What a POM says of itself is not changed, but its short names are.
+    for (v, config, want) in [
+        ("${project.version}", "-Dproject.version=9", "1"),
+        ("${pom.version}", "-Dpom.version=9", "1"),
+        ("${project.version}", "-s\nset.xml", "1"),
+        ("${version}", "-Dversion=9", "9"),
+        ("${version}", "-Dva=9", "1"),
+        ("5", "-s\nset.xml", "5"),
+    ] {
+        let of = both(&with_config(v, config), POM);
+        assert_eq!(of.as_deref(), Some(want), "{v} {config}");
+    }
+}
+
+/// The options stand above a profile and count in a BOM of the build too.
+#[test]
+fn the_options_of_a_build_count_for_every_pom() {
+    let own = properties("<va>1</va>") + &uses(&version("${va}"));
+    let on = profile("p", &format!("{ON}{}", properties("<va>7</va>")));
+    let import = "<dependency><groupId>g</groupId><artifactId>bom</artifactId><version>1</version><type>pom</type><scope>import</scope></dependency>";
+    let bom = pom(
+        "bom",
+        &(properties("<va>4</va>") + &manages(&version("${va}"))),
+    );
+    let config = |c: &str| (".mvn/maven.config", c.to_string());
+    let gated = vec![
+        (POM, pom("r", &format!("{own}<profiles>{on}</profiles>"))),
+        config("-Dva=2"),
+    ];
+    assert_eq!(both(&gated, POM).as_deref(), Some("2"));
+    for (c, want) in [("-Dva=2", "2"), ("-Dvb=2", "4")] {
+        let files = vec![
+            (POM, pom("r", &(manages(import) + &uses(&left(""))))),
+            ("bom/pom.xml", bom.clone()),
+            config(c),
+        ];
+        assert_eq!(both(&files, POM).as_deref(), Some(want), "{c}");
+    }
+    // Those of a folder count when the build starts there.
+    let sub = |more: Files<'static>| {
+        let mut files = vec![
+            ("a/pom.xml", pom("a", &own)),
+            ("a/.mvn/maven.config", "-Dva=2".to_string()),
+        ];
+        files.extend(more);
+        both(&files, "a/pom.xml")
+    };
+    assert_eq!(sub(vec![]).as_deref(), Some("2"));
+    assert_eq!(sub(vec![(POM, pom("r", ""))]), None);
+    assert_eq!(sub(vec![config("-Dva=3")]), None);
+    // Only so many are looked at, and then no property is certain.
+    let nested = |n: usize| {
+        let dir = |k: usize| vec!["d"; k].join("/");
+        let all = (1..=n).map(|k| {
+            (
+                format!("{}/.mvn/maven.config", dir(k)),
+                "-Dvb=1".to_string(),
+            )
+        });
+        let mut owned: Vec<(String, String)> = all.collect();
+        owned.push((format!("{}/pom.xml", dir(n)), pom("a", &own)));
+        let out = parse_all(&owned, &[]);
+        out.dependencies[0]
+            .constraint
+            .as_ref()
+            .is_some_and(|c| c.parsed)
+    };
+    assert!(nested(8));
+    assert!(!nested(9));
+    let many = |n: usize| {
+        let config = format!("{}-Dvc=1\n", "-Dvb=1\n".repeat(n - 1));
+        both(&with_config("${va}", &config), POM)
+    };
+    assert_eq!(many(512).as_deref(), Some("1"));
+    assert_eq!(many(513), None);
+    // Those further up count below.
+    let files = vec![("a/pom.xml", pom("a", &own)), config("-Dva=2")];
+    assert_eq!(both(&files, "a/pom.xml").as_deref(), Some("2"));
+}
+
+/// `-f` names another file in the place of `pom.xml`.
+#[test]
+fn a_build_of_another_file_is_noted() {
+    let noted = |config: &str| {
+        let owned = [
+            (POM.to_string(), pom("r", "")),
+            ("a/pom.xml".to_string(), pom("a", "")),
+            (".mvn/maven.config".to_string(), config.to_string()),
+        ];
+        let of = super::tests::notes_of(&owned);
+        of.iter().any(|p| p == ".mvn/maven.config")
+    };
+    for c in [
+        "-f\nx.xml",
+        "-fx.xml",
+        "--file=x.xml",
+        "--file\nx.xml",
+        "-fb",
+    ] {
+        assert!(noted(c), "{c}");
+    }
+    for c in [
+        "-fae",
+        "-ff",
+        "-fn",
+        "-f\npom.xml",
+        "-fa/pom.xml",
+        "-fa",
+        "-B",
+    ] {
+        assert!(!noted(c), "{c}");
+    }
+}
+
+/// Maven takes the POM above only when it has the version that is named.
+#[test]
+fn a_parent_of_an_unknown_version_is_not_certain() {
+    let root = |v: &str, props: &str| {
+        let body = properties(props) + &manages(&version("5"));
+        pom("r", &body).replace("<version>1<", &format!("<version>{v}<"))
+    };
+    let run = |has: &str, props: &str, want: &str, config: &str| {
+        let files = vec![
+            (POM, root(has, props)),
+            ("a/pom.xml", child("a", want, &uses(&left("")))),
+            (".mvn/maven.config", config.to_string()),
+        ];
+        both(&files, "a/pom.xml")
+    };
+    let rev = "<revision>1</revision>";
+    for (has, props, want, config, certain) in [
+        ("1", "", "1", "", true),
+        ("${revision}", rev, "${revision}", "", true),
+        ("${revision}", rev, "1", "", true),
+        ("${revision}", rev, "3", "", false),
+        ("${revision}", "", "3", "-Drevision=1", false),
+        ("${revision}", "", "${revision}", "-Drevision=1", true),
+        ("${revision}", rev, "4", "-Drevision=4", true),
+        ("${revision}", "", "3", "", false),
+        ("${revision}", "", "1", "-Drevision=1 -Dx=2", false),
+        ("${revision}", "", "1", "-Dx=2 -Drevision=1", false),
+        ("${revision}", "", "${revision}", "-Drevision=1 -Dx=2", true),
+        ("1", "", "3", "", false),
+        ("1", "", "[1,2)", "", true),
+        ("1", "", "[2,3)", "", false),
+    ] {
+        let of = run(has, props, want, config);
+        let of = of.as_deref();
+        assert_eq!(of, certain.then_some("5"), "{has} {props} {want} {config}");
+    }
+}
+
+/// Of two entries for one package the last counts, also in a profile.
+#[test]
+fn a_dependency_that_a_profile_has_twice_is_not_certain() {
+    // Each row by its line, as `(version, whether it is certain)`.
+    let rows = |body: &str| {
+        let owned = [(POM.to_string(), pom("r", body))];
+        let out = parse_all(&owned, &[]);
+        let of = out.dependencies.iter().map(|d| {
+            let c = d.constraint.as_ref().expect("a version");
+            (c.raw.clone(), c.parsed)
+        });
+        of.collect::<Vec<_>>()
+    };
+    let has = |v: &str| uses(&version(v));
+    let gate = |id: &str, on: &str, body: &str| profile(id, &format!("{on}{body}"));
+    let managed = |v: &str| manages(&version(v));
+    let plain = uses(&left(""));
+    let twice = uses(&(version("1") + &version("2")));
+    let same = uses(&(version("1") + &version("1")));
+    let no = |v: &str| (v.to_string(), false);
+    let yes = |v: &str| (v.to_string(), true);
+    for (all, want) in [
+        (gate("p", ON, &twice), vec![no("1"), no("2")]),
+        (gate("p", "", &twice), vec![no("1"), no("2")]),
+        (gate("p", ON, &same), vec![yes("1"), yes("1")]),
+        // A later profile stands above, when both can be active.
+        (
+            gate("p", FILE, &has("1")) + &gate("q", FILE, &has("2")),
+            vec![no("1"), yes("2")],
+        ),
+        (
+            gate("p", FILE, &has("1")) + &gate("q", "", &has("2")),
+            vec![yes("1"), yes("2")],
+        ),
+        (
+            gate("p", FILE, &has("1")) + &gate("q", FILE, &has("1")),
+            vec![yes("1"), yes("1")],
+        ),
+        // So does what it manages.
+        (
+            gate("p", FILE, &(managed("1") + &plain)) + &gate("q", FILE, &managed("2")),
+            vec![no("1")],
+        ),
+        (
+            gate("p", FILE, &(managed("1") + &plain)) + &gate("q", "", &managed("2")),
+            vec![yes("1")],
+        ),
+        (
+            gate("q", FILE, &managed("2")) + &gate("p", FILE, &(managed("1") + &plain)),
+            vec![yes("1")],
+        ),
+    ] {
+        let body = format!("<profiles>{all}</profiles>");
+        assert_eq!(rows(&body), want, "{all}");
+        // The facts of the same profile.
+        let files = vec![(POM, pom("r", &body))];
+        let first = profile_fact(&files, "p");
+        let known = want[0].1.then(|| want[0].0.clone());
+        assert_eq!(first, known, "{all}");
+    }
+}
+
+/// The value of [`LEFT`] in the profile `id` of [`POM`], by the build facts.
+fn profile_fact(files: &Files<'_>, id: &str) -> Option<String> {
+    let all = facts_of(files);
+    let m = all.iter().find(|m| m.manifest_path == POM)?;
+    let cond = format!("profile:{id}");
+    let f = m.facts.iter().find(|f| f.condition.as_ref() == Some(&cond));
+    select_all(&m.sources, f?, Slot::Declared)?.value
+}
+
+/// The row of a package that can have another name says so itself.
+#[test]
+fn a_row_whose_name_is_in_doubt_is_marked() {
+    let run = |name: &str, gated: &str| {
+        let on = profile("p", &format!("{ON}{}", properties(gated)));
+        let dep = format!(
+            "<dependency><groupId>org.ex</groupId><artifactId>{name}</artifactId><version>1</version></dependency>"
+        );
+        let body = properties("<n>left</n>") + &uses(&dep) + &format!("<profiles>{on}</profiles>");
+        let out = parse_all(&[(POM.to_string(), pom("r", &body))], &[]);
+        let row = out.dependencies[0].clone();
+        assert_eq!(row.coordinate.name, LEFT);
+        matches!(row.target, crate::model::Resolution::Unresolved { reason } if reason.contains("another one"))
+    };
+    assert!(run("${n}", "<n>right</n>"));
+    assert!(!run("${n}", "<n>left</n>"));
+    assert!(!run("${n}", "<m>right</m>"));
+    assert!(!run("left", "<n>right</n>"));
+}
+
+/// A profile that declares a dependency again does not have the version of
+/// the POM, also when it changes a property of that.
+#[test]
+fn a_profile_replaces_what_the_pom_declares() {
+    let body = |gated: &str| {
+        let on = profile("p", &format!("{ON}{}{gated}", properties("<va>8</va>")));
+        let own = properties("<va>2</va>") + &manages(&version("5")) + &uses(&version("1.${va}"));
+        vec![(POM, pom("r", &format!("{own}<profiles>{on}</profiles>")))]
+    };
+    let values = |files: &Files<'_>| {
+        let all = facts_of(files);
+        let of = all[0].facts.iter().filter(|f| f.role == Role::Direct);
+        let of = of.filter(|f| f.condition.is_some());
+        let of = of.filter_map(|f| select_all(&all[0].sources, f, Slot::Declared)?.value);
+        of.collect::<Vec<_>>()
+    };
+    assert_eq!(values(&body("")), ["1.8"]);
+    assert_eq!(values(&body(&uses(&left("")))), ["5"]);
+    assert_eq!(values(&body(&uses(&version("6")))), ["6"]);
+}
+
 /// A class of the build logic sets a property of the project that it gets,
 /// and the script of the build logic only one of its own.
 #[test]
@@ -801,6 +1171,76 @@ fn a_catalog_can_be_changed_from_anywhere_in_the_settings() {
             .into(),
     ));
     assert_eq!(both(&files, A), None);
+}
+
+/// The options stand above the property of a profile for its own
+/// dependencies too, and a name that they can change is noted below.
+#[test]
+fn the_options_of_a_build_stand_above_a_profile() {
+    let own = properties("<va>7</va>") + &uses(&version("${va}"));
+    let gated = profile("p", &format!("{ON}{own}"));
+    let run = |config: &str| {
+        let files = vec![
+            (POM, pom("r", &format!("<profiles>{gated}</profiles>"))),
+            (".mvn/maven.config", config.to_string()),
+        ];
+        let of = row(&files, POM, LEFT);
+        assert_eq!(of, profile_fact(&files, "p"), "{config}");
+        of
+    };
+    assert_eq!(run("").as_deref(), Some("7"));
+    assert_eq!(run("-Dva=2").as_deref(), Some("2"));
+    // Also when another profile gives one more value.
+    let other = profile("q", &format!("{FILE}{}", properties("<va>9</va>")));
+    for (config, want) in [("", None), ("-Dva=2", Some("2"))] {
+        let body = format!("<profiles>{gated}{other}</profiles>");
+        let files = vec![
+            (POM, pom("r", &body)),
+            (".mvn/maven.config", config.to_string()),
+        ];
+        assert_eq!(row(&files, POM, LEFT).as_deref(), want, "{config}");
+        assert_eq!(profile_fact(&files, "p").as_deref(), want, "{config}");
+    }
+    let dep = "<dependency><groupId>org.ex</groupId><artifactId>${n}</artifactId><version>1</version></dependency>";
+    let noted = |config: &str| {
+        let root = pom("r", &(properties("<n>left</n>") + &uses(dep)));
+        let owned = [
+            (POM.to_string(), root),
+            ("a/pom.xml".to_string(), child("a", "1", "")),
+            (".mvn/maven.config".to_string(), config.to_string()),
+        ];
+        let of = super::tests::notes_of(&owned);
+        of.iter().any(|p| p == "a/pom.xml")
+    };
+    assert!(!noted("-Dva=1"));
+    assert!(noted("-s\nset.xml"));
+}
+
+/// The same for what the POM manages: the entry of a profile stands, and one
+/// that a profile of the parent replaces is not known.
+#[test]
+fn a_managed_version_in_a_profile_is_that_of_the_last_entry() {
+    let gate = |id: &str, all: &str| {
+        let on = profile(id, &format!("{ON}{all}"));
+        format!("<profiles>{on}</profiles>")
+    };
+    let value = |root: &str, a: &str| {
+        let files = vec![(POM, pom("r", root)), ("a/pom.xml", child("a", "1", a))];
+        let all = facts_of(&files);
+        let m = all.iter().find(|m| m.manifest_path == "a/pom.xml");
+        let m = m.expect("the module");
+        let mut of = m.facts.iter().filter(|f| f.role == Role::Managed);
+        let f = of.find(|f| f.condition.as_deref() == Some("profile:p"));
+        select_all(&m.sources, f?, Slot::Declared)?.value
+    };
+    let entry = properties("<va>2</va>") + &manages(&version("1.${va}"));
+    let eight = properties("<va>8</va>");
+    let p = gate("p", &eight);
+    assert_eq!(value(&entry, &p).as_deref(), Some("1.8"));
+    let other = entry.clone() + &gate("q", &manages(&version("3")));
+    assert_eq!(value(&other, &p), None);
+    let own = entry.clone() + &gate("p", &(eight + &manages(&version("6"))));
+    assert_eq!(value("", &own).as_deref(), Some("6"));
 }
 
 /// The version that the Kotlin plugin gives `kotlin("stdlib")` hangs on the

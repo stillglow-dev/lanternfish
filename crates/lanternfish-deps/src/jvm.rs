@@ -68,6 +68,12 @@ fn detect_jvm(paths: &[&str]) -> Vec<FileRequest> {
         b if b.ends_with(".gradle") || b.ends_with(".gradle.kts") => Some(FileKind::Manifest),
         _ => None,
     });
+    // The options of a Maven build.
+    let config = |p: &&&str| crate::facts::maven::is_config(p);
+    reqs.extend(paths.iter().filter(config).map(|p| FileRequest {
+        path: (*p).to_string(),
+        kind: FileKind::Manifest,
+    }));
     // Build-logic Kotlin sources, for literal project-name tables such as
     // JUnit's `artifactGroup` (scanned, never compiled or evaluated).
     // With its Java and Groovy sources they also say whether a plugin
@@ -88,6 +94,7 @@ fn parse_jvm(input: &ParseInput<'_>, index: Option<&PomIndex>) -> ParseOutput {
     let mut out = Out::new(input.limits);
     let mut poms = Vec::new();
     let mut gradle_files = Vec::new();
+    let mut options = Vec::new();
     for f in input.files {
         let text = match std::str::from_utf8(&f.bytes) {
             // A UTF-8 BOM (common from Windows editors) is not content.
@@ -104,11 +111,14 @@ fn parse_jvm(input: &ParseInput<'_>, index: Option<&PomIndex>) -> ParseOutput {
         };
         if basename(&f.path) == "pom.xml" {
             poms.push((f, text));
+        } else if crate::facts::maven::is_config(&f.path) {
+            let of = crate::facts::maven::parse_maven_config(&f.path, &f.blob_oid, text);
+            options.push((f, of));
         } else {
             gradle_files.push((f, text));
         }
     }
-    maven::extract(&poms, input, index, &mut out);
+    maven::extract(&poms, &options, input, index, &mut out);
     gradle::extract(&gradle_files, input, &mut out);
     out.finish()
 }
