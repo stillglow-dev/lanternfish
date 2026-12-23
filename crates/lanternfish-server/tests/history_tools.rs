@@ -4915,7 +4915,7 @@ fn list_commits_walk_killed_at_its_wall_is_terminal() {
 /// the waiting page's refusal leaves the chain to the page that holds it.
 #[test]
 fn list_commits_page_waiting_for_its_chain_honours_cancel() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     let t = two_repos();
     // Long enough that the held walk is not cut off while the two pages
     // below are refused.
@@ -4951,22 +4951,23 @@ fn list_commits_page_waiting_for_its_chain_honours_cancel() {
         let before = ticks.elapsed();
         // Each refusal many times over, so that one that comes late adds up:
         // together they take a small part of the limit, and half a second's
-        // delay in each is past it. A single one has two seconds, counted
-        // as the machine gives them to this process.
+        // delay in each is past it. A single one has two seconds. Both are
+        // counted in ticks: neither goes on while this process stands still.
         const TIMES: usize = 20;
         const LIMIT: Duration = Duration::from_secs(10);
         const EACH: Duration = Duration::from_secs(2);
         let refused = |token: &dyn Fn() -> CancelToken, code, why: &str| {
-            let t0 = Instant::now();
+            let all = ticks::Ticks::start();
             for _ in 0..TIMES {
                 let bob = Principal::user("bob");
                 let t = ticks::Ticks::start();
                 let e = tools::call(&core, &bob, "list_commits", &resume, token()).expect_err(why);
-                assert!(t.elapsed() < EACH, "{why}, but late: {:?}", t.elapsed());
+                let took = t.elapsed();
+                assert!(took < EACH, "{why}, but late: {took:?}");
                 assert_eq!(e.code, code);
                 assert!(!holder.is_finished(), "waited for the other page");
-                let took = t0.elapsed();
-                assert!(took < LIMIT, "{why}, but late: {took:?}");
+                let took = all.elapsed();
+                assert!(took < LIMIT, "{why}, but late together: {took:?}");
             }
         };
         let cancelled = || {

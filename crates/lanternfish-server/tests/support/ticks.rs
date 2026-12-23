@@ -3,41 +3,70 @@
 //! A test that says "answered within two seconds" by the wall clock fails
 //! at random on a busy machine; one that allows a minute no longer sees a
 //! product that sleeps for five seconds. [`Ticks`] counts short sleeps of
-//! a thread of the test itself: while the machine runs nothing, or hardly
-//! anything, of this process, the count hardly moves either. A product
-//! that waits is seen in full, because the thread goes on counting.
+//! a thread of the test itself, each at the time it really took, so the
+//! count does not fall behind the clock on a machine that keeps up. A sleep
+//! that took far longer than it should counts only [`MOST`]: the machine
+//! did not run this process meanwhile. A product that waits is seen in
+//! full, because the thread goes on counting.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub const TICK: Duration = Duration::from_millis(20);
 
+/// The most that one tick counts. A thread that sleeps for [`TICK`] on a
+/// machine that has a processor for it is back well before this.
+const MOST: Duration = Duration::from_millis(30);
+
+/// What the ticks came to, and when the last one was counted.
+#[derive(Debug, Clone, Copy)]
+struct Count {
+    sum: Duration,
+    last: Instant,
+}
+
+impl Count {
+    /// The count at `now`, with the tick that is still running.
+    fn at(self, now: Instant) -> Duration {
+        self.sum + now.saturating_duration_since(self.last).min(MOST)
+    }
+}
+
 pub struct Ticks {
-    n: Arc<AtomicU32>,
+    count: Arc<Mutex<Count>>,
     done: Arc<AtomicBool>,
 }
 
 impl Ticks {
     pub fn start() -> Ticks {
         let t = Ticks {
-            n: Arc::new(AtomicU32::new(0)),
+            count: Arc::new(Mutex::new(Count {
+                sum: Duration::ZERO,
+                last: Instant::now(),
+            })),
             done: Arc::new(AtomicBool::new(false)),
         };
-        let (n, done) = (t.n.clone(), t.done.clone());
+        let (count, done) = (t.count.clone(), t.done.clone());
         std::thread::spawn(move || {
             while !done.load(Ordering::SeqCst) {
                 std::thread::sleep(TICK);
-                n.fetch_add(1, Ordering::SeqCst);
+                let mut c = count.lock().unwrap();
+                let now = Instant::now();
+                *c = Count {
+                    sum: c.at(now),
+                    last: now,
+                };
             }
         });
         t
     }
 
-    /// The ticks counted since the start, as a duration: never more than
-    /// the wall clock's, and less on a machine that did not keep up.
+    /// The time counted since the start: never more than the wall clock's,
+    /// the same on a machine that keeps up, and less on one that did not.
     pub fn elapsed(&self) -> Duration {
-        TICK * self.n.load(Ordering::SeqCst)
+        let c = self.count.lock().unwrap();
+        c.at(Instant::now())
     }
 }
 
