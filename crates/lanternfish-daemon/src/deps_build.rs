@@ -36,9 +36,11 @@
 //! Whatever is removed is one of the names above. Anything else in the
 //! directory is somebody's and stays, as does everything below a mount.
 
+use std::ffi::{CStr, CString};
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -51,6 +53,7 @@ use lanternfish_core::{Manifest, SkipRules};
 use lanternfish_index::snapshot;
 use lanternfish_scm::secfile::Ids;
 use lanternfish_server::release_refs::{NameRule, RefClass, classify};
+use libc::c_int;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -257,27 +260,83 @@ fn private_dir(dir: &Path) -> Result<()> {
         .with_context(|| format!("setting the mode of {}", dir.display()))
 }
 
-/// Remove `p`, whatever it is; a link itself, never what it names, and
-/// nothing below a mount point. Goes on past what cannot be removed and
-/// gives the first error. Nothing there is fine.
-fn remove_tree(p: &Path) -> Result<()> {
-    let is_dir = std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
-    let remove = || match is_dir {
-        true => std::fs::remove_dir(p),
-        false => std::fs::remove_file(p),
+/// Open `name` in the open directory `dir`. A link in its place is refused.
+fn open_at(dir: &File, name: &CStr, flags: c_int) -> std::io::Result<File> {
+    let flags = flags | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    // SAFETY: `dir` is open and `name` ends in a NUL; the new descriptor is
+    // owned by nobody else.
+    #[allow(unsafe_code)]
+    unsafe {
+        let fd = libc::openat(dir.as_raw_fd(), name.as_ptr(), flags);
+        io(fd).map(|()| File::from_raw_fd(fd))
+    }
+}
+
+/// Remove `name` from the open directory `dir`; with `AT_REMOVEDIR`, an
+/// empty directory. A link is not followed.
+fn unlink_at(dir: &File, name: &CStr, flags: c_int) -> std::io::Result<()> {
+    // SAFETY: `dir` is open and `name` ends in a NUL.
+    #[allow(unsafe_code)]
+    io(unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), flags) })
+}
+
+/// Let this user, and no other, list and change the directory `name` in
+/// `dir`. A link is not followed. A failure shows in what is done next.
+fn private_at(dir: &File, name: &CStr) {
+    let nofollow = libc::AT_SYMLINK_NOFOLLOW;
+    // SAFETY: `dir` is open and `name` ends in a NUL.
+    #[allow(unsafe_code)]
+    unsafe {
+        libc::fchmodat(dir.as_raw_fd(), name.as_ptr(), 0o700, nofollow);
+    }
+}
+
+fn io(r: c_int) -> std::io::Result<()> {
+    match r {
+        -1 => Err(std::io::Error::last_os_error()),
+        _ => Ok(()),
+    }
+}
+
+/// The directory `p`, open. A link in its place is refused.
+fn open_dir(p: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(p)
+}
+
+/// Remove `p`, an entry of the open directory `dir`, whatever it is; a link
+/// itself, never what it names, and nothing below a mount point. Goes on
+/// past what cannot be removed and gives the first error. Nothing there is
+/// fine.
+///
+/// Every removal is relative to an open directory, so a directory swapped
+/// for a link meanwhile leads nowhere else. Only the names come by path.
+fn remove_at(dir: &File, p: &Path) -> Result<()> {
+    step("remove", p);
+    let name = CString::new(p.file_name().context("no name")?.as_bytes())?;
+    let rmdir = || unlink_at(dir, &name, libc::AT_REMOVEDIR);
+    let mut r = match unlink_at(dir, &name, 0) {
+        // How Linux and macOS refuse a directory.
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EISDIR | libc::EPERM)) => match rmdir() {
+            Err(d) if d.kind() == ErrorKind::NotADirectory => Err(e),
+            r => r,
+        },
+        r => r,
     };
-    let mut r = remove();
-    if is_dir
-        && r.as_ref()
-            .is_err_and(|e| e.kind() == ErrorKind::DirectoryNotEmpty)
+    if r.as_ref()
+        .is_err_and(|e| e.kind() == ErrorKind::DirectoryNotEmpty)
     {
-        writable(p);
+        private_at(dir, &name);
+        let sub = open_at(dir, &name, libc::O_RDONLY | libc::O_DIRECTORY)
+            .with_context(|| format!("opening {}", p.display()))?;
         let mut below = Ok(());
         for e in std::fs::read_dir(p).with_context(|| format!("listing {}", p.display()))? {
-            below = below.and(remove_tree(&e?.path()));
+            below = below.and(remove_at(&sub, &e?.path()));
         }
         below?;
-        r = remove();
+        r = rmdir();
     }
     match r {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
@@ -286,15 +345,6 @@ fn remove_tree(p: &Path) -> Result<()> {
             Err(e).with_context(|| format!("{} is a mount point: unmount it", p.display()))
         }
         r => r.with_context(|| format!("removing {}", p.display())),
-    }
-}
-
-/// Let this user list and change the directory `p`. A failure shows in what
-/// is done there next.
-fn writable(p: &Path) {
-    if let Ok(m) = std::fs::symlink_metadata(p) {
-        let mode = m.permissions().mode() | 0o700;
-        let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode));
     }
 }
 
@@ -328,12 +378,15 @@ fn kept(cur: Option<&Current>) -> Vec<&str> {
 /// that could not be removed. Gives the names of what is not the program's.
 fn clear(dir: &Path, keep: &[&str]) -> Result<Vec<String>> {
     let (ours, others) = entries(dir, keep)?;
+    let at = open_dir(dir).with_context(|| format!("opening {}", dir.display()))?;
     if !ours.is_empty() {
-        writable(dir);
+        let mode = at.metadata()?.permissions().mode() | 0o700;
+        // A failure shows in what is removed next.
+        let _ = at.set_permissions(std::fs::Permissions::from_mode(mode));
     }
     let failed: Vec<String> = ours
         .iter()
-        .filter_map(|p| remove_tree(p).err())
+        .filter_map(|p| remove_at(&at, p).err())
         .map(|e| format!("{e:#}"))
         .collect();
     ensure!(failed.is_empty(), "{}", failed.join("; "));
@@ -353,7 +406,7 @@ pub(crate) fn remove_dir(dir: &Path) -> Result<()> {
             r => r.with_context(|| format!("removing {}", dir.display()))?,
         }
     } else {
-        remove_tree(dir)?;
+        crate::restore::remove_if_present(dir)?;
     }
     sync(dir.parent().context("deps/ has no parent")?)
 }
@@ -426,18 +479,20 @@ fn rename(from: &Path, to: &Path) -> Result<()> {
     std::fs::rename(from, to).with_context(|| format!("moving {} into place", to.display()))
 }
 
-// The syncs and renames of a test's thread, in their order.
+// A test sees every sync, rename and removal of its thread before it is
+// done: it may record it, change the files, or end there as a kill would.
 #[cfg(test)]
-thread_local!(static STEPS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) });
+type OnStep = Box<dyn FnMut(&str)>;
+#[cfg(test)]
+thread_local!(static ON_STEP: std::cell::RefCell<Option<OnStep>> = const { std::cell::RefCell::new(None) });
 
 fn step(_what: &str, _p: &Path) {
     #[cfg(test)]
-    STEPS.with_borrow_mut(|s| {
-        s.push(format!(
-            "{_what} {}",
-            _p.file_name().unwrap().to_str().unwrap()
-        ));
-    });
+    if let Some(mut f) = ON_STEP.take() {
+        let name = _p.file_name().unwrap().to_str().unwrap();
+        f(&format!("{_what} {name}"));
+        ON_STEP.set(Some(f));
+    }
 }
 
 /// The lock of a build, released when the file is closed. A second builder
@@ -971,10 +1026,37 @@ mod tests {
         }
     }
 
+    /// What `f` does, step by step.
     fn steps(f: impl FnOnce()) -> Vec<String> {
-        STEPS.take();
+        let (tx, rx) = std::sync::mpsc::channel();
+        ON_STEP.set(Some(Box::new(move |s| tx.send(s.to_string()).unwrap())));
         f();
-        STEPS.take()
+        ON_STEP.set(None);
+        rx.try_iter().collect()
+    }
+
+    /// A directory that is swapped for a link while it is removed: what the
+    /// link names stays.
+    #[test]
+    fn a_removal_never_leaves_the_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, theirs) = (tmp.path().join("deps"), tmp.path().join("theirs"));
+        let more = dir.join("build/more");
+        std::fs::create_dir_all(&more).unwrap();
+        std::fs::create_dir(&theirs).unwrap();
+        for d in [&more, &theirs] {
+            std::fs::write(d.join("x"), "x").unwrap();
+        }
+        let (aside, to) = (tmp.path().join("aside"), theirs.clone());
+        ON_STEP.set(Some(Box::new(move |s| {
+            if s == "remove x" {
+                std::fs::rename(&more, &aside).unwrap();
+                std::os::unix::fs::symlink(&to, &more).unwrap();
+            }
+        })));
+        let _ = remove_dir(&dir);
+        ON_STEP.set(None);
+        assert!(theirs.join("x").exists());
     }
 
     /// The graph is durable under its name before `CURRENT` names it, and
@@ -1003,7 +1085,8 @@ mod tests {
         assert_eq!(read_current(&dir).unwrap().len, 1);
         // `restore` changes the store only after this.
         let done = steps(|| remove_dir(&dir).unwrap());
-        assert_eq!(done, ["sync deps".to_string(), sync_of(tmp.path())]);
+        let syncs: Vec<_> = done.iter().filter(|s| s.starts_with("sync")).collect();
+        assert_eq!(syncs, ["sync deps", &sync_of(tmp.path())]);
         assert!(!dir.exists());
     }
 

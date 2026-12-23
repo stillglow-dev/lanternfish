@@ -1282,15 +1282,15 @@ fn what_the_program_does_not_make_stays() {
     assert!(fx.dir().join("vendor/x/y").exists());
 }
 
-/// Modes that forbid this user to write do not keep what is left.
+/// Modes that forbid this user to read or write do not keep what is left.
 #[test]
 fn a_directory_without_write_permission_goes() {
     let _log = log_sink::shared();
     let fx = Fx::new();
     std::fs::create_dir(fx.dir()).unwrap();
     fx.leave();
-    for d in ["build/more", "build", ""] {
-        let mode = std::fs::Permissions::from_mode(0o500);
+    for (d, mode) in [("build/more", 0), ("build", 0o500), ("", 0o500)] {
+        let mode = std::fs::Permissions::from_mode(mode);
         std::fs::set_permissions(fx.dir().join(d), mode).unwrap();
     }
     remove_unused_once(&fx.dir());
