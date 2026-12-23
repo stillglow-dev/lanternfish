@@ -845,6 +845,16 @@ const CASES: &[(&str, &str, Files, Want)] = &[
         ],
         Not("pyproject.toml"),
     ),
+    // Poetry 2 reads what is dynamic from its own tables.
+    (
+        "g/dynamic-poetry",
+        "pypi:left",
+        &[(
+            "pyproject.toml",
+            "[build-system]\nrequires = [\"poetry-core>=2\"]\nbuild-backend = \"poetry.core.masonry.api\"\n\n[project]\nname = \"app\"\nversion = \"1\"\ndynamic = [\"dependencies\"]\n\n[tool.poetry.dependencies]\nleft = \"^1.0\"\n",
+        )],
+        Row,
+    ),
     (
         "g/dynamic-setuptools",
         "pypi:left",

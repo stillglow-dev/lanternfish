@@ -1613,6 +1613,9 @@ fn dynamic_dependencies(
         }
     };
     let table = root.path(&["tool", "setuptools", "dynamic"]);
+    // Poetry 2 takes what is dynamic from its own tables, which are read.
+    let poetry = |k: &str| root.path(&["tool", "poetry", k]).is_some();
+    let setup = setup || poetry("dependencies");
     let open = |v: Option<&toml_lite::Value>| if v.is_none() { !setup } else { !listed(v) };
     let deps = named("dependencies") && open(table.and_then(|t| t.get("dependencies")));
     let extras = named("optional-dependencies")
