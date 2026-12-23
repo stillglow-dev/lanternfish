@@ -30,7 +30,7 @@
 //! | a package that the lockfile lacks or that was skipped, and another one needs | partial for the modules that reach who needs it. npm leaves out what a folder outside the project needs |
 //! | an optional dependency, of any package, that has no entry | partial for the modules that reach who states it: npm lists one for every platform, and can lose it |
 //! | an optional dependency of a package of the repository that has no entry | partial: npm leaves it out if no version fits |
-//! | a version that is not what a package asks for | partial, and out of date if the project or a member needs it: npm keeps what an override left that is gone. But not for what that package names in its `bundleDependencies` (version 1: what is marked right below it) and what is below a package with a lockfile of its own. What a package brings along has to be below it |
+//! | a version that is not what a package asks for | partial, and out of date if the project or a member needs it: npm keeps what an override left that is gone. A copy in the folder of a member is out of date only if one further up does not fit either: npm can keep it otherwise, however often it locks. And not for what that package names in its `bundleDependencies` (version 1: what is marked right below it) and what is below a package with a lockfile of its own. What a package brings along has to be below it |
 //! | a package that nothing leads to, from any package of the repository | partial: it is not known who needs it. In version 1 it can be a peer |
 //! | a range, `npm:name@range` | compared with the version locked, if the text has changed |
 //! | a tag | compared by its text; partial for version 1, which does not repeat it, and if it leads to a git repository or to a package of the repository |
@@ -40,7 +40,7 @@
 //! | `file:` to an archive, or a folder that was installed as a copy | partial: what it holds is not read |
 //! | `workspaces` | compared; partial for a glob with `{`, `[`, `(` or a backslash that can name a package below |
 //! | a `package.json` above that was not read | partial: it can be the root |
-//! | `overrides` of the root | one rule for a name and for all who ask for it: compared, whoever asks has to get what it says, else partial |
+//! | `overrides` of the root | one rule for a name and for all who ask for it: compared, whoever asks has to get what it says, else partial. What is installed in the folder of a member has to get what it asks for as well: npm 10 passes no override on to it |
 //! | an override for what a package of the repository asks for itself, or for a member, with another text | partial: npm refuses it for the project |
 //! | any other rule for a name: more than one, below a package, for a range of versions (`x@1`), or one that gives another package or an address | which one is in force for whom is not worked out: read only if what is installed is what each of them says and what is asked for as well, else partial |
 //! | an override with an empty text or `*`, or with rules for others only | gives nothing by itself, but takes a package out of a wider rule: counts as one of several |
@@ -647,9 +647,11 @@ impl<'t, 'b> Join<'t, 'b> {
                 continue;
             };
             let by_local = self.graph.entries[a.parent as usize].source == EntrySource::Local;
-            // Only one rule can be in force, and it is.
+            // Only one rule can be in force, and it is. But npm 10 passes none on
+            // to what is installed in the folder of a member.
             let is_ruled = matches!(of, [rule] if rule.for_all)
-                && !(bundles || a.came_along || a.as_it_is || is_peer || by_local);
+                && !(bundles || a.came_along || a.as_it_is || is_peer || by_local)
+                && self.beside.places.is_below_root(folder(a.parent));
             if is_ruled {
                 state = state.first(match by_rules {
                     Fit::Inside => StartsState::Read,
@@ -670,9 +672,10 @@ impl<'t, 'b> Join<'t, 'b> {
             if a.as_it_is || (is_own(a.parent) && to.is_some() && !is_path()) {
                 continue;
             }
-            let fit = match Text::of(a.spec) {
+            let text = Text::of(a.spec);
+            let found = match &text {
                 Text::Other => is_from(a, child, &self.members, &mut self.ranges),
-                text => fit(a.name, &text, child, a.address, &mut self.ranges),
+                text => fit(a.name, text, child, a.address, &mut self.ranges),
             };
             // Of what the project or a member needs, npm looks for one that
             // fits when it reads the lockfile. For all others it depends: an
@@ -680,9 +683,25 @@ impl<'t, 'b> Join<'t, 'b> {
             let is_needed =
                 matches!(a.kind, EdgeKind::Normal | EdgeKind::Dev) && !(bundles || a.is_in_bundle);
             let by_module = self.members.get(&a.parent).is_some_and(|(_, is_in)| *is_in);
-            state = state.first(match fit {
+            state = state.first(match found {
                 Fit::Inside | Fit::Tag => StartsState::Read,
-                Fit::Outside if is_needed && by_module && of.is_empty() => STALE,
+                Fit::Outside if is_needed && by_module && of.is_empty() => {
+                    // It puts that as far up as it can. A copy in the folder
+                    // of a member stays then, and hides it, each time that npm
+                    // locks. Only if one further up does not fit either, one of
+                    // the two has to move.
+                    let own = folder(a.child);
+                    let places = &mut self.beside.places;
+                    let is_kept = !places.is_directly_in(own, ROOT)
+                        && match places.walk_above(own, a.name, self.caps) {
+                            Landing::At(Slot::Entry(n)) => {
+                                let e = &self.graph.entries[n as usize];
+                                fit(a.name, &text, e, None, &mut self.ranges) != Fit::Outside
+                            }
+                            _ => true,
+                        };
+                    if is_kept { NOT_COMPARED } else { STALE }
+                }
                 Fit::Outside | Fit::Unknown => NOT_COMPARED,
             });
         }
@@ -743,7 +762,9 @@ fn under<'t>(
     ranges: &mut Ranges<'t>,
 ) -> Fit {
     match text {
-        Some(text @ Text::Range(_)) if child.source == EntrySource::Registry => {
+        Some(text @ Text::Range(_))
+            if child.source == EntrySource::Registry && same_name(name, child) =>
+        {
             fit(name, text, child, None, ranges)
         }
         // Another package in its place, or an address. npm does not always
@@ -796,6 +817,8 @@ fn fit<'t>(
         _ => asks.fit(ranges, &e.version),
     };
     match (e.source, fit) {
+        // Also if another package stands there under that name.
+        (_, Fit::Inside) if matches!(text, Text::Range(_)) => fit,
         (EntrySource::Registry, Fit::Inside | Fit::Tag) if !same_name(name, e) => Fit::Unknown,
         (_, fit) => fit,
     }

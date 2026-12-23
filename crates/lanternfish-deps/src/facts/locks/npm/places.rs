@@ -57,6 +57,9 @@ struct Place {
     /// Whether it is installed below such a package. Set by
     /// [`Places::finish`].
     is_locked_above: bool,
+    /// Whether it is the root, or installed in it or below a package that is.
+    /// Set by [`Places::finish`].
+    is_below_root: bool,
     slot: Slot,
 }
 
@@ -130,6 +133,7 @@ impl<'t> Places<'t> {
                 is_package: false,
                 locks_below: false,
                 is_locked_above: false,
+                is_below_root: true,
                 slot: Slot::Empty,
             }],
             lookups: 0,
@@ -170,6 +174,7 @@ impl<'t> Places<'t> {
                     is_package: package,
                     locks_below: false,
                     is_locked_above: false,
+                    is_below_root: false,
                     slot: Slot::Empty,
                 });
                 next
@@ -225,6 +230,12 @@ impl<'t> Places<'t> {
         self.places[folder as usize].is_locked_above
     }
 
+    /// Whether this is the root, or the folder of a package that is installed
+    /// in it or below another one that is: not in another folder.
+    pub(super) fn is_below_root(&self, folder: Folder) -> bool {
+        self.places[folder as usize].is_below_root
+    }
+
     /// Each folder of an installed package with the folder that it is installed
     /// in, that of the latter first.
     pub(super) fn installed(&self) -> impl Iterator<Item = (Folder, Folder)> {
@@ -254,17 +265,35 @@ impl<'t> Places<'t> {
             let above = above.map(|u| self.places[u as usize]);
             self.places[i].is_locked_above =
                 above.is_some_and(|a| a.locks_below || a.is_locked_above);
+            self.places[i].is_below_root =
+                i == ROOT as usize || above.is_some_and(|a| a.is_below_root);
         }
     }
 
     /// Where a package in `from` finds `name`: installed in its own folder,
     /// or else in the nearest one above that has it.
     pub(super) fn walk(&mut self, from: Folder, name: &str, caps: &LockCaps) -> Landing {
+        self.walk_from(self.places[from as usize].nearest, name, caps)
+    }
+
+    /// Where a walk goes on to that passes over the package in this folder:
+    /// the next one of that name further up.
+    pub(super) fn walk_above(&mut self, package: Folder, name: &str, caps: &LockCaps) -> Landing {
+        let up = |folder: Folder| self.places[folder as usize].up;
+        let start = up(package).and_then(up);
+        self.walk_from(
+            start.and_then(|u| self.places[u as usize].nearest),
+            name,
+            caps,
+        )
+    }
+
+    fn walk_from(&mut self, start: Option<Folder>, name: &str, caps: &LockCaps) -> Landing {
         let Some(&name) = self.names.get(name) else {
             return Landing::Nowhere;
         };
         let mut levels = 0;
-        let mut at = self.places[from as usize].nearest;
+        let mut at = start;
         while let Some(folder) = at {
             if levels == caps.walk_levels {
                 return Landing::TooDeep;

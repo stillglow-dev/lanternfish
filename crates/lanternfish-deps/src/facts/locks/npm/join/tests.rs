@@ -1658,18 +1658,43 @@ fn a_member_is_held_to_the_range_of_a_registry_package() {
 /// its name counts for whoever finds it there.
 #[test]
 fn a_package_under_an_alias_is_not_out_of_date() {
-    let of = |version: &str, asked: &str| {
-        let own = r#"{"dependencies":{"q":"1","x":"npm:real@1"}}"#;
+    for section in ["dependencies", "optionalDependencies", "peerDependencies"] {
+        let of = |version: &str, asked: &str| {
+            let own = r#"{"dependencies":{"q":"1","x":"npm:real@1"}}"#;
+            let q = format!(r#""version":"1.0.0","{section}":{{"x":"{asked}"}}"#);
+            let lock = v3(&[
+                &format!(r#""":{own}"#),
+                &format!(r#""node_modules/q":{{{q}}}"#),
+                &format!(r#""node_modules/x":{{"name":"real","version":"{version}"}}"#),
+            ]);
+            pair(own, &lock).state("package.json")
+        };
+        assert_eq!(of("1.0.0", "npm:real@^1"), "read", "{section}");
+        assert_eq!(of("1.0.0", "^1"), "read", "{section}");
+        assert_eq!(of("1.0.0", "*"), "read", "{section}");
+        assert_eq!(of("1.0.0", "^2"), NOT_COMPARED, "{section}");
+        // What a tag leads to now is not known.
+        assert_eq!(of("1.0.0", "latest"), NOT_COMPARED, "{section}");
+        assert_eq!(of("1.0.0", "npm:other@^1"), NOT_COMPARED, "{section}");
+    }
+}
+
+/// It is not taken for what an override gives, which is a package of that name.
+#[test]
+fn a_package_under_an_alias_is_not_what_an_override_gives() {
+    let of = |x: &str| {
+        let own = r#""dependencies":{"p":"1","q":"1"}"#;
         let lock = v3(&[
-            &format!(r#""":{own}"#),
-            &format!(r#""node_modules/q":{{"version":"1.0.0","dependencies":{{"x":"{asked}"}}}}"#),
-            &format!(r#""node_modules/x":{{"name":"real","version":"{version}"}}"#),
+            &format!(r#""":{{{own}}}"#),
+            r#""node_modules/p":{"version":"1.0.0","dependencies":{"x":"npm:real@1"}}"#,
+            r#""node_modules/q":{"version":"1.0.0","dependencies":{"x":"^1"}}"#,
+            &format!(r#""node_modules/x":{{{x}"version":"1.0.0"}}"#),
         ]);
-        pair(own, &lock).state("package.json")
+        let now = format!(r#"{{{own},"overrides":{{"x":"1.0.0"}}}}"#);
+        pair(&now, &lock).state("package.json")
     };
-    assert_eq!(of("1.0.0", "npm:real@^1"), "read");
-    assert_eq!(of("1.0.0", "^1"), NOT_COMPARED);
-    assert_eq!(of("1.0.0", "^2"), NOT_COMPARED);
+    assert_eq!(of(r#""name":"real","#), NOT_COMPARED);
+    assert_eq!(of(""), "read");
 }
 
 /// Of a name in several sections the last one that npm reads decides.
@@ -3274,6 +3299,23 @@ fn an_override_of_a_direct_dependency_by_another_text_is_not_compared() {
     assert_eq!(of(r#""x":"*""#), "read");
 }
 
+/// npm 10 passes no override on to what is installed in the folder of a member,
+/// and calls what follows one there invalid.
+#[test]
+fn an_override_below_the_folder_of_a_member_is_not_compared() {
+    let of = |folder: &str, asked: &str| {
+        let root = r#"{"workspaces":["p/*"],"overrides":{"x":"2.0.0"}}"#;
+        let m = r#""name":"m","dependencies":{"a":"1"}"#;
+        let a = format!(r#"{{"version":"1.0.0","dependencies":{{"x":"{asked}"}}}}"#);
+        let a = format!(r#""{folder}node_modules/a":{a}"#);
+        let x = r#""node_modules/x":{"version":"2.0.0"}"#;
+        members_now(root, &[("m", m, m)], &[&a, x]).state("p/m/package.json")
+    };
+    assert_eq!(of("", "^1"), "read");
+    assert_eq!(of("p/m/", "^1"), NOT_COMPARED);
+    assert_eq!(of("p/m/", "^2"), "read");
+}
+
 /// npm keeps a lockfile without an optional dependency of which no version
 /// fits.
 #[test]
@@ -3322,6 +3364,38 @@ fn a_version_that_another_package_does_not_ask_for_is_not_out_of_date() {
     assert_eq!(of(both, ""), STALE);
     let optional = r#""dependencies":{"b":"1"},"optionalDependencies":{"a":"^1"}"#;
     assert_eq!(of(optional, ""), NOT_COMPARED);
+}
+
+/// A member had a copy of its own and asks for a lower version now. npm writes
+/// the new text, puts one that fits further up and keeps the copy, however often
+/// it locks again. One further up that nothing finds it takes away again.
+#[test]
+fn a_copy_that_npm_keeps_below_a_member_is_not_out_of_date() {
+    let of = |locked: &str, own: &str, above: &str| {
+        let (name, version) = above.split_once('@').expect("a version");
+        let root = format!(r#"{{"workspaces":["p/*"],"dependencies":{{"{name}":"^1.1.0"}}}}"#);
+        let m = |a: &str| format!(r#""name":"m","dependencies":{{"a":"{a}"}}"#);
+        let own = format!(r#""p/m/node_modules/a":{{"version":"{own}"}}"#);
+        let above = format!(r#""node_modules/{name}":{{"version":"{version}"}}"#);
+        let member = ("m", &m("^1.2.0")[..], &m(locked)[..]);
+        let got = members_now(&root, &[member], &[&own, &above]);
+        let state = got.state("p/m/package.json");
+        assert_eq!(got.state("package.json"), state);
+        state
+    };
+    assert_eq!(of("^1.2.0", "3.0.0", "a@1.2.0"), NOT_COMPARED);
+    assert_eq!(of("^1.2.0", "3.0.0", "b@1.2.0"), NOT_COMPARED);
+    assert_eq!(of("^1.2.0", "1.2.0", "a@1.3.0"), "read");
+    // npm changes these.
+    assert_eq!(of("^3", "3.0.0", "a@1.2.0"), STALE);
+    assert_eq!(of("^1.2.0", "3.0.0", "a@1.1.0"), STALE);
+    // It is not known whether the one further up fits.
+    let root = r#"{"workspaces":["p/*"]}"#;
+    let m = r#""name":"m","dependencies":{"a":"^1.2.0"}"#;
+    let own = r#""p/m/node_modules/a":{"version":"3.0.0"}"#;
+    let git = r#""node_modules/a":{"resolved":"git+ssh://git@host.example/o/a.git#0123"}"#;
+    let got = members_now(root, &[("m", m, m)], &[own, git]);
+    assert_eq!(got.state("p/m/package.json"), NOT_COMPARED);
 }
 
 /// A folder that is asked for by its path is not a member: whether npm goes by
