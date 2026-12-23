@@ -1324,6 +1324,11 @@ impl Ctx {
         self.snap.internal_generation()
     }
 
+    /// Whether an answer to this request names every cut.
+    pub(crate) fn names_every_cut(&self) -> bool {
+        self.names_every_cut
+    }
+
     /// `why` as the arm serves it: on a frozen arm without `also`, for any
     /// tool, so that its answers stay as they were when it was frozen.
     /// Every envelope takes its reason through here.

@@ -2422,6 +2422,13 @@ fn glob_names_the_k_cut_under_a_cap_cut() {
     assert!(e["results"].as_array().unwrap().len() < 5, "{v}");
     assert_eq!(e["truncation_reason"]["kind"], "cap", "{v}");
     assert_eq!(e["truncation_reason"]["also"], json!(["k_limit"]), "{v}");
+    // No other `k` shows more: the hint names neither way.
+    let hint = e["truncation_reason"]["hint"].as_str().unwrap();
+    assert!(hint.contains("narrow the pattern"), "{hint}");
+    assert!(
+        !hint.contains("lower k") && !hint.contains("raise k"),
+        "{hint}"
+    );
     // One cut: no `also`.
     let v = call(&c(256 << 10), "alice", "glob", &a);
     assert_eq!(ok(&v)["truncation_reason"]["kind"], "k_limit", "{v}");

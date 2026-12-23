@@ -699,8 +699,14 @@ pub fn glob(
     }
     if keep < rows.len() {
         rows.truncate(keep);
-        truncation = cut_reason("response size cap: lower k or narrow the pattern")
-            .map(|t| t.and(Truncation::KLimit, k_cut));
+        // With both cuts no other `k` shows more. A frozen arm keeps its
+        // hint, as it keeps naming one cut.
+        let hint = if k_cut && ctx.names_every_cut() {
+            "more paths matched than k, and the response size cap cut those: narrow the pattern"
+        } else {
+            "response size cap: lower k or narrow the pattern"
+        };
+        truncation = cut_reason(hint).map(|t| t.and(Truncation::KLimit, k_cut));
     }
     let complete = truncation.is_none() && !short;
     let absent = rows.is_empty();
