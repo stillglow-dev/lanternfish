@@ -32,6 +32,7 @@ pub(in crate::jvm) use unread::{MAX_CONVENTIONS, MAX_FILTERS, MAX_FOLLOWED};
 use crate::model::{
     BuildSystem, Confidence, Constraint, Coordinate, DepSource, DiagCode, Ecosystem, Module,
     ModuleIdx, ModuleRole, Provenance, Publication, Published, Resolution, Scope, Severity,
+    computed_name,
 };
 use crate::parser::{ParseInput, SourceFile, basename, classify_role, dirname, ups};
 
@@ -4066,17 +4067,19 @@ impl<'a> Gradle<'a> {
     /// declares it: the `POM_ARTIFACT_ID` property, the publication's
     /// `artifactId` / `archivesName` in the project's script, or else the
     /// settings line that names the project (`include(":x")`,
-    /// `project(":x").name = ...`, `rootProject.name = ...`).
-    fn artifact_of(&self, p: &Project) -> (String, bool, Option<Provenance>) {
+    /// `project(":x").name = ...`, `rootProject.name = ...`). Last, whether
+    /// the script gives one that is not known, so that this one is a guess.
+    fn artifact_of(&self, p: &Project) -> (String, bool, Option<Provenance>, bool) {
         if let Some(a) = self.prop(p, &["POM_ARTIFACT_ID"], true) {
             let at_line = self
                 .prop_lines
                 .get(&p.dir)
                 .and_then(|(f, m)| m.get("POM_ARTIFACT_ID").map(|&l| at(f, l)));
-            return (a, false, at_line);
+            return (a, false, at_line, false);
         }
         let sc = self.scripts.get(p.script);
         let facts = sc.map(|s| &s.facts);
+        let mut computed = false;
         for v in [
             facts.and_then(|f| f.pub_artifact.as_ref()),
             facts.and_then(|f| f.archives_name.as_ref()),
@@ -4084,17 +4087,20 @@ impl<'a> Gradle<'a> {
         .into_iter()
         .flatten()
         {
-            if let Ok(s) = self.resolve_val(p, &v.0) {
-                if !s.is_empty() {
+            match self.resolve_val(p, &v.0) {
+                Ok(s) if !s.is_empty() => {
                     return (
                         s,
                         facts.is_some_and(|f| f.pub_exact),
                         sc.map(|sc| at(sc.file, v.1)),
+                        computed,
                     );
                 }
+                Ok(_) => {}
+                Err(_) => computed = true,
             }
         }
-        (p.name.clone(), false, self.name_provenance(p))
+        (p.name.clone(), false, self.name_provenance(p), computed)
     }
 
     /// The settings line that gives `p` its name, following the same order
@@ -4668,7 +4674,7 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
             continue;
         };
         let (group, version, notes) = g.coordinate_of(p);
-        let (artifact, exact, artifact_at) = g.artifact_of(p);
+        let (artifact, exact, artifact_at, computed) = g.artifact_of(p);
         let multi = g
             .projects
             .iter()
@@ -4705,6 +4711,21 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                 format!("project {}{why}; no publication", p.path),
             );
             continue;
+        }
+        // Of a project without a group, the module has the project's name.
+        if computed || (group.is_none() && artifact != p.name) {
+            let known = if computed {
+                computed_name::ANY
+            } else {
+                &artifact
+            };
+            let name = format!("{}:{known}", group.as_deref().unwrap_or(computed_name::ANY));
+            out.diag(
+                sc.file.at(None),
+                Severity::Info,
+                DiagCode::UnevaluatedExpression,
+                computed_name::note(&name),
+            );
         }
         let Some(group) = group else {
             for n in notes {

@@ -38,7 +38,9 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::jvm::gradle::is_build_logic_source;
-use crate::model::{Ecosystem, ModuleRole, normalize_name, not_in_full, unclaimed_lock};
+use crate::model::{
+    Ecosystem, ModuleRole, computed_name, normalize_name, not_in_full, unclaimed_lock,
+};
 use crate::parser::{basename, classify_role, dirname};
 use crate::python_dotnet::{is_dotnet_file, is_msbuild_project, is_requirements, py_module_dir};
 use crate::query::{self, Visible};
@@ -421,7 +423,8 @@ pub(super) fn read_notes(conn: &Connection, snapshot: i64) -> Result<Notes> {
         "SELECT DISTINCT path, code, message LIKE 'package id % needs evaluation',
                 substr(message, 1, length(?6)) = ?6 FROM diagnostic
           WHERE snapshot_id = ?1
-            AND (code = 'unevaluated-expression'
+            AND ((code = 'unevaluated-expression'
+                  AND substr(message, 1, length(?7)) != ?7)
                  OR (severity = 'warn' AND code IN ('size-cap', 'depth-cap', 'count-cap',
                                                     'parse-error', 'not-utf8', 'missing-blob',
                                                     'symlink')
@@ -436,7 +439,9 @@ pub(super) fn read_notes(conn: &Connection, snapshot: i64) -> Result<Notes> {
         undeclared,
         cargo,
         gradle,
-        not_in_full::PREFIX
+        not_in_full::PREFIX,
+        // The name of a project says nothing of what it uses.
+        computed_name::PREFIX
     ];
     let rows = st.query_map(args, |r| {
         Ok((

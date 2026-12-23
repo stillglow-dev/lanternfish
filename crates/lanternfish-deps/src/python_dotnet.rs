@@ -65,7 +65,7 @@ use crate::members::{Members, Workspace};
 use crate::model::{
     BuildSystem, Confidence, Constraint, Coordinate, DepSource, Dependency, DiagCode, Diagnostic,
     Ecosystem, Module, ModuleIdx, ModuleRole, Provenance, Publication, Resolution, Scope, Severity,
-    not_in_full,
+    computed_name, not_in_full,
 };
 use crate::parser::{
     EcosystemParser, FileKind, FileRequest, Limits, ParseInput, ParseOutput, ParserGroup,
@@ -3697,10 +3697,16 @@ fn eval_project<'f>(cx: &NetCx<'f>, f: &'f SourceFile, out: &mut Out<'_>) -> Pro
     let app = matches!(flag("outputtype").as_deref(), Some("exe" | "winexe"))
         && flag("packastool").as_deref() != Some("true")
         && flag("ispackable").as_deref() != Some("true");
-    let packable = !not_packable
-        && !app
-        && flag("istestproject").as_deref() != Some("true")
-        && !((is_test_stem(stem) || is_bench_stem(stem)) && !explicit_id);
+    let may_pack = !not_packable && !app && flag("istestproject").as_deref() != Some("true");
+    let odd_stem = is_test_stem(stem) || is_bench_stem(stem);
+    let packable = may_pack && (!odd_stem || explicit_id);
+    let named = !odd_stem || ev.prop("packageid").is_some();
+    if may_pack && named && classify_role(&f.path) == ModuleRole::Primary {
+        if let Some(name) = computed_id(&ev) {
+            let msg = computed_name::note(&name);
+            out.info(f.at(None), DiagCode::UnevaluatedExpression, msg);
+        }
+    }
     let scope = if is_test {
         Scope::Test
     } else if is_bench_stem(stem) {
@@ -3776,6 +3782,23 @@ fn eval_project<'f>(cx: &NetCx<'f>, f: &'f SourceFile, out: &mut Out<'_>) -> Pro
         pack,
         dev,
     }
+}
+
+/// The package id of a project as far as it is known, when a property that
+/// gives it was not evaluated or may have another value; `None` when the id
+/// is settled.
+fn computed_id(ev: &Eval<'_>) -> Option<String> {
+    let p = ev.prop("packageid").or_else(|| ev.prop("assemblyname"))?;
+    if p.uncertain {
+        return Some(computed_name::ANY.into());
+    }
+    let known = || {
+        let (start, rest) = p.value.split_once("$(")?;
+        let (_, end) = rest.rsplit_once(')')?;
+        Some(format!("{start}{}{end}", computed_name::ANY))
+    };
+    p.unresolved
+        .then(|| known().unwrap_or_else(|| computed_name::ANY.into()))
 }
 
 /// Whether the property's declaring element text had a `$(` (inferred id).

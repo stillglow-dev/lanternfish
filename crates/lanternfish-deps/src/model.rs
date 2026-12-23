@@ -848,6 +848,25 @@ pub mod not_in_full {
         "not read in full: it records a member that is not in this snapshot";
 }
 
+/// The [`DiagCode::UnevaluatedExpression`] note on a project that publishes
+/// under a name only the build knows, so that the name in the graph is none
+/// or a guess. [`crate::facts::manifests`] looks for
+/// [`PREFIX`](computed_name::PREFIX) and reads the name after it.
+pub mod computed_name {
+    /// How the note starts.
+    pub const PREFIX: &str = "published name not known: ";
+    /// What stands for a part of the name that is not known.
+    pub const ANY: &str = "*";
+    /// Most bytes of a name in a note; a longer one is not known at all.
+    const MAX: usize = 512;
+
+    /// The note on `name`, with [`ANY`] for what is not known of it.
+    pub fn note(name: &str) -> String {
+        let name = if name.len() > MAX { ANY } else { name };
+        format!("{PREFIX}{name}")
+    }
+}
+
 /// A note about a file the graph could not fully understand.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Diagnostic {
