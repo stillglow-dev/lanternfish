@@ -89,7 +89,8 @@
 #   1   a step failed, or has no good outcome on record (the summary names
 #       it), or there is no whole plan to go by
 #   2   usage, or the commit or the base branch does not exist
-#   74  too little free disk, at the start or during the run
+#   74  too little free disk, at the start or during the run, or a pass that
+#       could not be stored
 #   75  another gate held the lock for longer than the wait
 #   76  the commit lacks main's tip (GATE STALE); nothing was built
 # It never waits for disk space. On 74, 75 or 76 it says why and stops, so
@@ -1408,12 +1409,6 @@ else
   RC=0
   PASS_STALE=0
   if [ "$STALE_OK" -eq 1 ] && is_stale; then PASS_STALE=1; fi
-  rm -f "$GATE_DIR/proof/$SHA"
-  if [ -z "$RECHECK_OF" ] && [ "$PASS_STALE" -eq 0 ]; then
-    printf 'base=%s\nbase_tip=%s\nlint=%s\ntests=%s\nscripts=%s\nslow=%s\nend=1\n' \
-      "$BASE_BRANCH" "$BASE_TIP" "$PROOF_LINT" "$PROOF_TESTS" "$PROOF_SCRIPTS" "$PROOF_SLOW" \
-      >"$GATE_DIR/proof/$SHA.$$" && mv "$GATE_DIR/proof/$SHA.$$" "$GATE_DIR/proof/$SHA"
-  fi
   NOW_TIP="$(git rev-parse --verify --quiet "$BASE_BRANCH^{commit}" || true)"
   if [ -n "$NOW_TIP" ] && [ "$NOW_TIP" != "$BASE_TIP" ] &&
     ! git merge-base --is-ancestor "$NOW_TIP" "$SHA" &&
@@ -1421,6 +1416,29 @@ else
     TIER="$TIER; $BASE_BRANCH moved to $(git rev-parse --short "$NOW_TIP") during the run: merge $BASE_BRANCH and gate again"
   fi
   VERDICT="GATE PASS $SHORT [$TIER]"
+fi
+
+# A verdict that is not stored whole is no pass, and an older one of the same
+# commit does not stand in for it. What a later run relies on comes after it.
+VERDICT="$VERDICT ($(date '+%Y-%m-%d %H:%M'), log $LOG)"
+rm -f "$GATE_DIR/results/$SHA" "$GATE_DIR/proof/$SHA"
+if ! { printf '%s\n' "$VERDICT" >"$GATE_DIR/verdict.$$"; } 2>/dev/null ||
+  [ "$(cat "$GATE_DIR/verdict.$$" 2>/dev/null)" != "$VERDICT" ] ||
+  ! mv "$GATE_DIR/verdict.$$" "$GATE_DIR/results/$SHA" ||
+  [ ! -f "$GATE_DIR/results/$SHA" ]; then
+  if [ "$RC" -eq 0 ]; then
+    RC=74
+    VERDICT="GATE BLOCKED $SHORT: disk: every step passed, but the verdict could not be stored in $GATE_DIR/results; this is no pass. (log $LOG)"
+  else
+    echo "gate: the verdict could not be stored in $GATE_DIR/results" >&2
+  fi
+fi
+if [ "$RC" -eq 0 ]; then
+  if [ -z "$RECHECK_OF" ] && [ "$PASS_STALE" -eq 0 ]; then
+    printf 'base=%s\nbase_tip=%s\nlint=%s\ntests=%s\nscripts=%s\nslow=%s\nend=1\n' \
+      "$BASE_BRANCH" "$BASE_TIP" "$PROOF_LINT" "$PROOF_TESTS" "$PROOF_SCRIPTS" "$PROOF_SLOW" \
+      >"$GATE_DIR/proof/$SHA.$$" && mv "$GATE_DIR/proof/$SHA.$$" "$GATE_DIR/proof/$SHA"
+  fi
   # The daily full gate bounds what scoped gates can miss on today's tree.
   # A full pass of an old commit, of a stale one, or against another base
   # says nothing about that tree and does not count.
@@ -1437,7 +1455,7 @@ fi
 [ -z "$COUNTS" ] || printf '%s\n' "$COUNTS"
 cat "$STEPS/test.out" "$STEPS/doctest.out" 2>/dev/null |
   grep -E '^test .* FAILED$|^ +(FAIL|TIMEOUT|SIGABRT|SIGSEGV) \[' | sort -u | head -20 | sed 's/^ */  /'
-echo "$VERDICT ($(date '+%Y-%m-%d %H:%M'), log $LOG)" | tee "$GATE_DIR/results/$SHA"
+echo "$VERDICT"
 # The cache's size, for --status, measured after this run and apart from
 # it: du takes minutes. Its output goes nowhere a caller could wait on.
 (

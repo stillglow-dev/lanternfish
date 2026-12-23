@@ -541,6 +541,23 @@ part_proof() {
   faulty "one crate and no nextest" '/step test cargo test/s/\$TEST_ARGS/-p lanternfish-core/' "test-count test-crates" cargoloud
   faulty "a filter that the plan does not know" '/step test cargo nextest/s/\$SAY/$SAY -E x/' test-crates
 
+  # ---- a verdict that cannot be stored is no pass
+  HEAD="$(git rev-parse HEAD)"
+  unstored() { # MODE
+    gate pass # an older pass, which must not stand in for this run's verdict
+    [ "$1" != nodir ] || { rm "$LF_GATE_DIR/results/$HEAD"; mkdir "$LF_GATE_DIR/results/$HEAD"; : >"$LF_GATE_DIR/results/$HEAD/x"; }
+    rm -f "$LF_GATE_DIR/last-full"
+    gate "$1"
+    truth "a verdict that cannot be stored (mode $1): blocked, and no pass is on record" \
+      "$([ "$rc" = 74 ] && grep -q '^GATE BLOCKED [0-9a-f]*: disk: .*could not be stored' <<<"$out" && ! grep -q '^GATE PASS' <<<"$out" &&
+        ! cat "$LF_GATE_DIR/results/$HEAD" 2>/dev/null | grep . >/dev/null && [ ! -e "$LF_GATE_DIR/proof/$HEAD" ] && [ ! -e "$LF_GATE_DIR/last-full" ] &&
+        ! ls "$LF_GATE_DIR"/verdict.* >/dev/null 2>&1; echo $?)" "exit $rc, $out"
+    rm -rf "${LF_GATE_DIR:?}/results/$HEAD"
+  }
+  unstored nomv
+  unstored halfverdict
+  unstored nodir
+
   # ---- the disk runs low during a step
   LF_GATE_STOP_FREE_GB=1 gate lowdisk
   truth "too little disk during a step: it is stopped, GATE BLOCKED, and no other step runs" \
