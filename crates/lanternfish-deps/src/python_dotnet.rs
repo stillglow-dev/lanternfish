@@ -3702,7 +3702,12 @@ impl<'f> Eval<'f> {
                     u.apply(it);
                 }
                 if blanket.version > it.seq {
-                    assign(&mut it.version, vec![MORE.into()], false);
+                    for of in [&mut it.version, &mut it.version_override] {
+                        if of.is_empty() {
+                            of.push(String::new());
+                        }
+                        assign(of, vec![MORE.into()], false);
+                    }
                 }
             }
         }
@@ -4347,7 +4352,7 @@ impl<'f> Eval<'f> {
                 let own = self.decide(cx, path, it, None);
                 if own != Some(false) {
                     let certain = !g.unsure && of_group == Some(true) && own == Some(true);
-                    let conditional = g.unsure || written || it.attr("condition").is_some();
+                    let conditional = written || it.attr("condition").is_some();
                     self.item(cx, g.file, g.doc, it, certain, conditional);
                 }
             }
@@ -9949,6 +9954,22 @@ n = "2"
         }
     }
 
+    /// An `Update` of every package counts for the version that is used.
+    #[test]
+    fn an_override_for_all_packages_leaves_the_version_open() {
+        const CENTRAL: &str =
+            "<ItemGroup><PackageVersion Include=\"X\" Version=\"1\"/></ItemGroup>";
+        for (own, want) in [
+            ("", "x 1 || ... ?"),
+            ("VersionOverride=\"2\"", "x 2 || ... ?"),
+        ] {
+            let body = format!(
+                "<ItemGroup><PackageReference Include=\"X\" {own}/><PackageReference Update=\"*\" VersionOverride=\"3\"/></ItemGroup>"
+            );
+            assert_eq!(sdk_rows(&body, CENTRAL), [want], "{body}");
+        }
+    }
+
     /// In place of a `VersionOverride` that is empty or may be, the version of
     /// the `PackageVersion` counts.
     #[test]
@@ -10360,12 +10381,15 @@ n = "2"
     /// An assembly name that may be empty is the name of the project then.
     #[test]
     fn an_assembly_name_that_may_be_empty_has_the_default_there() {
-        let above = format!(
-            "<Project><PropertyGroup><AssemblyName></AssemblyName><AssemblyName {TFM}>Other</AssemblyName></PropertyGroup></Project>"
-        );
         let app = "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"$(AssemblyName).Core\" Version=\"1\"/></ItemGroup></Project>";
-        let files = [("A.csproj", app), ("Directory.Build.props", above.as_str())];
-        assert_eq!(marked(&files, "A.csproj"), ["a.core 1 ?", "other.core 1 ?"]);
+        // The empty value is the first one that is known, or the other one.
+        for first in ["<AssemblyName></AssemblyName>", ""] {
+            let above = format!(
+                "<Project><PropertyGroup>{first}<AssemblyName {TFM}>Other</AssemblyName></PropertyGroup></Project>"
+            );
+            let files = [("A.csproj", app), ("Directory.Build.props", above.as_str())];
+            assert_eq!(marked(&files, "A.csproj"), ["a.core 1 ?", "other.core 1 ?"]);
+        }
     }
 
     /// An import by a path that may be empty, or whose condition only asks
