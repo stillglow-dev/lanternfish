@@ -50,15 +50,16 @@
 //! directory, the mark moves out to `data_dir/deps.removed`. (A process killed before it has made the mark
 //! leaves an empty directory, or one with nothing but the start of the mark
 //! in [`MARK_TMP`]. The next build takes both; a removal leaves them. Killed
-//! before [`MARK_TMP`] goes, it leaves that as a second name of `lock`, which
-//! the next build or removal takes away.)
+//! before [`MARK_TMP`] goes, it leaves that beside `lock`, as a second name of
+//! it or, when another maker was first, as a file of its own; the next build or
+//! removal takes away either.)
 //!
 //! In a marked directory only the names above are removed. Anything else is
 //! somebody's and stays, as does everything below a mount.
 
 use std::ffi::{CStr, CString};
 use std::fs::{DirBuilder, File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Seek, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -214,12 +215,7 @@ fn digest(f: &mut File, stop: &AtomicBool) -> Result<(u64, String)> {
 /// not checked here: whoever opens the graph does that, and the builds once
 /// at start.
 pub fn read_current(dir: &Path) -> Option<Current> {
-    marked(
-        &open_dir(dir).ok()?,
-        dir,
-        Ids::current().euid,
-        libc::O_RDONLY,
-    )?;
+    marked(&open_dir(dir).ok()?, Ids::current().euid, libc::O_RDONLY).ok()??;
     let f = open_regular(&dir.join(CURRENT_FILE)).ok()?;
     let mut text = Vec::new();
     f.take(CURRENT_MAX_BYTES + 1).read_to_end(&mut text).ok()?;
@@ -296,52 +292,151 @@ struct Held {
     lock: File,
 }
 
-/// The `lock` in the open directory `d`, which is at `dir`, if it carries the
-/// mark of this user (`euid`).
-fn marked(d: &File, dir: &Path, euid: u32, flags: c_int) -> Option<File> {
-    let open = || open_at(d, c"lock", flags | NO_ATIME);
-    open_mark(&dir.join(LOCK_FILE), euid, open)
+/// What shows of a name without opening it.
+#[derive(Debug, Clone, Copy)]
+struct Look {
+    /// Device and inode: no two files have the same while one of them is open.
+    id: (u64, u64),
+    is_file: bool,
+    uid: u32,
+    len: u64,
 }
 
-/// What `open` opens at `p`, if it is a regular file of `euid` that holds just
-/// the mark. By all that shows without it first: most files of others are not
-/// even opened. (One of this user with the length of the mark is read, which
-/// changes its access time where there is no [`NO_ATIME`].)
-fn open_mark(p: &Path, euid: u32, open: impl Fn() -> std::io::Result<File>) -> Option<File> {
-    let len = LOCK_MARK.len() as u64;
-    let fits = |m: std::fs::Metadata| m.is_file() && m.uid() == euid && m.len() == len;
-    if !std::fs::symlink_metadata(p).is_ok_and(fits) {
-        return None;
+impl From<std::fs::Metadata> for Look {
+    fn from(m: std::fs::Metadata) -> Look {
+        Look {
+            id: (m.dev(), m.ino()),
+            is_file: m.is_file(),
+            uid: m.uid(),
+            len: m.len(),
+        }
     }
-    let (f, mut text) = (open().ok()?, Vec::new());
-    let is_mark = f.metadata().is_ok_and(fits)
-        && (&f).take(len + 1).read_to_end(&mut text).is_ok()
-        && text == LOCK_MARK;
-    is_mark.then_some(f)
+}
+
+/// `r`, or `None` where the error says what is there: nothing, or something
+/// that this user does not get open as what it was taken for. Any other error
+/// (no descriptor left, a failing disk) says nothing about it and stays one.
+fn if_there<T>(r: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    use libc::{EACCES, EISDIR, ELOOP, ENOENT, ENOTDIR, ENXIO, EPERM};
+    const THERE: [c_int; 7] = [ENOENT, ENOTDIR, ELOOP, EACCES, EPERM, ENXIO, EISDIR];
+    match r {
+        Ok(t) => Ok(Some(t)),
+        Err(e) if e.raw_os_error().is_some_and(|n| THERE.contains(&n)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// What `open` opens where `look` was, if both that and the open file are what
+/// `fits`. By all that shows without it first: to open a FIFO or a device can
+/// have an effect, and most files of others are not even opened. What takes the
+/// name between the two is opened without waiting for anybody ([`open_at`]) and
+/// judged again before it is read.
+fn open_if(
+    look: std::io::Result<Look>,
+    fits: impl Fn(&Look) -> bool,
+    open: impl FnOnce() -> std::io::Result<File>,
+) -> std::io::Result<Option<File>> {
+    if !if_there(look)?.is_some_and(|l| fits(&l)) {
+        return Ok(None);
+    }
+    let Some(f) = if_there(open())? else {
+        return Ok(None);
+    };
+    Ok(fits(&f.metadata()?.into()).then_some(f))
+}
+
+/// The `lock` in the open directory `d` if it carries the mark of this user
+/// (`euid`).
+fn marked(d: &File, euid: u32, flags: c_int) -> std::io::Result<Option<File>> {
+    let open = || open_at(d, c"lock", flags | NO_ATIME);
+    open_mark(look_at(d, c"lock"), euid, open)
+}
+
+/// What `open` opens where `look` was, if it is a regular file of `euid` that
+/// holds just the mark. (One of this user with the length of the mark is read,
+/// which changes its access time where there is no [`NO_ATIME`].)
+fn open_mark(
+    look: std::io::Result<Look>,
+    euid: u32,
+    open: impl FnOnce() -> std::io::Result<File>,
+) -> std::io::Result<Option<File>> {
+    let len = LOCK_MARK.len() as u64;
+    let fits = |l: &Look| l.is_file && l.uid == euid && l.len == len;
+    let Some(f) = open_if(look, fits, open)? else {
+        return Ok(None);
+    };
+    Ok((start_of(&f)? == LOCK_MARK).then_some(f))
+}
+
+/// The first bytes of `f`, one more than the mark has at most.
+fn start_of(f: &File) -> std::io::Result<Vec<u8>> {
+    let mut text = Vec::new();
+    let mut f = f;
+    f.rewind()?;
+    f.take(LOCK_MARK.len() as u64 + 1).read_to_end(&mut text)?;
+    Ok(text)
 }
 
 /// Take `dir` if it is this user's and carries the mark; `None` if not:
 /// then it is not the program's.
 fn take(dir: &Path, euid: u32, stop: &AtomicBool) -> Result<Option<Held>> {
-    let ours = |d: &File| d.metadata().is_ok_and(|m| m.uid() == euid);
-    let Some(d) = open_dir(dir).ok().filter(ours) else {
+    let at = || format!("opening {}", dir.display());
+    let Some(d) = if_there(open_dir(dir)).with_context(at)? else {
         return Ok(None);
     };
+    if d.metadata().with_context(at)?.uid() != euid {
+        return Ok(None);
+    }
     let lock = lock_marked(&d, dir, euid, stop)?;
     Ok(lock.map(|lock| Held { dir: d, lock }))
 }
 
 /// The lock of the open directory `d`, which is at `dir`, held; `None`
-/// without the mark.
+/// without the mark. However often the file changes meanwhile, it takes
+/// [`LOCK_WAIT`] in all.
 fn lock_marked(d: &File, dir: &Path, euid: u32, stop: &AtomicBool) -> Result<Option<File>> {
-    while let Some(lock) = marked(d, dir, euid, libc::O_RDWR) {
-        hold(&lock, &dir.join(LOCK_FILE), stop)?;
+    let p = dir.join(LOCK_FILE);
+    let at = || format!("reading {}", p.display());
+    let wait = Wait::new(stop);
+    while let Some(lock) = marked(d, euid, libc::O_RDWR).with_context(at)? {
+        hold(&lock, &p, &wait)?;
+        step("look again at", &p);
         // Whoever held it may have removed it: then it guards nothing.
-        if is_at(d, c"lock", &lock) {
+        if is_at(d, c"lock", &lock).with_context(at)? {
             return Ok(Some(lock));
         }
+        drop(lock);
+        wait.pause(&p, "is replaced by another file again and again")?;
     }
     Ok(None)
+}
+
+/// A wait of [`LOCK_WAIT`] at most, which a stop ends.
+struct Wait<'a> {
+    started: Instant,
+    stop: &'a AtomicBool,
+}
+
+impl Wait<'_> {
+    fn new(stop: &AtomicBool) -> Wait<'_> {
+        let started = Instant::now();
+        Wait { started, stop }
+    }
+
+    /// Sleep until the next try, or the error that `p` `is` so, when there is
+    /// to be none.
+    fn pause(&self, p: &Path, is: &str) -> Result<()> {
+        let p_is = || format!("{} {is}", p.display());
+        ensure!(
+            !self.stop.load(Ordering::SeqCst),
+            "{} (not waited for: lanternfish stops)",
+            p_is()
+        );
+        ensure!(self.started.elapsed() < LOCK_WAIT, p_is());
+        step("wait for", p);
+        std::thread::sleep(LOCK_PAUSE);
+        Ok(())
+    }
 }
 
 /// Lock `f`, which is at `p`. A lock that stays held is refused: a builder may
@@ -350,37 +445,34 @@ fn lock_marked(d: &File, dir: &Path, euid: u32, stop: &AtomicBool) -> Result<Opt
 /// It is waited for only briefly, until `stop` at most, for this: a child that
 /// another thread of this process forks has a copy of every open file, and
 /// with it the lock, until its exec closes them.
-fn hold(f: &File, p: &Path, stop: &AtomicBool) -> Result<()> {
-    let started = Instant::now();
+fn hold(f: &File, p: &Path, wait: &Wait<'_>) -> Result<()> {
     loop {
         match f.try_lock() {
             Ok(()) => return Ok(()),
-            Err(std::fs::TryLockError::WouldBlock) => ensure!(
-                started.elapsed() < LOCK_WAIT && !stop.load(Ordering::SeqCst),
-                "{} is held: another build is running",
-                p.display()
-            ),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                wait.pause(p, "is held: another build is running")?;
+            }
             Err(std::fs::TryLockError::Error(e)) => {
                 return Err(e).with_context(|| format!("locking {}", p.display()));
             }
         }
-        step("wait for", p);
-        std::thread::sleep(LOCK_PAUSE);
     }
 }
 
-/// Whether `name` in the open directory `dir` is the open file `f`.
-fn is_at(dir: &File, name: &CStr, f: &File) -> bool {
-    let id = |f: &File| f.metadata().map(|m| (m.dev(), m.ino())).ok();
-    let there = open_at(dir, name, libc::O_RDONLY).ok();
-    there.is_some_and(|t| id(&t).is_some() && id(&t) == id(f))
+/// Whether `name` in the open directory `dir` is the open file `f`. Opens
+/// nothing.
+fn is_at(dir: &File, name: &CStr, f: &File) -> std::io::Result<bool> {
+    let id = Look::from(f.metadata()?).id;
+    Ok(if_there(look_at(dir, name))?.is_some_and(|l| l.id == id))
 }
 
 /// Take away the second name of the lock that a kill at the end of
 /// [`take_or_make`] leaves. Any other file of that name stays.
 fn end_mark(held: &Held, dir: &Path) -> Result<()> {
-    if is_at(&held.dir, MARK_TMP_AT, &held.lock) {
-        remove_at(&held.dir, &dir.join(MARK_TMP))?;
+    let tmp = dir.join(MARK_TMP);
+    let is_lock = is_at(&held.dir, MARK_TMP_AT, &held.lock);
+    if is_lock.with_context(|| format!("reading {}", tmp.display()))? {
+        remove_at(&held.dir, &tmp)?;
     }
     Ok(())
 }
@@ -405,13 +497,15 @@ fn take_or_make(dir: &Path, euid: u32, stop: &AtomicBool) -> Result<Held> {
     };
     step("make", dir);
     create_dir(dir)?;
-    let d = open_dir(dir).with_context(|| {
+    let opened = if_there(open_dir(dir)).with_context(|| format!("opening {}", dir.display()))?;
+    let d = opened.with_context(|| {
         not_ours("it is no directory that can be opened (a link is not followed)".into())
     })?;
     let uid = d.metadata()?.uid();
     ensure!(uid == euid, not_ours(format!("it belongs to user {uid}")));
     if let Some(lock) = lock_marked(&d, dir, euid, stop)? {
         let held = Held { dir: d, lock };
+        private(&held.dir, dir)?;
         end_mark(&held, dir)?;
         return Ok(held);
     }
@@ -431,9 +525,10 @@ fn take_or_make(dir: &Path, euid: u32, stop: &AtomicBool) -> Result<Held> {
     }
     let tmp = dir.join(MARK_TMP);
     // Held by a maker from its start to its end: what is free, a kill left.
+    let wait = Wait::new(stop);
     let own = |f: &File| {
-        hold(f, &tmp, stop)?;
-        let there = is_at(&d, MARK_TMP_AT, f);
+        hold(f, &tmp, &wait)?;
+        let there = is_at(&d, MARK_TMP_AT, f)?;
         ensure!(there, "{} was replaced meanwhile", tmp.display());
         Ok(())
     };
@@ -543,10 +638,38 @@ fn some_names(dir: &File) -> std::io::Result<Vec<CString>> {
     }
 }
 
+/// What `name` in the open directory `dir` is. A link is not followed.
+fn look_at(dir: &File, name: &CStr) -> std::io::Result<Look> {
+    // SAFETY: `dir` is open, `name` ends in a NUL, and zeros are a `stat`,
+    // which the call only writes to.
+    #[allow(unsafe_code)]
+    let st = unsafe {
+        let mut st = std::mem::zeroed::<libc::stat>();
+        let nofollow = libc::AT_SYMLINK_NOFOLLOW;
+        io(libc::fstatat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            &mut st,
+            nofollow,
+        ))?;
+        st
+    };
+    // The types differ between Linux and macOS; the casts are those of the
+    // standard library's `MetadataExt`.
+    #[allow(clippy::unnecessary_cast)]
+    Ok(Look {
+        id: (st.st_dev as u64, st.st_ino as u64),
+        is_file: st.st_mode & libc::S_IFMT == libc::S_IFREG,
+        uid: st.st_uid,
+        len: st.st_size as u64,
+    })
+}
+
 /// Open `name` in the open directory `dir`; a file it makes is for this user
-/// alone. A link in its place is refused.
+/// alone. A link in its place is refused, a FIFO does not hold the caller, and
+/// a terminal does not become the program's.
 fn open_at(dir: &File, name: &CStr, flags: c_int) -> std::io::Result<File> {
-    let flags = flags | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    let flags = flags | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_CLOEXEC;
     // SAFETY: `dir` is open and `name` ends in a NUL; the new descriptor is
     // owned by nobody else.
     #[allow(unsafe_code)]
@@ -689,18 +812,26 @@ fn removed_mark(dir: &Path) -> PathBuf {
 }
 
 /// The mark there, if it is one.
-fn open_removed(gone: &Path, euid: u32) -> Option<File> {
+fn open_removed(gone: &Path, euid: u32) -> std::io::Result<Option<File>> {
     let mut o = OpenOptions::new();
     o.read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | NO_ATIME);
-    open_mark(gone, euid, || o.open(gone))
+    let look = std::fs::symlink_metadata(gone).map(Look::from);
+    open_mark(look, euid, || o.open(gone))
 }
 
-/// Whether [`remove_dir`] has anything to do in `dir`.
+/// Whether [`remove_dir`] has anything to do in `dir`. Yes if that cannot be
+/// told: then it says why.
 pub(crate) fn is_left(dir: &Path) -> bool {
     let euid = Ids::current().euid;
-    open_dir(dir).is_ok_and(|d| marked(&d, dir, euid, libc::O_RDONLY).is_some())
-        || open_removed(&removed_mark(dir), euid).is_some()
+    let is_marked = || -> std::io::Result<bool> {
+        Ok(match if_there(open_dir(dir))? {
+            Some(d) => marked(&d, euid, libc::O_RDONLY)?.is_some(),
+            None => false,
+        })
+    };
+    is_marked().unwrap_or(true)
+        || open_removed(&removed_mark(dir), euid).map_or(true, |m| m.is_some())
 }
 
 /// Remove `dir` (`data_dir/deps`) durably, if it carries the program's
@@ -709,7 +840,8 @@ pub(crate) fn is_left(dir: &Path) -> bool {
 /// empty. Refused while a builder holds the lock.
 pub(crate) fn remove_dir(dir: &Path, stop: &AtomicBool) -> Result<()> {
     end_removal(dir)?;
-    let Some(held) = take(dir, Ids::current().euid, stop)? else {
+    let euid = Ids::current().euid;
+    let Some(held) = take(dir, euid, stop)? else {
         return Ok(());
     };
     private(&held.dir, dir)?;
@@ -741,7 +873,9 @@ pub(crate) fn remove_dir(dir: &Path, stop: &AtomicBool) -> Result<()> {
 /// it, `dir` goes if it is empty, and then the mark.
 fn end_removal(dir: &Path) -> Result<()> {
     let gone = removed_mark(dir);
-    if open_removed(&gone, Ids::current().euid).is_some() {
+    let mark = open_removed(&gone, Ids::current().euid)
+        .with_context(|| format!("reading {}", gone.display()))?;
+    if mark.is_some() {
         remove_empty(dir)?;
         step("remove", &gone);
         std::fs::remove_file(&gone).with_context(|| format!("removing {}", gone.display()))?;
@@ -1071,7 +1205,6 @@ impl Host {
         let dir = &self.deps_dir;
         end_removal(dir)?;
         let held = take_or_make(dir, Ids::current().euid, stop)?;
-        private(&held.dir, dir)?;
         let mut cur = read_current(dir);
         let others = sweep(&held, dir, cur.as_ref())?;
         if !self.checked.load(Ordering::SeqCst) {
@@ -1583,9 +1716,11 @@ mod tests {
         std::fs::write(removed_mark(dir), LOCK_MARK).unwrap();
         let d = open_dir(dir).unwrap();
         for (uid, is) in [(euid, true), (euid + 1, false)] {
-            assert_eq!(marked(&d, dir, uid, libc::O_RDONLY).is_some(), is);
+            let is_marked = marked(&d, uid, libc::O_RDONLY).unwrap();
+            assert_eq!(is_marked.is_some(), is);
             assert_eq!(begun(&d, uid).is_some(), is);
-            assert_eq!(open_removed(&removed_mark(dir), uid).is_some(), is);
+            let moved = open_removed(&removed_mark(dir), uid).unwrap();
+            assert_eq!(moved.is_some(), is);
         }
         std::fs::remove_file(removed_mark(dir)).unwrap();
     }
@@ -2383,6 +2518,188 @@ mod tests {
         ] {
             assert_eq!(graph_number(n), None, "{n}");
         }
+    }
+
+    // ---- waits that end, and what a shortage of descriptors does
+
+    /// A lock file that is another one at every look, as when builds and
+    /// removals follow each other: the wait has one bound in all, sees a stop,
+    /// and says why it ended.
+    #[test]
+    fn a_lock_that_is_replaced_again_and_again_ends_the_wait() {
+        for stops in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("deps");
+            let mut held = make(&dir).unwrap().lock;
+            let (tx, waits) = std::sync::mpsc::channel();
+            let (e, took) = ends("the wait", move || {
+                let stop = std::sync::Arc::new(AtomicBool::new(false));
+                let (d, s, mut n) = (dir.clone(), stop.clone(), 0);
+                ON_STEP.set(Some(Box::new(move |what| {
+                    if what == "wait for lock" {
+                        tx.send(()).unwrap();
+                        // The next one is held before the last is free.
+                        let next = d.join("next");
+                        std::fs::write(&next, LOCK_MARK).unwrap();
+                        let f = File::open(&next).unwrap();
+                        f.try_lock().unwrap();
+                        std::fs::rename(&next, d.join(LOCK_FILE)).unwrap();
+                        drop(std::mem::replace(&mut held, f));
+                        n += 1;
+                        s.store(stops && n == 3, Ordering::SeqCst);
+                    }
+                })));
+                let started = Instant::now();
+                let e = super::take(&dir, Ids::current().euid, &stop).map(drop);
+                let took = started.elapsed();
+                ON_STEP.set(None);
+                (format!("{:#}", e.expect_err("never free")), took)
+            });
+            assert!(e.contains("deps/lock"), "{e}");
+            assert_eq!(e.contains("stop"), stops, "{e}");
+            let waits = waits.try_iter().count();
+            if stops {
+                assert_eq!(waits, 3);
+            } else {
+                assert!(waits > 3 && took >= LOCK_WAIT, "{waits} {took:?}");
+            }
+            assert!(took < SYNC_STOP_WAIT, "{took:?}");
+        }
+    }
+
+    /// The same when each new lock is free: there is a pause before each try,
+    /// the bound is the same, and a stop is seen.
+    #[test]
+    fn a_free_lock_that_is_replaced_again_and_again_ends_the_wait() {
+        for stops in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("deps");
+            drop(make(&dir).unwrap());
+            let (e, took, looks) = ends("the wait", move || {
+                let stop = std::sync::Arc::new(AtomicBool::new(false));
+                let looks = std::rc::Rc::new(std::cell::Cell::new(0u32));
+                let (d, s, n) = (dir.clone(), stop.clone(), looks.clone());
+                ON_STEP.set(Some(Box::new(move |what| {
+                    if what == "look again at lock" {
+                        let next = d.join("next");
+                        std::fs::write(&next, LOCK_MARK).unwrap();
+                        std::fs::rename(&next, d.join(LOCK_FILE)).unwrap();
+                        n.set(n.get() + 1);
+                        s.store(stops && n.get() == 3, Ordering::SeqCst);
+                    }
+                })));
+                let started = Instant::now();
+                let e = super::take(&dir, Ids::current().euid, &stop).map(drop);
+                let took = started.elapsed();
+                ON_STEP.set(None);
+                (format!("{:#}", e.expect_err("replaced")), took, looks.get())
+            });
+            assert!(e.contains("is replaced by another file"), "{e}");
+            assert_eq!(e.contains("stop"), stops, "{e}");
+            if stops {
+                assert_eq!(looks, 3);
+            } else {
+                assert!(took >= LOCK_WAIT, "{took:?}");
+                let most = LOCK_WAIT.as_millis() / LOCK_PAUSE.as_millis() + 2;
+                assert!(u128::from(looks) <= most, "{looks}: no pause");
+            }
+            assert!(took < SYNC_STOP_WAIT, "{took:?}");
+        }
+    }
+
+    /// A build that is told to stop does not wait for a held lock, and the
+    /// error says why.
+    #[test]
+    fn a_stop_ends_a_wait_and_the_error_says_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("deps");
+        let _held = make(&dir).unwrap();
+        let e = format!("{:#}", make_now(&dir).expect_err("held"));
+        assert!(e.contains("another build is running"), "{e}");
+        assert!(e.contains("stop"), "{e}");
+    }
+
+    /// With few or no file descriptors left, a build and a removal end soon
+    /// with the system's reason: they neither spin nor take `deps/` for
+    /// somebody else's or for removed. The limit is one of the whole process,
+    /// so this runs in a process of its own.
+    #[test]
+    fn a_shortage_of_descriptors_is_an_error_and_ends() {
+        const INSIDE: &str = "LANTERNFISH_TEST_FEW_DESCRIPTORS";
+        const NAME: &str = "deps_build::tests::a_shortage_of_descriptors_is_an_error_and_ends";
+        if std::env::var_os(INSIDE).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(INSIDE, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && text.contains("1 passed"),
+                "{text}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        type Act = fn(&Path) -> Result<()>;
+        let acts: [(&str, Act); 2] = [
+            ("a build", |d| make(d).map(drop)),
+            ("a removal", |d| remove_dir(d)),
+        ];
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cases = Vec::new();
+        for free in 0..8 {
+            for (what, act) in acts {
+                let dir = tmp.path().join(format!("{free} {what}/deps"));
+                std::fs::create_dir_all(dir.join("build")).unwrap();
+                std::fs::write(dir.join("build/x"), "x").unwrap();
+                mark(&dir);
+                cases.push((free, what, act, dir));
+            }
+        }
+        let (ended, done) = std::sync::mpsc::channel();
+        let (next, turns) = std::sync::mpsc::channel::<(usize, Act, PathBuf)>();
+        std::thread::spawn(move || {
+            for (free, act, dir) in turns {
+                // SAFETY: both calls only read or write `limit`.
+                #[allow(unsafe_code)]
+                unsafe {
+                    let mut limit = std::mem::zeroed::<libc::rlimit>();
+                    assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+                    limit.rlim_cur = 64;
+                    assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+                }
+                let mut all = Vec::new();
+                while let Ok(f) = File::open("/dev/null") {
+                    all.push(f);
+                }
+                all.truncate(all.len() - free);
+                let left = is_left(&dir);
+                let r = act(&dir);
+                drop(all);
+                let _ = ended.send((r.map_err(|e| format!("{e:#}")), left));
+            }
+        });
+        let mut short = 0;
+        for (free, what, act, dir) in cases {
+            next.send((free, act, dir.clone())).unwrap();
+            let (r, left) = done
+                .recv_timeout(Duration::from_secs(20))
+                .unwrap_or_else(|_| panic!("{what} with {free} descriptors does not end"));
+            assert!(left, "{what}, {free}: there is something to remove");
+            match r {
+                Ok(()) if what == "a removal" => assert!(!dir.exists(), "{free}: not removed"),
+                Ok(()) => {}
+                Err(e) => {
+                    assert!(e.contains("Too many open files"), "{what}, {free}: {e}");
+                    assert!(!e.contains("not made by"), "{what}, {free}: {e}");
+                    // Nothing is lost by it.
+                    act(&dir).unwrap();
+                    short += 1;
+                }
+            }
+        }
+        assert!(short >= 4, "{short}");
     }
 
     // ---- what the review planted
