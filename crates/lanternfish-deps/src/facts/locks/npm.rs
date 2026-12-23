@@ -74,6 +74,9 @@ struct Beside<'t> {
     /// something else asks for that has none either. Once npm finds that, it
     /// can give it to these as well.
     peer_can_come: HashSet<u32>,
+    /// Whether npm finds something missing that it looks for when it installs,
+    /// or a link that leads nowhere. It refuses the lockfile then.
+    is_refused: bool,
     /// Whether something was skipped of which it is not known who needs it.
     lost: bool,
     /// For version 1, what each entry has. `None` for the later versions.
@@ -185,6 +188,7 @@ fn read_document<'t>(
             without_optional: HashSet::new(),
             extraneous: HashSet::new(),
             peer_can_come: HashSet::new(),
+            is_refused: false,
             lost,
             written: (version == "1").then(Vec::new),
             folders: Vec::new(),
@@ -533,6 +537,7 @@ impl<'t> Reader<'t, '_> {
                 // Said here and not only by an edge: nothing states an edge
                 // to a workspace member that no other one uses.
                 self.draft.losses.lose_entries(LockReason::Dangling);
+                self.beside.is_refused = true;
             }
             self.beside.places.set(folder, slot);
         }
@@ -809,14 +814,23 @@ impl<'t> Reader<'t, '_> {
             );
             let is_gap = match landing {
                 Landing::At(Slot::Entry(child)) => self.lacks_its_own(s, child),
+                // npm leaves out what it needs, also for its development.
                 Landing::Nowhere if self.is_outside(s.from) => {
-                    // npm installs nothing for it, and what its tests need is
-                    // not needed to use it.
-                    matches!(s.kind, EdgeKind::Normal | EdgeKind::Optional)
+                    matches!(
+                        s.kind,
+                        EdgeKind::Normal | EdgeKind::Optional | EdgeKind::Dev
+                    )
                 }
                 Landing::Nowhere => !may_be_absent,
                 _ => true,
             };
+            // It passes over what a package brings along. Of the repository's own
+            // packages the manifests say what they need: see [`join`].
+            let is_looked_for = !matches!(landing, Landing::At(Slot::Entry(_)))
+                && s.kind != EdgeKind::OptionalPeer
+                && !self.beside.own.contains_key(&s.from)
+                && !self.brings(s);
+            self.beside.is_refused |= is_looked_for;
             if is_gap {
                 self.beside.gaps.insert(s.parent);
             } else if s.kind == EdgeKind::Optional && landing == Landing::Nowhere {

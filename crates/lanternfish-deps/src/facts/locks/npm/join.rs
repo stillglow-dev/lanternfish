@@ -5,15 +5,49 @@
 //!
 //! The lockfile is one tree for all packages of the repository that it holds.
 //! A change in one of them can add a package below another one, or move it to
-//! another version. So a module is read only if **every** `package.json` that
-//! decides on the content of the lockfile was read in full and agrees with
-//! it: that of the root, of each member of the workspace, of each folder that
-//! a `file:` address leads to, also outside the root and through others, and
-//! the `overrides` of the root. The entry of such a package has to repeat
-//! what the package declares, all of it and nothing else, and the lockfile
-//! has to have what that asks for. Whatever is not proven gives `partial`
-//! with a reason. Only a module that declares nothing is read whatever the
-//! others say: it has nothing indirect.
+//! another version. So `npm ci` accepts a lockfile for all of them or for none.
+//! It takes the `package.json` files of the repository as they are now, follows
+//! every dependency from one entry to the next, and refuses the file if it has
+//! to put something in place. These are the conditions that npm 10 and 11 check
+//! for that. A module is read only if **each** was checked and holds:
+//!
+//! 1. The file has version 2 or 3. All of its entries were read, and each link
+//!    leads to one ([`Join::is_whole`]).
+//! 2. It is known which packages are members, and every `package.json` that has
+//!    a say was read in full: that of the project, of each member, and of each
+//!    folder that a `file:` address leads to, also outside the project and
+//!    through others ([`Join::package`], [`Join::edges`]).
+//! 3. The name of each member is linked to its folder in the `node_modules` of
+//!    the project ([`Join::place`]).
+//! 4. The entry of each of these packages repeats what the package declares, all
+//!    of it and nothing else. A range can have changed if the version that is
+//!    there is in the new one too ([`listed`]).
+//! 5. Whatever a package needs has an entry where Node looks for it: its
+//!    dependencies, optional ones and peers that are not optional, and those for
+//!    development of a package of the repository. If one is missing for anyone,
+//!    npm refuses the file for all ([`Join::is_whole`], [`Join::best`]). It
+//!    passes over what a package brings along, and over what a folder outside
+//!    the project needs: whoever reaches such a gap is not read.
+//! 6. Each has the version that is asked for, or is from the address or the
+//!    folder that is asked for, whoever asks ([`Join::edges`], [`on_member`]).
+//! 7. No peer is in the folder of the package that asks for it, unless that
+//!    brought it along ([`Join::edges`]).
+//! 8. The `overrides` of the project agree with all that, and none is for what a
+//!    package of the repository asks for with another text, or for a folder that
+//!    one below the project asks for by its path ([`Join::overrules`],
+//!    [`Join::rules`]).
+//!
+//! And two that `npm ci` does not check, but without which the list changes when
+//! npm locks again:
+//!
+//! 9. The module reaches nothing that is there for optional peers alone or is
+//!    marked as `extraneous`. npm 11 drops such a copy and npm 10 keeps it. Who
+//!    does not reach it keeps its packages ([`Join::for_optional_peers`]).
+//! 10. Something leads to every entry ([`Join::reached`]).
+//!
+//! Whatever is not checked, or not surely understood, gives `partial` with the
+//! reason `declaration_not_compared`. Only a module that declares nothing is
+//! read whatever the others say: it has nothing indirect.
 //!
 //! What can decide on the content, by npm's documentation:
 //!
@@ -27,10 +61,10 @@
 //! | a package that is there for optional peers alone, or for what those brought in; one that is marked as `extraneous` | partial for the modules that reach it: npm 11 takes some of them away that npm 10 keeps |
 //! | an optional peer, of any package, that is not installed, while another package needs one of that name that is not there either | partial for the modules that reach who states it: npm can add it once it finds one |
 //! | a peer, of any package, that has to be there and is not installed | partial. Version 1 does not state peers, so a module that reaches a package through it is partial at best |
-//! | a package that the lockfile lacks or that was skipped, and another one needs | partial for the modules that reach who needs it. npm leaves out what a folder outside the project needs |
-//! | an optional dependency, of any package, that has no entry | partial for the modules that reach who states it: npm lists one for every platform, and can lose it |
+//! | a package that the lockfile lacks or that was skipped, and another one needs | partial for all: npm refuses the lockfile. The modules that reach who needs it say that it is missing. Also what a folder outside the project needs, for its development too: npm leaves that out and accepts the lockfile, so it is partial only for who reaches the folder |
+//! | an optional dependency, of any package, that has no entry | partial for all: npm 11 refuses the lockfile. The modules that reach who states it say so: npm lists one for every platform, and can lose it |
 //! | an optional dependency of a package of the repository that has no entry | partial: npm leaves it out if no version fits |
-//! | a version that is not what a package asks for | partial, and out of date if the project or a member needs it: npm keeps what an override left that is gone. A copy in the folder of a member is out of date only if one further up does not fit either: npm can keep it otherwise, however often it locks. The same for what that package names in its `bundleDependencies` and what is below a package with a lockfile of its own: `npm ls` calls it invalid, but for a peer in the folder of who asks for it. What a package brings along has to be below it |
+//! | a version that is not what a package asks for | partial, and out of date if the project or a member needs it: npm keeps what an override left that is gone. A copy in the folder of a member is out of date only if one further up does not fit either: npm can keep it otherwise, however often it locks. Not out of date if the address of the package has another version in it: then the version was changed by hand, and npm goes by the address. The same for what that package names in its `bundleDependencies` and what is below a package with a lockfile of its own: `npm ls` calls it invalid, but for a peer in the folder of who asks for it. What a package brings along has to be below it |
 //! | a package that nothing leads to, from any package of the repository | partial: it is not known who needs it. In version 1 it can be a peer |
 //! | a range, `npm:name@range` | compared with the version locked, if the text has changed |
 //! | a tag | compared by its text; partial for version 1, which does not repeat it, and if it leads to a git repository or to a package of the repository |
@@ -39,10 +73,11 @@
 //! | a folder that was a member or was asked for by its path, and is not any more | out of date, but partial if something still asks for its name, for then npm keeps it, or if it is marked as `extraneous`: npm 10 keeps that entry and npm 11 does not |
 //! | `file:` to a folder | compared, and its own `package.json`; partial if that was not read or has changed, and for version 1 |
 //! | `file:` to an archive, or a folder that was installed as a copy | partial: what it holds is not read |
-//! | `workspaces` | compared; partial for a glob with `{`, `[`, `(` or a backslash that can name a package below |
+//! | `workspaces` | compared: each member has to have an entry and a link under its name. Partial and not out of date for one that npm can have left out: in a folder that starts with a dot, beside a glob with `!`, or one that something can do without; and if a glob leads out of the project; also for a glob with `{`, `[`, `(` or a backslash that can name a package below |
 //! | a `package.json` above that was not read | partial: it can be the root |
 //! | `overrides` of the root | one rule for a name and for all who ask for it: compared, whoever asks has to get what it says, else partial. What is installed in the folder of a member has to get what it asks for as well: npm 10 passes no override on to it |
 //! | an override for what a package of the repository asks for itself, or for a member, with another text | partial: npm refuses it for the project |
+//! | an override with the name of a folder that a package below the project asks for by its path, whatever it gives | partial: npm 11 then looks for that path from the project |
 //! | any other rule for a name: more than one, below a package, for a range of versions (`x@1`), or one that gives another package or an address | which one is in force for whom is not worked out: read only if what is installed is what each of them says and what is asked for as well, else partial |
 //! | an override with an empty text or `*`, or with rules for others only | gives nothing by itself, but takes a package out of a wider rule: counts as one of several |
 //! | an override for a package that another one brings along, or that a package of the repository asks for itself or names in its `bundleDependencies`, or for a peer | npm can pass over it: read only if it agrees with both, else partial |
@@ -118,7 +153,17 @@ pub(crate) struct Package<'m> {
 impl Package<'_> {
     /// Its name. One without goes by that of its folder.
     fn called(&self) -> &str {
-        self.name.unwrap_or_else(|| basename(&self.dir))
+        self.name.unwrap_or_else(|| name_of(&self.dir))
+    }
+}
+
+/// The name that npm gives to a package without one: that of its folder, with
+/// the scope if that is a folder too.
+fn name_of(dir: &str) -> &str {
+    let above = dir.rsplit_once('/').map_or("", |(above, _)| above);
+    match above.rsplit('/').next() {
+        Some(scope) if scope.starts_with('@') => &dir[above.len() - scope.len()..],
+        _ => basename(dir),
     }
 }
 
@@ -212,6 +257,7 @@ pub(crate) fn occurrence<'m>(
             graph,
             members: members.collect(),
             linked: packages.iter().flat_map(paths).collect(),
+            doubts: Doubts::of(beside, &packages),
             needed: OnceCell::new(),
             entries,
             packages: &packages,
@@ -222,7 +268,7 @@ pub(crate) fn occurrence<'m>(
         let mut found: Vec<LockModule> = Vec::new();
         for (i, p) in packages.iter().enumerate() {
             let m = manifests.get(i);
-            let module = join.package(i, m.map_or(ModuleIdx(0), |m| m.module));
+            let mut module = join.package(i, m.map_or(ModuleIdx(0), |m| m.module));
             if m.is_some_and(|m| !m.in_force) {
                 // It may be a member or not.
                 state = state.first(NOT_COMPARED);
@@ -230,6 +276,10 @@ pub(crate) fn occurrence<'m>(
                 continue;
             }
             let is_folder = i >= manifests.len();
+            let placed = join.place(i, !is_folder, rest.members_known);
+            if module.state == StartsState::NoOwnEntry && placed == NOT_COMPARED {
+                module.state = NOT_COMPARED;
+            }
             state = state.first(match module.state {
                 // It says nothing of a package in another folder.
                 _ if !p.dir.is_empty() && join.beside.written.is_some() => NOT_COMPARED,
@@ -241,9 +291,12 @@ pub(crate) fn occurrence<'m>(
                     STALE
                 }
                 NO_PEER => NO_PEER,
+                // Whoever reaches that says so: see [`Join::best`]. All others
+                // go by [`Join::is_whole`].
+                MISSING => StartsState::Read,
                 _ => NOT_COMPARED,
             });
-            state = state.first(join.place(i, i < manifests.len(), rest.members_known));
+            state = state.first(placed);
             if m.is_some() {
                 found.push(module);
             }
@@ -252,6 +305,7 @@ pub(crate) fn occurrence<'m>(
         let starts = found.iter().flat_map(|m| &m.starts);
         state = state.first(join.reached(starts.map(|s| s.entry).collect()));
         let best = join.best();
+        let is_whole = join.is_whole();
         for (out, m) in found.iter_mut().zip(manifests) {
             if !m.in_force {
                 out.state = before_comparing(m.package.in_full, false, true).first(NOT_COMPARED);
@@ -259,6 +313,9 @@ pub(crate) fn occurrence<'m>(
             } else if !m.package.declared.is_empty() {
                 let own = out.starts.iter().map(|s| best[s.entry as usize]);
                 out.state = own.fold(out.state.first(state), StartsState::first);
+                if out.state == StartsState::Read && !is_whole {
+                    out.state = NOT_COMPARED;
+                }
             }
         }
         found
@@ -302,10 +359,57 @@ struct Join<'t, 'b> {
     /// The folders that a declaration leads to by their path, relative to
     /// that of the lockfile.
     linked: HashSet<String>,
+    doubts: Doubts<'t>,
     /// For each entry whether [`Join::is_needed`], once that was asked.
     needed: OnceCell<Vec<bool>>,
     ranges: Ranges<'t>,
     caps: &'t LockCaps,
+}
+
+/// What tells that npm can count other folders as members than we do, or have
+/// left one out: see [`Join::can_be_left_out`].
+struct Doubts<'t> {
+    /// Whether the project's globs leave a folder out, as the lockfile has
+    /// them.
+    leaves_out: bool,
+    /// Whether they name a folder outside the project, which we count for none.
+    lead_outside: bool,
+    /// What a package of the repository asks for and can do without.
+    names: HashSet<&'t str>,
+    folders: HashSet<String>,
+}
+
+impl<'t> Doubts<'t> {
+    fn of(beside: &Beside<'_>, packages: &'t [Package<'t>]) -> Self {
+        let root = beside.own.get(&ROOT).map(|root| root.fields);
+        let globs = match root.and_then(|root| root.get("workspaces")) {
+            Some(Value::Object(o)) => o.get("packages"),
+            globs => globs,
+        };
+        let has = |start: &str| match globs {
+            Some(Value::Texts(globs)) => globs.iter().any(|g| g.starts_with(start)),
+            _ => false,
+        };
+        let mut out = Doubts {
+            leaves_out: has("!"),
+            lead_outside: has("../"),
+            names: HashSet::new(),
+            folders: HashSet::new(),
+        };
+        for p in packages {
+            for d in p.declared.iter().filter(|d| d.kind == EdgeKind::Optional) {
+                match classify_spec(d.spec.trim()) {
+                    Spec::Path(_, path) => {
+                        out.folders.insert(led_to(&p.dir, path));
+                    }
+                    _ => {
+                        out.names.insert(d.name);
+                    }
+                }
+            }
+        }
+        out
+    }
 }
 
 /// The packages of this repository by their entry in the lockfile, as their
@@ -339,13 +443,19 @@ impl<'t, 'b> Join<'t, 'b> {
         let name = p.called();
         let Some(n) = self.entries[i] else {
             // A new member, which can take the place of another package.
-            return STALE;
+            return if self.can_be_left_out(p) {
+                NOT_COMPARED
+            } else {
+                STALE
+            };
         };
         if !is_module && members_known && !self.linked.contains(&p.dir) {
             // A folder that was a member or was asked for by its path, and is
             // not any more. npm keeps it for whoever asks for its name, and npm
             // 10 leaves one behind that nothing needs, with a mark.
-            let is_kept = self.beside.extraneous.contains(&n) || self.is_needed(n);
+            let is_kept = self.beside.extraneous.contains(&n)
+                || (self.doubts.lead_outside && is_outside(&p.dir))
+                || self.is_needed(n);
             return if is_kept { NOT_COMPARED } else { STALE };
         }
         if !is_module {
@@ -355,15 +465,44 @@ impl<'t, 'b> Join<'t, 'b> {
         let entry = self.graph.entries.get(n as usize);
         let locked = entry.map_or("", |e| e.name.as_str());
         let locked = if locked.is_empty() {
-            basename(&p.dir)
+            name_of(&p.dir)
         } else {
             locked
         };
-        if normalize_name(Ecosystem::Npm, name) == normalize_name(Ecosystem::Npm, locked) {
-            StartsState::Read
-        } else {
-            STALE
+        if normalize_name(Ecosystem::Npm, name) != normalize_name(Ecosystem::Npm, locked) {
+            return STALE;
         }
+        // The project asks for each member by its folder. That is not one of
+        // the edges, so the link is looked at here. A folder that something
+        // asks for by its path has an entry also if npm counts it for none.
+        let places = &self.beside.places;
+        let link = places.find(&format!("node_modules/{name}"));
+        match link.map(|link| places.slot(link)) {
+            Some(Slot::Entry(to)) if to == n => StartsState::Read,
+            _ if self.can_be_left_out(p) => NOT_COMPARED,
+            _ => STALE,
+        }
+    }
+
+    /// Whether npm can have left a member out of the lockfile, so that there
+    /// is nothing to bring up to date. Its globs do not lead to a folder that
+    /// starts with a dot, and what one with `!` leaves out is left out also if
+    /// a later one names it, where we count it. An entry that was not read and
+    /// a member that something can do without say nothing either.
+    fn can_be_left_out(&self, p: &Package<'_>) -> bool {
+        let places = &self.beside.places;
+        let is_skipped = places
+            .find(&p.dir)
+            .is_some_and(|f| matches!(places.slot(f), Slot::Skipped | Slot::BrokenLink));
+        let is_hidden = p
+            .dir
+            .split('/')
+            .any(|part| part.starts_with('.') && part != "..");
+        is_skipped
+            || is_hidden
+            || self.doubts.leaves_out
+            || self.doubts.folders.contains(&p.dir)
+            || self.doubts.names.contains(p.called())
     }
 
     /// Whether the project or a member leads to an entry, by whatever kind of
@@ -393,6 +532,14 @@ impl<'t, 'b> Join<'t, 'b> {
             true => StartsState::Read,
             false => NOT_REACHED,
         }
+    }
+
+    /// Whether the lockfile has all that npm looks for in it, whoever needs it.
+    /// If not, npm refuses the file for all that share it, and what it adds
+    /// can move what the others get. A module that reaches the gap says what is
+    /// missing: see [`Join::best`].
+    fn is_whole(&self) -> bool {
+        self.graph.skipped == 0 && !self.beside.is_refused
     }
 
     /// The best state of a module that starts at each entry, by what the
@@ -458,6 +605,12 @@ impl<'t, 'b> Join<'t, 'b> {
             let text = asked.entry(d.name).or_insert(Some(d.spec));
             *text = text.filter(|t| *t == d.spec);
         }
+        // npm 11 takes a path below the project for one from the project itself
+        // as soon as there is a rule for the name, whatever that says.
+        let below = self.packages.iter().filter(|p| !p.dir.is_empty());
+        let by_path = below.flat_map(|p| &p.declared);
+        let by_path = by_path.filter(|d| matches!(classify_spec(d.spec.trim()), Spec::Path(..)));
+        let by_path: HashSet<&str> = by_path.map(|d| d.name).collect();
         // The project asks for its members too, by their folders.
         let in_workspace = self.members.values().filter(|(_, is_in)| *is_in);
         let members = in_workspace.filter(|(p, _)| !p.dir.is_empty());
@@ -468,6 +621,9 @@ impl<'t, 'b> Join<'t, 'b> {
         let mut same: HashMap<(&str, Place<'_>), bool> = HashMap::new();
         let mut is_own: HashMap<Place<'_>, bool> = HashMap::new();
         for rule in rest.overrides {
+            if by_path.contains(rule.name.as_str()) {
+                return Ok(true);
+            }
             let Some(asked) = asked.get(rule.name.as_str()) else {
                 continue;
             };
@@ -718,7 +874,11 @@ impl<'t, 'b> Join<'t, 'b> {
                             }
                             _ => true,
                         };
-                    if is_kept { NOT_COMPARED } else { STALE }
+                    if is_kept || !is_as_fetched(&child.version, a.address) {
+                        NOT_COMPARED
+                    } else {
+                        STALE
+                    }
                 }
                 Fit::Outside | Fit::Unknown => NOT_COMPARED,
             });
@@ -754,6 +914,13 @@ fn is_from<'t>(
         _ => false,
     };
     if agrees { Fit::Inside } else { Fit::Unknown }
+}
+
+/// Whether the address that a package was fetched from has its version in it,
+/// as those of registries do. If it has another one the version was changed by
+/// hand. npm then takes the package for the one that it was, and leaves it.
+fn is_as_fetched(version: &str, address: Option<&str>) -> bool {
+    address.is_none_or(|address| address.contains(version))
 }
 
 /// The overrides that say something of what the lockfile holds.
@@ -972,7 +1139,12 @@ fn listed<'t>(
         };
         let found = match beside.places.walk(folder, d.name, caps) {
             Landing::At(Slot::Entry(n)) => graph.entries.get(n as usize).map(|e| (n, e)),
-            Landing::At(_) | Landing::Nowhere => None,
+            Landing::Nowhere => None,
+            // There is one, and it was not read or leads nowhere.
+            Landing::At(_) => {
+                out.state = out.state.first(MISSING);
+                continue;
+            }
             Landing::TooDeep | Landing::OutOfLookups => {
                 out.state = out.state.first(NOT_COMPARED);
                 continue;
@@ -1049,9 +1221,11 @@ fn on_member<'t>(
         return NOT_COMPARED;
     };
     // One without a name is found by the name of its folder.
-    let own_name = member.name.unwrap_or(d.name);
+    let own_name = member.called();
     if own_name != d.name {
-        return STALE;
+        // npm goes by the name of the link, and that of the member is held to
+        // the lockfile in [`Join::place`].
+        return NOT_COMPARED;
     }
     // The root has every member, whatever it declares under that name.
     let same_text = locked == d.spec;
@@ -1105,7 +1279,11 @@ fn nested<'t>(
         }
         let n = match beside.places.walk(ROOT, d.name, caps) {
             Landing::At(Slot::Entry(n)) => n,
-            Landing::At(_) | Landing::Nowhere => {
+            Landing::At(_) => {
+                out.state = out.state.first(MISSING);
+                continue;
+            }
+            Landing::Nowhere => {
                 if d.optional_peer {
                     continue;
                 }
@@ -1134,7 +1312,10 @@ fn nested<'t>(
         }
         let written = beside.written.as_ref().and_then(|w| w.get(n as usize));
         let state = match (graph.entries.get(n as usize), written) {
-            (Some(e), Some(w)) => installed(d, e, w.version, w.from, ranges),
+            (Some(e), Some(w)) => match installed(d, e, w.version, w.from, ranges) {
+                STALE if !is_as_fetched(&e.version, w.resolved) => NOT_COMPARED,
+                state => state,
+            },
             _ => NOT_COMPARED,
         };
         out.state = out.state.first(match state {

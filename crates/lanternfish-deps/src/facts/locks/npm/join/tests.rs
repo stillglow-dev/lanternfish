@@ -127,6 +127,8 @@ fn a_member_is_compared_once_with_each_range() {
     for i in 0..40 {
         let own = format!(r#"{{"dependencies":{{"m":"^1.{}"}}}}"#, i % 2);
         packages.push(format!(r#""p/x{i}":{own}"#));
+        let link = format!(r#""node_modules/x{i}":{{"resolved":"p/x{i}","link":true}}"#);
+        packages.push(link);
         files.push((format!("p/x{i}/package.json"), own));
     }
     let packages: Vec<&str> = packages.iter().map(String::as_str).collect();
@@ -832,6 +834,7 @@ fn a_member_can_name_its_own_tool() {
             &v3(&[
                 r#""":{"workspaces":["p"]}"#,
                 r#""node_modules/a":{"version":"1.2.0"}"#,
+                r#""node_modules/p":{"resolved":"p","link":true}"#,
                 r#""p":{"dependencies":{"a":"1"}}"#,
             ]),
         ),
@@ -1162,9 +1165,9 @@ fn a_folder_outside_the_project_has_to_agree() {
     assert_eq!(beside(a, &format!("{{{a}}}")), MISSING);
     let optional = r#""optionalDependencies":{"a":"1"}"#;
     assert_eq!(beside(optional, &format!("{{{optional}}}")), MISSING);
-    // Whoever uses it does not need what its tests do.
+    // Also what only its development needs: `npm ls` calls that missing.
     let dev = r#""devDependencies":{"a":"1"}"#;
-    assert_eq!(beside(dev, &format!("{{{dev}}}")), "read");
+    assert_eq!(beside(dev, &format!("{{{dev}}}")), MISSING);
     assert_eq!(beside("", &format!("{{{a}}}")), NOT_COMPARED);
     assert_eq!(beside(a, r#"{"dependencies":{"a":"2"}}"#), NOT_COMPARED);
     assert_eq!(beside(a, "{}"), NOT_COMPARED);
@@ -1810,7 +1813,6 @@ fn a_name_in_several_sections_is_held_to_the_last_one() {
 /// A member that has another name now is not what is asked for.
 #[test]
 fn a_member_counts_by_its_own_name() {
-    use crate::facts::locks::join::STALE;
     let entry = LockEntry {
         version: "1.0.0".into(),
         source: EntrySource::Local,
@@ -1835,7 +1837,9 @@ fn a_member_counts_by_its_own_name() {
         on_member(&asks, "^1.0.0", &entry, Some(&member), false, &mut ranges)
     };
     assert_eq!(of(Some("b")), StartsState::Read);
-    assert_eq!(of(Some("c")), STALE);
+    // Another folder can be linked under the name. If the member was renamed
+    // its own link is not there.
+    assert_eq!(of(Some("c")), super::NOT_COMPARED);
     // One without a name goes by its folder, which is where it was found.
     assert_eq!(of(None), StartsState::Read);
 }
@@ -2580,10 +2584,10 @@ fn beside_a_gap(b: &str, more: &[&str]) -> [String; 2] {
 }
 
 /// A package needs one that the lockfile does not have, or not in a form that
-/// is read. Whoever reaches it lacks that, and nobody else.
+/// is read. Whoever reaches it lacks that, and npm refuses the file for all.
 #[test]
 fn who_reaches_a_gap_is_partial() {
-    let gap = ["read", MISSING];
+    let gap = [NOT_COMPARED, MISSING];
     let needs = r#","dependencies":{"c":"1"}"#;
     let c = r#""node_modules/c":{"version":"1.0.0"}"#;
     assert_eq!(beside_a_gap(needs, &[c]), ["read", "read"]);
@@ -2610,7 +2614,7 @@ fn who_reaches_a_gap_is_partial() {
     }
     // One that need not be installed. That it has no entry is said.
     let optional = r#","optionalDependencies":{"c":"1"}"#;
-    assert_eq!(beside_a_gap(optional, &[]), ["read", NO_OPTIONAL]);
+    assert_eq!(beside_a_gap(optional, &[]), [NOT_COMPARED, NO_OPTIONAL]);
     // Of what is skipped here it is not known who needs it.
     let nowhere = r#""a//c":{"version":"1.0.0"}"#;
     assert_eq!(beside_a_gap("", &[nowhere]), [NOT_COMPARED; 2]);
@@ -2632,7 +2636,7 @@ fn who_reaches_a_gap_is_partial() {
 /// An optional peer is not installed, so it is not missing.
 #[test]
 fn who_reaches_an_optional_dependency_without_an_entry_is_partial() {
-    let lost = ["read", NO_OPTIONAL];
+    let lost = [NOT_COMPARED, NO_OPTIONAL];
     let one = r#""node_modules/w1":{"version":"1.0.0","optional":true}"#;
     let two = r#""node_modules/w2":{"version":"1.0.0","optional":true}"#;
     let needs = r#","optionalDependencies":{"w1":"1.0.0","w2":"1.0.0"}"#;
@@ -2765,8 +2769,7 @@ fn the_folder_above_the_project_is_outside_of_it() {
         .state("app/package.json")
     };
     assert_eq!(of(""), "read");
-    // npm installs neither, and only what it needs to run is missing.
-    assert_eq!(of(r#""devDependencies":{"t":"1"}"#), "read");
+    assert_eq!(of(r#""devDependencies":{"t":"1"}"#), MISSING);
     assert_eq!(of(r#""dependencies":{"t":"1"}"#), MISSING);
     assert_eq!(of(r#""optionalDependencies":{"t":"1"}"#), MISSING);
 }
@@ -3308,7 +3311,8 @@ fn an_optional_peer_that_another_package_can_bring_is_said() {
     // None that has to be there: npm leaves it out.
     let optional = r#""peerDependencies":{"c":"1"},"peerDependenciesMeta":{"c":{"optional":true}}"#;
     assert_eq!(of(optional), "read");
-    assert_eq!(of(r#""optionalDependencies":{"d":"1"}"#), "read");
+    // npm 11 refuses the lockfile for want of `d`, whoever needs that.
+    assert_eq!(of(r#""optionalDependencies":{"d":"1"}"#), NOT_COMPARED);
 }
 
 /// npm refuses an override that is not the text that the project itself has
@@ -3608,6 +3612,7 @@ fn a_copy_below_a_member_with_an_unknown_one_further_up_is_not_out_of_date() {
         let declared = r#""dependencies":{"a":"^1.2.0"}"#;
         let lock = v3(&[
             r#""":{"workspaces":["p","p/m"]}"#,
+            r#""node_modules/m":{"resolved":"p/m","link":true}"#,
             r#""p":{"name":"p"}"#,
             &format!(r#""p/m":{{"name":"m",{declared}}}"#),
             r#""p/m/node_modules/a":{"version":"3.0.0"}"#,
@@ -3772,4 +3777,276 @@ fn a_tag_in_a_version_1_file_is_held_to_where_a_package_is_from() {
     assert_eq!(of(r#""version":"1.0.0""#), NOT_COMPARED);
     let archive = r#""version":"https://host.example/b.tgz""#;
     assert_eq!(of(archive), V1_AGREES);
+}
+
+// ------------------------------------------ what `npm ci` accepts a file for
+
+/// A project with the members `m` and `n`, each of which needs `a`, where the
+/// lockfile has these entries for their links.
+fn linked(m: &str, links: &[&str]) -> Joined {
+    let needs = r#""dependencies":{"a":"1"}"#;
+    let root = format!(r#"{{"workspaces":["m","n"],{needs}}}"#);
+    let n = format!(r#"{{"name":"n","version":"1.0.0",{needs}}}"#);
+    let m = format!(r#"{{{m}"version":"1.0.0",{needs}}}"#);
+    let mut all = vec![
+        format!(r#""":{root}"#),
+        format!(r#""m":{{"version":"1.0.0",{needs}}}"#),
+        format!(r#""n":{{"version":"1.0.0",{needs}}}"#),
+        r#""node_modules/a":{"version":"1.2.0"}"#.to_string(),
+    ];
+    all.extend(links.iter().map(|l| l.to_string()));
+    let all: Vec<&str> = all.iter().map(String::as_str).collect();
+    join(&[
+        ("package.json", &root),
+        ("package-lock.json", &v3(&all)),
+        ("m/package.json", &m),
+        ("n/package.json", &n),
+    ])
+}
+
+/// The project asks for each member by its folder. `npm ci` refuses a lockfile
+/// in which the member's name is not linked to it.
+#[test]
+fn a_member_without_its_link_is_out_of_date() {
+    let of = |name: &str, link: &[&str]| {
+        let n = r#""node_modules/n":{"resolved":"n","link":true}"#;
+        let links: Vec<&str> = [n].iter().chain(link).copied().collect();
+        let got = linked(name, &links);
+        ["package.json", "m/package.json", "n/package.json"].map(|p| got.state(p))
+    };
+    let m = r#""name":"m","#;
+    let right = r#""node_modules/m":{"resolved":"m","link":true}"#;
+    assert_eq!(of(m, &[right]), ["read"; 3]);
+    assert_eq!(of("", &[right]), ["read"; 3]);
+    for wrong in [
+        &[][..],
+        &[r#""node_modules/m":{"resolved":"n","link":true}"#],
+        &[r#""node_modules/m":{"resolved":"","link":true}"#],
+        &[r#""node_modules/m":{"resolved":"gone","link":true}"#],
+        &[r#""node_modules/m":{"version":"1.0.0"}"#],
+        &[r#""node_modules/other":{"resolved":"m","link":true}"#],
+        &[r#""n/node_modules/m":{"resolved":"m","link":true}"#],
+    ] {
+        assert_eq!(of(m, wrong), [STALE; 3], "{wrong:?}");
+    }
+    // It has another name now.
+    assert_eq!(of(r#""name":"q","#, &[right]), [STALE; 3]);
+}
+
+/// One without a name has that of its folder, and of the scope above it.
+#[test]
+fn a_member_in_the_folder_of_a_scope_is_linked_with_it() {
+    let of = |link: &str| {
+        let root = r#"{"workspaces":["p/@s/m"]}"#;
+        let m = r#"{"dependencies":{"a":"1"}}"#;
+        let lock = v3(&[
+            &format!(r#""":{root}"#),
+            &format!(r#""p/@s/m":{m}"#),
+            &format!(r#""node_modules/{link}":{{"resolved":"p/@s/m","link":true}}"#),
+            r#""node_modules/a":{"version":"1.2.0"}"#,
+        ]);
+        join(&[
+            ("package.json", root),
+            ("package-lock.json", &lock),
+            ("p/@s/m/package.json", m),
+        ])
+        .state("p/@s/m/package.json")
+    };
+    assert_eq!(of("@s/m"), "read");
+    assert_eq!(of("m"), STALE);
+}
+
+/// A link that leads nowhere stops npm, also if nothing asks for its name.
+#[test]
+fn a_link_that_leads_nowhere_is_not_read_past() {
+    let links = [
+        r#""node_modules/m":{"resolved":"m","link":true}"#,
+        r#""node_modules/n":{"resolved":"n","link":true}"#,
+        r#""node_modules/q":{"resolved":"gone","link":true}"#,
+    ];
+    let of = |links| linked(r#""name":"m","#, links).state("m/package.json");
+    assert_eq!(of(&links), NOT_COMPARED);
+    assert_eq!(of(&links[..2]), "read");
+}
+
+/// npm 11 looks for the folder that a member asks for by its path from the
+/// project, as soon as a rule has the name: also one that is only for what is
+/// below it. `npm ls` calls it invalid then.
+#[test]
+fn a_rule_for_a_folder_that_a_member_asks_for_is_not_compared() {
+    let of = |rules: &str, by_root: bool, asked: &str| {
+        let of_b = format!(r#","dependencies":{{"b":"{asked}"}}"#);
+        let (in_root, in_m) = match by_root {
+            true => (&of_b[..], ""),
+            false => ("", &of_b[..]),
+        };
+        let root = format!(r#"{{"workspaces":["p/*"],"overrides":{{{rules}}}{in_root}}}"#);
+        let m = format!(r#""name":"m","version":"1.0.0"{in_m}"#);
+        let b = r#""name":"b","version":"1.0.0","dependencies":{"a":"1"}"#;
+        let a = r#""node_modules/a":{"version":"1.2.0"}"#;
+        let got = members_now(&root, &[("m", &m, &m), ("b", b, b)], &[a]);
+        got.state(match by_root {
+            true => "package.json",
+            false => "p/m/package.json",
+        })
+    };
+    let below = r#""b":{"x":"1.0.0"}"#;
+    assert_eq!(of(below, false, "file:../b"), NOT_COMPARED);
+    let deeper = r#""q":{"b":{"x":"1.0.0"}}"#;
+    assert_eq!(of(deeper, false, "file:../b"), NOT_COMPARED);
+    // From the project it is the same folder.
+    assert_eq!(of(below, true, "file:p/b"), "read");
+    assert_eq!(of(below, false, "^1.0.0"), "read");
+    assert_eq!(of(r#""x":"1.0.0""#, false, "file:../b"), "read");
+}
+
+/// npm passes over some members, and there is nothing to bring up to date.
+#[test]
+fn a_member_that_npm_leaves_out_is_not_out_of_date() {
+    let of = |globs: &str, dir: &str, optional: &str, more: &[&str]| {
+        let needs = r#""dependencies":{"a":"1"}"#;
+        let root = format!(r#"{{"workspaces":[{globs}],{needs}{optional}}}"#);
+        let own = format!(r#""":{root}"#);
+        let mut all = vec![
+            &own[..],
+            r#""node_modules/a":{"version":"1.2.0"}"#,
+            r#""node_modules/m":{"resolved":"p/m","link":true}"#,
+            r#""p/m":{"version":"1.0.0"}"#,
+        ];
+        all.extend(more);
+        let n = format!(r#"{{"name":"n",{needs}}}"#);
+        let n_path = format!("p/{dir}/package.json");
+        let got = join(&[
+            ("package.json", &root),
+            ("package-lock.json", &v3(&all)),
+            ("p/m/package.json", r#"{"name":"m","version":"1.0.0"}"#),
+            (&n_path, &n),
+        ]);
+        [got.state("package.json"), got.state(&n_path)]
+    };
+    // A new one.
+    assert_eq!(of(r#""p/*""#, "n", "", &[]), [STALE, NO_ENTRY]);
+    // The glob leaves it out for npm, wherever it stands.
+    let without = r#""!p/n","p/*""#;
+    assert_eq!(of(without, "n", "", &[]), [NOT_COMPARED; 2]);
+    // A `*` does not stand for a dot.
+    assert_eq!(of(r#""p/*""#, ".n", "", &[]), [NOT_COMPARED; 2]);
+    // Something names its folder, so it has an entry and still no link.
+    let entry = r#""p/.n":{"name":"n","dependencies":{"a":"1"}}"#;
+    assert_eq!(of(r#""p/*""#, ".n", "", &[entry]), [NOT_COMPARED; 2]);
+    // The entry is there and was not read.
+    let odd = r#""p/n":7"#;
+    assert_eq!(of(r#""p/*""#, "n", "", &[odd]), [NOT_COMPARED; 2]);
+    // The project can do without it.
+    for (name, spec) in [("n", "*"), ("n", "file:p/n"), ("alias", "file:p/n")] {
+        let optional = format!(r#","optionalDependencies":{{"{name}":"{spec}"}}"#);
+        let [_, n] = of(r#""p/*""#, "n", &optional, &[]);
+        assert_eq!(n, NOT_COMPARED, "{name} {spec}");
+    }
+}
+
+/// npm takes a folder outside the project for a member if a glob names it. Here
+/// it counts for none, so it is not known what it needs.
+#[test]
+fn a_member_outside_the_project_is_not_out_of_date() {
+    let of = |glob: &str| {
+        let own = format!(r#"{{"workspaces":["{glob}"],"dependencies":{{"a":"1"}}}}"#);
+        let lock = v3(&[
+            &format!(r#""":{own}"#),
+            r#""../l":{"version":"1.0.0"}"#,
+            r#""node_modules/a":{"version":"1.2.0"}"#,
+            r#""node_modules/l":{"resolved":"../l","link":true}"#,
+        ]);
+        join(&[
+            ("app/package.json", &own),
+            ("app/package-lock.json", &lock),
+            ("l/package.json", r#"{"name":"l","version":"1.0.0"}"#),
+        ])
+        .state("app/package.json")
+    };
+    assert_eq!(of("../l"), NOT_COMPARED);
+    assert_eq!(of("p/*"), STALE);
+}
+
+/// A version that was changed by hand: npm still knows the package by its
+/// address and leaves it.
+#[test]
+fn a_version_that_is_not_that_of_the_address_is_not_out_of_date() {
+    let own = r#"{"dependencies":{"a":"^1.0.0"}}"#;
+    let resolved = |v: &str| format!(r#","resolved":"https://r.example/a/-/a-{v}.tgz""#);
+    let v3_of = |from: &str| {
+        let a = format!(r#""node_modules/a":{{"version":"2.0.0"{from}}}"#);
+        pair(own, &v3(&[&format!(r#""":{own}"#), &a])).state("package.json")
+    };
+    let v1_of = |from: &str| state_v1(own, &format!(r#""a":{{"version":"2.0.0"{from}}}"#));
+    for of in [&v3_of as &dyn Fn(&str) -> String, &v1_of] {
+        assert_eq!(of(&resolved("2.0.0")), STALE);
+        assert_eq!(of(&resolved("1.0.0")), NOT_COMPARED);
+        assert_eq!(of(""), STALE);
+    }
+}
+
+/// An entry that is there and was not read is not a missing one.
+#[test]
+fn a_dependency_whose_entry_is_not_read_is_not_out_of_date() {
+    let own = r#"{"dependencies":{"a":"1"}}"#;
+    let a = r#""node_modules/a":{"resolved":"https://r.example/a/-/a-1.0.0.tgz"}"#;
+    let got = pair(own, &v3(&[&format!(r#""":{own}"#), a]));
+    assert_eq!(got.state("package.json"), MISSING);
+    assert_eq!(state_v1(own, r#""a":{}"#), MISSING);
+}
+
+/// The folder of a member can be linked under the name of another package.
+#[test]
+fn a_member_under_another_name_is_not_out_of_date() {
+    let root = r#"{"workspaces":["p/*"],"dependencies":{"q":"1"}}"#;
+    let q = r#""node_modules/q":{"resolved":"p/m","link":true}"#;
+    // Also one that goes by the name of its folder.
+    for m in [r#""name":"m","version":"1.0.0""#, r#""version":"1.0.0""#] {
+        let got = members_now(root, &[("m", m, m)], &[q]);
+        assert_eq!(got.state("package.json"), NOT_COMPARED, "{m}");
+    }
+}
+
+/// What a package does not name in its `bundleDependencies` it takes from
+/// wherever it is.
+#[test]
+fn a_list_of_what_comes_along_is_for_the_names_in_it() {
+    let needs = r#""dependencies":{"k":"1","l":"2"},"bundleDependencies":["k"]"#;
+    let k = r#""node_modules/a/node_modules/k":{"version":"1.0.0","inBundle":true}"#;
+    assert_eq!(bundling(needs, &[k]), "read");
+    let both = needs.replace(r#"["k"]"#, r#"["k","l"]"#);
+    assert_eq!(bundling(&both, &[k]), MISSING);
+}
+
+/// The lockfile that a package of the repository has in its own folder decides
+/// on nothing in the one of the project.
+#[test]
+fn a_mark_at_a_package_of_the_repository_is_passed_over() {
+    let mark = r#","hasShrinkwrap":true"#;
+    // An override reaches what is below the project.
+    let own = r#""dependencies":{"q":"1"},"overrides":{"x":"2.0.0"}"#;
+    let of = |mark: &str| {
+        let lock = v3(&[
+            &format!(r#""":{{{own}{mark}}}"#),
+            r#""node_modules/q":{"version":"1.0.0","dependencies":{"x":"1"}}"#,
+            r#""node_modules/x":{"version":"2.0.0"}"#,
+        ]);
+        pair(&format!("{{{own}}}"), &lock).state("package.json")
+    };
+    assert_eq!(of(""), "read");
+    assert_eq!(of(mark), "read");
+    // A peer in the folder of who asks for it is moved below a member too.
+    let of = |mark: &str| {
+        let m = r#""name":"m","dependencies":{"q":"1"}"#;
+        let more = [
+            r#""p/m/node_modules/q":{"version":"1.0.0","peerDependencies":{"c":"1"}}"#,
+            r#""p/m/node_modules/q/node_modules/c":{"version":"1.0.0"}"#,
+        ];
+        let locked = format!("{m}{mark}");
+        let root = r#"{"workspaces":["p/*"]}"#;
+        members_now(root, &[("m", m, &locked)], &more).state("p/m/package.json")
+    };
+    assert_eq!(of(""), NOT_COMPARED);
+    assert_eq!(of(mark), NOT_COMPARED);
 }
