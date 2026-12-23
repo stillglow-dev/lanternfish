@@ -1026,10 +1026,7 @@ fn follow_budget(c: &Core, a: &Value, whole: &Value) -> (Vec<Value>, usize) {
         match e.get("cursor").and_then(Value::as_str) {
             Some(cur) => {
                 let also = &e["truncation_reason"]["also"];
-                assert!(
-                    also == &json!(["cap"]) || also == &json!(["k_limit", "cap"]),
-                    "{v}"
-                );
+                assert_eq!(also, &json!(["cap"]), "{v}");
                 let text = v["text"].as_str().unwrap();
                 assert!(text.contains("budget + "), "{text}");
                 args["cursor"] = json!(cur);
@@ -1581,10 +1578,11 @@ fn a_deadline_stop_after_rows_were_found_never_pages() {
 
 /// LOW (d): a first page whose budget-stopped run found more rows than
 /// `k`, and that the caps then cut, has a cursor whose chain walks past
-/// `k`: it says `k_limit` in `also`, before `cap`, whether the response
-/// cap or the text cap cut it. Its chain is the one-page answer's rows.
+/// `k`: `k` keeps no row from the caller, so `also` says `cap` alone,
+/// whether the response cap or the text cap cut it. Its chain is the
+/// one-page answer's rows.
 #[test]
-fn a_first_budget_page_cut_by_k_and_the_cap_says_both() {
+fn a_first_budget_page_that_the_cap_ends_before_k_says_the_cap() {
     for (response_bytes, k) in [(5_000usize, 2u64), (256 << 10, 4)] {
         let c = budget_core(Arm::Default, response_bytes, ProfileSetting::Strict);
         let roomy = budget_core(Arm::Default, 256 << 10, ProfileSetting::Strict);
@@ -1592,17 +1590,10 @@ fn a_first_budget_page_cut_by_k_and_the_cap_says_both() {
         let p1 = call(&c, "alice", &a);
         let e = ok(&p1);
         assert_eq!(e["truncation_reason"]["kind"], "budget", "{p1}");
-        assert_eq!(
-            e["truncation_reason"]["also"],
-            json!(["k_limit", "cap"]),
-            "{p1}"
-        );
+        assert_eq!(e["truncation_reason"]["also"], json!(["cap"]), "{p1}");
         assert!(e.get("cursor").is_some(), "{p1}");
         assert!(
-            p1["text"]
-                .as_str()
-                .unwrap()
-                .contains("budget + k_limit + cap"),
+            p1["text"].as_str().unwrap().contains("(budget + cap: "),
             "{}",
             p1["text"]
         );

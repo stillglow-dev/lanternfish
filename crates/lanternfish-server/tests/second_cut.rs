@@ -8,7 +8,12 @@
 //!   `complete` is false. Where the answer pages, the pages together hold
 //!   what the answer without a page limit holds.
 //!   `LANTERNFISH_SECOND_CUT_CASES` sets the number of questions (default
-//!   60; 1000 for a longer run), `LANTERNFISH_FUZZ_SEED` the seed.
+//!   44; 1000 for a longer run), `LANTERNFISH_FUZZ_SEED` the seed. A tool
+//!   that was not cut twice by then is asked on until it was.
+//! - **Single cuts and arms.** Small direct tests of what random questions
+//!   seldom or never meet: a budget page that the caps end, a commit page
+//!   that is refused, claims cut by both limits, the depth of a dependency
+//!   walk, and the frozen arms.
 //! - **A full commit-search page.** Naming the cuts takes no row from a page
 //!   that is full to the byte.
 //! - **A text that is too long.** What the text leaves out, the structured
@@ -40,7 +45,7 @@ use lanternfish_server::http::{HttpConfig, router};
 use lanternfish_server::principal::{Principal, StaticTokens, token_hash_hex};
 use lanternfish_server::snapshot::{IndexSnapshot, RepoInfo, StaticSource};
 use lanternfish_server::tools;
-use lanternfish_server::toolset::{Arm, Toolset};
+use lanternfish_server::toolset::{ARMS, Arm, Toolset};
 use lanternfish_server::visibility::AllVisible;
 use rand::{Rng, SeedableRng};
 use serde_json::{Value, json};
@@ -106,7 +111,21 @@ fn specs() -> Vec<RepoSpec> {
             vec![("main", bulk), ("none", vec![("a", "a\n".into())])],
         ),
         ("h/empty", "main", vec![("main", vec![("a", "a\n".into())])]),
+        // `h/top` is two steps from `h/base`, the others are one.
+        ("h/base", "main", package("cut-base", None)),
+        ("h/mid1", "main", package("cut-mid1", Some("cut-base"))),
+        ("h/mid2", "main", package("cut-mid2", Some("cut-base"))),
+        ("h/top", "main", package("cut-top", Some("cut-mid1"))),
     ]
+}
+
+/// One npm package on `main`, with at most one dependency.
+fn package(name: &str, dep: Option<&str>) -> Vec<(&'static str, Vec<(&'static str, String)>)> {
+    let mut p = json!({"name": name, "version": "1.0.0"});
+    if let Some(d) = dep {
+        p["dependencies"] = json!({d: "^1.0.0"});
+    }
+    vec![("main", vec![("package.json", p.to_string())])]
 }
 
 /// A bare mirror of `n` commits on `main`, each changing one line of `a.txt`
@@ -570,6 +589,70 @@ fn refused(q: &Question, e: &Value) -> bool {
     refused
 }
 
+/// The `budget` entries of `e` that `free`, the same question without the
+/// budget, does not have. A commit-search page has one, without a count, for
+/// each repository that its cursor continues: that is no budget's cut.
+fn budget_skips<'a>(e: &'a Value, free: &Value) -> Vec<&'a Value> {
+    let of = |e: &'a Value| -> Vec<&'a Value> {
+        let s = e["skipped"].as_array().unwrap();
+        s.iter().filter(|s| s["reason"] == "budget").collect()
+    };
+    let what = |s: &Value| json!([s["scope"], s["count"], s["suggested"]["hint"]]);
+    let usual: Vec<Value> = free["skipped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(what)
+        .collect();
+    let mut own = of(e);
+    own.retain(|s| {
+        let continued = e["history"].is_array()
+            && cursor(e).is_some()
+            && s["count"].is_null()
+            && s["suggested"]["hint"] == "name repos or a before:/after: window to narrow";
+        !continued && !usual.contains(&what(s))
+    });
+    own
+}
+
+/// What `skipped` says of a budget and of `per_repo_limit` is so, and the
+/// answer names both cuts. `whole` are the rows without any limit, `free` is
+/// the answer without the budget.
+fn check_skips(q: &Question, l: &Limits, e: &Value, whole: &[Value], free: &Value, at: &str) {
+    let names = named(e);
+    // The rows of one repository, or of one ref of it.
+    let rows_of = |scope: &Value| {
+        let of =
+            |r: &&Value| r[0] == scope["repo"] && (scope["ref"].is_null() || r[1] == scope["ref"]);
+        whole.iter().filter(of).count() as u64
+    };
+    let skipped = e["skipped"].as_array().unwrap();
+    for s in skipped.iter().filter(|s| s["reason"] == "repo_cap") {
+        let most = l
+            .per_repo
+            .unwrap_or_else(|| panic!("no such limit: {at}\n{e}"));
+        assert!(rows_of(&s["scope"]) > most, "{s} was not cut: {at}\n{e}");
+    }
+    assert_eq!(
+        names.contains("repo_cap"),
+        has_skip(e, "repo_cap"),
+        "{at}\n{e}"
+    );
+    let own = budget_skips(e, free);
+    if own.is_empty() {
+        return;
+    }
+    assert!(l.budget.is_some(), "no budget was set: {at}\n{e}");
+    assert!(names.contains("budget"), "{at}\n{e}");
+    for s in own {
+        if q.tool == "search_code" && !q.commits {
+            // Every file of these repositories holds each query.
+            let n = s["count"].as_u64().unwrap();
+            assert!((1..=rows_of(&s["scope"])).contains(&n), "{s}: {at}\n{e}");
+        }
+    }
+}
+
 /// What the limits took from one answer, each found by lifting it, against
 /// what the answer names. Returns the cuts it names.
 fn check_rows(q: &Question, l: &Limits) -> BTreeSet<String> {
@@ -586,13 +669,15 @@ fn check_rows(q: &Question, l: &Limits) -> BTreeSet<String> {
     let no_k = Limits { k: None, ..no_cap };
     let uncapped = q.rows(&ask(q, &no_cap));
     let more_k = q.rows(&ask(q, &no_k));
-    let no_budget = q.rows(&ask(
+    let free = ask(
         q,
         &Limits {
             budget: None,
             ..no_cap
         },
-    ));
+    );
+    let no_budget = q.rows(&free);
+    let whole = q.rows(&ask(q, &Limits::default()));
     let no_repo = q.rows(&ask(
         q,
         &Limits {
@@ -651,14 +736,15 @@ fn check_rows(q: &Question, l: &Limits) -> BTreeSet<String> {
         let real = due.contains(n.as_str())
             // `k` and a budget can end a page at the same row.
             || (n == k_name && l.k == Some(got.len() as u64) && cursor(&e).is_some())
-            // Rows left unverified may hold no match, and a cut repository
-            // no row this page would show: `skipped` says which.
-            || (n == "budget" && has_skip(&e, "budget"))
+            // What a budget left unread may hold no row, and a cut
+            // repository no row this page would show: `skipped` says which,
+            // and `check_skips` that it is so.
+            || (n == "budget" && !budget_skips(&e, &free).is_empty())
             || (n == "repo_cap" && has_skip(&e, "repo_cap"));
         assert!(real, "{n} is named and cut nothing: {at}\n{e}");
     }
+    check_skips(q, l, &e, &whole, &free, &at);
     // Whatever the reason, a short answer is never `complete`.
-    let whole = q.rows(&ask(q, &Limits::default()));
     if got != whole || !due.is_empty() {
         assert_eq!(e["complete"], json!(false), "{at}\n{e}");
         assert!(!names.is_empty(), "{at}\n{e}");
@@ -810,12 +896,17 @@ fn whatever_was_cut_is_named() {
     let cases: usize = std::env::var("LANTERNFISH_SECOND_CUT_CASES")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(60);
+        .unwrap_or(44);
     let seed = fuzz::seed();
     // Per tool: questions, answers with a cut, answers with more than one.
     let mut seen: BTreeMap<&str, [usize; 3]> = BTreeMap::new();
-    for i in 0..cases {
+    // After `cases` questions, only the tools that were not cut twice yet.
+    let most = cases + 100 * ASKED.len();
+    for i in 0..most {
         let tool = ASKED[i % ASKED.len()];
+        if i >= cases && seen.get(tool).is_some_and(|s| s[2] > 0) {
+            continue;
+        }
         let mut rng = Rand::seed_from_u64(seed ^ (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let run = std::panic::AssertUnwindSafe(|| match tool {
             "verify_claims" => check_claims(&mut rng),
@@ -835,10 +926,245 @@ fn whatever_was_cut_is_named() {
         s[2] += usize::from(cuts.len() > 1);
     }
     eprintln!("tool: [questions, cut, cut more than once]: {seen:#?}");
-    if cases >= 500 {
-        for (tool, s) in &seen {
-            assert!(s[2] > 0, "{tool} was never cut for two reasons: {s:?}");
+    for tool in ASKED {
+        let s = seen.get(tool).copied().unwrap_or_default();
+        assert!(s[1] > 0, "{tool} was never cut: {s:?}");
+        assert!(s[2] > 0, "{tool} was never cut for two reasons: {s:?}");
+    }
+}
+
+// ----------------------------------------------------------- single cuts
+
+/// A page that a budget cuts and the response caps end, with a cursor. `k`
+/// is less than the rows the budget found, but it keeps none of them from
+/// the caller: the cursor goes through them all, those after `k` too. So the
+/// page names the caps and not `k`. A page that `k` ends names `k`.
+#[test]
+fn a_budget_page_that_the_caps_end_does_not_name_k() {
+    let q = Question::new(
+        "search_code",
+        Arm::Default,
+        json!({"query": "needle", "order": "rank", "mode": "matches", "refs": ["refs/heads/*"]}),
+    );
+    let l = Limits {
+        k: Some(8),
+        bytes: Some(893),
+        budget: Some(1503),
+        ..Limits::default()
+    };
+    let found = q.rows(&ask(
+        &q,
+        &Limits {
+            k: None,
+            bytes: None,
+            ..l
+        },
+    ));
+    assert_eq!(found.len(), 15, "more than k: {found:?}");
+    // `k` alone, on a first page: no cursor, so `k` did keep rows.
+    let k_only = ask(&q, &Limits { bytes: None, ..l });
+    assert_eq!(q.rows(&k_only), found[..8]);
+    assert_eq!(k_only["truncation_reason"]["also"], json!(["k_limit"]));
+    assert!(cursor(&k_only).is_none(), "{k_only}");
+
+    let c = core(&q, &l);
+    let mut args = q.under(&l);
+    let mut got = Vec::new();
+    let mut also = Vec::new();
+    loop {
+        let e = call(&c, q.tool, &args).structured;
+        assert_eq!(e["truncation_reason"]["kind"], "budget", "{e}");
+        assert_eq!(e["complete"], json!(false), "{e}");
+        got.extend(q.rows(&e));
+        also.push(e["truncation_reason"]["also"].clone());
+        match cursor(&e) {
+            Some(cur) => args["cursor"] = json!(cur),
+            None => break,
         }
+        // The caps end every page but one, which `k` ends.
+        args["k"] = json!(if also.len() == 2 { 1 } else { 8 });
+    }
+    assert_eq!(got, found, "every row found is on a page");
+    let cap = json!(["cap"]);
+    let last = also.pop();
+    assert_eq!(
+        last,
+        Some(Value::Null),
+        "the last page is cut by the budget alone"
+    );
+    assert_eq!(also.remove(2), json!(["k_limit"]));
+    assert!(also.len() > 2 && also.iter().all(|a| *a == cap), "{also:?}");
+}
+
+/// A commit-search page is filled before the commits that git could not
+/// write out are counted. When the count is what no longer fits, the page is
+/// refused, and says so; a few bytes more or less, and it has rows.
+#[test]
+fn a_commit_page_that_its_last_count_overfills_is_refused() {
+    let mut q = Question::new(
+        "search_code",
+        Arm::Default,
+        json!({"query": "type:commit repo:hist", "syntax": "zoekt"}),
+    );
+    q.commits = true;
+    let (mut without, mut with) = (0, 0);
+    for bytes in (1840..1910).step_by(5) {
+        // The newest commit's message is longer than git may write.
+        let l = Limits {
+            bytes: Some(bytes),
+            budget: Some(60 << 10),
+            ..Limits::default()
+        };
+        let e = ask(&q, &l);
+        assert_eq!(e["complete"], json!(false), "{e}");
+        if refused(&q, &e) {
+            without += 1;
+        } else {
+            assert!(!q.rows(&e).is_empty() && cursor(&e).is_some(), "{e}");
+            with += 1;
+        }
+    }
+    assert!(without > 0 && with > 0, "{without} {with}");
+}
+
+/// A call whose budget ran out and whose answer is too long, with one claim
+/// or more still shown as out of budget: `budget`, and `cap` too.
+#[test]
+fn claims_cut_by_the_budget_and_the_size_name_both() {
+    let q = Question::new("verify_claims", Arm::Full, json!({}));
+    let l = Limits {
+        budget: Some(1),
+        ..Limits::default()
+    };
+    let mut both = 0;
+    // Three ids that fill the answer; `cap` is the shorter reason, so that
+    // turning the last claim into a `cap` one can be enough.
+    for len in (32_500..32_620).step_by(4) {
+        let claim = json!({"id": "i".repeat(len), "repo": "h/app", "kind": "contains",
+            "subject": {"query": "needle"}});
+        let args = json!({"claims": [claim, claim, claim], "response_format": "detailed"});
+        let e = call(&core(&q, &l), q.tool, &args).structured;
+        let codes: Vec<&str> = (0..3)
+            .map(|i| e["results"][i]["reason_code"].as_str().unwrap())
+            .collect();
+        let t = &e["truncation_reason"];
+        let (kind, also) = match (codes.contains(&"budget"), codes.contains(&"cap")) {
+            (true, true) => ("budget", json!(["cap"])),
+            (true, false) => ("budget", Value::Null),
+            _ => ("cap", json!(["budget"])),
+        };
+        both += usize::from(codes.contains(&"budget") && codes.contains(&"cap"));
+        assert_eq!(
+            (&t["kind"], &t["also"]),
+            (&json!(kind), &also),
+            "{len} {codes:?}"
+        );
+        assert_eq!(e["complete"], json!(false), "{len}");
+    }
+    assert!(both > 0, "no answer showed a claim of each kind");
+}
+
+/// `max_depth` cuts a dependency walk, and is a `cap`: alone, and next to
+/// `limit`.
+#[test]
+fn the_depth_of_a_dependency_walk_is_a_cut() {
+    let q = Question::new("lf_deps_impact", Arm::Full, json!({}));
+    let core = core(&q, &Limits::default());
+    for (depth, limit, shown, kind, also) in [
+        (2, 200, 3, Value::Null, Value::Null),
+        (2, 1, 1, json!("k_limit"), Value::Null),
+        (1, 200, 2, json!("cap"), Value::Null),
+        (1, 1, 1, json!("k_limit"), json!(["cap"])),
+    ] {
+        let args = json!({"repo": "h/base", "max_depth": depth, "limit": limit});
+        let e = call(&core, q.tool, &args).structured;
+        let t = &e["truncation_reason"];
+        assert_eq!(
+            e["results"]["results"].as_array().unwrap().len(),
+            shown,
+            "{e}"
+        );
+        assert_eq!((&t["kind"], &t["also"]), (&kind, &also), "{args}: {e}");
+        if !kind.is_null() {
+            assert_eq!(e["complete"], json!(false), "{args}: {e}");
+        }
+    }
+}
+
+/// A frozen arm names `kind` alone, for every tool that it has, on a later
+/// page too, with the `kind` and the rows that an arm that is not frozen
+/// gives beside `also`.
+#[test]
+fn a_frozen_arm_names_one_cut_on_every_tool() {
+    let mut files = Question::new(
+        "search_code",
+        Arm::Default,
+        json!({"query": "needle", "mode": "files", "refs": ["refs/heads/*"]}),
+    );
+    files.args["response_format"] = json!("concise");
+    let small = Limits {
+        k: Some(8),
+        per_repo: Some(4),
+        bytes: Some(600),
+        budget: None,
+    };
+    let mut asked: Vec<(Question, Limits)> = vec![
+        (files, small),
+        (
+            Question::new(
+                "lf_deps_impact",
+                Arm::Full,
+                json!({"repo": "h/base", "max_depth": 1}),
+            ),
+            Limits {
+                k: Some(1),
+                ..Limits::default()
+            },
+        ),
+    ];
+    asked.extend(too_long().into_iter().map(|(q, l, _)| (q, l)));
+    let mut tools: BTreeMap<&str, usize> = BTreeMap::new();
+    for (q, l) in asked {
+        for arm in ARMS.into_iter().filter(|a| a.is_frozen()) {
+            let on = |arm| Question { arm, ..q.clone() };
+            let (cold, live) = (core(&on(arm), &l), core(&on(Arm::Full), &l));
+            if q.commits || !cold.toolset().names().contains(&q.tool) {
+                continue;
+            }
+            let mut args = q.under(&l);
+            if q.tool == "lf_deps_impact" {
+                args["limit"] = args.as_object_mut().unwrap().remove("k").unwrap();
+            }
+            let e = call(&cold, q.tool, &args).structured;
+            let full = call(&live, q.tool, &args).structured;
+            let (t, f) = (&e["truncation_reason"], &full["truncation_reason"]);
+            assert!(f["also"].is_array(), "{arm} {q:?}: {f}");
+            assert!(t.get("also").is_none(), "{arm} {q:?}: {t}");
+            assert_eq!(t["kind"], f["kind"], "{arm} {q:?}");
+            assert_eq!(e["complete"], json!(false), "{arm} {q:?}");
+            if let Some(cur) = cursor(&e) {
+                args["cursor"] = json!(cur);
+                let e = call(&cold, q.tool, &args).structured;
+                let t = &e["truncation_reason"];
+                assert!(
+                    t["kind"].is_string() && t.get("also").is_none(),
+                    "{arm}: {t}"
+                );
+            }
+            *tools.entry(q.tool).or_default() += 1;
+        }
+    }
+    let of = |t: &str| tools.get(t).copied().unwrap_or(0);
+    for t in ["search_code", "glob", "compare_revisions", "where_else"] {
+        assert!(of(t) > 1, "{t}: {tools:?}");
+    }
+    for t in [
+        "verify_claims",
+        "search_sets",
+        "lf_deps_dependents",
+        "lf_deps_impact",
+    ] {
+        assert!(of(t) > 0, "{t}: {tools:?}");
     }
 }
 
