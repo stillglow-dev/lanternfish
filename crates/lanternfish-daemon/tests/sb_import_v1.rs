@@ -524,22 +524,23 @@ fn ado_input(orgs: usize, excl: usize) -> String {
 /// `{a..h}`, which the grammar now refuses, so comma braces here). On Azure
 /// DevOps a brace group is now one `*` (names may hold braces), so 700
 /// organizations make the estimate pass the bound: the import is refused
-/// with a bound error before any translation.
+/// with a bound error before any translation. The message tells that
+/// refusal ("would generate at least") from one made during or after it.
 #[test]
 fn defect_3_overall_cap_refuses_before_the_work() {
     let input = ado_input(700, 300);
-    let t = Instant::now();
-    let e = plan_within(input, Duration::from_secs(10)).unwrap_err();
-    eprintln!("plan() took {:?}", t.elapsed());
-    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
+    let e = plan_within(input, Duration::from_secs(60)).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Bound);
+    assert!(e.to_string().contains("would generate at least"), "{e}");
     assert!(e.to_string().contains("policy patterns"), "{e}");
 }
 
 /// Every Azure DevOps exclusion applies to every organisation (`P<i>/x`):
 /// the estimate counts it once per organisation, and the work counts it
 /// again before each pattern's fan-out. 5,000 organisations × 2,000 such
-/// exclusions (10^7 globs) are refused quickly.
+/// exclusions (10^7 globs) are refused before they are built: by the
+/// estimate or by the work count ("would generate"), not by a count of
+/// patterns already generated.
 #[test]
 fn defect_3_literal_fan_out_is_counted_in_the_work() {
     let o: Vec<String> = (0..5_000).map(|i| format!("\"o{i}\"")).collect();
@@ -550,11 +551,9 @@ fn defect_3_literal_fan_out_is_counted_in_the_work() {
         o.join(", "),
         e.join(", ")
     );
-    let t = Instant::now();
-    let e = plan_within(input, Duration::from_secs(10)).unwrap_err();
-    eprintln!("plan() took {:?}", t.elapsed());
-    assert!(t.elapsed() < Duration::from_secs(3), "{:?}", t.elapsed());
+    let e = plan_within(input, Duration::from_secs(60)).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Bound, "{e}");
+    assert!(e.to_string().contains("would generate"), "{e}");
 }
 
 /// Wildcard patterns apply to every organisation too (the source's string
