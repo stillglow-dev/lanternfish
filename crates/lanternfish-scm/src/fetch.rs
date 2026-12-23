@@ -422,38 +422,6 @@ fn dir_id(dir: &Path) -> std::io::Result<(u64, u64)> {
     Ok((md.dev(), md.ino()))
 }
 
-/// Whether a `git fetch` had come to its refs, from its trace2 events: it
-/// enters the region `consume_refs` after the objects are in, runs `rev-list`
-/// there to check that they are connected (unless it has done so before) and
-/// then locks the refs. `false` when the trace cannot be read or does not
-/// say: a ref lock is then not known to be that fetch's.
-///
-/// What stays open: git reports nothing between that check and its first
-/// lock, nor after it has let its locks go. If it is killed in one of these
-/// moments while another process has just locked the same ref, that lock is
-/// taken for git's.
-fn came_to_refs(trace: &Path) -> bool {
-    use std::io::{BufRead, Read};
-    const MAX_TRACE_BYTES: u64 = 16 << 20;
-    let Ok(file) = std::fs::File::open(trace) else {
-        return false;
-    };
-    let mut at_refs = None;
-    let lines = std::io::BufReader::new(file.take(MAX_TRACE_BYTES)).split(b'\n');
-    for line in lines.map_while(Result::ok) {
-        let Ok(e) = serde_json::from_slice::<serde_json::Value>(&line) else {
-            continue;
-        };
-        match e["event"].as_str() {
-            Some("region_enter") if e["label"] == "consume_refs" => at_refs = Some(true),
-            Some("child_start") if e["argv"][1] == "rev-list" => at_refs = at_refs.and(Some(false)),
-            Some("child_exit") => at_refs = at_refs.and(Some(true)),
-            _ => {}
-        }
-    }
-    at_refs == Some(true)
-}
-
 /// Makes a git from 2.54 on write its process id to `<name>~pid.lock` right
 /// after it has taken `<name>.lock`. It removes that file before it lets the
 /// lock go. (No ref name has a `~`.) An older git ignores the setting.
@@ -1051,18 +1019,6 @@ impl HardenedFetcher {
                 .saturating_add(lanternfish_corpus::mirror::commit_graph_bytes(&m.dir)),
             ..caps
         };
-        // Event output only: never packet tracing (it would log
-        // credentials). It tells how far a killed fetch had come.
-        let trace = self
-            .cfg
-            .git
-            .scratch_file("fetch-trace")
-            .map_err(|e| io("scratch", e))?;
-        let mut env = cred.env(url);
-        env.push((
-            "GIT_TRACE2_EVENT".into(),
-            trace.to_string_lossy().into_owned(),
-        ));
         let mut fetch_options = options.clone();
         fetch_options.extra_config.insert(0, LOCKS_NAME_GIT.into());
         let locks = absent_locks(&m.dir, refs);
@@ -1077,7 +1033,7 @@ impl HardenedFetcher {
             &specs,
             fetch_caps,
             &fetch_options,
-            &env,
+            &cred.env(url),
             &log,
         );
         let _ = std::fs::remove_file(&log);
@@ -1090,7 +1046,6 @@ impl HardenedFetcher {
                 // take them for a live writer's. A git that exits by itself
                 // removes its own.
                 if ended.how == GitEnd::Killed
-                    && came_to_refs(&trace)
                     && let Some(_lease) = self.held_lease(&m.dir)
                 {
                     remove_locks(&m.dir, &locks, ended.pid);
@@ -1099,7 +1054,6 @@ impl HardenedFetcher {
             }
             Err(e) => (Err(e), GitEnd::NotEnded),
         };
-        let _ = std::fs::remove_file(&trace);
         let unfinished = match res {
             // The watchdog polls, so a transfer that finishes between two
             // polls can end over the cap unseen: check once more.

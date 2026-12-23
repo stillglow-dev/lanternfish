@@ -367,8 +367,8 @@ fn only_new_locks_of_that_git_are_removed_and_no_link_is_followed() {
     const OURS: &str = "pid 1234\n";
     lock("refs/heads/old", OURS);
     std::fs::write(dir.join("refs/heads/oldpid~pid.lock"), OURS).unwrap();
-    // Another git's.
-    let others = ["pid 123\n", "pid 12345\n"];
+    // Another git's; and files cut short, as by a full disk.
+    let others = ["pid 123\n", "pid 12345\n", "pid 1234", "pid 12", ""];
     let others: Vec<_> = (0..).zip(others).collect();
     let mut names = ["new", "old", "oldpid", "dir", "to", "nopid", "link/x"]
         .map(|n| format!("refs/heads/{n}"))
@@ -585,39 +585,7 @@ fn locks_of_refs_with_odd_names_are_removed() {
     x.next_run(&refs);
 }
 
-/// Only the events of git itself count, not a text that quotes them, and
-/// not while it still checks the objects.
-#[test]
-fn the_trace_says_whether_git_came_to_its_refs() {
-    const REFS: &str = r#"{"event":"region_enter","label":"consume_refs"}"#;
-    const CHECK: &str = r#"{"event":"child_start","argv":["git","rev-list","--objects"]}"#;
-    const OTHER: &str = r#"{"event":"child_start","argv":["git","remote-https"]}"#;
-    const EXIT: &str = r#"{"event":"child_exit","code":0}"#;
-    let quoted = format!(r#"{{"event":"start","argv":[{REFS:?}]}}"#);
-    let d = tempfile::tempdir().unwrap();
-    let p = d.path().join("trace");
-    assert!(!super::came_to_refs(&p));
-    for (lines, want) in [
-        (&[][..], false),
-        (&[r#"{"event":"region_enter","label":"fetch_refs"}"#], false),
-        (
-            &[r#"{"event":"region_leave","label":"consume_refs"}"#],
-            false,
-        ),
-        (&[&quoted], false),
-        (&[&REFS[..40]], false),
-        (&[CHECK, EXIT], false),
-        (&[OTHER, "not json \u{e9}", REFS, r#"{"ev"#], true),
-        (&[CHECK, EXIT, REFS, OTHER], true),
-        (&[REFS, CHECK], false),
-        (&[REFS, CHECK, EXIT], true),
-    ] {
-        std::fs::write(&p, lines.join("\n")).unwrap();
-        assert_eq!(super::came_to_refs(&p), want, "{lines:?}");
-    }
-}
-
-/// No trace is left behind.
+/// No scratch file is left behind.
 #[test]
 fn a_killed_fetch_leaves_no_scratch_file() {
     let x = Fix::new();
