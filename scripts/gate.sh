@@ -35,9 +35,12 @@
 # All steps run even when an earlier one fails, except that tests are
 # skipped when clippy fails.
 #
-# A pass needs proof: the plan was read back whole, and each step that it
-# demands ended well and is on record, with the number of tests and of script
-# test files that ran. What cannot be read never counts as nothing to do.
+# A pass needs proof: the plan is, by its seal, the one that was made; each
+# step that it demands ended well; tests ran, in a command that names every
+# planned crate; every planned script test file ran once; and the verdict is
+# stored. What cannot be read never counts as nothing to do, and what a test
+# prints never counts as the gate's own words: each step writes to a file of
+# its own, which the log gets when the step has ended.
 #
 # Tests run in parallel under cargo-nextest (D65), with the groups of
 # .config/nextest.toml for the tests that must run alone, and the doctests
@@ -577,7 +580,7 @@ compute_plan() {
     fmt) lint=fmt DUE=fmt ;;
     *) lint=none DUE="" ;;
   esac
-  DUE="$DUE test test-count"
+  DUE="$DUE test test-count test-crates"
   [ "$RUNNER" != nextest ] || DUE="$DUE doctest"
   [ -z "$SCRIPT_TESTS" ] || DUE="$DUE script-tests script-count"
   DUE="$DUE paths licences"
@@ -688,18 +691,17 @@ clean_tmp() {
 }
 
 WATCH=""
-STEP_PID=""
-# The watcher of the deferred-test listing, and the listing's file (R32).
-LIST_WATCH=""
-LISTED=""
+STEPS=""     # directory: a file for the output of each step, and `go`
+STEP_PID=""  # the step that runs, and its guard
+GUARD_PID=""
 # Waits until a child has ended. Not `wait`: a signal that stops the gate and
 # the child at the same moment can make bash forget that it has reaped the
 # child, and then `wait` never returns.
 ended() {
   while kill -0 "$1"; do sleep 0.05; done 2>/dev/null
 }
-# Ends a watcher (its process id): itself first, so that it cannot go on to
-# stop anything; then its sleep. KILL: TERM can be ignored, by the gate's
+# Ends the disk's watcher (its process id): itself first, so that it cannot go
+# on to stop anything; then its sleep. KILL: TERM can be ignored, by the gate's
 # caller or by cleanup(), and then is in the watcher too.
 stop_watch() {
   local sleeper
@@ -710,22 +712,184 @@ stop_watch() {
   # shellcheck disable=SC2086
   [ -z "$sleeper" ] || kill -KILL $sleeper 2>/dev/null
 }
-# Send a signal only while the listing is still this gate's child.
-signal_listing() {
-  [ "$(ps -o ppid= -p "$STEP_PID" 2>/dev/null | tr -d ' ')" = "$$" ] || return 1
-  pkill -"$1" -P "$STEP_PID" 2>/dev/null
-  kill -"$1" "$STEP_PID" 2>/dev/null
+
+# ---- the guard of a step: ends all that the step started, however deep.
+# Each step runs in a process group of its own, with a guard beside it that is
+# a child of the gate. The guard waits until the file `go` is gone (the step
+# ended by itself, the gate was stopped, or the disk is low), the step's time
+# is over, or the gate itself is gone, as after KILL. Then the step's group
+# gets TERM, so that a runner of tests can end these in order; once the step's
+# first process has ended, or its grace is over, all that is left gets TERM,
+# and ten seconds later KILL.
+#
+# What is the step's own: its process group; every process with this run's
+# mark in the environment that it was started with; every child, and every
+# process group, of one of these; and, as the guard looks every two seconds, a
+# process that was one of these at any look. A process is known by its id and
+# its start, so an id that the system has given to another is not signalled.
+# Only a process that shed all three, its environment, its group and its
+# parents, between two looks gets away. macOS has no /proc: ps tells the same,
+# but may hide the environment of the system's own programs.
+MARK=":$$.$(date +%s).$RANDOM$RANDOM:"
+GUARD='
+import os, signal, subprocess, sys, time
+
+gate, step, limit, grace = (int(a) for a in sys.argv[1:5])
+steps, mark = sys.argv[5], sys.argv[6].encode()
+PROC = os.path.exists("/proc/self/stat")
+
+
+def ps(*args):
+    return subprocess.run(["ps"] + list(args), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL).stdout.splitlines()
+
+
+def table():  # every process: id -> (start, parent, group, dead, marked)
+    out = {}
+    if PROC:
+        for d in os.listdir("/proc"):
+            if not d.isdigit():
+                continue
+            try:
+                with open("/proc/%s/stat" % d, "rb") as f:
+                    s = f.read().rpartition(b")")[2].split()
+            except OSError:  # it has just ended
+                continue
+            try:
+                with open("/proc/%s/environ" % d, "rb") as f:
+                    marked = mark in f.read()
+            except OSError:  # of another user, or just ended
+                marked = False
+            out[int(d)] = (s[19], int(s[1]), int(s[2]), s[0] in b"ZX", marked)
+        return out
+    marked = {l.split()[0] for l in ps("-axEww", "-o", "pid=,command=") if mark in l and l.split()}
+    for l in ps("-axo", "pid=,ppid=,pgid=,stat=,lstart="):
+        s = l.split(None, 4)
+        if len(s) == 5:
+            out[int(s[0])] = (s[4], int(s[1]), int(s[2]), s[3][:1] == b"Z", s[0] in marked)
+    return out
+
+
+known = {}  # the processes of the step seen so far: id -> start
+# Their groups: id -> start of the leader, None when that one has ended.
+groups = {step: None}
+
+
+def look(first=False):  # those that still run: id -> start
+    t = table()
+    if first and step in t and t[step][1] == gate:
+        groups[step] = t[step][0]
+    for p in list(known):
+        if p not in t or t[p][0] != known[p]:
+            del known[p]
+    # A group outlives its leader. One whose id is another process is not it.
+    for g in list(groups):
+        if g in t and t[g][0] != groups[g]:
+            del groups[g]
+    grew = True
+    while grew:
+        grew = False
+        for p, (start, parent, group, _, marked) in t.items():
+            if p in known or p in (0, 1, gate, os.getpid()):
+                continue
+            if marked or parent in known or group in groups:
+                known[p] = start
+                if group not in t:
+                    groups.setdefault(group, None)
+                elif group in known:
+                    groups[group] = known[group]
+                grew = True
+    return {p: s for p, s in known.items() if not t[p][3]}
+
+
+def left():  # a process that forked and ended during a look can hide: look twice
+    return look() or (time.sleep(0.01) or look())
+
+
+def send(procs, sig):
+    for p in procs:
+        try:
+            os.kill(p, sig)
+        except OSError:
+            pass
+
+
+def group_of(p):
+    try:
+        return os.getpgid(p)
+    except OSError:
+        return None
+
+
+def end(grace):
+    told = {}  # those that got their TERM
+    rest = min(grace, 10)
+    if step in look():
+        try:
+            os.killpg(step, signal.SIGTERM)
+        except OSError:
+            pass
+        until = time.monotonic() + grace
+        told = {p: s for p, s in look().items() if group_of(p) == step}
+        while time.monotonic() < until and step in look():
+            time.sleep(0.05)
+        if step in look():
+            rest = 1  # it had its time, and is not waited for twice
+    for sig, wait in (signal.SIGTERM, rest), (signal.SIGKILL, 10):
+        until = time.monotonic() + wait
+        procs = left()
+        while procs and time.monotonic() < until:
+            send([p for p in procs if sig == signal.SIGKILL or told.get(p) != procs[p]], sig)
+            told.update(procs)
+            time.sleep(0.05)
+            procs = left()
+    if procs:
+        print("== the gate could not end: %s" % " ".join(map(str, sorted(procs))), flush=True)
+
+
+began = looked = time.monotonic()
+look(True)
+while os.path.exists(steps + "/go") and os.getppid() == gate:
+    time.sleep(0.05)
+    now = time.monotonic()
+    if limit and now - began >= limit:
+        # Said before the first signal: a step may handle it and end well.
+        open(steps + "/late", "w").close()
+        limit = 0
+        end(grace)
+    if now - looked >= 2:
+        looked = now
+        look()
+end(grace if os.getppid() == gate else 1)
+'
+ON_STOP='trap "" INT TERM HUP; exit 130'
+# Runs a command as described above; its output goes where the caller says.
+run() { # SECONDS it may take (0: any), SECONDS it has to end after TERM, COMMAND...
+  local rc limit="$1" grace="$2" stopped=""
+  shift 2
+  : >"$STEPS/go" || return 1
+  # A signal must not come between a start and the note of its process id.
+  trap 'stopped=1' INT TERM HUP
+  # Under -m a background job gets a process group of its own.
+  set -m
+  GATE_RUN_MARK="${GATE_RUN_MARK:-}$MARK" "$@" </dev/null &
+  STEP_PID=$!
+  # env: always the program, and a child of this shell.
+  env python3 -I -c "$GUARD" $$ "$STEP_PID" "$limit" "$grace" "$STEPS" "$MARK" </dev/null >>"$LOG" 2>&1 &
+  GUARD_PID=$!
+  set +m
+  # shellcheck disable=SC2064
+  trap "$ON_STOP" INT TERM HUP
+  [ -z "$stopped" ] || exit 130
+  wait "$STEP_PID"
+  rc=$?
+  rm -f "$STEPS/go"
+  ended "$GUARD_PID"
+  STEP_PID="" GUARD_PID=""
+  return "$rc"
 }
-start_list_watch() {
-  (
-    sleep "$1"
-    # A listing may handle TERM and exit zero after writing partial output.
-    : >"$LISTED.timeout"
-    signal_listing TERM || exit 0
-    sleep 10
-    signal_listing KILL
-  ) >/dev/null 2>&1 &
-  LIST_WATCH=$!
+mine() { # PID: is it (still) a child of this gate?
+  [ -n "$1" ] && [ "$(ps -o ppid= -p "$1" 2>/dev/null | tr -d ' ')" = "$$" ]
 }
 # Set before the lock is asked for, so that a run stopped at any moment
 # gives the lock back. It gives back only a lock that is its own.
@@ -734,23 +898,21 @@ cleanup() {
   # nothing of the step runs any more. (Ignored, not trapped: a trap that runs
   # while bash reads a command substitution breaks it.)
   trap '' INT TERM HUP
-  if [ -n "$LISTED" ] && [ -n "$STEP_PID" ]; then
-    # A gate interrupted during the listing starts the grace period now.
-    stop_watch "$LIST_WATCH"
-    start_list_watch 0
-    ended "$STEP_PID"
-    STEP_PID=""
-  fi
-  stop_watch "$LIST_WATCH"
-  [ -n "$LISTED" ] && rm -f "$LISTED" "$LISTED.timeout"
-  rm -f "$GATE_DIR/plan.$$"
-  stop_watch "$WATCH"
+  local f
   if [ -n "$STEP_PID" ]; then
-    # The step, and the test binary it was running.
-    pkill -TERM -P "$STEP_PID" 2>/dev/null
-    kill "$STEP_PID" 2>/dev/null
-    ended "$STEP_PID"
+    rm -f "$STEPS/go"
+    ! mine "$GUARD_PID" || ended "$GUARD_PID"
+    if mine "$STEP_PID"; then # its guard was killed
+      kill -KILL -- "-$STEP_PID" 2>/dev/null
+      ended "$STEP_PID"
+    fi
+    for f in "$STEPS"/*.out; do
+      [ ! -f "$f" ] || [ -e "$f.logged" ] || cat "$f" >>"$LOG"
+    done
   fi
+  stop_watch "$WATCH"
+  [ -z "$STEPS" ] || rm -rf "$STEPS"
+  rm -f "$GATE_DIR/verdict.$$"
   if [ "$(cat "$LOCK/pid" 2>/dev/null || true)" = "$$" ]; then
     clean_tmp
     rm -rf "$LOCK"
@@ -758,7 +920,8 @@ cleanup() {
   HAVE_LOCK=0
 }
 trap cleanup EXIT
-trap 'trap "" INT TERM HUP; exit 130' INT TERM HUP
+# shellcheck disable=SC2064
+trap "$ON_STOP" INT TERM HUP
 
 # ---- disk, before waiting for anything. What tests left behind is the
 # likeliest thing to be in the way: when the gate is free, it is cleared
@@ -876,15 +1039,22 @@ export LANTERNFISH_MIN_FREE_GB="${LANTERNFISH_MIN_FREE_GB:-2}"
 LOG="$GATE_DIR/logs/$SHORT-$(date +%Y%m%d-%H%M%S)-$$.log"
 LOW="$GATE_DIR/low-disk.$$"
 rm -f "$LOW"
+# With the lock held, what a killed gate left there is nobody's.
+rm -rf "$GATE_DIR"/steps.*
+mkdir "$GATE_DIR/steps.$$" || {
+  echo "GATE FAIL $SHORT: could not make $GATE_DIR/steps.$$" >&2
+  exit 1
+}
+STEPS="$GATE_DIR/steps.$$"
 echo "gate: $SHORT, log $LOG"
 
 # ---- stop the run, rather than fill the disk
 (
-  while sleep 20; do
+  while sleep 20 && kill -0 $$; do
     if [ "$(free_gb)" -lt "$STOP_FREE_GB" ]; then
+      # Again after each sleep: a step may just have been about to start.
       : >"$LOW"
-      pkill -TERM -P $$ -f cargo 2>/dev/null
-      exit 0
+      rm -f "$STEPS/go"
     fi
   done
 ) >/dev/null 2>&1 &
@@ -892,16 +1062,22 @@ WATCH=$!
 
 FAILED=""
 GOOD="" # the steps that ended well; a pass needs all of DUE in it
+TEST_RAN="" DOCTEST_RAN="" # the commands of these two steps, as they ran
 step() {
-  local name="$1"
+  local name="$1" rc out
   shift
   [ -e "$LOW" ] && return
-  echo "== $name: $*" >>"$LOG"
-  "$@" >>"$LOG" 2>&1 &
-  STEP_PID=$!
-  wait "$STEP_PID"
-  local rc=$?
-  STEP_PID=""
+  out="$STEPS/$name.out"
+  echo "== $name: $* (until it ends, its output is in $out)" >>"$LOG"
+  case "$name" in
+    test) TEST_RAN=" $* " ;;
+    doctest) DOCTEST_RAN=" $* " ;;
+  esac
+  # The runner of the script tests gives its files ten seconds and then five.
+  run 0 20 "$@" >"$out" 2>&1
+  rc=$?
+  cat "$out" >>"$LOG"
+  : >"$out.logged"
   echo "== $name: exit $rc" >>"$LOG"
   if [ "$rc" -eq 0 ]; then
     echo "  ok    $name"
@@ -922,21 +1098,21 @@ compute_plan
 # However a file ends, its group is ended: TERM, and KILL after ten seconds. A
 # signal reaches a whole group, so no process is ever looked up; one that leaves
 # the group is its file's to end. The runner has a group of its own too: TERM
-# from cleanup() makes it end the files' groups and then itself, and only then
+# from its guard makes it end the files' groups and then itself, and only then
 # is the lock given back. When the gate dies, as by KILL to its group, the
 # runner sees that its parent is gone and ends the files at once.
 run_script_tests() {
   # clean_tmp removes what a stopped file leaves there, with the lock still held.
   export TMPDIR="$CARGO_TARGET_DIR/tmp"
   mkdir -p "$TMPDIR"
-  # exec: the step's process, which cleanup() waits for, is the runner itself.
-  exec python3 -I - "$$" "$SCRIPT_S" "$SCRIPT_JOBS" "$@" <<'PYSCRIPTS'
+  # exec: the step's first process, which the guard waits for, is the runner.
+  exec python3 -I - "$$" "$SCRIPT_S" "$SCRIPT_JOBS" "$STEPS/script-files" "$@" <<'PYSCRIPTS'
 import os, signal, subprocess, sys, tempfile, time
 
 os.setpgid(0, 0)
 # The gate's id comes from the gate: one killed before this line is not the
 # parent any more.
-gate, limit, files = int(sys.argv[1]), int(sys.argv[2]), sys.argv[4:]
+gate, limit, report, files = int(sys.argv[1]), int(sys.argv[2]), sys.argv[4], sys.argv[5:]
 try:
     cpus = len(os.sched_getaffinity(0))
 except AttributeError:  # macOS
@@ -1031,6 +1207,10 @@ finally:
     for i in running:
         ended[i] = ("stopped with the gate", time.monotonic() - start[i])
     show(True)
+# For the gate, apart from what the files print: how each file ended.
+with open(report, "w") as out:
+    for i, f in enumerate(files):
+        out.write("%s %s\n" % (ended.get(i, ("not run",))[0], f))
 failed = [f for i, f in enumerate(files) if ended.get(i, ("",))[0] != "exit 0"]
 say("--- %d files, %d at a time, %d s" % (len(files), jobs, time.monotonic() - began))
 if failed:
@@ -1047,12 +1227,15 @@ if [ "$LINT" = 1 ]; then
   step clippy cargo clippy --workspace --all-targets -- -D warnings || CLIPPY_OK=0
 fi
 if [ -n "$TEST_ARGS" ]; then
+  # Whatever the commit's configuration says: of a test that passed nothing is
+  # shown, and of one that failed before the Summary.
+  SAY="--success-output never --failure-output immediate"
   if [ "$CLIPPY_OK" -eq 1 ] && [ "$RUNNER" = nextest ]; then
     # shellcheck disable=SC2086
     if [ -n "$SLOW_FILTER" ]; then
-      step test cargo nextest run $TEST_ARGS --no-fail-fast --no-tests=pass -E "not ($SLOW_FILTER)"
+      step test cargo nextest run $TEST_ARGS $SAY --no-fail-fast --no-tests=pass -E "not ($SLOW_FILTER)"
     else
-      step test cargo nextest run $TEST_ARGS --no-fail-fast --no-tests=pass
+      step test cargo nextest run $TEST_ARGS $SAY --no-fail-fast --no-tests=pass
     fi
     # nextest does not run doctests.
     # shellcheck disable=SC2086
@@ -1067,104 +1250,106 @@ fi
 if [ -n "$SCRIPT_TESTS" ]; then
   # shellcheck disable=SC2086
   step script-tests run_script_tests $SCRIPT_TESTS
-  # The runner's last word: as many files as the plan names.
+  # The runner's report: each planned file, once, with exit 0, and no other.
   # shellcheck disable=SC2086
-  n="$(set -- $SCRIPT_TESTS && echo $#)"
-  if sed -n '/^== script-tests: /,$p' "$LOG" | grep "^--- $n files, " >/dev/null; then
+  if [ "$(LC_ALL=C sort "$STEPS/script-files" 2>/dev/null)" = "$(printf 'exit 0 %s\n' $SCRIPT_TESTS | LC_ALL=C sort -u)" ]; then
     GOOD="$GOOD script-count"
   fi
 fi
 # The tests the slow set left out, counted for the count line and the
 # verdict (R32). A listing, after the run, of what was built for it; not a
-# step, so it changes no verdict. Without a nextest summary in the test
-# step's part of the log the binaries may not be built, and the listing is
-# not tried. It runs in the background like a step, so a TERM stops it at
-# once, and is stopped after LIST_S seconds.
+# step, so it changes no verdict. Without a nextest summary in the output of
+# the test step the binaries may not be built, and the listing is not tried.
+# It runs as a step does, and is stopped after LIST_S seconds.
 DEFERRED=""
 if [ -n "$SLOW_SAY" ] && [ -n "$SLOW_FILTER" ] && [ -n "$TEST_ARGS" ] &&
   [ "$RUNNER" = nextest ] && [ "$CLIPPY_OK" -eq 1 ]; then
   DEFERRED="tests not counted"
-  if [ ! -e "$LOW" ] && sed -n '/^== test: cargo nextest /,/^== test: exit /p' "$LOG" | grep -q -E '^ +Summary \['; then
+  if [ ! -e "$LOW" ] && grep -q -E '^ +Summary \[' "$STEPS/test.out"; then
     echo "== deferred: cargo nextest list $TEST_ARGS -E $SLOW_FILTER" >>"$LOG"
-    LISTED="$GATE_DIR/deferred.$$"
-    rm -f "$LISTED.timeout"
     # shellcheck disable=SC2086
-    cargo nextest list $TEST_ARGS --message-format oneline -E "$SLOW_FILTER" >"$LISTED" 2>>"$LOG" &
-    STEP_PID=$!
-    start_list_watch "$LIST_S"
-    wait "$STEP_PID" 2>/dev/null
+    run "$LIST_S" 10 cargo nextest list $TEST_ARGS --message-format oneline -E "$SLOW_FILTER" >"$STEPS/deferred" 2>>"$LOG"
     lrc=$?
-    STEP_PID=""
-    stop_watch "$LIST_WATCH"
-    LIST_WATCH=""
     [ "$lrc" -eq 0 ] || echo "== deferred: exit $lrc (stopped after $LIST_S s, or failed)" >>"$LOG"
-    if [ -e "$LISTED.timeout" ]; then
+    if [ -e "$STEPS/late" ]; then
       echo "== deferred: listing timed out after $LIST_S s" >>"$LOG"
-    elif [ "$lrc" -eq 0 ] && [ -f "$LISTED" ]; then
-      DEFERRED="$(grep -c . "$LISTED") tests"
+    elif [ "$lrc" -eq 0 ] && [ -f "$STEPS/deferred" ]; then
+      DEFERRED="$(grep -c . "$STEPS/deferred") tests"
       [ "$DEFERRED" = "1 tests" ] && DEFERRED="1 test"
       pre="${TIER%%"($SLOW_SAY)"*}"
       post="${TIER#*"($SLOW_SAY)"}"
       TIER="$pre($SLOW_SAY, $DEFERRED)$post"
     fi
-    rm -f "$LISTED" "$LISTED.timeout"
-    LISTED=""
   fi
 fi
 step paths bash scripts/check-no-local-paths.sh
 step licences python3 -I scripts/third-party-licenses.py --check
 
-# Read only the runner steps. A script test can itself print a gate or
-# nextest summary. When nextest never prints its summary, its last
+# Reads the output of the two test steps alone, each from its own file. What
+# another step prints cannot get there. Of what is in them, a program's own
+# last word counts: nextest's Summary and cargo's `test result:` of each test
+# program come after all that its tests print. (Under cargo test alone a test
+# that writes cargo's `Running` line too can still raise the number that is
+# shown; then a test did run.) When nextest never prints its summary, its last
 # progress counter still tells us how many tests finished.
 # Succeeds when the test step says how many tests it ran, and that is not none.
 count_tests() {
-  python3 -I - "$LOG" "$SLOW_SAY" "$DEFERRED" <<'PYCOUNTS'
+  python3 -I - "$RUNNER" "$STEPS" "$SLOW_SAY" "$DEFERRED" <<'PYCOUNTS'
 import re, sys
 
 passed = failed = skipped = 0
 completed = 0
 ran = 0  # by the test step, without the doctests
 scheduled = None
-nextest = summary = cargo_result = False
-step = None
-doctests = False
-for line in open(sys.argv[1], errors="replace"):
-    if line.startswith("== "):
-        step = None
-        if line.startswith("== test: cargo nextest run "):
-            nextest = True
-            step = "nextest"
-        elif line.startswith(("== test: cargo test ", "== doctest: cargo test ")):
-            step = "cargo"
-            doctests = line.startswith("== doctest: ")
-        continue
-    if step == "cargo":
+nextest = sys.argv[1] == "nextest"
+summary = None
+cargo_result = False
+
+
+def lines(name):
+    try:
+        with open(sys.argv[2] + "/" + name + ".out", errors="replace") as f:
+            yield from f
+    except FileNotFoundError:  # the step was left out
+        pass
+
+
+def cargo(name):  # the numbers of the last result line of each program
+    last, results = None, []
+    for line in lines(name):
+        if re.match(r" +(Running|Doc-tests) ", line):
+            results.append(last)
+            last = None
         m = re.match(r"test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored", line)
         if m:
-            cargo_result = True
-            passed += int(m[1])
-            failed += int(m[2])
-            skipped += int(m[3])
-            if not doctests:
-                ran += int(m[1]) + int(m[2])
-    if step != "nextest":
-        continue
+            last = [int(n) for n in m.groups()]
+    return [r for r in results + [last] if r]
+
+
+for name in ("doctest",) if nextest else ("test", "doctest"):
+    for p, f, i in cargo(name):
+        cargo_result = True
+        passed += p
+        failed += f
+        skipped += i
+        if name == "test":
+            ran += p + f
+for line in lines("test") if nextest else ():
     if re.match(r"^ +Summary \[", line):
-        summary = True
-        for n, word in re.findall(r"(\d+) (passed|failed|timed out|exec failed|skipped)", line):
-            if word == "passed":
-                passed += int(n)
-                ran += int(n)
-            elif word == "skipped":
-                skipped += int(n)
-            else:
-                failed += int(n)
+        summary = line
     elif m := re.match(r"^ +Starting (\d+) tests? across ", line):
         scheduled = int(m[1])
     elif m := re.match(r"^ +[A-Z][A-Z0-9 +_-]* +\[[^\]]+\] +\( *(\d+)/(\d+)\) ", line):
         completed = max(completed, int(m[1]))
         scheduled = int(m[2])
+for n, word in re.findall(r"(\d+) (passed|failed|timed out|exec failed|skipped)", summary or ""):
+    if word == "passed":
+        passed += int(n)
+        ran += int(n)
+    elif word == "skipped":
+        skipped += int(n)
+    else:
+        failed += int(n)
 
 if nextest and not summary:
     progress = f"{completed} of {scheduled} tests finished" if scheduled is not None else "test count unknown"
@@ -1178,7 +1363,7 @@ else:
 # What the slow set left to the full gate, when it left anything (R32).
 # nextest leaves a program out whole, and does not count its tests among
 # the skipped ones, so they are said apart.
-programs, tests = sys.argv[2], sys.argv[3]
+programs, tests = sys.argv[3], sys.argv[4]
 if programs and tests and tests != "tests not counted":
     say += "; deferred to the full gate and not counted here: %s (%s)" % (tests, programs)
 elif programs:
@@ -1188,6 +1373,21 @@ sys.exit(0 if ran and (summary or not nextest) else 1)
 PYCOUNTS
 }
 COUNTS="$(count_tests)" && GOOD="$GOOD test-count"
+
+# Every planned crate is in the commands that ran, and nothing was filtered out
+# but what the plan defers.
+crates_ran() {
+  local filter=""
+  [ -z "$SLOW_FILTER" ] || filter="-E not ($SLOW_FILTER) "
+  case "$RUNNER" in
+    nextest)
+      [ "$TEST_RAN" = " cargo nextest run $TEST_ARGS $SAY --no-fail-fast --no-tests=pass $filter" ] &&
+        [ "$DOCTEST_RAN" = " cargo test --doc $TEST_ARGS --no-fail-fast " ]
+      ;;
+    *) [ "$TEST_RAN" = " cargo test $TEST_ARGS --no-fail-fast " ] ;;
+  esac
+}
+crates_ran && GOOD="$GOOD test-crates"
 
 MISSING=""
 for s in $DUE; do
@@ -1235,7 +1435,8 @@ else
 fi
 
 [ -z "$COUNTS" ] || printf '%s\n' "$COUNTS"
-grep -E '^test .* FAILED$|^ +(FAIL|TIMEOUT|SIGABRT|SIGSEGV) \[' "$LOG" | sort -u | head -20 | sed 's/^ */  /'
+cat "$STEPS/test.out" "$STEPS/doctest.out" 2>/dev/null |
+  grep -E '^test .* FAILED$|^ +(FAIL|TIMEOUT|SIGABRT|SIGSEGV) \[' | sort -u | head -20 | sed 's/^ */  /'
 echo "$VERDICT ($(date '+%Y-%m-%d %H:%M'), log $LOG)" | tee "$GATE_DIR/results/$SHA"
 # The cache's size, for --status, measured after this run and apart from
 # it: du takes minutes. Its output goes nowhere a caller could wait on.

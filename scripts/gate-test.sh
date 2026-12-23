@@ -671,10 +671,20 @@ if cargo nextest --version >/dev/null 2>&1; then
   git checkout -q -b hanglane main
   echo "// n" >crates/lanternfish-daemon/src/n3.rs
   git add . && git commit -q -m hanglane
+  listing() { # the toy's listing, where it runs: one that has ended and that
+    # its parent has not waited for yet does not
+    local p
+    for p in $(pgrep -f "$LF_GATE_DIR/target/.*sb_import_differential.* --list"); do
+      case "$(ps -o stat= -p "$p" 2>/dev/null)" in "" | Z*) ;; *) echo "$p" ;; esac
+    done
+  }
   t0=$(date +%s)
   LF_GATE_LIST_S=3 run HEAD
   took=$(($(date +%s) - t0))
-  pkill -f "$LF_GATE_DIR/target/" 2>/dev/null
+  if [ -z "$(listing)" ]; then echo "ok   a listing that hangs is ended"; else
+    echo "FAIL a listing that hung still runs: $(listing)"
+    FAILS=$((FAILS + 1))
+  fi
   check "a listing that hangs: the run still passes" 0 "$rc" "$out" \
     "^GATE PASS .*slow set deferred to full: sb_import_differential (1 program)\]"
   has "and says the tests were not counted" "$out" \
@@ -684,45 +694,35 @@ if cargo nextest --version >/dev/null 2>&1; then
     FAILS=$((FAILS + 1))
   fi
 
-  # A gate stopped while the listing hangs leaves neither the listing's
-  # watcher nor its sleep behind, nor the listing's file.
+  # A gate stopped while the listing hangs leaves nothing of it behind.
   git checkout -q -b termlane main
   echo "// n" >crates/lanternfish-daemon/src/n4.rs
   git add . && git commit -q -m termlane
   LF_GATE_LIST_S=300 bash "$GATE" HEAD >"$TMP/out" 2>&1 &
   G=$!
-  watcher="" sleeper=""
-  for _ in $(seq 1 240); do
-    for k in $(pgrep -P "$G"); do
-      for c in $(pgrep -P "$k"); do
-        case "$(ps -o command= -p "$c" 2>/dev/null)" in
-          "sleep 300") watcher="$k" sleeper="$c" ;;
-        esac
-      done
-    done
-    [ -n "$watcher" ] && break
-    sleep 0.5
+  for _ in $(seq 1 1200); do
+    [ -z "$(listing)" ] && kill -0 "$G" 2>/dev/null || break
+    sleep 0.1
   done
-  if [ -z "$watcher" ]; then
-    echo "FAIL the listing's watcher was not found; output:"
+  if [ -z "$(listing)" ]; then
+    echo "FAIL the listing was not found; output:"
     sed 's/^/    /' "$TMP/out"
     FAILS=$((FAILS + 1))
   else
-    has "the listing writes its file in the gate directory" "$(ls "$LF_GATE_DIR")" "^deferred\.$G$"
+    has "the listing writes its file in the gate directory" "$(ls "$LF_GATE_DIR/steps.$G")" "^deferred$"
     kill -TERM "$G"
     wait "$G" 2>/dev/null
-    sleep 1
-    if kill -0 "$watcher" 2>/dev/null || kill -0 "$sleeper" 2>/dev/null; then
-      echo "FAIL a stopped gate left the listing's watcher ($watcher) or its sleep ($sleeper) running"
+    if [ -n "$(listing)" ]; then
+      echo "FAIL a stopped gate left the listing running: $(listing)"
       FAILS=$((FAILS + 1))
-      kill "$watcher" "$sleeper" 2>/dev/null
-    else echo "ok   a gate stopped during the listing leaves no watcher or sleep"; fi
-    if ls "$LF_GATE_DIR"/deferred.* >/dev/null 2>&1; then
-      echo "FAIL a stopped gate left the listing's file: $(ls "$LF_GATE_DIR"/deferred.*)"
+      # shellcheck disable=SC2046
+      kill $(listing) 2>/dev/null
+    else echo "ok   a gate stopped during the listing leaves none of its processes"; fi
+    if ls -d "$LF_GATE_DIR"/steps.* >/dev/null 2>&1; then
+      echo "FAIL a stopped gate left the files of its steps: $(ls -d "$LF_GATE_DIR"/steps.*)"
       FAILS=$((FAILS + 1))
-    else echo "ok   nor the listing's file"; fi
+    else echo "ok   nor the files of its steps"; fi
   fi
-  pkill -f "$LF_GATE_DIR/target/" 2>/dev/null
   git checkout -q main
 else
   echo "skip the real passes: cargo-nextest is not installed"

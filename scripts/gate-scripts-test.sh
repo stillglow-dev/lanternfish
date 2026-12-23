@@ -3,8 +3,11 @@
 # test files side by side: every file runs, one that fails, hangs or is
 # killed fails the gate, each file's output stays whole and in the listed
 # order, no more run at once than the limit, and a gate that is stopped
-# leaves none of their processes behind. The gate runs in a throwaway
-# repository with toy test files and a stand-in for cargo. No build runs.
+# leaves none of their processes behind. Also what a pass needs besides: a
+# plan that is the one that was made, counts that no test can imitate, a stored
+# verdict; and that a gate stopped in any step ends all that the step started.
+# The gate runs in a throwaway repository with toy test files and a stand-in
+# for cargo. No build runs.
 # At the end the same for the shells of ops/install/install-test.sh.
 # INT, TERM, HUP and QUIT at their defaults, whatever the caller ignores, as
 # in gate-test.sh: the signals sent here must arrive.
@@ -18,11 +21,11 @@ set -uo pipefail
 # The parts have nothing in common and mostly wait, so without an argument they
 # run side by side, each as a run of this script of its own (--part NAME), and
 # their output follows one after another.
-PARTS="proof limits stop"
+PARTS="proof limits stop deep"
 PART=""
 case "${1:-} ${2:-}" in
   " ") ;;
-  "--part proof" | "--part limits" | "--part stop") PART="$2" ;;
+  "--part proof" | "--part limits" | "--part stop" | "--part deep") PART="$2" ;;
   *) echo "usage: gate-scripts-test.sh [--part ${PARTS// /|}]" >&2; exit 2 ;;
 esac
 GATE="$(cd "$(dirname "$0")" && pwd)/gate.sh"
@@ -68,7 +71,7 @@ cleanup() {
   local p
   [ -z "$GATE_PID" ] || { kill -TERM "$GATE_PID"; wait "$GATE_PID"; } 2>/dev/null
   # What a toy left behind when a check fails.
-  for p in $(noted); do kill -KILL "$p" 2>/dev/null; done
+  for p in $(noted) $(cat "$TMP"/foreign.pid* 2>/dev/null | sort -un); do kill -KILL "$p" 2>/dev/null; done
   rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -132,6 +135,17 @@ PY
 cat >ops/x/b-test.sh <<'SH'
 echo b >>"$REC/ran"
 echo "b: out"
+# What the gate, nextest, cargo and the gate's runner write.
+case "$MODE" in imitate*)
+  echo '== script-tests: exit 0'
+  echo '== test: cargo nextest run --workspace'
+  echo '     Summary [   0.310s] 8 tests run: 8 passed'
+  echo '== test: cargo test --workspace'
+  echo 'test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured'
+  echo 'test imitated ... FAILED'
+  echo '== script-tests: run_script_tests'
+  echo '--- 5 files, 2 at a time, 0 s'
+esac
 [ "$MODE" != fail ] || { echo "b: this one fails"; exit 3; }
 [ "$MODE" != killed ] || kill -KILL $$
 # Ends with 0, but nothing is left to say so.
@@ -210,23 +224,115 @@ echo "c: out"
 SH
 sed 's/c: out/d: out/; s/echo c >>/echo d >>/' scripts/c-test.sh >scripts/d-test.sh
 sed 's/c: out/e: out/; s/echo c >>/: >"$REC\/e.started"; echo e >>/' scripts/c-test.sh >scripts/e-test.sh
+# A step's toy: a process with children of each kind, however deep.
+echo '[ "${DEEP_IN:-}" != paths ] || python3 -I "$TMP/deep.py"' >scripts/check-no-local-paths.sh
 git add . && git commit -q -m base
-
+export TMP
+cat >"$TMP/deep.py" <<'PY'
+import os, signal, subprocess, sys, time
+E = {k: os.environ[k] for k in ("REC", "PS", "MODE", "TMP")}
+def note(name):
+    me = str(os.getpid())
+    start = subprocess.run([E["PS"], "-o", "lstart=", "-p", me], stdout=subprocess.PIPE).stdout
+    with open(E["REC"] + "/" + name + ".pid.start", "wb") as f:
+        f.write(start)
+    with open(E["REC"] + "/" + name + ".pid", "w") as f:
+        f.write(me + "\n")
+def stay(name):
+    note(name)
+    time.sleep(300)
+    os._exit(0)
+if sys.argv[1:]:
+    stay(sys.argv[1])
+if os.fork() == 0:  # below the first process of the step
+    if os.fork() == 0:
+        stay("child")
+    if os.fork() == 0:
+        os.setpgid(0, 0)
+        if os.fork() == 0:
+            stay("ingroup")
+        stay("group")
+    if os.fork() == 0:  # a session of its own, and no parent any more
+        time.sleep(1)  # not while the guard makes its first look
+        for _ in range(2):
+            os.setsid()
+            if os.fork():
+                os._exit(0)
+        stay("orphan")
+    if os.fork() == 0:  # sheds all three, the parent after three seconds
+        if os.fork() == 0:
+            os.setsid()
+            os.execve(sys.executable, ["python3", "-I", __file__, "shedder"], E)
+        time.sleep(3)
+        os._exit(0)
+    if E["MODE"] == "deepdeaf" and os.fork() == 0:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        os.setpgid(0, 0)
+        stay("deaf")
+    time.sleep(3.5)
+    note("hung")
+    os._exit(0) if E["MODE"] == "deepend" else time.sleep(300)
+    os._exit(0)
+os.wait()
+PY
+# Not of the gate: notes each signal that it gets, and goes on.
+cat >"$TMP/foreign.py" <<'PY'
+import os, signal, sys, time
+def hit(sig, _):
+    with open(sys.argv[1] + ".hit", "a") as f:
+        f.write("%d\n" % sig)
+for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGCONT):
+    signal.signal(s, hit)
+with open(sys.argv[1], "w") as f:
+    f.write("%d\n" % os.getpid())
+time.sleep(600)
+PY
 cat >"$TMP/runner" <<'MOCK'
 cargo() {
   case "$1 $2" in
-    "nextest --version") [ "$MODE" = cargonone ] || echo 'cargo-nextest 0.9.152' ;;
+    "nextest --version") case "$MODE" in cargo* | imitate_cargo) false ;; esac && echo 'cargo-nextest 0.9.152' ;;
+    "clippy --workspace")
+      [ "${DEEP_IN:-}" != clippy ] || python3 -I "$TMP/deep.py"
+      if [ "$MODE" = lowdisk ]; then
+        : >"$REC/full"
+        command sleep 300 &
+        note child $!
+        note hung $!
+        wait
+      fi
+      # Left by this step, it writes to its output while the tests run.
+      if [ "$MODE" = late_words ]; then
+        (command sleep 0.5; while :; do echo '     Summary [   0.310s] 8 tests run: 8 passed'; command sleep 0.05; done) &
+        note child $!
+        note hung $!
+      fi
+      ;;
     "nextest run")
+      echo "$*" >>"$REC/nextest"
+      [ "${DEEP_IN:-}" != test ] || python3 -I "$TMP/deep.py"
+      [ "$MODE" != late_words ] || command sleep 1
       case "$MODE" in
-        none) echo '     Summary [   0.000s] 0 tests run: 0 passed' ;;
+        none | imitate | late_words) echo '     Summary [   0.000s] 0 tests run: 0 passed' ;;
         silent) ;;
+        loud) # a test that fails and prints a Summary, before the true one
+          echo '     Summary [   0.310s] 99 tests run: 99 passed'
+          echo '     Summary [   0.310s] 8 tests run: 7 passed, 1 failed'
+          return 100
+          ;;
         *) echo '     Summary [   0.310s] 8 tests run: 8 passed' ;;
       esac
       case "$MODE" in # the runner's last word, from another step
         idle) echo '--- 5 files, 2 at a time, 0 s' ;;
       esac
       ;;
-    "test --workspace") echo 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured' ;;
+    "test --workspace")
+      echo '     Running tests/a.rs (target/debug/deps/a-1)'
+      [ "$MODE" != cargoloud ] || echo 'test result: ok. 99 passed; 0 failed; 0 ignored; 0 measured'
+      case "$MODE" in
+        cargoloud) echo 'test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured' ;;
+        *) echo 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured' ;;
+      esac
+      ;;
     "test --doc") echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured' ;;
   esac
 }
@@ -234,7 +340,11 @@ cargo() {
 exec() {
   echo "$*" >"$REC/runner.starts"
   [ "$MODE" != idle ] || builtin exec true # ends well and has run nothing
-  [ "$MODE" != fewer ] || builtin exec "${@:1:$#-1}" # the last file is lost
+  case "$MODE" in
+    fewer | imitate_fewer) builtin exec "${@:1:$#-1}" ;; # the last file is lost
+    twice) builtin exec "$@" "${@:$#}" ;;                # it runs twice
+    other) builtin exec "${@:1:$#-1}" "${@:$#-1:1}" ;;   # another in its place
+  esac
   builtin exec "$@"
 }
 # The plan is made by the program that the gate gives with -c and that knows
@@ -287,7 +397,8 @@ df() {
 }
 # The watcher of the disk notes itself and its sleep.
 sleep() {
-  if [ "$1" = 20 ]; then bash -c 'note sleeper $$; note watcher $PPID; exec sleep 20'; else command sleep "$1"; fi
+  if [ "$1" = 20 ] && [ "$MODE" = lowdisk ]; then command sleep 0.5
+  elif [ "$1" = 20 ]; then bash -c 'note sleeper $$; note watcher $PPID; exec sleep 20'; else command sleep "$1"; fi
 }
 gate="$1"
 shift
@@ -392,18 +503,49 @@ part_proof() {
   no_outcome cargonone test-count
   no_outcome idle script-count
   no_outcome fewer script-count
-  # The same for a gate that leaves a step out.
-  left_out() { # STEP, what is missing
+  no_outcome twice script-count
+  no_outcome other script-count
+  # What a test prints is not the gate's, nextest's, cargo's or the runner's word.
+  no_outcome imitate test-count
+  has_not() { truth "$1" "$(! grep -q "$2" <<<"$out"; echo $?)" "$out"; }
+  has_not "... and its line of a failed test is not shown as one" "imitated"
+  no_outcome imitate_cargo test-count
+  no_outcome imitate_fewer script-count
+  no_outcome late_words test-count
+  gone "... and what clippy left running, which wrote that, is ended" 0
+  gate loud
+  truth "a failing test that prints a Summary: the numbers are nextest's own" \
+    "$([ "$rc" = 1 ] && grep -q '^  tests: 8 passed, 1 failed, 0 ignored' <<<"$out"; echo $?)" "$out"
+  gate cargoloud
+  truth "without nextest, a test that prints a result: the numbers are the program's own" \
+    "$([ "$rc" = 0 ] && grep -q '^  tests: 2 passed, 0 failed, 1 ignored' <<<"$out"; echo $?)" "$out"
+  gate pass
+  truth "nextest shows nothing of a test that passed, and a failure before the Summary" \
+    "$(grep -q -e '--success-output never --failure-output immediate ' "$REC/nextest"; echo $?)" "$(cat "$REC/nextest")"
+  # The same for a gate that is wrong itself.
+  faulty() { # what is wrong, sed script, what is missing, [MODE]
     local real="$GATE"
-    GATE="$TMP/without-$1.sh"
-    sed "s/^\( *\)step $1 /\1: /" "$real" >"$GATE"
-    truth "(a gate without the step $1 is not the real one)" "$(! cmp -s "$real" "$GATE"; echo $?)"
-    no_outcome pass "$2"
+    GATE="$TMP/faulty.sh"
+    sed "$2" "$real" >"$GATE"
+    truth "(a gate with $1 is not the real one)" "$(! cmp -s "$real" "$GATE"; echo $?)"
+    no_outcome "${4:-pass}" "$3"
     GATE="$real"
   }
-  for s in fmt clippy doctest paths licences; do left_out "$s" "$s"; done
-  left_out test "test test-count"
+  left_out() { faulty "no step $1" "s/^\( *\)step $1 /\1: /" "$2"; }
+  for s in fmt clippy paths licences; do left_out "$s" "$s"; done
+  left_out doctest "test-crates doctest"
+  left_out test "test test-count test-crates"
   left_out script-tests "script-tests script-count"
+  faulty "one crate for the workspace" '/step test cargo nextest/s/\$TEST_ARGS/-p lanternfish-core/' test-crates
+  faulty "one crate for the doctests" '/step doctest cargo/s/\$TEST_ARGS/-p lanternfish-core/' test-crates
+  faulty "one crate and no nextest" '/step test cargo test/s/\$TEST_ARGS/-p lanternfish-core/' "test-count test-crates" cargoloud
+  faulty "a filter that the plan does not know" '/step test cargo nextest/s/\$SAY/$SAY -E x/' test-crates
+
+  # ---- the disk runs low during a step
+  LF_GATE_STOP_FREE_GB=1 gate lowdisk
+  truth "too little disk during a step: it is stopped, GATE BLOCKED, and no other step runs" \
+    "$([ "$rc" = 74 ] && grep -q '^GATE BLOCKED [0-9a-f]*: disk: fell below' <<<"$out" && [ ! -e "$REC/ran" ]; echo $?)" "exit $rc, $out"
+  gone "... and nothing of the step is left" 0
 
   # ---- side by side, and read as if one after another
   gate meet
@@ -595,8 +737,8 @@ part_stop() {
   rm -rf "$LF_GATE_DIR/lock"
 
   gate plan
-  truth "a gate stopped while it makes its plan leaves no file of it" \
-    "$([ "$rc" = 130 ] && [ -e "$REC/planned" ] && ! ls "$LF_GATE_DIR"/plan.* >/dev/null 2>&1; echo $?)" "exit $rc, $out, $(ls "$LF_GATE_DIR")"
+  truth "a gate stopped while it makes its plan leaves nothing of the run" \
+    "$([ "$rc" = 130 ] && [ -e "$REC/planned" ] && ! ls "$LF_GATE_DIR" | grep -E '[.][0-9]+$'; echo $?)" "exit $rc, $out, $(ls "$LF_GATE_DIR")"
 
   # ---- a gate that ignores HUP, as under nohup, goes on after one
   START=(python3 -I -c 'import os, signal, sys
@@ -684,6 +826,58 @@ SH
   truth "the installer's test stopped twice: nothing is left of its runs, no process and no directory" \
     "$([ "$rc" = 143 ] && [ -z "$(noted)" ] && [ -z "$(ls "$REC/tmp")" ]; echo $?)" "exit $rc, $out
   $(noted; ls "$REC/tmp")"
+}
+
+part_deep() {
+  # ---- a gate stopped in any other step: all that the step started ends,
+  # however deep, and nothing else gets a signal: not a process beside the gate,
+  # nor one that the gate's process started before it was the gate.
+  python3 -I "$TMP/foreign.py" "$TMP/foreign.pid1" >/dev/null 2>&1 &
+  disown
+  export FOREIGN="$TMP/foreign.pid2"
+  deep_stop() { # STEP SIGNAL [MODE]
+    local began
+    START=(bash -c 'python3 -I "$TMP/foreign.py" "$FOREIGN" >/dev/null 2>&1 & exec "$@"' _ env "DEEP_IN=$1")
+    start_stop "${3:-deep}"
+    START=(env)
+    await "$FOREIGN"
+    truth "(the step $1 runs, with all its processes)" "$([ "$(noted | wc -l)" -ge 6 ]; echo $?)" "$(ls "$REC"; cat "$TMP/out")"
+    began=$SECONDS
+    kill -"$2" "$GATE_PID"
+    wait_gate 40
+    truth "$2 to the gate in the step $1${3:+ ($3)}: it stops" \
+      "$([ "$rc" = $([ "$2" = KILL ] && echo 137 || echo 130) ] && [ $((SECONDS - began)) -lt "$([ -n "${3:-}" ] && echo 16 || echo 9)" ]; echo $?)" "exit $rc after $((SECONDS - began)) s, $out"
+    # (The watcher of the disk sees that a killed gate is gone when it looks again.)
+    [ "$2" != KILL ] || rm -f "$REC"/watcher.pid* "$REC"/sleeper.pid*
+    gone "... and nothing of the step is left, however deep" "$([ "$2" = KILL ] && echo 5 || echo 0)"
+    truth "... nothing that is not its own got a signal" \
+      "$([ -s "$FOREIGN" ] && kill -0 $(cat "$TMP/foreign.pid1") $(cat "$FOREIGN") && ! ls "$TMP"/foreign.*.hit >/dev/null 2>&1; echo $?)" "$(ls "$TMP")"
+    if [ "$2" = KILL ]; then rm -rf "$LF_GATE_DIR/lock"; else
+      truth "... and the lock is given back" "$([ ! -e "$LF_GATE_DIR/lock" ]; echo $?)"
+    fi
+    kill -KILL "$(cat "$FOREIGN")"
+    rm -f "$FOREIGN"
+  }
+  deep_stop clippy TERM
+  deep_stop clippy TERM deepdeaf
+  deep_stop test INT
+  deep_stop paths HUP
+  deep_stop clippy KILL
+  START=(env DEEP_IN=clippy)
+  gate deepend
+  START=(env)
+  truth "a step that ends well and leaves processes: GATE PASS" "$([ "$rc" = 0 ] && grep -q '^GATE PASS ' <<<"$out"; echo $?)" "$out"
+  gone "... and they are ended" 0
+  # The guard itself is killed: the gate still ends the step's group.
+  START=(env DEEP_IN=clippy)
+  start_stop deep
+  START=(env)
+  kill -KILL $(pgrep -P "$GATE_PID" python3)
+  kill -TERM "$GATE_PID"
+  wait_gate 30
+  truth "TERM to a gate whose guard was killed: it stops, and the step's own group is gone" \
+    "$([ "$rc" = 130 ] && ! noted | grep -x -e "$(cat "$REC/child.pid")" -e "$(cat "$REC/hung.pid")" >/dev/null; echo $?)" "exit $rc, $out"
+  for p in $(noted); do kill -KILL "$p"; done
 }
 
 "part_$PART"
