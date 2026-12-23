@@ -24,6 +24,10 @@ may read. Its tools are read-only.
 - A row or file marked `text_lossy: true` shows bytes that are not valid UTF-8
   as U+FFFD. Search compares bytes, so do not search for text copied across that
   character: use the part before or after it.
+- The `lf_deps_*` tools, where the server has them, read manifests and never
+  run a build. If one answers `complete: false`, "no row" does not mean "not
+  used": read the files that `skipped[]` names. What a Gradle plugin from
+  outside the repository adds is never listed.
 - If an answer has a `cursor`, pass it as `cursor` with the same arguments for
   the next page.
 - **Pin the index state.** Pass the `snapshot` from the first answer to every

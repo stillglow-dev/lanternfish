@@ -2880,6 +2880,7 @@ fn below_a_file_that_was_not_given_nothing_is_compared() {
             files: &files,
             unread: &[unread.to_string()],
             gitlinks: &[],
+            symlinks: &[],
             superproject_url: "https://example.test/x.git",
             limits: &Limits::DEFAULT,
         });

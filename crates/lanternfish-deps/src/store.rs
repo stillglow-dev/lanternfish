@@ -23,17 +23,22 @@ use crate::resolve::{Resolved, Via};
 /// Schema version, stored in `meta`. 2: `module.cite_path`. 3:
 /// `dependency.published_{form,how,why}` and `published_basis`
 /// (`serving-incremental.md` §7.7). 4: build-fact tables
-/// (`docs/design/build-facts.md` §5), on top of 3.
-pub const SCHEMA_VERSION: &str = "4";
+/// (`docs/design/build-facts.md` §5), on top of 3. 5: the lockfile tables
+/// (`bf_lock*`) with other columns than the empty ones of 4, and an index of
+/// the unresolved dependencies.
+pub const SCHEMA_VERSION: &str = "5";
 
 /// The oldest schema [`open_read_only`] still accepts (read-only): every
 /// publishable row then reads as `unchecked` / `not_computed`.
 pub const SCHEMA_VERSION_V2: &str = "2";
 
 /// Every schema [`open_read_only`] opens: each one's tables are a subset of
-/// the next. A graph without build facts reads every build-fact field as
+/// the next, but for the lockfile tables, which are only read in a graph that
+/// has them ([`crate::facts::store::has_lock_facts`]). What an older graph
+/// answers is marked as outdated ([`crate::facts::store::is_current`]). A
+/// graph without build facts reads every build-fact field as
 /// `not_computed` ([`crate::facts::store::has_build_facts`]).
-pub const READABLE_SCHEMA_VERSIONS: &[&str] = &["2", "3", "4"];
+pub const READABLE_SCHEMA_VERSIONS: &[&str] = &["2", "3", "4", "5"];
 
 /// `meta` key of the `never_index_content` globs the lockfiles were left out
 /// by, a JSON list as written (`[]`: none). A graph without the key does not
@@ -172,6 +177,7 @@ CREATE INDEX dependency_coord ON dependency(ecosystem, name);
 CREATE INDEX dependency_module ON dependency(module_id);
 CREATE INDEX dependency_snapshot ON dependency(snapshot_id);
 CREATE INDEX dependency_res_repo ON dependency(res_repo_id);
+CREATE INDEX dependency_unresolved ON dependency(snapshot_id) WHERE res_kind = 'unresolved';
 CREATE INDEX publication_coord ON publication(ecosystem, name);
 CREATE INDEX publication_snapshot ON publication(snapshot_id);
 CREATE INDEX module_snapshot ON module(snapshot_id);

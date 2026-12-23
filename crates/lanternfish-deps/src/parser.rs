@@ -178,6 +178,9 @@ pub struct ParseInput<'a> {
     pub unread: &'a [String],
     /// Every gitlink of the snapshot (for submodule edges).
     pub gitlinks: &'a [Gitlink],
+    /// The path of every symbolic link of the snapshot. Links are not
+    /// followed; a workspace member that is one is noted.
+    pub symlinks: &'a [String],
     /// The superproject's clone URL (the manifest's `clone_url`): the base
     /// that relative `.gitmodules` URLs (`../x.git`) resolve against.
     pub superproject_url: &'a str,
@@ -207,6 +210,27 @@ pub fn unread_manifests<'p>(
             _ => false,
         })
         .filter(|p| !given.contains(p))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The symbolic links of a tree listing that can stand for a folder (UTF-8
+/// paths only). The listing does not say where one leads, so the common
+/// names of files are left out.
+pub fn symlinks(entries: &[TreeEntry]) -> Vec<String> {
+    const FILES: [&str; 9] = [
+        "js", "json", "lock", "md", "sh", "toml", "txt", "yaml", "yml",
+    ];
+    let file = |p: &str| {
+        let b = basename(p);
+        b.rsplit_once('.').is_some_and(|(_, x)| FILES.contains(&x))
+            || ["LICENSE", "README", "CHANGELOG", "NOTICE"].contains(&b)
+    };
+    entries
+        .iter()
+        .filter(|e| e.mode == EntryMode::Symlink)
+        .filter_map(|e| e.path_str())
+        .filter(|p| !file(p))
         .map(str::to_string)
         .collect()
 }
@@ -282,6 +306,17 @@ pub fn basename(path: &str) -> &str {
 /// The directory part of `path` (`""` for a root file).
 pub fn dirname(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(d, _)| d)
+}
+
+/// `dir` and every folder above it, up to the root (`""`).
+pub(crate) fn ups(dir: &str) -> impl Iterator<Item = &str> {
+    let mut next = Some(dir);
+    std::iter::from_fn(move || {
+        crate::work::step(1);
+        let d = next?;
+        next = (!d.is_empty()).then(|| dirname(d));
+        Some(d)
+    })
 }
 
 /// Classify a module's role from its manifest path (design §4.3). The first
@@ -452,23 +487,10 @@ fn odd_lock(e: &TreeEntry, never: &NeverIndexContent) -> Option<LockOccurrence> 
     } else {
         LockReason::NotUtf8
     };
-    let path = e.path_str().map_or_else(|| quoted(&e.path), str::to_string);
+    let path = e
+        .path_str()
+        .map_or_else(|| format!("\"{}\"", escaped(&e.path)), str::to_string);
     Some(LockOccurrence::unread(path, e.oid.clone(), format, why))
-}
-
-/// `path` in git's quoted form, with every byte outside printable ASCII in
-/// octal.
-fn quoted(path: &[u8]) -> String {
-    let mut s = String::from("\"");
-    for &b in path {
-        match b {
-            b'"' | b'\\' => s.extend(['\\', char::from(b)]),
-            b' '..=b'~' => s.push(char::from(b)),
-            _ => s.push_str(&format!("\\{b:03o}")),
-        }
-    }
-    s.push('"');
-    s
 }
 
 /// What [`select_files`] decided.
@@ -499,11 +521,64 @@ impl Selection {
     }
 }
 
+/// The note on a manifest that is a link, or whose path is not UTF-8;
+/// `None` for every other entry. Only the entry itself is looked at: the
+/// target of a link is not read, also when it is a manifest of the same
+/// tree, which then says nothing about this place.
+///
+/// A path that is not UTF-8 is written [`escaped`]. The folders and the
+/// name keep their place in it, so the rules on paths apply to it.
+fn odd_manifest(e: &TreeEntry, parsers: &[&dyn EcosystemParser]) -> Option<Diagnostic> {
+    let link = e.mode == EntryMode::Symlink;
+    if e.mode == EntryMode::Gitlink || (!link && e.path_str().is_some()) {
+        return None;
+    }
+    let path = e
+        .path_str()
+        .map_or_else(|| escaped(&e.path), str::to_string);
+    parsers
+        .iter()
+        .flat_map(|p| p.detect(&[&path]))
+        .any(|r| r.kind == FileKind::Manifest)
+        .then(|| Diagnostic {
+            provenance: Provenance {
+                path,
+                line: None,
+                blob_oid: e.oid.clone(),
+            },
+            severity: Severity::Warn,
+            code: match link {
+                true => DiagCode::Symlink,
+                false => DiagCode::NotUtf8,
+            },
+            message: match link {
+                true => "a symbolic link; not followed".into(),
+                false => "the path is not UTF-8; not read".into(),
+            },
+        })
+}
+
+/// `path` as git writes it between quotes, with every byte outside
+/// printable ASCII in octal (`x\377/pom.xml`). No two paths are written
+/// alike.
+fn escaped(path: &[u8]) -> String {
+    let mut s = String::new();
+    for &b in path {
+        match b {
+            b'"' | b'\\' => s.extend(['\\', char::from(b)]),
+            b' '..=b'~' => s.push(char::from(b)),
+            _ => s.push_str(&format!("\\{b:03o}")),
+        }
+    }
+    s
+}
+
 /// Run every parser's `detect` over a tree listing, leave out the lockfiles
 /// that `never` matches and apply the size and count caps, without reading
 /// anything. What is left out becomes a diagnostic. Symlinks, gitlinks and
-/// non-UTF-8 paths are never offered to parsers; an npm or Cargo lockfile
-/// among the first and the last has its occurrence, and no diagnostic.
+/// non-UTF-8 paths are never offered to parsers: a manifest among the first
+/// and the last becomes a diagnostic too, and an npm or Cargo lockfile among
+/// them has its occurrence and no diagnostic.
 pub fn select_files(
     entries: &[TreeEntry],
     parsers: &[&dyn EcosystemParser],
@@ -526,7 +601,13 @@ pub fn select_files(
         .collect();
 
     // Every request that names a selectable file, in parser then tree order.
-    let mut out = Selection::default();
+    let mut out = Selection {
+        diagnostics: entries
+            .iter()
+            .filter_map(|e| odd_manifest(e, parsers))
+            .collect(),
+        ..Selection::default()
+    };
     let mut cands: Vec<(Selected, u64)> = Vec::new();
     let mut requested: HashSet<&str> = HashSet::new();
     for (pi, parser) in parsers.iter().enumerate() {
@@ -741,13 +822,27 @@ mod tests {
         let entries = vec![
             entry(EntryMode::Regular, "go.mod", 100),
             entry(EntryMode::Symlink, "lib/go.mod", 10),
+            entry(EntryMode::Symlink, "lib/Cargo.lock", 10),
+            entry(EntryMode::Symlink, "lib/main.go", 10),
             entry(EntryMode::Regular, "big/go.mod", 300 * 1024),
             entry(EntryMode::Regular, "Cargo.lock", 300 * 1024),
             TreeEntry {
                 mode: EntryMode::Regular,
                 oid: "1".repeat(40),
                 size: Some(5),
-                path: b"bad\xff/go.mod".to_vec(),
+                path: b"bad\xff\"\\\n/go.mod".to_vec(),
+            },
+            TreeEntry {
+                mode: EntryMode::Symlink,
+                oid: "2".repeat(40),
+                size: Some(5),
+                path: b"\xfe/Cargo.toml".to_vec(),
+            },
+            TreeEntry {
+                mode: EntryMode::Regular,
+                oid: "3".repeat(40),
+                size: Some(5),
+                path: b"bad\xff/main.go".to_vec(),
             },
         ];
         let parser = crate::gomod_cargo::GoCargoParser;
@@ -755,9 +850,29 @@ mod tests {
         let (sel, diags) = select(&entries, &parsers, &Limits::DEFAULT);
         let paths: Vec<_> = sel.iter().map(|s| s.path.as_str()).collect();
         assert_eq!(paths, ["go.mod", "Cargo.lock"]);
-        assert_eq!(diags.len(), 1);
-        assert_eq!(diags[0].code, DiagCode::SizeCap);
-        assert_eq!(diags[0].provenance.path, "big/go.mod");
+        let notes: Vec<_> = diags
+            .iter()
+            .map(|d| (d.provenance.path.as_str(), d.code))
+            .collect();
+        assert_eq!(
+            notes,
+            [
+                ("lib/go.mod", DiagCode::Symlink),
+                (r#"bad\377\"\\\012/go.mod"#, DiagCode::NotUtf8),
+                (r"\376/Cargo.toml", DiagCode::Symlink),
+                ("big/go.mod", DiagCode::SizeCap),
+            ]
+        );
+        assert!(diags.iter().all(|d| d.severity == Severity::Warn));
+
+        // A submodule is no file, whatever it is called.
+        let odd = TreeEntry {
+            path: b"\xff/go.mod".to_vec(),
+            ..entry(EntryMode::Gitlink, "", 0)
+        };
+        let named = [entry(EntryMode::Gitlink, "vendor/go.mod", 0), odd];
+        let (none, notes) = select(&named, &parsers, &Limits::DEFAULT);
+        assert!(none.is_empty() && notes.is_empty(), "{notes:?}");
 
         let mut with_link = entries.clone();
         with_link.push(TreeEntry {

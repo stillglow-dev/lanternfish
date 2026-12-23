@@ -131,6 +131,9 @@ struct Cx<'a> {
     out: ParseOutput,
     facts: HashMap<String, usize>,
     capped: HashSet<String>,
+    /// Every file that was handed in, and every symbolic link.
+    files: HashSet<&'a str>,
+    symlinks: &'a [String],
 }
 
 impl<'a> Cx<'a> {
@@ -140,6 +143,8 @@ impl<'a> Cx<'a> {
             out: ParseOutput::default(),
             facts: HashMap::new(),
             capped: HashSet::new(),
+            files: input.files.iter().map(|f| f.path.as_str()).collect(),
+            symlinks: input.symlinks,
         }
     }
 
@@ -346,6 +351,8 @@ fn join_rel(base_dir: &str, rel: &str) -> Option<String> {
 
 /// A line-oriented reader for `go.mod` and `go.work`.
 pub mod gomod {
+    use std::collections::HashMap;
+
     /// The directives that matter for the graph, from one file.
     #[derive(Debug, Default, Clone, PartialEq, Eq)]
     pub struct GoFile {
@@ -359,6 +366,8 @@ pub mod gomod {
         pub excludes: Vec<(String, String, u32)>,
         /// `use` lines (go.work): `(dir, line)`.
         pub uses: Vec<(String, u32)>,
+        /// `tool` lines: the package paths.
+        pub tools: Vec<String>,
         /// Malformed lines: `(line, message)`.
         pub errors: Vec<(u32, String)>,
     }
@@ -447,7 +456,63 @@ pub mod gomod {
             let last = u32::try_from(text.split('\n').count()).unwrap_or(u32::MAX);
             out.errors.push((last, "unterminated ( block".into()));
         }
+        declare_tools(&mut out);
         out
+    }
+
+    /// `go get -tool` marks the module of a tool `// indirect` although the
+    /// `tool` line declares it: such a requirement is a direct one. The
+    /// module of a package is the longest required path that it starts with.
+    fn declare_tools(out: &mut GoFile) {
+        if out.tools.is_empty() {
+            return;
+        }
+        // The required paths as a tree of their segments: a tool is looked
+        // up segment by segment, and no part of a path is read twice.
+        let mut next: HashMap<(usize, &str), usize> = HashMap::new();
+        let mut at: Vec<Option<usize>> = vec![None];
+        for (i, r) in out.requires.iter().enumerate() {
+            let mut node = 0usize;
+            for s in r.path.split('/') {
+                crate::work::step(s.len() + 1);
+                node = *next.entry((node, s)).or_insert_with(|| {
+                    at.push(None);
+                    at.len() - 1
+                });
+            }
+            if let Some(a) = at.get_mut(node) {
+                *a = Some(i);
+            }
+        }
+        let own = out.module.as_ref().map(|(m, _)| m.as_str());
+        let module_of = |tool: &str| -> Option<usize> {
+            // A package of the module itself needs no other one, unless a
+            // required module is nested in it.
+            let inside = |m: &&str| {
+                let rest = tool.strip_prefix(*m);
+                rest.is_some_and(|r| r.is_empty() || r.starts_with('/'))
+            };
+            let above = own.filter(inside).map_or(0, str::len);
+            let (mut node, mut len, mut found) = (0usize, 0usize, None);
+            for s in tool.split('/') {
+                crate::work::step(s.len() + 1);
+                let Some(&n) = next.get(&(node, s)) else {
+                    break;
+                };
+                node = n;
+                len += s.len() + 1;
+                if len - 1 > above {
+                    found = at.get(n).copied().flatten().or(found);
+                }
+            }
+            found
+        };
+        let found: Vec<usize> = out.tools.iter().filter_map(|t| module_of(t)).collect();
+        for i in found {
+            if let Some(r) = out.requires.get_mut(i) {
+                r.indirect = false;
+            }
+        }
     }
 
     fn directive(out: &mut GoFile, verb: &str, args: &[String], comment: Option<&str>, line: u32) {
@@ -502,7 +567,11 @@ pub mod gomod {
                     line,
                 });
             }
-            // go, toolchain, godebug, retract, tool, ignore, and anything newer.
+            "tool" => match args {
+                [p] => out.tools.push(p.clone()),
+                _ => bad(out),
+            },
+            // go, toolchain, godebug, retract, ignore, and anything newer.
             _ => {}
         }
     }
@@ -712,7 +781,12 @@ mod go {
                 cx.diag(
                     f,
                     None,
-                    Severity::Warn,
+                    // An empty one only keeps a folder out of the module
+                    // around it.
+                    match *parsed == GoFile::default() {
+                        true => Severity::Info,
+                        false => Severity::Warn,
+                    },
                     DiagCode::ParseError,
                     "go.mod has no module directive",
                 );
@@ -1462,7 +1536,27 @@ mod cargo {
                     "[package] has no literal name",
                 );
             }
+            let declares = || {
+                [
+                    "dependencies",
+                    "dev-dependencies",
+                    "build-dependencies",
+                    "target",
+                ]
+                .iter()
+                .any(|k| t.table(k).is_some())
+            };
             let module = if package.is_some() || workspace.is_some() {
+                // Cargo does not build such a workspace.
+                if package.is_none() && declares() {
+                    cx.diag(
+                        f,
+                        None,
+                        Severity::Warn,
+                        DiagCode::ParseError,
+                        "dependencies of a [workspace] without a [package]; not extracted",
+                    );
+                }
                 // A package cites its `name = "..."` line; a virtual
                 // workspace (no name) its `[workspace]` header.
                 let line = package
@@ -1480,6 +1574,15 @@ mod cargo {
                     provenance: f.at(line),
                 })
             } else {
+                if declares() {
+                    cx.diag(
+                        f,
+                        None,
+                        Severity::Warn,
+                        DiagCode::ParseError,
+                        "dependencies without a [package] or a [workspace]; not extracted",
+                    );
+                }
                 None
             };
             mans.push(Man {
@@ -1511,6 +1614,50 @@ mod cargo {
                 if let Some(parent) = mans[r].module {
                     cx.set_parent(child, parent);
                 }
+            }
+        }
+
+        // Members that have no manifest here: not in the tree, or a link.
+        let have: HashSet<&str> = cx
+            .files
+            .iter()
+            .filter(|p| basename(p) == "Cargo.toml")
+            .map(|p| dirname(p))
+            .collect();
+        let (roots, all): (Vec<_>, Vec<crate::members::Workspace<'_>>) = mans
+            .iter()
+            .filter_map(|man| Some((man, man.workspace?)))
+            .map(|(man, ws)| {
+                let members = str_list(Some(ws), "members");
+                let exclude = str_list(Some(ws), "exclude");
+                let line = ws.entry("members").map(|e| e.line);
+                (
+                    (man.file, line),
+                    crate::members::Workspace {
+                        dir: man.dir,
+                        members: crate::members::Members::new(
+                            members.iter().map(String::as_str),
+                            false,
+                        ),
+                        exclude: exclude
+                            .iter()
+                            .filter_map(|e| join_rel("", e))
+                            .filter(|e| !e.is_empty())
+                            .collect(),
+                    },
+                )
+            })
+            .unzip();
+        let notes = crate::members::notes(&all, cx.symlinks, &have, false);
+        for ((file, line), note) in roots.into_iter().zip(notes) {
+            if let Some(msg) = note {
+                cx.diag(
+                    file,
+                    line,
+                    Severity::Info,
+                    DiagCode::UnevaluatedExpression,
+                    msg,
+                );
             }
         }
 
@@ -3037,6 +3184,7 @@ mod tests {
             files,
             unread: &[],
             gitlinks: &[],
+            symlinks: &[],
             superproject_url: "",
             limits,
         })
@@ -3912,6 +4060,99 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         }
     }
 
+    /// An empty go.mod declares nothing; one without its module line does.
+    #[test]
+    fn a_go_mod_without_a_module_is_not_read_unless_it_is_empty() {
+        for (text, want) in [
+            ("", Severity::Info),
+            ("\n// nothing\n", Severity::Info),
+            ("require ex.org/a v1.0.0\n", Severity::Warn),
+        ] {
+            let out = run(&[file("go.mod", text)]);
+            let notes = out
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == DiagCode::ParseError);
+            let notes: Vec<Severity> = notes.map(|d| d.severity).collect();
+            assert_eq!(notes, [want], "{text:?}");
+        }
+    }
+
+    /// The module of a tool is the longest required path above it; a tool of
+    /// the module itself has none.
+    #[test]
+    fn a_tool_makes_its_requirement_direct() {
+        let direct = |tools: &str| -> Vec<String> {
+            let req = ["ex.org", "ex.org/t", "ex.org/t/v2", "ex.org/tool"]
+                .map(|p| format!("require {p} v1.0.0 // indirect\n"))
+                .concat();
+            let g = gomod::parse(&format!("module ex.org/app\n{req}{tools}"));
+            assert!(g.errors.is_empty(), "{:?}", g.errors);
+            let direct = g.requires.iter().filter(|r| !r.indirect);
+            direct.map(|r| r.path.clone()).collect()
+        };
+        assert!(direct("").is_empty());
+        assert_eq!(direct("tool ex.org/t/cmd/x\n"), ["ex.org/t"]);
+        assert_eq!(direct("tool ex.org/t/v2/x\n"), ["ex.org/t/v2"]);
+        assert_eq!(
+            direct("tool (\n\tex.org/tool\n\tex.org/t\n)\n"),
+            ["ex.org/t", "ex.org/tool"]
+        );
+        assert!(direct("tool ex.org/app/cmd/x\n").is_empty());
+        // Also when the module requires itself.
+        assert!(
+            direct("require ex.org/app v1.0.0 // indirect\ntool ex.org/app/cmd/x\n").is_empty()
+        );
+        assert_eq!(gomod::parse("tool a b\n").errors.len(), 1);
+    }
+
+    /// A module that is required and nested in the own one is a module of its
+    /// own; the longest required path is the module of a tool.
+    #[test]
+    fn a_tool_of_a_nested_module_is_found() {
+        let g = gomod::parse(
+            "module ex.org/app\nrequire ex.org/app/sub v1.0.0 // indirect\nrequire ex.org v1.0.0 // indirect\ntool ex.org/app/sub/x\ntool ex.org/apple\ntool ex.org/app\n",
+        );
+        let direct: Vec<bool> = g.requires.iter().map(|r| !r.indirect).collect();
+        assert_eq!(direct, [true, true]);
+        let g = gomod::parse(
+            "module ex.org/app\nrequire ex.org v1.0.0 // indirect\ntool ex.org/app/y\n",
+        );
+        assert!(g.requires[0].indirect);
+    }
+
+    /// One long path, or many: the work grows with the file.
+    #[test]
+    fn the_work_of_tools_grows_with_the_file() {
+        use crate::work::steps_of;
+        type Make = fn(usize) -> String;
+        let shapes: [(&str, Make); 3] = [
+            ("one long path", |n| {
+                format!("require a v1\ntool a{}\n", "/b".repeat(n))
+            }),
+            ("long paths of modules", |n| {
+                let p = "/b".repeat(n);
+                format!("require a{p} v1\ntool a{p}/c\n")
+            }),
+            ("many tools", |n| {
+                (0..n / 4)
+                    .map(|i| format!("require a/b{i} v1\ntool a/b{i}/c\n"))
+                    .collect()
+            }),
+        ];
+        for (what, make) in shapes {
+            let steps = |n: usize| {
+                let text = make(n);
+                steps_of(|| {
+                    gomod::parse(&text);
+                }) as usize
+            };
+            let (one, two) = (steps(20_000), steps(40_000));
+            assert!(two < one * 5 / 2 + 10, "{what}: {one} {two}");
+            assert!(two < 8 * make(40_000).len(), "{what}: {two}");
+        }
+    }
+
     #[test]
     fn join_rel_normalizes_and_refuses_escapes() {
         assert_eq!(join_rel("a/b", "../c").as_deref(), Some("a/c"));
@@ -4167,5 +4408,56 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         if let Ok(out) = std::env::var("LANTERNFISH_DEPS_T0_OUT") {
             std::fs::write(out, text).expect("write report");
         }
+    }
+
+    /// Cargo refuses it; what it declares is no less there.
+    #[test]
+    fn a_workspace_without_a_package_that_declares_is_noted() {
+        for (text, want) in [
+            ("[workspace]\nmembers = []\n", false),
+            (
+                "[workspace.dependencies]\na = \"1\"\n[patch.crates-io]\nb = {path = \"b\"}\n",
+                false,
+            ),
+            ("[workspace]\n[dependencies]\na = \"1\"\n", true),
+            (
+                "[package]\nname = \"p\"\n[workspace]\n[dependencies]\na = \"1\"\n",
+                false,
+            ),
+        ] {
+            let out = run(&[file("Cargo.toml", text)]);
+            let noted = out.diagnostics.iter().any(|d| d.severity == Severity::Warn);
+            assert_eq!(noted, want, "{text}: {:?}", out.diagnostics);
+        }
+    }
+
+    /// `exclude` keeps a link out of the members.
+    #[test]
+    fn an_excluded_link_is_no_member_of_a_cargo_workspace() {
+        let noted = |exclude: &str| {
+            let text = format!("[workspace]\nmembers = [\"c/*\"]\nexclude = [{exclude}]\n");
+            let snapshot = SnapshotId {
+                repo_id: "h/r".into(),
+                ref_name: "refs/heads/main".into(),
+                commit: "c".repeat(40),
+            };
+            let out = GoCargoParser.parse(&ParseInput {
+                snapshot: &snapshot,
+                files: &[file("Cargo.toml", &text)],
+                unread: &[],
+                gitlinks: &[],
+                symlinks: &["c/x".to_string()],
+                superproject_url: "",
+                limits: &Limits::DEFAULT,
+            });
+            let prefix = crate::model::not_in_full::PREFIX;
+            out.diagnostics
+                .iter()
+                .any(|d| d.message.starts_with(prefix))
+        };
+        assert!(noted(""));
+        assert!(noted("\"c/y\""));
+        assert!(!noted("\"c/x\""));
+        assert!(!noted("\"./c\""));
     }
 }

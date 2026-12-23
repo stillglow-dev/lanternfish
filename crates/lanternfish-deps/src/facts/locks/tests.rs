@@ -1328,6 +1328,7 @@ fn a_manifest_with_too_many_facts_is_not_read_in_full() {
             files: &files,
             unread: &[],
             gitlinks: &[],
+            symlinks: &[],
             superproject_url: "https://example.test/x.git",
             limits: &Limits {
                 max_facts_per_file: cap,

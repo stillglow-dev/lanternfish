@@ -68,7 +68,7 @@ use super::super::join::{
 use super::super::{LockModule, LockOccurrence, LockStart, StartKind, StartsReason, StartsState};
 use super::*;
 use crate::globs::{UsedUp, Work};
-use crate::js::{Spec, classify_spec, is_semver_range};
+use crate::js::{Spec, classify_spec, is_semver_range, npm_alias};
 use crate::model::{ModuleIdx, canonical_git_url};
 use crate::parser::{SourceFile, basename};
 
@@ -766,7 +766,10 @@ impl<'t> Text<'t> {
         tests::TEXTS_READ.with(|n| n.set(n.get() + 1));
         match classify_spec(spec.trim()) {
             Spec::Range(range) => Text::Range(Asks::of(range)),
-            Spec::Alias(name, range) => Text::Alias(name, Asks::of(range)),
+            Spec::Npm(_) => match npm_alias(spec) {
+                Some((name, range)) => Text::Alias(name, Asks::of(range)),
+                None => Text::Other,
+            },
             _ => Text::Other,
         }
     }
@@ -976,7 +979,10 @@ fn listed<'t>(
 fn moved<'t>(d: &Declared<'t>, e: &'t LockEntry, ranges: &mut Ranges<'t>) -> StartsState {
     let (name, range) = match classify_spec(d.spec.trim()) {
         Spec::Range(range) => (d.name, range),
-        Spec::Alias(name, range) => (name, range),
+        Spec::Npm(_) => match npm_alias(d.spec) {
+            Some(alias) => alias,
+            None => return STALE,
+        },
         // An address, and not the one that was locked.
         _ => return STALE,
     };
@@ -1025,7 +1031,10 @@ fn on_member<'t>(
     };
     let (name, range) = match classify_spec(d.spec.trim()) {
         Spec::Range(range) => (d.name, range),
-        Spec::Alias(name, range) => (name, range),
+        Spec::Npm(_) => match npm_alias(d.spec) {
+            Some(alias) => alias,
+            None => return is_new,
+        },
         _ => return is_new,
     };
     if name != own_name {
@@ -1120,7 +1129,10 @@ fn installed<'t>(
     let spec = d.spec.trim();
     let (name, range) = match classify_spec(spec) {
         Spec::Range(range) => (d.name, range),
-        Spec::Alias(name, range) => (name, range),
+        Spec::Npm(_) => match npm_alias(d.spec) {
+            Some(alias) => alias,
+            None => return NOT_COMPARED,
+        },
         Spec::Url(url) => return agrees(url == version),
         Spec::Path(_, path) => {
             return agrees(

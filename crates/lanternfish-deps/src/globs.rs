@@ -183,6 +183,31 @@ fn after_letter(text: &[u8], at: usize) -> usize {
     at + 1 + more.count()
 }
 
+/// Whether a glob names the folder `path`, for [`crate::members`]: that caps
+/// its globs and their length itself.
+pub(crate) fn names_path(glob: &str, path: &str) -> bool {
+    let (glob, path) = (Glob::new(glob), parts(path));
+    crate::work::step(glob.parts.len() * path.len());
+    glob.names(&path, &mut Work::new(usize::MAX)) != Ok(false)
+}
+
+/// Whether a glob can name something below the folder `path`: its first
+/// parts name that folder, and it has more.
+pub(crate) fn names_below(glob: &str, path: &str) -> bool {
+    let glob = Glob::new(glob);
+    let mut own = glob.parts.iter();
+    let mut work = Work::new(usize::MAX);
+    for name in parts(path) {
+        crate::work::step(1);
+        match own.next() {
+            Some(&"**") => return true,
+            Some(part) if part_matches(part, name, &mut work) != Ok(false) => {}
+            _ => return false,
+        }
+    }
+    own.next().is_some()
+}
+
 /// The globs of a `package.json` or a `pnpm-workspace.yaml`, in order. One
 /// with `!` takes back what those before it name.
 #[derive(Debug, Default)]
