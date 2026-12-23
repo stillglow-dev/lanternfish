@@ -1107,8 +1107,8 @@ fn a_budget_answer_the_cap_does_not_cut_has_no_cursor() {
         assert!(e["truncation_reason"].get("also").is_none(), "{v}");
         assert!(e.get("cursor").is_none(), "{v}");
         // A first page cut by `k` under a budget stop keeps D47's rule
-        // too: no cursor (raise k). Ranked only: canonical order stops on
-        // `k` first.
+        // too: no cursor (raise k); the second cut is named. Ranked only:
+        // canonical order stops on `k` first.
         if order == "canonical" {
             continue;
         }
@@ -1120,16 +1120,18 @@ fn a_budget_answer_the_cap_does_not_cut_has_no_cursor() {
         let e = ok(&v);
         assert_eq!(rows(e).len(), 2, "{v}");
         assert_eq!(e["truncation_reason"]["kind"], "budget", "{v}");
-        assert!(e["truncation_reason"].get("also").is_none(), "{v}");
+        assert_eq!(e["truncation_reason"]["also"], json!(["k_limit"]), "{v}");
         assert!(e.get("cursor").is_none(), "{v}");
+        assert!(v["text"].as_str().unwrap().contains("(budget + k_limit: "));
     }
 }
 
-/// The frozen arm `search_ranked1` (r1) and the web UI's calls answer as
-/// before: no `also`, no cursor, and under a cap smaller than one row no
-/// row (D44 item 2; the UI's view takes no new field).
+/// The frozen arm `search_ranked1` (r1) answers as before: no `also`, no
+/// cursor, and under a cap smaller than one row no row (D44 item 2). The
+/// web UI's calls page as before too; on an arm that is not frozen they
+/// name both cuts.
 #[test]
-fn the_frozen_arm_and_the_ui_answer_a_budget_cap_cut_as_before() {
+fn the_frozen_arm_and_the_ui_page_a_budget_cap_cut_as_before() {
     for (profile, want) in [
         (ProfileSetting::Strict, "strict"),
         (ProfileSetting::Auto, "open"),
@@ -1156,7 +1158,8 @@ fn the_frozen_arm_and_the_ui_answer_a_budget_cap_cut_as_before() {
             let v = call_as(&c, "alice", "search_code", &a, true);
             let e = ok(&v);
             assert_eq!(e["truncation_reason"]["kind"], "budget", "{v}");
-            assert!(e["truncation_reason"].get("also").is_none(), "{v}");
+            let named = (arm != Arm::SearchRanked1).then(|| json!(["cap"]));
+            assert_eq!(e["truncation_reason"].get("also"), named.as_ref(), "{v}");
             assert!(e.get("cursor").is_none(), "{v}");
             assert_eq!(rows(e).len(), 0, "{v}");
         }
@@ -1925,4 +1928,241 @@ fn d81_an_eval_byte_stop_pages_deterministically() {
         let (again, _) = follow_budget(&c, &a, whole);
         assert_eq!(again, got, "{a}: a second walk differs");
     }
+}
+
+// ---------------------------------------------------------------------
+// Every cut of an answer is named.
+
+fn also(e: &Value) -> Option<&Value> {
+    e["truncation_reason"].get("also")
+}
+
+/// `per_repo_limit`, `k` and the caps together, with no cursor to reach
+/// the rest (a live evaluation arm): each is named, in every mode.
+#[test]
+fn an_unpaged_answer_names_every_cut() {
+    let c = |response_bytes| {
+        core_with(
+            Arm::Search,
+            Budgets {
+                response_bytes,
+                ..Budgets::default()
+            },
+            vis(),
+            Arc::new(ManualClock::fixed()),
+            ProfileSetting::Strict,
+        )
+    };
+    let (roomy, tight) = (c(256 << 10), c(400));
+    for mode in ["matches", "files"] {
+        let a = |extra| with(&json!({"query": "needle", "mode": mode}), extra);
+        for (core, args, kind, want) in [
+            (&roomy, a(json!({"k": 3})), "k_limit", None),
+            (&tight, a(json!({"k": 100})), "cap", None),
+            (&tight, a(json!({"k": 3})), "cap", Some(json!(["k_limit"]))),
+            (
+                &roomy,
+                a(json!({"k": 100, "per_repo_limit": 1})),
+                "repo_cap",
+                None,
+            ),
+            (
+                &roomy,
+                a(json!({"k": 1, "per_repo_limit": 1})),
+                "k_limit",
+                Some(json!(["repo_cap"])),
+            ),
+        ] {
+            let v = call(core, "alice", &args);
+            let e = ok(&v);
+            assert_eq!(e["complete"], json!(false), "{v}");
+            assert_eq!(e["truncation_reason"]["kind"], kind, "{args}: {v}");
+            assert_eq!(also(e), want.as_ref(), "{args}: {v}");
+        }
+    }
+}
+
+/// A page that ends on the caps and has a cursor names the cap alone: the
+/// cursor reaches the rows after `k` as well, and clients take any `also`
+/// on such a page for a cut the cursor does not cover. `per_repo_limit`,
+/// which no cursor lifts, is still named.
+#[test]
+fn a_cap_page_with_a_cursor_does_not_name_k() {
+    let c = default_core(Budgets {
+        response_bytes: 900,
+        ..Budgets::default()
+    });
+    for ui in [false, true] {
+        for order in ["canonical", "rank"] {
+            let a = json!({"query": "needle", "k": 8, "order": order, "mode": "files"});
+            let v = call_as(&c, "alice", "search_code", &a, ui);
+            let e = ok(&v);
+            assert!(rows(e).len() < 8, "{v}");
+            assert!(e["cursor"].is_string(), "{v}");
+            assert_eq!(e["truncation_reason"]["kind"], "cap", "{v}");
+            assert_eq!(also(e), None, "{v}");
+            let v = call_as(
+                &c,
+                "alice",
+                "search_code",
+                &with(&a, json!({"per_repo_limit": 4})),
+                ui,
+            );
+            let e = ok(&v);
+            assert!(e["cursor"].is_string(), "{v}");
+            assert_eq!(e["truncation_reason"]["kind"], "cap", "{v}");
+            assert_eq!(also(e), Some(&json!(["repo_cap"])), "{v}");
+        }
+    }
+    // The text cap cuts the page the response cap does not.
+    let c = default_core(Budgets::default());
+    let a = json!({"query": "bulkterm", "k": 9});
+    let v = call(&c, "alice", &a);
+    let e = ok(&v);
+    assert!(rows(e).len() < 9 && e["cursor"].is_string(), "{v}");
+    assert_eq!(e["truncation_reason"]["kind"], "cap", "{v}");
+    assert_eq!(also(e), None, "{v}");
+    let v = call(
+        &c,
+        "alice",
+        &with(&a, json!({"per_repo_limit": 9, "k": 20})),
+    );
+    let e = ok(&v);
+    assert!(rows(e).len() < 9 && e["cursor"].is_string(), "{v}");
+    assert_eq!(also(e), Some(&json!(["repo_cap"])), "{v}");
+}
+
+/// Hidden equals absent with a budget cut and a `k` cut at once: after
+/// alice loses `h/acme/lib`, her answers are those of a server that never
+/// had it, at every budget and `k`, in both orders.
+#[test]
+fn two_cuts_at_once_say_nothing_of_a_hidden_repo() {
+    let f = fx();
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let without: Vec<RepoSpec> = specs()
+        .into_iter()
+        .filter(|(repo, ..)| *repo != "h/acme/lib")
+        .collect();
+    let m = make_corpus(&dir.path().join("mirrors"), "searchcur", without);
+    let absent = build_index(&m, &dir.path().join("idx"));
+    let (mut both, mut matters) = (0, 0);
+    for verify in [60u64, 200, 400, 800, 1600] {
+        let core = |snap: &Arc<dyn IndexSnapshot>, revoked: bool| {
+            let v = vis();
+            v.revoked.store(revoked, Ordering::SeqCst);
+            Core::with_config(
+                Arc::new(StaticSource::new(snap.clone())),
+                v,
+                Arc::new(ManualClock::fixed()),
+                CoreConfig {
+                    toolset: Toolset::new(Arm::Default, None).unwrap(),
+                    budgets: Budgets {
+                        verify_bytes_interactive: verify,
+                        ..Budgets::default()
+                    }
+                    .without_wall_time(),
+                    rank: RankConfig {
+                        profile: ProfileSetting::Strict,
+                        ..RankConfig::default()
+                    },
+                    ..Default::default()
+                },
+            )
+        };
+        let (hidden, gone, open) = (
+            core(&f.snap, true),
+            core(&absent, true),
+            core(&f.snap, false),
+        );
+        for order in ["canonical", "rank"] {
+            for k in 1..=8 {
+                let a = json!({"query": "needle", "k": k, "order": order, "refs": ["refs/**"]});
+                let answer = |c: &Core| {
+                    let mut e = ok(&call(c, "alice", &a)).clone();
+                    e["snapshot"] = json!("T");
+                    if e.get("cursor").is_some() {
+                        e["cursor"] = json!("C");
+                    }
+                    e
+                };
+                let e = answer(&hidden);
+                assert_eq!(e, answer(&gone), "verify {verify} {a}");
+                if e["truncation_reason"]["kind"] == "budget" && also(&e).is_some() {
+                    both += 1;
+                }
+                matters +=
+                    usize::from(answer(&open)["truncation_reason"] != e["truncation_reason"]);
+            }
+        }
+    }
+    assert!(both > 0, "no answer had both cuts");
+    assert!(matters > 0, "the hidden repository never mattered");
+}
+
+/// `search_code` on a frozen arm names `kind` alone whatever else cut it
+/// (D44 item 2).
+#[test]
+fn a_frozen_arm_names_one_cut() {
+    let c = budget_core(Arm::SearchRanked1, 5_000, ProfileSetting::Strict);
+    for (args, kind) in [
+        (
+            json!({"query": "bulkterm", "k": 2, "mode": "files"}),
+            "budget",
+        ),
+        (
+            json!({"query": "bulkterm", "k": 2, "mode": "files", "per_repo_limit": 3}),
+            "budget",
+        ),
+        (
+            json!({"query": "needle", "k": 1, "mode": "files", "per_repo_limit": 1}),
+            "k_limit",
+        ),
+    ] {
+        let v = call(&c, "alice", &args);
+        assert_eq!(ok(&v)["truncation_reason"]["kind"], kind, "{v}");
+        assert_eq!(also(ok(&v)), None, "{v}");
+    }
+}
+
+/// A later page whose earlier rows were revoked holds more rows than `k`
+/// though its run did not: under a budget stop that `k` cut is named too.
+#[test]
+fn a_later_page_cut_by_k_after_a_revocation_names_it() {
+    let mut both = 0;
+    for verify in (100..1500).step_by(25) {
+        let now = ManualClock::fixed().now();
+        let rules = |r: &'static [&'static str]| RefSetVisibility::from_rules([("alice", r)], now);
+        let v = Arc::new(Revocable {
+            revoked: AtomicBool::new(false),
+            all: rules(&["h/acme/*"]).unwrap(),
+            some: rules(&["h/acme/lib"]).unwrap(),
+        });
+        let c = core_with(
+            Arm::Default,
+            Budgets {
+                verify_bytes_interactive: verify,
+                ..Budgets::default()
+            },
+            v.clone(),
+            Arc::new(ManualClock::fixed()),
+            ProfileSetting::Strict,
+        );
+        // The run of page two may hold 2 + 2 rows; `h/acme/lib` has 4.
+        let mut a = json!({"query": "needle", "k": 2, "order": "canonical", "mode": "files"});
+        let first = call(&c, "alice", &a);
+        let Some(cur) = ok(&first)["cursor"].as_str() else {
+            continue;
+        };
+        a["cursor"] = json!(cur);
+        v.revoked.store(true, Ordering::SeqCst);
+        let second = call(&c, "alice", &a);
+        let e = ok(&second);
+        assert_eq!(e["before"], json!(0), "{second}");
+        if e["truncation_reason"]["kind"] == "budget" {
+            let more = also(e).is_some();
+            assert!(!more || rows(e).len() == 2, "{second}");
+            both += usize::from(more);
+        }
+    }
+    assert!(both > 0, "no page had both cuts");
 }

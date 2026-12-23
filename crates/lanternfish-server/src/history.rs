@@ -1168,6 +1168,13 @@ fn finish<T: Serialize>(
     env
 }
 
+/// Name what ended a page that `more` rows follow, next to a budget
+/// shortfall of the rows it holds.
+fn with_page_end(t: TruncationReason, more: bool, capped: bool) -> TruncationReason {
+    t.and(Truncation::Cap, more && capped)
+        .and(Truncation::KLimit, more && !capped)
+}
+
 // ---------------------------------------------------------------- blame
 
 /// `blame`: per line of `path` at the ref, the commit that last changed it.
@@ -1618,9 +1625,11 @@ fn serve_line_history(
         extra.push(e);
     }
     let scope = (rrepo.clone(), rname.clone());
-    Ok(finish(
-        ctx, scope, more, capped, unparsed, budget, extra, out,
-    ))
+    let mut env = finish(ctx, scope, more, capped, unparsed, budget, extra, out);
+    env.truncation_reason = env
+        .truncation_reason
+        .map(|t| with_page_end(t, more, capped));
+    Ok(env)
 }
 
 // ---------------------------------------------------------------- text
@@ -1962,5 +1971,27 @@ mod tests {
             "{t}"
         );
         assert_eq!(t.matches("more patch lines").count(), 1, "{t}");
+    }
+}
+
+#[cfg(test)]
+mod page_end_tests {
+    use super::*;
+
+    /// A line-history page can hold rows a budget left unchecked and end
+    /// on `k` or the caps as well: both are named, the last page's end is
+    /// not a cut.
+    #[test]
+    fn a_budget_page_names_what_ended_it() {
+        let end = |kind, more, capped| {
+            let t = with_page_end(TruncationReason::new(kind, "h"), more, capped);
+            (t.kind, t.also)
+        };
+        use Truncation::{Budget, Cap, KLimit};
+        assert_eq!(end(Budget, true, false), (Budget, vec![KLimit]));
+        assert_eq!(end(Budget, true, true), (Budget, vec![Cap]));
+        assert_eq!(end(Budget, false, false), (Budget, vec![]));
+        assert_eq!(end(KLimit, true, false), (KLimit, vec![]));
+        assert_eq!(end(Cap, true, true), (Cap, vec![]));
     }
 }

@@ -266,6 +266,7 @@ fn a_patch_over_the_line_bound_is_left_out_and_disclosed() {
                     vec![
                         ("lines.txt", format!("{many}old\n")),
                         ("a.txt", "A_OLD\n".into()),
+                        ("z.txt", "Z_OLD\n".into()),
                     ],
                 ),
                 (
@@ -273,6 +274,7 @@ fn a_patch_over_the_line_bound_is_left_out_and_disclosed() {
                     vec![
                         ("lines.txt", format!("{many}new\n")),
                         ("a.txt", "A_NEW\n".into()),
+                        ("z.txt", "Z_NEW\n".into()),
                     ],
                 ),
             ],
@@ -312,6 +314,17 @@ fn a_patch_over_the_line_bound_is_left_out_and_disclosed() {
             .contains("lines"),
         "{v}"
     );
+    // On a page that `k` ends, the patch left out is named next to `k`;
+    // the page before it has one cut.
+    let mut a = json!({"repo": "p/one", "base": "main", "head": "next", "patch": true, "k": 1});
+    for (path, also) in [("a.txt", None), ("lines.txt", Some(json!(["budget"])))] {
+        let v = call(&c, "compare_revisions", &a);
+        let e = ok(&v);
+        assert_eq!(e["results"]["changes"][0]["path"], json!(path), "{v}");
+        assert_eq!(e["truncation_reason"]["kind"], "k_limit", "{v}");
+        assert_eq!(e["truncation_reason"].get("also"), also.as_ref(), "{v}");
+        a["cursor"] = e["results"]["cursor"].clone();
+    }
 }
 
 /// Owner ruling (Stage 2): a "never index content" glob behaves exactly

@@ -3691,7 +3691,7 @@ fn read_commit_cut_message_and_identity_are_marked() {
     let blob = git(&["hash-object", "-w", "--stdin"], Some(b"one\n"), &[]);
     let tree = git(
         &["mktree"],
-        Some(format!("100644 blob {blob}\tf.txt\n").as_bytes()),
+        Some(format!("100644 blob {blob}\ta.txt\n100644 blob {blob}\tf.txt\n").as_bytes()),
         &[],
     );
     let long_name = "N".repeat(600);
@@ -3746,10 +3746,41 @@ fn read_commit_cut_message_and_identity_are_marked() {
     assert!(r["message"].as_str().unwrap().len() <= 64 << 10);
     assert_eq!(o["complete"], json!(false), "{v:.400}");
     assert_eq!(o["truncation_reason"]["kind"], json!("cap"));
+    assert!(o["truncation_reason"].get("also").is_none(), "{v:.400}");
     assert_eq!(
         o["truncation_reason"]["hint"],
         json!(lanternfish_server::history::MESSAGE_CUT_HINT)
     );
+    // A page that `k` ended says that the message was cut too.
+    let paged = call(
+        &core,
+        "bob",
+        "read_commit",
+        &json!({"repo": "fixtures/long", "commit": commit, "k": 1}),
+    );
+    let t = &ok(&paged)["truncation_reason"];
+    assert_eq!(t["kind"], json!("k_limit"), "{paged:.400}");
+    assert_eq!(t["also"], json!(["cap"]), "{paged:.400}");
+    // Error mode refuses every page of it: a cursor continues the changes,
+    // never the message.
+    let next = ok(&paged)["results"]["cursor"].as_str().unwrap();
+    for extra in [json!({"k": 1}), json!({"k": 1, "cursor": next}), json!({})] {
+        let mut a = json!({"repo": "fixtures/long", "commit": commit, "on_incomplete": "error"});
+        for (k, x) in extra.as_object().unwrap() {
+            a[k] = x.clone();
+        }
+        let v = call(&core, "bob", "read_commit", &a);
+        assert_eq!(err_code(&v), "incomplete", "{extra}: {v:.400}");
+        let e = &v["err"]["error"];
+        assert!(
+            e["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("incomplete: cap;"),
+            "{e}"
+        );
+        assert!(e["hint"].as_str().unwrap().contains("message"), "{e}");
+    }
     assert_eq!(r["author"]["cut"], json!(true));
     assert!(r["author"]["name"].as_str().unwrap().len() < long_name.len());
     assert!(r["committer"].get("cut").is_none());
@@ -4557,6 +4588,10 @@ fn two_repos() -> TwoRepos {
 
 impl TwoRepos {
     fn core(&self, wall: std::time::Duration) -> Core {
+        self.core_of(wall, Budgets::default().response_bytes)
+    }
+
+    fn core_of(&self, wall: std::time::Duration, response_bytes: usize) -> Core {
         Core::with_config(
             Arc::new(StaticSource::new(self.snap.clone())),
             Arc::new(rules()),
@@ -4566,6 +4601,7 @@ impl TwoRepos {
                 budgets: Budgets {
                     wall_batch: Some(wall),
                     wall_interactive: Some(wall),
+                    response_bytes,
                     ..Budgets::default()
                 },
                 history: HistoryConfig {
@@ -5503,4 +5539,172 @@ fn compare_and_contains_ignore_grafts_and_replace_refs() {
         }
         assert_eq!(shape(&rec.take()), want_spawns, "{v:?}: spawn sequences");
     }
+}
+
+/// A commit-search page that is short for a budget (a repository whose
+/// enumeration outlasted a page) and ends on `k`, or on the response size,
+/// names both cuts.
+#[test]
+fn a_budget_commit_search_page_names_what_ended_it() {
+    let t = two_repos();
+    t.mark("enum-slow", true);
+    for (k, response_bytes, end) in [(1, 256 << 10, "k_limit"), (200, 2048, "cap")] {
+        let core = t.core_of(std::time::Duration::from_secs(8), response_bytes);
+        let q = json!({"query":"type:commit","syntax":"zoekt","k":k});
+        let first = search_page(&core, &q, CancelToken::new());
+        // Page two reports the copy, never to be retried: a budget cut of
+        // its own on every later page.
+        let rest = rest_of_chain(&core, &q, &first, k);
+        let (last, paged) = rest[1..].split_last().unwrap();
+        assert!(!paged.is_empty());
+        for p in paged {
+            let t = &ok(p)["truncation_reason"];
+            assert!(!rows_of(p).is_empty(), "{p}");
+            assert_eq!(t["kind"], "budget", "{p}");
+            assert_eq!(t["also"], json!([end]), "{p}");
+        }
+        // The last page's end is no cut.
+        let t = &ok(last)["truncation_reason"];
+        assert_eq!(t["kind"], "budget", "{last}");
+        assert!(t.get("also").is_none(), "{last}");
+    }
+}
+
+/// The mirrors' diffs, each cut before its first entry: no commit's change
+/// can be checked (`not_checked`, a budget shortfall).
+#[derive(Debug, Default)]
+struct CutDiff(lanternfish_server::diff::MirrorDiff);
+
+impl lanternfish_server::diff::RevisionDiff for CutDiff {
+    fn diff(
+        &self,
+        _: &lanternfish_server::snapshot::RepoInfo,
+        _: &str,
+        _: &str,
+    ) -> anyhow::Result<Arc<lanternfish_server::diff::TreeDiff>> {
+        Ok(Arc::new(lanternfish_server::diff::TreeDiff {
+            entries: Vec::new(),
+            truncated: true,
+        }))
+    }
+
+    fn commit_tree(
+        &self,
+        repo: &lanternfish_server::snapshot::RepoInfo,
+        commit: &str,
+    ) -> anyhow::Result<String> {
+        self.0.commit_tree(repo, commit)
+    }
+
+    fn blob_sizes(
+        &self,
+        repo: &lanternfish_server::snapshot::RepoInfo,
+        oids: &[&str],
+    ) -> anyhow::Result<Vec<Option<u64>>> {
+        self.0.blob_sizes(repo, oids)
+    }
+
+    fn read_blobs(
+        &self,
+        repo: &lanternfish_server::snapshot::RepoInfo,
+        oids: &[&str],
+    ) -> anyhow::Result<Vec<Option<Vec<u8>>>> {
+        self.0.read_blobs(repo, oids)
+    }
+}
+
+/// A `line_history` page whose rows a budget left unchecked and that ends
+/// on `k`, or on the response size, names both cuts; the last page's end is
+/// not a cut.
+#[test]
+fn a_budget_line_history_page_names_what_ended_it() {
+    let b = built(Hidden::Base);
+    for (k, response_bytes, end) in [(1, 256 << 10, "k_limit"), (100, 600, "cap")] {
+        let core = Core::with_config(
+            Arc::new(StaticSource::new(b.snap.clone())),
+            Arc::new(rules()),
+            clock(),
+            CoreConfig {
+                toolset: Toolset::default().with_history(true).unwrap(),
+                diff: Some(Arc::new(CutDiff::default())),
+                budgets: Budgets {
+                    response_bytes,
+                    ..Budgets::default()
+                },
+                ..Default::default()
+            },
+        );
+        let args = json!({"repo": REPO, "ref": "v1", "path": "src/a.rs", "start_line": 1,
+            "end_line": 100, "k": k});
+        let all = pages(&core, "bob", "line_history", &args);
+        let (last, paged) = all.split_last().unwrap();
+        assert!(!paged.is_empty(), "{last}");
+        for p in paged {
+            let t = &ok(p)["truncation_reason"];
+            assert_eq!(t["kind"], "budget", "{p}");
+            assert_eq!(t["also"], json!([end]), "{p}");
+        }
+        let t = &ok(last)["truncation_reason"];
+        assert_eq!(t["kind"], "budget", "{last}");
+        assert!(t.get("also").is_none(), "{last}");
+    }
+}
+
+/// Naming the second cut never costs a commit-search page a row or its
+/// cursor. The least size that serves the page is that of the page without
+/// `also`, with the cursor's reserve; from there up the row and the cursor
+/// are there, and `also` is there exactly when the finished page has room.
+#[test]
+fn a_second_cut_never_costs_a_commit_search_page_its_row_or_cursor() {
+    const CURSOR_RESERVE: usize = 160;
+    let t = two_repos();
+    t.mark("enum-slow", true);
+    // U+FFFD in a query adds a `query_note` to every page.
+    let check = |query: &str| {
+        // Page three is the first with rows (page two reports the copy).
+        let third = |response_bytes: usize| {
+            let core = t.core_of(std::time::Duration::from_secs(8), response_bytes);
+            let mut q = json!({"query": query, "syntax": "zoekt", "k": 1});
+            for _ in 0..2 {
+                let p = search_page(&core, &q, CancelToken::new());
+                q["cursor"] = ok(&p)["cursor"].clone();
+                assert!(q["cursor"].is_string(), "{p}");
+            }
+            search_page(&core, &q, CancelToken::new())
+        };
+        let whole = third(256 << 10);
+        let mut e = ok(&whole).clone();
+        assert_eq!(rows_of(&whole).len(), 1, "{whole}");
+        assert_eq!(e["truncation_reason"]["also"], json!(["k_limit"]), "{e}");
+        assert_eq!(e.get("query_note").is_some(), query.contains('\u{fffd}'));
+        let named = e.to_string().len();
+        let also = e["truncation_reason"].as_object_mut().unwrap();
+        also.remove("also").unwrap();
+        e.as_object_mut().unwrap().remove("cursor").unwrap();
+        let least = e.to_string().len() + CURSOR_RESERVE;
+        // Each page waits out the slow copy twice: side by side.
+        let sizes = [least - 1, least, least + 9, least + 18, least + 19];
+        let pages: Vec<Value> = std::thread::scope(|s| {
+            let third = &third;
+            let runs: Vec<_> = sizes.iter().map(|n| s.spawn(move || third(*n))).collect();
+            runs.into_iter().map(|r| r.join().unwrap()).collect()
+        });
+        for (size, p) in sizes.into_iter().zip(&pages) {
+            let e = ok(p);
+            assert_eq!(e["complete"], false, "{size}: {p}");
+            let fits = size >= least;
+            assert_eq!(rows_of(p).len(), usize::from(fits), "{size}: {p}");
+            assert_eq!(e["cursor"].is_string(), fits, "{size}: {p}");
+            if fits {
+                assert!(e.to_string().len() <= size, "{size}: {p}");
+                assert_eq!(e["truncation_reason"]["kind"], "budget", "{size}: {p}");
+                let want = (named <= size).then(|| json!(["k_limit"]));
+                assert_eq!(e["truncation_reason"].get("also"), want.as_ref(), "{p}");
+            }
+        }
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| check("type:commit"));
+        s.spawn(|| check("type:commit -repo:\u{fffd}"));
+    });
 }
