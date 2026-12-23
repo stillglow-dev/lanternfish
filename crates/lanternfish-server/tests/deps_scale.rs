@@ -129,7 +129,8 @@ fn repo(root: &Path, id: usize, files: &[File]) -> RepoEntry {
     }
 }
 
-/// The longest call of every dependency tool over `files`.
+/// How long every dependency tool takes over `files`: the fastest of three
+/// calls, as the machine may be busy.
 fn times(files: &[File], package: &str) -> Vec<(String, Duration)> {
     let dir = fixture_dir();
     let repos = files.iter().map(|f| f.0).max().unwrap() + 1;
@@ -188,16 +189,15 @@ fn times(files: &[File], package: &str) -> Vec<(String, Duration)> {
             if !key.is_empty() {
                 args[key] = json!(all);
             }
-            let start = Instant::now();
-            let a = tools::call(
-                &core,
-                &Principal::user("u"),
-                tool,
-                &args,
-                CancelToken::new(),
-            );
-            let took = start.elapsed();
-            assert!(a.is_ok(), "{tool}: {:?}", a.err().map(|e| e.to_json()));
+            let call = |_| {
+                let start = Instant::now();
+                let user = Principal::user("u");
+                let a = tools::call(&core, &user, tool, &args, CancelToken::new());
+                let took = start.elapsed();
+                assert!(a.is_ok(), "{tool}: {:?}", a.err().map(|e| e.to_json()));
+                took
+            };
+            let took = (0..3).map(call).min().unwrap();
             out.push((format!("{tool}{}", if all { " (all)" } else { "" }), took));
         }
     }

@@ -1325,6 +1325,30 @@ mod tests {
         }
     }
 
+    /// Each parent elsewhere counts twice towards the cap: its name, and the
+    /// module that publishes it. A chain over the cap counts as one that hands
+    /// something down, for the POMs that are that far below its end.
+    #[test]
+    fn a_chain_over_the_cap_is_said() {
+        for (parents, want) in [(MAX_PARENTS / 2, 0), (MAX_PARENTS / 2 + 1, 1)] {
+            let up = |i: usize| (i < parents).then(|| format!("m{}", i + 1));
+            let poms: Vec<(String, String)> = (0..=parents)
+                .map(|i| {
+                    let text = pom(&format!("m{i}"), up(i).as_deref());
+                    (format!("m{i}/pom.xml"), text)
+                })
+                .collect();
+            let of = |repo: usize| {
+                let mine = poms.iter().skip(repo).step_by(2);
+                mine.map(|(p, t)| (p.as_str(), t.as_str())).collect()
+            };
+            let main = "refs/heads/main";
+            let conn = graph(&[("h/a", main, of(0)), ("h/b", main, of(1))]);
+            let (unseen, inherited) = found(&conn, &Visible::All);
+            assert_eq!((unseen.len(), inherited.len()), (0, want), "{parents}");
+        }
+    }
+
     /// A parent that only a ref has which the caller does not see is one that
     /// is nowhere, also when the caller sees another ref of its repository.
     #[test]
