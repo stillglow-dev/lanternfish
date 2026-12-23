@@ -28,7 +28,7 @@ use lanternfish_server::clock::{Clock, ManualClock};
 use lanternfish_server::core::{Core, CoreConfig};
 use lanternfish_server::principal::Principal;
 use lanternfish_server::snapshot::{IndexSnapshot, SpikeSnapshot, StaticSource};
-use lanternfish_server::toolset::{Arm, Toolset};
+use lanternfish_server::toolset::{ARMS, Arm, Toolset};
 use lanternfish_server::visibility::RefSetVisibility;
 use lanternfish_server::{tools, zoekt_api};
 use serde_json::{Value, json};
@@ -165,11 +165,8 @@ fn more() -> &'static Fx {
 }
 
 /// `h/moved`: `caf\xe9.txt`, then renamed to `new.txt` with one line
-/// changed. Written by `git fast-import`: not every file system can hold
-/// the first name.
+/// changed.
 fn moved(root: &Path) -> RepoEntry {
-    let mirror = root.join("moved.git");
-    corpus::git(root, &["init", "-q", "--bare", "moved.git"]);
     let body = |second: &str| format!("one\n{second}\nthree\nfour\nfive\nsix\n");
     let who = "committer t <t@example.test> 1767225600 +0000\ndata 1\nc\n";
     let file = |name: &str, b: &str| format!("M 100644 inline {name}\ndata {}\n{b}\n", b.len());
@@ -179,7 +176,16 @@ fn moved(root: &Path) -> RepoEntry {
         file("\"caf\\351.txt\"", &body("two")),
         file("new.txt", &body("2")),
     );
-    let path = root.join("moved.import");
+    imported(root, "moved", &["main"], &script)
+}
+
+/// `h/<name>` with the given branches, written by `git fast-import`: it can
+/// name any author, and any path (not every file system can hold them all).
+fn imported(root: &Path, name: &str, branches: &[&str], script: &str) -> RepoEntry {
+    let dir = format!("{name}.git");
+    let mirror = root.join(&dir);
+    corpus::git(root, &["init", "-q", "--bare", &dir]);
+    let path = root.join(format!("{name}.import"));
     std::fs::write(&path, script).unwrap();
     let ok = Command::new("git")
         .current_dir(&mirror)
@@ -190,18 +196,77 @@ fn moved(root: &Path) -> RepoEntry {
     assert!(ok.success());
     corpus::git(&mirror, &["symbolic-ref", "HEAD", "refs/heads/main"]);
     RepoEntry {
-        repo_id: "h/moved".into(),
+        repo_id: format!("h/{name}"),
         host: "h".into(),
-        clone_url: "https://h.invalid/moved.git".into(),
+        clone_url: format!("https://h.invalid/{name}.git"),
         hash_algo: HashAlgo::default(),
         default_branch: "refs/heads/main".into(),
-        refs: vec![RefEntry {
-            commit: corpus::git(&mirror, &["rev-parse", "refs/heads/main"]),
-            root_tree: corpus::git(&mirror, &["rev-parse", "refs/heads/main^{tree}"]),
-            name: "refs/heads/main".into(),
-        }],
+        refs: branches
+            .iter()
+            .map(|b| RefEntry {
+                commit: corpus::git(&mirror, &["rev-parse", &format!("refs/heads/{b}")]),
+                root_tree: corpus::git(
+                    &mirror,
+                    &["rev-parse", &format!("refs/heads/{b}^{{tree}}")],
+                ),
+                name: format!("refs/heads/{b}"),
+            })
+            .collect(),
         mirror_path: mirror,
     }
+}
+
+const HELD: &str = "h/held";
+/// The author of every commit of [`HELD`], and what its paths hold.
+const AUTHOR: &str = "D\u{FFFD}";
+
+/// `h/held`, whose paths, text and authors hold the character U+FFFD
+/// itself, so a query that holds it finds rows.
+fn held() -> &'static Fx {
+    static F: OnceLock<Fx> = OnceLock::new();
+    F.get_or_init(|| {
+        let dir = web::dirs::static_tempdir();
+        let root = dir.path().join("mirrors");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut m = make_corpus_bytes(&root, "held", Vec::new());
+        m.repos.push(held_repo(&root));
+        m.validate().unwrap();
+        fixture(dir, m)
+    })
+}
+
+/// Six commits on `main`; `old` is the first.
+fn held_repo(root: &Path) -> RepoEntry {
+    let mut script = String::new();
+    for n in 1..=6 {
+        let from = if n == 1 {
+            String::new()
+        } else {
+            format!("from :{}\n", n - 1)
+        };
+        let who = format!("{AUTHOR} <d@example.test> {} +0000", 1_767_225_600 + n);
+        script += &format!(
+            "commit refs/heads/main\nmark :{n}\nauthor {who}\ncommitter {who}\ndata 1\nc\n{from}"
+        );
+        let mut file = |path: &str, body: &str| {
+            script += &format!("M 100644 inline {path}\ndata {}\n{body}\n", body.len());
+        };
+        file("n.txt", &format!("{n}\n"));
+        if n == 1 {
+            let dep = "<groupId>org.example</groupId><artifactId>gadget</artifactId>";
+            let pom = format!(
+                "<project><modelVersion>4.0.0</modelVersion><groupId>org.example</groupId>\
+                 <artifactId>held</artifactId><version>1</version><dependencies><dependency>\
+                 {dep}<version>1.0</version></dependency></dependencies></project>\n"
+            );
+            file("pom.xml", &pom);
+        } else if n == 2 {
+            file("d\u{FFFD}/a\u{FFFD}.txt", REAL);
+            file("d\u{FFFD}/b\u{FFFD}.txt", REAL);
+        }
+    }
+    script += "reset refs/heads/old\nfrom :1\n\ndone\n";
+    imported(root, "held", &["main", "old"], &script)
 }
 
 fn core_of(f: &Fx, visible: &[&str], toolset: Toolset, budgets: Budgets) -> Core {
@@ -789,4 +854,103 @@ fn a_name_in_a_cut_altered_line_is_not_marked() {
     assert!(t.contains("func Q"), "{t}");
     assert!(!t.contains("Q int"), "{t}");
     assert_eq!(t.matches("<mark>").count(), 0, "{t}");
+}
+
+/// Each tool of a frozen set, a call with U+FFFD in every argument that is
+/// free text, and whether its answer has the note.
+fn frozen_calls() -> Vec<(&'static str, Value, bool)> {
+    let coordinate = "maven:org.example:gadg\u{FFFD}";
+    let path = "d\u{FFFD}/a\u{FFFD}.txt";
+    let query = json!({"query": "\u{FFFD}", "scope": {"path": "d\u{FFFD}/**"}});
+    vec![
+        ("search_code", query.clone(), true),
+        ("explain_query", query, true),
+        ("glob", json!({"pattern": "d\u{FFFD}/*"}), false),
+        (
+            "list_tree",
+            json!({"repo": HELD, "path": "d\u{FFFD}"}),
+            false,
+        ),
+        ("read_file", json!({"repo": HELD, "path": path}), false),
+        (
+            "list_refs",
+            json!({"repo": HELD, "glob": "refs/heads/\u{FFFD}*"}),
+            false,
+        ),
+        (
+            "compare_revisions",
+            json!({"repo": HELD, "base": "old", "head": "main", "path_glob": "d\u{FFFD}/*"}),
+            false,
+        ),
+        (
+            "where_else",
+            json!({"target": {"snippet": "real \u{FFFD} REALMARK"}}),
+            true,
+        ),
+        (
+            "lf_deps_dependents",
+            json!({"coordinate": coordinate}),
+            false,
+        ),
+        ("lf_deps_dependencies", json!({"repo": HELD}), false),
+        ("lf_deps_publishes", json!({"repo": HELD}), false),
+        ("lf_deps_resolve", json!({"coordinate": coordinate}), false),
+        ("lf_deps_impact", json!({"repo": HELD}), false),
+        (
+            "lf_deps_build_facts",
+            json!({"repo": HELD, "coordinate": coordinate, "module": "\u{FFFD}"}),
+            false,
+        ),
+        (
+            "lf_deps_resolved_versions",
+            json!({"coordinate": coordinate}),
+            false,
+        ),
+        (
+            "verify_claims",
+            json!({"claims": [{"kind": "contains", "repo": HELD, "subject": {"query": "\u{FFFD}"}}]}),
+            true,
+        ),
+        (
+            "search_sets",
+            json!({"terms": {"a": {"query": "\u{FFFD}"}}, "expr": "a"}),
+            true,
+        ),
+    ]
+}
+
+/// The keys of every answer of a frozen set to [`frozen_calls`].
+const FROZEN_KEYS: &str = "complete exact_topk generation index_lag_s order perm_as_of \
+    perm_source perm_staleness_s results skipped snapshot truncation_reason";
+
+/// A frozen set reproduces old answers, so a note added later stays out of
+/// them. The notes listed in [`frozen_calls`] were there before.
+#[test]
+fn a_frozen_set_gets_no_new_note() {
+    let graph = corpus::build_graph(&held().m, &held()._dir.path().join("frozen.db"));
+    let calls = frozen_calls();
+    let mut wrong = Vec::new();
+    for arm in ARMS.into_iter().filter(|a| a.is_frozen()) {
+        let db = lanternfish_server::deps::DepsDb::open(&graph).unwrap();
+        let toolset = Toolset::new(arm, arm.has_deps().then_some(db)).unwrap();
+        let names = toolset.names();
+        let c = core_of(held(), &["h/*"], toolset, Budgets::default());
+        for name in names {
+            let (_, args, note) = calls
+                .iter()
+                .find(|(n, ..)| *n == name)
+                .unwrap_or_else(|| panic!("{arm} serves {name}: add a call for it"));
+            let (v, _) = call(&c, name, args.clone());
+            let mut want: Vec<&str> = FROZEN_KEYS.split(' ').collect();
+            want.extend(note.then_some("query_note"));
+            want.extend((arm == Arm::SearchRanked1 && name == "search_code").then_some("rank"));
+            want.sort_unstable();
+            let mut got: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+            got.sort_unstable();
+            if got != want {
+                wrong.push(format!("{arm} {name}: {got:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
