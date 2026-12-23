@@ -52,7 +52,7 @@ pub(in crate::jvm) const MAX_FOLLOWED: usize = 4096;
 
 /// Most filters of cross-project blocks that are compared with every
 /// project. A plugin behind a later one counts for all of them.
-const MAX_FILTERS: usize = 64;
+pub(in crate::jvm) const MAX_FILTERS: usize = 64;
 
 /// The folders of `dirs` and all above them. Each is looked at once.
 fn all_ups<'d>(dirs: impl Iterator<Item = &'d str>) -> HashSet<&'d str> {
@@ -546,6 +546,9 @@ impl Gradle<'_> {
         for (root, &s) in &self.settings {
             if let Some((line, msg)) = links.adds(s) {
                 found.notes.push((s, line, msg));
+            }
+            if let Some(line) = self.settings_facts(root).and_then(|f| f.build_file) {
+                found.notes.push((s, Some(line), not_in_full::BUILD_FILE));
             }
             if let Some(line) = self.linked_project(root, &linked) {
                 found.notes.push((s, Some(line), not_in_full::LINK));

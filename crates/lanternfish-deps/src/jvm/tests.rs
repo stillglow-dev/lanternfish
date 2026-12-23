@@ -3350,7 +3350,7 @@ fn the_work_of_linking_a_build_grows_with_it() {
     fn own<const N: usize>(f: [(&str, String); N]) -> Vec<(String, String)> {
         f.into_iter().map(|(p, t)| (p.to_string(), t)).collect()
     }
-    let shapes: [(&str, Make); 10] = [
+    let shapes: [(&str, Make); 12] = [
         ("a chain of applied scripts", |n| {
             let link = |i: usize| {
                 (
@@ -3463,6 +3463,22 @@ fn the_work_of_linking_a_build_grows_with_it() {
                 })
                 .collect();
             f.extend((0..n).map(|i| (format!("p{i}/build.gradle"), "apply plugin: 'c0'\n".into())));
+            (f, vec![])
+        }),
+        ("blocks for every project in the root script", |n| {
+            let all: String = (0..n)
+                .map(|i| format!("project(':p{i}') {{ dependencies {{ api 'g:a:1' }} }}\n"))
+                .collect();
+            let mut f = own([("build.gradle", all)]);
+            f.extend((0..n).map(|i| (format!("p{i}/build.gradle"), String::new())));
+            (f, vec![])
+        }),
+        ("plugins without a name", |n| {
+            let all: String = (0..n)
+                .map(|i| format!("x{i} {{ id = \"$g.x{i}\"; implementationClass = 'C{i}' }}\n"))
+                .collect();
+            let mut f = own([("buildSrc/build.gradle", all)]);
+            f.extend((0..n).map(|i| (format!("p{i}/build.gradle"), "plugins { id 'x' }\n".into())));
             (f, vec![])
         }),
         ("filters over every project", |n| {
@@ -4018,4 +4034,388 @@ fn a_catalog_that_settings_name_is_read() {
     // One that is not in the repository.
     assert_eq!(named("\"org.ex:catalog:1\"").1, 1);
     assert_eq!(named("files(\"gradle/gone.versions.toml\")").1, 1);
+}
+
+/// The packages of the project in the folder `dir`, and whether anything is
+/// noted for it.
+fn read_for(files: &[(&str, &str)], dir: &str) -> (Vec<String>, bool) {
+    let owned: Vec<(String, String)> = files
+        .iter()
+        .map(|(p, t)| ((*p).to_string(), (*t).to_string()))
+        .collect();
+    let out = parse_all(&owned, &[]);
+    let of = |d: &&Dependency| out.modules[d.module.0 as usize].path == dir;
+    let rows = out.dependencies.iter().filter(of);
+    let rows = rows.map(|d| d.coordinate.name.clone()).collect();
+    let script = format!("{dir}/build.gradle");
+    let script = script.trim_start_matches('/');
+    let noted = open_notes(files).iter().any(|n| n.starts_with(script));
+    (rows, noted)
+}
+
+/// A filter that takes a project out counts, up to the number of filters and
+/// the length of one that are looked at. After that it takes none out.
+#[test]
+fn filters_over_the_cap_take_no_project_out() {
+    let class = "class Adds { void apply(p) { p.dependencies.add('api', 'g:a:1') } }\n";
+    let run = |script: &str| {
+        let f = [
+            ("settings.gradle", ""),
+            ("build.gradle", script),
+            ("a/build.gradle", ""),
+            ("buildSrc/src/main/groovy/Adds.groovy", class),
+        ];
+        read_for(&f, "a")
+    };
+    let one = "configure(subprojects.filter { it.name != 'a' }) { apply plugin: 'my.adds' }\n";
+    let max = super::gradle::MAX_FILTERS;
+    assert!(!run(&one.repeat(max)).1);
+    assert!(run(&one.repeat(max + 1)).1);
+
+    let filter = |more: usize| {
+        let more = " && it.path != ':x'".repeat(more);
+        run(&format!(
+            "configure(subprojects.filter {{ it.name != 'a'{more} || true }}) {{ dependencies {{ api 'g:a:1' }} }}\n"
+        ))
+        .0
+    };
+    let and = "configure(subprojects.filter { it.name != 'a' }) { dependencies { api 'g:a:1' } }\n";
+    assert!(run(and).0.is_empty());
+    // The `||` is seen, and then it is behind the cap.
+    for more in [0, 10, 100] {
+        assert_eq!(filter(more), ["g:a"], "{more}");
+    }
+}
+
+/// Convention scripts that apply each other are read up to a depth, and then
+/// noted.
+#[test]
+fn a_chain_of_convention_scripts_is_read_or_noted() {
+    let run = |n: usize| {
+        let mut f: Vec<(String, String)> = (0..n)
+            .map(|i| {
+                (
+                    format!("buildSrc/src/main/groovy/c{i}.gradle"),
+                    format!("apply plugin: 'c{}'\n", i + 1),
+                )
+            })
+            .collect();
+        f.push((
+            format!("buildSrc/src/main/groovy/c{n}.gradle"),
+            "dependencies { api 'g:a:1' }\n".into(),
+        ));
+        f.push(("build.gradle".into(), "apply plugin: 'c0'\n".into()));
+        let f: Vec<(&str, &str)> = f.iter().map(|(p, t)| (p.as_str(), t.as_str())).collect();
+        read_for(&f, "")
+    };
+    let max = Limits::DEFAULT.max_indirection;
+    assert_eq!(run(max), (vec!["g:a".to_string()], false));
+    for n in [max + 1, max + 2, 3 * max] {
+        assert_eq!(run(n), (vec![], true), "{n}");
+    }
+}
+
+/// `subprojects` of a build with one project here: what it declares is not
+/// dropped for want of another.
+#[test]
+fn what_is_for_subprojects_stays_when_there_are_none() {
+    let rows = (
+        "buildSrc/src/main/groovy/rows.gradle",
+        "dependencies { api 'g:a:1' }\n",
+    );
+    let root = ("build.gradle", "subprojects { apply plugin: 'rows' }\n");
+    let left = vec!["g:a".to_string()];
+    assert_eq!(read_for(&[root, rows], "").0, left);
+    let both = [root, rows, ("a/build.gradle", "")];
+    assert!(read_for(&both, "").0.is_empty());
+    assert_eq!(read_for(&both, "a").0, left);
+}
+
+/// Length and depth hide nothing: a long condition, blocks deeper than are
+/// read, and notations in each other.
+#[test]
+fn a_declaration_behind_a_cap_is_noted() {
+    let long = format!("if (x{}) implementation('g:a:1')", " && x".repeat(400));
+    let long = format!("dependencies {{\n    {long}\n}}\n");
+    assert!(noted("build.gradle", &long, &[]));
+    let deep = |n: usize| {
+        let (open, close) = ("x {\n".repeat(n), "}\n".repeat(n));
+        let s = format!("{open}dependencies {{\n    api 'g:a:1'\n}}\n{close}");
+        read_for(&[("build.gradle", &s)], "")
+    };
+    assert_eq!(deep(10), (vec!["g:a".to_string()], false));
+    assert_eq!(deep(4 * Limits::DEFAULT.max_nesting), (vec![], true));
+    let nested = |n: usize| {
+        let (open, close) = ("platform(".repeat(n), ")".repeat(n));
+        let s = format!("dependencies {{\n    api({open}'g:a:1'{close})\n}}\n");
+        read_for(&[("build.gradle", &s)], "")
+    };
+    assert_eq!(nested(3), (vec!["g:a".to_string()], false));
+    assert_eq!(nested(100), (vec![], true));
+}
+
+/// A notation that gives no row says so, or has one without a usable name.
+#[test]
+fn a_notation_without_a_row_is_noted() {
+    let run = |s: &str| {
+        let script = format!("dependencies {{\n    {s}\n}}\n");
+        let f = [
+            ("build.gradle.kts", script.as_str()),
+            (
+                "gradle/libs.versions.toml",
+                "[libraries]\na = \"g:a:1\"\n[bundles]\nb = [\"a\", \"gone\"]\n[plugins]\nx = \"org.x:1\"\n",
+            ),
+        ];
+        let owned: Vec<(String, String)> = f
+            .iter()
+            .map(|(p, t)| (p.to_string(), t.to_string()))
+            .collect();
+        let open = parse_all(&owned, &[])
+            .dependencies
+            .iter()
+            .any(|d| matches!(d.target, Resolution::Unresolved { .. }));
+        open || !open_notes(&f).is_empty()
+    };
+    for s in [
+        "implementation(npm(\"left\", \"1\"))",
+        "implementation(dependencyNotation = \"g:a:1\")",
+        "implementation(libs.bundles.b)",
+        "implementation(libs.plugins.gone)",
+        "implementation(libs.versions.a)",
+        "implementation(platform())",
+        "implementation({ make() })",
+    ] {
+        assert!(run(s), "{s}");
+    }
+    for s in [
+        "implementation(libs.a)",
+        "implementation(files(\"a.jar\"))",
+        "implementation(libs.plugins.x)",
+        "implementation(libs.plugins.x.markerCoordinates)",
+    ] {
+        assert!(!run(s), "{s}");
+    }
+}
+
+/// A name in a `dependencies` block is read with its own last value.
+#[test]
+fn a_notation_by_name_is_the_last_one_given() {
+    let run = |second: &str| {
+        let s = format!(
+            "dependencies {{\n    val bom = platform(\"g:a:1\")\n    api(bom)\n}}\ndependencies {{\n    val bom = {second}\n    api(bom)\n}}\n"
+        );
+        let (mut rows, _) = read_for(&[("build.gradle.kts", &s)], "");
+        rows.sort();
+        rows
+    };
+    assert_eq!(run("platform(\"g:b:1\")"), ["g:a", "g:b"]);
+    assert_eq!(run("other"), ["bom", "g:a"]);
+}
+
+/// A note that something is missing is kept although the file has more notes
+/// than are kept.
+#[test]
+fn a_file_with_many_notes_keeps_the_one_that_counts() {
+    // Two notes for each row.
+    let odd: String = (0..30)
+        .map(|i| format!("    odd{i} \"g:a:$v\"\n"))
+        .collect();
+    let script = format!("dependencies {{\n{odd}    implementation npm('x', '1')\n}}\n");
+    let file = SourceFile {
+        path: "build.gradle".into(),
+        blob_oid: "a".repeat(40),
+        kind: crate::parser::FileKind::Manifest,
+        bytes: script.into_bytes(),
+    };
+    let snapshot = crate::model::SnapshotId {
+        repo_id: "h/r".into(),
+        ref_name: "refs/heads/main".into(),
+        commit: "c".repeat(40),
+    };
+    let kept = |max: usize| {
+        let out = JvmParser.parse(&ParseInput {
+            snapshot: &snapshot,
+            files: std::slice::from_ref(&file),
+            gitlinks: &[],
+            symlinks: &[],
+            superproject_url: "",
+            limits: &Limits {
+                max_facts_per_file: max,
+                ..Limits::DEFAULT
+            },
+        });
+        let open = |d: &&Diagnostic| d.message.starts_with(crate::model::not_in_full::PREFIX);
+        out.diagnostics.iter().filter(open).count()
+    };
+    assert_eq!(kept(1000), 1);
+    assert_eq!(kept(40), 1);
+}
+
+/// A plugin whose id is put together can have any id. Its class counts for
+/// every id that nothing explains, also when another script gives the class a
+/// plain id; without a class that was read, every such id is noted.
+#[test]
+fn a_plugin_without_a_plain_id_can_be_any() {
+    let class = (
+        "buildSrc/src/main/kotlin/P.kt",
+        "class P : Plugin<Project> { fun x(p: Project) { p.dependencies.add(\"api\", \"g:a:1\") } }\n",
+    );
+    let block = |id: &str| format!("x {{ id = {id}; implementationClass = 'P' }}\n");
+    let run = |plugins: &str, uses: &str, class: Option<(&str, &str)>| {
+        let made = format!("gradlePlugin {{ plugins {{\n{plugins}}} }}\n");
+        let mut f = vec![("build.gradle", uses), ("buildSrc/build.gradle", &made)];
+        f.extend(class);
+        open_notes(&f).len()
+    };
+    let (plain, computed) = (block("'my.x'"), block("\"$group.x\""));
+    let both = format!("{plain}{computed}");
+    let other = "plugins { id 'org.ex.other' }\n";
+    let java = "plugins { id 'java' }\n";
+    assert_eq!(run(&plain, other, Some(class)), 0);
+    assert_eq!(run(&computed, other, Some(class)), 1);
+    assert_eq!(run(&both, other, Some(class)), 1);
+    assert_eq!(run(&computed, other, None), 1);
+    assert_eq!(run(&plain, other, None), 0);
+    assert_eq!(run(&both, java, Some(class)), 0);
+    // An id that is given later, elsewhere.
+    let later = "}\nplugins.named('x') { id = 'my.y' }\n x {";
+    let uses = "plugins { id 'my.y' }\n";
+    assert_eq!(run(&format!("{plain}{later}\n}}"), uses, Some(class)), 1);
+    // A person of a POM is no plugin.
+    let person = "}}\npublishing { pom { developer { id = name } } }\nx { y {\n";
+    assert_eq!(run(person, other, None), 0);
+}
+
+/// What the rule looks for beyond the forms in [`super::forms`]: each of
+/// these is noted for a reason of its own.
+#[test]
+fn code_that_may_add_a_dependency_is_noted() {
+    for s in [
+        // A function of the script with the name of a declaration.
+        "def lib(n) { other n }\ndependencies {\n    lib 'g:a:1'\n}\n",
+        "ext.lib = { n -> other n }\ndependencies {\n    lib 'g:a:1'\n}\n",
+        // Brackets or quotes without a partner.
+        "dependencies {\n    api 'g:a:1'\n}\n)\n",
+        "dependencies {\n    api 'g:a:1\n}\n",
+        "x(\ndependencies {\n    api 'g:a:1'\n}\n",
+        // By reference, by a computed name, and by functions elsewhere.
+        "libs.each(this.&implementation)\n",
+        "h.\"$name\"('g:a:1')\n",
+        "h.\"$name\" 'g:a:1'\n",
+        "addTo(\"api\", x)\nh.add(name, x)\n",
+        "addAll('org.ex:left:1')\n",
+        "evaluate(more)\n",
+        "apply options\n",
+        "apply(options)\n",
+        "project.apply(options.more)\n",
+        "dependencies {\n    confs[0]('g:a:1')\n}\n",
+        "dependencies {\n    (conf)('g:a:1')\n}\n",
+        // In the options of a declaration, in a string, behind an escape,
+        // and beside a file.
+        "dependencies {\n    api('g:b:1') { api 'g:a:1' }\n}\n",
+        "dependencies {\n    api('g:b:1') { addMore(this) }\n}\n",
+        "x = \"${project.dependencies.add('api', 'g:a:1')}\"\n",
+        "x { \\u0061pi 'g:a:1' }\n",
+    ] {
+        assert!(noted("build.gradle", s, &[]), "{s}");
+    }
+    for s in [
+        "x = ~/it's (/\ndependencies {\n    api 'g:a:1'\n}\n",
+        "x)\n",
+        "tasks.named('dependencies') { }\n",
+        "artifacts.add('archives', jar)\n",
+        "options.compilerArgs.add('-Xlint')\n",
+        "Pattern.compile('a:b')\n",
+        "kotlin { explicitApi() }\n",
+        "x = \"${api} (${project.name})\"\n",
+        "dependencies {\n    api('g:a:1') { exclude group: 'x'; version { strictly '1' }; because 'y' }\n}\n",
+        "configurations.all { resolutionStrategy { force 'org.ex:left:1' } }\n",
+        "spec.apply(action)\n",
+        "apply(plugin: 'java')\n",
+        "tasks.register('x', JavaExec) { classpath(sourceSets.main.runtimeClasspath) }\n",
+        "dependencies {\n    constraints { api('org.ex:left:1') { because 'x' } }\n}\n",
+        "dependencies {\n    if (project.hasProperty('x')) {\n        api 'g:a:1'\n    }\n}\n",
+        "dependencies {\n    def v = compute('x')\n    api \"g:a:$v\"\n}\n",
+        "def v = '1'\nv = '2'\ndependencies {\n    api \"g:a:$v\"\n}\n",
+    ] {
+        assert!(!noted("build.gradle", s, &[]), "{s}");
+    }
+    let rows = |s: &str| read_for(&[("build.gradle", s)], "").0;
+    assert_eq!(rows("dependencies { api 'g:\\u0061:1' }\n"), ["g:a"]);
+    // A keyword is no configuration.
+    assert!(rows("dependencies { switch (x) { } }\n").is_empty());
+    let files = rows("dependencies { api files('a.jar') + make('g:a:1') }\n");
+    assert_eq!(files.len(), 1);
+    // A convention script that configures other projects.
+    let conv = |s: &str| {
+        let f = [
+            ("build.gradle", ""),
+            ("a/build.gradle", "apply plugin: 'c'\n"),
+            ("buildSrc/src/main/groovy/c.gradle", s),
+        ];
+        open_notes(&f).len()
+    };
+    assert_eq!(conv("dependencies { api 'g:a:1' }\n"), 0);
+    assert_eq!(
+        conv("rootProject.subprojects { dependencies { api 'g:a:1' } }\n"),
+        1
+    );
+    let case = "dependencies {\n    switch (x) { case 1: api('g:a:1') }\n}\n";
+    assert_eq!(conv(case), 1);
+    // The catalog of the build by code, a class beside a build that is not
+    // read, and a build that a settings plugin includes.
+    let settings = |s: &str| open_notes(&[("settings.gradle", s)]).len();
+    let catalog = |s: &str| {
+        settings(&format!(
+            "dependencyResolutionManagement {{ versionCatalogs {{ libs {{ {s} }} }} }}\n"
+        ))
+    };
+    assert_eq!(catalog("library('a', 'g:a:1')"), 1);
+    assert_eq!(catalog("from('org.ex:catalog:1')"), 0);
+    let hidden =
+        |settings: (&str, &str), uses: &str| open_notes(&[settings, ("build.gradle", uses)]).len();
+    let outside = ("settings.gradle", "includeBuild '../other'\n");
+    assert_eq!(hidden(outside, "apply plugin: org.ex.LeftPlugin\n"), 1);
+    assert_eq!(hidden(outside, "apply plugin: 'java'\n"), 0);
+    let loops = ("settings.gradle", "['a'].each { includeBuild(it) }\n");
+    assert_eq!(hidden(loops, "plugins { id 'org.ex.left' }\n"), 1);
+    // The usual name of a build of plugins, and nothing in it that was read.
+    let logic = |script: Option<(&str, &str)>| {
+        let mut f = vec![
+            ("settings.gradle", "includeBuild 'build-logic'\n"),
+            ("build.gradle", "plugins { id 'org.ex.left' }\n"),
+            ("build-logic/build.gradle", "plugins { id 'scala' }\n"),
+        ];
+        f.extend(script);
+        open_notes(&f).len()
+    };
+    assert_eq!(logic(None), 1);
+    let left = ("build-logic/src/main/groovy/org.ex.left.gradle", "");
+    assert_eq!(logic(Some(left)), 0);
+    let f = [
+        ("settings.gradle", "plugins { id 'base' }\n"),
+        ("gradle/x.settings.gradle", "includeBuild 'other'\n"),
+        ("build.gradle", "plugins { id 'org.ex.left' }\n"),
+    ];
+    assert_eq!(open_notes(&f).len(), 1);
+    // The build file of a project that is moved or has another name.
+    let file = "rootProject.children.each { it.buildFileName = \"${it.name}.gradle\" }\n";
+    for (more, want) in [
+        ("", 0),
+        ("project(':a').projectDir = file('x/a')\n", 0),
+        ("project(':a').projectDir = file('x/b')\n", 1),
+        ("project(':a').name = 'b'\n", 1),
+    ] {
+        assert_eq!(
+            settings(&format!("include 'a'\n{more}{file}")),
+            want,
+            "{more}"
+        );
+    }
+    assert_eq!(settings("project(':a').buildFileName = 'a.gradle'\n"), 0);
+    assert_eq!(settings("project(':a').buildFileName = 'b.gradle'\n"), 1);
+    assert_eq!(
+        settings("project(':a').buildFileName = 'build.gradle.kts'\n"),
+        0
+    );
 }
