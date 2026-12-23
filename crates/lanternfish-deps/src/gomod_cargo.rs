@@ -2051,6 +2051,7 @@ mod cargo {
             }
             let mut to = leads.ways.clone();
             for name in &leads.inherited {
+                work.spend(1)?;
                 let spec = inherited.and_then(|w| w.get(name)).and_then(spec_of);
                 if let Some(path) = spec.and_then(|s| s.path) {
                     to.extend(ways.follow_inherited(root, path, work)?);

@@ -2094,3 +2094,28 @@ fn a_patch_in_the_configuration_is_not_compared() {
     assert_eq!(of("q/.cargo/config.toml", patch), "read");
     assert_eq!(of("p/config.toml", patch), "read");
 }
+
+// ------------------------------------------------- members and their steps
+
+#[test]
+fn each_inherited_name_takes_a_step() {
+    let of = |names: usize| {
+        let uses: String = (0..names)
+            .map(|i| format!("a{i}.workspace = true\n"))
+            .collect();
+        let stated: String = (0..names).map(|i| format!("a{i} = \"1\"\n")).collect();
+        let root = "[workspace]\nmembers = [\"m\"]\n[workspace.dependencies]\n".to_string();
+        let m = format!("[package]\nname = \"m\"\nversion = \"0.1.0\"\n[dependencies]\n{uses}");
+        // The lockfiles of other workspaces that lead to it.
+        let files = [
+            ("Cargo.toml".to_string(), root + &stated),
+            ("m/Cargo.toml".into(), m),
+            ("Cargo.lock".into(), lock(&[("m 0.1.0", &[])])),
+        ];
+        steps(&files)
+    };
+    // One to look for a path, one to read it, and what it takes to compare.
+    let one = 1 + 1 + 24;
+    assert_eq!(of(101) - of(100), one);
+    assert_eq!(of(400) - of(100), 300 * one);
+}
