@@ -782,6 +782,22 @@ fn nuget_conditional_central_versions_are_all_kept() {
     );
 }
 
+/// A package that only some builds use has a note beside its version.
+#[test]
+fn a_nuget_reference_under_a_condition_is_noted() {
+    for (condition, noted) in [
+        ("", false),
+        ("Condition=\"'$(TargetFramework)' == 'net8.0'\"", true),
+    ] {
+        let app = format!(
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"X\" Version=\"1.0.0\" {condition}/></ItemGroup></Project>"
+        );
+        let (all, _) = facts_of(&[("App/App.csproj", &app)]);
+        let f = fact(&all, "App/App.csproj", "x", 0);
+        assert_eq!(has_note(f, "conditional_declaration"), noted, "{condition}");
+    }
+}
+
 #[test]
 fn go_work_makes_a_member_require_a_lower_bound() {
     let (all, _) = facts_of(&[

@@ -181,7 +181,14 @@ impl EcosystemParser for PythonDotnetParser {
 // de-duplicated diagnostics.
 // ---------------------------------------------------------------------------
 
-type DepKey = (ModuleIdx, Coordinate, DepSource, String, Option<u32>);
+type DepKey = (
+    ModuleIdx,
+    Coordinate,
+    DepSource,
+    String,
+    Option<u32>,
+    Option<String>,
+);
 type DiagKey = (String, Option<u32>, DiagCode, String);
 
 #[derive(Debug)]
@@ -249,10 +256,10 @@ impl<'l> Out<'l> {
     }
 
     /// Add a dependency. One row per fact: only re-emissions of the same
-    /// statement (module, coordinate, source and citation; e.g. a `-r`
-    /// file included twice) fold, and the strongest scope wins. Rows from
-    /// different lines or files never merge, so each keeps its own
-    /// constraint and citation.
+    /// statement (module, coordinate, source, citation and constraint; e.g. a
+    /// `-r` file included twice) fold, and the strongest scope wins. Rows from
+    /// different lines or files never merge, nor do two statements on one line
+    /// with different constraints, so each keeps its own.
     fn dep(&mut self, d: Dependency) {
         let key = (
             d.module,
@@ -260,6 +267,7 @@ impl<'l> Out<'l> {
             d.source,
             d.provenance.path.clone(),
             d.provenance.line,
+            d.constraint.as_ref().map(|c| c.raw.clone()),
         );
         if let Some(&i) = self.deps.get(&key) {
             if let Some(cur) = self.o.dependencies.get_mut(i) {
@@ -2873,7 +2881,6 @@ struct Item<'f> {
     /// configuration) when there is more than one.
     version: Vec<String>,
     version_override: Vec<String>,
-    private_all: bool,
     analyzer: bool,
     /// `IncludeAssets` / `ExcludeAssets` / `PrivateAssets` as written
     /// (agent-tools §5.2); an `Update` that sets one replaces it.
@@ -2884,6 +2891,108 @@ struct Item<'f> {
     seq: usize,
     /// It stands under a condition, so not every build may have it.
     conditional: bool,
+    /// Whether it is there, or what it is, depends on something that is not
+    /// evaluated: its row says so.
+    open: bool,
+    /// One that may not apply sets `assets`.
+    assets_open: bool,
+}
+
+/// What one or more `Update` items do to a value of the items before them.
+#[derive(Debug, Clone, Default)]
+struct Edit {
+    values: Vec<String>,
+    /// The value before them does not count any more.
+    replaces: bool,
+}
+
+impl Edit {
+    /// Put an `Update` that stands before these in front of them.
+    fn after(&mut self, values: &[String], certain: bool) {
+        if self.replaces || values.is_empty() {
+            return;
+        }
+        let mut all = values.to_vec();
+        assign(&mut all, std::mem::take(&mut self.values), false);
+        self.values = all;
+        self.replaces = certain;
+    }
+
+    fn apply(&self, have: &mut Vec<String>) {
+        if self.values.is_empty() {
+            return;
+        }
+        if !self.replaces && have.is_empty() {
+            have.push(String::new());
+        }
+        assign(have, self.values.clone(), self.replaces);
+    }
+}
+
+/// An `Update` item: what it gives to the items before it that it names.
+#[derive(Debug)]
+struct Update {
+    seq: usize,
+    /// The values, and whether they are given for certain.
+    version: (Vec<String>, bool),
+    version_override: (Vec<String>, bool),
+    assets: crate::nuget_published::AssetMeta,
+    /// It applies for certain.
+    certain: bool,
+    /// Not all of `assets` are certain.
+    assets_open: bool,
+}
+
+/// The `Update` items of one kind and id that stand after an item, together.
+#[derive(Debug, Default)]
+struct Updates {
+    /// Those that are not yet part of the fields below, in order.
+    before: Vec<std::rc::Rc<Update>>,
+    version: Edit,
+    version_override: Edit,
+    assets: crate::nuget_published::AssetMeta,
+    /// One that may not apply sets which assets are used.
+    assets_open: bool,
+}
+
+impl Updates {
+    /// Change `it`. The items come last first, so that every `Update` is
+    /// looked at once, however many items it changes.
+    fn apply(&mut self, it: &mut Item<'_>) {
+        while let Some(u) = self.before.pop_if(|u| u.seq > it.seq) {
+            step(1);
+            self.assets_open |= u.assets_open;
+            self.version.after(&u.version.0, u.version.1);
+            self.version_override
+                .after(&u.version_override.0, u.version_override.1);
+            for (have, new) in [
+                (&mut self.assets.include, &u.assets.include),
+                (&mut self.assets.exclude, &u.assets.exclude),
+                (&mut self.assets.private, &u.assets.private),
+            ] {
+                if new.is_none() || have.is_some() {
+                    continue;
+                }
+                match u.certain {
+                    true => have.clone_from(new),
+                    false => self.assets_open = true,
+                }
+            }
+        }
+        self.version.apply(&mut it.version);
+        self.version_override.apply(&mut it.version_override);
+        for (have, new) in [
+            (&mut it.assets.include, &self.assets.include),
+            (&mut it.assets.exclude, &self.assets.exclude),
+            (&mut it.assets.private, &self.assets.private),
+        ] {
+            if new.is_some() {
+                have.clone_from(new);
+            }
+        }
+        it.assets_open |= self.assets_open;
+        it.conditional |= self.assets_open;
+    }
 }
 
 /// The items of one `<ItemGroup>`, for when every property is known (MSBuild
@@ -2897,32 +3006,54 @@ struct Group<'d, 'f> {
     unsure: bool,
 }
 
+/// Most versions that are kept for one package of a project.
+const MAX_VERSIONS: usize = 16;
+/// Stands last among the versions when there are more than are kept, or one
+/// that is not known.
+const MORE: &str = "...";
+
 /// Add the values of one more assignment: they replace the ones before when
-/// it is certain, and are more possible ones when not.
+/// it is certain, and are more possible ones when not. After
+/// [`MAX_VERSIONS`] of them there is only [`MORE`].
 fn assign(have: &mut Vec<String>, new: Vec<String>, certain: bool) {
     if certain {
         have.clear();
     }
     for v in new {
+        step(have.len());
+        if have.len() > MAX_VERSIONS {
+            return;
+        }
         if !have.contains(&v) {
-            have.push(v);
+            let full = have.len() == MAX_VERSIONS;
+            have.push(if full { MORE.into() } else { v });
         }
     }
 }
 
 /// The versions `all` as one requirement; `None` for none.
 fn any_of(all: &[String]) -> Option<String> {
-    let all: Vec<&str> = all.iter().map(String::as_str).collect();
-    let set: Vec<&str> = all.iter().copied().filter(|v| !v.is_empty()).collect();
-    match (set.is_empty(), all.first()) {
-        (true, first) => first.map(|v| (*v).to_string()),
-        (false, _) => Some(set.join(" || ")),
-    }
+    let set: Vec<&str> = all.iter().map(String::as_str).collect();
+    let set: Vec<&str> = set.into_iter().filter(|v| !v.is_empty()).collect();
+    (!set.is_empty()).then(|| set.join(" || "))
+}
+
+/// Whether `s` holds an expression that was not evaluated: a property, other
+/// items or metadata.
+fn is_computed(s: &str) -> bool {
+    ["$(", "@(", "%("].iter().any(|x| s.contains(x))
 }
 
 impl Item<'_> {
     fn prov(&self) -> Provenance {
         self.file.at(Some(self.line))
+    }
+
+    /// `PrivateAssets` has `all`: nothing of it reaches a user of the package.
+    fn private_all(&self) -> bool {
+        let private = self.assets.private.as_deref().unwrap_or("");
+        let mut all = private.split(';');
+        !self.assets_open && all.any(|x| x.trim().eq_ignore_ascii_case("all"))
     }
 }
 
@@ -2965,8 +3096,8 @@ impl NetCx<'_> {
     }
 }
 
-/// A `Remove` that applies for certain. Under a condition that is not
-/// decided it takes nothing away: another build may use the package.
+/// A `Remove`. Under a condition that is not decided it takes nothing away:
+/// another build may use the package. The rows of its items say so.
 #[derive(Debug)]
 struct Removal {
     /// The item's element name.
@@ -2974,7 +3105,23 @@ struct Removal {
     ids: Vec<String>,
     /// It takes away the items before this one.
     seq: usize,
+    certain: bool,
 }
+
+/// The last item of a kind that changes others which it does not name in a
+/// way that is evaluated (`Update="@(Other)"`, `Remove="Some.*"`).
+#[derive(Debug, Clone, Copy, Default)]
+struct Blanket {
+    /// It takes them away or sets a version.
+    open: usize,
+    /// It sets a version.
+    version: usize,
+    /// It sets which assets are used.
+    assets: usize,
+}
+
+/// The id in a [`Removal`] of every item of its kind.
+const ALL: &str = "*";
 
 /// Most values that are kept for one name of a project. With more, any name
 /// can be the one.
@@ -3029,6 +3176,9 @@ struct Eval<'f> {
     /// Items and removals seen so far.
     seq: usize,
     removals: Vec<Removal>,
+    /// By kind and lowercased id.
+    updates: HashMap<(String, String), Updates>,
+    blankets: HashMap<String, Blanket>,
     props: HashMap<String, Prop<'f>>,
     package_refs: Vec<Item<'f>>,
     project_refs: Vec<Item<'f>>,
@@ -3040,6 +3190,8 @@ struct Eval<'f> {
     /// Lowercased id -> central `PackageVersion`.
     package_versions: HashMap<String, Item<'f>>,
     visited: HashSet<String>,
+    /// The file that is evaluated.
+    here: Option<String>,
     /// `PrunePackageReference` ids (lowercased; `*` when not literal).
     prune_items: Vec<String>,
     package_id: Values,
@@ -3050,6 +3202,9 @@ struct Eval<'f> {
     /// An import was not followed: its path is not known, or it is of an SDK
     /// that is a package.
     blind: bool,
+    /// A `Directory.Packages.props` was read: without one NuGet does not take
+    /// versions from `PackageVersion` items.
+    packages_file: bool,
 }
 
 /// Every value that `s` can have, the first one that was set first, and
@@ -3058,6 +3213,11 @@ struct Eval<'f> {
 fn interp_all(s: &str, props: &HashMap<String, Prop<'_>>) -> (Vec<String>, bool) {
     if !s.contains("$(") {
         return (vec![s.to_string()], true);
+    }
+    let mut several = false;
+    let (v, ok) = interp_into(s, props, &mut several);
+    if !several {
+        return (vec![v], ok);
     }
     let mut names: Vec<String> = Vec::new();
     for after in s.split("$(").skip(1) {
@@ -3069,10 +3229,6 @@ fn interp_all(s: &str, props: &HashMap<String, Prop<'_>>) -> (Vec<String>, bool)
     }
     let is_open = |n: &&String| props.get(*n).is_some_and(|p| !p.alts.is_empty());
     let open: Vec<&String> = names.iter().filter(is_open).collect();
-    if open.is_empty() {
-        let (v, ok) = interp(s, props);
-        return (vec![v], ok);
-    }
     let ways = open.iter().fold(1usize, |n, name| {
         n.saturating_mul(props.get(*name).map_or(1, |p| p.alts.len() + 1))
     });
@@ -3110,28 +3266,19 @@ fn interp_all(s: &str, props: &HashMap<String, Prop<'_>>) -> (Vec<String>, bool)
 /// `$(X.Substring(...))`) and unknown names stay raw; the bool is false if
 /// anything stayed raw.
 fn interp(s: &str, props: &HashMap<String, Prop<'_>>) -> (String, bool) {
+    interp_into(s, props, &mut false)
+}
+
+/// [`interp`], which sets `several` when a property that it uses can have
+/// another value too.
+fn interp_into(s: &str, props: &HashMap<String, Prop<'_>>, several: &mut bool) -> (String, bool) {
     let mut out = String::with_capacity(s.len());
     let mut ok = true;
     let mut rest = s;
     while let Some(i) = rest.find("$(") {
         out.push_str(&rest[..i]);
         let after = &rest[i + 2..];
-        // Matching `)`, honoring nesting.
-        let mut depth = 1usize;
-        let mut end = None;
-        for (j, c) in after.char_indices() {
-            match c {
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = Some(j);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
+        let end = closing(after);
         let Some(end) = end else {
             out.push_str(&rest[i..]);
             return (out, false);
@@ -3142,7 +3289,7 @@ fn interp(s: &str, props: &HashMap<String, Prop<'_>>) -> (String, bool) {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
         let func = if name.starts_with('[') {
-            prop_function(name, props)
+            prop_function(name, props, several)
         } else {
             None
         };
@@ -3154,6 +3301,7 @@ fn interp(s: &str, props: &HashMap<String, Prop<'_>>) -> (String, bool) {
             (None, Some(p)) => {
                 out.push_str(&p.value);
                 ok &= !p.unresolved;
+                *several |= !p.alts.is_empty();
             }
             (None, None) => {
                 out.push_str(&rest[i..i + 2 + end + 1]);
@@ -3175,7 +3323,11 @@ fn interp(s: &str, props: &HashMap<String, Prop<'_>>) -> (String, bool) {
 /// anything else: other functions, a relative path that would depend on the
 /// process's working directory, a path above the root, an argument that is
 /// not a literal or a fully substituted property, or trailing member calls.
-fn prop_function(expr: &str, props: &HashMap<String, Prop<'_>>) -> Option<String> {
+fn prop_function(
+    expr: &str,
+    props: &HashMap<String, Prop<'_>>,
+    several: &mut bool,
+) -> Option<String> {
     let close = expr.find("]::")?;
     let class = expr[1..close].trim().to_ascii_lowercase();
     let rest = &expr[close + 3..];
@@ -3201,7 +3353,7 @@ fn prop_function(expr: &str, props: &HashMap<String, Prop<'_>>) -> Option<String
             _ => {}
         }
     }
-    let args = func_args(inner, props)?;
+    let args = func_args(inner, props, several)?;
     let is_sep = |c: char| c == '/' || c == '\\';
     let combine = |args: &[String]| {
         let mut acc = String::new();
@@ -3244,9 +3396,26 @@ fn prop_function(expr: &str, props: &HashMap<String, Prop<'_>>) -> Option<String
     }
 }
 
-/// A property function's arguments: quoted strings (with `$(...)` substituted
-/// inside) or bare `$(...)` expressions. `None` if any argument stays raw.
-fn func_args(inner: &str, props: &HashMap<String, Prop<'_>>) -> Option<Vec<String>> {
+/// Where the `)` is that closes the `$(` before `s`.
+fn closing(s: &str) -> Option<usize> {
+    let mut depth = 1usize;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The arguments of a property function as they are written.
+fn split_args(inner: &str) -> Option<Vec<&str>> {
     let mut parts = Vec::new();
     let (mut depth, mut quote, mut start) = (0usize, None, 0usize);
     for (i, c) in inner.char_indices() {
@@ -3267,6 +3436,25 @@ fn func_args(inner: &str, props: &HashMap<String, Prop<'_>>) -> Option<Vec<Strin
         return None;
     }
     parts.push(&inner[start..]);
+    Some(parts)
+}
+
+/// Whether the file at `path` is of a kind that is looked at: when it is not
+/// there, no such file is.
+fn may_be_read(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    let kinds = [".props", ".targets", ".projitems"];
+    kinds.iter().any(|x| p.ends_with(x)) || is_msbuild_project(&p)
+}
+
+/// A property function's arguments: quoted strings (with `$(...)` substituted
+/// inside) or bare `$(...)` expressions. `None` if any argument stays raw.
+fn func_args(
+    inner: &str,
+    props: &HashMap<String, Prop<'_>>,
+    several: &mut bool,
+) -> Option<Vec<String>> {
+    let parts = split_args(inner)?;
     if parts.len() == 1 && parts[0].trim().is_empty() {
         return Some(Vec::new());
     }
@@ -3280,7 +3468,7 @@ fn func_args(inner: &str, props: &HashMap<String, Prop<'_>>) -> Option<Vec<Strin
                 _ if a.starts_with("$(") && a.ends_with(')') => a,
                 _ => return None,
             };
-            let (v, ok) = interp(body, props);
+            let (v, ok) = interp_into(body, props, several);
             ok.then_some(v)
         })
         .collect()
@@ -3340,12 +3528,79 @@ const COND_UNKNOWN_PROPS: &[&str] = &[
     "intermediateoutputpath",
 ];
 
+/// Properties that the SDK gives a value when the project does not: one that
+/// no file set is not empty.
+const SDK_DEFAULTS: &[&str] = &[
+    "allowunsafeblocks",
+    "analysislevel",
+    "appendruntimeidentifiertooutputpath",
+    "appendtargetframeworktooutputpath",
+    "assemblytitle",
+    "authors",
+    "autogeneratebindingredirects",
+    "baseintermediateoutputpath",
+    "buildprojectreferences",
+    "company",
+    "copylocallockfileassemblies",
+    "copyoutputsymbolstopublishdirectory",
+    "debugsymbols",
+    "description",
+    "deterministic",
+    "disablebuildcompression",
+    "embeduntrackedsources",
+    "emitcompilergeneratedfiles",
+    "enableaotanalyzer",
+    "enabledefaultcontentitems",
+    "enabledefaultembeddedresourceitems",
+    "enabledefaultnoneitems",
+    "enablesinglefileanalyzer",
+    "enablesourcecontrolmanagerqueries",
+    "enablesourcelink",
+    "enabletrimanalyzer",
+    "enforcecodestyleinbuild",
+    "features",
+    "generateassemblyinfo",
+    "generatedependencyfile",
+    "generateruntimeconfigurationfiles",
+    "generatetargetframeworkattribute",
+    "language",
+    "nowarn",
+    "nugetaudit",
+    "nugetauditlevel",
+    "nugetauditmode",
+    "packagedescription",
+    "packageoutputpath",
+    "packageversion",
+    "packrelease",
+    "platformname",
+    "producereferenceassembly",
+    "product",
+    "publishconfiguration",
+    "publishdir",
+    "publishrelease",
+    "resolvenugetpackages",
+    "restoreenablepackagepruning",
+    "restoreprojectstyle",
+    "servergarbagecollection",
+    "suppressdependencieswhenpacking",
+    "targetext",
+    "targetframeworkmoniker",
+    "treatwarningsaserrors",
+    "useapphost",
+    "userruntimeconfig",
+    "usingmicrosoftnetsdk",
+    "usingmicrosoftnetsdkweb",
+    "warninglevel",
+    "warningsaserrors",
+];
+
 /// A property's value for a condition: `None` when it cannot be known
 /// statically (see [`COND_UNKNOWN_PROPS`], `MSBuild*`, an unevaluated
 /// value, or a name no read file ever sets, which the SDK, a package or the
 /// environment may set). A property some read file sets but this
 /// project's evaluation never reached is empty, as in MSBuild, unless it is
-/// `blind`: an import that was not followed may lead to that file.
+/// `blind`: an import that was not followed may lead to that file. So is a
+/// name that the toolset sets only later: once it does, `props` has it.
 fn cond_prop(
     props: &HashMap<String, Prop<'_>>,
     defined: &HashSet<String>,
@@ -3356,19 +3611,20 @@ fn cond_prop(
     // The project's own name is fixed by its file; other `MSBuild*`
     // properties depend on the file being evaluated or the engine.
     if n == "msbuildprojectname" {
-        return props.get(&n).map(|p| p.value.trim().to_string());
+        return props.get(&n).map(|p| p.value.clone());
     }
     if n.starts_with("msbuild") || COND_UNKNOWN_PROPS.contains(&n.as_str()) {
         return None;
     }
     match props.get(&n) {
         Some(p) if p.unresolved || p.uncertain => None,
-        Some(p) => Some(p.value.trim().to_string()),
-        // The SDK defaults these to the project name.
-        None if matches!(n.as_str(), "assemblyname" | "rootnamespace" | "targetname") => props
-            .get("msbuildprojectname")
-            .map(|p| p.value.trim().to_string()),
-        None if defined.contains(&n) && !blind => Some(String::new()),
+        Some(p) => Some(p.value.clone()),
+        None if blind => None,
+        None if matches!(n.as_str(), "assemblyname" | "rootnamespace" | "targetname") => {
+            Some(String::new())
+        }
+        None if SDK_DEFAULTS.contains(&n.as_str()) => None,
+        None if defined.contains(&n) => Some(String::new()),
         None => None,
     }
 }
@@ -3404,10 +3660,12 @@ fn item_meta<'d>(doc: &'d xml_lite::Doc, it: &'d xml_lite::Elem, name: &str) -> 
 }
 
 impl<'f> Eval<'f> {
-    /// Take away the items that a later `Remove` names.
-    fn drop_removed(&mut self) {
-        // By kind and id: the place of the last one.
-        let mut removed: HashMap<(&str, String), usize> = HashMap::new();
+    /// Change the items as every later `Update` says, and take away those that
+    /// a later `Remove` names.
+    fn settle(&mut self) {
+        // By kind and id: the place of the last one, and of the last one that
+        // is not certain.
+        let mut removed: HashMap<(&str, String), [usize; 2]> = HashMap::new();
         for r in &self.removals {
             step(1);
             for id in &r.ids {
@@ -3415,22 +3673,47 @@ impl<'f> Eval<'f> {
                 let last = removed
                     .entry((r.kind.as_str(), id.to_ascii_lowercase()))
                     .or_default();
+                let last = &mut last[usize::from(!r.certain)];
                 *last = r.seq.max(*last);
             }
         }
-        let stays = |kind: &'static str, it: &Item<'_>| {
-            step(1);
-            removed
-                .get(&(kind, it.include.to_ascii_lowercase()))
-                .is_none_or(|&last| last <= it.seq)
-        };
-        self.package_refs.retain(|i| stays("packagereference", i));
-        self.project_refs.retain(|i| stays("projectreference", i));
-        self.global_refs
-            .retain(|i| stays("globalpackagereference", i));
-        self.tools.retain(|i| stays("packagedownload", i));
-        self.cli_tools
-            .retain(|i| stays("dotnetclitoolreference", i));
+        for (kind, items) in [
+            ("packagereference", &mut self.package_refs),
+            ("projectreference", &mut self.project_refs),
+            ("globalpackagereference", &mut self.global_refs),
+            ("packagedownload", &mut self.tools),
+            ("dotnetclitoolreference", &mut self.cli_tools),
+        ] {
+            let last = |id: &str| removed.get(&(kind, id.to_string())).copied();
+            let all = last(ALL).unwrap_or_default();
+            let blanket = self.blankets.get(kind).copied().unwrap_or_default();
+            items.retain_mut(|it| {
+                step(1);
+                let id = it.include.to_ascii_lowercase();
+                let [gone, perhaps] = last(&id).unwrap_or_default();
+                it.open |= perhaps.max(all[1]).max(blanket.open) > it.seq;
+                it.conditional |= it.open || blanket.assets > it.seq;
+                gone.max(all[0]) <= it.seq
+            });
+            for it in items.iter_mut().rev() {
+                step(1);
+                let key = (kind.to_string(), it.include.to_ascii_lowercase());
+                if let Some(u) = self.updates.get_mut(&key) {
+                    u.apply(it);
+                }
+                if blanket.version > it.seq {
+                    assign(&mut it.version, vec![MORE.into()], false);
+                }
+            }
+        }
+        let blanket = self.blankets.get("packageversion").copied();
+        let last = blanket.unwrap_or_default();
+        for it in self.package_versions.values_mut() {
+            it.open |= last.open > it.seq;
+            if last.version > it.seq {
+                assign(&mut it.version, vec![MORE.into()], false);
+            }
+        }
     }
 
     /// The condition of `elem` in `file` against the current properties;
@@ -3455,7 +3738,7 @@ impl<'f> Eval<'f> {
                 return match self.props.get(&name.to_ascii_lowercase()) {
                     None => Some(String::new()),
                     Some(p) if p.unresolved || p.uncertain => None,
-                    Some(p) => Some(p.value.trim().to_string()),
+                    Some(p) => Some(p.value.clone()),
                 };
             }
             cond_prop(&self.props, &cx.defined, self.blind, name)
@@ -3484,9 +3767,13 @@ impl<'f> Eval<'f> {
         );
     }
 
-    /// Give `AssemblyName` the default `stem` where it has no value.
-    fn default_name(&mut self, stem: &str) {
+    /// Give `AssemblyName` the default `stem` where it has no value. An SDK
+    /// does the same for `RootNamespace`.
+    fn default_name(&mut self, stem: &str, of_sdk: bool) {
         self.named = true;
+        if of_sdk && !self.props.contains_key("rootnamespace") {
+            self.set_builtin("rootnamespace", stem.to_string());
+        }
         match self.props.get_mut("assemblyname") {
             Some(p) => {
                 for v in std::iter::once(&mut p.value).chain(&mut p.alts) {
@@ -3505,9 +3792,22 @@ impl<'f> Eval<'f> {
         f: &'f SourceFile,
         name: &str,
         line: u32,
-        values: Vec<String>,
+        mut values: Vec<String>,
         certain: bool,
     ) {
+        if certain && values.len() == 1 {
+            let value = values.remove(0);
+            let prop = Prop {
+                unresolved: value.contains("$("),
+                uncertain: false,
+                value,
+                file: Some(f),
+                line,
+                alts: Vec::new(),
+            };
+            self.props.insert(name.to_string(), prop);
+            return;
+        }
         let mut all = Vec::new();
         let old = self.props.get(name);
         if !certain {
@@ -3545,6 +3845,94 @@ impl<'f> Eval<'f> {
         self.props.get(name).filter(|p| !p.value.trim().is_empty())
     }
 
+    /// The files that the toolset imports by the property `name`, and whether
+    /// they are certain: `default` unless the repository sets it.
+    fn path_of(
+        &mut self,
+        cx: &NetCx<'f>,
+        project: &'f SourceFile,
+        name: &str,
+        default: Option<String>,
+        out: &mut Out<'_>,
+    ) -> (Vec<String>, bool) {
+        let Some(p) = self.prop(name) else {
+            return (default.into_iter().collect(), true);
+        };
+        let at = p.file.unwrap_or(project).at(Some(p.line));
+        let mut all = vec![p.value.clone()];
+        all.extend(p.alts.iter().cloned());
+        let sure = all.len() == 1;
+        let mut found = Vec::new();
+        for v in &all {
+            match self.resolve_import(cx, &project.path, v) {
+                _ if v.trim().is_empty() => found.extend(default.clone()),
+                Ok(p) => found.extend(p),
+                Err(msg) => {
+                    self.blind = true;
+                    out.info(at.clone(), DiagCode::UnevaluatedExpression, msg);
+                }
+            }
+        }
+        (found, sure)
+    }
+
+    /// Whether NuGet takes the versions from `PackageVersion` items: `None`
+    /// when that is not known.
+    fn central(&self) -> Option<bool> {
+        match self.props.get("managepackageversionscentrally") {
+            None => (!self.blind).then_some(false),
+            Some(p) if p.unresolved || p.uncertain => None,
+            Some(p) => Some(self.packages_file && p.value.trim().eq_ignore_ascii_case("true")),
+        }
+    }
+
+    /// The versions of the package reference `r`.
+    fn versions(&self, r: &Item<'f>) -> Versions {
+        let own = |all: &[String]| all.iter().any(|v| !v.is_empty());
+        // In place of an empty value the next one counts.
+        let or = |first: &[String], next: &[String]| {
+            let mut all = Vec::new();
+            for v in first {
+                let next = if v.is_empty() { next } else { &[][..] };
+                let v = std::slice::from_ref(v);
+                assign(
+                    &mut all,
+                    if next.is_empty() { v } else { next }.to_vec(),
+                    false,
+                );
+            }
+            if first.is_empty() { next.to_vec() } else { all }
+        };
+        let of_center = self.package_versions.get(&r.include.to_ascii_lowercase());
+        let central = of_center.map_or(&[][..], |pv| &pv.version);
+        let (over, given) = (&r.version_override, &r.version);
+        let mut sure = !r.open;
+        let all = match self.central() {
+            Some(true) => {
+                let all = or(over, &or(given, central));
+                let settled = |all: &[String]| own(all) && !all.iter().any(String::is_empty);
+                sure &= settled(over) || settled(given) || !of_center.is_some_and(|pv| pv.open);
+                all
+            }
+            Some(false) if own(given) => given.clone(),
+            // NuGet uses neither of them then, as far as this is known.
+            state => {
+                let mut all = or(over, &or(given, central));
+                if state.is_none() && own(given) {
+                    assign(&mut all, given.clone(), false);
+                }
+                sure &= !own(over) && !own(central);
+                all
+            }
+        };
+        sure &= all.len() < 2;
+        Versions {
+            all,
+            central: !own(over) && !own(given),
+            sure,
+        }
+    }
+
     /// Walk the file at `path`; `unsure` when its import is not decided.
     fn eval_file<'d>(
         &mut self,
@@ -3577,17 +3965,38 @@ impl<'f> Eval<'f> {
         for s in root.attr("sdk").unwrap_or("").split(';') {
             self.sdk(f, root, s, None, unsure);
         }
-        let saved = self.props.get("msbuildthisfiledirectory").cloned();
-        self.set_builtin("msbuildthisfiledirectory", format!("/{}/", dirname(path)));
+        let from = self.at(Some(path));
         self.walk(cx, f, doc, root, unsure, depth, groups, out);
-        match saved {
-            Some(p) => {
-                self.props.insert("msbuildthisfiledirectory".into(), p);
-            }
-            None => {
-                self.props.remove("msbuildthisfiledirectory");
+        self.at(from.as_deref());
+    }
+
+    /// Set the properties that name the file which is evaluated; gives the one
+    /// before.
+    fn at(&mut self, path: Option<&str>) -> Option<String> {
+        let last = std::mem::replace(&mut self.here, path.map(str::to_string));
+        if last == self.here {
+            return last;
+        }
+        let name = path.map_or("", basename);
+        let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+        for (prop, value) in [
+            (
+                "msbuildthisfiledirectory",
+                path.map(|p| format!("/{}/", dirname(p))),
+            ),
+            ("msbuildthisfile", path.map(|_| name.to_string())),
+            ("msbuildthisfilename", path.map(|_| stem.to_string())),
+            ("msbuildthisfileextension", path.map(|_| format!(".{ext}"))),
+            ("msbuildthisfilefullpath", path.map(|p| format!("/{p}"))),
+        ] {
+            match value {
+                Some(v) => self.set_builtin(prop, v),
+                None => {
+                    self.props.remove(prop);
+                }
             }
         }
+        last
     }
 
     /// The properties and imports of `elem`, in order; its item groups are
@@ -3620,7 +4029,10 @@ impl<'f> Eval<'f> {
                             continue;
                         }
                         let certain = !unsure && group == Some(true) && own == Some(true);
-                        let (values, _) = interp_all(p.text.trim(), &self.props);
+                        // Space alone is no value; beside one it is a part.
+                        let blank = p.text.trim().is_empty();
+                        let text = if blank { "" } else { p.text.as_str() };
+                        let (values, _) = interp_all(text, &self.props);
                         self.name_value(&p.name, p.text.trim(), &values, certain);
                         self.set(f, &p.name, p.line, values, certain);
                     }
@@ -3651,18 +4063,24 @@ impl<'f> Eval<'f> {
                     };
                     // Every file that the path can name.
                     let (mut paths, ok) = interp_all(proj, &self.props);
-                    self.blind |= !ok && !is_toolset(proj);
                     if ok && paths.len() > 1 {
                         // Without a value there is nothing to import.
                         paths.retain(|p| !p.trim().is_empty());
                         for p in &paths {
-                            if let Ok(Some(p)) = self.resolve_import(cx, &f.path, p) {
-                                self.eval_file(cx, &p, depth + 1, true, groups, out);
+                            match self.resolve_import(cx, &f.path, p) {
+                                Ok(Some(p)) => self.eval_file(cx, &p, depth + 1, true, groups, out),
+                                Ok(None) => {}
+                                Err(msg) => out.info(
+                                    f.at(Some(child.line)),
+                                    DiagCode::UnevaluatedExpression,
+                                    msg,
+                                ),
                             }
                         }
                         continue;
                     }
                     let found = self.resolve_import(cx, &f.path, proj);
+                    self.blind |= !ok && !is_toolset(proj) && found.is_err();
                     // `'$([MSBuild]::GetPathOfFileAbove(...))' != ''` of the
                     // path itself, which was found.
                     let itself = |c: &str| {
@@ -3688,12 +4106,9 @@ impl<'f> Eval<'f> {
                         // So is one of a kind this reader does not look at,
                         // which may well be there.
                         Err(msg) if unsure || decided.is_none() => {
-                            let kind = [".props", ".targets", ".projitems"];
-                            let read = |p: &str| {
-                                let p = p.to_ascii_lowercase();
-                                kind.iter().any(|x| p.ends_with(x)) || is_msbuild_project(&p)
-                            };
-                            if msg.ends_with(NOT_READ) && !read(&interp(proj, &self.props).0) {
+                            let path = interp(proj, &self.props).0;
+                            let above = path.to_ascii_lowercase().contains("fileabove(");
+                            if msg.ends_with(NOT_READ) && (above || !may_be_read(&path)) {
                                 self.blind = true;
                                 out.info(
                                     f.at(Some(child.line)),
@@ -3830,13 +4245,14 @@ impl<'f> Eval<'f> {
             include: interp(name, &self.props).0,
             version: version.map_or_else(Vec::new, |v| interp_all(v, &self.props).0),
             version_override: Vec::new(),
-            private_all: true,
             analyzer: false,
             assets: Default::default(),
             file: f,
             line: at.line,
             seq: self.seq,
             conditional,
+            open: conditional,
+            assets_open: false,
         });
     }
 
@@ -3848,23 +4264,11 @@ impl<'f> Eval<'f> {
         this: &str,
         raw: &str,
     ) -> Result<Option<String>, String> {
-        if let Some(i) = raw.to_ascii_lowercase().find("getpathoffileabove(") {
-            let args = &raw[i + "getpathoffileabove(".len()..];
-            let fname = args
-                .split([',', ')'])
-                .next()
-                .unwrap_or("")
-                .trim()
-                .trim_matches(['\'', '"'])
-                .trim();
-            if fname.is_empty() || fname.contains("$(") {
-                return Err(format!("import {raw:?} needs evaluation"));
-            }
-            let this_dir = dirname(this);
-            if this_dir.is_empty() {
-                return Ok(None);
-            }
-            return Ok(cx.find_up(dirname(this_dir), fname));
+        if let Some((name, found)) = self.file_above(cx, this, raw) {
+            return match found {
+                None if !may_be_read(&name) => Err(format!("imported file {name:?}{NOT_READ}")),
+                found => Ok(found),
+            };
         }
         let (v, ok) = interp(raw, &self.props);
         if !ok {
@@ -3879,13 +4283,61 @@ impl<'f> Eval<'f> {
         }
     }
 
+    /// The import `$([MSBuild]::GetPathOfFileAbove('name', 'from'))`, or
+    /// `$([MSBuild]::GetDirectoryNameOfFileAbove('from', 'name'))/rest`: the
+    /// name of the file, and where it is. `None` when it is neither, or needs
+    /// evaluation.
+    fn file_above(
+        &self,
+        cx: &NetCx<'f>,
+        this: &str,
+        raw: &str,
+    ) -> Option<(String, Option<String>)> {
+        let raw = raw.trim();
+        let close = raw.strip_prefix("$(").and_then(closing)? + 2;
+        let (call, rest) = (raw.get(2..close)?.trim(), raw.get(close + 1..)?);
+        let (method, args) = call.split_once('(')?;
+        let args = split_args(args.strip_suffix(')')?)?;
+        let args: Option<Vec<String>> = args
+            .into_iter()
+            .map(|a| {
+                let a = a.trim();
+                let quoted = |q: char| a.strip_prefix(q)?.strip_suffix(q);
+                let a = ['\'', '"', '`'].into_iter().find_map(quoted).unwrap_or(a);
+                let (v, ok) = interp(a, &self.props);
+                ok.then_some(v)
+            })
+            .collect();
+        let args = args?;
+        let method = method.replace(' ', "").to_ascii_lowercase();
+        let (name, from) = match (method.as_str(), args.as_slice()) {
+            ("[msbuild]::getpathoffileabove", [name]) => (name, ""),
+            ("[msbuild]::getpathoffileabove", [name, from]) => (name, from.as_str()),
+            ("[msbuild]::getdirectorynameoffileabove", [from, name]) => (name, from.as_str()),
+            _ => return None,
+        };
+        let name = name.trim();
+        if name.is_empty() || name.contains(['/', '\\']) {
+            return None;
+        }
+        // Above the root of the repository there is none.
+        let found = join_norm(dirname(this), from).and_then(|d| cx.find_up(&d, name));
+        if method.ends_with("getpathoffileabove") {
+            return rest.is_empty().then(|| (name.to_string(), found));
+        }
+        let (rest, ok) = interp(rest, &self.props);
+        let rest = rest.replace('\\', "/");
+        let rest = rest.strip_prefix('/').filter(|_| ok)?;
+        let found = found.and_then(|f| join_norm(dirname(&f), rest));
+        let found = found.and_then(|f| Some(cx.lookup(&f)?.to_string()));
+        Some((rest.to_string(), found))
+    }
+
     /// The items of `groups`, with every property as it is at the end.
     fn items(&mut self, cx: &NetCx<'f>, groups: &[Group<'_, 'f>]) {
-        let here = "msbuildthisfiledirectory";
-        let saved = self.props.remove(here);
         for g in groups {
             let path = &g.file.path;
-            self.set_builtin(here, format!("/{}/", dirname(path)));
+            self.at(Some(path));
             let of_group = self.decide(cx, path, g.elem, None);
             if of_group == Some(false) {
                 continue;
@@ -3900,11 +4352,11 @@ impl<'f> Eval<'f> {
                 }
             }
         }
-        self.props.remove(here);
-        self.props.extend(saved.map(|p| (here.to_string(), p)));
+        self.at(None);
     }
 
-    /// Every value of an item's metadata, as attribute or child elements.
+    /// Every value of an item's metadata, as attribute or child elements, and
+    /// whether one of them is given for certain.
     fn meta(
         &self,
         cx: &NetCx<'_>,
@@ -3912,19 +4364,25 @@ impl<'f> Eval<'f> {
         doc: &xml_lite::Doc,
         it: &xml_lite::Elem,
         name: &str,
-    ) -> Vec<String> {
+    ) -> (Vec<String>, bool) {
         let mut all = Vec::new();
+        let mut given = false;
+        let values = |v: &str| -> Vec<String> {
+            let all = interp_all(v, &self.props).0;
+            all.iter().map(|v| v.trim().to_string()).collect()
+        };
         if let Some(v) = it.attr(name) {
-            assign(&mut all, interp_all(v, &self.props).0, true);
+            assign(&mut all, values(v), true);
+            given = true;
         }
         for c in doc.children(it).filter(|c| c.name == name) {
             let decided = self.decide(cx, file, c, None);
             if decided != Some(false) {
-                let values = interp_all(c.text.trim(), &self.props).0;
-                assign(&mut all, values, decided == Some(true));
+                assign(&mut all, values(&c.text), decided == Some(true));
+                given |= decided == Some(true);
             }
         }
-        all
+        (all, given)
     }
 
     /// One item whose condition is not false. `certain` when it holds.
@@ -3953,15 +4411,18 @@ impl<'f> Eval<'f> {
         if !is_reference(kind) {
             return;
         }
-        let ip = |s: &str| interp(s, &self.props).0;
-        let version = self.meta(cx, &f.path, doc, it, "version");
-        let version_override = self.meta(cx, &f.path, doc, it, "versionoverride");
-        let private_all = item_meta(doc, it, "privateassets")
-            .is_some_and(|v| v.split(';').any(|x| x.trim().eq_ignore_ascii_case("all")));
+        let mut version = self.meta(cx, &f.path, doc, it, "version");
+        let mut version_override = self.meta(cx, &f.path, doc, it, "versionoverride");
+        let mut assets_open = false;
+        let mut asset = |name| {
+            let (mut all, given) = self.meta(cx, &f.path, doc, it, name);
+            assets_open |= all.len() > 1 || (!given && !all.is_empty());
+            all.pop()
+        };
         let assets = crate::nuget_published::AssetMeta {
-            include: item_meta(doc, it, "includeassets").map(ip),
-            exclude: item_meta(doc, it, "excludeassets").map(ip),
-            private: item_meta(doc, it, "privateassets").map(ip),
+            include: asset("includeassets"),
+            exclude: asset("excludeassets"),
+            private: asset("privateassets"),
         };
         let analyzer = item_meta(doc, it, "outputitemtype")
             .is_some_and(|v| v.eq_ignore_ascii_case("analyzer"))
@@ -3970,77 +4431,100 @@ impl<'f> Eval<'f> {
         // Every id that it can name.
         let ids = |s: &str| -> Vec<String> {
             let mut out: Vec<String> = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
             for all in interp_all(s, &self.props).0 {
                 for id in all.split(';').map(str::trim).filter(|x| !x.is_empty()) {
-                    if !out.iter().any(|o| o == id) || !conditional {
+                    if !conditional || seen.insert(id.to_string()) {
                         out.push(id.to_string());
                     }
                 }
             }
             out
         };
+        // It stands for others by a pattern or an expression.
+        let loose = |id: &str| id.contains(['*', '?']) || is_computed(id);
         let one = |s: &str| interp_all(s, &self.props).0.len() == 1;
         if let Some(rm) = it.attr("remove") {
-            if !(certain && one(rm)) {
-                return;
-            }
-            let ids = ids(rm);
-            // A central version: the reference to it stays.
-            if kind == "packageversion" {
-                for id in ids {
-                    self.package_versions.remove(&id.to_ascii_lowercase());
+            let certain = certain && one(rm);
+            let same_kind = format!("@({kind})");
+            let mut named = Vec::new();
+            for id in ids(rm) {
+                if id == ALL || id.replace(' ', "").eq_ignore_ascii_case(&same_kind) {
+                    named.push(ALL.to_string());
+                } else if loose(&id) {
+                    self.blankets.entry(kind.into()).or_default().open = self.seq;
+                } else {
+                    named.push(id);
                 }
+            }
+            if kind != "packageversion" {
+                self.removals.push(Removal {
+                    kind: kind.to_string(),
+                    ids: named,
+                    seq: self.seq,
+                    certain,
+                });
                 return;
             }
-            self.removals.push(Removal {
-                kind: kind.to_string(),
-                ids,
-                seq: self.seq,
-            });
+            // A central version: the reference to it stays.
+            for id in named {
+                let id = id.to_ascii_lowercase();
+                match (certain, id.as_str()) {
+                    (true, ALL) => self.package_versions.clear(),
+                    (true, id) => {
+                        self.package_versions.remove(id);
+                    }
+                    (false, ALL) => {
+                        self.blankets.entry(kind.into()).or_default().open = self.seq;
+                    }
+                    (false, id) => {
+                        if let Some(pv) = self.package_versions.get_mut(id) {
+                            assign(&mut pv.version, vec![String::new()], false);
+                        }
+                    }
+                }
+            }
             return;
         }
         if let Some(up) = it.attr("update") {
             let certain = certain && one(up);
-            for id in ids(up) {
-                let targets: Vec<&mut Item<'f>> = match kind {
-                    "packageversion" => self
-                        .package_versions
-                        .get_mut(&id.to_ascii_lowercase())
-                        .into_iter()
-                        .collect(),
-                    "projectreference" => Vec::new(),
-                    "dotnetclitoolreference" => self
-                        .cli_tools
-                        .iter_mut()
-                        .filter(|x| x.include.eq_ignore_ascii_case(&id))
-                        .collect(),
-                    _ => self
-                        .package_refs
-                        .iter_mut()
-                        .filter(|x| x.include.eq_ignore_ascii_case(&id))
-                        .collect(),
-                };
-                for t in targets {
-                    if !version.is_empty() {
-                        assign(&mut t.version, version.clone(), certain);
+            let sets_version = !version.0.is_empty() || !version_override.0.is_empty();
+            let sets_assets = [&assets.include, &assets.exclude, &assets.private];
+            let sets_assets = sets_assets.iter().any(|a| a.is_some());
+            let ids = ids(up);
+            version.1 &= certain;
+            version_override.1 &= certain;
+            let update = std::rc::Rc::new(Update {
+                seq: self.seq,
+                version,
+                version_override,
+                assets,
+                certain,
+                assets_open,
+            });
+            for id in ids {
+                step(1);
+                let id = id.to_ascii_lowercase();
+                if loose(&id) {
+                    let all = self.blankets.entry(kind.into()).or_default();
+                    if sets_version {
+                        all.open = self.seq;
+                        all.version = self.seq;
                     }
-                    if !version_override.is_empty() {
-                        if !certain && t.version_override.is_empty() {
-                            // Without it, the version of the item counts.
-                            t.version_override.clone_from(&t.version);
-                        }
-                        assign(&mut t.version_override, version_override.clone(), certain);
+                    if sets_assets {
+                        all.assets = self.seq;
                     }
-                    t.private_all |= private_all;
-                    for (have, new) in [
-                        (&mut t.assets.include, &assets.include),
-                        (&mut t.assets.exclude, &assets.exclude),
-                        (&mut t.assets.private, &assets.private),
-                    ] {
-                        if new.is_some() {
-                            have.clone_from(new);
-                        }
+                } else if kind != "packageversion" {
+                    let of_id = self.updates.entry((kind.into(), id)).or_default();
+                    of_id.before.push(update.clone());
+                } else if let Some(pv) = self.package_versions.get_mut(&id)
+                    && !update.version.0.is_empty()
+                {
+                    let (version, certain) = &update.version;
+                    if !certain && pv.version.is_empty() {
+                        pv.version.push(String::new());
                     }
+                    assign(&mut pv.version, version.clone(), *certain);
                 }
             }
             return;
@@ -4048,20 +4532,39 @@ impl<'f> Eval<'f> {
         let Some(inc) = it.attr("include") else {
             return;
         };
-        let certain = certain && one(inc);
+        let mut certain = certain && one(inc);
+        let [version, version_override] = [version, version_override].map(|(mut all, given)| {
+            // It may have none.
+            if !given && !all.is_empty() {
+                all.insert(0, String::new());
+            }
+            all
+        });
+        let mut left_out = HashSet::new();
+        if let Some(ex) = it.attr("exclude") {
+            let ids = ids(ex);
+            certain &= one(ex) && !ids.iter().any(|x| loose(x));
+            if one(ex) {
+                left_out.extend(ids.iter().map(|x| x.to_ascii_lowercase()));
+            }
+        }
         for id in ids(inc) {
-            let item = Item {
+            if left_out.contains(&id.to_ascii_lowercase()) {
+                continue;
+            }
+            let mut item = Item {
                 include: id,
                 version: version.clone(),
                 version_override: version_override.clone(),
-                private_all,
                 analyzer,
                 assets: assets.clone(),
                 file: f,
                 seq: self.seq,
                 // The `Include="..."` line, which names the reference.
                 line: it.attr_line("include").unwrap_or(it.line),
-                conditional: conditional || !certain,
+                conditional: conditional || !certain || assets_open,
+                open: !certain,
+                assets_open,
             };
             match kind {
                 "packagereference" => self.package_refs.push(item),
@@ -4077,7 +4580,10 @@ impl<'f> Eval<'f> {
                         Some(have) if !certain => {
                             assign(&mut have.version, item.version, false);
                         }
-                        _ => {
+                        have => {
+                            if !certain && have.is_none() {
+                                assign(&mut item.version, vec![String::new()], false);
+                            }
                             self.package_versions.insert(key, item);
                         }
                     }
@@ -4087,10 +4593,32 @@ impl<'f> Eval<'f> {
     }
 }
 
+/// Every version that a package reference can have.
+#[derive(Debug)]
+struct Versions {
+    all: Vec<String>,
+    /// They are those of its `PackageVersion`.
+    central: bool,
+    /// There is one, and the reference has it in every build.
+    sure: bool,
+}
+
+/// What a project refers to. The rest of its evaluation is not kept: the
+/// properties of thousands of projects take much memory.
+#[derive(Debug)]
+struct Refs<'f> {
+    /// With the versions that [`Eval::versions`] gives.
+    packages: Vec<(Item<'f>, Versions)>,
+    projects: Vec<Item<'f>>,
+    globals: Vec<Item<'f>>,
+    /// Project SDKs and tools.
+    tools: Vec<Item<'f>>,
+}
+
 #[derive(Debug)]
 struct ProjDraft<'f> {
     file: &'f SourceFile,
-    eval: Eval<'f>,
+    refs: Refs<'f>,
     id: String,
     id_prov: Provenance,
     confidence: Confidence,
@@ -4186,9 +4714,13 @@ fn eval_project<'f>(cx: &NetCx<'f>, f: &'f SourceFile, out: &mut Out<'_>) -> Pro
     };
     let packages = off(&ev, "importdirectorypackagesprops");
     if packages != Some(true) {
-        if let Some(p) = cx.find_up(dir, "Directory.Packages.props") {
-            ev.eval_file(cx, &p, 1, packages.is_none(), &mut groups, out);
+        let above = cx.find_up(dir, "Directory.Packages.props");
+        let (paths, sure) = ev.path_of(cx, f, "directorypackagespropspath", above, out);
+        let unsure = packages.is_none() || !sure;
+        for p in &paths {
+            ev.eval_file(cx, p, 1, unsure, &mut groups, out);
         }
+        ev.packages_file = !paths.is_empty();
     }
     let of_sdk = cx.docs.get(&f.path).is_some_and(|(_, doc)| {
         let names = |e: &xml_lite::Elem| e.attr("sdk").is_some() || e.name == "sdk";
@@ -4196,9 +4728,16 @@ fn eval_project<'f>(cx: &NetCx<'f>, f: &'f SourceFile, out: &mut Out<'_>) -> Pro
             .is_some_and(|root| names(root) || doc.children(root).any(names))
     });
     if of_sdk {
-        ev.default_name(stem);
+        ev.default_name(stem, true);
     }
     ev.eval_file(cx, &f.path, 0, false, &mut groups, out);
+    if !ev.named {
+        ev.default_name(stem, false);
+    }
+    if !ev.props.contains_key("targetname") {
+        let name = ev.props.get("assemblyname").cloned();
+        ev.props.extend(name.map(|p| ("targetname".to_string(), p)));
+    }
     if !ev.props.contains_key("_directorybuildtargetsfile") {
         ev.set_builtin(
             "_directorybuildtargetsfile",
@@ -4211,13 +4750,18 @@ fn eval_project<'f>(cx: &NetCx<'f>, f: &'f SourceFile, out: &mut Out<'_>) -> Pro
     let targets_path = (import_targets && !targets_name.contains("$("))
         .then(|| cx.find_up(dir, &targets_name))
         .flatten();
-    if let Some(p) = &targets_path {
+    let (paths, sure) = match import_targets {
+        true => ev.path_of(cx, f, "directorybuildtargetspath", targets_path, out),
+        false => (Vec::new(), true),
+    };
+    for p in &paths {
         ev.set_builtin("_directorybuildtargetsbasepath", format!("/{}", dirname(p)));
         ev.set_builtin("directorybuildtargetspath", format!("/{p}"));
-        ev.eval_file(cx, p, 1, targets_off.is_none(), &mut groups, out);
+        let unsure = targets_off.is_none() || !sure;
+        ev.eval_file(cx, p, 1, unsure, &mut groups, out);
     }
     ev.items(cx, &groups);
-    ev.drop_removed();
+    ev.settle();
 
     let file_prov = f.at(None);
     let at = |p: &Prop<'f>| {
@@ -4366,9 +4910,22 @@ fn eval_project<'f>(cx: &NetCx<'f>, f: &'f SourceFile, out: &mut Out<'_>) -> Pro
     } else {
         None
     };
+    let package_refs = std::mem::take(&mut ev.package_refs);
+    let with_versions = |r| {
+        let versions = ev.versions(&r);
+        (r, versions)
+    };
+    let packages = package_refs.into_iter().map(with_versions).collect();
+    ev.tools.append(&mut ev.cli_tools);
+    let refs = Refs {
+        packages,
+        projects: ev.project_refs,
+        globals: ev.global_refs,
+        tools: ev.tools,
+    };
     ProjDraft {
         file: f,
-        eval: ev,
+        refs,
         id,
         id_prov,
         confidence,
@@ -4566,6 +5123,33 @@ fn owner_module(
     (idx, Scope::Compile)
 }
 
+/// The versions `all` of the item `r` as one requirement. Where they, or
+/// whether `r` is there at all, are not `sure`, a note says so and the
+/// requirement does not count as one that was understood.
+fn package_version(
+    out: &mut Out<'_>,
+    r: &Item<'_>,
+    all: &[String],
+    sure: bool,
+) -> Option<Constraint> {
+    let v = any_of(all);
+    let shown = v.as_deref().unwrap_or("");
+    let why = if is_computed(shown) {
+        format!("version {shown:?} of {} needs evaluation", r.include)
+    } else if all.len() > 1 {
+        format!(
+            "version {shown:?} of {} needs evaluation: a condition decides it",
+            r.include
+        )
+    } else if !sure {
+        format!("whether {} is used so needs evaluation", r.include)
+    } else {
+        return v.map(|v| constraint(&v, nuget_range_ok(&v)));
+    };
+    out.info(r.prov(), DiagCode::UnevaluatedExpression, why);
+    v.map(|v| constraint(&v, false))
+}
+
 fn emit_project_deps(
     out: &mut Out<'_>,
     d: &ProjDraft<'_>,
@@ -4574,7 +5158,7 @@ fn emit_project_deps(
     dev_of: &HashMap<ModuleIdx, Option<bool>>,
     publishes: bool,
 ) {
-    let ev = &d.eval;
+    let refs = &d.refs;
     // A project the graph gives no publication (an application, test or
     // sample, by heuristics) keeps only literal outcomes; the rest have no
     // rule (`not_computed`), never `confirmed` for an artifact that may not
@@ -4610,40 +5194,26 @@ fn emit_project_deps(
         }
         false
     };
-    for r in &ev.package_refs {
+    for (r, Versions { all, central, sure }) in &refs.packages {
         if computed(out, r) {
             continue;
         }
-        let explicit = any_of(&r.version_override).or_else(|| any_of(&r.version));
-        let (c, source) = match explicit {
-            Some(v) => (Some(v), DepSource::Declared),
-            None => match ev.package_versions.get(&r.include.to_ascii_lowercase()) {
-                Some(pv) => (any_of(&pv.version), DepSource::CentralPackage),
-                None => {
-                    out.info(
-                        r.prov(),
-                        DiagCode::UnevaluatedExpression,
-                        format!(
-                            "PackageReference {} has no version and no central PackageVersion",
-                            r.include
-                        ),
-                    );
-                    (None, DepSource::Declared)
-                }
-            },
+        let source = match *central && any_of(all).is_some() {
+            true => DepSource::CentralPackage,
+            false => DepSource::Declared,
         };
-        let c = c.map(|v| {
-            let ok = !v.contains("$(") && nuget_range_ok(&v);
-            if v.contains("$(") {
-                out.info(
-                    r.prov(),
-                    DiagCode::UnevaluatedExpression,
-                    format!("version {v:?} of {} needs evaluation", r.include),
-                );
-            }
-            constraint(&v, ok)
-        });
-        let scope = if r.private_all {
+        if any_of(all).is_none() {
+            out.info(
+                r.prov(),
+                DiagCode::UnevaluatedExpression,
+                format!(
+                    "PackageReference {} has no version and no central PackageVersion",
+                    r.include
+                ),
+            );
+        }
+        let c = package_version(out, r, all, *sure);
+        let scope = if r.private_all() {
             Scope::Build.max(d.scope)
         } else {
             d.scope
@@ -4666,22 +5236,19 @@ fn emit_project_deps(
             provenance: r.prov(),
         });
     }
-    let globals = ev
-        .global_refs
-        .iter()
-        .map(|r| (r, DepSource::CentralPackage));
-    let tools = ev.tools.iter().chain(&ev.cli_tools);
-    let tools = tools.map(|r| (r, DepSource::Declared));
+    let globals = refs.globals.iter().map(|r| (r, DepSource::CentralPackage));
+    let tools = refs.tools.iter().map(|r| (r, DepSource::Declared));
     for (r, source) in globals.chain(tools) {
         if computed(out, r) {
             continue;
         }
+        let constraint = package_version(out, r, &r.version, !r.open);
         out.dep(Dependency {
             published: None,
             module: idx,
             coordinate: Coordinate::new(Ecosystem::Nuget, &r.include),
             raw_name: r.include.clone(),
-            constraint: any_of(&r.version).map(|v| constraint(&v, nuget_range_ok(&v))),
+            constraint,
             locked_version: None,
             scope: Scope::Build,
             source,
@@ -4690,8 +5257,11 @@ fn emit_project_deps(
         });
     }
     let proj_dir = dirname(&d.file.path);
-    for r in &ev.project_refs {
+    for r in &refs.projects {
         let prov = r.prov();
+        if r.open {
+            package_version(out, r, &[], false);
+        }
         let scope = if r.analyzer {
             Scope::Build.max(d.scope)
         } else {
@@ -5056,19 +5626,8 @@ mod msbuild_cond {
                     let op = match self.peek() {
                         Some(Tok::Eq) => true,
                         Some(Tok::Ne) => false,
-                        // A lone operand is a boolean: `true` / `false`.
-                        _ => {
-                            return Some(l.and_then(|v| {
-                                let v = v.trim();
-                                if v.eq_ignore_ascii_case("true") {
-                                    Some(true)
-                                } else if v.eq_ignore_ascii_case("false") {
-                                    Some(false)
-                                } else {
-                                    None
-                                }
-                            }));
-                        }
+                        // A lone operand is a boolean.
+                        _ => return Some(l.and_then(|v| boolean(&v))),
                     };
                     self.i += 1;
                     let Some(Tok::Val(r)) = self.peek().cloned() else {
@@ -5085,12 +5644,48 @@ mod msbuild_cond {
         }
     }
 
-    fn same(l: &str, r: &str) -> bool {
-        let (l, r) = (l.trim(), r.trim());
-        match (l.parse::<f64>(), r.parse::<f64>()) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => l.eq_ignore_ascii_case(r),
+    /// A boolean in any of the spellings of MSBuild.
+    fn boolean(s: &str) -> Option<bool> {
+        let is = |all: &[&str]| all.iter().any(|x| x.eq_ignore_ascii_case(s));
+        if is(&["true", "on", "yes", "!false", "!off", "!no"]) {
+            return Some(true);
         }
+        is(&["false", "off", "no", "!true", "!on", "!yes"]).then_some(false)
+    }
+
+    /// A number as MSBuild reads one: decimal without an exponent, or
+    /// hexadecimal.
+    fn number(s: &str) -> Option<f64> {
+        if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+            let digits = hex.bytes().all(|b| b.is_ascii_hexdigit());
+            let n = u32::from_str_radix(hex, 16).ok().filter(|_| digits)?;
+            return Some(f64::from(n.cast_signed()));
+        }
+        let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
+        let plain = digits.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+        s.parse().ok().filter(|_| plain)
+    }
+
+    /// Whether two operands are equal: as numbers or as booleans when both
+    /// are, else as text. An empty one equals only an empty one.
+    fn same(l: &str, r: &str) -> bool {
+        if l.is_empty() || r.is_empty() {
+            return l == r;
+        }
+        if let (Some(a), Some(b)) = (number(l), number(r)) {
+            return a == b;
+        }
+        if let (Some(a), Some(b)) = (boolean(l), boolean(r)) {
+            return a == b;
+        }
+        let upper = |s: &str| -> Vec<char> {
+            let one = |c: char| {
+                let mut up = c.to_uppercase();
+                up.next().filter(|_| up.next().is_none()).unwrap_or(c)
+            };
+            s.chars().map(one).collect()
+        };
+        upper(l) == upper(r)
     }
 
     #[cfg(test)]
@@ -5120,6 +5715,42 @@ mod msbuild_cond {
             assert_eq!(e("!('$(Off)' == 'true')"), Some(true));
             assert_eq!(e("$(On)"), Some(true));
             assert_eq!(e("'$(Ver)' == '1'"), Some(true));
+            // As MSBuild compares: what it gives for each was tried.
+            for (c, want) in [
+                ("'true' == 'on'", true),
+                ("'yes' == 'True'", true),
+                ("'$(On)' == '!off'", true),
+                ("'!no' == 'on'", true),
+                ("'!true' == 'no'", true),
+                ("'!yes' == 'FALSE'", true),
+                ("'!on' == '!true'", true),
+                ("'off' == '!false'", false),
+                ("'true' == '1'", false),
+                ("'! off' == 'true'", false),
+                ("' true ' == 'true'", false),
+                ("'$(Off)' == 'false'", false),
+                ("'$(Off)' == ' '", false),
+                ("true == yes", true),
+                ("yes", true),
+                ("'on'", true),
+                ("!off", true),
+                ("'!on'", false),
+                ("'1.0' == '1'", true),
+                ("'1.' == '+1'", true),
+                ("'-1' == '-1.0'", true),
+                ("'0x10' == '16'", true),
+                ("'0xffffffff' == '-1'", true),
+                ("'1e2' == '100'", false),
+                ("' 1' == '1'", false),
+                ("'1.0.0' == '1'", false),
+                ("'inf' == 'infinity'", false),
+                ("'a' == 'A'", true),
+                ("'\u{c9}' == '\u{e9}'", true),
+                ("'\u{df}' == 'SS'", false),
+            ] {
+                assert_eq!(e(c), Some(want), "{c}");
+            }
+            assert_eq!(e("'maybe'"), None);
             // Undecided: an unknown property, unless the rest decides.
             assert_eq!(e("'$(X)' == 'true'"), None);
             assert_eq!(e("'$(X)' == 'true' and '$(Off)' == 'true'"), Some(false));
@@ -7620,7 +8251,8 @@ n = "2"
         assert_eq!(nj.len(), 2, "one row per reference: {nj:#?}");
         for d in &nj {
             assert_eq!(d.source, DepSource::CentralPackage);
-            assert_eq!(d.constraint, Some(constraint("13.0.4", true)));
+            // Not every build has the row.
+            assert_eq!(d.constraint, Some(constraint("13.0.4", false)));
             assert_eq!(d.provenance.path, "src/Lib/Lib.csproj");
         }
         let lines: Vec<_> = nj.iter().map(|d| d.provenance.line).collect();
@@ -9018,7 +9650,9 @@ n = "2"
                     items(&format!(
                         "{}<PackageReference Update=\"X\" VersionOverride=\"2\" {c}/>",
                         x("1")
-                    )),
+                    )) + &props(
+                        "<ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>",
+                    ),
                     meta,
                 ),
                 (
@@ -9029,11 +9663,11 @@ n = "2"
                 ),
             ] {
                 let text = format!("<Project>{body}</Project>");
-                assert_eq!(
-                    project(&[("A.csproj", &text)], "A.csproj").0,
-                    [want],
-                    "{text}"
-                );
+                let files = [
+                    ("A.csproj", text.as_str()),
+                    ("Directory.Packages.props", "<Project/>"),
+                ];
+                assert_eq!(project(&files, "A.csproj").0, [want], "{text}");
             }
         }
     }
@@ -9066,6 +9700,725 @@ n = "2"
                 want,
                 "{text}"
             );
+        }
+    }
+
+    /// The packages of the project `path`, sorted, each with its version. `?`
+    /// stands behind a row that a note says is not certain.
+    fn marked(files: &[(&str, &str)], path: &str) -> Vec<String> {
+        let files: Vec<SourceFile> = files.iter().map(|(p, t)| file(p, t)).collect();
+        let out = run(&files);
+        let at = out.modules.iter().position(|m| m.manifest_path == path);
+        let rows = out
+            .dependencies
+            .iter()
+            .filter(|d| Some(d.module.0 as usize) == at);
+        let mut all: Vec<String> = rows
+            .map(|d| {
+                let c = d.constraint.as_ref();
+                let noted = out.diagnostics.iter().any(|n| {
+                    n.provenance == d.provenance && n.message.contains("needs evaluation")
+                });
+                assert!(
+                    c.is_none_or(|c| c.parsed != noted),
+                    "{d:?} {:?}",
+                    out.diagnostics
+                );
+                format!(
+                    "{} {}{}",
+                    d.coordinate.name,
+                    c.map_or("-", |c| c.raw.as_str()),
+                    if noted { " ?" } else { "" }
+                )
+            })
+            .collect();
+        all.sort();
+        all
+    }
+
+    /// One SDK project beside a `Directory.Packages.props`, if there is one.
+    fn sdk_rows(body: &str, central: &str) -> Vec<String> {
+        let app = format!("<Project Sdk=\"Microsoft.NET.Sdk\">{body}</Project>");
+        let props = format!(
+            "<Project><PropertyGroup><ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally></PropertyGroup>{central}</Project>"
+        );
+        let mut files = vec![("A.csproj", app.as_str())];
+        if !central.is_empty() {
+            files.push(("Directory.Packages.props", &props));
+        }
+        marked(&files, "A.csproj")
+    }
+
+    const TFM: &str = "Condition=\"'$(TargetFramework)' == 'net8.0'\"";
+
+    /// `GetPathOfFileAbove` and `GetDirectoryNameOfFileAbove` are followed, so
+    /// what the files do not set is known to be empty.
+    #[test]
+    fn an_import_of_a_file_above_is_followed() {
+        const ON: &str = "<Project><PropertyGroup><On>yes</On><V>1</V></PropertyGroup></Project>";
+        let body = "<ItemGroup Condition=\"'$(On)' == 'yes'\"><PackageReference Include=\"X\" Version=\"$(V)\"/></ItemGroup>";
+        for (import, rows) in [
+            // The root has `up.props`, and so has the folder of the project.
+            ("$([MSBuild]::GetPathOfFileAbove('up.props'))", vec!["x 2"]),
+            (
+                "$([MSBuild]::GetPathOfFileAbove('up.props', '$(MSBuildThisFileDirectory)../'))",
+                vec!["x 1"],
+            ),
+            (
+                "$([MSBuild]::GetPathOfFileAbove('$(Name)', '$(MSBuildThisFileDirectory)..\\'))",
+                vec!["x 1"],
+            ),
+            (
+                "$([MSBuild]::GetPathOfFileAbove(up.props, $(MSBuildThisFileDirectory)..))",
+                vec!["x 1"],
+            ),
+            (
+                "$([MSBuild]::GetDirectoryNameOfFileAbove('$(MSBuildThisFileDirectory)..', 'up.props'))\\up.props",
+                vec!["x 1"],
+            ),
+            ("$([MSBuild]::GetPathOfFileAbove('none.props'))", vec![]),
+            (
+                "$([MSBuild]::GetPathOfFileAbove('up.props', '$(MSBuildThisFileDirectory)../../..'))",
+                vec![],
+            ),
+            // A kind of file that is not looked at may be there.
+            (
+                "$([MSBuild]::GetPathOfFileAbove('up.tasks'))",
+                vec!["x $(V) ?"],
+            ),
+            (
+                "$([MSBuild]::GetPathOfFileAbove('$(Unset).props'))",
+                vec!["x $(V) ?"],
+            ),
+            (
+                "$([MSBuild]::GetPathOfFileAbove('a/up.props'))",
+                vec!["x $(V) ?"],
+            ),
+        ] {
+            let text = format!(
+                "<Project><PropertyGroup><Name>up.props</Name></PropertyGroup><Import Project=\"{import}\"/>{body}</Project>"
+            );
+            let files = [
+                ("a/A.csproj", text.as_str()),
+                ("up.props", ON),
+                ("a/up.props", &ON.replace("<V>1", "<V>2")),
+            ];
+            assert_eq!(marked(&files, "a/A.csproj"), rows, "{import}");
+        }
+        // A `Directory.Build.props` that finds the next one by its own name.
+        let next = "<Project><Import Project=\"$([MSBuild]::GetPathOfFileAbove('$(MSBuildThisFile)', '$(MSBuildThisFileDirectory)../'))\"/></Project>";
+        let files = [
+            ("a/b/A.csproj", &*format!("<Project>{body}</Project>")),
+            ("a/Directory.Build.props", next),
+            ("Directory.Build.props", ON),
+        ];
+        assert_eq!(marked(&files, "a/b/A.csproj"), ["x 1"]);
+    }
+
+    /// The path that the repository gives for the files that the toolset
+    /// imports.
+    #[test]
+    fn the_places_of_the_shared_files_can_be_set() {
+        let props = |p: &str| format!("<Project><PropertyGroup>{p}</PropertyGroup></Project>");
+        let central = |v: &str| {
+            format!(
+                "<Project><PropertyGroup><ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally></PropertyGroup><ItemGroup><PackageVersion Include=\"X\" Version=\"{v}\"/></ItemGroup></Project>"
+            )
+        };
+        let app = "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"X\"/></ItemGroup></Project>";
+        const EXTRA: &str = "<Project><ItemGroup><PackageReference Include=\"Y\" Version=\"1\"/></ItemGroup></Project>";
+        let dir = "$(MSBuildThisFileDirectory)eng/";
+        for (set, rows) in [
+            (String::new(), vec!["x 1"]),
+            (
+                format!("<DirectoryPackagesPropsPath>{dir}p.props</DirectoryPackagesPropsPath>"),
+                vec!["x 2"],
+            ),
+            (
+                format!(
+                    "<DirectoryPackagesPropsPath {TFM}>{dir}p.props</DirectoryPackagesPropsPath>"
+                ),
+                vec!["x 2 || 1 ?"],
+            ),
+            (
+                format!("<DirectoryBuildTargetsPath>{dir}t.targets</DirectoryBuildTargetsPath>"),
+                vec!["x 1", "y 1"],
+            ),
+        ] {
+            let above = props(&set);
+            let files = [
+                ("A.csproj", app),
+                ("Directory.Build.props", above.as_str()),
+                ("Directory.Packages.props", &central("1")),
+                ("eng/p.props", &central("2")),
+                ("eng/t.targets", EXTRA),
+            ];
+            assert_eq!(marked(&files, "A.csproj"), rows, "{set}");
+        }
+        let above =
+            props("<DirectoryPackagesPropsPath>$(Gone)p.props</DirectoryPackagesPropsPath>");
+        let (_, notes) = told("Directory.Build.props", &above);
+        assert!(notes.is_empty());
+        let out = run(&[file("A.csproj", app), file("Directory.Build.props", &above)]);
+        assert!(
+            out.diagnostics
+                .iter()
+                .any(|d| d.provenance.path == "Directory.Build.props"
+                    && d.message.starts_with("import \"$(Gone)p.props\"")),
+            "{:?}",
+            out.diagnostics
+        );
+    }
+
+    /// Names that the toolset gives a default have none before it does.
+    #[test]
+    fn a_name_of_the_toolset_is_empty_until_it_is_set() {
+        let row = |n: &str, c: &str| format!("<{n} Condition=\"{c}\">yes</{n}>");
+        let ask = |p: &str| {
+            [
+                row(&format!("{p}A"), "'$(AssemblyName)' == ''"),
+                row(&format!("{p}R"), "'$(RootNamespace)' == ''"),
+                row(&format!("{p}T"), "'$(TargetName)' == ''"),
+            ]
+            .concat()
+        };
+        let items: String = ["P", "B", "E"]
+            .iter()
+            .flat_map(|p| ["A", "R", "T"].map(|n| format!("{p}{n}")))
+            .map(|n| {
+                format!("<PackageReference Include=\"{n}\" Version=\"1\" Condition=\"'$({n})' == 'yes'\"/>")
+            })
+            .chain([String::from(
+                "<PackageReference Include=\"End\" Version=\"1\" Condition=\"'$(AssemblyName)' == 'A' And '$(TargetName)' == 'A'\"/>"
+            )])
+            .collect();
+        for (root, rows) in [
+            // What MSBuild gives for an SDK project and for an older one.
+            (
+                "<Project Sdk=\"Microsoft.NET.Sdk\">",
+                vec!["bt 1", "end 1", "pa 1", "pr 1", "pt 1"],
+            ),
+            (
+                "<Project>",
+                vec![
+                    "ba 1", "br 1", "bt 1", "end 1", "er 1", "pa 1", "pr 1", "pt 1",
+                ],
+            ),
+        ] {
+            let app = format!(
+                "{root}<PropertyGroup>{}</PropertyGroup><ItemGroup>{items}</ItemGroup></Project>",
+                ask("B")
+            );
+            let of = |p: &str| {
+                format!(
+                    "<Project><PropertyGroup>{}</PropertyGroup></Project>",
+                    ask(p)
+                )
+            };
+            let files = [
+                ("A.csproj", app.as_str()),
+                ("Directory.Build.props", &of("P")),
+                ("Directory.Build.targets", &of("E")),
+            ];
+            assert_eq!(marked(&files, "A.csproj"), rows, "{root}");
+        }
+        // The name of the package hangs on it.
+        let above = "<Project><PropertyGroup Condition=\"'$(AssemblyName)'==''\"><AssemblyName>Org.$(MSBuildProjectName)</AssemblyName></PropertyGroup></Project>";
+        let files = [
+            ("A.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\"/>"),
+            ("Directory.Build.props", above),
+        ];
+        assert_eq!(project(&files, "A.csproj").1, ["org.a"]);
+    }
+
+    /// What no file sets is empty, but not when the SDK has a default for it.
+    #[test]
+    fn a_default_of_the_sdk_is_not_an_empty_value() {
+        let other = "<Project><PropertyGroup><Mine>true</Mine><Deterministic>false</Deterministic></PropertyGroup></Project>";
+        for (condition, want) in [
+            ("'$(Mine)' == ''", vec!["x 1"]),
+            ("'$(Mine)' != ''", vec![]),
+            ("'$(Deterministic)' == ''", vec!["x 1 ?"]),
+            ("'$(Deterministic)' == 'true'", vec!["x 1 ?"]),
+        ] {
+            let app = format!(
+                "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"X\" Version=\"1\" Condition=\"{condition}\"/></ItemGroup></Project>"
+            );
+            let files = [("A.csproj", app.as_str()), ("b/o.props", other)];
+            assert_eq!(marked(&files, "A.csproj"), want, "{condition}");
+        }
+    }
+
+    /// In place of a `VersionOverride` that is empty or may be, the version of
+    /// the `PackageVersion` counts.
+    #[test]
+    fn an_override_that_may_be_empty_leaves_the_central_version() {
+        const CENTRAL: &str =
+            "<ItemGroup><PackageVersion Include=\"X\" Version=\"1\"/></ItemGroup>";
+        let two = format!(
+            "<ItemGroup><PackageVersion Include=\"X\" Version=\"1\"/><PackageVersion Update=\"X\" Version=\"3\" {TFM}/></ItemGroup>"
+        );
+        let with = |inner: &str| {
+            format!(
+                "<ItemGroup><PackageReference Include=\"X\">{inner}</PackageReference></ItemGroup>"
+            )
+        };
+        let later = |a: &str| {
+            format!(
+                "<ItemGroup><PackageReference Include=\"X\"/><PackageReference Update=\"X\" {a}/></ItemGroup>"
+            )
+        };
+        for (body, central, want) in [
+            (with(""), CENTRAL, "x 1"),
+            (with(""), &two, "x 1 || 3 ?"),
+            (with("<VersionOverride>2</VersionOverride>"), &two, "x 2"),
+            (with("<VersionOverride></VersionOverride>"), CENTRAL, "x 1"),
+            (
+                with(&format!("<VersionOverride {TFM}>2</VersionOverride>")),
+                CENTRAL,
+                "x 1 || 2 ?",
+            ),
+            (
+                with(&format!("<VersionOverride {TFM}>2</VersionOverride>")),
+                &two,
+                "x 1 || 3 || 2 ?",
+            ),
+            (later("VersionOverride=\"2\""), CENTRAL, "x 2"),
+            (later("VersionOverride=\"\""), CENTRAL, "x 1"),
+            // An `Update` that may set nothing changes nothing then.
+            (
+                format!(
+                    "<ItemGroup><PackageReference Include=\"X\" VersionOverride=\"2\"/><PackageReference Update=\"X\"><VersionOverride {TFM}>3</VersionOverride></PackageReference></ItemGroup>"
+                ),
+                CENTRAL,
+                "x 2 || 3 ?",
+            ),
+            (
+                later(&format!("VersionOverride=\"2\" {TFM}")),
+                CENTRAL,
+                "x 1 || 2 ?",
+            ),
+            // The same for a version that is given twice.
+            (
+                with(&format!("<Version {TFM}>2</Version>")),
+                CENTRAL,
+                "x 1 || 2 ?",
+            ),
+        ] {
+            assert_eq!(sdk_rows(&body, central), [want], "{body} {central}");
+        }
+        // Without central versions NuGet reads only `Version`.
+        let own = "<ItemGroup><PackageReference Include=\"X\" Version=\"1\" VersionOverride=\"2\"/></ItemGroup>";
+        assert_eq!(sdk_rows(own, ""), ["x 1"]);
+        let none = "<ItemGroup><PackageReference Include=\"X\" VersionOverride=\"2\"/></ItemGroup>";
+        assert_eq!(sdk_rows(none, ""), ["x 2 ?"]);
+        // Whether they are used can be open.
+        let open = format!(
+            "<PropertyGroup><ManagePackageVersionsCentrally {TFM}>false</ManagePackageVersionsCentrally></PropertyGroup>{own}"
+        );
+        assert_eq!(sdk_rows(&open, CENTRAL), ["x 2 || 1 ?"]);
+    }
+
+    /// What depends on a condition that is not evaluated says so in its row.
+    #[test]
+    fn a_row_that_a_condition_decides_is_marked() {
+        const X: &str = "<PackageReference Include=\"X\" Version=\"1\"/>";
+        let items = |i: &str| format!("<ItemGroup>{i}</ItemGroup>");
+        for (body, want) in [
+            (items(X), vec!["x 1"]),
+            (items(&X.replace("/>", &format!(" {TFM}/>"))), vec!["x 1 ?"]),
+            (format!("<ItemGroup {TFM}>{X}</ItemGroup>"), vec!["x 1 ?"]),
+            (
+                format!("<Choose><When {TFM}>{}</When></Choose>", items(X)),
+                vec!["x 1 ?"],
+            ),
+            (
+                items(&X.replace("/>", " Condition=\"'a' == 'A'\"/>")),
+                vec!["x 1"],
+            ),
+            // A version under a condition, and none otherwise.
+            (
+                items(&format!(
+                    "<PackageReference Include=\"X\"><Version {TFM}>1</Version></PackageReference>"
+                )),
+                vec!["x 1 ?"],
+            ),
+            // An id that can be one of two.
+            (
+                format!(
+                    "<PropertyGroup><P>X</P><P {TFM}>Y</P></PropertyGroup>{}",
+                    items("<PackageReference Include=\"$(P)\" Version=\"1\"/>")
+                ),
+                vec!["x 1 ?", "y 1 ?"],
+            ),
+            // Removed perhaps, for certain, and by a pattern.
+            (
+                items(&format!("{X}<PackageReference Remove=\"x\" {TFM}/>")),
+                vec!["x 1 ?"],
+            ),
+            (
+                items(&format!("{X}<PackageReference Remove=\"x\"/>")),
+                vec![],
+            ),
+            (
+                items(&format!("<PackageReference Remove=\"x\"/>{X}")),
+                vec!["x 1"],
+            ),
+            (
+                items(&format!(
+                    "{X}<PackageReference Remove=\"@(PackageReference)\"/>"
+                )),
+                vec![],
+            ),
+            (
+                items(&format!("{X}<PackageReference Remove=\"*\"/>")),
+                vec![],
+            ),
+            (
+                items(&format!("{X}<PackageReference Remove=\"*\" {TFM}/>")),
+                vec!["x 1 ?"],
+            ),
+            (
+                items(&format!("{X}<PackageReference Remove=\"X*\"/>")),
+                vec!["x 1 ?"],
+            ),
+            (
+                items(&format!("{X}<PackageReference Remove=\"@(Other)\"/>")),
+                vec!["x 1 ?"],
+            ),
+            (
+                items(&format!("<PackageReference Remove=\"X*\"/>{X}")),
+                vec!["x 1"],
+            ),
+            // One that can be one of two takes neither away.
+            (
+                format!(
+                    "<PropertyGroup><P>X</P><P {TFM}>Y</P></PropertyGroup>{}",
+                    items(&format!("{X}<PackageReference Remove=\"$(P)\"/>"))
+                ),
+                vec!["x 1 ?"],
+            ),
+            (
+                format!(
+                    "<PropertyGroup><P>X</P><P {TFM}>Y</P></PropertyGroup>{}",
+                    items(&format!(
+                        "{X}<PackageReference Update=\"$(P)\" Version=\"2\"/>"
+                    ))
+                ),
+                vec!["x 1 || 2 ?"],
+            ),
+            (
+                items(&format!(
+                    "{X}<PackageReference Update=\"*\" Version=\"2\"/>"
+                )),
+                vec!["x 1 || ... ?"],
+            ),
+            (
+                items(&format!(
+                    "{X}<PackageReference Update=\"*\" PrivateAssets=\"all\"/>"
+                )),
+                vec!["x 1"],
+            ),
+            (
+                items("<PackageReference Include=\"X;Y\" Exclude=\"x\" Version=\"1\"/>"),
+                vec!["y 1"],
+            ),
+            (
+                items("<PackageReference Include=\"X\" Exclude=\"@(No)\" Version=\"1\"/>"),
+                vec!["x 1 ?"],
+            ),
+            (
+                items("<PackageReference Include=\"X\" Version=\"%(Other.V)\"/>"),
+                vec!["x %(Other.V) ?"],
+            ),
+            // The other kinds of items.
+            (
+                items(&format!(
+                    "<PackageDownload Include=\"X\" Version=\"[1]\" {TFM}/>"
+                )),
+                vec!["x [1] ?"],
+            ),
+            (
+                items(
+                    "<GlobalPackageReference Include=\"X\" Version=\"1\"/><GlobalPackageReference Update=\"X\" Version=\"2\"/>",
+                ),
+                vec!["x 2"],
+            ),
+            (
+                items(
+                    "<GlobalPackageReference Include=\"X\" Version=\"1\"/><PackageReference Update=\"X\" Version=\"2\"/>",
+                ),
+                vec!["x 1"],
+            ),
+            (
+                items(&format!("<ProjectReference Include=\"b/B.csproj\" {TFM}/>")),
+                vec!["b - ?"],
+            ),
+            (
+                items("<ProjectReference Include=\"b/B.csproj\"/>"),
+                vec!["b -"],
+            ),
+        ] {
+            let text = format!("<Project>{body}</Project>");
+            let files = [("A.csproj", text.as_str()), ("b/B.csproj", "<Project/>")];
+            assert_eq!(marked(&files, "A.csproj"), want, "{body}");
+        }
+    }
+
+    /// Two items on one line are two rows when their versions differ.
+    #[test]
+    fn two_items_on_one_line_keep_their_versions() {
+        let item = |v: &str| format!("<PackageReference Include=\"X\" Version=\"{v}\"/>");
+        for (items, want) in [
+            (item("1") + &item("2"), vec!["x 1", "x 2"]),
+            (item("1") + &item("1"), vec!["x 1"]),
+        ] {
+            assert_eq!(
+                sdk_rows(&format!("<ItemGroup>{items}</ItemGroup>"), ""),
+                want
+            );
+        }
+    }
+
+    /// The same for the central versions.
+    #[test]
+    fn a_central_version_that_a_condition_decides_is_marked() {
+        const X: &str = "<PackageVersion Include=\"X\" Version=\"1\"/>";
+        let body = "<ItemGroup><PackageReference Include=\"X\"/></ItemGroup>";
+        for (items, want) in [
+            (X.to_string(), "x 1"),
+            (
+                format!("{X}<PackageVersion Include=\"X\" Version=\"2\"/>"),
+                "x 2",
+            ),
+            (
+                format!("{X}<PackageVersion Include=\"X\" Version=\"2\" {TFM}/>"),
+                "x 1 || 2 ?",
+            ),
+            (
+                format!("<PackageVersion Include=\"X\" Version=\"2\" {TFM}/>"),
+                "x 2 ?",
+            ),
+            (format!("{X}<PackageVersion Remove=\"X\" {TFM}/>"), "x 1 ?"),
+            (format!("{X}<PackageVersion Remove=\"X\"/>"), "x -"),
+            (format!("{X}<PackageVersion Remove=\"*\"/>"), "x -"),
+            (format!("{X}<PackageVersion Remove=\"*\" {TFM}/>"), "x 1 ?"),
+            (format!("{X}<PackageVersion Remove=\"Y*\"/>"), "x 1 ?"),
+            (
+                format!("{X}<PackageVersion Update=\"*\" Version=\"2\"/>"),
+                "x 1 || ... ?",
+            ),
+            (
+                format!("{X}<PackageVersion Update=\"X\" Other=\"2\"/>"),
+                "x 1",
+            ),
+        ] {
+            let central = format!("<ItemGroup>{items}</ItemGroup>");
+            assert_eq!(sdk_rows(body, &central), [want], "{items}");
+        }
+    }
+
+    /// Which assets of a package reach a user is open when a condition
+    /// decides it, and the last `Update` counts.
+    #[test]
+    fn the_assets_of_a_package_under_a_condition_are_open() {
+        let scope = |inner: &str| {
+            let text = format!(
+                "<Project><ItemGroup><PackageReference Include=\"X\" Version=\"1\">{inner}</ItemGroup></Project>"
+            );
+            let o = run(&[file("A.csproj", &text)]);
+            let d = one(&o, Ecosystem::Nuget, "x", DepSource::Declared);
+            let why = d.published.as_ref().and_then(|p| p.why.clone());
+            (d.scope, why.unwrap_or_default())
+        };
+        const NONE: &str = "";
+        const OPEN: &str = "computed_config";
+        const NEXT: &str = "</PackageReference><PackageReference Update=\"X\"";
+        for (inner, want, why) in [
+            (
+                "<PrivateAssets>all</PrivateAssets></PackageReference>".to_string(),
+                Scope::Build,
+                NONE,
+            ),
+            (
+                format!("<PrivateAssets {TFM}>all</PrivateAssets></PackageReference>"),
+                Scope::Compile,
+                OPEN,
+            ),
+            (
+                format!("{NEXT} PrivateAssets=\"all\"/>"),
+                Scope::Build,
+                NONE,
+            ),
+            (
+                format!("{NEXT} PrivateAssets=\"all\" {TFM}/>"),
+                Scope::Compile,
+                OPEN,
+            ),
+            (
+                format!(
+                    "{NEXT} PrivateAssets=\"all\" {TFM}/><PackageReference Update=\"X\" PrivateAssets=\"all\"/>"
+                ),
+                Scope::Build,
+                NONE,
+            ),
+            (
+                format!("{NEXT}><PrivateAssets {TFM}>all</PrivateAssets></PackageReference>"),
+                Scope::Compile,
+                OPEN,
+            ),
+        ] {
+            let (scope, got) = scope(&inner);
+            assert_eq!((scope, got.as_str()), (want, why), "{inner}");
+        }
+    }
+
+    /// Many items of one id and many that change it: the work grows with their
+    /// number, and a list of versions that was cut says so.
+    #[test]
+    fn many_updates_of_one_package_take_linear_work() {
+        let text = |n: usize| {
+            let items = "<PackageReference Include=\"P\" Version=\"1\"/>\n".repeat(n);
+            let updates: String = (0..n)
+                .map(|i| {
+                    format!("<PackageReference Update=\"P\" Version=\"2.{i}\" Condition=\"'$(TargetFramework)' == 'n{i}'\"/>")
+                })
+                .collect();
+            format!("<Project><ItemGroup>{items}{updates}</ItemGroup></Project>")
+        };
+        let steps = |n: usize| {
+            let files = [file("A.csproj", &text(n))];
+            crate::work::steps_of(|| drop(run(&files)))
+        };
+        let (few, many) = (steps(150), steps(600));
+        assert!(many < 5 * few, "{few} {many}");
+        let versions = |n: usize| marked(&[("A.csproj", &text(n))], "A.csproj").remove(0);
+        let up_to = |n: usize| (0..n).map(|i| format!(" || 2.{i}")).collect::<String>();
+        assert_eq!(versions(15), format!("p 1{} ?", up_to(15)));
+        assert_eq!(versions(16), format!("p 1{} || ... ?", up_to(15)));
+        assert_eq!(versions(40), versions(16));
+    }
+
+    /// A property with more values than are followed is not known, and so is
+    /// a text of several such.
+    #[test]
+    fn a_value_with_too_many_ways_is_not_known() {
+        let set = |p: &str, n: usize| -> String {
+            (0..n)
+                .map(|i| match i {
+                    0 => format!("<{p}>0</{p}>"),
+                    i => format!("<{p} Condition=\"'$(TargetFramework)' == 'n{i}'\">{i}</{p}>"),
+                })
+                .collect()
+        };
+        let row = |props: String, v: &str| {
+            let text = format!(
+                "<Project><PropertyGroup>{props}</PropertyGroup><ItemGroup><PackageReference Include=\"X\" Version=\"{v}\"/></ItemGroup></Project>"
+            );
+            marked(&[("A.csproj", &text)], "A.csproj").remove(0)
+        };
+        assert_eq!(
+            row(set("A", 8), "$(A)"),
+            "x 0 || 1 || 2 || 3 || 4 || 5 || 6 || 7 ?"
+        );
+        assert_eq!(row(set("A", 9), "$(A)"), "x $(a) ?");
+        let two = |a, b| set("A", a) + &set("B", b);
+        assert_eq!(row(two(2, 4), "$(A).$(B)").matches("||").count(), 7);
+        assert_eq!(row(two(3, 3), "$(A).$(B)"), "x $(A).$(B) ?");
+    }
+
+    /// The condition on a property that asks for the property itself, when
+    /// that may already have a value.
+    #[test]
+    fn a_default_for_a_property_that_may_have_a_value_is_open() {
+        for (before, want) in [
+            ("", "x 2"),
+            ("<Version></Version>", "x 2"),
+            ("<Version>1</Version>", "x 1"),
+            (&format!("<Version {TFM}>1</Version>"), "x 1 || 2 ?"),
+            ("<Version>$(Gone)</Version>", "x $(Gone) || 2 ?"),
+        ] {
+            let text = format!(
+                "<Project><PropertyGroup>{before}<Version Condition=\"'$(Version)' == ''\">2</Version></PropertyGroup><ItemGroup><PackageReference Include=\"X\" Version=\"$(Version)\"/></ItemGroup></Project>"
+            );
+            assert_eq!(
+                marked(&[("A.csproj", &text)], "A.csproj"),
+                [want],
+                "{before}"
+            );
+        }
+        // The version of a package that is one of several is not given.
+        for (condition, want) in [("", Some("2")), (TFM, None)] {
+            let text = format!(
+                "<Project><PropertyGroup><Version>1</Version><Version {condition}>2</Version></PropertyGroup></Project>"
+            );
+            let o = run(&[file("A.csproj", &text)]);
+            assert_eq!(o.publications[0].version.as_deref(), want, "{condition}");
+        }
+    }
+
+    /// An assembly name that may be empty is the name of the project then.
+    #[test]
+    fn an_assembly_name_that_may_be_empty_has_the_default_there() {
+        let above = format!(
+            "<Project><PropertyGroup><AssemblyName></AssemblyName><AssemblyName {TFM}>Other</AssemblyName></PropertyGroup></Project>"
+        );
+        let app = "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"$(AssemblyName).Core\" Version=\"1\"/></ItemGroup></Project>";
+        let files = [("A.csproj", app), ("Directory.Build.props", above.as_str())];
+        assert_eq!(marked(&files, "A.csproj"), ["a.core 1 ?", "other.core 1 ?"]);
+    }
+
+    /// An import by a path that may be empty, or whose condition only asks
+    /// whether the path is there.
+    #[test]
+    fn an_import_by_a_path_that_may_be_empty() {
+        const O: &str = "<Project><ItemGroup><PackageReference Include=\"Y\" Version=\"1\"/></ItemGroup></Project>";
+        const ABOVE: &str =
+            "$([MSBuild]::GetPathOfFileAbove('o.props', '$(MSBuildThisFileDirectory)'))";
+        let itself = format!("<Import Project=\"{ABOVE}\" Condition=\"'{ABOVE}' != ''\"/>");
+        let other = format!("<Import Project=\"{ABOVE}\" Condition=\"'{ABOVE}' == ''\"/>");
+        let by = |v: &str| {
+            format!(
+                "<PropertyGroup><F></F><F {TFM}>{v}</F></PropertyGroup><Import Project=\"$(F)\"/>"
+            )
+        };
+        for (import, rows, noted) in [
+            (itself, vec!["y 1"], false),
+            (other, vec!["y 1 ?"], false),
+            (by("o.props"), vec!["y 1 ?"], false),
+            // The folder of the project is no file to import.
+            (by("gone.props"), vec![], true),
+        ] {
+            let text = format!("<Project>{import}</Project>");
+            let files = [("A.csproj", text.as_str()), ("o.props", O)];
+            assert_eq!(marked(&files, "A.csproj"), rows, "{import}");
+            let imports = |d: &Diagnostic| d.message.starts_with("import");
+            let out = run(&[file("A.csproj", &text), file("o.props", O)]);
+            assert_eq!(out.diagnostics.iter().any(imports), noted, "{import}");
+        }
+    }
+
+    /// The shared files count perhaps when a condition may switch them off.
+    #[test]
+    fn a_switch_under_a_condition_leaves_the_shared_file_open() {
+        let app = "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"X\"/></ItemGroup></Project>";
+        const CENTRAL: &str = "<Project><PropertyGroup><ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally></PropertyGroup><ItemGroup><PackageVersion Include=\"X\" Version=\"1\"/></ItemGroup></Project>";
+        const LAST: &str = "<Project><ItemGroup><PackageReference Include=\"Y\" Version=\"1\"/></ItemGroup></Project>";
+        for (condition, want) in [
+            ("Condition=\"'a' == 'b'\"", vec!["x 1", "y 1"]),
+            (TFM, vec!["x 1 ?", "y 1 ?"]),
+            ("", vec!["x -"]),
+        ] {
+            let above = format!(
+                "<Project><PropertyGroup><ImportDirectoryPackagesProps {condition}>false</ImportDirectoryPackagesProps><ImportDirectoryBuildTargets {condition}>false</ImportDirectoryBuildTargets></PropertyGroup></Project>"
+            );
+            let files = [
+                ("A.csproj", app),
+                ("Directory.Build.props", above.as_str()),
+                ("Directory.Packages.props", CENTRAL),
+                ("Directory.Build.targets", LAST),
+            ];
+            assert_eq!(marked(&files, "A.csproj"), want, "{condition}");
         }
     }
 
