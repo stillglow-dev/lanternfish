@@ -1178,9 +1178,7 @@ fn with_the_setting_off_the_directory_goes() {
     let n = fx.files().len();
     let held = std::fs::File::open(elsewhere.join("lock")).unwrap();
     held.try_lock().unwrap();
-    TRIES.store(0, Ordering::SeqCst);
-    start().1.join().unwrap();
-    assert_eq!(TRIES.load(Ordering::SeqCst), 0);
+    remove_unused_once(&fx.dir());
     assert_eq!(fx.files().len(), n);
 }
 

@@ -1264,6 +1264,24 @@ mod tests {
         assert_eq!(n, 3);
     }
 
+    /// Neither what opens a directory nor what sets its mode follows a link.
+    #[test]
+    fn no_link_is_followed_below_an_open_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let theirs = tmp.path().join("theirs");
+        std::fs::create_dir(&theirs).unwrap();
+        let mode = || std::fs::metadata(&theirs).unwrap().permissions().mode() & 0o777;
+        std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o750)).unwrap();
+        std::os::unix::fs::symlink(&theirs, tmp.path().join("link")).unwrap();
+        let dir = open_dir(tmp.path()).unwrap();
+        assert!(open_at(&dir, c"theirs", libc::O_DIRECTORY).is_ok());
+        assert!(open_at(&dir, c"link", libc::O_DIRECTORY).is_err());
+        private_at(&dir, c"link");
+        assert_eq!(mode(), 0o750);
+        private_at(&dir, c"theirs");
+        assert_eq!(mode(), 0o700);
+    }
+
     /// What `check-config` counts: space on disk, not length, and nothing in
     /// a directory of another user, from which this one may not remove it.
     #[test]
