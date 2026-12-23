@@ -2040,7 +2040,7 @@ impl Scanner<'_> {
                     let t = self.tok(*j);
                     t.is_none_or(|t| t.is_p('=') || t.is_id("by") || t.is_p('{') || t.is_p('('))
                 };
-                k = (k..k + MAX_TYPE).find(ends).unwrap_or(k + 2);
+                k = (k..k + MAX_TYPE).find(ends)?;
             }
             if self.tok(k).is_some_and(|t| t.is_p('=')) {
                 let end = logical_end(self.toks, self.m, k + 1, true);

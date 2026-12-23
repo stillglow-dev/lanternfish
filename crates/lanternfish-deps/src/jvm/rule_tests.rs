@@ -1531,7 +1531,7 @@ fn every_word_on_other_projects_has_its_effect() {
 }
 
 /// `(root script, svc script, more files, what svc has)`: the value that
-/// Gradle gives, and whether it is certain. Each was run with Gradle 8.14.
+/// Gradle 8.14 gives, and whether it is certain.
 type Case = (
     &'static str,
     &'static str,
@@ -1682,6 +1682,21 @@ fn a_value_comes_from_the_nearest_place() {
             Some("2"),
             true,
         ),
+        // One that was not seen hides the next, or makes it a guess.
+        (
+            "",
+            "sv='2'\ndependencies { api \"org.ex:left:$sv\" }\n",
+            ONE,
+            Some("$sv"),
+            false,
+        ),
+        (
+            "",
+            "if (x) { sv='2' }\ndependencies { api \"org.ex:left:$sv\" }\n",
+            ONE,
+            Some("1"),
+            false,
+        ),
         // A value is made with those of its own place.
         (
             "ext.base='1'\next.sv=\"$base\"\n",
@@ -1730,8 +1745,8 @@ fn a_use_says_whose_value_it_is() {
         ("\"org.ex:left:${this.sv}\"", "2"),
         ("\"org.ex:left:${ext.sv}\"", "2"),
         ("\"org.ex:left:${ext.get('sv')}\"", "2"),
-        ("\"org.ex:left:${properties['sv']}\"", "2"),
-        ("\"org.ex:left:${properties.sv}\"", "2"),
+        ("\"org.ex:left:${project.properties['sv']}\"", "2"),
+        ("\"org.ex:left:${project.properties.sv}\"", "2"),
         ("\"org.ex:left:${project(':svc').sv}\"", "2"),
         ("\"org.ex:left:${project(':').sv}\"", "1"),
         ("\"org.ex:left:${sv.toString()}\"", "2"),
@@ -1749,6 +1764,7 @@ fn a_use_says_whose_value_it_is() {
         "\"org.ex:left:${System.getProperty('sv')}\"",
         "\"org.ex:left:${providers.systemProperty('sv').get()}\"",
         "\"org.ex:left:${gradle.ext.sv}\"",
+        "\"org.ex:left:${properties.sv}\"",
     ] {
         assert!(!both(read).1, "{read}");
     }
@@ -1772,7 +1788,10 @@ fn a_use_says_whose_value_it_is() {
     let of = version_in("ext.sv='1'\n", svc, &[], "svc/build.gradle");
     assert_eq!(of, (Some("1".to_string()), true));
     // What every project has of its own.
-    for (name, certain) in [("version", false), ("name", false), ("group", false)] {
+    let names = "version group status description name path parent project rootProject \
+                 projectDir rootDir buildDir buildFile childProjects displayName gradle layout \
+                 logger providers tasks";
+    for (name, certain) in names.split_whitespace().map(|n| (n, false)) {
         let svc = format!("dependencies {{ api \"org.ex:left:${name}\" }}\n");
         let root = format!("ext.{name}='1'\n");
         assert_eq!(
@@ -1987,7 +2006,23 @@ fn a_map_that_is_handed_on_can_change() {
         assert!(!run(&format!("{map}{s}\n"), "").1, "root: {s}");
     }
     for s in [
+        "v.any { x }",
+        "v.collect { x }",
+        "v.collectEntries { x }",
+        "v.containsKey('b')",
+        "v.containsValue('b')",
         "v.each { k, x -> y }",
+        "v.entrySet()",
+        "v.every { x }",
+        "v.find { x }",
+        "v.findAll { x }",
+        "v.forEach { k, x -> y }",
+        "v.get('b')",
+        "v.isEmpty()",
+        "v.keySet()",
+        "v.size()",
+        "v.toString()",
+        "v.values()",
         "def w = v.b",
         "def w = v['b']",
         "for (e in v) { }",
@@ -2047,6 +2082,7 @@ fn a_script_that_is_applied_gives_values() {
         "if (x) { apply from: 'z.gradle' }",
         "subprojects { apply from: \"$rootDir/z.gradle\" }",
         "project(':svc').apply from: 'z.gradle'",
+        "def p = project(':svc')\np.apply from: 'z.gradle'",
     ] {
         assert!(!run(apply, "ext.sv='2'\n"), "{apply}");
         assert!(!run(apply, "ext[k]='2'\n"), "{apply}");
@@ -2286,6 +2322,47 @@ fn a_project_that_is_kept_is_noted() {
     ] {
         assert!(!reached(s), "{s}");
     }
+    // What leads from one project to others.
+    for w in "collect filter find findAll matching".split_whitespace() {
+        let s = format!("def c = rootProject.subprojects.{w} {{ x }}");
+        assert!(reached(&s), "{s}");
+    }
+    for w in "findProject('a') project('a') childProjects.get('a') childProjects.getAt('a') \
+              childProjects.values() subprojects.first() subprojects.toList() parent rootProject \
+              allprojects"
+        .split_whitespace()
+    {
+        let s = format!("def c = rootProject.{w}");
+        assert!(reached(&s), "{s}");
+    }
+    // The same in Kotlin.
+    let kotlin = |s: &str| {
+        let s = format!("{s}\n{adds}");
+        let files = [
+            ("settings.gradle.kts", "include(\"svc\", \"other\")\n"),
+            ("svc/build.gradle.kts", ""),
+            ("other/build.gradle.kts", s.as_str()),
+        ]
+        .map(|(p, t)| (p.to_string(), t.to_string()));
+        notes_of(&files).iter().any(|n| n == "svc/build.gradle.kts")
+    };
+    let api = "project(\":svc\").configurations[\"api\"]";
+    for s in [
+        "val c = @",
+        "val c: Configuration = @",
+        "val c: Provider<Configuration> = @",
+        "fun c() = @",
+        "fun c(): Configuration = @",
+        "val c by lazy { @ }",
+        "val c = listOf(@)",
+        "val c = mapOf(\"a\" to @)",
+        "extra[\"c\"] = @",
+    ] {
+        assert!(kotlin(&s.replace('@', api)), "{s}");
+    }
+    for s in ["f(@)", "x.y = @", "val c = @.files"] {
+        assert!(!kotlin(&s.replace('@', api)), "{s}");
+    }
     // The XML of a POM has dependencies of its own.
     let xml = "def c = rootProject.subprojects.findAll { x }\nconfigurations.api.more(d)\npom.withXml { asNode().dependencies.each { y } }\n";
     assert!(!svc_noted("", "", &[("other/build.gradle", xml)]));
@@ -2313,6 +2390,11 @@ fn a_source_counts_by_what_it_defines() {
     // Brackets without a partner: nothing says what is whose.
     let open = format!("{sets}fun Project.more() {{ dependencies.add(\"api\", d)\n");
     assert!(run(&open, "sourceSets { }\n"));
+    // Only a class can be the plugin that nothing registers.
+    let own = "plugins { id(\"left.own\") }\n";
+    assert!(!run(&format!("{sets}{adds}"), own));
+    let class = "class P : Plugin<Project> { override fun apply(p: Project) { p.dependencies.add(\"api\", d) } }\n";
+    assert!(run(class, own));
     // A class inside another.
     let inner = "object A { object B { fun f(p: Project) { p.dependencies.add(\"api\", d) } } }\nobject C { }\n";
     assert!(run(inner, "B.f(project)\n"));
@@ -2402,4 +2484,59 @@ fn a_block_in_a_block_is_for_the_inner_projects() {
     let two = format!("allprojects {{ subprojects {{ {dep} }} }}\n");
     assert_eq!(rows(&two), ["svc"]);
     assert_eq!(rows(&format!("allprojects {{ {dep} }}\n")), ["", "svc"]);
+}
+
+/// The group of a project is in its own property file, that of the root, or
+/// one between.
+#[test]
+fn a_group_comes_from_the_property_files() {
+    let run = |files: &[(&str, &str)]| {
+        let mut all = vec![
+            ("settings.gradle", "include 'svc', 'svc:in'\n"),
+            ("svc/in/build.gradle", "plugins { id 'maven-publish' }\n"),
+        ];
+        all.extend(files);
+        let all: Vec<_> = all
+            .iter()
+            .map(|(p, t)| (p.to_string(), t.to_string()))
+            .collect();
+        let out = parse_all(&all, &[]);
+        out.publications.first().map(|p| p.coordinate.name.clone())
+    };
+    let root = ("gradle.properties", "GROUP=org.root\n");
+    let between = ("svc/gradle.properties", "GROUP=org.svc\n");
+    let own = ("svc/in/gradle.properties", "GROUP=org.in\n");
+    assert_eq!(run(&[]), None);
+    assert_eq!(run(&[between]).as_deref(), Some("org.svc:in"));
+    assert_eq!(run(&[between, root]).as_deref(), Some("org.root:in"));
+    assert_eq!(run(&[between, root, own]).as_deref(), Some("org.in:in"));
+}
+
+/// `mavenBom` and `protoc` are for the project, and the last word of an alias
+/// is a part of it.
+#[test]
+fn rows_of_other_blocks_have_their_scope() {
+    use crate::model::Scope;
+    let files = [
+        (
+            "build.gradle",
+            "dependencyManagement { imports { mavenBom 'org.ex:bom:1' } }\nprotobuf { protoc { artifact = 'org.ex:protoc:1' } }\ndependencies { api libs.plugins.left.core\n api libs.plugins.left.core.markerCoordinates }\n",
+        ),
+        (
+            "gradle/libs.versions.toml",
+            "[plugins]\nleft-core = { id = \"org.left\", version = \"1\" }\n",
+        ),
+    ]
+    .map(|(p, t)| (p.to_string(), t.to_string()));
+    let out = parse_all(&files, &[]);
+    let of = |name: &str| -> Vec<Scope> {
+        let rows = out
+            .dependencies
+            .iter()
+            .filter(|d| d.coordinate.name == name);
+        rows.map(|d| d.scope).collect()
+    };
+    assert_eq!(of("org.ex:bom"), [Scope::Import]);
+    assert!(!of("org.ex:protoc").contains(&Scope::Test));
+    assert_eq!(of("org.left:org.left.gradle.plugin").len(), 2);
 }
