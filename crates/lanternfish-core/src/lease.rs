@@ -174,6 +174,15 @@ impl Lease {
         &self.lock
     }
 
+    /// Whether the lock file is still the one that was locked. Once it is
+    /// removed or replaced, another process can take a lease on the new one.
+    pub fn in_place(&self) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let ours = self.file.metadata();
+        let there = self.lock.symlink_metadata();
+        matches!((ours, there), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+    }
+
     /// The mode.
     pub fn mode(&self) -> LeaseMode {
         self.mode
@@ -283,6 +292,18 @@ mod tests {
         assert!(rec.contains("new run"), "{rec}");
         drop(l);
         assert_eq!(std::fs::read_to_string(lock_path(&dir)).unwrap(), "");
+    }
+
+    #[test]
+    fn a_lease_whose_lock_file_was_removed_or_replaced_is_not_in_place() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("m");
+        let a = Lease::exclusive(&dir, "first").unwrap();
+        assert!(a.in_place());
+        std::fs::remove_file(a.lock_file()).unwrap();
+        assert!(!a.in_place());
+        let b = Lease::exclusive(&dir, "second").unwrap();
+        assert!(b.in_place() && !a.in_place());
     }
 
     #[test]

@@ -41,7 +41,7 @@ use lanternfish_server::deps_union::{self, Pattern};
 use lanternfish_server::principal::Principal;
 use lanternfish_server::snapshot::{IndexSnapshot, StaticSource};
 use lanternfish_server::tools;
-use lanternfish_server::toolset::{Arm, Toolset};
+use lanternfish_server::toolset::{ARMS, Arm, Toolset};
 use lanternfish_server::visibility::{AllVisible, RefSetVisibility, Visibility};
 use serde_json::{Value, json};
 
@@ -1614,4 +1614,218 @@ fn the_text_cap_never_cuts_the_follow_up_block() {
             assert!(text.len() <= tools::MAX_TEXT_BYTES, "{tool} {fmt}");
         }
     }
+}
+
+/// The graph's `limit` and the response cap can cut one answer together:
+/// each is named, wherever the size fell.
+#[test]
+fn deps_answers_name_every_cut() {
+    let f = fx();
+    let c = open(&f.full, Arm::Deps);
+    let (mut both, mut limit_only) = (0, 0);
+    for fmt in ["concise", "detailed"] {
+        for limit in [1, 10, 50, 100, 150, 190, 199, 200] {
+            let args =
+                json!({"coordinate": "npm:bulk-dep", "limit": limit, "response_format": fmt});
+            let v = answer(&c, "alice", "lf_deps_dependents", &args);
+            let (e, r) = (&v["ok"], &v["ok"]["results"]);
+            let shown = r["results"].as_array().unwrap().len() as u64;
+            let total = r["total"].as_u64().unwrap();
+            let mut want = BTreeSet::new();
+            if total > limit {
+                want.insert("k_limit");
+            }
+            if shown < total.min(limit) {
+                want.insert("cap");
+            }
+            let t = &e["truncation_reason"];
+            let also = t["also"].as_array().into_iter().flatten();
+            let named: BTreeSet<&str> = std::iter::once(&t["kind"])
+                .chain(also)
+                .filter_map(Value::as_str)
+                .collect();
+            assert_eq!(named, want, "{args}: {t}");
+            both += usize::from(want.len() == 2);
+            limit_only += usize::from(want.len() == 1 && want.contains("k_limit"));
+        }
+    }
+    assert!(both > 0 && limit_only > 0, "{both} {limit_only}");
+}
+
+/// A core of any arm over the full fixture.
+fn arm_core(arm: Arm, budgets: Budgets) -> Core {
+    let deps = arm
+        .has_deps()
+        .then(|| DepsDb::open(&fx().full.graph).unwrap());
+    Core::with_config(
+        Arc::new(StaticSource::new(fx().full.snap.clone())),
+        Arc::new(AllVisible::new(t0())),
+        Arc::new(ManualClock::fixed()),
+        CoreConfig {
+            toolset: Toolset::new(arm, deps).unwrap(),
+            budgets,
+            ..Default::default()
+        },
+    )
+}
+
+/// `(tool, arguments, budgets)`: calls that two cuts shorten, on an arm
+/// that serves the tool.
+fn double_cuts() -> Vec<(&'static str, Value, Budgets)> {
+    let bytes = |verify_bytes_batch, response_bytes| Budgets {
+        verify_bytes_batch,
+        verify_bytes_interactive: verify_bytes_batch,
+        response_bytes,
+        ..Budgets::default()
+    };
+    let (all, wide) = (1 << 30, 256 << 10);
+    let bulk =
+        |fmt: &str| json!({"coordinate": "npm:bulk-dep", "limit": 199, "response_format": fmt});
+    vec![
+        (
+            "search_code",
+            json!({"query": "org.bulk:many", "k": 5}),
+            bytes(all, 700),
+        ),
+        (
+            "search_code",
+            json!({"query": "org.bulk:many", "k": 1}),
+            bytes(200, wide),
+        ),
+        ("glob", json!({"pattern": "**", "k": 5}), bytes(all, 400)),
+        (
+            "where_else",
+            json!({"target": {"snippet": "dep=org.bulk:many"}, "k": 5}),
+            bytes(all, 400),
+        ),
+        (
+            "where_else",
+            json!({"target": {"snippet": "dep=org.bulk:many"}, "k": 1}),
+            bytes(200, wide),
+        ),
+        (
+            "compare_revisions",
+            json!({"repo": "h/consumer", "base": "main", "head": "private", "patch": true, "k": 1}),
+            bytes(1, wide),
+        ),
+        (
+            "search_sets",
+            json!({"terms": {"A": {"query": "widget"}}, "expr": "NOT A", "within": "ref",
+                "refs": ["refs/**"], "limit": 1}),
+            bytes(1, wide),
+        ),
+        (
+            "verify_claims",
+            json!({"claims": [{"id": "i".repeat(100 << 10), "repo": "h/consumer",
+                "kind": "contains", "subject": {"query": "widget"}}]}),
+            bytes(1, wide),
+        ),
+        ("lf_deps_dependents", bulk("concise"), bytes(all, wide)),
+        ("lf_deps_dependents", bulk("detailed"), bytes(all, wide)),
+        (
+            "lf_deps_dependents",
+            json!({"coordinate": "maven:com.example:widget", "limit": 1}),
+            bytes(1, wide),
+        ),
+        (
+            "lf_deps_dependents",
+            json!({"coordinate": "maven:org.bulk:many"}),
+            bytes(1 << 12, wide),
+        ),
+    ]
+}
+
+/// The tools with at most one cut, whatever the call.
+const ONE_CUT: [&str; 5] = [
+    "list_tree",
+    "read_file",
+    "list_refs",
+    "list_repos",
+    "explain_query",
+];
+
+/// The `truncation_reason` of case `i` of [`double_cuts`] on the frozen
+/// `arm`, as the code from before every cut was named gives it.
+fn frozen_reason(arm: Arm, i: usize) -> Value {
+    let (kind, hint) = match (i, arm) {
+        (0, _) => (
+            "cap",
+            "response size cap: lower k or lines_per_file, or use mode=files",
+        ),
+        (1, Arm::SearchRanked1) => (
+            "budget",
+            "see skipped[] for what was not verified; ranked order scores every match; narrow \
+             with scope.path, file: or refs, or use order: \"canonical\" to stop at the first k",
+        ),
+        (1, _) => (
+            "k_limit",
+            "more files matched: raise k, or narrow the scope",
+        ),
+        (2, _) => ("cap", "response size cap: lower k or narrow the pattern"),
+        (3, _) => ("cap", "response size cap: lower k, or narrow scope or refs"),
+        (4, _) => (
+            "budget",
+            "see skipped[] for what was not checked; narrow scope or refs",
+        ),
+        (5, _) => ("k_limit", "more changes: pass results.cursor as cursor"),
+        (6, _) => (
+            "budget",
+            "the call's verification or listing budget ran out: the budget rows are under \
+             unknown; narrow scope.path or the terms, or split scope.repos",
+        ),
+        (7, _) => (
+            "cap",
+            "response size cap: re-run the cap claims in another call",
+        ),
+        (8 | 9, _) => (
+            "cap",
+            "response size cap: lower limit, narrow with version_range, or drop \
+             include_transitive / include_nonprimary",
+        ),
+        (10, _) => ("k_limit", "raise limit (at most 200)"),
+        // The union arm's text section: its sweep's budget and its row cap.
+        (11, Arm::Deps1Union) => (
+            "budget",
+            "the text sweep's verification or listing budget ran out: see skipped[] for the \
+             exact search_code call per ref",
+        ),
+        (11, _) => return Value::Null,
+        _ => panic!("case {i} has no pinned reason"),
+    };
+    json!({"kind": kind, "hint": hint})
+}
+
+/// A frozen arm answers as it did when it was frozen: whatever cuts an
+/// answer, `truncation_reason` is the `kind` and `hint` of before every cut
+/// was named, for every tool. The live arms name both cuts of the same
+/// calls.
+#[test]
+fn a_frozen_arm_names_the_first_cut_alone() {
+    let cases = double_cuts();
+    let mut live = BTreeSet::new();
+    for arm in ARMS {
+        let set = arm_core(arm, Budgets::default());
+        for tool in set.toolset().names() {
+            assert!(
+                cases.iter().any(|c| c.0 == tool)
+                    || ONE_CUT.contains(&tool)
+                    || tool.starts_with("lf_deps_"),
+                "{arm}: {tool} has no case here"
+            );
+        }
+        for (i, (tool, args, budgets)) in cases.iter().enumerate() {
+            if !set.toolset().contains(tool) {
+                continue;
+            }
+            let v = answer(&arm_core(arm, *budgets), "alice", tool, args);
+            let t = &v["ok"]["truncation_reason"];
+            if arm.is_frozen() {
+                assert_eq!(*t, frozen_reason(arm, i), "{arm} {tool} {i}");
+            } else if t.get("also").is_some() {
+                live.insert(*tool);
+            }
+        }
+    }
+    let every: BTreeSet<&str> = cases.iter().map(|c| c.0).collect();
+    assert_eq!(live, every, "a live arm names both cuts of each tool");
 }

@@ -4,8 +4,9 @@
 # script runs in a throwaway repository, with stand-ins for uname, cargo and
 # the Homebrew tools; the copy differs only in Homebrew's prefix and in one
 # more row in each of its two tables. The last
-# checks read the real tree: the names in the script and the job in
-# .github/workflows/ci.yml.
+# checks read the real tree: the names in the script, and when and how
+# .github/workflows/ci.yml runs it. What ci.yml asks the API is tested in
+# macos-results-test.sh.
 set -uo pipefail
 export LC_ALL=C
 
@@ -280,6 +281,48 @@ else
 fi
 parts="$(sed -n 's/^PARTS="\(.*\)"$/\1/p' "$SCRIPT" | sed 's/ /, /g')"
 check "ci.yml runs every part" 0 0 "$(cat "$ROOT/.github/workflows/ci.yml")" "^        part: \[$parts\]\$"
+
+# ---- when ci.yml runs them
+CI="$ROOT/.github/workflows/ci.yml"
+job() { awk -v want="  $1:" '/^  [A-Za-z0-9_-]+:$/ { in_job = ($0 == want) } /^[^ #]/ { in_job = 0 } in_job' "$CI"; }
+weekly="17 6 * * 0"
+daily="13 3,5,9,21 * * *"
+check "the gate stays weekly, the macOS tests are tried several times a day" 0 0 \
+  "$(sed -n 's/^    - cron: "\(.*\)"$/\1/p' "$CI" | tr '\n' '|')" "^17 6 \* \* 0|13 3,5,9,21 \* \* \*|\$"
+gate_job="$(job gate)"
+needed="$(job macos-needed)"
+macos="$(job macos)"
+check "... the gate on the weekly one only" 0 0 "$gate_job" \
+  "^    if: \${{ (github.event_name == 'schedule' && github.event.schedule == '$(sed 's/\*/\\*/g' <<<"$weekly")') || inputs.full }}\$"
+check "... the question on the daily ones only" 0 0 "$needed" \
+  "^    if: \${{ github.event_name == 'schedule' && github.event.schedule != '$(sed 's/\*/\\*/g' <<<"$weekly")' }}\$"
+check "... and the Macs after it, or by hand" 0 0 "$macos" \
+  "^    if: \${{ !cancelled() && ((github.event_name == 'schedule' && needs.macos-needed.outputs.run == 'true') || inputs.macos) }}\$"
+check "... which waits for it" 0 0 "$macos" '^    needs: macos-needed$'
+check "the step the question reads is the tests" 0 0 "$macos" '^      - name: tests$'
+summary="$(job macos-summary)"
+for j in "$needed" "$summary"; do
+  check "$(sed -n '1s/[ :]//gp' <<<"$j") may read, and nothing else" 0 0 \
+    "$(sed -n '/^    permissions:$/,/^    [a-z-]*:$/p' <<<"$j" | sed '1d;$d' | tr '\n' '|')" '^      actions: read|      contents: read|$'
+done
+check "... and no job may write" 0 0 "$(grep -c '^ *[a-z-]*: write' "$CI")" '^0$'
+# If one of these three lines were wrong, the answer would be empty, no Mac
+# would be asked for, and every daily run would be green.
+check "the answer comes from the script" 0 0 "$needed" '^        run: scripts/macos-results.sh needed$'
+check "... in the step the output names" 0 0 "$needed" '^        id: ask$'
+check "... as the output the Macs wait for" 0 0 "$needed" '^      run: \${{ steps.ask.outputs.run }}$'
+check "a failed step fails its job" 0 0 "$(grep -c 'continue-on-error' "$CI")" '^0$'
+check "a part that fails does not stop the others" 0 0 "$macos" '^      fail-fast: false$'
+check "a hung test script fails the step, before the job's own limit" 0 0 \
+  "$(grep -n 'timeout-minutes' <<<"$macos" | sed 's/^[0-9]*://' | tr '\n' '|')" '^    timeout-minutes: 90|        timeout-minutes: 75|$'
+check "after the Macs, whatever happened, a job says what came of them" 0 0 "$summary" \
+  "^    if: \${{ always() && needs.macos.result != 'skipped' }}\$"
+check "... it waits for them" 0 0 "$summary" '^    needs: macos$'
+check "... and asks the same script" 0 0 "$summary" '^        run: scripts/macos-results.sh summary$'
+check "a scheduled run is not stopped by a later one" 0 0 "$(cat "$CI")" \
+  "^  cancel-in-progress: \${{ github.event_name != 'schedule' }}\$"
+check "... and the weekly and the daily ones do not wait for each other" 0 0 "$(cat "$CI")" \
+  '^  group: .*-\${{ github.event.schedule }}$'
 
 if [ "$FAILS" -ne 0 ]; then
   echo "$FAILS check(s) failed"

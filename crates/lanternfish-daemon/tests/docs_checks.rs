@@ -1065,6 +1065,23 @@ fn operator_guide_systemd_secrets_are_credentials() {
     assert!(unit.contains("LoadCredential=tokens.json:/etc/lanternfish/secrets/tokens.json"));
 }
 
+/// The kernel killing one process of the service for memory does not stop
+/// the whole service (systemd's default, `OOMPolicy=stop`).
+#[test]
+fn the_unit_goes_on_after_a_memory_kill() {
+    let unit = read("ops/release/lanternfish.service");
+    let service = unit
+        .split("\n[Service]\n")
+        .nth(1)
+        .and_then(|s| s.split("\n[Install]\n").next())
+        .expect("a [Service] section");
+    let set: Vec<&str> = service
+        .lines()
+        .filter(|l| l.starts_with("OOMPolicy="))
+        .collect();
+    assert_eq!(set, ["OOMPolicy=continue"]);
+}
+
 // ------------------------------------------------- `up --wait` (R178)
 //
 // `quickstart.sh` starts with `docker compose up --wait <services()>`.

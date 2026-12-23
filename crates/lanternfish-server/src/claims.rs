@@ -726,27 +726,12 @@ pub fn call(
         results.push(c.claim(i, raw)?);
     }
     let concise = args.get("response_format").and_then(Value::as_str) != Some("detailed");
+    let over_budget = |rs: &[ClaimOut]| rs.iter().any(|r| r.reason_code == "budget");
+    // Before the cap: it may turn every budget claim into a cap one.
+    let budget_cut = over_budget(&results);
     let capped = cap(&mut results, concise);
-    let budget = results.iter().any(|r| r.reason_code == "budget");
-    let reason = if budget {
-        Some(TruncationReason {
-            also: Vec::new(),
-            kind: Truncation::Budget,
-            hint: Some(
-                "the call's verification budget ran out: re-run the budget claims alone, or \
-                 narrow their scope.path"
-                    .into(),
-            ),
-        })
-    } else if capped {
-        Some(TruncationReason {
-            also: Vec::new(),
-            kind: Truncation::Cap,
-            hint: Some("response size cap: re-run the cap claims in another call".into()),
-        })
-    } else {
-        None
-    };
+    let budget = over_budget(&results);
+    let reason = cut_reason(budget, budget_cut, capped);
     let mut skipped = std::mem::take(&mut c.skipped);
     // D104: verdicts drawn from the graph rest on the refs it covers; a
     // visible ref it does not cover is disclosed, as by the deps tools.
@@ -758,6 +743,22 @@ pub fn call(
         ..Envelope::of(&ctx, reason.is_none() && whole, reason, skipped, results)
     })
     .map_err(|_| ToolError::internal())
+}
+
+/// Why the answer is short: `budget` when a claim shown says so, else
+/// `cap`; each names the other when it cut too. `budget_cut`: a claim ran
+/// out of budget, shown or since turned into a `cap` one.
+fn cut_reason(budget: bool, budget_cut: bool, capped: bool) -> Option<TruncationReason> {
+    if budget {
+        let hint = "the call's verification budget ran out: re-run the budget claims alone, or \
+                    narrow their scope.path";
+        Some(TruncationReason::new(Truncation::Budget, hint).and(Truncation::Cap, capped))
+    } else if capped {
+        let hint = "response size cap: re-run the cap claims in another call";
+        Some(TruncationReason::new(Truncation::Cap, hint).and(Truncation::Budget, budget_cut))
+    } else {
+        None
+    }
 }
 
 /// Turn trailing claims into `cap` until the results fit. Returns whether
@@ -2907,5 +2908,21 @@ mod tests {
         for (_, c) in REASON_CODES {
             assert!(seen.insert(c), "{c}");
         }
+    }
+}
+
+#[cfg(test)]
+mod cut_tests {
+    use super::*;
+
+    #[test]
+    fn both_cuts_are_named() {
+        use Truncation::{Budget, Cap};
+        let of = |b, was, c| cut_reason(b, was, c).map(|t| (t.kind, t.also));
+        assert_eq!(of(true, true, true), Some((Budget, vec![Cap])));
+        assert_eq!(of(true, true, false), Some((Budget, vec![])));
+        assert_eq!(of(false, true, true), Some((Cap, vec![Budget])));
+        assert_eq!(of(false, false, true), Some((Cap, vec![])));
+        assert_eq!(of(false, false, false), None);
     }
 }

@@ -99,80 +99,151 @@ fi
 
 # --- the run's own HOME, cache and config; the env cleared of HOMEBREW_* ---------------------
 while read -r v; do unset "$v"; done < <(compgen -e | awk '/^HOMEBREW_|^XDG_/')
-W="$(mktemp -d "${TMPDIR:-/tmp}/lf-brew.XXXXXX")" || die2 "cannot make a temporary directory"
-SRV_PID="" TAPDIR="" INSTALLED=0 TAP_MADE=0 TAPNAME=""
+W="" TAPDIR="" INSTALLED=0 TAP_MADE=0 TAPNAME="" SRV_PID="" LIM_PID="" HELD="" STOPPING=0
 # INSTALLED and TAP_MADE are set only after this run has made the thing (a
 # tap or a keg that was there before is refused, never touched), and cleared
 # when it has been removed. Cleanup undoes only those, through brew; a tap
 # directory is never removed by hand.
-cleanup() {
-  local rc=$?
-  trap - EXIT INT TERM HUP
-  if [[ "$INSTALLED" == 1 ]]; then hb 120 uninstall --force lfrg >/dev/null 2>&1 || :; fi
-  if [[ "$TAP_MADE" == 1 && -d "$TAPDIR" ]]; then
-    if ! hb 120 untap "$TAPNAME" >/dev/null 2>&1; then
-      echo "homebrew-check.sh: the tap $TAPNAME is still at $TAPDIR: brew would not untap it, and it is not removed by hand; remove it with brew" >&2
-      [[ "$rc" != 0 ]] || rc=1
+#
+# TERM, INT and HUP end the run at any moment. What makes that hold:
+# - bash puts a trap off while a foreground child runs, but not in `wait`: so
+#   every brew runs in the background and is waited for, and its output goes
+#   to a file, not through $(...).
+# - cleanup first stops the background children (LIM_PID, SRV_PID), and sends
+#   USR1 again until they are gone. Not TERM: a caller may have it ignored, and
+#   so the children too. It does not ask `jobs`: after a trap in `wait`, bash
+#   can go on listing a child that is gone.
+# - from its first line cleanup ignores further signals, and so does the brew
+#   it runs: what was made is undone once, within the time limits. That brew
+#   runs in the foreground: a signal still pending makes `wait` return at once,
+#   and the next step would run beside it.
+# - a directory or a background child is made and noted as ours with the
+#   signals held (hold, release).
+# Not covered: bash 5.2 (not 3.2) can send INT to itself for ever when an INT
+# comes in the microseconds in which it starts to wait for a foreground
+# command, ignored or not (wait_for in its jobs.c). Seen only with an INT every
+# millisecond.
+stays() { # WHAT BREW-ARGS: for cleanup, whose rc it sets
+  [[ "$rc" != 0 ]] || rc=1
+  echo "homebrew-check.sh: $1, and it is not removed by hand; remove it with: $BREW $2" >&2
+}
+cleanup() { # EXIT-CODE
+  trap '' INT TERM HUP PIPE  # PIPE: nobody may be left to read what it says
+  trap - EXIT
+  STOPPING=1
+  local rc="$1" pid n
+  for pid in $LIM_PID $SRV_PID; do
+    # The helper needs a little over 5 s at most; KILL after 60 s is only so
+    # that this ends whatever happens.
+    n=0
+    while [[ "$n" -lt 600 ]] && kill -s USR1 "$pid" 2>/dev/null; do
+      n=$((n + 1)); sleep 0.1
+    done
+    if [[ "$n" == 600 ]]; then kill -s KILL "$pid" 2>/dev/null || :; fi
+  done
+  if [[ "$INSTALLED" == 1 ]]; then
+    hb 120 uninstall --force lfrg >/dev/null 2>&1 || :
+    if [[ -e "$PREFIX/Cellar/lfrg" ]]; then
+      stays "lfrg is still at $PREFIX/Cellar/lfrg: brew would not uninstall it" "uninstall --force lfrg" || :
     fi
   fi
-  if [[ -n "$SRV_PID" ]]; then kill -9 "$SRV_PID" 2>/dev/null || :; wait "$SRV_PID" 2>/dev/null || :; fi
-  rm -rf "$W" || :
+  if [[ "$TAP_MADE" == 1 && -d "$TAPDIR" ]]; then
+    hb 120 untap "$TAPNAME" >/dev/null 2>&1 ||
+      stays "the tap $TAPNAME is still at $TAPDIR: brew would not untap it" "untap $TAPNAME" || :
+  fi
+  [[ -z "$W" ]] || rm -rf "$W" || :
   exit "$rc"
 }
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM HUP
+hold() {
+  trap 'HELD=130' INT
+  trap 'HELD=143' TERM HUP
+}
+release() {
+  trap 'cleanup 130' INT
+  trap 'cleanup 143' TERM HUP
+  if [[ -n "$HELD" ]]; then cleanup "$HELD"; fi
+}
+trap 'cleanup $?' EXIT
+hold
+W="$(trap '' INT TERM HUP; mktemp -d "${TMPDIR:-/tmp}/lf-brew.XXXXXX")" || die2 "cannot make a temporary directory"
+release
 mkdir -p "$W/home" "$W/cache"
-# hb SECONDS ARGS...: the brew, with a time limit (LF_BREW_TIMEOUT replaces
-# every limit, for the tests). A hang kills brew and its children (their
-# process group) and fails: it must not eat the job. python3, because
-# macOS has no timeout(1).
+# limited SECONDS COMMAND...: the command, with a time limit (LF_BREW_TIMEOUT
+# replaces every limit, for the tests). A hang kills it and its children
+# (their process group) and fails: it must not eat the job. python3, because
+# macOS has no timeout(1). hb SECONDS ARGS...: the brew, the same way.
 cat >"$W/tlimit.py" <<'PY'
-import os, signal, subprocess, sys
-secs = float(sys.argv[1])
-p = subprocess.Popen(sys.argv[2:], start_new_session=True)
+import os, signal, subprocess, sys, time
+got = []  # the exit status, once this has to stop the child
+# The handlers only take a note. A signal that is ignored on entry (in the
+# script's cleanup, or by its caller) stays ignored, here and in the child:
+# with a handler here the child would start with the signal's default, and
+# one to the group would kill it before it has a session of its own. The
+# script's own USR1 always counts. The handlers are set before the child is
+# started: nobody else would stop it.
+for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGUSR1):
+    if s == signal.SIGUSR1 or signal.getsignal(s) != signal.SIG_IGN:
+        signal.signal(s, lambda num, frame: got.append(128 + num))
 
-def kill_group(grace):
-    # TERM, a short grace for the leader, then KILL to the whole group
-    # whether or not the leader is still there: a child that ignores TERM
-    # or outlives its parent holds the pipe open.
-    for sig in (signal.SIGTERM,):
-        try:
-            os.killpg(p.pid, sig)
-        except ProcessLookupError:
-            pass
+def wait(secs):
     try:
-        p.wait(timeout=grace)
+        return p.wait(timeout=secs)
     except subprocess.TimeoutExpired:
-        pass
+        return None
+
+def signal_group(sig):
     try:
-        os.killpg(p.pid, signal.SIGKILL)
+        os.killpg(p.pid, sig)
     except (ProcessLookupError, PermissionError):
         pass
-    p.wait()
 
-def on_signal(num, frame):
-    kill_group(5)
-    sys.exit(128 + num)
-
-for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-    signal.signal(s, on_signal)
-try:
-    sys.exit(p.wait(timeout=secs))
-except subprocess.TimeoutExpired:
-    sys.stderr.write("homebrew-check.sh: TIMEOUT: %s ran over %s s; killed\n" % (" ".join(sys.argv[3:4] or ["brew"]), sys.argv[1]))
-    kill_group(5)
-    sys.exit(124)
+end = time.monotonic() + float(sys.argv[1])
+p = subprocess.Popen(sys.argv[2:], start_new_session=True)
+rc = None
+while rc is None and not got:
+    rc = wait(0.2)
+    if rc is None and time.monotonic() > end:
+        got.append(124)
+if not got:
+    sys.exit(rc)
+# TERM, a short grace for the leader, then KILL to the whole group whether or
+# not the leader is still there: a child that ignores TERM or outlives its
+# parent holds the pipe open.
+signal_group(signal.SIGTERM)
+wait(5)
+signal_group(signal.SIGKILL)
+p.wait()
+if got[0] == 124:  # said last: the reader may be gone, and the write fail
+    try:
+        os.write(2, ("homebrew-check.sh: TIMEOUT: %s ran over %s s; killed\n" % (sys.argv[3], sys.argv[1])).encode())
+    except OSError:
+        pass
+sys.exit(got[0])
 PY
-hb() { local s="${LF_BREW_TIMEOUT:-$1}"; shift; python3 -I "$W/tlimit.py" "$s" "$BREW" "$@"; }
+limited() {
+  local s="${LF_BREW_TIMEOUT:-$1}" rc=0
+  shift
+  # A plain `return` in a trap gives the status from before the trap.
+  if [[ "$STOPPING" == 1 ]]; then python3 -I "$W/tlimit.py" "$s" "$@"; return $?; fi
+  hold
+  python3 -I "$W/tlimit.py" "$s" "$@" &
+  LIM_PID=$!
+  release
+  wait "$LIM_PID" || rc=$?
+  LIM_PID=""
+  return "$rc"
+}
+hb() { local s="$1"; shift; limited "$s" "$BREW" "$@"; }
 export HOME="$W/home" XDG_CONFIG_HOME="$W/home/.config" XDG_CACHE_HOME="$W/home/.cache"
 export HOMEBREW_CACHE="$W/cache" HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_ANALYTICS=1 \
   HOMEBREW_NO_ENV_HINTS=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_EMOJI=1
 unset GIT_DIR GIT_WORK_TREE GIT_CONFIG_GLOBAL
 
-PREFIX="$(hb 300 --prefix)" || die "$BREW --prefix failed"
+hb 300 --prefix >"$W/out" || die "$BREW --prefix failed"
+PREFIX="$(cat "$W/out")"
 [[ "$PREFIX" == "$EXPECT_PREFIX" ]] || die "$BREW reports the prefix $PREFIX, not $EXPECT_PREFIX: not the Homebrew this script was told to use"
-REPO="$(hb 300 --repository)" || die "$BREW --repository failed"
+hb 300 --repository >"$W/out" || die "$BREW --repository failed"
+REPO="$(cat "$W/out")"
 hb 300 --version
 say "brew $BREW, prefix $PREFIX, HOME $HOME (made for this run)"
 
@@ -184,8 +255,8 @@ fi
 
 # --- a machine that holds none of ours -------------------------------------------------------
 [[ ! -e "$TAPDIR" ]] || die "the tap $TAPNAME is already on this machine ($TAPDIR): not a clean runner"
-listing="$(hb 300 list --formula)" || die "brew list failed (or timed out): cannot tell whether lfrg is installed"
-if grep -qx lfrg <<<"$listing"; then die "lfrg is already installed: not a clean runner"; fi
+hb 300 list --formula >"$W/out" || die "brew list failed (or timed out): cannot tell whether lfrg is installed"
+if grep -qx lfrg "$W/out"; then die "lfrg is already installed: not a clean runner"; fi
 [[ ! -e "$PREFIX/bin/lfrg" && ! -L "$PREFIX/bin/lfrg" ]] || die "$PREFIX/bin/lfrg exists: not a clean runner"
 
 # --- local: the formula from this release's MANIFEST -----------------------------------------
@@ -218,7 +289,8 @@ if [[ "$MODE" == local ]]; then
   { cat "$SYS_CA"; echo; cat "$W/ca/cert.pem"; } >"$W/ca/trust.pem" || die "cannot make the trust file"
   say "trust file: the roots of $SYS_CA and the throwaway certificate"
   cat >"$W/server.py" <<'PY'
-import functools, http.server, ssl, sys
+import functools, http.server, os, signal, ssl, sys
+signal.signal(signal.SIGUSR1, lambda *a: os._exit(0))  # bash reports a child that a signal ended
 root, cert, key, port, portfile = sys.argv[1:6]
 class H(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *a):
@@ -233,8 +305,10 @@ with open(portfile, "w") as f:
     f.write("%d\n" % srv.server_address[1])
 srv.serve_forever()
 PY
+  hold
   python3 -I "$W/server.py" "$W/www" "$W/ca/cert.pem" "$W/ca/key.pem" 0 "$W/port" 2>"$W/server.log" &
   SRV_PID=$!
+  release
   for _ in $(seq 1 100); do [[ -s "$W/port" ]] && break; sleep 0.1; done
   [[ -s "$W/port" ]] || die "the local HTTPS server did not start"
   PORT="$(cat "$W/port")"
@@ -251,9 +325,10 @@ PY
   [[ "$n" -ge 3 && "$other" == 0 ]] || die "the formula's url lines do not all point at $BASE/ ($n lines, $other elsewhere)"
   # Plain mkdir: it refuses when the folder is there, so a second run at the
   # same time (or anyone's tap) is never shared, written to or untapped.
-  mkdir -p "$(dirname "$TAPDIR")"
-  mkdir "$TAPDIR" || die "cannot make the tap folder $TAPDIR (made meanwhile by someone else?): left alone"
-  TAP_MADE=1
+  hold
+  if (trap '' INT TERM HUP; mkdir -p "$(dirname "$TAPDIR")" && mkdir "$TAPDIR"); then TAP_MADE=1; fi
+  release
+  [[ "$TAP_MADE" == 1 ]] || die "cannot make the tap folder $TAPDIR (made meanwhile by someone else?): left alone"
   mkdir "$TAPDIR/Formula"
   cp "$W/lfrg.rb" "$TAPDIR/Formula/lfrg.rb"
   git -C "$TAPDIR" init -q
@@ -263,21 +338,31 @@ PY
 fi
 
 # --- install, run, test ------------------------------------------------------------------------
-INSTALLED=1
-if [[ "$MODE" == published ]]; then TAP_MADE=1; fi  # brew install taps it (it was absent: checked above)
-hb 900 install "$FULL"
-[[ "$(hb 300 list --versions lfrg)" == lfrg\ * ]] || die "brew does not list lfrg after the install"
 if [[ "$MODE" == published ]]; then
-  V="$(hb 300 info --json=v2 "$FULL" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["formulae"][0]["versions"]["stable"])')" ||
+  # brew install makes the tap. A tap that someone else makes between this
+  # look and brew's own is taken for ours and untapped: brew does not say who
+  # made it. This runs only where the Homebrew is thrown away.
+  [[ ! -e "$TAPDIR" ]] || die "the tap $TAPNAME was made meanwhile by someone else: left alone"
+  TAP_MADE=1
+fi
+INSTALLED=1
+hb 900 install "$FULL"
+hb 300 list --versions lfrg >"$W/out" || die "brew list --versions failed"
+[[ "$(cat "$W/out")" == lfrg\ * ]] || die "brew does not list lfrg after the install"
+if [[ "$MODE" == published ]]; then
+  hb 300 info --json=v2 "$FULL" >"$W/out" || die "brew info failed"
+  V="$(python3 -I -c 'import json,sys; print(json.load(sys.stdin)["formulae"][0]["versions"]["stable"])' <"$W/out")" ||
     die "brew info gave no version"
   [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "brew info's version is not X.Y.Z: $V"
   say "the published formula is version $V"
 fi
-got="$("$PREFIX/bin/lfrg" --version)" || die "lfrg --version failed"
+limited 60 "$PREFIX/bin/lfrg" --version >"$W/out" || die "lfrg --version failed"
+got="$(cat "$W/out")"
 echo "$got"
 [[ "$got" == "lfrg $V" ]] || die "lfrg --version printed '$got', not 'lfrg $V'"
 hb 600 test "$FULL"
-KEG="$(hb 300 --prefix lfrg)"
+hb 300 --prefix lfrg >"$W/out"
+KEG="$(cat "$W/out")"
 for f in bin/lfrg LICENSE NOTICE THIRD-PARTY-LICENSES.md THIRD-PARTY-LICENSE-TEXTS.txt; do
   [[ -e "$KEG/$f" ]] || die "the keg $KEG has no $f"
 done
@@ -297,8 +382,8 @@ if [[ -n "$trust" ]]; then
   if grep -q 'lfrg\|lf-ci' "$trust"; then die "the trust file $trust still names lfrg after brew untrust"; fi
 fi
 left=""
-listing="$(hb 300 list --formula)" || die "brew list failed (or timed out): cannot tell whether lfrg is gone"
-if grep -qx lfrg <<<"$listing"; then left="$left
+hb 300 list --formula >"$W/out" || die "brew list failed (or timed out): cannot tell whether lfrg is gone"
+if grep -qx lfrg "$W/out"; then left="$left
 the installed list still names lfrg"; fi
 [[ ! -e "$TAPDIR" ]] || left="$left
 $TAPDIR"

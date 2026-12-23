@@ -586,7 +586,7 @@ inst() { # MODE, what starts it: sets rc and out
 }
 inst pass env
 truth "the installer's test: every shell passes" \
-  "$([ "$rc" = 0 ] && grep -q '^install-test.sh: passed under all [23] shells$' <<<"$out"; echo $?)" "$out"
+  "$([ "$rc" = 0 ] && grep -q '^install-test.sh: passed under all [2-4] shells$' <<<"$out"; echo $?)" "$out"
 truth "... and the output of each is shown" \
   "$(grep -qx 'toy: under /bin/sh' <<<"$out" && grep -qx 'toy: under /bin/bash --posix' <<<"$out"; echo $?)" "$out"
 # (late: exit 3 after the last line; checks: "2 failed"; nothing: "0 checks")

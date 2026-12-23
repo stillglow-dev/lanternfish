@@ -204,6 +204,11 @@ pub trait OpsSource: Send + Sync {
     fn rank_status(&self) -> Option<RankStatus> {
         None
     }
+    /// The builds of the dependency graph (`lf_deps_*`), when this process
+    /// runs them.
+    fn deps_status(&self) -> Option<crate::deps_build::DepsStatus> {
+        None
+    }
 }
 
 /// The `/readyz` `rank` block (ranking design §5.3, §5.5): the
@@ -1056,9 +1061,53 @@ pub fn metrics_text(src: &dyn OpsSource) -> String {
             i.last_run_s
         ));
     }
+    if let Some(d) = src.deps_status() {
+        s.push_str(&deps_metrics_text(&d));
+    }
     if let Some(t) = src.tool_metrics_text() {
         s.push_str(&t);
     }
+    s
+}
+
+/// `lf_deps_*`: process-wide numbers, and the outcome as the only label. A
+/// value that is not known yet has no line.
+fn deps_metrics_text(d: &crate::deps_build::DepsStatus) -> String {
+    let mut s = String::from(
+        "# HELP lf_deps_builds_total Builds of the dependency graph by outcome (disk_floor: due, and not started for lack of free disk space). After a build that is not ok the last graph stays.\n\
+         # TYPE lf_deps_builds_total counter\n",
+    );
+    for (outcome, n) in [
+        ("ok", d.builds_ok),
+        ("failed", d.builds_failed),
+        ("disk_floor", d.builds_disk_floor),
+    ] {
+        s.push_str(&format!(
+            "lf_deps_builds_total{{outcome=\"{outcome}\"}} {n}\n"
+        ));
+    }
+    let mut gauge = |name: &str, help: &str, v: Option<String>| {
+        if let Some(v) = v {
+            s.push_str(&format!(
+                "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {v}\n"
+            ));
+        }
+    };
+    gauge(
+        "lf_deps_last_build_seconds",
+        "Duration of the last build of the dependency graph, failed or not.",
+        d.last_build_s.map(|v| v.to_string()),
+    );
+    gauge(
+        "lf_deps_last_success_timestamp_seconds",
+        "When the dependency graph in use was finished (Unix time).",
+        d.last_success_unix_s.map(|v| v.to_string()),
+    );
+    gauge(
+        "lf_deps_graph_bytes",
+        "Size of the dependency graph in use (0: none).",
+        Some(d.graph_bytes.to_string()),
+    );
     s
 }
 
@@ -1646,5 +1695,46 @@ mod outbox_metrics_tests {
         assert!(m.contains("# TYPE lf_outbox_held gauge\n"));
         let m = metrics_text(&Src(None));
         assert!(!m.contains("lf_outbox_"), "{m}");
+    }
+}
+
+#[cfg(test)]
+mod deps_metrics_tests {
+    use super::*;
+    use crate::deps_build::DepsStatus;
+
+    #[test]
+    fn values_that_are_not_known_have_no_line() {
+        let series = |d: &DepsStatus| -> Vec<String> {
+            deps_metrics_text(d)
+                .lines()
+                .filter(|l| !l.starts_with('#'))
+                .map(String::from)
+                .collect()
+        };
+        let mut d = DepsStatus {
+            builds_ok: 2,
+            builds_failed: 3,
+            builds_disk_floor: 4,
+            ..DepsStatus::default()
+        };
+        let counts = [
+            "lf_deps_builds_total{outcome=\"ok\"} 2",
+            "lf_deps_builds_total{outcome=\"failed\"} 3",
+            "lf_deps_builds_total{outcome=\"disk_floor\"} 4",
+        ];
+        assert_eq!(series(&d)[..3], counts);
+        assert_eq!(series(&d)[3..], ["lf_deps_graph_bytes 0"]);
+        d.last_build_s = Some(1.5);
+        d.last_success_unix_s = Some(1_700_000_000);
+        d.graph_bytes = 9;
+        assert_eq!(
+            series(&d)[3..],
+            [
+                "lf_deps_last_build_seconds 1.5",
+                "lf_deps_last_success_timestamp_seconds 1700000000",
+                "lf_deps_graph_bytes 9",
+            ]
+        );
     }
 }

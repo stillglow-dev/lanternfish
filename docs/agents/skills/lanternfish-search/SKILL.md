@@ -11,7 +11,7 @@ The `lanternfish` MCP server is read-only. It answers only over what your token 
 
 Each tool answer is an envelope. Before you state a conclusion, read:
 - `complete`: true means no shortfall. Informational entries can still be listed in `skipped[]` on a complete answer: for example `repo_unavailable`, a repo its code host disabled, which is not searched.
-- `truncation_reason`: present when `complete` is false. Its `kind` is one of `k_limit`, `budget`, `cap` and `repo_cap`, and its `hint` says what to change.
+- `truncation_reason`: present when `complete` is false. Its `kind` is one of `k_limit`, `budget`, `cap` and `repo_cap`, and its `hint` says what to change. `also`, when present, lists further cuts of the same answer.
 - `skipped[]`: what was not searched. Each entry has a `reason`, a `scope` (repo and ref, where it names one) and `suggested` (`param` and `hint`).
 - `cursor`: more rows exist. Call again with the same arguments plus `cursor`.
 

@@ -6,7 +6,10 @@
 //!   are refused, never skipped), outbox drained into the [`Wake`] sinks;
 //! - `index`: one thread running the [`Indexer`] on wake-ups, debounce,
 //!   max delay and the resync backstop; after each publish it refreshes the
-//!   in-process server at once;
+//!   in-process server at once. With `[deps] enabled`, a thread beside it
+//!   builds the dependency graph ([`crate::deps_build`]); it is no role:
+//!   its failures end nothing. With the setting off again, that thread only
+//!   removes what is left in `data_dir/deps/`;
 //! - `serve`: the server router with static tokens and
 //!   [`SyncedVisibility`], plus the `CURRENT` watcher (the only refresh
 //!   path when `index` runs in another process).
@@ -48,6 +51,7 @@ use lanternfish_server::toolset::{Arm, Toolset};
 use serde_json::Value;
 
 use crate::config::{AuthMode, Config, FormatMismatch, ListenerKind, LogLevel, Role, Transport};
+use crate::deps_build;
 use crate::identity::{self, NoResolver};
 use crate::indexer::{
     Indexer, IndexerConfig, RunKind, RunOutcome, Wake, backoff, is_format_mismatch,
@@ -125,6 +129,9 @@ struct Ops {
     /// The weight version the configured arm ranks with (`r2` on the
     /// default arm, `r1` on every other).
     rank_version: &'static str,
+    /// The graph builds of this process: with the index role and `[deps]
+    /// enabled` only.
+    deps: Option<Arc<Mutex<deps_build::DepsStatus>>>,
 }
 
 /// `max_staleness` per configured host, and the default for the rest
@@ -545,6 +552,11 @@ impl OpsSource for Ops {
             .collect()
     }
 
+    fn deps_status(&self) -> Option<deps_build::DepsStatus> {
+        let st = self.deps.as_ref()?;
+        Some(st.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+
     fn bbc_status(&self) -> Vec<ops::BbcOps> {
         self.bbc_status
             .iter()
@@ -814,6 +826,12 @@ type Died = mpsc::Sender<String>;
 /// current step and save their budgets (R112 review M1) **[T]**.
 pub const SYNC_STOP_WAIT: Duration = Duration::from_secs(10);
 
+/// What is left of [`SYNC_STOP_WAIT`] for the thread of the graph builds,
+/// `elapsed` after the stop began: it shares the bound of the sync threads.
+fn deps_stop_wait(elapsed: Duration) -> Duration {
+    SYNC_STOP_WAIT.saturating_sub(elapsed)
+}
+
 /// The sync threads still running (R112 review M1): a stop waits for them,
 /// so each one's final budget save lands before the process exits.
 #[derive(Debug, Default)]
@@ -882,6 +900,39 @@ mod running_tests {
         });
         assert!(r2.wait_idle(Duration::from_secs(10)));
         assert!(t.join().is_err());
+    }
+
+    /// A stop takes 10 s at most, and the thread of the graph builds gets
+    /// only what the sync threads left of them.
+    #[test]
+    fn a_stop_waits_ten_seconds_in_all() {
+        let s = Duration::from_secs;
+        assert_eq!(SYNC_STOP_WAIT, s(10));
+        for (elapsed, left) in [(0, 10), (4, 6), (10, 0), (11, 0)] {
+            assert_eq!(deps_stop_wait(s(elapsed)), s(left), "{elapsed}");
+        }
+    }
+
+    /// With the setting off there is a thread only when something of the
+    /// program's is left.
+    #[test]
+    fn no_deps_thread_without_need() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = Config::parse(&format!(
+            "data_dir = {:?}\nroles = [\"index\"]\n[serve]\nlisten = \"127.0.0.1:0\"\n\
+             [auth]\nmode = \"static\"\nstatic_tokens = \"/nonexistent\"\n",
+            tmp.path()
+        ))
+        .unwrap();
+        let deps = cfg.deps_dir();
+        assert!(DepsThread::start(&cfg).unwrap().is_none());
+        std::fs::create_dir(&deps).unwrap();
+        std::fs::write(deps.join("CURRENT"), "theirs").unwrap();
+        assert!(DepsThread::start(&cfg).unwrap().is_none());
+        std::fs::write(deps.join("lock"), deps_build::LOCK_MARK).unwrap();
+        let t = DepsThread::start(&cfg).unwrap().expect("a thread");
+        assert!(t.running.wait_idle(Duration::from_secs(60)));
+        assert!(!deps.exists());
     }
 }
 
@@ -1241,22 +1292,27 @@ pub fn run(cfg: Config) -> Result<()> {
         }
     }
 
+    let deps = match has(Role::Index) {
+        true => DepsThread::start(&cfg)?,
+        false => None,
+    };
     let index_state = has(Role::Index).then(|| Arc::new(Mutex::new(IndexState::default())));
     if let Some(state) = &index_state {
-        let (cfg, wake, serving, state, gate, startup) = (
+        let (cfg, wake, serving, state, gate, startup, deps) = (
             cfg.clone(),
             wake.clone(),
             serving.clone(),
             state.clone(),
             gate.clone(),
             startup.clone(),
+            deps.as_ref().map(|d| d.signal.clone()),
         );
         spawn_role("index".into(), died_tx.clone(), move || {
             if !gate.wait(&wake) {
                 return Ok(());
             }
             log::event(LogLevel::Info, "index", "first_round_done", &[]);
-            index_loop(&cfg, &wake, &serving, &state, &startup)
+            index_loop(&cfg, &wake, &serving, &state, &startup, deps.as_deref())
         });
     }
 
@@ -1292,6 +1348,10 @@ pub fn run(cfg: Config) -> Result<()> {
                 .map_err(|e: String| anyhow::anyhow!(e))?,
         )
         .version,
+        deps: deps
+            .as_ref()
+            .filter(|_| cfg.deps.enabled)
+            .map(|d| d.status.clone()),
     });
     {
         let (path, st, stop) = (cfg.store_path(), Staleness::of(&cfg), stop.clone());
@@ -1335,6 +1395,7 @@ pub fn run(cfg: Config) -> Result<()> {
     stop.store(true, Ordering::SeqCst);
     wake.stop();
     gate.release();
+    let stopping = Instant::now();
     // R112 review M1: each sync loop saves its budget as it exits; give
     // them a bounded time to, so a stop forgets no call it metered.
     if !syncing.wait_idle(SYNC_STOP_WAIT) {
@@ -1345,9 +1406,79 @@ pub fn run(cfg: Config) -> Result<()> {
             &[("waited_s", Value::from(SYNC_STOP_WAIT.as_secs()))],
         );
     }
+    // The build shares the bound above. One that does not end is left
+    // behind: nothing it has not finished is ever read.
+    if let Some(d) = &deps {
+        d.signal.stop();
+        if !d.running.wait_idle(deps_stop_wait(stopping.elapsed())) {
+            log::event(LogLevel::Warn, "index", "deps_stop_timeout", &[]);
+        }
+    }
     drop(rt);
     let _ = died_watch;
     result
+}
+
+/// This version has no builder of dependency graphs: every build fails.
+/// `[deps] enabled = true` is refused before it could run.
+struct NoBuilder;
+
+impl deps_build::GraphBuilder for NoBuilder {
+    fn format(&self) -> &str {
+        "none"
+    }
+    fn build(&self, _: &deps_build::BuildInput<'_>) -> Result<PathBuf> {
+        bail!("no builder in this version")
+    }
+}
+
+/// The thread that builds the dependency graph or, with the setting off,
+/// removes what is left of one. Not a role thread ([`spawn_role`]): the
+/// daemon goes on without it.
+struct DepsThread {
+    signal: Arc<deps_build::Signal>,
+    status: Arc<Mutex<deps_build::DepsStatus>>,
+    running: Arc<Running>,
+}
+
+impl DepsThread {
+    /// None when there is nothing to do: the setting is off and nothing of
+    /// the program's is left. An error only for settings `check-config` refuses.
+    fn start(cfg: &Config) -> Result<Option<DepsThread>> {
+        let dir = cfg.deps_dir();
+        if !cfg.deps.enabled && !deps_build::is_left(&dir) {
+            return Ok(None);
+        }
+        let host = match cfg.deps.enabled {
+            true => Some(deps_build::Host::new(cfg, Box::new(NoBuilder))?),
+            false => None,
+        };
+        let t = DepsThread {
+            signal: Arc::default(),
+            status: Arc::default(),
+            running: Arc::default(),
+        };
+        let (signal, status, guard) = (t.signal.clone(), t.status.clone(), t.running.enter());
+        let spawned = std::thread::Builder::new()
+            .name("deps".into())
+            .spawn(move || {
+                let _running = guard;
+                let timing = deps_build::Timing::default();
+                match host {
+                    Some(h) => deps_build::run_loop(&h, &timing, &signal, &status),
+                    None => deps_build::remove_unused(&dir, &timing, &signal),
+                }
+            });
+        if let Err(e) = spawned {
+            log::event(
+                LogLevel::Error,
+                "index",
+                "deps_thread_failed",
+                &[("error", Value::from(e.to_string()))],
+            );
+        }
+        Ok(Some(t))
+    }
 }
 
 /// The enrolled side of a reconcile (R124): supersessions and bad rows,
@@ -1445,6 +1576,7 @@ fn index_loop(
     serving: &OnceLock<Serving>,
     state: &Mutex<IndexState>,
     startup: &FirstRound,
+    deps: Option<&deps_build::Signal>,
 ) -> Result<()> {
     index_loop_with(
         cfg,
@@ -1453,6 +1585,7 @@ fn index_loop(
         serving,
         state,
         startup,
+        deps,
     )
 }
 
@@ -1469,6 +1602,7 @@ pub fn index_loop_detached(cfg: &Config, icfg: IndexerConfig, wake: &Wake) -> Re
         &OnceLock::new(),
         &Mutex::new(IndexState::default()),
         &FirstRound::new(0),
+        None,
     )
 }
 
@@ -1479,6 +1613,7 @@ fn index_loop_with(
     serving: &OnceLock<Serving>,
     state: &Mutex<IndexState>,
     startup: &FirstRound,
+    deps: Option<&deps_build::Signal>,
 ) -> Result<()> {
     let mut reported = false;
     let store = Store::open(&cfg.store_path())
@@ -1701,6 +1836,10 @@ fn index_loop_with(
                 // Serve the new generation at once (in-process).
                 if let Some(s) = serving.get() {
                     log_refresh(s.core.refresh(s.current.as_ref()), &s.current);
+                }
+                // Only sets a mark: the index role never waits for a build.
+                if let Some(d) = deps {
+                    d.published();
                 }
             }
             Ok(RunOutcome::NavInfra { error }) => {

@@ -579,3 +579,41 @@ pub fn apply_config_identity(config: &Path) {
     )
     .unwrap();
 }
+
+/// For a test that mounts: runs the test `name` of this binary again, alone,
+/// where it may mount (a user and mount namespace of its own), and gives
+/// `false`; `true` in that second run. Where the system has no such
+/// namespaces the test says so and checks nothing.
+pub fn may_mount(name: &str) -> bool {
+    const INSIDE: &str = "LANTERNFISH_TEST_MAY_MOUNT";
+    if std::env::var_os(INSIDE).is_some() {
+        return true;
+    }
+    let unshare = |cmd: &Path, args: &[&str]| {
+        let mut c = Command::new("unshare");
+        c.arg("-Urm").arg(cmd).args(args).env(INSIDE, "1").output()
+    };
+    if !unshare(Path::new("true"), &[]).is_ok_and(|o| o.status.success()) {
+        eprintln!("{name}: NOT CHECKED, this system has no unprivileged mounts");
+        return false;
+    }
+    let exe = std::env::current_exe().unwrap();
+    let out = unshare(&exe, &["--exact", name, "--nocapture"]).unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && text.contains("1 passed"),
+        "{text}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    false
+}
+
+/// Bind `from` over `to` (see [`may_mount`]): the same file system, so that
+/// only the mount tells the two apart.
+pub fn bind(from: &Path, to: &Path) {
+    let st = Command::new("mount")
+        .arg("--bind")
+        .args([from, to])
+        .status();
+    assert!(st.unwrap().success());
+}
