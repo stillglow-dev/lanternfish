@@ -604,11 +604,33 @@ fn take_or_make(dir: &Path, euid: u32, stop: &AtomicBool) -> Result<Held> {
     // If it is another file by now, it stays.
     remove_tmp(&d, &tmp, &f)?;
     if !placed {
-        linked.with_context(|| format!("moving {} into place", to.display()))?;
+        linked.map_err(|e| not_linked(e, dir))?;
         bail!("{} is not the file that lanternfish made", to.display());
     }
     sync_open(&d, dir)?;
     Ok(Held { dir: d, lock: f })
+}
+
+/// Why the mark got no name in `dir`. The operator guide has these words.
+fn not_linked(e: std::io::Error, dir: &Path) -> anyhow::Error {
+    // How file systems without hard links, and those with a limit of one name,
+    // refuse one.
+    let none = [
+        libc::EPERM,
+        libc::EOPNOTSUPP,
+        libc::ENOTSUP,
+        libc::ENOSYS,
+        libc::EMLINK,
+    ];
+    let why = match e.raw_os_error() {
+        Some(n) if none.contains(&n) => format!(
+            "the file system of {} has no hard links, or refuses them: no graph is built there, \
+             and searches go on without it",
+            dir.display()
+        ),
+        _ => format!("moving {} into place", dir.join(LOCK_FILE).display()),
+    };
+    anyhow::Error::from(e).context(why)
 }
 
 /// [`MARK_TMP`] in the open directory `dir`, if it [`is_begun`]. Nothing else
@@ -3402,5 +3424,43 @@ mod tests {
             refuse(libc::SYS_openat, libc::EMFILE).then(|| is_lost_found(&dir, me))
         });
         assert_eq!(lost.join().unwrap(), Some(false));
+    }
+
+    /// A file system without hard links gets no graph. The log says so in the
+    /// words of the operator guide, nothing is left but the empty directory,
+    /// and the builds go on by themselves once there are hard links.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_system_without_hard_links_gets_no_graph() {
+        const SAYS: &str = "has no hard links";
+        for errno in [libc::EPERM, libc::EOPNOTSUPP, libc::ENOSYS, libc::EMLINK] {
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg = host_config(tmp.path());
+            let c = cfg.clone();
+            let r = std::thread::spawn(move || {
+                refuse(libc::SYS_linkat, errno).then(|| {
+                    let host = Host::new(&c, Box::new(NoGraph)).unwrap();
+                    let wake = || host.run_once(&Mutex::default(), &GO_ON);
+                    [wake(), wake()]
+                })
+            });
+            let Some(outs) = r.join().unwrap() else {
+                eprintln!("NOT CHECKED: this system has no seccomp filters");
+                return;
+            };
+            for out in outs {
+                let Outcome::Failed(e) = out else {
+                    panic!("{out:?}");
+                };
+                assert!(e.contains(SAYS) && e.contains("search"), "{e}");
+                assert!(e.contains(&format!("os error {errno}")), "{e}");
+            }
+            assert!(names(&cfg.deps_dir()).is_empty());
+            let host = Host::new(&cfg, Box::new(NoGraph)).unwrap();
+            let out = host.run_once(&Mutex::default(), &GO_ON);
+            assert_eq!(out, Outcome::NoGeneration);
+        }
+        let guide = include_str!("../../../docs/operator-guide.md");
+        assert!(guide.contains(SAYS), "the guide lacks the words of the log");
     }
 }
