@@ -351,13 +351,15 @@ case "$1" in
 echo "lfrg %s"
 ' "${FAKE_BINVERSION:-$V}" > "$P/Cellar/lfrg/$V/bin/lfrg"
     chmod +x "$P/Cellar/lfrg/$V/bin/lfrg"
-    ln -sf "$P/Cellar/lfrg/$V/bin/lfrg" "$P/bin/lfrg"; ln -sfn "$P/Cellar/lfrg/$V" "$P/opt/lfrg" ;;
+    ln -sf "$P/Cellar/lfrg/$V/bin/lfrg" "$P/bin/lfrg"; ln -sfn "$P/Cellar/lfrg/$V" "$P/opt/lfrg"
+    if [[ -n "${FAKE_TRUST:-}" ]]; then mkdir -p "$(dirname "$HOME/$FAKE_TRUST")"; echo "$name" > "$HOME/$FAKE_TRUST"; fi ;;
   test) hang test; fail test ;;
   list) if [[ "${2:-}" == --formula ]]; then
           hang list; fail list
           if [[ -n "${FAKE_RACE:-}" ]]; then mkdir -p "$P/Homebrew/Library/Taps/$FAKE_RACE/Formula"; echo theirs > "$P/Homebrew/Library/Taps/$FAKE_RACE/Formula/lfrg.rb"; fi
           n=$(( $(cat "$FAKE/listn" 2>/dev/null || echo 0) + 1 )); echo $n > "$FAKE/listn"
           [[ "${FAKE_FAIL:-}" == list2 && $n == 2 ]] && { echo "fake brew: second list fails" >&2; exit 1; }
+          [[ "${FAKE_LEAK:-}" == listed && $n == 2 ]] && echo lfrg
         fi
         if [[ "$2" == --versions ]]; then echo "lfrg $V"; elif [[ -d "$P/Cellar/lfrg" ]]; then echo lfrg; fi ;;
   info) printf '{"formulae":[{"name":"lfrg","versions":{"stable":"%s"}}]}
@@ -369,7 +371,7 @@ echo "lfrg %s"
     echo "uninstalled" >> "$FAKE/calls" ;;
   untap) hang untap; fail untap
     [[ "${FAKE_LEAK:-}" == tap ]] || rm -rf "$P/Homebrew/Library/Taps/$(dirname "$2")/homebrew-$(basename "$2")" ;;
-  untrust) ;;
+  untrust) [[ "${FAKE_LEAK:-}" == trust ]] || : > "$HOME/$FAKE_TRUST" ;;
   *) echo "fake brew: unexpected $*" >&2; exit 64 ;;
 esac
 """
@@ -898,6 +900,12 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         r = self.local(env={"FAKE_FAIL": "install"})
         self.assertNotIn("still at", r.stderr)
 
+    def test_a_tap_whose_untap_hangs_is_reported_and_the_temporary_directory_goes(self):
+        r = self.local(env={"FAKE_HANG": "untap", "LF_BREW_TIMEOUT": "3"})
+        self.assertEqual(r.returncode, 124, self.out(r))
+        self.assertIn(f"{self.brew} untap lf-ci/local", r.stderr)
+        self.assertEqual(list(self.tmp.iterdir()), [], "left files in TMPDIR")
+
     def test_these_tests_do_not_depend_on_the_callers_signals(self):
         import os, signal
         for s in (signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGHUP):
@@ -908,6 +916,18 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                     self.await_file("hanging")
                     os.kill(p.pid, sig)
                 self.assertEqual(self.interrupted({"FAKE_HANG": "install"}, drive), rc)
+
+    def test_a_background_child_that_will_not_stop_is_killed(self):
+        import os, signal
+        self.shim("python3", f"""#!/bin/sh
+case "$2" in */server.py) echo $$ >>"$FAKE/hung"; trap '' USR1; echo 1 >"$7"; exec sleep 300 ;; esac
+exec {sys.executable} "$@"
+""")
+        self.shim("sleep", '#!/bin/sh\n[ "$1" != 0.1 ] || set -- 0.001\nexec /bin/sleep "$@"\n')  # the 60 s, shorter
+        def drive(p):
+            self.await_file("hanging")
+            os.kill(p.pid, signal.SIGTERM)
+        self.assertEqual(self.interrupted({"FAKE_HANG": "install"}, drive), 143)
 
     def test_two_signals_at_once_undo_one_step_after_the_other(self):
         # Both signals are pending when the cleanup starts: the script is
@@ -1020,6 +1040,52 @@ trap '[[ "$BASH_COMMAND" != "$SIG_BEFORE" || "$*" != *"$SIG_ARG"* || -e "$FAKE/s
         self.assertEqual((self.tap_dir("stillglow-dev/tap") / "Formula" / "lfrg.rb").read_text(), "theirs\n")
         for c in self.made_calls():
             self.assertNotRegex(c, r"^brew (untap|uninstall|install)", c)
+
+    def test_an_lfrg_command_of_others_is_refused_and_left_alone(self):
+        there = self.fake / "prefix" / "bin" / "lfrg"
+        there.parent.mkdir()
+        for target in (self.brew, self.d / "nowhere"):  # also a link to nothing
+            with self.subTest(target=target.name):
+                there.unlink(missing_ok=True)
+                there.symlink_to(target)
+                r = self.local()
+                self.assertEqual(r.returncode, 1, self.out(r))
+                self.assertIn("bin/lfrg exists", r.stderr)
+                self.assertTrue(there.is_symlink())
+                for c in self.made_calls():
+                    self.assertNotRegex(c, r"^brew (untap|uninstall|install)", c)
+
+    def test_an_lfrg_still_listed_after_the_uninstall_fails(self):
+        r = self.local(env={"FAKE_LEAK": "listed"})
+        self.assertEqual(r.returncode, 1, self.out(r))
+        self.assertIn("the installed list still names lfrg", r.stderr)
+
+    def test_the_trust_of_the_formula_is_taken_back(self):
+        for path in (".homebrew/trust.json", ".config/homebrew/trust.json"):
+            for leak in ("", "trust"):
+                with self.subTest(path=path, leak=leak):
+                    (self.fake / "calls").write_text("")
+                    (self.fake / "listn").unlink(missing_ok=True)
+                    r = self.local(env={"FAKE_TRUST": path, "FAKE_LEAK": leak})
+                    self.assertEqual(r.returncode, 1 if leak else 0, self.out(r))
+                    self.assertIn("brew untrust --formula lf-ci/local/lfrg", self.made_calls())
+                    if leak:
+                        self.assertIn("still names lfrg after brew untrust", r.stderr)
+
+    def test_the_time_limit_of_every_step(self):
+        self.shim("python3", f"""#!/bin/sh
+case "$2" in */tlimit.py) echo "$3 $(basename "$4") $5" >>"$FAKE/limits" ;; esac
+exec {sys.executable} "$@"
+""")
+        def limits(env):
+            (self.fake / "limits").write_text("")
+            self.local(env=env)
+            return (self.fake / "limits").read_text().splitlines()
+        self.assertEqual(limits({}), [
+            "300 fakebrew --prefix", "300 fakebrew --repository", "300 fakebrew --version", "300 fakebrew list",
+            "900 fakebrew install", "300 fakebrew list", "60 lfrg --version", "600 fakebrew test", "300 fakebrew --prefix",
+            "300 fakebrew uninstall", "300 fakebrew untap", "300 fakebrew list"])
+        self.assertEqual(limits({"FAKE_FAIL": "test"})[-2:], ["120 fakebrew uninstall", "120 fakebrew untap"])
 
     def test_a_failing_brew_list_is_an_error_not_absence(self):
         r = self.local(env={"FAKE_FAIL": "list"})
