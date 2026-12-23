@@ -506,6 +506,17 @@ fn restore_removes_the_dependency_graph() {
     assert!(!run_cli(&["restore"], &w.config, &bad).status.success());
     assert!(deps.join("graph-1.db").exists());
 
+    // Nor does a restore while a builder still runs, whose daemon may be gone.
+    let store = default_path(&w.data);
+    let before = std::fs::read(&store).unwrap();
+    let held = std::fs::File::open(deps.join("lock")).unwrap();
+    held.try_lock().unwrap();
+    let (ok, err) = run("restore");
+    assert!(!ok && err.contains("another build is running"), "{err}");
+    assert!(deps.join("graph-1.db").exists());
+    assert_eq!(std::fs::read(&store).unwrap(), before);
+    drop(held);
+
     let (ok, err) = run("restore");
     assert!(ok, "{err}");
     assert!(std::fs::symlink_metadata(&deps).is_err());
@@ -538,7 +549,6 @@ fn restore_removes_the_dependency_graph() {
         let mode =
             |m| std::fs::set_permissions(&w.data, std::fs::Permissions::from_mode(m)).unwrap();
         fill(&deps);
-        let store = default_path(&w.data);
         let before = std::fs::read(&store).unwrap();
         mode(0o500);
         let (ok, err) = run("restore");

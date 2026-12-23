@@ -19,7 +19,8 @@
 //!   until every host has resynced (`/readyz` says `restored` until then).
 //!   Before the rename it also removes `data_dir/deps/`: the dependency
 //!   graph can always be built again, and an old one must not outlive the
-//!   state it was built from.
+//!   state it was built from. Refused as well while a builder that
+//!   outlived its daemon holds `deps/lock`.
 
 use std::fs::File;
 use std::io::Write;
