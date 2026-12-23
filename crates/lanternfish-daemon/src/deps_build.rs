@@ -562,7 +562,8 @@ fn sweep(held: &Held, dir: &Path, cur: Option<&Current>) -> Result<Vec<String>> 
 
 /// The bytes that the next `run` of the index role frees on the file system
 /// of `index_dir` at its start, by removing what is left in `deps/`. Only
-/// what is sure to go is counted; nothing is changed.
+/// what is sure to go is counted; nothing is changed. The space of a file
+/// that somebody still has open comes back later, so this is an upper bound.
 pub fn bytes_run_removes(cfg: &Config) -> Result<u64> {
     let (dir, euid) = (cfg.deps_dir(), Ids::current().euid);
     let meta = std::fs::symlink_metadata(&dir)?;
@@ -585,15 +586,18 @@ pub fn bytes_run_removes(cfg: &Config) -> Result<u64> {
     Ok(bytes.map(|b| b.unwrap_or(0)).sum())
 }
 
-/// The bytes that go with `p`: of files with one name, in directories this
-/// user owns and on the same mount.
+/// The bytes on disk that go with `p`: of files with one name, in
+/// directories this user owns, all of it on the mount `mount`.
 fn tree_bytes(p: &Path, euid: u32, mount: &str) -> Result<u64> {
     let m = std::fs::symlink_metadata(p)?;
-    if m.is_file() && m.nlink() == 1 {
-        return Ok(m.blocks() * 512);
+    let file = m.is_file() && m.nlink() == 1;
+    if !(file || m.is_dir() && m.uid() == euid) || mount_id(p)? != mount {
+        return Ok(0);
     }
     let mut sum = 0;
-    if m.is_dir() && m.uid() == euid && mount_id(p)? == mount {
+    if file {
+        sum = m.blocks() * 512;
+    } else {
         for e in std::fs::read_dir(p)? {
             sum += tree_bytes(&e?.path(), euid, mount).unwrap_or(0);
         }
@@ -601,10 +605,14 @@ fn tree_bytes(p: &Path, euid: u32, mount: &str) -> Result<u64> {
     Ok(sum)
 }
 
-/// What tells the mount of the directory `p` from others: its file system
-/// and, on Linux, the mount itself (one file system may be mounted twice).
+/// What tells the mount of the file or directory `p` from others: its file
+/// system and, on Linux, the mount itself (one file system may be mounted
+/// twice).
 fn mount_id(p: &Path) -> Result<String> {
-    let f = File::open(p)?;
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(p)?;
     let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", f.as_raw_fd()));
     let info = info.unwrap_or_default();
     let id = info.lines().find(|l| l.starts_with("mnt_id:"));
@@ -1254,6 +1262,22 @@ mod tests {
             n += 1;
         }
         assert_eq!(n, 3);
+    }
+
+    /// What `check-config` counts: space on disk, not length, and nothing in
+    /// a directory of another user, from which this one may not remove it.
+    #[test]
+    fn the_bytes_that_go() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, euid) = (tmp.path(), Ids::current().euid);
+        std::fs::create_dir(dir.join("build")).unwrap();
+        std::fs::write(dir.join("build/out"), vec![1; 1 << 20]).unwrap();
+        let sparse = File::create(dir.join("build/sparse")).unwrap();
+        sparse.set_len(1 << 30).unwrap();
+        let mount = mount_id(dir).unwrap();
+        let bytes = |euid| tree_bytes(&dir.join("build"), euid, &mount).unwrap() >> 20;
+        assert_eq!(bytes(euid), 1);
+        assert_eq!(bytes(euid + 1), 0);
     }
 
     /// Only the whole mark in a directory of this user is one.

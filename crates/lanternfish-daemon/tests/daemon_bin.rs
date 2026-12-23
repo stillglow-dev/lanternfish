@@ -1135,7 +1135,7 @@ fn check_config_counts_what_run_removes_as_free() {
     write("build/out", 8);
     let (ok, err) = check(&c, 7);
     assert!(ok, "{err}");
-    let said = ["deps", "8 MiB", "`run` removes", "disk_floor_gb"];
+    let said = ["deps", "`run` removes up to 8 MiB", "disk_floor_gb"];
     assert!(said.iter().all(|s| err.contains(s)), "{err}");
     assert!(!check(&c, 9).0, "not enough");
     // Read only.

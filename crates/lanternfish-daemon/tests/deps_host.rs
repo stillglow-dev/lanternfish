@@ -1444,3 +1444,34 @@ fn the_log_says_what_happened() {
     // Named once in a process.
     assert_eq!(names(&logged(&h)), failed);
 }
+
+/// `check-config` counts nothing that stays, or that is on another file
+/// system than the index, where it frees nothing the index role can use.
+#[test]
+fn what_stays_is_not_counted_as_free() {
+    let _log = log_sink::shared();
+    if !common::may_mount("what_stays_is_not_counted_as_free") {
+        return;
+    }
+    let fx = Fx::new();
+    std::fs::create_dir_all(fx.root.join("data/index")).unwrap();
+    std::fs::create_dir_all(fx.dir()).unwrap();
+    fx.mark();
+    let elsewhere = fx.root.join("elsewhere");
+    let graph = fx.dir().join("graph-9.db");
+    for f in [&elsewhere, &graph, &fx.dir().join("CURRENT.tmp")] {
+        std::fs::write(f, vec![1; 1 << 20]).unwrap();
+    }
+    let bytes = || bytes_run_removes(&config(&fx.root, "")).unwrap() >> 20;
+    assert_eq!(bytes(), 2);
+    // A file mounted over a graph.
+    common::bind(&elsewhere, &graph);
+    assert_eq!(bytes(), 1);
+    // All of `deps/` on a volume of its own.
+    let mut mount = std::process::Command::new("mount");
+    mount.args(["-t", "tmpfs", "none"]).arg(fx.dir());
+    assert!(mount.status().unwrap().success());
+    fx.leave();
+    std::fs::write(&graph, vec![1; 1 << 20]).unwrap();
+    assert_eq!(bytes(), 0);
+}

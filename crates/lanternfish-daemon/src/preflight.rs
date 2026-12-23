@@ -162,7 +162,7 @@ pub fn judge_disk(free: Option<u64>, floor_bytes: u64, dir: &Path) -> DiskVerdic
 
 /// `check-config`'s disk judgement for `cfg`: only when this process
 /// has the index role (the floor is that role's), measured on the volume
-/// that holds the index. What the next `run` is sure to remove first counts
+/// that holds the index. What the next `run` removes first counts
 /// as free, and the verdict says so.
 pub fn check_disk(cfg: &Config) -> DiskVerdict {
     if !cfg.roles.contains(&crate::config::Role::Index) {
@@ -184,8 +184,8 @@ pub fn check_disk(cfg: &Config) -> DiskVerdict {
     match crate::indexer::free_bytes(&dir) {
         Some(free) if removed > 0 && free.saturating_add(removed) >= floor => {
             DiskVerdict::Warn(format!(
-                "{} is below index.disk_floor_gb = {gb}, but `run` removes {} MiB in {} that no \
-                 dependency graph uses, and that is enough",
+                "{} is below index.disk_floor_gb = {gb}, but `run` removes up to {} MiB in {} that \
+                 no dependency graph uses, and that is enough if nothing holds those files open",
                 dir.display(),
                 removed >> 20,
                 cfg.deps_dir().display()
