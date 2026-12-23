@@ -2903,6 +2903,32 @@ fn maven_a_profile_of_any_pom_of_the_chain_counts() {
         format!("<build><plugins><plugin>{LEFT}<version>{v}</version></plugin></plugins></build>")
     };
     assert_eq!(left_of(&plugin("1"), ""), one);
+    // What a plugin of the parent runs with is the parent's.
+    let tool = format!(
+        "<build><plugins><plugin><groupId>y</groupId><artifactId>z</artifactId>{}</plugin></plugins></build>",
+        dep("1")
+    );
+    let snaps = maven_snaps(&[(
+        "app",
+        "refs/heads/main",
+        vec![
+            (
+                "pom.xml",
+                &format!(
+                    "<project><groupId>g</groupId><artifactId>root</artifactId><version>1</version>{tool}</project>"
+                ) as &str,
+            ),
+            (
+                "app/pom.xml",
+                "<project><parent><groupId>g</groupId><artifactId>root</artifactId><version>1</version></parent><artifactId>app</artifactId></project>",
+            ),
+        ],
+    )]);
+    let has = |path: &str| {
+        let m = module_facts(&snaps, "app", "refs/heads/main", path);
+        names(&m).iter().any(|n| n.0 == "x:left")
+    };
+    assert!(has("pom.xml") && !has("app/pom.xml"));
     let own = format!("{}{}", plugin("1"), gate(&format!("{ON}{}", plugin("2"))));
     assert_eq!(left_of("", &own), by);
     // Twice in one section.
@@ -2937,6 +2963,19 @@ fn maven_a_parent_has_the_version_that_is_named() {
     let moved = |root: &str| left_in(&[("app", vec![("p/pom.xml", root), ("app/pom.xml", &app)])]);
     assert_eq!(moved(&root("1", "")), Ok("1".into()));
     assert!(moved(&root("2", "")).is_err());
+    // The POM above can be another one than the parent.
+    let above = root("1", "")
+        .replace("<artifactId>root", "<artifactId>above")
+        .replace("<v>1</v>", "<v>7</v>");
+    let of = left_in(&[(
+        "app",
+        vec![
+            ("pom.xml", &above),
+            ("p/pom.xml", &root("1", "")),
+            ("app/pom.xml", &app),
+        ],
+    )]);
+    assert_eq!(of, Ok("1".into()));
     // The one that it names is in another repository.
     let there = root("1", "").replace("<v>1</v>", "<v>5</v>");
     let of = left_in(&[

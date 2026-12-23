@@ -795,6 +795,9 @@ fn usage(toks: &[Tok]) -> Option<Use> {
         name = Some(named(end)?);
         how = How::Property;
         end += 3;
+    } else if text == "properties" && how == How::Name {
+        // In a `dependencies` block, those of the block.
+        return None;
     } else if ["ext", "extra", "properties"].contains(&text) {
         how = match text {
             "properties" => How::Property,
