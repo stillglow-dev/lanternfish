@@ -23,7 +23,8 @@
 //! | `peerDependencies` | compared; partial if one is not installed: only some versions of npm do that, and it can be told not to |
 //! | `peerDependenciesMeta` | compared |
 //! | a peer, of any package, that is installed in a version it does not ask for | partial |
-//! | an optional peer, of any package, with a copy of its own beside another version further up; a package that is there for optional peers alone; one that is marked as `extraneous` | partial for the modules that reach it: npm 11 takes some of them away that npm 10 keeps |
+//! | a peer, of any package that is not of the repository, that is installed in the folder of who asks for it | partial: npm accepts none there, but writes it if it was told to leave peers alone |
+//! | a package that is there for optional peers alone, or for what those brought in; one that is marked as `extraneous` | partial for the modules that reach it: npm 11 takes some of them away that npm 10 keeps |
 //! | an optional peer, of any package, that is not installed, while another package needs one of that name that is not there either | partial for the modules that reach who states it: npm can add it once it finds one |
 //! | a peer, of any package, that has to be there and is not installed | partial. Version 1 does not state peers, so a module that reaches a package through it is partial at best |
 //! | a package that the lockfile lacks or that was skipped, and another one needs | partial for the modules that reach who needs it. npm leaves out what a folder outside the project needs |
@@ -392,7 +393,6 @@ impl<'t, 'b> Join<'t, 'b> {
         for (gaps, state) in [
             (&self.for_optional_peers(), NOT_COMPARED),
             (&self.beside.extraneous, NOT_COMPARED),
-            (&self.beside.own_copy_of_peer, NOT_COMPARED),
             (&self.beside.gaps, MISSING),
             (&self.beside.peer_can_come, NO_PEER),
             (&self.beside.without_optional, NO_OPTIONAL),
@@ -410,7 +410,10 @@ impl<'t, 'b> Join<'t, 'b> {
     }
 
     /// The entries that are there for optional peers alone, or for what those
-    /// brought in. npm 11 takes some of them away that npm 10 keeps.
+    /// brought in. npm 11 takes some of them away that npm 10 keeps. Whoever
+    /// needs one counts only if the project or a member leads to it by other
+    /// dependencies: not a chain or a circle that starts at an optional peer,
+    /// and not a folder of the repository that only an optional peer names.
     fn for_optional_peers(&self) -> HashSet<u32> {
         let mut edges = self.graph.edges.iter();
         if !edges.any(|e| e.kind == EdgeKind::OptionalPeer) {
@@ -419,11 +422,8 @@ impl<'t, 'b> Join<'t, 'b> {
         let edges = self.graph.edges.iter();
         let edges = edges.filter(|e| e.kind != EdgeKind::OptionalPeer);
         let edges = edges.map(|e| (e.child, e.parent));
-        let own = self.beside.own.keys();
-        let own = own.filter_map(|f| match self.beside.places.slot(*f) {
-            Slot::Entry(n) => Some(n),
-            _ => None,
-        });
+        let own = self.members.iter().filter(|(_, (_, is_in))| *is_in);
+        let own = own.map(|(n, _)| *n);
         let needed = leading_to(self.graph.entries.len(), edges, own);
         let all = (0u32..).zip(needed);
         all.filter(|(_, is)| !is).map(|(n, _)| n).collect()
@@ -600,6 +600,18 @@ impl<'t, 'b> Join<'t, 'b> {
                 if p.version.unwrap_or_default() != child.version {
                     state = state.first(NOT_COMPARED);
                 }
+            }
+            // npm finds no peer in the folder of who asks for it, and looks for
+            // another place. That can move what others get.
+            let folder = |n: u32| self.beside.folders[n as usize];
+            let is_in_its_own = is_peer
+                && !(a.as_it_is || is_own(a.parent))
+                && self
+                    .beside
+                    .places
+                    .is_directly_in(folder(a.child), folder(a.parent));
+            if is_in_its_own {
+                state = state.first(NOT_COMPARED);
             }
             let by_rules = rules.as_mut().map(|rules| {
                 let of = rules.by_name.get(a.name).map_or(&[][..], Vec::as_slice);

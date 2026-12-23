@@ -2964,10 +2964,13 @@ fn a_copy_for_an_optional_peer_is_not_compared() {
     let marked = r#""version":"2.0.0","extraneous":true"#;
     assert_eq!(below_f("1.0.0", two, ""), NOT_COMPARED);
     assert_eq!(below_f("1.0.0", marked, ""), NOT_COMPARED);
-    // Also if something else needs it, but not if both are the same.
+    assert_eq!(below_f("2.0.0", two, ""), NOT_COMPARED);
+    // Something else needs it.
     let needed = r#","c":"2""#;
-    assert_eq!(below_f("1.0.0", two, needed), NOT_COMPARED);
+    assert_eq!(below_f("1.0.0", two, needed), "read");
     assert_eq!(below_f("2.0.0", two, needed), "read");
+    // But npm marked it as one that nothing needs.
+    assert_eq!(below_f("1.0.0", marked, needed), NOT_COMPARED);
     // `a` asks for it like for any other package.
     let of = |section: &str| {
         let own = r#"{"dependencies":{"c":"1","a":"1"}}"#;
@@ -2984,6 +2987,180 @@ fn a_copy_for_an_optional_peer_is_not_compared() {
     };
     assert_eq!(of(r#""dependencies":{"c":"^2"},"#), "read");
     assert_eq!(of(""), NOT_COMPARED);
+}
+
+/// `fdir` has the optional peer `picomatch`, and `tinyglobby` beside it needs
+/// the same copy. Both npm 10 and npm 11 write this and keep it.
+#[test]
+fn a_copy_that_another_package_needs_too_is_read() {
+    let own = r#"{"dependencies":{"micromatch":"^4","tinyglobby":"^0.2"}}"#;
+    let peer = r#""peerDependencies":{"picomatch":"^3 || ^4"}"#;
+    let optional = r#""peerDependenciesMeta":{"picomatch":{"optional":true}}"#;
+    let of = |tinyglobby: &str, more: &str| {
+        let lock = v3(&[
+            &format!(r#""":{own}"#),
+            r#""node_modules/micromatch":{"version":"4.0.8","dependencies":{"picomatch":"^2.3.1"}}"#,
+            r#""node_modules/picomatch":{"version":"2.3.2"}"#,
+            &format!(r#""node_modules/tinyglobby":{{"version":"0.2.17",{tinyglobby}}}"#),
+            &format!(
+                r#""node_modules/tinyglobby/node_modules/fdir":{{"version":"6.5.0",{peer},{optional}}}"#
+            ),
+            &format!(r#""node_modules/tinyglobby/node_modules/more":{{"version":"1.0.0"{more}}}"#),
+            r#""node_modules/tinyglobby/node_modules/picomatch":{"version":"4.0.7"}"#,
+        ]);
+        pair(own, &lock).state("package.json")
+    };
+    let needs = r#""dependencies":{"fdir":"^6.5.0","more":"1","picomatch":"^4.0.4"}"#;
+    assert_eq!(of(needs, ""), "read");
+    let without = r#""dependencies":{"fdir":"^6.5.0","more":"1"}"#;
+    let if_it_can = format!(r#"{without},"optionalDependencies":{{"picomatch":"^4"}}"#);
+    assert_eq!(of(&if_it_can, ""), "read");
+    // A peer that has to be there, of another package beside it.
+    assert_eq!(of(without, &format!(",{peer}")), "read");
+    // Only optional peers are left.
+    assert_eq!(of(without, ""), NOT_COMPARED);
+    assert_eq!(of(without, &format!(",{peer},{optional}")), NOT_COMPARED);
+}
+
+/// What a member needs is needed, whatever the project itself asks for.
+#[test]
+fn a_copy_that_a_member_needs_too_is_read() {
+    let of = |asks: &str| {
+        let root = r#"{"workspaces":["p/*"]}"#;
+        let m = format!(r#""name":"m","dependencies":{{"a":"1"{asks}}}"#);
+        let a = r#""node_modules/a":{"version":"1.0.0","peerDependencies":{"c":"^2"},
+            "peerDependenciesMeta":{"c":{"optional":true}}}"#;
+        let c = r#""node_modules/c":{"version":"2.0.0"}"#;
+        members_now(root, &[("m", &m, &m)], &[a, c]).state("p/m/package.json")
+    };
+    assert_eq!(of(r#","c":"2""#), "read");
+    assert_eq!(of(""), NOT_COMPARED);
+}
+
+/// The state of a project that asks for `f` and has `c`, `d` and `e` 1 at the
+/// top. `f` brings in `a`, which has the optional peer `c` ^2. Below `f` there
+/// are `c`, `d` and `e` 2, with these fields.
+fn held_below_f(f: &str, [c, d, e]: [&str; 3]) -> String {
+    let own = r#"{"dependencies":{"c":"1","d":"1","e":"1","f":"1"}}"#;
+    let below = |name: &str, fields: &str| {
+        format!(r#""node_modules/f/node_modules/{name}":{{"version":"2.0.0"{fields}}}"#)
+    };
+    let lock = v3(&[
+        &format!(r#""":{own}"#),
+        r#""node_modules/c":{"version":"1.0.0"}"#,
+        r#""node_modules/d":{"version":"1.0.0"}"#,
+        r#""node_modules/e":{"version":"1.0.0"}"#,
+        &format!(r#""node_modules/f":{{"version":"1.0.0","dependencies":{{"a":"1"{f}}}}}"#),
+        r#""node_modules/f/node_modules/a":{"version":"1.0.0","peerDependencies":{"c":"^2"},
+            "peerDependenciesMeta":{"c":{"optional":true}}}"#,
+        &below("c", c),
+        &below("d", d),
+        &below("e", e),
+    ]);
+    pair(own, &lock).state("package.json")
+}
+
+/// Who needs a copy counts only if it is needed itself: `c` is there for an
+/// optional peer, and all that it brings in goes with it.
+#[test]
+fn a_copy_for_a_package_that_an_optional_peer_holds_is_not_compared() {
+    let needs = |name: &str| format!(r#","dependencies":{{"{name}":"^2"}}"#);
+    let (d, e) = (needs("d"), needs("e"));
+    assert_eq!(held_below_f("", [&d, &e, ""]), NOT_COMPARED);
+    // One of them is needed, but not the first.
+    assert_eq!(held_below_f(r#","d":"2""#, [&d, &e, ""]), NOT_COMPARED);
+    assert_eq!(held_below_f(r#","c":"2""#, [&d, &e, ""]), "read");
+    // `d` has an optional peer too, which `c` alone needs.
+    let peer = r#","peerDependencies":{"e":"^2"},"peerDependenciesMeta":{"e":{"optional":true}}"#;
+    let both = r#","dependencies":{"d":"^2","e":"^2"}"#;
+    assert_eq!(held_below_f(r#","d":"2""#, [both, peer, ""]), NOT_COMPARED);
+    assert_eq!(held_below_f(r#","c":"2""#, [both, peer, ""]), "read");
+}
+
+/// Packages that need each other in a circle hold none of them.
+#[test]
+fn a_circle_that_an_optional_peer_holds_is_not_compared() {
+    let needs = |name: &str| format!(r#","dependencies":{{"{name}":"^2"}}"#);
+    let circle = [&*needs("d"), &*needs("e"), &*needs("c")];
+    assert_eq!(held_below_f("", circle), NOT_COMPARED);
+    // The way into it can be at any of them.
+    for name in ["c", "d", "e"] {
+        let into = format!(r#","{name}":"2""#);
+        assert_eq!(held_below_f(&into, circle), "read", "{name}");
+    }
+}
+
+/// npm finds no peer in the folder of the package that asks for it. An install
+/// with `--legacy-peer-deps` can put one there, and without that npm refuses it
+/// or installs others, also for modules that do not reach it.
+#[test]
+fn a_peer_in_the_folder_of_who_asks_for_it_is_not_compared() {
+    let of = |fields: &str, below: &str| {
+        let root = r#"{"workspaces":["p/*"]}"#;
+        let m = r#""name":"m","dependencies":{"c":"1","x":"1"}"#;
+        let n = r#""name":"n","dependencies":{"c":"1"}"#;
+        let x = format!(r#""node_modules/x":{{"version":"1.0.0",{fields}}}"#);
+        let c = format!(r#""node_modules/x/node_modules/{below}c":{{"version":"2.0.0"}}"#);
+        let y = r#""node_modules/x/node_modules/y":{"version":"1.0.0","dependencies":{"c":"^2"},
+            "peerDependencies":{"c":"^2"}}"#;
+        let more = [r#""node_modules/c":{"version":"1.0.0"}"#, &x, y, &c];
+        let got = members_now(root, &[("m", m, m), ("n", n, n)], &more);
+        ["m", "n"].map(|d| got.state(&format!("p/{d}/package.json")))
+    };
+    let y = r#""dependencies":{"y":"1"}"#;
+    let peer = r#""peerDependencies":{"c":"^2"}"#;
+    let optional = r#""peerDependenciesMeta":{"c":{"optional":true}}"#;
+    assert_eq!(of(&format!("{y},{peer}"), ""), [NOT_COMPARED; 2]);
+    assert_eq!(of(&format!("{y},{peer},{optional}"), ""), [NOT_COMPARED; 2]);
+    // It is there for `y`, or `x` needs it like any other package.
+    assert_eq!(of(y, ""), ["read"; 2]);
+    let both = r#""dependencies":{"c":"^2","y":"1"}"#;
+    assert_eq!(of(&format!("{both},{peer}"), ""), ["read"; 2]);
+    // In the folder of `y`, which has both.
+    assert_eq!(of(y, "y/node_modules/"), ["read"; 2]);
+    // npm takes what came along as it is.
+    let bundle = r#""bundleDependencies":["c"]"#;
+    assert_eq!(of(&format!("{y},{peer},{bundle}"), ""), ["read"; 2]);
+}
+
+/// The project and its members have their peers in their own folders.
+#[test]
+fn a_peer_in_the_folder_of_a_member_is_read() {
+    let root = r#"{"workspaces":["p/*"],"peerDependencies":{"c":"1"}}"#;
+    let m = r#""name":"m","peerDependencies":{"c":"2"}"#;
+    let one = r#""node_modules/c":{"version":"1.0.0"}"#;
+    let two = r#""p/m/node_modules/c":{"version":"2.0.0"}"#;
+    let got = members_now(root, &[("m", m, m)], &[one, two]);
+    assert_eq!(got.state("package.json"), "read");
+    assert_eq!(got.state("p/m/package.json"), "read");
+}
+
+/// A folder of the repository is needed only if the project or a member needs
+/// it. npm 11 takes one away that is there for an optional peer alone.
+#[test]
+fn a_folder_for_an_optional_peer_is_not_compared() {
+    let of = |asks: &str| {
+        let own = format!(r#"{{"dependencies":{{"b":"1"}},{asks}}}"#);
+        let lib = r#"{"name":"lib","version":"1.0.0","dependencies":{"a":"1"}}"#;
+        let lock = v3(&[
+            &format!(r#""":{own}"#),
+            &format!(r#""lib":{lib}"#),
+            r#""node_modules/a":{"version":"1.0.0"}"#,
+            r#""node_modules/b":{"version":"1.0.0"}"#,
+            r#""node_modules/lib":{"resolved":"lib","link":true}"#,
+        ]);
+        join(&[
+            ("package.json", &own),
+            ("package-lock.json", &lock),
+            ("lib/package.json", lib),
+        ])
+        .state("package.json")
+    };
+    let lib = r#"{"lib":"file:./lib"}"#;
+    assert_eq!(of(&format!(r#""devDependencies":{lib}"#)), "read");
+    let optional = r#""peerDependenciesMeta":{"lib":{"optional":true}}"#;
+    let peer = format!(r#""peerDependencies":{lib},{optional}"#);
+    assert_eq!(of(&peer), NOT_COMPARED);
 }
 
 /// An entry that npm marked as one that nothing needs can go the next time.

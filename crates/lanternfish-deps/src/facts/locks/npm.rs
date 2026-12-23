@@ -70,9 +70,6 @@ struct Beside<'t> {
     /// The entries that npm marked as `extraneous`: nothing needs them, and
     /// only some versions of npm take them away.
     extraneous: HashSet<u32>,
-    /// The entries that state an optional peer and have another copy of it
-    /// than the one further up. Not all versions of npm keep such a copy.
-    own_copy_of_peer: HashSet<u32>,
     /// The entries that state an optional peer which has no entry, and which
     /// something else asks for that has none either. Once npm finds that, it
     /// can give it to these as well.
@@ -186,7 +183,6 @@ fn read_document<'t>(
             gaps: HashSet::new(),
             without_optional: HashSet::new(),
             extraneous: HashSet::new(),
-            own_copy_of_peer: HashSet::new(),
             peer_can_come: HashSet::new(),
             lost,
             written: (version == "1").then(Vec::new),
@@ -765,10 +761,8 @@ impl<'t> Reader<'t, '_> {
         let names: HashSet<String> = self.draft.entries.iter().map(|e| e.name.clone()).collect();
         let mut over_cap = false;
         let mut peers: Vec<(u32, &str)> = Vec::new();
-        // The optional ones that are not there, and those with a copy of their
-        // own.
+        // The optional ones that are not there.
         let mut without: Vec<(u32, &str)> = Vec::new();
-        let mut with_a_copy: Vec<(u32, &str)> = Vec::new();
         let mut absent: HashSet<&str> = HashSet::new();
         let stated = std::mem::take(&mut self.stated);
         for s in &stated {
@@ -781,9 +775,6 @@ impl<'t> Reader<'t, '_> {
             };
             match landing {
                 Landing::At(Slot::Entry(child)) => {
-                    if s.kind == EdgeKind::OptionalPeer && self.has_another_above(child, s.name) {
-                        with_a_copy.push((s.parent, s.name));
-                    }
                     self.address(child, s.spec);
                     self.beside.asked.push(Asked {
                         parent: s.parent,
@@ -855,38 +846,19 @@ impl<'t> Reader<'t, '_> {
         without.retain(|(_, name)| absent.contains(name));
         // Another dependency of the same name decides for a peer.
         let is_peer = |k| matches!(k, EdgeKind::Peer | EdgeKind::OptionalPeer);
-        let by_others: HashSet<(u32, &str)> =
-            match peers.is_empty() && without.is_empty() && with_a_copy.is_empty() {
-                true => HashSet::new(),
-                false => {
-                    let others = stated.iter().filter(|s| !is_peer(s.kind));
-                    others.map(|s| (s.parent, s.name)).collect()
-                }
-            };
+        let by_others: HashSet<(u32, &str)> = match peers.is_empty() && without.is_empty() {
+            true => HashSet::new(),
+            false => {
+                let others = stated.iter().filter(|s| !is_peer(s.kind));
+                others.map(|s| (s.parent, s.name)).collect()
+            }
+        };
         let parents = |peers: Vec<(u32, &str)>| -> HashSet<u32> {
             let decide = peers.into_iter().filter(|p| !by_others.contains(p));
             decide.map(|(parent, _)| parent).collect()
         };
         self.beside.without_peer = parents(peers);
         self.beside.peer_can_come = parents(without);
-        self.beside.own_copy_of_peer = parents(with_a_copy);
-    }
-
-    /// Whether `child`, which was found under `name`, lies below a package and
-    /// a walk that goes on above it finds another version, or cannot tell.
-    fn has_another_above(&mut self, child: u32, name: &str) -> bool {
-        let folder = self.beside.folders[child as usize];
-        let Some(above) = self.beside.places.above_package(folder) else {
-            return false;
-        };
-        match self.beside.places.walk(above, name, self.caps) {
-            Landing::Nowhere => false,
-            Landing::At(Slot::Entry(other)) => {
-                let version = |n: u32| &self.draft.entries[n as usize].version;
-                version(other) != version(child)
-            }
-            _ => true,
-        }
     }
 
     /// Whether this is the folder of a package outside the project.
