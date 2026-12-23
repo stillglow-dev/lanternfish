@@ -40,8 +40,10 @@
 //!   (the verification budget bounds the outcome). The reply has a
 //!   `Content-Length`: the harness client speaks HTTP/1.0, which has no
 //!   chunked encoding.
-//! - **Lines** are `base64(text + "\n")`. The core keeps line text as lossy
-//!   UTF-8, so a non-UTF-8 line's bytes differ from Zoekt's (keys do not).
+//! - **Lines** are `base64(line + "\n")`, the line as the file's own bytes,
+//!   as Zoekt sends them: base64 can carry bytes that are not valid UTF-8,
+//!   so nothing is replaced and nothing needs saying (the other tools show
+//!   text, and mark it `text_lossy`).
 //! - **Context lines** (`Opts.NumContextLines`, D47 item 2): 0 to
 //!   [`crate::search_code::MAX_CONTEXT`], the bound of `search_code`'s
 //!   `context`; anything else is refused (400), never clamped. With n > 0
@@ -556,8 +558,7 @@ struct Shape {
 /// The base64 `Before` and `After` of each matching line of each group,
 /// as Zoekt fills them (`index/contentprovider.go`): the `n` whole lines
 /// before and after the line, clipped at the file's ends, other matching
-/// lines included, each as `text + "\n"` like `Line` (lossy UTF-8, as
-/// the core keeps line text). Read from the group's own document, the
+/// lines included, each as the file's own bytes and a `\n`, like `Line`. Read from the group's own document, the
 /// content its lines were verified against, after ACL. `Err(stop)` when
 /// the deadline or a cancel came first; an unreadable document is an
 /// error, never missing context.
@@ -585,7 +586,7 @@ fn context_windows(
         let join = |from: usize, to: usize| {
             let mut b = Vec::new();
             for l in lines.get(from..to).unwrap_or_default() {
-                b.extend_from_slice(String::from_utf8_lossy(l).as_bytes());
+                b.extend_from_slice(l);
                 b.push(b'\n');
             }
             base64(&b)
@@ -732,8 +733,10 @@ fn render(
                     .iter()
                     .enumerate()
                     .map(|(li, (n, t))| {
-                        let mut b = Vec::with_capacity(t.len() + 1);
-                        b.extend_from_slice(t.as_bytes());
+                        // The file's own bytes, which base64 can carry.
+                        let l = g.raw_line(*n).unwrap_or(t.as_bytes());
+                        let mut b = Vec::with_capacity(l.len() + 1);
+                        b.extend_from_slice(l);
                         b.push(b'\n');
                         let (before, after) = match win.and_then(|w| w.get(li)) {
                             Some((x, y)) => (Some(x.clone()), Some(y.clone())),
