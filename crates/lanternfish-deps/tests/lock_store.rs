@@ -1269,6 +1269,102 @@ fn the_build_command_excludes_and_records_the_globs() {
     assert!(!build(&["src/{a"]).status.success(), "an invalid glob");
 }
 
+/// The keys of the hash maps differ from one process to the next, so what
+/// goes by their order does too. The same input gives the same graph, byte for
+/// byte, and what comes from the cache is what is read again.
+#[test]
+fn every_process_builds_the_same_graph() {
+    let mut repo = Repo::new("same");
+    // Names of which one is behind a link and the others are nowhere.
+    let names: Vec<String> = (0..6).map(|i| format!("\"gone{i}\"")).collect();
+    let (gone, app) = (names.join(","), "\"dependencies\":{\"a\":\"1\"}");
+    let npm = format!("{{\"workspaces\":[{gone},\"p/x\"],{app}}}");
+    let locked = format!(
+        "{{\"lockfileVersion\":3,\"packages\":{{\"\":{{{app}}},\
+         \"node_modules/a\":{{\"version\":\"1.2.0\"}}}}}}"
+    );
+    let package = "[package]\nname = \"app\"\nversion = \"0.1.0\"\n";
+    let features: String = (0..20)
+        .map(|i| format!("f{i} = [\"c{i}\", \"f{}\"]\n", (i + 7) % 20))
+        .collect();
+    let optional: String = (0..20)
+        .map(|i| format!("c{i} = {{ path = \"c{i}\", optional = true }}\n"))
+        .collect();
+    let cargo = format!(
+        "{package}[workspace]\nmembers = [{gone}, \"p/x\"]\n\
+         [dependencies]\n{optional}[features]\n{features}"
+    );
+    let crates: Vec<(String, String)> = (0..20)
+        .map(|i| {
+            (
+                format!("cargo/c{i}/Cargo.toml"),
+                package.replace("app", &format!("c{i}")),
+            )
+        })
+        .collect();
+    let cargo_lock = "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n";
+    // More than the search for the scopes of a Python lockfile goes through:
+    // what it does not come to depends on where it starts.
+    let declared: Vec<String> = (0..40).map(|i| format!("\"d{i}\"")).collect();
+    let python = format!(
+        "[project]\nname = \"app\"\ndependencies = [{}]\n",
+        declared.join(",")
+    );
+    let uv: String = (0..40)
+        .map(|i| {
+            let deps: String = (0..60)
+                .map(|k| format!("{{ name = \"x{i}-{k}\" }},"))
+                .collect();
+            format!(
+                "[[package]]\nname = \"d{i}\"\nversion = \"1.0\"\ndependencies = [{deps}]\n\
+                 [[package]]\nname = \"x{i}-59\"\nversion = \"1.0\"\n"
+            )
+        })
+        .collect();
+    let mut files: Vec<(&str, &[u8], &str)> = vec![
+        ("100644", b"npm/package.json", &npm),
+        ("100644", b"npm/package-lock.json", &locked),
+        ("120000", b"npm/p", "../elsewhere"),
+        ("100644", b"cargo/Cargo.toml", &cargo),
+        ("100644", b"cargo/Cargo.lock", cargo_lock),
+        ("120000", b"cargo/p", "../elsewhere"),
+        ("100644", b"py/pyproject.toml", &python),
+        ("100644", b"py/uv.lock", &uv),
+    ];
+    files.extend(crates.iter().map(|(p, t)| ("100644", p.as_bytes(), &**t)));
+    repo.pin_entries("refs/heads/main", &files);
+    repo.pin_entries("refs/heads/other", &files);
+    let manifest = repo.root.join("m.json");
+    std::fs::write(&manifest, serde_json::to_vec(&repo.manifest()).unwrap()).unwrap();
+    let build = |n: usize| {
+        let out = repo.root.join(format!("g{n}.db"));
+        let o = std::process::Command::new(env!("CARGO_BIN_EXE_lanternfish-deps"))
+            .args([
+                "build",
+                "--all-refs",
+                "--verify-cache-every",
+                "1",
+                "--manifest",
+            ])
+            .arg(&manifest)
+            .arg("--out")
+            .arg(&out)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        // The time of the build is in it.
+        let conn = Connection::open(&out).unwrap();
+        let timeless = "UPDATE meta SET value = '' WHERE key = 'built_at'; VACUUM;";
+        conn.execute_batch(timeless).unwrap();
+        drop(conn);
+        std::fs::read(&out).unwrap()
+    };
+    let first = build(0);
+    for n in 1..16 {
+        assert!(build(n) == first, "process {n} built another graph");
+    }
+}
+
 /// A build that fails takes its unfinished file with it. The graph that is
 /// served stays as it is.
 #[test]

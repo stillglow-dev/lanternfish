@@ -1642,22 +1642,27 @@ mod cargo {
                         dir: man.dir,
                         members: crate::members::Members::new(
                             members.iter().map(String::as_str),
-                            false,
+                            crate::members::Syntax::Cargo,
                         ),
-                        exclude: exclude.iter().filter_map(|e| as_start(e)).collect(),
+                        // One with a `\\` leaves out a folder on Windows only.
+                        exclude: exclude
+                            .iter()
+                            .filter(|e| !e.contains('\\'))
+                            .filter_map(|e| as_start(e))
+                            .collect(),
                     },
                 )
             })
             .unzip();
-        let notes = crate::members::notes(&all, cx.symlinks, &have, false);
-        let linked: HashSet<String> = all
+        let found = crate::members::notes(&all, cx.symlinks, &have);
+        let hidden: HashSet<String> = all
             .iter()
-            .zip(&notes)
-            .filter(|(_, note)| crate::members::may_be_linked(**note, cx.symlinks))
+            .zip(&found)
+            .filter(|(_, found)| found.hidden)
             .map(|(w, _)| w.dir.to_string())
             .collect();
-        for ((file, line), note) in roots.into_iter().zip(notes) {
-            if let Some(msg) = note {
+        for ((file, line), found) in roots.into_iter().zip(found) {
+            if let Some(msg) = found.note {
                 cx.diag(
                     file,
                     line,
@@ -1845,7 +1850,7 @@ mod cargo {
             let of = covered.get(dirname(&f.path)).map_or(&[][..], Vec::as_slice);
             lockfile(cx, &mans, of, &declared, f, t);
         }
-        join_locks(cx, &mans, &layout, &linked, input);
+        join_locks(cx, &mans, &layout, &hidden, input);
     }
 
     /// The scope of each crate that a module declares, the strongest one, to
@@ -1881,13 +1886,13 @@ mod cargo {
     }
 
     /// Fill [`ParseOutput::locks`]: every `Cargo.lock`, and under each the
-    /// modules it is in force for. `linked`: the folders of the workspaces
-    /// that can have a link for a member.
+    /// modules it is in force for. `hidden`: the folders of the workspaces
+    /// that can have a member behind a link.
     fn join_locks(
         cx: &mut Cx<'_>,
         mans: &[Man<'_>],
         layout: &Layout<'_>,
-        linked: &HashSet<String>,
+        hidden: &HashSet<String>,
         input: &ParseInput<'_>,
     ) {
         let files = input.files;
@@ -1912,7 +1917,7 @@ mod cargo {
             // Cargo does not build a package that is below a workspace and
             // no member of it, so no lockfile is in force for one.
             let members = match members(&mut ways, &covered, &cut, &mut work) {
-                Members::Found(_) if linked.contains(dir) => Members::Unknown,
+                Members::Found(_) if hidden.contains(dir) => Members::Unknown,
                 found => found,
             };
             if let Members::Found(members) = &members {
@@ -2140,7 +2145,9 @@ mod cargo {
                         return Ok(None);
                     };
                     work.spend(1 + (base.len() + m.len()) / 16)?;
-                    if m.contains('[') {
+                    // `.*` is also the folder itself and the one above it.
+                    let dots = |p: &str| p.starts_with('.') && p.contains(['*', '?']);
+                    if m.contains('[') || m.split('/').any(dots) {
                         return Ok(None);
                     } else if m.contains(['*', '?']) {
                         let Some(glob) = join_rel("", m) else {

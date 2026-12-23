@@ -956,6 +956,47 @@ mod tests {
         assert_eq!(asked.len(), paths.len(), "{asked:?}");
     }
 
+    /// A linked lockfile counts in its own snapshot and in no other one: what a
+    /// caller reads of a repository says nothing of one that is hidden.
+    #[test]
+    fn a_linked_lockfile_counts_in_its_own_snapshot() {
+        let app = r#"{"name": "app", "version": "1.0.0"}"#;
+        let conn = super::super::tests::graph(&[
+            ("h/a", "refs/heads/main", vec![("package.json", app)]),
+            ("h/hidden", "refs/heads/main", vec![("package.json", app)]),
+        ]);
+        let of = |sees: &[&str]| {
+            let main = |r: &&str| ((*r).to_string(), "refs/heads/main".to_string());
+            let vis = Visible::Refs(sees.iter().map(main).collect());
+            unread(&conn, &Query::default(), &vis).unwrap()
+        };
+        assert_eq!(of(&["h/a", "h/hidden"]), Unread::default());
+        for (path, reason) in [
+            ("package-lock.json", "symlink"),
+            ("x/Cargo.lock", "not_utf8"),
+        ] {
+            conn.execute(
+                "INSERT INTO bf_lockfile(snapshot_id, path, blob_oid, format, entries_state,
+                                         entries_reason, edges_state, edges_reason)
+                 SELECT id, ?1, 'b', 'npm', 'not_read', ?2, 'not_read', ?2
+                   FROM snapshot WHERE repo_id = 'h/hidden'",
+                params![path, reason],
+            )
+            .unwrap();
+        }
+        assert_eq!(of(&["h/hidden"]).modules, 2);
+        assert_eq!(of(&["h/a"]), Unread::default());
+        assert_eq!(of(&["h/a", "h/hidden"]).repos, 1);
+        // The table of another version can have other columns, so it is not
+        // looked at.
+        conn.execute_batch(
+            "UPDATE meta SET value = '0' WHERE key = 'bf_lock_version';
+             DROP TABLE bf_lockfile; CREATE TABLE bf_lockfile(other TEXT);",
+        )
+        .unwrap();
+        assert_eq!(of(&["h/hidden"]), Unread::default());
+    }
+
     /// Only a note the file itself decides says that it was not read.
     #[test]
     fn a_note_other_files_decide_does_not_cut_a_pom() {

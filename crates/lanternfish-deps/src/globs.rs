@@ -72,7 +72,7 @@ pub(crate) fn not_read_below(text: &str) -> Option<String> {
 /// The parts of a glob, without those that say nothing. `..` takes back the
 /// one before it, as npm has it. One that leads out of the workspace stays,
 /// and no folder has that name.
-fn way(text: &str) -> Vec<&str> {
+pub(crate) fn way(text: &str) -> Vec<&str> {
     let mut out: Vec<&str> = Vec::new();
     for part in text.split('/').filter(|p| !matches!(*p, "" | ".")) {
         match (part, out.last()) {
@@ -101,11 +101,19 @@ pub(crate) struct Glob<'g> {
 
 impl<'g> Glob<'g> {
     pub(crate) fn new(text: &'g str) -> Self {
-        let parts = way(text.trim());
+        Glob::of(way(text.trim()))
+    }
+
+    /// The glob with these parts.
+    pub(crate) fn of(parts: Vec<&'g str>) -> Self {
         Glob {
             fixed: parts.iter().filter(|p| **p != "**").count(),
             parts,
         }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.parts.is_empty()
     }
 
     /// Whether it names the folder with these parts. The workspace's own
@@ -150,7 +158,7 @@ impl<'g> Glob<'g> {
 }
 
 /// `*` and `?` within the name of one folder.
-fn part_matches(part: &str, name: &str, work: &mut Work) -> Result<bool, UsedUp> {
+pub(crate) fn part_matches(part: &str, name: &str, work: &mut Work) -> Result<bool, UsedUp> {
     work.spend(1)?;
     if !part.contains(['*', '?']) {
         return Ok(part == name);
@@ -195,31 +203,6 @@ fn after_letter(text: &[u8], at: usize) -> usize {
     at + 1 + more.count()
 }
 
-/// Whether a glob names the folder `path`, for [`crate::members`]: that caps
-/// its globs and their length itself.
-pub(crate) fn names_path(glob: &str, path: &str) -> bool {
-    let (glob, path) = (Glob::new(glob), parts(path));
-    crate::work::step(glob.parts.len() * path.len());
-    glob.names(&path, &mut Work::new(usize::MAX)) != Ok(false)
-}
-
-/// Whether a glob can name something below the folder `path`: its first
-/// parts name that folder, and it has more.
-pub(crate) fn names_below(glob: &str, path: &str) -> bool {
-    let glob = Glob::new(glob);
-    let mut own = glob.parts.iter();
-    let mut work = Work::new(usize::MAX);
-    for name in parts(path) {
-        crate::work::step(1);
-        match own.next() {
-            Some(&"**") => return true,
-            Some(part) if part_matches(part, name, &mut work) != Ok(false) => {}
-            _ => return false,
-        }
-    }
-    own.next().is_some()
-}
-
 /// The globs of a `package.json` or a `pnpm-workspace.yaml`, in order. One
 /// with `!` takes back what those before it name.
 #[derive(Debug, Default)]
@@ -238,10 +221,10 @@ impl<'g> Selection<'g> {
         let mut out = Selection::default();
         for (at, text) in globs.into_iter().enumerate() {
             let text = text.trim();
-            let (text, names) = match text.strip_prefix('!') {
-                Some(rest) => (rest.trim(), false),
-                None => (text, true),
-            };
+            // `!!` takes back what `!` says.
+            let bare = text.trim_start_matches('!');
+            let names = (text.len() - bare.len()).is_multiple_of(2);
+            let text = bare.trim();
             let glob = Glob::new(text.strip_suffix("/package.json").unwrap_or(text));
             if text.contains(['*', '?']) {
                 out.globs.push((at, glob, names));
@@ -330,21 +313,9 @@ mod tests {
         assert!(!names(&"*/".repeat(100), &"a/".repeat(99)));
     }
 
-    /// Whether a glob leads on below a folder, and what `..` in one does.
+    /// What `..` in a glob does.
     #[test]
-    fn a_glob_can_name_what_lies_below_a_folder() {
-        for (glob, path, want) in [
-            ("p/*", "p", true),
-            ("p/*", "p/a", false),
-            ("p/*/b", "p/a", true),
-            ("p/*", "q", false),
-            ("p", "p", false),
-            ("p/**", "p/a/b", true),
-            ("**/x", "a/b/c", true),
-            ("q/../p/*", "p", true),
-        ] {
-            assert_eq!(names_below(glob, path), want, "{glob} {path}");
-        }
+    fn a_glob_can_go_back() {
         for (glob, path, want) in [
             ("p/../x", "x", true),
             ("p/../x", "p/x", false),
@@ -371,6 +342,8 @@ mod tests {
             (&["a/*", "!a/b"], "a/b", false),
             (&["a/b", "!a/b"], "a/b", false),
             (&["!a/b", "a/b"], "a/b", true),
+            (&["!!a/*", "!!!a/b"], "a/c", true),
+            (&["!!a/*", "!!!a/b"], "a/b", false),
             (&["", "."], "", false),
             (&[], "a", false),
         ] {

@@ -62,7 +62,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
-use crate::members::{Members, Workspace};
+use crate::members::{Members, Syntax, Workspace};
 use crate::model::{
     BuildSystem, Confidence, Constraint, Coordinate, DepSource, Dependency, DiagCode, Diagnostic,
     Ecosystem, Module, ModuleIdx, ModuleRole, Provenance, Publication, Resolution, Scope, Severity,
@@ -911,7 +911,7 @@ fn python_workspaces<'f>(
         entries.extend(list(table.get("exclude")).iter().map(|e| format!("!{e}")));
         let workspace = Workspace {
             dir: dirname(&f.path),
-            members: Members::new(entries.iter().map(String::as_str), false),
+            members: Members::new(entries.iter().map(String::as_str), Syntax::Uv),
             exclude: HashSet::new(),
         };
         Some((f, members.line(), workspace))
@@ -936,9 +936,9 @@ fn note_python_members(
         .map(|f| dirname(&f.path))
         .collect();
     let (roots, all): (Vec<_>, Vec<_>) = found.into_iter().map(|(f, l, w)| ((f, l), w)).unzip();
-    let notes = crate::members::notes(&all, symlinks, &have, false);
-    for ((f, line), note) in roots.into_iter().zip(notes) {
-        if let Some(msg) = note {
+    let notes = crate::members::notes(&all, symlinks, &have);
+    for ((f, line), found) in roots.into_iter().zip(notes) {
+        if let Some(msg) = found.note {
             out.info(f.at(Some(line)), DiagCode::UnevaluatedExpression, msg);
         }
     }
@@ -2783,8 +2783,10 @@ fn emit_lock(
     let is_root = |p: &LockPkg| {
         p.local.as_deref() == Some(".") || info.name.as_deref() == Some(p.name.as_str())
     };
+    // In order: what the search does not come to depends on where it starts.
+    let first: BTreeMap<&String, &Scope> = declared.iter().collect();
     let mut queue: VecDeque<(String, Scope)> =
-        declared.iter().map(|(n, s)| (n.clone(), *s)).collect();
+        first.into_iter().map(|(n, s)| (n.clone(), *s)).collect();
     for p in pkgs.iter().filter(|p| is_root(p)) {
         queue.extend(p.deps.iter().map(|n| (n.clone(), Scope::Compile)));
         queue.extend(p.optional.iter().map(|n| (n.clone(), Scope::Optional)));
@@ -7286,6 +7288,34 @@ not a requirement !!
         };
         let o = run_with(&files, &tight);
         assert!(o.diagnostics.iter().any(|d| d.code == DiagCode::DepthCap));
+    }
+
+    /// Where the search for scopes ends when it takes too long does not go by
+    /// the order of a hash map.
+    #[test]
+    fn a_large_lock_has_the_same_scopes_each_time() {
+        let declared: Vec<String> = (0..40).map(|i| format!("\"d{i}\"")).collect();
+        let py = format!(
+            "[project]\nname = \"app\"\ndependencies = [{}]\n",
+            declared.join(",")
+        );
+        let mut lock = String::new();
+        for i in 0..40 {
+            let deps: String = (0..60)
+                .map(|k| format!("{{ name = \"x{i}-{k}\" }},"))
+                .collect();
+            lock += &format!(
+                "[[package]]\nname = \"d{i}\"\nversion = \"1.0\"\ndependencies = [{deps}]\n\
+                 [[package]]\nname = \"x{i}-59\"\nversion = \"1.0\"\n"
+            );
+        }
+        let all = || run(&[file("pyproject.toml", &py), file("uv.lock", &lock)]);
+        let first = all();
+        let capped = |d: &Diagnostic| d.code == DiagCode::CountCap;
+        assert!(first.diagnostics.iter().any(capped));
+        for _ in 0..16 {
+            assert!(all() == first);
+        }
     }
 
     #[test]

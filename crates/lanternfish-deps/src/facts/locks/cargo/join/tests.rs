@@ -2867,9 +2867,111 @@ fn a_member_that_is_a_link_leaves_the_lockfile_in_doubt() {
     assert_eq!(run(r#""c", "c/*""#, r#""c/x""#, &["c/x"]), doubt);
     assert_eq!(run(r#""c", "d/*""#, r#""d/x""#, &["d/x"]), known);
     assert_eq!(run(r#""c", "d/*""#, r#""d/y""#, &["d/x"]), doubt);
+    // With a `\\` it leaves out a folder on Windows and none elsewhere.
+    assert_eq!(run(r#""c", "d/*""#, r#""d\\x""#, &["d/x"]), doubt);
     // Cargo compares the text, so this is the start of no path.
     assert_eq!(run(r#""c", "d/*""#, r#""e/../d/x""#, &["d/x"]), doubt);
     // And `.` is that of all, in both lists.
     assert_eq!(run(r#"".", "c", "d/*""#, r#""d/x""#, &["d/x"]), doubt);
     assert_eq!(run(r#""c", "d/*""#, r#"".""#, &["d/x"]), known);
+}
+
+/// The states of the lockfiles in `a` and `b`, each with a workspace of these
+/// members, and with these links in the tree.
+fn two_workspaces(members: &str, links: &[&str]) -> Vec<bool> {
+    let mut files = Vec::new();
+    for dir in ["a", "b"] {
+        let root = app(&format!(
+            "[dependencies]\na = \"1\"\n[workspace]\nmembers = [{members}]"
+        ));
+        let a = registry("a 1.2.0");
+        let lock = lock(&[(&a, &[]), ("app 0.1.0", &["a"]), ("c 0.1.0", &[])]);
+        let c = "[package]\nname = \"c\"\nversion = \"0.1.0\"\n";
+        for (path, text) in [
+            ("Cargo.toml", &*root),
+            ("Cargo.lock", &*lock),
+            ("c/Cargo.toml", c),
+        ] {
+            files.push(SourceFile {
+                path: format!("{dir}/{path}"),
+                blob_oid: "b1".into(),
+                kind: crate::parser::FileKind::Manifest,
+                bytes: text.into(),
+            });
+        }
+    }
+    let id = crate::SnapshotId {
+        repo_id: "acme/app".into(),
+        ref_name: "refs/heads/main".into(),
+        commit: "c1".into(),
+    };
+    let links: Vec<String> = links.iter().map(|l| (*l).to_string()).collect();
+    let out = crate::EcosystemParser::parse(
+        &crate::gomod_cargo::GoCargoParser,
+        &crate::ParseInput {
+            snapshot: &id,
+            files: &files,
+            unread: &[],
+            gitlinks: &[],
+            symlinks: &links,
+            superproject_url: "https://example.test/x.git",
+            limits: &Limits::DEFAULT,
+        },
+    );
+    let doubt = StartsState::Partial(StartsReason::DeclarationNotCompared);
+    let known = |l: &LockOccurrence| l.modules.iter().all(|m| m.state != doubt);
+    out.locks.iter().map(known).collect()
+}
+
+/// A link is a reason to doubt the workspace that can have it for a member,
+/// and no other one.
+#[test]
+fn a_link_in_one_workspace_leaves_the_others_alone() {
+    let run = |links: &[&str]| two_workspaces(r#""c", "d/*""#, links);
+    assert_eq!(run(&[]), [true, true]);
+    assert_eq!(run(&["x/y", "a/x/y"]), [true, true]);
+    for link in ["a/d/x", "a/d/x.rs", "a/d/\u{FFFD}", "a/d"] {
+        assert_eq!(run(&[link]), [false, true], "{link}");
+    }
+}
+
+/// For Cargo `.*` is also the folder itself: `c/.*` names `c`.
+#[test]
+fn a_glob_can_name_the_folder_that_it_starts_in() {
+    assert_eq!(two_workspaces(r#""c/.*""#, &[]), [false, false]);
+}
+
+/// With too few steps the search ends on the way. How far it came goes by the
+/// input alone.
+#[test]
+fn a_search_that_ends_early_is_the_same_each_time() {
+    let n = 12;
+    let crates: Vec<(String, String)> = (0..n)
+        .map(|i| {
+            let path = format!("x{i}/Cargo.toml");
+            (path, app("").replace("app", &format!("x{i}")))
+        })
+        .collect();
+    let deps: String = (0..n)
+        .map(|i| format!("x{i} = {{ path = \"x{i}\", optional = true }}\n"))
+        .collect();
+    let features: String = (0..n).map(|i| format!("f{i} = [\"dep:x{i}\"]\n")).collect();
+    let root = app(&format!(
+        "[dependencies]\n{deps}[features]\n{features}[workspace]\nexclude = [{}]",
+        (0..n)
+            .map(|i| format!("\"x{i}\""))
+            .collect::<Vec<_>>()
+            .join(",")
+    ));
+    let locked = lock(&[("app 0.1.0", &["x0", "x1", "x2"]), ("x0 0.1.0", &[])]);
+    let mut files = vec![("Cargo.toml", &*root), ("Cargo.lock", &*locked)];
+    files.extend(crates.iter().map(|(p, t)| (&**p, &**t)));
+    for steps in (0..1500).step_by(25) {
+        crate::globs::MOST.set(steps);
+        let first = join(&files).0.locks;
+        for _ in 0..6 {
+            assert!(join(&files).0.locks == first, "{steps}");
+        }
+    }
+    crate::globs::MOST.set(usize::MAX);
 }

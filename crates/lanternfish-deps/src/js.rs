@@ -58,7 +58,7 @@ use crate::facts::locks::npm::join as npm_join;
 use crate::facts::locks::{EdgeKind, LockCaps, LockFormat};
 use crate::folders::{Folders, Starts, from_folder};
 use crate::globs::{self, Selection, UsedUp, Work};
-use crate::members::{self, Members};
+use crate::members::{self, Members, Syntax};
 use crate::model::{
     BuildSystem, Confidence, Constraint, Coordinate, DepSource, Dependency, DiagCode, Diagnostic,
     Ecosystem, Module, ModuleIdx, ModuleRole, Publication, Resolution, Scope, Severity,
@@ -1136,7 +1136,7 @@ impl<'a> Extractor<'a> {
             .enumerate()
             .map(|(i, p)| (p.dir.as_str(), i))
             .collect();
-        let linked = self.note_members(pkgs, workspaces, locks);
+        let mut hidden = self.note_members(pkgs, workspaces, locks);
 
         // Each module's workspace root directory and parent module.
         let read: HashSet<usize> = pkgs.iter().map(|p| p.file).collect();
@@ -1152,11 +1152,23 @@ impl<'a> Extractor<'a> {
             });
         let not_given = self.input.unread.iter().filter(|p| is_root(p));
         let unread: Vec<&str> = not_read
-            .map(|(_, f)| dirname(&f.path))
-            .chain(not_given.map(|p| dirname(p)))
+            .map(|(_, f)| f.path.as_str())
+            .chain(not_given.map(String::as_str))
             .collect();
-        let mut searched = Workspaces::new(pkgs, workspaces, &unread, steps);
+        let folders: Vec<&str> = unread.iter().map(|p| dirname(p)).collect();
+        let mut searched = Workspaces::new(pkgs, workspaces, &folders, steps);
         let found: Vec<Workspace<'_>> = pkgs.iter().map(|p| searched.of(&p.dir)).collect();
+        // One that is there and not read can be a member as well.
+        let manifests = unread.iter().filter(|p| basename(p) == "package.json");
+        for dir in manifests.map(|p| dirname(p)) {
+            let of = searched.of(dir);
+            let root = match of {
+                Workspace::Member(root) | Workspace::Unknown(root) => Some(root),
+                Workspace::None => None,
+            };
+            hidden.extend(root.map(str::to_string));
+            hidden.extend(searched.in_doubt(dir, root).map(str::to_string));
+        }
         let ws_root: Vec<&str> = pkgs
             .iter()
             .zip(&found)
@@ -1575,7 +1587,7 @@ impl<'a> Extractor<'a> {
                     .map_or(of, Workspace::Unknown)
             })
             .collect();
-        self.join_locks(pkgs, &ws_root, &searched, &found, &linked);
+        self.join_locks(pkgs, &ws_root, &searched, &found, &hidden);
     }
 
     /// Say at a workspace that its globs were not compared with every
@@ -1616,15 +1628,16 @@ impl<'a> Extractor<'a> {
     /// file that could not be read counts too. The tool uses it all the
     /// same, so another lockfile must not answer in its place.
     ///
-    /// `linked`: the workspaces that can have a link for a member. What the
-    /// lockfile should hold of that member is not known.
+    /// `hidden`: the workspaces that can have a member behind a link, or one
+    /// whose manifest was not read. What the lockfile should hold of that
+    /// member is not known.
     fn join_locks(
         &mut self,
         pkgs: &[Pkg],
         ws_root: &[&str],
         searched: &Workspaces<'_>,
         found: &[Workspace<'_>],
-        linked: &HashSet<String>,
+        hidden: &HashSet<String>,
     ) {
         let files: &'a [SourceFile] = self.input.files;
         let mut given: BTreeMap<&str, Vec<Given>> = BTreeMap::new();
@@ -1732,7 +1745,7 @@ impl<'a> Extractor<'a> {
                     _ => LockFormat::Npm,
                 };
                 let occurrence = if format == LockFormat::Npm {
-                    let mut members_known = !doubted.contains(dir) && !linked.contains(*dir);
+                    let mut members_known = !doubted.contains(dir) && !hidden.contains(*dir);
                     let mut manifests: Vec<npm_join::Manifest<'_>> = Vec::new();
                     for (i, p) in of {
                         let in_force = !matches!(found.get(i), Some(Workspace::Unknown(_)));
@@ -1782,7 +1795,7 @@ impl<'a> Extractor<'a> {
     /// Note the workspace members that have no `package.json` here: one that
     /// is named and not in the tree, one that is a symbolic link, and one
     /// that only a lockfile has. Returns the folders of the workspaces that
-    /// can have a link for a member.
+    /// can have a member behind a link.
     fn note_members(
         &mut self,
         pkgs: &[Pkg],
@@ -1802,14 +1815,21 @@ impl<'a> Extractor<'a> {
         };
         let own = pkgs
             .iter()
-            .filter_map(|p| Some((p.file, p.dir.as_str(), p.workspaces.as_ref()?)));
+            .filter(|p| p.workspaces.is_some() || p.workspaces_unclear)
+            .map(|p| {
+                let globs = p.workspaces.as_deref().unwrap_or(&[]);
+                (p.file, p.dir.as_str(), globs, p.workspaces_unclear)
+            });
         let pnpm = workspaces
             .iter()
-            .map(|(dir, ws)| (ws.file, dir.as_str(), &ws.globs));
+            .map(|(dir, ws)| (ws.file, dir.as_str(), &ws.globs[..], false));
         let (files, all): (Vec<usize>, Vec<members::Workspace<'_>>) = own
             .chain(pnpm)
-            .map(|(file, dir, globs)| {
-                let members = Members::new(globs.iter().map(String::as_str), true);
+            .map(|(file, dir, globs, unclear)| {
+                let mut members = Members::new(globs.iter().map(String::as_str), Syntax::Npm);
+                if unclear {
+                    members = members.not_all();
+                }
                 let exclude = HashSet::new();
                 (
                     file,
@@ -1829,14 +1849,13 @@ impl<'a> Extractor<'a> {
             .filter(|l| !l.split('/').any(|s| s == "node_modules"))
             .cloned()
             .collect();
-        let found = members::notes(&all, &links, &have, true);
-        let linked = all.iter().zip(&found);
-        let linked = linked.filter(|(_, note)| members::may_be_linked(**note, &links));
-        let linked = linked.map(|(w, _)| w.dir.to_string()).collect();
+        let found = members::notes(&all, &links, &have);
+        let hidden = all.iter().zip(&found).filter(|(_, found)| found.hidden);
+        let hidden = hidden.map(|(w, _)| w.dir.to_string()).collect();
         let mut notes: Vec<(usize, &str)> = files
             .into_iter()
             .zip(found)
-            .filter_map(|(file, note)| Some((file, note?)))
+            .filter_map(|(file, found)| Some((file, found.note?)))
             .collect();
         for (dir, l) in locks
             .iter()
@@ -1864,7 +1883,7 @@ impl<'a> Extractor<'a> {
                 msg,
             );
         }
-        linked
+        hidden
     }
 
     /// Coordinate name, resolution and declared constraint of one declaration;
@@ -4550,7 +4569,7 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
 
     #[test]
     fn globs() {
-        use crate::globs::{Glob, MAX_STEPS, Selection, Work, names_path, parts};
+        use crate::globs::{Glob, MAX_STEPS, Selection, Work, parts};
         for (glob, path, want) in [
             ("packages/*", "packages/a", true),
             ("packages/*", "packages/a/b", false),
@@ -4565,7 +4584,9 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
             ("a*c", "abcd", false),
             (".", "anything", false),
         ] {
-            assert_eq!(names_path(glob, path), want, "{glob} {path}");
+            let mut work = Work::new(MAX_STEPS);
+            let got = Glob::new(glob).names(&parts(path), &mut work);
+            assert_eq!(got, Ok(want), "{glob} {path}");
         }
         let named = |globs: &[&str], path: &str| {
             let mut work = Work::new(MAX_STEPS);

@@ -1474,6 +1474,12 @@ const CASES: &[(&str, &str, Files, Want)] = &[
     link!("o/link-py", "pypi:deep", "pyproject.toml"),
     link!("o/link-pom", "maven:org.ex:deep", "pom.xml"),
     link!("o/link-csproj", "nuget:deep", "App.csproj"),
+    // A lockfile that is a link, and no manifest beside it.
+    link!("o/link-npm-lock", "npm:deep", "package-lock.json"),
+    link!("o/link-cargo-lock", "cargo:deep", "Cargo.lock"),
+    link!("o/link-uv-lock", "pypi:deep", "uv.lock"),
+    link!("o/link-poetry-lock", "pypi:deep", "poetry.lock"),
+    link!("o/link-nuget-lock", "nuget:deep", "packages.lock.json"),
     odd_path!("o/path-npm", "npm:deep", "package.json", NPM_PKG),
     odd_path!("o/path-cargo", "cargo:deep", "Cargo.toml", CARGO_TOML),
     odd_path!("o/path-py", "pypi:deep", "pyproject.toml", PYPROJECT),
@@ -2088,6 +2094,11 @@ cases! {
     a_pyproject_that_is_a_link_is_disclosed: "o/link-py",
     a_pom_that_is_a_link_is_disclosed: "o/link-pom",
     a_csproj_that_is_a_link_is_disclosed: "o/link-csproj",
+    a_package_lock_that_is_a_link_is_disclosed: "o/link-npm-lock",
+    a_cargo_lock_that_is_a_link_is_disclosed: "o/link-cargo-lock",
+    a_uv_lock_that_is_a_link_is_disclosed: "o/link-uv-lock",
+    a_poetry_lock_that_is_a_link_is_disclosed: "o/link-poetry-lock",
+    a_nuget_lock_that_is_a_link_is_disclosed: "o/link-nuget-lock",
     a_package_json_at_a_path_that_is_not_utf8_is_disclosed: "o/path-npm",
     a_cargo_toml_at_a_path_that_is_not_utf8_is_disclosed: "o/path-cargo",
     a_pyproject_at_a_path_that_is_not_utf8_is_disclosed: "o/path-py",
@@ -2158,6 +2169,8 @@ fn broken_manifests(repo: &str) -> u64 {
         "u/csproj-two-broken" => 2,
         "u/cargo-many" => 7,
         "o/healthy" => 0,
+        // A lockfile declares nothing.
+        r if r.starts_with("o/link-") && r.ends_with("-lock") => 0,
         r if r.starts_with("o/") => 1,
         _ => 0,
     }
@@ -2649,7 +2662,7 @@ fn a_hidden_ref_that_is_asked_for_counts_as_absent() {
             assert_ne!(read(&full, &Visible::All), got, "{asked:?}");
         }
     }
-    assert_eq!(hidden, 25);
+    assert_eq!(hidden, 28);
 }
 
 /// A file that gave no module is asked about by its path or its folder.
@@ -2701,6 +2714,9 @@ const BOB: &[&str] = &[
     "o/*",
     "x/gradle-adds",
     "!o/link-npm",
+    "!o/link-npm-lock",
+    "!o/link-cargo-lock",
+    "!o/link-poetry-lock",
     "!o/path-npm",
     "!o/bytes-npm",
     "!o/healthy@refs/heads/side",
@@ -2740,6 +2756,9 @@ fn bob_sees(repo: &str, rf: &str) -> bool {
             | "p/edited"
             | "p/uv-workspace"
             | "o/link-npm"
+            | "o/link-npm-lock"
+            | "o/link-cargo-lock"
+            | "o/link-poetry-lock"
             | "o/path-npm"
             | "o/bytes-npm"
     ) && !(matches!(repo, "n/npm" | "n/go-none" | "o/healthy") && rf == "refs/heads/side")
@@ -2876,7 +2895,7 @@ fn hidden_repositories_and_refs_read_as_absent() {
         "lf_deps_dependents",
         &json!({"coordinate": "npm:deep", "include_transitive": true}),
     );
-    assert_gap(&npm, g(13, 6, 10));
+    assert_gap(&npm, g(13, 6, 11));
 }
 
 /// The live texts say what is not covered.

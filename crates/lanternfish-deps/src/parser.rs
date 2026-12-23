@@ -178,8 +178,8 @@ pub struct ParseInput<'a> {
     pub unread: &'a [String],
     /// Every gitlink of the snapshot (for submodule edges).
     pub gitlinks: &'a [Gitlink],
-    /// The path of every symbolic link of the snapshot. Links are not
-    /// followed; a workspace member that is one is noted.
+    /// The path of every symbolic link of the snapshot ([`symlinks`]). Links
+    /// are not followed; a workspace that can have one for a member is noted.
     pub symlinks: &'a [String],
     /// The superproject's clone URL (the manifest's `clone_url`): the base
     /// that relative `.gitmodules` URLs (`../x.git`) resolve against.
@@ -190,8 +190,9 @@ pub struct ParseInput<'a> {
 
 /// The manifests with these names (or Cargo's own configuration) of a tree
 /// that are not among those given to a parser: too large, past a budget, not
-/// in the mirror, or a link. The tool reads them all the same, and one can be
-/// the workspace of the packages below it.
+/// in the mirror, a link, or at a path that is not UTF-8 (written as in
+/// [`symlinks`]). The tool reads them all the same, and one can be the
+/// workspace of the packages below it, or a member of the one above.
 pub fn unread_manifests<'p>(
     group: ParserGroup,
     entries: &[TreeEntry],
@@ -201,7 +202,7 @@ pub fn unread_manifests<'p>(
     entries
         .iter()
         .filter(|e| e.mode != EntryMode::Gitlink)
-        .filter_map(|e| e.path_str())
+        .map(|e| String::from_utf8_lossy(&e.path))
         .filter(|p| match group {
             ParserGroup::GoCargo => {
                 basename(p) == "Cargo.toml" || crate::gomod_cargo::is_cargo_config(p)
@@ -209,29 +210,20 @@ pub fn unread_manifests<'p>(
             ParserGroup::Js => matches!(basename(p), "package.json" | "pnpm-workspace.yaml"),
             _ => false,
         })
-        .filter(|p| !given.contains(p))
-        .map(str::to_string)
+        .filter(|p| !given.contains(&**p))
+        .map(|p| p.into_owned())
         .collect()
 }
 
-/// The symbolic links of a tree listing that can stand for a folder (UTF-8
-/// paths only). The listing does not say where one leads, so the common
-/// names of files are left out.
+/// The symbolic links of a tree listing. The listing does not say where one
+/// leads, so one with the name of a file (`chart.js`) counts too: it can be a
+/// folder. Of a path that is not UTF-8 each part that is not text stands as
+/// U+FFFD; whoever compares it has to take that for any text.
 pub fn symlinks(entries: &[TreeEntry]) -> Vec<String> {
-    const FILES: [&str; 9] = [
-        "js", "json", "lock", "md", "sh", "toml", "txt", "yaml", "yml",
-    ];
-    let file = |p: &str| {
-        let b = basename(p);
-        b.rsplit_once('.').is_some_and(|(_, x)| FILES.contains(&x))
-            || ["LICENSE", "README", "CHANGELOG", "NOTICE"].contains(&b)
-    };
     entries
         .iter()
         .filter(|e| e.mode == EntryMode::Symlink)
-        .filter_map(|e| e.path_str())
-        .filter(|p| !file(p))
-        .map(str::to_string)
+        .map(|e| String::from_utf8_lossy(&e.path).into_owned())
         .collect()
 }
 
@@ -521,14 +513,19 @@ impl Selection {
     }
 }
 
-/// The note on a manifest that is a link, or whose path is not UTF-8;
-/// `None` for every other entry. Only the entry itself is looked at: the
+/// The note on a manifest that is a link, or whose path is not UTF-8, and on
+/// such a lockfile of Python, NuGet or Gradle; `None` for every other entry.
+/// npm's and Cargo's lockfiles have a row that says it ([`odd_lock`]). Only the entry itself is looked at: the
 /// target of a link is not read, also when it is a manifest of the same
 /// tree, which then says nothing about this place.
 ///
 /// A path that is not UTF-8 is written [`escaped`]. The folders and the
 /// name keep their place in it, so the rules on paths apply to it.
-fn odd_manifest(e: &TreeEntry, parsers: &[&dyn EcosystemParser]) -> Option<Diagnostic> {
+fn odd_file(
+    e: &TreeEntry,
+    parsers: &[&dyn EcosystemParser],
+    never: &NeverIndexContent,
+) -> Option<Diagnostic> {
     let link = e.mode == EntryMode::Symlink;
     if e.mode == EntryMode::Gitlink || (!link && e.path_str().is_some()) {
         return None;
@@ -536,26 +533,30 @@ fn odd_manifest(e: &TreeEntry, parsers: &[&dyn EcosystemParser]) -> Option<Diagn
     let path = e
         .path_str()
         .map_or_else(|| escaped(&e.path), str::to_string);
-    parsers
+    let kind = parsers
         .iter()
         .flat_map(|p| p.detect(&[&path]))
-        .any(|r| r.kind == FileKind::Manifest)
-        .then(|| Diagnostic {
-            provenance: Provenance {
-                path,
-                line: None,
-                blob_oid: e.oid.clone(),
-            },
-            severity: Severity::Warn,
-            code: match link {
-                true => DiagCode::Symlink,
-                false => DiagCode::NotUtf8,
-            },
-            message: match link {
-                true => "a symbolic link; not followed".into(),
-                false => "the path is not UTF-8; not read".into(),
-            },
-        })
+        .map(|r| r.kind)
+        .find(|k| *k == FileKind::Manifest || lock_format(&path).is_none())?;
+    if kind == FileKind::Lockfile && e.path_str().is_some_and(|p| never.matches(p)) {
+        return Some(NeverIndexContent::note(&path, &e.oid));
+    }
+    Some(Diagnostic {
+        provenance: Provenance {
+            path,
+            line: None,
+            blob_oid: e.oid.clone(),
+        },
+        severity: Severity::Warn,
+        code: match link {
+            true => DiagCode::Symlink,
+            false => DiagCode::NotUtf8,
+        },
+        message: match link {
+            true => "a symbolic link; not followed".into(),
+            false => "the path is not UTF-8; not read".into(),
+        },
+    })
 }
 
 /// `path` as git writes it between quotes, with every byte outside
@@ -576,9 +577,9 @@ fn escaped(path: &[u8]) -> String {
 /// Run every parser's `detect` over a tree listing, leave out the lockfiles
 /// that `never` matches and apply the size and count caps, without reading
 /// anything. What is left out becomes a diagnostic. Symlinks, gitlinks and
-/// non-UTF-8 paths are never offered to parsers: a manifest among the first
-/// and the last becomes a diagnostic too, and an npm or Cargo lockfile among
-/// them has its occurrence and no diagnostic.
+/// non-UTF-8 paths are never offered to parsers: a manifest or a lockfile
+/// among the first and the last becomes a diagnostic too, but an npm or Cargo
+/// lockfile among them has its occurrence and no diagnostic.
 pub fn select_files(
     entries: &[TreeEntry],
     parsers: &[&dyn EcosystemParser],
@@ -604,7 +605,7 @@ pub fn select_files(
     let mut out = Selection {
         diagnostics: entries
             .iter()
-            .filter_map(|e| odd_manifest(e, parsers))
+            .filter_map(|e| odd_file(e, parsers, never))
             .collect(),
         ..Selection::default()
     };
@@ -815,6 +816,69 @@ mod tests {
     ) -> (Vec<Selected>, Vec<Diagnostic>) {
         let s = select_files(entries, parsers, limits, &NeverIndexContent::default());
         (s.selected, s.diagnostics)
+    }
+
+    /// Every link counts, also one with the name of a file, and one whose name
+    /// is not text.
+    #[test]
+    fn every_link_is_given() {
+        let mut entries = vec![
+            entry(EntryMode::Symlink, "p/chart.js", 1),
+            entry(EntryMode::Symlink, "p/LICENSE", 1),
+            entry(EntryMode::Regular, "p/x", 1),
+        ];
+        entries.push(TreeEntry {
+            path: b"p/\xff".to_vec(),
+            ..entry(EntryMode::Symlink, "", 1)
+        });
+        assert_eq!(
+            symlinks(&entries),
+            ["p/chart.js", "p/LICENSE", "p/\u{FFFD}"]
+        );
+        entries.push(TreeEntry {
+            path: b"p/\xff/package.json".to_vec(),
+            ..entry(EntryMode::Regular, "", 1)
+        });
+        let unread = unread_manifests(ParserGroup::Js, &entries, []);
+        assert_eq!(unread, ["p/\u{FFFD}/package.json"]);
+    }
+
+    /// A linked lockfile of Python, NuGet or Gradle has a note. One of npm or
+    /// Cargo has its row, and one that the configuration excludes says that.
+    #[test]
+    fn a_linked_lockfile_is_noted() {
+        let names = [
+            "a/uv.lock",
+            "a/poetry.lock",
+            "a/packages.lock.json",
+            "a/gradle.lockfile",
+            "a/package-lock.json",
+            "a/Cargo.lock",
+        ];
+        let entries: Vec<TreeEntry> = names
+            .iter()
+            .map(|n| entry(EntryMode::Symlink, n, 1))
+            .collect();
+        let parsers = crate::default_parsers();
+        let parsers: Vec<&dyn EcosystemParser> = parsers.iter().map(|p| &**p).collect();
+        let codes = |never: &NeverIndexContent| -> Vec<(String, DiagCode)> {
+            let s = select_files(&entries, &parsers, &Limits::DEFAULT, never);
+            assert!(s.selected.is_empty() && s.locks.len() == 2);
+            let notes = s.diagnostics.into_iter();
+            notes.map(|d| (d.provenance.path, d.code)).collect()
+        };
+        let want = |code| -> Vec<(String, DiagCode)> {
+            names[..4]
+                .iter()
+                .map(|n| ((*n).to_string(), code))
+                .collect()
+        };
+        assert_eq!(
+            codes(&NeverIndexContent::default()),
+            want(DiagCode::Symlink)
+        );
+        let all = NeverIndexContent::new(vec!["a/**".into()]).unwrap();
+        assert_eq!(codes(&all), want(DiagCode::ExcludedByConfig));
     }
 
     #[test]

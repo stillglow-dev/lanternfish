@@ -1067,6 +1067,34 @@ fn an_older_graph_opens_without_lock_facts_and_a_build_replaces_it() {
     assert_eq!(columns(&conn, "bf_lock_entry")[0], "lock_id");
 }
 
+/// The number says which columns a graph has. With new tables under an old one
+/// a reader of that version would open the graph and fail in the middle.
+#[test]
+fn a_graph_says_which_schema_it_has() {
+    let dir = TempDir::new("schema");
+    let db = dir.0.join("g.db");
+    empty_graph(&db);
+    let set = |v: &str| {
+        let conn = Connection::open(&db).expect("open");
+        let old: String = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("version");
+        conn.execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'schema_version'",
+            [v],
+        )
+        .expect("set");
+        old
+    };
+    assert!(crate::store::open_read_only(&db).is_ok());
+    assert_eq!(set("6"), "5");
+    assert!(crate::store::open_read_only(&db).is_err());
+}
+
 #[test]
 fn only_the_value_this_version_writes_means_lock_facts() {
     let conn = Connection::open_in_memory().expect("db");
