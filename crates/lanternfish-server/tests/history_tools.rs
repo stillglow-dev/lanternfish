@@ -5558,3 +5558,116 @@ fn a_budget_commit_search_page_names_what_ended_it() {
         assert!(t.get("also").is_none(), "{last}");
     }
 }
+
+/// The mirrors' diffs, each cut before its first entry: no commit's change
+/// can be checked (`not_checked`, a budget shortfall).
+#[derive(Debug, Default)]
+struct CutDiff(lanternfish_server::diff::MirrorDiff);
+
+impl lanternfish_server::diff::RevisionDiff for CutDiff {
+    fn diff(
+        &self,
+        _: &lanternfish_server::snapshot::RepoInfo,
+        _: &str,
+        _: &str,
+    ) -> anyhow::Result<Arc<lanternfish_server::diff::TreeDiff>> {
+        Ok(Arc::new(lanternfish_server::diff::TreeDiff {
+            entries: Vec::new(),
+            truncated: true,
+        }))
+    }
+
+    fn commit_tree(
+        &self,
+        repo: &lanternfish_server::snapshot::RepoInfo,
+        commit: &str,
+    ) -> anyhow::Result<String> {
+        self.0.commit_tree(repo, commit)
+    }
+
+    fn blob_sizes(
+        &self,
+        repo: &lanternfish_server::snapshot::RepoInfo,
+        oids: &[&str],
+    ) -> anyhow::Result<Vec<Option<u64>>> {
+        self.0.blob_sizes(repo, oids)
+    }
+
+    fn read_blobs(
+        &self,
+        repo: &lanternfish_server::snapshot::RepoInfo,
+        oids: &[&str],
+    ) -> anyhow::Result<Vec<Option<Vec<u8>>>> {
+        self.0.read_blobs(repo, oids)
+    }
+}
+
+/// A `line_history` page whose rows a budget left unchecked and that ends
+/// on `k`, or on the response size, names both cuts; the last page's end is
+/// not a cut.
+#[test]
+fn a_budget_line_history_page_names_what_ended_it() {
+    let b = built(Hidden::Base);
+    for (k, response_bytes, end) in [(1, 256 << 10, "k_limit"), (100, 600, "cap")] {
+        let core = Core::with_config(
+            Arc::new(StaticSource::new(b.snap.clone())),
+            Arc::new(rules()),
+            clock(),
+            CoreConfig {
+                toolset: Toolset::default().with_history(true).unwrap(),
+                diff: Some(Arc::new(CutDiff::default())),
+                budgets: Budgets {
+                    response_bytes,
+                    ..Budgets::default()
+                },
+                ..Default::default()
+            },
+        );
+        let args = json!({"repo": REPO, "ref": "v1", "path": "src/a.rs", "start_line": 1,
+            "end_line": 100, "k": k});
+        let all = pages(&core, "bob", "line_history", &args);
+        let (last, paged) = all.split_last().unwrap();
+        assert!(!paged.is_empty(), "{last}");
+        for p in paged {
+            let t = &ok(p)["truncation_reason"];
+            assert_eq!(t["kind"], "budget", "{p}");
+            assert_eq!(t["also"], json!([end]), "{p}");
+        }
+        let t = &ok(last)["truncation_reason"];
+        assert_eq!(t["kind"], "budget", "{last}");
+        assert!(t.get("also").is_none(), "{last}");
+    }
+}
+
+/// A commit-search page reserves room for the second cut it may name: at
+/// the size where its last row would fit only without that name, the row is
+/// left to the next page, and the page is never refused for its own size.
+#[test]
+fn a_budget_commit_search_page_keeps_room_for_its_second_cut() {
+    const CURSOR_RESERVE: usize = 160;
+    let t = two_repos();
+    t.mark("enum-slow", true);
+    // Page three is the first with rows (page two reports the copy).
+    let third = |response_bytes: usize| {
+        let core = t.core_of(std::time::Duration::from_secs(8), response_bytes);
+        let mut q = json!({"query": "type:commit", "syntax": "zoekt", "k": 2});
+        for _ in 0..2 {
+            let p = search_page(&core, &q, CancelToken::new());
+            q["cursor"] = ok(&p)["cursor"].clone();
+            assert!(q["cursor"].is_string(), "{p}");
+        }
+        search_page(&core, &q, CancelToken::new())
+    };
+    let whole = third(256 << 10);
+    let mut e = ok(&whole).clone();
+    assert_eq!(rows_of(&whole).len(), 2, "{whole}");
+    assert_eq!(e["truncation_reason"]["also"], json!(["k_limit"]), "{e}");
+    e.as_object_mut().unwrap().remove("cursor").unwrap();
+    let cut = third(e.to_string().len() + CURSOR_RESERVE - 1);
+    assert_eq!(rows_of(&cut).len(), 1, "{cut}");
+    assert_eq!(
+        ok(&cut)["truncation_reason"]["also"],
+        json!(["cap"]),
+        "{cut}"
+    );
+}
