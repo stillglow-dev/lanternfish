@@ -567,6 +567,8 @@ fn question(rng: &mut Rand, tool: &str) -> (Question, Limits) {
             "lf_nav_references" => rng.random_range(1..20),
             "line_history" => CUT_DIFF,
             "compare_revisions" | "read_commit" if rng.random_range(0..3) == 0 => CUT_DIFF,
+            // Less than the newest commit's message, more than a listing.
+            _ if q.commits && rng.random_range(0..2) == 0 => 60 << 10,
             _ if q.commits => rng.random_range(500..6000),
             _ => rng.random_range(1..2500),
         }),
@@ -829,7 +831,7 @@ fn check_claims(rng: &mut Rand) -> BTreeSet<String> {
     };
     let short: Vec<String> = (0..n).map(|i| i.to_string()).collect();
     let long: Vec<String> = (0..n)
-        .map(|_| "i".repeat(pick(rng, &[1, 12_000, 60_000])))
+        .map(|_| "i".repeat(pick(rng, &[1, 12_000, 33_000, 60_000])))
         .collect();
     let q = Question::new("verify_claims", Arm::Full, json!({}));
     let l = Limits {
@@ -900,6 +902,7 @@ fn whatever_was_cut_is_named() {
     let seed = fuzz::seed();
     // Per tool: questions, answers with a cut, answers with more than one.
     let mut seen: BTreeMap<&str, [usize; 3]> = BTreeMap::new();
+    let mut failed = Vec::new();
     // After `cases` questions, only the tools that were not cut twice yet.
     let most = cases + 100 * ASKED.len();
     for i in 0..most {
@@ -916,16 +919,20 @@ fn whatever_was_cut_is_named() {
                 check_rows(&q, &l)
             }
         });
-        let cuts = std::panic::catch_unwind(run).unwrap_or_else(|e| {
+        let Ok(cuts) = std::panic::catch_unwind(run) else {
+            // The panic's own message is printed already. The other cases
+            // run on: one failure hides no other.
             eprintln!("second_cut: seed={seed} case={i} tool={tool}");
-            std::panic::resume_unwind(e)
-        });
+            failed.push(i);
+            continue;
+        };
         let s = seen.entry(tool).or_default();
         s[0] += 1;
         s[1] += usize::from(!cuts.is_empty());
         s[2] += usize::from(cuts.len() > 1);
     }
     eprintln!("tool: [questions, cut, cut more than once]: {seen:#?}");
+    assert!(failed.is_empty(), "seed {seed}, cases {failed:?}");
     for tool in ASKED {
         let s = seen.get(tool).copied().unwrap_or_default();
         assert!(s[1] > 0, "{tool} was never cut: {s:?}");
