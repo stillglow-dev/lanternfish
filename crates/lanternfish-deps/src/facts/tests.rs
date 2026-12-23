@@ -2903,6 +2903,12 @@ fn maven_a_profile_of_any_pom_of_the_chain_counts() {
         format!("<build><plugins><plugin>{LEFT}<version>{v}</version></plugin></plugins></build>")
     };
     assert_eq!(left_of(&plugin("1"), ""), one);
+    // One for reports is another than one for the build.
+    let report = format!(
+        "<reporting><plugins><plugin>{LEFT}<version>1</version></plugin></plugins></reporting>"
+    );
+    let other = gate(&format!("{ON}{}", plugin("2")));
+    assert_eq!(left_of("", &format!("{report}{other}")), one);
     // What a plugin of the parent runs with is the parent's.
     let tool = format!(
         "<build><plugins><plugin><groupId>y</groupId><artifactId>z</artifactId>{}</plugin></plugins></build>",

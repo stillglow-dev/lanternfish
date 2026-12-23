@@ -2685,6 +2685,7 @@ mod tests {
             ON,
             "<activation><activeByDefault>true</activeByDefault></activation>",
             "<activation><property><name>!x</name></property></activation>",
+            "<activation><activeByDefault>false</activeByDefault><jdk>17</jdk></activation>",
         ] {
             assert_eq!(
                 run(&profiles(&profile("p", &format!("{on}{V2}")))),
