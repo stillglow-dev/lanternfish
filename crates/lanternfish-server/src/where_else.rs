@@ -919,6 +919,11 @@ fn envelope(
     let hint = truncation.map(|t| match t {
         Truncation::KLimit => "more occurrences: raise k, or narrow scope or refs",
         Truncation::Budget => "see skipped[] for what was not checked; narrow scope or refs",
+        // With both cuts a lower `k` shows no more. A frozen arm keeps its
+        // hint, as it keeps naming one cut.
+        Truncation::Cap if k_cut && ctx.names_every_cut() => {
+            "response size cap: narrow scope or refs"
+        }
         Truncation::Cap => "response size cap: lower k, or narrow scope or refs",
         Truncation::RepoCap => "per-repo limit",
     });

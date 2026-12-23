@@ -1165,6 +1165,17 @@ fn a_cap_cut_does_not_hide_the_k_cut() {
     assert!(rows(&v).len() < 2, "{v}");
     assert_eq!(v["truncation_reason"]["kind"], "cap", "{v}");
     assert_eq!(also(&v), ["k_limit"], "{v}");
+    // A lower `k` shows no more: the hint does not say to.
+    let hint = v["truncation_reason"]["hint"].as_str().unwrap();
+    assert!(!hint.contains("k,") && hint.contains("narrow"), "{hint}");
+    let one = call(
+        &c,
+        "alice",
+        &json!({"target": {"snippet": "package main"}, "k": 1000}),
+    );
+    assert!(also(&one).is_empty(), "{one}");
+    let hint = one["truncation_reason"]["hint"].as_str().unwrap();
+    assert!(hint.contains("lower k"), "{hint}");
     let text = tools::call(
         &c,
         &Principal::user("alice"),

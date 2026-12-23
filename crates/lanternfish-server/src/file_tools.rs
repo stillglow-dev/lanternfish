@@ -702,7 +702,7 @@ pub fn glob(
         // With both cuts no other `k` shows more. A frozen arm keeps its
         // hint, as it keeps naming one cut.
         let hint = if k_cut && ctx.names_every_cut() {
-            "more paths matched than k, and the response size cap cut those: narrow the pattern"
+            "response size cap: narrow the pattern"
         } else {
             "response size cap: lower k or narrow the pattern"
         };
