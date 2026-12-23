@@ -78,6 +78,7 @@ rec = pathlib.Path(os.environ["REC"])
 with open(rec / "ran", "a") as f:
     f.write("a\n")
 print("a: first line", flush=True)
+print("%070000d" % 0, flush=True)
 if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
     print("a: started with SIGCHLD ignored")
     sys.exit(1)
@@ -190,7 +191,7 @@ cargo() {
 # The gate's runner of the script tests: RUNNER_LATE seconds late, and with
 # the stand-ins in the directory STUBS before its other programs.
 exec() {
-  : >"$REC/runner.starts"
+  echo "$*" >"$REC/runner.starts"
   sleep "${RUNNER_LATE:-0}"
   PATH="${ONLY:-${STUBS:+$STUBS:}$PATH}"
   builtin exec "$@"
@@ -272,6 +273,7 @@ $log"
 all_ran "every file ran, once"
 want="-- eval/test_a.py
 a: first line
+$(printf '%070000d' 0)
 a: last line
 -- ops/x/b-test.sh
 b: out
@@ -286,6 +288,10 @@ truth "each file's output is whole, under its name, in the listed order" \
   "$([ "$(grep -v -e '^== ' -e '^--- ' <<<"$log")" = "$want" ]; echo $?)" "$log"
 truth "the record beside the pass lists the files as before" \
   "$(grep -qx 'scripts=eval/test_a.py ops/x/b-test.sh scripts/c-test.sh scripts/d-test.sh scripts/e-test.sh' "$LF_GATE_DIR/proof/$(git rev-parse HEAD)"; echo $?)"
+truth "a file may take an hour" "$(grep -q '^python3 -I - [0-9]* 3600 ' "$REC/runner.starts"; echo $?)" "$(cat "$REC/runner.starts")"
+jobs="$(python3 -I -c 'import os
+print(max(2, (len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()) // 2))')"
+truth "half as many at once as there are CPUs, at least two" "$(grep -q "^--- 5 files, $jobs at a time, " <<<"$log"; echo $?)" "$log"
 truth "a temporary directory that a file leaves is removed" \
   "$([ "$(wc -l <"$REC/left")" -eq 3 ] && ! xargs ls -d <"$REC/left" >/dev/null 2>&1; echo $?)" "$(cat "$REC/left")"
 START=(python3 -I -c 'import os, signal, sys
@@ -383,7 +389,7 @@ $log"
 
 # ---- a name that the shell would split or expand
 git checkout -q -b names
-for f in "scripts/c-test.sh scripts/c-test.sh" "scripts/[c]-test.sh" "ops/a b/x-test.sh"; do
+for f in "scripts/c-test.sh scripts/c-test.sh" "scripts/[c]-test.sh" "ops/a b/x-test.sh" "ops/test-a b.sh" "eval/test_a b.py"; do
   mkdir -p "$(dirname "$f")"
   echo 'exit 1' >"$f"
   git add . && git commit -q -m "$f"
@@ -417,15 +423,17 @@ await() { # FILE: waits until it holds something
   done
 }
 stopped() { # SIGNAL, "-" for the whole group or "" for the gate alone, more signals after it
-  local s
+  local s began
   start_stop
+  began=$SECONDS
   kill -"$1" -- "$2$GATE_PID"
   for s in ${3:-}; do
     sleep 0.3
     kill -"$s" -- "$2$GATE_PID" 2>/dev/null
   done
   wait_gate 30
-  truth "$1${3:+ $3} to the gate${2:+ and its group} while the files run${STUBS:+, ps and pkill slow}: it stops" "$([ "$rc" = 130 ]; echo $?)" "exit $rc, $out"
+  truth "$1${3:+ $3} to the gate${2:+ and its group} while the files run${STUBS:+, ps and pkill slow}: it stops, before the 15 s are over" \
+    "$([ "$rc" = 130 ] && [ $((SECONDS - began)) -lt 15 ]; echo $?)" "exit $rc after $((SECONDS - began)) s, $out"
   gone "... and when it has ended, nothing of theirs is left" 0
   truth "... every shell of the file removed its own temporary directory" "$(! ls -d "$REC"/own.* >/dev/null 2>&1; echo $?)"
   truth "... and its child got the TERM too" "$([ -e "$REC/told" ]; echo $?)"
