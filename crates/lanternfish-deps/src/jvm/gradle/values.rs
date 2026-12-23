@@ -542,9 +542,6 @@ fn hands_on(v: &View<'_>, i: usize) -> bool {
     let Some(b) = v.back(start, 1) else {
         return false;
     };
-    if b.is_id("in") || v.defined_here(i) {
-        return false;
-    }
     let ends = v.toks.get(k).is_none_or(|n| {
         n.kind == Kind::Punct && !n.is_p('.') || v.toks.get(i).is_some_and(|t| n.line > t.line)
     });

@@ -800,6 +800,9 @@ fn usage(toks: &[Tok]) -> Option<Use> {
             "properties" => How::Property,
             _ => How::Own,
         };
+        if p(end, '?') && p(end + 1, '.') {
+            end += 1;
+        }
         if p(end, '[') {
             name = Some(named(end)?);
             end += 3;

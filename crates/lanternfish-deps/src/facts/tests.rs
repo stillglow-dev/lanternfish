@@ -2863,6 +2863,9 @@ fn maven_a_profile_of_any_pom_of_the_chain_counts() {
     assert_eq!(left_of(&format!("{}{}", v("1"), two("")), &uses), one);
     let same = gate(&format!("{ON}{}", v("1")));
     assert_eq!(left_of(&format!("{}{same}", v("1")), &uses), one);
+    // The last of two properties with one name counts.
+    let two_of = "<properties><v>1</v><v>3</v></properties>";
+    assert_eq!(left_of(two_of, &uses), Ok("3".into()));
     // The child stands above the profile of its parent.
     let own = format!("{}{uses}", v("3"));
     assert_eq!(
@@ -2896,6 +2899,12 @@ fn maven_a_profile_of_any_pom_of_the_chain_counts() {
     assert_eq!(left_of(&dep("1"), &again(ON, "2")), by);
     assert_eq!(left_of(&dep("1"), &again(ON, "1")), one);
     assert_eq!(left_of(&dep("1"), ""), one);
+    let plugin = |v: &str| {
+        format!("<build><plugins><plugin>{LEFT}<version>{v}</version></plugin></plugins></build>")
+    };
+    assert_eq!(left_of(&plugin("1"), ""), one);
+    let own = format!("{}{}", plugin("1"), gate(&format!("{ON}{}", plugin("2"))));
+    assert_eq!(left_of("", &own), by);
     // Twice in one section.
     let twice = |a: &str, b: &str| {
         left(&format!("<version>{a}</version>")) + &left(&format!("<version>{b}</version>"))

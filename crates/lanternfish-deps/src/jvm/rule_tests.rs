@@ -1712,6 +1712,8 @@ fn a_use_says_whose_value_it_is() {
         ("\"org.ex:left:$rootProject.sv\"", "1"),
         ("\"org.ex:left:${rootProject.ext.sv}\"", "1"),
         ("\"org.ex:left:${rootProject.ext['sv']}\"", "1"),
+        ("\"org.ex:left:${rootProject?.ext?.sv}\"", "1"),
+        ("\"org.ex:left:${project?.parent?.sv}\"", "1"),
         ("\"org.ex:left:${rootProject.property('sv')}\"", "1"),
         (
             "\"org.ex:left:${rootProject.findProperty('sv') ?: '9'}\"",
@@ -1804,6 +1806,9 @@ fn a_name_that_is_not_said_makes_every_name_uncertain() {
         "ext[\"s$k\"]='2'",
         "ext.set(k, '2')",
         "ext.setProperty(k, '2')",
+        "ext?.set(k, '2')",
+        "project?.ext?.set(k, '2')",
+        "ext?.sv='2'",
         "ext.putAll([sv:'2'])",
         "ext { set(k, '2') }",
         "setProperty(k, '2')",
@@ -1994,6 +1999,29 @@ fn a_map_that_is_handed_on_can_change() {
         assert!(run(map, s).1, "svc: {s}");
         assert!(run(&format!("{map}{s}\n"), "").1, "root: {s}");
     }
+    // By a script that does not have it.
+    let read = "dependencies { api \"org.ex:left:${v.a}\" }\n";
+    for (s, certain) in [
+        ("v.a='2'\n", false),
+        ("v.b='2'\n", false),
+        ("w.a='2'\n", true),
+    ] {
+        let of = version_in(map, read, &[("other/build.gradle", s)], "svc/build.gradle");
+        assert_eq!(of.1, certain, "{s}");
+    }
+    // By two scripts that one applies.
+    for (b, certain) in [("ext.v = [a:'1']\n", true), ("ext.v = [a:'2']\n", false)] {
+        let more = [
+            (
+                "z.gradle",
+                "apply from: 'x.gradle'\napply from: 'y.gradle'\n",
+            ),
+            ("x.gradle", map),
+            ("y.gradle", b),
+        ];
+        let of = version_in("apply from: 'z.gradle'\n", read, &more, "svc/build.gradle");
+        assert_eq!(of, (Some("1".into()), certain), "{b}");
+    }
     // Through another name for it.
     let of = run(map, "ext.v = rootProject.v");
     assert_eq!(of, (Some("1".into()), true));
@@ -2101,6 +2129,13 @@ fn a_kotlin_value_is_that_of_its_delegate() {
         ("val sv by extra { \"2\" }\n", "$sv", Some("2")),
         ("val sv by extra { f() }\n", "$sv", None),
         ("val sv by extra(f())\n", "$sv", None),
+        ("val f = \"2\"\nval sv by extra(f)\n", "$sv", None),
+        (
+            "val sv by extra { \"2\" }\nextra[\"sv\"] = \"2\"\n",
+            "$sv",
+            Some("2"),
+        ),
+        ("", "${parent!!.extra[\"sv\"]}", Some("3")),
         ("val sv: String by project\n", "$sv", Some("1")),
         ("val sv: String? by project\n", "$sv", Some("1")),
         ("val sv: String by rootProject.extra\n", "$sv", Some("3")),
@@ -2347,4 +2382,24 @@ fn the_work_of_applied_scripts_grows_with_the_build() {
             assert!(many < 40 * super::gradle::MAX_GIVEN as u64, "{many}");
         }
     }
+}
+
+/// The innermost block says for which projects a declaration is.
+#[test]
+fn a_block_in_a_block_is_for_the_inner_projects() {
+    let rows = |root: &str| {
+        let files = [
+            ("settings.gradle", "include 'svc'\n"),
+            ("build.gradle", root),
+            ("svc/build.gradle", ""),
+        ]
+        .map(|(p, t)| (p.to_string(), t.to_string()));
+        let out = parse_all(&files, &[]);
+        let of = |d: &crate::model::Dependency| out.modules[d.module.0 as usize].path.clone();
+        out.dependencies.iter().map(of).collect::<Vec<_>>()
+    };
+    let dep = "dependencies { api 'org.ex:left:1' }";
+    let two = format!("allprojects {{ subprojects {{ {dep} }} }}\n");
+    assert_eq!(rows(&two), ["svc"]);
+    assert_eq!(rows(&format!("allprojects {{ {dep} }}\n")), ["", "svc"]);
 }

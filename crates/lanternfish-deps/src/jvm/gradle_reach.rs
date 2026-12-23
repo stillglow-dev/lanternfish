@@ -1072,6 +1072,26 @@ mod tests {
         }
     }
 
+    /// A script that applies one of these is not noted for it.
+    #[test]
+    fn the_plugins_of_gradle_come_from_outside() {
+        let all = "antlr application assembler assembler-lang base build-announcements \
+                    build-dashboard build-init c c-lang checkstyle codenarc cpp cpp-application \
+                    cpp-lang cpp-library cpp-unit-test cunit distribution ear eclipse eclipse-wtp \
+                    google-test groovy groovy-base groovy-gradle-plugin help-tasks idea ivy-publish \
+                    jacoco jacoco-report-aggregation java java-base java-gradle-plugin java-library \
+                    java-library-distribution java-platform java-test-fixtures jvm-ecosystem \
+                    jvm-test-suite jvm-toolchains kotlin-dsl kotlin-dsl-base \
+                    kotlin-dsl-precompiled-script-plugins maven maven-publish pmd project-report \
+                    project-reports publishing reporting-base scala scala-base signing \
+                    swift-application swift-library test-report-aggregation test-suite-base \
+                    version-catalog visual-studio war windows-resources wrapper xcode xctest";
+        for id in all.split_whitespace() {
+            assert!(is_core_plugin(id), "{id}");
+        }
+        assert!(!is_core_plugin("more"));
+    }
+
     #[test]
     fn every_form_of_a_plugin_is_found() {
         let id = |s: &str| Named::Id(s.into());
@@ -1080,6 +1100,8 @@ mod tests {
         for (src, want) in [
             ("apply plugin: 'a.b'", vec![id("a.b")]),
             ("apply(plugin = \"a.b\")", vec![id("a.b")]),
+            ("project.getPluginManager().apply(\"a.b\")", vec![id("a.b")]),
+            ("getPlugins().apply(\"a.b\")", vec![id("a.b")]),
             ("apply(mapOf(\"plugin\" to \"a.b\"))", vec![id("a.b")]),
             ("apply([plugin: 'a.b'])", vec![id("a.b")]),
             (
