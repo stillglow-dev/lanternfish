@@ -205,6 +205,188 @@ const CASES: &[(&str, &str, Files, Want)] = &[
         BUILD,
         "plugins { id 'java' }\n['org.ex:left:1.0'].each { project.dependencies.add('implementation', it) }\n"
     ),
+    // The same on one line, where no statement starts.
+    gradle!(
+        "b/each-on-one-line",
+        BUILD,
+        "plugins { id 'java' }\ndependencies {\n    ['org.ex:left:1.0'].each { d -> implementation d }\n}\n"
+    ),
+    gradle!(
+        "b/collect",
+        BUILD,
+        "plugins { id 'java' }\ndependencies {\n    ['org.ex:left:1.0'].collect { d -> implementation d }\n}\n"
+    ),
+    gradle!(
+        "b/for-on-one-line",
+        BUILD,
+        "plugins { id 'java' }\ndependencies {\n    for (d in ['org.ex:left:1.0']) implementation(d)\n}\n"
+    ),
+    (
+        "b/on-each",
+        LEFT,
+        &[
+            ("settings.gradle.kts", "rootProject.name = \"app\"\n"),
+            (
+                "build.gradle.kts",
+                "plugins { java }\ndependencies {\n    listOf(\"org.ex:left:1.0\").onEach { d -> implementation(d) }\n}\n",
+            ),
+        ],
+        Not("build.gradle.kts"),
+    ),
+    // The value of a variable that a loop or a second assignment changes.
+    gradle!(
+        "b/loop-variable",
+        BUILD,
+        "plugins { id 'java' }\nexternal.each { name ->\n    dependencies {\n        implementation \"org.ex:$name:1.0\"\n    }\n}\n",
+        ("gradle.properties", "name=right\n")
+    ),
+    gradle!(
+        "b/two-values",
+        BUILD,
+        "plugins { id 'java' }\ndef n = 'left'\ndependencies {\n    implementation \"org.ex:$n:1.0\"\n}\nn = 'right'\n"
+    ),
+    gradle!(
+        "b/detached",
+        BUILD,
+        "plugins { id 'java' }\ndef tool = configurations.detachedConfiguration(dependencies.create('org.ex:left:1.0'))\n"
+    ),
+    // The id of the plugin is put together, so no script says that it is
+    // `org.ex.left`.
+    gradle!(
+        "b/registered-computed-id",
+        BUILD,
+        "plugins { id 'org.ex.left' }\n",
+        (
+            "buildSrc/build.gradle",
+            "plugins { id 'java-gradle-plugin' }\ngradlePlugin {\n    plugins {\n        left {\n            id = \"$group.left\"\n            implementationClass = 'LeftPlugin'\n        }\n    }\n}\n"
+        ),
+        LEFT_CLASS
+    ),
+    (
+        "b/registered-computed-elsewhere",
+        LEFT,
+        &[
+            ("settings.gradle", "includeBuild('tooling')\n"),
+            ("build.gradle", "plugins { id 'org.ex.left' }\n"),
+            (
+                "tooling/build.gradle",
+                "plugins { id 'java-gradle-plugin' }\ngradlePlugin { plugins { left { id = \"$group.left\"; implementationClass = 'org.ex.Left' } } }\n",
+            ),
+        ],
+        BUILD,
+    ),
+    // The build file has another name.
+    (
+        "b/build-file-name",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "rootProject.name = 'app'\nrootProject.buildFileName = 'left.gradle'\n",
+            ),
+            (
+                "left.gradle",
+                "apply plugin: 'java'\ndependencies {\n    implementation 'org.ex:left:1.0'\n}\n",
+            ),
+        ],
+        Not("settings.gradle"),
+    ),
+    (
+        "b/build-file-of-the-project",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "include ':svc'\nrootProject.children.each { p -> p.buildFileName = \"${p.name}.gradle\" }\n",
+            ),
+            (
+                "svc/svc.gradle",
+                "apply plugin: 'java'\ndependencies {\n    implementation 'org.ex:left:1.0'\n}\n",
+            ),
+        ],
+        Row,
+    ),
+    // The included build is named by a file, or in a way that is not read.
+    (
+        "b/included-by-file",
+        LEFT,
+        &[
+            ("settings.gradle", "includeBuild(file(\"conventions\"))\n"),
+            ("build.gradle", "plugins { id 'org.ex.conventions' }\n"),
+            (
+                "conventions/build.gradle",
+                "plugins { id 'java-gradle-plugin' }\n",
+            ),
+        ],
+        BUILD,
+    ),
+    (
+        "b/included-by-value",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "['conventions'].each { includeBuild(it) }\n",
+            ),
+            ("build.gradle", "plugins { id 'org.ex.conventions' }\n"),
+            (
+                "conventions/build.gradle",
+                "plugins { id 'java-gradle-plugin' }\n",
+            ),
+        ],
+        BUILD,
+    ),
+    (
+        "b/included-from-outside",
+        LEFT,
+        &[
+            ("settings.gradle", "includeBuild '../conventions'\n"),
+            ("build.gradle", "plugins { id 'org.ex.conventions' }\n"),
+        ],
+        BUILD,
+    ),
+    // One whose id is known and who adds nothing stays complete.
+    (
+        "b/included-by-file-healthy",
+        LEFT,
+        &[
+            ("settings.gradle", "includeBuild(file(\"conventions\"))\n"),
+            (
+                "build.gradle",
+                "plugins { id 'java' }\ndependencies {\n    implementation 'org.ex:left:1.0'\n}\n",
+            ),
+            (
+                "conventions/build.gradle",
+                "plugins { id 'java-gradle-plugin' }\n",
+            ),
+        ],
+        Row,
+    ),
+    // The row without a usable name is written in the convention script; the
+    // project that applies it lacks it.
+    gradle!(
+        "b/nameless-in-a-convention",
+        BUILD,
+        "plugins { id 'conv' }\n",
+        (
+            "buildSrc/src/main/groovy/conv.gradle",
+            "def left = find()\ndependencies {\n    implementation left\n}\n"
+        )
+    ),
+    // For another project than that of the script.
+    (
+        "b/for-another-project",
+        LEFT,
+        &[
+            ("settings.gradle", "include ':svc'\n"),
+            (
+                "build.gradle",
+                "project(':svc') {\n    dependencies {\n        implementation 'org.ex:left:1.0'\n    }\n}\n",
+            ),
+            ("svc/build.gradle", JAVA),
+        ],
+        SVC,
+    ),
     gradle!(
         "b/function",
         BUILD,
@@ -1694,6 +1876,80 @@ fn an_unread_publisher_matters_for_external_packages_only() {
     assert_eq!(uses(&["y/*"], "y/uses-outside"), ["publisher_not_read"]);
     // Another ecosystem has none of its packages.
     assert!(uses(&["x/*", "y/uses-outside"], "y/uses-outside").is_empty());
+    // A file that the answer names already is not named twice.
+    let own = build(
+        &fixture_dir(),
+        vec![repo(
+            &dir,
+            "y/both",
+            &[("package.json", &outside), ("more/package.json", "{\n")],
+        )],
+    );
+    let core = core_on(&own, &own.graph, &["y/both"], Arm::Deps);
+    let a = ask(&core, "lf_deps_dependencies", json!({"repo": "y/both"}));
+    assert_eq!(reasons(&a), ["manifest_not_read"], "{a}");
+}
+
+/// A path is repository content: a control character in it is written out.
+#[test]
+fn a_path_keeps_to_its_line() {
+    let dir = fixture_dir();
+    let script = "apply from: more\n";
+    let b = build(
+        &dir,
+        vec![repo(
+            &dir,
+            "y/odd",
+            &[("a\u{1b}[2J\nb/build.gradle", script)],
+        )],
+    );
+    let core = core_on(&b, &b.graph, &["y/odd"], Arm::Deps);
+    let a = ask(&core, "lf_deps_dependencies", json!({"repo": "y/odd"}));
+    let h = hint(&a, "computed_dependency").unwrap();
+    assert!(
+        h.ends_with(r": y/odd@main:a\u{1b}[2J\nb/build.gradle"),
+        "{h}"
+    );
+    assert!(!h.contains(char::is_control), "{h}");
+}
+
+/// A chain of parents is followed up to a length; a longer one counts as one
+/// that hands something down.
+#[test]
+fn a_long_chain_of_parents_is_disclosed() {
+    let dir = fixture_dir();
+    let up = |n: usize| -> Vec<(String, String)> {
+        (0..n)
+            .map(|i| {
+                let parent = match i + 1 == n {
+                    true => "<groupId>org.up</groupId><version>1</version>".to_string(),
+                    false => format!(
+                        "<parent><groupId>org.up</groupId><artifactId>m{}</artifactId><version>1</version><relativePath>../m{}</relativePath></parent>",
+                        i + 1, i + 1
+                    ),
+                };
+                (
+                    format!("m{i}/pom.xml"),
+                    format!("<project>{parent}<artifactId>m{i}</artifactId><packaging>pom</packaging></project>"),
+                )
+            })
+            .collect()
+    };
+    let child = "<project><parent><groupId>org.up</groupId><artifactId>m0</artifactId><version>1</version><relativePath/></parent><artifactId>app</artifactId></project>";
+    for (n, want) in [(10, &[][..]), (70, &["inherited_not_listed"])] {
+        let files = up(n);
+        let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (&**p, &**t)).collect();
+        let id = format!("z/up{n}");
+        let sub = dir.join(n.to_string());
+        std::fs::create_dir_all(&sub).unwrap();
+        let b = build(
+            &sub,
+            vec![repo_with(&sub, "w/app", child), repo(&sub, &id, &files)],
+        );
+        let core = core_on(&b, &b.graph, &["*/*"], Arm::Deps);
+        let a = ask(&core, "lf_deps_dependencies", json!({"repo": "w/app"}));
+        assert_eq!(reasons(&a), want, "{n}: {a}");
+    }
 }
 
 /// A name only the build knows hides who publishes a package.
@@ -1933,45 +2189,6 @@ fn inherited_dependencies_are_disclosed() {
     let (r, a) = said(&["w/grandchild", "z/between"], "w/grandchild");
     assert_eq!(r, ["parent_not_read"], "{a}");
     assert!(!a.to_string().contains("hands"), "{a}");
-}
-
-/// A chain of parents is followed up to a length; a longer one counts as one
-/// that hands something down.
-#[test]
-fn a_long_chain_of_parents_is_disclosed() {
-    let dir = fixture_dir();
-    let up = |n: usize| -> Vec<(String, String)> {
-        (0..n)
-            .map(|i| {
-                let parent = match i + 1 == n {
-                    true => "<groupId>org.up</groupId><version>1</version>".to_string(),
-                    false => format!(
-                        "<parent><groupId>org.up</groupId><artifactId>m{}</artifactId><version>1</version><relativePath>../m{}</relativePath></parent>",
-                        i + 1, i + 1
-                    ),
-                };
-                (
-                    format!("m{i}/pom.xml"),
-                    format!("<project>{parent}<artifactId>m{i}</artifactId><packaging>pom</packaging></project>"),
-                )
-            })
-            .collect()
-    };
-    let child = "<project><parent><groupId>org.up</groupId><artifactId>m0</artifactId><version>1</version><relativePath/></parent><artifactId>app</artifactId></project>";
-    for (n, want) in [(10, &[][..]), (70, &["inherited_not_listed"])] {
-        let files = up(n);
-        let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (&**p, &**t)).collect();
-        let id = format!("z/up{n}");
-        let sub = dir.join(n.to_string());
-        std::fs::create_dir_all(&sub).unwrap();
-        let b = build(
-            &sub,
-            vec![repo_with(&sub, "w/app", child), repo(&sub, &id, &files)],
-        );
-        let core = core_on(&b, &b.graph, &["*/*"], Arm::Deps);
-        let a = ask(&core, "lf_deps_dependencies", json!({"repo": "w/app"}));
-        assert_eq!(reasons(&a), want, "{n}: {a}");
-    }
 }
 
 /// The parent is named as the POM writes it, with what settles the answer;

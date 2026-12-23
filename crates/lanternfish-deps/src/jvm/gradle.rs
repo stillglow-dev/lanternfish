@@ -27,7 +27,7 @@ use super::{Out, at, dep, gradle_reach, join, maven_coord, toml, version_constra
 pub(in crate::jvm) mod rule;
 mod unread;
 #[cfg(test)]
-pub(in crate::jvm) use unread::{MAX_CONVENTIONS, MAX_FOLLOWED};
+pub(in crate::jvm) use unread::{MAX_CONVENTIONS, MAX_FILTERS, MAX_FOLLOWED};
 
 use crate::model::{
     BuildSystem, Confidence, Constraint, Coordinate, DepSource, DiagCode, Ecosystem, Module,
@@ -622,6 +622,9 @@ struct Facts {
     included: usize,
     /// An `includeBuild` that was not.
     include_unread: bool,
+    /// The line that gives a project a build file under another name than
+    /// those of [`script_kind`].
+    build_file: Option<u32>,
     project_dirs: Vec<(String, String)>,
     /// `project(path).name = "x"`: (path, name, line).
     renames: Vec<(String, String, u32)>,
@@ -1336,6 +1339,7 @@ impl Scanner<'_> {
         if self.settings {
             let named = self.toks.iter().filter(|t| t.is_id("includeBuild"));
             self.f.include_unread = named.count() > self.f.included;
+            self.f.build_file = self.build_file();
         }
         // After the nesting cap.
         self.f.uses.extend(applied.map(|(_, line, named)| Applied {
@@ -1345,6 +1349,59 @@ impl Scanner<'_> {
             block: false,
         }));
         self.f
+    }
+
+    /// The first line that gives a project a build file which is not read as
+    /// one: not `build.gradle`, nor the name of the project.
+    fn build_file(&self) -> Option<u32> {
+        let own_name = |s: &str| {
+            let s = s.strip_suffix(".kts").unwrap_or(s);
+            let name = s.strip_suffix(".gradle").and_then(|n| n.strip_prefix('$'));
+            name.is_some_and(|n| {
+                let n = n.trim_start_matches('{').trim_end_matches('}');
+                n.rsplit('.').next() == Some("name")
+            })
+        };
+        // The folder of a project has its name, unless something moves it.
+        let moved = self.f.project_dirs.iter().any(|(path, dir)| {
+            crate::work::step(1);
+            path.rsplit(':').next() != Some(basename(dir))
+        });
+        let moved = moved || !self.f.renames.is_empty();
+        self.toks.iter().enumerate().find_map(|(i, t)| {
+            crate::work::step(1);
+            if t.is_id("setBuildFileName") {
+                return Some(t.line);
+            }
+            if !t.is_id("buildFileName") || !self.tok(i + 1)?.is_p('=') {
+                return None;
+            }
+            if self.tok(i + 2).is_some_and(|c| c.is_p('=')) {
+                return None;
+            }
+            let end = logical_end(self.toks, self.m, i + 2, true).min(i + 10);
+            let known = match self.toks.get(i + 2..end).unwrap_or(&[]) {
+                [s] if s.kind == Kind::Str => {
+                    let plain = ["build.gradle", "build.gradle.kts"].contains(&s.text.as_str());
+                    // `project(":a").buildFileName = "a.gradle"`.
+                    let of = i.checked_sub(3).and_then(|k| self.tok(k));
+                    let of = of.filter(|p| {
+                        p.kind == Kind::Str && self.tok(i - 2).is_some_and(|c| c.is_p(')'))
+                    });
+                    let leaf = of.and_then(|p| p.text.rsplit(':').next());
+                    let named = leaf.is_some_and(|l| {
+                        let stem = s.text.strip_suffix(".kts").unwrap_or(&s.text);
+                        !l.is_empty() && stem.strip_suffix(".gradle") == Some(l)
+                    });
+                    plain || ((own_name(&s.text) || named) && !moved)
+                }
+                [.., d, n, plus, s] if d.is_p('.') && n.is_id("name") && plus.is_p('+') => {
+                    [".gradle", ".gradle.kts"].contains(&s.text.as_str()) && !moved
+                }
+                _ => false,
+            };
+            (!known).then_some(t.line)
+        })
     }
 
     /// Note that what is declared at `i` is for other projects, if it is.
