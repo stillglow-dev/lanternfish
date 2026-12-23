@@ -56,8 +56,8 @@ use std::collections::{BTreeMap, HashSet};
 
 use lanternfish_deps::Coordinate;
 use lanternfish_deps::Scope as DepScope;
-use lanternfish_deps::facts::indirect;
 use lanternfish_deps::facts::serve as facts;
+use lanternfish_deps::facts::{indirect, manifests};
 use lanternfish_deps::query::{
     self, DependenciesOut, EdgeOut, Filters, IMPACT_DEFAULT_SCOPES, ImpactOut, Visible, cite,
     parse_coordinate,
@@ -1411,7 +1411,7 @@ impl Call<'_> {
                 format!("a dependency file of {at} gave no module; what it names is not known"),
             ))
         } else {
-            None
+            self.not_read(t, vis, eco, module)?
         })
     }
 
@@ -1466,6 +1466,51 @@ impl Call<'_> {
             return Some(format!("the build files have parser diagnostics ({code})"));
         }
         None
+    }
+
+    /// Why there may be one more declaration of `eco` in the claimed ref, or
+    /// in `module`, than the graph has rows with a usable name: the files that
+    /// the direct answers of the deps tools name as not read in full. `None`
+    /// on a frozen deps arm.
+    fn not_read(
+        &mut self,
+        t: &Tgt,
+        vis: &Visible,
+        eco: lanternfish_deps::Ecosystem,
+        module: Option<&str>,
+    ) -> Result<Option<V>, Fatal> {
+        if !self.coverage {
+            return Ok(None);
+        }
+        self.charge_graph(1);
+        let refs = HashSet::from([(t.id.clone(), t.ref_name.clone())]);
+        let q = [indirect::Query {
+            ecosystem: Some(eco),
+            refs: Some(&refs),
+            module,
+            include_nonprimary: true,
+        }];
+        let first = self.db()?.with(|conn| {
+            let find = || -> anyhow::Result<Option<(String, String, String)>> {
+                let (unseen, inherited) = manifests::parents(conn, &q, vis)?;
+                let all = [
+                    manifests::unread(conn, &q, vis)?,
+                    manifests::computed(conn, &q, vis)?,
+                    unseen,
+                    inherited,
+                ];
+                Ok(all
+                    .into_iter()
+                    .find_map(|mut u| u.files.pop_first())
+                    .map(|f| f.0))
+            };
+            find().map_err(|_| crate::oplog::internal_at("claims.not_read", "deps_store"))
+        })?;
+        Ok(first.map(|(repo, rf, path)| {
+            let at = cite(&repo, &rf, &path, None);
+            let why = format!("{at} may declare more than the graph has rows for");
+            V::unv("model_incomplete", why).ev([at])
+        }))
     }
 
     /// The text belt (§2.3 check 4): a mention of `needle` in a build
@@ -1527,6 +1572,10 @@ impl Call<'_> {
     ) -> Result<Option<V>, Fatal> {
         if let Some(why) = self.incomplete(model, deps)? {
             return Ok(Some(V::unv("model_incomplete", why)));
+        }
+        let vis = self.dvis(t);
+        if let Some(v) = self.not_read(t, &vis, c.ecosystem, None)? {
+            return Ok(Some(v));
         }
         self.mention(t, last_segment(c))
     }

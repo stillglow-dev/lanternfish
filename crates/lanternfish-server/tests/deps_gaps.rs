@@ -1837,6 +1837,44 @@ fn a_claim_over_an_older_graph_is_not_settled() {
     assert_eq!(verdict, "unverifiable", "{a}");
 }
 
+/// A POM names a package by a property that nothing defines: the package can
+/// be the claimed one.
+#[test]
+fn a_claim_beside_an_undefined_name_is_not_contradicted() {
+    let dir = fixture_dir();
+    let pom = |artifact: &str| {
+        format!(
+            "<project><groupId>org.ex</groupId><artifactId>app</artifactId><version>1</version><dependencies><dependency><groupId>org.ex</groupId><artifactId>{artifact}</artifactId><version>1</version></dependency></dependencies></project>"
+        )
+    };
+    let b = build(
+        &dir,
+        vec![
+            repo_with(&dir, "v/undefined", &pom("${undef}")),
+            repo_with(&dir, "v/defined", &pom("right")),
+        ],
+    );
+    let verdict = |repo: &str, rules: &[&str]| {
+        let core = core_on(&b, &b.graph, rules, Arm::Full);
+        let subject = json!({"coordinate": LEFT, "via": "direct"});
+        let claim = json!({"kind": "depends_on", "repo": repo, "subject": subject});
+        let a = ask(&core, "verify_claims", json!({"claims": [claim]}));
+        let r = &a["ok"]["results"][0];
+        (
+            r["verdict"].as_str().unwrap().to_string(),
+            r["reason"].as_str().unwrap().to_string(),
+        )
+    };
+    let (v, why) = verdict("v/undefined", &["v/undefined"]);
+    assert_eq!(v, "unverifiable", "{why}");
+    assert!(why.contains("v/undefined@main:pom.xml"), "{why}");
+    // Another repository does not matter, seen or not.
+    for rules in [&["v/defined"][..], &["v/*"]] {
+        let (v, why) = verdict("v/defined", rules);
+        assert_eq!(v, "contradicted", "{why}");
+    }
+}
+
 /// What a POM inherits from a parent in another repository has a row there
 /// only, also when it is a parent of the parent that declares it. A parent
 /// that hands nothing down is nothing to disclose, and one above it that the
