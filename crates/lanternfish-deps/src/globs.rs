@@ -330,6 +330,33 @@ mod tests {
         assert!(!names(&"*/".repeat(100), &"a/".repeat(99)));
     }
 
+    /// Whether a glob leads on below a folder, and what `..` in one does.
+    #[test]
+    fn a_glob_can_name_what_lies_below_a_folder() {
+        for (glob, path, want) in [
+            ("p/*", "p", true),
+            ("p/*", "p/a", false),
+            ("p/*/b", "p/a", true),
+            ("p/*", "q", false),
+            ("p", "p", false),
+            ("p/**", "p/a/b", true),
+            ("**/x", "a/b/c", true),
+            ("q/../p/*", "p", true),
+        ] {
+            assert_eq!(names_below(glob, path), want, "{glob} {path}");
+        }
+        for (glob, path, want) in [
+            ("p/../x", "x", true),
+            ("p/../x", "p/x", false),
+            ("p/q/../../x*", "xy", true),
+            ("../x", "x", false),
+            ("../../x", "x", false),
+        ] {
+            assert_eq!(names(glob, path), want, "{glob} {path}");
+        }
+        assert_eq!(not_read_below("p/../{a,b}"), Some(String::new()));
+    }
+
     #[test]
     fn the_last_glob_that_names_a_folder_decides() {
         for (globs, path, want) in [

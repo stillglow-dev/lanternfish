@@ -468,8 +468,9 @@ pub(super) fn read_notes(conn: &Connection, snapshot: i64) -> Result<Notes> {
         }
     }
     // An npm or Cargo lockfile that is a link, or whose path is not UTF-8,
-    // has no note: its own row says so.
-    if super::store::has_lock_facts(conn) {
+    // has no note: its own row says so. Without build facts there are no
+    // lockfile tables.
+    if super::store::has_build_facts(conn) && super::store::has_lock_facts(conn) {
         let mut st = conn.prepare_cached(
             "SELECT path FROM bf_lockfile
               WHERE snapshot_id = ?1 AND entries_reason IN ('symlink', 'not_utf8')",

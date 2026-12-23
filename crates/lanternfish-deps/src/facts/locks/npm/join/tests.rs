@@ -3649,9 +3649,9 @@ fn a_member_can_be_named_by_a_way_back() {
 /// and can be a tag for yarn, is not certain.
 #[test]
 fn dev_engines_count_for_the_lockfile_and_for_an_alias() {
-    let run = |tools: &str| {
+    let of = |manager: &str, tools: &str| {
         let root = format!(
-            r#"{{"devEngines":{{"packageManager":{tools}}},"dependencies":{{"x":"npm:real"}}}}"#
+            r#"{{{manager}"devEngines":{{"packageManager":{tools}}},"dependencies":{{"x":"npm:real"}}}}"#
         );
         let lock = v3(&[
             r#""":{"dependencies":{"x":"npm:real"}}"#,
@@ -3666,9 +3666,13 @@ fn dev_engines_count_for_the_lockfile_and_for_an_alias() {
         let noted = notes.iter().any(|d| d.message == entry);
         (noted, join(&files).0.locks[0].modules.len())
     };
+    let run = |tools: &str| of("", tools);
     assert_eq!(run(r#"{"name":"npm"}"#), (false, 1));
     assert_eq!(run("[]"), (false, 1));
     assert_eq!(run(r#"{"name":"yarn"}"#), (true, 0));
+    // `packageManager` goes first.
+    let named = r#""packageManager":"npm@10.9.0","#;
+    assert_eq!(of(named, r#"{"name":"yarn"}"#), (false, 1));
     // It can be either.
     assert_eq!(run(r#"[{"name":"yarn"},{"name":"npm"}]"#), (true, 1));
 }
@@ -3711,4 +3715,38 @@ fn a_locked_row_has_the_name_of_the_entry() {
     assert_eq!(run("^1.0.0", &old), ["@s/real 1.2.0"]);
     let old = v1(&[r#""a":{"version":"1.2.0"}"#]);
     assert_eq!(run("npm:real@1", &old), ["a 1.2.0"]);
+}
+
+/// An `npm:` text that npm refuses agrees with nothing, also when it leads to
+/// a member, or when a package in the lockfile has it.
+#[test]
+fn an_alias_that_npm_refuses_agrees_with_nothing() {
+    for refused in ["npm:^1.0.0", "npm:b@npm:b@1", "npm:b@github:o/r"] {
+        let own = r#""version":"1.0.0""#;
+        assert_eq!(on_a_member(false, "npm:b@^1.0.0", refused, own), STALE);
+        let manifest = r#"{"dependencies":{"c":"1"}}"#;
+        let lock = |spec: &str| {
+            v3(&[
+                &format!(r#""":{manifest}"#),
+                &format!(
+                    r#""node_modules/c":{{"version":"1.0.0","dependencies":{{"b":"{spec}"}}}}"#
+                ),
+                r#""node_modules/b":{"version":"1.0.0"}"#,
+            ])
+        };
+        let state = |spec: &str| pair(manifest, &lock(spec)).state("package.json");
+        assert_eq!(state("npm:b@^1.0.0"), "read");
+        assert_eq!(state(refused), NOT_COMPARED, "{refused}");
+    }
+}
+
+/// Of a lockfile that cannot be read the version is not known, so what is only
+/// bundled can be in it.
+#[test]
+fn a_package_that_is_only_bundled_counts_beside_a_broken_lockfile() {
+    let state = |manifest: &str| pair(manifest, "{").state("package.json");
+    assert_eq!(state("{}"), "read");
+    let bundled = state(r#"{"bundleDependencies":["a"]}"#);
+    assert_eq!(bundled, state(r#"{"dependencies":{"a":"1"}}"#));
+    assert_eq!(bundled, "not_read");
 }
