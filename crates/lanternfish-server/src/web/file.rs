@@ -302,6 +302,7 @@ pub fn read_page(
                 p.truncation_reason = Some(stall_hint.unwrap_or(Truncation {
                     kind: "cap".into(),
                     hint: None,
+                    also: Vec::new(),
                 }));
                 return page.ok_or_else(Fail::internal);
             }

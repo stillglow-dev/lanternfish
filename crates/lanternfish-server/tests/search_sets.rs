@@ -1766,3 +1766,43 @@ fn text_only_in_a_binary_file_is_unknown_never_false() {
     assert!(keys(ok(&v), "matched").contains(&main), "{v}");
     assert!(rows_of(ok(&v), "unknown").is_empty());
 }
+
+/// A page that ends on `limit` with budget rows on the call names both
+/// cuts; the last page, and a page with no budget cut, name one.
+#[test]
+fn a_budget_page_names_its_page_cut() {
+    let args = json!({
+        "terms": {"A": {"query": "RetryPolicy"}},
+        "expr": "NOT A", "within": "ref", "refs": ["refs/**"], "limit": 1,
+    });
+    let (mut both, mut budget, mut page) = (0, 0, 0);
+    for cap in [1u64, 1 << 30] {
+        let core = alice_core(Budgets {
+            verify_bytes_batch: cap,
+            ..Budgets::default()
+        });
+        let mut a = args.clone();
+        loop {
+            let v = answer(&core, "alice", &a);
+            let env = ok(&v);
+            let cur = env["results"]["cursor"].as_str().map(str::to_string);
+            let t = &env["truncation_reason"];
+            match (t["kind"].as_str(), &cur) {
+                (Some("budget"), Some(_)) => {
+                    assert_eq!(t["also"], json!(["cap"]), "{env}");
+                    both += 1;
+                }
+                (kind, _) => {
+                    assert!(t.get("also").is_none(), "{env}");
+                    budget += usize::from(kind == Some("budget"));
+                    page += usize::from(kind == Some("cap"));
+                }
+            }
+            match cur {
+                Some(c) => a["cursor"] = json!(c),
+                None => break,
+            }
+        }
+    }
+    assert!(both > 0 && budget > 0 && page > 0, "{both} {budget} {page}");
+}

@@ -399,8 +399,9 @@ pub fn finish_skipped(entries: Vec<Skipped>) -> Vec<Skipped> {
     v
 }
 
-/// Why a result is incomplete.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// Why a result is incomplete. The declared order is the order of
+/// [`TruncationReason::also`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Truncation {
     /// More than k groups matched; the first k in canonical order are
@@ -412,9 +413,9 @@ pub enum Truncation {
     /// The response-size cap dropped trailing results.
     Cap,
     /// `per_repo_limit` dropped groups of some repos; `skipped[]` has a
-    /// `repo_cap` entry per such repo. Reported only when nothing else
-    /// applies (`k_limit`, `budget` and `cap` take precedence; the
-    /// `repo_cap` entries stay).
+    /// `repo_cap` entry per such repo. The `kind` only when nothing else
+    /// applies: under a `k_limit`, `budget` or `cap` cut it is in `also`
+    /// (the `repo_cap` entries stay).
     RepoCap,
 }
 
@@ -426,13 +427,43 @@ pub struct TruncationReason {
     /// A concrete next step.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
-    /// Further cuts that also applied, after `kind` (additive, `search_code`
-    /// on the default arm's agent transports only, P5§23.7): a `budget`
-    /// answer whose rows the response caps then cut carries `["cap"]`.
-    /// Empty and absent everywhere else, so every other answer is
-    /// byte-identical.
+    /// Every further cut that shortened the answer ([`Self::and`]), each
+    /// once, never `kind`, in [`Truncation`]'s order: a `budget` answer
+    /// whose rows `k` and the response caps then cut carries
+    /// `["k_limit", "cap"]`. Absent when `kind` is the only cut.
+    ///
+    /// Three exceptions. A `search_code` page that ends on the caps and has a
+    /// cursor does not add that `k` would have ended it later: the cursor
+    /// reaches the rows after both. A frozen evaluation arm names
+    /// `kind` alone, on every tool, as when it was frozen
+    /// ([`crate::core::Ctx::reason_as_served`]). And where the names would
+    /// cost a fitted page a row or its cursor, or the text its end, they
+    /// are left out.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub also: Vec<Truncation>,
+}
+
+impl TruncationReason {
+    /// A result cut for one reason.
+    pub fn new(kind: Truncation, hint: impl Into<String>) -> Self {
+        TruncationReason {
+            kind,
+            hint: Some(hint.into()),
+            also: Vec::new(),
+        }
+    }
+
+    /// Name `cut` too when it `applied`. Every tool that can be cut for
+    /// more than one reason says so through here, so that no cut hides
+    /// behind another. `applied` must come from what the caller can see,
+    /// as `kind` does.
+    pub fn and(mut self, cut: Truncation, applied: bool) -> Self {
+        if applied && cut != self.kind && !self.also.contains(&cut) {
+            self.also.push(cut);
+            self.also.sort_unstable();
+        }
+        self
+    }
 }
 
 /// Result order (design §5.3): `(repo, ref, path)` byte order.
@@ -600,7 +631,7 @@ impl<T: Serialize> Envelope<T> {
             exact_topk: truncation_reason
                 .as_ref()
                 .is_none_or(|t| t.kind == Truncation::KLimit),
-            truncation_reason,
+            truncation_reason: ctx.reason_as_served(truncation_reason),
             order: ORDER_CANONICAL,
             rank: None,
             budget_profile: ctx.budget_profile(),
@@ -731,5 +762,30 @@ mod tests {
         assert_eq!(v[48].scope.repo.as_deref(), Some("r48"));
         assert_eq!(v[49].reason, "overflow");
         assert_eq!(v[49].count, Some(11));
+    }
+}
+
+#[cfg(test)]
+mod also_tests {
+    use super::*;
+
+    /// Every further cut once, in one order whatever the order of the
+    /// calls, never `kind` again and never one that did not apply.
+    #[test]
+    fn also_names_each_further_cut_once() {
+        use Truncation::{Budget, Cap, KLimit, RepoCap};
+        let t = TruncationReason::new(Budget, "h")
+            .and(RepoCap, true)
+            .and(Cap, true)
+            .and(Budget, true)
+            .and(KLimit, true)
+            .and(Cap, true);
+        assert_eq!(t.also, [KLimit, Cap, RepoCap]);
+        let t = TruncationReason::new(Cap, "h").and(KLimit, false);
+        assert!(t.also.is_empty());
+        assert_eq!(
+            serde_json::to_value(&t).unwrap(),
+            serde_json::json!({"kind": "cap", "hint": "h"})
+        );
     }
 }

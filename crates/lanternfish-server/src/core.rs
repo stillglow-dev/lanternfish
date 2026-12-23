@@ -426,6 +426,7 @@ impl Core {
                     token,
                     budgets: self.budgets,
                     budget_profile: self.budget_profile.named(),
+                    names_every_cut: !self.toolset.arm().is_frozen(),
                     trees: self.trees.clone(),
                     diff: self.diff.clone(),
                     backend: self.backend.clone(),
@@ -450,6 +451,7 @@ impl Core {
                     token: tok.to_string(),
                     budgets: self.budgets,
                     budget_profile: self.budget_profile.named(),
+                    names_every_cut: !self.toolset.arm().is_frozen(),
                     trees: self.trees.clone(),
                     diff: self.diff.clone(),
                     backend: self.backend.clone(),
@@ -492,6 +494,7 @@ impl Core {
                 token: r.lease,
                 budgets: self.budgets,
                 budget_profile: self.budget_profile.named(),
+                names_every_cut: !self.toolset.arm().is_frozen(),
                 trees: self.trees.clone(),
                 diff: self.diff.clone(),
                 backend: self.backend.clone(),
@@ -816,6 +819,9 @@ pub struct Ctx {
     budgets: Budgets,
     /// [`BudgetProfile::named`] of the core's profile.
     budget_profile: Option<&'static str>,
+    /// Whether an answer names every cut ([`Ctx::reason_as_served`]):
+    /// every arm but the frozen ones.
+    names_every_cut: bool,
     trees: Arc<dyn TreeSource>,
     diff: Arc<dyn RevisionDiff>,
     backend: Option<AltBackend>,
@@ -1316,6 +1322,26 @@ impl Ctx {
     /// point, ranking design §5.4).
     pub(crate) fn internal_generation(&self) -> u64 {
         self.snap.internal_generation()
+    }
+
+    /// Whether an answer to this request names every cut.
+    pub(crate) fn names_every_cut(&self) -> bool {
+        self.names_every_cut
+    }
+
+    /// `why` as the arm serves it: on a frozen arm without `also`, for any
+    /// tool, so that its answers stay as they were when it was frozen.
+    /// Every envelope takes its reason through here.
+    pub(crate) fn reason_as_served(
+        &self,
+        why: Option<crate::meta::TruncationReason>,
+    ) -> Option<crate::meta::TruncationReason> {
+        why.map(|mut t| {
+            if !self.names_every_cut {
+                t.also.clear();
+            }
+            t
+        })
     }
 
     /// The view generation (§7.2).

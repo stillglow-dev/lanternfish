@@ -679,6 +679,7 @@ impl Request {
         let page_end = TruncationReason {
             kind: Truncation::Budget,
             hint: Some("pass cursor to continue the history walk".into()),
+            // Rows are chosen without it: see where the answer is finished.
             also: Vec::new(),
         };
         let mut template =
@@ -700,6 +701,7 @@ impl Request {
         }
         let mut walked = enumeration_rows.div_ceil(10);
         let mut capped = false;
+        let mut k_cut = false;
         let mut unparsed = BTreeMap::<usize, u64>::new();
         let mut too_large = BTreeMap::<usize, u64>::new();
         // Runs whose history could not be read on their first encounter:
@@ -804,6 +806,7 @@ impl Request {
                 match metas.remove(&(i, key.id.clone())) {
                     Some(Some(m)) if self.filter.matches_author(&m, cfg.show_emails) => {
                         if rows.len() >= self.k {
+                            k_cut = true;
                             break 'page;
                         }
                         let row = serde_json::to_value(Row {
@@ -883,23 +886,22 @@ impl Request {
         } else {
             None
         };
-        let why = (more || budget).then(|| TruncationReason {
-            kind: if budget {
+        let why = (more || budget).then(|| {
+            let kind = if budget {
                 Truncation::Budget
             } else if capped {
                 Truncation::Cap
             } else {
                 Truncation::KLimit
-            },
-            hint: Some(
-                if more {
-                    "pass cursor to continue the history walk"
-                } else {
-                    BUDGET_HINT
-                }
-                .to_owned(),
-            ),
-            also: Vec::new(),
+            };
+            let hint = if more {
+                "pass cursor to continue the history walk"
+            } else {
+                BUDGET_HINT
+            };
+            TruncationReason::new(kind, hint)
+                .and(Truncation::KLimit, k_cut)
+                .and(Truncation::Cap, capped)
         });
         // A page that enumerated, retired and walked nothing would hand on
         // a cursor that restarts where it began: in error mode an agent
@@ -934,6 +936,13 @@ impl Request {
                 .map(|(repo, (consumed, total))| coverage_entry(repo, consumed, total))
                 .collect(),
         );
+        // `also` never costs the page a row or its cursor: the page is
+        // judged without it, and it is put back if the finished answer has
+        // room.
+        let also = answer
+            .get_mut("truncation_reason")
+            .and_then(Value::as_object_mut)
+            .and_then(|t| t.remove("also"));
         let cursor_reserve = if more { CURSOR_RESERVE } else { 0 };
         if answer.to_string().len().saturating_add(cursor_reserve) > response_limit {
             // This terminal answer has no cursor. Release even a resumed
@@ -947,6 +956,13 @@ impl Request {
                 .into();
         } else {
             slot().take();
+        }
+        if let Some(also) = also {
+            let mut named = answer.clone();
+            named["truncation_reason"]["also"] = also;
+            if named.to_string().len() <= response_limit {
+                answer = named;
+            }
         }
         Ok((answer, continuation))
     }

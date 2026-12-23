@@ -653,10 +653,9 @@ pub struct Paging {
     /// after the last row the text showed. `None` for the web UI, which
     /// renders the structured answer.
     pub text_args: Option<Value>,
-    /// A `budget` answer whose rows the response caps cut says so
-    /// (`truncation_reason.also`) and, when the stop was the byte budget,
-    /// pages through the rows found (P5§23.7). The default arm's agent
-    /// transports only: the web UI's view has no field for it yet.
+    /// A `budget` answer whose rows the response caps cut, when the stop
+    /// was the byte budget, pages through the rows found (P5§23.7). The
+    /// default arm's agent transports only.
     pub budget_cap: bool,
 }
 
@@ -1178,7 +1177,6 @@ fn answer(
     // most `k` rows.
     // The run held more rows than it returned: under a budget stop those
     // are rows of the set found, after this page (P5§23.7).
-    let mut cut_by_k = o.past_k;
     let before = match &resume {
         Some(r) => {
             let n = at_or_before(&o, r);
@@ -1188,7 +1186,7 @@ fn answer(
             {
                 // Under a budget stop too: more rows of the set found
                 // remain after this page (P5§23.7).
-                cut_by_k = true;
+                o.past_k = true;
                 // Fewer earlier rows than when the cursor was made (a
                 // revocation): the rest is the next page's.
                 o.groups.truncate(k);
@@ -1221,6 +1219,7 @@ fn answer(
     // stop was the byte budget and nothing else cut it to `budget`
     // (P5§23.7): a repeat on the pinned snapshot and view then finds the
     // same rows, whatever its `k`.
+    let cut_by_k = o.past_k;
     let budget_cap = paging.is_some_and(|pg| pg.budget_cap);
     let resumable = budget_cap && stopped.is_some() && !listing_cut;
     let shown = rank.map(|r| RankShown {
@@ -1241,7 +1240,7 @@ fn answer(
     let fit = PageFit {
         reserve: if fitted { CURSOR_RESERVE } else { 0 },
         min_one: fitted || budget_cap,
-        also: budget_cap,
+        both_cuts_hint: budget_cap,
         charge_kept: budget_cap,
         count_cap_hint,
     };
@@ -1257,28 +1256,26 @@ fn answer(
     // Only a cut by `k` or the caps is paged: rows a budget or deadline
     // left unverified are not in the set a cursor walks (D47's rule). A
     // byte-budget answer the caps cut pages through the rows it found,
-    // and only those (P5§23.7).
+    // and only those (P5§23.7); so does a later page of one that `k` cut
+    // (rows of the set found remain). A first page cut only by `k` keeps
+    // D47's rule: no cursor, raise k (the text cap may still cut it below).
     let pageable = |e: &SearchCodeResponse| {
         e.truncation_reason.as_ref().is_some_and(|t| match t.kind {
             Truncation::KLimit | Truncation::Cap => true,
-            Truncation::Budget => resumable && !t.also.is_empty(),
+            Truncation::Budget => {
+                resumable && (t.also.contains(&Truncation::Cap) || (before.is_some() && cut_by_k))
+            }
             Truncation::RepoCap => false,
         })
     };
-    // A budget-stopped page that `k` cut says so (`also: ["k_limit"]`)
-    // whenever it has a cursor: a later page then pages on (rows of the
-    // set found remain), and a first page the caps cut too says that its
-    // chain walks past `k`. A first page cut only by `k` keeps D47's rule:
-    // no cursor, raise k (the text cap may still cut it below, and
-    // `as_page` then says both).
-    let k_also = resumable && cut_by_k;
-    if k_also
+    // A page that ends on the caps and has a cursor: the cursor reaches the
+    // rows after `k` too, so only the cut that ended the page is named.
+    // Clients read `also` on such a page as a cut the cursor does not cover.
+    if pageable(&env)
         && let Some(t) = env.truncation_reason.as_mut()
-        && t.kind == Truncation::Budget
-        && (before.is_some() || !t.also.is_empty())
-        && !t.also.contains(&Truncation::KLimit)
+        && t.kind == Truncation::Cap
     {
-        t.also.insert(0, Truncation::KLimit);
+        t.also.retain(|c| *c != Truncation::KLimit);
     }
     let budget = env
         .truncation_reason
@@ -1288,7 +1285,7 @@ fn answer(
         && (!budget || resumable)
     {
         let paged = pageable(&env);
-        fit_text(&mut env, args, paged, k_also);
+        fit_text(&mut env, args, paged);
     }
     if pageable(&env)
         && let Some(i) = env.results.len().checked_sub(1)
@@ -1320,39 +1317,34 @@ fn answer(
 }
 
 /// `env` as a page of its first `n` rows that carries a cursor: the
-/// response cap's truncation, as [`render`] marks it. `k_also`: a
-/// budget-stopped run that `k` cut, said in `also` once the page has a
-/// cursor.
-fn as_page(env: &SearchCodeResponse, n: usize, k_also: bool) -> SearchCodeResponse {
+/// response cap's truncation, as [`render`] marks it.
+fn as_page(env: &SearchCodeResponse, n: usize) -> SearchCodeResponse {
     let mut e = env.clone();
     if n < e.results.len() {
         e.results.truncate(n);
         e.complete = false;
         e.exact_topk = false;
-        let kind = match e.truncation_reason.as_ref().map(|t| t.kind) {
-            None | Some(Truncation::KLimit | Truncation::RepoCap | Truncation::Cap) => {
-                Truncation::Cap
-            }
-            Some(k) => k,
+        // A budget answer cut by the text cap too: both cuts applied (only a
+        // resumable one reaches here). Otherwise the cap ends the page, and
+        // its cursor reaches the rows after `k`.
+        let cuts: Vec<Truncation> = e
+            .truncation_reason
+            .iter()
+            .flat_map(|t| std::iter::once(t.kind).chain(t.also.iter().copied()))
+            .collect();
+        let has = |c| cuts.contains(&c);
+        let budget = has(Truncation::Budget);
+        let kind = if budget {
+            Truncation::Budget
+        } else {
+            Truncation::Cap
         };
-        // A budget answer cut by the text cap: both cuts applied (only a
-        // resumable one reaches here, on the default arm's agent
-        // transports).
-        let mut also = match &e.truncation_reason {
-            Some(t) if kind == Truncation::Budget => t.also.clone(),
-            _ => Vec::new(),
-        };
-        if kind == Truncation::Budget && !also.contains(&Truncation::Cap) {
-            also.push(Truncation::Cap);
-        }
-        if kind == Truncation::Budget && k_also && !also.contains(&Truncation::KLimit) {
-            also.insert(0, Truncation::KLimit);
-        }
-        e.truncation_reason = Some(TruncationReason {
-            also,
-            kind,
-            hint: Some(cursor_hint(kind).to_string()),
-        });
+        e.truncation_reason = Some(
+            TruncationReason::new(kind, cursor_hint(kind))
+                .and(Truncation::KLimit, budget && has(Truncation::KLimit))
+                .and(Truncation::Cap, true)
+                .and(Truncation::RepoCap, has(Truncation::RepoCap)),
+        );
     } else if let Some(t) = e.truncation_reason.as_mut() {
         t.hint = Some(cursor_hint(t.kind).to_string());
     }
@@ -1363,32 +1355,44 @@ fn as_page(env: &SearchCodeResponse, n: usize, k_also: bool) -> SearchCodeRespon
 /// Drop trailing rows until the text rendering of the page for `args`
 /// (with its cursor) fits [`crate::tools::MAX_TEXT_BYTES`] whole, keeping
 /// at least one row (progress), as the navigation tools do. A page that
-/// fits is left alone; `paged`: it carries a cursor already; `k_also`: as
-/// [`as_page`].
-fn fit_text(env: &mut SearchCodeResponse, args: &Value, paged: bool, k_also: bool) {
-    let fits = |e: &SearchCodeResponse| {
-        serde_json::to_value(e).is_ok_and(|v| crate::tools::text_fits(NAME, args, &v))
+/// fits is left alone; `paged`: it carries a cursor already. Naming a
+/// further cut never costs a row: `also` gives way first, except `cap`,
+/// which a budget page's cursor rests on.
+fn fit_text(env: &mut SearchCodeResponse, args: &Value, paged: bool) {
+    let fitted = |mut e: SearchCodeResponse| -> Option<SearchCodeResponse> {
+        while !serde_json::to_value(&e).is_ok_and(|v| crate::tools::text_fits(NAME, args, &v)) {
+            let also = &mut e.truncation_reason.as_mut()?.also;
+            also.remove(also.iter().rposition(|c| *c != Truncation::Cap)?);
+        }
+        Some(e)
     };
     let len = env.results.len();
     let whole = if paged {
-        as_page(env, len, k_also)
+        as_page(env, len)
     } else {
         env.clone()
     };
-    if len <= 1 || fits(&whole) {
+    if len <= 1 {
+        return;
+    }
+    if let Some(e) = fitted(whole) {
+        if let (Some(t), Some(f)) = (env.truncation_reason.as_mut(), e.truncation_reason) {
+            t.also = f.also;
+        }
         return;
     }
     // The text grows with the rows: the most rows that fit, at least one.
     let (mut lo, mut hi) = (1usize, len - 1);
     while lo < hi {
         let mid = lo + (hi - lo).div_ceil(2);
-        if fits(&as_page(env, mid, k_also)) {
+        if fitted(as_page(env, mid)).is_some() {
             lo = mid;
         } else {
             hi = mid - 1;
         }
     }
-    let mut e = as_page(env, lo, k_also);
+    let page = as_page(env, lo);
+    let mut e = fitted(page.clone()).unwrap_or(page);
     e.cursor = None;
     *env = e;
 }
@@ -1825,9 +1829,9 @@ pub struct PageFit {
     /// Keep the first row even over the budget, so paging always makes
     /// progress (the cut is still `cap`).
     pub min_one: bool,
-    /// A `budget` answer the caps cut says so in `truncation_reason.also`
-    /// (the default arm's agent transports, P5§23.7).
-    pub also: bool,
+    /// The hint of a `budget` answer the caps cut names both (the default
+    /// arm's agent transports, P5§23.7).
+    pub both_cuts_hint: bool,
     /// Charge only the rows kept against the response budget, so a row the
     /// cap drops leaves its bytes to the kept rows' context (the default
     /// arm's agent transports, P5§23.7). Off, the dropped row's bytes stay
@@ -2031,7 +2035,7 @@ pub fn render(
     }
     // Both cuts, said: the budget (the rows are not every match) and the
     // cap (not every row found is here).
-    let budget_cap = cap_hit && fit.also && truncation == Some(Truncation::Budget);
+    let budget_cap = cap_hit && fit.both_cuts_hint && truncation == Some(Truncation::Budget);
     let hint = match truncation {
         Some(Truncation::Budget) if cap_hit && fit.count_cap_hint => Some(
             "verification budget reached (see skipped[]); response size cap: narrow the repository or ref scope".into(),
@@ -2061,15 +2065,16 @@ pub fn render(
         exact_topk: !cap_hit
             && !o.repo_capped
             && matches!(truncation, None | Some(Truncation::KLimit)),
-        truncation_reason: truncation.map(|kind| TruncationReason {
-            also: if budget_cap {
-                vec![Truncation::Cap]
-            } else {
-                Vec::new()
-            },
-            kind,
-            hint,
-        }),
+        truncation_reason: ctx.reason_as_served(truncation.map(|kind| {
+            TruncationReason {
+                also: Vec::new(),
+                kind,
+                hint,
+            }
+            .and(Truncation::KLimit, o.past_k)
+            .and(Truncation::Cap, cap_hit)
+            .and(Truncation::RepoCap, o.repo_capped)
+        })),
         order: if rank.is_some() {
             ORDER_RANK
         } else {
@@ -2089,5 +2094,83 @@ pub fn render(
         before: None,
         cursor: None,
         results,
+    }
+}
+
+#[cfg(test)]
+mod fit_tests {
+    use super::*;
+
+    fn page(kind: Truncation, also: &[Truncation], pad: usize) -> SearchCodeResponse {
+        let row = |path: String| FileRow {
+            repo: "h/r".into(),
+            ref_name: "refs/heads/main".into(),
+            path,
+            indexed_commit: "c".into(),
+            match_count: 1,
+            category: None,
+        };
+        let mut rows: Vec<FileRow> = (0..700)
+            .map(|i| row(format!("{i:03}{}", "p".repeat(60))))
+            .collect();
+        rows[0].path.push_str(&"p".repeat(pad));
+        Envelope {
+            complete: false,
+            truncation_reason: Some(TruncationReason {
+                kind,
+                hint: Some("h".into()),
+                also: also.to_vec(),
+            }),
+            exact_topk: false,
+            order: ORDER_CANONICAL,
+            rank: None,
+            budget_profile: None,
+            generation: "g".into(),
+            snapshot: "s".into(),
+            index_lag_s: None,
+            perm_as_of: "t".into(),
+            perm_staleness_s: 0,
+            perm_source: crate::visibility::PermSource::Static,
+            skipped: Vec::new(),
+            skipped_hint: None,
+            query_note: None,
+            before: None,
+            cursor: None,
+            results: Results::Files(rows),
+        }
+    }
+
+    /// Naming a further cut never costs a page a row, at any size around
+    /// the text cap: the name goes first, and `cap`, which a budget page's
+    /// cursor rests on, never.
+    #[test]
+    fn a_further_cut_never_costs_a_fitted_page_a_row() {
+        use Truncation::{Budget, Cap, KLimit, RepoCap};
+        let args = serde_json::json!({"mode": "files"});
+        let base: &[(Truncation, &[Truncation], &[Truncation])] = &[
+            (KLimit, &[], &[RepoCap]),
+            (Cap, &[], &[RepoCap]),
+            (Budget, &[Cap], &[Cap, RepoCap]),
+            (Budget, &[KLimit, Cap], &[KLimit, Cap, RepoCap]),
+        ];
+        for &(kind, was, now) in base {
+            let (mut dropped, mut named) = (0, 0);
+            for pad in (0..100).step_by(4) {
+                let (mut a, mut b) = (page(kind, was, pad), page(kind, now, pad));
+                fit_text(&mut a, &args, true);
+                fit_text(&mut b, &args, true);
+                assert!(a.results.len() < 700, "the page is not cut");
+                assert!(b.results.len() >= a.results.len(), "{kind:?} {pad}");
+                let t = b.truncation_reason.unwrap();
+                assert_eq!(t.kind, if kind == Budget { Budget } else { Cap });
+                assert_eq!(t.also.contains(&Cap), kind == Budget);
+                if t.also.contains(&RepoCap) {
+                    named += 1;
+                } else {
+                    dropped += 1;
+                }
+            }
+            assert!(named > 0 && dropped > 0, "{kind:?} {named} {dropped}");
+        }
     }
 }
