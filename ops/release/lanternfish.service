@@ -44,6 +44,9 @@ RestartSec=5
 # clean stop (every write is crash-safe).
 TimeoutStopSec=45
 KillMode=mixed
+# By default systemd stops the whole service when the kernel kills one of its
+# processes for memory. The daemon handles the end of a child process itself.
+OOMPolicy=continue
 LimitNOFILE=65536
 
 # Sandbox. The only writable paths are the state directory and a private

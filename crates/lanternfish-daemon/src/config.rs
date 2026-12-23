@@ -17,6 +17,7 @@ use lanternfish_scm::model::{HostId, UnixMillis};
 use serde::Deserialize;
 
 use lanternfish_server::admission::InFlightCaps;
+use lanternfish_server::release_refs::NameRule;
 use lanternfish_server::zoekt_api::ApiSearchPolicy;
 pub use lanternfish_server::zoekt_api::PartialMode;
 
@@ -77,6 +78,10 @@ pub struct Config {
     /// by default.
     #[serde(default)]
     pub history: HistoryConfig,
+    /// `[deps]`: the dependency graph the daemon builds by itself. Off by
+    /// default, and in this version always.
+    #[serde(default)]
+    pub deps: DepsConfig,
     /// `[quickstart]` (R175): written by the solo quick start's `init`
     /// only, when its scan skipped something.
     #[serde(default)]
@@ -180,6 +185,66 @@ fn default_history_absolute() -> u32 {
 
 fn default_blame_max_lines() -> u32 {
     lanternfish_server::history::DEFAULT_BLAME_MAX_LINES
+}
+
+/// `[deps]`: the dependency graph of the indexed repositories. The index
+/// role builds it in the background ([`crate::deps_build`]). This version
+/// has no builder and serves nothing from it, so `enabled = true` is
+/// refused ([`Config::check_startup_files`]).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DepsConfig {
+    /// Build the graph (index role), serve its tools and pages (serve role).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Above this many MiB a build ends itself (default 1024, at least 512).
+    #[serde(default = "default_build_memory_mb")]
+    pub build_memory_mb: u64,
+    /// Dependency files read in release branches, per repository (default
+    /// 1000, at least 1).
+    #[serde(default = "default_release_files")]
+    pub release_files: u64,
+    /// Own patterns for release branches, instead of the built-in rule
+    /// ([`lanternfish_server::release_refs`]); empty: default branches only.
+    #[serde(default)]
+    pub release_names: Option<Vec<String>>,
+}
+
+impl Default for DepsConfig {
+    fn default() -> Self {
+        DepsConfig {
+            enabled: false,
+            build_memory_mb: default_build_memory_mb(),
+            release_files: default_release_files(),
+            release_names: None,
+        }
+    }
+}
+
+impl DepsConfig {
+    /// The rule for release branches (`release_names`).
+    pub fn name_rule(&self) -> Result<NameRule> {
+        NameRule::from_setting(self.release_names.as_deref())
+            .map_err(|(n, e)| anyhow::anyhow!("deps.release_names: pattern {n:?}: {e}"))
+    }
+}
+
+/// Test-only (`lanternfish-index`'s `test-seams` builds, which warn at
+/// start): with the value `1`, `deps.enabled = true` is accepted.
+pub const TEST_DEPS_ENV: &str = "LANTERNFISH_TEST_DEPS";
+
+/// Whether this process accepts `deps.enabled = true`. A build without
+/// test targets never does.
+fn deps_available() -> bool {
+    lanternfish_index::update::TEST_SEAMS && std::env::var(TEST_DEPS_ENV).is_ok_and(|v| v == "1")
+}
+
+fn default_build_memory_mb() -> u64 {
+    1024
+}
+
+fn default_release_files() -> u64 {
+    1000
 }
 
 /// `[secrets]`: how secret files are checked (TM-G6, `deploy.md` §5.2).
@@ -2670,7 +2735,14 @@ impl Config {
     /// files' bytes in `validate` and do not depend on their content;
     /// `restore`, `reset-clock-mark` and `unquarantine` do not read them
     /// ([`Config::load_without_secrets`]). Errors never quote the files.
+    ///
+    /// Also refused here, so by both: `deps.enabled = true`, which this
+    /// version cannot do.
     pub fn check_startup_files(&self) -> Result<()> {
+        ensure!(
+            !self.deps.enabled || deps_available(),
+            "deps.enabled = true is not available in this version; leave it false"
+        );
         let euid = lanternfish_scm::secfile::Ids::current().euid;
         if let Some(f) = &self.log.file {
             crate::log::check_file_path(f, euid).context("log.file")?;
@@ -2753,6 +2825,10 @@ impl Config {
     /// The serve role's private history spill directory.
     pub fn history_spill_dir(&self) -> PathBuf {
         self.data_dir.join("history-spill")
+    }
+    /// Where the index role keeps the dependency graph.
+    pub fn deps_dir(&self) -> PathBuf {
+        self.data_dir.join("deps")
     }
     pub fn mirrors_root(&self) -> PathBuf {
         self.data_dir.join("mirrors")
@@ -3262,7 +3338,22 @@ impl Config {
             (1..=10_000).contains(&h.blame_max_lines),
             "history.blame_max_lines must be 1..=10000"
         );
+        let d = &self.deps;
+        ensure!(
+            d.build_memory_mb >= 512,
+            "deps.build_memory_mb must be at least 512"
+        );
+        ensure!(
+            d.release_files >= 1,
+            "deps.release_files must be at least 1"
+        );
+        d.name_rule()?;
         if let Ok(arm) = s.arm.parse::<lanternfish_server::toolset::Arm>() {
+            ensure!(
+                !(d.enabled && arm != lanternfish_server::toolset::Arm::Default),
+                "serve.arm = \"{arm}\" is {}; [deps] enabled is served on the default arm only",
+                arm.kind()
+            );
             ensure!(
                 !(h.enabled && arm != lanternfish_server::toolset::Arm::Default),
                 "serve.arm = \"{arm}\" is {}; [history] enabled is served on the default arm only",

@@ -1,0 +1,1528 @@
+//! The background build of the dependency graph: when a build is due, one
+//! build at a time, and the files it leaves in `data_dir/deps/`.
+//!
+//! The index role's process runs [`run_loop`] on a thread of its own when
+//! `[deps] enabled` is on. It wakes at start and after each published
+//! generation ([`Signal::published`]) and builds when there is no usable
+//! graph, or when the graph was built from other input ([`input_digest`]).
+//! Nothing waits for it and nothing fails with it: an error or a panic in
+//! a builder is a failed build, which leaves the last graph as it is.
+//!
+//! What reads the repositories and writes the graph is a [`GraphBuilder`].
+//! This version of the program has none.
+//!
+//! # Files
+//!
+//! `data_dir/deps/` (mode 0700) holds:
+//! - `graph-<n>.db`, the graph; every build takes a higher number;
+//! - `CURRENT`, a JSON record of the graph in use ([`Current`]);
+//! - `lock`, held exclusively during a build. It holds [`LOCK_MARK`], which
+//!   marks the directory as the program's;
+//! - `build/`, the builder's output directory, during a build only.
+//!
+//! The graph is synced and renamed into place first, then `CURRENT`, and
+//! only then the older graph goes. [`read_current`] takes anything it does
+//! not expect as "no graph".
+//!
+//! Every wake-up first removes all of these but the lock, `CURRENT` and the
+//! graph it names: what a killed build left must not hold the disk under
+//! `index.disk_floor_gb`, which would stop the index role too. It does so
+//! under the lock only, so never beneath a builder that still writes: that
+//! one is reported at every try, and its files stay where they can be seen.
+//!
+//! `restore`, and the index role with the setting off ([`remove_unused`]),
+//! remove all of it: nothing reads it then, it is derived from source code,
+//! and the graph can always be built again.
+//!
+//! # Whose directory it is
+//!
+//! With a wrong `data_dir`, `deps/` is somebody else's, and other programs
+//! use names like `lock` and `build` too. So nothing is read, changed or
+//! removed there unless `lock` holds the bytes of [`LOCK_MARK`]: a sentence
+//! no other program writes, where an empty `lock` would prove nothing. The
+//! mark comes first: it is written beside `lock`, synced and renamed, before
+//! anything else is made. It goes last, after the removal of all the rest is
+//! durable, so a removal that is killed is finished by the next start. For
+//! the last step, the removal of the empty directory, the mark moves out to
+//! `data_dir/deps.removed`. (A process killed before it has made the mark
+//! leaves an empty directory or [`MARK_TMP`], which stay.)
+//!
+//! In a marked directory only the names above are removed. Anything else is
+//! somebody's and stays, as does everything below a mount.
+
+use std::ffi::{CStr, CString};
+use std::fs::{DirBuilder, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail, ensure};
+use lanternfish_core::{Manifest, SkipRules};
+use lanternfish_index::snapshot;
+use lanternfish_scm::secfile::Ids;
+use lanternfish_server::release_refs::{NameRule, RefClass, classify};
+use libc::c_int;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::config::{Config, LogLevel};
+use crate::indexer::{FreeSpace, IndexerConfig, backoff, free_bytes, is_format_mismatch};
+use crate::log;
+
+/// The record of the graph in use.
+pub const CURRENT_FILE: &str = "CURRENT";
+/// `CURRENT` while it is written.
+const CURRENT_TMP: &str = "CURRENT.tmp";
+const LOCK_FILE: &str = "lock";
+const OUT_DIR: &str = "build";
+/// The content of `lock`: what marks a directory as made by this program.
+pub const LOCK_MARK: &[u8] = b"lanternfish dependency graph: lanternfish removes this directory\n";
+/// `lock` while it is written.
+const MARK_TMP: &str = "lanternfish-mark.tmp";
+/// A larger `CURRENT` is not one of ours.
+const CURRENT_MAX_BYTES: u64 = 16 << 20;
+
+// ------------------------------------------------------------ the builder
+
+/// What bounds a build.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BuildLimits {
+    /// `deps.build_memory_mb`, in bytes: above it a build ends itself.
+    pub memory_bytes: u64,
+    /// `deps.release_files`: dependency files read in release branches,
+    /// per repository.
+    pub release_files: u64,
+    /// The configured content rules: what is not indexed is not read.
+    pub content: SkipRules,
+}
+
+/// The input of one build.
+#[derive(Debug)]
+pub struct BuildInput<'a> {
+    /// The manifest copy of the generation the build is for.
+    pub manifest: &'a Manifest,
+    /// An empty directory for the builder alone, removed after the build.
+    pub out_dir: &'a Path,
+    pub rule: &'a NameRule,
+    pub limits: &'a BuildLimits,
+    /// Set when the daemon stops: the builder returns soon after, with an
+    /// error. The daemon does not wait long for one that does not.
+    pub stop: &'a AtomicBool,
+    /// The lock of `deps/`, held while any copy of it is open. A builder
+    /// that starts a process hands it a copy ([`File::try_clone`], as its
+    /// stdin): if the process outlives the daemon, no other build starts
+    /// and nothing is removed beneath it.
+    pub lock: &'a File,
+}
+
+/// Reads the repositories of a manifest and writes a graph.
+pub trait GraphBuilder: Send {
+    /// Names the format of the finished file. A graph of another format is
+    /// not usable and is built again.
+    fn format(&self) -> &str;
+    /// Build into `out_dir` and return the finished file, a regular file
+    /// directly in it. Nothing it started writes any more when it returns.
+    fn build(&self, input: &BuildInput<'_>) -> Result<PathBuf>;
+}
+
+// -------------------------------------------------------------- the files
+
+/// `CURRENT`: the graph in use and what it was built from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Current {
+    /// `graph-<n>.db`, in the same directory.
+    pub file: String,
+    /// Byte length of the graph.
+    pub len: u64,
+    /// BLAKE3 (hex) of the graph.
+    pub blake3: String,
+    /// [`GraphBuilder::format`].
+    pub format: String,
+    /// [`input_digest`]: whether the graph is out of date.
+    pub input: String,
+}
+
+fn graph_name(n: u64) -> String {
+    format!("graph-{n}.db")
+}
+
+/// `<n>` of a name [`graph_name`] gives, and of no other name.
+fn graph_number(name: &str) -> Option<u64> {
+    let n = name
+        .strip_prefix("graph-")?
+        .strip_suffix(".db")?
+        .parse()
+        .ok()?;
+    (graph_name(n) == name).then_some(n)
+}
+
+/// Open `p` to read if it is a regular file. A link is not followed, and a
+/// FIFO in its place does not hold the reader.
+fn open_regular(p: &Path) -> Result<File> {
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(p)
+        .with_context(|| format!("opening {}", p.display()))?;
+    ensure!(
+        f.metadata()?.is_file(),
+        "{} is not a regular file",
+        p.display()
+    );
+    Ok(f)
+}
+
+/// Length and BLAKE3 (hex) of the rest of `f`; an error once `stop` is set.
+fn digest(f: &mut File, stop: &AtomicBool) -> Result<(u64, String)> {
+    let mut hash = blake3::Hasher::new();
+    let mut len = 0u64;
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        ensure!(!stop.load(Ordering::SeqCst), "stopped");
+        let n = f.read(&mut buf).context("reading a graph")?;
+        if n == 0 {
+            return Ok((len, hash.finalize().to_hex().to_string()));
+        }
+        hash.update(&buf[..n]);
+        len += n as u64;
+    }
+}
+
+/// The graph in use in `dir` (`data_dir/deps`), or `None`: `dir` is a real
+/// directory with the program's mark, `CURRENT` a regular file that parses, and it names a plain
+/// `graph-<n>.db` that is a regular file of the recorded length. Links are
+/// not followed. Everything else is "no graph", never an error. The hash is
+/// not checked here: whoever opens the graph does that, and the builds once
+/// at start.
+pub fn read_current(dir: &Path) -> Option<Current> {
+    marked(&open_dir(dir).ok()?, libc::O_RDONLY)?;
+    let f = open_regular(&dir.join(CURRENT_FILE)).ok()?;
+    let mut text = Vec::new();
+    f.take(CURRENT_MAX_BYTES + 1).read_to_end(&mut text).ok()?;
+    if text.len() as u64 > CURRENT_MAX_BYTES {
+        return None;
+    }
+    let c: Current = serde_json::from_slice(&text).ok()?;
+    graph_number(&c.file)?;
+    let m = std::fs::symlink_metadata(dir.join(&c.file)).ok()?;
+    (m.is_file() && m.len() == c.len).then_some(c)
+}
+
+/// Digest of everything a graph depends on: per repository its id, mirror
+/// path and object format, the default and the release branches with their
+/// commits; and the content rules, the name rule and `release_files`. Any
+/// other branch or tag is not in it.
+pub fn input_digest(m: &Manifest, rule: &NameRule, limits: &BuildLimits) -> String {
+    let mut h = blake3::Hasher::new();
+    // Every field with its length, so that no two inputs read the same.
+    let mut feed = |b: &[u8]| {
+        h.update(&(b.len() as u64).to_le_bytes());
+        h.update(b);
+    };
+    feed(b"lanternfish-deps-input-1");
+    feed(limits.content.fingerprint().as_bytes());
+    feed(rule.key().as_bytes());
+    feed(&limits.release_files.to_le_bytes());
+    for r in &m.repos {
+        feed(b"repo");
+        feed(r.repo_id.as_bytes());
+        feed(r.mirror_path.as_os_str().as_encoded_bytes());
+        feed(r.hash_algo.as_str().as_bytes());
+        for f in &r.refs {
+            if let Some(class) = classify(&f.name, &r.default_branch, rule) {
+                feed(class.as_str().as_bytes());
+                feed(f.name.as_bytes());
+                feed(f.commit.as_bytes());
+            }
+        }
+    }
+    h.finalize().to_hex().to_string()
+}
+
+/// Default and release branches in `m`, for the log.
+fn count_refs(m: &Manifest, rule: &NameRule) -> (u64, u64) {
+    let (mut default, mut release) = (0, 0);
+    for r in &m.repos {
+        for f in &r.refs {
+            match classify(&f.name, &r.default_branch, rule) {
+                Some(RefClass::Default) => default += 1,
+                Some(RefClass::Release) => release += 1,
+                None => {}
+            }
+        }
+    }
+    (default, release)
+}
+
+/// Create `dir` for this user alone, if there is nothing.
+fn create_dir(dir: &Path) -> Result<()> {
+    match DirBuilder::new().mode(0o700).create(dir) {
+        Err(e) if e.kind() != ErrorKind::AlreadyExists => {
+            Err(e).with_context(|| format!("creating {}", dir.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `deps/`, marked as the program's, with its lock held until this is
+/// dropped.
+struct Held {
+    dir: File,
+    lock: File,
+}
+
+/// The `lock` in the open directory `dir`, if it carries the mark.
+fn marked(dir: &File, flags: c_int) -> Option<File> {
+    let f = open_at(dir, c"lock", flags).ok()?;
+    has_mark(&f).then_some(f)
+}
+
+/// Whether `f` is a regular file of just the mark.
+fn has_mark(f: &File) -> bool {
+    let mut text = Vec::new();
+    f.metadata().is_ok_and(|m| m.is_file())
+        && f.take(LOCK_MARK.len() as u64 + 1)
+            .read_to_end(&mut text)
+            .is_ok()
+        && text == LOCK_MARK
+}
+
+/// Take `dir` if it is this user's and carries the mark; `None` if not:
+/// then it is not the program's. A directory whose lock is held is refused,
+/// never waited for: a builder may still write there.
+fn take(dir: &Path, euid: u32) -> Result<Option<Held>> {
+    let ours = |d: &File| d.metadata().is_ok_and(|m| m.uid() == euid);
+    let Some(d) = open_dir(dir).ok().filter(ours) else {
+        return Ok(None);
+    };
+    let Some(lock) = marked(&d, libc::O_RDWR) else {
+        return Ok(None);
+    };
+    let p = dir.join(LOCK_FILE);
+    match lock.try_lock() {
+        Ok(()) => Ok(Some(Held { dir: d, lock })),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            bail!("{} is held: another build is running", p.display())
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            Err(e).with_context(|| format!("locking {}", p.display()))
+        }
+    }
+}
+
+/// [`take`] for a build: makes and marks the directory if need be. One that
+/// holds any of the program's names without its mark is refused.
+fn take_or_make(dir: &Path) -> Result<Held> {
+    let euid = Ids::current().euid;
+    create_dir(dir)?;
+    if let Some(held) = take(dir, euid)? {
+        return Ok(held);
+    }
+    open_dir(dir).with_context(|| format!("{} is not a directory", dir.display()))?;
+    let (ours, _) = entries(dir, &[])?;
+    ensure!(
+        ours.is_empty(),
+        "{} was not made by lanternfish: it holds {} and no lock file of lanternfish; move it \
+         away, or check data_dir",
+        dir.display(),
+        ours[0].file_name().unwrap_or_default().display()
+    );
+    let tmp = dir.join(MARK_TMP);
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)
+        .with_context(|| format!("creating {}", tmp.display()))?;
+    f.write_all(LOCK_MARK)
+        .with_context(|| format!("writing {}", tmp.display()))?;
+    sync(&tmp)?;
+    rename(&tmp, &dir.join(LOCK_FILE))?;
+    sync(dir)?;
+    take(dir, euid)?.with_context(|| format!("{} is another user's", dir.display()))
+}
+
+/// Open `name` in the open directory `dir`. A link in its place is refused.
+fn open_at(dir: &File, name: &CStr, flags: c_int) -> std::io::Result<File> {
+    let flags = flags | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    // SAFETY: `dir` is open and `name` ends in a NUL; the new descriptor is
+    // owned by nobody else.
+    #[allow(unsafe_code)]
+    unsafe {
+        let fd = libc::openat(dir.as_raw_fd(), name.as_ptr(), flags);
+        io(fd).map(|()| File::from_raw_fd(fd))
+    }
+}
+
+/// Remove `name` from the open directory `dir`; with `AT_REMOVEDIR`, an
+/// empty directory. A link is not followed.
+fn unlink_at(dir: &File, name: &CStr, flags: c_int) -> std::io::Result<()> {
+    // SAFETY: `dir` is open and `name` ends in a NUL.
+    #[allow(unsafe_code)]
+    io(unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), flags) })
+}
+
+/// Let this user, and no other, list and change the directory `name` in
+/// `dir`. A link is not followed. A failure shows in what is done next.
+fn private_at(dir: &File, name: &CStr) {
+    let nofollow = libc::AT_SYMLINK_NOFOLLOW;
+    // SAFETY: `dir` is open and `name` ends in a NUL.
+    #[allow(unsafe_code)]
+    unsafe {
+        libc::fchmodat(dir.as_raw_fd(), name.as_ptr(), 0o700, nofollow);
+    }
+}
+
+fn io(r: c_int) -> std::io::Result<()> {
+    match r {
+        -1 => Err(std::io::Error::last_os_error()),
+        _ => Ok(()),
+    }
+}
+
+/// The directory `p`, open. A link in its place is refused.
+fn open_dir(p: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+        .open(p)
+}
+
+/// Remove `p`, an entry of the open directory `dir`, whatever it is; a link
+/// itself, never what it names, and nothing below a mount point. Goes on
+/// past what cannot be removed and gives the first error. Nothing there is
+/// fine.
+///
+/// Every removal is relative to an open directory, so a directory swapped
+/// for a link meanwhile leads nowhere else. Only the names come by path.
+fn remove_at(dir: &File, p: &Path) -> Result<()> {
+    step("remove", p);
+    let name = CString::new(p.file_name().context("no name")?.as_bytes())?;
+    let rmdir = || unlink_at(dir, &name, libc::AT_REMOVEDIR);
+    let mut r = match unlink_at(dir, &name, 0) {
+        // How Linux and macOS refuse a directory.
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EISDIR | libc::EPERM)) => match rmdir() {
+            Err(d) if d.kind() == ErrorKind::NotADirectory => Err(e),
+            r => r,
+        },
+        r => r,
+    };
+    if r.as_ref()
+        .is_err_and(|e| e.kind() == ErrorKind::DirectoryNotEmpty)
+    {
+        private_at(dir, &name);
+        let sub = open_at(dir, &name, libc::O_RDONLY | libc::O_DIRECTORY)
+            .with_context(|| format!("opening {}", p.display()))?;
+        let mut below = Ok(());
+        for e in std::fs::read_dir(p).with_context(|| format!("listing {}", p.display()))? {
+            below = below.and(remove_at(&sub, &e?.path()));
+        }
+        below?;
+        r = rmdir();
+    }
+    match r {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        // The kernel says so of a mount point before it looks into it.
+        Err(e) if e.kind() == ErrorKind::ResourceBusy => {
+            Err(e).with_context(|| format!("{} is a mount point: unmount it", p.display()))
+        }
+        r => r.with_context(|| format!("removing {}", p.display())),
+    }
+}
+
+/// The entries of `dir` that the program makes there, by name, less `keep`;
+/// and the names of all others.
+fn entries(dir: &Path, keep: &[&str]) -> Result<(Vec<PathBuf>, Vec<String>)> {
+    let list = || format!("listing {}", dir.display());
+    let (mut ours, mut others) = (Vec::new(), Vec::new());
+    for e in std::fs::read_dir(dir).with_context(list)? {
+        let name = e.with_context(list)?.file_name();
+        let name = name.to_string_lossy();
+        if !([LOCK_FILE, CURRENT_FILE, CURRENT_TMP, OUT_DIR].contains(&&*name)
+            || graph_number(&name).is_some())
+        {
+            others.push(name.into_owned());
+        } else if !keep.contains(&&*name) {
+            ours.push(dir.join(&*name));
+        }
+    }
+    Ok((ours, others))
+}
+
+/// What stays in `deps/` while the graph `cur` is in use.
+fn kept(cur: Option<&Current>) -> Vec<&str> {
+    let mut keep = vec![LOCK_FILE];
+    keep.extend(cur.iter().flat_map(|c| [CURRENT_FILE, c.file.as_str()]));
+    keep
+}
+
+/// Remove what the program makes in `dir`, which is `held`, less `keep`; one
+/// error names all that could not be removed. Gives the names of what is not
+/// the program's.
+fn clear(held: &Held, dir: &Path, keep: &[&str]) -> Result<Vec<String>> {
+    let (ours, others) = entries(dir, keep)?;
+    let failed: Vec<String> = ours
+        .iter()
+        .filter_map(|p| remove_at(&held.dir, p).err())
+        .map(|e| format!("{e:#}"))
+        .collect();
+    ensure!(failed.is_empty(), "{}", failed.join("; "));
+    Ok(others)
+}
+
+/// Where the mark is while the empty directory goes.
+fn removed_mark(dir: &Path) -> PathBuf {
+    dir.with_file_name("deps.removed")
+}
+
+/// Whether [`remove_dir`] has anything to do in `dir`.
+pub(crate) fn is_left(dir: &Path) -> bool {
+    open_dir(dir).is_ok_and(|d| marked(&d, libc::O_RDONLY).is_some())
+        || open_regular(&removed_mark(dir)).is_ok_and(|f| has_mark(&f))
+}
+
+/// Remove `dir` (`data_dir/deps`) durably, if it carries the program's
+/// mark: what the program makes in it, the mark, and then the directory.
+/// What else is in it stays and is named in the log; a mount point stays,
+/// empty. Refused while a builder holds the lock.
+pub(crate) fn remove_dir(dir: &Path) -> Result<()> {
+    end_removal(dir)?;
+    let Some(held) = take(dir, Ids::current().euid)? else {
+        return Ok(());
+    };
+    private(&held.dir, dir)?;
+    let others = clear(&held, dir, &[LOCK_FILE])?;
+    log_others(dir, &others);
+    // Only then may the mark go.
+    sync(dir)?;
+    let (lock, gone) = (dir.join(LOCK_FILE), removed_mark(dir));
+    let moved = others.is_empty() && std::fs::symlink_metadata(&gone).is_err() && {
+        match rename_out(&held.dir, &gone) {
+            // `deps/` is a mount point, and stays.
+            Err(e) if e.kind() == ErrorKind::CrossesDevices => false,
+            r => r
+                .map(|()| true)
+                .with_context(|| format!("moving {}", lock.display()))?,
+        }
+    };
+    if !moved {
+        remove_at(&held.dir, &lock)?;
+        sync(dir)?;
+        return remove_empty(dir);
+    }
+    sync(dir)?;
+    end_removal(dir)
+}
+
+/// The last step of [`remove_dir`], also after a kill: with the mark beside
+/// it, `dir` goes if it is empty, and then the mark.
+fn end_removal(dir: &Path) -> Result<()> {
+    let gone = removed_mark(dir);
+    if open_regular(&gone).is_ok_and(|f| has_mark(&f)) {
+        remove_empty(dir)?;
+        step("remove", &gone);
+        std::fs::remove_file(&gone).with_context(|| format!("removing {}", gone.display()))?;
+        sync(dir.parent().context("deps/ has no parent")?)?;
+    }
+    Ok(())
+}
+
+/// Remove `dir` durably if it is an empty directory and no mount point.
+fn remove_empty(dir: &Path) -> Result<()> {
+    use ErrorKind::{DirectoryNotEmpty, NotADirectory, NotFound, ResourceBusy};
+    let parent = dir.parent().context("deps/ has no parent")?;
+    // What was moved out of `dir` is on disk before `dir` goes.
+    sync(parent)?;
+    step("remove", dir);
+    match std::fs::remove_dir(dir) {
+        Err(e)
+            if matches!(
+                e.kind(),
+                DirectoryNotEmpty | NotADirectory | NotFound | ResourceBusy
+            ) => {}
+        r => r.with_context(|| format!("removing {}", dir.display()))?,
+    }
+    sync(parent)
+}
+
+/// [`clear`] all but the lock and, of the graph in use, `CURRENT` and the
+/// graph.
+fn sweep(held: &Held, dir: &Path, cur: Option<&Current>) -> Result<Vec<String>> {
+    clear(held, dir, &kept(cur))
+}
+
+/// The bytes that the next `run` of the index role frees on the file system
+/// of `index_dir` at its start, by removing what is left in `deps/`. Only
+/// what is sure to go is counted; nothing is changed. The space of a file
+/// that somebody still has open comes back later, so this is an upper bound.
+pub fn bytes_run_removes(cfg: &Config) -> Result<u64> {
+    let (dir, euid) = (cfg.deps_dir(), Ids::current().euid);
+    let meta = std::fs::symlink_metadata(&dir)?;
+    let index = std::fs::metadata(cfg.index_dir())?;
+    if meta.dev() != index.dev() {
+        return Ok(0);
+    }
+    // Refused while a builder writes: nothing goes beneath it.
+    let Some(_held) = take(&dir, euid)? else {
+        return Ok(0);
+    };
+    let cur = read_current(&dir);
+    let keep = match cfg.deps.enabled {
+        true => kept(cur.as_ref()),
+        false => vec![LOCK_FILE],
+    };
+    let mount = mount_id(&dir)?;
+    let ours = entries(&dir, &keep)?.0;
+    let bytes = ours.iter().map(|p| tree_bytes(p, euid, &mount));
+    Ok(bytes.map(|b| b.unwrap_or(0)).sum())
+}
+
+/// The bytes on disk that go with `p`: of files with one name, in
+/// directories this user owns, all of it on the mount `mount`.
+fn tree_bytes(p: &Path, euid: u32, mount: &str) -> Result<u64> {
+    let m = std::fs::symlink_metadata(p)?;
+    let file = m.is_file() && m.nlink() == 1;
+    if !(file || m.is_dir() && m.uid() == euid) || mount_id(p)? != mount {
+        return Ok(0);
+    }
+    let mut sum = 0;
+    if file {
+        sum = m.blocks() * 512;
+    } else {
+        for e in std::fs::read_dir(p)? {
+            sum += tree_bytes(&e?.path(), euid, mount).unwrap_or(0);
+        }
+    }
+    Ok(sum)
+}
+
+/// What tells the mount of the file or directory `p` from others: its file
+/// system and, on Linux, the mount itself (one file system may be mounted
+/// twice).
+fn mount_id(p: &Path) -> Result<String> {
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(p)?;
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", f.as_raw_fd()));
+    let info = info.unwrap_or_default();
+    let id = info.lines().find(|l| l.starts_with("mnt_id:"));
+    Ok(format!("{} {id:?}", f.metadata()?.dev()))
+}
+
+/// Sync a file or a directory.
+fn sync(p: &Path) -> Result<()> {
+    step("sync", p);
+    File::open(p)
+        .and_then(|f| f.sync_all())
+        .with_context(|| format!("syncing {}", p.display()))
+}
+
+/// Move `lock` out of the open directory `dir`.
+fn rename_out(dir: &File, to: &Path) -> std::io::Result<()> {
+    step("rename to", to);
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    // SAFETY: `dir` is open and both names end in a NUL.
+    #[allow(unsafe_code)]
+    io(unsafe {
+        libc::renameat(
+            dir.as_raw_fd(),
+            c"lock".as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+        )
+    })
+}
+
+/// Set the mode of the open directory `d`, which is at `p`.
+fn private(d: &File, p: &Path) -> Result<()> {
+    d.set_permissions(std::fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("setting the mode of {}", p.display()))
+}
+
+fn rename(from: &Path, to: &Path) -> Result<()> {
+    step("rename to", to);
+    std::fs::rename(from, to).with_context(|| format!("moving {} into place", to.display()))
+}
+
+// A test sees every sync, rename and removal of its thread before it is
+// done: it may record it, change the files, or end there as a kill would.
+#[cfg(test)]
+type OnStep = Box<dyn FnMut(&str)>;
+#[cfg(test)]
+thread_local!(static ON_STEP: std::cell::RefCell<Option<OnStep>> = const { std::cell::RefCell::new(None) });
+
+fn step(_what: &str, _p: &Path) {
+    #[cfg(test)]
+    if let Some(mut f) = ON_STEP.take() {
+        let name = _p.file_name().unwrap().to_str().unwrap();
+        f(&format!("{_what} {name}"));
+        ON_STEP.set(Some(f));
+    }
+}
+
+/// Put the finished file `built` (directly in `dir`'s output directory) in
+/// place as the graph `of.file`: the graph, then `CURRENT`. The older graph
+/// goes with the next [`sweep`].
+fn publish(dir: &Path, built: &Path, stop: &AtomicBool, of: Current) -> Result<Current> {
+    ensure!(
+        built.parent() == Some(&dir.join(OUT_DIR)) && built.file_name().is_some(),
+        "the builder's file is not in its output directory"
+    );
+    let mut f = open_regular(built).context("the builder's file")?;
+    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    let (len, blake3) = digest(&mut f, stop)?;
+    let cur = Current { len, blake3, ..of };
+    sync(built)?;
+    rename(built, &dir.join(&cur.file))?;
+    sync(dir)?;
+
+    let tmp = dir.join(CURRENT_TMP);
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut t| t.write_all(&serde_json::to_vec_pretty(&cur)?))
+        .with_context(|| format!("writing {}", tmp.display()))?;
+    sync(&tmp)?;
+    rename(&tmp, &dir.join(CURRENT_FILE))?;
+    sync(dir)?;
+    Ok(cur)
+}
+
+// -------------------------------------------------------------- one build
+
+/// The counters of the operator's `/metrics`: numbers only, no repository,
+/// branch or path.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DepsStatus {
+    pub builds_ok: u64,
+    pub builds_failed: u64,
+    /// Builds that were due and not started: too little free disk space.
+    pub builds_disk_floor: u64,
+    /// How long the last build took, failed or not.
+    pub last_build_s: Option<f64>,
+    /// When the graph in use was finished (Unix seconds).
+    pub last_success_unix_s: Option<u64>,
+    /// Length of the graph in use (0: no graph).
+    pub graph_bytes: u64,
+}
+
+/// What one wake-up did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    /// No generation is published yet.
+    NoGeneration,
+    /// The graph in use was built from this input.
+    Unchanged,
+    Built(Current),
+    /// The last graph stays.
+    Failed(String),
+    /// A build is due, and `index.disk_floor_gb` forbids it.
+    DiskFloor,
+    /// The daemon stops.
+    Stopped,
+}
+
+/// The builds of one `data_dir`.
+pub struct Host {
+    deps_dir: PathBuf,
+    index_dir: PathBuf,
+    rule: NameRule,
+    limits: BuildLimits,
+    disk_floor_bytes: u64,
+    free: Box<FreeSpace>,
+    builder: Box<dyn GraphBuilder>,
+    /// The graph found at start has been read and compared with its hash.
+    checked: AtomicBool,
+}
+
+impl std::fmt::Debug for Host {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Host")
+            .field("deps_dir", &self.deps_dir)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Host {
+    pub fn new(cfg: &Config, builder: Box<dyn GraphBuilder>) -> Result<Host> {
+        Self::with_free_space(cfg, builder, Box::new(free_bytes))
+    }
+
+    /// [`Host::new`] with another measure of the free disk space.
+    pub fn with_free_space(
+        cfg: &Config,
+        builder: Box<dyn GraphBuilder>,
+        free: Box<FreeSpace>,
+    ) -> Result<Host> {
+        Ok(Host {
+            deps_dir: cfg.deps_dir(),
+            index_dir: cfg.index_dir(),
+            rule: cfg.deps.name_rule()?,
+            limits: BuildLimits {
+                memory_bytes: cfg.deps.build_memory_mb.saturating_mul(1 << 20),
+                release_files: cfg.deps.release_files,
+                content: cfg.content_rules()?,
+            },
+            disk_floor_bytes: IndexerConfig::from_config(cfg).disk_floor_bytes,
+            free,
+            builder,
+            checked: AtomicBool::new(false),
+        })
+    }
+
+    /// The manifest copy of the published generation; `None` while there
+    /// is none, or none this version reads (the index role then publishes
+    /// a new one). Takes no lock, so that no index run finds one busy: a
+    /// copy that goes away under a newer generation is read again.
+    fn manifest(&self) -> Result<Option<Manifest>> {
+        let read = || -> Result<Option<Manifest>> {
+            let mut last = None;
+            loop {
+                let Some(rec) = snapshot::read_record(&self.index_dir)? else {
+                    return Ok(None);
+                };
+                match snapshot::read_manifest_copy(&self.index_dir, &rec) {
+                    Ok(m) => return Ok(m),
+                    Err(e) if last == Some(rec.generation) => return Err(e),
+                    Err(_) => last = Some(rec.generation),
+                }
+            }
+        };
+        match read() {
+            Err(e) if is_format_mismatch(&e) => Ok(None),
+            r => r.context("reading the published generation"),
+        }
+    }
+
+    /// One wake-up: build if a build is due. Never panics with the
+    /// builder.
+    pub fn run_once(&self, status: &Mutex<DepsStatus>, stop: &AtomicBool) -> Outcome {
+        let started = Instant::now();
+        let mut building = false;
+        let r = catch_unwind(AssertUnwindSafe(|| self.step(status, stop, &mut building)));
+        let out = match r {
+            Ok(Ok(o)) => o,
+            Ok(Err(_)) | Err(_) if stop.load(Ordering::SeqCst) => Outcome::Stopped,
+            Ok(Err(e)) => Outcome::Failed(format!("{e:#}")),
+            Err(_) => Outcome::Failed("the builder panicked".into()),
+        };
+        let took = started.elapsed();
+        let mut st = lock(status);
+        if building && out != Outcome::Stopped {
+            st.last_build_s = Some(took.as_secs_f64());
+        }
+        match &out {
+            Outcome::Built(c) => {
+                st.builds_ok += 1;
+                st.graph_bytes = c.len;
+                st.last_success_unix_s = unix_s(SystemTime::now());
+            }
+            Outcome::Failed(_) => st.builds_failed += 1,
+            Outcome::DiskFloor => st.builds_disk_floor += 1,
+            Outcome::NoGeneration | Outcome::Unchanged | Outcome::Stopped => {}
+        }
+        drop(st);
+        log_outcome(&out, took);
+        out
+    }
+
+    /// Whether the graph in use has the recorded content. An error only
+    /// for a stop.
+    fn intact(&self, c: &Current, stop: &AtomicBool) -> Result<bool> {
+        let read =
+            open_regular(&self.deps_dir.join(&c.file)).and_then(|mut f| digest(&mut f, stop));
+        match read {
+            Err(e) if stop.load(Ordering::SeqCst) => Err(e),
+            r => Ok(r.is_ok_and(|(_, hash)| hash == c.blake3)),
+        }
+    }
+
+    fn step(
+        &self,
+        status: &Mutex<DepsStatus>,
+        stop: &AtomicBool,
+        building: &mut bool,
+    ) -> Result<Outcome> {
+        let dir = &self.deps_dir;
+        end_removal(dir)?;
+        let held = take_or_make(dir)?;
+        private(&held.dir, dir)?;
+        let mut cur = read_current(dir);
+        let others = sweep(&held, dir, cur.as_ref())?;
+        if !self.checked.load(Ordering::SeqCst) {
+            log_others(dir, &others);
+            if let Some(c) = &cur
+                && !self.intact(c, stop)?
+            {
+                log::event(LogLevel::Error, "index", "deps_graph_damaged", &[]);
+                sweep(&held, dir, None)?;
+                cur = None;
+            }
+            self.checked.store(true, Ordering::SeqCst);
+        }
+        {
+            let mut st = lock(status);
+            st.graph_bytes = cur.as_ref().map_or(0, |c| c.len);
+            // When the graph in use was finished, after a restart too.
+            if cur.is_some() {
+                st.last_success_unix_s = std::fs::symlink_metadata(dir.join(CURRENT_FILE))
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(unix_s);
+            }
+        }
+        let Some(manifest) = self.manifest()? else {
+            return Ok(Outcome::NoGeneration);
+        };
+        let input = input_digest(&manifest, &self.rule, &self.limits);
+        if cur
+            .as_ref()
+            .is_some_and(|c| c.input == input && c.format == self.builder.format())
+        {
+            return Ok(Outcome::Unchanged);
+        }
+        // As the index role: free space nobody can measure is too little.
+        let data_dir = dir.parent().context("deps/ has no parent")?;
+        if (self.free)(data_dir).is_none_or(|f| f < self.disk_floor_bytes) {
+            return Ok(Outcome::DiskFloor);
+        }
+        if stop.load(Ordering::SeqCst) {
+            return Ok(Outcome::Stopped);
+        }
+        // Dropped before the lock, after a panic too.
+        let _clear = Clear(&held, dir);
+        let out = dir.join(OUT_DIR);
+        *building = true;
+        create_dir(&out)?;
+        let (default, release) = count_refs(&manifest, &self.rule);
+        log::event(
+            LogLevel::Info,
+            "index",
+            "deps_build_started",
+            &[
+                ("repos", Value::from(manifest.repos.len() as u64)),
+                ("default_branches", Value::from(default)),
+                ("release_branches", Value::from(release)),
+            ],
+        );
+        let built = self.builder.build(&BuildInput {
+            manifest: &manifest,
+            out_dir: &out,
+            rule: &self.rule,
+            limits: &self.limits,
+            stop,
+            lock: &held.lock,
+        })?;
+        // The only other graph is the one in use, so another number will do.
+        let last = cur.and_then(|c| graph_number(&c.file)).unwrap_or(0);
+        let of = Current {
+            file: graph_name(last.wrapping_add(1)),
+            len: 0,
+            blake3: String::new(),
+            format: self.builder.format().to_string(),
+            input,
+        };
+        publish(dir, &built, stop, of).map(Outcome::Built)
+    }
+}
+
+/// Removes a builder's output directory and the older graph when the build
+/// ends. What cannot be removed now, the next wake-up removes.
+struct Clear<'a>(&'a Held, &'a Path);
+
+impl Drop for Clear<'_> {
+    fn drop(&mut self) {
+        if let Err(e) = sweep(self.0, self.1, read_current(self.1).as_ref()) {
+            log_not_removed(&e);
+        }
+    }
+}
+
+fn log_not_removed(e: &anyhow::Error) {
+    log::event(
+        LogLevel::Warn,
+        "index",
+        "deps_cleanup_failed",
+        &[("error", Value::from(format!("{e:#}")))],
+    );
+}
+
+/// Names what in `dir` is not the program's.
+fn log_others(dir: &Path, names: &[String]) {
+    if !names.is_empty() {
+        let some = names[..names.len().min(5)].join(", ");
+        log_not_removed(&anyhow::anyhow!(
+            "{}: {} entries that lanternfish does not make stay: {some}",
+            dir.display(),
+            names.len()
+        ));
+    }
+}
+
+fn unix_s(t: SystemTime) -> Option<u64> {
+    t.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn log_outcome(o: &Outcome, took: Duration) {
+    let ms = ("elapsed_ms", Value::from(took.as_millis() as u64));
+    match o {
+        Outcome::Built(c) => log::event(
+            LogLevel::Info,
+            "index",
+            "deps_built",
+            &[ms, ("bytes", Value::from(c.len))],
+        ),
+        Outcome::Failed(e) => log::event(
+            LogLevel::Error,
+            "index",
+            "deps_build_failed",
+            &[ms, ("error", Value::from(e.as_str()))],
+        ),
+        Outcome::DiskFloor => log::event(LogLevel::Error, "index", "deps_disk_floor", &[]),
+        Outcome::NoGeneration | Outcome::Unchanged | Outcome::Stopped => {}
+    }
+}
+
+// --------------------------------------------------------------- the loop
+
+/// How long the loop waits between builds.
+#[derive(Debug, Clone, Copy)]
+pub struct Timing {
+    /// The shortest pause after a finished build.
+    pub min_pause: Duration,
+    /// The pause after a build is at least this many times its length.
+    pub length_factor: u32,
+    /// The shortest pause after the n-th failure in a row (a build the
+    /// disk floor forbids counts as one).
+    pub backoff: fn(u32) -> Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Timing {
+            min_pause: Duration::from_secs(60),
+            length_factor: 2,
+            backoff,
+        }
+    }
+}
+
+impl Timing {
+    /// The pause after a build that took `length` and ended, with it, a
+    /// row of `failures` failures (0: it succeeded).
+    pub fn pause(&self, length: Duration, failures: u32) -> Duration {
+        let least = match failures {
+            0 => self.min_pause,
+            n => (self.backoff)(n),
+        };
+        length.saturating_mul(self.length_factor).max(least)
+    }
+}
+
+/// Wakes the loop and stops it.
+#[derive(Debug)]
+pub struct Signal {
+    /// Something may have changed since the loop last looked.
+    due: Mutex<bool>,
+    cv: Condvar,
+    stop: AtomicBool,
+}
+
+impl Default for Signal {
+    /// Due at once: the loop looks at start.
+    fn default() -> Self {
+        Signal {
+            due: Mutex::new(true),
+            cv: Condvar::new(),
+            stop: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Signal {
+    /// A generation is published. Returns at once.
+    pub fn published(&self) {
+        *lock(&self.due) = true;
+        self.cv.notify_all();
+    }
+
+    /// End the loop, and the build it runs.
+    pub fn stop(&self) {
+        // Under the lock, so that a loop about to wait does not miss it.
+        let _due = lock(&self.due);
+        self.stop.store(true, Ordering::SeqCst);
+        self.cv.notify_all();
+    }
+
+    /// Block until something is due and `not_before` has passed (`true`),
+    /// or the loop must end (`false`). Takes the mark.
+    fn wait(&self, not_before: Option<Instant>) -> bool {
+        let mut due = lock(&self.due);
+        loop {
+            if self.stop.load(Ordering::SeqCst) {
+                return false;
+            }
+            let left = not_before.map_or(Duration::ZERO, |t| {
+                t.saturating_duration_since(Instant::now())
+            });
+            if !*due {
+                due = self.cv.wait(due).unwrap_or_else(PoisonError::into_inner);
+            } else if left.is_zero() {
+                *due = false;
+                return true;
+            } else {
+                due = self
+                    .cv
+                    .wait_timeout(due, left)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+        }
+    }
+}
+
+/// Build whenever a build is due, one at a time, until [`Signal::stop`].
+pub fn run_loop(host: &Host, timing: &Timing, signal: &Signal, status: &Mutex<DepsStatus>) {
+    let mut failures = 0u32;
+    let mut not_before = None;
+    while signal.wait(not_before) {
+        let started = Instant::now();
+        let out = host.run_once(status, &signal.stop);
+        failures = match out {
+            Outcome::Stopped => return,
+            Outcome::Failed(_) | Outcome::DiskFloor => {
+                // Tried again without a new generation.
+                signal.published();
+                failures.saturating_add(1)
+            }
+            _ => 0,
+        };
+        if matches!(out, Outcome::NoGeneration | Outcome::Unchanged) {
+            continue;
+        }
+        let now = Instant::now();
+        // A pause too long to add ends with the process.
+        not_before = Some(
+            now.checked_add(timing.pause(now - started, failures))
+                .unwrap_or(now + Duration::from_secs(365 * 86_400)),
+        );
+    }
+}
+
+/// With the setting off: [`remove_dir`], tried again until nothing of the
+/// program is left or [`Signal::stop`].
+pub fn remove_unused(dir: &Path, timing: &Timing, signal: &Signal) {
+    let mut failures = 0u32;
+    let mut not_before = None;
+    while signal.wait(not_before) {
+        let Err(e) = remove_dir(dir) else {
+            return;
+        };
+        log_not_removed(&e);
+        failures = failures.saturating_add(1);
+        signal.published();
+        not_before = Some(Instant::now() + (timing.backoff)(failures));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pause_after_a_build() {
+        let t = Timing::default();
+        let s = Duration::from_secs;
+        assert_eq!(t.pause(s(1), 0), s(60));
+        assert_eq!(t.pause(s(30), 0), s(60));
+        assert_eq!(t.pause(s(300), 0), s(600));
+        // After a failure: the index role's backoff, and never less than
+        // twice the length of the build that failed.
+        assert_eq!(t.pause(s(1), 1), s(5));
+        assert_eq!(t.pause(s(1), 3), s(20));
+        assert_eq!(t.pause(s(1), 99), backoff(99));
+        assert_eq!(t.pause(s(300), 1), s(600));
+        assert_eq!(t.pause(Duration::MAX, 0), Duration::MAX);
+    }
+
+    fn current() -> Current {
+        Current {
+            file: "graph-1.db".into(),
+            len: 0,
+            blake3: "0".repeat(64),
+            format: "test-1".into(),
+            input: "0".repeat(64),
+        }
+    }
+
+    /// What `f` does, step by step.
+    fn steps(f: impl FnOnce()) -> Vec<String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        ON_STEP.set(Some(Box::new(move |s| tx.send(s.to_string()).unwrap())));
+        f();
+        ON_STEP.set(None);
+        rx.try_iter().collect()
+    }
+
+    fn mark(dir: &Path) {
+        std::fs::write(dir.join(LOCK_FILE), LOCK_MARK).unwrap();
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let name = |e: std::io::Result<std::fs::DirEntry>| e.unwrap().file_name();
+        std::fs::read_dir(dir)
+            .map(|d| d.map(|e| name(e).into_string().unwrap()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Ends `f` before its step `n`, as a kill would; whether it got there.
+    fn killed_at(n: usize, f: impl FnOnce()) -> bool {
+        let mut left = n;
+        ON_STEP.set(Some(Box::new(move |s| {
+            assert!(left > 0, "killed at: {s}");
+            left -= 1;
+        })));
+        let ended = catch_unwind(AssertUnwindSafe(f)).is_ok();
+        ON_STEP.set(None);
+        !ended
+    }
+
+    /// A removal killed at any step leaves the mark while anything of the
+    /// program is there, and the next one ends it. What is not the
+    /// program's keeps the directory.
+    #[test]
+    fn a_killed_removal_is_finished() {
+        for theirs in [false, true] {
+            let mut n = 0;
+            loop {
+                let tmp = tempfile::tempdir().unwrap();
+                let dir = tmp.path().join("deps");
+                std::fs::create_dir_all(dir.join("build/more")).unwrap();
+                for f in ["CURRENT", "graph-1.db", "graph-2.db", "build/more/x"] {
+                    std::fs::write(dir.join(f), "x").unwrap();
+                }
+                mark(&dir);
+                if theirs {
+                    std::fs::write(dir.join("notes.txt"), "theirs").unwrap();
+                }
+                let killed = killed_at(n, || remove_dir(&dir).unwrap());
+                let left = names(&dir);
+                let ours = |f: &&String| *f != LOCK_FILE && *f != "notes.txt";
+                assert!(
+                    left.iter().filter(ours).count() == 0 || left.iter().any(|f| f == LOCK_FILE),
+                    "step {n}: no mark beside {left:?}"
+                );
+                if is_left(&dir) {
+                    remove_dir(&dir).unwrap();
+                }
+                let end: &[&str] = if theirs { &["notes.txt"] } else { &[] };
+                assert_eq!(names(&dir), end, "step {n}");
+                assert_eq!(dir.exists(), theirs, "step {n}");
+                assert_eq!(names(tmp.path()).len(), end.len(), "step {n}");
+                if !killed {
+                    break;
+                }
+                n += 1;
+            }
+            assert!(n > 8, "{n}");
+        }
+    }
+
+    /// The mark is there, whole, before anything else, and a kill while it
+    /// is made does not stop the next build.
+    #[test]
+    fn the_mark_comes_first() {
+        let mut n = 0;
+        while {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("deps");
+            let killed = killed_at(n, || drop(take_or_make(&dir).unwrap()));
+            assert!(names(&dir).iter().all(|f| f == LOCK_FILE || f == MARK_TMP));
+            drop(take_or_make(&dir).unwrap());
+            assert_eq!(names(&dir), [LOCK_FILE]);
+            assert_eq!(std::fs::read(dir.join(LOCK_FILE)).unwrap(), LOCK_MARK);
+            killed
+        } {
+            n += 1;
+        }
+        assert_eq!(n, 3);
+    }
+
+    /// Neither what opens a directory nor what sets its mode follows a link.
+    #[test]
+    fn no_link_is_followed_below_an_open_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let theirs = tmp.path().join("theirs");
+        std::fs::create_dir(&theirs).unwrap();
+        let mode = || std::fs::metadata(&theirs).unwrap().permissions().mode() & 0o777;
+        std::fs::set_permissions(&theirs, std::fs::Permissions::from_mode(0o750)).unwrap();
+        std::os::unix::fs::symlink(&theirs, tmp.path().join("link")).unwrap();
+        let dir = open_dir(tmp.path()).unwrap();
+        assert!(open_at(&dir, c"theirs", libc::O_DIRECTORY).is_ok());
+        assert!(open_at(&dir, c"link", libc::O_DIRECTORY).is_err());
+        private_at(&dir, c"link");
+        assert_eq!(mode(), 0o750);
+        private_at(&dir, c"theirs");
+        assert_eq!(mode(), 0o700);
+    }
+
+    /// What `check-config` counts: space on disk, not length, and nothing in
+    /// a directory of another user, from which this one may not remove it.
+    #[test]
+    fn the_bytes_that_go() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, euid) = (tmp.path(), Ids::current().euid);
+        std::fs::create_dir(dir.join("build")).unwrap();
+        std::fs::write(dir.join("build/out"), vec![1; 1 << 20]).unwrap();
+        let sparse = File::create(dir.join("build/sparse")).unwrap();
+        sparse.set_len(1 << 30).unwrap();
+        let mount = mount_id(dir).unwrap();
+        let bytes = |euid| tree_bytes(&dir.join("build"), euid, &mount).unwrap() >> 20;
+        assert_eq!(bytes(euid), 1);
+        assert_eq!(bytes(euid + 1), 0);
+    }
+
+    /// Only the whole mark in a directory of this user is one.
+    #[test]
+    fn what_is_no_mark() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, euid) = (tmp.path(), Ids::current().euid);
+        let long = [LOCK_MARK, b"x"].concat();
+        for text in [&b""[..], b"4711\n", &LOCK_MARK[1..], &long] {
+            std::fs::write(dir.join(LOCK_FILE), text).unwrap();
+            assert!(take(dir, euid).unwrap().is_none(), "{text:?}");
+            assert!(!is_left(dir));
+            // Nor does a build take it over.
+            assert!(take_or_make(dir).is_err());
+            assert_eq!(std::fs::read(dir.join(LOCK_FILE)).unwrap(), text);
+        }
+        mark(dir);
+        assert!(take(dir, euid + 1).unwrap().is_none(), "another user's");
+        assert!(take(dir, euid).unwrap().is_some());
+    }
+
+    /// The name that the mark moves to may be somebody's as well.
+    #[test]
+    fn a_file_in_the_place_of_the_moved_mark_stays() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, gone) = (tmp.path().join("deps"), tmp.path().join("deps.removed"));
+        std::fs::write(&gone, "theirs").unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        assert!(!is_left(&dir));
+        remove_dir(&dir).unwrap();
+        assert!(dir.exists());
+        mark(&dir);
+        remove_dir(&dir).unwrap();
+        assert!(!dir.exists());
+        assert_eq!(std::fs::read(&gone).unwrap(), b"theirs");
+    }
+
+    /// A directory that is swapped for a link while it is removed: what the
+    /// link names stays.
+    #[test]
+    fn a_removal_never_leaves_the_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, theirs) = (tmp.path().join("deps"), tmp.path().join("theirs"));
+        let more = dir.join("build/more");
+        std::fs::create_dir_all(&more).unwrap();
+        std::fs::create_dir(&theirs).unwrap();
+        for d in [&more, &theirs] {
+            std::fs::write(d.join("x"), "x").unwrap();
+        }
+        mark(&dir);
+        let (aside, to) = (tmp.path().join("aside"), theirs.clone());
+        ON_STEP.set(Some(Box::new(move |s| {
+            if s == "remove x" {
+                std::fs::rename(&more, &aside).unwrap();
+                std::os::unix::fs::symlink(&to, &more).unwrap();
+            }
+        })));
+        let _ = remove_dir(&dir);
+        ON_STEP.set(None);
+        assert!(theirs.join("x").exists());
+    }
+
+    /// The graph is durable under its name before `CURRENT` names it, and
+    /// `CURRENT` before anything older goes.
+    #[test]
+    fn a_graph_is_durable_before_current_names_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("deps");
+        let out = dir.join(OUT_DIR);
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("out"), "x").unwrap();
+        mark(&dir);
+        let done = steps(|| {
+            publish(&dir, &out.join("out"), &AtomicBool::new(false), current()).unwrap();
+        });
+        assert_eq!(
+            done,
+            [
+                "sync out",
+                "rename to graph-1.db",
+                "sync deps",
+                "sync CURRENT.tmp",
+                "rename to CURRENT",
+                "sync deps",
+            ]
+        );
+        assert_eq!(read_current(&dir).unwrap().len, 1);
+        // `restore` changes the store only after this. The mark goes last.
+        let done = steps(|| remove_dir(&dir).unwrap());
+        let parent = &sync_of(tmp.path());
+        assert_eq!(
+            done[done.len() - 8..],
+            [
+                "sync deps",
+                "rename to deps.removed",
+                "sync deps",
+                parent,
+                "remove deps",
+                parent,
+                "remove deps.removed",
+                parent,
+            ]
+        );
+        assert!(!dir.exists());
+    }
+
+    fn sync_of(p: &Path) -> String {
+        format!("sync {}", p.file_name().unwrap().to_str().unwrap())
+    }
+
+    /// `CURRENT` up to the size limit is read, and nothing beyond it. The
+    /// graph it names must be a regular file, whatever its length.
+    #[test]
+    fn current_has_a_size_limit_and_names_a_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        mark(dir);
+        let write = |c: &Current, len: usize| {
+            let mut text = serde_json::to_vec(c).unwrap();
+            text.resize(len.max(text.len()), b' ');
+            std::fs::write(dir.join(CURRENT_FILE), text).unwrap();
+        };
+        let mut c = current();
+        std::fs::write(dir.join(&c.file), "").unwrap();
+        write(&c, CURRENT_MAX_BYTES as usize);
+        assert_eq!(read_current(dir).as_ref(), Some(&c));
+        write(&c, CURRENT_MAX_BYTES as usize + 1);
+        assert_eq!(read_current(dir), None);
+
+        std::fs::remove_file(dir.join(&c.file)).unwrap();
+        std::fs::create_dir(dir.join(&c.file)).unwrap();
+        c.len = std::fs::symlink_metadata(dir.join(&c.file)).unwrap().len();
+        write(&c, 0);
+        assert_eq!(read_current(dir), None);
+    }
+
+    /// Every part of the input moves the digest, each by itself.
+    #[test]
+    fn the_input_digest_covers_every_part() {
+        use lanternfish_core::{HashAlgo, RefEntry, RepoEntry};
+        let refs = |names: &[(&str, &str)]| -> Vec<RefEntry> {
+            let entry = |(name, commit): &(&str, &str)| RefEntry {
+                name: format!("refs/heads/{name}"),
+                commit: commit.to_string(),
+                root_tree: "t".into(),
+            };
+            names.iter().map(entry).collect()
+        };
+        let m = Manifest {
+            format_version: 1,
+            tier: "test".into(),
+            repos: vec![RepoEntry {
+                repo_id: "h/ab".into(),
+                host: "h".into(),
+                clone_url: "u".into(),
+                mirror_path: "c/m".into(),
+                hash_algo: HashAlgo::Sha1,
+                default_branch: "refs/heads/release/1".into(),
+                refs: refs(&[("release/1", "1"), ("x", "2")]),
+            }],
+        };
+        let limits = BuildLimits {
+            memory_bytes: 1,
+            release_files: 1,
+            content: SkipRules::LEGACY_D2,
+        };
+        let same = input_digest(&m, &NameRule::BuiltIn, &limits);
+        let mut seen = vec![same.clone()];
+        let changes: [fn(&mut RepoEntry); 7] = [
+            |r| r.repo_id = "h/abc".into(),
+            // The same letters, cut in another place.
+            |r| (r.repo_id, r.mirror_path) = ("h/abc".into(), "/m".into()),
+            |r| r.mirror_path = "c/n".into(),
+            |r| r.hash_algo = HashAlgo::Sha256,
+            // The same branch at the same commit, now a release branch.
+            |r| r.default_branch = "refs/heads/gone".into(),
+            |r| r.refs[0].commit = "3".into(),
+            |r| r.refs[0].name = "refs/heads/release/2".into(),
+        ];
+        for change in changes {
+            let mut m = m.clone();
+            change(&mut m.repos[0]);
+            seen.push(input_digest(&m, &NameRule::BuiltIn, &limits));
+        }
+        let mut other = limits.clone();
+        other.content.max_file_size += 1;
+        seen.push(input_digest(&m, &NameRule::BuiltIn, &other));
+        let mut other = limits.clone();
+        other.release_files = 2;
+        seen.push(input_digest(&m, &NameRule::BuiltIn, &other));
+        seen.push(input_digest(&m, &NameRule::Globs(vec![]), &limits));
+        let distinct: std::collections::BTreeSet<_> = seen.iter().collect();
+        assert_eq!(distinct.len(), seen.len(), "{seen:?}");
+
+        // Not the memory, and no other branch.
+        let mut m = m;
+        m.repos[0].refs[1].commit = "4".into();
+        let mut limits = limits;
+        limits.memory_bytes = 2;
+        assert_eq!(input_digest(&m, &NameRule::BuiltIn, &limits), same);
+    }
+
+    /// A sync reaches the system, which refuses it for a device.
+    #[test]
+    fn a_sync_is_a_sync() {
+        let tmp = tempfile::tempdir().unwrap();
+        sync(tmp.path()).unwrap();
+        assert!(sync(Path::new("/dev/null")).is_err());
+    }
+
+    #[test]
+    fn only_plain_graph_names_are_numbers() {
+        assert_eq!(graph_number("graph-1.db"), Some(1));
+        assert_eq!(graph_number(&graph_name(u64::MAX)), Some(u64::MAX));
+        for n in [
+            "graph-.db",
+            "graph-01.db",
+            "graph-+1.db",
+            "graph-1.db/",
+            "../graph-1.db",
+            "/graph-1.db",
+            "graph-1.db.tmp",
+            "graph-18446744073709551616.db",
+            "Graph-1.db",
+            "",
+        ] {
+            assert_eq!(graph_number(n), None, "{n}");
+        }
+    }
+}
