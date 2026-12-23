@@ -323,6 +323,9 @@ pub(crate) struct Faults {
     /// orphaned git from a killed run does when it finishes and renames
     /// its lock into place.
     pub vanish_stale_locks: bool,
+    /// Lock files (name in the mirror, text) that another process creates
+    /// just after a fetch has looked which are there.
+    pub locks_of_others: Vec<(String, String)>,
     /// Counts probes actually run (not served from the cache).
     pub probes_run: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -451,35 +454,65 @@ fn came_to_refs(trace: &Path) -> bool {
     at_refs == Some(true)
 }
 
-/// The lock files that a fetch of `refs` (valid names) may take in the mirror
-/// at `dir`, less those that are there already: `<ref>.lock`, `HEAD.lock`
-/// when HEAD names one of the refs, and the lock of a reftable stack. Never
-/// `packed-refs.lock` (only a deletion takes it) and never a reftable's
-/// `<table>.lock`: its compaction may be another process's.
-fn absent_locks(dir: &Path, refs: &[String]) -> Vec<PathBuf> {
+/// Makes a git from 2.54 on write its process id to `<name>~pid.lock` right
+/// after it has taken `<name>.lock`. It removes that file before it lets the
+/// lock go. (No ref name has a `~`.) An older git ignores the setting.
+const LOCKS_NAME_GIT: &str = "core.lockfilePid=true";
+
+/// The names whose lock files a fetch of `refs` (valid names) may take in the
+/// mirror at `dir`, less those that are locked already: each ref, `HEAD` when
+/// it names one of them, and a reftable stack. Never `packed-refs` (only a
+/// deletion locks it) and never a reftable's table: its compaction may be
+/// another process's.
+fn absent_locks(dir: &Path, refs: &[String]) -> Vec<String> {
     use std::io::ErrorKind::{NotADirectory, NotFound};
     let head = std::fs::read_to_string(dir.join("HEAD")).unwrap_or_default();
     let head = head.trim_end().strip_prefix("ref: ").unwrap_or_default();
+    let absent = |p: PathBuf| {
+        p.symlink_metadata()
+            .is_err_and(|e| matches!(e.kind(), NotFound | NotADirectory))
+    };
     refs.iter()
         .map(String::as_str)
         .chain(refs.iter().any(|r| r == head).then_some("HEAD"))
         .chain(["reftable/tables.list"])
-        .map(|name| dir.join(format!("{name}.lock")))
-        .filter(|p| {
-            p.symlink_metadata()
-                .is_err_and(|e| matches!(e.kind(), NotFound | NotADirectory))
-        })
+        .filter(|name| lock_and_pid(dir, name).into_iter().all(absent))
+        .map(str::to_owned)
         .collect()
 }
 
-/// Remove those of `locks` that are regular files now, reached from `dir`
-/// through no link. One that cannot be removed stays, for the age rule.
-fn remove_locks(dir: &Path, locks: &[PathBuf]) {
+/// The lock file of `name` and the one that says who took it.
+fn lock_and_pid(dir: &Path, name: &str) -> [PathBuf; 2] {
+    [".lock", "~pid.lock"].map(|end| dir.join(format!("{name}{end}")))
+}
+
+/// Remove the locks of `names` that the killed git `pid` left, with their pid
+/// files: regular files only, reached from `dir` through no link. One that
+/// cannot be removed stays, for the age rule.
+///
+/// Only a pid file with exactly `pid` in it shows that a lock is that git's.
+/// How far git had come does not: it leaves out a ref that another process
+/// has locked and goes on, 2.46 to 2.50 with a transaction for each ref, 2.52
+/// and later within one transaction (only 2.51 gives up). Without the file (a
+/// git before 2.54, a full disk, a kill between the two files) the lock stays
+/// and the next run waits until it is stale.
+///
+/// What stays open: a process in another pid namespace can have the same
+/// number, if it too writes pid files and locked the same ref during this
+/// fetch.
+fn remove_locks(dir: &Path, names: &[String], pid: u32) {
     let real = |p: &Path| p.symlink_metadata().is_ok_and(|md| md.is_dir());
-    for lock in locks {
+    let file = |p: &Path| p.symlink_metadata().is_ok_and(|md| md.is_file());
+    for name in names {
+        let [lock, by] = lock_and_pid(dir, name);
         let mut parents = lock.ancestors().skip(1).take_while(|p| p.starts_with(dir));
-        if parents.all(real) && lock.symlink_metadata().is_ok_and(|md| md.is_file()) {
-            let _ = std::fs::remove_file(lock);
+        if parents.all(real)
+            && file(&lock)
+            && file(&by)
+            && std::fs::read_to_string(&by).is_ok_and(|s| s == format!("pid {pid}\n"))
+        {
+            let _ = std::fs::remove_file(&lock);
+            let _ = std::fs::remove_file(&by);
         }
     }
 }
@@ -1030,26 +1063,42 @@ impl HardenedFetcher {
             "GIT_TRACE2_EVENT".into(),
             trace.to_string_lossy().into_owned(),
         ));
+        let mut fetch_options = options.clone();
+        fetch_options.extra_config.insert(0, LOCKS_NAME_GIT.into());
         let locks = absent_locks(&m.dir, refs);
+        #[cfg(test)]
+        for (name, text) in &self.faults.locks_of_others {
+            std::fs::create_dir_all(m.dir.join(name).parent().unwrap()).unwrap();
+            std::fs::write(m.dir.join(name), text).unwrap();
+        }
         let res = lanternfish_corpus::mirror::fetch_refs(
-            &m.dir, url, &specs, fetch_caps, &options, &env, &log,
+            &m.dir,
+            url,
+            &specs,
+            fetch_caps,
+            &fetch_options,
+            &env,
+            &log,
         );
         let _ = std::fs::remove_file(&log);
         // `Exited` and `Killed`: nothing of this fetch writes any more. An
         // `Err` may leave it running (a failed `try_wait`).
         let (res, end) = match res {
-            Ok((outcome, end)) => (Ok(outcome), end),
+            Ok((outcome, ended)) => {
+                // A fetch we killed at its refs left its ref locks: removed
+                // at once, while the lease is held, or the next run would
+                // take them for a live writer's. A git that exits by itself
+                // removes its own.
+                if ended.how == GitEnd::Killed
+                    && came_to_refs(&trace)
+                    && let Some(_lease) = self.held_lease(&m.dir)
+                {
+                    remove_locks(&m.dir, &locks, ended.pid);
+                }
+                (Ok(outcome), ended.how)
+            }
             Err(e) => (Err(e), GitEnd::NotEnded),
         };
-        // A fetch we killed at its refs left its ref locks: removed at once,
-        // while the lease is held, or the next run would take them for a
-        // live writer's. A git that exits by itself removes its own.
-        if end == GitEnd::Killed
-            && came_to_refs(&trace)
-            && let Some(_lease) = self.held_lease(&m.dir)
-        {
-            remove_locks(&m.dir, &locks);
-        }
         let _ = std::fs::remove_file(&trace);
         let unfinished = match res {
             // The watchdog polls, so a transfer that finishes between two

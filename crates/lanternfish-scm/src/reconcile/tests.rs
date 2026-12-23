@@ -2842,7 +2842,11 @@ fn a_kill_with_ref_locks_held_does_not_delay_the_quarantine() {
     assert!(fx.run_with(None, None, UnixMillis(10)).is_err());
     assert!(stop.reached());
     assert_eq!(calls.lock().unwrap().len(), 3);
-    assert_eq!(stop.left(), Vec::<String>::new());
+    assert_eq!(stop.left(), stop.kept(&["refs/heads/main.lock"]));
+    // A git before 2.54: the next run finds a lock that may be another's.
+    if !stop.named() {
+        return;
+    }
 
     let (loc, _) = scripted(vec![]);
     fx.loc = Some(loc);

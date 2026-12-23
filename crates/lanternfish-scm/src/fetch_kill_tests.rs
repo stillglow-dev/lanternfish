@@ -5,6 +5,11 @@
 //! runs at exactly that point ("prepared"), and [`Stop`] installs one that
 //! sleeps there. The hook is a member of git's process group, as every
 //! helper is.
+//!
+//! Whether a killed git's ref locks go depends on its version: from 2.54 on
+//! it writes its process id beside each ([`Stop::named`]), before that nothing
+//! shows whose they are, and they stay until they are stale. The tests pass
+//! on both.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -51,7 +56,9 @@ impl Stop {
                 "#!/bin/sh\nH='{}'\nM='{}'\n\
                  [ \"$1\" = aborted ] && [ -e \"$H/aborted\" ] && . \"$H/aborted\"\n\
                  [ \"$1\" = prepared ] && [ -e \"$H/armed\" ] || exit 0\n\
-                 mv \"$H/armed\" \"$H/run\"\n: >\"$H/reached\"\n. \"$H/run\"\nexec sleep 60\n",
+                 mv \"$H/armed\" \"$H/run\"\n: >\"$H/reached\"\n\
+                 find \"$M\" -name '*~pid.lock' -exec grep -qx \"pid $PPID\" {{}} \\; -print | grep -q . && : >\"$H/named\"\n\
+                 . \"$H/run\"\nexec sleep 60\n",
                 dir.display(),
                 mirror.display()
             ),
@@ -74,7 +81,9 @@ impl Stop {
     /// script it writes to `$H/aborted` runs when git has given the
     /// transaction up and let its locks go.
     pub(crate) fn arm(&self, script: &str) {
-        let _ = std::fs::remove_file(self.dir.join("reached"));
+        for old in ["reached", "named"] {
+            let _ = std::fs::remove_file(self.dir.join(old));
+        }
         std::fs::write(self.dir.join("armed.new"), format!("{script}\n")).unwrap();
         std::fs::rename(self.dir.join("armed.new"), self.dir.join("armed")).unwrap();
     }
@@ -84,7 +93,18 @@ impl Stop {
         self.dir.join("reached").exists()
     }
 
-    /// Lock and temporary object files in the mirror, by relative path.
+    /// The stopped git had written its process id beside its locks.
+    pub(crate) fn named(&self) -> bool {
+        self.dir.join("named").exists()
+    }
+
+    /// Of git's own ref locks, those that stay after a kill.
+    pub(crate) fn kept<'a>(&self, own: &[&'a str]) -> Vec<&'a str> {
+        if self.named() { vec![] } else { own.to_vec() }
+    }
+
+    /// Lock and temporary object files in the mirror, by relative path. A
+    /// pid file is listed only where the lock it belongs to is not there.
     pub(crate) fn left(&self) -> Vec<String> {
         let mut out = Vec::new();
         let mut stack = vec![self.mirror.clone()];
@@ -101,6 +121,11 @@ impl Stop {
             }
         }
         out.sort();
+        let all = out.clone();
+        out.retain(|p| {
+            p.strip_suffix("~pid.lock")
+                .is_none_or(|p| !all.contains(&format!("{p}.lock")))
+        });
         out
     }
 }
@@ -155,8 +180,13 @@ impl Fix {
         assert!(left.is_empty(), "{left:?}");
     }
 
-    /// The next run: takes the mirror and fetches `refs`.
+    /// The next run: takes the mirror and fetches `refs`. Where the killed
+    /// git did not name itself it waits, as for a live writer's lock.
     fn next_run(&self, refs: &[&str]) {
+        if !self.stop.named() {
+            assert_eq!(fresh_lock(&self.f, &self.m), "mirror has a fresh lock file");
+            return;
+        }
         let _l = self.f.lock(&self.m).unwrap();
         assert_eq!(self.fetch(refs).unwrap(), FetchOutcome::Done);
         let tips = self.f.local_tips(&self.m).unwrap();
@@ -167,6 +197,65 @@ impl Fix {
 }
 
 const MAIN: &str = "refs/heads/main";
+const MAIN_LOCK: &str = "refs/heads/main.lock";
+
+/// Git from 2.54 on says which locks it took. So the setting reaches it, and
+/// the tests below are not passing by the older versions' rule.
+#[test]
+fn git_names_itself_beside_its_locks_from_2_54_on() {
+    let x = Fix::new();
+    x.r.advance(MAIN);
+    let _l = x.f.lock(&x.m).unwrap();
+    x.killed_over_cap(&[MAIN], "");
+    let mut git = lanternfish_core::git::hardened_git();
+    let text = git.arg("--version").output().unwrap().stdout;
+    let version = lanternfish_core::git::parse_git_version(&String::from_utf8_lossy(&text));
+    assert_eq!(x.stop.named(), version.unwrap() >= (2, 54));
+}
+
+/// A git that does not write its process id (here a new one that is told not
+/// to): nothing shows whose the lock is. It stays, and the next run waits.
+#[test]
+fn a_lock_with_no_process_id_beside_it_stays() {
+    let mut x = Fix::new();
+    x.f.cfg
+        .git
+        .extra_config
+        .push("core.lockfilePid=false".into());
+    x.r.advance(MAIN);
+    let l = x.f.lock(&x.m).unwrap();
+    x.killed_over_cap(&[MAIN], "");
+    assert!(!x.stop.named());
+    assert_eq!(x.stop.left(), [MAIN_LOCK]);
+    drop(l);
+    x.next_run(&[MAIN]);
+}
+
+/// Another process locks one of the refs before git comes to it. Git leaves
+/// that ref out and goes on (2.51 gives up), so it is killed holding the
+/// others: the foreign lock stays, with a pid file of its own or without.
+#[test]
+fn a_lock_that_git_passed_over_stays() {
+    const REFS: [&str; 3] = ["refs/heads/z0", "refs/heads/z1", "refs/heads/z2"];
+    for by in [None, Some("pid 1\n")] {
+        let mut x = Fix::new();
+        REFS.iter().for_each(|r| drop(x.r.advance(r)));
+        let mut others = vec![("refs/heads/z1.lock".to_owned(), String::new())];
+        others.extend(by.map(|t| ("refs/heads/z1~pid.lock".to_owned(), t.to_owned())));
+        x.f.faults.locks_of_others = others.clone();
+        let _l = x.f.lock(&x.m).unwrap();
+        x.stop.arm(Stop::OVER_CAP);
+        let got = x.fetch(&REFS);
+        assert!(x.stop.reached() || got.is_err(), "{got:?}");
+        for (name, text) in &others {
+            let now = std::fs::read_to_string(x.m.dir.join(name));
+            assert_eq!(now.ok().as_ref(), Some(text), "{name}");
+        }
+        if x.stop.named() {
+            assert_eq!(x.stop.left(), ["refs/heads/z1.lock"]);
+        }
+    }
+}
 
 /// The fault: a fetch killed between taking a ref's lock and the rename
 /// left `<ref>.lock`, and the next run refused the mirror for 120 s.
@@ -176,7 +265,7 @@ fn a_fetch_killed_with_its_ref_locks_leaves_nothing_behind() {
     x.r.advance(MAIN);
     let l = x.f.lock(&x.m).unwrap();
     x.killed_over_cap(&[MAIN], "");
-    assert_eq!(x.stop.left(), Vec::<String>::new());
+    assert_eq!(x.stop.left(), x.stop.kept(&[MAIN_LOCK]));
     drop(l);
     x.next_run(&[MAIN]);
 }
@@ -203,7 +292,7 @@ fn a_fetch_killed_at_the_stall_limit_or_the_deadline_leaves_nothing_behind() {
                 if detail.starts_with("git fetch killed: ") && detail.contains(want)),
             "{e}"
         );
-        assert_eq!(x.stop.left(), Vec::<String>::new(), "stall {stall}");
+        assert_eq!(x.stop.left(), x.stop.kept(&[MAIN_LOCK]), "stall {stall}");
         drop(l);
         x.next_run(&[MAIN]);
     }
@@ -222,7 +311,7 @@ fn a_killed_fetch_into_a_reftable_mirror_leaves_nothing_behind() {
         &[MAIN],
         r#"[ -e "$M/reftable/tables.list.lock" ] || rm "$H/reached""#,
     );
-    assert_eq!(x.stop.left(), Vec::<String>::new());
+    assert_eq!(x.stop.left(), x.stop.kept(&["reftable/tables.list.lock"]));
     drop(l);
     x.next_run(&[MAIN]);
 }
@@ -240,25 +329,25 @@ fn locks_of_others_stay() {
     std::fs::create_dir_all(x.m.dir.join("refs/heads")).unwrap();
     std::fs::write(x.m.dir.join("refs/heads/before.lock"), "").unwrap();
     x.killed_over_cap(&[SIDE], r#": >"$M/refs/heads/secret-name.lock""#);
-    assert_eq!(
-        x.stop.left(),
-        [
-            "HEAD.lock",
-            "refs/heads/before.lock",
-            "refs/heads/secret-name.lock"
-        ]
-    );
+    let mut want = vec![
+        "HEAD.lock",
+        "refs/heads/before.lock",
+        "refs/heads/secret-name.lock",
+    ];
+    want.extend(x.stop.kept(&["refs/heads/side.lock"]));
+    assert_eq!(x.stop.left(), want);
     drop(l);
     // They are fresh and not ours: the age rule, with no name in its text.
     assert_eq!(fresh_lock(&x.f, &x.m), "mirror has a fresh lock file");
-    assert_eq!(x.stop.left().len(), 3);
+    assert_eq!(x.stop.left(), want);
 }
 
-/// Only locks that were absent before go, only regular files, and never
-/// through a link, be it a directory of refs or the reftable itself.
+/// Only locks that were absent before go, only those with exactly git's
+/// process id beside them, only regular files, and never through a link, be
+/// it a directory of refs or the reftable itself.
 #[test]
-fn only_new_locks_are_removed_and_no_link_is_followed() {
-    use super::{absent_locks, remove_locks};
+fn only_new_locks_of_that_git_are_removed_and_no_link_is_followed() {
+    use super::{absent_locks, lock_and_pid, remove_locks};
     use std::os::unix::fs::symlink;
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("m");
@@ -268,22 +357,55 @@ fn only_new_locks_are_removed_and_no_link_is_followed() {
     symlink(&outside, dir.join("refs/heads/link")).unwrap();
     symlink(&outside, dir.join("reftable")).unwrap();
     std::fs::write(dir.join("HEAD"), "ref: refs/heads/new\n").unwrap();
-    let write = |p: &Path| std::fs::write(p, "x").unwrap();
-    let old = dir.join("refs/heads/old.lock");
-    write(&old);
-    let names = ["new", "old", "dir", "to", "link/x"];
-    let locks = absent_locks(&dir, &names.map(|n| format!("refs/heads/{n}")));
+    // A lock and what is in the pid file beside it.
+    let lock = |name: &str, by: &str| {
+        let [lock, pid] = lock_and_pid(&dir, name);
+        std::fs::write(lock, "x").unwrap();
+        std::fs::write(pid, by).unwrap();
+    };
+    let there = |name: &str| lock_and_pid(&dir, name).map(|p| p.symlink_metadata().is_ok());
+    const OURS: &str = "pid 1234\n";
+    lock("refs/heads/old", OURS);
+    std::fs::write(dir.join("refs/heads/oldpid~pid.lock"), OURS).unwrap();
+    // Another git's.
+    let others = ["pid 123\n", "pid 12345\n"];
+    let others: Vec<_> = (0..).zip(others).collect();
+    let mut names = ["new", "old", "oldpid", "dir", "to", "nopid", "link/x"]
+        .map(|n| format!("refs/heads/{n}"))
+        .to_vec();
+    names.extend(others.iter().map(|(i, _)| format!("refs/heads/other{i}")));
+    let locks = absent_locks(&dir, &names);
 
-    let gone = [dir.join("refs/heads/new.lock"), dir.join("HEAD.lock")];
-    let stay = [outside.join("tables.list.lock"), outside.join("x.lock")];
-    gone.iter().chain(&stay).for_each(|p| write(p));
-    std::fs::create_dir(dir.join("refs/heads/dir.lock")).unwrap();
-    symlink(&stay[1], dir.join("refs/heads/to.lock")).unwrap();
-    remove_locks(&dir, &locks);
-    assert!(!gone.iter().any(|p| p.exists()));
-    assert!(stay.iter().chain([&old]).all(|p| p.is_file()));
-    assert!(dir.join("refs/heads/dir.lock").is_dir());
-    assert!(dir.join("refs/heads/to.lock").is_symlink());
+    for name in ["refs/heads/new", "HEAD"] {
+        lock(name, OURS);
+    }
+    let stay = [
+        "refs/heads/link/x",
+        "reftable/tables.list",
+        "refs/heads/dir",
+    ];
+    lock(stay[0], OURS);
+    lock(stay[1], OURS);
+    let [d, pid] = lock_and_pid(&dir, stay[2]);
+    std::fs::create_dir(d).unwrap();
+    std::fs::write(pid, OURS).unwrap();
+    let [to, pid] = lock_and_pid(&dir, "refs/heads/to");
+    symlink(outside.join("x.lock"), &to).unwrap();
+    std::fs::write(pid, OURS).unwrap();
+    std::fs::write(dir.join("refs/heads/oldpid.lock"), "x").unwrap();
+    std::fs::write(dir.join("refs/heads/nopid.lock"), "x").unwrap();
+    for (i, by) in &others {
+        lock(&format!("refs/heads/other{i}"), by);
+    }
+    remove_locks(&dir, &locks, 1234);
+    for name in ["refs/heads/new", "HEAD"] {
+        assert_eq!(there(name), [false; 2], "{name}");
+    }
+    let kept = names.iter().map(String::as_str).chain(stay);
+    for name in kept.filter(|n| !["refs/heads/new", "refs/heads/nopid"].contains(n)) {
+        assert_eq!(there(name), [true; 2], "{name}");
+    }
+    assert_eq!(there("refs/heads/nopid"), [true, false]);
 }
 
 fn fresh_lock(f: &HardenedFetcher, m: &MirrorHandle) -> String {
@@ -303,7 +425,9 @@ fn a_lock_this_fetch_cannot_have_taken_stays() {
     x.r.advance(SIDE);
     let _l = x.f.lock(&x.m).unwrap();
     x.killed_over_cap(&[SIDE], r#": >"$M/packed-refs.lock"; : >"$M/HEAD.lock""#);
-    assert_eq!(x.stop.left(), ["HEAD.lock", "packed-refs.lock"]);
+    let mut want = vec!["HEAD.lock", "packed-refs.lock"];
+    want.extend(x.stop.kept(&["refs/heads/side.lock"]));
+    assert_eq!(x.stop.left(), want);
 }
 
 /// Something else kills git (not its helpers) while it holds its ref locks.
@@ -317,7 +441,7 @@ fn a_git_killed_by_something_else_leaves_nothing_behind() {
     x.stop.arm(KILL_GIT);
     let e = x.fetch(&[MAIN]).unwrap_err();
     assert!(x.stop.reached(), "{e}");
-    assert_eq!(x.stop.left(), Vec::<String>::new());
+    assert_eq!(x.stop.left(), x.stop.kept(&[MAIN_LOCK]));
     drop(l);
     x.next_run(&[MAIN]);
 }
@@ -366,15 +490,15 @@ fn a_second_process_keeps_its_lock_on_the_same_ref() {
     x.f.cfg.git.fetch_stall = Duration::from_secs(3);
     let _l = x.f.lock(&x.m).unwrap();
     let lock = x.m.dir.join("refs/heads/main.lock");
-    let trace = x.d.path().join("tmp");
+    let scratch = x.d.path().join("tmp");
     let mut other = std::process::Command::new("/bin/sh")
         .args([
             "-c",
-            // Once our git runs (its trace is there): take the lock, hold it.
-            r#"until ls "$1" | grep -q fetch-trace; do sleep 0.01; done; : >"$2"; exec sleep 60"#,
+            // Once our git is about to run (its log is there): take the lock, hold it.
+            r#"until ls "$1" | grep -q fetch-log; do sleep 0.01; done; : >"$2"; exec sleep 60"#,
             "sh",
         ])
-        .args([&trace, &lock])
+        .args([&scratch, &lock])
         .spawn()
         .unwrap();
     let e =
@@ -456,7 +580,7 @@ fn locks_of_refs_with_odd_names_are_removed() {
         &refs,
         r#"find "$M/refs" -name '*.lock' | grep -q . || rm "$H/reached""#,
     );
-    assert_eq!(x.stop.left(), Vec::<String>::new());
+    assert_eq!(x.stop.left().is_empty(), x.stop.named());
     drop(l);
     x.next_run(&refs);
 }
@@ -493,7 +617,7 @@ fn the_trace_says_whether_git_came_to_its_refs() {
     }
 }
 
-/// No trace is left behind, and what is reported names no ref.
+/// No trace is left behind.
 #[test]
 fn a_killed_fetch_leaves_no_scratch_file() {
     let x = Fix::new();

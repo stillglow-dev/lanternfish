@@ -659,6 +659,14 @@ pub enum GitEnd {
     NotEnded,
 }
 
+/// The end of one git process: how, and which.
+#[derive(Debug, Clone, Copy)]
+pub struct Ended {
+    pub how: GitEnd,
+    /// Its process id.
+    pub pid: u32,
+}
+
 /// A running git.
 struct Git {
     child: std::process::Child,
@@ -723,15 +731,19 @@ impl Git {
     /// reaped. While a helper is left in its group no new process gets its
     /// number; with none left the signal finds no group. (The number would
     /// have to be given out again in the moment since the reaping.)
-    fn end(mut self) -> GitEnd {
+    fn end(mut self) -> Ended {
         use std::os::unix::process::ExitStatusExt;
+        let pid = self.child.id();
         let Some(mut alive) = self.alive else {
             let _ = self.child.kill();
             let _ = self.child.wait();
-            return GitEnd::NotEnded;
+            return Ended {
+                how: GitEnd::NotEnded,
+                pid,
+            };
         };
         // A pid of 0 or 1, or one outside pid_t, is never signalled.
-        if let Ok(pgid) = libc::pid_t::try_from(self.child.id())
+        if let Ok(pgid) = libc::pid_t::try_from(pid)
             && pgid > 1
         {
             // kill(2) on the group: no `kill` binary looked up on PATH (TM-G9).
@@ -751,7 +763,10 @@ impl Git {
             });
         };
         let _ = std::thread::Builder::new().spawn(wait);
-        rx.recv_timeout(KILL_WAIT).unwrap_or(GitEnd::NotEnded)
+        Ended {
+            how: rx.recv_timeout(KILL_WAIT).unwrap_or(GitEnd::NotEnded),
+            pid,
+        }
     }
 }
 
@@ -764,7 +779,7 @@ fn watch_fetch(
     opts: &MirrorOptions,
     log: Option<&Path>,
     limits: Limits,
-) -> Result<(Fetch, GitEnd)> {
+) -> Result<(Fetch, Ended)> {
     let objects = dir.join("objects");
     let start = std::time::Instant::now();
     let mut last_size = dir_size(&objects);
@@ -772,7 +787,11 @@ fn watch_fetch(
     loop {
         if let Some(status) = git.child.try_wait()? {
             if status.success() {
-                return Ok((Fetch::Done, GitEnd::Exited));
+                let ended = Ended {
+                    how: GitEnd::Exited,
+                    pid: git.child.id(),
+                };
+                return Ok((Fetch::Done, ended));
             }
             // Git never exits so: it is the shell of [`Git::lead`], which
             // could not start it. Its text ("not found") is not git's.
@@ -833,7 +852,7 @@ pub enum RefFetchOutcome {
 /// passes `GIT_CONFIG_COUNT` credentials there, never in argv or a URL).
 /// Used by `lanternfish-scm` so both lanes share one fetch path.
 ///
-/// Nothing a killed git leaves is removed here: the [`GitEnd`] says whether
+/// Nothing a killed git leaves is removed here: [`Ended`] says whether
 /// the caller, who holds the mirror's lease, may.
 pub fn fetch_refs(
     dir: &Path,
@@ -843,7 +862,7 @@ pub fn fetch_refs(
     opts: &MirrorOptions,
     env: &[(String, String)],
     log: &Path,
-) -> Result<(RefFetchOutcome, GitEnd)> {
+) -> Result<(RefFetchOutcome, Ended)> {
     for r in refspecs {
         let explicit = r
             .strip_prefix('+')
@@ -1344,10 +1363,10 @@ pub fn write_commit_graph(
             RefFetchOutcome::Failed(format!("{reason} {text}"))
         }
     };
-    if end != GitEnd::NotEnded && leased() {
+    if end.how != GitEnd::NotEnded && leased() {
         // A git that failed by itself removed its own lock: one that is here
         // is another's, whatever its age, and then nothing is removed.
-        let left_over = if end == GitEnd::Killed {
+        let left_over = if end.how == GitEnd::Killed {
             Duration::ZERO
         } else {
             Duration::MAX
@@ -1528,7 +1547,7 @@ mod tests {
         let git = led(d.path(), "2");
         let mut other = Command::new("sleep").arg("60").spawn().unwrap();
         let pid = git.child.id();
-        assert_eq!(git.end(), GitEnd::Killed);
+        assert_eq!(git.end().how, GitEnd::Killed);
         assert!(d.path().join("late").exists());
         assert!(!there(pid), "git was not reaped");
         other.kill().unwrap();
@@ -1542,7 +1561,7 @@ mod tests {
         let git = led(d.path(), "60");
         let pid = git.child.id();
         let ended = git.end();
-        assert_eq!(ended, GitEnd::NotEnded);
+        assert_eq!(ended.how, GitEnd::NotEnded);
         assert!(!there(pid), "git was not reaped");
     }
 
