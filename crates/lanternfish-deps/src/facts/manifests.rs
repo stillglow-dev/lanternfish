@@ -795,6 +795,8 @@ mod tests {
             ),
             ("setup.py", setup("name='a', extras_require=EXTRAS"), true),
             ("setup.py", setup("name='a', **kw"), true),
+            ("setup.py", setup("name='a', tests_require=T"), true),
+            ("setup.py", setup("name='a', setup_requires=S"), true),
             ("setup.py", "main()\n".into(), true),
             ("setup.py", setup("name='a', version=read('v')"), false),
             (
@@ -826,6 +828,16 @@ mod tests {
                 "pyproject.toml",
                 "[project]\nname = 'a'\ndynamic = ['version']\n".into(),
                 false,
+            ),
+            (
+                "pyproject.toml",
+                "[project]\nname = 'a'\ndependencies = ['x', 5]\n".into(),
+                true,
+            ),
+            (
+                "requirements.txt",
+                "-e git+https://h.invalid/x.git\n".into(),
+                true,
             ),
             ("requirements.txt", "-r common.txt\n".into(), true),
             ("requirements.txt", "-r ../common.txt\n".into(), true),
@@ -865,6 +877,11 @@ mod tests {
                 "a.csproj",
                 csproj("<Import Project=\"$(MSBUILDTOOLSPATH)/Microsoft.CSharp.targets\"/>"),
                 false,
+            ),
+            (
+                "a.csproj",
+                csproj("<Import Project=\"$(Root)/deps.props\" Condition=\"'$(Y)' == '1'\"/>"),
+                true,
             ),
             ("go.work", "go 1.21\nuse ./gone\n".into(), true),
             ("build.gradle", "apply from: 'gone.gradle'\n".into(), true),

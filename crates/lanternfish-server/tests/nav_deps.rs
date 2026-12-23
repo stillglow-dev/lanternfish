@@ -447,6 +447,150 @@ fn a_scope_that_may_lack_a_repository_says_so() {
     assert!(r.is_empty(), "{r:?}");
 }
 
+/// Repositories of which one file each is not read as it should be.
+fn gap_specs() -> Vec<RepoSpec> {
+    const BROKEN_POM: &str = "<project>\n";
+    const BROKEN_NPM: &str = "{\n";
+    let whole = |a: &str| ("pom.xml", pom("org.k", a, &[]));
+    let one = |id: &'static str, mut files: Vec<(&'static str, String)>| -> RepoSpec {
+        files.push(("src/A.java", "class A { void render() {} }\n".into()));
+        (id, "main", vec![("main", files)])
+    };
+    let orphan = "<project><parent><groupId>org.up</groupId><artifactId>up</artifactId><version>1</version><relativePath/></parent><artifactId>orphan</artifactId></project>";
+    vec![
+        one("g/lib", vec![whole("lib")]),
+        one("g/broken", vec![("pom.xml", BROKEN_POM.into())]),
+        one(
+            "g/broken-test",
+            vec![whole("bt"), ("tests/a/pom.xml", BROKEN_POM.into())],
+        ),
+        one("g/broken-npm", vec![("package.json", BROKEN_NPM.into())]),
+        one("g/orphan", vec![("pom.xml", orphan.into())]),
+        one(
+            "g/uses",
+            vec![("pom.xml", pom("org.k", "uses", &[("org.ext", "outside")]))],
+        ),
+        one(
+            "g/lib-broken",
+            vec![whole("lb"), ("web/package.json", BROKEN_NPM.into())],
+        ),
+        one(
+            "g/lib-broken-test",
+            vec![whole("lbt"), ("tests/a/package.json", BROKEN_NPM.into())],
+        ),
+        one(
+            "g/lib-unnamed",
+            vec![
+                whole("lu"),
+                (
+                    "setup.py",
+                    "from setuptools import setup\nsetup(name=NAME)\n".into(),
+                ),
+            ],
+        ),
+    ]
+}
+
+/// Each reason a scope may be short has its entry: of the repository's own
+/// files, of those of the others that may depend on it, and of a parent.
+#[test]
+fn each_reason_for_a_short_scope_is_given() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = make_corpus(&dir.path().join("mirrors"), "navgaps", gap_specs());
+    let all = side(&m, &dir.path().join("all"));
+    let mut wrong = Vec::new();
+    for (scope, repo, other, want) in [
+        ("dependents", "g/lib", None, None),
+        (
+            "dependents",
+            "g/lib",
+            Some("g/broken"),
+            Some(("manifest_not_read", "g/broken@main:pom.xml")),
+        ),
+        (
+            "dependents",
+            "g/lib",
+            Some("g/broken-test"),
+            Some(("manifest_not_read", "g/broken-test@main:tests/a/pom.xml")),
+        ),
+        // It publishes no npm package.
+        ("dependents", "g/lib", Some("g/broken-npm"), None),
+        (
+            "dependents",
+            "g/lib",
+            Some("g/orphan"),
+            Some(("parent_not_read", "g/orphan@main:pom.xml (org.up:up:1)")),
+        ),
+        // What it publishes may be more than is known.
+        (
+            "dependents",
+            "g/lib-broken",
+            None,
+            Some(("manifest_not_read", "g/lib-broken@main:web/package.json")),
+        ),
+        (
+            "dependents",
+            "g/lib-broken-test",
+            None,
+            Some((
+                "manifest_not_read",
+                "g/lib-broken-test@main:tests/a/package.json",
+            )),
+        ),
+        (
+            "dependents",
+            "g/lib-unnamed",
+            None,
+            Some(("computed_name", "g/lib-unnamed@main:setup.py")),
+        ),
+        ("deps_of_repo", "g/lib", Some("g/broken"), None),
+        (
+            "deps_of_repo",
+            "g/lib-broken",
+            None,
+            Some(("manifest_not_read", "g/lib-broken@main:web/package.json")),
+        ),
+        (
+            "deps_of_repo",
+            "g/lib-broken-test",
+            None,
+            Some((
+                "manifest_not_read",
+                "g/lib-broken-test@main:tests/a/package.json",
+            )),
+        ),
+        (
+            "deps_of_repo",
+            "g/orphan",
+            None,
+            Some(("parent_not_read", "g/orphan@main:pom.xml (org.up:up:1)")),
+        ),
+        ("deps_of_repo", "g/uses", None, None),
+        ("deps_of_repo", "g/uses", Some("g/broken-npm"), None),
+        (
+            "deps_of_repo",
+            "g/uses",
+            Some("g/broken"),
+            Some(("publisher_not_read", "g/broken@main:pom.xml")),
+        ),
+    ] {
+        let rules: Vec<&str> = std::iter::once(repo).chain(other).collect();
+        let at = ManualClock::fixed().now();
+        let vis = RefSetVisibility::from_rules([("bob", rules.as_slice())], at).unwrap();
+        let c = core(&all, Arc::new(vis), Arm::Full);
+        let args = json!({"symbol": "render", "scope": scope, "repo": repo});
+        let (reasons, hint) = said(&answer(&c, "bob", "lf_nav_references", &args));
+        let ok = match want {
+            Some((reason, file)) => reasons == [reason] && hint.ends_with(&format!(": {file}")),
+            None => reasons.is_empty(),
+        };
+        if !ok {
+            wrong.push(format!("{scope} {rules:?}: {reasons:?} {hint}"));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
 /// A graph of an older version lacks notes, so a scope from it may lack a
 /// repository.
 #[test]
