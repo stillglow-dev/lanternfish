@@ -4850,6 +4850,71 @@ fn a_configuration_of_the_script_is_known_by_its_name() {
     }
 }
 
+/// A row is made with the value that a variable has, so one whose value can
+/// be another at that place is noted, when the name of the package hangs on
+/// it.
+#[test]
+fn a_package_named_by_a_variable_that_changes_is_noted() {
+    let run = |before: &str, api: &str| {
+        let s = format!("{before}\ndependencies {{\n    {api}\n}}\n");
+        noted("build.gradle", &s, &[])
+    };
+    let name = "api \"g:$n:1\"";
+    for s in [
+        "def n = 'a'\nn = 'b'",
+        "def n = 'a'; n = 'b'",
+        "def n = 'a'\nn += 'b'",
+        "def n = 'a'\nif (x) { n = 'b' }",
+        "def n = 'a'\next.n = 'b'",
+        "def n = 'a'\nn = f('a')",
+        "def n = 'a'\nn = 'a' + x",
+        "def n = 'a'\nn.x = 'b'",
+        "def n = 'a'\ndef (m, n) = ['a', 'b']",
+        "def n = 'a'\nxs.each { n -> y }",
+        "def n = 'a'\nxs.each { m, n -> y }",
+        "def n = 'a'\nfor (n in xs) { y }",
+        "def n = 'a'\ndef f(n) { y }",
+        "def n = 'a'\nString f(m, n) { y }",
+        "def n = 'a'\nif (x) { catch (n) { } }",
+    ] {
+        assert!(run(s, name), "{s}");
+    }
+    for s in [
+        "def n = 'a'",
+        "def n = 'a'\nn = 'a'",
+        "def n = 'a'; def m = 'b'; m = 'c'",
+        "if (x) { def n = 'a' }",
+        "def n = 'a'\nif (n == 'b') { }",
+        "def n = 'a'\nif (n != 'b' || n <= 'c') { }",
+        "def n = 'a'\nxs.each { m -> f(n) }",
+        "def n = 'a'\nxs.each { f(n) - y }",
+        "def n = 'a'\nString f(m) { n }",
+        "def n = 'a'\nString f = g(n) + 'x'",
+        "def n = 'a'\nfor (m in [n]) { y }",
+        "def n = 'a'\nf(n) { y }",
+    ] {
+        assert!(!run(s, name), "{s}");
+    }
+    let changes = "def n = 'a'\nn = 'b'";
+    for (api, want) in [
+        ("api \"g:${n}:1\"", true),
+        ("api \"g:${n.trim()}:1\"", true),
+        ("api \"g:$n-x:1\"", true),
+        ("api \"$n:a:1\"", true),
+        ("api group: 'g', name: n, version: '1'", true),
+        ("api(group: n, name: 'a')", true),
+        ("api(group = n, name = 'a')", true),
+        ("api group: 'g', name: \"$n\"", true),
+        ("api group: 'g', name: 'a', version: n", false),
+        ("api group: 'g', name: 'a', version: \"$n\"", false),
+        ("api \"g:a:$n\"", false),
+        ("api 'g:a:1'", false),
+        ("api \"g:$m_n:1\"", false),
+    ] {
+        assert_eq!(run(changes, api), want, "{api}");
+    }
+}
+
 /// An `import` ends at a `;`.
 #[test]
 fn code_after_an_import_on_its_line_is_read() {
