@@ -4473,6 +4473,11 @@ fn a_block_is_silent_only_on_what_is_understood() {
         "helper.get(delegate)",
         "helper.get(x, this)",
         "x['a'] = libs.left",
+        "println(dependency('g:a:1'))",
+        "addsLeft; api 'g:a:1'",
+        "x.addsLeft; api 'g:a:1'",
+        "xs.findAll { addsLeft }",
+        "xs.findAll { true }.each { addsLeft }",
         "(a, b) = libs.left",
         "xs.each(addIt)",
         "xs.each addIt",
@@ -4491,6 +4496,11 @@ fn a_block_is_silent_only_on_what_is_understood() {
         &own("files", "files(libs.left)"),
         &[]
     ));
+    assert!(noted(
+        "build.gradle",
+        &own("file", "def v = file(libs.left)"),
+        &[]
+    ));
     let version = own("ver", "api \"g:a:${ver('a')}\"");
     assert!(!noted("build.gradle", &version, &[]));
     let package = own("ver", "api \"g:a:${ver('g:b')}\"");
@@ -4506,6 +4516,8 @@ fn a_block_is_silent_only_on_what_is_understood() {
         "def t = String::trim",
         "def c = Foo::class",
         "for (x in y) { break }",
+        "xs.findAll { it }",
+        "def x = 1\n    x\n        .toString()",
         "xs.each({ api it })",
         "xs.each() { api it }",
         "logger?.info('x')",
