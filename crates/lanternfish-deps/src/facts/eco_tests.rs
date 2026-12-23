@@ -919,7 +919,7 @@ fn an_alias_of_a_member_is_rewritten_like_the_member() {
             ("m/package.json", r#"{"name": "left", "version": "1.4.2"}"#),
         ]);
         let f = fact(&all, "u/package.json", "left", 0);
-        (value(f, Slot::Declared), value(f, Slot::Build))
+        [Slot::Declared, Slot::Build, Slot::Consumer].map(|s| value(f, s))
     };
     for range in ["*", "^", "~", "^1.0.0"] {
         assert_eq!(
@@ -927,5 +927,43 @@ fn an_alias_of_a_member_is_rewritten_like_the_member() {
             version(&format!(r#""left": "workspace:{range}""#)),
             "{range}"
         );
+    }
+}
+
+/// `npm:^1.0.0` is a range of the package itself, in a manifest and in a
+/// catalog.
+#[test]
+fn a_range_after_npm_is_the_version() {
+    let (all, _) = facts_of(&[
+        (
+            "package.json",
+            r#"{"name": "a", "dependencies": {"left": "npm:^1.0.0", "right": "catalog:"}}"#,
+        ),
+        ("pnpm-workspace.yaml", "catalog:\n  right: npm:1.2.3\n"),
+    ]);
+    let of = |name| value(fact(&all, "package.json", name, 0), Slot::Declared);
+    assert_eq!(of("left"), (Some("^1.0.0".into()), ValueKind::Range));
+    assert_eq!(of("right"), (Some("1.2.3".into()), ValueKind::Exact));
+}
+
+/// An override in `pnpm-workspace.yaml` is told like one in `package.json`,
+/// by the package that its key names.
+#[test]
+fn an_override_of_a_pnpm_workspace_is_told() {
+    for (key, told) in [
+        ("left", true),
+        ("left@>1", true),
+        ("left@>=1 <3", true),
+        ("up@1>left@1", true),
+        ("left>other", false),
+    ] {
+        let yaml = format!("overrides:\n  '{key}': 2.0.0\n");
+        let json = format!(r#""pnpm": {{"overrides": {{"{key}": "2.0.0"}}}}, "#);
+        for (extra, yaml) in [("", yaml.as_str()), (json.as_str(), "packages: []\n")] {
+            let root = format!(r#"{{"name": "a", {extra}"dependencies": {{"left": "^1.0.0"}}}}"#);
+            let (all, _) = facts_of(&[("package.json", &root), ("pnpm-workspace.yaml", yaml)]);
+            let f = fact(&all, "package.json", "left", 0);
+            assert_eq!(has_note(f, "override "), told, "{key} {extra}");
+        }
     }
 }

@@ -202,6 +202,30 @@ const CSPROJ_BROKEN: &str = "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <ItemGroup>\
 const UV_ROOT: &str = "[project]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"left>=1\", \"member\"]\n\n[tool.uv.sources]\nmember = { workspace = true }\n\n[tool.uv.workspace]\nmembers = [\"member\"]\n";
 const UV_MEMBER: &str =
     "[project]\nname = \"member\"\nversion = \"0.1.0\"\ndependencies = [\"left>=1\"]\n";
+/// The uv.lock of [`UV_MEMBER`] alone.
+const UV_LOCK_MEMBER: &str = r#"version = 1
+
+[[package]]
+name = "deep"
+version = "4.17.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "left"
+version = "1.0.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "deep" },
+]
+
+[[package]]
+name = "member"
+version = "0.1.0"
+source = { editable = "." }
+dependencies = [
+    { name = "left" },
+]
+"#;
 const UV_LOCK_WORKSPACE: &str = r#"version = 1
 
 [[package]]
@@ -1265,6 +1289,74 @@ const CASES: &[(&str, &str, Files, Want)] = &[
         ],
         Partial(1),
     ),
+    // Another project of the repository is no package that a lockfile lists,
+    // and a package that it does not list is none of the projects.
+    (
+        "p/poetry-project",
+        "pypi:deep",
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"app\"\ndependencies = [\"left>=1\", \"member\"]\n",
+            ),
+            ("poetry.lock", POETRY_LOCK),
+            ("other/pyproject.toml", "[project]\nname = \"member\"\n"),
+        ],
+        Read,
+    ),
+    (
+        "p/poetry-no-project",
+        "pypi:deep",
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"app\"\ndependencies = [\"left>=1\", \"tool\"]\n",
+            ),
+            ("poetry.lock", POETRY_LOCK),
+            ("other/pyproject.toml", "[project]\nname = \"member\"\n"),
+        ],
+        Partial(1),
+    ),
+    // Only a uv.lock in a folder above can be the one of a workspace: not a
+    // poetry.lock, and not one beside another project.
+    (
+        "p/below-poetry",
+        "pypi:deep",
+        &[
+            ("pyproject.toml", PYPROJECT),
+            ("poetry.lock", POETRY_LOCK),
+            ("member/pyproject.toml", UV_MEMBER),
+        ],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
+    // A member with a lockfile of its own.
+    (
+        "p/uv-own-lock",
+        "pypi:deep",
+        &[
+            ("pyproject.toml", PYPROJECT),
+            ("uv.lock", UV_LOCK),
+            ("member/pyproject.toml", UV_MEMBER),
+            ("member/uv.lock", UV_LOCK_MEMBER),
+        ],
+        Read,
+    ),
+    (
+        "p/uv-lock-beside",
+        "pypi:deep",
+        &[
+            ("a/pyproject.toml", PYPROJECT),
+            ("a/uv.lock", UV_LOCK),
+            ("b/pyproject.toml", UV_MEMBER),
+        ],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
     (
         "p/nuget-uncovered",
         "nuget:deep",
@@ -1946,6 +2038,11 @@ cases! {
     a_uv_lock_without_a_declared_package_is_disclosed: "p/uv-uncovered",
     a_poetry_lock_without_a_declared_package_is_disclosed: "p/poetry-uncovered",
     a_uv_workspace_member_is_disclosed_and_its_root_is_not: "p/uv-workspace",
+    a_poetry_lock_covers_a_project_of_the_repository: "p/poetry-project",
+    a_poetry_lock_does_not_cover_a_package_that_is_no_project: "p/poetry-no-project",
+    a_project_below_a_poetry_lock_has_no_lockfile: "p/below-poetry",
+    a_member_with_its_own_uv_lock_is_read_in_full: "p/uv-own-lock",
+    a_project_beside_a_uv_lock_has_no_lockfile: "p/uv-lock-beside",
     a_nuget_lock_without_a_declared_package_is_disclosed: "p/nuget-uncovered",
     a_nuget_lock_covers_a_project_reference: "p/nuget-projects",
     a_nuget_lock_covers_a_project_reference_elsewhere: "p/nuget-project-elsewhere",

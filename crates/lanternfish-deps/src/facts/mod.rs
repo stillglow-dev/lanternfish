@@ -64,12 +64,16 @@ use crate::version::Version;
 /// that is not read and a project whose published name is computed. 9: the
 /// catalogs of yarn and bun are read, an alias in a catalog and
 /// `workspace:other@range` are rows of the real package, and so are the
-/// requirements of a setup.cfg for pbr. 10: a value of a Gradle property is
-/// looked up in the order that Gradle has and is certain only when every
-/// place that can set it is known; a `version { ... }` block is read; a value
-/// of a POM that a profile, another version of a parent or a second entry can
-/// change is not certain, and a BOM is read with its own properties.
-pub const RESOLVER_VERSION: &str = "10";
+/// requirements of a setup.cfg for pbr. 10: an entry of a catalog, an
+/// override or an extension is only certain in a form that is understood
+/// completely, the overrides of a `pnpm-workspace.yaml` are read, and
+/// MSBuild conditions are decided for imports, properties and items alike.
+/// 11: a value of a Gradle property is looked up in the order that Gradle
+/// has and is certain only when every place that can set it is known; a
+/// `version { ... }` block is read; a value of a POM that a profile,
+/// another version of a parent or a second entry can change is not certain,
+/// and a BOM is read with its own properties.
+pub const RESOLVER_VERSION: &str = "11";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;

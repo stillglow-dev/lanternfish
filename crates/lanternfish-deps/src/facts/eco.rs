@@ -221,6 +221,7 @@ pub fn wants(path: &str) -> bool {
             | "go.work"
             | "go.sum"
             | "package.json"
+            | "pnpm-workspace.yaml"
             | "Cargo.toml"
             | "packages.lock.json"
             | "package-lock.json"
@@ -353,6 +354,7 @@ impl EcoInput {
                         .push(read_gomod(f, text, sums.get(dirname(&f.path)).copied()));
                 }
                 "package.json" => read_npm_overrides(&mut out.npm_overrides, f, text),
+                "pnpm-workspace.yaml" => read_pnpm_overrides(&mut out.npm_overrides, f, text),
                 "Cargo.toml" => {
                     read_cargo_patches(&mut out.cargo_patches, f, text);
                     if let Ok(t) = crate::gomod_cargo::toml::parse(text, 64) {
@@ -908,6 +910,22 @@ fn read_npm_overrides(out: &mut Vec<NpmOverride>, f: &SourceFile, text: &str) {
     }
 }
 
+/// The `overrides` of a `pnpm-workspace.yaml`.
+fn read_pnpm_overrides(out: &mut Vec<NpmOverride>, f: &SourceFile, text: &str) {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let all = crate::js::workspace_overrides(text, crate::parser::Limits::DEFAULT.max_nesting);
+    for (key, spec, line) in all.into_iter().take(4096) {
+        out.push(NpmOverride {
+            path: f.path.clone(),
+            blob_oid: f.blob_oid.clone(),
+            field: "overrides".to_string(),
+            name: norm_npm(override_target(&key)),
+            spec,
+            line: line.unwrap_or(0),
+        });
+    }
+}
+
 fn walk_override(
     out: &mut Vec<NpmOverride>,
     f: &SourceFile,
@@ -956,7 +974,10 @@ fn walk_override(
 /// The package an override selector targets: the last name of `a>b`
 /// (pnpm), `**/b` / `a/b` / `a/@s/b` (yarn), `b@1` (npm, pnpm).
 pub(crate) fn override_target(k: &str) -> &str {
-    let tail = k.rsplit('>').next().unwrap_or(k);
+    // A `>` after ` `, `|`, `@` or at the start is of a range: `b@>1`.
+    let b = k.as_bytes();
+    let nests = |i: &usize| b[*i] == b'>' && *i > 0 && !matches!(b[i - 1], b' ' | b'|' | b'@');
+    let tail = (0..b.len()).rfind(nests).map_or(k, |i| &k[i + 1..]);
     let tail = tail.trim_start_matches("**/");
     let segs: Vec<&str> = tail.split('/').collect();
     let last = match segs.as_slice() {
@@ -1165,6 +1186,8 @@ fn is_plain_version(s: &str) -> bool {
 /// The spec of an npm declaration with an `npm:` alias removed.
 fn npm_spec(raw: &str) -> &str {
     match raw.strip_prefix("npm:") {
+        // `npm:^1.0.0` is a range of the package itself.
+        Some(r) if crate::js::is_semver_range(r) => r,
         Some(r) => {
             let start = usize::from(r.starts_with('@'));
             match r[start..].find('@') {
