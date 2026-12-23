@@ -3759,6 +3759,26 @@ fn read_commit_cut_message_and_identity_are_marked() {
     let t = &ok(&paged)["truncation_reason"];
     assert_eq!(t["kind"], json!("k_limit"), "{paged:.400}");
     assert_eq!(t["also"], json!(["cap"]), "{paged:.400}");
+    // Error mode refuses every page of it: a cursor continues the changes,
+    // never the message.
+    let next = ok(&paged)["results"]["cursor"].as_str().unwrap();
+    for extra in [json!({"k": 1}), json!({"k": 1, "cursor": next}), json!({})] {
+        let mut a = json!({"repo": "fixtures/long", "commit": commit, "on_incomplete": "error"});
+        for (k, x) in extra.as_object().unwrap() {
+            a[k] = x.clone();
+        }
+        let v = call(&core, "bob", "read_commit", &a);
+        assert_eq!(err_code(&v), "incomplete", "{extra}: {v:.400}");
+        let e = &v["err"]["error"];
+        assert!(
+            e["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("incomplete: cap;"),
+            "{e}"
+        );
+        assert!(e["hint"].as_str().unwrap().contains("message"), "{e}");
+    }
     assert_eq!(r["author"]["cut"], json!(true));
     assert!(r["author"]["name"].as_str().unwrap().len() < long_name.len());
     assert!(r["committer"].get("cut").is_none());

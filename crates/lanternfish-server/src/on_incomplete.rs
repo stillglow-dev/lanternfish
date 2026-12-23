@@ -15,7 +15,8 @@
 //!   `finish_skipped`), entries first whatever `complete` says (deny by
 //!   default). A page is not a shortfall: the caller's own limit
 //!   (`k_limit`, `repo_cap`) or a `cap` cut that carries its continuation;
-//!   anything else that makes the answer short is. The
+//!   anything else that makes the answer short is, a commit message that
+//!   `read_commit` cut included: its cursor continues the changes. The
 //!   refusal carries the envelope's own `complete`, `truncation_reason`
 //!   kind, `skipped[]` and `index_lag_s` (D41's `Lanternfish` block) and
 //!   nothing else: no row, count, snapshot or cursor.
@@ -175,6 +176,12 @@ fn has_continuation(env: &Value) -> bool {
         || env["results"]["next_offset"].is_u64()
 }
 
+/// Did `read_commit` cut the commit's message (`results.message_cut`)? A
+/// `cap` that no cursor continues, whatever ended the page's changes.
+fn message_cut(env: &Value) -> bool {
+    env["results"]["message_cut"] == true
+}
+
 /// What a history search page (R130) says about its own `budget` entries:
 /// the repositories the page's cursor continues. Never serialized; the
 /// envelope is unchanged.
@@ -261,7 +268,7 @@ pub fn check_page(env: &Value, cont: Option<&Continuation>) -> Result<(), ToolEr
     // continue from, or (R130) a history page's budget stop whose cursor
     // continues its unwalked repositories. Every cut named must be one.
     let boundary = |c: &str| match c {
-        "cap" => has_continuation(env),
+        "cap" => has_continuation(env) && !message_cut(env),
         "budget" => cont.is_some(),
         c => PAGE_LIMITS.contains(&c),
     };
@@ -285,6 +292,10 @@ pub fn check_page(env: &Value, cont: Option<&Continuation>) -> Result<(), ToolEr
         .find(|r| ABSENCE_SHORTFALL_REASONS.contains(r));
     let what = cut.or(first_shortfall).or(absence).unwrap_or("incomplete");
     let hint = match what {
+        "cap" if message_cut(env) => {
+            "the commit message is over its size limit and no page serves the rest: pass \
+             on_incomplete: \"disclose\" for the partial answer"
+        }
         "budget" => {
             "narrow the query or the scope (repos, path, refs), or pass on_incomplete: \
              \"disclose\" for the partial answer"
@@ -652,6 +663,25 @@ mod tests {
                 }
                 (r, _) => panic!("{v}: {r:?}"),
             }
+        }
+    }
+
+    /// A commit message cut at its size limit is continued by no cursor:
+    /// the page is refused whatever ended its changes.
+    #[test]
+    fn a_cut_message_is_never_a_page() {
+        for (kind, also) in [("k_limit", json!(["cap"])), ("cap", Value::Null)] {
+            let mut v = env(false, Some(kind), &[]);
+            if !also.is_null() {
+                v["truncation_reason"]["also"] = also;
+            }
+            v["results"] = json!({"cursor": "lfc1.x", "changes": []});
+            assert!(check(&v).is_ok(), "{v}");
+            v["results"]["message_cut"] = json!(true);
+            let e = check(&v).unwrap_err();
+            let d = e.detail.as_deref().unwrap();
+            assert!(d.starts_with("incomplete: cap;"), "{d}");
+            assert!(e.hint.as_deref().unwrap().contains("message"), "{e:?}");
         }
     }
 
