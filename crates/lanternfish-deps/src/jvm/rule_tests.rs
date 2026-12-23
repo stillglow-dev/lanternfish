@@ -1741,6 +1741,7 @@ fn a_use_says_whose_value_it_is() {
             "1",
         ),
         ("\"org.ex:left:$sv\"", "2"),
+        ("\"org.ex:left:$sv.1a\"", "2.1a"),
         ("\"org.ex:left:${project.sv}\"", "2"),
         ("\"org.ex:left:${this.sv}\"", "2"),
         ("\"org.ex:left:${ext.sv}\"", "2"),
@@ -2185,6 +2186,11 @@ fn a_kotlin_value_is_that_of_its_delegate() {
             "$sv",
             Some("2"),
         ),
+        (
+            "val sv: kotlin.String = \"1\"\nrun { val sv: kotlin.String = \"2\" }\n",
+            "$sv",
+            None,
+        ),
         ("extra[k] = \"2\"\n", "${property(\"sv\")}", None),
         (
             "extra.apply { set(\"sv\", \"2\") }\n",
@@ -2310,6 +2316,7 @@ fn a_project_that_is_kept_is_noted() {
     }
     for s in [
         "x(project(':svc').configurations.api)",
+        "x(rootProject.project(':svc').configurations.api)",
         "classpath = project(':svc').configurations.api",
         "x.classpath = project(':svc').configurations.api",
         "def c = project(':svc').configurations.api.files",
@@ -2539,4 +2546,26 @@ fn rows_of_other_blocks_have_their_scope() {
     assert_eq!(of("org.ex:bom"), [Scope::Import]);
     assert!(!of("org.ex:protoc").contains(&Scope::Test));
     assert_eq!(of("org.left:org.left.gradle.plugin").len(), 2);
+}
+
+/// A script that the root applies publishes the projects as the root does.
+#[test]
+fn a_script_that_the_root_applies_can_publish() {
+    let run = |root: &str| {
+        let files = [
+            ("settings.gradle", "include 'svc', 'other'\n"),
+            ("gradle.properties", "GROUP=org.ex\n"),
+            ("build.gradle", root),
+            ("pub.gradle", "publishing { }\n"),
+            ("svc/build.gradle", ""),
+            ("other/build.gradle", "plugins { id 'maven-publish' }\n"),
+        ]
+        .map(|(p, t)| (p.to_string(), t.to_string()));
+        let out = parse_all(&files, &[]);
+        let names = out.publications.iter().map(|p| p.coordinate.name.clone());
+        names.collect::<Vec<_>>()
+    };
+    assert_eq!(run(""), ["org.ex:other"]);
+    let both = run("apply from: \"$rootDir/pub.gradle\"\n");
+    assert!(both.contains(&"org.ex:svc".to_string()), "{both:?}");
 }
