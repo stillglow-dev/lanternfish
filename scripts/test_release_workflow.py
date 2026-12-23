@@ -355,7 +355,7 @@ echo "lfrg %s"
   test) hang test; fail test ;;
   list) if [[ "${2:-}" == --formula ]]; then
           hang list; fail list
-          if [[ "${FAKE_RACE:-}" == 1 ]]; then mkdir -p "$P/Homebrew/Library/Taps/lf-ci/homebrew-local/Formula"; echo theirs > "$P/Homebrew/Library/Taps/lf-ci/homebrew-local/Formula/lfrg.rb"; fi
+          if [[ -n "${FAKE_RACE:-}" ]]; then mkdir -p "$P/Homebrew/Library/Taps/$FAKE_RACE/Formula"; echo theirs > "$P/Homebrew/Library/Taps/$FAKE_RACE/Formula/lfrg.rb"; fi
           n=$(( $(cat "$FAKE/listn" 2>/dev/null || echo 0) + 1 )); echo $n > "$FAKE/listn"
           [[ "${FAKE_FAIL:-}" == list2 && $n == 2 ]] && { echo "fake brew: second list fails" >&2; exit 1; }
         fi
@@ -1008,10 +1008,16 @@ trap '[[ "$BASH_COMMAND" != "$SIG_BEFORE" || "$*" != *"$SIG_ARG"* || -e "$FAKE/s
         # A second run (or anyone) makes the tap after the check: the tap
         # folder is made with a plain mkdir, which refuses, and the other
         # run's tap is not untapped, removed or written to.
-        r = self.local(env={"FAKE_RACE": "1"})
+        r = self.local(env={"FAKE_RACE": "lf-ci/homebrew-local"})
         self.assertNotEqual(r.returncode, 0, self.out(r))
         d = self.tap_dir("lf-ci/local")
         self.assertEqual((d / "Formula" / "lfrg.rb").read_text(), "theirs\n")
+        for c in self.made_calls():
+            self.assertNotRegex(c, r"^brew (untap|uninstall|install)", c)
+
+        r = self.published(env={"FAKE_RACE": "stillglow-dev/homebrew-tap"})
+        self.assertNotEqual(r.returncode, 0, self.out(r))
+        self.assertEqual((self.tap_dir("stillglow-dev/tap") / "Formula" / "lfrg.rb").read_text(), "theirs\n")
         for c in self.made_calls():
             self.assertNotRegex(c, r"^brew (untap|uninstall|install)", c)
 

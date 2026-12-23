@@ -334,8 +334,14 @@ PY
 fi
 
 # --- install, run, test ------------------------------------------------------------------------
+if [[ "$MODE" == published ]]; then
+  # brew install makes the tap. A tap that someone else makes between this
+  # look and brew's own is taken for ours and untapped: brew does not say who
+  # made it. This runs only where the Homebrew is thrown away.
+  [[ ! -e "$TAPDIR" ]] || die "the tap $TAPNAME was made meanwhile by someone else: left alone"
+  TAP_MADE=1
+fi
 INSTALLED=1
-if [[ "$MODE" == published ]]; then TAP_MADE=1; fi  # brew install taps it (it was absent: checked above)
 hb 900 install "$FULL"
 hb 300 list --versions lfrg >"$W/out" || die "brew list --versions failed"
 [[ "$(cat "$W/out")" == lfrg\ * ]] || die "brew does not list lfrg after the install"
