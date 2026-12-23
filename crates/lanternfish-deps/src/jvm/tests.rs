@@ -3324,6 +3324,15 @@ pub(super) fn parse_all(
     })
 }
 
+/// The paths of the files that are noted as not read in full.
+pub(super) fn notes_of(files: &[(String, String)]) -> Vec<String> {
+    let out = parse_all(files, &[]);
+    let open =
+        |d: &&crate::model::Diagnostic| d.message.starts_with(crate::model::not_in_full::PREFIX);
+    let of = out.diagnostics.iter().filter(open);
+    of.map(|d| d.provenance.path.clone()).collect()
+}
+
 /// The notes on files not read in full, as `path#line message`.
 fn open_notes(files: &[(&str, &str)]) -> Vec<String> {
     let files: Vec<(String, String)> = files
@@ -4390,7 +4399,7 @@ fn code_that_may_add_a_dependency_is_noted() {
     assert_eq!(conv("dependencies { api 'g:a:1' }\n"), 0);
     assert_eq!(
         conv("rootProject.subprojects { dependencies { api 'g:a:1' } }\n"),
-        1
+        2
     );
     let case = "dependencies {\n    switch (x) { case 1: api('g:a:1') }\n}\n";
     assert_eq!(conv(case), 1);

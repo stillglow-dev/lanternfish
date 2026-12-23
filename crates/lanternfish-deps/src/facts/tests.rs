@@ -2719,3 +2719,33 @@ fn a_coordinate_with_an_entity_is_not_known() {
         "<groupId>g</groupId><artifactId>b</artifactId><version>&x;</version>"
     ));
 }
+
+/// A scope behind a property is that scope, also the one that imports a
+/// BOM.
+#[test]
+fn maven_a_scope_behind_a_property_is_read() {
+    let app = "<project><groupId>g</groupId><artifactId>app</artifactId><version>1</version>\n\
+         <properties><t>test</t><i>import</i><o>true</o></properties>\n\
+         <dependencyManagement><dependencies><dependency><groupId>g</groupId><artifactId>bom</artifactId>\
+         <version>1</version><type>pom</type><scope>${i}</scope></dependency></dependencies></dependencyManagement>\n\
+         <dependencies>\n\
+         <dependency><groupId>x</groupId><artifactId>left</artifactId><scope>${t}</scope></dependency>\n\
+         <dependency><groupId>x</groupId><artifactId>right</artifactId><version>1</version><optional>${o}</optional></dependency>\n\
+         <dependency><groupId>x</groupId><artifactId>none</artifactId><version>1</version><scope>${no}</scope></dependency>\n\
+         </dependencies></project>";
+    let bom = "<project><groupId>g</groupId><artifactId>bom</artifactId><version>1</version>\n\
+         <dependencyManagement><dependencies><dependency><groupId>x</groupId><artifactId>left</artifactId>\
+         <version>7</version></dependency></dependencies></dependencyManagement></project>";
+    let snaps = maven_snaps(&one_repo(vec![("pom.xml", app), ("bom/pom.xml", bom)]));
+    let m = module_facts(
+        &snaps,
+        &snaps[0].snapshot.repo_id,
+        &snaps[0].snapshot.ref_name,
+        "pom.xml",
+    );
+    let left = fact(&m, "x:left", Role::Direct);
+    assert_eq!(left.scope, Scope::Test);
+    assert_eq!(build(&m, left).value.as_deref(), Some("7"));
+    assert_eq!(fact(&m, "x:right", Role::Direct).scope, Scope::Optional);
+    assert_eq!(fact(&m, "x:none", Role::Direct).scope, Scope::Compile);
+}

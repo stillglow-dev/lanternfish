@@ -647,6 +647,20 @@ mod nested {
         "rootProject.allprojects { p -> p.dependencies.add('api', LEFT_DEP) }",
         "findProject(':svc').dependencies { @ }",
         "x.doFirst(project(':svc')) { dependencies { @ } }",
+        "evaluationDependsOn(':svc').dependencies { @ }",
+        "evaluationDependsOn(':svc').dependencies.add('api', LEFT_DEP)",
+        "def p = evaluationDependsOn(':svc')\np.dependencies { @ }",
+        "project(':svc').configurations.api.dependencies.add(LEFT_DEP)",
+        "project(':svc').configurations['api'].dependencies << LEFT_DEP",
+        "project(':svc').configurations.api.fromDependencyCollector(left)",
+        "project(':svc').configurations { api { shade(LEFT_DEP) } }",
+        "project(':svc').configurations.api.shade LEFT_DEP",
+        "project(':svc').extensions.getByName('dependencies').add('api', LEFT_DEP)",
+        "project(':svc', { dependencies.add('api', LEFT_DEP) })",
+        "rootProject.childProjects['svc'].dependencies { @ }",
+        "rootProject.subprojects.each { it.configurations.api.dependencies.add(LEFT_DEP) }",
+        "rootProject.subprojects.each { it.with { dependencies.add('api', LEFT_DEP) } }",
+        "rootProject.subprojects.each { it.plugins.withId('java') { p -> it.dependencies { @ } } }",
     ];
 
     // The same for Kotlin.
@@ -661,6 +675,66 @@ mod nested {
         "listOf(LEFT_DEP).forEach(::shade)",
         "println(\"${shade(LEFT_DEP)}\")",
         "LEFT_DEP.let { shade(it) }",
+        "this shade LEFT_DEP",
+        "LEFT_DEP shade \"api\"",
+    ];
+
+    /// Statements with a sign that runs code: no value is wanted.
+    const K_SIGNS: &[&str] = &["+LEFT_DEP", "-LEFT_DEP", "!LEFT_DEP", "+\"org.ex:left:1\""];
+
+    /// What is around one of those.
+    const K_AROUND: &[&str] = &[
+        "@",
+        "if (x) { @ }",
+        "if (x) @",
+        "if (x) { } else @",
+        "for (d in listOf(1)) @",
+        "listOf(1).forEach { d -> @ }",
+        "println(1); @",
+        "run { @ }",
+    ];
+
+    /// What the build defines for its scripts, and how one of these uses it
+    /// without a name that is called.
+    const K_DEFINED: &[(&str, &str)] = &[
+        ("operator fun Project.unaryPlus()", "+project"),
+        ("operator fun Project.not()", "!project"),
+        ("operator fun Project.plus(x: Any)", "project + LEFT_DEP"),
+        (
+            "operator fun Project.plusAssign(x: Any)",
+            "project += LEFT_DEP",
+        ),
+        (
+            "operator fun Project.minusAssign(x: Any)",
+            "project -= LEFT_DEP",
+        ),
+        ("operator fun Project.get(x: Any)", "project[LEFT_DEP]"),
+        (
+            "operator fun Project.set(x: Any, y: Any)",
+            "project[LEFT_DEP] = 1",
+        ),
+        ("operator fun Project.invoke(x: Any)", "project(LEFT_DEP)"),
+        (
+            "operator fun Project.contains(x: Any)",
+            "LEFT_DEP in project",
+        ),
+        ("operator fun Project.rangeTo(x: Any)", "project..LEFT_DEP"),
+        ("operator fun Project.component1()", "val (d) = project"),
+        (
+            "operator fun Project.getValue(x: Any, y: Any)",
+            "val d by project",
+        ),
+        ("infix fun Project.shade(x: Any)", "project shade LEFT_DEP"),
+        ("val Project.addsLeft: Unit get()", "addsLeft"),
+        ("val Project.addsLeft get()", "val d = project.addsLeft"),
+        (
+            "var Project.left: String\n    get() = \"\"\n    set(x)",
+            "left = \"1\"",
+        ),
+        (
+            "val addsLeft: Project.() -> Unit =",
+            "project.run(addsLeft)",
+        ),
     ];
     const K_WRAPS: &[&str] = &[
         "@",
@@ -796,7 +870,23 @@ mod nested {
                     ["build.gradle", "other/build.gradle"].map(|at| build(at, &s, false))
                 })
         });
-        own.chain(others).chain(kotlin())
+        // The same by a script that `other` applies, and by a plugin.
+        let through = FOR_OTHERS.iter().flat_map(|f| {
+            let s = f.replace('@', "api 'org.ex:left:1'");
+            [
+                ("other/more.gradle", "apply from: 'more.gradle'\n"),
+                (
+                    "buildSrc/src/main/groovy/more.gradle",
+                    "plugins { id 'more' }\n",
+                ),
+            ]
+            .map(|(path, user)| {
+                let mut files = build("other/build.gradle", user, false);
+                files.push((path.to_string(), s.clone()));
+                files
+            })
+        });
+        own.chain(others).chain(through).chain(kotlin())
     }
 
     fn kotlin() -> impl Iterator<Item = Build> {
@@ -822,7 +912,104 @@ mod nested {
                     ["build.gradle", "other/build.gradle"].map(|at| build(at, &s, true))
                 })
         });
-        own.chain(others)
+        let signs = K_SIGNS.iter().flat_map(|c| {
+            K_AROUND.iter().flat_map(move |a| {
+                let s = a.replace('@', c);
+                K_BLOCKS.iter().map(move |b| b.replace('@', &s))
+            })
+        });
+        let signs = signs.map(|s| build("svc/build.gradle", &s, true));
+        let defined = K_DEFINED.iter().flat_map(|(source, script)| {
+            // In a file without a class.
+            let code = format!("{source} {{ project.dependencies.add(\"api\", LEFT_DEP) }}\n");
+            K_OUTER.iter().map(move |o| {
+                let mut files = build("svc/build.gradle", &o.replace('@', script), true);
+                files.push(("buildSrc/src/main/kotlin/more.kt".into(), code.clone()));
+                files
+            })
+        });
+        own.chain(others).chain(signs).chain(defined)
+    }
+
+    /// How a variable `V` gets the value `@`, in the script that uses it.
+    const SETS: &[&str] = &[
+        "ext.V = '@'",
+        "ext { V = '@' }",
+        "ext['V'] = '@'",
+        "ext.set('V', '@')",
+        "ext { set('V', '@') }",
+        "project.ext.V = '@'",
+        "if (x) { ext.V = '@' }",
+        "if (x) ext.V = '@'",
+        "if (x) { } else { ext.V = '@' }",
+        "xs.each { ext.V = '@' }",
+        "afterEvaluate { ext.V = '@' }",
+        "def b = '@'\next.V = b",
+        "ext.b = '@'\next.V = \"$b\"",
+    ];
+
+    /// The same from the script of another project.
+    const SETS_AWAY: &[&str] = &[
+        "rootProject.ext.V = '@'",
+        "rootProject.ext.set('V', '@')",
+        "rootProject.ext['V'] = '@'",
+        "rootProject.allprojects { ext.V = '@' }",
+        "project(':svc').ext.V = '@'",
+        "project(':svc') { ext.V = '@' }",
+        "evaluationDependsOn(':svc').ext.V = '@'",
+    ];
+
+    /// How the name of the package is made with it.
+    const USES: &[&str] = &[
+        "api \"org.ex:$V:1\"",
+        "api \"org.ex:${V}:1\"",
+        "api group: 'org.ex', name: V",
+        "api(platform(\"org.ex:$V:1\"))",
+        "api \"org.ex:${project.V}:1\"",
+        "api \"org.ex:${rootProject.ext.V}:1\"",
+        "add('api', \"org.ex:$V:1\")",
+    ];
+
+    /// Builds in which the variable has the value `left` after another one,
+    /// from the same script, another or a property: which of them it has
+    /// where it is used is not said by the texts.
+    fn values() -> impl Iterator<Item = Build> {
+        let uses = |k: usize| format!("dependencies {{ {} }}\n", USES[k % USES.len()]);
+        let pairs = SETS.iter().flat_map(|a| SETS.iter().map(move |b| (a, b)));
+        let own = pairs.enumerate().flat_map(move |(k, (a, b))| {
+            let (a, b) = (a.replace('@', "none"), b.replace('@', "left"));
+            let maybe = b.contains("x)") || b.contains("{ ext.V");
+            // Both in one script, that of the root or its own.
+            let both = format!("{a}\n{b}\n");
+            let root = [
+                ("build.gradle", both.clone()),
+                ("svc/build.gradle", uses(k)),
+            ];
+            let svc = [("svc/build.gradle", format!("{both}{}", uses(k)))];
+            // The one that need not run in its own, and the other in the root.
+            let b = format!("{b}\n{}", uses(k));
+            let split = maybe.then(|| vec![("build.gradle", a), ("svc/build.gradle", b)]);
+            [Some(root.to_vec()), Some(svc.to_vec()), split]
+                .into_iter()
+                .flatten()
+        });
+        let away = SETS_AWAY.iter().enumerate().flat_map(move |(k, b)| {
+            ["ext.V = 'none'", "ext { V = 'none' }"].map(|a| {
+                vec![
+                    ("build.gradle", format!("{a}\n")),
+                    ("other/build.gradle", b.replace('@', "left")),
+                    ("svc/build.gradle", uses(k)),
+                ]
+            })
+        });
+        own.chain(away).map(|given| {
+            let mut files = build("", "", false);
+            for (path, text) in given {
+                files.retain(|f| f.0 != path);
+                files.push((path.to_string(), text));
+            }
+            files
+        })
     }
 
     /// Whatever is around a call that declares, the project has the row or a
@@ -831,12 +1018,12 @@ mod nested {
     fn a_call_that_declares_is_read_or_noted_wherever_it_stands() {
         const THREADS: usize = 4;
         let part = |t: usize| {
-            let mine = all().skip(t).step_by(THREADS);
+            let mine = all().chain(values()).skip(t).step_by(THREADS);
             let bad = |f: &Build| !said(f);
             let one = |f: Build| {
-                let texts = f
-                    .into_iter()
-                    .filter(|(p, t)| p.contains("build.gradle") && !t.is_empty());
+                let texts = f.into_iter().filter(|(p, t)| {
+                    (p.contains("build.gradle") || p.contains("more.")) && !t.is_empty()
+                });
                 texts
                     .map(|(p, t)| {
                         format!(

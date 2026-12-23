@@ -30,8 +30,8 @@ pub struct RawDep {
     pub scope: Option<String>,
     /// `type`, verbatim.
     pub kind: Option<String>,
-    /// `<optional>true</optional>`.
-    pub optional: bool,
+    /// `optional`, verbatim.
+    pub optional: Option<String>,
     /// Line of the element.
     pub line: u32,
     /// Declared inside a `<profile>`.
@@ -224,7 +224,7 @@ fn raw_dep(e: &xml::Element, default_group: Option<&str>) -> RawDep {
         version: e.text_of("version").map(str::to_string),
         scope: e.text_of("scope").map(str::to_string),
         kind: e.text_of("type").map(str::to_string),
-        optional: e.text_of("optional") == Some("true"),
+        optional: e.text_of("optional").map(str::to_string),
         line: artifact_line(e),
         in_profile: false,
     }
@@ -391,7 +391,7 @@ fn entity_line(e: &xml::Element) -> Option<u32> {
             return e.entity.or_else(|| e.children.iter().find_map(entity_line));
         }
         // A dependency, a parent, an extension, a processor path, and text.
-        _ => &["groupId", "artifactId", "scope"],
+        _ => &["groupId", "artifactId", "scope", "optional"],
     };
     e.entity.or_else(|| {
         e.children
@@ -920,7 +920,7 @@ fn effective<'a>(
                 continue;
             };
             let (g, a) = (ip(g), ip(a));
-            if d.scope.as_deref() == Some("import") {
+            if d.scope.as_deref().is_some_and(|s| ip(s).trim() == "import") {
                 imports.push((g, a, d.version.as_ref().map(|v| ip(v))));
             } else if let Some(v) = &d.version {
                 managed.insert((g, a), v.clone());
@@ -970,17 +970,51 @@ fn effective<'a>(
     }
 }
 
-fn maven_scope(d: &RawDep) -> Scope {
-    if d.optional {
+/// The scope of a dependency, from its `optional` and `scope`.
+pub(crate) fn maven_scope(optional: Option<&str>, scope: Option<&str>) -> Scope {
+    if optional.map(str::trim) == Some("true") {
         return Scope::Optional;
     }
-    match d.scope.as_deref().map(str::trim) {
+    match scope.map(str::trim) {
         Some("test") => Scope::Test,
         Some("provided") | Some("system") => Scope::Provided,
         Some("runtime") => Scope::Runtime,
         Some("import") => Scope::Import,
         _ => Scope::Compile,
     }
+}
+
+/// What a property says that a `scope` or `optional` is behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Doubt {
+    /// Something with an entity in it.
+    Entity,
+    /// Nothing: it is not defined, or too deep.
+    Undefined,
+}
+
+/// The scope of `d` with its properties, and why it is not certain.
+fn scope_of(
+    d: &RawDep,
+    props: &HashMap<String, String>,
+    max_depth: usize,
+) -> (Scope, Option<Doubt>) {
+    let mut doubt = None;
+    let mut value = |s: &Option<String>| {
+        let s = s.as_deref()?;
+        if !s.contains("${") {
+            return Some(s.to_string());
+        }
+        let r = interp(s, props, max_depth);
+        if xml::entity_at(&r.value).is_some() {
+            doubt = Some(Doubt::Entity);
+        } else if r.capped || !r.unresolved.is_empty() {
+            doubt = doubt.or(Some(Doubt::Undefined));
+        }
+        Some(r.value)
+    };
+    let (optional, scope) = (value(&d.optional), value(&d.scope));
+    (maven_scope(optional.as_deref(), scope.as_deref()), doubt)
 }
 
 /// Eclipse Tycho packagings (`eclipse-plugin`, `eclipse-feature`,
@@ -1234,6 +1268,24 @@ fn row_published(
         }
     }
     Some(pp.base.clone())
+}
+
+/// [`row_published`] of a row whose scope may be another one, which settles
+/// nothing.
+fn published(
+    pp: &PomPublish,
+    scope: Scope,
+    in_profile: bool,
+    ga: Option<(&str, &str)>,
+    doubt: Option<Doubt>,
+) -> Option<Published> {
+    match doubt {
+        Some(_) => Some(Published::unchecked(
+            why::COMPUTED_CONFIG,
+            pp.base.basis.clone(),
+        )),
+        None => row_published(pp, scope, in_profile, ga),
+    }
 }
 
 /// Emit modules, publications and dependencies for every POM in `files`.
@@ -1574,15 +1626,30 @@ pub(crate) fn extract(
         // Dependencies, imported BOMs, build and reporting plugins and the
         // build plugins' own dependencies (`build-plugin` scope: the build's
         // tooling, not the artifact's classpath).
-        let imports = p
-            .managed
-            .iter()
-            .filter(|d| d.scope.as_deref() == Some("import"));
+        let mut imports = Vec::new();
+        for d in &p.managed {
+            let (scope, doubt) = scope_of(d, &eff.props, max);
+            if scope == Scope::Import {
+                imports.push(d);
+            }
+            // It can be the import of a BOM, which has a row.
+            let note = match doubt {
+                Some(Doubt::Entity) => crate::model::not_in_full::ENTITY,
+                Some(Doubt::Undefined) => crate::model::not_in_full::SECTION,
+                None => continue,
+            };
+            out.diag(
+                at(f, d.line),
+                Severity::Info,
+                DiagCode::UnevaluatedExpression,
+                note.into(),
+            );
+        }
         let rows = p
             .deps
             .iter()
             .map(|d| (d, false))
-            .chain(imports.map(|d| (d, false)))
+            .chain(imports.into_iter().map(|d| (d, false)))
             .chain(p.plugins.iter().map(|d| (d, true)))
             .chain(p.plugin_deps.iter().map(|d| (d, true)))
             .chain(p.report_plugins.iter().map(|d| (d, true)));
@@ -1599,11 +1666,20 @@ pub(crate) fn extract(
             let g = interp(rg, &eff.props, max);
             let a = interp(ra, &eff.props, max);
             let raw_name = format!("{rg}:{ra}");
-            let scope = if plugin {
-                Scope::BuildPlugin
-            } else {
-                maven_scope(d)
+            let (scope, doubt) = match plugin {
+                true => (Scope::BuildPlugin, None),
+                false => scope_of(d, &eff.props, max),
             };
+            if let Some(doubt) = doubt {
+                let note = match doubt {
+                    Doubt::Entity => crate::model::not_in_full::ENTITY.to_string(),
+                    Doubt::Undefined => {
+                        format!("{raw_name}: its scope needs evaluation{ext_note}")
+                    }
+                };
+                let code = DiagCode::UnevaluatedExpression;
+                out.diag(at(f, d.line), Severity::Info, code, note);
+            }
             let mut unresolved: Vec<String> = g.unresolved.clone();
             unresolved.extend(a.unresolved.iter().cloned());
             if g.capped || a.capped {
@@ -1645,7 +1721,7 @@ pub(crate) fn extract(
                     Resolution::Unresolved { reason },
                     at(f, d.line),
                 );
-                row.published = row_published(&pp, scope, d.in_profile, None);
+                row.published = published(&pp, scope, d.in_profile, None, doubt);
                 out.dependency(row);
                 continue;
             }
@@ -1693,11 +1769,12 @@ pub(crate) fn extract(
                 target,
                 at(f, d.line),
             );
-            row.published = row_published(
+            row.published = published(
                 &pp,
                 scope,
                 d.in_profile,
                 Some((g.value.as_str(), a.value.as_str())),
+                doubt,
             );
             out.dependency(row);
         }
@@ -1756,7 +1833,7 @@ mod tests {
         );
         assert_eq!(m.properties, [("x.version".to_string(), "2".to_string())]);
         assert_eq!(m.deps.len(), 2);
-        assert!(m.deps[1].optional);
+        assert_eq!(m.deps[1].optional.as_deref(), Some("true"));
         assert_eq!(
             m.plugins[0].group.as_deref(),
             Some("org.apache.maven.plugins")
@@ -1928,6 +2005,101 @@ mod tests {
             };
             let (one, two) = (steps(1000), steps(2000));
             assert!(one > 1000 && two < one * 5 / 2, "{part}: {one} {two}");
+        }
+    }
+
+    /// The scope and `optional` say which rows there are and what they mean:
+    /// a property is looked up, and an entity that it holds is noted.
+    #[test]
+    fn a_scope_behind_a_property_is_read_or_noted() {
+        let run = |props: &str, more: &str| {
+            let dep = format!(
+                "<properties>{props}</properties><dependencies><dependency><groupId>g</groupId><artifactId>b</artifactId>{more}</dependency></dependencies>"
+            );
+            let out = read(&[("pom.xml", &pom(&dep))]);
+            let said = out.diagnostics.len();
+            (out.dependencies[0].scope, noted(&pom(&dep)).len(), said)
+        };
+        for (props, more, scope, notes, said) in [
+            ("<s>test</s>", "<scope>${s}</scope>", Scope::Test, 0, 0),
+            ("<s> test </s>", "<scope> ${s} </scope>", Scope::Test, 0, 0),
+            (
+                "<s>true</s>",
+                "<optional>${s}</optional>",
+                Scope::Optional,
+                0,
+                0,
+            ),
+            (
+                "<s>false</s>",
+                "<optional>${s}</optional>",
+                Scope::Compile,
+                0,
+                0,
+            ),
+            ("<s>&x;</s>", "<scope>${s}</scope>", Scope::Compile, 1, 1),
+            (
+                "<s>&x;</s>",
+                "<optional>${s}</optional>",
+                Scope::Compile,
+                1,
+                1,
+            ),
+            (
+                "<r>&x;</r><s>${r}</s>",
+                "<scope>${s}</scope>",
+                Scope::Compile,
+                1,
+                1,
+            ),
+            ("", "<scope>&x;</scope>", Scope::Compile, 1, 1),
+            ("", "<optional>&x;</optional>", Scope::Compile, 1, 1),
+            // Not known, and said so.
+            ("", "<scope>${s}</scope>", Scope::Compile, 0, 1),
+            ("", "<optional>${s}</optional>", Scope::Compile, 0, 1),
+            ("<s>&x;</s>", "<scope>test</scope>", Scope::Test, 0, 0),
+        ] {
+            let got = run(props, more);
+            assert_eq!(got, (scope, notes, said), "{props} {more}");
+        }
+        // One that may be the import of a BOM, which has a row.
+        let bom = |props: &str, scope: &str| {
+            let body = format!(
+                "<properties>{props}</properties><dependencyManagement><dependencies><dependency><groupId>g</groupId><artifactId>b</artifactId><version>1</version><type>pom</type><scope>{scope}</scope></dependency></dependencies></dependencyManagement>"
+            );
+            let out = read(&[("pom.xml", &pom(&body))]);
+            (out.dependencies.len(), noted(&pom(&body)).len())
+        };
+        assert_eq!(bom("", "import"), (1, 0));
+        assert_eq!(bom("<s>import</s>", "${s}"), (1, 0));
+        assert_eq!(bom("<s>test</s>", "${s}"), (0, 0));
+        assert_eq!(bom("<s>&x;</s>", "${s}"), (0, 1));
+        assert_eq!(bom("", "${s}"), (0, 1));
+    }
+
+    /// A character by its number is that character, however long the number
+    /// is, and a number that is none is an entity.
+    #[test]
+    fn a_character_by_its_number_is_read_or_noted() {
+        for (name, want, notes) in [
+            ("b&#65;", "g:bA", 0),
+            ("b&#0000000000000065;", "g:bA", 0),
+            ("b&#x0000000000000041;", "g:bA", 0),
+            ("b&#99999999999999;", "g:b&#99999999999999;", 1),
+            ("b&#xD800;", "g:b&#xD800;", 1),
+            ("b&#x110000;", "g:b&#x110000;", 1),
+            ("b&#0;", "g:b&#0;", 1),
+            ("b&#zz;", "g:b&#zz;", 1),
+        ] {
+            let dep = format!(
+                "<dependencies><dependency><groupId>g</groupId><artifactId>{name}</artifactId></dependency></dependencies>"
+            );
+            let out = read(&[("pom.xml", &pom(&dep))]);
+            let row = &out.dependencies[0];
+            assert_eq!(row.coordinate.name, want, "{name}");
+            assert_eq!(noted(&pom(&dep)).len(), notes, "{name}");
+            let known = !matches!(row.target, Resolution::Unresolved { .. });
+            assert_eq!(known, notes == 0, "{name}");
         }
     }
 
