@@ -1140,13 +1140,14 @@ suite_install() {
   truth "[$SH] ... and leaves nothing there" "$([ -z "$(ls -A "$H/.local/bin")" ]; echo $?)"
   # paths with a newline, a leading '-' or a '*': none is split, read as an
   # option or expanded, and nothing but this run's own is removed
+  # (ls also names the directory, whose path may hold the word lanternfish)
   mkdir -p "$TMP/nl/keep/d" "$TMP/nl/keep"$'\n'"y" "$TMP/cwd/-t"; : >"$TMP/nl/keep/f"
   for x in "$TMP/nl/keep"$'\n'"y" -t; do
     for a in "" "--try $REPOS"; do
       newhome; XENV=("TMPDIR=$x"); inst good $a; XENV=()
       check "[$SH] TMPDIR ${x##*/} ($a): installs" 0 "$rc" "$out" "^lanternfish-install: done"
       truth "[$SH] ... what the path's first line names is still there, and nothing of the installer's is" \
-        "$([ -f "$TMP/nl/keep/f" ] && [ -d "$TMP/nl/keep/d" ] && [ -z "$(cd "$TMP/cwd" && ls -A "./${x#/}" "$x/" 2>/dev/null | grep lanternfish)" ]; echo $?)"
+        "$([ -f "$TMP/nl/keep/f" ] && [ -d "$TMP/nl/keep/d" ] && [ -z "$(cd "$TMP/cwd" && ls -A "./${x#/}" "$x/" 2>/dev/null | grep "^lanternfish")" ]; echo $?)"
       mkdir -p "$TMP/nl/keep/d"; : >"$TMP/nl/keep/f"
     done
   done
