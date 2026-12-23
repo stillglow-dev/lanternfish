@@ -1102,6 +1102,10 @@ mod tests {
             ("apply(plugin = \"a.b\")", vec![id("a.b")]),
             ("project.getPluginManager().apply(\"a.b\")", vec![id("a.b")]),
             ("getPlugins().apply(\"a.b\")", vec![id("a.b")]),
+            (
+                "getPluginManager().apply(Left::class.java)",
+                vec![class("Left")],
+            ),
             ("apply(mapOf(\"plugin\" to \"a.b\"))", vec![id("a.b")]),
             ("apply([plugin: 'a.b'])", vec![id("a.b")]),
             (

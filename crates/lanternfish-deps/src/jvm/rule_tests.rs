@@ -1766,6 +1766,7 @@ fn a_use_says_whose_value_it_is() {
         "\"org.ex:left:${providers.systemProperty('sv').get()}\"",
         "\"org.ex:left:${gradle.ext.sv}\"",
         "\"org.ex:left:${properties.sv}\"",
+        "\"org.ex:left:${ext.f('sv')}\"",
     ] {
         assert!(!both(read).1, "{read}");
     }
@@ -1883,6 +1884,9 @@ fn a_name_that_is_not_said_makes_every_name_uncertain() {
         "props.setProperty(k, '2')",
         "def y = ext[k]",
         "def y = ext.b",
+        "def y = ext?.b",
+        "set(k, '2')",
+        "ext { b = f(x) }",
         "if (ext[k] == '2') { }",
         "if (ext.has(k)) { }",
         "artifact { ext = 'jar' }",
@@ -2306,6 +2310,7 @@ fn a_project_that_is_kept_is_noted() {
         "def c = { project(':svc').configurations.api }",
         "def f(c) { y }\nf(project(':svc').configurations.api)",
         "def f(a, c) { y }\nf(x, project(':svc').configurations.api)",
+        "def c = project.project(':svc').configurations.api",
         "def c = rootProject.childProjects.svc.configurations.api",
         "def c = rootProject",
         "def c = rootProject.subprojects.findAll { x }",
@@ -2335,7 +2340,7 @@ fn a_project_that_is_kept_is_noted() {
         assert!(reached(&s), "{s}");
     }
     for w in "findProject('a') project('a') childProjects.get('a') childProjects.getAt('a') \
-              childProjects.values() subprojects.first() subprojects.toList() parent rootProject \
+              childProjects.values() subprojects.get(0) subprojects.getAt(0) subprojects.first() subprojects.toList() parent rootProject \
               allprojects"
         .split_whitespace()
     {
