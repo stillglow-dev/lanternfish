@@ -96,6 +96,8 @@ struct Plugins<'g> {
     versioned: HashSet<&'g str>,
     /// Ids that are registered, with their place in `Files::registered`.
     registered: HashMap<String, usize>,
+    /// The places there of those whose id is not known: they can have any.
+    unnamed: Vec<usize>,
 }
 
 impl<'g> Plugins<'g> {
@@ -105,6 +107,7 @@ impl<'g> Plugins<'g> {
             aliases: HashMap::new(),
             versioned: HashSet::new(),
             registered: HashMap::new(),
+            unnamed: Vec::new(),
         };
         // An included build can give its plugins the version "unspecified".
         let pinned = |raw: &str| !raw.is_empty() && raw != "unspecified";
@@ -122,14 +125,23 @@ impl<'g> Plugins<'g> {
             let ids = f.plugins.iter().filter(|u| u.version.is_some());
             p.versioned.extend(ids.filter_map(|u| u.id.as_deref()));
         }
-        // Only a build that this one includes can make a plugin for it.
+        // Only a build that this one includes can make a plugin for it. One
+        // that is not known can be any.
+        let any = g.settings.keys().any(|root| {
+            g.settings_facts(root).is_some_and(|f| {
+                f.include_unread || f.include_builds.iter().any(|b| join(root, b).is_none())
+            })
+        });
         let included: HashSet<&str> = g.included.iter().map(String::as_str).collect();
         for (i, (dir, named, _)) in files.registered.iter().enumerate() {
-            if logic_dir(dir).is_none() && !ups(dir).any(|d| included.contains(d)) {
+            if !any && logic_dir(dir).is_none() && !ups(dir).any(|d| included.contains(d)) {
                 continue;
             }
-            if let Some(id) = p.id(g, dir, named, true) {
-                p.registered.entry(id.to_string()).or_insert(i);
+            match p.id(g, dir, named, true) {
+                Some(id) => {
+                    p.registered.entry(id.to_string()).or_insert(i);
+                }
+                None => p.unnamed.push(i),
             }
         }
         p
@@ -344,17 +356,23 @@ impl Gradle<'_> {
         }
         // A registered plugin is its class. Nothing says what one adds whose
         // class was not read: see `missing`.
-        let mut has_id: HashSet<&str> = HashSet::new();
-        let registered: Vec<Option<usize>> = files
-            .registered
-            .iter()
-            .map(|(_, _, class)| {
-                let class = class.as_deref()?;
-                let node = classes.contains_key(class).then(|| names.get(class))??;
-                has_id.insert(class);
-                Some(*node)
+        let class_of = |r: usize| files.registered.get(r)?.2.as_deref();
+        let registered: Vec<Option<usize>> = (0..files.registered.len())
+            .map(|r| {
+                let class = class_of(r).filter(|c| classes.contains_key(c))?;
+                names.get(class).copied()
             })
             .collect();
+        let mut has_id: HashSet<&str> = plugins
+            .registered
+            .values()
+            .filter_map(|&r| class_of(r))
+            .collect();
+        for &r in &plugins.unnamed {
+            if let Some(class) = class_of(r) {
+                has_id.remove(class);
+            }
+        }
 
         // Anything local that a plugin named by an expression could be.
         let local = links.node();
@@ -373,10 +391,16 @@ impl Gradle<'_> {
 
         let missing = links.node();
         links.mark(missing, Is::Adds, CODE);
-        let scopes = Scopes::new(self, files);
+        // The folders of registrations that say neither the id nor the code.
+        let lost = plugins
+            .unnamed
+            .iter()
+            .filter(|&&r| registered.get(r).copied().flatten().is_none())
+            .filter_map(|&r| files.registered.get(r).map(|(dir, ..)| *dir));
+        let scopes = Scopes::new(self, files, lost);
         // What an included build may hold whose sources are not read.
         let foreign = links.node();
-        if !scopes.unread.is_empty() {
+        if !scopes.unread.is_empty() || !scopes.hidden.is_empty() {
             links.mark(local, Is::Adds, CODE);
             links.mark(foreign, Is::Adds, CODE);
         }
@@ -491,7 +515,13 @@ impl Gradle<'_> {
                         On::Others => false,
                     };
                 use_plugin(&mut links, n, plugin, Some(u.line), reads);
-                if let (Plugin::Unknown, Some(x)) = (plugin, unknown.get_mut(n)) {
+                let class = match &u.named {
+                    Named::Class(c) => !names.contains_key(c.as_str()),
+                    _ => false,
+                };
+                if (plugin == Plugin::Unknown || class)
+                    && let Some(x) = unknown.get_mut(n)
+                {
                     *x = true;
                 }
                 if let (Plugin::Script(s), Some(v)) = (plugin, script_uses.get_mut(n))
@@ -856,25 +886,37 @@ struct Scopes<'g> {
 }
 
 impl<'g> Scopes<'g> {
-    fn new(g: &'g Gradle<'_>, files: &Files<'_>) -> Self {
+    /// `lost`: folders of build logic that make plugins which nothing names.
+    fn new(g: &'g Gradle<'_>, files: &Files<'_>, lost: impl Iterator<Item = &'g str>) -> Self {
+        // Without a plugin of its own a project has no code to compile.
         let makes = all_ups(g.projects.iter().filter_map(|p| {
             let s = g.scripts.get(p.script)?;
-            let makes = s.facts.applied.iter().any(|a| {
-                step(1);
-                matches!(
-                    a.trim_matches('`').trim_start_matches("org.gradle."),
-                    "java-gradle-plugin" | "groovy-gradle-plugin" | "kotlin-dsl"
-                )
-            });
+            let reach = files.reach.get(s.file.path.as_str());
+            let makes = !s.facts.uses.is_empty() || reach.is_some_and(|r| !r.applies.is_empty());
             makes.then_some(p.dir.as_str())
         }));
+        let there = all_ups(
+            g.scripts
+                .iter()
+                .map(|s| dirname(&s.file.path))
+                .chain(files.logic.iter().map(|l| l.dir.as_str())),
+        );
         let read = all_ups(files.logic.iter().map(|l| l.dir.as_str()));
+        // Where classes are read, a build without any has scripts at least.
+        let scripts = all_ups(
+            g.conventions
+                .values()
+                .filter_map(|&c| g.scripts.get(c))
+                .map(|s| dirname(&s.file.path)),
+        );
         let unread: BTreeSet<String> = g
             .included
             .iter()
             .filter(|i| {
                 step(1);
-                makes.contains(i.as_str()) && logic_dir(i).is_none() && !read.contains(i.as_str())
+                makes.contains(i.as_str())
+                    && !read.contains(i.as_str())
+                    && (logic_dir(i).is_none() || !scripts.contains(i.as_str()))
             })
             .cloned()
             .collect();
@@ -887,19 +929,34 @@ impl<'g> Scopes<'g> {
                 (root.as_str(), dirs.filter_map(|b| join(root, b)).collect())
             })
             .collect();
+        // A settings plugin can include a build for any.
+        let any = files
+            .settings_plugins
+            .iter()
+            .any(|(_, f)| f.include_unread || !f.include_builds.is_empty());
         let hidden = includes
             .iter()
-            .filter(|(_, dirs)| {
+            .filter(|(root, dirs)| {
                 step(dirs.len());
-                dirs.iter().any(|d| unread.contains(d))
+                let f = g.settings_facts(root);
+                let all =
+                    f.is_some_and(|f| !f.include_unread && f.include_builds.len() == dirs.len());
+                any || !all
+                    || dirs
+                        .iter()
+                        .any(|d| unread.contains(d) || !there.contains(d.as_str()))
             })
             .map(|(root, _)| *root)
             .collect();
-        Scopes {
+        let mut scopes = Scopes {
             includes,
             unread,
             hidden,
-        }
+        };
+        let lost: Vec<&str> = lost.collect();
+        let more = scopes.served(lost.into_iter());
+        scopes.hidden.extend(more);
+        scopes
     }
 
     /// The builds that have a source in one of `dirs`: below them, or in a
