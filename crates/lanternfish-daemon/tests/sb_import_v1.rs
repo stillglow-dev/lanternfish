@@ -575,7 +575,9 @@ fn refused_unbuilt(input: String, orgs: usize, excl: usize) -> sbimport::ImportE
         "{allocations} allocations before the refusal of {} patterns",
         orgs * excl
     );
-    assert!(took < Duration::from_secs(3), "{took:?}");
+    // Far above the refusal's cost (some hundredths of a second), and in
+    // ticks, which a busy machine does not add to.
+    assert!(took < Duration::from_secs(1), "{took:?}");
     p.unwrap_err()
 }
 

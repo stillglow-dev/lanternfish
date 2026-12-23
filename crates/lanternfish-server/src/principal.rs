@@ -577,6 +577,7 @@ mod tests {
     use std::task::{Context, Poll, Waker};
 
     use super::*;
+    use crate::oplog::ticks::Ticks;
 
     #[test]
     fn refused_tokens_are_counted_without_keeping_them() {
@@ -909,7 +910,16 @@ mod tests {
         let a = rotating(true);
         let t = std::time::Instant::now();
         let mut call = pin!(authenticate_header_waiting(a.as_ref(), Some("Bearer t")));
-        assert!(poll_once(call.as_mut()).is_pending(), "did not wait");
+        // The ticks counted inside the polls: a thread blocked before or
+        // after the wait shows there, a timer that runs late does not.
+        let (ticks, mut blocked) = (Ticks::start(), std::time::Duration::ZERO);
+        let mut call = std::future::poll_fn(|cx| {
+            let before = ticks.elapsed();
+            let p = call.as_mut().poll(cx);
+            blocked += ticks.elapsed() - before;
+            p
+        });
+        assert!(poll_once(pin!(&mut call)).is_pending(), "did not wait");
         // A second timer of the same runtime, set after the wait's own and
         // one second longer: however late the machine runs them, the
         // wait's ends first.
@@ -921,6 +931,10 @@ mod tests {
         }
         let took = t.elapsed();
         assert!(took >= KEY_REFETCH_WAIT, "{took:?}");
+        assert!(
+            blocked < std::time::Duration::from_millis(500),
+            "blocked its thread: {blocked:?}"
+        );
         assert_eq!(a.tries.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

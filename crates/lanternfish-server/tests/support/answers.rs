@@ -6,6 +6,13 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::ticks::Ticks;
+
+/// The most ticks one answer may take inside its polls: far above what an
+/// answer costs, and half of the shortest block to be caught, one second.
+/// The ticks stand still while the machine does not run this process.
+const MOST_BLOCKED: Duration = Duration::from_millis(500);
+
 #[derive(Debug, Clone)]
 pub struct Answer {
     pub path: String,
@@ -16,6 +23,8 @@ pub struct Answer {
     /// does not show in `waited`, but here; compare it only with that of
     /// other answers of the same test.
     pub busy: Duration,
+    /// The same time in [`Ticks`], which can be judged for one answer alone.
+    pub blocked: Duration,
 }
 
 /// The answers so far, in the order they were ready. Each is recorded
@@ -27,17 +36,20 @@ impl Answers {
     /// `app`, with each of its answers recorded.
     pub fn watch(&self, app: axum::Router) -> axum::Router {
         let log = self.0.clone();
+        let ticks = Arc::new(Ticks::start());
         app.layer(axum::middleware::from_fn(
             move |req: axum::extract::Request, next: axum::middleware::Next| {
-                let log = log.clone();
+                let (log, ticks) = (log.clone(), ticks.clone());
                 async move {
                     let path = req.uri().path().to_string();
                     let mut run = pin!(next.run(req));
                     let (mut waited, mut busy) = (false, Duration::ZERO);
+                    let mut blocked = Duration::ZERO;
                     let r = std::future::poll_fn(|cx| {
-                        let t = Instant::now();
+                        let (t, before) = (Instant::now(), ticks.elapsed());
                         let p = run.as_mut().poll(cx);
                         busy += t.elapsed();
+                        blocked += ticks.elapsed() - before;
                         waited |= p.is_pending();
                         p
                     })
@@ -47,6 +59,7 @@ impl Answers {
                         status: r.status().as_u16(),
                         waited,
                         busy,
+                        blocked,
                     });
                     r
                 }
@@ -64,14 +77,20 @@ impl Answers {
     }
 }
 
-/// `answers` were given at once: none waited for anything, and none of the
-/// middle ones blocked its thread. For the second there is no event to
-/// see, so it is measured against `others`, answers of the same router on
-/// the same machine: the median is under all of theirs together.
+/// `answers` were given at once: none waited for anything, and none
+/// blocked its thread. For the second there is no event to see. So each
+/// one is held to [`MOST_BLOCKED`], and, for shorter blocks of them all,
+/// the median is measured against `others`, answers of the same router on
+/// the same machine: it is under all of theirs together.
 pub fn assert_at_once(answers: &[Answer], others: &[Answer]) {
     assert!(!answers.is_empty() && others.len() >= 20);
     let waited: Vec<&Answer> = answers.iter().filter(|a| a.waited).collect();
     assert!(waited.is_empty(), "waited before answering: {waited:?}");
+    let blocked: Vec<&Answer> = answers
+        .iter()
+        .filter(|a| a.blocked >= MOST_BLOCKED)
+        .collect();
+    assert!(blocked.is_empty(), "blocked their thread: {blocked:?}");
     let mut busy: Vec<Duration> = answers.iter().map(|a| a.busy).collect();
     busy.sort();
     let median = busy[busy.len() / 2];

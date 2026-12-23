@@ -288,7 +288,7 @@ pub fn internal_at(site: &'static str, kind: &'static str) -> crate::error::Tool
 
 #[cfg(test)]
 #[path = "../tests/support/ticks.rs"]
-mod ticks;
+pub(crate) mod ticks;
 
 #[cfg(test)]
 mod tests {
