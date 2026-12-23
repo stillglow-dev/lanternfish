@@ -116,12 +116,14 @@ const COORDINATE: &str = "maven:org.example:gadget";
 
 /// Navigation rows whose symbol does not start where the raw line's offset
 /// falls in the shown text; the third holds the name twice within the
-/// offsets' uncertainty, the last a name that overlaps itself.
+/// offsets' uncertainty, the fourth a name that overlaps itself, the last a
+/// name twice, further apart than that uncertainty.
 const NAV: &[u8] = b"package p\n\n\
     /* \xe9\xe9\xe9 */ func Shifted() {}\n\
     /* \xef\xbf\xbd\xe9 */ func Mixed() {}\n\
     /* \xe9\xe9\xe9\xe9\xe9\xe9\xe9\xe9 */ func Q(Q int) {}\n\
-    \xe9\xe9x::x::x\xe9\xe9\n";
+    \xe9\xe9x::x::x\xe9\xe9\n\
+    \xe9 Twice Twice\n";
 
 /// A second corpus, all of it visible: `h/more`, and `h/moved`, whose one
 /// file had a path that is not UTF-8 before it was renamed.
@@ -752,6 +754,23 @@ fn a_name_that_overlaps_itself_is_not_marked_in_the_wrong_place() {
     assert_eq!(t.matches("<tr class=\"r\"").count(), 2, "{t}");
     assert_eq!(t.matches("<mark>").count(), 1, "{t}");
     assert!(t.contains("\u{FFFD}<mark>x::x</mark>::x\u{FFFD}"), "{t}");
+}
+
+/// Each row's offset fits one of the two places: a place before the raw
+/// offset is not the row's, nor is one too far after it.
+#[test]
+fn a_name_twice_in_an_altered_line_is_marked_in_each_place() {
+    let s = serve(more_core(Budgets::default()), tokens(), None, |_| {});
+    let cookie = s.sign_in(ALICE);
+    let url = format!("/symbol?sym=Twice&repo={}", enc("h/more"));
+    let t = s.get(&url, Some(&cookie), &[]).text();
+    assert_eq!(t.matches("<tr class=\"r\"").count(), 2, "{t}");
+    for marked in [
+        "\u{FFFD} <mark>Twice</mark> Twice",
+        "\u{FFFD} Twice <mark>Twice</mark>",
+    ] {
+        assert_eq!(t.matches(marked).count(), 1, "{marked}: {t}");
+    }
 }
 
 /// The line is cut between the two `Q`s: the one still shown fits both
