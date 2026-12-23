@@ -572,7 +572,7 @@ impl<'a> Extractor<'a> {
                     let d = e.get(k).and_then(Value::as_object);
                     d.is_some_and(|d| !d.is_empty())
                 };
-                if ADDS.iter().any(|k| full(k)) {
+                if ADDS.iter().any(full) {
                     changes.add_extension(k);
                 }
             }
