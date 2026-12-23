@@ -951,14 +951,27 @@ pub enum StartsReason {
     /// Something that decides on the lockfile's content cannot be compared,
     /// or was not read.
     DeclarationNotCompared,
+    /// npm: a package needs a peer that is not installed. npm can have been
+    /// told to leave peers out, and installs it once it is not.
+    PeerNotInstalled,
+    /// npm: a package is installed that nothing in the lockfile leads to, so
+    /// it is not known who needs it.
+    PackageNotReached,
+    /// Cargo: a crate from outside the repository is used, and a `Cargo.lock`
+    /// does not say for which of its features it was made. Others can need
+    /// more packages. All that can be compared agrees.
+    FeaturesNotRecorded,
 }
 
 impl StartsReason {
     /// Every reason, in order of precedence.
-    pub const ALL: [StartsReason; 3] = [
+    pub const ALL: [StartsReason; 6] = [
         StartsReason::ManifestNotRead,
         StartsReason::StaleLockfile,
         StartsReason::DeclarationNotCompared,
+        StartsReason::PeerNotInstalled,
+        StartsReason::PackageNotReached,
+        StartsReason::FeaturesNotRecorded,
     ];
 
     /// Stored name.
@@ -967,6 +980,9 @@ impl StartsReason {
             StartsReason::ManifestNotRead => "manifest_not_read",
             StartsReason::StaleLockfile => "stale_lockfile",
             StartsReason::DeclarationNotCompared => "declaration_not_compared",
+            StartsReason::PeerNotInstalled => "peer_not_installed",
+            StartsReason::PackageNotReached => "package_not_reached",
+            StartsReason::FeaturesNotRecorded => "features_not_recorded",
         }
     }
 
@@ -1021,7 +1037,10 @@ impl StartsState {
             StartsState::NoOwnEntry => 2,
             StartsState::Partial(StartsReason::StaleLockfile) => 3,
             StartsState::Partial(StartsReason::DeclarationNotCompared) => 4,
-            StartsState::Read => 5,
+            StartsState::Partial(StartsReason::PeerNotInstalled) => 5,
+            StartsState::Partial(StartsReason::PackageNotReached) => 6,
+            StartsState::Partial(StartsReason::FeaturesNotRecorded) => 7,
+            StartsState::Read => 8,
         };
         if rank(other) < rank(self) {
             other

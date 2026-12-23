@@ -848,7 +848,7 @@ fn what_the_real_readers_read_is_stored() {
     assert_eq!(
         modules(&conn),
         [
-            "Cargo.toml Cargo.lock read -",
+            "Cargo.toml Cargo.lock partial features_not_recorded",
             "web/package.json web/package-lock.json read -",
         ]
     );

@@ -305,6 +305,9 @@ fn starts_round_trip_and_impossible_pairs_are_refused() {
         StartsState::Partial(StartsReason::ManifestNotRead),
         StartsState::Partial(StartsReason::StaleLockfile),
         StartsState::Partial(StartsReason::DeclarationNotCompared),
+        StartsState::Partial(StartsReason::PeerNotInstalled),
+        StartsState::Partial(StartsReason::PackageNotReached),
+        StartsState::Partial(StartsReason::FeaturesNotRecorded),
         StartsState::NoOwnEntry,
         StartsState::LockfileNotRead,
     ];
@@ -1323,11 +1326,16 @@ fn a_manifest_with_too_many_facts_is_not_read_in_full() {
         out.locks[0].modules[0].state
     };
     let cut = StartsState::Partial(StartsReason::ManifestNotRead);
-    for (parser, files) in [
-        (&crate::js::JsParser as &dyn EcosystemParser, &npm),
-        (&crate::gomod_cargo::GoCargoParser, &cargo),
+    let agrees = StartsState::Partial(StartsReason::FeaturesNotRecorded);
+    for (parser, files, whole) in [
+        (
+            &crate::js::JsParser as &dyn EcosystemParser,
+            &npm,
+            StartsState::Read,
+        ),
+        (&crate::gomod_cargo::GoCargoParser, &cargo, agrees),
     ] {
-        assert_eq!(state(parser, files, 100), StartsState::Read);
+        assert_eq!(state(parser, files, 100), whole);
         assert_eq!(state(parser, files, 2), cut);
     }
 }
@@ -1336,7 +1344,8 @@ fn a_manifest_with_too_many_facts_is_not_read_in_full() {
 /// then changed (`changed`), a small part of thousands. `moved` are the
 /// manifests whose set of packages is another one once the tool has brought
 /// the lockfile up to date (Cargo 1.100, npm 10.9). None of them may be read,
-/// and those that were read when this was written (`read`) stay so.
+/// and those that were read when this was written (`read`) stay so, but for
+/// what a `Cargo.lock` never says.
 #[test]
 fn generated_layouts_are_read_only_if_the_tool_agrees() {
     #[derive(serde::Deserialize)]
@@ -1356,11 +1365,14 @@ fn generated_layouts_are_read_only_if_the_tool_agrees() {
         for (i, l) in layouts.iter().enumerate() {
             let files: Vec<(&str, &str)> = l.files.iter().map(|(p, t)| (&p[..], &t[..])).collect();
             let got = join(&files);
-            for manifest in l.moved.iter().chain(&l.read) {
-                let is_read = got.state(manifest) == "read";
-                let name = format!("{i}: {} {}, {manifest}", l.shape, l.changed);
-                assert_eq!(is_read, l.read.contains(manifest), "{name}");
-                assert!(!is_read || !l.moved.contains(manifest), "{name}");
+            let name = format!("{i}: {} {}", l.shape, l.changed);
+            for manifest in &l.moved {
+                assert_ne!(got.state(manifest), "read", "{name}, {manifest}");
+            }
+            for manifest in &l.read {
+                let state = got.state(manifest);
+                let agrees = matches!(&state[..], "read" | "partial features_not_recorded");
+                assert!(agrees, "{name}, {manifest}: {state}");
             }
         }
     }

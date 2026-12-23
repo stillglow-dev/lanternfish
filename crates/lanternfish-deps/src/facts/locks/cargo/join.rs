@@ -14,12 +14,20 @@
 //! `partial` with a reason. Only a module that declares nothing is read
 //! whatever the others say: it has nothing indirect.
 //!
+//! A `Cargo.lock` does not say for which features it was made. If a manifest
+//! asks for others of a crate, that crate can need more packages, and nothing
+//! in the lockfile tells. So a module that reaches a crate from a registry or
+//! a git repository, itself or through packages of this repository, is never
+//! read: at best it is partial with a reason of its own
+//! ([`StartsReason::FeaturesNotRecorded`]), and what the lockfile has is
+//! there. Features of packages of this repository are compared.
+//!
 //! What can decide on the content, by Cargo's documentation:
 //!
 //! | Declared | |
 //! |---|---|
 //! | `[dependencies]`, `[build-dependencies]`, `[target.*]` | compared |
-//! | `[dev-dependencies]` | compared for members, not locked for others |
+//! | `[dev-dependencies]` | compared for members, not locked for others; of a package on itself it brings in nothing |
 //! | `version` | compared with the version locked |
 //! | `path` | compared: name and version of the package there, and its own manifest; partial if that was not read |
 //! | `git` with `branch`, `tag`, `rev` | compared |
@@ -28,7 +36,7 @@
 //! | `package` (a new name) | compared by the crate's own name |
 //! | `workspace = true` | compared, with the entry of the workspace filled in |
 //! | `optional` | compared: always locked for members, for others if a feature turns it on |
-//! | `features`, `default-features = false`, `[features]` with `name/feature` | compared for packages of the repository; partial for any other: the lockfile does not say which features it was made for |
+//! | `features`, `default-features = false`, `[features]` with `name/feature` | compared for packages of the repository; any other makes the module partial, also without them: see above |
 //! | `base` | partial: it stands for a path in Cargo's configuration |
 //! | `[workspace]`: `members`, `exclude`, `package.workspace` | compared; partial if they cannot be told |
 //! | `[patch]` | compared with what the lockfile uses and with its list of unused ones; partial for a source or a patch from a registry |
@@ -37,10 +45,6 @@
 //! | `package.version` | not compared: only the number in the entry is out of date. It counts where a range or a patch asks for it, and partial if a range of the package has several locked versions to choose from |
 //! | `package.name` | compared |
 //! | `resolver`, `rust-version`, `[profile]`, `[lints]`, `links`, `paths` and `[source]` in the configuration | do not decide on whether a lockfile is accepted |
-//!
-//! One thing cannot be seen: a package that asks for no features of a crate
-//! outside the repository, and asked for some, or for no default ones, when
-//! the lockfile was written.
 
 use super::super::join::{NOT_COMPARED, Place, Ranges, STALE, before_comparing};
 use super::super::{LockModule, LockOccurrence, LockStart, StartKind, StartsReason, StartsState};
@@ -126,6 +130,8 @@ pub(crate) struct Package<'m> {
     pub(crate) held: Held,
     /// Whether it has dependencies, also ones that are not locked.
     pub(crate) declares: bool,
+    /// Whether it asks for itself, for its own tests. Cargo lists that.
+    pub(crate) tests_itself: bool,
     /// Those that are locked.
     pub(crate) declared: Vec<Declared<'m>>,
 }
@@ -183,9 +189,12 @@ pub(crate) fn occurrence(
     let (graph, modules) = read_beside(&file.bytes, limits, caps, |graph, beside| {
         let mut lookup = beside.map(|b| Lookup::new(graph, b, covered, caps));
         let states = lookup.as_mut().map(|l| {
-            let states = l.packages();
-            let whole = l.whole(&states);
-            (states, whole)
+            let packages = l.packages();
+            States {
+                whole: l.whole(&packages),
+                packages,
+                has_features: reach_elsewhere(covered),
+            }
         });
         let own = lookup.map(|l| l.own).unwrap_or_default();
         covered
@@ -197,6 +206,55 @@ pub(crate) fn occurrence(
     let mut o = LockOccurrence::read(file.path.clone(), file.blob_oid.clone(), graph);
     o.modules = modules;
     o
+}
+
+/// What is known of a lockfile whose entries were read.
+struct States {
+    /// Of each package, by its own manifest.
+    packages: Vec<StartsState>,
+    whole: StartsState,
+    /// Whether each package reaches something with features that the lockfile
+    /// does not say.
+    has_features: Vec<bool>,
+}
+
+/// Whether each package reaches a crate from elsewhere, itself or through
+/// packages of the repository. A patch in the place of such a crate counts as
+/// one if what it needs goes by its features: others can turn them on.
+fn reach_elsewhere(covered: &Covered<'_>) -> Vec<bool> {
+    let packages = &covered.packages;
+    let mut out = vec![false; packages.len()];
+    let mut users: Vec<Vec<usize>> = vec![Vec::new(); packages.len()];
+    let mut next: Vec<usize> = Vec::new();
+    for p in &covered.patches {
+        if let By::Path(i) = p.by
+            && packages[i].has_choices
+        {
+            next.push(i);
+        }
+    }
+    for (i, p) in packages.iter().enumerate() {
+        for d in &p.declared {
+            match d.wants {
+                Wants::Crate {
+                    from: From::Path(to),
+                    ..
+                } => {
+                    if let Some(to) = to {
+                        users[to].push(i);
+                    }
+                }
+                Wants::Crate { .. } => next.push(i),
+                Wants::Unclear | Wants::Nothing => {}
+            }
+        }
+    }
+    while let Some(i) = next.pop() {
+        if !std::mem::replace(&mut out[i], true) {
+            next.append(&mut users[i]);
+        }
+    }
+    out
 }
 
 /// What of a lockfile the modules are looked up in.
@@ -396,7 +454,8 @@ impl<'g> Lookup<'g> {
                 let claims = claims.get(name).unwrap_or(&empty);
                 let listed = self.children.get(&(own, *name));
                 let rest = listed.into_iter().flatten();
-                let rest: Vec<&u32> = rest.filter(|n| !claims.sure.contains(n)).collect();
+                let is_asked = |n: &u32| claims.sure.contains(n) || (p.tests_itself && *n == own);
+                let rest: Vec<&u32> = rest.filter(|n| !is_asked(n)).collect();
                 if rest.is_empty() {
                     continue;
                 }
@@ -784,13 +843,12 @@ pub(crate) fn compared_name(name: &str) -> String {
     normalize_name(Ecosystem::Cargo, name)
 }
 
-/// `states`: that of each package, and that of the lockfile as a whole; `None` when the
-/// entries were not read.
+/// `states`: `None` when the entries were not read.
 fn start(
     m: &Module,
     covered: &Covered<'_>,
     own: &[Option<u32>],
-    states: Option<&(Vec<StartsState>, StartsState)>,
+    states: Option<&States>,
 ) -> LockModule {
     let p = &covered.packages[m.package];
     let own = own.get(m.package).copied().flatten();
@@ -809,12 +867,18 @@ fn start(
         out.state = out.state.first(NOT_COMPARED);
         return out;
     }
-    let Some((packages, whole)) = states else {
+    let Some(states) = states else {
         return out;
     };
+    let own = states.packages[m.package];
     if p.declares {
-        out.state = out.state.first(packages[m.package]).first(*whole);
-    } else if packages[m.package] == STALE {
+        out.state = out.state.first(own).first(states.whole);
+        if states.has_features[m.package] {
+            out.state = out
+                .state
+                .first(StartsState::Partial(StartsReason::FeaturesNotRecorded));
+        }
+    } else if own == STALE {
         // It has nothing indirect, whatever the others say, but its entry
         // still leads to something.
         out.state = out.state.first(STALE);

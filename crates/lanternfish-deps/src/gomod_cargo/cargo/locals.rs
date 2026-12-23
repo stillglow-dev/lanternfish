@@ -67,6 +67,8 @@ pub(super) struct Asks<'t> {
     /// Whether it matters in which workspace it is: for what it inherits, and
     /// for what is locked of members only.
     asks_workspace: bool,
+    /// Whether it asks for itself, for its own tests.
+    tests_itself: bool,
 }
 
 impl Asks<'_> {
@@ -113,14 +115,16 @@ fn asks<'t>(
         with_dep: HashSet::new(),
         has_choices: false,
         asks_workspace: man.package.is_some_and(|p| p.table("version").is_some()),
+        tests_itself: false,
     };
     for (kind, deps) in dep_tables(man.table) {
         for e in deps.entries() {
             work.spend(1)?;
             let dep = dep(ways, i, kind, &e.key, &e.value, work)?;
-            // The crate itself, for its own tests. Cargo.lock has no such
-            // edge.
+            // The crate itself, for its own tests. All that it needs is
+            // asked for here anyway.
             if dep.dev && dep.to == To::Here(i) {
+                out.tests_itself = true;
                 continue;
             }
             out.has_choices |= dep.optional;
@@ -328,7 +332,7 @@ impl<'t> Search<'_, '_, 't> {
         if let To::Here(j) = dep.to {
             let default = dep.default_features.then_some("default");
             self.next.push((j, default));
-        } else if dep.to == To::Unread || !dep.default_features {
+        } else if dep.to == To::Unread {
             self.doubt(i);
         }
         for features in dep.features {
@@ -343,8 +347,12 @@ impl<'t> Search<'_, '_, 't> {
             return Ok(());
         }
         let To::Here(j) = to else {
-            // Which packages they bring in is not in the lockfile.
-            self.doubt(i);
+            // Which packages they bring in is not in the lockfile, and the
+            // join says so of every crate from elsewhere.
+            self.work.spend(features.len())?;
+            if features.iter().any(|f| !matches!(f, Value::Str(_))) {
+                self.doubt(i);
+            }
             return Ok(());
         };
         if !self.asked.insert((features.as_ptr(), j)) {
@@ -419,7 +427,8 @@ impl<'t> Search<'_, '_, 't> {
             self.work.spend(1)?;
             match asks.deps[*n].to {
                 To::Here(j) => self.next.push((j, Some(feature))),
-                _ => self.doubt(i),
+                To::Elsewhere => {}
+                To::Unread => self.doubt(i),
             }
         }
         Ok(())
@@ -502,6 +511,7 @@ pub(super) fn locals<'t>(
                 in_full: !cut.contains(&mans[*i].file.path) && has_only_tables(mans[*i].table),
                 known: false,
                 has_choices: false,
+                tests_itself: false,
                 held: join::Held::Unsure,
                 declares: dep_tables(mans[*i].table)
                     .iter()
@@ -599,6 +609,8 @@ fn package<'t>(
         has_choices: r.asks.has_choices && !r.member,
         held: r.held,
         declares: !r.asks.deps.is_empty(),
+        // Of others Cargo does not lock what is for development.
+        tests_itself: r.asks.tests_itself && r.member,
         declared: active
             .map(|(dep, _)| join::Declared {
                 name: dep.name,
