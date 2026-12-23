@@ -4,14 +4,14 @@
 //! plugins. A script can add a dependency in other ways: it applies another
 //! script, calls `dependencies.add(...)`, calls a helper of its own or of
 //! the build logic, or applies a plugin written as a class. None of these is
-//! evaluated. The rule here is general instead: a use of the dependency
-//! handler that the scanner does not read counts as one that may add a
-//! dependency, and so does a script that is applied and cannot be looked
-//! at. [`super::gradle::extract`] then notes the build script that has it.
+//! evaluated: the rule in [`super::gradle::rule`] says which code may add a
+//! dependency, and a script that is applied and cannot be looked at counts
+//! as one that does. [`super::gradle::extract`] then notes the build script
+//! that has it.
 
 use std::collections::HashSet;
 
-use super::gradle::{Kind, NO_MATCH, Tok, lex, matching, split_commas};
+use super::gradle::{Kind, NO_MATCH, Tok, lex, matching, rule, split_commas};
 use crate::work::step;
 
 /// Where an applied script is.
@@ -43,12 +43,14 @@ pub(super) enum Named {
     /// `libs.plugins.x`, `libs.findPlugin("x")`: the catalog, when it is
     /// named, and the alias.
     Alias(Option<String>, String),
+    /// A class, by its simple name: the sources of the build logic say what
+    /// one does.
+    Class(String),
     /// A variable, or any other expression.
     Computed,
 }
 
-/// The plugin that `expr` names. `None` for a class: the sources of the
-/// build logic say what one does ([`super::gradle`] looks for its name).
+/// The plugin that `expr` names. `None` for no expression.
 pub(super) fn named(expr: &[Tok]) -> Option<Named> {
     let word = |k: usize| expr.get(k).filter(|t| t.kind == Kind::Ident);
     let p = |k: usize, c: char| expr.get(k).is_some_and(|t| t.is_p(c));
@@ -109,7 +111,11 @@ pub(super) fn named(expr: &[Tok]) -> Option<Named> {
     let is_class = expr.iter().any(|t| t.is_id("class"))
         || (expr.iter().all(|t| t.kind == Kind::Ident || t.is_p('.'))
             && expr.last().is_some_and(class));
-    (!is_class).then_some(Named::Computed)
+    let name = expr.iter().rev().find(|t| class(t));
+    Some(match name.filter(|_| is_class) {
+        Some(n) => Named::Class(n.text.clone()),
+        None => Named::Computed,
+    })
 }
 
 /// The value that starts at `i`, up to a comma, the end of its line or the
@@ -227,7 +233,7 @@ pub(super) fn plugins(toks: &[Tok], m: &[usize]) -> Vec<(usize, u32, Named)> {
             if a.is_id("apply") {
                 break;
             }
-            if a.text != "plugin" || a.kind == Kind::Punct || p(at.wrapping_sub(1), '.') {
+            if a.text != "plugin" || a.kind == Kind::Punct {
                 continue;
             }
             let Some(sep) = toks.get(at + 1) else { break };
@@ -249,7 +255,8 @@ pub(super) fn plugins(toks: &[Tok], m: &[usize]) -> Vec<(usize, u32, Named)> {
         // `apply("x")`, and in a block over the plugin manager any value.
         let v = value(toks, m, start);
         match named(v) {
-            Some(Named::Computed) | None if !over.last().copied().unwrap_or(false) => {}
+            Some(Named::Computed | Named::Class(_)) | None
+                if !over.last().copied().unwrap_or(false) => {}
             Some(n) if v.len() == args.len() && !v.iter().any(|t| t.is_id("false")) => {
                 out.push((i, t.line, n));
             }
@@ -303,110 +310,6 @@ pub(super) fn registered(toks: &[Tok], m: &[usize]) -> Vec<(Named, Option<String
         }
     }
     out
-}
-
-/// Members of a dependency handler, or of a set of dependencies, that add
-/// none: they make a notation, read, or configure something else. A closure
-/// after one is looked at like any other code.
-const READS: &[&str] = &[
-    "all",
-    "any",
-    "artifactTypes",
-    "asMap",
-    "attributesSchema",
-    "collect",
-    "components",
-    "configureEach",
-    "constraints",
-    "contains",
-    "create",
-    "createArtifactResolutionQuery",
-    "dependency",
-    "each",
-    "enforcedPlatform",
-    "ext",
-    "extensions",
-    "extra",
-    "filter",
-    "find",
-    "findAll",
-    "first",
-    "forEach",
-    "gradleApi",
-    "gradleTestKit",
-    "isEmpty",
-    "iterator",
-    "kotlin",
-    "localGroovy",
-    "map",
-    "matching",
-    "modules",
-    "none",
-    "platform",
-    "project",
-    "registerTransform",
-    "remove",
-    "removeAll",
-    "removeIf",
-    "size",
-    "stream",
-    "testFixtures",
-    "toList",
-    "toSet",
-    "toString",
-    "variantOf",
-    "withType",
-];
-
-/// The first line that uses a dependency handler in a way that may add a
-/// dependency. With `blocks`, `dependencies { ... }` is one of them: the
-/// scanner reads that block in build scripts only.
-fn adds(toks: &[Tok], blocks: bool) -> Option<u32> {
-    let p = |k: usize, c: char| toks.get(k).is_some_and(|t| t.is_p(c));
-    // The line of the last `import` or `package` that starts one.
-    let mut imports = 0u32;
-    let mut line = 0u32;
-    for (i, t) in toks.iter().enumerate() {
-        step(1);
-        if t.line != line {
-            line = t.line;
-            if t.is_id("import") || t.is_id("package") {
-                imports = line;
-            }
-        }
-        if t.kind != Kind::Ident || imports == line {
-            continue;
-        }
-        let after = match t.text.as_str() {
-            "dependencies" => i + 1,
-            "getDependencies" if p(i + 1, '(') && p(i + 2, ')') => i + 3,
-            "getDependencies" | "defaultDependencies" | "withDependencies" => i + 1,
-            s if s.starts_with("DependencyHandler") => return Some(line),
-            _ => continue,
-        };
-        if t.text == "dependencies" && p(after, '{') {
-            if blocks {
-                return Some(line);
-            }
-            continue;
-        }
-        let read = p(after, '.')
-            && toks
-                .get(after + 1)
-                .is_some_and(|m| READS.contains(&m.text.as_str()));
-        // `dependencies.add("x", sourceSets.main.output)`: files of the
-        // project itself.
-        let files = p(after, '.')
-            && toks.get(after + 1).is_some_and(|m| m.is_id("add"))
-            && p(after + 2, '(')
-            && toks.get(after + 3).is_some_and(|c| c.kind == Kind::Str)
-            && p(after + 4, ',')
-            && toks.get(after + 5).is_some_and(|c| c.is_id("sourceSets"));
-        if !read && !files {
-            return Some(line);
-        }
-    }
-    None
 }
 
 /// The script an `apply from:` names, from the expression after `from`.
@@ -567,16 +470,57 @@ pub(super) fn catalogs(toks: &[Tok], m: &[usize]) -> Vec<(String, String)> {
     out
 }
 
-/// What the script `src` can add beside its rows. `settings`: a settings
-/// script, whose `dependencies` blocks are not read.
-pub(super) fn of_script(src: &str, kotlin: bool, settings: bool, max_nesting: usize) -> Reach {
-    let toks = lex(src, kotlin, max_nesting);
-    let m = matching(&toks);
+/// What a script can add beside its rows.
+pub(super) fn of_script(toks: &[Tok], m: &[usize], kotlin: bool, of: rule::Of<'_>) -> Reach {
     Reach {
-        adds: adds(&toks, settings),
-        applies: applies(&toks, &m),
-        words: words(&toks),
+        adds: rule::first_unread(toks, m, kotlin, of),
+        applies: applies(toks, m)
+            .into_iter()
+            .chain(applies_a_value(toks, m))
+            .collect(),
+        words: words(toks),
     }
+}
+
+/// `apply(options)`: a map that can name a plugin or a script.
+fn applies_a_value(toks: &[Tok], m: &[usize]) -> Vec<(u32, Target)> {
+    let mut out = Vec::new();
+    for (i, t) in toks.iter().enumerate().filter(|(_, t)| t.is_id("apply")) {
+        step(1);
+        let Some(next) = toks.get(i + 1) else { break };
+        let before = |n: usize| i.checked_sub(n).and_then(|k| toks.get(k));
+        let own = match before(1) {
+            Some(d) if d.is_p('.') => before(2).is_some_and(|o| {
+                ["project", "rootProject", "it", "this", "p"]
+                    .iter()
+                    .any(|w| o.is_id(w))
+            }),
+            // Not `void apply(Project p)`, nor `id 'x' apply enabled`.
+            Some(b) => b.kind == Kind::Punct || b.line != t.line || b.is_id("else"),
+            None => true,
+        };
+        let close = m.get(i + 1).copied().filter(|&c| c != NO_MATCH);
+        let args = match close.filter(|_| next.is_p('(')) {
+            // `apply(x) { ... }` is another function.
+            Some(c) if toks.get(c + 1).is_some_and(|b| b.is_p('{')) => &[],
+            Some(c) => toks.get(i + 2..c.min(i + 2 + MAX_ARGS)).unwrap_or(&[]),
+            None if next.kind == Kind::Ident && next.line == t.line => {
+                super::gradle::command(toks, m, i + 1, MAX_ARGS)
+            }
+            None => &[],
+        };
+        let value = !args.is_empty() && args.iter().all(|t| t.kind == Kind::Ident || t.is_p('.'));
+        // Those have a rule of their own.
+        let named = args.iter().any(|t| {
+            ["true", "false", "plugin", "from"]
+                .iter()
+                .any(|w| t.is_id(w))
+        });
+        if own && value && !named && args.len() < MAX_ARGS {
+            out.push((t.line, Target::Unknown));
+        }
+    }
+    out
 }
 
 fn words(toks: &[Tok]) -> HashSet<String> {
@@ -608,7 +552,7 @@ pub(super) fn of_source(src: &str, kotlin: bool, max_nesting: usize) -> Source {
     defines.extend(functions);
     let plugins = plugins(&toks, &m).into_iter().map(|(_, _, n)| n);
     Source {
-        adds: adds(&toks, true).is_some(),
+        adds: rule::first_unread(&toks, &m, kotlin, rule::Of::Source).is_some(),
         applies: !applies(&toks, &m).is_empty(),
         defines,
         classes,
@@ -729,10 +673,11 @@ pub(super) fn is_core_plugin(id: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::gradle::{ScriptKind, reach_of};
     use super::*;
 
     fn script(src: &str, kotlin: bool) -> Reach {
-        of_script(src, kotlin, false, 64)
+        reach_of(src, kotlin, ScriptKind::Build)
     }
 
     #[test]
@@ -830,7 +775,7 @@ mod tests {
             assert_eq!(script(src, true).adds, None, "{src}");
         }
         let block = "dependencies { classpath 'g:a:1' }";
-        assert_eq!(of_script(block, false, true, 64).adds, Some(1));
+        assert_eq!(reach_of(block, false, ScriptKind::Settings).adds, Some(1));
         assert!(of_source(block, true, 64).adds);
     }
 
@@ -856,6 +801,11 @@ mod tests {
             "plugin(x) apply(",
             "id = a implementationClass = b { ",
             "x.dependencies.each ",
+            "dependencies { ",
+            "{ a, ",
+            "for ( ",
+            "a.b.c = ",
+            "implementation 'g:$x:1'; ",
         ] {
             let steps = |n: usize| {
                 let src = part.repeat(n);
@@ -869,7 +819,7 @@ mod tests {
                 });
                 (of, lex(&src, true, 64).len() as u64)
             };
-            let ((one, toks), (two, _)) = (steps(2000), steps(4000));
+            let ((one, toks), (two, _)) = (steps(800), steps(1600));
             assert!(two < one * 5 / 2, "{part}: {one} {two}");
             // Each `apply` looks at a bounded number of tokens after it.
             assert!(
@@ -932,6 +882,7 @@ mod tests {
     fn every_form_of_a_plugin_is_found() {
         let id = |s: &str| Named::Id(s.into());
         let alias = |c: Option<&str>, s: &str| Named::Alias(c.map(Into::into), s.into());
+        let class = |s: &str| Named::Class(s.into());
         for (src, want) in [
             ("apply plugin: 'a.b'", vec![id("a.b")]),
             ("apply(plugin = \"a.b\")", vec![id("a.b")]),
@@ -974,15 +925,20 @@ mod tests {
             ("apply plugin: \"a.$b\"", vec![Named::Computed]),
             ("apply plugin: name", vec![Named::Computed]),
             // A class: its name is a word of the script.
-            ("apply plugin: org.ex.MyPlugin", vec![]),
+            ("apply plugin: org.ex.MyPlugin", vec![class("MyPlugin")]),
             ("apply<MyPlugin>()", vec![]),
-            ("plugins.apply(MyPlugin::class.java)", vec![]),
+            (
+                "plugins.apply(MyPlugin::class.java)",
+                vec![class("MyPlugin")],
+            ),
             // No plugin.
             ("apply from: 'a.gradle'", vec![]),
             ("override fun apply(target: Project) {}", vec![]),
             ("public void apply(Project project) {}", vec![]),
             ("copy.apply(action)", vec![]),
             ("id(\"x\").apply(false)", vec![]),
+            ("plugins { id(\"x\").apply(false) }", vec![]),
+            ("apply { it.plugin 'a' }", vec![id("a")]),
         ] {
             let toks = lex(src, true, 64);
             let found = plugins(&toks, &matching(&toks));

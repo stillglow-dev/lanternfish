@@ -59,8 +59,10 @@ use crate::version::Version;
 /// SDKs, `PackageDownload` and flit's metadata. 7: a Gradle plugin counts in
 /// whatever way it is applied, `tool` lines of a `go.mod` and `protoc`
 /// artifacts are read, and folders of workspace members that are links are
-/// noted.
-pub const RESOLVER_VERSION: &str = "7";
+/// noted. 8: every form of a Gradle script that is not known to add nothing
+/// is noted, and so are a build file under another name and an included
+/// build that is not read.
+pub const RESOLVER_VERSION: &str = "8";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;
