@@ -21,10 +21,20 @@ the test files under `ops/` and `scripts/`, the local-path check and the licence
 everything, and `--status` shows who holds the gate. It stops with a
 reason, and never waits, when the disk is too full.
 
-`GATE PASS` needs proof. The plan must be read back whole, and every step it
-demands must be on record as ended well, with the number of tests and of
-script test files that ran. A plan that cannot be written, listed or read,
-or a step that ran nothing, is `GATE FAIL` with the reason.
+`GATE PASS` needs proof. The plan is sealed with its digest when it is made,
+and a plan that does not fit its seal is refused. Every step it demands must
+have ended well; tests must have run, in a command that names every planned
+crate; and every planned script test file must have run exactly once. Anything
+else is `GATE FAIL` with the reason. The counts come from the output of the
+step in question alone, so what a test prints is never read as the gate's or
+nextest's own words. A pass whose verdict cannot be stored, as on a full disk,
+is `GATE BLOCKED`.
+
+Each step writes to a file of its own, which the log names and gets when the
+step has ended. When a step ends, or the gate is stopped, all that the step
+started is ended too, at any depth: TERM first, KILL after ten seconds.
+Nothing else gets a signal. A program that a test starts to outlive the gate
+therefore does not.
 
 Five things make it faster:
 
