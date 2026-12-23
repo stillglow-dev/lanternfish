@@ -45,7 +45,7 @@ async fn slow(State(st): State<St>) -> &'static str {
 }
 
 /// How long `/pause` takes to answer.
-const PAUSE: Duration = Duration::from_secs(3);
+const PAUSE: Duration = Duration::from_secs(5);
 
 async fn pause() -> &'static str {
     tokio::time::sleep(PAUSE).await;
@@ -339,10 +339,11 @@ async fn idle_keep_alive_is_closed_but_a_request_in_flight_is_not() {
     const IDLE: Duration = Duration::from_millis(1_500);
     let l = limits(16, 120_000, 30_000, IDLE.as_millis() as u64);
     let srv = start(l, None, St::default()).await;
-    // Twice the idle timeout in the handler: not cut.
-    const { assert!(PAUSE.as_millis() >= 2 * IDLE.as_millis()) };
-    let (mut c, got) =
-        first_answer(srv.addr, &get_req("/pause", false), Duration::from_secs(5)).await;
+    // More than three times the idle timeout in the handler: not cut, by
+    // the timeout itself or by a multiple of it up to three.
+    const { assert!(PAUSE.as_millis() > 3 * IDLE.as_millis()) };
+    let limit = PAUSE + Duration::from_secs(2);
+    let (mut c, got) = first_answer(srv.addr, &get_req("/pause", false), limit).await;
     assert_eq!(status(&got), Some(200));
     // Then idle on the kept-alive connection: closed by the idle timeout.
     let (_, closed) = read_all(&mut c, Duration::from_secs(3)).await;

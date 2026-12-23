@@ -359,11 +359,16 @@ struct Watched {
     /// While set, a refusal told to wait stays at that point: its wait
     /// begins only when the test clears this.
     at_wait: AtomicBool,
+    /// Refusals that have been told to wait and were let go to do so.
+    begun: AtomicUsize,
 }
 
 impl Watched {
     fn waits(&self) -> usize {
         self.waits.load(Ordering::SeqCst)
+    }
+    fn begun(&self) -> usize {
+        self.begun.load(Ordering::SeqCst)
     }
     fn again(&self) -> usize {
         self.again.load(Ordering::SeqCst)
@@ -402,6 +407,9 @@ impl Authenticator for Watched {
                     std::thread::sleep(Duration::from_millis(5));
                 }
             });
+        }
+        if may {
+            self.begun.fetch_add(1, Ordering::SeqCst);
         }
         may
     }
@@ -604,6 +612,7 @@ fn harness_full(mode: Mode, exchanges: usize, extra: &str, scopes: &str) -> H {
         again: AtomicUsize::new(0),
         release: AtomicBool::new(false),
         at_wait: AtomicBool::new(false),
+        begun: AtomicUsize::new(0),
     });
     let answers = Answers::default();
     let app = answers.watch(router(core(clock.clone()), watched.clone(), &http));
@@ -1686,8 +1695,28 @@ fn a_slow_refetch_is_waited_for_bounded_and_holds_no_exchange_slot() {
     h.fetch.set(Some(jwks(&[&h.signer, &k2])));
     // The fetch does not answer before the test ends.
     h.fetch.hold.store(true, Ordering::SeqCst);
-    // The first callback stays at the start of its wait until the second
-    // sign-in is done, however long that takes: the slot cannot have come
+    // Other sign-ins are made at the start of the wait and all through it. If
+    // the machine stood still for a whole wait, none fell into it, and the
+    // slot during the wait has not been looked at: then once more.
+    let looked = (0..5).any(|i| sign_ins_during_a_wait(&h, &k2, i) > 0);
+    assert!(looked, "no sign-in was done while a callback waited");
+    assert_eq!(h.watched.again(), 0);
+}
+
+/// One callback with a key that `h` does not know, while the key-set fetch is
+/// held (the `nth` such callback, from 0), and sign-ins with a known key
+/// meanwhile. It waits [`KEY_REFETCH_WAIT`] and is refused; each of the others
+/// succeeds. Returns how many began and ended during the wait.
+fn sign_ins_during_a_wait(h: &H, k2: &Signer, nth: usize) -> usize {
+    let sign_in = || {
+        let t = Ticks::start();
+        let s = h.sign_in(&h.token("alice"));
+        assert_alice(&h.search(&s));
+        let took = t.elapsed();
+        assert!(took < KEY_REFETCH_WAIT + Duration::from_secs(1), "{took:?}");
+    };
+    // The callback stays at the start of its wait until the first of the
+    // others is done, however long that takes: the slot cannot have come
     // free by the wait running out.
     h.watched.at_wait.store(true, Ordering::SeqCst);
 
@@ -1696,36 +1725,41 @@ fn a_slow_refetch_is_waited_for_bounded_and_holds_no_exchange_slot() {
     let (c, q, _) = h.start("/search");
     let addr = h.addr.clone();
     let query = format!("code=c-slow&state={}", param(&q, "state"));
-    let (t, before) = (Instant::now(), Ticks::start());
+    let ticks = Arc::new(Ticks::start());
+    let count = ticks.clone();
     let slow = std::thread::spawn(move || {
-        req(
+        let r = req(
             &addr,
             "GET",
             &format!("/auth/callback?{query}"),
             &[("Cookie", &c)],
             "",
-        )
+        );
+        (r, Instant::now(), count.elapsed())
     });
-    while h.watched.waits() == 0 {
-        assert!(t.elapsed() < Duration::from_secs(30), "never waited");
+    while h.watched.waits() == nth {
+        assert!(ticks.elapsed() < Duration::from_secs(30), "never waited");
         std::thread::sleep(Duration::from_millis(5));
     }
-    let before = before.elapsed();
-    // The one exchange slot is free while the first callback waits, and
-    // the second sign-in is not held up: it is done while a wait would last.
-    let ticks = Ticks::start();
-    let s = h.sign_in(&h.token("alice"));
-    assert_alice(&h.search(&s));
-    let second = ticks.elapsed();
-    assert!(
-        second < KEY_REFETCH_WAIT + Duration::from_secs(1),
-        "{second:?}"
-    );
+    let before = ticks.elapsed();
+    // The one exchange slot is free when the callback is about to wait.
+    sign_in();
     assert!(!slow.is_finished(), "answered before its wait");
-    let (t, ticks) = (Instant::now(), Ticks::start());
+    let (t, from) = (Instant::now(), ticks.elapsed());
     h.watched.at_wait.store(false, Ordering::SeqCst);
-    let r = slow.join().unwrap();
-    let (took, counted) = (t.elapsed(), ticks.elapsed());
+    // And it stays free while the callback waits: none of the sign-ins is
+    // refused for want of it, from the start of the wait to its end.
+    let mut during = 0;
+    while !slow.is_finished() {
+        let begun = h.watched.begun() > nth;
+        sign_in();
+        if begun && !slow.is_finished() {
+            during += 1;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (r, end, counted) = slow.join().unwrap();
+    let (took, counted) = (end - t, counted - from);
     assert_eq!(r.status, 400, "{}", r.body);
     assert!(r.cookie(SESSION).is_none());
     // The answer came with the fetch still held: the wait ran out its own
@@ -1735,7 +1769,7 @@ fn a_slow_refetch_is_waited_for_bounded_and_holds_no_exchange_slot() {
         before + counted < KEY_REFETCH_WAIT + Duration::from_millis(1500),
         "{before:?} before the wait, {counted:?} from its start"
     );
-    assert_eq!(h.watched.again(), 0);
+    during
 }
 
 /// 34: with the authorization endpoint on another origin, `form-action`
