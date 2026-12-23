@@ -1888,3 +1888,26 @@ fn a_binary_file_blocks_a_contains_negative() {
         pair("contradicted", "no_match_complete")
     );
 }
+
+/// The response cap can turn every budget claim into a `cap` one: the
+/// answer still names the budget; one that no budget cut does not.
+#[test]
+fn a_cap_over_every_budget_claim_still_names_the_budget() {
+    let f = fixture();
+    let mut c = claim("h/app", "contains", json!({"query": "RetryPolicy;"}));
+    c["id"] = json!("i".repeat(100 << 10));
+    let args = json!({"claims": [c]});
+    for (verify_bytes_batch, also) in [(1, Some(json!(["budget"]))), (1 << 30, None)] {
+        let budgets = Budgets {
+            verify_bytes_batch,
+            ..Budgets::default()
+        };
+        let core = core_with(&f.full, Arc::new(AllVisible::new(t0())), Arm::Full, budgets);
+        let a = answer(&core, &Principal::user("alice"), &args);
+        let e = &a["ok"];
+        assert_eq!(e["results"][0]["reason_code"], "cap", "{e:.400}");
+        let t = &e["truncation_reason"];
+        assert_eq!(t["kind"], "cap", "{t}");
+        assert_eq!(t.get("also"), also.as_ref(), "{t}");
+    }
+}

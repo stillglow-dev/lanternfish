@@ -683,13 +683,13 @@ pub(crate) fn page(
             "these changed paths are not valid UTF-8 and cannot be named here; diff them in a clone",
         ));
     }
+    let budget_cut = d.diff().truncated || budget_nulls > 0 || line_nulls > 0;
     let truncation = match (&cursor, stop) {
-        (Some(_), Some(kind)) => Some(TruncationReason {
-            also: Vec::new(),
-            kind,
-            hint: Some("more changes: pass results.cursor as cursor".into()),
-        }),
-        _ if d.diff().truncated || budget_nulls > 0 || line_nulls > 0 => Some(TruncationReason {
+        (Some(_), Some(kind)) => Some(
+            TruncationReason::new(kind, "more changes: pass results.cursor as cursor")
+                .and(Truncation::Budget, budget_cut),
+        ),
+        _ if budget_cut => Some(TruncationReason {
             also: Vec::new(),
             kind: Truncation::Budget,
             hint: Some("see skipped[]".into()),

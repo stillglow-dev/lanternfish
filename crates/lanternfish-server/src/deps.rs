@@ -1935,28 +1935,29 @@ pub(crate) fn reason(
     let concise =
         (args.get("response_format").and_then(Value::as_str) != Some("detailed")).then_some(tool);
     let capped = cap_results(&mut g.results, g.lists, concise, caps);
-    let reason = if capped {
-        Some(TruncationReason { also: Vec::new(),
-            kind: Truncation::Cap,
-            hint: Some("response size cap: lower limit, narrow with version_range, or drop include_transitive / include_nonprimary".into()),
-        })
+    let first = if capped {
+        Some((
+            Truncation::Cap,
+            "response size cap: lower limit, narrow with version_range, or drop include_transitive / include_nonprimary".to_owned(),
+        ))
     } else if truncated {
-        Some(TruncationReason {
-            also: Vec::new(),
-            kind: Truncation::KLimit,
-            hint: Some(format!("raise limit (at most {MAX_LIMIT})")),
-        })
+        Some((
+            Truncation::KLimit,
+            format!("raise limit (at most {MAX_LIMIT})"),
+        ))
     } else if depth_capped {
-        Some(TruncationReason {
-            also: Vec::new(),
-            kind: Truncation::Cap,
-            hint: Some(format!(
-                "dependents exist beyond max_depth; raise it (at most {MAX_DEPTH})"
-            )),
-        })
+        Some((
+            Truncation::Cap,
+            format!("dependents exist beyond max_depth; raise it (at most {MAX_DEPTH})"),
+        ))
     } else {
         None
     };
+    let reason = first.map(|(kind, hint)| {
+        TruncationReason::new(kind, hint)
+            .and(Truncation::KLimit, truncated)
+            .and(Truncation::Cap, depth_capped)
+    });
     (reason, capped)
 }
 
@@ -1977,6 +1978,38 @@ mod tests {
         let mut small = json!({"truncated": false, "results": [1]});
         assert!(!cap_results(&mut small, &["results"], None, CAPS));
         assert_eq!(small["truncated"], json!(false));
+    }
+
+    /// `limit`, `max_depth` and the response cap can each cut one answer:
+    /// all are named (`max_depth` is a `cap`).
+    #[test]
+    fn every_cut_of_a_graph_answer_is_named() {
+        use Truncation::{Cap, KLimit};
+        let small = || json!({"truncated": false, "results": [1]});
+        let big = || {
+            let rows = vec!["x".repeat(80); 5000];
+            json!({"truncated": false, "results": rows})
+        };
+        let why = |results, truncated, depth_capped| {
+            let mut g = GraphPart {
+                results,
+                truncated,
+                depth_capped,
+                lists: &["results"],
+                skipped: Vec::new(),
+                incomplete: false,
+            };
+            let args = json!({"response_format": "detailed"});
+            let (t, _) = reason(&mut g, "lf_deps_impact", &args, CAPS);
+            t.map(|t| (t.kind, t.also))
+        };
+        assert_eq!(why(small(), false, false), None);
+        assert_eq!(why(small(), true, false), Some((KLimit, vec![])));
+        assert_eq!(why(small(), false, true), Some((Cap, vec![])));
+        assert_eq!(why(small(), true, true), Some((KLimit, vec![Cap])));
+        assert_eq!(why(big(), false, false), Some((Cap, vec![])));
+        assert_eq!(why(big(), false, true), Some((Cap, vec![])));
+        assert_eq!(why(big(), true, false), Some((Cap, vec![KLimit])));
     }
 
     #[test]
