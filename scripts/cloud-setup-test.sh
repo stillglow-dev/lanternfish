@@ -64,7 +64,7 @@ printf '#!/bin/sh\necho "rustc 1.0.0-test"\n' >"$TMP/sysroot/1.0.0-test/bin/rust
 chmod +x "$TMP/sysroot/1.0.0-test/bin/rustc"
 # The copy of rustup made for the user is what "cargo" runs there.
 stub rustup <<'EOS'
-exit 0
+echo "${AS_USER:+user: }rustup $*" >>"$T/rustup.log"
 EOS
 stub cargo <<'EOS'
 echo "cargo $*" >>"$T/cargo.log"
@@ -76,7 +76,7 @@ stub nproc <<'EOS'
 echo 1
 EOS
 stub apt-get <<'EOS'
-exit 0
+echo "apt-get $*" >>"$T/apt.log"
 EOS
 # For the full run, which links what it finds: a Mac's grep is not GNU's.
 stub rg <<'EOS'
@@ -167,6 +167,8 @@ lacks "root: no warning" "$out" WARNING
 has "root: command names the user's git" "$out" "LANTERNFISH_GIT=$PREFIX/bin/git"
 is "root: git built and installed" yes "$(there "$PREFIX/libexec/helper")"
 is "root: toolchain copied" "rustc 1.0.0-test" "$("$TMP/home/.rustup/toolchains/1.0.0-test/bin/rustc" 2>&1)"
+is "root: the copy is the user's default toolchain, for a directory that pins none" 1 \
+  "$(grep -cx 'user: rustup default 1.0.0-test' "$TMP/rustup.log" 2>/dev/null)"
 is "root: fixtures made" 1 "$(lines fixtures.log)"
 is "root: nothing written into the user's HOME as root" "" "$(cat "$TMP/root-writes.log" 2>/dev/null)"
 made="$(lines make.log)"
@@ -310,6 +312,21 @@ out="$(run)"
 has "full run: exits 0" "$out" "exit 0"
 has "full run: ends in the test-user step" "$out" "runuser -u lanternfish-test -- cargo "
 lacks "full run: no warning" "$out" WARNING
+
+# Every program of the caller's but ssh-keygen, which the gate's script tests need.
+mkdir "$TMP/no-ssh"
+while IFS= read -r d; do
+  [ -z "$d" ] || ln -s "$d"/* "$TMP/no-ssh/" 2>/dev/null
+done < <(printf '%s\n' "$PATH" | tr ':' '\n')
+rm -f "$TMP/no-ssh/ssh-keygen"
+reset
+out="$(run PATH="$TMP/bin:$TMP/no-ssh")"
+has "no ssh-keygen: exits 0" "$out" "exit 0"
+has "no ssh-keygen: installed" "$(cat "$TMP/apt.log" 2>/dev/null)" "install -y -qq openssh-client"
+stub ssh-keygen </dev/null
+reset
+out="$(run PATH="$TMP/bin:$TMP/no-ssh")"
+lacks "ssh-keygen is there: not installed again" "$(cat "$TMP/apt.log" 2>/dev/null)" "openssh-client"
 
 # Without cargo-nextest the setup installs the version the gate pins.
 reset

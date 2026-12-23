@@ -110,6 +110,11 @@ prepare_test_user() {
     as_user ln -sf rustup "$TEST_HOME/.cargo/bin/$t" || { no_user "cannot link $t"; return 0; }
   done
 
+  # The one toolchain is the default too: the script tests make workspaces, and
+  # one without a rust-toolchain.toml would have none.
+  as_user "$TEST_HOME/.cargo/bin/rustup" default "${sysroot##*/}" >/dev/null 2>&1 \
+    || warn "$TEST_USER has no default toolchain; some script tests fail"
+
   # git refuses a repository another user owns unless it is named as safe.
   if ! as_user git config --global --get-all safe.directory 2>/dev/null | grep -qxF "$checkout"; then
     as_user git config --global --add safe.directory "$checkout" || { no_user "git config failed for $TEST_USER"; return 0; }
@@ -213,6 +218,9 @@ if [ "$(uname -s)" = "Linux" ]; then
   export DEBIAN_FRONTEND=noninteractive
   if [ -z "$(real_tool rg)" ] || ! grep --version 2>/dev/null | head -1 | grep -q 'GNU grep'; then
     { $SUDO apt-get update -qq && $SUDO apt-get install -y -qq ripgrep grep; } || warn "apt-get could not install ripgrep/grep"
+  fi
+  if ! have ssh-keygen; then # the script tests sign with it
+    { $SUDO apt-get update -qq && $SUDO apt-get install -y -qq openssh-client; } || warn "apt-get could not install openssh-client (ssh-keygen); script tests that sign fail"
   fi
   $SUDO mkdir -p "$TOOL_DIR" || warn "cannot create $TOOL_DIR"
   link_tool rg rg
