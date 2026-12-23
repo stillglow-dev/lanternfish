@@ -2812,10 +2812,111 @@ fn location_check_brackets_object_check_and_over_cap_records() {
     // Confirmed: quarantined as before.
     let (loc, _) = scripted(vec![]);
     fx.loc = Some(loc);
-    assert!(matches!(
-        fx.run(UnixMillis(20)),
-        Outcome::Quarantined { .. }
-    ));
+    let out = run_after_a_kill(&mut fx, UnixMillis(20));
+    assert!(matches!(out, Outcome::Quarantined { .. }), "{out:?}");
+}
+
+/// The run after a fetch of `refs/heads/main` that was killed at a moment the
+/// test does not choose. Nearly always that leaves no lock and this is
+/// [`Fx::run`]. A kill just before git has written its process id beside its
+/// lock, or just after it has removed it, leaves a lock that may be another
+/// process's (see `remove_locks`). In exactly that state the run must refuse
+/// the mirror, and the next one works once the lock is stale. Any other lock
+/// that is left fails the test.
+fn run_after_a_kill(fx: &mut Fx, now: UnixMillis) -> Outcome {
+    if crate::fetch::kill_tests::locked_without_pid(&fx.mirror(), "refs/heads/main") {
+        let got = fx.run_with(None, None, now);
+        assert!(
+            matches!(&got, Err(ReconcileError::Host(HostError::Transient { detail }))
+                if detail == "mirror has a fresh lock file"),
+            "{got:?}"
+        );
+        fx.fetcher.cfg.stale_lock_age = Duration::ZERO;
+    }
+    fx.run(now)
+}
+
+/// The over-cap half of the test above, with the kill at each moment when
+/// git's lock does not say whose it is. The lock stays, the next run refuses
+/// the mirror, and the repository is quarantined once the lock is stale.
+#[test]
+fn a_kill_while_a_lock_has_no_pid_beside_it_delays_the_quarantine() {
+    use crate::fetch::kill_tests::{CAP, MOMENTS_WITHOUT_PID, Stop, locked_without_pid};
+    for (moment, script) in MOMENTS_WITHOUT_PID {
+        let d = tempfile::tempdir().unwrap();
+        let r = Remote::init(&remote_dir(d.path()));
+        r.advance("refs/heads/main");
+        let mut fx = Fx::open(d.path());
+        let mirror = crate::fetch::mirror_dir(&fx.fetcher.cfg.root, &fx.key);
+        let stop = Stop::new(d.path(), &mirror);
+        fx.fetcher.cfg.git.extra_config.push(stop.config());
+        fx.fetcher.cfg.max_mirror_bytes = CAP;
+        // Made before the hook is armed: `git init` runs ref transactions too.
+        fx.fetcher.ensure_mirror(&fx.key).unwrap();
+
+        let (loc, _) = scripted(vec![Ok(()), Err(moved()), Err(moved())]);
+        fx.loc = Some(loc);
+        stop.arm(&format!("{script}\n{}", Stop::OVER_CAP));
+        assert!(fx.run_with(None, None, UnixMillis(10)).is_err());
+        assert!(stop.reached(), "{moment}");
+        assert_eq!(stop.left(), ["refs/heads/main.lock"], "{moment}");
+        assert!(locked_without_pid(&mirror, "refs/heads/main"), "{moment}");
+
+        let (loc, _) = scripted(vec![]);
+        fx.loc = Some(loc);
+        stop.arm(Stop::OVER_CAP);
+        let out = run_after_a_kill(&mut fx, UnixMillis(20));
+        assert!(matches!(out, Outcome::Quarantined { .. }), "{out:?}");
+        assert!(stop.reached(), "{moment}");
+        // The age rule was needed: the refused run came first.
+        assert_eq!(fx.fetcher.cfg.stale_lock_age, Duration::ZERO, "{moment}");
+        check_invariants(&fx.store, &fx.key);
+
+        // A lock that names a process is never taken for one of these.
+        let lock = mirror.join("refs/heads/main.lock");
+        std::fs::write(lock, "").unwrap();
+        std::fs::write(mirror.join("refs/heads/main~pid.lock"), "pid 1\n").unwrap();
+        assert!(!locked_without_pid(&mirror, "refs/heads/main"));
+    }
+}
+
+/// The over-cap half of the test above, with git stopped while it holds its
+/// ref locks: the kill leaves no lock, so the names are dropped although the
+/// location check failed right after it, and the next run quarantines at
+/// once instead of waiting for the lock to age.
+#[test]
+fn a_kill_with_ref_locks_held_does_not_delay_the_quarantine() {
+    use crate::fetch::kill_tests::{CAP, Stop};
+    let d = tempfile::tempdir().unwrap();
+    let r = Remote::init(&remote_dir(d.path()));
+    r.advance("refs/heads/main");
+    let mut fx = Fx::open(d.path());
+    let mirror = crate::fetch::mirror_dir(&fx.fetcher.cfg.root, &fx.key);
+    let stop = Stop::new(d.path(), &mirror);
+    fx.fetcher.cfg.git.extra_config.push(stop.config());
+    fx.fetcher.cfg.max_mirror_bytes = CAP;
+    // Made before the hook is armed: `git init` runs ref transactions too.
+    fx.fetcher.ensure_mirror(&fx.key).unwrap();
+
+    let (loc, calls) = scripted(vec![Ok(()), Err(moved()), Err(moved())]);
+    fx.loc = Some(loc);
+    stop.arm(Stop::OVER_CAP);
+    assert!(fx.run_with(None, None, UnixMillis(10)).is_err());
+    assert!(stop.reached());
+    assert_eq!(calls.lock().unwrap().len(), 3);
+    assert_eq!(stop.left(), stop.kept(&["refs/heads/main.lock"]));
+    // A git before 2.54: the next run finds a lock that may be another's.
+    if !stop.named() {
+        return;
+    }
+
+    let (loc, _) = scripted(vec![]);
+    fx.loc = Some(loc);
+    stop.arm(Stop::OVER_CAP);
+    let out = fx.run_with(None, None, UnixMillis(20));
+    assert!(matches!(out, Ok(Outcome::Quarantined { .. })), "{out:?}");
+    assert!(stop.reached());
+    check_invariants(&fx.store, &fx.key);
 }
 
 /// R61 B2 residual: an attempt that fetches nothing but would still write
