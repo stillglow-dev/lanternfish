@@ -515,71 +515,101 @@ fn lock_evidence(
     }
 }
 
-/// Up to this many names are looked for one by one, which is faster.
-const FEW_NAMES: usize = 32;
+/// Up to this many names are looked for one by one. For more of them the
+/// tables are as fast or faster.
+const FEW_NAMES: usize = 100;
+
+/// One table for the names of [`occurring`] has no more nodes than this and
+/// those of one name.
+const TABLE_NODES: usize = 1 << 15;
 
 /// Which of these occur anywhere in a text. The time goes by the length of
 /// the text and that of the names, not by the product of the two: the names
-/// are put in one tree and the text is gone through once (Aho and Corasick).
+/// are put in tables and the text is gone through once for each.
 fn occurring(text: &str, names: HashSet<String>) -> HashSet<String> {
     if names.len() <= FEW_NAMES {
         return names.into_iter().filter(|n| text.contains(n)).collect();
     }
-    const ROOT: usize = 0;
-    let names: Vec<String> = names.into_iter().collect();
-    // From a node and a byte to the next node.
-    let mut next: HashMap<(usize, u8), usize> = HashMap::new();
-    let mut ends: Vec<Option<usize>> = vec![None];
-    // Each node after the one above it.
-    let mut above: Vec<(usize, u8)> = vec![(ROOT, 0)];
-    // The names by number, where each is and what is left of it.
-    let all = names.iter().enumerate();
-    let mut level: Vec<(usize, usize, &[u8])> = all.map(|(i, n)| (i, ROOT, n.as_bytes())).collect();
-    while !level.is_empty() {
-        let mut deeper = Vec::new();
-        for (i, at, bytes) in level {
-            let Some((b, rest)) = bytes.split_first() else {
-                ends[at] = Some(i);
-                continue;
+    let mut found = HashSet::new();
+    let mut some: Vec<String> = Vec::new();
+    let mut nodes = 0;
+    for name in names {
+        nodes += name.len();
+        some.push(name);
+        if nodes >= TABLE_NODES {
+            look_for(text, std::mem::take(&mut some), &mut found);
+            nodes = 0;
+        }
+    }
+    look_for(text, some, &mut found);
+    found
+}
+
+/// The same for the names of one table (Aho and Corasick). It says for each
+/// node, which is the start of a name, and each byte where to go on: to the
+/// longest end of what was matched that is the start of a name too.
+fn look_for(text: &str, names: Vec<String>, found: &mut HashSet<String>) {
+    const ROOT: u32 = 0;
+    // The bytes that no name has are one kind, the first.
+    let mut kind = [0usize; 256];
+    let mut kinds = 1;
+    for b in names.iter().flat_map(|n| n.bytes()) {
+        if kind[usize::from(b)] == 0 {
+            kind[usize::from(b)] = kinds;
+            kinds += 1;
+        }
+    }
+    // The nodes below each one; the root is below none.
+    let mut next: Vec<u32> = vec![ROOT; kinds];
+    let ends: Vec<u32> = names
+        .iter()
+        .map(|name| {
+            name.bytes().fold(ROOT, |at, b| {
+                let to = at as usize * kinds + kind[usize::from(b)];
+                if next[to] == ROOT {
+                    next[to] = (next.len() / kinds) as u32;
+                    next.resize(next.len() + kinds, ROOT);
+                }
+                next[to]
+            })
+        })
+        .collect();
+    // Where a node has none below it, it goes on like the longest shorter one,
+    // which comes before it in this order.
+    let mut shorter = vec![ROOT; next.len() / kinds];
+    let mut order = vec![ROOT];
+    let mut i = 0;
+    while let Some(&node) = order.get(i) {
+        i += 1;
+        for k in 0..kinds {
+            let to = node as usize * kinds + k;
+            let of_shorter = match node {
+                ROOT => ROOT,
+                _ => next[shorter[node as usize] as usize * kinds + k],
             };
-            let node = *next.entry((at, *b)).or_insert_with(|| {
-                ends.push(None);
-                above.push((at, *b));
-                ends.len() - 1
-            });
-            deeper.push((i, node, rest));
-        }
-        level = deeper;
-    }
-    // Where to go on when the text does not: the longest end of what was
-    // matched that is the start of a name too.
-    let mut shorter = vec![ROOT; ends.len()];
-    let step = |shorter: &[usize], mut at: usize, b: u8| loop {
-        match next.get(&(at, b)) {
-            Some(to) => return *to,
-            None if at == ROOT => return ROOT,
-            None => at = shorter[at],
-        }
-    };
-    for node in 1..above.len() {
-        let (from, b) = above[node];
-        if from != ROOT {
-            shorter[node] = step(&shorter, shorter[from], b);
+            match next[to] {
+                ROOT => next[to] = of_shorter,
+                below => {
+                    shorter[below as usize] = of_shorter;
+                    order.push(below);
+                }
+            }
         }
     }
-    let mut seen = vec![false; ends.len()];
+    let mut seen = vec![false; shorter.len()];
+    seen[ROOT as usize] = true;
     let mut at = ROOT;
-    seen[ROOT] = true;
     for b in text.bytes() {
-        at = step(&shorter, at, b);
-        let mut end = at;
-        while !std::mem::replace(&mut seen[end], true) {
-            end = shorter[end];
+        at = next[at as usize * kinds + kind[usize::from(b)]];
+        seen[at as usize] = true;
+    }
+    for node in order.into_iter().rev() {
+        if seen[node as usize] {
+            seen[shorter[node as usize] as usize] = true;
         }
     }
-    let found = ends.iter().zip(&seen).filter(|(_, seen)| **seen);
-    let found = found.filter_map(|(end, _)| *end);
-    found.map(|i| names[i].clone()).collect()
+    let all = names.into_iter().zip(ends);
+    found.extend(all.filter(|(_, end)| seen[*end as usize]).map(|(n, _)| n));
 }
 
 /// Of each name the yarn descriptors: the specifier, and the version.
@@ -2623,5 +2653,67 @@ mod tests {
         assert_eq!(of.len(), 2);
         assert_eq!(of["@s/a"], [("npm:b@1", "9")]);
         assert_eq!(of["c"], [("2", "9")]);
+    }
+
+    /// Names that end in more than one table are all found, also one that is
+    /// longer than a table.
+    #[test]
+    fn many_long_names_are_found_in_a_text() {
+        let long = "x".repeat(TABLE_NODES + 1);
+        let mut names: HashSet<String> = (0..8000).map(|i| format!("name-{i}-of-many")).collect();
+        names.insert(long.clone());
+        let bytes: usize = names.iter().map(String::len).sum();
+        assert!(bytes > 3 * TABLE_NODES);
+        let there = ["name-7-of-many", "name-1999-of-many", &long];
+        let text = format!("a {} b", there.join("-"));
+        let want: HashSet<String> = there.map(str::to_string).into();
+        assert_eq!(occurring(&text, names), want);
+    }
+
+    /// The evidence of a lockfile for one name that the project declares:
+    /// whether it occurs, and whether it is listed.
+    fn evidence(e: Ecosystem, path: &str, text: &str, name: &str) -> (bool, Option<bool>) {
+        let file = SourceFile {
+            path: path.into(),
+            blob_oid: "b1".into(),
+            kind: FileKind::Lockfile,
+            bytes: text.as_bytes().to_vec(),
+        };
+        let names = BTreeSet::from([name.to_string()]);
+        let declared = BTreeMap::from([((e, String::new()), names)]);
+        let cargo_names = BTreeMap::from([(String::new(), "app".to_string())]);
+        let mut out = Vec::new();
+        lock_evidence(&mut out, &file, text, e, &declared, &cargo_names);
+        assert_eq!(out.len(), 1);
+        (out[0].present, out[0].listed)
+    }
+
+    /// Each ecosystem has its own ways to write one name.
+    #[test]
+    fn a_name_is_found_as_the_lockfile_writes_it() {
+        let cargo = |dependency: &str, name: &str| {
+            let text = format!(
+                "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\
+                 dependencies = [\n \"{dependency}\",\n]\n"
+            );
+            evidence(Ecosystem::Cargo, "Cargo.lock", &text, name)
+        };
+        assert_eq!(cargo("serde_json", "serde-json"), (true, Some(true)));
+        assert_eq!(cargo("serde-json", "serde-json"), (true, Some(true)));
+        assert_eq!(cargo("serde.json", "serde-json"), (false, Some(false)));
+        let python = |written: &str| {
+            let text = format!("[[package]]\nname = \"{written}\"\nversion = \"1.0\"\n");
+            evidence(Ecosystem::Pypi, "poetry.lock", &text, "zope-event-x").0
+        };
+        assert!(python("zope-event-x"));
+        assert!(python("zope_event_x"));
+        assert!(python("Zope.Event.X"));
+        assert!(!python("zope event x"));
+        let npm =
+            r#"{"lockfileVersion":3,"packages":{"node_modules/JSONStream":{"version":"1.0.0"}}}"#;
+        let found = |name| evidence(Ecosystem::Npm, "package-lock.json", npm, name).0;
+        assert!(found("JSONStream"));
+        assert!(found("jsonstream"));
+        assert!(!found("json-stream"));
     }
 }
