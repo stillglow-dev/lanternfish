@@ -528,10 +528,12 @@ struct Spread {
 /// known: `allprojects`, `subprojects`, or `configure(...)` over one of
 /// them (filtered or not). Any other `configure(...)` argument is opaque.
 fn spread_of(blocks: &[Block]) -> Option<Spread> {
-    let b = blocks
-        .iter()
-        .rev()
-        .find(|b| matches!(b.name.as_str(), "allprojects" | "subprojects" | "configure"))?;
+    let b = blocks.iter().rev().find(|b| match b.name.as_str() {
+        "allprojects" | "subprojects" => true,
+        // `x.configure { ... }` is for `x`, a task or the like.
+        "configure" => !b.head.is_empty(),
+        _ => false,
+    })?;
     let over = match b.name.as_str() {
         "configure" => b.head.first().map(|t| t.text.as_str())?,
         n => n,
@@ -1254,7 +1256,7 @@ impl Scanner<'_> {
             match b.name.as_str() {
                 "allprojects" => return all(true),
                 "subprojects" => return all(false),
-                "configure" => {
+                "configure" if !b.head.is_empty() => {
                     return spread_of(std::slice::from_ref(b)).map_or(On::Others, On::Spread);
                 }
                 "project" => {
@@ -1263,8 +1265,10 @@ impl Scanner<'_> {
                         _ => On::Others,
                     };
                 }
-                "beforeProject" | "afterProject" | "beforeEvaluate" | "projectsLoaded"
-                | "projectsEvaluated" => return On::Others,
+                "beforeProject" | "afterProject" | "beforeEvaluate" => return On::Others,
+                // These get the build, and in the script of a project a name
+                // is still one of that project.
+                "projectsLoaded" | "projectsEvaluated" if self.settings => return On::Others,
                 _ => {}
             }
             match b.label.as_deref() {

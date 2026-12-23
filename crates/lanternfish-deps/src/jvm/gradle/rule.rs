@@ -207,6 +207,7 @@ const KEYWORDS: &[&str] = &[
 const HARMLESS: &[&str] = &[
     "arrayOf",
     "because",
+    "canCompileOrRun",
     "capitalize",
     "check",
     "compareTo",
@@ -384,7 +385,7 @@ const NAMES: &[&str] = &[
 /// Whether `s` is the name of a configuration that Gradle, or a plugin that
 /// many builds have, makes: one of a fixed list, or that of a source set or
 /// a variant (`testImplementation`, `commonMainApi`).
-fn is_configuration(s: &str) -> bool {
+pub(super) fn is_configuration(s: &str) -> bool {
     const WHOLE: &[&str] = &[
         "annotationProcessor",
         "api",
@@ -1203,7 +1204,7 @@ fn given_whole(v: &View<'_>, i: usize) -> bool {
 pub(super) struct Own<'t> {
     /// Configurations: `configurations { x }`, `configurations.create("x")`,
     /// `val x by configurations.creating`.
-    configurations: HashSet<&'t str>,
+    pub(super) configurations: HashSet<&'t str>,
     /// Functions, and variables that hold a closure.
     pub(super) functions: HashSet<&'t str>,
     /// Variables: `def x =`, `val x`, `String x =`.

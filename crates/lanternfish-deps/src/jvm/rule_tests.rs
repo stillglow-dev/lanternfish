@@ -309,6 +309,7 @@ fn a_project_that_another_script_reaches_is_noted() {
         "x(project(':svc').configurations.api.files)\n",
         "x(project(':svc').configurations.api)\n",
         "def v = project(':svc').version\n",
+        "dependencies { def d = api project(':svc') }\n",
         "x(project(':svc').extensions.getByType(JavaPluginExtension).sourceSets)\n",
     ] {
         let s = format!("dependencies.add('api', d)\n{s}");
@@ -438,11 +439,28 @@ fn what_only_reads_is_not_noted() {
         ),
         (
             kts,
+            "dependencies { if (chain.canCompileOrRun(JavaLanguageVersion.of(11))) { api(\"g:a:1\") } }\n",
+        ),
+        (
+            kts,
             "dependencies { if (Math.max(1, 2) > 1) { api(\"g:a:1\") } }\n",
         ),
     ] {
         assert!(!noted(kotlin, s), "{s}");
     }
+    // The filter of a jar, set up in a closure of its own, is for no project.
+    let filter = "tasks.named('shadowJar').configure {\n    dependencies { exclude(dependency('a:.*')) }\n}\n";
+    let more = [("other/build.gradle", filter)];
+    assert_eq!(told("", "", &more).1, [""; 0]);
+    // The build is what this closure gets, so its names are the script's.
+    let later = "gradle.projectsEvaluated { dependencies { api 'g:a:1' } }\n";
+    assert_eq!(told("", "", &[("other/build.gradle", later)]).1, [""; 0]);
+    let each = "gradle.beforeProject { dependencies { api 'g:a:1' } }\n";
+    assert!(svc_noted("", "", &[("other/build.gradle", each)]));
+    // The list of projects is not read, so any project can be in it.
+    let list = "configure(libraries) { dependencies { api 'g:a:1' } }\n";
+    assert!(svc_noted(list, "", &[]));
+    assert!(svc_noted("", "", &[("other/build.gradle", list)]));
     // What looks like it and may add one.
     for (kotlin, s) in [
         (groovy, "configurations.all { it.more(d) }\n"),

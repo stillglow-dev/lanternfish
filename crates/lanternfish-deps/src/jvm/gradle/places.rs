@@ -44,6 +44,7 @@ const SAME: &[&str] = &[
     "ifPresent",
     "let",
     "onEach",
+    "projectsEvaluated",
     "repeat",
     "switch",
     "times",
@@ -857,7 +858,7 @@ pub(super) fn others(v: &View<'_>, claims: &[(usize, usize)], own: &Own<'_>) -> 
             });
         if let Some(s) = path {
             // A statement of its own only has the project evaluated.
-            let alone = to == after && v.begins(i);
+            let alone = to == after && (v.begins(i) || notation(v, i, own));
             if given || adding || !(ends || alone) {
                 out.paths.insert(s.text.clone());
             }
@@ -874,6 +875,19 @@ pub(super) fn others(v: &View<'_>, claims: &[(usize, usize)], own: &Own<'_>) -> 
         }
     }
     out
+}
+
+/// Whether the project at `i` is what a configuration takes in Groovy:
+/// `def d = api project(":x")`.
+fn notation(v: &View<'_>, i: usize, own: &Own<'_>) -> bool {
+    let line = v.toks.get(i).map(|t| t.line);
+    v.back(i, 1).is_some_and(|b| {
+        let config = own.configurations.contains(b.text.as_str());
+        b.kind == Kind::Ident
+            && Some(b.line) == line
+            && (config || super::rule::is_configuration(&b.text))
+            && !own.functions.contains(b.text.as_str())
+    })
 }
 
 /// Whether a name in the block at `i` is looked up in the same project as
