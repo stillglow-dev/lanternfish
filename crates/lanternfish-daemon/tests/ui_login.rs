@@ -31,7 +31,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::process::Command;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -44,7 +44,7 @@ use lanternfish_index::SpikeEngine;
 use lanternfish_server::clock::ManualClock;
 use lanternfish_server::core::{Core, CoreConfig};
 use lanternfish_server::http::{HttpConfig, router};
-use lanternfish_server::principal::{Authenticator, KEY_REFETCH_WAIT};
+use lanternfish_server::principal::{AuthError, Authenticator, KEY_REFETCH_WAIT, Principal};
 use lanternfish_server::snapshot::{IndexSnapshot, SpikeSnapshot, StaticSource};
 use lanternfish_server::visibility::RefSetVisibility;
 use lanternfish_server::web::login::s256;
@@ -336,6 +336,70 @@ const SESSION: &str = "__Host-lf_session";
 
 // ---------------------------------------------------------------- harness
 
+/// The authenticator the server is given: the real one, with a record of
+/// which refusals waited for a key-set fetch and how those waits ended. It
+/// tells the two apart without timing a request.
+#[derive(Debug)]
+struct Watched {
+    inner: Arc<OidcAuthenticator>,
+    fetch: Arc<FakeFetch>,
+    /// Refusals told to wait for the pending fetch.
+    waits: AtomicUsize,
+    /// Waits that a fetch ended (the others ran out their bound).
+    again: AtomicUsize,
+    /// Let the held fetch answer once the next refusal has been told
+    /// whether to wait.
+    release: AtomicBool,
+}
+
+impl Watched {
+    fn waits(&self) -> usize {
+        self.waits.load(Ordering::SeqCst)
+    }
+    fn again(&self) -> usize {
+        self.again.load(Ordering::SeqCst)
+    }
+    /// Hold the next fetch until a refusal has asked whether to wait for
+    /// it, so that the fetch is still pending then on any machine.
+    fn hold_until_asked(&self) {
+        self.release.store(true, Ordering::SeqCst);
+        self.fetch.hold.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Authenticator for Watched {
+    fn authenticate(&self, bearer: &str) -> Result<Principal, AuthError> {
+        self.inner.authenticate(bearer)
+    }
+    fn authenticate_again(&self, bearer: &str) -> Result<Principal, AuthError> {
+        self.again.fetch_add(1, Ordering::SeqCst);
+        self.inner.authenticate_again(bearer)
+    }
+    fn key_epoch(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        self.inner.key_epoch()
+    }
+    fn key_refetch_may_help(&self, bearer: &str, epoch: u64) -> bool {
+        let may = self.inner.key_refetch_may_help(bearer, epoch);
+        if may {
+            self.waits.fetch_add(1, Ordering::SeqCst);
+        }
+        if self.release.swap(false, Ordering::SeqCst) {
+            self.fetch.hold.store(false, Ordering::SeqCst);
+        }
+        may
+    }
+}
+
+/// Releases a held fetch when dropped, so that the refresher can be joined
+/// (also when an assertion fails).
+struct Unhold(Arc<FakeFetch>);
+
+impl Drop for Unhold {
+    fn drop(&mut self) {
+        self.0.hold.store(false, Ordering::SeqCst);
+    }
+}
+
 struct H {
     srv: TlsServer,
     iss: String,
@@ -344,6 +408,7 @@ struct H {
     fetch: Arc<FakeFetch>,
     cache: Arc<JwksCache>,
     auth: Arc<OidcAuthenticator>,
+    watched: Arc<Watched>,
     flow: Arc<CodeFlow>,
     addr: String,
     _dir: tempfile::TempDir,
@@ -514,7 +579,14 @@ fn harness_full(mode: Mode, exchanges: usize, extra: &str, scopes: &str) -> H {
         ui: Some(ui),
         ..HttpConfig::default()
     };
-    let app = router(core(clock.clone()), auth.clone(), &http);
+    let watched = Arc::new(Watched {
+        inner: auth.clone(),
+        fetch: fetch.clone(),
+        waits: AtomicUsize::new(0),
+        again: AtomicUsize::new(0),
+        release: AtomicBool::new(false),
+    });
+    let app = router(core(clock.clone()), watched.clone(), &http);
     let addr = serve(app);
     H {
         srv,
@@ -524,6 +596,7 @@ fn harness_full(mode: Mode, exchanges: usize, extra: &str, scopes: &str) -> H {
         fetch,
         cache,
         auth,
+        watched,
         flow,
         addr,
         _dir: dir,
@@ -1442,6 +1515,7 @@ fn unknown_kids_cause_one_refetch_per_interval() {
         cross_authorize: false,
     });
     let _r = Refresher::start(&h.cache);
+    let _u = Unhold(h.fetch.clone());
     let stranger = Signer::rsa(RSA_B, "never-served");
     let before = h.fetch.calls();
 
@@ -1449,11 +1523,12 @@ fn unknown_kids_cause_one_refetch_per_interval() {
     h.token_answer(json!({"access_token": stranger.token(&h.claims("alice")),
                           "token_type": "Bearer"}));
     let (c, q, _) = h.start("/search");
-    let t = Instant::now();
+    h.watched.hold_until_asked();
     let r = h.callback(Some(&c), &format!("code=c-x&state={}", param(&q, "state")));
     assert_eq!(r.status, 400, "{}", r.body);
     assert!(r.cookie(SESSION).is_none());
-    assert!(t.elapsed() < KEY_REFETCH_WAIT + Duration::from_secs(1));
+    assert_eq!(h.watched.waits(), 1, "waited for the refetch");
+    assert_eq!(h.watched.again(), 1, "the refetch ended the wait");
     assert_eq!(h.fetch.calls(), before + 1, "one refetch");
     assert!(h.flow.counters.snapshot().contains(&("token_refused", 1)));
 
@@ -1462,7 +1537,6 @@ fn unknown_kids_cause_one_refetch_per_interval() {
     let addr = h.addr.clone();
     let iss = h.iss.clone();
     let now = h.now();
-    let t = Instant::now();
     let flood: Vec<_> = (0..40)
         .map(|i| {
             let addr = addr.clone();
@@ -1474,12 +1548,11 @@ fn unknown_kids_cause_one_refetch_per_interval() {
         .collect();
     // A valid sign-in (known key) meanwhile.
     let s = h.sign_in(&h.token("alice"));
-    let valid = t.elapsed();
     for f in flood {
         assert_eq!(f.join().unwrap(), 401);
     }
-    assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
-    assert!(valid < Duration::from_secs(2), "{valid:?}");
+    // No refusal of the flood waited, so none could hold up the sign-in.
+    assert_eq!(h.watched.waits(), 1, "a refusal of the flood waited");
     assert_alice(&h.search(&s));
     assert_eq!(
         h.fetch.calls(),
@@ -1517,25 +1590,25 @@ fn a_failed_refetch_gives_the_same_refusal() {
         cross_authorize: false,
     });
     let _r = Refresher::start(&h.cache);
+    let _u = Unhold(h.fetch.clone());
     let k2 = Signer::rsa(RSA_B, "k2");
     h.fetch.set(None);
     let before = h.fetch.calls();
     h.token_answer(json!({"access_token": k2.token(&h.claims("alice")),
                           "token_type": "Bearer"}));
     let (c, q, _) = h.start("/search");
-    let t = Instant::now();
+    h.watched.hold_until_asked();
     let r = h.callback(Some(&c), &format!("code=c-f&state={}", param(&q, "state")));
-    let took = t.elapsed();
     assert_eq!(r.status, 400, "{}", r.body);
     assert!(r.cookie(SESSION).is_none());
-    assert!(took < KEY_REFETCH_WAIT, "{took:?}");
+    assert_eq!(h.watched.waits(), 1, "waited for the refetch");
+    assert_eq!(h.watched.again(), 1, "the failed fetch ended the wait");
     assert_eq!(h.fetch.calls(), before + 1);
     assert!(h.flow.counters.snapshot().contains(&("token_refused", 1)));
     // The same token as an agent: 401, at once (the interval has not
     // passed, nothing is pending).
-    let t = Instant::now();
     assert_eq!(tool_call(&h.addr, &k2.token(&h.claims("alice"))), 401);
-    assert!(t.elapsed() < Duration::from_millis(500));
+    assert_eq!(h.watched.waits(), 1, "waited with nothing pending");
     assert_eq!(h.fetch.calls(), before + 1);
 }
 
@@ -1552,9 +1625,11 @@ fn a_slow_refetch_is_waited_for_bounded_and_holds_no_exchange_slot() {
         1,
     );
     let _r = Refresher::start(&h.cache);
+    let _u = Unhold(h.fetch.clone());
     let k2 = Signer::rsa(RSA_B, "k2");
     h.fetch.set(Some(jwks(&[&h.signer, &k2])));
-    *h.fetch.delay.lock().unwrap() = KEY_REFETCH_WAIT + Duration::from_secs(2);
+    // The fetch does not answer before the test ends.
+    h.fetch.hold.store(true, Ordering::SeqCst);
 
     h.token_answer(json!({"access_token": k2.token(&h.claims("alice")),
                           "token_type": "Bearer"}));
@@ -1571,7 +1646,10 @@ fn a_slow_refetch_is_waited_for_bounded_and_holds_no_exchange_slot() {
             "",
         )
     });
-    std::thread::sleep(Duration::from_millis(500));
+    while h.watched.waits() == 0 {
+        assert!(t.elapsed() < Duration::from_secs(30), "never waited");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     // The one exchange slot is free while the first callback waits.
     let s = h.sign_in(&h.token("alice"));
     assert_alice(&h.search(&s));
@@ -1579,11 +1657,11 @@ fn a_slow_refetch_is_waited_for_bounded_and_holds_no_exchange_slot() {
     let took = t.elapsed();
     assert_eq!(r.status, 400, "{}", r.body);
     assert!(r.cookie(SESSION).is_none());
+    // The answer came with the fetch still held: the wait ran out its own
+    // bound. (A wait with no bound would fail `req`'s read timeout. The
+    // length of the bound is pinned by `principal.rs`'s own test.)
     assert!(took >= KEY_REFETCH_WAIT, "{took:?}");
-    assert!(
-        took < KEY_REFETCH_WAIT + Duration::from_millis(1500),
-        "{took:?}"
-    );
+    assert_eq!(h.watched.again(), 0);
 }
 
 /// 34: with the authorization endpoint on another origin, `form-action`
