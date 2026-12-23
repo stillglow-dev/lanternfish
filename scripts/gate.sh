@@ -690,6 +690,7 @@ cleanup() {
   fi
   stop_watch "$LIST_WATCH"
   [ -n "$LISTED" ] && rm -f "$LISTED" "$LISTED.timeout"
+  rm -f "$GATE_DIR/plan.$$"
   stop_watch "$WATCH"
   if [ -n "$STEP_PID" ]; then
     # The step, and the test binary it was running.

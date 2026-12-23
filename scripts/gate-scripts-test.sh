@@ -200,6 +200,16 @@ pkill() {
   sleep "${PKILL_LATE:-0}"
   command pkill "$@"
 }
+# In the mode "plan" the gate is told to stop while its plan is made.
+python3() {
+  command python3 "$@"
+  local rc=$?
+  if [ "$MODE" = plan ]; then
+    : >"$REC/planned"
+    kill -TERM $$
+  fi
+  return "$rc"
+}
 # The watcher of the disk notes itself and its sleep.
 sleep() {
   if [ "$1" = 20 ]; then bash -c 'note sleeper $$; note watcher $PPID; exec sleep 20'; else command sleep "$1"; fi
@@ -509,6 +519,10 @@ truth "the gate is killed before the runner is there: no file is started" \
   "$([ -e "$REC/runner.starts" ] && [ ! -e "$REC/ran" ]; echo $?)" "$(cat "$REC/ran" 2>&1)"
 kill -KILL -- "-$group" 2>/dev/null
 rm -rf "$LF_GATE_DIR/lock"
+
+gate plan
+truth "a gate stopped while it makes its plan leaves no file of it" \
+  "$([ "$rc" = 130 ] && [ -e "$REC/planned" ] && ! ls "$LF_GATE_DIR"/plan.* >/dev/null 2>&1; echo $?)" "exit $rc, $out, $(ls "$LF_GATE_DIR")"
 
 # ---- a gate that ignores HUP, as under nohup, goes on after one
 START=(python3 -I -c 'import os, signal, sys
