@@ -4840,6 +4840,7 @@ mod tests {
         PythonDotnetParser.parse(&ParseInput {
             snapshot: &s,
             files,
+            unread: &[],
             gitlinks: &[],
             superproject_url: "",
             limits,

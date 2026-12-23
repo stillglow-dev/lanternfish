@@ -1761,6 +1761,7 @@ fn graph_write_carries_build_facts_joined_to_modules_and_dependencies() {
         let output = crate::jvm::JvmParser.parse(&ParseInput {
             snapshot: &sid,
             files: &fl,
+            unread: &[],
             gitlinks: &[],
             superproject_url: "",
             limits: &Limits::DEFAULT,

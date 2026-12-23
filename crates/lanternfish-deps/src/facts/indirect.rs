@@ -349,7 +349,8 @@ fn read_notes(conn: &Connection, snapshot: i64) -> Result<Notes> {
           WHERE snapshot_id = ?1
             AND (code = 'unevaluated-expression'
                  OR (severity = 'warn' AND code IN ('size-cap', 'depth-cap', 'count-cap',
-                                                    'parse-error', 'not-utf8', 'missing-blob'))
+                                                    'parse-error', 'not-utf8', 'missing-blob',
+                                                    'excluded-by-config'))
                  OR (code = 'parse-error' AND message IN (?2, ?3, ?4)))",
     )?;
     let [npm, cargo, gradle] = unclaimed_lock::ALL;

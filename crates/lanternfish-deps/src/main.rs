@@ -6,7 +6,8 @@ use clap::{Args, Parser, Subcommand};
 use lanternfish_core::Manifest;
 use lanternfish_deps::query::{self, Filters, IMPACT_DEFAULT_SCOPES, Visible, parse_coordinate};
 use lanternfish_deps::{
-    EcosystemParser, Limits, ParserGroup, Resolution, Scope, resolve, stats, store,
+    EcosystemParser, ExtractOptions, NeverIndexContent, ParserGroup, Resolution, Scope, resolve,
+    stats, store,
 };
 use serde::Serialize;
 
@@ -44,6 +45,11 @@ enum Cmd {
         /// and fail unless it equals the cached result (0 = never).
         #[arg(long, default_value_t = 0)]
         verify_cache_every: u64,
+        /// Do not read lockfiles that match this glob (repeatable). Pass the
+        /// `never_index_content` list of the index that is served with the
+        /// graph; the graph records it.
+        #[arg(long = "never-index-content", value_name = "GLOB")]
+        never_index_content: Vec<String>,
     },
     /// Hand-check sheets for build facts (design build-facts §9b): a
     /// seeded, stratified precision sample per ecosystem with every cited
@@ -278,6 +284,7 @@ fn build(
     only: Vec<String>,
     stats_out: Option<PathBuf>,
     all_refs: Option<u64>,
+    never: Vec<String>,
 ) -> Result<()> {
     if out.extension().and_then(|e| e.to_str()) != Some("db") {
         bail!("--out must be a .db file, got {}", out.display());
@@ -286,18 +293,26 @@ fn build(
         .with_context(|| format!("load manifest {}", manifest_path.display()))?;
     let owned = lanternfish_deps::default_parsers();
     let parsers: Vec<&dyn EcosystemParser> = owned.iter().map(|p| p.as_ref()).collect();
-    let limits = Limits::DEFAULT;
+    let opts = ExtractOptions {
+        never_index_content: NeverIndexContent::new(never)?,
+        ..ExtractOptions::default()
+    };
+    if let Some(dir) = out.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    }
+    let mut writer = store::GraphWriter::create(&out)?;
     let mut cache = all_refs.map(|every| {
         let mut c = lanternfish_deps::ExtractCache::default();
         c.verify_every = every;
         c
     });
-    let mut corpus = lanternfish_deps::extract_corpus_with(
+    let mut corpus = lanternfish_deps::extract_corpus_into(
         &manifest,
         &only,
         &parsers,
-        &limits,
+        &opts,
         cache.as_mut(),
+        Some(&mut writer.locks()),
         |r| eprintln!("extract {r}"),
     )?;
     summary_extract(cache.as_ref());
@@ -361,13 +376,15 @@ fn build(
             serde_json::to_string(&cache.as_ref().map(|c| &c.stats))?,
         ),
         ("files_read", serde_json::to_string(&summary.files_read)?),
+        // What the server compares with the list of the index it serves.
+        (
+            store::META_NEVER_INDEX_CONTENT,
+            serde_json::to_string(&opts.never_index_content.globs())?,
+        ),
     ];
-    if let Some(dir) = out.parent() {
-        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    }
     let pins = lanternfish_deps::facts::pins::compute(&manifest, &corpus);
     eprintln!("pins: {} (target, commit) pairs", pins.len());
-    store::write_with(&out, &corpus, &resolved, &meta, Some(&pins))?;
+    writer.finish(&corpus, &resolved, &meta, Some(&pins))?;
     println!("{}", serde_json::to_string_pretty(&summary)?);
     eprintln!("wrote {}", out.display());
     if let Some(p) = stats_out {
@@ -602,12 +619,14 @@ fn agreement(
     let owned = lanternfish_deps::default_parsers();
     let parsers: Vec<&dyn EcosystemParser> = owned.iter().map(|p| p.as_ref()).collect();
     let mut cache = all_refs.then(lanternfish_deps::ExtractCache::default);
-    let corpus = lanternfish_deps::extract_corpus_with(
+    let mut scratch = store::GraphWriter::scratch()?;
+    let corpus = lanternfish_deps::extract_corpus_into(
         &manifest,
         &only,
         &parsers,
-        &Limits::DEFAULT,
+        &ExtractOptions::default(),
         cache.as_mut(),
+        Some(&mut scratch.locks()),
         |r| eprintln!("extract {r}"),
     )?;
     let report = lanternfish_deps::facts::agreement::corpus_report(&corpus);
@@ -630,12 +649,14 @@ fn main() -> Result<()> {
             stats,
             all_refs,
             verify_cache_every,
+            never_index_content,
         } => build(
             manifest,
             out,
             only,
             stats,
             all_refs.then_some(verify_cache_every),
+            never_index_content,
         ),
         Cmd::Agreement {
             manifest,
