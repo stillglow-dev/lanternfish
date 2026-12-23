@@ -875,7 +875,10 @@ mod tests {
         assert_eq!(a.tries.load(SeqCst), 1);
         a.ready.store(true, SeqCst);
         a.tx.send_modify(|n| *n += 1);
-        let p = call.await;
+        // Ready at once: the end of the fetch ends the wait, not its bound.
+        let Poll::Ready(p) = poll_once(call) else {
+            panic!("still waiting after the fetch ended");
+        };
         assert_eq!(p.unwrap().id.as_str(), "alice");
         assert_eq!(a.tries.load(SeqCst), 2);
 

@@ -4907,29 +4907,38 @@ fn list_commits_page_waiting_for_its_chain_honours_cancel() {
             assert!(Instant::now() < give_up, "the holder never started");
             std::thread::sleep(Duration::from_millis(10));
         }
-        let cancelled = CancelToken::new();
-        cancelled.cancel();
-        let e = tools::call(
-            &core,
-            &Principal::user("bob"),
-            "list_commits",
-            &resume,
-            cancelled,
-        )
-        .expect_err("a cancelled page answers cancelled");
-        assert_eq!(e.code, lanternfish_server::error::ErrorCode::Cancelled);
-        assert!(!holder.is_finished(), "waited for the other page");
-        let e = tools::call(
-            &core,
-            &Principal::user("bob"),
-            "list_commits",
-            &resume,
-            CancelToken::deadline_after_checks(3),
-        )
-        .expect_err("a page whose deadline passes while waiting is refused");
-        assert_eq!(e.code, lanternfish_server::error::ErrorCode::Overloaded);
-        assert!(!holder.is_finished(), "waited for the other page");
-        // Both answers came with the holder's walk still held. A page that
+        // Each refusal many times over, so that one that comes late adds up:
+        // together they take a small part of the limit, and half a second's
+        // delay in each is past it.
+        const TIMES: usize = 20;
+        const LIMIT: Duration = Duration::from_secs(10);
+        let refused = |token: &dyn Fn() -> CancelToken, code, why: &str| {
+            let t0 = Instant::now();
+            for _ in 0..TIMES {
+                let bob = Principal::user("bob");
+                let e = tools::call(&core, &bob, "list_commits", &resume, token()).expect_err(why);
+                assert_eq!(e.code, code);
+                assert!(!holder.is_finished(), "waited for the other page");
+                let took = t0.elapsed();
+                assert!(took < LIMIT, "{why}, but late: {took:?}");
+            }
+        };
+        let cancelled = || {
+            let c = CancelToken::new();
+            c.cancel();
+            c
+        };
+        refused(
+            &cancelled,
+            lanternfish_server::error::ErrorCode::Cancelled,
+            "a cancelled page answers cancelled",
+        );
+        refused(
+            &|| CancelToken::deadline_after_checks(3),
+            lanternfish_server::error::ErrorCode::Overloaded,
+            "a page whose deadline passes while waiting is refused",
+        );
+        // All the answers came with the holder's walk still held. A page that
         // waited for it instead would have left the walk to be cut off at
         // the wall, and the holder without its commits.
         t.mark("enum-slow-all", false);

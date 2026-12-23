@@ -1262,14 +1262,16 @@ fn hung_code_exchanges_do_not_starve_other_requests() {
     }
 
     // An agent's tool call and a signed-in page, while the exchanges hang.
-    let timed = |f: Box<dyn FnOnce() -> u16 + Send>| {
+    // Each many times over: a starved request is not answered at all, and
+    // one that is only slowed adds up (1.5 s each is past the limit, which
+    // is far above what the twenty take together).
+    let timed = |f: Box<dyn Fn() -> u16 + Send>| {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(f());
+            let all: Vec<u16> = (0..20).map(|_| f()).collect();
+            let _ = tx.send(all);
         });
-        // Answered while the exchanges still hang, or starved: a starved
-        // request is not answered at all, so the minute only ends that.
-        rx.recv_timeout(Duration::from_secs(60))
+        rx.recv_timeout(Duration::from_secs(30))
     };
     let (addr, auth) = (s.addr.clone(), format!("Bearer {ALICE}"));
     let api_host = s.host.clone();
@@ -1301,10 +1303,10 @@ fn hung_code_exchanges_do_not_starve_other_requests() {
     let peak = flow.peak.load(Ordering::SeqCst);
     let done_early = callbacks.iter().filter(|h| h.is_finished()).count();
     flow.hang(false);
-    let api = api.expect("the API call was starved by hung code exchanges");
-    let page = page.expect("the signed-in page was starved by hung code exchanges");
-    assert_eq!(api, 200);
-    assert_eq!(page, 200);
+    let api = api.expect("the API calls were starved or slowed by hung code exchanges");
+    let page = page.expect("the signed-in pages were starved or slowed by hung code exchanges");
+    assert_eq!(api, [200; 20]);
+    assert_eq!(page, [200; 20]);
     assert_eq!(peak, 2, "exchanges at once");
     assert_eq!(done_early, 4, "callbacks past the bound answered at once");
 
