@@ -660,6 +660,8 @@ open(a["--out"], "w").write("".join(
     # at one point of one brew call: writes the file `at`, waits for `go`.
     #   started  the brew has just been started
     #   waiting  the helper is inside a wait for the brew
+    #   forked   the brew's process is there, with the signal handling the
+    #            helper gives it, but has no session of its own yet
     STOPPING_PYTHON = r"""#!%s -I
 import os, runpy, subprocess, sys, time
 if not (len(sys.argv) > 2 and sys.argv[2].endswith("/tlimit.py") and os.environ["STOP_CALL"] in sys.argv):
@@ -676,6 +678,13 @@ if os.environ["STOP_AT"] == "started":
         init(self, *a, **k)
         stop()
     subprocess.Popen.__init__ = stopping_init
+elif os.environ["STOP_AT"] == "forked":
+    popen = subprocess.Popen
+    first = "import os, sys, time\n" \
+            "open(os.environ['FAKE'] + '/at', 'w').close()\n" \
+            "while not os.path.exists(os.environ['FAKE'] + '/go'): time.sleep(0.02)\n" \
+            "os.setsid()\nos.execv(sys.argv[1], sys.argv[1:])"
+    subprocess.Popen = lambda cmd, start_new_session: popen([sys.executable, "-I", "-c", first] + cmd)
 else:
     waitpid, stopped = os.waitpid, []
     def stopping_waitpid(pid, flags):
@@ -834,6 +843,22 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 self.assertEqual(self.interrupted({"FAKE_HANG": "test", "FAKE_SLOW": "uninstall"}, drive), rc)
                 self.assertEqual(self.undo_calls(), ["brew uninstall --force lfrg", "uninstalled", "brew untap lf-ci/local"])
 
+    def test_a_signal_as_the_cleanup_starts_a_brew_does_not_stop_that_brew(self):
+        # The signal reaches the group while the brew's process is still in it.
+        import os, signal, time
+        self.shim("python3", self.STOPPING_PYTHON % sys.executable)
+        for call in ("uninstall", "untap"):
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                with self.subTest(call=call, sig=sig):
+                    def drive(p):
+                        self.await_file("hanging")
+                        os.kill(p.pid, signal.SIGTERM)
+                        self.await_file("at")
+                        os.killpg(p.pid, sig)
+                        time.sleep(0.3)
+                        (self.fake / "go").write_text("")
+                    self.assertEqual(self.interrupted({"FAKE_HANG": "test", "STOP_CALL": call, "STOP_AT": "forked"}, drive), 143)
+
     def test_these_tests_do_not_depend_on_the_callers_signals(self):
         import os, signal
         for s in (signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGHUP):
@@ -874,18 +899,19 @@ exec {sys.executable} "$@"
                 self.assertEqual(self.undo_calls(),
                                  ["brew uninstall --force lfrg", "uninstalled", "brew untap stillglow-dev/tap"])
 
-    def test_a_caller_that_ignores_term_does_not_slow_the_end(self):
+    def test_a_signal_that_the_caller_ignores_does_not_end_or_slow_the_run(self):
         import os, signal, time
-        for mode in ("local", "published"):
-            with self.subTest(mode=mode):
+        for mode, name, end, want in (("local", "TERM", signal.SIGINT, 130), ("published", "TERM", signal.SIGINT, 130),
+                                      ("local", "HUP", signal.SIGTERM, 143), ("local", "INT", signal.SIGTERM, 143)):
+            with self.subTest(mode=mode, ignored=name):
                 def drive(p):
                     self.await_file("hanging")
-                    os.killpg(p.pid, signal.SIGTERM)  # ignored, so the run goes on
+                    os.killpg(p.pid, getattr(signal, "SIG" + name))  # the run goes on
                     time.sleep(0.5)
                     self.assertEqual(self.undo_calls(), [])
                     self.t0 = time.monotonic()
-                    os.kill(p.pid, signal.SIGINT)
-                self.assertEqual(self.interrupted({"FAKE_HANG": "test"}, drive, mode=mode, ignored="TERM"), 130)
+                    os.kill(p.pid, end)
+                self.assertEqual(self.interrupted({"FAKE_HANG": "test"}, drive, mode=mode, ignored=name), want)
                 self.assertLess(time.monotonic() - self.t0, 30)
 
     def test_a_signal_as_a_child_is_started_stops_that_child(self):

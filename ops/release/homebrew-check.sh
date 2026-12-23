@@ -163,23 +163,22 @@ mkdir -p "$W/home" "$W/cache"
 # macOS has no timeout(1). hb SECONDS ARGS...: the brew, the same way.
 cat >"$W/tlimit.py" <<'PY'
 import os, signal, subprocess, sys, time
-secs = float(sys.argv[1])
-got = []
-# TERM is ignored on entry in the script's cleanup, which must finish, or
-# because the caller ignores it. The script's own USR1 always counts.
-ignoring = signal.getsignal(signal.SIGTERM) == signal.SIG_IGN
-
-# The handler only takes a note. It must not wait for the child itself: it
-# may have interrupted a wait that holds Popen's lock, and would then wait
-# for that lock for ever. The handlers are set before the child is started:
-# the child has a session of its own, so if a signal ended this process
-# without them, nobody would stop the child.
-def on_signal(num, frame):
-    if num == signal.SIGUSR1 or not ignoring:
-        got.append(num)
-
+got = []  # the exit status, once this has to stop the child
+# The handlers only take a note. A signal that is ignored on entry (in the
+# script's cleanup, or by its caller) stays ignored, here and in the child:
+# with a handler here the child would start with the signal's default, and
+# one to the group would kill it before it has a session of its own. The
+# script's own USR1 always counts. The handlers are set before the child is
+# started: nobody else would stop it.
 for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGUSR1):
-    signal.signal(s, on_signal)
+    if s == signal.SIGUSR1 or signal.getsignal(s) != signal.SIG_IGN:
+        signal.signal(s, lambda num, frame: got.append(128 + num))
+
+def wait(secs):
+    try:
+        return p.wait(timeout=secs)
+    except subprocess.TimeoutExpired:
+        return None
 
 def signal_group(sig):
     try:
@@ -187,35 +186,24 @@ def signal_group(sig):
     except (ProcessLookupError, PermissionError):
         pass
 
-def kill_group(grace):
-    # TERM, a short grace for the leader, then KILL to the whole group
-    # whether or not the leader is still there: a child that ignores TERM
-    # or outlives its parent holds the pipe open.
-    signal_group(signal.SIGTERM)
-    try:
-        p.wait(timeout=grace)
-    except subprocess.TimeoutExpired:
-        pass
-    signal_group(signal.SIGKILL)
-    p.wait()
-
-end = time.monotonic() + secs
+end = time.monotonic() + float(sys.argv[1])
 p = subprocess.Popen(sys.argv[2:], start_new_session=True)
 rc = None
 while rc is None and not got:
-    left = end - time.monotonic()
-    if left <= 0:
-        sys.stderr.write("homebrew-check.sh: TIMEOUT: %s ran over %s s; killed\n" % (" ".join(sys.argv[3:4] or ["brew"]), sys.argv[1]))
-        kill_group(5)
-        sys.exit(124)
-    try:
-        rc = p.wait(timeout=min(left, 0.2))
-    except subprocess.TimeoutExpired:
-        pass
-if got:
-    kill_group(5)
-    sys.exit(128 + got[0])
-sys.exit(rc)
+    rc = wait(0.2)
+    if rc is None and time.monotonic() > end:
+        sys.stderr.write("homebrew-check.sh: TIMEOUT: %s ran over %s s; killed\n" % (sys.argv[3], sys.argv[1]))
+        got.append(124)
+if not got:
+    sys.exit(rc)
+# TERM, a short grace for the leader, then KILL to the whole group whether or
+# not the leader is still there: a child that ignores TERM or outlives its
+# parent holds the pipe open.
+signal_group(signal.SIGTERM)
+wait(5)
+signal_group(signal.SIGKILL)
+p.wait()
+sys.exit(got[0])
 PY
 limited() {
   local s="${LF_BREW_TIMEOUT:-$1}" rc=0
