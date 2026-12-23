@@ -425,4 +425,35 @@ mod tests {
         let long = format!("p/{{{}}}", vec!["a"; MAX_ALTERNATIVES + 1].join(","));
         assert_eq!(note(&[&long], &[], &["p/a"]), Some(not_in_full::MEMBERS));
     }
+
+    /// The forms of an entry, and what each of them leaves open.
+    #[test]
+    fn the_forms_of_an_entry() {
+        const MORE: Option<&str> = Some(not_in_full::MEMBERS);
+        assert_eq!(note(&["a/package.json"], &[], &["a"]), None);
+        // What is taken out cannot hide a member.
+        assert_eq!(note(&["!p/{1..3}"], &[], &[]), None);
+        assert_eq!(note(&["!p/[ab]"], &["p/a"], &[]), None);
+        // One that is too long to be compared.
+        let long = "x".repeat(1025);
+        assert_eq!(note(&[&format!("{long}*")], &["l"], &[]), MORE);
+        assert_eq!(note(&[&format!("{}*", "x/".repeat(64))], &["l"], &[]), MORE);
+        assert_eq!(note(&["x*"], &["l"], &[]), None);
+    }
+
+    /// In Cargo a name takes in a member below a folder that is left out.
+    #[test]
+    fn a_name_is_stronger_than_an_exclusion() {
+        let run = |entries: &[&str]| {
+            let w = Workspace {
+                dir: "",
+                members: Members::new(entries.iter().copied(), false),
+                exclude: HashSet::from(["x".to_string()]),
+            };
+            let have = HashSet::from(["x/a"]);
+            notes(&[w], &["x/a".to_string()], &have, false).remove(0)
+        };
+        assert_eq!(run(&["x/*"]), None);
+        assert_eq!(run(&["x/a"]), Some(not_in_full::LINK));
+    }
 }

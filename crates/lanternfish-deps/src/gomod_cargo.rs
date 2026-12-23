@@ -1308,7 +1308,27 @@ mod cargo {
                     "[package] has no literal name",
                 );
             }
+            let declares = || {
+                [
+                    "dependencies",
+                    "dev-dependencies",
+                    "build-dependencies",
+                    "target",
+                ]
+                .iter()
+                .any(|k| t.table(k).is_some())
+            };
             let module = if package.is_some() || workspace.is_some() {
+                // Cargo does not build such a workspace.
+                if package.is_none() && declares() {
+                    cx.diag(
+                        f,
+                        None,
+                        Severity::Warn,
+                        DiagCode::ParseError,
+                        "dependencies of a [workspace] without a [package]; not extracted",
+                    );
+                }
                 // A package cites its `name = "..."` line; a virtual
                 // workspace (no name) its `[workspace]` header.
                 let line = package
@@ -1326,15 +1346,7 @@ mod cargo {
                     provenance: f.at(line),
                 })
             } else {
-                if [
-                    "dependencies",
-                    "dev-dependencies",
-                    "build-dependencies",
-                    "target",
-                ]
-                .iter()
-                .any(|k| t.table(k).is_some())
-                {
+                if declares() {
                     cx.diag(
                         f,
                         None,
@@ -3379,6 +3391,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
             ["ex.org/t", "ex.org/tool"]
         );
         assert!(direct("tool ex.org/app/cmd/x\n").is_empty());
+        // Also when the module requires itself.
+        assert!(
+            direct("require ex.org/app v1.0.0 // indirect\ntool ex.org/app/cmd/x\n").is_empty()
+        );
         assert_eq!(gomod::parse("tool a b\n").errors.len(), 1);
     }
 
@@ -3684,5 +3700,55 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         if let Ok(out) = std::env::var("LANTERNFISH_DEPS_T0_OUT") {
             std::fs::write(out, text).expect("write report");
         }
+    }
+
+    /// Cargo refuses it; what it declares is no less there.
+    #[test]
+    fn a_workspace_without_a_package_that_declares_is_noted() {
+        for (text, want) in [
+            ("[workspace]\nmembers = []\n", false),
+            (
+                "[workspace.dependencies]\na = \"1\"\n[patch.crates-io]\nb = {path = \"b\"}\n",
+                false,
+            ),
+            ("[workspace]\n[dependencies]\na = \"1\"\n", true),
+            (
+                "[package]\nname = \"p\"\n[workspace]\n[dependencies]\na = \"1\"\n",
+                false,
+            ),
+        ] {
+            let out = run(&[file("Cargo.toml", text)]);
+            let noted = out.diagnostics.iter().any(|d| d.severity == Severity::Warn);
+            assert_eq!(noted, want, "{text}: {:?}", out.diagnostics);
+        }
+    }
+
+    /// `exclude` keeps a link out of the members.
+    #[test]
+    fn an_excluded_link_is_no_member_of_a_cargo_workspace() {
+        let noted = |exclude: &str| {
+            let text = format!("[workspace]\nmembers = [\"c/*\"]\nexclude = [{exclude}]\n");
+            let snapshot = SnapshotId {
+                repo_id: "h/r".into(),
+                ref_name: "refs/heads/main".into(),
+                commit: "c".repeat(40),
+            };
+            let out = GoCargoParser.parse(&ParseInput {
+                snapshot: &snapshot,
+                files: &[file("Cargo.toml", &text)],
+                gitlinks: &[],
+                symlinks: &["c/x".to_string()],
+                superproject_url: "",
+                limits: &Limits::DEFAULT,
+            });
+            let prefix = crate::model::not_in_full::PREFIX;
+            out.diagnostics
+                .iter()
+                .any(|d| d.message.starts_with(prefix))
+        };
+        assert!(noted(""));
+        assert!(noted("\"c/y\""));
+        assert!(!noted("\"c/x\""));
+        assert!(!noted("\"./c\""));
     }
 }

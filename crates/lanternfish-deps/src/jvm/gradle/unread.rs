@@ -572,6 +572,18 @@ impl Gradle<'_> {
                 continue;
             };
             let is_root = p.dir == p.root;
+            // What the code of the root script does, its note says for all.
+            let reach = files.reach.get(sc.file.path.as_str());
+            if let Some(o) = reach.map(|r| &r.others).filter(|_| !is_root) {
+                step(o.paths.len());
+                for path in &o.paths {
+                    let path = format!(":{}", path.trim_start_matches(':'));
+                    cross.add(&p.root, (path, false), None);
+                }
+                if o.any {
+                    cross.add(&p.root, (":".to_string(), true), None);
+                }
+            }
             for u in &sc.facts.uses {
                 step(1);
                 let target = match &u.on {

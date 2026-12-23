@@ -2691,3 +2691,31 @@ fn kotlin_shorthand_outside_the_family_or_without_kgp_is_unresolved() {
         (Some("2.0.0"), ValueKind::Exact)
     );
 }
+
+/// A coordinate with an XML entity, which is not expanded, is not known; an
+/// entity in the version leaves the name.
+#[test]
+fn a_coordinate_with_an_entity_is_not_known() {
+    let of = |name: &str| {
+        let pom = format!(
+            "<project><groupId>g</groupId><artifactId>a</artifactId><version>1</version><properties><n>&x;</n></properties><dependencies><dependency>{name}</dependency></dependencies></project>"
+        );
+        let snaps = maven_snaps(&[("r", "refs/heads/main", vec![("pom.xml", &pom)])]);
+        let m = module_facts(&snaps, "r", "refs/heads/main", "pom.xml");
+        let facts = rendered(&m, &|_, _| true);
+        assert!(!facts.is_empty());
+        facts
+            .values()
+            .any(|f| f.contains("coordinate_needs_evaluation"))
+    };
+    for name in [
+        "<groupId>&x;</groupId><artifactId>b</artifactId><version>1</version>",
+        "<groupId>g</groupId><artifactId>b-&x;</artifactId><version>1</version>",
+        "<groupId>g</groupId><artifactId>${n}</artifactId><version>1</version>",
+    ] {
+        assert!(of(name), "{name}");
+    }
+    assert!(!of(
+        "<groupId>g</groupId><artifactId>b</artifactId><version>&x;</version>"
+    ));
+}

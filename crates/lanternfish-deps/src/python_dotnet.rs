@@ -1448,7 +1448,17 @@ fn parse_requirement_line(
         if let Some(t) = option_value(s, &["--editable", "-e"]) {
             return path_or_url_entry(t, lineno, scope, &prov, out);
         }
-        // Index, find-links, binary and hash-mode options carry no deps.
+        // Index, find-links, binary and hash-mode options carry no deps. pip
+        // reads every option of a line, so another one can follow.
+        let more = s.split_whitespace().skip(1).any(|w| {
+            let long = ["--requirement", "--editable"]
+                .iter()
+                .any(|o| w.starts_with(o));
+            long || (!w.starts_with("--") && (w.starts_with("-r") || w.starts_with("-e")))
+        });
+        if more {
+            out.info(prov, DiagCode::UnevaluatedExpression, not_in_full::SECTION);
+        }
         return None;
     }
     // Per-requirement options (`--hash=...`) follow the requirement.
@@ -1516,22 +1526,169 @@ fn pep508_array(
         return;
     };
     for it in items {
-        match it.as_str() {
-            Some(s) => match parse_pep508(s) {
-                Some(r) => deps.push(RawDep::from_pep508(r, scope, it.line())),
-                None => out.warn(
-                    f.at(Some(it.line())),
-                    DiagCode::ParseError,
-                    format!("not a PEP 508 requirement: {s:?}"),
-                ),
-            },
+        // uv has the requirement beside options, hatch beside conditions.
+        let s = ["requirement", "value"]
+            .iter()
+            .find_map(|k| it.get(k)?.as_str())
+            .or(it.as_str());
+        match s {
+            Some(s) => requirement(out, f, s, it.line(), scope, deps),
             None => out.info(
                 f.at(Some(it.line())),
                 DiagCode::UnevaluatedExpression,
-                "non-string requirement entry",
+                NON_STRING,
             ),
         }
     }
+}
+
+/// The note on an entry of a list of requirements that is not read.
+const NON_STRING: &str = "non-string requirement entry";
+
+/// One requirement: PEP 508, or `-e` with a path or a URL (PDM).
+fn requirement(
+    out: &mut Out<'_>,
+    f: &SourceFile,
+    s: &str,
+    line: u32,
+    scope: Scope,
+    deps: &mut Vec<RawDep>,
+) {
+    if let Some(t) = s.trim().strip_prefix("-e ") {
+        let t = t.trim();
+        // The path is from the folder of this file.
+        let here = t
+            .strip_prefix("file:///${PROJECT_ROOT}")
+            .map(|p| format!(".{}", p.split('#').next().unwrap_or(p)));
+        let path = here.as_deref().unwrap_or(t);
+        let prov = f.at(Some(line));
+        if let Some(ReqEntry::Dep(mut d)) = path_or_url_entry(path, line, scope, &prov, out) {
+            if d.name.is_empty() {
+                d.name = egg_name(t).unwrap_or("").to_string();
+            }
+            deps.push(d);
+        }
+        return;
+    }
+    match parse_pep508(s) {
+        Some(r) => deps.push(RawDep::from_pep508(r, scope, line)),
+        None => out.warn(
+            f.at(Some(line)),
+            DiagCode::ParseError,
+            format!("not a PEP 508 requirement: {s:?}"),
+        ),
+    }
+}
+
+/// The entries of the table `keys` below `v`; none when it is not there.
+fn table_of<'v>(v: &'v toml_lite::Value, keys: &[&str]) -> &'v [(String, toml_lite::Value)] {
+    v.path(keys).and_then(|t| t.as_table()).unwrap_or(&[])
+}
+
+/// The dependencies in the tables of the tools other than Poetry and Flit:
+/// PDM, uv, Rye, Hatch and pixi. tox has a language of its own for them, so
+/// its table is only noted. What narrows a version (uv's constraints and
+/// overrides, PDM's overrides) declares nothing.
+fn tool_tables(out: &mut Out<'_>, f: &SourceFile, tool: &toml_lite::Value, deps: &mut Vec<RawDep>) {
+    for (group, list) in table_of(tool, &["pdm", "dev-dependencies"]) {
+        pep508_array(out, f, Some(list), group_scope(group), deps);
+    }
+    for (_, list) in table_of(tool, &["uv", "extra-build-dependencies"]) {
+        pep508_array(out, f, Some(list), Scope::Build, deps);
+    }
+    for (keys, scope) in [
+        (&["pdm", "plugins"][..], Scope::Build),
+        (&["uv", "dev-dependencies"], Scope::Dev),
+        (&["rye", "dev-dependencies"], Scope::Dev),
+        (&["hatch", "env", "requires"], Scope::Build),
+        (&["hatch", "build", "dependencies"], Scope::Build),
+    ] {
+        pep508_array(out, f, tool.path(keys), scope, deps);
+    }
+
+    // The environments of Hatch, with what each adds under a condition
+    // (`overrides.<source>.<condition>.<option>`), and what its builds need.
+    let is_list = |k: &str| matches!(k, "dependencies" | "extra-dependencies");
+    for (name, env) in table_of(tool, &["hatch", "envs"]) {
+        let scope = group_scope(name);
+        for (k, v) in env.as_table().unwrap_or(&[]) {
+            if is_list(k) {
+                pep508_array(out, f, Some(v), scope, deps);
+            }
+        }
+        for (_, source) in table_of(env, &["overrides"]) {
+            for (_, options) in source.as_table().unwrap_or(&[]) {
+                for (k, v) in options.as_table().unwrap_or(&[]) {
+                    if is_list(k.strip_prefix("set-").unwrap_or(k)) {
+                        pep508_array(out, f, Some(v), scope, deps);
+                    }
+                }
+            }
+        }
+    }
+    let hooks = |t| table_of(t, &["hooks"]).iter();
+    let targets = table_of(tool, &["hatch", "build", "targets"]);
+    let build = tool.path(&["hatch", "build"]);
+    let builds = build
+        .into_iter()
+        .flat_map(hooks)
+        .chain(targets)
+        .chain(targets.iter().flat_map(|(_, t)| hooks(t)));
+    for (_, b) in builds {
+        pep508_array(out, f, b.get("dependencies"), Scope::Build, deps);
+    }
+
+    // pixi: for every platform or one, for the project or a feature of it.
+    if let Some(pixi) = tool.get("pixi") {
+        let mut lists = |t: &toml_lite::Value, scope| {
+            let platforms = table_of(t, &["target"]).iter().map(|(_, t)| t);
+            for t in std::iter::once(t).chain(platforms) {
+                poetry_table(out, f, t.get("pypi-dependencies"), scope, deps);
+            }
+        };
+        lists(pixi, Scope::Compile);
+        for (name, feature) in table_of(pixi, &["feature"]) {
+            lists(feature, group_scope(name));
+        }
+    }
+
+    if let Some(line) = tool.get("tox").and_then(tox_installs) {
+        out.info(
+            f.at(Some(line)),
+            DiagCode::UnevaluatedExpression,
+            not_in_full::SECTION,
+        );
+    }
+}
+
+/// The line of the first `deps` or `requires` in a tox table that is not
+/// empty. (`legacy_tox_ini` is a whole `tox.ini`.)
+fn tox_installs(tox: &toml_lite::Value) -> Option<u32> {
+    tox.as_table()?.iter().find_map(|(k, v)| {
+        step(1);
+        let empty = v.as_arr().is_some_and(|a| a.is_empty()) || v.as_str() == Some("");
+        match k.as_str() {
+            "deps" | "requires" => (!empty).then(|| v.line()),
+            "legacy_tox_ini" => v
+                .as_str()
+                .is_some_and(|t| parse_ini(t).iter().any(tox_section))
+                .then(|| v.line()),
+            _ => tox_installs(v),
+        }
+    })
+}
+
+/// Whether a section of a `tox.ini`, or of a `setup.cfg` for tox, installs
+/// something.
+fn tox_section((name, entries): &IniSection) -> bool {
+    let key = match name.as_str() {
+        "tox" | "tox:tox" => "requires",
+        n if n == "testenv" || n.starts_with("testenv:") => "deps",
+        _ => return false,
+    };
+    entries
+        .iter()
+        .any(|(k, v, _)| k == key && !v.trim().is_empty())
 }
 
 /// The note on a project that only its setup.py names, with an expression.
@@ -1692,13 +1849,9 @@ fn parse_pyproject(
         Scope::Build,
         &mut pep.deps,
     );
-    pep508_array(
-        out,
-        f,
-        root.path(&["tool", "uv", "dev-dependencies"]),
-        Scope::Dev,
-        &mut pep.deps,
-    );
+    if let Some(tool) = root.get("tool") {
+        tool_tables(out, f, tool, &mut pep.deps);
+    }
 
     // Flit before `[project]` tables.
     if let Some(flit) = root.path(&["tool", "flit", "metadata"]) {
@@ -1746,6 +1899,13 @@ fn parse_pyproject(
             Scope::Dev,
             &mut poetry.deps,
         );
+        poetry_table(
+            out,
+            f,
+            tp.get("requires-plugins"),
+            Scope::Build,
+            &mut poetry.deps,
+        );
         if let Some(groups) = tp.get("group").and_then(|v| v.as_table()) {
             for (g, gv) in groups {
                 poetry_table(
@@ -1788,14 +1948,25 @@ fn dependency_group(
         .iter()
         .find(|(k, _)| Coordinate::new(Ecosystem::Pypi, k).name == norm)
     else {
-        out.info(
+        out.warn(
             f.at(None),
             DiagCode::ParseError,
             format!("include-group {name:?} is not defined"),
         );
         return;
     };
-    for it in v.as_arr().unwrap_or(&[]) {
+    let unread = |out: &mut Out<'_>, line: u32| {
+        out.info(
+            f.at(Some(line)),
+            DiagCode::UnevaluatedExpression,
+            NON_STRING,
+        );
+    };
+    let Some(items) = v.as_arr() else {
+        unread(out, v.line());
+        return;
+    };
+    for it in items {
         if let Some(s) = it.as_str() {
             match parse_pep508(s) {
                 Some(r) => deps.push(RawDep::from_pep508(r, scope, it.line())),
@@ -1807,6 +1978,8 @@ fn dependency_group(
             }
         } else if let Some(inc) = it.get("include-group").and_then(|x| x.as_str()) {
             dependency_group(out, f, groups, inc, scope, seen, deps);
+        } else {
+            unread(out, it.line());
         }
     }
 }
@@ -1972,6 +2145,13 @@ fn parse_setup_cfg(f: &SourceFile, text: &str, read: &HashSet<&str>, out: &mut O
             }
         }
     };
+    if let Some((_, entries)) = sections.iter().find(|s| tox_section(s)) {
+        out.info(
+            f.at(entries.first().map(|(_, _, line)| *line)),
+            DiagCode::UnevaluatedExpression,
+            not_in_full::SECTION,
+        );
+    }
     for (sec, entries) in &sections {
         for (k, v, line) in entries {
             match (sec.as_str(), k.as_str()) {
@@ -1992,7 +2172,8 @@ fn parse_setup_cfg(f: &SourceFile, text: &str, read: &HashSet<&str>, out: &mut O
                 }
                 ("options", "tests_require") => add(out, v, *line, Scope::Test, &mut facts.deps),
                 ("options", "setup_requires") => add(out, v, *line, Scope::Build, &mut facts.deps),
-                ("options.extras_require", _) => {
+                // `[extras]` is that of pbr.
+                ("options.extras_require" | "extras", _) => {
                     add(out, v, *line, Scope::Optional, &mut facts.deps)
                 }
                 _ => {}
@@ -2766,6 +2947,8 @@ struct Eval<'f> {
     global_refs: Vec<Item<'f>>,
     /// `PackageDownload` items, and project SDKs that are packages.
     tools: Vec<Item<'f>>,
+    /// `DotNetCliToolReference` items: the tools of older projects.
+    cli_tools: Vec<Item<'f>>,
     /// Lowercased id -> central `PackageVersion`.
     package_versions: HashMap<String, Item<'f>>,
     visited: HashSet<String>,
@@ -3038,6 +3221,19 @@ fn cond_prop(
     }
 }
 
+/// The items (by lowercased name) that name a package or a project.
+fn is_reference(kind: &str) -> bool {
+    matches!(
+        kind,
+        "packagereference"
+            | "projectreference"
+            | "packageversion"
+            | "globalpackagereference"
+            | "packagedownload"
+            | "dotnetclitoolreference"
+    )
+}
+
 fn item_meta<'d>(doc: &'d xml_lite::Doc, it: &'d xml_lite::Elem, name: &str) -> Option<&'d str> {
     it.attr(name).or_else(|| {
         doc.children(it)
@@ -3090,6 +3286,8 @@ impl<'f> Eval<'f> {
         self.global_refs
             .retain(|i| stays("globalpackagereference", i));
         self.tools.retain(|i| stays("packagedownload", i));
+        self.cli_tools
+            .retain(|i| stays("dotnetclitoolreference", i));
     }
 
     /// The conjunction of `conds` against the current properties.
@@ -3272,6 +3470,23 @@ impl<'f> Eval<'f> {
                     self.walk(cx, f, doc, child, true, depth, out);
                 }
                 "importgroup" => self.walk(cx, f, doc, child, c_cond, depth, out),
+                // The items of a target are made when it runs, if it does.
+                "target" => {
+                    let groups = doc.children(child).filter(|g| g.name == "itemgroup");
+                    let mut items = groups.flat_map(|g| doc.children(g));
+                    if let Some(it) = items.find(|it| {
+                        step(1);
+                        it.name != "packageversion"
+                            && is_reference(&it.name)
+                            && it.attr("include").is_some()
+                    }) {
+                        out.info(
+                            f.at(Some(it.line)),
+                            DiagCode::UnevaluatedExpression,
+                            not_in_full::SECTION,
+                        );
+                    }
+                }
                 _ => {}
             }
         }
@@ -3373,14 +3588,7 @@ impl<'f> Eval<'f> {
             }
             return;
         }
-        if !matches!(
-            kind,
-            "packagereference"
-                | "projectreference"
-                | "packageversion"
-                | "globalpackagereference"
-                | "packagedownload"
-        ) {
+        if !is_reference(kind) {
             return;
         }
         let ip = |s: &str| interp(s, &self.props).0;
@@ -3439,6 +3647,11 @@ impl<'f> Eval<'f> {
                         .into_iter()
                         .collect(),
                     "projectreference" => Vec::new(),
+                    "dotnetclitoolreference" => self
+                        .cli_tools
+                        .iter_mut()
+                        .filter(|x| x.include.eq_ignore_ascii_case(&id))
+                        .collect(),
                     _ => self
                         .package_refs
                         .iter_mut()
@@ -3500,6 +3713,7 @@ impl<'f> Eval<'f> {
                 "projectreference" => self.project_refs.push(item),
                 "globalpackagereference" => self.global_refs.push(item),
                 "packagedownload" => self.tools.push(item),
+                "dotnetclitoolreference" => self.cli_tools.push(item),
                 _ => {
                     let key = item.include.to_ascii_lowercase();
                     match self.package_versions.get_mut(&key) {
@@ -4095,7 +4309,8 @@ fn emit_project_deps(
         .global_refs
         .iter()
         .map(|r| (r, DepSource::CentralPackage));
-    let tools = ev.tools.iter().map(|r| (r, DepSource::Declared));
+    let tools = ev.tools.iter().chain(&ev.cli_tools);
+    let tools = tools.map(|r| (r, DepSource::Declared));
     for (r, source) in globals.chain(tools) {
         if computed(out, r) {
             continue;
@@ -7689,5 +7904,398 @@ n = "2"
             std::fs::write(&out, &text).expect("write summary");
         }
         println!("{text}");
+    }
+
+    /// `name scope line` of every row, and the messages of the notes that a
+    /// dependency may have none.
+    fn told(path: &str, text: &str) -> (Vec<String>, Vec<String>) {
+        let out = run(&[file(path, text)]);
+        let rows = out.dependencies.iter().map(|d| {
+            let line = d.provenance.line.unwrap_or(0);
+            format!("{} {:?} {line}", d.coordinate.name, d.scope).to_lowercase()
+        });
+        let notes = out.diagnostics.iter().filter(|d| {
+            d.severity == Severity::Warn
+                || d.message.starts_with(not_in_full::PREFIX)
+                || d.message == DYNAMIC_DEPENDENCIES
+                || d.message == "non-string requirement entry"
+        });
+        let notes = notes.map(|d| d.message.clone()).collect();
+        (rows.collect(), notes)
+    }
+
+    #[test]
+    fn a_dotnet_cli_tool_is_a_package() {
+        let of = |items: &str| {
+            let text = format!("<Project>\n<ItemGroup>{items}</ItemGroup></Project>");
+            told("a.csproj", &text)
+        };
+        const TOOL: &str = "<DotNetCliToolReference Include=\"X\" Version=\"1.0\"/>";
+        assert_eq!(of(TOOL).0, ["x build 2"]);
+        assert_eq!(
+            of(&format!("{TOOL}<DotnetCliToolReference Remove=\"x\"/>")).0,
+            [""; 0]
+        );
+        assert_eq!(
+            of(&format!("{TOOL}<PackageReference Remove=\"x\"/>")).0,
+            ["x build 2"]
+        );
+        let out = run(&[file(
+            "a.csproj",
+            &format!(
+                "<Project><ItemGroup>{TOOL}\n<PackageReference Include=\"X\" Version=\"3.0\"/><DotNetCliToolReference Update=\"x\" Version=\"2.0\"/></ItemGroup></Project>"
+            ),
+        )]);
+        let versions = out.dependencies.iter().map(|d| {
+            let c = d.constraint.as_ref().map_or("", |c| c.raw.as_str());
+            (d.scope, c)
+        });
+        assert_eq!(
+            versions.collect::<Vec<_>>(),
+            [(Scope::Compile, "3.0"), (Scope::Build, "2.0")]
+        );
+    }
+
+    /// The items of a target are made when it runs.
+    #[test]
+    fn a_package_in_a_target_is_noted() {
+        for (body, want) in [
+            ("<PackageReference Include=\"X\" Version=\"1\"/>", true),
+            ("<PackageDownload Include=\"X\" Version=\"[1]\"/>", true),
+            (
+                "<DotNetCliToolReference Include=\"X\" Version=\"1\"/>",
+                true,
+            ),
+            ("<ProjectReference Include=\"x.csproj\"/>", true),
+            ("<PackageReference Remove=\"X\"/>", false),
+            ("<PackageVersion Include=\"X\" Version=\"1\"/>", false),
+            ("<Compile Include=\"x.cs\"/>", false),
+        ] {
+            let text = format!(
+                "<Project><Target Name=\"T\"><ItemGroup>{body}</ItemGroup></Target></Project>"
+            );
+            assert_eq!(!told("a.csproj", &text).1.is_empty(), want, "{body}");
+        }
+    }
+
+    /// The tables of the tools that take their dependencies from
+    /// `pyproject.toml`.
+    #[test]
+    fn the_tables_of_python_tools_are_read() {
+        for (text, want) in [
+            (
+                "[tool.pdm.dev-dependencies]\ntest = [\"a>=1\"]\nlint = [\"b\"]",
+                "a test 2, b dev 3",
+            ),
+            (
+                "[tool.pdm.dev-dependencies]\nx = [\"-e file:///${PROJECT_ROOT}/sub#egg=c\"]",
+                "c dev 2",
+            ),
+            (
+                "[tool.pdm]\nplugins = [\"a\", \"-e file:///${PROJECT_ROOT}\"]",
+                "a build 2",
+            ),
+            (
+                "[tool.hatch.envs.default]\ndependencies = [\"a\"]\nextra-dependencies = [\"b\"]",
+                "a dev 2, b dev 3",
+            ),
+            ("[tool.hatch.envs.test]\ndependencies = [\"a\"]", "a test 2"),
+            (
+                "[tool.hatch.envs.test.overrides]\nmatrix.x.dependencies = [\"a\", {value = \"b\", if = [\"1\"]}]\nplatform.linux.set-extra-dependencies = [\"c\"]\nenv.CI.scripts = [\"d\"]",
+                "a test 2, b test 2, c test 3",
+            ),
+            ("[tool.hatch.env]\nrequires = [\"a\"]", "a build 2"),
+            ("[tool.hatch.build]\ndependencies = [\"a\"]", "a build 2"),
+            (
+                "[tool.hatch.build.hooks.custom]\ndependencies = [\"a\"]",
+                "a build 2",
+            ),
+            (
+                "[tool.hatch.build.targets.wheel]\ndependencies = [\"a\"]",
+                "a build 2",
+            ),
+            (
+                "[tool.hatch.build.targets.wheel.hooks.x]\ndependencies = [\"a\"]",
+                "a build 2",
+            ),
+            ("[tool.poetry.requires-plugins]\na = \">=1\"", "a build 2"),
+            (
+                "[tool.uv.extra-build-dependencies]\np = [\"a\", {requirement = \"b\", match-runtime = true}]",
+                "a build 2, b build 2",
+            ),
+            ("[tool.rye]\ndev-dependencies = [\"a\"]", "a dev 2"),
+            (
+                "[tool.pixi.pypi-dependencies]\nme = {path = \".\", editable = true}\na = \"*\"\n[tool.pixi.feature.f.pypi-dependencies]\nb = \">=1\"\n[tool.pixi.target.linux.pypi-dependencies]\nc = \"*\"\n[tool.pixi.feature.f.target.linux.pypi-dependencies]\nd = \"*\"",
+                "a compile 3, c compile 7, b dev 5, d dev 9",
+            ),
+        ] {
+            let (rows, notes) = told("pyproject.toml", text);
+            assert_eq!(
+                (rows.join(", "), notes),
+                (want.to_string(), vec![]),
+                "{text}"
+            );
+        }
+    }
+
+    /// What narrows a version, or describes a package, declares none.
+    #[test]
+    fn a_table_that_only_constrains_is_not_noted() {
+        for text in [
+            "[tool.uv]\nconstraint-dependencies = [\"a\"]\noverride-dependencies = [\"a\"]\nbuild-constraint-dependencies = [\"a\"]\nexclude-dependencies = [\"a\"]",
+            "[tool.uv.sources]\na = {path = \"../a\"}",
+            "[tool.pdm.resolution.overrides]\na = \"1\"",
+            "[tool.poetry.build-constraints.a]\nb = \"1\"",
+            "[tool.poetry.extras]\nx = [\"a\"]",
+            "[tool.tox]\nenv_list = [\"py\"]\n[tool.tox.env.py]\ndeps = []",
+            "[tool.hatch.envs.test]\nfeatures = [\"x\"]\ndependency-groups = [\"y\"]",
+        ] {
+            assert_eq!(told("pyproject.toml", text), (vec![], vec![]), "{text}");
+        }
+    }
+
+    #[test]
+    fn what_a_tox_section_installs_is_noted() {
+        for (path, text) in [
+            ("pyproject.toml", "[tool.tox.env.py]\ndeps = [\"a\"]"),
+            ("pyproject.toml", "[tool.tox.env_run_base]\ndeps = [\"a\"]"),
+            ("pyproject.toml", "[tool.tox]\nrequires = [\"a\"]"),
+            (
+                "pyproject.toml",
+                "[tool.tox]\nlegacy_tox_ini = \"\"\"\n[testenv]\ndeps = a\n\"\"\"",
+            ),
+            ("setup.cfg", "[testenv]\ndeps =\n    a\n"),
+            ("setup.cfg", "[testenv:lint]\ndeps = a\n"),
+            ("setup.cfg", "[tox:tox]\nrequires = a\n"),
+        ] {
+            assert_eq!(told(path, text).1, [not_in_full::SECTION], "{text}");
+        }
+        let plain =
+            "[tox:tox]\nenvlist = py\n[testenv]\ndeps =\ncommands = x\n[flake8]\ndeps = a\n";
+        assert_eq!(told("setup.cfg", plain), (vec![], vec![]));
+    }
+
+    #[test]
+    fn the_extras_of_a_setup_cfg_are_read() {
+        for section in ["options.extras_require", "extras"] {
+            let text = format!("[{section}]\nx =\n    a>=1\n    b\n");
+            let want = vec!["a optional 3".to_string(), "b optional 4".into()];
+            assert_eq!(told("setup.cfg", &text), (want, vec![]), "{section}");
+        }
+    }
+
+    /// Each entry of a group is a requirement, or the name of a group.
+    #[test]
+    fn a_group_entry_that_is_not_read_is_noted() {
+        for (groups, rows, noted) in [
+            (
+                "a = [\"x\", {include-group = \"b\"}]\nb = [\"y\"]",
+                2,
+                false,
+            ),
+            ("a = [{other = \"b\"}]", 0, true),
+            ("a = [1]", 0, true),
+            ("a = \"x\"", 0, true),
+            ("a = [{include-group = \"gone\"}]", 0, true),
+        ] {
+            let text = format!("[dependency-groups]\n{groups}");
+            let (r, n) = told("pyproject.toml", &text);
+            assert_eq!(
+                (r.len(), !n.is_empty()),
+                (rows, noted),
+                "{groups}: {r:?} {n:?}"
+            );
+        }
+    }
+
+    /// What `dynamic` leaves open: the dependencies, the extras, and one
+    /// extra of several.
+    #[test]
+    fn dynamic_extras_and_a_computed_group_are_noted() {
+        const REQS: (&str, &str) = ("requirements.txt", "x\n");
+        for (dynamic, table, want) in [
+            ("\"version\"", "", false),
+            ("\"dependencies\"", "", true),
+            ("\"optional-dependencies\"", "", true),
+            (
+                "\"dependencies\"",
+                "dependencies = {file = \"requirements.txt\"}",
+                false,
+            ),
+            (
+                "\"dependencies\"",
+                "dependencies = {file = [\"gone.txt\"]}",
+                true,
+            ),
+            ("\"dependencies\"", "dependencies = {file = []}", true),
+            (
+                "\"dependencies\"",
+                "optional-dependencies.a = {file = \"requirements.txt\"}",
+                true,
+            ),
+            (
+                "\"optional-dependencies\"",
+                "dependencies = {file = \"requirements.txt\"}",
+                true,
+            ),
+            (
+                "\"optional-dependencies\"",
+                "optional-dependencies.a = {file = \"requirements.txt\"}",
+                false,
+            ),
+            (
+                "\"optional-dependencies\"",
+                "optional-dependencies.a = {file = \"requirements.txt\"}\noptional-dependencies.b = {file = \"gone.txt\"}",
+                true,
+            ),
+            (
+                "\"optional-dependencies\"",
+                "optional-dependencies.a = {file = \"requirements.txt\"}\noptional-dependencies.b = {attr = \"m.b\"}",
+                true,
+            ),
+        ] {
+            let text = format!(
+                "[build-system]\nrequires = []\nbuild-backend = \"setuptools.build_meta\"\n[project]\nname = \"p\"\ndynamic = [{dynamic}]\n[tool.setuptools.dynamic]\n{table}\n"
+            );
+            let out = run(&[file("pyproject.toml", &text), file(REQS.0, REQS.1)]);
+            let noted = out
+                .diagnostics
+                .iter()
+                .any(|d| d.message == DYNAMIC_DEPENDENCIES);
+            assert_eq!(noted, want, "{dynamic} {table}");
+        }
+    }
+
+    /// A `[project]` table settles the dependencies and the extras that it
+    /// does not call dynamic, each on its own.
+    #[test]
+    fn a_project_table_settles_the_arguments_of_a_setup_py() {
+        const EXTRAS: &str = "extras_require=E";
+        const DEPS: &str = "install_requires=D";
+        const ALL: &str = "**kw";
+        for (dynamic, open) in [
+            ("", &[][..]),
+            ("dynamic = [\"optional-dependencies\"]", &[EXTRAS, ALL]),
+            ("dynamic = [\"dependencies\"]", &[DEPS, ALL]),
+            (
+                "dynamic = [\"dependencies\", \"optional-dependencies\"]",
+                &[EXTRAS, DEPS, ALL],
+            ),
+            ("dynamic = [1]", &[EXTRAS, DEPS, ALL]),
+        ] {
+            for args in [EXTRAS, DEPS, ALL] {
+                let out = run(&[
+                    file(
+                        "pyproject.toml",
+                        &format!("[project]\nname = \"p\"\n{dynamic}\n"),
+                    ),
+                    file("setup.py", &format!("setup({args})\n")),
+                ]);
+                let noted = out
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.provenance.path == "setup.py");
+                assert_eq!(noted, open.contains(&args), "{dynamic}: {args}");
+            }
+        }
+    }
+
+    /// pip reads every option of a line.
+    #[test]
+    fn a_second_option_of_a_requirements_line_is_noted() {
+        for (line, want) in [
+            ("--pre -r other.txt", true),
+            ("--no-index --requirement=other.txt", true),
+            ("-i https://h.invalid/simple -e ./x", true),
+            ("--index-url https://h.invalid/a-r/simple --pre", false),
+            ("--no-binary :all:", false),
+        ] {
+            assert_eq!(!told("requirements.txt", line).1.is_empty(), want, "{line}");
+        }
+    }
+
+    /// Who says what a `dynamic` project depends on: a file of its own, a
+    /// setup.py or setup.cfg beside it, or the tables of Poetry.
+    #[test]
+    fn a_dynamic_project_is_noted_unless_something_read_declares() {
+        let noted = |backend: &str, table: &str, beside: &[(&str, &str)]| {
+            let text = format!(
+                "[build-system]\nrequires = []\nbuild-backend = \"{backend}\"\n[project]\nname = \"p\"\ndynamic = [\"dependencies\"]\n{table}\n"
+            );
+            let mut files = vec![file("s/pyproject.toml", &text)];
+            files.extend(beside.iter().map(|(p, t)| file(p, t)));
+            let out = run(&files);
+            out.diagnostics
+                .iter()
+                .any(|d| d.message == DYNAMIC_DEPENDENCIES)
+        };
+        const SETUP: &str = "setuptools.build_meta";
+        const OTHER: &str = "hatchling.build";
+        const REQS: &str =
+            "[tool.setuptools.dynamic]\ndependencies = {file = \"../requirements.txt\"}";
+        assert!(noted(SETUP, "", &[]));
+        assert!(!noted(SETUP, "", &[("s/setup.cfg", "[flake8]\nx = 1\n")]));
+        assert!(!noted(SETUP, "", &[("s/setup.py", "setup()\n")]));
+        // Another backend reads neither, so one that names no requirement
+        // does not settle it.
+        assert!(noted(OTHER, "", &[("s/setup.cfg", "[flake8]\nx = 1\n")]));
+        assert!(noted(OTHER, "", &[("s/setup.py", "setup()\n")]));
+        for cfg in [
+            "[options]\ninstall_requires = a\n",
+            "[options.extras_require]\nx = a\n",
+        ] {
+            assert!(!noted(OTHER, "", &[("s/setup.cfg", cfg)]), "{cfg}");
+        }
+        assert!(!noted(OTHER, "[tool.poetry.dependencies]\na = \"1\"", &[]));
+        // The rows of that file are of the module of its own folder.
+        assert!(noted(SETUP, REQS, &[("requirements.txt", "a\n")]));
+    }
+
+    /// A conditional import may be missing; one of a kind that is not read
+    /// may be there.
+    #[test]
+    fn a_conditional_import_of_another_kind_is_noted() {
+        for (path, want) in [
+            ("gone.proj", true),
+            ("gone.props", false),
+            ("gone.TARGETS", false),
+        ] {
+            let text = format!(
+                "<Project><Import Project=\"{path}\" Condition=\"'$(X)' == ''\"/></Project>"
+            );
+            assert_eq!(!told("a.csproj", &text).1.is_empty(), want, "{path}");
+        }
+    }
+
+    /// The version of an SDK is in its name or beside it.
+    #[test]
+    fn an_sdk_element_keeps_its_version() {
+        for sdk in [
+            "<Sdk Name=\"Microsoft.NET.Sdk\" Version=\"1.2.3\"/>",
+            "<Import Project=\"Sdk.props\" Sdk=\"Microsoft.NET.Sdk\" Version=\"1.2.3\"/>",
+            "<Import Project=\"Sdk.props\" Sdk=\"Microsoft.NET.Sdk/1.2.3\"/>",
+        ] {
+            let out = run(&[file("a.csproj", &format!("<Project>{sdk}</Project>"))]);
+            let versions = out
+                .dependencies
+                .iter()
+                .map(|d| d.constraint.as_ref().unwrap());
+            let versions: Vec<_> = versions.map(|c| c.raw.as_str()).collect();
+            assert_eq!(versions, ["1.2.3"], "{sdk}");
+        }
+    }
+
+    /// An id made of the names or the metadata of other items is no name.
+    #[test]
+    fn a_reference_to_other_items_is_noted() {
+        for id in ["@(Others)", "%(Others.Identity)", "$(Other)"] {
+            let text = format!(
+                "<Project><ItemGroup><PackageReference Include=\"{id}\" Version=\"1\"/></ItemGroup></Project>"
+            );
+            let out = run(&[file("a.csproj", &text)]);
+            assert!(out.dependencies.is_empty(), "{id}");
+            let noted = |d: &Diagnostic| d.message.starts_with("package id ");
+            assert!(out.diagnostics.iter().any(noted), "{id}");
+        }
     }
 }

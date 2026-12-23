@@ -486,3 +486,380 @@ fn a_declaration_is_read_or_noted() {
 fn every_form_of_a_declaration_is_read_or_noted() {
     check(1);
 }
+
+/// Statements of a build for `svc` that declare `org.ex:left` there, put
+/// together by hand from fewer parts than [`scripts`] has and to a greater
+/// depth: a declaring call, two things around it, what is around the block,
+/// and what is around that.
+mod nested {
+    use super::{LEFT_CLASS, said};
+
+    /// A declaring call of a `dependencies` block.
+    const CALLS: &[&str] = &[
+        "implementation 'org.ex:left:1'",
+        "implementation(LEFT_DEP)",
+        "add('implementation', LEFT_DEP)",
+        "own LEFT_DEP",
+        "\"$CONF\"(LEFT_DEP)",
+        "shade(LEFT_DEP)",
+        "helper.shade(LEFT_DEP)",
+        "helper.file(LEFT_DEP, delegate)",
+        "Left.get(delegate)",
+        "ext.shade(LEFT_DEP)",
+        "handler << LEFT_DEP",
+        "[LEFT_DEP].each(this.&shade)",
+        "println(\"${shade(LEFT_DEP)}\")",
+        "LEFT_DEP.with { shade(it) }",
+    ];
+
+    /// What is around a statement or an expression there.
+    const WRAPS: &[&str] = &[
+        "@",
+        "def d = @",
+        "def d = [@]",
+        "def d = true ? @ : null",
+        "def (d, e) = [@, 1]",
+        "ext.d = @",
+        "if (@) { }",
+        "if (x && @) { println(1) }",
+        "if (x) { @ }",
+        "if (x) @",
+        "if (x) { } else @",
+        "while (@) { }",
+        "switch (@) { case 1: break }",
+        "for (d in [@]) { }",
+        "for (d in [1]) { @ }",
+        "[1].each { @ }",
+        "[1].collect { d -> @ }",
+        "println(1); @",
+        "api('org.ex:one:1') { @ }",
+        "try { @ } finally { }",
+        "def c = { @ }; c()",
+        "with { @ }",
+        "println(@)",
+        "logger.info(\"x\", @)",
+    ];
+
+    /// The block.
+    const BLOCKS: &[&str] = &[
+        "dependencies { @ }",
+        "dependencies {\n    @\n}",
+        "project.dependencies { @ }",
+        "import a.B; dependencies { @ }",
+        "testing { suites { test { dependencies { @ } } } }",
+        "testing.suites.named('test') { dependencies { @ } }",
+        "configurations { own { dependencies { @ } } }",
+    ];
+
+    /// Statements that are no expression, or are one that only reads when
+    /// they stand for a value.
+    const STATEMENTS: &[&str] = &["addsLeft", "helper.addsLeft", "helper.left = LEFT_DEP"];
+
+    /// What is around one of those.
+    const AROUND: &[&str] = &[
+        "@",
+        "if (x) { @ }",
+        "if (x) { } else @",
+        "for (d in [1]) { @ }",
+        "[1].each { @ }",
+        "println(1); @",
+        "api('org.ex:one:1') { @ }",
+        "try { @ } finally { }",
+        "def c = { @ }; c()",
+        "with { @ }",
+    ];
+
+    /// What is around the block, or around a statement without one.
+    const OUTER: &[&str] = &[
+        "@",
+        "if (x) { @ }",
+        "afterEvaluate { @ }",
+        "def f() { @ }\nf()",
+        "void f() { @ }\nf()",
+        "def f = { @ }\nf()",
+        "ext.f = { @ }\next.f()",
+        "[1].each { @ }",
+        "plugins.withId('java') { @ }",
+        "project.with { @ }",
+        "some { thing { @ } }",
+    ];
+
+    /// Statements that need no block.
+    const ALONE: &[&str] = &[
+        "import a.B; dependencies.add('api', LEFT_DEP)",
+        "import a.B\ndependencies.add('api', LEFT_DEP)",
+        "configurations.own.fromDependencyCollector(left)",
+        "configurations { own { fromDependencyCollector(left) } }",
+        "configurations.own.shade(LEFT_DEP)",
+        "configurations.own.shade LEFT_DEP",
+        "configurations['own'].shade(LEFT_DEP)",
+        "configurations.getByName('own').shade(LEFT_DEP)",
+        "configurations.named('own') { shade(LEFT_DEP) }",
+        "configurations.own { shade LEFT_DEP }",
+        "configurations { shade(LEFT_DEP) }",
+        "configurations { own { shade(LEFT_DEP) } }",
+        "configurations { own.shade(LEFT_DEP) }",
+        "configurations.all { c -> c.shade(LEFT_DEP) }",
+        "testing { suites { test { useLeft('1') } } }",
+        "testing { suites { test { useJUnit('1') } } }",
+        "testing { suites { test { useTestNG() } } }",
+        "testing { suites { test { shade(LEFT_DEP) } } }",
+        "testing { suites { more(JvmTestSuite) { } } }",
+        "testing { suites { register('more', JvmTestSuite) } }",
+        "testing { suites.create('more', JvmTestSuite) }",
+        "testing { shade(LEFT_DEP) }",
+        "testing.suites { test { useSpock('1') } }",
+        "testing.suites.test { useKotlinTest('1') }",
+        "testing.suites.test.useJUnit('1')",
+        "testing.suites.test.useJUnitJupiter()",
+        "testing.suites.register('more', JvmTestSuite) { }",
+        "testing.suites.configureEach { useTestNG('1') }",
+        "testing.suites.named('test') { useJUnit() }",
+        "def s = testing.suites\ns.shade(LEFT_DEP)",
+        "def t = testing\nt.shade(LEFT_DEP)",
+        "def t = extensions.getByType(TestingExtension)",
+    ];
+
+    /// Code of the root script, or of a script beside `svc`, that declares
+    /// for `svc`.
+    const FOR_OTHERS: &[&str] = &[
+        "def f(p) { p.dependencies { @ } }\nf(project(':svc'))",
+        "def f(p) { p.dependencies { @ } }; f(project(':svc'))",
+        "void f(Project p) {\n    p.dependencies {\n        @\n    }\n}\nf(project(':svc'))",
+        "def f = { p -> p.dependencies { @ } }\nf(project(':svc'))",
+        "ext.f = { Project p -> p.dependencies { @ } }\next.f(project(':svc'))",
+        "project(':svc').with { dependencies { @ } }",
+        "project(':svc').with { p -> p.dependencies { @ } }",
+        "[project(':svc')].each { p -> p.dependencies { @ } }",
+        "[project(':svc')].each { it.dependencies { @ } }",
+        "[project(':svc')].each { p -> p.with { dependencies { @ } } }",
+        "def p = project(':svc')\np.dependencies { @ }",
+        "project(':svc').dependencies { @ }",
+        "project(':svc') { dependencies { @ } }",
+        "project(':svc') { p -> p.dependencies { @ } }",
+        "configure(project(':svc')) { dependencies { @ } }",
+        "configure([project(':svc')]) { dependencies { @ } }",
+        "project(':svc').afterEvaluate { dependencies { @ } }",
+        "project(':svc').dependencies.add('api', LEFT_DEP)",
+        "def f(p) { p.dependencies.add('api', LEFT_DEP) }\nf(project(':svc'))",
+        "rootProject.subprojects { dependencies { @ } }",
+        "rootProject.subprojects.each { p -> p.dependencies { @ } }",
+        "rootProject.allprojects { p -> p.dependencies.add('api', LEFT_DEP) }",
+        "findProject(':svc').dependencies { @ }",
+        "x.doFirst(project(':svc')) { dependencies { @ } }",
+    ];
+
+    // The same for Kotlin.
+    const K_CALLS: &[&str] = &[
+        "implementation(\"org.ex:left:1\")",
+        "add(\"implementation\", LEFT_DEP)",
+        "\"own\"(LEFT_DEP)",
+        "shade(LEFT_DEP)",
+        "helper.shade(LEFT_DEP)",
+        "Left.get(this)",
+        "implementation.bundle(LEFT_DEP)",
+        "listOf(LEFT_DEP).forEach(::shade)",
+        "println(\"${shade(LEFT_DEP)}\")",
+        "LEFT_DEP.let { shade(it) }",
+    ];
+    const K_WRAPS: &[&str] = &[
+        "@",
+        "val d = @",
+        "val d: Any = @",
+        "val d by lazy { @ }",
+        "val d = listOf(@)",
+        "if (@) { }",
+        "if (x) @ else println(1)",
+        "val d = if (x) @ else null",
+        "when (@) { else -> println(1) }",
+        "when (x) { 1 -> @ }",
+        "for (d in listOf(@)) { }",
+        "listOf(1).forEach { d -> @ }",
+        "println(1); @",
+        "api(\"org.ex:one:1\") { @ }",
+        "val c = { @ }; c()",
+        "run { @ }",
+        "x?.let { @ }",
+    ];
+    const K_BLOCKS: &[&str] = &[
+        "dependencies { @ }",
+        "dependencies {\n    @\n}",
+        "project.dependencies { @ }",
+        "import a.B; dependencies { @ }",
+        "testing { suites { val test by getting(JvmTestSuite::class) { dependencies { @ } } } }",
+        "testing.suites.named<JvmTestSuite>(\"test\") { dependencies { @ } }",
+        "kotlin { sourceSets { commonMain { dependencies { @ } } } }",
+        "kotlin { sourceSets { commonMain.dependencies { @ } } }",
+    ];
+    const K_OUTER: &[&str] = &[
+        "@",
+        "if (x) { @ }",
+        "afterEvaluate { @ }",
+        "fun f() { @ }\nf()",
+        "fun Project.f() { @ }\nf()",
+        "fun Project.f() = @\nf()",
+        "val f = { @ }\nf()",
+        "listOf(1).forEach { @ }",
+        "project.run { @ }",
+        "some { @ }",
+    ];
+    const K_ALONE: &[&str] = &[
+        "configurations.named(\"own\") { fromDependencyCollector(left) }",
+        "configurations[\"own\"].shade(LEFT_DEP)",
+        "configurations { \"own\" { shade(LEFT_DEP) } }",
+        "configurations { create(\"own\") { shade(LEFT_DEP) } }",
+        "val own by configurations.creating { shade(LEFT_DEP) }",
+        "testing { suites { val test by getting(JvmTestSuite::class) { useJUnitJupiter() } } }",
+        "testing { suites { val more by registering(JvmTestSuite::class) } }",
+        "testing { suites { withType<JvmTestSuite> { useJUnit(\"1\") } } }",
+        "testing { suites { register<JvmTestSuite>(\"more\") } }",
+        "testing.suites.register<JvmTestSuite>(\"more\") { }",
+        "testing.suites.named<JvmTestSuite>(\"test\") { useTestNG() }",
+        "val more by testing.suites.registering(JvmTestSuite::class) { }",
+        "val s = the<TestingExtension>()",
+    ];
+    const K_FOR_OTHERS: &[&str] = &[
+        "fun f(p: Project) { p.dependencies { @ } }\nf(project(\":svc\"))",
+        "fun f(p: Project) = p.dependencies { @ }\nf(project(\":svc\"))",
+        "fun Project.f() { dependencies { @ } }\nproject(\":svc\").f()",
+        "fun Project.f() = dependencies { @ }\nproject(\":svc\").f()",
+        "val f = { p: Project -> p.dependencies { @ } }\nf(project(\":svc\"))",
+        "project(\":svc\").run { dependencies { @ } }",
+        "with(project(\":svc\")) { dependencies { @ } }",
+        "listOf(project(\":svc\")).forEach { p -> p.dependencies { @ } }",
+        "listOf(project(\":svc\")).forEach { it.dependencies { @ } }",
+        "listOf(project(\":svc\")).forEach { it.run { dependencies { @ } } }",
+        "project(\":svc\").afterEvaluate { dependencies { @ } }",
+        "project(\":svc\").plugins.withId(\"java\") { dependencies { @ } }",
+        "project(\":svc\").pluginManager.withPlugin(\"java\") { dependencies { @ } }",
+        "configure(listOf(project(\":svc\"))) { dependencies { @ } }",
+        "rootProject.subprojects { dependencies { @ } }",
+    ];
+
+    type Build = Vec<(String, String)>;
+
+    fn build(at: &str, script: &str, kotlin: bool) -> Build {
+        let end = if kotlin { ".kts" } else { "" };
+        [
+            ("settings.gradle", "include(':svc', ':other')\n"),
+            (LEFT_CLASS.0, LEFT_CLASS.2),
+            ("build.gradle", ""),
+            ("svc/build.gradle", ""),
+            ("other/build.gradle", ""),
+        ]
+        .iter()
+        .map(|(p, t)| {
+            let own = if *p == at { script } else { t };
+            let end = if p.ends_with(".gradle") { end } else { "" };
+            (format!("{p}{end}"), own.to_string())
+        })
+        .collect()
+    }
+
+    /// Each build once, always in the same order.
+    fn all() -> impl Iterator<Item = Build> {
+        let inner = CALLS.iter().flat_map(|c| {
+            WRAPS.iter().flat_map(move |a| {
+                let one = a.replace('@', c);
+                WRAPS.iter().map(move |b| b.replace('@', &one))
+            })
+        });
+        // Every two wraps of every call, each in the next block.
+        let deep = inner.enumerate().map(|(k, s)| {
+            let block = BLOCKS[k % BLOCKS.len()].replace('@', &s);
+            let k = k / BLOCKS.len();
+            OUTER[k % OUTER.len()].replace('@', &block)
+        });
+        // Every block and what is around it, with every call.
+        let wide = CALLS.iter().flat_map(|c| {
+            BLOCKS.iter().flat_map(move |b| {
+                let b = b.replace('@', c);
+                OUTER.iter().map(move |o| o.replace('@', &b))
+            })
+        });
+        let alone = ALONE
+            .iter()
+            .flat_map(|s| OUTER.iter().map(move |o| o.replace('@', s)));
+        let statements = STATEMENTS.iter().flat_map(|c| {
+            AROUND.iter().flat_map(move |a| {
+                let s = a.replace('@', c);
+                BLOCKS.iter().map(move |b| b.replace('@', &s))
+            })
+        });
+        let own = deep.chain(statements).chain(wide).chain(alone);
+        let own = own.map(|s| build("svc/build.gradle", &s, false));
+        let others = FOR_OTHERS.iter().flat_map(|f| {
+            ["api 'org.ex:left:1'", "shade(LEFT_DEP)"]
+                .into_iter()
+                .flat_map(move |c| {
+                    let s = f.replace('@', c);
+                    ["build.gradle", "other/build.gradle"].map(|at| build(at, &s, false))
+                })
+        });
+        own.chain(others).chain(kotlin())
+    }
+
+    fn kotlin() -> impl Iterator<Item = Build> {
+        let inner = K_CALLS
+            .iter()
+            .flat_map(|c| K_WRAPS.iter().map(move |a| a.replace('@', c)));
+        let deep = inner.flat_map(|s| {
+            K_BLOCKS.iter().enumerate().map(move |(k, b)| {
+                let k = (k + s.len()) % K_OUTER.len();
+                K_OUTER[k].replace('@', &b.replace('@', &s))
+            })
+        });
+        let alone = K_ALONE
+            .iter()
+            .flat_map(|s| K_OUTER.iter().map(move |o| o.replace('@', s)));
+        let own = deep.chain(alone);
+        let own = own.map(|s| build("svc/build.gradle", &s, true));
+        let others = K_FOR_OTHERS.iter().flat_map(|f| {
+            ["api(\"org.ex:left:1\")", "shade(LEFT_DEP)"]
+                .into_iter()
+                .flat_map(move |c| {
+                    let s = f.replace('@', c);
+                    ["build.gradle", "other/build.gradle"].map(|at| build(at, &s, true))
+                })
+        });
+        own.chain(others)
+    }
+
+    /// Whatever is around a call that declares, the project has the row or a
+    /// file that counts for it is noted.
+    #[test]
+    fn a_call_that_declares_is_read_or_noted_wherever_it_stands() {
+        const THREADS: usize = 4;
+        let part = |t: usize| {
+            let mine = all().skip(t).step_by(THREADS);
+            let bad = |f: &Build| !said(f);
+            let one = |f: Build| {
+                let texts = f
+                    .into_iter()
+                    .filter(|(p, t)| p.contains("build.gradle") && !t.is_empty());
+                texts
+                    .map(|(p, t)| {
+                        format!(
+                            "{p}
+{t}
+"
+                        )
+                    })
+                    .collect::<String>()
+            };
+            mine.filter(bad).map(one).collect::<Vec<_>>()
+        };
+        let mut silent = Vec::new();
+        std::thread::scope(|s| {
+            let part = &part;
+            let all: Vec<_> = (0..THREADS).map(|t| s.spawn(move || part(t))).collect();
+            for h in all {
+                silent.extend(h.join().unwrap());
+            }
+        });
+        silent.sort();
+        let n = silent.len();
+        silent.truncate(40);
+        assert!(silent.is_empty(), "{n} silent\n{}", silent.join("---\n"));
+    }
+}

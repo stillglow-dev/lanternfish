@@ -469,7 +469,8 @@ pub fn parents(
 enum Parent {
     /// No snapshot the caller sees publishes it, or one above it.
     Unseen,
-    /// It declares dependencies, or one above it does.
+    /// It declares dependencies, or one above it does. So may one with an
+    /// entity that is not expanded.
     Hands,
     /// Neither.
     Plain,
@@ -490,7 +491,10 @@ fn parent(conn: &Connection, name: &str, vis: &Visible) -> Result<Parent> {
     let mut declares = conn.prepare_cached(
         "SELECT EXISTS (SELECT 1 FROM dependency
                          WHERE module_id = ?1 AND scope NOT IN ('import', 'build-plugin')
-                           AND source != 'locked')",
+                           AND source != 'locked')
+             OR EXISTS (SELECT 1 FROM module m JOIN diagnostic g
+                            ON g.snapshot_id = m.snapshot_id AND g.path = m.manifest_path
+                         WHERE m.id = ?1 AND g.message = ?2)",
     )?;
     // The parent in the same snapshot, or the name of one that is not.
     let mut above = conn.prepare_cached(
@@ -513,7 +517,7 @@ fn parent(conn: &Connection, name: &str, vis: &Visible) -> Result<Parent> {
             if !done.1.insert(m) {
                 continue;
             }
-            if declares.query_row(params![m], |r| r.get(0))? {
+            if declares.query_row(params![m, not_in_full::ENTITY], |r| r.get(0))? {
                 return Ok(Parent::Hands);
             }
             let rows = above.query_map(params![m], |r| {
@@ -1080,5 +1084,74 @@ mod tests {
         ] {
             assert_eq!(bears_on(module, e, path), want, "{module} {path}");
         }
+    }
+
+    /// The parent of a POM as a caller sees it, with the parent in another
+    /// repository.
+    #[test]
+    fn a_parent_with_an_entity_may_hand_down_a_dependency() {
+        let kind = |body: &str| {
+            let parent = format!(
+                "<project><groupId>g</groupId><artifactId>p</artifactId><version>1</version>{body}</project>"
+            );
+            let child = "<project><parent><groupId>g</groupId><artifactId>p</artifactId><version>1</version></parent><artifactId>c</artifactId></project>";
+            let limits = crate::parser::Limits::DEFAULT;
+            let mut corpus = crate::Corpus::default();
+            for (repo, text) in [("h/child", child), ("h/parent", &parent)] {
+                let snapshot = crate::model::SnapshotId {
+                    repo_id: repo.into(),
+                    ref_name: "refs/heads/main".into(),
+                    commit: "c".repeat(40),
+                };
+                let files = [crate::parser::SourceFile {
+                    path: "pom.xml".into(),
+                    blob_oid: "a".repeat(40),
+                    bytes: text.as_bytes().to_vec(),
+                    kind: crate::parser::FileKind::Manifest,
+                }];
+                let output = crate::parser::EcosystemParser::parse(
+                    &crate::jvm::JvmParser,
+                    &crate::parser::ParseInput {
+                        snapshot: &snapshot,
+                        files: &files,
+                        gitlinks: &[],
+                        symlinks: &[],
+                        superproject_url: "",
+                        limits: &limits,
+                    },
+                );
+                corpus.repos.push(crate::RepoMeta {
+                    repo_id: repo.into(),
+                    clone_url: format!("https://{repo}.git"),
+                    ref_commits: vec![snapshot.commit.clone()],
+                    ref_names: vec![snapshot.ref_name.clone()],
+                    default_branch: snapshot.ref_name.clone(),
+                    history: Default::default(),
+                });
+                corpus.snapshots.push(crate::SnapshotResult {
+                    facts: crate::facts::FactsInput::from_files(&snapshot, &files, &limits),
+                    snapshot,
+                    files_read: Default::default(),
+                    bytes_read: 0,
+                    output,
+                });
+            }
+            let resolved = crate::resolve::resolve(&mut corpus);
+            let mut conn = Connection::open_in_memory().unwrap();
+            crate::store::write_conn(&mut conn, &corpus, &resolved, &[("tier", "test".into())])
+                .unwrap();
+            let q = Query {
+                ecosystem: None,
+                refs: None,
+                module: None,
+                include_nonprimary: false,
+            };
+            let (unseen, inherited) = parents(&conn, &[q], &Visible::All).unwrap();
+            (unseen.files.len(), inherited.files.len())
+        };
+        assert_eq!(kind(""), (0, 0));
+        assert_eq!(kind("<modules><module>gone</module></modules>"), (0, 0));
+        assert_eq!(kind("<description>&x;</description>"), (0, 0));
+        assert_eq!(kind("<dependencies>&x;</dependencies>"), (0, 1));
     }
 }
