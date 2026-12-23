@@ -333,11 +333,45 @@ out="$(
 )"
 check "script test files that cannot be listed: no plan" 1 $? "$out" "^GATE FAIL .*: the script test files could not be listed"
 out="$(
-  git() { case "$1 ${2:-} ${3:-} ${4:-}" in "diff --name-only --no-renames "[0-9a-f]*) return 128 ;; esac; command git "$@"; }
+  git() { case "$1 ${2:-} ${3:-} ${4:-}" in ("diff --name-only --no-renames "[0-9a-f]*) return 128 ;; esac; command git "$@"; }
   export -f git
   plan
 )"
 check "a change that cannot be read for the Linux tier's advice: --plan fails" 1 $? "$out" "^GATE FAIL .*: the change could not be read"
+out="$(
+  printf() { case "$1" in ("full: "*) return 1 ;; (*) builtin printf "$@" ;; esac; }
+  python3() { return 120; }
+  export -f printf python3
+  plan
+)"
+check "a plan that cannot be written: --plan fails" 1 $? "$out" "^GATE FAIL .*: the plan could not be written"
+if ls "$LF_GATE_DIR"/plan.* >/dev/null 2>&1; then
+  echo "FAIL a plan that could not be written left its file behind"
+  FAILS=$((FAILS + 1))
+else echo "ok   and leaves no file of it"; fi
+out="$(env -u HOME bash "$GATE" --plan HEAD 2>&1)"
+check "HOME unset is refused with the reason, also with LF_GATE_DIR" 2 $? "$out" "^gate: HOME is not set; .*LF_GATE_DIR"
+# A plan that is whole and contradicts itself. PLAN_EDIT is a sed script.
+odd_plan() { # NAME, PLAN_EDIT, the reason, the gate's arguments
+  out="$(
+    export PLAN_EDIT="$2"
+    python3() { if [ "$2" = -c ]; then command python3 "$@" | sed "$PLAN_EDIT"; else command python3 "$@"; fi; }
+    export -f python3
+    bash "$GATE" --plan "${@:4}" 2>&1
+  )"
+  check "$1" 1 $? "$out" "^GATE FAIL .*: the plan contradicts itself: $3"
+}
+odd_plan "a full plan without lint is refused" '2s/1/0/' "a full one with lint 0" --full HEAD
+odd_plan "a full plan of one crate is refused" '3s/.*/-p lanternfish-daemon/' "a full one with lint 1, tests -p lanternfish-daemon" --full HEAD
+odd_plan "a full plan that defers a program is refused" '6s/.*/fuzz_qs/' "a full one .*fuzz_qs" --full HEAD
+odd_plan "a scoped plan of a crate without lint is refused" '2s/1/0/' "a changed crate and no lint" HEAD
+git checkout -q -b scriptscope main
+echo '# more' >>scripts/a-test.sh
+git add . && git commit -q -m scriptscope
+out="$(plan)"
+check "a change to scripts/ is a plan with its test files" 0 $? "$out" "^  test files: scripts/a-test.sh$"
+odd_plan "... and refused when it names none" '4s/.*//' "scripts/ changed and none of its test files" HEAD
+git checkout -q readback
 bash "$GATE" --plan HEAD >&- 2>"$TMP/out"
 check "a plan that cannot be printed: --plan fails" 1 $? "$(cat "$TMP/out")" "the plan could not be printed"
 git checkout -q main
@@ -847,6 +881,33 @@ out="$(
   bash "$PATHS" 2>&1
 )"
 check "the path check fails when git grep does" 1 $? "$out" "git grep failed"
+for n in 1 2; do # it searches twice
+  out="$(
+    export N="$n" SEEN="$TMP/greps.$n"
+    git() {
+      [ "$1" = grep ] || { command git "$@"; return; }
+      echo x >>"$SEEN"
+      [ "$(grep -c . "$SEEN")" != "$N" ] || return 128
+      command git "$@"
+    }
+    export -f git
+    bash "$PATHS" 2>&1
+  )"
+  check "the path check fails when only search $n of its two does" 1 $? "$out" "git grep failed"
+done
+# A tracked file that cannot be read, for root too: its directory is a link
+# to itself.
+mkdir loop && echo x >loop/f.txt && git add loop/f.txt
+rm -r loop && ln -s loop loop
+out="$(bash "$PATHS" 2>&1)"
+check "the path check fails when a tracked file cannot be read, and names it" 1 $? "$out" "loop/f.txt"
+rm loop && git rm -q --cached loop/f.txt
+if [ "$(id -u)" -ne 0 ]; then
+  echo x >shut.txt && git add shut.txt && chmod 000 shut.txt
+  out="$(bash "$PATHS" 2>&1)"
+  check "... the same for one without read permission" 1 $? "$out" "shut.txt"
+  git rm -q -f shut.txt
+fi
 printf '/%s/someone/x\n' Users >p.txt && git add p.txt
 out="$(bash "$PATHS" 2>&1)"
 check "the path check finds a path" 1 $? "$out" "^p.txt:1:"

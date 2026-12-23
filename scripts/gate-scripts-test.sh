@@ -191,6 +191,9 @@ cargo() {
         silent) ;;
         *) echo '     Summary [   0.310s] 8 tests run: 8 passed' ;;
       esac
+      case "$MODE" in # the runner's last word, from another step
+        idle) echo '--- 5 files, 2 at a time, 0 s' ;;
+      esac
       ;;
     "test --workspace") echo 'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured' ;;
     "test --doc") echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured' ;;
@@ -200,6 +203,7 @@ cargo() {
 exec() {
   echo "$*" >"$REC/runner.starts"
   [ "$MODE" != idle ] || builtin exec true # ends well and has run nothing
+  [ "$MODE" != fewer ] || builtin exec "${@:1:$#-1}" # the last file is lost
   builtin exec "$@"
 }
 # In the mode "unwritten" the disk is full: the file of the plan is made, but
@@ -305,6 +309,19 @@ no_outcome none test-count
 no_outcome silent test-count
 no_outcome cargonone test-count
 no_outcome idle script-count
+no_outcome fewer script-count
+# The same for a gate that leaves a step out.
+left_out() { # STEP, what is missing
+  local real="$GATE"
+  GATE="$TMP/without-$1.sh"
+  sed "s/^\( *\)step $1 /\1: /" "$real" >"$GATE"
+  truth "(a gate without the step $1 is not the real one)" "$(! cmp -s "$real" "$GATE"; echo $?)"
+  no_outcome pass "$2"
+  GATE="$real"
+}
+for s in fmt clippy doctest paths licences; do left_out "$s" "$s"; done
+left_out test "test test-count"
+left_out script-tests "script-tests script-count"
 
 # ---- side by side, and read as if one after another
 gate meet

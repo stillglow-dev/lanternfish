@@ -122,6 +122,10 @@ umask g-w,o-w
 # shellcheck disable=SC2046
 unset $(git rev-parse --local-env-vars 2>/dev/null)
 
+[ -n "${HOME:-}" ] || {
+  echo "gate: HOME is not set; the gate needs it, also when LF_GATE_DIR is set" >&2
+  exit 2
+}
 GATE_DIR="${LF_GATE_DIR:-$HOME/.cache/lanternfish-gate}"
 MIN_FREE_GB="${LF_GATE_MIN_FREE_GB:-30}"
 STOP_FREE_GB="${LF_GATE_STOP_FREE_GB:-10}"
@@ -541,6 +545,15 @@ print("end")
   esac
   case "$LINT" in 0 | 1) ;; *) plan_fail "the plan does not say what to lint: $LINT" ;; esac
   [ -n "$TEST_ARGS" ] || plan_fail "the plan names no crate to test"
+  # Whole, but altered: what it says and what it asks for do not agree.
+  odd="the plan contradicts itself:"
+  [[ "$TIER" != "full: "* || "$LINT $TEST_ARGS $SLOW_FILTER$SLOW_NAMES" = "1 --workspace " ]] ||
+    plan_fail "$odd a full one with lint $LINT, tests $TEST_ARGS${SLOW_NAMES:+, without $SLOW_NAMES}"
+  [[ "$LINT" = 1 || "$TIER" != "scoped: lanternfish-"* || "${TIER%%;*}" = *.md ]] || plan_fail "$odd a changed crate and no lint"
+  for d in eval ops scripts; do
+    [[ "$TIER;" != "scoped:"*" $d;"* || " $SCRIPT_TESTS" = *" $d/"* || " $(all_script_tests)" != *" $d/"* ]] ||
+      plan_fail "$odd $d/ changed and none of its test files"
+  done
   RUNNER="cargo test"
   NEXTEST_V="$(cargo nextest --version 2>/dev/null | sed -n 's/^cargo-nextest \([0-9.]*\).*/\1/p' | head -1)"
   [ -n "$NEXTEST_V" ] && RUNNER="nextest"

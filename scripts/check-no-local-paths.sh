@@ -46,15 +46,17 @@ if [ -f "$allow" ]; then
   done < "$allow"
 fi
 
-# git grep exits 1 when it finds nothing; more is a search that failed.
+# git grep exits 1 when it finds nothing; more is a search that failed. About a
+# file that it cannot read it only warns: what it says counts as a hit.
 hits="$( { { git grep -I -n -i -E -e "$pat_ci" -- . "${excl[@]}" || [ $? -eq 1 ]; } &&
-          { git grep -I -n -E -e "$pat_cs" -- . "${excl[@]}" || [ $? -eq 1 ]; }; } | sort -u -t: -k1,1 -k2,2n)" || {
+          { git grep -I -n -E -e "$pat_cs" -- . "${excl[@]}" || [ $? -eq 1 ]; }; } 2>&1 | sort -u -t: -k1,1 -k2,2n)" || {
+  [ -z "$hits" ] || echo "$hits" >&2
   echo "check-no-local-paths: git grep failed; nothing is known" >&2
   exit 1
 }
 if [ -n "$hits" ]; then
   echo "$hits" | cut -c1-200
-  echo "check-no-local-paths: local paths found above; use <repo>, <worktrees>, <data-dir> or \$HOME" >&2
+  echo "check-no-local-paths: local paths, or files that could not be read, are listed above; for a path use <repo>, <worktrees>, <data-dir> or \$HOME" >&2
   exit 1
 fi
 echo "check-no-local-paths: ok"
