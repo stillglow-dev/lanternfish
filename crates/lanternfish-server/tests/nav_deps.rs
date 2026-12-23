@@ -143,11 +143,42 @@ fn specs() -> Vec<RepoSpec> {
                 ],
             )],
         ),
+        // Two whose POM names a package by a property that nothing defines:
+        // each may depend on `widget`.
+        (
+            "h/gap",
+            "main",
+            vec![(
+                "main",
+                vec![
+                    (
+                        "pom.xml",
+                        pom("org.g", "gap", &[("com.example", "${undef}")]),
+                    ),
+                    ("src/Gap.java", "class Gap { void render() {} }\n".into()),
+                ],
+            )],
+        ),
+        (
+            "h/hiddengap",
+            "main",
+            vec![(
+                "main",
+                vec![
+                    (
+                        "pom.xml",
+                        pom("org.hid", "hiddengap", &[("com.example", "${undefZq}")]),
+                    ),
+                    ("build.gradle", "apply from: more\n".into()),
+                ],
+            )],
+        ),
     ]
 }
 
 fn bob_sees(repo: &str, rf: &str) -> bool {
     !(repo == "h/hiddenrepo"
+        || repo == "h/hiddengap"
         || (repo == "h/consumer" && rf == "refs/heads/private")
         || (repo == "h/widget" && rf == "refs/heads/secret"))
 }
@@ -155,12 +186,15 @@ fn bob_sees(repo: &str, rf: &str) -> bool {
 const BOB_RULES: &[&str] = &[
     "h/*",
     "!h/hiddenrepo",
+    "!h/hiddengap",
     "!h/consumer@refs/heads/private",
     "!h/widget@refs/heads/secret",
 ];
 
 const BOB_TAINT: &[&str] = &[
     "h/hiddenrepo",
+    "h/hiddengap",
+    "undefZq",
     "HidUser",
     "secretRenderZq",
     "SecretWidget",
@@ -261,6 +295,9 @@ fn calls() -> Vec<(&'static str, Value)> {
             ("dependents", "h/consumer"),
             ("dependents", "h/hiddenrepo"),
             ("deps_of_repo", "h/hiddenrepo"),
+            ("deps_of_repo", "h/gap"),
+            ("dependents", "h/gap"),
+            ("deps_of_repo", "h/hiddengap"),
             ("dependents", "h/nothere"),
             ("dependents", "H/Widget"),
         ] {
@@ -358,6 +395,81 @@ fn bob_sees_nothing_hidden_through_graph_scopes() {
             &json!({"symbol": "render", "scope": "deps_of_repo", "repo": "h/other"}),
         );
         assert_eq!(o["ok"]["results"]["scope_notes"]["deps_external"], 1, "{o}");
+    }
+}
+
+/// The reasons of `skipped[]`, and the hint of the first.
+fn said(a: &Value) -> (Vec<String>, String) {
+    let all = a["ok"]["skipped"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{a}"));
+    assert_eq!(a["ok"]["complete"], json!(all.is_empty()), "{a}");
+    let hint = |s: &Value| s["suggested"]["hint"].as_str().unwrap().to_string();
+    (
+        all.iter()
+            .map(|s| s["reason"].as_str().unwrap().to_string())
+            .collect(),
+        all.first().map(hint).unwrap_or_default(),
+    )
+}
+
+/// A repository that the graph may have missed is not left out of a scope
+/// without a word: a declaration that was not read is named, as by the deps
+/// tools, and counted over what the caller sees.
+#[test]
+fn a_scope_that_may_lack_a_repository_says_so() {
+    let f = fx();
+    let vis = |rules: &[&str]| {
+        let at = ManualClock::fixed().now();
+        Arc::new(RefSetVisibility::from_rules([("bob", rules)], at).unwrap())
+    };
+    let ask = |rules: &[&str], scope: &str, repo: &str| {
+        let c = core(&f.full, vis(rules), Arm::Full);
+        let args = json!({"symbol": "render", "scope": scope, "repo": repo});
+        answer(&c, "bob", "lf_nav_references", &args)
+    };
+    let a = ask(BOB_RULES, "dependents", "h/widget");
+    let (r, hint) = said(&a);
+    assert_eq!(r, ["computed_dependency"], "{a}");
+    assert!(hint.starts_with("1 file(s) (maven 1)"), "{hint}");
+    assert!(hint.ends_with(": h/gap@main:pom.xml"), "{hint}");
+    let (r, hint) = said(&ask(BOB_RULES, "deps_of_repo", "h/gap"));
+    assert_eq!(r, ["computed_dependency"]);
+    assert!(hint.ends_with(": h/gap@main:pom.xml"), "{hint}");
+    // Who may read the other one is told of it too.
+    let (_, hint) = said(&ask(&["h/*"], "dependents", "h/widget"));
+    assert!(hint.contains("h/hiddengap@main:"), "{hint}");
+    // Neither matters for what these depend on, or without it in view.
+    let (r, _) = said(&ask(BOB_RULES, "deps_of_repo", "h/consumer"));
+    assert!(r.is_empty(), "{r:?}");
+    let few = &["h/widget@refs/heads/main", "h/consumer@refs/heads/main"][..];
+    let (r, _) = said(&ask(few, "dependents", "h/widget"));
+    assert!(r.is_empty(), "{r:?}");
+}
+
+/// A graph of an older version lacks notes, so a scope from it may lack a
+/// repository.
+#[test]
+fn a_scope_from_an_older_graph_says_so() {
+    let f = fx();
+    let dir = tempfile::tempdir().unwrap();
+    let old = Side {
+        snap: f.full.snap.clone(),
+        graph: dir.path().join("old.db"),
+    };
+    std::fs::copy(&f.full.graph, &old.graph).unwrap();
+    let conn = rusqlite::Connection::open(&old.graph).unwrap();
+    let sql = "UPDATE meta SET value = '5' WHERE key = 'bf_resolver_version'";
+    assert_eq!(conn.execute(sql, []).unwrap(), 1);
+    drop(conn);
+    let few = &["h/widget@refs/heads/main", "h/consumer@refs/heads/main"][..];
+    let at = ManualClock::fixed().now();
+    let vis = RefSetVisibility::from_rules([("bob", few)], at).unwrap();
+    let c = core(&old, Arc::new(vis), Arm::Full);
+    for (scope, repo) in [("dependents", "h/widget"), ("deps_of_repo", "h/consumer")] {
+        let args = json!({"symbol": "render", "scope": scope, "repo": repo});
+        let a = answer(&c, "bob", "lf_nav_references", &args);
+        assert_eq!(said(&a).0, ["dep_graph_outdated"], "{a}");
     }
 }
 

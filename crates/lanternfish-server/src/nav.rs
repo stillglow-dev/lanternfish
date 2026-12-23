@@ -1086,11 +1086,13 @@ fn parse<T: DeserializeOwned>(args: &Value) -> Result<T, ToolError> {
 /// Graph-scope edges that named no repo, by status.
 type Notes = BTreeMap<&'static str, u64>;
 
-/// A resolved graph scope: its notes, and the aggregate `no_dep_graph`
-/// shortfall when the graph does not cover every visible ref (D104).
+/// A resolved graph scope: its notes, and why it may lack a repo: the
+/// aggregate `no_dep_graph` shortfall when the graph does not cover every
+/// visible ref (D104), and what the deps tools disclose of the declarations
+/// that the scope rests on.
 struct GraphScope {
     notes: Notes,
-    short: Option<Skipped>,
+    short: Vec<Skipped>,
 }
 
 /// The principal's view as `(repo id, full ref name)` pairs (D18), as the
@@ -1106,15 +1108,20 @@ fn visible(ctx: &Ctx) -> Visible {
     Visible::Refs(pairs)
 }
 
-/// The repos of a graph scope (the repo itself first) and the edges that
-/// named no repo, counted by status.
+/// The repos of a graph scope (the repo itself first), the edges that named
+/// no repo, counted by status, and why there may be more repos. Only the
+/// caller's visible refs are looked at for these.
 fn graph_repos(
     ctx: &Ctx,
     db: &DepsDb,
     id: &str,
     scope: NavScope,
-) -> Result<(Vec<String>, Notes), ToolError> {
+) -> Result<(Vec<String>, Notes, Vec<Skipped>), ToolError> {
     let vis = visible(ctx);
+    let own: std::collections::HashSet<(String, String)> = match &vis {
+        Visible::Refs(all) => all.iter().filter(|(r, _)| r == id).cloned().collect(),
+        _ => return Err(ToolError::internal()),
+    };
     let all = Filters {
         limit: usize::MAX,
         include_nonprimary: true,
@@ -1139,9 +1146,13 @@ fn graph_repos(
     ]
     .into_iter()
     .collect();
-    match scope {
+    let short = match scope {
         NavScope::DepsOfRepo => {
-            let out = db.with(|c| query::dependencies(c, id, &all, &vis).map_err(not_in_graph))?;
+            let (out, short) = db.with(|c| {
+                let out = query::dependencies(c, id, &all, &vis).map_err(not_in_graph)?;
+                let short = crate::deps::dependencies_gaps(c, &own, &out.results, &vis)?;
+                Ok((out, short))
+            })?;
             for e in out.results {
                 match (e.resolution.kind.as_str(), e.resolution.repo) {
                     ("cross-repo", Some(r)) => repos.push(r),
@@ -1151,6 +1162,7 @@ fn graph_repos(
                     _ => {}
                 }
             }
+            short
         }
         NavScope::Dependents => {
             let scopes = [
@@ -1166,8 +1178,10 @@ fn graph_repos(
                 DepScope::Other,
                 DepScope::BuildPlugin,
             ];
-            let out =
-                db.with(|c| query::impact(c, id, &scopes, 1, &all, &vis).map_err(not_in_graph))?;
+            let (out, short) = db.with(|c| {
+                let out = query::impact(c, id, &scopes, 1, &all, &vis).map_err(not_in_graph)?;
+                Ok((out, crate::deps::dependents_gaps(c, id, &own, &vis)?))
+            })?;
             for r in out.results {
                 if r.via_ambiguous {
                     *notes.entry("deps_ambiguous").or_default() += 1;
@@ -1175,9 +1189,10 @@ fn graph_repos(
                     repos.push(r.repo);
                 }
             }
+            short
         }
         NavScope::Repo | NavScope::Scope => return Err(ToolError::internal()),
-    }
+    };
     // Only repos the principal sees exactly (the graph masks the others
     // already; this keeps an id the view lacks from ever being echoed).
     // Plain membership, not `resolve_repo`: that also records the repo for
@@ -1196,7 +1211,7 @@ fn graph_repos(
     repos.retain(|r| served.contains(r.as_str()));
     repos.sort();
     repos.dedup();
-    Ok((repos, notes))
+    Ok((repos, notes, short))
 }
 
 /// Resolve the scope of a checked call.
@@ -1234,13 +1249,13 @@ fn resolve_scope(
             let arg = a.repo.as_deref().ok_or_else(|| invalid(GRAPH_ARGS))?;
             let repo = ctx.resolve_repo(arg)?;
             let id = ctx.repo_name(&repo).to_string();
-            let (repos, notes) = graph_repos(ctx, db, &id, c.scope)?;
+            let (repos, notes, mut short) = graph_repos(ctx, db, &id, c.scope)?;
             // D104: the graph covers the refs it was built from, as they
             // were then; a visible ref it does not cover may hold an edge
             // that would have put another repo in this scope. Counted over
             // the caller's visible refs only, as the deps tools count them.
             let n = crate::deps::refs_not_in_graph(db, ctx)?;
-            let short = (n > 0).then(|| crate::deps::no_dep_graph_skip(n));
+            short.extend((n > 0).then(|| crate::deps::no_dep_graph_skip(n)));
             Ok((
                 ctx.scope_where(Some(&repos), None, &|_| true)?,
                 Some(GraphScope { notes, short }),
@@ -1340,7 +1355,7 @@ pub fn call_with_stop(
     let (scope, graph) = resolve_scope(&ctx, &a, &c, deps)?;
     let (notes, graph_short) = match graph {
         Some(g) => (Some(g.notes), g.short),
-        None => (None, None),
+        None => (None, Vec::new()),
     };
     let opts = RunOpts {
         k: None,
@@ -1684,9 +1699,9 @@ pub fn call_with_stop(
 
     let mut truncation = o.truncation;
     let mut complete = o.complete;
-    if let Some(sk) = graph_short {
+    if !graph_short.is_empty() {
         complete = false;
-        o.skipped.push(sk);
+        o.skipped.extend(graph_short);
     }
     if cap_hit {
         complete = false;

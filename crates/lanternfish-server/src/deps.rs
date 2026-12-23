@@ -799,6 +799,81 @@ fn parent_files(
     Ok(unseen.into_iter().chain(inherited).collect())
 }
 
+/// What the direct answers of the deps tools disclose of the files that
+/// `queries` cover: not read in full, or with declarations that have no row.
+/// For the tools that take repositories from the graph as their scope.
+fn declared_gaps(
+    conn: &Connection,
+    queries: &[indirect::Query<'_>],
+    vis: &Visible,
+) -> Result<Vec<Skipped>, ToolError> {
+    let mut out: Vec<Skipped> = Vec::new();
+    out.extend(unread_files(conn, queries, vis, None)?);
+    out.extend(computed_files(conn, queries, vis, None)?);
+    out.extend(parent_files(conn, queries, vis, None)?);
+    Ok(out)
+}
+
+/// Why the repositories that the one with `refs` depends on, by `rows`, may
+/// not be all, for a tool that takes them as its scope.
+pub(crate) fn dependencies_gaps(
+    conn: &Connection,
+    refs: &HashSet<(String, String)>,
+    rows: &[query::EdgeOut],
+    vis: &Visible,
+) -> Result<Vec<Skipped>, ToolError> {
+    let own = [indirect::Query {
+        refs: Some(refs),
+        include_nonprimary: true,
+        ..Default::default()
+    }];
+    let mut out = declared_gaps(conn, &own, vis)?;
+    out.extend(publisher_files(conn, rows, &own, vis)?);
+    out.extend(older_graph(conn));
+    Ok(out)
+}
+
+/// Why the repositories that depend on `repo`, with `refs`, may not be all.
+pub(crate) fn dependents_gaps(
+    conn: &Connection,
+    repo: &str,
+    refs: &HashSet<(String, String)>,
+    vis: &Visible,
+) -> Result<Vec<Skipped>, ToolError> {
+    let own = indirect::Query {
+        refs: Some(refs),
+        include_nonprimary: true,
+        ..Default::default()
+    };
+    let f = Filters {
+        limit: usize::MAX,
+        include_nonprimary: true,
+        include_transitive: false,
+        include_internal: false,
+        scopes: Vec::new(),
+    };
+    let published = query::publishes(conn, repo, &f, vis)
+        .map_err(|_| crate::oplog::internal_at("deps.published", "deps_store"))?;
+    let others: Vec<indirect::Query<'_>> = ecosystems_of(&published.results)
+        .into_iter()
+        .map(|e| indirect::Query {
+            ecosystem: Some(e),
+            include_nonprimary: true,
+            ..Default::default()
+        })
+        .collect();
+    // Its own manifests say what it publishes, those of the others who uses
+    // it.
+    let all: Vec<indirect::Query<'_>> = std::iter::once(own).chain(others.clone()).collect();
+    let mut out: Vec<Skipped> = Vec::new();
+    out.extend(unread_files(conn, &all, vis, None)?);
+    out.extend(name_files(conn, &[own], vis)?);
+    out.extend(computed_files(conn, &others, vis, None)?);
+    out.extend(parent_files(conn, &others, vis, None)?);
+    out.extend(older_graph(conn));
+    Ok(out)
+}
+
 /// The ecosystems that `published` is in.
 fn ecosystems_of(published: &[query::PublicationOut]) -> BTreeSet<Ecosystem> {
     published
