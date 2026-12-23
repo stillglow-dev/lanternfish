@@ -1246,7 +1246,7 @@ fn what_cannot_be_removed_keeps_nothing_else() {
 /// the mount stays.
 #[test]
 fn a_mount_in_the_place_of_the_directory_is_emptied() {
-    let _log = log_sink::shared();
+    let _log = log_sink::alone();
     if !common::may_mount("a_mount_in_the_place_of_the_directory_is_emptied") {
         return;
     }
@@ -1256,14 +1256,34 @@ fn a_mount_in_the_place_of_the_directory_is_emptied() {
     std::fs::create_dir(fx.dir()).unwrap();
     common::bind(&volume, &fx.dir());
     fx.publish();
-    // It is taken when it is empty, as any other directory.
+    // It is taken when it is empty, as any other directory: `lost+found` is
+    // made with the file system. (Here this user is root.)
+    let lost = fx.dir().join("lost+found");
+    std::fs::write(lost.join("#12"), "theirs").unwrap();
     let Outcome::Failed(e) = fx.wake(&fx.host("")) else {
         panic!("taken over");
     };
     assert!(e.contains("lost+found"), "{e}");
     assert_eq!(fx.files(), ["lost+found"]);
-    std::fs::remove_dir(fx.dir().join("lost+found")).unwrap();
+    std::fs::remove_file(lost.join("#12")).unwrap();
+    lanternfish_daemon::log::hold();
+    for out in ["built", "unchanged"] {
+        let o = fx.wake(&fx.host(""));
+        assert_eq!(matches!(o, Outcome::Built(_)), out == "built", "{o:?}");
+        assert_eq!(fx.files(), ["CURRENT", "graph-1.db", "lock", "lost+found"]);
+    }
+    let said = lanternfish_daemon::log::take_held().join("\n");
+    assert!(!said.contains("lost+found"), "{said}");
+    remove_unused_once(&fx.dir());
+    assert_eq!(fx.files(), ["lost+found"]);
+    // As a kill left it, and beside something else.
+    std::fs::write(fx.dir().join("lanternfish-mark.tmp"), "").unwrap();
     assert!(matches!(fx.wake(&fx.host("")), Outcome::Built(_)));
+    remove_unused_once(&fx.dir());
+    std::fs::write(fx.dir().join("notes.txt"), "theirs").unwrap();
+    assert!(matches!(fx.wake(&fx.host("")), Outcome::Failed(_)));
+    std::fs::remove_file(fx.dir().join("notes.txt")).unwrap();
+    std::fs::remove_dir(&lost).unwrap();
     std::fs::create_dir(fx.dir().join("lost+found")).unwrap();
     fx.leave();
     remove_unused_once(&fx.dir());

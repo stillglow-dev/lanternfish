@@ -40,15 +40,18 @@
 //! use names like `lock` and `build` too. So nothing is read, changed or
 //! removed there unless `lock` holds the bytes of [`LOCK_MARK`]: a sentence
 //! no other program writes, where an empty `lock` would prove nothing. The
-//! mark comes first: it is written beside `lock`, synced and renamed, before
-//! anything else is made. A build makes `deps/` itself or takes one that is
-//! empty and this user's ([`take_or_make`]); any other without the mark is
-//! refused before anything in it changes. The mark goes last, after the
+//! mark comes first: it is written beside `lock`, synced and linked into place,
+//! before anything else is made. A build makes `deps/` itself or takes one that
+//! is empty and this user's ([`take_or_make`]), but for the empty `lost+found`
+//! of a new file system; any other without the mark is refused before anything
+//! in it changes. The mark goes last, after the
 //! removal of all the rest is durable, so a removal that is killed is
 //! finished by the next start. For the last step, the removal of the empty
 //! directory, the mark moves out to `data_dir/deps.removed`. (A process killed before it has made the mark
 //! leaves an empty directory, or one with nothing but the start of the mark
-//! in [`MARK_TMP`]. The next build takes both; a removal leaves them.)
+//! in [`MARK_TMP`]. The next build takes both; a removal leaves them. Killed
+//! before [`MARK_TMP`] goes, it leaves that as a second name of `lock`, which
+//! the next build or removal takes away.)
 //!
 //! In a marked directory only the names above are removed. Anything else is
 //! somebody's and stays, as does everything below a mount.
@@ -89,6 +92,11 @@ pub const LOCK_MARK: &[u8] = b"lanternfish dependency graph: lanternfish removes
 /// `lock` while it is written.
 const MARK_TMP: &str = "lanternfish-mark.tmp";
 const MARK_TMP_AT: &CStr = c"lanternfish-mark.tmp";
+/// Made by the system in the root of a new file system.
+const LOST_FOUND: &str = "lost+found";
+/// How long a held lock is waited for, a try every [`LOCK_PAUSE`].
+const LOCK_WAIT: Duration = Duration::from_secs(1);
+const LOCK_PAUSE: Duration = Duration::from_millis(10);
 /// A larger `CURRENT` is not one of ours.
 const CURRENT_MAX_BYTES: u64 = 16 << 20;
 
@@ -206,7 +214,12 @@ fn digest(f: &mut File, stop: &AtomicBool) -> Result<(u64, String)> {
 /// not checked here: whoever opens the graph does that, and the builds once
 /// at start.
 pub fn read_current(dir: &Path) -> Option<Current> {
-    marked(&open_dir(dir).ok()?, libc::O_RDONLY)?;
+    marked(
+        &open_dir(dir).ok()?,
+        dir,
+        Ids::current().euid,
+        libc::O_RDONLY,
+    )?;
     let f = open_regular(&dir.join(CURRENT_FILE)).ok()?;
     let mut text = Vec::new();
     f.take(CURRENT_MAX_BYTES + 1).read_to_end(&mut text).ok()?;
@@ -277,63 +290,112 @@ fn create_dir(dir: &Path) -> Result<()> {
 
 /// `deps/`, marked as the program's, with its lock held until this is
 /// dropped.
+#[derive(Debug)]
 struct Held {
     dir: File,
     lock: File,
 }
 
-/// The `lock` in the open directory `dir`, if it carries the mark.
-fn marked(dir: &File, flags: c_int) -> Option<File> {
-    let f = open_at(dir, c"lock", flags).ok()?;
-    has_mark(&f).then_some(f)
+/// The `lock` in the open directory `d`, which is at `dir`, if it carries the
+/// mark of this user (`euid`).
+fn marked(d: &File, dir: &Path, euid: u32, flags: c_int) -> Option<File> {
+    let open = || open_at(d, c"lock", flags | NO_ATIME);
+    open_mark(&dir.join(LOCK_FILE), euid, open)
 }
 
-/// Whether `f` is a regular file of just the mark.
-fn has_mark(f: &File) -> bool {
-    let (len, mut text) = (LOCK_MARK.len() as u64, Vec::new());
-    // By its length first: most files of others are not even read.
-    f.metadata().is_ok_and(|m| m.is_file() && m.len() == len)
-        && f.take(len + 1).read_to_end(&mut text).is_ok()
-        && text == LOCK_MARK
+/// What `open` opens at `p`, if it is a regular file of `euid` that holds just
+/// the mark. By all that shows without it first: most files of others are not
+/// even opened. (One of this user with the length of the mark is read, which
+/// changes its access time where there is no [`NO_ATIME`].)
+fn open_mark(p: &Path, euid: u32, open: impl Fn() -> std::io::Result<File>) -> Option<File> {
+    let len = LOCK_MARK.len() as u64;
+    let fits = |m: std::fs::Metadata| m.is_file() && m.uid() == euid && m.len() == len;
+    if !std::fs::symlink_metadata(p).is_ok_and(fits) {
+        return None;
+    }
+    let (f, mut text) = (open().ok()?, Vec::new());
+    let is_mark = f.metadata().is_ok_and(fits)
+        && (&f).take(len + 1).read_to_end(&mut text).is_ok()
+        && text == LOCK_MARK;
+    is_mark.then_some(f)
 }
 
 /// Take `dir` if it is this user's and carries the mark; `None` if not:
 /// then it is not the program's.
-fn take(dir: &Path, euid: u32) -> Result<Option<Held>> {
+fn take(dir: &Path, euid: u32, stop: &AtomicBool) -> Result<Option<Held>> {
     let ours = |d: &File| d.metadata().is_ok_and(|m| m.uid() == euid);
     let Some(d) = open_dir(dir).ok().filter(ours) else {
         return Ok(None);
     };
-    let lock = lock_marked(&d, dir)?;
+    let lock = lock_marked(&d, dir, euid, stop)?;
     Ok(lock.map(|lock| Held { dir: d, lock }))
 }
 
 /// The lock of the open directory `d`, which is at `dir`, held; `None`
-/// without the mark. A directory whose lock is held is refused, never waited
-/// for: a builder may still write there.
-fn lock_marked(d: &File, dir: &Path) -> Result<Option<File>> {
-    let Some(lock) = marked(d, libc::O_RDWR) else {
-        return Ok(None);
-    };
-    let p = dir.join(LOCK_FILE);
-    match lock.try_lock() {
-        Ok(()) => Ok(Some(lock)),
-        Err(std::fs::TryLockError::WouldBlock) => {
-            bail!("{} is held: another build is running", p.display())
-        }
-        Err(std::fs::TryLockError::Error(e)) => {
-            Err(e).with_context(|| format!("locking {}", p.display()))
+/// without the mark.
+fn lock_marked(d: &File, dir: &Path, euid: u32, stop: &AtomicBool) -> Result<Option<File>> {
+    while let Some(lock) = marked(d, dir, euid, libc::O_RDWR) {
+        hold(&lock, &dir.join(LOCK_FILE), stop)?;
+        // Whoever held it may have removed it: then it guards nothing.
+        if is_at(d, c"lock", &lock) {
+            return Ok(Some(lock));
         }
     }
+    Ok(None)
+}
+
+/// Lock `f`, which is at `p`. A lock that stays held is refused: a builder may
+/// still write there.
+///
+/// It is waited for only briefly, until `stop` at most, for this: a child that
+/// another thread of this process forks has a copy of every open file, and
+/// with it the lock, until its exec closes them.
+fn hold(f: &File, p: &Path, stop: &AtomicBool) -> Result<()> {
+    let started = Instant::now();
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) => ensure!(
+                started.elapsed() < LOCK_WAIT && !stop.load(Ordering::SeqCst),
+                "{} is held: another build is running",
+                p.display()
+            ),
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(e).with_context(|| format!("locking {}", p.display()));
+            }
+        }
+        step("wait for", p);
+        std::thread::sleep(LOCK_PAUSE);
+    }
+}
+
+/// Whether `name` in the open directory `dir` is the open file `f`.
+fn is_at(dir: &File, name: &CStr, f: &File) -> bool {
+    let id = |f: &File| f.metadata().map(|m| (m.dev(), m.ino())).ok();
+    let there = open_at(dir, name, libc::O_RDONLY).ok();
+    there.is_some_and(|t| id(&t).is_some() && id(&t) == id(f))
+}
+
+/// Take away the second name of the lock that a kill at the end of
+/// [`take_or_make`] leaves. Any other file of that name stays.
+fn end_mark(held: &Held, dir: &Path) -> Result<()> {
+    if is_at(&held.dir, MARK_TMP_AT, &held.lock) {
+        remove_at(&held.dir, &dir.join(MARK_TMP))?;
+    }
+    Ok(())
 }
 
 /// [`take`] for a build. Without the mark, `dir` is taken only if there is
 /// nothing (it is made) or if it is a directory of this user (`euid`) that is
-/// empty, or as a kill in here left it. Any other is refused, unchanged.
+/// empty, or as a kill in here left it; a [`LOST_FOUND`] of the system does not
+/// count. Any other is refused, unchanged.
+///
+/// The mark is locked before it gets the name `lock`, and never replaces a file
+/// of that name: of two makers at once, one is refused.
 ///
 /// Everything is looked at and made through the one open directory, so what
 /// was checked is what is written to.
-fn take_or_make(dir: &Path, euid: u32) -> Result<Held> {
+fn take_or_make(dir: &Path, euid: u32, stop: &AtomicBool) -> Result<Held> {
     let not_ours = |why: String| {
         format!(
             "{} was not made by lanternfish: {why}; it is left as it is, and no graph is built: \
@@ -348,58 +410,87 @@ fn take_or_make(dir: &Path, euid: u32) -> Result<Held> {
     })?;
     let uid = d.metadata()?.uid();
     ensure!(uid == euid, not_ours(format!("it belongs to user {uid}")));
-    if let Some(lock) = lock_marked(&d, dir)? {
-        return Ok(Held { dir: d, lock });
+    if let Some(lock) = lock_marked(&d, dir, euid, stop)? {
+        let held = Held { dir: d, lock };
+        end_mark(&held, dir)?;
+        return Ok(held);
     }
-    let names = some_names(&d).with_context(|| format!("listing {}", dir.display()))?;
-    let killed = matches!(&names[..], [n] if n.as_c_str() == MARK_TMP_AT) && is_begun(&d, euid);
-    if let Some(n) = names.first().filter(|_| !killed) {
+    let mut names = some_names(&d).with_context(|| format!("listing {}", dir.display()))?;
+    if is_lost_found(dir, 0) {
+        names.retain(|n| n.to_bytes() != LOST_FOUND.as_bytes());
+    }
+    let begun = match &names[..] {
+        [n] if n.as_c_str() == MARK_TMP_AT => begun(&d, euid),
+        _ => None,
+    };
+    if let Some(n) = names.first().filter(|_| begun.is_none()) {
         let n = n.to_string_lossy();
         bail!(not_ours(format!(
             "it holds {n} and no lock file of lanternfish"
         )));
     }
-    private(&d, dir)?;
     let tmp = dir.join(MARK_TMP);
-    if killed {
+    // Held by a maker from its start to its end: what is free, a kill left.
+    let own = |f: &File| {
+        hold(f, &tmp, stop)?;
+        let there = is_at(&d, MARK_TMP_AT, f);
+        ensure!(there, "{} was replaced meanwhile", tmp.display());
+        Ok(())
+    };
+    if let Some(f) = &begun {
+        own(f)?;
+    }
+    private(&d, dir)?;
+    if begun.is_some() {
         step("remove", &tmp);
         unlink_at(&d, MARK_TMP_AT, 0).with_context(|| format!("removing {}", tmp.display()))?;
     }
     step("create", &tmp);
     // A new file or none: whatever is there by now is not written to.
-    let new = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
+    let new = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL;
     let mut f =
         open_at(&d, MARK_TMP_AT, new).with_context(|| format!("creating {}", tmp.display()))?;
+    step("lock", &tmp);
+    own(&f)?;
     step("write", &tmp);
     f.write_all(LOCK_MARK)
         .with_context(|| format!("writing {}", tmp.display()))?;
-    step("sync", &tmp);
-    f.sync_all()
-        .with_context(|| format!("syncing {}", tmp.display()))?;
+    sync_open(&f, &tmp)?;
     let to = dir.join(LOCK_FILE);
-    step("rename to", &to);
-    rename_at(&d, MARK_TMP_AT, d.as_raw_fd(), c"lock")
-        .with_context(|| format!("moving {} into place", to.display()))?;
-    step("sync", dir);
-    d.sync_all()
-        .with_context(|| format!("syncing {}", dir.display()))?;
-    let lock = lock_marked(&d, dir)?.with_context(|| format!("{} is gone", to.display()))?;
-    Ok(Held { dir: d, lock })
+    step("link to", &to);
+    let linked = link_at(&d, MARK_TMP_AT, c"lock");
+    step("remove", &tmp);
+    unlink_at(&d, MARK_TMP_AT, 0).with_context(|| format!("removing {}", tmp.display()))?;
+    linked.with_context(|| format!("moving {} into place", to.display()))?;
+    sync_open(&d, dir)?;
+    Ok(Held { dir: d, lock: f })
 }
 
-/// Whether [`MARK_TMP`] in the open directory `dir` is what a kill in
+/// [`MARK_TMP`] in the open directory `dir`, if it is what a kill in
 /// [`take_or_make`] leaves: a file of this user, with no other name, that
 /// holds the start of the mark or nothing.
-fn is_begun(dir: &File, euid: u32) -> bool {
-    let Ok(f) = open_at(dir, MARK_TMP_AT, NO_ATIME) else {
-        return false;
-    };
+fn begun(dir: &File, euid: u32) -> Option<File> {
+    let f = open_at(dir, MARK_TMP_AT, libc::O_RDWR | NO_ATIME).ok()?;
     let max = LOCK_MARK.len() as u64;
     let mut text = Vec::new();
-    f.metadata()
+    let is_begun = f
+        .metadata()
         .is_ok_and(|m| m.is_file() && m.uid() == euid && m.nlink() == 1 && m.len() <= max)
-        && f.take(max + 1).read_to_end(&mut text).is_ok()
-        && LOCK_MARK.starts_with(&text)
+        && (&f).take(max + 1).read_to_end(&mut text).is_ok()
+        && LOCK_MARK.starts_with(&text);
+    is_begun.then_some(f)
+}
+
+/// Whether `dir` holds an empty [`LOST_FOUND`] directory of the system's user
+/// `root`. That user alone may list it as a rule; one that this user may not
+/// look into counts as empty, for nothing ever changes it.
+fn is_lost_found(dir: &Path, root: u32) -> bool {
+    let p = dir.join(LOST_FOUND);
+    std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir() && m.uid() == root)
+        && match std::fs::read_dir(&p) {
+            Ok(mut below) => below.next().is_none(),
+            Err(e) => e.kind() == ErrorKind::PermissionDenied,
+        }
 }
 
 /// Looking at what may be somebody else's changes no time stamp. (Linux
@@ -410,7 +501,7 @@ const NO_ATIME: c_int = libc::O_NOATIME;
 const NO_ATIME: c_int = 0;
 
 /// Names in the open directory `dir`: none if it is empty, and no more than
-/// two. An error is never taken for the end of the list.
+/// three. An error is never taken for the end of the list.
 fn some_names(dir: &File) -> std::io::Result<Vec<CString>> {
     // Opened again: the list has a position of its own.
     let list = open_at(dir, c".", libc::O_RDONLY | libc::O_DIRECTORY | NO_ATIME)?;
@@ -429,7 +520,7 @@ fn some_names(dir: &File) -> std::io::Result<Vec<CString>> {
             return Err(e);
         }
         let mut end = Ok(());
-        while names.len() < 2 {
+        while names.len() < 3 {
             #[cfg(target_os = "linux")]
             let errno = libc::__errno_location();
             #[cfg(not(target_os = "linux"))]
@@ -482,6 +573,15 @@ fn private_at(dir: &File, name: &CStr) {
     unsafe {
         libc::fchmodat(dir.as_raw_fd(), name.as_ptr(), 0o700, nofollow);
     }
+}
+
+/// Give the file `from` in the open directory `dir` the second name `to`
+/// there. What has that name already is not replaced.
+fn link_at(dir: &File, from: &CStr, to: &CStr) -> std::io::Result<()> {
+    let d = dir.as_raw_fd();
+    // SAFETY: `dir` is open and both names end in a NUL.
+    #[allow(unsafe_code)]
+    io(unsafe { libc::linkat(d, from.as_ptr(), d, to.as_ptr(), 0) })
 }
 
 fn io(r: c_int) -> std::io::Result<()> {
@@ -542,7 +642,7 @@ fn remove_at(dir: &File, p: &Path) -> Result<()> {
 }
 
 /// The entries of `dir` that the program makes there, by name, less `keep`;
-/// and the names of all others.
+/// and the names of all others, but for a [`LOST_FOUND`] of the system.
 fn entries(dir: &Path, keep: &[&str]) -> Result<(Vec<PathBuf>, Vec<String>)> {
     let list = || format!("listing {}", dir.display());
     let (mut ours, mut others) = (Vec::new(), Vec::new());
@@ -552,7 +652,9 @@ fn entries(dir: &Path, keep: &[&str]) -> Result<(Vec<PathBuf>, Vec<String>)> {
         if !([LOCK_FILE, CURRENT_FILE, CURRENT_TMP, OUT_DIR].contains(&&*name)
             || graph_number(&name).is_some())
         {
-            others.push(name.into_owned());
+            if name != LOST_FOUND || !is_lost_found(dir, 0) {
+                others.push(name.into_owned());
+            }
         } else if !keep.contains(&&*name) {
             ours.push(dir.join(&*name));
         }
@@ -586,22 +688,32 @@ fn removed_mark(dir: &Path) -> PathBuf {
     dir.with_file_name("deps.removed")
 }
 
+/// The mark there, if it is one.
+fn open_removed(gone: &Path, euid: u32) -> Option<File> {
+    let mut o = OpenOptions::new();
+    o.read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | NO_ATIME);
+    open_mark(gone, euid, || o.open(gone))
+}
+
 /// Whether [`remove_dir`] has anything to do in `dir`.
 pub(crate) fn is_left(dir: &Path) -> bool {
-    open_dir(dir).is_ok_and(|d| marked(&d, libc::O_RDONLY).is_some())
-        || open_regular(&removed_mark(dir)).is_ok_and(|f| has_mark(&f))
+    let euid = Ids::current().euid;
+    open_dir(dir).is_ok_and(|d| marked(&d, dir, euid, libc::O_RDONLY).is_some())
+        || open_removed(&removed_mark(dir), euid).is_some()
 }
 
 /// Remove `dir` (`data_dir/deps`) durably, if it carries the program's
 /// mark: what the program makes in it, the mark, and then the directory.
 /// What else is in it stays and is named in the log; a mount point stays,
 /// empty. Refused while a builder holds the lock.
-pub(crate) fn remove_dir(dir: &Path) -> Result<()> {
+pub(crate) fn remove_dir(dir: &Path, stop: &AtomicBool) -> Result<()> {
     end_removal(dir)?;
-    let Some(held) = take(dir, Ids::current().euid)? else {
+    let Some(held) = take(dir, Ids::current().euid, stop)? else {
         return Ok(());
     };
     private(&held.dir, dir)?;
+    end_mark(&held, dir)?;
     let others = clear(&held, dir, &[LOCK_FILE])?;
     log_others(dir, &others);
     // Only then may the mark go.
@@ -629,7 +741,7 @@ pub(crate) fn remove_dir(dir: &Path) -> Result<()> {
 /// it, `dir` goes if it is empty, and then the mark.
 fn end_removal(dir: &Path) -> Result<()> {
     let gone = removed_mark(dir);
-    if open_regular(&gone).is_ok_and(|f| has_mark(&f)) {
+    if open_removed(&gone, Ids::current().euid).is_some() {
         remove_empty(dir)?;
         step("remove", &gone);
         std::fs::remove_file(&gone).with_context(|| format!("removing {}", gone.display()))?;
@@ -674,7 +786,7 @@ pub fn bytes_run_removes(cfg: &Config) -> Result<u64> {
         return Ok(0);
     }
     // Refused while a builder writes: nothing goes beneath it.
-    let Some(_held) = take(&dir, euid)? else {
+    let Some(_held) = take(&dir, euid, &AtomicBool::new(false))? else {
         return Ok(0);
     };
     let cur = read_current(&dir);
@@ -723,9 +835,14 @@ fn mount_id(p: &Path) -> Result<String> {
 
 /// Sync a file or a directory.
 fn sync(p: &Path) -> Result<()> {
+    let f = File::open(p).with_context(|| format!("opening {}", p.display()))?;
+    sync_open(&f, p)
+}
+
+/// [`sync`] for `f`, which is open and at `p`.
+fn sync_open(f: &File, p: &Path) -> Result<()> {
     step("sync", p);
-    File::open(p)
-        .and_then(|f| f.sync_all())
+    f.sync_all()
         .with_context(|| format!("syncing {}", p.display()))
 }
 
@@ -733,15 +850,10 @@ fn sync(p: &Path) -> Result<()> {
 fn rename_out(dir: &File, to: &Path) -> std::io::Result<()> {
     step("rename to", to);
     let to = CString::new(to.as_os_str().as_bytes())?;
-    rename_at(dir, c"lock", libc::AT_FDCWD, &to)
-}
-
-/// Move `from` in the open directory `dir` to `to`, seen from the open
-/// directory `to_dir`.
-fn rename_at(dir: &File, from: &CStr, to_dir: c_int, to: &CStr) -> std::io::Result<()> {
+    let (d, lock) = (dir.as_raw_fd(), c"lock");
     // SAFETY: `dir` is open and both names end in a NUL.
     #[allow(unsafe_code)]
-    io(unsafe { libc::renameat(dir.as_raw_fd(), from.as_ptr(), to_dir, to.as_ptr()) })
+    io(unsafe { libc::renameat(d, lock.as_ptr(), libc::AT_FDCWD, to.as_ptr()) })
 }
 
 /// Set the mode of the open directory `d`, which is at `p`.
@@ -958,7 +1070,7 @@ impl Host {
     ) -> Result<Outcome> {
         let dir = &self.deps_dir;
         end_removal(dir)?;
-        let held = take_or_make(dir, Ids::current().euid)?;
+        let held = take_or_make(dir, Ids::current().euid, stop)?;
         private(&held.dir, dir)?;
         let mut cur = read_current(dir);
         let others = sweep(&held, dir, cur.as_ref())?;
@@ -1232,7 +1344,7 @@ pub fn remove_unused(dir: &Path, timing: &Timing, signal: &Signal) {
     let mut failures = 0u32;
     let mut not_before = None;
     while signal.wait(not_before) {
-        let Err(e) = remove_dir(dir) else {
+        let Err(e) = remove_dir(dir, &signal.stop) else {
             return;
         };
         log_not_removed(&e);
@@ -1245,6 +1357,7 @@ pub fn remove_unused(dir: &Path, timing: &Timing, signal: &Signal) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::run::SYNC_STOP_WAIT;
 
     #[test]
     fn the_pause_after_a_build() {
@@ -1319,6 +1432,8 @@ mod tests {
                     std::fs::write(dir.join(f), "x").unwrap();
                 }
                 mark(&dir);
+                // As a kill at the end of the making leaves it.
+                std::fs::hard_link(dir.join(LOCK_FILE), dir.join(MARK_TMP)).unwrap();
                 if theirs {
                     std::fs::write(dir.join("notes.txt"), "theirs").unwrap();
                 }
@@ -1345,8 +1460,334 @@ mod tests {
         }
     }
 
+    static GO_ON: AtomicBool = AtomicBool::new(false);
+
     fn make(dir: &Path) -> Result<Held> {
-        take_or_make(dir, Ids::current().euid)
+        take_or_make(dir, Ids::current().euid, &GO_ON)
+    }
+
+    fn remove_dir(dir: &Path) -> Result<()> {
+        super::remove_dir(dir, &GO_ON)
+    }
+
+    fn take(dir: &Path, euid: u32) -> Result<Option<Held>> {
+        super::take(dir, euid, &GO_ON)
+    }
+
+    /// [`make`] that does not wait for a held lock.
+    fn make_now(dir: &Path) -> Result<Held> {
+        take_or_make(dir, Ids::current().euid, &AtomicBool::new(true))
+    }
+
+    /// Why a free lock can look held: a child that another thread forks has
+    /// a copy of it until its exec. That is waited for.
+    #[test]
+    fn a_child_before_its_exec_does_not_count_as_a_build() {
+        use std::os::unix::process::CommandExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("deps");
+        let held = make(&dir).unwrap();
+        let (mut forked, at_fork) = std::io::pipe().unwrap();
+        let (go, mut exec) = std::io::pipe().unwrap();
+        let child = std::thread::spawn(move || {
+            let mut c = std::process::Command::new("true");
+            // SAFETY: between fork and exec the child only writes to and
+            // reads from open pipes.
+            #[allow(unsafe_code)]
+            unsafe {
+                c.pre_exec(move || {
+                    (&at_fork).write_all(b"x")?;
+                    (&go).read_exact(&mut [0])
+                });
+            }
+            c.status().unwrap()
+        });
+        forked.read_exact(&mut [0]).unwrap();
+        drop(held);
+        // The child goes on once somebody waits for the lock. (It reads one
+        // byte: whatever is written later may find nobody.)
+        let (tx, waits) = std::sync::mpsc::channel();
+        let mut at_wait = exec.try_clone().unwrap();
+        ON_STEP.set(Some(Box::new(move |s| {
+            if s == "wait for lock" && tx.send(()).is_ok() {
+                let _ = at_wait.write_all(b"x");
+            }
+        })));
+        let again = make(&dir).map(drop);
+        ON_STEP.set(None);
+        let _ = exec.write_all(b"x");
+        assert!(child.join().unwrap().success());
+        again.unwrap();
+        assert!(waits.try_iter().count() > 0, "the child held no lock");
+    }
+
+    /// A lock that is really held is reported after a bounded wait, which a
+    /// stop ends at once.
+    #[test]
+    fn a_held_lock_is_waited_for_a_short_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("deps");
+        let _held = make(&dir).unwrap();
+        for stops in [false, true] {
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let (tx, waits) = std::sync::mpsc::channel();
+            let s = stop.clone();
+            ON_STEP.set(Some(Box::new(move |what| {
+                if what == "wait for lock" {
+                    tx.send(()).unwrap();
+                    s.store(stops, Ordering::SeqCst);
+                }
+            })));
+            let started = Instant::now();
+            let e = super::remove_dir(&dir, &stop).expect_err("held");
+            let took = started.elapsed();
+            ON_STEP.set(None);
+            assert!(format!("{e:#}").contains("another build is running"));
+            let waits = waits.try_iter().count();
+            if stops {
+                assert_eq!(waits, 1);
+            } else {
+                assert!(waits > 1 && took >= LOCK_WAIT, "{waits} {took:?}");
+                assert!(took < SYNC_STOP_WAIT, "{took:?}");
+            }
+        }
+    }
+
+    /// Whoever held the lock may have removed it: a lock without its name is
+    /// not taken for one.
+    #[test]
+    fn a_lock_that_goes_while_it_is_waited_for_is_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("deps");
+        let mut held = Some(make(&dir).unwrap());
+        let lock = dir.join(LOCK_FILE);
+        ON_STEP.set(Some(Box::new(move |s| {
+            if s == "wait for lock" && held.is_some() {
+                std::fs::remove_file(&lock).unwrap();
+                held = None;
+            }
+        })));
+        let again = make(&dir);
+        ON_STEP.set(None);
+        let _again = again.unwrap();
+        assert!(make_now(&dir).is_err(), "the lock is not held");
+    }
+
+    /// Only a file of this user is a mark or the start of one.
+    #[test]
+    fn a_mark_of_another_user_is_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, euid) = (tmp.path(), Ids::current().euid);
+        mark(dir);
+        std::fs::write(dir.join(MARK_TMP), "").unwrap();
+        std::fs::write(removed_mark(dir), LOCK_MARK).unwrap();
+        let d = open_dir(dir).unwrap();
+        for (uid, is) in [(euid, true), (euid + 1, false)] {
+            assert_eq!(marked(&d, dir, uid, libc::O_RDONLY).is_some(), is);
+            assert_eq!(begun(&d, uid).is_some(), is);
+            assert_eq!(open_removed(&removed_mark(dir), uid).is_some(), is);
+        }
+        std::fs::remove_file(removed_mark(dir)).unwrap();
+    }
+
+    /// `lost+found` is the system's when it is an empty directory of root, as
+    /// far as this user can see.
+    #[test]
+    fn what_is_a_lost_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, me) = (tmp.path(), Ids::current().euid);
+        let p = dir.join(LOST_FOUND);
+        assert!(!is_lost_found(dir, me));
+        std::fs::create_dir(&p).unwrap();
+        assert!(is_lost_found(dir, me));
+        assert!(!is_lost_found(dir, me + 1), "another user's");
+        if me != 0 {
+            // This user's is somebody's, for a build and in the log.
+            let e = make(dir).map(drop).expect_err("not the system's");
+            assert!(format!("{e:#}").contains(LOST_FOUND), "{e:#}");
+            assert_eq!(entries(dir, &[]).unwrap().1, [LOST_FOUND]);
+        }
+        std::fs::write(p.join("#12"), "").unwrap();
+        assert!(!is_lost_found(dir, me), "not empty");
+        // As it is made: only its owner may look into it.
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&p).is_err() {
+            assert!(is_lost_found(dir, me));
+        }
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(&p).unwrap();
+        std::fs::write(&p, "").unwrap();
+        assert!(!is_lost_found(dir, me), "a file");
+        std::fs::remove_file(&p).unwrap();
+        std::os::unix::fs::symlink(dir, &p).unwrap();
+        assert!(!is_lost_found(dir, me), "a link");
+    }
+
+    /// The list goes on after its first name, and its end is told from an
+    /// error.
+    #[test]
+    fn the_names_in_a_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = open_dir(tmp.path()).unwrap();
+        for n in 0..5 {
+            assert_eq!(some_names(&dir).unwrap().len(), n.min(3));
+            std::fs::write(tmp.path().join(n.to_string()), "").unwrap();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let failed = std::thread::spawn(move || {
+                refuse_listing().then(|| some_names(&dir).map_err(|e| e.raw_os_error()))
+            });
+            match failed.join().unwrap() {
+                Some(r) => assert_eq!(r, Err(Some(libc::EIO))),
+                None => eprintln!("NOT CHECKED: this system has no seccomp filters"),
+            }
+        }
+    }
+
+    /// From here on every `getdents64` of this thread fails with `EIO`;
+    /// `false` where the system does not allow that.
+    #[cfg(target_os = "linux")]
+    fn refuse_listing() -> bool {
+        let op = |code: u32, jf, k| libc::sock_filter {
+            code: code as u16,
+            jt: 0,
+            jf,
+            k,
+        };
+        let ret = libc::BPF_RET | libc::BPF_K;
+        let mut filter = [
+            // The number of the call is the first field.
+            op(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0),
+            op(
+                libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+                1,
+                libc::SYS_getdents64 as u32,
+            ),
+            op(ret, 0, libc::SECCOMP_RET_ERRNO | libc::EIO as u32),
+            op(ret, 0, libc::SECCOMP_RET_ALLOW),
+        ];
+        let prog = libc::sock_fprog {
+            len: filter.len() as u16,
+            filter: filter.as_mut_ptr(),
+        };
+        // SAFETY: `prog` and the filter it names outlive the calls, which
+        // change this thread alone.
+        #[allow(unsafe_code)]
+        unsafe {
+            libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0
+                && libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &prog) == 0
+        }
+    }
+
+    /// No child keeps a file of `deps/` open past its exec, the lock least of
+    /// all.
+    #[test]
+    fn what_is_opened_closes_on_exec() {
+        let tmp = tempfile::tempdir().unwrap();
+        let held = make(&tmp.path().join("deps")).unwrap();
+        let again = open_at(&held.dir, c"lock", libc::O_RDONLY).unwrap();
+        for f in [&held.dir, &held.lock, &again] {
+            // SAFETY: `f` is open.
+            #[allow(unsafe_code)]
+            let flags = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETFD) };
+            assert_eq!(flags, libc::FD_CLOEXEC);
+        }
+    }
+
+    /// Two makers at once, the second at every step of the first: never do
+    /// both hold the lock, and `lock` is whole.
+    #[test]
+    fn two_makers_never_both_hold_the_lock() {
+        let (mut n, mut firsts) = (0usize, Vec::new());
+        loop {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("deps");
+            let (tx, others) = std::sync::mpsc::channel();
+            let (d, mut left) = (dir.clone(), n);
+            ON_STEP.set(Some(Box::new(move |s| {
+                if left == 0 {
+                    let d = d.clone();
+                    let other = std::thread::spawn(move || make_now(&d));
+                    tx.send((s.to_string(), other.join().unwrap())).unwrap();
+                }
+                left = left.wrapping_sub(1);
+            })));
+            let first = make_now(&dir);
+            ON_STEP.set(None);
+            let Ok((at, second)) = others.try_recv() else {
+                break;
+            };
+            assert!(
+                first.is_ok() != second.is_ok(),
+                "{at}: {first:?} {second:?}"
+            );
+            let lock = std::fs::read(dir.join(LOCK_FILE)).unwrap();
+            assert_eq!(lock, LOCK_MARK, "{at}");
+            assert!(make_now(&dir).is_err(), "{at}: the lock is not held");
+            firsts.push((at, first.is_ok()));
+            n += 1;
+        }
+        // From the lock on, the first is not disturbed.
+        let locked = firsts.iter().position(|(at, _)| at.starts_with("write"));
+        let (before, after) = firsts.split_at(locked.unwrap());
+        assert!(before.iter().all(|(_, first)| !first), "{firsts:?}");
+        assert!(after.iter().all(|(_, first)| *first), "{firsts:?}");
+        assert_eq!((before.len(), after.len()), (3, 5));
+    }
+
+    /// A `lock` that somebody else makes in the meantime is not replaced.
+    #[test]
+    fn a_lock_made_meanwhile_stays() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("deps");
+        let lock = dir.join(LOCK_FILE);
+        let l = lock.clone();
+        ON_STEP.set(Some(Box::new(move |s| {
+            if s.ends_with("to lock") {
+                std::fs::write(&l, "theirs").unwrap();
+            }
+        })));
+        let made = make(&dir).map(drop);
+        ON_STEP.set(None);
+        assert_eq!(std::fs::read(&lock).unwrap(), b"theirs");
+        assert!(made.is_err());
+        assert_eq!(names(&dir), [LOCK_FILE]);
+    }
+
+    /// Linux can look at a file of somebody else without a trace.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_look_at_the_files_of_others_leaves_no_trace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("deps");
+        let old = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        type Look = fn(&Path);
+        let looks: [(&str, Look); 4] = [
+            ("the start", |d| assert!(!is_left(d))),
+            ("a reader", |d| assert!(read_current(d).is_none())),
+            ("a removal", |d| remove_dir(d).unwrap()),
+            ("a build", |d| assert!(make(d).is_err())),
+        ];
+        // Each as long as what it is taken for: it must be read.
+        for at in ["deps/lock", "deps/lanternfish-mark.tmp", "deps.removed"] {
+            std::fs::create_dir(&dir).unwrap();
+            let theirs = tmp.path().join(at);
+            std::fs::write(&theirs, vec![b'x'; LOCK_MARK.len()]).unwrap();
+            let f = File::options().write(true).open(&theirs).unwrap();
+            for (what, look) in looks {
+                if at == "deps.removed" && what == "a build" {
+                    continue;
+                }
+                f.set_times(std::fs::FileTimes::new().set_accessed(old))
+                    .unwrap();
+                look(&dir);
+                let read = std::fs::metadata(&theirs).unwrap().accessed().unwrap();
+                assert_eq!(read, old, "{what}: {at}");
+            }
+            std::fs::remove_file(&theirs).unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     /// `f` ends, and nothing in it waits for a writer or a reader. (The
@@ -1384,14 +1825,19 @@ mod tests {
     /// is made does not stop the next build.
     #[test]
     fn the_mark_comes_first() {
-        let mut n = 0;
+        let (mut n, mut both) = (0, 0);
         while {
             let tmp = tempfile::tempdir().unwrap();
             let dir = tmp.path().join("deps");
             let killed = killed_at(n, || drop(make(&dir).unwrap()));
             let left = names(&dir);
-            assert!(left.len() <= 1, "step {n}: {left:?}");
             assert!(left.iter().all(|f| f == LOCK_FILE || f == MARK_TMP));
+            if left.len() == 2 {
+                // Two names of one file.
+                let ino = |f| std::fs::metadata(dir.join(f)).unwrap().ino();
+                assert_eq!(ino(LOCK_FILE), ino(MARK_TMP), "step {n}");
+                both += 1;
+            }
             // And a kill while that is put right.
             let ends = |again| !killed_at(again, || drop(make(&dir).unwrap()));
             assert!((0..10).any(ends), "step {n}: no build after a kill");
@@ -1401,7 +1847,7 @@ mod tests {
         } {
             n += 1;
         }
-        assert_eq!(n, 6);
+        assert_eq!((n, both), (8, 1));
     }
 
     /// `lock` is never there in part: it gets its name when the whole mark
@@ -1424,10 +1870,12 @@ mod tests {
         let seen: Vec<_> = seen.try_iter().collect();
         let n = seen.len();
         let sync_tmp = format!("sync {MARK_TMP}");
-        assert_eq!(seen[n - 3], (sync_tmp, None, whole()));
-        assert_eq!(seen[n - 2], ("rename to lock".into(), None, whole()));
+        let remove_tmp = format!("remove {MARK_TMP}");
+        assert_eq!(seen[n - 4], (sync_tmp, None, whole()));
+        assert_eq!(seen[n - 3], ("link to lock".into(), None, whole()));
+        assert_eq!(seen[n - 2], (remove_tmp, whole(), whole()));
         assert_eq!(seen[n - 1], ("sync deps".into(), whole(), None));
-        assert!(seen[..n - 3].iter().all(|(_, lock, _)| lock.is_none()));
+        assert!(seen[..n - 4].iter().all(|(_, lock, _)| lock.is_none()));
     }
 
     /// The start of the mark, however long, is what a kill leaves while the
@@ -1532,7 +1980,7 @@ mod tests {
         let (dir, euid) = (tmp.path().join("deps"), Ids::current().euid);
         let refused = |euid: u32, why: &str| {
             let before = stamps(tmp.path());
-            let e = take_or_make(&dir, euid).map(drop).expect_err(why);
+            let e = take_or_make(&dir, euid, &GO_ON).map(drop).expect_err(why);
             assert_eq!(stamps(tmp.path()), before, "{why}");
             let e = format!("{e:#}");
             let path = dir.display().to_string();
@@ -1553,7 +2001,7 @@ mod tests {
             let old = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
             let times = std::fs::FileTimes::new().set_accessed(old);
             open_dir(&dir).unwrap().set_times(times).unwrap();
-            assert!(take_or_make(&dir, euid).is_err());
+            assert!(take_or_make(&dir, euid, &GO_ON).is_err());
             let read = std::fs::symlink_metadata(&dir).unwrap().accessed();
             assert_eq!(read.unwrap(), old);
         }
@@ -1916,6 +2364,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         sync(tmp.path()).unwrap();
         assert!(sync(Path::new("/dev/null")).is_err());
+        let null = File::open("/dev/null").unwrap();
+        assert!(sync_open(&null, Path::new("/dev/null")).is_err());
     }
 
     #[test]

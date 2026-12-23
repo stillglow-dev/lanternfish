@@ -27,6 +27,7 @@ use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result, bail, ensure};
 use lanternfish_scm::caps::HostKind;
@@ -258,7 +259,7 @@ pub fn restore(cfg: &Config, from: &Path) -> Result<Value> {
         // Durable before the store changes, and a failure leaves the old
         // store in place. What does not carry the program's mark stays: it is
         // somebody else's, and never read as a graph.
-        crate::deps_build::remove_dir(&cfg.deps_dir())
+        crate::deps_build::remove_dir(&cfg.deps_dir(), &AtomicBool::new(false))
             .context("removing the dependency graph of the old state")?;
         // The old store's WAL must never meet the restored file.
         for ext in ["-wal", "-shm"] {

@@ -1349,7 +1349,8 @@ fn deps_of_somebody_else_are_not_taken_over() {
 }
 
 /// The process ends only when the thread of the graph builds has: what that
-/// thread does after the shutdown is still logged.
+/// thread does after the shutdown is still logged. One that does not end is
+/// left behind when the time for a stop is over, and that is logged.
 #[test]
 fn a_shutdown_waits_for_the_deps_thread() {
     use std::os::unix::fs::OpenOptionsExt;
@@ -1389,11 +1390,14 @@ fn a_shutdown_waits_for_the_deps_thread() {
     let mut d = common::spawn(&c, &env);
     d.wait_query(Duration::from_secs(60));
     // Opens once somebody reads.
-    let mut held = common::eventually(Duration::from_secs(60), "a reader", || {
-        let mut o = std::fs::OpenOptions::new();
-        o.write(true).custom_flags(libc::O_NONBLOCK);
-        o.open(&fifo).ok()
-    });
+    let reader = || {
+        common::eventually(Duration::from_secs(60), "a reader", || {
+            let mut o = std::fs::OpenOptions::new();
+            o.write(true).custom_flags(libc::O_NONBLOCK);
+            o.open(&fifo).ok()
+        })
+    };
+    let mut held = reader();
     common::send_sigterm(&d.child);
     common::eventually(Duration::from_secs(60), "the shutdown", || {
         let log = d.log.lock().unwrap();
@@ -1408,4 +1412,14 @@ fn a_shutdown_waits_for_the_deps_thread() {
         log.contains("deps_disk_floor").then_some(())
     });
     assert!(!d.log.lock().unwrap().contains("deps_stop_timeout"));
+
+    let mut d = common::spawn(&c, &env);
+    d.wait_query(Duration::from_secs(60));
+    let _held = reader();
+    common::send_sigterm(&d.child);
+    end(&mut d);
+    common::eventually(Duration::from_secs(10), "the timeout", || {
+        let log = d.log.lock().unwrap();
+        log.contains("deps_stop_timeout").then_some(())
+    });
 }
