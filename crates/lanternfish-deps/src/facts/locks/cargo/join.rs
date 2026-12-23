@@ -433,12 +433,24 @@ impl<'g> Lookup<'g> {
         let entry = self.graph.entries.get(own as usize);
         let has_moved = entry.is_some_and(|e| p.version != Some(e.version.as_str()));
         let mut claims: HashMap<u32, Claims> = HashMap::new();
+        // The names of what cannot be compared. The rest still is.
+        let mut open: HashSet<u32> = HashSet::new();
+        let mut all_open = !p.in_full || !p.known || covered.has_replace;
         for d in &p.declared {
             let compared = self.compare(own, d);
             if has_moved && self.has_choice(d) {
                 state = state.first(NOT_COMPARED);
             }
             state = state.first(compared.state);
+            if compared.state == NOT_COMPARED {
+                match self.name(d.name) {
+                    // Of a field that is not clear the name can be another.
+                    Some(name) if !matches!(d.wants, Wants::Unclear) => {
+                        open.insert(name);
+                    }
+                    _ => all_open = true,
+                }
+            }
             let Some(name) = compared.name else {
                 continue;
             };
@@ -458,11 +470,14 @@ impl<'g> Lookup<'g> {
             // What takes the place of a crate is not compared.
             return NOT_COMPARED;
         }
-        if state == StartsState::Read || !p.declares {
+        if state == StartsState::Read || !p.declares || (state == NOT_COMPARED && !all_open) {
             // What is listed and not asked for any more leads to packages
             // that Cargo would drop.
             let empty = Claims::default();
             for name in self.listed.get(&own).map_or(&[][..], Vec::as_slice) {
+                if open.contains(name) {
+                    continue;
+                }
                 let claims = claims.get(name).unwrap_or(&empty);
                 let listed = self.children.get(&(own, *name));
                 let rest = listed.into_iter().flatten();
@@ -517,13 +532,14 @@ impl<'g> Lookup<'g> {
         let all_known = covered.all_known && covered.packages.iter().all(|p| p.known);
         let held: HashSet<u32> = self.own.iter().flatten().copied().collect();
         for (n, e) in self.graph.entries.iter().enumerate() {
-            let is_known = e.source != EntrySource::Local
-                || held.contains(&(n as u32))
-                || covered.has_replace
-                || !all_known;
+            let is_known =
+                e.source != EntrySource::Local || held.contains(&(n as u32)) || covered.has_replace;
             let is_replaced = e.flags.is_some_and(|f| f & flag::REPLACED != 0);
-            if !is_known || (is_replaced && !covered.has_replace) {
+            if is_replaced && !covered.has_replace {
                 state = state.first(STALE);
+            }
+            if !is_known {
+                state = state.first(if all_known { STALE } else { NOT_COMPARED });
             }
         }
         // Only a patch leads from a package of a registry to one that is in

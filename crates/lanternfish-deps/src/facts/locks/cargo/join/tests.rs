@@ -2090,6 +2090,61 @@ fn a_dependency_that_is_gone_is_stale() {
     assert_eq!(state(open, &[&a]), AGREES);
 }
 
+/// One declaration that cannot be compared leaves the others open neither for
+/// what they ask nor for what is listed and gone.
+#[test]
+fn a_dependency_that_is_gone_is_stale_beside_one_that_is_not_compared() {
+    let (a, b) = (registry("a 1.2.0"), registry("b 1.0.0"));
+    let named = "a = { version = \"1\", registry = \"mine\" }";
+    let other = "a 1.2.0 registry+https://registry.example/index";
+    assert_eq!(state(named, &[other]), NOT_COMPARED);
+    assert_eq!(state(named, &[other, &b]), STALE);
+    assert_eq!(
+        state(&format!("{named}\nb = \"1\""), &[other, &b]),
+        NOT_COMPARED
+    );
+    // What the open one can stand for is left open.
+    let two = "a 2.0.0 registry+https://registry.example/index";
+    assert_eq!(state(named, &[other, two]), NOT_COMPARED);
+    let unclear = "a = { version = 1 }";
+    assert_eq!(state(unclear, &[&a, &b]), NOT_COMPARED);
+}
+
+/// Of a package it is not known whether it is a member. What it does not say
+/// can be why the lockfile has an entry that no manifest accounts for, or
+/// that entry is left over: then it is not read for the members either.
+#[test]
+fn an_entry_that_is_not_accounted_for_counts_beside_a_package_in_doubt() {
+    let of = |x: &str, more: &[Package<'_>]| {
+        let mut all: Vec<Package<'_>> = vec![("app 0.1.0", &["l"]), ("l 0.1.0", &[])];
+        all.extend(more);
+        let got = join(&[
+            (
+                "Cargo.toml",
+                &app("[dependencies]\nl = { path = \"l\" }\n[workspace]")[..],
+            ),
+            ("Cargo.lock", &lock(&all)),
+            (
+                "l/Cargo.toml",
+                "[package]\nname = \"l\"\nversion = \"0.1.0\"\n",
+            ),
+            // It can be the root of `x`.
+            ("v/Cargo.toml", "[package\n"),
+            (
+                "v/x/Cargo.toml",
+                &format!("[package]\nname = \"x\"\nversion = \"0.1.0\"\n{x}\n"),
+            ),
+        ]);
+        got.state("Cargo.toml")
+    };
+    let unread = "[dependencies]\ngone = { path = \"../gone\" }";
+    let gone: Package<'_> = ("gone 0.1.0", &[]);
+    assert_eq!(of("", &[]), "read");
+    assert_eq!(of("", &[gone]), STALE);
+    assert_eq!(of(unread, &[]), "read");
+    assert_eq!(of(unread, &[gone]), NOT_COMPARED);
+}
+
 /// Several of one crate are listed. Each that is not what one declaration
 /// alone asks for has to be among those that another one can choose from, and
 /// there are no more of them than such declarations.
