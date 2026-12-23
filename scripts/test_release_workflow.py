@@ -328,6 +328,7 @@ hang() { # STAGE: stop here (the sub-command named STAGE) until killed
     if [[ "${FAKE_LEADER_DIES:-}" == 1 ]]; then trap 'exit 0' TERM; echo started > "$FAKE/hanging"; wait; exit 0; fi
   else
     sleep 300 & echo $! >> "$FAKE/hung"
+    if [[ "${FAKE_TIDY:-}" == 1 ]]; then trap 'sleep 0.5; echo tidied > "$FAKE/tidied"; exit 1' TERM; fi
   fi
   echo $$ >> "$FAKE/hung"; echo started > "$FAKE/hanging"; wait
 }
@@ -350,23 +351,27 @@ case "$1" in
 echo "lfrg %s"
 ' "${FAKE_BINVERSION:-$V}" > "$P/Cellar/lfrg/$V/bin/lfrg"
     chmod +x "$P/Cellar/lfrg/$V/bin/lfrg"
-    ln -sf "$P/Cellar/lfrg/$V/bin/lfrg" "$P/bin/lfrg"; ln -sfn "$P/Cellar/lfrg/$V" "$P/opt/lfrg" ;;
+    ln -sf "$P/Cellar/lfrg/$V/bin/lfrg" "$P/bin/lfrg"; ln -sfn "$P/Cellar/lfrg/$V" "$P/opt/lfrg"
+    if [[ -n "${FAKE_TRUST:-}" ]]; then mkdir -p "$(dirname "$HOME/$FAKE_TRUST")"; echo "$name" > "$HOME/$FAKE_TRUST"; fi ;;
   test) hang test; fail test ;;
   list) if [[ "${2:-}" == --formula ]]; then
           hang list; fail list
-          if [[ "${FAKE_RACE:-}" == 1 ]]; then mkdir -p "$P/Homebrew/Library/Taps/lf-ci/homebrew-local/Formula"; echo theirs > "$P/Homebrew/Library/Taps/lf-ci/homebrew-local/Formula/lfrg.rb"; fi
+          if [[ -n "${FAKE_RACE:-}" ]]; then mkdir -p "$P/Homebrew/Library/Taps/$FAKE_RACE/Formula"; echo theirs > "$P/Homebrew/Library/Taps/$FAKE_RACE/Formula/lfrg.rb"; fi
           n=$(( $(cat "$FAKE/listn" 2>/dev/null || echo 0) + 1 )); echo $n > "$FAKE/listn"
           [[ "${FAKE_FAIL:-}" == list2 && $n == 2 ]] && { echo "fake brew: second list fails" >&2; exit 1; }
+          [[ "${FAKE_LEAK:-}" == listed && $n == 2 ]] && echo lfrg
         fi
         if [[ "$2" == --versions ]]; then echo "lfrg $V"; elif [[ -d "$P/Cellar/lfrg" ]]; then echo lfrg; fi ;;
   info) printf '{"formulae":[{"name":"lfrg","versions":{"stable":"%s"}}]}
 ' "${FAKE_STABLE:-$V}" ;;
   uninstall) hang uninstall; fail uninstall
+    if [[ "${FAKE_SLOW:-}" == uninstall ]]; then echo at > "$FAKE/at"; until [[ -e "$FAKE/go" ]]; do sleep 0.05; done; fi
     rm -f "$P/bin/lfrg" "$P/opt/lfrg"
-    [[ "${FAKE_LEAK:-}" == cellar ]] || rm -rf "$P/Cellar/lfrg" ;;
+    [[ "${FAKE_LEAK:-}" == cellar ]] || rm -rf "$P/Cellar/lfrg"
+    echo "uninstalled" >> "$FAKE/calls" ;;
   untap) hang untap; fail untap
     [[ "${FAKE_LEAK:-}" == tap ]] || rm -rf "$P/Homebrew/Library/Taps/$(dirname "$2")/homebrew-$(basename "$2")" ;;
-  untrust) ;;
+  untrust) [[ "${FAKE_LEAK:-}" == trust ]] || : > "$HOME/$FAKE_TRUST" ;;
   *) echo "fake brew: unexpected $*" >&2; exit 64 ;;
 esac
 """
@@ -418,6 +423,15 @@ open(a["--out"], "w").write("".join(
         (self.trap / "brew").write_text(f"#!/bin/sh\necho bare brew called >> {d}/BARE\nexit 0\n")
         (self.trap / "brew").chmod(0o755)
 
+    @staticmethod
+    def default_signals():
+        """Run in the child before the script starts: a gate in the
+        background, or under bash 3.2, hands these on ignored, and a script
+        cannot trap a signal that was ignored when it started."""
+        import signal
+        for s in (signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(s, signal.SIG_DFL)
+
     def run_script(self, *args, env=None, pipe=False):
         import os, subprocess
         e = {"PATH": f"{self.trap}:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin", "HOME": str(self.d / "realhome"),
@@ -429,7 +443,8 @@ open(a["--out"], "w").write("".join(
         if pipe:  # the workflow's shape: bash -eo pipefail, then | tee
             cmd = ["bash", "-eo", "pipefail", "-c", 'bash "$0" "$@" 2>&1 | tee "$LOG"', str(HB_SCRIPT), *args]
             e["LOG"] = str(self.d / "log")
-        return subprocess.run(cmd, capture_output=True, text=True, env=e, timeout=120)
+        return subprocess.run(cmd, capture_output=True, text=True, env=e, timeout=120,
+                              preexec_fn=self.default_signals)
 
     def local(self, **kw):
         return self.run_script("local", "--release", str(self.rel), "--tap", str(self.tap),
@@ -502,6 +517,7 @@ open(a["--out"], "w").write("".join(
     def test_the_formula_points_at_the_local_server_only(self):
         r = self.local()
         self.assertEqual(r.returncode, 0, self.out(r))
+        self.assertNotIn("server.py", r.stderr)  # bash reports a child that a signal ended
         urls = re.findall(r"https://\S+/lanternfish-client-\S+", r.stdout)
         self.assertTrue(urls, r.stdout)
         for u in urls:
@@ -529,21 +545,21 @@ open(a["--out"], "w").write("".join(
         import time
         t0 = time.time()
         r = self.local(env={"FAKE_HANG": "install", "LF_BREW_TIMEOUT": "3"})
-        self.assertNotEqual(r.returncode, 0, self.out(r))
+        self.assertEqual(r.returncode, 124, self.out(r))
         self.assertLess(time.time() - t0, 60)
         self.assertIn("TIMEOUT", r.stderr)
         # brew's child (the sleep) is killed with it
         pids = (self.fake / "hung").read_text().split()
-        import os
         for pid in pids:
-            with self.assertRaises(ProcessLookupError):
-                os.kill(int(pid), 0)
+            self.assertTrue(self.gone(int(pid)), "still running after the end")
         self.assertEqual(list(self.tmp.iterdir()), [])
 
     def test_every_brew_call_has_a_time_limit(self):
         code = "\n".join(l for l in HB_SCRIPT.read_text().splitlines() if not l.lstrip().startswith("#"))
         self.assertIsNone(re.search(r'"\$BREW" +[a-z-]', code), "a brew call without hb SECONDS")
         self.assertIsNone(re.search(r'\bhb +(?![0-9])', code.replace("hb() {", "")), "hb without seconds")
+        # bash puts a trap off until a $(...) ends
+        self.assertIsNone(re.search(r'\$\( *(hb|limited)\b', code), "a brew call in $(...)")
 
     # --- R161 review round: never touch what this run did not make -----------------
     def tap_dir(self, name):
@@ -609,7 +625,8 @@ open(a["--out"], "w").write("".join(
                      "FAKE": str(self.fake), "FAKE_V": self.V, "LANG": "C", "LF_BREW_THROWAWAY": "1", "FAKE_HANG": stage}
                 p = subprocess.Popen(["bash", str(HB_SCRIPT), "local", "--release", str(self.rel), "--tap", str(self.tap),
                                       "--tap-commit", self.commit, "--version", self.V], env=e, start_new_session=True,
-                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                     preexec_fn=self.default_signals)
                 for _ in range(300):
                     if (self.fake / "hanging").exists():
                         break
@@ -641,8 +658,361 @@ open(a["--out"], "w").write("".join(
                 shutil.rmtree(self.fake / "prefix", ignore_errors=True)
                 (self.fake / "prefix").mkdir()
 
-    def test_a_child_that_ignores_term_is_killed_and_the_call_returns(self):
+    # Stands in for python3 on PATH and stops the script's time-limit helper
+    # at one point of one brew call: writes the file `at`, waits for `go`.
+    #   started  the brew has just been started
+    #   waiting  the helper is inside a wait for the brew
+    #   forked   the brew's process is there, with the signal handling the
+    #            helper gives it, but has no session of its own yet
+    STOPPING_PYTHON = r"""#!%s -I
+import os, runpy, subprocess, sys, time
+if not (len(sys.argv) > 2 and sys.argv[2].endswith("/tlimit.py") and os.environ["STOP_CALL"] in sys.argv):
+    os.execv(sys.executable, [sys.executable] + sys.argv[1:])
+sys.argv = sys.argv[2:]
+fake = os.environ["FAKE"]
+def stop():
+    open(fake + "/at", "w").close()
+    while not os.path.exists(fake + "/go"):
+        time.sleep(0.02)
+if os.environ["STOP_AT"] == "started":
+    init = subprocess.Popen.__init__
+    def stopping_init(self, *a, **k):
+        init(self, *a, **k)
+        stop()
+    subprocess.Popen.__init__ = stopping_init
+elif os.environ["STOP_AT"] == "forked":
+    popen = subprocess.Popen
+    first = "import os, sys, time\n" \
+            "open(os.environ['FAKE'] + '/at', 'w').close()\n" \
+            "while not os.path.exists(os.environ['FAKE'] + '/go'): time.sleep(0.02)\n" \
+            "os.setsid()\nos.execv(sys.argv[1], sys.argv[1:])"
+    subprocess.Popen = lambda cmd, start_new_session: popen([sys.executable, "-I", "-c", first] + cmd)
+else:
+    waitpid, stopped = os.waitpid, []
+    def stopping_waitpid(pid, flags):
+        if not stopped:
+            stopped.append(1)
+            stop()
+        return waitpid(pid, flags)
+    os.waitpid = stopping_waitpid
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+
+    def shim(self, name, text):
+        (self.trap / name).write_text(text)
+        (self.trap / name).chmod(0o755)
+
+    def await_file(self, name):
+        import time
+        for _ in range(600):
+            if (self.fake / name).exists():
+                return
+            time.sleep(0.05)
+        self.fail(f"never reached the point ({name})")
+
+    def collected(self, p, limit=10):
+        """The end of a killed script. Something that was not killed with it
+        may still hold its output: that must not hang the test."""
+        import subprocess
+        try:
+            if not p.stdout.closed:
+                p.communicate(timeout=limit)
+        except subprocess.TimeoutExpired:
+            p.stdout.close()
+            p.stderr.close()
+            p.wait(timeout=limit)
+
+    def gone(self, pid):
         import os, time
+        for _ in range(100):  # the first process may take a moment to collect it
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            time.sleep(0.05)
+        return False
+
+    def undo_calls(self):
+        return [c for c in self.made_calls() if re.match(r"^(brew (untap|uninstall)|uninstalled)", c)]
+
+    def interrupted(self, env, drive, mode="local", ignored=None):
+        """Runs the script in a process group of its own, calls drive(p),
+        then requires that it ends, that nothing it started still runs or
+        holds its output, and that no tap, keg or temporary file is left.
+        ignored: a signal the caller ignores."""
+        import os, shutil, signal, subprocess
+        e = {"PATH": f"{self.trap}:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin", "HOME": str(self.d / "realhome"),
+             "TMPDIR": str(self.tmp), "LF_BREW": str(self.brew), "LF_BREW_PREFIX": str(self.fake / "prefix"),
+             "FAKE": str(self.fake), "FAKE_V": self.V, "LANG": "C", "LF_BREW_THROWAWAY": "1", **env}
+        for f in ("at", "go", "hanging", "hung", "listn", "tidied", "sent"):
+            (self.fake / f).unlink(missing_ok=True)
+        (self.fake / "calls").write_text("")
+        for d in (self.tmp, self.fake / "prefix"):  # nothing of an earlier subtest
+            shutil.rmtree(d)
+            d.mkdir()
+        cmd = ["bash", str(HB_SCRIPT), mode]
+        if mode == "local":
+            cmd += ["--release", str(self.rel), "--tap", str(self.tap), "--tap-commit", self.commit, "--version", self.V]
+        if ignored:
+            cmd = ["bash", "-c", f"trap '' {ignored}; exec \"$@\"", "sh"] + cmd
+        p = subprocess.Popen(cmd, env=e, start_new_session=True,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             preexec_fn=self.default_signals)
+        try:
+            drive(p)
+            out, err = ("", "") if p.stdout.closed else p.communicate(timeout=60)
+            p.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            self.fail("did not stop on the signal")
+        finally:
+            left = (self.fake / "hung").read_text().split() if (self.fake / "hung").exists() else []
+            alive = [x for x in left if not self.gone(int(x))]
+            for kill, pid in [(os.killpg, p.pid)] + [(os.kill, int(x)) for x in left]:
+                try:
+                    kill(pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+            self.collected(p)
+        self.assertEqual(alive, [], "still running after the end")
+        self.assertNotEqual(p.returncode, 0, out + err)
+        self.assertNotIn("still at", err, "said that the tap is left")
+        self.assertEqual(list(self.tmp.iterdir()), [], "left files in TMPDIR")
+        for name in ("lf-ci/local", "stillglow-dev/tap"):
+            self.assertFalse(self.tap_dir(name).exists(), "left the tap")
+        self.assertFalse((self.fake / "prefix" / "Cellar" / "lfrg").exists(), "left the keg")
+        return p.returncode
+
+    def signals(self):
+        import signal
+        return ((signal.SIGTERM, 143), (signal.SIGINT, 130), (signal.SIGHUP, 143))
+
+    def stopped_helper(self, at):
+        import os, time
+        self.shim("python3", self.STOPPING_PYTHON % sys.executable)
+        for call in ("list", "install"):
+            for sig, rc in self.signals():
+                with self.subTest(call=call, sig=sig):
+                    def drive(p):
+                        self.await_file("at")
+                        self.await_file("hanging")
+                        os.killpg(p.pid, sig)
+                        time.sleep(0.3)  # the helper takes the signal at this point
+                        # Nothing is undone while the helper and its brew are there.
+                        self.assertIsNone(p.poll())
+                        self.assertEqual(self.undo_calls(), [])
+                        self.assertNotEqual(list(self.tmp.iterdir()), [])
+                        (self.fake / "go").write_text("")
+                    self.assertEqual(self.interrupted({"FAKE_HANG": call, "STOP_CALL": call, "STOP_AT": at}, drive), rc)
+
+    def test_a_signal_right_after_a_brew_is_started_stops_that_brew(self):
+        # The brew has a session of its own: when the helper ended without
+        # stopping it, it ran on and held the output open.
+        self.stopped_helper("started")
+
+    def test_a_signal_while_the_helper_waits_does_not_lock_it(self):
+        self.stopped_helper("waiting")
+
+    def test_a_signal_to_the_script_alone_ends_it(self):
+        import os
+        for sig, rc in self.signals():
+            with self.subTest(sig=sig):
+                def drive(p):
+                    self.await_file("hanging")
+                    os.kill(p.pid, sig)
+                self.assertEqual(self.interrupted({"FAKE_HANG": "install"}, drive), rc)
+
+    def test_a_signal_as_a_directory_is_made_leaves_none(self):
+        # The real tool makes the directory, then the signal reaches the
+        # whole group before the script can note that it is there.
+        import shutil
+        for tool, want in (("mktemp", "-d"), ("mkdir", "/homebrew-local")):
+            real = shutil.which(tool, path="/usr/bin:/bin")
+            for sig, rc in self.signals():
+                with self.subTest(tool=tool, sig=sig):
+                    self.shim(tool, f'#!/bin/sh\n{real} "$@" || exit\ncase "$*" in *{want}*) kill -{int(sig)} 0; sleep 0.2 ;; esac\n')
+                    self.assertEqual(self.interrupted({}, lambda p: None), rc)
+            (self.trap / tool).unlink()
+
+    def test_a_second_signal_does_not_cut_the_cleanup_short(self):
+        import os, time
+        for sig, rc in self.signals():
+            with self.subTest(sig=sig):
+                def drive(p):
+                    self.await_file("hanging")
+                    os.killpg(p.pid, sig)
+                    self.await_file("at")
+                    os.killpg(p.pid, sig)
+                    time.sleep(0.3)
+                    (self.fake / "go").write_text("")
+                self.assertEqual(self.interrupted({"FAKE_HANG": "test", "FAKE_SLOW": "uninstall"}, drive), rc)
+                self.assertEqual(self.undo_calls(), ["brew uninstall --force lfrg", "uninstalled", "brew untap lf-ci/local"])
+
+    def test_a_signal_as_the_cleanup_starts_a_brew_does_not_stop_that_brew(self):
+        # The signal reaches the group while the brew's process is still in it.
+        import os, signal, time
+        self.shim("python3", self.STOPPING_PYTHON % sys.executable)
+        for call in ("uninstall", "untap"):
+            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+                with self.subTest(call=call, sig=sig):
+                    def drive(p):
+                        self.await_file("hanging")
+                        os.kill(p.pid, signal.SIGTERM)
+                        self.await_file("at")
+                        os.killpg(p.pid, sig)
+                        time.sleep(0.3)
+                        (self.fake / "go").write_text("")
+                    self.assertEqual(self.interrupted({"FAKE_HANG": "test", "STOP_CALL": call, "STOP_AT": "forked"}, drive), 143)
+
+    def test_a_time_limit_holds_when_nobody_reads_the_output(self):
+        def drive(p):
+            self.await_file("hanging")
+            p.stdout.close()
+            p.stderr.close()
+        rc = self.interrupted({"FAKE_HANG": "install", "LF_BREW_TIMEOUT": "3"}, drive)
+        self.assertEqual(rc, 124)
+
+    def test_a_cleanup_with_nobody_to_read_its_words_goes_on(self):
+        # The keg stays and is spoken of; the tap must go all the same.
+        def drive(p):
+            self.await_file("hanging")
+            p.stdout.close()
+            p.stderr.close()
+            p.terminate()
+        with self.assertRaisesRegex(AssertionError, "left the keg"):  # and nothing before it: no file, no tap
+            self.interrupted({"FAKE_HANG": "test", "FAKE_FAIL": "uninstall"}, drive)
+        self.assertEqual(self.undo_calls(), ["brew uninstall --force lfrg", "brew untap lf-ci/local"])
+
+    def test_a_keg_that_will_not_go_is_reported_with_the_command(self):
+        import shutil
+        for env in ({"FAKE_FAIL": "uninstall"}, {"FAKE_HANG": "uninstall", "LF_BREW_TIMEOUT": "3"}):
+            with self.subTest(env=env):
+                r = self.local(env=env)
+                self.assertNotEqual(r.returncode, 0, self.out(r))
+                keg = self.fake / "prefix" / "Cellar" / "lfrg"
+                self.assertTrue(keg.is_dir())
+                self.assertIn(f"lfrg is still at {keg}", r.stderr)
+                self.assertIn(f"{self.brew} uninstall --force lfrg", r.stderr)
+                self.assertFalse(self.tap_dir("lf-ci/local").exists(), "left the tap")
+                self.assertEqual(list(self.tmp.iterdir()), [], "left files in TMPDIR")
+                shutil.rmtree(self.fake / "prefix")
+                (self.fake / "prefix").mkdir()
+        # Nothing was installed: nothing is said to be left.
+        r = self.local(env={"FAKE_FAIL": "install"})
+        self.assertNotIn("still at", r.stderr)
+
+    def test_a_tap_whose_untap_hangs_is_reported_and_the_temporary_directory_goes(self):
+        r = self.local(env={"FAKE_HANG": "untap", "LF_BREW_TIMEOUT": "3"})
+        self.assertEqual(r.returncode, 124, self.out(r))
+        self.assertIn(f"{self.brew} untap lf-ci/local", r.stderr)
+        self.assertEqual(list(self.tmp.iterdir()), [], "left files in TMPDIR")
+
+    def test_these_tests_do_not_depend_on_the_callers_signals(self):
+        import os, signal
+        for s in (signal.SIGINT, signal.SIGQUIT, signal.SIGTERM, signal.SIGHUP):
+            self.addCleanup(signal.signal, s, signal.signal(s, signal.SIG_IGN))
+        for sig, rc in self.signals():
+            with self.subTest(sig=sig):
+                def drive(p):
+                    self.await_file("hanging")
+                    os.kill(p.pid, sig)
+                self.assertEqual(self.interrupted({"FAKE_HANG": "install"}, drive), rc)
+
+    def test_a_background_child_that_will_not_stop_is_killed(self):
+        import os, signal
+        self.shim("python3", f"""#!/bin/sh
+case "$2" in */server.py) echo $$ >>"$FAKE/hung"; trap '' USR1; echo 1 >"$7"; exec sleep 300 ;; esac
+exec {sys.executable} "$@"
+""")
+        self.shim("sleep", '#!/bin/sh\n[ "$1" != 0.1 ] || set -- 0.001\nexec /bin/sleep "$@"\n')  # the 60 s, shorter
+        def drive(p):
+            self.await_file("hanging")
+            os.kill(p.pid, signal.SIGTERM)
+        self.assertEqual(self.interrupted({"FAKE_HANG": "install"}, drive), 143)
+
+    def test_two_signals_at_once_undo_one_step_after_the_other(self):
+        # Both signals are pending when the cleanup starts: the script is
+        # stopped while they are sent, inside the python3 that reads the version.
+        import os, signal, time
+        self.shim("python3", f"""#!/bin/sh
+if [ "$2" = -c ]; then : >"$FAKE/reading"; until [ -e "$FAKE/read" ]; do sleep 0.02; done; fi
+exec {sys.executable} "$@"
+""")
+        for first, second in (("TERM", "HUP"), ("TERM", "INT"), ("INT", "HUP")):
+            with self.subTest(first=first, second=second):
+                for f in ("reading", "read"):
+                    (self.fake / f).unlink(missing_ok=True)
+                def drive(p):
+                    self.await_file("reading")
+                    os.kill(p.pid, signal.SIGSTOP)
+                    os.waitpid(p.pid, os.WUNTRACED)
+                    for s in (first, second):
+                        os.kill(p.pid, getattr(signal, "SIG" + s))
+                    os.kill(p.pid, signal.SIGCONT)
+                    (self.fake / "read").write_text("")
+                    self.await_file("at")  # the uninstall runs
+                    time.sleep(0.3)
+                    self.assertEqual(self.undo_calls(), ["brew uninstall --force lfrg"])
+                    (self.fake / "go").write_text("")
+                rc = self.interrupted({"FAKE_SLOW": "uninstall"}, drive, mode="published")
+                self.assertIn(rc, (130, 143))
+                self.assertEqual(self.undo_calls(),
+                                 ["brew uninstall --force lfrg", "uninstalled", "brew untap stillglow-dev/tap"])
+
+    def test_a_signal_that_the_caller_ignores_does_not_end_or_slow_the_run(self):
+        import os, signal, time
+        for mode, name, end, want in (("local", "TERM", signal.SIGINT, 130), ("published", "TERM", signal.SIGINT, 130),
+                                      ("local", "HUP", signal.SIGTERM, 143), ("local", "INT", signal.SIGTERM, 143)):
+            with self.subTest(mode=mode, ignored=name):
+                def drive(p):
+                    self.await_file("hanging")
+                    os.killpg(p.pid, getattr(signal, "SIG" + name))  # the run goes on
+                    time.sleep(0.5)
+                    self.assertEqual(self.undo_calls(), [])
+                    self.t0 = time.monotonic()
+                    os.kill(p.pid, end)
+                self.assertEqual(self.interrupted({"FAKE_HANG": "test"}, drive, mode=mode, ignored=name), want)
+                self.assertLess(time.monotonic() - self.t0, 30)
+
+    def test_a_signal_as_a_child_is_started_stops_that_child(self):
+        # Before the script notes the child's id. BASH_ENV sets a DEBUG trap
+        # that waits until the child runs, then sends the signal to the script
+        # right before that command.
+        env = self.d / "bash_env"
+        env.write_text("""set -T
+trap '[[ "$BASH_COMMAND" != "$SIG_BEFORE" || "$*" != *"$SIG_ARG"* || -e "$FAKE/sent" ]] || {
+  eval "ready=$READY"; until [[ -s "$ready" ]]; do sleep 0.02; done; : >"$FAKE/sent"; kill -s "$SIG" $$; }' DEBUG
+""")
+        for before, arg, ready in (("LIM_PID=$!", "install", "$FAKE/hanging"), ("SRV_PID=$!", "", "$W/port")):
+            for sig, rc in self.signals():
+                with self.subTest(before=before, sig=sig):
+                    got = self.interrupted({"BASH_ENV": str(env), "SIG_BEFORE": before, "SIG_ARG": arg, "READY": ready,
+                                            "SIG": sig.name[3:], "FAKE_HANG": "install"}, lambda p: self.await_file("sent"))
+                    self.assertEqual(got, rc)
+
+    def test_a_brew_that_is_stopped_can_tidy_up_first(self):
+        import os, signal
+        def drive(p):
+            self.await_file("hanging")
+            if not limit:
+                os.killpg(p.pid, signal.SIGTERM)
+        for limit, rc in (({}, 143), ({"LF_BREW_TIMEOUT": "3"}, 124)):
+            with self.subTest(limit=limit):
+                self.assertEqual(self.interrupted({"FAKE_HANG": "install", "FAKE_TIDY": "1", **limit}, drive), rc)
+                self.assertTrue((self.fake / "tidied").exists(), "killed without a chance to tidy up")
+
+    def test_output_held_by_a_stray_process_does_not_hang_these_tests(self):
+        import os, signal, subprocess, time
+        p = subprocess.Popen([sys.executable, "-c", "import subprocess\n"
+                              "print(subprocess.Popen(['sleep', '60'], start_new_session=True).pid, flush=True)"],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        stray = int(p.stdout.readline())
+        self.addCleanup(os.kill, stray, signal.SIGKILL)
+        t0 = time.monotonic()
+        self.collected(p, limit=1)
+        self.assertLess(time.monotonic() - t0, 30)
+
+    def test_a_child_that_ignores_term_is_killed_and_the_call_returns(self):
+        import time
         for leader_dies in ("0", "1"):
             with self.subTest(leader_dies=leader_dies):
                 (self.fake / "hung").unlink(missing_ok=True)
@@ -652,19 +1022,70 @@ open(a["--out"], "w").write("".join(
                 self.assertLess(time.time() - t0, 30, "the pipe stayed open")
                 self.assertNotEqual(r.returncode, 0)
                 for pid in (self.fake / "hung").read_text().split():
-                    with self.assertRaises(ProcessLookupError):
-                        os.kill(int(pid), 0)
+                    self.assertTrue(self.gone(int(pid)), "still running after the end")
 
     def test_a_tap_that_appears_meanwhile_is_not_shared(self):
         # A second run (or anyone) makes the tap after the check: the tap
         # folder is made with a plain mkdir, which refuses, and the other
         # run's tap is not untapped, removed or written to.
-        r = self.local(env={"FAKE_RACE": "1"})
+        r = self.local(env={"FAKE_RACE": "lf-ci/homebrew-local"})
         self.assertNotEqual(r.returncode, 0, self.out(r))
         d = self.tap_dir("lf-ci/local")
         self.assertEqual((d / "Formula" / "lfrg.rb").read_text(), "theirs\n")
         for c in self.made_calls():
             self.assertNotRegex(c, r"^brew (untap|uninstall|install)", c)
+
+        r = self.published(env={"FAKE_RACE": "stillglow-dev/homebrew-tap"})
+        self.assertNotEqual(r.returncode, 0, self.out(r))
+        self.assertEqual((self.tap_dir("stillglow-dev/tap") / "Formula" / "lfrg.rb").read_text(), "theirs\n")
+        for c in self.made_calls():
+            self.assertNotRegex(c, r"^brew (untap|uninstall|install)", c)
+
+    def test_an_lfrg_command_of_others_is_refused_and_left_alone(self):
+        there = self.fake / "prefix" / "bin" / "lfrg"
+        there.parent.mkdir()
+        for target in (self.brew, self.d / "nowhere"):  # also a link to nothing
+            with self.subTest(target=target.name):
+                there.unlink(missing_ok=True)
+                there.symlink_to(target)
+                r = self.local()
+                self.assertEqual(r.returncode, 1, self.out(r))
+                self.assertIn("bin/lfrg exists", r.stderr)
+                self.assertTrue(there.is_symlink())
+                for c in self.made_calls():
+                    self.assertNotRegex(c, r"^brew (untap|uninstall|install)", c)
+
+    def test_an_lfrg_still_listed_after_the_uninstall_fails(self):
+        r = self.local(env={"FAKE_LEAK": "listed"})
+        self.assertEqual(r.returncode, 1, self.out(r))
+        self.assertIn("the installed list still names lfrg", r.stderr)
+
+    def test_the_trust_of_the_formula_is_taken_back(self):
+        for path in (".homebrew/trust.json", ".config/homebrew/trust.json"):
+            for leak in ("", "trust"):
+                with self.subTest(path=path, leak=leak):
+                    (self.fake / "calls").write_text("")
+                    (self.fake / "listn").unlink(missing_ok=True)
+                    r = self.local(env={"FAKE_TRUST": path, "FAKE_LEAK": leak})
+                    self.assertEqual(r.returncode, 1 if leak else 0, self.out(r))
+                    self.assertIn("brew untrust --formula lf-ci/local/lfrg", self.made_calls())
+                    if leak:
+                        self.assertIn("still names lfrg after brew untrust", r.stderr)
+
+    def test_the_time_limit_of_every_step(self):
+        self.shim("python3", f"""#!/bin/sh
+case "$2" in */tlimit.py) echo "$3 $(basename "$4") $5" >>"$FAKE/limits" ;; esac
+exec {sys.executable} "$@"
+""")
+        def limits(env):
+            (self.fake / "limits").write_text("")
+            self.local(env=env)
+            return (self.fake / "limits").read_text().splitlines()
+        self.assertEqual(limits({}), [
+            "300 fakebrew --prefix", "300 fakebrew --repository", "300 fakebrew --version", "300 fakebrew list",
+            "900 fakebrew install", "300 fakebrew list", "60 lfrg --version", "600 fakebrew test", "300 fakebrew --prefix",
+            "300 fakebrew uninstall", "300 fakebrew untap", "300 fakebrew list"])
+        self.assertEqual(limits({"FAKE_FAIL": "test"})[-2:], ["120 fakebrew uninstall", "120 fakebrew untap"])
 
     def test_a_failing_brew_list_is_an_error_not_absence(self):
         r = self.local(env={"FAKE_FAIL": "list"})
