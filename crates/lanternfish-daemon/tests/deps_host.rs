@@ -199,7 +199,7 @@ impl Fx {
     }
 
     fn current(&self) -> Option<Current> {
-        read_current(&self.dir())
+        read_current(&self.dir()).unwrap()
     }
 
     fn current_bytes(&self) -> Vec<u8> {

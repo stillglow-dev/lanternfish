@@ -21,8 +21,8 @@
 //! - `build/`, the builder's output directory, during a build only.
 //!
 //! The graph is synced and renamed into place first, then `CURRENT`, and
-//! only then the older graph goes. [`read_current`] takes anything it does
-//! not expect as "no graph".
+//! only then the older graph goes. [`read_current`] takes what is damaged as
+//! "no graph", and an error as an error: no graph goes for one.
 //!
 //! Every wake-up first removes all of these but the lock, `CURRENT` and the
 //! graph it names: what a killed build left must not hold the disk under
@@ -48,8 +48,8 @@
 //! removal of all the rest is durable, so a removal that is killed is
 //! finished by the next start. For the last step, the removal of the empty
 //! directory, the mark moves out to `data_dir/deps.removed`. (A process killed before it has made the mark
-//! leaves an empty directory, or one with nothing but the start of the mark
-//! in [`MARK_TMP`]. The next build takes both; a removal leaves them. Killed
+//! leaves an empty directory, or one with nothing but the start of the mark,
+//! or after a power loss zeros, in [`MARK_TMP`]. The next build takes both; a removal leaves them. Killed
 //! before [`MARK_TMP`] goes, it leaves that beside `lock`, as a second name of
 //! it or, when another maker was first, as a file of its own; the next build or
 //! removal takes away either.)
@@ -98,6 +98,9 @@ const LOST_FOUND: &str = "lost+found";
 /// How long a held lock is waited for, a try every [`LOCK_PAUSE`].
 const LOCK_WAIT: Duration = Duration::from_secs(1);
 const LOCK_PAUSE: Duration = Duration::from_millis(10);
+/// How many manifest copies that go under a newer generation are given up
+/// before the reading is.
+const MANIFEST_TRIES: u32 = 10;
 /// A larger `CURRENT` is not one of ours.
 const CURRENT_MAX_BYTES: u64 = 16 << 20;
 
@@ -176,20 +179,21 @@ fn graph_number(name: &str) -> Option<u64> {
     (graph_name(n) == name).then_some(n)
 }
 
-/// Open `p` to read if it is a regular file. A link is not followed, and a
-/// FIFO in its place does not hold the reader.
-fn open_regular(p: &Path) -> Result<File> {
-    let f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(p)
-        .with_context(|| format!("opening {}", p.display()))?;
-    ensure!(
-        f.metadata()?.is_file(),
-        "{} is not a regular file",
-        p.display()
-    );
-    Ok(f)
+/// The regular file `name` in the open directory `dir`, open to read; `None` if
+/// nothing has that name, or something that is no regular file (a link is not
+/// followed). Any other error stays one, a refused permission too.
+fn regular_at(dir: &File, name: &CStr) -> std::io::Result<Option<File>> {
+    let there = |e: &std::io::Error| !matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ELOOP));
+    match look_at(dir, name) {
+        Ok(l) if l.is_file => {}
+        Err(e) if there(&e) => return Err(e),
+        _ => return Ok(None),
+    }
+    match open_at(dir, name, libc::O_RDONLY) {
+        Ok(f) => Ok(f.metadata()?.is_file().then_some(f)),
+        Err(e) if there(&e) => Err(e),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Length and BLAKE3 (hex) of the rest of `f`; an error once `stop` is set.
@@ -209,23 +213,55 @@ fn digest(f: &mut File, stop: &AtomicBool) -> Result<(u64, String)> {
 }
 
 /// The graph in use in `dir` (`data_dir/deps`), or `None`: `dir` is a real
-/// directory with the program's mark, `CURRENT` a regular file that parses, and it names a plain
-/// `graph-<n>.db` that is a regular file of the recorded length. Links are
-/// not followed. Everything else is "no graph", never an error. The hash is
-/// not checked here: whoever opens the graph does that, and the builds once
-/// at start.
-pub fn read_current(dir: &Path) -> Option<Current> {
-    marked(&open_dir(dir).ok()?, Ids::current().euid, libc::O_RDONLY).ok()??;
-    let f = open_regular(&dir.join(CURRENT_FILE)).ok()?;
-    let mut text = Vec::new();
-    f.take(CURRENT_MAX_BYTES + 1).read_to_end(&mut text).ok()?;
-    if text.len() as u64 > CURRENT_MAX_BYTES {
-        return None;
+/// directory with the program's mark, and [`current_in`] finds a graph there.
+/// The hash is not checked here: whoever opens the graph does that, and the
+/// builds once at start.
+pub fn read_current(dir: &Path) -> Result<Option<Current>> {
+    let at = || format!("reading {}", dir.display());
+    let Some(d) = if_there(open_dir(dir)).with_context(at)? else {
+        return Ok(None);
+    };
+    match marked(&d, Ids::current().euid, libc::O_RDONLY).with_context(at)? {
+        Some(_) => current_in(&d, dir),
+        None => Ok(None),
     }
-    let c: Current = serde_json::from_slice(&text).ok()?;
-    graph_number(&c.file)?;
-    let m = std::fs::symlink_metadata(dir.join(&c.file)).ok()?;
-    (m.is_file() && m.len() == c.len).then_some(c)
+}
+
+/// The graph in use in the open directory `d`, which is at `dir`.
+///
+/// There is none (`None`), and what is there may go, when
+/// - `CURRENT` or the graph it names is absent: the system says that nothing
+///   has the name;
+/// - one of them is damaged: it is no regular file; or `CURRENT` was read and is
+///   too long, does not parse, or names no `graph-<n>.db`; or the graph has
+///   another length than `CURRENT` says.
+///
+/// Everything else is an error, for it says nothing about the graph: no
+/// descriptor or memory left, a disk that fails, a permission refused.
+fn current_in(d: &File, dir: &Path) -> Result<Option<Current>> {
+    let p = dir.join(CURRENT_FILE);
+    let at = || format!("reading {}", p.display());
+    let Some(f) = regular_at(d, c"CURRENT").with_context(at)? else {
+        return Ok(None);
+    };
+    let mut text = Vec::new();
+    f.take(CURRENT_MAX_BYTES + 1)
+        .read_to_end(&mut text)
+        .with_context(at)?;
+    if text.len() as u64 > CURRENT_MAX_BYTES {
+        return Ok(None);
+    }
+    let Ok(c) = serde_json::from_slice::<Current>(&text) else {
+        return Ok(None);
+    };
+    if graph_number(&c.file).is_none() {
+        return Ok(None);
+    }
+    match look_at(d, &CString::new(c.file.as_str())?) {
+        Ok(l) => Ok((l.is_file && l.len == c.len).then_some(c)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", dir.join(&c.file).display())),
+    }
 }
 
 /// Digest of everything a graph depends on: per repository its id, mirror
@@ -574,7 +610,7 @@ fn take_or_make(dir: &Path, euid: u32, stop: &AtomicBool) -> Result<Held> {
         ensure!(is_begun(f, euid).with_context(replaced)?, replaced());
         still(f)?;
     }
-    private(&d, dir)?;
+    private(&d, dir).map_err(|e| no_modes(e, dir))?;
     if let Some(f) = &begun {
         ensure!(remove_tmp(&d, &tmp, f)?, replaced());
     }
@@ -611,19 +647,29 @@ fn take_or_make(dir: &Path, euid: u32, stop: &AtomicBool) -> Result<Held> {
     Ok(Held { dir: d, lock: f })
 }
 
+/// How a file system refuses what it does not have.
+const HAS_NOT: [c_int; 4] = [libc::EPERM, libc::EOPNOTSUPP, libc::ENOTSUP, libc::ENOSYS];
+
+/// Why the mode of `dir`, which is this user's, could not be set. A file system
+/// without hard links often has no modes either, and is found out here, before
+/// the mark is linked. The operator guide has these words.
+fn no_modes(e: anyhow::Error, dir: &Path) -> anyhow::Error {
+    let errno = e.downcast_ref().and_then(std::io::Error::raw_os_error);
+    if !errno.is_some_and(|n| HAS_NOT.contains(&n)) {
+        return e;
+    }
+    e.context(format!(
+        "the file system of {} keeps no modes, or refuses to set one (FAT, which has no hard \
+         links either, is such a one): no graph is built there, and searches go on without it",
+        dir.display()
+    ))
+}
+
 /// Why the mark got no name in `dir`. The operator guide has these words.
 fn not_linked(e: std::io::Error, dir: &Path) -> anyhow::Error {
-    // How file systems without hard links, and those with a limit of one name,
-    // refuse one.
-    let none = [
-        libc::EPERM,
-        libc::EOPNOTSUPP,
-        libc::ENOTSUP,
-        libc::ENOSYS,
-        libc::EMLINK,
-    ];
     let why = match e.raw_os_error() {
-        Some(n) if none.contains(&n) => format!(
+        // The last is of those with a limit of one name.
+        Some(n) if HAS_NOT.contains(&n) || n == libc::EMLINK => format!(
             "the file system of {} has no hard links, or refuses them: no graph is built there, \
              and searches go on without it",
             dir.display()
@@ -645,9 +691,15 @@ fn begun(dir: &File, euid: u32) -> std::io::Result<Option<File>> {
 }
 
 /// Whether `f` is what a kill in [`take_or_make`] leaves: a file of this user,
-/// with no other name, that holds the start of the mark or nothing.
+/// with no other name, that holds the start of the mark or nothing. Or, no
+/// longer than the mark, only zeros: after a power loss the length of a file can
+/// be on disk without its text.
 fn is_begun(f: &File, euid: u32) -> std::io::Result<bool> {
-    Ok(may_be_begun(&f.metadata()?.into(), euid) && LOCK_MARK.starts_with(&start_of(f)?))
+    if !may_be_begun(&f.metadata()?.into(), euid) {
+        return Ok(false);
+    }
+    let text = start_of(f)?;
+    Ok(LOCK_MARK.starts_with(&text) || text.iter().all(|b| *b == 0))
 }
 
 fn may_be_begun(l: &Look, euid: u32) -> bool {
@@ -756,6 +808,15 @@ fn open_at(dir: &File, name: &CStr, flags: c_int) -> std::io::Result<File> {
         let fd = libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, 0o600);
         io(fd).map(|()| File::from_raw_fd(fd))
     }
+}
+
+/// Make the directory `name` in the open directory `dir`, for this user alone,
+/// and open it.
+fn make_dir_at(dir: &File, name: &CStr) -> std::io::Result<File> {
+    // SAFETY: `dir` is open and `name` ends in a NUL.
+    #[allow(unsafe_code)]
+    io(unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) })?;
+    open_at(dir, name, libc::O_RDONLY | libc::O_DIRECTORY)
 }
 
 /// Remove `name` from the open directory `dir`; with `AT_REMOVEDIR`, an
@@ -930,7 +991,10 @@ pub(crate) fn remove_dir(dir: &Path, stop: &AtomicBool) -> Result<()> {
     // Only then may the mark go.
     sync(dir)?;
     let (lock, gone) = (dir.join(LOCK_FILE), removed_mark(dir));
-    let moved = others.is_empty() && std::fs::symlink_metadata(&gone).is_err() && {
+    // Only when it is sure that nothing has the name: a move would replace it.
+    let look = std::fs::symlink_metadata(&gone);
+    let free = look.is_err_and(|e| e.kind() == ErrorKind::NotFound);
+    let moved = others.is_empty() && free && {
         match rename_out(&held.dir, &gone) {
             // `deps/` is a mount point, and stays.
             Err(e) if e.kind() == ErrorKind::CrossesDevices => false,
@@ -950,14 +1014,28 @@ pub(crate) fn remove_dir(dir: &Path, stop: &AtomicBool) -> Result<()> {
 
 /// The last step of [`remove_dir`], also after a kill: with the mark beside
 /// it, `dir` goes if it is empty, and then the mark.
+///
+/// If another file has the place of the mark by then, it stays. As in
+/// [`remove_tmp`], no call removes the name of an open file: one that comes
+/// between that look and the removal is lost. That cannot be closed, only made
+/// short; no lanternfish puts a file there but by moving a mark, and only when
+/// nothing has the name.
 fn end_removal(dir: &Path) -> Result<()> {
     let gone = removed_mark(dir);
     let mark = open_removed(&gone, Ids::current().euid)
         .with_context(|| format!("reading {}", gone.display()))?;
-    if mark.is_some() {
+    if let Some(mark) = mark {
         remove_empty(dir)?;
         step("remove", &gone);
-        std::fs::remove_file(&gone).with_context(|| format!("removing {}", gone.display()))?;
+        let what = || format!("removing {}", gone.display());
+        let id = Look::from(mark.metadata().with_context(what)?).id;
+        let now = std::fs::symlink_metadata(&gone).map(Look::from);
+        if if_there(now)
+            .with_context(what)?
+            .is_some_and(|l| l.id == id)
+        {
+            std::fs::remove_file(&gone).with_context(what)?;
+        }
         sync(dir.parent().context("deps/ has no parent")?)?;
     }
     Ok(())
@@ -999,14 +1077,14 @@ pub fn bytes_run_removes(cfg: &Config) -> Result<u64> {
         return Ok(0);
     }
     // Refused while a builder writes: nothing goes beneath it.
-    let Some(_held) = take(&dir, euid, &AtomicBool::new(false))? else {
+    let Some(held) = take(&dir, euid, &AtomicBool::new(false))? else {
         return Ok(0);
     };
-    let cur = read_current(&dir);
-    let keep = match cfg.deps.enabled {
-        true => kept(cur.as_ref()),
-        false => vec![LOCK_FILE],
+    let cur = match cfg.deps.enabled {
+        true => current_in(&held.dir, &dir)?,
+        false => None,
     };
+    let keep = kept(cur.as_ref());
     let mount = mount_id(&dir)?;
     let ours = entries(&dir, &keep)?.0;
     let bytes = ours.iter().map(|p| tree_bytes(p, euid, &mount));
@@ -1075,9 +1153,16 @@ fn private(d: &File, p: &Path) -> Result<()> {
         .with_context(|| format!("setting the mode of {}", p.display()))
 }
 
-fn rename(from: &Path, to: &Path) -> Result<()> {
+/// Move `from`, a name in an open directory, to the open directory `dir`, where
+/// it is then at `to`.
+fn rename_in(from: (&File, &CStr), dir: &File, to: &Path) -> Result<()> {
     step("rename to", to);
-    std::fs::rename(from, to).with_context(|| format!("moving {} into place", to.display()))
+    let name = CString::new(to.file_name().context("no name")?.as_bytes())?;
+    let (old, new) = (from.0.as_raw_fd(), dir.as_raw_fd());
+    // SAFETY: both directories are open and both names end in a NUL.
+    #[allow(unsafe_code)]
+    io(unsafe { libc::renameat(old, from.1.as_ptr(), new, name.as_ptr()) })
+        .with_context(|| format!("moving {} into place", to.display()))
 }
 
 // A test sees every sync, rename and removal of its thread before it is
@@ -1096,33 +1181,59 @@ fn step(_what: &str, _p: &Path) {
     }
 }
 
-/// Put the finished file `built` (directly in `dir`'s output directory) in
-/// place as the graph `of.file`: the graph, then `CURRENT`. The older graph
-/// goes with the next [`sweep`].
-fn publish(dir: &Path, built: &Path, stop: &AtomicBool, of: Current) -> Result<Current> {
+/// An error if `dir` is no longer the open directory of `held`.
+fn in_place(held: &Held, dir: &Path) -> Result<()> {
+    let at = || format!("reading {}", dir.display());
+    let now = if_there(std::fs::symlink_metadata(dir).map(Look::from)).with_context(at)?;
+    let id = Look::from(held.dir.metadata().with_context(at)?).id;
     ensure!(
-        built.parent() == Some(&dir.join(OUT_DIR)) && built.file_name().is_some(),
-        "the builder's file is not in its output directory"
+        now.is_some_and(|l| l.id == id),
+        "{} was replaced meanwhile",
+        dir.display()
     );
-    let mut f = open_regular(built).context("the builder's file")?;
+    Ok(())
+}
+
+/// Put the finished file `built` (directly in `out`, the open output directory
+/// of `dir`, which is `held`) in place as the graph `of.file`: the graph, then
+/// `CURRENT`. The older graph goes with the next [`sweep`].
+///
+/// All of it goes by the open directories: a folder that takes the place of
+/// `dir` meanwhile is not changed, and the build has failed.
+fn publish(
+    held: &Held,
+    dir: &Path,
+    out: &File,
+    built: &Path,
+    stop: &AtomicBool,
+    of: Current,
+) -> Result<Current> {
+    let name = built
+        .file_name()
+        .filter(|_| built.parent() == Some(&dir.join(OUT_DIR)));
+    let name = name.context("the builder's file is not in its output directory")?;
+    let name = CString::new(name.as_bytes())?;
+    let mut f = regular_at(out, &name)
+        .with_context(|| format!("opening {}", built.display()))?
+        .context("the builder's file is no regular file in its output directory")?;
     f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     let (len, blake3) = digest(&mut f, stop)?;
     let cur = Current { len, blake3, ..of };
-    sync(built)?;
-    rename(built, &dir.join(&cur.file))?;
-    sync(dir)?;
+    sync_open(&f, built)?;
+    rename_in((out, &name), &held.dir, &dir.join(&cur.file))?;
+    sync_open(&held.dir, dir)?;
 
     let tmp = dir.join(CURRENT_TMP);
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-        .and_then(|mut t| t.write_all(&serde_json::to_vec_pretty(&cur)?))
+    let new = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
+    let mut t = open_at(&held.dir, c"CURRENT.tmp", new)
+        .with_context(|| format!("creating {}", tmp.display()))?;
+    t.write_all(&serde_json::to_vec_pretty(&cur)?)
         .with_context(|| format!("writing {}", tmp.display()))?;
-    sync(&tmp)?;
-    rename(&tmp, &dir.join(CURRENT_FILE))?;
-    sync(dir)?;
+    sync_open(&t, &tmp)?;
+    let current = dir.join(CURRENT_FILE);
+    rename_in((&held.dir, c"CURRENT.tmp"), &held.dir, &current)?;
+    sync_open(&held.dir, dir)?;
+    in_place(held, dir)?;
     Ok(cur)
 }
 
@@ -1211,18 +1322,28 @@ impl Host {
     /// The manifest copy of the published generation; `None` while there
     /// is none, or none this version reads (the index role then publishes
     /// a new one). Takes no lock, so that no index run finds one busy: a
-    /// copy that goes away under a newer generation is read again.
-    fn manifest(&self) -> Result<Option<Manifest>> {
+    /// copy that goes away under a newer generation is read again, up to
+    /// [`MANIFEST_TRIES`] times. Then no graph is built at this wake-up, which
+    /// is a failure and says so. A stop ends it before the next copy.
+    fn manifest(&self, stop: &AtomicBool) -> Result<Option<Manifest>> {
         let read = || -> Result<Option<Manifest>> {
-            let mut last = None;
+            let (mut last, mut gone) = (None, 0);
             loop {
+                ensure!(!stop.load(Ordering::SeqCst), "stopped");
                 let Some(rec) = snapshot::read_record(&self.index_dir)? else {
                     return Ok(None);
                 };
+                step("read", &self.index_dir.join(snapshot::MANIFESTS_DIR));
                 match snapshot::read_manifest_copy(&self.index_dir, &rec) {
                     Ok(m) => return Ok(m),
                     Err(e) if last == Some(rec.generation) => return Err(e),
-                    Err(_) => last = Some(rec.generation),
+                    // (Its text only: as the error it could count as an index
+                    // of another format, which is not reported.)
+                    Err(e) if gone == MANIFEST_TRIES => bail!(
+                        "a newer generation took the place of the one that was read, \
+                         {MANIFEST_TRIES} times in a row; the last error: {e:#}"
+                    ),
+                    Err(_) => (last, gone) = (Some(rec.generation), gone + 1),
                 }
             }
         };
@@ -1264,15 +1385,15 @@ impl Host {
         out
     }
 
-    /// Whether the graph in use has the recorded content. An error only
-    /// for a stop.
-    fn intact(&self, c: &Current, stop: &AtomicBool) -> Result<bool> {
-        let read =
-            open_regular(&self.deps_dir.join(&c.file)).and_then(|mut f| digest(&mut f, stop));
-        match read {
-            Err(e) if stop.load(Ordering::SeqCst) => Err(e),
-            r => Ok(r.is_ok_and(|(_, hash)| hash == c.blake3)),
-        }
+    /// Whether the graph in use, in `held`, has the recorded content. An
+    /// error, as a stop, says nothing about it.
+    fn intact(&self, held: &Held, c: &Current, stop: &AtomicBool) -> Result<bool> {
+        let at = || format!("reading {}", self.deps_dir.join(&c.file).display());
+        let name = CString::new(c.file.as_str())?;
+        let Some(mut f) = regular_at(&held.dir, &name).with_context(at)? else {
+            return Ok(false);
+        };
+        Ok(digest(&mut f, stop).with_context(at)?.1 == c.blake3)
     }
 
     fn step(
@@ -1284,12 +1405,12 @@ impl Host {
         let dir = &self.deps_dir;
         end_removal(dir)?;
         let held = take_or_make(dir, Ids::current().euid, stop)?;
-        let mut cur = read_current(dir);
+        let mut cur = current_in(&held.dir, dir)?;
         let others = sweep(&held, dir, cur.as_ref())?;
         if !self.checked.load(Ordering::SeqCst) {
             log_others(dir, &others);
             if let Some(c) = &cur
-                && !self.intact(c, stop)?
+                && !self.intact(&held, c, stop)?
             {
                 log::event(LogLevel::Error, "index", "deps_graph_damaged", &[]);
                 sweep(&held, dir, None)?;
@@ -1308,7 +1429,7 @@ impl Host {
                     .and_then(unix_s);
             }
         }
-        let Some(manifest) = self.manifest()? else {
+        let Some(manifest) = self.manifest(stop)? else {
             return Ok(Outcome::NoGeneration);
         };
         let input = input_digest(&manifest, &self.rule, &self.limits);
@@ -1330,7 +1451,10 @@ impl Host {
         let _clear = Clear(&held, dir);
         let out = dir.join(OUT_DIR);
         *building = true;
-        create_dir(&out)?;
+        let out_dir = make_dir_at(&held.dir, c"build")
+            .with_context(|| format!("creating {}", out.display()))?;
+        // The builder gets a path: this is the last look before it uses it.
+        in_place(&held, dir)?;
         let (default, release) = count_refs(&manifest, &self.rule);
         log::event(
             LogLevel::Info,
@@ -1359,7 +1483,7 @@ impl Host {
             format: self.builder.format().to_string(),
             input,
         };
-        publish(dir, &built, stop, of).map(Outcome::Built)
+        publish(&held, dir, &out_dir, &built, stop, of).map(Outcome::Built)
     }
 }
 
@@ -1369,7 +1493,10 @@ struct Clear<'a>(&'a Held, &'a Path);
 
 impl Drop for Clear<'_> {
     fn drop(&mut self) {
-        if let Err(e) = sweep(self.0, self.1, read_current(self.1).as_ref()) {
+        let Clear(held, dir) = self;
+        // Without knowing which graph is in use, none goes.
+        let cur = current_in(&held.dir, dir);
+        if let Err(e) = cur.and_then(|c| sweep(held, dir, c.as_ref())) {
             log_not_removed(&e);
         }
     }
@@ -1789,7 +1916,8 @@ mod tests {
     #[test]
     fn a_mark_of_another_user_is_none() {
         let tmp = tempfile::tempdir().unwrap();
-        let (dir, euid) = (tmp.path(), Ids::current().euid);
+        let (dir, euid) = (&tmp.path().join("deps"), Ids::current().euid);
+        std::fs::create_dir(dir).unwrap();
         mark(dir);
         std::fs::write(dir.join(MARK_TMP), "").unwrap();
         std::fs::write(removed_mark(dir), LOCK_MARK).unwrap();
@@ -1801,7 +1929,6 @@ mod tests {
             let moved = open_removed(&removed_mark(dir), uid).unwrap();
             assert_eq!(moved.is_some(), is);
         }
-        std::fs::remove_file(removed_mark(dir)).unwrap();
     }
 
     /// `lost+found` is the system's when it is an empty directory of root, as
@@ -1976,7 +2103,7 @@ mod tests {
         type Look = fn(&Path);
         let looks: [(&str, Look); 4] = [
             ("the start", |d| assert!(!is_left(d))),
-            ("a reader", |d| assert!(read_current(d).is_none())),
+            ("a reader", |d| assert!(read_current(d).unwrap().is_none())),
             ("a removal", |d| remove_dir(d).unwrap()),
             ("a build", |d| assert!(make(d).is_err())),
         ];
@@ -2104,10 +2231,37 @@ mod tests {
             assert_eq!(names(&dir), [LOCK_FILE], "{len}");
             std::fs::remove_dir_all(&dir).unwrap();
         }
+        // After a power loss the length can be on disk without the text.
+        for len in [1, LOCK_MARK.len()] {
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(&begun, vec![0; len]).unwrap();
+            assert!(
+                super::begun(&open_dir(&dir).unwrap(), Ids::current().euid + 1)
+                    .unwrap()
+                    .is_none()
+            );
+            let made = make(&dir).map(drop);
+            assert!(made.is_ok(), "{len} zeros: {made:?}");
+            assert_eq!(names(&dir), [LOCK_FILE], "{len} zeros");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
         let theirs = tmp.path().join("theirs");
         type Put<'a> = &'a dyn Fn();
         let long = [LOCK_MARK, b"x"].concat();
-        let puts: [(&str, Put<'_>); 7] = [
+        let puts: [(&str, Put<'_>); 11] = [
+            ("more zeros than the mark", &|| {
+                std::fs::write(&begun, vec![0; long.len()]).unwrap()
+            }),
+            ("zeros and a text", &|| {
+                std::fs::write(&begun, b"\0\0x").unwrap()
+            }),
+            ("a text and zeros", &|| {
+                std::fs::write(&begun, b"x\0\0").unwrap()
+            }),
+            ("zeros with a second name", &|| {
+                std::fs::write(&theirs, b"\0\0").unwrap();
+                std::fs::hard_link(&theirs, &begun).unwrap()
+            }),
             ("another text", &|| {
                 std::fs::write(&begun, "theirs").unwrap()
             }),
@@ -2273,7 +2427,11 @@ mod tests {
         let d = dir.clone();
         assert!(ends("a build", move || make(&d).map(drop)).is_err());
         let d = dir.clone();
-        assert!(ends("a reader", move || read_current(&d)).is_none());
+        assert!(
+            ends("a reader", move || read_current(&d))
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(names(&dir), [LOCK_FILE]);
     }
 
@@ -2370,7 +2528,8 @@ mod tests {
     #[test]
     fn what_is_no_mark() {
         let tmp = tempfile::tempdir().unwrap();
-        let (dir, euid) = (tmp.path(), Ids::current().euid);
+        let (dir, euid) = (&tmp.path().join("deps"), Ids::current().euid);
+        std::fs::create_dir(dir).unwrap();
         let long = [LOCK_MARK, b"x"].concat();
         for text in [&b""[..], b"4711\n", &LOCK_MARK[1..], &long] {
             std::fs::write(dir.join(LOCK_FILE), text).unwrap();
@@ -2399,6 +2558,22 @@ mod tests {
         remove_dir(&dir).unwrap();
         assert!(!dir.exists());
         assert_eq!(std::fs::read(&gone).unwrap(), b"theirs");
+        // Also when the look at the name fails.
+        #[cfg(target_os = "linux")]
+        {
+            drop(make(&dir).unwrap());
+            let d = dir.clone();
+            let r = std::thread::spawn(move || {
+                ON_STEP.set(Some(Box::new(|s| {
+                    if s == "sync deps" {
+                        refuse(libc::SYS_statx, libc::EIO);
+                    }
+                })));
+                let _ = remove_dir(&d);
+            });
+            r.join().unwrap();
+            assert_eq!(std::fs::read(&gone).unwrap(), b"theirs");
+        }
     }
 
     /// A directory that is swapped for a link while it is removed: what the
@@ -2432,13 +2607,14 @@ mod tests {
     fn a_graph_is_durable_before_current_names_it() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("deps");
-        let out = dir.join(OUT_DIR);
-        std::fs::create_dir_all(&out).unwrap();
-        std::fs::write(out.join("out"), "x").unwrap();
-        mark(&dir);
+        let held = make(&dir).unwrap();
+        let out = make_dir_at(&held.dir, c"build").unwrap();
+        let built = dir.join("build/out");
+        std::fs::write(&built, "x").unwrap();
         let done = steps(|| {
-            publish(&dir, &out.join("out"), &AtomicBool::new(false), current()).unwrap();
+            publish(&held, &dir, &out, &built, &GO_ON, current()).unwrap();
         });
+        drop(held);
         assert_eq!(
             done,
             [
@@ -2450,6 +2626,7 @@ mod tests {
                 "sync deps",
             ]
         );
+        let read_current = |dir: &Path| super::read_current(dir).unwrap();
         assert_eq!(read_current(&dir).unwrap().len, 1);
         // Without the mark it is somebody else's graph.
         std::fs::rename(dir.join(LOCK_FILE), tmp.path().join("aside")).unwrap();
@@ -2482,6 +2659,7 @@ mod tests {
     /// graph it names must be a regular file, whatever its length.
     #[test]
     fn current_has_a_size_limit_and_names_a_file() {
+        let read_current = |dir: &Path| super::read_current(dir).unwrap();
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         mark(dir);
@@ -2972,16 +3150,17 @@ mod tests {
         type Act = fn(&Path) -> Result<()>;
         let acts: [Act; 2] = [|d| make(d).map(drop), |d| remove_dir(d)];
         for (n, act) in acts.into_iter().enumerate() {
-            for len in [0, 5, LOCK_MARK.len()] {
+            let zeros = [0; LOCK_MARK.len()];
+            for text in [b"", &LOCK_MARK[..5], LOCK_MARK, &zeros] {
                 let tmp = tempfile::tempdir().unwrap();
                 let dir = tmp.path().join("deps");
                 std::fs::create_dir(&dir).unwrap();
                 mark(&dir);
-                std::fs::write(dir.join(MARK_TMP), &LOCK_MARK[..len]).unwrap();
+                std::fs::write(dir.join(MARK_TMP), text).unwrap();
                 act(&dir).unwrap();
                 let left: &[&str] = if n == 0 { &[LOCK_FILE] } else { &[] };
-                assert_eq!(names(&dir), left, "{len}");
-                assert_eq!(dir.exists(), n == 0, "{len}");
+                assert_eq!(names(&dir), left, "{text:?}");
+                assert_eq!(dir.exists(), n == 0, "{text:?}");
             }
             for what in ["text", "a second name", "a link to the lock", "running"] {
                 let tmp = tempfile::tempdir().unwrap();
@@ -3012,25 +3191,33 @@ mod tests {
     /// that maker goes.
     #[test]
     fn a_stop_ends_the_wait_for_another_maker() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join("deps");
-        std::fs::create_dir(&dir).unwrap();
-        mark(&dir);
-        let running = File::create(dir.join(MARK_TMP)).unwrap();
-        running.try_lock().unwrap();
-        let stop = std::sync::Arc::new(AtomicBool::new(false));
-        let (s, (tx, waits)) = (stop.clone(), std::sync::mpsc::channel());
-        ON_STEP.set(Some(Box::new(move |what| {
-            if what == format!("wait for {MARK_TMP}") {
-                tx.send(()).unwrap();
-                s.store(true, Ordering::SeqCst);
+        // Beside the lock, for a build and for a removal; and without a lock.
+        for (locked, act) in [(true, MAKER), (true, REMOVER), (false, MAKER)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("deps");
+            std::fs::create_dir(&dir).unwrap();
+            if locked {
+                mark(&dir);
             }
-        })));
-        let made = take_or_make(&dir, Ids::current().euid, &stop);
-        ON_STEP.set(None);
-        made.unwrap();
-        assert_eq!(waits.try_iter().count(), 1);
-        assert!(dir.join(MARK_TMP).exists());
+            let running = File::create(dir.join(MARK_TMP)).unwrap();
+            running.try_lock().unwrap();
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let (s, (tx, waits)) = (stop.clone(), std::sync::mpsc::channel());
+            ON_STEP.set(Some(Box::new(move |what| {
+                if what == format!("wait for {MARK_TMP}") {
+                    tx.send(()).unwrap();
+                    s.store(true, Ordering::SeqCst);
+                }
+            })));
+            let done = act(&dir, &stop).map(drop);
+            ON_STEP.set(None);
+            assert_eq!(waits.try_iter().count(), 1, "{locked}: {done:?}");
+            assert!(dir.join(MARK_TMP).exists());
+            match done {
+                Ok(()) => assert!(locked),
+                Err(e) => assert!(!locked && format!("{e:#}").contains("stops"), "{e:#}"),
+            }
+        }
     }
 
     type Act = fn(&Path, &AtomicBool) -> Result<Option<Held>>;
@@ -3462,5 +3649,373 @@ mod tests {
         }
         let guide = include_str!("../../../docs/operator-guide.md");
         assert!(guide.contains(SAYS), "the guide lacks the words of the log");
+    }
+
+    // ---- what a second review planted
+
+    /// `f` on a thread of its own, whose calls [`refuse`] may break for good;
+    /// `None`, and it says so, where the system has no such filters.
+    #[cfg(target_os = "linux")]
+    fn broken<T: Send + 'static>(
+        call: libc::c_long,
+        errno: c_int,
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        let r = std::thread::spawn(move || refuse(call, errno).then(f));
+        let r = r.join().unwrap();
+        if r.is_none() {
+            eprintln!("NOT CHECKED: this system has no seccomp filters");
+        }
+        r
+    }
+
+    /// `deps/` of `cfg` with the graph `graph-1.db`, whole and in use.
+    fn with_graph(cfg: &Config) -> PathBuf {
+        let dir = cfg.deps_dir();
+        drop(make(&dir).unwrap());
+        std::fs::write(dir.join("graph-1.db"), "graph").unwrap();
+        let c = Current {
+            len: 5,
+            blake3: blake3::hash(b"graph").to_hex().to_string(),
+            ..current()
+        };
+        std::fs::write(dir.join(CURRENT_FILE), serde_json::to_vec(&c).unwrap()).unwrap();
+        dir
+    }
+
+    /// The fixture repositories, published as a generation in the index of `cfg`.
+    fn publish_index(root: &Path, cfg: &Config) {
+        let m = lanternfish_core::fixtures::build(&root.join("fixtures")).unwrap();
+        std::fs::create_dir_all(cfg.index_dir()).unwrap();
+        let mut engine = lanternfish_index::SpikeEngine::legacy_d2();
+        lanternfish_core::Engine::index(&mut engine, &m, &cfg.index_dir()).unwrap();
+    }
+
+    /// Runs a step of the test in the place of a build.
+    struct Does<F>(F);
+
+    impl<F: Fn(&Path) -> Result<PathBuf> + Send> GraphBuilder for Does<F> {
+        fn format(&self) -> &str {
+            "does"
+        }
+        fn build(&self, input: &BuildInput<'_>) -> Result<PathBuf> {
+            (self.0)(input.out_dir)
+        }
+    }
+
+    fn does(cfg: &Config, f: impl Fn(&Path) -> Result<PathBuf> + Send + 'static) -> Host {
+        Host::with_free_space(cfg, Box::new(Does(f)), Box::new(|_| Some(u64::MAX))).unwrap()
+    }
+
+    /// A read that fails says nothing about the graph: it stays, the error is
+    /// reported, and the next try finds it. At each place where it is read: the
+    /// record at the start of a wake-up, the graph at the first one, and the
+    /// record again after a build.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_graph_that_cannot_be_read_now_stays() {
+        for at in ["look again at lock", "remove CURRENT.tmp", "the build"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg = host_config(&tmp.path().join("data"));
+            std::fs::create_dir(tmp.path().join("data")).unwrap();
+            let dir = with_graph(&cfg);
+            std::fs::write(dir.join(CURRENT_TMP), "").unwrap();
+            publish_index(tmp.path(), &cfg);
+            let c = cfg.clone();
+            let out = std::thread::spawn(move || {
+                let fail = || assert!(refuse(libc::SYS_read, libc::EIO));
+                ON_STEP.set(Some(Box::new(move |s| {
+                    if s == at {
+                        fail();
+                    }
+                })));
+                let host = does(&c, move |_| {
+                    fail();
+                    bail!("os error 5 in a builder")
+                });
+                host.run_once(&Mutex::default(), &GO_ON)
+            });
+            let Ok(out) = out.join() else {
+                eprintln!("NOT CHECKED: this system has no seccomp filters");
+                return;
+            };
+            let Outcome::Failed(e) = out else {
+                panic!("{at}: {out:?}");
+            };
+            assert!(e.contains("os error 5"), "{at}: {e}");
+            let mut left = names(&dir);
+            left.retain(|n| n != CURRENT_TMP && n != OUT_DIR);
+            left.sort();
+            assert_eq!(left, [CURRENT_FILE, "graph-1.db", LOCK_FILE], "{at}");
+            let host = does(&cfg, |_| bail!("next"));
+            let out = host.run_once(&Mutex::default(), &GO_ON);
+            assert_eq!(out, Outcome::Failed("next".into()), "{at}");
+            assert!(dir.join("graph-1.db").exists(), "{at}");
+        }
+    }
+
+    /// `deps/` that is swapped for another folder during a build: nothing in
+    /// that one is written, replaced or taken for the graph.
+    #[test]
+    fn a_build_writes_nothing_to_a_folder_that_takes_the_place() {
+        for at in [
+            "the build",
+            "sync out",
+            "rename to graph-2.db",
+            "sync CURRENT.tmp",
+            "rename to CURRENT",
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg = host_config(&tmp.path().join("data"));
+            std::fs::create_dir(tmp.path().join("data")).unwrap();
+            let dir = with_graph(&cfg);
+            publish_index(tmp.path(), &cfg);
+            let (tx, theirs) = std::sync::mpsc::channel();
+            let (d, aside) = (dir.clone(), tmp.path().join("aside"));
+            let swap = move || {
+                std::fs::rename(&d, &aside).unwrap();
+                std::fs::create_dir_all(d.join("build")).unwrap();
+                for f in [
+                    "build/out",
+                    "graph-1.db",
+                    "graph-2.db",
+                    "CURRENT.tmp",
+                    "CURRENT",
+                ] {
+                    std::fs::write(d.join(f), "theirs").unwrap();
+                }
+                tx.send(stamps(&d)).unwrap();
+            };
+            let s = swap.clone();
+            ON_STEP.set(Some(Box::new(move |what| {
+                if what == at {
+                    s();
+                }
+            })));
+            let host = does(&cfg, move |out| {
+                std::fs::write(out.join("out"), "new").unwrap();
+                if at == "the build" {
+                    swap();
+                }
+                Ok(out.join("out"))
+            });
+            let out = host.run_once(&Mutex::default(), &GO_ON);
+            ON_STEP.set(None);
+            assert_eq!(stamps(&dir), theirs.try_recv().expect("swapped"), "{at}");
+            // What is not in `data_dir/deps` is no graph.
+            assert!(matches!(out, Outcome::Failed(_)), "{at}: {out:?}");
+        }
+    }
+
+    /// Generations that follow each other faster than their manifests are read
+    /// end the reading: after so many, with an error that says so; and with a
+    /// stop, at once.
+    #[test]
+    fn generations_without_end_end_the_reading() {
+        for stops in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg = host_config(tmp.path());
+            publish_index(tmp.path(), &cfg);
+            let index = cfg.index_dir();
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+            let (s, n) = (stop.clone(), reads.clone());
+            ON_STEP.set(Some(Box::new(move |what| {
+                // (An end, for the test to fail and not to hang.)
+                if what == "read manifests" && n.get() < 1000 {
+                    n.set(n.get() + 1);
+                    // The copy of the last one goes, and the next is there.
+                    let current = index.join("CURRENT");
+                    let mut v: Value =
+                        serde_json::from_slice(&std::fs::read(&current).unwrap()).unwrap();
+                    let next = v["generation"].as_u64().unwrap() + 1;
+                    let _ = std::fs::remove_dir_all(index.join("manifests"));
+                    v["generation"] = next.into();
+                    v["manifest"]["path"] = format!("manifests/m-{next}.json").into();
+                    std::fs::write(&current, v.to_string()).unwrap();
+                    s.store(stops && n.get() == 3, Ordering::SeqCst);
+                }
+            })));
+            let host = does(&cfg, |_| bail!("no manifest to build from"));
+            let out = host.run_once(&Mutex::default(), &stop);
+            ON_STEP.set(None);
+            if stops {
+                assert_eq!((out, reads.get()), (Outcome::Stopped, 3));
+                continue;
+            }
+            assert!((3..100).contains(&reads.get()), "{} reads", reads.get());
+            let Outcome::Failed(e) = out else {
+                panic!("{out:?}");
+            };
+            assert!(e.contains("newer generation"), "{e}");
+        }
+    }
+
+    /// Where the owner cannot set a mode, the file system is the reason, and
+    /// the log says so in the words of the operator guide.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_system_without_modes_is_named_as_the_reason() {
+        const SAYS: &str = "keeps no modes";
+        for errno in [libc::EPERM, libc::EOPNOTSUPP, libc::ENOSYS] {
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg = host_config(tmp.path());
+            let c = cfg.clone();
+            let wake = move || {
+                let host = Host::new(&c, Box::new(NoGraph)).unwrap();
+                host.run_once(&Mutex::default(), &GO_ON)
+            };
+            let Some(out) = broken(libc::SYS_fchmod, errno, wake) else {
+                return;
+            };
+            let Outcome::Failed(e) = out else {
+                panic!("{out:?}");
+            };
+            for part in [SAYS, "file system", "hard links", "search"] {
+                assert!(e.contains(part), "{part}: {e}");
+            }
+            assert!(e.contains(&format!("os error {errno}")), "{e}");
+            assert!(names(&cfg.deps_dir()).is_empty());
+        }
+        let guide = include_str!("../../../docs/operator-guide.md");
+        assert!(guide.contains(SAYS), "the guide lacks the words of the log");
+        // Any other error is told as it is.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("deps");
+        let made = broken(libc::SYS_fchmod, libc::EIO, move || {
+            make(&dir).map(drop).map_err(|e| format!("{e:#}"))
+        });
+        if let Some(made) = made {
+            let e = made.expect_err("the mode is not set");
+            assert!(e.contains("setting the mode") && !e.contains(SAYS), "{e}");
+        }
+    }
+
+    /// A file that takes the place of the moved mark before that is removed
+    /// stays, whatever is in it.
+    #[test]
+    fn a_file_that_takes_the_place_of_the_moved_mark_stays() {
+        for text in [&b"theirs"[..], LOCK_MARK] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("deps");
+            drop(make(&dir).unwrap());
+            let (gone, aside) = (removed_mark(&dir), tmp.path().join("aside"));
+            let g = gone.clone();
+            ON_STEP.set(Some(Box::new(move |s| {
+                if s == "remove deps.removed" {
+                    std::fs::rename(&g, &aside).unwrap();
+                    std::fs::write(&g, text).unwrap();
+                }
+            })));
+            let done = remove_dir(&dir);
+            ON_STEP.set(None);
+            done.unwrap();
+            assert_eq!(std::fs::read(&gone).ok().as_deref(), Some(text));
+            assert!(!dir.exists());
+        }
+    }
+
+    /// A disk that fails says nothing about what is there: no look takes that
+    /// for "nothing", and a start then has something to remove.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_look_that_fails_is_not_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, euid) = (tmp.path().join("deps"), Ids::current().euid);
+        let held = make(&dir).unwrap();
+        let failed = |r: std::io::Result<bool>| r.map_err(|e| e.raw_os_error());
+        const EIO: Result<bool, Option<c_int>> = Err(Some(libc::EIO));
+        assert!(is_at(&held.dir, c"lock", &held.lock).unwrap());
+        assert!(!is_at(&held.dir, MARK_TMP_AT, &held.lock).unwrap());
+        let d = dir.clone();
+        // The looks below an open directory.
+        let below = broken(libc::SYS_newfstatat, libc::EIO, move || {
+            assert_eq!(failed(is_at(&held.dir, c"lock", &held.lock)), EIO);
+            assert_eq!(failed(begun(&held.dir, euid).map(|b| b.is_some())), EIO);
+            drop(held);
+            assert!(is_left(&d));
+            let e = |r: Result<()>| format!("{:#}", r.expect_err("no look"));
+            for e in [e(make(&d).map(drop)), e(remove_dir(&d))] {
+                assert!(e.contains("os error 5"), "{e}");
+            }
+            // Another user's `deps/` is not even looked into.
+            assert!(take(&d, euid + 1).unwrap().is_none());
+        });
+        if below.is_none() {
+            return;
+        }
+        assert_eq!(names(&dir), [LOCK_FILE]);
+        // The looks by path: at the moved mark.
+        std::fs::remove_file(dir.join(LOCK_FILE)).unwrap();
+        assert!(!is_left(&dir));
+        std::fs::write(removed_mark(&dir), LOCK_MARK).unwrap();
+        let d = dir.clone();
+        broken(libc::SYS_statx, libc::EIO, move || {
+            assert!(is_left(&d));
+            let e = format!("{:#}", end_removal(&d).expect_err("no look"));
+            assert!(
+                e.contains("deps.removed") && e.contains("os error 5"),
+                "{e}"
+            );
+        });
+        assert!(removed_mark(&dir).exists());
+        // And an opening that fails, of `deps/` itself.
+        std::fs::remove_file(removed_mark(&dir)).unwrap();
+        assert_eq!(
+            broken(libc::SYS_openat, libc::EIO, move || is_left(&dir)),
+            Some(true)
+        );
+    }
+
+    /// A lock that the system cannot set is not one that another build holds:
+    /// it is not waited for, and the error says what failed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lock_that_fails_is_not_a_held_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("deps");
+        drop(make(&dir).unwrap());
+        let done = broken(libc::SYS_flock, libc::ENOLCK, move || {
+            let (tx, waits) = std::sync::mpsc::channel();
+            ON_STEP.set(Some(Box::new(move |s| {
+                if s == "wait for lock" {
+                    tx.send(()).unwrap();
+                }
+            })));
+            let e = remove_dir(&dir).expect_err("no lock");
+            ON_STEP.set(None);
+            (format!("{e:#}"), waits.try_iter().count())
+        });
+        let Some((e, waits)) = done else {
+            return;
+        };
+        assert!(e.contains("locking") && e.contains("os error 37"), "{e}");
+        assert!(!e.contains("another build"), "{e}");
+        assert_eq!(waits, 0);
+    }
+
+    /// A file is read from its start however often it was read before: the
+    /// start of the mark that became another text while it was waited for is
+    /// not taken for an empty one.
+    #[test]
+    fn a_file_is_read_from_its_start_each_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("deps");
+        std::fs::create_dir(&dir).unwrap();
+        let p = dir.join(MARK_TMP);
+        std::fs::write(&p, &LOCK_MARK[..6]).unwrap();
+        let mut maker = Some(File::open(&p).unwrap());
+        maker.as_ref().unwrap().try_lock().unwrap();
+        let at = p.clone();
+        ON_STEP.set(Some(Box::new(move |s| {
+            if s == format!("wait for {MARK_TMP}") && maker.is_some() {
+                std::fs::write(&at, "theirs").unwrap();
+                maker = None;
+            }
+        })));
+        let made = make(&dir).map(drop);
+        ON_STEP.set(None);
+        assert_eq!(std::fs::read(&p).ok().as_deref(), Some(&b"theirs"[..]));
+        assert!(made.is_err());
     }
 }
