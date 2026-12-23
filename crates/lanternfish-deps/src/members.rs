@@ -19,6 +19,9 @@ use crate::work::step;
 
 /// Most patterns of one workspace that are compared with the links below it.
 pub(crate) const MAX_PATTERNS: usize = 64;
+/// Most folders with a workspace or a manifest above one link that the link
+/// is compared with. A workspace further up is noted.
+const MAX_ABOVE: usize = 32;
 /// Most names that one `{a,b}` pattern stands for.
 const MAX_ALTERNATIVES: usize = 64;
 
@@ -180,9 +183,21 @@ pub(crate) fn notes(
     if at.is_empty() {
         return out;
     }
+    // A folder is looked at once, however many links are in it or below.
+    let mut above = Above::default();
+    // The folders of the workspaces that are over the cap for some link.
+    let mut far: HashSet<&str> = HashSet::new();
     for l in links {
-        for d in ups(dirname(l)) {
-            for &i in at.get(d).into_iter().flatten() {
+        let mut next = above.find(dirname(l), &at, have);
+        let mut seen = 0usize;
+        while let Some(d) = next {
+            let folder = at.get(d).map(Vec::as_slice).unwrap_or(&[]);
+            seen += folder.len().max(1);
+            if seen > MAX_ABOVE {
+                far.insert(d);
+                break;
+            }
+            for &i in folder {
                 step(1);
                 let (Some(w), Some(note)) = (workspaces.get(i), out.get_mut(i)) else {
                     continue;
@@ -197,12 +212,62 @@ pub(crate) fn notes(
                     note.get_or_insert(not_in_full::MEMBERS);
                 }
             }
-            if nearest && have.contains(d) {
+            if (nearest && have.contains(d)) || d.is_empty() {
                 break;
             }
+            next = above.find(dirname(d), &at, have);
+        }
+    }
+    // Each of those, and all above it, may have the link as a member.
+    let mut told: HashSet<&str> = HashSet::new();
+    for d in far {
+        let mut next = Some(d);
+        while let Some(d) = next.filter(|d| told.insert(d)) {
+            for &i in at.get(d).into_iter().flatten() {
+                step(1);
+                if let Some(note) = out.get_mut(i) {
+                    note.get_or_insert(not_in_full::MEMBERS);
+                }
+            }
+            if (nearest && have.contains(d)) || d.is_empty() {
+                break;
+            }
+            next = above.find(dirname(d), &at, have);
         }
     }
     out
+}
+
+/// Finds the nearest folder, at or above another, that has a workspace or a
+/// manifest, and keeps what it found for every folder on the way.
+#[derive(Default)]
+struct Above<'d> {
+    found: HashMap<&'d str, Option<&'d str>>,
+}
+
+impl<'d> Above<'d> {
+    fn find(
+        &mut self,
+        dir: &'d str,
+        at: &HashMap<&str, Vec<usize>>,
+        have: &HashSet<&str>,
+    ) -> Option<&'d str> {
+        let mut way = Vec::new();
+        let mut hit = None;
+        for d in ups(dir) {
+            if let Some(f) = self.found.get(d) {
+                hit = *f;
+                break;
+            }
+            way.push(d);
+            if at.contains_key(d) || have.contains(d) {
+                hit = Some(d);
+                break;
+            }
+        }
+        self.found.extend(way.into_iter().map(|d| (d, hit)));
+        hit
+    }
 }
 
 #[cfg(test)]
@@ -313,6 +378,38 @@ mod tests {
         };
         let (one, two) = (steps(1000), steps(2000));
         assert!(one > 1000 && two < one * 5 / 2, "{one} {two}");
+    }
+
+    /// Workspaces in each other, with many links in the last: each link is
+    /// compared with the nearest ones, and the others are noted.
+    #[test]
+    fn a_link_far_below_a_workspace_is_disclosed() {
+        let run = |n: usize, links: usize| {
+            let dirs: Vec<String> = (0..n).map(|i| vec!["d"; i].join("/")).collect();
+            let links: Vec<String> = (0..links)
+                .map(|i| format!("{}/l{i}", vec!["d"; n].join("/")))
+                .collect();
+            let mut out = Vec::new();
+            let steps = steps_of(|| {
+                let all: Vec<Workspace<'_>> = dirs
+                    .iter()
+                    .map(|d| Workspace {
+                        dir: d,
+                        members: Members::new(["x/*"], true),
+                        exclude: HashSet::new(),
+                    })
+                    .collect();
+                out = notes(&all, &links, &HashSet::new(), false);
+            });
+            (out, steps)
+        };
+        assert!(run(MAX_ABOVE, 3).0.iter().all(Option::is_none));
+        let (out, _) = run(MAX_ABOVE + 5, 3);
+        let far = out.iter().filter(|n| **n == Some(not_in_full::MEMBERS));
+        assert_eq!(far.count(), 5);
+        assert!(out[..5].iter().all(Option::is_some));
+        let ((_, one), (_, two)) = (run(400, 400), run(800, 800));
+        assert!(two < one * 5 / 2, "{one} {two}");
     }
 
     /// A pattern over the cap is not compared, and that is said.
