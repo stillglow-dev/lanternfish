@@ -23,7 +23,8 @@
 //! | `peerDependencies` | compared; partial if one is not installed: only some versions of npm do that, and it can be told not to |
 //! | `peerDependenciesMeta` | compared |
 //! | a peer, of any package, that is installed in a version it does not ask for | partial |
-//! | a peer, of any package, that has to be there and is not installed | partial; not seen in version 1, which does not state peers |
+//! | a peer, of any package, that has to be there and is not installed | partial. Version 1 does not state peers, so a module that reaches a package through it is partial at best |
+//! | a package that the lockfile lacks or that was skipped, and another one needs | partial for the modules that reach who needs it. npm leaves out what a folder outside the project needs |
 //! | a package that nothing leads to, from any package of the repository | partial: it is not known who needs it. In version 1 it can be a peer |
 //! | a range, `npm:name@range` | compared with the version locked, if the text has changed |
 //! | a tag | compared by its text; partial for version 1, which does not repeat it |
@@ -48,7 +49,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use super::super::join::{NOT_COMPARED, Place, Ranges, STALE, before_comparing};
+use super::super::join::{
+    MISSING, NOT_COMPARED, Place, Ranges, STALE, before_comparing, leading_to,
+};
 use super::super::{LockModule, LockOccurrence, LockStart, StartKind, StartsReason, StartsState};
 use super::*;
 use crate::globs::{UsedUp, Work};
@@ -64,6 +67,9 @@ const NO_PEER: StartsState = StartsState::Partial(StartsReason::PeerNotInstalled
 
 /// A package is there, and nothing leads to it.
 const NOT_REACHED: StartsState = StartsState::Partial(StartsReason::PackageNotReached);
+
+/// The lockfile does not say which peers a package needs.
+const NO_WORD_OF_PEERS: StartsState = StartsState::Partial(StartsReason::PeersNotRecorded);
 
 /// One declaration of a `package.json`.
 #[derive(Debug, Clone, Copy)]
@@ -202,12 +208,14 @@ pub(crate) fn occurrence<'m>(
         state = state.first(join.edges(rest));
         let starts = found.iter().flat_map(|m| &m.starts);
         state = state.first(join.reached(starts.map(|s| s.entry).collect()));
+        let best = join.best();
         for (out, m) in found.iter_mut().zip(manifests) {
             if !m.in_force {
                 out.state = before_comparing(m.package.in_full, false, true).first(NOT_COMPARED);
                 out.starts.clear();
             } else if !m.package.declared.is_empty() {
-                out.state = out.state.first(state);
+                let own = out.starts.iter().map(|s| best[s.entry as usize]);
+                out.state = own.fold(out.state.first(state), StartsState::first);
             }
         }
         found
@@ -319,21 +327,31 @@ impl<'t, 'b> Join<'t, 'b> {
             // The lockfile's own row says that nothing is known.
             return StartsState::Read;
         }
-        let mut needs: Vec<Vec<u32>> = vec![Vec::new(); self.graph.entries.len()];
-        for a in &self.beside.asked {
-            needs[a.parent as usize].push(a.child);
-        }
-        let mut next: Vec<u32> = starts;
-        let mut found = vec![false; needs.len()];
-        while let Some(n) = next.pop() {
-            if !std::mem::replace(&mut found[n as usize], true) {
-                next.append(&mut needs[n as usize]);
-            }
-        }
+        // The other way round: from those that are needed to who needs them.
+        let edges = self.graph.edges.iter().map(|e| (e.child, e.parent));
+        let found = leading_to(self.graph.entries.len(), edges, starts);
         match found.iter().all(|f| *f) {
             true => StartsState::Read,
             false => NOT_REACHED,
         }
+    }
+
+    /// The best state of a module that starts at each entry, by what the
+    /// lockfile lacks or does not say of all that is reached from there.
+    fn best(&self) -> Vec<StartsState> {
+        let n = self.graph.entries.len();
+        let of_all = if self.graph.status().edges_state() == LockState::NotRead || self.beside.lost
+        {
+            NOT_COMPARED
+        } else if self.beside.written.is_some() {
+            NO_WORD_OF_PEERS
+        } else {
+            StartsState::Read
+        };
+        let edges = self.graph.edges.iter().map(|e| (e.parent, e.child));
+        let gaps = self.beside.gaps.iter().copied();
+        let of = |lacks: bool| of_all.first(if lacks { MISSING } else { StartsState::Read });
+        leading_to(n, edges, gaps).into_iter().map(of).collect()
     }
 
     /// The overrides by the name that they are for. Not one that stands below
@@ -415,6 +433,8 @@ impl<'t, 'b> Join<'t, 'b> {
             state = state.first(NO_PEER);
         }
         let mut rules = self.rules(rest);
+        // The text of a rule is read once, however many it is held to.
+        let mut texts: HashMap<Place<'t>, Text<'t>> = HashMap::new();
         // Another dependency of the same name decides for a peer.
         let mut decided: HashSet<(u32, &str)> = HashSet::new();
         for a in &self.beside.asked {
@@ -449,7 +469,12 @@ impl<'t, 'b> Join<'t, 'b> {
                     let mut work = rest.work.borrow_mut();
                     for rule in of {
                         work.spend(steps_of(rule))?;
-                        state = state.first(under(rule, a.name, child, is_local, &mut self.ranges));
+                        let text = rule.spec.as_deref().map(|spec| {
+                            let known = texts.entry(Place(spec));
+                            &*known.or_insert_with(|| Text::of(spec))
+                        });
+                        let of = under(rule, text, a.name, child, is_local, &mut self.ranges);
+                        state = state.first(of);
                     }
                 }
                 Ok(!of.is_empty())
@@ -461,7 +486,8 @@ impl<'t, 'b> Join<'t, 'b> {
             if a.bundled || child.source != EntrySource::Registry {
                 continue;
             }
-            if !matches!(fit(a.name, a.spec, child, &mut self.ranges), Fit::Outside) {
+            let text = Text::of(a.spec);
+            if !matches!(fit(a.name, &text, child, &mut self.ranges), Fit::Outside) {
                 continue;
             }
             // It is not what is asked for, and when npm reads the lockfile it
@@ -498,18 +524,18 @@ fn steps_of(rule: &Override) -> usize {
 
 /// What a rule says of an entry that was taken for a name.
 fn under<'t>(
-    rule: &'t Override,
+    rule: &Override,
+    text: Option<&Text<'t>>,
     name: &str,
     child: &'t LockEntry,
     is_local: bool,
     ranges: &mut Ranges<'t>,
 ) -> StartsState {
-    let fit = match rule.spec.as_deref() {
+    let fit = match text {
         // Another package in its place. npm does not always find it again
         // when it reads the lockfile.
-        Some(spec) if spec.trim().starts_with("npm:") => Fit::Unknown,
-        None => Fit::Unknown,
-        Some(spec) => fit(name, spec, child, ranges),
+        None | Some(Text::Alias(..)) => Fit::Unknown,
+        Some(text) => fit(name, text, child, ranges),
     };
     match fit {
         Fit::Inside => StartsState::Read,
@@ -518,15 +544,35 @@ fn under<'t>(
     }
 }
 
+/// What is asked for, as far as a version can be held to it.
+enum Text<'t> {
+    Range(Asks<'t>),
+    /// Another package by its name, and the range of that.
+    Alias(&'t str, Asks<'t>),
+    Other,
+}
+
+impl<'t> Text<'t> {
+    fn of(spec: &'t str) -> Self {
+        #[cfg(test)]
+        tests::TEXTS_READ.with(|n| n.set(n.get() + 1));
+        match classify_spec(spec.trim()) {
+            Spec::Range(range) => Text::Range(Asks::of(range)),
+            Spec::Alias(name, range) => Text::Alias(name, Asks::of(range)),
+            _ => Text::Other,
+        }
+    }
+}
+
 /// How an entry lies to what is asked for, if that is a range.
-fn fit<'t>(name: &str, spec: &'t str, e: &'t LockEntry, ranges: &mut Ranges<'t>) -> Fit {
-    let (name, range) = match classify_spec(spec.trim()) {
-        Spec::Range(range) => (name, range),
-        Spec::Alias(name, range) => (name, range),
-        _ => return Fit::Unknown,
+fn fit<'t>(name: &str, text: &Text<'t>, e: &'t LockEntry, ranges: &mut Ranges<'t>) -> Fit {
+    let (name, asks) = match text {
+        Text::Range(asks) => (name, asks),
+        Text::Alias(name, asks) => (*name, asks),
+        Text::Other => return Fit::Unknown,
     };
     match e.source {
-        EntrySource::Registry if same_name(name, e) => in_range(ranges, range, &e.version),
+        EntrySource::Registry if same_name(name, e) => asks.fit(ranges, &e.version),
         EntrySource::Registry => Fit::Outside,
         _ => Fit::Unknown,
     }
@@ -635,7 +681,7 @@ fn listed<'t>(
     if sections.iter().any(is_gone) {
         out.state = out.state.first(STALE);
     }
-    let is_outside = m.dir == ".." || m.dir.starts_with("../");
+    let is_outside = is_outside(&m.dir);
     let decided = Decided::of(m);
     for d in &m.declared {
         if decided.elsewhere(d) {
@@ -908,15 +954,37 @@ enum Fit {
     Unknown,
 }
 
+/// The text of a range or a tag. To tell which it is takes a look at all of
+/// it, so that is done once.
+enum Asks<'t> {
+    Any,
+    Tag,
+    Range(&'t str),
+}
+
+impl<'t> Asks<'t> {
+    fn of(range: &'t str) -> Self {
+        match range.trim() {
+            "" | "*" | "x" | "X" => Asks::Any,
+            _ if !is_semver_range(range) => Asks::Tag,
+            _ => Asks::Range(range),
+        }
+    }
+
+    fn fit(&self, ranges: &mut Ranges<'t>, version: &'t str) -> Fit {
+        match self {
+            // Also a pre-release, if there is nothing else.
+            Asks::Any => Fit::Inside,
+            Asks::Tag => Fit::Tag,
+            Asks::Range(range) => match ranges.satisfied(range, version) {
+                Some(true) => Fit::Inside,
+                Some(false) => Fit::Outside,
+                None => Fit::Unknown,
+            },
+        }
+    }
+}
+
 fn in_range<'t>(ranges: &mut Ranges<'t>, range: &'t str, version: &'t str) -> Fit {
-    if matches!(range.trim(), "" | "*" | "x" | "X") {
-        // Also a pre-release, if there is nothing else.
-        return Fit::Inside;
-    }
-    match ranges.satisfied(range, version) {
-        _ if !is_semver_range(range) => Fit::Tag,
-        Some(true) => Fit::Inside,
-        Some(false) => Fit::Outside,
-        None => Fit::Unknown,
-    }
+    Asks::of(range).fit(ranges, version)
 }

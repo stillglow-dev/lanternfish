@@ -8,6 +8,7 @@ const NO_ENTRY: &str = "not_read stale_lockfile";
 const NOT_COMPARED: &str = "partial declaration_not_compared";
 /// All that can be compared agrees, and there is a crate from elsewhere.
 const AGREES: &str = "partial features_not_recorded";
+const MISSING: &str = "partial package_missing";
 
 /// Whether nothing was found to differ or to be in doubt.
 fn agrees(state: &str) -> bool {
@@ -1774,6 +1775,56 @@ fn without_edges_nothing_is_compared() {
     );
 }
 
+/// A crate needs one that the lockfile does not have, or not in a form that is
+/// read. Whoever reaches it lacks that, and nobody else.
+#[test]
+fn who_reaches_a_gap_is_partial() {
+    let (a, b, c) = (
+        registry("a 1.2.0"),
+        registry("b 1.0.0"),
+        registry("c 1.0.0"),
+    );
+    // The states of `x` and `y`, which need `a` and `b`.
+    let of = |b_needs: &[&str], c: Option<(&str, &[&str])>, change: (&str, &str)| {
+        let mut all: Vec<Package<'_>> = vec![(&a, &[]), (&b, b_needs)];
+        all.extend(c);
+        all.extend([("x 0.1.0", &["a"][..]), ("y 0.1.0", &["b"][..])]);
+        let lock = lock(&all);
+        assert!(lock.contains(change.0));
+        let lock = lock.replacen(change.0, change.1, 1);
+        let member = |name: &str, needs: &str| {
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\
+                 [dependencies]\n{needs} = \"1\"\n"
+            )
+        };
+        let got = join(&[
+            ("Cargo.toml", "[workspace]\nmembers = [\"x\", \"y\"]\n"),
+            ("Cargo.lock", &lock),
+            ("x/Cargo.toml", &member("x", "a")),
+            ("y/Cargo.toml", &member("y", "b")),
+        ]);
+        [got.state("x/Cargo.toml"), got.state("y/Cargo.toml")]
+    };
+    let gap = [AGREES, MISSING];
+    assert_eq!(of(&["c"], Some((&c, &[])), ("", "")), [AGREES, AGREES]);
+    assert_eq!(of(&["c"], None, ("", "")), gap);
+    // Another version of it is there, or it needs one itself.
+    assert_eq!(of(&["c 2.0.0"], Some((&c, &[])), ("", "")), gap);
+    assert_eq!(of(&["c"], Some((&c, &["d"])), ("", "")), gap);
+    // The entry is there and cannot be read.
+    let broken = (
+        "name = \"c\"\nversion = \"1.0.0\"",
+        "name = \"c\"\nversion = 7",
+    );
+    assert_eq!(of(&["c"], Some((&c, &[])), broken), gap);
+    // What it needs cannot be read.
+    for wrong in ["7", "[7]"] {
+        let broken = ("dependencies = [\"c\"]", format!("dependencies = {wrong}"));
+        assert_eq!(of(&["c"], None, (broken.0, &broken.1)), gap, "{wrong}");
+    }
+}
+
 // ------------------------------------------- what the other manifests say
 
 /// A crate with fuzz targets: a package `fuzz` with a workspace and a
@@ -2593,6 +2644,23 @@ fn a_folder_that_is_gone_outside_the_workspace_leaves_no_member_open() {
     };
     assert_eq!(of("../../gone"), "none");
     assert_eq!(of("../gone"), "w/Cargo.lock");
+}
+
+/// The features that are asked of a crate from elsewhere are looked at too.
+#[test]
+fn a_feature_of_a_crate_from_elsewhere_takes_a_step() {
+    let of = |features: usize| {
+        let all: Vec<String> = (0..features).map(|i| format!("\"f{i}\"")).collect();
+        let a = format!(
+            "[dependencies]\na = {{ version = \"1\", features = [{}] }}\n",
+            all.join(", ")
+        );
+        steps(&[
+            ("Cargo.toml".into(), app(&a)),
+            ("Cargo.lock".into(), lock(&[("app 0.1.0", &[])])),
+        ])
+    };
+    assert_eq!(of(50) - of(10), 40);
 }
 
 /// Many features can turn on a crate that has many declarations, each of

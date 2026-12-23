@@ -9,6 +9,14 @@ const NO_ENTRY: &str = "not_read stale_lockfile";
 const NOT_COMPARED: &str = "partial declaration_not_compared";
 const NO_PEER: &str = "partial peer_not_installed";
 const NOT_REACHED: &str = "partial package_not_reached";
+const MISSING: &str = "partial package_missing";
+/// The best state through a version 1 file.
+const V1_AGREES: &str = "partial peers_not_recorded";
+
+thread_local! {
+    /// How often a text was read to see what it asks for.
+    pub(super) static TEXTS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// A version 3 file with these members of `packages`.
 fn v3(packages: &[&str]) -> String {
@@ -448,7 +456,7 @@ fn a_version_1_file_starts_at_the_direct_dependencies() {
             "optionalDependencies":{"twin":"2.x"}}"#,
         include_str!("../../fixtures/npm-v1.json"),
     );
-    assert_eq!(got.state("package.json"), "read");
+    assert_eq!(got.state("package.json"), V1_AGREES);
     assert_eq!(
         got.starts("package.json"),
         [
@@ -500,7 +508,7 @@ fn an_optional_peer_in_a_version_1_file_is_held_to_its_range() {
         assert_eq!(got.starts("package.json"), ["a@1.2.0 Direct(Normal)"]);
         got.state("package.json")
     };
-    assert_eq!(of(r#""c":"1""#), "read");
+    assert_eq!(of(r#""c":"1""#), V1_AGREES);
     assert_eq!(of(r#""c":"^2.0.0""#), NOT_COMPARED);
     // Another section decides then.
     assert_eq!(of(r#""c":"^2.0.0","a":"9""#), NOT_COMPARED);
@@ -509,8 +517,8 @@ fn an_optional_peer_in_a_version_1_file_is_held_to_its_range() {
 #[test]
 fn a_version_1_range_that_moved_is_stale() {
     for (version, range, state) in [
-        ("1.2.0", "^1.0.0", "read"),
-        ("1.2.0", "", "read"),
+        ("1.2.0", "^1.0.0", V1_AGREES),
+        ("1.2.0", "", V1_AGREES),
         ("1.2.0", "^2.0.0", STALE),
         ("1.2.0", "<1", STALE),
         // An operator before a wildcard.
@@ -519,22 +527,22 @@ fn a_version_1_range_that_moved_is_stale() {
         ("1.2.5", "<1.2.x", STALE),
         ("1.0.0", ">*", STALE),
         ("1.0.0", "<x", STALE),
-        ("2.5.0", ">=1.x", "read"),
-        ("1.9.0", "^1.2.x", "read"),
+        ("2.5.0", ">=1.x", V1_AGREES),
+        ("1.9.0", "^1.2.x", V1_AGREES),
         // A pre-release is only in a range that names one.
         ("2.0.0-rc.1", "^1.0.0", STALE),
-        ("2.0.0-rc.1", "^2.0.0-rc.0", "read"),
-        ("2.0.0-rc.1", "*", "read"),
+        ("2.0.0-rc.1", "^2.0.0-rc.0", V1_AGREES),
+        ("2.0.0-rc.1", "*", V1_AGREES),
         ("1.2.0-rc.1", ">=1.0.0 <11.2.0-rc.0", STALE),
         // One that another alternative names does not count.
         ("2.0.0-rc.0", "^1 || ^2.0.0-rc.1", STALE),
         ("2.0.0-rc.0", ">=1 || ^2.0.0-rc.1", STALE),
-        ("2.0.0-rc.2", "^1 || ^2.0.0-rc.1", "read"),
+        ("2.0.0-rc.2", "^1 || ^2.0.0-rc.1", V1_AGREES),
         ("1.0.0-rc10", ">=1.0.0-rc2", NOT_COMPARED),
         ("1.0.0-RC.1", ">=1.0.0-beta.1", NOT_COMPARED),
-        ("1.0.0-rc.1", ">=1.0.0-beta.2 <2", "read"),
-        ("npm:real@1.2.0", "npm:real@^1.0.0", "read"),
-        ("npm:real@1.2.0", "npm:real", "read"),
+        ("1.0.0-rc.1", ">=1.0.0-beta.2 <2", V1_AGREES),
+        ("npm:real@1.2.0", "npm:real@^1.0.0", V1_AGREES),
+        ("npm:real@1.2.0", "npm:real", V1_AGREES),
         ("npm:real@1.2.0", "npm:real@^2.0.0", STALE),
         ("npm:real@1.2.0", "npm:other@^1.0.0", STALE),
         ("npm:real@1.2.0", "^1.0.0", STALE),
@@ -559,7 +567,7 @@ fn a_version_1_address_is_compared_with_the_one_locked() {
     let path = r#""version":"file:../a""#;
     let registry = r#""version":"1.0.0""#;
     for (spec, entry, state) in [
-        ("https://host.example/a.tgz", url.to_string(), "read"),
+        ("https://host.example/a.tgz", url.to_string(), V1_AGREES),
         ("https://host.example/b.tgz", url.to_string(), STALE),
         ("https://host.example/a.tgz", registry.to_string(), STALE),
         ("^1.0.0", url.to_string(), STALE),
@@ -577,12 +585,12 @@ fn a_version_1_address_is_compared_with_the_one_locked() {
         (
             "git+ssh://git@github.com/o/a.git#v1",
             format!(r#"{git},"from":"git+ssh://git@github.com/o/a.git#v1""#),
-            "read",
+            V1_AGREES,
         ),
         (
             "git+ssh://git@github.com/o/a.git#v1",
             format!(r#"{git},"from":"a@git+ssh://git@github.com/o/a.git#v1""#),
-            "read",
+            V1_AGREES,
         ),
         (
             "git+ssh://git@github.com/o/a.git#v2",
@@ -595,7 +603,7 @@ fn a_version_1_address_is_compared_with_the_one_locked() {
             STALE,
         ),
         // npm writes the short form out.
-        ("o/a#v1", format!(r#"{hosted},"from":"github:o/a#v1""#), "read"),
+        ("o/a#v1", format!(r#"{hosted},"from":"github:o/a#v1""#), V1_AGREES),
         ("o/a#v2", format!(r#"{hosted},"from":"github:o/a#v1""#), STALE),
         ("o/a", format!(r#"{hosted},"from":"github:o/a#v1""#), STALE),
         // The port is part of the address.
@@ -856,7 +864,7 @@ fn a_member_has_its_own_lockfile_if_the_root_has_none() {
         ("p/y/package.json", r#"{"dependencies":{"a":"1"}}"#),
     ]);
     assert_eq!(got.lockfile("p/x/package.json"), "p/x/package-lock.json");
-    assert_eq!(got.state("p/x/package.json"), "read");
+    assert_eq!(got.state("p/x/package.json"), V1_AGREES);
     assert_eq!(got.lockfile("p/y/package.json"), "none");
 }
 
@@ -918,7 +926,7 @@ fn a_walk_that_was_stopped_compares_nothing() {
         spec: "1",
         optional_peer: false,
     }];
-    for text in [lock, nested] {
+    for (text, best) in [(lock, StartsState::Read), (nested, NO_WORD_OF_PEERS)] {
         let state = |walk_lookups| {
             let caps = LockCaps {
                 walk_lookups,
@@ -933,7 +941,7 @@ fn a_walk_that_was_stopped_compares_nothing() {
             let project = project(declared.to_vec());
             alone(&file, project, &caps).modules[0].state
         };
-        assert_eq!(state(9), StartsState::Read, "{text}");
+        assert_eq!(state(9), best, "{text}");
         assert_eq!(
             state(0).reason().map(|r| r.as_str()),
             Some("declaration_not_compared")
@@ -1044,7 +1052,7 @@ fn a_glob_with_many_levels_names_members() {
 fn state_under(version: u32, locked: &str, ranges: &[&str], caps: &LockCaps) -> StartsState {
     let a = format!(r#"{{"version":"{locked}"}}"#);
     let text = match version {
-        1 => format!(r#"{{"lockfileVersion":1,"dependencies":{{"a":{a}}}}}"#),
+        1 => format!(r#"{{"lockfileVersion":1,"requires":true,"dependencies":{{"a":{a}}}}}"#),
         _ => format!(
             r#"{{"lockfileVersion":3,"packages":{{"":{{"dependencies":{{"a":"other"}}}},"node_modules/a":{a}}}}}"#
         ),
@@ -1065,13 +1073,16 @@ fn state_under(version: u32, locked: &str, ranges: &[&str], caps: &LockCaps) -> 
     alone(&file, project, caps).modules[0].state
 }
 
+/// The best state through a file of each version.
+const BEST: [(u32, StartsState); 2] = [(1, NO_WORD_OF_PEERS), (3, StartsState::Read)];
+
 /// The comparisons of an npm lockfile are capped as well, in all and in
 /// proportion to its declarations and entries.
 #[test]
 fn the_comparisons_of_a_lockfile_are_capped() {
     use crate::facts::locks::join::NOT_COMPARED;
     let ranges = ["^1.0.0", "^1.1.0", "^1.2.0"];
-    for version in [1, 3] {
+    for (version, best) in BEST {
         let of = |comparisons, candidates| {
             let caps = LockCaps {
                 comparisons,
@@ -1080,11 +1091,11 @@ fn the_comparisons_of_a_lockfile_are_capped() {
             };
             state_under(version, "1.2.0", &ranges, &caps)
         };
-        assert_eq!(of(3, 64), StartsState::Read);
+        assert_eq!(of(3, 64), best);
         assert_eq!(of(2, 64), NOT_COMPARED);
         assert_eq!(of(1000, 0), NOT_COMPARED);
         // One for each declaration would do; there is one for each entry too.
-        assert_eq!(of(1000, 1), StartsState::Read);
+        assert_eq!(of(1000, 1), best);
     }
     // Two entries and one declaration.
     let long = ["^1.0.0    ".repeat(16)];
@@ -1102,11 +1113,11 @@ fn the_comparisons_of_a_lockfile_are_capped() {
 #[test]
 fn a_locked_version_that_is_none_is_not_compared() {
     use crate::facts::locks::join::NOT_COMPARED;
-    for version in [1, 3] {
+    for (version, best) in BEST {
         let of = |locked, range| state_under(version, locked, &[range], &LockCaps::DEFAULT);
         assert_eq!(of("one", "^1"), NOT_COMPARED);
-        assert_eq!(of("1.0.0", "^1"), StartsState::Read);
-        assert_eq!(of("one", "*"), StartsState::Read);
+        assert_eq!(of("1.0.0", "^1"), best);
+        assert_eq!(of("one", "*"), best);
     }
 }
 
@@ -1135,7 +1146,13 @@ fn beside(locked: &str, lib: &str) -> String {
 fn a_folder_outside_the_project_has_to_agree() {
     let a = r#""dependencies":{"a":"1"}"#;
     assert_eq!(beside("", r#"{"name":"lib"}"#), "read");
-    assert_eq!(beside(a, &format!("{{{a}}}")), "read");
+    // npm does not list what such a folder needs.
+    assert_eq!(beside(a, &format!("{{{a}}}")), MISSING);
+    let optional = r#""optionalDependencies":{"a":"1"}"#;
+    assert_eq!(beside(optional, &format!("{{{optional}}}")), MISSING);
+    // Whoever uses it does not need what its tests do.
+    let dev = r#""devDependencies":{"a":"1"}"#;
+    assert_eq!(beside(dev, &format!("{{{dev}}}")), "read");
     assert_eq!(beside("", &format!("{{{a}}}")), STALE);
     assert_eq!(beside(a, r#"{"dependencies":{"a":"2"}}"#), STALE);
     assert_eq!(beside(a, "{}"), STALE);
@@ -1408,8 +1425,8 @@ fn an_override_below_a_direct_dependency_of_a_version_1_file_counts() {
         state_v1(&manifest, &lock)
     };
     assert_eq!(of("a", "1.2.0", "a", "1.0.0"), NOT_COMPARED);
-    assert_eq!(of("a", "1.2.0", "a", "1.1.0"), "read");
-    assert_eq!(of("a", "1.2.0", "gone", "1.0.0"), "read");
+    assert_eq!(of("a", "1.2.0", "a", "1.1.0"), V1_AGREES);
+    assert_eq!(of("a", "1.2.0", "gone", "1.0.0"), V1_AGREES);
     // By the name it is given here, and by its own.
     for below in ["mine", "a"] {
         let got = of("mine", "npm:a@1.2.0", below, "1.0.0");
@@ -1461,7 +1478,7 @@ fn what_a_package_brings_along_is_not_held_to_a_range() {
         state_v1(r#"{"dependencies":{"a":"1"}}"#, &a)
     };
     assert_eq!(old(""), STALE);
-    assert_eq!(old(r#","bundled":true"#), "read");
+    assert_eq!(old(r#","bundled":true"#), V1_AGREES);
 }
 
 /// The state of a project that asks for `p0` to `p19`, each of which has its
@@ -1555,6 +1572,55 @@ fn overrides_that_take_too_many_steps_are_said() {
     assert_eq!(with(all, &good), "read");
 }
 
+/// A rule is held to each copy of a package, and its text is read once: it
+/// can be long, and so can the list of copies.
+#[test]
+fn the_text_of_an_override_is_read_once() {
+    let of = |packages: usize, text: &str| {
+        TEXTS_READ.set(0);
+        let rules = format!(r#""overrides":{{"x":"{text}"}}"#);
+        assert_eq!(copies(packages, &rules).0, "read");
+        TEXTS_READ.get()
+    };
+    // Each package asks for two texts of its own, and the rule is one more.
+    for text in ["1.0.x", "*"] {
+        assert_eq!(of(10, text), 2 * 10 + 1, "{text}");
+        assert_eq!(of(50, text), 2 * 50 + 1, "{text}");
+    }
+}
+
+/// `$name` is what the project asks for under that name. If two sections have
+/// it, npm looks for it in this order.
+#[test]
+fn a_name_in_an_override_is_looked_for_in_order() {
+    let sections = [
+        "devDependencies",
+        "optionalDependencies",
+        "dependencies",
+        "peerDependencies",
+    ];
+    let of = |own: String| {
+        let lock = v3(&[
+            &format!(r#""":{{{own}}}"#),
+            r#""node_modules/l":{"version":"1.1.0","dependencies":{"b":"1"}}"#,
+            r#""node_modules/b":{"version":"1.0.5"}"#,
+        ]);
+        let manifest = format!(r#"{{{own},"overrides":{{"b":"$l"}}}}"#);
+        pair(&manifest, &lock).state("package.json")
+    };
+    for (i, first) in sections.iter().enumerate() {
+        for second in &sections[i + 1..] {
+            let both = |a: &str, b: &str| {
+                of(format!(
+                    r#""{first}":{{"l":"{a}"}},"{second}":{{"l":"{b}"}}"#
+                ))
+            };
+            assert_eq!(both("^1.0.0", "^1.1.0"), "read", "{first} {second}");
+            assert_eq!(both("^1.1.0", "^1.0.0"), STALE, "{first} {second}");
+        }
+    }
+}
+
 /// A text that many rules share is not copied for each of them, and it is
 /// read once.
 #[test]
@@ -1604,7 +1670,7 @@ fn a_long_text_that_overrides_share_takes_steps() {
 fn a_package_that_nothing_leads_to_is_said() {
     let a = r#""a":{"version":"1.2.0"}"#;
     let old = |more: &str| state_v1(r#"{"dependencies":{"a":"1"}}"#, &format!("{a}{more}"));
-    assert_eq!(old(""), "read");
+    assert_eq!(old(""), V1_AGREES);
     assert_eq!(old(r#","p":{"version":"1.0.0","peer":true}"#), NOT_REACHED);
     assert_eq!(old(r#","p":{"version":"1.0.0"}"#), NOT_REACHED);
     // Two that only lead to each other.
@@ -1615,7 +1681,10 @@ fn a_package_that_nothing_leads_to_is_said() {
     // One that a package leads to, through another one.
     let a = r#""a":{"version":"1.2.0","requires":{"q":"1"}}"#;
     let reached = format!("{a}{}{}", p("q", "r"), r#","r":{"version":"1.0.0"}"#);
-    assert_eq!(state_v1(r#"{"dependencies":{"a":"1"}}"#, &reached), "read");
+    assert_eq!(
+        state_v1(r#"{"dependencies":{"a":"1"}}"#, &reached),
+        V1_AGREES
+    );
     // A module that declares nothing owns none.
     assert_eq!(state_v1("{}", a), "read");
     // What is stale is said first.
@@ -1709,6 +1778,153 @@ fn a_peer_that_nothing_meets_is_said() {
     let optional = format!(r#"{{{locked},"peerDependenciesMeta":{{"p":{{"optional":true}}}}}}"#);
     assert_eq!(beside(locked, &format!("{{{locked}}}")), NO_PEER);
     assert_eq!(beside(locked, &optional), "read");
+}
+
+/// Version 1 does not say which peers a package needs, so one that is missing
+/// cannot be seen by a module that reaches any package.
+#[test]
+fn a_version_1_file_does_not_say_which_peers_are_missing() {
+    let dom = r#""react-dom":{"version":"17.0.2","requires":{"scheduler":"^0.20.2"}},
+        "scheduler":{"version":"0.20.2"}"#;
+    let of = |section: &str| {
+        let manifest = format!(r#"{{"{section}":{{"react-dom":"^17.0.0"}}}}"#);
+        let got = pair(&manifest, &v1(&[dom]));
+        assert_eq!(got.starts("package.json").len(), 1);
+        got.state("package.json")
+    };
+    for section in ["dependencies", "devDependencies", "optionalDependencies"] {
+        assert_eq!(of(section), V1_AGREES, "{section}");
+    }
+    // One that reaches nothing lacks nothing.
+    assert_eq!(state_v1("{}", dom), "read");
+    // The later versions say it.
+    let own = r#"{"dependencies":{"a":"1"}}"#;
+    assert_eq!(state_v3(own, own), "read");
+}
+
+/// A peer that is missing and a package that nothing leads to: the first
+/// says that something lacks.
+#[test]
+fn a_missing_peer_is_said_before_a_package_that_nothing_leads_to() {
+    let own = r#"{"dependencies":{"a":"1"}}"#;
+    let of = |peer: &str| {
+        let lock = v3(&[
+            &format!(r#""":{own}"#),
+            &format!(r#""node_modules/a":{{"version":"1.2.0"{peer}}}"#),
+            r#""node_modules/q":{"version":"1.0.0"}"#,
+        ]);
+        pair(own, &lock).state("package.json")
+    };
+    assert_eq!(of(""), NOT_REACHED);
+    assert_eq!(of(r#","peerDependencies":{"p":"1"}"#), NO_PEER);
+}
+
+/// The states of two members `x` and `y`, which need `a` and `b`, where the
+/// lockfile has these fields of `b` and more.
+fn beside_a_gap(b: &str, more: &[&str]) -> [String; 2] {
+    let x = r#""name":"x","dependencies":{"a":"1"}"#;
+    let y = r#""name":"y","dependencies":{"b":"1"}"#;
+    let b = format!(r#""node_modules/b":{{"version":"1.0.0"{b}}}"#);
+    let mut all = vec![r#""node_modules/a":{"version":"1.0.0"}"#, &b];
+    all.extend(more);
+    let got = members_now(
+        r#"{"workspaces":["p/*"]}"#,
+        &[("x", x, x), ("y", y, y)],
+        &all,
+    );
+    [got.state("p/x/package.json"), got.state("p/y/package.json")]
+}
+
+/// A package needs one that the lockfile does not have, or not in a form that
+/// is read. Whoever reaches it lacks that, and nobody else.
+#[test]
+fn who_reaches_a_gap_is_partial() {
+    let gap = ["read", MISSING];
+    let needs = r#","dependencies":{"c":"1"}"#;
+    let c = r#""node_modules/c":{"version":"1.0.0"}"#;
+    assert_eq!(beside_a_gap(needs, &[c]), ["read", "read"]);
+    assert_eq!(beside_a_gap(needs, &[]), gap);
+    // Through another one.
+    let through = r#""node_modules/c":{"version":"1.0.0","dependencies":{"d":"1"}}"#;
+    assert_eq!(beside_a_gap(needs, &[through]), gap);
+    // The entry is there and cannot be read, or leads nowhere.
+    for broken in [
+        r#""node_modules/c":7"#,
+        r#""node_modules/c":{"version":"a b"}"#,
+        r#""node_modules/c":{"resolved":"gone","link":true}"#,
+    ] {
+        assert_eq!(beside_a_gap(needs, &[broken]), gap, "{broken}");
+    }
+    // What it needs cannot be read.
+    for broken in [
+        r#","dependencies":7"#,
+        r#","dependencies":{"c":7}"#,
+        r#","peerDependenciesMeta":7"#,
+        r#","peerDependenciesMeta":{"c":7}"#,
+    ] {
+        assert_eq!(beside_a_gap(broken, &[]), gap, "{broken}");
+    }
+    // One that need not be there.
+    let optional = r#","optionalDependencies":{"c":"1"}"#;
+    assert_eq!(beside_a_gap(optional, &[]), ["read", "read"]);
+    // Of what is skipped here it is not known who needs it.
+    let nowhere = r#""a//c":{"version":"1.0.0"}"#;
+    assert_eq!(beside_a_gap("", &[nowhere]), [NOT_COMPARED; 2]);
+    let twice = r#""node_modules/b":{"version":"1.0.0"}"#;
+    assert_eq!(beside_a_gap(needs, &[twice]), [NOT_COMPARED; 2]);
+
+    // The same in version 1, where it comes before the peers.
+    let own = r#"{"dependencies":{"a":"1"}}"#;
+    let a = r#""a":{"version":"1.2.0","requires":{"c":"1"}}"#;
+    assert_eq!(state_v1(own, a), MISSING);
+    let with_c = format!(r#"{a},"c":{{"version":"1.0.0"}}"#);
+    assert_eq!(state_v1(own, &with_c), V1_AGREES);
+    let inner = r#""a":{"version":"1.2.0","dependencies":7}"#;
+    assert_eq!(state_v1(own, inner), NOT_COMPARED);
+}
+
+/// An entry that no module reaches can have a gap. The edges are partial
+/// then, and it is still said that nothing leads to it.
+#[test]
+fn a_package_that_nothing_leads_to_is_said_beside_a_gap() {
+    let p = r#""node_modules/p":{"version":"1.0.0","dependencies":{"gone":"1"}}"#;
+    let got = beside_a_gap("", &[p]);
+    assert_eq!(got, [NOT_REACHED, NOT_REACHED]);
+}
+
+/// A lockfile that does not say what its packages need, or has too many
+/// edges to keep them.
+#[test]
+fn without_edges_nothing_is_compared() {
+    let own = r#"{"dependencies":{"a":"1"}}"#;
+    let ancient = r#"{"lockfileVersion":1,"dependencies":{"a":{"version":"1.2.0"}}}"#;
+    assert_eq!(pair(own, ancient).state("package.json"), NOT_COMPARED);
+    assert_eq!(pair("{}", ancient).state("package.json"), "read");
+    let file = SourceFile {
+        path: "package-lock.json".into(),
+        blob_oid: "b1".into(),
+        kind: crate::parser::FileKind::Lockfile,
+        bytes: v3(&[
+            &format!(r#""":{own}"#),
+            r#""node_modules/a":{"version":"1.2.0"}"#,
+        ])
+        .into_bytes(),
+    };
+    let state = |edges| {
+        let caps = LockCaps {
+            edges,
+            ..LockCaps::DEFAULT
+        };
+        let asks = Declared {
+            kind: EdgeKind::Normal,
+            name: "a",
+            spec: "1",
+            optional_peer: false,
+        };
+        alone(&file, project(vec![asks]), &caps).modules[0].state
+    };
+    assert_eq!(state(1), StartsState::Read);
+    assert_eq!(state(0), super::NOT_COMPARED);
 }
 
 // ----------------------------------------- a root that is not understood

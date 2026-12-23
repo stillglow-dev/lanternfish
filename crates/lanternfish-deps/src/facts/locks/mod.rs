@@ -951,12 +951,19 @@ pub enum StartsReason {
     /// Something that decides on the lockfile's content cannot be compared,
     /// or was not read.
     DeclarationNotCompared,
+    /// Something that the module reaches needs a package that the lockfile
+    /// does not have, or has in a form that is not read.
+    PackageMissing,
     /// npm: a package needs a peer that is not installed. npm can have been
     /// told to leave peers out, and installs it once it is not.
     PeerNotInstalled,
     /// npm: a package is installed that nothing in the lockfile leads to, so
     /// it is not known who needs it.
     PackageNotReached,
+    /// npm: the module reaches a package through a version 1 lockfile, which
+    /// does not say which peers a package needs. So one that is missing
+    /// cannot be seen. All that can be compared agrees.
+    PeersNotRecorded,
     /// Cargo: a crate from outside the repository is used, and a `Cargo.lock`
     /// does not say for which of its features it was made. Others can need
     /// more packages. All that can be compared agrees.
@@ -965,12 +972,14 @@ pub enum StartsReason {
 
 impl StartsReason {
     /// Every reason, in order of precedence.
-    pub const ALL: [StartsReason; 6] = [
+    pub const ALL: [StartsReason; 8] = [
         StartsReason::ManifestNotRead,
         StartsReason::StaleLockfile,
         StartsReason::DeclarationNotCompared,
+        StartsReason::PackageMissing,
         StartsReason::PeerNotInstalled,
         StartsReason::PackageNotReached,
+        StartsReason::PeersNotRecorded,
         StartsReason::FeaturesNotRecorded,
     ];
 
@@ -980,8 +989,10 @@ impl StartsReason {
             StartsReason::ManifestNotRead => "manifest_not_read",
             StartsReason::StaleLockfile => "stale_lockfile",
             StartsReason::DeclarationNotCompared => "declaration_not_compared",
+            StartsReason::PackageMissing => "package_missing",
             StartsReason::PeerNotInstalled => "peer_not_installed",
             StartsReason::PackageNotReached => "package_not_reached",
+            StartsReason::PeersNotRecorded => "peers_not_recorded",
             StartsReason::FeaturesNotRecorded => "features_not_recorded",
         }
     }
@@ -1037,10 +1048,12 @@ impl StartsState {
             StartsState::NoOwnEntry => 2,
             StartsState::Partial(StartsReason::StaleLockfile) => 3,
             StartsState::Partial(StartsReason::DeclarationNotCompared) => 4,
-            StartsState::Partial(StartsReason::PeerNotInstalled) => 5,
-            StartsState::Partial(StartsReason::PackageNotReached) => 6,
-            StartsState::Partial(StartsReason::FeaturesNotRecorded) => 7,
-            StartsState::Read => 8,
+            StartsState::Partial(StartsReason::PackageMissing) => 5,
+            StartsState::Partial(StartsReason::PeerNotInstalled) => 6,
+            StartsState::Partial(StartsReason::PackageNotReached) => 7,
+            StartsState::Partial(StartsReason::PeersNotRecorded) => 8,
+            StartsState::Partial(StartsReason::FeaturesNotRecorded) => 9,
+            StartsState::Read => 10,
         };
         if rank(other) < rank(self) {
             other

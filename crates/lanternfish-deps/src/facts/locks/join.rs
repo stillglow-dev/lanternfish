@@ -29,6 +29,30 @@ pub(super) const STALE: StartsState = StartsState::Partial(StartsReason::StaleLo
 pub(super) const NOT_COMPARED: StartsState =
     StartsState::Partial(StartsReason::DeclarationNotCompared);
 
+/// Something that is reached needs a package that the lockfile lacks.
+pub(super) const MISSING: StartsState = StartsState::Partial(StartsReason::PackageMissing);
+
+/// Which of `n` entries lead to one of `to`, those themselves included.
+/// `edges`: each from who needs to what is needed.
+pub(super) fn leading_to(
+    n: usize,
+    edges: impl Iterator<Item = (u32, u32)>,
+    to: impl IntoIterator<Item = u32>,
+) -> Vec<bool> {
+    let mut users: Vec<Vec<u32>> = vec![Vec::new(); n];
+    for (user, needed) in edges {
+        users[needed as usize].push(user);
+    }
+    let mut out = vec![false; n];
+    let mut next: Vec<u32> = to.into_iter().collect();
+    while let Some(i) = next.pop() {
+        if !std::mem::replace(&mut out[i as usize], true) {
+            next.append(&mut users[i as usize]);
+        }
+    }
+    out
+}
+
 /// The files that were not read in full, by the notes the parsers left on
 /// them: the same ones that [`crate::facts::indirect`] looks for.
 pub(crate) fn cut_files(notes: &[Diagnostic]) -> HashSet<String> {

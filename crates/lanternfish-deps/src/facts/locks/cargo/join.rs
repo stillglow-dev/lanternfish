@@ -22,6 +22,9 @@
 //! ([`StartsReason::FeaturesNotRecorded`]), and what the lockfile has is
 //! there. Features of packages of this repository are compared.
 //!
+//! An entry can need a package that the lockfile does not have or that was
+//! skipped. The modules that reach such an entry are partial.
+//!
 //! What can decide on the content, by Cargo's documentation:
 //!
 //! | Declared | |
@@ -46,7 +49,9 @@
 //! | `package.name` | compared |
 //! | `resolver`, `rust-version`, `[profile]`, `[lints]`, `links`, `paths` and `[source]` in the configuration | do not decide on whether a lockfile is accepted |
 
-use super::super::join::{NOT_COMPARED, Place, Ranges, STALE, before_comparing};
+use super::super::join::{
+    MISSING, NOT_COMPARED, Place, Ranges, STALE, before_comparing, leading_to,
+};
 use super::super::{LockModule, LockOccurrence, LockStart, StartKind, StartsReason, StartsState};
 use super::*;
 use crate::model::ModuleIdx;
@@ -187,6 +192,10 @@ pub(crate) fn occurrence(
     caps: &LockCaps,
 ) -> LockOccurrence {
     let (graph, modules) = read_beside(&file.bytes, limits, caps, |graph, beside| {
+        let lacks = beside.map(|b| {
+            let edges = graph.edges.iter().map(|e| (e.parent, e.child));
+            leading_to(graph.entries.len(), edges, b.gaps.iter().copied())
+        });
         let mut lookup = beside.map(|b| Lookup::new(graph, b, covered, caps));
         let states = lookup.as_mut().map(|l| {
             let packages = l.packages();
@@ -194,6 +203,7 @@ pub(crate) fn occurrence(
                 whole: l.whole(&packages),
                 packages,
                 has_features: reach_elsewhere(covered),
+                lacks: lacks.unwrap_or_default(),
             }
         });
         let own = lookup.map(|l| l.own).unwrap_or_default();
@@ -216,6 +226,8 @@ struct States {
     /// Whether each package reaches something with features that the lockfile
     /// does not say.
     has_features: Vec<bool>,
+    /// Whether each entry reaches one that needs a package without an entry.
+    lacks: Vec<bool>,
 }
 
 /// Whether each package reaches a crate from elsewhere, itself or through
@@ -873,6 +885,9 @@ fn start(
     let own = states.packages[m.package];
     if p.declares {
         out.state = out.state.first(own).first(states.whole);
+        if out.starts.iter().any(|s| states.lacks[s.entry as usize]) {
+            out.state = out.state.first(MISSING);
+        }
         if states.has_features[m.package] {
             out.state = out
                 .state

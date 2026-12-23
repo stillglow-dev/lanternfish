@@ -305,8 +305,10 @@ fn starts_round_trip_and_impossible_pairs_are_refused() {
         StartsState::Partial(StartsReason::ManifestNotRead),
         StartsState::Partial(StartsReason::StaleLockfile),
         StartsState::Partial(StartsReason::DeclarationNotCompared),
+        StartsState::Partial(StartsReason::PackageMissing),
         StartsState::Partial(StartsReason::PeerNotInstalled),
         StartsState::Partial(StartsReason::PackageNotReached),
+        StartsState::Partial(StartsReason::PeersNotRecorded),
         StartsState::Partial(StartsReason::FeaturesNotRecorded),
         StartsState::NoOwnEntry,
         StartsState::LockfileNotRead,
@@ -1235,6 +1237,14 @@ impl Joined {
         self.module(manifest).map_or("none", |(l, _)| &l.path)
     }
 
+    /// Whether an entry of the lockfile needs one that is not there.
+    fn lacks(&self, manifest: &str) -> bool {
+        matches!(self.module(manifest), Some((l, _)) if matches!(
+            &l.content,
+            LockContent::Graph(g) if g.dangling > 0
+        ))
+    }
+
     /// `state`, or `state reason`.
     pub(super) fn state(&self, manifest: &str) -> String {
         let Some((_, m)) = self.module(manifest) else {
@@ -1277,7 +1287,7 @@ fn a_manifest_with_too_many_facts_is_not_read_in_full() {
         ),
         (
             "package-lock.json",
-            r#"{"lockfileVersion":1,"dependencies":{"a":{"version":"1.0.0"},"b":{"version":"1.0.0"}}}"#,
+            r#"{"lockfileVersion":1,"requires":true,"dependencies":{"a":{"version":"1.0.0"},"b":{"version":"1.0.0"}}}"#,
         ),
     ];
     let index = "registry+https://github.com/rust-lang/crates.io-index";
@@ -1327,11 +1337,12 @@ fn a_manifest_with_too_many_facts_is_not_read_in_full() {
     };
     let cut = StartsState::Partial(StartsReason::ManifestNotRead);
     let agrees = StartsState::Partial(StartsReason::FeaturesNotRecorded);
+    let npm_agrees = StartsState::Partial(StartsReason::PeersNotRecorded);
     for (parser, files, whole) in [
         (
             &crate::js::JsParser as &dyn EcosystemParser,
             &npm,
-            StartsState::Read,
+            npm_agrees,
         ),
         (&crate::gomod_cargo::GoCargoParser, &cargo, agrees),
     ] {
@@ -1345,7 +1356,8 @@ fn a_manifest_with_too_many_facts_is_not_read_in_full() {
 /// manifests whose set of packages is another one once the tool has brought
 /// the lockfile up to date (Cargo 1.100, npm 10.9). None of them may be read,
 /// and those that were read when this was written (`read`) stay so, but for
-/// what a `Cargo.lock` never says.
+/// what a `Cargo.lock` never says and what npm left out: the
+/// needs of a folder outside the project, and a bundle that was empty.
 #[test]
 fn generated_layouts_are_read_only_if_the_tool_agrees() {
     #[derive(serde::Deserialize)]
@@ -1371,8 +1383,10 @@ fn generated_layouts_are_read_only_if_the_tool_agrees() {
             }
             for manifest in &l.read {
                 let state = got.state(manifest);
+                // The tool left something out, and its own lockfile shows it.
+                let is_short = state == "partial package_missing" && got.lacks(manifest);
                 let agrees = matches!(&state[..], "read" | "partial features_not_recorded");
-                assert!(agrees, "{name}, {manifest}: {state}");
+                assert!(agrees || is_short, "{name}, {manifest}: {state}");
             }
         }
     }

@@ -95,6 +95,14 @@ const SECTIONS: [(&str, Scope); 4] = [
     ("optionalDependencies", Scope::Optional),
 ];
 
+/// The sections in the order in which npm looks for a `$name` of `overrides`.
+const REFERRED: [&str; 4] = [
+    "devDependencies",
+    "optionalDependencies",
+    "dependencies",
+    "peerDependencies",
+];
+
 /// One declared dependency of a `package.json`.
 #[derive(Debug, Clone)]
 struct Decl {
@@ -1576,9 +1584,9 @@ fn read_overrides<'v>(
                 // The text can be long, and many can name it.
                 Some(name) => {
                     let find = || {
-                        SECTIONS
+                        REFERRED
                             .iter()
-                            .find_map(|(section, _)| manifest.get(section)?.get(name)?.as_str())
+                            .find_map(|section| manifest.get(section)?.get(name)?.as_str())
                             .map(Rc::from)
                     };
                     own.entry(name).or_insert_with(find).clone()

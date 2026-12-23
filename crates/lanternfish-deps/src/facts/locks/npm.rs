@@ -8,7 +8,8 @@
 //! folder above.
 //!
 //! Version 1 has no entry for the project itself, so it does not state what
-//! the project depends on directly. [`join`] finds that out.
+//! the project depends on directly. [`join`] finds that out. It does not state
+//! peers either, and nothing finds that out.
 
 pub mod join;
 mod json;
@@ -60,6 +61,11 @@ struct Beside<'t> {
     /// it. A lockfile has none if npm was told to leave peers out. Version 1
     /// does not state peers.
     without_peer: HashSet<u32>,
+    /// The entries that need a package which has no entry, or of which it is
+    /// not known what they need.
+    gaps: HashSet<u32>,
+    /// Whether something was skipped of which it is not known who needs it.
+    lost: bool,
     /// For version 1, `version` and `from` of each entry as written.
     /// `None` for the later versions.
     written: Option<Vec<(&'t str, Option<&'t str>)>>,
@@ -134,7 +140,8 @@ fn read_document<'t>(
         _ => return Err(LockReason::UnsupportedVersion),
     };
     draft.format_version = Some(version.to_string());
-    if doc.repeated > 0 {
+    let lost = doc.repeated > 0;
+    if lost {
         draft.skipped = doc.repeated;
         draft.losses.lose_entries(LockReason::LinesSkipped);
     }
@@ -146,6 +153,8 @@ fn read_document<'t>(
             own: HashMap::new(),
             asked: Vec::new(),
             without_peer: HashSet::new(),
+            gaps: HashSet::new(),
+            lost,
             written: (version == "1").then(Vec::new),
         },
         resolved: Vec::new(),
@@ -238,6 +247,11 @@ fn flags(o: &Object<'_>) -> Option<u32> {
     })
 }
 
+/// Whether a folder, relative to that of the lockfile, is outside of it.
+fn is_outside(dir: &str) -> bool {
+    dir == ".." || dir.starts_with("../")
+}
+
 /// The kind of source that an address states. Whatever is not known to be
 /// something else counts as a registry, so that a question about a registry
 /// package finds it.
@@ -282,8 +296,9 @@ impl<'t> Reader<'t, '_> {
         self.draft.losses.lose_entries(LockReason::LinesSkipped);
     }
 
-    /// Something that states edges was skipped.
-    fn skip_edges(&mut self) {
+    /// Something that states edges of `parent` was skipped.
+    fn skip_edges(&mut self, parent: u32) {
+        self.beside.gaps.insert(parent);
         self.draft.skipped = self.draft.skipped.saturating_add(1);
         self.draft.losses.lose_edges(LockReason::LinesSkipped);
     }
@@ -347,6 +362,7 @@ impl<'t> Reader<'t, '_> {
                 None
             };
             let Some((folder, name)) = place else {
+                self.beside.lost = true;
                 self.skip_entry();
                 continue;
             };
@@ -473,11 +489,11 @@ impl<'t> Reader<'t, '_> {
                             optional_peers.insert(m.key.as_ref());
                         }
                         Some(false) => {}
-                        None => self.skip_edges(),
+                        None => self.skip_edges(parent),
                     }
                 }
             }
-            Some(_) => self.skip_edges(),
+            Some(_) => self.skip_edges(parent),
         }
         for (section, kind) in [
             ("dependencies", EdgeKind::Normal),
@@ -508,11 +524,11 @@ impl<'t> Reader<'t, '_> {
         let members = match section {
             None => return,
             Some(Value::Object(o)) => &o.members,
-            Some(_) => return self.skip_edges(),
+            Some(_) => return self.skip_edges(parent),
         };
         for m in members {
             let Value::Text(spec) = &m.value else {
-                self.skip_edges();
+                self.skip_edges(parent);
                 continue;
             };
             if let Some(kind) = kind_of(&m.key) {
@@ -564,7 +580,10 @@ impl<'t> Reader<'t, '_> {
             match o.get("dependencies") {
                 None => {}
                 Some(Value::Object(inner)) => self.nested(inner, folder)?,
-                Some(_) => self.skip_entry(),
+                Some(_) => {
+                    self.beside.lost = true;
+                    self.skip_entry();
+                }
             }
         }
         Ok(())
@@ -652,6 +671,19 @@ impl<'t> Reader<'t, '_> {
                 s.kind,
                 EdgeKind::Optional | EdgeKind::Peer | EdgeKind::OptionalPeer
             );
+            let is_gap = match landing {
+                Landing::At(Slot::Entry(_)) => false,
+                Landing::Nowhere if self.is_outside(s.from) => {
+                    // npm installs nothing for it, and what its tests need is
+                    // not needed to use it.
+                    matches!(s.kind, EdgeKind::Normal | EdgeKind::Optional)
+                }
+                Landing::Nowhere => !may_be_absent,
+                _ => true,
+            };
+            if is_gap {
+                self.beside.gaps.insert(s.parent);
+            }
             if over_cap {
                 self.draft.losses.lose_edges(LockReason::EdgeCap);
             } else if s.kind == EdgeKind::Peer && landing == Landing::Nowhere {
@@ -676,6 +708,12 @@ impl<'t> Reader<'t, '_> {
             }
         }
         self.beside.without_peer = peers.into_iter().map(|(parent, _)| parent).collect();
+    }
+
+    /// Whether this is the folder of a package outside the project.
+    fn is_outside(&self, folder: Folder) -> bool {
+        let own = self.beside.own.get(&folder);
+        own.is_some_and(|o| is_outside(o.key))
     }
 
     fn dangling(&mut self) {

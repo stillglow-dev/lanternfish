@@ -39,6 +39,9 @@ struct Beside<'t> {
     versioned: bool,
     /// The patches that nothing uses, by the name that is compared.
     unused: HashMap<String, Vec<Unused<'t>>>,
+    /// The entries that need a package which has no entry, or of which it is
+    /// not known what they need.
+    gaps: HashSet<u32>,
 }
 
 /// A version of a crate that a patch gives and nothing uses.
@@ -127,11 +130,12 @@ fn read_tables<'t>(
         draft.losses.lose_entries(LockReason::LinesSkipped);
     }
     let tables = packages(top).ok_or(LockReason::ParseError)?;
-    let sources = read_packages(draft, &tables, versioned, caps)?;
+    let (sources, gaps) = read_packages(draft, &tables, versioned, caps)?;
     Ok(Beside {
         sources,
         versioned,
         unused: unused_patches(top),
+        gaps,
     })
 }
 
@@ -403,13 +407,14 @@ fn entry(t: &Table, caps: &LockCaps) -> Option<LockEntry> {
     })
 }
 
-/// Read the packages, and give the source of each entry.
+/// Read the packages, and give the source of each entry and
+/// [`Beside::gaps`].
 fn read_packages<'t>(
     draft: &mut LockDraft,
     tables: &[&'t Table],
     versioned: bool,
     caps: &LockCaps,
-) -> Result<Vec<Option<&'t str>>, LockReason> {
+) -> Result<(Vec<Option<&'t str>>, HashSet<u32>), LockReason> {
     let mut index = Index::default();
     let mut twice: HashSet<(&str, &str, Option<&str>)> = HashSet::new();
     // The table of each entry.
@@ -466,6 +471,7 @@ fn read_packages<'t>(
         }
     }
 
+    let mut gaps: HashSet<u32> = HashSet::new();
     let mut lost_lines = 0u64;
     let mut dangling = 0u64;
     let mut over_cap = false;
@@ -477,6 +483,7 @@ fn read_packages<'t>(
             Some(Value::Array(a)) if !replacements.contains_key(&parent) => a,
             Some(_) => {
                 lost_lines += 1;
+                gaps.insert(parent);
                 continue;
             }
         };
@@ -487,10 +494,14 @@ fn read_packages<'t>(
             };
             let Some(r) = reference else {
                 lost_lines += 1;
+                gaps.insert(parent);
                 continue;
             };
             let child = match index.find(&r, caps) {
-                Target::Skipped => continue,
+                Target::Skipped => {
+                    gaps.insert(parent);
+                    continue;
+                }
                 Target::Nothing => None,
                 Target::Entry(to) => match replacements.get(&to) {
                     None => Some(to),
@@ -501,6 +512,7 @@ fn read_packages<'t>(
             match child {
                 None => {
                     dangling += 1;
+                    gaps.insert(parent);
                     if !index.by_name.contains_key(r.name) {
                         // The file lacks a package.
                         draft.losses.lose_entries(LockReason::Dangling);
@@ -532,5 +544,5 @@ fn read_packages<'t>(
         draft.dangling = dangling;
         draft.losses.lose_edges(LockReason::Dangling);
     }
-    Ok(kept.iter().map(|t| t.str("source")).collect())
+    Ok((kept.iter().map(|t| t.str("source")).collect(), gaps))
 }
