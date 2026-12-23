@@ -595,10 +595,11 @@ fn configuration(v: &View<'_>, i: usize, of: In, own: &Own<'_>) -> bool {
     if word == "configurations" {
         // The scanner reads `configurations["x"](...)` in its block.
         let index = v.p(i + 1, '[').then(|| v.pair(i + 1)).flatten();
-        return match index {
-            Some(c) => v.p(c + 1, '.') && chain(v, c + 2),
-            None => v.p(i + 1, '.') && chain(v, i + 2),
-        };
+        let mut dot = index.map_or(i, |c| c.max(i)) + 1;
+        while v.p(dot, '?') || v.p(dot, '!') {
+            dot += 1;
+        }
+        return v.p(dot, '.') && chain(v, dot + 1);
     }
     let inside = matches!(of, In::Configurations | In::Configuration);
     let named = v.toks.get(i + 1).is_some_and(|n| n.is_p('.'));

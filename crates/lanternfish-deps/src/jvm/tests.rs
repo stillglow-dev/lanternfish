@@ -4594,6 +4594,7 @@ fn a_test_suite_with_a_framework_is_noted() {
     for s in [
         "dependencies { implementation 'g:a:1' }",
         "targets { all { testTask.configure { useJUnitPlatform(); shouldRunAfter(x) } } }",
+        "def d = 1; if (x) { }",
         "targets.configureEach { testTask { maxHeapSize = '1g' } }",
         "testType = 'x'",
         "sources { java { srcDir('x') } }",
@@ -4653,6 +4654,12 @@ fn a_method_of_a_configuration_that_is_not_known_is_noted() {
         "project.configurations.api { more(libs.left) }\n",
         "configurations { api { if (x) { more(libs.left) } } }\n",
         "configurations { api.more libs.left }\n",
+        "configurations?.api?.more(libs.left)\n",
+        "configurations.api!!.more(libs.left)\n",
+        "configurations.named('api').get().more(libs.left)\n",
+        "configurations.all { }.more(libs.left)\n",
+        "configurations.each[0].more(libs.left)\n",
+        "configurations['api'].all { }.more(libs.left)\n",
         "configurations.all { c -> c.more(libs.left) }\n",
     ] {
         assert!(noted("build.gradle", s, &[]), "{s}");
@@ -4663,6 +4670,7 @@ fn a_method_of_a_configuration_that_is_not_known_is_noted() {
         "configurations.all { resolutionStrategy.eachDependency { d -> d.useVersion('1') } }\n",
         "configurations.api { outgoing.artifact(jar) { builtBy(x) } }\n",
         "configurations.api.files.collect { it.name }.join(':')\n",
+        "def c = configurations['api']\nmore(libs.left)\n",
         "configurations.set([project.configurations.api])\n",
         "configurations.api { attributes { attribute(X, objects.named(Y, 'z')) } }\n",
         "configurations.matching { it.name == 'x' }.all { it.extendsFrom(y) }\n",
@@ -4773,6 +4781,15 @@ fn a_block_for_a_project_that_is_not_known_is_noted() {
     );
     let any = at("rootProject.subprojects { it.dependencies.add('api', x) }\n");
     assert_eq!(any, ["a", "build.gradle", "c", "svc"]);
+    for of in [
+        "project(path)",
+        "project(\":$n\")",
+        "project(':' + n)",
+        "findProject(n)",
+    ] {
+        let s = format!("{of}.dependencies.add('api', x)\n");
+        assert_eq!(at(&s), ["a", "build.gradle", "c", "svc"], "{s}");
+    }
     // Only read there.
     let read = "dependencies.add('api', x)\ndependsOn(project(':svc').tasks.jar)\n";
     assert_eq!(at(read), ["a"]);
