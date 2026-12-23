@@ -1,4 +1,5 @@
-# Two jobs, chosen by input and independent of each other:
+# Two jobs that test, chosen by schedule or input and independent of each
+# other:
 #   gate   the merge gate on GitHub's amd64 Linux runners (2026-12-11). It
 #          runs the same scripts/gate.sh as the local gate, so a pass here is
 #          the same verdict on a second machine and a second architecture.
@@ -8,8 +9,36 @@
 #          off by default.
 #
 # One full gate takes about 83 minutes, so nothing here runs on push or
-# pull_request. Triggers: a weekly schedule (Sunday 06:17 UTC), which runs
-# both, and manual runs (Actions tab, or):
+# pull_request. Triggers: two schedules, and manual runs.
+#   Sunday 06:17 UTC   the gate.
+#   every day, 03:13, 05:13, 09:13 and 21:13 UTC
+#                      the macOS tests, on main. GitHub often has no Mac
+#                      free, and then cancels a job that has not run a step,
+#                      so they are tried several times a day. Macs are
+#                      scarce: adjust the hours from experience, two hours
+#                      apart or more, so that one try is over before the
+#                      next. A short Linux job, macos-needed, first asks the
+#                      API what earlier runs found on this commit of main.
+#                      The newest result of each part counts:
+#                        a part failed       macos-needed fails, so the run
+#                                            is red; no Mac is asked for
+#                        every part passed   no Mac is asked for
+#                        else                all parts run
+#                      A failure stays until main moves or a manual run of
+#                      the same commit passes every part.
+#                      GitHub may drop a scheduled run when it is busy, and
+#                      stops the schedules of a public repository after 60
+#                      days without activity. Then there is no run and
+#                      nothing is red: look at the date of the last one.
+# What a job `macos (<part>)` found is in its steps, not in its colour or the
+# run's:
+#   no steps                  no Mac came; nothing was tested. The job
+#                             macos-summary then puts the warning "No Mac
+#                             came" on the run.
+#   step `tests` failed       a test failed, or hung for 75 minutes
+#   step `tests` cancelled    stopped by hand or by the job's own limit; a
+#                             Mac was there, and the tests have no result
+# Manual runs (Actions tab, or):
 #   gh workflow run ci.yml --ref <branch>                            the gate
 #   gh workflow run ci.yml --ref <branch> -f macos=true              both
 #   gh workflow run ci.yml --ref <branch> -f full=false -f macos=true  macOS
@@ -21,6 +50,7 @@ name: gate (amd64)
 on:
   schedule:
     - cron: "17 6 * * 0"
+    - cron: "13 3,5,9,21 * * *"
   workflow_dispatch:
     inputs:
       full:
@@ -36,14 +66,16 @@ permissions:
   contents: read
 
 concurrency:
-  # A second run of the same choice replaces the first. A run of the gate
-  # and a run of the macOS tests do not stop each other.
-  group: gate-${{ github.ref }}-full-${{ inputs.full }}-macos-${{ inputs.macos }}
-  cancel-in-progress: true
+  # A second manual run of the same choice replaces the first. A run of the
+  # gate and a run of the macOS tests do not stop each other. A scheduled run
+  # is not stopped: the next one of its schedule waits, and then sees what it
+  # found.
+  group: gate-${{ github.ref }}-full-${{ inputs.full }}-macos-${{ inputs.macos }}-${{ github.event.schedule }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 jobs:
   gate:
-    if: ${{ github.event_name == 'schedule' || inputs.full }}
+    if: ${{ (github.event_name == 'schedule' && github.event.schedule == '17 6 * * 0') || inputs.full }}
     runs-on: ubuntu-latest
     timeout-minutes: 110
     env:
@@ -103,8 +135,30 @@ jobs:
           retention-days: 3
           if-no-files-found: warn
 
+  # Whether a daily run needs the Macs; scripts/macos-results.sh has the rules.
+  macos-needed:
+    if: ${{ github.event_name == 'schedule' && github.event.schedule != '17 6 * * 0' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      run: ${{ steps.ask.outputs.run }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: did the macOS tests pass or fail on this commit of main already?
+        id: ask
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/macos-results.sh needed
+
   macos:
-    if: ${{ github.event_name == 'schedule' || inputs.macos }}
+    needs: macos-needed
+    # !cancelled(): a manual run skips macos-needed and still runs this.
+    if: ${{ !cancelled() && ((github.event_name == 'schedule' && needs.macos-needed.outputs.run == 'true') || inputs.macos) }}
     strategy:
       fail-fast: false
       matrix:
@@ -169,6 +223,10 @@ jobs:
       - name: git identity for tests that commit
         run: git config --global user.name ci && git config --global user.email ci@lanternfish.invalid
       - name: tests
+        # Less than the job's limit: a step that runs out of time has failed,
+        # and a job that does is cancelled, which is no result. 75 is an
+        # estimate: set it from the times of the first complete run.
+        timeout-minutes: 75
         run: |
           umask 022
           export LANTERNFISH_DATA="$RUNNER_TEMP/data" LF_MACOS_TESTS_LOGS="$RUNNER_TEMP/macos-tests"
@@ -181,3 +239,22 @@ jobs:
           path: ${{ runner.temp }}/macos-tests/
           retention-days: 3
           if-no-files-found: warn
+
+  # Says in words what each part found, and warns when no Mac came. The jobs
+  # above already make the run red when a test failed; this one never does.
+  macos-summary:
+    needs: macos
+    if: ${{ always() && needs.macos.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: what came of the macOS tests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/macos-results.sh summary
