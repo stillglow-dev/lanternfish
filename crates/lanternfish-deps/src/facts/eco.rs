@@ -441,10 +441,37 @@ fn lock_evidence(
     let ldir = dirname(&f.path);
     let lower = text.to_ascii_lowercase();
     let recorded = recorded_specs(basename(&f.path), text);
-    for ((de, mdir), names) in declared {
-        if *de != e || !under(mdir, ldir) {
-            continue;
+    let covered = || {
+        let all = declared.iter();
+        all.filter(|((de, mdir), _)| *de == e && under(mdir, ldir))
+    };
+    let spelled = |name: &str| -> Vec<String> {
+        match e {
+            Ecosystem::Cargo => vec![name.to_string(), name.replace('-', "_")],
+            Ecosystem::Pypi => vec![
+                name.to_string(),
+                name.replace('-', "_"),
+                name.replace('-', "."),
+            ],
+            _ => vec![name.to_ascii_lowercase()],
         }
+    };
+    let names: HashSet<&str> = covered()
+        .flat_map(|(_, names)| names.iter().map(String::as_str))
+        .collect();
+    // One module can declare thousands of names and the file be as long, so
+    // the text and what it records are gone through once for all of them.
+    let found = occurring(&lower, names.iter().flat_map(|n| spelled(n)).collect());
+    let descriptors = descriptors(&recorded, &names);
+    for ((_, mdir), names) in covered() {
+        let cargo_deps: Option<HashSet<String>> = cargo_names.get(mdir).and_then(|pkg| {
+            let deps = recorded.get(&("\0cargo_pkg".to_string(), pkg.clone()))?;
+            let deps = deps.split('\x1f');
+            Some(
+                deps.map(|d| crate::model::normalize_name(Ecosystem::Cargo, d))
+                    .collect(),
+            )
+        });
         let rel = if mdir == ldir {
             ".".to_string()
         } else if ldir.is_empty() {
@@ -456,15 +483,7 @@ fn lock_evidence(
             if out.len() > 200_000 {
                 return;
             }
-            let present = match e {
-                Ecosystem::Cargo => lower.contains(name) || lower.contains(&name.replace('-', "_")),
-                Ecosystem::Pypi => {
-                    lower.contains(name)
-                        || lower.contains(&name.replace('-', "_"))
-                        || lower.contains(&name.replace('-', "."))
-                }
-                _ => lower.contains(&name.to_ascii_lowercase()),
-            };
+            let present = spelled(name).iter().any(|n| found.contains(n));
             let importer_recorded = recorded
                 .contains_key(&("\0format".to_string(), String::new()))
                 .then(|| recorded.contains_key(&(rel.clone(), "\0importer".to_string())));
@@ -483,30 +502,114 @@ fn lock_evidence(
                 lock_override: recorded
                     .get(&("\0override".to_string(), name.clone()))
                     .cloned(),
-                self_version: self_versions(&recorded, &rel, name),
+                self_version: self_versions(&recorded, &descriptors, &rel, name),
                 listed: if recorded.contains_key(&("\0v1".to_string(), String::new())) {
                     // package-lock v1 covers its own directory only.
                     (rel == ".")
                         .then(|| recorded.contains_key(&("\0nm\0.".to_string(), name.clone())))
                 } else {
-                    cargo_names.get(mdir).and_then(|pkg| {
-                        let deps = recorded.get(&("\0cargo_pkg".to_string(), pkg.clone()))?;
-                        Some(
-                            deps.split('\x1f').any(|d| {
-                                crate::model::normalize_name(Ecosystem::Cargo, d) == *name
-                            }),
-                        )
-                    })
+                    cargo_deps.as_ref().map(|deps| deps.contains(name))
                 },
             });
         }
     }
 }
 
+/// Up to this many names are looked for one by one, which is faster.
+const FEW_NAMES: usize = 32;
+
+/// Which of these occur anywhere in a text. The time goes by the length of
+/// the text and that of the names, not by the product of the two: the names
+/// are put in one tree and the text is gone through once (Aho and Corasick).
+fn occurring(text: &str, names: HashSet<String>) -> HashSet<String> {
+    if names.len() <= FEW_NAMES {
+        return names.into_iter().filter(|n| text.contains(n)).collect();
+    }
+    const ROOT: usize = 0;
+    let names: Vec<String> = names.into_iter().collect();
+    // From a node and a byte to the next node.
+    let mut next: HashMap<(usize, u8), usize> = HashMap::new();
+    let mut ends: Vec<Option<usize>> = vec![None];
+    // Each node after the one above it.
+    let mut above: Vec<(usize, u8)> = vec![(ROOT, 0)];
+    // The names by number, where each is and what is left of it.
+    let all = names.iter().enumerate();
+    let mut level: Vec<(usize, usize, &[u8])> = all.map(|(i, n)| (i, ROOT, n.as_bytes())).collect();
+    while !level.is_empty() {
+        let mut deeper = Vec::new();
+        for (i, at, bytes) in level {
+            let Some((b, rest)) = bytes.split_first() else {
+                ends[at] = Some(i);
+                continue;
+            };
+            let node = *next.entry((at, *b)).or_insert_with(|| {
+                ends.push(None);
+                above.push((at, *b));
+                ends.len() - 1
+            });
+            deeper.push((i, node, rest));
+        }
+        level = deeper;
+    }
+    // Where to go on when the text does not: the longest end of what was
+    // matched that is the start of a name too.
+    let mut shorter = vec![ROOT; ends.len()];
+    let step = |shorter: &[usize], mut at: usize, b: u8| loop {
+        match next.get(&(at, b)) {
+            Some(to) => return *to,
+            None if at == ROOT => return ROOT,
+            None => at = shorter[at],
+        }
+    };
+    for node in 1..above.len() {
+        let (from, b) = above[node];
+        if from != ROOT {
+            shorter[node] = step(&shorter, shorter[from], b);
+        }
+    }
+    let mut seen = vec![false; ends.len()];
+    let mut at = ROOT;
+    seen[ROOT] = true;
+    for b in text.bytes() {
+        at = step(&shorter, at, b);
+        let mut end = at;
+        while !std::mem::replace(&mut seen[end], true) {
+            end = shorter[end];
+        }
+    }
+    let found = ends.iter().zip(&seen).filter(|(_, seen)| **seen);
+    let found = found.filter_map(|(end, _)| *end);
+    found.map(|i| names[i].clone()).collect()
+}
+
+/// Of each name the yarn descriptors: the specifier, and the version.
+type Descriptors<'r> = HashMap<&'r str, Vec<(&'r str, &'r str)>>;
+
+fn descriptors<'r>(
+    recorded: &'r HashMap<(String, String), String>,
+    names: &HashSet<&str>,
+) -> Descriptors<'r> {
+    let longest = names.iter().map(|n| n.len()).max().unwrap_or(0);
+    let mut out: Descriptors<'r> = HashMap::new();
+    for ((k1, k2), v) in recorded {
+        let Some(d) = k2.strip_prefix("\0v\0").filter(|_| k1 == "*") else {
+            continue;
+        };
+        let ends = d.match_indices('@').map(|(at, _)| at);
+        for at in ends.take_while(|at| *at <= longest) {
+            if names.contains(&d[..at]) {
+                out.entry(&d[..at]).or_default().push((&d[at + 1..], v));
+            }
+        }
+    }
+    out
+}
+
 /// What the lock itself resolves `name` to for the importer at `rel`
 /// (see [`LockEvidence::self_version`]).
 fn self_versions(
     recorded: &HashMap<(String, String), String>,
+    descriptors: &Descriptors<'_>,
     rel: &str,
     name: &str,
 ) -> Vec<(Option<String>, String)> {
@@ -530,13 +633,8 @@ fn self_versions(
         };
     }
     // yarn: every descriptor of the name.
-    let prefix = format!("\0v\0{name}@");
-    for ((k1, k2), v) in recorded {
-        if k1 == "*" {
-            if let Some(sp) = k2.strip_prefix(&prefix) {
-                out.push((Some(sp.to_string()), v.clone()));
-            }
-        }
+    for (sp, v) in descriptors.get(name).into_iter().flatten() {
+        out.push((Some(sp.to_string()), v.to_string()));
     }
     out.sort();
     out.truncate(16);
@@ -2463,5 +2561,67 @@ fn lock_only_fact(
             scope: None,
         }],
         notes: notes.into_iter().collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whether there are few names or many, each is found if it is anywhere in
+    /// the text: also at the end of another one, and with no break between.
+    #[test]
+    fn many_names_are_found_like_one() {
+        let text = "abcabd xaby_z\"aa-b\"\u{e9}\u{e8} bcab";
+        let mut names: HashSet<String> = [
+            "",
+            "q",
+            "abd",
+            "cabd",
+            "bcabd",
+            "abcabe",
+            "z\"aa",
+            "\u{e9}\u{e8}",
+            "\u{e8}\u{e9}",
+            "bcabd x",
+        ]
+        .map(str::to_string)
+        .into();
+        // Every text of up to three of these letters, most of them not there.
+        let letters = ["a", "b", "c", "d", "y"];
+        for a in letters {
+            for b in letters {
+                names.extend(letters.map(|c| format!("{a}{b}{c}")));
+                names.insert(format!("{a}{b}"));
+            }
+        }
+        assert!(names.len() > FEW_NAMES);
+        let want: HashSet<String> = names
+            .iter()
+            .filter(|n| text.contains(*n))
+            .cloned()
+            .collect();
+        assert!(want.len() > 15 && want.len() < names.len());
+        assert_eq!(occurring(text, names.clone()), want);
+        assert_eq!(occurring("", names), HashSet::from([String::new()]));
+        let few = HashSet::from(["abd".to_string(), "q".to_string()]);
+        assert_eq!(occurring(text, few), HashSet::from(["abd".to_string()]));
+    }
+
+    /// A yarn descriptor belongs to each declared name that ends before an `@`.
+    #[test]
+    fn descriptors_are_found_by_name() {
+        let recorded = [
+            ("*", "\0v\0@s/a@npm:b@1"),
+            ("*", "\0v\0c@2"),
+            (".", "\0v\0c@3"),
+            ("*", "c"),
+        ]
+        .map(|(k1, k2)| ((k1.to_string(), k2.to_string()), "9".to_string()));
+        let recorded = HashMap::from(recorded);
+        let of = descriptors(&recorded, &HashSet::from(["@s/a", "c", "s/a"]));
+        assert_eq!(of.len(), 2);
+        assert_eq!(of["@s/a"], [("npm:b@1", "9")]);
+        assert_eq!(of["c"], [("2", "9")]);
     }
 }
