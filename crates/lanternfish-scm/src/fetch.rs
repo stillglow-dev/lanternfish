@@ -148,6 +148,10 @@ pub struct FetcherConfig {
     /// (`"cleanup"`, `"write"` or `"cap"`) and the reason, scrubbed by
     /// [`scrub_git_stderr`]. `None`: not reported.
     pub on_commit_graph_failure: Option<RefFormatLog>,
+    /// Where a long wait for the end of a killed fetch is reported (operator
+    /// log only): called with the mirror directory (a hash path), the step
+    /// (`"fetch"`) and a fixed text. `None`: not reported.
+    pub on_slow_end: Option<RefFormatLog>,
 }
 
 /// R53: an operator-log sink for a mirror that could not be switched to
@@ -213,6 +217,7 @@ impl FetcherConfig {
             fsck: crate::fsck::FsckPolicy::default(),
             on_ref_format_failure: None,
             on_commit_graph_failure: None,
+            on_slow_end: None,
         }
     }
 }
@@ -1041,6 +1046,9 @@ impl HardenedFetcher {
         // `Err` may leave it running (a failed `try_wait`).
         let (res, end) = match res {
             Ok((outcome, ended)) => {
+                if let (Some(text), Some(log)) = (ended.slow(), &self.cfg.on_slow_end) {
+                    (log.0)(&m.dir, "fetch", &text);
+                }
                 // A fetch we killed at its refs left its ref locks: removed
                 // at once, while the lease is held, or the next run would
                 // take them for a live writer's. A git that exits by itself

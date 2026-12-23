@@ -58,6 +58,9 @@ fn a_killed_graph_write_is_cleaned_only_when_all_has_ended_under_the_lease() {
         let exits = name == "exits.git";
         let over = matches!(got, RefFetchOutcome::OverCap(_));
         assert_eq!(over, !exits, "{got:?}");
+        // A wait to the bound is in the reason, which the caller logs.
+        let helper = name == "outside.git";
+        assert_eq!(format!("{got:?}").contains("waited 5."), helper, "{got:?}");
         let graphs = dir.join("objects/info/commit-graphs");
         for left in ["commit-graph-chain.lock", "tmp_graph_Ab12Cd"] {
             let written = !exits || left.ends_with(".lock");

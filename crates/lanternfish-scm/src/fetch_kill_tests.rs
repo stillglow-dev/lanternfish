@@ -514,10 +514,20 @@ fn a_second_process_keeps_its_lock_on_the_same_ref() {
 }
 
 /// Something git started that does not end within the bound may still write:
-/// nothing is removed, and the next run waits, as it always did.
+/// nothing is removed, and the next run waits, as it always did. The
+/// operator's log gets one line about the wait, with no name in it.
 #[test]
 fn nothing_is_removed_while_something_git_started_lives() {
-    let x = Fix::new();
+    let mut x = Fix::new();
+    let logged = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let to = logged.clone();
+    x.f.cfg.on_slow_end = Some(super::RefFormatLog(std::sync::Arc::new(
+        move |dir: &Path, step: &str, text: &str| {
+            to.lock()
+                .unwrap()
+                .push((dir.to_path_buf(), step.to_owned(), text.to_owned()));
+        },
+    )));
     x.r.advance(MAIN);
     let l = x.f.lock(&x.m).unwrap();
     x.killed_over_cap(&[MAIN], Stop::OUTSIDE);
@@ -525,6 +535,13 @@ fn nothing_is_removed_while_something_git_started_lives() {
         x.stop.left(),
         ["objects/pack/tmp_idx_Hook01", "refs/heads/main.lock"]
     );
+    let logged = std::mem::take(&mut *logged.lock().unwrap());
+    let [(dir, step, text)] = &logged[..] else {
+        panic!("{logged:?}");
+    };
+    assert_eq!((dir, step.as_str()), (&x.m.dir, "fetch"));
+    assert!(text.starts_with("waited 5."), "{text}");
+    assert!(!text.contains("main"), "{text}");
     drop(l);
     assert_eq!(fresh_lock(&x.f, &x.m), "mirror has a fresh lock file");
 }

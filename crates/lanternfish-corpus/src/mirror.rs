@@ -659,13 +659,35 @@ pub enum GitEnd {
     NotEnded,
 }
 
-/// The end of one git process: how, and which.
+/// The end of one git process: how, which, and how long we waited for it.
 #[derive(Debug, Clone, Copy)]
 pub struct Ended {
     pub how: GitEnd,
     /// Its process id.
     pub pid: u32,
+    /// From our signal until it and all it started had ended, or until we
+    /// gave up ([`KILL_WAIT`]). Zero where we did not have to wait.
+    pub waited: Duration,
 }
+
+impl Ended {
+    /// A text for the operator's log when the wait was a long one. It names
+    /// no repository.
+    pub fn slow(&self) -> Option<String> {
+        let what = match self.how {
+            GitEnd::NotEnded => "something it started may still run, nothing was removed",
+            _ => "it and all it started have ended",
+        };
+        (self.waited >= SLOW_END).then(|| {
+            let s = self.waited.as_secs_f32();
+            format!("waited {s:.1} s for the end of git: {what}")
+        })
+    }
+}
+
+/// A wait for the end of git from here on is reported: it normally takes
+/// milliseconds.
+const SLOW_END: Duration = Duration::from_secs(1);
 
 /// A running git.
 struct Git {
@@ -733,13 +755,14 @@ impl Git {
     /// have to be given out again in the moment since the reaping.)
     fn end(mut self) -> Ended {
         use std::os::unix::process::ExitStatusExt;
-        let pid = self.child.id();
+        let (pid, start) = (self.child.id(), Instant::now());
         let Some(mut alive) = self.alive else {
             let _ = self.child.kill();
             let _ = self.child.wait();
             return Ended {
                 how: GitEnd::NotEnded,
                 pid,
+                waited: Duration::ZERO,
             };
         };
         // A pid of 0 or 1, or one outside pid_t, is never signalled.
@@ -766,6 +789,7 @@ impl Git {
         Ended {
             how: rx.recv_timeout(KILL_WAIT).unwrap_or(GitEnd::NotEnded),
             pid,
+            waited: start.elapsed(),
         }
     }
 }
@@ -790,6 +814,7 @@ fn watch_fetch(
                 let ended = Ended {
                     how: GitEnd::Exited,
                     pid: git.child.id(),
+                    waited: Duration::ZERO,
                 };
                 return Ok((Fetch::Done, ended));
             }
@@ -1363,6 +1388,13 @@ pub fn write_commit_graph(
             RefFetchOutcome::Failed(format!("{reason} {text}"))
         }
     };
+    // The caller logs the reason of a failed write.
+    let slow = end.slow().map_or_else(String::new, |s| s + "; ");
+    let outcome = match outcome {
+        RefFetchOutcome::OverCap(r) => RefFetchOutcome::OverCap(slow + &r),
+        RefFetchOutcome::Failed(r) => RefFetchOutcome::Failed(slow + &r),
+        done => done,
+    };
     if end.how != GitEnd::NotEnded && leased() {
         // A git that failed by itself removed its own lock: one that is here
         // is another's, whatever its age, and then nothing is removed.
@@ -1563,6 +1595,8 @@ mod tests {
         let ended = git.end();
         assert_eq!(ended.how, GitEnd::NotEnded);
         assert!(!there(pid), "git was not reaped");
+        let slow = ended.slow().unwrap();
+        assert!(slow.contains("may still run"), "{slow}");
     }
 
     /// Children that another thread starts while git is started do not get
@@ -1583,9 +1617,7 @@ mod tests {
             cmd.arg("60");
             let slow = (0..50).find_map(|_| {
                 let git = Git::lead(&cmd, Stdio::null(), Stdio::null()).unwrap();
-                let start = Instant::now();
-                git.end();
-                Some(start.elapsed()).filter(|t| *t >= Duration::from_secs(1))
+                git.end().slow()
             });
             done.store(true, std::sync::atomic::Ordering::Relaxed);
             (others.join().unwrap(), slow)
