@@ -36,6 +36,7 @@ cd "$tmp/repo"
 mkdir -p crates/lanternfish-daemon/src scripts
 printf '[workspace]\nresolver="2"\nmembers=["crates/*"]\n' > Cargo.toml
 printf '[package]\nname="lanternfish-daemon"\nversion="0.0.0"\nedition="2021"\n' > crates/lanternfish-daemon/Cargo.toml
+cp "$(dirname "$GATE")/../rust-toolchain.toml" .
 touch crates/lanternfish-daemon/src/lib.rs scripts/check-no-local-paths.sh scripts/third-party-licenses.py
 git add . && git commit -qm base
 git checkout -qb lane

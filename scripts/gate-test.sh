@@ -294,6 +294,8 @@ echo "not toml [" >>crates/lanternfish-daemon/Cargo.toml
 git add . && git commit -q -m noplan
 out="$(plan)"
 has "a plan that cannot be computed is a full run" "$out" "^gate: full: the plan could not be computed"
+has "... of every crate" "$out" "^  tests: --workspace$"
+has "... with lint" "$out" "^  lint: fmt and clippy$"
 full_files="$(bash "$GATE" --plan --full HEAD 2>&1 | grep '^  test files: ')"
 has "a planned full run lists the toy's test files" "$full_files" \
   "^  test files: eval/test_y.py ops/x/pilot-test.sh scripts/a-test.sh scripts/test-b-test.sh$"
@@ -320,6 +322,10 @@ for v in "" "soon a full pass"; do
   out="$(plan)"
   check "a record of the last full pass that holds '$v' is none" 0 $? "$out" "^gate: full: no full pass is recorded on this machine"
 done
+echo "$(($(date +%s) - 86400)) a day ago" >"$LF_GATE_DIR/last-full"
+has "a full pass of a day ago is too old for a scoped run" "$(plan)" "^gate: full: the last full pass is more than 24 hours old"
+echo "$(($(date +%s) - 86000)) less than a day ago" >"$LF_GATE_DIR/last-full"
+has "... and a younger one is not" "$(plan)" "^gate: scoped: "
 echo "$kept" >"$LF_GATE_DIR/last-full"
 git checkout -q -b samefiles main
 git commit -q --allow-empty -m empty
@@ -564,6 +570,35 @@ if cargo nextest --version >/dev/null 2>&1; then
   has "the pass leaves a whole record" "$(cat "$LF_GATE_DIR/proof/$MAIN" 2>&1)" "^end=1$"
   has "the record names its base" "$(cat "$LF_GATE_DIR/proof/$MAIN" 2>&1)" "^base=main$"
   has "the record names what ran" "$(cat "$LF_GATE_DIR/proof/$MAIN" 2>&1)" "^tests=--workspace$"
+
+  # A test that always fails, and one that fails at its first try, with a
+  # configuration that hides both: both fail, and the configuration is refused.
+  git checkout -q -b hidden main
+  mkdir .config crates/lanternfish-server/tests
+  cat >crates/lanternfish-server/tests/hidden.rs <<'RS'
+#[test]
+fn always() {
+    panic!();
+}
+#[test]
+fn once() {
+    assert_ne!(std::env::var("NEXTEST_ATTEMPT").as_deref(), Ok("1"));
+}
+RS
+  cat >.config/nextest.toml <<'TOML'
+[profile.default]
+default-filter = "not test(=always)"
+retries = 2
+[[profile.default.overrides]]
+filter = "test(=once)"
+retries = 3
+TOML
+  git add . && git commit -q -m hidden
+  run --full HEAD
+  check "tests that the commit's nextest configuration hides: GATE FAIL" 1 "$rc" "$out" "^GATE FAIL [0-9a-f]*: config test \["
+  has "... both ran, and both failed" "$out" "^  tests: 2 passed, 2 failed, 0 ignored"
+  has "... and the gate names what it refuses" "$out" "^  refused: .config/nextest.toml sets profile.default.default-filter:"
+  git checkout -q main
 
   cp "$LF_GATE_DIR/last-full" "$LF_GATE_DIR/last-full.kept"
   sleep 1

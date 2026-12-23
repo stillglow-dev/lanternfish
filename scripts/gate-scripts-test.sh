@@ -21,11 +21,11 @@ set -uo pipefail
 # The parts have nothing in common and mostly wait, so without an argument they
 # run side by side, each as a run of this script of its own (--part NAME), and
 # their output follows one after another.
-PARTS="proof limits stop deep"
+PARTS="proof limits stop deep faults config"
 PART=""
 case "${1:-} ${2:-}" in
   " ") ;;
-  "--part proof" | "--part limits" | "--part stop" | "--part deep") PART="$2" ;;
+  "--part proof" | "--part limits" | "--part stop" | "--part deep" | "--part faults" | "--part config") PART="$2" ;;
   *) echo "usage: gate-scripts-test.sh [--part ${PARTS// /|}]" >&2; exit 2 ;;
 esac
 GATE="$(cd "$(dirname "$0")" && pwd)/gate.sh"
@@ -104,6 +104,8 @@ git init -q -b main "$TMP/repo"
 cd "$TMP/repo" || exit 1
 mkdir -p scripts ops/x eval
 touch scripts/check-no-local-paths.sh scripts/third-party-licenses.py
+printf '[workspace]\nmembers = []\n' >Cargo.toml
+cp "$(dirname "$GATE")/../rust-toolchain.toml" . # the real one, so that no other is needed
 # The toys, in the listed order: eval/test_a.py, then ops/x/b-test.sh, then
 # scripts/c-test.sh, d-test.sh and e-test.sh. Each notes that it ran.
 cat >eval/test_a.py <<'PY'
@@ -225,7 +227,8 @@ SH
 sed 's/c: out/d: out/; s/echo c >>/echo d >>/' scripts/c-test.sh >scripts/d-test.sh
 sed 's/c: out/e: out/; s/echo c >>/: >"$REC\/e.started"; echo e >>/' scripts/c-test.sh >scripts/e-test.sh
 # A step's toy: a process with children of each kind, however deep.
-echo '[ "${DEEP_IN:-}" != paths ] || python3 -I "$TMP/deep.py"' >scripts/check-no-local-paths.sh
+echo '[ "$MODE" != tty ] || cat /dev/tty || exit
+[ "${DEEP_IN:-}" != paths ] || python3 -I "$TMP/deep.py"' >scripts/check-no-local-paths.sh
 git add . && git commit -q -m base
 export TMP
 cat >"$TMP/deep.py" <<'PY'
@@ -242,6 +245,7 @@ def stay(name):
     note(name)
     time.sleep(300)
     os._exit(0)
+print("deep: words of its own", flush=True)
 if sys.argv[1:]:
     stay(sys.argv[1])
 if os.fork() == 0:  # below the first process of the step
@@ -293,6 +297,10 @@ cargo() {
     "nextest --version") case "$MODE" in cargo* | imitate_cargo) false ;; esac && echo 'cargo-nextest 0.9.152' ;;
     "clippy --workspace")
       [ "${DEEP_IN:-}" != clippy ] || python3 -I "$TMP/deep.py"
+      [ "$MODE" != tty ] || { command cat /dev/tty; return; }
+      echo "clippy: words of its own"
+      [ -z "$(command cat)" ] || { echo "clippy: reads what the gate was given to read"; return 1; }
+      command env >"$REC/step.env"
       if [ "$MODE" = lowdisk ]; then
         : >"$REC/full"
         command sleep 300 &
@@ -384,6 +392,21 @@ wait() {
   [ "$MODE" != altered ] || SCRIPT_TESTS=scripts/c-test.sh
   builtin wait "$@"
 }
+# What each guard is told: the gate, the step, its limit and its grace.
+env() {
+  [ "${1:-} ${3:-}" != "python3 -c" ] || echo "${@:5:4}" >>"$REC/guards"
+  builtin exec env "$@"
+}
+# A signal while a step is being started.
+set() {
+  [ "$MODE $*" != "early +m" ] || kill -TERM $$
+  builtin set "$@"
+}
+# After clippy the file `go` cannot be written.
+cat() {
+  command cat "$@"
+  [ "$MODE ${1##*/}" != "nogo clippy.out" ] || mkdir "$STEPS/go"
+}
 # A verdict that cannot be stored whole.
 mv() { case "$MODE $1" in "nomv "*/verdict.*) return 1 ;; esac; command mv "$@"; }
 printf() {
@@ -402,6 +425,8 @@ sleep() {
 }
 gate="$1"
 shift
+# Left by a gate that had the same process id.
+[ "$MODE" != oldlow ] || : >"$LF_GATE_DIR/low-disk.$$"
 source "$gate" --full HEAD
 MOCK
 START=(env) # what starts the gate
@@ -532,7 +557,7 @@ part_proof() {
     GATE="$real"
   }
   left_out() { faulty "no step $1" "s/^\( *\)step $1 /\1: /" "$2"; }
-  for s in fmt clippy paths licences; do left_out "$s" "$s"; done
+  for s in fmt clippy paths licences config; do left_out "$s" "$s"; done
   left_out doctest "test-crates doctest"
   left_out test "test test-count test-crates"
   left_out script-tests "script-tests script-count"
@@ -895,6 +920,315 @@ part_deep() {
   truth "TERM to a gate whose guard was killed: it stops, and the step's own group is gone" \
     "$([ "$rc" = 130 ] && ! noted | grep -x -e "$(cat "$REC/child.pid")" -e "$(cat "$REC/hung.pid")" >/dev/null; echo $?)" "exit $rc, $out"
   for p in $(noted); do kill -KILL "$p"; done
+}
+
+part_faults() {
+  # ---- an older pass does not outlast a run that fails before its first step
+  local head
+  head="$(git rev-parse HEAD)"
+  gate pass
+  truth "(a pass is on record)" "$([ "$rc" = 0 ] && [ -s "$LF_GATE_DIR/results/$head" ] && [ -s "$LF_GATE_DIR/proof/$head" ]; echo $?)" "$out"
+  rm -rf "$LF_GATE_DIR/wt/.git" && echo broken >"$LF_GATE_DIR/wt/.git"
+  gate pass
+  truth "a worktree that is broken: GATE FAIL" "$([ "$rc" = 1 ] && grep -q '^GATE FAIL [0-9a-f]*: could not check the commit out' <<<"$out"; echo $?)" "$out"
+  truth "... and no older pass is on record" "$([ ! -e "$LF_GATE_DIR/results/$head" ] && [ ! -e "$LF_GATE_DIR/proof/$head" ]; echo $?)"
+  rm -rf "$LF_GATE_DIR/wt"
+
+  # ---- a step that reads the terminal
+  START=(python3 -I -c 'import os, pty, sys
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(sys.argv[1], sys.argv[1:])
+while True:
+    try:
+        data = os.read(fd, 4096)
+    except OSError:
+        break
+    if not data:
+        break
+    os.write(1, data.replace(b"\r", b""))
+sys.exit(os.WEXITSTATUS(os.waitpid(pid, 0)[1]))')
+  gate tty
+  START=(env)
+  truth "a step that reads /dev/tty fails, a function or a program, and the gate does not wait for it" \
+    "$([ "$rc" = 1 ] && grep -q '^GATE FAIL [0-9a-f]*: clippy paths \[' <<<"$out"; echo $?)" "exit $rc, $out"
+  rm -rf "$LF_GATE_DIR/lock"
+
+  # ---- what a step gets, and what it does not
+  START=(env GATE_RUN_MARK=:outer: NEXTEST_PROFILE=other NEXTEST_RETRIES=3 RUSTFLAGS=--cfg=x RUSTDOC=true
+    RUSTUP_TOOLCHAIN= CARGO_BUILD_TARGET=x CARGO_ALIAS_NEXTEST=version CARGO_TARGET_X_RUNNER=true CARGO_BUILD_JOBS=2)
+  gate pass
+  START=(env)
+  truth "the caller's settings for nextest, cargo, rustc and rustup do not reach a step" \
+    "$([ "$rc" = 0 ] && ! grep -E '^(NEXTEST_|RUSTFLAGS|RUSTDOC|RUSTUP_TOOLCHAIN|CARGO_BUILD_TARGET|CARGO_ALIAS|CARGO_TARGET_X)' "$REC/step.env" >/dev/null; echo $?)" "$out
+$(grep -E '^(NEXTEST|RUST|CARGO)' "$REC/step.env")"
+  truth "... but for what changes no test" "$(grep -qx CARGO_BUILD_JOBS=2 "$REC/step.env"; echo $?)"
+  truth "a step of a gate that is itself in a step has the marks of both" \
+    "$(grep -q '^GATE_RUN_MARK=:outer:.*:[0-9.]*:$' "$REC/step.env"; echo $?)" "$(grep GATE_RUN "$REC/step.env")"
+  truth "each step has 20 s to end after TERM" \
+    "$([ "$(wc -l <"$REC/guards")" -ge 6 ] && ! grep -v ' 0 20$' "$REC/guards"; echo $?)" "$(cat "$REC/guards")"
+  truth "nextest is told to leave no test out, to retry none, and to read no configuration of the user's" \
+    "$(grep -q -e '--user-config-file none --profile default --ignore-default-filter --retries 0 ' "$REC/nextest"; echo $?)" "$(cat "$REC/nextest")"
+  gate oldlow
+  truth "a mark of low disk that an older gate left is not this run's" "$([ "$rc" = 0 ]; echo $?)" "$out"
+
+  # ---- the start of a step
+  gate nogo
+  truth "a step whose file go cannot be written fails, and does not run" \
+    "$([ "$rc" = 1 ] && grep -q '^GATE FAIL [0-9a-f]*: test ' <<<"$out" && [ ! -e "$REC/nextest" ]; echo $?)" "$out"
+  gate early
+  truth "TERM while a step is being started stops the gate" \
+    "$([ "$rc" = 130 ] && [ ! -e "$REC/nextest" ] && [ ! -e "$LF_GATE_DIR/lock" ]; echo $?)" "exit $rc, $out"
+
+  # ---- a stopped gate keeps what the step had written
+  START=(env DEEP_IN=paths)
+  start_stop deep
+  START=(env)
+  kill -TERM "$GATE_PID"
+  wait_gate 40
+  local file
+  file="$(sed -n 's/^gate: .*, log \(.*\.log\)$/\1/p' "$TMP/out")"
+  truth "(the gate is stopped in its step paths)" "$([ "$rc" = 130 ]; echo $?)" "$out"
+  truth "... and its log has the output of the steps before, once" "$([ "$(grep -c '^clippy: words of its own$' "$file")" = 1 ]; echo $?)" "$(cat "$file")"
+  truth "... and that of the one that was stopped" "$(grep -q '^deep: words of its own$' "$file"; echo $?)" "$(cat "$file")"
+
+  # ---- the gate and its guard are killed: the runner of the files ends them
+  start_stop hang
+  local guard
+  guard="$(pgrep -P "$GATE_PID" -f 'signal, subprocess, sys, time')" # not the runner: that one reads its program
+  truth "(the guard is found)" "$([ "$(wc -w <<<"$guard")" -eq 1 ]; echo $?)" "$guard"
+  kill -KILL $guard "$GATE_PID"
+  wait_gate 30
+  # (The watcher of the disk sees that the gate is gone when it looks again.)
+  rm -f "$REC"/watcher.pid* "$REC"/sleeper.pid*
+  gone "KILL to the gate and its guard: the runner of the files ends them, though deaf to TERM" 10
+  rm -rf "$LF_GATE_DIR/lock"
+}
+
+part_config() {
+  # ---- what can leave tests out. The gate's check alone, in a workspace of
+  # two crates; no build runs. gate-test.sh has a real run with it.
+  sed -n '/^check_config() {$/,/^}$/p' "$GATE" >"$TMP/check"
+  truth "the check is where this test expects it" "$(grep -q '^PYCONFIG$' "$TMP/check"; echo $?)"
+  source "$TMP/check"
+  unset CARGO_BUILD_TARGET RUSTFLAGS
+  local root made="$TMP/made" v
+  root="$(cd "$(dirname "$GATE")/.." && pwd)"
+  git init -q "$made" && cd "$made" || exit 1
+  mkdir -p crates/a/src crates/a/tests crates/b/src/bin
+  printf '[workspace]\nresolver = "2"\nmembers = ["crates/a", "crates/b"]\n' >Cargo.toml
+  cp "$root/rust-toolchain.toml" .
+  for v in a b; do
+    printf '[package]\nname = "%s"\nversion = "0.0.0"\nedition = "2021"\n' "$v" >"crates/$v/Cargo.toml"
+    echo '#[test] fn t() {}' >"crates/$v/src/lib.rs"
+  done
+  echo 'fn main() {}' >crates/b/src/bin/tool.rs
+  echo '#[test] fn u() {}' >crates/a/tests/u.rs
+  mkdir crates/a/tests/common && echo '' >crates/a/tests/common/mod.rs
+  git add . && git commit -q -m base
+  # NAME, "passes" or "refused", a pattern of what is said ("" for nothing):
+  # what is there now is checked, and undone.
+  config() {
+    git add .
+    out="$(check_config 2>&1)" && rc=0 || rc=$?
+    truth "$1: $2${3:+, and said}" "$([ "$rc" = "$([ "$2" = passes ] && echo 0 || echo 1)" ] &&
+      if [ -n "$3" ]; then grep -q -- "$3" <<<"$out"; else ! grep -E '^  (refused|not run|may change|note)' <<<"$out"; fi >/dev/null; echo $?)" "exit $rc, $out"
+    git reset -q --hard && git clean -qfdx
+  }
+  config "nothing out of the way" passes ""
+  truth "... and it names the toolchain" "$(grep -q '^  toolchain: rustc [0-9]' <<<"$out"; echo $?)" "$out"
+
+  # nextest's configuration: the first line is the table, the rest goes below
+  next() { # NAME of the setting, the file's text
+    mkdir -p .config && printf '%b\n' "$2" >.config/nextest.toml
+    config "nextest: $1" refused "refused: .config/nextest.toml sets $1:"
+  }
+  next profile.default.default-filter '[profile.default]\ndefault-filter = "package(=a)"'
+  next profile.default.overrides.default-filter "[[profile.default.overrides]]\nplatform = 'cfg(unix)'\ndefault-filter = 'package(=a)'"
+  next profile.default.retries '[profile.default]\nretries = 2'
+  next profile.default.overrides.retries.count "[[profile.default.overrides]]\nfilter = 'all()'\nretries = { backoff = 'fixed', count = 2 }"
+  next profile.default.flaky-result '[profile.default]\nflaky-result = "pass"'
+  next profile.default.slow-timeout.on-timeout '[profile.default]\nslow-timeout = { period = "1s", terminate-after = 1, "on\\u002dtimeout" = "pass" }'
+  next profile.default.run-extra-args '[profile.default]\nrun-extra-args = ["--skip", "t"]'
+  next profile.default.scripts.run-wrapper "[[profile.default.scripts]]\nfilter = 'all()'\nrun-wrapper = 'x'"
+  next scripts.wrapper.x.command '[scripts.wrapper.x]\ncommand = "true"'
+  next experimental 'experimental = ["setup-scripts"]'
+  next profile.default.inherits '[profile.default]\ninherits = "ci"'
+  mkdir .cargo && echo 'experimental = ["wrapper-scripts"]' | tee .cargo/config.toml >"$TMP/toml"
+  mkdir .config && cp "$TMP/toml" .config/nextest.toml
+  config "nextest: a setting that cargo's configuration has too" refused "refused: .config/nextest.toml sets experimental:"
+  mkdir .config && echo '[profile.default' >.config/nextest.toml
+  config "nextest: a file that cannot be read" refused "is not known (see the log)"
+  mkdir .config && ln -s nowhere .config/nextest.toml
+  config "nextest: a link to nothing" refused "is not known (see the log)"
+  mkdir .config && cp "$root/.config/nextest.toml" .config/
+  config "nextest: the file of this repository" passes ""
+
+  # cargo's
+  cargo_conf() { # NAME, what happens, a pattern, the file's text
+    mkdir .cargo && printf '%b\n' "$4" >.cargo/config.toml
+    config "cargo: $1" "$2" "$3"
+  }
+  cargo_conf "an alias for nextest" refused "refused: .* alias.nextest:" '[alias]\nnextest = "version"'
+  cargo_conf "a runner" refused "refused: .* target.cfg(unix).runner:" "[target.'cfg(unix)']\nrunner = 'true'"
+  cargo_conf "another target" refused "refused: .* build.target:" '[build]\ntarget = "x"'
+  cargo_conf "flags for rustc" passes "note: .* build.rustflags$" '[build]\nrustflags = ["--cfg", "x"]'
+  cargo_conf "a program for rustdoc" passes "note: .* build.rustdoc$" '[build]\nrustdoc = "true"'
+  cargo_conf "the environment" passes "note: .* env.LANTERNFISH_X$" '[env]\nLANTERNFISH_X = "1"'
+  cargo_conf "a build profile" passes "note: .* profile.test.debug-assertions$" '[profile.test]\ndebug-assertions = false'
+  cargo_conf "what has no effect on a test" passes "" '[net]\nretry = 5\n[build]\njobs = 2\n[alias]\nb = "build"'
+
+  # the manifests'
+  printf '[lib]\ntest = false\ndoctest = false\n' >>crates/b/Cargo.toml
+  config "a library with test = false" passes "^  not run: crates/b/src/lib.rs: test = false in b$"
+  printf '[lib]\ndoctest = false\n' >>crates/b/Cargo.toml
+  config "a library with doctest = false" passes "^  not run: the doctests of crates/b/src/lib.rs"
+  printf '[[test]]\nname = "u"\nharness = false\n' >>crates/a/Cargo.toml
+  config "a test program with harness = false" passes "^  may change which tests run or count: crates/a/Cargo.toml: harness = false$"
+  printf 'description = "a harness"\n[dependencies]\nb-harness = { path = "../b", package = "b" }\n' >>crates/a/Cargo.toml
+  config "a crate that is called a harness" passes ""
+  printf '[[test]]\nname = "u"\nharness = false\n' | sed 's/harness/"h\\u0061rness"/' >>crates/a/Cargo.toml
+  config "harness = false in other words" passes '^  may change which tests run or count: crates/a/Cargo.toml: "h'
+  printf '[[test]]\nname = "u"\nrequired-features = ["f"]\n[features]\nf = []\n' >>crates/a/Cargo.toml
+  config "a test program that needs a feature" passes "^  not run without the features f: crates/a/tests/u.rs$"
+  sed 's/^edition/autotests = false\nedition/' crates/a/Cargo.toml >"$TMP/toml" && cp "$TMP/toml" crates/a/Cargo.toml
+  config "autotests = false" passes "^  not run: crates/a/tests/u.rs is no program of its crate$"
+  sed 's/^edition/autobins = false\nedition/' crates/b/Cargo.toml >"$TMP/toml" && cp "$TMP/toml" crates/b/Cargo.toml
+  config "autobins = false" passes "^  not run: crates/b/src/bin/tool.rs is no program of its crate$"
+  printf '[workspace]\nresolver = "2"\nmembers = ["crates/a"]\nexclude = ["crates/b"]\n' >Cargo.toml
+  config "a crate that the workspace excludes" passes "^  not run: crates/b/Cargo.toml is no member of the workspace$"
+  printf '[profile.test]\ndebug-assertions = false\n' >>Cargo.toml
+  config "tests built without debug assertions" passes ": Cargo.toml: debug-assertions = false$"
+  echo x >>Cargo.toml
+  config "a manifest that cannot be read" refused "is not known (see the log)"
+  printf '[package]\nname = "r"\nversion = "0.0.0"\nedition = "2021"\nworkspace = "crates"\n' >Cargo.toml
+  printf '[workspace]\nmembers = ["..", "a", "b"]\n' >crates/Cargo.toml && mkdir src && : >src/lib.rs
+  config "a workspace that is not the commit's" refused "refused: the workspace is that of "
+  export LANTERNFISH_FUZZ_CASES=1
+  config "a setting of the caller's for the tests" passes "note: the caller sets, for the tests, .*LANTERNFISH_FUZZ_CASES"
+  unset LANTERNFISH_FUZZ_CASES
+
+  # ---- and in this repository
+  cd "$root" || exit 1
+  out="$(check_config 2>&1)" && rc=0 || rc=$?
+  truth "nothing in this repository is refused" "$([ "$rc" = 0 ]; echo $?)" "$out"
+
+  # ---- the guard of a step, with a table of processes and a clock made here:
+  # what it takes for the step's, whom it signals, and when
+  # (Apart from the command that runs it: bash 3.2 reads the quotes in it there.)
+  cat >"$TMP/guard-test.py" <<'PY'
+import sys, types
+GATE, STEP, ME = 100, 200, 150
+text = open(sys.argv[1]).read().split("\nGUARD='\n", 1)[1].split("\n'\n", 1)[0]
+head, found, _ = text.partition("\nbegan = looked = ")
+assert found
+
+
+class World:  # the guard's names, before its main loop
+    def __init__(self, table, step_first=True):
+        self.now, self.sent, self.tables = 0.0, [], None
+        self.t = table
+        sys.argv = ["-c", str(GATE), str(STEP), "0", "20", "/none", ":m:"]
+        self.g = {}
+        exec(head, self.g)
+        real = self.g["os"]
+        self.g["os"] = types.SimpleNamespace(
+            getpid=lambda: ME, getppid=lambda: GATE, kill=self.kill, killpg=self.killpg,
+            getpgid=lambda p: self.t[p][2], path=real.path)
+        self.g["time"] = types.SimpleNamespace(monotonic=lambda: self.now, sleep=self.sleep)
+        self.g["table"] = self.table
+        self.deaf = set()
+
+    def table(self):
+        return dict(self.tables.pop(0) if self.tables else self.t)
+
+    def sleep(self, s):
+        self.now += s
+
+    def kill(self, p, sig):
+        self.sent.append((round(self.now, 1), p, int(sig)))
+        if int(sig) == 9 or p not in self.deaf:
+            self.t.pop(p, None)
+
+    def killpg(self, g, sig):
+        self.sent.append((round(self.now, 1), -g, int(sig)))
+        for p in [p for p in self.t if self.t[p][2] == g and p not in self.deaf]:
+            del self.t[p]
+
+
+def row(start, parent, group, marked=False):
+    return (start, parent, group, False, marked)
+
+
+BASE = {1: row("0", 0, 1), GATE: row("1", 1, GATE), ME: row("3", GATE, ME)}
+bad = 0
+
+
+def check(name, got, want):
+    global bad
+    if got != want:
+        bad += 1
+        print("%s: %r, wanted %r" % (name, got, want))
+
+
+def ids(procs):
+    return sorted(procs)
+
+
+w = World({**BASE, STEP: row("2", GATE, STEP), 201: row("4", STEP, STEP), 202: row("4", 1, 202, True), 900: row("4", 1, 900)})
+check("the step, its child and what has the mark", ids(w.g["look"](True)), [STEP, 201, 202])
+
+w = World({**BASE, GATE: row("1", 1, STEP, True), STEP: row("2", GATE, STEP)})
+check("the gate itself, though with the mark and in the group", ids(w.g["look"](True)), [STEP])
+
+w = World({**BASE, STEP: row("9", 1, STEP), 201: row("9", STEP, STEP)})
+check("the id of the step is another process's at the first look", ids(w.g["look"](True)), [])
+
+w = World({**BASE, STEP: row("2", GATE, STEP), 300: row("4", STEP, 300)})
+w.g["look"](True)
+w.t[300] = row("5", 1, 300)
+check("the id of one that has ended is another's", ids(w.g["look"]()), [STEP])
+w.g["end"](20)
+check("... which gets no signal", 300 in w.t, True)
+
+w = World({**BASE, STEP: row("2", GATE, STEP), 400: row("4", STEP, 400), 401: row("4", 400, 400)})
+w.g["look"](True)
+del w.t[400]
+check("a group outlives its leader", ids(w.g["look"]()), [STEP, 401])
+del w.t[401]
+w.t[400], w.t[402] = row("6", 1, 400), row("6", 400, 400)
+check("the id of a group is another's", ids(w.g["look"]()), [STEP])
+
+w = World({**BASE, STEP: row("2", GATE, STEP), 500: row("4", STEP, 500)})
+w.g["look"](True)
+del w.t[STEP]
+full = dict(w.t)
+full[501] = row("7", 1, 500)
+w.tables = [dict(BASE), full]
+check("one that hid from a look is found by the second", ids(w.g["left"]()), [500, 501])
+
+w = World({**BASE, STEP: row("2", GATE, STEP), 201: row("4", STEP, STEP), 300: row("4", STEP, 300)})
+w.g["look"](True)
+w.g["end"](20)
+check("the group first, then what is left", w.sent, [(0.0, -STEP, 15), (0.0, 300, 15)])
+
+w = World({**BASE, STEP: row("2", GATE, STEP)})
+w.deaf = {STEP}
+w.g["look"](True)
+w.g["end"](20)
+first, last = w.sent[0], w.sent[-1]
+check("a step deaf to TERM: one TERM", [s[1:] for s in w.sent], [(-STEP, 15), (STEP, 9)])
+check("... and after its 20 s one second more, not ten", 20.9 <= last[0] <= 21.3, True)
+
+w = World({**BASE, STEP: row("2", GATE, STEP), 300: row("4", STEP, 300)})
+w.deaf = {300}
+w.g["look"](True)
+w.g["end"](20)
+check("another that is deaf gets KILL after ten seconds", 9.9 <= w.sent[-1][0] <= 10.3, True)
+sys.exit(1 if bad else 0)
+PY
+  out="$(python3 -I "$TMP/guard-test.py" "$GATE" 2>&1)" && rc=0 || rc=1
+  truth "the guard takes only what is the step's own, and gives it its time" "$rc" "$out"
 }
 
 "part_$PART"

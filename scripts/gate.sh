@@ -37,10 +37,12 @@
 #
 # A pass needs proof: the plan is, by its seal, the one that was made; each
 # step that it demands ended well; tests ran, in a command that names every
-# planned crate; every planned script test file ran once; and the verdict is
-# stored. What cannot be read never counts as nothing to do, and what a test
-# prints never counts as the gate's own words: each step writes to a file of
-# its own, which the log gets when the step has ended.
+# planned crate; every planned script test file ran once; no configuration of
+# nextest or cargo hides a test (check_config, which also names what the
+# manifests leave out on purpose); and the verdict is stored. What cannot be
+# read never counts as nothing to do, and what a test prints never counts as
+# the gate's own words: each step writes to a file of its own, which the log
+# gets when the step has ended.
 #
 # Tests run in parallel under cargo-nextest (D65), with the groups of
 # .config/nextest.toml for the tests that must run alone, and the doctests
@@ -150,6 +152,7 @@ FORCE_FULL=0
 PLAN_ONLY=0
 STALE_OK=0
 NEXTEST_PIN=0.9.152
+NEXTEST_ALL="--user-config-file none --profile default --ignore-default-filter"
 LOCK="$GATE_DIR/lock"
 WT="$GATE_DIR/wt"
 
@@ -157,6 +160,18 @@ for d in /opt/homebrew/opt/rustup/bin "$HOME/.cargo/bin" /opt/homebrew/bin; do
   [ -d "$d" ] && PATH="$d:$PATH"
 done
 export PATH
+
+# What the caller's environment sets for cargo, rustc, rustup and nextest does
+# not reach the run: another profile, retries, a runner, flags or a toolchain
+# could leave tests out or change what a failure is. Kept: where these tools
+# live, how they reach the network, and what changes no test.
+for v in $(env | sed -E -n 's/^((__CARGO|CARGO|RUST|NEXTEST)[A-Za-z0-9_]*)=.*/\1/p'); do
+  case "$v" in
+    CARGO_HOME | CARGO_HTTP_* | CARGO_NET_* | CARGO_REGISTR* | CARGO_BUILD_JOBS | CARGO_TARGET_*_LINKER) ;;
+    RUSTUP_HOME | RUSTUP_DIST_* | RUSTUP_UPDATE_ROOT | RUST_BACKTRACE) ;;
+    *) unset "$v" ;;
+  esac
+done
 
 # Free space on the gate's volume, in whole GB (10^9 bytes, as D52 counts).
 free_gb() {
@@ -584,7 +599,7 @@ compute_plan() {
   DUE="$DUE test test-count test-crates"
   [ "$RUNNER" != nextest ] || DUE="$DUE doctest"
   [ -z "$SCRIPT_TESTS" ] || DUE="$DUE script-tests script-count"
-  DUE="$DUE paths licences"
+  DUE="$DUE paths licences config"
   # Nothing after this changes what the steps go by.
   readonly LINT TEST_ARGS SCRIPT_TESTS SLOW_FILTER SLOW_NAMES SLOW_SAY RUNNER RECHECK_OF DUE
   echo "== plan: $TIER | lint=$LINT | tests: $TEST_ARGS | files: ${SCRIPT_TESTS:-none}" >>"$LOG"
@@ -873,7 +888,14 @@ run() { # SECONDS it may take (0: any), SECONDS it has to end after TERM, COMMAN
   trap 'stopped=1' INT TERM HUP
   # Under -m a background job gets a process group of its own.
   set -m
-  GATE_RUN_MARK="${GATE_RUN_MARK:-}$MARK" "$@" </dev/null &
+  # With TTIN and TTOU ignored, one that reads the terminal gets an error; else
+  # it would be stopped, and the gate would wait for it for ever.
+  {
+    trap '' TTIN TTOU
+    export GATE_RUN_MARK="${GATE_RUN_MARK:-}$MARK"
+    [ "$(type -t "$1")" != file ] || builtin exec "$@"
+    "$@"
+  } </dev/null &
   STEP_PID=$!
   # env: always the program, and a child of this shell.
   env python3 -I -c "$GUARD" $$ "$STEP_PID" "$limit" "$grace" "$STEPS" "$MARK" </dev/null >>"$LOG" 2>&1 &
@@ -1016,6 +1038,13 @@ if [ "$STALE_OK" -eq 0 ]; then
   fi
 fi
 
+# From here on this run has the last word on the commit: however it ends, an
+# older pass of the same commit does not stand in for it.
+rm -f "$GATE_DIR/results/$SHA" "$GATE_DIR/proof/$SHA" 2>/dev/null || {
+  echo "GATE BLOCKED $SHORT: disk: the older verdict in $GATE_DIR/results could not be removed, so a new one could not be stored" >&2
+  exit 74
+}
+
 # ---- the commit, in the gate's own worktree
 if [ -e "$WT/.git" ]; then
   git -C "$WT" checkout -q --detach -f "$SHA" && git -C "$WT" clean -qfdx
@@ -1030,9 +1059,7 @@ cd "$WT" || exit 1
 
 export CARGO_TARGET_DIR="$GATE_DIR/target"
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
-# The caller's settings do not reach the test run: no retries, no other
-# profile, no colour codes in the log the counts are read from.
-for v in $(env | sed -n 's/^\(NEXTEST_[A-Z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+# No colour codes in the log the counts are read from.
 export CARGO_TERM_COLOR=never NO_COLOR=1
 export LANTERNFISH_DATA="${LANTERNFISH_DATA:-$HOME/lanternfish-data}"
 export LANTERNFISH_MIN_FREE_GB="${LANTERNFISH_MIN_FREE_GB:-2}"
@@ -1220,6 +1247,146 @@ sys.exit(1 if failed or not files else 0)
 PYSCRIPTS
 }
 
+# What a file of the commit, or the caller's own cargo configuration, can do to
+# leave tests out or to hide a failure, without a word from cargo or nextest. A
+# setting that could do so unseen is refused; what the workspace leaves out on
+# purpose is said, and so are settings that change how the tests are built. The
+# two kinds of configuration are read by cargo itself, so that no way of writing
+# a key gets past. (`default-members` and the like: the test commands name every
+# crate. The environment: see the head of the script.)
+check_config() {
+  python3 -I - <<'PYCONFIG'
+import json, os, re, subprocess, sys
+
+failed = False
+
+
+def refuse(what):
+    global failed
+    failed = True
+    print("  refused: " + what)
+
+
+def leave(why):  # what cannot be read is no pass
+    refuse(why)
+    sys.exit(1)
+
+
+def out(*cmd, **env):
+    try:
+        return subprocess.run(cmd, check=True, stdout=subprocess.PIPE,
+                              env=dict(os.environ, **env)).stdout.decode()
+    except (OSError, subprocess.CalledProcessError):
+        leave("`%s` failed, so what it would show is not known (see the log)" % " ".join(cmd))
+
+
+def settings(*more):  # `cargo config` is not stable yet
+    return json.loads(out("cargo", "-Zunstable-options", *more, "config", "get", "--format", "json",
+                          RUSTC_BOOTSTRAP="1"))
+
+
+def leaves(value, path=()):  # the path of each setting, without the places in lists
+    if isinstance(value, dict) and value:
+        for k, v in value.items():
+            yield from leaves(v, path + (k,))
+    elif isinstance(value, list) and any(isinstance(v, dict) for v in value):
+        for v in value:
+            yield from leaves(v, path)
+    else:
+        yield path
+
+
+print("  toolchain: " + out("rustc", "--version").strip())
+
+# ---- cargo's configuration files: the commit's, the user's, and any between
+QUIET = {"net", "http", "registry", "registries", "source", "credential-alias", "term",
+         "cargo-new", "future-incompat-report", "cache", "install", "doc", "alias"}
+conf = settings()
+for path in sorted(set(leaves(conf))):
+    name = "cargo's configuration sets " + ".".join(path)
+    if path[:1] == ("alias",) and path[1:2] in (("nextest",), ("clippy",), ("fmt",)):
+        refuse(name + ": the gate's own command would be another")
+    elif path[:2] == ("build", "target") or "runner" in path[1:]:
+        refuse(name + ": the tests would not run, or not as built for this machine")
+    elif path and path[0] not in QUIET and path[-1] not in ("linker", "ar") and path[:2] not in (
+            ("build", "jobs"), ("build", "target-dir"), ("build", "build-dir"), ("build", "incremental")):
+        print("  note: " + name)
+
+# ---- nextest's: only settings known to leave every test in the run, and its
+# failure a failure. Any other is refused: say it here first.
+SLOW = {("slow-timeout",), ("slow-timeout", "period"), ("slow-timeout", "terminate-after"),
+        ("slow-timeout", "grace-period")}
+TESTS = SLOW | {("threads-required",)}
+KNOWN = TESTS | {("fail-fast",), ("test-threads",)} | {
+    ("overrides",) + k for k in TESTS | {("filter",), ("platform",), ("test-group",), ("priority",)}}
+FILE = ".config/nextest.toml"
+if os.path.lexists(FILE):
+    # Read as if it were cargo's, and so together with that. The tables that
+    # only cargo knows mean nothing to nextest.
+    both = settings("--config", FILE)
+    for k in QUIET | {"build", "env", "host", "target", "unstable", "patch", "paths", "resolver"}:
+        both.pop(k, None)
+    for path in sorted(set(leaves(both))):
+        if path[:1] == ("test-groups",) and path[2:] == ("max-threads",):
+            continue
+        if path[:1] == ("profile",) and (path[1:2] != ("default",) or path[2:] in KNOWN):
+            continue  # another profile is not the one that the gate runs
+        refuse("%s sets %s: not known to leave every test in the run (check_config in scripts/gate.sh)"
+               % (FILE, ".".join(path)))
+
+# ---- what the manifests leave out
+meta = json.loads(out("cargo", "metadata", "--no-deps", "--format-version", "1"))
+here = os.path.realpath(".")
+if os.path.realpath(meta["workspace_root"]) != here:
+    refuse("the workspace is that of %s, not of the commit" % meta["workspace_root"])
+
+
+def rel(path):
+    return os.path.relpath(os.path.realpath(path), here)
+
+
+members, sources = {"Cargo.toml"}, set()
+for p in sorted(meta["packages"], key=lambda p: p["name"]):
+    members.add(rel(p["manifest_path"]))
+    for t in p["targets"]:
+        src, kinds = rel(t["src_path"]), set(t["kind"])
+        sources.add(src)
+        if kinds & {"example", "bench", "custom-build"}:
+            continue
+        if not t["test"]:
+            print("  not run: %s: test = false in %s" % (src, p["name"]))
+        if t.get("required-features"):
+            print("  not run without the features %s: %s" % (", ".join(t["required-features"]), src))
+        if kinds & {"lib", "rlib", "proc-macro"} and not t["doctest"]:
+            print("  not run: the doctests of %s: doctest = false" % src)
+PROGRAM = re.compile(r"(tests/[^/]+|tests/[^/]+/main|src/(lib|main)|src/bin/[^/]+|src/bin/[^/]+/main)\.rs")
+CHOICE = re.compile(r"""(^|[\s{,."'])(harness|debug-assertions)["']?\s*=|\\[uU]""")
+crates = {os.path.dirname(m) for m in members}
+for f in sorted(filter(None, out("git", "ls-files", "-z").split("\0"))):
+    if os.path.basename(f) == "Cargo.toml":
+        if f not in members:
+            print("  not run: %s is no member of the workspace" % f)
+        else:
+            with open(f, encoding="utf-8") as text:
+                for line in text:
+                    if not line.lstrip().startswith("#") and CHOICE.search(line):
+                        print("  may change which tests run or count: %s: %s" % (f, line.strip()))
+    elif f not in sources and any(
+            f.startswith(c + "/" if c else "") and PROGRAM.fullmatch(f[len(c) + 1 if c else 0:]) for c in crates):
+        print("  not run: %s is no program of its crate" % f)
+
+# ---- what the caller tells the tests themselves
+told = [v for v in sorted(os.environ) if v.startswith("LANTERNFISH_") and v[12:] not in (
+    "DATA", "MIN_FREE_GB", "GIT", "RG", "GREP")]
+if told:
+    print("  note: the caller sets, for the tests, " + ", ".join(told))
+sys.exit(1 if failed else 0)
+PYCONFIG
+}
+
+step config check_config
+grep '^  ' "$STEPS/config.out" 2>/dev/null
+
 CLIPPY_OK=1
 if [ "$LINT" = 1 ] || [ "$LINT" = fmt ]; then
   step fmt cargo fmt --all --check
@@ -1229,8 +1396,9 @@ if [ "$LINT" = 1 ]; then
 fi
 if [ -n "$TEST_ARGS" ]; then
   # Whatever the commit's configuration says: of a test that passed nothing is
-  # shown, and of one that failed before the Summary.
-  SAY="--success-output never --failure-output immediate"
+  # shown, and of one that failed before the Summary; no test is left out, and
+  # one that failed once has failed. The user's configuration is not read.
+  SAY="--success-output never --failure-output immediate $NEXTEST_ALL --retries 0"
   if [ "$CLIPPY_OK" -eq 1 ] && [ "$RUNNER" = nextest ]; then
     # shellcheck disable=SC2086
     if [ -n "$SLOW_FILTER" ]; then
@@ -1269,7 +1437,7 @@ if [ -n "$SLOW_SAY" ] && [ -n "$SLOW_FILTER" ] && [ -n "$TEST_ARGS" ] &&
   if [ ! -e "$LOW" ] && grep -q -E '^ +Summary \[' "$STEPS/test.out"; then
     echo "== deferred: cargo nextest list $TEST_ARGS -E $SLOW_FILTER" >>"$LOG"
     # shellcheck disable=SC2086
-    run "$LIST_S" 10 cargo nextest list $TEST_ARGS --message-format oneline -E "$SLOW_FILTER" >"$STEPS/deferred" 2>>"$LOG"
+    run "$LIST_S" 10 cargo nextest list $TEST_ARGS $NEXTEST_ALL --message-format oneline -E "$SLOW_FILTER" >"$STEPS/deferred" 2>>"$LOG"
     lrc=$?
     [ "$lrc" -eq 0 ] || echo "== deferred: exit $lrc (stopped after $LIST_S s, or failed)" >>"$LOG"
     if [ -e "$STEPS/late" ]; then
@@ -1418,10 +1586,9 @@ else
   VERDICT="GATE PASS $SHORT [$TIER]"
 fi
 
-# A verdict that is not stored whole is no pass, and an older one of the same
-# commit does not stand in for it. What a later run relies on comes after it.
+# A verdict that is not stored whole is no pass. What a later run relies on
+# comes after it.
 VERDICT="$VERDICT ($(date '+%Y-%m-%d %H:%M'), log $LOG)"
-rm -f "$GATE_DIR/results/$SHA" "$GATE_DIR/proof/$SHA"
 if ! { printf '%s\n' "$VERDICT" >"$GATE_DIR/verdict.$$"; } 2>/dev/null ||
   [ "$(cat "$GATE_DIR/verdict.$$" 2>/dev/null)" != "$VERDICT" ] ||
   ! mv "$GATE_DIR/verdict.$$" "$GATE_DIR/results/$SHA" ||

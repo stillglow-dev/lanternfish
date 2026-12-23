@@ -28,13 +28,28 @@ crate; and every planned script test file must have run exactly once. Anything
 else is `GATE FAIL` with the reason. The counts come from the output of the
 step in question alone, so what a test prints is never read as the gate's or
 nextest's own words. A pass whose verdict cannot be stored, as on a full disk,
-is `GATE BLOCKED`.
+is `GATE BLOCKED`. A run that has begun removes the older verdict of its
+commit, so a pass never outlasts a later run that failed or was stopped.
+
+No file can take tests out of the run unseen. The step `config` refuses a
+setting in `.config/nextest.toml` that it does not know to be harmless (a
+default filter, retries, a timeout that passes, wrapper scripts, ...), and a
+runner, another target or an alias in cargo's configuration. The gate's output
+names what it allows: flags and profiles in cargo's configuration, `test =
+false`, `doctest = false` and `harness = false`, test files that are no target,
+targets that need a feature, crates outside the workspace, and the toolchain.
+The caller's variables for cargo, rustc, rustup and nextest do not reach the
+run, but for those that change no test. To allow another setting, add it to
+`check_config` in the script.
 
 Each step writes to a file of its own, which the log names and gets when the
-step has ended. When a step ends, or the gate is stopped, all that the step
-started is ended too, at any depth: TERM first, KILL after ten seconds.
-Nothing else gets a signal. A program that a test starts to outlive the gate
-therefore does not.
+step has ended. A step cannot read the terminal. When a step ends, or the gate
+is stopped, what the step started is ended too, at any depth: TERM first, KILL
+after ten seconds. Nothing else gets a signal. The gate knows a process of the
+step by its process group, by a mark in its environment or by its parents, and
+looks every two seconds. One that sheds all three between two looks, as a
+daemon started with `env -i setsid` can, is not found and goes on running: a
+test that starts such a program must end it itself.
 
 Five things make it faster:
 
