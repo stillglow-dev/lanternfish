@@ -437,6 +437,24 @@ impl HostSync {
                 );
             },
         )));
+        // A killed fetch whose processes took long to end: the run waited for
+        // them (the mirror is named by its hash path).
+        let host_id = h.id.clone();
+        fcfg.on_slow_end = Some(lanternfish_scm::fetch::RefFormatLog(Arc::new(
+            move |dir: &Path, step: &str, error: &str| {
+                log::event(
+                    LogLevel::Warn,
+                    "sync",
+                    "mirror_git_slow_to_end",
+                    &[
+                        ("host", serde_json::Value::from(host_id.clone())),
+                        ("dir", serde_json::Value::from(dir.display().to_string())),
+                        ("step", serde_json::Value::from(step)),
+                        ("error", serde_json::Value::from(error)),
+                    ],
+                );
+            },
+        )));
         let links = crate::identity::desired_links(cfg, &crate::identity::NoResolver)?
             .into_iter()
             .filter(|l| l.host == id)
