@@ -1448,3 +1448,52 @@ fn below_a_file_that_was_not_given_nothing_is_compared() {
 }
 
 const NOT_COMPARED_STATE: StartsState = super::NOT_COMPARED;
+
+/// Whatever the number of steps there are, a stale lockfile is never read,
+/// and one that agrees is read once they are enough. Each part of the search
+/// takes its steps: a glob, a folder that is named, and a folder above.
+#[test]
+fn too_few_steps_never_make_a_lockfile_read() {
+    let root = r#"{"workspaces":["p/*","q/x"],"dependencies":{"lib":"file:lib"}}"#;
+    let x = r#"{"name":"x","dependencies":{"a":"1"}}"#;
+    let lock = v3(&[
+        r#""":{"workspaces":["p/*","q/x"],"dependencies":{"lib":"file:lib"}}"#,
+        r#""node_modules/a":{"version":"1.2.0"}"#,
+        r#""node_modules/x":{"resolved":"q/x","link":true}"#,
+        r#""q/x":{"dependencies":{"a":"1"}}"#,
+        r#""node_modules/y":{"resolved":"p/y","link":true}"#,
+        r#""p/y":{"dependencies":{"a":"1"}}"#,
+        r#""node_modules/lib":{"resolved":"lib","link":true}"#,
+        r#""lib":{"dependencies":{"a":"1"}}"#,
+    ]);
+    let state = |lib: &str, steps: usize| {
+        crate::globs::MOST.set(steps);
+        crate::globs::STEPS.set(0);
+        let got = join(&[
+            ("package.json", root),
+            ("package-lock.json", &lock),
+            ("q/x/package.json", x),
+            ("p/y/package.json", &x.replace("\"x\"", "\"y\"")),
+            ("lib/package.json", lib),
+        ]);
+        crate::globs::MOST.set(usize::MAX);
+        let states = ["q/x/package.json", "p/y/package.json"].map(|m| got.state(m));
+        (states, crate::globs::STEPS.get())
+    };
+    let good = r#"{"dependencies":{"a":"1"}}"#;
+    let (states, all) = state(good, usize::MAX);
+    assert_eq!(states, ["read", "read"]);
+    // Each dependency of a folder counts for each lockfile that leads to it.
+    let two = r#"{"dependencies":{"a":"1","b":"1"}}"#;
+    assert_eq!(state(two, usize::MAX).1, all + 16);
+    // A stale one, with the same number of steps.
+    let stale = r#"{"dependencies":{"b":"1"}}"#;
+    for most in 0..=all {
+        let (states, _) = state(stale, most);
+        assert!(!states.contains(&"read".to_string()), "{most}: {states:?}");
+        let (states, _) = state(good, most);
+        let partial = !states.iter().all(|s| s == "read");
+        assert!(most < all || !partial, "{most}: {states:?}");
+    }
+    assert!(state(good, 3).0.iter().all(|s| s != "read"));
+}

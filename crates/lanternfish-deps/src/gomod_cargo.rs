@@ -1241,9 +1241,8 @@ mod cargo {
         folders: Folders<'f>,
         /// The manifest in each folder, if it was read.
         man_in: Vec<Option<usize>>,
-        /// The places in `folders` that have no package and no workspace:
-        /// the manifest could not be read, or it has neither.
-        empty: Vec<usize>,
+        /// The places in `folders` whose manifest could not be read.
+        unread: Vec<usize>,
         /// The manifests that were read, by folder.
         by_dir: HashMap<&'f str, usize>,
         /// The folder of each manifest.
@@ -1303,8 +1302,8 @@ mod cargo {
             };
             Layout {
                 pointers: mans.iter().map(pointer).collect(),
-                empty: (0..folders.len())
-                    .filter(|at| man_in[*at].is_none_or(|i| mans[i].module.is_none()))
+                unread: (0..folders.len())
+                    .filter(|at| man_in[*at].is_none())
                     .collect(),
                 by_dir,
                 sets,
@@ -2023,13 +2022,12 @@ mod cargo {
                 }
             }
             // A manifest that is there and could not be read.
-            let from = layout.empty.partition_point(|at| *at < below.start);
-            for &at in layout.empty[from..]
+            let from = layout.unread.partition_point(|at| *at < below.start);
+            for &at in layout.unread[from..]
                 .iter()
                 .take_while(|at| **at < below.end)
             {
-                let is_covered = layout.man_in[at].is_some_and(|i| covered_set.contains(&i));
-                if !is_covered && named(at)? {
+                if !set.excludes(at) && named(at)? {
                     return Ok(None);
                 }
             }
@@ -2072,9 +2070,7 @@ mod cargo {
                         let from = mans[from].dir;
                         work.spend((from.len() + path.len()) / 16)?;
                         let dir = join_rel(from, path);
-                        let dir = dir
-                            .as_deref()
-                            .filter(|dir| is_in(base, dir) && *dir != base);
+                        let dir = dir.as_deref().filter(|dir| is_in(base, dir));
                         if dir.is_some_and(|dir| !set.excludes_path(from_folder(base, dir))) {
                             return Ok(None);
                         }

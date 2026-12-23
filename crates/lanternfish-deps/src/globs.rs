@@ -12,6 +12,8 @@ use std::collections::{HashMap, HashSet};
 thread_local! {
     /// The steps taken so far, those of every [`Work`] together.
     pub(crate) static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// No [`Work`] has more steps than these.
+    pub(crate) static MOST: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
 }
 
 /// Most steps that finding the members of all workspaces of one snapshot may
@@ -31,6 +33,8 @@ pub(crate) struct UsedUp;
 
 impl Work {
     pub(crate) fn new(steps: usize) -> Self {
+        #[cfg(test)]
+        let steps = steps.min(MOST.get());
         Work { left: steps }
     }
 

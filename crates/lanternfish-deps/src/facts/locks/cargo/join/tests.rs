@@ -2097,6 +2097,38 @@ fn a_patch_in_the_configuration_is_not_compared() {
 
 // ------------------------------------------------- members and their steps
 
+/// A glob can name a folder whose manifest is not one: it was not read, or it
+/// has no package.
+#[test]
+fn a_glob_that_names_a_folder_without_a_package_leaves_the_members_open() {
+    let with = |fields: &str, path: &str, text: &str| {
+        let a = registry("a 1.2.0");
+        let lock = lock(&[(&a, &[]), ("m 0.1.0", &["a"])]);
+        let ws = format!("[workspace]\nmembers = [\"*\"]\n{fields}");
+        let m = format!("[package]\nname = \"m\"\nversion = \"0.1.0\"\n{NEEDS_A}\n");
+        let files = [
+            ("w/Cargo.toml", &ws[..]),
+            ("w/Cargo.lock", &lock),
+            ("w/m/Cargo.toml", &m),
+            (path, text),
+        ];
+        join(&files).state("w/m/Cargo.toml")
+    };
+    let of = |path: &str, text: &str| with("", path, text);
+    for text in ["[package\n", "[profile.release]\n"] {
+        // Cargo passes over one that is left out.
+        assert_eq!(with("exclude = [\"z\"]", "w/z/Cargo.toml", text), "read");
+        // The first and the last of the folders below the workspace.
+        assert_eq!(of("w/a/Cargo.toml", text), NOT_COMPARED, "{text}");
+        assert_eq!(of("w/z/Cargo.toml", text), NOT_COMPARED, "{text}");
+        assert_eq!(of("w/z/z/Cargo.toml", text), "read", "{text}");
+        // Beside it, before and after.
+        assert_eq!(of("a/Cargo.toml", text), "read", "{text}");
+        assert_eq!(of("xyz/Cargo.toml", text), "read", "{text}");
+        assert_eq!(of("w-z/Cargo.toml", text), "read", "{text}");
+    }
+}
+
 #[test]
 fn each_inherited_name_takes_a_step() {
     let of = |names: usize| {
@@ -2118,4 +2150,140 @@ fn each_inherited_name_takes_a_step() {
     let one = 1 + 1 + 24;
     assert_eq!(of(101) - of(100), one);
     assert_eq!(of(400) - of(100), 300 * one);
+}
+
+/// The same for the members of a workspace, by their names and by a glob.
+#[test]
+fn each_member_takes_its_steps() {
+    let of = |members: &str, n: usize| {
+        let packages = (0..n).map(|i| {
+            let text = format!("[package]\nname = \"p{i:03}\"\nversion = \"0.1.0\"\n");
+            (format!("m/p{i:03}/Cargo.toml"), text)
+        });
+        let names: String = (0..n).map(|i| format!("\"m/p{i:03}\", ")).collect();
+        let members = members.replace("NAMES", &names);
+        let mut files = vec![
+            (
+                "Cargo.toml".to_string(),
+                format!("[workspace]\nmembers = [{members}]\n"),
+            ),
+            ("Cargo.lock".into(), lock(&[])),
+        ];
+        files.extend(packages);
+        steps(&files)
+    };
+    // The folder above, the member itself, and what it takes to compare it.
+    let each = 1 + 1 + 24;
+    // Its name in the list.
+    assert_eq!(of("NAMES", 60) - of("NAMES", 50), 10 * (each + 1));
+    // The glob, its two parts, and the letters of the second.
+    let glob = of("\"m/*\"", 60) - of("\"m/*\"", 50);
+    assert_eq!(glob, 10 * (each + 3 + 5));
+}
+
+/// Whatever the number of steps there are, a stale lockfile is never read,
+/// and one that agrees is read once they are enough.
+#[test]
+fn too_few_steps_never_make_a_lockfile_read() {
+    let a = registry("a 1.2.0");
+    let text = lock(&[
+        ("app 0.1.0", &["a", "dev", "lib"]),
+        (&a, &[]),
+        ("dev 0.1.0", &["a"]),
+        ("lib 0.1.0", &["a"]),
+    ]);
+    let package = |name: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n");
+    let needs = "[dependencies]\na.workspace = true\n";
+    let ws = "[workspace]\nmembers = [\"m/*\", \"m/dev\"]\nexclude = [\"lib\"]\n\
+              [workspace.dependencies]\na = \"1\"\nlib = { path = \"lib\" }\n";
+    let app = format!(
+        "{}{needs}lib.workspace = true\n[dev-dependencies]\ndev = {{ path = \"../dev\" }}\n",
+        package("app")
+    );
+    let files = |stale: &str| {
+        let more = |of: &str| {
+            if of == stale {
+                "[build-dependencies]\nb = \"1\"\n"
+            } else {
+                ""
+            }
+        };
+        vec![
+            ("Cargo.toml".to_string(), ws.to_string()),
+            ("Cargo.lock".into(), text.clone()),
+            ("m/app/Cargo.toml".into(), app.clone() + more("app")),
+            (
+                "m/dev/Cargo.toml".into(),
+                package("dev") + needs + more("dev"),
+            ),
+            (
+                "lib/Cargo.toml".into(),
+                package("lib") + "[dependencies]\na = \"1\"\n" + more("lib"),
+            ),
+        ]
+    };
+    let state = |files: &[(String, String)], steps: usize| {
+        let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (&p[..], &t[..])).collect();
+        crate::globs::MOST.set(steps);
+        let got = join(&files);
+        crate::globs::MOST.set(usize::MAX);
+        ["m/app/Cargo.toml", "m/dev/Cargo.toml"].map(|m| got.state(m))
+    };
+    // Each of the packages has one folder above it with a manifest, and that
+    // step has no part in the cap.
+    let all = steps(&files("")) - 3;
+    assert!((100..1000).contains(&all), "{all}");
+    for most in 0..=all {
+        let want = if most == all { "read" } else { NOT_COMPARED };
+        assert_eq!(state(&files(""), most), [want, want], "{most} of {all}");
+        for stale in ["app", "dev", "lib"] {
+            let got = state(&files(stale), most);
+            assert!(!got.contains(&"read".to_string()), "{stale}, {most}");
+        }
+    }
+}
+
+/// A path that leads out of the workspace, to a folder that is not there,
+/// leads to no member.
+#[test]
+fn a_folder_that_is_gone_outside_the_workspace_leaves_no_member_open() {
+    let of = |path: &str| {
+        let m = format!(
+            "[package]\nname = \"m\"\nversion = \"0.1.0\"\n\
+             [dependencies]\ngone = {{ path = \"{path}\" }}\n"
+        );
+        let files = [
+            ("w/Cargo.toml", "[workspace]\nmembers = [\"m\"]\n"),
+            ("w/Cargo.lock", &lock(&[("m 0.1.0", &[])])[..]),
+            ("w/m/Cargo.toml", &m),
+            ("w/n/Cargo.toml", "[package]\nname = \"n\"\n"),
+        ];
+        join(&files).lockfile("w/n/Cargo.toml").to_string()
+    };
+    assert_eq!(of("../../gone"), "none");
+    assert_eq!(of("../gone"), "w/Cargo.lock");
+}
+
+/// Many features can turn on a crate that has many declarations, each of
+/// which is looked at each time.
+#[test]
+fn a_feature_takes_a_step_for_each_declaration_it_turns_on() {
+    let of = |features: usize, declarations: usize| {
+        let mut text = app("");
+        for i in 0..declarations {
+            text += &format!(
+                "[target.t{i}.dependencies]\na = {{ version = \"1\", optional = true }}\n"
+            );
+        }
+        text += "[features]\n";
+        for i in 0..features {
+            text += &format!("f{i} = [\"dep:a\"]\n");
+        }
+        steps(&[
+            ("Cargo.toml".into(), text),
+            ("Cargo.lock".into(), lock(&[("app 0.1.0", &[])])),
+        ])
+    };
+    let more = |declarations| of(11, declarations) - of(10, declarations);
+    assert_eq!(more(50) - more(40), 10);
 }
