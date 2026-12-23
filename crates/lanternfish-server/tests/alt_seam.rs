@@ -405,3 +405,64 @@ fn the_neutrality_check_catches_engine_names() {
         &json!({"query": "zoekt rg", "syntax": "zoekt"}),
     );
 }
+
+/// [`NativeAsBackend`]'s rows, and a budget shortfall over the scope.
+#[derive(Debug)]
+struct CutBackend(NativeAsBackend);
+
+impl SearchBackend for CutBackend {
+    fn name(&self) -> &'static str {
+        "cut-test"
+    }
+
+    fn served_refs(&self) -> Vec<(String, String, String)> {
+        self.0.served_refs()
+    }
+
+    fn identity_config(&self) -> serde_json::Map<String, serde_json::Value> {
+        serde_json::Map::new()
+    }
+
+    fn find(
+        &self,
+        ctx: &Ctx,
+        prog: &Program,
+        scope: &Scope,
+        opts: &RunOpts,
+        deadline: Duration,
+    ) -> Result<Found, ToolError> {
+        let mut found = self.0.find(ctx, prog, scope, opts, deadline)?;
+        found.shortfall.push(Shortfall {
+            kind: ShortfallKind::Budget,
+            rf: None,
+            count: None,
+        });
+        Ok(found)
+    }
+
+    fn explain(
+        &self,
+        ctx: &Ctx,
+        prog: &Program,
+        scope: &Scope,
+        deadline: Duration,
+    ) -> Result<BackendPlan, ToolError> {
+        self.0.explain(ctx, prog, scope, deadline)
+    }
+}
+
+/// A backend's budget shortfall does not hide that `k` cut its rows.
+#[test]
+fn a_backend_budget_cut_does_not_hide_the_k_cut() {
+    let f = fixture();
+    let native = NativeAsBackend {
+        native: alt::native_core(&f.snap),
+    };
+    let (c, _) = alt_core(&f.snap, alt::alt(Arc::new(CutBackend(native))));
+    for (k, also) in [(json!(1), Some(json!(["k_limit"]))), (json!(null), None)] {
+        let v = call(&c, "search_code", &json!({"query": "package", "k": k}));
+        let t = &v["ok"]["truncation_reason"];
+        assert_eq!(t["kind"], "budget", "{v}");
+        assert_eq!(t.get("also"), also.as_ref(), "{v}");
+    }
+}

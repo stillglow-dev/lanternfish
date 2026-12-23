@@ -679,13 +679,13 @@ pub fn glob(
         ))
     });
     let mut truncation = None;
-    if rows.len() > k {
+    let k_cut = rows.len() > k;
+    if k_cut {
         rows.truncate(k);
-        truncation = Some(TruncationReason {
-            also: Vec::new(),
-            kind: Truncation::KLimit,
-            hint: Some("more paths matched: raise k, or narrow the pattern".into()),
-        });
+        truncation = Some(TruncationReason::new(
+            Truncation::KLimit,
+            "more paths matched: raise k, or narrow the pattern",
+        ));
     }
     let b = ctx.budgets();
     let mut used = 0usize;
@@ -699,7 +699,14 @@ pub fn glob(
     }
     if keep < rows.len() {
         rows.truncate(keep);
-        truncation = cut_reason("response size cap: lower k or narrow the pattern");
+        // With both cuts no other `k` shows more. A frozen arm keeps its
+        // hint, as it keeps naming one cut.
+        let hint = if k_cut && ctx.names_every_cut() {
+            "response size cap: narrow the pattern"
+        } else {
+            "response size cap: lower k or narrow the pattern"
+        };
+        truncation = cut_reason(hint).map(|t| t.and(Truncation::KLimit, k_cut));
     }
     let complete = truncation.is_none() && !short;
     let absent = rows.is_empty();
