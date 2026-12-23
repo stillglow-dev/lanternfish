@@ -23,7 +23,7 @@
 //! **Visibility.** As in [`super::indirect`]: only snapshots the caller
 //! sees are looked up, and only notes the file itself decides count.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -186,11 +186,20 @@ pub fn unnamed(conn: &Connection, queries: &[Query<'_>], vis: &Visible) -> Resul
 ///
 /// With each POM comes the coordinate of its parent as the POM writes it,
 /// which the caller can read there.
-pub fn parents(conn: &Connection, queries: &[Query<'_>], vis: &Visible) -> Result<UnreadManifests> {
+///
+/// Second, the POMs whose parent is in a snapshot `vis` sees and hands down
+/// dependencies: these have a row for the parent only.
+pub fn parents(
+    conn: &Connection,
+    queries: &[Query<'_>],
+    vis: &Visible,
+) -> Result<(UnreadManifests, UnreadManifests)> {
+    // By path: the parent as it is written, and what is seen of it.
+    type Found = BTreeMap<String, (String, Parent)>;
     // By snapshot, which the scan below knows by its number.
-    let mut about: Vec<(i64, BTreeMap<String, String>)> = Vec::new();
+    let mut about: Vec<(i64, Found)> = Vec::new();
     // Many POMs have the same parent, and many repositories may publish it.
-    let mut known: HashMap<String, bool> = HashMap::new();
+    let mut known: HashMap<String, Parent> = HashMap::new();
     // The parser notes the line of a `<parent>` that leaves the snapshot.
     // Its own children repeat the note, at a line of their own file that is
     // no such row.
@@ -202,10 +211,6 @@ pub fn parents(conn: &Connection, queries: &[Query<'_>], vis: &Visible) -> Resul
             AND EXISTS (SELECT 1 FROM diagnostic g
                          WHERE g.snapshot_id = d.snapshot_id AND g.code = 'external-parent'
                            AND g.path = d.path AND g.line = d.line)",
-    )?;
-    let mut publishers = conn.prepare_cached(
-        "SELECT s.repo_id, s.ref_name FROM publication p JOIN snapshot s ON s.id = p.snapshot_id
-          WHERE p.ecosystem = 'maven' AND p.name = ?1",
     )?;
     let mut found = scan(conn, queries, vis, declares, |sid, queries| {
         let mut out = BTreeSet::new();
@@ -225,33 +230,25 @@ pub fn parents(conn: &Connection, queries: &[Query<'_>], vis: &Visible) -> Resul
             let seen = match known.get(&name) {
                 Some(k) => *k,
                 None => {
-                    let mut seen = false;
-                    let mut at = publishers.query(params![name])?;
-                    while let Some(p) = at.next()? {
-                        crate::work::step(1);
-                        let (repo, rf): (String, String) = (p.get(0)?, p.get(1)?);
-                        if vis.sees_ref(&repo, &rf) {
-                            seen = true;
-                            break;
-                        }
-                    }
+                    let seen = parent(conn, &name, vis)?;
                     known.insert(name.clone(), seen);
                     seen
                 }
             };
-            if !seen {
+            if seen != Parent::Plain {
                 let mut parent = raw.unwrap_or(name);
                 if let Some(v) = version {
                     parent.push(':');
                     parent.push_str(&v);
                 }
-                written.insert(path.clone(), parent);
+                written.insert(path.clone(), (parent, seen));
                 out.insert(path);
             }
         }
         about.push((sid, written));
         Ok(out)
     })?;
+    let mut inherited = UnreadManifests::default();
     let mut snapshot =
         conn.prepare_cached("SELECT repo_id, ref_name FROM snapshot WHERE id = ?1")?;
     for (sid, paths) in about {
@@ -260,14 +257,110 @@ pub fn parents(conn: &Connection, queries: &[Query<'_>], vis: &Visible) -> Resul
         }
         let (repo, rf): (String, String) =
             snapshot.query_row(params![sid], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        for (path, parent) in paths {
+        for (path, (parent, seen)) in paths {
             let key = (repo.clone(), rf.clone(), path);
-            if found.files.contains_key(&key) {
+            let Some(e) = found.files.get(&key).copied() else {
+                continue;
+            };
+            if seen == Parent::Hands {
+                found.files.remove(&key);
+                inherited.files.insert(key.clone(), e);
+                inherited.about.insert(key, parent);
+            } else {
                 found.about.insert(key, parent);
             }
         }
     }
-    Ok(found)
+    Ok((found, inherited))
+}
+
+/// What a caller can see of the parent of a POM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Parent {
+    /// No snapshot the caller sees publishes it, or one above it.
+    Unseen,
+    /// It declares dependencies, or one above it does.
+    Hands,
+    /// Neither.
+    Plain,
+}
+
+/// Most parents that are followed from one POM. A chain that is longer
+/// counts as one that hands down dependencies.
+const MAX_PARENTS: usize = 64;
+
+/// Follow the parent `name`, and those above it, over the snapshots that
+/// `vis` sees. Only their own rows are looked at.
+fn parent(conn: &Connection, name: &str, vis: &Visible) -> Result<Parent> {
+    let mut publishers = conn.prepare_cached(
+        "SELECT s.repo_id, s.ref_name, p.module_id FROM publication p
+           JOIN snapshot s ON s.id = p.snapshot_id
+          WHERE p.ecosystem = 'maven' AND p.name = ?1",
+    )?;
+    let mut declares = conn.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM dependency
+                         WHERE module_id = ?1 AND scope NOT IN ('import', 'build-plugin')
+                           AND source != 'locked')",
+    )?;
+    // The parent in the same snapshot, or the name of one that is not.
+    let mut above = conn.prepare_cached(
+        "SELECT d.res_kind = 'internal-resolved', d.res_module_id, d.name FROM dependency d
+          WHERE d.module_id = ?1 AND d.scope = 'import'
+            AND (d.res_kind = 'internal-resolved'
+                 OR EXISTS (SELECT 1 FROM diagnostic g
+                             WHERE g.snapshot_id = d.snapshot_id AND g.code = 'external-parent'
+                               AND g.path = d.path AND g.line = d.line))",
+    )?;
+    let mut names = vec![name.to_string()];
+    let mut modules: Vec<i64> = Vec::new();
+    let mut done: (HashSet<String>, HashSet<i64>) = Default::default();
+    loop {
+        crate::work::step(1);
+        if done.0.len() + done.1.len() > MAX_PARENTS {
+            return Ok(Parent::Hands);
+        }
+        if let Some(m) = modules.pop() {
+            if !done.1.insert(m) {
+                continue;
+            }
+            if declares.query_row(params![m], |r| r.get(0))? {
+                return Ok(Parent::Hands);
+            }
+            let rows = above.query_map(params![m], |r| {
+                Ok((r.get::<_, bool>(0)?, r.get(1)?, r.get::<_, String>(2)?))
+            })?;
+            for r in rows {
+                match r? {
+                    (true, Some(m), _) => modules.push(m),
+                    (_, _, name) => names.push(name),
+                }
+            }
+            continue;
+        }
+        let Some(name) = names.pop() else {
+            return Ok(Parent::Plain);
+        };
+        if done.0.contains(&name) {
+            continue;
+        }
+        let mut seen = false;
+        let mut at = publishers.query(params![name])?;
+        while let Some(p) = at.next()? {
+            crate::work::step(1);
+            let (repo, rf): (String, String) = (p.get(0)?, p.get(1)?);
+            if vis.sees_ref(&repo, &rf) {
+                seen = true;
+                // One more than are followed.
+                if modules.len() <= MAX_PARENTS {
+                    modules.push(p.get(2)?);
+                }
+            }
+        }
+        if !seen {
+            return Ok(Parent::Unseen);
+        }
+        done.0.insert(name);
+    }
 }
 
 /// The files of `(repo, ref_name)` with a declaration that has a row and no

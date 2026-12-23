@@ -1837,6 +1837,105 @@ fn a_claim_over_an_older_graph_is_not_settled() {
     assert_eq!(verdict, "unverifiable", "{a}");
 }
 
+/// What a POM inherits from a parent in another repository has a row there
+/// only, also when it is a parent of the parent that declares it. A parent
+/// that hands nothing down is nothing to disclose, and one above it that the
+/// caller cannot see counts as one that is nowhere.
+#[test]
+fn inherited_dependencies_are_disclosed() {
+    const HANDS: &str = "<dependencies><dependency><groupId>org.ex</groupId><artifactId>left</artifactId><version>1</version></dependency></dependencies>";
+    const TOOL: &str = "<build><plugins><plugin><groupId>org.ex</groupId><artifactId>tool</artifactId></plugin></plugins></build>";
+    let dir = fixture_dir();
+    let pom = |name: &str, parent: &str, body: &str| {
+        let parent = match parent {
+            "" => "<groupId>org.up</groupId><version>1</version>".to_string(),
+            p => format!(
+                "<parent><groupId>org.up</groupId><artifactId>{p}</artifactId><version>1</version><relativePath/></parent>"
+            ),
+        };
+        format!(
+            "<project>{parent}<artifactId>{name}</artifactId><packaging>pom</packaging>{body}</project>"
+        )
+    };
+    let b = build(
+        &dir,
+        vec![
+            repo_with(&dir, "w/child", &pom("child", "hands", "")),
+            repo_with(&dir, "w/grandchild", &pom("grandchild", "between", "")),
+            repo_with(&dir, "w/plain", &pom("plain", "bare", "")),
+            repo_with(&dir, "z/hands", &pom("hands", "", HANDS)),
+            repo_with(&dir, "z/between", &pom("between", "hands", "")),
+            repo_with(&dir, "z/bare", &pom("bare", "", TOOL)),
+        ],
+    );
+    let said = |rules: &[&str], repo: &str| {
+        let core = core_on(&b, &b.graph, rules, Arm::Deps);
+        let a = ask(&core, "lf_deps_dependencies", json!({"repo": repo}));
+        (reasons(&a), a)
+    };
+    let all = &["w/*", "z/*"][..];
+    for (repo, parent) in [
+        ("w/child", "org.up:hands:1"),
+        ("w/grandchild", "org.up:between:1"),
+    ] {
+        let (r, a) = said(all, repo);
+        assert_eq!(r, ["inherited_not_listed"], "{a}");
+        let h = hint(&a, "inherited_not_listed").unwrap();
+        assert!(
+            h.ends_with(&format!(": {repo}@main:pom.xml ({parent})")),
+            "{h}"
+        );
+        // Who sees no parent gets the answer of one that is nowhere.
+        let (r, a) = said(&[repo], repo);
+        assert_eq!(r, ["parent_not_read"], "{a}");
+    }
+    let (r, a) = said(all, "w/plain");
+    assert!(r.is_empty(), "{a}");
+    // Only the one between is seen: what is above it is not known.
+    let (r, a) = said(&["w/grandchild", "z/between"], "w/grandchild");
+    assert_eq!(r, ["parent_not_read"], "{a}");
+    assert!(!a.to_string().contains("hands"), "{a}");
+}
+
+/// A chain of parents is followed up to a length; a longer one counts as one
+/// that hands something down.
+#[test]
+fn a_long_chain_of_parents_is_disclosed() {
+    let dir = fixture_dir();
+    let up = |n: usize| -> Vec<(String, String)> {
+        (0..n)
+            .map(|i| {
+                let parent = match i + 1 == n {
+                    true => "<groupId>org.up</groupId><version>1</version>".to_string(),
+                    false => format!(
+                        "<parent><groupId>org.up</groupId><artifactId>m{}</artifactId><version>1</version><relativePath>../m{}</relativePath></parent>",
+                        i + 1, i + 1
+                    ),
+                };
+                (
+                    format!("m{i}/pom.xml"),
+                    format!("<project>{parent}<artifactId>m{i}</artifactId><packaging>pom</packaging></project>"),
+                )
+            })
+            .collect()
+    };
+    let child = "<project><parent><groupId>org.up</groupId><artifactId>m0</artifactId><version>1</version><relativePath/></parent><artifactId>app</artifactId></project>";
+    for (n, want) in [(10, &[][..]), (70, &["inherited_not_listed"])] {
+        let files = up(n);
+        let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (&**p, &**t)).collect();
+        let id = format!("z/up{n}");
+        let sub = dir.join(n.to_string());
+        std::fs::create_dir_all(&sub).unwrap();
+        let b = build(
+            &sub,
+            vec![repo_with(&sub, "w/app", child), repo(&sub, &id, &files)],
+        );
+        let core = core_on(&b, &b.graph, &["*/*"], Arm::Deps);
+        let a = ask(&core, "lf_deps_dependencies", json!({"repo": "w/app"}));
+        assert_eq!(reasons(&a), want, "{n}: {a}");
+    }
+}
+
 /// The parent is named as the POM writes it, with what settles the answer;
 /// and nothing tells a parent that a hidden repository has from one that is
 /// nowhere.
