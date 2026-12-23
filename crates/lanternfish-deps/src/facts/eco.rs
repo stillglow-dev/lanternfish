@@ -22,8 +22,8 @@ use super::{
     Candidate, CheckKind, Cite, Combine, Fact, Hop, ModuleFacts, Role, Slot, Source, SourceKind,
     ValueKind,
 };
-use crate::model::{DepSource, Dependency, Ecosystem, Module, Resolution, SnapshotId};
-use crate::parser::{FileKind, ParseOutput, SourceFile};
+use crate::model::{DepSource, Dependency, Diagnostic, Ecosystem, Module, Resolution, SnapshotId};
+use crate::parser::{FileKind, NeverIndexContent, ParseOutput, SourceFile};
 use crate::version::{Relation, Version, parse_range};
 
 /// The ecosystems this pass covers.
@@ -235,13 +235,16 @@ pub fn wants(path: &str) -> bool {
 }
 
 /// Files the facts pass reads that no parser selects: every `go.sum`
-/// (regular blobs within the lockfile cap, at most 256 per snapshot).
+/// (regular blobs within the lockfile cap, at most 256 per snapshot). One
+/// that `never` matches is left out, with a diagnostic.
 pub fn extra_paths(
     entries: &[lanternfish_core::TreeEntry],
     limits: &crate::parser::Limits,
-) -> Vec<(String, String)> {
+    never: &NeverIndexContent,
+) -> (Vec<(String, String)>, Vec<Diagnostic>) {
     use lanternfish_core::EntryMode;
-    entries
+    let mut excluded = Vec::new();
+    let paths = entries
         .iter()
         .filter(|e| matches!(e.mode, EntryMode::Regular | EntryMode::Executable))
         .filter(|e| {
@@ -253,8 +256,16 @@ pub fn extra_paths(
             (basename(p) == "go.sum" && !p.split('/').any(|s| s == "vendor"))
                 .then(|| (p.to_string(), e.oid.clone()))
         })
+        .filter(|(p, oid)| {
+            let out = never.matches(p);
+            if out {
+                excluded.push(NeverIndexContent::note(p, oid));
+            }
+            !out
+        })
         .take(256)
-        .collect()
+        .collect();
+    (paths, excluded)
 }
 
 /// Lockfiles present in the tree that are never parsed (presence only;
@@ -430,10 +441,37 @@ fn lock_evidence(
     let ldir = dirname(&f.path);
     let lower = text.to_ascii_lowercase();
     let recorded = recorded_specs(basename(&f.path), text);
-    for ((de, mdir), names) in declared {
-        if *de != e || !under(mdir, ldir) {
-            continue;
+    let covered = || {
+        let all = declared.iter();
+        all.filter(|((de, mdir), _)| *de == e && under(mdir, ldir))
+    };
+    let spelled = |name: &str| -> Vec<String> {
+        match e {
+            Ecosystem::Cargo => vec![name.to_string(), name.replace('-', "_")],
+            Ecosystem::Pypi => vec![
+                name.to_string(),
+                name.replace('-', "_"),
+                name.replace('-', "."),
+            ],
+            _ => vec![name.to_ascii_lowercase()],
         }
+    };
+    let names: HashSet<&str> = covered()
+        .flat_map(|(_, names)| names.iter().map(String::as_str))
+        .collect();
+    // One module can declare thousands of names and the file be as long, so
+    // the text and what it records are gone through once for all of them.
+    let found = occurring(&lower, names.iter().flat_map(|n| spelled(n)).collect());
+    let descriptors = descriptors(&recorded, &names);
+    for ((_, mdir), names) in covered() {
+        let cargo_deps: Option<HashSet<String>> = cargo_names.get(mdir).and_then(|pkg| {
+            let deps = recorded.get(&("\0cargo_pkg".to_string(), pkg.clone()))?;
+            let deps = deps.split('\x1f');
+            Some(
+                deps.map(|d| crate::model::normalize_name(Ecosystem::Cargo, d))
+                    .collect(),
+            )
+        });
         let rel = if mdir == ldir {
             ".".to_string()
         } else if ldir.is_empty() {
@@ -445,15 +483,7 @@ fn lock_evidence(
             if out.len() > 200_000 {
                 return;
             }
-            let present = match e {
-                Ecosystem::Cargo => lower.contains(name) || lower.contains(&name.replace('-', "_")),
-                Ecosystem::Pypi => {
-                    lower.contains(name)
-                        || lower.contains(&name.replace('-', "_"))
-                        || lower.contains(&name.replace('-', "."))
-                }
-                _ => lower.contains(&name.to_ascii_lowercase()),
-            };
+            let present = spelled(name).iter().any(|n| found.contains(n));
             let importer_recorded = recorded
                 .contains_key(&("\0format".to_string(), String::new()))
                 .then(|| recorded.contains_key(&(rel.clone(), "\0importer".to_string())));
@@ -472,30 +502,265 @@ fn lock_evidence(
                 lock_override: recorded
                     .get(&("\0override".to_string(), name.clone()))
                     .cloned(),
-                self_version: self_versions(&recorded, &rel, name),
+                self_version: self_versions(&recorded, &descriptors, &rel, name),
                 listed: if recorded.contains_key(&("\0v1".to_string(), String::new())) {
                     // package-lock v1 covers its own directory only.
                     (rel == ".")
                         .then(|| recorded.contains_key(&("\0nm\0.".to_string(), name.clone())))
                 } else {
-                    cargo_names.get(mdir).and_then(|pkg| {
-                        let deps = recorded.get(&("\0cargo_pkg".to_string(), pkg.clone()))?;
-                        Some(
-                            deps.split('\x1f').any(|d| {
-                                crate::model::normalize_name(Ecosystem::Cargo, d) == *name
-                            }),
-                        )
-                    })
+                    cargo_deps.as_ref().map(|deps| deps.contains(name))
                 },
             });
         }
     }
 }
 
+/// Up to this many names are looked for one by one. For more of them a table
+/// is as fast or faster.
+const FEW_NAMES: usize = 100;
+
+/// One table for the names of [`occurring`] has no more nodes than this and
+/// those of one name, which is at most half as long.
+const TABLE_NODES: usize = 1 << 15;
+
+/// Which of these occur anywhere in a text. Names that fit in one table are
+/// looked for with that, and the text is gone through once. More of them are
+/// first looked for by a hash of one end: that goes through the text once or
+/// twice for each power of two among their lengths. Only names that have both
+/// ends in common with many others, in a text that has those often, can use up
+/// the steps for that. What is left then is put in tables, and the text is gone
+/// through once for each: the time goes by the product of the two lengths,
+/// divided by [`TABLE_NODES`]. Names that are longer than half of that are
+/// looked for one by one.
+fn occurring(text: &str, names: HashSet<String>) -> HashSet<String> {
+    if names.len() <= FEW_NAMES {
+        return names.into_iter().filter(|n| text.contains(n)).collect();
+    }
+    let mut found = HashSet::new();
+    let mut names: Vec<String> = names.into_iter().collect();
+    if names.iter().map(String::len).sum::<usize>() > TABLE_NODES {
+        for end in [End::Last, End::First] {
+            names = look_by_end(text.as_bytes(), names, end, &mut found);
+        }
+    }
+    let mut some: Vec<String> = Vec::new();
+    let mut nodes = 0;
+    for name in names {
+        // A table for one or two names takes longer than to look for each.
+        if name.len() > TABLE_NODES / 2 {
+            if text.contains(&name) {
+                found.insert(name);
+            }
+            continue;
+        }
+        nodes += name.len();
+        some.push(name);
+        if nodes >= TABLE_NODES {
+            look_for(text, std::mem::take(&mut some), &mut found);
+            nodes = 0;
+        }
+    }
+    look_for(text, some, &mut found);
+    found
+}
+
+/// The end of a name that is looked for first.
+#[derive(Clone, Copy)]
+enum End {
+    First,
+    Last,
+}
+
+/// Look for names by a hash of so many bytes at one end as the greatest power
+/// of two that is in their length (Rabin and Karp). Returns those that it was
+/// too much work for.
+fn look_by_end(
+    text: &[u8],
+    names: Vec<String>,
+    end: End,
+    found: &mut HashSet<String>,
+) -> Vec<String> {
+    let mut by_size: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    for name in names {
+        match name.len().checked_ilog2() {
+            Some(log) => by_size.entry(1 << log).or_default().push(name),
+            // The empty one is in every text.
+            None => {
+                found.insert(name);
+            }
+        }
+    }
+    let mut steps = text.len().saturating_mul(4);
+    let mut left = Vec::new();
+    for (size, names) in by_size {
+        if size <= text.len() {
+            left.extend(look_by_hash(text, names, (size, end), &mut steps, found));
+        }
+    }
+    left
+}
+
+/// The same for names of which `size` bytes at that end are hashed. The bytes
+/// are compared wherever the hash agrees, so it decides on the time alone.
+fn look_by_hash(
+    text: &[u8],
+    names: Vec<String>,
+    (size, end): (usize, End),
+    steps: &mut usize,
+    found: &mut HashSet<String>,
+) -> Vec<String> {
+    const BASE: u64 = 0x9e37_79b9_7f4a_7c15;
+    let add = |hash: u64, b: u8| hash.wrapping_mul(BASE).wrapping_add(u64::from(b));
+    let hash_of = |bytes: &[u8]| bytes.iter().fold(0, |hash, b| add(hash, *b));
+    let mut names: Vec<(u64, String)> = names
+        .into_iter()
+        .map(|name| {
+            let bytes = name.as_bytes();
+            let bytes = match end {
+                End::First => &bytes[..size],
+                End::Last => &bytes[bytes.len() - size..],
+            };
+            (hash_of(bytes), name)
+        })
+        .collect();
+    names.sort_unstable();
+    // Most places in the text are passed over by a look at one bit.
+    let log = (names.len() * 32).ilog2();
+    let bit_of = |hash: u64| (hash.wrapping_mul(BASE) >> (64 - log)) as usize;
+    let mut bits = vec![0u64; (1 << log) / 64 + 1];
+    for (hash, _) in &names {
+        bits[bit_of(*hash) / 64] |= 1 << (bit_of(*hash) % 64);
+    }
+    // What the byte that is `size` back counts for.
+    let gone = (0..size).fold(1u64, |power, _| power.wrapping_mul(BASE));
+    let mut hash = 0;
+    for (i, b) in text.iter().enumerate() {
+        hash = add(hash, *b);
+        if i >= size {
+            hash = hash.wrapping_sub(gone.wrapping_mul(u64::from(text[i - size])));
+        }
+        if i + 1 < size || bits[bit_of(hash) / 64] >> (bit_of(hash) % 64) & 1 == 0 {
+            continue;
+        }
+        let first = names.partition_point(|(h, _)| *h < hash);
+        *steps = steps.saturating_sub(1);
+        for (_, name) in names[first..].iter_mut().take_while(|(h, _)| *h == hash) {
+            *steps = steps.saturating_sub(1 + name.len() / 64);
+            let is_here = match end {
+                End::First => text[i + 1 - size..].starts_with(name.as_bytes()),
+                End::Last => text[..=i].ends_with(name.as_bytes()),
+            };
+            // An empty one is left in the place of a name that was found.
+            if is_here && !name.is_empty() {
+                found.insert(std::mem::take(name));
+            }
+            if *steps == 0 {
+                break;
+            }
+        }
+        if *steps == 0 {
+            let left = names.into_iter().map(|(_, name)| name);
+            return left.filter(|name| !name.is_empty()).collect();
+        }
+    }
+    Vec::new()
+}
+
+/// The same for the names of one table (Aho and Corasick). It says for each
+/// node, which is the start of a name, and each byte where to go on: to the
+/// longest end of what was matched that is the start of a name too.
+fn look_for(text: &str, names: Vec<String>, found: &mut HashSet<String>) {
+    const ROOT: u32 = 0;
+    // The bytes that no name has are one kind, the first.
+    let mut kind = [0usize; 256];
+    let mut kinds = 1;
+    for b in names.iter().flat_map(|n| n.bytes()) {
+        if kind[usize::from(b)] == 0 {
+            kind[usize::from(b)] = kinds;
+            kinds += 1;
+        }
+    }
+    // The nodes below each one; the root is below none.
+    let mut next: Vec<u32> = vec![ROOT; kinds];
+    let ends: Vec<u32> = names
+        .iter()
+        .map(|name| {
+            name.bytes().fold(ROOT, |at, b| {
+                let to = at as usize * kinds + kind[usize::from(b)];
+                if next[to] == ROOT {
+                    next[to] = (next.len() / kinds) as u32;
+                    next.resize(next.len() + kinds, ROOT);
+                }
+                next[to]
+            })
+        })
+        .collect();
+    // Where a node has none below it, it goes on like the longest shorter one,
+    // which comes before it in this order.
+    let mut shorter = vec![ROOT; next.len() / kinds];
+    let mut order = vec![ROOT];
+    let mut i = 0;
+    while let Some(&node) = order.get(i) {
+        i += 1;
+        for k in 0..kinds {
+            let to = node as usize * kinds + k;
+            let of_shorter = match node {
+                ROOT => ROOT,
+                _ => next[shorter[node as usize] as usize * kinds + k],
+            };
+            match next[to] {
+                ROOT => next[to] = of_shorter,
+                below => {
+                    shorter[below as usize] = of_shorter;
+                    order.push(below);
+                }
+            }
+        }
+    }
+    let mut seen = vec![false; shorter.len()];
+    seen[ROOT as usize] = true;
+    let mut at = ROOT;
+    for b in text.bytes() {
+        at = next[at as usize * kinds + kind[usize::from(b)]];
+        seen[at as usize] = true;
+    }
+    for node in order.into_iter().rev() {
+        if seen[node as usize] {
+            seen[shorter[node as usize] as usize] = true;
+        }
+    }
+    let all = names.into_iter().zip(ends);
+    found.extend(all.filter(|(_, end)| seen[*end as usize]).map(|(n, _)| n));
+}
+
+/// Of each name the yarn descriptors: the specifier, and the version.
+type Descriptors<'r> = HashMap<&'r str, Vec<(&'r str, &'r str)>>;
+
+fn descriptors<'r>(
+    recorded: &'r HashMap<(String, String), String>,
+    names: &HashSet<&str>,
+) -> Descriptors<'r> {
+    let longest = names.iter().map(|n| n.len()).max().unwrap_or(0);
+    let mut out: Descriptors<'r> = HashMap::new();
+    for ((k1, k2), v) in recorded {
+        let Some(d) = k2.strip_prefix("\0v\0").filter(|_| k1 == "*") else {
+            continue;
+        };
+        let ends = d.match_indices('@').map(|(at, _)| at);
+        for at in ends.take_while(|at| *at <= longest) {
+            if names.contains(&d[..at]) {
+                out.entry(&d[..at]).or_default().push((&d[at + 1..], v));
+            }
+        }
+    }
+    out
+}
+
 /// What the lock itself resolves `name` to for the importer at `rel`
 /// (see [`LockEvidence::self_version`]).
 fn self_versions(
     recorded: &HashMap<(String, String), String>,
+    descriptors: &Descriptors<'_>,
     rel: &str,
     name: &str,
 ) -> Vec<(Option<String>, String)> {
@@ -519,13 +784,8 @@ fn self_versions(
         };
     }
     // yarn: every descriptor of the name.
-    let prefix = format!("\0v\0{name}@");
-    for ((k1, k2), v) in recorded {
-        if k1 == "*" {
-            if let Some(sp) = k2.strip_prefix(&prefix) {
-                out.push((Some(sp.to_string()), v.clone()));
-            }
-        }
+    for (sp, v) in descriptors.get(name).into_iter().flatten() {
+        out.push((Some(sp.to_string()), v.to_string()));
     }
     out.sort();
     out.truncate(16);
@@ -2452,5 +2712,221 @@ fn lock_only_fact(
             scope: None,
         }],
         notes: notes.into_iter().collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whether there are few names or many, each is found if it is anywhere in
+    /// the text: also at the end of another one, and with no break between.
+    #[test]
+    fn many_names_are_found_like_one() {
+        let text = "abcabd xaby_z\"aa-b\"\u{e9}\u{e8} bcab";
+        let mut names: HashSet<String> = [
+            "",
+            "q",
+            "abd",
+            "cabd",
+            "bcabd",
+            "abcabe",
+            "z\"aa",
+            "\u{e9}\u{e8}",
+            "\u{e8}\u{e9}",
+            "bcabd x",
+        ]
+        .map(str::to_string)
+        .into();
+        // Every text of up to three of these letters, most of them not there.
+        let letters = ["a", "b", "c", "d", "y"];
+        for a in letters {
+            for b in letters {
+                names.extend(letters.map(|c| format!("{a}{b}{c}")));
+                names.insert(format!("{a}{b}"));
+            }
+        }
+        assert!(names.len() > FEW_NAMES);
+        let want: HashSet<String> = names
+            .iter()
+            .filter(|n| text.contains(*n))
+            .cloned()
+            .collect();
+        assert!(want.len() > 15 && want.len() < names.len());
+        assert_eq!(occurring(text, names.clone()), want);
+        assert_eq!(occurring("", names), HashSet::from([String::new()]));
+        let few = HashSet::from(["abd".to_string(), "q".to_string()]);
+        assert_eq!(occurring(text, few), HashSet::from(["abd".to_string()]));
+    }
+
+    /// A byte that no name has is not taken for one that a name has.
+    #[test]
+    fn a_byte_that_no_name_has_ends_a_match() {
+        let of = |text: &str| {
+            let mut found = HashSet::new();
+            look_for(text, vec!["abc".to_string()], &mut found);
+            found.len()
+        };
+        assert_eq!(of("?bc"), 0);
+        assert_eq!(of("ab?"), 0);
+        assert_eq!(of("?abc?"), 1);
+    }
+
+    /// Texts and names of a few letters, so that names have ends in common and
+    /// lie in each other, and names of all lengths up to more than the text.
+    #[test]
+    fn names_that_pass_one_table_are_found_like_one() {
+        let mut state = 7u32;
+        let mut random = |below: usize| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) as usize % below
+        };
+        for letters in [&["a", "b"][..], &["a", "b", "-", "\u{e9}", "c", "d"]] {
+            let text: Vec<&str> = (0..700).map(|_| letters[random(letters.len())]).collect();
+            let mut names = HashSet::from([String::new()]);
+            for i in 0..3000 {
+                let length = 1 + random([4, 12, 40, 300][i % 4]);
+                let from = random(text.len() - length);
+                let mut name = text[from..from + length].to_vec();
+                if i % 3 > 0 {
+                    name[random(length)] = letters[random(letters.len())];
+                }
+                names.insert(name.concat());
+            }
+            names.insert(text.concat());
+            names.insert(text.concat() + "a");
+            let text = text.concat();
+            assert!(names.iter().map(String::len).sum::<usize>() > 2 * TABLE_NODES);
+            let there = names.iter().filter(|n| text.contains(*n));
+            let there: HashSet<String> = there.cloned().collect();
+            let absent = names.len() - there.len();
+            assert!(
+                there.len() > 400 && absent > 400,
+                "{} {absent}",
+                there.len()
+            );
+            assert_eq!(occurring(&text, names.clone()), there);
+            for end in [End::First, End::Last] {
+                let mut found = HashSet::new();
+                let all = names.iter().cloned().collect();
+                let left = look_by_end(text.as_bytes(), all, end, &mut found);
+                assert!(left.iter().all(|name| !found.contains(name)));
+                found.extend(left.into_iter().filter(|name| text.contains(&**name)));
+                assert_eq!(found, there);
+            }
+        }
+    }
+
+    /// A name can be all of the text.
+    #[test]
+    fn a_name_as_long_as_the_text_is_found_by_its_end() {
+        for end in [End::First, End::Last] {
+            let mut found = HashSet::new();
+            let names = ["abcd", "abce", "abcda"].map(str::to_string).to_vec();
+            assert!(look_by_end(b"abcd", names, end, &mut found).is_empty());
+            assert_eq!(found, HashSet::from(["abcd".to_string()]));
+        }
+    }
+
+    /// Names that have both ends in common, and a text with nothing else, take
+    /// no more steps than there are. The tables find what is left.
+    #[test]
+    fn names_that_take_too_many_steps_are_found_too() {
+        let text = vec!["a".repeat(250); 8].join("b");
+        let names: HashSet<String> = (128..=400).map(|i| "a".repeat(i)).collect();
+        for end in [End::First, End::Last] {
+            let mut found = HashSet::new();
+            let all = names.iter().cloned().collect();
+            assert!(!look_by_end(text.as_bytes(), all, end, &mut found).is_empty());
+        }
+        let there = names.iter().filter(|n| n.len() <= 250).cloned().collect();
+        assert_eq!(occurring(&text, names), there);
+        // Names that are too long for a table.
+        let text = vec!["a".repeat(TABLE_NODES); 2].join("b");
+        let names = (0..120).map(|i| "a".repeat(TABLE_NODES - 60 + i));
+        let names: HashSet<String> = names.collect();
+        let there = names.iter().filter(|n| n.len() <= TABLE_NODES);
+        let there: HashSet<String> = there.cloned().collect();
+        assert_eq!(there.len(), 61);
+        assert_eq!(occurring(&text, names), there);
+    }
+
+    /// A yarn descriptor belongs to each declared name that ends before an `@`.
+    #[test]
+    fn descriptors_are_found_by_name() {
+        let recorded = [
+            ("*", "\0v\0@s/a@npm:b@1"),
+            ("*", "\0v\0c@2"),
+            (".", "\0v\0c@3"),
+            ("*", "c"),
+        ]
+        .map(|(k1, k2)| ((k1.to_string(), k2.to_string()), "9".to_string()));
+        let recorded = HashMap::from(recorded);
+        let of = descriptors(&recorded, &HashSet::from(["@s/a", "c", "s/a"]));
+        assert_eq!(of.len(), 2);
+        assert_eq!(of["@s/a"], [("npm:b@1", "9")]);
+        assert_eq!(of["c"], [("2", "9")]);
+    }
+
+    /// Names that end in more than one table are all found, also one that is
+    /// longer than a table.
+    #[test]
+    fn many_long_names_are_found_in_a_text() {
+        let long = "x".repeat(TABLE_NODES + 1);
+        let mut names: HashSet<String> = (0..8000).map(|i| format!("name-{i}-of-many")).collect();
+        names.insert(long.clone());
+        let bytes: usize = names.iter().map(String::len).sum();
+        assert!(bytes > 3 * TABLE_NODES);
+        let there = ["name-7-of-many", "name-1999-of-many", &long];
+        let text = format!("a {} b", there.join("-"));
+        let want: HashSet<String> = there.map(str::to_string).into();
+        assert_eq!(occurring(&text, names), want);
+    }
+
+    /// The evidence of a lockfile for one name that the project declares:
+    /// whether it occurs, and whether it is listed.
+    fn evidence(e: Ecosystem, path: &str, text: &str, name: &str) -> (bool, Option<bool>) {
+        let file = SourceFile {
+            path: path.into(),
+            blob_oid: "b1".into(),
+            kind: FileKind::Lockfile,
+            bytes: text.as_bytes().to_vec(),
+        };
+        let names = BTreeSet::from([name.to_string()]);
+        let declared = BTreeMap::from([((e, String::new()), names)]);
+        let cargo_names = BTreeMap::from([(String::new(), "app".to_string())]);
+        let mut out = Vec::new();
+        lock_evidence(&mut out, &file, text, e, &declared, &cargo_names);
+        assert_eq!(out.len(), 1);
+        (out[0].present, out[0].listed)
+    }
+
+    /// Each ecosystem has its own ways to write one name.
+    #[test]
+    fn a_name_is_found_as_the_lockfile_writes_it() {
+        let cargo = |dependency: &str, name: &str| {
+            let text = format!(
+                "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\
+                 dependencies = [\n \"{dependency}\",\n]\n"
+            );
+            evidence(Ecosystem::Cargo, "Cargo.lock", &text, name)
+        };
+        assert_eq!(cargo("serde_json", "serde-json"), (true, Some(true)));
+        assert_eq!(cargo("serde-json", "serde-json"), (true, Some(true)));
+        assert_eq!(cargo("serde.json", "serde-json"), (false, Some(false)));
+        let python = |written: &str| {
+            let text = format!("[[package]]\nname = \"{written}\"\nversion = \"1.0\"\n");
+            evidence(Ecosystem::Pypi, "poetry.lock", &text, "zope-event-x").0
+        };
+        assert!(python("zope-event-x"));
+        assert!(python("zope_event_x"));
+        assert!(python("Zope.Event.X"));
+        assert!(!python("zope event x"));
+        let npm =
+            r#"{"lockfileVersion":3,"packages":{"node_modules/JSONStream":{"version":"1.0.0"}}}"#;
+        let found = |name| evidence(Ecosystem::Npm, "package-lock.json", npm, name).0;
+        assert!(found("JSONStream"));
+        assert!(found("jsonstream"));
+        assert!(!found("json-stream"));
     }
 }
