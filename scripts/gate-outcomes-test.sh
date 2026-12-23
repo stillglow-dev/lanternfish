@@ -26,7 +26,7 @@ tmp="$(mktemp -d)"
 # Stopped, it ends its own runs and waits for them first: they write there. A
 # second signal does not cut that short.
 trap 'trap "" INT TERM HUP; kill $(jobs -p) 2>/dev/null || :; wait; rm -rf "$tmp"' EXIT
-trap 'exit 143' INT TERM HUP
+trap 'trap "" INT TERM HUP; exit 143' INT TERM HUP
 export LF_GATE_DIR="$tmp/gate" LF_GATE_LIST_S=1 LF_GATE_WAIT_MIN=0 LF_GATE_FF_GRACE_S=0
 export LF_GATE_MIN_FREE_GB=0 LF_GATE_STOP_FREE_GB=0 LF_GATE_BASE=main LF_GATE_FULL_EVERY_H=24
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.invalid

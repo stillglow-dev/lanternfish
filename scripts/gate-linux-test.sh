@@ -39,7 +39,7 @@ TMP="$(mktemp -d)" || exit 1
 # Stopped, it ends its own runs and waits for them first: they write there. A
 # second signal does not cut that short.
 trap 'trap "" INT TERM HUP; kill $(jobs -p) 2>/dev/null || :; wait; rm -rf "$TMP"' EXIT
-trap 'exit 143' INT TERM HUP
+trap 'trap "" INT TERM HUP; exit 143' INT TERM HUP
 FAILS=0
 
 check() { # name, wanted exit, got exit, output, pattern the output must hold

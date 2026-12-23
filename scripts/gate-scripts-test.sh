@@ -42,7 +42,7 @@ cleanup() {
   rm -rf "$TMP"
 }
 trap cleanup EXIT
-trap 'exit 143' INT TERM HUP
+trap 'trap "" INT TERM HUP; exit 143' INT TERM HUP
 FAILS=0
 truth() { # name, condition result (0 = ok), what to show when it fails
   if [ "$2" = 0 ]; then echo "ok   $1"; else

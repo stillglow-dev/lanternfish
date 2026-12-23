@@ -92,8 +92,8 @@ cleanup() {
   rm -rf "$TMP"
 }
 trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM HUP
+trap 'trap "" INT TERM HUP; exit 130' INT
+trap 'trap "" INT TERM HUP; exit 143' TERM HUP
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/install-test.XXXXXXXX")"
 [ -d "$TMP" ] || exit 1
 TMP="$(cd "$TMP" && pwd -P)"

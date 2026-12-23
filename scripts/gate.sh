@@ -704,7 +704,7 @@ cleanup() {
   HAVE_LOCK=0
 }
 trap cleanup EXIT
-trap 'exit 130' INT TERM HUP
+trap 'trap "" INT TERM HUP; exit 130' INT TERM HUP
 
 # ---- disk, before waiting for anything. What tests left behind is the
 # likeliest thing to be in the way: when the gate is free, it is cleared
