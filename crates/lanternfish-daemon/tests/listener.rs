@@ -41,8 +41,11 @@ async fn slow(State(st): State<St>) -> &'static str {
     "late"
 }
 
+/// How long `/pause` takes to answer.
+const PAUSE: Duration = Duration::from_secs(4);
+
 async fn pause() -> &'static str {
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    tokio::time::sleep(PAUSE).await;
     "done"
 }
 
@@ -266,9 +269,14 @@ async fn bodies_over_the_limit_are_refused() {
 async fn idle_keep_alive_is_closed_but_a_request_in_flight_is_not() {
     // The header-read timeout (and the connection age, 60 s) lie past every
     // wait below: only the idle timeout can close the connection in time.
-    let srv = start(limits(16, 120_000, 8_000, 400), None, St::default()).await;
+    // The wait for that is ten times the idle timeout, so one that is many
+    // times too long shows as well as none at all.
+    const IDLE: Duration = Duration::from_secs(2);
+    let l = limits(16, 120_000, 30_000, IDLE.as_millis() as u64);
+    let srv = start(l, None, St::default()).await;
     let mut c = TcpStream::connect(srv.addr).await.unwrap();
-    // 1.2 s of handler time against a 400 ms idle timeout: not cut.
+    // Twice the idle timeout in the handler: not cut.
+    const { assert!(PAUSE.as_secs() >= 2 * IDLE.as_secs()) };
     c.write_all(&get_req("/pause", false)).await.unwrap();
     let mut buf = vec![0u8; 4096];
     let n = tokio::time::timeout(Duration::from_secs(30), c.read(&mut buf))
@@ -277,7 +285,7 @@ async fn idle_keep_alive_is_closed_but_a_request_in_flight_is_not() {
         .unwrap();
     assert_eq!(status(&buf[..n]), Some(200));
     // Then idle on the kept-alive connection: closed by the idle timeout.
-    let (_, closed) = read_all(&mut c, Duration::from_secs(30)).await;
+    let (_, closed) = read_all(&mut c, 10 * IDLE).await;
     assert!(closed, "idle keep-alive connection stayed open");
     srv.stop().await;
 }
@@ -305,10 +313,10 @@ async fn https_handshake_query_and_plaintext_refusal() {
     let dir = tempfile::tempdir().unwrap();
     let p = tls_util::pki(dir.path(), &["127.0.0.1", "search.example.test"]);
     let server = tls::server_config(&tls_cfg(&p, false)).unwrap();
-    // The idle timeout lies past every wait below: only the header-read
-    // timeout can end a stalled handshake in time.
+    // The request and idle timeouts lie past every wait below: only the
+    // header-read timeout can end a stalled handshake in time.
     let srv = start(
-        limits(16, 5_000, 5_000, 120_000),
+        limits(16, 5_000, 120_000, 120_000),
         Some(server),
         St::default(),
     )

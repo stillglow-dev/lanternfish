@@ -350,6 +350,9 @@ struct Watched {
     /// Let the held fetch answer once the next refusal has been told
     /// whether to wait.
     release: AtomicBool,
+    /// While set, a refusal told to wait stays at that point: its wait
+    /// begins only when the test clears this.
+    at_wait: AtomicBool,
 }
 
 impl Watched {
@@ -385,6 +388,14 @@ impl Authenticator for Watched {
         }
         if self.release.swap(false, Ordering::SeqCst) {
             self.fetch.hold.store(false, Ordering::SeqCst);
+        }
+        if may && self.at_wait.load(Ordering::SeqCst) {
+            // The other requests of this runtime go on meanwhile.
+            tokio::task::block_in_place(|| {
+                while self.at_wait.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            });
         }
         may
     }
@@ -585,6 +596,7 @@ fn harness_full(mode: Mode, exchanges: usize, extra: &str, scopes: &str) -> H {
         waits: AtomicUsize::new(0),
         again: AtomicUsize::new(0),
         release: AtomicBool::new(false),
+        at_wait: AtomicBool::new(false),
     });
     let app = router(core(clock.clone()), watched.clone(), &http);
     let addr = serve(app);
@@ -1630,6 +1642,10 @@ fn a_slow_refetch_is_waited_for_bounded_and_holds_no_exchange_slot() {
     h.fetch.set(Some(jwks(&[&h.signer, &k2])));
     // The fetch does not answer before the test ends.
     h.fetch.hold.store(true, Ordering::SeqCst);
+    // The first callback stays at the start of its wait until the second
+    // sign-in is done, however long that takes: the slot cannot have come
+    // free by the wait running out.
+    h.watched.at_wait.store(true, Ordering::SeqCst);
 
     h.token_answer(json!({"access_token": k2.token(&h.claims("alice")),
                           "token_type": "Bearer"}));
@@ -1653,6 +1669,9 @@ fn a_slow_refetch_is_waited_for_bounded_and_holds_no_exchange_slot() {
     // The one exchange slot is free while the first callback waits.
     let s = h.sign_in(&h.token("alice"));
     assert_alice(&h.search(&s));
+    assert!(!slow.is_finished(), "answered before its wait");
+    let t = Instant::now();
+    h.watched.at_wait.store(false, Ordering::SeqCst);
     let r = slow.join().unwrap();
     let took = t.elapsed();
     assert_eq!(r.status, 400, "{}", r.body);

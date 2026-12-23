@@ -538,9 +538,10 @@ fn defect_3_overall_cap_refuses_before_the_work() {
 /// Every Azure DevOps exclusion applies to every organisation (`P<i>/x`):
 /// the estimate counts it once per organisation, and the work counts it
 /// again before each pattern's fan-out. 5,000 organisations × 2,000 such
-/// exclusions (10^7 globs) are refused before they are built: by the
-/// estimate or by the work count ("would generate"), not by a count of
-/// patterns already generated.
+/// exclusions (10^7 globs) are refused before any is built. Only the
+/// estimate says "would generate at least", and with the full product: the
+/// refusal after the work ("would generate more than") reads the same
+/// whether or not the work was cut short, so it does not count here.
 #[test]
 fn defect_3_literal_fan_out_is_counted_in_the_work() {
     let o: Vec<String> = (0..5_000).map(|i| format!("\"o{i}\"")).collect();
@@ -553,7 +554,11 @@ fn defect_3_literal_fan_out_is_counted_in_the_work() {
     );
     let e = plan_within(input, Duration::from_secs(60)).unwrap_err();
     assert_eq!(e.kind(), ErrorKind::Bound, "{e}");
-    assert!(e.to_string().contains("would generate"), "{e}");
+    assert!(
+        e.to_string()
+            .contains("would generate at least 10000000 policy patterns"),
+        "{e}"
+    );
 }
 
 /// Wildcard patterns apply to every organisation too (the source's string

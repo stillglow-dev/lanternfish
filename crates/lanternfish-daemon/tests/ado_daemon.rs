@@ -886,11 +886,13 @@ fn stop_during_a_throttle_pause_returns_promptly_and_keeps_grants() {
         rig.round_with(&stop);
         stopper.join().unwrap()
     });
-    // A round that ignores the flag sleeps out the pause: `Retry-After`,
-    // clamped to 60 s.
+    // A round that looks at the flag every 100 ms ends at once; one that
+    // ignores it sleeps out the pause (`Retry-After`, clamped to 60 s), and
+    // one that looks seldom sleeps on for most of its interval. The limit is
+    // fifty times the interval.
     let took = stopped_at.elapsed();
     assert!(
-        took < std::time::Duration::from_secs(30),
+        took < std::time::Duration::from_secs(5),
         "round ignored the stop flag for {took:?}"
     );
     // One blocked call, then the pause; no second attempt after the stop.
