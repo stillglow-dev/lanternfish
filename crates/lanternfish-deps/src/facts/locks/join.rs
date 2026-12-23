@@ -2,9 +2,11 @@
 //! in [`super::npm::join`] and [`super::cargo::join`].
 //!
 //! A package that comes in through a new module or a new declaration is
-//! missing from a lockfile that was not refreshed. So a module's starts are
-//! read only if everything its manifest declares was found in the lockfile
-//! and agrees with it. What cannot be compared is said to be so.
+//! missing from a lockfile that was not refreshed, also if that is one of
+//! another package that the lockfile holds. So a module's starts are read
+//! only if everything that decides on the content of the lockfile was read
+//! and agrees with it. What cannot be compared is said to be so. The formats'
+//! modules list what decides.
 //!
 //! Manifests and lockfiles state addresses, and those can hold credentials.
 //! They are compared here and go nowhere else: the result of a join is a

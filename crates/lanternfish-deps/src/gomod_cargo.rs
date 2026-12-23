@@ -64,6 +64,12 @@ impl EcosystemParser for GoCargoParser {
             "Cargo.lock" => Some(FileKind::Lockfile),
             _ => None,
         });
+        // Cargo's own configuration can hold a `[patch]`.
+        let configs = paths.iter().filter(|p| is_cargo_config(p));
+        reqs.extend(configs.map(|p| FileRequest {
+            path: (*p).to_string(),
+            kind: FileKind::Manifest,
+        }));
         reqs.retain(|r| {
             !(matches!(basename(&r.path), "go.mod" | "go.work")
                 && r.path.split('/').any(|s| s == "vendor"))
@@ -77,6 +83,10 @@ impl EcosystemParser for GoCargoParser {
         let mut cargo_tomls = Vec::new();
         let mut cargo_locks = Vec::new();
         for f in input.files {
+            // It has no rows and no notes: [`cargo`] reads it for the join.
+            if is_cargo_config(&f.path) {
+                continue;
+            }
             let Some(text) = cx.text(f) else { continue };
             match basename(&f.path) {
                 "go.mod" | "go.work" => go_files.push((f, gomod::parse(text))),
@@ -103,6 +113,11 @@ impl EcosystemParser for GoCargoParser {
         crate::published::annotate(input, &mut out);
         out
     }
+}
+
+/// Whether this is a file in which Cargo looks for its configuration.
+pub(crate) fn is_cargo_config(path: &str) -> bool {
+    matches!(basename(path), "config.toml" | "config") && basename(dirname(path)) == ".cargo"
 }
 
 // ---------------------------------------------------------------------------
@@ -998,7 +1013,7 @@ pub fn cargo_req_ok(req: &str) -> bool {
 }
 
 mod cargo {
-    use super::toml::{Table, Value};
+    use super::toml::{self, Table, Value};
     use std::rc::Rc;
 
     use super::*;
@@ -1007,6 +1022,8 @@ mod cargo {
     use crate::facts::locks::join::{Place, cut_files};
     use crate::folders::{Folders, Spans, Starts, from_folder, is_in};
     use crate::globs::{self, Glob, UsedUp, Work};
+
+    mod locals;
 
     #[derive(Debug)]
     struct Man<'f> {
@@ -1057,6 +1074,8 @@ mod cargo {
         registry: Option<&'t str>,
         registry_index: Option<&'t str>,
         optional: bool,
+        features: &'t [Value],
+        default_features: Option<bool>,
         workspace: bool,
     }
 
@@ -1077,6 +1096,10 @@ mod cargo {
                 registry: t.str("registry"),
                 registry_index: t.str("registry-index"),
                 optional: t.bool("optional").unwrap_or(false),
+                features: t.array("features").unwrap_or(&[]),
+                default_features: t
+                    .bool("default-features")
+                    .or_else(|| t.bool("default_features")),
                 workspace: t.bool("workspace").unwrap_or(false),
             }),
             _ => None,
@@ -1669,7 +1692,7 @@ mod cargo {
             let of = covered.get(dirname(&f.path)).map_or(&[][..], Vec::as_slice);
             lockfile(cx, &mans, of, &declared, f, t);
         }
-        join_locks(cx, &mans, &layout, input.files);
+        join_locks(cx, &mans, &layout, input);
     }
 
     /// The scope of each crate that a module declares, the strongest one, to
@@ -1690,9 +1713,25 @@ mod cargo {
         declared
     }
 
+    /// The folders whose Cargo configuration states a `[patch]`, or cannot be
+    /// read. It holds for all that lies below them.
+    fn configured_patches(input: &ParseInput<'_>) -> Starts {
+        let decides = |f: &&SourceFile| {
+            let text = std::str::from_utf8(&f.bytes).ok();
+            let table = text.and_then(|t| toml::parse(t, input.limits.max_nesting).ok());
+            table.is_none_or(|t| t.get("patch").is_some())
+        };
+        let read = input.files.iter().filter(|f| is_cargo_config(&f.path));
+        let unread = input.unread.iter().filter(|p| is_cargo_config(p));
+        let paths = read.filter(decides).map(|f| &f.path).chain(unread);
+        Starts::new(paths.map(|p| dirname(dirname(p)).to_string()))
+    }
+
     /// Fill [`ParseOutput::locks`]: every `Cargo.lock`, and under each the
     /// modules it is in force for.
-    fn join_locks(cx: &mut Cx<'_>, mans: &[Man<'_>], layout: &Layout<'_>, files: &[SourceFile]) {
+    fn join_locks(cx: &mut Cx<'_>, mans: &[Man<'_>], layout: &Layout<'_>, input: &ParseInput<'_>) {
+        let files = input.files;
+        let patched_from_outside = configured_patches(input);
         let mut listed: HashMap<&str, Vec<usize>> = HashMap::new();
         for (i, m) in mans.iter().enumerate() {
             // Cargo does not build one that is nowhere.
@@ -1722,25 +1761,36 @@ mod cargo {
                 mans[i].belongs == Belongs::Known
                     && (members != Members::NotSearched || mans[i].root == Some(i))
             };
+            let mut inside: Vec<usize> = match &members {
+                Members::Found(found) => found.iter().copied().collect(),
+                Members::Unknown | Members::NotSearched => covered.clone(),
+            };
+            inside.sort_unstable();
+            let is_inside = |i: &usize| inside.binary_search(i).is_ok();
+            let unsure: Vec<usize> = listed.iter().copied().filter(|i| !is_inside(i)).collect();
             // They all have the same root manifest: the one beside the file.
-            let mut patched = covered.first().map_or_else(Patched::default, |&i| {
-                Patched::of(mans[mans[i].root.unwrap_or(i)].table)
-            });
-            let manifests: Vec<join::Manifest<'_>> = listed
-                .into_iter()
-                .filter_map(|i| {
-                    let m = &mans[i];
-                    Some(join::Manifest {
-                        module: m.module?,
-                        package: m.name,
-                        version: package_version(mans, i),
-                        in_full: !cut.contains(&m.file.path) && has_only_tables(m.table),
-                        in_force: is_known(i),
-                        declared: declared(&mut ways, i, &mut patched, &mut work),
+            let root = covered.first().map(|&i| mans[i].root.unwrap_or(i));
+            let locals = locals::locals(&mut ways, root, &inside, &unsure, &cut, &mut work);
+            let has_replace = root.is_some_and(|r| mans[r].table.get("replace").is_some());
+            let covered = join::Covered {
+                all_known: locals.all_known
+                    && matches!(members, Members::Found(_))
+                    && !patched_from_outside.has_start_of(dir),
+                has_replace,
+                packages: locals.packages,
+                patches: locals.patches,
+                modules: listed
+                    .into_iter()
+                    .filter_map(|i| {
+                        Some(join::Module {
+                            module: mans[i].module?,
+                            package: *locals.at.get(&i)?,
+                            in_force: is_known(i),
+                        })
                     })
-                })
-                .collect();
-            let occurrence = join::occurrence(f, &manifests, cx.limits, &LockCaps::DEFAULT);
+                    .collect(),
+            };
+            let occurrence = join::occurrence(f, &covered, cx.limits, &LockCaps::DEFAULT);
             cx.out.locks.push(occurrence);
         }
     }
@@ -1804,6 +1854,8 @@ mod cargo {
         mans: &'m [Man<'t>],
         layout: &'m Layout<'t>,
         leads: HashMap<usize, Rc<Leads<'t>>>,
+        /// What each asks for ([`locals`]).
+        asks: HashMap<usize, Rc<locals::Asks<'t>>>,
         /// Those that a workspace states, by the text of the path.
         inherited: HashMap<(usize, Place<'t>), Option<Way<'t>>>,
     }
@@ -1814,6 +1866,7 @@ mod cargo {
                 mans,
                 layout,
                 leads: HashMap::new(),
+                asks: HashMap::new(),
                 inherited: HashMap::new(),
             }
         }
@@ -2056,99 +2109,8 @@ mod cargo {
             }
     }
 
-    /// What manifest `i` declares, with what it inherits from its workspace
-    /// filled in.
-    fn declared<'t>(
-        ways: &mut Ways<'_, 't>,
-        i: usize,
-        patched: &mut Patched<'t>,
-        work: &mut Work,
-    ) -> Vec<join::Declared<'t>> {
-        let mans = ways.mans;
-        let man = &mans[i];
-        let root = man.root.map_or(man, |r| &mans[r]);
-        let inherited = root.workspace.and_then(|w| w.table("dependencies"));
-        let mut out = Vec::new();
-        for (kind, deps) in dep_tables(man.table) {
-            for e in deps.entries() {
-                let own = spec_of(&e.value);
-                let (value, is_inherited) = if own.is_some_and(|s| s.workspace) {
-                    match inherited.and_then(|w| w.get(&e.key)) {
-                        Some(v) => (v, true),
-                        None => {
-                            out.push(join::Declared {
-                                name: &e.key,
-                                wants: join::Wants::Nothing,
-                            });
-                            continue;
-                        }
-                    }
-                } else {
-                    (&e.value, false)
-                };
-                let clear = has_known_types(&e.value) && has_known_types(value);
-                let Some(spec) = spec_of(value).filter(|_| clear) else {
-                    out.push(join::Declared {
-                        name: &e.key,
-                        wants: join::Wants::Unclear,
-                    });
-                    continue;
-                };
-                if let (Kind::Dev, Some(path)) = (kind, spec.path) {
-                    let way = match man.root {
-                        Some(root) if is_inherited => ways.follow_inherited(root, path, work),
-                        _ => ways.follow(i, path, work),
-                    };
-                    match way {
-                        // The crate itself, for its own tests. Cargo.lock has
-                        // no such edge.
-                        Ok(Some(Way::To(to))) if to == i => continue,
-                        Ok(_) => {}
-                        Err(UsedUp) => {
-                            out.push(join::Declared {
-                                name: &e.key,
-                                wants: join::Wants::Unclear,
-                            });
-                            continue;
-                        }
-                    }
-                }
-                let name = spec.package.unwrap_or(&e.key);
-                let at = [
-                    ("branch", spec.branch),
-                    ("tag", spec.tag),
-                    ("rev", spec.rev),
-                ];
-                let from = match (spec.path, spec.git) {
-                    (Some(_), _) => join::From::Path,
-                    (None, Some(url)) => join::From::Git {
-                        url,
-                        at: at.iter().find_map(|(k, v)| Some((*k, (*v)?))),
-                    },
-                    (None, None) => {
-                        join::From::Registry(match (spec.registry_index, spec.registry) {
-                            (Some(url), _) => join::Index::At(url),
-                            (None, None | Some("crates-io")) => join::Index::CratesIo,
-                            (None, Some(_)) => join::Index::Named,
-                        })
-                    }
-                };
-                let is_patched = patched.names(name);
-                out.push(join::Declared {
-                    name,
-                    wants: join::Wants::Crate {
-                        range: spec.version,
-                        from: (!is_patched).then_some(from),
-                        named: matches!(from, join::From::Registry(join::Index::Named)),
-                    },
-                });
-            }
-        }
-        out
-    }
-
-    /// Whether the fields that [`spec_of`] reads are what Cargo takes there.
-    /// It ignores one that is not.
+    /// Whether the fields that [`spec_of`] reads are what Cargo takes there
+    /// (it ignores one that is not), and all that say where a crate is.
     fn has_known_types(v: &Value) -> bool {
         let Value::Table(t) = v else {
             return true;
@@ -2166,50 +2128,12 @@ mod cargo {
         ]
         .iter()
         .all(|k| matches!(t.get(k), None | Some(Value::Str(_))))
-            && matches!(t.get("workspace"), None | Some(Value::Bool(_)))
-    }
-
-    /// The crates that `[patch]` and `[replace]` of a root manifest name.
-    #[derive(Default)]
-    struct Patched<'t> {
-        names: HashSet<String>,
-        /// The answers for the names that were asked for: many declarations
-        /// can inherit one.
-        known: HashMap<Place<'t>, bool>,
-    }
-
-    impl<'t> Patched<'t> {
-        fn of(root: &Table) -> Self {
-            let mut names = HashSet::new();
-            let mut add = |name: &str| {
-                names.insert(crate::model::normalize_name(Ecosystem::Cargo, name));
-            };
-            for source in root.table("patch").map_or(&[][..], Table::entries) {
-                if let Value::Table(crates) = &source.value {
-                    for e in crates.entries() {
-                        add(spec_of(&e.value).and_then(|s| s.package).unwrap_or(&e.key));
-                    }
-                }
-            }
-            // `name:version`, `name@version`, or either after `<source>#`.
-            for e in root.table("replace").map_or(&[][..], Table::entries) {
-                let id = e.key.rsplit('#').next().unwrap_or(&e.key);
-                add(id.split([':', '@']).next().unwrap_or(id));
-            }
-            Patched {
-                names,
-                known: HashMap::new(),
-            }
-        }
-
-        fn names(&mut self, name: &'t str) -> bool {
-            let names = &self.names;
-            !names.is_empty()
-                && *self
-                    .known
-                    .entry(Place(name))
-                    .or_insert_with(|| names.contains(&join::compared_name(name)))
-        }
+            && ["workspace", "optional", "default-features", "default_features"]
+                .iter()
+                .all(|k| matches!(t.get(k), None | Some(Value::Bool(_))))
+            && matches!(t.get("features"), None | Some(Value::Array(_)))
+            // The start of `path`, and it stands in Cargo's configuration.
+            && t.get("base").is_none()
     }
 
     fn scope_of(kind: Kind, optional: bool) -> Scope {

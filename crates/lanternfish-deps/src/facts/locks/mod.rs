@@ -945,9 +945,11 @@ pub struct LockStart {
 pub enum StartsReason {
     /// The manifest was not read in full.
     ManifestNotRead,
-    /// Manifest and lockfile disagree.
+    /// Manifest and lockfile disagree: the module's own, or that of another
+    /// package that the lockfile holds.
     StaleLockfile,
-    /// A declaration states something that cannot be compared.
+    /// Something that decides on the lockfile's content cannot be compared,
+    /// or was not read.
     DeclarationNotCompared,
 }
 
@@ -978,7 +980,8 @@ impl StartsReason {
 /// `reason`). Only the pairs that can occur can be written down.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StartsState {
-    /// All of them, and the manifest agrees with the lockfile.
+    /// All of them, and every manifest that decides on the lockfile's
+    /// content agrees with it.
     Read,
     /// Some of them.
     Partial(StartsReason),

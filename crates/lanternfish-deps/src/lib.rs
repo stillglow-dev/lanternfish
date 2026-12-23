@@ -152,10 +152,7 @@ fn unread_of<'p>(
     entries: &[TreeEntry],
     given: impl IntoIterator<Item = &'p str>,
 ) -> Vec<String> {
-    match group {
-        ParserGroup::GoCargo => parser::unread_manifests(entries, given),
-        _ => Vec::new(),
-    }
+    parser::unread_manifests(group, entries, given)
 }
 
 /// Move the graphs of a parser group's output into the database. Without a

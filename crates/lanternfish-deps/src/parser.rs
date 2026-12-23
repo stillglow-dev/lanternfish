@@ -185,11 +185,12 @@ pub struct ParseInput<'a> {
     pub limits: &'a Limits,
 }
 
-/// The `Cargo.toml` files of a tree that are not among those given to a
-/// parser: too large, past a budget, not in the mirror, or a link. Cargo
-/// reads them all the same, and one can be the workspace of the packages
-/// below it.
+/// The manifests with these names (or Cargo's own configuration) of a tree
+/// that are not among those given to a parser: too large, past a budget, not
+/// in the mirror, or a link. The tool reads them all the same, and one can be
+/// the workspace of the packages below it.
 pub fn unread_manifests<'p>(
+    group: ParserGroup,
     entries: &[TreeEntry],
     given: impl IntoIterator<Item = &'p str>,
 ) -> Vec<String> {
@@ -198,7 +199,13 @@ pub fn unread_manifests<'p>(
         .iter()
         .filter(|e| e.mode != EntryMode::Gitlink)
         .filter_map(|e| e.path_str())
-        .filter(|p| basename(p) == "Cargo.toml" && !given.contains(p))
+        .filter(|p| match group {
+            ParserGroup::GoCargo => {
+                basename(p) == "Cargo.toml" || crate::gomod_cargo::is_cargo_config(p)
+            }
+            _ => false,
+        })
+        .filter(|p| !given.contains(p))
         .map(str::to_string)
         .collect()
 }

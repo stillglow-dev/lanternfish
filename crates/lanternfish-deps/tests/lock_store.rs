@@ -796,7 +796,8 @@ fn what_the_real_readers_read_is_stored() {
             ("web/package-lock.json", REAL_NPM),
             (
                 "Cargo.toml",
-                "[package]\nname = \"tool\"\nversion = \"0.1.0\"\n[dependencies]\na = \"1\"\n",
+                "[package]\nname = \"tool\"\nversion = \"0.1.0\"\n[dependencies]\na = \"1\"\n\
+                 [patch.crates-io]\nb = { git = \"https://user:planted-secret@host.example.test/b\" }\n",
             ),
             (
                 "Cargo.lock",

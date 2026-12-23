@@ -37,6 +37,14 @@ struct Beside<'t> {
     /// Whether the file states its version. One that does not leaves out
     /// the branch in a source when it is `master`.
     versioned: bool,
+    /// The patches that nothing uses, by the name that is compared.
+    unused: HashMap<String, Vec<Unused<'t>>>,
+}
+
+/// A version of a crate that a patch gives and nothing uses.
+struct Unused<'t> {
+    version: &'t str,
+    source: Option<&'t str>,
 }
 
 /// Read one lockfile and hand the graph to `then`, with what lies beside it
@@ -120,8 +128,31 @@ fn read_tables<'t>(
     }
     let tables = packages(top).ok_or(LockReason::ParseError)?;
     let sources = read_packages(draft, &tables, versioned, caps)?;
-    Ok(Beside { sources, versioned })
+    Ok(Beside {
+        sources,
+        versioned,
+        unused: unused_patches(top),
+    })
 }
+
+/// The packages of `[[patch.unused]]`.
+fn unused_patches(top: &Table) -> HashMap<String, Vec<Unused<'_>>> {
+    let mut out: HashMap<String, Vec<Unused<'_>>> = HashMap::new();
+    let all = top.table("patch").and_then(|p| p.array("unused"));
+    for v in all.unwrap_or(&[]) {
+        if let Value::Table(t) = v
+            && let (Some(name), Some(version)) = (t.str("name"), t.str("version"))
+        {
+            let name = normalize_name(Ecosystem::Cargo, name);
+            out.entry(name).or_default().push(Unused {
+                version,
+                source: t.str("source"),
+            });
+        }
+    }
+    out
+}
+
 /// Whether the text has a control character that TOML forbids: any but a tab
 /// and the two line breaks. The TOML reader lets them pass, and does not take
 /// a lone carriage return for the end of a comment, as an editor does.

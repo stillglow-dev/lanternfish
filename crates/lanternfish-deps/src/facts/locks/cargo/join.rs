@@ -1,8 +1,49 @@
 //! Which entry of a `Cargo.lock` each module of a snapshot starts from, and
-//! whether its `Cargo.toml` still agrees with it.
+//! whether what is declared still agrees with it.
+//!
+//! # What must hold for `read`
+//!
+//! The lockfile is one solution for all packages of the repository that it
+//! holds. A change in one of them can add a package below another one, or
+//! move it to another version. So a module is read only if **every** manifest
+//! that decides on the content of the lockfile was read in full and agrees
+//! with it: that of each member of the workspace, of each package that one of
+//! them reaches by a path, also outside the workspace and through others, and
+//! the patches of the root. The entry of such a package has to list what the
+//! package asks for, all of it and nothing else. Whatever is not proven gives
+//! `partial` with a reason. Only a module that declares nothing is read
+//! whatever the others say: it has nothing indirect.
+//!
+//! What can decide on the content, by Cargo's documentation:
+//!
+//! | Declared | |
+//! |---|---|
+//! | `[dependencies]`, `[build-dependencies]`, `[target.*]` | compared |
+//! | `[dev-dependencies]` | compared for members, not locked for others |
+//! | `version` | compared with the version locked |
+//! | `path` | compared: name and version of the package there, and its own manifest; partial if that was not read |
+//! | `git` with `branch`, `tag`, `rev` | compared |
+//! | `registry-index` | compared |
+//! | `registry` | partial, unless it is `crates-io` |
+//! | `package` (a new name) | compared by the crate's own name |
+//! | `workspace = true` | compared, with the entry of the workspace filled in |
+//! | `optional` | compared: always locked for members, for others if a feature turns it on |
+//! | `features`, `default-features = false`, `[features]` with `name/feature` | compared for packages of the repository; partial for any other: the lockfile does not say which features it was made for |
+//! | `base` | partial: it stands for a path in Cargo's configuration |
+//! | `[workspace]`: `members`, `exclude`, `package.workspace` | compared; partial if they cannot be told |
+//! | `[patch]` | compared with what the lockfile uses and with its list of unused ones; partial for a source or a patch from a registry |
+//! | `[replace]` | partial |
+//! | `[patch]` in `.cargo/config.toml` at or above the lockfile | partial |
+//! | `package.version` | not compared: only the number in the entry is out of date. It counts where a range or a patch asks for it, and partial if a range of the package has several locked versions to choose from |
+//! | `package.name` | compared |
+//! | `resolver`, `rust-version`, `[profile]`, `[lints]`, `links`, `paths` and `[source]` in the configuration | do not decide on whether a lockfile is accepted |
+//!
+//! One thing cannot be seen: a package that asks for no features of a crate
+//! outside the repository, and asked for some, or for no default ones, when
+//! the lockfile was written.
 
 use super::super::join::{NOT_COMPARED, Place, Ranges, STALE, before_comparing};
-use super::super::{LockModule, LockOccurrence, LockStart, StartKind, StartsState};
+use super::super::{LockModule, LockOccurrence, LockStart, StartKind, StartsReason, StartsState};
 use super::*;
 use crate::model::ModuleIdx;
 use crate::parser::SourceFile;
@@ -15,8 +56,9 @@ mod tests;
 pub(crate) enum From<'m> {
     /// A registry.
     Registry(Index<'m>),
-    /// A folder.
-    Path,
+    /// A folder: the place in [`Covered::packages`] of the package there.
+    /// `None` when it was not read.
+    Path(Option<usize>),
     /// A git repository, and the branch, tag or commit in it:
     /// `("branch", "main")`.
     Git {
@@ -42,11 +84,7 @@ pub(crate) enum Index<'m> {
 pub(crate) enum Wants<'m> {
     Crate {
         range: Option<&'m str>,
-        /// `None` when `[patch]` or `[replace]` names the crate: it can then
-        /// come from anywhere.
-        from: Option<From<'m>>,
-        /// Whether it is asked for in a registry that is only named.
-        named: bool,
+        from: From<'m>,
     },
     /// It has a field that is not what Cargo takes there.
     Unclear,
@@ -62,33 +100,98 @@ pub(crate) struct Declared<'m> {
     pub(crate) wants: Wants<'m>,
 }
 
-/// A module that a lockfile is in force for.
+/// Whether the lockfile has to hold a package.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Held {
+    Always,
+    /// A patch leads to it, and nothing has to use that.
+    IfUsed,
+    /// It may be a member or not. That says nothing of the others.
+    Unsure,
+}
+
+/// A package of the repository, or a workspace that is none.
 #[derive(Debug)]
-pub(crate) struct Manifest<'m> {
-    pub(crate) module: ModuleIdx,
+pub(crate) struct Package<'m> {
     /// `None` for a workspace that is no package.
-    pub(crate) package: Option<&'m str>,
+    pub(crate) name: Option<&'m str>,
     /// `None` when it is not stated.
     pub(crate) version: Option<&'m str>,
     /// Whether the manifest was read in full.
     pub(crate) in_full: bool,
+    /// Whether `declared` is all that decides on its entry.
+    pub(crate) known: bool,
+    /// Whether some of that goes by the features that others ask for.
+    pub(crate) has_choices: bool,
+    pub(crate) held: Held,
+    /// Whether it has dependencies, also ones that are not locked.
+    pub(crate) declares: bool,
+    /// Those that are locked.
+    pub(crate) declared: Vec<Declared<'m>>,
+}
+
+/// What a patch puts in the place of a crate.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum By<'m> {
+    /// The package at this place in [`Covered::packages`].
+    Path(usize),
+    Other(From<'m>),
+    /// A folder that was not read, or a field that is not clear.
+    Unread,
+}
+
+/// One entry of `[patch]`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Patch<'m> {
+    /// The crate's own name.
+    pub(crate) name: &'m str,
+    /// The source in which it is patched: `crates-io`, the name of another
+    /// registry, or an address.
+    pub(crate) of: &'m str,
+    pub(crate) range: Option<&'m str>,
+    pub(crate) by: By<'m>,
+}
+
+/// A module that a lockfile is in force for.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Module {
+    pub(crate) module: ModuleIdx,
+    /// Its place in [`Covered::packages`].
+    pub(crate) package: usize,
     /// Whether it is sure that this lockfile is the one in force.
     pub(crate) in_force: bool,
-    pub(crate) declared: Vec<Declared<'m>>,
+}
+
+/// All that decides on what one lockfile holds.
+#[derive(Debug)]
+pub(crate) struct Covered<'m> {
+    pub(crate) packages: Vec<Package<'m>>,
+    pub(crate) patches: Vec<Patch<'m>>,
+    pub(crate) has_replace: bool,
+    /// Whether there is nothing else that decides.
+    pub(crate) all_known: bool,
+    pub(crate) modules: Vec<Module>,
 }
 
 /// Read a lockfile and join it with the modules it is in force for.
 pub(crate) fn occurrence(
     file: &SourceFile,
-    manifests: &[Manifest<'_>],
+    covered: &Covered<'_>,
     limits: &Limits,
     caps: &LockCaps,
 ) -> LockOccurrence {
     let (graph, modules) = read_beside(&file.bytes, limits, caps, |graph, beside| {
-        let mut lookup = beside.map(|b| Lookup::new(graph, b, manifests, caps));
-        manifests
+        let mut lookup = beside.map(|b| Lookup::new(graph, b, covered, caps));
+        let states = lookup.as_mut().map(|l| {
+            let states = l.packages();
+            let whole = l.whole(&states);
+            (states, whole)
+        });
+        let own = lookup.map(|l| l.own).unwrap_or_default();
+        covered
+            .modules
             .iter()
-            .map(|m| start(m, lookup.as_mut()))
+            .map(|m| start(m, covered, &own, states.as_ref()))
             .collect()
     });
     let mut o = LockOccurrence::read(file.path.clone(), file.blob_oid.clone(), graph);
@@ -106,56 +209,76 @@ struct Lookup<'g> {
     versioned: bool,
     /// Where each entry comes from; `None` for a package of this repository.
     sources: Vec<Option<Source<'g>>>,
-    /// Local entries by name.
-    local: HashMap<&'g str, Vec<u32>>,
-    /// The names that more than one module has. Cargo refuses two members
-    /// with one name, so one of them is no member, and the lockfile does not
-    /// say which.
-    shared: HashSet<String>,
+    beside: &'g Beside<'g>,
+    covered: &'g Covered<'g>,
+    /// The entry of each package.
+    own: Vec<Option<u32>>,
+    /// Those that a patch leads to: the crate's name, and the source in
+    /// which it is patched.
+    patched: HashMap<u32, (&'g str, &'g str)>,
+    /// The entries by the number of their name.
+    named: HashMap<u32, Vec<u32>>,
     /// The names of the entries as numbers.
     names: HashMap<&'g str, u32>,
     /// Those of the declarations; `None` for one that no entry has.
     declared: HashMap<Place<'g>, Option<u32>>,
     /// The children of each local entry, by the number of their name.
     children: HashMap<(u32, u32), Vec<u32>>,
+    /// The numbers of those names.
+    listed: HashMap<u32, Vec<u32>>,
+}
+
+/// What the lockfile has to say on one declaration.
+struct Compared {
+    state: StartsState,
+    /// The number of the name.
+    name: Option<u32>,
+    /// The children that are what is asked for.
+    met: Vec<u32>,
+}
+
+/// The declarations of one package on one name.
+#[derive(Default)]
+struct Claims {
+    /// The children that one of them is met by and by no other.
+    sure: HashSet<u32>,
+    /// The children that are among several for one of them.
+    one_of: HashSet<u32>,
+    /// How many have several.
+    open: usize,
 }
 
 impl<'g> Lookup<'g> {
     fn new(
         graph: &'g LockGraph,
         beside: &'g Beside<'g>,
-        manifests: &[Manifest<'_>],
+        covered: &'g Covered<'g>,
         caps: &'g LockCaps,
     ) -> Self {
-        let mut names = HashSet::new();
-        let shared = manifests
-            .iter()
-            .filter_map(|m| Some(normalize_name(Ecosystem::Cargo, m.package?)))
-            .filter(|name| !names.insert(name.clone()))
-            .collect();
-        let mut local: HashMap<&str, Vec<u32>> = HashMap::new();
-        for (n, e) in graph.entries.iter().enumerate() {
-            if e.source == EntrySource::Local {
-                local.entry(&e.name).or_default().push(n as u32);
-            }
-        }
         let mut names: HashMap<&str, u32> = HashMap::new();
-        for e in &graph.entries {
+        let mut named: HashMap<u32, Vec<u32>> = HashMap::new();
+        for (n, e) in graph.entries.iter().enumerate() {
             let next = names.len() as u32;
-            names.entry(&e.name).or_insert(next);
+            let name = *names.entry(&e.name).or_insert(next);
+            named.entry(name).or_default().push(n as u32);
         }
         let mut children: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+        let mut listed: HashMap<u32, Vec<u32>> = HashMap::new();
         for e in &graph.edges {
             let entry = |n: u32| graph.entries.get(n as usize);
             if let (Some(parent), Some(child)) = (entry(e.parent), entry(e.child)) {
                 if parent.source == EntrySource::Local
                     && let Some(name) = names.get(child.name.as_str())
                 {
-                    children.entry((e.parent, *name)).or_default().push(e.child);
+                    let same = children.entry((e.parent, *name)).or_default();
+                    if same.is_empty() {
+                        listed.entry(e.parent).or_default().push(*name);
+                    }
+                    same.push(e.child);
                 }
             }
         }
-        let declared: usize = manifests.iter().map(|m| m.declared.len()).sum();
+        let declared: usize = covered.packages.iter().map(|p| p.declared.len()).sum();
         let size = declared + graph.entries.len();
         let mut texts = Texts::default();
         let crates_io = CRATES_IO.map(|url| texts.number(url, Form::Index));
@@ -164,7 +287,7 @@ impl<'g> Lookup<'g> {
             .iter()
             .map(|s| Some(source(&mut texts, (*s)?, beside.versioned)))
             .collect();
-        Lookup {
+        let mut out = Lookup {
             graph,
             caps,
             texts,
@@ -172,101 +295,486 @@ impl<'g> Lookup<'g> {
             crates_io,
             versioned: beside.versioned,
             sources,
-            local,
-            shared,
+            beside,
+            own: own_entries(graph, covered, caps),
+            covered,
             names,
             declared: HashMap::new(),
             children,
-        }
-    }
-
-    /// The module's own entry. If its version is not the manifest's but no
-    /// other package has the name, only that number is out of date: Cargo
-    /// changes it without looking for other packages.
-    fn own(&self, m: &Manifest<'_>) -> Option<u32> {
-        let name = normalize_name(Ecosystem::Cargo, m.package?);
-        if self.shared.contains(&name) {
-            return None;
-        }
-        let all = self.local.get(name.as_str())?;
-        if all.len() > self.caps.candidates {
-            return None;
-        }
-        let version = |n: &&u32| {
-            let e = self.graph.entries.get(**n as usize);
-            e.is_some_and(|e| m.version == Some(e.version.as_str()))
+            listed,
+            patched: HashMap::new(),
+            named,
         };
-        match (all.iter().find(version), all.as_slice()) {
-            (Some(n), _) => Some(*n),
-            (None, [n]) => Some(*n),
-            _ => None,
+        for p in &covered.patches {
+            for n in out.led_to(p) {
+                out.patched.insert(n, (p.name, p.of));
+            }
+        }
+        out
+    }
+
+    /// The entries of a name; `None` for too many.
+    fn entries_of(&mut self, name: &'g str) -> Option<Vec<u32>> {
+        let all = self.name(name).and_then(|n| self.named.get(&n));
+        match all {
+            None => Some(Vec::new()),
+            Some(all) if all.len() > self.caps.candidates => None,
+            Some(all) => Some(all.clone()),
         }
     }
 
-    /// Cargo merges the sections of a manifest, but lists a crate once per
-    /// version. So a declaration agrees if one of them is what it asks for.
-    fn compare(&mut self, own: u32, d: &Declared<'g>) -> StartsState {
-        let (range, from, named) = match d.wants {
-            Wants::Crate { range, from, named } => (range, from, named),
-            Wants::Unclear => return NOT_COMPARED,
-            Wants::Nothing => return STALE,
+    /// The entries that a patch leads to.
+    fn led_to(&mut self, p: &Patch<'g>) -> Vec<u32> {
+        match p.by {
+            By::Path(i) => self.own[i].into_iter().collect(),
+            By::Other(from @ From::Git { .. }) => {
+                let from = asked(&mut self.texts, from, self.versioned);
+                let mut all = self.entries_of(p.name).unwrap_or_default();
+                all.retain(|n| self.is_from(from, *n));
+                all
+            }
+            By::Other(_) | By::Unread => Vec::new(),
+        }
+    }
+
+    /// The state of each package by its own manifest.
+    fn packages(&mut self) -> Vec<StartsState> {
+        let covered = self.covered;
+        let of = |(i, p)| self.package(i, p);
+        covered.packages.iter().enumerate().map(of).collect()
+    }
+
+    fn package(&mut self, i: usize, p: &'g Package<'g>) -> StartsState {
+        let mut state = before_comparing(p.in_full, p.declares, true);
+        let covered = self.covered;
+        if !p.known {
+            state = state.first(NOT_COMPARED);
+        }
+        let Some(own) = self.own[i] else {
+            // One that declares nothing needs nothing.
+            return match p.declares {
+                true => state.first(StartsState::NoOwnEntry),
+                false => state,
+            };
         };
         if self.graph.status().edges_state() == LockState::NotRead {
-            return NOT_COMPARED;
+            return state.first(if p.declares { NOT_COMPARED } else { state });
         }
-        let name = match self.declared.get(&Place(d.name)) {
-            Some(known) => *known,
-            None => {
-                let name = self.names.get(compared_name(d.name).as_str()).copied();
-                self.declared.insert(Place(d.name), name);
-                name
+        let entry = self.graph.entries.get(own as usize);
+        let has_moved = entry.is_some_and(|e| p.version != Some(e.version.as_str()));
+        let mut claims: HashMap<u32, Claims> = HashMap::new();
+        for d in &p.declared {
+            let compared = self.compare(own, d);
+            if has_moved && self.has_choice(d) {
+                state = state.first(NOT_COMPARED);
             }
-        };
-        let mut state = STALE;
-        let listed = name.and_then(|name| self.children.get(&(own, name)));
-        let listed = listed.map_or(&[][..], Vec::as_slice);
-        if listed.len() > self.caps.candidates {
-            return NOT_COMPARED;
-        }
-        let from = from.map(|from| asked(&mut self.texts, from, self.versioned));
-        for n in listed {
-            let n = *n as usize;
-            let (Some(e), Some(source)) = (self.graph.entries.get(n), self.sources.get(n)) else {
+            state = state.first(compared.state);
+            let Some(name) = compared.name else {
                 continue;
             };
-            let same_source = from.is_none_or(|from| match (from, source) {
-                (Asked::Path, _) => e.source == EntrySource::Local,
-                // The address of a folder is none of a registry.
-                (Asked::CratesIo | Asked::Named | Asked::Index(_), _)
-                    if e.source != EntrySource::Registry =>
-                {
-                    false
+            let claims = claims.entry(name).or_default();
+            match compared.met[..] {
+                [] => {}
+                [one] => {
+                    claims.sure.insert(one);
                 }
-                (Asked::CratesIo, Some(Source::Index(n))) => self.crates_io.contains(n),
-                (Asked::Named, Some(Source::Index(n))) => !self.crates_io.contains(n),
-                (Asked::Index(index), Some(Source::Index(n))) => index == *n,
-                (Asked::Git(repository, at), Some(Source::Git(n, locked_at))) => {
-                    repository == *n && same_at(at, *locked_at)
+                _ => {
+                    claims.one_of.extend(compared.met);
+                    claims.open += 1;
                 }
-                _ => false,
-            });
-            if !same_source {
-                continue;
             }
-            let fits = match (range, from) {
-                (None, _) | (_, Some(Asked::Path)) => Some(true),
-                (Some(range), _) => self.ranges.satisfied(range, &e.version),
-            };
-            match fits {
-                // Whether that is the registry is not known.
-                Some(true) if named && e.source == EntrySource::Registry => state = NOT_COMPARED,
-                Some(true) => return StartsState::Read,
-                Some(false) => {}
-                None => state = NOT_COMPARED,
+        }
+        if state == STALE && covered.has_replace {
+            // What takes the place of a crate is not compared.
+            return NOT_COMPARED;
+        }
+        if state == StartsState::Read || !p.declares {
+            // What is listed and not asked for any more leads to packages
+            // that Cargo would drop.
+            let empty = Claims::default();
+            for name in self.listed.get(&own).map_or(&[][..], Vec::as_slice) {
+                let claims = claims.get(name).unwrap_or(&empty);
+                let listed = self.children.get(&(own, *name));
+                let rest = listed.into_iter().flatten();
+                let rest: Vec<&u32> = rest.filter(|n| !claims.sure.contains(n)).collect();
+                if rest.is_empty() {
+                    continue;
+                }
+                if rest.len() > claims.open || rest.iter().any(|n| !claims.one_of.contains(n)) {
+                    return STALE;
+                }
+                // The one that has several may be met by another one, and
+                // this one be left from before.
+                state = NOT_COMPARED;
             }
         }
         state
     }
+
+    /// The state of the lockfile as a whole: every package that it has to
+    /// hold counts for each module.
+    fn whole(&mut self, packages: &[StartsState]) -> StartsState {
+        let rest = self.rest();
+        let all = self.covered.packages.iter().zip(&self.own).zip(packages);
+        all.filter(|((p, own), _)| match p.held {
+            Held::Always => true,
+            Held::IfUsed => own.is_some(),
+            Held::Unsure => false,
+        })
+        .fold(rest, |whole, (_, state)| {
+            whole.first(match state {
+                StartsState::Read => StartsState::Read,
+                StartsState::NoOwnEntry => STALE,
+                StartsState::Partial(StartsReason::StaleLockfile) => STALE,
+                _ => NOT_COMPARED,
+            })
+        })
+    }
+
+    /// What else decides on the content: the patches, and packages of the
+    /// repository that the lockfile has and no manifest accounts for.
+    fn rest(&mut self) -> StartsState {
+        let covered = self.covered;
+        let mut state = StartsState::Read;
+        if !covered.all_known || covered.has_replace {
+            state = NOT_COMPARED;
+        }
+        for p in &covered.patches {
+            state = state.first(self.patch(p));
+        }
+        // What is not accounted for can belong to one that was not read.
+        let all_known = covered.all_known && covered.packages.iter().all(|p| p.known);
+        let held: HashSet<u32> = self.own.iter().flatten().copied().collect();
+        for (n, e) in self.graph.entries.iter().enumerate() {
+            let is_known = e.source != EntrySource::Local
+                || held.contains(&(n as u32))
+                || covered.has_replace
+                || !all_known;
+            let is_replaced = e.flags.is_some_and(|f| f & flag::REPLACED != 0);
+            if !is_known || (is_replaced && !covered.has_replace) {
+                state = state.first(STALE);
+            }
+        }
+        // Only a patch leads from a package of a registry to one that is in
+        // none, and from one that is not in the repository to one that is.
+        // Which features a package from elsewhere asks for is not known.
+        let own = covered.packages.iter().zip(&self.own);
+        let choices: HashSet<u32> = own
+            .filter_map(|(p, own)| own.filter(|_| p.has_choices))
+            .collect();
+        for e in &self.graph.edges {
+            let entry = |n: u32| self.graph.entries.get(n as usize);
+            let (Some(parent), Some(child)) = (entry(e.parent), entry(e.child)) else {
+                continue;
+            };
+            if parent.source != EntrySource::Local && choices.contains(&e.child) {
+                state = state.first(NOT_COMPARED);
+            }
+            let asks_for_patch = match (parent.source, child.source) {
+                (EntrySource::Registry, EntrySource::Registry) | (EntrySource::Local, _) => None,
+                (EntrySource::Git, EntrySource::Registry) => None,
+                (EntrySource::Git, EntrySource::Git) => {
+                    let repository = |n: u32| match self.sources.get(n as usize) {
+                        Some(Some(Source::Git(url, _))) => Some(*url),
+                        _ => None,
+                    };
+                    // A repository can depend on another one.
+                    (repository(e.parent) != repository(e.child)).then_some(NOT_COMPARED)
+                }
+                _ => Some(STALE),
+            };
+            let Some(without) = asks_for_patch else {
+                continue;
+            };
+            if !self.patched.contains_key(&e.child) {
+                state = state.first(without);
+            }
+        }
+        state
+    }
+
+    /// A patch is in use, or the lockfile says that it is not. One that it
+    /// does not know was added later.
+    fn patch(&mut self, p: &Patch<'g>) -> StartsState {
+        let of = match p.of {
+            "crates-io" => Asked::CratesIo,
+            url if url.contains("://") => {
+                let git = From::Git { url, at: None };
+                asked(&mut self.texts, git, self.versioned)
+            }
+            _ => return NOT_COMPARED,
+        };
+        let Some(all) = self.entries_of(p.name) else {
+            return NOT_COMPARED;
+        };
+        let beside = self.beside;
+        let unused = beside.unused.get(&compared_name(p.name));
+        let unused = unused.map_or(&[][..], Vec::as_slice);
+        if unused.len() > self.caps.candidates {
+            return NOT_COMPARED;
+        }
+        let used = self.led_to(p).first().copied();
+        let used = used.and_then(|n| self.graph.entries.get(n as usize));
+        match p.by {
+            By::Unread | By::Other(From::Registry(_) | From::Path(_)) => return NOT_COMPARED,
+            By::Path(i) => {
+                let package = &self.covered.packages[i];
+                if package.name != Some(p.name) {
+                    return STALE;
+                }
+                let version = package.version.unwrap_or("0.0.0");
+                if used.is_some_and(|e| e.version != version) {
+                    // The new one can be a version that nobody asks for.
+                    return NOT_COMPARED;
+                }
+                let is_this = |u: &Unused<'_>| u.source.is_none() && u.version == version;
+                if used.is_none() && !unused.iter().any(is_this) {
+                    return STALE;
+                }
+            }
+            By::Other(from) => {
+                let from = asked(&mut self.texts, from, self.versioned);
+                if let Some(e) = used {
+                    match p
+                        .range
+                        .map(|range| self.ranges.satisfied(range, &e.version))
+                    {
+                        None | Some(Some(true)) => {}
+                        Some(Some(false)) => return STALE,
+                        Some(None) => return NOT_COMPARED,
+                    }
+                } else if !unused.iter().any(|u| {
+                    let at = u.source;
+                    let at = at.map(|at| source(&mut self.texts, at, self.versioned));
+                    is_same(from, at)
+                }) {
+                    return STALE;
+                }
+            }
+        }
+        // It is there, and so is a version from the patched source in whose
+        // place Cargo could have taken it: then it can be there for another
+        // reason, and the patch be new.
+        let class = |n: &u32| {
+            self.graph
+                .entries
+                .get(*n as usize)
+                .map(|e| compatible_class(&e.version))
+        };
+        let is_open = used.is_some_and(|used| {
+            let used = Some(compatible_class(&used.version));
+            all.iter().any(|n| self.is_of(of, *n) && class(n) == used)
+        });
+        if is_open {
+            NOT_COMPARED
+        } else {
+            StartsState::Read
+        }
+    }
+
+    /// Whether an entry is from the source that a patch is for, whatever
+    /// branch, tag or commit it has.
+    fn is_of(&self, of: Asked, n: u32) -> bool {
+        match (of, self.sources.get(n as usize)) {
+            (Asked::Git(url, _), Some(Some(Source::Git(repository, _)))) => url == *repository,
+            // The address of another registry.
+            (Asked::Git(..), Some(Some(Source::Index(_)))) => true,
+            _ => self.is_from(of, n),
+        }
+    }
+
+    /// Whether an entry comes from where a crate is asked for.
+    fn is_from(&self, from: Asked, n: u32) -> bool {
+        let n = n as usize;
+        let (Some(e), Some(source)) = (self.graph.entries.get(n), self.sources.get(n)) else {
+            return false;
+        };
+        match from {
+            // The address of a folder is none of a registry.
+            Asked::Git(..) => is_same(from, *source),
+            _ => {
+                e.source == EntrySource::Registry
+                    && match (from, source) {
+                        (Asked::CratesIo, Some(Source::Index(n))) => self.crates_io.contains(n),
+                        (Asked::Named, Some(Source::Index(n))) => !self.crates_io.contains(n),
+                        _ => is_same(from, *source),
+                    }
+            }
+        }
+    }
+
+    /// The number of a declared name; `None` for one that no entry has.
+    fn name(&mut self, declared: &'g str) -> Option<u32> {
+        if let Some(known) = self.declared.get(&Place(declared)) {
+            return *known;
+        }
+        let name = self.names.get(compared_name(declared).as_str()).copied();
+        self.declared.insert(Place(declared), name);
+        name
+    }
+
+    /// Cargo merges the sections of a manifest, but lists a crate once per
+    /// version. So a declaration agrees if one of them is what it asks for.
+    fn compare(&mut self, own: u32, d: &Declared<'g>) -> Compared {
+        let only = |state| Compared {
+            state,
+            name: None,
+            met: Vec::new(),
+        };
+        let (range, from) = match d.wants {
+            Wants::Crate { range, from } => (range, from),
+            Wants::Unclear => return only(NOT_COMPARED),
+            Wants::Nothing => return only(STALE),
+        };
+        let Some(name) = self.name(d.name) else {
+            return only(STALE);
+        };
+        let to = match from {
+            From::Path(None) => return only(NOT_COMPARED),
+            From::Path(Some(i)) => {
+                let package = &self.covered.packages[i];
+                if package.name != Some(d.name) {
+                    // Cargo finds no such package in the folder.
+                    return only(STALE);
+                }
+                Some((self.own[i], package.version.unwrap_or("0.0.0")))
+            }
+            _ => None,
+        };
+        let listed = self.children.get(&(own, name));
+        let listed = listed.map_or(&[][..], Vec::as_slice);
+        if listed.len() > self.caps.candidates {
+            return only(NOT_COMPARED);
+        }
+        let asked_from = asked(&mut self.texts, from, self.versioned);
+        let mut out = Compared {
+            state: STALE,
+            name: Some(name),
+            met: Vec::new(),
+        };
+        for n in listed {
+            let version = match to {
+                Some((entry, version)) if entry == Some(*n) => version,
+                Some(_) => continue,
+                None if self.is_from(asked_from, *n) || self.is_patched(d.name, from, *n) => {
+                    &self.graph.entries[*n as usize].version
+                }
+                None => continue,
+            };
+            match range.map(|range| self.ranges.satisfied(range, version)) {
+                None | Some(Some(true)) => out.met.push(*n),
+                Some(Some(false)) => {}
+                Some(None) => out.state = NOT_COMPARED,
+            }
+        }
+        if !out.met.is_empty() {
+            // Which registry has the name is not known.
+            out.state = match from {
+                From::Registry(Index::Named) => NOT_COMPARED,
+                _ => StartsState::Read,
+            };
+        }
+        out
+    }
+
+    /// Whether more than one entry is what is asked for. For a package with
+    /// a new version Cargo chooses among them again.
+    fn has_choice(&mut self, d: &Declared<'g>) -> bool {
+        let Wants::Crate { range, from } = d.wants else {
+            return false;
+        };
+        if matches!(from, From::Path(_)) {
+            return false;
+        }
+        let Some(all) = self.entries_of(d.name) else {
+            return true;
+        };
+        let asked_from = asked(&mut self.texts, from, self.versioned);
+        let mut found = 0;
+        for n in all {
+            let entries = &self.graph.entries;
+            if (self.is_from(asked_from, n) || self.is_patched(d.name, from, n))
+                && range.is_none_or(|range| {
+                    let fits = self.ranges.satisfied(range, &entries[n as usize].version);
+                    fits != Some(false)
+                })
+            {
+                found += 1;
+            }
+        }
+        found > 1
+    }
+
+    /// Whether a patch leads from what is asked for to this entry.
+    fn is_patched(&self, name: &str, from: From<'g>, n: u32) -> bool {
+        self.patched.get(&n).is_some_and(|(patched, of)| {
+            *patched == name
+                && match from {
+                    From::Registry(Index::CratesIo) => *of == "crates-io",
+                    _ => *of != "crates-io",
+                }
+        })
+    }
+}
+
+/// The entry of each package. If its version is not the manifest's but no
+/// other one has the name, only that number is out of date: Cargo changes it
+/// without looking for other packages. Two packages with one name and version
+/// have none: Cargo refuses that, so one of them is no member, and the
+/// lockfile does not say which.
+fn own_entries(graph: &LockGraph, covered: &Covered<'_>, caps: &LockCaps) -> Vec<Option<u32>> {
+    let mut local: HashMap<&str, Vec<u32>> = HashMap::new();
+    for (n, e) in graph.entries.iter().enumerate() {
+        if e.source == EntrySource::Local {
+            local.entry(&e.name).or_default().push(n as u32);
+        }
+    }
+    let names = covered.packages.iter();
+    let names: Vec<Option<String>> = names
+        .map(|p| Some(normalize_name(Ecosystem::Cargo, p.name?)))
+        .collect();
+    let mut versions: HashMap<&str, HashMap<Option<&str>, usize>> = HashMap::new();
+    for (name, p) in names.iter().zip(&covered.packages) {
+        if let Some(name) = name {
+            let same = versions.entry(name).or_default();
+            *same.entry(p.version).or_default() += 1;
+        }
+    }
+    let of = |(name, p): (&Option<String>, &Package<'_>)| {
+        let name = name.as_deref()?;
+        let same = versions.get(name)?;
+        if same.get(&p.version).copied().unwrap_or_default() > 1 {
+            return None;
+        }
+        let all = local.get(name)?;
+        if all.len() > caps.candidates {
+            return None;
+        }
+        let version = |n: &&u32| {
+            let e = graph.entries.get(**n as usize);
+            e.is_some_and(|e| p.version == Some(e.version.as_str()))
+        };
+        match (all.iter().find(version), all.as_slice()) {
+            (Some(n), _) => Some(*n),
+            (None, [n]) if same.len() == 1 => Some(*n),
+            _ => None,
+        }
+    };
+    names.iter().zip(&covered.packages).map(of).collect()
+}
+
+/// The part of a version that two versions share if one can take the place
+/// of the other.
+fn compatible_class(version: &str) -> &str {
+    let mut end = 0;
+    for part in version.split('.') {
+        end += part.len();
+        if part != "0" {
+            break;
+        }
+        end += 1;
+    }
+    version.get(..end).unwrap_or(version)
 }
 
 /// A declared name in the form in which names are compared.
@@ -276,40 +784,40 @@ pub(crate) fn compared_name(name: &str) -> String {
     normalize_name(Ecosystem::Cargo, name)
 }
 
-fn start<'g>(m: &Manifest<'g>, lookup: Option<&mut Lookup<'g>>) -> LockModule {
+/// `states`: that of each package, and that of the lockfile as a whole; `None` when the
+/// entries were not read.
+fn start(
+    m: &Module,
+    covered: &Covered<'_>,
+    own: &[Option<u32>],
+    states: Option<&(Vec<StartsState>, StartsState)>,
+) -> LockModule {
+    let p = &covered.packages[m.package];
+    let own = own.get(m.package).copied().flatten();
     let mut out = LockModule {
         module: m.module,
-        state: before_comparing(m.in_full, !m.declared.is_empty(), lookup.is_some()),
+        state: before_comparing(p.in_full, p.declares, states.is_some()),
         starts: Vec::new(),
     };
+    out.starts.extend(own.map(|entry| LockStart {
+        entry,
+        kind: StartKind::Own,
+    }));
     if !m.in_force {
         // Another lockfile can be, so that this one lacks something, or has
         // it, says nothing.
         out.state = out.state.first(NOT_COMPARED);
+        return out;
     }
-    let Some(lookup) = lookup else {
+    let Some((packages, whole)) = states else {
         return out;
     };
-    let own = lookup.own(m);
-    if !m.in_force {
-        out.starts.extend(own.map(|entry| LockStart {
-            entry,
-            kind: StartKind::Own,
-        }));
-        return out;
-    }
-    match own {
-        Some(own) => {
-            out.starts.push(LockStart {
-                entry: own,
-                kind: StartKind::Own,
-            });
-            for d in &m.declared {
-                out.state = out.state.first(lookup.compare(own, d));
-            }
-        }
-        None if m.declared.is_empty() => {}
-        None => out.state = out.state.first(StartsState::NoOwnEntry),
+    if p.declares {
+        out.state = out.state.first(packages[m.package]).first(*whole);
+    } else if packages[m.package] == STALE {
+        // It has nothing indirect, whatever the others say, but its entry
+        // still leads to something.
+        out.state = out.state.first(STALE);
     }
     out
 }
@@ -380,7 +888,7 @@ fn asked<'t>(texts: &mut Texts<'t>, from: From<'t>, versioned: bool) -> Asked {
         From::Registry(Index::CratesIo) => Asked::CratesIo,
         From::Registry(Index::Named) => Asked::Named,
         From::Registry(Index::At(url)) => Asked::Index(texts.number(url, Form::Index)),
-        From::Path => Asked::Path,
+        From::Path(_) => Asked::Path,
         From::Git { url, at } => {
             let at = at.filter(|at| !implied(*at, versioned));
             let at = at.map(|(kind, name)| AskedAt {
@@ -418,6 +926,16 @@ fn source<'g>(texts: &mut Texts<'g>, source: &'g str, versioned: bool) -> Source
         .filter(|at| !implied(*at, versioned))
         .map(|(kind, name)| (kind, texts.number(name, Form::AsWritten)));
     Source::Git(texts.number(url, Form::Repository), at)
+}
+
+fn is_same(asked: Asked, source: Option<Source<'_>>) -> bool {
+    match (asked, source) {
+        (Asked::Index(asked), Some(Source::Index(n))) => asked == n,
+        (Asked::Git(asked, at), Some(Source::Git(n, locked_at))) => {
+            asked == n && same_at(at, locked_at)
+        }
+        _ => false,
+    }
 }
 
 /// Whether naming this branch says as much as naming none.
