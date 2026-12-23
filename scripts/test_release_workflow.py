@@ -713,7 +713,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         may still hold its output: that must not hang the test."""
         import subprocess
         try:
-            p.communicate(timeout=limit)
+            if not p.stdout.closed:
+                p.communicate(timeout=limit)
         except subprocess.TimeoutExpired:
             p.stdout.close()
             p.stderr.close()
@@ -757,7 +758,8 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                              preexec_fn=self.default_signals)
         try:
             drive(p)
-            out, err = p.communicate(timeout=60)
+            out, err = ("", "") if p.stdout.closed else p.communicate(timeout=60)
+            p.wait(timeout=60)
         except subprocess.TimeoutExpired:
             self.fail("did not stop on the signal")
         finally:
@@ -858,6 +860,14 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                         time.sleep(0.3)
                         (self.fake / "go").write_text("")
                     self.assertEqual(self.interrupted({"FAKE_HANG": "test", "STOP_CALL": call, "STOP_AT": "forked"}, drive), 143)
+
+    def test_a_time_limit_holds_when_nobody_reads_the_output(self):
+        def drive(p):
+            self.await_file("hanging")
+            p.stdout.close()
+            p.stderr.close()
+        rc = self.interrupted({"FAKE_HANG": "install", "LF_BREW_TIMEOUT": "3"}, drive)
+        self.assertEqual(rc, 124)
 
     def test_these_tests_do_not_depend_on_the_callers_signals(self):
         import os, signal

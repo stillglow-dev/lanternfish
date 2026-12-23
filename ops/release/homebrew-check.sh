@@ -192,7 +192,6 @@ rc = None
 while rc is None and not got:
     rc = wait(0.2)
     if rc is None and time.monotonic() > end:
-        sys.stderr.write("homebrew-check.sh: TIMEOUT: %s ran over %s s; killed\n" % (sys.argv[3], sys.argv[1]))
         got.append(124)
 if not got:
     sys.exit(rc)
@@ -203,6 +202,11 @@ signal_group(signal.SIGTERM)
 wait(5)
 signal_group(signal.SIGKILL)
 p.wait()
+if got[0] == 124:  # said last: the reader may be gone, and the write fail
+    try:
+        os.write(2, ("homebrew-check.sh: TIMEOUT: %s ran over %s s; killed\n" % (sys.argv[3], sys.argv[1])).encode())
+    except OSError:
+        pass
 sys.exit(got[0])
 PY
 limited() {
