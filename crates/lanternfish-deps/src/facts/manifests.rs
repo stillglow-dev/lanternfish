@@ -738,7 +738,7 @@ pub fn without_fact(
 /// The MSBuild properties that lead to the toolset's own files. Any other
 /// `$(MSBuild...)`, such as `$(MSBuildThisFileDirectory)`, can lead to a file
 /// of the project.
-const TOOLSET: [&str; 5] = [
+pub(crate) const TOOLSET: [&str; 5] = [
     "$(msbuildtoolspath",
     "$(msbuildbinpath",
     "$(msbuildextensionspath",
