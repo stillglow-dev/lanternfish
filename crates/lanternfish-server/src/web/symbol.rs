@@ -418,8 +418,10 @@ fn part(h: &mut Html, head: &str, rows: &[&NavRowV], sym: &str, open: bool) {
 /// Where `sym` is in `text`, the shown line of `row`. The row's offsets
 /// are the raw line's. In an altered text each U+FFFD (3 bytes) stands for
 /// 1 to 3 raw bytes, so the name lies at the raw offset or up to 2 bytes
-/// later per U+FFFD before it. `None` (no mark) when several places fit,
-/// or when the line was cut and the place may lie past the cut.
+/// later per U+FFFD before it. The places are the tool's own
+/// ([`crate::nav::occurrences`]: whole words, overlapping ones included), so
+/// the right one is always among them. `None` (no mark) when several fit, or
+/// when the line was cut and the place may lie past the cut.
 fn symbol_span(row: &NavRowV, text: &str, sym: &str) -> Option<(usize, usize)> {
     let (a, b) = (row.col_start as usize, row.col_end as usize);
     if !row.text_lossy {
@@ -428,7 +430,8 @@ fn symbol_span(row: &NavRowV, text: &str, sym: &str) -> Option<(usize, usize)> {
     if row.line_cut || sym.is_empty() {
         return None;
     }
-    let mut fits = text.match_indices(sym).map(|(at, _)| at).filter(|&at| {
+    let places = crate::nav::occurrences(text.as_bytes(), sym.as_bytes());
+    let mut fits = places.into_iter().filter(|&at| {
         let altered = text[..at].matches(char::REPLACEMENT_CHARACTER).count();
         (a..=a + 2 * altered).contains(&at)
     });
