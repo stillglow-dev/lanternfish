@@ -1309,6 +1309,8 @@ fn an_override_has_to_be_in_the_lockfile() {
         (r#"{"a":{"b":"1.1.0"}}"#, "1.1.0", "read"),
         (r#"{"gone":{"b":"1.0.0"}}"#, "1.1.0", "read"),
         (r#"{"b@^1.0.0":"1.0.0"}"#, "1.1.0", NOT_COMPARED),
+        // Without a text for `b` itself npm takes the range of the key.
+        (r#"{"b@1.0.0":{"c":"1.0.0"}}"#, "1.1.0", NOT_COMPARED),
         // Not a version.
         (r#"{"b":"o/b"}"#, "1.1.0", NOT_COMPARED),
         (r#"{"b":"npm:b@1.1.0"}"#, "1.1.0", NOT_COMPARED),
