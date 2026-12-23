@@ -404,7 +404,7 @@ fn enter<'t>(
     }
     let of_script = !(v.is_definition(head.start) || own.functions.contains(word));
     if word == "dependencies" {
-        if !blocks || (out.of == In::Suite && head.start == at) {
+        if !blocks {
             return Some(Place {
                 of: In::Any,
                 ..*out
@@ -414,17 +414,10 @@ fn enter<'t>(
             || v.back(head.start, 1).is_some_and(|b| {
                 b.is_id("else") || [')', '>', ':', '{'].iter().any(|&c| b.is_p(c))
             });
-        let sets = out.within || WITHIN.contains(&v.text(head.start)) || {
-            let first = v.text(head.start);
-            first.ends_with("Main") || first.ends_with("Extension")
-        };
-        let bare = !out.lost && begins && v.known_project(head.start, at, out);
-        // The variable of a closure over projects says itself whose it is.
-        let own = head.start != at
-            && begins
-            && out.var == Some((v.text(head.start), true))
-            && v.known_project(head.start, at, out);
-        let is = of_script && (bare || own || (sets && !(out.lost && !out.within)));
+        let first = v.text(head.start);
+        let sets = out.within || WITHIN.contains(&first) || first == "kotlinExtension";
+        let whose = sets || v.known_project(head.start, at, out);
+        let is = of_script && begins && !out.lost && whose;
         return is.then_some(Place {
             of: In::Any,
             ..*out
@@ -486,22 +479,20 @@ fn enter<'t>(
         return Some(next);
     }
     let mut project = false;
-    if next.within || word == "testing" || of != In::Any {
+    if next.within || matches!(of, In::Testing | In::Suites | In::Suite) {
         // The project stays the same.
     } else if OTHERS.contains(&word) {
         project = true;
-        let known = single || (receiver != "rootProject" && v.known_project(head.start, at, out));
+        let known = receiver != "rootProject" && v.known_project(head.start, at, out);
         next.lost |= !known;
-        // It is the scanner that knows, also in a function.
-        next.lost &= !(known && word == "project");
     } else if ON_IT.contains(&word) {
         // `with(x) { ... }`: on its argument.
-        let arg = v.p(at + 1, '(') && at + 2 < i && !v.p(at + 2, ')') && !v.p(at + 2, '{');
+        let arg = v.p(at + 1, '(') && !v.p(at + 2, ')') && !v.p(at + 2, '{');
         let own = !arg || (v.id(at + 2, "project") || v.id(at + 2, "this")) && v.p(at + 3, ')');
         let on = single || (direct && ["project", "this"].contains(&receiver));
         next.lost |= !(own && on);
     } else if SAME.contains(&word) {
-        project = direct && !single && over.contains(&receiver);
+        project = direct && over.contains(&receiver);
         let evaluated = word.ends_with("Evaluate");
         // `project(":a").plugins.withId("x") { ... }` is for that one.
         let mine = ["buildscript", "pluginManager", "plugins", "this"].contains(&receiver)
