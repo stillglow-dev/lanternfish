@@ -76,7 +76,7 @@ lanternfish-harness lanternfish-harness zoekt::tests::zoekt_index_refuses_a_refr
 # What a script test may say it skipped, as an extended pattern of the whole
 # line. macOS gives its users the group staff, never one of their own, and it
 # has no /dev/full.
-SCRIPT_MAY_SKIP='^skip \[.*\] (the user.s own private group: |full: no /dev/full here$)'
+SCRIPT_MAY_SKIP='^skip \[[^]]*\] (the user.s own private group: |full: no /dev/full here$)'
 
 rows() { # table: its rows, without the empty ones
   printf '%s\n' "$1" | sed '/^ *$/d'

@@ -254,6 +254,20 @@ check "... unless every Mac skips it" 0 "$rc" "$out" "ok    ops/bad-test.sh"
 printf 'echo "skip [sh] full: no /dev/full here"\n' >"$TMP/repo/ops/bad-test.sh"
 run good scripts
 check "... as a full disk: macOS has no /dev/full" 0 "$rc" "$out" "ok    ops/bad-test.sh"
+# Nothing but these two lines, whole and as they are written.
+for w in "skip [sh] another check: no such tool" \
+  "skip [sh] full: no /dev/full here, and no such tool" \
+  "skip [sh] full: no such tool" \
+  "skip [sh] the user's own private group, and another check" \
+  "skip the user's own private group: not named after it" \
+  "skip full: no /dev/full here" \
+  "skip [sh the user's own private group: not named after it" \
+  "skip [sh] another check; [sh] full: no /dev/full here" \
+  "skip another check, then skip [sh] full: no /dev/full here"; do
+  printf 'echo "%s"\n' "$w" >"$TMP/repo/ops/bad-test.sh"
+  run good scripts
+  check "... and not: $w" 1 "$rc" "$out" "FAIL  ops/bad-test.sh: skipped a check"
+done
 rm "$TMP/repo/ops/bad-test.sh" "$TMP/repo/ops/test_good.py" "$TMP/repo/scripts/good-test.sh"
 run good scripts
 check "no test file at all fails" 1 "$rc" "$out" "no test file was found"
