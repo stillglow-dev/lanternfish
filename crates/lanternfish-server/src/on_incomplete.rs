@@ -19,7 +19,8 @@
 //!   `read_commit` cut included: its cursor continues the changes. The
 //!   refusal carries the envelope's own `complete`, `truncation_reason`
 //!   kind, `skipped[]` and `index_lag_s` (D41's `Lanternfish` block) and
-//!   nothing else: no row, count, snapshot or cursor.
+//!   nothing else: no row, count, snapshot or cursor. When more than one
+//!   cut shortened the answer, `detail` lists them all.
 //!
 //! - **History search pages** (R130): a page of `search_code`'s history
 //!   modes discloses a `budget` entry for every repository it leaves
@@ -308,6 +309,12 @@ pub fn check_page(env: &Value, cont: Option<&Continuation>) -> Result<(), ToolEr
              \"disclose\" for the partial answer"
         }
     };
+    // `kind` alone would hide the others; one cut is said by `truncation`.
+    let named = if cuts.len() > 1 {
+        format!(" cut by: {};", cuts.join(", "))
+    } else {
+        String::new()
+    };
     Err(ToolError {
         incomplete: Some(Box::new(IncompleteBlock {
             complete: false,
@@ -317,7 +324,7 @@ pub fn check_page(env: &Value, cont: Option<&Continuation>) -> Result<(), ToolEr
         })),
         ..ToolError::new(ErrorCode::Incomplete)
             .detail(format!(
-                "incomplete: {what}; on_incomplete is \"error\", so no partial answer is \
+                "incomplete: {what};{named} on_incomplete is \"error\", so no partial answer is \
                  returned (see skipped)"
             ))
             .hint(hint)
@@ -664,6 +671,28 @@ mod tests {
                 (r, _) => panic!("{v}: {r:?}"),
             }
         }
+    }
+
+    /// The refusal says every cut the envelope names, not only `kind`; one
+    /// cut reads as before.
+    #[test]
+    fn the_refusal_names_every_cut() {
+        let detail = |also: Value| {
+            let mut v = env(false, Some("budget"), &[]);
+            if !also.is_null() {
+                v["truncation_reason"]["also"] = also;
+            }
+            let e = check(&v).unwrap_err();
+            assert_eq!(e.incomplete.as_deref().unwrap().truncation, json!("budget"));
+            e.detail.unwrap()
+        };
+        let d = detail(json!(["k_limit", "cap"]));
+        assert!(
+            d.starts_with("incomplete: budget; cut by: budget, k_limit, cap; on_incomplete is"),
+            "{d}"
+        );
+        let d = detail(Value::Null);
+        assert!(d.starts_with("incomplete: budget; on_incomplete is"), "{d}");
     }
 
     /// A commit message cut at its size limit is continued by no cursor:
