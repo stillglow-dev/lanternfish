@@ -10,17 +10,19 @@ use lanternfish_corpus::mirror::{Caps, MirrorOptions, RefFetchOutcome, write_com
 
 /// Takes the chain lock, then puts the mirror over the cap: the kill always
 /// finds the lock. In `outside.git` a helper with a session of its own lives
-/// on (until the test's directory goes). In `exits.git` git fails by itself, and the lock is another's.
+/// on (until the test's directory goes), in `nolock.git` too, where git has let
+/// its lock go. In `exits.git` git fails by itself, and the lock is another's.
 const FAKE: &str = r#"#!/bin/sh
 for a; do [ "$p" = --git-dir ] && d=$a; p=$a; done
 g=$d/objects/info/commit-graphs
 mkdir -p "$g"
 : >"$g/commit-graph-chain.lock"
-case $d in *exits.git) exit 1 ;; *outside.git)
+case $d in *exits.git) exit 1 ;; *outside.git | *nolock.git)
     perl -MPOSIX -e 'my $f = shift; POSIX::setsid(); open F, ">$f"; close F;
         for (1..3000) { last unless -e $f; select undef, undef, undef, 0.02 }' "$d/helper" &
     until [ -e "$d/helper" ]; do sleep 0.01; done ;;
 esac
+case $d in *nolock.git) rm "$g/commit-graph-chain.lock" ;; esac
 head -c 100000 /dev/zero >"$g/tmp_graph_Ab12Cd"
 exec sleep 60
 "#;
@@ -48,6 +50,7 @@ fn a_killed_graph_write_is_cleaned_only_when_all_has_ended_under_the_lease() {
         ("exits.git", true, false),
         ("plain.git", true, true),
         ("outside.git", true, false),
+        ("nolock.git", true, false),
         ("lost.git", false, false),
     ] {
         let dir = root.path().join(name);
@@ -59,11 +62,12 @@ fn a_killed_graph_write_is_cleaned_only_when_all_has_ended_under_the_lease() {
         let over = matches!(got, RefFetchOutcome::OverCap(_));
         assert_eq!(over, !exits, "{got:?}");
         // A wait to the bound is in the reason, which the caller logs.
-        let helper = name == "outside.git";
+        let helper = ["outside.git", "nolock.git"].contains(&name);
         assert_eq!(format!("{got:?}").contains("waited 5."), helper, "{got:?}");
         let graphs = dir.join("objects/info/commit-graphs");
         for left in ["commit-graph-chain.lock", "tmp_graph_Ab12Cd"] {
-            let written = !exits || left.ends_with(".lock");
+            let lock = left.ends_with(".lock");
+            let written = if lock { name != "nolock.git" } else { !exits };
             let there = graphs.join(left).exists();
             assert_eq!(there, written && !cleaned, "{name}: {left}");
         }

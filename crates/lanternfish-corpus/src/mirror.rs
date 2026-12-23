@@ -1629,6 +1629,20 @@ mod tests {
         assert_eq!(others.1, None);
     }
 
+    /// A git whose end cannot be read is not taken for one that exited.
+    #[test]
+    fn an_unknown_end_is_not_an_exit() {
+        let cmd = Command::new("true");
+        let git = Git::lead(&cmd, Stdio::null(), Stdio::null()).unwrap();
+        let pid = libc::pid_t::try_from(git.child.id()).unwrap();
+        // Reaped behind its back, so that waiting for it fails.
+        // SAFETY: waitpid(2) accepts a null status and touches no memory.
+        #[allow(unsafe_code)]
+        let r = unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+        assert_eq!(r, pid);
+        assert_eq!(git.end().how, GitEnd::NotEnded);
+    }
+
     /// A git that cannot be started is an error of its own, not a failed
     /// fetch with the shell's text.
     #[test]

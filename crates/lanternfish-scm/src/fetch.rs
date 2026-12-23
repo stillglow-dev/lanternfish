@@ -438,12 +438,11 @@ const LOCKS_NAME_GIT: &str = "core.lockfilePid=true";
 /// deletion locks it) and never a reftable's table: its compaction may be
 /// another process's.
 fn absent_locks(dir: &Path, refs: &[String]) -> Vec<String> {
-    use std::io::ErrorKind::{NotADirectory, NotFound};
     let head = std::fs::read_to_string(dir.join("HEAD")).unwrap_or_default();
     let head = head.trim_end().strip_prefix("ref: ").unwrap_or_default();
     let absent = |p: PathBuf| {
         p.symlink_metadata()
-            .is_err_and(|e| matches!(e.kind(), NotFound | NotADirectory))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
     };
     refs.iter()
         .map(String::as_str)
