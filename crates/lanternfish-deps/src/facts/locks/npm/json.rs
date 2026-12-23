@@ -16,7 +16,9 @@ pub(super) enum Value<'t> {
     /// As written.
     Number(&'t str),
     Object(Object<'t>),
-    /// `null` or an array.
+    /// An array of nothing but text, or an empty one.
+    Texts(Vec<Cow<'t, str>>),
+    /// `null` or another array.
     Other,
 }
 
@@ -171,9 +173,17 @@ impl<'t> Parser<'t> {
 
     fn array(&mut self, depth: usize) -> Result<Value<'t>, Stop> {
         self.at += 1;
+        let mut texts = Some(Vec::new());
         if !self.take(b']') {
             loop {
-                self.value(depth)?;
+                match self.value(depth)? {
+                    Value::Text(text) => {
+                        if let Some(texts) = &mut texts {
+                            texts.push(text);
+                        }
+                    }
+                    _ => texts = None,
+                }
                 if self.take(b']') {
                     break;
                 }
@@ -182,7 +192,7 @@ impl<'t> Parser<'t> {
                 }
             }
         }
-        Ok(Value::Other)
+        Ok(texts.map_or(Value::Other, Value::Texts))
     }
 
     fn string(&mut self) -> Result<Cow<'t, str>, Stop> {

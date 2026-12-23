@@ -25,6 +25,8 @@
 //! | a peer, of any package, that is installed in a version it does not ask for | partial |
 //! | a peer, of any package, that has to be there and is not installed | partial. Version 1 does not state peers, so a module that reaches a package through it is partial at best |
 //! | a package that the lockfile lacks or that was skipped, and another one needs | partial for the modules that reach who needs it. npm leaves out what a folder outside the project needs |
+//! | an optional dependency, of any package, that has no entry | partial for the modules that reach who states it: npm lists one for every platform, and can lose it |
+//! | a version that is not what a package asks for | partial, but for what that package names in its `bundleDependencies` (version 1: what is marked right below it) and what is below a package with a lockfile of its own. What a package brings along has to be below it |
 //! | a package that nothing leads to, from any package of the repository | partial: it is not known who needs it. In version 1 it can be a peer |
 //! | a range, `npm:name@range` | compared with the version locked, if the text has changed |
 //! | a tag | compared by its text; partial for version 1, which does not repeat it |
@@ -34,11 +36,12 @@
 //! | `workspaces` | compared; partial for a glob with `{`, `[`, `(` or a backslash that can name a package below |
 //! | a `package.json` above that was not read | partial: it can be the root |
 //! | `overrides` of the root | compared: whoever asks for the name has to get what the rule says; partial if that differs and the rule is for some of them only, if it gives another package or an address, or if it is against what a package of the repository asks for |
+//! | an override with an empty text or `*` | says nothing, as for npm |
 //! | an override that was taken away | seen by a version that is not in the range asked for |
 //! | `overrides` of another package, `resolutions` | npm does not read them |
 //! | `name` | compared for members; a folder is found by its path |
 //! | `version` | compared where another package of the repository asks for it; partial if one of a registry does |
-//! | `bundleDependencies`, `engines`, `os`, `cpu`, `devEngines` for the runtime | do not decide on what a lockfile holds |
+//! | `bundleDependencies` of a package of the repository, `engines`, `os`, `cpu`, `devEngines` for the runtime | do not decide on what a lockfile holds |
 //! | `packageManager`, `devEngines.packageManager` | another tool than npm: this lockfile is not in force |
 //!
 //! `.npmrc` is not read. It can say how peers and folders are installed. A
@@ -67,6 +70,9 @@ const NO_PEER: StartsState = StartsState::Partial(StartsReason::PeerNotInstalled
 
 /// A package is there, and nothing leads to it.
 const NOT_REACHED: StartsState = StartsState::Partial(StartsReason::PackageNotReached);
+
+/// An optional dependency has no entry.
+const NO_OPTIONAL: StartsState = StartsState::Partial(StartsReason::OptionalNotRecorded);
 
 /// The lockfile does not say which peers a package needs.
 const NO_WORD_OF_PEERS: StartsState = StartsState::Partial(StartsReason::PeersNotRecorded);
@@ -348,10 +354,21 @@ impl<'t, 'b> Join<'t, 'b> {
         } else {
             StartsState::Read
         };
-        let edges = self.graph.edges.iter().map(|e| (e.parent, e.child));
-        let gaps = self.beside.gaps.iter().copied();
-        let of = |lacks: bool| of_all.first(if lacks { MISSING } else { StartsState::Read });
-        leading_to(n, edges, gaps).into_iter().map(of).collect()
+        let mut out = vec![of_all; n];
+        for (gaps, state) in [
+            (&self.beside.gaps, MISSING),
+            (&self.beside.without_optional, NO_OPTIONAL),
+        ] {
+            if gaps.is_empty() {
+                continue;
+            }
+            let edges = self.graph.edges.iter().map(|e| (e.parent, e.child));
+            let lacks = leading_to(n, edges, gaps.iter().copied());
+            for (best, _) in out.iter_mut().zip(lacks).filter(|(_, lacks)| *lacks) {
+                *best = best.first(state);
+            }
+        }
+        out
     }
 
     /// The overrides by the name that they are for. Not one that stands below
@@ -483,7 +500,7 @@ impl<'t, 'b> Join<'t, 'b> {
                 state = state.first(NOT_COMPARED);
                 continue;
             };
-            if a.bundled || child.source != EntrySource::Registry {
+            if a.as_it_is || child.source != EntrySource::Registry {
                 continue;
             }
             let text = Text::of(a.spec);
@@ -496,7 +513,7 @@ impl<'t, 'b> Join<'t, 'b> {
                 // It can be told to leave peers alone.
                 EdgeKind::Peer | EdgeKind::OptionalPeer => NOT_COMPARED,
                 // An override that is gone put it there.
-                _ if !has_rules => STALE,
+                _ if !has_rules || a.came_along => STALE,
                 // npm does not apply them again to the packages of the
                 // repository.
                 _ if parent.source == EntrySource::Local => NOT_COMPARED,

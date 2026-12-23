@@ -50,6 +50,13 @@ struct Place {
     /// has packages installed in it. Set by [`Places::finish`].
     nearest: Option<Folder>,
     has_packages: bool,
+    /// Whether it is installed in the folder above it, in `node_modules`.
+    is_package: bool,
+    /// Whether the package in it brings a lockfile of its own.
+    locks_below: bool,
+    /// Whether it is installed below such a package. Set by
+    /// [`Places::finish`].
+    is_locked_above: bool,
     slot: Slot,
 }
 
@@ -120,6 +127,9 @@ impl<'t> Places<'t> {
                 up: None,
                 nearest: None,
                 has_packages: false,
+                is_package: false,
+                locks_below: false,
+                is_locked_above: false,
                 slot: Slot::Empty,
             }],
             lookups: 0,
@@ -157,6 +167,9 @@ impl<'t> Places<'t> {
                     up: (step != Step::Up).then_some(from),
                     nearest: None,
                     has_packages: false,
+                    is_package: package,
+                    locks_below: false,
+                    is_locked_above: false,
                     slot: Slot::Empty,
                 });
                 next
@@ -201,6 +214,32 @@ impl<'t> Places<'t> {
         self.places[folder as usize].slot = slot;
     }
 
+    /// The package in this folder brings a lockfile of its own.
+    pub(super) fn set_locks_below(&mut self, folder: Folder) {
+        self.places[folder as usize].locks_below = true;
+    }
+
+    /// Whether a package above this folder brings a lockfile that decides
+    /// what is in it.
+    pub(super) fn is_locked_above(&self, folder: Folder) -> bool {
+        self.places[folder as usize].is_locked_above
+    }
+
+    /// Each folder of an installed package with the folder that it is installed
+    /// in, that of the latter first.
+    pub(super) fn installed(&self) -> impl Iterator<Item = (Folder, Folder)> {
+        let all = self.places.iter().enumerate();
+        all.filter(|(_, p)| p.is_package)
+            .filter_map(|(i, p)| Some((i as Folder, p.up?)))
+    }
+
+    /// Whether `folder` is that of a package installed in `above`, with no
+    /// other one between them.
+    pub(super) fn is_directly_in(&self, folder: Folder, above: Folder) -> bool {
+        let p = &self.places[folder as usize];
+        p.is_package && p.up == Some(above)
+    }
+
     /// Call once every folder is there, before the first walk.
     pub(super) fn finish(&mut self) {
         // A folder is made after the one above it.
@@ -211,6 +250,10 @@ impl<'t> Places<'t> {
             } else {
                 p.up.and_then(|u| self.places[u as usize].nearest)
             };
+            let above = p.up.filter(|_| p.is_package);
+            let above = above.map(|u| self.places[u as usize]);
+            self.places[i].is_locked_above =
+                above.is_some_and(|a| a.locks_below || a.is_locked_above);
         }
     }
 

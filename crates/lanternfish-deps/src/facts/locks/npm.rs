@@ -64,6 +64,9 @@ struct Beside<'t> {
     /// The entries that need a package which has no entry, or of which it is
     /// not known what they need.
     gaps: HashSet<u32>,
+    /// The entries that state an optional dependency which has no entry. npm
+    /// lists one also where it cannot be installed, but it can lose them.
+    without_optional: HashSet<u32>,
     /// Whether something was skipped of which it is not known who needs it.
     lost: bool,
     /// For version 1, `version` and `from` of each entry as written.
@@ -87,8 +90,12 @@ struct Asked<'t> {
     name: &'t str,
     spec: &'t str,
     kind: EdgeKind,
-    /// A package brought the child along: npm takes it as it is.
-    bundled: bool,
+    /// Whether npm takes the child as it is: the parent brought it along, or
+    /// a package above the child has a lockfile that decides.
+    as_it_is: bool,
+    /// Whether the child came with a package or its lockfile. npm holds no
+    /// override to it.
+    came_along: bool,
 }
 
 /// Read one lockfile and hand the graph to `then`, with what lies beside it
@@ -154,11 +161,16 @@ fn read_document<'t>(
             asked: Vec::new(),
             without_peer: HashSet::new(),
             gaps: HashSet::new(),
+            without_optional: HashSet::new(),
             lost,
             written: (version == "1").then(Vec::new),
         },
         resolved: Vec::new(),
-        bundled: HashSet::new(),
+        folders: Vec::new(),
+        in_bundle: HashSet::new(),
+        bundlers: HashMap::new(),
+        bundles: HashMap::new(),
+        locks_below: HashSet::new(),
         stated: Vec::new(),
     };
     match (version, top.get("packages"), top.get("dependencies")) {
@@ -209,8 +221,17 @@ struct Reader<'t, 'c> {
     beside: Beside<'t>,
     /// `resolved` of each entry, without its `#...`.
     resolved: Vec<Option<&'t str>>,
-    /// The entries that came with another package, or bring a lockfile.
-    bundled: HashSet<u32>,
+    /// The folder of each entry.
+    folders: Vec<Folder>,
+    /// The entries that came with another package.
+    in_bundle: HashSet<u32>,
+    /// The package that brought along what is in a folder: the outermost one.
+    bundlers: HashMap<Folder, Folder>,
+    /// The names that a package brings along. Not those of a package of this
+    /// repository: npm installs them like any other.
+    bundles: HashMap<u32, HashSet<&'t str>>,
+    /// The entries that bring a lockfile of their own.
+    locks_below: HashSet<u32>,
     stated: Vec<Stated<'t>>,
 }
 
@@ -325,25 +346,96 @@ impl<'t> Reader<'t, '_> {
         let n = self.draft.entries.len() as u32;
         self.draft.entries.push(entry);
         self.resolved.push(resolved.map(without_fragment));
+        self.folders.push(folder);
         self.beside.places.set(folder, Slot::Entry(n));
         Ok(n)
     }
 
-    fn note_bundled(&mut self, n: u32, fields: &Object<'_>) {
-        let is_set = |k| match fields.get(k) {
-            None | Some(Value::Bool(false)) => false,
-            Some(_) => true,
-        };
-        let marks = [
-            "inBundle",
-            "bundled",
-            "hasShrinkwrap",
-            "bundleDependencies",
-            "bundledDependencies",
-        ];
-        if marks.into_iter().any(is_set) {
-            self.bundled.insert(n);
+    /// What an entry says of packages that came with another one. Version 1
+    /// says `bundled` for `inBundle`, and nothing else. A field that is not
+    /// what npm writes says nothing, so that more is compared and not less.
+    fn note_bundled(&mut self, n: u32, folder: Folder, fields: &'t Object<'t>) {
+        let is_set = |k| truth(fields, k) == Some(true);
+        if is_set("inBundle") || is_set("bundled") {
+            self.in_bundle.insert(n);
         }
+        if is_set("hasShrinkwrap") {
+            self.locks_below.insert(n);
+            self.beside.places.set_locks_below(folder);
+        }
+        let is_own = self.beside.own.contains_key(&folder);
+        if let (false, Some(Value::Texts(names))) = (is_own, fields.get("bundleDependencies")) {
+            let names = names.iter().map(AsRef::as_ref);
+            self.bundles.insert(n, names.collect());
+        }
+    }
+
+    /// Note which package brought each entry along. What a package of this
+    /// repository names has the same mark, but npm installs it, so it counts
+    /// for none. A mark below such an entry does not tell whose it is.
+    fn find_bundlers(&mut self) {
+        if self.in_bundle.is_empty() {
+            return;
+        }
+        let places = &self.beside.places;
+        let is_marked = |folder| match places.slot(folder) {
+            Slot::Entry(n) => self.in_bundle.contains(&n),
+            _ => false,
+        };
+        let mut found: HashMap<Folder, Folder> = HashMap::new();
+        for (folder, above) in places.installed() {
+            if above == ROOT || self.beside.own.contains_key(&above) {
+                continue;
+            }
+            let bundler = match found.get(&above) {
+                Some(bundler) => *bundler,
+                None if is_marked(folder) && !is_marked(above) => above,
+                None => continue,
+            };
+            found.insert(folder, bundler);
+        }
+        self.bundlers = found;
+    }
+
+    /// Whether the parent brings along what it asks for here. That goes by the
+    /// name: next to that, a package has dependencies like any other. Versions
+    /// 2 and 3 repeat the names that the package lists, and npm goes by those
+    /// alone. For version 1 it takes the marked entries right below.
+    fn brings(&self, s: &Stated<'_>, child: u32) -> bool {
+        if self.beside.written.is_some() {
+            let folder = self.folders[child as usize];
+            return self.bundlers.get(&folder) == Some(&s.from)
+                && self.beside.places.is_directly_in(folder, s.from);
+        }
+        let names = self.bundles.get(&s.parent);
+        names.is_some_and(|names| names.contains(s.name))
+    }
+
+    /// Whether npm takes `child` for this dependency whatever its version is.
+    /// What came along and asks for something is not left out: npm adds what
+    /// does not fit.
+    fn is_taken_as_it_is(&self, s: &Stated<'_>, child: u32) -> bool {
+        let folder = self.folders[child as usize];
+        self.beside.places.is_locked_above(folder) || self.brings(s, child)
+    }
+
+    /// Whether the parent brings a copy along, and `child` is not that one but
+    /// one further up. If the parent came along itself, its copy can lie where
+    /// the package had it that brought both.
+    fn lacks_its_own(&self, s: &Stated<'_>, child: u32) -> bool {
+        let folder = self.folders[child as usize];
+        let bundler = self.bundlers.get(&s.from);
+        self.brings(s, child)
+            && !self.beside.places.is_directly_in(folder, s.from)
+            && (bundler.is_none() || bundler != self.bundlers.get(&folder))
+    }
+
+    /// Whether an entry came with a package, or with a lockfile of one.
+    fn came_along(&self, child: u32) -> bool {
+        let folder = self.folders[child as usize];
+        self.in_bundle.contains(&child)
+            || self.locks_below.contains(&child)
+            || self.beside.places.is_locked_above(folder)
     }
 
     // -------------------------------------------------- versions 2 and 3
@@ -387,7 +479,7 @@ impl<'t> Reader<'t, '_> {
                             let key = &m.key;
                             self.beside.own.insert(folder, Own { key, fields });
                         }
-                        self.note_bundled(n, fields);
+                        self.note_bundled(n, folder, fields);
                         self.sections(n, folder, fields, name.is_none());
                     }
                 }
@@ -567,7 +659,7 @@ impl<'t> Reader<'t, '_> {
                 }
                 Some(entry) => {
                     let n = self.push(folder, entry, None)?;
-                    self.note_bundled(n, o);
+                    self.note_bundled(n, folder, o);
                     if let Some(written) = &mut self.beside.written {
                         // An entry has a version that is text.
                         let version = text(o, "version").flatten().unwrap_or("");
@@ -630,6 +722,7 @@ impl<'t> Reader<'t, '_> {
     /// Find the target of every stated dependency.
     fn edges(&mut self) {
         self.beside.places.finish();
+        self.find_bundlers();
         let names: HashSet<String> = self.draft.entries.iter().map(|e| e.name.clone()).collect();
         let mut over_cap = false;
         let mut peers: Vec<(u32, &str)> = Vec::new();
@@ -651,7 +744,8 @@ impl<'t> Reader<'t, '_> {
                         name: s.name,
                         spec: s.spec,
                         kind: s.kind,
-                        bundled: self.bundled.contains(&s.parent) || self.bundled.contains(&child),
+                        as_it_is: self.is_taken_as_it_is(s, child),
+                        came_along: self.came_along(child),
                     });
                     self.draft.edges.push(LockEdge {
                         child,
@@ -672,7 +766,7 @@ impl<'t> Reader<'t, '_> {
                 EdgeKind::Optional | EdgeKind::Peer | EdgeKind::OptionalPeer
             );
             let is_gap = match landing {
-                Landing::At(Slot::Entry(_)) => false,
+                Landing::At(Slot::Entry(child)) => self.lacks_its_own(s, child),
                 Landing::Nowhere if self.is_outside(s.from) => {
                     // npm installs nothing for it, and what its tests need is
                     // not needed to use it.
@@ -683,6 +777,8 @@ impl<'t> Reader<'t, '_> {
             };
             if is_gap {
                 self.beside.gaps.insert(s.parent);
+            } else if s.kind == EdgeKind::Optional && landing == Landing::Nowhere {
+                self.beside.without_optional.insert(s.parent);
             }
             if over_cap {
                 self.draft.losses.lose_edges(LockReason::EdgeCap);

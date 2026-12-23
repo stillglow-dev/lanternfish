@@ -308,6 +308,7 @@ fn starts_round_trip_and_impossible_pairs_are_refused() {
         StartsState::Partial(StartsReason::PackageMissing),
         StartsState::Partial(StartsReason::PeerNotInstalled),
         StartsState::Partial(StartsReason::PackageNotReached),
+        StartsState::Partial(StartsReason::OptionalNotRecorded),
         StartsState::Partial(StartsReason::PeersNotRecorded),
         StartsState::Partial(StartsReason::FeaturesNotRecorded),
         StartsState::NoOwnEntry,
@@ -1358,6 +1359,10 @@ fn a_manifest_with_too_many_facts_is_not_read_in_full() {
 /// and those that were read when this was written (`read`) stay so, but for
 /// what a `Cargo.lock` never says and what npm left out: the
 /// needs of a folder outside the project, and a bundle that was empty.
+///
+/// In `npm-bundles.json` packages bring others along. npm wrote these
+/// lockfiles, and those with `nothing` changed too: it adds packages to some of
+/// them the next time.
 #[test]
 fn generated_layouts_are_read_only_if_the_tool_agrees() {
     #[derive(serde::Deserialize)]
@@ -1368,12 +1373,13 @@ fn generated_layouts_are_read_only_if_the_tool_agrees() {
         read: Vec<String>,
         files: std::collections::BTreeMap<String, String>,
     }
-    for text in [
-        include_str!("fixtures/cargo-layouts.json"),
-        include_str!("fixtures/npm-layouts.json"),
+    for (text, count) in [
+        (include_str!("fixtures/cargo-layouts.json"), 36),
+        (include_str!("fixtures/npm-layouts.json"), 36),
+        (include_str!("fixtures/npm-bundles.json"), 16),
     ] {
         let layouts: Vec<Layout> = serde_json::from_str(text).unwrap();
-        assert_eq!(layouts.len(), 36);
+        assert_eq!(layouts.len(), count);
         for (i, l) in layouts.iter().enumerate() {
             let files: Vec<(&str, &str)> = l.files.iter().map(|(p, t)| (&p[..], &t[..])).collect();
             let got = join(&files);

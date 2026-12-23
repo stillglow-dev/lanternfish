@@ -960,6 +960,11 @@ pub enum StartsReason {
     /// npm: a package is installed that nothing in the lockfile leads to, so
     /// it is not known who needs it.
     PackageNotReached,
+    /// npm: something that is reached has an optional dependency without an
+    /// entry in the lockfile. npm lists one also for another platform, but
+    /// can lose it when it locks again beside a `node_modules`. All that is
+    /// there agrees.
+    OptionalNotRecorded,
     /// npm: the module reaches a package through a version 1 lockfile, which
     /// does not say which peers a package needs. So one that is missing
     /// cannot be seen. All that can be compared agrees.
@@ -972,13 +977,14 @@ pub enum StartsReason {
 
 impl StartsReason {
     /// Every reason, in order of precedence.
-    pub const ALL: [StartsReason; 8] = [
+    pub const ALL: [StartsReason; 9] = [
         StartsReason::ManifestNotRead,
         StartsReason::StaleLockfile,
         StartsReason::DeclarationNotCompared,
         StartsReason::PackageMissing,
         StartsReason::PeerNotInstalled,
         StartsReason::PackageNotReached,
+        StartsReason::OptionalNotRecorded,
         StartsReason::PeersNotRecorded,
         StartsReason::FeaturesNotRecorded,
     ];
@@ -992,6 +998,7 @@ impl StartsReason {
             StartsReason::PackageMissing => "package_missing",
             StartsReason::PeerNotInstalled => "peer_not_installed",
             StartsReason::PackageNotReached => "package_not_reached",
+            StartsReason::OptionalNotRecorded => "optional_not_recorded",
             StartsReason::PeersNotRecorded => "peers_not_recorded",
             StartsReason::FeaturesNotRecorded => "features_not_recorded",
         }
@@ -1051,9 +1058,10 @@ impl StartsState {
             StartsState::Partial(StartsReason::PackageMissing) => 5,
             StartsState::Partial(StartsReason::PeerNotInstalled) => 6,
             StartsState::Partial(StartsReason::PackageNotReached) => 7,
-            StartsState::Partial(StartsReason::PeersNotRecorded) => 8,
-            StartsState::Partial(StartsReason::FeaturesNotRecorded) => 9,
-            StartsState::Read => 10,
+            StartsState::Partial(StartsReason::OptionalNotRecorded) => 8,
+            StartsState::Partial(StartsReason::PeersNotRecorded) => 9,
+            StartsState::Partial(StartsReason::FeaturesNotRecorded) => 10,
+            StartsState::Read => 11,
         };
         if rank(other) < rank(self) {
             other

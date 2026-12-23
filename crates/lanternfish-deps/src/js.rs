@@ -1558,6 +1558,12 @@ fn choose_lock<'l>(
     })
 }
 
+/// Whether an override is one: for npm an empty text and `*` leave a
+/// dependency as it is.
+fn says_something(rule: &Value) -> bool {
+    !matches!(rule, Value::String(s) if matches!(s.as_str(), "" | "*"))
+}
+
 /// The rules of `overrides`, those within others included. `below`: the name
 /// that these stand under. `own`: what the project asks for itself, by name.
 /// Nested as deep as the file, which is capped.
@@ -1577,7 +1583,8 @@ fn read_overrides<'v>(
         }
         let at = key.get(1..).and_then(|k| k.find('@')).map(|at| at + 1);
         let name = at.map_or(key.as_str(), |at| &key[..at]);
-        // `$name` is what the project itself asks for under that name.
+        // `$name` is what the project itself asks for under that name. npm
+        // passes over a section that has an empty text there.
         let mut spec = |v: &'v Value| match v {
             Value::String(s) => match s.strip_prefix('$') {
                 None => Some(Rc::from(s.as_str())),
@@ -1586,7 +1593,8 @@ fn read_overrides<'v>(
                     let find = || {
                         REFERRED
                             .iter()
-                            .find_map(|section| manifest.get(section)?.get(name)?.as_str())
+                            .filter_map(|section| manifest.get(section)?.get(name)?.as_str())
+                            .find(|text| !text.is_empty())
                             .map(Rc::from)
                     };
                     own.entry(name).or_insert_with(find).clone()
@@ -1597,9 +1605,9 @@ fn read_overrides<'v>(
         let (spec, says) = match value {
             Value::Object(inner) => {
                 let own = inner.get(".");
-                (own.and_then(&mut spec), own.is_some())
+                (own.and_then(&mut spec), own.is_some_and(says_something))
             }
-            other => (spec(other), true),
+            other => (spec(other), says_something(other)),
         };
         if says {
             out.push(npm_join::Override {
