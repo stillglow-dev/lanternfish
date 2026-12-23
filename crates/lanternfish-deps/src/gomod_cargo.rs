@@ -448,20 +448,47 @@ pub mod gomod {
         if out.tools.is_empty() {
             return;
         }
-        let mut at: HashMap<&str, usize> = HashMap::new();
+        // The required paths as a tree of their segments: a tool is looked
+        // up segment by segment, and no part of a path is read twice.
+        let mut next: HashMap<(usize, &str), usize> = HashMap::new();
+        let mut at: Vec<Option<usize>> = vec![None];
         for (i, r) in out.requires.iter().enumerate() {
-            at.insert(r.path.as_str(), i);
+            let mut node = 0usize;
+            for s in r.path.split('/') {
+                crate::work::step(s.len() + 1);
+                node = *next.entry((node, s)).or_insert_with(|| {
+                    at.push(None);
+                    at.len() - 1
+                });
+            }
+            if let Some(a) = at.get_mut(node) {
+                *a = Some(i);
+            }
         }
         let own = out.module.as_ref().map(|(m, _)| m.as_str());
-        let found: Vec<usize> = out
-            .tools
-            .iter()
-            .filter_map(|t| {
-                crate::parser::ups(t)
-                    .take_while(|p| Some(*p) != own)
-                    .find_map(|p| at.get(p).copied())
-            })
-            .collect();
+        let module_of = |tool: &str| -> Option<usize> {
+            // A package of the module itself needs no other one, unless a
+            // required module is nested in it.
+            let inside = |m: &&str| {
+                let rest = tool.strip_prefix(*m);
+                rest.is_some_and(|r| r.is_empty() || r.starts_with('/'))
+            };
+            let above = own.filter(inside).map_or(0, str::len);
+            let (mut node, mut len, mut found) = (0usize, 0usize, None);
+            for s in tool.split('/') {
+                crate::work::step(s.len() + 1);
+                let Some(&n) = next.get(&(node, s)) else {
+                    break;
+                };
+                node = n;
+                len += s.len() + 1;
+                if len - 1 > above {
+                    found = at.get(n).copied().flatten().or(found);
+                }
+            }
+            found
+        };
+        let found: Vec<usize> = out.tools.iter().filter_map(|t| module_of(t)).collect();
         for i in found {
             if let Some(r) = out.requires.get_mut(i) {
                 r.indirect = false;
@@ -3353,6 +3380,53 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         );
         assert!(direct("tool ex.org/app/cmd/x\n").is_empty());
         assert_eq!(gomod::parse("tool a b\n").errors.len(), 1);
+    }
+
+    /// A module that is required and nested in the own one is a module of its
+    /// own; the longest required path is the module of a tool.
+    #[test]
+    fn a_tool_of_a_nested_module_is_found() {
+        let g = gomod::parse(
+            "module ex.org/app\nrequire ex.org/app/sub v1.0.0 // indirect\nrequire ex.org v1.0.0 // indirect\ntool ex.org/app/sub/x\ntool ex.org/apple\ntool ex.org/app\n",
+        );
+        let direct: Vec<bool> = g.requires.iter().map(|r| !r.indirect).collect();
+        assert_eq!(direct, [true, true]);
+        let g = gomod::parse(
+            "module ex.org/app\nrequire ex.org v1.0.0 // indirect\ntool ex.org/app/y\n",
+        );
+        assert!(g.requires[0].indirect);
+    }
+
+    /// One long path, or many: the work grows with the file.
+    #[test]
+    fn the_work_of_tools_grows_with_the_file() {
+        use crate::work::steps_of;
+        type Make = fn(usize) -> String;
+        let shapes: [(&str, Make); 3] = [
+            ("one long path", |n| {
+                format!("require a v1\ntool a{}\n", "/b".repeat(n))
+            }),
+            ("long paths of modules", |n| {
+                let p = "/b".repeat(n);
+                format!("require a{p} v1\ntool a{p}/c\n")
+            }),
+            ("many tools", |n| {
+                (0..n / 4)
+                    .map(|i| format!("require a/b{i} v1\ntool a/b{i}/c\n"))
+                    .collect()
+            }),
+        ];
+        for (what, make) in shapes {
+            let steps = |n: usize| {
+                let text = make(n);
+                steps_of(|| {
+                    gomod::parse(&text);
+                }) as usize
+            };
+            let (one, two) = (steps(20_000), steps(40_000));
+            assert!(two < one * 5 / 2 + 10, "{what}: {one} {two}");
+            assert!(two < 8 * make(40_000).len(), "{what}: {two}");
+        }
     }
 
     #[test]
