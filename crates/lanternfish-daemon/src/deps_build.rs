@@ -21,8 +21,12 @@
 //! - `build/`, the builder's output directory, during a build only.
 //!
 //! The graph is synced and renamed into place first, then `CURRENT`, and
-//! only then the older graph goes. [`read_current`] takes what is damaged as
-//! "no graph", and an error as an error: no graph goes for one.
+//! only then, after a sync of the directory that succeeded, the older graph
+//! goes. If that sync fails, nobody knows which `CURRENT` a power loss leaves,
+//! so both graphs stay; every wake-up, of a later process too, syncs again
+//! before it removes a graph or says that nothing is to be done.
+//! [`read_current`] takes what is damaged as "no graph", and an error as an
+//! error: no graph goes for one.
 //!
 //! Every wake-up first removes all of these but the lock, `CURRENT` and the
 //! graph it names: what a killed build left must not hold the disk under
@@ -57,7 +61,8 @@
 //! In a marked directory only the names above are removed. Anything else is
 //! somebody's and stays, as does everything below a mount.
 
-use std::ffi::{CStr, CString};
+use std::cell::Cell;
+use std::ffi::{CStr, CString, OsStr};
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
@@ -95,6 +100,10 @@ const MARK_TMP: &str = "lanternfish-mark.tmp";
 const MARK_TMP_AT: &CStr = c"lanternfish-mark.tmp";
 /// Made by the system in the root of a new file system.
 const LOST_FOUND: &str = "lost+found";
+const LOST_FOUND_AT: &CStr = c"lost+found";
+/// The mark, beside `deps/`, while the empty directory goes.
+const REMOVED: &str = "deps.removed";
+const REMOVED_AT: &CStr = c"deps.removed";
 /// How long a held lock is waited for, a try every [`LOCK_PAUSE`].
 const LOCK_WAIT: Duration = Duration::from_secs(1);
 const LOCK_PAUSE: Duration = Duration::from_millis(10);
@@ -190,20 +199,20 @@ fn regular_at(dir: &File, name: &CStr) -> std::io::Result<Option<File>> {
         _ => return Ok(None),
     }
     match open_at(dir, name, libc::O_RDONLY) {
-        Ok(f) => Ok(f.metadata()?.is_file().then_some(f)),
+        Ok(f) => Ok(look_in(&f, name)?.is_file.then_some(f)),
         Err(e) if there(&e) => Err(e),
         Err(_) => Ok(None),
     }
 }
 
 /// Length and BLAKE3 (hex) of the rest of `f`; an error once `stop` is set.
-fn digest(f: &mut File, stop: &AtomicBool) -> Result<(u64, String)> {
+fn digest(f: &mut File, name: &CStr, stop: &AtomicBool) -> Result<(u64, String)> {
     let mut hash = blake3::Hasher::new();
     let mut len = 0u64;
     let mut buf = vec![0u8; 1 << 20];
     loop {
         ensure!(!stop.load(Ordering::SeqCst), "stopped");
-        let n = f.read(&mut buf).context("reading a graph")?;
+        let n = sys("read", name, || f.read(&mut buf))?;
         if n == 0 {
             return Ok((len, hash.finalize().to_hex().to_string()));
         }
@@ -245,9 +254,8 @@ fn current_in(d: &File, dir: &Path) -> Result<Option<Current>> {
         return Ok(None);
     };
     let mut text = Vec::new();
-    f.take(CURRENT_MAX_BYTES + 1)
-        .read_to_end(&mut text)
-        .with_context(at)?;
+    let mut f = f.take(CURRENT_MAX_BYTES + 1);
+    sys("read", c"CURRENT", || f.read_to_end(&mut text)).with_context(at)?;
     if text.len() as u64 > CURRENT_MAX_BYTES {
         return Ok(None);
     }
@@ -312,7 +320,7 @@ fn count_refs(m: &Manifest, rule: &NameRule) -> (u64, u64) {
 
 /// Create `dir` for this user alone, if there is nothing.
 fn create_dir(dir: &Path) -> Result<()> {
-    match DirBuilder::new().mode(0o700).create(dir) {
+    match sys("mkdir", dir, || DirBuilder::new().mode(0o700).create(dir)) {
         Err(e) if e.kind() != ErrorKind::AlreadyExists => {
             Err(e).with_context(|| format!("creating {}", dir.display()))
         }
@@ -334,6 +342,7 @@ struct Look {
     /// Device and inode: no two files have the same while one of them is open.
     id: (u64, u64),
     is_file: bool,
+    is_dir: bool,
     uid: u32,
     /// How many names it has.
     names: u64,
@@ -345,6 +354,7 @@ impl From<std::fs::Metadata> for Look {
         Look {
             id: (m.dev(), m.ino()),
             is_file: m.is_file(),
+            is_dir: m.is_dir(),
             uid: m.uid(),
             names: m.nlink(),
             len: m.len(),
@@ -372,6 +382,7 @@ fn if_there<T>(r: std::io::Result<T>) -> std::io::Result<Option<T>> {
 /// judged again before it is read.
 fn open_if(
     look: std::io::Result<Look>,
+    name: &(impl NameOf + ?Sized),
     fits: impl Fn(&Look) -> bool,
     open: impl FnOnce() -> std::io::Result<File>,
 ) -> std::io::Result<Option<File>> {
@@ -381,14 +392,14 @@ fn open_if(
     let Some(f) = if_there(open())? else {
         return Ok(None);
     };
-    Ok(fits(&f.metadata()?.into()).then_some(f))
+    Ok(fits(&look_in(&f, name)?).then_some(f))
 }
 
 /// The `lock` in the open directory `d` if it carries the mark of this user
 /// (`euid`).
 fn marked(d: &File, euid: u32, flags: c_int) -> std::io::Result<Option<File>> {
     let open = || open_at(d, c"lock", flags | NO_ATIME);
-    open_mark(look_at(d, c"lock"), euid, open)
+    open_mark(look_at(d, c"lock"), c"lock", euid, open)
 }
 
 /// What `open` opens where `look` was, if it is a regular file of `euid` that
@@ -396,34 +407,41 @@ fn marked(d: &File, euid: u32, flags: c_int) -> std::io::Result<Option<File>> {
 /// which changes its access time where there is no [`NO_ATIME`].)
 fn open_mark(
     look: std::io::Result<Look>,
+    name: &(impl NameOf + ?Sized),
     euid: u32,
     open: impl FnOnce() -> std::io::Result<File>,
 ) -> std::io::Result<Option<File>> {
     let len = LOCK_MARK.len() as u64;
     let fits = |l: &Look| l.is_file && l.uid == euid && l.len == len;
-    let Some(f) = open_if(look, fits, open)? else {
+    let Some(f) = open_if(look, name, fits, open)? else {
         return Ok(None);
     };
-    Ok((start_of(&f)? == LOCK_MARK).then_some(f))
+    Ok((start_of(&f, name)? == LOCK_MARK).then_some(f))
 }
 
 /// The first bytes of `f`, one more than the mark has at most.
-fn start_of(f: &File) -> std::io::Result<Vec<u8>> {
+fn start_of(f: &File, name: &(impl NameOf + ?Sized)) -> std::io::Result<Vec<u8>> {
     let mut text = Vec::new();
     let mut f = f;
-    f.rewind()?;
-    f.take(LOCK_MARK.len() as u64 + 1).read_to_end(&mut text)?;
+    sys("rewind", name, || f.rewind())?;
+    let mut f = f.take(LOCK_MARK.len() as u64 + 1);
+    sys("read", name, || f.read_to_end(&mut text))?;
     Ok(text)
 }
 
-/// Take `dir` if it is this user's and carries the mark; `None` if not:
-/// then it is not the program's.
-fn take(dir: &Path, euid: u32, stop: &AtomicBool) -> Result<Option<Held>> {
+/// Take `opened`, which is at `dir`, if it is this user's and carries the mark;
+/// `None` if not: then it is not the program's.
+fn take(
+    opened: std::io::Result<File>,
+    dir: &Path,
+    euid: u32,
+    stop: &AtomicBool,
+) -> Result<Option<Held>> {
     let at = || format!("opening {}", dir.display());
-    let Some(d) = if_there(open_dir(dir)).with_context(at)? else {
+    let Some(d) = if_there(opened).with_context(at)? else {
         return Ok(None);
     };
-    if d.metadata().with_context(at)?.uid() != euid {
+    if look_in(&d, dir).with_context(at)?.uid != euid {
         return Ok(None);
     }
     let lock = lock_marked(&d, dir, euid, stop)?;
@@ -486,7 +504,7 @@ impl Wait<'_> {
 /// with it the lock, until its exec closes them.
 fn hold(f: &File, p: &Path, wait: &Wait<'_>) -> Result<()> {
     loop {
-        match f.try_lock() {
+        match try_lock(f, p) {
             Ok(()) => return Ok(()),
             Err(std::fs::TryLockError::WouldBlock) => {
                 wait.pause(p, "is held: another build is running")?;
@@ -498,11 +516,22 @@ fn hold(f: &File, p: &Path, wait: &Wait<'_>) -> Result<()> {
     }
 }
 
+fn try_lock(f: &File, p: &Path) -> Result<(), std::fs::TryLockError> {
+    let r = sys("lock", p, || match f.try_lock() {
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+        r => Ok(r),
+    });
+    r.unwrap_or_else(|e| Err(std::fs::TryLockError::Error(e)))
+}
+
 /// Whether `name` in the open directory `dir` is the open file `f`. Opens
-/// nothing.
+/// nothing. Not if nothing has the name; any other error stays one.
 fn is_at(dir: &File, name: &CStr, f: &File) -> std::io::Result<bool> {
-    let id = Look::from(f.metadata()?).id;
-    Ok(if_there(look_at(dir, name))?.is_some_and(|l| l.id == id))
+    let id = look_in(f, name)?.id;
+    match look_at(dir, name) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        l => Ok(l?.id == id),
+    }
 }
 
 /// Take away [`MARK_TMP`] beside the lock if a kill in [`take_or_make`] left
@@ -569,7 +598,7 @@ fn take_or_make(dir: &Path, euid: u32, stop: &AtomicBool) -> Result<Held> {
     let d = opened.with_context(|| {
         not_ours("it is no directory that can be opened (a link is not followed)".into())
     })?;
-    let uid = d.metadata()?.uid();
+    let uid = look_in(&d, dir)?.uid;
     ensure!(uid == euid, not_ours(format!("it belongs to user {uid}")));
     if let Some(lock) = lock_marked(&d, dir, euid, stop)? {
         let held = Held { dir: d, lock };
@@ -577,8 +606,9 @@ fn take_or_make(dir: &Path, euid: u32, stop: &AtomicBool) -> Result<Held> {
         end_mark(&held, dir, euid, stop)?;
         return Ok(held);
     }
-    let mut names = some_names(&d).with_context(|| format!("listing {}", dir.display()))?;
-    if is_lost_found(dir, 0) {
+    let mut names =
+        names_in(&d, 3, NO_ATIME).with_context(|| format!("listing {}", dir.display()))?;
+    if is_lost_found(&d, 0) {
         names.retain(|n| n.to_bytes() != LOST_FOUND.as_bytes());
     }
     let begun = match &names[..] {
@@ -624,7 +654,7 @@ fn take_or_make(dir: &Path, euid: u32, stop: &AtomicBool) -> Result<Held> {
     // Then it has no name any more, which the look before the link finds.
     hold(&f, &tmp, &wait)?;
     step("write", &tmp);
-    f.write_all(LOCK_MARK)
+    sys("write", &*tmp, || f.write_all(LOCK_MARK))
         .with_context(|| format!("writing {}", tmp.display()))?;
     sync_open(&f, &tmp)?;
     let to = dir.join(LOCK_FILE);
@@ -683,7 +713,8 @@ fn not_linked(e: std::io::Error, dir: &Path) -> anyhow::Error {
 /// of that name is opened.
 fn begun(dir: &File, euid: u32) -> std::io::Result<Option<File>> {
     let open = || open_at(dir, MARK_TMP_AT, libc::O_RDWR | NO_ATIME);
-    let f = open_if(look_at(dir, MARK_TMP_AT), |l| may_be_begun(l, euid), open)?;
+    let look = look_at(dir, MARK_TMP_AT);
+    let f = open_if(look, MARK_TMP_AT, |l| may_be_begun(l, euid), open)?;
     Ok(match f {
         Some(f) if is_begun(&f, euid)? => Some(f),
         _ => None,
@@ -695,10 +726,10 @@ fn begun(dir: &File, euid: u32) -> std::io::Result<Option<File>> {
 /// longer than the mark, only zeros: after a power loss the length of a file can
 /// be on disk without its text.
 fn is_begun(f: &File, euid: u32) -> std::io::Result<bool> {
-    if !may_be_begun(&f.metadata()?.into(), euid) {
+    if !may_be_begun(&look_in(f, MARK_TMP_AT)?, euid) {
         return Ok(false);
     }
-    let text = start_of(f)?;
+    let text = start_of(f, MARK_TMP_AT)?;
     Ok(LOCK_MARK.starts_with(&text) || text.iter().all(|b| *b == 0))
 }
 
@@ -706,17 +737,20 @@ fn may_be_begun(l: &Look, euid: u32) -> bool {
     l.is_file && l.uid == euid && l.names == 1 && l.len <= LOCK_MARK.len() as u64
 }
 
-/// Whether `dir` holds an empty [`LOST_FOUND`] directory of the system's user
-/// `root`. That user alone may list it as a rule; one that this user may not
-/// look into counts as empty, for nothing ever changes it.
-fn is_lost_found(dir: &Path, root: u32) -> bool {
-    let p = dir.join(LOST_FOUND);
-    std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir() && m.uid() == root)
-        && match std::fs::read_dir(&p) {
-            Ok(mut below) => below.next().is_none(),
+/// Whether the open directory `dir` holds an empty [`LOST_FOUND`] directory of
+/// the system's user `root`. That user alone may list it as a rule; one that
+/// this user may not look into counts as empty, for nothing ever changes it.
+fn is_lost_found(dir: &File, root: u32) -> bool {
+    let list = || names_in(&open_at(dir, LOST_FOUND_AT, DIRECTORY)?, 1, 0);
+    look_at(dir, LOST_FOUND_AT).is_ok_and(|l| l.is_dir && l.uid == root)
+        && match list() {
+            Ok(below) => below.is_empty(),
             Err(e) => e.kind() == ErrorKind::PermissionDenied,
         }
 }
+
+/// To open a directory and nothing else.
+const DIRECTORY: c_int = libc::O_RDONLY | libc::O_DIRECTORY;
 
 /// Looking at what may be somebody else's changes no time stamp. (Linux
 /// allows it to the owner only; macOS has no such flag.)
@@ -726,10 +760,14 @@ const NO_ATIME: c_int = libc::O_NOATIME;
 const NO_ATIME: c_int = 0;
 
 /// Names in the open directory `dir`: none if it is empty, and no more than
-/// three. An error is never taken for the end of the list.
-fn some_names(dir: &File) -> std::io::Result<Vec<CString>> {
+/// `most`. An error is never taken for the end of the list.
+fn names_in(dir: &File, most: usize, flags: c_int) -> std::io::Result<Vec<CString>> {
     // Opened again: the list has a position of its own.
-    let list = open_at(dir, c".", libc::O_RDONLY | libc::O_DIRECTORY | NO_ATIME)?;
+    let list = open_at(dir, c".", DIRECTORY | flags)?;
+    sys("list", c".", || read_names(list, most))
+}
+
+fn read_names(list: File, most: usize) -> std::io::Result<Vec<CString>> {
     let mut names = Vec::new();
     // SAFETY: the stream owns the descriptor that `into_raw_fd` gives up, or
     // it is closed here; it is used by this thread alone and closed once. An
@@ -745,7 +783,7 @@ fn some_names(dir: &File) -> std::io::Result<Vec<CString>> {
             return Err(e);
         }
         let mut end = Ok(());
-        while names.len() < 3 {
+        while names.len() < most {
             #[cfg(target_os = "linux")]
             let errno = libc::__errno_location();
             #[cfg(not(target_os = "linux"))]
@@ -768,6 +806,16 @@ fn some_names(dir: &File) -> std::io::Result<Vec<CString>> {
     }
 }
 
+/// What the open file `f`, which was opened as `name`, is.
+fn look_in(f: &File, name: &(impl NameOf + ?Sized)) -> std::io::Result<Look> {
+    sys("look in", name, || f.metadata()).map(Look::from)
+}
+
+/// What `p` is. A link is not followed.
+fn look(p: &Path) -> std::io::Result<Look> {
+    sys("look at", p, || std::fs::symlink_metadata(p)).map(Look::from)
+}
+
 /// What `name` in the open directory `dir` is. A link is not followed.
 fn look_at(dir: &File, name: &CStr) -> std::io::Result<Look> {
     // SAFETY: `dir` is open, `name` ends in a NUL, and zeros are a `stat`,
@@ -776,12 +824,10 @@ fn look_at(dir: &File, name: &CStr) -> std::io::Result<Look> {
     let st = unsafe {
         let mut st = std::mem::zeroed::<libc::stat>();
         let nofollow = libc::AT_SYMLINK_NOFOLLOW;
-        io(libc::fstatat(
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            &mut st,
-            nofollow,
-        ))?;
+        sys("look at", name, || {
+            let d = dir.as_raw_fd();
+            io(libc::fstatat(d, name.as_ptr(), &mut st, nofollow))
+        })?;
         st
     };
     // The types differ between Linux and macOS; the casts are those of the
@@ -790,6 +836,7 @@ fn look_at(dir: &File, name: &CStr) -> std::io::Result<Look> {
     Ok(Look {
         id: (st.st_dev as u64, st.st_ino as u64),
         is_file: st.st_mode & libc::S_IFMT == libc::S_IFREG,
+        is_dir: st.st_mode & libc::S_IFMT == libc::S_IFDIR,
         uid: st.st_uid,
         names: st.st_nlink as u64,
         len: st.st_size as u64,
@@ -804,10 +851,10 @@ fn open_at(dir: &File, name: &CStr, flags: c_int) -> std::io::Result<File> {
     // SAFETY: `dir` is open and `name` ends in a NUL; the new descriptor is
     // owned by nobody else.
     #[allow(unsafe_code)]
-    unsafe {
+    sys("open", name, || unsafe {
         let fd = libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, 0o600);
         io(fd).map(|()| File::from_raw_fd(fd))
-    }
+    })
 }
 
 /// Make the directory `name` in the open directory `dir`, for this user alone,
@@ -815,8 +862,10 @@ fn open_at(dir: &File, name: &CStr, flags: c_int) -> std::io::Result<File> {
 fn make_dir_at(dir: &File, name: &CStr) -> std::io::Result<File> {
     // SAFETY: `dir` is open and `name` ends in a NUL.
     #[allow(unsafe_code)]
-    io(unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) })?;
-    open_at(dir, name, libc::O_RDONLY | libc::O_DIRECTORY)
+    sys("mkdir", name, || {
+        io(unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o700) })
+    })?;
+    open_at(dir, name, DIRECTORY)
 }
 
 /// Remove `name` from the open directory `dir`; with `AT_REMOVEDIR`, an
@@ -824,7 +873,9 @@ fn make_dir_at(dir: &File, name: &CStr) -> std::io::Result<File> {
 fn unlink_at(dir: &File, name: &CStr, flags: c_int) -> std::io::Result<()> {
     // SAFETY: `dir` is open and `name` ends in a NUL.
     #[allow(unsafe_code)]
-    io(unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), flags) })
+    sys("unlink", name, || {
+        io(unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), flags) })
+    })
 }
 
 /// Let this user, and no other, list and change the directory `name` in
@@ -833,9 +884,9 @@ fn private_at(dir: &File, name: &CStr) {
     let nofollow = libc::AT_SYMLINK_NOFOLLOW;
     // SAFETY: `dir` is open and `name` ends in a NUL.
     #[allow(unsafe_code)]
-    unsafe {
-        libc::fchmodat(dir.as_raw_fd(), name.as_ptr(), 0o700, nofollow);
-    }
+    let _ = sys("chmod", name, || {
+        io(unsafe { libc::fchmodat(dir.as_raw_fd(), name.as_ptr(), 0o700, nofollow) })
+    });
 }
 
 /// Give the file `from` in the open directory `dir` the second name `to`
@@ -844,7 +895,9 @@ fn link_at(dir: &File, from: &CStr, to: &CStr) -> std::io::Result<()> {
     let d = dir.as_raw_fd();
     // SAFETY: `dir` is open and both names end in a NUL.
     #[allow(unsafe_code)]
-    io(unsafe { libc::linkat(d, from.as_ptr(), d, to.as_ptr(), 0) })
+    sys("link", to, || {
+        io(unsafe { libc::linkat(d, from.as_ptr(), d, to.as_ptr(), 0) })
+    })
 }
 
 fn io(r: c_int) -> std::io::Result<()> {
@@ -856,10 +909,10 @@ fn io(r: c_int) -> std::io::Result<()> {
 
 /// The directory `p`, open. A link in its place is refused.
 fn open_dir(p: &Path) -> std::io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
-        .open(p)
+    let mut o = OpenOptions::new();
+    o.read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
+    sys("open", p, || o.open(p))
 }
 
 /// Remove `p`, an entry of the open directory `dir`, whatever it is; a link
@@ -867,11 +920,11 @@ fn open_dir(p: &Path) -> std::io::Result<File> {
 /// past what cannot be removed and gives the first error. Nothing there is
 /// fine.
 ///
-/// Every removal is relative to an open directory, so a directory swapped
-/// for a link meanwhile leads nowhere else. Only the names come by path.
+/// Every list and every removal is relative to an open directory, so a
+/// directory swapped for another or for a link meanwhile leads nowhere else.
 fn remove_at(dir: &File, p: &Path) -> Result<()> {
     step("remove", p);
-    let name = CString::new(p.file_name().context("no name")?.as_bytes())?;
+    let name = last_name(p)?;
     let rmdir = || unlink_at(dir, &name, libc::AT_REMOVEDIR);
     let mut r = match unlink_at(dir, &name, 0) {
         // How Linux and macOS refuse a directory.
@@ -885,11 +938,12 @@ fn remove_at(dir: &File, p: &Path) -> Result<()> {
         .is_err_and(|e| e.kind() == ErrorKind::DirectoryNotEmpty)
     {
         private_at(dir, &name);
-        let sub = open_at(dir, &name, libc::O_RDONLY | libc::O_DIRECTORY)
-            .with_context(|| format!("opening {}", p.display()))?;
+        let sub =
+            open_at(dir, &name, DIRECTORY).with_context(|| format!("opening {}", p.display()))?;
+        let names = names_in(&sub, usize::MAX, 0);
         let mut below = Ok(());
-        for e in std::fs::read_dir(p).with_context(|| format!("listing {}", p.display()))? {
-            below = below.and(remove_at(&sub, &e?.path()));
+        for n in names.with_context(|| format!("listing {}", p.display()))? {
+            below = below.and(remove_at(&sub, &p.join(OsStr::from_bytes(n.to_bytes()))));
         }
         below?;
         r = rmdir();
@@ -904,21 +958,30 @@ fn remove_at(dir: &File, p: &Path) -> Result<()> {
     }
 }
 
-/// The entries of `dir` that the program makes there, by name, less `keep`;
-/// and the names of all others, but for a [`LOST_FOUND`] of the system.
-fn entries(dir: &Path, keep: &[&str]) -> Result<(Vec<PathBuf>, Vec<String>)> {
-    let list = || format!("listing {}", dir.display());
+/// The last part of `p`, for a call relative to the open directory it is in.
+fn last_name(p: &Path) -> Result<CString> {
+    Ok(CString::new(p.file_name().context("no name")?.as_bytes())?)
+}
+
+/// The entries of the open directory `d`, which is at `dir`, that the program
+/// makes there, by name, less those that `stays` keeps; and the names of all
+/// others, but for a [`LOST_FOUND`] of the system.
+fn entries(
+    d: &File,
+    dir: &Path,
+    stays: &dyn Fn(&str) -> bool,
+) -> Result<(Vec<PathBuf>, Vec<String>)> {
     let (mut ours, mut others) = (Vec::new(), Vec::new());
-    for e in std::fs::read_dir(dir).with_context(list)? {
-        let name = e.with_context(list)?.file_name();
+    let names = names_in(d, usize::MAX, 0);
+    for name in names.with_context(|| format!("listing {}", dir.display()))? {
         let name = name.to_string_lossy();
         if !([LOCK_FILE, CURRENT_FILE, CURRENT_TMP, OUT_DIR].contains(&&*name)
             || graph_number(&name).is_some())
         {
-            if name != LOST_FOUND || !is_lost_found(dir, 0) {
+            if name != LOST_FOUND || !is_lost_found(d, 0) {
                 others.push(name.into_owned());
             }
-        } else if !keep.contains(&&*name) {
+        } else if !stays(&name) {
             ours.push(dir.join(&*name));
         }
     }
@@ -926,17 +989,20 @@ fn entries(dir: &Path, keep: &[&str]) -> Result<(Vec<PathBuf>, Vec<String>)> {
 }
 
 /// What stays in `deps/` while the graph `cur` is in use.
-fn kept(cur: Option<&Current>) -> Vec<&str> {
-    let mut keep = vec![LOCK_FILE];
-    keep.extend(cur.iter().flat_map(|c| [CURRENT_FILE, c.file.as_str()]));
-    keep
+fn kept(cur: Option<&Current>) -> impl Fn(&str) -> bool {
+    move |name| name == LOCK_FILE || cur.is_some_and(|c| name == CURRENT_FILE || name == c.file)
 }
 
-/// Remove what the program makes in `dir`, which is `held`, less `keep`; one
-/// error names all that could not be removed. Gives the names of what is not
-/// the program's.
-fn clear(held: &Held, dir: &Path, keep: &[&str]) -> Result<Vec<String>> {
-    let (ours, others) = entries(dir, keep)?;
+/// All but what a build needs only while it runs.
+fn no_scratch(name: &str) -> bool {
+    ![OUT_DIR, CURRENT_TMP].contains(&name)
+}
+
+/// Remove what the program makes in `dir`, which is `held`, less what `stays`;
+/// one error names all that could not be removed. Gives the names of what is
+/// not the program's.
+fn clear(held: &Held, dir: &Path, stays: &dyn Fn(&str) -> bool) -> Result<Vec<String>> {
+    let (ours, others) = entries(&held.dir, dir, stays)?;
     let failed: Vec<String> = ours
         .iter()
         .filter_map(|p| remove_at(&held.dir, p).err())
@@ -948,16 +1014,23 @@ fn clear(held: &Held, dir: &Path, keep: &[&str]) -> Result<Vec<String>> {
 
 /// Where the mark is while the empty directory goes.
 fn removed_mark(dir: &Path) -> PathBuf {
-    dir.with_file_name("deps.removed")
+    dir.with_file_name(REMOVED)
 }
 
-/// The mark there, if it is one.
-fn open_removed(gone: &Path, euid: u32) -> std::io::Result<Option<File>> {
+/// The directory that `dir` is in, `data_dir`, open; `None` if there is none.
+/// A removal goes by it to its end, so that a `data_dir` that takes the place
+/// of this one meanwhile loses nothing. (It may be named by a link.)
+fn data_dir(dir: &Path) -> std::io::Result<Option<File>> {
+    let p = dir.parent().unwrap_or(dir);
     let mut o = OpenOptions::new();
-    o.read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | NO_ATIME);
-    let look = std::fs::symlink_metadata(gone).map(Look::from);
-    open_mark(look, euid, || o.open(gone))
+    o.read(true).custom_flags(libc::O_DIRECTORY);
+    if_there(sys("open", p, || o.open(p)))
+}
+
+/// The mark at [`REMOVED`] in `data`, if it is one.
+fn open_removed(data: &File, euid: u32) -> std::io::Result<Option<File>> {
+    let open = || open_at(data, REMOVED_AT, libc::O_RDONLY | NO_ATIME);
+    open_mark(look_at(data, REMOVED_AT), REMOVED_AT, euid, open)
 }
 
 /// Whether [`remove_dir`] has anything to do in `dir`. Yes if that cannot be
@@ -970,8 +1043,13 @@ pub(crate) fn is_left(dir: &Path) -> bool {
             None => false,
         })
     };
-    is_marked().unwrap_or(true)
-        || open_removed(&removed_mark(dir), euid).map_or(true, |m| m.is_some())
+    let is_moved = || -> std::io::Result<bool> {
+        Ok(match data_dir(dir)? {
+            Some(data) => open_removed(&data, euid)?.is_some(),
+            None => false,
+        })
+    };
+    is_marked().unwrap_or(true) || is_moved().unwrap_or(true)
 }
 
 /// Remove `dir` (`data_dir/deps`) durably, if it carries the program's
@@ -979,23 +1057,29 @@ pub(crate) fn is_left(dir: &Path) -> bool {
 /// What else is in it stays and is named in the log; a mount point stays,
 /// empty. Refused while a builder holds the lock.
 pub(crate) fn remove_dir(dir: &Path, stop: &AtomicBool) -> Result<()> {
-    end_removal(dir)?;
+    let Some(data) =
+        data_dir(dir).with_context(|| format!("opening the parent of {}", dir.display()))?
+    else {
+        return Ok(());
+    };
+    end_removal(&data, dir, None)?;
     let euid = Ids::current().euid;
-    let Some(held) = take(dir, euid, stop)? else {
+    let Some(held) = take(open_at(&data, &last_name(dir)?, DIRECTORY), dir, euid, stop)? else {
         return Ok(());
     };
     private(&held.dir, dir)?;
     end_mark(&held, dir, euid, stop)?;
-    let others = clear(&held, dir, &[LOCK_FILE])?;
+    let others = clear(&held, dir, &kept(None))?;
     log_others(dir, &others);
     // Only then may the mark go.
-    sync(dir)?;
+    sync_open(&held.dir, dir)?;
     let (lock, gone) = (dir.join(LOCK_FILE), removed_mark(dir));
     // Only when it is sure that nothing has the name: a move would replace it.
-    let look = std::fs::symlink_metadata(&gone);
+    let look = look_at(&data, REMOVED_AT);
     let free = look.is_err_and(|e| e.kind() == ErrorKind::NotFound);
     let moved = others.is_empty() && free && {
-        match rename_out(&held.dir, &gone) {
+        step("rename to", &gone);
+        match rename_at((&held.dir, c"lock"), (&data, REMOVED_AT)) {
             // `deps/` is a mount point, and stays.
             Err(e) if e.kind() == ErrorKind::CrossesDevices => false,
             r => r
@@ -1005,63 +1089,81 @@ pub(crate) fn remove_dir(dir: &Path, stop: &AtomicBool) -> Result<()> {
     };
     if !moved {
         remove_at(&held.dir, &lock)?;
-        sync(dir)?;
-        return remove_empty(dir);
     }
-    sync(dir)?;
-    end_removal(dir)
+    sync_open(&held.dir, dir)?;
+    match moved {
+        true => end_removal(&data, dir, Some(&held)),
+        false => remove_empty(&data, dir, Some(&held)),
+    }
 }
 
 /// The last step of [`remove_dir`], also after a kill: with the mark beside
-/// it, `dir` goes if it is empty, and then the mark.
+/// it in the open directory `data`, `dir` goes if it is empty ([`remove_empty`]),
+/// and then the mark.
 ///
 /// If another file has the place of the mark by then, it stays. As in
 /// [`remove_tmp`], no call removes the name of an open file: one that comes
 /// between that look and the removal is lost. That cannot be closed, only made
 /// short; no lanternfish puts a file there but by moving a mark, and only when
 /// nothing has the name.
-fn end_removal(dir: &Path) -> Result<()> {
+fn end_removal(data: &File, dir: &Path, held: Option<&Held>) -> Result<()> {
     let gone = removed_mark(dir);
-    let mark = open_removed(&gone, Ids::current().euid)
+    let mark = open_removed(data, Ids::current().euid)
         .with_context(|| format!("reading {}", gone.display()))?;
     if let Some(mark) = mark {
-        remove_empty(dir)?;
+        remove_empty(data, dir, held)?;
         step("remove", &gone);
         let what = || format!("removing {}", gone.display());
-        let id = Look::from(mark.metadata().with_context(what)?).id;
-        let now = std::fs::symlink_metadata(&gone).map(Look::from);
-        if if_there(now)
-            .with_context(what)?
-            .is_some_and(|l| l.id == id)
-        {
-            std::fs::remove_file(&gone).with_context(what)?;
+        if is_at(data, REMOVED_AT, &mark).with_context(what)? {
+            unlink_at(data, REMOVED_AT, 0).with_context(what)?;
         }
-        sync(dir.parent().context("deps/ has no parent")?)?;
+        sync_parent(data, dir)?;
     }
     Ok(())
 }
 
-/// Remove `dir` durably if it is an empty directory and no mount point.
-fn remove_empty(dir: &Path) -> Result<()> {
+fn sync_parent(data: &File, dir: &Path) -> Result<()> {
+    sync_open(data, dir.parent().context("deps/ has no parent")?)
+}
+
+/// Remove `dir` from the open directory `data`, durably, if it is an empty
+/// directory and no mount point; and, if it is known which one was emptied
+/// (`held`), that one. (After a kill it is not: the mark beside it says that
+/// one was.)
+fn remove_empty(data: &File, dir: &Path, held: Option<&Held>) -> Result<()> {
     use ErrorKind::{DirectoryNotEmpty, NotADirectory, NotFound, ResourceBusy};
-    let parent = dir.parent().context("deps/ has no parent")?;
     // What was moved out of `dir` is on disk before `dir` goes.
-    sync(parent)?;
+    sync_parent(data, dir)?;
     step("remove", dir);
-    match std::fs::remove_dir(dir) {
+    let what = || format!("removing {}", dir.display());
+    let name = last_name(dir)?;
+    if let Some(held) = held
+        && !is_at(data, &name, &held.dir).with_context(what)?
+    {
+        return Ok(());
+    }
+    match unlink_at(data, &name, libc::AT_REMOVEDIR) {
         Err(e)
             if matches!(
                 e.kind(),
                 DirectoryNotEmpty | NotADirectory | NotFound | ResourceBusy
             ) => {}
-        r => r.with_context(|| format!("removing {}", dir.display()))?,
+        r => r.with_context(what)?,
     }
-    sync(parent)
+    sync_parent(data, dir)
 }
 
 /// [`clear`] all but the lock and, of the graph in use, `CURRENT` and the
 /// graph.
+///
+/// No graph goes before a sync has succeeded: `CURRENT` may have its name from
+/// a build, of another process too, whose sync failed, and after a power loss
+/// the one before it would be back and name the older graph. What is no graph
+/// goes first, for the sync may fail for want of the room it takes.
 fn sweep(held: &Held, dir: &Path, cur: Option<&Current>) -> Result<Vec<String>> {
+    // What fails here is tried again below, and told there.
+    let _ = clear(held, dir, &no_scratch);
+    sync_open(&held.dir, dir)?;
     clear(held, dir, &kept(cur))
 }
 
@@ -1077,7 +1179,7 @@ pub fn bytes_run_removes(cfg: &Config) -> Result<u64> {
         return Ok(0);
     }
     // Refused while a builder writes: nothing goes beneath it.
-    let Some(held) = take(&dir, euid, &AtomicBool::new(false))? else {
+    let Some(held) = take(open_dir(&dir), &dir, euid, &AtomicBool::new(false))? else {
         return Ok(0);
     };
     let cur = match cfg.deps.enabled {
@@ -1086,7 +1188,7 @@ pub fn bytes_run_removes(cfg: &Config) -> Result<u64> {
     };
     let keep = kept(cur.as_ref());
     let mount = mount_id(&dir)?;
-    let ours = entries(&dir, &keep)?.0;
+    let ours = entries(&held.dir, &dir, &keep)?.0;
     let bytes = ours.iter().map(|p| tree_bytes(p, euid, &mount));
     Ok(bytes.map(|b| b.unwrap_or(0)).sum())
 }
@@ -1124,32 +1226,26 @@ fn mount_id(p: &Path) -> Result<String> {
     Ok(format!("{} {id:?}", f.metadata()?.dev()))
 }
 
-/// Sync a file or a directory.
-fn sync(p: &Path) -> Result<()> {
-    let f = File::open(p).with_context(|| format!("opening {}", p.display()))?;
-    sync_open(&f, p)
-}
-
-/// [`sync`] for `f`, which is open and at `p`.
+/// Sync the file or directory `f`, which is open and at `p`.
 fn sync_open(f: &File, p: &Path) -> Result<()> {
     step("sync", p);
-    f.sync_all()
-        .with_context(|| format!("syncing {}", p.display()))
+    sys("sync", p, || f.sync_all()).with_context(|| format!("syncing {}", p.display()))
 }
 
-/// Move `lock` out of the open directory `dir`.
-fn rename_out(dir: &File, to: &Path) -> std::io::Result<()> {
-    step("rename to", to);
-    let to = CString::new(to.as_os_str().as_bytes())?;
-    let (d, lock) = (dir.as_raw_fd(), c"lock");
-    // SAFETY: `dir` is open and both names end in a NUL.
-    #[allow(unsafe_code)]
-    io(unsafe { libc::renameat(d, lock.as_ptr(), libc::AT_FDCWD, to.as_ptr()) })
+/// Give what has the name `from`, in an open directory, the name `to`.
+fn rename_at(from: (&File, &CStr), to: (&File, &CStr)) -> std::io::Result<()> {
+    let (old, new) = (from.0.as_raw_fd(), to.0.as_raw_fd());
+    sys("rename to", to.1, || {
+        // SAFETY: both directories are open and both names end in a NUL.
+        #[allow(unsafe_code)]
+        io(unsafe { libc::renameat(old, from.1.as_ptr(), new, to.1.as_ptr()) })
+    })
 }
 
 /// Set the mode of the open directory `d`, which is at `p`.
 fn private(d: &File, p: &Path) -> Result<()> {
-    d.set_permissions(std::fs::Permissions::from_mode(0o700))
+    let mode = std::fs::Permissions::from_mode(0o700);
+    sys("chmod", p, || d.set_permissions(mode))
         .with_context(|| format!("setting the mode of {}", p.display()))
 }
 
@@ -1157,12 +1253,8 @@ fn private(d: &File, p: &Path) -> Result<()> {
 /// it is then at `to`.
 fn rename_in(from: (&File, &CStr), dir: &File, to: &Path) -> Result<()> {
     step("rename to", to);
-    let name = CString::new(to.file_name().context("no name")?.as_bytes())?;
-    let (old, new) = (from.0.as_raw_fd(), dir.as_raw_fd());
-    // SAFETY: both directories are open and both names end in a NUL.
-    #[allow(unsafe_code)]
-    io(unsafe { libc::renameat(old, from.1.as_ptr(), new, name.as_ptr()) })
-        .with_context(|| format!("moving {} into place", to.display()))
+    let name = last_name(to)?;
+    rename_at(from, (dir, &name)).with_context(|| format!("moving {} into place", to.display()))
 }
 
 // A test sees every sync, rename and removal of its thread before it is
@@ -1171,6 +1263,74 @@ fn rename_in(from: (&File, &CStr), dir: &File, to: &Path) -> Result<()> {
 type OnStep = Box<dyn FnMut(&str)>;
 #[cfg(test)]
 thread_local!(static ON_STEP: std::cell::RefCell<Option<OnStep>> = const { std::cell::RefCell::new(None) });
+
+// Every call that asks the system something or changes something goes through
+// `sys`, by its name and that of the file: a test can make any one of them
+// fail, before it is done or after, and sees what is done when.
+#[cfg(test)]
+type OnCall = Box<dyn FnMut(&str, Moment) -> Option<c_int>>;
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Moment {
+    Before,
+    /// The call did what it was asked to.
+    Done,
+}
+#[cfg(test)]
+thread_local!(static ON_CALL: std::cell::RefCell<Option<OnCall>> = const { std::cell::RefCell::new(None) });
+
+/// `call`, which does `what` to the file `name`.
+#[cfg(not(test))]
+#[inline(always)]
+fn sys<T>(
+    _what: &'static str,
+    _name: &(impl NameOf + ?Sized),
+    call: impl FnOnce() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    call()
+}
+
+/// `call`, which does `what` to the file `name`, or the error of the test.
+#[cfg(test)]
+fn sys<T>(
+    what: &'static str,
+    name: &(impl NameOf + ?Sized),
+    call: impl FnOnce() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let ask = |moment| -> std::io::Result<()> {
+        let Some(mut f) = ON_CALL.take() else {
+            return Ok(());
+        };
+        let errno = f(&format!("{what} {}", name.name_of()), moment);
+        ON_CALL.set(Some(f));
+        errno.map_or(Ok(()), |n| Err(std::io::Error::from_raw_os_error(n)))
+    };
+    ask(Moment::Before)?;
+    let done = call()?;
+    ask(Moment::Done)?;
+    Ok(done)
+}
+
+/// What [`sys`] tells a test about the file: the last part of its path.
+trait NameOf {
+    #[cfg(test)]
+    fn name_of(&self) -> String;
+}
+
+impl NameOf for Path {
+    #[cfg(test)]
+    fn name_of(&self) -> String {
+        let name = self.file_name().unwrap_or(self.as_os_str());
+        name.to_string_lossy().into_owned()
+    }
+}
+
+impl NameOf for CStr {
+    #[cfg(test)]
+    fn name_of(&self) -> String {
+        self.to_string_lossy().into_owned()
+    }
+}
 
 fn step(_what: &str, _p: &Path) {
     #[cfg(test)]
@@ -1184,8 +1344,8 @@ fn step(_what: &str, _p: &Path) {
 /// An error if `dir` is no longer the open directory of `held`.
 fn in_place(held: &Held, dir: &Path) -> Result<()> {
     let at = || format!("reading {}", dir.display());
-    let now = if_there(std::fs::symlink_metadata(dir).map(Look::from)).with_context(at)?;
-    let id = Look::from(held.dir.metadata().with_context(at)?).id;
+    let now = if_there(look(dir)).with_context(at)?;
+    let id = look_in(&held.dir, dir).with_context(at)?.id;
     ensure!(
         now.is_some_and(|l| l.id == id),
         "{} was replaced meanwhile",
@@ -1196,7 +1356,8 @@ fn in_place(held: &Held, dir: &Path) -> Result<()> {
 
 /// Put the finished file `built` (directly in `out`, the open output directory
 /// of `dir`, which is `held`) in place as the graph `of.file`: the graph, then
-/// `CURRENT`. The older graph goes with the next [`sweep`].
+/// `CURRENT`. The older graph goes with the next [`sweep`]. While `unsure` is
+/// set, `CURRENT` has its new name and may not keep it after a power loss.
 ///
 /// All of it goes by the open directories: a folder that takes the place of
 /// `dir` meanwhile is not changed, and the build has failed.
@@ -1207,6 +1368,7 @@ fn publish(
     built: &Path,
     stop: &AtomicBool,
     of: Current,
+    unsure: &Cell<bool>,
 ) -> Result<Current> {
     let name = built
         .file_name()
@@ -1216,8 +1378,11 @@ fn publish(
     let mut f = regular_at(out, &name)
         .with_context(|| format!("opening {}", built.display()))?
         .context("the builder's file is no regular file in its output directory")?;
-    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    let (len, blake3) = digest(&mut f, stop)?;
+    let mode = std::fs::Permissions::from_mode(0o600);
+    sys("chmod", built, || f.set_permissions(mode))
+        .with_context(|| format!("setting the mode of {}", built.display()))?;
+    let (len, blake3) =
+        digest(&mut f, &name, stop).with_context(|| format!("reading {}", built.display()))?;
     let cur = Current { len, blake3, ..of };
     sync_open(&f, built)?;
     rename_in((out, &name), &held.dir, &dir.join(&cur.file))?;
@@ -1227,12 +1392,15 @@ fn publish(
     let new = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
     let mut t = open_at(&held.dir, c"CURRENT.tmp", new)
         .with_context(|| format!("creating {}", tmp.display()))?;
-    t.write_all(&serde_json::to_vec_pretty(&cur)?)
+    let text = serde_json::to_vec_pretty(&cur)?;
+    sys("write", &*tmp, || t.write_all(&text))
         .with_context(|| format!("writing {}", tmp.display()))?;
     sync_open(&t, &tmp)?;
     let current = dir.join(CURRENT_FILE);
     rename_in((&held.dir, c"CURRENT.tmp"), &held.dir, &current)?;
+    unsure.set(true);
     sync_open(&held.dir, dir)?;
+    unsure.set(false);
     in_place(held, dir)?;
     Ok(cur)
 }
@@ -1330,11 +1498,17 @@ impl Host {
             let (mut last, mut gone) = (None, 0);
             loop {
                 ensure!(!stop.load(Ordering::SeqCst), "stopped");
-                let Some(rec) = snapshot::read_record(&self.index_dir)? else {
+                let p = self.index_dir.join(CURRENT_FILE);
+                let rec = sys("read record", &*p, || {
+                    Ok(snapshot::read_record(&self.index_dir))
+                })?;
+                let Some(rec) = rec? else {
                     return Ok(None);
                 };
-                step("read", &self.index_dir.join(snapshot::MANIFESTS_DIR));
-                match snapshot::read_manifest_copy(&self.index_dir, &rec) {
+                let p = self.index_dir.join(snapshot::MANIFESTS_DIR);
+                step("read", &p);
+                let copy = || Ok(snapshot::read_manifest_copy(&self.index_dir, &rec));
+                match sys("read", &*p, copy)? {
                     Ok(m) => return Ok(m),
                     Err(e) if last == Some(rec.generation) => return Err(e),
                     // (Its text only: as the error it could count as an index
@@ -1393,7 +1567,7 @@ impl Host {
         let Some(mut f) = regular_at(&held.dir, &name).with_context(at)? else {
             return Ok(false);
         };
-        Ok(digest(&mut f, stop).with_context(at)?.1 == c.blake3)
+        Ok(digest(&mut f, &name, stop).with_context(at)?.1 == c.blake3)
     }
 
     fn step(
@@ -1403,7 +1577,12 @@ impl Host {
         building: &mut bool,
     ) -> Result<Outcome> {
         let dir = &self.deps_dir;
-        end_removal(dir)?;
+        // (Without a `data_dir` the making says so.)
+        let data =
+            data_dir(dir).with_context(|| format!("opening the parent of {}", dir.display()))?;
+        if let Some(data) = data {
+            end_removal(&data, dir, None)?;
+        }
         let held = take_or_make(dir, Ids::current().euid, stop)?;
         let mut cur = current_in(&held.dir, dir)?;
         let others = sweep(&held, dir, cur.as_ref())?;
@@ -1423,7 +1602,8 @@ impl Host {
             st.graph_bytes = cur.as_ref().map_or(0, |c| c.len);
             // When the graph in use was finished, after a restart too.
             if cur.is_some() {
-                st.last_success_unix_s = std::fs::symlink_metadata(dir.join(CURRENT_FILE))
+                let p = dir.join(CURRENT_FILE);
+                st.last_success_unix_s = sys("look at", &*p, || std::fs::symlink_metadata(&p))
                     .and_then(|m| m.modified())
                     .ok()
                     .and_then(unix_s);
@@ -1448,7 +1628,11 @@ impl Host {
             return Ok(Outcome::Stopped);
         }
         // Dropped before the lock, after a panic too.
-        let _clear = Clear(&held, dir);
+        let clear = Clear {
+            held: &held,
+            dir,
+            unsure: Cell::new(false),
+        };
         let out = dir.join(OUT_DIR);
         *building = true;
         let out_dir = make_dir_at(&held.dir, c"build")
@@ -1483,20 +1667,28 @@ impl Host {
             format: self.builder.format().to_string(),
             input,
         };
-        publish(&held, dir, &out_dir, &built, stop, of).map(Outcome::Built)
+        publish(&held, dir, &out_dir, &built, stop, of, &clear.unsure).map(Outcome::Built)
     }
 }
 
 /// Removes a builder's output directory and the older graph when the build
 /// ends. What cannot be removed now, the next wake-up removes.
-struct Clear<'a>(&'a Held, &'a Path);
+struct Clear<'a> {
+    held: &'a Held,
+    dir: &'a Path,
+    /// See [`publish`]: then no graph goes until a later wake-up has synced.
+    unsure: Cell<bool>,
+}
 
 impl Drop for Clear<'_> {
     fn drop(&mut self) {
-        let Clear(held, dir) = self;
-        // Without knowing which graph is in use, none goes.
-        let cur = current_in(&held.dir, dir);
-        if let Err(e) = cur.and_then(|c| sweep(held, dir, c.as_ref())) {
+        let Clear { held, dir, unsure } = self;
+        let done = match unsure.get() {
+            true => clear(held, dir, &no_scratch),
+            // Without knowing which graph is in use, none goes.
+            false => current_in(&held.dir, dir).and_then(|c| sweep(held, dir, c.as_ref())),
+        };
+        if let Err(e) = done {
             log_not_removed(&e);
         }
     }
@@ -1745,9 +1937,15 @@ mod tests {
     }
 
     /// Ends `f` before its step `n`, as a kill would; whether it got there.
+    /// A wait for a lock changes nothing and is no step. How often there is one
+    /// is chance: a child that any other thread starts has a copy of the lock
+    /// until its exec.
     fn killed_at(n: usize, f: impl FnOnce()) -> bool {
         let mut left = n;
         ON_STEP.set(Some(Box::new(move |s| {
+            if s.starts_with("wait for") {
+                return;
+            }
             assert!(left > 0, "killed at: {s}");
             left -= 1;
         })));
@@ -1810,7 +2008,7 @@ mod tests {
     }
 
     fn take(dir: &Path, euid: u32) -> Result<Option<Held>> {
-        super::take(dir, euid, &GO_ON)
+        super::take(open_dir(dir), dir, euid, &GO_ON)
     }
 
     /// [`make`] that does not wait for a held lock.
@@ -1926,7 +2124,7 @@ mod tests {
             let is_marked = marked(&d, uid, libc::O_RDONLY).unwrap();
             assert_eq!(is_marked.is_some(), is);
             assert_eq!(begun(&d, uid).unwrap().is_some(), is);
-            let moved = open_removed(&removed_mark(dir), uid).unwrap();
+            let moved = open_removed(&open_dir(tmp.path()).unwrap(), uid).unwrap();
             assert_eq!(moved.is_some(), is);
         }
     }
@@ -1937,6 +2135,7 @@ mod tests {
     fn what_is_a_lost_found() {
         let tmp = tempfile::tempdir().unwrap();
         let (dir, me) = (tmp.path(), Ids::current().euid);
+        let is_lost_found = |dir, root| super::is_lost_found(&open_dir(dir).unwrap(), root);
         let p = dir.join(LOST_FOUND);
         assert!(!is_lost_found(dir, me));
         std::fs::create_dir(&p).unwrap();
@@ -1946,7 +2145,8 @@ mod tests {
             // This user's is somebody's, for a build and in the log.
             let e = make(dir).map(drop).expect_err("not the system's");
             assert!(format!("{e:#}").contains(LOST_FOUND), "{e:#}");
-            assert_eq!(entries(dir, &[]).unwrap().1, [LOST_FOUND]);
+            let d = open_dir(dir).unwrap();
+            assert_eq!(entries(&d, dir, &|_| false).unwrap().1, [LOST_FOUND]);
         }
         std::fs::write(p.join("#12"), "").unwrap();
         assert!(!is_lost_found(dir, me), "not empty");
@@ -1971,14 +2171,14 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = open_dir(tmp.path()).unwrap();
         for n in 0..5 {
-            assert_eq!(some_names(&dir).unwrap().len(), n.min(3));
+            assert_eq!(names_in(&dir, 3, 0).unwrap().len(), n.min(3));
             std::fs::write(tmp.path().join(n.to_string()), "").unwrap();
         }
         #[cfg(target_os = "linux")]
         {
             let failed = std::thread::spawn(move || {
                 refuse(libc::SYS_getdents64, libc::EIO)
-                    .then(|| some_names(&dir).map_err(|e| e.raw_os_error()))
+                    .then(|| names_in(&dir, 3, 0).map_err(|e| e.raw_os_error()))
             });
             match failed.join().unwrap() {
                 Some(r) => assert_eq!(r, Err(Some(libc::EIO))),
@@ -2033,10 +2233,38 @@ mod tests {
         }
     }
 
+    /// Whether this is a process that runs just the test `name`. If not, one is
+    /// started and must succeed. For a test that other tests in the process
+    /// would disturb: they start children, and each of those holds a copy of
+    /// every lock until its exec.
+    fn alone(name: &str) -> bool {
+        const ALONE: &str = "LANTERNFISH_TEST_ALONE";
+        if std::env::var_os(ALONE).is_some_and(|n| n == name) {
+            return true;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("deps_build::tests::{name}")])
+            .arg("--nocapture")
+            .env(ALONE, name)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && text.contains("1 passed"),
+            "{text}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        false
+    }
+
     /// Two makers at once, the second at every step of the first: never do
     /// both hold the lock, and `lock` is whole.
     #[test]
     fn two_makers_never_both_hold_the_lock() {
+        // None of them waits, so a lock that only looks held would count.
+        if !alone("two_makers_never_both_hold_the_lock") {
+            return;
+        }
         let (mut n, mut firsts) = (0usize, Vec::new());
         loop {
             let tmp = tempfile::tempdir().unwrap();
@@ -2559,21 +2787,17 @@ mod tests {
         assert!(!dir.exists());
         assert_eq!(std::fs::read(&gone).unwrap(), b"theirs");
         // Also when the look at the name fails.
-        #[cfg(target_os = "linux")]
-        {
-            drop(make(&dir).unwrap());
-            let d = dir.clone();
-            let r = std::thread::spawn(move || {
-                ON_STEP.set(Some(Box::new(|s| {
-                    if s == "sync deps" {
-                        refuse(libc::SYS_statx, libc::EIO);
-                    }
-                })));
-                let _ = remove_dir(&d);
-            });
-            r.join().unwrap();
-            assert_eq!(std::fs::read(&gone).unwrap(), b"theirs");
-        }
+        drop(make(&dir).unwrap());
+        let mut synced = false;
+        let hook = on_call(move |call, _| {
+            synced |= call == "sync deps";
+            (synced && call == "look at deps.removed").then_some(libc::EIO)
+        });
+        let done = remove_dir(&dir);
+        drop(hook);
+        done.unwrap();
+        assert!(!dir.exists());
+        assert_eq!(std::fs::read(&gone).unwrap(), b"theirs");
     }
 
     /// A directory that is swapped for a link while it is removed: what the
@@ -2612,7 +2836,16 @@ mod tests {
         let built = dir.join("build/out");
         std::fs::write(&built, "x").unwrap();
         let done = steps(|| {
-            publish(&held, &dir, &out, &built, &GO_ON, current()).unwrap();
+            publish(
+                &held,
+                &dir,
+                &out,
+                &built,
+                &GO_ON,
+                current(),
+                &Cell::new(false),
+            )
+            .unwrap();
         });
         drop(held);
         assert_eq!(
@@ -2752,8 +2985,7 @@ mod tests {
     #[test]
     fn a_sync_is_a_sync() {
         let tmp = tempfile::tempdir().unwrap();
-        sync(tmp.path()).unwrap();
-        assert!(sync(Path::new("/dev/null")).is_err());
+        sync_open(&open_dir(tmp.path()).unwrap(), tmp.path()).unwrap();
         let null = File::open("/dev/null").unwrap();
         assert!(sync_open(&null, Path::new("/dev/null")).is_err());
     }
@@ -2808,7 +3040,7 @@ mod tests {
                     }
                 })));
                 let started = Instant::now();
-                let e = super::take(&dir, Ids::current().euid, &stop).map(drop);
+                let e = super::take(open_dir(&dir), &dir, Ids::current().euid, &stop).map(drop);
                 let took = started.elapsed();
                 ON_STEP.set(None);
                 (format!("{:#}", e.expect_err("never free")), took)
@@ -2847,7 +3079,7 @@ mod tests {
                     }
                 })));
                 let started = Instant::now();
-                let e = super::take(&dir, Ids::current().euid, &stop).map(drop);
+                let e = super::take(open_dir(&dir), &dir, Ids::current().euid, &stop).map(drop);
                 let took = started.elapsed();
                 ON_STEP.set(None);
                 (format!("{:#}", e.expect_err("replaced")), took, looks.get())
@@ -2883,20 +3115,7 @@ mod tests {
     /// so this runs in a process of its own.
     #[test]
     fn a_shortage_of_descriptors_is_an_error_and_ends() {
-        const INSIDE: &str = "LANTERNFISH_TEST_FEW_DESCRIPTORS";
-        const NAME: &str = "deps_build::tests::a_shortage_of_descriptors_is_an_error_and_ends";
-        if std::env::var_os(INSIDE).is_none() {
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", NAME, "--nocapture"])
-                .env(INSIDE, "1")
-                .output()
-                .unwrap();
-            let text = String::from_utf8_lossy(&out.stdout);
-            assert!(
-                out.status.success() && text.contains("1 passed"),
-                "{text}{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+        if !alone("a_shortage_of_descriptors_is_an_error_and_ends") {
             return;
         }
         type Act = fn(&Path) -> Result<()>;
@@ -3134,7 +3353,7 @@ mod tests {
         std::fs::write(&theirs, "theirs").unwrap();
         let opened = |then: &Path| {
             let look = std::fs::symlink_metadata(&ours).map(Look::from);
-            open_if(look, |l| l.len == 0, || File::open(then)).unwrap()
+            open_if(look, c"ours", |l| l.len == 0, || File::open(then)).unwrap()
         };
         assert!(opened(&ours).is_some());
         assert!(opened(&theirs).is_none());
@@ -3224,7 +3443,7 @@ mod tests {
 
     /// As a wake-up of the host begins.
     const MAKER: Act = |d, stop| {
-        end_removal(d)?;
+        end_removal(&data_dir(d)?.unwrap(), d, None)?;
         take_or_make(d, Ids::current().euid, stop).map(Some)
     };
     const REMOVER: Act = |d, stop| super::remove_dir(d, stop).map(|()| None);
@@ -3591,12 +3810,13 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (dir, me) = (tmp.path().join("deps"), Ids::current().euid);
         std::fs::create_dir_all(dir.join(LOST_FOUND)).unwrap();
-        assert!(is_lost_found(&dir, me));
+        let of = open_dir(&dir).unwrap();
+        assert!(is_lost_found(&of, me));
         let before = stamps(&dir);
         let d = dir.clone();
         let r = std::thread::spawn(move || {
             refuse(libc::SYS_getdents64, libc::EIO)
-                .then(|| (is_lost_found(&d, me), make(&d).map(drop)))
+                .then(|| (is_lost_found(&of, me), make(&d).map(drop)))
         });
         let Some((lost, made)) = r.join().unwrap() else {
             eprintln!("NOT CHECKED: this system has no seccomp filters");
@@ -3607,8 +3827,9 @@ mod tests {
         assert!(e.contains("listing") && e.contains("os error 5"), "{e}");
         assert_eq!(stamps(&dir), before);
         // Nor when it cannot be opened, but for want of the right to.
+        let of = open_dir(&dir).unwrap();
         let lost = std::thread::spawn(move || {
-            refuse(libc::SYS_openat, libc::EMFILE).then(|| is_lost_found(&dir, me))
+            refuse(libc::SYS_openat, libc::EMFILE).then(|| is_lost_found(&of, me))
         });
         assert_eq!(lost.join().unwrap(), Some(false));
     }
@@ -3952,7 +4173,7 @@ mod tests {
         let d = dir.clone();
         broken(libc::SYS_statx, libc::EIO, move || {
             assert!(is_left(&d));
-            let e = format!("{:#}", end_removal(&d).expect_err("no look"));
+            let e = format!("{:#}", remove_dir(&d).expect_err("no look"));
             assert!(
                 e.contains("deps.removed") && e.contains("os error 5"),
                 "{e}"
@@ -4017,5 +4238,868 @@ mod tests {
         ON_STEP.set(None);
         assert_eq!(std::fs::read(&p).ok().as_deref(), Some(&b"theirs"[..]));
         assert!(made.is_err());
+    }
+
+    // ---- what a third review planted
+
+    /// Ends the hooks of this thread, also when the test fails.
+    struct Unhook;
+
+    impl Drop for Unhook {
+        fn drop(&mut self) {
+            ON_CALL.set(None);
+            ON_STEP.set(None);
+        }
+    }
+
+    fn on_call(f: impl FnMut(&str, Moment) -> Option<c_int> + 'static) -> Unhook {
+        ON_CALL.set(Some(Box::new(f)));
+        Unhook
+    }
+
+    /// A builder that writes `new`.
+    fn builds(cfg: &Config) -> Host {
+        does(cfg, |out| {
+            std::fs::write(out.join("out"), "new").unwrap();
+            Ok(out.join("out"))
+        })
+    }
+
+    fn wake(host: &Host) -> Outcome {
+        host.run_once(&Mutex::default(), &GO_ON)
+    }
+
+    /// Until a sync after the new `CURRENT` has succeeded, the older graph
+    /// stays: at the end of that build, in the next try, and in another
+    /// process. And nobody says that all is as it should be without a sync.
+    #[test]
+    fn the_older_graph_stays_until_a_sync_succeeds() {
+        for restarts in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let cfg = host_config(&tmp.path().join("data"));
+            std::fs::create_dir(tmp.path().join("data")).unwrap();
+            let dir = with_graph(&cfg);
+            publish_index(tmp.path(), &cfg);
+            let mut host = builds(&cfg);
+            // The syncs of `deps/` fail from the rename of `CURRENT` on.
+            let mut renamed = false;
+            let hook = on_call(move |call, moment| {
+                renamed |= (call, moment) == ("rename to CURRENT", Moment::Done);
+                (renamed && call == "sync deps").then_some(libc::EIO)
+            });
+            for n in 0..3 {
+                let out = wake(&host);
+                assert!(
+                    matches!(&out, Outcome::Failed(e) if e.contains("syncing")),
+                    "{n}: {out:?}"
+                );
+                assert_eq!(read_current(&dir).unwrap().unwrap().file, "graph-2.db");
+                for f in ["graph-1.db", "graph-2.db"] {
+                    assert!(dir.join(f).exists(), "{n}: {f}");
+                }
+                if restarts {
+                    host = builds(&cfg);
+                }
+            }
+            drop(hook);
+            // Once it succeeds, only the graph in use is left.
+            assert_eq!(wake(&host), Outcome::Unchanged);
+            let mut left = names(&dir);
+            left.sort();
+            assert_eq!(left, [CURRENT_FILE, "graph-2.db", LOCK_FILE]);
+        }
+    }
+
+    /// Not even a sync right after the one that failed is enough: the system may
+    /// tell of an error once. The older graph waits for the next wake-up. What
+    /// is no graph goes at once.
+    #[test]
+    fn one_failed_sync_keeps_the_older_graph_to_the_next_wake_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = host_config(&tmp.path().join("data"));
+        std::fs::create_dir(tmp.path().join("data")).unwrap();
+        let dir = with_graph(&cfg);
+        publish_index(tmp.path(), &cfg);
+        let mut renamed = false;
+        let hook = on_call(move |call, moment| {
+            renamed |= (call, moment) == ("rename to CURRENT", Moment::Done);
+            let fails = renamed && call == "sync deps";
+            renamed &= !fails;
+            fails.then_some(libc::EIO)
+        });
+        let host = builds(&cfg);
+        assert!(matches!(wake(&host), Outcome::Failed(_)));
+        drop(hook);
+        let mut left = names(&dir);
+        left.sort();
+        assert_eq!(left, [CURRENT_FILE, "graph-1.db", "graph-2.db", LOCK_FILE]);
+        assert_eq!(wake(&host), Outcome::Unchanged);
+        assert!(!dir.join("graph-1.db").exists());
+    }
+
+    /// A builder gets no path that leads to a folder of others by then.
+    #[test]
+    fn no_builder_starts_in_a_folder_that_takes_the_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = host_config(&tmp.path().join("data"));
+        std::fs::create_dir(tmp.path().join("data")).unwrap();
+        let dir = with_graph(&cfg);
+        publish_index(tmp.path(), &cfg);
+        let (d, aside) = (dir.clone(), tmp.path().join("aside"));
+        let _hook = on_call(move |call, moment| {
+            if (call, moment) == ("mkdir build", Moment::Done) {
+                std::fs::rename(&d, &aside).unwrap();
+                std::fs::create_dir_all(d.join("build")).unwrap();
+            }
+            None
+        });
+        let host = does(&cfg, |_| panic!("the builder runs"));
+        let out = wake(&host);
+        let Outcome::Failed(e) = out else {
+            panic!("{out:?}");
+        };
+        assert!(e.contains("replaced"), "{e}");
+        assert_eq!(names(&dir), ["build"]);
+    }
+
+    /// `CURRENT.tmp` is a new file or none: what takes the name is not written to.
+    #[test]
+    fn a_file_in_the_place_of_the_new_current_is_not_written_to() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = host_config(&tmp.path().join("data"));
+        std::fs::create_dir(tmp.path().join("data")).unwrap();
+        let dir = with_graph(&cfg);
+        publish_index(tmp.path(), &cfg);
+        let theirs = tmp.path().join("theirs");
+        std::fs::write(&theirs, "theirs").unwrap();
+        let (d, t) = (dir.clone(), theirs.clone());
+        let _hook = on_call(move |call, moment| {
+            if (call, moment) == ("open CURRENT.tmp", Moment::Before) {
+                std::fs::hard_link(&t, d.join(CURRENT_TMP)).unwrap();
+            }
+            None
+        });
+        assert!(matches!(wake(&builds(&cfg)), Outcome::Failed(_)));
+        assert_eq!(std::fs::read(&theirs).unwrap(), b"theirs");
+        assert!(serves(&dir));
+    }
+
+    /// A graph that could not be compared with its hash is compared at the next
+    /// wake-up.
+    #[test]
+    fn a_check_that_fails_is_made_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = host_config(&tmp.path().join("data"));
+        std::fs::create_dir(tmp.path().join("data")).unwrap();
+        let dir = with_graph(&cfg);
+        publish_index(tmp.path(), &cfg);
+        assert!(matches!(wake(&builds(&cfg)), Outcome::Built(_)));
+        std::fs::write(dir.join("graph-2.db"), "bad").unwrap();
+        let host = builds(&cfg);
+        let hook = on_call(|call, _| (call == "read graph-2.db").then_some(libc::EIO));
+        assert!(matches!(wake(&host), Outcome::Failed(_)));
+        drop(hook);
+        assert!(matches!(wake(&host), Outcome::Built(_)));
+        assert!(serves(&dir));
+    }
+
+    /// `data_dir` that is exchanged for another during a removal, at each of
+    /// its steps: nothing in the other one goes, an empty `deps/` neither.
+    #[test]
+    fn a_removal_stays_in_its_data_dir() {
+        for n in 0.. {
+            let tmp = tempfile::tempdir().unwrap();
+            let [data, aside, other] = ["data", "aside", "other"].map(|n| tmp.path().join(n));
+            let dir = data.join("deps");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::create_dir_all(other.join("deps")).unwrap();
+            mark(&dir);
+            for f in ["CURRENT", "graph-1.db"] {
+                std::fs::write(dir.join(f), "x").unwrap();
+            }
+            let (tx, at) = std::sync::mpsc::channel();
+            let (d, a, o, mut left) = (data.clone(), aside.clone(), other, n);
+            ON_STEP.set(Some(Box::new(move |s| {
+                if left == 0 {
+                    std::fs::rename(&d, &a).unwrap();
+                    std::fs::rename(&o, &d).unwrap();
+                    tx.send((s.to_string(), stamps(&d.join("deps")))).unwrap();
+                }
+                left -= 1;
+            })));
+            let hook = Unhook;
+            let done = remove_dir(&dir);
+            drop(hook);
+            let Ok((at, theirs)) = at.try_recv() else {
+                assert!(n > 8, "{n}");
+                break;
+            };
+            assert!(dir.exists(), "{at}: the empty directory of others");
+            assert_eq!(stamps(&dir), theirs, "{at}");
+            assert_eq!(names(&data), ["deps"], "{at}");
+            // And the program's own goes as a whole.
+            done.unwrap();
+            assert!(names(&aside).is_empty(), "{at}: {:?}", names(&aside));
+        }
+    }
+
+    /// What takes the name of a graph between the look and the opening is judged
+    /// again.
+    #[test]
+    fn a_directory_that_comes_after_the_look_is_no_graph() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("graph-1.db");
+        std::fs::write(&p, "graph").unwrap();
+        let dir = open_dir(tmp.path()).unwrap();
+        assert!(regular_at(&dir, c"graph-1.db").unwrap().is_some());
+        let _hook = on_call(move |call, moment| {
+            if (call, moment) == ("open graph-1.db", Moment::Before) {
+                std::fs::remove_file(&p).unwrap();
+                std::fs::create_dir(&p).unwrap();
+            }
+            None
+        });
+        assert!(regular_at(&dir, c"graph-1.db").unwrap().is_none());
+    }
+
+    /// Nobody holds a mark that may not be on disk.
+    #[test]
+    fn a_mark_that_is_not_synced_is_an_error() {
+        for at in [format!("sync {MARK_TMP}"), "sync deps".into()] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("deps");
+            let hook = on_call(move |call, _| (call == at).then_some(libc::EIO));
+            let e = format!("{:#}", make(&dir).expect_err("not synced"));
+            assert!(e.contains("syncing"), "{e}");
+            drop(hook);
+            drop(make(&dir).unwrap());
+            assert_eq!(names(&dir), [LOCK_FILE]);
+        }
+    }
+
+    /// Only the directory that was emptied goes, not an empty one that takes its
+    /// name.
+    #[test]
+    fn an_empty_directory_that_takes_the_place_stays() {
+        for theirs in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("deps");
+            drop(make(&dir).unwrap());
+            if theirs {
+                // Then the mark is removed where it is.
+                std::fs::write(removed_mark(&dir), "theirs").unwrap();
+            }
+            let (d, aside) = (dir.clone(), tmp.path().join("aside"));
+            let _hook = Unhook;
+            ON_STEP.set(Some(Box::new(move |s| {
+                if s == "remove deps" {
+                    std::fs::rename(&d, &aside).unwrap();
+                    std::fs::create_dir(&d).unwrap();
+                }
+            })));
+            remove_dir(&dir).unwrap();
+            assert!(dir.exists(), "{theirs}");
+        }
+    }
+
+    /// A sync may fail for want of room: what is no graph goes before it.
+    #[test]
+    fn the_rest_goes_although_no_sync_succeeds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = host_config(tmp.path());
+        let dir = with_graph(&cfg);
+        leave(&dir);
+        let _hook = on_call(|call, _| (call == "sync deps").then_some(libc::ENOSPC));
+        assert!(matches!(wake(&builds(&cfg)), Outcome::Failed(_)));
+        let mut left = names(&dir);
+        left.sort();
+        assert_eq!(left, [CURRENT_FILE, "graph-1.db", "graph-7.db", LOCK_FILE]);
+    }
+
+    /// A `data_dir` that is named by a link is one like any other.
+    #[test]
+    fn a_data_dir_may_be_a_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [data, link] = ["data", "link"].map(|n| tmp.path().join(n));
+        std::fs::create_dir(&data).unwrap();
+        std::os::unix::fs::symlink(&data, &link).unwrap();
+        let dir = link.join("deps");
+        drop(make(&dir).unwrap());
+        assert!(is_left(&dir));
+        remove_dir(&dir).unwrap();
+        assert!(names(&data).is_empty());
+        std::fs::write(removed_mark(&dir), LOCK_MARK).unwrap();
+        assert!(is_left(&dir));
+        remove_dir(&dir).unwrap();
+        assert!(names(&data).is_empty());
+    }
+
+    /// The files that an error `reading ...` can be about, and what the guide
+    /// calls them.
+    const READ: [(&str, &str); 8] = [
+        ("CURRENT", "`CURRENT`"),
+        ("graph-1.db", "the graph"),
+        ("graph-2.db", "the graph"),
+        ("out", "the one just built"),
+        ("lock", "`lock`"),
+        (MARK_TMP, "`lanternfish-mark.tmp`"),
+        ("deps", "`deps/` itself"),
+        (REMOVED, "`deps.removed`"),
+    ];
+
+    /// An error `reading ...` is about one of [`READ`], or about the index.
+    fn is_in_the_guide(e: &str) {
+        let Some(what) = e.strip_prefix("reading ") else {
+            return;
+        };
+        let what = what.split(": ").next().unwrap();
+        let name = what.rsplit('/').next().unwrap();
+        let known = READ.iter().any(|(file, _)| *file == name);
+        assert!(known || what == "the published generation", "{e}");
+    }
+
+    #[test]
+    fn the_guide_names_what_is_read() {
+        let guide = include_str!("../../../docs/operator-guide.md");
+        let row = guide
+            .lines()
+            .find(|l| l.starts_with("| `deps_build_failed`"));
+        let (_, says) = row.unwrap().split_once("\"reading ...\"").unwrap();
+        let index = "\"reading the published generation\"";
+        for part in READ.iter().map(|(_, part)| *part).chain([index]) {
+            assert!(says.contains(part), "{part}: {says}");
+        }
+        assert!(says.contains("\"syncing ...\""));
+    }
+
+    /// Another thread's child has a copy of the lock until its exec: that adds
+    /// waits to the work of a maker, however many, and no step.
+    #[test]
+    fn a_wait_is_no_step_of_a_kill() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("deps");
+        drop(make(&dir).unwrap());
+        let steps = |waits: usize| {
+            let work = || {
+                let wait = Wait::new(&GO_ON);
+                for _ in 0..waits {
+                    wait.pause(&dir.join(LOCK_FILE), "is held").unwrap();
+                }
+                drop(make(&dir).unwrap());
+            };
+            (0..).find(|n| !killed_at(*n, work)).unwrap()
+        };
+        assert_eq!(steps(0), steps(3));
+    }
+
+    // ---- every call that fails, and a power loss at every moment
+
+    /// The files of `data_dir` that a power loss leaves, with their content:
+    /// `deps/<name>` and `<name>`. `deps` stands for the directory.
+    type Disk = std::collections::BTreeMap<String, Vec<u8>>;
+
+    /// A change of names that is not on disk for sure: it needs the sync of
+    /// one of the directories `of` it.
+    #[derive(Clone)]
+    struct Change {
+        of: Vec<&'static str>,
+        names: Vec<(String, Option<Vec<u8>>)>,
+    }
+
+    impl Change {
+        fn make(&self, to: &Disk) -> Disk {
+            let mut to = to.clone();
+            for (name, content) in &self.names {
+                match content {
+                    Some(c) => to.insert(name.clone(), c.clone()),
+                    None => to.remove(name),
+                };
+            }
+            to
+        }
+    }
+
+    /// What is on disk for sure, and what else may be: a name is there after a
+    /// sync of its directory, a content after a sync of the file, and of the
+    /// changes since, any may be on disk without the others.
+    struct Power {
+        data: PathBuf,
+        sure: Disk,
+        since: Vec<Change>,
+        /// The names as the program sees them, by inode.
+        seen: std::collections::BTreeMap<String, u64>,
+        /// The synced content of each inode.
+        content: std::collections::BTreeMap<u64, Vec<u8>>,
+        /// Every state that a power loss at any moment so far could leave.
+        left: std::collections::BTreeSet<Disk>,
+    }
+
+    impl Power {
+        /// All that is in `data` now is on disk.
+        fn new(data: &Path) -> Power {
+            let mut p = Power {
+                data: data.to_path_buf(),
+                sure: Disk::new(),
+                since: Vec::new(),
+                seen: Default::default(),
+                content: Default::default(),
+                left: Default::default(),
+            };
+            p.seen = p.look();
+            for (name, ino) in &p.seen {
+                let content = std::fs::read(data.join(name)).unwrap_or_default();
+                p.content.insert(*ino, content.clone());
+                p.sure.insert(name.clone(), content);
+            }
+            p.left.insert(p.sure.clone());
+            p
+        }
+
+        fn look(&self) -> std::collections::BTreeMap<String, u64> {
+            let mut seen = std::collections::BTreeMap::new();
+            for (at, only) in [("", Some(["deps", REMOVED])), ("deps/", None)] {
+                for n in names(&self.data.join(at)) {
+                    let m = std::fs::symlink_metadata(self.data.join(at).join(&n)).unwrap();
+                    if only.map_or(m.is_file(), |o| o.contains(&&*n)) {
+                        seen.insert(format!("{at}{n}"), m.ino());
+                    }
+                }
+            }
+            seen
+        }
+
+        /// `call` was done.
+        fn done(&mut self, call: &str) {
+            let (what, name) = call.rsplit_once(' ').unwrap();
+            let data = self.data.file_name().unwrap().to_str().unwrap();
+            if what == "sync" {
+                let of = match name {
+                    "deps" => "deps/",
+                    n if n == data => "",
+                    n => {
+                        // A file, in `deps/` or in `build/`.
+                        let mut at = ["deps/build", "deps"].iter();
+                        let p = at.find_map(|d| {
+                            let p = self.data.join(d).join(n);
+                            p.exists().then_some(p)
+                        });
+                        let p = p.expect(call);
+                        let ino = std::fs::metadata(&p).unwrap().ino();
+                        self.content.insert(ino, std::fs::read(&p).unwrap());
+                        return;
+                    }
+                };
+                for c in std::mem::take(&mut self.since) {
+                    match c.of.contains(&of) {
+                        true => self.sure = c.make(&self.sure),
+                        false => self.since.push(c),
+                    }
+                }
+                return;
+            }
+            let now = self.look();
+            let all: std::collections::BTreeSet<_> = self.seen.keys().chain(now.keys()).collect();
+            let mut change = Change {
+                of: Vec::new(),
+                names: Vec::new(),
+            };
+            for name in all {
+                let (was, is) = (self.seen.get(name), now.get(name));
+                if was == is {
+                    continue;
+                }
+                if what == "open"
+                    && let Some(ino) = is
+                {
+                    // Just made: the number may be that of a file that went.
+                    self.content.remove(ino);
+                }
+                let content = |ino| self.content.get(ino).cloned().unwrap_or_default();
+                change.names.push((name.clone(), is.map(content)));
+                change
+                    .of
+                    .push(if name.contains('/') { "deps/" } else { "" });
+            }
+            self.seen = now;
+            if change.names.is_empty() {
+                return;
+            }
+            self.since.push(change);
+            let mut may = std::collections::BTreeSet::from([self.sure.clone()]);
+            for c in &self.since {
+                let with: Vec<_> = may.iter().map(|d| c.make(d)).collect();
+                may.extend(with);
+            }
+            self.left.extend(may);
+        }
+    }
+
+    /// How a call fails.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Fails {
+        /// This time, before it does anything.
+        Once(c_int),
+        /// This time, and yet it is done.
+        ButDone(c_int),
+        /// From now on, each call of this kind to this file.
+        Always(c_int),
+        /// From now on, each call to anything.
+        All(c_int),
+    }
+
+    const FAILS: [Fails; 9] = [
+        Fails::Once(libc::EIO),
+        Fails::Once(libc::EMFILE),
+        Fails::Once(libc::EACCES),
+        Fails::Once(libc::ENOSPC),
+        Fails::ButDone(libc::EIO),
+        Fails::Always(libc::EIO),
+        Fails::Always(libc::EACCES),
+        Fails::All(libc::EIO),
+        Fails::All(libc::EACCES),
+    ];
+
+    /// The calls of `work` on `data`, in their order, with the one that `fault`
+    /// names (the n-th of that name) failing; and what a power loss can leave.
+    struct Watch {
+        calls: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        power: std::rc::Rc<std::cell::RefCell<Power>>,
+        fault: std::rc::Rc<Cell<bool>>,
+        hit: std::rc::Rc<Cell<bool>>,
+        _hook: Unhook,
+    }
+
+    impl Watch {
+        fn new(data: &Path, fault: Option<(&str, usize, Fails)>) -> Watch {
+            let fault = fault.map(|(call, n, how)| (call.to_string(), n, how));
+            let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+            let power = std::rc::Rc::new(std::cell::RefCell::new(Power::new(data)));
+            let on = std::rc::Rc::new(Cell::new(true));
+            let hit = std::rc::Rc::new(Cell::new(false));
+            let (c, p, o, h) = (calls.clone(), power.clone(), on.clone(), hit.clone());
+            let hook = on_call(move |call, moment| {
+                if moment == Moment::Before {
+                    c.borrow_mut().push(call.to_string());
+                } else {
+                    p.borrow_mut().done(call);
+                }
+                let (name, n, how) = fault.as_ref().filter(|_| o.get())?;
+                let count = c.borrow().iter().filter(|c| *c == name).count();
+                let now = call == name && count == n + 1;
+                let before = moment == Moment::Before;
+                let errno = match *how {
+                    Fails::Once(e) if now && before => e,
+                    Fails::ButDone(e) if now && !before => e,
+                    Fails::Always(e) if call == name && count > *n && before => e,
+                    Fails::All(e) if before && (now || h.get()) => e,
+                    _ => return None,
+                };
+                h.set(true);
+                Some(errno)
+            });
+            Watch {
+                calls,
+                power,
+                fault: on,
+                hit,
+                _hook: hook,
+            }
+        }
+
+        /// Whether the fault came. One after the call needs a call that finds
+        /// what it asks for, and how often a lock is tried is chance.
+        fn was_hit(&self, call: &str, how: Fails) -> bool {
+            self.hit.get() || matches!(how, Fails::ButDone(_)) || call.starts_with("lock")
+        }
+
+        /// The states that a power loss could have left until now.
+        fn left(&self) -> std::collections::BTreeSet<Disk> {
+            std::mem::take(&mut self.power.borrow_mut().left)
+        }
+
+        /// Each call as its name and how many of that name came before it.
+        fn places(&self) -> Vec<(String, usize)> {
+            let calls = self.calls.borrow();
+            let nth = |i: usize| calls[..i].iter().filter(|c| **c == calls[i]).count();
+            (0..calls.len())
+                .map(|i| (calls[i].clone(), nth(i)))
+                .collect()
+        }
+    }
+
+    /// Whether `deps/` serves a graph that is as `CURRENT` says.
+    fn serves(dir: &Path) -> bool {
+        let Ok(Some(c)) = read_current(dir) else {
+            return false;
+        };
+        let graph = std::fs::read(dir.join(&c.file)).unwrap();
+        blake3::hash(&graph).to_hex().as_str() == c.blake3
+    }
+
+    /// What a kill, or an older program, leaves beside a graph.
+    fn leave(dir: &Path) {
+        std::fs::create_dir_all(dir.join("build/more")).unwrap();
+        for f in ["CURRENT.tmp", "graph-7.db", "build/more/x"] {
+            std::fs::write(dir.join(f), "left").unwrap();
+        }
+        let _ = std::fs::hard_link(dir.join(LOCK_FILE), dir.join(MARK_TMP));
+    }
+
+    fn put(data: &Path, disk: &Disk) {
+        for name in disk.keys() {
+            if name == "deps" || name.starts_with("deps/") {
+                std::fs::create_dir_all(data.join("deps")).unwrap();
+            }
+        }
+        for (name, content) in disk.iter().filter(|(n, _)| *n != "deps") {
+            std::fs::write(data.join(name), content).unwrap();
+        }
+    }
+
+    fn show(disk: &Disk) -> String {
+        let text = |(n, c): (&String, &Vec<u8>)| format!("{n}: {:?}", String::from_utf8_lossy(c));
+        disk.iter().map(text).collect::<Vec<_>>().join("\n")
+    }
+
+    /// What the calls that fail were, for the log of the test.
+    fn say(what: &str, places: &[(String, usize)], cases: usize, left: usize) {
+        let mut calls: Vec<_> = places.iter().map(|(c, _)| c.as_str()).collect();
+        calls.sort_unstable();
+        calls.dedup();
+        eprintln!(
+            "{what}: {} places, {cases} cases, {left} states after a power loss: {}",
+            places.len(),
+            calls.join(", ")
+        );
+    }
+
+    /// Whatever call fails in a wake-up that builds, and in one with nothing to
+    /// build, however, and whenever the power goes: a whole graph is served
+    /// after it, and the next wake-ups go on by themselves.
+    fn no_graph_is_lost(builds_one: bool) {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let cfg = host_config(&data);
+        std::fs::create_dir(&data).unwrap();
+        publish_index(tmp.path(), &cfg);
+        let dir = cfg.deps_dir();
+        let start = || {
+            let _ = std::fs::remove_dir_all(&dir);
+            with_graph(&cfg);
+            if !builds_one {
+                assert!(matches!(wake(&builds(&cfg)), Outcome::Built(_)));
+            }
+            leave(&dir);
+        };
+        let ends = match builds_one {
+            true => |o: &Outcome| matches!(o, Outcome::Built(_)),
+            false => |o: &Outcome| *o == Outcome::Unchanged,
+        };
+        start();
+        let watch = Watch::new(&data, None);
+        assert!(ends(&wake(&builds(&cfg))));
+        let places = watch.places();
+        let mut left = watch.left();
+        drop(watch);
+        let mut cases = 0;
+        for (call, n) in &places {
+            for how in FAILS {
+                let what = format!("{call} ({n}) {how:?}");
+                start();
+                let watch = Watch::new(&data, Some((call, *n, how)));
+                let mut host = builds(&cfg);
+                for try_ in 0..3 {
+                    // What fails for good does so for the next two processes.
+                    if try_ == 1 && matches!(how, Fails::Once(_) | Fails::ButDone(_)) {
+                        watch.fault.set(false);
+                    }
+                    let out = wake(&host);
+                    if let Outcome::Failed(e) = &out {
+                        is_in_the_guide(e);
+                    }
+                    let on = watch.fault.replace(false);
+                    let hook = ON_CALL.take();
+                    assert!(
+                        serves(&dir),
+                        "{what}, try {try_}: {out:?} {:?}",
+                        names(&dir)
+                    );
+                    // Only what is on disk is well.
+                    if matches!(out, Outcome::Built(_) | Outcome::Unchanged) {
+                        let current = std::fs::read(dir.join(CURRENT_FILE)).unwrap();
+                        let sure = &watch.power.borrow().sure;
+                        assert_eq!(sure.get("deps/CURRENT"), Some(&current), "{what}: {out:?}");
+                    }
+                    ON_CALL.set(hook);
+                    watch.fault.set(on);
+                    host = builds(&cfg);
+                }
+                assert!(watch.was_hit(call, how), "{what}: not hit");
+                watch.fault.set(false);
+                let out = wake(&host);
+                assert!(
+                    matches!(out, Outcome::Built(_) | Outcome::Unchanged),
+                    "{what}: {out:?}"
+                );
+                left.append(&mut watch.left());
+                drop(watch);
+                assert!(serves(&dir), "{what}");
+                assert_eq!(names(&dir).len(), 3, "{what}: {:?}", names(&dir));
+                cases += 1;
+            }
+        }
+        say("a wake-up", &places, cases, left.len());
+        for disk in &left {
+            let tmp = tempfile::tempdir().unwrap();
+            put(tmp.path(), disk);
+            let dir = tmp.path().join("deps");
+            assert!(serves(&dir), "after a power loss:\n{}", show(disk));
+            // And the next start keeps it.
+            let out = wake(&builds(&host_config(tmp.path())));
+            assert_eq!(out, Outcome::NoGeneration, "{}", show(disk));
+            assert!(serves(&dir), "after a start:\n{}", show(disk));
+        }
+    }
+
+    #[test]
+    fn a_build_whose_calls_fail_loses_no_graph() {
+        no_graph_is_lost(true);
+    }
+
+    #[test]
+    fn a_start_whose_calls_fail_loses_no_graph() {
+        no_graph_is_lost(false);
+    }
+
+    /// Whatever call fails in the first build of all: the next ones go on by
+    /// themselves, and a graph that is said to be built is on disk.
+    #[test]
+    fn a_first_build_whose_calls_fail_is_made_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let cfg = host_config(&data);
+        std::fs::create_dir(&data).unwrap();
+        publish_index(tmp.path(), &cfg);
+        let dir = cfg.deps_dir();
+        let watch = Watch::new(&data, None);
+        assert!(matches!(wake(&builds(&cfg)), Outcome::Built(_)));
+        let places = watch.places();
+        drop(watch);
+        for (call, n) in &places {
+            for how in FAILS {
+                let what = format!("{call} ({n}) {how:?}");
+                std::fs::remove_dir_all(&dir).unwrap();
+                let watch = Watch::new(&data, Some((call, *n, how)));
+                let out = wake(&builds(&cfg));
+                if let Outcome::Failed(e) = &out {
+                    is_in_the_guide(e);
+                }
+                watch.fault.set(false);
+                let sure = watch.power.borrow().sure.clone();
+                if matches!(out, Outcome::Built(_)) {
+                    assert!(serves(&dir), "{what}");
+                    assert!(sure.contains_key("deps/CURRENT"), "{what}");
+                    assert_eq!(sure.get("deps/graph-1.db").unwrap(), b"new", "{what}");
+                    assert_eq!(sure.get("deps/lock").unwrap(), LOCK_MARK, "{what}");
+                }
+                let again = wake(&builds(&cfg));
+                assert!(
+                    matches!(again, Outcome::Built(_) | Outcome::Unchanged),
+                    "{what}: {out:?}, then {again:?}"
+                );
+                drop(watch);
+                assert!(serves(&dir), "{what}");
+                assert_eq!(names(&dir).len(), 3, "{what}: {:?}", names(&dir));
+            }
+        }
+        say("a first build", &places, places.len() * FAILS.len(), 0);
+    }
+
+    /// Whatever call fails in a removal, and whenever the power goes: what is
+    /// left of the program's has the mark beside it, a graph that is left whole
+    /// is served by the next start, and the next removal takes all.
+    #[test]
+    fn a_removal_whose_calls_fail_is_finished_by_the_next() {
+        for theirs in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let data = tmp.path().join("data");
+            std::fs::create_dir(&data).unwrap();
+            let cfg = host_config(&data);
+            let dir = cfg.deps_dir();
+            let start = || {
+                let _ = std::fs::remove_dir_all(&dir);
+                let _ = std::fs::remove_file(removed_mark(&dir));
+                with_graph(&cfg);
+                leave(&dir);
+                if theirs {
+                    std::fs::write(dir.join("notes.txt"), "theirs").unwrap();
+                }
+            };
+            let end = |what: &str, data: &Path| {
+                let dir = data.join("deps");
+                remove_dir(&dir).unwrap_or_else(|e| panic!("{what}: {e:#}"));
+                let left: &[&str] = if theirs { &["notes.txt"] } else { &[] };
+                assert_eq!(names(&dir), left, "{what}");
+                assert_eq!(dir.exists(), theirs, "{what}");
+                assert!(!removed_mark(&dir).exists(), "{what}");
+            };
+            let marked = |what: &str, dir: &Path| {
+                let mut ours = names(dir);
+                ours.retain(|n| n != "notes.txt");
+                let text = std::fs::read(dir.join(LOCK_FILE)).ok();
+                assert!(
+                    ours.is_empty() || text.as_deref() == Some(LOCK_MARK),
+                    "{what}: no mark beside {ours:?}"
+                );
+            };
+            start();
+            let watch = Watch::new(&data, None);
+            remove_dir(&dir).unwrap();
+            let places = watch.places();
+            let mut left = watch.left();
+            drop(watch);
+            for (call, n) in &places {
+                for how in FAILS {
+                    let what = format!("{call} ({n}) {how:?}");
+                    start();
+                    let watch = Watch::new(&data, Some((call, *n, how)));
+                    let done = remove_dir(&dir);
+                    assert!(watch.was_hit(call, how), "{what}: not hit");
+                    left.append(&mut watch.left());
+                    let mut sure = watch.power.borrow().sure.clone();
+                    sure.retain(|n, _| !theirs || (n != "deps" && n != "deps/notes.txt"));
+                    drop(watch);
+                    marked(&what, &dir);
+                    // What this user may not open is taken for somebody else's.
+                    let refused = matches!(
+                        how,
+                        Fails::Once(libc::EACCES)
+                            | Fails::Always(libc::EACCES)
+                            | Fails::All(libc::EACCES)
+                    );
+                    if done.is_ok() && !refused {
+                        assert!(!is_left(&dir), "{what}: {:?}", names(&dir));
+                        // For good.
+                        assert!(sure.is_empty(), "{what}: {}", show(&sure));
+                    }
+                    if dir.join(CURRENT_FILE).exists() && dir.join("graph-1.db").exists() {
+                        assert_eq!(wake(&builds(&cfg)), Outcome::NoGeneration, "{what}");
+                        assert!(serves(&dir), "{what}");
+                    }
+                    end(&what, &data);
+                }
+            }
+            say("a removal", &places, places.len() * FAILS.len(), left.len());
+            for disk in &left {
+                let tmp = tempfile::tempdir().unwrap();
+                put(tmp.path(), disk);
+                let what = show(disk);
+                marked(&what, &tmp.path().join("deps"));
+                // Without a mark there is no more than an empty directory.
+                if is_left(&tmp.path().join("deps")) {
+                    end(&what, tmp.path());
+                }
+            }
+        }
     }
 }
