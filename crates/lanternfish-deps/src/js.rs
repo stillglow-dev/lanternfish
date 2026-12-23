@@ -228,10 +228,34 @@ enum Word {
 /// it is not a literal text) and the line.
 type Override = (String, Option<String>, Option<u32>);
 
+/// Where an override is written: the tools read different places.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Field {
+    /// `overrides` of a `package.json`: npm and bun.
+    Overrides,
+    /// `resolutions` of a `package.json`: yarn, pnpm and bun.
+    Resolutions,
+    /// `pnpm.overrides` of a `package.json`, or `overrides` of a
+    /// `pnpm-workspace.yaml`.
+    Pnpm,
+}
+
+/// An entry of an override for a package by the name that manifests use.
+#[derive(Debug, Clone)]
+struct Direct {
+    of: Field,
+    /// `None` when it is not a literal text.
+    spec: Option<String>,
+    /// The key is the name alone: no range, no parent.
+    plain: bool,
+}
+
 /// What a root changes for the packages of its workspace.
 #[derive(Debug, Clone, Default)]
 struct Changes {
     overrides: Vec<Override>,
+    /// The same by the name that the key ends with.
+    direct: HashMap<String, Vec<Direct>>,
     /// The packages that get another dependency by `packageExtensions`.
     extended: Vec<String>,
     /// The line of an extension whose package is not known.
@@ -239,6 +263,24 @@ struct Changes {
 }
 
 impl Changes {
+    /// `top`: the entry is not inside of another one.
+    fn add_override(&mut self, of: Field, new: Override, top: bool) {
+        let (key, spec, _) = &new;
+        if let Some(name) = override_key(key) {
+            let direct = Direct {
+                of,
+                spec: spec.clone(),
+                plain: top && name == key,
+            };
+            let to = self.direct.entry(name.to_string()).or_default();
+            // Enough to know that the package is not certain.
+            if to.len() < 4 {
+                to.push(direct);
+            }
+        }
+        self.overrides.push(new);
+    }
+
     fn add_extension(&mut self, key: &str, line: Option<u32>) {
         match override_key(key) {
             Some(name) => self
@@ -627,17 +669,22 @@ impl<'a> Extractor<'a> {
         let pnpm = v.get("pnpm");
         let inner = |k: &str| pnpm.and_then(|p| p.get(k));
         let mut changes = Changes::default();
-        for (o, top, second) in [
-            (v.get("overrides"), "overrides", None),
-            (v.get("resolutions"), "resolutions", None),
-            (inner("overrides"), "pnpm", Some("overrides")),
+        for (o, top, second, of) in [
+            (v.get("overrides"), "overrides", None, Field::Overrides),
+            (
+                v.get("resolutions"),
+                "resolutions",
+                None,
+                Field::Resolutions,
+            ),
+            (inner("overrides"), "pnpm", Some("overrides"), Field::Pnpm),
         ] {
             let line = lines.get(top, second);
             for (k, v) in o.and_then(Value::as_object).into_iter().flatten() {
+                let top = v.is_string();
                 each_override(k, v, &mut |k, spec| {
-                    changes
-                        .overrides
-                        .push((k.to_string(), spec.map(str::to_string), line));
+                    let new = (k.to_string(), spec.map(str::to_string), line);
+                    changes.add_override(of, new, top);
                 });
             }
         }
@@ -800,7 +847,9 @@ impl<'a> Extractor<'a> {
             ..PnpmWorkspace::default()
         };
         for doc in &docs {
-            ws.changes.overrides.extend(yaml_overrides(doc));
+            for new in yaml_overrides(doc) {
+                ws.changes.add_override(Field::Pnpm, new, true);
+            }
             yaml_extensions(doc, &mut ws.changes);
             if let Some(p) = doc.get("packages") {
                 ws.globs.extend(
@@ -1134,6 +1183,32 @@ impl<'a> Extractor<'a> {
             Manager { of, known, word }
         };
 
+        // npm and yarn 1 give a member the package that another one has under
+        // the same key, when its version fits: they do not compare the names.
+        // By root and key: the one package that all of them name, if it is one.
+        let mut same_key: HashMap<(&str, &str), Option<String>> = HashMap::new();
+        // What `npm:word` is does not matter for the comparison.
+        let manager = manager_at("");
+        for (p, root) in pkgs.iter().zip(&ws_root) {
+            for d in &p.deps {
+                crate::work::step(1);
+                let spec = d.spec.trim();
+                let name = match classify_spec(spec) {
+                    Spec::Catalog(_) => continue,
+                    Spec::Path(_, path) => name_in(&p.dir, path, pkgs, &by_dir).unwrap_or(spec),
+                    Spec::Git(_) | Spec::Url(_) => spec,
+                    _ => given(&d.raw_name, spec, manager).0,
+                };
+                let of = same_key.entry((*root, d.raw_name.as_str()));
+                of.and_modify(|one| {
+                    if one.as_deref() != Some(name) {
+                        *one = None;
+                    }
+                })
+                .or_insert_with(|| Some(name.to_string()));
+            }
+        }
+
         // Publications and dependencies.
         // Lockfiles in use, and whether a package.json that uses it declares
         // anything. An example's declarations do not speak for the lockfile
@@ -1221,9 +1296,60 @@ impl<'a> Extractor<'a> {
                     }
                     _ => None,
                 };
+                let compares = match manager.of {
+                    BuildSystem::Npm => false,
+                    BuildSystem::Yarn => manager.word != Word::Package,
+                    _ => true,
+                };
+                let other = same_key.get(&(root_dir, d.raw_name.as_str())) == Some(&None);
+                let by_version =
+                    matches!(classify_spec(d.spec.trim()), Spec::Npm(_) | Spec::Range(_));
+                if other && by_version && !compares {
+                    unsure.insert(not_in_full::ENTRY);
+                }
+                // The package of a folder, a repository or an archive has the
+                // name that its own manifest gives.
+                if let Some(false) = self.names_itself(p, d, manager, pkgs, &by_dir) {
+                    unsure.insert(not_in_full::ENTRY);
+                }
                 let catalog_spec = catalog.map(|e| e.spec);
-                let (coord_name, target, constraint) =
-                    self.classify(p, i, d, manager, &by_name, &by_dir, &siblings, catalog_spec);
+                let (mut coord_name, mut target, constraint) = self.classify(
+                    p,
+                    i,
+                    d,
+                    manager,
+                    pkgs,
+                    &by_name,
+                    &by_dir,
+                    &siblings,
+                    catalog_spec,
+                );
+                let of_root = by_dir.get(root_dir).and_then(|&i| pkgs.get(i));
+                let of_pnpm = workspaces.get(root_dir).map(|w| &w.changes);
+                let changes = of_root.map(|p| &p.changes).into_iter().chain(of_pnpm);
+                match override_of(
+                    d,
+                    &coord_name,
+                    changes,
+                    manager,
+                    root_dir == p.dir,
+                    of_root,
+                    &catalogs,
+                ) {
+                    Change::None => {}
+                    Change::To(name) => {
+                        let norm = Coordinate::new(Ecosystem::Npm, &name).name;
+                        target = siblings(&norm).map_or(Resolution::Pending, |j| {
+                            Resolution::InternalResolved {
+                                module: ModuleIdx(u32::try_from(j).unwrap_or(u32::MAX)),
+                            }
+                        });
+                        coord_name = name;
+                    }
+                    Change::Open => {
+                        unsure.insert(not_in_full::ELSEWHERE);
+                    }
+                }
                 let coordinate = Coordinate::new(Ecosystem::Npm, &coord_name);
                 if self.admit(p.file) {
                     if let Some(src) = self.src(p.file) {
@@ -1518,6 +1644,25 @@ impl<'a> Extractor<'a> {
         }
     }
 
+    /// Whether the package that `d` takes from a folder, a repository or an
+    /// archive has a name that is known here; `None` for any other specifier.
+    fn names_itself(
+        &self,
+        p: &Pkg,
+        d: &Decl,
+        manager: Manager,
+        pkgs: &[Pkg],
+        by_dir: &HashMap<&str, usize>,
+    ) -> Option<bool> {
+        let spec = d.spec.trim();
+        match classify_spec(spec) {
+            Spec::Path(_, path) => Some(name_in(&p.dir, path, pkgs, by_dir).is_some()),
+            Spec::Git(_) | Spec::Url(_) => Some(false),
+            Spec::Other(_) => Some(given(&d.raw_name, spec, manager).1),
+            _ => None,
+        }
+    }
+
     /// Coordinate name, resolution and declared constraint of one declaration;
     /// `entry` is the spec in its catalog, for `catalog:`.
     #[allow(clippy::too_many_arguments)]
@@ -1527,6 +1672,7 @@ impl<'a> Extractor<'a> {
         i: usize,
         d: &Decl,
         manager: Manager,
+        pkgs: &[Pkg],
         by_name: &HashMap<String, Vec<usize>>,
         by_dir: &HashMap<&str, usize>,
         siblings: &dyn Fn(&str) -> Option<usize>,
@@ -1573,7 +1719,10 @@ impl<'a> Extractor<'a> {
                         reason: format!("{kind}{path}: path leaves the repository"),
                     },
                 };
-                (d.raw_name.clone(), res, constraint(false))
+                // It has the name that is in the folder, whatever the key says.
+                let name = name_in(&p.dir, path, pkgs, by_dir);
+                let name = name.unwrap_or(&d.raw_name).to_string();
+                (name, res, constraint(false))
             }
             Spec::Git(url) => (
                 d.raw_name.clone(),
@@ -1590,7 +1739,7 @@ impl<'a> Extractor<'a> {
                 constraint(false),
             ),
             Spec::Other(proto) => (
-                d.raw_name.clone(),
+                given(&d.raw_name, spec, manager).0.to_string(),
                 Resolution::Unresolved {
                     reason: format!("unsupported {proto} specifier"),
                 },
@@ -1791,6 +1940,90 @@ fn keeps(
             .get(name)
             .is_some_and(|specs| specs.iter().all(|s| is_key(s))),
         _ => is_key(spec),
+    }
+}
+
+/// The name that the `package.json` in the folder `path` gives.
+fn name_in<'p>(
+    dir: &str,
+    path: &str,
+    pkgs: &'p [Pkg],
+    by_dir: &HashMap<&str, usize>,
+) -> Option<&'p str> {
+    let at = join_rel(dir, path)?;
+    pkgs.get(*by_dir.get(at.as_str())?)?.name.as_deref()
+}
+
+/// What the overrides of the root make of a declaration.
+enum Change {
+    /// It stays the package that it is.
+    None,
+    /// It is this package.
+    To(String),
+    /// It may be another package.
+    Open,
+}
+
+/// What the overrides in `changes` make of `d`, which is the package `now`
+/// without them. An override replaces the whole specifier: over
+/// `"a": "npm:b@1"`, `a: 1.1.0` is the package `a`. `of_root`: the manifest
+/// of the root, and `at_root` whether `d` is one of its own.
+fn override_of<'c>(
+    d: &Decl,
+    now: &str,
+    changes: impl Iterator<Item = &'c Changes>,
+    manager: Manager,
+    at_root: bool,
+    of_root: Option<&Pkg>,
+    catalogs: &[CatalogFile<'_>],
+) -> Change {
+    let norm = |n: &str| Coordinate::new(Ecosystem::Npm, n).name;
+    let settled = manager.word != Word::Unknown;
+    let reads = |f: Field| match manager.of {
+        _ if !settled => true,
+        BuildSystem::Npm => f == Field::Overrides,
+        BuildSystem::Yarn => f == Field::Resolutions,
+        BuildSystem::Pnpm => f != Field::Overrides,
+        _ => true,
+    };
+    // The packages that it can be: `None` for one that is not known.
+    let mut all: Vec<(Option<String>, bool)> = Vec::new();
+    let found = changes.filter_map(|c| c.direct.get(&d.raw_name)).flatten();
+    for o in found.filter(|o| reads(o.of)) {
+        let spec = o.spec.as_deref().map(str::trim);
+        let entry = match spec.map(entry_of) {
+            Some(Entry::Root(name)) => {
+                let deps = of_root.into_iter().flat_map(|p| &p.deps);
+                let mut specs = deps.filter(|d| d.raw_name == name).map(|d| d.spec.as_str());
+                specs.next().filter(|_| specs.next().is_none())
+            }
+            Some(Entry::Catalog(name)) => {
+                let found = catalog_entry(catalogs, manager, name, &d.raw_name);
+                found.filter(|e| e.sure).map(|e| e.spec)
+            }
+            _ => spec,
+        };
+        let to = entry.and_then(|spec| match given(&d.raw_name, spec, manager) {
+            (name, true) => Some(norm(name)),
+            _ => None,
+        });
+        // For its own packages npm refuses such an override, and yarn 1 may
+        // not use it. bun was not compared.
+        let of_member = !at_root || manager.of == BuildSystem::Pnpm || manager.word == Word::Tag;
+        // yarn 1 leaves out a tag, with a warning.
+        let v1 = manager.of == BuildSystem::Yarn && manager.word == Word::Package;
+        let used = !v1 || entry.is_some_and(|s| s.starts_with("npm:") || is_semver_range(s));
+        let known = manager.of != BuildSystem::Bun && used;
+        let sure = settled && o.plain && of_member && known;
+        all.push((to, sure));
+    }
+    let now = norm(now);
+    if all.iter().all(|(to, _)| to.as_ref() == Some(&now)) {
+        return Change::None;
+    }
+    match all.as_slice() {
+        [(Some(to), true)] => Change::To(to.clone()),
+        _ => Change::Open,
     }
 }
 
@@ -3557,10 +3790,13 @@ mod tests {
             ),
             ("lib/package.json", r#"{"name": "the-lib"}"#),
         ]);
-        let d = dep(&out, "app", "lib", DepSource::Declared);
-        assert_eq!(internal_to(&out, d), "lib");
-        let d = dep(&out, "app", "rel", DepSource::Declared);
-        assert_eq!(internal_to(&out, d), "lib");
+        // Two rows for the package that the folder has, by its own name.
+        let of_folder = out
+            .dependencies
+            .iter()
+            .filter(|d| d.coordinate.name == "the-lib" && internal_to(&out, d) == "lib");
+        let keys: Vec<_> = of_folder.map(|d| d.raw_name.as_str()).collect();
+        assert_eq!(keys, ["lib", "rel"]);
         let unresolved = |name: &str| match &dep(&out, "app", name, DepSource::Declared).target {
             Resolution::Unresolved { reason } => reason.clone(),
             other => panic!("{name}: {other:?}"),
@@ -5152,6 +5388,325 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
                 format!(r#"{{"packageManager": "{manager}", "resolutions": {{"a": "{spec}"}}}}"#);
             let out = run(&[("package.json", &root)]);
             assert_eq!(noted(&out).is_empty(), kept, "{root}");
+        }
+    }
+
+    /// A package from a folder has the name that its own manifest gives. Where
+    /// that is not read, and for a repository or an archive, the package is not
+    /// known.
+    #[test]
+    fn a_package_from_elsewhere_has_the_name_it_gives_itself() {
+        for (spec, name, sure) in [
+            ("file:../odd", "real", true),
+            ("link:../odd", "real", true),
+            ("portal:../odd/", "real", true),
+            ("../odd", "real", true),
+            ("file:../same", "x", true),
+            ("file:../unnamed", "x", false),
+            ("file:../gone", "x", false),
+            ("file:../../../out", "x", false),
+            ("file:x-1.0.0.tgz", "x", false),
+            ("https://h.invalid/x.tgz", "x", false),
+            ("git+https://h.invalid/o/x.git", "x", false),
+            ("github:o/x", "x", false),
+            ("o/x", "x", false),
+            ("exec:./x.js", "x", false),
+            ("^1.0.0", "x", true),
+        ] {
+            let user = format!(r#"{{"dependencies": {{"x": "{spec}"}}}}"#);
+            let out = run(&[
+                ("app/package.json", &user),
+                ("odd/package.json", r#"{"name": "real"}"#),
+                ("same/package.json", r#"{"name": "x"}"#),
+                ("unnamed/package.json", "{}"),
+            ]);
+            assert_eq!(out.dependencies[0].coordinate.name, name, "{spec}");
+            assert_eq!(out.dependencies[0].raw_name, "x", "{spec}");
+            let want = if sure {
+                vec![]
+            } else {
+                vec!["app/package.json"]
+            };
+            assert_eq!(noted(&out), want, "{spec}");
+        }
+        // Only yarn knows `patch:`.
+        for (manager, sure) in [("yarn@4.1.0", true), ("npm@10.0.0", false)] {
+            let user = format!(
+                r#"{{"packageManager": "{manager}", "dependencies": {{"x": "patch:y@npm%3A1.0.0#./y.patch"}}}}"#
+            );
+            let out = run(&[("package.json", &user)]);
+            assert_eq!(out.dependencies[0].coordinate.name, "y", "{user}");
+            assert_eq!(noted(&out).is_empty(), sure, "{user}");
+        }
+    }
+
+    /// An override replaces the whole specifier: over an alias it is again the
+    /// package of the key. Each line is what the tool was seen to install, for
+    /// a member and for the root; `?` where that is not settled.
+    #[test]
+    fn an_override_over_an_alias_is_what_each_tool_installs() {
+        const NPM: &str = "npm@10.9.0";
+        const PNPM: &str = "pnpm@10.0.0";
+        const YARN: &str = "yarn@4.1.0";
+        const OLD: &str = "yarn@1.22.22";
+        const ALIAS: &str = "npm:b@^1";
+        for (manager, field, over, spec, member, root) in [
+            (NPM, "overrides", r#""a": "1.1.0""#, ALIAS, "a", "b ?"),
+            (NPM, "overrides", r#""a": "npm:c@^1""#, ALIAS, "c", "b ?"),
+            (NPM, "overrides", r#""a": "npm:c@^1""#, "^1", "c", "a ?"),
+            (NPM, "overrides", r#""a@^1": "1.1.0""#, ALIAS, "b ?", "b ?"),
+            (
+                NPM,
+                "overrides",
+                r#""m": {"a": "1.1.0"}"#,
+                ALIAS,
+                "b ?",
+                "b ?",
+            ),
+            (NPM, "overrides", r#""b": "1.0.0""#, ALIAS, "b", "b"),
+            (NPM, "overrides", r#""a": "npm:b@1.0.0""#, ALIAS, "b", "b"),
+            (NPM, "overrides", r#""a": "$z""#, ALIAS, "c", "b ?"),
+            (NPM, "overrides", r#""a": "$gone""#, ALIAS, "b ?", "b ?"),
+            (NPM, "resolutions", r#""a": "1.1.0""#, ALIAS, "b", "b"),
+            (PNPM, "pnpm", r#""a": "1.1.0""#, ALIAS, "a", "a"),
+            (PNPM, "pnpm", r#""a": "npm:c@^1""#, "^1", "c", "c"),
+            (PNPM, "pnpm", r#""a": "catalog:""#, ALIAS, "d", "d"),
+            (PNPM, "pnpm", r#""a": "-""#, ALIAS, "b ?", "b ?"),
+            (PNPM, "pnpm", r#""m>a": "1.1.0""#, ALIAS, "b ?", "b ?"),
+            (PNPM, "pnpm", r#""a": 1"#, ALIAS, "b ?", "b ?"),
+            (PNPM, "resolutions", r#""a": "1.1.0""#, ALIAS, "a", "a"),
+            (PNPM, "overrides", r#""a": "1.1.0""#, ALIAS, "b", "b"),
+            (YARN, "resolutions", r#""a": "1.1.0""#, ALIAS, "a", "a"),
+            (YARN, "resolutions", r#""a": "next""#, ALIAS, "a", "a"),
+            (
+                YARN,
+                "resolutions",
+                r#""m/a": "1.1.0""#,
+                ALIAS,
+                "b ?",
+                "b ?",
+            ),
+            (YARN, "overrides", r#""a": "1.1.0""#, ALIAS, "b", "b"),
+            (OLD, "resolutions", r#""a": "1.1.0""#, ALIAS, "a", "b ?"),
+            (OLD, "resolutions", r#""a": "npm:c@^1""#, ALIAS, "c", "b ?"),
+            (OLD, "resolutions", r#""a": "next""#, ALIAS, "b ?", "b ?"),
+            (
+                "bun@1.2.0",
+                "overrides",
+                r#""a": "1.1.0""#,
+                ALIAS,
+                "b ?",
+                "b ?",
+            ),
+            ("", "overrides", r#""a": "1.1.0""#, ALIAS, "b ?", "b ?"),
+        ] {
+            let over = match field {
+                "pnpm" => format!(r#""pnpm": {{"overrides": {{{over}}}}}"#),
+                field => format!(r#""{field}": {{{over}}}"#),
+            };
+            let deps = |root: bool| {
+                let spec = if root { spec } else { "1" };
+                let key = if root { "a" } else { "o" };
+                format!(
+                    r#""devDependencies": {{"z": "npm:c@1"}}, "dependencies": {{"{key}": "{spec}"}}"#
+                )
+            };
+            let catalog = "packages: ['m']\ncatalog:\n  a: npm:d@1\n";
+            for (at_root, want) in [(false, member), (true, root)] {
+                let top = format!(
+                    r#"{{"packageManager": "{manager}", "workspaces": ["m"], {over}, {}}}"#,
+                    deps(at_root)
+                );
+                let of_member = match at_root {
+                    true => r#"{"name": "m"}"#.to_string(),
+                    false => format!(r#"{{"name": "m", "dependencies": {{"a": "{spec}"}}}}"#),
+                };
+                let mut files = vec![
+                    ("package.json", top.as_str()),
+                    ("m/package.json", of_member.as_str()),
+                ];
+                if manager == PNPM {
+                    files.push(("pnpm-workspace.yaml", catalog));
+                }
+                let out = run(&files);
+                let path = files[usize::from(!at_root)].0;
+                let mut rows = out.dependencies.iter();
+                let row = rows.find(|d| d.raw_name == "a").unwrap();
+                let open = out.diagnostics.iter().any(|d| {
+                    d.message == not_in_full::ELSEWHERE
+                        && d.provenance.path == path
+                        && d.provenance.line.is_none()
+                });
+                let got = format!("{}{}", row.coordinate.name, if open { " ?" } else { "" });
+                assert_eq!(got, want, "{top} {of_member}");
+            }
+        }
+        // The same from a `pnpm-workspace.yaml`, and to a package of the
+        // repository.
+        let out = run(&[
+            ("package.json", r#"{"dependencies": {"a": "npm:b@1"}}"#),
+            ("m/package.json", r#"{"name": "a"}"#),
+            (
+                "pnpm-workspace.yaml",
+                "packages: ['m']\noverrides:\n  a: 1.1.0\n",
+            ),
+            ("pnpm-lock.yaml", "lockfileVersion: '9.0'\n"),
+        ]);
+        let row = &out.dependencies[0];
+        assert_eq!((row.coordinate.name.as_str(), noted(&out)), ("a", vec![]));
+        assert_eq!(internal_to(&out, row), "m");
+    }
+
+    /// Two overrides that do not agree.
+    #[test]
+    fn two_overrides_of_one_package_are_not_certain() {
+        for (other, want) in [("1.1.0", vec![]), ("npm:c@1", vec!["package.json"; 2])] {
+            let top = format!(
+                r#"{{"packageManager": "pnpm@10.0.0", "dependencies": {{"a": "^1"}}, "pnpm": {{"overrides": {{"a": "1.0.0"}}}}, "resolutions": {{"a": "{other}"}}}}"#
+            );
+            assert_eq!(noted(&run(&[("package.json", &top)])), want, "{top}");
+        }
+    }
+
+    /// npm and yarn 1 give two members one package for the same key, although
+    /// they name different ones.
+    #[test]
+    fn one_key_for_two_packages_is_not_certain_with_npm_and_yarn_1() {
+        const ALIAS: &str = "npm:b@^1";
+        for (manager, top, member, sure) in [
+            ("npm@10.9.0", "npm:c@1", ALIAS, false),
+            ("npm@10.9.0", "npm:b@1.1.0", ALIAS, true),
+            ("npm@10.9.0", "^2", "^1", true),
+            ("npm@10.9.0", ALIAS, "^1", false),
+            ("npm@10.9.0", "file:./f", ALIAS, false),
+            ("yarn@1.22.22", ALIAS, "^1", false),
+            ("yarn@4.1.0", ALIAS, "^1", true),
+            ("pnpm@10.0.0", "npm:c@1", ALIAS, true),
+        ] {
+            let top = format!(
+                r#"{{"packageManager": "{manager}", "workspaces": ["m"], "dependencies": {{"a": "{top}"}}}}"#
+            );
+            let member = format!(r#"{{"name": "m", "dependencies": {{"a": "{member}"}}}}"#);
+            let out = run(&[
+                ("package.json", &top),
+                ("m/package.json", &member),
+                ("f/package.json", r#"{"name": "a"}"#),
+            ]);
+            assert_eq!(noted(&out).is_empty(), sure, "{top}");
+        }
+    }
+
+    /// Without the name of the tool, two files with the same entry agree only
+    /// when both are read for certain.
+    #[test]
+    fn an_entry_of_two_files_is_sure_when_both_are() {
+        let user = r#"{"dependencies": {"x": "catalog:"}}"#;
+        for (other, sure) in [
+            ("npm:b@1", true),
+            ("npm:b@1\n  x: npm:b@1", false),
+            ("npm:c@1", false),
+        ] {
+            let rc = format!("catalog:\n  x: {other}\n");
+            let out = run(&[
+                ("package.json", user),
+                ("pnpm-workspace.yaml", "catalog:\n  x: npm:b@1\n"),
+                (".yarnrc.yml", &rc),
+            ]);
+            assert_eq!(noted(&out).is_empty(), sure, "{rc}");
+        }
+    }
+
+    /// Settings in a shape that is not known may hold anything.
+    #[test]
+    fn settings_in_another_shape_are_noted() {
+        let member = r#"{"name": "m"}"#;
+        for body in [r#""x""#, "1", r#"["b"]"#] {
+            let top = format!(
+                r#"{{"workspaces": ["a"], "packageExtensions": {{"m": {{"dependencies": {body}}}}}}}"#
+            );
+            let out = run(&[("package.json", &top), ("a/package.json", member)]);
+            assert_eq!(noted(&out), ["a/package.json"], "{top}");
+        }
+        for (yaml, want) in [
+            ("packageExtensions:\n  m: *more\n", vec!["a/package.json"]),
+            ("packageExtensions:\n  m:\n", vec![]),
+            // An entry of a catalog or an override is judged where it counts;
+            // a config dependency has its row from here.
+            ("catalog:\n  x: *v\n", vec![]),
+            (
+                "configDependencies:\n  x: *v\n",
+                vec!["pnpm-workspace.yaml"],
+            ),
+            ("overrides:\n  x: &v 1.0.0\n", vec!["pnpm-workspace.yaml"]),
+            ("overrides:\n  x: 1.0.0\n", vec![]),
+            (
+                "overrides:\n  x: 1.1.0\n  x: 1.0.0\n",
+                vec!["pnpm-workspace.yaml"],
+            ),
+            ("include:\n  ./o.yaml: []\n", vec!["pnpm-workspace.yaml"]),
+            ("include:\n  ./o.yaml: ['']\n", vec!["pnpm-workspace.yaml"]),
+            (
+                "include:\n  ./o.yaml: ['over*']\n",
+                vec!["pnpm-workspace.yaml"],
+            ),
+            ("include:\n  ./o.yaml: [other]\n", vec![]),
+        ] {
+            let yaml = format!("packages: ['a']\n{yaml}");
+            let out = run(&[
+                ("package.json", "{}"),
+                ("a/package.json", member),
+                ("pnpm-workspace.yaml", &yaml),
+            ]);
+            assert_eq!(noted(&out), want, "{yaml}");
+        }
+    }
+
+    /// An entry of a list that goes on in the next line.
+    #[test]
+    fn a_member_that_goes_on_in_the_next_line_is_noted() {
+        for (list, want) in [
+            ("packages:\n  - a\n", vec![]),
+            ("packages:\n  - a\n      b\n", vec!["pnpm-workspace.yaml"]),
+        ] {
+            let out = run(&[
+                ("package.json", "{}"),
+                ("a/package.json", "{}"),
+                ("pnpm-workspace.yaml", list),
+            ]);
+            assert_eq!(noted(&out), want, "{list}");
+        }
+    }
+
+    /// An override by an entry of a catalog that is not certain.
+    #[test]
+    fn an_override_by_an_open_entry_is_noted() {
+        for (entry, kept) in [
+            ("1.0.0", true),
+            ("1.0.0\n  a: 1.0.0", false),
+            ("npm:b@1", false),
+        ] {
+            let ws = format!("catalog:\n  a: {entry}\noverrides:\n  a: 'catalog:'\n");
+            let out = run(&[("package.json", "{}"), ("pnpm-workspace.yaml", &ws)]);
+            assert_eq!(noted(&out).is_empty(), kept, "{ws}");
+        }
+    }
+
+    /// The same key twice, and a text that goes on or starts in an odd way.
+    #[test]
+    fn a_key_that_is_there_twice_or_goes_on_is_odd() {
+        let user = r#"{"dependencies": {"x": "catalog:"}}"#;
+        for (text, sure) in [
+            ("catalog:\n  x: npm:b@1\n  y: 1\n", true),
+            ("catalog:\n  x: npm:b@1\n  x: npm:b@1\n", false),
+            ("catalog: {x: 'npm:b@1', y: 1}\n", true),
+            ("catalog: {x: 'npm:b@1', x: 'npm:b@1'}\n", false),
+            ("catalog:\n  x: npm:b@1\n    2\n", false),
+            ("catalog:\n  x: 'npm:b@1'\n    2\n", false),
+            ("catalog: {x: %npm:b@1}\n", false),
+            ("catalog:\n  x: `npm:b@1\n", false),
+        ] {
+            let out = run(&[("package.json", user), ("pnpm-workspace.yaml", text)]);
+            assert_eq!(noted(&out).is_empty(), sure, "{text}");
         }
     }
 }

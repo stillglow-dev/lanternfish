@@ -2152,8 +2152,11 @@ fn module_facts(
         // Overrides / patches the agreement check explains by.
         if e == Ecosystem::Npm {
             let root = root_of(output, m);
+            // The tools look an override up by the name in the manifest, which
+            // is not that of the package for an alias.
+            let key = crate::model::normalize_name(e, &d.raw_name);
             for o in &eco.npm_overrides {
-                if o.name == name && (dirname(&o.path) == root.path || dirname(&o.path) == m.path) {
+                if o.name == key && (dirname(&o.path) == root.path || dirname(&o.path) == m.path) {
                     notes.insert(format!(
                         "override {} {}",
                         o.field,
