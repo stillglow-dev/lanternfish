@@ -1707,7 +1707,9 @@ fn module_facts(
 
         // npm `catalog:`: the catalog row of the same module and name.
         if e == Ecosystem::Npm && raw.is_some_and(|r| npm_spec(r).starts_with("catalog:")) {
-            if let Some(c) = catalogs.iter().find(|c| c.coordinate.name == name) {
+            // The same package can be there twice, once under an alias.
+            let of = |c: &&&Dependency| c.coordinate.name == name && c.raw_name == d.raw_name;
+            if let Some(c) = catalogs.iter().find(of) {
                 hops.push(Hop::new("catalog", cite(&c.provenance)));
                 add_input(&c.provenance.path, &c.provenance.blob_oid);
                 dv = decl_value(e, c.constraint.as_ref().map(|c| c.raw.as_str()), gexact);
@@ -1729,6 +1731,7 @@ fn module_facts(
                     let mhop = Hop::noted("workspace", cite(&p.provenance), "member version");
                     add_input(&p.provenance.path, &p.provenance.blob_oid);
                     if let Some(w) = spec.strip_prefix("workspace:") {
+                        let w = crate::js::workspace_alias(w).map_or(w, |(_, range)| range);
                         let rewritten = match w {
                             "*" | "" => ver.clone(),
                             "^" => format!("^{ver}"),

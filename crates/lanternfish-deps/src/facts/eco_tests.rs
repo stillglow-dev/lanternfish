@@ -886,3 +886,46 @@ fn go_replace_precedence_is_version_specific_first_not_file_order() {
     assert_eq!(value(y, Slot::Build), (None, ValueKind::Unresolved));
     assert!(has_note(y, "go_work_replace_uncertain"));
 }
+
+/// A package can be there twice, once under an alias. Each declaration has
+/// the value of its own catalog entry.
+#[test]
+fn an_alias_in_a_catalog_keeps_its_own_value() {
+    let (all, _) = facts_of(&[
+        (
+            "package.json",
+            r#"{"name": "a", "dependencies": {"left": "catalog:", "other": "catalog:"}}"#,
+        ),
+        (
+            "pnpm-workspace.yaml",
+            "catalog:\n  left: ^1.0.0\n  other: npm:left@^2.0.0\n",
+        ),
+    ]);
+    let mut got: Vec<_> = (0..2)
+        .map(|n| value(fact(&all, "package.json", "left", n), Slot::Declared).0)
+        .collect();
+    got.sort();
+    assert_eq!(got, [Some("^1.0.0".to_string()), Some("^2.0.0".into())]);
+}
+
+/// The range of `workspace:other@range` is what a consumer gets.
+#[test]
+fn an_alias_of_a_member_is_rewritten_like_the_member() {
+    let version = |spec: &str| {
+        let user = format!(r#"{{"name": "u", "version": "1.0.0", "dependencies": {{{spec}}}}}"#);
+        let (all, _) = facts_of(&[
+            ("package.json", r#"{"workspaces": ["*"]}"#),
+            ("u/package.json", &user),
+            ("m/package.json", r#"{"name": "left", "version": "1.4.2"}"#),
+        ]);
+        let f = fact(&all, "u/package.json", "left", 0);
+        (value(f, Slot::Declared), value(f, Slot::Build))
+    };
+    for range in ["*", "^", "~", "^1.0.0"] {
+        assert_eq!(
+            version(&format!(r#""other": "workspace:left@{range}""#)),
+            version(&format!(r#""left": "workspace:{range}""#)),
+            "{range}"
+        );
+    }
+}

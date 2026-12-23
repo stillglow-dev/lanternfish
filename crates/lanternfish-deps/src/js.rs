@@ -19,13 +19,17 @@
 //!   members); git, GitHub shorthand and tarball URLs are `Unresolved` with
 //!   the URL in the reason; `npm:other@range` aliases target `other`;
 //!   `catalog:` additionally yields a `version-catalog` row from
-//!   `pnpm-workspace.yaml`.
+//!   `pnpm-workspace.yaml`, `.yarnrc.yml` or, for bun, the `package.json` of
+//!   the root. An entry that is an alias counts like one in `package.json`.
 //!   A bundled package that no section lists is a compile dependency on `*`,
 //!   as npm takes it. pnpm's `configDependencies` are build dependencies of
 //!   the package beside `pnpm-workspace.yaml`.
 //! - **What is only noted**: overrides that put one package in the place of
-//!   another, package extensions, yarn profiles, and settings of pnpm in
-//!   another file. An override of a version adds no package.
+//!   another, package extensions of a package of this repository, yarn
+//!   profiles, and settings of pnpm in another file. An override of a version
+//!   adds no package. An extension of a package from elsewhere adds to what
+//!   that package needs, and no module here declares that: only an answer
+//!   about indirect packages can lack it, and for npm none is ever complete.
 //! - **Locked versions** for *direct* dependencies only, one `locked` row per
 //!   declared row, from the lockfile of the module's workspace root (or its
 //!   own directory): package-lock v1–v3 / npm-shrinkwrap, pnpm-lock (every
@@ -38,7 +42,7 @@
 //! plain scalars, comments, several documents) is parsed by a small bounded
 //! reader in [`yaml`]. Nothing is evaluated and no input can panic.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -50,7 +54,7 @@ use crate::model::{
 };
 use crate::parser::{
     EcosystemParser, FileKind, FileRequest, ParseInput, ParseOutput, ParserGroup, SourceFile,
-    basename, classify_role, detect_by_basename, dirname,
+    basename, classify_role, detect_by_basename, dirname, ups,
 };
 
 /// npm / pnpm / yarn / bun extractor.
@@ -68,7 +72,7 @@ impl EcosystemParser for JsParser {
 
     fn detect(&self, paths: &[&str]) -> Vec<FileRequest> {
         detect_by_basename(paths, |b| match b {
-            "package.json" | "pnpm-workspace.yaml" => Some(FileKind::Manifest),
+            "package.json" | "pnpm-workspace.yaml" | ".yarnrc.yml" => Some(FileKind::Manifest),
             "package-lock.json" | "npm-shrinkwrap.json" | "pnpm-lock.yaml" | "yarn.lock" => {
                 Some(FileKind::Lockfile)
             }
@@ -120,11 +124,70 @@ struct Pkg {
     deps: Vec<Decl>,
     /// `pnpm.configDependencies`.
     config: Vec<ConfigDep>,
-    /// The line of an entry that gives a package of others another
-    /// dependency ([`not_in_full::ELSEWHERE`]). Only a root has such.
-    elsewhere: Option<Option<u32>>,
+    /// What it changes for the whole workspace. Only that of a root counts.
+    changes: Changes,
+    /// Its catalogs, as bun reads them.
+    catalogs: Catalogs,
     /// The line of `extends`: a yarn profile adds dependencies.
     extends: Option<Option<u32>>,
+}
+
+/// catalog name (`default` for `catalog:`) → package → (range, line).
+type Catalogs = HashMap<String, HashMap<String, (String, u32)>>;
+
+/// The catalogs of one file, with the build system that reads them there.
+struct CatalogFile<'c> {
+    of: BuildSystem,
+    file: usize,
+    catalogs: &'c Catalogs,
+}
+
+/// The entry `package` of the catalog `name` in the files of one root: its
+/// file, range and line. The file of the root's own build system goes first:
+/// that is not known for sure (no parser reads a `bun.lock`).
+fn catalog_entry<'c>(
+    files: &[CatalogFile<'c>],
+    bs: BuildSystem,
+    name: &str,
+    package: &str,
+) -> Option<(usize, &'c str, u32)> {
+    let own = files.iter().filter(|f| f.of == bs);
+    let others = files.iter().filter(|f| f.of != bs);
+    own.chain(others).find_map(|f| {
+        let (range, line) = f.catalogs.get(name)?.get(package)?;
+        Some((f.file, range.as_str(), *line))
+    })
+}
+
+/// What a root changes for the packages of its workspace.
+#[derive(Debug, Clone, Default)]
+struct Changes {
+    /// The line of an entry that puts a package in the place of another one
+    /// ([`not_in_full::ELSEWHERE`]).
+    elsewhere: Option<Option<u32>>,
+    /// Overrides by a catalog entry, which may be such: the package, the
+    /// name of the catalog, the line.
+    by_catalog: Vec<(String, String, Option<u32>)>,
+    /// The packages that get another dependency by `packageExtensions`.
+    extended: Vec<String>,
+}
+
+impl Changes {
+    fn add_override(&mut self, key: &str, spec: &str, line: Option<u32>) {
+        if let Spec::Catalog(name) = classify_spec(spec.trim()) {
+            let package = crate::facts::eco::override_target(key);
+            self.by_catalog
+                .push((package.to_string(), name.to_string(), line));
+        } else if is_another(key, spec) {
+            self.elsewhere.get_or_insert(line);
+        }
+    }
+
+    fn add_extension(&mut self, key: &str) {
+        let name = crate::facts::eco::override_target(key);
+        self.extended
+            .push(Coordinate::new(Ecosystem::Npm, name).name);
+    }
 }
 
 /// A config dependency: name, version (without its checksum), line.
@@ -135,8 +198,8 @@ type ConfigDep = (String, Option<String>, Option<u32>);
 struct PnpmWorkspace {
     file: usize,
     globs: Vec<String>,
-    /// catalog name (`default` for `catalog:`) → package → (range, line).
-    catalogs: HashMap<String, HashMap<String, (String, u32)>>,
+    catalogs: Catalogs,
+    changes: Changes,
     config: Vec<ConfigDep>,
 }
 
@@ -297,6 +360,7 @@ impl<'a> Extractor<'a> {
     fn run(mut self) -> ParseOutput {
         let mut pkgs: Vec<Pkg> = Vec::new();
         let mut workspaces: BTreeMap<String, PnpmWorkspace> = BTreeMap::new();
+        let mut yarnrcs: BTreeMap<String, (usize, Catalogs)> = BTreeMap::new();
         let mut locks: BTreeMap<String, Vec<Lock>> = BTreeMap::new();
 
         let files: &'a [SourceFile] = self.input.files;
@@ -314,6 +378,10 @@ impl<'a> Extractor<'a> {
                 "pnpm-workspace.yaml" => {
                     let ws = self.read_pnpm_workspace(i, text);
                     workspaces.insert(dir, ws);
+                }
+                ".yarnrc.yml" => {
+                    let catalogs = self.read_yarnrc(i, text);
+                    yarnrcs.insert(dir, (i, catalogs));
                 }
                 "package-lock.json" | "npm-shrinkwrap.json" => {
                     let shrinkwrap = basename(&f.path) == "npm-shrinkwrap.json";
@@ -333,7 +401,7 @@ impl<'a> Extractor<'a> {
             }
         }
 
-        self.link(&pkgs, &workspaces, &locks);
+        self.link(&pkgs, &workspaces, &yarnrcs, &locks);
         self.out
     }
 
@@ -487,26 +555,28 @@ impl<'a> Extractor<'a> {
         }
         let pnpm = v.get("pnpm");
         let inner = |k: &str| pnpm.and_then(|p| p.get(k));
-        let elsewhere = [
+        let mut changes = Changes::default();
+        for (o, top, second) in [
             (v.get("overrides"), "overrides", None),
             (v.get("resolutions"), "resolutions", None),
             (inner("overrides"), "pnpm", Some("overrides")),
-        ]
-        .into_iter()
-        .find(|(o, ..)| o.is_some_and(replaces))
-        .or_else(|| {
-            [
-                (v.get("packageExtensions"), "packageExtensions", None),
-                (
-                    inner("packageExtensions"),
-                    "pnpm",
-                    Some("packageExtensions"),
-                ),
-            ]
-            .into_iter()
-            .find(|(e, ..)| e.is_some_and(extends_others))
-        })
-        .map(|(_, top, second)| lines.get(top, second));
+        ] {
+            let line = lines.get(top, second);
+            for (k, v) in o.and_then(Value::as_object).into_iter().flatten() {
+                each_override(k, v, &mut |k, spec| changes.add_override(k, spec, line));
+            }
+        }
+        for e in [v.get("packageExtensions"), inner("packageExtensions")] {
+            for (k, e) in e.and_then(Value::as_object).into_iter().flatten() {
+                let full = |k: &&str| {
+                    let d = e.get(k).and_then(Value::as_object);
+                    d.is_some_and(|d| !d.is_empty())
+                };
+                if ADDS.iter().any(|k| full(k)) {
+                    changes.add_extension(k);
+                }
+            }
+        }
         let config = inner("configDependencies")
             .and_then(Value::as_object)
             .into_iter()
@@ -529,7 +599,8 @@ impl<'a> Extractor<'a> {
             .then(|| lines.get("extends", None));
         Some(Pkg {
             config,
-            elsewhere,
+            changes,
+            catalogs: bun_catalogs(&v, text),
             extends,
             file: i,
             dir,
@@ -615,17 +686,6 @@ impl<'a> Extractor<'a> {
         let mut notes: Vec<(Option<u32>, &str)> = Vec::new();
         notes.extend(unread.map(|line| (line, not_in_full::SECTION)));
         for doc in &docs {
-            let elsewhere = doc.get("overrides").is_some_and(|o| {
-                o.entries()
-                    .iter()
-                    .any(|(k, v)| v.as_str().is_some_and(|s| is_another(k, s)))
-            }) || doc.get("packageExtensions").is_some_and(|e| {
-                let adds = |v: &yaml::Node| ADDS.iter().any(|k| has_content(v.get(k)));
-                e.entries().iter().any(|(_, v)| adds(v))
-            });
-            if elsewhere {
-                notes.push((None, not_in_full::ELSEWHERE));
-            }
             // Settings in another file: one of the sections above, or any.
             let away = |(source, what): &(String, yaml::Node)| {
                 source.starts_with('.')
@@ -651,6 +711,19 @@ impl<'a> Extractor<'a> {
             ..PnpmWorkspace::default()
         };
         for doc in &docs {
+            for (k, v) in doc.get("overrides").map_or(&[][..], |o| o.entries()) {
+                if let Some(spec) = v.as_str() {
+                    ws.changes.add_override(k, spec, None);
+                }
+            }
+            for (k, e) in doc
+                .get("packageExtensions")
+                .map_or(&[][..], |e| e.entries())
+            {
+                if ADDS.iter().any(|k| has_content(e.get(k))) {
+                    ws.changes.add_extension(k);
+                }
+            }
             if let Some(p) = doc.get("packages") {
                 ws.globs.extend(
                     p.items()
@@ -672,22 +745,31 @@ impl<'a> Extractor<'a> {
                 ws.config
                     .push((name.clone(), version.map(config_version), Some(c.line)));
             }
-            if let Some(c) = doc.get("catalog") {
-                ws.catalogs
-                    .entry("default".into())
-                    .or_default()
-                    .extend(catalog_entries(c));
-            }
-            if let Some(cs) = doc.get("catalogs") {
-                for (name, c) in cs.entries() {
-                    ws.catalogs
-                        .entry(name.clone())
-                        .or_default()
-                        .extend(catalog_entries(c));
-                }
+        }
+        ws.catalogs = yaml_catalogs(&docs);
+        ws
+    }
+
+    /// The catalogs of a `.yarnrc.yml` (yarn 4.10).
+    fn read_yarnrc(&mut self, i: usize, text: &str) -> Catalogs {
+        let skipped = self.out.diagnostics.len();
+        let docs = self.read_yaml(i, text, Some(&["catalog", "catalogs"]));
+        let mut unread = (self.out.diagnostics.len() > skipped).then_some(None);
+        for (_, n) in docs.iter().flat_map(yaml::Node::entries) {
+            let known = match &n.value {
+                yaml::Value::Null => true,
+                yaml::Value::Map(m) => m.iter().all(|(k, _)| k != "<<"),
+                _ => false,
+            };
+            if !known {
+                unread.get_or_insert(Some(n.line));
             }
         }
-        ws
+        if let Some(line) = unread {
+            let code = DiagCode::UnevaluatedExpression;
+            self.diag(i, line, Severity::Info, code, not_in_full::SECTION);
+        }
+        yaml_catalogs(&docs)
     }
 
     fn read_npm_lock(&mut self, i: usize, shrinkwrap: bool, text: &str) -> Option<Lock> {
@@ -847,6 +929,7 @@ impl<'a> Extractor<'a> {
         &mut self,
         pkgs: &[Pkg],
         workspaces: &BTreeMap<String, PnpmWorkspace>,
+        yarnrcs: &BTreeMap<String, (usize, Catalogs)>,
         locks: &BTreeMap<String, Vec<Lock>>,
     ) {
         // Workspace roots: directory → globs.
@@ -929,6 +1012,21 @@ impl<'a> Extractor<'a> {
             self.out.modules.push(module);
         }
 
+        // The files with catalogs for a root. bun has them in its package.json.
+        let catalogs_at = |dir: &str| -> Vec<CatalogFile<'_>> {
+            let file = |of, file, catalogs| CatalogFile { of, file, catalogs };
+            let pnpm = workspaces
+                .get(dir)
+                .map(|w| file(BuildSystem::Pnpm, w.file, &w.catalogs));
+            // yarn takes the settings of the folders above too.
+            let yarn = ups(dir)
+                .filter_map(|d| yarnrcs.get(d))
+                .map(|(i, c)| file(BuildSystem::Yarn, *i, c));
+            let bun = by_dir.get(dir).and_then(|&i| pkgs.get(i));
+            let bun = bun.map(|p| file(BuildSystem::Bun, p.file, &p.catalogs));
+            pnpm.into_iter().chain(yarn).chain(bun).collect()
+        };
+
         // Publications and dependencies.
         // Lockfiles in use, and whether a package.json that uses it declares
         // anything. An example's declarations do not speak for the lockfile
@@ -987,11 +1085,21 @@ impl<'a> Extractor<'a> {
                             .is_some_and(|s| classify_role(&s.path) != ModuleRole::Primary));
                 used_locks.entry(l.file()).or_insert((l, false)).1 |= speaks;
             }
-            let catalogs = workspaces.get(root_dir);
+            let catalogs = catalogs_at(root_dir);
+            let mut unknown = false;
 
             for d in &p.deps {
-                let (coord_name, target, constraint, catalog) =
-                    self.classify(p, i, d, &by_name, &by_dir, &siblings, catalogs);
+                let catalog = match classify_spec(d.spec.trim()) {
+                    Spec::Catalog(name) => {
+                        let entry = catalog_entry(&catalogs, bs, name, &d.raw_name);
+                        // It may be an alias: the package is not known then.
+                        unknown |= entry.is_none();
+                        entry
+                    }
+                    _ => None,
+                };
+                let (coord_name, target, constraint) =
+                    self.classify(p, i, d, &by_name, &by_dir, &siblings, catalog);
                 let coordinate = Coordinate::new(Ecosystem::Npm, &coord_name);
                 if self.admit(p.file) {
                     if let Some(src) = self.src(p.file) {
@@ -1010,6 +1118,7 @@ impl<'a> Extractor<'a> {
                     }
                 }
                 if let Some((ws_file, range, line)) = catalog {
+                    let range = range.to_string();
                     if self.admit(ws_file) {
                         if let Some(src) = self.src(ws_file) {
                             self.out.dependencies.push(Dependency {
@@ -1034,7 +1143,8 @@ impl<'a> Extractor<'a> {
                     continue;
                 }
                 let Some((lock_dir, l)) = lock else { continue };
-                let Some(locked) = lookup_lock(l, lock_dir, &p.dir, d) else {
+                let spec = catalog.map_or(d.spec.as_str(), |(_, range, _)| range);
+                let Some(locked) = lookup_lock(l, lock_dir, &p.dir, d, spec) else {
                     continue;
                 };
                 if locked.link {
@@ -1059,6 +1169,10 @@ impl<'a> Extractor<'a> {
                         });
                     }
                 }
+            }
+            if unknown {
+                let code = DiagCode::UnevaluatedExpression;
+                self.diag(p.file, None, Severity::Info, code, not_in_full::CATALOG);
             }
         }
 
@@ -1102,15 +1216,45 @@ impl<'a> Extractor<'a> {
                 }
             }
         }
-        for (i, p) in pkgs.iter().enumerate() {
+        let mut extended: BTreeSet<usize> = BTreeSet::new();
+        let roots = pkgs.iter().enumerate().filter_map(|(i, p)| {
             let root = ws_root.get(i).copied() == Some(p.dir.as_str());
-            for (line, msg) in [
-                (p.elsewhere.filter(|_| root), not_in_full::ELSEWHERE),
-                (p.extends, not_in_full::SECTION),
+            root.then_some((p.file, p.dir.as_str(), &p.changes))
+        });
+        let of_pnpm = workspaces
+            .iter()
+            .map(|(dir, ws)| (ws.file, dir.as_str(), &ws.changes));
+        for (file, dir, changes) in roots.chain(of_pnpm) {
+            let line = changes.elsewhere.or_else(|| {
+                let files = catalogs_at(dir);
+                let bs = build_system(dir, &by_dir, pkgs, workspaces, locks);
+                let mut all = changes.by_catalog.iter();
+                // One without an entry can be any package.
+                all.find(|(package, name, _)| {
+                    crate::work::step(1);
+                    catalog_entry(&files, bs, name, package)
+                        .is_none_or(|(_, spec, _)| is_another(package, spec))
+                })
+                .map(|(.., line)| *line)
+            });
+            if let Some(line) = line {
+                let code = DiagCode::UnevaluatedExpression;
+                self.diag(file, line, Severity::Info, code, not_in_full::ELSEWHERE);
+            }
+            // An extension also counts for a package of the repository.
+            for name in &changes.extended {
+                crate::work::step(1);
+                extended.extend(by_name.get(name).into_iter().flatten());
+            }
+        }
+        for (i, p) in pkgs.iter().enumerate() {
+            for (line, there) in [
+                (p.extends.flatten(), p.extends.is_some()),
+                (None, extended.contains(&i)),
             ] {
-                if let Some(line) = line {
+                if there {
                     let code = DiagCode::UnevaluatedExpression;
-                    self.diag(p.file, line, Severity::Info, code, msg);
+                    self.diag(p.file, line, Severity::Info, code, not_in_full::SECTION);
                 }
             }
         }
@@ -1227,9 +1371,8 @@ impl<'a> Extractor<'a> {
         }
     }
 
-    /// Coordinate name, resolution, declared constraint and (for `catalog:`)
-    /// the catalog entry `(pnpm-workspace file, range, line)` of one
-    /// declaration.
+    /// Coordinate name, resolution and declared constraint of one declaration;
+    /// `entry` is that of its catalog, for `catalog:`.
     #[allow(clippy::too_many_arguments)]
     fn classify(
         &mut self,
@@ -1239,8 +1382,8 @@ impl<'a> Extractor<'a> {
         by_name: &HashMap<String, Vec<usize>>,
         by_dir: &HashMap<&str, usize>,
         siblings: &dyn Fn(&str) -> Option<usize>,
-        ws: Option<&PnpmWorkspace>,
-    ) -> (String, Resolution, Constraint, Option<(usize, String, u32)>) {
+        entry: Option<(usize, &str, u32)>,
+    ) -> (String, Resolution, Constraint) {
         let internal = |j: usize| Resolution::InternalResolved {
             module: ModuleIdx(u32::try_from(j).unwrap_or(u32::MAX)),
         };
@@ -1252,8 +1395,8 @@ impl<'a> Extractor<'a> {
         let spec = d.spec.trim();
         match classify_spec(spec) {
             Spec::Workspace(rest) => {
-                // `workspace:other@range` aliases are rare; take the key.
-                let target = norm(&d.raw_name);
+                let name = workspace_alias(rest).map_or(d.raw_name.as_str(), |(name, _)| name);
+                let target = norm(name);
                 let res = siblings(&target)
                     .or_else(|| {
                         by_name
@@ -1266,7 +1409,7 @@ impl<'a> Extractor<'a> {
                             "workspace:{rest} but no package named {target} in this snapshot"
                         ),
                     });
-                (d.raw_name.clone(), res, constraint(false), None)
+                (name.to_string(), res, constraint(false))
             }
             Spec::Path(kind, path) => {
                 let res = match join_rel(&p.dir, path) {
@@ -1282,7 +1425,7 @@ impl<'a> Extractor<'a> {
                         reason: format!("{kind}{path}: path leaves the repository"),
                     },
                 };
-                (d.raw_name.clone(), res, constraint(false), None)
+                (d.raw_name.clone(), res, constraint(false))
             }
             Spec::Git(url) => (
                 d.raw_name.clone(),
@@ -1290,7 +1433,6 @@ impl<'a> Extractor<'a> {
                     reason: format!("git dependency: {url}"),
                 },
                 constraint(false),
-                None,
             ),
             Spec::Url(url) => (
                 d.raw_name.clone(),
@@ -1298,7 +1440,6 @@ impl<'a> Extractor<'a> {
                     reason: format!("tarball URL dependency: {url}"),
                 },
                 constraint(false),
-                None,
             ),
             Spec::Other(proto) => (
                 d.raw_name.clone(),
@@ -1306,22 +1447,14 @@ impl<'a> Extractor<'a> {
                     reason: format!("unsupported {proto} specifier"),
                 },
                 constraint(false),
-                None,
             ),
             Spec::Alias(target, _range) => {
                 // `raw` keeps the whole `npm:target@range` text, which the
                 // range grammar does not accept; the locked row has the version.
                 let res = siblings(&norm(target)).map_or(Resolution::Pending, internal);
-                (target.to_string(), res, constraint(false), None)
+                (target.to_string(), res, constraint(false))
             }
             Spec::Catalog(name) => {
-                let res = siblings(&norm(&d.raw_name)).map_or(Resolution::Pending, internal);
-                let entry = ws.and_then(|w| {
-                    w.catalogs
-                        .get(name)
-                        .and_then(|c| c.get(&d.raw_name))
-                        .map(|(r, l)| (w.file, r.clone(), *l))
-                });
                 if entry.is_none() {
                     self.diag(
                         p.file,
@@ -1331,7 +1464,13 @@ impl<'a> Extractor<'a> {
                         format!("{}: catalog {name:?} has no entry for it", d.raw_name),
                     );
                 }
-                (d.raw_name.clone(), res, constraint(false), entry)
+                // An alias there is what it is in the manifest.
+                let target = match entry.map(|(_, spec, _)| classify_spec(spec.trim())) {
+                    Some(Spec::Alias(target, _)) => target,
+                    _ => d.raw_name.as_str(),
+                };
+                let res = siblings(&norm(target)).map_or(Resolution::Pending, internal);
+                (target.to_string(), res, constraint(false))
             }
             Spec::Range(range) => {
                 let res = siblings(&norm(&d.raw_name)).map_or(Resolution::Pending, internal);
@@ -1348,7 +1487,7 @@ impl<'a> Extractor<'a> {
                         ),
                     );
                 }
-                (d.raw_name.clone(), res, constraint(parsed), None)
+                (d.raw_name.clone(), res, constraint(parsed))
             }
         }
     }
@@ -1393,34 +1532,27 @@ fn is_another(key: &str, spec: &str) -> bool {
     })
 }
 
-/// Whether one of these `overrides` or `resolutions` puts a package in the
-/// place of another one.
-fn replaces(overrides: &Value) -> bool {
-    fn any(key: &str, v: &Value) -> bool {
-        match v {
-            Value::String(s) => is_another(key, s),
-            // `"."` is the package of the object itself.
-            Value::Object(o) => o
-                .iter()
-                .any(|(k, v)| any(if k == "." { key } else { k }, v)),
-            _ => false,
+/// Every package that the entry `key` of `overrides` or `resolutions` gives
+/// another spec, with that spec.
+fn each_override(key: &str, v: &Value, f: &mut impl FnMut(&str, &str)) {
+    match v {
+        Value::String(s) => f(key, s),
+        // `"."` is the package of the object itself.
+        Value::Object(o) => {
+            for (k, v) in o {
+                each_override(if k == "." { key } else { k }, v, f);
+            }
         }
+        _ => {}
     }
-    overrides
-        .as_object()
-        .is_some_and(|o| o.iter().any(|(k, v)| any(k, v)))
 }
 
-/// Whether these `packageExtensions` add a dependency.
-fn extends_others(extensions: &Value) -> bool {
-    let adds = |e: &Value| {
-        ADDS.iter().any(|k| {
-            e.get(k)
-                .and_then(Value::as_object)
-                .is_some_and(|d| !d.is_empty())
-        })
-    };
-    extensions.as_object().is_some_and(|o| o.values().any(adds))
+/// `other@range` of a `workspace:` specifier for a package under another name.
+/// A range alone and a path name none.
+pub(crate) fn workspace_alias(rest: &str) -> Option<(&str, &str)> {
+    let at = rest.get(1..)?.find('@')? + 1;
+    let (name, range) = (rest.get(..at)?, rest.get(at + 1..)?);
+    is_valid_npm_name(name).then_some((name, range))
 }
 
 /// Whether a YAML value is there and not empty.
@@ -1445,11 +1577,51 @@ fn string_items(a: &[Value]) -> Vec<String> {
         .collect()
 }
 
-fn catalog_entries(c: &yaml::Node) -> Vec<(String, (String, u32))> {
-    c.entries()
-        .iter()
-        .filter_map(|(k, v)| Some((k.clone(), (v.as_str()?.to_string(), v.line))))
-        .collect()
+/// The `catalog` and `catalogs` of a `pnpm-workspace.yaml` or `.yarnrc.yml`.
+fn yaml_catalogs(docs: &[yaml::Node]) -> Catalogs {
+    let mut out = Catalogs::new();
+    let mut add = |name: &str, c: &yaml::Node| {
+        let entries = c.entries().iter();
+        let entries = entries.filter_map(|(k, v)| Some((k.clone(), (v.as_str()?.into(), v.line))));
+        out.entry(name.into()).or_default().extend(entries);
+    };
+    for doc in docs {
+        if let Some(c) = doc.get("catalog") {
+            add("default", c);
+        }
+        for (name, c) in doc.get("catalogs").map_or(&[][..], |c| c.entries()) {
+            add(name, c);
+        }
+    }
+    out
+}
+
+/// The `catalog` and `catalogs` of a `package.json`, beside or in its
+/// `workspaces`.
+fn bun_catalogs(v: &Value, text: &str) -> Catalogs {
+    let mut out = Catalogs::new();
+    let inside = v.get("workspaces");
+    let any = |v: &Value| v.get("catalog").is_some() || v.get("catalogs").is_some();
+    if !any(v) && !inside.is_some_and(any) {
+        return out;
+    }
+    json_lines::walk(text, |path, line| {
+        let path: Vec<&str> = path.iter().map(String::as_str).collect();
+        let (at, rest) = match path.as_slice() {
+            ["workspaces", rest @ ..] => (inside, rest),
+            rest => (Some(v), rest),
+        };
+        let (catalog, package, spec) = match rest {
+            ["catalog", p] => ("default", *p, at.and_then(|v| v.get("catalog")?.get(p))),
+            ["catalogs", c, p] => (*c, *p, at.and_then(|v| v.get("catalogs")?.get(c)?.get(p))),
+            _ => return,
+        };
+        if let Some(spec) = spec.and_then(Value::as_str) {
+            let entries = out.entry(catalog.to_string()).or_default();
+            entries.insert(package.to_string(), (spec.to_string(), line));
+        }
+    });
+    out
 }
 
 /// `6.0.1(rollup@4.68.7)` → `6.0.1`; `typescript@7.0.2` (alias) → `7.0.2`;
@@ -1544,7 +1716,14 @@ fn choose_lock<'l>(
 }
 
 /// The locked entry for a declared dependency of the module at `dir`.
-fn lookup_lock<'l>(lock: &'l Lock, lock_dir: &str, dir: &str, d: &Decl) -> Option<&'l Locked> {
+/// `spec` is the one of its catalog, if it has one.
+fn lookup_lock<'l>(
+    lock: &'l Lock,
+    lock_dir: &str,
+    dir: &str,
+    d: &Decl,
+    spec: &str,
+) -> Option<&'l Locked> {
     let rel = if lock_dir == dir {
         ""
     } else if lock_dir.is_empty() {
@@ -1582,7 +1761,7 @@ fn lookup_lock<'l>(lock: &'l Lock, lock_dir: &str, dir: &str, d: &Decl) -> Optio
                 .or_else(|| SECTIONS.iter().find_map(|(s, _)| importers.get(&key(s))))
         }
         Lock::Yarn { descriptors, .. } => {
-            let spec = d.spec.trim();
+            let spec = spec.trim();
             descriptors
                 .get(&format!("{}@{spec}", d.raw_name))
                 .or_else(|| descriptors.get(&format!("{}@npm:{spec}", d.raw_name)))
@@ -3708,7 +3887,7 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
             ("overrides: {\n  a: 'npm:b@1.0.0' }\n", true),
             (
                 "packageExtensions:\n  a:\n    dependencies:\n      b: '1'\n",
-                true,
+                false,
             ),
             ("include:\n  ./more.yaml: '*'\n", true),
             ("include:\n  ./more.yaml: [overrides, packages]\n", true),
@@ -3751,8 +3930,8 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
         }
     }
 
-    /// The root can put one package in the place of another, and add
-    /// dependencies to a package of others.
+    /// The root can put one package in the place of another. What it adds to a
+    /// package from elsewhere no module here declares.
     #[test]
     fn a_package_that_the_root_adds_elsewhere_is_noted() {
         for (text, want) in [
@@ -3777,15 +3956,15 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
             (r#"{"pnpm": {"overrides": {"x>a": "npm:x@1"}}}"#, true),
             (
                 r#"{"packageExtensions": {"a": {"dependencies": {"b": "1"}}}}"#,
-                true,
+                false,
             ),
             (
                 r#"{"packageExtensions": {"a": {"optionalDependencies": {"b": "1"}}}}"#,
-                true,
+                false,
             ),
             (
                 r#"{"packageExtensions": {"a": {"peerDependencies": {"b": "1"}}}}"#,
-                true,
+                false,
             ),
             (
                 r#"{"packageExtensions": {"a": {"dependencies": {}, "peerDependenciesMeta": {"b": {"optional": true}}}}}"#,
@@ -3793,7 +3972,7 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
             ),
             (
                 r#"{"pnpm": {"packageExtensions": {"a": {"dependencies": {"b": "1"}}}}}"#,
-                true,
+                false,
             ),
             (r#"{"extends": ["profile"]}"#, true),
             (r#"{"extends": []}"#, false),
@@ -3893,5 +4072,281 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
         };
         let (one, two) = (steps(1000), steps(2000));
         assert!(one >= 1000 && two < one * 5 / 2, "{one} {two}");
+    }
+
+    /// `name raw_name source` of every row.
+    fn named(out: &ParseOutput) -> Vec<String> {
+        out.dependencies
+            .iter()
+            .map(|d| format!("{} {} {:?}", d.coordinate.name, d.raw_name, d.source))
+            .collect()
+    }
+
+    /// An alias in a catalog is the row of the real package, wherever the
+    /// catalog is: pnpm, yarn and bun, the default one and one with a name.
+    #[test]
+    fn an_alias_in_a_catalog_is_one_in_the_manifest() {
+        let user = |c: &str| {
+            format!(r#"{{"dependencies": {{"vite": "catalog:{c}", "left": "catalog:{c}"}}}}"#)
+        };
+        let (plain, lint) = (user(""), user("lint"));
+        let entries = "vite: npm:rolldown-vite@7.0.0\n";
+        let default = format!("catalog:\n  {entries}  left: ^1.0.0\n");
+        let named_one = format!("catalogs:\n  lint:\n    {entries}    left: ^1.0.0\n");
+        let json = r#"{"vite": "npm:rolldown-vite@7.0.0", "left": "^1.0.0"}"#;
+        let ws = r#""workspaces": {"packages": ["a"]"#;
+        let bun = [
+            (&plain, format!(r#"{{{ws}, "catalog": {json}}}}}"#)),
+            (
+                &lint,
+                format!(r#"{{{ws}, "catalogs": {{"lint": {json}}}}}}}"#),
+            ),
+            (&plain, format!(r#"{{{ws}}}, "catalog": {json}}}"#)),
+            (
+                &lint,
+                format!(r#"{{{ws}}}, "catalogs": {{"lint": {json}}}}}"#),
+            ),
+        ];
+        let root = r#"{"workspaces": ["a"]}"#;
+        let pnpm = |c: &str| format!("packages: ['a']\n{c}");
+        let (pnpm_default, pnpm_named) = (pnpm(&default), pnpm(&named_one));
+        let mut cases = vec![
+            (&plain, vec![("pnpm-workspace.yaml", pnpm_default.as_str())]),
+            (&lint, vec![("pnpm-workspace.yaml", pnpm_named.as_str())]),
+            (
+                &plain,
+                vec![("package.json", root), (".yarnrc.yml", default.as_str())],
+            ),
+            (
+                &lint,
+                vec![("package.json", root), (".yarnrc.yml", named_one.as_str())],
+            ),
+        ];
+        cases.extend(
+            bun.iter()
+                .map(|(user, t)| (*user, vec![("package.json", t.as_str())])),
+        );
+        for (user, mut files) in cases {
+            files.push(("a/package.json", user.as_str()));
+            let out = run(&files);
+            let mut rows = named(&out);
+            rows.sort();
+            let want = [
+                "left left Declared",
+                "left left VersionCatalog",
+                "rolldown-vite vite Declared",
+                "rolldown-vite vite VersionCatalog",
+            ];
+            assert_eq!(rows, want, "{files:?}");
+            let cited = |raw: &str| {
+                let mut all = out.dependencies.iter();
+                let c = all.find(|d| d.raw_name == raw && d.source == DepSource::VersionCatalog);
+                let at = &c.unwrap().provenance;
+                let (_, text) = files.iter().find(|(p, _)| *p == at.path).unwrap();
+                let line = at.line.unwrap() as usize;
+                text.lines().nth(line - 1).unwrap().to_string()
+            };
+            assert!(cited("vite").contains("rolldown-vite"), "{files:?}");
+            assert_eq!(noted(&out), [""; 0], "{files:?}");
+        }
+    }
+
+    /// The version of an alias in a catalog is in the lockfile under the name
+    /// that the manifest uses; yarn has the entry of the catalog there.
+    #[test]
+    fn an_alias_in_a_catalog_has_its_locked_version() {
+        let user = r#"{"packageManager": "PM", "dependencies": {"vite": "catalog:"}}"#;
+        let catalog = "catalog:\n  vite: npm:rolldown-vite@^7.0.0\n";
+        let pnpm = "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      vite:\n        specifier: 'catalog:'\n        version: rolldown-vite@7.0.1\n";
+        let yarn = "__metadata:\n  version: 8\n\n\"vite@npm:rolldown-vite@^7.0.0\":\n  version: 7.0.1\n  resolution: \"rolldown-vite@npm:7.0.1\"\n";
+        for (pm, at, lock_at, lock) in [
+            ("pnpm@10.0.0", "pnpm-workspace.yaml", "pnpm-lock.yaml", pnpm),
+            ("yarn@4.10.0", ".yarnrc.yml", "yarn.lock", yarn),
+        ] {
+            let user = user.replace("PM", pm);
+            let out = run(&[("package.json", &user), (at, catalog), (lock_at, lock)]);
+            let locked = out
+                .dependencies
+                .iter()
+                .find(|d| d.source == DepSource::Locked);
+            let locked = locked.unwrap_or_else(|| panic!("{pm}: {:?}", named(&out)));
+            let got = (&*locked.coordinate.name, locked.locked_version.as_deref());
+            assert_eq!(got, ("rolldown-vite", Some("7.0.1")), "{pm}");
+        }
+    }
+
+    /// The catalog of the build system in use goes before another one.
+    #[test]
+    fn the_catalog_of_the_build_system_goes_first() {
+        let user = r#"{"packageManager": "yarn@4.10.0", "dependencies": {"x": "catalog:"}}"#;
+        let out = run(&[
+            ("package.json", user),
+            ("pnpm-workspace.yaml", "catalog:\n  x: npm:of-pnpm@1\n"),
+            (".yarnrc.yml", "catalog:\n  x: npm:of-yarn@1\n"),
+        ]);
+        assert_eq!(out.dependencies[0].coordinate.name, "of-yarn");
+    }
+
+    /// yarn also reads the `.yarnrc.yml` of the folders above, the nearest
+    /// first.
+    #[test]
+    fn a_catalog_of_yarn_counts_below_its_folder() {
+        let user = r#"{"dependencies": {"x": "catalog:", "y": "catalog:"}}"#;
+        let out = run(&[
+            (
+                ".yarnrc.yml",
+                "catalog:\n  x: npm:far@1\n  y: npm:above@1\n",
+            ),
+            ("a/.yarnrc.yml", "catalog:\n  x: npm:near@1\n"),
+            ("a/b/package.json", user),
+        ]);
+        let declared = named(&out);
+        let declared = declared.iter().filter(|d| d.ends_with("Declared"));
+        let want = ["near x Declared", "above y Declared"];
+        assert_eq!(declared.collect::<Vec<_>>(), want);
+        assert_eq!(noted(&out), [""; 0]);
+    }
+
+    /// Without its entry nothing says which package `catalog:` stands for.
+    #[test]
+    fn a_catalog_entry_that_is_not_here_is_noted() {
+        let user = r#"{"dependencies": {"x": "catalog:", "y": "catalog:z"}}"#;
+        let ws = "catalog:\n  x: 1.0.0\ncatalogs:\n  z:\n    y: 1.0.0\n";
+        for (files, want) in [
+            (vec![("pnpm-workspace.yaml", ws)], vec![]),
+            (vec![(".yarnrc.yml", ws)], vec![]),
+            (vec![], vec!["package.json"]),
+            (
+                vec![(".yarnrc.yml", "catalog:\n  x: 1.0.0\n")],
+                vec!["package.json"],
+            ),
+            // A catalog that is written in a way that is not read.
+            (
+                vec![(".yarnrc.yml", "catalog:\n  <<: *all\n  x: 1\n  y: 1\n")],
+                vec!["package.json", ".yarnrc.yml"],
+            ),
+        ] {
+            let mut files = files;
+            files.push(("package.json", user));
+            let mut got = noted(&run(&files))
+                .iter()
+                .map(|p| p.to_string())
+                .collect::<Vec<_>>();
+            got.sort_by_key(|p| p != "package.json");
+            assert_eq!(got, want, "{files:?}");
+        }
+        // Other settings of yarn say nothing of a package.
+        let rc = "nodeLinker: node-modules\nplugins: [\n  a\n]\n";
+        assert_eq!(
+            noted(&run(&[("package.json", "{}"), (".yarnrc.yml", rc)])),
+            [""; 0]
+        );
+    }
+
+    /// An override takes the entry of a catalog too, and that can be another
+    /// package.
+    #[test]
+    fn an_override_by_a_catalog_can_be_another_package() {
+        let catalogs =
+            "catalog:\n  a: npm:b@1\n  c: 1.0.0\ncatalogs:\n  z:\n    a: npm:a@1\n    c: npm:b@1\n";
+        for (key, spec, want) in [
+            ("a", "catalog:", true),
+            ("x>a@1", "catalog:", true),
+            ("c", "catalog:", false),
+            ("a", "catalog:z", false),
+            ("c", "catalog:z", true),
+            // No such entry: it can be any package.
+            ("d", "catalog:", true),
+        ] {
+            let ws = format!("{catalogs}overrides:\n  '{key}': '{spec}'\n");
+            let out = run(&[("package.json", "{}"), ("pnpm-workspace.yaml", &ws)]);
+            let on = if want {
+                vec!["pnpm-workspace.yaml"]
+            } else {
+                vec![]
+            };
+            assert_eq!(noted(&out), on, "{ws}");
+            let on = if want { vec!["package.json"] } else { vec![] };
+            for (at, field) in [
+                ("pnpm-workspace.yaml", r#""pnpm": {"overrides": O}"#),
+                (".yarnrc.yml", r#""resolutions": O"#),
+                (
+                    "",
+                    r#""overrides": O, "catalog": {"a": "npm:b@1", "c": "1.0.0"}, "catalogs": {"z": {"a": "npm:a@1", "c": "npm:b@1"}}"#,
+                ),
+            ] {
+                let o = format!(r#"{{"{key}": "{spec}"}}"#);
+                let root = format!("{{{}}}", field.replace('O', &o));
+                let mut files = vec![("package.json", root.as_str())];
+                files.extend((!at.is_empty()).then_some((at, catalogs)));
+                assert_eq!(noted(&run(&files)), on, "{files:?}");
+            }
+        }
+    }
+
+    /// `packageExtensions` changes what the packages that it names need. That
+    /// is a declaration here only for a package of this repository, and it is
+    /// the one that is noted then.
+    #[test]
+    fn an_extension_is_noted_on_the_package_that_it_changes() {
+        let ext = r#"{"E": {"dependencies": {"b": "1"}}}"#;
+        let member = r#"{"name": "@o/a"}"#;
+        for (key, want) in [
+            ("a", vec![]),
+            ("@o/other@*", vec![]),
+            ("@o/a", vec!["a/package.json"]),
+            ("@o/a@^1", vec!["a/package.json"]),
+        ] {
+            let ext = ext.replace('E', key);
+            let yaml = format!(
+                "packages: ['*']\npackageExtensions:\n  '{key}':\n    dependencies:\n      b: '1'\n"
+            );
+            let top = format!(r#"{{"workspaces": ["*"], "packageExtensions": {ext}}}"#);
+            let inner =
+                format!(r#"{{"workspaces": ["*"], "pnpm": {{"packageExtensions": {ext}}}}}"#);
+            for (at, text) in [
+                ("pnpm-workspace.yaml", &yaml),
+                ("package.json", &top),
+                ("package.json", &inner),
+            ] {
+                let files = [
+                    (at, text.as_str()),
+                    ("a/package.json", member),
+                    ("z/package.json", "{}"),
+                ];
+                assert_eq!(noted(&run(&files)), want, "{text}");
+            }
+        }
+    }
+
+    /// `workspace:other@range` is a package under another name, as `npm:` is.
+    #[test]
+    fn an_alias_of_a_workspace_package_is_that_package() {
+        for (spec, name, internal) in [
+            ("workspace:@o/other@*", "@o/other", true),
+            ("workspace:plain@^1.0.0", "plain", true),
+            ("workspace:gone@*", "gone", false),
+            ("workspace:*", "x", true),
+            ("workspace:^1.0.0", "x", true),
+        ] {
+            let root = r#"{"workspaces": ["*"]}"#;
+            let user = format!(r#"{{"name": "u", "dependencies": {{"x": "{spec}"}}}}"#);
+            let out = run(&[
+                ("package.json", root),
+                ("u/package.json", &user),
+                (
+                    "o/package.json",
+                    r#"{"name": "@o/other", "version": "1.0.0"}"#,
+                ),
+                ("p/package.json", r#"{"name": "plain", "version": "1.0.0"}"#),
+                ("x/package.json", r#"{"name": "x", "version": "1.0.0"}"#),
+            ]);
+            let d = &out.dependencies[0];
+            assert_eq!((&*d.coordinate.name, &*d.raw_name), (name, "x"), "{spec}");
+            let is = matches!(d.target, Resolution::InternalResolved { .. });
+            assert_eq!(is, internal, "{spec}");
+        }
+        assert_eq!(workspace_alias("../a@b"), None);
+        assert_eq!(workspace_alias(""), None);
     }
 }

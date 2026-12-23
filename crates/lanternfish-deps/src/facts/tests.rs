@@ -38,7 +38,64 @@ fn fxhash(p: &str, t: &str) -> u64 {
     h
 }
 
-type Spec<'a> = (&'a str, &'a str, Vec<(&'a str, &'a str)>);
+pub(super) type Spec<'a> = (&'a str, &'a str, Vec<(&'a str, &'a str)>);
+
+/// The graph over these snapshots, as a build writes it.
+pub(super) fn graph(spec: &[Spec<'_>]) -> rusqlite::Connection {
+    let limits = Limits::DEFAULT;
+    let mut corpus = crate::Corpus::default();
+    for (repo, rf, fs) in spec {
+        let (snapshot, files) = (snap(repo, rf), files(fs));
+        let paths: Vec<&str> = fs.iter().map(|(p, _)| *p).collect();
+        let mut output = crate::parser::ParseOutput::default();
+        for p in crate::default_parsers() {
+            let asked: Vec<String> = p.detect(&paths).into_iter().map(|r| r.path).collect();
+            if asked.is_empty() {
+                continue;
+            }
+            let mine: Vec<SourceFile> = files
+                .iter()
+                .filter(|f| asked.contains(&f.path))
+                .cloned()
+                .collect();
+            assert!(output.modules.is_empty(), "one kind of build a snapshot");
+            output = p.parse(&crate::parser::ParseInput {
+                snapshot: &snapshot,
+                files: &mine,
+                gitlinks: &[],
+                symlinks: &[],
+                superproject_url: "",
+                limits: &limits,
+            });
+        }
+        match corpus.repos.iter_mut().find(|r| r.repo_id == *repo) {
+            Some(r) => {
+                r.ref_commits.push(snapshot.commit.clone());
+                r.ref_names.push(snapshot.ref_name.clone());
+            }
+            None => corpus.repos.push(crate::RepoMeta {
+                repo_id: (*repo).into(),
+                clone_url: format!("https://{repo}.git"),
+                ref_commits: vec![snapshot.commit.clone()],
+                ref_names: vec![snapshot.ref_name.clone()],
+                default_branch: snapshot.ref_name.clone(),
+                history: Default::default(),
+            }),
+        }
+        corpus.snapshots.push(crate::SnapshotResult {
+            facts: crate::facts::FactsInput::from_files(&snapshot, &files, &limits),
+            snapshot,
+            files_read: Default::default(),
+            bytes_read: 0,
+            output,
+        });
+    }
+    let resolved = crate::resolve::resolve(&mut corpus);
+    let mut conn = rusqlite::Connection::open_in_memory().expect("memory");
+    crate::store::write_conn(&mut conn, &corpus, &resolved, &[("tier", "test".into())])
+        .expect("graph");
+    conn
+}
 
 fn maven_snaps(spec: &[Spec<'_>]) -> Vec<MavenSnapshot> {
     spec.iter()

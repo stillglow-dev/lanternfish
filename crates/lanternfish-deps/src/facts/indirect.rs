@@ -32,6 +32,7 @@
 //! across repositories, and the reasons a parent or a platform elsewhere
 //! can cause, are never read.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::Result;
@@ -41,7 +42,7 @@ use crate::jvm::gradle::is_build_logic_source;
 use crate::model::{
     Ecosystem, ModuleRole, computed_name, normalize_name, not_in_full, unclaimed_lock,
 };
-use crate::parser::{basename, classify_role, dirname};
+use crate::parser::{basename, classify_role, dirname, ups};
 use crate::python_dotnet::{is_dotnet_file, is_msbuild_project, is_requirements, py_module_dir};
 use crate::query::{self, Visible};
 use crate::work::step;
@@ -98,7 +99,7 @@ enum Gap {
 pub(super) fn ecosystem_of(path: &str) -> Option<Ecosystem> {
     let b = basename(path);
     match b {
-        "package.json" | "pnpm-workspace.yaml" => return Some(Ecosystem::Npm),
+        "package.json" | "pnpm-workspace.yaml" | ".yarnrc.yml" => return Some(Ecosystem::Npm),
         "go.mod" | "go.work" => return Some(Ecosystem::Go),
         "Cargo.toml" => return Some(Ecosystem::Cargo),
         "pyproject.toml" | "setup.cfg" | "setup.py" => return Some(Ecosystem::Pypi),
@@ -337,6 +338,7 @@ pub fn unread(conn: &Connection, q: &Query<'_>, vis: &Visible) -> Result<Unread>
                 })
             })
             .collect();
+        let shared = Shared::new(conn, sid);
         let mut add = |ecosystem: Ecosystem, n: u64| {
             out.modules += n;
             *out.by_ecosystem
@@ -353,7 +355,7 @@ pub fn unread(conn: &Connection, q: &Query<'_>, vis: &Visible) -> Result<Unread>
             if !wanted || m.ecosystem == Ecosystem::GitSubmodule {
                 continue;
             }
-            let Some(gap) = module_unread(conn, sid, m, &mods, &notes, facts)? else {
+            let Some(gap) = module_unread(conn, &shared, m, &mods, &notes, facts)? else {
                 continue;
             };
             add(m.ecosystem, 1);
@@ -472,7 +474,7 @@ pub(super) fn read_notes(conn: &Connection, snapshot: i64) -> Result<Notes> {
 /// does, or there is none.
 fn module_unread(
     conn: &Connection,
-    snapshot: i64,
+    shared: &Shared<'_>,
     m: &Module,
     mods: &[Module],
     notes: &Notes,
@@ -505,10 +507,10 @@ fn module_unread(
             }
             Ecosystem::Go if any_row()? => facts && go_lists_all(conn, m)?,
             Ecosystem::Pypi if !files.is_empty() => {
-                python_locked(conn, snapshot, m, mods, &files, notes)?
+                python_locked(conn, shared, m, mods, &files, notes)?
             }
             Ecosystem::Nuget if !files.is_empty() => {
-                nuget_locked(conn, snapshot, m, mods, &files, notes)?
+                nuget_locked(conn, shared, m, mods, &files, notes)?
             }
             Ecosystem::Npm | Ecosystem::Cargo | Ecosystem::Bazel if any_row()? => false,
             // A `bun.lock` is known to be there, and not what it lists.
@@ -518,7 +520,7 @@ fn module_unread(
     if whole {
         return Ok(None);
     }
-    Ok(Some(gap_of(conn, m, mods, &files, notes, facts)?))
+    Ok(Some(gap_of(conn, shared, m, &files, notes, facts)?))
 }
 
 /// Whether `m` has a lockfile no parser reads.
@@ -533,8 +535,8 @@ fn unparsed_lock(conn: &Connection, m: &Module) -> Result<bool> {
 /// Why `m`, which is not read in full, is not.
 fn gap_of(
     conn: &Connection,
+    shared: &Shared<'_>,
     m: &Module,
-    mods: &[Module],
     files: &BTreeMap<String, FileRows>,
     notes: &Notes,
     facts: bool,
@@ -573,32 +575,82 @@ fn gap_of(
     if locked {
         return Ok(Gap::Locked);
     }
-    if files.values().any(|f| f.locked > 0) || in_uv_workspace(conn, m, mods)? {
+    if files.values().any(|f| f.locked > 0) || shared.in_uv_workspace(m)? {
         return Ok(Gap::Partial);
     }
     Ok(Gap::NoLock)
 }
 
-/// Whether a folder above `m` has a `uv.lock`: the lockfile of a workspace
-/// `m` may be a member of.
-fn in_uv_workspace(conn: &Connection, m: &Module, mods: &[Module]) -> Result<bool> {
-    if m.ecosystem != Ecosystem::Pypi || m.path.is_empty() {
-        return Ok(false);
-    }
-    let mut st = conn.prepare_cached(
-        "SELECT 1 FROM dependency WHERE module_id = ?1 AND source = 'locked' AND path = ?2",
-    )?;
-    for a in mods.iter().filter(|a| a.ecosystem == m.ecosystem) {
-        let lock = match a.path.as_str() {
-            "" => "uv.lock".to_string(),
-            d if m.path.starts_with(&format!("{d}/")) => format!("{d}/uv.lock"),
-            _ => continue,
-        };
-        if st.exists(params![a.id, lock])? {
-            return Ok(true);
+/// What the modules of one snapshot look up in the others. Each is read
+/// once, for the first module that asks.
+struct Shared<'c> {
+    conn: &'c Connection,
+    snapshot: i64,
+    /// The folders whose Python module has rows of a `uv.lock` in it.
+    uv_locks: OnceCell<HashSet<String>>,
+    /// The normalized names of the Python projects.
+    projects: OnceCell<HashSet<String>>,
+}
+
+impl<'c> Shared<'c> {
+    fn new(conn: &'c Connection, snapshot: i64) -> Self {
+        Shared {
+            conn,
+            snapshot,
+            uv_locks: OnceCell::new(),
+            projects: OnceCell::new(),
         }
     }
-    Ok(false)
+
+    /// The set in `cell`, filled from the one column of `sql` on first use.
+    fn set<'s>(
+        &self,
+        cell: &'s OnceCell<HashSet<String>>,
+        sql: &str,
+        of: fn(String) -> String,
+    ) -> Result<&'s HashSet<String>> {
+        if let Some(s) = cell.get() {
+            return Ok(s);
+        }
+        let mut st = self.conn.prepare_cached(sql)?;
+        let mut all = HashSet::new();
+        for r in st.query_map(params![self.snapshot], |r| r.get(0))? {
+            step(1);
+            all.insert(of(r?));
+        }
+        Ok(cell.get_or_init(|| all))
+    }
+
+    /// Whether a folder above `m` has a `uv.lock`: the lockfile of a
+    /// workspace `m` may be a member of.
+    fn in_uv_workspace(&self, m: &Module) -> Result<bool> {
+        if m.ecosystem != Ecosystem::Pypi || m.path.is_empty() {
+            return Ok(false);
+        }
+        let locks = self.set(
+            &self.uv_locks,
+            "SELECT DISTINCT d.path FROM dependency d JOIN module m ON m.id = d.module_id
+              WHERE d.snapshot_id = ?1 AND m.ecosystem = 'pypi' AND d.source = 'locked'
+                AND d.path = CASE m.path WHEN '' THEN '' ELSE m.path || '/' END || 'uv.lock'",
+            |p| dirname(&p).to_string(),
+        )?;
+        Ok(!locks.is_empty()
+            && ups(dirname(&m.path)).any(|d| {
+                step(1);
+                locks.contains(d)
+            }))
+    }
+
+    /// Whether a Python project of the snapshot has this normalized name.
+    fn has_project(&self, name: &str) -> Result<bool> {
+        let all = self.set(
+            &self.projects,
+            "SELECT name FROM module WHERE snapshot_id = ?1 AND ecosystem = 'pypi'
+                AND name IS NOT NULL",
+            |n| normalize_name(Ecosystem::Pypi, &n),
+        )?;
+        Ok(all.contains(name))
+    }
 }
 
 /// The module's dependency rows by file. `res_via = 'parser'` rows were
@@ -639,7 +691,7 @@ fn file_rows(conn: &Connection, m: &Module) -> Result<BTreeMap<String, FileRows>
 /// build requirements of a Python manifest, which no lockfile records.
 fn covers(
     conn: &Connection,
-    snapshot: i64,
+    shared: &Shared<'_>,
     m: &Module,
     mods: &[Module],
     lock: &str,
@@ -658,7 +710,6 @@ fn covers(
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    let mut local: Option<HashSet<String>> = None;
     for (path, name, raw) in missing {
         // `ProjectReference` rows keep the project's path as their name.
         if !declaring(&path) || (m.ecosystem == Ecosystem::Nuget && is_msbuild_project(&raw)) {
@@ -667,18 +718,7 @@ fn covers(
         if m.ecosystem != Ecosystem::Pypi || !mods.iter().any(|o| o.id != m.id) {
             return Ok(false);
         }
-        if local.is_none() {
-            local = Some(
-                conn.prepare_cached(
-                    "SELECT name FROM module WHERE snapshot_id = ?1 AND ecosystem = 'pypi'
-                        AND name IS NOT NULL",
-                )?
-                .query_map(params![snapshot], |r| r.get::<_, String>(0))?
-                .map(|n| n.map(|n| normalize_name(Ecosystem::Pypi, &n)))
-                .collect::<rusqlite::Result<_>>()?,
-            );
-        }
-        if !local.as_ref().is_some_and(|l| l.contains(&name)) {
+        if !shared.has_project(&name)? {
             return Ok(false);
         }
     }
@@ -694,7 +734,7 @@ fn covers(
 /// file never counts for a manifest.
 fn python_locked(
     conn: &Connection,
-    snapshot: i64,
+    shared: &Shared<'_>,
     m: &Module,
     mods: &[Module],
     files: &BTreeMap<String, FileRows>,
@@ -704,7 +744,7 @@ fn python_locked(
     let mut locked = false;
     for (p, f) in files {
         if is_lockfile(m.ecosystem, p) && f.locked > 0 {
-            locked = locked || covers(conn, snapshot, m, mods, p, manifest)?;
+            locked = locked || covers(conn, shared, m, mods, p, manifest)?;
         }
     }
     // A manifest that computes its requirements may declare packages no row
@@ -724,7 +764,7 @@ fn python_locked(
         } else if let Some(stem) = p.strip_suffix(".in") {
             // The source of a compiled file.
             let txt = format!("{stem}.txt");
-            compiled(&txt) && covers(conn, snapshot, m, mods, &txt, |d| d == p)?
+            compiled(&txt) && covers(conn, shared, m, mods, &txt, |d| d == p)?
         } else {
             false
         };
@@ -743,7 +783,7 @@ fn python_locked(
 /// names one, a computed id included.
 fn nuget_locked(
     conn: &Connection,
-    snapshot: i64,
+    shared: &Shared<'_>,
     m: &Module,
     mods: &[Module],
     files: &BTreeMap<String, FileRows>,
@@ -751,7 +791,7 @@ fn nuget_locked(
 ) -> Result<bool> {
     for (p, f) in files {
         if is_lockfile(m.ecosystem, p) && f.locked > 0 {
-            return covers(conn, snapshot, m, mods, p, |_| true);
+            return covers(conn, shared, m, mods, p, |_| true);
         }
     }
     let config = |p: &str| basename(p) == "packages.config";
@@ -851,6 +891,7 @@ mod tests {
         let paths = [
             "package.json",
             "pnpm-workspace.yaml",
+            ".yarnrc.yml",
             "package-lock.json",
             "npm-shrinkwrap.json",
             "pnpm-lock.yaml",
@@ -989,5 +1030,40 @@ mod tests {
             ["a/requirements/dev.txt"]
         );
         assert!(of(m(Ecosystem::Npm, "b", "b/package.json")).is_empty());
+    }
+
+    /// What the modules look up in the others is read once for all of them.
+    #[test]
+    fn python_modules_do_not_read_each_other() {
+        let steps = |n: usize, locked: bool| {
+            let mut files = vec![(
+                "pyproject.toml".to_string(),
+                "[project]\nname = \"root\"\ndependencies = [\"left\"]\n".to_string(),
+            )];
+            let entry = "[[package]]\nname = \"left\"\nversion = \"1.0.0\"\n";
+            files.extend(locked.then(|| ("uv.lock".to_string(), entry.to_string())));
+            for i in 0..n {
+                let next = (i + 1) % n;
+                let text =
+                    format!("[project]\nname = \"m{i}\"\ndependencies = [\"m{next}\", \"left\"]\n");
+                files.push((format!("a/m{i}/pyproject.toml"), text));
+                files.push((format!("a/m{i}/poetry.lock"), entry.to_string()));
+            }
+            let files = files
+                .iter()
+                .map(|(p, t)| (p.as_str(), t.as_str()))
+                .collect();
+            let conn = super::super::tests::graph(&[("h/a", "refs/heads/main", files)]);
+            let mut found = Unread::default();
+            let steps = crate::work::steps_of(|| {
+                found = unread(&conn, &Query::default(), &Visible::All).unwrap();
+            });
+            println!("{n} {locked}: {steps} {found:?}");
+            steps
+        };
+        for locked in [false, true] {
+            let (one, two) = (steps(100, locked), steps(200, locked));
+            assert!(one > 0 && two < one * 5 / 2, "{locked}: {one}, then {two}");
+        }
     }
 }

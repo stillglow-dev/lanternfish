@@ -27,10 +27,11 @@
 //! **Visibility.** As in [`super::indirect`]: only snapshots the caller
 //! sees are looked up, and only notes the file itself decides count.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::Role;
@@ -390,17 +391,12 @@ pub fn parents(
     let mut about: Vec<(i64, Found)> = Vec::new();
     // Many POMs have the same parent, and many repositories may publish it.
     let mut known: HashMap<String, Parent> = HashMap::new();
-    // The parser notes the line of a `<parent>` that leaves the snapshot.
-    // Its own children repeat the note, at a line of their own file that is
-    // no such row.
+    let mut above = Parents::new(conn, vis);
     let mut rows = conn.prepare_cached(
-        "SELECT DISTINCT d.path, d.name, d.raw_name, d.constraint_raw FROM dependency d
+        "SELECT DISTINCT d.path, d.name, d.raw_name, d.constraint_raw, d.line FROM dependency d
            JOIN module m ON m.id = d.module_id
           WHERE d.snapshot_id = ?1 AND d.ecosystem = 'maven' AND d.scope = 'import'
-            AND m.build_system = 'maven' AND d.res_kind != 'internal-resolved'
-            AND EXISTS (SELECT 1 FROM diagnostic g
-                         WHERE g.snapshot_id = d.snapshot_id AND g.code = 'external-parent'
-                           AND g.path = d.path AND g.line = d.line)",
+            AND m.build_system = 'maven' AND d.res_kind != 'internal-resolved'",
     )?;
     let mut found = scan(conn, queries, vis, declares, |sid, queries| {
         let mut out = BTreeSet::new();
@@ -414,13 +410,22 @@ pub fn parents(
         }
         let text = |r: &rusqlite::Row<'_>, i| r.get::<_, Option<String>>(i);
         for r in rows.query_map(params![sid], |r| {
-            Ok((r.get(0)?, r.get::<_, String>(1)?, text(r, 2)?, text(r, 3)?))
+            Ok((
+                r.get(0)?,
+                r.get::<_, String>(1)?,
+                text(r, 2)?,
+                text(r, 3)?,
+                r.get::<_, Option<i64>>(4)?,
+            ))
         })? {
-            let (path, name, raw, version): (String, _, _, _) = r?;
+            let (path, name, raw, version, line): (String, _, _, _, _) = r?;
+            if !above.leaves(sid, &path, line)? {
+                continue;
+            }
             let seen = match known.get(&name) {
                 Some(k) => *k,
                 None => {
-                    let seen = parent(conn, &name, vis)?;
+                    let seen = above.of(&name)?;
                     known.insert(name.clone(), seen);
                     seen
                 }
@@ -480,80 +485,184 @@ enum Parent {
 /// counts as one that hands down dependencies.
 const MAX_PARENTS: usize = 64;
 
-/// Follow the parent `name`, and those above it, over the snapshots that
-/// `vis` sees. Only their own rows are looked at.
-fn parent(conn: &Connection, name: &str, vis: &Visible) -> Result<Parent> {
-    let mut publishers = conn.prepare_cached(
-        "SELECT s.repo_id, s.ref_name, p.module_id FROM publication p
-           JOIN snapshot s ON s.id = p.snapshot_id
-          WHERE p.ecosystem = 'maven' AND p.name = ?1",
-    )?;
-    let mut declares = conn.prepare_cached(
-        "SELECT EXISTS (SELECT 1 FROM dependency
-                         WHERE module_id = ?1 AND scope NOT IN ('import', 'build-plugin')
-                           AND source != 'locked')
-             OR EXISTS (SELECT 1 FROM module m JOIN diagnostic g
-                            ON g.snapshot_id = m.snapshot_id AND g.path = m.manifest_path
-                         WHERE m.id = ?1 AND g.message = ?2)",
-    )?;
-    // The parent in the same snapshot, or the name of one that is not.
-    let mut above = conn.prepare_cached(
-        "SELECT d.res_kind = 'internal-resolved', d.res_module_id, d.name FROM dependency d
-          WHERE d.module_id = ?1 AND d.scope = 'import'
-            AND (d.res_kind = 'internal-resolved'
-                 OR EXISTS (SELECT 1 FROM diagnostic g
-                             WHERE g.snapshot_id = d.snapshot_id AND g.code = 'external-parent'
-                               AND g.path = d.path AND g.line = d.line))",
-    )?;
-    let mut names = vec![name.to_string()];
-    let mut modules: Vec<i64> = Vec::new();
-    let mut done: (HashSet<String>, HashSet<i64>) = Default::default();
-    loop {
-        crate::work::step(1);
-        if done.0.len() + done.1.len() > MAX_PARENTS {
-            return Ok(Parent::Hands);
+/// What the parsers noted on the POMs of one snapshot.
+#[derive(Default)]
+struct PomNotes {
+    /// The path and line of each `<parent>` that leaves the snapshot. Its own
+    /// children repeat the note, at a line of their own file that is no such
+    /// row.
+    external: HashSet<(String, i64)>,
+    /// Those with an entity that may stand for a declaration.
+    entity: HashSet<String>,
+}
+
+/// One POM above another.
+struct Pom {
+    /// It declares a dependency, or may.
+    hands: bool,
+    /// Its parent, when that is in the same snapshot.
+    modules: Vec<i64>,
+    /// The name of its parent, when it is not.
+    names: Vec<String>,
+}
+
+/// The parents that one question comes across. What the graph has on one, and
+/// the notes of one snapshot, are read once, however many POMs are below: a
+/// step costs the rows of that parent and no others.
+struct Parents<'q> {
+    conn: &'q Connection,
+    vis: &'q Visible,
+    notes: HashMap<i64, PomNotes>,
+    poms: HashMap<i64, Pom>,
+    /// The modules that publish a name in a snapshot `vis` sees.
+    publishers: HashMap<String, Vec<i64>>,
+}
+
+impl<'q> Parents<'q> {
+    fn new(conn: &'q Connection, vis: &'q Visible) -> Self {
+        Parents {
+            conn,
+            vis,
+            notes: HashMap::new(),
+            poms: HashMap::new(),
+            publishers: HashMap::new(),
         }
-        if let Some(m) = modules.pop() {
-            if !done.1.insert(m) {
-                continue;
+    }
+
+    fn notes(&mut self, snapshot: i64) -> Result<&PomNotes> {
+        Ok(match self.notes.entry(snapshot) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                let mut notes = PomNotes::default();
+                let mut st = self.conn.prepare_cached(
+                    "SELECT path, line, code = 'external-parent' FROM diagnostic
+                      WHERE snapshot_id = ?1 AND (code = 'external-parent' OR message = ?2)",
+                )?;
+                let mut rows = st.query(params![snapshot, not_in_full::ENTITY])?;
+                while let Some(r) = rows.next()? {
+                    crate::work::step(1);
+                    match (r.get(2)?, r.get(1)?) {
+                        (true, Some(line)) => {
+                            notes.external.insert((r.get(0)?, line));
+                        }
+                        (true, None) => {}
+                        (false, _) => {
+                            notes.entity.insert(r.get(0)?);
+                        }
+                    }
+                }
+                e.insert(notes)
             }
-            if declares.query_row(params![m, not_in_full::ENTITY], |r| r.get(0))? {
+        })
+    }
+
+    /// Whether the `<parent>` at `line` of `path` is not in its snapshot.
+    fn leaves(&mut self, snapshot: i64, path: &str, line: Option<i64>) -> Result<bool> {
+        let Some(line) = line else { return Ok(false) };
+        let at = (path.to_string(), line);
+        Ok(self.notes(snapshot)?.external.contains(&at))
+    }
+
+    fn pom(&mut self, module: i64) -> Result<&Pom> {
+        if !self.poms.contains_key(&module) {
+            crate::work::step(1);
+            let conn = self.conn;
+            let (snapshot, manifest): (i64, String) = conn
+                .prepare_cached("SELECT snapshot_id, manifest_path FROM module WHERE id = ?1")?
+                .query_row(params![module], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let declares: bool = conn
+                .prepare_cached(
+                    "SELECT EXISTS (SELECT 1 FROM dependency
+                                     WHERE module_id = ?1
+                                       AND scope NOT IN ('import', 'build-plugin')
+                                       AND source != 'locked')",
+                )?
+                .query_row(params![module], |r| r.get(0))?;
+            let mut pom = Pom {
+                hands: declares || self.notes(snapshot)?.entity.contains(&manifest),
+                modules: Vec::new(),
+                names: Vec::new(),
+            };
+            let mut st = conn.prepare_cached(
+                "SELECT res_kind = 'internal-resolved', res_module_id, name, path, line
+                   FROM dependency WHERE module_id = ?1 AND scope = 'import'",
+            )?;
+            let mut rows = st.query(params![module])?;
+            while let Some(r) = rows.next()? {
+                crate::work::step(1);
+                let internal: bool = r.get(0)?;
+                if !internal && !self.leaves(snapshot, &r.get::<_, String>(3)?, r.get(4)?)? {
+                    continue;
+                }
+                match r.get(1)? {
+                    Some(m) if internal => pom.modules.push(m),
+                    _ => pom.names.push(r.get(2)?),
+                }
+            }
+            self.poms.insert(module, pom);
+        }
+        self.poms.get(&module).context("a POM that was just read")
+    }
+
+    /// The modules that publish `name`, of those the caller sees.
+    fn publishers(&mut self, name: &str) -> Result<&[i64]> {
+        if !self.publishers.contains_key(name) {
+            let mut st = self.conn.prepare_cached(
+                "SELECT s.repo_id, s.ref_name, p.module_id FROM publication p
+                   JOIN snapshot s ON s.id = p.snapshot_id
+                  WHERE p.ecosystem = 'maven' AND p.name = ?1",
+            )?;
+            let mut seen = Vec::new();
+            let mut rows = st.query(params![name])?;
+            while let Some(r) = rows.next()? {
+                crate::work::step(1);
+                let (repo, rf): (String, String) = (r.get(0)?, r.get(1)?);
+                if self.vis.sees_ref(&repo, &rf) {
+                    seen.push(r.get(2)?);
+                }
+            }
+            self.publishers.insert(name.to_string(), seen);
+        }
+        Ok(self.publishers.get(name).map_or(&[], Vec::as_slice))
+    }
+
+    /// Follow the parent `name`, and those above it, over the snapshots that
+    /// the caller sees: at most [`MAX_PARENTS`], none of them read again.
+    fn of(&mut self, name: &str) -> Result<Parent> {
+        let mut names = vec![name.to_string()];
+        let mut modules: Vec<i64> = Vec::new();
+        let mut done: (HashSet<String>, HashSet<i64>) = Default::default();
+        loop {
+            if done.0.len() + done.1.len() > MAX_PARENTS {
                 return Ok(Parent::Hands);
             }
-            let rows = above.query_map(params![m], |r| {
-                Ok((r.get::<_, bool>(0)?, r.get(1)?, r.get::<_, String>(2)?))
-            })?;
-            for r in rows {
-                match r? {
-                    (true, Some(m), _) => modules.push(m),
-                    (_, _, name) => names.push(name),
+            if let Some(m) = modules.pop() {
+                if !done.1.insert(m) {
+                    continue;
                 }
-            }
-            continue;
-        }
-        let Some(name) = names.pop() else {
-            return Ok(Parent::Plain);
-        };
-        if done.0.contains(&name) {
-            continue;
-        }
-        let mut seen = false;
-        let mut at = publishers.query(params![name])?;
-        while let Some(p) = at.next()? {
-            crate::work::step(1);
-            let (repo, rf): (String, String) = (p.get(0)?, p.get(1)?);
-            if vis.sees_ref(&repo, &rf) {
-                seen = true;
-                // One more than are followed.
-                if modules.len() <= MAX_PARENTS {
-                    modules.push(p.get(2)?);
+                let pom = self.pom(m)?;
+                if pom.hands {
+                    return Ok(Parent::Hands);
                 }
+                modules.extend(&pom.modules);
+                names.extend(pom.names.iter().cloned());
+                continue;
             }
+            let Some(name) = names.pop() else {
+                return Ok(Parent::Plain);
+            };
+            if done.0.contains(&name) {
+                continue;
+            }
+            let from = self.publishers(&name)?;
+            if from.is_empty() {
+                return Ok(Parent::Unseen);
+            }
+            // One more than are followed.
+            let room = (MAX_PARENTS + 1).saturating_sub(modules.len());
+            modules.extend(from.iter().take(room));
+            done.0.insert(name);
         }
-        if !seen {
-            return Ok(Parent::Unseen);
-        }
-        done.0.insert(name);
     }
 }
 
@@ -723,7 +832,9 @@ fn scan(
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::{Spec, graph};
     use super::*;
+    use crate::work::steps_of;
 
     #[test]
     fn a_lockfile_declares_nothing() {
@@ -1081,6 +1192,44 @@ mod tests {
             ("svc/pyproject.toml", Pypi, "requirements.txt", true),
             ("svc/pyproject.toml", Pypi, "pyproject.toml", false),
             ("pyproject.toml", Pypi, "requirements.txt", true),
+            // Too much: another module's own file, whatever the folder.
+            ("svc/package.json", Npm, "other/pnpm-workspace.yaml", false),
+            ("svc/package.json", Npm, "svc/a/pnpm-workspace.yaml", false),
+            ("svc2/package.json", Npm, "svc/pnpm-workspace.yaml", false),
+            ("svc", Npm, "package.json", false),
+            ("svc", Npm, "svc2/package.json", false),
+            ("pom.xml", Maven, "svc/pom.xml", false),
+            ("a/build.gradle", Maven, "b/build.gradle", false),
+            ("a/build.gradle", Maven, "test/x/deps.gradle", false),
+            ("a/build.gradle", Maven, "examples/x/deps.gradle", false),
+            ("a/build.gradle", Maven, "a/build.gradle.kts", false),
+            ("Cargo.toml", Cargo, "svc/Cargo.toml", false),
+            ("a/Cargo.toml", Cargo, "b/Cargo.toml", false),
+            ("a/go.mod", Go, "go.mod", false),
+            ("a/go.mod", Go, "b/go.work", false),
+            ("src/App.csproj", Nuget, "App.csproj", false),
+            ("src/App.csproj", Nuget, "examples/Shared.props", false),
+            ("svc/pyproject.toml", Pypi, "setup.py", false),
+            ("svc/pyproject.toml", Pypi, "other/setup.cfg", false),
+            ("svc/pyproject.toml", Pypi, "tests/requirements.txt", false),
+            // Too little: what the build of the module can read.
+            ("svc/pom.xml", Maven, "svc/pom.xml", true),
+            ("a/b/pom.xml", Maven, "a/pom.xml", true),
+            ("a/build.gradle", Maven, "gradle/deps.gradle", true),
+            ("a/build.gradle", Maven, "buildSrc/build.gradle", false),
+            (
+                "a/build.gradle",
+                Maven,
+                "buildSrc/src/main/groovy/c.gradle",
+                true,
+            ),
+            ("a/b/Cargo.toml", Cargo, "a/Cargo.toml", true),
+            ("a/b/go.mod", Go, "a/go.work", true),
+            ("a/b", Npm, "a/b/package.json", true),
+            ("a/b/package.json", Npm, "a/pnpm-workspace.yaml", true),
+            ("svc/pyproject.toml", Pypi, "svc/setup.cfg", true),
+            ("svc/pyproject.toml", Pypi, "svc/requirements/dev.txt", true),
+            ("svc/pyproject.toml", Pypi, "libs/requirements.txt", true),
         ] {
             assert_eq!(bears_on(module, e, path), want, "{module} {path}");
         }
@@ -1095,57 +1244,12 @@ mod tests {
                 "<project><groupId>g</groupId><artifactId>p</artifactId><version>1</version>{body}</project>"
             );
             let child = "<project><parent><groupId>g</groupId><artifactId>p</artifactId><version>1</version></parent><artifactId>c</artifactId></project>";
-            let limits = crate::parser::Limits::DEFAULT;
-            let mut corpus = crate::Corpus::default();
-            for (repo, text) in [("h/child", child), ("h/parent", &parent)] {
-                let snapshot = crate::model::SnapshotId {
-                    repo_id: repo.into(),
-                    ref_name: "refs/heads/main".into(),
-                    commit: "c".repeat(40),
-                };
-                let files = [crate::parser::SourceFile {
-                    path: "pom.xml".into(),
-                    blob_oid: "a".repeat(40),
-                    bytes: text.as_bytes().to_vec(),
-                    kind: crate::parser::FileKind::Manifest,
-                }];
-                let output = crate::parser::EcosystemParser::parse(
-                    &crate::jvm::JvmParser,
-                    &crate::parser::ParseInput {
-                        snapshot: &snapshot,
-                        files: &files,
-                        gitlinks: &[],
-                        symlinks: &[],
-                        superproject_url: "",
-                        limits: &limits,
-                    },
-                );
-                corpus.repos.push(crate::RepoMeta {
-                    repo_id: repo.into(),
-                    clone_url: format!("https://{repo}.git"),
-                    ref_commits: vec![snapshot.commit.clone()],
-                    ref_names: vec![snapshot.ref_name.clone()],
-                    default_branch: snapshot.ref_name.clone(),
-                    history: Default::default(),
-                });
-                corpus.snapshots.push(crate::SnapshotResult {
-                    facts: crate::facts::FactsInput::from_files(&snapshot, &files, &limits),
-                    snapshot,
-                    files_read: Default::default(),
-                    bytes_read: 0,
-                    output,
-                });
-            }
-            let resolved = crate::resolve::resolve(&mut corpus);
-            let mut conn = Connection::open_in_memory().unwrap();
-            crate::store::write_conn(&mut conn, &corpus, &resolved, &[("tier", "test".into())])
-                .unwrap();
-            let q = Query {
-                ecosystem: None,
-                refs: None,
-                module: None,
-                include_nonprimary: false,
-            };
+            let main = "refs/heads/main";
+            let conn = graph(&[
+                ("h/child", main, vec![("pom.xml", child)]),
+                ("h/parent", main, vec![("pom.xml", parent.as_str())]),
+            ]);
+            let q = Query::default();
             let (unseen, inherited) = parents(&conn, &[q], &Visible::All).unwrap();
             (unseen.files.len(), inherited.files.len())
         };
@@ -1153,5 +1257,106 @@ mod tests {
         assert_eq!(kind("<modules><module>gone</module></modules>"), (0, 0));
         assert_eq!(kind("<description>&x;</description>"), (0, 0));
         assert_eq!(kind("<dependencies>&x;</dependencies>"), (0, 1));
+    }
+
+    /// `name`, with a parent that is no file of its own snapshot.
+    fn pom(name: &str, parent: Option<&str>) -> String {
+        let id = |n: &str| {
+            format!("<groupId>g</groupId><artifactId>{n}</artifactId><version>1</version>")
+        };
+        let own = match parent {
+            Some(p) => format!(
+                "<parent>{}<relativePath/></parent><artifactId>{name}</artifactId>",
+                id(p)
+            ),
+            None => id(name),
+        };
+        format!("<project>{own}<packaging>pom</packaging></project>")
+    }
+
+    /// The POMs with a parent that is not seen, and those with one that hands
+    /// something down, by name.
+    fn found(conn: &Connection, vis: &Visible) -> (Vec<String>, Vec<String>) {
+        let (unseen, inherited) = parents(conn, &[Query::default()], vis).unwrap();
+        let of = |u: UnreadManifests| {
+            let name = |(repo, rf, path)| format!("{repo}@{rf}:{path}");
+            u.files.into_keys().map(name).collect()
+        };
+        (of(unseen), of(inherited))
+    }
+
+    /// The graph is read for each parent once per question, whoever is below
+    /// it: the work grows with the POMs, not with the POMs times the length
+    /// of their chains.
+    #[test]
+    fn a_question_reads_each_parent_once() {
+        /// `(name, parent)` of `n` POMs; the last kind is half of each.
+        fn layout(kind: &str, n: usize) -> Vec<(String, Option<String>)> {
+            let chain = |i: usize| {
+                let up = (i % 60 + 1 < 60 && i + 1 < n).then(|| format!("m{}", i + 1));
+                (format!("m{i}"), up)
+            };
+            let star = |i: usize| (format!("m{i}"), (i + 1 < n).then(|| format!("m{}", n - 1)));
+            match kind {
+                "chains" => (0..n).map(chain).collect(),
+                "star" => (0..n).map(star).collect(),
+                _ => (0..n / 2).map(chain).chain((n / 2..n).map(star)).collect(),
+            }
+        }
+        for kind in ["chains", "star", "mix"] {
+            let steps = |n: usize| {
+                let poms: Vec<(String, String)> = layout(kind, n)
+                    .iter()
+                    .map(|(name, up)| (format!("{name}/pom.xml"), pom(name, up.as_deref())))
+                    .collect();
+                let of = |repo: usize| {
+                    let mine = poms.iter().skip(repo).step_by(2);
+                    mine.map(|(p, t)| (p.as_str(), t.as_str())).collect()
+                };
+                let main = "refs/heads/main";
+                let conn = graph(&[("h/a", main, of(0)), ("h/b", main, of(1))]);
+                steps_of(|| {
+                    parents(&conn, &[Query::default()], &Visible::All).unwrap();
+                })
+            };
+            let (few, many) = (steps(120), steps(480));
+            assert!(many <= 480 * 6, "{kind}: {many} steps for 480 POMs");
+            assert!(many <= few * 5, "{kind}: {few} steps, then {many}");
+        }
+    }
+
+    /// A parent that only a ref has which the caller does not see is one that
+    /// is nowhere, also when the caller sees another ref of its repository.
+    #[test]
+    fn a_parent_on_a_hidden_ref_is_not_seen() {
+        const HANDS: &str = "<dependencies><dependency><groupId>g</groupId><artifactId>x</artifactId><version>1</version></dependency></dependencies></project>";
+        let (main, dev) = ("refs/heads/main", "refs/heads/dev");
+        let child = pom("c", Some("p"));
+        let other = pom("other", None);
+        for (up, all) in [
+            (pom("p", None), (0, 0)),
+            (pom("p", None).replace("</project>", HANDS), (0, 1)),
+            (pom("p", Some("gone")), (2, 0)),
+        ] {
+            let spec = |with: bool| -> Vec<Spec<'_>> {
+                let mut spec = vec![
+                    ("h/child", main, vec![("pom.xml", child.as_str())]),
+                    ("h/up", main, vec![("pom.xml", other.as_str())]),
+                ];
+                spec.extend(with.then(|| ("h/up", dev, vec![("pom.xml", up.as_str())])));
+                spec
+            };
+            let with = graph(&spec(true));
+            let (unseen, inherited) = found(&with, &Visible::All);
+            assert_eq!((unseen.len(), inherited.len()), all, "{up}");
+            // Without the ref: the parent is not seen, and the answer and the
+            // steps are those of a graph that has no such ref.
+            let refs = [("h/child", main), ("h/up", main)];
+            let refs = refs.map(|(r, n)| (r.to_string(), n.to_string()));
+            let vis = Visible::Refs(refs.into_iter().collect());
+            let seen = found(&with, &vis);
+            assert_eq!(seen.0, ["h/child@refs/heads/main:pom.xml"], "{up}");
+            assert_eq!(seen, found(&graph(&spec(false)), &vis), "{up}");
+        }
     }
 }

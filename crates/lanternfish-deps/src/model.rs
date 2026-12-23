@@ -848,7 +848,10 @@ pub mod not_in_full {
     /// A section that is not read, or is written in a way that is not.
     pub const SECTION: &str =
         "not read in full: it declares dependencies in a place that is not read";
-    /// npm, yarn, pnpm: overrides and package extensions.
+    /// npm, yarn, pnpm: `catalog:` for a package that no catalog here has.
+    pub const CATALOG: &str = "not read in full: it names a catalog entry that is not here";
+    /// npm, yarn, pnpm: an override that puts another package in the place of
+    /// one.
     pub const ELSEWHERE: &str = "not read in full: it gives a package of others another dependency";
     /// A lockfile that records a workspace member the tree does not have.
     pub const LOCKED_MEMBER: &str =

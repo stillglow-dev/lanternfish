@@ -59,7 +59,7 @@
 //! does not publish. A versionless `PackageReference` takes its version from the
 //! central `PackageVersion` (`source = central-package`).
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use crate::members::{Members, Workspace};
 use crate::model::{
@@ -669,7 +669,7 @@ fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
     // Phase 1: read each module's manifests, create modules and publications.
     let mut dir_modules: HashMap<String, PyModuleInfo> = HashMap::new();
     let mut pending: Vec<(PyModuleInfo, Vec<FileDeps<'_>>)> = Vec::new();
-    let mut uv: Vec<(&SourceFile, u32, Workspace<'_>)> = Vec::new();
+    let mut found: Vec<(&SourceFile, u32, Workspace<'_>)> = Vec::new();
     for (dir, d) in &drafts {
         let mut names: Vec<NameFact<'_>> = Vec::new();
         let mut decls: Vec<FileDeps<'_>> = Vec::new();
@@ -677,7 +677,7 @@ fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
         if let Some(f) = d.pyproject {
             if let Some(text) = text_of(f, out) {
                 fixed = Fixed::of(text, out.limits.max_nesting);
-                uv.extend(uv_workspace(f, text, out.limits));
+                found.extend(python_workspaces(f, text, out.limits));
                 let (project, poetry) = {
                     let setup = setup_declares(text, d, out.limits);
                     parse_pyproject(f, text, setup, &read, out)
@@ -769,7 +769,7 @@ fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
         pending.push((info, decls));
     }
 
-    note_uv_members(uv, files, symlinks, out);
+    note_python_members(found, files, symlinks, out);
 
     // Phase 2: declared dependencies (path deps resolve against phase 1).
     for (info, decls) in &pending {
@@ -888,16 +888,14 @@ fn setup_declares(pyproject: &str, d: &PyDraft<'_>, limits: &Limits) -> bool {
     })
 }
 
-/// The uv workspace that the pyproject.toml `f` is the root of, and the line
-/// of its members.
-fn uv_workspace<'f>(
+/// The uv and Rye workspaces that the pyproject.toml `f` is the root of, and
+/// the line of their members.
+fn python_workspaces<'f>(
     f: &'f SourceFile,
     text: &str,
     limits: &Limits,
-) -> Option<(&'f SourceFile, u32, Workspace<'f>)> {
+) -> Vec<(&'f SourceFile, u32, Workspace<'f>)> {
     let (root, _) = toml_lite::parse(text, limits.max_nesting);
-    let table = root.path(&["tool", "uv", "workspace"])?;
-    let members = table.get("members")?;
     let list = |v: Option<&toml_lite::Value>| -> Vec<String> {
         let items = v.and_then(|v| v.as_arr()).into_iter().flatten();
         items
@@ -905,19 +903,24 @@ fn uv_workspace<'f>(
             .map(str::to_string)
             .collect()
     };
-    let mut entries = list(Some(members));
-    entries.extend(list(table.get("exclude")).iter().map(|e| format!("!{e}")));
-    let workspace = Workspace {
-        dir: dirname(&f.path),
-        members: Members::new(entries.iter().map(String::as_str), false),
-        exclude: HashSet::new(),
+    let of = |tool: &str| {
+        let table = root.path(&["tool", tool, "workspace"])?;
+        let members = table.get("members")?;
+        let mut entries = list(Some(members));
+        entries.extend(list(table.get("exclude")).iter().map(|e| format!("!{e}")));
+        let workspace = Workspace {
+            dir: dirname(&f.path),
+            members: Members::new(entries.iter().map(String::as_str), false),
+            exclude: HashSet::new(),
+        };
+        Some((f, members.line(), workspace))
     };
-    Some((f, members.line(), workspace))
+    ["uv", "rye"].into_iter().filter_map(of).collect()
 }
 
-/// Note the uv workspaces with a member that has no pyproject.toml here: not
+/// Note the workspaces with a member that has no pyproject.toml here: not
 /// in the tree, or a symbolic link.
-fn note_uv_members(
+fn note_python_members(
     found: Vec<(&SourceFile, u32, Workspace<'_>)>,
     files: &[&SourceFile],
     symlinks: &[String],
@@ -2167,11 +2170,14 @@ fn parse_setup_cfg(f: &SourceFile, text: &str, read: &HashSet<&str>, out: &mut O
                         facts.version = Some(v.clone());
                     }
                 }
-                ("options", "install_requires") => {
+                // `[metadata]` is that of pbr.
+                ("options", "install_requires") | ("metadata", "requires_dist") => {
                     add(out, v, *line, Scope::Compile, &mut facts.deps)
                 }
                 ("options", "tests_require") => add(out, v, *line, Scope::Test, &mut facts.deps),
-                ("options", "setup_requires") => add(out, v, *line, Scope::Build, &mut facts.deps),
+                ("options", "setup_requires") | ("metadata", "setup_requires_dist") => {
+                    add(out, v, *line, Scope::Build, &mut facts.deps)
+                }
                 // `[extras]` is that of pbr.
                 ("options.extras_require" | "extras", _) => {
                     add(out, v, *line, Scope::Optional, &mut facts.deps)
@@ -2935,6 +2941,53 @@ struct Removal {
     conds: Vec<String>,
 }
 
+/// Most values that are kept for one name of a project. With more, any name
+/// can be the one.
+const MAX_NAMES: usize = 8;
+
+/// The values that `PackageId` or `AssemblyName` can have: one that a
+/// condition may set does not replace the ones before it.
+#[derive(Debug, Default)]
+struct Values {
+    /// As they are evaluated; empty for the default.
+    all: Vec<String>,
+    /// One of them is set for certain, so the default is only one of `all`.
+    sure: bool,
+}
+
+impl Values {
+    fn with_default(&self) -> impl Iterator<Item = &str> {
+        let default = (!self.sure).then_some("");
+        self.all.iter().map(String::as_str).chain(default)
+    }
+
+    /// One more assignment, which may have any of `values`.
+    fn assign(&mut self, values: Vec<String>, certain: bool) {
+        if certain {
+            self.all.clear();
+            self.sure = true;
+        }
+        for v in values {
+            if self.all.len() <= MAX_NAMES && !self.all.contains(&v) {
+                self.all.push(v);
+            }
+        }
+    }
+}
+
+/// `v` with [`computed_name::ANY`] for what was not evaluated.
+fn known_of(v: &str) -> String {
+    let known = || {
+        let (start, rest) = v.split_once("$(")?;
+        let (_, end) = rest.rsplit_once(')')?;
+        Some(format!("{start}{}{end}", computed_name::ANY))
+    };
+    match v.contains("$(") {
+        true => known().unwrap_or_else(|| computed_name::ANY.into()),
+        false => v.into(),
+    }
+}
+
 /// A project's evaluation state.
 #[derive(Debug, Default)]
 struct Eval<'f> {
@@ -2954,6 +3007,8 @@ struct Eval<'f> {
     visited: HashSet<String>,
     /// `PrunePackageReference` ids (lowercased; `*` when not literal).
     prune_items: Vec<String>,
+    package_id: Values,
+    assembly_name: Values,
 }
 
 /// Substitute `$(Name)` from `props`. Property functions (`$([...]::...)`,
@@ -3387,6 +3442,7 @@ impl<'f> Eval<'f> {
                                     .chain(p.attr("condition")),
                             )
                         };
+                        self.name_value(&p.name, p.text.trim(), decided);
                         if p_cond && self.props.contains_key(&p.name) {
                             // the `default-if-unset` idiom: the value stays
                             // for substitution, but unless the condition is
@@ -3490,6 +3546,47 @@ impl<'f> Eval<'f> {
                 _ => {}
             }
         }
+    }
+
+    /// Keep what the property `name` can be, when it is one that names the
+    /// package. `certain` is whether its condition holds, if that is known.
+    fn name_value(&mut self, name: &str, raw: &str, certain: Option<bool>) {
+        let package = name == "packageid";
+        if (!package && name != "assemblyname") || certain == Some(false) {
+            return;
+        }
+        let values = if package && raw.eq_ignore_ascii_case("$(assemblyname)") {
+            // Not set yet, it is empty here: the package then has the
+            // assembly name of the end, as with no `PackageId`.
+            self.assembly_name.with_default().map(Into::into).collect()
+        } else {
+            vec![interp(raw, &self.props).0.trim().to_string()]
+        };
+        let of = match package {
+            true => &mut self.package_id,
+            false => &mut self.assembly_name,
+        };
+        of.assign(values, certain == Some(true));
+    }
+
+    /// The names that the package of the project `stem` can have.
+    fn package_names(&self, stem: &str) -> BTreeSet<String> {
+        let assembly = || {
+            let all = self.assembly_name.with_default();
+            all.map(|v| known_of(if v.is_empty() { stem } else { v }))
+        };
+        let mut out = BTreeSet::new();
+        for v in self.package_id.with_default() {
+            if v.is_empty() {
+                out.extend(assembly());
+            } else {
+                out.insert(known_of(v));
+            }
+        }
+        if out.len() > MAX_NAMES {
+            return BTreeSet::from([computed_name::ANY.to_string()]);
+        }
+        out
     }
 
     /// Keep the project SDK `raw` (`Name` or `Name/1.0.0`) when it is a
@@ -3913,11 +4010,23 @@ fn eval_project<'f>(cx: &NetCx<'f>, f: &'f SourceFile, out: &mut Out<'_>) -> Pro
         && flag("ispackable").as_deref() != Some("true");
     let may_pack = !not_packable && !app && flag("istestproject").as_deref() != Some("true");
     let odd_stem = is_test_stem(stem) || is_bench_stem(stem);
+    let given = ev.prop("packageid").is_some();
+    let mut names = ev.package_names(stem);
+    let settled = names.len() == 1 && names.contains(&id);
+    // `$(AssemblyName)` that is settled is an id like another. For a test it
+    // is only noted: such a line is most often for all projects of a folder.
+    let explicit_id = explicit_id || (given && settled && !odd_stem);
     let packable = may_pack && (!odd_stem || explicit_id);
-    let named = !odd_stem || ev.prop("packageid").is_some();
-    if may_pack && named && classify_role(&f.path) == ModuleRole::Primary {
-        if let Some(name) = computed_id(&ev) {
-            let msg = computed_name::note(&name);
+    let named = !odd_stem || given;
+    if may_pack && named && !(settled && packable) && classify_role(&f.path) == ModuleRole::Primary
+    {
+        // The graph has the first value where a condition that holds gives
+        // another one: that row is of a name that it does not have.
+        if !names.iter().any(|n| n.contains(computed_name::ANY)) {
+            names.insert(id.clone());
+        }
+        for name in &names {
+            let msg = computed_name::note(name);
             out.info(f.at(None), DiagCode::UnevaluatedExpression, msg);
         }
     }
@@ -3996,23 +4105,6 @@ fn eval_project<'f>(cx: &NetCx<'f>, f: &'f SourceFile, out: &mut Out<'_>) -> Pro
         pack,
         dev,
     }
-}
-
-/// The package id of a project as far as it is known, when a property that
-/// gives it was not evaluated or may have another value; `None` when the id
-/// is settled.
-fn computed_id(ev: &Eval<'_>) -> Option<String> {
-    let p = ev.prop("packageid").or_else(|| ev.prop("assemblyname"))?;
-    if p.uncertain {
-        return Some(computed_name::ANY.into());
-    }
-    let known = || {
-        let (start, rest) = p.value.split_once("$(")?;
-        let (_, end) = rest.rsplit_once(')')?;
-        Some(format!("{start}{}{end}", computed_name::ANY))
-    };
-    p.unresolved
-        .then(|| known().unwrap_or_else(|| computed_name::ANY.into()))
 }
 
 /// Whether the property's declaring element text had a `$(` (inferred id).
@@ -6314,6 +6406,173 @@ fast =
             println!("{k}: {one} {two}");
             assert!(one > 0 && two < one * 5 / 2, "{k}: {one} {two}");
         }
+    }
+
+    /// A member that is not here has declarations that no row shows.
+    #[test]
+    fn a_missing_member_of_a_python_workspace_is_noted() {
+        for tool in ["uv", "rye"] {
+            let noted = |members: &str| {
+                let text = format!("[tool.{tool}.workspace]\nmembers = [{members}]\n");
+                let member = "[project]\nname = \"b\"\n";
+                let out = run(&[
+                    file("pyproject.toml", &text),
+                    file("b/pyproject.toml", member),
+                ]);
+                let mut notes = out.diagnostics.into_iter();
+                notes.any(|d| d.message == not_in_full::MEMBER && d.provenance.line == Some(2))
+            };
+            assert!(noted("\"b\", \"gone\""), "{tool}");
+            assert!(!noted("\"b\""), "{tool}");
+            assert!(!noted("\"*\""), "{tool}");
+        }
+    }
+
+    #[test]
+    fn the_requirements_of_a_setup_cfg_for_pbr_are_read() {
+        let text = "[metadata]\nname = n\nrequires-dist =\n    a>=1.0\n    b (>=2.0)\nsetup_requires_dist = c\n";
+        let want = ["a compile 4", "b compile 5", "c build 6"].map(String::from);
+        assert_eq!(told("setup.cfg", text), (want.to_vec(), vec![]));
+    }
+
+    /// The names in the notes on a project, and the package it publishes.
+    fn net_names(files: &[(&str, &str)]) -> (Vec<String>, Vec<String>) {
+        let files: Vec<SourceFile> = files.iter().map(|(p, t)| file(p, t)).collect();
+        let out = run(&files);
+        let mut notes: Vec<String> = out
+            .diagnostics
+            .iter()
+            .filter_map(|d| d.message.strip_prefix(computed_name::PREFIX))
+            .map(Into::into)
+            .collect();
+        notes.sort();
+        (notes, pubs(&out))
+    }
+
+    /// `PackageId=$(AssemblyName)` is what the file and its imports say.
+    #[test]
+    fn a_package_named_after_its_assembly_is_known() {
+        let project = |p: &str| format!("<Project><PropertyGroup>{p}</PropertyGroup></Project>");
+        const SAME: &str = "<PackageId>$(AssemblyName)</PackageId>";
+        const DEFAULT: &str =
+            "<PackageId Condition=\"'$(PackageId)' == ''\">$(AssemblyName)</PackageId>";
+        for (before, body, notes, id) in [
+            // The name of the project, before and after it is set.
+            ("", SAME.to_string(), vec![], "app"),
+            ("", DEFAULT.into(), vec![], "app"),
+            (
+                "",
+                format!("<AssemblyName>Left</AssemblyName>{SAME}"),
+                vec![],
+                "left",
+            ),
+            (
+                "",
+                format!("{SAME}<AssemblyName>Left</AssemblyName>"),
+                vec![],
+                "left",
+            ),
+            (
+                "",
+                format!("<AssemblyName>Left</AssemblyName>{DEFAULT}"),
+                vec![],
+                "left",
+            ),
+            ("", "<PackageId></PackageId>".into(), vec![], "app"),
+            (
+                "",
+                "<PackageId>$(assemblyname)</PackageId>".into(),
+                vec![],
+                "app",
+            ),
+            // From an import.
+            (SAME, String::new(), vec![], "app"),
+            (
+                SAME,
+                "<AssemblyName>Left</AssemblyName>".into(),
+                vec![],
+                "left",
+            ),
+            (
+                "<AssemblyName>Left</AssemblyName>",
+                SAME.into(),
+                vec![],
+                "left",
+            ),
+            (SAME, "<PackageId>Right</PackageId>".into(), vec![], "right"),
+            // Only a part is known, or one of two.
+            (
+                "",
+                format!("<AssemblyName>Org.$(X).Lib</AssemblyName>{SAME}"),
+                vec!["Org.*.Lib"],
+                "app",
+            ),
+            (
+                "",
+                format!("<AssemblyName>$(X)</AssemblyName>{SAME}"),
+                vec!["*"],
+                "app",
+            ),
+            (
+                "",
+                format!("<AssemblyName Condition=\"'$(Y)' == '1'\">Left</AssemblyName>{SAME}"),
+                vec!["App", "Left"],
+                "left",
+            ),
+            (
+                "",
+                format!("<PackageId>Right</PackageId>{DEFAULT}"),
+                vec!["App", "Right"],
+                "right",
+            ),
+            (
+                "",
+                "<PackageId>A</PackageId><PackageId Condition=\"'$(Y)' == '1'\">B</PackageId>"
+                    .into(),
+                vec!["A", "B"],
+                "a",
+            ),
+            (
+                "",
+                "<PackageId>Org.$(AssemblyName)</PackageId>".into(),
+                vec!["Org.*"],
+                "app",
+            ),
+        ] {
+            let (props, app) = (project(before), project(&body));
+            let mut files = vec![("App.csproj", app.as_str())];
+            if !before.is_empty() {
+                files.push(("Directory.Build.props", props.as_str()));
+            }
+            let (got, published) = net_names(&files);
+            assert_eq!(got, notes, "{before} {body}");
+            assert_eq!(published, [format!("nuget:{id}")], "{before} {body}");
+        }
+        // The graph has the value that a true condition replaces.
+        let two =
+            "<X>1</X><PackageId>A</PackageId><PackageId Condition=\"'$(X)' == '1'\">B</PackageId>";
+        assert_eq!(net_names(&[("App.csproj", &project(two))]).0, ["A", "B"]);
+        // Too many to tell.
+        let many: String = (0..20)
+            .map(|i| format!("<PackageId Condition=\"'$(Y)' == '{i}'\">P{i}</PackageId>"))
+            .collect();
+        assert_eq!(net_names(&[("App.csproj", &project(&many))]).0, ["*"]);
+    }
+
+    /// Beside packages with a literal id, a project is one by its id too, and
+    /// a test that may be one is noted by its name.
+    #[test]
+    fn a_package_named_after_its_assembly_is_published_like_another() {
+        let props = "<Project><PropertyGroup><PackageId>$(AssemblyName)</PackageId></PropertyGroup></Project>";
+        let lib = "<Project><PropertyGroup><PackageId>My.Lib</PackageId><Description>d</Description></PropertyGroup></Project>";
+        let (notes, published) = net_names(&[
+            ("Directory.Build.props", props),
+            ("lib/Lib.csproj", lib),
+            ("other/Other.csproj", "<Project/>"),
+            ("t/Lib.Tests.csproj", "<Project/>"),
+        ]);
+        assert_eq!(notes, ["Lib.Tests"]);
+        assert_eq!(published, ["nuget:my.lib", "nuget:other"]);
     }
 
     #[test]

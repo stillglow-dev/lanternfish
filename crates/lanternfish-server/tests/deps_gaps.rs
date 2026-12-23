@@ -62,6 +62,7 @@ const MORE: (&str, &str) = (
 const LEFT: &str = "maven:org.ex:left";
 const NET: &str = "nuget:left";
 const PROJITEMS: &str = r#"<Project><ItemGroup><PackageReference Include="Left" Version="1.0.0" /></ItemGroup></Project>"#;
+const ALIASED: &str = r#"{"name": "app", "dependencies": {"other": "catalog:"}}"#;
 const CARGO_A: &str =
     "[package]\nname = \"a\"\nversion = \"0.1.0\"\n\n[dependencies]\nleft = \"1\"\n";
 
@@ -1183,6 +1184,100 @@ const CASES: &[(&str, &str, Files, Want)] = &[
         ],
         Healthy,
     ),
+    (
+        "m/rye",
+        "pypi:left",
+        &[(
+            "pyproject.toml",
+            "[project]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = []\n\n[tool.rye.workspace]\nmembers = [\"b\"]\n",
+        )],
+        Not("pyproject.toml"),
+    ),
+    // --- A package under another name, or in a place of its own.
+    (
+        "n/pnpm-catalog",
+        "npm:left",
+        &[
+            ("package.json", ALIASED),
+            ("pnpm-workspace.yaml", "catalog:\n  other: npm:left@1.0.0\n"),
+        ],
+        Row,
+    ),
+    (
+        "n/yarn-catalog",
+        "npm:left",
+        &[
+            ("package.json", ALIASED),
+            (".yarnrc.yml", "catalog:\n  other: npm:left@1.0.0\n"),
+        ],
+        Row,
+    ),
+    (
+        "n/bun-catalog",
+        "npm:left",
+        &[(
+            "package.json",
+            r#"{"name": "app", "workspaces": {"packages": [], "catalog": {"other": "npm:left@1.0.0"}}, "dependencies": {"other": "catalog:"}}"#,
+        )],
+        Row,
+    ),
+    (
+        "n/no-catalog",
+        "npm:left",
+        &[("package.json", ALIASED)],
+        Not("package.json"),
+    ),
+    (
+        "n/catalog-override",
+        "npm:left",
+        &[
+            ("package.json", r#"{"name": "app"}"#),
+            (
+                "pnpm-workspace.yaml",
+                "catalog:\n  other: npm:left@1.0.0\noverrides:\n  other: 'catalog:'\n",
+            ),
+        ],
+        Not("pnpm-workspace.yaml"),
+    ),
+    (
+        "n/extension",
+        "npm:left",
+        &[
+            ("package.json", r#"{"name": "app"}"#),
+            (
+                "pnpm-workspace.yaml",
+                "packageExtensions:\n  other:\n    dependencies:\n      left: '1'\n",
+            ),
+        ],
+        Healthy,
+    ),
+    (
+        "n/extension-of-a-member",
+        "npm:left",
+        &[
+            ("package.json", r#"{"name": "app"}"#),
+            ("a/package.json", r#"{"name": "other"}"#),
+            (
+                "pnpm-workspace.yaml",
+                "packages: ['a']\npackageExtensions:\n  other:\n    dependencies:\n      left: '1'\n",
+            ),
+        ],
+        Not("a/package.json"),
+    ),
+    (
+        "n/pbr",
+        "pypi:left",
+        &[(
+            "setup.cfg",
+            "[metadata]\nname = app\nrequires_dist =\n    left\n",
+        )],
+        Row,
+    ),
+    csproj!(
+        "n/assembly",
+        Healthy,
+        "<PropertyGroup><PackageId>$(AssemblyName)</PackageId></PropertyGroup>"
+    ),
     // --- A folder that is a link.
     (
         "k/npm",
@@ -1620,6 +1715,11 @@ fn a_dynamic_pyproject_needs_a_file_that_declares() {
 #[test]
 fn a_workspace_member_that_is_not_in_the_tree_is_disclosed() {
     check("m/");
+}
+
+#[test]
+fn a_package_under_another_name_is_read_or_disclosed() {
+    check("n/");
 }
 
 #[test]
@@ -2204,6 +2304,16 @@ const COMPUTED_NAMES: &[(&str, &str, Files, &str, &str)] = &[
         "maven:org.ex:left",
     ),
     (
+        "q/net-same-as-assembly",
+        "App.csproj",
+        &[(
+            "App.csproj",
+            "<Project><PropertyGroup><PackageId>$(AssemblyName)</PackageId><AssemblyName>Org.$(X).Lib</AssemblyName></PropertyGroup></Project>",
+        )],
+        "nuget:org.left.lib",
+        "nuget:left",
+    ),
+    (
         "q/net-condition",
         "App.csproj",
         &[(
@@ -2767,6 +2877,85 @@ fn a_circle_of_parents_ends() {
     let core = core_on(&b, &b.graph, &["w/*"], Arm::Deps);
     let a = ask(&core, "lf_deps_dependencies", json!({"repo": "w/one"}));
     assert!(reasons(&a).is_empty(), "{a}");
+}
+
+/// An answer about one module names the files that its build can read, and no
+/// file of another module: neither more nor less.
+#[test]
+fn a_named_module_is_told_of_no_other_module() {
+    type Asked = &'static [(&'static str, &'static [&'static str])];
+    const OPEN: &str = r#"{"dependencies": {"x": "catalog:"}}"#;
+    const READ: &str = "from setuptools import setup\nsetup(name='a', install_requires=read())\n";
+    const PROJECT: &str = "<Project><Import Project=\"$(X).props\" /></Project>";
+    const REPOS: &[(&str, Files, Asked)] = &[
+        (
+            "w/npm",
+            &[
+                ("a/package.json", OPEN),
+                ("b/package.json", "{}"),
+                ("b/c/package.json", OPEN),
+                ("o/pnpm-workspace.yaml", "packages: *all\n"),
+                ("o/d/package.json", "{}"),
+            ],
+            &[
+                ("a/package.json", &["a/package.json"]),
+                ("b/package.json", &[]),
+                ("b", &[]),
+                ("b/c/package.json", &["b/c/package.json"]),
+                ("o/d/package.json", &["o/pnpm-workspace.yaml"]),
+            ],
+        ),
+        (
+            "w/python",
+            &[
+                ("a/setup.py", READ),
+                (
+                    "b/setup.py",
+                    "from setuptools import setup\nsetup(name='b')\n",
+                ),
+                ("c/requirements.txt", "-r gone.txt\n"),
+            ],
+            &[
+                ("a/setup.py", &["a/setup.py", "c/requirements.txt"]),
+                ("b/setup.py", &["c/requirements.txt"]),
+            ],
+        ),
+        (
+            "w/net",
+            &[
+                ("n/A.csproj", PROJECT),
+                ("n/B.csproj", "<Project />"),
+                ("eng/Shared.props", PROJECT),
+                ("tests/x/Shared.props", PROJECT),
+                (
+                    "m/C.csproj",
+                    "<Project><Import Project=\"../eng/Shared.props\" /><Import Project=\"../tests/x/Shared.props\" /></Project>",
+                ),
+            ],
+            &[
+                ("n/A.csproj", &["n/A.csproj", "eng/Shared.props"]),
+                ("n/B.csproj", &["eng/Shared.props"]),
+                ("n", &["n/A.csproj", "eng/Shared.props"]),
+            ],
+        ),
+    ];
+    let dir = fixture_dir();
+    let made = REPOS.iter().map(|(id, files, _)| repo(&dir, id, files));
+    let b = build(&dir, made.collect());
+    for (id, files, asked) in REPOS {
+        let core = core_on(&b, &b.graph, &[id], Arm::Deps);
+        for (module, want) in *asked {
+            let args = json!({"repo": id, "module": module});
+            let a = ask(&core, "lf_deps_build_facts", args);
+            let h = hint(&a, "computed_dependency").unwrap_or_default();
+            let named: Vec<&str> = files
+                .iter()
+                .map(|(p, _)| *p)
+                .filter(|p| h.contains(&format!("@main:{p}")))
+                .collect();
+            assert_eq!(named, *want, "{module}: {a}");
+        }
+    }
 }
 
 /// The files with a missing fact are looked up for a ref the caller sees.

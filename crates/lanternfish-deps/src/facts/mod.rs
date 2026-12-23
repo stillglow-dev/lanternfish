@@ -61,8 +61,11 @@ use crate::version::Version;
 /// artifacts are read, and folders of workspace members that are links are
 /// noted. 8: every form of a Gradle script that is not known to add nothing
 /// is noted, and so are a build file under another name, an included build
-/// that is not read and a project whose published name is computed.
-pub const RESOLVER_VERSION: &str = "8";
+/// that is not read and a project whose published name is computed. 9: the
+/// catalogs of yarn and bun are read, an alias in a catalog and
+/// `workspace:other@range` are rows of the real package, and so are the
+/// requirements of a setup.cfg for pbr.
+pub const RESOLVER_VERSION: &str = "9";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;
