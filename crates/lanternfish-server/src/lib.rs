@@ -26,6 +26,7 @@
 //! - [`program`]: content formula plus occurrence filters, what the core runs;
 //! - [`qs`]: the D8 Zoekt-compatible query-string subset;
 //! - [`lang`]: the `lang:` table;
+//! - [`release_refs`]: which branches count as release branches;
 //! - [`rank`]: ranked order (docs/design/ranking.md): the weight table,
 //!   the R1 scoring terms and the `[serve.rank]` settings;
 //! - [`search_code`]: the `search_code` tool (matches, files, repo_counts);
@@ -95,6 +96,7 @@ pub mod program;
 pub mod qs;
 pub mod query_log;
 pub mod rank;
+pub mod release_refs;
 pub mod resource_meta;
 pub mod search_code;
 pub mod sets;

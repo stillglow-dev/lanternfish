@@ -19,6 +19,8 @@
 //! - [`log`]: structured JSON logs (§6.3);
 //! - [`indexer`]: the index role: desired manifest, update/compact,
 //!   wake-ups (§3);
+//! - [`deps_build`]: the background build of the dependency graph and its
+//!   files;
 //! - [`sync`]: the sync role: one loop per host (§3.1, §4.6);
 //! - [`engine`]: inventory and the permission engine of API hosts
 //!   (Gitea/Forgejo, Gerrit) (§4.6);
@@ -45,6 +47,7 @@ pub mod bbc;
 pub mod bbc_pass;
 pub mod config;
 pub mod confirm;
+pub mod deps_build;
 pub mod engine;
 pub mod enroll;
 pub mod enroll_cli;
