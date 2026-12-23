@@ -19,6 +19,11 @@
 //! (`1.+`, `latest.release`) without a lock and unexpanded references are
 //! `unresolved` with a reason, never guessed.
 //!
+//! A value that a script or a property gives counts only when the dependency
+//! rows take it as certain too: both ask [`Judge`], which knows every script
+//! of the build. The same holds for an entry of a version catalog that the
+//! settings change, and for a `version { ... }` that need not run.
+//!
 //! Scripts are tokenized only, never evaluated. Version catalogs, rich
 //! versions, `gradle.properties`, script variables (`val` / `def` / `ext`)
 //! and literal Kotlin constants of build logic (`object Versions { const
@@ -35,12 +40,13 @@ use super::{
     SourceKind, ValueKind, select,
 };
 use crate::jvm::gradle::{
-    Kind, NO_MATCH, ScriptKind, Tok, alias_key, call_args, config_scope, lex, lock_scope, matching,
-    property_lines, script_kind, split_commas,
+    Entry, Judge, Judged, Kind, NO_MATCH, ScriptKind, Tok, VersionBlock, alias_key, call_args,
+    config_scope, is_build_logic_source, lex, lock_scope, matching, property_lines, script_kind,
+    split_commas, version_block,
 };
 use crate::jvm::{join, toml};
 use crate::model::{Ecosystem, Scope, SnapshotId};
-use crate::parser::{Limits, SourceFile, basename, dirname};
+use crate::parser::{Limits, ParseInput, SourceFile, basename, dirname};
 use crate::version::Version;
 
 /// Most facts per module from platforms and lock-only entries.
@@ -358,6 +364,8 @@ pub struct GradleSnapshot {
     pub kotlin: Vec<Text>,
     /// Convention / script plugins present (paths).
     pub plugin_scripts: Vec<String>,
+    /// Every file that can give a value, as [`Judge`] reads them.
+    pub files: std::sync::Arc<Vec<SourceFile>>,
 }
 
 /// Whether the Gradle facts pass reads `path`.
@@ -370,6 +378,7 @@ pub fn wants(path: &str) -> bool {
         || b == "gradle.lockfile"
         || b == "buildscript-gradle.lockfile"
         || is_logic_kotlin(path)
+        || is_build_logic_source(path)
 }
 
 fn is_logic_kotlin(path: &str) -> bool {
@@ -377,6 +386,17 @@ fn is_logic_kotlin(path: &str) -> bool {
         && path
             .split('/')
             .any(|s| matches!(s, "buildSrc" | "build-logic" | "build-settings-logic"))
+}
+
+/// The files that [`Judge`] reads: none when no build script is there.
+fn judged(files: &[SourceFile]) -> Vec<SourceFile> {
+    let build = |f: &SourceFile| wants(&f.path) && script_kind(&f.path) == Some(ScriptKind::Build);
+    if !files.iter().any(build) {
+        return Vec::new();
+    }
+    let lock = |f: &SourceFile| f.path.ends_with(".lockfile");
+    let files = files.iter().filter(|f| wants(&f.path) && !lock(f));
+    files.cloned().collect()
 }
 
 impl GradleSnapshot {
@@ -392,6 +412,7 @@ impl GradleSnapshot {
             locks: Vec::new(),
             kotlin: Vec::new(),
             plugin_scripts: Vec::new(),
+            files: std::sync::Arc::new(judged(files)),
         };
         for f in files {
             if !wants(&f.path) {
@@ -421,8 +442,10 @@ impl GradleSnapshot {
                     limits.max_facts_per_file,
                 ));
             } else if f.path.ends_with(".kt") {
-                s.kotlin.push(t);
-            } else {
+                if is_logic_kotlin(&f.path) {
+                    s.kotlin.push(t);
+                }
+            } else if !is_build_logic_source(&f.path) {
                 match script_kind(&f.path) {
                     Some(ScriptKind::Build) => s.scripts.push(t),
                     Some(ScriptKind::Settings) => {
@@ -466,9 +489,20 @@ impl GradleSnapshot {
         maven: Option<(&MavenCorpus<'_>, usize)>,
         limits: &Limits,
     ) -> Vec<ModuleFacts> {
+        let judge = Judge::new(
+            &self.files,
+            &ParseInput {
+                snapshot: &self.snapshot,
+                files: &self.files,
+                gitlinks: &[],
+                symlinks: &[],
+                superproject_url: "",
+                limits,
+            },
+        );
         self.scripts
             .iter()
-            .map(|s| self.resolve_script(s, maven, limits))
+            .map(|s| self.resolve_script(s, maven, &judge, limits))
             .collect()
     }
 
@@ -476,11 +510,12 @@ impl GradleSnapshot {
         &self,
         script: &Text,
         maven: Option<(&MavenCorpus<'_>, usize)>,
+        judge: &Judge<'_>,
         limits: &Limits,
     ) -> ModuleFacts {
         let root = self.root_of(&script.path);
         let dir = dirname(&script.path).to_string();
-        let env = Env::new(self, &root, &dir, limits);
+        let env = Env::new(self, judge, &root, &dir, limits);
         let mut reasons: BTreeSet<String> = BTreeSet::new();
         let mut inputs: BTreeSet<(String, String, String, String)> = BTreeSet::new();
         let snap = &self.snapshot;
@@ -494,7 +529,7 @@ impl GradleSnapshot {
                 ));
             };
         input(&mut inputs, &script.path, &script.blob_oid);
-        for c in &env.catalogs {
+        for c in env.catalogs.values() {
             input(&mut inputs, &c.path, &c.blob_oid);
         }
         for (p, b, _) in &env.props {
@@ -512,7 +547,12 @@ impl GradleSnapshot {
                 && ancestor(dirname(&other.path))
                 && other.path != script.path
             {
-                let o = scan(other, &Env::new(self, &root, &root, limits), self, limits);
+                let o = scan(
+                    other,
+                    &Env::new(self, judge, &root, &root, limits),
+                    self,
+                    limits,
+                );
                 if o.cross_project {
                     reasons.insert("cross_project_config".into());
                 }
@@ -687,7 +727,7 @@ impl GradleSnapshot {
                         continue;
                     };
                     input(&mut inputs, &bom.path, &bom.blob_oid);
-                    let benv = Env::new(self, &root, dirname(&bom.path), limits);
+                    let benv = Env::new(self, judge, &root, dirname(&bom.path), limits);
                     let bp = scan(bom, &benv, self, limits);
                     for c in bp
                         .decls
@@ -852,7 +892,7 @@ impl GradleSnapshot {
         if !kdefault.is_empty() {
             let mut kgp = parsed.kgp.clone();
             let mut core = parsed.core_libs.clone();
-            let root_env = Env::new(self, &root, &root, limits);
+            let root_env = Env::new(self, judge, &root, &root, limits);
             if dir != root {
                 if let Some(rs) = self.scripts.iter().find(|o| {
                     dirname(&o.path) == root && script_kind(&o.path) == Some(ScriptKind::Build)
@@ -1305,18 +1345,33 @@ type PropsFile = (String, String, HashMap<String, (String, u32)>);
 
 /// What a script can refer to: catalogs, properties, build-logic constants.
 struct Env<'s> {
-    catalogs: Vec<&'s Catalog>,
+    /// By the name that the settings give them.
+    catalogs: BTreeMap<String, &'s Catalog>,
     /// `(path, blob, key -> (value, line))`, project dir first.
     props: Vec<PropsFile>,
     /// `Versions.x` / `x` -> (value, cite).
     consts: HashMap<String, (String, Cite)>,
+    judge: &'s Judge<'s>,
     snapshot: &'s SnapshotId,
     max_depth: usize,
 }
 
 impl<'s> Env<'s> {
-    fn new(s: &'s GradleSnapshot, root: &str, dir: &str, limits: &Limits) -> Self {
-        let catalogs = s.catalogs.iter().filter(|c| c.root == root).collect();
+    fn new(
+        s: &'s GradleSnapshot,
+        judge: &'s Judge<'s>,
+        root: &str,
+        dir: &str,
+        limits: &Limits,
+    ) -> Self {
+        let of = judge.catalogs(dir).into_iter();
+        let catalogs = of
+            .filter_map(|(name, path)| {
+                // They are in the order of their paths.
+                let at = s.catalogs.binary_search_by(|c| c.path.as_str().cmp(path));
+                Some((name.to_string(), s.catalogs.get(at.ok()?)?))
+            })
+            .collect();
         let mut props = Vec::new();
         for d in [dir, root] {
             let want = if d.is_empty() {
@@ -1340,29 +1395,36 @@ impl<'s> Env<'s> {
                 props.push((t.path.clone(), t.blob_oid.clone(), m));
             }
         }
-        let mut consts = HashMap::new();
+        let mut consts: HashMap<String, (String, Cite)> = HashMap::new();
+        // Those that two files give another value.
+        let mut two: BTreeSet<String> = BTreeSet::new();
         for k in &s.kotlin {
             let under_root = root.is_empty() || k.path.starts_with(&format!("{root}/"));
             if !under_root {
                 continue;
             }
             for (name, v, line) in kotlin_consts(&k.text, limits.max_nesting) {
+                if consts.get(&name).is_some_and(|c| c.0 != v) {
+                    two.insert(name.clone());
+                }
                 consts
                     .entry(name)
                     .or_insert((v, Cite::new(&s.snapshot, &k.path, Some(line), &k.blob_oid)));
             }
         }
+        consts.retain(|name, _| !two.contains(name));
         Env {
             catalogs,
             props,
             consts,
+            judge,
             snapshot: &s.snapshot,
             max_depth: limits.max_indirection,
         }
     }
 
     fn catalog(&self, name: &str) -> Option<&'s Catalog> {
-        self.catalogs.iter().copied().find(|c| c.name == name)
+        self.catalogs.get(name).copied()
     }
 }
 
@@ -1577,6 +1639,11 @@ struct Scanner<'a> {
     env: &'a Env<'a>,
     script: &'a Text,
     vars: HashMap<String, (String, u32)>,
+    /// The names that a script gives a value more than once, or in a way
+    /// that is not read. Only looked at in a script of no project.
+    changed: BTreeSet<String>,
+    /// The first token of the statement that is read.
+    at: std::cell::Cell<usize>,
     out: Scanned,
     kotlin: bool,
 }
@@ -1591,10 +1658,15 @@ fn scan(script: &Text, env: &Env<'_>, _s: &GradleSnapshot, limits: &Limits) -> S
         env,
         script,
         vars: HashMap::new(),
+        changed: BTreeSet::new(),
+        at: std::cell::Cell::new(0),
         out: Scanned::default(),
         kotlin,
     };
     sc.collect_vars();
+    if !env.judge.has(&script.path) {
+        sc.changed = sc.changed_names();
+    }
     sc.out.script_plugin = sc.toks.windows(3).any(|w| {
         w.first().is_some_and(|t| t.is_id("apply")) && w.iter().skip(1).any(|t| t.is_id("from"))
     });
@@ -1698,6 +1770,24 @@ impl Scanner<'_> {
         }
     }
 
+    /// See [`Scanner::changed`].
+    fn changed_names(&self) -> BTreeSet<String> {
+        let mut given: BTreeMap<&str, usize> = BTreeMap::new();
+        for (i, t) in self.toks.iter().enumerate() {
+            let next = |k: usize, c: char| self.tok(i + k).is_some_and(|x| x.is_p(c));
+            let sign = ['+', '-', '*'].iter().any(|&c| next(1, c)) && next(2, '=');
+            let equal = next(1, '=') && !next(2, '=');
+            let index = next(1, ']') && next(2, '=') && !next(3, '=');
+            // `ext.set("x", v)`.
+            let set = t.kind == Kind::Str && next(1, ',');
+            if t.kind != Kind::Punct && (sign || equal || index || set) {
+                *given.entry(&t.text).or_insert(0) += 1 + usize::from(sign);
+            }
+        }
+        let many = given.into_iter().filter(|(_, n)| *n > 1);
+        many.map(|(name, _)| name.to_string()).collect()
+    }
+
     /// The identifier chain ending at `j` going forward from `i`.
     fn chain_end(&self, i: usize) -> (usize, String) {
         let mut j = i;
@@ -1726,6 +1816,7 @@ impl Scanner<'_> {
                 i += 1;
                 continue;
             }
+            self.at.set(i);
             // A chain preceded by `.` is a member access we already saw.
             if i > 0 && self.tok(i - 1).is_some_and(|p| p.is_p('.')) {
                 i += 1;
@@ -2075,8 +2166,41 @@ impl Scanner<'_> {
     }
 
     /// Resolve a reference: script variable, catalog version, build-logic
-    /// constant, `gradle.properties` key (bare or `property("x")`).
+    /// constant, `gradle.properties` key (bare or `property("x")`). Only a
+    /// value that the rows take as certain counts.
     fn resolve_ref(&self, expr: &str, depth: usize) -> Option<(String, Vec<Hop>)> {
+        let judge = self.env.judge;
+        if !judge.has(&self.script.path) {
+            let words = expr.split(|c: char| !(c.is_alphanumeric() || c == '_'));
+            let changes = words.into_iter().any(|w| self.changed.contains(w));
+            return self.written(expr, depth).filter(|_| !changes);
+        }
+        if depth > 0 {
+            // The whole was judged.
+            return self.written(expr, depth);
+        }
+        match judge.value(&self.script.path, self.at.get(), expr) {
+            // With the lines that say it, when they are among those read here.
+            Judged::Certain(v) => Some(match self.written(expr, depth) {
+                Some((w, hops)) if w == v => (v, hops),
+                _ => (v, Vec::new()),
+            }),
+            Judged::Doubtful => None,
+            // `Versions.x`: a constant of the build logic.
+            Judged::Unknown => {
+                let v = self.env.consts.get(expr.trim())?;
+                expr.contains('.').then(|| self.constant(expr.trim(), v))
+            }
+        }
+    }
+
+    fn constant(&self, key: &str, (v, cite): &(String, Cite)) -> (String, Vec<Hop>) {
+        let hop = Hop::noted("constant", cite.clone(), format!("{key}={v}"));
+        (v.clone(), vec![hop])
+    }
+
+    /// The value of a reference as the files here say it.
+    fn written(&self, expr: &str, depth: usize) -> Option<(String, Vec<Hop>)> {
         let e = expr
             .trim()
             .trim_end_matches(".get()")
@@ -2124,11 +2248,8 @@ impl Scanner<'_> {
                 )],
             ));
         }
-        if let Some((v, cite)) = self.env.consts.get(&key) {
-            return Some((
-                v.clone(),
-                vec![Hop::noted("constant", cite.clone(), format!("{key}={v}"))],
-            ));
+        if let Some(c) = self.env.consts.get(&key) {
+            return Some(self.constant(&key, c));
         }
         for (path, blob, m) in &self.env.props {
             if let Some((v, line)) = m.get(&key) {
@@ -2286,6 +2407,7 @@ impl Scanner<'_> {
     /// `("V")`. `Some(None)`: a version written but not a literal.
     fn version_after(&self, i: usize) -> Option<KotlinVersion> {
         let kw = self.tok(i)?;
+        self.at.set(i);
         if !kw.is_id("version") {
             return None;
         }
@@ -2388,7 +2510,12 @@ impl Scanner<'_> {
                     ),
                     Hop::new("catalog", at(pl.line)),
                 ];
-                let value = pl.version.as_ref().and_then(|cv| {
+                let alias = alias_key(&rest.join("."));
+                let changed = {
+                    let of = Entry::Plugin(&alias);
+                    self.env.judge.catalog_changed(&self.script.path, cat, of)
+                };
+                let value = pl.version.as_ref().filter(|_| !changed).and_then(|cv| {
                     if let Some((key, line)) = &cv.via {
                         hops.push(Hop::noted("catalog_version", at(*line), key.clone()));
                     }
@@ -2398,6 +2525,7 @@ impl Scanner<'_> {
                     kgp.push(KotlinVersion { value, hops });
                 }
             } else if t.is_id("coreLibrariesVersion") {
+                self.at.set(i);
                 let k = if self.tok(i + 1).is_some_and(|e| e.is_p('=')) {
                     i + 2
                 } else {
@@ -2465,6 +2593,36 @@ impl Scanner<'_> {
     /// `{ version { strictly("1.2") } }`, `{ version { require "1.2" } }`,
     /// `{ isForce = true }` / `{ force = true }` on the declaration.
     fn rich_closure(&self, a: usize, b: usize) -> Option<VersionInfo> {
+        let unclear = || {
+            Some(VersionInfo {
+                value: None,
+                kind: ValueKind::Unresolved,
+                source: "declared".into(),
+                reason: Some("unevaluated_expression version { ... }".into()),
+                hops: Vec::new(),
+                notes: Vec::new(),
+            })
+        };
+        let (a, b) = match version_block(&self.toks, &self.m, a.checked_sub(1)?) {
+            VersionBlock::None => (a, a),
+            VersionBlock::One(o, c) => (o + 1, c.min(b)),
+            VersionBlock::Unclear => return unclear(),
+        };
+        // Each of its statements is a call with values that are written there.
+        let inner = self.toks.get(a..b).unwrap_or(&[]);
+        let calls = ["strictly", "require", "prefer", "reject", "rejectAll"];
+        let plain = inner.iter().all(|t| match t.kind {
+            Kind::Ident => calls.iter().any(|w| t.is_id(w)),
+            Kind::Str => true,
+            _ => ['(', ')', ',', ';'].iter().any(|&c| t.is_p(c)),
+        });
+        let twice = calls.iter().take(3).any(|w| {
+            let of = inner.iter().filter(|t| t.is_id(w));
+            of.count() > 1
+        });
+        if !plain || twice {
+            return unclear();
+        }
         let mut strictly = None;
         let mut require = None;
         let mut prefer = None;
@@ -2674,28 +2832,51 @@ impl Scanner<'_> {
                 let Some(items) = c.bundles.get(&alias_key(&b.join("."))) else {
                     return Vec::new();
                 };
+                let b = alias_key(&b.join("."));
+                let changed = self.changed_entry(cat, Entry::Bundle(&b));
                 return items
                     .iter()
-                    .filter_map(|k| c.libs.get(k))
-                    .map(|l| {
+                    .filter_map(|k| Some((k, c.libs.get(k)?)))
+                    .map(|(k, l)| {
+                        let changed = changed || self.changed_entry(cat, Entry::Library(k));
                         (
                             format!("{}:{}", l.group, l.artifact),
-                            self.catalog_version(c, l),
+                            self.catalog_version(c, l, changed),
                         )
                     })
                     .collect();
             }
-            if let Some(l) = c.libs.get(&alias_key(&rest.join("."))) {
+            let alias = alias_key(&rest.join("."));
+            if let Some(l) = c.libs.get(&alias) {
+                let changed = self.changed_entry(cat, Entry::Library(&alias));
                 return vec![(
                     format!("{}:{}", l.group, l.artifact),
-                    self.catalog_version(c, l),
+                    self.catalog_version(c, l, changed),
                 )];
             }
         }
         Vec::new()
     }
 
-    fn catalog_version(&self, c: &Catalog, l: &CatLib) -> Option<VersionInfo> {
+    /// Whether the settings can give an entry of a catalog another value.
+    fn changed_entry(&self, catalog: &str, entry: Entry<'_>) -> bool {
+        let judge = self.env.judge;
+        judge.catalog_changed(&self.script.path, catalog, entry)
+    }
+
+    /// `changed`: see [`Scanner::changed_entry`].
+    fn catalog_version(&self, c: &Catalog, l: &CatLib, changed: bool) -> Option<VersionInfo> {
+        if changed {
+            let at = Cite::new(self.env.snapshot, &c.path, Some(l.line), &c.blob_oid);
+            return Some(VersionInfo {
+                value: None,
+                kind: ValueKind::Unresolved,
+                source: "catalog".into(),
+                reason: Some("unevaluated_expression versionCatalogs { ... }".into()),
+                hops: vec![Hop::new("catalog", at)],
+                notes: Vec::new(),
+            });
+        }
         let cv = l.version.as_ref()?;
         let at = |line: u32| Cite::new(self.env.snapshot, &c.path, Some(line), &c.blob_oid);
         let mut hops = vec![Hop::new("catalog", at(l.line))];

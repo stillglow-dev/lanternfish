@@ -15,7 +15,7 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use super::values::{Values, first_word, merge};
+use super::values::{EACH, Values, first_word, merge};
 use super::{
     Gradle, Kind, Project, ScriptKind, Tok, Val, basename, dirname, gradle_reach, join, lex,
     logic_dir, script_kind,
@@ -80,6 +80,39 @@ pub(super) struct Places {
     conventions: HashMap<String, HashSet<usize>>,
     /// The convention scripts that set names which are not known.
     opaque: HashSet<usize>,
+    /// By script: which of the names in [`EACH`] the scripts give a value
+    /// that it applies, itself or through others; for one that is applied,
+    /// with its own.
+    each: Vec<[bool; EACH.len()]>,
+}
+
+/// Fill [`Places::each`] from what each script gives itself. A script changes
+/// once for each name at most.
+fn each_applied(own: Vec<[bool; EACH.len()]>, applies: &[Vec<usize>]) -> Vec<[bool; EACH.len()]> {
+    let mut by: Vec<Vec<usize>> = vec![Vec::new(); own.len()];
+    for (i, to) in applies.iter().enumerate() {
+        for &t in to {
+            step(1);
+            if let Some(b) = by.get_mut(t) {
+                b.push(i);
+            }
+        }
+    }
+    let mut all = own;
+    let mut todo: Vec<usize> = (0..all.len()).collect();
+    while let Some(t) = todo.pop() {
+        let Some(&has) = all.get(t) else { continue };
+        for &i in by.get(t).into_iter().flatten() {
+            step(1);
+            let Some(of) = all.get_mut(i) else { continue };
+            let more = std::array::from_fn(|k| of[k] || has[k]);
+            if *of != more {
+                *of = more;
+                todo.push(i);
+            }
+        }
+    }
+    all
 }
 
 /// How a name is written.
@@ -192,9 +225,6 @@ const FIXED: &[&str] = &[
     "tasks",
 ];
 
-/// Names that every project has of its own: a parent's are not seen.
-const EACH: &[&str] = &["description", "group", "status", "version"];
-
 /// Files of a build that are applied by a path, by path.
 pub(super) fn target_of(
     at: &HashMap<&str, usize>,
@@ -247,7 +277,11 @@ impl Gradle<'_> {
                 }
             }
             places.applies.push(all);
+            let applied = script_kind(path) != Some(ScriptKind::Build);
+            let gives = |k: usize| applied && values.each.contains_key(EACH[k]);
+            places.each.push(std::array::from_fn(gives));
         }
+        places.each = each_applied(places.each, &places.applies);
         let elsewhere = far.iter().filter_map(|f| f.1);
         places.given = self.give(&edges, &blind, elsewhere);
 
@@ -317,7 +351,20 @@ impl Gradle<'_> {
 
     /// The build that the script `i` can reach the projects of.
     fn whose(&self, i: usize) -> Option<String> {
-        self.serves(self.scripts.get(i).map_or("", |s| s.file.path.as_str()))
+        let path = self.scripts.get(i).map_or("", |s| s.file.path.as_str());
+        let dir = dirname(path);
+        match logic_dir(dir).filter(|_| script_kind(path) == Some(ScriptKind::Build)) {
+            // The projects of the build logic are of a build of their own.
+            Some(logic) => {
+                let root = self.build_root(dir);
+                Some(if super::under(&root, logic) {
+                    root
+                } else {
+                    logic.to_string()
+                })
+            }
+            None => self.serves(path),
+        }
     }
 
     /// The build that the file at `path` can reach the projects of: `None`
@@ -513,7 +560,9 @@ impl Gradle<'_> {
                 // Before it, the name is that of a property.
                 let from = f.values.from.get(key);
                 let late = from.is_some_and(|&d| here.at.is_none_or(|at| at < d));
-                if f.values.many.contains(key) || late {
+                // Outside of its block, too.
+                let seen = f.values.declares(key, here.at);
+                if f.values.many.contains(key) || late || !seen {
                     self.doubt(name);
                 }
                 let mut of = f.vars.get(name).map(|v| Got::Val(v, here));
@@ -521,10 +570,13 @@ impl Gradle<'_> {
                     of = member(v, rest, here);
                 }
                 found.push(of.unwrap_or(Got::Unknown));
-                if !f.values.maybe.contains(key) {
+                if !f.values.maybe.contains(key) || f.values.holds(key, here.at) {
                     return found.pop();
                 }
-            } else if kotlin && !f.vars.contains_key(name) {
+            } else if f.values.declares(key, here.at) && !f.vars.contains_key(key) {
+                // A variable whose value was not seen.
+                self.doubt(name);
+            } else if kotlin && !f.vars.contains_key(name) && !EACH.contains(&name) {
                 // A property has to be named as one in Kotlin, unless the
                 // script has it as `val x by extra(...)`.
                 if let Some(Some(v)) = self.top_consts.get(name) {
@@ -557,6 +609,7 @@ impl Gradle<'_> {
         if u.how == How::Own || EACH.contains(&key) {
             levels.truncate(1);
         }
+        let each = EACH.contains(&key) && u.how != How::Own;
         let mut from_root = false;
         let mut there = false;
         for (path, dir, project) in &levels {
@@ -567,10 +620,25 @@ impl Gradle<'_> {
             let own = p.is_some_and(|p| p.script == here.script);
             let mut closed = false;
             let n = found.len();
+            if let Some(p) = p.filter(|_| each) {
+                let values = self.scripts.get(p.script).map(|s| &s.facts.values);
+                if let Some((from, value)) = values.and_then(|v| v.each.get(name)) {
+                    found.push(value.as_deref().map_or(Got::Unknown, Got::Text));
+                    // Before that, it has the value of another place.
+                    let late = own && here.at.is_none_or(|at| at < *from);
+                    closed = !late && (own || above);
+                    if late || !(own || above) {
+                        self.doubt(name);
+                    }
+                }
+                if values.is_some_and(|v| v.turns) || self.applies_each(p, key) {
+                    self.doubt(name);
+                }
+            }
             if let Some(p) = p {
                 for (var, maybe) in self.givers(p, key) {
                     step(1);
-                    if !var.sure {
+                    if !var.sure && !each {
                         self.doubt(name);
                     }
                     let at = Here {
@@ -581,8 +649,14 @@ impl Gradle<'_> {
                     };
                     // An extra property does not hide the one that every
                     // project has.
-                    if EACH.contains(&key) && u.how != How::Own {
-                        self.doubt(name);
+                    if each {
+                        let by = self.scripts.get(var.by).map(|s| &s.facts);
+                        let extra = |f: &super::Facts| {
+                            f.values.extra.contains(key) || f.vars.contains_key(key)
+                        };
+                        if by.is_some_and(extra) {
+                            self.doubt(name);
+                        }
                         continue;
                     }
                     let mut of = match rest {
@@ -629,7 +703,8 @@ impl Gradle<'_> {
         if found.iter().skip(1).any(|g| !first.agrees(g)) || (u.other && !there) {
             self.doubt(name);
         }
-        for away in [None, Some(root.to_string())] {
+        let logic = logic_dir(&start.dir).map(|l| Some(l.to_string()));
+        for away in [None, Some(root.to_string())].into_iter().chain(logic) {
             let Some(away) = self.places.away.get(&away) else {
                 continue;
             };
@@ -670,6 +745,16 @@ impl Gradle<'_> {
         out
     }
 
+    /// Whether a script that `p` applies gives `key`, one of [`EACH`], a value.
+    fn applies_each(&self, p: &Project, key: &str) -> bool {
+        let Some(k) = EACH.iter().position(|e| *e == key) else {
+            return false;
+        };
+        step(p.conventions.len());
+        let mut all = std::iter::once(&p.script).chain(&p.conventions);
+        all.any(|&s| self.places.each.get(s).is_some_and(|e| e[k]))
+    }
+
     /// Whether a script of `p` sets names that are not known.
     fn is_opaque(&self, p: &Project) -> bool {
         self.places.given.get(p.script).is_some_and(|g| g.opaque)
@@ -699,6 +784,10 @@ impl Gradle<'_> {
             && let Some(alias) = rest.strip_prefix("versions.")
             && let Some(c) = self.catalog(here.project, cat)
         {
+            let versions = gradle_reach::Table::Versions;
+            if self.catalog_changed(here.project, cat, versions, &super::alias_key(alias)) {
+                self.doubt(&u.name);
+            }
             return c
                 .versions
                 .get(&super::alias_key(alias))

@@ -8,6 +8,13 @@
 //! other way has more than one ([`Values::many`]), and code that sets names
 //! which it does not say ([`names_unknown`]) makes every name uncertain.
 //!
+//! **Whose property it is** follows the same rule. A script can set one in
+//! any project of the build, and there are more ways to get at a project than
+//! can be listed. So the ways that are listed are those that stay with the
+//! project of the script: the blocks in [`same_project`] and the words before
+//! a property in [`LINKS`]. In any other block, and behind any other word, a
+//! value is one that some project of the build may get.
+//!
 //! A package that is named with such a value makes the module one that is not
 //! read in full, a version is one that needs evaluation.
 
@@ -25,8 +32,8 @@ pub(in crate::jvm) struct Values {
     /// Given one in code that need not run: a branch, a loop, a closure.
     /// Without it the variable has the value of another script.
     pub(super) maybe: HashSet<String>,
-    /// Given one in another project: the plain string, when it is always
-    /// that.
+    /// Given one in a project that may be another one: the plain string, when
+    /// it is always that.
     pub(super) away: HashMap<String, Option<String>>,
     /// Given to every other project, by a block over all that the script
     /// always runs: the plain string, when it is always that.
@@ -44,18 +51,27 @@ pub(in crate::jvm) struct Values {
     pub(super) shared: HashSet<String>,
     /// Sets properties of its project whose names are not known.
     pub(super) opaque: bool,
-    /// The same for other projects.
+    /// The same for projects that may be others.
     pub(super) opaque_away: bool,
     /// Has other projects evaluated before the end of the script.
     pub(super) turns: bool,
-    /// The lines with an `apply` for other projects, and those with one that
-    /// need not run.
+    /// The lines with an `apply` that may be for other projects, and those
+    /// with one that need not run.
     pub(super) apply_away: HashSet<u32>,
     pub(super) apply_maybe: HashSet<u32>,
     /// A parameter, or the variable of a loop.
     bound: HashSet<String>,
     /// Where each of these holds, in the order of the first token.
     scopes: Vec<(String, usize, usize)>,
+    /// The same by name, [`MAX_DECLARED`] at most.
+    bound_at: HashMap<String, Vec<(usize, usize)>>,
+    /// By name: the blocks that declare a variable with it. The scanner does
+    /// not see each of them: `def (a, b) = f()`, `final a = '1'`.
+    /// With whether it is given a value there.
+    declared: HashMap<String, Vec<(usize, usize, bool)>>,
+    /// By name of [`EACH`]: where the script first gives its own project a
+    /// value, and the plain string, when it is always that.
+    pub(super) each: HashMap<String, (usize, Option<String>)>,
 }
 
 /// The variable that `a.b` starts with.
@@ -63,25 +79,56 @@ pub(super) fn first_word(name: &str) -> &str {
     name.split('.').next().unwrap_or(name)
 }
 
-/// Blocks whose code runs, for the project of the script.
+/// Blocks whose code runs whatever happens.
 const RUNS: &[&str] = &["allprojects", "buildscript", "ext"];
 
-/// Blocks for other projects, beside those on one (see [`other_project`]).
-const AWAY: &[&str] = &["allprojects", "configure", "subprojects"];
+/// The names of the extra properties of a project.
+const EXTRA: &[&str] = &["ext", "extra", "extraProperties"];
 
-/// What a property that is set on it belongs to the project of the script.
-const OWN: &[&str] = &[
+/// What can stand before a property that is one of the project of the script,
+/// also in a chain: `project.ext.x`, `this.project.extensions.extraProperties`.
+const LINKS: &[&str] = &[
     "buildscript",
     "delegate",
     "ext",
     "extensions",
     "extra",
+    "extraProperties",
+    "owner",
     "project",
     "this",
 ];
 
-/// The names of the extra properties of a project.
-const EXTRA: &[&str] = &["ext", "extra", "extraProperties"];
+/// The same as functions without an argument.
+const GETS: &[&str] = &[
+    "getExt",
+    "getExtensions",
+    "getExtraProperties",
+    "getProject",
+];
+
+/// Functions that run their closure for each of some things and leave the
+/// names in it to the code around.
+const OVER: &[&str] = &[
+    "any",
+    "collect",
+    "each",
+    "eachWithIndex",
+    "every",
+    "find",
+    "findAll",
+    "forEach",
+    "forEachIndexed",
+    "onEach",
+    "repeat",
+    "times",
+];
+
+/// Names that every project has of its own: a parent's are not seen.
+pub(super) const EACH: &[&str] = &["description", "group", "status", "version"];
+
+/// Most blocks that are kept for the variables of one name.
+const MAX_DECLARED: usize = 16;
 
 /// Functions that give the property they are told the name of a value.
 const SETS: &[&str] = &["put", "set", "setProperty", "setVariable"];
@@ -114,6 +161,7 @@ const MAX_LOOP: usize = 64;
 #[derive(Debug, Clone, Copy, Default)]
 struct Block {
     maybe: bool,
+    /// Not known to be of the project of the script.
     away: bool,
     /// The names that are set in it are properties: `ext { ... }`.
     extra: bool,
@@ -127,6 +175,8 @@ struct Block {
     shadowed: bool,
     /// In a class, where a name alone is nothing of a project.
     class: bool,
+    /// In a function, which sees no variable of the script.
+    method: bool,
 }
 
 /// Whether the code has a variable of its own with the name `ext`:
@@ -149,8 +199,71 @@ impl Values {
         w == "it" || self.many.contains(w) || self.bound.contains(w)
     }
 
+    /// Whether the script declares a variable `w` that holds at the token
+    /// `at`.
+    pub(super) fn declares(&self, w: &str, at: Option<usize>) -> bool {
+        let all = self.declared.get(w).map(Vec::as_slice).unwrap_or(&[]);
+        step(all.len());
+        all.len() >= MAX_DECLARED || {
+            let mut all = all.iter();
+            all.any(|&(from, to, _)| at.is_none_or(|a| from <= a && a <= to))
+        }
+    }
+
+    /// Whether a variable `w` that is given its value where it is declared
+    /// holds at the token `at`.
+    pub(super) fn holds(&self, w: &str, at: Option<usize>) -> bool {
+        let all = self.declared.get(w).map(Vec::as_slice).unwrap_or(&[]);
+        step(all.len());
+        let mut all = all.iter();
+        at.is_some_and(|a| all.any(|&(from, to, given)| given && from <= a && a <= to))
+    }
+
+    /// The parameters and the variables that the code declares, with the
+    /// place in which each holds.
+    fn declarations(&mut self, v: &View<'_>) {
+        let mut open: Vec<usize> = Vec::new();
+        for (i, t) in v.toks.iter().enumerate() {
+            step(1);
+            if t.is_p('{') {
+                let end = v.pair(i).unwrap_or(v.toks.len());
+                open.push(end);
+                // `{ a, b -> ...`. The next bracket ends the look.
+                let part = |t: &&Tok| {
+                    t.kind == Kind::Ident
+                        || [',', ':', '.', '?', '(', ')'].iter().any(|&c| t.is_p(c))
+                };
+                let names = v.toks.get(i + 1..).unwrap_or(&[]).iter().take_while(part);
+                let n = names.clone().count();
+                step(n);
+                if v.p(i + 1 + n, '-') && v.p(i + 2 + n, '>') {
+                    for t in names.filter(|t| t.kind == Kind::Ident) {
+                        self.bind(&t.text, i, end);
+                    }
+                }
+            } else if t.is_p('}') {
+                open.pop();
+            } else if t.is_p('(') {
+                let end = open.last().copied().unwrap_or(v.toks.len());
+                self.parameters(v, i, end);
+            } else if declaration(v, i) {
+                let end = open.last().copied().unwrap_or(v.toks.len());
+                self.declare(&t.text, i, end, v.p(i + 1, '='));
+            }
+        }
+    }
+
+    fn declare(&mut self, name: &str, from: usize, to: usize, given: bool) {
+        let all = self.declared.entry(name.to_string()).or_default();
+        if all.len() < MAX_DECLARED {
+            all.push((from, to, given));
+        }
+    }
+
     pub(super) fn of(v: &View<'_>, vars: &HashMap<String, Val>) -> Self {
         let mut out = Values::default();
+        out.declarations(v);
+        let code = Code::new(v, &out);
         let seen: HashSet<&str> = vars
             .keys()
             .flat_map(|k| [k.as_str(), first_word(k)])
@@ -183,21 +296,7 @@ impl Values {
             }
             if t.is_p('{') {
                 open.push(now);
-                now = block(v, i, now);
-                // `{ a, b -> ...`. The next bracket ends the look.
-                let part = |t: &&Tok| {
-                    t.kind == Kind::Ident
-                        || [',', ':', '.', '?', '(', ')'].iter().any(|&c| t.is_p(c))
-                };
-                let names = v.toks.get(i + 1..).unwrap_or(&[]).iter().take_while(part);
-                let n = names.clone().count();
-                step(n);
-                if v.p(i + 1 + n, '-') && v.p(i + 2 + n, '>') {
-                    let end = v.pair(i).unwrap_or(v.toks.len());
-                    for t in names.filter(|t| t.kind == Kind::Ident) {
-                        out.bind(&t.text, i, end);
-                    }
-                }
+                now = code.block(i, now);
                 continue;
             }
             if t.is_p('}') {
@@ -205,25 +304,21 @@ impl Values {
                 continue;
             }
             if t.is_p('(') {
-                out.parameters(v, i);
                 continue;
             }
             if t.is_id("apply") {
-                let start = v.chain_start(i);
-                if now.away
-                    || other_project(v, start)
-                    || (start != i && !OWN.contains(&v.text(start)))
-                {
+                if now.away || !code.of_script(i) || names_others(v, i) {
                     out.apply_away.insert(t.line);
                 }
                 if now.maybe {
                     out.apply_maybe.insert(t.line);
                 }
             }
-            if let Some(away) = names_unknown(v, i, now) {
+            if let Some(away) = code.names_unknown(i, now) {
                 out.opaque |= !away;
                 out.opaque_away |= away;
             }
+            out.own_name(&code, i, now);
             let mut names: [Option<&str>; 2] = [None, None];
             if t.kind == Kind::Ident {
                 names[0] = Some(&t.text);
@@ -249,7 +344,7 @@ impl Values {
                 // `property("x")`.
                 names[0] = Some(&t.text);
             }
-            let set = assignment(v, i);
+            let set = code.assignment(i);
             if let Some(n) = names[0].take() {
                 // The word that is given a value here is no use of it.
                 let target = is_target(v, i);
@@ -262,7 +357,12 @@ impl Values {
                 continue;
             };
             let name = set.name;
-            let away = now.away || set.away;
+            // A variable of the code is a property of nothing.
+            let local = set.plain && !now.extra && {
+                let here = declaration(v, set.at) || (!now.method && out.declares(name, Some(i)));
+                here && !out.is_extra(v, set.at)
+            };
+            let away = !local && (now.away || set.away);
             if set.copies {
                 if away {
                     out.copied.insert(name.to_string());
@@ -300,9 +400,7 @@ impl Values {
             } else if let Some(of) = set.of.filter(|of| !maps.contains(of)) {
                 // The map of another script, or a variable that is a project.
                 merge(&mut out.away, of, None);
-                if set.direct {
-                    merge(&mut out.away, name, None);
-                }
+                merge(&mut out.away, name, None);
             }
         }
         // What another project does first can come before the rest of this
@@ -319,10 +417,13 @@ impl Values {
     /// block are of the settings.
     pub(in crate::jvm) fn of_others(v: &View<'_>, settings: bool) -> Self {
         let mut out = Values::default();
+        out.declarations(v);
+        let code = Code::new(v, &out);
         let mut open: Vec<Block> = Vec::new();
         let mut now = Block {
             shadowed: shadows(v),
             class: !settings,
+            away: true,
             ..Block::default()
         };
         let mut import = 0u32;
@@ -336,7 +437,7 @@ impl Values {
             }
             if t.is_p('{') {
                 open.push(now);
-                now = block(v, i, now);
+                now = code.block(i, now);
                 continue;
             }
             if t.is_p('}') {
@@ -344,16 +445,26 @@ impl Values {
                 continue;
             }
             // `gradle.startParameter.projectProperties = ...`.
-            if t.is_id("projectProperties") {
-                let put = v.p(i + 1, '.') && v.text(i + 2).starts_with("put");
-                out.opaque_away |= put || v.p(i + 1, '[') || v.p(i + 1, '=');
+            if ["getProjectProperties", "projectProperties"].contains(&t.text.as_str()) {
+                let after = i + 1 + usize::from(v.p(i + 1, '(')) * 2;
+                let read = v.p(after, '.') && {
+                    let m = v.text(after + 1);
+                    ["containsKey", "each", "forEach", "get", "getOrDefault"].contains(&m)
+                };
+                out.opaque_away |= !read;
             }
             out.opaque_away |= t.is_id("setProjectProperties");
             if settings && open.is_empty() && v.text(v.chain_start(i)) != "gradle" {
                 continue;
             }
-            out.opaque_away |= names_unknown(v, i, now).is_some();
-            if let Some(set) = assignment(v, i).filter(|s| s.extra || now.extra) {
+            out.opaque_away |= code.names_unknown(i, now).is_some();
+            // In settings a name in a block can be one of the project that
+            // the block is for, and in a class that of a project is.
+            let counts = |s: &Set<'_>| {
+                let local = s.plain && out.declares(s.name, Some(i));
+                s.extra || now.extra || (settings && !local) || s.of.is_some_and(project_name)
+            };
+            if let Some(set) = code.assignment(i).filter(counts) {
                 merge(&mut out.away, set.name, set.value.map(str::to_string));
             }
         }
@@ -363,12 +474,16 @@ impl Values {
     fn bind(&mut self, name: &str, from: usize, to: usize) {
         self.bound.insert(name.to_string());
         self.scopes.push((name.to_string(), from, to));
+        let all = self.bound_at.entry(name.to_string()).or_default();
+        if all.len() < MAX_DECLARED {
+            all.push((from, to));
+        }
     }
 
     /// The names in the brackets at `i`, when they are parameters:
     /// `for (x in ...)`, `def f(x)`, `T f(x) {`; and those of
     /// `def (x, y) = ...`, which are given a value.
-    fn parameters(&mut self, v: &View<'_>, i: usize) {
+    fn parameters(&mut self, v: &View<'_>, i: usize, block: usize) {
         let Some(b) = v.back(i, 1) else { return };
         let all = ["def", "val", "var"].iter().any(|w| b.is_id(w));
         let params = all
@@ -392,11 +507,88 @@ impl Values {
                 match all {
                     true => {
                         self.many.insert(n.text.clone());
+                        self.declare(&n.text, i, block, false);
                     }
                     false => self.bind(&n.text, i, end),
                 }
             }
         }
+    }
+
+    /// Note what the token `i` gives the project of the script for a name in
+    /// [`EACH`].
+    fn own_name(&mut self, code: &Code<'_, '_>, i: usize, now: Block) {
+        let v = code.v;
+        let word = v.text(i);
+        if ["setGroup", "setStatus", "setVersion"].contains(&word) {
+            let name = word.trim_start_matches("set").to_lowercase();
+            merge(&mut self.away, &name, None);
+            return;
+        }
+        // `version '1'`.
+        let command = EACH.contains(&word)
+            && !v.kotlin
+            && stmt_start(v.toks, i)
+            && v.toks.get(i + 1).is_some_and(|n| n.kind == Kind::Str);
+        let (name, value) = if command {
+            (word, literal(v, i + 1, false))
+        } else {
+            match code.assignment(i) {
+                Some(s) if s.of.is_none() && !s.extra && !s.away && EACH.contains(&s.name) => {
+                    if s.plain && (declaration(v, s.at) || self.declares(s.name, Some(i))) {
+                        return;
+                    }
+                    (s.name, s.value.filter(|_| !s.adds))
+                }
+                _ => return,
+            }
+        };
+        if now.extra {
+            return;
+        }
+        if now.away {
+            if command && now.spread {
+                merge(&mut self.spread, name, value.map(str::to_string));
+            }
+            if command {
+                merge(&mut self.away, name, value.map(str::to_string));
+            }
+            return;
+        }
+        let value = value.filter(|_| !now.maybe).map(str::to_string);
+        match self.each.get_mut(name) {
+            Some((_, v)) if *v != value => *v = None,
+            Some(_) => {}
+            None => {
+                self.each.insert(name.to_string(), (i, value));
+            }
+        }
+    }
+
+    /// Whether the variable at `at` is also a property: `val x by extra(1)`.
+    fn is_extra(&self, v: &View<'_>, at: usize) -> bool {
+        v.kotlin && self.extra_by(v, at)
+    }
+
+    fn extra_by(&self, v: &View<'_>, at: usize) -> bool {
+        (at + 1..at + 1 + MAX_LOOP)
+            .take_while(|&k| {
+                step(1);
+                !v.p(k, '=') && v.toks.get(k).map(|t| t.line) == v.toks.get(at).map(|t| t.line)
+            })
+            .any(|k| v.id(k, "by"))
+    }
+
+    /// Whether the script gives the name `w` a value, or declares it.
+    pub(super) fn names(&self, w: &str) -> bool {
+        self.many.contains(w) || self.declared.contains_key(w) || self.bound.contains(w)
+    }
+
+    /// Whether `w` is a parameter that holds at the token `at`.
+    pub(super) fn binds(&self, w: &str, at: usize) -> bool {
+        let all = self.bound_at.get(w).map(Vec::as_slice).unwrap_or(&[]);
+        step(all.len());
+        all.len() >= MAX_DECLARED || all.iter().any(|&(from, to)| from <= at && at <= to)
     }
 
     /// Say of each declaration which of the names it is made with are those
@@ -455,27 +647,6 @@ fn scope_end(v: &View<'_>, i: usize) -> usize {
         v.toks.get(k).map(|t| t.line) != first
     });
     line.unwrap_or(c + 1 + MAX_LOOP)
-}
-
-/// What the block at `i` says, which is in one that says `out`.
-fn block(v: &View<'_>, i: usize, out: Block) -> Block {
-    let head = v.head(i);
-    let word = head.word.map_or("", |w| v.text(w));
-    let start = v.text(head.start);
-    let single = head.word == Some(head.start);
-    Block {
-        maybe: out.maybe || !RUNS.contains(&word),
-        away: out.away || AWAY.contains(&word) || other_project(v, head.start),
-        extra: EXTRA.contains(&word) || EXTRA.contains(&start),
-        top: false,
-        spread: single
-            && !v.p(i.wrapping_sub(1), ')')
-            && ((out.top && ["allprojects", "subprojects"].contains(&word))
-                || (out.spread && word == "ext")),
-        first: out.first || (single && ["buildscript", "plugins"].contains(&word)),
-        shadowed: out.shadowed,
-        class: out.class,
-    }
 }
 
 /// Add what `name` is given in another project to `all`.
@@ -553,128 +724,400 @@ fn hands_on(v: &View<'_>, i: usize) -> bool {
     ends && (given || argument || command)
 }
 
-/// Whether the code at `i` sets properties whose names it does not say, and
-/// whether that is in another project: `ext[k] = v`, `setProperty(k, v)`, and
-/// anything that is given the properties as a whole.
-fn names_unknown(v: &View<'_>, i: usize, now: Block) -> Option<bool> {
-    let t = v.toks.get(i)?;
-    let start = v.chain_start(i);
-    let of = v.text(start);
-    let on = |own: &[&str]| now.away || other_project(v, start) || !own.contains(&of);
-    let plain = |k: usize| {
-        let s = v.toks.get(k).filter(|s| s.kind == Kind::Str);
-        s.is_some_and(|s| !(s.interp && s.text.contains('$')))
+/// Whether the word at `i` is declared there as a variable: `def x`,
+/// `val x`, `final x`, `Type x`, `List<T> x`.
+fn declaration(v: &View<'_>, i: usize) -> bool {
+    let (Some(t), Some(b)) = (v.toks.get(i), v.back(i, 1)) else {
+        return false;
     };
-    let member = i > 0 && v.p(i - 1, '.');
-    // `"$k" = v`, `project."$k" = v`.
-    if t.kind == Kind::Str {
-        let sets = v.p(i + 1, '=') && assigns(v, i + 1) && !plain(i);
-        let own = member || stmt_start(v.toks, i);
-        return (sets && own).then(|| member && on(OWN));
+    if t.kind != Kind::Ident || super::rule::is_keyword(&t.text) {
+        return false;
     }
-    if t.kind != Kind::Ident {
-        return None;
+    if ["val", "var", "def", "fun", "final"]
+        .iter()
+        .any(|w| b.is_id(w))
+    {
+        return true;
     }
-    let word = t.text.as_str();
-    let given = |k: usize| k + usize::from(v.p(k, '('));
-    let args = |k: usize| v.p(k, '(') || (!v.kotlin && v.called(k - 1));
-    // What can be a project by its name.
-    let project = |w: &str| {
-        w.to_lowercase().contains("project") || ["it", "p", "target", "this"].contains(&w)
-    };
-    if ["setProperty", "setVariable"].contains(&word) && args(i + 1) {
-        // Properties of the machine, of a file or of an object.
-        let other = match now.class {
-            true => !member || !project(of),
-            false => member && (of == "System" || of.to_lowercase().contains("prop")),
-        };
-        return (!plain(given(i + 1)) && !other).then(|| member && on(OWN));
+    let plain = ["boolean", "double", "int", "long"].iter();
+    let named = b.kind == Kind::Ident
+        && (b.text.starts_with(char::is_uppercase) || plain.clone().any(|w| b.is_id(w)));
+    let ends = v
+        .toks
+        .get(i + 1)
+        .is_none_or(|n| n.line > t.line || ['=', ',', ')', ';', '}'].iter().any(|&c| n.is_p(c)));
+    !v.kotlin && b.line == t.line && ends && (named || ends_type(v, i - 1))
+}
+
+/// Whether a type with more than a name ends at `k`: `List<String>`,
+/// `String[]`.
+fn ends_type(v: &View<'_>, k: usize) -> bool {
+    let class = |k: Option<usize>| k.is_some_and(|k| v.text(k).starts_with(char::is_uppercase));
+    if v.p(k, ']') {
+        return k > 1 && v.p(k - 1, '[') && class(k.checked_sub(2));
     }
-    if word == "set" && !member && now.extra && args(i + 1) {
-        return (!plain(given(i + 1))).then_some(now.away);
-    }
-    // `extensions.add(k, v)`, also with the type before the name.
-    if word == "add" && !now.class && member && i > 1 && v.id(i - 2, "extensions") {
-        let first = given(i + 1);
-        let comma = (first..first + MAX_LOOP).find(|&k| {
-            step(1);
-            v.p(k, ',')
-        });
-        let typed = comma.is_some_and(|c| plain(c + 1) && !v.p(c + 2, ')'));
-        return (!plain(first) && !typed).then(|| on(OWN));
-    }
-    // `project[k] = v`, `this[k] = v`.
-    let whole = ["project", "rootProject"].contains(&word) || (word == "this" && !now.class);
-    if whole && !member && v.p(i + 1, '[') {
-        let c = v.pair(i + 1)?;
-        let sets = v.p(c + 1, '=') && assigns(v, c + 1);
-        return (sets && !(plain(i + 2) && c == i + 3)).then(|| on(OWN));
-    }
-    let all = EXTRA.contains(&word)
-        || ["ExtraPropertiesExtension", "getExt", "getExtraProperties"].contains(&word);
-    if !all || v.defined_here(i) || v.p(i + 1, ':') || (now.shadowed && !member) {
-        return None;
-    }
-    let own: &[&str] = &[
-        OWN,
-        &["getExt", "getExtraProperties", "ExtraPropertiesExtension"],
-    ]
-    .concat();
-    let away = || on(own);
-    let mut k = i + 1;
-    if word.starts_with("get") {
-        k = v.pair(k).map_or(k, |c| c + 1);
-    }
-    while (v.p(k, '?') || v.p(k, '!')) && !v.p(k + 1, '=') {
-        k += 1;
-    }
-    if v.p(k, '{') || (start > 0 && v.id(start - 1, "by")) {
-        return None;
-    }
-    if v.p(k, '=') {
-        // `ext = "jar"` of an artifact.
-        return (member && assigns(v, k)).then(away);
-    }
-    if v.p(k, '[') {
-        let c = v.pair(k)?;
-        let mut e = c + 1;
-        e += usize::from(['+', '-', '*'].iter().any(|&s| v.p(e, s)));
-        let sets = v.p(e, '=') && assigns(v, e);
-        return (sets && !(plain(k + 1) && c == k + 2)).then(away);
-    }
-    if v.p(k, '.') {
-        let m = v.toks.get(k + 1)?;
-        if m.kind == Kind::Str {
-            let sets = v.p(k + 2, '=') && assigns(v, k + 2);
-            return (sets && !plain(k + 1)).then(away);
+    let mut deep = 0usize;
+    for j in (k.saturating_sub(16)..=k).rev() {
+        step(1);
+        let part = |t: &Tok| t.kind == Kind::Ident || [',', '.', '?'].iter().any(|&c| t.is_p(c));
+        if v.p(j, '>') {
+            deep += 1;
+        } else if deep == 0 {
+            return false;
+        } else if v.p(j, '<') {
+            deep -= 1;
+            if deep == 0 {
+                return class(j.checked_sub(1));
+            }
+        } else if !v.toks.get(j).is_some_and(part) {
+            return false;
         }
-        let set = ["set", "setProperty"].contains(&m.text.as_str());
-        let unknown = set && !plain(given(k + 2));
-        return (unknown || ["putAll", "setProperties"].contains(&m.text.as_str())).then(away);
     }
-    // `with(ext) { ... }`, `configure(ext) { ... }`.
-    let block = start > 1
-        && v.p(start - 1, '(')
-        && ["configure", "with"].iter().any(|w| v.id(start - 2, w))
-        && v.p(k, ')')
-        && v.p(k + 1, '{');
-    // `getByType(ExtraPropertiesExtension).set("x", v)`.
-    let class = word.starts_with(char::is_uppercase);
-    if class {
-        // `ExtraPropertiesExtension x`: only the type.
-        let named = v.toks.get(k).is_some_and(|n| n.kind == Kind::Ident);
-        return (!named && class_use(v, k)).then(away);
+    false
+}
+
+/// Whether `w` is a usual name for a project.
+fn project_name(w: &str) -> bool {
+    w.to_lowercase().contains("project") || ["it", "p", "parent", "target", "this"].contains(&w)
+}
+
+/// Whether the `apply` at `i` says what it applies something to: `to: x`.
+fn names_others(v: &View<'_>, i: usize) -> bool {
+    const MAX: usize = 512;
+    let close = v.pair(i + 1).filter(|_| v.p(i + 1, '(') || v.p(i + 1, '{'));
+    let args = match close {
+        Some(c) => v.toks.get(i + 2..c).unwrap_or(&[]),
+        None => super::command(v.toks, v.m, i + 1, MAX),
+    };
+    step(args.len().min(MAX));
+    let from = i + 1 + usize::from(close.is_some());
+    args.len() >= MAX
+        || args.iter().take(MAX).enumerate().any(|(k, t)| {
+            // `"from" to x` is a pair of Kotlin.
+            let pair = v.kotlin && v.ends_value(from + k) && !v.p(from + k + 1, '=');
+            t.text == "to" && (t.kind == Kind::Str || (t.kind == Kind::Ident && !pair))
+        })
+}
+
+/// The tokens of a file, with the names that its own variables have.
+struct Code<'v, 't> {
+    v: &'v View<'t>,
+    /// The variables, parameters and functions that it declares.
+    own: HashSet<&'v str>,
+    /// Those that are made as a map or as an object.
+    made: HashSet<&'v str>,
+}
+
+impl<'v, 't> Code<'v, 't> {
+    fn new(v: &'v View<'t>, values: &Values) -> Self {
+        const MAKES: &[&str] = &["hashMapOf", "linkedMapOf", "mapOf", "mutableMapOf", "new"];
+        let mut code = Code {
+            v,
+            own: HashSet::new(),
+            made: HashSet::new(),
+        };
+        for (i, t) in v.toks.iter().enumerate() {
+            step(1);
+            let declared = values.declared.contains_key(&t.text);
+            if t.kind != Kind::Ident || !(declared || values.bound.contains(&t.text)) {
+                continue;
+            }
+            code.own.insert(&t.text);
+            let made = v.p(i + 1, '=') && (v.p(i + 2, '[') || MAKES.contains(&v.text(i + 2)));
+            if declared && made && declaration(v, i) {
+                code.made.insert(&t.text);
+            }
+        }
+        code
     }
-    let value = v.toks.get(k).is_none_or(|n| {
-        n.kind == Kind::Punct && ![':', '('].iter().any(|&c| n.is_p(c)) || n.line > t.line
-    });
-    // `libs.a.extra`, and in a class any variable.
-    let link = |at: usize| v.p(at + 1, '.') && at + 2 == i;
-    let theirs = member && !link(start) && !project(of) && v.text(i) != "extraProperties";
-    // `ExtraPropertiesExtension ext = p.getExtensions().getExtraProperties()`.
-    let named =
-        now.class && start > 1 && v.p(start - 1, '=') && { EXTRA.contains(&v.text(start - 2)) };
-    (value && !block && !theirs && !named && (member || !now.class)).then(away)
+
+    /// The first token of the chain that ends at `k`, when it is the project
+    /// of the script or its extra properties, in one of the ways in
+    /// [`LINKS`] and [`GETS`].
+    fn mine(&self, k: usize) -> Option<usize> {
+        let v = self.v;
+        let mut k = k;
+        for _ in 0..16 {
+            step(1);
+            while k > 0 && (v.p(k, '!') || v.p(k, '?')) {
+                k -= 1;
+            }
+            let mut w = k;
+            if v.p(k, ')') {
+                let o = v.pair(k).filter(|&o| o > 0 && o < k)?;
+                w = o - 1;
+                let by_class = v.id(w, "getByType")
+                    && (o..k)
+                        .take(MAX_LOOP)
+                        .any(|c| v.id(c, "ExtraPropertiesExtension"));
+                step(MAX_LOOP.min(k - o));
+                if !(by_class || (GETS.contains(&v.text(w)) && o + 1 == k)) {
+                    return None;
+                }
+            } else if !LINKS.contains(&v.text(w))
+                || v.toks.get(w).is_none_or(|t| t.kind != Kind::Ident)
+                || self.own.contains(v.text(w))
+            {
+                return None;
+            }
+            match w.checked_sub(1).filter(|&d| v.p(d, '.')) {
+                Some(d) => k = d.checked_sub(1)?,
+                None => return Some(w),
+            }
+        }
+        None
+    }
+
+    /// Whether what stands before the dot in front of the word at `i` is the
+    /// project of the script, or nothing is there.
+    fn of_script(&self, i: usize) -> bool {
+        match i.checked_sub(1).filter(|&d| self.v.p(d, '.')) {
+            Some(d) => d.checked_sub(1).is_some_and(|k| self.mine(k).is_some()),
+            None => true,
+        }
+    }
+
+    /// Whether a property that is set in the block at `i` is one of the same
+    /// project as around it. `i` is behind the word at `w`.
+    fn same_project(&self, i: usize, w: usize) -> bool {
+        let v = self.v;
+        let word = v.text(w);
+        let member = w > 0 && v.p(w - 1, '.');
+        if self.own.contains(word) || v.toks.get(w).is_none_or(|t| t.kind != Kind::Ident) {
+            return false;
+        }
+        // The value in the brackets before it: `with(x) {`.
+        let args = i.checked_sub(1).filter(|&c| v.p(c, ')'));
+        let args = args.and_then(|c| Some((v.pair(c)?, c)));
+        let args = args.filter(|(o, c)| o + 1 < *c);
+        if super::places::is_control(word) {
+            return !member;
+        }
+        if OVER.contains(&word) || (v.kotlin && ["also", "let"].contains(&word)) {
+            return true;
+        }
+        match word {
+            "ext" | "extra" => self.mine(w).is_some(),
+            "afterEvaluate" | "allprojects" | "beforeEvaluate" | "buildscript" => self.of_script(w),
+            "apply" | "configure" | "run" | "tap" | "with" => match args {
+                Some((o, c)) => self.of_script(w) && self.mine(c - 1) == Some(o + 1),
+                None => self.of_script(w) && (member || word == "run" || word == "apply"),
+            },
+            "withId" | "withPlugin" => w.checked_sub(2).is_some_and(|m| {
+                member && ["pluginManager", "plugins"].contains(&v.text(m)) && self.of_script(m)
+            }),
+            _ => false,
+        }
+    }
+
+    /// What the block at `i` says, which is in one that says `out`.
+    fn block(&self, i: usize, out: Block) -> Block {
+        let v = self.v;
+        let head = v.head(i);
+        let word = head.word.map_or("", |w| v.text(w));
+        let start = v.text(head.start);
+        let single = head.word == Some(head.start);
+        // `x -> { ... }` of a `when`.
+        let arm = v.kotlin && i > 1 && v.p(i - 1, '>') && v.p(i - 2, '-');
+        let same = arm || head.word.is_some_and(|w| self.same_project(i, w));
+        let spread = single && !v.p(i.wrapping_sub(1), ')') && {
+            let all = ["allprojects", "subprojects"].contains(&word) && !self.own.contains(word);
+            (out.top && all) || (out.spread && word == "ext")
+        };
+        Block {
+            maybe: out.maybe || !RUNS.contains(&word),
+            // What a block over the projects gives is not only for this one.
+            away: out.away || !same || word == "allprojects",
+            extra: EXTRA.contains(&word) || EXTRA.contains(&start),
+            top: false,
+            spread,
+            first: out.first || (single && ["buildscript", "plugins"].contains(&word)),
+            shadowed: out.shadowed,
+            class: out.class,
+            method: out.method || head.word.is_some_and(|w| v.defined_here(w)),
+        }
+    }
+
+    /// Whether the variable `w` can hold a project: nothing in the file says
+    /// that it holds something else.
+    fn can_be_project(&self, w: &str, class: bool) -> bool {
+        if class || project_name(w) || LINKS.contains(&w) {
+            return project_name(w) || w == "delegate" || w == "owner";
+        }
+        self.own.contains(w) && !self.made.contains(w)
+    }
+
+    /// Whether the code at `i` sets properties whose names it does not say,
+    /// and whether that is in a project that may be another one: `ext[k] = v`,
+    /// `setProperty(k, v)`, and anything that is given the properties as a
+    /// whole.
+    fn names_unknown(&self, i: usize, now: Block) -> Option<bool> {
+        let v = self.v;
+        let t = v.toks.get(i)?;
+        let start = v.chain_start(i);
+        let of = v.text(start);
+        let plain = |k: usize| {
+            let s = v.toks.get(k).filter(|s| s.kind == Kind::Str);
+            s.is_some_and(|s| !(s.interp && s.text.contains('$')))
+        };
+        let member = i > 0 && v.p(i - 1, '.');
+        // Of what stands before the word.
+        let before = || now.away || !self.of_script(i);
+        // `"$k" = v`, `project."$k" = v`.
+        if t.kind == Kind::Str {
+            let sets = v.p(i + 1, '=') && assigns(v, i + 1) && !plain(i);
+            let own = member || stmt_start(v.toks, i);
+            return (sets && own).then(before);
+        }
+        if t.kind != Kind::Ident {
+            return None;
+        }
+        let word = t.text.as_str();
+        let given = |k: usize| k + usize::from(v.p(k, '('));
+        let args = |k: usize| v.p(k, '(') || (!v.kotlin && v.called(k - 1));
+        if ["setProperty", "setVariable"].contains(&word) && args(i + 1) {
+            // Properties of the machine, of a file or of an object.
+            let other = match now.class {
+                true => !member || !project_name(of),
+                false => member && (of == "System" || of.to_lowercase().contains("prop")),
+            };
+            return (!plain(given(i + 1)) && !other).then(before);
+        }
+        // A script that is run, and a function that is called by its name.
+        let runs = (word == "evaluate" && !member && args(i + 1) && !v.p(i + 2, ')'))
+            || (["invokeMethod", "putAt"].contains(&word) && member && args(i + 1));
+        let engine = [
+            "Eval",
+            "GroovyClassLoader",
+            "GroovyScriptEngine",
+            "GroovyShell",
+            "ScriptEngineManager",
+        ]
+        .contains(&word);
+        if !now.class && (engine || (runs && !v.defined_here(i))) {
+            return Some(true);
+        }
+        if word == "apply" && !now.class && self.applies_a_value(i) {
+            return Some(true);
+        }
+        if word == "set" && !member && now.extra && args(i + 1) {
+            return (!plain(given(i + 1))).then_some(now.away);
+        }
+        // `extensions.add(k, v)`, also with the type before the name.
+        if word == "add" && !now.class && member && i > 1 && v.id(i - 2, "extensions") {
+            let first = given(i + 1);
+            let comma = (first..first + MAX_LOOP).find(|&k| {
+                step(1);
+                v.p(k, ',')
+            });
+            let typed = comma.is_some_and(|c| plain(c + 1) && !v.p(c + 2, ')'));
+            return (!plain(first) && !typed).then(before);
+        }
+        // `project[k] = v`, `this[k] = v`.
+        if v.p(i + 1, '[') && !EXTRA.contains(&word) {
+            let c = v.pair(i + 1)?;
+            let sets = v.p(c + 1, '=') && assigns(v, c + 1) && !(plain(i + 2) && c == i + 3);
+            let mine = !now.away && self.mine(i).is_some();
+            return (sets && self.can_be_project(word, now.class)).then_some(!mine);
+        }
+        let all = EXTRA.contains(&word)
+            || ["ExtraPropertiesExtension", "getExt", "getExtraProperties"].contains(&word);
+        if !all || v.defined_here(i) || v.p(i + 1, ':') || (now.shadowed && !member) {
+            return None;
+        }
+        let class = word.starts_with(char::is_uppercase);
+        let mut k = i + 1;
+        if word.starts_with("get") {
+            k = v.pair(k).map_or(k, |c| c + 1);
+        }
+        let last = k.checked_sub(1);
+        let away = || {
+            let ends = match class {
+                // `getByType(ExtraPropertiesExtension)`.
+                true => (i + 1..i + 9).find(|&k| v.p(k, ')')),
+                false => last,
+            };
+            now.away || ends.is_none_or(|k| self.mine(k).is_none())
+        };
+        while (v.p(k, '?') || v.p(k, '!')) && !v.p(k + 1, '=') {
+            k += 1;
+        }
+        if v.p(k, '{') || (start > 0 && v.id(start - 1, "by")) {
+            return None;
+        }
+        if v.p(k, '=') {
+            // `ext = "jar"` of an artifact.
+            return (member && assigns(v, k)).then(away);
+        }
+        if v.p(k, '[') {
+            let c = v.pair(k)?;
+            let mut e = c + 1;
+            e += usize::from(['+', '-', '*'].iter().any(|&s| v.p(e, s)));
+            let sets = v.p(e, '=') && assigns(v, e);
+            return (sets && !(plain(k + 1) && c == k + 2)).then(away);
+        }
+        if v.p(k, '.') {
+            let m = v.toks.get(k + 1)?;
+            if m.kind == Kind::Str {
+                let sets = v.p(k + 2, '=') && assigns(v, k + 2);
+                return (sets && !plain(k + 1)).then(away);
+            }
+            let set = ["set", "setProperty"].contains(&m.text.as_str());
+            let unknown = set && !plain(given(k + 2));
+            return (unknown || ["putAll", "setProperties"].contains(&m.text.as_str())).then(away);
+        }
+        // `ext(f)`; its own closure is looked at like the block.
+        if v.p(k, '(') && !class {
+            return (!v.p(k + 1, '{')).then(away);
+        }
+        // `with(ext) { ... }`, `configure(ext) { ... }`.
+        let block = start > 1
+            && v.p(start - 1, '(')
+            && ["configure", "with"].iter().any(|w| v.id(start - 2, w))
+            && v.p(k, ')')
+            && v.p(k + 1, '{');
+        // `getByType(ExtraPropertiesExtension).set("x", v)`.
+        if class {
+            // `ExtraPropertiesExtension x`: only the type.
+            let named = v.toks.get(k).is_some_and(|n| n.kind == Kind::Ident);
+            return (!named && class_use(v, k)).then(away);
+        }
+        let value = v.toks.get(k).is_none_or(|n| {
+            n.kind == Kind::Punct && ![':', '('].iter().any(|&c| n.is_p(c)) || n.line > t.line
+        });
+        // `libs.a.extra`, and in a class any variable.
+        let link = |at: usize| v.p(at + 1, '.') && at + 2 == i;
+        let theirs = member && !link(start) && !project_name(of) && v.text(i) != "extraProperties";
+        // `ExtraPropertiesExtension ext = p.getExtensions().getExtraProperties()`.
+        let named =
+            now.class && start > 1 && v.p(start - 1, '=') && { EXTRA.contains(&v.text(start - 2)) };
+        (value && !block && !theirs && !named && (member || !now.class)).then(away)
+    }
+
+    /// Whether the `apply` at `i` is given something that does not say what
+    /// is applied: `apply(options())`.
+    fn applies_a_value(&self, i: usize) -> bool {
+        const MAX: usize = 512;
+        let v = self.v;
+        let of = v.back(i, 2).map_or("", |t| t.text.as_str());
+        let own = match v.back(i, 1) {
+            Some(b) if b.is_p('.') => project_name(of),
+            _ => v.begins(i),
+        };
+        if !own || v.p(i + 1, '{') || v.defined_here(i) {
+            return false;
+        }
+        let args = match v.pair(i + 1).filter(|_| v.p(i + 1, '(')) {
+            Some(c) => v.toks.get(i + 2..c).unwrap_or(&[]),
+            None => super::command(v.toks, v.m, i + 1, MAX),
+        };
+        step(args.len().min(MAX));
+        let says = args.iter().take(MAX).any(|t| {
+            t.kind != Kind::Punct && ["from", "plugin", "type"].contains(&t.text.as_str())
+        });
+        let named = matches!(args, [s] if s.kind == Kind::Str);
+        !args.is_empty() && !says && !named
+    }
 }
 
 /// Whether what follows the class of the extra properties, up to `k`, hands
@@ -700,15 +1143,6 @@ fn class_use(v: &View<'_>, mut k: usize) -> bool {
     !["get", "has", "set"].contains(&v.text(k + 2)) || !plain(first)
 }
 
-/// Whether the chain at `start` is for another project than the script's.
-fn other_project(v: &View<'_>, start: usize) -> bool {
-    match v.text(start) {
-        "evaluationDependsOn" | "findProject" | "parent" | "rootProject" => true,
-        "project" => v.p(start + 1, '('),
-        _ => false,
-    }
-}
-
 /// A variable or a property that is given a value.
 struct Set<'t> {
     name: &'t str,
@@ -724,8 +1158,10 @@ struct Set<'t> {
     extra: bool,
     /// The value is the same property of another project.
     copies: bool,
-    /// Of the variable itself: `p.x = `, not `p.y.x = `.
-    direct: bool,
+    /// Its name.
+    at: usize,
+    /// Only its name: nothing says whose it is.
+    plain: bool,
 }
 
 /// The string at `k`, when nothing of the statement follows it.
@@ -757,122 +1193,124 @@ fn copies(v: &View<'_>, name: usize, mut k: usize) -> bool {
     k > first && ends && v.text(k) == v.text(name)
 }
 
-/// The assignment at `i`: at the `=` of `x = `, `ext.x = `, `ext["x"] = `,
-/// `x += ` and `x.y = `, or at the name of the function in `ext.set("x", v)`,
-/// `setProperty("x", v)` and `x.put("y", v)`, or at `by extra(v)`.
-fn assignment<'t>(v: &View<'t>, i: usize) -> Option<Set<'t>> {
-    let t = v.toks.get(i)?;
-    // The word that the name at `k`, or the bracket there, hangs on.
-    let owner = |k: usize, dot: bool| -> Option<usize> {
-        match dot {
-            true => k.checked_sub(2).filter(|_| v.p(k - 1, '.')).map(|b| {
-                if v.p(b, '?') {
-                    b - usize::from(b > 0)
-                } else {
-                    b
-                }
-            }),
-            false => k.checked_sub(1),
-        }
-    };
-    let set = |name: usize, of: Option<usize>, value, adds| {
-        // `getByType(ExtraPropertiesExtension).x`, `getExt().x`.
-        let call = of
-            .filter(|&k| v.p(k, ')'))
-            .and_then(|c| Some((v.pair(c)?, c)));
-        let named = call.filter(|(o, c)| {
-            let class = (*o..*c)
-                .take(MAX_LOOP)
-                .any(|k| v.id(k, "ExtraPropertiesExtension"));
-            step(c - o);
-            let before = o.checked_sub(1).map_or("", |k| v.text(k));
-            class || ["getExt", "getExtraProperties"].contains(&before)
-        });
-        let word = of.map(|k| v.text(k));
-        let start = of.map(|k| v.chain_start(k));
-        let on = named.is_some() || word.is_some_and(|w| EXTRA.contains(&w));
-        let away = start.is_some_and(|s| other_project(v, s) || (on && !OWN.contains(&v.text(s))));
-        // `project.x = `, `this.x = `: a property of the project itself.
-        let own = of.is_some_and(|k| {
-            Some(k) == start && ["project", "this", "delegate"].contains(&v.text(k))
-        });
-        let of_at = of;
-        let of = word.filter(|_| !on && !own);
-        Some(Set {
-            name: v.text(name),
-            of,
-            value,
-            adds,
-            away,
-            extra: on,
-            copies: false,
-            direct: of.is_some() && of_at == start,
-        })
-    };
-    if t.is_p('=') && assigns(v, i) {
-        let mut at = i.checked_sub(1)?;
-        let adds = ['+', '-', '*'].iter().any(|&c| v.p(at, c));
-        if adds {
-            at = i.checked_sub(2)?;
-        }
-        if v.p(at, ']') {
-            let open = v.pair(at)?;
-            // `x[k] = v`: any of the map.
-            if open + 2 != at || v.toks.get(open + 1).is_none_or(|k| k.kind != Kind::Str) {
-                let map = owner(open, false).filter(|&m| !EXTRA.contains(&v.text(m)))?;
-                return set(map, Some(map), None, true);
+impl<'t> Code<'_, 't> {
+    /// The assignment at `i`: at the `=` of `x = `, `ext.x = `, `ext["x"] = `,
+    /// `x += ` and `x.y = `, or at the name of the function in `ext.set("x", v)`,
+    /// `setProperty("x", v)` and `x.put("y", v)`, or at `by extra(v)`.
+    fn assignment(&self, i: usize) -> Option<Set<'t>> {
+        let v = self.v;
+        let t = v.toks.get(i)?;
+        // The word that the name at `k`, or the bracket there, hangs on.
+        let owner = |k: usize, dot: bool| -> Option<usize> {
+            match dot {
+                true => k.checked_sub(2).filter(|_| v.p(k - 1, '.')).map(|b| {
+                    if v.p(b, '?') {
+                        b - usize::from(b > 0)
+                    } else {
+                        b
+                    }
+                }),
+                false => k.checked_sub(1),
             }
-            return set(
-                at.checked_sub(1)?,
-                owner(open, false),
-                literal(v, i + 1, false),
-                adds,
-            );
-        }
-        // `f(x = 1)` names an argument in Kotlin.
-        let argument = at > 0 && (v.p(at - 1, '(') || v.p(at - 1, ','));
-        if v.kotlin && argument {
-            return None;
-        }
-        let at = declared(v, at);
-        let copies = copies(v, at, i + 1);
-        let set = set(at, owner(at, true), literal(v, i + 1, false), adds);
-        return set.map(|s| Set { copies, ..s });
-    }
-    // `extensions.add("x", v)`: read like a property.
-    let extension = ["add", "create"].iter().any(|w| t.is_id(w))
-        && i > 1
-        && v.p(i - 1, '.')
-        && v.id(i - 2, "extensions");
-    if extension || SETS.iter().any(|w| t.is_id(w)) {
-        let name = i + 1 + usize::from(v.p(i + 1, '('));
-        let named = v.toks.get(name).is_some_and(|n| n.kind == Kind::Str);
-        if named && v.p(name + 1, ',') {
-            let of = owner(i, true).filter(|_| !extension && !t.is_id("setProperty"));
-            let value = literal(v, name + 2, name > i + 1);
-            let sets = set(name, of, value, extension);
-            let away = i > 1 && v.p(i - 1, '.') && other_project(v, v.chain_start(i));
-            let extra = extension || t.is_id("setProperty");
-            return sets.map(|s| Set {
-                away: s.away || away,
-                extra: s.extra || extra,
-                ..s
+        };
+        let set = |name: usize, of: Option<usize>, value, adds| {
+            // `getByType(ExtraPropertiesExtension).x`, `getExt().x`.
+            let call = of
+                .filter(|&k| v.p(k, ')'))
+                .and_then(|c| Some((v.pair(c)?, c)));
+            let named = call.filter(|(o, c)| {
+                let class = (*o..*c)
+                    .take(MAX_LOOP)
+                    .any(|k| v.id(k, "ExtraPropertiesExtension"));
+                step(c - o);
+                let before = o.checked_sub(1).map_or("", |k| v.text(k));
+                class || ["getExt", "getExtraProperties"].contains(&before)
             });
+            let word = of.map(|k| v.text(k));
+            let start = of.map(|k| v.chain_start(k));
+            let on = named.is_some() || word.is_some_and(|w| EXTRA.contains(&w));
+            let mine = of.is_none_or(|k| self.mine(k).is_some());
+            // `project.x = `, `this.x = `: a property of the project itself.
+            let own = mine && !on;
+            let to_project = on || start.is_some_and(|s| project_name(v.text(s)));
+            Some(Set {
+                name: v.text(name),
+                of: word.filter(|_| !on && !own),
+                value,
+                adds,
+                away: to_project && !mine,
+                extra: on,
+                copies: false,
+                at: name,
+                plain: of.is_none(),
+            })
+        };
+        if t.is_p('=') && assigns(v, i) {
+            let mut at = i.checked_sub(1)?;
+            let adds = ['+', '-', '*'].iter().any(|&c| v.p(at, c));
+            if adds {
+                at = i.checked_sub(2)?;
+            }
+            if v.p(at, ']') {
+                let open = v.pair(at)?;
+                // `x[k] = v`: any of the map.
+                if open + 2 != at || v.toks.get(open + 1).is_none_or(|k| k.kind != Kind::Str) {
+                    let map = owner(open, false).filter(|&m| !EXTRA.contains(&v.text(m)))?;
+                    return set(map, Some(map), None, true);
+                }
+                return set(
+                    at.checked_sub(1)?,
+                    owner(open, false),
+                    literal(v, i + 1, false),
+                    adds,
+                );
+            }
+            // `f(x = 1)` names an argument in Kotlin.
+            let argument = at > 0 && (v.p(at - 1, '(') || v.p(at - 1, ','));
+            if v.kotlin && argument {
+                return None;
+            }
+            let at = declared(v, at);
+            let copies = copies(v, at, i + 1);
+            let set = set(at, owner(at, true), literal(v, i + 1, false), adds);
+            return set.map(|s| Set { copies, ..s });
         }
+        // `extensions.add("x", v)`: read like a property.
+        let extension = ["add", "create"].iter().any(|w| t.is_id(w))
+            && i > 1
+            && v.p(i - 1, '.')
+            && v.id(i - 2, "extensions");
+        if extension || SETS.iter().any(|w| t.is_id(w)) {
+            let name = i + 1 + usize::from(v.p(i + 1, '('));
+            let named = v.toks.get(name).is_some_and(|n| n.kind == Kind::Str);
+            if named && v.p(name + 1, ',') {
+                let of = owner(i, true).filter(|_| !extension && !t.is_id("setProperty"));
+                let value = literal(v, name + 2, name > i + 1);
+                let sets = set(name, of, value, extension);
+                let away = !self.of_script(i);
+                let extra = extension || t.is_id("setProperty");
+                return sets.map(|s| Set {
+                    away: s.away || away,
+                    extra: s.extra || extra,
+                    plain: false,
+                    ..s
+                });
+            }
+        }
+        if v.kotlin && t.is_id("by") {
+            let name = declared(v, i.checked_sub(1)?);
+            let value = (v.id(i + 1, "extra") && v.p(i + 2, '('))
+                .then(|| literal(v, i + 3, true))
+                .flatten();
+            let value = value.or_else(|| {
+                let block = v.id(i + 1, "extra") && v.p(i + 2, '{') && v.p(i + 4, '}');
+                let s = v.toks.get(i + 3).filter(|s| block && s.kind == Kind::Str);
+                s.map(|s| s.text.as_str())
+            });
+            return set(name, None, value, false);
+        }
+        None
     }
-    if v.kotlin && t.is_id("by") {
-        let name = declared(v, i.checked_sub(1)?);
-        let value = (v.id(i + 1, "extra") && v.p(i + 2, '('))
-            .then(|| literal(v, i + 3, true))
-            .flatten();
-        let value = value.or_else(|| {
-            let block = v.id(i + 1, "extra") && v.p(i + 2, '{') && v.p(i + 4, '}');
-            let s = v.toks.get(i + 3).filter(|s| block && s.kind == Kind::Str);
-            s.map(|s| s.text.as_str())
-        });
-        return set(name, None, value, false);
-    }
-    None
 }
 
 /// The name of the declaration that the word at `at` is the type of, in

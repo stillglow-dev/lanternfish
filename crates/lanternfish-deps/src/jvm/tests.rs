@@ -4924,6 +4924,8 @@ fn a_package_named_by_a_variable_that_changes_is_noted() {
         "def n = 'a'\ndef f(n) { y }",
         "def n = 'a'\nString f(m, n) { y }",
         "def n = 'a'\nif (x) { catch (n) { } }",
+        // It is not known outside of its block.
+        "if (x) { def n = 'a' }",
     ] {
         assert!(run(s, name), "{s}");
     }
@@ -4931,7 +4933,6 @@ fn a_package_named_by_a_variable_that_changes_is_noted() {
         "def n = 'a'",
         "def n = 'a'\nn = 'a'",
         "def n = 'a'; def m = 'b'; m = 'c'",
-        "if (x) { def n = 'a' }",
         "def n = 'a'\nif (n == 'b') { }",
         "def n = 'a'\nif (n != 'b' || n <= 'c') { }",
         "def n = 'a'\nxs.each { m -> f(n) }",

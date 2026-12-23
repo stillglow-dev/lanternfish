@@ -1498,7 +1498,7 @@ fn every_word_on_other_projects_has_its_effect() {
         ),
         ("p svc", "@.ext.sv = '2.13'\n", false),
         ("ext extra", "p.@.sv = '2.13'\n", false),
-        ("thing", "p.@.sv = '2.13'\n", true),
+        ("thing", "p.@.sv = '2.13'\n", false),
         (
             "allprojects configure(x) project(':svc') subprojects rootProject.with parent.with \
              findProject(x).with",
@@ -1809,7 +1809,10 @@ fn a_use_says_whose_value_it_is() {
         (Some("1".into()), true)
     );
     let svc = format!("version='2'\n{svc}");
-    assert!(!version_in("", &svc, &file, "svc/build.gradle").1);
+    assert_eq!(
+        version_in("", &svc, &file, "svc/build.gradle"),
+        (Some("2".into()), true)
+    );
 }
 
 /// `sv` is 1 in a script and can be 2 by the line `@`.
@@ -2573,4 +2576,36 @@ fn a_script_that_the_root_applies_can_publish() {
     assert_eq!(run(""), ["org.ex:other"]);
     let both = run("apply from: \"$rootDir/pub.gradle\"\n");
     assert!(both.contains(&"org.ex:svc".to_string()), "{both:?}");
+}
+
+/// Each token of a script is looked at a bounded number of times, however the
+/// blocks, names and variables are written.
+#[test]
+fn the_work_of_a_script_grows_with_its_size() {
+    use crate::work::steps_of;
+    const USES: &str = "dependencies { api \"org.ex:left:$sv\" }\n";
+    type Script = fn(usize) -> String;
+    let scripts: [(&str, Script); 7] = [
+        ("closures", |n| "x { a, b -> sv = '2' }\n".repeat(n)),
+        ("parameters", |n| "xs.each { sv -> y }\n".repeat(n)),
+        ("variables", |n| "def sv = '1'\n".repeat(n)),
+        ("applies", |n| "apply from: 'x', to: y\n".repeat(n)),
+        ("nested", |n| "apply { x ".repeat(n) + &"}".repeat(n)),
+        ("links", |n| "project.".repeat(n) + "ext.sv = '1'\n"),
+        ("uses", |n| USES.repeat(n)),
+    ];
+    for (name, script) in scripts {
+        let steps = |n: usize| {
+            let files = [
+                ("settings.gradle".to_string(), "include 'svc'\n".to_string()),
+                ("build.gradle".to_string(), script(n)),
+                ("svc/build.gradle".to_string(), script(n) + USES),
+            ];
+            steps_of(|| {
+                parse_all(&files, &[]);
+            })
+        };
+        let (one, two) = (steps(400), steps(800));
+        assert!(two < one * 5 / 2, "{name}: {one} {two}");
+    }
 }

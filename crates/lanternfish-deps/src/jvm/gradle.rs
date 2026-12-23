@@ -31,6 +31,8 @@ mod unread;
 mod values;
 #[cfg(test)]
 pub(in crate::jvm) use given::MAX_GIVEN;
+pub(in crate::jvm) use places::is_control;
+pub(in crate::jvm) use rule::is_keyword;
 #[cfg(test)]
 pub(in crate::jvm) use unread::{MAX_CONVENTIONS, MAX_FILTERS, MAX_FOLLOWED};
 
@@ -532,20 +534,79 @@ enum Rich {
 /// Most tokens of the closure of a declaration that are looked at.
 const MAX_OPTIONS: usize = 512;
 
+/// What the closure of a declaration has of a `version { ... }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VersionBlock {
+    None,
+    /// One that always runs: its brackets.
+    One(usize, usize),
+    /// Several, one under a condition, or a closure that is too long.
+    Unclear,
+}
+
+/// The `version { ... }` in the closure at `open` of a declaration.
+pub(crate) fn version_block(toks: &[Tok], m: &[usize], open: usize) -> VersionBlock {
+    let v = rule::View {
+        toks,
+        m,
+        kotlin: false,
+    };
+    let close = v.pair(open).filter(|&c| v.p(open, '{') && c > open);
+    let Some(close) = close else {
+        return VersionBlock::None;
+    };
+    let mut found = VersionBlock::None;
+    let mut deep = 0usize;
+    for k in open + 1..close.min(open + MAX_OPTIONS) {
+        crate::work::step(1);
+        let Some(t) = toks.get(k) else { break };
+        if t.is_open() {
+            deep += 1;
+        } else if [')', ']', '}'].iter().any(|&c| t.is_p(c)) {
+            deep = deep.saturating_sub(1);
+        }
+        // A version by any other call is one that is not read.
+        let sets = [
+            "setVersion",
+            "strictly",
+            "require",
+            "prefer",
+            "reject",
+            "rejectAll",
+        ];
+        let inside = matches!(found, VersionBlock::One(_, c) if k < c);
+        let named = t.is_id("version") || (!inside && sets.iter().any(|w| t.is_id(w)));
+        // `because(version)` only reads one.
+        let used = !(v.p(k + 1, '{') || v.p(k + 1, '(') || v.p(k + 1, '='));
+        if inside || !named || (used && t.is_id("version")) {
+            continue;
+        }
+        let block = v.p(k + 1, '{').then(|| v.pair(k + 1)).flatten();
+        // `version { ... }`, `it.version { ... }`, not behind `if (x)`.
+        let start = v.chain_start(k);
+        let first = start == k || (start + 2 == k && v.p(k - 1, '.'));
+        let begins = v.begins(start)
+            && !v.id(start.saturating_sub(1), "else")
+            && !v.after_head(start.saturating_sub(1));
+        let alone = t.is_id("version") && deep == 0 && first && begins;
+        match block.filter(|_| alone && found == VersionBlock::None) {
+            Some(c) => found = VersionBlock::One(k + 1, c),
+            None => return VersionBlock::Unclear,
+        }
+    }
+    match close > open + MAX_OPTIONS {
+        true => VersionBlock::Unclear,
+        false => found,
+    }
+}
+
 /// What the closure at `open` of a declaration says of its version.
 fn rich_of(toks: &[Tok], m: &[usize], open: usize) -> Option<Rich> {
-    let is = |k: usize, c| toks.get(k).is_some_and(|t: &Tok| t.is_p(c));
-    let close = m.get(open).copied().filter(|&c| c != NO_MATCH && c > open);
-    let close = close.filter(|_| is(open, '{'))?;
-    let end = close.min(open + MAX_OPTIONS);
-    let at = (open + 1..end).find(|&k| {
-        crate::work::step(1);
-        toks.get(k).is_some_and(|t| t.is_id("version")) && (is(k + 1, '{') || is(k + 1, '('))
-    });
-    let Some(at) = at else {
-        return (end < close).then_some(Rich::Other);
+    let inner = match version_block(toks, m, open) {
+        VersionBlock::None => return None,
+        VersionBlock::One(o, c) => toks.get(o + 1..c),
+        VersionBlock::Unclear => return Some(Rich::Other),
     };
-    let inner = m.get(at + 1).and_then(|&c| toks.get(at + 2..c));
     let word = |t: &Tok| t.is_id("strictly") || t.is_id("require");
     let value = match inner.unwrap_or(&[]) {
         [w, s] | [w, _, s, _] if word(w) && s.kind == Kind::Str => Some(s),
@@ -1926,6 +1987,20 @@ impl Scanner<'_> {
         spread: Option<Spread>,
     ) -> Option<usize> {
         let t = self.tok(i)?.clone();
+        // `def v = '1'`: a variable like one outside.
+        if (t.is_id("val") || t.is_id("def"))
+            && let [Some(n), Some(eq), Some(s)] = [1, 2, 3].map(|k| self.tok(i + k))
+            && n.kind == Kind::Ident
+            && eq.is_p('=')
+            && s.kind == Kind::Str
+            && logical_end(self.toks, self.m, i + 3, true) == i + 4
+            && !self.f.vars.contains_key(&n.text)
+        {
+            let (name, value) = (n.text.clone(), s.clone());
+            self.f.locals.insert(name.clone());
+            self.var(&name, &[value]);
+            return None;
+        }
         if t.is_id("val") {
             let name = self.tok(i + 1)?.text.clone();
             let read = self.tok(i + 2)?.is_p('=')
@@ -2594,17 +2669,22 @@ struct CatLib {
     group: String,
     artifact: String,
     version: Option<Versioned>,
+    /// The entry of `[versions]` that it takes its version from.
+    via: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 struct CatPlugin {
     id: String,
     version: Option<Versioned>,
+    via: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct Catalog {
     name: String,
+    /// Its file.
+    path: String,
     /// Directory the catalog serves (the build root that owns `gradle/`).
     root: String,
     libs: HashMap<String, CatLib>,
@@ -2654,6 +2734,12 @@ fn rich_version(v: &toml::Value, versions: &HashMap<String, Versioned>) -> Optio
     }
 }
 
+/// The entry of `[versions]` that the library or plugin `t` names.
+fn version_ref(t: &toml::Value) -> Option<String> {
+    let of = t.get("version")?.get("ref")?.as_str()?;
+    Some(alias_key(of))
+}
+
 fn parse_catalog(
     f: &SourceFile,
     text: &str,
@@ -2683,6 +2769,7 @@ fn parse_catalog(
     let b = basename(&f.path);
     let dir = dirname(&f.path);
     let mut cat = Catalog {
+        path: f.path.clone(),
         name: b.strip_suffix(".versions.toml").unwrap_or(b).to_string(),
         root: if basename(dir) == "gradle" {
             dirname(dir).to_string()
@@ -2714,6 +2801,7 @@ fn parse_catalog(
                         artifact: a.to_string(),
                         version: v
                             .and_then(|v| rich_version(&toml::Value::Str(v.into()), &cat.versions)),
+                        via: None,
                     }),
                     _ => None,
                 }
@@ -2735,6 +2823,7 @@ fn parse_catalog(
                     version: t
                         .get("version")
                         .and_then(|v| rich_version(v, &cat.versions)),
+                    via: version_ref(t),
                 })
             }
             _ => None,
@@ -2772,6 +2861,7 @@ fn parse_catalog(
                     id: id.to_string(),
                     version: v
                         .and_then(|v| rich_version(&toml::Value::Str(v.into()), &cat.versions)),
+                    via: None,
                 })
             }
             t @ toml::Value::Table(_) => {
@@ -2782,6 +2872,7 @@ fn parse_catalog(
                         version: t
                             .get("version")
                             .and_then(|v| rich_version(v, &cat.versions)),
+                        via: version_ref(t),
                     })
             }
             _ => None,
@@ -2915,6 +3006,9 @@ struct Gradle<'a> {
     catalogs: Vec<Catalog>,
     /// Folder -> name -> the catalog that serves the scripts below it.
     catalog_at: HashMap<String, HashMap<String, usize>>,
+    /// What code changes of the catalogs, by the build that it is for;
+    /// `None`: any.
+    catalog_changes: HashMap<Option<String>, gradle_reach::CatalogChanges>,
     projects: Vec<Project>,
     included: Vec<String>,
     /// Build-logic `Project` extension properties with a literal name table.
@@ -3097,6 +3191,80 @@ impl<'a> Gradle<'a> {
     fn catalog_near(&self, dir: &str, name: &str) -> Option<&Catalog> {
         let i = ups(dir).find_map(|d| self.catalog_at.get(d)?.get(name))?;
         self.catalogs.get(*i)
+    }
+
+    /// Whether code of the build can give the entry `alias` of a catalog
+    /// another value than its file.
+    fn catalog_changed(
+        &self,
+        p: &Project,
+        name: &str,
+        table: gradle_reach::Table,
+        alias: &str,
+    ) -> bool {
+        let of = |root: Option<String>| self.catalog_changes.get(&root);
+        let mut all = [Some(p.root.clone()), None].into_iter().filter_map(of);
+        !self.catalog_changes.is_empty() && all.any(|c| c.has(name, table, alias))
+    }
+
+    /// The version `v` of the entry `alias` of a catalog, and whether the
+    /// entry itself can be another one.
+    fn catalog_version(
+        &self,
+        p: &Project,
+        name: &str,
+        (table, alias): (gradle_reach::Table, &str),
+        v: &Option<Versioned>,
+        via: &Option<String>,
+    ) -> (Option<Versioned>, bool) {
+        let entry = self.catalog_changed(p, name, table, alias);
+        let versions = gradle_reach::Table::Versions;
+        let of = |r: &String| self.catalog_changed(p, name, versions, r);
+        let mut v = v.clone();
+        if entry || via.as_ref().is_some_and(of) {
+            let v = v.get_or_insert_with(|| Versioned {
+                raw: String::new(),
+                reason: None,
+            });
+            v.reason.get_or_insert_with(|| {
+                format!("version needs evaluation: the settings change the catalog {name}")
+            });
+        }
+        (v, entry)
+    }
+
+    /// The library `alias` of the catalog `name`.
+    fn catalog_lib(&self, p: &Project, name: &str, alias: &str, l: &CatLib, raw: &str) -> Notation {
+        let table = gradle_reach::Table::Libraries;
+        let (version, unsure) = self.catalog_version(p, name, (table, alias), &l.version, &l.via);
+        Notation::Coord {
+            group: l.group.clone(),
+            artifact: l.artifact.clone(),
+            version,
+            raw: raw.to_string(),
+            coord_reason: None,
+            source: DepSource::VersionCatalog,
+            unsure,
+        }
+    }
+
+    /// The plugin `alias` of the catalog `name`.
+    fn catalog_plugin(
+        &self,
+        p: &Project,
+        name: &str,
+        alias: &str,
+        pl: &CatPlugin,
+        raw: &str,
+    ) -> Notation {
+        let table = gradle_reach::Table::Plugins;
+        let (version, changed) =
+            self.catalog_version(p, name, (table, alias), &pl.version, &pl.via);
+        let mut n = plugin_coord(&pl.id, version, raw, DepSource::VersionCatalog);
+        if let Notation::Coord { unsure, .. } = &mut n {
+            *unsure = changed;
+        }
+        n
     }
 
     fn is_catalog_name(&self, p: &Project, name: &str) -> bool {
@@ -3514,11 +3682,19 @@ impl<'a> Gradle<'a> {
                 match chain.first().map(String::as_str) {
                     Some("bundles") => {
                         let key = alias_key(&chain.get(1..).unwrap_or(&[]).join("."));
+                        let changed =
+                            self.catalog_changed(p, name, gradle_reach::Table::Bundles, &key);
                         match cat.bundles.get(&key) {
                             Some(members) => {
                                 for m in members {
                                     match cat.libs.get(m) {
-                                        Some(l) => out.push((catalog_coord(l, &raw), scope)),
+                                        Some(l) => {
+                                            let mut n = self.catalog_lib(p, name, m, l, &raw);
+                                            if let Notation::Coord { unsure, .. } = &mut n {
+                                                *unsure |= changed;
+                                            }
+                                            out.push((n, scope));
+                                        }
                                         None => {
                                             notes.push((
                                                 DiagCode::UnknownCatalogAlias,
@@ -3548,12 +3724,7 @@ impl<'a> Gradle<'a> {
                         }
                         let key = alias_key(&chain.get(1..).unwrap_or(&[]).join("."));
                         let n = match cat.plugins.get(&key) {
-                            Some(pl) => plugin_coord(
-                                &pl.id,
-                                pl.version.clone(),
-                                &raw,
-                                DepSource::VersionCatalog,
-                            ),
+                            Some(pl) => self.catalog_plugin(p, name, &key, pl, &raw),
                             None => unknown_alias(&raw),
                         };
                         out.push((n, scope));
@@ -3561,7 +3732,7 @@ impl<'a> Gradle<'a> {
                     _ => {
                         let key = alias_key(&chain.join("."));
                         match cat.libs.get(&key) {
-                            Some(l) => out.push((catalog_coord(l, &raw), scope)),
+                            Some(l) => out.push((self.catalog_lib(p, name, &key, l, &raw), scope)),
                             None => {
                                 notes.push((
                                     DiagCode::UnknownCatalogAlias,
@@ -3638,11 +3809,10 @@ impl<'a> Gradle<'a> {
             cat.bundles
                 .get(&key)?
                 .iter()
-                .filter_map(|m| cat.libs.get(m))
-                .map(|l| catalog_coord(l, &raw))
+                .filter_map(|m| Some(self.catalog_lib(p, cat_name, m, cat.libs.get(m)?, &raw)))
                 .collect()
         } else {
-            vec![catalog_coord(cat.libs.get(&key)?, &raw)]
+            vec![self.catalog_lib(p, cat_name, &key, cat.libs.get(&key)?, &raw)]
         };
         notes.push((
             DiagCode::UnevaluatedExpression,
@@ -4370,18 +4540,6 @@ fn split_notation(s: &str) -> Vec<String> {
     parts
 }
 
-fn catalog_coord(l: &CatLib, raw: &str) -> Notation {
-    Notation::Coord {
-        group: l.group.clone(),
-        artifact: l.artifact.clone(),
-        version: l.version.clone(),
-        raw: raw.to_string(),
-        coord_reason: None,
-        source: DepSource::VersionCatalog,
-        unsure: false,
-    }
-}
-
 fn unknown_alias(raw: &str) -> Notation {
     Notation::Coord {
         group: String::new(),
@@ -4519,7 +4677,13 @@ pub(crate) fn lock_scope(confs: &str, buildscript: bool) -> Scope {
 
 // ---------------------------------------------------------------- extract
 
-pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out: &mut Out<'_>) {
+/// What is known of the scripts, the projects and the values of `files`, with
+/// the lockfiles among these.
+fn load<'a>(
+    files: &[(&'a SourceFile, &'a str)],
+    input: &ParseInput<'a>,
+    out: &mut Out<'_>,
+) -> (Gradle<'a>, Vec<(&'a SourceFile, &'a str)>) {
     let limits = input.limits;
     let mut g = Gradle {
         limits,
@@ -4532,6 +4696,7 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
         prop_lines: HashMap::new(),
         catalogs: Vec::new(),
         catalog_at: HashMap::new(),
+        catalog_changes: HashMap::new(),
         projects: Vec::new(),
         included: Vec::new(),
         name_rules: HashMap::new(),
@@ -4556,6 +4721,7 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
     let mut name_sets: HashMap<String, Vec<Tok>> = HashMap::new();
     let mut catalog_files: HashMap<&str, usize> = HashMap::new();
     let mut catalog_names: Vec<(&str, String, String)> = Vec::new();
+    let mut catalog_changes: Vec<(&str, gradle_reach::CatalogChanges)> = Vec::new();
     for (f, text) in files {
         let b = basename(&f.path);
         if b == "gradle.properties" {
@@ -4621,6 +4787,8 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
         let (facts, reach) = read(&toks, &m, kotlin, kind, limits.max_nesting);
         found.reach.insert(f.path.as_str(), reach);
         let Some(kind) = kind else {
+            let changes = gradle_reach::catalog_changes(&toks, &m, kotlin);
+            catalog_changes.push((f.path.as_str(), changes));
             found.settings_plugins.push((f.path.as_str(), facts));
             continue;
         };
@@ -4629,6 +4797,15 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
         if kind == ScriptKind::Settings {
             let named = gradle_reach::catalogs(&toks, &m);
             catalog_names.extend(named.into_iter().map(|(name, path)| (dir, name, path)));
+        }
+        // A script that settings apply has them in the same way.
+        if kind == ScriptKind::Settings
+            || toks
+                .iter()
+                .any(|t| t.is_id("dependencyResolutionManagement"))
+        {
+            let changes = gradle_reach::catalog_changes(&toks, &m, kotlin);
+            catalog_changes.push((f.path.as_str(), changes));
         }
         found
             .registered
@@ -4692,6 +4869,15 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
             let at = g.catalog_at.entry(dir.to_string()).or_default();
             at.insert(name, i);
         }
+    }
+    for l in found.logic.iter().filter(|l| l.of.catalogs) {
+        let all = gradle_reach::CatalogChanges::any();
+        let of = g.serves(&format!("{}/src", l.dir));
+        g.catalog_changes.entry(of).or_default().extend(all);
+    }
+    for (path, changes) in catalog_changes.into_iter().filter(|c| !c.1.is_empty()) {
+        let of = g.serves(path);
+        g.catalog_changes.entry(of).or_default().extend(changes);
     }
     // The elements of a name set that are constants, by their value.
     for (set, elems) in name_sets {
@@ -4775,6 +4961,132 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
     let logic: Vec<_> = logic.chain(plugins).collect();
     g.index_values(&found.reach, logic.into_iter());
     g.link(&found, input.symlinks, out);
+    (g, lockfiles)
+}
+
+/// The judgement of the rows on the values in build scripts, for the build
+/// facts, which are made from the same scripts.
+pub(crate) struct Judge<'a> {
+    g: Gradle<'a>,
+    /// The project of each build script, by path.
+    of: HashMap<&'a str, usize>,
+}
+
+/// What a name in a build script stands for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Judged {
+    /// One value, whatever happens.
+    Certain(String),
+    /// It can have another one than is written.
+    Doubtful,
+    /// Nothing that was read gives it one.
+    Unknown,
+}
+
+impl<'a> Judge<'a> {
+    pub(crate) fn new(files: &'a [SourceFile], input: &ParseInput<'a>) -> Self {
+        let texts: Vec<(&SourceFile, &str)> = files
+            .iter()
+            .filter_map(|f| Some((f, std::str::from_utf8(&f.bytes).ok()?)))
+            .map(|(f, t)| (f, t.strip_prefix('\u{FEFF}').unwrap_or(t)))
+            .collect();
+        let (g, _) = load(&texts, input, &mut Out::new(input.limits));
+        let scripts = g.projects.iter().enumerate();
+        let of = scripts
+            .filter_map(|(i, p)| Some((g.scripts.get(p.script)?.file.path.as_str(), i)))
+            .collect();
+        Judge { g, of }
+    }
+
+    /// Whether `script` is the build script of a project.
+    pub(crate) fn has(&self, script: &str) -> bool {
+        self.of.contains_key(script)
+    }
+
+    fn project(&self, script: &str) -> Option<&Project> {
+        self.g.projects.get(*self.of.get(script)?)
+    }
+
+    /// What the expression `expr` of a template stands for in the statement
+    /// that starts at the token `at` of `script`.
+    pub(crate) fn value(&self, script: &str, at: usize, expr: &str) -> Judged {
+        let g = &self.g;
+        let Some(p) = self.project(script) else {
+            return Judged::Unknown;
+        };
+        let values = g.scripts.get(p.script).map(|s| &s.facts.values);
+        let bound = idents_of(expr).filter(|w| values.is_some_and(|v| v.binds(w, at)));
+        let bound: Vec<String> = bound.map(str::to_string).collect();
+        g.budget.set(EXPANSION_BUDGET);
+        g.cap_hit.set(false);
+        let before = g.from.replace((None, bound, Some(at)));
+        let (value, doubt) = g.with_doubt(|| g.resolve_expr(g.here(p), expr, 0));
+        g.from.replace(before);
+        match value.filter(|_| !g.cap_hit.get()) {
+            Some(_) if doubt.is_some() => Judged::Doubtful,
+            Some(v) => Judged::Certain(v),
+            None => {
+                let word = values::first_word(expr.trim());
+                let own = g.scripts.get(p.script).map(|s| &s.facts);
+                let given = own.is_some_and(|f| {
+                    f.vars.contains_key(word) || f.values.names(word) || f.locals.contains(word)
+                });
+                match given {
+                    true => Judged::Doubtful,
+                    false => Judged::Unknown,
+                }
+            }
+        }
+    }
+
+    /// The files of the catalogs that a script in `dir` can use, by their
+    /// names there.
+    pub(crate) fn catalogs(&self, dir: &str) -> BTreeMap<&str, &str> {
+        let mut out = BTreeMap::new();
+        for d in ups(dir) {
+            for (name, i) in self.g.catalog_at.get(d).into_iter().flatten() {
+                if let Some(c) = self.g.catalogs.get(*i) {
+                    out.entry(name.as_str()).or_insert(c.path.as_str());
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether the settings can give the library or the plugin `alias` of a
+    /// catalog, or the bundle that has it, another value in `script`.
+    pub(crate) fn catalog_changed(&self, script: &str, catalog: &str, entry: Entry<'_>) -> bool {
+        use gradle_reach::Table;
+        let Some(p) = self.project(script) else {
+            return false;
+        };
+        let (table, alias) = match entry {
+            Entry::Library(a) => (Table::Libraries, a),
+            Entry::Plugin(a) => (Table::Plugins, a),
+            Entry::Bundle(a) => (Table::Bundles, a),
+        };
+        let cat = self.g.catalog(p, catalog);
+        let via = cat.and_then(|c| match entry {
+            Entry::Library(a) => c.libs.get(a)?.via.as_deref(),
+            Entry::Plugin(a) => c.plugins.get(a)?.via.as_deref(),
+            Entry::Bundle(_) => None,
+        });
+        self.g.catalog_changed(p, catalog, table, alias)
+            || via.is_some_and(|v| self.g.catalog_changed(p, catalog, Table::Versions, v))
+    }
+}
+
+/// An entry of a version catalog, by its alias.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Entry<'e> {
+    Library(&'e str),
+    Plugin(&'e str),
+    Bundle(&'e str),
+}
+
+pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out: &mut Out<'_>) {
+    let limits = input.limits;
+    let (mut g, lockfiles) = load(files, input, out);
 
     // Modules.
     for i in 0..g.projects.len() {
@@ -5030,20 +5342,12 @@ pub(crate) fn extract(files: &[(&SourceFile, &str)], input: &ParseInput<'_>, out
                     (chain.first(), chain.get(1).map(String::as_str))
                 {
                     let raw = chain.join(".");
-                    match g.catalog(p, cat_name).and_then(|c| {
-                        c.plugins
-                            .get(&alias_key(&chain.get(2..).unwrap_or(&[]).join(".")))
-                    }) {
+                    let alias = alias_key(&chain.get(2..).unwrap_or(&[]).join("."));
+                    match g.catalog(p, cat_name).and_then(|c| c.plugins.get(&alias)) {
                         // An in-repo convention plugin.
                         Some(pl) if g.conventions.contains_key(&pl.id) => {}
                         Some(pl) => {
-                            let n = plugin_coord(
-                                &pl.id,
-                                pl.version.clone(),
-                                &raw,
-                                DepSource::VersionCatalog,
-                            );
-                            note(out, &n);
+                            note(out, &g.catalog_plugin(p, cat_name, &alias, pl, &raw));
                         }
                         None => {
                             out.diag(
