@@ -2818,6 +2818,45 @@ fn location_check_brackets_object_check_and_over_cap_records() {
     ));
 }
 
+/// The over-cap half of the test above, with git stopped while it holds its
+/// ref locks: the kill leaves no lock, so the names are dropped although the
+/// location check failed right after it, and the next run quarantines at
+/// once instead of waiting for the lock to age.
+#[test]
+fn a_kill_with_ref_locks_held_does_not_delay_the_quarantine() {
+    use crate::fetch::kill_tests::{CAP, Stop};
+    let d = tempfile::tempdir().unwrap();
+    let r = Remote::init(&remote_dir(d.path()));
+    r.advance("refs/heads/main");
+    let mut fx = Fx::open(d.path());
+    let mirror = crate::fetch::mirror_dir(&fx.fetcher.cfg.root, &fx.key);
+    let stop = Stop::new(d.path(), &mirror);
+    fx.fetcher.cfg.git.extra_config.push(stop.config());
+    fx.fetcher.cfg.max_mirror_bytes = CAP;
+    // Made before the hook is armed: `git init` runs ref transactions too.
+    fx.fetcher.ensure_mirror(&fx.key).unwrap();
+
+    let (loc, calls) = scripted(vec![Ok(()), Err(moved()), Err(moved())]);
+    fx.loc = Some(loc);
+    stop.arm(Stop::OVER_CAP);
+    assert!(fx.run_with(None, None, UnixMillis(10)).is_err());
+    assert!(stop.reached());
+    assert_eq!(calls.lock().unwrap().len(), 3);
+    assert_eq!(stop.left(), stop.kept(&["refs/heads/main.lock"]));
+    // A git before 2.54: the next run finds a lock that may be another's.
+    if !stop.named() {
+        return;
+    }
+
+    let (loc, _) = scripted(vec![]);
+    fx.loc = Some(loc);
+    stop.arm(Stop::OVER_CAP);
+    let out = fx.run_with(None, None, UnixMillis(20));
+    assert!(matches!(out, Ok(Outcome::Quarantined { .. })), "{out:?}");
+    assert!(stop.reached());
+    check_invariants(&fx.store, &fx.key);
+}
+
 /// R61 B2 residual: an attempt that fetches nothing but would still write
 /// what the advertisement says (here a deleted branch) is bracketed after
 /// the advertisement too; a quiet poll is not (one read).

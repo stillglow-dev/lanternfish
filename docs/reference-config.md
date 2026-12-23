@@ -40,6 +40,7 @@ Read by: every role.
 | `grant` | array of tables | `[]` | Explicit plain-git grants, `[[grant]]`. |
 | `secrets` | table | see `[secrets]` | How secret files are checked. |
 | `history` | table | see `[history]` | The history tools (off by default). |
+| `deps` | table | see `[deps]` | The dependency graph of the indexed repositories (not available in this version). |
 | `quickstart` | table | absent | Written by the quick start's `init` only, when its scan skipped something. See `[quickstart]`. |
 
 ## `[log]`
@@ -390,6 +391,26 @@ The table lists the supported settings for the history tools.
 | `spill_max_chains` | positive integer | `64` | Maximum searches holding retained keys across all principals on the server. |
 
 With `enabled = true` on a serve role, `check-config` and `run` also refuse an existing `data_dir/history-spill` that is not a private directory (a symlink, or any group or other permission bit): the server would refuse every spill in it. An absent directory is fine; the server creates it with mode 0700.
+
+## `[deps]`
+
+Read by: index (builds the graph), serve (will serve it). The daemon is to build a dependency graph of the indexed repositories by itself, from their default and release branches. This version has no builder and serves nothing from a graph, so `check-config` and `run` refuse `enabled = true`. The other keys are checked now and have no effect yet. With `enabled = false` the index role removes `data_dir/deps/` at start when a build of lanternfish made it (its file `lock` says so; any other `deps/` stays as it is): nothing reads it then, and it can always be built again.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `enabled` | bool | `false` | Build the graph (index role) and serve its tools and pages (serve role). Only `false` is accepted in this version. With any other `serve.arm` than `default`, `true` is refused as well. |
+| `build_memory_mb` | integer, at least 512 | `1024` [T] | Memory of one build in MiB. Above it a build ends itself, and the previous graph stays. |
+| `release_files` | integer, at least 1 | `1000` [T] | Dependency files read in release branches, per repository. |
+| `release_names` | array of strings | absent (the built-in rule) | Path globs over the branch name after `refs/heads/`. They replace the built-in rule for release branches as a whole. `*` stops at a `/`, and case counts. `[]` reads default branches only. |
+
+The built-in rule takes these branches as release branches and ignores case:
+- `release` and `stable`;
+- a name that starts with `release`, `releases`, `rel`, `hotfix`, `support`, `maintenance`, `stable` or `unmaintained`, followed by `/`, `-` or `_` (`release/2026.1`);
+- a name without a `/` that ends in `-stable` or `.x` (`3.2.x`);
+- a version with at least one dot, with or without `v` (`2.8`, `v0.13`);
+- `branch-` or `branch_` and a number (`branch_10_2`).
+
+It never takes a name that starts with `release-please--` or has the form `backport-<number>-to-...`. The default branch is always read, whatever its name. Tags are not read.
 
 ## `[quickstart]`
 

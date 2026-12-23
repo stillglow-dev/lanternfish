@@ -58,6 +58,12 @@ pub struct MirrorOptions {
     pub deadline: Option<Duration>,
 }
 
+/// How long a killed git and all it started may take to end. Past it nothing
+/// is cleaned up. A SIGKILLed process ends in milliseconds unless it is in
+/// an uninterruptible sleep (a dead disk or network filesystem), which can
+/// last for ever.
+pub const KILL_WAIT: Duration = Duration::from_secs(5);
+
 impl MirrorOptions {
     /// Options for a mirrors root, with logs under `log_dir`.
     pub fn new(root: impl Into<PathBuf>, log_dir: impl Into<PathBuf>) -> Self {
@@ -607,6 +613,9 @@ enum Fetch {
 }
 
 /// Run the fetch, killing it if the on-disk size exceeds the pack cap.
+/// It stays in the caller's process group (Ctrl-C reaches it) and no lease
+/// is held here, so what a killed one leaves is not removed; its directory
+/// goes to quarantine and is never fetched into again.
 // TODO(R75): the offline corpus builder leaves killed fetches' tmp_pack_* the
 // same way; it is not on the sync path, so clean_fetch_temp_files is not run here.
 fn fetch_with_watchdog(
@@ -623,8 +632,11 @@ fn fetch_with_watchdog(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(log_file);
-    let child = cmd.spawn().context("spawning git fetch")?;
-    watch_fetch(child, dir, caps, opts, Some(log), Limits::default())
+    let git = Git {
+        child: cmd.spawn().context("spawning git fetch")?,
+        alive: None,
+    };
+    Ok(watch_fetch(git, dir, caps, opts, Some(log), Limits::default())?.0)
 }
 
 /// Wall-clock limits for [`watch_fetch`].
@@ -632,51 +644,190 @@ fn fetch_with_watchdog(
 struct Limits {
     stall: Option<Duration>,
     deadline: Option<Duration>,
-    /// The child leads its own process group; kill the whole group (git's
-    /// transport helpers too) on a limit.
-    group: bool,
 }
 
-/// SIGKILL a child, and its process group when it leads one.
-fn kill_child(child: &mut std::process::Child, group: bool) {
-    if group {
-        // kill(2) on the group: no `kill` binary looked up on PATH (TM-G9).
+/// How a git process we started came to its end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitEnd {
+    /// It exited by itself, and so removed its own locks. All it started
+    /// has ended too, unless it was successful: that is not looked at.
+    Exited,
+    /// A signal ended it, ours or another's, and all it started has ended
+    /// too: nothing of it can write any more.
+    Killed,
+    /// Something it started may still write.
+    NotEnded,
+}
+
+/// The end of one git process: how, which, and how long we waited for it.
+#[derive(Debug, Clone, Copy)]
+pub struct Ended {
+    pub how: GitEnd,
+    /// Its process id.
+    pub pid: u32,
+    /// From our signal until it and all it started had ended, or until we
+    /// gave up ([`KILL_WAIT`]). Zero where we did not have to wait.
+    pub waited: Duration,
+}
+
+impl Ended {
+    /// A text for the operator's log when the wait was a long one. It names
+    /// no repository.
+    pub fn slow(&self) -> Option<String> {
+        let what = match self.how {
+            GitEnd::NotEnded => "something it started may still run, nothing was removed",
+            _ => "it and all it started have ended",
+        };
+        (self.waited >= SLOW_END).then(|| {
+            let s = self.waited.as_secs_f32();
+            format!("waited {s:.1} s for the end of git: {what}")
+        })
+    }
+}
+
+/// A wait for the end of git from here on is reported: it normally takes
+/// milliseconds.
+const SLOW_END: Duration = Duration::from_secs(1);
+
+/// A running git.
+struct Git {
+    child: std::process::Child,
+    /// It leads a process group, and it and all it started hold the write
+    /// end of this pipe: end of file means that every one of them has ended,
+    /// also one that left the group. The kernel closes a process's files only
+    /// when its last thread is past its last system call.
+    ///
+    /// No git helper closes what it inherits, except the fsmonitor daemon,
+    /// which is switched off. A daemonised `git maintenance` keeps the end
+    /// open: then the wait runs to its bound and nothing is removed.
+    alive: Option<std::io::PipeReader>,
+}
+
+impl Git {
+    /// Start `cmd`, a hardened git command, as the leader of a process
+    /// group, with the pipe. Its program, arguments and the environment set
+    /// on it count; its standard streams are the ones given here.
+    ///
+    /// `Command` can hand a child the three standard streams only, and git's
+    /// helpers get others. Setting up one more descriptor between fork and
+    /// exec (`pre_exec`) makes the standard library fork, which copies the
+    /// page tables of the whole daemon: 15 to 37 ms for each GB of its
+    /// memory, at every fetch. So a shell gets the pipe as its standard
+    /// output, makes it descriptor 3 and becomes git: the same process, in
+    /// the same group, for 0.7 ms whatever the daemon's size. It interprets
+    /// no argument. Both ends are close-on-exec in this process at all times,
+    /// so no other child gets one. (macOS sets that in a second step: a child
+    /// started just between them delays end of file, which errs towards not
+    /// removing.)
+    fn lead(cmd: &Command, stdin: Stdio, stderr: Stdio) -> std::io::Result<Self> {
+        use std::os::unix::process::CommandExt;
+        let (alive, held) = std::io::pipe()?;
+        let mut sh = Command::new("/bin/sh");
+        git::scrub_env(&mut sh);
+        for (k, v) in cmd.get_envs() {
+            match v {
+                Some(v) => sh.env(k, v),
+                None => sh.env_remove(k),
+            };
+        }
+        sh.args(["-c", r#"exec "$@" 3>&1 >/dev/null"#, "sh"])
+            .arg(cmd.get_program())
+            .args(cmd.get_args())
+            .stdin(stdin)
+            .stdout(held)
+            .stderr(stderr)
+            .process_group(0);
+        // Dropping `sh` closes our own write end.
+        Ok(Git {
+            child: sh.spawn()?,
+            alive: Some(alive),
+        })
+    }
+
+    /// SIGKILL what is left of it: the whole group (git's transport helpers
+    /// too) when it leads one. Then wait up to [`KILL_WAIT`] until git and
+    /// all it started have ended: a helper that is still dying can finish
+    /// creating a file.
+    ///
+    /// Git may have ended already, by itself or by another's signal, and been
+    /// reaped. While a helper is left in its group no new process gets its
+    /// number; with none left the signal finds no group. (The number would
+    /// have to be given out again in the moment since the reaping.)
+    fn end(mut self) -> Ended {
+        use std::os::unix::process::ExitStatusExt;
+        let (pid, start) = (self.child.id(), Instant::now());
+        let Some(mut alive) = self.alive else {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            return Ended {
+                how: GitEnd::NotEnded,
+                pid,
+                waited: Duration::ZERO,
+            };
+        };
         // A pid of 0 or 1, or one outside pid_t, is never signalled.
-        if let Ok(pgid) = libc::pid_t::try_from(child.id())
+        if let Ok(pgid) = libc::pid_t::try_from(pid)
             && pgid > 1
         {
+            // kill(2) on the group: no `kill` binary looked up on PATH (TM-G9).
             // SAFETY: kill(2) takes plain integers and touches no memory.
             #[allow(unsafe_code)]
             let _ = unsafe { libc::kill(-pgid, libc::SIGKILL) };
         }
+        let (tx, rx) = std::sync::mpsc::channel();
+        // A thread: past the bound it still reaps git whenever that ends.
+        let wait = move || {
+            let reaped = self.child.wait();
+            let closed = std::io::copy(&mut alive, &mut std::io::sink());
+            let _ = tx.send(match (reaped, closed) {
+                (Ok(status), Ok(_)) if status.signal().is_some() => GitEnd::Killed,
+                (Ok(_), Ok(_)) => GitEnd::Exited,
+                _ => GitEnd::NotEnded,
+            });
+        };
+        let _ = std::thread::Builder::new().spawn(wait);
+        Ended {
+            how: rx.recv_timeout(KILL_WAIT).unwrap_or(GitEnd::NotEnded),
+            pid,
+            waited: start.elapsed(),
+        }
     }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 /// Wait for a running fetch, killing it if the on-disk size exceeds the
 /// pack cap.
 fn watch_fetch(
-    mut child: std::process::Child,
+    mut git: Git,
     dir: &Path,
     caps: Caps,
     opts: &MirrorOptions,
     log: Option<&Path>,
     limits: Limits,
-) -> Result<Fetch> {
+) -> Result<(Fetch, Ended)> {
     let objects = dir.join("objects");
     let start = std::time::Instant::now();
     let mut last_size = dir_size(&objects);
     let mut last_growth = start;
     loop {
-        if let Some(status) = child.try_wait()? {
+        if let Some(status) = git.child.try_wait()? {
             if status.success() {
-                return Ok(Fetch::Done);
+                let ended = Ended {
+                    how: GitEnd::Exited,
+                    pid: git.child.id(),
+                    waited: Duration::ZERO,
+                };
+                return Ok((Fetch::Done, ended));
+            }
+            // Git never exits so: it is the shell of [`Git::lead`], which
+            // could not start it. Its text ("not found") is not git's.
+            if git.alive.is_some() && matches!(status.code(), Some(126 | 127)) {
+                let e = std::io::Error::from(std::io::ErrorKind::NotFound);
+                return Err(e).context("starting git");
             }
             let text = log
                 .and_then(|p| std::fs::read_to_string(p).ok())
                 .unwrap_or_default();
-            return Ok(Fetch::Failed(format!("({status}) {text}")));
+            return Ok((Fetch::Failed(format!("({status}) {text}")), git.end()));
         }
         let size = dir_size(&objects);
         if size != last_size {
@@ -686,25 +837,21 @@ fn watch_fetch(
         if let Some(d) = limits.deadline
             && start.elapsed() >= d
         {
-            kill_child(&mut child, limits.group);
-            return Ok(Fetch::Failed(format!(
-                "fetch killed: still running after the {d:?} deadline"
-            )));
+            let why = format!("fetch killed: still running after the {d:?} deadline");
+            return Ok((Fetch::Failed(why), git.end()));
         }
         if let Some(st) = limits.stall
             && last_growth.elapsed() >= st
         {
-            kill_child(&mut child, limits.group);
-            return Ok(Fetch::Failed(format!(
-                "fetch killed: no object data for {st:?}"
-            )));
+            let why = format!("fetch killed: no object data for {st:?}");
+            return Ok((Fetch::Failed(why), git.end()));
         }
         if size > caps.max_pack_bytes {
-            kill_child(&mut child, limits.group);
-            return Ok(Fetch::OverCap(format!(
+            let why = format!(
                 "object bytes exceeded cap {} during fetch (>= {size})",
                 caps.max_pack_bytes
-            )));
+            );
+            return Ok((Fetch::OverCap(why), git.end()));
         }
         std::thread::sleep(opts.poll_interval);
     }
@@ -729,6 +876,9 @@ pub enum RefFetchOutcome {
 /// pair. `env` is added after the environment is scrubbed (the sync layer
 /// passes `GIT_CONFIG_COUNT` credentials there, never in argv or a URL).
 /// Used by `lanternfish-scm` so both lanes share one fetch path.
+///
+/// Nothing a killed git leaves is removed here: [`Ended`] says whether
+/// the caller, who holds the mirror's lease, may.
 pub fn fetch_refs(
     dir: &Path,
     url: &str,
@@ -737,7 +887,7 @@ pub fn fetch_refs(
     opts: &MirrorOptions,
     env: &[(String, String)],
     log: &Path,
-) -> Result<RefFetchOutcome> {
+) -> Result<(RefFetchOutcome, Ended)> {
     for r in refspecs {
         let explicit = r
             .strip_prefix('+')
@@ -766,42 +916,32 @@ pub fn fetch_refs(
         "--",
         url,
     ])
-    .envs(env.iter().map(|(k, v)| (k, v)))
-    .stdin(Stdio::piped())
-    .stdout(Stdio::null())
-    .stderr(log_file);
-    let group = opts.stall_timeout.is_some() || opts.deadline.is_some();
-    if group {
-        // Its own process group, so a limit kill takes git's transport
-        // helpers too.
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    let mut child = cmd.spawn().context("spawning git fetch")?;
+    .envs(env.iter().map(|(k, v)| (k, v)));
+    let mut git = Git::lead(&cmd, Stdio::piped(), log_file.into()).context("spawning git fetch")?;
     {
         use std::io::Write;
-        let mut stdin = child.stdin.take().context("fetch stdin")?;
+        let mut stdin = git.child.stdin.take().context("fetch stdin")?;
         let mut body = refspecs.join("\n");
         body.push('\n');
         // git reads every refspec before it negotiates, so this cannot
         // deadlock against its (discarded) output.
         if let Err(e) = stdin.write_all(body.as_bytes()) {
-            kill_child(&mut child, group);
+            // It still waits for its refspecs: it has written nothing.
+            git.end();
             return Err(e).context("writing refspecs to git fetch");
         }
     }
     let limits = Limits {
         stall: opts.stall_timeout,
         deadline: opts.deadline,
-        group,
     };
-    Ok(
-        match watch_fetch(child, dir, caps, opts, Some(log), limits)? {
-            Fetch::Done => RefFetchOutcome::Done,
-            Fetch::OverCap(r) => RefFetchOutcome::OverCap(r),
-            Fetch::Failed(l) => RefFetchOutcome::Failed(l),
-        },
-    )
+    let (fetch, end) = watch_fetch(git, dir, caps, opts, Some(log), limits)?;
+    let outcome = match fetch {
+        Fetch::Done => RefFetchOutcome::Done,
+        Fetch::OverCap(r) => RefFetchOutcome::OverCap(r),
+        Fetch::Failed(l) => RefFetchOutcome::Failed(l),
+    };
+    Ok((outcome, end))
 }
 
 // The graph paths are created by Git inside a mirror this process owns.
@@ -1183,17 +1323,17 @@ const GRAPH_LOG_BYTES: u64 = 16 << 10;
 /// The object-byte watchdog also counts temporary graph layers. A local
 /// graph build can spend its whole deadline hashing paths without producing
 /// new bytes, so only the total deadline applies to this step. A write that
-/// is killed or fails has its leftovers removed before this returns (the
-/// child is dead: nothing else writes under the lease).
+/// is killed or fails has its leftovers removed before this returns, unless
+/// something it started may still write or `leased` says the lease is lost.
 pub fn write_commit_graph(
     dir: &Path,
     caps: Caps,
     opts: &MirrorOptions,
     deadline: Duration,
     log: &Path,
+    leased: &dyn Fn() -> bool,
 ) -> Result<RefFetchOutcome> {
     use std::io::Read;
-    use std::os::unix::process::CommandExt;
     if deadline.is_zero() {
         return Ok(RefFetchOutcome::Failed("fetch deadline elapsed".into()));
     }
@@ -1212,31 +1352,26 @@ pub fn write_commit_graph(
     }
     let log_file =
         std::fs::File::create(log).with_context(|| format!("creating {}", log.display()))?;
-    let child = opts
-        .git(Some(dir))
-        .args([
-            "-c",
-            "commitGraph.changedPathsVersion=2",
-            "commit-graph",
-            "write",
-            "--reachable",
-            "--changed-paths",
-            split,
-            "--no-progress",
-        ])
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(log_file)
-        .process_group(0)
-        .spawn()
-        .context("spawning git commit-graph")?;
+    let mut cmd = opts.git(Some(dir));
+    cmd.args([
+        "-c",
+        "commitGraph.changedPathsVersion=2",
+        "commit-graph",
+        "write",
+        "--reachable",
+        "--changed-paths",
+        split,
+        "--no-progress",
+    ])
+    .env("GIT_NO_LAZY_FETCH", "1");
+    let git =
+        Git::lead(&cmd, Stdio::null(), log_file.into()).context("spawning git commit-graph")?;
     let limits = Limits {
         deadline: Some(remaining),
         stall: None,
-        group: true,
     };
-    let outcome = match watch_fetch(child, dir, caps, opts, None, limits)? {
+    let (fetch, end) = watch_fetch(git, dir, caps, opts, None, limits)?;
+    let outcome = match fetch {
         Fetch::Done => {
             return Ok(if v2_graph_layers(dir)? {
                 RefFetchOutcome::Done
@@ -1253,7 +1388,23 @@ pub fn write_commit_graph(
             RefFetchOutcome::Failed(format!("{reason} {text}"))
         }
     };
-    clean_commit_graph(dir, Duration::ZERO)?;
+    // The caller logs the reason of a failed write.
+    let slow = end.slow().map_or_else(String::new, |s| s + "; ");
+    let outcome = match outcome {
+        RefFetchOutcome::OverCap(r) => RefFetchOutcome::OverCap(slow + &r),
+        RefFetchOutcome::Failed(r) => RefFetchOutcome::Failed(slow + &r),
+        done => done,
+    };
+    if end.how != GitEnd::NotEnded && leased() {
+        // A git that failed by itself removed its own lock: one that is here
+        // is another's, whatever its age, and then nothing is removed.
+        let left_over = if end.how == GitEnd::Killed {
+            Duration::ZERO
+        } else {
+            Duration::MAX
+        };
+        clean_commit_graph(dir, left_over)?;
+    }
     Ok(outcome)
 }
 
@@ -1391,6 +1542,121 @@ mod tests {
             clean_fetch_temp_files(&root.path().join("none"), Duration::ZERO).unwrap(),
             FetchArea::Ready
         );
+    }
+
+    /// As [`Git::lead`] does a git, runs a shell that starts a helper outside
+    /// the process group. The helper writes `late` when it ends: after
+    /// `seconds`, or when `out` has gone with the test's directory.
+    fn led(dir: &Path, seconds: &str) -> Git {
+        const SCRIPT: &str = r#"perl -MPOSIX -e 'my $s = shift; POSIX::setsid();
+            open F, ">out"; close F; my $end = time + $s;
+            while (time < $end && -e "out") { select undef, undef, undef, 0.02 }
+            open F, ">late"' "$1" &
+            until [ -e out ]; do sleep 0.01; done; : >go; exec sleep 60"#;
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", &format!("cd '{}'; {SCRIPT}", dir.display())])
+            .args(["sh", seconds]);
+        let git = Git::lead(&cmd, Stdio::null(), Stdio::null()).unwrap();
+        while !dir.join("go").exists() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        git
+    }
+
+    fn there(pid: u32) -> bool {
+        // SAFETY: signal 0 sends nothing; no memory is touched.
+        #[allow(unsafe_code)]
+        let r = unsafe { libc::kill(libc::pid_t::try_from(pid).unwrap(), 0) };
+        r == 0
+    }
+
+    /// Git has ended with the last process it started, also one that a kill
+    /// of the group did not reach. Our other children do not count: they do
+    /// not inherit the pipe.
+    #[test]
+    fn the_end_of_git_is_the_end_of_all_it_started() {
+        let d = tempfile::tempdir().unwrap();
+        let git = led(d.path(), "2");
+        let mut other = Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = git.child.id();
+        assert_eq!(git.end().how, GitEnd::Killed);
+        assert!(d.path().join("late").exists());
+        assert!(!there(pid), "git was not reaped");
+        other.kill().unwrap();
+        other.wait().unwrap();
+    }
+
+    /// One that lives on ends the wait at its bound, and git is reaped.
+    #[test]
+    fn a_live_helper_ends_the_wait_at_its_bound() {
+        let d = tempfile::tempdir().unwrap();
+        let git = led(d.path(), "60");
+        let pid = git.child.id();
+        let ended = git.end();
+        assert_eq!(ended.how, GitEnd::NotEnded);
+        assert!(!there(pid), "git was not reaped");
+        let slow = ended.slow().unwrap();
+        assert!(slow.contains("may still run"), "{slow}");
+    }
+
+    /// Children that another thread starts while git is started do not get
+    /// the pipe: git's end is not the end of theirs.
+    #[test]
+    fn a_child_started_at_the_same_moment_does_not_hold_the_pipe() {
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let mut others = std::thread::scope(|s| {
+            let start = || {
+                let mut all = Vec::new();
+                while !done.load(std::sync::atomic::Ordering::Relaxed) && all.len() < 2000 {
+                    all.push(Command::new("sleep").arg("60").spawn().unwrap());
+                }
+                all
+            };
+            let others = s.spawn(start);
+            let mut cmd = Command::new("sleep");
+            cmd.arg("60");
+            let slow = (0..50).find_map(|_| {
+                let git = Git::lead(&cmd, Stdio::null(), Stdio::null()).unwrap();
+                git.end().slow()
+            });
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            (others.join().unwrap(), slow)
+        });
+        for other in &mut others.0 {
+            other.kill().unwrap();
+            other.wait().unwrap();
+        }
+        assert_eq!(others.1, None);
+    }
+
+    /// A git whose end cannot be read is not taken for one that exited.
+    #[test]
+    fn an_unknown_end_is_not_an_exit() {
+        let cmd = Command::new("true");
+        let git = Git::lead(&cmd, Stdio::null(), Stdio::null()).unwrap();
+        let pid = libc::pid_t::try_from(git.child.id()).unwrap();
+        // Reaped behind its back, so that waiting for it fails.
+        // SAFETY: waitpid(2) accepts a null status and touches no memory.
+        #[allow(unsafe_code)]
+        let r = unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+        assert_eq!(r, pid);
+        assert_eq!(git.end().how, GitEnd::NotEnded);
+    }
+
+    /// A git that cannot be started is an error of its own, not a failed
+    /// fetch with the shell's text.
+    #[test]
+    fn a_git_that_is_not_there_is_an_error() {
+        let d = tempfile::tempdir().unwrap();
+        let cmd = Command::new(d.path().join("no-git"));
+        let git = Git::lead(&cmd, Stdio::null(), Stdio::null()).unwrap();
+        let opts = MirrorOptions::new(d.path(), d.path());
+        let caps = Caps {
+            max_pack_bytes: 1,
+            max_blobs: 1,
+        };
+        let e = watch_fetch(git, d.path(), caps, &opts, None, Limits::default()).unwrap_err();
+        assert_eq!(e.to_string(), "starting git");
     }
 
     #[test]

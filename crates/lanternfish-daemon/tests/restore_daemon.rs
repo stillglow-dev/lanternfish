@@ -471,6 +471,93 @@ fn restore_cannot_regrant(hand_copy: bool) {
     drop(d);
 }
 
+/// The dependency graph in `deps/` never outlives the state it was built
+/// from: `restore` removes it before it puts the store in place, and fails,
+/// with the old store in place, when it cannot.
+#[test]
+fn restore_removes_the_dependency_graph() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let w = world(dir.path());
+    common::private_data_dir(&w.config);
+    let backup = dir.path().join("state.backup");
+    let run = |cmd: &str| {
+        let out = run_cli(&[cmd], &w.config, &backup);
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let deps = w.data.join("deps");
+    let fill = |d: &Path| {
+        std::fs::create_dir_all(d.join("build")).unwrap();
+        for f in ["CURRENT", "graph-1.db", "build/out"] {
+            std::fs::write(d.join(f), "x").unwrap();
+        }
+        std::fs::write(d.join("lock"), lanternfish_daemon::deps_build::LOCK_MARK).unwrap();
+    };
+    fill(&deps);
+    let (ok, err) = run("backup");
+    assert!(ok, "{err}");
+    assert!(deps.join("graph-1.db").exists(), "backup leaves it");
+
+    // A backup that is not sound changes nothing.
+    let bad = dir.path().join("bad.backup");
+    std::fs::write(&bad, "not a store").unwrap();
+    assert!(!run_cli(&["restore"], &w.config, &bad).status.success());
+    assert!(deps.join("graph-1.db").exists());
+
+    // Nor does a restore while a builder still runs, whose daemon may be gone.
+    let store = default_path(&w.data);
+    let before = std::fs::read(&store).unwrap();
+    let held = std::fs::File::open(deps.join("lock")).unwrap();
+    held.try_lock().unwrap();
+    let (ok, err) = run("restore");
+    assert!(!ok && err.contains("another build is running"), "{err}");
+    assert!(deps.join("graph-1.db").exists());
+    assert_eq!(std::fs::read(&store).unwrap(), before);
+    drop(held);
+
+    let (ok, err) = run("restore");
+    assert!(ok, "{err}");
+    assert!(std::fs::symlink_metadata(&deps).is_err());
+
+    // What is not the program's stays and is named, and that is no failure.
+    fill(&deps);
+    std::fs::write(deps.join("notes.txt"), "x").unwrap();
+    let (ok, err) = run("restore");
+    assert!(ok, "{err}");
+    assert!(
+        err.contains("deps_cleanup_failed") && err.contains("notes.txt"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read_dir(&deps).unwrap().count(), 1);
+    std::fs::remove_dir_all(&deps).unwrap();
+
+    // A link is nothing the program made: it stays, and what it names too.
+    let elsewhere = dir.path().join("elsewhere");
+    fill(&elsewhere);
+    std::os::unix::fs::symlink(&elsewhere, &deps).unwrap();
+    let (ok, err) = run("restore");
+    assert!(ok, "{err}");
+    assert!(deps.join("build/out").exists());
+    std::fs::remove_file(&deps).unwrap();
+
+    // It cannot be removed (from a directory nobody may write): no restore.
+    // Root may remove it all the same.
+    if lanternfish_scm::secfile::Ids::current().euid != 0 {
+        use std::os::unix::fs::PermissionsExt;
+        let mode =
+            |m| std::fs::set_permissions(&w.data, std::fs::Permissions::from_mode(m)).unwrap();
+        fill(&deps);
+        let before = std::fs::read(&store).unwrap();
+        mode(0o500);
+        let (ok, err) = run("restore");
+        mode(0o700);
+        assert!(!ok && err.contains("deps"), "{err}");
+        assert_eq!(std::fs::read(&store).unwrap(), before);
+    }
+}
+
 #[test]
 fn restore_subcommand_cannot_regrant_revoked_access() {
     restore_cannot_regrant(false);

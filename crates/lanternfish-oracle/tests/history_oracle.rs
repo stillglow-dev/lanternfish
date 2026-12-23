@@ -245,6 +245,7 @@ fn run_with_mirror_graph(algo: HashAlgo, hidden: Hidden) {
         &MirrorOptions::new(&scratch, &scratch),
         Duration::from_secs(120),
         &scratch.join("graph.log"),
+        &|| true,
     )
     .unwrap();
     let version = lanternfish_core::git::hardened_git()

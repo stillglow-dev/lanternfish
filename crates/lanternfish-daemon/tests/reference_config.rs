@@ -125,6 +125,7 @@ fn tables() -> BTreeMap<&'static str, Vec<&'static str>> {
         ("grant", fields::<GrantConfig>()),
         ("secrets", fields::<SecretsConfig>()),
         ("history", fields::<HistoryConfig>()),
+        ("deps", fields::<DepsConfig>()),
         ("quickstart", fields::<QuickstartConfig>()),
     ])
 }

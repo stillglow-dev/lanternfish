@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use lanternfish_core::{Engine, fixtures};
+use lanternfish_daemon::deps_build::LOCK_MARK;
 use lanternfish_index::SpikeEngine;
 use lanternfish_scm::caps::{HostCaps, HostKind};
 use lanternfish_scm::fetch::{MARKER, mirror_dir};
@@ -912,4 +913,468 @@ scopes = ["read_api", "sudo", "read_repository"]
         );
         assert!(!out.contains('{'), "{args:?}: {out}");
     }
+}
+
+/// A config with the index and the serve role and no host: its first index
+/// run publishes a generation of no repositories.
+fn deps_config(root: &Path, serve: &str, deps: &str) -> std::path::PathBuf {
+    let tokens = root.join("tokens.json");
+    private_file(&tokens, r#"{"tokens": []}"#);
+    let config = root.join("lanternfish.toml");
+    std::fs::write(
+        &config,
+        format!(
+            r#"
+data_dir = "{data}"
+roles = ["index", "serve"]
+[serve]
+listen = "127.0.0.1:0"
+{serve}
+[ops]
+listen = "127.0.0.1:0"
+[auth]
+mode = "static"
+static_tokens = "{tokens}"
+[index]
+disk_floor_gb = 0
+{deps}
+"#,
+            data = root.join("data").display(),
+            tokens = tokens.display(),
+        ),
+    )
+    .unwrap();
+    config
+}
+
+/// `check-config` or `run`: whether it succeeded, and its stderr. Only for
+/// a `run` that must refuse to start.
+fn deps_cli(cmd: &str, config: &Path, seam: Option<&str>) -> (bool, String) {
+    let mut c = Command::new(bin());
+    c.args([cmd, "--config"])
+        .arg(config)
+        .env_remove("LANTERNFISH_TEST_DEPS")
+        .stdin(Stdio::null());
+    if let Some(v) = seam {
+        c.env("LANTERNFISH_TEST_DEPS", v);
+    }
+    let out = c.output().unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// `[deps]`: `check-config` and `run` refuse what this version cannot do
+/// and values that make no sense, and name the key.
+#[test]
+fn deps_settings_are_checked() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let root = dir.path();
+    let not_yet = "deps.enabled = true is not available in this version; leave it false";
+    for cmd in ["check-config", "run"] {
+        let c = deps_config(root, "", "[deps]\nenabled = true");
+        // Only the exact value `1` opens the exception for tests.
+        for seam in [None, Some("0"), Some("")] {
+            let (ok, err) = deps_cli(cmd, &c, seam);
+            assert!(!ok && err.contains(not_yet), "{cmd} {seam:?}: {err}");
+        }
+        for (serve, deps, want) in [
+            ("", "build_memory_mb = 511", "deps.build_memory_mb"),
+            ("", "release_files = 0", "deps.release_files"),
+            (
+                "",
+                "release_names = [\"ok/*\", \"x[\"]",
+                "deps.release_names",
+            ),
+            ("", "release_names = [\"\"]", "deps.release_names"),
+            ("", "release_name = []", "release_name"),
+            ("arm = \"search\"", "enabled = true", "[deps] enabled"),
+        ] {
+            let c = deps_config(root, serve, &format!("[deps]\n{deps}"));
+            let (ok, err) = deps_cli(cmd, &c, Some("1"));
+            assert!(!ok && err.contains(want), "{cmd} {deps}: {err}");
+        }
+    }
+    for deps in [
+        "",
+        "[deps]",
+        "[deps]\nenabled = false\nbuild_memory_mb = 512\nrelease_files = 1\nrelease_names = []",
+        "[deps]\nrelease_names = [\"release/*\"]",
+    ] {
+        let (ok, err) = deps_cli("check-config", &deps_config(root, "", deps), None);
+        assert!(ok, "{deps}: {err}");
+    }
+    let c = deps_config(root, "", "[deps]\nenabled = true");
+    let (ok, err) = deps_cli("check-config", &c, Some("1"));
+    assert!(ok, "{err}");
+}
+
+/// `/readyz` with what differs between any two runs taken out: every age,
+/// lag and time.
+fn readyz_shape(ops: &str) -> (u16, Value) {
+    fn strip(v: &mut Value) {
+        match v {
+            Value::Object(m) => {
+                m.retain(|k, _| !k.ends_with("_s") && !k.ends_with("_ms"));
+                m.values_mut().for_each(strip);
+            }
+            Value::Array(a) => a.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    let (st, b) = request(ops, "GET", "/readyz", None, b"");
+    let mut v = serde_json::from_slice(&b).unwrap();
+    strip(&mut v);
+    (st, v)
+}
+
+/// With `[deps]` on (tests only), the daemon runs the build thread, whose
+/// builder always fails: `/metrics` counts it, `/readyz` and the rest of
+/// the daemon are as without it. With the setting off there is no trace.
+#[test]
+fn deps_builds_fail_alone() {
+    let run = |deps: &str| {
+        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let c = deps_config(dir.path(), "", deps);
+        let mut d = common::spawn(&c, &[("LANTERNFISH_TEST_DEPS", "1".into())]);
+        d.wait_query(Duration::from_secs(60));
+        let ops = d.wait_ops(Duration::from_secs(60));
+        (dir, d, ops)
+    };
+    let metrics = |ops: &str| {
+        let (st, b) = request(ops, "GET", "/metrics", None, b"");
+        assert_eq!(st, 200);
+        String::from_utf8(b).unwrap()
+    };
+    let (off_dir, off, off_ops) = run("");
+    let (on_dir, mut on, on_ops) = run("[deps]\nenabled = true");
+    const FAILED: &str = "lf_deps_builds_total{outcome=\"failed\"} ";
+    let m = common::eventually(Duration::from_secs(60), "a failed build", || {
+        let m = metrics(&on_ops);
+        m.lines()
+            .find_map(|l| l.strip_prefix(FAILED))
+            .is_some_and(|n| n != "0")
+            .then_some(m)
+    });
+    for l in [
+        "lf_deps_builds_total{outcome=\"ok\"} 0",
+        "lf_deps_builds_total{outcome=\"disk_floor\"} 0",
+        "lf_deps_graph_bytes 0",
+    ] {
+        assert!(m.lines().any(|x| x == l), "{l}: {m}");
+    }
+    assert!(m.contains("\nlf_deps_last_build_seconds "), "{m}");
+    // No build has succeeded, so there is no time of one.
+    assert!(
+        !m.contains("\nlf_deps_last_success_timestamp_seconds "),
+        "{m}"
+    );
+    assert!(
+        on.log
+            .lock()
+            .unwrap()
+            .contains("no builder in this version"),
+        "{}",
+        on.log.lock().unwrap()
+    );
+    assert!(!on_dir.path().join("data/deps/CURRENT").exists());
+
+    let (st, ready) = readyz_shape(&on_ops);
+    assert_eq!(st, 200, "{ready}");
+    assert_eq!((st, ready), readyz_shape(&off_ops));
+    assert!(!metrics(&off_ops).contains("lf_deps_"));
+    assert!(!off_dir.path().join("data/deps").exists());
+    drop(off);
+
+    common::send_sigterm(&on.child);
+    let status = common::eventually(Duration::from_secs(30), "exit after SIGTERM", || {
+        on.child.try_wait().unwrap()
+    });
+    assert!(status.success(), "{status:?}");
+}
+
+/// `check-config` runs before every `run`: a disk that is under the floor
+/// only for what `run` removes at its start is not refused, and nothing is
+/// changed.
+#[test]
+fn check_config_counts_what_run_removes_as_free() {
+    const MIB: u64 = 1 << 20;
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let config = |deps: &str| {
+        let c = deps_config(dir.path(), "", deps);
+        let text = std::fs::read_to_string(&c).unwrap();
+        std::fs::write(&c, text.replace("disk_floor_gb = 0", "disk_floor_gb = 1")).unwrap();
+        c
+    };
+    let c = config("");
+    let deps = dir.path().join("data/deps");
+    std::fs::create_dir_all(dir.path().join("data/index")).unwrap();
+    std::fs::create_dir_all(deps.join("build")).unwrap();
+    std::fs::write(deps.join("lock"), LOCK_MARK).unwrap();
+    common::private_data_dir(&c);
+    let write =
+        |f: &str, mib: u64| std::fs::write(deps.join(f), vec![1u8; (mib * MIB) as usize]).unwrap();
+    let check = |c: &Path, short_mib: u64| {
+        let out = Command::new(bin())
+            .args(["check-config", "--config"])
+            .arg(c)
+            .env("LANTERNFISH_TEST_DEPS", "1")
+            .env(
+                "LANTERNFISH_TEST_FREE_BYTES",
+                ((1 << 30) - short_mib * MIB).to_string(),
+            )
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr).into_owned();
+        let ok = out.status.success();
+        assert!(ok || err.contains("below index.disk_floor_gb"), "{err}");
+        (ok, err)
+    };
+    assert!(!check(&c, 1).0, "nothing to remove");
+    write("build/out", 8);
+    let (ok, err) = check(&c, 7);
+    assert!(ok, "{err}");
+    let said = ["deps", "`run` removes up to 8 MiB", "disk_floor_gb"];
+    assert!(said.iter().all(|s| err.contains(s)), "{err}");
+    assert!(!check(&c, 9).0, "not enough");
+    // Read only.
+    assert_eq!(std::fs::read_dir(&deps).unwrap().count(), 2);
+    assert_eq!(
+        std::fs::read(deps.join("build/out")).unwrap().len(),
+        8 << 20
+    );
+
+    // What `run` leaves is not counted: a file with a second name, what is
+    // not the program's, all of it while a builder still writes.
+    std::fs::hard_link(deps.join("build/out"), dir.path().join("second")).unwrap();
+    assert!(!check(&c, 1).0, "a second name");
+    std::fs::remove_file(dir.path().join("second")).unwrap();
+    std::fs::rename(deps.join("build"), deps.join("theirs")).unwrap();
+    assert!(!check(&c, 1).0, "not the program's");
+    std::fs::rename(deps.join("theirs"), deps.join("build")).unwrap();
+    std::fs::write(deps.join("lock"), "").unwrap();
+    assert!(!check(&c, 1).0, "no mark");
+    std::fs::write(deps.join("lock"), LOCK_MARK).unwrap();
+    let held = std::fs::File::open(deps.join("lock")).unwrap();
+    held.try_lock().unwrap();
+    assert!(!check(&c, 1).0, "a builder writes");
+    drop(held);
+    assert!(check(&c, 1).0);
+
+    // With the setting on, the graph in use stays.
+    write("graph-1.db", 8);
+    let current = json!({
+        "file": "graph-1.db", "len": 8 * MIB, "blake3": "0".repeat(64),
+        "format": "f", "input": "0".repeat(64),
+    });
+    std::fs::write(deps.join("CURRENT"), current.to_string()).unwrap();
+    assert!(check(&c, 12).0, "the setting off");
+    let on = config("[deps]\nenabled = true");
+    assert!(!check(&on, 12).0, "the setting on");
+    assert!(check(&on, 7).0);
+}
+
+/// With `[deps]` off, the index role removes the graph and what a killed
+/// build left, and nothing else differs. A process without the index role
+/// builds nothing and leaves `deps/` alone.
+#[test]
+fn deps_files_go_with_the_setting() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let c = deps_config(dir.path(), "", "");
+    let deps = dir.path().join("data/deps");
+    let fill = || {
+        std::fs::create_dir_all(deps.join("build")).unwrap();
+        for f in ["CURRENT", "graph-1.db", "build/out"] {
+            std::fs::write(deps.join(f), "x").unwrap();
+        }
+        std::fs::write(deps.join("lock"), LOCK_MARK).unwrap();
+    };
+    fill();
+    common::private_data_dir(&c);
+    let run = |c: &Path| {
+        let mut d = common::spawn(c, &[("LANTERNFISH_TEST_DEPS", "1".into())]);
+        d.wait_query(Duration::from_secs(60));
+        let ops = d.wait_ops(Duration::from_secs(60));
+        (d, ops)
+    };
+    let metrics = |ops: &str| {
+        let (st, b) = request(ops, "GET", "/metrics", None, b"");
+        assert_eq!(st, 200);
+        String::from_utf8(b).unwrap()
+    };
+    let (d, ops) = run(&c);
+    common::eventually(Duration::from_secs(60), "deps/ is removed", || {
+        (!deps.exists()).then_some(())
+    });
+    assert!(!metrics(&ops).contains("lf_deps_"));
+    drop(d);
+
+    // A removal that ended just before its last step is finished.
+    let moved = deps.with_file_name("deps.removed");
+    std::fs::create_dir(&deps).unwrap();
+    std::fs::write(&moved, LOCK_MARK).unwrap();
+    let (d, _) = run(&c);
+    common::eventually(Duration::from_secs(60), "the last step", || {
+        (!deps.exists() && !moved.exists()).then_some(())
+    });
+    drop(d);
+
+    // Serve alone, over the generation the first process published, with
+    // the setting off and on.
+    fill();
+    for on in ["", "[deps]\nenabled = true"] {
+        let c = deps_config(dir.path(), "", on);
+        let text = std::fs::read_to_string(&c).unwrap();
+        std::fs::write(&c, text.replace("[\"index\", \"serve\"]", "[\"serve\"]")).unwrap();
+        let (mut d, ops) = run(&c);
+        assert!(!metrics(&ops).contains("lf_deps_"), "{on}");
+        common::send_sigterm(&d.child);
+        let status = common::eventually(Duration::from_secs(30), "exit after SIGTERM", || {
+            d.child.try_wait().unwrap()
+        });
+        assert!(status.success(), "{status:?}");
+        // The whole life of the process touched nothing.
+        assert!(deps.join("build/out").exists(), "{on}");
+        assert!(!d.log.lock().unwrap().contains("deps_"), "{on}");
+    }
+}
+
+/// Every entry below `p` with its kind, mode, time and content.
+fn tree(p: &Path) -> Vec<String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let m = std::fs::symlink_metadata(p).unwrap();
+    let t = m.file_type();
+    let content = match () {
+        _ if t.is_file() => format!("{:?}", std::fs::read(p).unwrap()),
+        _ if t.is_symlink() => format!("{:?}", std::fs::read_link(p).unwrap()),
+        _ => format!("dir {} fifo {}", t.is_dir(), t.is_fifo()),
+    };
+    let time = (m.mtime(), m.mtime_nsec(), m.ino());
+    let mut v = vec![format!("{p:?} {:o} {time:?} {content}", m.mode())];
+    if t.is_dir() {
+        let mut names: Vec<_> = std::fs::read_dir(p)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        names.sort();
+        v.extend(names.iter().flat_map(|n| tree(n)));
+    }
+    v
+}
+
+/// With a wrong `data_dir` what is at `deps/` is somebody else's. With the
+/// setting off a start leaves it as it is, whatever its names, and says
+/// nothing about it.
+#[test]
+fn deps_of_somebody_else_stay() {
+    let full = |d: &Path, lock: &[u8]| {
+        std::fs::create_dir_all(d.join("build/more")).unwrap();
+        for f in ["CURRENT", "CURRENT.tmp", "graph-1.db", "build/more/x"] {
+            std::fs::write(d.join(f), "theirs").unwrap();
+        }
+        std::fs::write(d.join("lock"), lock).unwrap();
+    };
+    type Put<'a> = &'a dyn Fn(&Path);
+    let shapes: [(&str, Put<'_>); 6] = [
+        ("a plain file", &|d| std::fs::write(d, "theirs").unwrap()),
+        ("no lock", &|d| {
+            full(d, b"");
+            std::fs::remove_file(d.join("lock")).unwrap();
+        }),
+        ("an empty lock", &|d| full(d, b"")),
+        ("a lock of theirs", &|d| full(d, b"4711\n")),
+        ("a link", &|d| {
+            let theirs = d.with_file_name("theirs");
+            full(&theirs, b"");
+            std::os::unix::fs::symlink(theirs, d).unwrap();
+        }),
+        ("an empty directory", &|d| std::fs::create_dir(d).unwrap()),
+    ];
+    for (what, put) in shapes {
+        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let c = deps_config(dir.path(), "", "");
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let deps = data.join("deps");
+        put(&deps);
+        let look = || {
+            let theirs = data.join("theirs");
+            let t = theirs.exists().then(|| tree(&theirs));
+            (tree(&deps), t)
+        };
+        let before = look();
+        let mut d = common::spawn(&c, &[]);
+        d.wait_query(Duration::from_secs(60));
+        common::send_sigterm(&d.child);
+        let status = common::eventually(Duration::from_secs(30), "exit after SIGTERM", || {
+            d.child.try_wait().unwrap()
+        });
+        assert!(status.success(), "{what}: {status:?}");
+        assert!(deps.symlink_metadata().is_ok(), "{what} is gone");
+        assert_eq!(look(), before, "{what}");
+        assert!(!d.log.lock().unwrap().contains("deps_"), "{what}");
+    }
+}
+
+/// The process ends only when the thread of the graph builds has: what that
+/// thread does after the shutdown is still logged.
+#[test]
+fn a_shutdown_waits_for_the_deps_thread() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let end = |d: &mut common::Daemon| {
+        let status = common::eventually(Duration::from_secs(30), "the end", || {
+            d.child.try_wait().unwrap()
+        });
+        assert!(status.success(), "{status:?}");
+    };
+    // A generation, without which no build is due.
+    let mut d = common::spawn(&deps_config(dir.path(), "", ""), &[]);
+    d.wait_query(Duration::from_secs(60));
+    common::eventually(Duration::from_secs(60), "a generation", || {
+        dir.path().join("data/index/CURRENT").exists().then_some(())
+    });
+    common::send_sigterm(&d.child);
+    end(&mut d);
+
+    // The thread asks for the free disk space, and a FIFO holds it there.
+    let fifo = dir.path().join("free");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let env = [
+        ("LANTERNFISH_TEST_DEPS", "1".to_string()),
+        (
+            "LANTERNFISH_TEST_FREE_BYTES_FILE",
+            fifo.display().to_string(),
+        ),
+    ];
+    let c = deps_config(dir.path(), "", "[deps]\nenabled = true");
+    let mut d = common::spawn(&c, &env);
+    d.wait_query(Duration::from_secs(60));
+    // Opens once somebody reads.
+    let mut held = common::eventually(Duration::from_secs(60), "a reader", || {
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).custom_flags(libc::O_NONBLOCK);
+        o.open(&fifo).ok()
+    });
+    common::send_sigterm(&d.child);
+    common::eventually(Duration::from_secs(60), "the shutdown", || {
+        let log = d.log.lock().unwrap();
+        log.contains("\"event\":\"shutdown\"").then_some(())
+    });
+    held.write_all(b"no number").expect("the thread still runs");
+    drop(held);
+    end(&mut d);
+    let what = "the thread's last event";
+    common::eventually(Duration::from_secs(10), what, || {
+        let log = d.log.lock().unwrap();
+        log.contains("deps_disk_floor").then_some(())
+    });
+    assert!(!d.log.lock().unwrap().contains("deps_stop_timeout"));
 }
