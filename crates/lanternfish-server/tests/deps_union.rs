@@ -1829,3 +1829,90 @@ fn a_frozen_arm_names_the_first_cut_alone() {
     let every: BTreeSet<&str> = cases.iter().map(|c| c.0).collect();
     assert_eq!(live, every, "a live arm names both cuts of each tool");
 }
+
+// ---------------------------------------------------------------------------
+// The size cut's hint and `max_depth`
+// ---------------------------------------------------------------------------
+
+/// A publisher of `npm:cut-root` with more dependents than a detailed answer
+/// holds, and one dependent of a dependent, so `max_depth` 1 cuts too.
+fn deep_specs() -> Vec<RepoSpec> {
+    let manifest = |name: &str, dep: Option<&str>| {
+        let mut p = json!({"name": name, "version": "1.0.0"});
+        if let Some(d) = dep {
+            p["dependencies"] = json!({d: "^1.0.0"});
+        }
+        p.to_string()
+    };
+    // Each row cites its manifest: a long path makes a few repos enough.
+    let dir = vec!["d".repeat(200); 5].join("/");
+    let mut v: Vec<RepoSpec> = vec![
+        (
+            "h/root",
+            "main",
+            vec![("main", vec![("package.json", manifest("cut-root", None))])],
+        ),
+        (
+            "h/far",
+            "main",
+            vec![(
+                "main",
+                vec![("package.json", manifest("cut-far", Some("cut-near00")))],
+            )],
+        ),
+    ];
+    v.extend((0..48).map(|i| {
+        let name = format!("cut-near{i:02}");
+        (
+            leak(format!("h/near{i:02}")),
+            "main",
+            vec![(
+                "main",
+                vec![(
+                    leak(format!("{dir}/package.json")),
+                    manifest(&name, Some("cut-root")),
+                )],
+            )],
+        )
+    }));
+    v
+}
+
+/// A size cut's hint names `max_depth` too, for the caller whose answer names
+/// every cut and for no other: at each of the three places that pass that on.
+/// The followup and union code serve frozen arms only, so their live side is
+/// asked of them directly.
+#[test]
+fn a_size_cut_names_max_depth_where_the_answer_names_every_cut() {
+    let dir = fixture_dir::fixture_dir();
+    let m = make_corpus(&dir.join("mirrors"), "deep", deep_specs());
+    let side = side(&m, &dir.join("full"));
+    let db = DepsDb::open(&side.graph).unwrap();
+    let tool = "lf_deps_impact";
+    let args =
+        json!({"repo": "h/root", "max_depth": 1, "limit": 200, "response_format": "detailed"});
+    let alice = Principal::user("alice");
+    let told = |path: &str, envelope: &Value, every_cut: bool| {
+        let t = &envelope["truncation_reason"];
+        assert_eq!(t["kind"], "cap", "{path}: {t}");
+        let hint = t["hint"].as_str().unwrap();
+        assert!(
+            hint.starts_with("response size cap: lower limit, narrow"),
+            "{path}: {hint}"
+        );
+        assert_eq!(hint.contains("max_depth"), every_cut, "{path}: {hint}");
+    };
+    let served = |arm| answer(&open(&side, arm), "alice", tool, &args)["ok"].clone();
+    let live = open(&side, Arm::Deps);
+
+    told("deps", &served(Arm::Deps), true);
+    told("deps, frozen", &served(Arm::Deps1), false);
+
+    let v = deps_followup::call(&live, &db, &alice, tool, &args).unwrap();
+    told("followup", &v, true);
+    told("followup, frozen", &served(Arm::Deps1Followup), false);
+
+    let v = deps_union::call(&live, &db, &alice, tool, &args, CancelToken::new()).unwrap();
+    told("union", &v, true);
+    told("union, frozen", &served(Arm::Deps1Union), false);
+}
