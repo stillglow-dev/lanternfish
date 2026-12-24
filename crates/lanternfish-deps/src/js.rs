@@ -61,6 +61,7 @@ use crate::parser::{
     EcosystemParser, FileKind, FileRequest, ParseInput, ParseOutput, ParserGroup, SourceFile,
     basename, classify_role, detect_by_basename, dirname, ups,
 };
+use crate::work::Budget;
 
 /// npm / pnpm / yarn / bun extractor.
 #[derive(Debug, Default, Clone, Copy)]
@@ -493,13 +494,20 @@ impl Lock {
 
     /// npm: the name of the package that it has for `d`, declared as `spec`
     /// in `dir`, if it was written for that specifier.
-    fn taken<'l>(&'l self, at: &str, dir: &str, d: &'l Decl, spec: &str) -> Option<&'l str> {
+    fn taken<'l>(
+        &'l self,
+        at: &str,
+        dir: &str,
+        d: &'l Decl,
+        spec: &str,
+        work: &Budget,
+    ) -> Option<&'l str> {
         let Lock::Npm { asked, .. } = self else {
             return None;
         };
         let rel = dir.strip_prefix(at).unwrap_or(dir).trim_start_matches('/');
         let written = asked.get(&(rel.to_string(), d.raw_name.clone()))?;
-        let found = lookup_lock(self, at, dir, d, spec)?;
+        let found = lookup_lock(self, at, dir, d, spec, work)?;
         (written == spec).then(|| found.name.as_deref().unwrap_or(&d.raw_name))
     }
 
@@ -551,7 +559,15 @@ struct Extractor<'a> {
     out: ParseOutput,
     facts: HashMap<usize, usize>,
     capped: HashSet<usize>,
+    /// For what is compared for each package with what is above it.
+    work: std::rc::Rc<Budget>,
 }
+
+/// The steps of [`Limits::max_steps`] that one here counts as: it is a pattern
+/// that is compared, or a name that is looked up.
+const STEP: usize = 5;
+/// Most workspaces that one package can be a member of.
+const MAX_ROOTS: usize = 16;
 
 impl<'a> Extractor<'a> {
     fn new(input: &'a ParseInput<'a>) -> Self {
@@ -560,6 +576,7 @@ impl<'a> Extractor<'a> {
             out: ParseOutput::default(),
             facts: HashMap::new(),
             capped: HashSet::new(),
+            work: std::rc::Rc::new(Budget::new(input.limits.max_steps / STEP)),
         }
     }
 
@@ -1316,7 +1333,9 @@ impl<'a> Extractor<'a> {
         for (dir, ws) in workspaces {
             root(dir.as_str(), &ws.globs, true);
         }
-        let places: Vec<Place<'_>> = pkgs.iter().map(|p| place_of(&p.dir, &roots)).collect();
+        let work = self.work.clone();
+        let places = pkgs.iter().map(|p| place_of(&p.dir, &roots, &work));
+        let places: Vec<Place<'_>> = places.collect();
         // Each module's workspace root directory.
         let ws_root: Vec<&str> = places.iter().map(|p| p.root).collect();
         let managers: HashMap<&str, Manager> = places
@@ -1336,6 +1355,18 @@ impl<'a> Extractor<'a> {
                     .entry(Coordinate::new(Ecosystem::Npm, n).name)
                     .or_default()
                     .push(i);
+            }
+        }
+
+        // The first two of each name in a workspace: one can be who asks.
+        let mut by_root: HashMap<&str, HashMap<&str, Vec<usize>>> = HashMap::new();
+        for (name, all) in &by_name {
+            for &i in all {
+                let Some(root) = ws_root.get(i) else { continue };
+                let same = by_root.entry(root).or_default().entry(name).or_default();
+                if same.len() < 2 {
+                    same.push(i);
+                }
             }
         }
 
@@ -1482,11 +1513,8 @@ impl<'a> Extractor<'a> {
             let root_dir = ws_root.get(i).copied().unwrap_or(&p.dir);
             let place = places.get(i);
             let siblings = |target: &str| -> Option<usize> {
-                by_name.get(target).and_then(|c| {
-                    c.iter()
-                        .copied()
-                        .find(|&j| j != i && ws_root.get(j).copied() == Some(root_dir))
-                })
+                let same = by_root.get(&root_dir)?.get(target)?;
+                same.iter().copied().find(|&j| j != i)
             };
             // A lockfile that does not have the folder is not its own, when it
             // may be no member.
@@ -1514,6 +1542,9 @@ impl<'a> Extractor<'a> {
             }
             if p.twice && manager.may_be_bun() {
                 unsure.insert(not_in_full::ENTRY);
+            }
+            if place.is_some_and(|p| p.cut) {
+                unsure.insert(not_in_full::WORK);
             }
 
             for d in &p.deps {
@@ -1576,6 +1607,10 @@ impl<'a> Extractor<'a> {
                 let change_at = |root: &str| {
                     let of_root = by_dir.get(root).and_then(|&i| pkgs.get(i));
                     let of_pnpm = workspaces.get(root).map(|w| &w.changes);
+                    let mut all = of_root.map(|p| &p.changes).into_iter().chain(of_pnpm);
+                    if all.all(|c| c.overrides.is_empty()) {
+                        return Change::None;
+                    }
                     let over = Overrides {
                         changes: of_root
                             .map(|p| &p.changes)
@@ -1584,6 +1619,7 @@ impl<'a> Extractor<'a> {
                             .collect(),
                         manager: manager_at(root),
                         of_root,
+                        work: &work,
                     };
                     let own;
                     let catalogs = match root == root_dir {
@@ -1621,7 +1657,7 @@ impl<'a> Extractor<'a> {
                     // npm: the lockfile has the name of the package that it
                     // took. One written for another specifier does not count.
                     let taken = lock.and_then(|(at, l)| {
-                        l.taken(at, &p.dir, d, catalog.map_or(&d.spec, |e| e.spec))
+                        l.taken(at, &p.dir, d, catalog.map_or(&d.spec, |e| e.spec), &work)
                     });
                     let norm = |n: &str| Coordinate::new(Ecosystem::Npm, n).name;
                     let clash = |root| same_key.get(&(root, d.raw_name.as_str())) == Some(&None);
@@ -1682,7 +1718,10 @@ impl<'a> Extractor<'a> {
                 }
                 let Some((lock_dir, l)) = lock else { continue };
                 let spec = catalog.map_or(d.spec.as_str(), |e| e.spec);
-                let Some(locked) = lookup_lock(l, lock_dir, &p.dir, d, spec) else {
+                let Some(locked) = lookup_lock(l, lock_dir, &p.dir, d, spec, &work) else {
+                    if !work.spend(0) {
+                        unsure.insert(not_in_full::WORK);
+                    }
                     continue;
                 };
                 if locked.link {
@@ -2150,7 +2189,7 @@ enum Entry<'a> {
     /// `npm:name@range`, `workspace:name@range`, `npm:@scope/name`, or
     /// `patch:name@range#file`.
     Package(&'a str),
-    /// `npm:word`.
+    /// `npm:word`, also when the word is `2` or `1.1.1`.
     Word(&'a str),
     /// `catalog:name`.
     Catalog(&'a str),
@@ -2167,11 +2206,13 @@ fn entry_of(spec: &str) -> Entry<'_> {
     let range = |r: &str| is_semver_range(r) || is_tag(r);
     if let Some(rest) = spec.strip_prefix("npm:") {
         return match name_and_range(rest) {
-            _ if is_semver_range(rest) => Entry::Same,
             Some((name, r)) if range(r) => Entry::Package(name),
             Some(_) => Entry::Other,
             None if rest.starts_with('@') && is_valid_npm_name(rest) => Entry::Package(rest),
-            None if is_valid_npm_name(rest) => Entry::Word(rest),
+            None if rest != "*" && is_valid_npm_name(rest) => Entry::Word(rest),
+            // Some tools ask for a package of that name, which cannot be; for
+            // the others it is a range.
+            None if is_semver_range(rest) => Entry::Same,
             None => Entry::Other,
         };
     }
@@ -2234,11 +2275,27 @@ fn given<'s>(key: &'s str, spec: &'s str, manager: Manager) -> (&'s str, bool) {
         }
         Entry::Same => (key, true),
         Entry::Package(name) => (name, true),
-        Entry::Word(name) => match manager.word {
-            Word::Tag => (key, true),
-            Word::Package => (name, true),
-            Word::Unknown => (name, false),
-        },
+        Entry::Word(name) => {
+            let range = is_semver_range(name);
+            match (manager.word, manager.of) {
+                // With a space beside it, some read a name and some a range.
+                _ if spec != spec.trim() => (key, false),
+                (Word::Tag, _) => (key, true),
+                (Word::Unknown, _) => (if range { key } else { name }, false),
+                // pnpm: up to version 10 `2` and `1.1.1` are always names, and
+                // from 12 on they are ranges.
+                (_, BuildSystem::Pnpm) if range => match manager.major {
+                    Some(..=10) => (name, true),
+                    major => (key, major.is_some_and(|m| m > 11)),
+                },
+                // bun: `2` is a name, and `1.1.1` a version.
+                (_, BuildSystem::Bun) if range => match name.split('.').count() {
+                    1 => (name, true),
+                    parts => (key, parts == 3),
+                },
+                _ => (name, true),
+            }
+        }
         Entry::Catalog(_) | Entry::Root(_) | Entry::Gone | Entry::Other => (key, false),
     }
 }
@@ -2296,6 +2353,7 @@ struct Overrides<'c> {
     manager: Manager,
     /// The manifest of the root.
     of_root: Option<&'c Pkg>,
+    work: &'c Budget,
 }
 
 impl Overrides<'_> {
@@ -2327,9 +2385,6 @@ impl Overrides<'_> {
         at_root: bool,
         catalogs: &[CatalogFile<'_>],
     ) -> Change {
-        if self.changes.iter().all(|c| c.overrides.is_empty()) {
-            return Change::None;
-        }
         let norm = |n: &str| Coordinate::new(Ecosystem::Npm, n).name;
         let now = norm(now);
         // The packages that it can be: `None` for one that is not known.
@@ -2391,8 +2446,10 @@ impl Overrides<'_> {
         let entry = match spec.map(entry_of) {
             Some(Entry::Root(name)) => {
                 let deps = self.of_root.into_iter().flat_map(|p| &p.deps);
+                let deps = deps.take_while(|_| self.work.spend(1));
                 let mut specs = deps.filter(|d| d.raw_name == name).map(|d| d.spec.as_str());
-                specs.next().filter(|_| specs.next().is_none())
+                let one = specs.next().filter(|_| specs.next().is_none());
+                one.filter(|_| self.work.spend(0))
             }
             Some(Entry::Catalog(name)) => {
                 let found = catalog_entry(catalogs, manager, name, &d.raw_name);
@@ -2414,7 +2471,8 @@ impl Overrides<'_> {
         let v1 = manager.of == BuildSystem::Yarn && manager.word == Word::Package;
         let used = !v1 || entry.is_some_and(|s| s.starts_with("npm:") || is_semver_range(s));
         // bun was not compared.
-        let known = manager.of != BuildSystem::Bun && used;
+        let space = o.spec.as_deref() != spec;
+        let known = manager.of != BuildSystem::Bun && used && !space;
         Some((to, o.plain && of_member && known))
     }
 }
@@ -2677,6 +2735,8 @@ struct Place<'r> {
     sure: bool,
     /// It may be a member of none.
     alone: bool,
+    /// There were more to compare it with than are.
+    cut: bool,
 }
 
 impl<'r> Place<'r> {
@@ -2692,8 +2752,8 @@ impl<'r> Place<'r> {
 /// The workspace that takes in the package in `dir`: the nearest root above
 /// it whose patterns name it for certain, one of pnpm before the others, or
 /// one that may.
-fn place_of<'r>(dir: &'r str, roots: &HashMap<&'r str, Root>) -> Place<'r> {
-    let all = claims(dir, roots);
+fn place_of<'r>(dir: &'r str, roots: &HashMap<&'r str, Root>, work: &Budget) -> Place<'r> {
+    let (all, mut cut) = claims(dir, roots, work);
     let first = all.iter().min_by_key(|c| c.rank);
     let rank = first.map_or(u8::MAX, |c| c.rank);
     let root = first.filter(|_| rank < LEFT_OUT).map_or(dir, |c| c.root);
@@ -2708,8 +2768,9 @@ fn place_of<'r>(dir: &'r str, roots: &HashMap<&'r str, Root>) -> Place<'r> {
     // The root can be a member itself: yarn 2 and later then have one
     // workspace of both.
     let mut top = root;
-    while rank > 0 && top != dir && others.len() < 16 {
-        let above = claims(top, roots);
+    while rank > 0 && top != dir && others.len() < MAX_ROOTS {
+        let (above, more) = claims(top, roots, work);
+        cut |= more;
         let Some(next) = above.first() else { break };
         if !others.contains(&next.root) {
             others.push(next.root);
@@ -2721,6 +2782,7 @@ fn place_of<'r>(dir: &'r str, roots: &HashMap<&'r str, Root>) -> Place<'r> {
         sure: others.is_empty() && (rank < 2 || all.is_empty()),
         alone: rank >= 2 && root != dir,
         others,
+        cut,
     }
 }
 
@@ -2737,20 +2799,31 @@ struct Claim<'r> {
     rank: u8,
 }
 
-/// The roots above `dir` that take it in, or may, the nearest first.
-fn claims<'r>(dir: &'r str, roots: &HashMap<&'r str, Root>) -> Vec<Claim<'r>> {
+/// The roots above `dir` that take it in, or may, the nearest first; and
+/// whether there may be more than these.
+fn claims<'r>(
+    dir: &'r str,
+    roots: &HashMap<&'r str, Root>,
+    work: &Budget,
+) -> (Vec<Claim<'r>>, bool) {
     let mut all = Vec::new();
     for above in ups(dir).filter(|d| *d != dir) {
+        if !work.spend_text(above.len()) {
+            return (all, true);
+        }
         let Some(root) = roots.get(above) else {
             continue;
         };
+        if all.len() >= MAX_ROOTS {
+            return (all, true);
+        }
         let rel = dir.strip_prefix(above).unwrap_or(dir);
         let rel = rel.strip_prefix('/').unwrap_or(rel);
         if rel.split('/').any(|s| s == "node_modules") {
             break;
         }
         let rank = |g: &Option<Globs>, pnpm: bool| {
-            let rank = match g.as_ref()?.takes(rel, root.manager) {
+            let rank = match g.as_ref()?.takes(rel, root.manager, work) {
                 Member::Yes => 0,
                 Member::Perhaps => 2,
                 Member::LeftOut => LEFT_OUT,
@@ -2766,7 +2839,8 @@ fn claims<'r>(dir: &'r str, roots: &HashMap<&'r str, Root>) -> Vec<Claim<'r>> {
         let found = [rank(&root.pnpm, true), rank(&root.own, false)];
         all.extend(found.into_iter().flatten().min_by_key(|c| c.rank));
     }
-    all
+    let done = !work.spend(0);
+    (all, done)
 }
 
 /// The build system that a `packageManager` field names.
@@ -2879,6 +2953,7 @@ fn lookup_lock<'l>(
     dir: &str,
     d: &Decl,
     spec: &str,
+    work: &Budget,
 ) -> Option<&'l Locked> {
     let rel = if lock_dir == dir {
         ""
@@ -2895,6 +2970,9 @@ fn lookup_lock<'l>(
             // Node resolution: the nearest node_modules walking up.
             let mut base = rel;
             loop {
+                if !work.spend_text(base.len()) {
+                    return None;
+                }
                 let key = if base.is_empty() {
                     format!("node_modules/{}", d.raw_name)
                 } else {
@@ -3399,7 +3477,14 @@ impl Globs {
     }
 
     /// Whether they take in the folder `rel`.
-    fn takes(&self, rel: &str, manager: Manager) -> Member {
+    fn takes(&self, rel: &str, manager: Manager, work: &Budget) -> Member {
+        let folders = rel.split('/').count();
+        // One step is about eight comparisons of a segment.
+        let cost = |g: &Glob| 1 + (g.segs.len() + 1) * folders / 8 + rel.len() / 64;
+        let whole = self.all.iter().map(cost).sum::<usize>() + rel.len() / 8;
+        if !work.spend(whole) {
+            return Member::Perhaps;
+        }
         let rel: Vec<Vec<char>> = rel.split('/').map(|s| s.chars().collect()).collect();
         let named = |g: &Glob| g.names(&rel, manager);
         let mut in_for_certain = false;
@@ -3602,10 +3687,13 @@ pub(crate) mod json_lines {
         }
     }
 
+    /// The longest path that a caller of [`walk`] looks at.
+    const MAX_PATH: usize = 5;
+
     /// Every object key that only objects enclose (no array on its path),
     /// with its key path from the root and 1-based line, in document order,
-    /// by a string-aware scan of the raw text. Returns the maximum nesting
-    /// depth.
+    /// by a string-aware scan of the raw text. Only paths of up to
+    /// [`MAX_PATH`] keys. Returns the maximum nesting depth.
     pub(crate) fn walk(text: &str, mut on_key: impl FnMut(&[String], u32)) -> usize {
         let b = text.as_bytes();
         let mut max_depth = 0usize;
@@ -3662,7 +3750,8 @@ pub(crate) mod json_lines {
                                 f.key = Some(key);
                                 f.expect_key = false;
                             }
-                            if stack.iter().all(|f| f.object) {
+                            if stack.len() <= MAX_PATH && stack.iter().all(|f| f.object) {
+                                crate::work::step(stack.len());
                                 let path: Vec<String> =
                                     stack.iter().filter_map(|f| f.key.clone()).collect();
                                 if path.len() == stack.len() {
@@ -5212,7 +5301,7 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
         };
         let takes = |globs: &[&str], rel: &str| {
             let globs: Vec<String> = globs.iter().map(|g| (*g).to_string()).collect();
-            Globs::new(&globs).takes(rel, npm)
+            Globs::new(&globs).takes(rel, npm, &Budget::new(1_000_000))
         };
         let skip = ["packages/*", "!packages/skip"];
         assert_eq!(takes(&skip, "packages/a"), Member::Yes);
@@ -7263,5 +7352,117 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
         };
         let (one, two) = (steps(300), steps(600));
         assert!(one >= 300 && two < one * 5 / 2, "{one} {two}");
+    }
+
+    /// `npm:2` is the package `2`, except where the tool reads a range: what
+    /// npm 10.9, yarn 1.22 and 4.19, bun 1.4 and pnpm 8 to 12 install.
+    #[test]
+    fn a_number_after_npm_can_be_the_name_of_a_package() {
+        for (manager, two, version) in [
+            ("npm@10.9.9", ("2", true), ("1.1.1", true)),
+            ("yarn@1.22.22", ("2", true), ("1.1.1", true)),
+            ("pnpm@8.15.9", ("2", true), ("1.1.1", true)),
+            ("pnpm@10.28.0", ("2", true), ("1.1.1", true)),
+            // Version 11 changed it on the way.
+            ("pnpm@11.0.0", ("x", false), ("x", false)),
+            ("pnpm@12.30.1", ("x", true), ("x", true)),
+            ("yarn@4.19.0", ("x", true), ("x", true)),
+            ("bun@1.4.5", ("2", true), ("x", true)),
+            ("", ("x", false), ("x", false)),
+        ] {
+            for (spec, (name, sure)) in [("npm:2", two), ("npm:1.1.1", version)] {
+                let root = format!(
+                    r#"{{"name": "r", "packageManager": "{manager}", "dependencies": {{"x": "{spec}"}}}}"#
+                );
+                let out = run(&[("package.json", &root)]);
+                assert_eq!(
+                    out.dependencies[0].coordinate.name, name,
+                    "{manager} {spec}"
+                );
+                assert_eq!(noted(&out).is_empty(), sure, "{manager} {spec}");
+                // The same by an override of the root.
+                let field = match manager.split('@').next() {
+                    Some("npm") => "overrides",
+                    Some("yarn") => "resolutions",
+                    _ => continue,
+                };
+                let root = format!(
+                    r#"{{"name": "r", "packageManager": "{manager}", "workspaces": ["m"], "{field}": {{"x": "{spec}"}}}}"#
+                );
+                let member = r#"{"name": "m", "dependencies": {"x": "^2"}}"#;
+                let out = run(&[("package.json", &root), ("m/package.json", member)]);
+                assert_eq!(
+                    out.dependencies[0].coordinate.name, name,
+                    "{manager} {spec}"
+                );
+            }
+        }
+        // A range that is no name is one of the package itself, or refused.
+        let out = run(&[("package.json", r#"{"dependencies": {"x": "npm:^1"}}"#)]);
+        assert_eq!(out.dependencies[0].coordinate.name, "x");
+        assert_eq!(noted(&out), [""; 0]);
+    }
+
+    /// A package below many workspaces is compared with a few of them, and
+    /// says so.
+    #[test]
+    fn a_package_in_many_workspaces_is_noted() {
+        let nested = |n: usize| -> Vec<(String, &str)> {
+            let root =
+                r#"{"workspaces": ["**"], "dependencies": {"x": "1"}, "overrides": {"y": "2"}}"#;
+            (0..n)
+                .map(|i| (format!("{}package.json", "n/".repeat(i)), root))
+                .collect()
+        };
+        let run_n = |n: usize| {
+            let files = nested(n);
+            let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (p.as_str(), *t)).collect();
+            run(&files)
+        };
+        let cut = |out: &ParseOutput| {
+            out.diagnostics
+                .iter()
+                .filter(|d| d.message == not_in_full::WORK)
+                .count()
+        };
+        assert_eq!(cut(&run_n(10)), 0);
+        assert!(cut(&run_n(60)) > 30);
+    }
+
+    /// There is an end to the patterns that are compared.
+    #[test]
+    fn packages_over_the_most_work_are_noted() {
+        let globs: Vec<String> = (0..50).map(|i| format!("\"p/*{i}*a/x\"")).collect();
+        let root = format!(r#"{{"workspaces": [{}]}}"#, globs.join(","));
+        let mut files = vec![file("package.json", &root)];
+        files.extend((0..100).map(|i| {
+            file(
+                &format!("p/m{i}/x/package.json"),
+                r#"{"dependencies": {"x": "1"}}"#,
+            )
+        }));
+        let cut = |max_steps| {
+            let limits = Limits {
+                max_steps,
+                ..Limits::DEFAULT
+            };
+            let out = run_with(&files, &limits);
+            out.diagnostics
+                .iter()
+                .filter(|d| d.message == not_in_full::WORK)
+                .count()
+        };
+        assert_eq!(cut(Limits::DEFAULT.max_steps), 0);
+        assert!(cut(5_000) > 50);
+    }
+
+    /// The scan of a JSON text keeps no path that nothing looks at.
+    #[test]
+    fn a_deep_json_text_takes_linear_work() {
+        let steps = |n: usize| {
+            let text = format!("{}1{}", "{\"a\":".repeat(n), "}".repeat(n));
+            crate::work::steps_of(|| assert_eq!(json_lines::walk(&text, |_, _| ()), n))
+        };
+        assert_eq!(steps(20_000), steps(100));
     }
 }

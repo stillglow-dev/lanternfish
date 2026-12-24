@@ -62,6 +62,8 @@ const MORE: (&str, &str) = (
 const LEFT: &str = "maven:org.ex:left";
 const NET: &str = "nuget:left";
 const PROJITEMS: &str = r#"<Project><ItemGroup><PackageReference Include="Left" Version="1.0.0" /></ItemGroup></Project>"#;
+const HIDDEN: &str = r#"<Project><Import Project="../.build/c.props"/></Project>"#;
+const COMPUTED: &str = r#"<Project><ItemGroup><PackageReference Include="$([System.String]::Copy('Left'))" Version="1.0.0"/></ItemGroup></Project>"#;
 const ALIASED: &str = r#"{"name": "app", "dependencies": {"other": "catalog:"}}"#;
 const CARGO_A: &str =
     "[package]\nname = \"a\"\nversion = \"0.1.0\"\n\n[dependencies]\nleft = \"1\"\n";
@@ -970,6 +972,82 @@ const CASES: &[(&str, &str, Files, Want)] = &[
         Row,
         r#"<Import Project="Sdk.props" Sdk="Left/1.0.0"/>"#
     ),
+    // The SDK adds the core library of F#.
+    (
+        "d/fsharp-update",
+        "nuget:fsharp.core",
+        &[(
+            "App.fsproj",
+            r#"<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><PackageReference Update="FSharp.Core" Version="6.0.1"/></ItemGroup></Project>"#,
+        )],
+        Row,
+    ),
+    // A note on a file in a folder that an answer leaves out.
+    (
+        "d/hidden-name",
+        NET,
+        &[
+            ("src/App.csproj", HIDDEN),
+            ("src/Other.csproj", "<Project/>"),
+            (".build/c.props", COMPUTED),
+        ],
+        Not("src/App.csproj"),
+    ),
+    (
+        "d/hidden-target",
+        NET,
+        &[
+            ("src/App.csproj", HIDDEN),
+            (
+                ".build/c.props",
+                r#"<Project><Target Name="T"><ItemGroup><PackageReference Include="Left" Version="1.0.0"/></ItemGroup></Target></Project>"#,
+            ),
+        ],
+        Not("src/App.csproj"),
+    ),
+    (
+        "d/hidden-broken",
+        NET,
+        &[
+            (
+                "src/App.csproj",
+                r#"<Project><Import Project="../.build/c.props" Condition="Exists('../.build/c.props')"/></Project>"#,
+            ),
+            (
+                ".build/c.props",
+                r#"<Project><ItemGroup><PackageReference Include="Left" Version="1.0.0"/></ItemGroup>"#,
+            ),
+        ],
+        Not("src/App.csproj"),
+    ),
+    (
+        "d/hidden-row",
+        NET,
+        &[("src/App.csproj", HIDDEN), (".build/c.props", PROJITEMS)],
+        Row,
+    ),
+    // Names in another case.
+    ("d/upper-project", NET, &[("App.CSPROJ", PROJITEMS)], Row),
+    csproj!(
+        "d/upper-import",
+        Row,
+        r#"<Import Project="a.Targets" Condition="Exists('a.Targets')"/>"#,
+        ("a.Targets", PROJITEMS)
+    ),
+    csproj!(
+        "d/upper-pattern",
+        Row,
+        r#"<Import Project="eng/*.props"/>"#,
+        ("eng/A.PROPS", PROJITEMS)
+    ),
+    // Files that the toolset imports beside the project.
+    csproj!("d/user", Row, "", ("App.csproj.user", PROJITEMS)),
+    csproj!("d/obj", Row, "", ("obj/App.csproj.x.props", PROJITEMS)),
+    csproj!(
+        "d/remove-by-metadata",
+        Row,
+        r#"<ItemGroup><PackageReference Include="Left" Version="1.0.0"/><PackageReference Remove="@(PackageReference)" MatchOnMetadata="Nope"/></ItemGroup>"#
+    ),
     (
         "d/own-sdk",
         NET,
@@ -1352,6 +1430,45 @@ const CASES: &[(&str, &str, Files, Want)] = &[
         "<PropertyGroup><PackageId>$(AssemblyName)</PackageId></PropertyGroup>"
     ),
     // --- A folder that is a link.
+    // `npm:2` is a package with that name.
+    (
+        "n/number-name",
+        "npm:2",
+        &[(
+            "package.json",
+            r#"{"name": "app", "packageManager": "npm@10.9.9", "dependencies": {"left": "npm:2"}}"#,
+        )],
+        Row,
+    ),
+    (
+        "n/number-override",
+        "npm:1.1.1",
+        &[
+            (
+                "package.json",
+                r#"{"name": "app", "packageManager": "pnpm@10.28.0"}"#,
+            ),
+            (
+                "pnpm-workspace.yaml",
+                "packages: [a]\noverrides:\n  left: npm:1.1.1\n",
+            ),
+            (
+                "a/package.json",
+                r#"{"name": "a", "dependencies": {"left": "npm:right@^1"}}"#,
+            ),
+        ],
+        // It is one for the packages of others too.
+        Not("pnpm-workspace.yaml"),
+    ),
+    (
+        "n/number-unknown",
+        "npm:2",
+        &[(
+            "package.json",
+            r#"{"name": "app", "dependencies": {"left": "npm:2"}}"#,
+        )],
+        Not("package.json"),
+    ),
     (
         "k/npm",
         "npm:left",
@@ -2208,6 +2325,56 @@ fn manifests_of_tests_count_when_they_are_asked_for() {
         assert_eq!(wide, ["manifest_not_read"], "{tool} {repo}");
     }
     assert!(said(&["y/*"], "lf_deps_dependencies", "y/lib", true).is_empty());
+}
+
+/// A project in a folder for documents is told of what a file there hides
+/// when a call asks for that project.
+#[test]
+fn a_hidden_note_reaches_a_project_that_is_asked_for() {
+    let dir = fixture_dir();
+    let b = build(
+        &dir,
+        vec![repo(
+            &dir,
+            "z/docs",
+            &[
+                (
+                    "docs/App.csproj",
+                    "<Project><Import Project=\"../samples/c.props\"/></Project>",
+                ),
+                ("docs/Other.csproj", "<Project/>"),
+                ("samples/c.props", COMPUTED),
+            ],
+        )],
+    );
+    let core = core_on(&b, &b.graph, &["z/docs"], Arm::Deps);
+    let said = |module: &str| {
+        let args = json!({"repo": "z/docs", "module": module});
+        reasons(&ask(&core, "lf_deps_build_facts", args))
+    };
+    assert_eq!(said("docs/App.csproj"), ["computed_dependency"]);
+    assert_eq!(said("docs/Other.csproj"), [""; 0]);
+}
+
+/// The core library of an F# project has a row, and only an answer about its
+/// version says that this is not known.
+#[test]
+fn the_core_library_of_fsharp_is_a_dependency() {
+    let dir = fixture_dir();
+    let project = r#"<Project Sdk="Microsoft.NET.Sdk"/>"#;
+    let b = build(&dir, vec![repo(&dir, "z/fs", &[("App.fsproj", project)])]);
+    let core = core_on(&b, &b.graph, &["z/fs"], Arm::Deps);
+    for (tool, args) in direct("z/fs", "nuget:fsharp.core") {
+        let a = ask(&core, tool, args);
+        let want: &[&str] = match tool {
+            "lf_deps_resolved_versions" => &["unresolved_version"],
+            _ => &[],
+        };
+        assert_eq!(reasons(&a), want, "{tool}");
+        if tool == "lf_deps_dependents" {
+            assert_eq!(rows(&a), 1);
+        }
+    }
 }
 
 /// What a repository publishes does not rest on the names of others, nor on
