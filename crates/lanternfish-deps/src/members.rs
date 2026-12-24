@@ -331,7 +331,7 @@ impl Pattern {
 
 /// What `{a,b}` in `e` stands for. `None` when it is too much, or written in
 /// another way (`{1..3}`).
-fn alternatives(e: &str) -> Option<Vec<String>> {
+pub(crate) fn alternatives(e: &str) -> Option<Vec<String>> {
     let mut done = Vec::new();
     let mut open = vec![e.to_string()];
     while let Some(e) = open.pop() {

@@ -782,6 +782,22 @@ fn nuget_conditional_central_versions_are_all_kept() {
     );
 }
 
+/// A package that only some builds use has a note beside its version.
+#[test]
+fn a_nuget_reference_under_a_condition_is_noted() {
+    for (condition, noted) in [
+        ("", false),
+        ("Condition=\"'$(TargetFramework)' == 'net8.0'\"", true),
+    ] {
+        let app = format!(
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><PackageReference Include=\"X\" Version=\"1.0.0\" {condition}/></ItemGroup></Project>"
+        );
+        let (all, _) = facts_of(&[("App/App.csproj", &app)]);
+        let f = fact(&all, "App/App.csproj", "x", 0);
+        assert_eq!(has_note(f, "conditional_declaration"), noted, "{condition}");
+    }
+}
+
 #[test]
 fn go_work_makes_a_member_require_a_lower_bound() {
     let (all, _) = facts_of(&[
@@ -964,6 +980,25 @@ fn an_override_of_a_pnpm_workspace_is_told() {
             let (all, _) = facts_of(&[("package.json", &root), ("pnpm-workspace.yaml", yaml)]);
             let f = fact(&all, "package.json", "left", 0);
             assert_eq!(has_note(f, "override "), told, "{key} {extra}");
+            // With the line that has it.
+            let mut hops = f.candidates.iter().flat_map(|c| &c.hops);
+            let line = hops.find(|h| h.role == "override").map(|h| h.at.line);
+            let want = if extra.is_empty() { 2 } else { 1 };
+            assert_eq!(line, told.then_some(Some(want)), "{key} {extra}");
         }
+    }
+}
+
+/// An override is for the name in the manifest, not for the package behind an
+/// alias.
+#[test]
+fn an_override_is_told_by_the_name_in_the_manifest() {
+    for (key, told) in [("left", true), ("real", false)] {
+        let root = format!(
+            r#"{{"dependencies": {{"left": "npm:real@^1"}}, "overrides": {{"{key}": "npm:real@1.0.0"}}}}"#
+        );
+        let (all, _) = facts_of(&[("package.json", &root)]);
+        let f = fact(&all, "package.json", "real", 0);
+        assert_eq!(has_note(f, "override "), told, "{key}");
     }
 }

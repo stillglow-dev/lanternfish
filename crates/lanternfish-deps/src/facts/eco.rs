@@ -1988,6 +1988,15 @@ fn module_facts(
         let mut label = source_label(d).to_string();
         let mut dv = decl_value(e, raw, gexact);
 
+        // NuGet: a condition that is not evaluated decides whether the row
+        // counts, or its version.
+        if e == Ecosystem::Nuget
+            && dv.kind == ValueKind::Exact
+            && d.constraint.as_ref().is_some_and(|c| !c.parsed)
+        {
+            notes.insert("conditional_declaration".into());
+        }
+
         // npm `catalog:`: the catalog row of the same module and name.
         if e == Ecosystem::Npm && raw.is_some_and(|r| npm_spec(r).starts_with("catalog:")) {
             // The same package can be there twice, once under an alias.
@@ -2403,8 +2412,11 @@ fn module_facts(
         // Overrides / patches the agreement check explains by.
         if e == Ecosystem::Npm {
             let root = root_of(output, m);
+            // The tools look an override up by the name in the manifest, which
+            // is not that of the package for an alias.
+            let key = crate::model::normalize_name(e, &d.raw_name);
             for o in &eco.npm_overrides {
-                if o.name == name && (dirname(&o.path) == root.path || dirname(&o.path) == m.path) {
+                if o.name == key && (dirname(&o.path) == root.path || dirname(&o.path) == m.path) {
                     notes.insert(format!(
                         "override {} {}",
                         o.field,

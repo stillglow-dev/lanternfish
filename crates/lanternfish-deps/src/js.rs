@@ -83,13 +83,25 @@ impl EcosystemParser for JsParser {
     }
 
     fn detect(&self, paths: &[&str]) -> Vec<FileRequest> {
-        detect_by_basename(paths, |b| match b {
+        let mut found = detect_by_basename(paths, |b| match b {
             "package.json" | "pnpm-workspace.yaml" | ".yarnrc.yml" => Some(FileKind::Manifest),
+            // Only looked at for whether pnpm runs hooks.
+            ".npmrc" => Some(FileKind::Manifest),
+            b if PNPMFILES.contains(&b) => Some(FileKind::Manifest),
             "package-lock.json" | "npm-shrinkwrap.json" | "pnpm-lock.yaml" | "yarn.lock" => {
                 Some(FileKind::Lockfile)
             }
+            // Only looked at for which tool is in use.
+            b if BUN_LOCKS.contains(&b) => Some(FileKind::Lockfile),
             _ => None,
-        })
+        });
+        // A bundle, so of the size of a lockfile.
+        let plugins = paths.iter().filter(|p| is_yarn_plugin(p));
+        found.extend(plugins.map(|p| FileRequest {
+            path: (*p).to_string(),
+            kind: FileKind::Lockfile,
+        }));
+        found
     }
 
     fn parse(&self, input: &ParseInput<'_>) -> ParseOutput {
@@ -102,6 +114,12 @@ impl EcosystemParser for JsParser {
 // ---------------------------------------------------------------------------
 // Parsed files
 // ---------------------------------------------------------------------------
+
+/// The files with the hooks of pnpm, which can change every dependency.
+pub(crate) const PNPMFILES: [&str; 3] = [".pnpmfile.cjs", ".pnpmfile.mjs", "pnpmfile.js"];
+
+/// The lockfiles of bun, whose content is not read.
+const BUN_LOCKS: [&str; 2] = ["bun.lock", "bun.lockb"];
 
 /// The `package.json` sections that declare dependencies, with their scope.
 const SECTIONS: [(&str, Scope); 4] = [
@@ -168,6 +186,9 @@ struct Pkg {
     /// Whether it names packages that it brings along.
     bundles: bool,
     deps: Vec<Decl>,
+    /// A key of a section, or a section, is there twice. The last one counts,
+    /// but not for bun.
+    twice: bool,
     /// `pnpm.configDependencies`.
     config: Vec<ConfigDep>,
     /// What it changes for the whole workspace. Only that of a root counts.
@@ -176,6 +197,8 @@ struct Pkg {
     catalogs: Catalogs,
     /// The line of `extends`: a yarn profile adds dependencies.
     extends: Option<Option<u32>>,
+    /// The line of a runtime that pnpm installs as a dependency.
+    runtime: Option<Option<u32>>,
 }
 
 /// catalog name (`default` for `catalog:`) → package → its entry.
@@ -253,6 +276,29 @@ struct Manager {
     known: bool,
     /// What `npm:word` is.
     word: Word,
+    /// The first number of its version in the `packageManager` field.
+    major: Option<u32>,
+}
+
+impl Manager {
+    /// Whether it is `of` for certain: the root names it, or has the files of
+    /// no other one.
+    fn is(&self, of: BuildSystem) -> bool {
+        self.of == of && self.word != Word::Unknown
+    }
+
+    /// Whether it can be bun, which takes the first of two entries for one key
+    /// and reads the catalogs of a `package.json`.
+    fn may_be_bun(&self) -> bool {
+        self.of == BuildSystem::Bun || self.word == Word::Unknown
+    }
+
+    /// Whether it is known to compare the name of a package with the one that
+    /// is asked for before it uses it for a second key. npm, yarn 1 and bun
+    /// look only at the key and the version.
+    fn compares_names(&self) -> bool {
+        self.is(BuildSystem::Pnpm) || (self.is(BuildSystem::Yarn) && self.word == Word::Tag)
+    }
 }
 
 /// `npm:word`, where `word` can be the name of a package or a tag: a tag of
@@ -269,10 +315,77 @@ enum Word {
 /// it is not a literal text) and the line.
 type Override = (String, Option<String>, Option<u32>);
 
+/// Where an override is written: the tools read different places.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Field {
+    /// `overrides` of a `package.json`: npm and bun.
+    Overrides,
+    /// `resolutions` of a `package.json`: yarn, pnpm and bun.
+    Resolutions,
+    /// `pnpm.overrides` of a `package.json`: pnpm up to version 10.
+    PnpmOld,
+    /// `overrides` of a `pnpm-workspace.yaml`.
+    PnpmFile,
+}
+
+impl Field {
+    const ALL: [Field; 4] = [
+        Field::Overrides,
+        Field::Resolutions,
+        Field::PnpmOld,
+        Field::PnpmFile,
+    ];
+}
+
+/// An entry of an override for a package by the name that manifests use.
+#[derive(Debug, Clone)]
+struct Direct {
+    of: Field,
+    /// `None` when it is not a literal text.
+    spec: Option<String>,
+    /// The key is the name alone: no range, no parent.
+    plain: bool,
+}
+
+/// The entries of one place for one name. A few are kept: with more, the
+/// package is not certain.
+#[derive(Debug, Clone, Default)]
+struct Few {
+    first: Vec<Direct>,
+    more: bool,
+}
+
+impl Few {
+    fn add(&mut self, new: Direct) {
+        if self.first.len() < 4 {
+            self.first.push(new);
+        } else {
+            self.more = true;
+        }
+    }
+}
+
+/// For which packages an entry counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Under<'k> {
+    /// For all of them.
+    All,
+    /// For the dependencies of this package.
+    Package(&'k str),
+    /// Not known.
+    Open,
+}
+
 /// What a root changes for the packages of its workspace.
 #[derive(Debug, Clone, Default)]
 struct Changes {
     overrides: Vec<Override>,
+    /// The same by the name that the key ends with, for every package.
+    direct: HashMap<(Field, String), Few>,
+    /// The same for the dependencies of one package, which goes first.
+    below: HashMap<(Field, String, String), Few>,
+    /// The entries of `below` for one name.
+    nested: HashMap<(Field, String), Few>,
     /// The packages that get another dependency by `packageExtensions`.
     extended: Vec<String>,
     /// The line of an extension whose package is not known.
@@ -280,6 +393,38 @@ struct Changes {
 }
 
 impl Changes {
+    /// `under`: the entry is inside of the one of this package. `top`: it is
+    /// inside of none.
+    fn add_override(&mut self, of: Field, new: Override, under: Under<'_>, top: bool) {
+        crate::work::step(1);
+        let (key, spec, _) = &new;
+        if let Some(name) = override_key(key) {
+            let under = match override_parent(key) {
+                Under::All => under,
+                parent => parent,
+            };
+            let direct = Direct {
+                of,
+                spec: spec.clone(),
+                plain: top && name == key,
+            };
+            match under {
+                Under::Package(parent) => {
+                    let parent = Coordinate::new(Ecosystem::Npm, parent).name;
+                    let all = self.nested.entry((of, name.to_string()));
+                    all.or_default().add(direct.clone());
+                    let key = (of, parent, name.to_string());
+                    self.below.entry(key).or_default().add(direct);
+                }
+                Under::All | Under::Open => {
+                    let key = (of, name.to_string());
+                    self.direct.entry(key).or_default().add(direct);
+                }
+            }
+        }
+        self.overrides.push(new);
+    }
+
     fn add_extension(&mut self, key: &str, line: Option<u32>) {
         match override_key(key) {
             Some(name) => self
@@ -311,6 +456,8 @@ struct PnpmWorkspace {
     catalogs: Catalogs,
     changes: Changes,
     config: Vec<ConfigDep>,
+    /// It names a file with hooks.
+    hooks: bool,
 }
 
 /// A locked entry: version (if any), whether it is a workspace link, line.
@@ -335,6 +482,9 @@ enum Lock {
         shrinkwrap: bool,
         packages: HashMap<String, Locked>,
         v1: HashMap<String, Locked>,
+        /// What each folder of the workspace asked for when it was written:
+        /// `(folder, key)`.
+        asked: HashMap<(String, String), String>,
         /// Not one of the lockfile versions read here (1 to 3).
         unknown: bool,
     },
@@ -342,6 +492,8 @@ enum Lock {
     Pnpm {
         file: usize,
         importers: HashMap<(String, String, String), Locked>,
+        /// The folders of the workspace that it has.
+        folders: HashSet<String>,
         /// No document has a lockfile version read here (up to 9).
         unknown: bool,
     },
@@ -367,6 +519,29 @@ impl Lock {
             Lock::Pnpm { .. } => BuildSystem::Pnpm,
             Lock::Yarn { .. } => BuildSystem::Yarn,
         }
+    }
+
+    /// Whether it has the folder `dir` of the workspace at `at`, as far as
+    /// it says.
+    fn has_folder(&self, at: &str, dir: &str) -> bool {
+        let rel = dir.strip_prefix(at).unwrap_or(dir).trim_start_matches('/');
+        match self {
+            Lock::Npm { packages, .. } => packages.contains_key(rel),
+            Lock::Pnpm { folders, .. } => folders.contains(rel),
+            Lock::Yarn { .. } => false,
+        }
+    }
+
+    /// npm: the name of the package that it has for `d`, declared as `spec`
+    /// in `dir`, if it was written for that specifier.
+    fn taken<'l>(&'l self, at: &str, dir: &str, d: &'l Decl, spec: &str) -> Option<&'l str> {
+        let Lock::Npm { asked, .. } = self else {
+            return None;
+        };
+        let rel = dir.strip_prefix(at).unwrap_or(dir).trim_start_matches('/');
+        let written = asked.get(&(rel.to_string(), d.raw_name.clone()))?;
+        let found = lookup_lock(self, at, dir, d, spec)?;
+        (written == spec).then(|| found.name.as_deref().unwrap_or(&d.raw_name))
     }
 
     /// Whether it lists a package that is no member of the workspace, or
@@ -486,9 +661,29 @@ impl<'a> Extractor<'a> {
         let mut workspaces: BTreeMap<String, PnpmWorkspace> = BTreeMap::new();
         let mut yarnrcs: BTreeMap<String, YarnRc> = BTreeMap::new();
         let mut locks: BTreeMap<String, Vec<Lock>> = BTreeMap::new();
+        // The folders with a file or a setting for hooks of pnpm.
+        let mut hooks: HashSet<String> = HashSet::new();
+        // Those with a lockfile of bun.
+        let mut bun: HashSet<String> = HashSet::new();
 
         let files: &'a [SourceFile] = self.input.files;
+        let plugins = files.iter().filter(|f| is_yarn_plugin(&f.path));
+        let harmless: HashSet<&str> = plugins
+            .filter(|f| leaves_dependencies(&f.bytes))
+            .map(|f| f.path.as_str())
+            .collect();
         for (i, f) in files.iter().enumerate() {
+            if is_yarn_plugin(&f.path) {
+                continue;
+            }
+            if BUN_LOCKS.contains(&basename(&f.path)) {
+                bun.insert(dirname(&f.path).to_string());
+                continue;
+            }
+            if PNPMFILES.contains(&basename(&f.path)) {
+                hooks.insert(dirname(&f.path).to_string());
+                continue;
+            }
             let Some(text) = self.text_of(i, f) else {
                 continue;
             };
@@ -496,15 +691,21 @@ impl<'a> Extractor<'a> {
             match basename(&f.path) {
                 "package.json" => {
                     if let Some(p) = self.read_package_json(i, dir, text) {
+                        if p.config.iter().any(|(name, ..)| is_plugin(name)) {
+                            hooks.insert(p.dir.clone());
+                        }
                         pkgs.push(p);
                     }
                 }
                 "pnpm-workspace.yaml" => {
                     let ws = self.read_pnpm_workspace(i, text);
+                    if ws.hooks || ws.config.iter().any(|(name, ..)| is_plugin(name)) {
+                        hooks.insert(dir.clone());
+                    }
                     workspaces.insert(dir, ws);
                 }
                 ".yarnrc.yml" => {
-                    let rc = self.read_yarnrc(i, text);
+                    let rc = self.read_yarnrc(i, text, &harmless);
                     yarnrcs.insert(dir, rc);
                 }
                 "package-lock.json" | "npm-shrinkwrap.json" => {
@@ -521,11 +722,14 @@ impl<'a> Extractor<'a> {
                     let l = self.read_yarn_lock(i, text);
                     locks.entry(dir).or_default().push(l);
                 }
+                ".npmrc" if names_a_pnpmfile(text) => {
+                    hooks.insert(dir);
+                }
                 _ => {}
             }
         }
 
-        self.link(&pkgs, &workspaces, &yarnrcs, &locks, globs::MAX_STEPS);
+        self.link(&pkgs, &workspaces, &yarnrcs, &locks, &hooks, &bun);
         self.out
     }
 
@@ -722,17 +926,27 @@ impl<'a> Extractor<'a> {
         let pnpm = v.get("pnpm");
         let inner = |k: &str| pnpm.and_then(|p| p.get(k));
         let mut changes = Changes::default();
-        for (o, top, second) in [
-            (v.get("overrides"), "overrides", None),
-            (v.get("resolutions"), "resolutions", None),
-            (inner("overrides"), "pnpm", Some("overrides")),
+        for (o, top, second, of) in [
+            (v.get("overrides"), "overrides", None, Field::Overrides),
+            (
+                v.get("resolutions"),
+                "resolutions",
+                None,
+                Field::Resolutions,
+            ),
+            (
+                inner("overrides"),
+                "pnpm",
+                Some("overrides"),
+                Field::PnpmOld,
+            ),
         ] {
             let line = lines.get(top, second);
             for (k, v) in o.and_then(Value::as_object).into_iter().flatten() {
-                each_override(k, v, &mut |k, spec| {
-                    changes
-                        .overrides
-                        .push((k.to_string(), spec.map(str::to_string), line));
+                let top = v.is_string();
+                each_override(Under::All, k, v, &mut |under, k, spec| {
+                    let new = (k.to_string(), spec.map(str::to_string), line);
+                    changes.add_override(of, new, under, top);
                 });
             }
         }
@@ -775,12 +989,21 @@ impl<'a> Extractor<'a> {
             .and_then(Value::as_array)
             .is_some_and(|a| !a.is_empty())
             .then(|| lines.get("extends", None));
+        let runtime = ["devEngines", "engines"].into_iter().find(|k| {
+            let all = v.get(k).and_then(|e| e.get("runtime"));
+            let list = all.and_then(Value::as_array).map(Vec::as_slice);
+            let list = list.or_else(|| all.map(std::slice::from_ref));
+            let mut list = list.unwrap_or_default().iter();
+            list.any(|r| r.get("onFail").and_then(Value::as_str) == Some("download"))
+        });
+        let runtime = runtime.map(|k| lines.get(k, Some("runtime")));
         Some(Pkg {
             overrides,
             bundles,
             workspaces_unclear,
             config,
             changes,
+            runtime,
             catalogs: bun_catalogs(&v, text),
             extends,
             file: i,
@@ -794,6 +1017,7 @@ impl<'a> Extractor<'a> {
             workspaces,
             optional_peers,
             deps,
+            twice: SECTIONS.iter().any(|(s, _)| lines.twice(s)),
         })
     }
 
@@ -834,7 +1058,8 @@ impl<'a> Extractor<'a> {
             "packageExtensions",
             "include",
         ];
-        let top = [&LISTS[..], &MAPS[..]].concat();
+        const HOOKS: [&str; 2] = ["pnpmfile", "globalPnpmfile"];
+        let top = [&LISTS[..], &MAPS[..], &HOOKS[..]].concat();
         let skipped = self.out.diagnostics.len();
         let docs = self.read_yaml(i, text, Some(&top));
         // Lines that were skipped, or a value of another shape than the key
@@ -842,6 +1067,9 @@ impl<'a> Extractor<'a> {
         let mut unread = (self.out.diagnostics.len() > skipped).then_some(None);
         for doc in &docs {
             for (key, n) in doc.entries() {
+                if HOOKS.contains(&key.as_str()) {
+                    continue;
+                }
                 let known = match &n.value {
                     yaml::Value::Null => true,
                     yaml::Value::Seq(items) => {
@@ -900,7 +1128,11 @@ impl<'a> Extractor<'a> {
             ..PnpmWorkspace::default()
         };
         for doc in &docs {
-            ws.changes.overrides.extend(yaml_overrides(doc));
+            ws.hooks |= HOOKS.iter().any(|k| doc.get(k).is_some());
+            for new in yaml_overrides(doc) {
+                ws.changes
+                    .add_override(Field::PnpmFile, new, Under::All, true);
+            }
             yaml_extensions(doc, &mut ws.changes);
             if let Some(p) = doc.get("packages") {
                 ws.globs.extend(
@@ -929,13 +1161,25 @@ impl<'a> Extractor<'a> {
     }
 
     /// The catalogs (yarn 4.10) and package extensions of a `.yarnrc.yml`.
-    fn read_yarnrc(&mut self, i: usize, text: &str) -> YarnRc {
+    fn read_yarnrc(&mut self, i: usize, text: &str, harmless: &HashSet<&str>) -> YarnRc {
+        const YARNRC: [&str; 5] = [
+            "catalog",
+            "catalogs",
+            "packageExtensions",
+            "plugins",
+            "defaultProtocol",
+        ];
         let skipped = self.out.diagnostics.len();
-        let docs = self.read_yaml(i, text, Some(&["catalog", "catalogs", "packageExtensions"]));
+        let docs = self.read_yaml(i, text, Some(&YARNRC));
         let mut unread = (self.out.diagnostics.len() > skipped).then_some(None);
-        for (_, n) in docs.iter().flat_map(yaml::Node::entries) {
+        for (key, n) in docs.iter().flat_map(yaml::Node::entries) {
             let known = match &n.value {
                 yaml::Value::Null => true,
+                _ if key == "plugins" => {
+                    let path = self.src(i).map_or("", |s| s.path.as_str());
+                    all_harmless(n, dirname(path), harmless)
+                }
+                _ if key == "defaultProtocol" => !n.odd && n.as_str() == Some("npm:"),
                 yaml::Value::Map(m) => m.iter().all(|(k, _)| k != "<<"),
                 _ => false,
             };
@@ -961,14 +1205,21 @@ impl<'a> Extractor<'a> {
     fn read_npm_lock(&mut self, i: usize, shrinkwrap: bool, text: &str) -> Option<Lock> {
         let (v, lines) = self.read_json(i, text)?;
         let mut packages = HashMap::new();
+        let mut asked = HashMap::new();
         if let Some(Value::Object(m)) = v.get("packages") {
             for (key, entry) in m {
                 let folder = key.rsplit_once("node_modules/").map(|(_, name)| name);
-                let name = entry.get("name").and_then(Value::as_str).or(folder);
+                let name = package_of(m, entry).or_else(|| folder.map(str::to_string));
+                let own = SECTIONS.iter().filter(|_| !key.contains("node_modules/"));
+                for (name, spec) in own.filter_map(|(s, _)| entry.get(s)?.as_object()).flatten() {
+                    if let Some(spec) = spec.as_str() {
+                        asked.insert((key.clone(), name.clone()), spec.to_string());
+                    }
+                }
                 packages.insert(
                     key.clone(),
                     Locked {
-                        name: name.map(str::to_string),
+                        name,
                         version: entry
                             .get("version")
                             .and_then(Value::as_str)
@@ -1006,6 +1257,7 @@ impl<'a> Extractor<'a> {
             shrinkwrap,
             packages,
             v1,
+            asked,
             unknown: v
                 .get("lockfileVersion")
                 .is_some_and(|n| !matches!(n.as_u64(), Some(1..=3))),
@@ -1023,6 +1275,7 @@ impl<'a> Extractor<'a> {
         ];
         let docs = self.read_yaml(i, text, Some(&sections));
         let mut importers = HashMap::new();
+        let mut folders = HashSet::new();
         for doc in &docs {
             let v5 = doc
                 .get("lockfileVersion")
@@ -1059,6 +1312,7 @@ impl<'a> Extractor<'a> {
             match doc.get("importers") {
                 Some(imps) => {
                     for (importer, node) in imps.entries() {
+                        folders.insert(importer.clone());
                         add(importer, node);
                     }
                 }
@@ -1075,6 +1329,7 @@ impl<'a> Extractor<'a> {
         Lock::Pnpm {
             file: i,
             importers,
+            folders,
             unknown: !docs.iter().any(known),
         }
     }
@@ -1129,7 +1384,8 @@ impl<'a> Extractor<'a> {
         workspaces: &BTreeMap<String, PnpmWorkspace>,
         yarnrcs: &BTreeMap<String, YarnRc>,
         locks: &BTreeMap<String, Vec<Lock>>,
-        steps: usize,
+        hooks: &HashSet<String>,
+        bun: &HashSet<String>,
     ) {
         let by_dir: HashMap<&str, usize> = pkgs
             .iter()
@@ -1156,8 +1412,8 @@ impl<'a> Extractor<'a> {
             .chain(not_given.map(String::as_str))
             .collect();
         let folders: Vec<&str> = unread.iter().map(|p| dirname(p)).collect();
-        let mut searched = Workspaces::new(pkgs, workspaces, &folders, steps);
-        let found: Vec<Workspace<'_>> = pkgs.iter().map(|p| searched.of(&p.dir)).collect();
+        let mut searched = Workspaces::new(pkgs, workspaces, &folders, globs::MAX_STEPS);
+        let mut found: Vec<Workspace<'_>> = pkgs.iter().map(|p| searched.of(&p.dir)).collect();
         // One that is there and not read can be a member as well.
         let manifests = unread.iter().filter(|p| basename(p) == "package.json");
         for dir in manifests.map(|p| dirname(p)) {
@@ -1169,15 +1425,57 @@ impl<'a> Extractor<'a> {
             hidden.extend(root.map(str::to_string));
             hidden.extend(searched.in_doubt(dir, root).map(str::to_string));
         }
-        let ws_root: Vec<&str> = pkgs
-            .iter()
-            .zip(&found)
-            .map(|(p, of)| match of {
-                Workspace::Member(root) => root,
-                Workspace::None | Workspace::Unknown(_) => p.dir.as_str(),
-            })
-            .collect();
+        let manager_at = |dir: &str| manager_of(dir, &by_dir, pkgs, workspaces, locks, bun);
+        // Workspace roots by folder. pnpm reads only `pnpm-workspace.yaml`:
+        // inside a pnpm workspace a member's own `package.json` `workspaces`
+        // field does not make it a nested root, so pnpm membership wins over
+        // it.
+        let mut roots: HashMap<&str, Root> = HashMap::new();
+        let mut root = |dir, globs: &[String], pnpm: bool| {
+            let of = roots.entry(dir).or_insert_with(|| Root {
+                manager: manager_at(dir),
+                pnpm: None,
+                own: None,
+            });
+            let globs = Some(Globs::new(globs));
+            match pnpm {
+                true => of.pnpm = globs,
+                false => of.own = globs,
+            }
+        };
+        for p in pkgs {
+            if let Some(g) = &p.workspaces {
+                root(p.dir.as_str(), g, false);
+            }
+        }
+        for (dir, ws) in workspaces {
+            root(dir.as_str(), &ws.globs, true);
+        }
+        // This search tells the tools apart and says which other roots a package
+        // can have. Both take their steps from one limit. Where that is used
+        // up, the workspace of the package is not known.
+        let mut places: Vec<Place<'_>> = Vec::with_capacity(pkgs.len());
+        for (p, of) in pkgs.iter().zip(&mut found) {
+            places.push(match *of {
+                Workspace::Unknown(folder) => Place::unknown(&p.dir, folder),
+                _ => place_of(&p.dir, &roots, &mut searched.work).unwrap_or_else(|folder| {
+                    *of = Workspace::Unknown(folder);
+                    Place::unknown(&p.dir, folder)
+                }),
+            });
+        }
         self.note_unknown(pkgs, &by_dir, workspaces, &found);
+        // Each module's workspace root directory.
+        let ws_root: Vec<&str> = places.iter().map(|p| p.root).collect();
+        let managers: HashMap<&str, Manager> = places
+            .iter()
+            .flat_map(Place::all)
+            .map(|dir| (dir, manager_at(dir)))
+            .collect();
+        let manager_at = |dir: &str| match managers.get(dir) {
+            Some(m) => *m,
+            None => manager_of(dir, &by_dir, pkgs, workspaces, locks, bun),
+        };
 
         let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, p) in pkgs.iter().enumerate() {
@@ -1233,35 +1531,60 @@ impl<'a> Extractor<'a> {
             pnpm.into_iter().chain(yarn).chain(bun).collect()
         };
 
-        let manager_at = |dir: &str| {
-            let of = build_system(dir, &by_dir, pkgs, workspaces, locks);
-            let root = by_dir.get(dir).and_then(|&i| pkgs.get(i));
-            let named = root.and_then(|p| p.package_manager.as_deref());
-            let known = named.and_then(manager_named).is_some();
-            let locks = locks.get(dir).map_or(&[][..], Vec::as_slice);
-            let berry = match named.and_then(|n| n.strip_prefix("yarn@")) {
-                Some(version) => !version.starts_with("1."),
-                None => locks
-                    .iter()
-                    .any(|l| matches!(l, Lock::Yarn { berry: true, .. })),
-            };
-            // As [`other_tool_folders`] has it, `devEngines` can name another
-            // tool than the lockfile is from.
-            let other = root.is_some_and(|p| {
-                let engines = p.dev_engines.iter();
-                p.package_manager.is_none()
-                    && engines
-                        .into_iter()
-                        .any(|t| manager_named(&format!("{t}@")) != Some(of))
-            });
-            let word = match of {
-                _ if other => Word::Unknown,
-                BuildSystem::Yarn if berry => Word::Tag,
-                _ if known || !locks.is_empty() => Word::Package,
-                _ => Word::Unknown,
-            };
-            Manager { of, known, word }
-        };
+        // npm, yarn 1 and bun give a member the package that another one has
+        // under the same key, or the member that has the key as its name, when
+        // its version fits: they do not compare the names. By root and key:
+        // the one package that all of them name, if it is one.
+        let mut same_key: HashMap<(&str, &str), Option<String>> = HashMap::new();
+        for (p, place) in pkgs.iter().zip(&places) {
+            for root in place.all() {
+                let manager = manager_at(root);
+                if manager.compares_names() {
+                    continue;
+                }
+                let mut add = |key, name: &str| {
+                    crate::work::step(1);
+                    same_key
+                        .entry((root, key))
+                        .and_modify(|one| {
+                            if one.as_deref() != Some(name) {
+                                *one = None;
+                            }
+                        })
+                        .or_insert_with(|| Some(name.to_string()));
+                };
+                if let Some(name) = p.name.as_deref().filter(|_| root != p.dir) {
+                    add(name, name);
+                }
+                // bun: an entry of a catalog counts for its key also where no
+                // `catalog:` uses it.
+                if root == p.dir && manager.may_be_bun() {
+                    for (key, e) in p.catalogs.values().flatten() {
+                        add(key.as_str(), given(key, &e.spec, manager).0);
+                    }
+                }
+                let mut catalogs = None;
+                for d in &p.deps {
+                    let spec = d.spec.trim();
+                    let name = match classify_spec(spec) {
+                        Spec::Catalog(name) => {
+                            let files = catalogs.get_or_insert_with(|| catalogs_at(root));
+                            match catalog_entry(files, manager, name, &d.raw_name) {
+                                Some(e) => given(&d.raw_name, e.spec, manager).0,
+                                None => continue,
+                            }
+                        }
+                        Spec::Path(_, path) => name_in(&p.dir, path, pkgs, &by_dir).unwrap_or(spec),
+                        Spec::Git(_) | Spec::Url(_) => spec,
+                        _ => given(&d.raw_name, spec, manager).0,
+                    };
+                    add(d.raw_name.as_str(), name);
+                    if p.twice && manager.may_be_bun() {
+                        add(d.raw_name.as_str(), "");
+                    }
+                }
+            }
+        }
 
         // Publications and dependencies.
         // Lockfiles in use, and whether a package.json that uses it declares
@@ -1305,6 +1628,7 @@ impl<'a> Extractor<'a> {
             }
 
             let root_dir = ws_root.get(i).copied().unwrap_or(&p.dir);
+            let place = places.get(i);
             let siblings = |target: &str| -> Option<usize> {
                 by_name.get(target).and_then(|c| {
                     c.iter()
@@ -1312,7 +1636,11 @@ impl<'a> Extractor<'a> {
                         .find(|&j| j != i && ws_root.get(j).copied() == Some(root_dir))
                 })
             };
-            let lock = choose_lock(root_dir, &p.dir, bs, locks);
+            // A lockfile that does not have the folder is not its own, when it
+            // may be no member.
+            let lock = choose_lock(root_dir, &p.dir, bs, locks).filter(|(at, l)| {
+                *at == p.dir || place.is_none_or(|p| p.sure) || l.has_folder(at, &p.dir)
+            });
             if let Some((_, l)) = lock {
                 let speaks = !p.deps.is_empty()
                     && (role == ModuleRole::Primary
@@ -1325,6 +1653,16 @@ impl<'a> Extractor<'a> {
             let manager = manager_at(root_dir);
             // Why the package of a row is not certain.
             let mut unsure: BTreeSet<&str> = BTreeSet::new();
+            let all_roots = || place.into_iter().flat_map(Place::all);
+            if all_roots().any(|root| {
+                let of = manager_at(root);
+                hooks.contains(root) && (of.of == BuildSystem::Pnpm || of.word == Word::Unknown)
+            }) {
+                unsure.insert(not_in_full::HOOKS);
+            }
+            if p.twice && manager.may_be_bun() {
+                unsure.insert(not_in_full::ENTRY);
+            }
 
             for d in &p.deps {
                 let catalog = match classify_spec(d.spec.trim()) {
@@ -1350,10 +1688,105 @@ impl<'a> Extractor<'a> {
                     }
                     _ => None,
                 };
+                // Another workspace may have another entry.
+                if let Some(e) = catalog
+                    && let Spec::Catalog(name) = classify_spec(d.spec.trim())
+                    && all_roots().filter(|r| *r != root_dir).any(|root| {
+                        let files = catalogs_at(root);
+                        let other = catalog_entry(&files, manager_at(root), name, &d.raw_name);
+                        other.is_none_or(|o| o.spec != e.spec)
+                    })
+                {
+                    unsure.insert(not_in_full::ENTRY);
+                }
+                if let Spec::Range(range) = classify_spec(d.spec.trim())
+                    && !(is_semver_range(range) || is_tag(range))
+                {
+                    unsure.insert(not_in_full::ENTRY);
+                }
+                // The package of a folder, a repository or an archive has the
+                // name that its own manifest gives.
+                if let Some(false) = self.names_itself(p, d, manager, pkgs, &by_dir) {
+                    unsure.insert(not_in_full::ENTRY);
+                }
                 let catalog_spec = catalog.map(|e| e.spec);
-                let (coord_name, target, constraint) =
-                    self.classify(p, i, d, manager, &by_name, &by_dir, &siblings, catalog_spec);
+                let (mut coord_name, mut target, constraint) = self.classify(
+                    p,
+                    i,
+                    d,
+                    manager,
+                    pkgs,
+                    &by_name,
+                    &by_dir,
+                    &siblings,
+                    catalog_spec,
+                );
+                let change_at = |root: &str| {
+                    let of_root = by_dir.get(root).and_then(|&i| pkgs.get(i));
+                    let of_pnpm = workspaces.get(root).map(|w| &w.changes);
+                    let over = Overrides {
+                        changes: of_root
+                            .map(|p| &p.changes)
+                            .into_iter()
+                            .chain(of_pnpm)
+                            .collect(),
+                        manager: manager_at(root),
+                        of_root,
+                    };
+                    let own;
+                    let catalogs = match root == root_dir {
+                        true => &catalogs,
+                        false => {
+                            own = catalogs_at(root);
+                            &own
+                        }
+                    };
+                    over.of(d, &coord_name, p, root == p.dir, catalogs)
+                };
+                let mut change = change_at(root_dir);
+                if all_roots().any(|root| root != root_dir && change_at(root) != change)
+                    || (place.is_some_and(Place::may_be_alone) && change != Change::None)
+                {
+                    change = Change::Open;
+                }
+                match change {
+                    Change::None => {}
+                    Change::To(name) => {
+                        let norm = Coordinate::new(Ecosystem::Npm, &name).name;
+                        target = siblings(&norm).map_or(Resolution::Pending, |j| {
+                            Resolution::InternalResolved {
+                                module: ModuleIdx(u32::try_from(j).unwrap_or(u32::MAX)),
+                            }
+                        });
+                        coord_name = name;
+                    }
+                    Change::Open => {
+                        unsure.insert(not_in_full::ELSEWHERE);
+                    }
+                }
                 let coordinate = Coordinate::new(Ecosystem::Npm, &coord_name);
+                if !manager.compares_names() {
+                    // npm: the lockfile has the name of the package that it
+                    // took. One written for another specifier does not count.
+                    let taken = lock.and_then(|(at, l)| {
+                        l.taken(at, &p.dir, d, catalog.map_or(&d.spec, |e| e.spec))
+                    });
+                    let norm = |n: &str| Coordinate::new(Ecosystem::Npm, n).name;
+                    let clash = |root| same_key.get(&(root, d.raw_name.as_str())) == Some(&None);
+                    let open = match taken {
+                        Some(name) => norm(name) != coordinate.name,
+                        // npm also takes a package of that name which another
+                        // package brings. The root comes first.
+                        None => {
+                            let alias = norm(&d.raw_name) != coordinate.name;
+                            let npm = manager.of == BuildSystem::Npm && catalog.is_none();
+                            all_roots().any(clash) || (alias && npm && root_dir != p.dir)
+                        }
+                    };
+                    if open && d.scope != Scope::Peer {
+                        unsure.insert(not_in_full::ENTRY);
+                    }
+                }
                 if self.admit(p.file) {
                     if let Some(src) = self.src(p.file) {
                         self.out.dependencies.push(Dependency {
@@ -1532,8 +1965,13 @@ impl<'a> Extractor<'a> {
             }
         }
         for (i, p) in pkgs.iter().enumerate() {
+            let pnpm = places.get(i).is_some_and(|place| {
+                let of = manager_at(place.root);
+                of.of == BuildSystem::Pnpm || of.word == Word::Unknown
+            });
             for (line, there) in [
                 (p.extends.flatten(), p.extends.is_some()),
+                (p.runtime.flatten(), p.runtime.is_some() && pnpm),
                 (None, extended.contains(&i)),
             ] {
                 if there {
@@ -1575,15 +2013,27 @@ impl<'a> Extractor<'a> {
         // For the lockfiles it counts as well what the search cannot see.
         let found: Vec<Workspace<'_>> = found
             .into_iter()
-            .zip(pkgs)
-            .map(|(of, p)| {
+            .zip(pkgs.iter().zip(&places))
+            .map(|(of, (p, place))| {
                 let root = match of {
                     Workspace::Member(root) => Some(root),
                     Workspace::None => None,
                     Workspace::Unknown(_) => return of,
                 };
+                // A lockfile is compared only where both searches come to the
+                // same workspace for certain. npm takes the nearest that names
+                // the package, so one further up does not count.
+                let mut apart = None;
+                if !place.nearest || place.root != root.unwrap_or(&p.dir) {
+                    let roots = place.all().chain(root).filter(|r| *r != p.dir);
+                    for root in roots {
+                        apart.get_or_insert(root);
+                        hidden.insert(root.to_string());
+                    }
+                }
                 searched
                     .in_doubt(&p.dir, root)
+                    .or(apart)
                     .map_or(of, Workspace::Unknown)
             })
             .collect();
@@ -1886,6 +2336,25 @@ impl<'a> Extractor<'a> {
         hidden
     }
 
+    /// Whether the package that `d` takes from a folder, a repository or an
+    /// archive has a name that is known here; `None` for any other specifier.
+    fn names_itself(
+        &self,
+        p: &Pkg,
+        d: &Decl,
+        manager: Manager,
+        pkgs: &[Pkg],
+        by_dir: &HashMap<&str, usize>,
+    ) -> Option<bool> {
+        let spec = d.spec.trim();
+        match classify_spec(spec) {
+            Spec::Path(_, path) => Some(name_in(&p.dir, path, pkgs, by_dir).is_some()),
+            Spec::Git(_) | Spec::Url(_) => Some(false),
+            Spec::Other(_) => Some(given(&d.raw_name, spec, manager).1),
+            _ => None,
+        }
+    }
+
     /// Coordinate name, resolution and declared constraint of one declaration;
     /// `entry` is the spec in its catalog, for `catalog:`.
     #[allow(clippy::too_many_arguments)]
@@ -1895,6 +2364,7 @@ impl<'a> Extractor<'a> {
         i: usize,
         d: &Decl,
         manager: Manager,
+        pkgs: &[Pkg],
         by_name: &HashMap<String, Vec<usize>>,
         by_dir: &HashMap<&str, usize>,
         siblings: &dyn Fn(&str) -> Option<usize>,
@@ -1941,7 +2411,10 @@ impl<'a> Extractor<'a> {
                         reason: format!("{kind}{path}: path leaves the repository"),
                     },
                 };
-                (d.raw_name.clone(), res, constraint(false))
+                // It has the name that is in the folder, whatever the key says.
+                let name = name_in(&p.dir, path, pkgs, by_dir);
+                let name = name.unwrap_or(&d.raw_name).to_string();
+                (name, res, constraint(false))
             }
             Spec::Git(url) => (
                 d.raw_name.clone(),
@@ -1958,7 +2431,7 @@ impl<'a> Extractor<'a> {
                 constraint(false),
             ),
             Spec::Other(proto) => (
-                d.raw_name.clone(),
+                given(&d.raw_name, spec, manager).0.to_string(),
                 Resolution::Unresolved {
                     reason: format!("unsupported {proto} specifier"),
                 },
@@ -2030,6 +2503,36 @@ fn is_valid_npm_name(name: &str) -> bool {
             .is_some_and(|(scope, pkg)| ok_part(scope) && ok_part(pkg)),
         None => ok_part(name),
     }
+}
+
+/// Whether `path` is a plugin in a repository that uses yarn 2 or later.
+fn is_yarn_plugin(path: &str) -> bool {
+    let at = path.starts_with(".yarn/plugins/") || path.contains("/.yarn/plugins/");
+    at && [".cjs", ".js"].iter().any(|x| path.ends_with(x))
+}
+
+/// Whether a plugin of yarn has no hook that can change a dependency. The
+/// names of hooks stay as they are in a bundle. A protocol that a plugin adds
+/// is noted where a specifier uses it.
+fn leaves_dependencies(plugin: &[u8]) -> bool {
+    const HOOKS: [&str; 2] = ["reduceDependency", "registerPackageExtensions"];
+    std::str::from_utf8(plugin).is_ok_and(|text| !HOOKS.iter().any(|h| text.contains(h)))
+}
+
+/// Whether every plugin in the `plugins` of a `.yarnrc.yml` in `dir` is one of
+/// `harmless`.
+fn all_harmless(plugins: &yaml::Node, dir: &str, harmless: &HashSet<&str>) -> bool {
+    !plugins.odd
+        && !plugins.items().is_empty()
+        && plugins.items().iter().all(|p| {
+            let path = match p.as_str() {
+                Some(_) => Some(p),
+                None => p.get("path").filter(|path| !path.odd),
+            };
+            path.filter(|_| !p.odd)
+                .and_then(|p| join_rel(dir, p.as_str()?))
+                .is_some_and(|p| harmless.contains(p.as_str()))
+        })
 }
 
 /// What a package extension can add to a package.
@@ -2262,7 +2765,9 @@ impl<'p> Workspaces<'p> {
 
 /// `next`, `beta-2`: a word that can be a dist-tag.
 fn is_tag(s: &str) -> bool {
-    s.starts_with(|c: char| c.is_ascii_alphabetic())
+    let archive = [".tgz", ".tar.gz", ".tar"].iter().any(|x| s.ends_with(x));
+    !archive
+        && s.starts_with(|c: char| c.is_ascii_alphabetic())
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
@@ -2318,6 +2823,157 @@ fn keeps(
     }
 }
 
+/// The name that the `package.json` in the folder `path` gives.
+fn name_in<'p>(
+    dir: &str,
+    path: &str,
+    pkgs: &'p [Pkg],
+    by_dir: &HashMap<&str, usize>,
+) -> Option<&'p str> {
+    let at = join_rel(dir, path)?;
+    pkgs.get(*by_dir.get(at.as_str())?)?.name.as_deref()
+}
+
+/// What the overrides of the root make of a declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Change {
+    /// It stays the package that it is.
+    None,
+    /// It is this package.
+    To(String),
+    /// It may be another package.
+    Open,
+}
+
+/// The overrides of one root.
+struct Overrides<'c> {
+    changes: Vec<&'c Changes>,
+    manager: Manager,
+    /// The manifest of the root.
+    of_root: Option<&'c Pkg>,
+}
+
+impl Overrides<'_> {
+    /// Whether the package manager reads `f`; `None` when that is not known.
+    fn reads(&self, f: Field) -> Option<bool> {
+        let (of, major) = (self.manager.of, self.manager.major);
+        match (of, f) {
+            _ if self.manager.word == Word::Unknown => None,
+            (BuildSystem::Npm, _) => Some(f == Field::Overrides),
+            (BuildSystem::Yarn, _) => Some(f == Field::Resolutions),
+            (BuildSystem::Bun, _) => Some(matches!(f, Field::Overrides | Field::Resolutions)),
+            (BuildSystem::Pnpm, Field::Overrides) => Some(false),
+            // Later versions have it in the `pnpm-workspace.yaml` only.
+            (BuildSystem::Pnpm, Field::PnpmOld) => major.map(|m| m < 11),
+            (BuildSystem::Pnpm, _) => Some(true),
+            _ => None,
+        }
+    }
+
+    /// What they make of the dependency `d` of `p`, which is the package `now`
+    /// without them. An override replaces the whole specifier: over
+    /// `"a": "npm:b@1"`, `a: 1.1.0` is the package `a`. `at_root`: `p` is the
+    /// root.
+    fn of(
+        &self,
+        d: &Decl,
+        now: &str,
+        p: &Pkg,
+        at_root: bool,
+        catalogs: &[CatalogFile<'_>],
+    ) -> Change {
+        if self.changes.iter().all(|c| c.overrides.is_empty()) {
+            return Change::None;
+        }
+        let norm = |n: &str| Coordinate::new(Ecosystem::Npm, n).name;
+        let now = norm(now);
+        // The packages that it can be: `None` for one that is not known.
+        let mut all: Vec<(Option<String>, bool)> = Vec::new();
+        let own = p.name.as_deref().map(norm);
+        for f in Field::ALL {
+            let read = self.reads(f);
+            if read == Some(false) {
+                continue;
+            }
+            for c in &self.changes {
+                let direct = c.direct.get(&(f, d.raw_name.clone()));
+                // Where the names are not compared, a package that one below
+                // another gets can also be the one of `d`.
+                let own = own.clone().filter(|_| !c.below.is_empty());
+                let below = match self.manager.compares_names() {
+                    true => own.and_then(|own| c.below.get(&(f, own, d.raw_name.clone()))),
+                    false => c.nested.get(&(f, d.raw_name.clone())),
+                };
+                for few in direct.into_iter().chain(below) {
+                    if few.more {
+                        all.push((None, false));
+                    }
+                    for o in &few.first {
+                        let to = self.gives(o, d, &now, at_root, catalogs);
+                        all.extend(to.map(|(to, sure)| (to, sure && read == Some(true))));
+                    }
+                }
+            }
+        }
+        if all.iter().all(|(to, _)| to.as_ref() == Some(&now)) {
+            return Change::None;
+        }
+        match all.as_slice() {
+            [first @ (Some(to), true), rest @ ..] if rest.iter().all(|o| o == first) => {
+                Change::To(to.clone())
+            }
+            _ => Change::Open,
+        }
+    }
+
+    /// The package that the override `o` gives for `d`, and whether that is
+    /// certain. `None` when it changes nothing.
+    fn gives(
+        &self,
+        o: &Direct,
+        d: &Decl,
+        now: &str,
+        at_root: bool,
+        catalogs: &[CatalogFile<'_>],
+    ) -> Option<(Option<String>, bool)> {
+        let manager = self.manager;
+        let spec = o.spec.as_deref().map(str::trim);
+        // npm leaves the specifier as it is then.
+        let nothing = o.of == Field::Overrides && matches!(spec, Some("*" | ""));
+        if nothing && manager.is(BuildSystem::Npm) {
+            return None;
+        }
+        let entry = match spec.map(entry_of) {
+            Some(Entry::Root(name)) => {
+                let deps = self.of_root.into_iter().flat_map(|p| &p.deps);
+                let mut specs = deps.filter(|d| d.raw_name == name).map(|d| d.spec.as_str());
+                specs.next().filter(|_| specs.next().is_none())
+            }
+            Some(Entry::Catalog(name)) => {
+                let found = catalog_entry(catalogs, manager, name, &d.raw_name);
+                found.filter(|e| e.sure).map(|e| e.spec)
+            }
+            _ => spec,
+        };
+        let to = entry.and_then(|spec| match given(&d.raw_name, spec, manager) {
+            (name, true) => Some(Coordinate::new(Ecosystem::Npm, name).name),
+            _ => None,
+        });
+        if nothing && to.as_deref() == Some(now) {
+            return None;
+        }
+        // For its own packages npm refuses such an override, and yarn 1 may
+        // not use it.
+        let of_member = !at_root || manager.of == BuildSystem::Pnpm || manager.word == Word::Tag;
+        // yarn 1 leaves out a tag, with a warning.
+        let v1 = manager.of == BuildSystem::Yarn && manager.word == Word::Package;
+        let used = !v1 || entry.is_some_and(|s| s.starts_with("npm:") || is_semver_range(s));
+        // bun was not compared.
+        let known = manager.of != BuildSystem::Bun && used;
+        Some((to, o.plain && of_member && known))
+    }
+}
+
 /// The folder that a `link:`, `file:`, `portal:` or `workspace:` spec names.
 fn folder_of(spec: &str) -> Option<&str> {
     let kinds = ["link:", "file:", "portal:", "workspace:"];
@@ -2332,16 +2988,89 @@ fn override_key(key: &str) -> Option<&str> {
 
 /// Every package that the entry `key` of `overrides` or `resolutions` gives
 /// another spec, with that spec if it is a text.
-fn each_override(key: &str, v: &Value, f: &mut impl FnMut(&str, Option<&str>)) {
+/// `under` is the package that it is inside of.
+fn each_override<'v>(
+    under: Under<'v>,
+    key: &'v str,
+    v: &'v Value,
+    f: &mut impl FnMut(Under<'v>, &str, Option<&str>),
+) {
     match v {
         // `"."` is the package of the object itself.
         Value::Object(o) => {
+            let inside = override_key(key).map_or(Under::Open, Under::Package);
             for (k, v) in o {
-                each_override(if k == "." { key } else { k }, v, f);
+                match k.as_str() {
+                    "." => each_override(under, key, v, f),
+                    k => each_override(inside, k, v, f),
+                }
             }
         }
-        v => f(key, v.as_str()),
+        v => f(under, key, v.as_str()),
     }
+}
+
+/// The package whose dependencies the key of an override is for: `a` in
+/// `a>b` (pnpm), `a/b` and `a/**/b` (yarn).
+fn override_parent(key: &str) -> Under<'_> {
+    let key = key.trim();
+    let Some(end) = override_key(key).and_then(|name| {
+        // The key ends with the name, or with the name and a range.
+        let at = key.rfind(name)?;
+        key.get(..at)
+    }) else {
+        return Under::Open;
+    };
+    if end.is_empty() || end == "**/" {
+        return Under::All;
+    }
+    let parent = match (end.strip_suffix('>'), end.strip_suffix('/')) {
+        (Some(p), _) => override_key(p),
+        (_, Some(p)) => {
+            let mut p = p;
+            while let Some(shorter) = p.strip_suffix("/**") {
+                p = shorter;
+            }
+            override_key(p)
+        }
+        _ => None,
+    };
+    parent.map_or(Under::Open, Under::Package)
+}
+
+/// The name that a `package-lock.json` gives the package of `entry`, where it
+/// is not the one of its key. That of a link is in the entry of its folder,
+/// or is the name of the folder.
+fn package_of(all: &serde_json::Map<String, Value>, entry: &Value) -> Option<String> {
+    let name = |e: &Value| e.get("name").and_then(Value::as_str).map(str::to_string);
+    if entry.get("link").and_then(Value::as_bool) != Some(true) {
+        return name(entry);
+    }
+    let folder = entry.get("resolved").and_then(Value::as_str)?;
+    all.get(folder).and_then(name).or_else(|| {
+        let own = basename(folder);
+        let scope = basename(dirname(folder));
+        Some(match scope.starts_with('@') {
+            true => format!("{scope}/{own}"),
+            false => own.to_string(),
+        })
+    })
+}
+
+/// Whether a config dependency of pnpm is one whose hooks it runs, by the
+/// names that it goes by.
+fn is_plugin(name: &str) -> bool {
+    let own = name.rsplit('/').next().unwrap_or(name);
+    own.starts_with("pnpm-plugin-") || name.starts_with("@pnpm/plugin-")
+}
+
+/// Whether the settings in a `.npmrc` name a file with hooks of pnpm.
+fn names_a_pnpmfile(text: &str) -> bool {
+    text.lines().any(|l| {
+        let l = l.trim();
+        let key = l.split_once('=').map_or("", |(k, _)| k.trim());
+        matches!(key, "pnpmfile" | "global-pnpmfile")
+    })
 }
 
 /// `other@range` of a `workspace:` specifier for a package under another name.
@@ -2483,6 +3212,156 @@ fn pnpm_version(raw: &str, v5: bool) -> String {
     }
 }
 
+/// A folder with a workspace, and the patterns of its members.
+struct Root {
+    manager: Manager,
+    /// Those of its `pnpm-workspace.yaml`.
+    pnpm: Option<Globs>,
+    /// Those of its `package.json`.
+    own: Option<Globs>,
+}
+
+/// The workspace of a package.
+#[derive(Debug)]
+struct Place<'r> {
+    /// The folder of its root; its own for one that is no member.
+    root: &'r str,
+    /// Other roots that take it in, or may.
+    others: Vec<&'r str>,
+    /// Whether it is one of `root` for certain, and of no other.
+    sure: bool,
+    /// Whether it is one of `root` for certain, and of none nearer to it.
+    nearest: bool,
+    /// It may be a member of none.
+    alone: bool,
+}
+
+impl<'r> Place<'r> {
+    /// For a search that took too many steps and ended at the folder `at`.
+    fn unknown(dir: &'r str, at: &'r str) -> Self {
+        Place {
+            root: dir,
+            others: vec![at],
+            sure: false,
+            nearest: false,
+            alone: true,
+        }
+    }
+
+    fn all(&self) -> impl Iterator<Item = &'r str> + '_ {
+        std::iter::once(self.root).chain(self.others.iter().copied())
+    }
+
+    fn may_be_alone(&self) -> bool {
+        self.alone
+    }
+}
+
+/// The workspace that takes in the package in `dir`: the nearest root above
+/// it whose patterns name it for certain, one of pnpm before the others, or
+/// one that may. `Err`: the folder at which the steps were used up.
+fn place_of<'r>(
+    dir: &'r str,
+    roots: &HashMap<&'r str, Root>,
+    work: &mut Work,
+) -> Result<Place<'r>, &'r str> {
+    let all = claims(dir, roots, work)?;
+    let first = all.iter().min_by_key(|c| c.rank);
+    let rank = first.map_or(u8::MAX, |c| c.rank);
+    let root = first.filter(|_| rank < LEFT_OUT).map_or(dir, |c| c.root);
+    // What a package below a pnpm workspace says of its own members does not
+    // count there.
+    let inside = |c: &Claim<'_>| rank == 0 && !c.pnpm && c.root.len() > root.len();
+    let mut others: Vec<&str> = all
+        .iter()
+        .filter(|c| c.root != root && !inside(c))
+        .map(|c| c.root)
+        .collect();
+    // The root can be a member itself: yarn 2 and later then have one
+    // workspace of both.
+    let mut top = root;
+    while rank > 0 && top != dir && others.len() < 16 {
+        let above = claims(top, roots, work)?;
+        let Some(next) = above.first() else { break };
+        if !others.contains(&next.root) {
+            others.push(next.root);
+        }
+        top = next.root;
+    }
+    let certain = rank < 2 || all.is_empty();
+    Ok(Place {
+        root,
+        sure: others.is_empty() && certain,
+        nearest: certain && others.iter().all(|o| o.len() <= root.len()),
+        alone: rank >= 2 && root != dir,
+        others,
+    })
+}
+
+/// From this rank on a [`Claim`] is most likely none.
+const LEFT_OUT: u8 = 4;
+
+/// A root that takes in a folder, or may.
+struct Claim<'r> {
+    root: &'r str,
+    /// By its `pnpm-workspace.yaml`.
+    pnpm: bool,
+    /// The least is the best: for certain, then perhaps, then those whose `!`
+    /// most likely leaves it out; of these, pnpm goes first.
+    rank: u8,
+}
+
+/// The roots above `dir` that take it in, or may, the nearest first. `Err`:
+/// the root at which the steps were used up.
+fn claims<'r>(
+    dir: &'r str,
+    roots: &HashMap<&'r str, Root>,
+    work: &mut Work,
+) -> Result<Vec<Claim<'r>>, &'r str> {
+    let mut all = Vec::new();
+    // Taken apart once, however many roots there are above it.
+    let parts: Vec<Vec<char>> = dir.split('/').map(|s| s.chars().collect()).collect();
+    let names: Vec<&str> = dir.split('/').collect();
+    let installed = names.iter().rposition(|s| *s == "node_modules");
+    for (i, above) in ups(dir).filter(|d| *d != dir).enumerate() {
+        // Each is looked up by its path.
+        work.spend(above.len() / 256).map_err(|UsedUp| above)?;
+        let Some(root) = roots.get(above) else {
+            continue;
+        };
+        let depth = parts.len().saturating_sub(i + 1);
+        if installed.is_some_and(|at| at >= depth) {
+            break;
+        }
+        let path = dir.strip_prefix(above).unwrap_or(dir);
+        let path = path.strip_prefix('/').unwrap_or(path);
+        let rel = parts.get(depth..).unwrap_or_default();
+        let mut rank = |g: &Option<Globs>, pnpm: bool| {
+            let Some(g) = g else {
+                return Ok::<_, &str>(None);
+            };
+            let rank = match g
+                .takes(path, rel, root.manager, work)
+                .map_err(|UsedUp| above)?
+            {
+                Member::Yes => 0,
+                Member::Perhaps => 2,
+                Member::LeftOut => LEFT_OUT,
+                Member::No => return Ok(None),
+            };
+            let rank = rank + u8::from(!pnpm);
+            Ok(Some(Claim {
+                root: above,
+                pnpm,
+                rank,
+            }))
+        };
+        let found = [rank(&root.pnpm, true)?, rank(&root.own, false)?];
+        all.extend(found.into_iter().flatten().min_by_key(|c| c.rank));
+    }
+    Ok(all)
+}
+
 /// The build system that a `packageManager` field names.
 fn manager_named(field: &str) -> Option<BuildSystem> {
     let known = [
@@ -2495,6 +3374,61 @@ fn manager_named(field: &str) -> Option<BuildSystem> {
     known
         .find(|(prefix, _)| field.starts_with(prefix))
         .map(|(_, bs)| bs)
+}
+
+/// The package manager of the root `dir`. It is known when the root names it,
+/// or has the files of one only.
+fn manager_of(
+    dir: &str,
+    by_dir: &HashMap<&str, usize>,
+    pkgs: &[Pkg],
+    workspaces: &BTreeMap<String, PnpmWorkspace>,
+    locks: &BTreeMap<String, Vec<Lock>>,
+    bun: &HashSet<String>,
+) -> Manager {
+    let mut of = build_system(dir, by_dir, pkgs, workspaces, locks);
+    let root = by_dir.get(dir).and_then(|&i| pkgs.get(i));
+    let named = root.and_then(|p| p.package_manager.as_deref());
+    let known = named.and_then(manager_named).is_some();
+    let version = named.filter(|_| known).and_then(|n| n.split_once('@'));
+    let major = version.and_then(|(_, v)| {
+        let end = v.find(|c: char| !c.is_ascii_digit()).unwrap_or(v.len());
+        v.get(..end)?.parse::<u32>().ok()
+    });
+    let locks = locks.get(dir).map_or(&[][..], Vec::as_slice);
+    let berry = match (known, major) {
+        (true, Some(major)) => major > 1,
+        (true, None) => true,
+        _ => locks
+            .iter()
+            .any(|l| matches!(l, Lock::Yarn { berry: true, .. })),
+    };
+    let some = !locks.is_empty() || workspaces.contains_key(dir);
+    let mut one = some && locks.iter().all(|l| l.build_system() == of);
+    if !known && bun.contains(dir) {
+        // Beside the files of another tool it is not known which is in use.
+        one = !some;
+        if one {
+            of = BuildSystem::Bun;
+        }
+    }
+    // As [`other_tool_folders`] has it, `devEngines` can name another tool than
+    // the files are from.
+    let other = root.is_some_and(|p| {
+        let mut engines = p.dev_engines.iter();
+        p.package_manager.is_none() && engines.any(|t| manager_named(&format!("{t}@")) != Some(of))
+    });
+    let word = match of {
+        _ if other || !(known || one) => Word::Unknown,
+        BuildSystem::Yarn if berry => Word::Tag,
+        _ => Word::Package,
+    };
+    Manager {
+        of,
+        known,
+        word,
+        major,
+    }
 }
 
 /// The build system of a workspace rooted at `root_dir`.
@@ -2893,6 +3827,395 @@ fn is_partial(v: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Workspace globs
+// ---------------------------------------------------------------------------
+
+/// The patterns of the members of a workspace. The tools read them with
+/// different libraries: what all of them read in the same way is known, and
+/// for a folder that depends on anything else it is not known whether it is a
+/// member.
+#[derive(Debug, Default)]
+struct Globs {
+    all: Vec<Glob>,
+    /// Some were left out.
+    more: bool,
+}
+
+/// Whether a folder is a member of a workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Member {
+    Yes,
+    No,
+    /// By a pattern that is not understood, or that the tools do not read in
+    /// the same way.
+    Perhaps,
+    /// A pattern takes it in and one with `!` leaves it out: which of them
+    /// counts depends on the tool.
+    LeftOut,
+}
+
+/// One pattern.
+#[derive(Debug)]
+struct Glob {
+    /// It starts with `!`.
+    no: bool,
+    /// It starts with more than one.
+    twice: bool,
+    segs: Vec<Seg>,
+    /// Written in a form that the tools do not agree on: a match says that
+    /// it may match.
+    open: bool,
+    /// Only the folders at the start were read; what follows matches
+    /// anything, over this many segments if that is known.
+    rest: Option<Option<usize>>,
+    /// A `/` stood in `{...}`, which bun does not read.
+    slashes: bool,
+    /// It has no wildcard.
+    literal: bool,
+    /// The folder that it names, if it is only one.
+    folder: Option<String>,
+}
+
+/// A segment of a pattern.
+#[derive(Debug)]
+enum Seg {
+    /// `**`.
+    Any,
+    One(Vec<Tok>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Tok {
+    Lit(char),
+    /// `?`.
+    One,
+    /// `*`.
+    Star,
+    /// `[a-z_]`.
+    Class(Vec<(char, char)>),
+}
+
+impl Seg {
+    /// `None` for a form that is not known.
+    fn new(s: &str) -> Option<Seg> {
+        if s == "**" {
+            return Some(Seg::Any);
+        }
+        let mut out = Vec::new();
+        let mut rest = s.chars();
+        while let Some(c) = rest.next() {
+            out.push(match c {
+                '*' => Tok::Star,
+                '?' => Tok::One,
+                '[' => {
+                    let (inner, after) = rest.as_str().split_once(']')?;
+                    rest = after.chars();
+                    let plain = |c: &char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.');
+                    let mut set = Vec::new();
+                    let mut chars = inner.chars().peekable();
+                    while let Some(a) = chars.next().filter(plain) {
+                        let to = match chars.next_if_eq(&'-') {
+                            Some(_) => chars.next().filter(plain)?,
+                            None => a,
+                        };
+                        set.push((a, to));
+                    }
+                    if set.is_empty() || !inner.ends_with(|c| plain(&c)) || chars.next().is_some() {
+                        return None;
+                    }
+                    Tok::Class(set)
+                }
+                '{' | '}' | '(' | ')' | ']' | '\\' | '|' => return None,
+                c => Tok::Lit(c),
+            });
+        }
+        // `*(a)` and the like have a bracket; `!a` in a segment is a name.
+        Some(Seg::One(out))
+    }
+
+    /// Whether the folder name `s` matches. A wildcard at the start does not
+    /// take in a name that starts with a dot.
+    fn takes(&self, s: &[char], work: &mut Work) -> Result<bool, UsedUp> {
+        work.spend(1)?;
+        let Seg::One(p) = self else {
+            return Ok(s.first() != Some(&'.'));
+        };
+        let dot = s.first() == Some(&'.');
+        if dot && !matches!(p.first(), Some(Tok::Lit('.'))) {
+            return Ok(false);
+        }
+        crate::work::step(1);
+        let one = |t: &Tok, c: char| match t {
+            Tok::Lit(l) => *l == c,
+            Tok::One => true,
+            Tok::Star => false,
+            Tok::Class(set) => set.iter().any(|(a, b)| (*a..=*b).contains(&c)),
+        };
+        let (mut pi, mut si) = (0usize, 0usize);
+        let mut star: Option<(usize, usize)> = None;
+        while let Some(&c) = s.get(si) {
+            work.spend(1)?;
+            match (p.get(pi), star) {
+                (Some(Tok::Star), _) => {
+                    star = Some((pi, si));
+                    pi += 1;
+                }
+                (Some(t), _) if one(t, c) => {
+                    pi += 1;
+                    si += 1;
+                }
+                (_, Some((sp, ss))) => {
+                    pi = sp + 1;
+                    si = ss + 1;
+                    star = Some((sp, si));
+                }
+                _ => return Ok(false),
+            }
+        }
+        let mut rest = p.get(pi..).unwrap_or_default().iter();
+        Ok(rest.all(|t| *t == Tok::Star))
+    }
+}
+
+impl Glob {
+    fn new(no: bool, pattern: &str, slashes: bool) -> Self {
+        let p = pattern.trim();
+        let mut open = p.len() != pattern.len() || p.starts_with('/');
+        let mut p = p.trim_start_matches('/');
+        if let Some(short) = p.strip_suffix("/package.json") {
+            (p, open) = (short, true);
+        }
+        let mut out = Glob {
+            no,
+            twice: false,
+            segs: Vec::new(),
+            open,
+            rest: None,
+            slashes,
+            literal: !p.contains(['*', '?', '[']),
+            folder: None,
+        };
+        // Where a bracket that is not understood may go over a `/`.
+        let brackets = p.contains(['{', '(', '\\', '[']);
+        let parts: Vec<&str> = p.split('/').filter(|s| !matches!(*s, "" | ".")).collect();
+        for (i, s) in parts.iter().enumerate() {
+            let seg = match *s {
+                ".." if matches!(out.segs.last(), Some(Seg::One(_))) => {
+                    out.segs.pop();
+                    continue;
+                }
+                ".." => None,
+                s if out.segs.len() >= 64 || s.len() > 1024 => None,
+                s => Seg::new(s),
+            };
+            let Some(seg) = seg else {
+                let after = parts.get(i..).unwrap_or_default();
+                let whole = |s: &&str| {
+                    let n = |c| s.matches(c).count();
+                    n('{') == n('}') && n('(') == n(')') && n('[') == n(']')
+                };
+                let counted =
+                    brackets && after.iter().all(|s| whole(s) && *s != "**" && *s != "..");
+                out.rest = Some(counted.then_some(after.len()));
+                break;
+            };
+            out.segs.push(seg);
+        }
+        if out.literal && out.rest.is_none() {
+            let name = |s: &Seg| match s {
+                Seg::Any => None,
+                Seg::One(toks) => toks
+                    .iter()
+                    .map(|t| match t {
+                        Tok::Lit(c) => Some(*c),
+                        _ => None,
+                    })
+                    .collect::<Option<String>>(),
+            };
+            let parts: Option<Vec<String>> = out.segs.iter().map(name).collect();
+            out.folder = parts.map(|p| p.join("/"));
+        }
+        out
+    }
+
+    /// Whether it names the folder `path` with the parts `rel`: `None` when it
+    /// may.
+    fn names(
+        &self,
+        path: &str,
+        rel: &[Vec<char>],
+        manager: Manager,
+        work: &mut Work,
+    ) -> Result<Option<bool>, UsedUp> {
+        work.spend(1)?;
+        if self.folder.as_ref().is_some_and(|f| f != path) {
+            return Ok(Some(false));
+        }
+        if let Some(n) = self.rest {
+            let after = match n {
+                Some(n) => n..=n,
+                None => 0..=rel.len(),
+            };
+            for n in after {
+                if let Some(end) = rel.len().checked_sub(n)
+                    && self.matches(&self.segs, rel.get(..end).unwrap_or_default(), work)?
+                {
+                    return Ok(None);
+                }
+            }
+            return Ok(Some(false));
+        }
+        if !self.matches(&self.segs, rel, work)? {
+            return Ok(Some(false));
+        }
+        // `a/**` names `a` too, but not for yarn 2 and later.
+        let last = matches!(self.segs.last(), Some(Seg::Any));
+        let itself = last && {
+            let short = self.segs.get(..self.segs.len() - 1).unwrap_or_default();
+            !short.is_empty() && self.matches(short, rel, work)?
+        };
+        let differs = itself && !matches!(manager.of, BuildSystem::Npm | BuildSystem::Pnpm)
+            || (itself && manager.word == Word::Unknown);
+        let bun = self.slashes && (manager.of == BuildSystem::Bun || manager.word == Word::Unknown);
+        let twice = self.twice && !manager.is(BuildSystem::Npm);
+        Ok((!self.open && !differs && !bun && !twice).then_some(true))
+    }
+
+    /// Dynamic programming over segments, so hostile patterns stay
+    /// polynomial.
+    fn matches(&self, ps: &[Seg], ss: &[Vec<char>], work: &mut Work) -> Result<bool, UsedUp> {
+        crate::work::step(1);
+        let any = ps.iter().any(|p| matches!(p, Seg::Any));
+        if !any && ps.len() != ss.len() {
+            return Ok(false);
+        }
+        // dp[j] = ps[i..] matches ss[j..], computed for i from the end.
+        let mut dp = vec![false; ss.len() + 1];
+        dp[ss.len()] = true;
+        for p in ps.iter().rev() {
+            work.spend(1 + ss.len())?;
+            let mut next = vec![false; ss.len() + 1];
+            for j in (0..=ss.len()).rev() {
+                let mut one = |then: bool| match ss.get(j).filter(|_| then) {
+                    Some(s) => p.takes(s, work),
+                    None => Ok(false),
+                };
+                let after = |v: &[bool]| v.get(j + 1).copied().unwrap_or(false);
+                next[j] = match p {
+                    Seg::Any => dp[j] || one(after(&next))?,
+                    Seg::One(_) => one(after(&dp))?,
+                };
+            }
+            if !next.contains(&true) {
+                return Ok(false);
+            }
+            dp = next;
+        }
+        Ok(dp[0])
+    }
+}
+
+impl Globs {
+    /// Most patterns of one workspace, each of `{a,b}` counted.
+    const MAX: usize = 4096;
+
+    fn new(globs: &[String]) -> Self {
+        let mut out = Globs::default();
+        for g in globs {
+            crate::work::step(1);
+            // npm takes `!!` back again. Of the others that is not known.
+            let bare = g.trim_start_matches('!');
+            let bangs = g.len() - bare.len();
+            let (no, g) = (!bangs.is_multiple_of(2), bare);
+            let all = match g.contains('{') {
+                true => crate::members::alternatives(g),
+                false => None,
+            };
+            // Without the text in `{...}` that has no `/`.
+            let slashes = all.is_some() && in_braces(g).contains('/');
+            let all = all.unwrap_or_else(|| vec![g.to_string()]);
+            for g in all {
+                if out.all.len() >= Self::MAX {
+                    out.more = true;
+                    return out;
+                }
+                let mut glob = Glob::new(no, &g, slashes);
+                glob.twice = bangs > 1;
+                out.all.push(glob);
+            }
+        }
+        out
+    }
+
+    /// Whether they take in the folder `path` with the parts `rel`.
+    fn takes(
+        &self,
+        path: &str,
+        rel: &[Vec<char>],
+        manager: Manager,
+        work: &mut Work,
+    ) -> Result<Member, UsedUp> {
+        let mut in_for_certain = false;
+        let mut may = self.more;
+        // After the last `!` that names it, one without a wildcard does.
+        let mut again = false;
+        // For certain, and perhaps.
+        let mut out: [Option<usize>; 2] = [None; 2];
+        let mut last_in = None;
+        for (i, g) in self.all.iter().enumerate() {
+            let certain = match g.names(path, rel, manager, work)? {
+                Some(false) => continue,
+                named => named.is_some(),
+            };
+            if g.no {
+                out[usize::from(!certain)] = Some(i);
+                again = false;
+                continue;
+            }
+            again = certain && g.literal && in_for_certain && out != [None; 2];
+            in_for_certain |= certain;
+            may |= !certain;
+            last_in = Some(i);
+        }
+        if !(in_for_certain || may) {
+            return Ok(Member::No);
+        }
+        let held = match in_for_certain {
+            true => Member::Yes,
+            false => Member::Perhaps,
+        };
+        if out == [None; 2] {
+            return Ok(held);
+        }
+        let certain = |b: bool| if b { Member::No } else { Member::LeftOut };
+        Ok(match manager.of {
+            _ if manager.word == Word::Unknown => Member::LeftOut,
+            // yarn 1 does not know `!`.
+            BuildSystem::Yarn if manager.word == Word::Package => held,
+            BuildSystem::Yarn | BuildSystem::Pnpm => certain(out[0].is_some()),
+            BuildSystem::Npm if again => Member::Yes,
+            BuildSystem::Npm => certain(out[0] > last_in),
+            _ => Member::LeftOut,
+        })
+    }
+}
+
+/// What stands in the braces of `s`.
+fn in_braces(s: &str) -> String {
+    let mut depth = 0usize;
+    s.chars()
+        .filter(|c| {
+            match c {
+                '{' => depth += 1,
+                '}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            depth > 0
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
 // JSON key lines
 // ---------------------------------------------------------------------------
 
@@ -2900,16 +4223,22 @@ fn is_partial(v: &str) -> bool {
 /// scan of the raw text (serde_json keeps no positions), plus the maximum
 /// nesting depth.
 pub(crate) mod json_lines {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     /// `(top key, second key or "")` → 1-based line.
     #[derive(Debug, Default)]
     pub(super) struct KeyLines {
         lines: HashMap<(String, String), u32>,
         pub(super) max_depth: usize,
+        /// The top keys that are there twice, or have a key twice.
+        twice: HashSet<String>,
     }
 
     impl KeyLines {
+        pub(super) fn twice(&self, top: &str) -> bool {
+            self.twice.contains(top)
+        }
+
         pub(super) fn get(&self, top: &str, second: Option<&str>) -> Option<u32> {
             self.lines
                 .get(&(top.to_string(), second.unwrap_or("").to_string()))
@@ -2926,16 +4255,22 @@ pub(crate) mod json_lines {
 
     pub(super) fn scan(text: &str) -> KeyLines {
         let mut lines = HashMap::new();
-        let max_depth = walk(text, |path, line| match path {
-            [k] => {
-                lines.insert((k.clone(), String::new()), line);
+        let mut twice = HashSet::new();
+        let max_depth = walk(text, |path, line| {
+            let (top, k) = match path {
+                [k] => (k, String::new()),
+                [top, k] => (top, k.clone()),
+                _ => return,
+            };
+            if lines.insert((top.clone(), k), line).is_some() {
+                twice.insert(top.clone());
             }
-            [top, k] => {
-                lines.insert((top.clone(), k.clone()), line);
-            }
-            _ => {}
         });
-        KeyLines { lines, max_depth }
+        KeyLines {
+            lines,
+            max_depth,
+            twice,
+        }
     }
 
     /// Every object key that only objects enclose (no array on its path),
@@ -4100,10 +5435,13 @@ mod tests {
             ),
             ("lib/package.json", r#"{"name": "the-lib"}"#),
         ]);
-        let d = dep(&out, "app", "lib", DepSource::Declared);
-        assert_eq!(internal_to(&out, d), "lib");
-        let d = dep(&out, "app", "rel", DepSource::Declared);
-        assert_eq!(internal_to(&out, d), "lib");
+        // Two rows for the package that the folder has, by its own name.
+        let of_folder = out
+            .dependencies
+            .iter()
+            .filter(|d| d.coordinate.name == "the-lib" && internal_to(&out, d) == "lib");
+        let keys: Vec<_> = of_folder.map(|d| d.raw_name.as_str()).collect();
+        assert_eq!(keys, ["lib", "rel"]);
         let unresolved = |name: &str| match &dep(&out, "app", name, DepSource::Declared).target {
             Resolution::Unresolved { reason } => reason.clone(),
             other => panic!("{name}: {other:?}"),
@@ -4600,6 +5938,27 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
         let long = "a".repeat(200);
         let hostile = Glob::new("*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b");
         assert_eq!(hostile.names(&[&long], &mut work), Ok(false));
+        let npm = Manager {
+            of: BuildSystem::Npm,
+            known: true,
+            word: Word::Package,
+            major: None,
+        };
+        let takes = |globs: &[&str], rel: &str| {
+            let globs: Vec<String> = globs.iter().map(|g| (*g).to_string()).collect();
+            let parts: Vec<Vec<char>> = rel.split('/').map(|s| s.chars().collect()).collect();
+            let mut work = Work::new(MAX_STEPS);
+            Globs::new(&globs)
+                .takes(rel, &parts, npm, &mut work)
+                .unwrap()
+        };
+        let skip = ["packages/*", "!packages/skip"];
+        assert_eq!(takes(&skip, "packages/a"), Member::Yes);
+        assert_eq!(takes(&skip, "packages/skip"), Member::No);
+        assert_eq!(takes(&["!packages/skip"], "packages/a"), Member::No);
+        assert_eq!(takes(&["!!packages/*"], "packages/a"), Member::Yes);
+        let hostile = "*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b";
+        assert_eq!(takes(&[hostile], &"a".repeat(200)), Member::No);
     }
 
     #[test]
@@ -5146,7 +6505,7 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
             assert_eq!(got, want, "{files:?}");
         }
         // Other settings of yarn say nothing of a package.
-        let rc = "nodeLinker: node-modules\nplugins: [\n  a\n]\n";
+        let rc = "nodeLinker: node-modules\nlogFilters: [\n  a\n]\n";
         assert_eq!(
             noted(&run(&[("package.json", "{}"), (".yarnrc.yml", rc)])),
             [""; 0]
@@ -5359,6 +6718,8 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
             for files in with_entry(spec) {
                 let out = run_owned(&files);
                 assert_eq!(out.dependencies[0].coordinate.name, name, "{files:?}");
+                // Only pnpm has a `pnpm-workspace.yaml`.
+                let sure = sure || (name == "word" && files[0].0 == "pnpm-workspace.yaml");
                 let want = if sure { vec![] } else { vec!["a/package.json"] };
                 assert_eq!(noted(&out), want, "{files:?}");
             }
@@ -5708,5 +7069,970 @@ resolution: \"lodash@npm:4.17.21\"\n  checksum: 10c0/abc\n  languageName: node\n
             let out = run(&[("package.json", &root)]);
             assert_eq!(noted(&out).is_empty(), kept, "{root}");
         }
+    }
+
+    /// A package from a folder has the name that its own manifest gives. Where
+    /// that is not read, and for a repository or an archive, the package is not
+    /// known.
+    #[test]
+    fn a_package_from_elsewhere_has_the_name_it_gives_itself() {
+        for (spec, name, sure) in [
+            ("file:../odd", "real", true),
+            ("link:../odd", "real", true),
+            ("portal:../odd/", "real", true),
+            ("../odd", "real", true),
+            ("file:../same", "x", true),
+            ("file:../unnamed", "x", false),
+            ("file:../gone", "x", false),
+            ("file:../../../out", "x", false),
+            ("file:x-1.0.0.tgz", "x", false),
+            ("https://h.invalid/x.tgz", "x", false),
+            ("git+https://h.invalid/o/x.git", "x", false),
+            ("github:o/x", "x", false),
+            ("o/x", "x", false),
+            ("exec:./x.js", "x", false),
+            ("^1.0.0", "x", true),
+        ] {
+            let user = format!(r#"{{"dependencies": {{"x": "{spec}"}}}}"#);
+            let out = run(&[
+                ("app/package.json", &user),
+                ("odd/package.json", r#"{"name": "real"}"#),
+                ("same/package.json", r#"{"name": "x"}"#),
+                ("unnamed/package.json", "{}"),
+            ]);
+            assert_eq!(out.dependencies[0].coordinate.name, name, "{spec}");
+            assert_eq!(out.dependencies[0].raw_name, "x", "{spec}");
+            let want = if sure {
+                vec![]
+            } else {
+                vec!["app/package.json"]
+            };
+            assert_eq!(noted(&out), want, "{spec}");
+        }
+        // Only yarn knows `patch:`.
+        for (manager, sure) in [("yarn@4.1.0", true), ("npm@10.0.0", false)] {
+            let user = format!(
+                r#"{{"packageManager": "{manager}", "dependencies": {{"x": "patch:y@npm%3A1.0.0#./y.patch"}}}}"#
+            );
+            let out = run(&[("package.json", &user)]);
+            assert_eq!(out.dependencies[0].coordinate.name, "y", "{user}");
+            assert_eq!(noted(&out).is_empty(), sure, "{user}");
+        }
+    }
+
+    /// An override replaces the whole specifier: over an alias it is again the
+    /// package of the key. Each line is what the tool was seen to install, for
+    /// a member and for the root; `?` where that is not settled.
+    #[test]
+    fn an_override_over_an_alias_is_what_each_tool_installs() {
+        const NPM: &str = "npm@10.9.0";
+        const PNPM: &str = "pnpm@10.0.0";
+        const YARN: &str = "yarn@4.1.0";
+        const OLD: &str = "yarn@1.22.22";
+        const ALIAS: &str = "npm:b@^1";
+        for (manager, field, over, spec, member, root) in [
+            (NPM, "overrides", r#""a": "1.1.0""#, ALIAS, "a", "b ?"),
+            (NPM, "overrides", r#""a": "npm:c@^1""#, ALIAS, "c ?", "b ?"),
+            (NPM, "overrides", r#""a": "npm:c@^1""#, "^1", "c ?", "a ?"),
+            (NPM, "overrides", r#""a@^1": "1.1.0""#, ALIAS, "b ?", "b ?"),
+            (
+                NPM,
+                "overrides",
+                r#""m": {"a": "1.1.0"}"#,
+                ALIAS,
+                "b ?",
+                "b ?",
+            ),
+            (NPM, "overrides", r#""b": "1.0.0""#, ALIAS, "b ?", "b"),
+            (NPM, "overrides", r#""a": "npm:b@1.0.0""#, ALIAS, "b ?", "b"),
+            (NPM, "overrides", r#""a": "$z""#, ALIAS, "c ?", "b ?"),
+            (NPM, "overrides", r#""a": "$gone""#, ALIAS, "b ?", "b ?"),
+            (NPM, "resolutions", r#""a": "1.1.0""#, ALIAS, "b ?", "b"),
+            (PNPM, "pnpm", r#""a": "1.1.0""#, ALIAS, "a", "a"),
+            (PNPM, "pnpm", r#""a": "npm:c@^1""#, "^1", "c", "c"),
+            (PNPM, "pnpm", r#""a": "catalog:""#, ALIAS, "d", "d"),
+            (PNPM, "pnpm", r#""a": "-""#, ALIAS, "b ?", "b ?"),
+            (PNPM, "pnpm", r#""m>a": "1.1.0""#, ALIAS, "b ?", "b"),
+            (PNPM, "pnpm", r#""a": 1"#, ALIAS, "b ?", "b ?"),
+            (PNPM, "resolutions", r#""a": "1.1.0""#, ALIAS, "a", "a"),
+            (PNPM, "overrides", r#""a": "1.1.0""#, ALIAS, "b", "b"),
+            (YARN, "resolutions", r#""a": "1.1.0""#, ALIAS, "a", "a"),
+            (YARN, "resolutions", r#""a": "next""#, ALIAS, "a", "a"),
+            (YARN, "resolutions", r#""m/a": "1.1.0""#, ALIAS, "b ?", "b"),
+            (YARN, "overrides", r#""a": "1.1.0""#, ALIAS, "b", "b"),
+            (OLD, "resolutions", r#""a": "1.1.0""#, ALIAS, "a", "b ?"),
+            (OLD, "resolutions", r#""a": "npm:c@^1""#, ALIAS, "c", "b ?"),
+            (OLD, "resolutions", r#""a": "next""#, ALIAS, "b ?", "b ?"),
+            (
+                "bun@1.2.0",
+                "overrides",
+                r#""a": "1.1.0""#,
+                ALIAS,
+                "b ?",
+                "b ?",
+            ),
+            ("", "overrides", r#""a": "1.1.0""#, ALIAS, "b ?", "b ?"),
+        ] {
+            let over = match field {
+                "pnpm" => format!(r#""pnpm": {{"overrides": {{{over}}}}}"#),
+                field => format!(r#""{field}": {{{over}}}"#),
+            };
+            let deps = |root: bool| {
+                let spec = if root { spec } else { "1" };
+                let key = if root { "a" } else { "o" };
+                format!(
+                    r#""devDependencies": {{"z": "npm:c@1"}}, "dependencies": {{"{key}": "{spec}"}}"#
+                )
+            };
+            let catalog = "packages: ['m']\ncatalog:\n  a: npm:d@1\n";
+            for (at_root, want) in [(false, member), (true, root)] {
+                let top = format!(
+                    r#"{{"packageManager": "{manager}", "workspaces": ["m"], {over}, {}}}"#,
+                    deps(at_root)
+                );
+                let of_member = match at_root {
+                    true => r#"{"name": "m"}"#.to_string(),
+                    false => format!(r#"{{"name": "m", "dependencies": {{"a": "{spec}"}}}}"#),
+                };
+                let mut files = vec![
+                    ("package.json", top.as_str()),
+                    ("m/package.json", of_member.as_str()),
+                ];
+                if manager == PNPM {
+                    files.push(("pnpm-workspace.yaml", catalog));
+                }
+                let out = run(&files);
+                let path = files[usize::from(!at_root)].0;
+                let mut rows = out.dependencies.iter();
+                let row = rows.find(|d| d.raw_name == "a").unwrap();
+                let open = out.diagnostics.iter().any(|d| {
+                    [not_in_full::ELSEWHERE, not_in_full::ENTRY].contains(&d.message.as_str())
+                        && d.provenance.path == path
+                        && d.provenance.line.is_none()
+                });
+                let got = format!("{}{}", row.coordinate.name, if open { " ?" } else { "" });
+                assert_eq!(got, want, "{top} {of_member}");
+            }
+        }
+        // The same from a `pnpm-workspace.yaml`, and to a package of the
+        // repository.
+        let out = run(&[
+            ("package.json", r#"{"dependencies": {"a": "npm:b@1"}}"#),
+            ("m/package.json", r#"{"name": "a"}"#),
+            (
+                "pnpm-workspace.yaml",
+                "packages: ['m']\noverrides:\n  a: 1.1.0\n",
+            ),
+            ("pnpm-lock.yaml", "lockfileVersion: '9.0'\n"),
+        ]);
+        let row = &out.dependencies[0];
+        assert_eq!((row.coordinate.name.as_str(), noted(&out)), ("a", vec![]));
+        assert_eq!(internal_to(&out, row), "m");
+    }
+
+    /// Two overrides that do not agree.
+    #[test]
+    fn two_overrides_of_one_package_are_not_certain() {
+        for (other, want) in [("1.1.0", vec![]), ("npm:c@1", vec!["package.json"; 2])] {
+            let top = format!(
+                r#"{{"packageManager": "pnpm@10.0.0", "dependencies": {{"a": "^1"}}, "pnpm": {{"overrides": {{"a": "1.0.0"}}}}, "resolutions": {{"a": "{other}"}}}}"#
+            );
+            assert_eq!(noted(&run(&[("package.json", &top)])), want, "{top}");
+        }
+    }
+
+    /// npm and yarn 1 give two members one package for the same key, although
+    /// they name different ones.
+    #[test]
+    fn one_key_for_two_packages_is_not_certain_with_npm_and_yarn_1() {
+        const ALIAS: &str = "npm:b@^1";
+        for (manager, top, member, sure) in [
+            ("npm@10.9.0", "npm:c@1", ALIAS, false),
+            // As another package may bring the real `a`.
+            ("npm@10.9.0", "npm:b@1.1.0", ALIAS, false),
+            ("yarn@1.22.22", "npm:b@1.1.0", ALIAS, true),
+            ("npm@10.9.0", "^2", "^1", true),
+            ("npm@10.9.0", ALIAS, "^1", false),
+            ("npm@10.9.0", "file:./f", ALIAS, false),
+            ("yarn@1.22.22", ALIAS, "^1", false),
+            ("yarn@4.1.0", ALIAS, "^1", true),
+            ("pnpm@10.0.0", "npm:c@1", ALIAS, true),
+        ] {
+            let top = format!(
+                r#"{{"packageManager": "{manager}", "workspaces": ["m"], "dependencies": {{"a": "{top}"}}}}"#
+            );
+            let member = format!(r#"{{"name": "m", "dependencies": {{"a": "{member}"}}}}"#);
+            let out = run(&[
+                ("package.json", &top),
+                ("m/package.json", &member),
+                ("f/package.json", r#"{"name": "a"}"#),
+            ]);
+            assert_eq!(noted(&out).is_empty(), sure, "{top}");
+        }
+    }
+
+    /// Without the name of the tool, two files with the same entry agree only
+    /// when both are read for certain.
+    #[test]
+    fn an_entry_of_two_files_is_sure_when_both_are() {
+        let user = r#"{"dependencies": {"x": "catalog:"}}"#;
+        for (other, sure) in [
+            ("npm:b@1", true),
+            ("npm:b@1\n  x: npm:b@1", false),
+            ("npm:c@1", false),
+        ] {
+            let rc = format!("catalog:\n  x: {other}\n");
+            let out = run(&[
+                ("package.json", user),
+                ("pnpm-workspace.yaml", "catalog:\n  x: npm:b@1\n"),
+                (".yarnrc.yml", &rc),
+            ]);
+            assert_eq!(noted(&out).is_empty(), sure, "{rc}");
+        }
+    }
+
+    /// Settings in a shape that is not known may hold anything.
+    #[test]
+    fn settings_in_another_shape_are_noted() {
+        let member = r#"{"name": "m"}"#;
+        for body in [r#""x""#, "1", r#"["b"]"#] {
+            let top = format!(
+                r#"{{"workspaces": ["a"], "packageExtensions": {{"m": {{"dependencies": {body}}}}}}}"#
+            );
+            let out = run(&[("package.json", &top), ("a/package.json", member)]);
+            assert_eq!(noted(&out), ["a/package.json"], "{top}");
+        }
+        for (yaml, want) in [
+            ("packageExtensions:\n  m: *more\n", vec!["a/package.json"]),
+            ("packageExtensions:\n  m:\n", vec![]),
+            // An entry of a catalog or an override is judged where it counts;
+            // a config dependency has its row from here.
+            ("catalog:\n  x: *v\n", vec![]),
+            (
+                "configDependencies:\n  x: *v\n",
+                vec!["pnpm-workspace.yaml"],
+            ),
+            ("overrides:\n  x: &v 1.0.0\n", vec!["pnpm-workspace.yaml"]),
+            ("overrides:\n  x: 1.0.0\n", vec![]),
+            (
+                "overrides:\n  x: 1.1.0\n  x: 1.0.0\n",
+                vec!["pnpm-workspace.yaml"],
+            ),
+            ("include:\n  ./o.yaml: []\n", vec!["pnpm-workspace.yaml"]),
+            ("include:\n  ./o.yaml: ['']\n", vec!["pnpm-workspace.yaml"]),
+            (
+                "include:\n  ./o.yaml: ['over*']\n",
+                vec!["pnpm-workspace.yaml"],
+            ),
+            ("include:\n  ./o.yaml: [other]\n", vec![]),
+        ] {
+            let yaml = format!("packages: ['a']\n{yaml}");
+            let out = run(&[
+                ("package.json", "{}"),
+                ("a/package.json", member),
+                ("pnpm-workspace.yaml", &yaml),
+            ]);
+            assert_eq!(noted(&out), want, "{yaml}");
+        }
+    }
+
+    /// An entry of a list that goes on in the next line.
+    #[test]
+    fn a_member_that_goes_on_in_the_next_line_is_noted() {
+        for (list, want) in [
+            ("packages:\n  - a\n", vec![]),
+            ("packages:\n  - a\n      b\n", vec!["pnpm-workspace.yaml"]),
+        ] {
+            let out = run(&[
+                ("package.json", "{}"),
+                ("a/package.json", "{}"),
+                ("pnpm-workspace.yaml", list),
+            ]);
+            assert_eq!(noted(&out), want, "{list}");
+        }
+    }
+
+    /// An override by an entry of a catalog that is not certain.
+    #[test]
+    fn an_override_by_an_open_entry_is_noted() {
+        for (entry, kept) in [
+            ("1.0.0", true),
+            ("1.0.0\n  a: 1.0.0", false),
+            ("npm:b@1", false),
+        ] {
+            let ws = format!("catalog:\n  a: {entry}\noverrides:\n  a: 'catalog:'\n");
+            let out = run(&[("package.json", "{}"), ("pnpm-workspace.yaml", &ws)]);
+            assert_eq!(noted(&out).is_empty(), kept, "{ws}");
+        }
+    }
+
+    /// The same key twice, and a text that goes on or starts in an odd way.
+    #[test]
+    fn a_key_that_is_there_twice_or_goes_on_is_odd() {
+        let user = r#"{"dependencies": {"x": "catalog:"}}"#;
+        for (text, sure) in [
+            ("catalog:\n  x: npm:b@1\n  y: 1\n", true),
+            ("catalog:\n  x: npm:b@1\n  x: npm:b@1\n", false),
+            ("catalog: {x: 'npm:b@1', y: 1}\n", true),
+            ("catalog: {x: 'npm:b@1', x: 'npm:b@1'}\n", false),
+            ("catalog:\n  x: npm:b@1\n    2\n", false),
+            ("catalog:\n  x: 'npm:b@1'\n    2\n", false),
+            ("catalog: {x: %npm:b@1}\n", false),
+            ("catalog:\n  x: `npm:b@1\n", false),
+        ] {
+            let out = run(&[("package.json", user), ("pnpm-workspace.yaml", text)]);
+            assert_eq!(noted(&out).is_empty(), sure, "{text}");
+        }
+    }
+
+    /// `name`, or `name ?` when the file is noted, of the row `raw` in `path`.
+    fn named_row(files: &[(&str, &str)], path: &str, raw: &str) -> String {
+        let out = run(files);
+        let row = out
+            .dependencies
+            .iter()
+            .find(|d| d.raw_name == raw && d.provenance.path == path)
+            .unwrap();
+        let open = noted(&out).contains(&path);
+        format!("{}{}", row.coordinate.name, if open { " ?" } else { "" })
+    }
+
+    const TOOLS: [&str; 5] = [
+        "npm@10.9.0",
+        "yarn@1.22.22",
+        "bun@1.4.0",
+        "pnpm@10.0.0",
+        "yarn@4.1.0",
+    ];
+
+    /// The version of a member is enough for npm, yarn 1 and bun to take it
+    /// for a key that has its name.
+    #[test]
+    fn a_member_with_the_name_of_a_key_can_take_its_place() {
+        for (tool, want) in TOOLS.into_iter().zip(["b ?", "b ?", "b ?", "b", "b"]) {
+            for spec in ["npm:b@^2", "file:../f"] {
+                let top = format!(r#"{{"packageManager": "{tool}", "workspaces": ["m", "a"]}}"#);
+                let member = format!(r#"{{"dependencies": {{"a": "{spec}"}}}}"#);
+                let files = [
+                    ("package.json", top.as_str()),
+                    ("pnpm-workspace.yaml", "packages: ['m', 'a']\n"),
+                    ("a/package.json", r#"{"name": "a", "version": "2.0.0"}"#),
+                    ("f/package.json", r#"{"name": "b"}"#),
+                    ("m/package.json", member.as_str()),
+                ];
+                let files = match tool.starts_with("pnpm") {
+                    true => files.to_vec(),
+                    false => files
+                        .iter()
+                        .filter(|f| f.0 != "pnpm-workspace.yaml")
+                        .copied()
+                        .collect(),
+                };
+                assert_eq!(
+                    named_row(&files, "m/package.json", "a"),
+                    want,
+                    "{tool} {spec}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn one_key_for_two_packages_is_not_certain_with_bun_or_an_unknown_tool() {
+        for (tool, sure) in [
+            ("bun@1.4.0", false),
+            ("", false),
+            ("pnpm@10.0.0", true),
+            ("yarn@4.1.0", true),
+        ] {
+            let top = format!(
+                r#"{{"packageManager": "{tool}", "workspaces": ["m", "n"], "catalog": {{"a": "npm:b@^2"}}}}"#
+            );
+            for spec in ["npm:b@^2", "catalog:"] {
+                let n = format!(r#"{{"dependencies": {{"a": "{spec}"}}}}"#);
+                let mut files = vec![
+                    ("package.json", top.as_str()),
+                    ("m/package.json", r#"{"dependencies": {"a": "^2"}}"#),
+                    ("n/package.json", n.as_str()),
+                ];
+                let catalog = "packages: ['m', 'n']\ncatalog:\n  a: npm:b@^2\n";
+                if tool.starts_with("pnpm") {
+                    files.push(("pnpm-workspace.yaml", catalog));
+                }
+                if tool.starts_with("yarn") {
+                    files.push((".yarnrc.yml", "catalog:\n  a: npm:b@^2\n"));
+                }
+                let want = if sure {
+                    vec![]
+                } else {
+                    vec!["m/package.json", "n/package.json"]
+                };
+                assert_eq!(noted(&run(&files)), want, "{tool} {spec}");
+            }
+        }
+    }
+
+    /// npm can give an alias of a member the real package of that name when
+    /// another package brings it. The lockfile says which one it is.
+    #[test]
+    fn an_alias_of_a_member_is_certain_with_the_lockfile_of_npm() {
+        let top = r#"{"packageManager": "npm@10.9.0", "workspaces": ["m"], "dependencies": {"z": "npm:b@^2"}}"#;
+        let member = r#"{"name": "m", "dependencies": {"a": "npm:b@^2"}}"#;
+        let lock = |spec: &str, name: &str| {
+            format!(
+                r#"{{"lockfileVersion": 3, "packages": {{"": {{"workspaces": ["m"]}}, "m": {{"dependencies": {{"a": "{spec}"}}}}, "node_modules/a": {{{name}"version": "2.0.0"}}}}}}"#
+            )
+        };
+        for (lock, want) in [
+            (None, "b ?"),
+            (Some(lock("npm:b@^2", r#""name": "b", "#)), "b"),
+            (Some(lock("npm:b@^2", "")), "b ?"),
+            (Some(lock("^2", r#""name": "b", "#)), "b ?"),
+        ] {
+            let mut files = vec![("package.json", top), ("m/package.json", member)];
+            files.extend(lock.as_deref().map(|l| ("package-lock.json", l)));
+            assert_eq!(named_row(&files, "m/package.json", "a"), want, "{lock:?}");
+            assert_eq!(named_row(&files, "package.json", "z"), "b", "{lock:?}");
+        }
+    }
+
+    /// What the root changes counts for the folders that its patterns name.
+    /// What each tool takes in was tried.
+    #[test]
+    fn an_override_counts_for_every_member_that_a_pattern_names() {
+        const NO: &str = "a";
+        const YES: &str = "b";
+        const OPEN: &str = "a ?";
+        let of = |tool: &str, globs: &str, dir: &str| {
+            let pnpm = tool.starts_with("pnpm");
+            let top = match pnpm {
+                true => format!(r#"{{"packageManager": "{tool}"}}"#),
+                false => format!(
+                    r#"{{"packageManager": "{tool}", "workspaces": [{globs}], "overrides": {{"a": "npm:b@1"}}, "resolutions": {{"a": "npm:b@1"}}}}"#
+                ),
+            };
+            let ws = format!("packages: [{globs}]\noverrides:\n  a: npm:b@1\n");
+            let path = format!("{dir}/package.json");
+            let mut files = vec![
+                ("package.json", top.as_str()),
+                (path.as_str(), r#"{"dependencies": {"a": "^1"}}"#),
+            ];
+            if pnpm {
+                files.push(("pnpm-workspace.yaml", ws.as_str()));
+            }
+            named_row(&files, &path, "a")
+        };
+        for (globs, dir, want) in [
+            (r#""p/*""#, "p/m", YES),
+            (r#""p/*""#, "p/.m", NO),
+            (r#""p/**""#, "p/.m/x", NO),
+            (r#""p/.*""#, "p/.m", YES),
+            (r#""p/{m,n}""#, "p/m", YES),
+            (r#""p/{m,n}""#, "p/o", NO),
+            (r#""{p,q}/*""#, "q/m", YES),
+            (r#""p/{m,{n,o}}""#, "p/o", YES),
+            (r#""p/[mn]""#, "p/m", YES),
+            (r#""p/[mn]""#, "p/o", NO),
+            (r#""p/[a-m]""#, "p/c", YES),
+            (r#""p/[a-m]""#, "p/z", NO),
+            (r#""p/{m,x/y}""#, "p/x/y", YES),
+            // The tools do not agree on these.
+            (r#""p/[!m]""#, "p/n", OPEN),
+            (r#""p/[!m]""#, "q/n", NO),
+            (r#""p/a{1..2}""#, "p/a1", OPEN),
+            (r#""p/a{1..2}""#, "q/a1", NO),
+            (r#""p/@(m|n)""#, "p/m", OPEN),
+            (r#""p/!(m)""#, "p/n", OPEN),
+            (r#""/p/m""#, "p/m", OPEN),
+        ] {
+            for tool in ["npm@10.9.0", "pnpm@10.0.0", "yarn@4.1.0"] {
+                // Without a lockfile an alias is not certain with npm.
+                let want = match tool.starts_with("npm") && want == YES {
+                    true => "b ?",
+                    false => want,
+                };
+                assert_eq!(of(tool, globs, dir), want, "{tool} {globs} {dir}");
+            }
+        }
+        // What `!` leaves out depends on the tool and on the order.
+        let (last, first) = (r#""p/*", "!p/m""#, r#""!p/m", "p/*""#);
+        let again = r#""p/*", "!p/m", "p/m""#;
+        for (tool, globs, want) in [
+            ("npm@10.9.0", last, NO),
+            ("npm@10.9.0", again, YES),
+            ("npm@10.9.0", first, OPEN),
+            ("pnpm@10.0.0", last, NO),
+            ("pnpm@10.0.0", again, NO),
+            ("pnpm@10.0.0", first, NO),
+            ("yarn@4.1.0", again, NO),
+            ("yarn@1.22.22", last, YES),
+            ("yarn@1.22.22", first, YES),
+        ] {
+            let open = |want: &str| match tool.starts_with("npm") && want == YES {
+                true => "b ?".to_string(),
+                false => want.to_string(),
+            };
+            assert_eq!(of(tool, globs, "p/m"), open(want), "{tool} {globs}");
+            assert_eq!(of(tool, globs, "p/n"), open(YES), "{tool} {globs}");
+        }
+    }
+
+    /// A folder that two workspaces take in is installed with one of them.
+    #[test]
+    fn a_member_of_two_workspaces_can_have_the_override_of_either() {
+        for (outer, inner, want) in [
+            (r#""a": "npm:b@1""#, r#""z": "1""#, "a ?"),
+            (r#""z": "1""#, r#""a": "npm:b@1""#, "a ?"),
+            (r#""z": "1""#, r#""z": "2""#, "a"),
+        ] {
+            let top = format!(
+                r#"{{"packageManager": "yarn@4.1.0", "workspaces": ["p/*"], "resolutions": {{{outer}}}}}"#
+            );
+            let mid = format!(
+                r#"{{"packageManager": "yarn@4.1.0", "workspaces": ["s"], "resolutions": {{{inner}}}}}"#
+            );
+            let files = [
+                ("package.json", top.as_str()),
+                ("p/m/package.json", mid.as_str()),
+                ("p/m/s/package.json", r#"{"dependencies": {"a": "^1"}}"#),
+            ];
+            assert_eq!(
+                named_row(&files, "p/m/s/package.json", "a"),
+                want,
+                "{top} {mid}"
+            );
+        }
+    }
+
+    /// The search for the workspaces of a package has a limit. Wherever it
+    /// ends, the answer is the whole one, or the workspace is noted and the
+    /// package that its root can change is not certain.
+    #[test]
+    fn a_search_for_a_workspace_that_ends_early_is_said() {
+        let root = r#"{"packageManager": "yarn@4.1.0", "workspaces": ["q/*", "**/[a-c]?*"],
+                       "resolutions": {"a": "npm:b@1"}}"#;
+        let member = r#"{"dependencies": {"a": "^1"}}"#;
+        let files = [("package.json", root), ("p/bcd/package.json", member)];
+        let at = |steps: usize| {
+            crate::globs::MOST.set(steps);
+            let is_cap = |d: &Diagnostic| {
+                d.code == DiagCode::CountCap && d.provenance.path == "package.json"
+            };
+            let said = run(&files).diagnostics.iter().any(is_cap);
+            let row = named_row(&files, "p/bcd/package.json", "a");
+            crate::globs::MOST.set(usize::MAX);
+            (said, row)
+        };
+        assert_eq!(at(usize::MAX), (false, "b".to_string()));
+        let mut cut = 0;
+        for steps in 0..200 {
+            match at(steps) {
+                (true, row) => {
+                    cut += 1;
+                    assert!(row.ends_with('?'), "{steps}: {row}");
+                }
+                (false, row) => assert_eq!(row, "b", "{steps}"),
+            }
+        }
+        assert!((5..200).contains(&cut), "{cut}");
+    }
+
+    /// Overrides inside of others do not hide the one that counts, wherever
+    /// it is written.
+    #[test]
+    fn overrides_below_other_packages_do_not_hide_one_for_all() {
+        let nested: Vec<String> = (0..9)
+            .map(|i| format!(r#""x{i}": {{"a": "npm:c@1"}}"#))
+            .collect();
+        let nested = nested.join(", ");
+        for (tool, more, want) in [
+            ("npm@10.9.0", r#""a": "npm:b@1""#, "a ?"),
+            ("npm@10.9.0", r#""q": "1""#, "a ?"),
+            ("pnpm@10.0.0", r#""q": "1""#, "b"),
+            ("yarn@4.1.0", r#""q": "1""#, "b"),
+        ] {
+            let field = if tool.starts_with("npm") {
+                r#""pnpm": {"overrides": {"a": "npm:z@1"}}"#
+            } else {
+                r#""pnpm": {"overrides": {"a": "npm:b@1"}}, "resolutions": {"a": "npm:b@1"}"#
+            };
+            let top = format!(
+                r#"{{"packageManager": "{tool}", "workspaces": ["m"], "overrides": {{{nested}, {more}}}, {field}}}"#
+            );
+            let mut files = vec![
+                ("package.json", top.as_str()),
+                ("m/package.json", r#"{"dependencies": {"a": "^1"}}"#),
+            ];
+            if tool.starts_with("pnpm") {
+                files.push(("pnpm-workspace.yaml", "packages: ['m']\n"));
+            }
+            assert_eq!(named_row(&files, "m/package.json", "a"), want, "{tool}");
+        }
+    }
+
+    /// An override below a package changes what that package declares, and
+    /// that has rows only when it is one of the repository.
+    #[test]
+    fn an_override_below_a_package_concerns_that_package() {
+        for (tool, field, over) in [
+            (
+                "pnpm@10.0.0",
+                "pnpm",
+                r#"{"overrides": {"other>a@>=3": "-"}}"#,
+            ),
+            (
+                "pnpm@10.0.0",
+                "pnpm",
+                r#"{"overrides": {"other@1>a": "npm:b@1"}}"#,
+            ),
+            ("yarn@4.1.0", "resolutions", r#"{"other/a": "npm:b@1"}"#),
+            (
+                "yarn@1.22.22",
+                "resolutions",
+                r#"{"other/**/a": "npm:b@1"}"#,
+            ),
+            ("npm@10.9.0", "overrides", r#"{"other": {"a": "npm:b@1"}}"#),
+            (
+                "npm@10.9.0",
+                "overrides",
+                r#"{"q": {"other@1": {"a": "npm:b@1"}}}"#,
+            ),
+        ] {
+            // npm and yarn 1 can use it for others too.
+            let others = match tool.starts_with("npm") || tool.starts_with("yarn@1") {
+                true => "a ?",
+                false => "a",
+            };
+            for (name, want) in [("m", others), ("other", "a ?")] {
+                let top = format!(
+                    r#"{{"packageManager": "{tool}", "workspaces": ["m"], "{field}": {over}}}"#
+                );
+                let member = format!(r#"{{"name": "{name}", "dependencies": {{"a": "^3"}}}}"#);
+                let mut files = vec![
+                    ("package.json", top.as_str()),
+                    ("m/package.json", member.as_str()),
+                ];
+                if tool.starts_with("pnpm") {
+                    files.push(("pnpm-workspace.yaml", "packages: ['m']\n"));
+                }
+                assert_eq!(
+                    named_row(&files, "m/package.json", "a"),
+                    want,
+                    "{tool} {over}"
+                );
+            }
+        }
+    }
+
+    /// npm leaves a package alone that an override gives `*` or nothing.
+    #[test]
+    fn an_override_with_a_star_changes_nothing_for_npm() {
+        for (tool, spec, want) in [
+            ("npm@10.9.0", "*", "b"),
+            ("npm@10.9.0", "", "b"),
+            // The lockfile was written without it.
+            ("npm@10.9.0", "1.x", "a ?"),
+            ("", "*", "b ?"),
+        ] {
+            let top = format!(
+                r#"{{"packageManager": "{tool}", "workspaces": ["m"], "overrides": {{"a": "{spec}"}}}}"#
+            );
+            let lock = r#"{"lockfileVersion": 3, "packages": {"m": {"dependencies": {"a": "npm:b@^1"}}, "node_modules/a": {"name": "b", "version": "1.0.0"}}}"#;
+            let mut files = vec![
+                ("package.json", top.as_str()),
+                ("m/package.json", r#"{"dependencies": {"a": "npm:b@^1"}}"#),
+            ];
+            if !tool.is_empty() {
+                files.push(("package-lock.json", lock));
+            }
+            assert_eq!(
+                named_row(&files, "m/package.json", "a"),
+                want,
+                "{tool} {spec}"
+            );
+        }
+    }
+
+    /// The hooks of pnpm can change every dependency of the workspace.
+    #[test]
+    fn a_pnpmfile_is_noted_on_the_packages_that_it_governs() {
+        let yaml = "packages: ['m']\n";
+        let all = vec!["m/package.json", "package.json"];
+        for (path, text, want) in [
+            ("x", "", vec![]),
+            (".pnpmfile.cjs", "", all.clone()),
+            (".pnpmfile.mjs", "", all.clone()),
+            ("pnpmfile.js", "", all.clone()),
+            // Not that of the workspace.
+            ("m/.pnpmfile.cjs", "", vec![]),
+            (".npmrc", "node-linker=hoisted\n", vec![]),
+            (".npmrc", "; pnpmfile=a.cjs\n", vec![]),
+            (".npmrc", " pnpmfile = hooks/a.cjs\n", all.clone()),
+            (".npmrc", "global-pnpmfile=a.cjs\n", all.clone()),
+            (
+                "pnpm-workspace.yaml",
+                "packages: ['m']\npnpmfile: a.cjs\n",
+                all.clone(),
+            ),
+            (
+                "pnpm-workspace.yaml",
+                "packages: ['m']\npnpmfile:\n  - a.cjs\n",
+                all.clone(),
+            ),
+            (
+                "pnpm-workspace.yaml",
+                "packages: ['m']\nconfigDependencies:\n  pnpm-plugin-x: 1.0.0\n",
+                all.clone(),
+            ),
+            (
+                "pnpm-workspace.yaml",
+                "packages: ['m']\nconfigDependencies:\n  '@o/pnpm-plugin-x': 1.0.0\n",
+                all.clone(),
+            ),
+            (
+                "pnpm-workspace.yaml",
+                "packages: ['m']\nconfigDependencies:\n  x: 1.0.0\n",
+                vec![],
+            ),
+        ] {
+            let mut files = vec![
+                ("package.json", "{}"),
+                ("m/package.json", r#"{"dependencies": {"a": "1"}}"#),
+                ("z/package.json", "{}"),
+                (path, text),
+            ];
+            if path != "pnpm-workspace.yaml" {
+                files.push(("pnpm-workspace.yaml", yaml));
+            }
+            let out = run(&files);
+            let mut got = noted(&out);
+            got.sort_unstable();
+            assert_eq!(got, want, "{path} {text}");
+        }
+        // Another tool does not read it.
+        for (tool, want) in [("npm@10.9.0", 0), ("", 1)] {
+            let top = format!(r#"{{"packageManager": "{tool}"}}"#);
+            let files = [("package.json", top.as_str()), (".pnpmfile.cjs", "")];
+            assert_eq!(noted(&run(&files)).len(), want, "{tool}");
+        }
+    }
+
+    /// A plugin of yarn can change every dependency, by a hook with a known
+    /// name.
+    #[test]
+    fn a_plugin_of_yarn_that_may_change_a_dependency_is_noted() {
+        let of = |path: &str| {
+            format!("plugins:\n  - checksum: 1\n    path: {path}\n    spec: 'https://h/x.js'\n")
+        };
+        for (dir, text, want) in [
+            ("", "nodeLinker: pnp\n".to_string(), false),
+            ("", "defaultProtocol: 'npm:'\n".into(), false),
+            ("", "defaultProtocol: 'patch:'\n".into(), true),
+            ("", of(".yarn/plugins/good.cjs"), false),
+            ("", "plugins:\n  - ./.yarn/plugins/good.cjs\n".into(), false),
+            ("", of(".yarn/plugins/bad.cjs"), true),
+            ("", of(".yarn/plugins/more.cjs"), true),
+            ("", of(".yarn/plugins/gone.cjs"), true),
+            (
+                "",
+                of(".yarn/plugins/good.cjs") + "  - .yarn/plugins/bad.cjs\n",
+                true,
+            ),
+            ("", "plugins: [a.cjs]\n".into(), true),
+            ("", "plugins: *x\n".into(), true),
+            ("w/", of(".yarn/plugins/own.cjs"), false),
+            ("w/", of(".yarn/plugins/good.cjs"), true),
+        ] {
+            let rc = format!("{dir}.yarnrc.yml");
+            let all = [
+                ("package.json", "{}"),
+                (".yarn/plugins/good.cjs", "hooks:{afterAllInstalled:a}"),
+                ("w/.yarn/plugins/own.cjs", "hooks:{}"),
+                (".yarn/plugins/bad.cjs", "hooks:{reduceDependency:a}"),
+                (".yarn/plugins/more.cjs", "{registerPackageExtensions:a}"),
+                (rc.as_str(), text.as_str()),
+            ];
+            let paths: Vec<&str> = all.iter().map(|f| f.0).collect();
+            assert_eq!(JsParser.detect(&paths).len(), all.len());
+            let out = run(&all);
+            let want = if want { vec![rc.as_str()] } else { vec![] };
+            assert_eq!(noted(&out), want, "{text}");
+        }
+    }
+
+    /// A word that is no range and no tag is most often a path.
+    #[test]
+    fn a_specifier_that_is_no_range_and_no_tag_is_noted() {
+        for (spec, sure) in [
+            ("^1.0.0", true),
+            ("", true),
+            ("latest", true),
+            ("1 || >=2 <3", true),
+            ("x.tgz", false),
+            ("a/b/c", false),
+            ("/abs/x", false),
+            ("~/x", false),
+            ("not a range", false),
+        ] {
+            let text = format!(r#"{{"dependencies": {{"a": "{spec}"}}}}"#);
+            assert_eq!(
+                noted(&run(&[("package.json", &text)])).is_empty(),
+                sure,
+                "{spec}"
+            );
+        }
+    }
+
+    /// The lockfile of bun says which tool is in use, unless there are files
+    /// of another one.
+    #[test]
+    fn the_lockfile_of_bun_names_the_tool() {
+        let over = r#"{"dependencies": {"a": "npm:b"}}"#;
+        let pnpm = ("pnpm-lock.yaml", "lockfileVersion: '9.0'\n");
+        for (more, want) in [
+            (vec![], "b ?"),
+            (vec![("bun.lock", "")], "b"),
+            (vec![("bun.lockb", "")], "b"),
+            (vec![("bun.lock", ""), pnpm], "b ?"),
+        ] {
+            let mut files = vec![("package.json", over)];
+            files.extend(more);
+            assert_eq!(named_row(&files, "package.json", "a"), want, "{files:?}");
+            let system = run(&files).modules[0].build_system;
+            assert_ne!(system, BuildSystem::Bun);
+        }
+    }
+
+    /// pnpm makes a runtime that it downloads a dependency.
+    #[test]
+    fn a_runtime_that_pnpm_installs_is_noted() {
+        const NODE: &str = r#"{"name": "node", "version": "^24", "onFail": "download"}"#;
+        for (tool, engines, want) in [
+            (
+                "pnpm@10.21.0",
+                format!(r#""devEngines": {{"runtime": {NODE}}}"#),
+                1,
+            ),
+            (
+                "pnpm@10.21.0",
+                format!(r#""devEngines": {{"runtime": [{NODE}]}}"#),
+                1,
+            ),
+            (
+                "pnpm@10.21.0",
+                format!(r#""engines": {{"runtime": {NODE}}}"#),
+                1,
+            ),
+            ("pnpm@10.21.0", r#""engines": {"node": "^24"}"#.into(), 0),
+            (
+                "pnpm@10.21.0",
+                r#""devEngines": {"runtime": {"name": "node", "onFail": "warn"}}"#.into(),
+                0,
+            ),
+            (
+                "npm@10.9.0",
+                format!(r#""devEngines": {{"runtime": {NODE}}}"#),
+                0,
+            ),
+        ] {
+            let text = format!(r#"{{"packageManager": "{tool}", {engines}}}"#);
+            assert_eq!(
+                noted(&run(&[("package.json", &text)])).len(),
+                want,
+                "{text}"
+            );
+        }
+    }
+
+    /// bun takes the first of two entries for one key, the others the last.
+    #[test]
+    fn a_dependency_that_is_there_twice_is_not_certain_with_bun() {
+        let twice = r#""dependencies": {"a": "npm:b@1", "a": "^1"}"#;
+        let section = r#""dependencies": {"b": "1"}, "dependencies": {"a": "^1"}"#;
+        let one = r#""dependencies": {"a": "^1"}, "devDependencies": {"a": "^1"}"#;
+        for (tool, deps, want) in [
+            ("bun@1.4.0", twice, "a ?"),
+            ("bun@1.4.0", section, "a ?"),
+            ("bun@1.4.0", one, "a"),
+            ("", twice, "a ?"),
+            ("npm@10.9.0", twice, "a"),
+            ("pnpm@10.0.0", section, "a"),
+        ] {
+            let text = format!(r#"{{"packageManager": "{tool}", {deps}}}"#);
+            let files = [("package.json", text.as_str())];
+            assert_eq!(named_row(&files, "package.json", "a"), want, "{text}");
+        }
+        // An entry of a catalog that nothing uses is one of them.
+        for (entry, want) in [("npm:b@1", "a ?"), ("^2", "a")] {
+            let top = format!(
+                r#"{{"packageManager": "bun@1.4.0", "dependencies": {{"a": "^1"}}, "catalogs": {{"c": {{"a": "{entry}"}}}}}}"#
+            );
+            let files = [("package.json", top.as_str())];
+            assert_eq!(named_row(&files, "package.json", "a"), want, "{top}");
+        }
+        // Another member can get the same package.
+        let top = format!(r#"{{"packageManager": "bun@1.4.0", "workspaces": ["m"], {twice}}}"#);
+        let files = [
+            ("package.json", top.as_str()),
+            ("m/package.json", r#"{"dependencies": {"a": "^1"}}"#),
+        ];
+        assert_eq!(named_row(&files, "m/package.json", "a"), "a ?");
+    }
+
+    /// `$name` of a package that the root has twice, and a catalog entry that
+    /// is not sure.
+    #[test]
+    fn an_override_by_something_that_is_there_twice_is_not_certain() {
+        for (deps, over, entry, want) in [
+            (r#""z": "npm:c@1""#, "$z", "npm:b@1", "c"),
+            (
+                r#""z": "npm:c@1"}, "devDependencies": {"z": "npm:c@1""#,
+                "$z",
+                "npm:b@1",
+                "a ?",
+            ),
+            (r#""y": "1""#, "$z", "npm:b@1", "a ?"),
+            (r#""y": "1""#, "catalog:", "npm:b@1", "b"),
+            (r#""y": "1""#, "catalog:", "npm:b@1\n  a: npm:b@1", "a ?"),
+            (r#""y": "1""#, "catalog:", "&x npm:b@1", "a ?"),
+        ] {
+            let top = format!(r#"{{"packageManager": "pnpm@10.0.0", "dependencies": {{{deps}}}}}"#);
+            let ws =
+                format!("packages: ['m']\ncatalog:\n  a: {entry}\noverrides:\n  a: '{over}'\n");
+            let files = [
+                ("package.json", top.as_str()),
+                ("m/package.json", r#"{"dependencies": {"a": "^1"}}"#),
+                ("pnpm-workspace.yaml", ws.as_str()),
+            ];
+            assert_eq!(named_row(&files, "m/package.json", "a"), want, "{top} {ws}");
+        }
+    }
+
+    /// The work of patterns and of overrides below packages grows with the
+    /// files.
+    #[test]
+    fn the_work_of_patterns_and_nested_overrides_grows_with_the_files() {
+        let braces = "{a,b}".repeat(30);
+        let steps = |n: usize| {
+            let nested: Vec<String> = (0..n)
+                .map(|i| format!(r#""p{i}": {{"a": "npm:c@1"}}, "m{i}>a": "npm:c@1""#))
+                .collect();
+            let top = format!(
+                r#"{{"workspaces": ["p/*", "{braces}/x"], "overrides": {{{}}}}}"#,
+                nested.join(",")
+            );
+            let member = |i: usize| {
+                let text = format!(r#"{{"name": "m{i}", "dependencies": {{"a": "npm:b@1"}}}}"#);
+                (format!("p/{i}/package.json"), text)
+            };
+            let mut files = vec![("package.json".to_string(), top)];
+            files.extend((0..n).map(member));
+            let files: Vec<SourceFile> = files.iter().map(|(p, t)| file(p, t)).collect();
+            crate::work::steps_of(|| {
+                run_with(&files, &Limits::DEFAULT);
+            })
+        };
+        let (one, two) = (steps(300), steps(600));
+        assert!(one >= 300 && two < one * 5 / 2, "{one} {two}");
     }
 }
