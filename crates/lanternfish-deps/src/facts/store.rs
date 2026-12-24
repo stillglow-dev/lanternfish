@@ -914,6 +914,18 @@ pub fn write_corpus(
     Ok(stats)
 }
 
+/// Whether the graph was built by this version of the parsers and resolvers.
+/// An older one lacks notes on files that were not read, so its answers can
+/// look whole when they are not.
+pub fn is_current(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT value FROM meta WHERE key = 'bf_resolver_version'",
+        [],
+        |r| r.get::<_, String>(0),
+    )
+    .is_ok_and(|v| v == super::RESOLVER_VERSION)
+}
+
 /// Whether a graph carries build facts (`meta.bf_resolver_version`). A
 /// graph without them answers every build-fact field `not_computed`.
 pub fn has_build_facts(conn: &Connection) -> bool {

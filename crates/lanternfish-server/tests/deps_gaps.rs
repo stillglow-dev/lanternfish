@@ -1,0 +1,3219 @@
+//! A dependency answer never says `complete: true` when a declaration may
+//! be missing from it.
+//!
+//! Each case is one small repository that declares `left` (or another
+//! package) in a way that needs more than one plain manifest: a script that
+//! is applied, code that adds a dependency, an import, a workspace member
+//! that is not in the tree. The declaration either has its row, or every
+//! direct answer over the repository says what was not read. The healthy
+//! neighbours of these cases stay complete.
+
+#[path = "support/fixture_dir.rs"]
+mod fixture_dir;
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, OnceLock};
+
+use fixture_dir::fixture_dir;
+use lanternfish_core::{Engine, HashAlgo, Manifest, RefEntry, RepoEntry};
+use lanternfish_deps::{EcosystemParser, ExtractCache, Limits};
+use lanternfish_index::SpikeEngine;
+use lanternfish_server::admission::CancelToken;
+use lanternfish_server::clock::{Clock, ManualClock};
+use lanternfish_server::core::{Core, CoreConfig};
+use lanternfish_server::deps::DepsDb;
+use lanternfish_server::principal::Principal;
+use lanternfish_server::snapshot::{IndexSnapshot, SpikeSnapshot, StaticSource};
+use lanternfish_server::tools;
+use lanternfish_server::toolset::{Arm, Toolset};
+use lanternfish_server::visibility::RefSetVisibility;
+use serde_json::{Value, json};
+
+/// `(path, content)`; a content that starts with [`LINK`] is a symbolic
+/// link's target.
+type Files = &'static [(&'static str, &'static str)];
+const LINK: &str = "link:";
+/// The content of a submodule at a commit.
+const SUBMODULE: &str = "submodule:";
+
+/// What the direct answers over a case must be.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Want {
+    /// Incomplete, and `computed_dependency` names this file.
+    Not(&'static str),
+    /// Incomplete, and `parent_not_read` names this file.
+    Parent(&'static str),
+    /// The package has its row, and the answers are complete. Build facts
+    /// have no value for it, and say so.
+    Row,
+    /// Nothing is missing: every answer is complete.
+    Healthy,
+}
+use Want::{Healthy, Not, Parent, Row};
+
+const SETTINGS: (&str, &str) = ("settings.gradle", "rootProject.name = 'app'\n");
+const JAVA: &str = "plugins { id 'java' }\n";
+const MORE: (&str, &str) = (
+    "gradle/deps.gradle",
+    "dependencies {\n    implementation 'org.ex:left:1.0'\n}\n",
+);
+const LEFT: &str = "maven:org.ex:left";
+const NET: &str = "nuget:left";
+const PROJITEMS: &str = r#"<Project><ItemGroup><PackageReference Include="Left" Version="1.0.0" /></ItemGroup></Project>"#;
+const ALIASED: &str = r#"{"name": "app", "dependencies": {"other": "catalog:"}}"#;
+const CARGO_A: &str =
+    "[package]\nname = \"a\"\nversion = \"0.1.0\"\n\n[dependencies]\nleft = \"1\"\n";
+
+macro_rules! gradle {
+    ($repo:literal, $want:expr, $script:expr $(, $more:expr)*) => {
+        ($repo, LEFT, &[SETTINGS, ("build.gradle", $script) $(, $more)*], $want)
+    };
+}
+macro_rules! csproj {
+    ($repo:literal, $want:expr, $body:expr $(, $more:expr)*) => {
+        ($repo, NET, &[("App.csproj", concat!("<Project>", $body, "</Project>")) $(, $more)*], $want)
+    };
+}
+macro_rules! pom {
+    ($repo:literal, $c:expr, $want:expr, $body:expr $(, $more:expr)*) => {
+        ($repo, $c, &[("pom.xml", concat!(
+            "<project><groupId>org.ex</groupId><artifactId>app</artifactId><version>1</version>",
+            $body, "</project>")) $(, $more)*], $want)
+    };
+}
+
+const BUILD: Want = Not("build.gradle");
+/// The build script of the project `svc`.
+const SVC: Want = Not("svc/build.gradle");
+
+/// A catalog with the plugin `my.left` as `my-left`.
+const CATALOG: (&str, &str) = (
+    "gradle/libs.versions.toml",
+    "[plugins]\nmy-left = { id = \"my.left\" }\n",
+);
+/// `my.left` as a script: its rows are read where it is applied.
+const LEFT_SCRIPT: (&str, &str) = (
+    "buildSrc/src/main/kotlin/my.left.gradle.kts",
+    "plugins { java }\ndependencies {\n    implementation(\"org.ex:left:1.0\")\n}\n",
+);
+/// `my.left` as a class: what it adds has no row.
+const LEFT_CLASS: (&str, &str) = (
+    "buildSrc/src/main/kotlin/LeftPlugin.kt",
+    "import org.gradle.api.*\n\nclass LeftPlugin : Plugin<Project> {\n    override fun apply(target: Project) {\n        target.dependencies.add(\"implementation\", \"org.ex:left:1.0\")\n    }\n}\n",
+);
+/// The build script that gives [`LEFT_CLASS`] its id.
+const LEFT_ID: (&str, &str) = (
+    "buildSrc/build.gradle.kts",
+    "plugins { `kotlin-dsl` }\ngradlePlugin {\n    plugins {\n        register(\"left\") {\n            id = libs.plugins.my.left.get().pluginId\n            implementationClass = \"LeftPlugin\"\n        }\n    }\n}\n",
+);
+
+const CASES: &[(&str, &str, Files, Want)] = &[
+    // --- Gradle: a script that is applied.
+    gradle!(
+        "a/plain",
+        BUILD,
+        "plugins { id 'java' }\napply from: 'gradle/deps.gradle'\n",
+        MORE
+    ),
+    gradle!(
+        "a/root-dir",
+        BUILD,
+        "apply plugin: 'java'\napply from: \"$rootDir/gradle/deps.gradle\"\n",
+        MORE
+    ),
+    gradle!(
+        "a/root-file",
+        BUILD,
+        "apply plugin: 'java'\napply from: rootProject.file('gradle/deps.gradle')\n",
+        MORE
+    ),
+    gradle!(
+        "a/variable",
+        BUILD,
+        "apply plugin: 'java'\ndef more = 'gradle/deps.gradle'\napply from: more\n",
+        MORE
+    ),
+    gradle!(
+        "a/url",
+        BUILD,
+        "apply plugin: 'java'\napply from: 'https://h.invalid/deps.gradle'\n"
+    ),
+    gradle!(
+        "a/missing",
+        BUILD,
+        "apply plugin: 'java'\napply from: 'gone.gradle'\n"
+    ),
+    gradle!(
+        "a/in-block",
+        BUILD,
+        "apply plugin: 'java'\nsubprojects {\n    apply from: rootProject.file('gradle/deps.gradle')\n}\n",
+        MORE
+    ),
+    gradle!(
+        "a/chain",
+        BUILD,
+        "apply plugin: 'java'\napply from: 'gradle/one.gradle'\n",
+        (
+            "gradle/one.gradle",
+            "apply from: \"$rootDir/gradle/deps.gradle\"\n"
+        ),
+        MORE
+    ),
+    (
+        "a/parent",
+        LEFT,
+        &[
+            SETTINGS,
+            (
+                "svc/build.gradle",
+                "apply plugin: 'java'\napply from: '../gradle/deps.gradle'\n",
+            ),
+            MORE,
+        ],
+        Not("svc/build.gradle"),
+    ),
+    (
+        "a/kotlin",
+        LEFT,
+        &[
+            ("settings.gradle.kts", "rootProject.name = \"app\"\n"),
+            (
+                "build.gradle.kts",
+                "plugins { java }\napply(from = \"gradle/deps.gradle\")\n",
+            ),
+            MORE,
+        ],
+        Not("build.gradle.kts"),
+    ),
+    // A script that is read and declares nothing hides nothing.
+    gradle!(
+        "a/healthy",
+        Healthy,
+        "apply plugin: 'java'\napply from: \"$rootDir/gradle/versions.gradle\"\n",
+        (
+            "gradle/versions.gradle",
+            "ext {\n    leftVersion = '1.0'\n}\ntasks.withType(JavaCompile) { options.encoding = 'UTF-8' }\n"
+        )
+    ),
+    // --- Gradle: code that adds a dependency.
+    gradle!(
+        "b/add",
+        BUILD,
+        "plugins { id 'java' }\nproject.dependencies.add('implementation', 'org.ex:left:1.0')\n"
+    ),
+    gradle!(
+        "b/add-loop",
+        BUILD,
+        "plugins { id 'java' }\n['org.ex:left:1.0'].each { project.dependencies.add('implementation', it) }\n"
+    ),
+    // The same on one line, where no statement starts.
+    gradle!(
+        "b/each-on-one-line",
+        BUILD,
+        "plugins { id 'java' }\ndependencies {\n    ['org.ex:left:1.0'].each { d -> implementation d }\n}\n"
+    ),
+    gradle!(
+        "b/collect",
+        BUILD,
+        "plugins { id 'java' }\ndependencies {\n    ['org.ex:left:1.0'].collect { d -> implementation d }\n}\n"
+    ),
+    gradle!(
+        "b/for-on-one-line",
+        BUILD,
+        "plugins { id 'java' }\ndependencies {\n    for (d in ['org.ex:left:1.0']) implementation(d)\n}\n"
+    ),
+    (
+        "b/on-each",
+        LEFT,
+        &[
+            ("settings.gradle.kts", "rootProject.name = \"app\"\n"),
+            (
+                "build.gradle.kts",
+                "plugins { java }\ndependencies {\n    listOf(\"org.ex:left:1.0\").onEach { d -> implementation(d) }\n}\n",
+            ),
+        ],
+        Not("build.gradle.kts"),
+    ),
+    // The value of a variable that a loop or a second assignment changes.
+    gradle!(
+        "b/loop-variable",
+        BUILD,
+        "plugins { id 'java' }\nexternal.each { name ->\n    dependencies {\n        implementation \"org.ex:$name:1.0\"\n    }\n}\n",
+        ("gradle.properties", "name=right\n")
+    ),
+    gradle!(
+        "b/two-values",
+        BUILD,
+        "plugins { id 'java' }\ndef n = 'left'\ndependencies {\n    implementation \"org.ex:$n:1.0\"\n}\nn = 'right'\n"
+    ),
+    gradle!(
+        "b/detached",
+        BUILD,
+        "plugins { id 'java' }\ndef tool = configurations.detachedConfiguration(dependencies.create('org.ex:left:1.0'))\n"
+    ),
+    // The id of the plugin is put together, so no script says that it is
+    // `org.ex.left`.
+    gradle!(
+        "b/registered-computed-id",
+        BUILD,
+        "plugins { id 'org.ex.left' }\n",
+        (
+            "buildSrc/build.gradle",
+            "plugins { id 'java-gradle-plugin' }\ngradlePlugin {\n    plugins {\n        left {\n            id = \"$group.left\"\n            implementationClass = 'LeftPlugin'\n        }\n    }\n}\n"
+        ),
+        LEFT_CLASS
+    ),
+    (
+        "b/registered-computed-elsewhere",
+        LEFT,
+        &[
+            ("settings.gradle", "includeBuild('tooling')\n"),
+            ("build.gradle", "plugins { id 'org.ex.left' }\n"),
+            (
+                "tooling/build.gradle",
+                "plugins { id 'java-gradle-plugin' }\ngradlePlugin { plugins { left { id = \"$group.left\"; implementationClass = 'org.ex.Left' } } }\n",
+            ),
+        ],
+        BUILD,
+    ),
+    // The build file has another name.
+    (
+        "b/build-file-name",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "rootProject.name = 'app'\nrootProject.buildFileName = 'left.gradle'\n",
+            ),
+            (
+                "left.gradle",
+                "apply plugin: 'java'\ndependencies {\n    implementation 'org.ex:left:1.0'\n}\n",
+            ),
+        ],
+        Not("settings.gradle"),
+    ),
+    (
+        "b/build-file-of-the-project",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "include ':svc'\nrootProject.children.each { p -> p.buildFileName = \"${p.name}.gradle\" }\n",
+            ),
+            (
+                "svc/svc.gradle",
+                "apply plugin: 'java'\ndependencies {\n    implementation 'org.ex:left:1.0'\n}\n",
+            ),
+        ],
+        Row,
+    ),
+    // The included build is named by a file, or in a way that is not read.
+    (
+        "b/included-by-file",
+        LEFT,
+        &[
+            ("settings.gradle", "includeBuild(file(\"conventions\"))\n"),
+            ("build.gradle", "plugins { id 'org.ex.conventions' }\n"),
+            (
+                "conventions/build.gradle",
+                "plugins { id 'java-gradle-plugin' }\n",
+            ),
+        ],
+        BUILD,
+    ),
+    (
+        "b/included-by-value",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "['conventions'].each { includeBuild(it) }\n",
+            ),
+            ("build.gradle", "plugins { id 'org.ex.conventions' }\n"),
+            (
+                "conventions/build.gradle",
+                "plugins { id 'java-gradle-plugin' }\n",
+            ),
+        ],
+        BUILD,
+    ),
+    (
+        "b/included-from-outside",
+        LEFT,
+        &[
+            ("settings.gradle", "includeBuild '../conventions'\n"),
+            ("build.gradle", "plugins { id 'org.ex.conventions' }\n"),
+        ],
+        BUILD,
+    ),
+    // One whose id is known and who adds nothing stays complete.
+    (
+        "b/included-by-file-healthy",
+        LEFT,
+        &[
+            ("settings.gradle", "includeBuild(file(\"conventions\"))\n"),
+            (
+                "build.gradle",
+                "plugins { id 'java' }\ndependencies {\n    implementation 'org.ex:left:1.0'\n}\n",
+            ),
+            (
+                "conventions/build.gradle",
+                "plugins { id 'java-gradle-plugin' }\n",
+            ),
+        ],
+        Row,
+    ),
+    // The row without a usable name is written in the convention script; the
+    // project that applies it lacks it.
+    gradle!(
+        "b/nameless-in-a-convention",
+        BUILD,
+        "plugins { id 'conv' }\n",
+        (
+            "buildSrc/src/main/groovy/conv.gradle",
+            "def left = find()\ndependencies {\n    implementation left\n}\n"
+        )
+    ),
+    // For another project than that of the script.
+    (
+        "b/for-another-project",
+        LEFT,
+        &[
+            ("settings.gradle", "include ':svc'\n"),
+            (
+                "build.gradle",
+                "project(':svc') {\n    dependencies {\n        implementation 'org.ex:left:1.0'\n    }\n}\n",
+            ),
+            ("svc/build.gradle", JAVA),
+        ],
+        SVC,
+    ),
+    gradle!(
+        "b/function",
+        BUILD,
+        "plugins { id 'java' }\ndef lib(n) { project.dependencies.add('implementation', n) }\nlib('org.ex:left:1.0')\n"
+    ),
+    gradle!(
+        "b/configuration",
+        BUILD,
+        "plugins { id 'java' }\nconfigurations.implementation.dependencies.add(project.dependencies.create('org.ex:left:1.0'))\n"
+    ),
+    gradle!(
+        "b/default-dependencies",
+        BUILD,
+        "plugins { id 'java' }\nconfigurations { tool { defaultDependencies { d -> d.add(make('org.ex:left:1.0')) } } }\n"
+    ),
+    gradle!(
+        "b/in-block-helper",
+        BUILD,
+        "plugins { id 'java' }\ndependencies {\n    commonLibraries()\n}\n",
+        (
+            "buildSrc/src/main/groovy/Common.groovy",
+            "class Common { static void commonLibraries(h) { h.add('implementation', 'org.ex:left:1.0') } }\n"
+        )
+    ),
+    gradle!(
+        "b/buildsrc-function",
+        BUILD,
+        "plugins { id 'java' }\naddCommon()\n",
+        (
+            "buildSrc/src/main/kotlin/Common.kt",
+            "import org.gradle.api.Project\n\nfun Project.addCommon() {\n    dependencies.add(\"implementation\", \"org.ex:left:1.0\")\n}\n"
+        )
+    ),
+    gradle!(
+        "b/class-plugin",
+        BUILD,
+        "plugins {\n    id 'java'\n    id 'org.ex.conventions'\n}\n",
+        (
+            "buildSrc/src/main/kotlin/ConventionsPlugin.kt",
+            "import org.gradle.api.*\n\nclass ConventionsPlugin : Plugin<Project> {\n    override fun apply(target: Project) {\n        target.dependencies.add(\"implementation\", \"org.ex:left:1.0\")\n    }\n}\n"
+        )
+    ),
+    gradle!(
+        "b/class-plugin-java",
+        BUILD,
+        "plugins {\n    id 'java'\n    id 'org.ex.conventions'\n}\n",
+        (
+            "buildSrc/src/main/java/org/ex/ConventionsPlugin.java",
+            "package org.ex;\n\npublic class ConventionsPlugin implements Plugin<Project> {\n    public void apply(Project project) {\n        project.getDependencies().add(\"implementation\", \"org.ex:left:1.0\");\n    }\n}\n"
+        )
+    ),
+    (
+        "b/included-class-plugin",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "pluginManagement { includeBuild('build-logic') }\nrootProject.name = 'app'\n",
+            ),
+            (
+                "build.gradle",
+                "plugins {\n    id 'org.ex.conventions'\n}\n",
+            ),
+            (
+                "build-logic/build.gradle",
+                "plugins { id 'java-gradle-plugin' }\n",
+            ),
+            (
+                "build-logic/settings.gradle",
+                "rootProject.name = 'build-logic'\n",
+            ),
+            (
+                "build-logic/src/main/java/org/ex/ConventionsPlugin.java",
+                "class ConventionsPlugin { void apply(Project project) { project.getDependencies().add(\"implementation\", \"org.ex:left:1.0\"); } }\n",
+            ),
+        ],
+        BUILD,
+    ),
+    // The name of the included build says nothing; its plugin does.
+    (
+        "b/included-other-name",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "pluginManagement { includeBuild('tooling') }\nrootProject.name = 'app'\n",
+            ),
+            (
+                "build.gradle",
+                "plugins {\n    id 'org.ex.conventions'\n}\n",
+            ),
+            (
+                "tooling/build.gradle",
+                "plugins { id 'java-gradle-plugin' }\n",
+            ),
+            ("tooling/settings.gradle", "rootProject.name = 'tooling'\n"),
+            (
+                "tooling/src/main/java/org/ex/ConventionsPlugin.java",
+                "class ConventionsPlugin { void apply(Project project) { project.getDependencies().add(\"implementation\", \"org.ex:left:1.0\"); } }\n",
+            ),
+        ],
+        BUILD,
+    ),
+    (
+        "b/settings-classpath",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "buildscript {\n    dependencies {\n        classpath 'org.ex:left:1.0'\n    }\n}\nrootProject.name = 'app'\n",
+            ),
+            ("build.gradle", JAVA),
+        ],
+        Not("settings.gradle"),
+    ),
+    (
+        "b/settings-every-project",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "rootProject.name = 'app'\ngradle.beforeProject { p ->\n    p.dependencies.add('implementation', 'org.ex:left:1.0')\n}\n",
+            ),
+            ("build.gradle", JAVA),
+        ],
+        Not("settings.gradle"),
+    ),
+    gradle!(
+        "b/maven-bom",
+        Row,
+        "plugins {\n    id 'java'\n    id 'io.spring.dependency-management' version '1.1.0'\n}\ndependencyManagement {\n    imports {\n        mavenBom \"org.ex:left:1.0\"\n    }\n}\n"
+    ),
+    // Build logic that adds nothing, and `dependencies` that is only read.
+    gradle!(
+        "b/healthy",
+        Healthy,
+        "plugins { id 'java' }\ndependencies {\n    implementation 'org.ex:left:1.0'\n}\ntasks.register('list') { doLast { println configurations.runtimeClasspath.files } }\n",
+        (
+            "buildSrc/src/main/kotlin/Versions.kt",
+            "object Versions { const val left = \"1.0\" }\n"
+        )
+    ),
+    // A closure that is kept for later, and other forms of a declaration.
+    gradle!(
+        "b/kept-closure",
+        BUILD,
+        "plugins { id 'java' }\next.common = {\n    dependencies {\n        implementation 'org.ex:left:1.0'\n    }\n}\nproject.with(common)\n"
+    ),
+    gradle!(
+        "b/configuration-index",
+        Row,
+        "plugins { id 'java' }\ndependencies {\n    configurations[\"implementation\"](\"org.ex:left:1.0\")\n}\n"
+    ),
+    gradle!(
+        "b/configuration-named",
+        BUILD,
+        "plugins { id 'java' }\ndependencies {\n    configurations.named('implementation').get()('org.ex:left:1.0')\n}\n"
+    ),
+    (
+        "b/kept-platform",
+        LEFT,
+        &[
+            ("settings.gradle.kts", "rootProject.name = \"app\"\n"),
+            (
+                "build.gradle.kts",
+                "plugins { java }\ndependencies {\n    val bom = platform(\"org.ex:left:1.0\")\n    implementation(bom)\n}\n",
+            ),
+        ],
+        Row,
+    ),
+    gradle!(
+        "b/protoc",
+        Row,
+        "plugins { id 'java' }\nprotobuf {\n    protoc {\n        artifact = 'org.ex:left:1.0'\n    }\n}\n"
+    ),
+    gradle!(
+        "b/protoc-plugin",
+        Row,
+        "plugins { id 'java' }\nprotobuf {\n    plugins {\n        id('grpc') {\n            artifact = 'org.ex:left:1.0'\n        }\n    }\n}\n"
+    ),
+    // --- Gradle: every way to apply a plugin.
+    gradle!(
+        "c/alias-script",
+        Row,
+        "plugins { alias(libs.plugins.my.left) }\n",
+        CATALOG,
+        LEFT_SCRIPT
+    ),
+    gradle!(
+        "c/alias-class",
+        BUILD,
+        "plugins { alias(libs.plugins.my.left) }\n",
+        CATALOG,
+        LEFT_CLASS
+    ),
+    gradle!(
+        "c/alias-command",
+        BUILD,
+        "plugins { alias libs.plugins.my.left }\n",
+        CATALOG,
+        LEFT_CLASS
+    ),
+    gradle!(
+        "c/alias-registered",
+        BUILD,
+        "plugins { alias(libs.plugins.my.left) }\n",
+        (
+            "gradle/libs.versions.toml",
+            "[plugins]\nmy-left = { id = \"my.left\", version = \"1.0\" }\n"
+        ),
+        LEFT_CLASS,
+        LEFT_ID
+    ),
+    gradle!(
+        "c/alias-unspecified",
+        BUILD,
+        "plugins { alias(libs.plugins.my.left) }\n",
+        (
+            "gradle/libs.versions.toml",
+            "[plugins]\nmy-left = { id = \"my.left\", version = \"unspecified\" }\n"
+        ),
+        LEFT_CLASS
+    ),
+    // Nothing says what plugin this is.
+    gradle!(
+        "c/alias-unknown",
+        BUILD,
+        "plugins { alias(libs.plugins.my.right) }\n",
+        CATALOG
+    ),
+    gradle!(
+        "c/alias-no-catalog",
+        BUILD,
+        "plugins { alias(libs.plugins.my.left) }\n"
+    ),
+    gradle!(
+        "c/id-computed",
+        BUILD,
+        "plugins { id(\"my.${side}\") }\n",
+        LEFT_SCRIPT
+    ),
+    gradle!(
+        "c/id-of-alias",
+        Row,
+        "plugins { id(libs.plugins.my.left.get().pluginId) }\n",
+        CATALOG,
+        LEFT_SCRIPT
+    ),
+    gradle!("c/accessor", Row, "plugins { my.left }\n", LEFT_SCRIPT),
+    gradle!(
+        "c/kotlin",
+        Row,
+        "plugins { kotlin(\"left\") }\n",
+        (
+            "buildSrc/src/main/kotlin/org.jetbrains.kotlin.left.gradle.kts",
+            "dependencies {\n    implementation(\"org.ex:left:1.0\")\n}\n"
+        )
+    ),
+    gradle!(
+        "c/package",
+        Row,
+        "plugins { id 'org.ex.left' }\n",
+        (
+            "buildSrc/src/main/kotlin/org/ex/left.gradle.kts",
+            "package org.ex\n\nplugins { java }\ndependencies {\n    implementation(\"org.ex:left:1.0\")\n}\n"
+        )
+    ),
+    gradle!(
+        "c/apply-named",
+        Row,
+        "apply plugin: 'my.left'\n",
+        LEFT_SCRIPT
+    ),
+    gradle!(
+        "c/apply-alias",
+        Row,
+        "apply(plugin: libs.plugins.my.left.get().pluginId)\n",
+        CATALOG,
+        LEFT_SCRIPT
+    ),
+    gradle!(
+        "c/apply-closure",
+        Row,
+        "apply { plugin 'my.left' }\n",
+        LEFT_SCRIPT
+    ),
+    gradle!(
+        "c/apply-variable",
+        BUILD,
+        "def side = 'my.left'\napply plugin: side\n",
+        LEFT_SCRIPT
+    ),
+    gradle!(
+        "c/plugins-apply",
+        Row,
+        "plugins.apply('my.left')\n",
+        LEFT_SCRIPT
+    ),
+    gradle!(
+        "c/manager",
+        Row,
+        "pluginManager.apply('my.left')\n",
+        LEFT_SCRIPT
+    ),
+    gradle!(
+        "c/manager-class",
+        BUILD,
+        "project.getPluginManager().apply(\"my.left\")\n",
+        LEFT_CLASS
+    ),
+    gradle!(
+        "c/manager-block",
+        Row,
+        "with(pluginManager) {\n    apply(\"my.left\")\n}\n",
+        LEFT_SCRIPT
+    ),
+    gradle!(
+        "c/manager-find",
+        Row,
+        "pluginManager.apply(libs.findPlugin(\"my-left\").get().get().pluginId)\n",
+        CATALOG,
+        LEFT_SCRIPT
+    ),
+    // A plugin that applies another.
+    gradle!(
+        "c/nested-script",
+        Row,
+        "plugins { alias(libs.plugins.my.outer) }\n",
+        (
+            "gradle/libs.versions.toml",
+            "[plugins]\nmy-left = { id = \"my.left\" }\nmy-outer = { id = \"my.outer\" }\n"
+        ),
+        (
+            "buildSrc/src/main/kotlin/my.outer.gradle.kts",
+            "plugins { java }\npluginManager.apply(libs.plugins.my.left.get().pluginId)\n"
+        ),
+        LEFT_SCRIPT
+    ),
+    gradle!(
+        "c/nested-class",
+        BUILD,
+        "plugins { alias(libs.plugins.my.left) }\n",
+        CATALOG,
+        LEFT_ID,
+        (
+            "buildSrc/src/main/kotlin/LeftPlugin.kt",
+            "class LeftPlugin : Plugin<Project> {\n    override fun apply(target: Project) {\n        target.pluginManager.apply(\"my.inner\")\n    }\n}\n"
+        ),
+        (
+            "buildSrc/src/main/kotlin/my.inner.gradle.kts",
+            "dependencies {\n    implementation(\"org.ex:left:1.0\")\n}\n"
+        )
+    ),
+    gradle!(
+        "c/nested-helper",
+        BUILD,
+        "plugins { alias(libs.plugins.my.left) }\n",
+        CATALOG,
+        LEFT_ID,
+        (
+            "buildSrc/src/main/kotlin/LeftPlugin.kt",
+            "class LeftPlugin : Plugin<Project> {\n    override fun apply(target: Project) {\n        target.common()\n    }\n}\n"
+        ),
+        (
+            "buildSrc/src/main/kotlin/Common.kt",
+            "fun Project.common() {\n    dependencies { add(\"implementation\", \"org.ex:left:1.0\") }\n}\n"
+        )
+    ),
+    gradle!(
+        "c/applied-script",
+        BUILD,
+        "apply from: 'gradle/more.gradle'\n",
+        ("gradle/more.gradle", "apply plugin: 'my.left'\n"),
+        LEFT_SCRIPT
+    ),
+    // To other projects, and in settings.
+    (
+        "c/subprojects",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "rootProject.name = 'app'\ninclude 'svc'\n",
+            ),
+            (
+                "build.gradle",
+                "plugins { alias(libs.plugins.my.left) apply false }\nsubprojects {\n    apply plugin: 'my.left'\n}\n",
+            ),
+            ("svc/build.gradle", "\n"),
+            CATALOG,
+            LEFT_SCRIPT,
+        ],
+        Row,
+    ),
+    (
+        "c/subprojects-class",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "rootProject.name = 'app'\ninclude 'svc'\n",
+            ),
+            (
+                "build.gradle",
+                "allprojects {\n    pluginManager.apply(libs.plugins.my.left.get().pluginId)\n}\n",
+            ),
+            ("svc/build.gradle", "\n"),
+            CATALOG,
+            LEFT_CLASS,
+        ],
+        SVC,
+    ),
+    (
+        "c/one-project",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "rootProject.name = 'app'\ninclude 'svc'\n",
+            ),
+            (
+                "build.gradle",
+                "project(':svc') {\n    apply plugin: 'my.left'\n}\n",
+            ),
+            ("svc/build.gradle", "\n"),
+            LEFT_SCRIPT,
+        ],
+        SVC,
+    ),
+    (
+        "c/apply-false",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "rootProject.name = 'app'\ninclude 'svc'\n",
+            ),
+            (
+                "build.gradle",
+                "plugins { alias(libs.plugins.my.left) apply false }\n",
+            ),
+            (
+                "svc/build.gradle",
+                "plugins { alias(libs.plugins.my.left) }\n",
+            ),
+            CATALOG,
+            LEFT_CLASS,
+        ],
+        SVC,
+    ),
+    (
+        "c/settings-plugin",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "pluginManagement { includeBuild('build-logic') }\nplugins { id 'my.every' }\nrootProject.name = 'app'\n",
+            ),
+            ("build.gradle", JAVA),
+            (
+                "build-logic/src/main/kotlin/my.every.settings.gradle.kts",
+                "gradle.beforeProject {\n    dependencies.add(\"implementation\", \"org.ex:left:1.0\")\n}\n",
+            ),
+        ],
+        Not("settings.gradle"),
+    ),
+    (
+        "c/settings-class",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "pluginManagement { includeBuild('build-logic') }\nplugins { id 'my.left' }\nrootProject.name = 'app'\n",
+            ),
+            ("build.gradle", JAVA),
+            (
+                "build-logic/src/main/kotlin/LeftPlugin.kt",
+                "class LeftPlugin : Plugin<Settings> {\n    override fun apply(s: Settings) {\n        s.gradle.beforeProject { dependencies.add(\"implementation\", \"org.ex:left:1.0\") }\n    }\n}\n",
+            ),
+        ],
+        Not("settings.gradle"),
+    ),
+    (
+        "c/settings-every-project",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "rootProject.name = 'app'\ngradle.beforeProject {\n    apply plugin: 'my.left'\n}\n",
+            ),
+            ("build.gradle", JAVA),
+            LEFT_SCRIPT,
+        ],
+        Not("settings.gradle"),
+    ),
+    // Plugins that add nothing, beside one that does and is not applied.
+    gradle!(
+        "c/healthy",
+        Healthy,
+        "plugins {\n    alias(libs.plugins.my.plain)\n    alias(libs.plugins.outside)\n    alias(libs.plugins.my.left) apply false\n}\n",
+        (
+            "gradle/libs.versions.toml",
+            "[plugins]\nmy-left = { id = \"my.left\" }\nmy-plain = { id = \"my.plain\", version = \"unspecified\" }\noutside = { id = \"org.ex.outside\", version = \"1.0\" }\n"
+        ),
+        LEFT_CLASS,
+        (
+            "buildSrc/build.gradle.kts",
+            "plugins { `kotlin-dsl` }\ngradlePlugin {\n    plugins {\n        register(\"left\") {\n            id = \"my.left\"\n            implementationClass = \"LeftPlugin\"\n        }\n        register(\"plain\") {\n            id = libs.plugins.my.plain.get().pluginId\n            implementationClass = \"PlainPlugin\"\n        }\n    }\n}\n"
+        ),
+        (
+            "buildSrc/src/main/kotlin/PlainPlugin.kt",
+            "class PlainPlugin : Plugin<Project> {\n    override fun apply(target: Project) {\n        with(target.pluginManager) { apply(\"java-library\") }\n    }\n}\n"
+        )
+    ),
+    // --- MSBuild.
+    csproj!(
+        "d/this-file-directory",
+        Not("App.csproj"),
+        r#"<Import Project="$(MSBuildThisFileDirectory)eng\$(Configuration).props"/>"#,
+        ("eng/Release.props", PROJITEMS)
+    ),
+    csproj!(
+        "d/toolset",
+        Healthy,
+        r#"<Import Project="$(MSBUILDTOOLSPATH)\Microsoft.CSharp.targets"/><Import Project="$(MSBuildExtensionsPath)\$(MSBuildToolsVersion)\Microsoft.Common.props" Condition="Exists('$(MSBuildExtensionsPath)\x')"/><Import Project="$(VSToolsPath)\WebApplications\Microsoft.WebApplication.targets"/>"#
+    ),
+    csproj!(
+        "d/import-group",
+        Row,
+        r#"<ImportGroup><Import Project="eng\left.props"/></ImportGroup>"#,
+        ("eng/left.props", PROJITEMS)
+    ),
+    csproj!(
+        "d/conditional-remove",
+        Row,
+        r#"<ItemGroup><PackageReference Include="Left" Version="1.0.0"/></ItemGroup><ItemGroup Condition="'$(Configuration)' == 'Debug'"><PackageReference Remove="Left"/></ItemGroup>"#
+    ),
+    csproj!(
+        "d/conditional-import",
+        Not("App.csproj"),
+        r#"<Import Project="eng\left.proj" Condition="Exists('eng\left.proj')"/>"#,
+        ("eng/left.proj", PROJITEMS)
+    ),
+    csproj!(
+        "d/projitems",
+        Row,
+        r#"<Import Project="shared\left.projitems" Label="Shared"/>"#,
+        ("shared/left.projitems", PROJITEMS)
+    ),
+    csproj!(
+        "d/conditional-absent",
+        Healthy,
+        r#"<Import Project="local.props" Condition="Exists('local.props')"/>"#
+    ),
+    csproj!(
+        "d/items",
+        Not("App.csproj"),
+        r#"<ItemGroup><Wanted Include="Left"/><PackageReference Include="@(Wanted)" Version="1.0.0"/></ItemGroup>"#
+    ),
+    csproj!(
+        "d/download",
+        Row,
+        r#"<ItemGroup><PackageDownload Include="Left" Version="[1.0.0]"/></ItemGroup>"#
+    ),
+    (
+        "d/sdk",
+        NET,
+        &[("App.csproj", r#"<Project Sdk="Left/1.0.0"></Project>"#)],
+        Row,
+    ),
+    csproj!(
+        "d/sdk-element",
+        Row,
+        r#"<Sdk Name="Left" Version="1.0.0"/>"#
+    ),
+    csproj!(
+        "d/sdk-import",
+        Row,
+        r#"<Import Project="Sdk.props" Sdk="Left/1.0.0"/>"#
+    ),
+    (
+        "d/own-sdk",
+        NET,
+        &[(
+            "App.csproj",
+            r#"<Project Sdk="Microsoft.NET.Sdk.Web"></Project>"#,
+        )],
+        Healthy,
+    ),
+    // --- Maven.
+    pom!(
+        "e/parent",
+        LEFT,
+        Parent("pom.xml"),
+        "<parent><groupId>org.gone</groupId><artifactId>up</artifactId><version>1</version><relativePath/></parent>"
+    ),
+    pom!(
+        "e/extension",
+        LEFT,
+        Row,
+        "<build><extensions><extension><groupId>org.ex</groupId><artifactId>left</artifactId><version>1.0</version></extension></extensions></build>"
+    ),
+    pom!(
+        "e/processor",
+        LEFT,
+        Row,
+        "<build><plugins><plugin><artifactId>maven-compiler-plugin</artifactId><configuration><annotationProcessorPaths><path><groupId>org.ex</groupId><artifactId>left</artifactId><version>1.0</version></path></annotationProcessorPaths></configuration></plugin></plugins></build>"
+    ),
+    pom!(
+        "e/processor-execution",
+        LEFT,
+        Row,
+        "<profiles><profile><id>x</id><build><plugins><plugin><artifactId>maven-compiler-plugin</artifactId><executions><execution><configuration><annotationProcessorPaths><annotationProcessorPath><groupId>org.ex</groupId><artifactId>left</artifactId><version>1.0</version></annotationProcessorPath></annotationProcessorPaths></configuration></execution></executions></plugin></plugins></build></profile></profiles>"
+    ),
+    pom!(
+        "e/module-gone",
+        LEFT,
+        Not("pom.xml"),
+        "<packaging>pom</packaging><modules><module>a</module></modules>"
+    ),
+    pom!(
+        "e/module-file",
+        LEFT,
+        Not("pom.xml"),
+        "<packaging>pom</packaging><modules><module>a/pom-left.xml</module></modules>",
+        ("a/pom-left.xml", "<project/>")
+    ),
+    // --- Python.
+    (
+        "g/dynamic-flake8",
+        "pypi:left",
+        &[
+            (
+                "pyproject.toml",
+                "[build-system]\nrequires = [\"hatchling\"]\nbuild-backend = \"hatchling.build\"\n\n[project]\nname = \"app\"\ndynamic = [\"dependencies\"]\n",
+            ),
+            ("setup.cfg", "[flake8]\nmax-line-length = 100\n"),
+        ],
+        Not("pyproject.toml"),
+    ),
+    // Poetry 2 reads what is dynamic from its own tables.
+    (
+        "g/dynamic-poetry",
+        "pypi:left",
+        &[(
+            "pyproject.toml",
+            "[build-system]\nrequires = [\"poetry-core>=2\"]\nbuild-backend = \"poetry.core.masonry.api\"\n\n[project]\nname = \"app\"\nversion = \"1\"\ndynamic = [\"dependencies\"]\n\n[tool.poetry.dependencies]\nleft = \"^1.0\"\n",
+        )],
+        Row,
+    ),
+    (
+        "g/dynamic-setuptools",
+        "pypi:left",
+        &[
+            (
+                "pyproject.toml",
+                "[build-system]\nrequires = [\"setuptools\"]\nbuild-backend = \"setuptools.build_meta\"\n\n[project]\nname = \"app\"\ndynamic = [\"dependencies\"]\n",
+            ),
+            ("setup.cfg", "[options]\ninstall_requires =\n    left>=1\n"),
+        ],
+        Healthy,
+    ),
+    (
+        "g/flit",
+        "pypi:left",
+        &[(
+            "pyproject.toml",
+            "[build-system]\nrequires = [\"flit_core\"]\nbuild-backend = \"flit_core.buildapi\"\n\n[tool.flit.metadata]\nmodule = \"app\"\nauthor = \"x\"\nrequires = [\"left>=1\"]\n",
+        )],
+        Row,
+    ),
+    // `go get -tool` marks the module of a tool as indirect.
+    (
+        "g/go-tool",
+        "go:example.com/left",
+        &[(
+            "go.mod",
+            "module example.com/app\n\ngo 1.24\n\ntool example.com/left/cmd/gen\n\nrequire example.com/left v1.0.0 // indirect\n",
+        )],
+        Row,
+    ),
+    // An empty one keeps its folder out of the module around it.
+    (
+        "g/go-empty",
+        "go:example.com/left",
+        &[
+            ("go.mod", "module example.com/app\n\ngo 1.21\n"),
+            ("wasm/go.mod", ""),
+        ],
+        Healthy,
+    ),
+    // --- Members that are not in the tree.
+    (
+        "m/cargo",
+        "cargo:left",
+        &[("Cargo.toml", "[workspace]\nmembers = [\"a\"]\n")],
+        Not("Cargo.toml"),
+    ),
+    (
+        "m/cargo-glob",
+        "cargo:left",
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"crates/*\", \"./b\"]\n",
+            ),
+            ("crates/a/Cargo.toml", CARGO_A),
+            (
+                "b/Cargo.toml",
+                "[package]\nname = \"b\"\nversion = \"0.1.0\"\n",
+            ),
+        ],
+        Healthy,
+    ),
+    (
+        "m/go-work",
+        "go:example.com/left",
+        &[("go.work", "go 1.21\n\nuse ./b\n")],
+        Not("go.work"),
+    ),
+    (
+        "m/uv",
+        "pypi:left",
+        &[(
+            "pyproject.toml",
+            "[project]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = []\n\n[tool.uv.workspace]\nmembers = [\"b\"]\n",
+        )],
+        Not("pyproject.toml"),
+    ),
+    (
+        "m/npm-field",
+        "npm:left",
+        &[(
+            "package.json",
+            r#"{"name": "app", "private": true, "workspaces": ["packages/a"]}"#,
+        )],
+        Not("package.json"),
+    ),
+    (
+        "m/npm-lock",
+        "npm:left",
+        &[
+            (
+                "package.json",
+                r#"{"name": "app", "private": true, "workspaces": ["packages/*"], "dependencies": {"right": "1.0.0"}}"#,
+            ),
+            (
+                "package-lock.json",
+                r#"{"name": "app", "lockfileVersion": 3, "packages": {"": {"name": "app", "dependencies": {"right": "1.0.0"}}, "node_modules/right": {"version": "1.0.0"}, "packages/a": {"version": "1.0.0", "dependencies": {"left": "^1.0.0"}}, "node_modules/a": {"resolved": "packages/a", "link": true}}}"#,
+            ),
+        ],
+        Not("package-lock.json"),
+    ),
+    (
+        "m/pnpm-lock",
+        "npm:left",
+        &[
+            (
+                "package.json",
+                r#"{"name": "app", "private": true, "dependencies": {"right": "1.0.0"}}"#,
+            ),
+            ("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n"),
+            (
+                "pnpm-lock.yaml",
+                "lockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    dependencies:\n      right:\n        specifier: 1.0.0\n        version: 1.0.0\n\n  packages/a:\n    dependencies:\n      left:\n        specifier: ^1.0.0\n        version: 1.0.0\n",
+            ),
+        ],
+        Not("pnpm-lock.yaml"),
+    ),
+    (
+        "m/npm-braces",
+        "npm:left",
+        &[
+            (
+                "package.json",
+                r#"{"name": "app", "private": true, "workspaces": ["packages/{a,b}"]}"#,
+            ),
+            ("packages/b/package.json", r#"{"name": "b"}"#),
+        ],
+        Not("package.json"),
+    ),
+    (
+        "m/npm-braces-healthy",
+        "npm:left",
+        &[
+            (
+                "package.json",
+                r#"{"name": "app", "private": true, "workspaces": ["packages/{a,b}"]}"#,
+            ),
+            ("packages/a/package.json", r#"{"name": "a"}"#),
+            ("packages/b/package.json", r#"{"name": "b"}"#),
+        ],
+        Healthy,
+    ),
+    (
+        "m/rye",
+        "pypi:left",
+        &[(
+            "pyproject.toml",
+            "[project]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = []\n\n[tool.rye.workspace]\nmembers = [\"b\"]\n",
+        )],
+        Not("pyproject.toml"),
+    ),
+    // --- A package under another name, or in a place of its own.
+    (
+        "n/pnpm-catalog",
+        "npm:left",
+        &[
+            ("package.json", ALIASED),
+            ("pnpm-workspace.yaml", "catalog:\n  other: npm:left@1.0.0\n"),
+        ],
+        Row,
+    ),
+    (
+        "n/yarn-catalog",
+        "npm:left",
+        &[
+            ("package.json", ALIASED),
+            (".yarnrc.yml", "catalog:\n  other: npm:left@1.0.0\n"),
+        ],
+        Row,
+    ),
+    (
+        "n/bun-catalog",
+        "npm:left",
+        &[(
+            "package.json",
+            r#"{"name": "app", "workspaces": {"packages": [], "catalog": {"other": "npm:left@1.0.0"}}, "dependencies": {"other": "catalog:"}}"#,
+        )],
+        Row,
+    ),
+    (
+        "n/no-catalog",
+        "npm:left",
+        &[("package.json", ALIASED)],
+        Not("package.json"),
+    ),
+    (
+        "n/catalog-override",
+        "npm:left",
+        &[
+            ("package.json", r#"{"name": "app"}"#),
+            (
+                "pnpm-workspace.yaml",
+                "catalog:\n  other: npm:left@1.0.0\noverrides:\n  other: 'catalog:'\n",
+            ),
+        ],
+        Not("pnpm-workspace.yaml"),
+    ),
+    (
+        "n/extension",
+        "npm:left",
+        &[
+            ("package.json", r#"{"name": "app"}"#),
+            (
+                "pnpm-workspace.yaml",
+                "packageExtensions:\n  other:\n    dependencies:\n      left: '1'\n",
+            ),
+        ],
+        Healthy,
+    ),
+    (
+        "n/extension-of-a-member",
+        "npm:left",
+        &[
+            ("package.json", r#"{"name": "app"}"#),
+            ("a/package.json", r#"{"name": "other"}"#),
+            (
+                "pnpm-workspace.yaml",
+                "packages: ['a']\npackageExtensions:\n  other:\n    dependencies:\n      left: '1'\n",
+            ),
+        ],
+        Not("a/package.json"),
+    ),
+    // --- A form that names no other package, or does and is told.
+    (
+        "n/range-after-npm",
+        "npm:left",
+        &[(
+            "package.json",
+            r#"{"name": "app", "dependencies": {"left": "npm:^1.0.0"}}"#,
+        )],
+        Row,
+    ),
+    (
+        "n/catalog-anchor",
+        "npm:left",
+        &[
+            ("package.json", ALIASED),
+            (
+                "pnpm-workspace.yaml",
+                "catalog:\n  other: &v npm:left@1.0.0\n",
+            ),
+        ],
+        Not("package.json"),
+    ),
+    (
+        "n/catalog-twice",
+        "npm:left",
+        &[
+            ("package.json", ALIASED),
+            (
+                ".yarnrc.yml",
+                "catalog:\n  other: npm:left@1.0.0\ncatalogs:\n  default:\n    other: 1.0.0\n",
+            ),
+        ],
+        Not("package.json"),
+    ),
+    (
+        "n/override-of-the-root",
+        "npm:left",
+        &[(
+            "package.json",
+            r#"{"name": "app", "dependencies": {"other": "npm:left@1"}, "overrides": {"up": "$other"}}"#,
+        )],
+        Not("package.json"),
+    ),
+    (
+        "n/override-with-a-range",
+        "npm:left",
+        &[(
+            "package.json",
+            r#"{"name": "app", "overrides": {"other": "npm:^1"}}"#,
+        )],
+        Healthy,
+    ),
+    (
+        "n/yarn-extension-of-a-member",
+        "npm:left",
+        &[
+            ("package.json", r#"{"name": "app"}"#),
+            (
+                ".yarnrc.yml",
+                "packageExtensions:\n  app@*:\n    dependencies:\n      left: '1'\n",
+            ),
+        ],
+        Not("package.json"),
+    ),
+    (
+        "n/pbr-tests",
+        "pypi:left",
+        &[(
+            "setup.cfg",
+            "[metadata]\nname = app\n[backwards_compat]\ntests_require =\n    left\n",
+        )],
+        Row,
+    ),
+    (
+        "n/pbr",
+        "pypi:left",
+        &[(
+            "setup.cfg",
+            "[metadata]\nname = app\nrequires_dist =\n    left\n",
+        )],
+        Row,
+    ),
+    csproj!(
+        "n/assembly",
+        Healthy,
+        "<PropertyGroup><PackageId>$(AssemblyName)</PackageId></PropertyGroup>"
+    ),
+    // --- A folder that is a link.
+    (
+        "k/npm",
+        "npm:left",
+        &[
+            (
+                "package.json",
+                r#"{"name": "app", "private": true, "workspaces": ["packages/*"]}"#,
+            ),
+            ("packages/a", "link:../secret-target"),
+        ],
+        Not("package.json"),
+    ),
+    (
+        "k/cargo",
+        "cargo:left",
+        &[
+            ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+            ("crates/a", "link:../secret-target"),
+        ],
+        Not("Cargo.toml"),
+    ),
+    // The folder of the members is the link.
+    (
+        "k/npm-packages",
+        "npm:left",
+        &[
+            (
+                "package.json",
+                r#"{"name": "app", "private": true, "workspaces": ["packages/*"]}"#,
+            ),
+            ("packages", "link:../secret-target"),
+        ],
+        Not("package.json"),
+    ),
+    (
+        "k/cargo-crates",
+        "cargo:left",
+        &[
+            ("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n"),
+            ("crates", "link:../secret-target"),
+        ],
+        Not("Cargo.toml"),
+    ),
+    (
+        "k/cargo-excluded",
+        "cargo:left",
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/a\"]\n",
+            ),
+            ("crates/a", "link:../secret-target"),
+        ],
+        Healthy,
+    ),
+    (
+        "k/gradle-above",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "rootProject.name = 'app'\ninclude 'libs:a'\n",
+            ),
+            ("build.gradle", JAVA),
+            ("libs", "link:../secret-target"),
+        ],
+        Not("settings.gradle"),
+    ),
+    // `project(':a')` is at another place, and that is the link.
+    (
+        "k/gradle-moved",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "rootProject.name = 'app'\ninclude 'a'\nproject(':a').projectDir = file('libs/a')\n",
+            ),
+            ("build.gradle", JAVA),
+            ("libs/a", "link:../secret-target"),
+        ],
+        Not("settings.gradle"),
+    ),
+    (
+        "k/gradle-moved-away",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "rootProject.name = 'app'\ninclude 'a'\nproject(':a').projectDir = file('libs/a')\n",
+            ),
+            ("build.gradle", JAVA),
+            ("libs/a/build.gradle", JAVA),
+            ("a", "link:../secret-target"),
+        ],
+        Healthy,
+    ),
+    (
+        "k/uv",
+        "pypi:left",
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = []\n\n[tool.uv.workspace]\nmembers = [\"libs/*\"]\n",
+            ),
+            ("libs/a", "link:../secret-target"),
+        ],
+        Not("pyproject.toml"),
+    ),
+    (
+        "k/gradle",
+        LEFT,
+        &[
+            ("settings.gradle", "rootProject.name = 'app'\ninclude 'a'\n"),
+            ("build.gradle", JAVA),
+            ("a", "link:../secret-target"),
+        ],
+        Not("settings.gradle"),
+    ),
+    (
+        "k/go",
+        "go:example.com/left",
+        &[
+            ("go.work", "go 1.21\n\nuse ./b\n"),
+            ("b", "link:../secret-target"),
+        ],
+        Not("go.work"),
+    ),
+    (
+        "k/maven",
+        LEFT,
+        &[
+            (
+                "pom.xml",
+                "<project><groupId>org.ex</groupId><artifactId>app</artifactId><version>1</version><packaging>pom</packaging><modules><module>a</module></modules></project>",
+            ),
+            ("a", "link:../secret-target"),
+        ],
+        Not("pom.xml"),
+    ),
+    (
+        "k/healthy",
+        "npm:left",
+        &[
+            (
+                "package.json",
+                r#"{"name": "app", "private": true, "workspaces": ["packages/*"]}"#,
+            ),
+            (
+                "packages/a/package.json",
+                r#"{"name": "a", "dependencies": {"left": "^1.0.0"}}"#,
+            ),
+            ("docs/latest", "link:v1"),
+            ("packages/a/README.md", "link:../../README.md"),
+        ],
+        Healthy,
+    ),
+];
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    git_with(dir, args, b"")
+}
+
+fn git_with(dir: &Path, args: &[&str], input: &[u8]) -> String {
+    let mut child = Command::new("git")
+        .current_dir(dir)
+        .args(["-c", "maintenance.auto=false", "-c", "gc.auto=0"])
+        .args([
+            "-c",
+            "init.defaultBranch=main",
+            "-c",
+            "commit.gpgsign=false",
+        ])
+        .args(["-c", "core.hooksPath=/dev/null"])
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.test")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.test")
+        .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
+        .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// One repository with `files` on `main`. The files go to git's index only:
+/// not every file system takes a link.
+fn repo(root: &Path, id: &str, files: &[(&str, &str)]) -> RepoEntry {
+    let name = id.replace('/', "_");
+    let dir = root.join(&name);
+    std::fs::create_dir_all(&dir).unwrap();
+    git(&dir, &["init", "-q"]);
+    let mut index = String::new();
+    for (path, body) in files {
+        if *body == SUBMODULE {
+            let commit = "c".repeat(40);
+            index.push_str(&format!("160000 {commit}\t{path}\0"));
+            continue;
+        }
+        let link = body.strip_prefix(LINK);
+        let mode = if link.is_some() { "120000" } else { "100644" };
+        let text = link.unwrap_or(body).as_bytes();
+        let oid = git_with(&dir, &["hash-object", "-w", "--stdin"], text);
+        index.push_str(&format!("{mode} {oid}\t{path}\0"));
+    }
+    git_with(
+        &dir,
+        &["update-index", "-z", "--add", "--index-info"],
+        index.as_bytes(),
+    );
+    git(&dir, &["commit", "-qm", "main"]);
+    git(&dir, &["config", "core.bare", "true"]);
+    RepoEntry {
+        repo_id: id.to_string(),
+        host: "h".into(),
+        clone_url: format!("https://h.invalid/{name}.git"),
+        mirror_path: dir.join(".git"),
+        hash_algo: HashAlgo::default(),
+        default_branch: "refs/heads/main".into(),
+        refs: vec![RefEntry {
+            commit: git(&dir, &["rev-parse", "HEAD"]),
+            root_tree: git(&dir, &["rev-parse", "HEAD^{tree}"]),
+            name: "refs/heads/main".into(),
+        }],
+    }
+}
+
+struct Built {
+    snap: Arc<dyn IndexSnapshot>,
+    graph: PathBuf,
+}
+
+/// The index and the dependency graph of `repos`, as the build makes them.
+fn build(dir: &Path, mut repos: Vec<RepoEntry>) -> Built {
+    repos.sort_by(|a, b| a.repo_id.cmp(&b.repo_id));
+    let m = Manifest {
+        format_version: 1,
+        tier: "gaps".into(),
+        repos,
+    };
+    m.validate().unwrap();
+    let index = dir.join("index");
+    std::fs::create_dir_all(&index).unwrap();
+    SpikeEngine::legacy_d2().index(&m, &index).unwrap();
+    let owned = lanternfish_deps::default_parsers();
+    let parsers: Vec<&dyn EcosystemParser> = owned.iter().map(|p| p.as_ref()).collect();
+    let mut cache = ExtractCache::default();
+    let mut corpus = lanternfish_deps::extract_corpus_with(
+        &m,
+        &[],
+        &parsers,
+        &Limits::DEFAULT,
+        Some(&mut cache),
+        |_| {},
+    )
+    .unwrap();
+    let resolved = lanternfish_deps::resolve::resolve(&mut corpus);
+    let graph = dir.join("graph.db");
+    lanternfish_deps::store::write_with(&graph, &corpus, &resolved, &[], None).unwrap();
+    Built {
+        snap: Arc::new(SpikeSnapshot::open(&m, &index, 1).unwrap()),
+        graph,
+    }
+}
+
+/// `b` with the graph file `graph`, as a caller sees it who may read
+/// `rules` only.
+fn core_on(b: &Built, graph: &Path, rules: &[&str], arm: Arm) -> Core {
+    let vis = RefSetVisibility::from_rules([("u", rules)], ManualClock::fixed().now()).unwrap();
+    Core::with_config(
+        Arc::new(StaticSource::new(b.snap.clone())),
+        Arc::new(vis),
+        Arc::new(ManualClock::fixed()),
+        CoreConfig {
+            toolset: Toolset::new(arm, Some(DepsDb::open(graph).unwrap())).unwrap(),
+            ..Default::default()
+        },
+    )
+}
+
+fn ask(core: &Core, tool: &str, args: Value) -> Value {
+    match tools::call(core, &Principal::user("u"), tool, &args, CancelToken::new()) {
+        Ok(o) => json!({"ok": o.structured, "text": o.text}),
+        Err(e) => json!({"err": e.to_json()}),
+    }
+}
+
+/// The calls that answer from direct declarations, about `c` or `repo`.
+fn direct(repo: &str, c: &str) -> [(&'static str, Value); 6] {
+    [
+        ("lf_deps_dependents", json!({"coordinate": c})),
+        ("lf_deps_dependencies", json!({"repo": repo})),
+        ("lf_deps_publishes", json!({"repo": repo})),
+        ("lf_deps_resolve", json!({"coordinate": c})),
+        ("lf_deps_build_facts", json!({"repo": repo})),
+        (
+            "lf_deps_resolved_versions",
+            json!({"coordinate": c, "include_lock_only": false}),
+        ),
+    ]
+}
+
+/// The hint of the one `skipped[]` entry of `a` with this reason.
+fn hint(a: &Value, reason: &str) -> Option<String> {
+    let said: Vec<&Value> = a["ok"]["skipped"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{a}"))
+        .iter()
+        .filter(|s| s["reason"] == json!(reason))
+        .collect();
+    assert!(said.len() < 2, "{a}");
+    Some(said.first()?["suggested"]["hint"].as_str()?.to_string())
+}
+
+/// The reasons of the `skipped[]` entries of `a`; none when it is complete.
+fn reasons(a: &Value) -> Vec<String> {
+    let r: Vec<String> = a["ok"]["skipped"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{a}"))
+        .iter()
+        .map(|s| s["reason"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(a["ok"]["complete"], json!(r.is_empty()), "{a}");
+    r
+}
+
+/// The number of rows `lf_deps_dependents` has for `c`.
+fn rows(a: &Value) -> u64 {
+    a["ok"]["results"]["total"].as_u64().unwrap()
+}
+
+fn fixture() -> &'static Built {
+    static F: OnceLock<Built> = OnceLock::new();
+    F.get_or_init(|| {
+        let dir = fixture_dir();
+        let made = CASES
+            .iter()
+            .chain(FACTS)
+            .map(|(id, _, files, _)| repo(&dir, id, files))
+            .collect();
+        build(&dir, made)
+    })
+}
+
+/// Every direct answer over the cases whose name starts with `group`.
+fn check(group: &str) {
+    let f = fixture();
+    let mut wrong = Vec::new();
+    for (repo, c, _, want) in CASES.iter().filter(|(r, ..)| r.starts_with(group)) {
+        let core = core_on(f, &f.graph, &[repo], Arm::Deps);
+        for (tool, args) in direct(repo, c) {
+            let a = ask(&core, tool, args);
+            let r = reasons(&a);
+            let publishes = tool == "lf_deps_publishes";
+            // What a repository publishes does not rest on what it uses; the
+            // number of its dependents does, when it publishes anything.
+            let alone = publishes && a["ok"]["results"]["results"] == json!([]);
+            let ok = match *want {
+                Not(_) | Parent(_) if alone => r.is_empty(),
+                Not(file) => {
+                    r.iter().any(|x| x == "computed_dependency")
+                        && hint(&a, "computed_dependency")
+                            .is_some_and(|h| h.contains(&format!("{repo}@main:{file}")))
+                }
+                Parent(file) => {
+                    r == ["parent_not_read"]
+                        && hint(&a, "parent_not_read")
+                            .is_some_and(|h| h.contains(&format!("{repo}@main:{file}")))
+                }
+                Row if tool == "lf_deps_build_facts" => r.is_empty() || r == ["build_fact_missing"],
+                Row if tool == "lf_deps_dependents" => r.is_empty() && rows(&a) > 0,
+                Row | Healthy => r.is_empty(),
+            };
+            if !ok {
+                wrong.push(format!("{repo} {tool}: {r:?}, want {want:?}"));
+            }
+            assert!(!a.to_string().contains("secret-target"), "{a}");
+        }
+        // A call that asks for indirect packages does not hide it either,
+        // and has one entry for all of it.
+        if matches!(want, Not(_) | Parent(_)) {
+            let args = json!({"coordinate": c, "include_transitive": true});
+            let r = reasons(&ask(&core, "lf_deps_dependents", args));
+            if r != ["indirect_not_read"] {
+                wrong.push(format!("{repo}: {r:?} with include_transitive"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_gradle_script_that_is_applied_is_not_taken_for_nothing() {
+    check("a/");
+}
+
+#[test]
+fn code_that_adds_a_gradle_dependency_is_disclosed() {
+    check("b/");
+}
+
+#[test]
+fn a_plugin_is_read_or_disclosed_however_it_is_applied() {
+    check("c/");
+}
+
+#[test]
+fn msbuild_imports_and_items_are_read_or_disclosed() {
+    check("d/");
+}
+
+#[test]
+fn a_pom_is_read_with_its_extensions_and_processors() {
+    check("e/");
+}
+
+#[test]
+fn a_dynamic_pyproject_needs_a_file_that_declares() {
+    check("g/");
+}
+
+#[test]
+fn a_workspace_member_that_is_not_in_the_tree_is_disclosed() {
+    check("m/");
+}
+
+#[test]
+fn a_package_under_another_name_is_read_or_disclosed() {
+    check("n/");
+}
+
+#[test]
+fn a_workspace_member_that_is_a_link_is_disclosed() {
+    check("k/");
+}
+
+/// Declarations with a row and no build fact.
+const FACTS: &[(&str, &str, Files, Want)] = &[
+    gradle!(
+        "f/subprojects",
+        Row,
+        "subprojects {\n    apply plugin: 'java'\n    dependencies {\n        implementation 'org.ex:left:1.0'\n    }\n}\n",
+        ("svc/build.gradle", "\n")
+    ),
+    gradle!(
+        "f/configure",
+        Row,
+        "configure(subprojects) {\n    apply plugin: 'java'\n    dependencies {\n        implementation 'org.ex:left:1.0'\n    }\n}\n",
+        ("svc/build.gradle", "\n")
+    ),
+    gradle!(
+        "f/convention",
+        Row,
+        "plugins { id 'org.ex.java' }\n",
+        (
+            "buildSrc/src/main/groovy/org.ex.java.gradle",
+            "plugins { id 'java' }\ndependencies {\n    implementation 'org.ex:left:1.0'\n}\n"
+        )
+    ),
+    gradle!(
+        "f/add",
+        Row,
+        "plugins { id 'java' }\ndependencies {\n    add('implementation', 'org.ex:left:1.0')\n}\n"
+    ),
+    gradle!(
+        "f/platform",
+        Row,
+        "plugins { id 'java' }\ndependencies {\n    implementation platform('org.ex:left:1.0')\n}\n"
+    ),
+    gradle!(
+        "f/several",
+        Row,
+        "plugins { id 'java' }\ndependencies {\n    implementation 'org.ex:right:1.0', 'org.ex:left:1.0'\n}\n"
+    ),
+    (
+        "f/kotlin-string",
+        LEFT,
+        &[
+            ("settings.gradle.kts", "rootProject.name = \"app\"\n"),
+            (
+                "build.gradle.kts",
+                "plugins { java }\ndependencies {\n    \"implementation\"(\"org.ex:left:1.0\")\n}\n",
+            ),
+        ],
+        Row,
+    ),
+    pom!(
+        "f/plugin-dependency",
+        LEFT,
+        Row,
+        "<build><plugins><plugin><artifactId>maven-antrun-plugin</artifactId><version>3.1.0</version><dependencies><dependency><groupId>org.ex</groupId><artifactId>left</artifactId><version>1.0</version></dependency></dependencies></plugin></plugins></build>"
+    ),
+    pom!(
+        "f/report-plugin",
+        LEFT,
+        Row,
+        "<reporting><plugins><plugin><groupId>org.ex</groupId><artifactId>left</artifactId><version>1.0</version></plugin></plugins></reporting>"
+    ),
+];
+
+/// What `lf_deps_dependents` lists and the build facts do not have is said,
+/// for the coordinate and for the whole repository; where every declaration
+/// has its fact, the answer is complete.
+#[test]
+fn build_facts_say_which_declarations_have_no_fact() {
+    let f = fixture();
+    let mut wrong = Vec::new();
+    for (repo, c, ..) in FACTS {
+        let core = core_on(f, &f.graph, &[repo], Arm::Deps);
+        let a = ask(&core, "lf_deps_dependents", json!({"coordinate": c}));
+        assert!(rows(&a) > 0, "{a}");
+        for args in [
+            json!({"repo": repo}),
+            json!({"repo": repo, "coordinate": c}),
+        ] {
+            let a = ask(&core, "lf_deps_build_facts", args.clone());
+            let found = a["ok"]["results"]["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["coordinate"] == json!(c));
+            let said = hint(&a, "build_fact_missing").is_some();
+            if found == said || a["ok"]["complete"] == json!(said) {
+                wrong.push(format!("{args}: {:?}", reasons(&a)));
+            }
+        }
+        // Another coordinate has no such gap.
+        let other = json!({"repo": repo, "coordinate": "npm:left"});
+        assert!(
+            hint(
+                &ask(&core, "lf_deps_build_facts", other),
+                "build_fact_missing"
+            )
+            .is_none()
+        );
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// A fact is one of the module that declares: another module's for the same
+/// package does not stand for it. And a question about one module, by its
+/// folder or its file, names the files of that module.
+#[test]
+fn a_missing_fact_is_said_for_its_own_module() {
+    let dir = fixture_dir();
+    let read = "plugins { id 'java' }\ndependencies {\n    implementation 'org.ex:left:1.0'\n}\n";
+    let added =
+        "plugins { id 'java' }\ndependencies {\n    add('implementation', 'org.ex:left:1.0')\n}\n";
+    let settings = "rootProject.name = 'app'\ninclude 'a', 'b', 'c'\n";
+    let b = build(
+        &dir,
+        vec![repo(
+            &dir,
+            "s/app",
+            &[
+                ("settings.gradle", settings),
+                ("a/build.gradle", read),
+                ("b/build.gradle", added),
+                ("c/build.gradle", added),
+            ],
+        )],
+    );
+    let core = core_on(&b, &b.graph, &["s/app"], Arm::Deps);
+    let named = |module: Option<&str>, c: Option<&str>| -> Vec<char> {
+        let mut args = json!({"repo": "s/app"});
+        if let Some(m) = module {
+            args["module"] = json!(m);
+        }
+        if let Some(c) = c {
+            args["coordinate"] = json!(c);
+        }
+        let h = hint(
+            &ask(&core, "lf_deps_build_facts", args),
+            "build_fact_missing",
+        );
+        let h = h.unwrap_or_default();
+        ['a', 'b', 'c']
+            .into_iter()
+            .filter(|m| h.contains(&format!("s/app@main:{m}/build.gradle")))
+            .collect()
+    };
+    for c in [None, Some(LEFT)] {
+        assert_eq!(named(None, c), ['b', 'c']);
+        assert_eq!(named(Some("a"), c), []);
+        assert_eq!(named(Some("b"), c), ['b']);
+        assert_eq!(named(Some("b/"), c), ['b']);
+        assert_eq!(named(Some("b/build.gradle"), c), ['b']);
+        assert_eq!(named(Some("a/build.gradle"), c), []);
+    }
+}
+
+/// A missing fact is one of the package that is asked for, declared by the
+/// module, and of a test's module only when these are asked for.
+#[test]
+fn a_missing_fact_is_said_for_what_is_asked() {
+    let dir = fixture_dir();
+    let adds = |c: &str| {
+        format!(
+            "plugins {{ id 'java' }}\ndependencies {{\n    add('implementation', '{c}:1.0')\n}}\n"
+        )
+    };
+    let (left, right) = (adds("org.ex:left"), adds("org.ex:right"));
+    let settings = "rootProject.name = 'app'\ninclude 'a', 'b', 'tests:c'\n";
+    let bom = "<project><groupId>org.ex</groupId><artifactId>b</artifactId><version>1</version><dependencyManagement><dependencies><dependency><groupId>org.ex</groupId><artifactId>bom</artifactId><version>1</version><type>pom</type><scope>import</scope></dependency></dependencies></dependencyManagement></project>";
+    let b = build(
+        &dir,
+        vec![
+            repo(
+                &dir,
+                "s/app",
+                &[
+                    ("settings.gradle", settings),
+                    ("a/build.gradle", &left),
+                    // What was locked is no declaration.
+                    (
+                        "a/gradle.lockfile",
+                        "org.ex:left:1.0=compileClasspath\nempty=\n",
+                    ),
+                    ("b/build.gradle", &right),
+                    ("tests/c/build.gradle", &left),
+                ],
+            ),
+            repo_with(&dir, "s/bom", bom),
+        ],
+    );
+    let core = core_on(&b, &b.graph, &["s/*"], Arm::Deps);
+    let named = |repo: &str, c: Option<&str>, wide: bool| -> Vec<String> {
+        let mut args = json!({"repo": repo, "include_nonprimary": wide});
+        if let Some(c) = c {
+            args["coordinate"] = json!(c);
+        }
+        let a = ask(&core, "lf_deps_build_facts", args);
+        let h = hint(&a, "build_fact_missing").unwrap_or_default();
+        let files = h.rsplit_once(": ").map_or("", |h| h.1).split(", ");
+        files
+            .map(str::to_string)
+            .filter(|f| !f.is_empty())
+            .collect()
+    };
+    let (a, b, c) = (
+        "s/app@main:a/build.gradle",
+        "s/app@main:b/build.gradle",
+        "s/app@main:tests/c/build.gradle",
+    );
+    assert_eq!(named("s/app", None, false), [a, b]);
+    assert_eq!(named("s/app", None, true), [a, b, c]);
+    assert_eq!(named("s/app", Some(LEFT), false), [a]);
+    assert_eq!(named("s/app", Some(LEFT), true), [a, c]);
+    // An imported BOM is on no classpath, and is looked up by its name.
+    assert!(named("s/bom", None, false).is_empty());
+    let bom = Some("maven:org.ex:bom");
+    assert_eq!(named("s/bom", bom, false), ["s/bom@main:pom.xml"]);
+}
+
+/// What the build of a parent runs with is the parent's: a module that
+/// inherits from it does not list it as its own.
+#[test]
+fn a_build_extension_of_the_parent_is_not_listed_for_its_modules() {
+    let dir = fixture_dir();
+    let root = "<project><groupId>org.ex</groupId><artifactId>up</artifactId><version>1</version><packaging>pom</packaging><modules><module>a</module></modules><build><extensions><extension><groupId>org.ex</groupId><artifactId>left</artifactId><version>1.0</version></extension></extensions></build></project>";
+    let child = "<project><parent><groupId>org.ex</groupId><artifactId>up</artifactId><version>1</version></parent><artifactId>a</artifactId></project>";
+    let files = [("pom.xml", root), ("a/pom.xml", child)];
+    let b = build(&dir, vec![repo(&dir, "t/pom", &files)]);
+    let core = core_on(&b, &b.graph, &["t/pom"], Arm::Deps);
+    let args = json!({"repo": "t/pom", "coordinate": LEFT, "include_nonprimary": true});
+    let a = ask(&core, "lf_deps_build_facts", args);
+    let rows = a["ok"]["results"]["results"].as_array().unwrap();
+    let of: Vec<&str> = rows.iter().filter_map(|r| r["module"].as_str()).collect();
+    assert_eq!(of, ["pom.xml"], "{a}");
+}
+
+/// A lockfile lists what the build used when it was written. Code that may
+/// add a dependency makes the answer about indirect packages incomplete all
+/// the same.
+#[test]
+fn a_lockfile_does_not_settle_what_code_adds() {
+    let dir = fixture_dir();
+    let locked = "plugins { id 'java' }\ndependencyLocking { lockAllConfigurations() }\ndependencies {\n    implementation 'org.ex:left:1.0'\n}\n";
+    let adds = format!("{locked}project.dependencies.add('implementation', name)\n");
+    let lock = "org.ex:left:1.0=compileClasspath,runtimeClasspath\nempty=\n";
+    let make = |id: &str, script: &str| {
+        let files = [
+            SETTINGS,
+            ("build.gradle", script),
+            ("gradle.lockfile", lock),
+        ];
+        repo(&dir, id, &files)
+    };
+    let b = build(&dir, vec![make("t/adds", &adds), make("t/plain", locked)]);
+    for (r, want) in [("t/plain", vec![]), ("t/adds", vec!["indirect_not_read"])] {
+        let core = core_on(&b, &b.graph, &[r], Arm::Deps);
+        let args = json!({"repo": r, "include_transitive": true});
+        assert_eq!(
+            reasons(&ask(&core, "lf_deps_dependencies", args)),
+            want,
+            "{r}"
+        );
+    }
+}
+
+/// Only a fact that the repository itself declares stands for a declaration:
+/// one from another repository or ref may be from one that the caller cannot
+/// see.
+#[test]
+fn a_fact_from_another_repository_does_not_stand_for_a_declaration() {
+    let f = fixture();
+    let dir = fixture_dir();
+    let moved = |to: &str| {
+        let graph = dir.join(to);
+        std::fs::copy(&f.graph, &graph).unwrap();
+        let conn = rusqlite::Connection::open(&graph).unwrap();
+        let sql = format!("UPDATE bf_fact SET {to} = 'z/hidden' WHERE decl_repo = 'k/healthy'");
+        assert!(conn.execute(&sql, []).unwrap() > 0);
+        graph
+    };
+    let (repo, rf) = (moved("decl_repo"), moved("decl_ref"));
+    for (graph, want) in [(&f.graph, false), (&repo, true), (&rf, true)] {
+        let core = core_on(f, graph, &["k/healthy"], Arm::Deps);
+        let a = ask(&core, "lf_deps_build_facts", json!({"repo": "k/healthy"}));
+        assert_eq!(hint(&a, "build_fact_missing").is_some(), want, "{a}");
+        assert!(
+            !hint(&a, "build_fact_missing")
+                .unwrap_or_default()
+                .contains("hidden")
+        );
+    }
+}
+
+/// `publisher_not_read` is about packages that read `external`: one whose
+/// publisher is known does not raise it.
+#[test]
+fn an_unread_publisher_matters_for_external_packages_only() {
+    let dir = fixture_dir();
+    let user = |dep: &str| format!(r#"{{"name": "user", "dependencies": {{"{dep}": "^1.0.0"}}}}"#);
+    let (inside, outside) = (user("inside"), user("outside"));
+    let b = build(
+        &dir,
+        vec![
+            repo(&dir, "y/broken", &[("package.json", "{\n")]),
+            repo(
+                &dir,
+                "y/pub",
+                &[("package.json", r#"{"name": "inside", "version": "1.0.0"}"#)],
+            ),
+            repo(&dir, "y/uses-inside", &[("package.json", &inside)]),
+            repo(&dir, "y/uses-outside", &[("package.json", &outside)]),
+            repo(&dir, "x/broken", &[("pyproject.toml", "[project\n")]),
+        ],
+    );
+    let uses = |rules: &[&str], r: &str| {
+        let core = core_on(&b, &b.graph, rules, Arm::Deps);
+        reasons(&ask(&core, "lf_deps_dependencies", json!({"repo": r})))
+    };
+    assert!(uses(&["y/*"], "y/uses-inside").is_empty());
+    assert_eq!(uses(&["y/*"], "y/uses-outside"), ["publisher_not_read"]);
+    let frozen = core_on(&b, &b.graph, &["y/*"], Arm::Deps1);
+    let args = json!({"repo": "y/uses-outside"});
+    let a = ask(&frozen, "lf_deps_dependencies", args);
+    assert!(reasons(&a).is_empty(), "{a}");
+    // Another ecosystem has none of its packages.
+    assert!(uses(&["x/*", "y/uses-outside"], "y/uses-outside").is_empty());
+    // A file that the answer names already is not named twice.
+    let own = build(
+        &fixture_dir(),
+        vec![repo(
+            &dir,
+            "y/both",
+            &[("package.json", &outside), ("more/package.json", "{\n")],
+        )],
+    );
+    let core = core_on(&own, &own.graph, &["y/both"], Arm::Deps);
+    let a = ask(&core, "lf_deps_dependencies", json!({"repo": "y/both"}));
+    assert_eq!(reasons(&a), ["manifest_not_read"], "{a}");
+}
+
+/// A submodule names its repository itself: no manifest publishes it.
+#[test]
+fn a_submodule_has_no_publisher_to_look_for() {
+    let dir = fixture_dir();
+    let healthy = "[submodule \"x\"]\n\tpath = x\n\turl = https://h.invalid/o/x.git\n";
+    let b = build(
+        &dir,
+        vec![
+            repo(&dir, "y/sub", &[(".gitmodules", healthy), ("x", SUBMODULE)]),
+            repo(&dir, "y/broken", &[(".gitmodules", "[submodule \"x\n")]),
+        ],
+    );
+    let core = core_on(&b, &b.graph, &["y/*"], Arm::Deps);
+    let a = ask(&core, "lf_deps_dependencies", json!({"repo": "y/sub"}));
+    let row = &a["ok"]["results"]["results"][0];
+    assert_eq!(row["resolution"]["kind"], json!("external"), "{a}");
+    assert!(reasons(&a).is_empty(), "{a}");
+    // Nor has it a build fact that could be missing.
+    let a = ask(&core, "lf_deps_build_facts", json!({"repo": "y/sub"}));
+    assert!(reasons(&a).is_empty(), "{a}");
+    let a = ask(&core, "lf_deps_dependencies", json!({"repo": "y/broken"}));
+    assert_eq!(reasons(&a), ["manifest_not_read"], "{a}");
+}
+
+/// Manifests of tests and examples count when the call asks for these, those
+/// of the repository and those of the others that may depend on it.
+#[test]
+fn manifests_of_tests_count_when_they_are_asked_for() {
+    let dir = fixture_dir();
+    let lib = r#"{"name": "lib", "version": "1.0.0"}"#;
+    let other = r#"{"name": "other", "version": "1.0.0"}"#;
+    let b = build(
+        &dir,
+        vec![
+            repo(&dir, "y/lib", &[("package.json", lib)]),
+            repo(
+                &dir,
+                "y/tests",
+                &[("package.json", other), ("tests/a/package.json", "{\n")],
+            ),
+            repo(
+                &dir,
+                "x/tests",
+                &[
+                    ("package.json", other),
+                    ("tests/a/pyproject.toml", "[project\n"),
+                ],
+            ),
+        ],
+    );
+    let said = |rules: &[&str], tool: &str, repo: &str, wide: bool| {
+        let core = core_on(&b, &b.graph, rules, Arm::Deps);
+        reasons(&ask(
+            &core,
+            tool,
+            json!({"repo": repo, "include_nonprimary": wide}),
+        ))
+    };
+    for (rules, tool, repo) in [
+        (&["y/tests"][..], "lf_deps_dependencies", "y/tests"),
+        // It publishes no Python package, so only its own files count here.
+        (&["x/tests"], "lf_deps_publishes", "x/tests"),
+        (&["y/*"], "lf_deps_publishes", "y/lib"),
+    ] {
+        assert!(said(rules, tool, repo, false).is_empty(), "{tool} {repo}");
+        let wide = said(rules, tool, repo, true);
+        assert_eq!(wide, ["manifest_not_read"], "{tool} {repo}");
+    }
+    assert!(said(&["y/*"], "lf_deps_dependencies", "y/lib", true).is_empty());
+}
+
+/// What a repository publishes does not rest on the names of others, nor on
+/// what a module that publishes nothing inherits.
+#[test]
+fn what_is_published_rests_on_its_own_files() {
+    let dir = fixture_dir();
+    let named = "[project]\nname = \"named\"\nversion = \"1\"\n";
+    let setup = "from setuptools import setup\nsetup(name=NAME)\n";
+    let orphan = "<project><parent><groupId>org.up</groupId><artifactId>up</artifactId><version>1</version><relativePath/></parent><artifactId>app</artifactId><properties><maven.deploy.skip>true</maven.deploy.skip></properties></project>";
+    let b = build(
+        &dir,
+        vec![
+            repo(&dir, "x/named", &[("pyproject.toml", named)]),
+            repo(&dir, "x/computed", &[("setup.py", setup)]),
+            repo(
+                &dir,
+                "x/orphan",
+                &[("pyproject.toml", named), ("pom.xml", orphan)],
+            ),
+        ],
+    );
+    let core = core_on(&b, &b.graph, &["x/*"], Arm::Deps);
+    for r in ["x/named", "x/orphan"] {
+        let a = ask(&core, "lf_deps_publishes", json!({"repo": r}));
+        assert_eq!(a["ok"]["results"]["total"], json!(1), "{a}");
+        assert!(reasons(&a).is_empty(), "{a}");
+    }
+}
+
+/// A path is repository content: a control character in it is written out.
+#[test]
+fn a_path_keeps_to_its_line() {
+    let dir = fixture_dir();
+    let script = "apply from: more\n";
+    let b = build(
+        &dir,
+        vec![repo(
+            &dir,
+            "y/odd",
+            &[("a\u{1b}[2J\nb/build.gradle", script)],
+        )],
+    );
+    let core = core_on(&b, &b.graph, &["y/odd"], Arm::Deps);
+    let a = ask(&core, "lf_deps_dependencies", json!({"repo": "y/odd"}));
+    let h = hint(&a, "computed_dependency").unwrap();
+    assert!(
+        h.ends_with(r": y/odd@main:a\u{1b}[2J\nb/build.gradle"),
+        "{h}"
+    );
+    assert!(!h.contains(char::is_control), "{h}");
+}
+
+/// A chain of parents is followed up to a length; a longer one counts as one
+/// that hands something down.
+#[test]
+fn a_long_chain_of_parents_is_disclosed() {
+    let dir = fixture_dir();
+    let up = |n: usize| -> Vec<(String, String)> {
+        (0..n)
+            .map(|i| {
+                let parent = match i + 1 == n {
+                    true => "<groupId>org.up</groupId><version>1</version>".to_string(),
+                    false => format!(
+                        "<parent><groupId>org.up</groupId><artifactId>m{}</artifactId><version>1</version><relativePath>../m{}</relativePath></parent>",
+                        i + 1, i + 1
+                    ),
+                };
+                (
+                    format!("m{i}/pom.xml"),
+                    format!("<project>{parent}<artifactId>m{i}</artifactId><packaging>pom</packaging></project>"),
+                )
+            })
+            .collect()
+    };
+    let child = "<project><parent><groupId>org.up</groupId><artifactId>m0</artifactId><version>1</version><relativePath/></parent><artifactId>app</artifactId></project>";
+    for (n, want) in [(10, &[][..]), (70, &["inherited_not_listed"])] {
+        let files = up(n);
+        let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (&**p, &**t)).collect();
+        let id = format!("z/up{n}");
+        let sub = dir.join(n.to_string());
+        std::fs::create_dir_all(&sub).unwrap();
+        let b = build(
+            &sub,
+            vec![repo_with(&sub, "w/app", child), repo(&sub, &id, &files)],
+        );
+        let core = core_on(&b, &b.graph, &["*/*"], Arm::Deps);
+        let a = ask(&core, "lf_deps_dependencies", json!({"repo": "w/app"}));
+        assert_eq!(reasons(&a), want, "{n}: {a}");
+    }
+}
+
+/// A name only the build knows hides who publishes a package.
+#[test]
+fn a_computed_project_name_is_disclosed_where_a_publisher_is_asked_for() {
+    let dir = fixture_dir();
+    let setup =
+        "from setuptools import setup\nNAME = 'left'\nsetup(name=NAME, install_requires=[])\n";
+    let user = "[project]\nname = \"user\"\nversion = \"1\"\ndependencies = [\"left>=1\"]\n";
+    let b = build(
+        &dir,
+        vec![
+            repo(&dir, "x/named", &[("setup.py", setup)]),
+            repo(&dir, "x/user", &[("pyproject.toml", user)]),
+            repo(&dir, "y/broken", &[("package.json", "{\n")]),
+            repo(
+                &dir,
+                "y/user",
+                &[(
+                    "package.json",
+                    r#"{"name": "user", "dependencies": {"left": "^1.0.0"}}"#,
+                )],
+            ),
+            repo(&dir, "y/alone", &[("package.json", r#"{"name": "alone"}"#)]),
+        ],
+    );
+    let all = core_on(&b, &b.graph, &["x/*", "y/*"], Arm::Deps);
+    let publishes = |r: &str| ask(&all, "lf_deps_publishes", json!({"repo": r}));
+    assert_eq!(reasons(&publishes("x/named")), ["computed_name"]);
+    let resolve = |core: &Core, c: &str| ask(core, "lf_deps_resolve", json!({"coordinate": c}));
+    assert_eq!(reasons(&resolve(&all, "pypi:left")), ["computed_name"]);
+    // An edge that reads `external` may lead to such a project, or to one
+    // whose manifest is broken.
+    let uses = |core: &Core, r: &str| ask(core, "lf_deps_dependencies", json!({"repo": r}));
+    for (r, file) in [
+        ("x/user", "x/named@main:setup.py"),
+        ("y/user", "y/broken@main:package.json"),
+    ] {
+        let a = uses(&all, r);
+        assert_eq!(reasons(&a), ["publisher_not_read"], "{a}");
+        assert!(
+            hint(&a, "publisher_not_read").unwrap().ends_with(file),
+            "{a}"
+        );
+        // Hidden is absent.
+        let one = core_on(&b, &b.graph, &[r], Arm::Deps);
+        assert!(reasons(&uses(&one, r)).is_empty());
+    }
+    let one = core_on(&b, &b.graph, &["x/user"], Arm::Deps);
+    assert!(reasons(&resolve(&one, "pypi:left")).is_empty());
+    // No edge to look up, nothing to say.
+    assert!(reasons(&uses(&all, "y/alone")).is_empty());
+}
+
+/// Projects whose published name is computed, in every ecosystem that can
+/// have one: the file, a package that the project may publish, and one that
+/// it does not.
+const COMPUTED_NAMES: &[(&str, &str, Files, &str, &str)] = &[
+    (
+        "q/net-id",
+        "App.csproj",
+        &[(
+            "App.csproj",
+            "<Project><PropertyGroup><PackageId>Org.$(X).Lib</PackageId></PropertyGroup></Project>",
+        )],
+        "nuget:org.left.lib",
+        "nuget:org.left",
+    ),
+    (
+        "q/net-assembly",
+        "App.csproj",
+        &[(
+            "App.csproj",
+            "<Project><PropertyGroup><AssemblyName>$(X)</AssemblyName></PropertyGroup></Project>",
+        )],
+        "nuget:left",
+        "maven:org.ex:left",
+    ),
+    (
+        "q/net-same-as-assembly",
+        "App.csproj",
+        &[(
+            "App.csproj",
+            "<Project><PropertyGroup><PackageId>$(AssemblyName)</PackageId><AssemblyName>Org.$(X).Lib</AssemblyName></PropertyGroup></Project>",
+        )],
+        "nuget:org.left.lib",
+        "nuget:left",
+    ),
+    (
+        "q/net-condition",
+        "App.csproj",
+        &[(
+            "App.csproj",
+            "<Project><PropertyGroup><PackageId>A</PackageId><PackageId Condition=\"'$(Y)' == '1'\">Left</PackageId></PropertyGroup></Project>",
+        )],
+        "nuget:left",
+        "npm:left",
+    ),
+    (
+        "q/net-tests",
+        "App.Tests.csproj",
+        &[(
+            "App.Tests.csproj",
+            "<Project><PropertyGroup><PackageId>Org.$(X)</PackageId></PropertyGroup></Project>",
+        )],
+        "nuget:org.left",
+        "nuget:left",
+    ),
+    (
+        "q/pom-artifact",
+        "pom.xml",
+        &[(
+            "pom.xml",
+            "<project><groupId>org.ex</groupId><artifactId>lib-${x}</artifactId><version>1</version></project>",
+        )],
+        "maven:org.ex:lib-left",
+        "maven:org.ex:left",
+    ),
+    (
+        "q/pom-group",
+        "pom.xml",
+        &[(
+            "pom.xml",
+            "<project><groupId>${x}</groupId><artifactId>left</artifactId><version>1</version></project>",
+        )],
+        "maven:org.ex:left",
+        "maven:org.ex:right",
+    ),
+    (
+        "q/gradle-group",
+        "build.gradle",
+        &[
+            ("settings.gradle", "rootProject.name = 'left'\n"),
+            ("build.gradle", "plugins { id 'java' }\ngroup = named()\n"),
+        ],
+        "maven:org.ex:left",
+        "maven:org.ex:right",
+    ),
+    (
+        "q/gradle-fallback",
+        "svc/build.gradle",
+        &[
+            (
+                "settings.gradle",
+                "rootProject.name = 'app'\ninclude 'svc'\n",
+            ),
+            ("build.gradle", "group = 'org.ex'\n"),
+            (
+                "svc/build.gradle",
+                "plugins { id 'java' }\ngroup = named()\n",
+            ),
+        ],
+        "maven:org.other:svc",
+        "maven:org.other:app",
+    ),
+    (
+        "q/gradle-artifact",
+        "build.gradle",
+        &[
+            SETTINGS,
+            (
+                "build.gradle",
+                "plugins { id 'java' }\ngroup = 'org.ex'\narchivesBaseName = named()\n",
+            ),
+        ],
+        "maven:org.ex:left",
+        "maven:org.other:left",
+    ),
+    (
+        "q/gradle-other-name",
+        "build.gradle",
+        &[
+            SETTINGS,
+            (
+                "build.gradle",
+                "plugins { id 'java' }\ngroup = named()\narchivesBaseName = 'left'\n",
+            ),
+        ],
+        "maven:org.ex:left",
+        "maven:org.ex:app",
+    ),
+    (
+        "q/python",
+        "setup.py",
+        &[(
+            "setup.py",
+            "from setuptools import setup\nsetup(name=NAME)\n",
+        )],
+        "pypi:left",
+        "npm:left",
+    ),
+];
+
+/// Who asks for a package that a project with a computed name may publish is
+/// told of that project; who asks for one that it does not publish is not.
+#[test]
+fn a_computed_name_matters_where_it_may_be_the_one_asked_for() {
+    let dir = fixture_dir();
+    let made = COMPUTED_NAMES.iter();
+    let made = made.map(|(id, _, files, ..)| repo(&dir, id, files));
+    let b = build(&dir, made.collect());
+    let mut wrong = Vec::new();
+    for (id, file, _, may, not) in COMPUTED_NAMES {
+        let core = core_on(&b, &b.graph, &[id], Arm::Deps);
+        let resolve = |c: &str| ask(&core, "lf_deps_resolve", json!({"coordinate": c}));
+        let publishes = ask(&core, "lf_deps_publishes", json!({"repo": id}));
+        for a in [resolve(may), publishes] {
+            let named = hint(&a, "computed_name")
+                .is_some_and(|h| h.ends_with(&format!(": {id}@main:{file}")));
+            if reasons(&a) != ["computed_name"] || !named {
+                wrong.push(format!("{id} {may}: {:?}", reasons(&a)));
+            }
+        }
+        let r = reasons(&resolve(not));
+        if !r.is_empty() {
+            wrong.push(format!("{id} {not}: {r:?}"));
+        }
+        // The name says nothing of what the project uses.
+        if id.starts_with("q/net") {
+            let args = json!({"repo": id, "include_transitive": true});
+            let r = reasons(&ask(&core, "lf_deps_dependencies", args));
+            if !r.is_empty() {
+                wrong.push(format!("{id} uses: {r:?}"));
+            }
+        }
+        let frozen = core_on(&b, &b.graph, &[id], Arm::Deps1);
+        let a = ask(&frozen, "lf_deps_resolve", json!({"coordinate": may}));
+        assert!(!a.to_string().contains("computed_name"), "{a}");
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// A project that gives no group is listed as one that publishes nothing.
+/// It still may be the one that is asked for by its name.
+#[test]
+fn a_project_without_a_group_may_be_the_one_asked_for() {
+    let dir = fixture_dir();
+    let files = [
+        ("settings.gradle", "rootProject.name = 'left'\n"),
+        ("build.gradle", JAVA),
+    ];
+    let b = build(&dir, vec![repo(&dir, "q/groupless", &files)]);
+    let core = core_on(&b, &b.graph, &["q/groupless"], Arm::Deps);
+    let resolve = |c: &str| reasons(&ask(&core, "lf_deps_resolve", json!({"coordinate": c})));
+    assert_eq!(resolve(LEFT), ["computed_name"]);
+    assert!(resolve("maven:org.ex:right").is_empty());
+    let a = ask(&core, "lf_deps_publishes", json!({"repo": "q/groupless"}));
+    assert!(reasons(&a).is_empty(), "{a}");
+    let listed = a["ok"]["results"]["non_publishing"].to_string();
+    assert!(listed.contains("no static group"), "{a}");
+}
+
+/// A package that reads `external` may come from a project with a computed
+/// name, when that can be its name. A caller who cannot see the project gets
+/// the same bytes as over a graph without it.
+#[test]
+fn a_hidden_computed_name_changes_no_byte() {
+    let dir = fixture_dir();
+    let user = "<Project><ItemGroup><PackageReference Include=\"Org.Left.Lib\" Version=\"1.0.0\" /></ItemGroup></Project>";
+    let other = "<Project><ItemGroup><PackageReference Include=\"Other\" Version=\"1.0.0\" /></ItemGroup></Project>";
+    let pom = "<project><groupId>org.u</groupId><artifactId>u</artifactId><version>1</version><dependencies><dependency><groupId>org.ex</groupId><artifactId>left</artifactId><version>1</version></dependency><dependency><groupId>org.ex</groupId><artifactId>lib-left</artifactId><version>1</version></dependency></dependencies></project>";
+    let users = |dir: &Path| {
+        vec![
+            repo(dir, "u/net", &[("U.csproj", user)]),
+            repo(dir, "u/other", &[("U.csproj", other)]),
+            repo_with(dir, "u/pom", pom),
+        ]
+    };
+    let hidden = COMPUTED_NAMES
+        .iter()
+        .map(|(id, _, files, ..)| repo(&dir, id, files));
+    let with = build(&dir, users(&dir).into_iter().chain(hidden).collect());
+    let bare = fixture_dir();
+    let without = build(&bare, users(&bare));
+    let uses = |rules: &[&str], r: &str| {
+        let core = core_on(&with, &with.graph, rules, Arm::Deps);
+        ask(&core, "lf_deps_dependencies", json!({"repo": r}))
+    };
+    let a = uses(&["u/*", "q/net-id"], "u/net");
+    assert_eq!(reasons(&a), ["publisher_not_read"], "{a}");
+    let a = uses(&["u/*", "q/net-id"], "u/other");
+    assert!(reasons(&a).is_empty(), "{a}");
+    let a = uses(&["u/*", "q/pom-artifact", "q/pom-group"], "u/pom");
+    let h = hint(&a, "publisher_not_read").unwrap();
+    assert!(h.starts_with("2 manifest(s) (maven 2)"), "{h}");
+
+    let see = |b: &Built| core_on(b, &b.graph, &["u/*"], Arm::Full);
+    let (all, few) = (see(&with), see(&without));
+    let mut calls: Vec<(&str, Value)> = Vec::new();
+    for (id, _, _, may, not) in COMPUTED_NAMES {
+        calls.push(("lf_deps_publishes", json!({"repo": id})));
+        for c in [may, not] {
+            calls.push(("lf_deps_resolve", json!({"coordinate": c})));
+            calls.push(("lf_deps_dependents", json!({"coordinate": c})));
+        }
+    }
+    for r in ["u/net", "u/other", "u/pom"] {
+        calls.push(("lf_deps_publishes", json!({"repo": r})));
+        calls.push(("lf_deps_dependencies", json!({"repo": r})));
+    }
+    for (tool, args) in calls {
+        let [x, y] = [&all, &few].map(|core| {
+            let a = ask(core, tool, args.clone());
+            match a["ok"]["snapshot"].as_str() {
+                Some(token) => a.to_string().replace(token, "<snapshot>"),
+                None => a.to_string(),
+            }
+        });
+        assert_eq!(x, y, "{tool} {args}");
+        assert!(!x.contains("computed_name") && !x.contains("publisher_not_read"));
+    }
+}
+
+/// A copy of the graph as an earlier version of the parsers wrote it.
+fn older(f: &Built) -> PathBuf {
+    let old = fixture_dir().join("older.db");
+    std::fs::copy(&f.graph, &old).unwrap();
+    let conn = rusqlite::Connection::open(&old).unwrap();
+    let n = conn
+        .execute(
+            "UPDATE meta SET value = '5' WHERE key = 'bf_resolver_version'",
+            [],
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+    // It did not note a file that it could not read in full.
+    conn.execute(
+        "DELETE FROM diagnostic WHERE message LIKE 'not read in full%'",
+        [],
+    )
+    .unwrap();
+    old
+}
+
+/// A claim is not settled over a graph that may lack a declaration without
+/// saying so: neither "nothing declares it" nor "every version is".
+#[test]
+fn a_claim_over_an_older_graph_is_not_settled() {
+    let dir = fixture_dir();
+    let pom = |body: &str| {
+        format!(
+            "<project><groupId>org.ex</groupId><artifactId>app</artifactId><version>1</version>{body}</project>"
+        )
+    };
+    let modules = pom("<packaging>pom</packaging><modules><module>${m}</module></modules>");
+    let uses = pom(
+        "<dependencies><dependency><groupId>org.ex</groupId><artifactId>left</artifactId><version>1.0</version></dependency></dependencies>",
+    );
+    let b = build(
+        &dir,
+        vec![
+            repo(&dir, "v/modules", &[("pom.xml", modules.as_str())]),
+            repo(&dir, "v/uses", &[("pom.xml", uses.as_str())]),
+            repo(&dir, "v/plain", &[("pom.xml", pom("").as_str())]),
+        ],
+    );
+    let old = older(&b);
+    let ask_one = |graph: &Path, arm, repo: &str, kind: &str, subject: Value| {
+        let core = core_on(&b, graph, &[repo], arm);
+        let claim = json!({"kind": kind, "repo": repo, "subject": subject});
+        let a = ask(&core, "verify_claims", json!({"claims": [claim]}));
+        let r = &a["ok"]["results"][0];
+        let of = |k: &str| r[k].as_str().unwrap_or_else(|| panic!("{a}")).to_string();
+        (of("verdict"), of("reason_code"), of("reason"), a)
+    };
+    let left = "maven:org.ex:left";
+    let direct = json!({"coordinate": left, "via": "direct"});
+    let outside = json!({"coordinate": format!("{left}@[2.0,)"), "via": "direct"});
+    let published = json!({"coordinate": "maven:org.ex:other"});
+    let exposed = json!({"publication": "maven:org.ex:app", "dependency": left});
+    for (repo, kind, subject) in [
+        ("v/modules", "depends_on", &direct),
+        ("v/plain", "depends_on", &direct),
+        ("v/uses", "depends_on", &outside),
+        ("v/plain", "publishes", &published),
+        ("v/plain", "exposes", &exposed),
+    ] {
+        let (verdict, code, reason, a) = ask_one(&old, Arm::Full, repo, kind, subject.clone());
+        assert_eq!(
+            (verdict.as_str(), code.as_str()),
+            ("unverifiable", "model_incomplete"),
+            "{repo} {kind}: {a}"
+        );
+        assert!(reason.contains("rebuilt"), "{reason}");
+        assert_eq!(reasons(&a), ["dep_graph_outdated"], "{a}");
+        // The arms whose answers are frozen say what they said.
+        let (.., frozen) = ask_one(&old, Arm::Deps1Verify, repo, kind, subject.clone());
+        assert!(!frozen.to_string().contains("rebuilt"), "{frozen}");
+    }
+    // One row that settles the claim still does, and the answer says what
+    // it rests on.
+    let (verdict, .., a) = ask_one(&old, Arm::Full, "v/uses", "depends_on", direct.clone());
+    assert_eq!(verdict, "supported", "{a}");
+    assert_eq!(reasons(&a), ["dep_graph_outdated"], "{a}");
+    // A graph of this version settles what it can.
+    let (verdict, .., a) = ask_one(&b.graph, Arm::Full, "v/plain", "depends_on", direct.clone());
+    assert_eq!(verdict, "contradicted", "{a}");
+    assert!(reasons(&a).is_empty(), "{a}");
+    let (verdict, .., a) = ask_one(&b.graph, Arm::Full, "v/modules", "depends_on", direct);
+    assert_eq!(verdict, "unverifiable", "{a}");
+}
+
+/// The arms whose answers are frozen have none of these entries.
+#[test]
+fn frozen_arms_have_no_new_entry() {
+    const NEW: &[&str] = &[
+        "manifest_not_read",
+        "computed_dependency",
+        "parent_not_read",
+        "inherited_not_listed",
+        "computed_name",
+        "publisher_not_read",
+        "build_fact_missing",
+        "dep_graph_outdated",
+    ];
+    let f = fixture();
+    for (repo, c, ..) in CASES.iter().chain(FACTS) {
+        let core = core_on(f, &f.graph, &[repo], Arm::Deps1);
+        for (tool, args) in direct(repo, c) {
+            let a = ask(&core, tool, args).to_string();
+            for new in NEW {
+                assert!(!a.contains(new), "{repo} {tool}: {a}");
+            }
+        }
+    }
+}
+
+/// A direct row outside the range does not settle "no version is in it"
+/// while a file may declare one more: one that was not read, one with a
+/// computed name, and a parent that hands dependencies down or is not known.
+#[test]
+fn a_claim_on_a_version_waits_for_a_file_that_may_declare_another() {
+    const LEFT_1: &str = "<dependencies><dependency><groupId>org.ex</groupId><artifactId>left</artifactId><version>1.0</version></dependency></dependencies>";
+    const COMPUTED: &str = "<dependencies><dependency><groupId>org.ex</groupId><artifactId>left</artifactId><version>1.0</version></dependency><dependency><groupId>org.ex</groupId><artifactId>${undef}</artifactId><version>1.0</version></dependency></dependencies>";
+    let dir = fixture_dir();
+    let pom = |parent: &str, name: &str, body: &str| {
+        let parent = match parent {
+            "" => "<groupId>org.up</groupId><version>1</version>".to_string(),
+            p => format!(
+                "<parent><groupId>org.up</groupId><artifactId>{p}</artifactId><version>1</version><relativePath/></parent>"
+            ),
+        };
+        format!("<project>{parent}<artifactId>{name}</artifactId>{body}</project>")
+    };
+    let (whole, computed) = (pom("", "whole", LEFT_1), pom("", "computed", COMPUTED));
+    let (child, plain) = (pom("hands", "child", LEFT_1), pom("bare", "plain", LEFT_1));
+    let app = "<Project><ItemGroup><PackageReference Include=\"Left\" Version=\"1.0.0\" /></ItemGroup></Project>";
+    let b = build(
+        &dir,
+        vec![
+            repo_with(&dir, "v/whole", &whole),
+            repo_with(&dir, "v/computed", &computed),
+            repo_with(&dir, "v/child", &child),
+            repo_with(&dir, "v/plain", &plain),
+            repo_with(&dir, "z/hands", &pom("", "hands", LEFT_1)),
+            repo_with(&dir, "z/bare", &pom("", "bare", "")),
+            repo(
+                &dir,
+                "v/test",
+                &[("pom.xml", &whole), ("tests/a/pom.xml", "<project>\n")],
+            ),
+            repo(
+                &dir,
+                "v/npm",
+                &[("pom.xml", &whole), ("package.json", "{\n")],
+            ),
+            repo(
+                &dir,
+                "v/props",
+                &[
+                    ("App.csproj", app),
+                    ("Directory.Build.props", "<Project>\n"),
+                ],
+            ),
+        ],
+    );
+    let claim = |arm, rules: &[&str], repo: &str, c: &str| {
+        let core = core_on(&b, &b.graph, rules, arm);
+        let subject = json!({"coordinate": format!("{c}@[9.0,)"), "via": "direct"});
+        let claim = json!({"kind": "depends_on", "repo": repo, "subject": subject});
+        let a = ask(&core, "verify_claims", json!({"claims": [claim]}));
+        let r = &a["ok"]["results"][0];
+        let of = |k: &str| r[k].as_str().unwrap_or_else(|| panic!("{a}")).to_string();
+        (of("reason_code"), of("reason"), r["evidence"].to_string())
+    };
+    for (repo, more, c, file) in [
+        ("v/whole", None, LEFT, None),
+        // What another repository has does not matter.
+        ("v/whole", Some("v/computed"), LEFT, None),
+        ("v/computed", None, LEFT, Some("pom.xml")),
+        ("v/child", None, LEFT, Some("pom.xml")),
+        ("v/child", Some("z/hands"), LEFT, Some("pom.xml")),
+        ("v/plain", None, LEFT, Some("pom.xml")),
+        ("v/plain", Some("z/bare"), LEFT, None),
+        ("v/test", None, LEFT, Some("tests/a/pom.xml")),
+        // Nor what an npm package declares.
+        ("v/npm", None, LEFT, None),
+        ("v/props", None, NET, Some("Directory.Build.props")),
+    ] {
+        let rules: Vec<&str> = std::iter::once(repo).chain(more).collect();
+        let (code, why, evidence) = claim(Arm::Full, &rules, repo, c);
+        match file {
+            None => assert_eq!(code, "fact_outside", "{rules:?}: {why}"),
+            Some(file) => {
+                let at = format!("{repo}@main:{file}");
+                assert_eq!(code, "model_incomplete", "{rules:?}: {why}");
+                assert!(why.contains("may declare more"), "{rules:?}: {why}");
+                assert!(evidence.contains(&at), "{rules:?}: {evidence}");
+            }
+        }
+        let (code, ..) = claim(Arm::Deps1Verify, &rules, repo, c);
+        assert_eq!(code, "fact_outside", "{rules:?}");
+    }
+}
+
+/// A POM names a package by a property that nothing defines: the package can
+/// be the claimed one.
+#[test]
+fn a_claim_beside_an_undefined_name_is_not_contradicted() {
+    let dir = fixture_dir();
+    let pom = |artifact: &str| {
+        format!(
+            "<project><groupId>org.ex</groupId><artifactId>app</artifactId><version>1</version><dependencies><dependency><groupId>org.ex</groupId><artifactId>{artifact}</artifactId><version>1</version></dependency></dependencies></project>"
+        )
+    };
+    let b = build(
+        &dir,
+        vec![
+            repo_with(&dir, "v/undefined", &pom("${undef}")),
+            repo_with(&dir, "v/defined", &pom("right")),
+        ],
+    );
+    let verdict = |arm, repo: &str, rules: &[&str]| {
+        let core = core_on(&b, &b.graph, rules, arm);
+        let subject = json!({"coordinate": LEFT, "via": "direct"});
+        let claim = json!({"kind": "depends_on", "repo": repo, "subject": subject});
+        let a = ask(&core, "verify_claims", json!({"claims": [claim]}));
+        let r = &a["ok"]["results"][0];
+        (
+            r["verdict"].as_str().unwrap().to_string(),
+            r["reason"].as_str().unwrap().to_string(),
+        )
+    };
+    let (v, why) = verdict(Arm::Full, "v/undefined", &["v/undefined"]);
+    assert_eq!(v, "unverifiable", "{why}");
+    assert!(why.contains("v/undefined@main:pom.xml"), "{why}");
+    let (_, frozen) = verdict(Arm::Deps1Verify, "v/undefined", &["v/undefined"]);
+    assert!(!frozen.contains("may declare more"), "{frozen}");
+    // Another repository does not matter, seen or not.
+    for rules in [&["v/defined"][..], &["v/*"]] {
+        let (v, why) = verdict(Arm::Full, "v/defined", rules);
+        assert_eq!(v, "contradicted", "{why}");
+    }
+}
+
+/// What a POM inherits from a parent in another repository has a row there
+/// only, also when it is a parent of the parent that declares it. A parent
+/// that hands nothing down is nothing to disclose, and one above it that the
+/// caller cannot see counts as one that is nowhere.
+#[test]
+fn inherited_dependencies_are_disclosed() {
+    const HANDS: &str = "<dependencies><dependency><groupId>org.ex</groupId><artifactId>left</artifactId><version>1</version></dependency></dependencies>";
+    const TOOL: &str = "<build><plugins><plugin><groupId>org.ex</groupId><artifactId>tool</artifactId></plugin></plugins></build>";
+    let dir = fixture_dir();
+    let pom = |name: &str, parent: &str, body: &str| {
+        let parent = match parent {
+            "" => "<groupId>org.up</groupId><version>1</version>".to_string(),
+            p => format!(
+                "<parent><groupId>org.up</groupId><artifactId>{p}</artifactId><version>1</version><relativePath/></parent>"
+            ),
+        };
+        format!(
+            "<project>{parent}<artifactId>{name}</artifactId><packaging>pom</packaging>{body}</project>"
+        )
+    };
+    let b = build(
+        &dir,
+        vec![
+            repo_with(&dir, "w/child", &pom("child", "hands", "")),
+            repo_with(&dir, "w/grandchild", &pom("grandchild", "between", "")),
+            repo_with(&dir, "w/plain", &pom("plain", "bare", "")),
+            repo_with(&dir, "z/hands", &pom("hands", "", HANDS)),
+            repo_with(&dir, "z/between", &pom("between", "hands", "")),
+            repo_with(&dir, "z/bare", &pom("bare", "", TOOL)),
+        ],
+    );
+    let said = |rules: &[&str], repo: &str| {
+        let core = core_on(&b, &b.graph, rules, Arm::Deps);
+        let a = ask(&core, "lf_deps_dependencies", json!({"repo": repo}));
+        (reasons(&a), a)
+    };
+    let all = &["w/*", "z/*"][..];
+    for (repo, parent) in [
+        ("w/child", "org.up:hands:1"),
+        ("w/grandchild", "org.up:between:1"),
+    ] {
+        let (r, a) = said(all, repo);
+        assert_eq!(r, ["inherited_not_listed"], "{a}");
+        let h = hint(&a, "inherited_not_listed").unwrap();
+        assert!(
+            h.ends_with(&format!(": {repo}@main:pom.xml ({parent})")),
+            "{h}"
+        );
+        // Who sees no parent gets the answer of one that is nowhere.
+        let (r, a) = said(&[repo], repo);
+        assert_eq!(r, ["parent_not_read"], "{a}");
+    }
+    let (r, a) = said(all, "w/plain");
+    assert!(r.is_empty(), "{a}");
+    // Only the one between is seen: what is above it is not known.
+    let (r, a) = said(&["w/grandchild", "z/between"], "w/grandchild");
+    assert_eq!(r, ["parent_not_read"], "{a}");
+    assert!(!a.to_string().contains("hands"), "{a}");
+}
+
+/// Only the POM that names a parent elsewhere is told of it: not a module
+/// below it, whose parent is in the repository, nor one that imports a BOM.
+#[test]
+fn a_parent_elsewhere_is_said_of_the_pom_that_names_it() {
+    let dir = fixture_dir();
+    let root = "<project><parent><groupId>org.up</groupId><artifactId>up</artifactId><version>1</version><relativePath/></parent><artifactId>root</artifactId><packaging>pom</packaging><modules><module>a</module></modules></project>";
+    let child = "<project><parent><groupId>org.up</groupId><artifactId>root</artifactId><version>1</version></parent><artifactId>a</artifactId></project>";
+    let bom = "<project><groupId>org.ex</groupId><artifactId>b</artifactId><version>1</version><dependencyManagement><dependencies><dependency><groupId>org.ex</groupId><artifactId>bom</artifactId><version>1</version><type>pom</type><scope>import</scope></dependency></dependencies></dependencyManagement></project>";
+    let files = [("pom.xml", root), ("a/pom.xml", child), ("b/pom.xml", bom)];
+    let b = build(&dir, vec![repo(&dir, "w/tree", &files)]);
+    let core = core_on(&b, &b.graph, &["w/tree"], Arm::Deps);
+    let a = ask(&core, "lf_deps_dependencies", json!({"repo": "w/tree"}));
+    assert_eq!(reasons(&a), ["parent_not_read"], "{a}");
+    let h = hint(&a, "parent_not_read").unwrap();
+    assert!(h.starts_with("1 POM(s)"), "{h}");
+    assert!(h.ends_with(": w/tree@main:pom.xml (org.up:up:1)"), "{h}");
+}
+
+/// Parents that name each other are followed once.
+#[test]
+fn a_circle_of_parents_ends() {
+    let dir = fixture_dir();
+    let pom = |name: &str, parent: &str| {
+        format!(
+            "<project><parent><groupId>org.up</groupId><artifactId>{parent}</artifactId><version>1</version><relativePath/></parent><artifactId>{name}</artifactId><packaging>pom</packaging></project>"
+        )
+    };
+    let b = build(
+        &dir,
+        vec![
+            repo_with(&dir, "w/one", &pom("one", "two")),
+            repo_with(&dir, "w/two", &pom("two", "one")),
+        ],
+    );
+    let core = core_on(&b, &b.graph, &["w/*"], Arm::Deps);
+    let a = ask(&core, "lf_deps_dependencies", json!({"repo": "w/one"}));
+    assert!(reasons(&a).is_empty(), "{a}");
+}
+
+/// An answer about one module names the files that its build can read, and no
+/// file of another module: neither more nor less.
+#[test]
+fn a_named_module_is_told_of_no_other_module() {
+    type Asked = &'static [(&'static str, &'static [&'static str])];
+    const OPEN: &str = r#"{"dependencies": {"x": "catalog:"}}"#;
+    const READ: &str = "from setuptools import setup\nsetup(name='a', install_requires=read())\n";
+    const PROJECT: &str = "<Project><Import Project=\"$(X).props\" /></Project>";
+    const REPOS: &[(&str, Files, Asked)] = &[
+        (
+            "w/npm",
+            &[
+                ("a/package.json", OPEN),
+                ("b/package.json", "{}"),
+                ("b/c/package.json", OPEN),
+                ("o/pnpm-workspace.yaml", "packages: *all\n"),
+                ("o/d/package.json", "{}"),
+            ],
+            &[
+                ("a/package.json", &["a/package.json"]),
+                ("b/package.json", &[]),
+                ("b", &[]),
+                ("b/c/package.json", &["b/c/package.json"]),
+                ("o/d/package.json", &["o/pnpm-workspace.yaml"]),
+            ],
+        ),
+        (
+            "w/python",
+            &[
+                ("a/setup.py", READ),
+                (
+                    "b/setup.py",
+                    "from setuptools import setup\nsetup(name='b')\n",
+                ),
+                ("c/requirements.txt", "-r gone.txt\n"),
+            ],
+            &[
+                ("a/setup.py", &["a/setup.py", "c/requirements.txt"]),
+                ("b/setup.py", &["c/requirements.txt"]),
+            ],
+        ),
+        (
+            "w/net",
+            &[
+                ("n/A.csproj", PROJECT),
+                ("n/B.csproj", "<Project />"),
+                ("eng/Shared.props", PROJECT),
+                ("tests/x/Shared.props", PROJECT),
+                (
+                    "m/C.csproj",
+                    "<Project><Import Project=\"../eng/Shared.props\" /><Import Project=\"../tests/x/Shared.props\" /></Project>",
+                ),
+            ],
+            &[
+                ("n/A.csproj", &["n/A.csproj", "eng/Shared.props"]),
+                ("n/B.csproj", &["eng/Shared.props"]),
+                ("n", &["n/A.csproj", "eng/Shared.props"]),
+            ],
+        ),
+    ];
+    let dir = fixture_dir();
+    let made = REPOS.iter().map(|(id, files, _)| repo(&dir, id, files));
+    let b = build(&dir, made.collect());
+    for (id, files, asked) in REPOS {
+        let core = core_on(&b, &b.graph, &[id], Arm::Deps);
+        for (module, want) in *asked {
+            let args = json!({"repo": id, "module": module});
+            let a = ask(&core, "lf_deps_build_facts", args);
+            let h = hint(&a, "computed_dependency").unwrap_or_default();
+            let named: Vec<&str> = files
+                .iter()
+                .map(|(p, _)| *p)
+                .filter(|p| h.contains(&format!("@main:{p}")))
+                .collect();
+            assert_eq!(named, *want, "{module}: {a}");
+        }
+    }
+}
+
+/// The files with a missing fact are looked up for a ref the caller sees.
+#[test]
+fn a_missing_fact_of_a_hidden_ref_is_not_looked_up() {
+    use lanternfish_deps::facts::{indirect, manifests};
+    use lanternfish_deps::query::Visible;
+    let f = fixture();
+    let conn = rusqlite::Connection::open(&f.graph).unwrap();
+    let main = "refs/heads/main".to_string();
+    let found = |vis: &Visible| {
+        let q = indirect::Query::default();
+        let at = ("f/add", main.as_str());
+        manifests::without_fact(&conn, at, &q, None, vis).unwrap()
+    };
+    assert_eq!(found(&Visible::All).files.len(), 1);
+    let other = [("f/several".to_string(), main.clone())];
+    assert!(
+        found(&Visible::Refs(other.into_iter().collect()))
+            .files
+            .is_empty()
+    );
+}
+
+/// A name that is no package, and a project that the build does not have, hide
+/// no package. A computed one in a script that others apply is said of both.
+#[test]
+fn a_row_without_a_name_is_told_from_one_that_names_nothing() {
+    let dir = fixture_dir();
+    let java = "plugins { id 'java' }\ndependencies {\n    implementation ";
+    let malformed = format!("{java}'org.ex:le ft:1.0'\n}}\n");
+    let gone = format!("{java}project(':gone')\n}}\n");
+    let convention = format!("{java}\"org.ex:${{undef}}:1.0\"\n}}\n");
+    let script = "buildSrc/src/main/groovy/org.ex.java.gradle";
+    let b = build(
+        &dir,
+        vec![
+            repo(
+                &dir,
+                "k/malformed",
+                &[SETTINGS, ("build.gradle", &malformed)],
+            ),
+            repo(&dir, "k/gone", &[SETTINGS, ("build.gradle", &gone)]),
+            repo(
+                &dir,
+                "k/convention",
+                &[
+                    SETTINGS,
+                    ("build.gradle", "plugins { id 'org.ex.java' }\n"),
+                    (script, &convention),
+                ],
+            ),
+        ],
+    );
+    let ask_wide = |r: &str| {
+        let core = core_on(&b, &b.graph, &[r], Arm::Deps);
+        let args = json!({"repo": r, "include_nonprimary": true});
+        ask(&core, "lf_deps_dependencies", args)
+    };
+    for r in ["k/malformed", "k/gone"] {
+        let a = ask_wide(r);
+        assert!(hint(&a, "computed_dependency").is_none(), "{a}");
+    }
+    let h = hint(&ask_wide("k/convention"), "computed_dependency").unwrap();
+    assert!(h.contains("k/convention@main:build.gradle"), "{h}");
+    assert!(h.contains(&format!("k/convention@main:{script}")), "{h}");
+}
+
+/// The parent is named as the POM writes it, with what settles the answer;
+/// and nothing tells a parent that a hidden repository has from one that is
+/// nowhere.
+#[test]
+fn a_parent_that_is_not_read_is_named() {
+    let dir = fixture_dir();
+    let child = |repo: &str, version: &str| {
+        let pom = format!(
+            "<project><parent><groupId>org.up</groupId><artifactId>up</artifactId><version>{version}</version><relativePath/></parent><artifactId>app</artifactId></project>"
+        );
+        repo_with(&dir, repo, &pom)
+    };
+    let up = "<project><groupId>org.up</groupId><artifactId>up</artifactId><version>1.0</version><packaging>pom</packaging></project>";
+    let long = "9".repeat(5000);
+    let with = build(
+        &dir,
+        vec![
+            child("w/app", "1.0"),
+            child("w/computed", "${up}\n"),
+            child("w/long", &long),
+            repo_with(&dir, "z/up", up),
+        ],
+    );
+    let bare = fixture_dir();
+    let without = build(&bare, {
+        let pom = "<project><parent><groupId>org.up</groupId><artifactId>up</artifactId><version>1.0</version><relativePath/></parent><artifactId>app</artifactId></project>";
+        vec![repo_with(&bare, "w/app", pom)]
+    });
+    let parent = |b: &Built, rules: &[&str], r: &str| {
+        let core = core_on(b, &b.graph, rules, Arm::Deps);
+        ask(&core, "lf_deps_dependencies", json!({"repo": r}))
+    };
+    let a = parent(&with, &["w/app"], "w/app");
+    let h = hint(&a, "parent_not_read").unwrap();
+    assert!(h.ends_with(": w/app@main:pom.xml (org.up:up:1.0)"), "{h}");
+    assert!(
+        h.contains("add the repository that publishes the parent"),
+        "{h}"
+    );
+    let bare_hint = hint(&parent(&without, &["w/app"], "w/app"), "parent_not_read");
+    assert_eq!(Some(h), bare_hint);
+    let h = hint(
+        &parent(&with, &["w/computed"], "w/computed"),
+        "parent_not_read",
+    )
+    .unwrap();
+    assert!(h.ends_with("(org.up:up:${up})"), "{h}");
+    let h = hint(&parent(&with, &["w/long"], "w/long"), "parent_not_read").unwrap();
+    assert!(h.ends_with("9...)") && h.len() < 1000, "{h}");
+    // Who sees the parent has nothing to settle.
+    let a = parent(&with, &["w/app", "z/up"], "w/app");
+    assert!(hint(&a, "parent_not_read").is_none(), "{a}");
+}
+
+/// A repository whose one file is a POM.
+fn repo_with(dir: &Path, id: &str, pom: &str) -> RepoEntry {
+    repo(dir, id, &[("pom.xml", pom)])
+}
+
+/// Over every layout here: a caller gets the same bytes whether or not the
+/// graph and the index hold repositories the caller cannot see.
+#[test]
+fn a_hidden_repository_changes_no_byte() {
+    let f = fixture();
+    let shards = 8usize;
+    let cases: Vec<_> = CASES.iter().chain(FACTS).collect();
+    let part = cases.len().div_ceil(shards);
+    std::thread::scope(|s| {
+        for mine in cases.chunks(part) {
+            s.spawn(move || {
+                let dir = fixture_dir();
+                let made = mine.iter().map(|(id, _, files, _)| repo(&dir, id, files));
+                let alone = build(&dir, made.collect());
+                let seen: Vec<&str> = mine.iter().map(|(id, ..)| *id).collect();
+                let all = core_on(f, &f.graph, &seen, Arm::Full);
+                let few = core_on(&alone, &alone.graph, &seen, Arm::Full);
+                for (repo, c, ..) in mine {
+                    let claim = json!({"kind": "depends_on", "repo": repo, "subject": {"coordinate": c}});
+                    let more = [
+                        ("lf_deps_impact", json!({"repo": repo})),
+                        (
+                            "lf_deps_dependents",
+                            json!({"coordinate": c, "include_transitive": true, "include_nonprimary": true}),
+                        ),
+                        ("verify_claims", json!({"claims": [claim]})),
+                    ];
+                    for (tool, args) in direct(repo, c).into_iter().chain(more) {
+                        let [x, y] = [&all, &few].map(|core| {
+                            let a = ask(core, tool, args.clone());
+                            // The token of the snapshot names the build.
+                            let token = a["ok"]["snapshot"].as_str().unwrap();
+                            a.to_string().replace(token, "<snapshot>")
+                        });
+                        assert_eq!(x, y, "{repo} {tool}");
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// An older graph lacks notes that newer ones have, so no answer over it is
+/// complete.
+#[test]
+fn an_answer_over_an_older_graph_says_to_rebuild_it() {
+    let f = fixture();
+    let old = older(f);
+    let core = core_on(f, &old, &["k/healthy"], Arm::Deps);
+    for (tool, args) in direct("k/healthy", "npm:left")
+        .into_iter()
+        .chain([("lf_deps_impact", json!({"repo": "k/healthy"}))])
+    {
+        let a = ask(&core, tool, args.clone());
+        assert_eq!(reasons(&a), ["dep_graph_outdated"], "{tool}: {a}");
+        let new = core_on(f, &f.graph, &["k/healthy"], Arm::Deps);
+        assert!(reasons(&ask(&new, tool, args.clone())).is_empty(), "{tool}");
+        let frozen = core_on(f, &old, &["k/healthy"], Arm::Deps1);
+        assert!(!ask(&frozen, tool, args).to_string().contains("outdated"));
+    }
+}

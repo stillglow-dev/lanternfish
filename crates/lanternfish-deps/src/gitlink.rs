@@ -682,6 +682,7 @@ mod tests {
             files: &files,
             unread: &[],
             gitlinks,
+            symlinks: &[],
             superproject_url: base,
             limits: &Limits::DEFAULT,
         })

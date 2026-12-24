@@ -27,6 +27,7 @@ mod globs;
 pub mod gomod_cargo;
 pub mod js;
 pub mod jvm;
+mod members;
 pub mod model;
 mod nuget_published;
 pub mod parser;
@@ -37,6 +38,7 @@ pub mod resolve;
 pub mod stats;
 pub mod store;
 pub mod version;
+mod work;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -261,6 +263,7 @@ pub(crate) fn snapshot_from_files(snapshot: &SnapshotId, spec: &[(&str, &str)]) 
             files: &files,
             unread: &[],
             gitlinks: &[],
+            symlinks: &[],
             superproject_url: "https://example.test/x.git",
             limits: &limits,
         });
@@ -388,6 +391,7 @@ fn extract_fresh(
         mut locks,
     } = select_files(&entries, parsers, limits, &opts.never_index_content);
     let links = parser::gitlinks(&entries);
+    let symlinks = parser::symlinks(&entries);
 
     let mut per_parser: Vec<Vec<SourceFile>> = vec![Vec::new(); parsers.len()];
     let mut bytes_read = 0u64;
@@ -483,6 +487,7 @@ fn extract_fresh(
             files: &files,
             unread: &unread,
             gitlinks: &links,
+            symlinks: &symlinks,
             superproject_url: &repo.clone_url,
             limits,
         });
@@ -541,7 +546,7 @@ pub struct ExtractStats {
 
 /// Caches for extracting many refs of the same repos: a parser group's
 /// output is reused whenever the same repo hands it the same files (same
-/// paths, blobs and size classes) and the same gitlinks. Parsers read
+/// paths, blobs and size classes), the same gitlinks and the same symlinks. Parsers read
 /// several files together (Maven parents, Gradle catalogs, workspaces), so
 /// the unit of reuse is the group's whole input, not a single blob; within
 /// it each blob is read at most once.
@@ -567,6 +572,7 @@ fn group_key(
     files: &[&parser::Selected],
     unread: &[String],
     links: &[Gitlink],
+    symlinks: &[String],
 ) -> String {
     let mut k = format!("{repo}\0{group:?}");
     for f in files {
@@ -592,6 +598,11 @@ fn group_key(
         k.push_str(&l.path);
         k.push('\x01');
         k.push_str(&l.commit);
+    }
+    k.push_str("\0symlinks");
+    for l in symlinks {
+        k.push('\0');
+        k.push_str(l);
     }
     k
 }
@@ -648,6 +659,7 @@ fn extract_cached(
         facts::eco::extra_paths(&entries, limits, &opts.never_index_content);
     diagnostics.extend(excluded);
     let links = parser::gitlinks(&entries);
+    let symlinks = parser::symlinks(&entries);
     let size_of: HashMap<&str, u64> = entries
         .iter()
         .filter_map(|e| Some((e.path_str()?, e.size.unwrap_or(0))))
@@ -707,7 +719,14 @@ fn extract_cached(
         files_read.insert(parser.group(), files.len());
         cache.stats.naive_group_parses += 1;
         let unread = unread_of(parser.group(), &entries, files.iter().map(|f| &f.path[..]));
-        let key = group_key(&repo.repo_id, parser.group(), files, &unread, &links);
+        let key = group_key(
+            &repo.repo_id,
+            parser.group(),
+            files,
+            &unread,
+            &links,
+            &symlinks,
+        );
         let jvm = parser.group() == ParserGroup::Jvm;
         let fkey = jvm.then(|| {
             let mut k = key.clone();
@@ -817,6 +836,7 @@ fn extract_cached(
             files: &sources,
             unread: &unread,
             gitlinks: &links,
+            symlinks: &symlinks,
             superproject_url: &repo.clone_url,
             limits,
         });

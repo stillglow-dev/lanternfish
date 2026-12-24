@@ -4,7 +4,7 @@
 //! processing instructions and a DOCTYPE (skipped, internal subset
 //! included). Entities are never expanded beyond the five predefined ones
 //! and numeric character references, so there is no entity-expansion
-//! attack surface. Nesting is capped; nothing here panics on any input.
+//! attack surface; an element with any other one says so. Nesting is capped; nothing here panics on any input.
 
 /// One element: local name (namespace prefix dropped), 1-based line of its
 /// start tag, concatenated direct text, and child elements.
@@ -14,6 +14,9 @@ pub(crate) struct Element {
     pub line: u32,
     pub text: String,
     pub children: Vec<Element>,
+    /// Line of the first entity in the direct text that is not expanded. It
+    /// can stand for text or for child elements.
+    pub entity: Option<u32>,
 }
 
 impl Element {
@@ -114,44 +117,82 @@ fn local_name(qname: &str) -> &str {
     qname.rsplit(':').next().unwrap_or(qname)
 }
 
-/// Decode the predefined entities and numeric references in `raw`.
-/// Unknown entities are kept verbatim.
-fn decode_entities(raw: &str, out: &mut String) {
-    let mut rest = raw;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(rest.get(..amp).unwrap_or(""));
-        let after = rest.get(amp..).unwrap_or("");
-        let Some(semi) = after.find(';').filter(|&s| s <= 12) else {
-            out.push('&');
-            rest = after.get(1..).unwrap_or("");
-            continue;
-        };
-        let ent = after.get(1..semi).unwrap_or("");
-        let decoded = match ent {
-            "lt" => Some('<'),
-            "gt" => Some('>'),
-            "amp" => Some('&'),
-            "quot" => Some('"'),
-            "apos" => Some('\''),
-            _ => {
-                let num = if let Some(h) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X"))
-                {
-                    u32::from_str_radix(h, 16).ok()
-                } else if let Some(d) = ent.strip_prefix('#') {
-                    d.parse::<u32>().ok()
-                } else {
-                    None
-                };
-                num.and_then(char::from_u32)
-            }
-        };
-        match decoded {
-            Some(c) => out.push(c),
-            None => out.push_str(after.get(..=semi).unwrap_or("")),
-        }
-        rest = after.get(semi + 1..).unwrap_or("");
+/// The reference that `s`, which starts with a `&`, begins with: its length,
+/// and the character of one that XML defines itself. A number that is no
+/// character has none, like the name of an entity. `None` for a `&` alone.
+fn reference(s: &str) -> Option<(usize, Option<char>)> {
+    let b = s.as_bytes();
+    let from = 1 + usize::from(b.get(1) == Some(&b'#'));
+    let mut end = from;
+    while b.get(end).copied().is_some_and(is_name_byte) {
+        crate::work::step(1);
+        end += 1;
     }
-    out.push_str(rest);
+    if end == from || b.get(end) != Some(&b';') {
+        return None;
+    }
+    let number = |digits: &str, radix| {
+        let c = u32::from_str_radix(digits, radix).ok();
+        c.and_then(char::from_u32).filter(|&c| c != '\0')
+    };
+    let name = s.get(from..end)?;
+    let c = match name {
+        _ if from == 2 => match name.strip_prefix(['x', 'X']) {
+            Some(hex) => number(hex, 16),
+            None => number(name, 10),
+        },
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "amp" => Some('&'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        _ => None,
+    };
+    Some((end + 1, c))
+}
+
+/// Every reference in `s`: where it starts, and what [`reference`] says.
+fn references(s: &str) -> impl Iterator<Item = (usize, usize, Option<char>)> {
+    let mut at = 0;
+    std::iter::from_fn(move || {
+        loop {
+            let start = at + s.get(at..)?.find('&')?;
+            crate::work::step(start - at + 1);
+            at = start + 1;
+            if let Some((len, c)) = reference(s.get(start..)?) {
+                at = start + len;
+                return Some((start, len, c));
+            }
+        }
+    })
+}
+
+/// Where the first entity reference `&name;` of `s` starts. A character by
+/// its number is none.
+pub(crate) fn entity_at(s: &str) -> Option<usize> {
+    let numbered = |i: usize| s.get(i + 1..).is_some_and(|r| r.starts_with('#'));
+    references(s)
+        .find(|&(i, _, c)| c.is_none() || !numbered(i))
+        .map(|r| r.0)
+}
+
+/// Decode the references in `raw` that XML defines itself. The others are
+/// kept as they are; gives where the first of these is.
+fn decode_entities(raw: &str, out: &mut String) -> Option<usize> {
+    let mut done = 0;
+    let mut kept = None;
+    for (start, len, c) in references(raw) {
+        match c {
+            Some(c) => {
+                out.push_str(raw.get(done..start).unwrap_or(""));
+                out.push(c);
+                done = start + len;
+            }
+            None => kept = kept.or(Some(start)),
+        }
+    }
+    out.push_str(raw.get(done..).unwrap_or(""));
+    kept
 }
 
 /// Parse `src` into its root element. `max_nesting` bounds element depth;
@@ -172,14 +213,19 @@ pub(crate) fn parse(
     while let Some(ch) = c.peek() {
         if ch != b'<' {
             // Text run.
-            let start = c.i;
+            let (start, line) = (c.i, c.line);
             while c.peek().is_some_and(|x| x != b'<') {
                 c.bump();
             }
             let raw = src.get(start..c.i).unwrap_or("");
             if stack.len() > 1 {
                 if let Some(top) = stack.last_mut() {
-                    decode_entities(raw, &mut top.text);
+                    let kept = decode_entities(raw, &mut top.text);
+                    let on = |at: usize| {
+                        let before = raw.bytes().take(at).filter(|&c| c == b'\n').count();
+                        line.saturating_add(u32::try_from(before).unwrap_or(u32::MAX))
+                    };
+                    top.entity = top.entity.or(kept.map(on));
                 }
             } else if !raw.trim().is_empty() {
                 return Err(c.err("text outside the root element"));
@@ -209,8 +255,22 @@ pub(crate) fn parse(
             let mut bracket = 0usize;
             let mut closed = false;
             c.advance(2);
-            while let Some(x) = c.bump() {
+            while let Some(x) = c.peek() {
+                // A comment or an instruction can hold any character.
+                let end: &[u8] = match x {
+                    b'<' if c.starts_with(b"<!--") => b"-->",
+                    b'<' if c.starts_with(b"<?") => b"?>",
+                    b'"' => b"\"",
+                    b'\'' => b"'",
+                    _ => b"",
+                };
+                c.bump();
                 match x {
+                    _ if !end.is_empty() => {
+                        if !c.skip_past(end) {
+                            break;
+                        }
+                    }
                     b'[' => bracket += 1,
                     b']' => bracket = bracket.saturating_sub(1),
                     b'>' if bracket == 0 => {
@@ -372,5 +432,65 @@ mod tests {
                 let _ = parse(s, 8, 100);
             }
         }
+    }
+
+    /// A bracket between quotes, and a quote in a comment, are text.
+    #[test]
+    fn a_declaration_ends_where_it_ends() {
+        for subset in [
+            "<!ENTITY a \"[\">",
+            "<!ENTITY a ']>'>",
+            "<!-- it's ]> -->",
+            "<?a ' ]> ?>",
+        ] {
+            let src = format!("<!DOCTYPE p [{subset}]>\n<p>x<!-- ]> --></p>");
+            let root = parse(&src, 8, 100).unwrap_or_else(|e| panic!("{subset}: {e:?}"));
+            assert_eq!(
+                (root.name.as_str(), root.text.as_str()),
+                ("p", "x"),
+                "{subset}"
+            );
+        }
+        assert!(parse("<!DOCTYPE p [<!ENTITY a \"]>\n<p/>", 8, 100).is_err());
+    }
+
+    /// The line of the first entity of an element, over all its text; and
+    /// what a declaration and a name can hold.
+    #[test]
+    fn each_part_of_the_reader_has_its_effect() {
+        for (src, want) in [
+            ("<a>\n&x;\n&y;</a>", Some(2)),
+            ("<a>\n&amp;\n&y;</a>", Some(3)),
+            ("<a>&x;<b/>\n&y;</a>", Some(1)),
+            ("<a>&amp;<b/>\n&y;</a>", Some(2)),
+            ("<a>&#65;&lt;& &;&x &#;</a>", None),
+            ("<a>&\u{e9}t\u{e9};</a>", Some(1)),
+        ] {
+            assert_eq!(parse(src, 8, 100).unwrap().entity, want, "{src}");
+        }
+        // Brackets in brackets of a declaration, and one too many.
+        for (subset, ok) in [
+            ("[ <![INCLUDE[ <!ELEMENT p ANY> ]]> ]", true),
+            ("[ <![INCLUDE[ > ]]> ]", true),
+            ("[ [ > ] > ]", true),
+            ("] >", false),
+            ("[ [ ] ", false),
+        ] {
+            let src = format!("<!DOCTYPE p {subset}>\n<p/>");
+            let root = parse(&src, 8, 100);
+            assert_eq!(root.is_ok_and(|r| r.line == 2), ok, "{subset}");
+        }
+        // Names are not only of ASCII, in tags and in references.
+        let root = parse(
+            "<\u{e9}l\u{e9}ment><\u{3b1}:\u{3b2}>x</\u{3b1}:\u{3b2}></\u{e9}l\u{e9}ment>",
+            8,
+            100,
+        )
+        .unwrap();
+        assert_eq!(root.name, "\u{e9}l\u{e9}ment");
+        assert_eq!(root.text_of("\u{3b2}"), Some("x"));
+        assert_eq!(entity_at("a&\u{e9};"), Some(1));
+        assert_eq!(entity_at("a&#65;&#xD800;"), Some(6));
+        assert_eq!(entity_at("a&#65;"), None);
     }
 }

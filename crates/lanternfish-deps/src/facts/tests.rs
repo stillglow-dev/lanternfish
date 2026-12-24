@@ -38,7 +38,65 @@ fn fxhash(p: &str, t: &str) -> u64 {
     h
 }
 
-type Spec<'a> = (&'a str, &'a str, Vec<(&'a str, &'a str)>);
+pub(super) type Spec<'a> = (&'a str, &'a str, Vec<(&'a str, &'a str)>);
+
+/// The graph over these snapshots, as a build writes it.
+pub(super) fn graph(spec: &[Spec<'_>]) -> rusqlite::Connection {
+    let limits = Limits::DEFAULT;
+    let mut corpus = crate::Corpus::default();
+    for (repo, rf, fs) in spec {
+        let (snapshot, files) = (snap(repo, rf), files(fs));
+        let paths: Vec<&str> = fs.iter().map(|(p, _)| *p).collect();
+        let mut output = crate::parser::ParseOutput::default();
+        for p in crate::default_parsers() {
+            let asked: Vec<String> = p.detect(&paths).into_iter().map(|r| r.path).collect();
+            if asked.is_empty() {
+                continue;
+            }
+            let mine: Vec<SourceFile> = files
+                .iter()
+                .filter(|f| asked.contains(&f.path))
+                .cloned()
+                .collect();
+            assert!(output.modules.is_empty(), "one kind of build a snapshot");
+            output = p.parse(&crate::parser::ParseInput {
+                snapshot: &snapshot,
+                files: &mine,
+                unread: &[],
+                gitlinks: &[],
+                symlinks: &[],
+                superproject_url: "",
+                limits: &limits,
+            });
+        }
+        match corpus.repos.iter_mut().find(|r| r.repo_id == *repo) {
+            Some(r) => {
+                r.ref_commits.push(snapshot.commit.clone());
+                r.ref_names.push(snapshot.ref_name.clone());
+            }
+            None => corpus.repos.push(crate::RepoMeta {
+                repo_id: (*repo).into(),
+                clone_url: format!("https://{repo}.git"),
+                ref_commits: vec![snapshot.commit.clone()],
+                ref_names: vec![snapshot.ref_name.clone()],
+                default_branch: snapshot.ref_name.clone(),
+                history: Default::default(),
+            }),
+        }
+        corpus.snapshots.push(crate::SnapshotResult {
+            facts: crate::facts::FactsInput::from_files(&snapshot, &files, &limits),
+            snapshot,
+            files_read: Default::default(),
+            bytes_read: 0,
+            output,
+        });
+    }
+    let resolved = crate::resolve::resolve(&mut corpus);
+    let mut conn = rusqlite::Connection::open_in_memory().expect("memory");
+    crate::store::write_conn(&mut conn, &corpus, &resolved, &[("tier", "test".into())])
+        .expect("graph");
+    conn
+}
 
 fn maven_snaps(spec: &[Spec<'_>]) -> Vec<MavenSnapshot> {
     spec.iter()
@@ -1763,6 +1821,7 @@ fn graph_write_carries_build_facts_joined_to_modules_and_dependencies() {
             files: &fl,
             unread: &[],
             gitlinks: &[],
+            symlinks: &[],
             superproject_url: "",
             limits: &Limits::DEFAULT,
         });
@@ -2690,4 +2749,317 @@ fn kotlin_shorthand_outside_the_family_or_without_kgp_is_unresolved() {
         (s.value.as_deref(), s.kind),
         (Some("2.0.0"), ValueKind::Exact)
     );
+}
+
+/// A coordinate with an XML entity, which is not expanded, is not known; an
+/// entity in the version leaves the name.
+#[test]
+fn a_coordinate_with_an_entity_is_not_known() {
+    let of = |name: &str| {
+        let pom = format!(
+            "<project><groupId>g</groupId><artifactId>a</artifactId><version>1</version><properties><n>&x;</n></properties><dependencies><dependency>{name}</dependency></dependencies></project>"
+        );
+        let snaps = maven_snaps(&[("r", "refs/heads/main", vec![("pom.xml", &pom)])]);
+        let m = module_facts(&snaps, "r", "refs/heads/main", "pom.xml");
+        let facts = rendered(&m, &|_, _| true);
+        assert!(!facts.is_empty());
+        facts
+            .values()
+            .any(|f| f.contains("coordinate_needs_evaluation"))
+    };
+    for name in [
+        "<groupId>&x;</groupId><artifactId>b</artifactId><version>1</version>",
+        "<groupId>g</groupId><artifactId>b-&x;</artifactId><version>1</version>",
+        "<groupId>g</groupId><artifactId>${n}</artifactId><version>1</version>",
+    ] {
+        assert!(of(name), "{name}");
+    }
+    assert!(!of(
+        "<groupId>g</groupId><artifactId>b</artifactId><version>&x;</version>"
+    ));
+}
+
+/// A scope behind a property is that scope, also the one that imports a
+/// BOM.
+#[test]
+fn maven_a_scope_behind_a_property_is_read() {
+    let app = "<project><groupId>g</groupId><artifactId>app</artifactId><version>1</version>\n\
+         <properties><t>test</t><i>import</i><o>true</o></properties>\n\
+         <dependencyManagement><dependencies><dependency><groupId>g</groupId><artifactId>bom</artifactId>\
+         <version>1</version><type>pom</type><scope>${i}</scope></dependency></dependencies></dependencyManagement>\n\
+         <dependencies>\n\
+         <dependency><groupId>x</groupId><artifactId>left</artifactId><scope>${t}</scope></dependency>\n\
+         <dependency><groupId>x</groupId><artifactId>right</artifactId><version>1</version><optional>${o}</optional></dependency>\n\
+         <dependency><groupId>x</groupId><artifactId>none</artifactId><version>1</version><scope>${no}</scope></dependency>\n\
+         </dependencies></project>";
+    let bom = "<project><groupId>g</groupId><artifactId>bom</artifactId><version>1</version>\n\
+         <dependencyManagement><dependencies><dependency><groupId>x</groupId><artifactId>left</artifactId>\
+         <version>7</version></dependency></dependencies></dependencyManagement></project>";
+    let snaps = maven_snaps(&one_repo(vec![("pom.xml", app), ("bom/pom.xml", bom)]));
+    let m = module_facts(
+        &snaps,
+        &snaps[0].snapshot.repo_id,
+        &snaps[0].snapshot.ref_name,
+        "pom.xml",
+    );
+    let left = fact(&m, "x:left", Role::Direct);
+    assert_eq!(left.scope, Scope::Test);
+    assert_eq!(build(&m, left).value.as_deref(), Some("7"));
+    assert_eq!(fact(&m, "x:right", Role::Direct).scope, Scope::Optional);
+    assert_eq!(fact(&m, "x:none", Role::Direct).scope, Scope::Compile);
+}
+
+const LEFT: &str = "<groupId>x</groupId><artifactId>left</artifactId>";
+const ON: &str = "<activation><jdk>[17,)</jdk></activation>";
+
+fn left(rest: &str) -> String {
+    format!("<dependency>{LEFT}{rest}</dependency>")
+}
+
+fn managing(all: &str) -> String {
+    format!("<dependencyManagement><dependencies>{all}</dependencies></dependencyManagement>")
+}
+
+fn using(all: &str) -> String {
+    format!("<dependencies>{all}</dependencies>")
+}
+
+fn gate(body: &str) -> String {
+    format!("<profiles><profile><id>p</id>{body}</profile></profiles>")
+}
+
+/// The build value of `x:left` in `app/pom.xml`, or why there is none.
+/// `root`: the POM above it.
+fn left_of(root: &str, app: &str) -> Result<String, String> {
+    let root = format!(
+        "<project><groupId>g</groupId><artifactId>root</artifactId><version>1</version>{root}</project>"
+    );
+    let app = format!(
+        "<project><parent><groupId>g</groupId><artifactId>root</artifactId><version>1</version></parent><artifactId>app</artifactId>{app}</project>"
+    );
+    left_in(&[("app", vec![("pom.xml", &root), ("app/pom.xml", &app)])])
+}
+
+fn left_in(repos: &[(&str, Vec<(&str, &str)>)]) -> Result<String, String> {
+    let spec: Vec<Spec<'_>> = repos
+        .iter()
+        .map(|(r, files)| (*r, "refs/heads/main", files.clone()))
+        .collect();
+    let snaps = maven_snaps(&spec);
+    let m = module_facts(&snaps, "app", "refs/heads/main", "app/pom.xml");
+    let s = build(&m, fact(&m, "x:left", Role::Direct));
+    s.value.ok_or(s.reason.unwrap_or_default())
+}
+
+/// What a profile that can be active without `-P` can change is not known,
+/// in whatever POM of the chain it is.
+#[test]
+fn maven_a_profile_of_any_pom_of_the_chain_counts() {
+    let v = |v: &str| format!("<properties><v>{v}</v></properties>");
+    let uses = using(&left("<version>${v}</version>"));
+    let two = |on: &str| gate(&format!("{on}{}", v("2")));
+    let by = Err("profile_dependent p".to_string());
+    let one = Ok("1".to_string());
+    assert_eq!(left_of(&v("1"), &uses), one);
+    assert_eq!(left_of(&format!("{}{}", v("1"), two(ON)), &uses), by);
+    assert_eq!(left_of(&format!("{}{}", v("1"), two("")), &uses), one);
+    let same = gate(&format!("{ON}{}", v("1")));
+    assert_eq!(left_of(&format!("{}{same}", v("1")), &uses), one);
+    // The last of two properties with one name counts.
+    let two_of = "<properties><v>1</v><v>3</v></properties>";
+    assert_eq!(left_of(two_of, &uses), Ok("3".into()));
+    // The child stands above the profile of its parent.
+    let own = format!("{}{uses}", v("3"));
+    assert_eq!(
+        left_of(&format!("{}{}", v("1"), two(ON)), &own),
+        Ok("3".into())
+    );
+    // Its own profile stands above both.
+    assert_eq!(left_of(&v("1"), &format!("{uses}{}", two(ON))), by);
+    // An entry that a profile manages.
+    let entry = |v: &str| managing(&left(&format!("<version>{v}</version>")));
+    let on = |v: &str| gate(&format!("{ON}{}", entry(v)));
+    let bare = using(&left(""));
+    assert_eq!(left_of(&entry("1"), &bare), one);
+    assert_eq!(left_of(&format!("{}{}", entry("1"), on("2")), &bare), by);
+    assert_eq!(left_of(&format!("{}{}", entry("1"), on("1")), &bare), one);
+    let off = gate(&entry("2"));
+    assert_eq!(left_of(&format!("{}{off}", entry("1")), &bare), one);
+    // One that only a profile has, nearer than the parent's.
+    assert_eq!(left_of(&entry("1"), &format!("{bare}{}", on("2"))), by);
+    assert_eq!(left_of(&on("2"), &format!("{}{bare}", entry("1"))), one);
+    // A dependency that a profile declares again, also an inherited one.
+    let dep = |v: &str| using(&left(&format!("<version>{v}</version>")));
+    let again = |on: &str, v: &str| gate(&format!("{on}{}", dep(v)));
+    assert_eq!(left_of("", &format!("{}{}", dep("1"), again(ON, "2"))), by);
+    assert_eq!(left_of("", &format!("{}{}", dep("1"), again(ON, "1"))), one);
+    assert_eq!(left_of("", &format!("{}{}", dep("1"), again("", "2"))), one);
+    assert_eq!(
+        left_of(&entry("1"), &format!("{bare}{}", again(ON, "2"))),
+        by
+    );
+    assert_eq!(left_of(&dep("1"), &again(ON, "2")), by);
+    assert_eq!(left_of(&dep("1"), &again(ON, "1")), one);
+    assert_eq!(left_of(&dep("1"), ""), one);
+    let plugin = |v: &str| {
+        format!("<build><plugins><plugin>{LEFT}<version>{v}</version></plugin></plugins></build>")
+    };
+    assert_eq!(left_of(&plugin("1"), ""), one);
+    // One for reports is another than one for the build.
+    let report = format!(
+        "<reporting><plugins><plugin>{LEFT}<version>1</version></plugin></plugins></reporting>"
+    );
+    let other = gate(&format!("{ON}{}", plugin("2")));
+    assert_eq!(left_of("", &format!("{report}{other}")), one);
+    // What a plugin of the parent runs with is the parent's.
+    let tool = format!(
+        "<build><plugins><plugin><groupId>y</groupId><artifactId>z</artifactId>{}</plugin></plugins></build>",
+        dep("1")
+    );
+    let snaps = maven_snaps(&[(
+        "app",
+        "refs/heads/main",
+        vec![
+            (
+                "pom.xml",
+                &format!(
+                    "<project><groupId>g</groupId><artifactId>root</artifactId><version>1</version>{tool}</project>"
+                ) as &str,
+            ),
+            (
+                "app/pom.xml",
+                "<project><parent><groupId>g</groupId><artifactId>root</artifactId><version>1</version></parent><artifactId>app</artifactId></project>",
+            ),
+        ],
+    )]);
+    let has = |path: &str| {
+        let m = module_facts(&snaps, "app", "refs/heads/main", path);
+        names(&m).iter().any(|n| n.0 == "x:left")
+    };
+    assert!(has("pom.xml") && !has("app/pom.xml"));
+    let own = format!("{}{}", plugin("1"), gate(&format!("{ON}{}", plugin("2"))));
+    assert_eq!(left_of("", &own), by);
+    // Twice in one section.
+    let twice = |a: &str, b: &str| {
+        left(&format!("<version>{a}</version>")) + &left(&format!("<version>{b}</version>"))
+    };
+    let why = Err("declared_twice".to_string());
+    assert_eq!(left_of("", &using(&twice("1", "2"))), why);
+    assert_eq!(left_of("", &using(&twice("1", "1"))), one);
+    assert_eq!(left_of(&managing(&twice("1", "2")), &bare), why);
+}
+
+/// A parent of another version is not the one that the child names, and a
+/// name that a profile can change is not known.
+#[test]
+fn maven_a_parent_has_the_version_that_is_named() {
+    let app = format!(
+        "<project><parent><groupId>g</groupId><artifactId>root</artifactId><version>1</version></parent><artifactId>app</artifactId>{}</project>",
+        using(&left("<version>${v}</version>"))
+    );
+    let root = |version: &str, more: &str| {
+        format!(
+            "<project><groupId>g</groupId><artifactId>root</artifactId><version>{version}</version><properties><v>1</v>{more}</properties></project>"
+        )
+    };
+    let run = |root: &str| left_in(&[("app", vec![("pom.xml", root), ("app/pom.xml", &app)])]);
+    assert_eq!(run(&root("1", "")), Ok("1".into()));
+    assert_eq!(run(&root("${r}", "<r>1</r>")), Ok("1".into()));
+    assert!(run(&root("2", "")).is_err());
+    assert_eq!(run(&root("${none}", "")), Ok("1".into()));
+    // Without `../pom.xml` it is found by its name, with the same rule.
+    let moved = |root: &str| left_in(&[("app", vec![("p/pom.xml", root), ("app/pom.xml", &app)])]);
+    assert_eq!(moved(&root("1", "")), Ok("1".into()));
+    assert!(moved(&root("2", "")).is_err());
+    // The POM above can be another one than the parent.
+    let above = root("1", "")
+        .replace("<artifactId>root", "<artifactId>above")
+        .replace("<v>1</v>", "<v>7</v>");
+    let of = left_in(&[(
+        "app",
+        vec![
+            ("pom.xml", &above),
+            ("p/pom.xml", &root("1", "")),
+            ("app/pom.xml", &app),
+        ],
+    )]);
+    assert_eq!(of, Ok("1".into()));
+    // The one that it names is in another repository.
+    let there = root("1", "").replace("<v>1</v>", "<v>5</v>");
+    let of = left_in(&[
+        (
+            "app",
+            vec![("pom.xml", &root("2", "")), ("app/pom.xml", &app)],
+        ),
+        ("lib", vec![("pom.xml", &there)]),
+    ]);
+    assert_eq!(of, Ok("5".into()));
+    // The name of a dependency.
+    let named = |rest: &str| {
+        let pom = format!(
+            "<project><groupId>g</groupId><artifactId>a</artifactId><version>1</version><properties><v>1</v></properties>{}{rest}</project>",
+            using(
+                "<dependency><groupId>x</groupId><artifactId>n_${v}</artifactId><version>1</version></dependency>"
+            )
+        );
+        let snaps = maven_snaps(&[("app", "refs/heads/main", vec![("pom.xml", pom.as_str())])]);
+        let m = module_facts(&snaps, "app", "refs/heads/main", "pom.xml");
+        names(&m).iter().any(|n| n.0 == "x:n_1")
+    };
+    assert!(named(""));
+    assert!(!named(&gate(&format!(
+        "{ON}<properties><v>2</v></properties>"
+    ))));
+}
+
+/// A scope that a parent of another repository gives is not said: the reader
+/// of this one may not see that one.
+#[test]
+fn maven_a_scope_of_another_repository_stays_there() {
+    let lib = format!(
+        "<project><groupId>g</groupId><artifactId>root</artifactId><version>1</version><properties><s>test</s><o>true</o></properties>{}</project>",
+        managing(&left("<version>1</version><scope>${s}</scope>"))
+    );
+    let app = |rest: &str| {
+        format!(
+            "<project><parent><groupId>g</groupId><artifactId>root</artifactId><version>1</version></parent><artifactId>app</artifactId>{}</project>",
+            using(&left(rest))
+        )
+    };
+    let run = |rest: &str, here: bool| {
+        let app = app(rest);
+        let spec: Vec<Spec<'_>> = match here {
+            true => vec![(
+                "app",
+                "refs/heads/main",
+                vec![("pom.xml", lib.as_str()), ("app/pom.xml", app.as_str())],
+            )],
+            false => vec![
+                (
+                    "app",
+                    "refs/heads/main",
+                    vec![("app/pom.xml", app.as_str())],
+                ),
+                ("lib", "refs/heads/main", vec![("pom.xml", lib.as_str())]),
+            ],
+        };
+        let m = module_facts(&maven_snaps(&spec), "app", "refs/heads/main", "app/pom.xml");
+        (fact(&m, "x:left", Role::Direct).scope, m)
+    };
+    for (rest, scope) in [
+        ("<version>1</version><scope>${s}</scope>", Scope::Test),
+        (
+            "<version>1</version><optional>${o}</optional>",
+            Scope::Optional,
+        ),
+    ] {
+        assert_eq!(run(rest, true).0, scope, "{rest}");
+        assert_eq!(run(rest, false).0, Scope::Compile, "{rest}");
+    }
+    // The entry of the parent itself has it: it is seen with the parent.
+    let m = run("<version>1</version>", false).1;
+    let managed = fact(&m, "x:left", Role::Managed);
+    assert_eq!(managed.scope, Scope::Compile);
+    let scopes: Vec<_> = managed.candidates.iter().map(|c| c.scope).collect();
+    assert!(scopes.iter().all(|s| *s == Some(Scope::Test)), "{scopes:?}");
 }

@@ -17,8 +17,9 @@
 mod fixture_dir;
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock};
 
 use fixture_dir::fixture_dir;
@@ -36,7 +37,11 @@ use lanternfish_server::toolset::{Arm, Toolset};
 use lanternfish_server::visibility::{AllVisible, RefSetVisibility, Visibility};
 use serde_json::{Value, json};
 
+/// `(path, content)`. [`BAD`] in either stands for a byte that is not
+/// UTF-8, and a content that starts with [`LINK`] is a symlink's target.
 type Files = &'static [(&'static str, &'static str)];
+const BAD: char = '\u{F8FF}';
+const LINK: &str = "link:";
 
 const NPM_PKG: &str = r#"{"name": "app", "version": "1.0.0", "dependencies": {"left": "^1.0.0"}}"#;
 const NPM_LOCK: &str = r#"{
@@ -197,6 +202,30 @@ const CSPROJ_BROKEN: &str = "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <ItemGroup>\
 const UV_ROOT: &str = "[project]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"left>=1\", \"member\"]\n\n[tool.uv.sources]\nmember = { workspace = true }\n\n[tool.uv.workspace]\nmembers = [\"member\"]\n";
 const UV_MEMBER: &str =
     "[project]\nname = \"member\"\nversion = \"0.1.0\"\ndependencies = [\"left>=1\"]\n";
+/// The uv.lock of [`UV_MEMBER`] alone.
+const UV_LOCK_MEMBER: &str = r#"version = 1
+
+[[package]]
+name = "deep"
+version = "4.17.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "left"
+version = "1.0.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "deep" },
+]
+
+[[package]]
+name = "member"
+version = "0.1.0"
+source = { editable = "." }
+dependencies = [
+    { name = "left" },
+]
+"#;
 const UV_LOCK_WORKSPACE: &str = r#"version = 1
 
 [[package]]
@@ -278,6 +307,40 @@ struct Gap {
     none: u64,
     partial: u64,
     unclaimed: u64,
+}
+
+/// A repository whose only manifest is a link.
+macro_rules! link {
+    ($repo:literal, $c:literal, $file:literal) => {
+        (
+            $repo,
+            $c,
+            &[($file, concat!("link:../secret-target/", $file))],
+            Unclaimed(1),
+        )
+    };
+}
+/// A repository whose only manifest is in a folder whose name is not UTF-8.
+macro_rules! odd_path {
+    ($repo:literal, $c:literal, $file:literal, $text:expr) => {
+        (
+            $repo,
+            $c,
+            &[(concat!("a\u{F8FF}/", $file), $text)],
+            Unclaimed(1),
+        )
+    };
+}
+/// A repository whose only manifest has content that is not UTF-8.
+macro_rules! odd_bytes {
+    ($repo:literal, $c:literal, $file:literal, $text:literal) => {
+        (
+            $repo,
+            $c,
+            &[($file, concat!($text, "\u{F8FF}\n"))],
+            Unclaimed(1),
+        )
+    };
 }
 
 /// `(repo, coordinate of the indirect package, files, want)`.
@@ -710,6 +773,407 @@ const CASES: &[(&str, &str, Files, Want)] = &[
         ],
         Unclaimed(1),
     ),
+    (
+        "m/setup-kwargs",
+        "pypi:deep",
+        &[(
+            "setup.py",
+            "from setuptools import setup\nkw = dict(install_requires=['left'])\nsetup(name=\"app\", version=\"1\", **kw)\n",
+        )],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
+    (
+        "m/setup-kwargs-compiled",
+        "pypi:deep",
+        &[
+            (
+                "setup.py",
+                "from setuptools import setup\nsetup(name=\"app\", **kw)\n",
+            ),
+            ("requirements.txt", COMPILED),
+        ],
+        Partial(1),
+    ),
+    // Cargo refuses it; what it names is not known to belong to a crate.
+    (
+        "m/cargo-no-package",
+        "cargo:deep",
+        &[("Cargo.toml", "[dependencies]\nleft = \"1\"\n")],
+        Unclaimed(1),
+    ),
+    (
+        "m/nuget-computed-id",
+        "nuget:deep",
+        &[
+            (
+                "App.csproj",
+                "<Project>\n  <ItemGroup><PackageReference Include=\"$(Extra)\" Version=\"1.0.0\" /></ItemGroup>\n</Project>\n",
+            ),
+            ("packages.config", PACKAGES_CONFIG),
+        ],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
+    // Ordinary projects with more than one file: no manifest is unread.
+    (
+        "h/uv",
+        "pypi:deep",
+        &[
+            (
+                "pyproject.toml",
+                "[build-system]\nrequires = [\"setuptools\"]\nbuild-backend = \"setuptools.build_meta\"\n\n[project]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"left>=1; python_version >= '3.9'\"]\n\n[project.optional-dependencies]\nall = [\"app[x]\"]\nx = [\"left\"]\n\n[dependency-groups]\ndev = [\"deep\"]\n",
+            ),
+            ("setup.py", "from setuptools import setup\n\nsetup()\n"),
+            ("uv.lock", UV_LOCK),
+        ],
+        Read,
+    ),
+    (
+        "h/pip-layers",
+        "pypi:deep",
+        &[
+            ("requirements/base.in", "left>=1\n"),
+            (
+                "requirements/base.txt",
+                "#\n# This file is autogenerated by pip-compile with Python 3.11\n#\ndeep==4.17.0\n    # via left\nleft==1.0.0\n    # via -r requirements/base.in\n",
+            ),
+        ],
+        Read,
+    ),
+    (
+        "h/go",
+        "go:example.com/deep",
+        &[(
+            "go.mod",
+            "module example.com/app\n\ngo 1.24\n\ntoolchain go1.24.1\n\ngodebug default=go1.21\n\ntool example.com/left/cmd/x\n\nrequire example.com/left v1.0.0\n\nrequire example.com/deep v4.17.0 // indirect\n\nreplace example.com/left => example.com/fork v1.0.1\n\nretract v0.1.0\n",
+        )],
+        Read,
+    ),
+    (
+        "h/maven",
+        "maven:org.ex:deep",
+        &[
+            (
+                "pom.xml",
+                "<project>\n  <groupId>org.ex</groupId>\n  <artifactId>root</artifactId>\n  <version>1.0</version>\n  <packaging>pom</packaging>\n  <modules><module>a</module></modules>\n  <properties><left.version>1.0</left.version></properties>\n</project>\n",
+            ),
+            (
+                "a/pom.xml",
+                "<project>\n  <parent><groupId>org.ex</groupId><artifactId>root</artifactId><version>1.0</version></parent>\n  <artifactId>a</artifactId>\n  <dependencies>\n    <dependency><groupId>org.ex</groupId><artifactId>left</artifactId><version>${left.version}</version></dependency>\n  </dependencies>\n</project>\n",
+            ),
+        ],
+        Unread {
+            modules: 2,
+            locked: 0,
+        },
+    ),
+    (
+        "h/gradle",
+        "maven:org.ex:deep",
+        &[
+            (
+                "settings.gradle.kts",
+                "rootProject.name = \"app\"\ninclude(\":lib\")\n",
+            ),
+            (
+                "gradle/libs.versions.toml",
+                "[versions]\nleft = \"1.0\"\n\n[libraries]\nleft = { module = \"org.ex:left\", version.ref = \"left\" }\n\n[plugins]\nk = { id = \"org.ex.k\", version = \"1.0\" }\n",
+            ),
+            ("build.gradle.kts", "plugins {\n    java\n}\n"),
+            (
+                "lib/build.gradle.kts",
+                "plugins {\n    `java-library`\n}\n\ndependencies {\n    implementation(libs.left)\n}\n",
+            ),
+        ],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
+    (
+        "h/nuget",
+        "nuget:deep",
+        &[
+            (
+                "Directory.Packages.props",
+                "<Project>\n  <PropertyGroup><ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally></PropertyGroup>\n  <ItemGroup><PackageVersion Include=\"Left\" Version=\"1.0.0\" /></ItemGroup>\n</Project>\n",
+            ),
+            (
+                "src/App.csproj",
+                "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>\n  <ItemGroup><PackageReference Include=\"Left\" /></ItemGroup>\n</Project>\n",
+            ),
+            ("src/packages.lock.json", NUGET_LOCK),
+        ],
+        Read,
+    ),
+    (
+        "h/cargo",
+        "cargo:deep",
+        &[
+            (
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"app\"]\n\n[workspace.dependencies]\nleft = \"1\"\n",
+            ),
+            (
+                "app/Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nleft = { workspace = true }\n",
+            ),
+            ("Cargo.lock", CARGO_LOCK),
+        ],
+        Unread {
+            modules: 1,
+            locked: 1,
+        },
+    ),
+    // More files than an entry names, one with a line break in its path.
+    (
+        "u/cargo-many",
+        "cargo:deep",
+        &[
+            ("a\nsnapshot: x/Cargo.toml", "[package\n"),
+            (
+                "axxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxaxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxaxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxaxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/Cargo.toml",
+                "[package\n",
+            ),
+            (
+                "bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxbxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxbxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxbxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/Cargo.toml",
+                "[package\n",
+            ),
+            (
+                "cxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxcxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxcxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxcxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/Cargo.toml",
+                "[package\n",
+            ),
+            (
+                "dxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxdxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxdxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxdxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/Cargo.toml",
+                "[package\n",
+            ),
+            (
+                "exxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxexxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxexxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxexxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/Cargo.toml",
+                "[package\n",
+            ),
+            (
+                "fxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxfxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxfxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxfxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx/Cargo.toml",
+                "[package\n",
+            ),
+        ],
+        Unclaimed(7),
+    ),
+    // Dependencies only the build can name, and values that hold none.
+    (
+        "c/gradle",
+        "maven:org.ex:deep",
+        &[
+            ("settings.gradle", SETTINGS),
+            (
+                "build.gradle",
+                "plugins { id 'java' }\n\ndependencies {\n    implementation(System.getenv('LIB'))\n}\n",
+            ),
+        ],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
+    (
+        "c/setup-version",
+        "pypi:deep",
+        &[(
+            "setup.py",
+            "from setuptools import setup\nsetup(name=\"app\", version=open(\"v\").read(), install_requires=[\"left\"], extras_require={})\n",
+        )],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
+    (
+        "c/setup-cfg-file",
+        "pypi:deep",
+        &[
+            (
+                "setup.cfg",
+                "[metadata]\nname = app\nversion = attr: app.v\n\n[options]\ninstall_requires = file: requirements.txt\n",
+            ),
+            ("requirements.txt", COMPILED),
+        ],
+        Partial(1),
+    ),
+    (
+        "c/dynamic-file",
+        "pypi:deep",
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"app\"\ndynamic = [\"version\", \"dependencies\"]\n\n[tool.setuptools.dynamic]\ndependencies = { file = [\"requirements.txt\"] }\n",
+            ),
+            ("requirements.txt", "left==1.0.0\n"),
+        ],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
+    // The parent, which bob does not see, defines the property.
+    (
+        "c/pom-child",
+        "maven:org.ex:deep",
+        &[(
+            "pom.xml",
+            "<project>\n  <parent><groupId>org.ex</groupId><artifactId>up</artifactId><version>1.0</version><relativePath/></parent>\n  <artifactId>child</artifactId>\n  <dependencies>\n    <dependency><groupId>${left.group}</groupId><artifactId>left</artifactId><version>1.0</version></dependency>\n  </dependencies>\n</project>\n",
+        )],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
+    (
+        "c/pom-parent",
+        "maven:org.ex:deep",
+        &[(
+            "pom.xml",
+            "<project>\n  <groupId>org.ex</groupId>\n  <artifactId>up</artifactId>\n  <version>1.0</version>\n  <packaging>pom</packaging>\n  <properties><left.group>org.ex</left.group></properties>\n</project>\n",
+        )],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
+    // Lockfiles whose packages no package.json here declares.
+    (
+        "l/workspace-gone",
+        "npm:deep",
+        &[
+            ("package.json", r#"{"name": "r", "workspaces": ["sub/x"]}"#),
+            ("package-lock.json", NPM_LOCK),
+        ],
+        Unread {
+            modules: 1,
+            locked: 1,
+        },
+    ),
+    (
+        "l/workspace-example",
+        "npm:deep",
+        &[
+            (
+                "package.json",
+                r#"{"name": "r", "workspaces": ["examples/*"]}"#,
+            ),
+            ("examples/a/package.json", NPM_PKG),
+            ("package-lock.json", NPM_LOCK),
+        ],
+        Unread {
+            modules: 1,
+            locked: 1,
+        },
+    ),
+    (
+        "l/name-only-yarn",
+        "npm:deep",
+        &[
+            ("package.json", r#"{"name": "app"}"#),
+            ("yarn.lock", YARN_LOCK),
+        ],
+        Unread {
+            modules: 1,
+            locked: 1,
+        },
+    ),
+    (
+        "l/name-only-pnpm",
+        "npm:deep",
+        &[
+            ("package.json", r#"{"name": "app"}"#),
+            ("pnpm-lock.yaml", PNPM_LOCK),
+        ],
+        Unread {
+            modules: 1,
+            locked: 1,
+        },
+    ),
+    (
+        "l/name-only-bun",
+        "npm:deep",
+        &[("package.json", r#"{"name": "app"}"#), ("bun.lock", "{}\n")],
+        Unread {
+            modules: 1,
+            locked: 1,
+        },
+    ),
+    // The lockfile of a project without packages.
+    (
+        "l/npm-empty-lock",
+        "npm:deep",
+        &[
+            ("package.json", r#"{"name": "app", "version": "1.0.0"}"#),
+            (
+                "package-lock.json",
+                r#"{"name": "app", "lockfileVersion": 3, "packages": {"": {"name": "app", "version": "1.0.0"}}}"#,
+            ),
+        ],
+        Nothing,
+    ),
+    // The root declares nothing, its member does: one module is not read.
+    (
+        "l/workspace",
+        "npm:deep",
+        &[
+            (
+                "package.json",
+                r#"{"name": "r", "private": true, "workspaces": ["packages/*"]}"#,
+            ),
+            ("packages/a/package.json", NPM_PKG),
+            ("yarn.lock", YARN_LOCK),
+        ],
+        Unread {
+            modules: 1,
+            locked: 1,
+        },
+    ),
+    (
+        "s/gitmodules-broken",
+        "npm:deep",
+        &[(".gitmodules", "[submodule \"x\n\tpath = x\n")],
+        Nothing,
+    ),
+    (
+        "u/py-broken",
+        "pypi:deep",
+        &[("pyproject.toml", "[project\nname = \"app\"\n")],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
+    (
+        "u/py-line",
+        "pypi:deep",
+        &[("requirements.txt", "left==1.0\nnot a requirement !!\n")],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
+    (
+        "u/catalog-broken",
+        "maven:org.ex:deep",
+        &[
+            ("settings.gradle", SETTINGS),
+            ("gradle/libs.versions.toml", "[libraries\nleft = \n"),
+        ],
+        Unclaimed(1),
+    ),
+    (
+        "u/csproj-two-broken",
+        "nuget:deep",
+        &[("A.csproj", CSPROJ_BROKEN), ("B.csproj", CSPROJ_BROKEN)],
+        Unclaimed(2),
+    ),
     // Broken on purpose, in a folder that is not the product's.
     (
         "u/npm-example",
@@ -825,6 +1289,74 @@ const CASES: &[(&str, &str, Files, Want)] = &[
         ],
         Partial(1),
     ),
+    // Another project of the repository is no package that a lockfile lists,
+    // and a package that it does not list is none of the projects.
+    (
+        "p/poetry-project",
+        "pypi:deep",
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"app\"\ndependencies = [\"left>=1\", \"member\"]\n",
+            ),
+            ("poetry.lock", POETRY_LOCK),
+            ("other/pyproject.toml", "[project]\nname = \"member\"\n"),
+        ],
+        Read,
+    ),
+    (
+        "p/poetry-no-project",
+        "pypi:deep",
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"app\"\ndependencies = [\"left>=1\", \"tool\"]\n",
+            ),
+            ("poetry.lock", POETRY_LOCK),
+            ("other/pyproject.toml", "[project]\nname = \"member\"\n"),
+        ],
+        Partial(1),
+    ),
+    // Only a uv.lock in a folder above can be the one of a workspace: not a
+    // poetry.lock, and not one beside another project.
+    (
+        "p/below-poetry",
+        "pypi:deep",
+        &[
+            ("pyproject.toml", PYPROJECT),
+            ("poetry.lock", POETRY_LOCK),
+            ("member/pyproject.toml", UV_MEMBER),
+        ],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
+    // A member with a lockfile of its own.
+    (
+        "p/uv-own-lock",
+        "pypi:deep",
+        &[
+            ("pyproject.toml", PYPROJECT),
+            ("uv.lock", UV_LOCK),
+            ("member/pyproject.toml", UV_MEMBER),
+            ("member/uv.lock", UV_LOCK_MEMBER),
+        ],
+        Read,
+    ),
+    (
+        "p/uv-lock-beside",
+        "pypi:deep",
+        &[
+            ("a/pyproject.toml", PYPROJECT),
+            ("a/uv.lock", UV_LOCK),
+            ("b/pyproject.toml", UV_MEMBER),
+        ],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
     (
         "p/nuget-uncovered",
         "nuget:deep",
@@ -937,6 +1469,164 @@ const CASES: &[(&str, &str, Files, Want)] = &[
             locked: 0,
         },
     ),
+    link!("o/link-npm", "npm:deep", "package.json"),
+    link!("o/link-cargo", "cargo:deep", "Cargo.toml"),
+    link!("o/link-py", "pypi:deep", "pyproject.toml"),
+    link!("o/link-pom", "maven:org.ex:deep", "pom.xml"),
+    link!("o/link-csproj", "nuget:deep", "App.csproj"),
+    // A lockfile that is a link, and no manifest beside it.
+    link!("o/link-npm-lock", "npm:deep", "package-lock.json"),
+    link!("o/link-cargo-lock", "cargo:deep", "Cargo.lock"),
+    link!("o/link-uv-lock", "pypi:deep", "uv.lock"),
+    link!("o/link-poetry-lock", "pypi:deep", "poetry.lock"),
+    link!("o/link-nuget-lock", "nuget:deep", "packages.lock.json"),
+    odd_path!("o/path-npm", "npm:deep", "package.json", NPM_PKG),
+    odd_path!("o/path-cargo", "cargo:deep", "Cargo.toml", CARGO_TOML),
+    odd_path!("o/path-py", "pypi:deep", "pyproject.toml", PYPROJECT),
+    odd_path!("o/path-pom", "maven:org.ex:deep", "pom.xml", POM),
+    odd_path!("o/path-csproj", "nuget:deep", "App.csproj", CSPROJ),
+    odd_bytes!(
+        "o/bytes-npm",
+        "npm:deep",
+        "package.json",
+        r#"{"name": "app", "dependencies": {"left": "^1.0.0"}}"#
+    ),
+    odd_bytes!(
+        "o/bytes-cargo",
+        "cargo:deep",
+        "Cargo.toml",
+        "[package]\nname = \"app\"\n\n[dependencies]\nleft = \"1\"\n# "
+    ),
+    // A folder with a Python manifest is a module, read or not.
+    (
+        "o/bytes-py",
+        "pypi:deep",
+        &[(
+            "pyproject.toml",
+            "[project]\nname = \"app\"\ndependencies = [\"left>=1\"]\n# \u{F8FF}\n",
+        )],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
+    odd_bytes!(
+        "o/bytes-pom",
+        "maven:org.ex:deep",
+        "pom.xml",
+        "<project><artifactId>app</artifactId></project>"
+    ),
+    odd_bytes!(
+        "o/bytes-csproj",
+        "nuget:deep",
+        "App.csproj",
+        "<Project><ItemGroup/></Project>"
+    ),
+    // Links and odd paths that are no manifest, or one in an example.
+    (
+        "o/healthy",
+        "npm:deep",
+        &[
+            ("package.json", r#"{"name": "app", "version": "1.0.0"}"#),
+            ("README.md", "link:docs/secret-target.md"),
+            ("docs/a\u{F8FF}.md", "text"),
+            ("notes.txt", "\u{F8FF}"),
+            ("examples/x/package.json", "link:../secret-target"),
+            ("examples/y\u{F8FF}/package.json", NPM_PKG),
+        ],
+        Nothing,
+    ),
+    // One of each kind of note that a file is not read in full. bob sees one
+    // of the two Gradle repositories, and none of the others.
+    (
+        "x/gradle-adds",
+        "maven:org.ex:deep",
+        &[
+            ("settings.gradle", SETTINGS),
+            (
+                "build.gradle",
+                "plugins { id 'java' }\nproject.dependencies.add('implementation', 'org.ex:left:1.0')\n",
+            ),
+        ],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
+    (
+        "x/gradle-applies",
+        "maven:org.ex:deep",
+        &[
+            ("settings.gradle", SETTINGS),
+            ("build.gradle", "apply from: 'gone.gradle'\n"),
+        ],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
+    (
+        "x/cargo-member",
+        "cargo:deep",
+        &[("Cargo.toml", "[workspace]\nmembers = [\"gone\"]\n")],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
+    (
+        "x/npm-link",
+        "npm:deep",
+        &[
+            (
+                "package.json",
+                r#"{"name": "app", "workspaces": ["packages/*"]}"#,
+            ),
+            ("packages/a", "link:../secret-target"),
+        ],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
+    // Its parent is in no repository.
+    (
+        "x/pom-outside",
+        "maven:org.ex:deep",
+        &[(
+            "pom.xml",
+            "<project>\n  <parent><groupId>org.gone</groupId><artifactId>up</artifactId><version>1.0</version><relativePath/></parent>\n  <artifactId>child</artifactId>\n  <modules><module>gone</module></modules>\n</project>\n",
+        )],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
+    // It may publish what others depend on.
+    (
+        "x/setup-name",
+        "pypi:deep",
+        &[(
+            "setup.py",
+            "from setuptools import setup\nsetup(name=NAME, install_requires=REQUIRES)\n",
+        )],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
+    (
+        "x/nuget-import",
+        "nuget:deep",
+        &[(
+            "App.csproj",
+            r#"<Project><Import Project="eng/deps.proj" Condition="Exists('eng/deps.proj')"/></Project>"#,
+        )],
+        Unread {
+            modules: 1,
+            locked: 0,
+        },
+    ),
 ];
 
 /// A second branch, only on `n/npm`: one more npm module.
@@ -948,8 +1638,22 @@ const SIDE: Files = &[
     ),
 ];
 
+/// A second branch, only on `n/go-none`: a manifest that is not read.
+const SIDE_BROKEN: Files = &[("package.json", "{\n")];
+
+/// A second branch, only on `o/healthy`: a link, and a path that is not
+/// UTF-8.
+const SIDE_ODD: Files = &[
+    ("web/package.json", "link:../secret-target/package.json"),
+    ("a\u{F8FF}/package.json", NPM_PKG),
+];
+
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    git_with(dir, args, b"")
+}
+
+fn git_with(dir: &Path, args: &[&str], input: &[u8]) -> String {
+    let mut child = Command::new("git")
         .current_dir(dir)
         .args([
             "-c",
@@ -974,14 +1678,31 @@ fn git(dir: &Path, args: &[&str]) -> String {
         .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("HOME", dir)
-        .output()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let out = child.wait_with_output().unwrap();
     assert!(
         out.status.success(),
         "git {args:?}: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// `s` with every [`BAD`] as the byte 0xff.
+fn raw(s: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (i, part) in s.split(BAD).enumerate() {
+        if i > 0 {
+            out.push(0xff);
+        }
+        out.extend_from_slice(part.as_bytes());
+    }
+    out
 }
 
 fn commit(work: &Path, branch: &str, files: Files) {
@@ -996,12 +1717,26 @@ fn commit(work: &Path, branch: &str, files: Files) {
             }
         }
     }
+    // Not every file system takes a link or a name that is not UTF-8, so
+    // those go to git's index only.
+    let mut odd = Vec::new();
     for (path, body) in files {
+        let link = body.strip_prefix(LINK);
+        if link.is_some() || path.contains(BAD) {
+            let mode = if link.is_some() { "120000" } else { "100644" };
+            let text = raw(link.unwrap_or(body));
+            let oid = git_with(work, &["hash-object", "-w", "--stdin"], &text);
+            odd.extend_from_slice(format!("{mode} {oid}\t").as_bytes());
+            odd.extend(raw(path));
+            odd.push(0);
+            continue;
+        }
         let f = work.join(path);
         std::fs::create_dir_all(f.parent().unwrap()).unwrap();
-        std::fs::write(&f, body).unwrap();
+        std::fs::write(&f, raw(body)).unwrap();
     }
     git(work, &["add", "-A"]);
+    git_with(work, &["update-index", "-z", "--add", "--index-info"], &odd);
     git(work, &["commit", "-qm", branch]);
 }
 
@@ -1015,6 +1750,14 @@ fn make_corpus(root: &Path) -> Manifest {
         let mut branches = vec!["main"];
         if *id == "n/npm" {
             commit(&mirror, "side", SIDE);
+            branches.push("side");
+        }
+        if *id == "n/go-none" {
+            commit(&mirror, "side", SIDE_BROKEN);
+            branches.push("side");
+        }
+        if *id == "o/healthy" {
+            commit(&mirror, "side", SIDE_ODD);
             branches.push("side");
         }
         commit(&mirror, "main", files);
@@ -1301,16 +2044,79 @@ cases! {
     a_uv_lock_without_a_declared_package_is_disclosed: "p/uv-uncovered",
     a_poetry_lock_without_a_declared_package_is_disclosed: "p/poetry-uncovered",
     a_uv_workspace_member_is_disclosed_and_its_root_is_not: "p/uv-workspace",
+    a_poetry_lock_covers_a_project_of_the_repository: "p/poetry-project",
+    a_poetry_lock_does_not_cover_a_package_that_is_no_project: "p/poetry-no-project",
+    a_project_below_a_poetry_lock_has_no_lockfile: "p/below-poetry",
+    a_member_with_its_own_uv_lock_is_read_in_full: "p/uv-own-lock",
+    a_project_beside_a_uv_lock_has_no_lockfile: "p/uv-lock-beside",
     a_nuget_lock_without_a_declared_package_is_disclosed: "p/nuget-uncovered",
     a_nuget_lock_covers_a_project_reference: "p/nuget-projects",
     a_nuget_lock_covers_a_project_reference_elsewhere: "p/nuget-project-elsewhere",
     a_broken_example_is_not_counted: "u/npm-example",
+    a_keyword_mapping_in_setup_py_is_disclosed: "m/setup-kwargs",
+    a_keyword_mapping_beside_compiled_requirements_is_disclosed: "m/setup-kwargs-compiled",
+    a_cargo_toml_without_a_package_is_disclosed: "m/cargo-no-package",
+    packages_config_beside_a_computed_package_id_is_disclosed: "m/nuget-computed-id",
+    an_ordinary_uv_project_is_read_in_full: "h/uv",
+    ordinary_compiled_requirements_are_read_in_full: "h/pip-layers",
+    an_ordinary_go_module_is_read_in_full: "h/go",
+    an_ordinary_maven_build_is_disclosed: "h/maven",
+    an_ordinary_gradle_build_is_disclosed: "h/gradle",
+    an_ordinary_nuget_project_is_read_in_full: "h/nuget",
+    an_ordinary_cargo_workspace_is_disclosed: "h/cargo",
+    many_broken_manifests_are_all_counted: "u/cargo-many",
+    a_computed_gradle_dependency_is_disclosed: "c/gradle",
+    a_setup_py_with_a_computed_version_is_disclosed: "c/setup-version",
+    a_setup_cfg_that_reads_a_requirements_file_is_disclosed: "c/setup-cfg-file",
+    a_pyproject_that_reads_a_requirements_file_is_disclosed: "c/dynamic-file",
+    a_pom_with_a_property_of_its_parent_is_disclosed: "c/pom-child",
+    a_parent_pom_is_disclosed: "c/pom-parent",
+    a_lockfile_of_a_missing_workspace_member_is_disclosed: "l/workspace-gone",
+    a_lockfile_of_an_example_member_is_disclosed: "l/workspace-example",
+    a_yarn_lock_beside_an_empty_package_is_disclosed: "l/name-only-yarn",
+    a_pnpm_lock_beside_an_empty_package_is_disclosed: "l/name-only-pnpm",
+    a_bun_lock_beside_an_empty_package_is_disclosed: "l/name-only-bun",
+    a_lockfile_without_packages_misses_nothing: "l/npm-empty-lock",
+    a_workspace_root_is_not_counted_beside_its_members: "l/workspace",
+    a_broken_gitmodules_has_no_indirect_packages: "s/gitmodules-broken",
+    a_broken_pyproject_is_disclosed: "u/py-broken",
+    a_requirements_file_with_an_unread_line_is_disclosed: "u/py-line",
+    a_broken_version_catalog_is_disclosed: "u/catalog-broken",
+    two_broken_manifests_in_one_folder_count_twice: "u/csproj-two-broken",
     packages_config_beside_a_package_reference_is_disclosed: "p/nuget-config-mixed",
     a_go_mod_with_an_unread_line_is_disclosed: "p/go-cut",
     a_locked_gradle_module_with_a_script_plugin_is_disclosed: "p/gradle-script-plugin",
     a_gradle_lockfile_without_a_declared_package_is_disclosed: "p/gradle-classpath",
     a_package_locked_for_another_configuration_is_disclosed: "p/gradle-other-scope",
     npm_peer_dependencies_are_disclosed: "p/npm-peer",
+    a_package_json_that_is_a_link_is_disclosed: "o/link-npm",
+    a_cargo_toml_that_is_a_link_is_disclosed: "o/link-cargo",
+    a_pyproject_that_is_a_link_is_disclosed: "o/link-py",
+    a_pom_that_is_a_link_is_disclosed: "o/link-pom",
+    a_csproj_that_is_a_link_is_disclosed: "o/link-csproj",
+    a_package_lock_that_is_a_link_is_disclosed: "o/link-npm-lock",
+    a_cargo_lock_that_is_a_link_is_disclosed: "o/link-cargo-lock",
+    a_uv_lock_that_is_a_link_is_disclosed: "o/link-uv-lock",
+    a_poetry_lock_that_is_a_link_is_disclosed: "o/link-poetry-lock",
+    a_nuget_lock_that_is_a_link_is_disclosed: "o/link-nuget-lock",
+    a_package_json_at_a_path_that_is_not_utf8_is_disclosed: "o/path-npm",
+    a_cargo_toml_at_a_path_that_is_not_utf8_is_disclosed: "o/path-cargo",
+    a_pyproject_at_a_path_that_is_not_utf8_is_disclosed: "o/path-py",
+    a_pom_at_a_path_that_is_not_utf8_is_disclosed: "o/path-pom",
+    a_csproj_at_a_path_that_is_not_utf8_is_disclosed: "o/path-csproj",
+    a_package_json_that_is_not_utf8_is_disclosed: "o/bytes-npm",
+    a_cargo_toml_that_is_not_utf8_is_disclosed: "o/bytes-cargo",
+    a_pyproject_that_is_not_utf8_is_disclosed: "o/bytes-py",
+    a_pom_that_is_not_utf8_is_disclosed: "o/bytes-pom",
+    a_csproj_that_is_not_utf8_is_disclosed: "o/bytes-csproj",
+    links_and_odd_paths_of_other_files_miss_nothing: "o/healthy",
+    a_gradle_script_that_adds_by_code_is_not_read: "x/gradle-adds",
+    a_gradle_script_that_applies_another_is_not_read: "x/gradle-applies",
+    a_cargo_workspace_without_its_member_is_not_read: "x/cargo-member",
+    an_npm_workspace_with_a_linked_member_is_not_read: "x/npm-link",
+    a_pom_without_its_module_is_not_read: "x/pom-outside",
+    a_setup_py_with_a_computed_name_is_not_read: "x/setup-name",
+    a_csproj_that_imports_an_unread_file_is_not_read: "x/nuget-import",
 }
 
 /// A call that does not ask for indirect packages is not marked
@@ -1340,6 +2146,315 @@ fn a_call_that_does_not_ask_stays_complete() {
     }
     let a = answer(&core, "u", "lf_deps_impact", &json!({"repo": "n/npm"}));
     assert_complete(&a);
+}
+
+/// The manifests of a case that were not read in full.
+fn broken_manifests(repo: &str) -> u64 {
+    match repo {
+        "u/npm-broken"
+        | "u/cargo-broken"
+        | "u/pom-broken"
+        | "u/csproj-broken"
+        | "u/nuget-one-broken"
+        | "u/nuget-same-folder"
+        | "u/nuget-props-broken"
+        | "u/py-broken"
+        | "u/py-line"
+        | "u/catalog-broken"
+        | "m/cargo-no-package"
+        | "p/cut"
+        | "p/lock-and-unread"
+        | "p/go-cut" => 1,
+        "s/gitmodules-broken" => 1,
+        "u/csproj-two-broken" => 2,
+        "u/cargo-many" => 7,
+        "o/healthy" => 0,
+        // A lockfile declares nothing.
+        r if r.starts_with("o/link-") && r.ends_with("-lock") => 0,
+        r if r.starts_with("o/") => 1,
+        _ => 0,
+    }
+}
+
+/// The files of a case that leave a dependency for the build to name.
+fn computed_files(repo: &str) -> u64 {
+    match repo {
+        "n/setup-computed"
+        | "n/setup-build"
+        | "n/setup-compiled"
+        | "n/py-dynamic"
+        | "m/setup-kwargs"
+        | "m/setup-kwargs-compiled"
+        | "m/nuget-computed-id"
+        | "c/gradle"
+        | "p/gradle-script-plugin"
+        | "u/cargo-virtual"
+        | "l/workspace-gone"
+        | "c/pom-child" => 1,
+        r if r.starts_with("x/") => 1,
+        _ => 0,
+    }
+}
+
+/// `a` says that `n` manifests were not read, once, and is not complete;
+/// with none it is complete.
+fn assert_manifests(a: &Value, n: u64) {
+    assert_direct(a, n, 0);
+}
+
+/// `a` says that `unread` manifests were not read and that `computed` files
+/// leave a dependency to the build, each once with the files, and is
+/// complete when there is neither.
+fn assert_direct(a: &Value, unread: u64, computed: u64) {
+    assert!(entries(a).is_empty(), "{a}");
+    assert_eq!(a["ok"]["complete"], json!(unread + computed == 0), "{a}");
+    for (reason, noun, n) in [
+        ("manifest_not_read", "manifest(s)", unread),
+        ("computed_dependency", "file(s)", computed),
+    ] {
+        let said: Vec<&Value> = a["ok"]["skipped"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|s| s["reason"] == json!(reason))
+            .collect();
+        assert_eq!(said.len(), usize::from(n > 0), "{reason}: {a}");
+        let Some(said) = said.first() else { continue };
+        assert_eq!(said["count"], json!(n), "{a}");
+        let hint = said["suggested"]["hint"].as_str().unwrap();
+        assert!(hint.starts_with(&format!("{n} {noun} (")), "{hint}");
+        // The files, as `repo@ref:path`, and how many are not named.
+        let (_, named) = hint
+            .rsplit_once("files: ")
+            .or(hint.rsplit_once("search_code: "))
+            .unwrap();
+        let (named, more) = match named.rsplit_once(" and ") {
+            Some((f, m)) => (f, m.strip_suffix(" more").unwrap().parse().unwrap()),
+            None => (named, 0),
+        };
+        assert_eq!(named.split(", ").count() as u64 + more, n, "{hint}");
+        assert!(
+            named
+                .split(", ")
+                .all(|f| f.contains('@') && f.contains(':')),
+            "{hint}"
+        );
+        assert!(
+            a["text"].as_str().unwrap().contains(reason),
+            "the text says it too: {a}"
+        );
+    }
+}
+
+/// The calls that answer from direct declarations, about `c` or `repo`.
+fn direct(repo: &str, c: &str) -> [(&'static str, Value); 6] {
+    [
+        ("lf_deps_dependents", json!({"coordinate": c})),
+        ("lf_deps_dependencies", json!({"repo": repo})),
+        ("lf_deps_publishes", json!({"repo": repo})),
+        ("lf_deps_resolve", json!({"coordinate": c})),
+        ("lf_deps_build_facts", json!({"repo": repo})),
+        (
+            "lf_deps_resolved_versions",
+            json!({"coordinate": c, "include_lock_only": false}),
+        ),
+    ]
+}
+
+/// A manifest that was not read has no rows, direct ones included, so an
+/// answer over it is short whatever was asked. The other cases, healthy or
+/// without a lockfile, are complete.
+#[test]
+fn a_direct_answer_says_which_manifests_were_not_read() {
+    for (repo, c, ..) in CASES {
+        let core = restricted("u", &[&format!("{repo}@refs/heads/main")], Arm::Deps);
+        for (tool, args) in direct(repo, c) {
+            let a = answer(&core, "u", tool, &args);
+            eprintln!("{repo} {tool}: {a}");
+            // A coordinate of another ecosystem has nothing to do with it.
+            let other = *repo == "s/gitmodules-broken" && args.get("coordinate").is_some();
+            let unread = if other { 0 } else { broken_manifests(repo) };
+            // What a repository publishes does not rest on what it uses; the
+            // number of its dependents does, when it publishes anything.
+            let results = &a["ok"]["results"]["results"];
+            let none = tool == "lf_deps_publishes" && results == &json!([]);
+            if none && *repo == "x/setup-name" {
+                // It may publish a package under a name nobody knows.
+                assert!(a.to_string().contains("computed_name"), "{a}");
+                continue;
+            }
+            assert_direct(&a, unread, if none { 0 } else { computed_files(repo) });
+        }
+        let impact = answer(&core, "u", "lf_deps_impact", &json!({"repo": repo}));
+        assert_complete(&impact);
+    }
+}
+
+/// An entry names the files, so that the question can be narrowed or the
+/// file repaired: all of them while they are few, else the first ones and
+/// how many more. One repository and ref is the entry's scope too.
+#[test]
+fn an_entry_names_the_files_that_were_not_read() {
+    let core = restricted("u", &["u/*", "n/go-none"], Arm::Deps);
+    let entry = |c: &str| {
+        let a = answer(&core, "u", "lf_deps_dependents", &json!({"coordinate": c}));
+        let e = a["ok"]["skipped"][0].clone();
+        (
+            e["scope"].clone(),
+            e["suggested"]["hint"].as_str().unwrap().to_string(),
+            a,
+        )
+    };
+    let (scope, hint, _) = entry("npm:left");
+    assert!(
+        hint.ends_with(": n/go-none@side:package.json, u/npm-broken@main:package.json"),
+        "{hint}"
+    );
+    assert_eq!(scope, Value::Null);
+    let (scope, hint, _) = entry("pypi:left");
+    assert!(
+        hint.ends_with(": u/py-broken@main:pyproject.toml, u/py-line@main:requirements.txt"),
+        "{hint}"
+    );
+    assert_eq!(scope, Value::Null);
+    let (scope, hint, _) = entry("maven:org.ex:left");
+    assert!(hint.contains("u/pom-broken@main:pom.xml"), "{hint}");
+    assert_eq!(scope, Value::Null);
+
+    let core = restricted("u", &["u/cargo-many"], Arm::Deps);
+    let a = answer(
+        &core,
+        "u",
+        "lf_deps_dependents",
+        &json!({"coordinate": "cargo:left"}),
+    );
+    assert_manifests(&a, 7);
+    let e = &a["ok"]["skipped"][0];
+    assert_eq!(
+        e["scope"],
+        json!({"repo": "u/cargo-many", "ref": "refs/heads/main"})
+    );
+    let hint = e["suggested"]["hint"].as_str().unwrap();
+    assert!(hint.len() < 2048 && hint.ends_with(" more"), "{hint}");
+    // A line break in a path does not start a line of the answer.
+    assert!(
+        hint.contains("u/cargo-many@main:a\\nsnapshot: x/Cargo.toml"),
+        "{hint}"
+    );
+    assert!(
+        !a["text"].as_str().unwrap().contains("\nsnapshot: x"),
+        "{a}"
+    );
+}
+
+/// A link is named by its own path, never by where it leads, and a path that
+/// is not UTF-8 is named with that byte escaped. A module is asked about by
+/// the name the entry gives.
+#[test]
+fn a_link_and_an_odd_path_are_named_without_a_target() {
+    let core = restricted("u", &["o/*"], Arm::Deps);
+    let ask = |tool: &str, a: Value| answer(&core, "u", tool, &a);
+    let a = ask("lf_deps_dependents", json!({"coordinate": "npm:left"}));
+    assert_manifests(&a, 5);
+    let hint = a["ok"]["skipped"][0]["suggested"]["hint"].as_str().unwrap();
+    assert!(
+        hint.ends_with(
+            ": o/bytes-npm@main:package.json, o/healthy@side:a\\377/package.json, \
+             o/healthy@side:web/package.json, o/link-npm@main:package.json, \
+             o/path-npm@main:a\\377/package.json"
+        ),
+        "{hint}"
+    );
+    for (repo, c, ..) in CASES.iter().filter(|(r, ..)| r.starts_with("o/")) {
+        for (tool, args) in direct(repo, c).into_iter().chain(asking(repo, c)) {
+            let a = ask(tool, args).to_string();
+            assert!(!a.contains("secret-target"), "{a}");
+        }
+    }
+    for (module, n) in [("a\\377", 1), ("a\\377/package.json", 1), ("b", 0)] {
+        let args = json!({"repo": "o/path-npm", "module": module});
+        assert_manifests(&ask("lf_deps_build_facts", args), n);
+    }
+    let graph = std::fs::read(&fixture().full.graph).unwrap();
+    let target = b"secret-target";
+    assert!(!graph.windows(target.len()).any(|w| w == target));
+}
+
+/// Only the manifests the question covers count.
+#[test]
+fn unread_manifests_count_in_the_scope_of_the_question() {
+    let core = restricted("u", &["u/*", "n/go"], Arm::Deps);
+    let ask = |tool: &str, a: Value| answer(&core, "u", tool, &a);
+    // By ecosystem, over every visible repository.
+    for (c, n, computed) in [
+        ("npm:left", 1, 0),
+        ("cargo:left", 8, 1),
+        ("nuget:left", 6, 0),
+        ("go:x.y/z", 0, 0),
+    ] {
+        for tool in ["lf_deps_dependents", "lf_deps_resolve"] {
+            assert_direct(&ask(tool, json!({"coordinate": c})), n, computed);
+        }
+    }
+    // Test and example folders, on request.
+    let wide = json!({"coordinate": "npm:left", "include_nonprimary": true});
+    assert_manifests(&ask("lf_deps_dependents", wide), 2);
+    // A repository's own list is not short because of another one's; the
+    // number of its dependents is.
+    assert_manifests(
+        &ask("lf_deps_dependencies", json!({"repo": "u/npm-empty"})),
+        0,
+    );
+    assert_manifests(&ask("lf_deps_publishes", json!({"repo": "u/npm-empty"})), 1);
+    // One module, and one ecosystem.
+    let facts = |extra: Value| {
+        let mut a = json!({"repo": "u/nuget-one-broken"});
+        for (k, v) in extra.as_object().unwrap() {
+            a[k] = v.clone();
+        }
+        ask("lf_deps_build_facts", a)
+    };
+    assert_manifests(&facts(json!({"module": "A"})), 0);
+    assert_manifests(&facts(json!({"module": "B"})), 1);
+    assert_manifests(&facts(json!({"module": "B/B.csproj"})), 1);
+    assert_manifests(&facts(json!({"coordinate": "npm:left"})), 0);
+    // A call that asks for indirect packages has them in its own entry.
+    for (tool, args) in [
+        ("lf_deps_dependents", json!({"coordinate": "npm:left"})),
+        ("lf_deps_dependencies", json!({"repo": "u/npm-broken"})),
+    ] {
+        let mut args = args;
+        args["include_transitive"] = json!(true);
+        let a = ask(tool, args);
+        assert_eq!(entries(&a).len(), 1, "{a}");
+        assert!(!a.to_string().contains("manifest_not_read"), "{a}");
+    }
+    // The frozen arms answer as they always did.
+    let old = restricted("u", &["u/npm-broken"], Arm::Deps1);
+    for (tool, args) in direct("u/npm-broken", "npm:left") {
+        assert_complete(&answer(&old, "u", tool, &args));
+    }
+}
+
+/// A `.gitmodules` that does not parse has no pins, and is not a matter of
+/// indirect packages: both kinds of call say it.
+#[test]
+fn a_broken_gitmodules_is_disclosed() {
+    let core = restricted("u", &["s/gitmodules-broken"], Arm::Deps);
+    for asked in [false, true] {
+        for (tool, args) in [
+            (
+                "lf_deps_dependents",
+                json!({"coordinate": "git-submodule:h.invalid/x/y", "include_transitive": asked}),
+            ),
+            (
+                "lf_deps_dependencies",
+                json!({"repo": "s/gitmodules-broken", "include_transitive": asked}),
+            ),
+        ] {
+            assert_manifests(&answer(&core, "u", tool, &args), 1);
+        }
+    }
 }
 
 /// A direct row does not settle the question: the same package can be
@@ -1455,9 +2570,12 @@ fn a_graph_without_build_facts_fails_closed() {
         let core = core_on(&f.full, &old, Arc::new(vis), Arm::Deps);
         for (tool, args) in asking(repo, c) {
             let a = answer(&core, "u", tool, &args);
+            // Whatever it holds, it has to be rebuilt.
+            assert_eq!(a["ok"]["complete"], json!(false), "{a}");
+            assert!(a["text"].as_str().unwrap().contains("dep_graph_outdated"));
             match want {
                 Some((m, l)) => assert_disclosed(&a, m, l),
-                None => assert_complete(&a),
+                None => assert!(entries(&a).is_empty(), "{a}"),
             }
         }
     }
@@ -1496,7 +2614,8 @@ fn a_gradle_declaration_only_one_reader_has_is_disclosed() {
 /// that. Hidden is what a graph without it gives.
 #[test]
 fn a_hidden_ref_that_is_asked_for_counts_as_absent() {
-    use lanternfish_deps::facts::indirect::{Query, Unread, unread};
+    use lanternfish_deps::facts::indirect::{Query, unread};
+    use lanternfish_deps::facts::manifests;
     use lanternfish_deps::query::Visible;
     let f = fixture();
     let absent = f.dir.join("absent.db");
@@ -1523,22 +2642,27 @@ fn a_hidden_ref_that_is_asked_for_counts_as_absent() {
             include_nonprimary: true,
             ..Default::default()
         };
-        let got = unread(&full, &q, &vis).unwrap();
-        assert_eq!(
-            got,
-            unread(&absent, &q, &Visible::All).unwrap(),
-            "{asked:?}"
-        );
+        let read = |conn: &rusqlite::Connection, vis: &Visible| {
+            (
+                unread(conn, &q, vis).unwrap(),
+                manifests::unread(conn, &[q], vis).unwrap(),
+                manifests::computed(conn, &[q], vis).unwrap(),
+                manifests::parents(conn, &[q], vis).unwrap(),
+                manifests::unnamed(conn, &[q], None, vis).unwrap(),
+            )
+        };
+        let got = read(&full, &vis);
+        assert_eq!(got, read(&absent, &Visible::All), "{asked:?}");
         if let [(r, n)] = asked.as_slice()
             && !bob_sees(r, n)
         {
             hidden += 1;
-            assert_eq!(got, Unread::default(), "{asked:?}");
+            assert_eq!(got, Default::default(), "{asked:?}");
             // It has something to hide.
-            assert_ne!(unread(&full, &q, &Visible::All).unwrap(), got, "{asked:?}");
+            assert_ne!(read(&full, &Visible::All), got, "{asked:?}");
         }
     }
-    assert_eq!(hidden, 10);
+    assert_eq!(hidden, 28);
 }
 
 /// A file that gave no module is asked about by its path or its folder.
@@ -1576,12 +2700,30 @@ fn frozen_arms_are_unchanged() {
     }
 }
 
-/// bob does not see nine repositories with unread indirect packages, nor
-/// one branch of a repository he does see.
+/// bob does not see sixteen repositories with unread indirect packages, nor
+/// one branch of three repositories he does see.
 const BOB: &[&str] = &[
     "n/*",
     "u/*",
     "p/*",
+    "l/*",
+    "s/*",
+    "m/*",
+    "h/*",
+    "c/*",
+    "o/*",
+    "x/gradle-adds",
+    "!o/link-npm",
+    "!o/link-npm-lock",
+    "!o/link-cargo-lock",
+    "!o/link-poetry-lock",
+    "!o/path-npm",
+    "!o/bytes-npm",
+    "!o/healthy@refs/heads/side",
+    "!c/pom-parent",
+    "!m/cargo-no-package",
+    "!l/name-only-yarn",
+    "!s/gitmodules-broken",
     "!u/npm-broken",
     "!u/cargo-lone",
     "!u/pom-broken",
@@ -1592,20 +2734,34 @@ const BOB: &[&str] = &[
     "!n/cargo-nolock",
     "!n/maven",
     "!n/npm@refs/heads/side",
+    "!n/go-none@refs/heads/side",
 ];
 fn bob_sees(repo: &str, rf: &str) -> bool {
+    if repo.starts_with("x/") {
+        return repo == "x/gradle-adds";
+    }
     !matches!(
         repo,
         "n/yarn"
             | "n/cargo-nolock"
             | "n/maven"
+            | "m/cargo-no-package"
+            | "c/pom-parent"
+            | "l/name-only-yarn"
+            | "s/gitmodules-broken"
             | "u/npm-broken"
             | "u/cargo-lone"
             | "u/pom-broken"
             | "u/nuget-one-broken"
             | "p/edited"
             | "p/uv-workspace"
-    ) && !(repo == "n/npm" && rf == "refs/heads/side")
+            | "o/link-npm"
+            | "o/link-npm-lock"
+            | "o/link-cargo-lock"
+            | "o/link-poetry-lock"
+            | "o/path-npm"
+            | "o/bytes-npm"
+    ) && !(matches!(repo, "n/npm" | "n/go-none" | "o/healthy") && rf == "refs/heads/side")
 }
 
 fn normalize(answers: &[Value]) -> Vec<String> {
@@ -1644,6 +2800,7 @@ fn hidden_repositories_and_refs_read_as_absent() {
             "lf_deps_dependencies",
             json!({"repo": repo, "include_transitive": true, "include_nonprimary": true}),
         ));
+        calls.extend(direct(repo, c));
         let every = json!({"coordinate": c.replace("deep", "left"), "range": ">=1.0"});
         calls.push((
             "verify_claims",
@@ -1698,16 +2855,47 @@ fn hidden_repositories_and_refs_read_as_absent() {
         unclaimed,
         partial: 0,
     };
-    assert_gap(&npm, g(6, 3, 3));
+    assert_gap(&npm, g(11, 3, 3));
+    let direct = json!({"coordinate": "npm:left"});
+    assert_direct(&answer(&a, "bob", "lf_deps_dependents", &direct), 0, 1);
+    let nuget = json!({"coordinate": "nuget:left"});
+    assert_direct(&answer(&a, "bob", "lf_deps_dependents", &nuget), 8, 1);
     // A caller who sees everything counts them all.
-    let all = restricted("alice", &["n/*", "u/*", "p/*"], Arm::Deps);
+    let all = restricted(
+        "alice",
+        &[
+            "n/*", "u/*", "p/*", "l/*", "s/*", "m/*", "h/*", "c/*", "o/*", "x/*",
+        ],
+        Arm::Deps,
+    );
+    assert_direct(&answer(&all, "alice", "lf_deps_dependents", &direct), 7, 2);
+    assert_direct(&answer(&all, "alice", "lf_deps_dependents", &nuget), 9, 2);
+    // Who may publish what an edge leads to, and which parent is known, are
+    // said over the visible repositories too.
+    let uses = json!({"repo": "n/pip-plain"});
+    let reason = |c: &Core, who: &str, args: &Value, r: &str| -> bool {
+        let a = answer(c, who, "lf_deps_dependencies", args);
+        let said = a["ok"]["skipped"].as_array().unwrap();
+        said.iter().any(|s| s["reason"] == json!(r))
+    };
+    assert!(reason(&all, "alice", &uses, "publisher_not_read"));
+    let python = answer(&a, "bob", "lf_deps_dependencies", &uses);
+    assert!(!python.to_string().contains("x/setup-name"), "{python}");
+    let child = json!({"repo": "c/pom-child"});
+    assert!(reason(&a, "bob", &child, "parent_not_read"));
+    assert!(!reason(&all, "alice", &child, "parent_not_read"));
+    // The parent that defines a property is hidden from bob: the child reads
+    // the same for both.
+    let pom = json!({"repo": "c/pom-child"});
+    assert_direct(&answer(&a, "bob", "lf_deps_dependencies", &pom), 0, 1);
+    assert_direct(&answer(&all, "alice", "lf_deps_dependencies", &pom), 0, 1);
     let npm = answer(
         &all,
         "alice",
         "lf_deps_dependents",
         &json!({"coordinate": "npm:deep", "include_transitive": true}),
     );
-    assert_gap(&npm, g(7, 5, 4));
+    assert_gap(&npm, g(13, 6, 11));
 }
 
 /// The live texts say what is not covered.
@@ -1743,11 +2931,17 @@ fn dependencies_counts_the_modules_of_the_repo() {
         match (*repo, *want) {
             // Its Cargo module too.
             ("n/multi", _) => assert_disclosed(&a, 3, 2),
+            // Not a matter of indirect packages, and said all the same.
+            ("s/gitmodules-broken", _) => assert_manifests(&a, 1),
             (_, Read | Nothing) => assert_complete(&a),
             _ => assert_gap(&a, want.gap()),
         }
-        assert_complete(&ask(json!({"repo": repo})));
-        assert_complete(&ask(json!({"repo": repo, "include_transitive": false})));
+        for plain in [
+            json!({"repo": repo}),
+            json!({"repo": repo, "include_transitive": false}),
+        ] {
+            assert_direct(&ask(plain), broken_manifests(repo), computed_files(repo));
+        }
     }
     // Every ref of the repository the caller sees, and no other repository.
     let core = restricted("u", &["n/*"], Arm::Deps);

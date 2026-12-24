@@ -56,8 +56,8 @@ use std::collections::{BTreeMap, HashSet};
 
 use lanternfish_deps::Coordinate;
 use lanternfish_deps::Scope as DepScope;
-use lanternfish_deps::facts::indirect;
 use lanternfish_deps::facts::serve as facts;
+use lanternfish_deps::facts::{indirect, manifests};
 use lanternfish_deps::query::{
     self, DependenciesOut, EdgeOut, Filters, IMPACT_DEFAULT_SCOPES, ImpactOut, Visible, cite,
     parse_coordinate,
@@ -495,6 +495,11 @@ fn budget_v() -> V {
     )
 }
 
+/// Why no claim that rests on a missing row is settled over the graph of
+/// another version.
+const OUTDATED: &str = "the dependency graph was built by an older version and may miss \
+                        declarations without saying so; it has to be rebuilt";
+
 /// The verdict of a claim that rests on no other row, over a ref whose
 /// indirect packages are not all in the graph.
 fn indirect_gap_v(at: &str) -> V {
@@ -604,6 +609,8 @@ pub(crate) struct Call<'a> {
     /// The caller's visible refs the graph does not cover, loaded on the
     /// first graph read ([`crate::deps::uncovered_refs`]).
     uncovered: Option<HashSet<(String, String)>>,
+    /// Whether another version built the graph, once looked up.
+    outdated: Option<bool>,
 }
 
 /// A call-level failure (cancellation, internal): fails the whole call.
@@ -736,7 +743,7 @@ pub fn call(
     // D104: verdicts drawn from the graph rest on the refs it covers; a
     // visible ref it does not cover is disclosed, as by the deps tools.
     let short = c.graph_shortfall()?;
-    let whole = short.is_none();
+    let whole = short.is_empty();
     skipped.extend(short);
     serde_json::to_value(Envelope {
         query_note: a.claims.iter().find_map(crate::meta::query_note_in),
@@ -848,6 +855,7 @@ impl<'a> Call<'a> {
             coverage: !core.toolset().arm().is_frozen_deps(),
             graph_read: false,
             uncovered: None,
+            outdated: None,
         }
     }
 
@@ -1329,12 +1337,39 @@ impl Call<'_> {
     /// the whole view, as the `lf_deps_*` tools count them. A hidden ref
     /// never enters the count. `None` on a frozen deps arm, when no claim
     /// read the graph, or when every visible ref is covered.
-    pub(crate) fn graph_shortfall(&mut self) -> Result<Option<Skipped>, Fatal> {
+    ///
+    /// With it the entry of a graph that an earlier version built
+    /// (`dep_graph_outdated`): its notes lack what this version looks for.
+    pub(crate) fn graph_shortfall(&mut self) -> Result<Vec<Skipped>, Fatal> {
         if !self.coverage || !self.graph_read || self.db.is_none() {
-            return Ok(None);
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        if self.outdated()? {
+            out.push(crate::deps::dep_graph_outdated_skip());
         }
         let n = self.uncovered()?.len() as u64;
-        Ok((n > 0).then(|| crate::deps::no_dep_graph_skip(n)))
+        if n > 0 {
+            out.push(crate::deps::no_dep_graph_skip(n));
+        }
+        Ok(out)
+    }
+
+    /// Whether another version built the graph (looked up once). Then the
+    /// absence of a row, or of a note on a file, settles nothing. `false` on
+    /// a frozen deps arm.
+    fn outdated(&mut self) -> Result<bool, Fatal> {
+        if !self.coverage {
+            return Ok(false);
+        }
+        if let Some(o) = self.outdated {
+            return Ok(o);
+        }
+        let o = self
+            .db()?
+            .with(|conn| Ok(!lanternfish_deps::facts::store::is_current(conn)))?;
+        self.outdated = Some(o);
+        Ok(o)
     }
 
     /// Why a verdict on `eco` that rests on there being no other row is not
@@ -1352,6 +1387,9 @@ impl Call<'_> {
     ) -> Result<Option<V>, Fatal> {
         if !self.coverage {
             return Ok(None);
+        }
+        if self.outdated()? {
+            return Ok(Some(V::unv("model_incomplete", OUTDATED)));
         }
         self.charge_graph(1);
         let refs = HashSet::from([(t.id.clone(), t.ref_name.clone())]);
@@ -1374,7 +1412,7 @@ impl Call<'_> {
                 format!("a dependency file of {at} gave no module; what it names is not known"),
             ))
         } else {
-            None
+            self.not_read(t, vis, eco, module)?
         })
     }
 
@@ -1398,7 +1436,18 @@ impl Call<'_> {
     }
 
     /// Why the snapshot's declarations may be incomplete, if they may.
-    fn incomplete(model: &facts::SnapshotModel, deps: &DependenciesOut) -> Option<String> {
+    fn incomplete(
+        &mut self,
+        model: &facts::SnapshotModel,
+        deps: &DependenciesOut,
+    ) -> Result<Option<String>, Fatal> {
+        Ok(match self.outdated()? {
+            true => Some(OUTDATED.into()),
+            false => Self::unmodelled(model, deps),
+        })
+    }
+
+    fn unmodelled(model: &facts::SnapshotModel, deps: &DependenciesOut) -> Option<String> {
         if !model.computed {
             return Some("the graph has no build-fact model to check completeness".into());
         }
@@ -1418,6 +1467,51 @@ impl Call<'_> {
             return Some(format!("the build files have parser diagnostics ({code})"));
         }
         None
+    }
+
+    /// Why there may be one more declaration of `eco` in the claimed ref, or
+    /// in `module`, than the graph has rows with a usable name: the files that
+    /// the direct answers of the deps tools name as not read in full. `None`
+    /// on a frozen deps arm.
+    fn not_read(
+        &mut self,
+        t: &Tgt,
+        vis: &Visible,
+        eco: lanternfish_deps::Ecosystem,
+        module: Option<&str>,
+    ) -> Result<Option<V>, Fatal> {
+        if !self.coverage {
+            return Ok(None);
+        }
+        self.charge_graph(1);
+        let refs = HashSet::from([(t.id.clone(), t.ref_name.clone())]);
+        let q = [indirect::Query {
+            ecosystem: Some(eco),
+            refs: Some(&refs),
+            module,
+            include_nonprimary: true,
+        }];
+        let first = self.db()?.with(|conn| {
+            let find = || -> anyhow::Result<Option<(String, String, String)>> {
+                let (unseen, inherited) = manifests::parents(conn, &q, vis)?;
+                let all = [
+                    manifests::unread(conn, &q, vis)?,
+                    manifests::computed(conn, &q, vis)?,
+                    unseen,
+                    inherited,
+                ];
+                Ok(all
+                    .into_iter()
+                    .find_map(|mut u| u.files.pop_first())
+                    .map(|f| f.0))
+            };
+            find().map_err(|_| crate::oplog::internal_at("claims.not_read", "deps_store"))
+        })?;
+        Ok(first.map(|(repo, rf, path)| {
+            let at = cite(&repo, &rf, &path, None);
+            let why = format!("{at} may declare more than the graph has rows for");
+            V::unv("model_incomplete", why).ev([at])
+        }))
     }
 
     /// The text belt (§2.3 check 4): a mention of `needle` in a build
@@ -1477,8 +1571,12 @@ impl Call<'_> {
         deps: &DependenciesOut,
         c: &Coordinate,
     ) -> Result<Option<V>, Fatal> {
-        if let Some(why) = Self::incomplete(model, deps) {
+        if let Some(why) = self.incomplete(model, deps)? {
             return Ok(Some(V::unv("model_incomplete", why)));
+        }
+        let vis = self.dvis(t);
+        if let Some(v) = self.not_read(t, &vis, c.ecosystem, None)? {
+            return Ok(Some(v));
         }
         self.mention(t, last_segment(c))
     }
@@ -2014,7 +2112,7 @@ impl Call<'_> {
             .ev([n.cite.clone()]));
         }
         let deps = self.dependencies(t, &vis, false)?;
-        if let Some(why) = Self::incomplete(&model, &deps) {
+        if let Some(why) = self.incomplete(&model, &deps)? {
             return Ok(V::unv("model_incomplete", why));
         }
         Ok(V::con(
