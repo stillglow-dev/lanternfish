@@ -199,7 +199,7 @@ impl Fx {
     }
 
     fn current(&self) -> Option<Current> {
-        read_current(&self.dir())
+        read_current(&self.dir()).unwrap()
     }
 
     fn current_bytes(&self) -> Vec<u8> {
@@ -1512,16 +1512,17 @@ fn the_log_says_what_happened() {
     let named = said.matches("other-").count() + said.matches("notes.txt").count();
     assert_eq!(named, 5, "{said}");
 
-    // What cannot be removed at the end of a build.
-    let (dir, aside) = (fx.dir(), fx.root.join("aside"));
+    // At the end of a build nothing goes when `CURRENT` cannot be read.
+    let current = fx.dir().join(CURRENT_FILE);
     let h = fx.host_of(With(move |_: &BuildInput<'_>| {
-        std::fs::rename(&dir, &aside).unwrap();
+        std::fs::write(&current, "").unwrap();
+        std::fs::set_permissions(&current, std::fs::Permissions::from_mode(0o000)).unwrap();
         panic!("this build panics");
     }));
     let l = logged(&h);
     let at_end = [failed[0], "deps_cleanup_failed", failed[1]];
     assert_eq!(names(&l)[1..], at_end);
-    assert!(l[2]["error"].as_str().unwrap().contains("listing"), "{l:?}");
+    assert!(l[2]["error"].as_str().unwrap().contains("CURRENT"), "{l:?}");
 }
 
 /// The free space is that of `data_dir`, where the graph goes.
