@@ -279,8 +279,8 @@ fn has_incomplete(toolset: &Toolset) -> bool {
 }
 
 /// The fields of the tool error object, as [`ToolError`] serializes them
-/// with every field set; without `incomplete`'s four (R92) when
-/// `!incomplete`.
+/// with every field set; without `incomplete`'s four and `query_note` (R92)
+/// when `!incomplete`: only an arm that offers `on_incomplete` sends them.
 fn tool_error_fields(incomplete: bool) -> Vec<String> {
     let full = ToolError {
         code: ErrorCode::Internal,
@@ -296,9 +296,16 @@ fn tool_error_fields(incomplete: bool) -> Vec<String> {
             skipped: Value::Array(Vec::new()),
             index_lag_s: Some(0),
         })),
+        query_note: true,
         rev_term: false,
     };
-    let only_incomplete = ["complete", "truncation", "skipped", "index_lag_s"];
+    let only_incomplete = [
+        "complete",
+        "truncation",
+        "skipped",
+        "index_lag_s",
+        "query_note",
+    ];
     match serde_json::to_value(&full) {
         Ok(Value::Object(o)) => o
             .keys()
@@ -613,6 +620,8 @@ fn components(toolset: &Toolset) -> Value {
                 "description": "on incomplete: the refused answer's own skipped[] (post-ACL)"}),
             "index_lag_s" => json!({"type": "integer", "minimum": 0,
                 "description": "on incomplete, where the index is tracked: the refused answer's index_lag_s"}),
+            "query_note" => json!({"type": "string",
+                "description": "on a refused answer: its query_note (the query holds U+FFFD)"}),
             _ => json!({}),
         };
         props.insert(f.clone(), schema);

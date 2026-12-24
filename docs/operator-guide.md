@@ -1167,7 +1167,7 @@ Zoekt's `NumContextLines` is honoured from 0 to 5 (the limit of the tools' `cont
 
 The agent tools (`/mcp` and `/v1/tools/<name>`) always say when an answer is short: `complete: false`, with `skipped[]` naming what was not searched. An agent that ignores both can still conclude "no caller is left" from a short list. For agents that run audits, migrations or clean-ups, the tools of the default tool set (`[serve] arm = "default"`, the default) take **`on_incomplete`**:
 - `"disclose"` (the default): the answer as always, with `complete: false` and `skipped[]`.
-- `"error"`: an answer with a shortfall is refused with the tool error **`incomplete`** (HTTP 422; over MCP, a tool error). The error names the shortfall and carries the answer's own `skipped[]`, `truncation` and, where the index is tracked, `index_lag_s`. It never carries a result row.
+- `"error"`: an answer with a shortfall is refused with the tool error **`incomplete`** (HTTP 422; over MCP, a tool error). The error names the shortfall and carries the answer's own `skipped[]`, `truncation` and, where the index is tracked, `index_lag_s`. It carries the answer's `query_note` too, when the query holds U+FFFD. It never carries a result row.
 
 The rule is `/api/search`'s. A page is not a shortfall, so it is answered in both modes: a stop at the caller's own `k` or `per_repo_limit`, and a response-size cut that returns its continuation (`cursor`, `results.cursor`, `next_after` or `next_offset`; `list_repos`'s own `limit` is one). Follow the continuation or raise `k`; each page is checked on its own. Everything else is refused in `"error"` mode, whatever `complete` says:
 - a repo or ref in the call's scope that is not indexed, held, stale or failing to sync;
