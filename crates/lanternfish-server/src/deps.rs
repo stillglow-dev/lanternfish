@@ -120,8 +120,7 @@ const INDIRECT_TEXT: &str = "Indirect packages (pulled in by another package) ar
 Go (go 1.17+), uv, poetry and compiled requirements files, NuGet lockfiles and Gradle lockfiles, \
 not for npm, yarn, pnpm, bun, Cargo or Maven, nor without a lockfile. When they are asked for and \
 a module in scope lacks them, the answer is complete=false with indirect_not_read in skipped: no \
-row is then not proof that a package is unused. build_requirements_not_read says the same of what \
-the build requirements of a Python project pull in.";
+row is then not proof that a package is unused.";
 
 /// A read-only dependency graph, shared by every request.
 #[derive(Clone)]
