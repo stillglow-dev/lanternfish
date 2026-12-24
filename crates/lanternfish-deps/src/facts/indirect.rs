@@ -38,6 +38,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::js::PNPMFILES;
 use crate::jvm::gradle::is_build_logic_source;
 use crate::model::{
     Ecosystem, ModuleRole, computed_name, normalize_name, not_in_full, unclaimed_lock,
@@ -99,7 +100,10 @@ enum Gap {
 pub(super) fn ecosystem_of(path: &str) -> Option<Ecosystem> {
     let b = basename(path);
     match b {
-        "package.json" | "pnpm-workspace.yaml" | ".yarnrc.yml" => return Some(Ecosystem::Npm),
+        "package.json" | "pnpm-workspace.yaml" | ".yarnrc.yml" | ".npmrc" => {
+            return Some(Ecosystem::Npm);
+        }
+        b if PNPMFILES.contains(&b) => return Some(Ecosystem::Npm),
         "go.mod" | "go.work" => return Some(Ecosystem::Go),
         "Cargo.toml" => return Some(Ecosystem::Cargo),
         "pyproject.toml" | "setup.cfg" | "setup.py" => return Some(Ecosystem::Pypi),

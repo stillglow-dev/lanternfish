@@ -1049,9 +1049,9 @@ fn workspaces_in_each_other_take_one_step_each() {
         crate::globs::STEPS.get()
     };
     // One for each file that can name members, one for what of it is not
-    // read, and one more for the parent, from which the path is as long as
-    // the glob.
-    assert_eq!(steps(100), 3 * (100 * 99 / 2) + 99);
+    // read, one for the search that tells the tools apart, and one more for
+    // the parent, from which the path is as long as the glob.
+    assert_eq!(steps(100), 4 * (100 * 99 / 2) + 99);
 }
 
 /// A glob counts however many folders it has.
@@ -2914,6 +2914,34 @@ fn a_workspace_that_names_a_package_can_leave_it_in_doubt() {
     };
     assert_eq!(of(""), "read");
     assert_eq!(of(r#","!p/{x,y}""#), NOT_COMPARED);
+}
+
+/// The rows and the lockfile go by the same workspace. Where a pattern has a
+/// form that the tools do not read alike, the package may be no member, so
+/// the lockfile is not compared for it.
+#[test]
+fn a_member_by_a_form_that_the_tools_do_not_share_is_not_compared() {
+    let of = |glob: &str| {
+        let root = format!(r#"{{"packageManager":"npm@11.0.0","workspaces":["{glob}"]}}"#);
+        let x = r#"{"name":"x","dependencies":{"a":"1"}}"#;
+        let lock = v3(&[
+            &format!(r#""":{root}"#),
+            r#""node_modules/a":{"version":"1.2.0"}"#,
+            r#""node_modules/x":{"resolved":"p/x","link":true}"#,
+            r#""p/x":{"dependencies":{"a":"1"}}"#,
+        ]);
+        let got = join(&[
+            ("package.json", &root),
+            ("package-lock.json", &lock),
+            ("p/x/package.json", x),
+        ]);
+        assert_eq!(got.lockfile("p/x/package.json"), "package-lock.json");
+        got.state("p/x/package.json")
+    };
+    assert_eq!(of("p/*"), "read");
+    assert_eq!(of("!!p/*"), "read");
+    assert_eq!(of("p/*/package.json"), NOT_COMPARED);
+    assert_eq!(of("/p/*"), NOT_COMPARED);
 }
 
 /// Of two workspaces that may name a package it is the nearer one that is in

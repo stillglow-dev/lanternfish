@@ -465,7 +465,13 @@ fn exclusion_covers_every_ecosystem_and_no_manifest() {
             &conn,
             "SELECT path FROM diagnostic WHERE code = 'excluded-by-config' ORDER BY path"
         ),
-        ["Cargo.lock", "go.sum", "gradle.lockfile", "poetry.lock"]
+        [
+            "Cargo.lock",
+            "bun.lock",
+            "go.sum",
+            "gradle.lockfile",
+            "poetry.lock"
+        ]
     );
     assert_eq!(
         occurrences(&conn),
@@ -1568,7 +1574,7 @@ fn a_graph_of_an_older_resolver_is_outdated() {
     drop(build_with_real_readers(&repo, &opts()));
     let conn = Connection::open(repo.root.join("g.db")).unwrap();
     assert!(is_current(&conn));
-    for old in 5..=11 {
+    for old in 5..=12 {
         let sql = "UPDATE meta SET value = ?1 WHERE key = 'bf_resolver_version'";
         assert_eq!(conn.execute(sql, [old.to_string()]).unwrap(), 1);
         assert!(!is_current(&conn), "{old}");

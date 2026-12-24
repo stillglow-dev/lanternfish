@@ -78,8 +78,12 @@ use crate::version::Version;
 /// Cargo package or an npm package is the one that the tool finds, so a
 /// package can move to another one, and its versions with it; and a lockfile
 /// that the build was told not to read is noted. That was made beside 6 to
-/// 11 and still wrote 5, so no graph with a lower number has all of it.
-pub const RESOLVER_VERSION: &str = "12";
+/// 11 and still wrote 5, so no graph with a lower number has all of it. 13:
+/// a package of npm has the name that is in its folder or that an override
+/// gives it, hooks of pnpm, plugins of yarn and other roots that a package
+/// can have are noted, and what an MSBuild condition decides is marked. That
+/// was made beside 12 and still wrote 11.
+pub const RESOLVER_VERSION: &str = "13";
 
 /// Hops per candidate (design §8): longer chains are `chain_cap`.
 pub const MAX_HOPS: usize = 64;
