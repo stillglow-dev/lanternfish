@@ -18,7 +18,7 @@ use super::{
     gradle_reach, join, logic_dir, script_kind,
 };
 use crate::model::{DiagCode, Severity, not_in_full};
-use crate::parser::ups;
+use crate::parser::{Gitlink, ups};
 use crate::work::step;
 use gradle_reach::{Named, Reach};
 
@@ -301,8 +301,14 @@ fn paths_of(path: &str, at: &str) -> impl Iterator<Item = String> {
 impl Gradle<'_> {
     /// Fill [`super::Project::conventions`], and note every settings and
     /// build script that may add a dependency which has no row.
-    pub(super) fn link(&mut self, files: &Files<'_>, symlinks: &[String], out: &mut Out<'_>) {
-        let found = self.find_unread(files, symlinks);
+    pub(super) fn link(
+        &mut self,
+        files: &Files<'_>,
+        symlinks: &[String],
+        submodules: &[Gitlink],
+        out: &mut Out<'_>,
+    ) {
+        let found = self.find_unread(files, symlinks, submodules);
         for (p, c) in self.projects.iter_mut().zip(found.conventions) {
             p.conventions = c;
         }
@@ -320,7 +326,7 @@ impl Gradle<'_> {
         }
     }
 
-    fn find_unread(&self, files: &Files<'_>, symlinks: &[String]) -> Found {
+    fn find_unread(&self, files: &Files<'_>, symlinks: &[String], submodules: &[Gitlink]) -> Found {
         let plugins = Plugins::new(self, files);
         let mut links = Links::default();
         let mut found = Found::default();
@@ -424,7 +430,16 @@ impl Gradle<'_> {
             .iter()
             .filter(|&&r| registered.get(r).copied().flatten().is_none())
             .filter_map(|&r| files.registered.get(r).map(|(dir, ..)| *dir));
-        let scopes = Scopes::new(self, files, lost);
+        let mut scopes = Scopes::new(self, files, lost);
+        let linked: HashSet<&str> = symlinks.iter().map(String::as_str).collect();
+        let submodules: HashSet<&str> = submodules.iter().map(|g| g.path.as_str()).collect();
+        // Every build includes its `buildSrc`, whose plugins are not seen
+        // when it is a link or a submodule.
+        let away = |d: String| linked.contains(d.as_str()) || submodules.contains(d.as_str());
+        let roots: HashSet<&str> = self.projects.iter().map(|p| p.root.as_str()).collect();
+        let roots = roots.into_iter();
+        let without = roots.filter(|root| join(root, "buildSrc").is_some_and(away));
+        scopes.hidden.extend(without);
         // What an included build may hold whose sources are not read.
         let foreign = links.node();
         if !scopes.unread.is_empty() || !scopes.hidden.is_empty() {
@@ -579,7 +594,6 @@ impl Gradle<'_> {
         links.settle();
 
         // Settings scripts.
-        let linked: HashSet<&str> = symlinks.iter().map(String::as_str).collect();
         for (root, &s) in &self.settings {
             if let Some((line, msg)) = links.adds(s) {
                 found.notes.push((s, line, msg));
@@ -587,8 +601,11 @@ impl Gradle<'_> {
             if let Some(line) = self.settings_facts(root).and_then(|f| f.build_file) {
                 found.notes.push((s, Some(line), not_in_full::BUILD_FILE));
             }
-            if let Some(line) = self.linked_project(root, &linked) {
+            if let Some(line) = self.project_in(root, &linked) {
                 found.notes.push((s, Some(line), not_in_full::LINK));
+            }
+            if let Some(line) = self.project_in(root, &submodules) {
+                found.notes.push((s, Some(line), not_in_full::MEMBER));
             }
         }
 
@@ -797,10 +814,10 @@ impl Gradle<'_> {
         found
     }
 
-    /// The line of an `include(":a")` whose folder, or one above it, is a
-    /// symbolic link.
-    fn linked_project(&self, root: &str, symlinks: &HashSet<&str>) -> Option<u32> {
-        if symlinks.is_empty() {
+    /// The line of an `include(":a")` whose folder, or one above it, is in
+    /// `away`: the symbolic links or the submodules of the snapshot.
+    fn project_in(&self, root: &str, away: &HashSet<&str>) -> Option<u32> {
+        if away.is_empty() {
             return None;
         }
         let f = self.settings_facts(root)?;
@@ -817,7 +834,7 @@ impl Gradle<'_> {
                     Some(d) => (*d).to_string(),
                     None => path.trim_start_matches(':').replace(':', "/"),
                 };
-                join(root, &dir).is_some_and(|d| ups(&d).any(|d| symlinks.contains(d)))
+                join(root, &dir).is_some_and(|d| ups(&d).any(|d| away.contains(d)))
             })
             .map(|(_, line)| *line)
     }

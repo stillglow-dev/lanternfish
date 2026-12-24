@@ -165,7 +165,8 @@ pub trait EcosystemParser: Send + Sync + std::fmt::Debug {
 /// gitlink as a file; `.gitmodules` maps its path to a URL.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Gitlink {
-    /// Path of the submodule, relative to the root tree.
+    /// Path of the submodule, relative to the root tree. Of one that is not
+    /// UTF-8 each part that is not text stands as U+FFFD.
     pub path: String,
     /// The pinned commit in the submodule's repo.
     pub commit: String,
@@ -234,16 +235,15 @@ pub fn symlinks(entries: &[TreeEntry]) -> Vec<String> {
         .collect()
 }
 
-/// The gitlink entries of a tree listing (UTF-8 paths only).
+/// The gitlink entries of a tree listing, with their paths written as in
+/// [`symlinks`]: one that is not text can be the folder of a member too.
 pub fn gitlinks(entries: &[TreeEntry]) -> Vec<Gitlink> {
     entries
         .iter()
         .filter(|e| e.mode == EntryMode::Gitlink)
-        .filter_map(|e| {
-            Some(Gitlink {
-                path: e.path_str()?.to_string(),
-                commit: e.oid.clone(),
-            })
+        .map(|e| Gitlink {
+            path: String::from_utf8_lossy(&e.path).into_owned(),
+            commit: e.oid.clone(),
         })
         .collect()
 }
@@ -955,6 +955,10 @@ mod tests {
         let named = [entry(EntryMode::Gitlink, "vendor/go.mod", 0), odd];
         let (none, notes) = select(&named, &parsers, &Limits::DEFAULT);
         assert!(none.is_empty() && notes.is_empty(), "{notes:?}");
+
+        // A workspace can have a member in it all the same.
+        let paths: Vec<String> = gitlinks(&named).into_iter().map(|g| g.path).collect();
+        assert_eq!(paths, ["vendor/go.mod", "\u{FFFD}/go.mod"]);
 
         let mut with_link = entries.clone();
         with_link.push(TreeEntry {

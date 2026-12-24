@@ -169,9 +169,10 @@ impl EcosystemParser for PythonDotnetParser {
                 py.push(f);
             }
         }
-        run_python(&py, input.symlinks, &mut out);
+        let submodules: Vec<String> = input.gitlinks.iter().map(|g| g.path.clone()).collect();
+        run_python(&py, input.symlinks, &submodules, &mut out);
         let links = input.symlinks.iter().map(String::as_str);
-        let away = links.chain(input.gitlinks.iter().map(|g| g.path.as_str()));
+        let away = links.chain(submodules.iter().map(String::as_str));
         run_dotnet(&net, away.map(str::to_string).collect(), &mut out);
         let mut o = out.o;
         crate::published::annotate(input, &mut o);
@@ -689,7 +690,12 @@ struct PyModuleInfo {
     name: Option<String>,
 }
 
-fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
+fn run_python(
+    files: &[&SourceFile],
+    symlinks: &[String],
+    submodules: &[String],
+    out: &mut Out<'_>,
+) {
     let mut drafts: BTreeMap<String, PyDraft<'_>> = BTreeMap::new();
     for f in files {
         let d = drafts
@@ -818,7 +824,7 @@ fn run_python(files: &[&SourceFile], symlinks: &[String], out: &mut Out<'_>) {
         pending.push((info, decls));
     }
 
-    note_python_members(found, files, symlinks, out);
+    note_python_members(found, files, symlinks, submodules, out);
     if !sources.is_empty() {
         let max = out.limits.max_facts_per_file;
         apply_uv_sources(&sources, &mut pending, max);
@@ -1191,11 +1197,12 @@ fn python_workspaces<'f>(
 }
 
 /// Note the workspaces with a member that has no pyproject.toml here: not
-/// in the tree, or a symbolic link.
+/// in the tree, a symbolic link or a submodule.
 fn note_python_members(
     found: Vec<(&SourceFile, u32, Workspace<'_>)>,
     files: &[&SourceFile],
     symlinks: &[String],
+    submodules: &[String],
     out: &mut Out<'_>,
 ) {
     if found.is_empty() {
@@ -1207,7 +1214,7 @@ fn note_python_members(
         .map(|f| dirname(&f.path))
         .collect();
     let (roots, all): (Vec<_>, Vec<_>) = found.into_iter().map(|(f, l, w)| ((f, l), w)).unzip();
-    let notes = crate::members::notes(&all, symlinks, &have);
+    let notes = crate::members::notes_with_submodules(&all, symlinks, submodules, &have);
     for ((f, line), found) in roots.into_iter().zip(notes) {
         if let Some(msg) = found.note {
             out.info(f.at(Some(line)), DiagCode::UnevaluatedExpression, msg);
@@ -8321,6 +8328,67 @@ fast =
         }
     }
 
+    /// The tree has nothing of what is in a submodule, and uv finds the
+    /// projects that are checked out there: at, above and below the folder.
+    #[test]
+    fn a_python_member_in_a_submodule_is_noted() {
+        for tool in ["uv", "rye"] {
+            let note = |members: &str, submodule: &str, link: &str| {
+                let text = format!("[tool.{tool}.workspace]\n{members}\n");
+                let of = |path: &str| (!path.is_empty()).then(|| path.to_string());
+                let gitlinks: Vec<_> = of(submodule)
+                    .into_iter()
+                    .map(|path| crate::parser::Gitlink {
+                        path,
+                        commit: "c".repeat(40),
+                    })
+                    .collect();
+                let symlinks: Vec<String> = of(link).into_iter().collect();
+                let out = PythonDotnetParser.parse(&ParseInput {
+                    snapshot: &snap(),
+                    files: &[
+                        file("pyproject.toml", &text),
+                        file("p/a/pyproject.toml", "[project]\nname = \"a\"\n"),
+                    ],
+                    unread: &[],
+                    gitlinks: &gitlinks,
+                    symlinks: &symlinks,
+                    superproject_url: "",
+                    limits: &Limits::DEFAULT,
+                });
+                let mut notes = out.diagnostics.iter().filter(|d| {
+                    assert_eq!(d.provenance.line, Some(2));
+                    d.message.starts_with(not_in_full::PREFIX)
+                });
+                notes.next().map(|d| d.message.clone())
+            };
+            let gone = Some(not_in_full::MEMBER.to_string());
+            for (members, submodule, noted) in [
+                ("members = [\"p/*\"]", "", false),
+                // The folder of the member.
+                ("members = [\"p/*\"]", "p/sub", true),
+                // One above it.
+                ("members = [\"p/*\"]", "p", true),
+                ("members = [\"p/*\", \"q/r/*\"]", "q", true),
+                // One below it: a member only where the pattern says so.
+                ("members = [\"p/*\"]", "p/a/sub", false),
+                ("members = [\"p/**\"]", "p/a/sub", true),
+                ("members = [\"p/*\"]", "other", false),
+                ("members = [\"p/*\"]\nexclude = [\"p/sub\"]", "p/sub", false),
+                // The path is not text, so a wildcard can mean it.
+                ("members = [\"p/*\"]", "p/\u{FFFD}", true),
+            ] {
+                let got = note(members, submodule, "");
+                assert_eq!(got.is_some(), noted, "{tool} {members} {submodule}");
+                assert!(got.is_none() || got == gone);
+            }
+            // A link says that it is one, also beside a submodule.
+            let link = Some(not_in_full::LINK.to_string());
+            assert_eq!(note("members = [\"p/*\"]", "", "p/x"), link);
+            assert_eq!(note("members = [\"p/*\"]", "p/sub", "p/x"), link);
+        }
+    }
+
     #[test]
     fn the_requirements_of_a_setup_cfg_for_pbr_are_read() {
         let text = "[metadata]\nname = n\nrequires-dist =\n    a>=1.0\n    b (>=2.0)\nsetup_requires_dist = c\n";
@@ -8478,7 +8546,7 @@ fast =
             let limits = Limits::DEFAULT;
             let mut out = Out::new(&limits);
             let f = file("pyproject.toml", &text);
-            run_python(&[&f], &[link.to_string()], &mut out);
+            run_python(&[&f], &[link.to_string()], &[], &mut out);
             let prefix = not_in_full::PREFIX;
             out.o
                 .diagnostics

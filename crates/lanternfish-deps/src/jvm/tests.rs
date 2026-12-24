@@ -3330,6 +3330,63 @@ pub(super) fn parse_all(
     })
 }
 
+/// A project of the build whose folder, or one above it, is a submodule has
+/// declarations that no row shows. One below it is no project of its own.
+#[test]
+fn a_gradle_project_in_a_submodule_is_noted() {
+    let run = |settings: &str, submodule: &str, link: &str| {
+        let file = |path: &str, text: &str| SourceFile {
+            path: path.into(),
+            blob_oid: "a".repeat(40),
+            kind: crate::parser::FileKind::Manifest,
+            bytes: text.as_bytes().to_vec(),
+        };
+        let out = JvmParser.parse(&ParseInput {
+            snapshot: &crate::model::SnapshotId {
+                repo_id: "h/r".into(),
+                ref_name: "refs/heads/main".into(),
+                commit: "c".repeat(40),
+            },
+            files: &[
+                file("w/settings.gradle", settings),
+                file("w/app/build.gradle", "plugins { id 'java' }\n"),
+            ],
+            unread: &[],
+            gitlinks: &[crate::parser::Gitlink {
+                path: submodule.into(),
+                commit: "c".repeat(40),
+            }],
+            symlinks: &[link.to_string()],
+            superproject_url: "",
+            limits: &Limits::DEFAULT,
+        });
+        let open = |d: &&crate::model::Diagnostic| {
+            d.message.starts_with(crate::model::not_in_full::PREFIX)
+        };
+        let of = out.diagnostics.iter().filter(open);
+        of.map(|d| (d.provenance.line, d.message.clone()))
+            .collect::<Vec<_>>()
+    };
+    let gone = (Some(2), crate::model::not_in_full::MEMBER.to_string());
+    let link = (Some(2), crate::model::not_in_full::LINK.to_string());
+    let app = "include ':app'\n";
+    let lib = format!("{app}include ':libs:one'\n");
+    let moved = format!("{app}include ':x'\nproject(':x').projectDir = file('../ext/x')\n");
+    for (settings, submodule, want) in [
+        (&lib, "w/other", vec![]),
+        (&lib, "libs/one", vec![]),
+        (&lib, "w/libs/one", vec![gone.clone()]),
+        (&lib, "w/libs", vec![gone.clone()]),
+        (&lib, "w/libs/one/src", vec![]),
+        (&moved, "ext/x", vec![gone.clone()]),
+        (&moved, "ext", vec![gone.clone()]),
+        (&moved, "w/x", vec![]),
+    ] {
+        assert_eq!(run(settings, submodule, "none"), want, "{submodule}");
+    }
+    assert_eq!(run(&lib, "none", "w/libs"), [link]);
+}
+
 /// The paths of the files that are noted as not read in full.
 pub(super) fn notes_of(files: &[(String, String)]) -> Vec<String> {
     let out = parse_all(files, &[]);

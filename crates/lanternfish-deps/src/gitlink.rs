@@ -459,8 +459,11 @@ fn extract(
     max_facts: usize,
 ) -> ParseOutput {
     let mut out = ParseOutput::default();
+    // A path that is not UTF-8 is known in part only ([`crate::parser::gitlinks`]),
+    // so nothing pairs with it.
     let by_path: BTreeMap<&str, &str> = gitlinks
         .iter()
+        .filter(|g| !g.path.contains('\u{FFFD}'))
         .map(|g| (g.path.as_str(), g.commit.as_str()))
         .collect();
     let orphans = |out: &mut ParseOutput, used: &dyn Fn(&str) -> bool| {
@@ -754,6 +757,21 @@ mod tests {
         let out = run(Some(text), &links(&[("3rdparty/curl", C1)]), BASE);
         assert!(out.dependencies.is_empty());
         assert_eq!(out.diagnostics.len(), 2, "{:?}", out.diagnostics);
+    }
+
+    /// Of a path that is not UTF-8 only a part is known, so no section is
+    /// about it, not even one that is written the same.
+    #[test]
+    fn a_path_that_is_not_text_pairs_with_nothing() {
+        let text = "[submodule \"x\"]\n\tpath = x\u{FFFD}\n\turl = https://h/o/x\n";
+        let out = run(Some(text), &links(&[("x\u{FFFD}", C1)]), BASE);
+        assert!(out.dependencies.is_empty() && out.modules.is_empty());
+        let about: Vec<&str> = out
+            .diagnostics
+            .iter()
+            .map(|d| d.provenance.path.as_str())
+            .collect();
+        assert_eq!(about, [GITMODULES, "x\u{FFFD}"]);
     }
 
     #[test]

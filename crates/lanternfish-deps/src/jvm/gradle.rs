@@ -4960,7 +4960,7 @@ fn load<'a>(
     let plugins = plugins.map(|(path, f)| (g.serves(path), f.values.clone()));
     let logic: Vec<_> = logic.chain(plugins).collect();
     g.index_values(&found.reach, logic.into_iter());
-    g.link(&found, input.symlinks, out);
+    g.link(&found, input.symlinks, input.gitlinks, out);
     (g, lockfiles)
 }
 

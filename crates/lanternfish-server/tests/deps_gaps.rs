@@ -1494,6 +1494,134 @@ const CASES: &[(&str, &str, Files, Want)] = &[
         ],
         Not("settings.gradle"),
     ),
+    // The same with submodules: at the folder of the member, above, below.
+    (
+        "k/uv-submodule",
+        "pypi:left",
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = []\n\n[tool.uv.workspace]\nmembers = [\"packages/*\"]\n",
+            ),
+            ("packages/a", SUBMODULE),
+        ],
+        Not("pyproject.toml"),
+    ),
+    (
+        "k/uv-submodule-above",
+        "pypi:left",
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = []\n\n[tool.uv.workspace]\nmembers = [\"packages/*\"]\n",
+            ),
+            ("packages", SUBMODULE),
+        ],
+        Not("pyproject.toml"),
+    ),
+    (
+        "k/uv-submodule-below",
+        "pypi:left",
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = []\n\n[tool.uv.workspace]\nmembers = [\"packages/**\"]\n",
+            ),
+            ("packages/a/b", SUBMODULE),
+        ],
+        Not("pyproject.toml"),
+    ),
+    (
+        "k/uv-submodule-other",
+        "pypi:left",
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = []\n\n[tool.uv.workspace]\nmembers = [\"packages/*\"]\n",
+            ),
+            ("docs/a", SUBMODULE),
+        ],
+        Healthy,
+    ),
+    (
+        "k/gradle-submodule",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "rootProject.name = 'app'\ninclude 'libs:a'\n",
+            ),
+            ("build.gradle", JAVA),
+            ("libs/a", SUBMODULE),
+        ],
+        Not("settings.gradle"),
+    ),
+    (
+        "k/gradle-submodule-above",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "rootProject.name = 'app'\ninclude 'libs:a'\n",
+            ),
+            ("build.gradle", JAVA),
+            ("libs", SUBMODULE),
+        ],
+        Not("settings.gradle"),
+    ),
+    (
+        "k/gradle-submodule-other",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "rootProject.name = 'app'\ninclude 'libs:a'\n",
+            ),
+            ("build.gradle", JAVA),
+            ("docs", SUBMODULE),
+        ],
+        Healthy,
+    ),
+    // `buildSrc` belongs to every build, and has the plugin of this id.
+    (
+        "k/gradle-buildsrc-submodule",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "rootProject.name = 'app'\ninclude 'libs:a'\n",
+            ),
+            ("build.gradle", "plugins { id 'org.ex.own' }\n"),
+            ("buildSrc", SUBMODULE),
+        ],
+        Not("build.gradle"),
+    ),
+    (
+        "k/gradle-buildsrc-link",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "rootProject.name = 'app'\ninclude 'libs:a'\n",
+            ),
+            ("build.gradle", "plugins { id 'org.ex.own' }\n"),
+            ("buildSrc", "link:../secret-target"),
+        ],
+        Not("build.gradle"),
+    ),
+    (
+        "k/gradle-buildsrc-unused",
+        LEFT,
+        &[
+            (
+                "settings.gradle",
+                "rootProject.name = 'app'\ninclude 'libs:a'\n",
+            ),
+            ("build.gradle", JAVA),
+            ("buildSrc", SUBMODULE),
+        ],
+        Healthy,
+    ),
     // `project(':a')` is at another place, and that is the link.
     (
         "k/gradle-moved",
