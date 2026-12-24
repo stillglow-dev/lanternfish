@@ -3320,7 +3320,7 @@ fn a_question_about_a_bazel_module_is_refused() {
             args.clone(),
         );
         assert_eq!(
-            new["err"]["code"],
+            new["err"]["error"]["code"],
             json!("invalid_argument"),
             "{tool}: {new}"
         );
